@@ -49,6 +49,7 @@ impl Module {
     /// barrier of another mode that waits. That is the program's own, so the console's waves
     /// take that branch together. (A program that writes no view has its own barriers in the
     /// added mode. They count as added ones then, on a side no wave of the group takes alone.)
+    #[cfg(test)]
     pub(crate) fn even_barriers(&mut self, added: u32) -> usize {
         let n = self.blocks.len();
         // Per block: the added barriers in it, `None` with another that waits.
@@ -168,6 +169,7 @@ impl Module {
     /// The added barriers on every way from `from` to `join`, a side of the branch that ends
     /// block `branch`; `None` where the ways differ, one goes round, or one passes a barrier
     /// that is not an added one.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn barriers_to(
         &self,

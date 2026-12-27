@@ -700,13 +700,48 @@ fn decode_system_paging(bytes: &[u8], page_size: u64) -> Option<SystemPaging> {
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
 #[cfg(windows)]
-fn on_wine() -> bool {
+pub fn on_wine() -> bool {
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(|| unsafe {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
         let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
         !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
     })
+}
+
+/// Whether we run under Wine (always `false` on non-Windows hosts).
+#[cfg(not(windows))]
+pub fn on_wine() -> bool {
+    false
+}
+
+/// How long processors had nothing to do, all of them together, in 100 ns since the
+/// system started: the idle time of `GetSystemTimes`, to the tick, but from a question
+/// that visits no processor. (That one visits each in turn: 0.13 ms on 16 of them
+/// against 0.01, and from a thread of normal priority on a full PC one call in five
+/// took over 5 ms, 226 at most.) Wine fills this field too.
+#[cfg(windows)]
+pub fn system_idle_100ns() -> Option<u64> {
+    const SYSTEM_PERFORMANCE_INFORMATION: u32 = 2;
+    // As in `query_system_paging`: room for what Windows 10 and 11 give back.
+    let mut info = [0u64; 64];
+    let mut returned = 0u32;
+    // SAFETY: `info` is 512 bytes of writable aligned memory and `returned` a writable u32.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_PERFORMANCE_INFORMATION,
+            info.as_mut_ptr().cast(),
+            size_of_val(&info) as u32,
+            &mut returned,
+        )
+    };
+    (status >= 0 && returned as usize >= size_of::<u64>() && info[0] != 0).then_some(info[0])
+}
+
+/// See the Windows one.
+#[cfg(not(windows))]
+pub fn system_idle_100ns() -> Option<u64> {
+    None
 }
 
 /// System-wide page-file write and hard-fault read counters

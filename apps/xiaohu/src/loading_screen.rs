@@ -18,21 +18,29 @@ const SCREEN: usize = 0x712_7450;
 /// # Safety
 /// `base` is the mapped title image, never unmapped.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
-    if !xiaohu_gpu::loading_rest::on() {
+    let rest_on = xiaohu_gpu::loading_rest::on();
+    let watch_on = xiaohu_gpu::d3dbg::enabled();
+    if !rest_on && !watch_on {
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
-        tracing::info!("loading screen: not known in this build (1.0.2.1 only), it goes at full speed");
+        if rest_on {
+            tracing::info!("loading screen: not known in this build (1.0.2.1 only), it goes at full speed");
+        }
         return;
     }
     // SAFETY: inside the code of the retail image, by its hash.
     if unsafe { std::slice::from_raw_parts((base + IS_UP) as *const u8, IS_UP_CODE.len()) } != IS_UP_CODE {
-        tracing::warn!("loading screen: title+{IS_UP:#x} is not the code expected, it goes at full speed");
+        tracing::warn!("loading screen: title+{IS_UP:#x} is not the code expected, byte not watched");
         return;
     }
     // SAFETY: a byte of the title's own data, by the code just compared.
     unsafe { xiaohu_gpu::loading_rest::watch(base + SCREEN) };
-    tracing::info!("loading screen: its pictures are held back to a screen's rate (XIAOHU_LOADING_FPS)");
+    if rest_on {
+        tracing::info!("loading screen: its pictures are held back to a screen's rate (XIAOHU_LOADING_FPS)");
+    } else {
+        tracing::debug!("loading screen: state byte watched for D3D background watcher (XIAOHU_D3D_BG_WATCH)");
+    }
 }
 
 #[cfg(test)]

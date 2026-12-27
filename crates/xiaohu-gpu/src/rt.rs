@@ -1841,16 +1841,55 @@ static SLOTS: Mutex<BTreeMap<u64, (Arc<PostBuild>, usize)>> = Mutex::new(BTreeMa
 /// place of the copy (the slot's bytes in title memory are not the answer when the copy is
 /// recorded).
 pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> bool {
-    if len != 8 || made().is_none() {
+    if len != 8 || (!cfg!(test) && made().is_none()) {
         return false;
     }
     let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
         return false;
     };
+    // The size is read from a buffer this list holds when it runs: never give this list up.
+    l.rely();
     l.defer_write(to as *mut u8, crate::queue::Written::Mapped(at), 8);
     l.hold(Box::new(post));
     C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
     true
+}
+
+#[cfg(test)]
+mod size_copied_tests {
+    use super::*;
+
+    /// A list copying a compacted size reads from a buffer it holds on
+    /// completion, so it marks `relied_on` and is never given up.
+    #[test]
+    fn a_list_that_stores_a_compacted_size_is_one_others_go_by() {
+        let (size, to) = (AtomicU64::new(0x1234), AtomicU64::new(0));
+        let post = Arc::new(PostBuild {
+            resource: crate::host::pix_test_support::mock_resource(),
+            data: size.as_ptr().cast(),
+            again: false,
+        });
+        let slot = AtomicU64::new(0);
+        let from = slot.as_ptr() as usize;
+        SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(from as u64, (post.clone(), size.as_ptr() as usize));
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        assert!(!size_copied(&list, to.as_ptr() as usize, from, 4), "not a size");
+        assert!(!size_copied(&list, to.as_ptr() as usize, from + 8, 8), "not a slot");
+        assert!(!list.relied_on() && list.deferred_writes().is_empty());
+        assert!(size_copied(&list, to.as_ptr() as usize, from, 8));
+        SLOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(from as u64));
+        assert!(list.relied_on(), "it must run if submitted");
+        assert_eq!(Arc::strong_count(&post), 2, "held by the list");
+        let writes = list.deferred_writes();
+        assert!(matches!(writes[..], [(_, crate::queue::Written::Mapped(_), 8)]), "{writes:?}");
+        for (at, what, bytes) in writes {
+            what.write(at as *mut u8, bytes);
+        }
+        assert_eq!(to.load(Ordering::Relaxed), 0x1234);
+        list.release();
+        assert!(!list.relied_on());
+        assert_eq!(Arc::strong_count(&post), 1);
+    }
 }
 
 fn map() -> std::sync::RwLockWriteGuard<'static, Option<BTreeMap<u64, Structure>>> {
@@ -2779,6 +2818,196 @@ static BLOCKS: Mutex<Blocks> = Mutex::new(Blocks { by_gpu: BTreeMap::new(), titl
 
 fn blocks() -> std::sync::MutexGuard<'static, Blocks> {
     BLOCKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Program that hangs on the empty acceleration structure on some Radeon cards
+/// under Windows while the world loads before the first TLAS build.
+const ENDLESS_ON_EMPTY: &str = "3592426e3e9142d8";
+
+/// Whether dispatches of `hash` tracing an unbuilt structure address are
+/// skipped (`XIAOHU_DROP_UNBUILT_RT` / `VICTORY_DROP_UNBUILT_RT`; default:
+/// ON on AMD Windows for [`ENDLESS_ON_EMPTY`], OFF elsewhere).
+pub(crate) fn leaves_unbuilt_out(hash: &str) -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_DROP_UNBUILT_RT", "VICTORY_DROP_UNBUILT_RT")
+    });
+    leaves_out_for(asked, hash, crate::host::host_vendor(), crate::host::on_wine())
+}
+
+fn leaves_out_for(asked: Option<bool>, hash: &str, vendor: u32, wine: bool) -> bool {
+    const AMD: u32 = 0x1002;
+    asked.unwrap_or(hash == ENDLESS_ON_EMPTY && vendor == AMD && !wine)
+}
+
+/// Returns `true` if `title` lies in a BVH structure block where no top-level
+/// structure is built yet, so the dispatch should be skipped.
+pub(crate) fn unbuilt(title: u64, hash: &str) -> bool {
+    say_left_out();
+    let built = map_read().as_ref().and_then(|m| m.get(&title)).is_some_and(|s| s.top);
+    if built || !in_blocks(&blocks().by_gpu, title, |b| b.len) {
+        return false;
+    }
+    count(hash, P_DROPPED);
+    LEFT_OUT_IN.store(crate::frame::current(), Ordering::Relaxed);
+    if LEFT_OUT.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            hash,
+            structure = format_args!("{title:#x}"),
+            "host ray tracing: a dispatch traces a structure the title has not built yet; such dispatches are left out \
+             until it is built (XIAOHU_DROP_UNBUILT_RT=0 runs them on an empty structure)"
+        );
+    }
+    true
+}
+
+/// Whether `at` lies in one of `blocks` (by address, `len` bytes each).
+fn in_blocks<T>(blocks: &BTreeMap<u64, T>, at: u64, len: impl Fn(&T) -> u64) -> bool {
+    blocks.range(..=at).next_back().is_some_and(|(&from, b)| at - from < len(b))
+}
+
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+static LEFT_OUT_IN: AtomicU64 = AtomicU64::new(0);
+static LEFT_OUT_TOLD: AtomicU64 = AtomicU64::new(0);
+
+fn say_left_out() {
+    let (n, told) = (LEFT_OUT.load(Ordering::Relaxed), LEFT_OUT_TOLD.load(Ordering::Relaxed));
+    if tells_left_out(n, told, LEFT_OUT_IN.load(Ordering::Relaxed), crate::frame::current())
+        && LEFT_OUT_TOLD.compare_exchange(told, n, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        tracing::info!(
+            dispatches = n,
+            "host ray tracing: dispatches left out so far because the title had not built the structure they trace"
+        );
+    }
+}
+
+fn tells_left_out(n: u64, told: u64, last: u64, frame: u64) -> bool {
+    n != 0 && n >= told.saturating_mul(2) && n != told && last != frame
+}
+
+#[cfg(test)]
+mod unbuilt_tests {
+    use super::*;
+    use crate::host::pix_test_support::mock_resource;
+
+    fn note_block(at: u64, len: u64) {
+        let block = Block { resource: mock_resource(), sparse: None, len, width: len, arena: false };
+        blocks().by_gpu.insert(at, block);
+    }
+
+    fn note_build(at: u64, top: bool) {
+        let value = Structure {
+            resource: mock_resource(),
+            gpu: at,
+            size: 256,
+            lease: None,
+            span: None,
+            top,
+            updatable: false,
+            build_flags: 0,
+            geom_sig: 0,
+            holds: None,
+            range: None,
+            ranges: None,
+            compactable: false,
+            generation: 0,
+            ready: None,
+            title_build_frame: None,
+            auto_compacted: false,
+            compacted: None,
+            updated: None,
+            indices: None,
+        };
+        let entry = PendingBuild { job: 0, dest: at, needs_layer_scratch: false, cleared: false, value };
+        publish_builds(map().get_or_insert_with(BTreeMap::new), vec![entry], true, |m, at, s| {
+            let _ = put(m, at, s);
+        });
+    }
+
+    fn note_end(at: u64) {
+        let removed = map().as_mut().and_then(|m| gone(m, at));
+        assert!(removed.is_some(), "nothing was built at {at:#x}");
+    }
+
+    #[test]
+    fn an_address_is_in_a_block_from_its_first_byte_to_its_last() {
+        let blocks = BTreeMap::from([(0x1000, 0x100u64), (0x8000, 0x4000)]);
+        for (at, inside) in [
+            (0, false),
+            (0xFFF, false),
+            (0x1000, true),
+            (0x10FF, true),
+            (0x1100, false),
+            (0x7FFF, false),
+            (0x8000, true),
+            (0xBFFF, true),
+            (0xC000, false),
+            (u64::MAX, false),
+        ] {
+            assert_eq!(in_blocks(&blocks, at, |len| *len), inside, "{at:#x}");
+        }
+    }
+
+    #[test]
+    fn only_a_place_of_the_titles_without_a_top_level_is_unbuilt() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "only_a_place_of_the_titles_without_a_top_level_is_unbuilt",
+            &[],
+            || {
+                const AT: u64 = 0x50_0000_0000;
+                let hash = ENDLESS_ON_EMPTY;
+                assert!(!unbuilt(AT, hash), "no block there: no build can follow");
+                note_block(AT, 0x10000);
+                assert!(unbuilt(AT, hash));
+                assert!(unbuilt(AT + 0x8000, hash), "a place inside the block");
+                assert!(!unbuilt(AT + 0x10000, hash), "behind the block");
+                note_build(AT, true);
+                assert!(!unbuilt(AT, hash), "built");
+                assert!(unbuilt(AT + 0x8000, hash), "a build elsewhere in the block does not count");
+                note_build(AT + 0x8000, false);
+                assert!(unbuilt(AT + 0x8000, hash), "a bottom level is none to trace");
+                note_end(AT);
+                assert!(unbuilt(AT, hash), "it ended");
+                assert_eq!(LEFT_OUT.load(Ordering::Relaxed), 5);
+            },
+        );
+    }
+
+    #[test]
+    fn the_log_counts_a_frame_when_it_is_over_and_a_long_run_in_few_lines() {
+        assert!(!tells_left_out(0, 0, 0, 9), "none left out");
+        assert!(!tells_left_out(21, 0, 7, 7), "their frame is not over");
+        assert!(tells_left_out(21, 0, 7, 8));
+        assert!(!tells_left_out(21, 21, 7, 8), "told already");
+        let (mut told, mut lines) = (0, 0);
+        for frame in 1..=1000 {
+            if tells_left_out(20 * frame, told, frame, frame + 1) {
+                (told, lines) = (20 * frame, lines + 1);
+            }
+        }
+        assert_eq!((told, lines), (20 * 512, 10));
+    }
+
+    #[test]
+    fn only_the_endless_program_on_amd_under_windows_is_left_out_by_itself() {
+        const AMD: u32 = 0x1002;
+        for (vendor, wine, by_itself) in [
+            (AMD, false, true),
+            (AMD, true, false),
+            (0x10de, false, false),
+            (0x8086, false, false),
+            (0, false, false),
+        ] {
+            assert_eq!(leaves_out_for(None, ENDLESS_ON_EMPTY, vendor, wine), by_itself, "{vendor:#x} wine {wine}");
+            assert!(!leaves_out_for(None, "1111111111111111", vendor, wine), "{vendor:#x} wine {wine}: another program");
+            for hash in [ENDLESS_ON_EMPTY, "1111111111111111"] {
+                assert!(leaves_out_for(Some(true), hash, vendor, wine), "{hash} {vendor:#x} wine {wine}: asked for");
+                assert!(!leaves_out_for(Some(false), hash, vendor, wine), "{hash} {vendor:#x} wine {wine}: switched off");
+            }
+        }
+    }
 }
 
 /// Buffers made one after another that met streamed memory's range, at most, before the
@@ -3895,6 +4124,40 @@ fn refuse_build(jobs: &mut Vec<Job>, dest: u64, clear: impl FnOnce(u64)) {
     }
 }
 
+/// The structures the updates of one build call stand on, by the place of the
+/// build in the call, read from [`MAP`] under one lock for the whole call. Only
+/// what the call's space is reserved by: [`record_jobs`] looks each up again
+/// where it records the build.
+#[derive(Default)]
+struct UpdateSources(smallvec::SmallVec<[Option<(u64, BuildSource)>; 8]>);
+
+impl UpdateSources {
+    /// `builds`: each build's destination and whether it is an update. `lock`
+    /// is not called for a call with no update.
+    fn read<M>(
+        builds: impl Iterator<Item = (u64, bool)> + Clone,
+        lock: impl FnOnce() -> M,
+        find: impl Fn(&M, u64) -> Option<BuildSource>,
+    ) -> Self {
+        if !builds.clone().any(|(_, update)| update) {
+            return Self::default();
+        }
+        let map = lock();
+        Self(builds.map(|(dest, update)| update.then(|| find(&map, dest)).flatten().map(|s| (dest, s))).collect())
+    }
+
+    fn of(&self, build: usize) -> Option<BuildSource> {
+        self.0.get(build).copied().flatten().map(|(_, s)| s)
+    }
+
+    /// `clear` takes the structure at `dest` out of the map: the call's later
+    /// updates of it have none to stand on either.
+    fn clear(&mut self, dest: u64, clear: impl FnOnce(u64)) {
+        clear(dest);
+        self.0.iter_mut().filter(|s| s.is_some_and(|(at, _)| at == dest)).for_each(|s| *s = None);
+    }
+}
+
 fn recording_job(job: &Job, clear: impl FnOnce(u64)) -> bool {
     if job.refused {
         clear(job.dest);
@@ -3998,13 +4261,18 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let (scratches, entries) = read_build_batch_with(descs as u64, count, &mut read_title_bytes);
     let sorted = index_batch_scratches(scratches.len()).then(|| sorted_scratches(&scratches));
     let asked: Vec<u64> = entries.iter().map(|e| e.1).collect();
+    let mut sources = UpdateSources::read(
+        entries.iter().map(|(_, dest, hdr, _)| (*dest, hdr.is_ok_and(|h| h.flags & 0x20 != 0))),
+        map_read,
+        |m, dest| m.as_ref().and_then(|m| m.get(&dest)).map(BuildSource::from),
+    );
     let mut jobs: Vec<Job> = Vec::new();
-    for (i, dest, hdr, posts) in entries {
+    for (k, (i, dest, hdr, posts)) in entries.into_iter().enumerate() {
         let copies = kept_tops::keeping().then(|| COPIES.with(|c| c.borrow().len()));
         if let Some(mut job) = job_with_header(dest, hdr) {
             // Test only: as where memory for the build is refused, for some frames in a row.
             if job.top && crate::perf_flags::test_rt_refuse_tops() && crate::frame::current() % 64 < 16 {
-                refuse_build(&mut jobs, dest, clear_destination);
+                refuse_build(&mut jobs, dest, |dest| sources.clear(dest, clear_destination));
                 continue;
             }
             job.posts = posts;
@@ -4023,9 +4291,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // input"), not a full build's: the title updates a compacted structure in the range
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
-            let plan = job.reservation(&jobs, || {
-                map_read().as_ref().and_then(|m| m.get(&dest)).map(BuildSource::from)
-            });
+            let plan = job.reservation(&jobs, || sources.of(k));
             let need = plan.bytes;
             let what = match (plan.updating(), job.flags & 0x20 != 0) {
                 (true, _) => "an update",
@@ -4033,11 +4299,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 _ => "a build",
             };
             let Some(placement) = placed(dest, need, job.top, false, what) else {
-                refuse_build(&mut jobs, dest, clear_destination);
+                refuse_build(&mut jobs, dest, |dest| sources.clear(dest, clear_destination));
                 continue;
             };
             let Some(scratch) = title_scratch(scratches[i], &scratches, sorted.as_deref()) else {
-                refuse_build(&mut jobs, dest, clear_destination);
+                refuse_build(&mut jobs, dest, |dest| sources.clear(dest, clear_destination));
                 continue;
             };
             match placement {
@@ -4054,7 +4320,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             job.copies_end = copies_asked();
             jobs.push(job);
         } else {
-            refuse_build(&mut jobs, dest, clear_destination);
+            refuse_build(&mut jobs, dest, |dest| sources.clear(dest, clear_destination));
         }
     }
     record(list, jobs, false);
@@ -10097,7 +10363,7 @@ pub(crate) fn report(frames: f64) {
         let per = |i: usize| n[i] as f64 / frames;
         programs.push(format!(
             "{hash:016x}: structure views bound to a host top level {:.2}, to the empty one {:.2}, dispatches \
-             dropped before the host side was ready {:.2}, bound with its walks {:.2}; sites with a candidate \
+             dropped before the host side or a structure was ready {:.2}, bound with its walks {:.2}; sites with a candidate \
              body (lanes over these frames): {}",
             per(P_BOUND_HOST),
             per(P_BOUND_EMPTY),
@@ -10110,7 +10376,7 @@ pub(crate) fn report(frames: f64) {
         let per = |i: usize| n[i] as f64 / frames;
         programs.push(format!(
             "{hash}: (a replacement with declared structure views) structure views bound to a host top level \
-             {:.2}, to the empty one {:.2}, dispatches dropped before the host side was ready {:.2}",
+             {:.2}, to the empty one {:.2}, dispatches dropped before the host side or a structure was ready {:.2}",
             per(P_BOUND_HOST),
             per(P_BOUND_EMPTY),
             per(P_DROPPED),
@@ -11766,6 +12032,49 @@ mod live_parts_tests {
         let run = |sparse| update_batch(4096, sparse, &[1, 2]);
         let expected = (vec![(0, 0x10000, Some(0))], None);
         assert_eq!([run(false), run(true)], [expected.clone(), expected]);
+    }
+
+    /// One lock for all updates of a call, none for a call without any, and a
+    /// build refused before an update of the same structure leaves it none.
+    #[test]
+    fn the_updates_of_a_call_are_looked_up_under_one_lock() {
+        use super::{BuildSource, UpdateSources, refuse_build};
+        use std::{cell::{Cell, RefCell}, collections::BTreeMap};
+
+        let update = |dest| {
+            let mut job = compacted_job();
+            (job.dest, job.flags) = (dest, 0x23);
+            job
+        };
+        let at = |dest| BuildSource { layout: (false, true, 3, 17), bytes: 4096, gpu: dest };
+        let map = RefCell::new(BTreeMap::from([0x10000, 0x20000, 0x30000].map(|dest| (dest, at(dest)))));
+        let locks = Cell::new(0);
+        let read = |builds: &[(u64, bool)]| {
+            let lock = || {
+                locks.set(locks.get() + 1);
+                map.borrow()
+            };
+            UpdateSources::read(builds.iter().copied(), lock, |m, dest| m.get(&dest).copied())
+        };
+
+        assert!(read(&[(0x10000, false), (0x20000, false)]).of(0).is_none(), "a full build stands on nothing");
+        assert_eq!(locks.get(), 0);
+
+        // An update, a full build, an update of nothing, and two of one structure.
+        let builds = [(0x10000, true), (0x20000, false), (0x40000, true), (0x30000, true), (0x30000, true)];
+        let mut sources = read(&builds);
+        assert_eq!(locks.get(), 1);
+        let bytes = |sources: &UpdateSources, k: usize| update(builds[k].0).reservation(&[], || sources.of(k)).bytes;
+        assert_eq!([0, 2, 3, 4].map(|k| bytes(&sources, k)), [4096, 8192, 4096, 4096]);
+        assert!(sources.of(1).is_none());
+
+        // The first of the two is refused, with nothing before it in the call.
+        let mut jobs = Vec::new();
+        refuse_build(&mut jobs, 0x30000, |dest| sources.clear(dest, |dest| {
+            map.borrow_mut().remove(&dest);
+        }));
+        assert!(jobs.is_empty() && !map.borrow().contains_key(&0x30000));
+        assert_eq!([0, 4].map(|k| bytes(&sources, k)), [4096, 8192]);
     }
 
     #[test]

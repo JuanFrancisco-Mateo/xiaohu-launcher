@@ -1348,6 +1348,21 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
+    /// Pre-populated ready [`Pending`] for CPU unit tests (no D3D12 device):
+    /// made, or refused with no `host`.
+    #[cfg(test)]
+    pub(crate) fn ready_for_test(shaders: Vec<Arc<Shader>>, host: Option<HostPipeline>) -> Arc<Self> {
+        let p = Self::new_with_key(shaders, None, String::new());
+        p.asked.store(0, Ordering::Relaxed);
+        let boxed = host.map(Box::new);
+        let _ = p.made.set(boxed);
+        if let Some(Some(b)) = p.made.get() {
+            let raw: *mut HostPipeline = std::ptr::from_ref(b.as_ref()).cast_mut();
+            p.made_ptr.store(raw, Ordering::Release);
+        }
+        Arc::new(p)
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let key = key_of_described(
             shaders.iter().map(|s| (s.stage, s.hash.as_str())),
@@ -2580,7 +2595,8 @@ static COLD_RESERVED_URGENT_HOLDS: AtomicU64 = AtomicU64::new(0);
 
 /// Urgent workers currently compiling compile-droppable cold pipelines in live
 /// play (tracked under `QUEUE` when `XIAOHU_COLD_SMOOTH=1` so one urgent
-/// worker always stays free for blocking waits).
+/// worker always stays free for blocking waits, and with a background budget:
+/// [`drops_at_once`]).
 static URGENT_DROPPABLE_BUSY: AtomicU64 = AtomicU64::new(0);
 
 /// First-draw chronological rank map (`key -> 0..N`) from `drawn-pipelines.txt`,
@@ -2789,6 +2805,37 @@ fn urgent_may_pop_droppable(
     droppable_busy.saturating_add(1) < urgent_total
 }
 
+/// How many pipelines whose draws go without them are made at once in play, on a
+/// PC with a background budget (`xiaohu_core::background`); `None`: as many as
+/// there are urgent workers. Not beside `XIAOHU_COMPILE_DROP_SAFE`, whose draws
+/// wait up to 50 ms for theirs.
+fn drops_at_once() -> Option<u64> {
+    if compile_drop_safe() { None } else { xiaohu_core::background::drops_at_once() }
+}
+
+/// Whether its draws go on without it until it is there ([`ready_after_miss`]): then
+/// no thread of the title stands for it.
+fn goes_without(p: &Pending) -> bool {
+    p.blocked.load(Ordering::SeqCst) == 0 && p.can_compile_drop() && !known_on_disk(p)
+}
+
+/// Whether so many (`most`) are under way that the next one has to wait: they are
+/// made at the priority of the frame's own threads.
+fn drops_wait(most: Option<u64>, droppable_busy: u64, hold_or_phases: bool) -> bool {
+    !hold_or_phases && most.is_some_and(|most| droppable_busy >= most)
+}
+
+#[cfg(test)]
+#[test]
+fn draws_go_without_no_more_pipelines_at_once_than_the_budget_says() {
+    for busy in 0..8 {
+        assert!(!drops_wait(None, busy, false), "no budget");
+        assert!(!drops_wait(Some(1), busy, true), "the title waits for all of them");
+    }
+    assert!(!drops_wait(Some(2), 1, false));
+    assert!(drops_wait(Some(2), 2, false) && drops_wait(Some(1), 1, false));
+}
+
 /// Logs one INFO summary line proving `XIAOHU_COLD_SMOOTH` ran and reporting
 /// its live counts (silent when `XIAOHU_COLD_SMOOTH` is off).
 pub(crate) fn cold_smooth_summary_line(when: &str) {
@@ -2851,6 +2898,16 @@ fn a_draw_waits_for_a_pipeline_only_while_somebody_could_make_it() {
 fn wait_compile_drop(p: &Arc<Pending>, frame: u64) {
     WAIT_COMPILE_DROP_CALLS.fetch_add(1, Ordering::Relaxed);
     if p.dropped_while_compiled() {
+        return;
+    }
+    // Workers are free, but none begins it now ([`next_urgent`]): nobody is woken for
+    // every such draw, and none of them waits.
+    if drops_wait(
+        drops_at_once(),
+        URGENT_DROPPABLE_BUSY.load(Ordering::Relaxed),
+        HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed),
+    ) && p.queue_state.load(Ordering::Acquire) != MAKING
+    {
         return;
     }
     notify_urgent();
@@ -3476,6 +3533,9 @@ fn run_first_use_wait<R>(
     wait_for: impl FnOnce() -> R,
     budgeted_wait: impl FnOnce() -> R,
 ) -> R {
+    // (What indirect calls recorded meanwhile read may not be written.)
+    let _waits = (pending.computes() && super::writes_buffers(&pending.shaders))
+        .then(crate::unwritten::waits);
     // Derive the base/quad relationship here so tests exercise the same decision
     // that `ready` makes, rather than passing a precomputed boolean.
     if pending.base.is_none() && super::requires_cull_wait(&pending.shaders) {
@@ -9678,6 +9738,32 @@ impl Queue {
         Some(p)
     }
 
+    /// The first one asked for that a thread of the title stands for or whose draws
+    /// cannot go without it, wherever it is in the line: it is made while the others
+    /// have to wait ([`drops_wait`]).
+    fn pop_stood_for(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
+        let at = self.requested.iter().position(|p| {
+            p.queue_state.load(Ordering::Relaxed) == REQUESTED && !goes_without(p)
+        })?;
+        let p = self.requested.remove(at)?;
+        self.record_compiling(worker, &p);
+        p.queue_state.store(MAKING, Ordering::Release);
+        Some(p)
+    }
+
+    /// Whether anything is queued that nobody asked for (or was, until a thread took
+    /// it from here).
+    fn holds_unasked(&self) -> bool {
+        !(self.boot_ranked.is_empty()
+            && self.boot_queued.is_empty()
+            && self.compute_first_use.is_empty()
+            && self.first_use_queued.is_empty()
+            && self.compute_queued.is_empty()
+            && self.queued.is_empty()
+            && self.sibling_queued.is_empty())
+    }
+
     fn pop_boot_ranked(&mut self) -> Option<Arc<Pending>> {
         while let Some(entry) = self.boot_ranked.pop() {
             if entry.pending.queue_state.load(Ordering::Relaxed) == QUEUED {
@@ -9977,6 +10063,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
             if URGENT_AT_WORK.load(Ordering::Relaxed) {
                 wake_helpers();
             }
+            // One more than the urgent ones make at once: a background worker takes it.
+            let hold_or_phases = HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed);
+            if drops_wait(drops_at_once(), URGENT_DROPPABLE_BUSY.load(Ordering::Relaxed), hold_or_phases) {
+                AVAILABLE.notify_one();
+            }
         } else {
             AVAILABLE.notify_one();
             if (HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed))
@@ -10019,10 +10110,11 @@ fn next_urgent(slot: usize) -> Option<(Arc<Pending>, bool, bool)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     urgent_is_back(slot);
     loop {
-        if queue.done(worker)
-            && crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal
-        {
-            AVAILABLE.notify_one();
+        if queue.done(worker) {
+            xiaohu_core::background::pipelines_under_way(queue.active_bg.len());
+            if crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal {
+                AVAILABLE.notify_one();
+            }
         }
         if leaves(slot, STAY.urgent.load(Ordering::Relaxed), still_starting()) {
             // It may have taken the only wake for what a draw asks for.
@@ -10036,14 +10128,28 @@ fn next_urgent(slot: usize) -> Option<(Arc<Pending>, bool, bool)> {
         let hold_or_phases = HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed);
         let cold_smooth = crate::perf_flags::cold_smooth();
         let urgent_total = URGENT_WORKERS.load(Ordering::Relaxed);
-        if urgent_may_pop_droppable(
+        let most_drops = drops_at_once();
+        if drops_wait(most_drops, URGENT_DROPPABLE_BUSY.load(Ordering::Acquire), hold_or_phases) {
+            // One of those under way wakes a worker as it ends.
+            if let Some(p) = queue.pop_stood_for(worker) {
+                urgent_takes(slot, &queue);
+                return Some((p, true, false));
+            }
+            // A background worker woken for the next of the others may have found one of
+            // those before it in the line, and gone back to sleep ([`next_for_worker`]).
+            if !queue.requested.is_empty() {
+                AVAILABLE.notify_one();
+            }
+        } else if urgent_may_pop_droppable(
             cold_smooth,
             urgent_total,
             URGENT_DROPPABLE_BUSY.load(Ordering::Acquire),
             hold_or_phases,
         ) {
             if let Some(p) = queue.pop_requested(worker) {
-                let took_droppable = cold_smooth && !hold_or_phases && urgent_total >= 2;
+                let took_droppable = !hold_or_phases
+                    && urgent_total >= 2
+                    && (cold_smooth || (most_drops.is_some() && goes_without(&p)));
                 if took_droppable {
                     URGENT_DROPPABLE_BUSY.fetch_add(1, Ordering::Relaxed);
                 }
@@ -10115,10 +10221,11 @@ pub(crate) fn wake_workers() {
 fn next_for_worker(index: usize, steady: usize, warm_extra: bool) -> Option<(Arc<Pending>, bool)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if queue.done(index)
-            && crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal
-        {
-            AVAILABLE.notify_one();
+        if queue.done(index) {
+            xiaohu_core::background::pipelines_under_way(queue.active_bg.len());
+            if crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal {
+                AVAILABLE.notify_one();
+            }
         }
         let hold_or_phases = HOLD.load(Ordering::Acquire) || AT_PHASES.load(Ordering::Acquire);
         if leaves(index, steady, warming_up() || AT_PHASES.load(Ordering::Acquire)) {
@@ -10143,7 +10250,15 @@ fn next_for_worker(index: usize, steady: usize, warm_extra: bool) -> Option<(Arc
             }
             return None;
         }
-        let bg_cap = background_cap_for_pressure(steady, crate::commit_pressure::current());
+        // Nobody waits for what is only queued: in play as many at once as the
+        // background budget has places for.
+        let room = if hold_or_phases {
+            usize::MAX
+        } else {
+            xiaohu_core::background::pipelines_at_once(queue.active_bg.len())
+        };
+        let pressure_cap = background_cap_for_pressure(steady, crate::commit_pressure::current());
+        let bg_cap = pressure_cap.min(room);
         // During active gameplay, leave `REQUESTED` PSOs to the dedicated
         // NORMAL-priority urgent workers (2-4 threads) so 12-24 background
         // workers do not convoy on D3D12/driver PSO creation locks.
@@ -10154,7 +10269,20 @@ fn next_for_worker(index: usize, steady: usize, warm_extra: bool) -> Option<(Arc
         );
         let use_urgent_only =
             left_to_the_urgent_one(use_urgent_only, STAY.one_urgent(), URGENT_AT_WORK.load(Ordering::Relaxed));
-        let popped = if use_urgent_only {
+        // With a background budget the urgent ones make only so many of those draws go
+        // without: the next ones are made here, below normal, together as many as without it
+        // (each can take half a gigabyte).
+        let droppable_busy = URGENT_DROPPABLE_BUSY.load(Ordering::Acquire);
+        let idle_urgent = URGENT_WORKERS.load(Ordering::Relaxed).saturating_sub(droppable_busy);
+        let helps = use_urgent_only
+            && drops_wait(drops_at_once(), droppable_busy, hold_or_phases)
+            && queue.active_bg.len() < pressure_cap.min(idle_urgent as usize)
+            && queue.requested.front().is_some_and(|p| goes_without(p));
+        let helped = if helps { queue.pop_requested(index) } else { None };
+        let popped = if let Some(p) = helped {
+            queue.active_bg.push(index);
+            Some((p, false))
+        } else if use_urgent_only {
             queue.pop_queued_capped(index, bg_cap).map(|p| (p, false))
         } else {
             queue
@@ -10165,6 +10293,9 @@ fn next_for_worker(index: usize, steady: usize, warm_extra: bool) -> Option<(Arc
         };
         if let Some((p, is_requested)) = popped {
             p.maker.store(worker_id(index), Ordering::SeqCst);
+            if !is_requested {
+                xiaohu_core::background::pipeline_begun(queue.active_bg.len());
+            }
             return Some((p, is_requested));
         }
         if queue.has_live_siblings() && queue.active_bg.len() < bg_cap {
@@ -10176,6 +10307,7 @@ fn next_for_worker(index: usize, steady: usize, warm_extra: bool) -> Option<(Arc
             ) {
                 if let Some(p) = queue.pop_sibling_capped(index, bg_cap) {
                     p.maker.store(worker_id(index), Ordering::SeqCst);
+                    xiaohu_core::background::pipeline_begun(queue.active_bg.len());
                     return Some((p, false));
                 }
             } else {
@@ -10186,6 +10318,12 @@ fn next_for_worker(index: usize, steady: usize, warm_extra: bool) -> Option<(Arc
                 queue = g;
                 continue;
             }
+        }
+        if queue.active_bg.len() >= room && queue.holds_unasked() {
+            // Nobody wakes this thread when there is a place again.
+            let nap = xiaohu_core::background::no_place(queue.active_bg.len());
+            queue = AVAILABLE.wait_timeout(queue, nap).unwrap_or_else(|e| e.into_inner()).0;
+            continue;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -10850,6 +10988,24 @@ fn idle_item_priority(
     if hold != HoldPriority::Below && (held || at_phases) && !first_start { 0 } else { -1 }
 }
 
+/// With a background budget the workers the launcher's count leaves out in play are
+/// there for the start again (`extra`). They stand below the title's own start,
+/// until it waits for all of them (`at_phases`).
+fn priority_of_extra(want: i32, extra: bool, at_phases: bool) -> i32 {
+    if extra && !at_phases { want.min(-1) } else { want }
+}
+
+#[cfg(test)]
+#[test]
+fn the_extra_workers_of_a_start_stand_back_until_the_title_waits_for_them() {
+    assert_eq!(priority_of_extra(0, true, false), -1);
+    assert_eq!(priority_of_extra(-2, true, false), -2);
+    assert_eq!(priority_of_extra(0, true, true), 0);
+    for want in -2..=0 {
+        assert_eq!(priority_of_extra(want, false, false), want, "the usual ones");
+    }
+}
+
 fn explicit_worker_priority() -> Option<i32> {
     std::env::var("XIAOHU_PIPELINE_PRIORITY")
         .or_else(|_| std::env::var("VICTORY_PIPELINE_PRIORITY"))
@@ -11037,9 +11193,14 @@ fn bg_worker(
             explicit,
             makes_as_asked_for(
                 is_requested || p.asked.load(Ordering::Relaxed) != u64::MAX,
-                STAY.one_urgent() && !still_starting(),
+                (STAY.one_urgent() || drops_at_once().is_some()) && !still_starting(),
                 p.blocked.load(Ordering::SeqCst) > 0,
             ),
+        );
+        let want_prio = priority_of_extra(
+            want_prio,
+            i >= steady && !warm_extra && explicit.is_none() && xiaohu_core::background::on(),
+            AT_PHASES.load(Ordering::Relaxed) || p.blocked.load(Ordering::SeqCst) > 0,
         );
         if explicit.is_none() && i < BOOSTABLE {
             HELPER_ACTIVE[i].0.store(true, Ordering::SeqCst);
@@ -11290,17 +11451,25 @@ fn workers() -> bool {
         } else {
             (workers, urgent_count)
         };
+        // The launcher's count keeps processors free for play; there the background
+        // budget sees to that, so the start gets the threads it would have without it.
+        let named_for_play = xiaohu_core::background::on() && worker_count_is_for_play();
         let extra_hold = if let Some(pool) = first_pool {
             pool.extra
-        } else if intel_serialized || intel_cap.is_some() || amd_capped || worker_env_val().is_some() {
+        } else if intel_serialized
+            || intel_cap.is_some()
+            || amd_capped
+            || (worker_env_val().is_some() && !named_for_play)
+        {
             0
         } else {
             let hold_target = hold_workers_for(logical, total_phys, workers);
             hold_target.saturating_sub(workers + urgent_count)
         };
         let while_held = workers + extra_hold;
-        // A count the player named is the count, in play too.
-        let few = if chosen {
+        // A count the player named is the count, in play too. With a background budget
+        // all of them stay: it says how many work at the frame's priority.
+        let few = if chosen || xiaohu_core::background::on() {
             None
         } else {
             xiaohu_core::few_cores::few(xiaohu_core::few_cores::Group::Compilers)
@@ -20126,6 +20295,27 @@ mod lru_tests {
         assert!(can_compile_drop_with_safe(&cull_ps_quad, true, false));
     }
 
+    /// (In a process of its own: what is counted is the whole process's.)
+    #[test]
+    fn indirect_calls_are_told_while_a_dispatch_waits_for_its_program() {
+        use crate::unwritten::{Numbers, numbers};
+        super::super::isolated_pipeline_test(
+            &[("XIAOHU_INDIRECT_MISSING_GUARD", "1"), ("VICTORY_INDIRECT_MISSING_GUARD", "")],
+            || {
+                for (stage, expected) in [("compute", Numbers::Waited), ("pixel", Numbers::Written)] {
+                    for cull in [false, true] {
+                        let program = Pending::new(vec![shader_with_cull(stage, "a program", cull)], None);
+                        let seen = std::cell::RefCell::new(Vec::new());
+                        let see = || seen.borrow_mut().push(numbers());
+                        run_first_use_wait(&program, see, see);
+                        assert_eq!(seen.into_inner(), [expected], "{stage}, a culling program: {cull}");
+                        assert_eq!(numbers(), Numbers::Written, "{stage}: after the wait");
+                    }
+                }
+            },
+        );
+    }
+
     #[test]
     fn culling_guard_identifies_only_leave_out_hashes_it_ignores() {
         let culling = [shader_with_cull("compute", "0123456789abcdef", true)];
@@ -20428,6 +20618,31 @@ mod lru_tests {
         assert!(!r4 && Arc::ptr_eq(&p4, &compute_bulk));
         let (p5, r5) = queue.pop(0).expect("bulk graphics pops last");
         assert!(!r5 && Arc::ptr_eq(&p5, &gfx_bulk));
+    }
+
+    #[test]
+    fn what_the_title_stands_for_is_made_past_what_draws_go_without() {
+        let world = |pixel: &[u8]| {
+            let stages = vec![super::super::shader("vertex", b"bb-vs"), super::super::shader("pixel", pixel)];
+            Arc::new(Pending::new(stages, Some(Arc::new(GraphicsState::default()))))
+        };
+        let (first, second) = (world(b"bb-ps-first"), world(b"bb-ps-second"));
+        let compute = Arc::new(Pending::new(vec![super::super::shader("compute", b"bb-cs")], None));
+        assert!(goes_without(&first) && goes_without(&second) && !goes_without(&compute));
+        let mut queue = Queue::new();
+        assert!(!queue.holds_unasked());
+        for p in [&first, &second, &compute] {
+            assert_eq!(queue.push(p, REQUESTED), Some(true));
+        }
+        assert!(!queue.holds_unasked(), "all of them are asked for");
+        assert!(Arc::ptr_eq(&queue.pop_stood_for(0).expect("the compute one"), &compute));
+        assert!(queue.pop_stood_for(0).is_none(), "draws go without the others");
+        // A thread of the title stands for the second one now.
+        second.blocked.fetch_add(1, Ordering::SeqCst);
+        assert!(Arc::ptr_eq(&queue.pop_stood_for(0).expect("the second one"), &second));
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).expect("in its turn"), &first));
+        assert_eq!(queue.push(&world(b"bb-ps-later"), QUEUED), Some(true));
+        assert!(queue.holds_unasked());
     }
 
     #[test]

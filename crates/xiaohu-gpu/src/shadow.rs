@@ -164,6 +164,9 @@ pub(crate) struct Shadow {
     /// Every load and store runs under `OWNED_SENDS`, using Release/Acquire so
     /// invalidation in `no_upload()` and `read_upload()` is published to later closes.
     upload_ready: AtomicBool,
+    /// Which blocks of a buffer object's copy are zeros on the card already
+    /// (`crate::zeroskip`). Locked under `OWNED_SENDS` alone.
+    zeros: Mutex<crate::zeroskip::Zeros>,
 }
 
 /// Whether making a buffer view can succeed later on the same copy.
@@ -1564,11 +1567,14 @@ impl WideSync {
         static SPIN_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         Self {
             spin_us: *SPIN_US.get_or_init(|| {
-                if std::env::var("XIAOHU_SHORT_WIDE_SPIN").as_deref() == Ok("1") {
+                let asked = if std::env::var("XIAOHU_SHORT_WIDE_SPIN").as_deref() == Ok("1") {
                     5
                 } else {
                     50
-                }
+                };
+                // (With few cores the job looked for may stand in line for this very processor.)
+                let few = xiaohu_core::few_cores::few(xiaohu_core::few_cores::Group::Waits);
+                xiaohu_core::few_cores::join_spin_us(few, asked)
             }),
             remaining: std::sync::atomic::AtomicUsize::new(0),
             parked: std::sync::atomic::AtomicBool::new(false),
@@ -3371,7 +3377,12 @@ impl Shadow {
             packed: 0,
             needs_zero: false,
             upload_ready: AtomicBool::new(false),
+            zeros: Mutex::default(),
         }
+    }
+
+    fn zeros(&self) -> std::sync::MutexGuard<'_, crate::zeroskip::Zeros> {
+        self.zeros.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The host copy object of a buffer of pieces (`crate::pieces`):
@@ -6896,6 +6907,7 @@ impl PendingRanges {
             std::slice::from_raw_parts_mut((self.mapping as *mut u8).add(at as usize), len as usize)
         };
         read_upload(&shadow.upload_ready, (shadow.start + at) as *const u8, into, false);
+        shadow.zeros().forget_span(at, end);
         if let Some(object) = &shadow.uploaded {
             crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
         } else {
@@ -7151,6 +7163,9 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
     let dirty_pack = shadow_dirty_pack();
     let from = shadow.start as usize;
     let to = from.saturating_add(shadow.len as usize);
+    let skipping = skips_zeros(shadow, why);
+    let mut zero_rounds = 0;
+    let since = times_uploads(shadow, why).then(std::time::Instant::now);
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         if sends.active_slots != 0 && from < to {
@@ -7177,6 +7192,36 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
         {
             p.snapshot(span);
             return;
+        }
+        // (A few rounds: what has to go up is looked for anew in each.)
+        if range.is_none() && skipping && zero_rounds < 4 {
+            zero_rounds += 1;
+            match upload_without_zeros(&mut sends, shadow, &mut made, fast) {
+                Ok(Some(sent)) => {
+                    drop(sends);
+                    drop(made);
+                    told_upload(true, shadow.len, sent, since);
+                    return;
+                }
+                // Its bytes could not be read this way: whole, as ever.
+                Ok(None) => {}
+                // Nothing was queued and nothing noted: another close meanwhile
+                // sends all of its own bytes.
+                Err(want) => {
+                    drop(sends);
+                    drop(made.take());
+                    match want.make_or_owe() {
+                        Some(m) => {
+                            made = Some(m);
+                            continue;
+                        }
+                        None => {
+                            owe_upload(shadow);
+                            return;
+                        }
+                    }
+                }
+            }
         }
         let cut = if fast {
             sends.staging.cut_from_raw(shadow.len, &mut made)
@@ -7217,6 +7262,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
                 owned_upload_held(sends, piece, shadow, why, least);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
+                told_upload(false, shadow.len, shadow.len, since);
                 return;
             }
             Err(want) => {
@@ -7230,6 +7276,108 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
             }
         }
     }
+}
+
+/// `XIAOHU_SKIP_ZEROS`, or what `skip_zeros` of `XIAOHU_AT` said last.
+fn skip_zeros_on() -> bool {
+    crate::live_words::SKIP_ZEROS.asked().unwrap_or_else(crate::perf_flags::skip_zeros)
+}
+
+/// Whether an upload of `shadow` may leave out zeros the card has already
+/// (`crate::zeroskip`): a close of a buffer object that only the CPU writes. A
+/// taken buffer is written by shaders too, and nobody says which blocks.
+fn skips_zeros(shadow: &Shadow, why: Upload) -> bool {
+    // (The check of diagnostics builds hashes the whole object.)
+    #[cfg(feature = "diagnostics")]
+    if crate::copystat::deep_checks() {
+        return false;
+    }
+    matches!(why, Upload::Written)
+        && shadow.len >= 2 * crate::zeroskip::BLOCK as u64
+        && shadow.uploaded.as_ref().is_some_and(|object| object.in_class())
+        && skip_zeros_on()
+}
+
+/// Whether this upload is one of those [`skips_zeros`] is about, and a run
+/// compares them ([`told_upload`]).
+fn times_uploads(shadow: &Shadow, why: Upload) -> bool {
+    (crate::live_words::SKIP_ZEROS.was_asked() || skip_zeros_on())
+        && matches!(why, Upload::Written)
+        && shadow.len >= 2 * crate::zeroskip::BLOCK as u64
+        && shadow.uploaded.is_some()
+}
+
+fn told_upload(skipping: bool, bytes: u64, sent: u64, since: Option<std::time::Instant>) {
+    let Some(since) = since else { return };
+    crate::zeroskip::told::one(skipping, bytes, sent, since.elapsed().as_nanos() as u64);
+    if let Some([without, whole]) = crate::zeroskip::told::due(crate::host::now_ms()) {
+        tracing::info!(
+            "buffer objects: zeros the card has already not sent again (XIAOHU_SKIP_ZEROS): {}; sent whole: {}",
+            crate::zeroskip::told::words(without),
+            crate::zeroskip::told::words(whole),
+        );
+    }
+}
+
+/// The close of [`owned_upload`] with the zeros left out that the card has
+/// already ([`skips_zeros`]), under [`OWNED_SENDS`]: the bytes queued, or `None`
+/// if title memory could not be read this way (no byte is queued then), or the
+/// upload memory that has to be made first.
+fn upload_without_zeros(
+    sends: &mut Sends,
+    shadow: &Arc<Shadow>,
+    made: &mut Option<crate::staging::Made>,
+    fast: bool,
+) -> Result<Option<u64>, crate::staging::Want> {
+    let start = shadow.start as usize;
+    let read = |at: usize, into: &mut [u8]| crate::host::read_title((start + at) as *const u8, into);
+    let mut zeros = shadow.zeros();
+    // Acquire: pairs with the Release stores in read_upload() and no_upload().
+    let sound = shadow.upload_ready.load(Ordering::Acquire);
+    let Some(plan) = zeros.look(shadow.len as usize, sound, read) else {
+        return Ok(None);
+    };
+    let bytes = plan.bytes();
+    if bytes != 0 {
+        let crate::staging::RawPiece { own: upload, offset, data, arena } = if fast {
+            sends.staging.cut_from_raw(bytes, made)?
+        } else {
+            let p = sends.staging.cut_from(bytes, made)?;
+            crate::staging::RawPiece { own: Some(p.buffer), offset: p.offset, data: p.data, arena: p.arena }
+        };
+        let filled = zeros.fill(&plan, read, |at, block| {
+            // SAFETY: the upload memory's mapping, `bytes` long at least, and
+            // the blocks of a plan are `bytes` together.
+            unsafe { std::ptr::copy_nonoverlapping(block.as_ptr(), data.add(at), block.len()) };
+        });
+        // What was asked for before this holds older bytes.
+        sends.finish_ranges();
+        let mut cut = offset;
+        for (i, &(from, to)) in plan.runs().iter().enumerate() {
+            sends.sends.push(OwnedSend {
+                at: from,
+                first_range: i == 0,
+                copy: shadow.clone(),
+                upload: upload.clone(),
+                offset: cut,
+                // (Not read: the cut stands in the queue with no byte to copy,
+                // so that its arena is counted right.)
+                len: if filled { to - from } else { 0 },
+                zero_at: 0,
+                zero_len: 0,
+                arena,
+            });
+            cut += to - from;
+        }
+        OWNED_WAITING.store(true, Ordering::Release);
+        if !filled {
+            return Ok(None);
+        }
+    }
+    // Release: pairs with the Acquire load in owned_upload() under OWNED_SENDS.
+    shadow.upload_ready.store(true, Ordering::Release);
+    crate::bufobj::sent_bytes(bytes);
+    Ok(Some(bytes))
 }
 
 /// Invalidates `shadow.upload_ready` while still holding [`OWNED_SENDS`],
@@ -7459,6 +7607,7 @@ fn owned_upload_held(
     least: Option<usize>,
 ) {
     let copy_len = shadow.len;
+    shadow.zeros().forget();
     let (zero_at, zero_len) = if matches!(why, Upload::First) {
         shadow.first_zero_range(true)
     } else {

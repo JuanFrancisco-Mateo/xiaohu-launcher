@@ -64,6 +64,7 @@ pub mod phone_photos;
 pub mod mousehook;
 #[cfg(windows)]
 pub mod mod_audio;
+pub mod color_filter;
 pub mod screenfx;
 pub mod sunreach;
 pub mod modules;
@@ -102,6 +103,7 @@ pub use xiaohu_gpu::hwrt_policy;
 pub use xiaohu_gpu::dlss;
 pub use xiaohu_gpu::dlss_rr;
 pub use xiaohu_gpu::dlssfg;
+pub use xiaohu_gpu::framereset;
 pub use xiaohu_gpu::framewarp;
 pub use xiaohu_gpu::mfg;
 pub use xiaohu_gpu::ffx;

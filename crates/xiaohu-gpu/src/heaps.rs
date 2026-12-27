@@ -102,6 +102,100 @@ pub(crate) fn card_split() -> bool {
         card_split_in(env.as_deref())
     })
 }
+
+/// Cards with less than this much dedicated memory enable `Kind::Rays` under `XIAOHU_RT_SMALL_HEAPS=auto`.
+const SMALL_CARD: u64 = 10 << 30;
+/// A heap of ray tracing's own ([`Kind::Rays`]).
+const RAYS_HEAP: u64 = 8 << 20;
+/// The largest piece cut from one: a larger one would leave most of a heap that nothing fits in.
+const RAYS_MOST: u64 = RAYS_HEAP / 2;
+/// The empty ones that stay at once: as many bytes as one large spare of [`HEAP`].
+const RAYS_SPARES: usize = (HEAP / RAYS_HEAP) as usize;
+
+/// Whether ray tracing has heaps of its own ([`rays_heaps_for`]): false before the device is made
+/// and by default (opt-in via `XIAOHU_RT_SMALL_HEAPS=1` or `auto`).
+static RAYS_HEAPS: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RaysHeapsMode {
+    Off,
+    On,
+    Auto,
+}
+
+fn rays_heaps_mode_in(value: Option<&std::ffi::OsStr>) -> RaysHeapsMode {
+    let Some(raw) = value else {
+        return RaysHeapsMode::Off;
+    };
+    let Some(text) = raw.to_str() else {
+        tracing::warn!("XIAOHU_RT_SMALL_HEAPS: {raw:?} is not Unicode text, keeping off; use 0, 1 or auto");
+        return RaysHeapsMode::Off;
+    };
+    let trimmed = text.trim();
+    let trimmed = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map_or(trimmed, str::trim);
+    if trimmed.is_empty() {
+        return RaysHeapsMode::Off;
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return RaysHeapsMode::Auto;
+    }
+    match xiaohu_core::switch::asked_in("XIAOHU_RT_SMALL_HEAPS", Some(raw)) {
+        Some(true) => RaysHeapsMode::On,
+        Some(false) | None => RaysHeapsMode::Off,
+    }
+}
+
+/// Whether ray tracing has heaps of its own on a card with `dedicated` bytes (0: not known), where
+/// `XIAOHU_RT_SMALL_HEAPS` selects `mode` (`Off` by default).
+fn rays_heaps_for(mode: RaysHeapsMode, dedicated: u64) -> bool {
+    match mode {
+        RaysHeapsMode::Off => false,
+        RaysHeapsMode::On => true,
+        RaysHeapsMode::Auto => dedicated != 0 && dedicated < SMALL_CARD,
+    }
+}
+
+/// Configures heap options that depend on the card's dedicated memory, `dedicated` bytes (0: not
+/// known): ray tracing's small heaps (`XIAOHU_RT_SMALL_HEAPS`).
+pub(crate) fn set_card_memory(dedicated: u64) {
+    let primary = std::env::var_os("XIAOHU_RT_SMALL_HEAPS");
+    let value = primary
+        .filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
+        .or_else(|| std::env::var_os("VICTORY_RT_SMALL_HEAPS"));
+    let mode = rays_heaps_mode_in(value.as_deref());
+    let rays = rays_heaps_for(mode, dedicated);
+    RAYS_HEAPS.store(rays, Ordering::Relaxed);
+    if rays {
+        tracing::info!(
+            "heaps: ray tracing's buffers in heaps of {} MiB of their own (XIAOHU_RT_SMALL_HEAPS)",
+            RAYS_HEAP >> 20
+        );
+    }
+}
+
+/// What `take` has for a piece of `len` bytes of `kind` for `pool`, and the kind it is cut from:
+/// ray tracing's of the card's memory from its own heaps first, where they are on (`small`) and
+/// one holds it, else from `kind`'s, as without them.
+fn take_rays_first<T>(
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    len: u64,
+    small: bool,
+    mut take: impl FnMut(Kind) -> Option<T>,
+) -> Option<(Kind, T)> {
+    if small
+        && kind == Kind::Card
+        && pool == crate::hostmem::Pool::RayTracing
+        && len <= RAYS_MOST
+        && let Some(piece) = take(Kind::Rays)
+    {
+        return Some((Kind::Rays, piece));
+    }
+    take(kind).map(|piece| (kind, piece))
+}
 const MOST: u64 = 32 << 20;
 /// Maximum single-buffer size eligible for placed-buffer pooling (`32 MiB`).
 pub(crate) const MOST_BYTES: u64 = MOST;
@@ -292,6 +386,7 @@ fn heap_size_for(kind: Kind, len: u64) -> u64 {
         Kind::Card | Kind::Brief => {
             card_heap_size_for_profile(len, card_heap_override(), crate::cardmem::card12_profile())
         }
+        Kind::Rays => RAYS_HEAP,
         Kind::GpuUpload => gpu_upload_heap_size_for_profile(len, crate::cardmem::card12_profile()),
         Kind::Upload => pc_heap_block().max(len),
         Kind::ReadBack => readback_heap_size_for(
@@ -434,9 +529,11 @@ pub(crate) enum Kind {
     GpuUpload = 4,
     /// Device-local scratch, decoded inputs and instance arrays held by RT lists (`XIAOHU_CARD_SPLIT=1`).
     Brief = 5,
+    /// Opt-in 8 MiB heaps for ray tracing's pieces of at most [`RAYS_MOST`] (`XIAOHU_RT_SMALL_HEAPS`).
+    Rays = 6,
 }
 
-const KIND_COUNT: usize = Kind::Brief as usize + 1;
+const KIND_COUNT: usize = Kind::Rays as usize + 1;
 const ALL_KINDS: [Kind; KIND_COUNT] = [
     Kind::Card,
     Kind::Upload,
@@ -444,6 +541,7 @@ const ALL_KINDS: [Kind; KIND_COUNT] = [
     Kind::Shared,
     Kind::GpuUpload,
     Kind::Brief,
+    Kind::Rays,
 ];
 
 impl Kind {
@@ -455,6 +553,7 @@ impl Kind {
             Kind::Shared => "shared",
             Kind::GpuUpload => "gpu_upload",
             Kind::Brief => "brief",
+            Kind::Rays => "rays",
         }
     }
 
@@ -465,7 +564,7 @@ impl Kind {
 
     #[inline]
     fn is_card_side(self) -> bool {
-        matches!(self, Kind::Card | Kind::GpuUpload | Kind::Brief)
+        matches!(self, Kind::Card | Kind::GpuUpload | Kind::Brief | Kind::Rays)
     }
 
     /// The priority of its heaps, and of a buffer made alone in place of a
@@ -473,7 +572,7 @@ impl Kind {
     #[inline]
     pub(crate) fn residency_priority(self) -> crate::residency::Priority {
         match self {
-            Kind::Card | Kind::Brief => crate::residency::Priority::Critical,
+            Kind::Card | Kind::Brief | Kind::Rays => crate::residency::Priority::Critical,
             Kind::GpuUpload => crate::residency::Priority::Elevated,
             Kind::Upload | Kind::ReadBack | Kind::Shared => crate::residency::Priority::Low,
         }
@@ -482,7 +581,7 @@ impl Kind {
     #[inline]
     fn grow_kind(self) -> crate::alloc_bg::HeapGrowKind {
         match self {
-            Kind::Card | Kind::Brief => crate::alloc_bg::HeapGrowKind::Card,
+            Kind::Card | Kind::Brief | Kind::Rays => crate::alloc_bg::HeapGrowKind::Card,
             Kind::Upload => crate::alloc_bg::HeapGrowKind::Upload,
             Kind::ReadBack => crate::alloc_bg::HeapGrowKind::ReadBack,
             Kind::Shared => crate::alloc_bg::HeapGrowKind::Shared,
@@ -558,7 +657,7 @@ fn bg_refill_enabled_for(
         Kind::ReadBack => alloc_off_frame,
         Kind::Shared => buf_commit_pool || shared_buf_pool,
         Kind::GpuUpload => buf_commit_pool,
-        Kind::Brief => false,
+        Kind::Brief | Kind::Rays => false,
     }
 }
 
@@ -1811,7 +1910,7 @@ fn grow_ahead_manages_for(kind: Kind, on: bool, card_ok: bool) -> bool {
     on && match kind {
         Kind::Card => card_ok,
         Kind::Upload | Kind::ReadBack => true,
-        Kind::Shared | Kind::GpuUpload | Kind::Brief => false,
+        Kind::Shared | Kind::GpuUpload | Kind::Brief | Kind::Rays => false,
     }
 }
 
@@ -2107,6 +2206,7 @@ fn kind_from_index(idx: usize) -> Option<Kind> {
         3 => Some(Kind::Shared),
         4 => Some(Kind::GpuUpload),
         5 => Some(Kind::Brief),
+        6 => Some(Kind::Rays),
         _ => None,
     }
 }
@@ -2120,7 +2220,9 @@ fn create_heap_raw(
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size,
         Properties: match kind {
-            Kind::Card | Kind::Brief => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::Brief | Kind::Rays => {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+            }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -2419,12 +2521,39 @@ const UPLOAD_STOCK_AT_ENTRY: usize = 4;
 /// as many as `upload_keep` holds until they are used.
 const UPLOAD_SHORT_AT_ENTRY: usize = crate::upload_keep::MAX_KEPT;
 
+/// `XIAOHU_UPLOAD_HEAP_HOLD`, or what `upload_hold` of `XIAOHU_AT` said last.
+/// Nothing without `XIAOHU_UPLOAD_HEAP_KEEP`, whose rules it extends. With it,
+/// while memory is short:
+///
+/// - the empty upload heaps `crate::upload_keep` keeps for 15 s stay
+///   ([`crate::upload_keep::due_with_hold`]);
+/// - a loading screen fills them up ([`UPLOAD_SHORT_AT_ENTRY`]);
+///
+/// and at any time threads that want an upload heap at once wait for one maker
+/// ([`MakerGate`]), storage readers for one arena (`crate::texevents`).
+///
+/// Why all of it: in 33 minutes played on a PC with 32 GB and little of it free,
+/// 24 upload heaps were made on frame threads and pictures stood 1.7 s for them.
+/// The longest, 0.44 s, were cuts of a scene: four or five threads wanted one at
+/// once, the system made them one after another, and most lay empty 2 s later.
+/// (Twelve storage readers can ask at once: 0.8 s in one frame of another run.)
+/// Replayed from the logs, 0.7 s are left with two kept, 0.9 s with one maker,
+/// 0.1 s with both.
+///
+/// In play none is made ahead for it: one made on another thread holds pictures
+/// up too, if less.
+pub(crate) fn upload_hold() -> bool {
+    crate::perf_flags::upload_heap_keep()
+        && crate::live_words::UPLOAD_HOLD.asked().unwrap_or_else(crate::perf_flags::upload_heap_hold)
+}
+
 /// Whether an upload heap may still be made ahead though less than
-/// [`UPLOAD_STOCK_FREE_RAM`] is free (`XIAOHU_UPLOAD_AHEAD_SHORT`).
-fn upload_ahead_though_short(kind: Kind, free_ram: Option<u64>) -> bool {
+/// [`UPLOAD_STOCK_FREE_RAM`] is free (`XIAOHU_UPLOAD_AHEAD_SHORT`; while a
+/// loading screen shows (`loading`) with [`upload_hold`], too).
+fn upload_ahead_though_short(kind: Kind, free_ram: Option<u64>, loading: bool) -> bool {
     kind == Kind::Upload
         && crate::perf_flags::upload_heap_keep()
-        && crate::intelgen::upload_ahead_short()
+        && (crate::intelgen::upload_ahead_short() || (loading && upload_hold()))
         && crate::upload_keep::one_ahead(
             free_ram,
             crate::commit_pressure::current() == crate::commit_pressure::CommitPressure::Normal,
@@ -2457,6 +2586,7 @@ fn empties_kept(kind: Option<Kind>, entry: bool, stock: usize) -> usize {
     match kind {
         Some(Kind::Upload) if stock > 0 => stock,
         Some(Kind::Card | Kind::Upload) if entry => ENTRY_SPARES,
+        Some(Kind::Rays) => RAYS_SPARES,
         _ => 1,
     }
 }
@@ -2507,7 +2637,7 @@ pub(crate) fn stock_for_entry(device: &ID3D12Device) -> [usize; 2] {
     let stock = stock_now(free_ram);
     let early = crate::perf_flags::upload_stock_early();
     [Kind::Card, Kind::Upload].map(|kind| {
-        let though_short = upload_ahead_though_short(kind, free_ram);
+        let though_short = upload_ahead_though_short(kind, free_ram, true);
         let target = entry_target_with(kind, entry_ahead, stock, early, though_short);
         stock_kind_for_entry(device, kind, target * parts_of(kind))
     })
@@ -2527,7 +2657,7 @@ fn stock_kind_for_entry(device: &ID3D12Device, kind: Kind, target: usize) -> usi
             }
             pool.refill_in_flight = true;
         }
-        if !refill_to(device, kind as usize, target) {
+        if !refill_to(device, kind as usize, target, true) {
             break;
         }
         made += 1;
@@ -2540,13 +2670,13 @@ fn stock_kind_for_entry(device: &ID3D12Device, kind: Kind, target: usize) -> usi
 pub(crate) fn refill_from_bg(device: &ID3D12Device, kind_idx: usize) -> bool {
     let parts = kind_from_index(kind_idx).map_or(1, parts_of);
     if parts == 1 {
-        return refill_to(device, kind_idx, 0);
+        return refill_to(device, kind_idx, 0, false);
     }
     // Each part is a call of its own, with no lock held between two: what waits
     // for one goes on before the next.
     let mut made = false;
     for part in 1..=parts {
-        if !refill_to(device, kind_idx, parts) {
+        if !refill_to(device, kind_idx, parts, false) {
             if !made {
                 let until = crate::host::now_us().saturating_add(PARTS_REFUSED_SPAN_US);
                 PARTS_REFUSED_US[kind_idx].store(until, Ordering::Relaxed);
@@ -2570,8 +2700,9 @@ pub(crate) fn refill_from_bg(device: &ID3D12Device, kind_idx: usize) -> bool {
 }
 
 /// [`refill_from_bg`]; also with room left in the pool, while it has fewer
-/// than `stock` empty heaps. The caller has set `refill_in_flight`.
-fn refill_to(device: &ID3D12Device, kind_idx: usize, stock: usize) -> bool {
+/// than `stock` empty heaps. `loading`: for a world that is about to appear.
+/// The caller has set `refill_in_flight`.
+fn refill_to(device: &ID3D12Device, kind_idx: usize, stock: usize, loading: bool) -> bool {
     let Some(kind) = kind_from_index(kind_idx) else {
         return false;
     };
@@ -2628,7 +2759,7 @@ fn refill_to(device: &ID3D12Device, kind_idx: usize, stock: usize) -> bool {
         )
     } else {
         let ok = (!low_physical_ram() && crate::alloc_bg::ram_headroom_allows(room))
-            || upload_ahead_though_short(kind, sampled_free_ram());
+            || upload_ahead_though_short(kind, sampled_free_ram(), loading);
         (ok, false)
     };
     let keep_upload = kind == Kind::Upload && crate::perf_flags::upload_heap_keep();
@@ -2864,7 +2995,7 @@ fn current_spare_budget() -> Option<SpareBudget> {
 /// pressure); host-visible kinds (`Upload`, `ReadBack`, `Shared`) are governed
 /// solely by DXGI non-local headroom.
 fn should_retain_spare_under_budget(kind: Kind, budget: Option<SpareBudget>) -> bool {
-    if kind == Kind::Brief {
+    if matches!(kind, Kind::Brief | Kind::Rays) {
         return false;
     }
     let Some(b) = budget else {
@@ -3000,8 +3131,8 @@ fn release_empty_heap_now(kind: Kind, heap: Heap) {
 }
 
 fn release_idle_heap(kind: Kind, heap: Heap) {
-    if kind == Kind::Brief {
-        retire_brief_heap(heap);
+    if matches!(kind, Kind::Brief | Kind::Rays) {
+        retire_idle_heap(kind, heap);
         return;
     }
     release_empty_heap_now(kind, heap);
@@ -3019,6 +3150,11 @@ fn take_inner(
     len: u64,
     mode: TakeMode,
 ) -> Option<(ID3D12Heap, usize, u64, bool)> {
+    // Ray tracing's own heaps are a smaller class. A future caller must not
+    // install a span larger than its heap, even on an accidental route.
+    if kind == Kind::Rays && len > RAYS_HEAP {
+        return None;
+    }
     let alloc_off_frame = off_frame_for(kind);
     let buf_commit_pool = crate::perf_flags::buf_commit_pool();
     let shared_buf_pool = crate::perf_flags::shared_buf_pool();
@@ -3085,8 +3221,9 @@ fn take_inner(
         }
         return found;
     }
-    let coalesce_active =
-        mode == TakeMode::AnyOrGrow && !crate::hitch::in_bg_alloc() && heap_make_coalesce();
+    let coalesce_active = mode == TakeMode::AnyOrGrow
+        && !crate::hitch::in_bg_alloc()
+        && (heap_make_coalesce() || (kind == Kind::Upload && upload_hold()));
     let create_and_install = |attempt: u64| -> Option<(ID3D12Heap, usize, u64, bool)> {
         let heap_size = heap_size_for(kind, len);
         let fg_create = !crate::hitch::in_bg_alloc();
@@ -3595,7 +3732,11 @@ fn should_release_empty_spare(
         bg_refill_enabled_for(k, alloc_off_frame, buf_commit_pool, shared_buf_pool)
     });
     if !managed {
-        let idle_limit = if parsed == Some(Kind::Brief) { BRIEF_IDLE } else { SPARE_IDLE };
+        let idle_limit = match parsed {
+            Some(Kind::Brief) => BRIEF_IDLE,
+            Some(Kind::Rays) => CRITICAL_SPARE_IDLE,
+            _ => SPARE_IDLE,
+        };
         return pc_under_pressure || idle.is_some_and(|d| d >= idle_limit);
     }
     if kept_one {
@@ -3981,8 +4122,8 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         if trim_pressure && parsed.is_some_and(Kind::is_card_side) {
             wm_card_bytes = wm_card_bytes.saturating_add(size);
         }
-        if parsed == Some(Kind::Brief) {
-            retire_brief_heap(h);
+        if let Some(kind @ (Kind::Brief | Kind::Rays)) = parsed {
+            retire_idle_heap(kind, h);
             continue;
         }
         if parsed == Some(Kind::Upload) && keep_upload {
@@ -4054,6 +4195,9 @@ fn retire_idle_heap(kind: Kind, heap: Heap) {
 /// `Kind::Brief` once `XIAOHU_CARD_SPLIT=1` is active and grow-ahead spares
 /// when `XIAOHU_HEAP_GROW_AHEAD` is enabled.
 pub(crate) fn second(now: Instant) {
+    if RAYS_HEAPS.load(Ordering::Relaxed) {
+        sweep_rays(&POOLS, now, |h| retire_idle_heap(Kind::Rays, h));
+    }
     if crate::perf_flags::upload_heap_keep() {
         sweep_kept_uploads(now);
     }
@@ -4246,7 +4390,8 @@ pub(crate) fn sweep_kept_uploads(now: Instant) {
     if crate::upload_keep::uses_legacy(memory) {
         return;
     }
-    let ahead = upload_ahead_though_short(Kind::Upload, free_ram);
+    let ahead = upload_ahead_though_short(Kind::Upload, free_ram, false);
+    let hold = upload_hold();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];
@@ -4258,12 +4403,14 @@ pub(crate) fn sweep_kept_uploads(now: Instant) {
                 h.empty_since = Some(now);
             }
         }
-        let due = crate::upload_keep::due_beside_one_ahead(
-            &pool.empties(now),
-            memory,
-            parts_of(Kind::Upload),
-            ahead,
-        );
+        let empties = pool.empties(now);
+        let parts = parts_of(Kind::Upload);
+        let due = if hold {
+            // (Never fewer than the one made ahead, where that is on as well.)
+            crate::upload_keep::due_with_hold(&empties, memory, parts)
+        } else {
+            crate::upload_keep::due_beside_one_ahead(&empties, memory, parts, ahead)
+        };
         let taken = pool.take_numbers(&due);
         sync_upload_empty_state(pool);
         taken
@@ -4339,7 +4486,7 @@ fn format_waited_creates_line(
         bytes >> 20,
         us as f64 / 1000.0,
         max_us as f64 / 1000.0,
-        by_kind[Kind::Card as usize] + by_kind[Kind::Brief as usize],
+        by_kind[Kind::Card as usize] + by_kind[Kind::Brief as usize] + by_kind[Kind::Rays as usize],
         by_kind[Kind::Upload as usize],
         by_kind[Kind::ReadBack as usize],
         by_kind[Kind::Shared as usize],
@@ -4562,7 +4709,29 @@ fn sweep_brief<T>(table: &Mutex<[Pool<T>; KIND_COUNT]>, now: Instant, mut retire
     }
 }
 
-/// Releases all completely empty card-side (`Card` / `GpuUpload` / `Brief`) spare heaps
+fn sweep_rays<T>(table: &Mutex<[Pool<T>; KIND_COUNT]>, now: Instant, mut retire: impl FnMut(Heap<T>)) {
+    let expired: Vec<Heap<T>> = {
+        let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = &mut pools[Kind::Rays as usize];
+        let mut out = Vec::new();
+        for slot in &mut pool.heaps {
+            let due = slot.as_ref().is_some_and(|h| {
+                h.empty()
+                    && h.empty_since
+                        .is_some_and(|since| now.saturating_duration_since(since) >= CRITICAL_SPARE_IDLE)
+            });
+            if due && let Some(h) = slot.take() {
+                out.push(h);
+            }
+        }
+        out
+    };
+    for h in expired {
+        retire(h);
+    }
+}
+
+/// Releases all completely empty card-side (`Card` / `GpuUpload` / `Brief` / `Rays`) spare heaps
 /// under `XIAOHU_VRAM_WATERMARKS` `trim_pressure`, even if no recent `put_back`
 /// ran. Never touches live or still-retiring pieces.
 pub(crate) fn trim_idle_card_spares() -> (usize, u64) {
@@ -4575,7 +4744,7 @@ pub(crate) fn trim_idle_card_spares() -> (usize, u64) {
     let released: Vec<(usize, Heap)> = {
         let mut pools = pools();
         let mut out = Vec::new();
-        for kind in [Kind::Card, Kind::GpuUpload, Kind::Brief] {
+        for kind in [Kind::Card, Kind::GpuUpload, Kind::Brief, Kind::Rays] {
             let k = kind as usize;
             for h in pools[k].take_empty_heaps(safe_retire, finished, false) {
                 out.push((k, h));
@@ -4789,12 +4958,12 @@ pub(crate) fn placed_buffer_initial_state(
     match kind {
         Kind::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
         Kind::ReadBack => D3D12_RESOURCE_STATE_COPY_DEST,
-        Kind::Card | Kind::Brief
+        Kind::Card | Kind::Brief | Kind::Rays
             if requested == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE =>
         {
             requested
         }
-        Kind::Card | Kind::Brief | Kind::Shared | Kind::GpuUpload => D3D12_RESOURCE_STATE_COMMON,
+        Kind::Card | Kind::Brief | Kind::Rays | Kind::Shared | Kind::GpuUpload => D3D12_RESOURCE_STATE_COMMON,
     }
 }
 
@@ -4912,9 +5081,14 @@ fn buffer_placed(
     flags: D3D12_RESOURCE_FLAGS,
     mode: TakeMode,
 ) -> Option<(ID3D12Resource, bool)> {
-    buffer_placed_with(device, kind, pool, size, state, flags, |len| {
-        take_inner(device, kind, len, mode)
+    let len = shared_pool_slice_len(size)?;
+    let small = RAYS_HEAPS.load(Ordering::Relaxed);
+    take_rays_first(kind, pool, len, small, |actual| {
+        buffer_placed_with(device, actual, pool, size, state, flags, |len| {
+            take_inner(device, actual, len, mode)
+        })
     })
+    .map(|(_, placed)| placed)
 }
 
 #[track_caller]
@@ -5064,7 +5238,10 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let (heap, number, at, _) = take(device, kind, len)?;
+    let small = RAYS_HEAPS.load(Ordering::Relaxed);
+    let (kind, (heap, number, at, _)) = take_rays_first(kind, pool, len, small, |actual| {
+        take(device, actual, len)
+    })?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
 }
@@ -6982,7 +7159,7 @@ mod shared_buf_pool_tests {
                 released.push((kind as usize, h.heap));
             },
         );
-        assert_eq!(released, vec![(Kind::Card as usize, 0)]);
+        assert_eq!(released, vec![(Kind::Card as usize, 0), (Kind::Rays as usize, Kind::Rays as u8)]);
         assert_eq!(
             table.lock().unwrap().iter().map(|p| p.heaps.iter().flatten().count()).sum::<usize>(),
             5
@@ -7054,6 +7231,149 @@ mod shared_buf_pool_tests {
         });
         assert_eq!(retired, 1, "brief spare must expire at 30 s outside the pool lock");
         assert!(pools.lock().unwrap()[Kind::Brief as usize].heaps[0].is_none());
+    }
+
+    #[test]
+    fn rays_heaps_defaults_off_and_supports_on_and_auto() {
+        assert_eq!(rays_heaps_mode_in(None), RaysHeapsMode::Off);
+        for off in ["", " ", "0", "off", "false", "no", "\"0\"", "unknown"] {
+            assert_eq!(rays_heaps_mode_in(Some(off.as_ref())), RaysHeapsMode::Off, "{off}");
+        }
+        for on in ["1", "on", "true", "yes", " 1 ", "\"on\""] {
+            assert_eq!(rays_heaps_mode_in(Some(on.as_ref())), RaysHeapsMode::On, "{on}");
+        }
+        for auto in ["auto", "AUTO", " auto ", "\"auto\""] {
+            assert_eq!(rays_heaps_mode_in(Some(auto.as_ref())), RaysHeapsMode::Auto, "{auto}");
+        }
+        for (mode, dedicated, on) in [
+            (RaysHeapsMode::Off, 8 << 30, false),
+            (RaysHeapsMode::Off, 16 << 30, false),
+            (RaysHeapsMode::On, 8 << 30, true),
+            (RaysHeapsMode::On, 16 << 30, true),
+            (RaysHeapsMode::On, 0, true),
+            (RaysHeapsMode::Auto, 4 << 30, true),
+            (RaysHeapsMode::Auto, 8 << 30, true),
+            (RaysHeapsMode::Auto, SMALL_CARD - 1, true),
+            (RaysHeapsMode::Auto, SMALL_CARD, false),
+            (RaysHeapsMode::Auto, 16 << 30, false),
+            (RaysHeapsMode::Auto, 0, false),
+        ] {
+            assert_eq!(rays_heaps_for(mode, dedicated), on, "{mode:?} {dedicated}");
+        }
+    }
+
+    #[test]
+    fn only_small_pieces_of_ray_tracing_are_cut_from_its_own_heaps() {
+        use crate::hostmem::Pool as For;
+        let asks = |kind, pool, len, small, refused: Option<Kind>| {
+            let mut asked = Vec::new();
+            let got = take_rays_first(kind, pool, len, small, |kind| {
+                asked.push(kind);
+                (Some(kind) != refused).then_some(())
+            });
+            (got.map(|(kind, ())| kind), asked)
+        };
+        for len in [STEP, 1 << 20, RAYS_MOST] {
+            assert_eq!(asks(Kind::Card, For::RayTracing, len, true, None), (Some(Kind::Rays), vec![Kind::Rays]));
+            assert_eq!(asks(Kind::Card, For::RayTracing, len, false, None), (Some(Kind::Card), vec![Kind::Card]));
+        }
+        // Larger ones, and others' pieces, lie where they did.
+        assert_eq!(
+            asks(Kind::Card, For::RayTracing, RAYS_MOST + STEP, true, None),
+            (Some(Kind::Card), vec![Kind::Card])
+        );
+        for kind in ALL_KINDS {
+            for pool in crate::hostmem::POOLS {
+                if (kind, pool) != (Kind::Card, For::RayTracing) {
+                    assert_eq!(asks(kind, pool, STEP, true, None), (Some(kind), vec![kind]), "{pool:?}");
+                }
+            }
+        }
+        // None to be had: the card's heaps, and the piece is known as theirs, to go back there.
+        let refused = Some(Kind::Rays);
+        assert_eq!(
+            asks(Kind::Card, For::RayTracing, STEP, true, refused),
+            (Some(Kind::Card), vec![Kind::Rays, Kind::Card])
+        );
+        assert!(heap_size_for(Kind::Rays, STEP) >= 2 * RAYS_MOST, "a heap takes two of the largest");
+    }
+
+    #[test]
+    fn rays_spares_cap_at_one_large_spare_and_sweep_after_five_seconds_outside_lock() {
+        use std::sync::{Arc, Weak};
+        assert_eq!(empties_kept(Some(Kind::Rays), false, 0), RAYS_SPARES);
+        assert_eq!(RAYS_SPARES as u64 * RAYS_HEAP, HEAP);
+        assert_eq!(Kind::Rays.place(), crate::hostmem::Place::Card);
+        assert!(!should_retain_spare_under_budget(Kind::Rays, None));
+        assert_eq!(
+            placed_buffer_initial_state(Kind::Rays, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE),
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+        );
+        assert_eq!(
+            placed_buffer_initial_state(Kind::Rays, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            D3D12_RESOURCE_STATE_COMMON
+        );
+        assert!(!should_release_empty_spare(
+            Kind::Rays as usize,
+            Some(CRITICAL_SPARE_IDLE - Duration::from_millis(1)),
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+        ));
+        assert!(should_release_empty_spare(
+            Kind::Rays as usize,
+            Some(CRITICAL_SPARE_IDLE),
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+        ));
+
+        struct Probe(Weak<Mutex<[Pool<Probe>; KIND_COUNT]>>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let Some(pools) = self.0.upgrade() else { return };
+                assert!(pools.try_lock().is_ok(), "heap dropped under the pool lock");
+            }
+        }
+        let pools = Arc::new(Mutex::new([const { Pool::new() }; KIND_COUNT]));
+        let start = Instant::now();
+        {
+            let mut table = pools.lock().unwrap();
+            for busy in [true, false, false] {
+                let mut slots = HeapSlots::new(RAYS_HEAP);
+                if busy {
+                    let _ = slots.cut(0, RAYS_HEAP, STEP);
+                }
+                table[Kind::Rays as usize].heaps.push(Some(Heap {
+                    heap: Probe(Arc::downgrade(&pools)),
+                    slots,
+                    empty_since: (!busy).then_some(start),
+                    pregrown: false,
+                }));
+            }
+        }
+        let mut retired = 0usize;
+        sweep_rays(&pools, start + CRITICAL_SPARE_IDLE - Duration::from_millis(1), |heap| {
+            drop(heap);
+            retired += 1;
+        });
+        assert_eq!(retired, 0, "rays spare must not expire before 5 s");
+        sweep_rays(&pools, start + CRITICAL_SPARE_IDLE, |heap| {
+            drop(heap);
+            retired += 1;
+        });
+        assert_eq!(retired, 2, "only empty rays spares expire at 5 s outside the pool lock");
+        assert!(pools.lock().unwrap()[Kind::Rays as usize].heaps[0].is_some());
+        assert!(pools.lock().unwrap()[Kind::Rays as usize].heaps[1].is_none());
+        assert!(pools.lock().unwrap()[Kind::Rays as usize].heaps[2].is_none());
     }
 
     #[test]
@@ -7836,6 +8156,8 @@ mod shared_buf_pool_tests {
     fn threads_make_their_own_heaps_unless_asked_otherwise() {
         let asked = ["XIAOHU_HEAP_MAKE_COALESCE", "VICTORY_HEAP_MAKE_COALESCE"].iter().any(|n| std::env::var_os(n).is_some());
         assert!(asked || !heap_make_coalesce());
+        let asked = ["XIAOHU_UPLOAD_HEAP_HOLD", "VICTORY_UPLOAD_HEAP_HOLD"].iter().any(|n| std::env::var_os(n).is_some());
+        assert!(asked || !upload_hold());
     }
 
     #[test]

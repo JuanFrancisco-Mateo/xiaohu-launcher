@@ -15,8 +15,9 @@ Present traces of 64 runs of 24 and 25 December 2026, 234,597 ticks and 622,501 
 Two layers of 96 (the second added to the first) and a straight way round both, 14,382 weights
 of 8 bits, 17 KB.
 
-Not in it: cutscenes, runs with a frame rate limit of 30, runs that recorded pictures. One
-graphics card, one processor, one preset, frame generation at 2x with few exceptions. No data
+Not in it: cutscenes, runs with a frame rate limit of 30, runs that recorded pictures. (With a limit
+that is reached the network rests in the game too: the card waits then, and the limit's clock says
+when a picture is due.) One graphics card, one processor, one preset, frame generation at 2x with few exceptions. No data
 of players. The network's weights never change in the game, and nothing is sent anywhere.
 
 **Other PCs.** What hangs on the processor, a frame's way from the tick to its sending and its
@@ -65,9 +66,10 @@ often far off; that was so for 83 % and 92 % of the ticks. The jumps are picked 
 time (over 10 % off the median of the last 2 s), which nobody knows beforehand, so a forecast
 that is always a little too high looks good there: do not judge by that column alone.
 
-These runs also served to choose the network. **Nothing has been measured in the game yet**:
-not the delay between hand and screen, not the evenness, not the frame rate, and no other card.
-By a simulation of the hold even a perfect forecast shortens the delay by about half a
+These runs also served to choose the network. **What the network adds has not been measured in the
+game**: not the delay between hand and screen, not the evenness, not the frame rate, and no other
+card. (Seen in half a minute of play on 27 December 2026: used for 1,142 of 1,576 ticks, off by 0.54
+to 1.18 ms where the rule was off by 0.54 to 1.29.) By a simulation of the hold even a perfect forecast shortens the delay by about half a
 millisecond only. In the engine a step takes 0.7 us, 2 to 4 us with cold caches; the inputs and
 the last layer come on top. The ignored `forecast_time` test times a simulated tick,
 including scoring and learning, both with and without a second question after a

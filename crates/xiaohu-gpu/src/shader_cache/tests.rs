@@ -67,6 +67,7 @@ fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> Settings
         native_f16: false,
         host_f32tof16: false,
         barycentrics_emulated: false,
+        double_sums_counted: false,
         early_depth_recover: false,
         extra_shader_fixes: false,
         sun_tile_pack: false,
@@ -114,6 +115,8 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
         "XIAOHU_USER_TABLE_WORDS",
         "XIAOHU_SHIFT_WORDS",
         "XIAOHU_WIDE_JOINS_ANY_GROUP",
+        "XIAOHU_LOW_LIGHT_HISTORY",
+        "VICTORY_LOW_LIGHT_HISTORY",
     ];
     let got = collect_extra_switches(&names, |name| match name {
         "XIAOHU_SHADER_OPT" => Some(OsString::from("0")),
@@ -134,13 +137,19 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
         "XIAOHU_USER_TABLE_WORDS" => Some(OsString::from("1")),
         "XIAOHU_SHIFT_WORDS" => Some(OsString::from("1")),
         "XIAOHU_WIDE_JOINS_ANY_GROUP" => Some(OsString::from("1")),
+        "XIAOHU_LOW_LIGHT_HISTORY" => Some(OsString::from("1")),
+        "VICTORY_LOW_LIGHT_HISTORY" => Some(OsString::from("1")),
         "XIAOHU_NAN_SCRUB" => Some(OsString::from("")),
         _ => None,
     });
     assert!(xiaohu_shader::SWITCHES.contains(&"XIAOHU_WIDE_JOINS_ANY_GROUP"));
+    assert!(xiaohu_shader::SWITCHES.contains(&"XIAOHU_LOW_LIGHT_HISTORY"));
+    assert!(xiaohu_shader::SWITCHES.contains(&"VICTORY_LOW_LIGHT_HISTORY"));
     assert_eq!(got.len(), 1);
     assert_eq!(got.get("XIAOHU_NAN_SCRUB").map(Vec::as_slice), Some(&[][..]));
     assert!(!got.contains_key("XIAOHU_WIDE_JOINS_ANY_GROUP"));
+    assert!(!got.contains_key("XIAOHU_LOW_LIGHT_HISTORY"));
+    assert!(!got.contains_key("VICTORY_LOW_LIGHT_HISTORY"));
     assert!(!got.contains_key("XIAOHU_TESS_MESH_FIX"));
     assert!(!got.contains_key("XIAOHU_USER_DATA_DENSE"));
     assert!(!got.contains_key("XIAOHU_USER_TABLE_WORDS"));
@@ -183,6 +192,10 @@ fn canonical_settings_digest_changes_on_effective_settings_and_extra_switches() 
     let mut bary = base;
     bary.barycentrics_emulated = true;
     assert_ne!(settings_digest_from(&bary), base_digest);
+
+    let mut counted = base;
+    counted.double_sums_counted = true;
+    assert_ne!(settings_digest_from(&counted), base_digest);
 
     let mut early_depth = base;
     early_depth.early_depth_recover = true;

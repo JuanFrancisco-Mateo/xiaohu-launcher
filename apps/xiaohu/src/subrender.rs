@@ -202,10 +202,16 @@ fn one_shot_call(back: usize) -> [u8; 5] {
 
 /// `XIAOHU_KEEP_ONE_SHOT_YIELD` (alias `VICTORY_KEEP_ONE_SHOT_YIELD`, default off): the
 /// title's update thread and a recording task keep their processor where the title gives
-/// it away once in the middle of a frame (`waits::ONE_SHOT_YIELDS`). Called before any
-/// title thread runs; nothing in the image is changed.
+/// it away once in the middle of a frame (`waits::ONE_SHOT_YIELDS`). On with
+/// `XIAOHU_FEW_CORES_WAITS` where the game has few cores: with every processor taken there is
+/// always somebody to give it to. Called before any title thread runs; nothing in the image is
+/// changed.
 pub(crate) fn keep_one_shot_yields(blake3_hex: &str, base: usize) {
-    if !xiaohu_core::switch::on_either("XIAOHU_KEEP_ONE_SHOT_YIELD", "VICTORY_KEEP_ONE_SHOT_YIELD") {
+    if !xiaohu_core::few_cores::on_or_few(
+        "XIAOHU_KEEP_ONE_SHOT_YIELD",
+        "VICTORY_KEEP_ONE_SHOT_YIELD",
+        xiaohu_core::few_cores::Group::Waits,
+    ) {
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_HASH) {

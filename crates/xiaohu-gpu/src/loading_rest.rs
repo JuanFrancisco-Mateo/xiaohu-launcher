@@ -66,6 +66,17 @@ pub unsafe fn watch(at: usize) {
     SCREEN.store(at, Relaxed);
 }
 
+/// Whether the title's loading-screen byte is currently non-zero.
+/// Returns `false` when no address has been registered via [`watch`].
+pub(crate) fn is_loading_screen() -> bool {
+    let screen = SCREEN.load(Relaxed);
+    if screen == 0 {
+        return false;
+    }
+    // SAFETY: readable for the run (`watch`); the title writes the byte in one piece.
+    unsafe { (screen as *const u8).read_volatile() != 0 }
+}
+
 /// What the presents have shown so far.
 struct Rest {
     /// The pass of the last world drawn, and when it was seen.

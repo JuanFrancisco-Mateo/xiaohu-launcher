@@ -272,13 +272,16 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Extra("ray_tracing"),
     Page0Item::Extra("dlss_rr_shadows"),
     Page0Item::Extra("steady_shadows"),
+    Page0Item::Extra("indoor_light"),
     Page0Item::Extra("reflection_rays"),
     Page0Item::Extra("room_light"),
     Page0Item::Opt("exposure"),
+    Page0Item::Extra("color_filter"),
     Page0Item::Opt("texture_detail"),
     Page0Item::Opt("aniso_16"),
     Page0Item::Extra("graphics_preset"),
     Page0Item::Extra("performance_preset"),
+    Page0Item::Extra("radeon_fast"),
     Page0Item::Action(Action::RestoreLegacyPreset),
     Page0Item::Section("menu.section.framegen"),
     Page0Item::Opt("frame_generation"),
@@ -655,7 +658,9 @@ fn idle_note(
         "even_frames" | "fg_by_load" if maker != FrameMaker::Ours => Some("status.streamline_makes_frames"),
         // (Where a start changes it, the row says that: `Opt::when`.)
         "frame_generator" if maker == FrameMaker::StreamlineAlways => Some("status.streamline_makes_frames"),
-        "steady_shadows" | "reflection_rays" if !ray_tracing => Some("status.refl_calm_no_rt"),
+        "steady_shadows" | "indoor_light" | "reflection_rays" if !ray_tracing => Some("status.refl_calm_no_rt"),
+        // Less runs than was asked for at the start.
+        "reflection_rays" => xiaohu_gpu::reflections::less(),
         "room_light" if ray_tracing => Some("status.only_without_rt"),
         // One generated to each frame: 2x.
         "even_frames" if frame_generation != Some(1.0) && generated != 1 => Some("status.only_at_2x"),
@@ -675,6 +680,7 @@ fn entries_of(s: &State, layout: &[Page0Item]) -> Vec<Entry> {
                     out.push(Entry::Opt(i));
                 }
             }
+            Page0Item::Extra("radeon_fast") if !cfg!(test) && !xiaohu_gpu::selected_is_radeon() => {}
             Page0Item::Extra(key) => {
                 if let Some(i) = find_extra(s, key) {
                     out.push(Entry::Extra(i));
@@ -2385,7 +2391,7 @@ fn forget_saved_choices(s: &mut State) {
         }
     }
     for ex in s.extras.iter().filter(|ex| !is_own_work(ex.def)) {
-        let default = ex.def.default_idx;
+        let default = ex.def.default_here();
         if s.file.get(ex.def.key).is_some_and(|v| super::parse_extra(ex.def, v) != Some(default)) {
             s.file.set_in_section(ex.def.key, ex.def.choices[default].0, "xiaohu");
         }
@@ -2423,7 +2429,7 @@ fn reset_all_settings(s: &mut State) {
             continue;
         }
         s.extras[i].env_fixed = None;
-        let def_idx = s.extras[i].def.default_idx;
+        let def_idx = s.extras[i].def.default_here();
         // A window an older version left in the files is no choice of the row's (`super::window_of_old`), but
         // it is not the default either.
         let old_window = s.extras[i].def.key == "display_mode"
@@ -3381,12 +3387,13 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
 fn extra_icon(key: &str) -> MenuIcon {
     match key {
         "dlss_preset" => MenuIcon::Cube,
-        "ray_tracing" | "dlss_rr_shadows" | "steady_shadows" | "room_light" => MenuIcon::Sun,
+        "ray_tracing" | "dlss_rr_shadows" | "steady_shadows" | "indoor_light" | "room_light" => MenuIcon::Sun,
         "reflection_rays" => MenuIcon::Spark,
+        "color_filter" => MenuIcon::Sun,
         "even_frames" | "fg_by_load" | "adaptive_frame" | "neural_forecast" => MenuIcon::Wave,
         "skip_hidden" | "phone_photos" | "camera_suite" => MenuIcon::Eye,
         "tune_pc" => MenuIcon::StarGear,
-        "graphics_preset" | "steady_fps" | "fast_detail" | "road_ahead" | "console_pace" => MenuIcon::Gauge,
+        "graphics_preset" | "radeon_fast" | "steady_fps" | "fast_detail" | "road_ahead" | "console_pace" => MenuIcon::Gauge,
         "skip_intro" | "load_tip" | "saved_place" => MenuIcon::Bolt,
         "fresh_autosave" => MenuIcon::Export,
         "hdr" | "hdr_peak" | "hdr_paper_white" => MenuIcon::Spark,
@@ -6990,7 +6997,7 @@ mod swallow_tests {
         let idle_note = |key: &str, ray_tracing: bool, frame_generation: Option<f64>, generated: u32| {
             super::idle_note(key, ray_tracing, frame_generation, generated, FrameMaker::Ours)
         };
-        for key in ["steady_shadows", "reflection_rays"] {
+        for key in ["steady_shadows", "indoor_light", "reflection_rays"] {
             assert_eq!(idle_note(key, false, None, 0), Some("status.refl_calm_no_rt"));
             assert_eq!(idle_note(key, true, None, 0), None);
         }

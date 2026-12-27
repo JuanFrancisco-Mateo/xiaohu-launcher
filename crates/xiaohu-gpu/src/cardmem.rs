@@ -252,7 +252,11 @@ impl Figures {
     ///   card to 50%.
     /// - Under shared-GPU (`>= 85%`) or OS-commit (`< 2 GiB`) pressure
     ///   ([`shared_or_commit_tight`]), trims tighten by [`TIGHT_TRIM_EXTRA`].
+    /// - On small cards with [`COUNT_ONCE_SWITCH`]: [`target_counted_once`].
     pub(crate) fn target(&self) -> u64 {
+        if counts_once(self.budget) {
+            return target_counted_once(self.budget, margin_least(), fg_asks_now(), shared_or_commit_tight());
+        }
         target_for_with_large_fg(
             self.budget,
             margin_least(),
@@ -345,20 +349,21 @@ impl BudgetSmoother {
     }
 }
 
+/// The small cards' headroom as the player set it, in MiB.
+fn small_card_overhead_asked() -> Option<u64> {
+    ["XIAOHU_SMALL_CARD_HEADROOM_MB", "VICTORY_SMALL_CARD_HEADROOM_MB"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|v| !v.trim().is_empty())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
 /// Configured small-card unaccounted overhead (`VICTORY_SMALL_CARD_HEADROOM_MB`
 /// / `XIAOHU_SMALL_CARD_HEADROOM_MB`, default `512 MiB`, `0` turns it off).
 fn small_card_overhead() -> u64 {
     static OVERHEAD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *OVERHEAD.get_or_init(|| {
-        let raw = std::env::var("XIAOHU_SMALL_CARD_HEADROOM_MB")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("VICTORY_SMALL_CARD_HEADROOM_MB")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            });
-        match raw.as_deref().and_then(|v| v.trim().parse::<u64>().ok()) {
+        match small_card_overhead_asked() {
             Some(mb) => {
                 let bytes = mb.min(2048) << 20;
                 tracing::info!(
@@ -493,6 +498,70 @@ pub(crate) fn streamline_counts() -> bool {
         tracing::info!(on, "card memory: room is kept for Streamline's frame generation too (XIAOHU_SL_FG_ROOM)");
         on
     })
+}
+
+/// `XIAOHU_CARD_COUNT_ONCE` (alias `VICTORY_CARD_COUNT_ONCE`), off until its
+/// run: what a small card (a budget under [`SMALL_CARD_BUDGET`]) keeps free is
+/// counted once.
+///
+/// The use a target is held against ([`Figures::used`]) is the system's count,
+/// and it has the driver's memory, DLSS's and the swap chain's in it:
+/// [`small_card_overhead`] takes 512 MB off for them a second time. Frame
+/// generation's memory is in it too once it is made, and [`fg_headroom_now`]
+/// keeps as much again free beside it. So an 8 GB card with DLSS frame
+/// generation aims at some 730 MB under its budget. In the logs of players with
+/// such cards it was hardly ever there: past its target it has its textures
+/// thinned ([`Pressure`]) and keeps none, with hundreds of MB free.
+const COUNT_ONCE_SWITCH: &str = "XIAOHU_CARD_COUNT_ONCE";
+const COUNT_ONCE_SWITCH_ALIAS: &str = "VICTORY_CARD_COUNT_ONCE";
+
+/// What each generator asks to find free on this card, by its index, where
+/// [`COUNT_ONCE_SWITCH`] is on; `None` where it is off.
+static COUNT_ONCE: OnceLock<Option<[u64; 3]>> = OnceLock::new();
+
+/// Reads [`COUNT_ONCE_SWITCH`] once the card is known. A headroom the player set
+/// by hand keeps the rule it was set for.
+pub(crate) fn init_count_once() {
+    COUNT_ONCE.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either(COUNT_ONCE_SWITCH, COUNT_ONCE_SWITCH_ALIAS).unwrap_or(false)
+            && small_card_overhead_asked().is_none();
+        let own_mb = crate::dxgi::selected_adapter().map_or(0, |a| a.dedicated_vram_mb);
+        let asks = crate::dlssfg::vram_headroom_of_card(own_mb);
+        tracing::info!(
+            on,
+            card_vram_mb = own_mb,
+            fg_asks_mb = ?asks.map(|b| b >> 20),
+            "card memory: what a small card keeps free is counted once (XIAOHU_CARD_COUNT_ONCE)"
+        );
+        on.then_some(asks)
+    });
+}
+
+/// Whether the target for `budget` is [`target_counted_once`].
+fn counts_once(budget: u64) -> bool {
+    budget < SMALL_CARD_BUDGET && matches!(COUNT_ONCE.get(), Some(Some(_)))
+}
+
+/// What frame generation asks to find free while it is wanted, whether it is
+/// made already, has stepped aside or is still to be made.
+fn fg_asks_now() -> u64 {
+    let (generator, each) = crate::dlssfg::reserved_each();
+    let asks = COUNT_ONCE.get().copied().flatten().unwrap_or_default();
+    if each == 0 { 0 } else { asks[generator.index()] }
+}
+
+/// The target of a small card with [`COUNT_ONCE_SWITCH`]: the budget less the
+/// margin larger cards have too, or less what frame generation asks to find
+/// free (`fg_asks`) where that is more. At the target it has that, so one that
+/// had to step aside comes back when the use is back at it.
+fn target_counted_once(budget: u64, margin_floor: u64, fg_asks: u64, tight: bool) -> u64 {
+    let free = (budget / 32).max(margin_floor).max(fg_asks);
+    let target = budget.saturating_sub(free).max((budget / 2).max(1024 << 20).min(budget));
+    if tight {
+        target.saturating_sub(TIGHT_TRIM_EXTRA).max((budget / 2).min(target))
+    } else {
+        target
+    }
 }
 
 /// Lower DXGI local-VRAM budget bound (inclusive, in MiB) for the automatic
@@ -738,6 +807,12 @@ fn target_for(
     target_for_with_large_fg(budget, margin_floor, small_overhead, fg_headroom, tight, false)
 }
 
+/// The ceiling for copies on a card held to `target`: four fifths of it, and
+/// the textures' `reserve` stays free.
+fn place_limit_under(target: u64, reserve: u64) -> u64 {
+    (target / 10 * 8).min(target.saturating_sub(reserve))
+}
+
 /// Pure copy-placement ceiling for [`may_place`]:
 /// - On 12-24 GB cards without shared/commit pressure: unchanged `budget * 8 / 10`.
 /// - On small cards (`< 7.5 GiB`) or under shared/commit pressure: respects
@@ -763,7 +838,7 @@ fn place_limit_for_with_card12(
             tight,
             fg_in_large,
         );
-        (target / 10 * 8).min(target.saturating_sub(f.reserve()))
+        place_limit_under(target, f.reserve())
     } else {
         f.budget / 10 * 8
     }
@@ -2376,10 +2451,14 @@ fn shortage(refused: u64, for_budget: u64, grows: bool) -> u64 {
 
 /// The room under the target the streamed pool could still fill: the card's,
 /// and the free space of the textures' heaps, which are on the card already and
-/// take the next textures. The allocator's one spare heap is not counted.
+/// take the next textures. The allocator's one spare heap is not counted, and
+/// the [`Figures::reserve`] stays: past it kept textures go for the next ones
+/// (`crate::mips` `Store::trim`), and at the target itself textures are thinned,
+/// which is what a larger pool is there to end. It also takes up what the
+/// figures do not tell: free space no texture fits into, and loads on their way.
 fn pool_growth_room(f: Figures, [heaps, taken]: [u64; 2], spare: u64) -> u64 {
     let free = heaps.saturating_sub(taken).saturating_sub(spare);
-    f.target().saturating_add(free).saturating_sub(f.used)
+    f.target().saturating_add(free).saturating_sub(f.used.saturating_add(f.reserve()))
 }
 
 fn pool_milli_for(used: u64, budget: u64) -> u64 {
@@ -2632,6 +2711,7 @@ fn current_placed_bytes(placed: &impl PlacedWord, expected_look: u64) -> Option<
 fn active_place_limit_with_pending(s: Snapshot, used_before_request: u64, pending_pc: u64) -> u64 {
     let normal = match place_limit_pct_override() {
         Some(pct) => (u128::from(s.local.budget) * u128::from(pct) / 100) as u64,
+        None if counts_once(s.local.budget) => place_limit_under(s.local.target(), s.local.reserve()),
         None => place_limit_for_with_card12(
             s.local,
             margin_least(),
@@ -4162,6 +4242,39 @@ mod tests {
     }
 
     #[test]
+    fn a_small_card_that_counts_once_aims_at_its_margin_or_at_what_frame_generation_asks() {
+        // An RTX 5060: 7,895 MB of its own, a budget of 7,127 with nothing else open.
+        let budget = 7_127 * MIB;
+        let once = |fg, tight| target_counted_once(budget, MARGIN_LEAST, fg, tight) / MIB;
+        let now = |fg| target_for(budget, MARGIN_LEAST, SMALL_CARD_OVERHEAD_DEFAULT_MB * MIB, fg, false) / MIB;
+        assert_eq!((now(0), once(0, false)), (6_615, 6_904));
+        // DLSS at 2x: 512 are kept beside its own memory now; it asks for 384.
+        assert_eq!((now(512 * MIB), once(384 * MIB, false)), (6_392, 6_743));
+        assert_eq!(budget / MIB - once(384 * MIB, false), 384);
+        // FSR and MVFG today: by the generator (NVIDIA), and as DLSS (AMD, Intel).
+        assert_eq!((now(160 * MIB), now(512 * MIB)), (6_615, 6_392));
+        // Short of shared memory or of commit: as much lower as ever.
+        assert_eq!(once(0, true), 6_904 - 256);
+
+        // 6 GB, a budget of 5,152: FSR and MVFG ask for no more than the margin.
+        let small = |fg| target_counted_once(5_152 * MIB, MARGIN_LEAST, fg, false) / MIB;
+        assert_eq!((small(0), small(160 * MIB), small(384 * MIB)), (4_991, 4_991, 4_768));
+        // Never under half the budget or 1 GB, nor past the budget.
+        assert_eq!(target_counted_once(600 * MIB, MARGIN_LEAST, 384 * MIB, false), 600 * MIB);
+        assert_eq!(target_counted_once(2_100 * MIB, MARGIN_LEAST, 1_500 * MIB, false), 1_050 * MIB);
+        assert_eq!(target_counted_once(0, MARGIN_LEAST, 384 * MIB, true), 0);
+    }
+
+    #[test]
+    fn counting_once_is_off_unless_asked_and_for_small_cards_alone() {
+        // Nothing read the switch in this process: no card, whatever its size.
+        assert!(!counts_once(7_127 * MIB));
+        assert!(!counts_once(11_242 * MIB));
+        let f = Figures { budget: 7_127 * MIB, system: 7_127 * MIB, used: 0 };
+        assert_eq!(place_limit_under(f.target(), f.reserve()), f.target() / 10 * 8);
+    }
+
+    #[test]
     fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
         let gb = |n: u64| n << 30;
         // A native Windows 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
@@ -4419,13 +4532,19 @@ mod tests {
 
     #[test]
     fn free_space_in_the_texture_heaps_is_room_but_for_the_spare_heap() {
-        let f = local_sample(8 * SPARE_GB, 7936 * SPARE_MB).local;
-        assert_eq!(f.target(), 7936 * SPARE_MB);
+        // The reserve of this card, 512 MB, stays under its target.
+        let f = local_sample(8 * SPARE_GB, 7424 * SPARE_MB).local;
+        assert_eq!((f.target(), f.reserve()), (7936 * SPARE_MB, 512 * SPARE_MB));
         assert_eq!(pool_growth_room(f, [0, 0], 64 * SPARE_MB), 0);
         assert_eq!(pool_growth_room(f, [1000 * SPARE_MB, 700 * SPARE_MB], 64 * SPARE_MB), 236 * SPARE_MB);
         assert_eq!(pool_growth_room(f, [1000 * SPARE_MB, 990 * SPARE_MB], 64 * SPARE_MB), 0);
-        let over = local_sample(8 * SPARE_GB, 8000 * SPARE_MB).local;
+        let free = local_sample(8 * SPARE_GB, 7000 * SPARE_MB).local;
+        assert_eq!(pool_growth_room(free, [0, 0], 64 * SPARE_MB), 424 * SPARE_MB);
+        // Into the reserve: only what is free in the heaps past it.
+        let over = local_sample(8 * SPARE_GB, 7488 * SPARE_MB).local;
         assert_eq!(pool_growth_room(over, [1000 * SPARE_MB, 700 * SPARE_MB], 64 * SPARE_MB), 172 * SPARE_MB);
+        let at = local_sample(8 * SPARE_GB, 7936 * SPARE_MB).local;
+        assert_eq!(pool_growth_room(at, [1000 * SPARE_MB, 700 * SPARE_MB], 64 * SPARE_MB), 0);
     }
 
     /// A first budget of 0, or none, says nothing of the card: neither the 12 GB

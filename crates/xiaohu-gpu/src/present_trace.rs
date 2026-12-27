@@ -32,7 +32,9 @@
 //!   `DXGI_PRESENT_ALLOW_TEARING` zeroes `DXGI_FRAME_STATISTICS`.
 //!
 //! Producers push fixed-size records into a bounded lock-free ring buffer and
-//! NEVER block on disk I/O or fence waits. A single background thread drains
+//! NEVER block on disk I/O or fence waits. The bytes go to the file on a thread of
+//! their own ([`Behind`]): while the disk keeps a write waiting, the pictures the card
+//! finishes still get their times. A single background thread drains
 //! the ring, timestamps completed GPU fences, buffers CSV lines, flushes
 //! periodically, and flushes cleanly at exit.
 
@@ -593,7 +595,50 @@ fn open_trace_file(path: &Path) -> std::io::Result<BufWriter<File>> {
     Ok(writer)
 }
 
-fn emit_row(session: &Session, writer: &mut BufWriter<File>, row: &TraceRow, dirty: &mut bool) {
+/// The trace's file, written by a thread of its own. With the writes on the thread
+/// that notes when the card is done, 58 pictures in a row got one time, 626 ms late, on
+/// a screen that went on all the while (26 Dec 2026): a frame of 662 ms that never was.
+struct Behind {
+    to: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    writes: Option<JoinHandle<()>>,
+}
+
+impl Behind {
+    fn start(mut file: impl Write + Send + 'static, session: Arc<Session>) -> std::io::Result<Behind> {
+        let (to, from) = std::sync::mpsc::channel::<Vec<u8>>();
+        let writes = std::thread::Builder::new().name("xiaohu-present-trace-file".into()).spawn(move || {
+            for bytes in from {
+                if file.write_all(&bytes).and_then(|()| file.flush()).is_err() {
+                    session.write_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })?;
+        Ok(Behind { to: Some(to), writes: Some(writes) })
+    }
+}
+
+impl Write for Behind {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let sent = self.to.as_ref().is_some_and(|to| to.send(bytes.to_vec()).is_ok());
+        if sent { Ok(bytes.len()) } else { Err(std::io::ErrorKind::BrokenPipe.into()) }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Everything given to it is in the file when it is gone.
+impl Drop for Behind {
+    fn drop(&mut self) {
+        self.to = None;
+        if let Some(writes) = self.writes.take() {
+            let _ = writes.join();
+        }
+    }
+}
+
+fn emit_row(session: &Session, writer: &mut impl Write, row: &TraceRow, dirty: &mut bool) {
     match write_csv_row(writer, session.qpc_hz, row) {
         Ok(()) => {
             *dirty = true;
@@ -624,7 +669,13 @@ fn emit_row(session: &Session, writer: &mut BufWriter<File>, row: &TraceRow, dir
     }
 }
 
-fn writer_loop(session: Arc<Session>, mut writer: BufWriter<File>) {
+fn writer_loop(session: Arc<Session>, mut writer: impl Write) {
+    {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        // It sleeps nearly always, and a time it notes late is a wrong one.
+        // SAFETY: the pseudo-handle of this thread.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    }
     let mut pending: VecDeque<TraceRow> = VecDeque::with_capacity(MAX_PENDING_GPU);
     let mut armed_seq: u64 = 0;
     let mut dirty = false;
@@ -778,10 +829,12 @@ pub fn init() {
         }
     };
     let thread_session = Arc::clone(&session);
-    match std::thread::Builder::new()
-        .name("xiaohu-present-trace".into())
-        .spawn(move || writer_loop(thread_session, writer))
-    {
+    let started = Behind::start(writer, Arc::clone(&session)).and_then(|file| {
+        std::thread::Builder::new()
+            .name("xiaohu-present-trace".into())
+            .spawn(move || writer_loop(thread_session, BufWriter::with_capacity(64 * 1024, file)))
+    });
+    match started {
         Ok(handle) => {
             let _ = SESSION.set(session);
             *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -1054,6 +1107,33 @@ mod tests {
         assert_eq!(meta.or_tick(5).or_tick(7).tick_qpc, 5);
     }
 
+    /// A disk that keeps every write waiting holds up neither who writes nor a byte.
+    #[test]
+    fn a_slow_file_holds_nobody_up_and_gets_everything() {
+        struct Slow(Arc<Mutex<Vec<u8>>>);
+        impl Write for Slow {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(40));
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let session = Arc::new(Session::new(PathBuf::from("none"), 10_000_000, 64).unwrap());
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let mut behind = Behind::start(Slow(Arc::clone(&got)), Arc::clone(&session)).unwrap();
+        let begun = Instant::now();
+        for n in 0..20u8 {
+            behind.write_all(&[n]).unwrap();
+        }
+        assert!(begun.elapsed() < Duration::from_millis(400), "20 writes of 40 ms each");
+        drop(behind);
+        assert_eq!(*got.lock().unwrap(), (0..20).collect::<Vec<u8>>());
+        assert_eq!(session.write_errors.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn background_session_writes_and_flushes_all_rows_in_order() {
         let dir = std::env::temp_dir().join(format!(
@@ -1065,6 +1145,7 @@ mod tests {
         let writer = open_trace_file(&path).unwrap();
         let session = Arc::new(Session::new(path.clone(), 10_000_000, 64).unwrap());
         let bg = Arc::clone(&session);
+        let writer = BufWriter::with_capacity(64 * 1024, Behind::start(writer, Arc::clone(&session)).unwrap());
         let handle = std::thread::spawn(move || writer_loop(bg, writer));
 
         for i in 1..=20u64 {

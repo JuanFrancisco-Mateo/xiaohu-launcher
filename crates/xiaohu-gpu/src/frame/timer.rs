@@ -26,14 +26,15 @@ static LAST_REPORT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the reusable per-thread high-resolution waitable deadline timer is
 /// enabled (`XIAOHU_FRAME_WAITABLE_TIMER` / `VICTORY_FRAME_WAITABLE_TIMER`,
-/// default OFF).
+/// default OFF; on with `XIAOHU_FEW_CORES_WAITS` where the game has few cores,
+/// where 2 ms of spinning a frame are a processor the frame's threads lack).
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::perf_flags::opt_in_with_alias(
-            "XIAOHU_FRAME_WAITABLE_TIMER",
-            "VICTORY_FRAME_WAITABLE_TIMER",
-        );
+        const SWITCH: &str = "XIAOHU_FRAME_WAITABLE_TIMER";
+        const ALIAS: &str = "VICTORY_FRAME_WAITABLE_TIMER";
+        let on = crate::perf_flags::opt_in_with_alias(SWITCH, ALIAS)
+            || xiaohu_core::few_cores::on_or_few(SWITCH, ALIAS, xiaohu_core::few_cores::Group::Waits);
         tracing::info!(
             on,
             spin_tail_us = HIGH_RES_SPIN_TAIL.as_micros() as u64,

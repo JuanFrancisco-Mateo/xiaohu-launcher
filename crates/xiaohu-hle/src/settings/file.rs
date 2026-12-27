@@ -295,9 +295,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
         }
         "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
         "static samplers and pipelines are built with this setting at start" => "setting.start_reason.aniso_16",
-        "the title takes the value while it runs, but draws with it only once its renderer's resources are made again" => {
-            "setting.start_reason.rt_local_shadows"
-        }
+        xiaohu_game::settings::MADE_AT_THE_START => "setting.start_reason.rt_local_shadows",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "the weather cycle is patched once before the title runs" => "setting.start_reason.weather",

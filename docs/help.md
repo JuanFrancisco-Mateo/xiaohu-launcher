@@ -15,6 +15,17 @@ Press **F1** (or **F10**, or **View + Menu** on a controller) in-game to open th
 
 ---
 
+## Let the launcher choose
+
+You need not know the settings. The launcher (`Xiaohu-Launcher.cmd`, page **Play**) asks two short questions:
+
+- **What matters more to you?** (More fps, Balanced, Better picture.) It comes at the first start, while nothing has been chosen yet. From your answer and your PC (graphics card and its memory, processor, RAM) it picks the mode and the settings, and says in two lines what and why. You can skip it. **Choose for me** at the top of the page asks it again.
+- **How did it run?** (Good, It stuttered, Too slow, Picture not nice enough.) It comes after you have played for five minutes or more, once a day at most. The launcher looks at what the log of that session says and offers **one** change with one button, or says plainly that no setting cures it: shaders still being prepared after an update, memory full, other programs busy.
+
+**What you have set yourself always stays,** wherever you set it: in the F1 menu, in the launcher, or in `victory-settings.txt`. The launcher marks its own values (in `launcher.ini`) and changes only those later; under **Settings**, Advanced, they read "set by the launcher for you". **Undo** puts back exactly what was there.
+
+---
+
 ## Low FPS
 
 Press **F9** (or run **`REPORT.cmd`**). If your graphics card is near 100%, turn settings down in this order (open **F1** in-game, or pick a lighter preset in `Xiaohu-Launcher.cmd`):
@@ -27,16 +38,41 @@ Press **F9** (or run **`REPORT.cmd`**). If your graphics card is near 100%, turn
 6. **Use Frame Generation (2x) if you have memory headroom.** Mode 3 turns on 2x frame generation (DLSS on RTX 40/50, FSR on AMD/Intel/RTX 20-30; up to 4x on 12 GB+ RTX 50; 8 GB cards cap at 2x). It takes a few hundred MB of card memory (350 to 700 MB in our 1080p tests) and needs Windows **Hardware-Accelerated GPU Scheduling (HAGS)** on for DLSS frame generation. Turn it off if card memory is full or you have 16 GB RAM (`PLAY_16GB.cmd`).
 7. **Intel Arc cards:** Use Series S 1080p with **XeSS** (`Get-Intel-XeSS.cmd`) or **FSR**, keep ray tracing off, set Windows power plan to **High performance**, and leave raw draw/texture distance sliders at defaults (setting them very low such as `0.25` was reported to hurt pacing on Arc B580).
 
+### A weaker processor (four to six cores, 12 threads or fewer)
+
+The game was made for seven processor cores of its own. With fewer, the processor often sets the pace and the graphics card waits. After you play, the launcher (and the console window) says which of the two held the session back: **processor**, **graphics card**, or the frame-rate limit.
+
+**The preset "Weaker processor".** The launcher offers it on the **Play** page where the processor has 12 threads or fewer, or where the last session was held back by the processor. **This PC** has a button for it at any time (`XIAOHU_WEAK_CPU=1`). It counts from the next start, and what you have chosen yourself always stays. It sets two things:
+
+- **Performance preset on.** Buildings and things get simpler at three quarters of the usual distance, and water ripples are simpler. That is fewer things to draw, and drawing is what costs the processor: on a player's Ryzen 5 5500 every 1,000 things drawn took 3.2 ms of each frame, on our Ryzen 7 9800X3D 1.3 ms. In our test the shorter distance took 500 of 5,100 things away and made the longest freeze 30 instead of 55 ms (Series X, RTX 4070). On a weaker processor itself it has not been measured yet; we expect 2 to 4% more fps. (If you have set Reflection rays to More, this part stays off: it would take your choice back.)
+- **Frame generation 2x with 16 GB of RAM,** on cards with 8 GB and more. The 16 GB profile leaves it off; that player turned it on by hand and saw 42 pictures a second, 21 of them drawn. It took nothing from the drawn frames (compared after they went to 24 GB of RAM). The controls answer a little later.
+
+**What else helps such a PC, by what it gave:**
+
+- **Close other programs,** first the browser and anything that records. Twelve busy programs beside it halved the frame rate in our test (48 to 23 fps). Since version 3.5.0 the game holds its own against them, but what they take it cannot have.
+- **24 GB of RAM instead of 16:** a frame took a sixth less time.
+- **Series S (Mode 3) instead of Series X:** about 1,000 things less to draw.
+- **Upscaler Mode Performance instead of Quality:** 5 to 10% less time for a frame on that PC, though its card was not the limit most of the time.
+- **Ray tracing off gave it nothing,** but it frees 400 to 700 MB of card memory.
+
+### Quicker controls and the neural network
+
+With frame generation on, every start has both on, on NVIDIA and AMD cards. (On Intel cards they are off by default: nobody has tried them there yet.)
+
+- **Quicker controls:** the game reads your controls later, closer to the picture they appear in. Turning the camera on an RTX 4070 with 2x, 57 ms went by between the game's step and its picture instead of 79, at the same frame rate.
+- **Neural forecast (experimental):** a small neural network forecasts when your graphics card will be done with a frame, and Quicker controls go by it. It learns while you play and is used only while it is nearer than our simple rule. It saves and sends nothing. The network is young: most of the gain comes from Quicker controls themselves, the network adds a little.
+- **With a frame-rate limit that is reached** (and 2x), Quicker controls go by the clock of the limit: the game waits before it reads your controls, not with the finished picture. The network has nothing to forecast then and rests.
+- **When they rest:** without frame generation, in cutscenes, menus and photo mode, in the camera suite's films and frozen shots, while V-Sync sets the pace, and beside Radeon Anti-Lag 2, which does the same job its own way.
+- **To turn them off:** **F1** or `Xiaohu-Launcher.cmd` -> **Settings**, under **FRAME GEN / PERFORMANCE** (`XIAOHU_BRAIN=0`, `XIAOHU_BRAIN_NEURAL=0`). What you have set stays through updates.
+
 ### `PLAY-FASTER.cmd` (experimental)
 
 Opens the launcher with switches for faster and more even frames with frame generation 2x. Click **PLAY** as always.
 
 - **Measured on one RTX 4070 only.** On another NVIDIA card please try it, and tell us how it went.
 - **The controls answer about 3 ms later** than with our earlier set of fast switches.
-- **In the launcher:** "Play with neural network", beside PLAY, starts the game with these switches and frame generation 2x.
-- **The neural forecast is on in it** (NVIDIA cards): a small neural network forecasts when the graphics card will be done with a frame. It hands back to our older rule by itself where that is nearer.
 - **It saves nothing.** What you have set yourself stays, also a frame generator you chose by name: the gain was measured with **MVFG**. To go back, start `Xiaohu-Launcher.cmd`.
-- **AMD and Intel cards:** it sets only four small switches there, which keep the picture and the order of the card's work. We have not measured them on such cards.
+- **AMD and Intel cards:** it adds nothing there: the four small switches it could set are on in every start.
 
 ### Fresh autosave before missions (experimental)
 

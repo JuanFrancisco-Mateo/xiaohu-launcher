@@ -2,7 +2,7 @@
 //! recorded into lists that may be in flight at once: a slot is taken only
 //! while no list holds its token, and with every slot held the pass goes
 //! without one; the ring never grows. Users: the stabiliser
-//! (`crate::stabilise`).
+//! (`crate::stabilise`), and NIS sharpening (`crate::sharpen`).
 
 use std::sync::Arc;
 

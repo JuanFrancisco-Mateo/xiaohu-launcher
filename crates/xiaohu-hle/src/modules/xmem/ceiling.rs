@@ -1,4 +1,5 @@
-//! `XIAOHU_MAP_LOCK_CEILING` (alias `VICTORY_MAP_LOCK_CEILING`, default off):
+//! `XIAOHU_MAP_LOCK_CEILING` (alias `VICTORY_MAP_LOCK_CEILING`, default off; on
+//! with `XIAOHU_FEW_CORES_LOCKS` where the game has few cores):
 //! a thread below normal priority has normal priority while it holds the
 //! table of the title's physical pages ([`super::physical`]).
 //!
@@ -37,8 +38,11 @@ thread_local! {
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on =
-            xiaohu_core::switch::on_either("XIAOHU_MAP_LOCK_CEILING", "VICTORY_MAP_LOCK_CEILING");
+        let on = xiaohu_core::few_cores::on_or_few(
+            "XIAOHU_MAP_LOCK_CEILING",
+            "VICTORY_MAP_LOCK_CEILING",
+            xiaohu_core::few_cores::Group::Locks,
+        );
         if on {
             tracing::info!(
                 "xmem: normal priority inside the page table's lock (XIAOHU_MAP_LOCK_CEILING)"

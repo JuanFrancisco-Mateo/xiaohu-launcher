@@ -133,7 +133,7 @@ XIAOHU_PROMPTS=keys
 The launcher's **Controller** tab and **F1 > Controller** have the same rows and keep them in the same file. What is changed in the menu is in effect at once, except for the rows marked for a restart; what is changed in the launcher counts from the next start.
 
 - **Sticks**, each on its own: sensitivity (50 to 200 %), response curve (linear, or quadratic for finer aim) and dead zone (for a worn stick that drifts). A dead zone for both triggers.
-- **Vibration**: its strength from off to 150 %, and the trigger motors of an Xbox One or Series controller.
+- **Vibration**: its strength from off to 150 %, and the trigger motors of an Xbox One or Series controller (`XIAOHU_XBOX_TRIGGER_RUMBLE=1` via Windows.Gaming.Input with vehicle feedback, or `XIAOHU_SDL_TRIGGER_RUMBLE=1` via `SDL3.dll` for the title's own trigger rumble on pads SDL reports trigger motors for; XInput drives the two grip motors only).
 - **PlayStation controller**: how it is read (auto, direct, or as an Xbox controller through Steam Input or DS4Windows), button icons, adaptive triggers and their resistance, and the light bar (its own, the game's colours, one colour, or off).
 - **Buttons**: another button, a key, a menu action or nothing for every button and paddle. In the F1 menu they are under **Controller Bindings**, which also has the `Create +` combinations of PlayStation controllers and finds a button when you press it. The paddles, Share and Guide of an **Xbox controller** cannot be set here: Windows does not pass them on to games. Give the paddles and Share a job in the **Xbox Accessories** app instead.
 

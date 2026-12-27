@@ -7,6 +7,7 @@
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`console_pace`]: one switch for five that let hidden work run 30 times
 //!   a second.
+//! * [`background`]: one budget there for the work no frame waits for.
 //! * [`few_cores`]: fewer threads of ours on a PC with few cores.
 //! * [`host_files`]: files another program holds, read-only copies, long paths.
 //! * [`policy`]: the runtime half of rule #1, refusing to write
@@ -17,6 +18,7 @@
 //! * [`upscale`]: the render size while an upscaler answers, on the title's grid.
 
 pub mod agility;
+pub mod background;
 pub mod commit;
 pub mod config;
 pub mod console_pace;
@@ -48,5 +50,11 @@ pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
 pub use version::VERSION;
 
-/// Native ultrawide output selected and verified by the runner before GPU startup.
+/// Native output of another shape than 16:9 (ultrawide, 16:10, 3:2, 4:3),
+/// selected and verified by the runner before GPU startup.
 pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// Whether a picture of this size is taller than 16:9 (16:10, 3:2, 4:3).
+pub const fn taller_than_16_by_9((width, height): (u32, u32)) -> bool {
+    width as u64 * 9 < height as u64 * 16
+}

@@ -2417,6 +2417,9 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
 static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
+/// The number of the lighting's phase in the builds we have a table for: the longest of a frame, and
+/// with one frame in 330 left out the one recorded last.
+const LIGHTING: u32 = 1;
 
 /// In place of the title's call of a render phase: the same call, with the
 /// phase named to the layer for as long as it records
@@ -2431,7 +2434,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let before = xiaohu_hle::cardzones::title_records(names.map(|n| n.0));
     let phase_before = xiaohu_hle::overlap::phase(Some(id));
     let deferred = xiaohu_gpu::list::phase_begins(id);
+    let first = xiaohu_core::few_cores::first(id == LIGHTING);
     let result = original(phase);
+    drop(first);
     xiaohu_gpu::list::phase_ends(deferred);
     xiaohu_hle::overlap::phase(phase_before);
     xiaohu_hle::cardzones::title_records(before);
@@ -2446,13 +2451,16 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// the image at `base`, if it is a build we have it for, so the zones of
 /// the card's time are grouped by the phase whose work they are. Also when
 /// `XIAOHU_VIS_AUDIT` counts the phases' draws, or `XIAOHU_BRAIN_PARTS` names
-/// `unseen`, which knows draws by their phase. Call before the title runs.
+/// `unseen`, which knows draws by their phase, or where few cores let the
+/// lighting's recorder go first (`xiaohu_core::few_cores::first`). Call before
+/// the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     if !xiaohu_hle::cardzones::on()
         && !xiaohu_gpu::list::deferred_by_phase()
         && !xiaohu_gpu::vis_audit::configured()
         && !xiaohu_hle::overlap::wants_phases()
         && !xiaohu_gpu::unseen::configured()
+        && xiaohu_core::few_cores::few(xiaohu_core::few_cores::Group::First).is_none()
     {
         return;
     }
@@ -2583,6 +2591,8 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     xiaohu_hle::moment_feed::render_frame_begins(cameras_at_begin);
     xiaohu_gpu::turns::frame_begins();
     xiaohu_gpu::vis_audit::frame_begins();
+    crate::world_loader::frame();
+    crate::title_ends::frame();
     if RT_SHADOW_PRODUCT_INSTALLED.load(Ordering::Relaxed) {
         xiaohu_game::rt_local_shadows::on_render_frame_begin();
     }
@@ -3549,6 +3559,96 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
 /// The FidelityFX object's render size as it was.
 static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 
+/// The frame reset's callback that makes a pass's states again, as it was.
+static RESET_PASS: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of that callback: the function itself, unless what it reads
+/// through is not there (`xiaohu_gpu::framereset`).
+extern "system" fn reset_pass() {
+    if !xiaohu_hle::framereset::pass_may_run() {
+        return;
+    }
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, which takes nothing and whose result nobody uses.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_PASS.load(Ordering::Acquire)) };
+    original()
+}
+
+/// The first global of `names` that the code in the image at `base` does not
+/// name where the table says it does.
+///
+/// # Safety
+/// The image is mapped at `base` and the instructions lie in its code.
+unsafe fn first_other_name<'a>(
+    base: usize,
+    names: &[&'a xiaohu_game::hooks::Named],
+) -> Option<&'a xiaohu_game::hooks::Named> {
+    names.iter().copied().find(|n| {
+        // SAFETY: by contract.
+        let operand = unsafe { std::slice::from_raw_parts((base + n.by + n.operand) as *const u8, 4) };
+        operand != n.displacement()
+    })
+}
+
+/// Has the title's frame reset asked for only when it can run to its end, in
+/// the image at `base`, if it is a build we have the places for
+/// (`xiaohu_gpu::framereset`, `XIAOHU_RESET_GUARD`). Call before the title
+/// runs, after [`reflex`], whose hook of the render thread's frames raises the
+/// request.
+pub fn frame_reset_guard(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "an option that makes the renderer's resources again is changed as the title does it";
+    if !xiaohu_hle::framereset::wanted() {
+        tracing::info!("frame reset: not guarded (XIAOHU_RESET_GUARD is off): {WITHOUT}");
+        return;
+    }
+    let Some(mode) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.upscaler_mode.as_ref()) else {
+        tracing::warn!("hook: none for this build (the frame reset's state): {WITHOUT}");
+        return;
+    };
+    if POST_FRAME_TOKEN.load(Ordering::Acquire) == 0 {
+        tracing::warn!("frame reset: not guarded, the render thread's frames are not hooked: {WITHOUT}");
+        return;
+    }
+    let r = &mode.reset_state;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+    if let Some(other) =
+        unsafe { first_other_name(base, &[&r.request, &r.running, &r.forced, &r.blockers, &r.target, &r.effect]) }
+    {
+        tracing::warn!(
+            "frame reset: not guarded, the code at title+{:#x} is not the code the table names: {WITHOUT}",
+            other.by
+        );
+        return;
+    }
+    // SAFETY: the globals of this image, as its own code names them, which
+    // stay mapped with it.
+    unsafe {
+        xiaohu_hle::framereset::placed(xiaohu_hle::framereset::Places {
+            request: base + r.request.at,
+            running: base + r.running.at,
+            forced: base + r.forced.at,
+            blockers: base + r.blockers.at,
+            target: base + r.target.at,
+            effect: base + r.effect.at,
+        });
+    }
+    let f = &r.pass;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet.
+    match unsafe {
+        xiaohu_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_pass as *const () as usize, &RESET_PASS)
+    } {
+        Ok(()) => tracing::debug!(
+            "hook: the frame reset's pass callback at title+{:#x} (left out without its objects)",
+            f.rva
+        ),
+        Err(e) => tracing::warn!(
+            "frame reset: its pass callback at title+{:#x} not placed: {e}; only resets the layer asks for are guarded",
+            f.rva
+        ),
+    }
+}
+
 /// The frame reset's callback that sets the sizes, as it was.
 static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 
@@ -4265,7 +4365,74 @@ mod lod_scale_tests {
 /// (`xiaohu_game::hooks::FirstPerson`).
 static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
 static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_OPTICAL_BASE: AtomicUsize = AtomicUsize::new(0);
 static FIRST_PERSON: std::sync::OnceLock<&'static xiaohu_game::hooks::FirstPerson> = std::sync::OnceLock::new();
+
+/// Classifies the title's active camera selection for binoculars recovery.
+fn classify_optical_view(
+    gameplay: usize,
+    director: usize,
+    directors: u32,
+    camera: usize,
+    cameras: u32,
+    class: u32,
+    play_classes: [u32; 2],
+) -> xiaohu_hle::firstperson::Shown {
+    use xiaohu_hle::firstperson::Shown;
+    let of_play = directors == 1 && gameplay != 0 && director == gameplay;
+    if of_play && cameras == 1 && camera != 0 && (class == play_classes[0] || class == play_classes[1]) {
+        Shown::Play
+    } else if of_play && cameras == 1 && camera != 0 {
+        Shown::Optical
+    } else {
+        Shown::Other
+    }
+}
+
+/// Checks every instruction slice in `optical.checks` via `read_bytes`. Returns
+/// the first mismatching RVA, or `Ok(())` when every place matches the image.
+fn verify_optical_checks(
+    optical: &xiaohu_game::hooks::OpticalView,
+    mut read_bytes: impl FnMut(usize, usize) -> Option<Vec<u8>>,
+) -> Result<(), usize> {
+    for check in optical.checks {
+        let Some(found) = read_bytes(check.rva, check.bytes.len()) else {
+            return Err(check.rva);
+        };
+        if found.as_slice() != check.bytes {
+            return Err(check.rva);
+        }
+    }
+    Ok(())
+}
+
+/// Reads the title's verified camera-selection and aiming globals only while
+/// our first-person option is on and every image check matched.
+fn read_optical_view(p: &xiaohu_game::hooks::FirstPerson) -> (xiaohu_hle::firstperson::Shown, bool) {
+    if !xiaohu_hle::firstperson::on() {
+        return (xiaohu_hle::firstperson::Shown::Other, false);
+    }
+    let base = FIRST_PERSON_OPTICAL_BASE.load(Ordering::Acquire);
+    let Some(opt) = p.optical.as_ref().filter(|_| base != 0) else {
+        return (xiaohu_hle::firstperson::Shown::Other, false);
+    };
+    // SAFETY: `FIRST_PERSON_OPTICAL_BASE` is set only after every code check in
+    // `opt.checks` matched the mapped title image; all seven addresses are plain
+    // data globals (no pointer among them is dereferenced here).
+    let (gameplay, director, directors, camera, cameras, class, aims) = unsafe {
+        (
+            ((base + opt.gameplay) as *const usize).read_volatile(),
+            ((base + opt.director) as *const usize).read_volatile(),
+            ((base + opt.directors) as *const u32).read_volatile(),
+            ((base + opt.camera) as *const usize).read_volatile(),
+            ((base + opt.cameras) as *const u32).read_volatile(),
+            ((base + opt.camera_class) as *const u32).read_volatile(),
+            ((base + opt.aims) as *const u8).read_volatile(),
+        )
+    };
+    let shown = classify_optical_view(gameplay, director, directors, camera, cameras, class, opt.play_classes);
+    (shown, aims == 1)
+}
 
 /// At the entry of the title's camera selector, on its camera thread: the
 /// view mode is held at first person or given back
@@ -4275,8 +4442,9 @@ extern "C" fn first_person_selecting() {
     // as the title calls it.
     let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
     if let Some(p) = FIRST_PERSON.get().filter(|_| state != 0) {
+        let (shown, aiming) = read_optical_view(p);
         // SAFETY: the live object whose view mode the title's own test reads.
-        unsafe { xiaohu_hle::firstperson::selecting(state as *mut u8, &p.fields) };
+        unsafe { xiaohu_hle::firstperson::selecting(state as *mut u8, &p.fields, shown, aiming) };
     }
 }
 
@@ -4329,6 +4497,7 @@ extern "C" fn first_person_select() {
 /// menu's row, F7) then switches the title's first-person view. Call
 /// before the title runs.
 pub fn first_person(blake3_hex: &str, base: usize) {
+    FIRST_PERSON_OPTICAL_BASE.store(0, Ordering::Release);
     let Some(p) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
         tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
         return;
@@ -4343,9 +4512,98 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => {
             tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            if let Some(opt) = p.optical.as_ref()
+                && base != 0
+            {
+                // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+                let checked = verify_optical_checks(opt, |rva, len| {
+                    Some(unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }.to_vec())
+                });
+                match checked {
+                    Ok(()) => {
+                        FIRST_PERSON_OPTICAL_BASE.store(base, Ordering::Release);
+                        tracing::debug!(
+                            "hook: first-person optical-view checks matched ({} places); binoculars recovery active",
+                            opt.checks.len()
+                        );
+                    }
+                    Err(bad_rva) => tracing::warn!(
+                        "hook: first-person optical-view check at title+{bad_rva:#x} did not match; binoculars recovery left out"
+                    ),
+                }
+            }
             view_menu(&p.menu, base);
         }
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+}
+
+#[cfg(test)]
+mod first_person_optical_tests {
+    use super::{RETAIL_BUILD, classify_optical_view, verify_optical_checks};
+    use xiaohu_hle::firstperson::Shown;
+
+    #[test]
+    fn optical_view_code_checks_resolve_every_place_and_class_hash() {
+        let opt = xiaohu_game::hooks::hooks(RETAIL_BUILD)
+            .and_then(|h| h.first_person.as_ref())
+            .and_then(|fp| fp.optical.as_ref())
+            .expect("1.0.2.1 optical view table");
+        assert_eq!(opt.checks.len(), 9);
+        let rip_target = |idx: usize, disp_at: usize, insn_len: usize| -> usize {
+            let c = opt.checks[idx];
+            let disp = i32::from_le_bytes(c.bytes[disp_at..disp_at + 4].try_into().unwrap());
+            (c.rva + insn_len).wrapping_add_signed(disp as isize)
+        };
+        assert_eq!(rip_target(0, 3, 7), opt.gameplay);
+        assert_eq!(rip_target(1, 3, 7), opt.director);
+        assert_eq!(rip_target(2, 2, 6), opt.directors);
+        assert_eq!(rip_target(3, 3, 7), opt.camera);
+        assert_eq!(u32::from_le_bytes(opt.checks[4].bytes[4..8].try_into().unwrap()), opt.play_classes[0]);
+        assert_eq!(u32::from_le_bytes(opt.checks[5].bytes[4..8].try_into().unwrap()), opt.play_classes[1]);
+        assert_eq!(rip_target(6, 2, 6), opt.camera_class);
+        assert_eq!(rip_target(7, 2, 6), opt.cameras);
+        assert_eq!(rip_target(8, 2, 7), opt.aims);
+    }
+
+    #[test]
+    fn optical_view_verify_refuses_any_single_mismatched_byte() {
+        let opt = xiaohu_game::hooks::hooks(RETAIL_BUILD)
+            .and_then(|h| h.first_person.as_ref())
+            .and_then(|fp| fp.optical.as_ref())
+            .expect("1.0.2.1 optical view table");
+        let matching = |rva: usize, len: usize| {
+            opt.checks
+                .iter()
+                .find(|c| c.rva == rva && c.bytes.len() == len)
+                .map(|c| c.bytes.to_vec())
+        };
+        assert_eq!(verify_optical_checks(opt, matching), Ok(()));
+        for check in opt.checks {
+            for bit in 0..check.bytes.len() {
+                let res = verify_optical_checks(opt, |rva, len| {
+                    let mut v = matching(rva, len)?;
+                    if rva == check.rva {
+                        v[bit] ^= 0xFF;
+                    }
+                    Some(v)
+                });
+                assert_eq!(res, Err(check.rva), "check {:#x} byte {bit}", check.rva);
+            }
+        }
+    }
+
+    #[test]
+    fn classify_optical_distinguishes_play_optical_and_other() {
+        let classes = [0x1F13_C983, 0xA2E9_2989];
+        assert_eq!(classify_optical_view(1, 1, 1, 2, 1, classes[0], classes), Shown::Play);
+        assert_eq!(classify_optical_view(1, 1, 1, 2, 1, classes[1], classes), Shown::Play);
+        assert_eq!(classify_optical_view(1, 1, 1, 2, 1, 0x1234_5678, classes), Shown::Optical);
+        assert_eq!(classify_optical_view(1, 3, 1, 2, 1, 0x1234_5678, classes), Shown::Other);
+        assert_eq!(classify_optical_view(1, 1, 2, 2, 1, 0x1234_5678, classes), Shown::Other);
+        assert_eq!(classify_optical_view(1, 1, 1, 2, 2, 0x1234_5678, classes), Shown::Other);
+        assert_eq!(classify_optical_view(0, 0, 1, 2, 1, classes[0], classes), Shown::Other);
+        assert_eq!(classify_optical_view(1, 1, 1, 0, 1, classes[0], classes), Shown::Other);
     }
 }
 
@@ -5399,9 +5657,23 @@ mod audio_lock_fix_tests {
 mod tests {
     use super::{
         DirectWaitOutcome, FENCE_WAIT_TIMEOUT_LONG_MS, FENCE_WAIT_TIMEOUT_SHORT_MS,
-        FENCE_WAIT_WATCHDOG_MS, fence_reached, first_other_code, map_upscaler_mode, parse_fence_wait_long,
-        run_direct_wait_loop,
+        FENCE_WAIT_WATCHDOG_MS, fence_reached, first_other_code, first_other_name, map_upscaler_mode,
+        parse_fence_wait_long, run_direct_wait_loop,
     };
+
+    #[test]
+    fn a_global_is_read_only_where_the_code_names_it() {
+        use xiaohu_game::hooks::Named;
+        // cmp byte [rip+0x39], 1 at +0; mov rsi, [rip+0x32] at +7: both +0x40.
+        let mut image = vec![0x80u8, 0x3D, 0x39, 0, 0, 0, 1, 0x48, 0x8B, 0x35, 0x32, 0, 0, 0];
+        let byte = Named { at: 0x40, by: 0, operand: 2, len: 7 };
+        let pointer = Named { at: 0x40, by: 7, operand: 3, len: 7 };
+        // SAFETY: the instructions lie inside `image`, here and below.
+        assert!(unsafe { first_other_name(image.as_ptr() as usize, &[&byte, &pointer]) }.is_none());
+        image[10] = 0x33;
+        let other = unsafe { first_other_name(image.as_ptr() as usize, &[&byte, &pointer]) };
+        assert_eq!(other.map(|n| n.by), Some(7));
+    }
 
     #[test]
     fn own_upscaler_sizes_are_refused_both_when_either_entry_is_other_code() {

@@ -354,6 +354,18 @@ const LOOP_BOUNDS_INCLUDE: &str = "loop_bounds.hlsli";
 /// `XIAOHU_FOLIAGE_SHORT_WIND=1`.
 const SHORT_WIND_DEFINE: &str = "XIAOHU_SHORT_WIND";
 const SHORT_WIND_INCLUDE: &str = "short_wind.hlsli";
+/// The defines of the builds of the indirect light's temporal resolve with a longer memory
+/// (`gi-hold-metal/`, `gi-hold-all/`), made of every source that includes [`GI_HOLD_INCLUDE`]. Loaded
+/// only with `XIAOHU_GI_HOLD`.
+const GI_HOLD_DEFINES: [(&str, &str); 2] =
+    [("gi-hold-metal", "XIAOHU_GI_HOLD=1"), ("gi-hold-all", "XIAOHU_GI_HOLD=2")];
+const GI_HOLD_INCLUDE: &str = "\"gi_hold.hlsli\"";
+/// The defines of the builds of the ray-traced lamp shadows with the light where the lighting reads it:
+/// `linear-atlas/`, and for the cards of `intel/` `intel/linear-atlas/`. Made of every source that
+/// includes [`LINEAR_ATLAS_INCLUDE`]; loaded only while all of them are there.
+const LINEAR_ATLAS_DEFINE: &str = "XIAOHU_LINEAR_SHADOW_ATLAS=1";
+const LINEAR_ATLAS_GUARDED_DEFINE: &str = "XIAOHU_LINEAR_SHADOW_ATLAS=2";
+const LINEAR_ATLAS_INCLUDE: &str = "\"linear_shadow_atlas.hlsli\"";
 /// The define of a mesh replacement's build with a shorter chain of reads (`short-chain/`), made of
 /// every source that names it. Loaded only with `XIAOHU_REPLACE_SHORT_CHAIN`.
 const SHORT_CHAIN_DEFINE: &str = "XIAOHU_SHORT_CHAIN";
@@ -373,6 +385,10 @@ const SHORT_PAIR_DEFINE: &str = "XIAOHU_SHORT_PAIR";
 /// `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1`).
 const PORTABLE_DEFINE: &str = "XIAOHU_PORTABLE_FORMS";
 const PORTABLE_INCLUDE: &str = "host_forms.hlsli";
+/// The define of a replacement's build with a Radeon's cheaper product (`radeon/`), made of every
+/// source that includes [`RADEON_INCLUDE`]. Loaded only with `XIAOHU_AMD_FAST_FLOAT`.
+const RADEON_DEFINE: &str = "XIAOHU_RADEON_FLOATS";
+const RADEON_INCLUDE: &str = "\"radeon_floats.hlsli\"";
 
 /// The defines of a replacement's build with list words (`list-words/`), made of every source with a
 /// `<hash>.<stage>.words` file beside it from what that file declares (`shader_replace::Words`,
@@ -466,6 +482,13 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", wide_loop_bounds_out.display());
     println!("cargo:rerun-if-changed={}", short_wind_out.display());
     println!("cargo:rerun-if-changed={}", wide_short_wind_out.display());
+    for (sub, _) in GI_HOLD_DEFINES {
+        println!("cargo:rerun-if-changed={}", out.join(sub).display());
+        println!("cargo:rerun-if-changed={}", wide_out.join(sub).display());
+    }
+    for dir in [&out, &wide_out, &intel_out, &wide_intel_out] {
+        println!("cargo:rerun-if-changed={}", dir.join("linear-atlas").display());
+    }
     println!("cargo:rerun-if-changed={}", short_chain_out.display());
     println!("cargo:rerun-if-changed={}", wide_short_chain_out.display());
     println!("cargo:rerun-if-changed={}", group_vote_out.display());
@@ -474,6 +497,8 @@ fn replacements() {
         println!("cargo:rerun-if-changed={}", dir.display());
     }
     println!("cargo:rerun-if-changed={}", portable_out.display());
+    println!("cargo:rerun-if-changed={}", out.join("radeon").display());
+    println!("cargo:rerun-if-changed={}", wide_out.join("radeon").display());
     println!("cargo:rerun-if-changed={}", wide_portable_out.display());
     println!("cargo:rerun-if-changed={}", list_words_out.display());
     println!("cargo:rerun-if-changed={}", wide_list_words_out.display());
@@ -607,6 +632,9 @@ fn replacements() {
         let needs_short_wind = source
             .lines()
             .any(|line| line.trim_start().starts_with("#include") && line.contains(SHORT_WIND_INCLUDE));
+        let needs_gi_hold = source
+            .lines()
+            .any(|line| line.trim_start().starts_with("#include") && line.contains(GI_HOLD_INCLUDE));
         let needs_group_vote = source
             .lines()
             .any(|line| line.trim_start().starts_with("#include") && line.contains(GROUP_VOTE_INCLUDE));
@@ -643,6 +671,15 @@ fn replacements() {
             let heap_size = uses_layout.then_some(1_000_000);
             variants.push((portable_out.clone(), "-O3", heap_size, false, Some(PORTABLE_DEFINE)));
         }
+        let needs_radeon = source
+            .lines()
+            .any(|line| line.trim_start().starts_with("#include") && line.contains(RADEON_INCLUDE));
+        if needs_radeon {
+            variants.push((out.join("radeon"), "-O3", uses_layout.then_some(1_000_000), false, Some(RADEON_DEFINE)));
+            if uses_layout {
+                variants.push((wide_out.join("radeon"), "-O3", Some(2_097_152), false, Some(RADEON_DEFINE)));
+            }
+        }
         if needs_loop_bounds {
             let heap_size = uses_layout.then_some(1_000_000);
             variants.push((loop_bounds_out.clone(), "-O3", heap_size, false, Some(LOOP_BOUNDS_DEFINE)));
@@ -650,6 +687,28 @@ fn replacements() {
         if needs_short_wind {
             let heap_size = uses_layout.then_some(1_000_000);
             variants.push((short_wind_out.clone(), "-O3", heap_size, false, Some(SHORT_WIND_DEFINE)));
+        }
+        let needs_linear_atlas = source
+            .lines()
+            .any(|line| line.trim_start().starts_with("#include") && line.contains(LINEAR_ATLAS_INCLUDE));
+        if needs_linear_atlas {
+            for (dir, heap_size) in [(&out, 1_000_000), (&wide_out, 2_097_152)] {
+                variants.push((dir.join("linear-atlas"), "-O3", Some(heap_size), false, Some(LINEAR_ATLAS_DEFINE)));
+            }
+            if needs_intel {
+                for (dir, heap_size) in [(&intel_out, 1_000_000), (&wide_intel_out, 2_097_152)] {
+                    let to = dir.join("linear-atlas");
+                    variants.push((to, "-O3", Some(heap_size), false, Some(LINEAR_ATLAS_GUARDED_DEFINE)));
+                }
+            }
+        }
+        if needs_gi_hold {
+            for (sub, define) in GI_HOLD_DEFINES {
+                variants.push((out.join(sub), "-O3", uses_layout.then_some(1_000_000), false, Some(define)));
+                if uses_layout {
+                    variants.push((wide_out.join(sub), "-O3", Some(2_097_152), false, Some(define)));
+                }
+            }
         }
         if needs_short_chain {
             let heap_size = uses_layout.then_some(1_000_000);

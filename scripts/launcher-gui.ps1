@@ -9,6 +9,8 @@
 #   SETTINGS  mirrors the in-game F1 settings menu (loaded dynamically from `victory.exe settings-schema`, labels from
 #             `locales\*.json`), reading and writing victory-settings.txt beside PLAY_FRAMEGEN.cmd as plain UTF-8
 #             without a byte-order mark and with CRLF line ends; foreign keys and comments are kept in place.
+#   TWO QUESTIONS on the page Play (scripts\launcher-wish.ps1): what matters more, at a first start; how it ran, after
+#             playing. Their answers set only what nobody has chosen, marked as the launcher's own, with Undo.
 #   REPORT    scripts\report.ps1 run as REPORT.cmd runs it, its text shown with a Copy button.
 # The last mode chosen is kept in launcher.ini beside PLAY_FRAMEGEN.cmd (not in victory-settings.txt: every
 # VICTORY_ line there goes to the game as a switch and into each log's first line).
@@ -59,6 +61,7 @@ $script:ReadOnlyMode = [bool]$Snapshot
 $script:SettingsFileOverride = if ($Snapshot -and $SnapshotSettings) { $SnapshotSettings } else { '' }
 try { . (Join-Path $scripts 'launch-checks.ps1') } catch { }
 try { . (Join-Path $scripts 'camera-suite.ps1') } catch { }
+try { . (Join-Path $scripts 'launcher-wish.ps1') } catch { }
 $script:XiaohuVersion = if (Get-Command Get-XiaohuVersion -ErrorAction SilentlyContinue) { Get-XiaohuVersion $repo } else { '' }
 $script:XiaohuBrand = if ($script:XiaohuVersion) { "Xiaohu v$($script:XiaohuVersion)" } else { 'Xiaohu' }
 $script:LauncherTitle = "$($script:XiaohuBrand) Launcher"
@@ -1054,6 +1057,8 @@ function Save-Mode([string]$Dir = $script:SettingsDir, [string]$Mode = $script:M
         $h = Read-LauncherIni $Dir
         $h['mode'] = $Mode
         $h['mode_chosen'] = '1'
+        # Clicked by the player: not the launcher's own any more, whatever set it before (launcher-wish.ps1).
+        if ($h.ContainsKey('own') -and (Get-Command Get-OwnMarks -ErrorAction SilentlyContinue)) { $own = Get-OwnMarks $h; $own.Remove('mode'); Set-OwnMarks $h $own }
         Write-LauncherIni $Dir $h
     } catch { Set-Status (Get-SaveFailureText $_ 'Could not save launcher.ini: ') }
 }
@@ -1723,7 +1728,19 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
             $sid = [string]$s.id
             if ($notNvidia -and $sid -in @('reflex', 'dlss_preset', 'mfg_unlocker')) { continue }
             if ($isIntelGpu -and $sid -eq 'antilag2') { continue }
-            if ($isGtx16 -and $sid -in @('dlss_preset', 'mfg_unlocker', 'ray_tracing', 'dlss_rr_shadows', 'steady_shadows', 'reflection_rays')) { continue }
+            if (-not $isAmdGpu -and $sid -eq 'radeon_fast') { continue }
+            if ($isGtx16 -and $sid -in @('dlss_preset', 'mfg_unlocker', 'ray_tracing', 'dlss_rr_shadows', 'steady_shadows', 'indoor_light', 'reflection_rays')) { continue }
+            # On by themselves on every maker's card but Intel's (victory.exe: brain::on_by_itself).
+            if ($isIntelGpu -and $sid -in @('adaptive_frame', 'neural_forecast')) { $s = $s | Select-Object -Property *; $s.default = 'off' }
+            # On by itself by the card's series, until a run with it lost the card or its start ended.
+            $radeonEnded = ''
+            if ($sid -eq 'radeon_fast') {
+                $asTable = @{}
+                foreach ($k in $keyMap.Keys) { $asTable[$k] = $keyMap[$k] }
+                $radeonEnded = Get-RadeonFastEnded $asTable $repo
+                $s = $s | Select-Object -Property *
+                $s.default = if (-not $radeonEnded -and (Test-RadeonFastByItself $GpuName)) { 'on' } else { 'off' }
+            }
             $curInfo = Get-F1SettingCurrentValue $s $keyMap $LegacyIni $script:GameIniRows
             $choices = New-Object System.Collections.ArrayList
             foreach ($v in @($s.values)) {
@@ -1758,7 +1775,7 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
                 Section       = if ($s.section) { [string]$s.section } else { '' }
                 Label         = (Resolve-LocaleText $msgs ([string]$s.label_key) ([string]$s.label_fallback))
                 About         = (Resolve-LocaleText $msgs ([string]$s.about_key) ([string]$s.about_fallback))
-                Hint          = ''
+                Hint          = if ($radeonEnded) { Get-RadeonFastNote $radeonEnded } else { '' }
                 Key           = [string]$s.key
                 Kind          = [string]$s.kind
                 DefaultId     = [string]$s.default
@@ -1925,7 +1942,7 @@ function Get-SelfTestSchemaFixture {
     "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
     "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
     "XIAOHU_BRAIN", "XIAOHU_BRAIN_NEURAL", "XIAOHU_SKIP_HIDDEN", "XIAOHU_PHONE_PHOTOS", "XIAOHU_CAMERA_SUITE", "XIAOHU_TUNE", "XIAOHU_FRESH_AUTOSAVE", "XIAOHU_CONSOLE_PACE", "XIAOHU_SAVED_PLACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
-    "XIAOHU_AMBIENT_ROOM_NEAR", "XIAOHU_FG_EVEN_SHOW", "XIAOHU_GI_FRESH", "XIAOHU_REFL_RAYS_HIGH", "XIAOHU_SETTING_GRASS_LOD",
+    "XIAOHU_AMBIENT_ROOM_NEAR", "XIAOHU_FG_EVEN_SHOW", "XIAOHU_GI_FRESH", "XIAOHU_GI_HOLD", "XIAOHU_RADEON_FAST", "XIAOHU_COLOR_FILTER", "XIAOHU_REFL_RAYS_HIGH", "XIAOHU_SETTING_GRASS_LOD",
     "XIAOHU_HDR", "XIAOHU_HDR_MAX_NITS", "XIAOHU_HDR_PAPER_WHITE", "XIAOHU_LOAD_TIP",
     "XIAOHU_MFG_UNLOCKER", "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY", "XIAOHU_SKIP_INTRO", "XIAOHU_VSYNC"
   ],
@@ -2001,15 +2018,42 @@ function Get-SelfTestSchemaFixture {
       ]
     },
     {
+      "id": "radeon_fast", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.radeon_fast.label", "label_fallback": "Faster on Radeon",
+      "about_key": "setting.radeon_fast.about", "about_fallback": "For AMD Radeon cards: the game's calculations use what these cards do fastest, and cards before the RX 9000 upscale with FSR 3.1, which costs less than FSR 4 but looks a little less sharp. New, and on by itself with the RX 6000, 7000 and 9000. Turn it off if something looks wrong. If the card stops or a start fails with it, it stays off by itself. Takes effect after a restart; the first start then takes longer while the shaders are prepared again.",
+      "key": "XIAOHU_RADEON_FAST", "read_keys": ["XIAOHU_RADEON_FAST", "VICTORY_RADEON_FAST"],
+      "kind": "toggle", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_RADEON_FAST", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_RADEON_FAST", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "indoor_light", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.indoor_light.label", "label_fallback": "Calmer indoor light",
+      "about_key": "setting.indoor_light.about", "about_fallback": "Calms ray-traced light that crawls over walls or flickers on bare metal, most of all indoors. Metal only: just the shine on smooth metal, at next to no cost. Everything: every surface that stands still, also while you walk or turn. Costs about 0.2 to 0.5 ms a frame, and a small change of light can show a second or two late. Takes effect after a restart. Needs ray tracing.",
+      "key": "XIAOHU_GI_HOLD", "read_keys": ["XIAOHU_GI_HOLD", "VICTORY_GI_HOLD"],
+      "kind": "choice", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_GI_HOLD", "value": "0"}]},
+        {"id": "metal", "value": "1", "label_key": "menu.choice.metal_only", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Metal Only", "aliases": ["1", "metal", "on", "true", "yes"], "writes": [{"key": "XIAOHU_GI_HOLD", "value": "1"}]},
+        {"id": "all", "value": "2", "label_key": "menu.choice.everything", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Everything", "aliases": ["2", "all"], "writes": [{"key": "XIAOHU_GI_HOLD", "value": "2"}]}
+      ]
+    },
+    {
       "id": "reflection_rays", "page": "xiaohu", "section": "visual",
       "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
-      "label_key": "setting.reflection_rays.label", "label_fallback": "Reflection rays",
-      "about_key": "setting.reflection_rays.about", "about_fallback": "More shoots more rays for reflections on glass, floors and car paint, so they look cleaner. Costs about 0.5 ms a frame. Your own Global illumination quality and the Performance preset win over it. Takes effect after a restart. Needs ray tracing.",
+      "label_key": "setting.reflection_rays.label", "label_fallback": "Ray-traced reflections",
+      "about_key": "setting.reflection_rays.about", "about_fallback": "Reflections on glass, car paint, wet streets and water. Better: more rays, sharp and calm while you stand or turn slowly; up to 1 ms a frame, 2 in rain. Best: also a ray for every pixel of glass and water; up to 3 ms more; cards from 10 GB. Ray Reconstruction: Best, cleaned by NVIDIA's DLSS, sharp while you move too; costs clearly more fps and card memory; RTX cards from 12 GB with DLSS; run Get-NVIDIA-DLSS.cmd once. Takes effect after a restart. Needs ray tracing.",
       "key": "XIAOHU_REFL_RAYS_HIGH", "read_keys": ["XIAOHU_REFL_RAYS_HIGH", "VICTORY_REFL_RAYS_HIGH"],
       "kind": "choice", "default": "normal", "restart_needed": true,
       "values": [
         {"id": "normal", "value": "0", "label_key": "menu.choice.normal", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Normal", "aliases": ["0", "normal", "off", "false", "no"], "writes": [{"key": "XIAOHU_REFL_RAYS_HIGH", "value": "0"}]},
-        {"id": "more", "value": "1", "label_key": "menu.choice.more", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "More", "aliases": ["1", "more", "on", "true", "yes"], "writes": [{"key": "XIAOHU_REFL_RAYS_HIGH", "value": "1"}]}
+        {"id": "better", "value": "1", "label_key": "menu.choice.better", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Better", "aliases": ["1", "better", "on", "true", "yes", "more"], "writes": [{"key": "XIAOHU_REFL_RAYS_HIGH", "value": "1"}]},
+        {"id": "best", "value": "2", "label_key": "menu.choice.best", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Best", "aliases": ["2", "best"], "writes": [{"key": "XIAOHU_REFL_RAYS_HIGH", "value": "2"}]},
+        {"id": "reconstructed", "value": "3", "label_key": "menu.choice.ray_reconstruction", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Ray Reconstruction", "aliases": ["3", "reconstructed", "Ray Reconstruction", "rr"], "writes": [{"key": "XIAOHU_REFL_RAYS_HIGH", "value": "3"}]}
       ]
     },
     {
@@ -2022,6 +2066,27 @@ function Get-SelfTestSchemaFixture {
       "values": [
         {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_AMBIENT_ROOM_NEAR", "value": "0"}]},
         {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_AMBIENT_ROOM_NEAR", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "color_filter", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.color_filter.label", "label_fallback": "Color filter",
+      "about_key": "setting.color_filter.about", "about_fallback": "Experimental: how strong the game's own warm color tint is. 100 % is the game as it is, 0 % leaves the tint out. Changes at once and costs nothing. Not yet confirmed in game. Game build 1.0.2.1 only.",
+      "key": "XIAOHU_COLOR_FILTER", "read_keys": ["XIAOHU_COLOR_FILTER", "VICTORY_COLOR_FILTER"],
+      "kind": "choice", "default": "100", "restart_needed": false,
+      "values": [
+        {"id": "0", "value": "0", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "0 %", "aliases": ["0"], "writes": [{"key": "XIAOHU_COLOR_FILTER", "value": "0"}]},
+        {"id": "10", "value": "10", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "10 %", "aliases": ["10"], "writes": [{"key": "XIAOHU_COLOR_FILTER", "value": "10"}]},
+        {"id": "20", "value": "20", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "20 %", "aliases": ["20"], "writes": [{"key": "XIAOHU_COLOR_FILTER", "value": "20"}]},
+        {"id": "30", "value": "30", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "30 %", "aliases": ["30"], "writes": [{"key": "XIAOHU_COLOR_FILTER", "value": "30"}]},
+        {"id": "40", "value": "40", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "40 %", "aliases": ["40"], "writes": [{"key": "XIAOHU_COLOR_FILTER", "value": "40"}]},
+        {"id": "50", "value": "50", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "50 %", "aliases": ["50"], "writes": [{"key": "XIAOHU_COLOR_FILTER", "value": "50"}]},
+        {"id": "60", "value": "60", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "60 %", "aliases": ["60"], "writes": [{"key": "XIAOHU_COLOR_FILTER", "value": "60"}]},
+        {"id": "70", "value": "70", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "70 %", "aliases": ["70"], "writes": [{"key": "XIAOHU_COLOR_FILTER", "value": "70"}]},
+        {"id": "80", "value": "80", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "80 %", "aliases": ["80"], "writes": [{"key": "XIAOHU_COLOR_FILTER", "value": "80"}]},
+        {"id": "90", "value": "90", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "90 %", "aliases": ["90"], "writes": [{"key": "XIAOHU_COLOR_FILTER", "value": "90"}]},
+        {"id": "100", "value": "", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "100 %", "aliases": ["", "100"], "writes": [{"key": "XIAOHU_COLOR_FILTER", "value": ""}]}
       ]
     },
     {
@@ -2148,10 +2213,10 @@ function Get-SelfTestSchemaFixture {
     {
       "id": "adaptive_frame", "page": "xiaohu", "section": "framegen",
       "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
-      "label_key": "setting.adaptive_frame.label", "label_fallback": "Quicker controls (experimental)",
-      "about_key": "setting.adaptive_frame.about", "about_fallback": "With frame generation, the game reads your controls later, closer to the picture they appear in: less delay between hand and screen, at the same frame rate. Cutscenes, menus and photo mode run as always. Does nothing without frame generation. Changes at once.",
+      "label_key": "setting.adaptive_frame.label", "label_fallback": "Quicker controls",
+      "about_key": "setting.adaptive_frame.about", "about_fallback": "With frame generation, the game reads your controls later, closer to the picture they appear in: less delay between hand and screen, at the same frame rate. Cutscenes, menus and photo mode run as always. With 2x and a frame-rate limit that is reached, your controls are read in step with the limit. It rests without frame generation, while V-Sync sets the pace, and beside Anti-Lag 2. On by default on NVIDIA and AMD cards. Changes at once.",
       "key": "XIAOHU_BRAIN", "read_keys": ["XIAOHU_BRAIN", "VICTORY_BRAIN"],
-      "kind": "toggle", "default": "off", "restart_needed": false,
+      "kind": "toggle", "default": "on", "restart_needed": false,
       "values": [
         {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_BRAIN", "value": "0"}]},
         {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_BRAIN", "value": "1"}]}
@@ -2161,9 +2226,9 @@ function Get-SelfTestSchemaFixture {
       "id": "neural_forecast", "page": "xiaohu", "section": "framegen",
       "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
       "label_key": "setting.neural_forecast.label", "label_fallback": "Neural forecast (experimental)",
-      "about_key": "setting.neural_forecast.about", "about_fallback": "With Quicker controls, a small neural network forecasts how long the graphics card needs for the next frames, and is used only while its forecasts are the better ones. Changes at once.",
+      "about_key": "setting.neural_forecast.about", "about_fallback": "Works for Quicker controls: a small neural network forecasts when the graphics card will be done with a frame. It learns while you play, saves and sends nothing, and is used only while its forecasts are better than our simple rule. With a frame-rate limit it rests. The network is young, and what it adds to Quicker controls is small so far. On by default on NVIDIA and AMD cards. Changes at once.",
       "key": "XIAOHU_BRAIN_NEURAL", "read_keys": ["XIAOHU_BRAIN_NEURAL", "VICTORY_BRAIN_NEURAL"],
-      "kind": "toggle", "default": "off", "restart_needed": false,
+      "kind": "toggle", "default": "on", "restart_needed": false,
       "values": [
         {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_BRAIN_NEURAL", "value": "0"}]},
         {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_BRAIN_NEURAL", "value": "1"}]}
@@ -4766,6 +4831,192 @@ function Test-PadParts([scriptblock]$check) {
     } finally { if ($source) { $source.Dispose() } }
 }
 
+# The two questions of the Play page (launcher-wish.ps1): which PC and answer gives which settings; that choices made by hand
+# stay, wherever they were made; that Undo is exact. In a folder of its own.
+function Test-WishParts([scriptblock]$check) {
+    $wText = [IO.File]::ReadAllText((Join-Path $scripts 'launcher-wish.ps1'))
+    $wTokens = $null; $wErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseInput($wText, [ref]$wTokens, [ref]$wErrors)
+    & $check ($wErrors.Count -eq 0 -and $wText -notmatch '[^\x00-\x7F]') 'launcher-wish.ps1 parses and is ASCII only'
+    $wOff = @(foreach ($tag in $SupportedLocales) {
+            $own = Read-LocaleCatalog $repo $tag
+            $raw = ([IO.File]::ReadAllText((Join-Path $repo "locales\$tag.json"), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
+            foreach ($k in $WishEnglish.Keys) {
+                $w = [string]$raw."launcher.wish.$k"
+                $holes = { param($s) (@([regex]::Matches($s, '\{\d\}') | ForEach-Object { $_.Value } | Sort-Object) -join '') }
+                if (-not $w -or (Get-WishText $k @() $tag) -cne $w -or ($tag -eq 'en' -and $w -cne $WishEnglish[$k]) -or (& $holes $w) -ne (& $holes $WishEnglish[$k])) { "${tag}:$k" }
+            }
+            foreach ($r in $WishRows.Values) { if ($r.Label -and -not $own.Messages[$r.Label]) { "${tag}:$($r.Label)" } }
+        })
+    & $check ($WishEnglish.Count -ge 60 -and $wOff.Count -eq 0) "the two questions are told in $($SupportedLocales.Count) languages$(if ($wOff.Count) { ": wrong $(@($wOff | Select-Object -First 12) -join ', ')" })"
+
+    $wEnv = @{}
+    foreach ($n in @(@($WishRows.Values | ForEach-Object { $_.Names }) + @('XIAOHU_AUTO_PROFILE'))) { $v = [Environment]::GetEnvironmentVariable($n); if ($v) { $wEnv[$n] = $v; Remove-Item "Env:$n" } }
+    $wDir = Join-Path ([IO.Path]::GetTempPath()) "victory-launcher-wish-$PID"
+    $null = [IO.Directory]::CreateDirectory($wDir)
+    $wPath = Join-Path $wDir $SettingsName; $wIni = Join-Path $wDir $IniName
+    try {
+        # Which PC and answer gives which settings: the mode, then the rows set.
+        $pc = { param([string]$Gpu, [int64]$CardMB, [int64]$RamMB, [string]$Cpu, [int]$Threads, [string]$Hags = 'on')
+            $r = @{ GpuName = $Gpu; CardMB = $CardMB; RamMB = $RamMB; Cpu = @{ Name = $Cpu; Cores = 0; Threads = $Threads }; NoDlss = Test-CardWithoutDlss $Gpu; AmdFsr4 = Test-AmdFsr4Card $Gpu; IsGtx16 = Test-Gtx16Card $Gpu; IsIntel = Test-IntelCard $Gpu; NeedsHags = $true; Hags = $Hags }
+            ConvertTo-WishPc $r (Get-RecommendedMode $RamMB $Gpu $CardMB 0) }
+        $flat = { param($Set) (@($Set.Keys | ForEach-Object { "$_=$($Set[$_])" })) -join ' ' }
+        $free = New-WishState @() @{}
+        $strong = & $pc 'NVIDIA GeForce RTX 4070' 12010 31820 'AMD Ryzen 7 9800X3D' 16
+        $top = & $pc 'NVIDIA GeForce RTX 4090' 24142 65300 'Intel Core i9-14900K' 32
+        $small = & $pc 'NVIDIA GeForce RTX 5060' 7899 16257 'AMD Ryzen 5 5500' 12
+        $rows = @(
+            , @('RTX 4070, 16 threads, 32 GB', $strong, '3 scale=performance cap=60', '3 ', '3 scale=quality rt=1')
+            , @('RTX 5060, 12 threads, 16 GB', $small, '16 scale=performance cap=60 weak=1', '16 weak=1', '16 scale=quality')
+            , @('RTX 5060, 12 threads, 24 GB', (& $pc 'NVIDIA GeForce RTX 5060' 7899 24400 'AMD Ryzen 5 5500' 12), '3 scale=performance rt=0 cap=60 weak=1', '3 weak=1', '3 scale=quality')
+            , @('RTX 4090, 32 threads, 64 GB', $top, '3 scale=performance cap=60', '3 ', '1 mode=1 rt=1')
+            , @('RTX 5080, Ryzen 5 9600X, 32 GB', (& $pc 'NVIDIA GeForce RTX 5080' 16303 32500 'AMD Ryzen 5 9600X' 12), '3 scale=performance rt=0 cap=60', '3 ', '3 scale=quality')
+            , @('RTX 4060 Ti 16 GB, 16 threads, 32 GB', (& $pc 'NVIDIA GeForce RTX 4060 Ti' 16080 32500 'AMD Ryzen 7 5700X' 16), '3 scale=performance cap=60', '3 ', '3 scale=quality rt=1')
+            , @('RTX 3070, 16 threads, 16 GB', (& $pc 'NVIDIA GeForce RTX 3070' 8018 16300 'AMD Ryzen 7 5700X3D' 16), '16 scale=performance cap=60 weak=1', '16 ', '16 scale=quality')
+            , @('RTX 3050 6 GB, 12 threads, 16 GB', (& $pc 'NVIDIA GeForce RTX 3050 6GB Laptop GPU' 5996 16100 'Intel Core i5-12450HX' 12), '16 card6=1 weak=1', '16 card6=1 weak=1', '16 ')
+            , @('RTX 4050 6 GB, 20 threads, 32 GB', (& $pc 'NVIDIA GeForce RTX 4050 Laptop GPU' 5921 32400 'Intel Core i7-13700H' 20), '3 card6=1', '3 card6=1', '3 fg=0')
+            , @('RX 9070 XT, 16 threads, 32 GB', (& $pc 'AMD Radeon RX 9070 XT' 16304 32500 'AMD Ryzen 7 9800X3D' 16), '3 scale=performance cap=60', '3 ', '1 mode=1')
+            , @('RX 9060 XT 16 GB, Ryzen 5 9600X, 32 GB', (& $pc 'AMD Radeon RX 9060 XT' 16191 32500 'AMD Ryzen 5 9600X' 12), '3 scale=performance cap=60', '3 ', '3 scale=quality')
+            , @('RX 5700 XT, 12 threads, 16 GB', (& $pc 'AMD Radeon RX 5700 XT' 8176 16300 'AMD Ryzen 5 3600' 12), '16 cap=60 weak=1', '16 weak=1', '16 ')
+            , @('Arc B580, 12 threads, 32 GB', (& $pc 'Intel(R) Arc(TM) B580 Graphics' 12216 32500 'Intel Core i5-12400F' 12), '3 scale=performance cap=60 weak=1', '3 weak=1', '3 scale=quality')
+            , @('GTX 1660, 8 threads, 32 GB', (& $pc 'NVIDIA GeForce GTX 1660' 5991 32500 'Intel Core i7-9700K' 8), '3 card6=1 weak=1', '3 card6=1 weak=1', '3 fg=0')
+            , @('a card that was not read', (& $pc '' 0 32500 '' 16), '3 scale=performance cap=60', '3 ', '3 scale=quality'))
+        $wrong = @(foreach ($r in $rows) {
+                $i = 2
+                foreach ($wish in 'fps', 'balanced', 'picture') {
+                    $plan = Get-WishPlan $wish $r[1] $free
+                    $got = "$($plan.Mode) $(& $flat $plan.Set)"
+                    $said = @(Get-WishSaid $plan 'en')
+                    if ($got -cne $r[$i]) { "$($r[0]), ${wish}: '$got' for '$($r[$i])'" }
+                    if ($said.Count -ne 2 -or ($said -join '') -match '\{\d\}|\?|launcher\.' -or $said[0] -notlike 'Chosen: *.' -or $said[1] -notlike 'Why: *.') { "$($r[0]), ${wish}: said $($said -join ' / ')" }
+                    $i++
+                }
+            })
+        & $check ($wrong.Count -eq 0) "the first question: $($rows.Count) PCs and three answers give the settings of the table$(if ($wrong.Count) { ": $($wrong -join '; ')" })"
+        & $check (((Get-WishSaid (Get-WishPlan 'balanced' (& $pc 'NVIDIA GeForce RTX 4070' 12010 31820 '' 16 'off') $free) 'en') -join ' ') -notlike '*frame generation*') 'frame generation is not promised where GPU scheduling is off'
+
+        # When it is asked.
+        $e = { param([string[]]$Lines) $l = New-Object System.Collections.ArrayList; foreach ($x in $Lines) { [void]$l.Add((ConvertTo-SettingEntry $x)) }; return , $l }
+        $due = @(
+            @('nothing chosen', $true, @(), @{}, @{}), @('only the language and the controller', $true, @('XIAOHU_LANGUAGE=de', 'XIAOHU_PAD_BIND_A=b'), @{ render_scale = 'medium'; mode = '3' }, @{ language = 'de'; frame_generation = 'default' })
+            @('answered', $false, @(), @{ wish = 'fps' }, @{}), @('skipped', $false, @(), @{ wish = 'skipped' }, @{}), @('a mode chosen', $false, @(), @{ mode = '1' }, @{}), @('mode 3 chosen', $false, @(), @{ mode = '3'; mode_chosen = '1' }, @{})
+            @('render scale High', $false, @(), @{ render_scale = 'high' }, @{}), @('a line of the file', $false, @('VICTORY_HW_RT=1'), @{}, @{}), @('a resolution', $false, @('VICTORY_MENU_RES=1440'), @{}, @{}), @('a row of F1', $false, @(), @{}, @{ ray_tracing = 'on' }), @('another row of F1', $false, @(), @{}, @{ upscaler = 'fsr' }))
+        $wrong = @($due | Where-Object { (Test-FirstWishDue (New-WishState (& $e $_[2]) $_[3] $_[4])) -ne $_[1] } | ForEach-Object { $_[0] })
+        & $check ($wrong.Count -eq 0) "the first question comes only where nothing was chosen yet$(if ($wrong.Count) { ": wrong for $($wrong -join ', ')" })"
+
+        # Choices made by hand stay, one after the other and wherever they were made.
+        $hand = @(
+            @('scale', @('VICTORY_MENU_DLSS=dlaa'), @{}, @{}), @('scale', @('XIAOHU_UPSCALER_SCALE=0.7'), @{}, @{}), @('scale', @('VICTORY_MENU_DLSS='), @{}, @{}), @('scale', @(), @{ render_scale = 'high' }, @{}), @('scale', @(), @{ render_scale = 'medium'; render_scale_chosen = '1' }, @{})
+            @('scale', @(), @{}, @{ upscaler_mode = 'quality' }), @('scale', @(), @{}, @{ upscaler = 'off' }), @('cap', @('VICTORY_MENU_FPS=40'), @{}, @{}), @('cap', @(), @{}, @{ frame_rate = '30' }), @('rt', @('XIAOHU_HW_RT=0'), @{}, @{}), @('rt', @(), @{}, @{ ray_tracing = 'off' })
+            @('weak', @('XIAOHU_WEAK_CPU=0'), @{}, @{}), @('weak', @(), @{ weak_cpu_offer = 'no' }, @{}), @('scale', @('VICTORY_MENU_DLSS=quality'), @{ own = 'VICTORY_MENU_DLSS:performance' }, @{}), @('scale', @('VICTORY_MENU_DLSS=performance'), @{ own = 'VICTORY_MENU_DLSS:performance' }, @{ upscaler_mode = 'performance' }))
+        $wrong = @(foreach ($h in $hand) {
+                $st = New-WishState (& $e $h[1]) $h[2] $h[3]
+                foreach ($who in $strong, $small, $top) { foreach ($wish in 'fps', 'balanced', 'picture') {
+                        $plan = Get-WishPlan $wish $who $st
+                        if ($plan.Set.Contains($h[0]) -or (Get-WishChanges $plan.Set $st -Whole).Contains($WishRows[$h[0]].Key)) { "$($h[0]) after $($h[1]) $($h[2].Keys) $($h[3].Keys), $wish" }
+                    } }
+                foreach ($a in 'slow', 'stutter', 'ugly') { foreach ($k in 'card', 'cpu', 'cap', '') { if ((Get-HowOffer $a @{ Kind = $k; Fps = 30.0; Busy = 70; Cap = 30.0 } @('card-memory') $small $st).Set.Contains($h[0])) { "$($h[0]) after $($h[1]) $($h[2].Keys) $($h[3].Keys), $a $k" } } }
+            })
+        $modeHand = Get-WishPlan 'picture' $top (New-WishState @() @{ mode = '5' })
+        & $check ($wrong.Count -eq 0 -and $modeHand.Mode -eq '5' -and -not $modeHand.Set.Contains('mode') -and (Get-WishSaid $modeHand 'en')[1] -like '*What you have chosen yourself stays as it is.') "a choice made by hand stays ($($hand.Count) kinds, both questions)$(if ($wrong.Count) { ": not $($wrong -join '; ')" })"
+        $env:XIAOHU_HW_RT = '1'
+        $envPlan = Get-WishPlan 'fps' (& $pc 'NVIDIA GeForce RTX 5080' 16303 32500 'AMD Ryzen 7 9800X3D' 16) $free
+        Remove-Item Env:XIAOHU_HW_RT
+        & $check (-not $envPlan.Set.Contains('rt') -and $envPlan.Kept -contains 'rt') 'a switch of the window that started the launcher stays too'
+
+        # Written, marked, answered anew, and taken back: byte for byte, also a file with a byte-order mark and odd line ends.
+        $bytes = [byte[]](@(0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes("# mine`nXIAOHU_LANGUAGE=de`r`n`r`n  VICTORY_REFLEX = on `nXIAOHU_LANGUAGE=en"))
+        $wrong = @(foreach ($with in $true, $false) { foreach ($who in $strong, $small, $top) { foreach ($wish in 'fps', 'balanced', 'picture') {
+                        foreach ($f in $wPath, $wIni) { if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } }
+                        if ($with) { [IO.File]::WriteAllBytes($wPath, $bytes) }
+                        Write-LauncherIni $wDir @{ close_while_playing = '0'; mode = '3' }
+                        $iniWas = [IO.File]::ReadAllText($wIni); $was = Get-WishHash $wPath
+                        $st = New-WishState (Read-SettingsFile $wPath) (Read-LauncherIni $wDir)
+                        $plan = Get-WishPlan $wish $who $st
+                        Save-WishChanges $wPath $wDir (Get-WishChanges $plan.Set $st -Whole) $wish 'wish'
+                        $st = New-WishState (Read-SettingsFile $wPath) (Read-LauncherIni $wDir)
+                        $what = "$wish $($who.Gpu) $with"
+                        foreach ($row in $WishRows.Keys) { $s = Get-WishRowState $row $st; if ($s.Who -ne $(if ($plan.Set.Contains($row)) { 'own' } else { 'none' }) -or ($plan.Set.Contains($row) -and $s.Value -cne $plan.Set[$row])) { "${what}: $row is $($s.Who) $($s.Value)" } }
+                        if ($st.Ini['wish'] -ne $wish -or ($with -and $st.Map['VICTORY_REFLEX'] -ne 'on')) { "${what}: not as written" }
+                        $null = Undo-WishChanges $wPath $wDir
+                        if ((Get-WishHash $wPath) -ne $was -or [IO.File]::ReadAllText($wIni) -cne $iniWas -or [IO.File]::Exists((Join-Path $wDir $WishBackupName))) { "${what}: Undo is not exact" }
+                    } } })
+        & $check ($wrong.Count -eq 0) "what an answer writes is marked, and Undo puts the files back byte for byte$(if ($wrong.Count) { ": $($wrong -join '; ')" })"
+
+        # Another answer takes back what the first had set and nothing else; Undo goes back to the first.
+        [IO.File]::WriteAllText($wPath, "VICTORY_REFLEX=on`r`n"); [IO.File]::Delete($wIni)
+        $answer = { param([string]$Wish, $Who) $st = New-WishState (Read-SettingsFile $wPath) (Read-LauncherIni $wDir); Save-WishChanges $wPath $wDir (Get-WishChanges (Get-WishPlan $Wish $Who $st).Set $st -Whole) $Wish 'wish' }
+        $lines = { $now = Read-SettingsFile $wPath; (@($now | Where-Object { $_.Kind -eq 'setting' } | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ') + " | $((Read-LauncherIni $wDir)['mode'])" }
+        & $answer 'fps' $top; $one = & $lines
+        & $answer 'picture' $top; $two = & $lines
+        $null = Undo-WishChanges $wPath $wDir; $back = & $lines
+        $marks = (Read-LauncherIni $wDir)['own']
+        & $answer 'balanced' $top; $three = & $lines
+        & $check ($one -ceq 'VICTORY_REFLEX=on VICTORY_MENU_DLSS=performance VICTORY_MENU_FPS=60 | ' -and $two -ceq 'VICTORY_REFLEX=on VICTORY_HW_RT=1 | 1' -and $back -ceq $one -and $marks -ceq 'VICTORY_MENU_DLSS:performance|VICTORY_MENU_FPS:60' -and $three -ceq 'VICTORY_REFLEX=on | ') "another answer takes back only what the last one set ($one; $two; $back; $three)"
+
+        # Changed by the player since: that stays, the rest goes back. The same value set by hand is theirs as well.
+        [IO.File]::WriteAllText($wPath, "VICTORY_REFLEX=on`r`n"); [IO.File]::Delete($wIni)
+        & $answer 'fps' $top
+        $en = Read-SettingsFile $wPath; [void](Set-SettingEntry $en 'VICTORY_MENU_FPS' '90'); [void](Set-SettingEntry $en 'VICTORY_VSYNC' '1'); Write-SettingsFile $wPath $en
+        $stay = @(Undo-WishChanges $wPath $wDir); $one = & $lines
+        & $answer 'fps' $top; $two = & $lines
+        & $check (($stay -join ',') -eq 'VICTORY_MENU_FPS' -and $one -ceq 'VICTORY_REFLEX=on VICTORY_MENU_FPS=90 VICTORY_VSYNC=1 | ' -and $two -ceq 'VICTORY_REFLEX=on VICTORY_MENU_FPS=90 VICTORY_VSYNC=1 VICTORY_MENU_DLSS=performance | ') "Undo leaves what the player has changed since, and so does the next answer ($one; $two)"
+        Clear-OwnMarks $wDir @('VICTORY_MENU_DLSS')
+        $stay = @(Undo-WishChanges $wPath $wDir); $one = & $lines
+        & $check (($stay -join ',') -eq 'VICTORY_MENU_DLSS' -and $one -clike '*VICTORY_MENU_DLSS=performance*') 'a value set again by hand is the player''s, and Undo leaves it'
+        [IO.File]::Delete($wIni); [IO.File]::Delete($wPath)
+        & $answer 'picture' $top
+        Save-Mode $wDir '1' $true
+        $byClick = (Get-WishRowState 'mode' (New-WishState @() (Read-LauncherIni $wDir))).Who
+        $stay = @(Undo-WishChanges $wPath $wDir)
+        & $check ($byClick -eq 'hand' -and $stay -contains 'mode' -and (Read-LauncherIni $wDir)['mode'] -eq '1') 'a mode clicked on the page is the player''s, also the one that was set for them'
+        # A folder that cannot be written: nothing is half done.
+        [IO.File]::WriteAllText($wPath, "VICTORY_REFLEX=on`r`n"); [IO.File]::Delete($wIni)
+        $was = Get-WishHash $wPath; $threw = $false
+        & { function Write-LauncherIni { throw 'full' }; try { & $answer 'fps' $strong } catch { $script:wThrew = $true } }
+        & $check ($script:wThrew -and (Get-WishHash $wPath) -eq $was) 'where launcher.ini cannot be written the settings file is as before'
+
+        # After playing: when it is asked.
+        $now = [datetime]'2026-12-27T20:00:00'; $sum = @{ HasRun = $true; Kind = 'ok'; LogName = 'a.log'; EndedAt = $now.AddHours(-1) }
+        $with = { param([hashtable]$More) $s = $sum.Clone(); foreach ($k in $More.Keys) { $s[$k] = $More[$k] }; $s }
+        $wrong = @(@('a session', $true, @{}, $sum), @('today already', $false, @{ how_day = '2026-12-27' }, $sum), @('yesterday', $true, @{ how_day = '2026-12-26'; how_log = 'z.log' }, $sum), @('the same session', $false, @{ how_day = '2026-12-26'; how_log = 'a.log' }, $sum), @('Good, three days ago', $false, @{ how_rest = '2026-12-31' }, $sum),
+            @('Good, a week ago', $true, @{ how_rest = '2026-12-27' }, $sum), @('a crash', $false, @{}, (& $with @{ Kind = 'crash' })), @('four days old', $false, @{}, (& $with @{ EndedAt = $now.AddDays(-4) })), @('none', $false, @{}, $null) |
+            Where-Object { (Test-HowDue $_[2] $_[3] $now) -ne $_[1] } | ForEach-Object { $_[0] })
+        & $check ($wrong.Count -eq 0 -and $HowMinutes -eq 5) "how it ran is asked once a day at most, and once for a session$(if ($wrong.Count) { ": wrong for $($wrong -join ', ')" })"
+        $facts = ConvertFrom-RunFacts @('minutes=12.5', 'causes=memory shaders', 'else')
+        & $check ($facts.Minutes -eq 12.5 -and ($facts.Causes -join ',') -eq 'memory,shaders' -and (ConvertFrom-RunFacts @()).Minutes -eq 0 -and (ConvertFrom-RunFacts @('causes=')).Causes.Count -eq 0) 'the facts of the last run are read'
+
+        # What each answer offers: the cause told, and one change or a plain word.
+        $limit = { param([string]$Kind, [int]$Busy = 99, [double]$Cap = 60.0) @{ Kind = $Kind; Fps = 34.0; Busy = $Busy; Cap = $Cap; Looks = 300 } }
+        $rtx50 = & $pc 'NVIDIA GeForce RTX 5060' 7899 24400 'AMD Ryzen 7 5700X' 16
+        $few32 = & $pc 'NVIDIA GeForce RTX 4070' 12010 32500 'AMD Ryzen 5 5600X' 12
+        $of = { param([string[]]$Lines, [hashtable]$Ini = @{}, [hashtable]$Rows = @{}) New-WishState (& $e $Lines) $Ini $Rows }
+        $fast = 'VICTORY_MENU_DLSS=performance'; $fastOwn = @{ own = 'VICTORY_MENU_DLSS:performance' }
+        $cases = @(
+            @('slow', 'card', @(), $strong, (& $of @()), 'c_card scale=performance'), @('slow', '', @(), $strong, (& $of @()), 'c_none scale=performance'), @('slow', 'card', @(), $strong, (& $of @('VICTORY_MENU_DLSS=quality') @{ own = 'VICTORY_MENU_DLSS:quality' }), 'c_card scale=balanced')
+            @('slow', 'card', @(), $rtx50, (& $of @($fast) $fastOwn), 'c_card rt=0'), @('slow', 'card', @(), $strong, (& $of @($fast) $fastOwn), 'c_card preset=1'), @('slow', 'card', @(), $top, (& $of @($fast) @{ own = 'VICTORY_MENU_DLSS:performance|mode:1'; mode = '1'; mode_chosen = '1' }), 'c_card mode=3')
+            @('slow', 'card', @(), $strong, (& $of @($fast, 'XIAOHU_PERFORMANCE_PRESET=1') @{ own = 'VICTORY_MENU_DLSS:performance|XIAOHU_PERFORMANCE_PRESET:1' }), 'c_card e_card'), @('slow', 'card', @(), $strong, (& $of @('VICTORY_MENU_DLSS=quality', 'XIAOHU_PERFORMANCE_PRESET=0')), 'c_card e_hand')
+            @('slow', 'cpu', @(), $few32, (& $of @()), 'c_cpu weak=1'), @('slow', 'cpu', @(), $few32, (& $of @('XIAOHU_WEAK_CPU=1') @{ own = 'XIAOHU_WEAK_CPU:1' }), 'c_cpu e_cpu'), @('slow', 'cpu', @(), $few32, (& $of @('XIAOHU_WEAK_CPU=0')), 'c_cpu e_hand')
+            @('stutter', 'card', @('shaders'), $strong, (& $of @()), 'c_shaders e_shaders'), @('stutter', 'cpu', @('others'), $strong, (& $of @()), 'c_others e_memory'), @('stutter', '', @('memory', 'shaders'), $strong, (& $of @()), 'c_memory e_memory')
+            @('stutter', '', @('memory'), $small, (& $of @() @{ mode = '3'; mode_chosen = '1'; own = 'mode:3' }), 'c_memory mode=16'), @('stutter', '', @('memory'), $small, (& $of @() @{ mode = '3'; mode_chosen = '1' }), 'c_memory e_hand')
+            @('stutter', '', @('card-memory'), $rtx50, (& $of @()), 'c_card_memory rt=0'), @('stutter', '', @('card-memory'), $strong, (& $of @()), 'c_card_memory texture=1'), @('stutter', 'cpu', @(), $few32, (& $of @()), 'c_cpu weak=1'), @('stutter', 'card', @(), $strong, (& $of @()), ' e_stutter'), @('stutter', 'card', @('card'), $strong, (& $of @()), 'c_card scale=performance')
+            @('ugly', 'card', @(), $strong, (& $of @($fast) $fastOwn), 'c_card scale=balanced'), @('ugly', 'card', @(), $strong, (& $of @()), 'c_card scale=quality'), @('ugly', '', @(), $strong, (& $of @('VICTORY_MENU_DLSS=quality') @{ own = 'VICTORY_MENU_DLSS:quality' }), ' scale=ultraquality')
+            @('ugly', '', @(), $strong, (& $of @('VICTORY_MENU_DLSS=ultraquality') @{ own = 'VICTORY_MENU_DLSS:ultraquality' }), ' rt=1'), @('ugly', '', @(), $rtx50, (& $of @('VICTORY_MENU_DLSS=quality') @{ own = 'VICTORY_MENU_DLSS:quality' }), ' e_picture')
+            @('ugly', '', @(), $top, (& $of @('VICTORY_MENU_DLSS=ultraquality', 'VICTORY_HW_RT=1') @{ own = 'VICTORY_MENU_DLSS:ultraquality|VICTORY_HW_RT:1' }), ' mode=1'), @('ugly', '', @(), $strong, (& $of @() @{ render_scale = 'high' }), ' rt=1'))
+        $wrong = @(foreach ($c in $cases) {
+                $o = Get-HowOffer $c[0] $(if ($c[1]) { & $limit $c[1] } else { $null }) $c[2] $c[3] $c[4]
+                $got = "$(if ($o.Cause) { $o.Cause.Key }) $(if ($o.Set.Count) { & $flat $o.Set } else { $o.End.Key })"
+                $say = "$(Get-HowText $o.Cause 'en')$(Get-HowText $(if ($o.Set.Count) { $o.Offer } else { $o.End }) 'en')"
+                if ($got -cne $c[5] -or $o.Set.Count -gt 1 -or [bool]$o.Set.Count -eq [bool]$o.End -or $say -match '\{\d\}|menu\.|launcher\.|setting\.' -or -not $say) { "$($c[0]) $($c[1]) $($c[2]): '$got' for '$($c[5])' ($say)" }
+            })
+        $cap = Get-HowOffer 'slow' (& $limit 'cap' 60 30.0) @() $strong $free; $cap60 = Get-HowOffer 'slow' (& $limit 'cap' 60 60.0) @() $strong (& $of @('VICTORY_MENU_FPS=60') @{ own = 'VICTORY_MENU_FPS:60' }); $room = Get-HowOffer 'ugly' (& $limit 'cpu' 70) @() $strong $free
+        & $check ($wrong.Count -eq 0 -and $cap.Set['cap'] -eq '60' -and $cap60.Set['cap'] -eq '120' -and $room.Cause.Key -eq 'c_room' -and (Get-HowText $room.Cause 'en') -like '*70 %*') "how it ran: $($cases.Count + 3) cases offer one change, or say why there is none$(if ($wrong.Count) { ": $($wrong -join '; ')" })"
+    } finally {
+        foreach ($n in $wEnv.Keys) { Set-Item "Env:$n" $wEnv[$n] }
+        Remove-Item -LiteralPath $wDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Invoke-SelfTestHeadless {
     $fails = New-Object System.Collections.Generic.List[string]
     $check = { param($cond, [string]$what) if ($cond) { Write-Host "ok: $what" } else { Write-Host "FAIL: $what"; $fails.Add($what) } }
@@ -4869,12 +5120,26 @@ function Invoke-SelfTestHeadless {
         $amdUpDefLabel = ($modelAmd.ItemsById['upscaler'].Choices | Where-Object { $_.Id -eq 'default' } | Select-Object -First 1).Label
         $amdFgTypeIds = @($modelAmd.ItemsById['frame_generator'].Choices | ForEach-Object { $_.Id })
         $amdHid = @('reflex', 'dlss_preset', 'mfg_unlocker' | Where-Object { $modelAmd.ItemsById.ContainsKey($_) }).Count -eq 0
+        & $check ($modelAmd.ItemsById.ContainsKey('radeon_fast') -and $modelAmd.ItemsById['radeon_fast'].CurrentId -eq 'on' -and (New-F1SettingsModel $schema $entries0 $locEn @{} 'AMD Radeon RX 5700 XT').ItemsById['radeon_fast'].CurrentId -eq 'off' -and -not $model0.ItemsById.ContainsKey('radeon_fast') -and -not $modelIntel.ItemsById.ContainsKey('radeon_fast')) 'the row Faster on Radeon is shown for Radeon cards alone, on by itself from the RX 6000 on'
+        $rfDir = (New-Item -ItemType Directory -Force (Join-Path $tmp 'radeon-ended')).FullName
+        $rfFile = Join-Path $rfDir 'radeon-fast-off.marker'
+        $rfEntries = Read-SettingsFile (Join-Path $rfDir 'victory-settings.txt')
+        [void](Set-SettingEntry $rfEntries 'XIAOHU_DATA_DIR' $rfDir)
+        $rfGot = @(foreach ($rfText in "version=$(Get-XiaohuVersion $repo)`nwhy=card`n", "version=$(Get-XiaohuVersion $repo)`nwhy=start`n", "version=0.0.1`nwhy=card`n") {
+                [IO.File]::WriteAllText($rfFile, $rfText)
+                $rfRow = (New-F1SettingsModel $schema $rfEntries $locEn @{} 'AMD Radeon RX 7800 XT').ItemsById['radeon_fast']
+                "$($rfRow.CurrentId)$([int][bool]$rfRow.Hint)"
+            })
+        [void](Set-SettingEntry $rfEntries 'XIAOHU_RADEON_FAST' '1')
+        [IO.File]::WriteAllText($rfFile, "version=$(Get-XiaohuVersion $repo)`nwhy=card`n")
+        $rfGot += (New-F1SettingsModel $schema $rfEntries $locEn @{} 'AMD Radeon RX 7800 XT').ItemsById['radeon_fast'].CurrentId
+        & $check (($rfGot -join ' ') -ceq 'off1 off1 on0 on') "Faster on Radeon is off after a lost card or a failed start of this version, unless chosen ($($rfGot -join ' '))"
         & $check ($amdHid -and $modelAmd.ItemsById.ContainsKey('antilag2') -and ($amdUpIds -notcontains 'dlss') -and ($amdUpIds -contains 'fsr') -and ($amdUpDefLabel -eq 'Default (FSR)') -and ($amdFgTypeIds -notcontains 'dlss') -and ($amdFgTypeIds -contains 'fsr') -and ($amdFgTypeIds -contains 'mvfg')) 'AMD F1 model hides NVIDIA Reflex, DLSS and the MFG unlocker, and keeps Radeon Anti-Lag 2'
         $modelGtx = New-F1SettingsModel $schema $entries0 $locEn @{} 'NVIDIA GeForce GTX 1660 Ti'
         $gtxUpIds = @($modelGtx.ItemsById['upscaler'].Choices | ForEach-Object { $_.Id })
         $gtxFgIds = @($modelGtx.ItemsById['frame_generator'].Choices | ForEach-Object { $_.Id })
         $gtxUpDefLabel = ($modelGtx.ItemsById['upscaler'].Choices | Where-Object { $_.Id -eq 'default' } | Select-Object -First 1).Label
-        $gtxShown = @('dlss_preset', 'mfg_unlocker', 'ray_tracing', 'steady_shadows', 'reflection_rays' | Where-Object { $modelGtx.ItemsById.ContainsKey($_) })
+        $gtxShown = @('dlss_preset', 'mfg_unlocker', 'ray_tracing', 'steady_shadows', 'indoor_light', 'reflection_rays' | Where-Object { $modelGtx.ItemsById.ContainsKey($_) })
         & $check ($gtxShown.Count -eq 0 -and $modelGtx.ItemsById.ContainsKey('reflex') -and $modelGtx.ItemsById.ContainsKey('frame_generation') -and ($gtxUpIds -notcontains 'dlss') -and ($gtxUpIds -contains 'fsr') -and ($gtxUpIds -contains 'xess') -and ($gtxUpDefLabel -eq 'Default (FSR)') -and ($gtxFgIds -notcontains 'dlss') -and ($gtxFgIds -contains 'fsr') -and ($gtxFgIds -contains 'mvfg')) "GTX 16 F1 model hides DLSS, the MFG unlocker and ray tracing, and keeps Reflex, FSR, XeSS and frame generation ($($gtxShown -join ', '))"
         $modelRtx20 = New-F1SettingsModel $schema $entries0 $locEn @{} 'NVIDIA GeForce RTX 2060'
         & $check ($modelRtx20.AllItems.Count -eq $model0.AllItems.Count -and $modelGtx.AllItems.Count -lt $model0.AllItems.Count -and @($modelRtx20.ItemsById['upscaler'].Choices).Count -eq @($model0.ItemsById['upscaler'].Choices).Count) 'an RTX 20 card keeps every row and choice'
@@ -5030,12 +5295,13 @@ function Invoke-SelfTestHeadless {
         # The rows for switches: their defaults, on and off, a value typed by hand, and what the row says of a restart.
         foreach ($sw in @(
                 @('steady_shadows', 'XIAOHU_GI_FRESH', 'VICTORY_GI_FRESH', 'off', 'on', $false, 'Steadier shadows on moving things'),
-                @('reflection_rays', 'XIAOHU_REFL_RAYS_HIGH', 'VICTORY_REFL_RAYS_HIGH', 'normal', 'more', $true, 'Reflection rays'),
+                @('indoor_light', 'XIAOHU_GI_HOLD', 'VICTORY_GI_HOLD', 'off', 'metal', $true, 'Calmer indoor light'),
+                @('reflection_rays', 'XIAOHU_REFL_RAYS_HIGH', 'VICTORY_REFL_RAYS_HIGH', 'normal', 'better', $true, 'Ray-traced reflections'),
                 @('room_light', 'XIAOHU_AMBIENT_ROOM_NEAR', 'VICTORY_AMBIENT_ROOM_NEAR', 'off', 'on', $true, 'Room light (experimental)'),
                 @('even_frames', 'XIAOHU_FG_EVEN_SHOW', 'VICTORY_FG_EVEN_SHOW', 'off', 'on', $false, 'Even frames', 'on'),
                 @('fg_by_load', 'XIAOHU_FG_AUTO', 'VICTORY_FG_AUTO', 'off', 'on', $false, '2x or 3x by load'),
-                @('adaptive_frame', 'XIAOHU_BRAIN', 'VICTORY_BRAIN', 'off', 'on', $false, 'Quicker controls (experimental)'),
-                @('neural_forecast', 'XIAOHU_BRAIN_NEURAL', 'VICTORY_BRAIN_NEURAL', 'off', 'on', $false, 'Neural forecast (experimental)'),
+                @('adaptive_frame', 'XIAOHU_BRAIN', 'VICTORY_BRAIN', 'off', 'on', $false, 'Quicker controls', 'on'),
+                @('neural_forecast', 'XIAOHU_BRAIN_NEURAL', 'VICTORY_BRAIN_NEURAL', 'off', 'on', $false, 'Neural forecast (experimental)', 'on'),
                 @('skip_hidden', 'XIAOHU_SKIP_HIDDEN', 'VICTORY_SKIP_HIDDEN', 'off', 'on', $false, 'Skip what you can''t see (experimental)'),
                 @('tune_pc', 'XIAOHU_TUNE', 'VICTORY_TUNE', 'off', 'on', $false, 'Tune for this PC (experimental)'),
                 @('steady_fps', 'XIAOHU_LOAD_GOVERNOR', 'VICTORY_LOAD_GOVERNOR', 'off', 'on', $true, 'Steady frame rate'),
@@ -5068,6 +5334,16 @@ function Invoke-SelfTestHeadless {
                 $swMsgs = (Read-LocaleCatalog $repo $swTag).Messages
                 & $check ($swMsgs["setting.$swId.about"] -and $swMsgs["setting.$swId.about"] -cne $locEn.Messages["setting.$swId.about"]) "$swId is translated ($swTag)"
             }
+        }
+        # Quicker controls and its forecast: on by themselves, but not on an Intel card; what the player chose goes before that.
+        foreach ($qcId in 'adaptive_frame', 'neural_forecast') {
+            $qcVar = if ($qcId -eq 'adaptive_frame') { 'BRAIN' } else { 'BRAIN_NEURAL' }
+            $qcGot = foreach ($qc in @(@('NVIDIA GeForce RTX 4070', ''), @('AMD Radeon RX 9070 XT', ''), @('Intel(R) Arc(TM) B580 Graphics', ''), @('Intel(R) Arc(TM) B580 Graphics', "XIAOHU_$qcVar=1"), @('Intel(R) Arc(TM) B580 Graphics', "XIAOHU_$qcVar="),
+                    @('NVIDIA GeForce RTX 4070', "XIAOHU_$qcVar=0"), @('AMD Radeon RX 9070 XT', "VICTORY_$qcVar=off"), @('NVIDIA GeForce RTX 4070', "XIAOHU_$qcVar="))) {
+                [IO.File]::WriteAllText($spIntro, "$($qc[1])`r`n", (New-Object Text.UTF8Encoding($false)))
+                (New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{} $qc[0]).ItemsById[$qcId].CurrentId
+            }
+            & $check (($qcGot -join ' ') -ceq 'on on off on off off off on') "${qcId}: on by itself on NVIDIA and AMD, off on Intel, and the player's own word stays ($($qcGot -join ' '))"
         }
         # Graphics preset: Low writes the preset's key, Series S (the default) the empty line; a key typed by hand is read.
         [IO.File]::WriteAllText($spIntro, "", (New-Object Text.UTF8Encoding($false)))
@@ -5417,6 +5693,10 @@ function Invoke-SelfTestHeadless {
         $hagsRead = @{ RamMB = 32768; CommitMB = 65536; TotalCommitMB = 65536; PageDrives = @(); DataDrive = ''; GameDrive = ''; FreeMB = @{}; Hags = 'off'; OnBattery = $false; PowerSaver = $false; Cold = $false; NvHeap = $null; DriverAdvice = $null }
         & $check (@(Format-LaunchChecks $hagsRead $true 12288 $false '' $false $true | Where-Object { $_ -like 'Hardware-accelerated GPU scheduling is off*' }).Count -eq 1 -and @(Format-LaunchChecks $hagsRead $true 12288 $false '' $false $false).Count -eq 0) 'Format-LaunchChecks leaves GPU scheduling out for AMD frame generation'
         & $check ((Test-ModeFrameGen '3') -and (Test-ModeFrameGen '7') -and -not (Test-ModeFrameGen '2') -and -not (Test-ModeFrameGen '16')) 'modes 2 and 16 start without frame generation'
+        # Mode 16 with XIAOHU_RAM16_FG, through the start itself: scripts\tests\ram16-framegen.ps1.
+        & $check ((Get-Ram16FrameGen '') -eq '' -and (Get-Ram16FrameGen '0') -eq '' -and (Get-Ram16FrameGen ' "On" ') -eq 'auto' -and (Get-Ram16FrameGen 'saved') -eq 'saved' -and
+            (Test-Ram16FrameGenCard 'NVIDIA GeForce RTX 4060' 8188 'auto' 'on') -and -not (Test-Ram16FrameGenCard 'NVIDIA GeForce RTX 4060' 8188 'auto' 'off') -and
+            -not (Test-Ram16FrameGenCard 'NVIDIA GeForce RTX 3050 6GB Laptop GPU' 6144 'auto' 'on')) 'the 16 GB RAM profile leaves frame generation off unless XIAOHU_RAM16_FG asks for it, and it comes on by itself only on cards of 8 GB and more'
         $srcDirs = @('crates', 'apps' | ForEach-Object { Join-Path $repo $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
         if ($srcDirs.Count -eq 2) {
             # In a checkout: the switch of each preset is read by the engine, or by the start script that acts on it.
@@ -5493,6 +5773,13 @@ function Invoke-SelfTestHeadless {
         $autoNine = Get-AutoProfileMode 32768 'AMD Radeon RX 9070 XT' 16304 8
         & $check ($autoNine -eq '9' -and (Get-RecommendedWhy $autoNine '32 GB') -like 'This card has 16 GB*' -and (Get-RecommendedWhy '16' '15.9 GB') -like 'Windows sees 15.9 GB of RAM.*' -and (Get-RecommendedWhy '3' '32 GB') -like 'Mode 3 *') "the reason for a mode fits the card: $(Get-RecommendedWhy $autoNine '32 GB')"
         & $check ((Get-RecommendedMode 16282) -eq '16' -and (Get-RecommendedMode 20479) -eq '16' -and (Get-RecommendedMode 20480) -eq '3' -and (Get-RecommendedMode 0) -eq '3') 'physical RAM below 20 GiB recommends the 16 GB mode independently of commit'
+        $wkOff = @(foreach ($tag in $SupportedLocales) {
+                $own = Read-LocaleCatalog $repo $tag
+                foreach ($k in $CpuEnglish.Keys) { $w = [string]$own.Messages["launcher.cpu.$k"]; if (-not $w -or (Get-CpuText $k @() $tag) -cne $w -or ($tag -eq 'en' -and $w -cne $CpuEnglish[$k])) { "${tag}:$k" } }
+            })
+        & $check ($CpuEnglish.Count -ge 18 -and $wkOff.Count -eq 0) "the preset Weaker processor is told in $($SupportedLocales.Count) languages$(if ($wkOff.Count) { ": wrong $($wkOff -join ', ')" })"
+        & $check ((Test-WeakProcessor 'AMD Ryzen 5 5500' 12) -and -not (Test-WeakProcessor 'AMD Ryzen 7 9800X3D' 16) -and (Get-WeakCpuPlan ([ordered]@{}) $null @{} $null 8151 $true $false).FrameGen -and -not (Get-WeakCpuPlan ([ordered]@{}) $null @{} 0 8151 $true $false).FrameGen -and -not (Get-WeakCpuPlan ([ordered]@{}) $null @{} $null 6144 $true $false).FrameGen) 'the preset Weaker processor: who it is for, and frame generation only where nobody turned it off'
+        Test-WishParts $check
         & $check ((Get-AutoProfileMode 32768 'GeForce GTX 1660 Ti' 0 8) -eq '7' -and (Get-AutoProfileMode 32768 'Radeon' 8192 8) -eq '7') 'GTX 16 and small dedicated memory recommend the low-spec profile'
         & $check ((Get-AutoProfileMode 32768 'GeForce RTX 4090' 24576 6) -eq '3' -and (Get-AutoProfileMode 32768 'GeForce RTX 4090' 24576 8) -eq '9' -and (Get-AutoProfileMode 16384 'GeForce RTX 4090' 24576 8) -eq '16') 'Series X 1080p recommendation respects physical core count and the RAM profile'
         & $check ((Get-AutoProfileMode 32768 'AMD Radeon RX 9060 XT' 16191 8) -eq '9' -and (Get-AutoProfileMode 32768 'AMD Radeon RX 9070' 16191 8) -eq '9' -and (Get-AutoProfileMode 32768 'AMD Radeon RX 9060 XT' 8151 8) -eq '7' -and (Get-AutoProfileMode 32768 'AMD Radeon RX 9070' 16191 6) -eq '3' -and (Get-AutoProfileMode 32768 'AMD Radeon RX 6700 XT' 12226 8) -eq '3') 'RX 9060 and 9070 with 16 GB recommend Series X 1080p as RTX cards do'
@@ -5844,7 +6131,7 @@ function Invoke-SelfTestHeadless {
 
                 # --card-budget of the small cards: frame generation's room comes off once, in victory.exe, on cards of 6 to
                 # 8.5 GB; every other card, built-in graphics, and the switch off, as in 3.6.
-                $cbNames = 'XIAOHU_FG_ROOM_ONCE', 'VICTORY_FG_ROOM_ONCE'
+                $cbNames = 'XIAOHU_FG_ROOM_ONCE', 'VICTORY_FG_ROOM_ONCE', 'XIAOHU_SMALL_CARD_ROOM', 'VICTORY_SMALL_CARD_ROOM'
                 $cbOld = @{}; foreach ($k in $cbNames) { $cbOld[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $null) }
                 try {
                     $cbRow = { param([int64]$CardMB, [bool]$Once) (@('', 'dlss', 'fsr') | ForEach-Object { Get-SmallCardBudgetMB $CardMB $_ $Once }) -join '/' }
@@ -5859,7 +6146,11 @@ function Invoke-SelfTestHeadless {
                         @('built-in graphics', 'False', (Test-FgRoomOnce @{} $true)),
                         @('off in the settings', 'False', (Test-FgRoomOnce @{ XIAOHU_FG_ROOM_ONCE = ' "Off" ' } $false)),
                         @('its older name', 'False', (Test-FgRoomOnce @{ XIAOHU_FG_ROOM_ONCE = ''; VICTORY_FG_ROOM_ONCE = '0' } $false)),
-                        @('built-in graphics, asked for', 'False', (Test-FgRoomOnce @{ XIAOHU_FG_ROOM_ONCE = '1' } $true))
+                        @('built-in graphics, asked for', 'False', (Test-FgRoomOnce @{ XIAOHU_FG_ROOM_ONCE = '1' } $true)),
+                        @("Windows' budget alone, unset", 'False', (Test-WindowsBudgetAlone @{} 8192 $false)),
+                        @("Windows' budget alone, 6 and 8 GB", 'True True', "$(Test-WindowsBudgetAlone @{ XIAOHU_SMALL_CARD_ROOM = ' "On" ' } 6144 $false) $(Test-WindowsBudgetAlone @{ VICTORY_SMALL_CARD_ROOM = '1' } 8192 $false)"),
+                        @("Windows' budget alone, 4, 10 GB and built-in", 'False False False', "$(Test-WindowsBudgetAlone @{ XIAOHU_SMALL_CARD_ROOM = '1' } 4096 $false) $(Test-WindowsBudgetAlone @{ XIAOHU_SMALL_CARD_ROOM = '1' } 10240 $false) $(Test-WindowsBudgetAlone @{ XIAOHU_SMALL_CARD_ROOM = '1' } 8192 $true)"),
+                        @("Windows' budget alone, off before its older name", 'False', (Test-WindowsBudgetAlone @{ XIAOHU_SMALL_CARD_ROOM = '0'; VICTORY_SMALL_CARD_ROOM = '1' } 8192 $false))
                     ) | Where-Object { "$($_[1])" -cne "$($_[2])" } | ForEach-Object { "$($_[0]): '$($_[2])' instead of '$($_[1])'" }
                     $env:XIAOHU_FG_ROOM_ONCE = 'no'
                     if (Test-FgRoomOnce @{} $false) { $budgetBad = @($budgetBad) + 'the environment is not read' }
@@ -7636,6 +7927,138 @@ function Invoke-SelfTestHeadless {
             (Read-LastRunFpsFromLines @("2026-12-24T20:28:07.257754Z  INFO xiaohu_gpu::dlssfg: frame generation DLSS 2x: per second $one; per frame of the title 1.00 input copies")).Text
         }
         & $check (($fpsNow -join '|') -eq '119.4 fps (FG)|117.0 fps (FG)|113.6 fps (FG)|112.4 fps (FG)') "with frame generation the pictures shown are counted once ($($fpsNow -join ', '))"
+
+        # Single launcher window per folder: normalization, distinct folders, PLAY-FASTER env isolation,
+        # activation of a responsive window, opening after a hung window or hung startup, updater handoff,
+        # abandoned mutex recovery, PID-safe marker cleanup, and Win32 API compilation.
+        $siRoot = Join-Path $tmp 'single-inst'
+        $siDirA = Join-Path $siRoot 'FolderA'
+        $siDirB = Join-Path $siRoot 'FolderB'
+        $siState = Join-Path $siRoot 'state'
+        [void][IO.Directory]::CreateDirectory($siDirA)
+        [void][IO.Directory]::CreateDirectory($siDirB)
+        [void][IO.Directory]::CreateDirectory($siState)
+        $siK1 = Get-LauncherInstanceKey $siDirA @{}
+        $siK2 = Get-LauncherInstanceKey ($siDirA.ToLowerInvariant() + '\') @{}
+        $siKB = Get-LauncherInstanceKey $siDirB @{}
+        $siKF1 = Get-LauncherInstanceKey $siDirA @{ XIAOHU_GI_FILL_FAST = '1'; XIAOHU_REFLEX = 'boost' }
+        $siKF2 = Get-LauncherInstanceKey $siDirA @{ XIAOHU_REFLEX = 'boost'; XIAOHU_GI_FILL_FAST = '1' }
+        & $check ($siK1.Key -ceq $siK2.Key -and $siK1.Key -cne $siKB.Key -and $siK1.EnvHash -eq '') 'single-instance key normalizes folder path and separates different folders'
+        & $check ($siKF1.Key -cne $siK1.Key -and $siKF1.Key -ceq $siKF2.Key) 'PLAY-FASTER environment overrides get their own launcher slot without colliding with a plain window'
+
+        # Two different folders hold leases simultaneously without interfering.
+        $leaseA = Enter-LauncherSingleInstance -Repo $siDirA -StateDir $siState -EnvOverride @{}
+        $leaseB = Enter-LauncherSingleInstance -Repo $siDirB -StateDir $siState -EnvOverride @{}
+        & $check ($leaseA.Action -eq 'Open' -and $leaseA.Owned -and $leaseB.Action -eq 'Open' -and $leaseB.Owned) 'two different folders open independently at once'
+        # Marker cleanup only removes when PID matches.
+        Write-LauncherWindowMarker $leaseA.MarkerPath 999999 12345
+        Remove-LauncherWindowMarker $leaseA.MarkerPath $PID
+        $keptOther = Read-LauncherWindowMarker $leaseA.MarkerPath
+        Write-LauncherWindowMarker $leaseA.MarkerPath $PID 54321
+        Exit-LauncherSingleInstance $leaseA
+        Exit-LauncherSingleInstance $leaseB
+        & $check ($null -ne $keptOther -and $keptOther.Pid -eq 999999 -and -not (Test-Path -LiteralPath $leaseA.MarkerPath)) 'window marker cleanup leaves another PID alone and removes its own'
+
+        # Helper to hold a named mutex on another thread (mutexes are thread-affine in .NET).
+        $siHold = {
+            param([string]$MutexName, [int]$HoldMs, [bool]$ReleaseCleanly)
+            $sync = [hashtable]::Synchronized(@{ Ready = $false; Done = $false; Err = '' })
+            $psHold = [PowerShell]::Create()
+            $null = $psHold.AddScript({
+                param($name, $ms, $release, $s)
+                try {
+                    $m = New-Object Threading.Mutex($false, $name)
+                    try { $null = $m.WaitOne(2000) } catch [Threading.AbandonedMutexException] { }
+                    $s.Ready = $true
+                    if ($ms -gt 0) { Start-Sleep -Milliseconds $ms }
+                    if ($release) {
+                        try { $m.ReleaseMutex() } catch { }
+                        $m.Dispose()
+                    }
+                } catch { $s.Err = $_.Exception.Message; $s.Ready = $true }
+                finally { $s.Done = $true }
+            }).AddArgument($MutexName).AddArgument($HoldMs).AddArgument($ReleaseCleanly).AddArgument($sync)
+            $ar = $psHold.BeginInvoke()
+            $swWait = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $sync.Ready -and $swWait.ElapsedMilliseconds -lt 3000) { Start-Sleep -Milliseconds 15 }
+            return @{ Ps = $psHold; Ar = $ar; Sync = $sync }
+        }
+        $siJoin = {
+            param($h)
+            try { $null = $h.Ps.EndInvoke($h.Ar) } catch { }
+            try { $h.Ps.Dispose() } catch { }
+        }
+
+        # Contended mutex + responsive open window -> Activated (focuses existing window, no second start).
+        $siKAct = Get-LauncherInstanceKey (Join-Path $siRoot 'Act') @{}
+        $siActMarker = Join-Path $siState $siKAct.MarkerName
+        $hAct = & $siHold $siKAct.MutexName 2500 $true
+        try {
+            Write-LauncherWindowMarker $siActMarker 424242 77777
+            $focusedBox = @{ Pair = '' }
+            $resAct = Enter-LauncherSingleInstance -Repo (Join-Path $siRoot 'Act') -StateDir $siState -EnvOverride @{} -WaitMs 1500 -PollMs 40 `
+                -IsPidAlive { param($p) $p -eq 424242 } `
+                -ProbeWindow { param($hw, $p, $t) 'alive' } `
+                -FocusWindow { param($hw, $p) $focusedBox.Pair = "$p/$hw"; $true }
+            & $check ($resAct.Action -eq 'Activated' -and -not $resAct.Hung -and $focusedBox.Pair -eq '424242/77777') "second start brings a responsive open window forward ($($resAct.Action), $($focusedBox.Pair))"
+        } finally { & $siJoin $hAct }
+
+        # Contended mutex + hung window -> OpenAfterHang (second start opens after all, with a word on it).
+        $siKHung = Get-LauncherInstanceKey (Join-Path $siRoot 'Hung') @{}
+        $siHungMarker = Join-Path $siState $siKHung.MarkerName
+        $hHung = & $siHold $siKHung.MutexName 2000 $true
+        try {
+            Write-LauncherWindowMarker $siHungMarker 515151 88888
+            $resHung = Enter-LauncherSingleInstance -Repo (Join-Path $siRoot 'Hung') -StateDir $siState -EnvOverride @{} -WaitMs 1500 -PollMs 40 `
+                -IsPidAlive { param($p) $p -eq 515151 } `
+                -ProbeWindow { param($hw, $p, $t) 'hung' } `
+                -FocusWindow { param($hw, $p) $true }
+            # Also hung before creating a window (HWND == 0 past timeout).
+            Write-LauncherWindowMarker $siHungMarker 515151 0
+            $resHungEarly = Enter-LauncherSingleInstance -Repo (Join-Path $siRoot 'Hung') -StateDir $siState -EnvOverride @{} -WaitMs 200 -StartMs 400 -PollMs 40 `
+                -IsPidAlive { param($p) $p -eq 515151 } `
+                -ProbeWindow { param($hw, $p, $t) 'missing' } `
+                -FocusWindow { param($hw, $p) $false }
+            & $check ($resHung.Action -eq 'OpenAfterHang' -and $resHung.Hung -and $resHungEarly.Action -eq 'OpenAfterHang' -and $resHungEarly.Hung) 'a hung launcher window or stuck startup lets the second start open after all with a notice'
+        } finally { & $siJoin $hHung }
+
+        # One that still draws its first window (a slow PC, clicked twice) is waited for and then shown: no word of a frozen one.
+        $siKSlow = Get-LauncherInstanceKey (Join-Path $siRoot 'Slow') @{}
+        $siSlowMarker = Join-Path $siState $siKSlow.MarkerName
+        $hSlow = & $siHold $siKSlow.MutexName 2500 $true
+        try {
+            Write-LauncherWindowMarker $siSlowMarker 616161 0
+            $siSlow = @{ Asked = 0 }
+            $resSlow = Enter-LauncherSingleInstance -Repo (Join-Path $siRoot 'Slow') -StateDir $siState -EnvOverride @{} -WaitMs 150 -StartMs 2000 -PollMs 40 `
+                -IsPidAlive { param($p) $siSlow.Asked++; if ($siSlow.Asked -eq 8) { Write-LauncherWindowMarker $siSlowMarker 616161 99999 }; $p -eq 616161 } `
+                -ProbeWindow { param($hw, $p, $t) 'alive' } `
+                -FocusWindow { param($hw, $p) $true }
+            & $check ($resSlow.Action -eq 'Activated' -and $siSlow.Asked -ge 8) "a launcher that is still opening its window is waited for ($($resSlow.Action) after $($siSlow.Asked) looks)"
+        } finally { & $siJoin $hSlow }
+
+        # Updater handoff: old launcher releases mutex shortly after restart -> new launcher acquires cleanly.
+        $siKUpd = Get-LauncherInstanceKey (Join-Path $siRoot 'Upd') @{}
+        $hUpd = & $siHold $siKUpd.MutexName 180 $true
+        try {
+            $resUpd = Enter-LauncherSingleInstance -Repo (Join-Path $siRoot 'Upd') -StateDir $siState -EnvOverride @{} -WaitMs 2000 -PollMs 40 `
+                -IsPidAlive { param($p) $false } -ProbeWindow { param($hw, $p, $t) 'missing' } -FocusWindow { param($hw, $p) $false }
+            $updOk = ($resUpd.Action -eq 'Open' -and $resUpd.Owned -and -not $resUpd.Hung)
+            Exit-LauncherSingleInstance $resUpd
+            & $check $updOk 'updater restart acquires the mutex cleanly once the old launcher exits'
+        } finally { & $siJoin $hUpd }
+
+        # Abandoned mutex (crashed launcher): next start recovers cleanly without a hang warning.
+        $siKAb = Get-LauncherInstanceKey (Join-Path $siRoot 'Abandon') @{}
+        $hAb = & $siHold $siKAb.MutexName 50 $false
+        & $siJoin $hAb
+        $resAb = Enter-LauncherSingleInstance -Repo (Join-Path $siRoot 'Abandon') -StateDir $siState -EnvOverride @{} -WaitMs 1000 -PollMs 40
+        $abOk = ($resAb.Action -eq 'Open' -and $resAb.Owned -and -not $resAb.Hung)
+        Exit-LauncherSingleInstance $resAb
+        & $check $abOk 'abandoned mutex from a killed launcher recovers cleanly'
+
+        # Win32 window helper compiles cleanly in both PowerShell editions and treats zero HWND as missing.
+        $apiOk = (Initialize-LauncherWindowApi) -and ([XiaohuLauncherWin32]::TestWindowState([IntPtr]::Zero, [uint32]$PID, 50) -eq 'missing')
+        & $check $apiOk 'Win32 single-instance window helper compiles and validates handles'
     } finally {
         try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     }
@@ -7687,10 +8110,24 @@ if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.Apartme
     exit $LASTEXITCODE
 }
 
+$script:LauncherInstanceLease = $null
+$script:LauncherOpenedAfterHang = $false
+if (-not $SelfTest -and -not $Snapshot -and $CloseAfter -le 0 -and (Get-Command Enter-LauncherSingleInstance -ErrorAction SilentlyContinue)) {
+    $lease = Enter-LauncherSingleInstance -Repo $repo
+    if ($lease.Action -eq 'Activated') {
+        exit 0
+    }
+    $script:LauncherInstanceLease = $lease
+    if ($lease.Action -eq 'OpenAfterHang') {
+        $script:LauncherOpenedAfterHang = $true
+    }
+}
+
 try {
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
     try { Add-Type -AssemblyName System.Xaml } catch { }
 } catch {
+    if (Get-Command Exit-LauncherSingleInstance -ErrorAction SilentlyContinue) { Exit-LauncherSingleInstance $script:LauncherInstanceLease }
     Show-Fatal "The launcher window needs WPF (part of Windows), which could not be loaded: $($_.Exception.Message)`r`nPLAY_FRAMEGEN.cmd still works."
     exit 1
 }
@@ -7708,6 +8145,8 @@ $ReadPc = {
     catch { $o.Errors += "launch-checks.ps1: $($_.Exception.Message)" }
     $o.PhysicalCores = 0
     if ($o.Checks -and $env:XIAOHU_AUTO_PROFILE -eq '1') { $o.PhysicalCores = Get-AutoProfileCores }
+    $o.Cpu = $null
+    if ($o.Checks -and (Get-Command Get-ProcessorFacts -ErrorAction SilentlyContinue)) { $o.Cpu = Get-ProcessorFacts }
     if ($o.Checks) {
         if ($card6BelowMB -gt 0) { $o.Card6BelowMB = $card6BelowMB }
         $o.Card8BelowMB = $card8BelowMB
@@ -8275,6 +8714,9 @@ function New-SysRowXaml($r) {
     } elseif ($r.Id -eq 'Amdnr') {
         # The words are set by Show-Amdnr, in the player's language.
         $extra = '<TextBlock x:Name="AmdnrNote" Style="{StaticResource Muted}" TextWrapping="Wrap" FontSize="12.5" Margin="0,4,0,0"/><StackPanel x:Name="AmdnrActions" Margin="0,8,0,0" IsEnabled="False"><CheckBox x:Name="AmdnrUse" Style="{StaticResource DarkCheck}" IsChecked="False" Margin="0,0,0,8"/><Border x:Name="AmdnrModsWarn" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,0,0,8"><StackPanel><TextBlock x:Name="AmdnrModsWarnText" TextWrapping="Wrap" Foreground="#F1DDB8" FontSize="12.5"/><Button x:Name="AmdnrModsOn" Style="{StaticResource AccentBtn}" Padding="10,4" FontSize="12.5" HorizontalAlignment="Left" Margin="0,6,0,0"/></StackPanel></Border><WrapPanel><Button x:Name="AmdnrPick" Padding="12,5" Margin="0,0,6,6"/><Button x:Name="AmdnrRemove" Style="{StaticResource GhostBtn}" Padding="10,5" Margin="0,0,6,6"/><Button x:Name="AmdnrOpen" Style="{StaticResource GhostBtn}" Padding="10,5" Margin="0,0,6,6"/></WrapPanel></StackPanel>'
+    } elseif ($r.Id -eq 'Cpu') {
+        # The words are set by Show-WeakCpu, in the player's language.
+        $extra = '<TextBlock x:Name="CpuNote" Style="{StaticResource Muted}" TextWrapping="Wrap" FontSize="12.5" Margin="0,2,0,0" Visibility="Collapsed"/><WrapPanel x:Name="CpuActions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="CpuPresetBtn" Content="" Padding="12,5"/></WrapPanel>'
     } elseif ($r.Id -eq 'D3d12') {
         $extra = '<WrapPanel x:Name="D3d12Actions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="D3d12Get" Style="{StaticResource AccentBtn}" Content="Get D3D12" Padding="12,5" ToolTip="Run Get-D3D12.cmd to download Microsoft Direct3D 12 Agility SDK (D3D12Core.dll, about 25 MB, once)"/></WrapPanel>'
     } elseif ($r.Id -eq 'NvHeap') {
@@ -8877,6 +9319,7 @@ $Xaml = @'
                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
                  <TextBlock x:Name="LastRunTitle" Text="" FontSize="14" FontWeight="SemiBold" Foreground="#F5F7FA" TextWrapping="Wrap"/>
                  <TextBlock x:Name="LastRunDetail" Style="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="0,1,0,0" Visibility="Collapsed"/>
+                 <TextBlock x:Name="LastRunLimit" Text="" FontSize="12.5" Foreground="#D5DCE8" TextWrapping="Wrap" Margin="0,5,0,0" Visibility="Collapsed"/>
                </StackPanel>
                <Button x:Name="LastRunReportBtn" Grid.Column="2" Style="{StaticResource AccentBtn}" Content="Report of the last run" Padding="12,6" VerticalAlignment="Center"
                        AutomationProperties.Name="Report of the last run"
@@ -8885,6 +9328,15 @@ $Xaml = @'
            </Border>
            <ScrollViewer x:Name="PlayScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="28,14,28,12" Focusable="False">
             <StackPanel x:Name="ModeColumn">
+              <!-- Shown only when a second start opened because an earlier launcher window in this folder did not respond. -->
+              <Border x:Name="HungLauncherCard" Style="{StaticResource WarnCard}" Margin="0,0,0,12" Padding="15,10" Visibility="Collapsed">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock Text="&#xE7BA;" FontFamily="Segoe MDL2 Assets" FontSize="17" Foreground="#F5B94A" VerticalAlignment="Top" Margin="0,2,0,0"/>
+                  <TextBlock x:Name="HungLauncherText" Grid.Column="1" TextWrapping="Wrap" FontSize="13.5" Foreground="#F5E3BE" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                  <Button x:Name="HungLauncherCloseBtn" Grid.Column="2" Style="{StaticResource GhostBtn}" Content="OK" Padding="12,4" VerticalAlignment="Center" AutomationProperties.Name="Dismiss notice"/>
+                </Grid>
+              </Border>
               <!-- Play header row -->
               <Grid Margin="0,0,0,12">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -8893,6 +9345,7 @@ $Xaml = @'
                   <TextBlock Style="{StaticResource Muted}" FontSize="13" Margin="0,2,0,0" Text="Pick a mode and launch. Hardware details and rarely used options live in This PC and Settings."/>
                 </StackPanel>
                 <WrapPanel Grid.Column="1" VerticalAlignment="Center">
+                  <Button x:Name="AskAgainBtn" Style="{StaticResource GhostBtn}" Content="" Padding="11,6" Margin="0,0,8,0" Visibility="Collapsed"/>
                   <Button x:Name="PlayRecPillBtn" Style="{StaticResource GhostBtn}" Content="Use recommended" Padding="11,6" Margin="0,0,8,0" Visibility="Collapsed"
                           ToolTip="Select the launcher's recommended mode for this PC"/>
                   <Button x:Name="PlayPcBadgeBtn" Style="{StaticResource ChipBtn}" Padding="12,6" ToolTip="Open This PC (hardware readiness, SDKs, game folder, shader cache)">
@@ -8903,6 +9356,36 @@ $Xaml = @'
                   </Button>
                 </WrapPanel>
               </Grid>
+
+              <!-- The two questions (Update-Ask): what matters more, at a first start; how it ran, after playing. One card for both. -->
+              <Border x:Name="AskCard" Style="{StaticResource AccentCard}" Margin="0,0,0,12" Padding="18,14" Visibility="Collapsed">
+                <StackPanel>
+                  <TextBlock x:Name="AskTitle" Text="" FontSize="16.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
+                  <TextBlock x:Name="AskText" Text="" FontSize="13" LineHeight="19" Foreground="#E5D9BF" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                  <WrapPanel Margin="0,11,0,-6">
+                    <Button x:Name="AskBtn1" Content="" Padding="16,8" Margin="0,0,8,6"/>
+                    <Button x:Name="AskBtn2" Content="" Padding="16,8" Margin="0,0,8,6"/>
+                    <Button x:Name="AskBtn3" Content="" Padding="16,8" Margin="0,0,8,6"/>
+                    <Button x:Name="AskBtn4" Content="" Padding="16,8" Margin="0,0,8,6"/>
+                    <Button x:Name="AskQuietBtn" Style="{StaticResource GhostBtn}" Content="" Padding="12,8" Margin="0,0,0,6"/>
+                  </WrapPanel>
+                </StackPanel>
+              </Border>
+
+              <!-- The preset "Weaker processor": offered where the processor is one, or held the last session back (Show-WeakCpu). -->
+              <Border x:Name="WeakCpuCard" Style="{StaticResource AccentCard}" Margin="0,0,0,12" Padding="16,12" Visibility="Collapsed">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
+                    <TextBlock x:Name="WeakCpuTitle" Text="" FontSize="14.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="WeakCpuText" Text="" FontSize="12.5" Foreground="#D4C29E" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <Button x:Name="WeakCpuUseBtn" Style="{StaticResource AccentBtn}" Content="" Padding="14,6" Margin="0,0,0,6"/>
+                    <Button x:Name="WeakCpuLaterBtn" Style="{StaticResource GhostBtn}" Content="" Padding="12,5"/>
+                  </StackPanel>
+                </Grid>
+              </Border>
 
               <!-- Playthroughs: groups of saves (victory.exe playthrough). Not shown until the program says they are on. -->
               <Border x:Name="PlaythroughBox" Background="#121722" BorderBrush="#1F2738" BorderThickness="1" CornerRadius="12" Padding="14,9" Margin="0,0,0,12" Visibility="Collapsed"
@@ -9029,10 +9512,12 @@ $Xaml = @'
            <Border Grid.Row="4" Margin="28,4,28,18" CornerRadius="16" Background="#121722" BorderBrush="#4A3716" BorderThickness="1" Padding="22,15">
              <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="24" ShadowDepth="0" Opacity="0.45"/></Border.Effect>
              <Grid>
-               <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+               <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                  <TextBlock x:Name="PlaySummary" Text="Mode 3" FontSize="16.5" FontWeight="SemiBold" Foreground="#F8FAFC" TextWrapping="Wrap"/>
                  <TextBlock x:Name="PlayNote" Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" Text="Opens a console window with the game's messages: keep it open while playing. In the game: F1 settings menu, F9 stats panel."/>
+                 <!-- Whether the next start has the neural network (Show-NeuralNote). -->
+                 <TextBlock x:Name="NeuralNote" Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" Text="" TextWrapping="Wrap" Visibility="Collapsed"/>
                </StackPanel>
                <Button x:Name="PlayPrepareBtn" Grid.Column="1" Style="{StaticResource GhostBtn}" Content="Prepare shaders" Padding="12,9" Margin="0,0,8,0" VerticalAlignment="Center"
                        AutomationProperties.Name="Prepare shaders now (optional)"
@@ -9040,15 +9525,7 @@ $Xaml = @'
                <Button x:Name="PlayReportQuickBtn" Grid.Column="2" Content="Report" Padding="14,9" Margin="0,0,12,0" VerticalAlignment="Center"
                        AutomationProperties.Name="Report"
                        ToolTip="Open the Report page to generate a diagnostic report"/>
-               <Button x:Name="NeuralBtn" Grid.Column="3" Style="{StaticResource AccentBtn}" Padding="16,8" Margin="0,0,12,0" VerticalAlignment="Center"
-                       AutomationProperties.Name="Play with the neural network (experimental)"
-                       ToolTip="Experimental, NVIDIA cards: starts the game with the switches of PLAY-FASTER.cmd, frame generation 2x and the small neural network that forecasts when your graphics card will be done with a frame. For this start only; what you have set yourself stays.">
-                 <StackPanel>
-                   <TextBlock Text="Play with neural network" FontSize="14.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
-                   <TextBlock Text="experimental" FontSize="11.5" Opacity="0.75" HorizontalAlignment="Center"/>
-                 </StackPanel>
-               </Button>
-               <Button x:Name="PlayBtn" Grid.Column="4" Style="{StaticResource PlayBtn}" VerticalAlignment="Center" ToolTip="Ctrl+Enter" AutomationProperties.Name="Play">
+               <Button x:Name="PlayBtn" Grid.Column="3" Style="{StaticResource PlayBtn}" VerticalAlignment="Center" ToolTip="Ctrl+Enter" AutomationProperties.Name="Play">
                  <StackPanel Orientation="Horizontal">
                    <Path Data="M0,0 L15,9 L0,18 Z" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" VerticalAlignment="Center" Margin="0,0,13,0"/>
                    <TextBlock Text="PLAY" FontSize="23" FontWeight="Bold" VerticalAlignment="Center"/>
@@ -9655,6 +10132,7 @@ try {
         try { $roBox = $window.FindName($roName); if ($roBox) { $roBox.IsReadOnly = $true; $roBox.Background = [Windows.Media.BrushConverter]::new().ConvertFrom('#10141D') } } catch { }
     }
 } catch {
+    if (Get-Command Exit-LauncherSingleInstance -ErrorAction SilentlyContinue) { Exit-LauncherSingleInstance $script:LauncherInstanceLease }
     Show-Fatal "The launcher window could not be built: $($_.Exception.Message)`r`nPLAY_FRAMEGEN.cmd still works."
     exit 1
 }
@@ -10854,6 +11332,9 @@ function Start-UpdateInstall {
         Set-Status "Restarting Xiaohu Launcher to finish updating to v$($res.NewVersion)..."
         try {
             Start-CmdWindow "/d /c `"`"$($res.HelperCmd)`"`"" $repo -Hidden | Out-Null
+            if (Get-Command Exit-LauncherSingleInstance -ErrorAction SilentlyContinue) {
+                Exit-LauncherSingleInstance $script:LauncherInstanceLease
+            }
             $window.Close()
         } catch {
             & $giveUp
@@ -10873,6 +11354,7 @@ $script:CompactPlayBar = $false
 $script:ModeFromUser = $false
 $script:Recommended = ''
 
+$script:OwnScale = $null
 function Get-ModeInfo([string]$Id) { $Modes | Where-Object { $_.Id -eq $Id } | Select-Object -First 1 }
 
 function Update-ModeVisuals {
@@ -10884,6 +11366,8 @@ function Update-ModeVisuals {
     }
     $info = Get-ModeInfo $script:Mode
     $rsInfo = Get-RenderScaleInfo $script:RenderScale
+    # (Set for the player as a line of victory-settings.txt, which goes before the choice above it.)
+    if ($script:OwnScale) { $rsInfo = $script:OwnScale }
     $label = if ($script:Mode -eq '16') { '16 GB RAM profile' } else { "Mode $($script:Mode)" }
     if ($script:CompactPlayBar) {
         $ui.PlaySummary.Text = "${label}  |  Render scale: $($rsInfo.Label) ($($rsInfo.Scale))"
@@ -10892,6 +11376,7 @@ function Update-ModeVisuals {
     }
     $how = if ($script:Mode -eq '16') { 'PLAY_16GB.cmd' } else { "PLAY_FRAMEGEN.cmd $($script:Mode)" }
     $ui.PlayNote.Text = "Starts $how in a console window with the game's messages: keep it open while playing. In the game: F1 / F10 settings menu, F9 stats panel."
+    if (Get-Command Show-NeuralNote -ErrorAction SilentlyContinue) { Show-NeuralNote }
     Update-GlanceStrip
 }
 
@@ -11424,6 +11909,8 @@ function Show-Readings($r, $err) {
     if (-not $script:ModeFromUser -and -not $script:ModeSaved) { Select-Mode $script:Recommended }
     Update-ModeVisuals
     $ui.RecUse.IsEnabled = $script:Mode -ne $script:Recommended
+    Show-WeakCpu
+    Update-Ask
     Show-ShaderStatus $r.ShaderStatus
     # Read before the mode was known, and the 16 GB profile has shaders of its own on an RTX 50: ask once more.
     if (-not (Test-ShaderStatusFitsMode $r.ShaderStatus)) { Start-ShaderStatusRefresh }
@@ -11920,6 +12407,7 @@ function Invoke-F1SettingChange($Item, [string]$ChoiceId) {
         $hdr = if ($script:F1Model) { $script:F1Model.Header } else { $DefaultSettingsHeader }
         Apply-F1SettingToEntries $Item.Spec $ChoiceId $entries $hdr
         Write-SettingsFile $path $entries
+        Set-ByHand $entries
         if ($Item.Id -eq 'upscaler_mode') { $script:RenderScaleChangedInSession = $false }   # the later choice of the two
         $iniNote = Save-GameIniChoices ([ordered]@{ ([string]$Item.Id) = @{ Value = $ChoiceId; Default = [string]$Item.Spec.default } })
         # Clean up any legacy key copy in launcher.ini if one still exists.
@@ -11980,6 +12468,7 @@ function Update-SettingsUi([switch]$IfChanged) {
     $t = New-Object Data.DataTable
     foreach ($c in 'Raw', 'Name', 'Shown', 'Kind', 'Note') { [void]$t.Columns.Add($c) }
     $settings = @($entries | Where-Object { $_.Kind -eq 'setting' })
+    $ownNow = if (Get-Command Get-OwnMarks -ErrorAction SilentlyContinue) { Get-OwnMarks (Read-LauncherIni $script:SettingsDir) } else { @{} }
     $last = @{}
     for ($i = 0; $i -lt $settings.Count; $i++) { $last[$settings[$i].Name.ToUpperInvariant()] = $i }
     for ($i = 0; $i -lt $settings.Count; $i++) {
@@ -11988,6 +12477,7 @@ function Update-SettingsUi([switch]$IfChanged) {
         if ($last[$e.Name.ToUpperInvariant()] -ne $i) { $note = 'a later line of this name wins over this one' }
         elseif ($e.Name -cne $e.Name.ToUpperInvariant()) { $note = 'small letters: change it to put it in capitals' }
         $kind = if ($script:ManagedKeys.Contains($e.Name) -or $e.Name -like 'VICTORY_MENU_*') { 'F1 MENU' } else { 'SWITCH' }
+        if (-not $note -and $ownNow.Contains($e.Name.ToUpperInvariant()) -and "$($ownNow[$e.Name.ToUpperInvariant()])" -ceq $e.Value) { $note = 'set by the launcher for you' }
         $shown = if ($e.Value -eq '') { '(empty: back to the default)' } else { $e.Value }
         [void]$t.Rows.Add($e.Raw, $e.Name, $shown, $kind, $note)
     }
@@ -12008,6 +12498,13 @@ function Update-SettingsUi([switch]$IfChanged) {
     } else { $ui.StrayBox.Visibility = 'Collapsed' }
 }
 
+# What the player has just set here is theirs, also at a value the launcher had chosen for them (launcher-wish.ps1).
+function Set-ByHand($Entries, [string[]]$Names = @()) {
+    if (-not (Get-Command Clear-OwnMarks -ErrorAction SilentlyContinue)) { return }
+    Clear-OwnMarks $script:SettingsDir @(@($Names) + @($Entries | Where-Object { $_.Kind -eq 'setting' -and $_.Changed } | ForEach-Object { $_.Name.ToUpperInvariant() }))
+    if ($script:AskState -and $ui.AskCard) { Update-Ask }
+}
+
 # A change: the file read again (the F1 menu may have saved since), changed, written, shown. $Names: the lines the player has
 # written or taken out by hand; a profile's are none.
 function Invoke-SettingsChange([scriptblock]$Change, [string[]]$Names = @()) {
@@ -12016,6 +12513,7 @@ function Invoke-SettingsChange([scriptblock]$Change, [string[]]$Names = @()) {
         $entries = Read-SettingsForChange $path
         $msg = & $Change $entries
         Write-SettingsFile $path $entries
+        Set-ByHand $entries $Names
         if (@($Names | Where-Object { $_ -in 'VICTORY_MENU_DLSS', 'XIAOHU_UPSCALER_SCALE', 'VICTORY_UPSCALER_SCALE' }).Count) { $script:RenderScaleChangedInSession = $false }
         $iniNote = if ($Names.Count -and $script:F1Schema) { Save-GameIniChoices (Get-ChosenRows $script:F1Schema $entries $Names) } else { '' }
         Update-SettingsUi
@@ -12115,7 +12613,348 @@ function Show-LastRunSummary($Summary) {
     $ui.LastRunCard.Visibility = 'Visible'
 }
 
+# ---- The preset "Weaker processor", and what held the last session back (launch-checks.ps1 decides both) --------
+
+$WeakCpuIniKey = 'weak_cpu_offer'
+$script:PlayLimit = $null
+$ReadPlayLimit = {
+    param([string]$Scripts, [string]$Log)
+    try { . (Join-Path $Scripts 'launch-checks.ps1'); return (Get-PlayLimit (Read-PlayLimitLines $Log)) } catch { return $null }
+}
+
+# The minutes played and the causes the report proves (scripts\report.ps1 -Facts).
+$ReadRunFacts = {
+    param([string]$Scripts, [string]$Log)
+    try { return @{ Lines = @(& (Join-Path $Scripts 'report.ps1') -Facts -Log $Log) } } catch { return $null }
+}
+
+function Start-PlayLimit {
+    $script:PlayLimit = $null
+    $script:RunFacts = $null
+    Show-WeakCpu
+    if ($SelfTest -or -not (Get-Command Get-PlayLimit -ErrorAction SilentlyContinue)) { return }
+    $log = if ($Snapshot) { $SnapshotLog } else { try { "$(Find-LatestRunLog -LocalAppData $env:LOCALAPPDATA -CheckEnvLog)" } catch { '' } }
+    if (-not $log -or $log -ieq 'none') { return }
+    Start-Background $ReadPlayLimit @($scripts, $log) {
+        param($res, $err)
+        $script:PlayLimit = $res
+        Show-WeakCpu
+        if ($Snapshot -or $script:ReadOnlyMode -or -not (Get-Command Test-HowDue -ErrorAction SilentlyContinue)) { return }
+        # The whole log is read only where there is a question to ask about it.
+        $sum = $script:LastRunSummary
+        if (-not (Test-HowDue (Read-LauncherIni $script:SettingsDir) $sum (Get-Date))) { return }
+        $own = Find-LatestRunLog -LocalAppData $env:LOCALAPPDATA -CheckEnvLog
+        if (-not $own -or [IO.Path]::GetFileName($own) -ne $sum.LogName) { return }
+        Start-Background $ReadRunFacts @($scripts, $own) {
+            param($res, $err)
+            if ($res) { $script:RunFacts = ConvertFrom-RunFacts $res.Lines; $script:AskClosed = $false; Update-Ask }
+        }
+    }
+}
+
+# The line beside PLAY: whether the next start has the neural network, or why it rests. Nothing while the card is not read.
+function Show-NeuralNote {
+    if (-not $ui.NeuralNote -or -not (Get-Command Get-NeuralState -ErrorAction SilentlyContinue)) { return }
+    $map = Read-VictorySettingsMap (Get-SettingsPath)
+    $state = Get-NeuralState $map $script:GameIniRows "$(Get-ReadGpuName)" ([bool](Test-ModeFrameGen $script:Mode)) ($script:Mode -eq '16') ($script:Mode -in '5', '6')
+    $ui.NeuralNote.Text = if ($state) { Get-NeuralText $state (Get-DesiredLocaleTag (Read-SettingsFile (Get-SettingsPath))) } else { '' }
+    $ui.NeuralNote.Visibility = if ($state) { 'Visible' } else { 'Collapsed' }
+}
+
+# The offer on the Play page, the preset's button on This PC (there it can always be switched) and the line under the last run.
+function Show-WeakCpu {
+    Show-NeuralNote
+    if (-not $ui.WeakCpuCard -or -not (Get-Command Get-WeakCpuOffer -ErrorAction SilentlyContinue)) { return }
+    $lang = Get-DesiredLocaleTag (Read-SettingsFile (Get-SettingsPath))
+    $say = { param([string]$Key, [object[]]$With = @()) Get-CpuText $Key $With $lang }
+    $r = $script:Readings
+    $ramMB = if ($r) { [int64]$r.RamMB } else { [int64]0 }
+    $held = if ($script:LastRunSummary -and $script:LastRunSummary.HasRun) { Get-PlayLimitText $script:PlayLimit $ramMB $lang } else { '' }
+    $ui.LastRunLimit.Text = $held
+    $ui.LastRunLimit.Visibility = if ($held) { 'Visible' } else { 'Collapsed' }
+    $cpu = if ($r) { $r.Cpu } else { $null }
+    if (-not $cpu) {
+        foreach ($n in 'WeakCpuCard', 'CpuNote', 'CpuActions') { $ui[$n].Visibility = 'Collapsed' }
+        return
+    }
+    $map = Read-VictorySettingsMap (Get-SettingsPath)
+    $on = Test-WeakCpuSwitch $map
+    # What it would set at the next start of this mode, as play-foxhound.ps1 works it out. Frame generation: only with the 16 GB
+    # profile, on a card that can, and where nobody turned it off. Nothing to set (all of it chosen by the player): no offer.
+    $rate = if ("$($map['VICTORY_MENU_FRAMEGEN'])".Trim() -eq '0' -or "$($map['XIAOHU_FRAME_GENERATION'])".Trim() -in 'off', '0') { 0 } else { $null }
+    $canFg = -not $r.IsGtx16 -and (-not $r.NoDlss -or $r.AmdFsr4 -or $r.IsIntel)
+    $plan = Get-WeakCpuPlan $map $null $script:GameIniRows $rate ([int64]$r.CardMB) ($canFg -and $script:Mode -eq '16') (Test-ModeFrameGen $script:Mode)
+    $sets = @(if ($plan.Set.Count) { & $say 'sets' })
+    if ($plan.FrameGen) { $sets += & $say 'sets_fg' }
+    if ($plan.Set.Count -and $script:Mode -in '1', '2', '4', '6', '9' -and -not $r.NoDlss -and -not $r.IsIntel) { $sets += & $say 'series_x' }
+    $offer = if ($sets.Count) { Get-WeakCpuOffer $cpu.Name $cpu.Threads $script:PlayLimit $on ("$((Read-LauncherIni $script:SettingsDir)[$WeakCpuIniKey])" -eq 'no') } else { '' }
+    # Not beside a question, and not by the threads alone where the player has said what matters: that answer took them into account.
+    if ($script:AskState -or ($offer -eq 'few' -and "$((Read-LauncherIni $script:SettingsDir)['wish'])" -in 'fps', 'balanced', 'picture')) { $offer = '' }
+    $sets += & $say 'stays'
+    $ui.WeakCpuTitle.Text = & $say 'name'
+    $ui.WeakCpuUseBtn.Content = & $say 'use'; $ui.WeakCpuLaterBtn.Content = & $say 'later'
+    if ($offer) {
+        $why = if ($offer -eq 'held') { & $say 'offer_held' } else { & $say 'offer_few' @($(if ($cpu.Cores -gt 0) { $cpu.Cores } else { '?' }), $cpu.Threads) }
+        $ui.WeakCpuText.Text = (@($why) + $sets) -join ' '
+    }
+    $ui.WeakCpuCard.Visibility = if ($offer -and ($Snapshot -or -not $script:ReadOnlyMode)) { 'Visible' } else { 'Collapsed' }
+    # This PC: the processor as Windows names it, and the preset.
+    $facts = @($cpu.Name)
+    if ($cpu.Cores -gt 0) { $facts += "$($cpu.Cores) cores" }
+    $facts += "$($cpu.Threads) threads"
+    if ($cpu.MHz -gt 0) { $facts += "$(($cpu.MHz / 1000.0).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)) GHz" }
+    $ui.CpuNote.Text = "$((@($facts | Where-Object { $_ })) -join ', ').$(if ($on) { "`n$(& $say 'name'): $($sets -join ' ')" })"
+    $ui.CpuNote.Visibility = 'Visible'
+    $ui.CpuPresetBtn.Content = if ($on) { & $say 'use_off' } else { "$(& $say 'name'): $(& $say 'use')" }
+    $ui.CpuPresetBtn.ToolTip = "XIAOHU_WEAK_CPU: $($sets -join ' ')"
+    $ui.CpuPresetBtn.Tag = if ($on) { '0' } else { '1' }
+    $ui.CpuPresetBtn.IsEnabled = -not $script:ReadOnlyMode
+    $ui.CpuActions.Visibility = 'Visible'
+}
+
+# One line of victory-settings.txt; nothing else is written, so what the player has chosen stays.
+function Set-WeakCpu([bool]$WantOn) {
+    if ($script:ReadOnlyMode) { return }
+    $said = Get-CpuText $(if ($WantOn) { 'now_on' } else { 'now_off' }) @() (Get-DesiredLocaleTag (Read-SettingsFile (Get-SettingsPath)))
+    Invoke-SettingsChange { param($en) [void](Set-SettingEntry $en 'XIAOHU_WEAK_CPU' $(if ($WantOn) { '1' } else { '0' })); $said }
+    Set-Status $(if ($script:SettingsSaved) { $said } else { $ui.SetStatus.Text })
+    Show-WeakCpu
+}
+
+# ---- The two questions on the Play page (launcher-wish.ps1 decides what an answer changes) ----------------------
+
+$script:AskState = ''        # '' nothing shown; wish, how: a question; offer: one change; done: what was set, with Undo; said: a word only
+$script:AskAgain = $false    # the first question, asked for with the button above the page
+$script:AskClosed = $false   # put away for now
+$script:AskOffer = $null
+$script:HowAsked = $false
+$script:RunFacts = $null
+
+function Get-AskNow {
+    Update-GameIniRows
+    return (New-WishState (Read-SettingsForChange (Get-SettingsPath)) (Read-LauncherIni $script:SettingsDir) $script:GameIniRows $script:ModeFromUser)
+}
+function Get-AskLanguage { return (Get-DesiredLocaleTag (Read-SettingsFile (Get-SettingsPath))) }
+
+# Fills the card. $Buttons: up to four answers, @{ Id; Text; Main }; $Quiet: the one that changes nothing.
+function Show-AskCard([string]$State, [string]$Title, [string[]]$Lines, $Buttons, $Quiet = $null) {
+    $script:AskState = $State
+    $ui.AskTitle.Text = $Title
+    $ui.AskText.Text = @($Lines | Where-Object { $_ }) -join "`n"
+    for ($i = 1; $i -le 4; $i++) {
+        $b = $ui["AskBtn$i"]
+        $of = if ($i -le @($Buttons).Count) { @($Buttons)[$i - 1] } else { $null }
+        $b.Visibility = if ($of) { 'Visible' } else { 'Collapsed' }
+        if (-not $of) { continue }
+        $b.Content = $of.Text; $b.Tag = $of.Id
+        $b.Style = $ui.RootBorder.FindResource($(if ($of.Main) { 'AccentBtn' } else { 'Btn' }))
+        [Windows.Automation.AutomationProperties]::SetName($b, $of.Text)
+    }
+    $ui.AskQuietBtn.Visibility = if ($Quiet) { 'Visible' } else { 'Collapsed' }
+    if ($Quiet) { $ui.AskQuietBtn.Content = $Quiet.Text; $ui.AskQuietBtn.Tag = $Quiet.Id }
+    $ui.AskAgainBtn.IsEnabled = $State -ne 'wish'
+    $ui.AskCard.Visibility = 'Visible'
+    Show-WeakCpu
+    # (In a low window it would stand below the edge.)
+    $ui.AskCard.UpdateLayout()
+    $ui.AskCard.BringIntoView()
+}
+function Hide-AskCard {
+    $script:AskState = ''
+    $ui.AskAgainBtn.IsEnabled = $true
+    $ui.AskCard.Visibility = 'Collapsed'
+    Show-WeakCpu
+}
+
+function Show-WishQuestion([string]$Lang) {
+    $w = { param($k) Get-WishText $k @() $Lang }
+    Show-AskCard 'wish' (& $w 'title') @(& $w 'about') @(@{ Id = 'wish:fps'; Text = & $w 'fps' }, @{ Id = 'wish:balanced'; Text = & $w 'balanced' }, @{ Id = 'wish:picture'; Text = & $w 'picture' }) @{ Id = 'wish:skip'; Text = & $w 'skip' }
+}
+function Show-HowQuestion([string]$Lang, [double]$Minutes) {
+    $w = { param($k) Get-WishText $k @() $Lang }
+    Show-AskCard 'how' (& $w 'how_title') @(Get-WishText 'how_about' @([int][math]::Floor($Minutes)) $Lang) @(@{ Id = 'how:good'; Text = & $w 'good' }, @{ Id = 'how:stutter'; Text = & $w 'stutter' },
+        @{ Id = 'how:slow'; Text = & $w 'slow' }, @{ Id = 'how:ugly'; Text = & $w 'ugly' }) @{ Id = 'close'; Text = Get-CpuText 'later' @() $Lang }
+}
+function Show-HowOffer([string]$Lang, $Offer) {
+    $script:AskOffer = $Offer
+    $cause = Get-HowText $Offer.Cause $Lang
+    if ($Offer.Offer) {
+        Show-AskCard 'offer' (Get-WishText 'how_title' @() $Lang) @($cause, (Get-HowText $Offer.Offer $Lang)) @(@{ Id = 'do'; Text = Get-WishText 'change' @() $Lang; Main = $true }) @{ Id = 'close'; Text = Get-CpuText 'later' @() $Lang }
+    } else { Show-AskCard 'said' (Get-WishText 'how_title' @() $Lang) @($cause, (Get-HowText $Offer.End $Lang)) @(@{ Id = 'close'; Text = 'OK' }) }
+}
+# What the launcher has set, with Undo. $Lines: what was chosen and why.
+function Show-AskDone([string]$Lang, [string]$About, [string[]]$Lines) {
+    Show-AskCard 'done' (Get-WishText $(if ($About -eq 'wish') { 'chosen_title' } else { 'done_title' }) @() $Lang) $Lines @(@{ Id = 'keep'; Text = Get-WishText 'keep' @() $Lang; Main = $true }, @{ Id = 'undo'; Text = Get-WishText 'undo' @() $Lang })
+}
+function Get-AskPc { return (ConvertTo-WishPc $script:Readings $(if ($script:Recommended) { $script:Recommended } else { '3' })) }
+
+# The lines for what was set last, from what launcher.ini keeps for Undo.
+function Get-AskDoneLines([hashtable]$Ini, $St, [string]$Lang) {
+    $next = Get-WishText 'from_next' @() $Lang
+    if ("$($Ini['undo_about'])" -eq 'wish' -and "$($Ini['wish'])" -in 'fps', 'balanced', 'picture') {
+        $said = Get-WishSaid (Get-WishPlan "$($Ini['wish'])" (Get-AskPc) $St) $Lang
+        return @($said[0], "$($said[1]) $next")
+    }
+    $parts = foreach ($m in ("$($Ini['undo'])" -split '\|')) {
+        if ($m -notmatch '^([A-Za-z0-9_]+):([^:]*):') { continue }
+        $name = $Matches[1]; $new = $Matches[2]
+        $row = @($WishRows.Keys | Where-Object { $WishRows[$_].Key -eq $name })[0]
+        if (-not $row -or $new -eq '-') { continue }
+        if ($row -eq 'mode') { Get-WishText $(if ($new -in '1', '3', '16') { "p_mode_$new" } else { 'p_mode' }) @($new) $Lang; continue }
+        $word = switch ($row) {
+            'scale' { Get-LauncherText "menu.choice.$($new -replace '^ultraquality$', 'ultra_quality')" ($new -replace '^ultra', 'ultra ') @() $Lang }
+            'fg' { "${new}x" }
+            'cap' { $new }
+            'texture' { Get-LauncherText 'menu.choice.1_level_down' '1 level down' @() $Lang }
+            default { if ($new -eq '1') { Get-LauncherText 'menu.choice.on' 'on' @() $Lang } else { Get-LauncherText 'menu.choice.off' 'off' @() $Lang } }
+        }
+        "$(Get-LauncherText $WishRows[$row].Label $WishRows[$row].English @() $Lang): $word"
+    }
+    return @("$(@($parts) -join ', '). $next")
+}
+
+# Decides what the card shows. A question that was asked stays until it is answered or put away.
+function Update-Ask {
+    if (-not $ui.AskCard -or -not (Get-Command New-WishState -ErrorAction SilentlyContinue)) { return }
+    if (-not $script:Readings) { return }
+    $lang = Get-AskLanguage
+    $ini = Read-LauncherIni $script:SettingsDir
+    $st = Get-AskNow
+    # The render scale we set, for the line under PLAY.
+    $scale = Get-WishRowState 'scale' $st
+    $script:OwnScale = if ($scale.Who -eq 'own') { @{ Label = (Format-TitleCaseChoice ($scale.Value -replace '^ultra', 'ultra ')); Scale = @{ ultraquality = '0.77'; quality = '0.67'; balanced = '0.58'; performance = '0.5' }[$scale.Value] } } else { $null }
+    Update-ModeVisuals
+    $ui.AskAgainBtn.Content = Get-WishText 'again' @() $lang
+    $ui.AskAgainBtn.ToolTip = Get-WishText 'title' @() $lang
+    $ui.AskAgainBtn.Visibility = if ($script:ReadOnlyMode -and -not $Snapshot) { 'Collapsed' } else { 'Visible' }
+    if ($script:AskState -in 'offer', 'said') { return }
+    if ($script:AskAgain) { Show-WishQuestion $lang; return }
+    if ($script:AskClosed) { Hide-AskCard; return }
+    if ($script:HowAsked) { return }
+    if (Test-FirstWishDue $st) { Show-WishQuestion $lang; return }
+    if ($script:RunFacts -and $script:RunFacts.Minutes -ge $HowMinutes -and -not $script:ReadOnlyMode -and (Test-HowDue $ini $script:LastRunSummary (Get-Date))) {
+        try {
+            $ini['how_day'] = (Get-Date).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+            $ini['how_log'] = $script:LastRunSummary.LogName
+            Write-LauncherIni $script:SettingsDir $ini
+            $script:HowAsked = $true
+            Show-HowQuestion $lang $script:RunFacts.Minutes
+            return
+        } catch { }   # (Where that cannot be kept, it would be asked at every start: not at all, then.)
+    }
+    if ($ini.ContainsKey('undo')) { Show-AskDone $lang "$($ini['undo_about'])" (Get-AskDoneLines $ini $st $lang); return }
+    Hide-AskCard
+}
+
+# After a change of the launcher's own: the mode as saved now, the settings page, the shaders.
+function Update-AfterAsk {
+    $ini = Read-LauncherIni $script:SettingsDir
+    $script:ModeSaved = Test-SavedModeChoice $ini
+    if (-not $script:ModeFromUser -or $script:ModeSaved) { Select-Mode $(if ($script:ModeSaved) { $ini['mode'] } elseif ($script:Recommended) { $script:Recommended } else { '3' }) }
+    $ui.RecUse.IsEnabled = $script:Recommended -and $script:Mode -ne $script:Recommended
+    $script:SetStamp = ''
+    Update-SettingsUi
+    Start-ShaderStatusRefresh
+}
+
+function Invoke-Ask([string]$Id) {
+    if ($script:ReadOnlyMode) { return }
+    $lang = Get-AskLanguage
+    $dir = $script:SettingsDir
+    try {
+        switch -Regex ($Id) {
+            '^wish:skip$' {
+                $ini = Read-LauncherIni $dir
+                if (-not "$($ini['wish'])") { $ini['wish'] = 'skipped'; Write-LauncherIni $dir $ini }
+                $script:AskAgain = $false; $script:AskClosed = $true
+                Hide-AskCard
+            }
+            '^wish:(fps|balanced|picture)$' {
+                $wish = $Matches[1]
+                $st = Get-AskNow
+                $plan = Get-WishPlan $wish (Get-AskPc) $st
+                Save-WishChanges (Get-SettingsPath) $dir (Get-WishChanges $plan.Set $st -Whole) $wish 'wish'
+                $script:AskAgain = $false; $script:AskClosed = $false; $script:HowAsked = $false
+                Update-AfterAsk
+                $script:AskState = ''
+                Update-Ask
+            }
+            '^how:good$' {
+                $ini = Read-LauncherIni $dir
+                $ini['how_rest'] = (Get-Date).AddDays(7).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+                Clear-WishUndo $ini $dir
+                Write-LauncherIni $dir $ini
+                Show-AskCard 'said' (Get-WishText 'how_title' @() $lang) @(Get-WishText 'thanks' @() $lang) @(@{ Id = 'close'; Text = 'OK' })
+            }
+            '^how:(slow|stutter|ugly)$' {
+                Show-HowOffer $lang (Get-HowOffer $Matches[1] $script:PlayLimit $(if ($script:RunFacts) { $script:RunFacts.Causes } else { @() }) (Get-AskPc) (Get-AskNow))
+            }
+            '^do$' {
+                $st = Get-AskNow
+                Save-WishChanges (Get-SettingsPath) $dir (Get-WishChanges $script:AskOffer.Set $st) '' 'how'
+                $script:HowAsked = $false; $script:AskClosed = $false; $script:AskOffer = $null
+                Update-AfterAsk
+                $script:AskState = ''
+                Update-Ask
+            }
+            '^undo$' {
+                $null = Undo-WishChanges (Get-SettingsPath) $dir
+                Update-AfterAsk
+                $script:AskState = ''
+                Update-Ask
+                Set-Status (Get-WishText 'undone' @() $lang)
+            }
+            '^keep$' {
+                $ini = Read-LauncherIni $dir
+                Clear-WishUndo $ini $dir
+                Write-LauncherIni $dir $ini
+                Hide-AskCard
+            }
+            '^close$' { $script:AskClosed = $true; $script:HowAsked = $false; Hide-AskCard }
+        }
+    } catch { Set-Status (Get-SaveFailureText $_ 'Not saved: ' $dir) }
+}
+
+# PLAY without an answer to the first question is an answer too.
+function Skip-Wish { if ($script:AskState -eq 'wish' -and -not $script:AskAgain) { Invoke-Ask 'wish:skip' } }
+
+# Render scale chosen on the Play page: theirs, and the one we had set goes.
+function Set-RenderScaleByHand {
+    if ($script:ReadOnlyMode -or -not (Get-Command New-WishState -ErrorAction SilentlyContinue)) { return }
+    try {
+        $path = Get-SettingsPath
+        $ours = (Get-WishRowState 'scale' (New-WishState (Read-SettingsFile $path) (Read-LauncherIni $script:SettingsDir))).Who -eq 'own'
+        if ($ours) {
+            $entries = Read-SettingsFile $path
+            while (Remove-SettingEntry $entries '' $WishRows['scale'].Key) { }
+            Write-SettingsFile $path $entries
+            Clear-OwnMarks $script:SettingsDir @($WishRows['scale'].Key)
+        }
+        $ini = Read-LauncherIni $script:SettingsDir
+        $ini['render_scale_chosen'] = '1'
+        Write-LauncherIni $script:SettingsDir $ini
+        if ($ours) { $script:OwnScale = $null; Update-ModeVisuals; Update-SettingsUi }
+    } catch { Set-Status (Get-SaveFailureText $_ 'Could not save launcher.ini: ') }
+}
+
+# "Reset to defaults" took the lines away: their marks go too, and there is nothing to take back. (The mode stays, as it says.)
+function Reset-Ask {
+    if (-not (Get-Command Get-OwnMarks -ErrorAction SilentlyContinue)) { return }
+    $ini = Read-LauncherIni $script:SettingsDir
+    $own = Get-OwnMarks $ini
+    foreach ($n in @($own.Keys)) { if ($n -ne 'mode') { $own.Remove($n) } }
+    Set-OwnMarks $ini $own
+    Clear-WishUndo $ini $script:SettingsDir
+    Write-LauncherIni $script:SettingsDir $ini
+    $script:AskState = ''; $script:AskClosed = $true
+    Update-Ask
+}
+
 function Update-LastRunBanner {
+    Update-LastRunCard
+    Start-PlayLimit
+}
+function Update-LastRunCard {
     if ($Snapshot) {
         if ($SnapshotLog -and $SnapshotLog -ine 'none') {
             Show-LastRunSummary (Read-LastRunSummary -ExplicitLogPath $SnapshotLog)
@@ -12142,7 +12981,6 @@ $PreloadTimer.Interval = [TimeSpan]::FromSeconds(2)
 
 function Set-LaunchButtonsEnabled([bool]$Enabled) {
     $ui.PlayBtn.IsEnabled = $Enabled
-    $ui.NeuralBtn.IsEnabled = $Enabled
     $ui.DriverPlayAnywayBtn.IsEnabled = $Enabled
     if ($ui.PlayPrepareBtn) { $ui.PlayPrepareBtn.IsEnabled = $Enabled }
     $ui.PreloadBtn.IsEnabled = $Enabled
@@ -12666,32 +13504,8 @@ function Confirm-ClearLeftoverGameProcesses {
     return $true
 }
 
-# "Play with neural network": the switches of scripts\play-faster.ps1 for this PC, as NAME -> value. What the player set stays.
-# Said: what keeps the network from working, in words for the status line; '' where nothing does.
-function Get-NeuralSwitches {
-    $got = @{ Env = [ordered]@{}; Said = '' }
-    $out = Join-Path ([IO.Path]::GetTempPath()) "xiaohu-neural-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 8)).txt"
-    try {
-        $a = @{ Out = $out; Neural = $true }
-        $sp = Get-SettingsPath
-        if ($sp -and (Test-Path -LiteralPath $sp)) { $a.Settings = $sp }
-        $gpu = "$(Get-ReadGpuName)"
-        if ($gpu) { $a.Card = $gpu }
-        & (Join-Path $PSScriptRoot 'play-faster.ps1') @a 6>$null
-        foreach ($line in [IO.File]::ReadAllLines($out)) {
-            $n, $v = $line -split '=', 2
-            if ($n -eq '#SAID') { $got.Said = $v } elseif ($n -match '^XIAOHU_[A-Z0-9_]+$') { $got.Env[$n] = $v }
-        }
-    } finally { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
-    return $got
-}
-
 function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     if (-not (Test-PlaythroughReady)) { return }
-    $neural = $null
-    if ($script:WithNeural) {
-        try { $neural = Get-NeuralSwitches } catch { Set-Status "The neural network's switches could not be read ($($_.Exception.Message)). Click PLAY for the usual start."; return }
-    }
     $pipeElig = [bool]($script:PipelineLruCapEligibility -and $script:PipelineLruCapEligibility.Eligible)
     $launch = Resolve-LauncherPlayLaunch -SettingsPath (Get-SettingsPath) -Mode $script:Mode -RenderScale $script:RenderScale -FlipCover $script:FlipCover `
         -PipelineLruCap 'off' -PipelineLruCapEligible $pipeElig `
@@ -12721,9 +13535,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     $prevFlipCover = $env:XIAOHU_FLIP_COVER
     $prevPipeLruCap = $env:XIAOHU_PIPELINE_LRU_CAP
     $prevLaunchedBy = $env:XIAOHU_LAUNCHED_BY
-    $prevNeural = @{}
     try {
-        if ($neural) { foreach ($n in $neural.Env.Keys) { $prevNeural[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $neural.Env[$n]) } }
         if ($PrebuildHandled) { $env:VICTORY_PREBUILD_HANDLED = '1' } else { Remove-Item Env:VICTORY_PREBUILD_HANDLED -ErrorAction SilentlyContinue }
         if ($PrebuildMode) { $env:VICTORY_PREBUILD_MODE = $PrebuildMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
         if ($pipes) { $env:VICTORY_PREBUILD_PIPELINES = $pipes } else { Remove-Item Env:VICTORY_PREBUILD_PIPELINES -ErrorAction SilentlyContinue }
@@ -12737,7 +13549,6 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
         Set-Status "Could not start $($c.File): $($_.Exception.Message)"
         return
     } finally {
-        foreach ($n in $prevNeural.Keys) { [Environment]::SetEnvironmentVariable($n, $prevNeural[$n]) }
         if ($null -ne $prevHandled) { $env:VICTORY_PREBUILD_HANDLED = $prevHandled } else { Remove-Item Env:VICTORY_PREBUILD_HANDLED -ErrorAction SilentlyContinue }
         if ($null -ne $prevMode) { $env:VICTORY_PREBUILD_MODE = $prevMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
         if ($null -ne $prevPipes) { $env:VICTORY_PREBUILD_PIPELINES = $prevPipes } else { Remove-Item Env:VICTORY_PREBUILD_PIPELINES -ErrorAction SilentlyContinue }
@@ -12752,7 +13563,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     $script:CloseOnLaunch = [bool]$script:CloseWhilePlaying
     Set-LaunchButtonsEnabled $false
     Set-GameState 'warn' 'Starting (see the console window)'
-    Set-Status "$(if ($neural) { if ($neural.Said) { "$($neural.Said) " } else { 'With the neural network. ' } })Started $($c.File)$(if ($script:Mode -ne '16') { " $($script:Mode)" }). $(if ($script:CloseOnLaunch) { 'The launcher will close once the game window opens.' } else { 'The launcher comes back when the game has ended.' })"
+    Set-Status "Started $($c.File)$(if ($script:Mode -ne '16') { " $($script:Mode)" }). $(if ($script:CloseOnLaunch) { 'The launcher will close once the game window opens.' } else { 'The launcher comes back when the game has ended.' })"
     $script:Minimized = $true
     $window.WindowState = 'Minimized'
     $GameTimer.Start()
@@ -13048,6 +13859,7 @@ function Start-Game {
         }
     }
     if (-not (Confirm-ClearLeftoverGameProcesses)) { return }
+    if (Get-Command Skip-Wish -ErrorAction SilentlyContinue) { Skip-Wish }
     Save-Mode
     Save-RenderScale
     Save-FlipCover
@@ -13206,9 +14018,27 @@ foreach ($m in $Modes) {
             Select-Mode ([string]$s.Tag) -FromUser
             Save-Mode
             $ui.RecUse.IsEnabled = $script:Recommended -and $script:Mode -ne $script:Recommended
+            Show-WeakCpu
             Start-ShaderStatusRefresh
         })
 }
+foreach ($b in $ui.AskBtn1, $ui.AskBtn2, $ui.AskBtn3, $ui.AskBtn4, $ui.AskQuietBtn) { $b.Add_Click({ param($s, $e) Invoke-Ask ([string]$s.Tag) }) }
+$ui.AskAgainBtn.Add_Click({
+        if ($script:ReadOnlyMode -or -not $script:Readings) { return }
+        $script:AskAgain = $true; $script:AskState = ''
+        Update-Ask
+        [void]$ui.AskBtn1.Focus()
+    })
+$ui.WeakCpuUseBtn.Add_Click({ Set-WeakCpu $true })
+$ui.CpuPresetBtn.Add_Click({ Set-WeakCpu ("$($ui.CpuPresetBtn.Tag)" -eq '1') })
+$ui.WeakCpuLaterBtn.Add_Click({
+        try {
+            $h = Read-LauncherIni $script:SettingsDir
+            $h[$WeakCpuIniKey] = 'no'
+            Write-LauncherIni $script:SettingsDir $h
+        } catch { Set-Status (Get-SaveFailureText $_ 'Could not save launcher.ini: ') }
+        $ui.WeakCpuCard.Visibility = 'Collapsed'
+    })
 foreach ($rsBtn in @($ui.ScaleMedium, $ui.ScaleHigh)) {
     $rsBtn.Add_Checked({
             param($s, $e)
@@ -13216,6 +14046,7 @@ foreach ($rsBtn in @($ui.ScaleMedium, $ui.ScaleHigh)) {
             $script:RenderScaleChangedInSession = $true
             Select-RenderScale ([string]$s.Tag)
             Save-RenderScale
+            Set-RenderScaleByHand
             # An upscaler mode chosen in F1 before is not the last choice any more.
             $null = Save-GameIniChoices ([ordered]@{ upscaler_mode = @{ Value = 'default'; Default = 'default' } })
         })
@@ -13236,18 +14067,8 @@ $ui.PipeLruCapChk.Add_Click({
         Save-PipelineLruCap
     })
 $ui.RecUse.Add_Click({ if ($script:Recommended) { $script:ModeChangedInSession = $true; Select-Mode $script:Recommended -FromUser; Save-Mode; $ui.RecUse.IsEnabled = $false; Start-ShaderStatusRefresh } })
-$script:WithNeural = $false
-$ui.PlayBtn.Add_Click({ $script:WithNeural = $false; Start-Game })
-$ui.NeuralBtn.Add_Click({
-        $gpu = "$(Get-ReadGpuName)"
-        if ($gpu -and (Get-Command Test-NvidiaCard -ErrorAction SilentlyContinue) -and -not (Test-NvidiaCard $gpu)) {
-            Set-Status 'The neural network is for NVIDIA cards for now: we have not tried it on others. Click PLAY for the usual start.'
-            return
-        }
-        $script:WithNeural = $true
-        Start-Game
-    })
-$ui.DriverPlayAnywayBtn.Add_Click({ $script:WithNeural = $false; Start-Game })
+$ui.PlayBtn.Add_Click({ Start-Game })
+$ui.DriverPlayAnywayBtn.Add_Click({ Start-Game })
 $ui.DriverDownloadBtn.Add_Click({
         if ($script:ReadOnlyMode) { return }
         $url = if ($script:DriverAdvice -and $script:DriverAdvice.DownloadUrl) { [string]$script:DriverAdvice.DownloadUrl } else { 'https://www.nvidia.com/Download/index.aspx' }
@@ -13306,6 +14127,11 @@ $ui.LastRunReportBtn.Add_Click({
         Show-Page 'Report'
         Start-Report
     })
+if ($ui.HungLauncherCloseBtn) {
+    $ui.HungLauncherCloseBtn.Add_Click({
+            if ($ui.HungLauncherCard) { $ui.HungLauncherCard.Visibility = 'Collapsed' }
+        })
+}
 $ui.PbCancelBtn.Add_Click({ Hide-PrebuildOverlay; Set-Status 'Ready.' })
 $ui.PbContinueBtn.Add_Click({
         $picked = if ($ui.PbOptAll.IsChecked) { 'all' } elseif ($ui.PbOptNow.IsChecked) { 'now' } else { 'common' }
@@ -13660,6 +14486,7 @@ $ui.SetReset.Add_Click({
         if ($answer -ne 'Yes' -or (& $running)) { return }
         try {
             $b = Reset-SettingsFile $p $data (Get-OldSettingsFile)
+            Reset-Ask
             Update-SettingsUi
             $kept = @(@($b.Settings) + @($b.Ini) | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFileName($_) }) -join ' and '
             $ui.SetStatus.Text = "Reset.$(if ($kept) { " The old choices are kept as $kept." })"
@@ -13856,7 +14683,7 @@ $window.Add_PreviewKeyDown({
         elseif ($e.Key -eq $K::D6 -or $e.Key -eq $K::NumPad6) { $ui.NavReport.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::D7 -or $e.Key -eq $K::NumPad7) { $ui.NavHelp.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::D8 -or $e.Key -eq $K::NumPad8) { $ui.NavController.IsChecked = $true; $e.Handled = $true }
-        elseif ($e.Key -eq $K::Enter) { if ($ui.PagePlay.Visibility -eq 'Visible' -and $ui.PlayBtn.IsEnabled) { $script:WithNeural = $false; Start-Game; $e.Handled = $true } }
+        elseif ($e.Key -eq $K::Enter) { if ($ui.PagePlay.Visibility -eq 'Visible' -and $ui.PlayBtn.IsEnabled) { Start-Game; $e.Handled = $true } }
     })
 
 # ---- Start ------------------------------------------------------------------------------------------------------
@@ -13878,6 +14705,10 @@ function Initialize-Window {
     Sync-PrebuildPrefCombo
     Sync-CloseWhilePlayingChk
     Update-LastRunBanner
+    if ($script:LauncherOpenedAfterHang -and $ui.HungLauncherCard -and $ui.HungLauncherText) {
+        $ui.HungLauncherText.Text = Get-StartText 'launcher_hung'
+        $ui.HungLauncherCard.Visibility = 'Visible'
+    }
     Update-SettingsUi
     Update-SavesUi
     Update-ModsUi
@@ -13927,7 +14758,7 @@ function Invoke-SelfTest {
     & $check ($ptOff -and (Test-PlaythroughReady) -and $null -eq $script:Playthroughs -and $ui.PlaythroughBox.Visibility -eq 'Collapsed') 'switched off, or with an older program, there is no row and the saves are those of always'
     $ptArgs = foreach ($t in '--name=a b', 'a"b\', 'a\\"b', '\', '') { ConvertTo-ProgramArgument $t }
     & $check (($ptArgs -join '|') -ceq '"--name=a b"|"a\"b\\"|"a\\\\\"b"|"\\"|""') "a name reaches the program as it was typed ($($ptArgs -join '|'))"
-    $need = @('NeuralBtn', 'RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavController', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayPrepareBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
+    $need = @('NeuralNote', 'RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavController', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayPrepareBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
         'PrebuildPreparePanel', 'PrepEstTime', 'PrepDiskSpace', 'PrepRamCap', 'PrepSkipBtn', 'PrepStartBtn',
         'UpdateCheckBtn', 'UpdateBanner', 'UpdateBannerTitle', 'UpdateBannerSub', 'UpdateProgressBar', 'UpdateNowBtn', 'UpdateNotesBtn', 'UpdateLaterBtn',
         'StatusStripGrid', 'GlanceGpuBtn', 'GlanceGpuVal', 'GlanceShaderBtn', 'GlanceShaderVal', 'GlanceRamBtn', 'GlanceRamVal', 'GlanceFpsBtn', 'GlanceFpsVal',
@@ -13939,7 +14770,7 @@ function Invoke-SelfTest {
         'PageController', 'PadTitle', 'PadAbout', 'PadUnavailableBox', 'PadUnavailableText', 'PadSectionsHost', 'PadStatus',
         'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'Dlss5Actions', 'Dlss5Pick', 'Dlss5Open', 'LabAmdnr', 'AmdnrNote', 'AmdnrModsWarn', 'AmdnrModsWarnText', 'AmdnrModsOn', 'AmdnrActions', 'AmdnrUse', 'AmdnrPick', 'AmdnrRemove', 'AmdnrOpen', 'D3d12Actions', 'D3d12Get',
         'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn', 'CloseOnPlayBox', 'CloseOnPlayChk',
-        'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunReportBtn',
+        'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunLimit', 'LastRunReportBtn', 'AskCard', 'AskTitle', 'AskText', 'AskBtn1', 'AskBtn2', 'AskBtn3', 'AskBtn4', 'AskQuietBtn', 'AskAgainBtn', 'WeakCpuCard', 'WeakCpuTitle', 'WeakCpuText', 'WeakCpuUseBtn', 'WeakCpuLaterBtn', 'CpuNote', 'CpuActions', 'CpuPresetBtn',
         'F1UnavailableBox', 'F1UnavailableText', 'F1RetryBtn', 'F1MirrorPanel', 'F1TabBar', 'F1SearchBox', 'F1SearchHint', 'F1SearchClear', 'F1SearchCount', 'F1SearchEmpty', 'F1PageAbout', 'F1SectionsHost', 'AdvancedExpander',
         'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'SetResetTitle', 'SetResetAbout', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
         'LinkLogs', 'LinkCache', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'Card6Actions', 'Card6ApplyBtn', 'NvHeapActions', 'NvHeapFixBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
@@ -14108,6 +14939,162 @@ function Invoke-SelfTest {
         $sp = Get-SettingsPath
         & $check ([IO.Path]::GetFileName($sp) -ceq 'victory-settings.txt' -and [IO.Path]::GetDirectoryName($sp) -eq $tmp) "settings path: $sp"
         & $check ([IO.Path]::GetDirectoryName((Join-Path $realDir $SettingsName)) -eq $repo) "the real file's place is PLAY_FRAMEGEN.cmd's folder: $(Join-Path $realDir $SettingsName)"
+        # The line beside PLAY about the neural network: what it says of the next start, in every language, and that it shows.
+        $nnWrong = foreach ($nn in @(
+                @('nothing said', '', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 30'), @('AMD too', '', @{}, 'AMD Radeon RX 9070 XT', $true, $false, 'limit 30'),
+                @('an Intel card', '', @{}, 'Intel(R) Arc(TM) B580 Graphics', $true, $false, ''), @('no card read yet', '', @{}, '', $true, $false, ''),
+                @('Intel, turned on by hand', "XIAOHU_BRAIN=1`nXIAOHU_BRAIN_NEURAL=1", @{}, 'Intel(R) Arc(TM) B580 Graphics', $true, $false, 'limit 30'),
+                @('a mode without generated pictures', '', @{}, 'NVIDIA GeForce RTX 4070', $false, $false, 'no_fg'),
+                @('turned off in F1', 'VICTORY_MENU_FRAMEGEN=0', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'no_fg'), @('3x in F1', 'VICTORY_MENU_FRAMEGEN=3', @{}, 'NVIDIA GeForce RTX 4070', $false, $false, 'limit 30'),
+                @('off by name', 'XIAOHU_FRAME_GENERATION=off', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'no_fg'), @('off in settings.ini', '', @{ frame_generation = 'off' }, 'NVIDIA GeForce RTX 4070', $true, $false, 'no_fg'),
+                @('default in settings.ini', '', @{ frame_generation = 'default' }, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 30'), @('the 16 GB mode leaves the F1 row out', 'VICTORY_MENU_FRAMEGEN=2', @{}, 'NVIDIA GeForce RTX 4070', $false, $true, 'no_fg'),
+                @('Quicker controls off', 'VICTORY_BRAIN=off', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'off'), @('the forecast off', 'XIAOHU_BRAIN_NEURAL=0', @{}, 'AMD Radeon RX 9070 XT', $true, $false, 'off'),
+                @('a limit in F1', 'VICTORY_MENU_FPS=60', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 60'), @('no limit', 'VICTORY_MENU_FPS=1000', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'on'),
+                @('a limit in settings.ini', '', @{ frame_rate = '40' }, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 40'), @('uncapped by name', 'XIAOHU_FRAME_RATE=uncapped', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'on'),
+                @('off in settings.ini alone', '', @{ adaptive_frame = 'off' }, 'NVIDIA GeForce RTX 4070', $true, $false, 'off'), @('an empty line goes over settings.ini', 'XIAOHU_BRAIN=', @{ adaptive_frame = 'off' }, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 30'))) {
+            [IO.File]::WriteAllText($sp, "$($nn[1])`n", (New-Object Text.UTF8Encoding($false)))
+            $nnGot = Get-NeuralState (Read-VictorySettingsMap $sp) $nn[2] $nn[3] $nn[4] $nn[5]
+            if ($nnGot -cne $nn[6]) { "$($nn[0]): '$nnGot'" }
+        }
+        & $check (-not $nnWrong) "the line about the neural network fits the next start (20 of them)$(if ($nnWrong) { ': ' + (@($nnWrong) -join '; ') })"
+        $nnGone = foreach ($tag in $SupportedLocales) { $own = (Read-LocaleCatalog $repo $tag).Messages; foreach ($k in $NeuralEnglish.Keys) { $w = [string]$own["launcher.neural.$k"]; if (-not $w -or (Get-NeuralText "$k 60" $tag) -cne $w.Replace('{0}', '60') -or ($tag -eq 'en') -ne ($w -ceq $NeuralEnglish[$k])) { "${tag}:$k" } } }
+        & $check ($NeuralEnglish.Count -eq 4 -and -not $nnGone) "the neural network's line is told in $($SupportedLocales.Count) languages$(if ($nnGone) { ": wrong $(@($nnGone) -join ', ')" })"
+        $nnWas = $script:Readings, $script:Mode, $script:ModeFromUser, $script:GameIniRows
+        try {
+            [IO.File]::WriteAllText($sp, "XIAOHU_LANGUAGE=en`n", (New-Object Text.UTF8Encoding($false)))
+            $script:GameIniRows = @{}; $script:Readings = @{ GpuName = 'NVIDIA GeForce RTX 4070' }
+            $nnSeen = foreach ($m in '3', '2') { Select-Mode $m; "$($ui.NeuralNote.Visibility)|$($ui.NeuralNote.Text)" }
+            $script:Readings = @{ GpuName = 'Intel(R) Arc(TM) B580 Graphics' }; Show-NeuralNote
+            & $check ($nnSeen[0] -ceq "Visible|$($NeuralEnglish.limit.Replace('{0}', '30'))" -and $nnSeen[1] -ceq "Visible|$($NeuralEnglish.no_fg)" -and $ui.NeuralNote.Visibility -eq 'Collapsed') "the neural network's line follows the mode and the card ($($nnSeen -join ' / '))"
+        } finally { $script:Readings = $nnWas[0]; $script:GameIniRows = $nnWas[3]; Select-Mode $nnWas[1]; $script:ModeFromUser = $nnWas[2]; Remove-Item -LiteralPath $sp -Force -ErrorAction SilentlyContinue; Show-NeuralNote }
+        # The preset "Weaker processor", and what held the last session back, on a made-up PC.
+        $wkWas = $script:Readings, $script:PlayLimit, $script:Mode, $script:ModeFromUser, $script:GameIniRows
+        $wkText = { param([string[]]$Keys) @($Keys | ForEach-Object { if ($_ -eq 'offer_few') { Get-CpuText $_ @(6, 12) } else { Get-CpuText $_ } }) -join ' ' }
+        $wkSaw = New-Object System.Collections.Generic.List[string]
+        $wkSee = { param([string]$What, $Limit, [string]$Mode, [string]$Want, [string]$Tag) $script:PlayLimit = $Limit; Select-Mode $Mode; Show-WeakCpu
+            $got = if ($ui.WeakCpuCard.Visibility -eq 'Visible') { $ui.WeakCpuText.Text } else { '' }
+            if ($got -cne $Want -or $ui.CpuPresetBtn.Tag -ne $Tag -or $ui.CpuActions.Visibility -ne 'Visible') { $wkSaw.Add("$What ($got)") } }
+        try {
+            $script:Readings = @{ Cpu = @{ Name = 'AMD Ryzen 5 5500'; Cores = 6; Threads = 12; MHz = 3600 }; RamMB = [int64]16257; CardMB = [int64]8151; IsGtx16 = $false; NoDlss = $false; AmdFsr4 = $false; IsIntel = $false }
+            $wkHeld = @{ Kind = 'cpu'; Fps = 24.0; Busy = 81; Cap = 60.0; Looks = 40 }; $wkCard = @{ Kind = 'card'; Fps = 40.0; Busy = 99; Cap = 60.0; Looks = 40 }
+            Show-LastRunSummary @{ HasRun = $true; Kind = 'ok'; ExitCode = 0; Title = 'Last run ended normally.'; Detail = '' }
+            & $wkSee 'no log yet' $null '3' (& $wkText 'offer_few', 'sets', 'stays') '1'
+            & $wkSee 'the processor held it, 16 GB profile' $wkHeld '16' (& $wkText 'offer_held', 'sets', 'sets_fg', 'stays') '1'
+            $wkLine = $ui.LastRunLimit.Visibility -eq 'Visible' -and $ui.LastRunLimit.Text -ceq (Get-PlayLimitText $wkHeld 16257) -and $ui.LastRunLimit.Text -like '*24*81 %*'
+            & $wkSee 'a Series X mode' $wkHeld '1' (& $wkText 'offer_held', 'sets', 'series_x', 'stays') '1'
+            foreach ($own in @{ performance_preset = 'on' }, @{ performance_preset = 'off' }, @{ reflection_rays = 'more' }) {
+                $script:GameIniRows = $own
+                & $wkSee "chosen already: $($own.Keys) $($own.Values)" $wkHeld '3' '' '1'
+                & $wkSee "the same, 16 GB profile" $wkHeld '16' (& $wkText 'offer_held', 'sets_fg', 'stays') '1'
+            }
+            $script:GameIniRows = @{}
+            & $wkSee 'the card held it' $wkCard '3' '' '1'
+            $wkLine = $wkLine -and $ui.LastRunLimit.Text -ceq (Get-PlayLimitText $wkCard 16257)
+            & {
+                function Start-ShaderStatusRefresh { }
+                Set-WeakCpu $true
+                & $wkSee 'switched on' $wkHeld '3' '' '0'
+                if ((Read-VictorySettingsMap $sp)['XIAOHU_WEAK_CPU'] -ne '1' -or @(Read-VictorySettingsMap $sp).Count -ne 1) { $wkSaw.Add('not one line written') }
+                Set-WeakCpu $false
+                & $wkSee 'switched off again' $wkHeld '3' (& $wkText 'offer_held', 'sets', 'stays') '1'
+            }
+            $ui.WeakCpuLaterBtn.RaiseEvent((New-Object Windows.RoutedEventArgs([Windows.Controls.Button]::ClickEvent)))
+            & $wkSee 'turned down' $wkHeld '3' '' '1'
+            & $check ($wkSaw.Count -eq 0) "the preset Weaker processor is offered, switched and turned down$(if ($wkSaw.Count) { ": wrong for $($wkSaw -join ', ')" })"
+            & $check $wkLine 'the last run says whether the processor or the card held it back'
+            $script:PlayLimit = $null; Show-WeakCpu
+            & $check ($ui.LastRunLimit.Visibility -eq 'Collapsed') 'no line where the log does not tell'
+        } finally {
+            foreach ($f in $sp, (Join-Path $tmp $IniName)) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } }
+            $script:Readings = $wkWas[0]; $script:PlayLimit = $wkWas[1]; Select-Mode $wkWas[2]; $script:ModeFromUser = $wkWas[3]; $script:GameIniRows = $wkWas[4]
+            Show-LastRunSummary $null
+            Show-WeakCpu
+        }
+
+        # The two questions, clicked through on a made-up PC: asked, answered, taken back, skipped, asked again.
+        $akWas = $script:Readings, $script:PlayLimit, $script:Mode, $script:ModeFromUser, $script:ModeSaved, $script:GameIniRows, $script:Recommended, $script:RunFacts, $script:LastRunSummary
+        $akClick = { param([string]$Name) $ui[$Name].RaiseEvent((New-Object Windows.RoutedEventArgs([Windows.Controls.Button]::ClickEvent))) }
+        $akLines = { $f = Read-SettingsFile $sp; @($f | Where-Object { $_.Kind -eq 'setting' } | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ' }
+        $akSaw = New-Object System.Collections.Generic.List[string]
+        $akSee = { param([string]$What, [string]$State, [string]$Lines, [string]$InText = '')
+            $shown = $ui.AskCard.Visibility -eq 'Visible'
+            if ($script:AskState -ne $State -or $shown -ne [bool]$State -or (& $akLines) -cne $Lines -or ($InText -and "$($ui.AskTitle.Text) $($ui.AskText.Text)" -notlike $InText)) { $akSaw.Add("$What ($($script:AskState); $(& $akLines); $($ui.AskText.Text))") } }
+        try {
+            foreach ($f in $sp, (Join-Path $tmp $IniName)) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } }
+            & {
+                function Start-ShaderStatusRefresh { }
+                $script:Readings = @{ GpuName = 'NVIDIA GeForce RTX 4090'; Cpu = @{ Name = 'Intel Core i9-14900K'; Cores = 24; Threads = 32; MHz = 3200 }; RamMB = [int64]65300; CardMB = [int64]24142; IsGtx16 = $false; NoDlss = $false; AmdFsr4 = $false; IsIntel = $false; NeedsHags = $true; Hags = 'on' }
+                $script:Recommended = '3'; $script:PlayLimit = $null; $script:RunFacts = $null; $script:LastRunSummary = $null; $script:ModeSaved = $false
+                Select-Mode '3'
+                Update-Ask
+                & $akSee 'a first start' 'wish' '' "$(Get-WishText 'title')*"
+                if ($ui.AskBtn1.Content -cne (Get-WishText 'fps') -or $ui.AskBtn4.Visibility -ne 'Collapsed' -or $ui.WeakCpuCard.Visibility -ne 'Collapsed') { $akSaw.Add('the first question has other buttons') }
+                & $akClick 'AskBtn1'
+                & $akSee 'More fps' 'done' 'VICTORY_MENU_DLSS=performance VICTORY_MENU_FPS=60' "$(Get-WishText 'chosen_title')*"
+                if ($ui.PlaySummary.Text -notlike '*Performance (0.5)*' -or @($ui.SetList.ItemsSource | Where-Object { $_.Row['Note'] -eq 'set by the launcher for you' }).Count -ne 2) { $akSaw.Add('what was set does not show in the window') }
+                & $akClick 'AskBtn2'
+                & $akSee 'Undo' 'wish' ''
+                if (Test-Path -LiteralPath $sp) { $akSaw.Add('Undo left a settings file behind') }
+                & $akClick 'AskBtn3'
+                & $akSee 'Better picture' 'done' 'VICTORY_HW_RT=1'
+                if ($script:Mode -ne '1' -or -not $script:ModeSaved -or $script:ModeFromUser) { $akSaw.Add("the mode is $($script:Mode)") }
+                & $akClick 'AskBtn1'
+                & $akSee 'kept' '' 'VICTORY_HW_RT=1'
+                & $akClick 'AskAgainBtn'
+                & $akSee 'asked again' 'wish' 'VICTORY_HW_RT=1'
+                & $akClick 'AskQuietBtn'
+                & $akSee 'and skipped' '' 'VICTORY_HW_RT=1'
+                if ((Read-LauncherIni $tmp)['wish'] -ne 'picture') { $akSaw.Add('skipping lost the answer') }
+                & $akClick 'AskAgainBtn'; & $akClick 'AskBtn2'
+                & $akSee 'Balanced after it' 'done' ''
+                if ($script:Mode -ne '3') { $akSaw.Add("the mode stayed at $($script:Mode)") }
+                & $akClick 'AskBtn1'
+                # After playing.
+                $script:AskClosed = $false
+                $script:LastRunSummary = @{ HasRun = $true; Kind = 'ok'; ExitCode = 0; Title = ''; Detail = ''; LogName = 'one.log'; EndedAt = Get-Date }
+                $script:PlayLimit = @{ Kind = 'card'; Fps = 34.0; Busy = 99; Cap = 60.0; Looks = 300 }
+                $script:RunFacts = @{ Minutes = 4.9; Causes = @() }
+                Update-Ask
+                & $akSee 'under five minutes' '' ''
+                $script:RunFacts = @{ Minutes = 12.0; Causes = @() }
+                Update-Ask
+                & $akSee 'after twelve minutes' 'how' '' '*12*'
+                & $akClick 'AskBtn3'
+                & $akSee 'Too slow' 'offer' ''
+                & $akClick 'AskBtn1'
+                & $akSee 'the one change' 'done' 'VICTORY_MENU_DLSS=performance' "$(Get-WishText 'done_title')*"
+                & $akClick 'AskBtn2'
+                & $akSee 'and Undo' '' ''
+                $script:LastRunSummary.LogName = 'two.log'; Update-Ask
+                & $akSee 'a second session on the same day' '' ''
+                $h = Read-LauncherIni $tmp; $h['how_day'] = '2026-01-01'; Write-LauncherIni $tmp $h
+                $script:RunFacts = @{ Minutes = 12.0; Causes = @('shaders') }; Update-Ask
+                & $akClick 'AskBtn2'
+                & $akSee 'It stuttered, by shaders' 'said' '' "*$(Get-WishText 'e_shaders')*"
+                & $akClick 'AskBtn1'
+                & $akSee 'put away' '' ''
+                # PLAY without an answer to the first question.
+                Remove-Item -LiteralPath (Join-Path $tmp $IniName) -Force; $script:AskClosed = $false; $script:RunFacts = $null; Update-Ask
+                Skip-Wish
+                $script:AskClosed = $false; Update-Ask
+                & $akSee 'PLAY without an answer' '' ''
+                # A render scale clicked on the page goes before the one that was set.
+                & $akClick 'AskAgainBtn'; & $akClick 'AskBtn1'
+                $script:Selecting = $false; $ui.ScaleHigh.IsChecked = $true
+                & $akSee 'High clicked' 'done' 'VICTORY_MENU_FPS=60'
+                if ((Get-WishRowState 'scale' (Get-AskNow)).Who -ne 'hand' -or $ui.PlaySummary.Text -notlike '*High (0.75)*') { $akSaw.Add('High clicked is not the player''s') }
+            }
+            & $check ($akSaw.Count -eq 0) "the two questions are asked, answered, taken back and put away$(if ($akSaw.Count) { ": wrong for $($akSaw -join '; ')" })"
+        } catch { & $check $false "the two questions, clicked through: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)" }
+        finally {
+            foreach ($f in $sp, (Join-Path $tmp $IniName)) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } }
+            Select-RenderScale 'medium'; $script:RenderScaleChangedInSession = $false; $script:OwnScale = $null
+            $script:AskAgain = $false; $script:HowAsked = $false; $script:AskClosed = $true
+            $script:Readings = $akWas[0]; $script:PlayLimit = $akWas[1]; Select-Mode $akWas[2]; $script:ModeFromUser = $akWas[3]; $script:ModeSaved = $akWas[4]; $script:GameIniRows = $akWas[5]; $script:Recommended = $akWas[6]; $script:RunFacts = $akWas[7]
+            Show-LastRunSummary $akWas[8]
+            Hide-AskCard
+        }
+
         $bom = [byte[]](0xEF, 0xBB, 0xBF)
         $body = "# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).`r`nVICTORY_MENU_DLSS=quality`r`nVICTORY_MENU_FRAMEGEN=2`nVICTORY_WATER_LIGHT=0`r`nVICTORY_EMPTY=`r`n  VICTORY_SPACED = 5 `r`nvictory_lower=1`r`nVICTORY_DUP=1`r`nVICTORY_DUP=2`r`nnot a setting line`r`n"
         [IO.File]::WriteAllBytes($sp, [byte[]]($bom + [Text.Encoding]::UTF8.GetBytes($body)))
@@ -14618,6 +15605,38 @@ function Invoke-Snapshot {
         Update-Layout ($w - 220 - 2)
         Save-VisualToPng $root $w $h $scale (Join-Path $outDir 'tab-play.png')
 
+        # The two questions, with a made-up first start and a made-up last session on this PC.
+        if ((Get-Command New-WishState -ErrorAction SilentlyContinue) -and $script:Readings) {
+            $askWas = $script:LastRunSummary, $script:PlayLimit, $script:AskState, $ui.LastRunCard.Visibility
+            $askLang = Get-AskLanguage
+            $askPc = Get-AskPc
+            $askSt = New-WishState @() @{}
+            Show-LastRunSummary $null
+            $shoot = { param([string]$Name) Save-VisualToPng $root $w $h $scale (Join-Path $outDir "$Name.png") }
+            Show-WishQuestion $askLang
+            & $shoot 'tab-play-wish'
+            foreach ($askWish in 'fps', 'balanced', 'picture') {
+                $askSaid = Get-WishSaid (Get-WishPlan $askWish $askPc $askSt) $askLang
+                Show-AskDone $askLang 'wish' @($askSaid[0], "$($askSaid[1]) $(Get-WishText 'from_next' @() $askLang)")
+                & $shoot "tab-play-wish-$askWish"
+            }
+            Show-LastRunSummary @{ HasRun = $true; Kind = 'ok'; ExitCode = 0; Title = 'Last run ended normally.'; Detail = '' }
+            $script:PlayLimit = @{ Kind = 'card'; Fps = 34.0; Busy = 99; Cap = 60.0; Looks = 300 }
+            Show-HowQuestion $askLang 47.0
+            & $shoot 'tab-play-how'
+            Show-HowOffer $askLang (Get-HowOffer 'slow' $script:PlayLimit @() $askPc $askSt)
+            & $shoot 'tab-play-how-slow'
+            Show-HowOffer $askLang (Get-HowOffer 'stutter' $script:PlayLimit @('shaders') $askPc $askSt)
+            & $shoot 'tab-play-how-stutter'
+            Show-HowOffer $askLang (Get-HowOffer 'ugly' $script:PlayLimit @() $askPc $askSt)
+            & $shoot 'tab-play-how-picture'
+            Show-AskDone $askLang 'how' (Get-AskDoneLines @{ undo = 'VICTORY_MENU_DLSS:performance:-'; undo_about = 'how' } $askSt $askLang)
+            & $shoot 'tab-play-how-done'
+            $script:PlayLimit = $askWas[1]
+            Show-LastRunSummary $askWas[0]
+            Hide-AskCard
+        }
+
         if ($SnapshotUpdateBanner) {
             $verClean = $SnapshotUpdateBanner.Trim().TrimStart('v', 'V')
             $mockUpd = @{ HasUpdate = $true; HasAssets = $true; RemoteVersion = $verClean; BannerText = "Xiaohu v$verClean is out"; NotesUrl = $UpdateReleasesPageUrl; ZipSize = [int64]38692454 }
@@ -14739,6 +15758,16 @@ if ($SelfTest) { Invoke-SelfTest }
 $ErrorActionPreference = 'Continue'
 # Something unexpected in a button: said in the status bar, the window stays.
 $window.Dispatcher.Add_UnhandledException({ param($s, $e) $e.Handled = $true; Set-Status (Get-SaveFailureText $e 'Something went wrong: ') })
+$window.Add_SourceInitialized({
+        if ($script:LauncherInstanceLease -and $script:LauncherInstanceLease.Owned -and (Get-Command Write-LauncherWindowMarker -ErrorAction SilentlyContinue)) {
+            try {
+                $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle.ToInt64()
+                if ($hwnd -ne 0) {
+                    Write-LauncherWindowMarker $script:LauncherInstanceLease.MarkerPath $PID $hwnd
+                }
+            } catch { }
+        }
+    })
 $window.Add_ContentRendered({ Update-Layout; [void]$ui.PlayBtn.Focus() })
 if ($CloseAfter -gt 0) {
     $window.WindowStartupLocation = 'Manual'; $window.Left = -30000; $window.Top = -30000
@@ -14751,6 +15780,11 @@ if ($CloseAfter -gt 0) {
 Initialize-Window
 try { [void]$window.ShowDialog() }
 catch { Show-Fatal "The launcher window stopped: $($_.Exception.Message)`r`nPLAY_FRAMEGEN.cmd still works." }
+finally {
+    if (Get-Command Exit-LauncherSingleInstance -ErrorAction SilentlyContinue) {
+        Exit-LauncherSingleInstance $script:LauncherInstanceLease
+    }
+}
 foreach ($j in @($script:Jobs)) { try { $j.Ps.Stop(); $j.Ps.Dispose(); $j.Rs.Dispose() } catch { } }
 if ($CloseAfter -gt 0) {
     Write-Host "status: $($ui.StatusText.Text)"

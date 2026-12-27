@@ -667,13 +667,13 @@ pub(crate) fn bars_as_set() {
     ASKED_BARS.store(BARS_AUTO, Ordering::Relaxed);
 }
 
-/// `XIAOHU_CLEAR_BARS_ONLY=1` (or `VICTORY_CLEAR_BARS_ONLY=1`; off by
+/// `XIAOHU_CLEAR_BARS_ONLY` (or `VICTORY_CLEAR_BARS_ONLY`; on by
 /// default), unless the frame plan asked otherwise since: a picture smaller
 /// than the back buffer has only the bars round it cleared to black, not the
 /// pixels it is drawn over right after.
 fn bars_only() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    let by_switch = crate::perf_flags::env_bool_default_off_with_alias(
+    let by_switch = crate::perf_flags::env_bool_on_but_in_tests(
         &ON,
         "XIAOHU_CLEAR_BARS_ONLY",
         "VICTORY_CLEAR_BARS_ONLY",

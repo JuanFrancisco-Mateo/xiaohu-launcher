@@ -9,6 +9,7 @@ pub mod manifest;
 pub mod mips;
 pub mod prompts;
 pub mod puddle_map;
+pub mod reflections;
 pub mod road_ahead;
 pub mod rt_local_shadows;
 pub mod settings;

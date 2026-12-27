@@ -28,6 +28,7 @@ mod agility;
 mod amd_try;
 mod amdnr;
 mod bare_vehicle;
+mod body_detail;
 mod bvh_batch;
 mod camera_suite;
 mod census;
@@ -35,6 +36,7 @@ mod console_mode;
 mod copyback;
 mod driver_cache_ahead;
 mod face_net;
+mod few_cores_set;
 mod full_pool;
 mod fgtools;
 mod header;
@@ -47,6 +49,7 @@ mod load_tip;
 mod load_tip_trace;
 mod saved_place;
 mod script_natives;
+mod second_queue;
 #[cfg(test)]
 mod hook_bytes;
 mod host_name;
@@ -59,6 +62,7 @@ mod mips;
 mod mod_api;
 mod mods;
 mod native_scene;
+mod nvidia_shaders;
 #[cfg(windows)]
 mod nvprofile;
 mod own_log;
@@ -80,8 +84,10 @@ mod run;
 mod save_import;
 mod saved_framegen;
 mod shader;
+mod small_card_room;
 mod stale_job;
 mod start_priority;
+mod streets;
 mod structure_room;
 mod subrender;
 mod subrender_async;
@@ -90,6 +96,13 @@ mod sunshadow;
 mod tdr_cmd;
 mod texture_room;
 mod test_drive;
+mod aim_range;
+mod queue_turn;
+mod ray_scene;
+mod reflected;
+mod title_ends;
+mod title_looks;
+mod world_loader;
 mod translate;
 mod wait_events;
 mod wine_start;
@@ -1182,6 +1195,23 @@ unsafe fn prepare_hardware_profile(
             applied_env.push(("XIAOHU_FRAME_GENERATION".to_owned(), count));
             told
         });
+    let room = small_card_room::sets_here(&current_env, &applied_env, own_mb, info.gpu_name.as_deref());
+    if !room.is_empty() {
+        // Ours, not the player's: a restart from the menu decides on them anew. With them the
+        // stream budget of this profile, which would come back as one the player asked for, and
+        // that is a cap the elastic one does not pass.
+        let mark = room
+            .iter()
+            .chain(applied_env.iter().filter(|(k, _)| k == "XIAOHU_STREAM_BUDGET"))
+            .fold(std::env::var(xiaohu_hle::settings::START_FILLED).ok(), |mark, (name, _)| {
+                Some(xiaohu_hle::settings::start_filled_with(mark.as_deref(), name))
+            });
+        if let Some(mark) = mark {
+            // SAFETY: caller guarantees single-threaded startup before threads exist.
+            unsafe { std::env::set_var(xiaohu_hle::settings::START_FILLED, mark) };
+        }
+        applied_env.extend(room);
+    }
     for (k, v) in &applied_env {
         // SAFETY: caller guarantees single-threaded startup before threads exist.
         unsafe { std::env::set_var(k, v) };
@@ -1306,6 +1336,27 @@ fn main() -> Result<()> {
     result
 }
 
+/// Writes the counters of a training build (`tools/pgo.ps1`'s first one) when the game ends:
+/// `TerminateProcess` skips what the compiler's runtime does at an exit. Called by both ways to
+/// run the game, the test runs' `run --execute` too, and ahead of every other hook: they share
+/// the exit's five seconds, and a picture still being written may take all of them.
+#[cfg(xiaohu_pgo_generate)]
+fn keep_training_profile() {
+    xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: build.rs emits this cfg only if Cargo passes
+        // -Cprofile-generate, which links this LLVM runtime symbol.
+        let status = unsafe { __llvm_profile_write_file() };
+        if status == 0 {
+            tracing::info!("PGO: the training profile is written");
+        } else {
+            tracing::warn!(status, "PGO: could not write the training profile");
+        }
+    }));
+}
+
 fn run_cli() -> Result<()> {
     // 1. Load `victory-settings.txt` and map `VICTORY_*` -> `XIAOHU_*` toggles
     //    strictly while single-threaded, never overriding explicit process env.
@@ -1354,6 +1405,8 @@ fn run_cli() -> Result<()> {
     let mut active_log_path: Option<PathBuf> = None;
     let mut amd_try: Option<amd_try::Applied> = None;
     let mut wine_start: Option<wine_start::Applied> = None;
+    let mut few_cores: Option<few_cores_set::Applied> = None;
+    let mut second_queue: Option<second_queue::Applied> = None;
 
     match &cli.command {
         Command::Play {
@@ -1456,12 +1509,24 @@ fn run_cli() -> Result<()> {
             });
             active_log_path = unsafe { prepare_run_log_env() };
         }
+        // Shaders are prepared, and their key asked for, as the game will want them.
+        Command::Preload { .. } | Command::ShaderKey { .. } => {
+            // SAFETY: single-threaded startup before logging or worker threads start.
+            amd_try = unsafe { amd_try::apply() };
+        }
         _ => {}
     }
     let decides_rays = matches!(
         cli.command,
         Command::Run { execute: true, .. } | Command::Play { .. } | Command::Preload { .. }
     );
+    // The same for all that make shaders or ask for their key.
+    let nvidia_shaders = if decides_rays || matches!(cli.command, Command::ShaderKey { .. }) {
+        // SAFETY: single-threaded startup before logging or worker threads start.
+        unsafe { nvidia_shaders::apply() }
+    } else {
+        None
+    };
     let rays_kept_off = if decides_rays {
         // SAFETY: single-threaded startup before logging or worker threads start.
         unsafe { keep_ray_tracing_off(hardware_summary.as_ref()) }
@@ -1472,12 +1537,36 @@ fn run_cli() -> Result<()> {
         // SAFETY: single-threaded startup before logging or worker threads start.
         wine_start = unsafe { wine_start::apply(direct, &hardware.info, &settings_report) };
     }
+    if matches!(cli.command, Command::Run { execute: true, .. } | Command::Play { .. }) {
+        // After everything that sets switches by the hardware: it fills in what is left.
+        // SAFETY: single-threaded startup before logging or worker threads start.
+        few_cores = unsafe { few_cores_set::apply() };
+        let info = hardware_summary.as_ref().map(|hardware| &hardware.info);
+        let name = info.and_then(|info| info.gpu_name.as_deref());
+        let card = second_queue::Card {
+            nvidia: xiaohu_gpu::dxgi::selected_adapter()
+                .is_some_and(|card| card.vendor_id == xiaohu_gpu::hwrt_policy::NVIDIA_VENDOR_ID),
+            gtx: name.is_some_and(xiaohu_gpu::gtx::is_gtx_name),
+            memory_mb: info.and_then(|info| info.vram_mb).unwrap_or(0),
+        };
+        // SAFETY: single-threaded startup before logging or worker threads start.
+        second_queue = unsafe { second_queue::apply(card) };
+    }
 
     xiaohu_core::logging::init();
-    if let Some(applied) = &amd_try {
+    if let Some(applied) = amd_try.as_ref().filter(|_| !matches!(cli.command, Command::ShaderKey { .. })) {
         applied.report();
     }
     if let Some(applied) = &wine_start {
+        applied.report();
+    }
+    if let Some(applied) = &few_cores {
+        applied.report();
+    }
+    if let Some(applied) = &second_queue {
+        applied.report();
+    }
+    if let Some(applied) = nvidia_shaders.as_ref().filter(|_| !matches!(cli.command, Command::ShaderKey { .. })) {
         applied.report();
     }
     if let Some(card) = &rays_kept_off {
@@ -1763,12 +1852,17 @@ fn run_cli() -> Result<()> {
             } else {
                 (stream_budget, resolve_card_budget(card_budget))
             };
+            #[cfg(xiaohu_pgo_generate)]
+            keep_training_profile();
             #[cfg(feature = "diagnostics")]
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_tracy::flush));
             xiaohu_gpu::present_trace::init();
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::present_trace::flush));
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::pipeline::note_orderly_end));
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::tuner::ends));
+            if execute {
+                amd_try::watch_start();
+            }
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
                 let _ = xiaohu_gpu::capture::flush_async(std::time::Duration::from_secs(5));
             }));
@@ -1827,26 +1921,17 @@ fn run_cli() -> Result<()> {
                 hardware_summary.as_ref().and_then(|h| h.info.vram_mb),
             );
             mods::load_all(host);
+            #[cfg(xiaohu_pgo_generate)]
+            keep_training_profile();
             #[cfg(feature = "diagnostics")]
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_tracy::flush));
             xiaohu_gpu::present_trace::init();
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::present_trace::flush));
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::pipeline::note_orderly_end));
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::tuner::ends));
+            amd_try::watch_start();
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
                 let _ = xiaohu_gpu::capture::flush_async(std::time::Duration::from_secs(5));
-            }));
-            #[cfg(xiaohu_pgo_generate)]
-            xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
-                unsafe extern "C" {
-                    fn __llvm_profile_write_file() -> i32;
-                }
-                // SAFETY: build.rs emits this cfg only if Cargo passes
-                // -Cprofile-generate, which links this LLVM runtime symbol.
-                let status = unsafe { __llvm_profile_write_file() };
-                if status != 0 {
-                    tracing::warn!(status, "PGO: could not write the training profile");
-                }
             }));
             let effective_stream_budget = resolve_stream_budget(stream_budget);
             let effective_card_budget = resolve_card_budget(card_budget);

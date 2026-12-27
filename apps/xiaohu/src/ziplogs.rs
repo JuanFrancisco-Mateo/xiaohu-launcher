@@ -448,7 +448,8 @@ const PIPELINE_NOTES: [&str; 6] = [
 
 /// What the layer writes into the data folder itself: which threads waited for
 /// what when the game stood still, and that the graphics card was lost.
-const DATA_NOTES: [&str; 3] = ["stalls.log", "device-removed.marker", "gpu-hang-seen.marker"];
+const DATA_NOTES: [&str; 4] =
+    ["stalls.log", "device-removed.marker", "gpu-hang-seen.marker", "radeon-fast-off.marker"];
 
 /// Adds [`DATA_NOTES`] and each title's `crashes.log` and `settings.ini` from
 /// `dirs`, the first folder that has one of a name.

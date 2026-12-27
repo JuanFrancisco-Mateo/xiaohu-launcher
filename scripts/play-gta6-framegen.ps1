@@ -831,6 +831,15 @@ if ($Ram16) {
         '9' { $opts = @{ Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 1920x1080, frame generation 2x (Series X detail at 1080p)' }
     }
 }
+# The 16 GB RAM profile with frame generation 2x by itself (XIAOHU_RAM16_FG=1; off by default). play-foxhound.ps1 reads the
+# same switch, and what the player saved goes before this there.
+if ($Ram16 -and $checks -and $selectedCard -and -not $selectedCard.IsIntegrated -and (Get-Command Get-Ram16FrameGen -ErrorAction SilentlyContinue) -and
+    (Get-Ram16FrameGen (Get-NamedLine 'RAM16_FG' (Read-VictorySettingsMap $menuFile))) -eq 'auto' -and
+    (Test-Ram16FrameGenCard $gpuName ([int64]$selectedCard.DedicatedMB) $(if ($savedFgType) { $savedFgType } else { 'auto' }) (Get-HagsState))) {
+    $opts.FrameGen = $true
+    $opts.FrameGenX = 2
+    $what = '16 GB RAM profile: Series S 1080p, frame generation 2x, lower texture/worker/staging memory'
+}
 $driverAdvice = if ($checks -and (Get-Command Get-NvidiaDriverAdvice -ErrorAction SilentlyContinue)) {
     Get-NvidiaDriverAdvice (Get-WindowsBuildNumber) $gpuName $gpuDriver
 } else { $null }
@@ -911,6 +920,12 @@ if ($Check) {
             Write-Host ("memory:  RAM {0:N1} GB, with the page files up to about {1:N0} GB; page files on {2}; %LOCALAPPDATA% on {3}, {4} GB free" -f ($r.RamMB / 1024), ($r.CommitMB / 1024), $(if ($pages) { $pages } else { 'none' }), "$($r.DataDrive)".TrimEnd('\'), [int]($r.FreeMB[$r.DataDrive] / 1024))
             if ($r.GameDrive) { Write-Host ("disks:   the game's folder on {0}, {1} GB free (whether that drive spins is not checked)" -f "$($r.GameDrive)".TrimEnd('\'), [int]($r.FreeMB[$r.GameDrive] / 1024)) }
             Write-Host "card:    $(if ($cardMB -gt 0) { "$cardMB MB of its own memory" } else { 'own memory not read' })"
+            if (Get-Command Get-ProcessorFacts -ErrorAction SilentlyContinue) {
+                $cpu = Get-ProcessorFacts
+                $weakOn = Test-WeakCpuSwitch (Read-VictorySettingsMap $menuFile)
+                $weakNote = if ($weakOn) { '; the preset "Weaker processor" is on' } elseif (Test-WeakProcessor $cpu.Name $cpu.Threads) { '; few for this game: the launcher has the preset "Weaker processor" for it (XIAOHU_WEAK_CPU=1)' } else { '' }
+                Write-Host "cpu:     $(if ($cpu.Name) { "$($cpu.Name), " })$(if ($cpu.Cores -gt 0) { "$($cpu.Cores) cores, " })$($cpu.Threads) threads$weakNote"
+            }
             if (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue) {
                 $ss = Get-ShaderCacheStatus -Repo $repo -SettingsFile $menuFile -Ram16:$Ram16 -GpuName $gpuName
                 Write-Host "shaders: $($ss.Summary)"
@@ -1090,7 +1105,7 @@ if ($opts.FrameGen -and $amdFsr4) {
         Write-Host ('GPU: {0}; frame generation 2x (FSR: 2X MAX)' -f $gpuName)
     } else {
         if ($env:GTA6_FRAMEGEN_X -match '^[2-6]$') { $opts.FrameGenX = [int]$env:GTA6_FRAMEGEN_X }
-        elseif ($gpuName -match 'RTX\s*50\d\d' -and $menuFgType -ne 'vfg' -and -not $vramUnder8500) { $opts.FrameGenX = 4 }
+        elseif (-not $Ram16 -and $gpuName -match 'RTX\s*50\d\d' -and $menuFgType -ne 'vfg' -and -not $vramUnder8500) { $opts.FrameGenX = 4 }
         $fgx = if ($opts.FrameGenX) { $opts.FrameGenX } else { 2 }
         if ($vramUnder8500 -and $gpuName -match 'RTX\s*50\d\d' -and $fgx -le 2) {
             Write-Host ('GPU: {0} ({1} MB VRAM); frame generation {2}x (8 GB VRAM capped at 2x max)' -f $gpuName, $cardMB, $fgx)

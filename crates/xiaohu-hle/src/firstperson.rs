@@ -84,6 +84,60 @@ pub fn view_menu() -> ViewMenu {
     view_menu_of(Some(f64::from(VIEW_MENU.load(Ordering::Acquire))))
 }
 
+/// Which view the title picked last, for recovering our forced first-person
+/// view after the player puts binoculars away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// The camera that follows the player, or their own eyes.
+    Play,
+    /// Another single camera under the gameplay director: binoculars, a scope.
+    Optical,
+    /// A scene, blend, two views at once, or not known.
+    Other,
+}
+
+/// For how many calls to the camera selector the title keeps its own mode
+/// after an optical view ends, so first person is taken up anew.
+const GIVEN_BACK: u32 = 12;
+
+/// Tracks an optical view (binoculars, not a weapon scope) while our
+/// first-person option is on.
+struct Views {
+    optical: AtomicBool,
+    left: AtomicU32,
+}
+
+impl Views {
+    const fn new() -> Self {
+        Self { optical: AtomicBool::new(false), left: AtomicU32::new(0) }
+    }
+
+    fn clear(&self) {
+        self.optical.store(false, Ordering::Relaxed);
+        self.left.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether the title keeps its own mode in the selector call that begins.
+    /// Active only while `on` (our forced first-person option) is true.
+    fn rests(&self, on: bool, shown: Shown, aiming: bool) -> bool {
+        if !on {
+            self.clear();
+            return false;
+        }
+        match shown {
+            Shown::Optical if !aiming => self.optical.store(true, Ordering::Relaxed),
+            Shown::Play if self.optical.swap(false, Ordering::Relaxed) => {
+                self.left.store(GIVEN_BACK, Ordering::Relaxed);
+                tracing::info!("first person: taken up anew after the title's optical view");
+            }
+            _ => {}
+        }
+        let left = self.left.load(Ordering::Relaxed);
+        self.left.store(left.saturating_sub(1), Ordering::Relaxed);
+        left > 0
+    }
+}
+
 /// What the player chose, by either way.
 struct Choice {
     /// The option (F7, its row).
@@ -100,6 +154,8 @@ struct Choice {
     /// The option was on and third person was picked in the title's controls:
     /// the option's row and file are to follow.
     left: AtomicBool,
+    /// Optical-view recovery state (only while `on` is true).
+    views: Views,
 }
 
 static CHOICE: Choice = Choice::new();
@@ -133,12 +189,15 @@ pub fn left() -> bool {
 
 /// At the entry of the title's camera selector: the view mode is made first
 /// person while the option is on, and the title's own again once it is off.
+/// While our option is on, ending an optical view that is not a weapon's sight
+/// (`Shown::Optical` with `!aiming` followed by `Shown::Play`) yields the mode
+/// briefly so the title restores first person cleanly.
 ///
 /// # Safety
 /// `view` is the title's view object with the fields of `fields`, readable and
 /// writable, on the thread that selects the camera.
-pub unsafe fn selecting(view: *mut u8, fields: &ViewFields) {
-    CHOICE.selecting(View { at: view, fields });
+pub unsafe fn selecting(view: *mut u8, fields: &ViewFields, shown: Shown, aiming: bool) {
+    CHOICE.selecting(View { at: view, fields }, shown, aiming);
 }
 
 /// The answer to give for `answer`, the one of the title's condition for the
@@ -290,6 +349,7 @@ impl Choice {
             seen: AtomicBool::new(false),
             leave: AtomicBool::new(false),
             left: AtomicBool::new(false),
+            views: Views::new(),
         }
     }
 
@@ -339,17 +399,26 @@ impl Choice {
         self.picked.store(false, Ordering::Release);
     }
 
-    fn selecting(&self, view: View) {
+    fn selecting(&self, view: View, shown: Shown, aiming: bool) {
         if self.on() {
             self.leave.store(false, Ordering::Release);
-            let now = view.mode();
-            if now != FIRST_PERSON {
-                if !self.held.swap(true, Ordering::Relaxed) {
-                    self.saved.store(now, Ordering::Relaxed);
+            if self.views.rests(true, shown, aiming) {
+                let held = self.held.swap(false, Ordering::Relaxed);
+                if held || view.mode() == FIRST_PERSON {
+                    let to = if held { self.saved.load(Ordering::Relaxed) } else { THIRD_PERSON };
+                    view.put_number(view.fields.mode, to);
                 }
-                view.put_number(view.fields.mode, FIRST_PERSON);
+            } else {
+                let now = view.mode();
+                if now != FIRST_PERSON {
+                    if !self.held.swap(true, Ordering::Relaxed) {
+                        self.saved.store(now, Ordering::Relaxed);
+                    }
+                    view.put_number(view.fields.mode, FIRST_PERSON);
+                }
             }
         } else {
+            self.views.clear();
             let held = self.held.swap(false, Ordering::Relaxed);
             if self.leave.swap(false, Ordering::AcqRel) || held {
                 self.end(view, if held { self.saved.load(Ordering::Relaxed) } else { THIRD_PERSON });
@@ -494,8 +563,12 @@ mod tests {
         }
 
         fn select(&mut self) -> u32 {
+            self.select_with(Shown::Other, false)
+        }
+
+        fn select_with(&mut self, shown: Shown, aiming: bool) -> u32 {
             let view = self.view();
-            self.choice.selecting(view);
+            self.choice.selecting(view, shown, aiming);
             view.mode()
         }
 
@@ -715,5 +788,46 @@ mod tests {
         );
         // SAFETY: null is allowed.
         assert_eq!(unsafe { used(std::ptr::null()) }, None);
+    }
+
+    #[test]
+    fn first_person_is_taken_up_anew_after_binoculars_only_while_our_option_is_on() {
+        let mut t = Title::new();
+        t.view().put_number(FIELDS.mode, 1);
+        t.view().put_flag(FIELDS.prefers_third, false);
+        t.choice.set(true);
+        assert_eq!(t.select_with(Shown::Play, false), FIRST_PERSON);
+        // Binoculars up, then blend out, then back to gameplay.
+        assert_eq!(t.select_with(Shown::Optical, false), FIRST_PERSON);
+        assert_eq!(t.select_with(Shown::Other, false), FIRST_PERSON);
+        // Yields the saved mode for exactly GIVEN_BACK calls without setting prefers_third.
+        for call in 0..GIVEN_BACK {
+            assert_eq!(t.select_with(Shown::Play, false), 1, "yield call {call}");
+            assert!(!t.view().flag(FIELDS.prefers_third), "must not force prefers_third");
+        }
+        // Immediately takes up first person again after the yield window.
+        assert_eq!(t.select_with(Shown::Play, false), FIRST_PERSON);
+        assert_eq!(t.select_with(Shown::Play, false), FIRST_PERSON);
+
+        // Weapon scope (Optical + aiming) does not trigger a reset.
+        assert_eq!(t.select_with(Shown::Optical, true), FIRST_PERSON);
+        assert_eq!(t.select_with(Shown::Other, false), FIRST_PERSON);
+        assert_eq!(t.select_with(Shown::Play, false), FIRST_PERSON);
+
+        // Turning our option off while binoculars are up clears optical state.
+        assert_eq!(t.select_with(Shown::Optical, false), FIRST_PERSON);
+        t.choice.set(false);
+        assert_eq!(t.select_with(Shown::Play, false), 1);
+        t.choice.set(true);
+        assert_eq!(t.select_with(Shown::Play, false), FIRST_PERSON);
+
+        // When first person was picked in the title's own controls (our option OFF),
+        // optical views never alter view.mode.
+        let mut picked = Title::new();
+        picked.update(Some(Used::FirstPerson), false);
+        assert_eq!(picked.select_with(Shown::Play, false), FIRST_PERSON);
+        assert!(!picked.choice.on() && picked.choice.picked());
+        assert_eq!(picked.select_with(Shown::Optical, false), FIRST_PERSON);
+        assert_eq!(picked.select_with(Shown::Play, false), FIRST_PERSON);
     }
 }

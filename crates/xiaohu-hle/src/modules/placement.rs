@@ -1595,17 +1595,59 @@ fn parse_driver_bg(raw: Option<&str>) -> Result<DriverBg, String> {
 }
 
 fn driver_bg() -> DriverBg {
-    static MODE: OnceLock<DriverBg> = OnceLock::new();
+    driver_bg_chosen().0
+}
+
+/// The placement of the driver's background threads, and whether it is our
+/// rule for few cores that chose it and not the player.
+fn driver_bg_chosen() -> (DriverBg, bool) {
+    static MODE: OnceLock<(DriverBg, bool)> = OnceLock::new();
     *MODE.get_or_init(|| {
         let raw = std::env::var("XIAOHU_DRIVER_BG")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| std::env::var("VICTORY_DRIVER_BG").ok());
-        parse_driver_bg(raw.as_deref()).unwrap_or_else(|value| {
+            .or_else(|| std::env::var("VICTORY_DRIVER_BG").ok().filter(|v| !v.trim().is_empty()));
+        if raw.is_none() {
+            let few = xiaohu_core::few_cores::few(xiaohu_core::few_cores::Group::Driver);
+            // (Not where they are steered already: slow cores, a second core group.)
+            if few.is_none() || background_offload_sets().is_some() {
+                return (DriverBg::Off, false);
+            }
+            let allowed = process_affinity_mask().unwrap_or(0) as u64;
+            return (driver_bg_for_few_cores(few, &query_system_cpu_sets(), allowed), true);
+        }
+        let named = parse_driver_bg(raw.as_deref()).unwrap_or_else(|value| {
             tracing::warn!("XIAOHU_DRIVER_BG: {value:?} is none of {DRIVER_BG_WORDS}; read as off");
             DriverBg::Off
-        })
+        });
+        (named, false)
     })
+}
+
+/// [`DriverBg::LastCore`] where `few` cores, all alike and with two processors
+/// each, would share theirs with the driver's compilers
+/// ([`xiaohu_core::few_cores::driver_on_last_core`]); else as they are.
+/// `allowed`: the process's processors.
+fn driver_bg_for_few_cores(few: Option<usize>, cpus: &[CpuSetEntry], allowed: u64) -> DriverBg {
+    let cores: Vec<(u8, u64)> = cores_of(cpus)
+        .into_iter()
+        .map(|(class, mask)| (class, mask & allowed))
+        .filter(|&(_, mask)| mask != 0)
+        .collect();
+    let alike = cores.iter().all(|core| core.0 == cores[0].0);
+    let processors = cores.iter().map(|core| core.1.count_ones() as usize).sum();
+    if alike && xiaohu_core::few_cores::driver_on_last_core(few, cores.len(), processors) {
+        DriverBg::LastCore
+    } else {
+        DriverBg::Off
+    }
+}
+
+/// The pause after the `looks`-th look for the driver's threads. A look walks
+/// over every thread of the PC, some milliseconds on a small one, so with our
+/// own rule the ones after the first two minutes are ten times rarer.
+fn driver_bg_pause(by_rule: bool, looks: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(if by_rule && looks >= 40 { 30 } else { 3 })
 }
 
 /// The group-0 logical processors the driver's background threads are bound
@@ -1873,6 +1915,13 @@ fn spawn_driver_bg_watcher(wanted: DriverBg) {
     let spawned = std::thread::Builder::new()
         .name("xiaohu-driver-bg".to_owned())
         .spawn(move || {
+            let by_rule = driver_bg_chosen().1;
+            if by_rule {
+                const BELOW_NORMAL: i32 = -1;
+                let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+                set(current_thread(), BELOW_NORMAL);
+            }
+            let mut looks = 0u32;
             let cpus = query_system_cpu_sets();
             let self_tid = current_thread_id();
             let mut watch = DriverBgWatch::default();
@@ -1892,7 +1941,8 @@ fn spawn_driver_bg_watcher(wanted: DriverBg) {
                     }
                 }
                 driver_bg_pass(&mut watch, self_tid, target, wanted == DriverBg::Idle);
-                std::thread::sleep(std::time::Duration::from_secs(3));
+                looks = looks.saturating_add(1);
+                std::thread::sleep(driver_bg_pause(by_rule, looks));
             }
         });
     if let Err(error) = spawned {
@@ -5748,6 +5798,35 @@ mod tests {
         assert_eq!(driver_bg_mask(DriverBg::LastCore, 0xFFFF, &cpus), Some(0xC000));
         // Only one sibling of the last core is the process's.
         assert_eq!(driver_bg_mask(DriverBg::LastCore, 0x7F, &cpus), Some(0x40));
+    }
+
+    #[test]
+    fn few_cores_with_two_halves_give_the_drivers_threads_the_last_one() {
+        let cpus = synthetic_ryzen_9800x3d();
+        let at = |allowed: u64| {
+            let few = (allowed.count_ones() <= 12).then_some(allowed.count_ones() as usize);
+            driver_bg_for_few_cores(few, &cpus, allowed)
+        };
+        // Six and four cores of it, both halves: what the bench holds the game to.
+        assert_eq!(at(0xFFF), DriverBg::LastCore);
+        assert_eq!(driver_bg_mask(at(0xFFF), 0xFFF, &cpus), Some(0xC00));
+        assert_eq!(at(0xFF), DriverBg::LastCore);
+        assert_eq!(driver_bg_mask(at(0xFF), 0xFF, &cpus), Some(0xC0));
+        assert_eq!(at(0x555), DriverBg::Off, "six cores, one half each");
+        assert_eq!(at(0xF), DriverBg::Off, "two cores");
+        assert_eq!(at(0xFFFF), DriverBg::Off, "eight cores are not few");
+        assert_eq!(at(0), DriverBg::Off);
+        assert_eq!(driver_bg_for_few_cores(None, &cpus, 0xFFF), DriverBg::Off, "not asked for");
+        assert_eq!(driver_bg_for_few_cores(Some(12), &[], 0xFFF), DriverBg::Off, "not described");
+        // Two kinds of core: twelve of a 12600K's sixteen, eight of them slow ones' neighbours.
+        assert_eq!(driver_bg_for_few_cores(Some(12), &synthetic_i5_12600k(), 0xFF0F), DriverBg::Off);
+    }
+
+    #[test]
+    fn our_own_rule_looks_for_the_drivers_threads_less_often_after_two_minutes() {
+        let seconds = |by_rule, looks| driver_bg_pause(by_rule, looks).as_secs();
+        assert_eq!([1, 39, 40, 5000].map(|n| seconds(true, n)), [3, 3, 30, 30]);
+        assert_eq!([1, 39, 40, 5000].map(|n| seconds(false, n)), [3, 3, 3, 3], "asked for: as it was");
     }
 
     #[test]

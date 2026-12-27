@@ -32,6 +32,8 @@ pub(super) mod rayquery;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
+#[path = "store_waits.rs"]
+pub(super) mod store_waits;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
@@ -1980,6 +1982,10 @@ struct Fixed<'a> {
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
     uav_regions: Option<Vec<usize>>,
+    /// Whether the program is one of `by_hash::LAMP_SHADOW_FENCE`.
+    lds_fence: bool,
+    /// The console's waits for stores that become a barrier ([`store_waits::of`]).
+    store_waits: HashMap<(usize, usize), u32>,
 }
 
 /// Blocks holding an `s_barrier` that some thread in the group may miss.
@@ -2182,6 +2188,8 @@ impl<'a> Fixed<'a> {
                     .flat_map(|b| &b.insts)
                     .any(|i| i.name() == "s_barrier"))
             .then(|| uav_regions(p, x.st)),
+            lds_fence: super::by_hash::fences_group_memory(&x.native.code),
+            store_waits: store_waits::of(x),
         }
     }
 
@@ -2253,6 +2261,9 @@ struct Lower<'a> {
     lane_fail: FxMap<Value, Why>,
     vals: ValMap<Val>,
     floats: FxMap<Value, V>,
+    /// In a program of `by_hash::WHOLE_RECORDS`: the factor of each product by 3.0, by the
+    /// product as emitted (a select or phi of it has its own V and cannot hit).
+    tripled: Option<FxMap<V, V>>,
     /// Phis of `half` beside phis of dwords, by dword phi, half (`true`: high), and
     /// whether guarded NaN payloads are kept (`keep_nan_payload`): see [`Module::packed_half`].
     half_phis: super::bitcode::FxHashMap<(V, bool, bool), V>,
@@ -2501,6 +2512,9 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
+    /// The limit lifted in this program ([`lifted_limit`]), and what its compare found.
+    lifted_limit: Option<super::by_hash::LiftedLimit>,
+    within_limit: Option<V>,
     /// IR blocks in which the lowering put a group barrier.
     meets: Vec<usize>,
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
@@ -2863,6 +2877,40 @@ pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
 
 fn is_lane_branch(st: &Structured, b: usize, when: Bool) -> bool {
     !st.wide.contains(&b) && st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(_)))
+}
+
+/// The limit `by_hash::LIFTED_LIMITS` lifts in `p`, if its compares are where the entry has them:
+/// the limit's once, and each other only behind it, on every path, so that what the limit's
+/// found is a value there. Otherwise none is lifted and the program is as the title has it.
+fn lifted_limit(p: &Program) -> Option<super::by_hash::LiftedLimit> {
+    let lifted = super::by_hash::current_lowering().lifted_limit?;
+    let compares = |offset: usize| -> Vec<(usize, usize)> {
+        let sites = |b: usize| (0..p.blocks[b].insts.len()).map(move |i| (b, i));
+        (0..p.blocks.len())
+            .flat_map(sites)
+            .filter(|&(b, i)| {
+                let inst = &p.blocks[b].insts[i];
+                inst.machine.offset == offset && inst.name().starts_with("v_cmp")
+            })
+            .collect()
+    };
+    let [(home, first)] = compares(lifted.limit)[..] else {
+        return None;
+    };
+    // The blocks a path from the entry reaches without the limit's compare.
+    let mut around = vec![false; p.blocks.len()];
+    let mut next = vec![0];
+    while let Some(b) = next.pop() {
+        if b != home && !std::mem::replace(&mut around[b], true) {
+            next.extend(p.blocks[b].exit.successors());
+        }
+    }
+    let behind = |(b, i): (usize, usize)| if b == home { i > first } else { !around[b] };
+    let all_behind = lifted.over.iter().all(|&(offset, _)| {
+        let sites = compares(offset);
+        !sites.is_empty() && sites.into_iter().all(behind)
+    });
+    all_behind.then_some(lifted)
 }
 
 /// [`lane_regions`]; with `every`, of every branch (a wave-wide or uniform one too).
@@ -4864,6 +4912,8 @@ pub fn parse_committed_guard_for(
 /// the SIMD16 halves of a wave of 32, producing 8x8 lit and dark shadow tiles in interiors
 /// and at night on Arc B580. Enabled by default on Intel under Windows, or via
 /// `XIAOHU_LDS_WAVE_FENCE=0|1` (alias `VICTORY_LDS_WAVE_FENCE`).
+/// The programs of `by_hash::LAMP_SHADOW_FENCE` have the fence on every card
+/// unless `XIAOHU_LAMP_SHADOW_FENCE=0`.
 pub fn lds_wave_fence_on() -> bool {
     intel_forms() & INTEL_LDS_WAVE_FENCE != 0
 }
@@ -5192,6 +5242,9 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
 thread_local! {
     static TEST_FAST_MED3: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
+
+/// `2^-11.5`: see `Lower::f16_bits_card`.
+const HALF_A_STEP: f32 = 0.000_345_266_98;
 
 /// Whether a float median of three not in MODE.IEEE takes the short form (`XIAOHU_FAST_MED3`, a
 /// translation switch: [`crate::SWITCHES`]): `v_med3_f32`, the branch of one whose MODE.IEEE is
@@ -5529,11 +5582,13 @@ pub fn user_words_cap(stage: HwStage) -> u32 {
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
 /// bit 2: med3 clamp). Opt-in on NVIDIA via `XIAOHU_HOST_FLOAT=1` /
 /// `VICTORY_HOST_FLOAT=1` (or bitmask `1..7`); defaults to `0` (off) so existing
-/// shader caches and default lowering stay unchanged.
+/// shader caches and default lowering stay unchanged. On a Radeon bits 0 and 2, bit 3 (halves by
+/// the card's own conversion) and bit 4 (the short median) are what `XIAOHU_AMD_FAST_FLOAT` asks
+/// for ([`super::amd_fast_float`]).
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
-        return bits & 0b111;
+        return bits & 0b1_1111;
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
@@ -5558,6 +5613,13 @@ pub fn host_float_bits() -> u32 {
             .unwrap_or(0)
     });
     resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
+        | radeon_float_bits(super::amd_fast_float())
+}
+
+/// [`host_float_bits`] for what `XIAOHU_AMD_FAST_FLOAT` asks for.
+fn radeon_float_bits(asked: u32) -> u32 {
+    let of = |what: u32, bits: u32| if asked & what != 0 { bits } else { 0 };
+    of(super::FAST_MAX_MIN, 1) | of(super::FAST_MEDIAN, 4 | 16) | of(super::FAST_HALVES, 8)
 }
 
 #[cfg(test)]
@@ -5632,6 +5694,30 @@ pub fn barycentrics_emulated() -> bool {
     }
     EMULATE_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+static COUNT_DOUBLE_SUMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host has no 64-bit floats in shaders
+/// (`D3D12_OPTIONS.DoublePrecisionFloatShaderOps`), as Intel's Arc A cards: a wave's sum of
+/// 64-bit floats that are all 0 or 1 is then made of whole numbers
+/// (`Lower::active_count_as_f64`). D3D12 refuses any pipeline whose program declares doubles
+/// there. The two programs of the title that sum doubles and run as translated, `CS_TV_Tiled` and
+/// `TV_Tiled_LocalLights` (the light in the water), sum nothing else.
+pub fn set_count_double_sums(on: bool) {
+    COUNT_DOUBLE_SUMS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a wave's sum of doubles that are 0 or 1 is made as a count ([`set_count_double_sums`]).
+pub fn double_sums_counted() -> bool {
+    COUNT_DOUBLE_SUMS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The high dword of 1.0 as a 64-bit float (the low one is 0).
+const F64_ONE_HIGH: u32 = 0x3FF0_0000;
+/// What makes the high dword of a 64-bit float of a 32-bit one's bits shifted down by three
+/// places: the exponents' bias, 1023 less 127. For whole numbers up to 2^20, whose low dword
+/// is 0; not for 0.
+const F64_HIGH_BIAS: u32 = (1023 - 127) << 20;
 
 /// The input of ours that stands for `SV_Barycentrics` (x, y, z: the weights of the
 /// triangle's corners 0, 1, 2) where they are emulated.
@@ -7454,7 +7540,7 @@ impl<'a> Lower<'a> {
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
             // By hash (`by_hash::OWN_BARRIERS`): the LDS the program's own arrays take,
             // short of what the console allocates.
             let by_hash_own = super::by_hash::current_lowering().own_barriers;
@@ -7775,6 +7861,7 @@ impl<'a> Lower<'a> {
             lane_fail: FxMap::default(),
             vals: ValMap::with_len(fixed.max_val),
             floats: FxMap::default(),
+            tripled: super::by_hash::whole_records(&x.native.code).then(FxMap::default),
             half_phis: super::bitcode::FxHashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
@@ -7891,6 +7978,8 @@ impl<'a> Lower<'a> {
             stuck: None,
             abort: None,
             rules: super::by_hash::current(),
+            lifted_limit: lifted_limit(p),
+            within_limit: None,
             meets: Vec::new(),
             every: &fixed.every,
             quad_live: FxMap::default(),
@@ -8460,6 +8549,12 @@ impl<'a> Lower<'a> {
         let on = self.boolean(m, c)?;
         let lo = self.i32_of(lo)?;
         let hi = self.i32_of(hi)?;
+        if double_sums_counted()
+            && self.s.m.only_takes(lo, &[0])
+            && self.s.m.only_takes(hi, &[0, F64_ONE_HIGH])
+        {
+            return self.active_count_as_f64(on, hi, high);
+        }
         let z = self.s.m.i32(0);
         let lo = self.s.m.select(c, on, lo, z);
         let hi = self.s.m.select(c, on, hi, z);
@@ -8504,6 +8599,45 @@ impl<'a> Lower<'a> {
             r_hi = self.s.m.extract(c, split, 1);
         }
         Ok(if high { r_hi } else { r_lo })
+    }
+
+    /// [`Self::active_f64_sum`] where each lane's value is 0.0 or 1.0, `hi` its high dword: the
+    /// lanes `on` with a 1.0 are counted as whole numbers and the count is written as a 64-bit
+    /// float. The same bits as the sum of doubles gives (a count of at most 64 is exact in both),
+    /// without a 64-bit float in the program.
+    fn active_count_as_f64(&mut self, on: V, hi: V, high: bool) -> Result<V, Why> {
+        let zero = self.s.m.i32(0);
+        if !high {
+            return Ok(zero);
+        }
+        let c = self.cur;
+        self.s.flags |= flags::WAVE_OPS;
+        // Bit 29 is set in 1.0's high dword.
+        let place = self.s.m.i32(29);
+        let one = self.s.m.bin(c, Bin::LShr, hi, place);
+        let one = self.s.m.select(c, on, one, zero);
+        let i32t = self.s.t.i32;
+        let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
+        let mut count =
+            self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, sum, unsigned]);
+        if self.exchange.is_some() {
+            if !self.all_lanes(self.cur_ir) {
+                need(self.cur_ir);
+                return Err("a wave reduction where not every lane runs");
+            }
+            let (lower, upper) = self.exchange_halves(self.cur, count);
+            count = self.s.m.bin(self.cur, Bin::Add, lower, upper);
+        }
+        let c = self.cur;
+        let f32t = self.s.t.f32;
+        let float = self.s.m.cast(c, Cast::UiToFp, count, f32t);
+        let bits = self.as_int(float);
+        let three = self.s.m.i32(3);
+        let bits = self.s.m.bin(c, Bin::LShr, bits, three);
+        let bias = self.s.m.i32(F64_HIGH_BIAS);
+        let high = self.s.m.bin(c, Bin::Add, bits, bias);
+        let none = self.s.m.cmp(c, pred::EQ, count, zero);
+        Ok(self.s.m.select(c, none, zero, high))
     }
 
     /// The sum of two 16-bit floats (the low halves of `a` and `b`) as the console's
@@ -8730,6 +8864,7 @@ impl<'a> Lower<'a> {
             self.float_mode = self.float_modes[b];
             self.amd_lds_last_read = false;
             while i < p.blocks[b].insts.len() {
+                self.store_wait(b, i);
                 let run = self.float_atomic_run(b, i);
                 self.inst(b, i, run)?;
                 self.cur_guard_bool = None;
@@ -8739,6 +8874,7 @@ impl<'a> Lower<'a> {
                 if let Some(end) = self.sections[b].get(&i).map(|s| s.end) {
                     self.close_span();
                     for j in i + 1..end {
+                        self.store_wait(b, j);
                         self.section_inst(b, j, i);
                         self.float_mode = self.float_mode.after(&p.blocks[b].insts[j]);
                     }
@@ -8747,6 +8883,7 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
+            self.store_wait(b, i);
             self.close_span();
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
@@ -8788,15 +8925,6 @@ impl<'a> Lower<'a> {
                 .m
                 .guard_wave_counter(ptr, old, reserve)
                 .map_err(|w| unsupported(0, w))?;
-        }
-        // Several console waves in a group, each two host waves that meet: a wave that goes around
-        // an exchange on its own decision takes part in the others' meetings all the same.
-        if self.halves.is_some()
-            && !self.meets.is_empty()
-            && self.s.threads.is_some_and(|t| t.iter().product::<u32>() > 64)
-            && super::even_barriers()
-        {
-            self.s.m.even_barriers(MEETING_MODE);
         }
         // (a console wave as two host waves that meet in a loop each lane leaves on its own:
         // [`take_loop_barriers`])
@@ -9846,6 +9974,7 @@ impl<'a> Lower<'a> {
                 || !self.scalar.get(&site).is_some_and(|a| a.param == MEMORY)
                 || self.made_of.evals.contains(&site)
                 || self.sections.get(b).is_some_and(|s| s.contains_key(&(i + n)))
+                || (n > 0 && self.fixed.store_waits.contains_key(&site))
             {
                 break;
             }
@@ -10276,6 +10405,39 @@ impl<'a> Lower<'a> {
         Some(r)
     }
 
+    /// The lanes 32 to 63 of the lane mask `op` reads, whose low dword as a number is `a`, in a
+    /// wave32 pixel or vertex program on a host that may run it in waves of 64 (see
+    /// [`MaskData::Host`]): two console waves in one host wave, of which `a` holds the first
+    /// alone. `None` where `a` is all there is, and without the switch
+    /// ([`super::amd_wave32_ballots`]).
+    ///
+    /// The programs ask "does any lane differ from the first lane" and leave their shadow filter
+    /// out where none does. Asked of lanes 0 to 31 alone, the answer was given to lanes 32 to 63
+    /// too, whatever they held.
+    fn host_upper_lanes(&self, inst: &Inst, op: Option<&Operand>, a: V) -> Option<V> {
+        if self.mask_data != MaskData::Host
+            || self.x.native.wave64
+            || host_uses_wave32()
+            || !super::amd_wave32_ballots()
+        {
+            return None;
+        }
+        let Some(&Operand::Scalar { code, .. }) = op else { return None };
+        let v = inst.read(Reg::S(code))?;
+        // (a number that is no ballot of this mask has no upper lanes)
+        self.ballots.get(&v).filter(|b| b.0 == a).map(|b| b.1)
+    }
+
+    /// Whether `v` is read, and by lane reads alone (`v_readlane_b32`, as the lane).
+    fn only_lane_reads(&self, v: Value) -> bool {
+        let sites = self.readers.insts_of(v);
+        !sites.is_empty()
+            && self.readers.phis_of(v).is_empty()
+            && sites
+                .iter()
+                .all(|&(b, i)| self.x.p.blocks[b as usize].insts[i as usize].name() == "v_readlane_b32")
+    }
+
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
     /// taken in the block that writes the mask (see [`MaskData`]).
     fn mask_dword(&mut self, v: Value) -> Result<V, Why> {
@@ -10534,7 +10696,7 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        // NVIDIA native FMax/FMin fast-path.
+        // The card's own (`XIAOHU_HOST_FLOAT`, `XIAOHU_AMD_FAST_FLOAT`).
         if host_float_bits() & 1 != 0 {
             return r;
         }
@@ -10704,6 +10866,9 @@ impl<'a> Lower<'a> {
         if rtz && let Some(h) = self.f16_bits_host_rtz(f) {
             return h;
         }
+        if rtz && let Some(h) = self.f16_bits_card(f, true) {
+            return h;
+        }
         if !rtz {
             if let Some(h) = self.f16_bits_native(f) {
                 return h;
@@ -10797,6 +10962,9 @@ impl<'a> Lower<'a> {
     /// bits as the bit path for all 2^32 inputs on the CPU (with and without FTZ) and on an
     /// RTX 5070 Ti (driver 610.88); `rne_tests` checks the model below.
     fn f16_bits_rne(&mut self, f: V) -> V {
+        if let Some(h) = self.f16_bits_card(f, false) {
+            return h;
+        }
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let i32t = self.s.t.i32;
@@ -10839,6 +11007,27 @@ impl<'a> Lower<'a> {
         let mk = k(self, F16_RNE_K.wrapping_neg());
         let sign = self.s.m.bin(c, Bin::Add, sign, mk);
         self.s.m.bin(c, Bin::Add, h, sign)
+    }
+
+    /// `f` as an f16 in the low bits by the card's own conversion (`XIAOHU_AMD_FAST_FLOAT`), or
+    /// `None` where that is not asked for or `f` is a constant. It cuts the low bits off, which is
+    /// the console's result toward zero. For the nearest, `f` first grows by `2^-11.5` of itself:
+    /// between 0.35 and 0.71 of a step of the half. A value that is a half stays that half (less
+    /// than a whole step is added), and AMD's compiler makes one instruction of the two
+    /// (`v_fma_mixlo_f16`). Not the console's bits: a result can be the neighbour of the nearest
+    /// half, and from 65504 on it is the largest half and not infinity. An infinity stays one,
+    /// and a NaN a NaN.
+    fn f16_bits_card(&mut self, f: V, rtz: bool) -> Option<V> {
+        if host_float_bits() & 8 == 0 || self.s.m.float_k(f).is_some() {
+            return None;
+        }
+        let f = if rtz {
+            f
+        } else {
+            let part = self.s.m.f32(HALF_A_STEP.to_bits());
+            self.fmad(f, part, f)
+        };
+        Some(self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]))
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -11037,7 +11226,7 @@ impl<'a> Lower<'a> {
                 return self.binary(36, raised, hi);
             }
         }
-        if fast_med3() {
+        if fast_med3() || host_float_bits() & 16 != 0 {
             // The least of the pairwise maximums ([`fast_med3`]): a NaN is skipped by both
             // maximums it is in, which leaves the least of the other operands.
             let ab = self.binary(35, a, b);
@@ -12994,13 +13183,14 @@ impl<'a> Lower<'a> {
             }
         };
         let at = constant(addr?)?;
+        let lds_dwords = super::by_hash::lds_bytes(&self.x.native.code, &cs) / 4;
         let mut out = Vec::new();
         for (e, &(off, w)) in elements.iter().enumerate() {
             if w != 1 {
                 return None;
             }
             let bytes = at.checked_add(off)?;
-            if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
+            if bytes % 4 != 0 || bytes / 4 >= lds_dwords {
                 return None;
             }
             out.push((bytes, constant(data.get(e)?)?));
@@ -13661,8 +13851,8 @@ impl<'a> Lower<'a> {
             && self.s.lds_dwords > 0
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && lds_wave_fence_on()
-            && !super::by_hash::current_no_lds_fence())
+            && (self.fixed.lds_fence
+                || lds_wave_fence_on() && !super::by_hash::current_no_lds_fence()))
             || amd_lds_fence;
         if live.is_none() || lds_barrier || lds_wave_fence {
             self.close_span();
@@ -13892,6 +14082,19 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The barrier of a console wait for stores that stands before instruction `i` of block
+    /// `b` ([`store_waits`]), if one does.
+    fn store_wait(&mut self, b: usize, i: usize) {
+        let Some(&mode) = self.fixed.store_waits.get(&(b, i)) else { return };
+        self.close_span();
+        if mode & 1 != 0 {
+            self.meets.push(b);
+        }
+        let mode = self.s.m.i32(mode);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
     /// UAV device memory fence (`dx.op.barrier` mode `2`): ensures prior buffer
@@ -14431,10 +14634,28 @@ impl<'a> Lower<'a> {
             "s_ff1_i32_b32" | "s_bcnt1_i32_b32" => {
                 // First set bit (-1 for zero, as DXIL's), or the bit count.
                 let a = src32(self, 0)?;
-                let op = if name == "s_ff1_i32_b32" { 32 } else { 31 };
-                let r = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
+                let first = name == "s_ff1_i32_b32";
+                let op = if first { 32 } else { 31 };
+                let i32t = self.s.t.i32;
+                let r = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, op, &[a]);
+                // (a first lane is a host lane only where lane reads alone take it)
+                let upper = self.host_upper_lanes(inst, src.first(), a);
+                let r = match upper {
+                    Some(b) if first && lo.is_some_and(|v| self.only_lane_reads(v)) => {
+                        let upper = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, op, &[b]);
+                        let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
+                        let shifted = self.s.m.bin(c, Bin::Add, upper, k32);
+                        let none = self.s.m.cmp(c, pred::EQ, b, z);
+                        let upper = self.s.m.select(c, none, upper, shifted);
+                        let low = self.s.m.cmp(c, pred::NE, a, z);
+                        self.s.m.select(c, low, r, upper)
+                    }
+                    Some(b) if !first => {
+                        let upper = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, op, &[b]);
+                        self.s.m.bin(c, Bin::Add, r, upper)
+                    }
+                    _ => r,
+                };
                 (r, None)
             }
             "s_bfe_u32" | "s_bfe_i32" => {
@@ -15115,7 +15336,7 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
-                        5 => 7,
+                        5 => array_kind(ui),
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
@@ -15278,11 +15499,17 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::And, hi, mask);
                 let ht = self.s.m.bin(c, Bin::Shl, height, k14);
                 let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
-                let base = k(self, 0xFAC | ty << 28);
-                let last = self.s.m.bin(c, Bin::Shl, levels, k16);
-                let d3 = self.s.m.bin(c, Bin::Or, base, last);
-                vec![(1, d1), (2, d2), (3, d3), (4, depth)]
+                // The cube array's host dimensions give its width and height, but not the
+                // corresponding guest descriptor type or depth field. Leave those words missing
+                // as we do for the other descriptor fields we cannot reconstruct.
+                if let Some(ty) = guest_image_type(kind) {
+                    let base = k(self, 0xFAC | ty << 28);
+                    let last = self.s.m.bin(c, Bin::Shl, levels, k16);
+                    let d3 = self.s.m.bin(c, Bin::Or, base, last);
+                    vec![(1, d1), (2, d2), (3, d3), (4, depth)]
+                } else {
+                    vec![(1, d1), (2, d2)]
+                }
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
@@ -17423,6 +17650,12 @@ impl<'a> Lower<'a> {
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
                 };
+                if let ("v_mul_f32" | "v_mul_legacy_f32", Some(tripled)) = (name, &mut self.tripled) {
+                    let three = |x: V| self.s.m.float_k(x) == Some(3.0);
+                    if three(a) || three(bb) {
+                        tripled.insert(r, if three(a) { bb } else { a });
+                    }
+                }
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
@@ -17697,6 +17930,14 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
+                if name == "v_cvt_u32_f32"
+                    && let Some(&index) = self.tripled.as_ref().and_then(|t| t.get(&a))
+                {
+                    let index = self.s.m.cast(c, Cast::FpToUi, index, self.s.t.i32);
+                    let three = self.s.m.i32(3);
+                    let r = self.s.m.bin(c, Bin::Mul, index, three);
+                    return int(self, r);
+                }
                 if name == "v_cvt_rpi_i32_f32" {
                     let h = self.s.m.f32(0.5f32.to_bits());
                     a = self.s.m.bin(c, Bin::Add, a, h);
@@ -19478,8 +19719,29 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
+        let r = self.lift_limit(inst, r);
         self.lane_bits_for(inst, r);
         Ok(())
+    }
+
+    /// The result `r` of the compare `inst`, or what the program's lifted limit makes of it:
+    /// true for the limit's own compare, and for one behind it the fixed result where the limit
+    /// did not hold.
+    fn lift_limit(&mut self, inst: &Inst, r: V) -> V {
+        let Some(lifted) = self.lifted_limit else {
+            return r;
+        };
+        let at = inst.machine.offset;
+        if at == lifted.limit {
+            self.within_limit = Some(r);
+            return self.s.m.bool(true);
+        }
+        let over = lifted.over.iter().find(|e| e.0 == at);
+        let (Some(&(_, over)), Some(within)) = (over, self.within_limit) else {
+            return r;
+        };
+        let over = self.s.m.bool(over);
+        self.s.m.select(self.cur, within, r, over)
     }
 
     fn lane(&mut self, inst: &Inst, value: Option<bool>) {
@@ -19896,7 +20158,7 @@ impl<'a> Lower<'a> {
                 (9, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(inst), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
         // Address VGPRs in order.
@@ -23969,6 +24231,44 @@ const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
 /// [`Lower::f16_bits_rne`]: `bits(C) - (n - 113) * 2^10 - n * (2^23 - 2^10)`.
 const F16_RNE_K: u32 = (13 << 23) + (113 << 10);
 
+/// [`Lower::f16_bits_card`] to the nearest on the CPU, for a card that cuts the low bits off:
+/// `f` finite and below 65504, as an f16.
+#[cfg(test)]
+fn f16_card_model(f: f32) -> f32 {
+    let grown = HALF_A_STEP.mul_add(f, f);
+    let step = 2f32.powi((grown.abs().log2().floor() as i32).max(-14) - 10);
+    (grown / step).trunc() * step
+}
+
+/// Every half stays itself, and what lies between two goes to one of them, the nearer one
+/// unless it lies about the middle.
+#[cfg(test)]
+#[test]
+fn the_cards_conversion_keeps_halves_and_rounds_to_a_neighbour() {
+    for bits in 0x0400..0x7BFFu32 {
+        let at = |b: u32| super::bitcode::opt::f16_to_f32(b as u16);
+        let (low, high) = (at(bits), at(bits + 1));
+        assert_eq!(f16_card_model(low), low, "{bits:#x}");
+        assert_eq!(f16_card_model(-low), -low, "{bits:#x}");
+        let between = |t: f32| f16_card_model(low + (high - low) * t);
+        assert_eq!(between(0.25), low, "{bits:#x}");
+        assert_eq!(between(0.75), high, "{bits:#x}");
+        assert!([low, high].contains(&between(0.5)), "{bits:#x}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fast_floats_of_a_radeon_take_their_own_bits() {
+    assert_eq!(radeon_float_bits(0), 0);
+    assert_eq!(radeon_float_bits(super::FAST_MAX_MIN), 1);
+    assert_eq!(radeon_float_bits(super::FAST_MEDIAN), 0b1_0100);
+    assert_eq!(radeon_float_bits(super::FAST_HALVES), 0b1000);
+    let all = super::FAST_MAX_MIN | super::FAST_MEDIAN | super::FAST_HALVES;
+    crate::scope::with_cell(&super::TEST_AMD_FAST_FLOAT, Some(all), || assert_eq!(host_float_bits(), 0b1_1101));
+    assert_eq!(host_float_bits(), 0, "unset");
+}
+
 /// [`Lower::f16_bits_rne`] on the CPU, op for op; `ftz` flushes the `fadd`'s denormals.
 pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
     let flush = |v: u32| if ftz && v & 0x7F80_0000 == 0 { v & 0x8000_0000 } else { v };
@@ -23981,6 +24281,31 @@ pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
     let nan = ((a >> 13) | 0x200).wrapping_add(F16_RNE_K.wrapping_sub(0x38000));
     let h = if a > 0x7F80_0000 { nan } else { h };
     h.wrapping_add(((x >> 16) & 0x8000).wrapping_add(F16_RNE_K.wrapping_neg()))
+}
+
+/// The guest image descriptor's type for a host kind we know how to reconstruct.
+fn guest_image_type(kind: u32) -> Option<u32> {
+    [0, 8, 9, 0, 10, 0, 12, 13].get(kind as usize).copied()
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_guest_image_type_is_not_fabricated() {
+    // All previously supported descriptor dimensions retain their original type.
+    for (kind, ty) in [(1, 8), (2, 9), (4, 10), (6, 12), (7, 13)] {
+        assert_eq!(guest_image_type(kind), Some(ty));
+    }
+    // A host cube array has no established guest type/depth reconstruction.
+    assert_eq!(guest_image_type(9), None);
+    assert_eq!(guest_image_type(u32::MAX), None);
+}
+
+/// The host's kind of view for an image access of the console's 2D array dimension: a 2D array
+/// (7), or a cube array (9) for the one sample `by_hash::CUBE_ARRAYS` names in this program.
+fn array_kind(inst: &Inst) -> u32 {
+    let sample = super::by_hash::current_lowering().cube_array;
+    let cubes = sample == Some(inst.machine.offset) && inst.name() == "image_sample_lz";
+    if cubes { 9 } else { 7 }
 }
 
 #[cfg(test)]
@@ -26018,6 +26343,51 @@ mod int_image_load_tests {
         pixel_test(&words, wave64, Vec::new(), |parts| super::lower(parts).expect("lower").dxil)
     }
 
+    /// A pixel program that counts the lanes of a compare's mask (`s_bcnt1_i32_b32`), or, with
+    /// `first`, reads a value at the mask's first lane (`s_ff1_i32_b32`, `v_readlane_b32`), and
+    /// writes that to its target.
+    fn emit_mask_lanes_ps(wave64: bool, first: bool) -> Vec<u8> {
+        // v_mbcnt_lo_u32_b32 v4, -1, 0; v_cmp_eq_u32 vcc, 0, v4
+        let mut words = vop3(0x365, 4, 193, 128, 128).to_vec();
+        words.push(0x7D84_0880);
+        if first {
+            // s_ff1_i32_b32 s0, vcc_lo; v_readlane_b32 s1, v4, s0
+            words.push(0xBE80_136A);
+            words.extend_from_slice(&vop3(0x360, 1, 256 + 4, 0, 0));
+        } else {
+            words.push(0xBE81_0F6A); // s_bcnt1_i32_b32 s1, vcc_lo
+        }
+        // v_mov_b32 v4, s1; exp mrt0 v4, v4, v4, v4 done vm
+        words.extend_from_slice(&[vop1(0x001, 4, 1), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
+        pixel_test(&words, wave64, Vec::new(), |parts| super::lower(parts).expect("lower").dxil)
+    }
+
+    #[test]
+    fn wave32_pixel_mask_counts_take_both_halves_of_a_64_lane_host_wave() {
+        struct Reset(Option<u32>, Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::TEST_HOST_WAVE.set(self.0);
+                super::super::TEST_AMD_WAVE32_BALLOTS.set(self.1);
+            }
+        }
+        let _reset = Reset(super::TEST_HOST_WAVE.get(), super::super::TEST_AMD_WAVE32_BALLOTS.get());
+        let with = |host: u32, on: bool, wave64: bool, first: bool| {
+            super::TEST_HOST_WAVE.set(Some(host));
+            super::super::TEST_AMD_WAVE32_BALLOTS.set(Some(on));
+            emit_mask_lanes_ps(wave64, first)
+        };
+        for first in [false, true] {
+            // One addition more: the counts of the two halves, or 32 to the upper half's lane.
+            let (off, on) = (with(64, false, false, first), with(64, true, false, first));
+            assert_eq!(binops(&on), binops(&off) + 1, "64-lane host, first lane: {first}");
+            // A host of 32-lane waves has no upper half: the same bytes.
+            assert_eq!(with(32, false, false, first), with(32, true, false, first), "32-lane host");
+        }
+        // The low dword of a wave64 program's mask is half of its own wave.
+        assert_eq!(with(64, false, true, false), with(64, true, true, false), "wave64 program");
+    }
+
     fn pixel_test<T>(
         words: &[u32],
         wave64: bool,
@@ -26738,6 +27108,19 @@ mod intel_form_tests {
         assert_eq!(all.iter().fold(0u8, |a, b| a | b).count_ones(), 5, "one bit each");
     }
 
+    /// What `active_count_as_f64` makes of a count is the 64-bit float of that count, and bit 29
+    /// tells 1.0 from 0.0.
+    #[test]
+    fn a_count_becomes_the_double_of_the_same_number() {
+        use super::{F64_HIGH_BIAS, F64_ONE_HIGH};
+        assert_eq!(1.0f64.to_bits(), u64::from(F64_ONE_HIGH) << 32);
+        assert_eq!(F64_ONE_HIGH >> 29, 1);
+        for n in 0u32..=1024 {
+            let high = if n == 0 { 0 } else { ((n as f32).to_bits() >> 3) + F64_HIGH_BIAS };
+            assert_eq!(u64::from(high) << 32, f64::from(n).to_bits(), "{n}");
+        }
+    }
+
     /// An Intel-only form is on by default on an Intel card under Windows only, and its variable
     /// decides on any host.
     #[test]
@@ -26921,6 +27304,10 @@ mod lds_fence_tests {
         assert_eq!(fenced.cs_group_size, 32, "4x8 threadgroup reports 32 threads");
         assert_eq!(run(false, false).lds_fences, 0, "no fence with the switch off");
         assert_eq!(run(true, true).lds_fences, 0, "no fence when Rule::NoLdsFence suppresses it");
+        // A program of `by_hash::LAMP_SHADOW_FENCE` has both on a card without the switch.
+        crate::scope::with_cell(&super::super::by_hash::TEST_FENCES_GROUP_MEMORY, true, || {
+            assert_eq!(run(false, false).lds_fences, 2, "a listed program");
+        });
     }
 
     /// Unknown or non-allowlisted scalar ops (such as `s_wqm_b32`, `s_quadmask_b32`,

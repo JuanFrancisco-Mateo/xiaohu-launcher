@@ -1031,6 +1031,12 @@ pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
     let _ = object;
 }
 
+/// As [`sent`] at a close of which only `bytes` went up (`crate::zeroskip`).
+pub(crate) fn sent_bytes(bytes: u64) {
+    add(CLOSES, 1);
+    add(CLOSE_BYTES, bytes);
+}
+
 /// A list of a program that stores by address declared every copy in the
 /// by-address directory written, and one is an object's (`crate::memory`):
 /// not acted on, counted.

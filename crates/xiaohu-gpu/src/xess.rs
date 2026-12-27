@@ -1413,7 +1413,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 1.0
             };
             let sanitized_color =
-                crate::upscale_sanitize::record(list, state, color, title.render, safe_pre_exp, "XeSS");
+                crate::upscale_sanitize::record(list, state, color, exposure, title.render, safe_pre_exp, "XeSS");
             let color_raw = sanitized_color.as_ref().map_or(color.as_raw(), Interface::as_raw);
             let own_mask = own.map(|own| {
                 own.record(

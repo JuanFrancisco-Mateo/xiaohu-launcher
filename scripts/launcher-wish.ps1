@@ -1,0 +1,528 @@
+# The launcher's two questions: "What matters more to you?" at a first start, and "How did it run?" after playing.
+# launcher-gui.ps1 loads this file and shows them; here stands what an answer changes, and how it is taken back.
+# ASCII only, Windows PowerShell 5.1 and PowerShell 7.
+#
+# The rules:
+# - A value the player chose is never touched, wherever it was chosen: a line of victory-settings.txt (an empty one too: that
+#   is "back to the default"), a row of the F1 menu (the game's settings.ini), the window's environment, the mode and the
+#   render scale on the Play page.
+# - Every value set here is marked in launcher.ini (own=NAME:value|...). Only a line that still says what its mark says is
+#   ours. A line without a mark, or with another value than the mark has, is the player's from then on.
+# - One answer after playing changes one thing at most, and only after a click.
+# - Undo puts back what was there: the settings file byte for byte where nothing else has changed in it since, else each line
+#   that still has our value.
+# The lines are the ones the F1 menu writes, so the game, the F1 menu and the other start files know nothing new.
+
+# What may be set here. Key: the line it is written as; Names: every name that says something of it; Ini: its rows in the
+# game's settings.ini; Label: its name in the F1 menu (locales\*.json, and in English).
+$WishRows = [ordered]@{
+    mode    = @{ Key = 'mode'; Names = @('VICTORY_RAM16_PROFILE', 'XIAOHU_RAM16_PROFILE', 'VICTORY_MENU_CONSOLE', 'XIAOHU_CONSOLE', 'VICTORY_CONSOLE'); Ini = @(); Label = 'launcher.wish.n_mode'; English = 'the mode' }
+    scale   = @{ Key = 'VICTORY_MENU_DLSS'; Names = @('VICTORY_MENU_DLSS', 'XIAOHU_UPSCALER_SCALE', 'VICTORY_UPSCALER_SCALE'); Ini = @('upscaler_mode'); Label = 'setting.upscaler_mode.label'; English = 'Upscaler Mode' }
+    fg      = @{ Key = 'VICTORY_MENU_FRAMEGEN'; Names = @('VICTORY_MENU_FRAMEGEN', 'XIAOHU_FRAME_GENERATION', 'VICTORY_FRAME_GENERATION', 'XIAOHU_FRAMEGEN', 'XIAOHU_FRAMEGEN_X', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'GTA6_FRAMEGEN_X'); Ini = @('frame_generation'); Label = 'setting.frame_generation.label'; English = 'Frame Generation' }
+    rt      = @{ Key = 'VICTORY_HW_RT'; Names = @('VICTORY_HW_RT', 'XIAOHU_HW_RT', 'VICTORY_HW_RT_DEFAULT', 'XIAOHU_HW_RT_DEFAULT'); Ini = @('ray_tracing'); Label = 'setting.ray_tracing.label'; English = 'Ray Tracing (HW DXR)' }
+    cap     = @{ Key = 'VICTORY_MENU_FPS'; Names = @('VICTORY_MENU_FPS', 'XIAOHU_FRAME_RATE', 'VICTORY_FRAME_RATE', 'VICTORY_FPS_CAP', 'XIAOHU_FRAME_INTERVAL_MS', 'VICTORY_FRAME_INTERVAL_MS', 'XIAOHU_FRAME_INTERVAL_US', 'VICTORY_FRAME_INTERVAL_US'); Ini = @('frame_rate'); Label = 'setting.frame_rate.label'; English = 'Frame-Rate Cap' }
+    weak    = @{ Key = 'XIAOHU_WEAK_CPU'; Names = @('XIAOHU_WEAK_CPU', 'VICTORY_WEAK_CPU'); Ini = @(); Label = 'launcher.cpu.name'; English = 'Weaker processor' }
+    preset  = @{ Key = 'XIAOHU_PERFORMANCE_PRESET'; Names = @('XIAOHU_PERFORMANCE_PRESET', 'VICTORY_PERFORMANCE_PRESET'); Ini = @('performance_preset'); Label = 'look.start.graphics_preset.label'; English = 'Performance preset' }
+    texture = @{ Key = 'XIAOHU_TEXTURE_DETAIL'; Names = @('XIAOHU_TEXTURE_DETAIL', 'VICTORY_TEXTURE_DETAIL'); Ini = @('texture_detail'); Label = 'setting.texture_detail.label'; English = 'Texture Detail' }
+    card6   = @{ Key = 'XIAOHU_CARD6_PROFILE'; Names = @('XIAOHU_CARD6_PROFILE', 'VICTORY_CARD6_PROFILE'); Ini = @(); Label = ''; English = '6 GB' }
+}
+# More of the player's choices that say this is no first start.
+$WishOtherNames = 'VICTORY_UPSCALER', 'XIAOHU_UPSCALER', 'VICTORY_PC_FSR', 'VICTORY_MENU_RES', 'XIAOHU_RESOLUTION', 'VICTORY_RESOLUTION', 'XIAOHU_NATIVE_SIZE', 'VICTORY_NATIVE_SIZE', 'XIAOHU_NATIVE_OUTPUT', 'VICTORY_NATIVE_OUTPUT'
+$WishOtherIni = 'upscaler', 'resolution', 'graphics_preset'
+
+# launcher.wish.* of locales\en.json, for a folder where no language file can be read.
+$WishEnglish = @{
+    about           = 'Xiaohu then picks the settings for this PC. What you have set yourself stays, and you can change everything later.'
+    again           = 'Choose for me'
+    balanced        = 'Balanced'
+    c_cap           = 'The limit of {0} frames a second held the last session, not this PC.'
+    c_card          = 'The graphics card was the limit in the last session, at {0} drawn frames a second.'
+    c_card_memory   = 'The memory of the graphics card was full in the last session.'
+    c_cpu           = 'The processor was the limit in the last session, at {0} drawn frames a second.'
+    c_memory        = 'This PC ran short of memory in the last session.'
+    c_none          = 'The log does not say what held the last session back.'
+    c_others        = 'Other programs kept the processor busy in the last session.'
+    c_room          = 'The graphics card had room to spare in the last session: it was {0} % busy.'
+    c_shaders       = 'The game was still preparing shaders while you played, as it does after the first start, an update or a new driver.'
+    change          = 'Change it'
+    chosen          = 'Chosen: {0}.'
+    chosen_title    = 'Chosen for this PC'
+    done_title      = 'Changed'
+    e_card          = 'The settings we would change are at their fastest already. More is in Settings.'
+    e_card_memory   = 'Close other programs that use the graphics card, first the browser.'
+    e_cpu           = 'No other setting helps much here. Close other programs, first the browser and anything that records.'
+    e_hand          = 'What could help is "{0}", but you chose that yourself, so it stays. You can change it in Settings.'
+    e_memory        = 'No setting cures that. Close other programs before you play, first the browser and anything that records.'
+    e_picture       = 'The settings we would change are at their best for this PC already. More is in Settings.'
+    e_shaders       = 'No setting cures that: it passes while you play. "Prepare shaders" on this page does it ahead of time.'
+    e_stutter       = 'The log names no cause that a setting could cure. If it goes on, send us the report from the Report page.'
+    fps             = 'More fps'
+    from_next       = 'This counts from the next start.'
+    good            = 'Good'
+    how_about       = 'Your last session was {0} minutes long. Nothing changes without your click.'
+    how_title       = 'How did it run?'
+    keep            = 'Keep it'
+    n_mode          = 'the mode'
+    o_cap           = 'Raise the limit to {0}?'
+    o_fg            = 'Turn frame generation on? It shows about twice as many pictures, and the controls answer a little later.'
+    o_mode_1        = 'Use mode 1 (Series X at 1440p)? It shows more detail and costs frames.'
+    o_mode_16       = 'Use the 16 GB profile? It takes less memory.'
+    o_mode_3        = 'Use mode 3 (Series S at 1080p)? Then there is less to draw.'
+    o_preset        = 'Make shadows, water and distant things simpler? That gives a few frames.'
+    o_rt_off        = 'Turn ray tracing off? That gives a few frames and frees memory of the card, and reflections get simpler. The next start may prepare shaders again.'
+    o_rt_on         = 'Turn ray tracing on? Reflections and light look better, and it costs some frames. The next start may prepare shaders again.'
+    o_scale_down    = 'Set Upscaler Mode to "{0}"? The game then draws a smaller picture and enlarges it: more frames, a little less sharp.'
+    o_scale_up      = 'Set Upscaler Mode to "{0}"? The game then draws a larger picture: sharper, and some frames less.'
+    o_texture       = 'Make textures one step coarser? That frees memory of the card.'
+    o_weak          = 'Make distant things and water a little simpler? That takes work off the processor.'
+    o_weak_stutter  = 'Make distant things and water a little simpler? That takes work off the processor. It may run calmer then, but we cannot promise it.'
+    p_cap           = 'up to {0} drawn frames a second'
+    p_card6         = 'the profile for 6 GB cards'
+    p_fg            = 'about twice as many pictures by frame generation'
+    p_fg_off        = 'no frame generation'
+    p_mode          = 'mode {0}'
+    p_mode_1        = 'Series X at 1440p (more detail)'
+    p_mode_16       = 'the profile for PCs with 16 GB of memory'
+    p_mode_3        = 'Series S at 1080p (the lighter version)'
+    p_rt_off        = 'no ray tracing'
+    p_rt_on         = 'ray tracing'
+    p_scale_fast    = 'a smaller picture that is enlarged'
+    p_scale_sharp   = 'a larger and sharper picture'
+    p_weak          = 'simpler things at a distance'
+    picture         = 'Better picture'
+    skip            = 'Skip'
+    slow            = 'Too slow'
+    stutter         = 'It stuttered'
+    thanks          = 'Good. Then everything stays as it is.'
+    title           = 'What matters more to you?'
+    ugly            = 'Picture not nice enough'
+    undo            = 'Undo'
+    undone          = 'Undone: the settings are as they were before.'
+    w_balanced      = 'Why: this runs well on most PCs like yours ({0}, {1} GB of memory).'
+    w_card6         = 'Why: the graphics card has {0} GB of its own memory, which is little for this game.'
+    w_cpu           = 'Why: the processor has few cores for this game, so it gets less to do.'
+    w_fps           = 'Why: with less to draw in each frame, this PC ({0}) makes more of them.'
+    w_picture       = 'Why: your graphics card ({0}) can draw more than the usual settings ask for, at the cost of some frames.'
+    w_ram16         = 'Why: this PC has {0} GB of memory, and the game needs settings that take less.'
+}
+function Get-WishText([string]$Key, [object[]]$With = @(), [string]$Language = '') { return (Get-LauncherText "launcher.wish.$Key" ([string]$WishEnglish[$Key]) $With $Language) }
+
+# ---- Whose a value is -------------------------------------------------------------------------------------------
+
+# The marks of launcher.ini: name -> the value set here.
+function Get-OwnMarks([hashtable]$Ini) {
+    $own = [ordered]@{}
+    foreach ($m in ("$($Ini['own'])" -split '\|')) { if ($m -match '^([A-Za-z0-9_]+):(.*)$') { $own[$Matches[1]] = $Matches[2] } }
+    return $own
+}
+function Set-OwnMarks([hashtable]$Ini, $Own) {
+    if ($Own.Count) { $Ini['own'] = @($Own.Keys | ForEach-Object { "${_}:$($Own[$_])" }) -join '|' } else { $Ini.Remove('own') }
+}
+
+# What is chosen now. $Entries: the lines of victory-settings.txt a change is laid over; $Ini: launcher.ini; $Rows: the game's
+# settings.ini; $ModeByHand: a mode clicked in this window.
+function New-WishState($Entries, [hashtable]$Ini, [hashtable]$Rows = @{}, [bool]$ModeByHand = $false) {
+    $map = [ordered]@{}
+    foreach ($e in $Entries) { if ($e.Kind -eq 'setting') { $map[$e.Name.ToUpperInvariant()] = "$($e.Value)".Trim('"', "'", ' ') } }
+    return @{ Map = $map; Ini = $Ini; Rows = $(if ($Rows) { $Rows } else { @{} }); Own = (Get-OwnMarks $Ini); ModeByHand = $ModeByHand }
+}
+
+# Whose the value of a row is (none, own, hand), and the value.
+function Get-WishRowState([string]$Row, $St) {
+    $r = $WishRows[$Row]
+    if ($Row -eq 'mode') {
+        $now = "$($St.Ini['mode'])"
+        if ($St.ModeByHand) { return @{ Who = 'hand'; Value = $now } }
+        if (Test-SavedModeChoice $St.Ini) { return @{ Who = $(if ($St.Own['mode'] -and $St.Own['mode'] -eq $now) { 'own' } else { 'hand' }); Value = $now } }
+        if (@($r.Names | Where-Object { "$($St.Map[$_])" -or "$([Environment]::GetEnvironmentVariable($_))".Trim() }).Count) { return @{ Who = 'hand'; Value = '' } }
+        return @{ Who = 'none'; Value = '' }
+    }
+    $iniSays = ''
+    foreach ($k in $r.Ini) { $v = "$($St.Rows[$k])".Trim(); if ($v -and $v -ine 'default') { $iniSays = $v } }
+    $here = @($r.Names | Where-Object { $St.Map.Contains($_) })
+    if ($here.Count) {
+        $ours = $here.Count -eq 1 -and $here[0] -eq $r.Key -and $St.Own.Contains($r.Key) -and "$($St.Own[$r.Key])" -ceq "$($St.Map[$r.Key])"
+        if ($ours -and -not $iniSays) { return @{ Who = 'own'; Value = "$($St.Map[$r.Key])" } }
+        return @{ Who = 'hand'; Value = "$(@($here | ForEach-Object { $St.Map[$_] } | Where-Object { $_ })[0])" }
+    }
+    foreach ($n in $r.Names) { $v = "$([Environment]::GetEnvironmentVariable($n))".Trim(); if ($v) { return @{ Who = 'hand'; Value = $v } } }
+    if ($iniSays) { return @{ Who = 'hand'; Value = $iniSays } }
+    if ($Row -eq 'scale') {
+        # The render scale of the Play page, and an upscaler that is switched off.
+        if ("$($St.Ini['render_scale'])" -eq 'high') { return @{ Who = 'hand'; Value = '0.75' } }
+        if ("$($St.Ini['render_scale_chosen'])" -eq '1') { return @{ Who = 'hand'; Value = '0.58' } }
+        if ("$($St.Rows['upscaler'])" -in 'off', '0') { return @{ Who = 'hand'; Value = 'off' } }
+    }
+    # "Not now" said to the preset for weaker processors is an answer.
+    if ($Row -eq 'weak' -and "$($St.Ini['weak_cpu_offer'])" -eq 'no') { return @{ Who = 'hand'; Value = '0' } }
+    # Mode 2 says in its name that it has no frame generation.
+    if ($Row -eq 'fg' -and "$($St.Ini['mode'])" -eq '2' -and (Get-WishRowState 'mode' $St).Who -eq 'hand') { return @{ Who = 'hand'; Value = '0' } }
+    return @{ Who = 'none'; Value = '' }
+}
+
+# ---- The PC -----------------------------------------------------------------------------------------------------
+
+# What of the launcher's readings counts here. $Recommended: the mode it recommends for this PC.
+function ConvertTo-WishPc($R, [string]$Recommended = '3') {
+    $gpu = "$($R.GpuName)"; $card = [int64]$R.CardMB; $ram = [int64]$R.RamMB
+    $threads = if ($R.Cpu) { [int]$R.Cpu.Threads } else { [Environment]::ProcessorCount }
+    $cpu = if ($R.Cpu) { "$($R.Cpu.Name)" } else { '' }
+    $below16 = if ($ram16BelowMB -gt 0) { $ram16BelowMB } else { 20480 }
+    $below6 = if ($card6BelowMB -gt 0) { $card6BelowMB } else { 7000 }
+    $rtx = $gpu -match '\bRTX\b' -and -not $R.IsGtx16 -and -not $R.NoDlss
+    # Cards that draw Series X at 1440p. (An RTX 4060 Ti or an RX 9060 XT has the memory for it, and not the speed.)
+    $fast = $card -ge 15000 -and $gpu -match '\bRTX\s*(?:30[89]0|40[789]0|50[789]0)|\bRX\s*(?:9070|79\d0)'
+    return @{
+        Gpu = ($gpu -replace '\((?:R|TM)\)', '' -replace '^(?:NVIDIA|AMD|Intel)\s+', '').Trim(); CardMB = $card; RamMB = $ram
+        RamGB = [int][math]::Round($ram / 1024.0); CardGB = [int][math]::Round($card / 1024.0)
+        Recommended = $Recommended
+        Ram16 = $ram -gt 0 -and $ram -lt $below16
+        Card6 = $card -gt 0 -and $card -lt $below6
+        Weak = [bool](Test-WeakProcessor $cpu $threads)
+        Many = $threads -ge 16
+        # Old Radeons and GTX 10 have the game's own upscaling alone: another render scale does nothing there.
+        Scales = -not $R.NoDlss -or $R.AmdFsr4 -or $R.IsIntel -or $R.IsGtx16
+        Fg = [bool]($gpu -and -not $R.IsGtx16 -and (-not $R.NoDlss -or $R.AmdFsr4 -or $R.IsIntel))
+        # Windows' GPU scheduling is off: NVIDIA's frame generation does not run then.
+        FgHeld = [bool]($R.NeedsHags -and "$($R.Hags)" -eq 'off')
+        Rt = [bool]($rtx -and $card -ge 10000)
+        RtByItself = [bool]($gpu -and (Test-RtOnByItself $gpu))
+        Sharp = ($rtx -and $card -ge 10000) -or $fast
+        Fast = [bool]$fast
+    }
+}
+
+# How the game would start now: the mode, the render scale, ray tracing, frame generation.
+function Get-WishNow($Pc, $St) {
+    $m = Get-WishRowState 'mode' $St
+    $mode = if ($m.Value) { $m.Value } else { $Pc.Recommended }
+    $s = "$((Get-WishRowState 'scale' $St).Value)".ToLowerInvariant() -replace '[ _-]', ''
+    $on = { param($Row) "$((Get-WishRowState $Row $St).Value)".ToLowerInvariant() }
+    $card6 = (& $on 'card6') -in '1', 'on', 'true', 'yes'
+    $scales = @{ off = 1.0; native = 1.0; dlaa = 1.0; ultraquality = 0.77; quality = 0.667; balanced = 0.58; performance = 0.5; ultraperformance = 0.333 }
+    $n = 0.0
+    $scale = if ($scales.ContainsKey($s)) { $scales[$s] }
+        elseif ([double]::TryParse($s, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n) -and $n -gt 0.2 -and $n -le 1.0) { $n }
+        elseif ($card6) { 0.5 } else { 0.58 }
+    $rt = & $on 'rt'; $fg = & $on 'fg'
+    $weak = (& $on 'weak') -in '1', 'on', 'true', 'yes'
+    return @{
+        Mode = $mode; Scale = $scale; Weak = $weak; Card6 = $card6; Preset = (& $on 'preset') -in '1', 'on', 'true', 'yes'
+        Rt = if ($rt) { $rt -in '1', 'on', 'true', 'yes' } else { $Pc.RtByItself -and $mode -ne '16' -and -not $card6 }
+        Fg = if ($mode -eq '16') { $weak -and $Pc.Fg -and $Pc.CardMB -ge 7000 -and $fg -notin '0', 'off' }
+            elseif ($fg) { $fg -notin '0', '1', 'off', 'false', 'no' } else { $Pc.Fg -and $mode -ne '2' -and -not $card6 }
+    }
+}
+
+# What the preset "Weaker processor" would still set at the next start of this mode.
+function Get-WishWeakPlan($Pc, $St, [string]$Mode) {
+    $f = Get-WishRowState 'fg' $St
+    $rate = if ($f.Who -ne 'none' -and $f.Value -in '0', 'off', 'false', 'no') { 0 } else { $null }
+    return (Get-WeakCpuPlan $St.Map $null $St.Rows $rate $Pc.CardMB ($Pc.Fg -and $Mode -eq '16') ($Mode -notin '2', '16'))
+}
+
+# ---- "What matters more to you?" --------------------------------------------------------------------------------
+
+# Whether nobody has chosen anything yet that an answer would touch, and the question was not answered or skipped.
+function Test-FirstWishDue($St) {
+    if ("$($St.Ini['wish'])") { return $false }
+    foreach ($row in $WishRows.Keys) { if ((Get-WishRowState $row $St).Who -eq 'hand') { return $false } }
+    if (@($WishOtherNames | Where-Object { "$($St.Map[$_])" }).Count) { return $false }
+    return @($WishOtherIni | Where-Object { "$($St.Rows[$_])".Trim() -notin '', 'default' }).Count -eq 0
+}
+
+# What an answer (fps, balanced, picture) sets on this PC. Set: row -> value, only rows that are free. Parts and Why: what is
+# said of it. Kept: rows the player chose, which stay.
+function Get-WishPlan([string]$Wish, $Pc, $St) {
+    $mode = if ($Pc.Ram16) { '16' }
+        elseif ($Wish -eq 'picture' -and $Pc.Fast -and $Pc.Many -and $Pc.RamMB -ge 30000) { '1' }
+        elseif ($Pc.Recommended -eq '16' -or ($Wish -eq 'fps' -and $Pc.Recommended -eq '9')) { '3' } else { $Pc.Recommended }
+    $set = [ordered]@{}; $kept = @()
+    $ms = Get-WishRowState 'mode' $St
+    if ($ms.Who -eq 'hand') { $kept += 'mode'; if ($ms.Value) { $mode = $ms.Value } }
+    elseif ($mode -ne $Pc.Recommended) { $set['mode'] = $mode }
+    # In the order of what they are worth; each only where nobody chose.
+    $want = [ordered]@{}
+    if ($Pc.Card6) {
+        # The profile is Series S, half the render scale, no frame generation, no ray tracing and coarser textures.
+        if ($Wish -ne 'picture') { $want['card6'] = '1' }
+        elseif ($mode -ne '16') { $want['fg'] = '0'; if ($Pc.RtByItself) { $want['rt'] = '0' } }
+    } else {
+        if ($Wish -eq 'fps') {
+            if ($Pc.Scales) { $want['scale'] = 'performance' }
+            if ($Pc.RtByItself -and $mode -ne '16') { $want['rt'] = '0' }
+            # The game's own limit is 30; modes 5 and 6 have none.
+            if ($mode -notin '5', '6') { $want['cap'] = '60' }
+        } elseif ($Wish -eq 'picture') {
+            if ($Pc.Scales -and $mode -notin '1', '2', '4', '6') { $want['scale'] = 'quality' }
+            if ($Pc.Rt -and -not $Pc.RtByItself -and $mode -ne '16') { $want['rt'] = '1' }
+        }
+    }
+    if ($Wish -ne 'picture') {
+        # (With 16 GB of RAM it is also what turns frame generation on.)
+        $weak = Get-WishWeakPlan $Pc $St $mode
+        if (($Pc.Weak -and ($weak.Set.Count -or $weak.FrameGen)) -or ($Wish -eq 'fps' -and $weak.FrameGen)) { $want['weak'] = '1' }
+    }
+    foreach ($row in $want.Keys) { if ((Get-WishRowState $row $St).Who -eq 'hand') { $kept += $row } else { $set[$row] = $want[$row] } }
+
+    $parts = @(@{ Key = $(if ($mode -in '1', '3', '16') { "p_mode_$mode" } else { 'p_mode' }); With = @($mode) })
+    if ($set.Contains('card6')) { $parts += @{ Key = 'p_card6' } }
+    $weakSets = if ($set.Contains('weak')) { Get-WishWeakPlan $Pc $St $mode } else { $null }
+    $f = Get-WishRowState 'fg' $St
+    if ($set['fg'] -eq '0') { $parts += @{ Key = 'p_fg_off' } }
+    elseif (-not $Pc.FgHeld -and $f.Who -ne 'hand' -and -not $set.Contains('card6') -and (($Pc.Fg -and $mode -notin '2', '16') -or ($weakSets -and $weakSets.FrameGen))) { $parts += @{ Key = 'p_fg' } }
+    if ($set.Contains('scale')) { $parts += @{ Key = $(if ($Wish -eq 'fps') { 'p_scale_fast' } else { 'p_scale_sharp' }) } }
+    if ($set.Contains('rt')) { $parts += @{ Key = $(if ($set['rt'] -eq '1') { 'p_rt_on' } else { 'p_rt_off' }) } }
+    if ($set.Contains('cap')) { $parts += @{ Key = 'p_cap'; With = @($set['cap']) } }
+    if ($weakSets -and $weakSets.Set.Count) { $parts += @{ Key = 'p_weak' } }
+
+    $gpu = if ($Pc.Gpu) { $Pc.Gpu } else { '?' }
+    $why = if ($Pc.Card6) { @{ Key = 'w_card6'; With = @($Pc.CardGB) } }
+        elseif ($Pc.Ram16 -and $mode -eq '16') { @{ Key = 'w_ram16'; With = @($Pc.RamGB) } }
+        elseif ($Wish -ne 'picture' -and $Pc.Weak -and $set.Contains('weak')) { @{ Key = 'w_cpu' } }
+        elseif ($Wish -eq 'fps' -and $set.Count) { @{ Key = 'w_fps'; With = @($gpu) } }
+        elseif ($Wish -eq 'picture' -and $set.Count) { @{ Key = 'w_picture'; With = @($gpu) } }
+        else { @{ Key = 'w_balanced'; With = @($gpu, $Pc.RamGB) } }
+    return @{ Wish = $Wish; Mode = $mode; Set = $set; Parts = $parts; Why = $why; Kept = @($kept) }
+}
+
+# The two lines on it.
+function Get-WishSaid($Plan, [string]$Language = '') {
+    $parts = @($Plan.Parts | ForEach-Object { Get-WishText $_.Key @($_.With | Where-Object { $null -ne $_ }) $Language })
+    $why = Get-WishText $Plan.Why.Key @($Plan.Why.With | Where-Object { $null -ne $_ }) $Language
+    # (A card that could not be read is not named.)
+    $why = $why -replace '\s*\(\?\)', '' -replace '\(\?, ', '('
+    if ($Plan.Kept.Count) { $why += ' ' + (Get-CpuText 'stays' @() $Language) }
+    return @((Get-WishText 'chosen' @($parts -join ', ') $Language), $why)
+}
+
+# ---- "How did it run?" ------------------------------------------------------------------------------------------
+
+$HowMinutes = 5.0
+# Whether to look at the last session at all: it ended by itself within the last three days, it was not asked about yet, and
+# today there was no such question. A "Good" is left in peace for a week.
+function Test-HowDue([hashtable]$Ini, $Summary, [datetime]$Now) {
+    if (-not $Summary -or -not $Summary.HasRun -or $Summary.Kind -ne 'ok' -or -not $Summary.LogName) { return $false }
+    if ($Summary.EndedAt -and ($Now - [datetime]$Summary.EndedAt).TotalDays -gt 3) { return $false }
+    $today = $Now.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    if ("$($Ini['how_day'])" -eq $today -or "$($Ini['how_log'])" -eq $Summary.LogName) { return $false }
+    return -not ("$($Ini['how_rest'])" -and [string]::CompareOrdinal($today, "$($Ini['how_rest'])") -lt 0)
+}
+
+# The lines report.ps1 -Facts prints.
+function ConvertFrom-RunFacts([string[]]$Lines) {
+    $f = @{ Minutes = 0.0; Causes = @() }
+    foreach ($l in $Lines) {
+        if ($l -match '^minutes=([\d.]+)$') { $f.Minutes = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) }
+        elseif ($l -match '^causes=(.+)$') { $f.Causes = @($Matches[1] -split ' ' | Where-Object { $_ }) }
+    }
+    return $f
+}
+
+# What is offered for an answer (slow, stutter, ugly). $Limit: Get-PlayLimit of that session; $Causes: what the report proves.
+# Cause: what the log says. Set and Offer: the one change, row -> value; or End: why there is none.
+function Get-HowOffer([string]$Answer, $Limit, [string[]]$Causes, $Pc, $St) {
+    $now = Get-WishNow $Pc $St
+    $kind = if ($Limit) { "$($Limit.Kind)" } else { '' }
+    $fps = if ($Limit) { ([double]$Limit.Fps).ToString('0', [Globalization.CultureInfo]::InvariantCulture) } else { '0' }
+    $out = @{ Cause = $null; Set = [ordered]@{}; Offer = $null; End = $null }
+    $said = switch ($kind) { 'cap' { @{ Key = 'c_cap'; With = @(([double]$Limit.Cap).ToString('0.##', [Globalization.CultureInfo]::InvariantCulture)) } } 'card' { @{ Key = 'c_card'; With = @($fps) } } 'cpu' { @{ Key = 'c_cpu'; With = @($fps) } } default { @{ Key = 'c_none' } } }
+    $heavy = $now.Mode -in '1', '2', '4', '6', '9'
+    $weakPlan = Get-WishWeakPlan $Pc $St $now.Mode
+    # The things to try, in turn: the first that would change something and that is free is offered.
+    $down = @{ Row = 'scale'; Value = $(if ($now.Scale -gt 0.6) { 'balanced' } else { 'performance' }); Offer = 'o_scale_down'; When = $Pc.Scales -and $now.Scale -gt 0.51 }
+    $rtOff = @{ Row = 'rt'; Value = '0'; Offer = 'o_rt_off'; When = $now.Rt }
+    $mode3 = @{ Row = 'mode'; Value = '3'; Offer = 'o_mode_3'; When = $heavy -and -not $Pc.Ram16 }
+    $weak = @{ Row = 'weak'; Value = '1'; Offer = 'o_weak'; When = -not $now.Weak -and $weakPlan.Set.Count -gt 0 }
+    $preset = @{ Row = 'preset'; Value = '1'; Offer = 'o_preset'; When = -not $now.Weak -and -not $now.Preset }
+    $fgOn = @{ Row = 'fg'; Value = '2'; Offer = 'o_fg'; When = -not $now.Fg -and $Pc.Fg -and -not $Pc.FgHeld -and $now.Mode -ne '16' -and -not $Pc.Card6 }
+    $steps = @(); $end = $null
+    if ($Answer -eq 'slow') {
+        $out.Cause = $said
+        switch ($kind) {
+            'cap' {
+                $to = if ($Limit.Cap -lt 60) { '60' } elseif ($Limit.Cap -lt 120) { '120' } else { '' }
+                $steps = @(@{ Row = 'cap'; Value = $to; Offer = 'o_cap'; With = @($to); When = [bool]$to }); $end = 'e_card'
+            }
+            'cpu' { $steps = @($weak, $mode3, $fgOn); $end = 'e_cpu' }
+            default { $steps = @($down, $rtOff, $mode3, $preset, $fgOn); $end = 'e_card' }
+        }
+    } elseif ($Answer -eq 'stutter') {
+        if ($Causes -contains 'memory') {
+            $out.Cause = @{ Key = 'c_memory' }; $end = 'e_memory'
+            $steps = @(@{ Row = 'mode'; Value = '16'; Offer = 'o_mode_16'; When = $Pc.Ram16 -and $now.Mode -ne '16' })
+        } elseif ($Causes -contains 'shaders') { $out.Cause = @{ Key = 'c_shaders' }; $end = 'e_shaders' }
+        elseif ($Causes -contains 'others') { $out.Cause = @{ Key = 'c_others' }; $end = 'e_memory' }
+        elseif ($Causes -contains 'card-memory') {
+            $out.Cause = @{ Key = 'c_card_memory' }; $end = 'e_card_memory'
+            $steps = @($rtOff, @{ Row = 'texture'; Value = '1'; Offer = 'o_texture'; When = -not $now.Card6 -and -not (Get-WishRowState 'texture' $St).Value })
+        } elseif ($Causes -contains 'card' -and $kind -in 'card', 'both') {
+            $out.Cause = @{ Key = 'c_card'; With = @($fps) }; $end = 'e_card'; $steps = @($down, $rtOff)
+        } elseif ($kind -eq 'cpu') {
+            $out.Cause = $said; $end = 'e_cpu'
+            $weak.Offer = 'o_weak_stutter'; $steps = @($weak)
+        } else { $end = 'e_stutter' }
+    } elseif ($Answer -eq 'ugly') {
+        if ($kind -eq 'card') { $out.Cause = $said } elseif ($kind -and [int]$Limit.Busy -gt 0 -and [int]$Limit.Busy -lt 85) { $out.Cause = @{ Key = 'c_room'; With = @([int]$Limit.Busy) } }
+        $end = 'e_picture'
+        $up = if ($now.Scale -lt 0.49) { 'performance' } elseif ($now.Scale -lt 0.57) { 'balanced' } elseif ($now.Scale -lt 0.66) { 'quality' } elseif ($now.Scale -lt 0.74 -and $Pc.Sharp) { 'ultraquality' } else { '' }
+        $steps = @(@{ Row = 'scale'; Value = $up; Offer = 'o_scale_up'; When = $Pc.Scales -and $up }
+            @{ Row = 'rt'; Value = '1'; Offer = 'o_rt_on'; When = $Pc.Rt -and -not $now.Rt -and $now.Mode -ne '16' }
+            @{ Row = 'mode'; Value = '1'; Offer = 'o_mode_1'; When = $Pc.Fast -and $Pc.Many -and $Pc.RamMB -ge 30000 -and -not $heavy })
+    } else { return $out }
+    $hand = ''
+    foreach ($s in $steps) {
+        if (-not $s.When) { continue }
+        if ((Get-WishRowState $s.Row $St).Who -eq 'hand') { if (-not $hand) { $hand = $s.Row }; continue }
+        $out.Set[$s.Row] = $s.Value
+        $out.Offer = @{ Key = $s.Offer; With = $(if ($s.With) { $s.With } elseif ($s.Row -eq 'scale') { @{ Label = "menu.choice.$($s.Value -replace '^ultraquality$', 'ultra_quality')"; English = ($s.Value -replace '^ultra', 'ultra ') } }) }
+        return $out
+    }
+    $out.End = if ($hand) { @{ Key = 'e_hand'; With = @{ Label = $WishRows[$hand].Label; English = $WishRows[$hand].English } } } else { @{ Key = $end } }
+    return $out
+}
+
+# One of its texts. (With: values, or the name of a row of the F1 menu in the player's language.)
+function Get-HowText($Part, [string]$Language = '') {
+    if (-not $Part) { return '' }
+    $with = if ($Part.With -is [hashtable]) { @(Get-LauncherText $Part.With.Label $Part.With.English @() $Language) } else { @($Part.With | Where-Object { $null -ne $_ }) }
+    return (Get-WishText $Part.Key $with $Language)
+}
+
+# ---- Writing it, and taking it back -----------------------------------------------------------------------------
+
+$WishBackupName = 'victory-settings.backup-before-launcher.txt'
+function Get-WishHash([string]$Path) {
+    if (-not [IO.File]::Exists($Path)) { return '-' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($Path))) -replace '-', '') } finally { $sha.Dispose() }
+}
+
+# The names behind the rows of $Set with their values, without those that are so already. $Whole: a new answer to the first
+# question also takes back what an earlier answer set ('-').
+function Get-WishChanges($Set, $St, [switch]$Whole) {
+    $c = [ordered]@{}
+    foreach ($row in $Set.Keys) {
+        $s = Get-WishRowState $row $St
+        if ($s.Who -eq 'hand' -or ($s.Who -eq 'own' -and $s.Value -ceq "$($Set[$row])")) { continue }
+        $c[$WishRows[$row].Key] = "$($Set[$row])"
+    }
+    if ($Whole) { foreach ($row in $WishRows.Keys) { if (-not $Set.Contains($row) -and (Get-WishRowState $row $St).Who -eq 'own') { $c[$WishRows[$row].Key] = '-' } } }
+    return $c
+}
+
+# Writes such changes into the settings file at $Path and launcher.ini in $Dir, with their marks and all that Undo needs.
+# $Wish: the answer to the first question ('' leaves what is there). $About: wish or how, for what is said of it later.
+# Throws where a file cannot be written; then nothing has changed.
+function Save-WishChanges([string]$Path, [string]$Dir, $Changes, [string]$Wish = '', [string]$About = 'how') {
+    $ini = Read-LauncherIni $Dir
+    $own = Get-OwnMarks $ini
+    $was = @{ Own = "$($ini['own'])"; Wish = "$($ini['wish'])" }
+    $list = @()
+    $lines = @($Changes.Keys | Where-Object { $_ -ne 'mode' })
+    $before = $null; $had = [IO.File]::Exists($Path)
+    $entries = if ($lines.Count) { Read-SettingsForChange $Path } else { $null }
+    foreach ($name in $Changes.Keys) {
+        $new = "$($Changes[$name])"
+        if ($name -eq 'mode') {
+            foreach ($k in 'mode', 'mode_chosen') {
+                $to = if ($new -eq '-') { '-' } elseif ($k -eq 'mode') { $new } else { '1' }
+                $list += "${k}:${to}:$(if ($ini.ContainsKey($k)) { $ini[$k] } else { '-' })"
+                if ($to -eq '-') { $ini.Remove($k) } else { $ini[$k] = $to }
+            }
+        } else {
+            $at = @($entries | Where-Object { $_.Kind -eq 'setting' -and $_.Name -ieq $name })
+            $list += "${name}:${new}:$(if ($at.Count) { $at[$at.Count - 1].Value } else { '-' })"
+            if ($new -eq '-') { while (Remove-SettingEntry $entries '' $name) { } } else { [void](Set-SettingEntry $entries $name $new) }
+        }
+        if ($new -eq '-') { $own.Remove($name) } else { $own[$name] = $new }
+    }
+    try {
+        if ($lines.Count) {
+            if ($had) { $before = [IO.File]::ReadAllBytes($Path); [IO.File]::WriteAllBytes((Join-Path $Dir $WishBackupName), $before) }
+            Write-SettingsFile $Path $entries
+        }
+        Set-OwnMarks $ini $own
+        if ($Wish) { $ini['wish'] = $Wish }
+        foreach ($k in 'undo', 'undo_own', 'undo_wish', 'undo_about', 'undo_hash') { $ini.Remove($k) }
+        if ($list.Count -or $Wish) {
+            $ini['undo'] = $list -join '|'; $ini['undo_own'] = $was.Own; $ini['undo_wish'] = $was.Wish; $ini['undo_about'] = $About
+            # Of the file as it is now, and whether there was one before; '' where it was not touched.
+            $ini['undo_hash'] = if ($lines.Count) { "$(if ($had) { 'had' } else { 'new' }):$(Get-WishHash $Path)" } else { '' }
+        }
+        Write-LauncherIni $Dir $ini
+    } catch {
+        if ($lines.Count) { try { if ($had) { if ($before) { [IO.File]::WriteAllBytes($Path, $before) } } elseif ([IO.File]::Exists($Path)) { [IO.File]::Delete($Path) } } catch { } }
+        throw
+    }
+}
+
+# Puts back what was there before the last such change. Returns the names that stay, because the player has changed them since.
+function Undo-WishChanges([string]$Path, [string]$Dir) {
+    $ini = Read-LauncherIni $Dir
+    if (-not $ini.ContainsKey('undo')) { return @() }
+    $stay = @()
+    $list = @("$($ini['undo'])" -split '\|' | Where-Object { $_ -match '^([A-Za-z0-9_]+):([^:]*):(.*)$' } | ForEach-Object { @{ Name = $Matches[1]; New = $Matches[2]; Old = $Matches[3] } })
+    $lines = @($list | Where-Object { $_.Name -notlike 'mode*' })
+    $backup = Join-Path $Dir $WishBackupName
+    $ownNow = Get-OwnMarks $ini
+    if ($lines.Count) {
+        $hash = "$($ini['undo_hash'])" -split ':'
+        # (A line without its mark was set by hand since, be it to the same value.)
+        $byHand = @($lines | Where-Object { $_.New -ne '-' -and -not $ownNow.Contains($_.Name) } | ForEach-Object { $_.Name })
+        if (-not $byHand.Count -and $hash.Count -eq 2 -and $hash[1] -eq (Get-WishHash $Path) -and $hash[1] -ne '-' -and ($hash[0] -eq 'new' -or [IO.File]::Exists($backup))) {
+            if ($hash[0] -eq 'new') { [IO.File]::Delete($Path) } else { Write-AtomicBytes $Path ([IO.File]::ReadAllBytes($backup)) }
+        } else {
+            # Something else has changed in it since: line by line, and only those that still say what was set here.
+            $entries = Read-SettingsFile $Path
+            $map = (New-WishState $entries @{}).Map
+            foreach ($l in $lines) {
+                $now = if ($map.Contains($l.Name)) { "$($map[$l.Name])" } else { '-' }
+                if ($now -cne $l.New -or $byHand -contains $l.Name) { $stay += $l.Name; continue }
+                if ($l.Old -eq '-') { while (Remove-SettingEntry $entries '' $l.Name) { } } else { [void](Set-SettingEntry $entries $l.Name $l.Old) }
+            }
+            Write-SettingsFile $Path $entries
+        }
+    }
+    $m = @($list | Where-Object { $_.Name -eq 'mode' })[0]
+    if ($m) {
+        $now = if ($ini.ContainsKey('mode')) { "$($ini['mode'])" } else { '-' }
+        $mine = $ownNow.Contains('mode') -or $m.New -eq '-'
+        if ($now -cne $m.New -or -not $mine) { $stay += 'mode' }
+        else { foreach ($l in $list) { if ($l.Name -like 'mode*') { if ($l.Old -eq '-') { $ini.Remove($l.Name) } else { $ini[$l.Name] = $l.Old } } } }
+    }
+    $own = Get-OwnMarks @{ own = "$($ini['undo_own'])" }
+    foreach ($n in $stay) { $own.Remove($n) }
+    Set-OwnMarks $ini $own
+    if ("$($ini['undo_wish'])") { $ini['wish'] = "$($ini['undo_wish'])" } else { $ini.Remove('wish') }
+    Clear-WishUndo $ini $Dir
+    Write-LauncherIni $Dir $ini
+    return $stay
+}
+
+# The same bytes, through a file beside it: a crash never leaves half of it.
+function Write-AtomicBytes([string]$Path, [byte[]]$Bytes) {
+    $tmp = "$Path.$PID.tmp"
+    try {
+        [IO.File]::WriteAllBytes($tmp, $Bytes)
+        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) } else { [IO.File]::Move($tmp, $Path) }
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+
+# There is nothing to take back any more ($Ini is changed, not written).
+function Clear-WishUndo([hashtable]$Ini, [string]$Dir) {
+    foreach ($k in 'undo', 'undo_own', 'undo_wish', 'undo_about', 'undo_hash') { $Ini.Remove($k) }
+    try { $b = Join-Path $Dir $WishBackupName; if ([IO.File]::Exists($b)) { [IO.File]::Delete($b) } } catch { }
+}
+
+# The player has just set these names in the window: they are theirs from now on, also at the value we had given them.
+function Clear-OwnMarks([string]$Dir, [string[]]$Names) {
+    if ($script:ReadOnlyMode) { return }
+    $ini = Read-LauncherIni $Dir
+    $own = Get-OwnMarks $ini
+    $gone = @($Names | Where-Object { $_ -and $own.Contains($_) })
+    if (-not $gone.Count) { return }
+    foreach ($n in $gone) { $own.Remove($n) }
+    Set-OwnMarks $ini $own
+    Write-LauncherIni $Dir $ini
+}

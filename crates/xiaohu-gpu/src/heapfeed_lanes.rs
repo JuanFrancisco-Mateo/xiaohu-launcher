@@ -185,6 +185,8 @@ struct LaneState {
     /// the announcements' bytes go to first, each to its place in the chunk.
     /// [`LaneState::land`] writes them to the chunk, before `FEED` has them.
     near: Option<Box<[u8]>>,
+    /// How much of `near` is in the chunk already, from its start.
+    landed: usize,
     /// Bytes of announcements not yet in `QUEUED_BYTES` (only with `near`).
     uncounted: u64,
 }
@@ -200,21 +202,38 @@ impl LaneState {
             entries: Vec::with_capacity(64),
             event_counts: [0; 2 * EVENTS],
             near: crate::perf_flags::feed_lane_near().then(near_chunk),
+            landed: 0,
             uncounted: 0,
         }
     }
 
-    /// Writes what `near` gathered to the chunk's upload memory. A chunk is
-    /// handed over once, with all its bytes, so this is one write from its
-    /// start. Written there one by one, each announcement's bytes are followed
+    /// Writes what `near` gathered since the last time to the chunk's upload
+    /// memory. Written there one by one, each announcement's bytes are followed
     /// by a locked instruction (the lane's lock, the counts), which waits until
     /// the write-combining buffers they lie in have been emptied, half full.
+    ///
+    /// The lane's own thread does it every [`COUNT_TOGETHER`] bytes, and whoever
+    /// takes the chunk over for the rest: that is mostly the submitting thread,
+    /// which the frame waits for, and some twenty lanes have a rest for it.
     fn land(&mut self) {
         if let (Some(near), Some(chunk)) = (&self.near, &self.chunk) {
-            assert!(chunk.used <= near.len());
+            assert!(self.landed <= chunk.used && chunk.used <= near.len());
+            let more = chunk.used - self.landed;
             // SAFETY: `data` maps `cap >= used` bytes of upload memory only
             // this lane writes, under its lock; `near` holds as many.
-            unsafe { std::ptr::copy_nonoverlapping(near.as_ptr(), chunk.data, chunk.used) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(near.as_ptr().add(self.landed), chunk.data.add(self.landed), more);
+            }
+            self.landed = chunk.used;
+        }
+    }
+
+    /// Takes `XIAOHU_FEED_LANE_NEAR` as it is at the moment, for a chunk that
+    /// nothing was written to yet (`XIAOHU_AT` can hold it off and let it go on).
+    fn near_as_asked(&mut self) {
+        self.landed = 0;
+        if crate::perf_flags::feed_lane_near() != self.near.is_some() {
+            self.near = self.near.is_none().then(near_chunk);
         }
     }
 
@@ -224,7 +243,12 @@ impl LaneState {
             return len;
         }
         self.uncounted += len;
-        if self.uncounted < COUNT_TOGETHER { 0 } else { std::mem::take(&mut self.uncounted) }
+        if self.uncounted < COUNT_TOGETHER {
+            return 0;
+        }
+        // (Before the count, whose locked instruction would wait for them.)
+        self.land();
+        std::mem::take(&mut self.uncounted)
     }
 
     fn count_queued(&mut self, len: u64) {
@@ -417,6 +441,7 @@ fn unhook(g: &mut LaneState, release_empty_chunk: bool) -> Detached {
             last.pieces = 1;
         }
         g.chunk = None;
+        g.landed = 0;
     } else if release_empty_chunk {
         out.unused.extend(g.chunk.take().map(|c| c.arena));
     }
@@ -511,6 +536,7 @@ fn refill<'a>(lane: &'a ThreadLane, g: MutexGuard<'a, LaneState>) -> Option<Mute
                     Detached { unused: vec![stale.arena], ..Detached::default() }.commit(&mut feed());
                     g = lane.lock();
                 }
+                g.near_as_asked();
                 return Some(g);
             }
             Cut::NoHeap => return None,
@@ -1004,6 +1030,30 @@ mod tests {
             assert!(landed[used..].iter().all(|&b| b == 0), "bytes of no announcement");
             assert!(g.chunk.is_none());
         }
+    }
+
+    /// Whoever drains a lane finds little of it left to write up, and what the
+    /// lane's thread wrote before is what it gathered.
+    #[test]
+    fn lane_near_writes_up_while_it_gathers() {
+        let mut upload = vec![0u8; TLS_CHUNK_BYTES];
+        let mut lane = LaneState::new();
+        lane.near = Some((0..TLS_CHUNK_BYTES).map(|i| (i % 251) as u8 + 1).collect());
+        lane.chunk = Some(TlsChunk { arena: 0, base_offset: 0, data: upload.as_mut_ptr(), used: 0, cap: TLS_CHUNK_BYTES });
+        for n in 1..=100 {
+            lane.chunk.as_mut().unwrap().used = 92 * n;
+            lane.due(92);
+            assert!(92 * n - lane.landed < COUNT_TOGETHER as usize, "{n}");
+        }
+        assert!(lane.landed > 0 && lane.landed < 9_200, "the rest is for who takes the chunk over");
+        lane.land();
+        assert_eq!(lane.landed, 9_200);
+        // SAFETY: `upload` lives and nothing writes it now.
+        let up = unsafe { std::slice::from_raw_parts(upload.as_ptr(), TLS_CHUNK_BYTES) };
+        assert!(up[..9_200].iter().enumerate().all(|(i, &b)| b == (i % 251) as u8 + 1));
+        assert!(up[9_200..].iter().all(|&b| b == 0), "bytes of no announcement");
+        lane.near_as_asked();
+        assert_eq!(lane.landed, 0, "a fresh chunk starts afresh");
     }
 
     #[test]

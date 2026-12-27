@@ -1858,7 +1858,7 @@ impl HostPipeline {
         self.state_cache.get_or_init(|| info.format()).as_str()
     }
 
-    #[cfg(all(test, feature = "diagnostics"))]
+    #[cfg(test)]
     pub(super) fn for_compute_test(
         pso: ID3D12PipelineState,
         root: ID3D12RootSignature,

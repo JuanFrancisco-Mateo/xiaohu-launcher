@@ -54,18 +54,23 @@
 
 use std::hash::{Hash, Hasher};
 
+mod closing_count;
 #[path = "d2.rs"]
 mod d2;
 mod dxil_passes;
+mod even_meetings;
 mod fp_class;
 mod fp_clean;
 mod guarded_facts;
 mod known_bits;
+mod place;
+mod road;
 
 pub use dxil_passes::{DXIL_ALL, DXIL_BARRIERS, DXIL_MUL, DXIL_QUAD, DXIL_REGS, DXIL_WAVE};
 pub use fp_class::fp_class_stats;
 pub use fp_clean::fp_clean_stats;
 pub use known_bits::known_bits_stats;
+pub(crate) use place::ACTIVATE_RAYS;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, PACKED_HALF_STEPS,

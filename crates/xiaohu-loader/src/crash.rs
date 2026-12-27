@@ -547,6 +547,11 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // SAFETY: as above; both pointers were checked, and nothing else uses the
+    // context while this handler runs.
+    if unsafe { crate::entry_type::answer(&*pointers.ExceptionRecord, &mut *pointers.ContextRecord) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // SAFETY: as above.
     let record = unsafe { &*(*info).ExceptionRecord };
     if record.ExceptionCode == CPP_EXCEPTION {
@@ -890,20 +895,42 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // it). What goes to the file goes there alone and is printed at the end:
     // the console may be full, or its lock held by the thread that faulted,
     // and then the print never returns.
-    let mut text = String::new();
-    let mut file = if to_file { begin_log_record() } else { None };
-    let mut line = |l: String| {
-        if !to_file {
-            eprintln!("{l}");
-            return;
+    struct ReportSink {
+        to_file: bool,
+        file: Option<std::fs::File>,
+        text: String,
+        extra: StackBuf<4096>,
+    }
+    impl ReportSink {
+        fn line(&mut self, l: String) {
+            if !self.to_file {
+                eprintln!("{l}");
+                return;
+            }
+            if let Some(f) = &mut self.file {
+                let _ = std::io::Write::write_all(f, l.as_bytes());
+                let _ = std::io::Write::write_all(f, b"\n");
+            }
+            self.text.push_str(&l);
+            self.text.push('\n');
         }
-        if let Some(f) = &mut file {
-            let _ = std::io::Write::write_all(f, format!("{l}\n").as_bytes());
+
+        fn line_no_alloc(&mut self, l: &str) {
+            if let Some(f) = &mut self.file {
+                let _ = std::io::Write::write_all(f, l.as_bytes());
+                let _ = std::io::Write::write_all(f, b"\n");
+            }
+            let _ = std::fmt::Write::write_str(&mut self.extra, l);
+            let _ = std::fmt::Write::write_str(&mut self.extra, "\n");
         }
-        text.push_str(&l);
-        text.push('\n');
+    }
+    let mut sink = ReportSink {
+        to_file,
+        file: if to_file { begin_log_record() } else { None },
+        text: String::new(),
+        extra: StackBuf::new(),
     };
-    line(format!(
+    sink.line(format!(
         "xiaohu: {what} {:#010x} at {}{detail}",
         code as u32,
         locate(at)
@@ -912,20 +939,20 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // frames: a fault while unwinding must not lose it.
     if to_file && let Some(lines) = known_end_lines(at) {
         for l in lines {
-            line(l);
+            sink.line(l);
         }
     }
     if to_file && let Some(l) = crate::empty_reads::note() {
-        line(l);
+        sink.line(l);
     }
     // A crash a refused commit may explain: the refusal and the system's
     // commit, with what the player can do, before the frames too.
     if to_file && let Some(note) = commit_note(record) {
         for l in note.lines() {
-            line(l.to_owned());
+            sink.line(l.to_owned());
         }
     }
-    line(format!(
+    sink.line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
         context.Rbx,
@@ -936,7 +963,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.Rsp,
         context.Rbp
     ));
-    line(format!(
+    sink.line(format!(
         "  r8 {:#x} r9 {:#x} r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}",
         context.R8,
         context.R9,
@@ -948,10 +975,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R15
     ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
-        line(format!("  #{i:<2} {}", locate(pc as usize)));
+        sink.line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
     for slot_line in in_flight_lines(Some(current_thread_id())) {
-        line(slot_line);
+        sink.line(slot_line);
     }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists
@@ -965,12 +992,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
         if let Some((block, words)) = read_tls_block_words(array, index) {
             let formatted: Vec<String> = words.iter().map(|w| format!("{w:#x}")).collect();
-            line(format!(
+            sink.line(format!(
                 "  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}",
                 formatted.join(" ")
             ));
             #[cfg(feature = "diagnostics")]
-            line(crate::tls_watch::at_assertion(block));
+            sink.line(crate::tls_watch::at_assertion(block));
         }
     }
     // An access violation nobody handled: the faulting instruction (which
@@ -982,7 +1009,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     if to_file && code == EXCEPTION_ACCESS_VIOLATION {
         if readable(at, 1) {
             // SAFETY: the instruction's page is readable, checked above.
-            line(format!("  code {}", unsafe { instruction_bytes(at) }));
+            sink.line(format!("  code {}", unsafe { instruction_bytes(at) }));
+        } else {
+            let mut caller = StackBuf::<512>::new();
+            if write_called_from(context.Rsp as usize, &mut caller) {
+                sink.line_no_alloc(caller.as_str());
+            }
+            write_stack_words(context.Rsp as usize, |row| sink.line_no_alloc(row));
         }
         let registers = [
             ("rax", context.Rax),
@@ -1010,7 +1043,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             }
             if let Some(words) = words_near(value) {
                 shown.push(value);
-                line(format!("  {name} -> {words}"));
+                sink.line(format!("  {name} -> {words}"));
             }
         }
     }
@@ -1018,7 +1051,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         // What earlier looks found of other programs' modules: a look now would
         // ask Windows' loader, which a hung thread may hold, and never return.
         let ending = format!("{}{}", title_output(), xiaohu_core::guests::remembered_crash_line());
-        end_report(file.as_mut(), &text, &ending, write_stderr_best_effort);
+        end_report(sink.file.as_mut(), &sink.text, &ending, |out| {
+            write_stderr_best_effort(out);
+            if !sink.extra.as_str().is_empty() {
+                write_stderr_best_effort(sink.extra.as_str());
+            }
+        });
     }
 }
 
@@ -1036,6 +1074,217 @@ fn end_report(
         write_best_effort(file, &format!("{ending}\n"));
     }
     print(&format!("{text}{ending}"));
+}
+
+/// Fixed-capacity stack text buffer for crash-handler formatting without heap
+/// allocation; saturates silently at `N` on UTF-8 character boundaries.
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    const fn new() -> Self {
+        Self { buf: [0; N], len: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let avail = N.saturating_sub(self.len);
+        if avail == 0 {
+            return Ok(());
+        }
+        let bytes = s.as_bytes();
+        let take = if bytes.len() <= avail {
+            bytes.len()
+        } else {
+            let mut end = avail;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            end
+        };
+        self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
+/// Copies `bytes.len()` bytes at `address` through the kernel after checking
+/// page bookkeeping, so unreadable, guard, or concurrently unmapped memory
+/// yields `false` instead of faulting or clearing a guard page. Zero heap
+/// allocation.
+fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if address == 0 || !readable(address, bytes.len()) {
+        return false;
+    }
+    let mut copied = 0;
+    // SAFETY: `bytes` is a writable buffer owned by the caller; the kernel
+    // validates the source range and returns 0 instead of raising an exception.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const _,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            &mut copied,
+        )
+    };
+    ok != 0 && copied == bytes.len()
+}
+
+fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
+    let mut bytes = [0u8; N];
+    diagnostic_read(address, &mut bytes).then_some(bytes)
+}
+
+/// Formats `<basename>+<rva>` (and function offset for our own executable) into
+/// `out` with zero heap allocation and no directory path, drive letter, or user
+/// name. Returns `false` if `address` is outside any loaded module or the module
+/// path is empty/truncated.
+fn write_module_of<const N: usize>(address: usize, out: &mut StackBuf<N>) -> bool {
+    use std::fmt::Write as _;
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: looks up the module containing `address`; no reference taken.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        )
+    };
+    if found == 0 || module.is_null() {
+        return false;
+    }
+    let mut path = [0u16; 512];
+    // SAFETY: `module` is a loaded module; the buffer length is passed.
+    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+    if len == 0 || len >= path.len() {
+        return false;
+    }
+    let units = &path[..len];
+    let start = units
+        .iter()
+        .rposition(|&u| u == u16::from(b'\\') || u == u16::from(b'/'))
+        .map_or(0, |i| i + 1);
+    let base = &units[start..];
+    if base.is_empty() || base.contains(&u16::from(b':')) {
+        return false;
+    }
+    for ch in char::decode_utf16(base.iter().copied()) {
+        let _ = out.write_char(ch.unwrap_or('?'));
+    }
+    let rva = address.wrapping_sub(module as usize);
+    let _ = write!(out, "+{rva:#x}");
+    // SAFETY: `GetModuleHandleW(null)` returns the current executable's handle.
+    let self_mod =
+        unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) };
+    if !self_mod.is_null() && module == self_mod {
+        let mut image = 0u64;
+        // SAFETY: looks up the PE RUNTIME_FUNCTION entry covering `address`.
+        let entry = unsafe { RtlLookupFunctionEntry(address as u64, &mut image, null_mut()) };
+        if !entry.is_null() && image == module as u64 {
+            // SAFETY: `entry` is non-null and points into the mapped PE unwind table.
+            let begin = unsafe { (*entry).BeginAddress as usize };
+            if rva >= begin {
+                let _ = write!(out, " (fn {begin:#x}+{:#x})", rva - begin);
+            }
+        }
+    }
+    true
+}
+
+/// For a jump to an unreadable address: formats the return address at `[rsp]`
+/// (basename+rva only) and the 16 instruction bytes leading up to it into `out`
+/// with zero heap allocation and guarded reads.
+fn write_called_from<const N: usize>(rsp: usize, out: &mut StackBuf<N>) -> bool {
+    use std::fmt::Write as _;
+    const BEFORE: usize = 16;
+    let mut raw = [0u8; size_of::<usize>()];
+    if !diagnostic_read(rsp, &mut raw) {
+        return false;
+    }
+    let back = usize::from_le_bytes(raw);
+    let Some(code_start) = back.checked_sub(BEFORE) else {
+        return false;
+    };
+    let Some(code) = diagnostic_bytes::<BEFORE>(code_start) else {
+        return false;
+    };
+    out.clear();
+    let _ = out.write_str("  jumped there from the call before ");
+    if !write_module_of(back, out) {
+        out.clear();
+        return false;
+    }
+    let _ = out.write_str(", code up to it");
+    for byte in code {
+        let _ = write!(out, " {byte:02x}");
+    }
+    true
+}
+
+/// Whether the eight bytes of `word` are letters: four or more of one byte, or two or more of
+/// two bytes, with nothing but zeros behind them. A path has the player's name in it, and as
+/// figures it would go past the report's own check. Hardly an address looks like that.
+fn holds_text(word: u64) -> bool {
+    fn letters<const N: usize>(units: [u16; N], least: usize) -> bool {
+        let shown = units.iter().take_while(|&&u| (0x20..0x7f).contains(&u) || (0xa0..0x250).contains(&u)).count();
+        shown >= least && units[shown..].iter().all(|&u| u == 0)
+    }
+    let b = word.to_le_bytes();
+    // (Of one byte: also the first letters of the end of a name, and those of UTF-8.)
+    let narrow = b.map(|b| if b >= 0x80 { 0x41 } else { u16::from(b) });
+    let wide = [[b[0], b[1]], [b[2], b[3]], [b[4], b[5]], [b[6], b[7]]].map(u16::from_le_bytes);
+    let ascii = b.iter().filter(|b| (0x20..0x7f).contains(*b)).count();
+    (ascii >= 4 && letters(narrow, 4)) || letters(wide, 2)
+}
+
+/// Emits up to 12 rows of 4 raw 64-bit stack words from `rsp & !7`, naming any
+/// word inside a loaded module by basename+rva only. Zero heap allocation, all
+/// reads guarded.
+fn write_stack_words(rsp: usize, mut emit: impl FnMut(&str)) {
+    use std::fmt::Write as _;
+    const ROWS: usize = 12;
+    let mut row_buf = StackBuf::<512>::new();
+    let base = rsp & !7;
+    for row in 0..ROWS {
+        let Some(start) = base.checked_add(row * 32) else {
+            break;
+        };
+        let Some(bytes) = diagnostic_bytes::<32>(start) else {
+            break;
+        };
+        row_buf.clear();
+        let _ = write!(row_buf, "  stack {start:#x}:");
+        for chunk in bytes.chunks_exact(8) {
+            let word = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]) as usize;
+            let _ = row_buf.write_str(" ");
+            if write_module_of(word, &mut row_buf) {
+                continue;
+            }
+            // (A path or a name on the stack: nobody could see in the figures that it is one.)
+            if holds_text(word as u64) {
+                let _ = row_buf.write_str("text");
+            } else {
+                let _ = write!(row_buf, "{word:x}");
+            }
+        }
+        emit(row_buf.as_str());
+    }
 }
 
 /// Words listed below and in all around a register's value ([`words_near`]).
@@ -2075,6 +2324,85 @@ mod readable_metadata_tests {
         }
         let expected = std::array::from_fn(|i| 0x1111_0000 + i as u64);
         assert_eq!(read_tls_block_words(base, 0), Some((valid_block, expected)));
+    }
+
+    #[test]
+    fn called_from_and_stack_words_name_caller_emit_12_rows_and_strip_paths() {
+        let back = words_near as fn(usize) -> Option<String> as usize + 16;
+        let mut stack = [0u64; 52];
+        stack[0] = back as u64;
+        stack[1] = 0x1234;
+        stack[2] = 0;
+        stack[3] = back as u64;
+        for (i, slot) in stack.iter_mut().enumerate().skip(4) {
+            *slot = i as u64;
+        }
+        let rsp = stack.as_ptr() as usize;
+        let place = module_of(back).expect("test binary address resolves to a module");
+        assert!(!place.contains('\\') && !place.contains('/') && !place.contains(':'), "{place}");
+
+        let mut caller_buf = StackBuf::<512>::new();
+        assert!(write_called_from(rsp, &mut caller_buf));
+        let caller = caller_buf.as_str();
+        assert!(
+            caller.starts_with(&format!("  jumped there from the call before {place}, code up to it ")),
+            "{caller}"
+        );
+        let hex = caller.rsplit("code up to it ").next().unwrap();
+        assert_eq!(hex.split(' ').count(), 16, "{caller}");
+        assert!(!caller.contains('\\') && !caller.contains('/') && !caller.contains(':'), "{caller}");
+
+        let mut rows = Vec::new();
+        write_stack_words(rsp, |row| rows.push(row.to_owned()));
+        assert_eq!(rows.len(), 12, "expected 12 rows of stack words");
+        assert_eq!(rows[0], format!("  stack {rsp:#x}: {place} 1234 0 {place}"));
+        assert_eq!(rows[1], format!("  stack {:#x}: 4 5 6 7", rsp + 32));
+        for row in &rows {
+            assert!(!row.contains('\\') && !row.contains('/'), "path leaked in {row}");
+        }
+
+        // Text on the stack is not shown, in either width; addresses and small numbers are.
+        for text in [*b"C:\\Users", *b"\\name\0\0\0", *b"C\0:\0\\\0U\0", *b"r\0s\0\0\0\0\0"] {
+            let words = [u64::from_le_bytes(text), 0x7ff6_1234_5678, 0x20, 0x3f80_0000_3f80_0000];
+            let mut shown = Vec::new();
+            write_stack_words(words.as_ptr() as usize, |row| shown.push(row.to_owned()));
+            assert!(shown[0].contains(": text 7ff612345678 20 3f8000003f800000"), "{}", shown[0]);
+        }
+
+        // Non-code return address, null, and overflow produce nothing and never fault.
+        assert!(!write_called_from(rsp + 8, &mut caller_buf));
+        assert!(!write_called_from(0, &mut caller_buf));
+        assert!(!write_called_from(usize::MAX, &mut caller_buf));
+        let mut none = Vec::new();
+        write_stack_words(0, |row| none.push(row.to_owned()));
+        write_stack_words(8, |row| none.push(row.to_owned()));
+        write_stack_words(usize::MAX, |row| none.push(row.to_owned()));
+        assert!(none.is_empty());
+
+        // Stops cleanly at an uncommitted page boundary (64 bytes before page 1 = 2 rows).
+        let pages = HalfCommittedPages::new();
+        let edge_rsp = pages.page1() - 64;
+        let mut edge_rows = Vec::new();
+        write_stack_words(edge_rsp, |row| edge_rows.push(row.to_owned()));
+        assert_eq!(edge_rows.len(), 2);
+        assert!(!write_called_from(pages.page1(), &mut caller_buf));
+    }
+
+    #[test]
+    fn diagnostic_read_skips_guard_pages_without_clearing_guard() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: commits one guard page of our own, freed before returning.
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD)
+        } as usize;
+        assert_ne!(page, 0);
+        assert_eq!(diagnostic_bytes::<8>(page), None);
+        let info = query(page).expect("guard page still mapped");
+        assert_ne!(info.Protect & PAGE_GUARD, 0, "guard bit must stay intact");
+        // SAFETY: frees the page allocated above.
+        unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
     }
 }
 

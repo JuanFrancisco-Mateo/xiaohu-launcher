@@ -28,6 +28,7 @@
 // - Preserves bit-exact 24-bit PRNG (v_mad_u32_u24) and RGB9E5 packing.
 
 #include "view_heap_layout.hlsli"
+#include "radeon_floats.hlsli"
 #include "list_words.hlsli"
 
 XIAOHU_USER_DATA(ud, 2)
@@ -106,6 +107,11 @@ float2 raw_f2(RawBufRef b, uint off) { return asfloat(raw_u2(b, off)); }
 float3 raw_f3(RawBufRef b, uint off) { return asfloat(raw_u3(b, off)); }
 float4 raw_f4(RawBufRef b, uint off) { return asfloat(raw_u4(b, off)); }
 
+#ifdef XIAOHU_RADEON_FLOATS
+float lmul(float a, float b) { return radeon_mul(a, b); }
+float3 lmul3(float a, float3 b) { return radeon_mul(a, b); }
+float3 lmul3v(float3 a, float3 b) { return radeon_mul(a, b); }
+#else
 float lmul(float a, float b) {
     return select(((asuint(a) & 0x7f800000u) == 0u) | ((asuint(b) & 0x7f800000u) == 0u), 0.0f, a * b);
 }
@@ -121,6 +127,7 @@ float3 lmul3v(float3 a, float3 b) {
     bool3 zb = (asuint(b) & 0x7f800000u) == 0u;
     return select(or(za, zb), float3(0.0f, 0.0f, 0.0f), a * b);
 }
+#endif
 
 uint pack_rgb9e5(float3 c) {
     float r = clamp(c.r, 0.0f, asfloat(0x477f8000u));

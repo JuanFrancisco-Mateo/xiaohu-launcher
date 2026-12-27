@@ -9,6 +9,8 @@
 
 use std::sync::OnceLock;
 
+use xiaohu_core::few_cores::live;
+
 /// For tests of what is off by default: a switch that is on for one thread.
 #[cfg(test)]
 pub(crate) mod test_switch {
@@ -3970,6 +3972,66 @@ pub(crate) fn env_bool_with_alias(
     env_bool_alias(cell, var, alias, label)
 }
 
+/// Whether `queue::release_held` drops `RELEASING` and the queue's `held` lock
+/// before waiting for in-flight host command lists to fall below `late_most`.
+#[inline]
+pub(crate) fn unlock_list_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_UNLOCK_LIST_WAIT",
+        "VICTORY_UNLOCK_LIST_WAIT",
+        "wait for fewer in-flight lists outside queue locks",
+    )
+}
+
+/// Whether card buffer copies (`Wait::CopyBefore`, `Wait::Dump`, list prelude
+/// fills, and `card_constants_at`) use explicit enhanced copy-read barriers
+/// naming shader/copy writes and copy accesses instead of `COMMON -> COMMON`
+/// or UAV barriers.
+#[inline]
+pub(crate) fn copy_read_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_COPY_READ_BARRIERS",
+        "VICTORY_COPY_READ_BARRIERS",
+        "explicit shader/copy-to-copy-read barriers before card buffer copies",
+    )
+}
+
+/// Whether a closed, unsubmitted command list stops holding back ended staged
+/// views and evicted render-target pool heaps after the idle limit. Off by
+/// itself: such a list submitted after all is left out, and none has been seen
+/// here (in 109 log lines about a replaced pool the oldest live list was made
+/// 187 lists before at most). The log names one that stays either way
+/// (`descriptor::stage`), so that a player's log shows whether it is needed.
+#[inline]
+pub(crate) fn give_up_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_GIVE_UP_LISTS",
+        "VICTORY_GIVE_UP_LISTS",
+        "freed views and heaps do not wait forever for a closed unsubmitted list",
+    )
+}
+
+/// Whether shader texture views (SRVs) naming mip levels or array/cube slice
+/// counts past what the host texture holds are clamped onto the texture's
+/// existing levels and slices (showing the last mip level when starting past
+/// the end) instead of leaving the host descriptor null.
+#[inline]
+pub(crate) fn srv_clamp_last_level() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_SRV_CLAMP_LAST_LEVEL",
+        "VICTORY_SRV_CLAMP_LAST_LEVEL",
+        "clamp out-of-range shader texture view mips and slice counts onto the texture",
+    )
+}
+
 pub fn prewarm_xma_codebooks() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     prewarm_enabled(
@@ -4001,6 +4063,17 @@ pub(crate) fn env_bool_default_off_with_alias(
         tracing::info!(on, "perf: {label} ({primary})");
         on
     })
+}
+
+/// Default-ON, but off in this crate's own tests: they compare the plain way with the quick
+/// one, and name the quick one themselves.
+#[inline]
+pub(crate) fn env_bool_on_but_in_tests(cell: &OnceLock<bool>, primary: &str, alias: &str, label: &str) -> bool {
+    if cfg!(test) {
+        env_bool_default_off_with_alias(cell, primary, alias, label)
+    } else {
+        env_bool_alias(cell, primary, alias, label)
+    }
 }
 
 /// Request worker placement by role on Intel hybrid hosts.
@@ -4377,7 +4450,7 @@ pub(crate) fn feed_lane_near() -> bool {
         "XIAOHU_FEED_LANE_NEAR",
         "VICTORY_FEED_LANE_NEAR",
         "gather a thread's announcements to the fed graphics heap in ordinary memory first",
-    )
+    ) && live::LANE_NEAR.works()
 }
 
 /// `XIAOHU_HEAP_PASS_WAIT` (alias `VICTORY_HEAP_PASS_WAIT`, default on): a
@@ -4506,6 +4579,23 @@ pub(crate) fn pool_retire_by_look() -> bool {
         "XIAOHU_POOL_RETIRE_BY_LOOK",
         "VICTORY_POOL_RETIRE_BY_LOOK",
         "view slots of a replaced alias pool are made again only behind the submissions that may read them",
+    )
+}
+
+/// `XIAOHU_POOL_LET_GO` (alias `VICTORY_POOL_LET_GO`, default off): a host
+/// list notes the entries of its barriers also where a texture was used ahead
+/// of the first of them, so that they are applied at its submission and go when
+/// it has run (`crate::host` `clear_bits_missing`). Off: they stay on the list,
+/// and hold the memory of a replaced alias pool. Read first, and said, at the
+/// first such barrier.
+#[inline]
+pub(crate) fn pool_let_go() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_POOL_LET_GO",
+        "VICTORY_POOL_LET_GO",
+        "host lists that have run let go of the textures of every barrier in them",
     )
 }
 
@@ -5189,6 +5279,34 @@ pub(crate) fn upload_readers_share() -> bool {
     )
 }
 
+/// Whether the processors' figures of the log's `long frames` line are asked for at each
+/// present without visiting every processor (`XIAOHU_CPU_TIMES_LIGHT`, alias
+/// `VICTORY_CPU_TIMES_LIGHT`, default OFF until a run has shown it;
+/// `crate::hitch_subphase::sample_cpu_times_light`).
+pub(crate) fn cpu_times_light() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_CPU_TIMES_LIGHT",
+        "VICTORY_CPU_TIMES_LIGHT",
+        "the processors' figures of long frames are asked for without visiting every processor",
+    )
+}
+
+/// Whether empty upload heaps stay for as long as memory is short, and one is
+/// made for all threads that want one at once (`XIAOHU_UPLOAD_HEAP_HOLD`, alias
+/// `VICTORY_UPLOAD_HEAP_HOLD`, default OFF until a run has shown the gain).
+/// Read it through `crate::heaps::upload_hold`.
+pub(crate) fn upload_heap_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_UPLOAD_HEAP_HOLD",
+        "VICTORY_UPLOAD_HEAP_HOLD",
+        "empty upload heaps stay while memory is short, and one is made for all that want one at once",
+    )
+}
+
 /// Whether disjoint card-before copies merge into the dirty card-update
 /// command list (`XIAOHU_CARD_BEFORE_COALESCE`, alias
 /// `VICTORY_CARD_BEFORE_COALESCE`, default OFF).
@@ -5265,18 +5383,32 @@ pub(crate) fn mesh_order() -> bool {
     )
 }
 
-/// Opt-in (`XIAOHU_HAIR_TABLE_SNAPSHOT=1`, alias `VICTORY_HAIR_TABLE_SNAPSHOT`,
-/// default OFF): snapshots CPU footprint uploads into the two hair colour lookup
+/// On (`XIAOHU_HAIR_TABLE_SNAPSHOT=0`, alias `VICTORY_HAIR_TABLE_SNAPSHOT`, turns
+/// it off): snapshots CPU footprint uploads into the two hair colour lookup
 /// table textures on the recording thread (direct and thin lists) so 30 FPS
-/// source-row reuse cannot flash hair grey.
+/// source-row reuse cannot flash hair grey. At most 64 KiB a table
+/// (`crate::hairtables`).
 #[inline]
 pub(crate) fn hair_table_snapshot() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_HAIR_TABLE_SNAPSHOT", "VICTORY_HAIR_TABLE_SNAPSHOT")
+            .unwrap_or(true);
+        tracing::info!(on, "perf: recording-time snapshot of hair colour lookup table uploads (XIAOHU_HAIR_TABLE_SNAPSHOT)");
+        on
+    })
+}
+
+/// Test aid (`XIAOHU_HAIR_TABLE_CHECK=1`, alias `VICTORY_HAIR_TABLE_CHECK`, default OFF): counts the
+/// hair colour tables whose rows the title had written over by the time a list was replayed.
+#[inline]
+pub(crate) fn hair_table_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
     env_bool_default_off_with_alias(
         &ON,
-        "XIAOHU_HAIR_TABLE_SNAPSHOT",
-        "VICTORY_HAIR_TABLE_SNAPSHOT",
-        "recording-time snapshot of hair colour lookup table uploads",
+        "XIAOHU_HAIR_TABLE_CHECK",
+        "VICTORY_HAIR_TABLE_CHECK",
+        "count of hair colour tables written over before they were read",
     )
 }
 
@@ -6582,6 +6714,13 @@ pub(crate) fn set_recorder_fast_for_test(value: Option<bool>) {
 /// Identical recorded commands and zero extra steady-state memory when off.
 #[inline]
 pub(crate) fn recorder_fast() -> bool {
+    recorder_fast_set() && live::REC_FAST.works()
+}
+
+/// Whether [`recorder_fast`] was asked for at the start, held off for the
+/// moment or not (`XIAOHU_AT`, `rec_fast`): what it rests on is counted then.
+#[inline]
+pub(crate) fn recorder_fast_set() -> bool {
     #[cfg(test)]
     if let Some(v) = RECORDER_FAST_TEST_OVERRIDE.with(|c| c.get()) {
         return v;
@@ -7392,6 +7531,14 @@ pub(crate) fn staging_keep() -> bool {
     *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_STAGING_KEEP", "VICTORY_STAGING_KEEP"))
 }
 
+/// Do not send the parts of a buffer object again that are zeros and were zeros
+/// on the card before (`XIAOHU_SKIP_ZEROS`, alias `VICTORY_SKIP_ZEROS`, default
+/// OFF; `crate::zeroskip`).
+pub(crate) fn skip_zeros() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_SKIP_ZEROS", "VICTORY_SKIP_ZEROS"))
+}
+
 /// Step the streaming pressure by time, not by every frame of a loading
 /// screen (`XIAOHU_PRESSURE_STEP_TIME`, alias `VICTORY_PRESSURE_STEP_TIME`,
 /// default OFF; `crate::cardmem`).
@@ -7500,6 +7647,16 @@ pub(crate) fn view_entry_cached_raw() -> bool {
         "XIAOHU_VIEW_ENTRY_CACHED_RAW",
         "VICTORY_VIEW_ENTRY_CACHED_RAW",
     )
+}
+
+/// What a recording thread keeps of one command list lies in small tables, the
+/// words of its descriptor tables wait in ordinary memory until it closes
+/// (`XIAOHU_LEAN_RECORDER`, alias `VICTORY_LEAN_RECORDER`, default OFF;
+/// `crate::lean`).
+#[inline]
+pub(crate) fn lean_recorder() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_LEAN_RECORDER", "VICTORY_LEAN_RECORDER"))
 }
 
 /// Dense sequential / bounds-check-free sparse clear in `Seen::clear` and
@@ -7640,7 +7797,29 @@ pub(crate) fn feed_record_ahead() -> bool {
         "XIAOHU_FEED_RECORD_AHEAD",
         "VICTORY_FEED_RECORD_AHEAD",
         "fed heap copies recorded ahead on a helper thread",
-    )
+    ) && live::RECORD_AHEAD.works()
+}
+
+/// Makes the words of `XIAOHU_AT` known whose switches for few cores are on
+/// ([`xiaohu_core::few_cores::live`]). Those of the title's own code are made
+/// known where they are put in place. For the first word asked: they all work
+/// until then.
+pub(crate) fn set_up_few_cores_words() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use xiaohu_core::few_cores::{Group, few};
+        for (part, on) in [
+            (&live::REC_FAST, recorder_fast_set() || crate::draw::dedup_readable()),
+            (&live::LANE_NEAR, feed_lane_near()),
+            (&live::RECORD_AHEAD, feed_record_ahead()),
+            (&live::BURSTS, few(Group::Bursts).is_some()),
+            (&live::LIGHT_FIRST, few(Group::First).is_some()),
+        ] {
+            if on {
+                part.set_up();
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -8034,10 +8213,13 @@ pub(crate) fn log_warm_switches() {
         tracing::info!(enabled = entry_binds_compute(), "XIAOHU_ENTRY_BINDS_COMPUTE");
         tracing::info!(enabled = upload_heap_stock(), "XIAOHU_UPLOAD_HEAP_STOCK");
         tracing::info!(enabled = upload_stock_early(), "XIAOHU_UPLOAD_STOCK_EARLY");
+        tracing::info!(enabled = upload_heap_hold(), "XIAOHU_UPLOAD_HEAP_HOLD");
         tracing::info!(enabled = heap_parts_uploads(), of = ?heap_parts_asked(), "XIAOHU_HEAP_PARTS");
         tracing::info!(enabled = staging_keep(), "XIAOHU_STAGING_KEEP");
+        tracing::info!(enabled = skip_zeros(), "XIAOHU_SKIP_ZEROS");
         tracing::info!(enabled = recorder_fast(), "XIAOHU_RECORDER_FAST");
         recorder_fast_check();
+        tracing::info!(enabled = lean_recorder(), "XIAOHU_LEAN_RECORDER");
         tracing::info!(enabled = copy_pre_send(), "XIAOHU_COPY_PRE_SEND");
         tracing::info!(enabled = fed_mapped(), "XIAOHU_FED_MAPPED");
         tracing::info!(

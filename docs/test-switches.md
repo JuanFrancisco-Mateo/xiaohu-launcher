@@ -8,6 +8,11 @@ All of these are OFF unless you set them. Set one (or a pair, where said) at a t
 without it, and send REPORT.cmd output for both. Value to turn one on: `1` unless written otherwise.
 
 ## Memory on 8 GB graphics cards (RTX 3070, 3060 Ti, 4060 and similar)
+- `XIAOHU_SMALL_CARD_ROOM=1`: gives back some 500 MB of the card that hold nothing, and lets the game stream sharper textures
+  into that room. Cards with 6 or 8 GB of any maker (RTX 3050 6 GB to 5060, RX 6600 and 7600, Arc A750). Drive for a
+  quarter of an hour in the city with ray tracing and frame generation as you always have them, once with the line and
+  once without, and run REPORT.cmd after each. We look at how often textures were refused, how often frame generation
+  had to stop, and at the frame times; you at walls and signs close to you.
 - `XIAOHU_SMALL_TEXTURE_HEAPS=1`: streamed textures are cut from 32 MB video-memory blocks instead of 64 MB, so less
   memory sits reserved but unused. Try it if video memory runs over budget (stutter, frame-generation resets).
 - `XIAOHU_SMALL_PC_HEAPS=1`: the layer's upload / readback / shared heaps (system-RAM side) are made in 32 MB blocks
@@ -51,6 +56,9 @@ without it, and send REPORT.cmd output for both. Value to turn one on: `1` unles
   thread" with `upload=1`.
 
 ## Frame generation
+- `XIAOHU_RAM16_FG=1`: a start with the mode for PCs with 16 GB of RAM (PLAY_16GB.cmd) keeps the frame generation you chose
+  in F1, and starts it at 2x where you never chose. PCs with 16 GB of RAM and a card of 8 GB or more. Play for a quarter of
+  an hour with it and without; REPORT.cmd after each says whether the memory ran short.
 - `XIAOHU_FG_RECOVERY=1`: if frame generation fails several frames in a row after it had been working, it tries the
   same mode again instead of switching off for the rest of the session. Anyone whose frame generation stops working
   partway through a session (generated frames disappear).

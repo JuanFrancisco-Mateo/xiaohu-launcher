@@ -13,6 +13,11 @@ thread_local! {
     /// [`Module::listing`] of the last module finished on this thread, after
     /// its clean-up, for tests.
     pub(crate) static LISTING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// For tests: leave the group waits in the ways of a branch as the lowering made them
+    /// ([`Module::even_meetings`]).
+    pub(crate) static TEST_UNEVEN_MEETINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`Module::waits_apart`] of the last module finished on this thread.
+    pub(crate) static WAITS_APART: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -1342,6 +1347,17 @@ impl Shader {
                     FLAT_READS.fetch_add(reads, std::sync::atomic::Ordering::Relaxed);
                 }
             }
+            if !self.pixel
+                && self.mesh.is_none()
+                && passes & super::bitcode::opt::REUSE != 0
+                && super::amd_place_values(super::by_hash::current_hash())
+                && self.m.place_shared_values(super::by_hash::current_hash())
+            {
+                // What a branch taken says of the values that are one now.
+                use super::bitcode::opt::{DEAD, FACTS, FIXED, FOLD, LOADS, REUSE};
+                self.m.optimise(passes & (DEAD | FOLD | REUSE | FACTS | LOADS | FIXED));
+                PLACED_PROGRAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let used = self.m.usage();
             if dxil_opt != 0 && used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
@@ -1368,9 +1384,29 @@ impl Shader {
         } else {
             self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
         }
+        // (one console wave takes every branch as a whole)
+        let several = self.host_threads().is_some_and(|t| t.iter().product::<u32>() > 64)
+            && super::even_barriers();
+        #[cfg(test)]
+        let several = several && !TEST_UNEVEN_MEETINGS.get();
+        if several && self.mesh.is_none() && self.wave_size.is_some_and(|lanes| lanes < 64) {
+            self.m.even_meetings();
+        }
+        self.fix_road_normals();
+        if super::by_hash::current_lowering().fenced_meetings
+            && super::closing_count_meet()
+            && let (Some(threads), Some(lanes)) = (self.host_threads(), self.wave_size)
+            && lanes < 64
+            && threads.iter().product::<u32>() > lanes
+        {
+            self.m.meet_before_the_closing_count();
+        }
         inspect(&self.m);
         #[cfg(test)]
-        LISTING.with(|l| l.replace(self.m.listing()));
+        {
+            LISTING.with(|l| l.replace(self.m.listing()));
+            WAITS_APART.set(self.m.waits_apart());
+        }
         // After the clean-up passes: none counts or takes out barriers behind it.
         self.give_leavers_their_barriers();
         // After the clean-up passes and before the metadata and PSV0, which
@@ -2852,6 +2888,13 @@ pub fn mesh_fold_asked() -> bool {
 pub fn mesh_flat_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_MESH_FLAT"))
+}
+
+static PLACED_PROGRAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The programs of this process's translations that `XIAOHU_AMD_PLACE_VALUES` changed.
+pub fn placed_programs() -> usize {
+    PLACED_PROGRAMS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static FLAT_BRANCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

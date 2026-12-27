@@ -7,8 +7,16 @@
 //! does that is redirected and the copy's field of view widened: the
 //! projection, culling, the upscaler's and frame generation's camera all
 //! follow from the viewport, and the title's own frame is not written, so
-//! nothing compounds. Cutscenes and cinematic cameras are left alone, and with
-//! `XIAOHU_FOV_PLAY_ONLY=1` the scenes of loading screens and of the main menu.
+//! nothing compounds. Cutscenes and cinematic cameras are left alone by the
+//! rows, and with `XIAOHU_FOV_PLAY_ONLY=1` the scenes of loading screens and
+//! of the main menu.
+//!
+//! With `XIAOHU_TALL_FOV=1` (off by default to keep existing pictures
+//! unchanged), an output taller than 16:9 (16:10, 3:2, 4:3) widens every
+//! camera, chosen or not, cutscenes and scopes too: the title keeps the
+//! vertical field of view for any shape of output, so a taller picture would
+//! lose a part of its width. It shows the width of 16:9 instead, and more
+//! above and below ([`for_output`]).
 //!
 //! A value chosen is the horizontal field of view at 16:9 that the title's
 //! normal view ([`TITLE_VERTICAL`]) becomes; other views are widened by the
@@ -174,20 +182,60 @@ fn adjusted(fov: f32) -> f32 {
     widened(fov, factor)
 }
 
+/// `XIAOHU_TALL_FOV=1` (off by default): widen the vertical field of view on
+/// outputs taller than 16:9 (16:10, 3:2, 4:3) so the horizontal field of view
+/// matches 16:9 instead of cropping the sides.
+fn tall_fov() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::on_either("XIAOHU_TALL_FOV", "VICTORY_TALL_FOV")
+    })
+}
+
+/// The vertical `fov` for a native `output`: one taller than 16:9 gets what
+/// shows the width a 16:9 picture would, any other `fov` as it is.
+fn for_output(fov: f32, output: Option<(u32, u32)>) -> f32 {
+    let Some((width, height)) = output.filter(|&size| xiaohu_core::taller_than_16_by_9(size)) else {
+        return fov;
+    };
+    if width == 0 || !(0.1..170.0).contains(&fov) {
+        return fov;
+    }
+    let taller = height as f32 * 16.0 / (width as f32 * 9.0);
+    (2.0 * ((fov.to_radians() / 2.0).tan() * taller).atan()).to_degrees()
+}
+
 /// Before the viewport is made: the camera frame's field of view widened.
 unsafe extern "C" fn making_viewport(regs: *mut Regs) {
-    if CHOSEN.iter().all(|choice| choice.load(Ordering::Acquire) == 0) {
-        return;
-    }
     // SAFETY: `callhook`'s saved registers.
     let frame = unsafe { (*regs).rdx } as usize;
     if frame == 0 {
         return;
     }
-    let at = (frame + FRAME_FOV) as *mut f32;
+    let output = tall_fov()
+        .then(|| xiaohu_core::NATIVE_OUTPUT.get().copied())
+        .flatten();
     // SAFETY: the call's second argument, the title's local copy of the camera frame.
+    unsafe { widen_frame(frame, output) };
+}
+
+/// Widens the field of view of the camera frame at `frame` by the choices and
+/// for the native `output`.
+///
+/// # Safety
+/// `frame` is a camera frame this thread may write.
+unsafe fn widen_frame(frame: usize, output: Option<(u32, u32)>) {
+    let chosen = CHOSEN
+        .iter()
+        .any(|choice| choice.load(Ordering::Acquire) != 0);
+    if !chosen && !output.is_some_and(xiaohu_core::taller_than_16_by_9) {
+        return;
+    }
+    let at = (frame + FRAME_FOV) as *mut f32;
+    // SAFETY: the caller's promise.
     let fov = unsafe { at.read_unaligned() };
-    if let Ok(made) = std::panic::catch_unwind(|| adjusted(fov))
+    if let Ok(made) =
+        std::panic::catch_unwind(|| for_output(if chosen { adjusted(fov) } else { fov }, output))
         && made != fov
     {
         // SAFETY: as above.
@@ -205,14 +253,17 @@ pub fn viewport_hook_thunk() -> usize {
 /// opt-in editor title camera chains in front of this hook so its native
 /// pose check matches the widened viewport CBV.
 pub fn peek_widened(fov: f32) -> f32 {
+    let output = tall_fov()
+        .then(|| xiaohu_core::NATIVE_OUTPUT.get().copied())
+        .flatten();
     if CHOSEN.iter().all(|choice| choice.load(Ordering::Acquire) == 0) {
-        return fov;
+        return for_output(fov, output);
     }
     let mut eased = EASED.get();
     let view = current_view(eased.view);
     let wanted = view.map_or(1.0, |v| factor_of(f32::from_bits(CHOSEN[slot(v)].load(Ordering::Acquire))));
     let factor = eased.step(view, wanted, 0.0);
-    widened(fov, factor)
+    for_output(widened(fov, factor), output)
 }
 
 /// Redirects the call that makes the main viewport, if the image is build
@@ -257,6 +308,71 @@ mod tests {
     fn the_titles_view_is_untouched_by_default_and_never_narrowed() {
         assert_eq!(widened(TITLE_VERTICAL, factor_of(0.0)), TITLE_VERTICAL);
         assert_eq!(widened(TITLE_VERTICAL, factor_of(60.0)), TITLE_VERTICAL);
+    }
+
+    /// The horizontal degrees a vertical field of view shows on `(width, height)`.
+    fn horizontal_on((width, height): (u32, u32), vertical: f32) -> f64 {
+        let half = (f64::from(vertical).to_radians() / 2.0).tan();
+        (2.0 * (half * f64::from(width) / f64::from(height)).atan()).to_degrees()
+    }
+
+    #[test]
+    fn a_16_by_10_picture_shows_the_width_of_16_by_9_and_more_above_and_below() {
+        // The title's normal view of 50 degrees shows 79.3 across at 16:9;
+        // 54.8 show as much at 16:10.
+        assert!((for_output(50.0, Some((2560, 1600))) - 54.78).abs() < 0.01);
+        // A scope, the normal view, a cutscene's wide one and the widest.
+        for fov in [2.0, 8.0, TITLE_VERTICAL, 75.0, WIDEST_VERTICAL] {
+            for size in [(2880, 1800), (2560, 1600), (1920, 1200), (1280, 800)] {
+                let made = for_output(fov, Some(size));
+                assert!(made > fov, "{fov} at {size:?}: {made}");
+                let (seen, wide) = (horizontal_on(size, made), horizontal_on((1920, 1080), fov));
+                assert!(
+                    (seen - wide).abs() < 0.01,
+                    "{fov} at {size:?}: {seen}, 16:9 shows {wide}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn other_shapes_and_senseless_numbers_keep_the_titles_view() {
+        for size in [
+            None,
+            Some((2560, 1440)),
+            Some((3840, 2160)),
+            Some((3440, 1440)),
+            Some((5120, 1440)),
+        ] {
+            assert_eq!(for_output(TITLE_VERTICAL, size), TITLE_VERTICAL, "{size:?}");
+        }
+        for odd in [0.0, -1.0, f32::NAN, f32::INFINITY, 179.0] {
+            assert_eq!(for_output(odd, Some((2560, 1600))).to_bits(), odd.to_bits());
+        }
+        assert_eq!(for_output(TITLE_VERTICAL, Some((0, 1600))), TITLE_VERTICAL);
+    }
+
+    /// The hook itself, with nothing chosen: the frame's field of view, and
+    /// no other byte of it.
+    #[test]
+    fn a_camera_frame_is_widened_for_a_taller_output_with_nothing_chosen() {
+        const WORDS: usize = 0x80 / 4;
+        let frame = std::array::from_fn::<f32, WORDS, _>(|i| {
+            if i == FRAME_FOV / 4 { TITLE_VERTICAL } else { i as f32 }
+        });
+        for (output, wanted) in [
+            (Some((1920, 1200)), 54.78),
+            (Some((3440, 1440)), 50.0),
+            (None, 50.0),
+        ] {
+            let mut made = frame;
+            // SAFETY: a frame of this test's own.
+            unsafe { widen_frame(made.as_mut_ptr() as usize, output) };
+            for (i, (made, was)) in made.iter().zip(frame).enumerate() {
+                let wanted = if i == FRAME_FOV / 4 { wanted } else { was };
+                assert!((made - wanted).abs() < 0.01, "{output:?}, word {i}: {made}");
+            }
+        }
     }
 
     #[test]

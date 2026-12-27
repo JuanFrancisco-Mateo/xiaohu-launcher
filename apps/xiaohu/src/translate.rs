@@ -18,6 +18,60 @@ use xiaohu_shader::{io, resource};
 use crate::shader::{MAX_FILE, Source, sources};
 use xiaohu_hle::modules::d3d12x::shader_replace;
 
+mod known;
+
+#[derive(Default)]
+struct ScanSummary {
+    left_out_files: usize,
+    left_out_bytes: u64,
+    oversized: usize,
+}
+
+/// Reads every file in `paths` except those `holds_no_shader` matches inside a
+/// directory walk (`entry.depth() != 0`). A file listed directly in `paths` is
+/// always read. Files larger than `most` bytes that are not known shader-free
+/// are counted in `oversized` and skipped.
+fn scan_files(
+    paths: &[PathBuf],
+    most: u64,
+    holds_no_shader: impl Fn(&Path, u64) -> bool,
+    mut on_file: impl FnMut(&Path, Vec<u8>),
+) -> ScanSummary {
+    let mut summary = ScanSummary::default();
+    for root in paths {
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let metadata = entry.metadata().ok();
+            // Before the limit on the size, which many of these are above.
+            if let Some(size) = metadata.as_ref().map(|m| m.len())
+                && entry.depth() != 0
+                && holds_no_shader(entry.path(), size)
+            {
+                summary.left_out_files += 1;
+                summary.left_out_bytes += size;
+                continue;
+            }
+            let Some(size) = metadata.map(|m| m.len()) else {
+                continue;
+            };
+            if size > most {
+                summary.oversized += 1;
+                continue;
+            }
+            let Ok(data) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            on_file(entry.path(), data);
+        }
+    }
+    summary
+}
+
 #[derive(Default)]
 struct Tally {
     containers: usize,
@@ -212,10 +266,20 @@ pub fn run(
     if intel {
         xiaohu_shader::emit::set_host_intel(true);
     }
+    // `XIAOHU_HOST_AMD=1`: as for a Radeon (`rdna4`: an RX 9000), with the forms that are on there.
+    let amd = std::env::var("XIAOHU_HOST_AMD").unwrap_or_default().trim().to_ascii_lowercase();
+    if matches!(amd.as_str(), "1" | "on" | "true" | "yes" | "rdna4") {
+        xiaohu_shader::emit::set_host_is_amd(true);
+        xiaohu_shader::emit::set_host_is_amd_gfx12(amd == "rdna4");
+    }
     // `XIAOHU_HOST_MIN_WAVE=16`: translate as for a host whose narrowest
     // wave is under 32 lanes (e.g. Intel Arc/Xe SIMD16, wave lanes 16..32).
     if let Some(n) = host_min_wave_from_env(std::env::var("XIAOHU_HOST_MIN_WAVE").ok().as_deref()) {
         xiaohu_shader::emit::set_wave_lane_count_min(n);
+    }
+    // `XIAOHU_COUNT_DOUBLE_SUMS=1`: translate as for a card without 64-bit floats in shaders.
+    if xiaohu_core::switch::asked_either("XIAOHU_COUNT_DOUBLE_SUMS", "VICTORY_COUNT_DOUBLE_SUMS") == Some(true) {
+        xiaohu_shader::emit::set_count_double_sums(true);
     }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
@@ -248,50 +312,53 @@ pub fn run(
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
+    let scan = scan_files(&paths, MAX_FILE, known::holds_no_shader, |path, data| {
+        let mut jobs = sources(&data);
+        // Longest-processing-time (LPT) order: dispatch largest containers
+        // first so multi-second compute shaders never form a late tail.
+        jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.size_hint()));
+        let next = AtomicUsize::new(0);
+        let named = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(jobs.len()) {
+                s.spawn(|| {
+                    if cfg!(feature = "tracy") || xiaohu_tracy::connected() {
+                        let n = named.fetch_add(1, Ordering::Relaxed);
+                        xiaohu_tracy::thread_name(&format!("xiaohu-translate-{n}"));
+                    }
+                    let mut t = Tally {
+                        list,
+                        ..Tally::default()
+                    };
+                    let mut checks = Checks {
+                        validator: validate
+                            .then(|| Validator::load(dll.as_deref()).ok())
+                            .flatten(),
+                        host: pipelines
+                            .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
+                            .flatten(),
+                    };
+                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        translate(job, path, &seen, &mut t, &mut checks);
+                    }
+                    lock(&total).merge(t);
+                });
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let mut jobs = sources(&data);
-            // Longest-processing-time (LPT) order: dispatch largest containers
-            // first so multi-second compute shaders never form a late tail.
-            jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.size_hint()));
-            let next = AtomicUsize::new(0);
-            let named = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        if cfg!(feature = "tracy") || xiaohu_tracy::connected() {
-                            let n = named.fetch_add(1, Ordering::Relaxed);
-                            xiaohu_tracy::thread_name(&format!("xiaohu-translate-{n}"));
-                        }
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
-                    });
-                }
-            });
-        }
+        });
+    });
+    if scan.left_out_files != 0 {
+        println!(
+            "containers   {} files of the game without shaders not read, {} MB",
+            scan.left_out_files,
+            scan.left_out_bytes / 1_000_000
+        );
+    }
+    if scan.oversized != 0 {
+        println!(
+            "containers   {} oversized files (> {} MB) not read",
+            scan.oversized,
+            MAX_FILE / 1_000_000
+        );
     }
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
@@ -939,5 +1006,60 @@ mod host_max_wave_tests {
         for value in [None, Some(""), Some("0"), Some("abc")] {
             assert_eq!(host_min_wave_from_env(value), None, "{value:?}");
         }
+    }
+
+    /// A game folder with a known file, the same file changed, and one that was
+    /// added: only the first is left out, and nothing that is read is missed.
+    #[test]
+    fn only_a_known_file_without_shaders_is_left_out_of_a_folder() {
+        use super::{MAX_FILE, scan_files};
+        use std::path::{Path, PathBuf};
+
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("xiaohu-scan-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(dir.join("pack")).unwrap();
+        let make = |tag: u8, len: usize| {
+            let mut raw = vec![0u8; len];
+            raw[0] = tag;
+            raw
+        };
+        // Known file (100 bytes), changed copy (101 bytes), and an added file (64 bytes).
+        std::fs::write(dir.join("levels.rpf"), make(1, 100)).unwrap();
+        std::fs::write(dir.join("pack/levels.rpf"), make(1, 101)).unwrap();
+        std::fs::write(dir.join("shaders.rpf"), make(2, 64)).unwrap();
+        std::fs::write(dir.join("extra.bin"), make(3, 64)).unwrap();
+        let is_known = |path: &Path, size: u64| {
+            path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rpf")) && size == 100
+        };
+        let found_under = |most: u64, paths: &[PathBuf], skip: &dyn Fn(&Path, u64) -> bool| {
+            let mut tags = Vec::new();
+            let summary = scan_files(paths, most, skip, |_, data| tags.push(data[0]));
+            tags.sort_unstable();
+            tags.dedup();
+            (tags, summary)
+        };
+        let folder = [dir.clone()];
+        // Tag 1 is still found via the 101-byte changed copy.
+        let (tags, summary) = found_under(MAX_FILE, &folder, &is_known);
+        assert_eq!(tags, [1, 2, 3]);
+        assert_eq!(summary.left_out_files, 1);
+        assert_eq!(summary.left_out_bytes, 100);
+        assert_eq!(summary.oversized, 0);
+
+        std::fs::remove_file(dir.join("pack/levels.rpf")).unwrap();
+        assert_eq!(found_under(MAX_FILE, &folder, &is_known).0, [2, 3]);
+        assert_eq!(found_under(MAX_FILE, &folder, &|_, _| false).0, [1, 2, 3]);
+        // A known file above the limit is skipped without counting as oversized.
+        let (tags, summary) = found_under(99, &folder, &is_known);
+        assert_eq!(tags, [2, 3]);
+        assert_eq!(summary.oversized, 0);
+        let (tags, summary) = found_under(99, &folder, &|_, _| false);
+        assert_eq!(tags, [2, 3]);
+        assert_eq!(summary.oversized, 1);
+        // Asked for by name directly (depth 0), it is still read.
+        let (tags, summary) = found_under(MAX_FILE, &[dir.join("levels.rpf")], &is_known);
+        assert_eq!(tags, [1]);
+        assert_eq!(summary.left_out_files, 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

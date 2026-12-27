@@ -463,6 +463,46 @@ pub(crate) fn sample_cpu_times() -> Option<CpuTimesSample> {
     })
 }
 
+/// [`sample_cpu_times`] for what is asked at every present of every player
+/// (`crate::long_frames`): with `XIAOHU_CPU_TIMES_LIGHT` without `GetSystemTimes`, which
+/// visits every processor in turn on the title's submitting thread. The same figures but
+/// for [`CpuTimesSample::sys_kernel_100ns`], which holds the whole time of all processors
+/// (their users' part too, so [`CpuTimesSample::sys_user_100ns`] is 0): the sum of the two
+/// is what [`compute_cpu_busy_delta`] goes by.
+pub(crate) fn sample_cpu_times_light() -> Option<CpuTimesSample> {
+    if !crate::perf_flags::cpu_times_light() {
+        return sample_cpu_times();
+    }
+    light_cpu_times().or_else(sample_cpu_times)
+}
+
+fn light_cpu_times() -> Option<CpuTimesSample> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetActiveProcessorCount, GetCurrentProcess, GetProcessTimes};
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    static PROCESSORS: OnceLock<u64> = OnceLock::new();
+    /// `ALL_PROCESSOR_GROUPS`: the idle time is that of all, wherever the game may run.
+    const ALL: u16 = 0xffff;
+    let idle = xiaohu_core::commit::system_idle_100ns()?;
+    let clock = (BEGAN.get_or_init(Instant::now).elapsed().as_nanos() / 100) as u64;
+    // SAFETY: a plain question.
+    let processors = *PROCESSORS.get_or_init(|| u64::from(unsafe { GetActiveProcessorCount(ALL) }.max(1)));
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: our own process handle and four writable locals.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let ft = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    Some(CpuTimesSample {
+        sys_idle_100ns: idle,
+        sys_kernel_100ns: clock.saturating_mul(processors),
+        sys_user_100ns: 0,
+        proc_total_100ns: ft(kernel).saturating_add(ft(user)),
+        proc_kernel_100ns: ft(kernel),
+    })
+}
+
 /// The process's page faults frame by frame: the long frame's own count, and
 /// beside it the usual one, the mean of the frames since the last long frame
 /// (the explainer writes nothing for those).
@@ -1481,6 +1521,23 @@ mod tests {
 
         st.take_active_for_close(close_thread_handle);
         let _ = exchange.reclaim_retired(close_thread_handle);
+    }
+
+    /// Both ways of asking see the same PC: the busy processors of half a second differed by
+    /// 0.06 at most on a loaded one with 16 of them.
+    #[test]
+    fn the_light_question_gives_the_figures_of_the_dear_one() {
+        let sample = || (sample_cpu_times().unwrap(), light_cpu_times().unwrap());
+        let (dear, light) = sample();
+        std::thread::sleep(Duration::from_millis(500));
+        let (dear_after, light_after) = sample();
+        let processors = logical_cpus();
+        let dear = compute_cpu_busy_delta(dear, dear_after, 500_000, processors);
+        let light = compute_cpu_busy_delta(light, light_after, 500_000, processors);
+        let near = f64::from(processors) * 0.1 + 0.5;
+        assert!((dear.sys_cores - light.sys_cores).abs() < near, "{} against {}", dear.sys_cores, light.sys_cores);
+        assert!((dear.proc_cores - light.proc_cores).abs() < near, "{} against {}", dear.proc_cores, light.proc_cores);
+        assert_eq!(dear.proc_kernel_us / 100_000, light.proc_kernel_us / 100_000);
     }
 
     #[test]

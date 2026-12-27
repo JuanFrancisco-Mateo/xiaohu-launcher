@@ -58,4 +58,7 @@
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes: the address of the read of LDS[0] at 0x6324 is
+    // set under EXEC alone (0x6318, 0x631c).
+    0xeb9a057a81d18c42,
 ]

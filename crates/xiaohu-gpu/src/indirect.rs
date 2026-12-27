@@ -483,7 +483,7 @@ pub(crate) fn make_from(device: &ID3D12Device, source: &str) -> windows::core::R
     Ok(Clamp { root, pso, single: None })
 }
 
-fn compile_pipeline(
+pub(crate) fn compile_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     source: &str,
@@ -705,11 +705,36 @@ pub(crate) fn bound_split(
     src: (&ID3D12Resource, u64),
     plan: SplitPlan,
 ) -> Option<(ID3D12Resource, u64)> {
-    let spec = (2, PART_BYTES as u32, 1);
-    validate_layout(spec, src.1, None)?;
+    bound(list, (2, PART_BYTES as u32, 1), src, None, plan.mode.bytes(), IN_PARTS)
+}
+
+/// The same for the records of an indirect call that runs as the title made it, of the kind, the
+/// stride and the most records in `spec`, with the title's `count` of them if it gives one: used
+/// while the numbers may be old memory (`crate::unwritten`). They lie in the scratch buffer as
+/// the title's do in its own. The buffer and where they begin.
+pub(crate) fn bound_call(
+    list: &HostList,
+    spec: (u32, u32, u32),
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, at)| at))?;
+    bound(list, spec, src, count, bytes, 0)
+}
+
+/// The clamp of [`bound_split`] and [`bound_call`] into `bytes` of the scratch buffer.
+fn bound(
+    list: &HostList,
+    spec: (u32, u32, u32),
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    bytes: u64,
+    how: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    validate_layout(spec, src.1, count.map(|(_, at)| at))?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(plan.mode.bytes())?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
@@ -763,11 +788,11 @@ impl Grid {
     }
 }
 
-/// `XIAOHU_SPLIT_AS_MADE=1` (or `VICTORY_SPLIT_AS_MADE=1`, default OFF): a program of [`OVER`] whose record counts
+/// `XIAOHU_SPLIT_AS_MADE` (or `VICTORY_SPLIT_AS_MADE`, default ON): a program of [`OVER`] whose record counts
 /// tiles of the screen runs as the title made it while the scene is small enough for one dispatch: no clamp, no wait
 /// behind it, no empty parts. A part with a count of its own takes the card 5.4 us even when it is empty.
 fn split_as_made() -> bool {
-    SPLIT_AS_MADE.init(
+    SPLIT_AS_MADE.init_on(
         "XIAOHU_SPLIT_AS_MADE",
         "VICTORY_SPLIT_AS_MADE",
         "indirect: screen tile dispatches run as made where they fit one dispatch",
@@ -838,15 +863,15 @@ const OVER_EXTRA: &[(&str, Grid)] = &[
     ("731a39171b568298", Grid::Content), // IndirectApplyDiffusionInScattering_HeatHaze
 ];
 
-/// Programs of the water's reflections whose records pass [`PART`] groups in x
-/// only once those are traced on the full render-resolution grid
-/// (`XIAOHU_REFL_FULL_GRID`), sorted by hash. On the title's half grid a tile
+/// Programs of the water's and the glass's reflections whose records pass
+/// [`PART`] groups in x only once those are traced on the full render-resolution
+/// grid (`XIAOHU_REFL_FULL_GRID`, `crate::reflections`), sorted by hash. On the title's half grid a tile
 /// of 16 x 16 pixels asks for one or two groups, on the full one for four or
 /// eight, and there are up to four times the rays: with water all over the
 /// screen that passes the limit from about 2.1 million pixels on (2560 x 1440;
 /// 1920 x 1080 just fits). `FinalGather` is eight groups a tile, and as many as
-/// a ray for every pixel makes, 32 to a group. The opaque surfaces and the
-/// glass run most of them too, on their half grid.
+/// a ray for every pixel makes, 32 to a group. The opaque surfaces run most of
+/// them too, on their half grid.
 const OVER_WATER: &[(&str, Grid)] = &[
     ("03e3e26783a5799b", Grid::Tile8),       // RayBudgeting_Cull_RayBinning
     ("049459e0c78e0d50", Grid::Tile8),       // RayPrePass_Water
@@ -871,7 +896,11 @@ const OVER_WATER: &[(&str, Grid)] = &[
     ("8673201660135e58", Grid::Tile8),       // DeferredFallbacksWater_SkyProbe
     ("88def822f75bd744", Grid::Tile8),       // RayBudgeting_Cull
     ("8e5d070d8d4793ea", Grid::FinalGather), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+    ("b7953a05b189dfc1", Grid::Tile8),       // DeferredFallbacksAlpha_SkyProbe
+    ("bb85ae39b74872a7", Grid::FinalGather), // ResolveGBuffer_Alpha
+    ("d2b169b82f67ec5b", Grid::Tile8),       // RayPrePass_Alpha
     ("dd411d22d78b3625", Grid::Tile8),       // GenerateRayBins
+    ("edb8e66237fc38e6", Grid::Tile8),       // RayPrePass_Alpha_SSR
 ];
 
 static WATER_ON_FULL_GRID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -880,6 +909,11 @@ static WATER_ON_FULL_GRID: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// programs of [`OVER_WATER`] run in parts where their records may need it.
 pub(crate) fn water_on_the_full_grid() {
     WATER_ON_FULL_GRID.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The same of the glass's and the water's (`crate::reflections`).
+pub(crate) fn reflections_on_the_full_grid() {
+    water_on_the_full_grid();
 }
 
 fn water_grid(hash: &str) -> Option<Grid> {

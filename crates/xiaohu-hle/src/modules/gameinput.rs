@@ -937,13 +937,60 @@ trait Source: Send {
     }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
-    /// What sets a pad's motor speeds on the host (slot; low frequency,
-    /// left; high frequency, right). Apart from the source: the host's call
-    /// can block, and must not hold up the readings.
+    /// What sets a pad's motor speeds on the host, by slot. Apart from the
+    /// source: the host's call can block, and must not hold up the readings.
     fn rumbler(&self) -> Rumbler;
 }
 
-type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
+/// The speeds of a pad's motors. All still is the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Motors {
+    /// The body's low frequency motor, left.
+    pub(super) low: u16,
+    /// The body's high frequency motor, right.
+    pub(super) high: u16,
+    /// The motors in the left and the right trigger, which SDL alone drives,
+    /// on the pads that have them.
+    pub(super) triggers: (u16, u16),
+}
+
+impl Motors {
+    /// Body motors only (triggers still).
+    #[cfg(test)]
+    pub(super) const fn body(low: u16, high: u16) -> Motors {
+        Motors {
+            low,
+            high,
+            triggers: (0, 0),
+        }
+    }
+
+    /// From the title's four levels, 0 to 1: low, high, left trigger, right
+    /// trigger.
+    fn from_levels(levels: [f32; 4]) -> Motors {
+        let [low, high, left, right] =
+            levels.map(|level| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16);
+        Motors {
+            low,
+            high,
+            triggers: (left, right),
+        }
+    }
+
+    /// All four motor speeds scaled by the player's vibration percentage.
+    fn scaled(self, percent: u32) -> Motors {
+        Motors {
+            low: feel::motor(self.low, percent),
+            high: feel::motor(self.high, percent),
+            triggers: (
+                feel::motor(self.triggers.0, percent),
+                feel::motor(self.triggers.1, percent),
+            ),
+        }
+    }
+}
+
+type Rumbler = Box<dyn FnMut(usize, Motors) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
     match mouse::mnk_backend() {
@@ -1472,6 +1519,7 @@ impl Device {
                 if playstation::enabled()
                     || playstation::trace_enabled()
                     || crate::xbox_triggers::enabled()
+                    || sdl::trigger_rumble_enabled()
                 {
                     0xF
                 } else {
@@ -1627,10 +1675,9 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
-    /// The motor levels the title asked for last on each pad and the rumble
-    /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
-    /// the high's.
-    rumble: [AtomicU64; PADS],
+    /// The motor speeds the title asked for last on each pad and the rumble
+    /// thread has not set yet. A lock is held for the copy alone.
+    rumble: [Mutex<Option<Motors>>; PADS],
     /// Per pad, what the title asked for and what the host was told
     /// ([`idle_pad`]); taken by the rumble thread alone.
     motors: Mutex<[idle_pad::Motors; PADS]>,
@@ -1750,7 +1797,7 @@ impl Hub {
             },
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
-            rumble: [const { AtomicU64::new(0) }; PADS],
+            rumble: [const { Mutex::new(None) }; PADS],
             motors: Mutex::default(),
             held_pads: AtomicU8::new(0),
             used_pads: Mutex::default(),
@@ -1877,11 +1924,12 @@ impl Hub {
         let changed = self.rumble_percent.swap(percent, Ordering::Relaxed) != percent;
         let mut motors = lock(&self.motors);
         for (slot, (wanted, motors)) in self.rumble.iter().zip(motors.iter_mut()).enumerate() {
-            let wanted = wanted.swap(0, Ordering::Relaxed);
-            let call = (wanted & RUMBLE_SET != 0).then_some(((wanted >> 16) as u16, wanted as u16));
-            let again = motors.next(call, idle & (1 << slot) != 0).or_else(|| motors.running().filter(|_| changed));
-            if let Some((low, high)) = again {
-                (lock(&self.rumbler))(slot, feel::motor(low, percent), feel::motor(high, percent));
+            let call = lock(wanted).take();
+            let again = motors
+                .next(call, idle & (1 << slot) != 0)
+                .or_else(|| motors.running().filter(|_| changed));
+            if let Some(speeds) = again {
+                (lock(&self.rumbler))(slot, speeds.scaled(percent));
             }
         }
     }
@@ -1893,7 +1941,10 @@ impl Hub {
     fn start_still(&self, came: u8) {
         for (slot, wanted) in self.rumble.iter().enumerate() {
             if came & (1 << slot) != 0 {
-                let _ = wanted.compare_exchange(0, RUMBLE_SET, Ordering::Relaxed, Ordering::Relaxed);
+                let mut slot_wanted = lock(wanted);
+                if slot_wanted.is_none() {
+                    *slot_wanted = Some(Motors::default());
+                }
             }
         }
     }
@@ -2402,9 +2453,11 @@ impl PlayStationSource {
         mut on_ps_rumble: impl FnMut(u64, u16, u16) + Send + 'static,
     ) -> Rumbler {
         let mut inner_rumble = self.inner.rumbler();
-        Box::new(move |slot, low, high| {
-            if !ps_rumble_slot(slot, low, high, &mut on_ps_rumble) {
-                inner_rumble(slot, low, high);
+        Box::new(move |slot, motors| {
+            // A PlayStation pad's triggers have the title's levels already
+            // (`playstation::set_levels`).
+            if !ps_rumble_slot(slot, motors.low, motors.high, &mut on_ps_rumble) {
+                inner_rumble(slot, motors);
             }
         })
     }
@@ -2946,9 +2999,49 @@ fn rumble_on_the_stand_in_device_reaches_the_pad_on_it() {
     assert_eq!(rumble_slot(KEYBOARD, || Some(2)), None);
 }
 
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+#[cfg(test)]
+#[test]
+fn all_four_motor_levels_go_to_the_pad_in_use() {
+    use std::sync::Arc;
+    struct Pads(Arc<Mutex<Vec<(usize, Motors)>>>);
+    impl Source for Pads {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            (slot == 1).then(PadState::default)
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            Vec::new()
+        }
+        fn rumbler(&self) -> Rumbler {
+            let set = self.0.clone();
+            Box::new(move |slot, motors| lock(&set).push((slot, motors)))
+        }
+    }
+    let _guard = mouse::test_lock();
+    crate::settings::set_menu_open_for_test(false);
+    let set = Arc::new(Mutex::new(Vec::new()));
+    let hub = Hub::new(Box::new(Pads(set.clone())), false);
+    // The one pad is in host slot 1, and so the title's device 1.
+    hub.poll();
+    hub.rumble_at(100, 0);
+    lock(&set).clear();
+    set_rumble(&hub.devices[1], &[1.0, 0.0, 0.5, 2.0]);
+    hub.rumble_at(100, 0);
+    hub.rumble_at(100, 0);
+    let motors = Motors {
+        low: 0xFFFF,
+        high: 0,
+        triggers: (0x7FFF, 0xFFFF),
+    };
+    assert_eq!(*lock(&set), [(1, motors)], "set once");
+    set_rumble(&hub.devices[1], std::ptr::null());
+    hub.rumble_at(100, 0);
+    assert_eq!(lock(&set)[1..], [(1, Motors::default())]);
+}
+
+// The trigger motors' levels go to a PlayStation pad's adaptive triggers, to
+// Windows.Gaming.Input when `XIAOHU_XBOX_TRIGGER_RUMBLE=1`, and to the pads
+// SDL knows trigger motors of when `XIAOHU_SDL_TRIGGER_RUMBLE=1`; XInput
+// drives grip motors only.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -2964,7 +3057,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     let Some(slot) = target_slot else {
         return;
     };
-    let [low, high, left_trigger, right_trigger] = if params.is_null() {
+    let levels @ [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
@@ -2979,27 +3072,25 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if crate::xbox_triggers::enabled() {
         crate::xbox_triggers::set_title_triggers(slot, left_trigger, right_trigger);
     }
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
-    // The call returns at once, as the API's does: the levels are left for
+    // The call returns at once, as the API's does: the speeds are left for
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the
     // source's lock it held up the readings as well.
     let asked = Instant::now();
-    let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
+    let wanted = Motors::from_levels(levels);
     if one_pad_fallback {
         let connected = hub.connected_pads.load(Ordering::Relaxed);
         for pad_slot in 0..PADS {
             if connected & (1u8 << pad_slot) != 0 {
-                hub.rumble[pad_slot].store(wanted, Ordering::Relaxed);
+                *lock(&hub.rumble[pad_slot]) = Some(wanted);
             }
         }
     } else {
-        hub.rumble[slot].store(wanted, Ordering::Relaxed);
+        *lock(&hub.rumble[slot]) = Some(wanted);
     }
     stats::rumble(asked.elapsed());
 }
 
-const RUMBLE_SET: u64 = 1 << 32;
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),
@@ -3443,7 +3534,7 @@ mod host {
         }
 
         fn rumbler(&self) -> Rumbler {
-            Box::new(|slot, low, high| {
+            Box::new(|slot, Motors { low, high, .. }| {
                 if super::ps_rumble_slot(slot, low, high, super::playstation::rumble) {
                     return;
                 }
@@ -4343,7 +4434,7 @@ mod cpug_tests {
             }
             fn rumbler(&self) -> Rumbler {
                 let log = self.rumble_log.clone();
-                Box::new(move |slot, low, high| {
+                Box::new(move |slot, Motors { low, high, .. }| {
                     log.lock().unwrap().push((slot, low, high));
                 })
             }
@@ -4489,7 +4580,7 @@ mod connection_tests {
                 lock(&self.0).1.clone()
             }
             fn rumbler(&self) -> Rumbler {
-                Box::new(|_, _, _| {})
+                Box::new(|_, _| {})
             }
         }
         struct Restore(u8);
@@ -4699,7 +4790,7 @@ mod connection_tests {
             }
             fn rumbler(&self) -> Rumbler {
                 let sent = self.1.clone();
-                Box::new(move |slot, low, high| lock(&sent).push((slot, low, high)))
+                Box::new(move |slot, Motors { low, high, .. }| lock(&sent).push((slot, low, high)))
             }
         }
         let _guard = mouse::test_lock();
@@ -4748,7 +4839,7 @@ mod connection_tests {
         }
         fn rumbler(&self) -> Rumbler {
             let told = self.1.clone();
-            Box::new(move |slot, low, high| lock(&told).push((slot, low, high)))
+            Box::new(move |slot, Motors { low, high, .. }| lock(&told).push((slot, low, high)))
         }
     }
 
@@ -4984,7 +5075,7 @@ mod connection_tests {
         struct FakeInner {
             pads: Arc<Mutex<[Option<PadState>; PADS]>>,
             steam: Arc<Mutex<[Option<playstation::Sony>; PADS]>>,
-            rumbles: Arc<Mutex<Vec<(usize, u16, u16)>>>,
+            rumbles: Arc<Mutex<Vec<(usize, Motors)>>>,
         }
         impl Source for FakeInner {
             fn pad(&mut self, slot: usize) -> Option<PadState> {
@@ -4998,8 +5089,8 @@ mod connection_tests {
             }
             fn rumbler(&self) -> Rumbler {
                 let rumbles = self.rumbles.clone();
-                Box::new(move |slot, low, high| {
-                    rumbles.lock().unwrap().push((slot, low, high));
+                Box::new(move |slot, motors| {
+                    rumbles.lock().unwrap().push((slot, motors));
                 })
             }
         }
@@ -5039,7 +5130,7 @@ mod connection_tests {
         // HID DualSense alone: owns slot 0 and receives rumble.
         assert_eq!(poll(&mut source), [Some(ds), None, None, None]);
         assert!(host_slot0_is_playstation());
-        rumbler(0, 1000, 2000);
+        rumbler(0, Motors::body(1000, 2000));
         assert_eq!(*ps_rumbles.lock().unwrap(), [(10, 1000, 2000)]);
 
         // Steam maps the DualSense to slot 0 + an Xbox pad on slot 1: HID stops
@@ -5049,8 +5140,13 @@ mod connection_tests {
         assert_eq!(poll(&mut source), [Some(ds), Some(xbox), None, None]);
         assert!(!host_slot0_is_playstation());
         assert_eq!(*STOPPED.lock().unwrap(), [(10, 0, 0)]);
-        rumbler(0, 3000, 4000);
-        assert_eq!(*inner_rumbles.lock().unwrap(), [(0, 3000, 4000)]);
+        // The inner pad gets the triggers' levels too.
+        let all_four = Motors {
+            triggers: (0xAAAA, 0xBBBB),
+            ..Motors::body(3000, 4000)
+        };
+        rumbler(0, all_four);
+        assert_eq!(*inner_rumbles.lock().unwrap(), [(0, all_four)]);
 
         // Steam detaches while Xbox stays on slot 1: HID returns on slot 0.
         *inner_pads.lock().unwrap() = [None, Some(xbox), None, None];

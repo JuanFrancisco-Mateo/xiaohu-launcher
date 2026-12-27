@@ -26,13 +26,18 @@
 //! (`Host::behind_copies`). Staging pieces are taken for the same submission
 //! number, so they are kept until it has finished, as before.
 //!
+//! On a processor that is full the helper may not have had its turn when the
+//! submitting thread comes to that place. Then that thread takes the job back
+//! and does the work itself, as without the switch: it waits for a helper that
+//! has begun, never for one that has yet to be let run.
+//!
 //! Only with copy batching on (`XIAOHU_OPT_COPY_BATCH`), copy-queue global
 //! barriers allowed (`Host::copy_enhanced_barrier`, off on native AMD) and
 //! `XIAOHU_COPY_PRE_SEND` not taking the feed first.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -62,12 +67,25 @@ type Reply = Result<Option<Ahead>, String>;
 struct Job {
     host: &'static Host,
     number: u64,
+    turn: Arc<Turn>,
     reply: mpsc::Sender<Reply>,
+}
+
+/// Whose a job is: the helper's or the submitting thread's, who comes first.
+#[derive(Default)]
+struct Turn(AtomicBool);
+
+impl Turn {
+    /// Whether the caller is the first to come: once in a job's life.
+    fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
 }
 
 /// A helper's job under way for one submission: joined at [`join`].
 #[must_use]
 pub(super) struct Pending {
+    turn: Arc<Turn>,
     reply: mpsc::Receiver<Reply>,
 }
 
@@ -80,6 +98,10 @@ fn helper() -> Option<&'static Mutex<mpsc::Sender<Job>>> {
                 .name("xiaohu-feedrec".into())
                 .spawn(move || {
                     while let Ok(job) = rx.recv() {
+                        // (Taken back: its submission may have been sent long ago.)
+                        if !job.turn.take() {
+                            continue;
+                        }
                         let reply = record(job.host, job.number);
                         let _ = job.reply.send(reply);
                     }
@@ -121,19 +143,26 @@ pub(super) fn start(host: &Host, number: u64) -> Option<Pending> {
     let global = super::host_if_initialized().filter(|h| std::ptr::eq(*h, host))?;
     let sender = helper()?;
     let (reply, rx) = mpsc::channel();
+    let turn = Arc::new(Turn::default());
     let sent = sender
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .send(Job { host: global, number, reply });
+        .send(Job { host: global, number, turn: turn.clone(), reply });
     if sent.is_err() {
         return None;
     }
-    Some(Pending { reply: rx })
+    Some(Pending { turn, reply: rx })
 }
 
 /// The helper's result for the submission [`start`] gave `pending` for,
-/// waited for if it is not done.
+/// waited for if it is not done. `None` too where the helper has not begun:
+/// the job is the caller's again, and it takes every copy as without a helper.
 pub(super) fn join(pending: Pending) -> Option<Ahead> {
+    if pending.turn.take() {
+        COUNTS[TAKEN_BACK].fetch_add(1, Ordering::Relaxed);
+        report();
+        return None;
+    }
     let waited = Instant::now();
     let reply = pending.reply.recv();
     let wait_us = waited.elapsed().as_micros() as u64;
@@ -251,7 +280,8 @@ const WAIT_US: usize = 4;
 const LISTS: usize = 5;
 const NOTHING: usize = 6;
 const REORDERED: usize = 7;
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const TAKEN_BACK: usize = 8;
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// A submission's second take had a TLS-lane entry older than the helper's
 /// take, so the submitting thread merged both takes by `seq`.
@@ -286,14 +316,15 @@ fn report() {
             _ => *last = Some(now),
         }
     }
-    let c: [u64; 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 9] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let subs = c[SUBMISSIONS].max(1) as f64;
     let before = c[AHEAD_COPIES] + c[REST_COPIES];
     let saved_us = c[RECORD_US].saturating_sub(c[WAIT_US]);
     tracing::info!(
-        "feed record ahead (XIAOHU_FEED_RECORD_AHEAD) over {} submissions (+{} with nothing queued, {} seq-merged): fed-heap copies recorded on the submitting thread before {} ({:.1} a submission), after {} ({:.1}); on the helper {}; helper {:.1} us a submission, the submitting thread waited for it {:.1} us (about {:.1} us a submission off the submitting thread); copy lists sent {:.2} a submission in one ExecuteCommandLists",
+        "feed record ahead (XIAOHU_FEED_RECORD_AHEAD) over {} submissions (+{} with nothing queued, +{} taken back before the helper had begun, {} seq-merged): fed-heap copies recorded on the submitting thread before {} ({:.1} a submission), after {} ({:.1}); on the helper {}; helper {:.1} us a submission, the submitting thread waited for it {:.1} us (about {:.1} us a submission off the submitting thread); copy lists sent {:.2} a submission in one ExecuteCommandLists",
         c[SUBMISSIONS],
         c[NOTHING],
+        c[TAKEN_BACK],
         c[REORDERED],
         before,
         before as f64 / subs,
@@ -309,7 +340,28 @@ fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::seq_inverted;
+    use super::{Turn, seq_inverted};
+
+    /// The helper and the submitting thread come for the same job at the same
+    /// moment: one of them does it, never both and never neither.
+    #[test]
+    fn a_job_is_done_by_the_first_to_come_alone() {
+        for _ in 0..200 {
+            let turn = std::sync::Arc::new(Turn::default());
+            let both = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let helper = std::thread::spawn({
+                let (turn, both) = (turn.clone(), both.clone());
+                move || {
+                    both.wait();
+                    turn.take()
+                }
+            });
+            both.wait();
+            let mine = turn.take();
+            assert_ne!(mine, helper.join().unwrap());
+            assert!(!turn.take(), "and nobody after them");
+        }
+    }
 
     #[test]
     fn switch_is_off_by_default_and_needs_batching_and_global_barriers() {

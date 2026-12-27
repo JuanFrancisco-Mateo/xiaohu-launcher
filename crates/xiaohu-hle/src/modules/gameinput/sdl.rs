@@ -38,8 +38,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::playstation::Sony;
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, Motors, PADS, Packets, PadState,
+    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -70,6 +70,21 @@ const REOPEN_MAX: Duration = Duration::from_secs(8);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+/// `SDL_PROP_GAMEPAD_CAP_TRIGGER_RUMBLE_BOOLEAN` (`SDL_gamepad.h`).
+const CAP_TRIGGER_RUMBLE: &CStr = c"SDL.joystick.cap.trigger_rumble";
+
+/// `XIAOHU_SDL_TRIGGER_RUMBLE=1` (alias `VICTORY_SDL_TRIGGER_RUMBLE`, off by
+/// default): drive Xbox One / Series trigger motors through SDL3's
+/// `SDL_RumbleGamepadTriggers` when the title asks for trigger vibration.
+pub(super) fn trigger_rumble_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::on_either(
+            "XIAOHU_SDL_TRIGGER_RUMBLE",
+            "VICTORY_SDL_TRIGGER_RUMBLE",
+        )
+    })
+}
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
@@ -247,6 +262,14 @@ api! {
     get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     #[optional]
     set_hint_with_priority: c"SDL_SetHintWithPriority" => unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> bool,
+    // Every SDL3 has these three; without them no pad has trigger motors
+    // (`Api::has_trigger_motors`).
+    #[optional]
+    get_gamepad_properties: c"SDL_GetGamepadProperties" => unsafe extern "C" fn(Gamepad) -> u32,
+    #[optional]
+    get_boolean_property: c"SDL_GetBooleanProperty" => unsafe extern "C" fn(u32, *const c_char, bool) -> bool,
+    #[optional]
+    rumble_gamepad_triggers: c"SDL_RumbleGamepadTriggers" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
 }
 
 impl Api {
@@ -281,6 +304,22 @@ impl Api {
                 .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
         })?;
         Ok((api, path))
+    }
+
+    /// Whether SDL drives motors in the triggers of the pad, as it does on an
+    /// Xbox One or Series pad.
+    ///
+    /// # Safety
+    /// `gamepad` is open, and the caller is the thread that owns SDL.
+    unsafe fn has_trigger_motors(&self, gamepad: Gamepad) -> bool {
+        let (Some(properties), Some(boolean)) =
+            (self.get_gamepad_properties, self.get_boolean_property)
+        else {
+            return false;
+        };
+        // SAFETY: the caller's; a terminated name. SDL gives the default for
+        // no properties (0).
+        unsafe { boolean(properties(gamepad), CAP_TRIGGER_RUMBLE.as_ptr(), false) }
     }
 
     /// SDL's message for the last error on this thread.
@@ -327,6 +366,18 @@ fn is_playstation_pad_name(name: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
+/// Whether an open SDL gamepad is a PlayStation controller, by name or by
+/// `SDL_GetGamepadType` (`PS3 = 4`, `PS4 = 5`, `PS5 = 6`).
+fn is_playstation_pad(api: &Api, gamepad: Gamepad, name: &str) -> bool {
+    if is_playstation_pad_name(name) {
+        return true;
+    }
+    api.get_gamepad_type.is_some_and(|get_type| {
+        // SAFETY: the SDL thread owns this open gamepad.
+        matches!(unsafe { get_type(gamepad) }, 4..=6)
+    })
+}
+
 // SDL_GetGamepadType reports the original family for Steam virtual pads.
 // A type alone cannot distinguish a virtual pad from an ordinary SDL pad.
 fn steam_family(handle: u64, kind: c_int) -> Option<Sony> {
@@ -369,9 +420,9 @@ struct Snapshot {
 /// Between the thread and the source.
 struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
-    /// The motor speeds the title asked for last per slot (low, high) that
-    /// the thread has not sent yet.
-    rumble: Mutex<[Option<(u16, u16)>; PADS]>,
+    /// The motor speeds the title asked for last per slot that the thread has
+    /// not sent yet.
+    rumble: Mutex<[Option<Motors>; PADS]>,
 }
 
 /// The source: SDL's pads, the keyboard as with XInput.
@@ -405,7 +456,7 @@ impl Source for Sdl {
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        Box::new(move |slot, motors| lock(&shared.rumble)[slot] = Some(motors))
     }
 }
 
@@ -533,7 +584,40 @@ struct Pad {
     steam: Option<Sony>,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
-    rumble: Option<((u16, u16), Instant)>,
+    rumble: Option<(Motors, Instant)>,
+    triggers: TriggerMotors,
+}
+
+/// The motors in a pad's triggers. They are stopped apart from the body's: SDL
+/// keeps an end for each pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TriggerMotors {
+    /// The pad has none that are ours to drive.
+    None,
+    Still,
+    Running,
+}
+
+impl TriggerMotors {
+    /// Has `send` (left, right, for how many ms) set the speeds, where there
+    /// are motors to set or to stop. Whether SDL took them.
+    ///
+    /// A stop SDL refuses is sent once more, since no later request may come;
+    /// refused again, the motors run to the end of the last [`RUMBLE_HOLD_MS`].
+    fn set(&mut self, speeds: (u16, u16), mut send: impl FnMut(u16, u16, u32) -> bool) -> bool {
+        let stop = speeds == (0, 0);
+        match self {
+            TriggerMotors::None => return true,
+            TriggerMotors::Still if stop => return true,
+            _ => {}
+        }
+        *self = if stop { TriggerMotors::Still } else { TriggerMotors::Running };
+        if stop {
+            send(0, 0, 0) || send(0, 0, 0)
+        } else {
+            send(speeds.0, speeds.1, RUMBLE_HOLD_MS)
+        }
+    }
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -670,6 +754,10 @@ struct Thread<'a> {
     refused: Refused,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// SDL refused one of the trigger motors (said once).
+    trigger_rumble_refused: bool,
+    /// Drive trigger motors through SDL when the pad reports them (`XIAOHU_SDL_TRIGGER_RUMBLE`).
+    trigger_rumble_enabled: bool,
     /// Poll Steam Input PlayStation handles (only when `XIAOHU_DUALSENSE_HID_WITH_SDL=1`).
     track_steam: bool,
 }
@@ -692,6 +780,8 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         last_plug_scan: None,
         refused: Refused::default(),
         rumble_refused: false,
+        trigger_rumble_refused: false,
+        trigger_rumble_enabled: trigger_rumble_enabled(),
         track_steam: super::playstation::hid_with_sdl_enabled(),
     };
     // The first poll sees the pads there are.
@@ -778,14 +868,22 @@ impl Thread<'_> {
             self.refused.opened(id);
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
-            let playstation = is_playstation_pad_name(&name);
+            let playstation = is_playstation_pad(&self.api, gamepad, &name);
+            // A PlayStation pad's triggers are the HID reader's (`super::playstation`),
+            // whatever SDL says of one it reads instead.
+            // SAFETY: the SDL thread owns this open gamepad.
+            let trigger_motors = self.trigger_rumble_enabled
+                && !playstation
+                && unsafe { self.api.has_trigger_motors(gamepad) };
+            tracing::info!(slot, trigger_motors, "host pads: connected: {name}");
             let steam = if self.track_steam {
                 read_steam_family(&self.api, gamepad)
             } else {
                 None
             };
             let raw = Raw::read(&self.api, gamepad, playstation);
+            // What was asked of the slot until now was meant for the pad before.
+            lock(&self.shared.rumble)[slot] = None;
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
@@ -794,6 +892,11 @@ impl Thread<'_> {
                 steam,
                 raw,
                 rumble: None,
+                triggers: if trigger_motors {
+                    TriggerMotors::Still
+                } else {
+                    TriggerMotors::None
+                },
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -844,7 +947,8 @@ impl Thread<'_> {
     }
 
     /// Sends the speeds the title asked for, and again those held (a request
-    /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
+    /// for an empty slot is dropped, as XInput's fails); 0, 0 stops the body's
+    /// motors or the triggers'.
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
         for (slot, pad) in self.pads.iter_mut().enumerate() {
@@ -854,11 +958,11 @@ impl Thread<'_> {
             let held = pad
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
-                .map(|(speeds, _)| speeds);
-            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
+                .map(|(motors, _)| motors);
+            let Some(motors @ Motors { low, high, triggers }) = asked[slot].or(held) else {
                 continue;
             };
-            let stop = speeds == (0, 0);
+            let stop = (low, high) == (0, 0);
             // SAFETY: an open gamepad.
             let sent = unsafe {
                 (self.api.rumble_gamepad)(
@@ -876,7 +980,28 @@ impl Thread<'_> {
                     self.api.error()
                 );
             }
-            pad.rumble = (!stop).then(|| (speeds, Instant::now()));
+            if !crate::xbox_triggers::owns_slot(slot) {
+                let sent = pad.triggers.set(triggers, |left, right, ms| {
+                    self.api.rumble_gamepad_triggers.is_some_and(|rumble| {
+                        // SAFETY: an open gamepad.
+                        unsafe { rumble(pad.gamepad, left, right, ms) }
+                    })
+                });
+                if !sent && !self.trigger_rumble_refused {
+                    self.trigger_rumble_refused = true;
+                    tracing::warn!(
+                        slot,
+                        "host pads: SDL refused a rumble of the triggers: {}",
+                        self.api.error()
+                    );
+                }
+            }
+            let held_motors = if pad.triggers == TriggerMotors::None {
+                Motors { triggers: (0, 0), ..motors }
+            } else {
+                motors
+            };
+            pad.rumble = (held_motors != Motors::default()).then(|| (held_motors, Instant::now()));
         }
     }
 
@@ -1044,12 +1169,14 @@ mod tests {
             get_gamepad_button: button,
             get_gamepad_axis: axis, rumble_gamepad: rumble,
             steam_handle: None, get_gamepad_type: None, set_hint_with_priority: None,
+            get_gamepad_properties: None, get_boolean_property: None, rumble_gamepad_triggers: None,
         };
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
         let mut thread = Thread {
             api, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
             last_plug_scan: None,
             refused: Refused::default(), rumble_refused: false,
+            trigger_rumble_refused: false, trigger_rumble_enabled: false,
             track_steam: false,
         };
         CONNECTED.with_borrow_mut(|v| *v = vec![21]);
@@ -1134,12 +1261,14 @@ mod tests {
             get_gamepad_button: button,
             get_gamepad_axis: axis, rumble_gamepad: rumble,
             steam_handle: None, get_gamepad_type: None, set_hint_with_priority: None,
+            get_gamepad_properties: None, get_boolean_property: None, rumble_gamepad_triggers: None,
         };
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
         let mut thread = Thread {
             api, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
             last_plug_scan: None,
             refused: Refused::default(), rumble_refused: false,
+            trigger_rumble_refused: false, trigger_rumble_enabled: false,
             track_steam: false,
         };
         let start = Instant::now();
@@ -1343,12 +1472,15 @@ mod tests {
             get_gamepad_button: button, get_gamepad_axis: axis, rumble_gamepad: rumble,
             steam_handle: Some(steam_handle), get_gamepad_type: Some(gamepad_type),
             set_hint_with_priority: None,
+            get_gamepad_properties: None, get_boolean_property: None,
+            rumble_gamepad_triggers: None,
         };
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
         let mut thread = Thread {
             api, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
             last_plug_scan: None,
             refused: Refused::default(), rumble_refused: false,
+            trigger_rumble_refused: false, trigger_rumble_enabled: false,
             track_steam: true,
         };
         CONNECTED.with_borrow_mut(|v| *v = vec![24]);
@@ -1361,5 +1493,176 @@ mod tests {
         thread.tick();
         assert_eq!(lock(&shared.pads)[0].unwrap().steam, None);
         thread.stop();
+    }
+
+    /// The title's trigger levels reach the triggers of the pads SDL knows
+    /// motors of, and no other pad's: they are held, stopped apart from the
+    /// body's, and gone with the pad.
+    #[test]
+    fn trigger_motors_run_on_pads_that_have_them_and_stop_apart_from_the_body() {
+        use std::cell::{Cell, RefCell};
+        /// An Xbox Series pad, an Xbox 360 pad, a DualSense that SDL reads, and
+        /// the Series pad that comes in the first one's place.
+        const SERIES: u32 = 31;
+        const X360: u32 = 32;
+        const DUALSENSE: u32 = 33;
+        const NEXT_SERIES: u32 = 34;
+        type Sent = (u32, u16, u16, u32);
+        thread_local! {
+            static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+            static BODY: RefCell<Vec<Sent>> = const { RefCell::new(Vec::new()) };
+            static TRIGGERS: RefCell<Vec<Sent>> = const { RefCell::new(Vec::new()) };
+            static REFUSALS: Cell<u32> = const { Cell::new(0) };
+        }
+        unsafe extern "C" fn version() -> c_int { 3_004_020 }
+        unsafe extern "C" fn noop() {}
+        unsafe extern "C" fn hint(_: *const c_char, _: *const c_char) -> bool { true }
+        unsafe extern "C" fn init(_: u32) -> bool { true }
+        unsafe extern "C" fn text() -> *const c_char { std::ptr::null() }
+        unsafe extern "C" fn free(_: *mut c_void) {}
+        unsafe extern "C" fn events(_: bool) {}
+        unsafe extern "C" fn gamepads(count: *mut c_int) -> *mut u32 {
+            CONNECTED.with_borrow_mut(|ids| {
+                // SAFETY: the wrapper passes valid space for the count.
+                unsafe { *count = ids.len() as c_int };
+                ids.as_mut_ptr()
+            })
+        }
+        // Fake handles are IDs; no stub dereferences them.
+        fn id(pad: Gamepad) -> u32 { pad.addr() as u32 }
+        unsafe extern "C" fn open(id: u32) -> Gamepad {
+            std::ptr::without_provenance_mut(id as usize)
+        }
+        unsafe extern "C" fn close(_: Gamepad) {}
+        unsafe extern "C" fn connected(pad: Gamepad) -> bool {
+            CONNECTED.with_borrow(|ids| ids.contains(&id(pad)))
+        }
+        unsafe extern "C" fn name(_: Gamepad) -> *const c_char { std::ptr::null() }
+        // SDL_GAMEPAD_TYPE_XBOX360 (2), _XBOXONE (3) and _PS5 (6).
+        unsafe extern "C" fn gamepad_type(pad: Gamepad) -> c_int {
+            match id(pad) {
+                X360 => 2,
+                DUALSENSE => 6,
+                _ => 3,
+            }
+        }
+        unsafe extern "C" fn button(_: Gamepad, _: c_int) -> bool { false }
+        unsafe extern "C" fn axis(_: Gamepad, _: c_int) -> i16 { 0 }
+        unsafe extern "C" fn body(pad: Gamepad, low: u16, high: u16, ms: u32) -> bool {
+            BODY.with_borrow_mut(|sent| sent.push((id(pad), low, high, ms)));
+            true
+        }
+        // The pad's ID stands for its properties. The DualSense claims motors too.
+        unsafe extern "C" fn properties(pad: Gamepad) -> u32 { id(pad) }
+        unsafe extern "C" fn property(of: u32, name: *const c_char, default: bool) -> bool {
+            // SAFETY: the caller's terminated name.
+            if unsafe { CStr::from_ptr(name) } != c"SDL.joystick.cap.trigger_rumble" {
+                return default;
+            }
+            of != X360
+        }
+        unsafe extern "C" fn triggers(pad: Gamepad, left: u16, right: u16, ms: u32) -> bool {
+            TRIGGERS.with_borrow_mut(|sent| sent.push((id(pad), left, right, ms)));
+            REFUSALS.replace(REFUSALS.get().saturating_sub(1)) == 0
+        }
+        let api = Api {
+            get_version: version, set_main_ready: noop, set_hint: hint, init,
+            quit: noop, get_error: text, free,
+            set_joystick_events_enabled: events, set_gamepad_events_enabled: events,
+            update_gamepads: noop, get_gamepads: gamepads, open_gamepad: open,
+            close_gamepad: close, gamepad_connected: connected, get_gamepad_name: name,
+            get_gamepad_button: button, get_gamepad_axis: axis, rumble_gamepad: body,
+            steam_handle: None, get_gamepad_type: Some(gamepad_type),
+            set_hint_with_priority: None,
+            get_gamepad_properties: Some(properties),
+            get_boolean_property: Some(property),
+            rumble_gamepad_triggers: Some(triggers),
+        };
+        let shared = Arc::new(Shared {
+            pads: Mutex::new([None; PADS]),
+            rumble: Mutex::new([None; PADS]),
+        });
+        let mut thread = Thread {
+            api,
+            shared: &shared,
+            pads: [const { None }; PADS],
+            changes: [0; PADS],
+            last_plug_scan: None,
+            refused: Refused::default(),
+            rumble_refused: false,
+            trigger_rumble_refused: false,
+            trigger_rumble_enabled: true,
+            track_steam: false,
+        };
+        // The levels as the hub hands them on.
+        let mut ask = Sdl {
+            shared: shared.clone(),
+            packets: Packets::default(),
+            steam: [None; PADS],
+        }
+        .rumbler();
+        let both = |low, high, left, right| Motors {
+            low,
+            high,
+            triggers: (left, right),
+        };
+        let sent = || (BODY.take(), TRIGGERS.take());
+
+        CONNECTED.set(vec![SERIES, X360, DUALSENSE]);
+        thread.tick();
+        assert_eq!(sent(), (vec![], vec![]), "nothing was asked");
+
+        // All four levels, on the pad that has four motors.
+        for slot in 0..3 {
+            ask(slot, both(1, 2, 3, 4));
+        }
+        thread.tick();
+        let on_every_body = [SERIES, X360, DUALSENSE]
+            .map(|pad| (pad, 1, 2, RUMBLE_HOLD_MS))
+            .to_vec();
+        assert_eq!(sent(), (on_every_body, vec![(SERIES, 3, 4, RUMBLE_HOLD_MS)]));
+
+        // The body stops, the triggers go on, and are sent again before SDL ends them.
+        for slot in 1..3 {
+            ask(slot, Motors::default());
+        }
+        ask(0, both(0, 0, 3, 4));
+        thread.tick();
+        sent();
+        let last_sent = |thread: &mut Thread, at| {
+            thread.pads[0].as_mut().unwrap().rumble.as_mut().expect("held").1 = at;
+        };
+        last_sent(&mut thread, Instant::now() + Duration::from_secs(60));
+        thread.tick();
+        assert_eq!(sent(), (vec![], vec![]), "not due yet");
+        last_sent(
+            &mut thread,
+            Instant::now()
+                .checked_sub(RUMBLE_RESEND)
+                .expect("a second of uptime"),
+        );
+        thread.tick();
+        assert_eq!(sent().1, [(SERIES, 3, 4, RUMBLE_HOLD_MS)]);
+
+        // A refused stop is sent once more, and a pad that is still is left alone.
+        ask(0, Motors::default());
+        REFUSALS.set(1);
+        thread.tick();
+        assert_eq!(sent().1, [(SERIES, 0, 0, 0); 2]);
+        assert!(thread.pads[0].as_ref().unwrap().rumble.is_none(), "nothing is held");
+        ask(0, both(5, 0, 0, 0));
+        thread.tick();
+        assert_eq!(sent(), (vec![(SERIES, 5, 0, RUMBLE_HOLD_MS)], vec![]));
+
+        // What was asked of a pad does not go to the one that comes in its place.
+        ask(0, both(1, 2, 3, 4));
+        CONNECTED.set(vec![NEXT_SERIES]);
+        thread.last_plug_scan = None;
+        thread.tick();
+        assert_eq!(thread.pads[0].as_ref().unwrap().id, NEXT_SERIES);
+        assert_eq!(sent(), (vec![], vec![]));
+        ask(0, both(0, 0, 0, 9));
+        thread.tick();
+        assert_eq!(sent().1, [(NEXT_SERIES, 0, 9, RUMBLE_HOLD_MS)]);
     }
 }

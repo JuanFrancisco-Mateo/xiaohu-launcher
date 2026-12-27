@@ -165,7 +165,7 @@ fn replay() {
     let pass = make(&device, &source, set).expect("the passes");
     let given = PLANES.map(|format| texture(&device, size, format));
     let lengths = texture(&device, halved, DXGI_FORMAT_R32_FLOAT);
-    let textures = Textures::make(&device, size, true).expect("a history");
+    let textures = Textures::make(&device, size, true, false).expect("a history");
     let noise = textures.noise.as_ref().expect("made for strong");
     let (upload, upload_at) =
         buffer(&device, 4 * room(size) + room(halved), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -279,10 +279,12 @@ fn replay() {
                 known: frame.known,
                 mode,
                 camera: frame.camera,
+                rays: 0,
+                grid: 2,
             };
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetComputeRootSignature(&pass.root);
-            list.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+            list.SetComputeRoot32BitConstants(0, set.constants(), (&raw const constants).cast(), 0);
             let tables = if quick { VIEWS } else { VIEWS - 1 };
             for table in 0..tables {
                 list.SetComputeRootDescriptorTable(1 + table as u32, gpu(old * VIEWS + table));

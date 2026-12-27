@@ -9,13 +9,18 @@
 //! What a step can set: `stabilise` (off, notch, temporal, on, strong),
 //! `fg_hold` (`crate::reflex::hold`: 0 off, 1 on, or a target in ms),
 //! `hold_rule` (old, new: how that hold answers a card that stood),
+//! `limit_at_tick` (0, 1, auto, alone: `XIAOHU_LIMIT_AT_TICK`),
 //! `calm` (`crate::refl_calm`: 0 off, 1 on, 2 on but unseen, 3 strong, 4 to 9
-//! trials of it), `calm_fast` (0, 1: which set of its passes, the picture is
+//! trials of it), `refl` (normal, better, best, reconstructed: `crate::reflections`, what of it
+//! can change while the title runs), `refl_feed` (calm, moving, rays: what
+//! Ray Reconstruction gets of them, `crate::refl_calm::raw`), `calm_fast` (0, 1: which set of its passes, the picture is
 //! the same), `light` (`crate::gi_fresh`: 0 off, 1 on, 2 for longer),
 //! `even_all`, `even_keep`, `even_mvfg`, `even_follow`, `even_missed`,
-//! `even_ahead` and `fg_auto` (on,
+//! `even_ahead`, `even_back`, `even_rest` (1: a rest begins,
+//! `crate::dlssfg::SlowPresents`) and `fg_auto` (on,
 //! off: `XIAOHU_FG_EVEN_ALL` and so on, and `XIAOHU_FG_AUTO`,
 //! `crate::dlssfg::ask_live`),
+//! `upload_hold` (0, 1: `XIAOHU_UPLOAD_HEAP_HOLD`, `crate::live_words`),
 //! `mvfg` (0, 1: `crate::mvfg`'s finer form, `XIAOHU_MVFG_FINE`),
 //! `mvfg_fewer` (0, 1: its passes put together, `XIAOHU_MVFG_FEWER_PASSES`),
 //! `reflections` (record: the menu's Record Reflections,
@@ -30,16 +35,20 @@
 //! Work left out of single frames (`crate::rests`): `rest_sky_cube`,
 //! `rest_sky_ambient`, `rest_local_contrast`, `rest_colour_table` (0, 1) and
 //! `surface_cells` (`crate::cache_turns`: 24 to 255, 0 off); `litecache`
-//! (on, off: `crate::lite_cache`); `let_go_joined` (0, 1: `XIAOHU_LET_GO_JOINED`,
+//! (on, off: `crate::lite_cache`); `lean_recorder` (0, 1: `crate::live_words`); `let_go_joined` (0, 1: `XIAOHU_LET_GO_JOINED`,
 //! `crate::barriers::let_go`); `long_first` (0, 1: `XIAOHU_LONG_FIRST`,
 //! `crate::long_first`); `bar_clear` (0, 1: `XIAOHU_CLEAR_BARS_ONLY`,
 //! `crate::planes`); `fg_beside` (0, or a list from 2 to 200: `XIAOHU_FG_BESIDE`,
 //! `crate::dlssfg`); `small`, `record_first`, `thin_light`, `overlap` and `copy_early` (1,
-//! 0: `crate::live_words`), and so `staging_keep`; `bus_beside` (0 to 3), `bus_up` and `bus_down` (0, 1:
+//! 0: `crate::live_words`), and so `staging_keep` and `skip_zeros`; for few
+//! cores, each with its switch on, `rec_fast`, `lane_near`, `record_ahead`, `title_clwb`, `ray_scene`,
+//! `queue_turn`, `world_on_time`, `bursts` and `light_first` (0, 1: `xiaohu_core::few_cores::live`); `bus_beside` (0 to 3), `bus_up` and `bus_down` (0, 1:
 //! `XIAOHU_BUS_BESIDE`, `crate::host::bus_beside`); `tex_arena` (0, 1:
 //! `XIAOHU_TEX_ARENA_ON_CARD`, `crate::texevents`); `lanes` (0, 1, or lanes by name:
 //! `crate::lanes`), `lane_guard` (0, tell, 1: `crate::lane_guard`); `tune` (0, 1:
-//! `XIAOHU_TUNE`, `crate::tuner`). For measuring only: `zero_fill` (1, 0:
+//! `XIAOHU_TUNE`, `crate::tuner`); `builds_beside` (0, 1: `XIAOHU_BUILDS_BESIDE`,
+//! `crate::builds_beside`); `feed` and `feed_stays` (0, 1: `XIAOHU_REFLEX_FEED`,
+//! `crate::reflex::feed`). For measuring only: `zero_fill` (1, 0:
 //! `crate::discard_zero::ask_fill`, the picture may be wrong at 0).
 
 use std::sync::Mutex;
@@ -121,11 +130,16 @@ pub(crate) fn take(what: &str, value: &str) -> bool {
         }
         "fg_hold" => crate::reflex::hold::ask(value),
         "hold_rule" => crate::reflex::hold::ask_rule(value),
+        "limit_at_tick" => crate::reflex::start::ask(value),
+        "feed" => crate::reflex::feed::ask(value),
+        "feed_stays" => crate::reflex::feed::ask_stays(value),
         "calm" => {
             let Ok(mode @ 0..=9) = value.parse() else { return false };
             crate::refl_calm::ask_number(mode);
             true
         }
+        "refl" => crate::reflections::ask_by_name(value),
+        "refl_feed" => crate::refl_calm::raw::ask_feed(value),
         #[cfg(feature = "diagnostics")]
         "calm_fast" => {
             let Ok(quick @ 0..=1) = value.parse::<u8>() else { return false };
@@ -164,7 +178,8 @@ pub(crate) fn take(what: &str, value: &str) -> bool {
             crate::passrec::ask(value == "on");
             true
         }
-        "even_all" | "even_keep" | "even_mvfg" | "even_missed" | "even_follow" | "even_ahead" | "fg_auto" => crate::dlssfg::ask_live(what, value),
+        "even_all" | "even_keep" | "even_mvfg" | "even_missed" | "even_follow" | "even_ahead" | "even_back" | "even_rest"
+        | "fg_auto" => crate::dlssfg::ask_live(what, value),
         "brain" | "rest" | "hold" | "gear" | "detail" | "unseen" | "tight" | "three" | "block" | "neural" => {
             crate::brain::ask_word(what, value)
         }
@@ -177,6 +192,7 @@ pub(crate) fn take(what: &str, value: &str) -> bool {
         }
         "gi_fast" => value.parse().is_ok_and(crate::gi_fill::ask),
         "let_go_joined" => crate::barriers::let_go::ask(value),
+        "no_access_full" => crate::barriers::ask_no_access_full(value),
         "long_first" => crate::long_first::ask(value),
         "bar_clear" => {
             let Ok(bars @ 0..=1) = value.parse::<u8>() else { return false };
@@ -189,9 +205,11 @@ pub(crate) fn take(what: &str, value: &str) -> bool {
             true
         }
         "zero_fill" => crate::discard_zero::ask_fill(value),
+        "upload_hold" => crate::live_words::ask(what, value),
         "queue_beside" | "queue_sends" | "queue_title" | "queue_empty" | "queue_ranges" | "queue_one" => {
             crate::queue_beside::ask(what, value)
         }
+        "builds_beside" => crate::builds_beside::ask(value),
         "lanes" => crate::lanes::ask(value),
         "lane_guard" => crate::lane_guard::ask(value),
         "fg_beside" => crate::dlssfg::ask_live(what, value),
@@ -199,11 +217,14 @@ pub(crate) fn take(what: &str, value: &str) -> bool {
         "tex_arena" => crate::texevents::ask_arena(value),
         "group_vote" => crate::group_vote::ask(value),
         "tune" => crate::tuner::ask_word(value),
-        "small" | "record_first" | "thin_light" | "overlap" | "copy_early" | "staging_keep" => {
+        "small" | "record_first" | "thin_light" | "overlap" | "copy_early" | "staging_keep" | "skip_zeros" => {
             crate::live_words::ask(what, value)
         }
+        "rec_fast" | "lane_near" | "record_ahead" | "title_clwb" | "ray_scene" | "queue_turn" | "world_on_time"
+        | "bursts" | "light_first" => crate::live_words::ask(what, value),
         "fuse_groups" => crate::fuse_groups::ask(value),
         "fill_waits" => crate::fill_waits::ask(value),
+        "lean_recorder" => crate::live_words::ask(what, value),
         _ => crate::rests::ask_by_word(what, value) || crate::twin_late::ask_live(what, value),
     }
 }

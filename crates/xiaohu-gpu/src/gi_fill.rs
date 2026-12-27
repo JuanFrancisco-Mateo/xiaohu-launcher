@@ -633,7 +633,8 @@ fn asked_set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
     *SET.get_or_init(|| {
         let skip = xiaohu_core::switch::on_either("XIAOHU_GI_FILL_SKIP", "VICTORY_GI_FILL_SKIP");
-        let quick = xiaohu_core::switch::on_either("XIAOHU_GI_FILL_FAST", "VICTORY_GI_FILL_FAST")
+        // (Not in this crate's own tests: they name each set themselves.)
+        let quick = xiaohu_core::switch::asked_either("XIAOHU_GI_FILL_FAST", "VICTORY_GI_FILL_FAST").unwrap_or(!cfg!(test))
             || crate::roomy_card::on(crate::roomy_card::Item::GiFill);
         let set = set_from(skip, quick);
         tracing::info!(
@@ -709,7 +710,7 @@ fn sets_ahead(plan: &str, now: Set) -> Vec<Set> {
     }
 }
 
-/// Whether a quick set runs (`XIAOHU_GI_FILL_FAST=1` or `XIAOHU_GI_FILL_SKIP=1`, both default OFF): the fill of the
+/// Whether a quick set runs (`XIAOHU_GI_FILL_FAST`, default ON, or `XIAOHU_GI_FILL_SKIP=1`, default OFF): the fill of the
 /// diffuse and the specular light in one dispatch, and the speck removal, by shaders with the same sums and less work
 /// ([`QUICK`]). Where one cannot be made or does not fit (another `XIAOHU_GI_FILL_RADIUS`, no specular image), the plain
 /// passes run.

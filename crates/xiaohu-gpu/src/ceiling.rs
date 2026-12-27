@@ -14,7 +14,8 @@
 //! for the lock until after it has let it go ([`raise`]), never more, and is
 //! below normal for all the rest of its work (reading, unpacking, detiling).
 //!
-//! - `0` (default): nothing changes, no priority is asked for or set.
+//! - `0` (default): nothing changes, no priority is asked for or set. Unset,
+//!   `XIAOHU_FEW_CORES_LOCKS` makes it `2` where the game has few cores.
 //! - `1`: the threads that land streamed textures.
 //! - `2`: also those that make heaps ahead, those that let host objects go, and
 //!   the one that resolves a heap's buffer views before the world's first frame.
@@ -58,7 +59,12 @@ fn level_of(value: Option<&OsStr>) -> u8 {
 /// The level asked for, read once.
 pub(crate) fn level() -> u8 {
     static LEVEL: OnceLock<u8> = OnceLock::new();
-    *LEVEL.get_or_init(|| level_of(std::env::var_os(SWITCH).as_deref()))
+    *LEVEL.get_or_init(|| {
+        let asked = std::env::var_os(SWITCH);
+        let few = asked.is_none()
+            && xiaohu_core::few_cores::few(xiaohu_core::few_cores::Group::Locks).is_some();
+        if few { 2 } else { level_of(asked.as_deref()) }
+    })
 }
 
 thread_local! {

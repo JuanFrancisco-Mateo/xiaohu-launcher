@@ -1994,10 +1994,11 @@ mod tests {
             std::fs::write(&file, settings).unwrap();
             fingerprint(KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))))
         };
-        let off = key("");
-        let on = key("XIAOHU_SUN_TILE_PACK=1");
+        // (on unless somebody says no)
+        let on = key("");
+        let off = key("XIAOHU_SUN_TILE_PACK=0");
         assert_ne!(off, on);
-        assert_eq!(off, key("XIAOHU_SUN_TILE_PACK=0"));
+        assert_eq!(on, key("XIAOHU_SUN_TILE_PACK=1"));
         assert_eq!(off, key("XIAOHU_SUN_TILE_PACK=off"));
         assert_eq!(off, key("VICTORY_SUN_TILE_PACK=0"));
         assert_eq!(off, key("XIAOHU_SUN_TILE_PACK=0\nVICTORY_SUN_TILE_PACK=1"));

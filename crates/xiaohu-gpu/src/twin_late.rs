@@ -49,6 +49,11 @@ impl Live {
         crate::perf_flags::env_bool_default_off_with_alias(&self.set, name, alias, label);
     }
 
+    /// [`Live::init`] of a switch that is on where nobody has said anything.
+    pub(crate) fn init_on(&self, name: &str, alias: &str, label: &str) {
+        crate::perf_flags::env_bool_on_but_in_tests(&self.set, name, alias, label);
+    }
+
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(crate) fn ask(&self, on: bool) {
         self.asked.store(1 + u8::from(on), Relaxed);

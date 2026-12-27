@@ -462,11 +462,14 @@ fn taken() -> u64 {
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it. A change of the title's own settings that waits for the reset is
+/// asked for here too ([`crate::framereset`]).
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && (taken != asked_for() || own_scale_pending(upscaler_of(taken))) {
+    let asked =
+        request != 0 && taken != NOT_TAKEN && (taken != asked_for() || own_scale_pending(upscaler_of(taken)));
+    if !crate::framereset::frame_begins(asked) && asked {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -3150,7 +3153,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     let precreate_job = if crate::perf_flags::dlss_precreate()
         && ctx.fsr.is_none()
         && ctx.xess.is_none()
-        && !crate::dlss_rr::switch_requested()
+        && !crate::dlss_rr::shadows_requested()
         && NGX.get().is_some()
     {
         precreate_shape(
@@ -3224,10 +3227,12 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
     }
     // SAFETY: the title's slot, holding what `create_context` wrote.
     let ctx = if context.is_null() { std::ptr::null_mut() } else { unsafe { context.read() } };
+    let mut dlss = upscaler() == DLSS;
     if !ctx.is_null() {
         // SAFETY: made by `create_context`, alive until the title destroys
         // it.
         let ctx = unsafe { &*ctx.cast::<Context>() };
+        dlss = ctx.fsr.is_none() && ctx.xess.is_none();
         if let Some(fsr) = &ctx.fsr
             && let Some(code) = crate::fsr::query(fsr, desc)
         {
@@ -3250,7 +3255,10 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            let count = jitter_phase_count(render, display);
+            let mut count = jitter_phase_count(render, display);
+            if min_phases_enabled() {
+                count = count.max(least_phases(dlss, crate::dlss_rr::ready()));
+            }
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -3301,6 +3309,35 @@ fn jitter_phase_count(render: u32, display: u32) -> i32 {
     }
     let ratio = f64::from(display) / f64::from(render);
     (8.0 * ratio * ratio).ceil().clamp(1.0, f64::from(i32::MAX)) as i32
+}
+
+/// Opt-in `XIAOHU_DLSS_MIN_PHASES` / `VICTORY_DLSS_MIN_PHASES` (default off):
+/// enforces NVIDIA's minimum jitter phase count (16 for DLSS SR, 32 for RR).
+fn min_phases_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = reactive_and_lock_tests::MIN_PHASES_OVERRIDE.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_DLSS_MIN_PHASES",
+        "VICTORY_DLSS_MIN_PHASES",
+        "DLSS: enforce NVIDIA minimum jitter phase counts (16 SR / 32 RR)",
+    )
+}
+
+/// The fewest jitter positions the upscaler is to get, whatever the ratio:
+/// NVIDIA asks for "at least 16 jitter phases" (DLSS Programming Guide
+/// 310.6.0, section 2.2) and, for ray reconstruction, for "many more jitter
+/// positions (at least 32)" (DLSS-RR Integration Guide, section 3.6). FSR
+/// and XeSS name none.
+fn least_phases(dlss: bool, ray_reconstruction: bool) -> i32 {
+    match (dlss, ray_reconstruction) {
+        (false, _) => 1,
+        (true, false) => 16,
+        (true, true) => 32,
+    }
 }
 
 fn once_unknown(call: &str, kind: u64) {
@@ -3774,7 +3811,7 @@ fn make_rr_feature(
             host.log_video_memory(when);
         }
     };
-    memory("right before the DLSS Ray Reconstruction (shadows) feature is made");
+    memory("right before the DLSS Ray Reconstruction feature is made");
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let mut result = unsafe { (ngx.create)(list, NGX_FEATURE_RAY_RECONSTRUCTION, params, &mut handle) };
     if quality == 4 && (!succeeded(result) || handle.is_null()) {
@@ -3788,11 +3825,11 @@ fn make_rr_feature(
             quality = 2;
             result = retry;
             tracing::info!(
-                "DLSS Ray Reconstruction (shadows): PerfQualityValue=4 (UltraQuality) refused by DLL; fell back to MaxQuality (2) at Ultra Quality render size"
+                "DLSS Ray Reconstruction: PerfQualityValue=4 (UltraQuality) refused by DLL; fell back to MaxQuality (2) at Ultra Quality render size"
             );
         }
     }
-    memory("right after the DLSS Ray Reconstruction (shadows) feature is made");
+    memory("right after the DLSS Ray Reconstruction feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
@@ -3808,7 +3845,7 @@ fn make_rr_feature(
         roughness_packed,
         model = %crate::dlss_rr::model_summary(),
         flags = format_args!("{flags:#x}"),
-        "DLSS Ray Reconstruction (shadows): feature made"
+        "DLSS Ray Reconstruction: feature made"
     );
     Some(Feature {
         handle: handle as usize,
@@ -4105,8 +4142,9 @@ fn ensure_feature(
 ) -> Option<Arc<Feature>> {
     let (feature, made_here) = find_or_make(&ctx.feature, &LOCK, asked, create, |shape, prev| {
         // Keep exact stock immediate-remake behaviour when XIAOHU_DLSS_RR_SHADOWS is off;
-        // only apply FeatureRemake settling when RR shadows was requested.
-        let may_make = if crate::dlss_rr::switch_requested() {
+        // only apply FeatureRemake settling when RR shadows was requested. (For the
+        // reflections it has to be there in the very dispatch Ray Reconstruction stops at.)
+        let may_make = if crate::dlss_rr::shadows_requested() {
             let mut remake = ctx.sr_remake.lock().unwrap_or_else(|e| e.into_inner());
             remake.ready_to_make(
                 (shape.render, shape.output, shape.auto_exposure, shape.preset),
@@ -4366,7 +4404,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        let exposure = input(list, exposure);
+        let exposure_res = input_resource(list, exposure);
+        let exposure = exposure_res.map(Interface::as_raw);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -4384,9 +4423,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let (pre_exp, dt_ms) = sanitize_scalars(pre_exposure, frame_ms);
         let mut sanitized_color: Option<ID3D12Resource> = None;
 
-        // Opt-in shadows-only NVIDIA DLSS Ray Reconstruction (`XIAOHU_DLSS_RR_SHADOWS=1`).
-        // Off by default; skipped immediately when off or refused/turned off by the VRAM guard.
-        if crate::dlss_rr::ready() {
+        // Opt-in NVIDIA DLSS Ray Reconstruction (`XIAOHU_DLSS_RR_SHADOWS=1`, or the reflections at
+        // `XIAOHU_REFL_RAYS_HIGH=3`). Off by default; skipped immediately when off or
+        // refused/turned off by the VRAM guard.
+        if crate::dlss_rr::switch_requested() && crate::dlss_rr::given_up() {
+            let idle = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(idle);
+        }
+        if crate::dlss_rr::ready() && crate::dlss_rr::due() {
             let rr_preset = crate::dlss_rr::active_rr_preset();
             let rr_fits_now = {
                 let slot = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner());
@@ -4449,7 +4493,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             old.as_ref(),
                             now,
                             REMAKE_SETTLE,
-                            "DLSS Ray Reconstruction (shadows)",
+                            "DLSS Ray Reconstruction",
                             wanted_render,
                             upscale,
                         ) {
@@ -4480,7 +4524,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 if let Some(rr_feature) = rr_feature {
                     if sanitized_color.is_none() {
                         sanitized_color =
-                            crate::upscale_sanitize::record(list, state, color_res, render, pre_exp, "DLSS");
+                            crate::upscale_sanitize::record(list, state, color_res, exposure_res, render, pre_exp, "DLSS");
                     }
                     let color_raw = sanitized_color.as_ref().map_or(color_res.as_raw(), Interface::as_raw);
                     crate::cardzones::own(list, CARD_UPSCALING);
@@ -4514,7 +4558,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular_albedo.as_raw());
                         map.set_resource(c"GBuffer.Normals", guides.normals_roughness.as_raw());
                         map.set_resource(c"GBuffer.Roughness", std::ptr::null_mut());
-                        map.set_resource(c"DLSSD.SpecularHitDistance", std::ptr::null_mut());
+                        map.set_resource(c"DLSSD.SpecularHitDistance", guides.lengths());
                         map.set_resource(c"GBuffer.SpecularMvec", std::ptr::null_mut());
                         map.set_u32(c"DLSS.Input.DiffuseAlbedo.Subrect.Base.X", 0);
                         map.set_u32(c"DLSS.Input.DiffuseAlbedo.Subrect.Base.Y", 0);
@@ -4538,9 +4582,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         (result, rr_reset)
                     };
                     state.after_foreign(list);
-                    list.hold(Box::new((rr_feature, guides._held)));
+                    list.hold(Box::new((rr_feature, guides._held, guides.reflections)));
                     if succeeded(result) {
                         crate::dlss_rr::record_path_taken(true);
+                        if crate::dlss_rr::sr_may_go() {
+                            let idle = std::mem::replace(
+                                &mut *ctx.feature.lock().unwrap_or_else(|e| e.into_inner()),
+                                Slot::Empty,
+                            );
+                            if matches!(idle, Slot::Made(..)) {
+                                tracing::info!(
+                                    "DLSS: its feature is let go, Ray Reconstruction has stood in for it for a while and the card's memory is short; made anew when it is needed"
+                                );
+                            }
+                            // (Lists that used it hold their share until they have run.)
+                            drop(idle);
+                        }
                         crate::dlss_rr::log_first_evaluation(rr_preset, render, upscale);
                         EVALUATED.fetch_add(1, Relaxed);
                         RESETS.fetch_add(u64::from(rr_reset), Relaxed);
@@ -4573,7 +4630,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     // Guide conversion already bound our compute pipeline/heap on `list`;
                     // keep the pinned guide textures alive and reset host state before SR fallback.
                     state.after_foreign(list);
-                    list.hold(Box::new(guides._held));
+                    list.hold(Box::new((guides._held, guides.reflections)));
                 }
             }
         }
@@ -4604,7 +4661,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let create = SrShape { render: wanted_render, output: upscale, auto_exposure, preset: wanted_preset };
         let Some(feature) = ensure_feature(ngx, ctx, list, state, asked, create) else { return };
         if sanitized_color.is_none() {
-            sanitized_color = crate::upscale_sanitize::record(list, state, color_res, render, pre_exp, "DLSS");
+            sanitized_color = crate::upscale_sanitize::record(list, state, color_res, exposure_res, render, pre_exp, "DLSS");
         }
         let color = sanitized_color.as_ref().map_or(color_res.as_raw(), Interface::as_raw);
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
@@ -5932,6 +5989,61 @@ mod reactive_and_lock_tests {
         ] {
             assert_eq!(given(name), Some(value), "{name}");
         }
+    }
+
+    thread_local! {
+        pub(super) static MIN_PHASES_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// What the title is told, from its query to the answer: NVIDIA's least
+    /// counts where the ratio gives fewer, for DLSS alone, behind the opt-in
+    /// switch.
+    #[test]
+    fn dlss_gets_at_least_the_jitter_positions_nvidia_asks_for() {
+        use super::{Context, FeatureRemake};
+        use std::ffi::c_void;
+        use std::sync::atomic::AtomicU64;
+        for (render, display, [fsr, sr, rr]) in [
+            // DLAA, Ultra Quality, Quality, Performance, Ultra Performance.
+            (2560, 2560, [8, 16, 32]),
+            (1972, 2560, [14, 16, 32]),
+            (1707, 2560, [18, 18, 32]),
+            (1280, 2560, [32, 32, 32]),
+            (1280, 3840, [72, 72, 72]),
+        ] {
+            let told = |dlss, on| super::jitter_phase_count(render, display).max(super::least_phases(dlss, on));
+            assert_eq!([told(false, false), told(true, false), told(true, true)], [fsr, sr, rr], "{render} to {display}");
+            assert_eq!(told(false, true), fsr, "ray reconstruction left on beside FSR or XeSS");
+        }
+        // Through the title's call, with a DLSS context.
+        let context = Context {
+            flags: 0,
+            max_render: [2560, 1440],
+            max_upscale: [2560, 1440],
+            feature: Arc::new(Mutex::new(Slot::Empty)),
+            rr_feature: Mutex::new(None),
+            dispatches: AtomicU64::new(0),
+            rr_refused: Mutex::new(None),
+            sr_remake: Mutex::new(FeatureRemake::default()),
+            rr_remake: Mutex::new(FeatureRemake::default()),
+            fsr: None,
+            xess: None,
+        };
+        let mut ctx_ptr = std::ptr::from_ref(&context).cast_mut().cast::<c_void>();
+        let mut told = 0i32;
+        let mut desc = [0u64; 4];
+        desc[0] = super::QUERY_PHASE_COUNT;
+        desc[2] = 2560 | (2560u64 << 32);
+        desc[3] = std::ptr::from_mut(&mut told) as u64;
+        // Default off: preserves the ratio formula (8 at DLAA).
+        MIN_PHASES_OVERRIDE.set(Some(false));
+        assert_eq!(super::query(&mut ctx_ptr, desc.as_mut_ptr().cast()), super::FFX_OK);
+        assert_eq!(told, 8);
+        // Opt-in on: at least 16 (or 32 if RR is active).
+        MIN_PHASES_OVERRIDE.set(Some(true));
+        assert_eq!(super::query(&mut ctx_ptr, desc.as_mut_ptr().cast()), super::FFX_OK);
+        assert!(matches!(told, 16 | 32), "{told}");
+        MIN_PHASES_OVERRIDE.set(None);
     }
 
     /// A title resource numbered `n`, never read.

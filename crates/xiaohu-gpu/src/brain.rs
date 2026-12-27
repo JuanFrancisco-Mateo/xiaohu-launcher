@@ -1,6 +1,7 @@
-//! `XIAOHU_BRAIN` (off by default): decides once a frame, before anything of
-//! the frame is recorded, what may rest in it, and keeps the frames even, short
-//! on the way to the screen and as many as the screen can follow.
+//! `XIAOHU_BRAIN` (on by default, but not on Intel's cards: [`on_by_itself`]):
+//! decides once a frame, before anything of the frame is recorded, what may rest
+//! in it, and keeps the frames even, short on the way to the screen and as many as
+//! the screen can follow. By default that is the hold alone ([`USUAL_PARTS`]).
 //!
 //! Licensed under GPL-3.0-or-later.
 //!
@@ -126,12 +127,51 @@ pub(crate) fn governs() -> bool {
     has(REST) || has(DETAIL)
 }
 
+const SWITCH_NAMES: [&str; 2] = ["XIAOHU_BRAIN", "VICTORY_BRAIN"];
+
+/// Whether it is on where nobody has said anything of it, "Neural forecast" with it.
+/// The menu's rows ask this too.
+///
+/// Every maker's card but Intel's: with XeLL and their driver's queue nobody has
+/// tried it. Nor where the older switch for the same hold was set to off
+/// (`XIAOHU_FG_HOLD=0`). It does nothing without generated pictures. (The tests of
+/// this crate need it off where they do not ask for it.)
+pub fn on_by_itself() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cfg!(test)
+        && *ON.get_or_init(|| {
+            let maker = crate::dxgi::selected_adapter()
+                .map(|card| crate::intelgen::rules_vendor(card.vendor_id));
+            usual(maker, said(["XIAOHU_FG_HOLD", "VICTORY_FG_HOLD"]).as_deref())
+        })
+}
+
+/// [`on_by_itself`] of "Neural forecast".
+pub fn neural_by_itself() -> bool {
+    xiaohu_core::menu_defaults::NEURAL_FORECAST && on_by_itself()
+}
+
+/// [`on_by_itself`] on a card of `maker` (its PCI number), with what `XIAOHU_FG_HOLD` says.
+fn usual(maker: Option<u32>, hold: Option<&str>) -> bool {
+    const INTEL: u32 = 0x8086;
+    let word = hold.map(xiaohu_core::switch::unquoted);
+    let told_off = word.and_then(xiaohu_core::switch::on_off) == Some(false);
+    xiaohu_core::menu_defaults::ADAPTIVE_FRAME && maker != Some(INTEL) && !told_off
+}
+
 /// What the switch says. Read once.
 fn said_at_start() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| {
-        on_or_off(["XIAOHU_BRAIN", "VICTORY_BRAIN"], xiaohu_core::menu_defaults::ADAPTIVE_FRAME)
-    })
+    *ASKED.get_or_init(|| on_or_off(SWITCH_NAMES, on_by_itself()))
+}
+
+/// For the log: whether the player said so, or it is on by itself.
+fn who_asked(names: [&str; 2]) -> &'static str {
+    if said(names).is_some() {
+        "asked for at the start"
+    } else {
+        "on by itself"
+    }
 }
 
 /// What the switch `names` says; `unset` if nothing, off if it is no word of a switch.
@@ -163,7 +203,7 @@ fn read() -> bool {
         && on
     {
         crate::moment::want();
-        tracing::info!(parts = %part_names(parts()), "brain: on, asked for at the start (XIAOHU_BRAIN)");
+        tracing::info!(parts = %part_names(parts()), "brain: on, {} (XIAOHU_BRAIN)", who_asked(SWITCH_NAMES));
     }
     SWITCH.load(Relaxed) == ON
 }
@@ -188,13 +228,11 @@ pub(crate) fn neural() -> bool {
 
 #[cold]
 fn read_neural() -> bool {
-    let on = on_or_off(
-        ["XIAOHU_BRAIN_NEURAL", "VICTORY_BRAIN_NEURAL"],
-        xiaohu_core::menu_defaults::NEURAL_FORECAST,
-    );
+    const NAMES: [&str; 2] = ["XIAOHU_BRAIN_NEURAL", "VICTORY_BRAIN_NEURAL"];
+    let on = on_or_off(NAMES, neural_by_itself());
     let to = if on { ON } else { OFF };
     if NEURAL.compare_exchange(UNREAD, to, Relaxed, Relaxed).is_ok() && on {
-        tracing::info!("neural forecast: asked for at the start (XIAOHU_BRAIN_NEURAL)");
+        tracing::info!("neural forecast: {} (XIAOHU_BRAIN_NEURAL)", who_asked(NAMES));
     }
     NEURAL.load(Relaxed) == ON
 }
@@ -1828,6 +1866,10 @@ impl Brain {
                 ..Said::new()
             },
         );
+        if !look.generates && look.parts & !(HOLD | TIGHT) == 0 {
+            // Without generated pictures the hold has nothing to do, and nothing to say.
+            return;
+        }
         let blind = said.blind * 2 > said.frames;
         if blind {
             static SAID: std::sync::Once = std::sync::Once::new();

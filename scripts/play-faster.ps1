@@ -5,13 +5,12 @@
 #   An empty line in the file is "back to the default" and counts as not set. Reflex and frame generation also where they
 #   were chosen in F1 and stand in the game's settings.ini alone, as after an update into a new folder. (The other rows say
 #   "off" there for "back to the default" too, so they are not taken from it.)
-# - -Neural (the launcher's "Play with neural network"): frame generation 2x too where the player said nothing of it, since
-#   the network forecasts for it; and a line #SAID= in -Out where something the player set keeps the network from working.
 # - NVIDIA: all of them, as they were measured together on an RTX 4070.
+# - The four small ones at the top are on by themselves in the usual start too; named here, the set is the one measured.
 # - AMD, Intel, or a card that cannot be read: only the four that leave out work of the card and keep the picture and the
 #   order of its work. Not there: the second queue, which has not been run on those cards (nor the way textures are let go
 #   that belongs to it), Reflex (NVIDIA's), MVFG in place of FSR, and the two that have a row of their own in F1.
-param([string]$Out = '', [string]$Card = '', [string]$Settings = '', [switch]$Neural)
+param([string]$Out = '', [string]$Card = '', [string]$Settings = '')
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $Settings) {
     $Settings = Join-Path $repo 'victory-settings.txt'
@@ -46,7 +45,8 @@ Add-Switch 'CLEAR_BARS_ONLY' '1'
 if ($nvidia) {
     Add-Switch 'REFLEX' 'boost' @('XIAOHU_REFLEX_BOOST', 'VICTORY_REFLEX_BOOST')
     Add-Switch 'BRAIN' '1'
-    # The small network's forecast steers Quicker controls; without them it has nothing to do.
+    # Both are on by themselves in the usual start too. Named here, so that this set is the one that was measured whatever the
+    # defaults are. The small network's forecast steers Quicker controls; without them it has nothing to do.
     if ((Get-Said @('XIAOHU_BRAIN', 'VICTORY_BRAIN')) -notmatch '^(0|off|false|no)$') { Add-Switch 'BRAIN_NEURAL' '1' }
     Add-Switch 'SKIP_HIDDEN' '1'
     # Another way to order the card's work, asked for by hand: not both at once.
@@ -73,21 +73,8 @@ if ($nvidia) {
 }
 else {
     Write-Host " This card is not from NVIDIA, or could not be read: only the switches that keep the order of the card's work are set."
-    Write-Host ' We have not measured them there. Expect little.'
-}
-$say = ''
-if ($Neural) {
-    $off = '^(0|1x?|off|false|no|none)$'
-    if (-not $nvidia) { $say = 'The neural network is for NVIDIA cards for now, so it stays off.' }
-    else {
-        $fg = Get-Said @('XIAOHU_FRAME_GENERATION', 'VICTORY_FRAME_GENERATION', 'VICTORY_MENU_FRAMEGEN')
-        if (-not $fg -and -not (Get-Said @('VICTORY_FRAMEGEN', 'XIAOHU_FRAMEGEN'))) { $set['XIAOHU_FRAME_GENERATION'] = '2x' }
-        if ($fg -match $off) { $say = 'Frame generation is off in your settings, and the neural network works with it: turn it on in F1.' }
-        elseif ((Get-Said @('XIAOHU_BRAIN', 'VICTORY_BRAIN')) -match $off) { $say = 'Quicker controls are off in your settings, and the neural network works for them: turn them on in F1.' }
-        elseif ((Get-Said @('XIAOHU_BRAIN_NEURAL', 'VICTORY_BRAIN_NEURAL')) -match $off) { $say = 'Neural forecast is off in your settings: turn it on in F1.' }
-    }
-    if ($say) { Write-Host " $say" }
+    Write-Host ' They are on in the usual start too, so expect nothing more from this one here.'
 }
 Write-Host " Set for this start: $(if ($set.Count) { (@($set.Keys) | ForEach-Object { "$_=$($set[$_])" }) -join ' ' } else { 'nothing' })"
 if ($kept.Count) { Write-Host " Yours, left as they are: $($kept -join ', ')" }
-if ($Out) { [IO.File]::WriteAllLines($Out, [string[]]@(@(@($set.Keys) | ForEach-Object { "$_=$($set[$_])" }) + $(if ($say) { "#SAID=$say" })), (New-Object Text.ASCIIEncoding)) }
+if ($Out) { [IO.File]::WriteAllLines($Out, [string[]]@(@($set.Keys) | ForEach-Object { "$_=$($set[$_])" }), (New-Object Text.ASCIIEncoding)) }

@@ -12,7 +12,7 @@
 const NVIDIA: u32 = 0x10DE;
 
 /// Whether a card of this name is a GeForce GTX, of any generation.
-fn is_gtx_name(name: &str) -> bool {
+pub fn is_gtx_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     upper
         .split(|c: char| !c.is_ascii_alphanumeric())

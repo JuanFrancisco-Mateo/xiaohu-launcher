@@ -25,6 +25,16 @@
 //! (`XIAOHU_INDIRECT_BATCH_CLAMP` unset = on only on a PC that has recorded a
 //! GPU hang, `crate::indirect_batch`), so it is written even when
 //! `XIAOHU_DRED_AFTER_HANG=0`.
+//!
+//! And a removal while the title's compute ran on a queue of its own
+//! (`crate::queue_beside`) is written to `second-queue-hang.marker` with the
+//! version: `XIAOHU_SECOND_QUEUE` leaves that queue off by itself from the next
+//! start on, until the version is another ([`second_queue_hung`]).
+//!
+//! "Faster on Radeon" has the like, `radeon-fast-off.marker`, and for a start that ends before the
+//! game runs too: it is written when the start begins ([`radeon_fast_starts`]) and taken away once
+//! the game ran a while or was ended in order. What is left says that the set is off by itself
+//! ([`radeon_fast_ended`]).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -37,6 +47,12 @@ pub const MARKER_FILE_NAME: &str = "device-removed.marker";
 /// Persistent record that this PC has had a GPU device removal (read by the
 /// indirect batch clamp's auto mode). Never deleted by us.
 pub const HANG_SEEN_FILE_NAME: &str = "gpu-hang-seen.marker";
+
+/// Record of a device removal while the second queue was on: the version.
+pub const SECOND_QUEUE_HANG_FILE_NAME: &str = "second-queue-hang.marker";
+
+/// Record that a run with "Faster on Radeon" lost the card, or that its start ended: version and why.
+pub const RADEON_FAST_FILE_NAME: &str = "radeon-fast-off.marker";
 
 const ENV_PRIMARY: &str = "XIAOHU_DRED_AFTER_HANG";
 const ENV_ALIAS: &str = "VICTORY_DRED_AFTER_HANG";
@@ -222,6 +238,33 @@ pub(crate) fn note_device_removed(reason_hr: Option<u32>) {
         return;
     };
     if !HANG_SEEN_WRITTEN.swap(true, Ordering::Relaxed) {
+        if RADEON_FAST.load(Ordering::Relaxed) {
+            RADEON_FAST_STARTS.store(false, Ordering::SeqCst);
+            match write_radeon_fast(&state.data_dir, xiaohu_core::version::VERSION, RadeonFastEnded::Card) {
+                Ok(()) => tracing::info!(
+                    marker = RADEON_FAST_FILE_NAME,
+                    "the card was lost with \"Faster on Radeon\" on: it is off by itself from the next start on (XIAOHU_RADEON_FAST=1 keeps it on)"
+                ),
+                Err(err) => tracing::warn!(
+                    marker = RADEON_FAST_FILE_NAME,
+                    error = %err,
+                    "could not record that the card was lost with \"Faster on Radeon\" on"
+                ),
+            }
+        }
+        if crate::queue_beside::on() {
+            match write_second_queue_hang(&state.data_dir, xiaohu_core::version::VERSION) {
+                Ok(()) => tracing::info!(
+                    marker = SECOND_QUEUE_HANG_FILE_NAME,
+                    "the card was lost with the second queue on: XIAOHU_SECOND_QUEUE leaves it off by itself from the next start on"
+                ),
+                Err(err) => tracing::warn!(
+                    marker = SECOND_QUEUE_HANG_FILE_NAME,
+                    error = %err,
+                    "could not record that the card was lost with the second queue on"
+                ),
+            }
+        }
         match write_hang_seen(&state.data_dir, reason_hr, unix_now()) {
             Ok(count) => tracing::info!(
                 marker = HANG_SEEN_FILE_NAME,
@@ -376,6 +419,100 @@ pub fn hang_seen_path(data_dir: &Path) -> PathBuf {
     data_dir.join(HANG_SEEN_FILE_NAME)
 }
 
+/// Whether the card was lost on this PC while the second queue was on, with the
+/// version that runs now. A look at the file, before [`init`] as well.
+pub fn second_queue_hung(data_dir: &Path) -> bool {
+    second_queue_hung_with(data_dir, xiaohu_core::version::VERSION)
+}
+
+fn second_queue_hung_with(data_dir: &Path, version: &str) -> bool {
+    std::fs::read_to_string(data_dir.join(SECOND_QUEUE_HANG_FILE_NAME))
+        .is_ok_and(|body| body.lines().any(|line| line.trim().strip_prefix("version=") == Some(version)))
+}
+
+fn write_second_queue_hang(data_dir: &Path, version: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    std::fs::write(data_dir.join(SECOND_QUEUE_HANG_FILE_NAME), format!("version={version}\n"))
+}
+
+/// What ended a run with "Faster on Radeon".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadeonFastEnded {
+    /// The card was lost.
+    Card,
+    /// The start ended before the game ran a while, and nobody closed it.
+    Start,
+}
+
+impl RadeonFastEnded {
+    fn word(self) -> &'static str {
+        match self {
+            RadeonFastEnded::Card => "card",
+            RadeonFastEnded::Start => "start",
+        }
+    }
+}
+
+/// This run has "Faster on Radeon".
+static RADEON_FAST: AtomicBool = AtomicBool::new(false);
+/// The mark on disk is this start's own.
+static RADEON_FAST_STARTS: AtomicBool = AtomicBool::new(false);
+
+/// Says that this run has "Faster on Radeon", for the card's loss.
+pub fn note_radeon_fast() {
+    RADEON_FAST.store(true, Ordering::Relaxed);
+}
+
+/// Whether an earlier run of this version with "Faster on Radeon" lost the card on this PC, or its
+/// start ended. As it was when first asked, so not of this run ([`radeon_fast_starts`] asks first).
+pub fn radeon_fast_ended() -> Option<RadeonFastEnded> {
+    static ENDED: OnceLock<Option<RadeonFastEnded>> = OnceLock::new();
+    *ENDED.get_or_init(|| {
+        let config = xiaohu_core::config::Config::load().ok()?;
+        radeon_fast_ended_with(&config.data_dir, xiaohu_core::version::VERSION)
+    })
+}
+
+fn radeon_fast_ended_with(data_dir: &Path, version: &str) -> Option<RadeonFastEnded> {
+    let body = std::fs::read_to_string(data_dir.join(RADEON_FAST_FILE_NAME)).ok()?;
+    let value = |key: &str| body.lines().find_map(|line| line.trim().strip_prefix(key));
+    if value("version=") != Some(version) {
+        return None;
+    }
+    Some(if value("why=") == Some(RadeonFastEnded::Card.word()) { RadeonFastEnded::Card } else { RadeonFastEnded::Start })
+}
+
+fn write_radeon_fast(data_dir: &Path, version: &str, why: RadeonFastEnded) -> std::io::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    std::fs::write(data_dir.join(RADEON_FAST_FILE_NAME), format!("version={version}\nwhy={}\n", why.word()))
+}
+
+/// The game is about to start: where this run has "Faster on Radeon", marks it as ended until
+/// [`radeon_fast_came_through`]. Whether it did. An earlier run's mark stays as it is: the player
+/// has the set on by their own word then.
+pub fn radeon_fast_starts() -> bool {
+    if !RADEON_FAST.load(Ordering::Relaxed) || radeon_fast_ended().is_some() {
+        return false;
+    }
+    let Ok(config) = xiaohu_core::config::Config::load() else { return false };
+    let written = write_radeon_fast(&config.data_dir, xiaohu_core::version::VERSION, RadeonFastEnded::Start);
+    if let Err(err) = &written {
+        tracing::warn!(marker = RADEON_FAST_FILE_NAME, error = %err, "could not mark the start with \"Faster on Radeon\"");
+    }
+    RADEON_FAST_STARTS.store(written.is_ok(), Ordering::SeqCst);
+    written.is_ok()
+}
+
+/// The game ran a while, or was ended in order: takes this start's mark away. Not after the card
+/// was lost.
+pub fn radeon_fast_came_through() {
+    if RADEON_FAST_STARTS.swap(false, Ordering::SeqCst)
+        && let Ok(config) = xiaohu_core::config::Config::load()
+    {
+        let _ = std::fs::remove_file(config.data_dir.join(RADEON_FAST_FILE_NAME));
+    }
+}
+
 fn hang_seen_at(data_dir: &Path) -> bool {
     hang_seen_path(data_dir).is_file()
 }
@@ -445,6 +582,31 @@ fn write_marker(data_dir: &Path, reason_hr: Option<u32>) -> std::io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_lost_with_the_second_queue_is_known_until_the_version_is_another() {
+        let home = xiaohu_core::test_home::TestHome::new("second_queue_hang");
+        let dir = home.data_dir();
+        assert!(!second_queue_hung_with(&dir, "3.10.0"), "nothing written");
+        write_second_queue_hang(&dir, "3.10.0").unwrap();
+        assert!(second_queue_hung_with(&dir, "3.10.0"));
+        assert!(!second_queue_hung_with(&dir, "3.10.1") && !second_queue_hung_with(&dir, "3.10"));
+        write_second_queue_hang(&dir, "3.10.1").unwrap();
+        assert!(!second_queue_hung_with(&dir, "3.10.0") && second_queue_hung_with(&dir, "3.10.1"));
+    }
+
+    #[test]
+    fn what_ended_with_faster_on_radeon_is_known_until_the_version_is_another() {
+        let home = xiaohu_core::test_home::TestHome::new("radeon_fast_ended");
+        let dir = home.data_dir();
+        assert_eq!(radeon_fast_ended_with(&dir, "3.10.0"), None, "nothing written");
+        for why in [RadeonFastEnded::Start, RadeonFastEnded::Card] {
+            write_radeon_fast(&dir, "3.10.0", why).unwrap();
+            assert_eq!(radeon_fast_ended_with(&dir, "3.10.0"), Some(why));
+            assert_eq!(radeon_fast_ended_with(&dir, "3.10.1"), None);
+            assert_eq!(radeon_fast_ended_with(&dir, "3.10"), None);
+        }
+    }
 
     fn os(s: &str) -> Option<&OsStr> {
         Some(OsStr::new(s))

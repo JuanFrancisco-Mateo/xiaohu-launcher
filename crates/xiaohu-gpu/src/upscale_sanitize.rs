@@ -17,6 +17,13 @@
 //!   to `0.0`, and clamps isolated single-pixel bright outliers whose peak
 //!   channel exceeds `max(nbr_max * 8.0, 4.0 * pre_exposure)` against the 3x3
 //!   neighbourhood maximum while preserving chromaticity.
+//! - `steady` (also `3`): a light smaller than a pixel is held down as the
+//!   title's own temporal pass does it, by the title's exposure, so distant
+//!   traffic lights, head lamps and street lamps do not flash at night with
+//!   an upscaler in that pass's place. Non-finite pixels are left as they
+//!   are. Without the title's exposure texture nothing is recorded. The
+//!   arithmetic of `main_steady` is taken over from another project
+//!   (GPL-3.0, `CREDITS.md`). Not run in the game yet.
 //!
 //! The pass reads the title's colour texture directly as an SRV (no extra copy
 //! and no state change on the title's texture) and writes a layer-owned scratch
@@ -38,6 +45,7 @@ pub(crate) enum Mode {
     Off,
     Nan,
     Firefly,
+    Steady,
 }
 
 impl Mode {
@@ -46,6 +54,7 @@ impl Mode {
             Mode::Off => "off",
             Mode::Nan => "nan",
             Mode::Firefly => "firefly",
+            Mode::Steady => "steady",
         }
     }
 
@@ -54,6 +63,7 @@ impl Mode {
             Mode::Off => None,
             Mode::Nan => Some(0),
             Mode::Firefly => Some(1),
+            Mode::Steady => Some(2),
         }
     }
 }
@@ -63,8 +73,10 @@ impl Mode {
 const GROUP_X: u32 = 16;
 const GROUP_Y: u32 = 8;
 
-/// Descriptor ring capacity (2 descriptors per dispatch: `t0` SRV + `u0` UAV).
-const VIEWS: u32 = 64;
+/// Descriptors per dispatch: `t0` colour, `u0` scratch, `t1` exposure (`steady` only) and one unused.
+const PER_DISPATCH: u32 = 4;
+/// Descriptor ring capacity: 32 dispatches.
+const VIEWS: u32 = 32 * PER_DISPATCH;
 
 /// Default relative multiplier over the 3x3 neighbourhood peak in `firefly` mode.
 const FIREFLY_MULT: f32 = 8.0;
@@ -88,13 +100,14 @@ struct Params {
 const CONSTANTS: u32 = (size_of::<Params>() / 4) as u32;
 const _: () = assert!(CONSTANTS == 4);
 
-/// HLSL `cs_5_1` compute shaders for `nan` and `firefly` sanitization.
+/// HLSL `cs_5_1` compute shaders for `nan`, `firefly` and `steady`.
 ///
 /// Non-finite detection uses pure integer IEEE-754 exponent checks via `asuint`
 /// (`(bits & 0x7F800000u) == 0x7F800000u`) so neither FXC nor GPU drivers can
 /// fold away `isnan`/`isinf` under default fast-math compilation.
 const SHADER_SOURCE: &str = r#"
 Texture2D<float4> src : register(t0);
+Texture2D<float4> exposure : register(t1);
 RWTexture2D<float4> dst : register(u0);
 
 cbuffer Params : register(b0) {
@@ -221,6 +234,47 @@ void main_firefly(
 
     dst[p] = c;
 }
+
+// The light of a pixel, on the bits: +Inf the brightest, NaN and -Inf none.
+float light_of(float3 c) {
+    float l = dot(c, float3(0.2125, 0.7154, 0.0721));
+    uint bits = asuint(l);
+    float lost = bits == 0x7F800000u ? 65504.0 : 0.0;
+    return (bits & 0x7F800000u) == 0x7F800000u ? lost : clamp(l, 0.0, 65504.0);
+}
+
+[numthreads(16, 8, 1)]
+void main_steady(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= width || dtid.y >= height) {
+        return;
+    }
+    int2 p = int2(dtid.xy);
+    int2 last = int2(width, height) - 1;
+    float4 c = src.Load(int3(p, 0));
+    // The title's exposure, and its scale from scene to exposed light.
+    float k = exposure.Load(int3(0, 0, 0)).x * (1024.0 / 9.6 / 4.0);
+    float l = light_of(c.rgb);
+    [branch]
+    if (k < 1e30 && l * k > 1.0) {
+        float held = 0.0;
+        float weight = 0.0;
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy) {
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx) {
+                float n = light_of(src.Load(int3(clamp(p + int2(dx, dy), int2(0, 0), last), 0)).rgb);
+                float w = float((2 - abs(dx)) * (2 - abs(dy))) / (1.0 + k * n);
+                held += w * n;
+                weight += w;
+            }
+        }
+        float limit = max(4.0 * held / weight, 1.0 / k);
+        if (l > limit) {
+            c.rgb = min(c.rgb, float3(65504.0, 65504.0, 65504.0)) * (limit / l);
+        }
+    }
+    dst[p] = c;
+}
 "#;
 
 static MODE: OnceLock<Mode> = OnceLock::new();
@@ -246,7 +300,7 @@ fn is_non_blank(value: &OsStr) -> bool {
 fn parse_mode_value(name: &str, value: &OsStr) -> Mode {
     let Some(raw) = value.to_str() else {
         tracing::warn!(
-            "{name}: {value:?} is not Unicode text, read as off; use off, nan, or firefly"
+            "{name}: {value:?} is not Unicode text, read as off; use off, nan, firefly, or steady"
         );
         return Mode::Off;
     };
@@ -271,8 +325,11 @@ fn parse_mode_value(name: &str, value: &OsStr) -> Mode {
     if word.eq_ignore_ascii_case("firefly") || word.eq_ignore_ascii_case("2") {
         return Mode::Firefly;
     }
+    if word.eq_ignore_ascii_case("steady") || word.eq_ignore_ascii_case("3") {
+        return Mode::Steady;
+    }
     tracing::warn!(
-        "{name}: {raw:?} is not one of off, nan, firefly; read as off"
+        "{name}: {raw:?} is not one of off, nan, firefly, steady; read as off"
     );
     Mode::Off
 }
@@ -315,6 +372,17 @@ fn float_view_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     }
 }
 
+/// The float view of the title's exposure texture, of which `steady` reads the first channel.
+fn exposure_view_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match format {
+        DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R32_TYPELESS => Some(DXGI_FORMAT_R32_FLOAT),
+        DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R16_TYPELESS => Some(DXGI_FORMAT_R16_FLOAT),
+        DXGI_FORMAT_R32G32_FLOAT | DXGI_FORMAT_R32G32_TYPELESS => Some(DXGI_FORMAT_R32G32_FLOAT),
+        DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16G16_TYPELESS => Some(DXGI_FORMAT_R16G16_FLOAT),
+        other => float_view_format(other),
+    }
+}
+
 /// Builds the shader parameters clamped to the active render subrect inside `tex_size`.
 fn build_params(render: [u32; 2], tex_size: [u32; 2], pre_exposure: f32) -> Option<Params> {
     let width = if render[0] == 0 { tex_size[0] } else { render[0].min(tex_size[0]) };
@@ -350,7 +418,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
+    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 3],
     scratch: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -362,16 +430,17 @@ unsafe impl Sync for Pass {}
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
+        let range = |kind, register, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
             NumDescriptors: 1,
-            BaseShaderRegister: 0,
+            BaseShaderRegister: register,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: at,
         };
         let ranges = [
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0),
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 1),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2),
         ];
         let params = [
             crate::host::root_param_constants(0, CONSTANTS),
@@ -417,7 +486,7 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                pipelines: [OnceLock::new(), OnceLock::new()],
+                pipelines: [const { OnceLock::new() }; 3],
                 scratch: Mutex::new(None),
             })
         }
@@ -428,6 +497,7 @@ impl Pass {
         let entry = match mode {
             Mode::Nan => s!("main_nan"),
             Mode::Firefly => s!("main_firefly"),
+            Mode::Steady => s!("main_steady"),
             Mode::Off => return Err(windows::core::Error::empty()),
         };
         let code = crate::host::compile(SHADER_SOURCE, entry, s!("cs_5_1"))?;
@@ -586,10 +656,14 @@ pub(crate) fn prewarm(device: &ID3D12Device) -> windows::core::Result<()> {
 /// already pinned on `list` via `list.keep`) when sanitization ran, or `None`
 /// when `XIAOHU_UPSCALE_SANITIZE` is off, the colour format is non-float, or
 /// setup failed (caller keeps the original colour resource unchanged).
+///
+/// `exposure` is the title's exposure texture, already readable by shaders;
+/// only `steady` looks at it, and records nothing without it.
 pub(crate) fn record(
     list: &HostList,
     state: &mut crate::draw::State,
     color: &ID3D12Resource,
+    exposure: Option<&ID3D12Resource>,
     render: [u32; 2],
     pre_exposure: f32,
     upscaler: &'static str,
@@ -612,13 +686,32 @@ pub(crate) fn record(
         }
         return None;
     };
+    let exposure = if active == Mode::Steady {
+        // SAFETY: a live input resource.
+        let found = exposure.and_then(|e| Some((e, exposure_view_format(unsafe { e.GetDesc() }.Format)?)));
+        if found.is_none() {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    upscaler,
+                    named = exposure.is_some(),
+                    "upscaler sanitize: steady needs the title's exposure texture, a dispatch had none it can read; \
+                     that one reads the raw colour (said once)"
+                );
+            }
+            return None;
+        }
+        found
+    } else {
+        None
+    };
     let params = build_params(render, [desc.Width as u32, desc.Height], pre_exposure)?;
     let host = crate::host::host()?;
     let pass = pass(&host.device)?;
     let pipeline = pass.pipeline(&host.device, active)?;
     let scratch = pass.scratch(&host.device, &desc, view_format)?;
 
-    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
+    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / PER_DISPATCH) * PER_DISPATCH;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
         ptr: pass.cpu + ((slot + at) * pass.step) as usize,
     };
@@ -657,6 +750,11 @@ pub(crate) fn record(
         crate::shows::wrote(cpu(0), Some(color), "as upscaler sanitize source colour view");
         host.device.CreateUnorderedAccessView(&scratch, None::<&ID3D12Resource>, Some(&uav), cpu(1));
         crate::shows::wrote(cpu(1), Some(&scratch), "as upscaler sanitize target colour view");
+        if let Some((exposure, format)) = exposure {
+            let one = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: format, ..srv };
+            host.device.CreateShaderResourceView(exposure, Some(&one), cpu(2));
+            crate::shows::wrote(cpu(2), Some(exposure), "as upscaler sanitize exposure view");
+        }
         l.ResourceBarrier(&[crate::host::transition(
             &scratch,
             REST_STATE,
@@ -728,6 +826,9 @@ mod tests {
         assert_eq!(parse_mode(Some(OsStr::new(" \"FireFly\" ")), None), Mode::Firefly);
         assert_eq!(parse_mode(Some(OsStr::new("2")), None), Mode::Firefly);
 
+        assert_eq!(parse_mode(Some(OsStr::new("Steady")), None), Mode::Steady);
+        assert_eq!(parse_mode(Some(OsStr::new("3")), None), Mode::Steady);
+
         // Primary overrides alias; blank primary falls back to alias.
         assert_eq!(parse_mode(None, Some(OsStr::new("firefly"))), Mode::Firefly);
         assert_eq!(parse_mode(Some(OsStr::new("   ")), Some(OsStr::new("nan"))), Mode::Nan);
@@ -763,6 +864,10 @@ mod tests {
         assert_eq!(float_view_format(DXGI_FORMAT_R8G8B8A8_UNORM), None);
         assert_eq!(float_view_format(DXGI_FORMAT_R10G10B10A2_UNORM), None);
 
+        assert_eq!(exposure_view_format(DXGI_FORMAT_R32_TYPELESS), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(exposure_view_format(DXGI_FORMAT_R16G16B16A16_FLOAT), Some(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert_eq!(exposure_view_format(DXGI_FORMAT_R8_UNORM), None);
+
         let p = build_params([1120, 624], [1920, 1080], 1.0).unwrap();
         assert_eq!(p.width, 1120);
         assert_eq!(p.height, 624);
@@ -783,13 +888,16 @@ mod tests {
     }
 
     #[test]
-    fn both_sanitize_shaders_compile_for_cs_5_1() {
+    fn all_sanitize_shaders_compile_for_cs_5_1() {
         use windows::core::s;
         let nan_dxbc = crate::host::compile(SHADER_SOURCE, s!("main_nan"), s!("cs_5_1"))
             .expect("main_nan must compile");
         let ff_dxbc = crate::host::compile(SHADER_SOURCE, s!("main_firefly"), s!("cs_5_1"))
             .expect("main_firefly must compile");
+        let steady_dxbc = crate::host::compile(SHADER_SOURCE, s!("main_steady"), s!("cs_5_1"))
+            .expect("main_steady must compile");
         assert!(nan_dxbc.len() > 64);
+        assert!(steady_dxbc.len() > 64);
         assert!(ff_dxbc.len() > 64);
     }
 
@@ -893,6 +1001,7 @@ mod tests {
             let pass = Pass::new(device).expect("Pass::new");
             let pso_nan = pass.make(device, Mode::Nan).expect("main_nan PSO");
             let pso_ff = pass.make(device, Mode::Firefly).expect("main_firefly PSO");
+            let pso_steady = pass.make(device, Mode::Steady).expect("main_steady PSO");
 
             let encode = |rgba: [f32; 4]| rgba.map(f32_to_f16);
             // Fill entire 32x24 texture with qNaN first (outside render subrect remains qNaN).
@@ -1045,6 +1154,7 @@ mod tests {
                 let upload_buf = make_buf(&upload_heap, D3D12_RESOURCE_STATE_GENERIC_READ);
                 let rb_nan = make_buf(&readback_heap, D3D12_RESOURCE_STATE_COPY_DEST);
                 let rb_ff = make_buf(&readback_heap, D3D12_RESOURCE_STATE_COPY_DEST);
+                let rb_steady = make_buf(&readback_heap, D3D12_RESOURCE_STATE_COPY_DEST);
 
                 let row_pitch = footprint.Footprint.RowPitch as usize;
                 let mut upload_ptr = std::ptr::null_mut();
@@ -1093,6 +1203,8 @@ mod tests {
                     }),
                     cpu(1),
                 );
+                // The exposure of `steady`: the first channel of the first texel, so the input itself does.
+                device.CreateShaderResourceView(&src_tex, None, cpu(2));
 
                 let queue: ID3D12CommandQueue = device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -1128,6 +1240,7 @@ mod tests {
                 let dst_loc = tex_loc(&dst_tex);
                 let rb_nan_loc = rb_loc(&rb_nan);
                 let rb_ff_loc = rb_loc(&rb_ff);
+                let rb_steady_loc = rb_loc(&rb_steady);
 
                 let params = build_params([REN_W, REN_H], [TEX_W, TEX_H], 1.0).unwrap();
                 let (gx, gy) = dispatch_groups(params.width, params.height);
@@ -1175,12 +1288,28 @@ mod tests {
                 )]);
                 list.CopyTextureRegion(&rb_ff_loc, 0, 0, 0, &dst_loc, None);
 
+                // Pass 3: main_steady
+                list.ResourceBarrier(&[crate::host::transition(
+                    &dst_tex,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                list.SetPipelineState(&pso_steady);
+                list.Dispatch(gx, gy, 1);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &dst_tex,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyTextureRegion(&rb_steady_loc, 0, 0, 0, &dst_loc, None);
+
                 list.Close().expect("Close");
                 drop(ManuallyDrop::into_inner(upload_loc.pResource));
                 drop(ManuallyDrop::into_inner(src_loc.pResource));
                 drop(ManuallyDrop::into_inner(dst_loc.pResource));
                 drop(ManuallyDrop::into_inner(rb_nan_loc.pResource));
                 drop(ManuallyDrop::into_inner(rb_ff_loc.pResource));
+                drop(ManuallyDrop::into_inner(rb_steady_loc.pResource));
 
                 queue.ExecuteCommandLists(&[Some(list.cast().expect("ID3D12CommandList"))]);
                 queue.Signal(&fence, 1).expect("Signal");
@@ -1215,6 +1344,23 @@ mod tests {
 
                 let out_nan = read_bits(&rb_nan);
                 let out_ff = read_bits(&rb_ff);
+                let out_steady = read_bits(&rb_steady);
+
+                // 0. steady mode: a lone bright pixel comes down to four times the light around it, in its own
+                //    colour; pixels among their like, and dark ones, keep their bits.
+                let k = 0.25 * (1024.0 / 9.6 / 4.0);
+                let light = |c: [f32; 3]| c[0] * 0.2125 + c[1] * 0.7154 + c[2] * 0.0721;
+                let lamp = light([500.0, 200.0, 100.0]);
+                let (own, around) = (4.0 / (1.0 + k * lamp), 12.0 / (1.0 + k));
+                let limit = 4.0 * (own * lamp + around) / (own + around);
+                let held = out_steady[idx(18, 4)].map(f16_to_f32);
+                for (got, was) in held.into_iter().zip([500.0, 200.0, 100.0]) {
+                    let want = was * limit / lamp;
+                    assert!((got - want).abs() < want * 0.01, "{label} steady: {held:?}, {want} wanted");
+                }
+                for (x, y) in [(18, 8), (11, 4), (0, 0), (REN_W - 1, REN_H - 1)] {
+                    assert_eq!(out_steady[idx(x, y)], pixels[idx(x, y)], "{label} steady changed ({x},{y})");
+                }
 
                 // 1. Every pixel inside the active render subrect must be finite in BOTH modes.
                 for (mode_name, out) in [("nan", &out_nan), ("firefly", &out_ff)] {

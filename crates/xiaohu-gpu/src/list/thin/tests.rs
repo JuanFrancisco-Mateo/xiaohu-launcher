@@ -1449,6 +1449,7 @@ fn compute_fallback_replays_stream_and_consumes_uploads_once() {
         compute: true,
         deferred_reset: false,
         native_decided: AtomicBool::new(true),
+        by_call: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         route: Mutex::new(None),
         first: std::ptr::null_mut(),
@@ -1492,6 +1493,7 @@ fn compute_fallback_replays_stream_and_consumes_uploads_once() {
         compute: true,
         deferred_reset: false,
         native_decided: AtomicBool::new(true),
+        by_call: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         route: Mutex::new(None),
         first: std::ptr::null_mut(),
@@ -1516,6 +1518,85 @@ fn compute_fallback_replays_stream_and_consumes_uploads_once() {
     assert!(clean_list.uploads.lock().unwrap().is_empty());
     take_uploads_blocks(clean_this, &mut *b2, 0, 0, stream2.len() as u64);
     assert_eq!(clean_list.uploads.lock().unwrap().len(), 1);
+}
+
+/// What `crate::builds_beside` lets begin on a list of the compute type.
+#[test]
+fn a_recording_with_builds_is_taken_with_its_copies_up_to_the_first_graphics_call() {
+    let refused = |words: &[u64]| {
+        let mut b = stream_block(words);
+        first_not_taken(&mut *b, words.len() as u64)
+    };
+    let head = |op: u16, len: u64| u64::from(op) | len << 16;
+    let dispatch = [head(DISPATCH, 3), 1, 1, 1];
+    let copies = [head(COPY_MEMORY, 4), 0x1000, 0x2000, 16, 0, head(COPY_BUFFER, 5), 0, 0, 0, 0, 0];
+    let begun = [&[head(RESET, 1), 0][..], &copies, &dispatch].concat();
+    // (Not closed, unlike what `classify_blocks` asks.)
+    assert_eq!(refused(&begun), None);
+    assert_eq!(refused(&[&begun[..], &[head(CLOSE, 0)]].concat()), None);
+    // A barrier into a build, which no other compute recording may have.
+    let into_a_build = [head(BARRIER_GROUPS, 6), 1, 1, 1 << 32, 1, 0x80_0000_0000_1000, 0xc000_0000_0010];
+    assert_eq!(refused(&[&begun[..], &into_a_build].concat()), None);
+    assert!(!compute_groups(&into_a_build[1..]));
+    let into_a_target = [head(BARRIER_GROUPS, 6), 1, 1, 1 << 32, 1, 0x40_0000_1000, 0x8_0000_0010];
+    assert_eq!(refused(&[&begun[..], &into_a_target].concat()), Some(BARRIER_GROUPS));
+    // The graphics side's bindings, draws, textures' copies.
+    assert_eq!(refused(&[&begun[..], &[head(CONSTANT, 4), 0, 0, 0, 0], &dispatch].concat()), Some(CONSTANT));
+    for op in [TOPOLOGY, DRAW, TARGETS, COPY_TEXTURE, COPY_RESOURCE, CLEAR_RTV, BEGIN_QUERY, MARKER] {
+        assert_eq!(refused(&[&begun[..], &[head(op, 0)], &dispatch].concat()), Some(op));
+        assert!(!compute_takes(op, &[]));
+    }
+}
+
+#[test]
+fn a_recording_with_builds_leaves_the_compute_list_ahead_of_a_graphics_call() {
+    for graphics in [false, true] {
+        let mut list = thin_list();
+        let (mut host, _log) = crate::host::pix_test_support::mock_host_list();
+        host.compute_list = true;
+        list.host = Some(Box::new(host));
+        let this = this_of(&list);
+        let upload = Box::into_raw(Box::new(Upload { block: vec![0; 64], at: 0, size: 64 }));
+        let mut stream = vec![u64::from(UPLOAD) | 1 << 16, upload as u64];
+        if graphics {
+            stream.extend([u64::from(TOPOLOGY) | 1 << 16, 4]);
+        }
+        stream.push(u64::from(CLOSE));
+        let mut b = stream_block(&stream);
+        let mut r = Reader { block: &mut *b, pos: 0, total: 0, frame: 0, scope: None, fills: Vec::new() };
+        let rec = Rec {
+            list: this as usize,
+            compute: true,
+            deferred_reset: true,
+            native_decided: AtomicBool::new(true),
+            by_call: AtomicBool::new(true),
+            #[cfg(feature = "diagnostics")]
+            route: Mutex::new(None),
+            first: std::ptr::null_mut(),
+            recorded: AtomicU64::new(0),
+            published: AtomicU64::new(stream.len() as u64),
+            translated: AtomicU64::new(0),
+            state: AtomicU8::new(IDLE),
+            reader: UnsafeCell::new(Reader { block: std::ptr::null_mut(), pos: 0, total: 0, frame: 0, scope: None, fills: Vec::new() }),
+            done: AtomicBool::new(false),
+            demanded: AtomicBool::new(false),
+            owner: AtomicU64::new(0),
+            late_at_submit: AtomicBool::new(false),
+            tables: [AtomicU64::new(0), AtomicU64::new(0)],
+            registered: AtomicBool::new(false),
+            waiters: AtomicU32::new(0),
+            lock: Mutex::new(()),
+            moved: Condvar::new(),
+            refs: Mutex::new(Vec::new()),
+        };
+        assert!(translate_by_call(&rec, &mut r, stream.len() as u64), "closed");
+        assert_eq!(r.total, stream.len() as u64);
+        assert_eq!(list.uploads.lock().unwrap().len(), 1);
+        // The part so far stands ahead of what comes (which has no list here: no device).
+        assert_eq!(list.earlier.len(), usize::from(graphics));
+        assert_eq!(super::super::records_compute(this), !graphics);
+        assert_eq!(rec.by_call.load(Ordering::Relaxed), !graphics);
+    }
 }
 
 #[test]

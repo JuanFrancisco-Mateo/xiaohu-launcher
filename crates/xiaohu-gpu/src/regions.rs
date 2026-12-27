@@ -346,8 +346,18 @@ struct OwnedSnapshot {
 /// Inline lock-free capacity in [`OwnedFast`] (`XIAOHU_REGIONS_TAKEN_FAST`).
 /// Gameplay holds ~12 taken buffers and 1–4 alias pools; anything above falls
 /// back cleanly to `OwnedIndex::table.read()`.
-const TAKEN_INLINE: usize = 32;
+///
+/// (Stack samples of 24 Dec 2026 stood in that fall-back on the submitting
+/// thread: more than 32 are taken in play. [`taken_room`] says how many of
+/// these places are used.)
+const TAKEN_INLINE: usize = 1024;
 const POOL_INLINE: usize = 8;
+
+/// The taken buffers up to which the lock-free look answers: 32, or all of
+/// [`TAKEN_INLINE`] with `XIAOHU_LEAN_RECORDER`.
+fn taken_room() -> usize {
+    if crate::perf_flags::lean_recorder() { TAKEN_INLINE } else { 32 }
+}
 
 /// Cache-line-isolated seqlock summary of [`OwnedTable`].
 ///
@@ -367,6 +377,9 @@ struct OwnedFast {
     taken_count: AtomicUsize,
     taken_min: AtomicUsize,
     taken_max: AtomicUsize,
+    /// How many taken ranges may lie in `taken_starts` and `taken_ends` as
+    /// they stand ([`taken_room`]): a count above it is not answered here.
+    taken_room: AtomicUsize,
     taken_starts: [AtomicUsize; TAKEN_INLINE],
     taken_ends: [AtomicUsize; TAKEN_INLINE],
     pool_starts: [AtomicUsize; POOL_INLINE],
@@ -383,6 +396,7 @@ impl OwnedFast {
             taken_count: AtomicUsize::new(0),
             taken_min: AtomicUsize::new(usize::MAX),
             taken_max: AtomicUsize::new(0),
+            taken_room: AtomicUsize::new(0),
             taken_starts: [const { AtomicUsize::new(0) }; TAKEN_INLINE],
             taken_ends: [const { AtomicUsize::new(0) }; TAKEN_INLINE],
             pool_starts: [const { AtomicUsize::new(0) }; POOL_INLINE],
@@ -391,6 +405,11 @@ impl OwnedFast {
     }
 
     fn publish(&self, table: &OwnedTable) {
+        self.publish_in(table, taken_room());
+    }
+
+    fn publish_in(&self, table: &OwnedTable, room: usize) {
+        let room = room.min(TAKEN_INLINE);
         let s = self.seq.load(Relaxed);
         debug_assert_eq!(s & 1, 0);
         self.seq.store(s.wrapping_add(1), Relaxed);
@@ -401,7 +420,8 @@ impl OwnedFast {
         self.taken_count.store(table.taken_count, Relaxed);
         self.taken_min.store(table.taken_min, Relaxed);
         self.taken_max.store(table.taken_max, Relaxed);
-        let write_taken = table.taken_count > 1 && table.taken_count <= TAKEN_INLINE;
+        self.taken_room.store(room, Relaxed);
+        let write_taken = table.taken_count > 1 && table.taken_count <= room;
         let write_pool = table.pool_count > 1 && table.pool_count <= POOL_INLINE;
         if write_taken || write_pool {
             let (mut ti, mut pi) = (0usize, 0usize);
@@ -449,7 +469,7 @@ impl OwnedFast {
     }
 
     /// Binary-search `starts[0..count]` for the count of entries with `start < bound`
-    /// (strict) or `start <= bound` (inclusive). Guaranteed to terminate in <= 6
+    /// (strict) or `start <= bound` (inclusive). Guaranteed to terminate in <= 11
     /// iterations even under a torn concurrent write; caller MUST recheck `seq`.
     #[inline]
     fn partition_lt(starts: &[AtomicUsize], count: usize, bound: usize) -> usize {
@@ -480,7 +500,7 @@ impl OwnedFast {
     }
 
     /// Lock-free check whether `[at, end)` overlaps any `Owner::Taken` range
-    /// when `taken_count <= TAKEN_INLINE`. Returns `None` to fall back to `table.read()`.
+    /// when `taken_count` is within the room. Returns `None` to fall back to `table.read()`.
     #[inline]
     fn touches_taken_inline(&self, at: usize, end: usize) -> Option<bool> {
         let s1 = self.seq.load(Acquire);
@@ -497,7 +517,7 @@ impl OwnedFast {
                 Some(false)
             } else if count == 1 {
                 Some(true)
-            } else if count <= TAKEN_INLINE {
+            } else if count <= self.taken_room.load(Relaxed).min(TAKEN_INLINE) {
                 let i = Self::partition_lt(&self.taken_starts, count, end);
                 Some(i > 0 && at < self.taken_ends[i - 1].load(Relaxed))
             } else {
@@ -512,7 +532,7 @@ impl OwnedFast {
     }
 
     /// Lock-free check whether `[at, end)` lies wholly inside one `Owner::Taken`
-    /// range when `taken_count <= TAKEN_INLINE`.
+    /// range when `taken_count` is within the room.
     #[inline]
     fn in_taken_inline(&self, at: usize, end: usize) -> Option<bool> {
         let s1 = self.seq.load(Acquire);
@@ -529,7 +549,7 @@ impl OwnedFast {
                 Some(false)
             } else if count == 1 {
                 Some(true)
-            } else if count <= TAKEN_INLINE {
+            } else if count <= self.taken_room.load(Relaxed).min(TAKEN_INLINE) {
                 let i = Self::partition_le(&self.taken_starts, count, at);
                 Some(i > 0 && end <= self.taken_ends[i - 1].load(Relaxed))
             } else {
@@ -574,7 +594,7 @@ impl OwnedFast {
                 Some(false)
             } else if tc == 1 {
                 Some(true)
-            } else if tc <= TAKEN_INLINE {
+            } else if tc <= self.taken_room.load(Relaxed).min(TAKEN_INLINE) {
                 let i = Self::partition_le(&self.taken_starts, tc, at);
                 Some(i > 0 && end <= self.taken_ends[i - 1].load(Relaxed))
             } else {
@@ -624,7 +644,7 @@ impl OwnedFast {
                 Some(false)
             } else if tc == 1 {
                 Some(true)
-            } else if tc <= TAKEN_INLINE {
+            } else if tc <= self.taken_room.load(Relaxed).min(TAKEN_INLINE) {
                 let i = Self::partition_lt(&self.taken_starts, tc, end);
                 Some(i > 0 && at < self.taken_ends[i - 1].load(Relaxed))
             } else {
@@ -3710,8 +3730,10 @@ mod tests {
 
         let idx = OwnedIndex::new();
         // Test across 0..=36 taken buffers (both inline <= 32 and fallback > 32)
-        // interleaved with 0..=10 pools (inline <= 8 and fallback > 8).
-        for count in [0usize, 1, 2, 12, 32, 36] {
+        // interleaved with 0..=10 pools (inline <= 8 and fallback > 8), and
+        // with all the places in use (`XIAOHU_LEAN_RECORDER`).
+        let whole = [36, 400, TAKEN_INLINE, TAKEN_INLINE + 1].map(|count| (count, TAKEN_INLINE));
+        for (count, room) in [0usize, 1, 2, 12, 32, 36].map(|count| (count, 32)).into_iter().chain(whole) {
             {
                 let mut t = idx.write();
                 t.map.clear();
@@ -3728,7 +3750,7 @@ mod tests {
                     addr += len + 0x8_0000;
                 }
                 t.recompute_bounds();
-                idx.fast.publish(&t);
+                idx.fast.publish_in(&t, room);
             }
             let table = idx.read();
             let probes: Vec<(usize, usize)> = {
@@ -3760,21 +3782,21 @@ mod tests {
                 let exp_touches_owned = meeting(&table.map, at, end).next().is_some();
                 let exp_pool = table.map.range(..=at).next_back().filter(|(_, v)| v.1 == Owner::Pool && at < v.0).map(|(&s, v)| (s, v.0));
 
-                if count <= TAKEN_INLINE {
+                if count <= room {
                     assert_eq!(idx.fast.touches_taken_inline(at, end), Some(exp_touches_taken), "touches_taken count={count} at={at:#x} len={len}");
                     assert_eq!(idx.fast.in_taken_inline(at, end), Some(exp_in_taken), "in_taken count={count} at={at:#x} len={len}");
                 } else {
                     let inline_ans = idx.fast.touches_taken_inline(at, end);
                     assert!(inline_ans.is_none() || inline_ans == Some(exp_touches_taken));
                 }
-                if count <= POOL_INLINE && count <= TAKEN_INLINE {
+                if count <= POOL_INLINE && count <= room {
                     assert_eq!(idx.fast.owned_inline(at, end), Some(exp_owned), "owned count={count} at={at:#x} len={len}");
                     assert_eq!(idx.fast.touches_owned_inline(at, end), Some(exp_touches_owned), "touches_owned count={count} at={at:#x} len={len}");
                     assert_eq!(idx.fast.pool_range_of_inline(at), Some(exp_pool), "pool_range_of count={count} at={at:#x}");
                 }
             }
             drop(table);
-            // Also verify end-to-end `OwnedIndex` methods match BTreeMap for all counts (including fallback > 32).
+            // Also verify end-to-end `OwnedIndex` methods match BTreeMap for all counts (including the fallback).
             for &(at, len) in &probes {
                 let end = at.saturating_add(len.max(1));
                 let (e_tt, e_it, e_ow, e_to, e_pr) = {

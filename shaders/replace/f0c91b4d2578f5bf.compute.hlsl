@@ -32,6 +32,7 @@
 // 1/x division match host DXIL translation semantics bit-for-bit.
 
 #include "view_heap_layout.hlsli"
+#include "radeon_floats.hlsli"
 #include "list_words.hlsli"
 
 XIAOHU_USER_DATA(ud, 2)
@@ -103,6 +104,11 @@ RawBufRef open_raw(uint table_base, uint byte_off) {
     return r;
 }
 
+#ifdef XIAOHU_RADEON_FLOATS
+float lmul(float a, float b) { return radeon_mul(a, b); }
+float3 lmul3(float a, float3 b) { return radeon_mul(a, b); }
+float3 lmul3v(float3 a, float3 b) { return radeon_mul(a, b); }
+#else
 float lmul(float a, float b) {
     bool za = (asuint(a) & 0x7f800000u) == 0u;
     bool zb = (asuint(b) & 0x7f800000u) == 0u;
@@ -120,6 +126,7 @@ float3 lmul3v(float3 a, float3 b) {
     bool3 zb = (asuint(b) & 0x7f800000u) == 0u;
     return select(or(za, zb), 0.0f, a * b);
 }
+#endif
 
 float safe_rcp_posinf(float x) {
     float r = 1.0f / x;
@@ -294,7 +301,11 @@ bool test_spec_frustum_and_dither(
     }
 
     float4 cb_100 = asfloat(cb_1580.load4(0x100u));
-    float seed_f = float((frame_seed & 7u) + 4u);
+    // Whole frame number (last 8 bits after + 4, matching the console's & 255 step):
+    // masking to & 7 repeats every 8 frames and resonates with the camera jitter cycles
+    // (8, 14, 18, 24, 32), leaving static grain in fading reflections.
+    // `emit/by_hash/code.rs` applies the same change for the translated form.
+    float seed_f = float((frame_seed + 4u) & 255u);
     float2 dp = mad(asfloat(0x40b2d2d8u), seed_f, px_center);
     float rng = frac(asfloat(0x4253ee82u) * frac(mad(asfloat(0x3d897143u), dp.x, asfloat(0x3bbf4590u) * dp.y)));
     float v8 = gbuf_flag_bit3 ? 1.0f : 0.0f;

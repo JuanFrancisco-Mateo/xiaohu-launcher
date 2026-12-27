@@ -112,15 +112,21 @@
 //! An automatic budget of a small card is chosen once, before anything is on
 //! the card, and leaves a fixed amount for the rest. When enabled, where the
 //! title is refused at it while the card has room under its target, the budget
-//! rises by [`ELASTIC_STEP`] a frame, at most to the title's own
-//! ([`elastic_tick`]). It comes back a step a frame once nothing was refused
+//! rises by [`ELASTIC_STEP`] every [`ELASTIC_RISE_EVERY`] frames, at most to the
+//! title's own ([`elastic_tick`]). What the pool may still take at its budget
+//! counts against the room: a budget is a promise, and the card only shows a
+//! load some frames after the title was given its place. (A step a frame, held
+//! against the card's figures alone, was at the title's own within a second of
+//! the first refusal, whatever the room was.) It comes back a step a frame once nothing was refused
 //! for [`ELASTIC_CALM`] frames, or at once where the card is past its target,
 //! never under the pool's use. The elastic value is kept apart from the
 //! title's counter, which a loan raises too: a loan is repaid to
 //! [`rest_budget`], so ending a pause does not take the rise back. A budget
 //! asked for explicitly at launch (`--stream-budget` or user env/settings) is
-//! a cap and does not move. When the switch is off (the default), the budget
-//! stays fixed and no per-frame work runs.
+//! a cap and does not move. The categories' budgets go up and down with it, in
+//! the ratio they were lowered in ([`Locked::set_categories`]): the title's fit
+//! thins what is over its category's. When the switch is off (the default), the
+//! budget stays fixed and no per-frame work runs.
 //!
 //! **The rescue (`XIAOHU_STREAM_RESCUE`; by itself only on cards of less than
 //! 8704 MB, those whose budget the start lowers, and on a processor's
@@ -270,6 +276,9 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 /// The title's own pool budget and the one [`lower_budget`] lowered it to,
 /// in bytes; both 0 while the title's stands (nothing is lent).
 static OWN: AtomicU64 = AtomicU64::new(0);
+/// The title's own category budgets, as [`lower_budget`] found them; all 0 where
+/// it lowered none.
+static OWN_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
 static LOWERED: AtomicU64 = AtomicU64::new(0);
 /// The most the pool may hold in the title's streaming pause held now
 /// ([`Locked::pause_ceiling`]), set at the pause's first hand-out or
@@ -2955,6 +2964,9 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     PUBLISHED_BUDGET.store(asked, Ordering::Release);
     OWN.store(own, Relaxed);
+    for (at, c) in OWN_CATEGORIES.iter().zip(titles) {
+        at.store(c, Relaxed);
+    }
     LOWERED.store(asked, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
     let elastic = from == BUDGET_AUTO && elastic_asked();
@@ -3180,6 +3192,24 @@ impl Locked {
         // from the pool, `xmem_pool_reserve_q`, take the same lock).
         unsafe { (self.0.budget as *mut u64).write_volatile(v) }
         PUBLISHED_BUDGET.store(v, Ordering::Release);
+    }
+    /// The categories' budgets for a pool's of `pool`: the title's own in its
+    /// ratio, as [`lower_budget`] set them for the lowered one. With the pool's
+    /// raised alone the world's five would stay at 63 % of the title's (2,500 of
+    /// 3,977 MB), and the title's fit would go on thinning textures to them with
+    /// nothing refused any more.
+    fn set_categories(&self, pool: u64) {
+        let own = OWN_CATEGORIES.each_ref().map(|c| c.load(Relaxed));
+        if own.iter().all(|&c| c == 0) {
+            return;
+        }
+        for (i, v) in category_budgets(own, pool, OWN.load(Relaxed)).into_iter().enumerate() {
+            // SAFETY: the title's ten budgets, eight bytes each, in its mapped
+            // image. Whether its fit reads them under this lock is not known: each
+            // is one aligned store, and a fit that meets some of before and some
+            // of after goes by budgets it has had or has now.
+            unsafe { ((self.0.categories + i * 8) as *mut u64).write_volatile(v) }
+        }
     }
     /// Whether the title holds its streaming pause ([`STREAMING_PAUSE`]).
     fn streaming_pause(&self) -> bool {
@@ -3432,6 +3462,9 @@ fn repaid(budget: u64, rest: u64, used: u64) -> u64 {
 /// What the elastic budget moves by in a frame (module comment, **The
 /// elastic budget**).
 const ELASTIC_STEP: u64 = 32 << 20;
+/// Frames between two rises: loads handed out for one are on the card, and in
+/// its figures, before many more are.
+const ELASTIC_RISE_EVERY: u32 = 8;
 /// Frames in a row with nothing refused for the budget after which the
 /// elastic budget comes back down.
 const ELASTIC_CALM: u32 = 300;
@@ -3445,7 +3478,7 @@ static ELASTIC_MOST: AtomicU64 = AtomicU64::new(0);
 /// The elastic budget now, or 0 while it is not past the lowered one. Written
 /// under the title's lock once the title runs.
 static ELASTIC_NOW: AtomicU64 = AtomicU64::new(0);
-static ELASTIC: Mutex<Elastic> = Mutex::new(Elastic { seen: 0, calm: 0 });
+static ELASTIC: Mutex<Elastic> = Mutex::new(Elastic { seen: 0, calm: 0, since_rise: ELASTIC_RISE_EVERY });
 
 /// What the elastic budget remembers between two frames.
 struct Elastic {
@@ -3453,6 +3486,8 @@ struct Elastic {
     seen: u64,
     /// Frames in a row with none.
     calm: u32,
+    /// Frames since the last rise, with its own.
+    since_rise: u32,
 }
 
 #[cfg(test)]
@@ -3484,7 +3519,7 @@ fn set_elastic(most: u64) {
     ELASTIC_NOW.store(0, Relaxed);
     ELASTIC_MOST.store(most, Relaxed);
     let mut e = ELASTIC.lock().unwrap_or_else(|e| e.into_inner());
-    *e = Elastic { seen: REFUSED_FOR_BUDGET.load(Relaxed), calm: 0 };
+    *e = Elastic { seen: REFUSED_FOR_BUDGET.load(Relaxed), calm: 0, since_rise: ELASTIC_RISE_EVERY };
 }
 
 /// The budget the title's rests at outside its streaming pause.
@@ -3492,11 +3527,18 @@ fn rest_budget() -> u64 {
     LOWERED.load(Relaxed).max(ELASTIC_NOW.load(Relaxed))
 }
 
-/// Whether the elastic budget rises at a refusal with `room` bytes free on the
-/// card under its target. Such a refusal is no shortage to thin textures for
-/// (`crate::cardmem`).
+/// Whether the elastic budget rises at a refusal, now or in one of the next
+/// frames, with `room` bytes free on the card under its target. Such a refusal
+/// is no shortage to thin textures for (`crate::cardmem`).
 pub(crate) fn elastic_grows(room: u64) -> bool {
-    room >= ELASTIC_STEP && rest_budget() < ELASTIC_MOST.load(Relaxed)
+    let now = rest_budget();
+    now < ELASTIC_MOST.load(Relaxed) && elastic_has_room(now, title_use().0, room)
+}
+
+/// Whether the card's `room` takes a step more: what the pool may still take at
+/// its budget `now`, with `used` in use, is promised already.
+fn elastic_has_room(now: u64, used: u64, room: u64) -> bool {
+    room >= ELASTIC_STEP.saturating_add(now.saturating_sub(used))
 }
 
 /// The elastic budget after a frame, from `now` between `least` and `most`:
@@ -3506,7 +3548,7 @@ pub(crate) fn elastic_grows(room: u64) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn elastic_next(now: u64, least: u64, most: u64, used: u64, refused: bool, calm: u32, room: u64, over: bool) -> u64 {
     if refused && !over {
-        return if room >= ELASTIC_STEP { now.saturating_add(ELASTIC_STEP).min(most).max(now) } else { now };
+        return if elastic_has_room(now, used, room) { now.saturating_add(ELASTIC_STEP).min(most).max(now) } else { now };
     }
     if now > least && (over || calm >= ELASTIC_CALM) {
         // Under its use the title would retry without end what it holds.
@@ -3529,12 +3571,15 @@ pub(crate) fn elastic_tick(room: u64, over: bool) {
 /// start.
 fn elastic_step(total: u64, room: u64, over: bool) {
     let most = ELASTIC_MOST.load(Relaxed);
-    let (refused, calm) = {
+    let (refused, calm, room) = {
         let mut e = ELASTIC.lock().unwrap_or_else(|e| e.into_inner());
         let refused = total != e.seen;
         e.seen = total;
         e.calm = if refused { 0 } else { e.calm.saturating_add(1) };
-        (refused, e.calm)
+        // Between two rises there is no room for one.
+        let due = e.since_rise >= ELASTIC_RISE_EVERY;
+        e.since_rise = e.since_rise.saturating_add(1);
+        (refused, e.calm, if due { room } else { 0 })
     };
     let least = LOWERED.load(Relaxed);
     let next = |now| elastic_next(now, least, most, title_use().0, refused, calm, room, over);
@@ -3546,6 +3591,7 @@ fn elastic_step(total: u64, room: u64, over: bool) {
     // The use may have moved before the lock was had.
     let to = next(now);
     ELASTIC_NOW.store(to, Relaxed);
+    t.set_categories(to);
     // Never under a rescue that has not come back yet.
     let held = to.max(RESCUED_TO.load(Relaxed));
     if stream_budget_loan_enabled() {
@@ -3554,12 +3600,15 @@ fn elastic_step(total: u64, room: u64, over: bool) {
         t.set_budget(held);
     }
     drop(t);
+    if to > now {
+        ELASTIC.lock().unwrap_or_else(|e| e.into_inner()).since_rise = 1;
+    }
     if now == least && to > now {
         tracing::info!(
             from_mb = now >> 20,
             most_mb = most >> 20,
             card_room_mb = room >> 20,
-            "streamed memory: loads were refused with room on the card; the pool's budget rises"
+            "streamed memory: loads were refused with room on the card; the pool's budget rises, and the categories' with it"
         );
     }
 }
@@ -8573,6 +8622,7 @@ mod tests {
         TEST_PEAK.store(0, Relaxed);
         T_PAUSE.store(0, Relaxed);
         OWN.store(0, Relaxed);
+        OWN_CATEGORIES.iter().for_each(|c| c.store(0, Relaxed));
         LOWERED.store(0, Relaxed);
         CEILING.store(0, Relaxed);
         LOANS.store(0, Relaxed);
@@ -9125,6 +9175,15 @@ mod tests {
             elastic_step(self.total, room, over);
             TEST_BUDGET.load(Relaxed) / MIB
         }
+
+        /// After the frames from one rise to the next, each with a refusal.
+        fn rise(&mut self, room: u64) -> u64 {
+            let first = self.frame(1, room, false);
+            for _ in 1..ELASTIC_RISE_EVERY {
+                assert_eq!(self.frame(1, room, false), first, "one step in {ELASTIC_RISE_EVERY} frames");
+            }
+            first
+        }
     }
 
     impl Drop for Rising {
@@ -9154,7 +9213,7 @@ mod tests {
         assert_eq!(b.frame(9, room, true), 2400, "the card is short of memory");
         assert!(elastic_grows(room) && !elastic_grows(ELASTIC_STEP - 1));
         for want in [2432, 2464, 2470, 2470] {
-            assert_eq!(b.frame(1, room, false), want);
+            assert_eq!(b.rise(room), want);
         }
         assert!(!elastic_grows(room), "at the title's own nothing rises");
         assert_eq!(elastic_most(2400 * MIB, 3977 * MIB, 3000 * MIB), 3000 * MIB, "within the arena");
@@ -9166,7 +9225,7 @@ mod tests {
         let mut b = Rising::to(3977 * MIB);
         let room = 500 * MIB;
         for want in [2432, 2464, 2496, 2528] {
-            assert_eq!(b.frame(1, room, false), want);
+            assert_eq!(b.rise(room), want);
         }
         for _ in 1..ELASTIC_CALM {
             assert_eq!(b.frame(0, room, false), 2528, "not before the calm is over");
@@ -9183,6 +9242,73 @@ mod tests {
             b.frame(0, 0, true);
         }
         assert_eq!(b.frame(0, 0, true), 2400, "never under the lowered one");
+    }
+
+    #[test]
+    fn the_categories_go_up_and_down_with_the_elastic_budget() {
+        let mut b = Rising::to(3977 * MIB);
+        let now = || TEST_CATEGORIES.each_ref().map(|c| c.load(Relaxed));
+        let title = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|c| c * MIB);
+        // Nothing was lowered at the start (another test's title): none is written.
+        let before = now();
+        b.rise(500 * MIB);
+        assert_eq!(now(), before);
+        for (at, c) in OWN_CATEGORIES.iter().zip(title) {
+            at.store(c, Relaxed);
+        }
+        let mut pool = 0;
+        for _ in 0..60 {
+            // (The title fills what it was given.)
+            pool = b.rise(500 * MIB);
+            TEST_USED.store(pool * MIB, Relaxed);
+            assert_eq!(now(), category_budgets(title, pool * MIB, 3977 * MIB), "{pool}");
+            assert_eq!(now()[5..], title[5..], "the small ones are never less");
+        }
+        assert_eq!((pool, now()), (3977, title), "all of the title's own again");
+        // The card is full: back down with the pool's.
+        TEST_USED.store(2300 * MIB, Relaxed);
+        for _ in 0..60 {
+            pool = b.frame(0, 0, true);
+        }
+        assert_eq!((pool, now()), (2400, category_budgets(title, 2400 * MIB, 3977 * MIB)));
+        assert_eq!(now()[0] / MIB, 620);
+        TEST_CATEGORIES.iter().chain(&OWN_CATEGORIES).for_each(|c| c.store(0, Relaxed));
+    }
+
+    /// What the pool may still take is promised: a title that takes its time does
+    /// not have it promised twice.
+    #[test]
+    fn an_elastic_budget_never_promises_more_than_the_card_has_room_for() {
+        let mut b = Rising::to(3977 * MIB);
+        let room = 500 * MIB;
+        let mut pool = 0;
+        for _ in 0..60 {
+            pool = b.rise(room);
+        }
+        assert_eq!(pool, 2400 + 480, "what is in use has not moved, and so neither has the room");
+        assert!(!elastic_grows(room));
+        TEST_USED.store(2880 * MIB, Relaxed);
+        assert!(elastic_grows(room) && !elastic_grows(ELASTIC_STEP - 1));
+    }
+
+    /// A card with 700 MB under its target, of which 450 are to stay, and a title
+    /// that takes all it is given at once; a load is on the card half a second
+    /// after its place was handed out.
+    #[test]
+    fn the_card_stays_under_its_target_while_the_elastic_budget_rises() {
+        const LATE: usize = 25;
+        let mut b = Rising::to(3977 * MIB);
+        let (target, reserve, mut card) = (6700 * MIB, 450 * MIB, 6000 * MIB);
+        let mut coming = std::collections::VecDeque::from([0u64; LATE]);
+        let (mut most, mut pool) = (0, 0);
+        for _ in 0..3000 {
+            card += coming.pop_front().unwrap();
+            most = most.max(card);
+            pool = b.frame(1, target.saturating_sub(card + reserve), card > target) * MIB;
+            coming.push_back(pool.saturating_sub(TEST_USED.swap(pool, Relaxed)));
+        }
+        assert!(most < target - reserve / 2, "{} MB under the target", (target - most) / MIB);
+        assert!(pool >= 2600 * MIB, "and the room is used: {} MB", pool / MIB);
     }
 
     #[test]

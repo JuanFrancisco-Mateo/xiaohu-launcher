@@ -32,6 +32,12 @@
 //! Once below the reserve the policy holds until [`RESUME`] is free, so a PC
 //! that moves about the reserve does not change rules every second.
 //!
+//! With `XIAOHU_UPLOAD_HEAP_HOLD` (off by default) those kept until [`IDLE`]
+//! stay for as long as memory is short ([`due_with_hold`]): as many heaps, but
+//! no longer only for 15 s. A title that streams in bursts, one at each cut of a
+//! scene, is quiet for longer than that between two of them, and made the same
+//! heap again on a frame thread at the next one.
+//!
 //! This file only decides; `crate::heaps` owns the heaps and releases them on
 //! `xiaohu-drop`.
 
@@ -116,6 +122,15 @@ pub(crate) struct Empty {
     pub(crate) idle: Duration,
 }
 
+/// How many empty upload heaps stay past [`HOLD`] at a level.
+const fn kept_at(memory: Memory) -> usize {
+    match memory {
+        Memory::Plenty => 0,
+        Memory::Short | Memory::Critical => MAX_KEPT,
+        Memory::Floor => FLOOR_KEPT,
+    }
+}
+
 /// Numbers of empty upload heaps a 1 Hz sweep releases below the reserve:
 /// those past the kept ones once idle for [`HOLD`], together; with none of
 /// them, the one idle longest once idle for [`IDLE`]. Under
@@ -130,11 +145,10 @@ pub(crate) fn due(empties: &[Empty], memory: Memory) -> Vec<usize> {
 /// [`due`] where `parts` heaps take the place of one (`XIAOHU_HEAP_PARTS`): as
 /// many bytes are kept, in more heaps, and as many go in a second once idle.
 pub(crate) fn due_in_parts(empties: &[Empty], memory: Memory, parts: usize) -> Vec<usize> {
-    let kept = parts * match memory {
-        Memory::Plenty => return Vec::new(),
-        Memory::Short | Memory::Critical => MAX_KEPT,
-        Memory::Floor => FLOOR_KEPT,
-    };
+    if memory == Memory::Plenty {
+        return Vec::new();
+    }
+    let kept = parts * kept_at(memory);
     let mut ordered = empties.to_vec();
     ordered.sort_by_key(|e| (e.idle, e.number));
     if memory == Memory::Critical {
@@ -173,9 +187,86 @@ pub(crate) fn due_beside_one_ahead(empties: &[Empty], memory: Memory, parts: usi
     due
 }
 
+/// [`due_in_parts`] with `XIAOHU_UPLOAD_HEAP_HOLD`: as many are kept as without
+/// it, however long they lay unused. Critical commit takes them as before, and
+/// so does a refusal of the system (`crate::heaps::give_back_kept_uploads`).
+pub(crate) fn due_with_hold(empties: &[Empty], memory: Memory, parts: usize) -> Vec<usize> {
+    let mut due = due_in_parts(empties, memory, parts);
+    if matches!(memory, Memory::Short | Memory::Floor) {
+        due.truncate(empties.len().saturating_sub(parts * kept_at(memory)));
+    }
+    due
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_the_hold_the_kept_ones_stay_however_long_they_lie_unused() {
+        let all: Vec<Empty> = (0..5).map(|i| empty(i, 128, 60_000 + 100 * i as u64)).collect();
+        // As many as without it are kept, and those past them go as before.
+        assert_eq!(due_with_hold(&all, Memory::Short, 1), [2, 3, 4]);
+        assert_eq!(due_with_hold(&all, Memory::Floor, 1), [1, 2, 3, 4]);
+        assert_eq!(due_with_hold(&all, Memory::Short, 1), due(&all, Memory::Short));
+        // Then nothing goes any more, where without it one would each second.
+        assert!(due_with_hold(&all[..MAX_KEPT], Memory::Short, 1).is_empty());
+        assert_eq!(due(&all[..MAX_KEPT], Memory::Short), [1]);
+        assert!(due_with_hold(&all[..FLOOR_KEPT], Memory::Floor, 1).is_empty());
+        assert_eq!(due(&all[..FLOOR_KEPT], Memory::Floor), [0]);
+        assert!(due_with_hold(&[], Memory::Short, 1).is_empty());
+        // Those the hold of a burst still covers stay either way.
+        let fresh = [empty(0, 128, 10), empty(1, 128, 20), empty(2, 128, 30)];
+        assert!(due_with_hold(&fresh, Memory::Floor, 1).is_empty());
+    }
+
+    #[test]
+    fn the_hold_ends_where_commit_is_critical_and_begins_where_memory_is_short() {
+        let two = [empty(0, 128, 60_000), empty(1, 128, 500)];
+        assert_eq!(due_with_hold(&two, Memory::Critical, 1), [0]);
+        assert!(due_with_hold(&two, Memory::Plenty, 1).is_empty(), "the legacy rules decide there");
+        for memory in [Memory::Plenty, Memory::Critical] {
+            assert_eq!(due_with_hold(&two, memory, 1), due(&two, memory), "{memory:?}");
+        }
+    }
+
+    #[test]
+    fn the_hold_counts_parts_as_the_rules_beside_it() {
+        let parts: Vec<Empty> = (0..9).map(|i| empty(i, 32, 60_000 + 100 * i as u64)).collect();
+        assert_eq!(due_with_hold(&parts, Memory::Short, 4), [8]);
+        assert!(due_with_hold(&parts[..8], Memory::Short, 4).is_empty());
+        assert_eq!(due_with_hold(&parts[..8], Memory::Floor, 4), [4, 5, 6, 7]);
+        assert!(due_with_hold(&parts[..4], Memory::Floor, 4).is_empty());
+    }
+
+    #[test]
+    fn a_hold_second_by_second_never_gives_a_heap_back_and_wants_it_again() {
+        // A burst every 40 s takes one heap for a second. Without the hold it is made anew each time.
+        let makings = |hold: bool| {
+            let (mut idle, mut made) = (Vec::<u64>::new(), 0);
+            for second in 0..400u64 {
+                if second % 40 == 0 {
+                    if idle.pop().is_none() {
+                        made += 1;
+                    }
+                    idle.push(0);
+                } else {
+                    idle.iter_mut().for_each(|s| *s += 1);
+                }
+                let empties: Vec<Empty> = idle.iter().enumerate().map(|(i, s)| empty(i, 128, 1_000 * s)).collect();
+                let due = if hold {
+                    due_with_hold(&empties, Memory::Floor, 1)
+                } else {
+                    due_in_parts(&empties, Memory::Floor, 1)
+                };
+                for number in due.into_iter().rev() {
+                    idle.remove(number);
+                }
+            }
+            made
+        };
+        assert_eq!((makings(false), makings(true)), (10, 1));
+    }
 
     #[test]
     fn one_heap_is_made_ahead_down_to_the_floor_while_there_is_commit() {

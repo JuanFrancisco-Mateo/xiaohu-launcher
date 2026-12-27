@@ -127,6 +127,12 @@ fn frames_of(mode: u8) -> u32 {
     if mode == 2 { 8 } else { 4 }
 }
 
+/// `frames`, but no more than the resolve counts one by one: with the longer memory for everything
+/// (`XIAOHU_GI_HOLD=2`) the stored 7 is a whole history already.
+fn plain_count(frames: u32, hold: crate::shader_replace::GiHold) -> u32 {
+    if hold == crate::shader_replace::GiHold::All { frames.min(6) } else { frames }
+}
+
 /// Whether `desc` is the image of gathered frames, for light of `light`'s size.
 pub(crate) fn fits_seen(desc: &D3D12_RESOURCE_DESC, light: &D3D12_RESOURCE_DESC) -> bool {
     beside(desc, light) && matches!(desc.Format, DXGI_FORMAT_R8_UINT | DXGI_FORMAT_R8_TYPELESS)
@@ -237,7 +243,8 @@ pub(crate) fn after(list: &HostList, desc: &D3D12_RESOURCE_DESC, views: &Views) 
     let Some(pass) = ready() else {
         return false;
     };
-    let (width, height, frames) = (desc.Width as u32, desc.Height, frames_of(mode));
+    let (width, height) = (desc.Width as u32, desc.Height);
+    let frames = plain_count(frames_of(mode), crate::shader_replace::gi_hold());
     let words = [width, height, frames, 0u32];
     let tables = [views.diffuse, views.glow, views.seen, views.far, views.depth, views.surface];
     let l = &list.list;
@@ -273,6 +280,9 @@ mod tests {
         assert_eq!([Some("1"), Some(" ON "), Some("true")].map(mode_from), [1; 3]);
         assert_eq!([Some("2"), Some("strong")].map(mode_from), [2; 2]);
         assert!(frames_of(1) < frames_of(2) && frames_of(2) < 15, "a full history is never touched");
+        use crate::shader_replace::GiHold;
+        assert_eq!([GiHold::Off, GiHold::Metal].map(|h| plain_count(frames_of(2), h)), [frames_of(2); 2]);
+        assert!(plain_count(frames_of(2), GiHold::All) < 7, "nor one the longer memory calls whole");
     }
 
     /// (The one test that asks: the mode is the process's.)

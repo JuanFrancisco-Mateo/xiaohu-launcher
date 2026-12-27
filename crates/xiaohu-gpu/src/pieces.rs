@@ -36,7 +36,7 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`CHUNK`] (or [`chunk`]): a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
 //!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
@@ -142,6 +142,42 @@ const OWN: u64 = LARGE / 2;
 /// (geometry mappings run on the copy queue, behind active graphics/compute
 /// work on unmaps), small against what a buffer holds.
 const CHUNK: u64 = 4 << 20;
+
+/// `XIAOHU_PIECES_CHUNK_KB` (alias `VICTORY_PIECES_CHUNK_KB`): the bytes of a
+/// large buffer that get their memory together, `256`, `512`, `1024` or `2048`
+/// KiB in place of [`CHUNK`]. After some minutes of play 605 MB of pieces lay on
+/// 860 MB of chunks of 4 MiB, on 743 MB of 1 MiB and on 666 MB of 256 KiB (one
+/// place, 22 Dec 2026). More of them are mapped and unmapped then, in the same
+/// calls.
+fn chunk() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let said = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let asked = said("XIAOHU_PIECES_CHUNK_KB").or_else(|| said("VICTORY_PIECES_CHUNK_KB"));
+        let bytes = chunk_of(asked.as_deref());
+        if asked.is_some() {
+            tracing::info!(
+                kb = bytes >> 10,
+                "pieces: the bytes of streamed geometry's buffers that get their memory together (XIAOHU_PIECES_CHUNK_KB)"
+            );
+        }
+        bytes
+    })
+}
+
+/// [`chunk`] from what is asked; anything but the sizes named there is [`CHUNK`].
+fn chunk_of(asked: Option<&str>) -> u64 {
+    let Some(asked) = asked else { return CHUNK };
+    match xiaohu_core::switch::unquoted(asked).trim().parse::<u64>() {
+        Ok(kb @ (256 | 512 | 1024 | 2048)) => kb << 10,
+        Ok(0 | 4096) => CHUNK,
+        _ => {
+            tracing::warn!("XIAOHU_PIECES_CHUNK_KB: expected 256, 512, 1024, 2048 or 4096, staying at 4096");
+            CHUNK
+        }
+    }
+}
+
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -208,6 +244,24 @@ fn in_test_child(test: &str) -> bool {
     eprint!("{}", String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && report.contains("test result: ok. 1 passed;"), "{report}");
     false
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::{CHUNK, LARGE, chunk_of};
+
+    #[test]
+    fn the_chunks_size_is_one_of_those_that_fit_a_large_buffer() {
+        for same in [None, Some("0"), Some("4096"), Some("3"), Some("8192"), Some("much"), Some("-1")] {
+            assert_eq!(chunk_of(same), CHUNK, "{same:?}");
+        }
+        for (asked, kb) in [("256", 256), (" 512 ", 512), ("\"1024\"", 1024), ("2048", 2048)] {
+            let bytes = chunk_of(Some(asked));
+            assert_eq!(bytes, kb << 10, "{asked:?}");
+            // Whole tiles, and a whole number of them in a buffer.
+            assert!(bytes.is_multiple_of(64 << 10) && LARGE.is_multiple_of(bytes));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -332,6 +386,8 @@ struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
+    /// The size it was made with. An own buffer takes less than its slots' addresses.
+    bytes: u64,
     /// A large buffer's free units: first unit → units, apart.
     free: Option<BTreeMap<u32, u32>>,
     /// A large buffer that is a reserved one: its memory follows its
@@ -625,7 +681,7 @@ impl State {
     fn held_bytes(&self) -> [u64; 3] {
         let of = |rest: &Rest| match rest {
             Rest::Units(_, _, n, _) => u64::from(*n) * UNIT,
-            Rest::Own(slot) => self.buffers.get(slot).map_or(0, |b| u64::from(b.slots) * LARGE),
+            Rest::Own(slot) => self.buffers.get(slot).map_or(0, |b| b.bytes),
         };
         let live: u64 = self.pieces.values().map(|p| p.len).sum();
         let (mut lists, mut submissions) = (0u64, 0u64);
@@ -772,7 +828,7 @@ impl State {
     /// slots' addresses, a large one with all its units free. With none made
     /// the slots are free again. No address in them is a piece's before this.
     fn install(&mut self, new: &New, made: Option<Fresh>) {
-        let &New { slot, slots, large, .. } = new;
+        let &New { slot, slots, size, large } = new;
         let Some(Fresh { resource, sparse, shadow }) = made else {
             for s in slot..slot + slots {
                 self.taken[s as usize] = false;
@@ -799,7 +855,7 @@ impl State {
         if large && sparse.is_none() {
             crate::sparse::whole(crate::sparse::Class::Geometry);
         }
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse, empty_since: None });
+        self.buffers.insert(slot, Buffer { resource, slots, bytes: size, free, sparse, empty_since: None });
         if large {
             self.large_made += 1;
             LARGE_BUFFERS.fetch_add(1, Relaxed);
@@ -1002,7 +1058,7 @@ fn make_buffer(new: &New) -> Option<Fresh> {
     let sparse = if large {
         crate::sparse::Sparse::new(
             size,
-            CHUNK,
+            chunk(),
             windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
             crate::sparse::Class::Geometry,
         )
@@ -2897,7 +2953,7 @@ mod tests {
         let id = {
             let mut g = state();
             let s = g.as_mut().unwrap();
-            s.buffers.insert(0, Buffer { resource: to, slots: 1, free: None, sparse: None, empty_since: None });
+            s.buffers.insert(0, Buffer { resource: to, slots: 1, bytes: UNIT, free: None, sparse: None, empty_since: None });
             s.pieces[&ADDRESS].id
         };
         let system = bytes.as_ptr() as usize;
@@ -2939,7 +2995,7 @@ mod tests {
         let id = {
             let mut g = state();
             let s = g.as_mut().unwrap();
-            s.buffers.insert(0, Buffer { resource: to, slots: 1, free: None, sparse: None, empty_since: None });
+            s.buffers.insert(0, Buffer { resource: to, slots: 1, bytes: UNIT, free: None, sparse: None, empty_since: None });
             s.pieces[&ADDRESS].id
         };
         let system = bytes.as_ptr() as usize;
@@ -2984,7 +3040,7 @@ mod tests {
         {
             let mut g = state();
             let s = g.as_mut().unwrap();
-            s.buffers.insert(0, Buffer { resource: to, slots: 1, free: None, sparse: None, empty_since: None });
+            s.buffers.insert(0, Buffer { resource: to, slots: 1, bytes: UNIT, free: None, sparse: None, empty_since: None });
             s.pieces.get_mut(&(ADDRESS + UNIT)).unwrap().written = true;
         }
         let id = |address: u64| state().as_ref().unwrap().pieces[&address].id;
@@ -3017,7 +3073,7 @@ mod tests {
         let id = {
             let mut g = state();
             let s = g.as_mut().unwrap();
-            s.buffers.insert(0, Buffer { resource, slots: 1, free: None, sparse: None, empty_since: None });
+            s.buffers.insert(0, Buffer { resource, slots: 1, bytes: UNIT, free: None, sparse: None, empty_since: None });
             s.pieces[&ADDRESS].id
         };
         let from = bytes.as_ptr() as usize;
@@ -3403,5 +3459,54 @@ mod tests {
         assert_eq!(s.take_empty(empty + 2 * EMPTY_MS).len(), 1);
         assert!(s.buffers.is_empty() && !s.taken[0], "slot is free for the next buffer");
         assert_eq!(held(), before);
+    }
+
+    /// The addresses an own buffer takes go by whole slots, its memory does not: the report
+    /// counts the memory.
+    #[test]
+    fn a_released_own_buffer_is_counted_by_its_size_and_not_by_its_slots() {
+        let _range = open_range(4);
+        let len = 129 << 20;
+        let (slots, size) = own_size(len);
+        assert_eq!(slots, 1);
+        assert!((len + TAIL..LARGE).contains(&size));
+        let mut s = State { taken: vec![false; 4], ..State::default() };
+        let new = s.reserve(slots, size, false).unwrap();
+        let slot = new.slot;
+        s.install(&new, Some(fresh(&new, None)));
+        let address = slot_address(slot);
+        s.pieces.insert(
+            address,
+            Piece {
+                id: 1,
+                slot,
+                offset: 0,
+                len,
+                system: 0x1000,
+                used: len as usize,
+                object: 1,
+                bind: 0,
+                kind: Kind::Placed,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: 0,
+            },
+        );
+        assert_eq!(s.held_bytes(), [len, 0, 0]);
+        let now_inst = std::time::Instant::now();
+        s.pieces.remove(&address);
+        s.resting.push_back(Resting {
+            frame: 1,
+            at: now_inst,
+            sent: None,
+            rest: Rest::Own(slot),
+        });
+        assert_eq!(s.held_bytes(), [0, size, 0], "waits for the list");
+        assert!(s.held_line().contains(" 130 MB wait for lists"), "{}", s.held_line());
+        let _ = s.settle_at(1 + REST_FRAMES, now_inst, true, (2, 1));
+        assert_eq!(s.held_bytes(), [0, 0, size], "waits for the submission");
+        let _ = s.settle_at(1 + REST_FRAMES, now_inst, false, (2, 2));
+        assert_eq!(s.held_bytes(), [0; 3]);
     }
 }

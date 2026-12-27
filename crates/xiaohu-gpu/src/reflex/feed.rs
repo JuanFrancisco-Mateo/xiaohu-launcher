@@ -1,6 +1,24 @@
 //! Optional native pre-input pacing. Learn when an unmodified tick starts
 //! relative to the previous picture's completion. Move that phase forward
 //! a little, never subtract a fixed amount from every frame interval.
+//!
+//! It works between 14 and 30 ms a frame, without a frame rate limit and without generated
+//! frames. What it can fill is the time in which the card has nothing of ours: 0.86 ms a
+//! frame (0.4 to 1.7) in 18 runs without it on 22 and 23 Dec 2026 on an RTX 4070, 0.27 ms
+//! in the stretches of the six runs with it in which it was at work in more than three
+//! ticks of four. So 2 to 3 % more frames, 4 % at the very most.
+//!
+//! `XIAOHU_REFLEX_FEED_STAYS` (alias `VICTORY_REFLEX_FEED_STAYS`, off by default): one odd
+//! frame does not end it. Without it every tick that does not fit the forecast, every
+//! present the card had not finished and every frame out of its turn throws away what was
+//! learned, and the next start is 2 to 32 s away: in those six runs it was at work in 47 of
+//! 100 ticks. With it such a tick is the driver's own and the next goes on, until too many
+//! of them come together ([`ODD_MOST`]). Each such tick changes the driver's low latency
+//! mode twice, back and forth: `modes=` in the log's line counts that.
+//!
+//! The words `feed` and `feed_stays` of `XIAOHU_AT` change both while the game runs. Only a
+//! run that turns `feed` on and off by a plan says what it brings: the stretches in which it
+//! was thrown out are the uneven ones.
 use super::*;
 use crate::host::{instant_for_us, now_us};
 
@@ -22,6 +40,51 @@ pub(super) struct Plan {
 const BASE_COOLDOWN_US: u64 = 2_000_000;
 const MAX_BACKOFF_SHIFT: u32 = 4; // 2 s -> 4 s -> 8 s -> 16 s -> 32 s
 const STABLE_TICKS: u64 = 240;
+/// So many odd ticks end it with `XIAOHU_REFLEX_FEED_STAYS`, each forgotten after so many
+/// good ones: one in nine is borne for good, a scene that has changed ends it in a quarter
+/// of a second.
+const ODD_MOST: u32 = 10;
+const GOOD_FORGETS: u64 = 8;
+/// What a second in which the card stood too long counts for.
+const ODD_SECOND: u32 = 5;
+
+/// 0: the environment has not been read yet; 1: off; 2: on.
+static STAYS: AtomicU8 = AtomicU8::new(0);
+
+fn stays() -> bool {
+    match STAYS.load(Relaxed) {
+        0 => {
+            let on = crate::perf_flags::opt_in_with_alias(
+                "XIAOHU_REFLEX_FEED_STAYS",
+                "VICTORY_REFLEX_FEED_STAYS",
+            );
+            // (Whoever set it meanwhile is right.)
+            match STAYS.compare_exchange(0, 1 + u8::from(on), Relaxed, Relaxed) {
+                Ok(_) => on,
+                Err(set) => set == 2,
+            }
+        }
+        set => set == 2,
+    }
+}
+
+/// `feed=0` of `XIAOHU_AT`: the driver sleeps as without `XIAOHU_REFLEX_FEED`, for measuring.
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// `feed=1|0` of `XIAOHU_AT`, with `XIAOHU_REFLEX_FEED=1`; false for another word or without that.
+pub(crate) fn ask(text: &str) -> bool {
+    let Some(on) = xiaohu_core::switch::on_off(text).filter(|_| enabled()) else { return false };
+    HELD.store(!on, Relaxed);
+    true
+}
+
+/// Changes it while the game runs (`XIAOHU_AT`, word `feed_stays`); false for a word that is
+/// neither on nor off.
+pub(crate) fn ask_stays(text: &str) -> bool {
+    let Some(on) = xiaohu_core::switch::on_off(text) else { return false };
+    STAYS.store(1 + u8::from(on), Relaxed);
+    true
+}
 
 #[derive(Default)]
 struct Controller {
@@ -39,9 +102,28 @@ struct Controller {
     serial: u64,
     active_ticks: u64,
     exits: u32,
+    /// `XIAOHU_REFLEX_FEED_STAYS`.
+    stays: bool,
+    /// Odd ticks that are not forgotten yet, and all of them for the log.
+    odd: u32,
+    odd_seen: u64,
 }
 
 impl Controller {
+    /// Something does not fit. Whether it was at work and ends.
+    fn miss(&mut self, now: u64, odd: u32) -> bool {
+        if self.stays && self.trim != 0 {
+            self.odd += odd;
+            self.odd_seen += 1;
+            if self.odd < ODD_MOST {
+                // A plan made before this is not waited for.
+                self.serial = self.serial.wrapping_add(1);
+                return false;
+            }
+        }
+        self.reset(now)
+    }
+
     fn reset_with(&mut self, now: u64, penalize: bool) -> bool {
         let exited = self.trim != 0;
         if exited {
@@ -58,6 +140,7 @@ impl Controller {
         self.trim = 0;
         self.lead = 0;
         self.active_ticks = 0;
+        self.odd = 0;
         self.serial = self.serial.wrapping_add(1);
         exited
     }
@@ -70,8 +153,11 @@ impl Controller {
         let mut exited = false;
         let dt = now.saturating_sub(self.at);
         if frame != self.landed + 1 || !(10_000..=36_000).contains(&dt) {
-            exited = self.reset(now);
-            self.period = 0;
+            exited = self.miss(now, 1);
+            // (What stays at work keeps the time between two frames, too.)
+            if self.trim == 0 {
+                self.period = 0;
+            }
         } else if self.period == 0 {
             self.period = dt;
         } else {
@@ -85,6 +171,9 @@ impl Controller {
     fn update(&mut self, now: u64, idle: u64, valid: bool) -> bool {
         self.meter_at = now;
         self.idle = idle;
+        if valid && idle > 3_500 && self.stays && self.trim != 0 {
+            return self.miss(now, ODD_SECOND);
+        }
         if !valid || idle > 3_500 {
             let exited = self.reset(now);
             self.meter_at = 0;
@@ -113,7 +202,7 @@ impl Controller {
             || now.saturating_sub(self.at) > p + 4_000 || self.slept < 3_000
             || !(1_000..=24_000).contains(&now.saturating_sub(self.wake))
         {
-            self.reset(now);
+            self.miss(now, 1);
             return None;
         }
         // At entry the last tick has already run. Project the end of the
@@ -143,10 +232,13 @@ impl Controller {
         if error.unsigned_abs() > 4_000
             || !(3_000..=16_000).contains(&due.saturating_sub(now))
         {
-            self.reset(now);
+            self.miss(now, 1);
             return None;
         }
         self.active_ticks += 1;
+        if self.active_ticks % GOOD_FORGETS == 0 {
+            self.odd = self.odd.saturating_sub(1);
+        }
         if self.active_ticks >= STABLE_TICKS {
             self.exits = 0;
         }
@@ -203,7 +295,8 @@ impl Feed {
 
     fn on_sent(&mut self, flown: u64, frame: u64, air: u64, now: u64) {
         if air != 0 || frame == 0 {
-            if self.control.reset(now) {
+            let ended = if frame == 0 { self.control.reset(now) } else { self.control.miss(now, 1) };
+            if ended {
                 self.window.exits += 1;
             }
             if frame == 0 {
@@ -303,6 +396,7 @@ fn allowed_for(stamp: ModeStamp) -> bool {
     stamp.active
         && !cpu_pause_held(wanted, interval)
         && PAUSE_SYNC.refused_gen.load(Relaxed) != stamp.generation
+        && !HELD.load(Relaxed)
         && !external_hold()
 }
 
@@ -317,12 +411,13 @@ pub(super) fn prepare() -> Option<Plan> {
     let allowed = allowed_for(stamp);
     let mut s = state();
     s.sync_generation(stamp.generation);
+    s.control.stays = stays();
     let was_active = s.control.trim != 0;
     let plan = s.control.plan(now_us(), stamp.last_issued, allowed).map(|mut p| {
         p.generation = stamp.generation;
         p
     });
-    if was_active && plan.is_none() {
+    if was_active && s.control.trim == 0 {
         s.window.exits += 1;
     }
     PAUSE_SYNC.generation.store(if plan.is_some() { stamp.generation } else { 0 }, Relaxed);
@@ -364,21 +459,26 @@ pub(super) fn finish(plan: Option<Plan>, before: Instant, refused: bool) {
 }
 
 pub(super) fn line(slept: u64, sleeps: u64) {
-    let (w, backoff_exits) = {
+    let (w, backoff_exits, odd) = {
         let mut s = state();
-        (std::mem::take(&mut s.window), s.control.exits)
+        (std::mem::take(&mut s.window), s.control.exits, std::mem::take(&mut s.control.odd_seen))
     };
     let paused_live = PAUSE_SYNC.paused_live.load(Relaxed);
     let restore_pending = PAUSE_SYNC.restore_pending.load(Relaxed);
     let deferred = PAUSE_SYNC.deferred.swap(0, Relaxed);
     let resume_failed = PAUSE_SYNC.resume_failed.swap(0, Relaxed);
     let mode_refused = PAUSE_SYNC.refused_gen.load(Relaxed) != 0;
+    // How often the driver's mode was changed since the last line.
+    static MODES: AtomicU64 = AtomicU64::new(0);
+    let all = PAUSE_SYNC.entered.load(Relaxed) + PAUSE_SYNC.resumed.load(Relaxed);
+    let modes = all.wrapping_sub(MODES.swap(all, Relaxed));
     tracing::info!(
-        "Reflex feed: idle_ms={:.3} sleep_ms={:.3} trimmed_est_ms={:.3} controlled={}/{} exits={} backoff={} paused_live={} restore_pending={} deferred={} resume_failed={} mode_refused={}",
+        "Reflex feed: idle_ms={:.3} sleep_ms={:.3} trimmed_est_ms={:.3} controlled={}/{} exits={} backoff={} paused_live={} restore_pending={} deferred={} resume_failed={} mode_refused={} stays={} odd={odd} modes={modes} held={}",
         w.idle as f64 / w.frames.max(1) as f64 / 1000.0,
         slept as f64 / sleeps.max(1) as f64 / 1000.0,
         w.trimmed as f64 / w.controlled.max(1) as f64 / 1000.0, w.controlled, sleeps,
         w.exits, backoff_exits, paused_live, restore_pending, deferred, resume_failed, mode_refused,
+        stays(), HELD.load(Relaxed),
     );
 }
 
@@ -429,6 +529,78 @@ mod tests {
         assert!((20_990..=21_010).contains(&c.period));
         assert!(c.plan(c.wake + 10_000, c.landed + 3, true).is_none());
         assert_eq!(c.trim, 0);
+    }
+
+    /// The card's clock with the ticks where the plans put them: how many of `frames` ticks
+    /// are ours. Every 30th picture is `late` us late, and every 40th present is not finished.
+    fn share_at_work(stays: bool, frames: u64, late: u64) -> (f64, Controller) {
+        let mut c = Controller { stays, ..steady() };
+        let (mut ours, mut end) = (0, c.at);
+        for n in 1..=frames {
+            let now = c.wake + 10_000;
+            let plan = c.plan(now, c.landed + 2, true);
+            ours += u64::from(plan.is_some());
+            // The driver's own ticks keep their distance to the card's ends.
+            let driver = end + 22_000 + 6_000;
+            end += 22_000;
+            c.wake = plan.map_or(driver, |plan| plan.due);
+            if n % 40 == 0 {
+                c.miss(now, 1);
+            }
+            c.land(c.landed + 1, end + if n % 30 == 0 { late } else { 0 });
+            if n % 45 == 0 {
+                c.update(c.at, 1_000, true);
+            }
+            c.meter_at = c.at;
+        }
+        (ours as f64 / frames as f64, c)
+    }
+
+    #[test]
+    fn odd_frames_now_and_then_do_not_end_it_when_it_stays() {
+        // A minute and a half at 45 frames a second.
+        let (before, _) = share_at_work(false, 4_000, 5_000);
+        let (after, c) = share_at_work(true, 4_000, 5_000);
+        assert!(before < 0.3, "without the switch it is at work in {before:.2} of the ticks");
+        assert!(after > 0.85, "with it in {after:.2}");
+        assert_eq!(c.exits, 0);
+        assert!(c.odd_seen >= 100 && c.odd < ODD_MOST, "{} odd ticks, {} left", c.odd_seen, c.odd);
+        // Without odd frames both do the same.
+        let calm = |stays| {
+            let mut c = Controller { stays, ..steady() };
+            (0..500)
+                .map(|_| {
+                    let plan = c.plan(c.wake + 10_000, c.landed + 2, true);
+                    c.wake = plan.map_or(c.wake + c.period, |plan| plan.due);
+                    c.land(c.landed + 1, c.at + 22_000);
+                    c.meter_at = c.at;
+                    c.wake
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(calm(false), calm(true));
+    }
+
+    #[test]
+    fn it_ends_all_the_same_when_nothing_fits_any_more() {
+        let at_work = || Controller { stays: true, samples: 32, lead: 16_000, trim: 1_000, ..steady() };
+        // Ticks that miss the forecast, one behind the other.
+        let mut c = at_work();
+        let ticks = (1..).find(|_| c.plan(c.wake + 40_000, 12, true).is_none() && c.trim == 0).unwrap();
+        assert_eq!((ticks, c.exits, c.odd), (ODD_MOST, 1, 0));
+        // Two seconds with a card that stands.
+        let mut c = at_work();
+        assert!(!c.update(c.at, 4_000, true) && c.trim != 0);
+        assert!(c.update(c.at, 4_000, true) && c.trim == 0);
+        // A menu, a limit or generated pictures, at once.
+        let mut c = at_work();
+        assert!(c.update(c.at, 1_000, false) && c.trim == 0);
+        let mut c = at_work();
+        assert!(c.plan(c.wake + 10_000, 12, false).is_none() && c.trim == 0);
+        // An odd tick makes a plan from before it void.
+        let mut c = at_work();
+        let serial = c.serial;
+        assert!(!c.miss(c.at, 1) && c.serial != serial && c.trim == 1_000);
     }
 
     #[test]

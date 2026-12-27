@@ -3,6 +3,7 @@ pub mod creep;
 mod freeze_physics;
 mod freeze_trains;
 mod scene;
+mod scene_pace;
 mod solver_guard;
 mod still;
 mod title_camera;
@@ -531,7 +532,10 @@ unsafe extern "system" fn game_step(timer: *mut u8, dt: f32, scale: f32, clamp: 
         },
         2 => unsafe { original(timer, dt, scale * value, clamp) },
         3 => unsafe { original(timer, value, 1., 0) },
-        _ => unsafe { original(timer, dt, scale, clamp) },
+        _ => match scene_pace::step() {
+            Some(step) => unsafe { original(timer, step, 1., 0) },
+            None => unsafe { original(timer, dt, scale, clamp) },
+        },
     }
 }
 

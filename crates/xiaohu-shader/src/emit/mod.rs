@@ -107,7 +107,7 @@ mod lower_tests;
 #[cfg(test)]
 mod sampler_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, linear_shadow_atlas, rules_for, use_linear_shadow_atlas};
 pub mod sites;
 mod bary_gs;
 mod container;
@@ -156,13 +156,13 @@ pub use bitcode::opt::{
 pub use lower::{
     EMULATED_BARYCENTRICS, EMULATED_CORNER, EXPOSURE_TABLE_ATOMICS_HASHES, INTEL_COMMITTED_GUARD,
     INTEL_EVERY_THREAD_WAITS, INTEL_LDS_WAVE_FENCE, INTEL_MESH_FOLD, INTEL_TABLE_ATOMICS,
-    TableAtomicsScope, barycentrics_emulated, every_thread_waits, intel_mesh_fold,
+    TableAtomicsScope, barycentrics_emulated, double_sums_counted, every_thread_waits, intel_mesh_fold,
     parse_intel_group_forms, committed_guard_enabled, committed_guard_reason, parse_committed_guard_for,
     host_f32tof16, host_f32tof16_asked, host_float_bits, host_native16, host_nvidia,
     host_uses_wave32, intel_forms, lds_wave_fence_on, moves_user_data, nvidia_promoted_zero,
     nvidia_promoted_zero_count, nvidia_user_zero, effective_nvidia_user_zero, shift_words, shift_words_asked, shift_words_in,
     nvidia_user_zero_override, parse_nvidia_user_zero_override, parse_table_atomics_scope,
-    ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_f32tof16, set_host_max_wave,
+    ps_keep_waterfall_enabled, set_count_double_sums, set_emulate_barycentrics, set_host_f32tof16, set_host_max_wave,
     set_host_native16, set_host_nvidia, set_ps_keep_waterfall_default, set_wave_lane_count_min,
     table_atomics, table_atomics_scope, table_atomics_scope_key, take_list_reads, user_data_dense,
     user_data_layout, user_data_layout_in, user_table_hot, user_table_swaps, user_table_words, user_words_cap, wave_lane_count_min,
@@ -624,12 +624,12 @@ pub fn early_depth_recover() -> bool {
 }
 
 /// Pure parser for `XIAOHU_SUN_TILE_PACK` / `VICTORY_SUN_TILE_PACK`
-/// (default off). Accepts `1`/`on`/`true`/`yes` (case-insensitive, trimmed).
+/// (default on). Only `0`/`off`/`false`/`no` (case-insensitive, trimmed) turns it off.
 pub fn parse_sun_tile_pack(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "on" | "true" | "yes")
-    )
+    let Some(v) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return true;
+    };
+    !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
 #[cfg(test)]
@@ -638,9 +638,9 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Whether the opt-in sunlit-tile material-flag pack fix for title shader
-/// `2f03a2df10503cef` (`XIAOHU_SUN_TILE_PACK=1` / `VICTORY_SUN_TILE_PACK=1`,
-/// default off) is enabled. Read once at startup; folded into the shader cache key.
+/// Whether the sunlit-tile material-flag pack fix for title shader
+/// `2f03a2df10503cef` (`XIAOHU_SUN_TILE_PACK`, alias `VICTORY_SUN_TILE_PACK`,
+/// default on) is enabled. Read once at startup; folded into the shader cache key.
 pub fn sun_tile_pack() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_SUN_TILE_PACK.get() {
@@ -698,6 +698,164 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     pub(super) static TEST_EVEN_BARRIERS: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    pub(super) static TEST_REFLECTION_FADE_WHOLE_FRAME: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_CUBE_ARRAY_SAMPLES: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_ROAD_NORMALS_BY_SHAPE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_LAMP_SHADOW_FENCE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_CLOSING_COUNT_MEET: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_LIFT_LIGHT_LIMIT: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_WHOLE_RAY_RECORDS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_FULL_REFLECTION_CACHE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether the five temporal reflection-resolve compute shaders in
+/// `by_hash::REFLECTION_CACHE` expand their 8x8 LDS texel cache to 16x16
+/// (4,608 bytes) so full-resolution reflections read all 12x12 texels without
+/// an 8-pixel grid artifact. Half-resolution reflections read the same texels
+/// as before. Default on; `XIAOHU_FULL_REFLECTION_CACHE=0` /
+/// `VICTORY_FULL_REFLECTION_CACHE=0` restores the title's 8x8 cache.
+pub fn full_reflection_cache() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_FULL_REFLECTION_CACHE.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_FULL_REFLECTION_CACHE").ok();
+        let alias = std::env::var("VICTORY_FULL_REFLECTION_CACHE").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Whether the 17 compute shaders in `by_hash::WHOLE_RECORDS` compute pixel
+/// ray-record offsets as `3u * uint(index)` instead of `uint(3.0 * index)` so
+/// internal resolutions above 5,592,405 pixels (e.g. 4K native/DLAA) do not
+/// round odd offsets past `2^24`. Default on; `XIAOHU_WHOLE_RAY_RECORDS=0` /
+/// `VICTORY_WHOLE_RAY_RECORDS=0` restores the title's float product.
+pub fn whole_ray_records() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_WHOLE_RAY_RECORDS.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_WHOLE_RAY_RECORDS").ok();
+        let alias = std::env::var("VICTORY_WHOLE_RAY_RECORDS").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Whether `by_hash::LIFTED_LIMITS` lifts the 16-shadowed-light-per-tile limit
+/// in `CS_RTConstantCostShadowsTileClassificationNormalCones` (`2620618869072a85`)
+/// so lights past the sixteenth trace at the lowest rate instead of dropping to
+/// black shadow boxes. Default on; `XIAOHU_LIFT_LIGHT_LIMIT=0` /
+/// `VICTORY_LIFT_LIGHT_LIMIT=0` restores the title's 16-light cutoff.
+pub fn lift_light_limit() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_LIFT_LIGHT_LIMIT.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_LIFT_LIGHT_LIMIT").ok();
+        let alias = std::env::var("VICTORY_LIFT_LIGHT_LIMIT").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Whether the five local-light shadow shaders in `by_hash::LAMP_SHADOW_FENCE`
+/// emit a group-memory fence (`dx.op.barrier` mode 8) before LDS accesses on
+/// every card (not only Intel under `XIAOHU_LDS_WAVE_FENCE`).
+/// Default on; `XIAOHU_LAMP_SHADOW_FENCE=0` / `VICTORY_LAMP_SHADOW_FENCE=0`
+/// restores host-default fencing.
+pub fn lamp_shadow_fence() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_LAMP_SHADOW_FENCE.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_LAMP_SHADOW_FENCE").ok();
+        let alias = std::env::var("VICTORY_LAMP_SHADOW_FENCE").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Whether the six `by_hash::FENCED_MEETINGS` far-scenery batching shaders
+/// insert one extra group+UAV+LDS meeting before their closing first-lane read
+/// on wave32 hosts (`bitcode::opt::closing_count`).
+/// Default on; `XIAOHU_CLOSING_COUNT_MEET=0` / `VICTORY_CLOSING_COUNT_MEET=0`
+/// disables it.
+pub fn closing_count_meet() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_CLOSING_COUNT_MEET.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_CLOSING_COUNT_MEET").ok();
+        let alias = std::env::var("VICTORY_CLOSING_COUNT_MEET").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Whether the shape-based road-normal gradient rewrite (`emit::bitcode::opt::road`)
+/// runs on pixel shaders targeting <=32-lane hosts.
+/// Default on; `XIAOHU_ROAD_NORMALS_BY_SHAPE=0` / `VICTORY_ROAD_NORMALS_BY_SHAPE=0`
+/// disables it.
+pub fn road_normals_by_shape() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_ROAD_NORMALS_BY_SHAPE.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_ROAD_NORMALS_BY_SHAPE").ok();
+        let alias = std::env::var("VICTORY_ROAD_NORMALS_BY_SHAPE").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Whether the six distant street-lamp programs in `by_hash::CUBE_ARRAYS` lower
+/// their console 2D-array `image_sample_lz` as DXIL `TextureCubeArray`.
+/// Default on; `XIAOHU_CUBE_ARRAY_SAMPLES=0` / `VICTORY_CUBE_ARRAY_SAMPLES=0`
+/// restores lowering as `Texture2DArray`.
+pub fn cube_array_samples() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_CUBE_ARRAY_SAMPLES.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_CUBE_ARRAY_SAMPLES").ok();
+        let alias = std::env::var("VICTORY_CUBE_ARRAY_SAMPLES").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Whether reflection-fade noise in `f0c91b4d2578f5bf` uses the whole frame
+/// number (low 8 bits after `+ 4`) instead of only its low 3 bits (`& 7`).
+/// Default on; `XIAOHU_REFLECTION_FADE_WHOLE_FRAME=0` /
+/// `VICTORY_REFLECTION_FADE_WHOLE_FRAME=0` restores the title's 3-bit mask.
+pub fn reflection_fade_whole_frame() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_REFLECTION_FADE_WHOLE_FRAME.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_REFLECTION_FADE_WHOLE_FRAME").ok();
+        let alias = std::env::var("VICTORY_REFLECTION_FADE_WHOLE_FRAME").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
 }
 
 /// Whether `t252` view-table descriptor reads, handles, shifts, and table
@@ -1609,6 +1767,22 @@ pub fn amd_wave32_lane_mask() -> bool {
     })
 }
 
+/// Whether counts of a lane mask (`s_bcnt1_i32_b32`) and its first lane (`s_ff1_i32_b32`) take
+/// all lanes of a 64-lane host wave in wave32 pixel and vertex programs, not lanes 0 to 31 alone
+/// (`lower::Lower::host_upper_lanes`). Changes 105 pixel programs on hosts of 64-lane waves and
+/// none on hosts of 32-lane waves. Off by default; `XIAOHU_AMD_WAVE32_BALLOTS=1` /
+/// `VICTORY_AMD_WAVE32_BALLOTS=1` turns it on. Folded into the shader cache key.
+pub fn amd_wave32_ballots() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_AMD_WAVE32_BALLOTS.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_AMD_WAVE32_BALLOTS", "VICTORY_AMD_WAVE32_BALLOTS").unwrap_or(false)
+    })
+}
+
 /// Whether a counted loop whose back edge is a latch block of its own folds
 /// its iteration-limit check into the preceding branch and leaves via the
 /// loop's normal exit instead of an abort return (reduces AMD VGPR pressure).
@@ -1736,6 +1910,133 @@ pub fn amd_scalar_clamp() -> bool {
     ovr.unwrap_or_else(host_is_amd_gfx12)
 }
 
+/// What `XIAOHU_AMD_FAST_FLOAT` (alias `VICTORY_AMD_FAST_FLOAT`) asks for, as a set of these: the
+/// maximum and the minimum of two floats by the card's own instruction.
+pub const FAST_MAX_MIN: u32 = 1;
+/// The median of three, and a clamp between two constants, by maximum and minimum.
+pub const FAST_MEDIAN: u32 = 2;
+/// 16-bit floats by the card's own conversion.
+pub const FAST_HALVES: u32 = 4;
+
+/// The set asked for, and whether on every card (`here`: to look at the picture without a Radeon).
+fn parse_fast_float(value: Option<&str>) -> (u32, bool) {
+    let (mut set, mut here) = (0, false);
+    for word in value.unwrap_or_default().split(',').map(str::trim) {
+        match word.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => set = FAST_MAX_MIN | FAST_MEDIAN | FAST_HALVES,
+            "minmax" => set |= FAST_MAX_MIN,
+            "median" => set |= FAST_MEDIAN,
+            "halves" => set |= FAST_HALVES,
+            "here" => here = true,
+            _ => {}
+        }
+    }
+    (set, here)
+}
+
+/// The float operations a Radeon does itself where the translation otherwise works them out:
+/// `v_max_f32`, `v_min_f32`, `v_med3_f32` and `v_cvt_f16_f32` are instructions of these cards as
+/// they are of the console, and AMD's compiler makes six to seventeen of what the translation
+/// writes for one. What can differ: the sign of a zero, which NaN comes out, and the last bit of a
+/// 16-bit float. The rule that zero times anything is zero stays, and so do the tests for NaN and
+/// infinity.
+///
+/// Default: none. `lower::host_float_bits` has the answer, and the shader cache keys on that.
+pub fn amd_fast_float() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = TEST_AMD_FAST_FLOAT.get() {
+        return v;
+    }
+    let (set, here) = fast_float_asked();
+    if here || host_is_amd() { set } else { 0 }
+}
+
+/// Whether [`amd_fast_float`] would be anything on a Radeon.
+pub fn amd_fast_float_asked() -> bool {
+    fast_float_asked().0 != 0
+}
+
+fn fast_float_asked() -> (u32, bool) {
+    static ASKED: std::sync::OnceLock<(u32, bool)> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_FAST_FLOAT", "VICTORY_AMD_FAST_FLOAT");
+        parse_fast_float(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    })
+}
+
+/// What `XIAOHU_AMD_PLACE_VALUES` says: nothing, the one program known to need it, or every
+/// compute program that gains enough by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaceValues {
+    Off,
+    Known,
+    /// The same on every card: to look at the picture without a Radeon.
+    Here,
+    All,
+}
+
+fn parse_place_values(value: Option<&str>) -> PlaceValues {
+    let is = |word: &str| value.is_some_and(|v| v.trim().eq_ignore_ascii_case(word));
+    if is("all") {
+        PlaceValues::All
+    } else if is("here") {
+        PlaceValues::Here
+    } else if parse_bool_override(value) == Some(true) {
+        PlaceValues::Known
+    } else {
+        PlaceValues::Off
+    }
+}
+
+/// Whether the compute program `hash` has the values its branches share made once
+/// (`bitcode/opt/place.rs`; `XIAOHU_AMD_PLACE_VALUES`, alias `VICTORY_AMD_PLACE_VALUES`; default
+/// off; on an AMD card only, but for the word `here`).
+pub(crate) fn amd_place_values(hash: u64) -> bool {
+    static ASKED: std::sync::OnceLock<PlaceValues> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_PLACE_VALUES", "VICTORY_AMD_PLACE_VALUES");
+        parse_place_values(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    });
+    match asked {
+        PlaceValues::Off => false,
+        PlaceValues::Known => host_is_amd() && hash == bitcode::opt::ACTIVATE_RAYS,
+        PlaceValues::Here => hash == bitcode::opt::ACTIVATE_RAYS,
+        PlaceValues::All => host_is_amd(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the answer of [`amd_fast_float`].
+    pub(crate) static TEST_AMD_FAST_FLOAT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+mod radeon_switch_tests {
+    use super::*;
+
+    #[test]
+    fn fast_floats_are_off_unless_asked_for() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("auto"), Some("7")] {
+            assert_eq!(parse_fast_float(off), (0, false), "{off:?}");
+        }
+        let all = FAST_MAX_MIN | FAST_MEDIAN | FAST_HALVES;
+        assert_eq!(parse_fast_float(Some(" 1 ")), (all, false));
+        assert_eq!(parse_fast_float(Some("on,here")), (all, true));
+        assert_eq!(parse_fast_float(Some("minmax, HALVES")), (FAST_MAX_MIN | FAST_HALVES, false));
+    }
+
+    #[test]
+    fn values_are_placed_in_the_known_program_or_in_all() {
+        for off in [None, Some("0"), Some("no"), Some("some")] {
+            assert_eq!(parse_place_values(off), PlaceValues::Off, "{off:?}");
+        }
+        assert_eq!(parse_place_values(Some("1")), PlaceValues::Known);
+        assert_eq!(parse_place_values(Some(" ALL ")), PlaceValues::All);
+        assert_eq!(parse_place_values(Some("here")), PlaceValues::Here);
+    }
+}
+
 static AMD_SCALAR_CLAMP_MEM_SITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AMD_SCALAR_CLAMP_BUF_SITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1857,6 +2158,8 @@ thread_local! {
     pub(crate) static TEST_AMD_WAVE32_FALLBACK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`amd_wave32_lane_mask`], for its thread only.
     pub(crate) static TEST_AMD_WAVE32_LANE_MASK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`amd_wave32_ballots`], for its thread only.
+    pub(crate) static TEST_AMD_WAVE32_BALLOTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`amd_loop_exit`], for its thread only.
     pub(crate) static TEST_AMD_LOOP_EXIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`amd_join_edges`], for its thread only.

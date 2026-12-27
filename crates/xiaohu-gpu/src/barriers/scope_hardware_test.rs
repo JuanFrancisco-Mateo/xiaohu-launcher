@@ -24,6 +24,29 @@ use crate::resource::{self, HostTexture};
 
 struct TitleTexture(IUnknown, Arc<HostTexture>);
 
+/// A depth texture that shaders write too, in its layout for draws, and what keeps it.
+pub(crate) fn depth_that_shaders_write() -> (usize, impl Sized) {
+    let texture = TitleTexture::new(
+        DXGI_FORMAT_D32_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        1,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    (texture.guest() as usize, texture)
+}
+
+/// A texture of whole numbers that shaders write, in the common layout: the title's object, the
+/// host's texture, and what keeps them.
+pub(crate) fn texture_that_shaders_write() -> (usize, ID3D12Resource, impl Sized) {
+    let texture = TitleTexture::new(
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        1,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    (texture.guest() as usize, texture.1.texture.clone(), texture)
+}
+
 impl TitleTexture {
     fn new(
         format: DXGI_FORMAT,
@@ -184,6 +207,25 @@ impl Callback {
 
     pub(crate) fn assert_clean(&self) {
         assert_eq!(self.2.load(Relaxed), -1, "D3D12 validation message ID");
+    }
+}
+impl Callback<Mutex<Vec<i32>>> {
+    pub(crate) fn strict(host: &Host) -> Option<Self> {
+        static MESSAGES: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+        MESSAGES.lock().unwrap().clear();
+        Self::register(host, Some(warned), &MESSAGES)
+    }
+
+    pub(crate) fn assert_no_warnings(&self) {
+        self.assert_nothing_but(&[]);
+    }
+
+    /// No warnings or errors of other numbers than `known`.
+    pub(crate) fn assert_nothing_but(&self, known: &[i32]) {
+        let mut messages = self.2.lock().unwrap().clone();
+        messages.retain(|id| !known.contains(id));
+        assert!(messages.is_empty(), "D3D12 warning/error IDs: {messages:?}");
+        eprintln!("D3D12 Debug Layer: 0 warnings/errors");
     }
 }
 impl<T> Drop for Callback<T> {
@@ -776,7 +818,10 @@ fn tight_commit_headroom_shares_in_a_fresh_process() {
 #[ignore = "requires hardware D3D12 enhanced barriers and XIAOHU_D3D12_DEBUG=1; run in isolation"]
 fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
     // Read once, at the first host copy in a pool. (Run in isolation.)
-    unsafe { std::env::set_var("XIAOHU_ALIAS_SHARE", "1") };
+    unsafe {
+        std::env::set_var("XIAOHU_ALIAS_SHARE", "1");
+        std::env::set_var("XIAOHU_LEAN_POOL_VOLUMES", "1");
+    }
     let host = host().expect("D3D12 host with enhanced barriers");
     eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
     static ERROR: AtomicI32 = AtomicI32::new(-1);
@@ -875,6 +920,13 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             true,
         ),
         (
+            "volume, unordered only, on a card that takes more for a target",
+            shaped(true, typed, ua),
+            UNORDERED,
+            DISCARD,
+            true,
+        ),
+        (
             "typeless, unordered only",
             shaped(false, typeless, ua),
             UNORDERED,
@@ -882,6 +934,9 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             true,
         ),
     ] {
+        // (Made without the flag there, and given its zeros by copies.)
+        let grown = what.ends_with("for a target");
+        resource::TEST_ALLOCATION.set(grown.then_some(resource::twice_for_a_target as _));
         // The title's pool is placed anew, and its members made, before one is used.
         place_pool(base, 2);
         let [first, second] = TitleTexture::in_pool([(base, &filler), (base + HALF, &desc)]);
@@ -889,6 +944,11 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             first.1.pooled() && second.1.pooled(),
             "placed in the pool's heap"
         );
+        if grown {
+            // SAFETY: a plain query on a live resource.
+            assert_eq!(unsafe { second.1.texture.GetDesc() }.Flags, ua, "{what}");
+            assert!(!second.1.promoted_rt(), "{what}");
+        }
 
         let mut list = host.new_list().unwrap();
         list.mark_title();
@@ -955,6 +1015,7 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             assert_ne!(stale, 0, "{what}: the two members do not share memory");
         }
     }
+    resource::TEST_ALLOCATION.set(None);
 }
 
 /// The layer's clears to zero of pooled textures, through the calls the title

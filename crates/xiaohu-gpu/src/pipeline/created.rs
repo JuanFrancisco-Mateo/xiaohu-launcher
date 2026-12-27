@@ -974,43 +974,70 @@ fn scan_shader_entries<'a>(bytes: &'a [u8]) -> (Vec<(u64, &'a [u8])>, u64) {
     (entries, whole as u64)
 }
 
+fn hash_shader_chunk<'a>(chunk: &[(u64, &'a [u8])]) -> Vec<(blake3::Hash, u64, &'a [u8])> {
+    chunk.iter().map(|&(off, c)| (blake3::hash(c), off, c)).collect()
+}
+
 /// Hashes complete shader container entries in parallel across up to half the
 /// logical cores (max 8) at BELOW_NORMAL priority, preserving record order.
+/// Falls back to hashing remaining chunks inline on the calling thread if a
+/// worker thread cannot start.
 fn hash_shader_entries<'a>(entries: &[(u64, &'a [u8])]) -> Vec<(blake3::Hash, u64, &'a [u8])> {
+    let logical = xiaohu_core::sim_pc::logical_processors(1);
+    let threads = (logical / 2).clamp(1, 8);
+    hash_shader_entries_using(entries, threads, |_| true)
+}
+
+/// [`hash_shader_entries`] with an explicit thread cap and start predicate so
+/// tests can refuse an individual worker without relying on OS limits.
+fn hash_shader_entries_using<'a>(
+    entries: &[(u64, &'a [u8])],
+    max_threads: usize,
+    mut start: impl FnMut(usize) -> bool,
+) -> Vec<(blake3::Hash, u64, &'a [u8])> {
     if entries.is_empty() {
         return Vec::new();
     }
-    let logical = xiaohu_core::sim_pc::logical_processors(1);
-    let threads = (logical / 2).clamp(1, 8);
-    if threads <= 1 || entries.len() < 32 {
-        return entries
-            .iter()
-            .map(|&(off, c)| (blake3::hash(c), off, c))
-            .collect();
+    if max_threads <= 1 || entries.len() < 32 {
+        return hash_shader_chunk(entries);
     }
-    let workers = threads.min(entries.len());
+    let workers = max_threads.min(entries.len());
     let chunk_size = entries.len().div_ceil(workers);
     let mut out = Vec::with_capacity(entries.len());
     std::thread::scope(|scope| {
-        let handles: Vec<_> = entries
-            .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || {
+        let mut spawn_ok = true;
+        let mut parts = Vec::with_capacity(workers);
+        for (i, chunk) in entries.chunks(chunk_size).enumerate() {
+            let handle = if spawn_ok && start(i) {
+                match std::thread::Builder::new().spawn_scoped(scope, move || {
                     // SAFETY: plain thread priority call on our own worker thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
-                    chunk
-                        .iter()
-                        .map(|&(off, c)| (blake3::hash(c), off, c))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        for h in handles {
-            if let Ok(part) = h.join() {
-                out.extend(part);
+                    hash_shader_chunk(chunk)
+                }) {
+                    Ok(h) => Some(h),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            worker = i,
+                            "pipelines: shader catalog worker could not start; hashing remaining entries inline"
+                        );
+                        spawn_ok = false;
+                        None
+                    }
+                }
+            } else {
+                spawn_ok = false;
+                None
+            };
+            parts.push((chunk, handle));
+        }
+        for (chunk, handle) in parts {
+            match handle.and_then(|h| h.join().ok()) {
+                Some(part) => out.extend(part),
+                None => out.extend(hash_shader_chunk(chunk)),
             }
         }
     });
@@ -1194,6 +1221,21 @@ impl<'a> ListedShaders<'a> {
             entries.insert(short_hash(full), (full, container, None, offset));
         }
         Self(entries)
+    }
+
+    #[cfg(test)]
+    fn new_with_threads_using(
+        bytes: &'a [u8],
+        max_threads: usize,
+        start: impl FnMut(usize) -> bool,
+    ) -> (Self, u64) {
+        let (raw_entries, whole) = scan_shader_entries(bytes);
+        let hashed = hash_shader_entries_using(&raw_entries, max_threads, start);
+        let mut entries = HashMap::with_capacity(hashed.len());
+        for (full, offset, container) in hashed {
+            entries.insert(short_hash(full), (full, container, None, offset));
+        }
+        (Self(entries), whole)
     }
 
     /// Scans `created-shaders.bin` once for startup prewarm (hashing containers
@@ -1918,6 +1960,54 @@ mod tests {
         for (i, ((hash, slice), want)) in seen.iter().zip(&payloads).enumerate() {
             assert_eq!(slice, want, "payload mismatch at index {i}");
             assert_eq!(*hash, blake3::hash(want), "hash mismatch at index {i}");
+        }
+    }
+
+    #[test]
+    fn shader_catalog_worker_start_failure_falls_back_to_the_whole_index() {
+        let mut file = SHADERS_TAG.to_vec();
+        let mut first = vec![0u8; 1024];
+        for i in 0..600u64 {
+            let mut container = first.clone();
+            container[..8].copy_from_slice(&i.to_le_bytes());
+            file.extend_from_slice(&(container.len() as u32).to_le_bytes());
+            file.extend_from_slice(&container);
+        }
+        // Repeat the first container after all initial worker chunks. The
+        // index should borrow this last record, not only match its hash.
+        let last = file.len() + 4;
+        file.extend_from_slice(&(first.len() as u32).to_le_bytes());
+        file.append(&mut first);
+        let whole = file.len() as u64;
+        file.extend_from_slice(&128u32.to_le_bytes());
+        file.extend_from_slice(&[1, 2, 3]);
+
+        let (seq, seq_whole) = ListedShaders::new_with_threads_using(&file, 1, |_| true);
+        assert_eq!(seq_whole, whole);
+        assert_eq!(seq.0.len(), 600);
+        let first = &file[last..last + 1024];
+        let key = short_hash(blake3::hash(first));
+        assert_eq!(seq.0[&key].1.as_ptr(), first.as_ptr());
+        assert_eq!(seq.0[&key].3, last as u64);
+        // Fail before the first or after each partial worker start, then
+        // let the full four-worker path run as a positive control.
+        for fail_at in 0..=4 {
+            let mut attempts = 0;
+            let (got, end) = ListedShaders::new_with_threads_using(&file, 4, |i| {
+                assert_eq!(i, attempts);
+                attempts += 1;
+                i != fail_at
+            });
+            assert_eq!(attempts, (fail_at + 1).min(4));
+            assert_eq!(end, whole);
+            assert_eq!(got.0.len(), seq.0.len());
+            for (key, (full, bytes, _, offset)) in &seq.0 {
+                let (actual, borrowed, _, got_offset) = &got.0[key];
+                assert_eq!(actual, full);
+                assert_eq!(*borrowed, *bytes);
+                assert_eq!(borrowed.as_ptr(), bytes.as_ptr());
+                assert_eq!(got_offset, offset);
+            }
         }
     }
 

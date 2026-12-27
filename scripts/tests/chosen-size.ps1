@@ -107,7 +107,7 @@ $cases = @(
     @{ What = 'the window''s VICTORY_NATIVE_OUTPUT'; Env = @{ VICTORY_NATIVE_OUTPUT = $k4 }; Want = $k4 }
     @{ What = 'the window''s VICTORY_NATIVE_SIZE'; Env = @{ VICTORY_NATIVE_SIZE = $k4 }; Want = $k4 }
     @{ What = 'an option of the start script'; More = @{ XIAOHU_RESOLUTION = $k4 }; Want = $k4 }
-    @{ What = 'PLAY-FASTER and the neural button'; File = "VICTORY_MENU_RES=4k`nVICTORY_RESOLUTION=3840x2160"; Env = @{ XIAOHU_FRAME_GENERATOR = 'mvfg'; XIAOHU_FRAME_GENERATION = '2x'; XIAOHU_BRAIN = '1' }; Want = $k4 }
+    @{ What = 'PLAY-FASTER'; File = "VICTORY_MENU_RES=4k`nVICTORY_RESOLUTION=3840x2160"; Env = @{ XIAOHU_FRAME_GENERATOR = 'mvfg'; XIAOHU_FRAME_GENERATION = '2x'; XIAOHU_BRAIN = '1' }; Want = $k4 }
 )
 # What F1's "Save & Restart" clears of these (RESTART_CLEAR_ENV, crates\xiaohu-hle\src\settings\menu.rs).
 $restartClears = 'XIAOHU_FRAME_GENERATION', 'XIAOHU_FRAME_GENERATOR', 'XIAOHU_UPSCALER', 'XIAOHU_UPSCALER_SCALE', 'XIAOHU_RESOLUTION'

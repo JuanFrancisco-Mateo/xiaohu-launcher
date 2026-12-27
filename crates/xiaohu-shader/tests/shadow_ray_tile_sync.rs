@@ -107,18 +107,25 @@ fn full_adaptive() {
 #[test]
 fn full_writes_its_marks_after_both_waves_read_them() {
     const READ: &str = "[uint2(_274, _275)].xxxx;";
-    const WRITE: &str = "= asfloat((_13684 ? 2u : 0u) | (_315 & 16u)).x;";
+    const WRITE: &str = "heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(tile_flags);";
     const MARKS: &str = "[uint2(_274, _275)] =";
+    const MEET: &str = "AllMemoryBarrierWithGroupSync();";
     let code = body(include_str!(
         "../../../shaders/replace/07c93bfb77fecebb.compute.hlsl"
     ));
-    let (before, after) = code.split_once("AllMemoryBarrierWithGroupSync();").expect("sync");
+    let (before, _) = code.split_once(MEET).expect("sync");
     assert_eq!(depth(before), 2, "every thread comes by");
+    assert_eq!(code.matches(READ).count(), 1, "the marks are read once");
     assert!(before.contains(READ));
     assert!(!before.contains(MARKS), "marks erased while the other wave may still read them");
-    let (guard, _) = after.split_once(WRITE).expect("the write");
-    assert!(guard.contains("if (0u == _150){"));
-    assert!(!guard.contains(READ));
+    assert_eq!(code.matches(WRITE).count(), 1, "the marks are written once");
+    let (until, _) = code.split_once(WRITE).expect("the write");
+    let (outer, guard) = until.rsplit_once(MEET).expect("the last sync before the write");
+    assert_eq!(depth(outer), 2, "every thread comes by the last one too");
+    let (_, inside) = guard.split_once("if (0u == ((_115 << 3u) + _110)){").expect("thread 0 alone");
+    assert_eq!(depth(inside), 0, "the write stands straight in thread 0's part");
+    assert!(inside.contains("tile_flags |= 1u;"), "thread 0 adds bit 0 itself");
+    assert!(!outer.contains("tile_flags |="));
 }
 
 #[test]

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use xiaohu_core::menu_defaults;
 use xiaohu_game::hooks::SettingsManager;
-use xiaohu_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use xiaohu_game::settings::{BLOCK_SIZE, Kind, SETTINGS, SHADOW_TEXTURE_KEYS, Setting, Target, When, size, size_of};
 
 use crate::modules::gameinput::{bindings, feel};
 
@@ -123,10 +123,27 @@ pub(super) struct ExtraDef {
     pub(super) is_toggle: bool,
 }
 
+impl ExtraDef {
+    /// The choice where nobody has made one, on this PC. For all rows but three that is
+    /// [`Self::default_idx`]: "Quicker controls" and its forecast are on by themselves on
+    /// every maker's card but Intel's.
+    pub(super) fn default_here(&self) -> usize {
+        match self.key {
+            "adaptive_frame" => usize::from(xiaohu_gpu::brain::on_by_itself()),
+            "neural_forecast" => usize::from(xiaohu_gpu::brain::neural_by_itself()),
+            // (by the series of the card)
+            "radeon_fast" => usize::from(xiaohu_gpu::radeon_faster_by_itself()),
+            _ => self.default_idx,
+        }
+    }
+}
+
 /// The rows for switches that were first to be had in `victory-settings.txt`
 /// alone. Their defaults are one line each in `xiaohu_core::menu_defaults`.
-pub(super) const SWITCH_ROWS: [&str; 17] = [
+pub(super) const SWITCH_ROWS: [&str; 19] = [
+    "radeon_fast",
     "steady_shadows",
+    "indoor_light",
     "reflection_rays",
     "room_light",
     "even_frames",
@@ -146,6 +163,31 @@ pub(super) const SWITCH_ROWS: [&str; 17] = [
 ];
 
 pub(super) const EXTRAS: &[ExtraDef] = &[
+    ExtraDef {
+        key: "color_filter",
+        victory_var: "XIAOHU_COLOR_FILTER",
+        xiaohu_var: Some("VICTORY_COLOR_FILTER"),
+        label_key: "setting.color_filter.label",
+        label_fallback: "Color filter",
+        about_key: "setting.color_filter.about",
+        about_fallback: "Experimental: how strong the game's own warm color tint is. 100 % is the game as it is, 0 % leaves the tint out. Changes at once and costs nothing. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        choices: &[
+            ("0", "0", "0 %"),
+            ("10", "10", "10 %"),
+            ("20", "20", "20 %"),
+            ("30", "30", "30 %"),
+            ("40", "40", "40 %"),
+            ("50", "50", "50 %"),
+            ("60", "60", "60 %"),
+            ("70", "70", "70 %"),
+            ("80", "80", "80 %"),
+            ("90", "90", "90 %"),
+            ("100", "", "100 %"),
+        ],
+        default_idx: 10,
+        live: true,
+        is_toggle: false,
+    },
     ExtraDef {
         key: "graphics_preset",
         victory_var: "XIAOHU_PRESET_KEY",
@@ -168,6 +210,19 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         about_key: "look.start.performance_caps.about",
         about_fallback: "On restart: sun shadows go down to medium at most and local shadows to low, so shadows have less detail; objects get simpler a little nearer to you; low water simulation reduces surface detail. Individual settings take priority.",
         choices: &[("off", "0", "Off"), ("on", "1", "On")],
+        default_idx: 0,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "radeon_fast",
+        victory_var: "XIAOHU_RADEON_FAST",
+        xiaohu_var: Some("VICTORY_RADEON_FAST"),
+        label_key: "setting.radeon_fast.label",
+        label_fallback: "Faster on Radeon",
+        about_key: "setting.radeon_fast.about",
+        about_fallback: "For AMD Radeon cards: the game's calculations use what these cards do fastest, and cards before the RX 9000 upscale with FSR 3.1, which costs less than FSR 4 but looks a little less sharp. New, and on by itself with the RX 6000, 7000 and 9000. Turn it off if something looks wrong. If the card stops or a start fails with it, it stays off by itself. Takes effect after a restart; the first start then takes longer while the shaders are prepared again.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: 0,
         live: false,
         is_toggle: true,
@@ -237,14 +292,32 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         is_toggle: true,
     },
     ExtraDef {
+        key: "indoor_light",
+        victory_var: "XIAOHU_GI_HOLD",
+        xiaohu_var: Some("VICTORY_GI_HOLD"),
+        label_key: "setting.indoor_light.label",
+        label_fallback: "Calmer indoor light",
+        about_key: "setting.indoor_light.about",
+        about_fallback: "Calms ray-traced light that crawls over walls or flickers on bare metal, most of all indoors. Metal only: just the shine on smooth metal, at next to no cost. Everything: every surface that stands still, also while you walk or turn. Costs about 0.2 to 0.5 ms a frame, and a small change of light can show a second or two late. Takes effect after a restart. Needs ray tracing.",
+        choices: &[("off", "0", "off"), ("metal", "1", "metal only"), ("all", "2", "everything")],
+        default_idx: menu_defaults::GI_HOLD as usize,
+        live: false,
+        is_toggle: false,
+    },
+    ExtraDef {
         key: "reflection_rays",
         victory_var: "XIAOHU_REFL_RAYS_HIGH",
         xiaohu_var: Some("VICTORY_REFL_RAYS_HIGH"),
         label_key: "setting.reflection_rays.label",
-        label_fallback: "Reflection rays",
+        label_fallback: "Ray-traced reflections",
         about_key: "setting.reflection_rays.about",
-        about_fallback: "More shoots more rays for reflections on glass, floors and car paint, so they look cleaner. Costs about 0.5 ms a frame. Your own Global illumination quality and the Performance preset win over it. Takes effect after a restart. Needs ray tracing.",
-        choices: &[("normal", "0", "normal"), ("more", "1", "more")],
+        about_fallback: "Reflections on glass, car paint, wet streets and water. Better: more rays, sharp and calm while you stand or turn slowly; up to 1 ms a frame, 2 in rain. Best: also a ray for every pixel of glass and water; up to 3 ms more; cards from 10 GB. Ray Reconstruction: Best, cleaned by NVIDIA's DLSS, sharp while you move too; costs clearly more fps and card memory; RTX cards from 12 GB with DLSS; run Get-NVIDIA-DLSS.cmd once. Takes effect after a restart. Needs ray tracing.",
+        choices: &[
+            ("normal", "0", "normal"),
+            ("better", "1", "better"),
+            ("best", "2", "best"),
+            ("reconstructed", "3", "Ray Reconstruction"),
+        ],
         default_idx: menu_defaults::REFL_RAYS_HIGH as usize,
         live: false,
         is_toggle: false,
@@ -293,9 +366,9 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         victory_var: "XIAOHU_BRAIN",
         xiaohu_var: Some("VICTORY_BRAIN"),
         label_key: "setting.adaptive_frame.label",
-        label_fallback: "Quicker controls (experimental)",
+        label_fallback: "Quicker controls",
         about_key: "setting.adaptive_frame.about",
-        about_fallback: "With frame generation, the game reads your controls later, closer to the picture they appear in: less delay between hand and screen, at the same frame rate. Cutscenes, menus and photo mode run as always. Does nothing without frame generation. Changes at once.",
+        about_fallback: "With frame generation, the game reads your controls later, closer to the picture they appear in: less delay between hand and screen, at the same frame rate. Cutscenes, menus and photo mode run as always. With 2x and a frame-rate limit that is reached, your controls are read in step with the limit. It rests without frame generation, while V-Sync sets the pace, and beside Anti-Lag 2. On by default on NVIDIA and AMD cards. Changes at once.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: menu_defaults::ADAPTIVE_FRAME as usize,
         live: true,
@@ -308,7 +381,7 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.neural_forecast.label",
         label_fallback: "Neural forecast (experimental)",
         about_key: "setting.neural_forecast.about",
-        about_fallback: "With Quicker controls, a small neural network forecasts how long the graphics card needs for the next frames, and is used only while its forecasts are the better ones. Changes at once.",
+        about_fallback: "Works for Quicker controls: a small neural network forecasts when the graphics card will be done with a frame. It learns while you play, saves and sends nothing, and is used only while its forecasts are better than our simple rule. With a frame-rate limit it rests. The network is young, and what it adds to Quicker controls is small so far. On by default on NVIDIA and AMD cards. Changes at once.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: menu_defaults::NEURAL_FORECAST as usize,
         live: true,
@@ -941,7 +1014,11 @@ pub(super) fn extra_choice_label_key(disp: &str) -> Option<&'static str> {
         "full length" => Some("menu.choice.full_length"),
         "short" => Some("menu.choice.short"),
         "normal" => Some("menu.choice.normal"),
-        "more" => Some("menu.choice.more"),
+        "better" => Some("menu.choice.better"),
+        "best" => Some("menu.choice.best"),
+        "Ray Reconstruction" => Some("menu.choice.ray_reconstruction"),
+        "metal only" => Some("menu.choice.metal_only"),
+        "everything" => Some("menu.choice.everything"),
         "low" => Some("menu.choice.low"),
         "linear" => Some("menu.choice.linear"),
         "quadratic" => Some("menu.choice.quadratic"),
@@ -1264,10 +1341,14 @@ fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
         // The words the switches take, and `2` of the one that has it: it counts
         // as on, and stays 2 until the row is changed (`xiaohu_gpu::gi_fresh`).
         return match t.to_ascii_lowercase().as_str() {
-            "" | "default" => Some(def.default_idx),
+            "" | "default" => Some(def.default_here()),
             "0" | "off" | "false" | "no" => Some(0),
             "1" | "on" | "true" | "yes" => Some(1),
             "2" | "strong" if def.key == "steady_shadows" => Some(1),
+            // (Four choices, and three of the indoor light; "more" is what the second was called when there were two.)
+            "2" if matches!(def.key, "reflection_rays" | "indoor_light") => Some(2),
+            "3" | "rr" | "ray reconstruction" if def.key == "reflection_rays" => Some(3),
+            "more" if def.key == "reflection_rays" => Some(1),
             "2" if def.key == "fast_detail" => Some(1),
             "auto" | "monitor" if def.key == "fg_by_load" => Some(1),
             _ if def.key == "fg_by_load" && number(40.0, 1000.0) => Some(1),
@@ -1296,7 +1377,7 @@ fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
 /// typed by hand) counts as the nearest listed one, the first of equals: the row
 /// shows what is in effect.
 fn nearest_percent_choice(def: &ExtraDef, t: &str) -> Option<usize> {
-    if !feel::PERCENT_ROWS.contains(&def.key) {
+    if !feel::PERCENT_ROWS.contains(&def.key) && def.key != "color_filter" {
         return None;
     }
     let want = t.trim_end_matches('%').trim_end().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)?;
@@ -1367,6 +1448,7 @@ fn apply_extra(def: &ExtraDef, idx: usize) {
         "perf_panel" => xiaohu_gpu::overlay::perf::set_stats_open(idx != 0),
         "even_frames" => xiaohu_gpu::dlssfg::ask_even_show(idx != 0),
         "steady_shadows" => xiaohu_gpu::gi_fresh::ask_on(idx != 0),
+        "color_filter" => crate::color_filter::ask(feel::percent(def.choices[idx].0).unwrap_or(100)),
         "fg_by_load" => xiaohu_gpu::dlssfg::ask_auto(idx != 0),
         "adaptive_frame" => xiaohu_gpu::brain::ask(idx != 0),
         "neural_forecast" => xiaohu_gpu::brain::ask_neural(idx != 0),
@@ -1783,11 +1865,22 @@ impl Opt {
     }
 
     fn when(&self, live: bool) -> When {
-        self.when_with(live, frame_maker())
+        self.when_guarded(live, frame_maker(), xiaohu_gpu::framereset::wanted())
     }
 
     fn when_with(&self, live: bool, maker: FrameMaker) -> When {
-        match self.def.when {
+        self.when_guarded(live, maker, xiaohu_gpu::framereset::wanted())
+    }
+
+    /// [`Self::when`], `guarded` being whether the title's frame reset is
+    /// (`XIAOHU_RESET_GUARD`): off, a switch of the shadows' own texture is
+    /// taken at once.
+    fn when_guarded(&self, live: bool, maker: FrameMaker, guarded: bool) -> When {
+        let declared = match self.def.when {
+            When::Start(_) if !guarded && SHADOW_TEXTURE_KEYS.contains(&self.def.key) => When::Now,
+            when => when,
+        };
+        match declared {
             _ if self.def.target == Target::FrameGenerator && maker == FrameMaker::Streamline => {
                 When::Start(STREAMLINE_MAKES_FRAMES)
             }
@@ -3061,7 +3154,7 @@ fn resolve_extra_from_victory_and_env(
         }
     }
     if picked.is_none() && any_victory_key_empty {
-        picked = Some((def.default_idx, Source::Default));
+        picked = Some((def.default_here(), Source::Default));
     }
     let env_pair = read_keys
         .iter()
@@ -3214,8 +3307,8 @@ pub fn load(path: PathBuf) {
         .iter()
         .map(|def| ExtraOpt {
             def,
-            wanted: def.default_idx,
-            running: def.default_idx,
+            wanted: def.default_here(),
+            running: def.default_here(),
             env_fixed: None,
             source: Source::Default,
         })
@@ -4202,27 +4295,17 @@ fn performance_cap(key: &str, title_value: f64) -> Option<f64> {
     (title_value > limit).then_some(limit)
 }
 
-static MORE_REFLECTION_RAYS: AtomicBool = AtomicBool::new(false);
-
-/// Has the title trace more reflection rays (`XIAOHU_REFL_RAYS_HIGH`). Call
-/// before the title applies its settings, and only with ray tracing on.
-///
-/// The title takes the number of its rays from its global illumination
-/// quality. At medium, its own choice on both consoles, most of the glass
-/// gets one ray for 16 pixels and most floors and paint one for 8; at high it
-/// is one for 4 nearly everywhere (glass and paint measured 15 December
-/// 2026: 0.5 ms a frame more, no more card memory; the water's numbers in the
-/// title's table are the same).
-pub fn more_reflection_rays() {
-    MORE_REFLECTION_RAYS.store(true, Ordering::Relaxed);
-}
-
-/// What [`more_reflection_rays`] makes of a setting nobody chose: global
-/// illumination quality high (2) where the title has less. Never ultra, on
-/// which the title's own reflection programs draw bars, and nothing with the
-/// `performance` preset: who took that asked for speed.
-fn reflection_rays_raise(key: &str, title_value: f64, performance: bool) -> Option<f64> {
-    (!performance && key == "global_illumination_quality" && title_value < 2.0).then_some(2.0)
+/// What `XIAOHU_REFL_RAYS_HIGH` (or `VICTORY_REFL_RAYS_HIGH`) asks of the
+/// ray-traced reflections; the default where it is unset or empty, and the
+/// value itself where it is none of the words.
+pub fn reflections_asked() -> Result<xiaohu_game::reflections::Level, String> {
+    let set = |name| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let default = xiaohu_game::reflections::Level::of_number(menu_defaults::REFL_RAYS_HIGH);
+    match set("XIAOHU_REFL_RAYS_HIGH").or_else(|| set("VICTORY_REFL_RAYS_HIGH")) {
+        None => Ok(default),
+        Some(value) if value.trim().eq_ignore_ascii_case("default") => Ok(default),
+        Some(value) => xiaohu_game::reflections::Level::parse(&value).ok_or(value),
+    }
 }
 
 static INTERFACE_PLANE_AT_4K: AtomicBool = AtomicBool::new(false);
@@ -4314,8 +4397,7 @@ pub unsafe fn applying(block: *mut u8) {
             own.push((o.def.key, o.number(was)));
         }
         let cap = if performance { performance_cap(o.def.key, was) } else { None };
-        let raise = if MORE_REFLECTION_RAYS.load(Ordering::Relaxed) { reflection_rays_raise(o.def.key, was, performance) } else { None };
-        match o.written().or(cap).or(raise) {
+        match o.written().or(cap) {
             None => {
                 // A later apply finds the draw scale's or the preset's value
                 // here, not the title's.
@@ -4430,6 +4512,7 @@ pub unsafe fn updating(manager: usize) {
 /// Whether `def` may only change at a start, whatever hooks are there.
 fn waits_for_start(def: &Setting) -> bool {
     matches!(def.when, When::Start(_))
+        && (xiaohu_gpu::framereset::wanted() || !SHADOW_TEXTURE_KEYS.contains(&def.key))
 }
 
 /// The frame's ask is also where the world LOD scale is held
@@ -4489,7 +4572,13 @@ pub unsafe fn asking(manager: usize) {
     }
     let mut given = Vec::new();
     let mut recalc_draw_scale = false;
+    let reset_ready = xiaohu_gpu::framereset::ready();
+    let mut waiting = false;
     for o in &mut s.opts {
+        if !reset_ready && o.queued.is_some() && o.def.when == When::Reset {
+            waiting = true;
+            continue;
+        }
         let Some(pick) = o.queued.take() else {
             continue;
         };
@@ -4544,17 +4633,19 @@ pub unsafe fn asking(manager: usize) {
     }
     lod_want(lod_want_now(s));
     s.menu.reset_hold_until = None;
-    QUEUED.store(false, Ordering::Release);
+    QUEUED.store(waiting, Ordering::Release);
     drop(guard);
     if given.is_empty() {
         return;
     }
-    // SAFETY: the manager's vtable and its set slot (the table).
+    // SAFETY: the manager's vtable and its set slot (the table); the
+    // restart-pending flag is a byte of the manager, which lives as long as
+    // the title.
     let changed = unsafe {
         let vtable = *(manager as *const usize);
         let set: extern "system" fn(usize, usize) -> u8 =
             std::mem::transmute(*((vtable + m.set_slot) as *const usize));
-        set(manager, block as usize)
+        xiaohu_gpu::framereset::handing_over(manager + m.restart_flag_at, || set(manager, block as usize))
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
@@ -7562,7 +7653,7 @@ mod tests {
         FrameMaker, STREAMLINE_MAKES_FRAMES, When,
         alt_enter_switched_state, apply_draw_scale, applying, asking, display_mode_fixed_by_env,
         env, env_values, env_with, file, get, legacy_ui_size, lod_governed, lod_hold, lod_say, lod_want_now, lod_want_value,
-        menu, parse, put, reflection_rays_raise, render_scale, scaled_draw_value, state,
+        menu, parse, put, render_scale, scaled_draw_value, state,
     };
 
     // Settings that rebuild the title's renderer wait for the next start on Intel cards alone,
@@ -7608,26 +7699,6 @@ mod tests {
             row.wanted = choice;
             assert_eq!(row.pending_at(waits), pending, "{choice:?}");
             assert!(!row.pending_at(When::Now), "{choice:?}");
-        }
-    }
-
-    // More reflection rays: the title's low and medium become high, what is as high or higher
-    // stays, and no other setting is touched.
-    #[test]
-    fn more_reflection_rays_raise_the_global_illumination_quality_alone() {
-        const KEY: &str = "global_illumination_quality";
-        let s = SETTINGS.iter().find(|s| s.key == KEY).expect("the setting exists");
-        let value = |text: &str| s.choices.iter().find(|c| c.text == text).expect("a choice").value;
-        for low in ["low", "medium"] {
-            assert_eq!(reflection_rays_raise(KEY, value(low), false), Some(value("high")), "{low}");
-            assert_eq!(reflection_rays_raise(KEY, value(low), true), None, "{low}: the performance preset");
-        }
-        // 3 is ultra: no choice of ours, but the title's own table has it.
-        for enough in [value("high"), 3.0] {
-            assert_eq!(reflection_rays_raise(KEY, enough, false), None, "{enough}");
-        }
-        for other in SETTINGS.iter().filter(|s| s.key != KEY) {
-            assert_eq!(reflection_rays_raise(other.key, 0.0, false), None, "{}", other.key);
         }
     }
 
@@ -9269,6 +9340,115 @@ mod tests {
         assert_eq!(s.opts[1].running, Some(0));
     }
 
+    /// The title's globals of its frame reset (`xiaohu_gpu::framereset`), the
+    /// process's: tests that change them hold `TEST_STATE_LOCK` and leave them
+    /// steady, as every hand-over reads them once they are placed.
+    fn reset_globals() -> &'static [std::sync::atomic::AtomicU64; 6] {
+        use std::sync::atomic::AtomicU64;
+        static WORDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+        let at = |i: usize| WORDS[i].as_ptr() as usize;
+        for i in [4, 5] {
+            WORDS[i].store(1, Ordering::Relaxed);
+        }
+        // SAFETY: a static of ours, each word aligned for what is read there.
+        unsafe {
+            xiaohu_gpu::framereset::placed(xiaohu_gpu::framereset::Places {
+                request: at(0),
+                running: at(1),
+                forced: at(2),
+                blockers: at(3),
+                target: at(4),
+                effect: at(5),
+            });
+        }
+        &WORDS
+    }
+
+    /// While the frame reset could not run to its end, an option that takes
+    /// one stays queued and one that takes none goes; then the first goes too,
+    /// and the title's request for the reset is the render thread's to raise.
+    #[test]
+    fn a_change_that_takes_the_frame_reset_waits_until_it_can_run() {
+        const REQUEST: usize = 0;
+        const EFFECT: usize = 5;
+        /// The title's set for a change of its restart list: held back, and
+        /// the reset asked for on this thread.
+        extern "system" fn restarting_set(manager: usize, block: usize) -> u8 {
+            // SAFETY: the fake manager's restart flag.
+            unsafe { ((manager + 9) as *mut u8).write_volatile(1) };
+            reset_globals()[REQUEST].store(1, Ordering::Relaxed);
+            draw_scale_fake_set(manager, block);
+            1
+        }
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let _state_lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_want = LOD_WANT.swap(0, Ordering::Relaxed);
+        let saved_queued = QUEUED.swap(false, Ordering::Relaxed);
+        let words = reset_globals();
+        let initial = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let (m, at) = fake_manager(initial.as_ptr().cast::<u8>());
+        let pick = |key: &str, text: &str| parse(setting_by_key(key), text).unwrap();
+        let (reset, now) = ("reflection_quality", "decal_quality");
+        let value = |key: &str| {
+            let def = setting_by_key(key);
+            // SAFETY: the fake manager's current block.
+            unsafe { get((at + 16) as *const u8, def.target) }.map(|v| def.choices[v as usize].text)
+        };
+        let mut opts = vec![field_opt(reset, None, None), field_opt(now, None, None)];
+        for o in &mut opts {
+            o.queued = Some(pick(o.def.key, "high"));
+        }
+        *state() = Some(State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts,
+            extras: Vec::new(),
+            unknown_keys: Vec::new(),
+            menu: menu::Menu::default(),
+            manager: Some(m),
+            live: true,
+            applied: true,
+        });
+        QUEUED.store(true, Ordering::Release);
+
+        words[EFFECT].store(0, Ordering::Relaxed);
+        // SAFETY: our manager, not busy, here and below.
+        unsafe { asking(at) };
+        words[EFFECT].store(1, Ordering::Relaxed);
+        assert_eq!((value(reset), value(now)), (Some("low"), Some("high")));
+        assert_eq!(state().as_ref().unwrap().opts[0].queued, Some(pick(reset, "high")));
+        assert!(QUEUED.load(Ordering::Acquire), "tried again at the next frame");
+
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([restarting_set as Set as usize]));
+        // SAFETY: the first word of our manager.
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        unsafe { asking(at) };
+        assert_eq!(value(reset), Some("high"));
+        assert!(!QUEUED.load(Ordering::Acquire));
+        assert_eq!(words[REQUEST].load(Ordering::Relaxed), 0, "not from the update thread");
+        assert!(xiaohu_gpu::framereset::frame_begins(false), "guarded");
+        assert_eq!(words[REQUEST].load(Ordering::Relaxed) & 0xFF, 1, "from the render thread's frame");
+        // SAFETY: the fake manager's restart flag: the reset has taken the change.
+        unsafe { ((at + 9) as *mut u8).write_volatile(0) };
+        words[REQUEST].store(0, Ordering::Relaxed);
+        let _ = state().take();
+        LOD_WANT.store(saved_want, Ordering::Relaxed);
+        QUEUED.store(saved_queued, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_shadow_textures_switches_are_live_only_with_the_guard_off() {
+        for key in xiaohu_game::settings::SHADOW_TEXTURE_KEYS {
+            let o = field_opt(key, None, None);
+            let start = super::When::Start(xiaohu_game::settings::MADE_AT_THE_START);
+            assert_eq!(o.when_guarded(true, super::FrameMaker::Ours, true), start, "{key}");
+            assert_eq!(o.when_guarded(true, super::FrameMaker::Ours, false), super::When::Now, "{key}");
+        }
+        // Another option of the same reason is no matter of the switch.
+        let other = field_opt("rt_local_shadows", None, None);
+        assert!(matches!(other.when_guarded(true, super::FrameMaker::Ours, false), super::When::Start(_)));
+    }
+
     /// A live draw-scale change can arrive before the first apply hook.
     /// Capture the title's baseline from the manager's current block before
     /// scaling the copy, so the title values are preserved even if the
@@ -9415,11 +9595,15 @@ mod hdr_settings_tests {
                 assert_eq!(parse_extra(def, word), Some(1), "{key} {word}");
             }
             for unset in ["", "default"] {
-                assert_eq!(parse_extra(def, unset), Some(def.default_idx), "{key} {unset:?}");
+                assert_eq!(parse_extra(def, unset), Some(def.default_here()), "{key} {unset:?}");
             }
             assert_eq!(parse_extra(def, "7"), None, "{key}");
-            let two = matches!(key, "steady_shadows" | "fast_detail" | "road_ahead");
-            assert_eq!(parse_extra(def, "2"), two.then_some(1), "{key}");
+            let two = match key {
+                "steady_shadows" | "fast_detail" | "road_ahead" => Some(1),
+                "reflection_rays" | "indoor_light" => Some(2),
+                _ => None,
+            };
+            assert_eq!(parse_extra(def, "2"), two, "{key}");
         }
         for (key, numbers, not) in [
             ("fg_by_load", ["40", "125", "1000"], "39"),
@@ -9431,9 +9615,16 @@ mod hdr_settings_tests {
             }
             assert_eq!(parse_extra(def(key), not), None, "{key} {not}");
         }
-        assert_eq!(parse_extra(def("reflection_rays"), "more"), Some(1));
-        assert_eq!(parse_extra(def("reflection_rays"), "Normal"), Some(0));
+        // The row's words are the switch's own ("more": as it was called with two choices).
+        for word in ["Normal", "off", "0", "more", "better", "1", "Best", "2", "reconstructed", "RR", "Ray Reconstruction", "3"] {
+            let level = xiaohu_game::reflections::Level::parse(word).map(|level| level as usize);
+            assert!(level.is_some(), "{word}");
+            assert_eq!(parse_extra(def("reflection_rays"), word), level, "{word}");
+        }
         assert_eq!(parse_extra(def("room_light"), "more"), None);
+        for (word, idx) in [("Off", 0), ("metal", 1), ("All", 2)] {
+            assert_eq!(parse_extra(def("indoor_light"), word), Some(idx), "{word}");
+        }
     }
 
     #[test]
@@ -9450,6 +9641,35 @@ mod hdr_settings_tests {
         for other in ["0xcafebabe", "high"] {
             assert_eq!(parse_extra(row, other), None, "{other}");
         }
+    }
+
+    /// "Quicker controls" and "Neural forecast" are on by themselves; an off that was saved
+    /// or set stays, under both names, and an empty line is the default again.
+    #[test]
+    fn an_off_of_the_players_goes_before_a_default_that_is_on() {
+        for key in ["adaptive_frame", "neural_forecast"] {
+            let def = super::EXTRAS.iter().find(|def| def.key == key).unwrap();
+            assert_eq!(def.default_idx, 1, "{key}: the launcher shows it as on");
+            let none = |_: &str| None;
+            for name in [def.victory_var, def.xiaohu_var.unwrap()] {
+                for off in ["0", "off", "false"] {
+                    let file = [(name.to_owned(), off.to_owned())];
+                    let got = super::resolve_extra_from_victory_and_env(def, &file, &none);
+                    assert_eq!(got, Some((0, super::Source::VictorySettings)), "{name}={off}");
+                    let set = |asked: &str| (asked == name).then(|| off.to_owned());
+                    let (idx, _) = super::resolve_extra_from_victory_and_env(def, &[], &set).unwrap();
+                    assert_eq!(idx, 0, "{name}={off} in the environment");
+                }
+                let file = [(name.to_owned(), String::new())];
+                let got = super::resolve_extra_from_victory_and_env(def, &file, &none);
+                assert_eq!(got, Some((def.default_here(), super::Source::Default)), "{name}=");
+            }
+            assert_eq!(parse_extra_of(key, "off"), Some(0));
+        }
+    }
+
+    fn parse_extra_of(key: &str, word: &str) -> Option<usize> {
+        super::parse_extra(super::EXTRAS.iter().find(|def| def.key == key).unwrap(), word)
     }
 
     #[test]
@@ -9481,6 +9701,9 @@ mod hdr_settings_tests {
             ("pad_trigger_dead", "off", "off"),
             ("pad_vibration", "0", "off"),
             ("pad_vibration", "150", "150"),
+            ("color_filter", "", "100"),
+            ("color_filter", "0", "0"),
+            ("color_filter", "44 %", "40"),
         ] {
             assert_eq!(chosen(key, typed), Some(want), "{key} {typed:?}");
         }
@@ -9880,7 +10103,7 @@ mod menu_audit_tests {
         let mut rows = rows_from_ini(&[("hdr", "off"), ("graphics_preset", "default"), ("ps_input", "default")]);
         assert!(choices_without_effect(&mut rows, |_| false).is_empty());
         for def in EXTRAS {
-            assert!(parse_extra(def, "default").is_none_or(|idx| idx == def.default_idx), "{} = default", def.key);
+            assert!(parse_extra(def, "default").is_none_or(|idx| idx == def.default_here()), "{} = default", def.key);
         }
     }
 
@@ -9904,7 +10127,7 @@ mod menu_audit_tests {
     fn every_row_that_needs_a_line_has_a_word_for_each_choice() {
         let rows: Vec<&ExtraDef> =
             EXTRAS.iter().filter(|def| !def.live && !READ_FROM_THE_INI.contains(&def.key)).collect();
-        assert_eq!(rows.len(), 17, "a new restart row: does its switch read settings.ini, or the environment alone?");
+        assert_eq!(rows.len(), 19, "a new restart row: does its switch read settings.ini, or the environment alone?");
         for def in rows {
             for (idx, choice) in def.choices.iter().enumerate() {
                 assert!(idx == def.default_idx || !choice.1.is_empty(), "{} = {}", def.key, choice.0);

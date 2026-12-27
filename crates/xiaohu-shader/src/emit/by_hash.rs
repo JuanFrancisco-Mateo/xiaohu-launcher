@@ -19,9 +19,9 @@
 //!   container's `#hash`.
 //!
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
-//!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
+//!   lowering lists [`LIFTED_LIMITS`], [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`]): a
+//!   [`CUBE_ARRAYS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -52,6 +52,102 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// The bounced light's history kept where the comparison of surfaces is skipped, as at the
+/// setting Low ([`low_light_history`]): see the file.
+const LOW_LIGHT_HISTORY: &[Code] = include!("by_hash/low_light_history.rs");
+
+/// Whether the program of [`LOW_LIGHT_HISTORY`] is translated with its rules: on, unless
+/// `XIAOHU_LOW_LIGHT_HISTORY` (or `VICTORY_LOW_LIGHT_HISTORY`) is an off word. No other program
+/// depends on it.
+fn low_light_history() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either(
+            "XIAOHU_LOW_LIGHT_HISTORY",
+            "VICTORY_LOW_LIGHT_HISTORY",
+        ) != Some(false)
+    })
+}
+
+/// The rules of [`LOW_LIGHT_HISTORY`] for the program whose code has `len` bytes and
+/// [`code_key`] `fnv`, if `on`.
+fn low_light_history_rules(len: usize, fnv: u64, on: bool) -> impl Iterator<Item = &'static Code> {
+    LOW_LIGHT_HISTORY.iter().filter(move |r| on && r.len == len && r.fnv == fnv)
+}
+
+/// The two translated programs that write the ray-traced lamp shadows' atlas, in the byte the seven
+/// replacements of that path keep in their `linear-atlas/` builds: see the file.
+const SHADOW_ATLAS: &[Code] = include!("by_hash/shadow_atlas.rs");
+
+static LINEAR_SHADOW_ATLAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the programs of [`SHADOW_ATLAS`] take that byte. Said by whoever reads the folder of the
+/// replacements, before any program is translated or keyed; off until then.
+pub fn use_linear_shadow_atlas(on: bool) {
+    LINEAR_SHADOW_ATLAS.store(on, std::sync::atomic::Ordering::Release);
+}
+
+/// What [`use_linear_shadow_atlas`] was told last.
+pub fn linear_shadow_atlas() -> bool {
+    LINEAR_SHADOW_ATLAS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The rules of [`SHADOW_ATLAS`] for the program whose code has `len` bytes and [`code_key`] `fnv`,
+/// if `on`.
+fn shadow_atlas_rules(len: usize, fnv: u64, on: bool) -> impl Iterator<Item = &'static Code> {
+    SHADOW_ATLAS.iter().filter(move |r| on && r.len == len && r.fnv == fnv)
+}
+
+/// The reflections' temporal resolves, with a group's cache of reflection texels made to hold what
+/// a group reads of reflections of the screen's size: see the file.
+const REFLECTION_CACHE: &[Code] = include!("by_hash/reflection_cache.rs");
+
+/// The group memory that cache takes, in bytes: 256 entries of a position (4 bytes) from byte
+/// 3332 on, in the 512-byte steps of a program's header (which asks for 1,024 or 1,536).
+const REFLECTION_CACHE_BYTES: u32 = 4608;
+
+fn lds_bytes_override(code: &[u8]) -> Option<u32> {
+    if !super::full_reflection_cache() {
+        return None;
+    }
+    #[cfg(test)]
+    if let Some(bytes) = TEST_LDS_BYTES.get() {
+        return Some(bytes);
+    }
+    lds_bytes_for_key(code.len(), code_key(code))
+}
+
+/// The bytes of group memory of a compute program: what its header asks for, or what the rules
+/// of [`REFLECTION_CACHE`] use instead. `code` is the program's GFX10 code as stored.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    lds_bytes_override(code).unwrap_or_else(|| cs.lds_bytes())
+}
+
+/// [`lds_bytes`] of a program whose code has `len` bytes and [`code_key`] `fnv`, where it is not
+/// what the header says.
+fn lds_bytes_for_key(len: usize, fnv: u64) -> Option<u32> {
+    REFLECTION_CACHE
+        .iter()
+        .any(|r| r.len == len && r.fnv == fnv)
+        .then_some(REFLECTION_CACHE_BYTES)
+}
+
+/// For tests: the words of [`REFLECTION_CACHE`] that go into a program's code at `from`.
+#[cfg(test)]
+pub(super) fn reflection_cache_words(len: usize, fnv: u64, from: usize) -> &'static [u32] {
+    REFLECTION_CACHE
+        .iter()
+        .find(|r| (r.len, r.fnv, r.from) == (len, fnv, from))
+        .expect("a rule there")
+        .words
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`lds_bytes`] says of any program.
+    pub(super) static TEST_LDS_BYTES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
@@ -81,9 +177,9 @@ fn tess_mesh_fix_enabled() -> bool {
     })
 }
 
-/// Opt-in 2-instruction GFX10 patch for the 16x16 sun-shadow tile material-flag
+/// Default-on 2-instruction GFX10 patch for the 16x16 sun-shadow tile material-flag
 /// packer (`2f03a2df10503cef`, len `7424`, fnv `0x7c6d_ae8c_1b0c_607b`), gated
-/// by `XIAOHU_SUN_TILE_PACK=1` (default off).
+/// by `XIAOHU_SUN_TILE_PACK` (default on; set `0` to disable).
 ///
 /// The OR-reduced upper material-flag field in `s20` can carry bit 5; shifting
 /// it into the `R8_UINT` tile output saturates the packed byte to `255` and
@@ -114,20 +210,32 @@ const SUN_TILE_PACK_CODE: [Code; 2] = [
     },
 ];
 
+const REFLECTION_FADE_KEY: (usize, u64) = (16512, 0xdba2_8495_e5b3_36c0);
+
 /// The rules of [`CODE`] (plus opt-in code patches) matching `(len, fnv)` on
 /// this host, in table order.
 fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     let skip_tess = tess_mesh_fix_enabled();
+    let reflection_fade = super::reflection_fade_whole_frame();
     let sun_pack: &'static [Code] = if super::sun_tile_pack() {
         &SUN_TILE_PACK_CODE
     } else {
         &[]
     };
+    let reflection_cache: &'static [Code] = if super::full_reflection_cache() {
+        REFLECTION_CACHE
+    } else {
+        &[]
+    };
     CODE.iter()
+        .chain(reflection_cache)
         .chain(sun_pack.iter())
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| !(skip_tess && (r.len, r.fnv) == TESS_CHUNK_OFFSETS_KEY))
+        .filter(move |r| reflection_fade || (r.len, r.fnv) != REFLECTION_FADE_KEY)
         .filter(move |r| r.len == len && r.fnv == fnv)
+        .chain(low_light_history_rules(len, fnv, low_light_history()))
+        .chain(shadow_atlas_rules(len, fnv, linear_shadow_atlas()))
 }
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
@@ -150,6 +258,32 @@ fn apply_code_rules<'a>(code: &mut [u8], rules: impl IntoIterator<Item = &'a Cod
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
     apply_code_rules(code, rules);
+}
+
+/// (code length, [`code_key`]): the programs that number the dwords of a pixel's ray record as
+/// `uint(3.0 * index)` and are given `3 * uint(index)`: see the file.
+const WHOLE_RECORDS: &[(usize, u64)] = include!("by_hash/whole_records.rs");
+
+fn whole_records_key(len: usize, fnv: u64) -> bool {
+    WHOLE_RECORDS.iter().any(|&(l, _)| l == len) && WHOLE_RECORDS.contains(&(len, fnv))
+}
+
+/// Whether the program of `code` (its GFX10 code as stored) is one of [`WHOLE_RECORDS`].
+pub(super) fn whole_records(code: &[u8]) -> bool {
+    if !super::whole_ray_records() {
+        return false;
+    }
+    #[cfg(test)]
+    if TEST_WHOLE_RECORDS.get() {
+        return true;
+    }
+    whole_records_key(code.len(), code_key(code))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`whole_records`] of any program.
+    pub(super) static TEST_WHOLE_RECORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The FNV-1a (64-bit) of a program's code as stored: with the code's length, the key of a
@@ -267,6 +401,12 @@ pub(super) fn wide_joins_any_group(hash: u64) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     PROGRAMS.contains(&hash)
         && *ON.get_or_init(|| xiaohu_core::switch::exact_on("XIAOHU_WIDE_JOINS_ANY_GROUP", "1"))
+}
+
+/// For tests: the words of [`LOW_LIGHT_HISTORY`] by the offset they lie at.
+#[cfg(test)]
+pub(super) fn low_light_history_words() -> impl Iterator<Item = (usize, &'static [u32])> {
+    LOW_LIGHT_HISTORY.iter().map(|r| (r.from, r.words))
 }
 
 #[cfg(test)]
@@ -431,6 +571,13 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs that sample a cube array by the console's 2D array dimension, with the byte offset of
+/// that `image_sample_lz`. The console's image instructions have one dimension for both: such a
+/// read names the texel by a cube's face coordinates and, as its layer, the face plus 8 times the
+/// cube (`lower`, `array_kind`). The host's sampler takes a direction and a cube, and gets
+/// nothing from a view of another kind. What each reads: with the entries.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
 /// Compute programs whose point-sampled texture coordinates are rounded to the
 /// nearest 1/256 texel before floor and re-centered on that texel (`lower::Lower::round_point_sample_coords`),
 /// gated by `XIAOHU_EXTRA_SHADER_FIXES=1`.
@@ -448,8 +595,49 @@ const TILE_BALANCE_CLAMP: &[u64] = include!("by_hash/tile_balance_clamp.rs");
 
 /// Compute programs whose LDS wave32 meetings also fence device buffer writes
 /// (`lower::Lower::meeting_mode`): their group writes buffer counts, passes an
-/// atomic counter through LDS, and the last group reads the counts back.
+/// atomic counter through LDS, and the last group reads the counts back. They
+/// also get one meeting more, before the counts of a batch are replaced
+/// (`bitcode::opt::closing_count`).
 const FENCED_MEETINGS: &[u64] = include!("by_hash/fenced_meetings.rs");
+
+/// (code length, [`code_key`]): programs whose accesses to group memory are each behind a fence
+/// of it (`lower::Fixed::lds_fence`) on every card, as `lower::lds_wave_fence_on` has it for all
+/// programs on some. One lane hands the others a value there with no `s_barrier`, which the
+/// lanes of a console wave, run in step, do not need; a host's compiler may take the read first.
+/// Which programs: with the entries.
+const LAMP_SHADOW_FENCE: &[(usize, u64)] = include!("by_hash/lamp_shadow_fence.rs");
+
+/// Whether the program of `code` (its GFX10 code as stored) is one of [`LAMP_SHADOW_FENCE`].
+pub(super) fn fences_group_memory(code: &[u8]) -> bool {
+    if !super::lamp_shadow_fence() {
+        return false;
+    }
+    #[cfg(test)]
+    if TEST_FENCES_GROUP_MEMORY.get() {
+        return true;
+    }
+    LAMP_SHADOW_FENCE.iter().any(|&(len, _)| len == code.len())
+        && LAMP_SHADOW_FENCE.contains(&(code.len(), code_key(code)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`fences_group_memory`] of any program.
+    pub(super) static TEST_FENCES_GROUP_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A limit a program keeps by one compare (true: within it), so that whatever is over it is left
+/// out: the compare is taken as true, and the compares behind it have fixed results for what it
+/// was false for. Each by the byte offset of its vector compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LiftedLimit {
+    pub limit: usize,
+    pub over: &'static [(usize, bool)],
+}
+
+/// Programs whose limit is lifted (`lower::Lower::lift_limit`). What each leaves out, and what the
+/// fixed results do with it: with the entries.
+const LIFTED_LIMITS: &[(u64, LiftedLimit)] = include!("by_hash/lifted_limits.rs");
 
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -470,6 +658,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`CUBE_ARRAYS`]: the offset of the sample.
+    pub cube_array: Option<usize>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
     /// [`ROUNDED_POINT_SAMPLES`] (opt-in via `XIAOHU_EXTRA_SHADER_FIXES=1`).
@@ -480,6 +670,21 @@ pub(super) struct Lowering {
     pub tile_balance_clamp: bool,
     /// [`FENCED_MEETINGS`].
     pub fenced_meetings: bool,
+    /// [`LIFTED_LIMITS`].
+    pub lifted_limit: Option<LiftedLimit>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`lowering_of`] gives every program on this thread instead ([`set_test_lowering`]).
+    static TEST_LOWERING: std::cell::Cell<Option<Lowering>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes [`lowering_of`] give `l` for every program on this thread (None: by hash again); returns
+/// what held before.
+#[cfg(test)]
+pub(super) fn set_test_lowering(l: Option<Lowering>) -> Option<Lowering> {
+    TEST_LOWERING.replace(l)
 }
 
 /// The lowering details of the program in `c`.
@@ -488,6 +693,10 @@ pub(super) fn lowering(c: &Container) -> Lowering {
 }
 
 fn lowering_of(h: u64) -> Lowering {
+    #[cfg(test)]
+    if let Some(l) = TEST_LOWERING.get() {
+        return l;
+    }
     let extra = super::extra_shader_fixes();
     Lowering {
         alike: ALIKE.contains(&h),
@@ -498,6 +707,11 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        cube_array: if super::cube_array_samples() {
+            CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1)
+        } else {
+            None
+        },
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -505,6 +719,11 @@ fn lowering_of(h: u64) -> Lowering {
         bounded_scalar_reads: extra && BOUNDED_SCALAR_READS.contains(&h),
         tile_balance_clamp: extra && TILE_BALANCE_CLAMP.contains(&h),
         fenced_meetings: FENCED_MEETINGS.contains(&h),
+        lifted_limit: if super::lift_light_limit() {
+            LIFTED_LIMITS.iter().find(|e| e.0 == h).map(|e| e.1)
+        } else {
+            None
+        },
     }
 }
 
@@ -520,11 +739,13 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            cube_array: None,
             uint_buffer: None,
             rounded_point_samples: false,
             bounded_scalar_reads: false,
             tile_balance_clamp: false,
             fenced_meetings: false,
+            lifted_limit: None,
         }) };
 }
 
@@ -762,6 +983,12 @@ fn rules_digest_with_scoped(
         f.bool(*every_host);
         any = true;
     }
+    // [`lds_bytes`], where the header does not say it
+    if let Some(bytes) = program.and_then(|p| lds_bytes_override(&p.code)) {
+        push_tag!(45);
+        f.u32(bytes);
+        any = true;
+    }
     // [`TABLE`], by the code's key
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
@@ -800,11 +1027,13 @@ fn rules_digest_with_scoped(
             own_barriers,
             ordered_views,
             exchanged_adds,
+            cube_array,
             uint_buffer,
             rounded_point_samples,
             bounded_scalar_reads,
             tile_balance_clamp,
             fenced_meetings,
+            lifted_limit,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -836,6 +1065,18 @@ fn rules_digest_with_scoped(
         if fenced_meetings {
             f.u64(12);
         }
+        if let Some(offset) = cube_array {
+            f.u64(13);
+            f.usize(offset);
+        }
+        if let Some(LiftedLimit { limit, over }) = lifted_limit {
+            f.u64(14);
+            f.usize(limit);
+            f.list(over, |f, &(at, is)| {
+                f.usize(at);
+                f.bool(is);
+            });
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -848,6 +1089,11 @@ fn rules_digest_with_scoped(
     }
     if wide_joins_any_group(h) {
         push_tag!(40);
+        any = true;
+    }
+    // [`WHOLE_RECORDS`]
+    if program.is_some_and(|p| whole_records(&p.code)) {
+        push_tag!(43);
         any = true;
     }
     let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
@@ -867,6 +1113,11 @@ fn rules_digest_with_scoped(
     if program.is_some_and(|p| tag13_gate(p, host_wave32)) {
         push_tag!(13);
         f.bytes(scoped_own_bits);
+        any = true;
+    }
+    // [`LAMP_SHADOW_FENCE`]
+    if program.is_some_and(|p| fences_group_memory(&p.code)) {
+        push_tag!(44);
         any = true;
     }
     // (`emit_forms` may also take lane pairs for a group of one console wave with a loop or
@@ -970,7 +1221,8 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 16] = [
+        let tables: [(&str, Vec<u64>); 18] = [
+            ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -987,6 +1239,7 @@ mod tests {
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("TILE_BALANCE_CLAMP", TILE_BALANCE_CLAMP.to_vec()),
             ("FENCED_MEETINGS", FENCED_MEETINGS.to_vec()),
+            ("LIFTED_LIMITS", LIFTED_LIMITS.iter().map(|e| e.0).collect()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -1344,6 +1597,7 @@ mod tests {
             .iter()
             .map(|e| e.0)
             .chain(OWN_BARRIERS.iter().map(|e| e.0))
+            .chain(CUBE_ARRAYS.iter().map(|e| e.0))
             .chain(IDLE_LDS_READS.iter().copied())
             .chain(ALIKE.iter().copied())
             .chain(HALF_WAVE_LDS.iter().copied())
@@ -1353,6 +1607,7 @@ mod tests {
             .chain(ORDERED_VIEWS.iter().copied())
             .chain(EXCHANGED_ADDS.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
+            .chain(LIFTED_LIMITS.iter().map(|e| e.0))
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .collect();
         all_hashes.sort_unstable();
@@ -1381,7 +1636,7 @@ mod tests {
         use super::super::{NoLiveQuads, TEST_NO_LIVE_QUADS_OVERRIDE};
 
         const LISTED: u64 = 0x5630_e9f8_8a7b_f24d;
-        const OTHER: u64 = 0x55e5_2a40_b5d7_9b20;
+        const OTHER: u64 = 0x55e5_2a40_b5d7_9b21;
         let mut ps = cs_program(false, [1, 1, 1]);
         ps.stage = crate::native::HwStage::Ps;
         ps.io = crate::native::StageIo::None;
@@ -1507,13 +1762,13 @@ mod tests {
         use super::super::{TEST_SUN_TILE_PACK, parse_sun_tile_pack};
         use crate::gfx10::{Encoding, Fields, Operand, decode};
 
-        // Switch parser: default off, accepts standard truthy words.
-        assert!(!parse_sun_tile_pack(None));
-        for off in ["", " ", "0", "off", "false", "no", "junk"] {
-            assert!(!parse_sun_tile_pack(Some(off)), "expected off for {off:?}");
-        }
-        for on in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES"] {
+        // Switch parser: default on, only explicit falsy words turn it off.
+        assert!(parse_sun_tile_pack(None));
+        for on in ["", " ", "1", " 1 ", "on", "ON", "true", "True", "yes", "YES", "junk"] {
             assert!(parse_sun_tile_pack(Some(on)), "expected on for {on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
+            assert!(!parse_sun_tile_pack(Some(off)), "expected off for {off:?}");
         }
 
         // Verify the two patched GFX10 SOP2 words decode to the exact instructions.
@@ -1597,5 +1852,360 @@ mod tests {
             assert_eq!(lowering_of(h), fenced, "{h:016x}");
         }
         assert_eq!(lowering_of(0x1c4b_3c05_47e3_e6fb), Lowering::default());
+    }
+
+    /// The programs of the lamps' shadows with fenced group memory are each named once, and that
+    /// they are reaches their digest and no other's.
+    #[test]
+    fn the_lamp_shadow_fence_reaches_its_programs_digests_alone() {
+        use super::super::TEST_LAMP_SHADOW_FENCE;
+
+        for (n, &(len, fnv)) in LAMP_SHADOW_FENCE.iter().enumerate() {
+            assert!(len % 4 == 0 && !LAMP_SHADOW_FENCE[..n].contains(&(len, fnv)), "{fnv:016x}");
+        }
+        assert!(!fences_group_memory(&[0; 8]));
+        let p = cs_program(false, [64, 1, 1]);
+        assert_eq!(rules_digest(0, Some(&p), Rules::default(), false, None), NO_RULES);
+        crate::scope::with_cell(&TEST_FENCES_GROUP_MEMORY, true, || {
+            let mut tags = Vec::new();
+            let d = rules_digest(0, Some(&p), Rules::default(), false, Some(&mut tags));
+            assert_ne!(d, NO_RULES);
+            assert_eq!(tags, [44]);
+            // (with no program at hand every feature counts, so its digest is not empty)
+            tags.clear();
+            rules_digest(0, None, Rules::default(), false, Some(&mut tags));
+            assert!(!tags.contains(&44), "no code, no fence: {tags:?}");
+            let prev = TEST_LAMP_SHADOW_FENCE.replace(Some(false));
+            assert!(!fences_group_memory(&p.code));
+            assert_eq!(rules_digest(0, Some(&p), Rules::default(), false, None), NO_RULES);
+            TEST_LAMP_SHADOW_FENCE.set(prev);
+        });
+    }
+
+    /// The one program [`LIFTED_LIMITS`] names gets its entry in its lowering details, the
+    /// compares in the order of the code, and a program it does not name gets none.
+    #[test]
+    fn lifted_limits_reach_the_lowering() {
+        use super::super::TEST_LIFT_LIGHT_LIMIT;
+
+        let prev = TEST_LIFT_LIGHT_LIMIT.replace(Some(true));
+        let hashes: Vec<u64> = LIFTED_LIMITS.iter().map(|e| e.0).collect();
+        assert_eq!(hashes, [0x2620_6188_6907_2a85]);
+        for &(h, lifted) in LIFTED_LIMITS {
+            assert_eq!(lowering_of(h).lifted_limit, Some(lifted), "{h:016x}");
+            assert!(lifted.over.first().is_some_and(|e| e.0 > lifted.limit), "{h:016x}");
+            assert!(lifted.over.is_sorted_by(|a, b| a.0 < b.0), "{h:016x}");
+        }
+        assert_eq!(lowering_of(LIFTED_LIMITS[0].0 ^ 1).lifted_limit, None);
+        TEST_LIFT_LIGHT_LIMIT.set(Some(false));
+        assert_eq!(lowering_of(LIFTED_LIMITS[0].0).lifted_limit, None);
+        TEST_LIFT_LIGHT_LIMIT.set(prev);
+    }
+
+    /// The programs with whole record indices are each named once, and that they are reaches
+    /// their digest and no other's.
+    #[test]
+    fn whole_records_reach_their_programs_digests_alone() {
+        use super::super::TEST_WHOLE_RAY_RECORDS;
+
+        for (n, &(len, fnv)) in WHOLE_RECORDS.iter().enumerate() {
+            assert!(len % 4 == 0 && !WHOLE_RECORDS[..n].contains(&(len, fnv)));
+            assert!(whole_records_key(len, fnv), "{fnv:016x}");
+            assert!(!whole_records_key(len, fnv ^ 1), "{fnv:016x}");
+        }
+        assert!(!whole_records(&[0; 8]));
+        let p = cs_program(false, [64, 1, 1]);
+        let mut tags = Vec::new();
+        let off = rules_digest(0, Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&43));
+        assert_eq!(off, NO_RULES);
+        tags.clear();
+        let on = crate::scope::with_cell(&TEST_WHOLE_RECORDS, true, || {
+            let d = rules_digest(0, Some(&p), Rules::default(), false, Some(&mut tags));
+            let prev = TEST_WHOLE_RAY_RECORDS.replace(Some(false));
+            assert!(!whole_records(&p.code));
+            assert_eq!(rules_digest(0, Some(&p), Rules::default(), false, None), NO_RULES);
+            TEST_WHOLE_RAY_RECORDS.set(prev);
+            d
+        });
+        assert!(tags.contains(&43));
+        assert_ne!(on, off);
+    }
+
+    /// No replacement numbers a pixel's ray record by a float product: `3.0 * (y * width + x)`
+    /// rounds from 2^24 on, and the materials' own programs read the record at the whole number.
+    #[test]
+    fn the_replacements_number_ray_records_in_integers() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shaders/replace");
+        let mut whole = 0;
+        for file in std::fs::read_dir(dir).expect(dir) {
+            let path = file.unwrap().path();
+            if path.extension().is_none_or(|e| e != "hlsl") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for line in text.lines() {
+                whole += usize::from(line.contains("(3u * uint(_") || line.contains("= 3u * uint(_"));
+                let Some((_, factor)) = line.split_once("= 3.0f * _") else { continue };
+                let index = format!("float _{} = mad(", factor.trim_end().trim_end_matches(';'));
+                let made = text.lines().find(|l| l.trim_start().starts_with(&index));
+                assert!(made.is_none(), "{}: {}", path.display(), line.trim());
+            }
+        }
+        assert_eq!(whole, 12, "the replacements that write or read a record");
+    }
+
+    /// The switch adds two rules to one program and nothing to any other: a multiplication
+    /// becomes a branch to unused words behind the program's end, which do it or leave it out and
+    /// come back to the instruction after it.
+    #[test]
+    fn low_light_history_goes_past_the_end_and_comes_back() {
+        let [there, detour] = LOW_LIGHT_HISTORY else { panic!("a branch and its detour") };
+        assert_eq!((there.len, there.fnv), (detour.len, detour.fnv));
+        assert!(there.every_host && detour.every_host);
+        assert!(there.to <= detour.from && detour.to <= there.len);
+        assert_eq!((there.to - there.from, detour.to - detour.from), (4, 4 * detour.words.len()));
+        let text = |words: &[u32]| -> Vec<String> {
+            let code: Vec<u8> =
+                words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+            crate::gfx10::decode(&code).unwrap().iter().map(|i| i.text(true)).collect()
+        };
+        assert_eq!(text(&detour.words[..1])[0], "s_cmp_le_i32 s42, 0");
+        assert_eq!(text(&detour.words[2..3])[0], "v_mul_legacy_f32 v35, v35, v52");
+        // where a branch at `at` goes, and which it is
+        let branch = |at: usize, word: u32| {
+            (word >> 16, at.wrapping_add_signed(4 + 4 * isize::from(word as u16 as i16)))
+        };
+        assert_eq!(branch(there.from, there.words[0]), (0xBF82, detour.from), "s_branch");
+        assert_eq!(
+            branch(detour.from + 4, detour.words[1]),
+            (0xBF85, detour.from + 12),
+            "s_cbranch_scc1"
+        );
+        assert_eq!(branch(detour.from + 12, detour.words[3]), (0xBF82, there.to), "s_branch");
+        for (on, rules) in [(true, 2), (false, 0)] {
+            assert_eq!(low_light_history_rules(there.len, there.fnv, on).count(), rules);
+            assert_eq!(low_light_history_rules(there.len, there.fnv ^ 1, on).count(), 0);
+        }
+        assert!(CODE.iter().all(|r| (r.len, r.fnv) != (there.len, there.fnv)));
+    }
+
+    /// The two writers of the lamp shadows' atlas store `round(63 v) << 2 | (3 - class)`: what the
+    /// words say, that they fill their places whole, and that no other rule meets them.
+    #[test]
+    fn the_shadow_atlas_writers_store_the_light_above_the_class() {
+        let text = |len: usize, fnv: u64| -> Vec<(usize, Vec<String>)> {
+            shadow_atlas_rules(len, fnv, true)
+                .map(|r| {
+                    assert_eq!(r.words.len() * 4, r.to - r.from, "{:#x}", r.from);
+                    assert!(r.every_host && r.to <= len);
+                    let code: Vec<u8> =
+                        r.words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+                    let mut lines: Vec<String> =
+                        crate::gfx10::decode(&code).unwrap().iter().map(|i| i.text(len == 29632)).collect();
+                    assert_eq!(lines.pop().as_deref(), Some("s_endpgm"));
+                    (r.from, lines)
+                })
+                .collect()
+        };
+        let own = |v: &str, to: &str| {
+            [format!("v_fma_f32 {v}, lit(0x427c0000), {v}, 0.5"), format!("v_cvt_u32_f32 {to}, {v}"), format!("v_lshl_or_b32 {to}, {to}, 2, 3")]
+        };
+        let full = (29632, 0x40c3_10aa_bce1_82f4);
+        let half = (32896, 0x342a_9848_c7dc_1377);
+        let got = text(full.0, full.1);
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [0x60d0, 0x60d8, 0x6318]);
+        assert_eq!(got[0].1, ["s_mov_b64 s[36:37], exec"]);
+        assert_eq!(got[1].1, own("v5", "v5"));
+        assert_eq!(got[2].1, ["s_mov_b64 exec, s[36:37]"]);
+        let got = text(half.0, half.1);
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [0x6ccc, 0x6cd4, 0x6f50, 0x6f80, 0x6f94]);
+        assert_eq!(got[0].1, ["s_and_b32 s39, s80, exec_lo"]);
+        assert_eq!(got[1].1[0], "s_mov_b32 s36, exec_lo");
+        assert_eq!(got[1].1[1..], own("v9", "v5"));
+        assert_eq!(got[2].1, ["v_mov_b32 v6, v7"]);
+        assert_eq!(got[3].1, ["v_sub_nc_u32 v7, 3, v7"]);
+        assert_eq!(got[4].1, ["v_lshl_or_b32 v6, v6, 2, v7"]);
+        assert_eq!(SHADOW_ATLAS.len(), 8);
+        for (len, fnv) in [full, half] {
+            assert_eq!(shadow_atlas_rules(len, fnv, false).count(), 0);
+            assert!(CODE.iter().chain(LOW_LIGHT_HISTORY).chain(REFLECTION_CACHE).all(|r| (r.len, r.fnv) != (len, fnv)));
+        }
+    }
+
+    /// A group of 8 x 8 pixels finds in its cache what it reads of reflections of the screen's
+    /// size, 12 x 12 texels: the programs' own words, run for every thread and pass of the fill,
+    /// give each texel an entry of its own, every read makes its entries the same way, and
+    /// colours, positions and group memory do not run into each other.
+    #[test]
+    fn the_reflection_cache_holds_what_a_group_reads_at_full_size() {
+        use super::super::TEST_FULL_REFLECTION_CACHE;
+
+        let prev = TEST_FULL_REFLECTION_CACHE.replace(Some(true));
+        // (code, where its colours begin, its reads of a position)
+        let programs = [
+            ((8512, 0x425f_4f8e_ab8c_7578), 260, 5),
+            ((9728, 0x4a91_3b36_d8c4_f41d), 260, 5),
+            ((8512, 0x7e3c_ed6b_269c_dc97), 260, 5),
+            ((7168, 0x1b47_fc62_14f0_1eab), 256, 5),
+            ((6272, 0x9182_a516_b505_e2ab), 256, 6),
+        ];
+        assert!(REFLECTION_CACHE.iter().all(|r| programs.iter().any(|p| p.0 == (r.len, r.fnv))));
+        let text = |r: &Code| -> Vec<Vec<String>> {
+            let code: Vec<u8> =
+                r.words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+            let mut lines = crate::gfx10::decode(&code).unwrap();
+            assert_eq!(lines.pop().unwrap().text(false), "s_endpgm");
+            let parts = |t: String| {
+                t.split([' ', ',']).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+            };
+            lines.iter().map(|i| parts(i.text(false))).collect()
+        };
+        let number = |t: &str| match t.strip_prefix("lit(0x") {
+            Some(hex) => u32::from_str_radix(hex.trim_end_matches(')'), 16).unwrap(),
+            None => t.parse().unwrap(),
+        };
+        for ((len, fnv), colours, reads) in programs {
+            let rules: Vec<&Code> = code_rules_for_key(len, fnv).collect();
+            assert!(
+                rules.iter().all(|r| r.every_host && r.to == r.from + 4 * r.words.len() && r.to <= len)
+            );
+            assert!(rules.windows(2).all(|w| w[0].to <= w[1].from), "in the order of the code");
+            let [of_index, to_entry, end, rest @ ..] = &rules[..] else { panic!("the fill") };
+            let (of_index, to_entry, end) = (text(of_index), text(to_entry), text(end));
+            // x = index & mask, y = index >> shift
+            let ([and, x_reg, mask, index], [shift_right, y_reg, right, same]) =
+                (&of_index[0][..], &of_index[1][..])
+            else {
+                panic!("{of_index:?}")
+            };
+            assert_eq!(
+                (and.as_str(), shift_right.as_str(), index),
+                ("v_and_b32", "v_lshrrev_b32", same)
+            );
+            let [shift_add, _, x, left, y] = &to_entry[0][..] else { panic!("{to_entry:?}") };
+            assert_eq!((shift_add.as_str(), x, y), ("v_lshl_add_u32", x_reg, y_reg));
+            let ([write, _, _, positions], [test, _, bound, tested]) = (&end[0][..], &end[1][..])
+            else {
+                panic!("{end:?}")
+            };
+            assert_eq!((write.as_str(), test.as_str(), tested), ("ds_write_b32", "v_cmpx_le_u32", index));
+
+            let mut cached = std::collections::HashMap::new();
+            for thread in 0..64u32 {
+                for index in (thread..).step_by(64) {
+                    let (x, y) = (index & number(mask), index >> number(right));
+                    assert_eq!(cached.insert((x, y), (x << number(left)) + y), None, "filled twice");
+                    if number(bound) <= index {
+                        break;
+                    }
+                }
+            }
+            for x in 0..12 {
+                for y in 0..12 {
+                    assert!(cached.contains_key(&(x, y)), "{fnv:x}: nothing fills ({x}, {y})");
+                }
+            }
+            let entries: std::collections::BTreeSet<u32> = cached.values().copied().collect();
+            assert_eq!(entries.len(), cached.len(), "{fnv:x}: two texels share an entry");
+            let most = *entries.last().unwrap();
+            let at = number(positions.strip_prefix("offset:").unwrap());
+            assert!(colours + 12 * most + 12 <= at, "{fnv:x}: a colour runs into the positions");
+            assert!(
+                at + 4 * most + 4 <= lds_bytes_for_key(len, fnv).unwrap(),
+                "{fnv:x}: past the group memory"
+            );
+
+            let mut position_reads = 0;
+            for line in rest.iter().flat_map(|r| text(r)) {
+                match &line.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                    ["ds_read_b32", _, _, offset] => {
+                        assert_eq!(offset, positions, "{fnv:x}");
+                        position_reads += 1;
+                    }
+                    ["v_lshl_add_u32", _, x, by, y] => {
+                        assert_ne!(x, y);
+                        assert!(
+                            cached.iter().all(|(&(x, y), &e)| (x << number(by)) + y == e),
+                            "{fnv:x}: {line:?}"
+                        );
+                    }
+                    ["v_add_lshl_u32", _, _, _, by] | ["v_lshlrev_b32", _, by, _] => {
+                        assert!(
+                            (0..12).all(|x| x << number(by) == cached[&(x, 0)]),
+                            "{fnv:x}: {line:?}"
+                        );
+                    }
+                    other => panic!("{fnv:x}: {other:?}"),
+                }
+            }
+            assert_eq!(position_reads, reads, "{fnv:x}");
+        }
+        TEST_FULL_REFLECTION_CACHE.set(Some(false));
+        assert_eq!(code_rules_for_key(8512, 0x425f_4f8e_ab8c_7578).count(), 0);
+        TEST_FULL_REFLECTION_CACHE.set(prev);
+    }
+
+    /// The group memory those rules use reaches the translation and the program's digest, on any
+    /// host; every other program keeps what its header asks for and has no such entry.
+    #[test]
+    fn the_reflection_cache_is_given_its_group_memory() {
+        use super::super::TEST_FULL_REFLECTION_CACHE;
+
+        let header = crate::native::ComputeIo { rsrc2: 3 << 15, threads: [8, 8, 1] };
+        assert_eq!(lds_bytes(&[0; 8], &header), 1536);
+        for r in REFLECTION_CACHE {
+            assert_eq!(lds_bytes_for_key(r.len, r.fnv), Some(4608));
+        }
+        for r in CODE {
+            assert_eq!(lds_bytes_for_key(r.len, r.fnv), None);
+        }
+        let p = cs_program(false, [8, 8, 1]);
+        let mut tags = Vec::new();
+        let off = rules_digest(0, Some(&p), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&45));
+        assert_eq!(off, NO_RULES);
+        tags.clear();
+        let on = crate::scope::with_cell(&TEST_LDS_BYTES, Some(4608), || {
+            let d = rules_digest(0, Some(&p), Rules::default(), false, Some(&mut tags));
+            let prev = TEST_FULL_REFLECTION_CACHE.replace(Some(false));
+            assert_eq!(lds_bytes(&p.code, &header), 1536);
+            assert_eq!(rules_digest(0, Some(&p), Rules::default(), false, None), NO_RULES);
+            TEST_FULL_REFLECTION_CACHE.set(prev);
+            d
+        });
+        assert_eq!(tags.iter().filter(|&&t| t == 45).count(), 1);
+        assert_ne!(on, off);
+    }
+
+    #[test]
+    fn reflection_fade_whole_frame_switch_gates_the_nine_rules() {
+        use super::super::TEST_REFLECTION_FADE_WHOLE_FRAME;
+
+        let (len, fnv) = REFLECTION_FADE_KEY;
+        let prev = TEST_REFLECTION_FADE_WHOLE_FRAME.replace(Some(true));
+        assert_eq!(code_rules_for_key(len, fnv).count(), 9);
+        TEST_REFLECTION_FADE_WHOLE_FRAME.set(Some(false));
+        assert_eq!(code_rules_for_key(len, fnv).count(), 0);
+        TEST_REFLECTION_FADE_WHOLE_FRAME.set(prev);
+    }
+
+    /// Each program [`CUBE_ARRAYS`] names gets its sample in its lowering details, and a program
+    /// it does not name does not; disabling `XIAOHU_CUBE_ARRAY_SAMPLES` clears it.
+    #[test]
+    fn cube_arrays_reach_the_lowering() {
+        use super::super::TEST_CUBE_ARRAY_SAMPLES;
+
+        let prev = TEST_CUBE_ARRAY_SAMPLES.replace(Some(true));
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &(h, offset) in CUBE_ARRAYS {
+            assert_eq!(lowering_of(h).cube_array, Some(offset), "{h:016x}");
+        }
+        assert_eq!(lowering_of(CUBE_ARRAYS[0].0 ^ 1).cube_array, None);
+        TEST_CUBE_ARRAY_SAMPLES.set(Some(false));
+        for &(h, _) in CUBE_ARRAYS {
+            assert_eq!(lowering_of(h).cube_array, None, "{h:016x}");
+        }
+        TEST_CUBE_ARRAY_SAMPLES.set(prev);
     }
 }

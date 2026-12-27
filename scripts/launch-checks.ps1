@@ -132,6 +132,7 @@ $StartEnglish = @{
     folder_readonly = 'Xiaohu may not write into this folder: {0}. Close it, move the whole Xiaohu folder to a place of your own, for example C:\Games\Xiaohu (not Program Files), and start it there.'
     game_cloud = '{0} is a cloud file (OneDrive or similar) and is not wholly on this PC. If the start stops here, right-click the game folder and choose Always keep on this device, or copy the folder to a place outside the cloud storage.'
     game_short = '{0} is only {1} in size (about 115 MB is right): the copy was cut off. Copy the game folder again, wait until the copy has finished, then start again.'
+    launcher_hung = 'Another launcher window for this folder did not respond, so this one opened instead. Close the frozen window before changing settings so the two do not overwrite each other.'
     no_avx2 = 'This version needs a processor with AVX2 (Intel Core from 2013 on, or AMD Ryzen). The processor of this PC cannot run it.'
     old_runtime = 'Microsoft''s Visual C++ files on this PC are old ({0} is missing). The game can start, but DLSS and frame generation may be missing. Install the new files from {1}.'
     prepare_stopped = 'The shaders were not prepared: {0}'
@@ -141,7 +142,8 @@ $script:StartTexts = @{}
 
 # One of these texts in the player's language (XIAOHU_LANGUAGE in victory-settings.txt or the environment, else the one of
 # Windows), {0} and {1} filled from $With. Never throws. $Language: tests only.
-function Get-StartText([string]$Key, [object[]]$With = @(), [string]$Language = '') {
+function Get-StartText([string]$Key, [object[]]$With = @(), [string]$Language = '') { return (Get-LauncherText "launcher.start.$Key" ([string]$StartEnglish[$Key]) $With $Language) }
+function Get-LauncherText([string]$Name, [string]$English, [object[]]$With = @(), [string]$Language = '') {
     $text = ''
     try {
         $root = Split-Path $PSScriptRoot -Parent
@@ -155,10 +157,10 @@ function Get-StartText([string]$Key, [object[]]$With = @(), [string]$Language = 
                 $file = Join-Path $root "locales\$t.json"
                 $script:StartTexts[$t] = if ([IO.File]::Exists($file)) { ([IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) | ConvertFrom-Json).messages } else { $null }
             }
-            if ($script:StartTexts[$t]) { $text = [string]$script:StartTexts[$t]."launcher.start.$Key"; break }
+            if ($script:StartTexts[$t]) { $text = [string]$script:StartTexts[$t].$Name; break }
         }
     } catch { }
-    if (-not $text) { $text = [string]$StartEnglish[$Key] }
+    if (-not $text) { $text = $English }
     for ($i = 0; $i -lt $With.Count; $i++) { $text = $text.Replace("{$i}", "$($With[$i])") }
     return $text
 }
@@ -538,7 +540,7 @@ function Get-ShaderStatusStamp([string]$Repo, [string]$SettingsFile, [string]$Vi
         $menu = if ($SettingsFile) { Read-VictorySettingsMap $SettingsFile } else { $null }
         $data = Get-GameDataDir $menu $Repo
         $ini = if ($data) { Get-FileId (Join-Path $data '7952987A\settings.ini') } else { '-' }
-        return (Get-TextSha256 (@('shaders 1', (Get-XiaohuVersion $Repo), $Repo.TrimEnd('\').ToLowerInvariant(), $exe, $driver, "$($St.DriverStamp)", $built, $stores, (Get-FileId $SettingsFile), $ini, "ram16=$Ram16") -join "`n"))
+        return (Get-TextSha256 (@('shaders 1', (Get-XiaohuVersion $Repo), $Repo.TrimEnd('\').ToLowerInvariant(), $exe, $driver, "$($St.DriverStamp)", $built, $stores, (Get-FileId $SettingsFile), $ini, "ram16=$Ram16") + @(Get-RadeonFastEnded $menu $Repo | Where-Object { $_ }) -join "`n"))
     } catch { return '' }
 }
 
@@ -1527,6 +1529,252 @@ function Get-AutoProfileMode([int64]$RamMB, [string]$GpuName, [int64]$CardMB, [i
     return '3'
 }
 
+# ---- A weaker processor: who is offered the preset, what it sets, and what held a session back -------------------
+# The numbers behind it (27 Dec 2026, 2,483 looks of five seconds in the logs of a player's PC with a Ryzen 5 5500 and an RTX
+# 5060, compared where as much was drawn): every 1,000 things drawn cost that processor 3.2 ms a frame (a Ryzen 7 9800X3D 1.3);
+# frame generation 2x cost it nothing (24 GB of RAM: -0.3 %; with 16 GB it ran for 48 minutes, there is nothing to compare it
+# with); ray tracing off gained nothing (+3 % time); 24 GB of RAM in place of 16 took 17 % off a frame.
+
+# This PC's processor as Windows names it: cores and threads (0 where not told), and the clock it is sold with. The clock is
+# shown and not judged by: 2.5 GHz of a Core i5-12400 do more than 3.6 GHz of a Ryzen 5 3600.
+function Get-ProcessorFacts {
+    $r = @{ Name = ''; Cores = 0; Threads = 0; MHz = 0 }
+    try {
+        foreach ($p in @(Get-CimInstance Win32_Processor -Property Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed -OperationTimeoutSec 3 -ErrorAction Stop)) {
+            if (-not $p) { continue }
+            if (-not $r.Name) { $r.Name = Format-ProcessorName "$($p.Name)" }
+            $r.Cores += [int]$p.NumberOfCores; $r.Threads += [int]$p.NumberOfLogicalProcessors
+            if ([int]$p.MaxClockSpeed -gt $r.MHz) { $r.MHz = [int]$p.MaxClockSpeed }
+        }
+    } catch { }
+    if ($r.Threads -le 0) { $r.Threads = [Environment]::ProcessorCount }
+    return $r
+}
+
+# "AMD Ryzen 5 5600X 6-Core Processor" -> "AMD Ryzen 5 5600X"; "Intel(R) Core(TM) i5-9400F CPU @ 2.90GHz" -> "Intel Core i5-9400F".
+function Format-ProcessorName([string]$Raw) {
+    return ($Raw -replace '\((?:R|TM|C)\)', ' ' -replace '\s+(?:CPU\b|\d+-Core\b|Processor\b|with Radeon\b|@).*$', '' -replace '\s+', ' ').Trim()
+}
+
+# Whether a processor is one the game can be held by: 12 threads or fewer (four and six cores, eight without a second thread
+# each, laptops with four fast cores). Not the six cores of the Ryzen 5 7000 and 9000 desktop chips: on the one such PC whose
+# log we have the graphics card was the limit. What the last session's log says (Get-PlayLimit) counts more than this.
+function Test-WeakProcessor([string]$Name, [int]$Threads) {
+    if ($Threads -le 0 -or $Threads -gt 12) { return $false }
+    return $Name -notmatch '\bRyzen\s+5\s+(?:PRO\s+)?[79][56]00(?:X3D|X|F)?(?![\w-])'
+}
+
+# XIAOHU_WEAK_CPU (alias VICTORY_): the preset "Weaker processor". Off unless switched on.
+function Test-WeakCpuSwitch($Menu, $More = $null) {
+    return (Get-NamedLine 'WEAK_CPU' $Menu $More).Trim('"').Trim() -in '1', 'on', 'true', 'yes'
+}
+
+# The switches the preset puts at 1. Only what was measured to take work off the processor belongs here, one line each. Row: its
+# key in the game's settings.ini ('' none); Say: what the console window says of it; Spoils: a choice of the player this switch
+# would take back (its name without XIAOHU_, its key in settings.ini): where that is on, the switch is left out.
+# - The F1 row "Performance preset": objects get simpler at three quarters of the distance (500 of 5,100 things a frame less to
+#   draw, the longest frame 30 in place of 55 ms: Series X, RTX 4070, walking), simpler water ripples. With it the game does
+#   not trace the rays of "Reflection rays: More".
+$WeakCpuSwitches = @(
+    @{ Name = 'XIAOHU_PERFORMANCE_PRESET'; Row = 'performance_preset'; Spoils = @('REFL_RAYS_HIGH', 'reflection_rays'); Say = 'objects simpler a little nearer, simpler water ripples' }
+)
+
+# What the preset sets in this start, each only where the player has chosen nothing about it. $Menu: victory-settings.txt;
+# $Rows: the game's settings.ini; $ChosenRate: frame generation as chosen anywhere (0 off, $null nobody chose); $CardMB: the
+# card's own memory; $Ram16: a start of the 16 GB RAM profile, the only one where the launcher itself leaves frame generation out.
+# Set: those of $WeakCpuSwitches. FrameGen: 2x, on cards from 7,000 MB on. KeepWindows: the windows over the title's memory stay
+# on a card above 10,500 MB, as in every other start with frame generation: they take up to 2 GB off the PC's memory.
+function Get-WeakCpuPlan($Menu, $More, [hashtable]$Rows = @{}, $ChosenRate = $null, [int64]$CardMB = 0, [bool]$Ram16 = $false, [bool]$FrameGen = $false) {
+    $plan = @{ Set = @(); FrameGen = $false; KeepWindows = $false }
+    $plan.Set = @(foreach ($s in $WeakCpuSwitches) {
+            $named = ($Menu -and $Menu.Contains($s.Name)) -or ($More -and $More.ContainsKey($s.Name)) -or "$([Environment]::GetEnvironmentVariable($s.Name))".Trim()
+            if ($named -or ($s.Row -and "$($Rows[$s.Row])".Trim().ToLowerInvariant() -notin '', 'default')) { continue }
+            if ($s.Spoils) {
+                $theirs = (Get-NamedLine $s.Spoils[0] $Menu $More).Trim('"').Trim()
+                if (-not $theirs) { $theirs = "$($Rows[$s.Spoils[1]])".Trim() }
+                if ($theirs -in 'more', '1', 'on', 'true', 'yes') { continue }
+            }
+            $s
+        })
+    if ($Ram16 -and -not $FrameGen -and $CardMB -ge $card6BelowMB) {
+        $fgRow = "$($Rows['frame_generation'])".Trim().ToLowerInvariant()
+        $off = if ($null -ne $ChosenRate) { [int]$ChosenRate -lt 2 } else { $fgRow -in 'off', '0' }
+        $plan.FrameGen = -not $off
+        $plan.KeepWindows = $plan.FrameGen -and $CardMB -gt 10500
+    }
+    return $plan
+}
+
+# What held a session back, out of the lines of its log: every five seconds the game says how long a frame took, how much was
+# drawn and how busy the card was, and with Reflex how long the driver let it wait for the card.
+# Kind: 'cpu' the processor's side, 'card', 'cap' the frame-rate limit, 'both' neither clearly, '' too little to say (under a
+# minute in the world). Tried on runs whose limit was known (8 and 12 threads, three cores, a card at its limit):
+# - without frame generation the card is the limit where the game waits 5 ms and more for it, and the processor where it waits
+#   under 1.5 ms and the card is under 95 % busy.
+# - with frame generation, and on cards of AMD and Intel, there is no such wait to go by: 95 % and more is the card, under 90
+#   the processor.
+# - a rate that hardly moves while the card has room is held by something outside the game (the driver's limit, an overlay's),
+#   which its log does not know: ''. Held by a limit, 57 to 97 % of the looks lay within 1 % of the middle one; in the sessions
+#   of players without a limit 17 % at most (46 in one of a minute).
+function Get-PlayLimit([string[]]$Lines) {
+    $r = @{ Kind = ''; Fps = 0.0; Busy = 0; Looks = 0; Cap = 0.0 }
+    $inv = [Globalization.CultureInfo]::InvariantCulture; $ord = [StringComparison]::Ordinal
+    $ms = New-Object 'System.Collections.Generic.List[double]'
+    $busy = New-Object 'System.Collections.Generic.List[double]'
+    $sleeps = New-Object 'System.Collections.Generic.List[double]'
+    $fg = $false; $cap = ''; $capOfTitle = ''; $inWorld = $false; $away = $false
+    foreach ($l in $Lines) {
+        if (-not $l) { continue }
+        if ($l.IndexOf(' draws/frame', $ord) -ge 0) {
+            $inWorld = -not $away -and $l -match '([\d.]+) ms/frame \(.*?(\d+) draws/frame.*?the card about (\d+)% busy' -and [int]$Matches[2] -ge 1000
+            if ($inWorld) {
+                $one = [double]::Parse($Matches[1], $inv)
+                if ($one -gt 0 -and $one -lt 1000) { $ms.Add($one); $busy.Add([double]$Matches[3]) }
+            }
+        } elseif ($l.IndexOf(' sleeps before a game tick', $ord) -ge 0) {
+            if ($inWorld -and $l -match 'since the last line, ([\d.]+) ms on average') { $sleeps.Add([double]::Parse($Matches[1], $inv)) }
+        } elseif ($l.IndexOf('window: minimized, the game goes on slower', $ord) -ge 0) { $away = $true; $inWorld = $false }
+        elseif ($l.IndexOf('window: the game goes on at full speed again', $ord) -ge 0) { $away = $false }
+        elseif ($l.IndexOf('in effect: mode: ', $ord) -ge 0) {
+            if ($l -match '\bfg=([^;(]+)') { $fg = $Matches[1].Trim() -ne 'off' }
+            if ($l -match '\bfps_cap=([^;(]+)') { $cap = $Matches[1].Trim() }
+        } elseif ($l.IndexOf('in effect: title_defaults: ', $ord) -ge 0 -and $l -match '\bfps_cap=([\d.]+)') { $capOfTitle = $Matches[1] }
+    }
+    $r.Looks = $ms.Count
+    if ($ms.Count -lt 12) { return $r }
+    $mid = { param($list) $a = @($list | Sort-Object); $n = $a.Count; if ($n % 2) { [double]$a[($n - 1) / 2] } else { ([double]$a[$n / 2 - 1] + [double]$a[$n / 2]) / 2.0 } }
+    $middle = & $mid $ms
+    $r.Fps = 1000.0 / $middle
+    $r.Busy = [int][math]::Round((& $mid $busy))
+    if ($cap -like 'title default*') { $cap = $capOfTitle }
+    $asked = 0.0
+    if ([double]::TryParse(($cap -replace '[^\d.].*$', ''), [Globalization.NumberStyles]::Float, $inv, [ref]$asked)) { $r.Cap = $asked }
+    $waits = if ($fg -or $sleeps.Count * 2 -lt $ms.Count) { -1.0 } else { & $mid $sleeps }
+    $r.Kind = if ($r.Cap -gt 0 -and $r.Fps -ge $r.Cap * 0.95) { 'cap' }
+        elseif ($waits -ge 5.0) { 'card' }
+        elseif ($waits -ge 0) { if ($r.Busy -lt 95 -and $waits -lt 1.5) { 'cpu' } elseif ($r.Busy -ge 95 -and $waits -ge 1.5) { 'card' } else { 'both' } }
+        elseif ($r.Busy -ge 95) { 'card' }
+        elseif ($r.Busy -lt 90) { 'cpu' }
+        else { 'both' }
+    if ($r.Kind -ne 'cap' -and $r.Busy -lt 95 -and @($ms | Where-Object { [math]::Abs($_ - $middle) -le $middle * 0.01 }).Count -ge $ms.Count * 0.55) { $r.Kind = '' }
+    return $r
+}
+
+# The part of a log Get-PlayLimit needs: its beginning (what was in effect) and its end (the last minutes of play).
+function Read-PlayLimitLines([string]$Path, [int]$Head = 262144, [int]$Tail = 524288) {
+    if (-not $Path) { return @() }
+    $fs = $null
+    try {
+        $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+        $parts = New-Object System.Collections.ArrayList
+        if ($fs.Length -le $Head + $Tail) { [void]$parts.Add(@([int64]0, [int64]$fs.Length)) }
+        else { [void]$parts.Add(@([int64]0, [int64]$Head)); [void]$parts.Add(@([int64]($fs.Length - $Tail), [int64]$Tail)) }
+        $texts = foreach ($part in $parts) {
+            $buf = New-Object byte[] ([int]$part[1])
+            [void]$fs.Seek($part[0], [IO.SeekOrigin]::Begin)
+            $got = 0
+            while ($got -lt $buf.Length) { $n = $fs.Read($buf, $got, $buf.Length - $got); if ($n -le 0) { break }; $got += $n }
+            [Text.Encoding]::UTF8.GetString($buf, 0, $got)
+        }
+        $all = $texts -join "`n"
+        # (The launcher's own log has a console's colours in it.)
+        if ($all.IndexOf([char]27) -ge 0) { $all = $all -replace '\x1b\[[0-9;]*m', '' }
+        return @($all -split "`r?`n")
+    } catch { return @() } finally { if ($fs) { $fs.Dispose() } }
+}
+
+# launcher.neural.* of locales\en.json, for a folder where no language file can be read.
+$NeuralEnglish = @{
+    limit = 'Neural network: on. It rests while the limit of {0} frames a second is reached.'
+    no_fg = 'Neural network: resting. It works with frame generation, which is off in this start.'
+    off = 'Neural network: off in your settings (Settings, Quicker controls and Neural forecast).'
+    on = 'Neural network: on, for quicker controls with frame generation.'
+}
+function Get-NeuralText([string]$State, [string]$Language = '') {
+    $key, $limit = $State -split ' '
+    return (Get-LauncherText "launcher.neural.$key" ([string]$NeuralEnglish[$key]) @($limit) $Language)
+}
+
+# Whether the next start has the neural network, for the line beside PLAY: 'on', 'limit <n>' (on, but it rests while the frames
+# keep to that limit; where nobody chose one the game's own is 30, and modes 5 and 6, $Free, have none), 'no_fg' (it has nothing to work with),
+# 'off' (the player turned it, or Quicker controls, off), '' for nothing to say: no card read yet, or an Intel card, where both
+# are off unless the player turned them on. $Menu: the lines of victory-settings.txt. $Rows: those of the game's settings.ini,
+# which count where the file says nothing. $ModeFg: the mode has frame generation by itself; $Ram16: it is the 16 GB one, which
+# leaves out the F1 row's choice unless XIAOHU_RAM16_FG brings it back.
+function Get-NeuralState($Menu, [hashtable]$Rows, [string]$Card, [bool]$ModeFg, [bool]$Ram16 = $false, [bool]$Free = $false) {
+    if (-not $Card) { return '' }
+    $off = '^"?(0|off|false|no)"?$'
+    $said = { param([string]$Name, [string]$Row)
+        $v = Get-NamedLine $Name $Menu
+        if ($v -or $Menu.Contains("XIAOHU_$Name") -or $Menu.Contains("VICTORY_$Name")) { return $v }
+        return "$(if ($Rows) { $Rows[$Row] })".Trim()
+    }
+    $quick = & $said 'BRAIN' 'adaptive_frame'
+    $net = & $said 'BRAIN_NEURAL' 'neural_forecast'
+    if ((Test-IntelCard $Card) -and (-not $quick -or -not $net)) { return '' }
+    if ($quick -match $off -or $net -match $off) { return 'off' }
+    $fg = Get-NamedLine 'FRAME_GENERATION' $Menu
+    if (-not $fg -and (-not $Ram16 -or (Get-Ram16FrameGen (Get-NamedLine 'RAM16_FG' $Menu)))) {
+        $fg = if ($Menu.Contains('VICTORY_MENU_FRAMEGEN')) { "$($Menu['VICTORY_MENU_FRAMEGEN'])".Trim() } elseif ($Rows) { "$($Rows['frame_generation'])".Trim() } else { '' }
+    }
+    $has = if (-not $fg -or $fg -match '^(auto|default)$') { $ModeFg } else { $fg -match '^[2-6]x?$|^(on|true|yes)$' }
+    if (-not $has) { return 'no_fg' }
+    $rate = "$($Menu['VICTORY_MENU_FPS'])".Trim()
+    if (-not $rate) { $rate = Get-NamedLine 'FRAME_RATE' $Menu }
+    if (-not $rate -and -not $Menu.Contains('VICTORY_MENU_FPS') -and $Rows) { $rate = "$($Rows['frame_rate'])".Trim() }
+    if (-not $rate -or $rate -match '^(default|title)$') { $rate = if ($Free) { '1000' } else { '30' } }
+    $limit = 0.0
+    if (-not [double]::TryParse($rate, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$limit)) { $limit = 0 }
+    $cap = 0.0
+    if ([double]::TryParse((Get-NamedLine 'FPS_CAP' $Menu), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$cap) -and $cap -gt 0 -and $limit -gt 0 -and $limit -lt 1000) { $limit = [math]::Min($limit, $cap) }
+    return $(if ($limit -gt 0 -and $limit -lt 1000) { "limit $($limit.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture))" } else { 'on' })
+}
+
+# launcher.cpu.* of locales\en.json, for a folder where no language file can be read.
+$CpuEnglish = @{
+    held_both  = 'Processor and graphics card were about equally busy in the last session, at {0} drawn frames a second.'
+    held_cap   = 'The frame-rate limit of {0} held the last session, not this PC. For more, choose another limit in the F1 menu.'
+    held_card  = 'The graphics card held the last session back: {0} drawn frames a second, the card {1} % busy. What helps: a faster upscaler mode in the F1 menu, then ray tracing off.'
+    held_cpu   = 'The processor held the last session back, not the graphics card: {0} drawn frames a second, the card only {1} % busy. What helps: close other programs, first the browser and anything that records.'
+    held_ram   = 'More memory helps too: on a PC like this one a frame took a sixth less time with 24 GB of RAM than with 16 GB.'
+    how        = 'The preset "Weaker processor" takes work off it: switch it on in the launcher (This PC), or write XIAOHU_WEAK_CPU=1 into victory-settings.txt.'
+    later      = 'Not now'
+    name       = 'Weaker processor'
+    now_off    = 'The preset "Weaker processor" is off from the next start.'
+    now_on     = 'The preset "Weaker processor" is on from the next start.'
+    offer_few  = 'This PC has few processor cores for this game ({0} cores, {1} threads): it was made for seven of its own. This preset takes work off the processor.'
+    offer_held = 'In the last session the processor held the game back, not the graphics card. This preset takes work off the processor.'
+    series_x   = 'You play a Series X mode: there shadows lose some detail too. Mode 3 (Series S) draws less and spares a weaker processor the most.'
+    sets       = 'Buildings and things get simpler a little nearer to you, and ripples on water are simpler.'
+    sets_fg    = 'It also turns on frame generation 2x, which the 16 GB profile leaves off: about twice as many pictures on the screen, and the controls answer a little later.'
+    stays      = 'What you have chosen yourself stays as it is.'
+    use        = 'Use the preset'
+    use_off    = 'Switch the preset off'
+}
+function Get-CpuText([string]$Key, [object[]]$With = @(), [string]$Language = '') { return (Get-LauncherText "launcher.cpu.$Key" ([string]$CpuEnglish[$Key]) $With $Language) }
+
+# What held the last session back, in the player's language; '' where there is nothing to say. $RamMB: the PC's memory.
+function Get-PlayLimitText($Limit, [int64]$RamMB = 0, [string]$Language = '') {
+    if (-not $Limit -or -not $Limit.Kind) { return '' }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    if ($Limit.Kind -eq 'cap') { return (Get-CpuText 'held_cap' @(([double]$Limit.Cap).ToString('0.##', $inv)) $Language) }
+    $text = Get-CpuText "held_$($Limit.Kind)" @(([double]$Limit.Fps).ToString('0', $inv), $Limit.Busy) $Language
+    # (Measured on one PC that its processor held back, with 16 GB and later with 24.)
+    if ($Limit.Kind -eq 'cpu' -and $RamMB -gt 0 -and $RamMB -lt 17408) { $text += ' ' + (Get-CpuText 'held_ram' @() $Language) }
+    return $text
+}
+
+# Whether the preset is offered, and why: 'held' the last session's log says so, 'few' the processor has few threads; '' no.
+# A log that names another limit takes back an offer that goes by the threads alone. Never where it is on or was turned down.
+function Get-WeakCpuOffer([string]$CpuName, [int]$Threads, $Limit, [bool]$On, [bool]$TurnedDown) {
+    if ($On -or $TurnedDown) { return '' }
+    $kind = if ($Limit) { "$($Limit.Kind)" } else { '' }
+    if ($kind -eq 'cpu') { return 'held' }
+    if ($kind -in 'card', 'cap') { return '' }
+    if (Test-WeakProcessor $CpuName $Threads) { return 'few' }
+    return ''
+}
+
 # Whether shaders are to be prepared for the 16 GB RAM profile, where nobody named a mode: as the launcher window starts the
 # game. The mode chosen there (launcher.ini) counts, else the memory of the PC. That profile leaves ray tracing off, also
 # on RTX 50 cards, where it is on by itself otherwise: shaders of the other kind would all be built again at the start.
@@ -1592,6 +1840,28 @@ function Test-FgSavedX($Menu, $More) {
     return (Get-NamedLine 'FG_SAVED_X' $Menu $More).Trim('"').Trim() -in '1', 'on', 'true', 'yes'
 }
 
+# Frame generation in the 16 GB RAM profile: XIAOHU_RAM16_FG (alias VICTORY_). Without it a fresh start with that profile
+# turns frame generation off and drops the player's saved choice; F1, SAVE AND RESTART brings it back for one start.
+# Counted: in pairs of runs on an RTX 4070 it took 64 to 171 MB more of the PC's memory and about 1.1 GB more of what
+# Windows has promised; in 20 sessions of players with 16 GB there is no sign that long frames come with it. All three of
+# them went over to another mode to have it.
+# '': off, until it was seen in a run. saved: what the player chose counts. auto: that, and where nobody chose, 2x by
+# itself on the cards of Test-Ram16FrameGenCard.
+function Get-Ram16FrameGen([string]$Word) {
+    $w = "$Word".Trim().Trim('"').Trim()
+    if ($w -in '1', 'on', 'true', 'yes', 'auto') { return 'auto' }
+    if ($w -in 'saved', 'keep') { return 'saved' }
+    return ''
+}
+
+# Whether that profile may turn frame generation on by itself on this card: 8 GB of its own memory or more, a generator that
+# the modes turn on by themselves (not a GTX 16, Test-Gtx16Fsr), and GPU scheduling on where that generator needs it.
+function Test-Ram16FrameGenCard([string]$Name, [int64]$CardMB, [string]$FgType, [string]$Hags) {
+    if (-not $Name -or $CardMB -lt 7000) { return $false }
+    if ((Test-CardWithoutDlss $Name) -and -not (Test-AmdFsr4Card $Name) -and -not (Test-IntelCard $Name)) { return $false }
+    return -not ($Hags -eq 'off' -and (Test-NeedsHags $Name $FgType))
+}
+
 # Primary display, like the tester and a direct start. Only read for a saved
 # multiplier on automatic with FG_SAVED_X enabled.
 function Get-ScreenHz {
@@ -1651,6 +1921,29 @@ function Get-RtOnByItselfNote([string]$Name, [int64]$CardMB, [bool]$Card12) {
 # An AMD Radeon card, by adapter name (Darner `8796899`, GPL-3.0-or-later).
 function Test-AmdCard([string]$Name) {
     return [bool]($Name -and ($Name -match 'Radeon|^AMD\s|\bAMD\b'))
+}
+
+# "Faster on Radeon" is on where nobody chose (victory.exe: amdgen::faster_by_series, by the card's number): RX 6000, 7000, 9000
+# and their relatives.
+function Test-RadeonFastByItself([string]$Name) { return (Test-AmdFsr4Card $Name) }
+
+# What ended an earlier run of this version with "Faster on Radeon" on this PC, as victory.exe wrote it down
+# (dred_after_hang.rs): 'card', 'start', or '' for nothing. It is off by itself then.
+function Get-RadeonFastEnded($Menu, [string]$Repo) {
+    try {
+        $data = Get-GameDataDir $Menu $Repo
+        if (-not $data) { return '' }
+        $file = Join-Path $data 'radeon-fast-off.marker'
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return '' }
+        $lines = @([IO.File]::ReadAllLines($file) | ForEach-Object { $_.Trim() })
+        if ($lines -cnotcontains "version=$(Get-XiaohuVersion $Repo)") { return '' }
+        return $(if ($lines -ccontains 'why=card') { 'card' } else { 'start' })
+    } catch { return '' }
+}
+function Get-RadeonFastNote([string]$Ended) {
+    if (-not $Ended) { return '' }
+    $why = if ($Ended -eq 'card') { 'the graphics card stopped while it was on' } else { 'the last start with it ended before the game ran' }
+    return "Faster on Radeon is off by itself: $why. Turn it on in the F1 menu or the launcher to try it again."
 }
 
 # An Intel GPU (Arc discrete/integrated, Iris, UHD), by adapter name.
@@ -4483,5 +4776,297 @@ function Get-PipelineLruCapEligibility([string]$GpuName = '', $CacheSsd = $null)
         IsNvidia = $isNvidia
         IsSsd    = $isSsd
         Reason   = ($reasons -join '; ')
+    }
+}
+
+# ---- Single launcher window per folder --------------------------------------------------------------------------
+
+# Fingerprint of inherited switch overrides (e.g. PLAY-FASTER.cmd setting XIAOHU_* in the process environment).
+# Empty when none are set, so ordinary Xiaohu-Launcher.cmd starts share one slot per folder while PLAY-FASTER.cmd
+# (or any custom-env start) keeps its own switches and is never swallowed by an already-open normal window.
+function Get-LauncherSessionFingerprint([hashtable]$EnvOverride = $null) {
+    $pairs = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $EnvOverride) {
+        foreach ($k in $EnvOverride.Keys) {
+            $name = "$k".Trim()
+            if ($name -match '^(XIAOHU|VICTORY|GTA6)_' -and $name -ine 'XIAOHU_LAUNCHED_BY') {
+                $val = "$($EnvOverride[$k])"
+                if ($val -ne '') { $pairs.Add(("{0}={1}" -f $name.ToUpperInvariant(), $val)) }
+            }
+        }
+    } else {
+        $vars = [Environment]::GetEnvironmentVariables()
+        foreach ($k in $vars.Keys) {
+            $name = "$k".Trim()
+            if ($name -match '^(XIAOHU|VICTORY|GTA6)_' -and $name -ine 'XIAOHU_LAUNCHED_BY') {
+                $val = "$($vars[$k])"
+                if ($val -ne '') { $pairs.Add(("{0}={1}" -f $name.ToUpperInvariant(), $val)) }
+            }
+        }
+    }
+    if ($pairs.Count -eq 0) { return '' }
+    $sorted = @($pairs | Sort-Object) -join "`n"
+    return (Get-TextSha256 $sorted).Substring(0, 8)
+}
+
+# Canonical per-folder (and per temporary-env session) mutex and marker names.
+function Get-LauncherInstanceKey([string]$Repo, [hashtable]$EnvOverride = $null) {
+    $canon = ''
+    try {
+        if ($Repo -and (Test-Path -LiteralPath $Repo)) {
+            $canon = (Resolve-Path -LiteralPath $Repo -ErrorAction Stop).ProviderPath
+        } else {
+            $canon = [IO.Path]::GetFullPath($Repo)
+        }
+    } catch {
+        $canon = "$Repo"
+    }
+    $norm = $canon.TrimEnd('\', '/').ToLowerInvariant()
+    $folderHash = (Get-TextSha256 $norm).Substring(0, 16)
+    $envFp = Get-LauncherSessionFingerprint $EnvOverride
+    $key = if ($envFp) { "$folderHash-$envFp" } else { $folderHash }
+    return @{
+        Key        = $key
+        FolderHash = $folderHash
+        EnvHash    = $envFp
+        MutexName  = "Local\XiaohuLauncher-$key"
+        MarkerName = "launcher-hwnd-$key.txt"
+    }
+}
+
+function Get-LauncherInstanceStateDir([string]$Override = '') {
+    if ($Override) { return $Override }
+    if ($env:LOCALAPPDATA) { return (Join-Path $env:LOCALAPPDATA 'victory') }
+    return ([IO.Path]::GetTempPath())
+}
+
+function Read-LauncherWindowMarker([string]$Path) {
+    try {
+        if (-not $Path -or -not [IO.File]::Exists($Path)) { return $null }
+        $raw = [IO.File]::ReadAllText($Path, [Text.Encoding]::ASCII).Trim()
+        if ($raw -match '^(\d+)\s+(-?\d+)$') {
+            return @{ Pid = [int]$Matches[1]; Hwnd = [int64]$Matches[2] }
+        }
+    } catch { }
+    return $null
+}
+
+function Write-LauncherWindowMarker([string]$Path, [int]$OwnerPid, [int64]$Hwnd) {
+    if (-not $Path) { return }
+    try {
+        $dir = [IO.Path]::GetDirectoryName($Path)
+        if ($dir -and -not [IO.Directory]::Exists($dir)) {
+            [void][IO.Directory]::CreateDirectory($dir)
+        }
+        $tmp = "$Path.$OwnerPid.$([Guid]::NewGuid().ToString('N').Substring(0, 8)).tmp"
+        [IO.File]::WriteAllText($tmp, "$OwnerPid $Hwnd", [Text.Encoding]::ASCII)
+        try {
+            if ([IO.File]::Exists($Path)) {
+                [IO.File]::Replace($tmp, $Path, [NullString]::Value)
+            } else {
+                [IO.File]::Move($tmp, $Path)
+            }
+        } finally {
+            if ([IO.File]::Exists($tmp)) {
+                try { [IO.File]::Delete($tmp) } catch { }
+            }
+        }
+    } catch { }
+}
+
+function Remove-LauncherWindowMarker([string]$Path, [int]$OwnerPid) {
+    try {
+        if (-not $Path -or -not [IO.File]::Exists($Path)) { return }
+        $cur = Read-LauncherWindowMarker $Path
+        if ($null -eq $cur -or $cur.Pid -eq $OwnerPid) {
+            [IO.File]::Delete($Path)
+        }
+    } catch { }
+}
+
+# Classic C# 5 P/Invoke helper (compatible with both Windows PowerShell 5.1 and PowerShell 7).
+function Initialize-LauncherWindowApi {
+    if ('XiaohuLauncherWin32' -as [type]) { return $true }
+    try {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class XiaohuLauncherWin32 {
+    private const uint WM_NULL = 0x0000;
+    private const uint SMTO_ABORTIFHUNG = 0x0002;
+    private const int SW_SHOW = 5;
+    private const int SW_RESTORE = 9;
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsHungAppWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(uint dwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageTimeoutW(
+        IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam,
+        uint flags, uint timeoutMs, out UIntPtr result);
+
+    public static string TestWindowState(IntPtr hWnd, uint expectedPid, uint timeoutMs) {
+        if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return "missing";
+        uint pid = 0;
+        GetWindowThreadProcessId(hWnd, out pid);
+        if (pid == 0 || pid != expectedPid) return "missing";
+        if (IsHungAppWindow(hWnd)) return "hung";
+        UIntPtr res = UIntPtr.Zero;
+        IntPtr ok = SendMessageTimeoutW(hWnd, WM_NULL, UIntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, timeoutMs, out res);
+        if (ok == IntPtr.Zero) return "hung";
+        return "alive";
+    }
+
+    public static bool BringForward(IntPtr hWnd, uint expectedPid) {
+        if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return false;
+        uint pid = 0;
+        GetWindowThreadProcessId(hWnd, out pid);
+        if (pid == 0 || pid != expectedPid) return false;
+        if (IsIconic(hWnd)) {
+            ShowWindowAsync(hWnd, SW_RESTORE);
+        } else if (!IsWindowVisible(hWnd)) {
+            ShowWindowAsync(hWnd, SW_SHOW);
+        }
+        AllowSetForegroundWindow(expectedPid);
+        BringWindowToTop(hWnd);
+        SetForegroundWindow(hWnd);
+        return true;
+    }
+}
+'@ -ErrorAction Stop
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+# Acquires the per-folder launcher mutex, or activates the responsive open window and returns Action='Activated'.
+# Waits up to $WaitMs for an updater restart or slow first-start window creation. If the existing window does not
+# respond (hung UI thread or stuck before showing its window), returns Action='OpenAfterHang' so the second start
+# still opens with a clear notice.
+function Enter-LauncherSingleInstance {
+    param(
+        [Parameter(Mandatory)][string]$Repo,
+        [string]$StateDir = '',
+        [hashtable]$EnvOverride = $null,
+        [int]$WaitMs = 4000,
+        # So long for one that runs and has no window yet: a slow PC takes its time for the first.
+        [int]$StartMs = 12000,
+        [int]$PollMs = 100,
+        [int]$ProbeTimeoutMs = 1500,
+        [scriptblock]$ProbeWindow = $null,
+        [scriptblock]$FocusWindow = $null,
+        [scriptblock]$IsPidAlive = $null
+    )
+    $info = Get-LauncherInstanceKey $Repo $EnvOverride
+    $dir = Get-LauncherInstanceStateDir $StateDir
+    $marker = Join-Path $dir $info.MarkerName
+    $mutex = $null
+    try {
+        $mutex = New-Object Threading.Mutex($false, $info.MutexName)
+    } catch {
+        return @{ Action = 'Open'; Owned = $false; Hung = $false; Mutex = $null; MarkerPath = $marker; Key = $info.Key; OwnerPid = $PID; Hwnd = [int64]0 }
+    }
+
+    $tryWait = {
+        param([int]$Ms)
+        try { return $mutex.WaitOne($Ms) }
+        catch [Threading.AbandonedMutexException] { return $true }
+    }
+
+    if (& $tryWait 0) {
+        Write-LauncherWindowMarker $marker $PID 0
+        return @{ Action = 'Open'; Owned = $true; Hung = $false; Mutex = $mutex; MarkerPath = $marker; Key = $info.Key; OwnerPid = $PID; Hwnd = [int64]0 }
+    }
+
+    $hasApi = ($null -ne $ProbeWindow -and $null -ne $FocusWindow) -or (Initialize-LauncherWindowApi)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $lastOwnerPid = 0
+    $lastHwnd = [int64]0
+
+    while ($true) {
+        $starting = $false
+        $m = Read-LauncherWindowMarker $marker
+        if ($null -ne $m -and $m.Pid -gt 0 -and $m.Pid -ne $PID) {
+            $lastOwnerPid = $m.Pid
+            $lastHwnd = $m.Hwnd
+            $alive = if ($null -ne $IsPidAlive) {
+                [bool](& $IsPidAlive $m.Pid)
+            } else {
+                [bool](Get-Process -Id $m.Pid -ErrorAction SilentlyContinue)
+            }
+            $starting = $alive -and $m.Hwnd -eq 0
+            if ($alive -and $m.Hwnd -ne 0 -and $hasApi) {
+                $state = if ($null -ne $ProbeWindow) {
+                    [string](& $ProbeWindow $m.Hwnd $m.Pid $ProbeTimeoutMs)
+                } else {
+                    [XiaohuLauncherWin32]::TestWindowState([IntPtr]$m.Hwnd, [uint32]$m.Pid, [uint32]$ProbeTimeoutMs)
+                }
+                if ($state -eq 'alive') {
+                    $focused = if ($null -ne $FocusWindow) {
+                        [bool](& $FocusWindow $m.Hwnd $m.Pid)
+                    } else {
+                        [XiaohuLauncherWin32]::BringForward([IntPtr]$m.Hwnd, [uint32]$m.Pid)
+                    }
+                    if ($focused) {
+                        try { $mutex.Dispose() } catch { }
+                        return @{ Action = 'Activated'; Owned = $false; Hung = $false; Mutex = $null; MarkerPath = $marker; Key = $info.Key; OwnerPid = $m.Pid; Hwnd = $m.Hwnd }
+                    }
+                } elseif ($state -eq 'hung') {
+                    try { $mutex.Dispose() } catch { }
+                    return @{ Action = 'OpenAfterHang'; Owned = $false; Hung = $true; Mutex = $null; MarkerPath = $marker; Key = $info.Key; OwnerPid = $m.Pid; Hwnd = $m.Hwnd }
+                }
+            }
+        }
+        $remaining = $(if ($starting) { [Math]::Max($WaitMs, $StartMs) } else { $WaitMs }) - [int]$sw.ElapsedMilliseconds
+        if ($remaining -le 0) { break }
+        $step = [Math]::Min($PollMs, $remaining)
+        if (& $tryWait $step) {
+            Write-LauncherWindowMarker $marker $PID 0
+            return @{ Action = 'Open'; Owned = $true; Hung = $false; Mutex = $mutex; MarkerPath = $marker; Key = $info.Key; OwnerPid = $PID; Hwnd = [int64]0 }
+        }
+    }
+
+    try { $mutex.Dispose() } catch { }
+    return @{ Action = 'OpenAfterHang'; Owned = $false; Hung = $true; Mutex = $null; MarkerPath = $marker; Key = $info.Key; OwnerPid = $lastOwnerPid; Hwnd = $lastHwnd }
+}
+
+function Exit-LauncherSingleInstance($Lease) {
+    if ($null -eq $Lease) { return }
+    if ($Lease.Owned) {
+        $Lease.Owned = $false
+        Remove-LauncherWindowMarker $Lease.MarkerPath $PID
+        if ($null -ne $Lease.Mutex) {
+            try { $Lease.Mutex.ReleaseMutex() } catch { }
+        }
+    }
+    if ($null -ne $Lease.Mutex) {
+        try { $Lease.Mutex.Dispose() } catch { }
+        $Lease.Mutex = $null
     }
 }

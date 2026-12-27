@@ -577,6 +577,10 @@ pub(super) struct Rec {
     deferred_reset: bool,
     /// Set once the first translation pass has chosen the host list kind.
     native_decided: AtomicBool,
+    /// It has a ray-tracing build, and what is recorded so far goes on a list of the
+    /// compute type; each later call is looked at when it is translated
+    /// (`crate::builds_beside`).
+    by_call: AtomicBool,
     #[cfg(feature = "diagnostics")]
     route: Mutex<Option<Route>>,
     first: *mut Block,
@@ -871,6 +875,7 @@ impl Front {
             compute,
             deferred_reset,
             native_decided: AtomicBool::new(false),
+            by_call: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             route: Mutex::new(None),
             first,
@@ -1632,7 +1637,31 @@ pub(super) fn settle_for_rt(this: This) {
     settle_list_with(this, true);
 }
 
-fn settle_list_with(this: This, _rt: bool) {
+/// The recording `rec`, open and written up to `written`, comes to its first build of
+/// a ray-tracing structure: whether it may go on a list of the compute type
+/// (`crate::builds_beside`). On the thread that writes it. `true`: what follows on
+/// its list is to be watched.
+fn comes_to_a_build(rec: &Rec, written: u64) -> bool {
+    use crate::builds_beside::{Way, judge};
+    #[cfg(feature = "diagnostics")]
+    if crate::passrec::on() {
+        return false;
+    }
+    if !rec.deferred_reset || rec.native_decided.load(Ordering::Acquire) || crate::queue_beside::one() {
+        return false;
+    }
+    match judge(first_not_taken(rec.first, written)) {
+        Way::Stay => false,
+        Way::Watch => true,
+        Way::Take => {
+            // Release: whoever translates it (this thread does) reads what was looked at.
+            rec.by_call.store(true, Ordering::Release);
+            false
+        }
+    }
+}
+
+fn settle_list_with(this: This, rt: bool) {
     if TRANSLATING.get() == this as usize {
         return;
     }
@@ -1644,12 +1673,16 @@ fn settle_list_with(this: This, _rt: bool) {
     };
     #[cfg(feature = "diagnostics")]
     let mut rt_first = false;
+    let mut watch = false;
     // Whoever is here has the list to itself: it may have been handed over
     // open, with its last calls not published and none made on this thread.
     let target = if front.open {
         #[cfg(feature = "diagnostics")]
         {
-            rt_first = _rt && front.classify_whole && front.written > 0;
+            rt_first = rt && front.classify_whole && front.written > 0;
+        }
+        if rt && front.classify_whole && front.written > 0 && crate::builds_beside::on() {
+            watch = comes_to_a_build(&rec, front.written);
         }
         front.classify_whole = false;
         front.publish();
@@ -1662,6 +1695,9 @@ fn settle_list_with(this: This, _rt: bool) {
         settle_rec(&rec, target);
         add(N::OtherWaits, 1);
         add(N::OtherUs, t0.elapsed().as_micros() as u64);
+    }
+    if watch {
+        super::watch_as_compute(this);
     }
     #[cfg(feature = "diagnostics")]
     if rt_first {
@@ -1917,7 +1953,7 @@ const UPLOAD: u16 = 46;
 const MARKER: u16 = 47;
 const RESET: u16 = 48;
 /// Hair colour-table copy with CPU footprint bytes snapshotted on the recording
-/// thread (`XIAOHU_HAIR_TABLE_SNAPSHOT=1`).
+/// thread (`XIAOHU_HAIR_TABLE_SNAPSHOT`).
 const COPY_TEXTURE_SNAPSHOT: u16 = 49;
 /// Marks of `XIAOHU_THIN_CHECK=1` before a draw and before a table's bind
 /// ([`check`]); no calls.
@@ -2230,6 +2266,49 @@ fn scan_blocks(mut block: *mut Block, target: u64, #[cfg(feature = "diagnostics"
     Route::EarlyFed
 }
 
+/// Whether a list of the compute type takes this call of a recording that builds
+/// ray-tracing structures: what [`scan_blocks`] lets pass, and copies of memory,
+/// which a compute queue makes as well.
+fn compute_takes(op: u16, w: &[u64]) -> bool {
+    match op {
+        CLOSE | FRAME | SCOPE | RESET | UPLOAD | HEAPS | CHECK_TABLES | CHECK_FILL | SET_PIPELINE | SYNC_CACHE => true,
+        DISPATCH | DISPATCH_X | WRITE32 | WRITE64 | WAIT32 | WAIT64 | SYNC_WAIT => true,
+        COPY_BUFFER | COPY_MEMORY => true,
+        TABLE | CONSTANT | CONSTANTS | CBV | ROOT_VIEW => w.first().is_some_and(|v| v & 1 != 0),
+        BARRIER_GROUPS => compute_groups_by(w, crate::barriers::compute_record_with_builds),
+        BARRIER => compute_legacy(w).is_ok(),
+        EXECUTE_INDIRECT => matches!(compute_indirect(w), Detail::Dispatch | Detail::Single),
+        _ => false,
+    }
+}
+
+/// The first call of a stream from its begin up to `target` that [`compute_takes`]
+/// refuses. `None`: it takes them all.
+fn first_not_taken(mut block: *mut Block, target: u64) -> Option<u16> {
+    let mut pos = 0usize;
+    let mut total = 0u64;
+    while total < target && !block.is_null() {
+        // SAFETY: words of a live block, written by this thread or published.
+        let head = unsafe { (*block).words.add(pos).read() };
+        let (op, len) = ((head & 0xffff) as u16, (head >> 16) as usize);
+        if op == NEXT {
+            // SAFETY: NEXT links to the following block.
+            block = unsafe { (*block).next.load(Ordering::Acquire) };
+            pos = 0;
+            total += 1;
+            continue;
+        }
+        // SAFETY: as above.
+        let w = unsafe { std::slice::from_raw_parts((*block).words.add(pos + 1), len) };
+        if !compute_takes(op, w) {
+            return Some(op);
+        }
+        pos += 1 + len;
+        total += 1 + len as u64;
+    }
+    None
+}
+
 #[cfg(test)]
 fn compute_stream_blocks(block: *mut Block, target: u64) -> bool {
     classify_blocks(block, target).native()
@@ -2238,6 +2317,11 @@ fn compute_stream_blocks(block: *mut Block, target: u64) -> bool {
 /// Validates a `BARRIER_GROUPS` packet encoded by `t_barrier_groups` for
 /// execution on a native D3D12 COMPUTE command list.
 fn compute_groups(w: &[u64]) -> bool {
+    compute_groups_by(w, crate::barriers::compute_record)
+}
+
+/// [`compute_groups`], a single barrier (its kind and words) judged by `takes`.
+fn compute_groups_by(w: &[u64], takes: fn(u32, &[u64]) -> bool) -> bool {
     let [n, 1, rest @ ..] = w else { return false };
     let n = *n as usize;
     let Some((headers, mut records)) = rest.split_at_checked(2 * n) else { return false };
@@ -2254,7 +2338,7 @@ fn compute_groups(w: &[u64]) -> bool {
         let Some(bytes) = group_record_size(kind) else { return false };
         for _ in 0..count {
             let Some((record, tail)) = records.split_at_checked(bytes.div_ceil(8)) else { return false };
-            if !crate::barriers::compute_record(kind, record) {
+            if !takes(kind, record) {
                 return false;
             }
             records = tail;
@@ -2472,8 +2556,9 @@ fn translate(rec: &Rec, r: &mut Reader, target: u64) {
         return;
     }
     let this = rec.list as This;
+    let by_call = rec.by_call.load(Ordering::Acquire);
     let (speculative, idle) = if rec.deferred_reset && !rec.native_decided.swap(true, Ordering::AcqRel) {
-        let route = classify_blocks(rec.first, target);
+        let route = if by_call { Route::Native } else { classify_blocks(rec.first, target) };
         #[cfg(feature = "diagnostics")]
         {
             *held(&rec.route) = Some(route);
@@ -2485,7 +2570,7 @@ fn translate(rec: &Rec, r: &mut Reader, target: u64) {
         (false, false)
     };
     if !speculative {
-        let closed = translate_dispatch(rec, r, target, true);
+        let closed = if by_call { translate_by_call(rec, r, target) } else { translate_dispatch(rec, r, target, true) };
         if closed {
             finalize_close(rec);
         }
@@ -2503,6 +2588,10 @@ fn translate(rec: &Rec, r: &mut Reader, target: u64) {
             *held(&rec.route) = Some(Route::GraphicsCmd);
         }
         super::discard_native_fallback(this, closed);
+        if by_call {
+            rec.by_call.store(false, Ordering::Relaxed);
+            crate::builds_beside::recorded_again();
+        }
         r.block = saved_block;
         r.pos = saved_pos;
         r.total = saved_total;
@@ -2537,6 +2626,48 @@ fn translate_dispatch(rec: &Rec, r: &mut Reader, target: u64, consume_uploads: b
     } else {
         translate_mode::<true, false>(rec, r, target, consume_uploads)
     }
+}
+
+/// [`translate_dispatch`] of a recording that builds ray-tracing structures, on a list
+/// of the compute type (`crate::builds_beside`): each call is looked at first, and
+/// ahead of one that such a list does not take the recording goes on in one of the
+/// direct type.
+fn translate_by_call(rec: &Rec, r: &mut Reader, target: u64) -> bool {
+    if !*xiaohu_core::mod_api::ENABLED {
+        by_call_mode::<false, false>(rec, r, target)
+    } else if *super::CAMERA_DUMP {
+        by_call_mode::<true, true>(rec, r, target)
+    } else {
+        by_call_mode::<true, false>(rec, r, target)
+    }
+}
+
+fn by_call_mode<const CAMERA: bool, const DUMP: bool>(rec: &Rec, r: &mut Reader, target: u64) -> bool {
+    let this = rec.list as This;
+    let mut looking = super::records_compute(this);
+    let mut closed = false;
+    translate_packets::<DUMP>(r, target, false, |_, _| None, |r, op, w| {
+        if looking && !compute_takes(op, w) {
+            crate::builds_beside::went_on(op);
+            super::go_on_direct(this);
+            looking = false;
+        }
+        closed |= call::<CAMERA, DUMP>(r, this, op, w, true);
+        if looking && super::compute_fallback(this) {
+            // The use is recorded without its change of state, this once
+            // (`HostList::own_use`); none comes after it.
+            crate::builds_beside::own_texture();
+            if !closed {
+                super::go_on_direct(this);
+            }
+            looking = false;
+        }
+        false
+    });
+    if !looking {
+        rec.by_call.store(false, Ordering::Relaxed);
+    }
+    closed
 }
 
 fn translate_mode<const CAMERA: bool, const DUMP: bool>(

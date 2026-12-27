@@ -630,8 +630,10 @@ uint stream_at(uint desc, uint vIdx)
 void find_entry(uint linearIdx, uint rootConst0, uint totalBatchMeshlets, uint batchEntry, uint listSlotWord, uint meshletCount,
     out uint instEntryIdx, out uint meshletIdx)
 {
-    instEntryIdx = (meshletCount != 0u) ? (linearIdx / meshletCount) : 0u;
-    meshletIdx   = (meshletCount != 0u) ? (linearIdx % meshletCount) : 0u;
+    // No division inside a branch (see `foliage_mesh_common.hlsli`).
+    uint divisor = max(meshletCount, 1u);
+    instEntryIdx = select(meshletCount != 0u, linearIdx / divisor, 0u);
+    meshletIdx   = select(meshletCount != 0u, linearIdx % divisor, 0u);
 #if !FOLIAGE_SKINNED
     uint packedIndir = 0xffffffffu;
     [branch]

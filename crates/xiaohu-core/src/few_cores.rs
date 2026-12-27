@@ -2,11 +2,29 @@
 //!
 //! Beside the title's own threads some seventy of the layer's live on a PC
 //! with six cores and 32 GB. Most of them sleep; those here can take a
-//! processor from the frame's threads for milliseconds. Five switches, each
-//! off by default until a run on such a PC speaks for it, and each acting only
-//! where its threads may use [`FEW`] logical processors or fewer ([`held_to`]):
-//! with more, every count and every priority stays as it is, whatever the
-//! switches say.
+//! processor from the frame's threads for milliseconds. One switch a group,
+//! each off by default until a run on such a PC speaks for it, and each acting
+//! only where its threads may use [`FEW`] logical processors or fewer
+//! ([`held_to`]): with more, every count and every priority stays as it is,
+//! whatever the switches say (but for `XIAOHU_FEW_CORES_FIRST=all`,
+//! [`everywhere`]).
+//!
+//! `XIAOHU_FEW_CORES_THREADS=auto` is the whole rule at once ([`whole_rule`]):
+//! every group whose own switch says nothing, but for the driver's compilers,
+//! which need a run of their own first ([`Group::Driver`]). What it comes to, by
+//! the logical processors the game may use:
+//!
+//! | | 13 and more | 9 to 12 | 7 and 8 | 6 and fewer |
+//! |---|---|---|---|---|
+//! | recording threads (the title has 5) | 8 | 6 | 5 | 5 |
+//! | makers of pipelines in play, asked for + ahead | 4 + 4 | 2 + 4 | 1 + 4 | 1 + 2 |
+//! | storage readers in play (32 GB) | one each | 8 | 5 | 4 |
+//! | threads of a large heap pass | 6 | 3 | 2 | 2 |
+//! | the recorder of the lighting | level with the jobs | above | above | above |
+//! | the driver's idle compilers (own switch only) | anywhere | the last core, where 4 to 6 cores have two threads each | the same | anywhere |
+//! | a look for helpers before sleeping | 50 us | 20 us | 5 us | 5 us |
+//! | the frame limit's last stretch, spinning | 2 ms | 0.6 ms | 0.6 ms | 0.6 ms |
+//! | our low threads inside a lock of the frame's | low | normal | normal | normal |
 //!
 //! What counts is not always the PC. A process can be held to some of its
 //! processors by an affinity mask or by Windows' processor sets for it (the
@@ -20,8 +38,11 @@
 //! The rules take what a place would do by itself (`now`) and only ever lower
 //! it. A count the player named is not brought here.
 
+use std::ffi::OsStr;
 use std::marker::PhantomData;
 use std::sync::OnceLock;
+
+pub mod live;
 
 /// The most logical processors that are few: six cores with two threads each.
 pub const FEW: usize = 12;
@@ -40,9 +61,22 @@ pub enum Group {
     Readers,
     /// The threads started for one large pass over a heap's buffer views.
     Bursts,
+    /// The recording thread that has the lighting ([`first`]).
+    First,
+    /// The graphics driver's own compilers, which the runtime runs at idle
+    /// priority ([`driver_on_last_core`]). Not in the whole rule: held to one
+    /// processor on two cores they changed nothing, and on four, where the card
+    /// was the limit, no more than two equal runs differ by. Six cores that are
+    /// the limit themselves have not been tried.
+    Driver,
+    /// How the frame's threads wait for each other: short, and without giving
+    /// their processor away.
+    Waits,
+    /// Threads of ours below normal priority that hold a lock of the frame's.
+    Locks,
 }
 
-const GROUPS: usize = 5;
+const GROUPS: usize = 9;
 
 impl Group {
     /// The switch and its older name.
@@ -53,8 +87,46 @@ impl Group {
             Group::Recorders => ("XIAOHU_FEW_CORES_RECORDERS", "VICTORY_FEW_CORES_RECORDERS"),
             Group::Readers => ("XIAOHU_FEW_CORES_READERS", "VICTORY_FEW_CORES_READERS"),
             Group::Bursts => ("XIAOHU_FEW_CORES_BURSTS", "VICTORY_FEW_CORES_BURSTS"),
+            Group::First => ("XIAOHU_FEW_CORES_FIRST", "VICTORY_FEW_CORES_FIRST"),
+            Group::Driver => ("XIAOHU_FEW_CORES_DRIVER", "VICTORY_FEW_CORES_DRIVER"),
+            Group::Waits => ("XIAOHU_FEW_CORES_WAITS", "VICTORY_FEW_CORES_WAITS"),
+            Group::Locks => ("XIAOHU_FEW_CORES_LOCKS", "VICTORY_FEW_CORES_LOCKS"),
         }
     }
+
+    const fn in_whole_rule(self) -> bool {
+        !matches!(self, Group::Driver)
+    }
+}
+
+const WHOLE: &str = "XIAOHU_FEW_CORES_THREADS";
+const WHOLE_ALIAS: &str = "VICTORY_FEW_CORES_THREADS";
+
+/// Whether the whole rule is asked for: every group ([`Group::in_whole_rule`])
+/// whose own switch says nothing. A group's own `0` keeps it out, and its own
+/// `1` needs no rule.
+fn whole_rule() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+        whole_rule_in(set(WHOLE).or_else(|| set(WHOLE_ALIAS)).as_deref())
+    })
+}
+
+fn whole_rule_in(value: Option<&OsStr>) -> bool {
+    const WORDS: [&str; 9] = ["0", "off", "false", "no", "1", "on", "true", "yes", "auto"];
+    matches!(
+        crate::switch::word_in(WHOLE, value, &WORDS),
+        Some("1" | "on" | "true" | "yes" | "auto")
+    )
+}
+
+/// Whether the switch `primary` (older name `alias`) of a place that has one of
+/// its own is on, or says nothing and `group` acts here: for what was there
+/// before the rule and is one part of it.
+pub fn on_or_few(primary: &str, alias: &str, group: Group) -> bool {
+    crate::switch::on_either(primary, alias)
+        || (crate::switch::asked_either(primary, alias) != Some(false) && few(group).is_some())
 }
 
 /// The logical processors the group's threads may use, where its switch is on
@@ -63,7 +135,12 @@ pub fn few(group: Group) -> Option<usize> {
     static FOUND: [OnceLock<Option<usize>>; GROUPS] = [const { OnceLock::new() }; GROUPS];
     *FOUND[group as usize].get_or_init(|| {
         let (switch, alias) = group.switch();
-        let asked = crate::switch::on_either(switch, alias);
+        let everywhere = everywhere(group);
+        let asked = everywhere
+            || crate::switch::on_either(switch, alias)
+            || (group.in_whole_rule()
+                && whole_rule()
+                && crate::switch::asked_either(switch, alias) != Some(false));
         if !asked {
             return None;
         }
@@ -71,7 +148,7 @@ pub fn few(group: Group) -> Option<usize> {
         let sets = default_processor_sets();
         let bound = FRAME_PROCESSORS.get().and_then(|bound| bound());
         let processors = held_to(group, whole, sets, bound);
-        let few = few_of(asked, processors);
+        let few = if everywhere { Some(processors) } else { few_of(asked, processors) };
         tracing::info!(
             processors,
             whole,
@@ -82,6 +159,27 @@ pub fn few(group: Group) -> Option<usize> {
         );
         few
     })
+}
+
+/// The logical processors this process may use, for a decision at the start,
+/// before anything is bound to some of them: more than [`FEW`] where they
+/// cannot be counted.
+pub fn processors() -> usize {
+    let whole = crate::sim_pc::usable_processors(FEW + 1);
+    held_to(Group::Quiet, whole, default_processor_sets(), None)
+}
+
+/// Whether [`Group::First`] is asked for on a PC of any size (`all` in place of
+/// `1`): beside programs that hold every processor a large one is short of them
+/// too. The other groups are about counts, which are right there.
+fn everywhere(group: Group) -> bool {
+    let (switch, alias) = group.switch();
+    let set = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    group == Group::First && everywhere_in(set(switch).or_else(|| set(alias)).as_deref())
+}
+
+fn everywhere_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| crate::switch::match_word(v, &["all"]).is_some())
 }
 
 static FRAME_PROCESSORS: OnceLock<fn() -> Option<usize>> = OnceLock::new();
@@ -95,11 +193,14 @@ pub fn set_frame_processors(bound: fn() -> Option<usize>) {
 
 /// The logical processors the threads of `group` may use: of the `whole` ones
 /// of the process, the number in Windows' processor sets for it (`sets`, 0:
-/// none), and for the title's recording threads those they are `bound` to.
+/// none), and for the title's recording threads, one of which has the lighting,
+/// those they are `bound` to.
 fn held_to(group: Group, whole: usize, sets: usize, bound: Option<usize>) -> usize {
     let mine = if sets > 0 { whole.min(sets) } else { whole };
     match bound {
-        Some(bound) if bound > 0 && group == Group::Recorders => mine.min(bound),
+        Some(bound) if bound > 0 && matches!(group, Group::Recorders | Group::First) => {
+            mine.min(bound)
+        }
         _ => mine,
     }
 }
@@ -124,6 +225,12 @@ fn default_processor_sets() -> usize {
 
 fn few_of(asked: bool, processors: usize) -> Option<usize> {
     (asked && (1..=FEW).contains(&processors)).then_some(processors)
+}
+
+/// The logical processors threads of ours that belong to no frame may use, as
+/// [`few`] counts them; more than [`FEW`] where they cannot be counted.
+pub(crate) fn usable() -> usize {
+    held_to(Group::Readers, crate::sim_pc::usable_processors(FEW + 1), default_processor_sets(), None)
 }
 
 /// Threads in play that make what draws ask for: two, and one with eight
@@ -166,8 +273,73 @@ pub fn heap_pass(few: Option<usize>, now: usize) -> usize {
     few.map_or(now, |processors| now.min((processors / 4).max(2)))
 }
 
-/// Holds the calling thread one step below normal until dropped
-/// ([`stand_back`]).
+/// Microseconds a thread of the frame looks for its helpers' last job before it
+/// sleeps. With every processor taken the helper has none yet, and the one that
+/// looks holds one: 5 with eight processors or fewer, 20 with up to twelve.
+pub fn join_spin_us(few: Option<usize>, now: u64) -> u64 {
+    match few {
+        None => now,
+        Some(..=8) => now.min(5),
+        Some(_) => now.min(20),
+    }
+}
+
+/// Whether the driver's idle compilers are to be held to the last core of the
+/// `cores`, all alike, whose `processors` the game may use. Idle priority keeps
+/// them off a processor somebody wants, not off the other half of a core
+/// somebody works on, which they slow by about a third. Of fewer than four
+/// cores one is too much to give, and with one thread a core there is no other
+/// half.
+pub fn driver_on_last_core(few: Option<usize>, cores: usize, processors: usize) -> bool {
+    few.is_some() && (4..=6).contains(&cores) && processors >= 2 * cores
+}
+
+/// Holds the calling thread above the title's other threads until dropped, with
+/// [`Group::First`] on a PC with few cores and `when` it holds: for the one
+/// with the longest work of a frame, which the frame ends with.
+///
+/// The title's threads stand level under our cap, and one that is woken stands
+/// a step higher for a moment (`XIAOHU_KEEP_PRIORITY_BOOST`). With every
+/// processor taken it takes the processor of one that has run for long, and
+/// that is the one with the longest work. Two steps put it above both. (Outside
+/// the game, 8 ms of work beside 13 threads woken all the time: 12.2 ms level
+/// and 7.9 so on six processors, 15.7 and 7.7 on eight, 9.0 and 8.0 on twelve;
+/// one step does nearly as well. A whole frame in a model gains far less, 0.3
+/// to 0.5 ms, and only where the recording is its longer half: where the update
+/// is, this takes processors from its jobs.) The title's update, submitting and
+/// sound threads are time critical and stay above. A thread that is not between
+/// normal and there keeps what it has, and so does every one where
+/// `XIAOHU_CRITICAL_THREADS` sets them.
+pub fn first(when: bool) -> StoodBack {
+    let held = first_if(
+        when
+            && few(Group::First).is_some()
+            && live::LIGHT_FIRST.works()
+            && !crate::critical_threads::critical_threads_enabled(),
+    );
+    if held.back_to.is_some() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                was = held.back_to,
+                "few cores: the thread that records the lighting stands above the title's others until it is done"
+            );
+        });
+    }
+    held
+}
+
+fn first_if(yes: bool) -> StoodBack {
+    let was = if yes { priority() } else { HIGHEST };
+    let raised = (NORMAL..HIGHEST).contains(&was) && set_priority(HIGHEST);
+    StoodBack {
+        back_to: raised.then_some(was),
+        _here: PhantomData,
+    }
+}
+
+/// Holds the calling thread one step below normal ([`stand_back`]) or above the
+/// title's others ([`first`]) until dropped.
 #[must_use = "the thread goes back to its own priority when this is dropped"]
 pub struct StoodBack {
     back_to: Option<i32>,
@@ -176,12 +348,12 @@ pub struct StoodBack {
 }
 
 /// For a thread of ours that no frame waits for: one step below normal for as
-/// long as the answer lives, with [`Group::Quiet`] on a PC with few cores and
-/// `when` it holds. Never take or hold a lock of the frame's threads inside: a
+/// long as the answer lives, with [`Group::Quiet`] or [`crate::background`] on a
+/// PC with few cores and `when` it holds. Never take or hold a lock of the frame's threads inside: a
 /// thread that stands back can lose its processor for long, and the lock with
 /// it. A thread that is not at normal priority keeps what it has.
 pub fn stand_back(when: bool) -> StoodBack {
-    stand_back_if(when && few(Group::Quiet).is_some())
+    stand_back_if(when && (few(Group::Quiet).is_some() || crate::background::on()))
 }
 
 fn stand_back_if(yes: bool) -> StoodBack {
@@ -202,6 +374,7 @@ impl Drop for StoodBack {
 
 const NORMAL: i32 = 0;
 const BELOW_NORMAL: i32 = -1;
+const HIGHEST: i32 = 2;
 
 #[cfg(windows)]
 fn priority() -> i32 {
@@ -263,6 +436,9 @@ mod tests {
             Group::Quiet,
             Group::Readers,
             Group::Bursts,
+            Group::Driver,
+            Group::Waits,
+            Group::Locks,
         ] {
             assert_eq!(of(group, 24, 0, None), None, "5900X");
             assert_eq!(
@@ -276,6 +452,7 @@ mod tests {
         assert_eq!(of(Group::Recorders, 24, 0, None), None);
         assert_eq!(of(Group::Recorders, 24, 0, Some(12)), Some(12));
         assert_eq!(of(Group::Recorders, 14, 0, Some(6)), Some(6));
+        assert_eq!(of(Group::First, 24, 0, Some(12)), Some(12), "a recorder");
         assert_eq!(of(Group::Recorders, 32, 0, Some(16)), None, "7950X3D");
         assert_eq!(of(Group::Recorders, 16, 16, Some(0)), None);
         assert_eq!(
@@ -285,6 +462,7 @@ mod tests {
         );
         // No sets here, or as many as Windows has: never an error taken for a number.
         assert!(default_processor_sets() <= 1024);
+        assert!(processors() >= 1);
     }
 
     #[test]
@@ -350,6 +528,110 @@ mod tests {
         assert_eq!(seen(-2, true), (-2, -2), "one that stands lower");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_first_stands_above_only_inside_and_a_time_critical_one_is_left() {
+        let seen = |at: i32, yes: bool| {
+            std::thread::spawn(move || {
+                assert!(set_priority(at));
+                let inside = {
+                    let _first = first_if(yes);
+                    priority()
+                };
+                (inside, priority())
+            })
+            .join()
+            .unwrap()
+        };
+        assert_eq!(seen(NORMAL, true), (HIGHEST, NORMAL));
+        assert_eq!(seen(1, true), (HIGHEST, 1));
+        assert_eq!(seen(NORMAL, false), (NORMAL, NORMAL));
+        assert_eq!(seen(HIGHEST, true), (HIGHEST, HIGHEST));
+        assert_eq!(
+            seen(15, true),
+            (15, 15),
+            "the title's update and submitting threads"
+        );
+        assert_eq!(seen(BELOW_NORMAL, true), (BELOW_NORMAL, BELOW_NORMAL));
+        // Also where the work inside ends in a panic.
+        let after = std::thread::spawn(|| {
+            let _ = std::panic::catch_unwind(|| {
+                let _first = first_if(true);
+                panic!("on purpose");
+            });
+            priority()
+        });
+        assert_eq!(after.join().unwrap(), NORMAL);
+    }
+
+    #[test]
+    fn the_whole_rule_is_off_unless_asked_for_by_a_word_it_knows() {
+        assert!(!whole_rule_in(None));
+        for off in ["", "0", "off", "OFF", "no", "false", "6", "always"] {
+            assert!(!whole_rule_in(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["auto", " Auto ", "1", "on", "yes", "true"] {
+            assert!(whole_rule_in(Some(OsStr::new(on))), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn the_whole_rule_leaves_the_drivers_compilers_to_their_own_switch() {
+        assert!(!Group::Driver.in_whole_rule());
+        for group in [
+            Group::Compilers,
+            Group::Quiet,
+            Group::Recorders,
+            Group::Readers,
+            Group::Bursts,
+            Group::First,
+            Group::Waits,
+            Group::Locks,
+        ] {
+            assert!(group.in_whole_rule(), "{group:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_word_all_makes_the_first_go_first_on_every_pc() {
+        assert!(everywhere_in(Some("all")) && everywhere_in(Some(" ALL ")));
+        for word in ["", "0", "1", "on", "auto", "allow"] {
+            assert!(!everywhere_in(Some(word)), "{word:?}");
+        }
+        assert!(!everywhere_in(None));
+    }
+
+    #[test]
+    fn a_wait_gets_shorter_with_fewer_processors_and_never_longer() {
+        assert_eq!(join_spin_us(None, 50), 50);
+        assert_eq!(
+            [4, 6, 8, 9, 12].map(|n| join_spin_us(Some(n), 50)),
+            [5, 5, 5, 20, 20]
+        );
+        assert_eq!(
+            [6, 12].map(|n| join_spin_us(Some(n), 5)),
+            [5, 5],
+            "asked shorter already"
+        );
+    }
+
+    #[test]
+    fn the_drivers_compilers_get_the_last_of_four_to_six_cores_with_two_halves() {
+        let at = |cores: usize, processors: usize| {
+            driver_on_last_core(few_of(true, processors), cores, processors)
+        };
+        assert!(at(6, 12), "3600, 5600X, 12400");
+        assert!(at(5, 10));
+        assert!(at(4, 8), "7700K, 1500X, 12100");
+        assert!(!at(6, 6), "8400: no other half");
+        assert!(!at(4, 4));
+        assert!(!at(8, 8), "9700K");
+        assert!(!at(2, 4) && !at(3, 6), "a core is too much to give");
+        assert!(!at(8, 16), "not few");
+        assert!(!at(0, 12), "not known");
+        assert!(!driver_on_last_core(None, 6, 12), "not asked for");
+    }
+
     #[test]
     fn the_older_name_of_each_switch_differs_only_in_its_beginning() {
         for group in [
@@ -358,6 +640,10 @@ mod tests {
             Group::Recorders,
             Group::Readers,
             Group::Bursts,
+            Group::First,
+            Group::Driver,
+            Group::Waits,
+            Group::Locks,
         ] {
             let (switch, alias) = group.switch();
             assert_eq!(

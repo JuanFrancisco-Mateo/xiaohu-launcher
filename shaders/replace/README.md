@@ -77,6 +77,14 @@ The macros are in `host_forms.hlsli`. A source that includes it (in the `.hlsl` 
 is compiled once more with `XIAOHU_PORTABLE_FORMS`, and always with `-Gis`, into `portable/` and
 `heap-2097152/portable/`. Without the define each macro is its argument, so the ordinary build stays as it was.
 `XIAOHU_REPLACE_AMD_SET` loads these builds, and a program that needs one never loads its ordinary build off NVIDIA.
+
+## Builds for a Radeon
+
+A source that includes `radeon_floats.hlsli` is compiled once more with `XIAOHU_RADEON_FLOATS` into `radeon/` and
+`heap-2097152/radeon/`: the console's product is made by two instructions there and not by five (counted with AMD's Radeon
+GPU Analyzer, which runs the Windows driver's compiler without such a card). `XIAOHU_AMD_FAST_FLOAT` loads them on a
+Radeon. Judge a replacement for Radeon cards by that tool: several that are short in DXIL are longer than the translation
+in the card's own code.
 When packaging, take both folders along.
 
 A pixel program's inputs must sit in the registers the translation has them in, also the ones it does not read: that
@@ -127,6 +135,15 @@ the interface of the translation and takes the ordinary build, with a warning, w
 
 `short_wind.hlsli` works the same way (`XIAOHU_SHORT_WIND`, `short-wind/`, `XIAOHU_FOLIAGE_SHORT_WIND=1`): the foliage
 of the sun's shadow maps without the wind work its result drops.
+
+`gi_hold.hlsli` is read by `34fb51b8a0312e82`, the temporal resolve of the ray-traced indirect light, and by no other
+program. That source is compiled twice more, with `XIAOHU_GI_HOLD` 1 into `gi-hold-metal/` and 2 into `gi-hold-all/` (and
+their `heap-2097152/` twins); the switch of the same name loads one of them. When packaging, take the folders along.
+
+`linear_shadow_atlas.hlsli` is read by the seven programs that write and read the atlas of the ray-traced lamp shadows,
+and says there what it is for. They are compiled once more into `linear-atlas/` and, the five that trace rays, into
+`intel/linear-atlas/` (and the `heap-2097152/` twins). The loader takes all seven or none; whoever changes a store or a
+read of that byte in one of them changes it in all, and in `emit/by_hash/shadow_atlas.rs`.
 
 ## Mesh programs with a shorter chain of reads
 

@@ -1519,7 +1519,7 @@ fn analyze_stores(program: &xiaohu_shader::NativeProgram) -> (bool, bool, bool) 
 }
 
 #[repr(C)]
-struct Pipeline {
+pub(crate) struct Pipeline {
     object: Object,
     packet: [u32; 8],
     /// Each used stage's container.
@@ -1831,6 +1831,27 @@ pub(crate) fn is_skipped(this: This) -> bool {
         pipeline(this).skipped
     } else {
         skipped_shader(&pipeline(this).shaders).is_some()
+    }
+}
+
+/// Whether a program of `shaders` may store into a buffer, and so write the
+/// numbers of an indirect call: so taken for one not decoded yet.
+pub(super) fn writes_buffers(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|shader| {
+        shader.native_meta.get().is_none_or(|m| m.stores || m.stores_by_address)
+    })
+}
+
+/// A dispatch of `this` is left out because its program is not there: what it
+/// writes stays old memory (`crate::unwritten`). Nothing set writes nothing.
+#[cold]
+pub(crate) fn note_unwritten(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let shaders = &pipeline(this).shaders;
+    if writes_buffers(shaders) {
+        crate::unwritten::left_out(shaders.first().map_or("?", |shader| shader.hash.as_str()));
     }
 }
 
@@ -2592,6 +2613,100 @@ fn a_container_found_by_comparing_is_the_one_its_hash_names() {
     // Shorter than a head: a zero more is not the same container.
     let (short, longer) = (shader_known(&known, "pixel", &[7, 7]), shader_known(&known, "pixel", &[7, 7, 0]));
     assert_eq!((&short.container[..], &longer.container[..]), (&[7u8, 7][..], &[7u8, 7, 0][..]));
+}
+
+/// A test compute [`Pipeline`] the host refused, whose program stores into
+/// buffers with `stores`, else into textures only.
+#[cfg(test)]
+pub(crate) fn test_refused_pipeline(hash: &str, stores: bool) -> Box<Pipeline> {
+    let native_meta = OnceLock::new();
+    let _ = native_meta.set(NativeMeta {
+        used: Vec::new(),
+        stores,
+        stores_by_address: false,
+        stores_images: !stores,
+        picks_views: false,
+        threads: None,
+    });
+    let shader = Arc::new(Shader {
+        stage: "compute",
+        hash: hash.to_owned(),
+        hash_u64: u64::from_str_radix(hash, 16).unwrap_or(0),
+        cull: false,
+        hit_shading: false,
+        index_user: OnceLock::new(),
+        container: catalog::ContainerBytes::Own(Vec::new()),
+        builder: OnceLock::new(),
+        translated: OnceLock::new(),
+        quad: OnceLock::new(),
+        native_meta,
+        quad_mask_ps: OnceLock::new(),
+        tess_domain_mesh: OnceLock::new(),
+        unreplaced: OnceLock::new(),
+        unreplaced_quad: OnceLock::new(),
+        lean: [OnceLock::new(), OnceLock::new()],
+        quad_mask_ps_fallback: OnceLock::new(),
+    });
+    let shaders = vec![shader];
+    let host = make::Pending::ready_for_test(shaders.clone(), None);
+    test_pipeline_of(shaders, host)
+}
+
+/// A test compute [`Pipeline`] backed by real D3D12 host objects.
+#[cfg(test)]
+pub(crate) fn test_ready_pipeline_on(
+    hash: &str,
+    (pso, root): (
+        windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
+        windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
+    ),
+) -> Box<Pipeline> {
+    let mut host_shader = xiaohu_shader::emit::HostShader {
+        stage: xiaohu_shader::HwStage::Cs,
+        dxil: Vec::new(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        packed_shifts: false,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+    };
+    let translated = Translated {
+        code: Code::take(&mut host_shader),
+        host: host_shader,
+        replaced: false,
+        plan: OnceLock::new(),
+    };
+    let shader = Shader::for_test("compute", hash, translated, None);
+    let host_pipeline = host::HostPipeline::for_compute_test(pso, root, Arc::clone(&shader), hash);
+    let shaders = vec![shader];
+    let host = make::Pending::ready_for_test(shaders.clone(), Some(host_pipeline));
+    test_pipeline_of(shaders, host)
+}
+
+#[cfg(test)]
+fn test_pipeline_of(shaders: Vec<Arc<Shader>>, host: Arc<make::Pending>) -> Box<Pipeline> {
+    let boxed = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        shaders,
+        bound: std::sync::atomic::AtomicBool::new(false),
+        host,
+        quad: OnceLock::new(),
+        builder: false,
+        skipped: false,
+    });
+    object::add_ref(std::ptr::from_ref(&*boxed).cast());
+    boxed
 }
 
 // Process-wide counters and cached switches need a fresh test process.

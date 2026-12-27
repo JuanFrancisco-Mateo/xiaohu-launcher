@@ -9,8 +9,14 @@
 // aside first (`keep`) and `calm` and `strong` write into it themselves, so nothing has to read their result again
 // (`put`); groups of 16 x 16 share one surround, read four pixels at a time; where there is no surface almost nothing
 // is read or written. The histories are the same: either may go on with the other's.
+//
+// With OWN_RAYS besides (crate::reflections) `strong` takes the rays' own samples too: of the title's image a pixel's
+// own ray makes a part only, the rest is mixed from the rays around it. Where a mirror stands, each pixel is made of its
+// own rays (`take`, `joined`). Without it the text is what it was.
 
-#ifdef QUICK
+#ifdef OWN_RAYS
+#define RS "RootConstants(num32BitConstants=26, b0), DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), DescriptorTable(SRV(t2)), DescriptorTable(SRV(t4)), DescriptorTable(UAV(u0)), DescriptorTable(SRV(t3)), DescriptorTable(SRV(t5)), DescriptorTable(UAV(u2)), DescriptorTable(UAV(u3)), DescriptorTable(UAV(u4)), DescriptorTable(SRV(t6)), DescriptorTable(UAV(u6)), DescriptorTable(SRV(t7)), DescriptorTable(SRV(t8)), DescriptorTable(UAV(u7)), DescriptorTable(SRV(t9)), DescriptorTable(SRV(t10)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP), StaticSampler(s1, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#elif defined(QUICK)
 #define RS "RootConstants(num32BitConstants=24, b0), DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), DescriptorTable(SRV(t2)), DescriptorTable(SRV(t4)), DescriptorTable(UAV(u0)), DescriptorTable(SRV(t3)), DescriptorTable(SRV(t5)), DescriptorTable(UAV(u2)), DescriptorTable(UAV(u3)), DescriptorTable(UAV(u4)), DescriptorTable(SRV(t6)), DescriptorTable(UAV(u6)), DescriptorTable(SRV(t7)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP), StaticSampler(s1, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 #else
 #define RS "RootConstants(num32BitConstants=24, b0), DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), DescriptorTable(SRV(t2)), DescriptorTable(SRV(t4)), DescriptorTable(UAV(u0)), DescriptorTable(SRV(t3)), DescriptorTable(UAV(u1)), DescriptorTable(UAV(u2)), DescriptorTable(UAV(u3)), DescriptorTable(UAV(u4)), DescriptorTable(UAV(u5)), DescriptorTable(UAV(u6)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
@@ -29,8 +35,16 @@ cbuffer Constants : register(b0)
     // row1.xyz * x + row2.xyz * y) + (row0.w, row1.w, row2.w).
     float4 row0, row1, row2;
     float4 lens;      // the ray's own x and y: ndc * lens.xy + lens.zw
+#ifdef OWN_RAYS
+    uint rays;        // OWN: `mine` holds this frame's rays; WHOLE: a ray for every pixel, the title's image is not used;
+                      // BY_PLACE: `take` finds a ray's colour at its pixel, else at its place among the rays
+    uint grid;        // pixels a side to a ray (`take`): 2, or 1
+#endif
 };
 static const uint ROUGHNESS = 1, CAMERA = 2;
+#ifdef OWN_RAYS
+static const uint OWN = 1, WHOLE = 2, BY_PLACE = 4;
+#endif
 
 Texture2D<float4> depths : register(t0);       // reversed: near 1 / distance, 0 for nothing
 Texture2D<float4> vectors : register(t1);      // pixels, from this frame's point to the last frame's
@@ -46,14 +60,28 @@ RWTexture2D<uint> noise_out : register(u6);
 #ifdef QUICK
 Texture2D<uint> meta_in : register(t5);        // as below
 Texture2D<uint> noise_in : register(t6);
-Texture2D<uint> title : register(t7);          // `kept`, to read
+Texture2D<uint> title : register(t7);          // `kept`, to read (OWN_RAYS, WHOLE: `mine`)
 SamplerState nearest : register(s1);
+#ifdef OWN_RAYS
+Texture2D<uint> mine : register(t8);           // what this frame's rays met, each in the pixel it was sent for; 0 for none
+RWTexture2D<uint> mine_out : register(u7);     // the same, to write (`take`)
+Texture2D<float4> ray_colour : register(t9);   // `take`: what they met, as the title keeps it
+Texture2D<float4> ray_words : register(t10);   // `take`: a word a ray: its pixel of the 2 x 2 (bits 24 and 25), not sent (29), no ray (all ones)
+#endif
 #else
 RWTexture2D<uint> meta_in : register(u1);      // depth (16-bit float), frames held << 16
 RWTexture2D<uint> noise_in : register(u5);     // `strong`: the noise of the window's mean, the evidence of a change << 16
 #endif
 
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// How strong a colour is where a lone dot is told from the pixels around it. By luma a dot of pure blue light counts a
+// fourteenth of itself and passes; DOT_BY_PEAK (`XIAOHU_REFL_DOT_PEAK`) goes by the strongest of the three.
+#ifdef DOT_BY_PEAK
+float dot_strength(float3 c) { return max(c.r, max(c.g, c.b)); }
+#else
+float dot_strength(float3 c) { return dot(c, LUMA); }
+#endif
 
 // Two pixels are of one surface where their depths differ by less than this part.
 static const float SURFACE = 0.05;
@@ -281,7 +309,7 @@ void calm(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index :
     }
     // A lone dot (one sample, held by the title's resolve until the next) is held to the range of the pixels around it.
     float3 now = tile[centre];
-    const float own = dot(now, LUMA);
+    const float own = dot_strength(now);
     float low = 1e9, high = 0.0, around = 0.0;
     LOOP for (int j = -1; j <= 1; j++)
     {
@@ -289,7 +317,7 @@ void calm(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index :
         {
             const int n = centre + j * WIDE + k;
             if ((j == 0 && k == 0) || abs(tile_depth[n] - depth) > SURFACE * depth) continue;
-            const float l = dot(tile[n], LUMA);
+            const float l = dot_strength(tile[n]);
             low = min(low, l);
             high = max(high, l);
             around += 1.0;
@@ -519,6 +547,31 @@ float behind_of(int2 pixel, float rough)
     return count > 0.0 ? count / sum * smoothness * (sqrt(smoothness) + rough) : 0.0;
 }
 
+#ifdef OWN_RAYS
+// The rays' own samples (`rays`, OWN). A mirror that stands is made of the rays of the pixel itself: OWN_MOST of them are
+// kept (one comes every four frames where the title sends all), and the title's image, a mix of the rays around, counts
+// BETWEEN of one in the frames without. From STANDS pixels a frame on all is as without them.
+static const float OWN_MOST = 16.0;
+static const float BETWEEN = 0.02;
+static const float STANDS = 0.5;
+// What the mirror shows moves although it stands (people, cars): the title's image at the pixel leaves its own slow mean
+// by this many of its noises, and is taken as it is. (Of a rough surface that mean is the window's, wide enough for its
+// noise; what goes by in a mirror is smaller than that.)
+static const float2 CHANGED = float2(1.5, 3.0);
+static const float OWN_NOISE_RATE = 1.0 / 12.0;
+// The history is held so much less tightly to the window of the title's image, which lacks some of its edges.
+static const float OWN_HELD = 2.5;
+
+// The frame's picture `now` into the history `had` of so many `frames`. `part`: how far by the pixel's own rays, `its`
+// the one of this frame (`here`: if there is one); `changed`: how far what is mirrored is another.
+float3 joined(float part, bool here, float3 its, float changed, float3 had, float3 now, float frames)
+{
+    const float3 plain = lerp(had, now, 1.0 / frames);
+    const float3 own = lerp(here ? lerp(had, its, 1.0 / frames) : lerp(had, now, BETWEEN / frames), now, changed);
+    return part > 0.0 ? lerp(plain, own, part) : plain;
+}
+#endif
+
 [RootSignature(RS)]
 [numthreads(GROUP, GROUP, 1)]
 void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex)
@@ -526,7 +579,20 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
     const int2 last = int2(size) - 1;
     const int2 origin = int2(group.xy) * GROUP - APRON;
 #ifdef QUICK
+#ifdef OWN_RAYS
+    // (The glass is done here too, and few groups have any: a look at the group's own pixels first, as in `calm`.)
+    if (index == 0) found = channel != 0 ? 0u : 1u;
+    GroupMemoryBarrierWithGroupSync();
+    if (channel != 0 && index < GROUP * GROUP / 4)
+    {
+        const int2 own_quad = int2(index % (GROUP / 2), index / (GROUP / 2)) * 2;
+        if (any(depths_at(int2(group.xy) * GROUP + own_quad) > 0.0)) InterlockedOr(found, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (found != 0u && index < WIDE * WIDE / 4)
+#else
     if (index < WIDE * WIDE / 4)
+#endif
     {
         const int2 quad = int2(index % (WIDE / 2), index / (WIDE / 2)) * 2;
         const float4 d = depths_at(origin + quad);
@@ -559,6 +625,13 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
 
     const uint2 p = group.xy * GROUP + local.xy;
     if (any(p >= size)) return;
+#ifdef OWN_RAYS
+    if (found == 0u)
+    {
+        none_at(p, true);
+        return;
+    }
+#endif
     const int centre = int((local.y + APRON) * WIDE + local.x + APRON);
     const float depth = tile_depth[centre];
     if (!(depth > 0.0))
@@ -602,9 +675,15 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
     }
     mean /= taps;
     const float3 spread = sqrt(max(square / taps - mean * mean, 0.0));
+#ifdef OWN_RAYS
+    const float own_part = (rays & OWN) != 0 ? saturate(1.0 - length(motion) / STANDS) * (1.0 - rough) : 0.0;
+    const uint own_packed = own_part > 0.0 ? mine.Load(int3(p, 0)) : 0u;
+    const float level = lerp(dot(mean, LUMA), dot(tile[centre], LUMA), own_part);
+#else
     const float level = dot(mean, LUMA);
+#endif
     float3 now = tile[centre];
-    const float own = dot(now, LUMA);
+    const float own = dot_strength(now);
     float low = 1e9, high = 0.0, around = 0.0;
     LOOP for (int j = -1; j <= 1; j++)
     {
@@ -612,7 +691,7 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
         {
             const int n = centre + j * WIDE + k;
             if ((j == 0 && k == 0) || abs(tile_depth[n] - depth) > SURFACE * depth || abs(tile_rough[n] - kind) > KIND) continue;
-            const float l = dot(tile[n], LUMA);
+            const float l = dot_strength(tile[n]);
             low = min(low, l);
             high = max(high, l);
             around += 1.0;
@@ -706,9 +785,19 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
         const float unit = noise + 0.02 * before.w + 1e-4;
         evidence = change + (clamp(off / unit, -3.0, 3.0) - change) / NEAR;
         const bool cut = abs(evidence) > SURE;
+#ifdef OWN_RAYS
+        const float changed = smoothstep(CHANGED.x, CHANGED.y, abs(off) / unit) * own_part;
+        kept_noise = abs(evidence) > 0.8 * SURE ? noise : sqrt(max(noise * noise + (min(off * off, 4.0 * unit * unit) - noise * noise) * lerp(NOISE_RATE, OWN_NOISE_RATE, own_part), 0.0));
+        const float mirror = lerp(STRONG_MIRROR / (1.0 + MIRROR_MOVING * length(motion)), OWN_MOST, own_part);
+        const float most = lerp(mirror, STRONG_ROUGH / (1.0 + SLIDING * length(slide)), rough);
+        // (Of own rays it holds as many as came.)
+        const float grows = lerp(1.0, own_packed != 0u ? 1.0 : 0.0, own_part);
+        frames = max(1.0, clamp((cut ? min(held, FAST) : held) + grows, 1.0, max(most, 1.0)) * (1.0 - changed));
+#else
         kept_noise = abs(evidence) > 0.8 * SURE ? noise : sqrt(max(noise * noise + (min(off * off, 4.0 * unit * unit) - noise * noise) * NOISE_RATE, 0.0));
         const float most = lerp(STRONG_MIRROR / (1.0 + MIRROR_MOVING * length(motion)), STRONG_ROUGH / (1.0 + SLIDING * length(slide)), rough);
         frames = clamp((cut ? min(held, FAST) : held) + 1.0, 1.0, max(most, 1.0));
+#endif
         slow = before.w + off / frames;
 
         // On a rough surface a sample far off the history counts as one at the limit, and a young history takes the
@@ -722,9 +811,15 @@ void strong(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
             const float held_to = clamp(has, had - limit, had + limit);
             sample_ = lerp(sample_, sample_ * clamp(held_to / max(has, 1e-5), 0.0, 8.0), rough);
         }
+#ifdef OWN_RAYS
+        const float3 reach = HELD * lerp(1.0, OWN_HELD, own_part) * spread + 0.01 * mean;
+        const float3 base_ = lerp(clamp(before.rgb, mean - reach, mean + reach), before.rgb, rough);
+        result = joined(own_part, own_packed != 0u, enter(unpack(own_packed)), changed, base_, sample_, frames);
+#else
         const float3 reach = HELD * spread + 0.01 * mean;
         const float3 base_ = lerp(clamp(before.rgb, mean - reach, mean + reach), before.rgb, rough);
         result = lerp(base_, sample_, 1.0 / frames);
+#endif
         if (rough > 0.0)
         {
             // The slow wide blur: the history a few pixels to every side, where the surface goes on as here.
@@ -784,6 +879,50 @@ void keep(uint3 at : SV_DispatchThreadID)
 {
     if (all(at.xy < size)) kept[at.xy] = image[at.xy];
 }
+#ifdef OWN_RAYS
+
+// What the ray of place `at` met, if it is the one of pixel `p` (0 if not, or if there is none).
+uint met(uint2 at, uint2 p)
+{
+    const uint word = asuint(ray_words.Load(int3(at, 0)).x);
+    const uint2 its = grid > 1 ? at * grid + uint2((word >> 24) & 1u, (word >> 25) & 1u) : at;
+    uint packed = 0u;
+    if (word != 0xffffffffu && (word & 0x20000000u) == 0 && all(its == p))
+    {
+        packed = pack(ray_colour.Load(int3((rays & BY_PLACE) != 0 ? its : at, 0)).rgb);
+    }
+    return packed;
+}
+
+// The frame's rays, each into the pixel it was sent for, right behind the title's resolve, which reads them last. With a
+// ray for every pixel the few that were not sent get the mean of those beside them: the title's own image cannot fill
+// them there (its resolve keeps the rays of half that grid).
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void take(uint3 at : SV_DispatchThreadID)
+{
+    if (any(at.xy >= size)) return;
+    uint its = met(at.xy / max(grid, 1u), at.xy);
+    if (its == 0u && (rays & WHOLE) != 0)
+    {
+        float3 sum = 0.0;
+        float count = 0.0;
+        [loop] for (uint n = 0; n < 25; n++)
+        {
+            const int2 q = int2(at.xy) + int2(n % 5, n / 5) - 2;
+            if (any(q < 0) || any(q >= int2(size))) continue;
+            const uint beside = met(uint2(q), uint2(q));
+            if (beside == 0u) continue;
+            const int2 off = abs(q - int2(at.xy));
+            const float w = max(off.x, off.y) == 1 ? 8.0 : 1.0;
+            sum += enter(unpack(beside)) * w;
+            count += w;
+        }
+        if (count > 0.0) its = pack(leave(sum / count));
+    }
+    mine_out[at.xy] = its;
+}
+#endif
 #else
 // `strong`'s history into the title's image: every pixel with a surface is ours.
 [RootSignature(RS)]

@@ -666,10 +666,17 @@ fn build_extra_spec(
                 for a in ["0", "off", "false", "no"] {
                     push_unique_str(&mut aliases, a);
                 }
-            } else if matches!(ini_val, "on" | "more") {
+            } else if matches!(ini_val, "on" | "better" | "metal") {
                 for a in ["1", "on", "true", "yes"] {
                     push_unique_str(&mut aliases, a);
                 }
+            }
+            if def.key == "reflection_rays" && ini_val == "better" {
+                // Its name when the row had two choices.
+                push_unique_str(&mut aliases, "more");
+            }
+            if ini_val == "reconstructed" {
+                push_unique_str(&mut aliases, "rr");
             }
             if def.key == "fast_detail" && ini_val == "on" {
                 push_unique_str(&mut aliases, "2");
@@ -1641,11 +1648,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("{id} in xiaohu page schema"))
         };
         let rt = at("ray_tracing");
-        assert_eq!([at("steady_shadows"), at("reflection_rays"), at("room_light")], [rt + 2, rt + 3, rt + 4]);
+        let light = [at("steady_shadows"), at("indoor_light"), at("reflection_rays"), at("room_light")];
+        assert_eq!(light, [rt + 2, rt + 3, rt + 4, rt + 5]);
         assert_eq!(at("even_frames"), at("frame_generator") + 1);
         for (id, var, alias, section, live, on) in [
             ("steady_shadows", "XIAOHU_GI_FRESH", "VICTORY_GI_FRESH", "visual", true, defaults::GI_FRESH),
-            ("reflection_rays", "XIAOHU_REFL_RAYS_HIGH", "VICTORY_REFL_RAYS_HIGH", "visual", false, defaults::REFL_RAYS_HIGH),
+            ("indoor_light", "XIAOHU_GI_HOLD", "VICTORY_GI_HOLD", "visual", false, defaults::GI_HOLD != 0),
+            ("reflection_rays", "XIAOHU_REFL_RAYS_HIGH", "VICTORY_REFL_RAYS_HIGH", "visual", false, defaults::REFL_RAYS_HIGH != 0),
+            ("radeon_fast", "XIAOHU_RADEON_FAST", "VICTORY_RADEON_FAST", "visual", false, false),
             ("room_light", "XIAOHU_AMBIENT_ROOM_NEAR", "VICTORY_AMBIENT_ROOM_NEAR", "visual", false, defaults::AMBIENT_ROOM_NEAR),
             ("even_frames", "XIAOHU_FG_EVEN_SHOW", "VICTORY_FG_EVEN_SHOW", "framegen", true, defaults::FG_EVEN_SHOW),
             ("fg_by_load", "XIAOHU_FG_AUTO", "VICTORY_FG_AUTO", "framegen", true, defaults::FG_BY_LOAD),
@@ -1668,10 +1678,24 @@ mod tests {
             assert_eq!(s.key, var);
             assert_eq!(s.read_keys, vec![var, alias]);
             assert_eq!(s.restart_needed, !live, "{id}");
-            let words = if id == "reflection_rays" { ["normal", "more"] } else { ["off", "on"] };
-            assert_eq!(s.kind, if id == "reflection_rays" { "choice" } else { "toggle" });
+            let (words, third) = match id {
+                "reflection_rays" => (["normal", "better"], Some("best")),
+                "indoor_light" => (["off", "metal"], Some("all")),
+                _ => (["off", "on"], None),
+            };
+            assert_eq!(s.kind, if third.is_some() { "choice" } else { "toggle" });
             assert_eq!(s.default_id, words[usize::from(on)], "{id}");
-            assert_eq!(s.values.len(), 2);
+            // (What stands behind the first two: the id, the number, whether it has a text of its own.)
+            let more: &[(&str, &str)] = match id {
+                "reflection_rays" => &[("best", "2"), ("reconstructed", "3")],
+                "indoor_light" => &[("all", "2")],
+                _ => &[],
+            };
+            assert_eq!(third, more.first().map(|m| m.0), "{id}");
+            assert_eq!(s.values.len(), 2 + more.len(), "{id}");
+            for (value, &(word, number)) in s.values.iter().skip(2).zip(more) {
+                assert_eq!((value.id.as_str(), value.value.as_str(), value.label_key.is_some()), (word, number, true));
+            }
             for (value, (word, (number, said))) in
                 s.values.iter().zip(words.into_iter().zip([("0", ["off", "false", "no"]), ("1", ["on", "true", "yes"])]))
             {

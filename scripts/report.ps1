@@ -22,6 +22,7 @@
 #   scripts\report.ps1                   the newest run's log
 #   scripts\report.ps1 -Log <file>       that log
 #   scripts\report.ps1 -SelfTest         the privacy check (exit 0 when it holds)
+#   scripts\report.ps1 -Facts -Log <f>   minutes played and the causes found, as name=value (nothing is written)
 param(
     [string]$Log = '',
     [string]$GameDir = '',
@@ -31,6 +32,8 @@ param(
     # Not written to victory-report.txt and not put on the clipboard (tests).
     [switch]$NoSave,
     [switch]$SelfTest,
+    # Only what the log proves of the run, as name=value lines, for the launcher's question "How did it run?" (Write-RunFacts).
+    [switch]$Facts,
     # With -SelfTest: optional injected temporary root for all self-test writes (defaults to [IO.Path]::GetTempPath()).
     [string]$SelfTestTempRoot = '',
     # The report in UTF-8, for a reader that reads it so (the launcher's window). Without it a pipe gets the console's
@@ -3663,7 +3666,7 @@ function Format-WeatherLine($Run) {
 }
 
 # Public report vocabulary. Copied logs can contain personal text even in key names.
-$reportSafeSwitchValue = '^(?:0|off|false|no|none|1|true|yes|on|auto|2|rt|safe(?:,(?:here|\d{1,2}/\d{1,2}))*|fast|hybrid|title|free|legacy|pcore-first|soft|wide|halves|all|quality|balanced|performance|normal|replaced|translated|old|new|shadows|main|objects|batches|0x7c3f7b63|(?:rest|hold|gear|detail|unseen|tight)(?:,(?:rest|hold|gear|detail|unseen|tight)){0,5})$'
+$reportSafeSwitchValue = '^(?:0|off|false|no|none|1|true|yes|on|auto|2|rt|safe(?:,(?:here|\d{1,2}/\d{1,2}))*|fast|hybrid|title|free|legacy|pcore-first|soft|wide|halves|all|quality|balanced|performance|normal|card|replaced|translated|old|new|shadows|main|objects|batches|0x7c3f7b63|(?:rest|hold|gear|detail|unseen|tight)(?:,(?:rest|hold|gear|detail|unseen|tight)){0,5})$'
 # Of these a small number or a version is told too: how many, or which FSR.
 $reportNumberSwitches = 'XIAOHU_RT_MAX_BATCH', 'XIAOHU_FSR_VERSION', 'XIAOHU_FSR_FG_VERSION'
 $reportSwitchNames = 'VICTORY_ADAPTER VICTORY_DLSS VICTORY_DLSS_MODE VICTORY_FLICKER_TRACE VICTORY_FPS_CAP
@@ -3673,25 +3676,34 @@ VICTORY_LOG_FILE VICTORY_MENU_ARGS VICTORY_MENU_DLSS VICTORY_MENU_FPS VICTORY_ME
 VICTORY_MENU_PLAY VICTORY_MENU_RES VICTORY_MESH_REST VICTORY_PC_FSR VICTORY_READ_BOUNCE
 VICTORY_REFLEX VICTORY_REPORT_DETAILS VICTORY_STREAMLINE_DIR VICTORY_TEARING VICTORY_TEST_VENDOR
 VICTORY_UPSCALER VICTORY_VFG_X VICTORY_VSYNC XIAOHU_ADAPTER XIAOHU_AMDNR XIAOHU_AMD_BVH_FENCES
-XIAOHU_AMD_COHERENT_VIEWS XIAOHU_AMD_COMPARE_SPLIT XIAOHU_AMD_COMPILER_GUARD
+XIAOHU_AMD_COHERENT_VIEWS XIAOHU_AMD_COMPARE_SPLIT XIAOHU_AMD_COMPILER_GUARD XIAOHU_STREET_PEOPLE XIAOHU_STREET_TRAFFIC XIAOHU_STREETS_IN_MISSIONS XIAOHU_STREETS_SWAP XIAOHU_BODY_DETAIL
+XIAOHU_ALIAS_HEAP_MAX_MB XIAOHU_AMD_WAVE32_BALLOTS XIAOHU_CONSTANTS_ANY_ROW XIAOHU_COUNT_DOUBLE_SUMS XIAOHU_DLSS_MIN_PHASES XIAOHU_INDIRECT_MISSING_GUARD XIAOHU_REPLACE_RIGID_PLANTS
+XIAOHU_RESET_GUARD XIAOHU_RT_SMALL_HEAPS XIAOHU_SDL_TRIGGER_RUMBLE XIAOHU_TALL_FOV XIAOHU_EVEN_PACING XIAOHU_SL_UI
+XIAOHU_SMALL_CARD_ROOM XIAOHU_CARD_COUNT_ONCE XIAOHU_LAZY_DEPTH_TWINS XIAOHU_SMALL_COPY_PACK XIAOHU_NGX_PRIORITY XIAOHU_POOL_LET_GO XIAOHU_FG_COME_BACK
+XIAOHU_STREAM_ELASTIC XIAOHU_RAM16_FG XIAOHU_UPLOAD_HEAP_HOLD XIAOHU_FG_EVEN_BACK_SOON XIAOHU_CPU_TIMES_LIGHT XIAOHU_LEAN_RECORDER XIAOHU_RECORDER_FAST
+XIAOHU_DEDUP_READABLE XIAOHU_SKIP_TITLE_CLWB XIAOHU_FEED_LANE_NEAR XIAOHU_FEED_RECORD_AHEAD XIAOHU_KEYS_ON_INPUT XIAOHU_GIVE_UP_LISTS XIAOHU_LEAN_POOL_VOLUMES
+XIAOHU_COPY_READ_BARRIERS XIAOHU_UNLOCK_LIST_WAIT XIAOHU_DSTORAGE_DIRECT XIAOHU_DROP_UNBUILT_RT XIAOHU_PSO_FIRST_BIND_LOCK XIAOHU_REPLACE_ROAD_GRAD
 XIAOHU_AMD_GLASS_PREPASS XIAOHU_AMD_HEAP_FIRST_LANE XIAOHU_AMD_HEAP_INDEX_SPLIT
 XIAOHU_AMD_JOIN_EDGES XIAOHU_AMD_LEAVE_OUT XIAOHU_AMD_LOOP_EXIT XIAOHU_AMD_NO_LIVE_QUADS
 XIAOHU_AMD_SAMPLER_GUARD XIAOHU_AMD_TRY XIAOHU_AMD_WAVE32_FALLBACK XIAOHU_AMD_WAVE32_LANE_MASK
+XIAOHU_RADEON_FAST XIAOHU_AMD_FAST_FLOAT XIAOHU_AMD_PLACE_VALUES XIAOHU_SHADER_FP_CLASS
 XIAOHU_AMD_WORKER_CAP XIAOHU_CORES XIAOHU_HYBRID_POOLS XIAOHU_HYBRID_POOL_ROOM XIAOHU_HYBRID_ANY_PROCESSOR XIAOHU_ANY_PROCESSOR_WRAP XIAOHU_KEEP_LIGHT_PRIORITY XIAOHU_KEEP_ONE_SHOT_YIELD XIAOHU_MAP_LOCK_CEILING XIAOHU_FEW_CORES_COMPILERS XIAOHU_FEW_CORES_QUIET XIAOHU_FEW_CORES_RECORDERS XIAOHU_FEW_CORES_READERS XIAOHU_FEW_CORES_BURSTS XIAOHU_DSTORAGE_LOAD_PRIORITY XIAOHU_CONSOLE_QUICK_EDIT XIAOHU_HYBRID_PIN_ROOM XIAOHU_KEEP_PRIORITY_BOOST XIAOHU_ALIAS_SHARE XIAOHU_KEPT_TRIM_BOUND XIAOHU_PRESSURE_STEP_TIME XIAOHU_LOCK_CEILING
-XIAOHU_AMD_SCALAR_CLAMP XIAOHU_AMD_RQ_LANE_GUARD XIAOHU_AMD_GUARD_WAITS XIAOHU_COMPILE_JOURNAL XIAOHU_AMD_WHOLE_TILES XIAOHU_AMD_CAP_LAUNCHER XIAOHU_RT_MAX_BATCH XIAOHU_HEAP_PASS_PRERESOLVE XIAOHU_TEX_OBJ_AHEAD XIAOHU_BARRIER_KEEP_INDIRECT_READS XIAOHU_INDIRECT_SEPARATE_COUNT XIAOHU_GEOMETRY_WHOLE XIAOHU_REPLACE_LOOP_BOUNDS XIAOHU_FOLIAGE_SHORT_WIND XIAOHU_PASSES_AHEAD XIAOHU_FIRST_START XIAOHU_FSR_FG_VERSION XIAOHU_FSR_VERSION XIAOHU_REPLACE_SHORT_CHAIN XIAOHU_GROUP_VOTE XIAOHU_REPLACE_PAIR_HALVES
+XIAOHU_AMD_SCALAR_CLAMP XIAOHU_AMD_RQ_LANE_GUARD XIAOHU_AMD_GUARD_WAITS XIAOHU_COMPILE_JOURNAL XIAOHU_AMD_WHOLE_TILES XIAOHU_REPLACE_LEAVE_SLOW XIAOHU_SKIP_ZEROS XIAOHU_PIECES_CHUNK_KB XIAOHU_AMD_CAP_LAUNCHER XIAOHU_RT_MAX_BATCH XIAOHU_HEAP_PASS_PRERESOLVE XIAOHU_TEX_OBJ_AHEAD XIAOHU_BARRIER_KEEP_INDIRECT_READS XIAOHU_INDIRECT_SEPARATE_COUNT XIAOHU_GEOMETRY_WHOLE XIAOHU_REPLACE_LOOP_BOUNDS XIAOHU_FOLIAGE_SHORT_WIND XIAOHU_PASSES_AHEAD XIAOHU_FIRST_START XIAOHU_FSR_FG_VERSION XIAOHU_FSR_VERSION XIAOHU_REPLACE_SHORT_CHAIN XIAOHU_GROUP_VOTE XIAOHU_REPLACE_PAIR_HALVES
 XIAOHU_PHONE_PHOTOS XIAOHU_CAMERA_SUITE XIAOHU_UPLOAD_HEAP_AHEAD XIAOHU_REPLACE_AMD_SET XIAOHU_CACHE_DIR XIAOHU_CARD_TIMES XIAOHU_DIAG_DRAWPAIRS XIAOHU_DIAG_FENCE
-XIAOHU_CLEAR_BARS_ONLY XIAOHU_FG_BESIDE XIAOHU_FG_EVEN_AHEAD XIAOHU_FG_HOLD XIAOHU_HOLD_RULE XIAOHU_LIMIT_AT_TICK XIAOHU_LET_GO_JOINED XIAOHU_LIST_WORDS XIAOHU_MESH_FLAT XIAOHU_USER_TABLE_HOT XIAOHU_SHIFT_WORDS XIAOHU_QUEUE_BESIDE XIAOHU_GI_FILL_FAST XIAOHU_GI_FILL_SKIP XIAOHU_TWIN_ONE_PLANE XIAOHU_DEPTH_UPSCALE_LAZY XIAOHU_DEPTH_COPY_LISTS XIAOHU_DEPTH_COPY_DIRECT XIAOHU_BRAIN XIAOHU_BRAIN_PARTS XIAOHU_BRAIN_NEURAL XIAOHU_TICK_TRACE XIAOHU_SKIP_HIDDEN XIAOHU_FRESH_AUTOSAVE XIAOHU_FRESH_AUTOSAVE_MINUTES XIAOHU_FRESH_AUTOSAVE_AT_START XIAOHU_UNSEEN_WHERE XIAOHU_UNSEEN_CHECK XIAOHU_TIGHT_WHERE XIAOHU_TIGHT_CHECK XIAOHU_CONSOLE_PACE XIAOHU_SAVED_PLACE XIAOHU_FAST_DETAIL XIAOHU_LOAD_GOVERNOR XIAOHU_PRESET_KEY XIAOHU_ROAD_AHEAD XIAOHU_FUSE_GROUPS XIAOHU_REPLACE_CANDIDATES XIAOHU_AMBIENT_ROOM_NEAR XIAOHU_FG_AUTO XIAOHU_FG_EVEN_ALL XIAOHU_FG_EVEN_KEEP XIAOHU_FG_EVEN_MVFG XIAOHU_FG_EVEN_MISSED XIAOHU_FG_EVEN_FOLLOW XIAOHU_FG_EVEN_SHOW XIAOHU_FG_EVEN_SHOW_MULTI XIAOHU_FG_EVEN_SHOW_QUICK XIAOHU_FG_EVEN_SHOW_VSYNC XIAOHU_GI_FRESH XIAOHU_REFL_RAYS_HIGH XIAOHU_BUS_BESIDE XIAOHU_EMPTY_INTERFACE XIAOHU_FILL_WAITS XIAOHU_LANES XIAOHU_LANE_GUARD XIAOHU_LONG_FIRST XIAOHU_SHADER_REPLACE_MATCH XIAOHU_TUNE
+XIAOHU_CLEAR_BARS_ONLY XIAOHU_SECOND_QUEUE XIAOHU_BARRIER_NO_ACCESS_FULL XIAOHU_LINEAR_SHADOW_ATLAS XIAOHU_BUILDS_BESIDE XIAOHU_FG_BESIDE XIAOHU_FG_EVEN_AHEAD XIAOHU_FG_HOLD XIAOHU_HOLD_RULE XIAOHU_LIMIT_AT_TICK XIAOHU_LET_GO_JOINED XIAOHU_LIST_WORDS XIAOHU_MESH_FLAT XIAOHU_USER_TABLE_HOT XIAOHU_SHIFT_WORDS XIAOHU_QUEUE_BESIDE XIAOHU_GI_FILL_FAST XIAOHU_GI_FILL_SKIP XIAOHU_TWIN_ONE_PLANE XIAOHU_DEPTH_UPSCALE_LAZY XIAOHU_DEPTH_COPY_LISTS XIAOHU_DEPTH_COPY_DIRECT XIAOHU_BRAIN XIAOHU_BRAIN_PARTS XIAOHU_BRAIN_NEURAL XIAOHU_TICK_TRACE XIAOHU_SKIP_HIDDEN XIAOHU_FRESH_AUTOSAVE XIAOHU_FRESH_AUTOSAVE_MINUTES XIAOHU_FRESH_AUTOSAVE_AT_START XIAOHU_UNSEEN_WHERE XIAOHU_UNSEEN_CHECK XIAOHU_TIGHT_WHERE XIAOHU_TIGHT_CHECK XIAOHU_CONSOLE_PACE XIAOHU_SAVED_PLACE XIAOHU_FAST_DETAIL XIAOHU_LOAD_GOVERNOR XIAOHU_PRESET_KEY XIAOHU_ROAD_AHEAD XIAOHU_FUSE_GROUPS XIAOHU_REPLACE_CANDIDATES XIAOHU_AMBIENT_ROOM_NEAR XIAOHU_FG_AUTO XIAOHU_FG_EVEN_ALL XIAOHU_FG_EVEN_KEEP XIAOHU_FG_EVEN_MVFG XIAOHU_FG_EVEN_MISSED XIAOHU_FG_EVEN_FOLLOW XIAOHU_FG_EVEN_SHOW XIAOHU_FG_EVEN_SHOW_MULTI XIAOHU_FG_EVEN_SHOW_QUICK XIAOHU_FG_EVEN_SHOW_VSYNC XIAOHU_GI_FRESH XIAOHU_GI_HOLD XIAOHU_COLOR_FILTER XIAOHU_HAIR_TABLE_SNAPSHOT XIAOHU_HAIR_TABLE_CHECK XIAOHU_REFL_RAYS_HIGH XIAOHU_BUS_BESIDE XIAOHU_EMPTY_INTERFACE XIAOHU_FILL_WAITS XIAOHU_LANES XIAOHU_LANE_GUARD XIAOHU_LONG_FIRST XIAOHU_SHADER_REPLACE_MATCH XIAOHU_TUNE
 XIAOHU_DIAG_HLE_CALLS XIAOHU_DIAG_MAINWAKE XIAOHU_DIAG_P1_OPS XIAOHU_DIAG_PAGING
 XIAOHU_VIS_AUDIT XIAOHU_DIAG_PSO_FIRST XIAOHU_DIAG_THINQUEUE XIAOHU_DIAG_TOPOLOGY XIAOHU_FPS_CAP
 XIAOHU_FRAME_GENERATION XIAOHU_FRAME_INTERVAL_MS XIAOHU_FRAME_INTERVAL_US XIAOHU_FRAME_RATE
+XIAOHU_FEW_CORES_FIRST XIAOHU_FEW_CORES_DRIVER XIAOHU_FEW_CORES_WAITS XIAOHU_FEW_CORES_LOCKS XIAOHU_FEW_CORES_THREADS XIAOHU_D3D_BG_WATCH
 XIAOHU_HITCH_EXPLAIN XIAOHU_HOME XIAOHU_HW_RT XIAOHU_HYBRID_JOB_ROOM XIAOHU_INTEL_CMD_SIG_UNLOCK XIAOHU_INTEL_COPY_GUARD
+XIAOHU_BACKGROUND_BUDGET
 XIAOHU_INTEL_IGC_LOCK XIAOHU_INTEL_MAX_CS_DXIL_KB XIAOHU_INTEL_MESH_REST
-XIAOHU_TEX_LEND XIAOHU_TEX_WORKER_ROOM XIAOHU_BORDERLESS_FOLLOW XIAOHU_BORDERLESS_FOLLOW_CORNER XIAOHU_RELAY_FETCH_TRIM XIAOHU_IDLE_RELEASE_APART XIAOHU_RELEASE_OVERFLOW_APART XIAOHU_PLACED_FREE_UNLOCKED XIAOHU_WC_HEAP_APART XIAOHU_PAGER_COMMIT_APART XIAOHU_CARD_CLOCK_LEAN XIAOHU_TEARING_REFUSALS XIAOHU_SESSION_END XIAOHU_MINIMISED_FPS XIAOHU_LOADING_FPS XIAOHU_FULL_POOL_GUARD XIAOHU_PHONE_LIGHT XIAOHU_HANDBRAKE_PROMPTS XIAOHU_COVER_FOLLOW XIAOHU_CLIP_REAL_PIXELS XIAOHU_SL_SAME_CARD XIAOHU_DLSS_NR XIAOHU_DLSS_NR_SCALE
+XIAOHU_FEW_CORES XIAOHU_TITLE_ENDS XIAOHU_TITLE_LOOKS XIAOHU_REFLECTED XIAOHU_REFLEX_FEED XIAOHU_REFLEX_FEED_STAYS XIAOHU_WORLD_ON_TIME XIAOHU_RAY_SCENE_REST XIAOHU_QUEUE_TURN XIAOHU_AIM_RANGE XIAOHU_UPSCALE_SANITIZE XIAOHU_TEX_LEND XIAOHU_TEX_WORKER_ROOM XIAOHU_BORDERLESS_FOLLOW XIAOHU_BORDERLESS_FOLLOW_CORNER XIAOHU_RELAY_FETCH_TRIM XIAOHU_IDLE_RELEASE_APART XIAOHU_RELEASE_OVERFLOW_APART XIAOHU_PLACED_FREE_UNLOCKED XIAOHU_WC_HEAP_APART XIAOHU_PAGER_COMMIT_APART XIAOHU_CARD_CLOCK_LEAN XIAOHU_TEARING_REFUSALS XIAOHU_SESSION_END XIAOHU_MINIMISED_FPS XIAOHU_LOADING_FPS XIAOHU_FULL_POOL_GUARD XIAOHU_PHONE_LIGHT XIAOHU_HANDBRAKE_PROMPTS XIAOHU_COVER_FOLLOW XIAOHU_CLIP_REAL_PIXELS XIAOHU_SL_SAME_CARD XIAOHU_DLSS_NR XIAOHU_DLSS_NR_SCALE
 XIAOHU_INTEL_NO_BACKGROUND_WORK XIAOHU_INTEL_SINGLE_SUBMIT XIAOHU_LOG XIAOHU_LOG_FILE
-XIAOHU_MENU_ARGS XIAOHU_NO_MODS XIAOHU_REFLEX XIAOHU_REPORT_DIAGNOSTICS XIAOHU_TEARING XIAOHU_POOL_MAKE_APART XIAOHU_OWNED_UPLOAD_SLOTS
-XIAOHU_TEST_VENDOR XIAOHU_UPSCALER XIAOHU_VIEW_MENU XIAOHU_VSYNC' -split '\s+'
+XIAOHU_MENU_ARGS XIAOHU_NO_MODS XIAOHU_PERFORMANCE_PRESET XIAOHU_REFLEX XIAOHU_REPORT_DIAGNOSTICS XIAOHU_TEARING XIAOHU_POOL_MAKE_APART XIAOHU_OWNED_UPLOAD_SLOTS
+XIAOHU_TEST_VENDOR XIAOHU_UPSCALER XIAOHU_VIEW_MENU XIAOHU_VSYNC XIAOHU_WEAK_CPU' -split '\s+'
 $reportSettingNames = 'aniso_16 display_mode dlss_nr dlss_rr_shadows draw_scale film_grain frame_warp lens_flares load_tip
-even_frames steady_shadows reflection_rays room_light
+even_frames steady_shadows indoor_light radeon_fast color_filter reflection_rays room_light
 graphics_preset fg_by_load adaptive_frame neural_forecast skip_hidden phone_photos camera_suite tune_pc steady_fps fast_detail road_ahead console_pace fresh_autosave saved_place
 performance_preset reflection_calm screen_gradient shadow_sharpness skip_intro upscaler_stabilise view_menu vignette
 alpha_transmission antilag2 async_compute_enabled bvh_quality damage_models_enabled decal_quality
@@ -4133,7 +4145,8 @@ $script:sendReport = 'You need not change anything for this: send us this report
 # told together), What, Do. A number or a line of the log stands behind each; what only may be is said so.
 function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]$SysCardReset = $false, $Link = $null, [bool]$BarOff = $false) {
     $found = New-Object System.Collections.Generic.List[object]
-    $add = { param([double]$Rank, [string]$Key, [string]$What, [string]$Do) $found.Add([pscustomobject]@{ Rank = $Rank; Key = $Key; What = $What; Do = $Do }) }
+    # Cause: one word for a program that asks (Write-RunFacts); findings told together keep them all.
+    $add = { param([double]$Rank, [string]$Key, [string]$What, [string]$Do, [string]$Cause = '') $found.Add([pscustomobject]@{ Rank = $Rank; Key = $Key; What = $What; Do = $Do; Cause = $Cause }) }
     $times = { param($n) if ([int64]$n -eq 1) { 'once' } else { "$(([int64]$n).ToString('N0', $inv)) times" } }
     $w = if ($Run.News) { $Run.News } else { Get-RunNews @{ News = $null } }
     $minutes = Get-WorldMinutes $Run
@@ -4160,12 +4173,12 @@ function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]
         else { & $add 98 'drive' $say 'Check the drive the game lies on (its cable, and its Properties, Tools, Error checking), then copy the game to it anew or to another drive.' }
     }
     if ($refused -gt 0 -and -not ($reset -and $w.RefusedBeforeReset)) {
-        & $add 95 $memoryDo.Key "Windows refused the game memory $(& $times $refused), as it does when RAM and page file together are full. That can make long freezes." $memoryDo.Do
+        & $add 95 $memoryDo.Key "Windows refused the game memory $(& $times $refused), as it does when RAM and page file together are full. That can make long freezes." $memoryDo.Do 'memory'
     } elseif ($Run.CommitLow) {
-        & $add 90 $memoryDo.Key 'RAM and page file together were nearly full.' $memoryDo.Do
+        & $add 90 $memoryDo.Key 'RAM and page file together were nearly full.' $memoryDo.Do 'memory'
     }
     if ([int]$Run.FgUploadStutterBlocks -gt 0) {
-        & $add 82 'close' "The PC was short of free memory: $(& $times $Run.FgUploadStutterBlocks) in play a picture took over 150 ms (the longest $([int][math]::Round([double]$Run.FgUploadStutterMaxMs)) ms) while the game waited for new memory." $script:closePrograms
+        & $add 82 'close' "The PC was short of free memory: $(& $times $Run.FgUploadStutterBlocks) in play a picture took over 150 ms (the longest $([int][math]::Round([double]$Run.FgUploadStutterMaxMs)) ms) while the game waited for new memory." $script:closePrograms 'memory'
     }
     # What other programs hold is told only beside a shortage: alone it harms nobody.
     if ($other.High -and ($refused -gt 0 -or $Run.CommitLow -or [int]$Run.FgUploadStutterBlocks -gt 0)) {
@@ -4181,11 +4194,11 @@ function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]
     $named = $false
     if ($long) {
         if (& $some $long.Others) {
-            & $add (60 + 20.0 * $long.Others / $long.N) 'close' "Your processor was full $(& $ofLong $long.Others), much of it with other programs or Windows itself." $script:closePrograms
+            & $add (60 + 20.0 * $long.Others / $long.N) 'close' "Your processor was full $(& $ofLong $long.Others), much of it with other programs or Windows itself." $script:closePrograms 'others'
             $named = $true
         } elseif ($othersMean -and (& $some ($long.Others + $long.Unnamed)) -and $long.N -ge 10) {
             # They hold it in every frame, so the log names no single frame after them.
-            & $add 70 'close' "In the $($long.N) long frames (short freezes) your processor was as good as full, and on average $([int][math]::Round($held.Rest)) of its $($held.Of) threads worked for other programs or Windows, not for the game." $script:closePrograms
+            & $add 70 'close' "In the $($long.N) long frames (short freezes) your processor was as good as full, and on average $([int][math]::Round($held.Rest)) of its $($held.Of) threads worked for other programs or Windows, not for the game." $script:closePrograms 'others'
             $named = $true
         }
     }
@@ -4193,20 +4206,20 @@ function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]
     # The card's memory. (Less allowed than the card has is no harm while the game stays inside it.)
     if ([int]$w.RescueStops + [int]$w.RescueWaits -gt 0) {
         $step = Get-LighterStep $Run 'memory'
-        & $add 85 $step.Key "The graphics card's memory was too small for what the game had to load: $(& $times ($w.RescueStops + $w.RescueWaits)) it had to be given more room to go on. Things can appear late." $step.Do
+        & $add 85 $step.Key "The graphics card's memory was too small for what the game had to load: $(& $times ($w.RescueStops + $w.RescueWaits)) it had to be given more room to go on. Things can appear late." $step.Do 'card-memory'
     }
     if ($card.Over) {
         $much = "$(if ([int]$Run.VramPeakMB -gt 0 -and $card.MinBudgetMB -gt 0) { " (up to $(Format-CommitSize $Run.VramPeakMB) used, down to $(Format-CommitSize $card.MinBudgetMB) allowed by Windows)" })"
         $cost = if ($speed -and $speed.Cost -ge 1.08) { " A frame took $([int][math]::Round(100.0 * ($speed.Cost - 1.0)))% longer then than at other times of this run with as much to draw." } else { '' }
         $asked = if ($Run.InEffectMemory -and "$($Run.InEffectMemory['stream_budget'])" -match '^(\d+) MB \(environment') { [int]$Matches[1] } else { 0 }
         if ($card.Shrunk) {
-            & $add 72 'close' "The graphics card's memory was full$much. The card has $(Format-CommitSize $card.SizeMB): Windows gives the game less when other programs use the card too.$cost" $script:closePrograms
+            & $add 72 'close' "The graphics card's memory was full$much. The card has $(Format-CommitSize $card.SizeMB): Windows gives the game less when other programs use the card too.$cost" $script:closePrograms 'card-memory'
         } elseif ($asked -gt 2500 -and $card.SizeMB -gt 0 -and $card.SizeMB -lt 8704) {
             # (What the 8 GB profile sets by itself is 2,500 MB.)
-            & $add 72 'stream budget' "The graphics card's memory was full$much.$cost Your settings give streamed textures $asked MB of it, more than this card has room for." 'Take the line XIAOHU_STREAM_BUDGET out of victory-settings.txt.'
+            & $add 72 'stream budget' "The graphics card's memory was full$much.$cost Your settings give streamed textures $asked MB of it, more than this card has room for." 'Take the line XIAOHU_STREAM_BUDGET out of victory-settings.txt.' 'card-memory'
         } else {
             $step = Get-LighterStep $Run 'memory'
-            & $add 72 $step.Key "The graphics card's memory was full$much.$cost" $step.Do
+            & $add 72 $step.Key "The graphics card's memory was full$much.$cost" $step.Do 'card-memory'
         }
     }
 
@@ -4236,7 +4249,7 @@ function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]
         if ($cardLong) { $say += "The game waited for the graphics card $(& $ofLong $long.Card)." }
         if ($slowCard) { $say += "The graphics card was fully busy in $([int][math]::Round(100.0 * $busyShare))% of the time, at $($fps.ToString('0', $inv)) rendered frames a second. It cannot do more with these settings." }
         elseif ($cardSets) { $say += "The graphics card sets the pace: the game waited for it at $($speed.Fps.ToString('0', $inv)) rendered frames a second." }
-        & $add $(if ($cardLong) { 60 + 20.0 * $long.Card / $long.N } else { 60 }) $step.Key ($say -join ' ') $step.Do
+        & $add $(if ($cardLong) { 60 + 20.0 * $long.Card / $long.N } else { 60 }) $step.Key ($say -join ' ') $step.Do $(if ($cardLong) { 'card' })
         if ($cardLong) { $named = $true }
     }
 
@@ -4272,7 +4285,7 @@ function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]
             elseif ($sh.MakingInWorld -or $sh.CompiledInPlay) { 'The game was still building shaders while you played. That makes short freezes, and things appear late.' }
             elseif ($sh.EndedBuilding) { "The game ended while it was still building shaders ($($Run.LastMakingPending) to go)." }
             else { 'The launcher''s shader build was not finished.' }
-        & $add $(if ($pipesLong) { 60 + 20.0 * $long.Made / $long.N } else { 64 }) 'shaders' $say 'Press Prepare shaders in the launcher and let it run to its end once.'
+        & $add $(if ($pipesLong) { 60 + 20.0 * $long.Made / $long.N } else { 64 }) 'shaders' $say 'Press Prepare shaders in the launcher and let it run to its end once.' 'shaders'
     }
 
     # How the picture gets to the screen.
@@ -4341,9 +4354,19 @@ function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]
     $told = New-Object System.Collections.Generic.List[object]
     foreach ($f in ($found | Sort-Object Rank -Descending)) {
         $same = $told | Where-Object { $_.Key -eq $f.Key } | Select-Object -First 1
-        if ($same) { $same.What += " $($f.What)" } else { $told.Add($f) }
+        if ($same) { $same.What += " $($f.What)"; $same.Cause = "$($same.Cause) $($f.Cause)".Trim() } else { $told.Add($f) }
     }
     return @($told | Select-Object -First 5)
+}
+
+# For the launcher's question after playing: how long the world was on the screen, and which of the causes it knows words for
+# the log proves (memory, card-memory, others, shaders, card: long frames that waited for it), the most important first. Numbers and those words only.
+function Write-RunFacts([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $run = Read-RunLog $Path
+    $causes = @(@(Get-PlayerFindings $run) | ForEach-Object { "$($_.Cause)" -split ' ' } | Where-Object { $_ } | Select-Object -Unique)
+    "minutes=$(([double]$(if ($run.World) { Get-WorldMinutes $run } else { 0.0 })).ToString('0.0', $inv))"
+    "causes=$($causes -join ' ')"
 }
 
 function Format-PlayerFindings($Findings) {
@@ -7255,12 +7278,12 @@ function Invoke-SelfTest {
                 Numbers = @('  long frames: 4 in 10.0 min, 160 ms lost: others 1 (40), card 0 (0), made 0 (0), unnamed 3 (120)', '  processor: of 16 threads game / rest 8.0 / 1.5 in long frames, 8.7 / 1.3 in all', '  textures landed in 10 ms: 1.2 in long frames, 1.1 in all',
                     '  over 100 ms: 1 told, the longest 131.9 ms, least free RAM then 6374 MB', '  screen: direct 590 s; presents waited 0 of 400', '  sound: dry 1x 20 ms, longest 80; decoder late 0x, cut 0x, PC busy 0%', '  lights: 12 to 240; gone and back 0x, most in a line 0',
                     '  views: highest slot 341782 of 606782, past the end 0; waiting at a submission: bodies 8192, culls 9523', "  loading: up to 33.5 s from SSD, 66% of the readers' time waiting for it") }
-            @{ Name = 'other programs'; Rows = @(& $nwLong @(0, 0, 14, 1) @(4.0, 12.0, 8.7, 1.3)); Want = @('1. Your processor was full in 14 of 15 long frames*Close other programs*') }
+            @{ Name = 'other programs'; Rows = @(& $nwLong @(0, 0, 14, 1) @(4.0, 12.0, 8.7, 1.3)); Causes = @('others'); Want = @('1. Your processor was full in 14 of 15 long frames*Close other programs*') }
             @{ Name = 'other programs always'; Rows = @(& $nwLong @(0, 0, 0, 99) @(4.0, 12.0, 6.8, 8.8)); Want = @('1. In the 99 long frames*12 of its 16 threads worked for other programs or Windows*Close other programs*') }
             @{ Name = 'few long frames in a long time'; Rows = @(& $nwLong @(0, 0, 4, 0) @(4.0, 12.0, 8.7, 1.3)); Want = @() }
-            @{ Name = 'shaders in long frames'; Rows = @(& $nwLong @(12, 0, 0, 3) @(8.0, 1.5, 8.7, 1.3) '2.0' '60.0'); Want = @('1. The game was still building shaders in 12 of 15 long frames*Prepare shaders*') }
+            @{ Name = 'shaders in long frames'; Rows = @(& $nwLong @(12, 0, 0, 3) @(8.0, 1.5, 8.7, 1.3) '2.0' '60.0'); Causes = @('shaders'); Want = @('1. The game was still building shaders in 12 of 15 long frames*Prepare shaders*') }
             @{ Name = 'shaders in play'; Rows = @(& $nwRow 100 'INFO xiaohu_gpu::host:   pipelines since the last line: in play: 0 from their blob (0.0 ms), 9 compiled (810.0 ms)'); Want = @('1. The game was still building shaders while you played.*Prepare shaders*') }
-            @{ Name = 'the card in long frames'; Rows = @(& $nwLong @(0, 12, 0, 3)); Want = @('1. The game waited for the graphics card in 12 of 15 long frames*upscaler setting*') }
+            @{ Name = 'the card in long frames'; Rows = @(& $nwLong @(0, 12, 0, 3)); Causes = @('card'); Want = @('1. The game waited for the graphics card in 12 of 15 long frames*upscaler setting*') }
             @{ Name = 'a slow card'; Rows = @(); Fps = '24.0'; Rt = 'yes'; Want = @('1. The graphics card was fully busy in 100% of the time, at 24 rendered frames a second.*Turn ray tracing off*') }
             @{ Name = 'a slow processor'; Rows = @(); Fps = '24.0'; Busy = 60; Want = @('1. Your processor and memory hold the game up more*in 100% of the looks, at 24 rendered*. Turn frame generation (2x) on*')
                 Numbers = @("  speed: the processor side limits; 41.7 ms at 4500 draws (4 looks); preparing 3.0 ms; card 60% busy, under 85% in 100%; over the card's budget in 0%") }
@@ -7281,9 +7304,9 @@ function Invoke-SelfTest {
                     (& $nwRow 2 'WARN xiaohu::amdnr: AMDNR: not loaded: the last 2 starts with it ended early')); Want = @()
                 Numbers = @("  AMDNR: found in the slot (a copy of the player's, not part of xiaohu): OptiScaler.dll named=true | not loaded: the last 2 starts with it ended early") }
             @{ Name = 'no resizable bar'; Rows = @(); Fps = '30.0'; Busy = 97; Bar = $true; Want = @('1. The graphics card sets the pace*at 30 rendered*', '2. Resizable BAR is off.*BIOS*') }
-            @{ Name = 'over the budget, slower then'; Rows = @(& $nwSwing); Want = @("1. The graphics card's memory was full*A frame took 25% longer then than at other times of this run*smaller output size*") }
+            @{ Name = 'over the budget, slower then'; Rows = @(& $nwSwing); Causes = @('card-memory'); Want = @("1. The graphics card's memory was full*A frame took 25% longer then than at other times of this run*smaller output size*") }
             @{ Name = 'our own long frames'; Rows = @(& $nwLong @(0, 0, 2, 40) @(5.0, 1.5, 8.7, 1.3) '0.0' '0.0' '9.0'); Want = @('1. The game had 42 long frames*nothing on your PC explains most of them. Many textures were loaded during them. You need not change anything*') }
-            @{ Name = 'refused memory'; Rows = @($nwPaid); Want = @('1. Windows refused the game memory 64 times*page file*'); Numbers = @('  upload memory: refused 0x; through the reserve 64x (120 MB, longest 191.0 ms); sent without 0x') }
+            @{ Name = 'refused memory'; Rows = @($nwPaid); Causes = @('memory'); Want = @('1. Windows refused the game memory 64 times*page file*'); Numbers = @('  upload memory: refused 0x; through the reserve 64x (120 MB, longest 191.0 ms); sent without 0x') }
             @{ Name = 'refused memory, others hold much'; Rows = @((& $nwNoBuffer 150 'Not enough memory resources are available to complete this operation. (0x8007000E)'), $nwCommit); Want = @('1. Windows refused the game memory 256 times*Other programs held about 27.3 GB of memory. Close other programs*') }
             @{ Name = 'refused after a reset only'; Rows = @($nwRemoved, (& $nwNoBuffer 601 'The GPU device instance has been suspended. (0x887A0005)')); Want = @('1. The graphics card stopped answering or was reset. The log alone does not say why. Send us this report*') }
             @{ Name = 'refused before a reset'; Rows = @((& $nwRow 599 'WARN xiaohu_gpu::upload_reserve: upload memory refused: a submission goes to the card without bytes its lists may read; it can draw wrong or hang the card times=512 number=21544'), $nwRemoved,
@@ -7336,6 +7359,7 @@ function Invoke-SelfTest {
             if ($c.CardMB) { $run.LogCardMB = $c.CardMB }
             $got = @(Format-PlayerFindings (Get-PlayerFindings $run 0 $null $false $c.Link ([bool]$c.Bar)) | Select-Object -Skip 1)
             $right = $got.Count -eq @($c.Want).Count
+            if ($c.Causes) { foreach ($cause in $c.Causes) { if (((@(Get-PlayerFindings $run 0 $null) | ForEach-Object { $_.Cause }) -join ' ') -notmatch "(^| )$cause( |$)") { $nwBad++; Write-Host "what the log proves, $($c.Name): the cause '$cause' is not named" } } }
             for ($i = 0; $right -and $i -lt $got.Count; $i++) { if ($got[$i] -notlike $c.Want[$i]) { $right = $false } }
             if (-not $right) { $nwBad++; Write-Host ("what the log proves, $($c.Name): " + $(if ($got.Count) { $got -join ' | ' } else { 'no finding' })) }
             $numbers = @(Format-NewsNumbers $run $c.Link)
@@ -7349,6 +7373,9 @@ function Invoke-SelfTest {
         if ($nwRep[1] -ne 'What we found (the most important first):' -or $nwRep[2] -notlike '1. *' -or $nwRep -notcontains 'Numbers for us:') { $nwBad++; Write-Host ('report of a new log: ' + (($nwRep | Select-Object -First 6) -join ' | ')) }
         $nwOld = @(Get-ReportLines (& $nwWrite 'report-old' @() '3.4.7' '24.0') '')
         if ($nwOld[1] -ne 'What we found (known causes, in plain words):' -or $nwOld[2] -notlike '- Graphics card at 100%:*' -or $nwOld -contains 'Numbers for us:') { $nwBad++; Write-Host ('report of an old log: ' + (($nwOld | Select-Object -First 6) -join ' | ')) }
+        # What the launcher asks for: minutes with the world on the screen, and the causes as single words.
+        $nwFacts = @(Write-RunFacts (& $nwWrite 'facts' @(& $nwLong @(0, 0, 14, 1) @(4.0, 12.0, 8.7, 1.3)))) -join ';'
+        if ($nwFacts -notmatch '^minutes=\d+\.\d;causes=others$' -or @(Write-RunFacts '').Count) { $nwBad++; Write-Host "the facts for the launcher: $nwFacts" }
         # Other programs' DLLs in the game: those of the list, once each, and nothing else a line may hold.
         $nwHead = "INFO xiaohu_gpu::picturewatch: other programs' modules in the game's process:"
         $nwIn = @(Get-ReportLines (& $nwWrite 'report-guests' @(
@@ -7400,5 +7427,6 @@ function Invoke-SelfTest {
 }
 
 if ($SelfTest) { Invoke-SelfTest }
+if ($Facts) { try { Write-RunFacts $Log } catch { }; exit 0 }
 try { $null = Invoke-Report } catch { Write-Host 'The report could not be made.' }
 exit 0

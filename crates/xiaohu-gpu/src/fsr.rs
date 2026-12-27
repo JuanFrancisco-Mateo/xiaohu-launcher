@@ -346,19 +346,39 @@ pub fn ready() -> bool {
 }
 
 /// The newest major version of FSR to run (`XIAOHU_FSR_VERSION`): 3 for `3` and `3.1`, `None` for
-/// the newest AMD's runtime offers this card, which is the default.
+/// the newest AMD's runtime offers this card, which is the default. `card`: 3 on a Radeon before
+/// the RX 9000, whose cards have no units of their own for FSR 4's network: it takes an
+/// RX 7800 XT about 2 ms at 2560x1440 (AMD's figure), FSR 3.1 a fraction of that.
 fn newest_major() -> Option<u32> {
     static NEWEST: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *NEWEST.get_or_init(|| {
-        let asked = env_var("VICTORY_FSR_VERSION", "XIAOHU_FSR_VERSION")?;
-        let newest = newest_major_of(&asked);
-        tracing::info!(asked, newest_major = ?newest, "FSR: version asked for (XIAOHU_FSR_VERSION: 3.1, or auto)");
+        let Some(asked) = env_var("VICTORY_FSR_VERSION", "XIAOHU_FSR_VERSION") else {
+            return crate::amdgen::fsr_3_by_itself().then_some(3);
+        };
+        let newest = newest_major_on(&asked, radeon_before_rdna4());
+        tracing::info!(asked, newest_major = ?newest, "FSR: version asked for (XIAOHU_FSR_VERSION: 3.1, card, or auto)");
         newest
     })
 }
 
 fn newest_major_of(asked: &str) -> Option<u32> {
     matches!(asked.trim(), "3" | "3.1").then_some(3)
+}
+
+/// [`newest_major_of`] with `card`, which goes by whether the card is a Radeon before the RX 9000.
+fn newest_major_on(asked: &str, before_rdna4: bool) -> Option<u32> {
+    if asked.trim().eq_ignore_ascii_case("card") {
+        return before_rdna4.then_some(3);
+    }
+    newest_major_of(asked)
+}
+
+/// Whether the host's card is a Radeon of a generation before the RX 9000. One of a generation
+/// not known here is not: it may be newer.
+fn radeon_before_rdna4() -> bool {
+    use crate::amdgen::{AmdGen, generation};
+    xiaohu_shader::emit::host_is_amd()
+        && generation(crate::amdgen::host_device_id()).is_some_and(|g| g != AmdGen::Rdna4)
 }
 
 /// The versions to try, in order: the one picked, and behind an FSR 4 the newest FSR 3 there is.
@@ -1066,7 +1086,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 d.pre_exposure = pre_exposure;
             }
             let sanitized_color = host[0].and_then(|c| {
-                crate::upscale_sanitize::record(list, state, c, title.render, d.pre_exposure, "FSR")
+                crate::upscale_sanitize::record(list, state, c, host[3], title.render, d.pre_exposure, "FSR")
             });
             if let Some(clean) = sanitized_color.as_ref() {
                 d.resources[0] = ffx::resource(clean, ffx::STATE_COMPUTE_READ);
@@ -1175,6 +1195,9 @@ mod tests {
         for other in ["auto", "4", "", "2"] {
             assert_eq!(newest_major_of(other), None, "{other}");
         }
+        // `card`: 3.1 on a Radeon before the RX 9000 and nowhere else.
+        assert_eq!((newest_major_on(" Card ", true), newest_major_on("card", false)), (Some(3), None));
+        assert_eq!((newest_major_on("auto", true), newest_major_on("3.1", false)), (None, Some(3)));
         let offered = [(7, "4.1.2".to_owned()), (4, "3.1.6".to_owned()), (2, "2.3.4".to_owned())];
         for keep in [false, true] {
             assert_eq!(to_try(&offered, None, keep), [(7, "4.1.2"), (4, "3.1.6")]);

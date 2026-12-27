@@ -129,8 +129,8 @@ pub(super) fn idle(last: Option<LastInput>, held: u8, lying: u8) -> u8 {
     lying | untouched
 }
 
-/// One pad's motor levels: low frequency, high frequency.
-type Levels = (u16, u16);
+/// One pad's motor speeds: body (low, high) and triggers (left, right).
+type Levels = super::Motors;
 
 /// What the title asked of one pad's motors last, and what the host was told.
 #[derive(Clone, Copy, Default)]
@@ -163,9 +163,9 @@ impl Motors {
 mod tests {
     use super::*;
 
-    const STOP: Levels = (0, 0);
-    const SHOT: Levels = (9_000, 40_000);
-    const ROAD: Levels = (3_000, 0);
+    const STOP: Levels = Levels::body(0, 0);
+    const SHOT: Levels = Levels::body(9_000, 40_000);
+    const ROAD: Levels = Levels::body(3_000, 0);
 
     #[test]
     fn only_a_pad_with_nothing_held_is_idle_and_only_beside_the_keyboard_and_mouse() {

@@ -775,5 +775,87 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     },
     Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x798, to: 0x79c,
         words: &[0x9304_0D0C] }, // s_mul_i32 s4, s12, s13 (the list stride)
+    // PS_light_proxy_conservative (5ad3a82b1c3cc63a) writes which lights reach which tile of the light grid that
+    // glass and other see-through things are lit by. It is drawn over the outline of each light, one pixel for a
+    // tile of the picture. The vertex programs beside it (`vs_*_light_proxy_conservative`) place the outline by the
+    // picture's true size: width / (tiles * tile size), from +0x44 of the view's constants and +0x50c, +0x518 of the
+    // grid's. This one took a tile's edges as x / tiles. The two agree only where the size is a multiple of the tile's:
+    // at 1706 x 960 (2560 x 1440 with an upscaler at two thirds) they are 21 pixels apart at the right edge, so a
+    // light was left out of tiles it reaches: dark triangles on glass.
+    //
+    // Here the edges are x * tile size / size, from the same constants. The words are the title's, moved up over the
+    // six it begins with, which do nothing, but for those marked. A tile that reaches past the picture ends at its
+    // edge, as it did.
+    Code { len: 47232, fnv: 0xe7e7_54db_dba2_9163, every_host: true, from: 0x0, to: 0xf4,
+        words: &[
+            0xBFA0_0003,              // s_inst_prefetch 3
+            0xBEB0_0309,              // s_mov_b32 s48, s9
+            0xBEB1_0380,              // s_mov_b32 s49, 0
+            0xBE89_0380,              // s_mov_b32 s9, 0
+            0xF408_0818, 0xFA00_0000, // s_load_dwordx4 s[32:35], s[48:49], 0
+            0xF408_0418, 0xFA00_0060, // s_load_dwordx4 s[16:19], s[48:49], 0x60 (the view)
+            0xF408_0704, 0xFA00_00A0, // s_load_dwordx4 s[28:31], s[8:9], 0xa0
+            0xF40C_0004, 0xFA00_0140, // s_load_dwordx8 s[0:7], s[8:9], 0x140
+            0xF408_0A04, 0xFA00_0040, // s_load_dwordx4 s[40:43], s[8:9], 0x40
+            0xF408_0504, 0xFA00_0080, // s_load_dwordx4 s[20:23], s[8:9], 0x80 (the grid)
+            0x7E00_0F02,              // v_cvt_u32_f32 v0, v2
+            0xBEFC_030A,              // s_mov_b32 m0, s10
+            0x7E04_02FF, 0x0000_0400, // v_mov_b32 v2, 0x400
+            0xC8A2_0002,              // v_interp_mov_f32 v40, p0, attr0.x
+            0x7E02_0F03,              // v_cvt_u32_f32 v1, v3
+            0x7E0C_0D00,              // v_cvt_f32_u32 v6, v0 (the tile's column)
+            0xBE8A_047E,              // s_mov_b64 s[10:11], exec
+            0x7E08_0D01,              // v_cvt_f32_u32 v4, v1 (its row)
+            0x060A_0CF2,              // v_add_f32 v5, 1.0, v6
+            0x0616_08F2,              // v_add_f32 v11, 1.0, v4
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            0xF428_0308, 0xFA00_0028, // s_buffer_load_dwordx4 s[12:15], s[16:19], 0x28
+            0xF428_0908, 0xFA00_0010, // s_buffer_load_dwordx4 s[36:39], s[16:19], 0x10
+            0xF424_0B08, 0xFA00_0044, // new: s_buffer_load_dwordx2 s[44:45], s[16:19], 0x44 (width, height)
+            0xF428_0408, 0xFA00_001C, // s_buffer_load_dwordx4 s[16:19], s[16:19], 0x1c
+            0xE000_2000, 0x800A_1A02, // buffer_load_format_x v26, v2, s[40:43], 0 idxen
+            0xF428_060A, 0xFA00_050C, // s_buffer_load_dwordx4 s[24:27], s[20:23], 0x50c (tiles x, y, z, tile size)
+            0xF000_1308, 0x0000_1000, // image_load v[16:17], v[0:1], s[0:7] dmask:0x3
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            0x7E4C_0C1B,              // new: v_cvt_f32_u32 v38, s27 (v38 is loaded only below)
+            0x7E0E_562C,              // changed: v_rcp_iflag_f32 v7, s44 (was one over s24)
+            0x7E04_562D,              // changed: v_rcp_iflag_f32 v2, s45 (was one over s25)
+            0x7E48_0C1A,              // v_cvt_f32_u32 v36, s26
+            0x0E0E_0F26,              // new: v_mul_legacy_f32 v7, v38, v7
+            0x0E04_0526,              // new: v_mul_legacy_f32 v2, v38, v2
+            0x7E3A_5724,              // v_rcp_iflag_f32 v29, v36
+            0x0E58_0F06,              // v_mul_legacy_f32 v44, v6, v7 (left edge)
+            0xD507_802A, 0x0002_0F05, // v_mul_legacy_f32 v42, v5, v7 clamp (right edge; the clamp is new)
+            0xE030_200C, 0x8008_0728, // buffer_load_dword v7, v40, s[32:35], 0 idxen offset:12
+            0x0E56_0504,              // v_mul_legacy_f32 v43, v4, v2 (upper edge)
+            0xD507_8029, 0x0002_050B, // v_mul_legacy_f32 v41, v11, v2 clamp (lower edge; the clamp is new)
+            0xE034_2080, 0x8008_2628, // buffer_load_dwordx2 v[38:39], v40, s[32:35], 0 idxen offset:128
+        ],
+    },
+    // The reflections' ray hit program (f0c91b4d2578f5bf), on hosts that run its translation
+    // (non-NVIDIA cards by default; NVIDIA takes `shaders/replace`, which has the same change).
+    // Nine places fade a reflection out by a noise per pixel shifted by the frame number, s48,
+    // of which the title keeps the last three bits: eight patterns, over and over. The camera's
+    // own shift per frame repeats every 8, 14, 18, 24 or 32 frames (by the upscaler's mode),
+    // so a point of the picture met one pattern of the eight, or four, and the fade stood as
+    // grain. Each takes the whole number; its last eight bits are kept a step later.
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x32ac, to: 0x32b0,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3368, to: 0x336c,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3428, to: 0x342c,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3690, to: 0x3694,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x374c, to: 0x3750,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x37fc, to: 0x3800,
+        words: &[0xBE97_0330] }, // s_mov_b32 s23, s48 (s_and_b32 s23, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x39c8, to: 0x39cc,
+        words: &[0xBE94_0330] }, // s_mov_b32 s20, s48 (s_and_b32 s20, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3a84, to: 0x3a88,
+        words: &[0xBE94_0330] }, // s_mov_b32 s20, s48 (s_and_b32 s20, s48, 7)
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, every_host: true, from: 0x3b34, to: 0x3b38,
+        words: &[0xBE84_0330] }, // s_mov_b32 s4, s48 (s_and_b32 s4, s48, 7)
 ]
 }

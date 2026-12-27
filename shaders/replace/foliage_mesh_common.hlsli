@@ -1315,16 +1315,14 @@ void main(
         }
     }
 
-    if (int(packedIndir) > -1)
-    {
-        instEntryIdx = packedIndir >> 16u;
-        meshletIdx   = packedIndir & 0xffffu;
-    }
-    else
-    {
-        instEntryIdx = (meshletCount != 0u) ? (linearIdx / meshletCount) : 0u;
-        meshletIdx   = (meshletCount != 0u) ? (linearIdx % meshletCount) : 0u;
-    }
+    // Divided in every case, then chosen: the driver of the RTX 4070 gets the division wrong for some
+    // waves when it stands inside the branch, and whole groups showed another plant or none.
+    uint divisor = max(meshletCount, 1u);
+    uint wholeIdx = select(meshletCount != 0u, linearIdx / divisor, 0u);
+    uint restIdx  = select(meshletCount != 0u, linearIdx % divisor, 0u);
+    bool noEntry  = int(packedIndir) < 0;
+    instEntryIdx = select(noEntry, wholeIdx, packedIndir >> 16u);
+    meshletIdx   = select(noEntry, restIdx, packedIndir & 0xffffu);
 #endif
 
     uint2 mHdr = raw_u2(meshletBuf, 12u + (meshletIdx << 4u));

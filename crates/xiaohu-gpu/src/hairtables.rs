@@ -1,5 +1,5 @@
-//! Opt-in recording-time snapshotting of hair colour lookup table uploads
-//! (`XIAOHU_HAIR_TABLE_SNAPSHOT`, alias `VICTORY_HAIR_TABLE_SNAPSHOT`, default OFF).
+//! Recording-time snapshotting of hair colour lookup table uploads
+//! (`XIAOHU_HAIR_TABLE_SNAPSHOT`, alias `VICTORY_HAIR_TABLE_SNAPSHOT`, default ON; `0` turns it off).
 //!
 //! Each frame the title populates two small colour-table textures from a staging
 //! buffer whose rows can be overwritten before command-list submission (most
@@ -8,6 +8,11 @@
 //! texture objects at root table 0 offsets `31 * 32` and `32 * 32`, and
 //! subsequent buffer-to-texture footprint copies into either texture are
 //! snapshotted on the recording thread before the source rows are reused.
+//!
+//! What it can cost: the programs read a table at column 0..=63 (`v13 & 48 | min(v12, 14)`, and one to the
+//! right; `1c8165626a581de4` at 0x810-0x1000) and at a row of eight bits (0xfe4), so a table has at most
+//! 64 x 256 texels, 64 KiB at four bytes each, however many people there are. A copy above
+//! [`MOST_BYTES`] is not one of these and is read at submission as ever. [`took`] keeps count.
 
 use std::sync::Mutex;
 use std::sync::atomic::{
@@ -43,7 +48,15 @@ struct TrackedTables {
 }
 
 static TABLES: TrackedTables = TrackedTables::new();
-static SNAPSHOT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// A copy of more bytes than this is not a hair colour table's.
+pub(crate) const MOST_BYTES: u64 = 1 << 20;
+
+/// Copies taken at the recording, their bytes, the longest one in nanoseconds, and (with
+/// `XIAOHU_HAIR_TABLE_CHECK=1`) those whose rows held something else when the list was replayed.
+static COPIES: AtomicU64 = AtomicU64::new(0);
+static BYTES: AtomicU64 = AtomicU64::new(0);
+static LONGEST_NS: AtomicU64 = AtomicU64::new(0);
+static CHANGED: AtomicU64 = AtomicU64::new(0);
 
 impl TrackedTables {
     const fn new() -> Self {
@@ -97,7 +110,7 @@ pub(crate) fn is_hair_resolve(hash: &str) -> bool {
     RESOLVE_HASHES.iter().any(|&h| h.eq_ignore_ascii_case(hash))
 }
 
-/// Updates the tracked hair colour table textures when `XIAOHU_HAIR_TABLE_SNAPSHOT=1`.
+/// Updates the tracked hair colour table textures, unless `XIAOHU_HAIR_TABLE_SNAPSHOT=0`.
 pub(crate) fn note_with(read_views: impl FnMut() -> [Option<View>; 2]) {
     if !crate::perf_flags::hair_table_snapshot() {
         return;
@@ -116,25 +129,54 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
-/// Returns `true` if a copy into `resource` (when `dst_is_footprint == false`)
-/// targets a tracked hair colour table and `XIAOHU_HAIR_TABLE_SNAPSHOT=1`.
+/// Returns `true` if a copy of `bytes` bytes into `resource` (when `dst_is_footprint == false`)
+/// targets a tracked hair colour table, unless `XIAOHU_HAIR_TABLE_SNAPSHOT=0`.
 #[inline]
-pub(crate) fn should_snapshot(dst_is_footprint: bool, resource: usize) -> bool {
-    if dst_is_footprint || !crate::perf_flags::hair_table_snapshot() {
-        return false;
+pub(crate) fn should_snapshot(dst_is_footprint: bool, resource: usize, bytes: Option<u64>) -> bool {
+    !dst_is_footprint
+        && crate::perf_flags::hair_table_snapshot()
+        && TABLES.holds(resource)
+        && bytes.is_some_and(|n| n <= MOST_BYTES)
+}
+
+/// Counts a copy taken at the recording: `bytes` read since `began`. Told at the first, the tenth, the
+/// hundredth and so on.
+pub(crate) fn took(bytes: u64, began: std::time::Instant) {
+    let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let longest = LONGEST_NS.fetch_max(ns, Relaxed).max(ns);
+    let all = BYTES.fetch_add(bytes, Relaxed) + bytes;
+    let copies = COPIES.fetch_add(1, Relaxed) + 1;
+    if told(copies) {
+        tracing::info!(
+            copies,
+            bytes,
+            all_bytes = all,
+            longest_us = longest / 1000,
+            changed = CHANGED.load(Relaxed),
+            "hair colour tables: uploads read as the title records them (XIAOHU_HAIR_TABLE_SNAPSHOT)"
+        );
     }
-    let hit = TABLES.holds(resource);
-    if hit {
-        let count = SNAPSHOT_COUNT.fetch_add(1, Relaxed) + 1;
-        static LOGGED: std::sync::Once = std::sync::Once::new();
-        LOGGED.call_once(|| {
-            tracing::info!(
-                snapshots = count,
-                "XIAOHU_HAIR_TABLE_SNAPSHOT=1: snapshotting hair colour table uploads at recording"
-            );
-        });
+}
+
+/// `XIAOHU_HAIR_TABLE_CHECK=1`: what was kept against what the rows hold when the list is replayed. Only a
+/// table that differs would have flashed.
+pub(crate) fn compared(same: bool) {
+    if same {
+        return;
     }
-    hit
+    let changed = CHANGED.fetch_add(1, Relaxed) + 1;
+    if told(changed) {
+        tracing::info!(
+            changed,
+            copies = COPIES.load(Relaxed),
+            "hair colour tables: the title had written over the rows before the list was replayed; the right ones were kept"
+        );
+    }
+}
+
+/// 1, 10, 100 and so on.
+fn told(n: u64) -> bool {
+    n.checked_ilog10().is_some_and(|digits| n == 10u64.pow(digits))
 }
 
 /// When the bytes of a footprint copy are read.
@@ -174,6 +216,20 @@ mod tests {
         assert_eq!(fill(false, || true, || true), Fill::AtSubmission);
         // Any other copy asks nothing about its source.
         assert_eq!(fill(false, || false, || unreachable!()), Fill::AtSubmission);
+    }
+
+    #[test]
+    fn the_count_is_told_ever_more_rarely() {
+        let told: Vec<u64> = (0..=1000).filter(|&n| super::told(n)).collect();
+        assert_eq!(told, [1, 10, 100, 1000]);
+    }
+
+    #[test]
+    fn the_largest_table_there_can_be_is_taken() {
+        assert!(64 * 256 * 16 <= MOST_BYTES);
+        // Off or on, a copy out of a texture and one into anything else are left alone.
+        assert!(!should_snapshot(true, 0x100, Some(4096)));
+        assert!(!should_snapshot(false, 0, Some(4096)));
     }
 
     #[test]

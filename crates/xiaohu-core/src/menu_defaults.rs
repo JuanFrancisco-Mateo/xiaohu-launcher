@@ -7,8 +7,20 @@
 pub const FG_EVEN_SHOW: bool = true;
 /// "Steadier shadows on moving things" (`XIAOHU_GI_FRESH`).
 pub const GI_FRESH: bool = false;
-/// "Reflection rays" (`XIAOHU_REFL_RAYS_HIGH`): true is "more".
-pub const REFL_RAYS_HIGH: bool = false;
+/// "Calmer indoor light" (`XIAOHU_GI_HOLD`): 0 off, 1 metal only, 2 everything.
+pub const GI_HOLD: u8 = 0;
+/// "Faster on Radeon" (`XIAOHU_RADEON_FAST`, `apps/xiaohu` `amd_try.rs`), for each series of cards by itself: true
+/// is on where nobody has chosen, until the card was lost or a start ended with it (`radeon_fast_ended` in
+/// `xiaohu_gpu::dred_after_hang`). Every other Radeon is off.
+pub const RADEON_FAST_RX_6000: bool = true;
+pub const RADEON_FAST_RX_7000: bool = true;
+pub const RADEON_FAST_RX_9000: bool = true;
+/// FSR 3.1 where AMD's library also offers FSR 4 (`XIAOHU_FSR_VERSION` not set), for each series: true is 3.1.
+/// (With "Faster on Radeon" it is 3.1 on both, whatever stands here.)
+pub const FSR_3_ON_RX_6000: bool = false;
+pub const FSR_3_ON_RX_7000: bool = false;
+/// "Ray-traced reflections" (`XIAOHU_REFL_RAYS_HIGH`): 0 normal, 1 better, 2 best.
+pub const REFL_RAYS_HIGH: u8 = 0;
 /// "Window mode" on Automatic fills the screen on a monitor of the picture's own size too, so on every 16:9 one up to
 /// 4K (`XIAOHU_FLIP_COVER_EQUAL`). True also gives the menu's and the launcher's row their fuller words.
 pub const WINDOW_FILLS_SCREEN: bool = false;
@@ -26,10 +38,11 @@ pub const ROAD_AHEAD: bool = false;
 pub const CONSOLE_PACE: bool = false;
 /// "Stand where I saved (experimental)" (`XIAOHU_SAVED_PLACE`, `apps/xiaohu` `saved_place.rs`).
 pub const SAVED_PLACE: bool = false;
-/// "Quicker controls (experimental)" (`XIAOHU_BRAIN`, `xiaohu_gpu::brain`).
-pub const ADAPTIVE_FRAME: bool = false;
-/// "Neural forecast (experimental)" (`XIAOHU_BRAIN_NEURAL`, `xiaohu_gpu::brain`).
-pub const NEURAL_FORECAST: bool = false;
+/// "Quicker controls" (`XIAOHU_BRAIN`, `xiaohu_gpu::brain`). True is for every card but Intel's, where nobody has
+/// tried it: what counts is `xiaohu_gpu::brain::on_by_itself`, which the menu asks too.
+pub const ADAPTIVE_FRAME: bool = true;
+/// "Neural forecast" (`XIAOHU_BRAIN_NEURAL`, `xiaohu_gpu::brain`), by the same rule.
+pub const NEURAL_FORECAST: bool = true;
 /// "Skip what you can't see (experimental)" (`XIAOHU_SKIP_HIDDEN`, `xiaohu_gpu::brain`).
 pub const SKIP_HIDDEN: bool = false;
 /// "Tune for this PC (experimental)" (`XIAOHU_TUNE`, `xiaohu_gpu::tuner`).

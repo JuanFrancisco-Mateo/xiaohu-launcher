@@ -347,10 +347,30 @@ impl<T: Clone> HudlessState<T> {
         }
     }
 
+    /// Takes slot `idx` for the present about to be made. One taken earlier in
+    /// the same present (e.g. a title-picture hudless capture later replaced by
+    /// a stand-in draw) was drawn into as well, so it waits for the same signal
+    /// as this one ([`HudlessState::finish_signal`]).
     fn claim_slot(&mut self, idx: usize) -> T {
+        if let Some(prev) = self.pending_slot
+            && prev != idx
+            && prev < self.ring.len()
+        {
+            self.ring[prev].busy_until = QUARANTINED;
+        }
         self.next = (idx + 1) % self.ring.len();
+        self.hold_pending_slot();
         self.pending_slot = Some(idx);
         self.ring[idx].texture.clone()
+    }
+
+    /// Marks the slot drawn into and not signalled yet, if any, busy until the
+    /// next signal that succeeds.
+    fn hold_pending_slot(&mut self) {
+        if let Some(slot) = self.pending_slot.take().and_then(|i| self.ring.get_mut(i)) {
+            slot.busy_until = QUARANTINED;
+            slot.present_busy_until = QUARANTINED;
+        }
     }
 
     /// Moves all ring slots into `retired` when no draw/signal is in flight so
@@ -588,13 +608,13 @@ fn acquire_ring_texture(
                 if held.device_removed {
                     (None, created)
                 } else if held.size != size || held.format != format.0 || held.ring.is_empty() {
+                    held.hold_pending_slot();
                     let old: Vec<_> = held
                         .ring
                         .drain(..)
                         .map(|s| (s.texture, s.busy_until, s.present_busy_until))
                         .collect();
                     held.retired.extend(old);
-                    held.pending_slot = None;
                     held.generation = held.generation.saturating_add(1);
                     for t in created {
                         held.ring.push(RingSlot {
@@ -862,6 +882,99 @@ pub(crate) fn draw_ui(
     }
 }
 
+/// After [`draw_hudless`] and [`draw_ui`]: where the present has no interface
+/// alone to give and DLSS-G lays one over its frames all the same
+/// ([`State::needs_stand_in`]), the finished picture (`back`, in the state
+/// `at`) stands in for the frame without the interface, with an empty
+/// interface. The two still make up the back buffer, as NVIDIA's guide asks
+/// (`Final = UI + (1 - alpha) x Hudless`, alpha 0 where there is no interface),
+/// and the option need not change: each change makes DLSS-G build its
+/// resources anew, two presents of about 300 ms each.
+///
+/// `one_picture`: the title presented no interface of its own. `panel`: one of
+/// the layer's shows that cannot be drawn into the interface.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_stand_in(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    size: [u32; 2],
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    back: &ID3D12Resource,
+    at: D3D12_RESOURCE_STATES,
+    one_picture: bool,
+    panel: bool,
+) {
+    if crate::hudless::is_off() || !ui_now() {
+        return;
+    }
+    let (apart, apart_before) = {
+        let ui = UI.lock().unwrap_or_else(|e| e.into_inner());
+        (ui.drawn.is_some(), !ui.ring.is_empty() && ui.format != 0)
+    };
+    let captured = HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).kind == Some(Bare::Copy);
+    let needed = STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .is_some_and(|state| state.needs_stand_in(apart, captured, apart_before));
+    if !needed {
+        return;
+    }
+    let Some(ui) = acquire_ring_texture(&UI, host, size, UI_FORMAT, "the interface alone") else { return };
+    let Some(bare) = acquire_ring_texture(&HUDLESS, host, size, format, "the frame without the interface") else { return };
+    record_stand_in(host, list, &bare, &ui, back, at);
+    for (ring, texture) in [(&HUDLESS, bare), (&UI, ui)] {
+        let displaced = ring.lock().unwrap_or_else(|e| e.into_inner()).drawn.replace((texture, size));
+        drop(displaced);
+    }
+    // Once for each of the reasons a run can have.
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    let reason = 1 << (u32::from(one_picture) | u32::from(panel) << 1 | u32::from(captured) << 2);
+    if SAID.fetch_or(reason, Relaxed) & reason == 0 {
+        tracing::info!(
+            one_picture,
+            panel,
+            captured,
+            "Streamline: a frame without an interface of its own: the finished picture and an empty interface tagged, DLSS Frame Generation goes on as it is (said once for each reason)"
+        );
+    }
+}
+
+/// Records on `list` a copy of `back` (in the state `at`, and left in it) into
+/// `bare`, and `ui` emptied; both of ours, at rest, and of `back`'s size.
+fn record_stand_in(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    bare: &ID3D12Resource,
+    ui: &ID3D12Resource,
+    back: &ID3D12Resource,
+    at: D3D12_RESOURCE_STATES,
+) {
+    const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let t = crate::host::transition;
+    // The back buffer's barrier stands last: left out where it is a copy's
+    // source already (the frame was read back for a screenshot).
+    let n = if at == D3D12_RESOURCE_STATE_COPY_SOURCE { 2 } else { 3 };
+    let before = [
+        t(bare, REST, D3D12_RESOURCE_STATE_COPY_DEST),
+        t(ui, REST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+        t(back, at, D3D12_RESOURCE_STATE_COPY_SOURCE),
+    ];
+    let after = [
+        t(bare, D3D12_RESOURCE_STATE_COPY_DEST, REST),
+        t(ui, D3D12_RESOURCE_STATE_RENDER_TARGET, REST),
+        t(back, D3D12_RESOURCE_STATE_COPY_SOURCE, at),
+    ];
+    // SAFETY: an open list of ours; live textures in the states named, `bare`
+    // of the back buffer's size and format.
+    unsafe {
+        list.ResourceBarrier(&before[..n]);
+        list.CopyResource(bare, back);
+        list.ClearRenderTargetView(host.rtv(0, Some(ui), None), &[0.0; 4], None);
+        list.ResourceBarrier(&after[..n]);
+    }
+}
+
 /// `XIAOHU_SL_UI` / `VICTORY_SL_UI` (default off): draws the interface planes
 /// alone into a ring texture and tags them as `BUFFER_UI_COLOR_AND_ALPHA` with
 /// user interface recomposition in `slDLSSGSetOptions`.
@@ -929,9 +1042,15 @@ fn ui_format() -> u32 {
     if held.ring.is_empty() { 0 } else { held.format as u32 }
 }
 
-/// Presents in a row with the interface tagged before DLSS-G is asked to
-/// lay it over the generated frames again.
+/// Presents in a row with the interface tagged before DLSS-G, generating
+/// already, is asked to lay it over the generated frames again.
 const RECOMPOSE_AFTER: u32 = 8;
+
+/// So many presents in a row whose interface the title drew into its picture,
+/// with the picture before it captured: DLSS-G then goes over to those
+/// captures, which keep the interface in place better than the finished
+/// picture ([`State::needs_stand_in`]), at the price of building anew once.
+const CAPTURES_IN_A_ROW: u32 = 600;
 
 /// Whether user interface recomposition is to be on, given the presents in
 /// a row the interface was tagged at (`run`, this one counted) and whether
@@ -2456,6 +2575,9 @@ struct State {
     recompose_eligible: bool,
     recompose_refused: bool,
     ui_run: u32,
+    /// Presents in a row whose interface the title drew into its picture,
+    /// captured before it ([`Bare::Copy`]).
+    captured_run: u32,
     last_rejected: Option<(bool, u32, bool, i32)>,
     /// The input copies tagged last: kept until a later present.
     kept: std::collections::VecDeque<Box<dyn std::any::Any + Send>>,
@@ -2561,6 +2683,8 @@ impl State {
     /// provider-accepted `recompose` state. If a disable after a UI gap is
     /// still pending (`self.recompose && !self.recompose_eligible`), eligibility
     /// remains `false` until the provider accepts a safe configuration.
+    /// While nothing is generated a first interface is enough: DLSS-G makes
+    /// its resources at the switch on in any case, and once then.
     fn note_ui_tag(&mut self, ui_tagged: bool) {
         if !ui_tagged {
             self.ui_run = 0;
@@ -2569,12 +2693,40 @@ impl State {
         }
         self.ui_run = self.ui_run.saturating_add(1);
         if !self.recompose || self.recompose_eligible {
-            self.recompose_eligible = wants_recomposition(self.ui_run, self.recompose_eligible);
+            self.recompose_eligible = !self.on || wants_recomposition(self.ui_run, self.recompose_eligible);
         }
     }
 
+    /// Notes a present's interface ([`State::note_ui_tag`]), but not of one
+    /// without inputs (`tagged`: a menu, a load): nothing is generated at it,
+    /// so it says nothing about the frames that are generated from.
+    fn note_present(&mut self, tagged: bool, ui_tagged: bool) {
+        if tagged {
+            self.note_ui_tag(ui_tagged);
+        }
+    }
+
+    /// The recomposition to ask for. Off, the one accepted last: DLSS-G keeps
+    /// its resources while it is off, and they are made for that one.
     fn desired_recompose(&self, on: bool) -> bool {
-        on && !self.recompose_refused && self.recompose_eligible
+        if on { !self.recompose_refused && self.recompose_eligible } else { self.recompose }
+    }
+
+    /// Whether the present about to be made needs the finished picture and an
+    /// empty interface ([`draw_stand_in`]). `apart`: its interface was drawn
+    /// alone, nothing is missing. `captured`: the title drew the interface into
+    /// its picture and the picture before that was captured. `apart_before`: an
+    /// interface was drawn alone earlier, so the next switch on is with
+    /// recomposition.
+    fn needs_stand_in(&mut self, apart: bool, captured: bool, apart_before: bool) -> bool {
+        self.captured_run = if captured { self.captured_run.saturating_add(1) } else { 0 };
+        if apart || self.recompose_refused {
+            return false;
+        }
+        if captured {
+            return self.recompose && self.captured_run < CAPTURES_IN_A_ROW;
+        }
+        self.recompose || (!self.on && apart_before)
     }
 
     /// Frame generation was asked for and `slDLSSGSetOptions` would not have it.
@@ -3421,7 +3573,7 @@ pub(crate) fn before_present(
             f.keep
         },
         |state, on| {
-            state.note_ui_tag(ui_tagged_this_frame.get());
+            state.note_present(on, ui_tagged_this_frame.get());
             apply(state, on);
         },
     );
@@ -3716,9 +3868,11 @@ fn switch_with_policy(
     // The format of the frame without the interface, as drawn now: a change
     // (the first drawn, a new swap chain format) is given to DLSS-G too.
     let format = hudless_format();
-    // The interface laid over the generated frames again (`draw_ui`) once it
-    // has been tagged a few presents in a row, off at once at a present
-    // without it. Both stay 0/false while opt-in switches are off.
+    // The interface laid over the generated frames again (`draw_ui`): from
+    // the switch on, or once it has been tagged a few presents in a row. A
+    // present without one is given a stand-in (`draw_stand_in`), for a change
+    // makes DLSS-G build anew; it goes off, before that present, only where
+    // there is none to give. Both stay 0/false while opt-in switches are off.
     let ui_format = ui_format();
     let desired_recompose = state.desired_recompose(on);
     if owed {
@@ -4232,6 +4386,7 @@ fn resizing_with(
     s.recompose = false;
     s.recompose_eligible = false;
     s.ui_run = 0;
+    s.captured_run = 0;
     s.previous_sizes = None;
     s.rearm.on_resize();
     fg_per.store(1, Relaxed);
@@ -5239,6 +5394,32 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn both_textures_drawn_for_one_present_outlive_it() {
+        use std::sync::Arc;
+
+        let texture = |n: u32| RingSlot { texture: Arc::new(n), busy_until: 0, present_busy_until: 0 };
+        let mut state: HudlessState<Arc<u32>> = HudlessState::new();
+        state.ring = (0..3).map(texture).collect();
+        // A first texture drawn in the present, then a second one standing in for it.
+        let first = Arc::downgrade(&state.claim_slot(0));
+        let second = Arc::downgrade(&state.claim_slot(1));
+        assert!(slot_is_busy(state.ring[0].busy_until, state.ring[0].present_busy_until, 100, Some(100)));
+        let (generation, idx, val) = state.prepare_signal_state(0).unwrap();
+        assert_eq!((idx, val), (Some(1), 1));
+        state.finish_signal(generation, idx, val, 7, true);
+        let busy: Vec<_> = state.ring.iter().map(|s| (s.busy_until, s.present_busy_until)).collect();
+        assert_eq!(busy, [(1, 7), (1, 7), (0, 0)]);
+        // Frame generation goes off while the card still draws that frame.
+        assert!(state.retire_idle_ring().is_some());
+        for (completed, present) in [(0, 0), (1, 6), (0, 7)] {
+            drop(state.age_retired_at(completed, Some(present)));
+            assert!(first.upgrade().is_some() && second.upgrade().is_some(), "{completed} {present}");
+        }
+        drop(state.age_retired_at(1, Some(7)));
+        assert!(first.upgrade().is_none() && second.upgrade().is_none());
+    }
+
+    #[test]
     fn hudless_capture_source_stays_alive_across_pool_replacement_until_fence_completes() {
         use std::sync::Arc;
         let mut state: HudlessState<Arc<&'static str>> = HudlessState::new();
@@ -5613,7 +5794,8 @@ pub(super) mod tests {
 
     #[test]
     fn rejected_recompose_disable_retries_and_enforces_warmup() {
-        let mut state = State::default();
+        // Generating already, with nothing accepted about the interface yet.
+        let mut state = State { on: true, ..State::default() };
         let mut calls = Vec::new();
         let step = |state: &mut State, calls: &mut Vec<(bool, u32, bool)>, tagged: bool, reply: i32| {
             state.note_ui_tag(tagged);
@@ -5623,6 +5805,7 @@ pub(super) mod tests {
             })
         };
 
+        // Frame 1: the options are taken with recompose=false; frames 2..7 are Unchanged.
         let out1 = step(&mut state, &mut calls, true, abi::RESULT_OK);
         assert_eq!(
             out1,
@@ -5801,6 +5984,211 @@ pub(super) mod tests {
         });
         assert!(matches!(out, SwitchOutcome::Accepted { recompose: false, .. }));
         assert!(refused_state.recompose_refused);
+    }
+
+    thread_local! {
+        /// The mode and the recomposition of each `slDLSSGSetOptions` call.
+        static RECOMPOSE_CALLS: std::cell::RefCell<Vec<(u32, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// One present as `before_present` makes it: `apart` an interface drawn
+    /// alone, `inputs` the upscaler's there (none in a menu). What DLSS-G was
+    /// told at it.
+    fn interface_present(state: &mut State, inputs: bool, apart: bool, captured: bool) -> Vec<(u32, bool)> {
+        unsafe extern "C" fn set(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+            // SAFETY: `switch` passes filled options.
+            let options = unsafe { &*options };
+            let recompose = options.enable_user_interface_recomposition == abi::TRUE;
+            RECOMPOSE_CALLS.with_borrow_mut(|calls| calls.push((options.mode, recompose)));
+            abi::RESULT_OK
+        }
+        let functions = Functions { dlssg_set_options: Some(set), ..Functions::default() };
+        let tagged = state.needs_stand_in(apart, captured, true) || apart;
+        state.note_present(inputs, inputs && tagged);
+        switch(&functions, state, inputs, 3, [2560, 1440], false, || panic!("no restart here"));
+        RECOMPOSE_CALLS.take()
+    }
+
+    /// A card that generates three, as DLSS-G said, and nothing asked yet.
+    fn three_generated() -> State {
+        State { native_most: 3, most: 3, ..State::default() }
+    }
+
+    /// The same, generating with recomposition on.
+    fn recomposing() -> State {
+        let formats = (hudless_format(), ui_format());
+        State {
+            on: true,
+            generated: 3,
+            hudless_format: formats.0,
+            ui_format: formats.1,
+            recompose: true,
+            recompose_eligible: true,
+            ui_run: 100,
+            ..three_generated()
+        }
+    }
+
+    #[test]
+    fn the_switch_on_asks_for_recomposition_in_one_step() {
+        let mut state = three_generated();
+        assert_eq!(interface_present(&mut state, true, true, false), [(abi::DLSSG_ON, true)]);
+        for _ in 0..RECOMPOSE_AFTER * 2 {
+            assert!(interface_present(&mut state, true, true, false).is_empty());
+        }
+    }
+
+    #[test]
+    fn frames_without_an_interface_change_no_option() {
+        let mut state = recomposing();
+        for frame in 0..200 {
+            // It comes and goes, as in a scene of the story.
+            let calls = interface_present(&mut state, true, frame % 40 > 20, false);
+            assert!(calls.is_empty(), "frame {frame}: {calls:?}");
+        }
+        assert!(state.recompose);
+    }
+
+    #[test]
+    fn a_menu_is_one_off_with_the_recomposition_kept() {
+        let mut state = recomposing();
+        assert_eq!(interface_present(&mut state, false, true, false), [(abi::DLSSG_OFF, true)]);
+        assert!(interface_present(&mut state, false, true, false).is_empty());
+    }
+
+    #[test]
+    fn a_present_without_inputs_says_nothing_about_the_interface() {
+        let mut state = recomposing();
+        state.note_present(false, false);
+        assert!(state.recompose_eligible);
+        assert_eq!(state.ui_run, 100);
+        state.note_present(true, false);
+        assert!(!state.recompose_eligible);
+    }
+
+    #[test]
+    fn an_interface_that_comes_and_goes_and_a_menu_never_change_recomposition() {
+        let mut state = three_generated();
+        let mut calls = Vec::new();
+        let mut play = |presents: u32, inputs: bool, apart: bool| {
+            for _ in 0..presents {
+                calls.extend(interface_present(&mut state, inputs, apart, false));
+            }
+        };
+        play(40, true, true);
+        play(1, true, false);
+        play(8, true, true);
+        play(2, true, false);
+        play(60, true, true);
+        play(100, false, true);
+        play(9, true, false);
+        play(300, true, true);
+        assert_eq!(calls, [(abi::DLSSG_ON, true), (abi::DLSSG_OFF, true), (abi::DLSSG_ON, true)]);
+    }
+
+    #[test]
+    fn a_stand_in_is_given_only_where_recomposition_is_on_or_about_to_be() {
+        let on = || recomposing();
+        let off = || State { on: false, recompose: false, ..recomposing() };
+        let plain = || State { recompose: false, ..recomposing() };
+        // Its own interface is there: nothing to stand in for.
+        assert!(!on().needs_stand_in(true, false, true));
+        assert!(on().needs_stand_in(false, false, true));
+        // Generating without recomposition: null tags, as before.
+        assert!(!plain().needs_stand_in(false, false, true));
+        // Before the switch on: only if an interface was alone earlier.
+        assert!(off().needs_stand_in(false, false, true));
+        assert!(!off().needs_stand_in(false, false, false));
+        assert!(!off().needs_stand_in(false, true, true), "a capture does better");
+        let mut refused = State { recompose_refused: true, ..off() };
+        assert!(!refused.needs_stand_in(false, false, true));
+    }
+
+    #[test]
+    fn a_long_run_of_captures_ends_recomposition_and_a_short_one_does_not() {
+        let mut state = recomposing();
+        let run = |state: &mut State, presents: u32| {
+            (0..presents)
+                .map(|_| interface_present(state, true, false, true))
+                .filter(|calls| !calls.is_empty())
+                .collect::<Vec<_>>()
+        };
+        assert!(run(&mut state, CAPTURES_IN_A_ROW - 1).is_empty());
+        // An interface alone between them starts the count anew.
+        assert!(interface_present(&mut state, true, true, false).is_empty());
+        assert!(run(&mut state, CAPTURES_IN_A_ROW - 1).is_empty());
+        assert_eq!(run(&mut state, 200), [vec![(abi::DLSSG_ON, false)]]);
+        assert!(!state.recompose);
+    }
+
+    /// What is tagged for a frame without an interface, on the card: the back
+    /// buffer's pixels, an interface with nothing in it, and the back buffer in
+    /// the state it had.
+    #[test]
+    fn the_stand_in_is_the_finished_picture_and_an_empty_interface() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else { return };
+        const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const DRAWN: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        const SOURCE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let t = crate::host::transition;
+        let size = [64u32, 32];
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert_eq!(format, UI_FORMAT);
+        let texture = || Hudless::create_ring_texture(host, size, format, "a test").expect("a texture");
+        let (back, bare, ui) = (texture(), texture(), texture());
+        let read = host.read_back_buffer(crate::hostmem::Pool::ReadBack, 3 * 8192).expect("a read-back buffer");
+        // SAFETY: a list, a queue and a fence of this test's own; live textures
+        // in the states named; three 64x32 footprints of 256-byte rows.
+        let pixels = unsafe {
+            let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let device = &host.device;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(direct).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, direct, &allocator, None).unwrap();
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: direct, ..Default::default() }).unwrap();
+            // An earlier frame's pixels in both of ours.
+            for (texture, colour) in [(&back, [1.0, 0.0, 1.0, 1.0]), (&bare, [0.0, 1.0, 0.0, 1.0]), (&ui, [1.0; 4])] {
+                list.ResourceBarrier(&[t(texture, REST, DRAWN)]);
+                list.ClearRenderTargetView(host.rtv(0, Some(texture), None), &colour, None);
+            }
+            list.ResourceBarrier(&[t(&bare, DRAWN, REST), t(&ui, DRAWN, REST)]);
+            record_stand_in(host, &list, &bare, &ui, &back, DRAWN);
+            for (i, (texture, state)) in [(&back, DRAWN), (&bare, REST), (&ui, REST)].into_iter().enumerate() {
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&read),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: i as u64 * 8192,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: size[0], Height: size[1], Depth: 1, RowPitch: 256 },
+                        },
+                    },
+                };
+                list.ResourceBarrier(&[t(texture, state, SOURCE)]);
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            // A null event: back at the value.
+            fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
+            let mut data = std::ptr::null_mut();
+            read.Map(0, None, Some(&mut data)).unwrap();
+            let pixels = std::slice::from_raw_parts(data.cast::<[u8; 4]>(), 3 * 2048).to_vec();
+            read.Unmap(0, None);
+            pixels
+        };
+        for (what, at, colour) in [("the back buffer", 0, [255, 0, 255, 255]), ("the picture", 1, [255, 0, 255, 255]), ("the interface", 2, [0; 4])] {
+            assert!(pixels[at * 2048..(at + 1) * 2048].iter().all(|p| *p == colour), "{what}: {:?}", pixels[at * 2048]);
+        }
     }
 
     #[test]

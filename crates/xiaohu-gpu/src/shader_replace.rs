@@ -159,8 +159,8 @@ struct File {
     structured: Option<Box<File>>,
     /// Optional diagnostic sidecar with `rt_count` atomics enabled in `rt-counters/<file>`.
     rt_counters: Option<Box<File>>,
-    /// Optional opt-in sidecar compiled with `-DXIAOHU_LOCAL_SHADOW_AVG=1` in
-    /// `local-shadow-avg/<file>` (`XIAOHU_LOCAL_SHADOW_AVG=1`, default OFF).
+    /// Optional sidecar compiled with `-DXIAOHU_LOCAL_SHADOW_AVG=1` in
+    /// `local-shadow-avg/<file>` ([`local_shadow_avg_enabled`], default as `XIAOHU_RT_SHADOW_PRODUCT`).
     local_shadow_avg: Option<Box<File>>,
     /// Optional opt-in sidecar compiled with `-DXIAOHU_ROAD_SAMPLE_GRAD=1` in
     /// `road-sample-grad/<file>` ([`road_sample_grad_enabled`], default OFF).
@@ -177,6 +177,16 @@ struct File {
     /// Optional opt-in sidecar compiled with `-DXIAOHU_SHORT_WIND=1` in `short-wind/<file>`
     /// ([`short_wind_enabled`], default OFF): the foliage without the wind work its result drops.
     short_wind: Option<Box<File>>,
+    /// Optional sidecar compiled with `-DXIAOHU_RADEON_FLOATS` in `radeon/<file>` ([`radeon_builds`],
+    /// default OFF): the console's product by a Radeon's cheapest means.
+    radeon: Option<Box<File>>,
+    /// Optional sidecar of the indirect light's temporal resolve in `gi-hold-metal/<file>` or
+    /// `gi-hold-all/<file>` ([`gi_hold`], default OFF): the same program with a longer memory.
+    gi_hold: Option<Box<File>>,
+    /// Optional sidecar of a program of [`SHADOW_ATLAS`] in `linear-atlas/<file>`
+    /// ([`linear_atlas_wanted`], default ON): the atlas' byte as the lighting reads it. Taken only while
+    /// all seven are ([`settle_shadow_atlas`]).
+    linear_atlas: Option<Box<File>>,
     /// Optional opt-in sidecar compiled with `-DXIAOHU_SHORT_CHAIN` in `short-chain/<file>`
     /// ([`short_chain`], default OFF): a mesh program whose reads go out side by side.
     short_chain: Option<Box<File>>,
@@ -362,6 +372,12 @@ pub(crate) fn identity() -> [u8; 32] {
     if short_wind_enabled() {
         hash.update(b"short-wind=1");
     }
+    if radeon_builds() {
+        hash.update(b"radeon=1");
+    }
+    if let Some(sub) = gi_hold().subdir() {
+        hash.update(sub.as_bytes());
+    }
     if short_chain().any() {
         hash.update(b"short-chain=");
         hash.update(short_chain().asked().as_bytes());
@@ -479,6 +495,23 @@ fn folder_identity_with(dir: &Path, include_candidates: bool) -> [u8; 32] {
     if short_wind_enabled() {
         subdirs.push(SHORT_WIND_SUBDIR);
         subdirs.push("heap-2097152/short-wind");
+    }
+    if radeon_builds() {
+        subdirs.push(RADEON_SUBDIR);
+        subdirs.push("heap-2097152/radeon");
+    }
+    match gi_hold() {
+        GiHold::Off => {}
+        GiHold::Metal => subdirs.extend(["gi-hold-metal", "heap-2097152/gi-hold-metal"]),
+        GiHold::All => subdirs.extend(["gi-hold-all", "heap-2097152/gi-hold-all"]),
+    }
+    if linear_atlas_wanted() {
+        subdirs.extend([
+            LINEAR_ATLAS_SUBDIR,
+            "heap-2097152/linear-atlas",
+            "intel/linear-atlas",
+            "intel/heap-2097152/linear-atlas",
+        ]);
     }
     if short_chain().any() {
         subdirs.push(SHORT_CHAIN_SUBDIR);
@@ -814,12 +847,17 @@ const LOCAL_SHADOW_AVG_SUBDIR: &str = "local-shadow-avg";
 /// Subfolder under `shader-replace/` holding the opt-in road `SampleGrad` sidecar DXIL.
 const ROAD_SAMPLE_GRAD_SUBDIR: &str = "road-sample-grad";
 
+/// Subfolder of the builds of [`SHADOW_ATLAS`] with the light where the lighting reads it.
+const LINEAR_ATLAS_SUBDIR: &str = "linear-atlas";
+
 /// Subfolder under `shader-replace/` holding the opt-in builds whose loops all have an end.
 const LOOP_BOUNDS_SUBDIR: &str = "loop-bounds";
 
 /// Subfolder under `shader-replace/` holding the opt-in foliage builds with less work one behind
 /// the other.
 const SHORT_WIND_SUBDIR: &str = "short-wind";
+/// Subfolder with the replacements built for a Radeon's own float operations.
+const RADEON_SUBDIR: &str = "radeon";
 /// Subfolder under `shader-replace/` holding the opt-in mesh programs with a shorter chain of reads.
 const SHORT_CHAIN_SUBDIR: &str = "short-chain";
 /// Subfolder under `shader-replace/` holding the opt-in builds whose mesh groups vote.
@@ -897,22 +935,96 @@ pub fn rt_counters_enabled() -> bool {
     })
 }
 
-/// Whether the opt-in local-shadow 9-sample visibility average replacement
-/// sidecars (`b1eb5db361c10621`, `c07823591d4c66c0`) are selected
-/// (`XIAOHU_LOCAL_SHADOW_AVG`, alias `VICTORY_LOCAL_SHADOW_AVG`). Default OFF.
+/// Whether the builds of the two filters of the ray-traced lamp shadows (`b1eb5db361c10621`,
+/// `c07823591d4c66c0`) that store the mean of nine values instead of their sum are taken
+/// (`XIAOHU_LOCAL_SHADOW_AVG`, alias `VICTORY_LOCAL_SHADOW_AVG`). Default: as
+/// `XIAOHU_RT_SHADOW_PRODUCT`, that is off, and on together with it.
+///
+/// The two run only with `rt_local_shadows` above low. The title's own programs store
+/// `class << 6 | round(63 sqrt(sum))` with a sum of up to nine (0x2418-0x244c of the first), so from a
+/// mean of 0.113 on the value runs into the class, and the next frame reads another light back. But the
+/// title's lighting reads the same byte as `byte / 255` (`1cd9bc634417a981` at 0x2a98-0x2ab0): with the
+/// mean alone it takes exactly a third of what it takes now (a lit pixel 0.247 instead of 0.741), so the
+/// new pixels under a lamp would turn into dark blocks. Right for both is the mean together with an
+/// atlas of its own for the lighting, which `XIAOHU_RT_SHADOW_PRODUCT` makes.
 pub fn local_shadow_avg_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let raw = ["XIAOHU_LOCAL_SHADOW_AVG", "VICTORY_LOCAL_SHADOW_AVG"]
-            .into_iter()
-            .find_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty())
-            });
-        parse_rt_counters_switch(raw.as_deref())
+        local_shadow_avg_of(
+            xiaohu_core::switch::asked_either("XIAOHU_LOCAL_SHADOW_AVG", "VICTORY_LOCAL_SHADOW_AVG"),
+            xiaohu_core::switch::asked_either("XIAOHU_RT_SHADOW_PRODUCT", "VICTORY_RT_SHADOW_PRODUCT"),
+        )
     })
+}
+
+/// The replacements that write and read the atlas of the ray-traced lamp shadows ("Ray-traced local
+/// shadows" above low). Two translated programs write it too (`xiaohu_shader::emit::use_linear_shadow_atlas`).
+const SHADOW_ATLAS: [&str; 7] = [
+    "002e93a6cc2aa355",
+    "07c93bfb77fecebb",
+    "0e64f14fae060d04",
+    "96ccb14ef981fd85",
+    "b1eb5db361c10621",
+    "c07823591d4c66c0",
+    "dbdbf36298727135",
+];
+
+/// Whether the lamp shadows' atlas is asked for with the light where the lighting reads it
+/// (`XIAOHU_LINEAR_SHADOW_ATLAS`, alias `VICTORY_LINEAR_SHADOW_ATLAS`, default ON;
+/// `shaders/replace/linear_shadow_atlas.hlsli`). Not beside `XIAOHU_RT_SHADOW_PRODUCT`, which reads the
+/// title's byte and gives the lighting an atlas of its own, nor beside `XIAOHU_LOCAL_SHADOW_AVG`.
+pub fn linear_atlas_wanted() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| {
+        linear_atlas_of(
+            xiaohu_core::switch::asked_either("XIAOHU_LINEAR_SHADOW_ATLAS", "VICTORY_LINEAR_SHADOW_ATLAS"),
+            xiaohu_core::switch::asked_either("XIAOHU_RT_SHADOW_PRODUCT", "VICTORY_RT_SHADOW_PRODUCT"),
+            local_shadow_avg_enabled(),
+        )
+    })
+}
+
+/// [`linear_atlas_wanted`] from what is asked.
+fn linear_atlas_of(asked: Option<bool>, own_atlas: Option<bool>, avg: bool) -> bool {
+    asked.unwrap_or(true) && own_atlas != Some(true) && !avg
+}
+
+/// The members of [`SHADOW_ATLAS`] that some host of this folder would run without their
+/// [`File::linear_atlas`] build: for the larger view heap and for the cards that want the guarded
+/// builds too ([`host_build`]).
+fn without_linear_atlas(files: &HashMap<(String, &'static str), File>) -> Vec<&'static str> {
+    let both = |f: &File| f.linear_atlas.is_some() && f.wide.as_deref().is_none_or(|w| w.linear_atlas.is_some());
+    SHADOW_ATLAS
+        .into_iter()
+        .filter(|hash| {
+            !files.get(&((*hash).to_owned(), "compute")).is_some_and(|f| {
+                both(f) && (!needs_committed_guard(hash) || f.intel.as_deref().is_some_and(both))
+            })
+        })
+        .collect()
+}
+
+/// All seven of [`SHADOW_ATLAS`] with the light where the lighting reads it, or none: one of them (or
+/// a translated writer) with the title's byte beside the others would read their light as a class.
+/// Said once, when the folder is read, before any program is translated.
+fn settle_shadow_atlas(files: &HashMap<(String, &'static str), File>, wanted: bool) {
+    let missing = if wanted { without_linear_atlas(files) } else { Vec::new() };
+    let on = wanted && missing.is_empty();
+    if on {
+        tracing::info!("ray-traced lamp shadows: their atlas holds the light as the lighting reads it (XIAOHU_LINEAR_SHADOW_ATLAS)");
+    } else if wanted && SHADOW_ATLAS.iter().any(|hash| files.contains_key(&((*hash).to_owned(), "compute"))) {
+        tracing::warn!(
+            missing = %missing.join(", "),
+            "ray-traced lamp shadows: the folder has not all seven programs with the light where the lighting reads \
+             it, so all of them keep the title's byte"
+        );
+    }
+    xiaohu_shader::emit::use_linear_shadow_atlas(on);
+}
+
+/// [`local_shadow_avg_enabled`] from what is asked, else as the lighting's own atlas is.
+fn local_shadow_avg_of(asked: Option<bool>, own_atlas: Option<bool>) -> bool {
+    asked.or(own_atlas).unwrap_or(false)
 }
 
 /// Whether the road material's replacement is taken as its build with explicit gradients
@@ -962,6 +1074,64 @@ pub fn short_wind_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         xiaohu_core::switch::asked_either("XIAOHU_FOLIAGE_SHORT_WIND", "VICTORY_FOLIAGE_SHORT_WIND").unwrap_or(false)
+    })
+}
+
+/// The temporal resolve of the ray-traced indirect light (`CS_ScreenProbes_TemporalResolve`).
+pub(crate) const GI_RESOLVE: &str = "34fb51b8a0312e82";
+
+/// How long the ray-traced indirect light is remembered (`XIAOHU_GI_HOLD`, alias `VICTORY_GI_HOLD`;
+/// the menu's "Calmer indoor light"): which build of [`GI_RESOLVE`] is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiHold {
+    /// As the title has it: the ordinary build.
+    Off,
+    /// The glossy light of smooth surfaces is held, nothing else (`gi-hold-metal/`).
+    Metal,
+    /// All of it, on every surface that does not move by itself (`gi-hold-all/`).
+    All,
+}
+
+impl GiHold {
+    /// `0`, `1` (or `metal`), `2` (or `all`); what is no such word is off.
+    fn parse(value: Option<&str>) -> Self {
+        let Some(value) = value.map(xiaohu_core::switch::unquoted).filter(|v| !v.is_empty()) else {
+            return Self::of_number(xiaohu_core::menu_defaults::GI_HOLD);
+        };
+        match value.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" | "metal" => Self::Metal,
+            "2" | "all" => Self::All,
+            _ => Self::Off,
+        }
+    }
+
+    fn of_number(level: u8) -> Self {
+        match level {
+            0 => Self::Off,
+            1 => Self::Metal,
+            _ => Self::All,
+        }
+    }
+
+    /// Where its builds lie in the folder of the replacements.
+    fn subdir(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Metal => Some("gi-hold-metal"),
+            Self::All => Some("gi-hold-all"),
+        }
+    }
+}
+
+/// What `XIAOHU_GI_HOLD` asks for, read once.
+pub fn gi_hold() -> GiHold {
+    static ASKED: OnceLock<GiHold> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let raw = ["XIAOHU_GI_HOLD", "VICTORY_GI_HOLD"]
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|v| !v.trim().is_empty());
+        GiHold::parse(raw.as_deref())
     })
 }
 
@@ -1607,7 +1777,7 @@ fn structured_sidecar_path(base_path: &Path) -> PathBuf {
 /// NVIDIA's translations declare. Off NVIDIA the translation is used instead,
 /// as before 3.3.6. For testing there: `XIAOHU_REPLACE_AMD_SET=safe`
 /// ([`AMD_SAFE`]), or `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1` for all of them.
-const NVIDIA_ONLY: [&str; 46] = [
+const NVIDIA_ONLY: [&str; 47] = [
     // (in `shaders/replace-candidates/`)
     "2809db6c31de483d",
     "9d1d228b02e56a96",
@@ -1637,6 +1807,7 @@ const NVIDIA_ONLY: [&str; 46] = [
     "2dc364df5d3278b8",
     "940c2635dc1312f4",
     "6318f669e4f17d65",
+    "7c649c422f6208e4",
     "f0c91b4d2578f5bf",
     "34fb51b8a0312e82",
     "fd08d25a8c755b78",
@@ -1668,7 +1839,7 @@ const NVIDIA_ONLY: [&str; 46] = [
 /// `55679a0547649d0b` and `71883e40620a567a`. They run a 64-lane console wave as waves of 32
 /// that meet at group barriers, the first and third also in branches; a card with 64 lanes
 /// runs their translations without any of it.
-const AMD_SAFE: [(&str, bool); 39] = [
+const AMD_SAFE: [(&str, bool); 40] = [
     ("915ed81ea580a276", false),
     ("8bbcbda6008eaa37", false),
     ("2bf91065944bcff4", false),
@@ -1692,6 +1863,7 @@ const AMD_SAFE: [(&str, bool); 39] = [
     ("64ea0f3428db6a24", true),
     ("6539386abadf88c7", true),
     ("6318f669e4f17d65", true),
+    ("7c649c422f6208e4", true),
     ("3084ebdc38f9b9ec", true),
     ("b0e293b1b8fa5a77", true),
     ("47ec43235084505f", true),
@@ -1838,6 +2010,13 @@ fn nvidia_only_any() -> bool {
     })
 }
 
+/// Whether the `radeon/` builds are read: with `XIAOHU_AMD_FAST_FLOAT`, on any card, as the card
+/// need not be known when the folder is read. They are used where the translator's own programs
+/// have those floats ([`xiaohu_shader::emit::amd_fast_float`]: on a Radeon).
+fn radeon_builds() -> bool {
+    xiaohu_shader::emit::amd_fast_float_asked()
+}
+
 /// Whether a switch may ask for `portable/` builds: they are read only then.
 fn portable_wanted() -> bool {
     !amd_set().chosen.is_empty() || nvidia_only_any()
@@ -1896,6 +2075,10 @@ fn maker_build(hash: &str, host: MakerHost, set: &MakerSet) -> MakerBuild {
 /// [`maker_build`] on this host, saying once what it comes to.
 fn maker_choice(hash: &str) -> MakerBuild {
     if !NVIDIA_ONLY.contains(&hash) {
+        return MakerBuild::Ordinary;
+    }
+    // Asked for in the menu, on any card: it needs neither the host's zero nor another build (`AMD_SAFE`).
+    if hash == GI_RESOLVE && gi_hold() != GiHold::Off {
         return MakerBuild::Ordinary;
     }
     let set = amd_set();
@@ -2115,16 +2298,85 @@ fn whole_tiles_for(asked: Option<&str>, vendor: impl FnOnce() -> Option<u32>) ->
     xiaohu_core::switch::asked_in("XIAOHU_AMD_WHOLE_TILES", Some(asked.as_ref())).unwrap_or(false)
 }
 
-/// Mesh replacements for rigid plants that are left out on every card. For a draw without a
-/// list entry they work out the plant by a division inside a branch; an RTX 4070 gets that
-/// wrong for some waves, and pieces of plants come and go from picture to picture. Their
-/// translations draw every triangle.
-const LOSES_TRIANGLES: [&str; 2] = ["903776ba469c8bac", "adc5c689b0552cc2"];
+/// The mesh replacements for rigid plants. For a draw without a list entry they worked out the
+/// plant by a division inside a branch; an RTX 4070 gets that wrong for some waves, and pieces of
+/// plants came and went from picture to picture (3.8.0; left out in 3.8.1 to 3.9.1). The division
+/// stands in front of the branch now (`shaders/replace/foliage_mesh_common.hlsli`).
+/// `XIAOHU_REPLACE_RIGID_PLANTS=0` has them run as translated.
+const RIGID_PLANTS: [&str; 2] = ["903776ba469c8bac", "adc5c689b0552cc2"];
+
+/// `XIAOHU_REPLACE_RIGID_PLANTS` (alias `VICTORY_REPLACE_RIGID_PLANTS`, default on): the
+/// replacements of [`RIGID_PLANTS`] are used.
+fn rigid_plants_replaced() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_REPLACE_RIGID_PLANTS", "VICTORY_REPLACE_RIGID_PLANTS")
+            .unwrap_or(true);
+        if !on {
+            tracing::info!("shader replacements: the rigid plants' are left out (XIAOHU_REPLACE_RIGID_PLANTS)");
+        }
+        on
+    })
+}
+
+/// Replacements written for speed that take the card longer than the translations they stand for,
+/// by the times of single programs in 672 runs of the game on an RTX 4070 (9 to 25 Dec 2026):
+/// the light cache's check and shading `5a51983c7d66607b` + `a53a7977fe762268` 0.55 against
+/// 0.48 ms a frame, the lighting `2fe078146e7045ff` 0.20 against 0.14 (0.26 against 0.15 while
+/// turning), the light tiles `1cd9bc634417a981` 0.127 against 0.116; `a9a0b814cd938ec0`, its like,
+/// only on a bench of its own. They read constants once and keep them, and each kept value takes a
+/// register of all 32 lanes: fewer waves fit a core, and the registers are what these programs run
+/// out of. None of them was made for the picture.
+///
+/// All or none: the first two go together. The check picks the cells the shading then works on, and
+/// ours picks more: ours with the translated shading (0.58) is slower than either pair. Sorted.
+const SLOWER_THAN_TRANSLATED: [&str; 5] =
+    ["1cd9bc634417a981", "2fe078146e7045ff", "5a51983c7d66607b", "a53a7977fe762268", "a9a0b814cd938ec0"];
+
+/// Whether the replacement `hash` is left out for its speed ([`SLOWER_THAN_TRANSLATED`]), with `on`
+/// as [`slow_ones_translated`] says.
+fn left_out_as_slower(hash: &str, on: bool) -> bool {
+    on && SLOWER_THAN_TRANSLATED.binary_search(&hash).is_ok()
+}
+
+/// `XIAOHU_REPLACE_LEAVE_SLOW` (alias `VICTORY_REPLACE_LEAVE_SLOW`): the programs of
+/// [`SLOWER_THAN_TRANSLATED`] run as translated. `auto`: on an NVIDIA card, where they were timed;
+/// `0|1` decides on any card. Off where nothing is asked: no run has compared them all at once on a
+/// quiet PC. Asks the adapter itself, as [`ray_bins_translated`] does.
+fn slow_ones_translated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let said = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let asked = said("XIAOHU_REPLACE_LEAVE_SLOW").or_else(|| said("VICTORY_REPLACE_LEAVE_SLOW"));
+        let on = slow_ones_for(asked.as_deref(), rules_vendor);
+        if on {
+            tracing::info!(
+                programs = SLOWER_THAN_TRANSLATED.len(),
+                "shader replacements: those the card takes longer for than for the translations are left out \
+                 (XIAOHU_REPLACE_LEAVE_SLOW)"
+            );
+        }
+        on
+    })
+}
+
+/// [`slow_ones_translated`] from what is asked; with `auto` from the card's maker.
+fn slow_ones_for(asked: Option<&str>, vendor: impl FnOnce() -> Option<u32>) -> bool {
+    let Some(asked) = asked else { return false };
+    if xiaohu_core::switch::unquoted(asked).eq_ignore_ascii_case("auto") {
+        return vendor() == Some(NVIDIA_VENDOR_ID);
+    }
+    xiaohu_core::switch::asked_in("XIAOHU_REPLACE_LEAVE_SLOW", Some(asked.as_ref())).unwrap_or(false)
+}
 
 /// [`resolve_kept_file`], but none for a program whose translation gives the better picture on
-/// this card ([`HALF_TILES`]) or on any ([`LOSES_TRIANGLES`]).
+/// this card ([`HALF_TILES`]), or is asked for ([`RIGID_PLANTS`]), or gives the same one sooner
+/// ([`SLOWER_THAN_TRANSLATED`]).
 fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool) -> Option<&'a File> {
-    if LOSES_TRIANGLES.contains(&hash) || left_out_for_half_tiles(hash, whole_tiles_translated()) {
+    if (RIGID_PLANTS.contains(&hash) && !rigid_plants_replaced())
+        || left_out_for_half_tiles(hash, whole_tiles_translated())
+        || left_out_as_slower(hash, slow_ones_translated())
+    {
         return None;
     }
     let kept = resolve_kept_file(hash, stage, base, log_decision)?;
@@ -2151,6 +2403,13 @@ fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool)
         }
         return Some(short);
     }
+    // (attached only with [`gi_hold`])
+    if let Some(held) = kept.gi_hold.as_deref() {
+        if log_decision {
+            tracing::info!(hash, stage, level = ?gi_hold(), "the indirect light is remembered for longer (XIAOHU_GI_HOLD)");
+        }
+        return Some(held);
+    }
     // A build for [`pair_halves`] is of the ordinary build: with list words the pair would never be
     // whole. (Attached only with the switch.)
     if pair_halves_enabled() && kept.pair_halves.is_some() {
@@ -2172,6 +2431,14 @@ fn resolve_kept_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: 
         MakerBuild::Ordinary => base,
         MakerBuild::Portable => portable_file(hash, stage)?,
     };
+    if xiaohu_shader::emit::amd_fast_float() != 0
+        && let Some(own) = base.radeon.as_deref()
+    {
+        if log_decision {
+            tracing::info!(hash, stage, "the build for a Radeon's own float operations is used (XIAOHU_AMD_FAST_FLOAT)");
+        }
+        return Some(own);
+    }
     if rt_counters_enabled()
         && let Some(diag) = base.rt_counters.as_deref()
     {
@@ -2189,11 +2456,17 @@ fn resolve_kept_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: 
                     hash,
                     stage,
                     selected = n,
-                    "XIAOHU_LOCAL_SHADOW_AVG=1: selected local-shadow /9 average replacement sidecar"
+                    "XIAOHU_LOCAL_SHADOW_AVG: selected local-shadow /9 average replacement sidecar"
                 );
             }
         }
         return Some(avg);
+    }
+    // (attached only with [`linear_atlas_wanted`], taken only while the whole set is)
+    if xiaohu_shader::emit::linear_shadow_atlas()
+        && let Some(linear) = base.linear_atlas.as_deref()
+    {
+        return Some(linear);
     }
     if road_sample_grad_enabled()
         && let Some(road) = base.road_sample_grad.as_deref()
@@ -2321,6 +2594,9 @@ fn resolve_kept_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: 
 
 /// The active replacement file for `(hash, stage)`, after driver/policy selection.
 fn active_file(hash: &str, stage: &str, log_decision: bool) -> Option<&'static File> {
+    if hash == "f0c91b4d2578f5bf" && !xiaohu_shader::emit::reflection_fade_whole_frame() {
+        return None;
+    }
     let base = file(hash, stage)?;
     resolve_file(hash, stage, base, log_decision)
 }
@@ -2369,7 +2645,9 @@ pub fn open() -> Result<(), String> {
                     if portable_wanted() {
                         let _ = PORTABLE.set(read_portable(&dir, bundled, manifest));
                     }
-                    read_with_candidates_checked(&dir, replace_candidates_enabled(), bundled, manifest).map(compact)
+                    let files = read_with_candidates_checked(&dir, replace_candidates_enabled(), bundled, manifest)?;
+                    settle_shadow_atlas(&files, linear_atlas_wanted());
+                    Ok(compact(files))
                 }
                 None => Ok(HashMap::new()),
             }
@@ -2867,6 +3145,27 @@ fn read_with_candidates_checked(
             base.short_wind = short;
         }
     }
+    // Attach the builds with a Radeon's cheaper product from `radeon/<file>`.
+    if radeon_builds() {
+        for base in files.values_mut() {
+            let own = sidecar_build(RADEON_SUBDIR, dir, base, bundled, manifest, &mut refused);
+            base.radeon = own;
+        }
+    }
+    // Attach the asked one of the longer memories of the indirect light from `gi-hold-metal/` or `gi-hold-all/`.
+    if let Some(sub) = gi_hold().subdir() {
+        for base in files.values_mut() {
+            let held = sidecar_build(sub, dir, base, bundled, manifest, &mut refused);
+            base.gi_hold = held;
+        }
+    }
+    // Attach the lamp shadows' builds with the light where the lighting reads it from `linear-atlas/`.
+    if linear_atlas_wanted() {
+        for base in files.values_mut() {
+            let linear = sidecar_build(LINEAR_ATLAS_SUBDIR, dir, base, bundled, manifest, &mut refused);
+            base.linear_atlas = linear;
+        }
+    }
     // And the opt-in mesh programs with a shorter chain of reads from `short-chain/<file>`.
     if short_chain().any() {
         for base in files.values_mut() {
@@ -3042,6 +3341,19 @@ fn read_with_candidates_checked(
                         let short = sidecar_build(SHORT_WIND_SUBDIR, &wide_dir, &wide, bundled, manifest, &mut refused);
                         wide.short_wind = short;
                     }
+                    if radeon_builds() {
+                        let own = sidecar_build(RADEON_SUBDIR, &wide_dir, &wide, bundled, manifest, &mut refused);
+                        wide.radeon = own;
+                    }
+                    if let Some(sub) = gi_hold().subdir() {
+                        let held = sidecar_build(sub, &wide_dir, &wide, bundled, manifest, &mut refused);
+                        wide.gi_hold = held;
+                    }
+                    if linear_atlas_wanted() {
+                        let linear =
+                            sidecar_build(LINEAR_ATLAS_SUBDIR, &wide_dir, &wide, bundled, manifest, &mut refused);
+                        wide.linear_atlas = linear;
+                    }
                     if short_chain().any() {
                         let short = sidecar_build(SHORT_CHAIN_SUBDIR, &wide_dir, &wide, bundled, manifest, &mut refused);
                         wide.short_chain = short;
@@ -3091,6 +3403,16 @@ fn read_with_candidates_checked(
                                     wide_file.views.clone_from(&base.views);
                                     wide_file.interface.clone_from(&base.interface);
                                     wide_file.heap = base.heap;
+                                    if linear_atlas_wanted() {
+                                        wide_file.linear_atlas = sidecar_build(
+                                            LINEAR_ATLAS_SUBDIR,
+                                            &intel_wide_dir,
+                                            &wide_file,
+                                            bundled,
+                                            manifest,
+                                            &mut refused,
+                                        );
+                                    }
                                     intel_file.wide = Some(Box::new(wide_file));
                                 }
                                 Err(why) => {
@@ -3102,6 +3424,16 @@ fn read_with_candidates_checked(
                                 }
                             }
                         }
+                    }
+                    if linear_atlas_wanted() {
+                        intel_file.linear_atlas = sidecar_build(
+                            LINEAR_ATLAS_SUBDIR,
+                            &intel_dir,
+                            &intel_file,
+                            bundled,
+                            manifest,
+                            &mut refused,
+                        );
                     }
                     base.intel = Some(Box::new(intel_file));
                 }
@@ -3460,6 +3792,9 @@ fn load_checked(
         list_words: None,
         words: None,
         short_wind: None,
+        radeon: None,
+        gi_hold: None,
+        linear_atlas: None,
         short_chain: None,
         group_vote: None,
         vote: false,
@@ -4478,7 +4813,8 @@ mod tests {
         // The portable build reads none, nor do compute programs and the replacements for every card.
         assert!(!misses_host_zero(composite, "pixel", MakerBuild::Portable, &tables));
         assert!(!misses_host_zero("5a51983c7d66607b", "compute", MakerBuild::Ordinary, &tables));
-        assert!(!misses_host_zero("7c649c422f6208e4", "pixel", MakerBuild::Ordinary, &tables));
+        assert!(misses_host_zero("7c649c422f6208e4", "pixel", MakerBuild::Ordinary, &tables));
+        assert!(!misses_host_zero("c3f65a5eb6b8cbb3", "pixel", MakerBuild::Ordinary, &tables));
     }
 
     /// Only the listed programs, only where asked for; each has a build that needs the committed
@@ -4522,12 +4858,42 @@ mod tests {
     }
 
     #[test]
-    fn the_rigid_plants_that_lose_triangles_run_as_translated() {
-        for hash in LOSES_TRIANGLES {
+    fn the_slower_replacements_are_left_out_together_and_only_where_asked() {
+        assert!(!slow_ones_for(None, || Some(NVIDIA_VENDOR_ID)), "not run yet");
+        assert!(slow_ones_for(Some(" Auto "), || Some(NVIDIA_VENDOR_ID)));
+        for vendor in [Some(0x1002), Some(0x8086), None] {
+            assert!(!slow_ones_for(Some("auto"), || vendor), "{vendor:?} was not timed");
+            assert!(slow_ones_for(Some("1"), || vendor), "{vendor:?} asked");
+        }
+        assert!(!slow_ones_for(Some("0"), || Some(NVIDIA_VENDOR_ID)));
+
+        assert!(SLOWER_THAN_TRANSLATED.is_sorted(), "it is searched");
+        for hash in SLOWER_THAN_TRANSLATED {
+            assert!(left_out_as_slower(hash, true) && !left_out_as_slower(hash, false), "{hash}");
+            assert!(NVIDIA_ONLY.contains(&hash), "{hash} is a replacement of ours for speed");
+            assert!(!needs_committed_guard(hash), "{hash} traces no ray: its translation has nothing to miss");
+        }
+        // The light cache's check and its shading.
+        for one in ["5a51983c7d66607b", "a53a7977fe762268"] {
+            assert!(left_out_as_slower(one, true), "{one}");
+        }
+        // Faster in the game than their translations.
+        for kept in ["915ed81ea580a276", "2af15279e972b948", "94d281151ca58b4f", "be6ce5d849d51127"] {
+            assert!(!left_out_as_slower(kept, true), "{kept}");
+        }
+    }
+
+    #[test]
+    fn no_mesh_replacement_divides_inside_a_branch() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for hash in RIGID_PLANTS {
             assert!(NVIDIA_ONLY.contains(&hash), "{hash} is a replacement of ours");
         }
-        // The plants that bend have a list entry of their own and lose none.
-        assert!(!LOSES_TRIANGLES.contains(&"89a622617919c92a") && !LOSES_TRIANGLES.contains(&"fe660f2d6d57de76"));
+        for file in ["foliage_mesh_common.hlsli", "gbuf_foliage_mesh_common.hlsli", "foliage_mesh_short.hlsli"] {
+            let text = std::fs::read_to_string(dir.join(file)).expect(file);
+            assert!(text.contains("linearIdx / divisor") && text.contains("linearIdx % divisor"), "{file}");
+            assert!(!text.contains("if (int(packedIndir) > -1)"), "{file}: the branch the division stood in");
+        }
     }
 
     #[test]
@@ -4552,7 +4918,7 @@ mod tests {
     fn amd_set_safe_loads_exactly_the_safe_ones_and_never_an_unfit_build() {
         let keep_off = ["a53a7977fe762268", "be6ce5d849d51127", "55679a0547649d0b", "71883e40620a567a"];
         let safe = parse_amd_set(Some("safe")).unwrap();
-        assert_eq!(safe.chosen.len(), 39);
+        assert_eq!(safe.chosen.len(), 40);
         for vendor in NOT_NVIDIA {
             let mut loaded: Vec<&str> = Vec::new();
             for hash in NVIDIA_ONLY {
@@ -4560,7 +4926,7 @@ mod tests {
                     loaded.push(hash);
                 }
             }
-            assert_eq!(loaded.len(), 39, "{vendor:?}");
+            assert_eq!(loaded.len(), 40, "{vendor:?}");
             for hash in keep_off {
                 assert!(NVIDIA_ONLY.contains(&hash) && !loaded.contains(&hash), "{hash}");
             }
@@ -4597,7 +4963,7 @@ mod tests {
         }
         let chosen = |v: &str| parse_amd_set(Some(v)).unwrap().chosen;
         let all = chosen("safe");
-        for n in [2usize, 4, 8, 16, 32, 39] {
+        for n in [2usize, 4, 8, 16, 32, 40] {
             let parts: Vec<&str> = (1..=n).flat_map(|k| chosen(&format!("safe,{k}/{n}"))).collect();
             assert_eq!(parts, all, "the {n} parts are the set, each program once");
         }
@@ -4607,13 +4973,13 @@ mod tests {
             quarters.extend(chosen(&format!("{}/4", 2 * k)));
             assert_eq!(chosen(&format!("{k}/2")), quarters);
         }
-        assert!((1..=39).all(|k| chosen(&format!("{k}/39")).len() == 1));
+        assert!((1..=40).all(|k| chosen(&format!("{k}/40")).len() == 1));
         // Two parts in one value are both taken, not the last alone.
         assert_eq!(chosen("safe,1/2,2/2"), all);
         assert_eq!(chosen("safe,1/4,2/4"), chosen("1/2"));
         assert_eq!(chosen("19acd330"), ["19acd330dacc8f32"]);
-        assert_eq!(chosen("safe,-19acd330dacc8f32").len(), 38);
-        assert_eq!(chosen("-19acd330").len(), 38);
+        assert_eq!(chosen("safe,-19acd330dacc8f32").len(), 39);
+        assert_eq!(chosen("-19acd330").len(), 39);
         for wrong in ["save", "3/2", "0/2", "1/0", "19acd33", "a53a7977", "safe,-ffffffff"] {
             assert!(parse_amd_set(Some(wrong)).is_err(), "{wrong}");
         }
@@ -4625,8 +4991,8 @@ mod tests {
         assert!(hashes.iter().all(|hash| NVIDIA_ONLY.contains(hash)));
         hashes.sort_unstable();
         hashes.dedup();
-        assert_eq!(hashes.len(), 39, "no program twice");
-        assert_eq!(portable_hashes().len(), 31);
+        assert_eq!(hashes.len(), 40, "no program twice");
+        assert_eq!(portable_hashes().len(), 32);
         for hash in PER_LANE_HEAP_PIXELS {
             assert!(portable_hashes().contains(&hash), "{hash}");
         }
@@ -4761,6 +5127,9 @@ mod tests {
         list_words: None,
         words: None,
         short_wind: None,
+        radeon: None,
+        gi_hold: None,
+        linear_atlas: None,
         short_chain: None,
         group_vote: None,
         vote: false,
@@ -4990,6 +5359,9 @@ mod tests {
         list_words: None,
         words: None,
         short_wind: None,
+        radeon: None,
+        gi_hold: None,
+        linear_atlas: None,
         short_chain: None,
         group_vote: None,
         vote: false,
@@ -5015,6 +5387,9 @@ mod tests {
         list_words: None,
         words: None,
         short_wind: None,
+        radeon: None,
+        gi_hold: None,
+        linear_atlas: None,
         short_chain: None,
         group_vote: None,
         vote: false,
@@ -5040,6 +5415,9 @@ mod tests {
         list_words: None,
         words: None,
         short_wind: None,
+        radeon: None,
+        gi_hold: None,
+        linear_atlas: None,
         short_chain: None,
         group_vote: None,
         vote: false,
@@ -5097,6 +5475,9 @@ mod tests {
         list_words: None,
         words: None,
         short_wind: None,
+        radeon: None,
+        gi_hold: None,
+        linear_atlas: None,
         short_chain: None,
         group_vote: None,
         vote: false,
@@ -5136,6 +5517,9 @@ mod tests {
         list_words: None,
         words: None,
         short_wind: None,
+        radeon: None,
+        gi_hold: None,
+        linear_atlas: None,
         short_chain: None,
         group_vote: None,
         vote: false,
@@ -5161,6 +5545,9 @@ mod tests {
         list_words: None,
         words: None,
         short_wind: None,
+        radeon: None,
+        gi_hold: None,
+        linear_atlas: None,
         short_chain: None,
         group_vote: None,
         vote: false,
@@ -5186,6 +5573,9 @@ mod tests {
         list_words: None,
         words: None,
         short_wind: None,
+        radeon: None,
+        gi_hold: None,
+        linear_atlas: None,
         short_chain: None,
         group_vote: None,
         vote: false,
@@ -5219,6 +5609,9 @@ mod tests {
         list_words: None,
         words: None,
         short_wind: None,
+        radeon: None,
+        gi_hold: None,
+        linear_atlas: None,
         short_chain: None,
         group_vote: None,
         vote: false,
@@ -5322,19 +5715,27 @@ mod env_tests {
         assert!(!composite.contains("= ud[2].x;"));
     }
 
+    /// The title's two composites differ in the motion blur's overlay alone, and so do ours.
+    #[test]
+    fn the_composite_without_motion_blur_is_the_other_without_its_overlay() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let code = |name: &str| -> Vec<String> {
+            let source = std::fs::read_to_string(dir.join(name)).expect(name);
+            assert!(source.lines().any(|l| l.trim() == "// xiaohu-dxc: -Gis"), "{name}");
+            let lines = source.lines().map(|l| l.split("//").next().unwrap_or_default().trim_end().to_owned());
+            lines.filter(|l| !l.is_empty()).collect()
+        };
+        let mut with = code("6318f669e4f17d65.pixel.hlsl");
+        let without = code("7c649c422f6208e4.pixel.hlsl");
+        let lines = with.len();
+        with.retain(|l| !l.contains("overlay"));
+        assert_eq!(lines - with.len(), 3, "the view, its read and the blend");
+        assert_eq!(with, without);
+    }
+
     #[test]
     fn purple_outline_shaders_sanitize_math_and_gate_has_obj() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-        let ps = std::fs::read_to_string(dir.join("7c649c422f6208e4.pixel.hlsl"))
-            .expect("read 7c649c422f6208e4.pixel.hlsl");
-        assert!(ps.contains("isfinite(_c3087) ? _c3087 : 0.0f"));
-        assert!(ps.contains("isfinite(_c3088) ? _c3088 : 0.0f"));
-        assert!(ps.contains("isfinite(_c3086) ? _c3086 : 0.0f"));
-        assert!(!ps.contains("max(_c3087, 0.0f)"));
-        assert!(!ps.contains("max(_c3088, 0.0f)"));
-        assert!(!ps.contains("max(_c3086, 0.0f)"));
-        assert!(ps.contains("safe_log2(_201)"));
-
         for name in ["b96880482a17f632.compute.hlsl", "c4183d3cbee28e8e.compute.hlsl"] {
             let cs = std::fs::read_to_string(dir.join(name)).expect("read compute shader");
             assert!(cs.contains("has_obj = (vis.y & 0xffffu) != 0u"));
@@ -5663,6 +6064,193 @@ mod env_tests {
         assert!(!road_sample_grad_of(Some(false), true));
     }
 
+    /// The lamp shadows' atlas with the light where the lighting reads it: when it is asked for, and
+    /// that all seven programs have it or none, on every card.
+    #[test]
+    fn the_lamp_shadows_atlas_changes_in_all_seven_programs_or_in_none() {
+        use super::{File, SHADOW_ATLAS, linear_atlas_of, needs_committed_guard, without_linear_atlas};
+        assert!(linear_atlas_of(None, None, false) && linear_atlas_of(Some(true), Some(false), false));
+        assert!(!linear_atlas_of(Some(false), None, false), "turned off");
+        assert!(!linear_atlas_of(Some(true), Some(true), false), "the other atlas reads the title's byte");
+        assert!(!linear_atlas_of(None, None, true));
+
+        fn plain() -> File {
+            File {
+                path: std::path::PathBuf::from("member.dxil"),
+                bytes: Vec::new(),
+                digest_set: false,
+                bindings: Vec::new(),
+                views: Vec::new(),
+                heap: false,
+                interface: None,
+                od: None,
+                small: None,
+                structured: None,
+                rt_counters: None,
+                local_shadow_avg: None,
+                road_sample_grad: None,
+                loop_bounds: None,
+                list_words: None,
+                words: None,
+                short_wind: None,
+                radeon: None,
+                gi_hold: None,
+                linear_atlas: None,
+                short_chain: None,
+                group_vote: None,
+                vote: false,
+                pair_halves: None,
+                wide: None,
+                intel: None,
+            }
+        }
+        fn ready() -> File {
+            let mut wide = plain();
+            wide.linear_atlas = Some(Box::new(plain()));
+            let mut file = plain();
+            file.linear_atlas = Some(Box::new(plain()));
+            file.wide = Some(Box::new(wide));
+            file
+        }
+        // The folder with `change` made to its program `one`; what is missing then.
+        let missing = |one: &str, change: fn(&mut File)| {
+            let files: std::collections::HashMap<(String, &'static str), File> = SHADOW_ATLAS
+                .iter()
+                .map(|&hash| {
+                    let mut file = ready();
+                    file.intel = needs_committed_guard(hash).then(|| Box::new(ready()));
+                    if hash == one {
+                        change(&mut file);
+                    }
+                    ((hash.to_owned(), "compute"), file)
+                })
+                .collect();
+            without_linear_atlas(&files)
+        };
+        assert_eq!(SHADOW_ATLAS.iter().filter(|h| needs_committed_guard(h)).count(), 5);
+        assert!(missing("", |_| ()).is_empty(), "all there");
+        assert_eq!(without_linear_atlas(&std::collections::HashMap::new()), SHADOW_ATLAS);
+        for one in SHADOW_ATLAS {
+            assert_eq!(missing(one, |f| f.linear_atlas = None), [one]);
+            assert_eq!(missing(one, |f| f.wide.as_mut().unwrap().linear_atlas = None), [one], "the larger heap");
+            let guarded = if needs_committed_guard(one) { vec![one] } else { Vec::new() };
+            assert_eq!(missing(one, |f| f.intel = None), guarded, "{one}");
+            let no_guarded = |f: &mut File| {
+                if let Some(intel) = f.intel.as_mut() {
+                    intel.linear_atlas = None;
+                }
+            };
+            assert_eq!(missing(one, no_guarded), guarded, "{one}");
+        }
+    }
+
+    /// The seven sources: every store and read of the byte has both forms, the ordinary build the
+    /// title's and the other one ours.
+    #[test]
+    fn the_seven_sources_of_the_lamp_shadows_atlas_agree_on_its_byte() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut with = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(hash) = name.strip_suffix(".compute.hlsl") else { continue };
+            let source = std::fs::read_to_string(entry.path()).unwrap();
+            if !source.lines().any(|line| line.trim() == "#include \"linear_shadow_atlas.hlsli\"") {
+                assert!(!source.contains("XIAOHU_LINEAR_SHADOW_ATLAS"), "{name}: the define without its file");
+                continue;
+            }
+            with.push(hash.to_owned());
+            let (mut title, mut linear) = (String::new(), String::new());
+            // Within a pair of forms: whether ours is read.
+            let mut ours = None;
+            for line in source.lines() {
+                match (line.trim(), ours) {
+                    ("#ifdef XIAOHU_LINEAR_SHADOW_ATLAS", None) => ours = Some(true),
+                    ("#else", Some(true)) => ours = Some(false),
+                    ("#endif", Some(false)) => ours = None,
+                    _ => {
+                        let code = line.split("//").next().unwrap_or_default();
+                        for text in [(ours != Some(false)).then_some(&mut linear), (ours != Some(true)).then_some(&mut title)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            text.push_str(code);
+                            text.push('\n');
+                        }
+                    }
+                }
+            }
+            assert_eq!(ours, None, "{hash}");
+            assert!(linear.contains("(3u - min(3u, ") && linear.contains(" & 3u"), "{hash}: stores and reads the class");
+            assert!(title.contains(">> 6u) & 3u") && !title.contains("(3u - min(3u, "), "{hash}: the title's");
+            for of_the_title in [">> 6u) & 3u", "mad(63.0f, sqrt(", "asuint(sqrt(asfloat("] {
+                assert!(!linear.contains(of_the_title), "{hash}: {of_the_title}");
+            }
+        }
+        with.sort();
+        assert_eq!(with, super::SHADOW_ATLAS);
+    }
+
+    /// The longer memory of the indirect light: its words, its folders, and that the ordinary build
+    /// of the one source with it does not see a line of it.
+    #[test]
+    fn the_longer_memory_of_the_indirect_light_is_off_and_apart() {
+        use super::{GI_RESOLVE, GiHold};
+        for off in [None, Some(""), Some("  "), Some("0"), Some("off"), Some("no"), Some("false"), Some("7"), Some("glass")] {
+            assert_eq!(GiHold::parse(off), GiHold::Off, "{off:?}");
+        }
+        for metal in ["1", "on", "true", "yes", "metal", " Metal ", "\"1\""] {
+            assert_eq!(GiHold::parse(Some(metal)), GiHold::Metal, "{metal}");
+        }
+        for all in ["2", "all", "ALL"] {
+            assert_eq!(GiHold::parse(Some(all)), GiHold::All, "{all}");
+        }
+        assert_eq!([0, 1, 2].map(|n| GiHold::of_number(n).subdir()), [None, Some("gi-hold-metal"), Some("gi-hold-all")]);
+        assert!(super::AMD_SAFE.contains(&(GI_RESOLVE, false)), "its ordinary build is sound on any card");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut with = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "hlsl") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            if source.lines().any(|line| line.trim() == "#include \"gi_hold.hlsli\"") {
+                with.push((path.file_name().unwrap().to_string_lossy().into_owned(), source));
+            }
+        }
+        assert_eq!(with.len(), 1);
+        assert_eq!(with[0].0, format!("{GI_RESOLVE}.compute.hlsl"));
+        // Every line that names it lies under a condition on the define.
+        let mut under: Vec<bool> = Vec::new();
+        for line in with[0].1.lines().map(str::trim) {
+            if line.starts_with("#if") {
+                under.push(line.contains("XIAOHU_GI_HOLD"));
+            } else if line.starts_with("#endif") {
+                under.pop();
+            } else if !line.starts_with("//") && !line.starts_with('#') && line.contains("hold_") {
+                assert!(under.iter().any(|&u| u), "{line}");
+            }
+        }
+        assert!(under.is_empty());
+    }
+
+    /// The mean alone darkens what the lighting reads, so it comes only with the lighting's own atlas.
+    #[test]
+    fn the_mean_of_nine_shadow_values_comes_with_the_lightings_own_atlas() {
+        use super::local_shadow_avg_of;
+        assert!(!local_shadow_avg_of(None, None));
+        assert!(local_shadow_avg_of(None, Some(true)));
+        assert!(!local_shadow_avg_of(None, Some(false)));
+        assert!(!local_shadow_avg_of(Some(false), Some(true)));
+        assert!(local_shadow_avg_of(Some(true), None));
+        // What the title stores of a lit pixel, what the next frame and the lighting read of it.
+        let stored = |light: f32| (63.0 * light.sqrt() + 0.5) as u32;
+        let (sum, mean) = (stored(9.0), stored(1.0));
+        assert_eq!((sum, sum & 63, sum >> 6), (189, 61, 2), "into the class");
+        assert_eq!((mean, mean & 63, mean >> 6), (63, 63, 0));
+        assert_eq!(sum, 3 * mean, "the lighting reads byte / 255: a third");
+    }
+
     #[test]
     fn local_shadow_avg_and_road_sample_grad_sources_and_default_off_identity() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
@@ -5818,6 +6406,9 @@ mod env_tests {
                 list_words: None,
                 words: None,
                 short_wind: None,
+                radeon: None,
+                gi_hold: None,
+                linear_atlas: None,
                 group_vote: None,
         vote: false,
                 short_chain: None,
@@ -5916,6 +6507,30 @@ mod env_tests {
         assert_eq!(super::folder_identity_with(&tmp, false), before);
     }
 
+    /// Each is one of the set that may load off NVIDIA in its ordinary form.
+    #[test]
+    fn radeon_builds_are_of_programs_the_radeon_set_can_load() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut found: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "hlsl"))
+            .filter(|path| {
+                let source = std::fs::read_to_string(path).unwrap();
+                let has = |line: &str| source.lines().any(|l| l.trim() == line);
+                let on = has("#include \"radeon_floats.hlsli\"");
+                assert!(!on || has("// xiaohu-dxc: -Gis"), "{}: its NaN tests need -Gis", path.display());
+                on
+            })
+            .map(|path| path.file_name().unwrap().to_str().unwrap()[..16].to_owned())
+            .collect();
+        found.sort();
+        assert_eq!(found, ["2dc364df5d3278b8", "940c2635dc1312f4", "f0c91b4d2578f5bf"]);
+        for hash in found {
+            assert!(super::AMD_SAFE.iter().any(|&(safe, portable)| safe == hash && !portable), "{hash}");
+        }
+    }
+
     /// The two foliage programs of the sun's shadow maps have a `short-wind/` build and no other
     /// source has; without the define their shared code is what it was.
     #[test]
@@ -5986,6 +6601,9 @@ mod env_tests {
         list_words: None,
         words: None,
                 short_wind: None,
+                radeon: None,
+                gi_hold: None,
+                linear_atlas: None,
                 short_chain: None,
                 group_vote: None,
         vote: false,
@@ -6055,6 +6673,9 @@ mod env_tests {
             list_words: None,
             words: None,
             short_wind: None,
+            radeon: None,
+            gi_hold: None,
+            linear_atlas: None,
             short_chain: None,
             group_vote: None,
             vote: false,
@@ -6094,6 +6715,9 @@ mod env_tests {
             list_words: None,
             words: None,
             short_wind: None,
+            radeon: None,
+            gi_hold: None,
+            linear_atlas: None,
             short_chain: None,
             group_vote: None,
             vote: false,

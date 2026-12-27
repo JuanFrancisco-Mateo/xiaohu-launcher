@@ -93,6 +93,47 @@ pub(crate) fn is_host_amd_rx9000() -> bool {
     xiaohu_shader::emit::host_is_amd() && generation(host_device_id()) == Some(AmdGen::Rdna4)
 }
 
+/// Whether the card selected for this run is a Radeon: for the row "Faster on Radeon", which is
+/// asked for before there is a device.
+pub fn selected_is_radeon() -> bool {
+    crate::dxgi::selected_adapter().is_some_and(|card| card.vendor_id == crate::antilag2::PCI_VENDOR_AMD)
+}
+
+/// Whether "Faster on Radeon" is on for the selected card where nobody has chosen: by its series,
+/// a line for each in `xiaohu_core::menu_defaults`, until a run with it lost the card or its start
+/// ended ([`crate::dred_after_hang::radeon_fast_ended`]).
+pub fn faster_by_itself() -> bool {
+    faster_by_series() && crate::dred_after_hang::radeon_fast_ended().is_none()
+}
+
+/// [`faster_by_itself`] by the card alone.
+pub fn faster_by_series() -> bool {
+    !cfg!(test)
+        && crate::dxgi::selected_adapter()
+            .is_some_and(|card| card.vendor_id == crate::antilag2::PCI_VENDOR_AMD && faster_for(generation(card.device_id)))
+}
+
+fn faster_for(series: Option<AmdGen>) -> bool {
+    use xiaohu_core::menu_defaults::{RADEON_FAST_RX_6000, RADEON_FAST_RX_7000, RADEON_FAST_RX_9000};
+    match series {
+        Some(AmdGen::Rdna2) => RADEON_FAST_RX_6000,
+        Some(AmdGen::Rdna3) => RADEON_FAST_RX_7000,
+        Some(AmdGen::Rdna4) => RADEON_FAST_RX_9000,
+        Some(AmdGen::Rdna1) | None => false,
+    }
+}
+
+/// Whether FSR 3.1 upscales on the host's card where no version is asked for.
+pub(crate) fn fsr_3_by_itself() -> bool {
+    use xiaohu_core::menu_defaults::{FSR_3_ON_RX_6000, FSR_3_ON_RX_7000};
+    xiaohu_shader::emit::host_is_amd()
+        && match generation(host_device_id()) {
+            Some(AmdGen::Rdna2) => FSR_3_ON_RX_6000,
+            Some(AmdGen::Rdna3) => FSR_3_ON_RX_7000,
+            _ => false,
+        }
+}
+
 /// Whether the host is an RDNA 2 card or processor graphics (RX 6000, Radeon 680M) with
 /// AMD's own driver, not under Wine.
 pub(crate) fn is_windows_rdna2() -> bool {

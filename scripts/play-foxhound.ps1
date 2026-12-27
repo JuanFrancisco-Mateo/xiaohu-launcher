@@ -168,6 +168,17 @@ function Test-FgRoomOnce([hashtable]$Settings, [bool]$BuiltIn) {
     }
     return $true
 }
+# With XIAOHU_SMALL_CARD_ROOM=1 (alias VICTORY_; off by default, victory.exe's small_card_room.rs) a card of 6 to 8.5 GB gets no
+# --card-budget: Windows' own holds, which is the card's memory as Windows counts it less 768 MB on each of the six cards
+# whose logs we have. On an RTX 3070 that is 7,249 MB, and seven eighths of the 8,192 it is sold with are 7,168.
+function Test-WindowsBudgetAlone([hashtable]$Settings, [int64]$CardMB, [bool]$BuiltIn) {
+    if ($BuiltIn -or $CardMB -lt 5632 -or $CardMB -ge 8704) { return $false }
+    foreach ($said in $Settings['XIAOHU_SMALL_CARD_ROOM'], $env:XIAOHU_SMALL_CARD_ROOM, $Settings['VICTORY_SMALL_CARD_ROOM']) {
+        $word = "$said".Trim().Trim('"').Trim()
+        if ($word) { return $word -in '1', 'on', 'true', 'yes' }
+    }
+    return $false
+}
 # Pure decision for the 12 GB Series X VRAM profile in the launcher:
 # - -NoCard12GB or XIAOHU_CARD12_PROFILE=0/off/false/no always disables (wins over -Card12GB).
 # - -Card12GB or XIAOHU_CARD12_PROFILE=1/on/true/yes forces on.
@@ -557,6 +568,9 @@ $prebuildPipelines = "$($env:VICTORY_PREBUILD_PIPELINES)".Trim()   # the folder 
 # switches go over the settings below. An empty value unsets a switch.
 $menuFile = Join-Path $repo 'victory-settings.txt'
 $menu = Read-SettingsMenuFile $menuFile
+# Whether a start with the 16 GB RAM profile leaves frame generation as the mode and the player have it ('': no, as until
+# now). XIAOHU_RAM16_FG, Get-Ram16FrameGen in launch-checks.ps1.
+$ram16Fg = if ($checks -and (Get-Command Get-Ram16FrameGen -ErrorAction SilentlyContinue)) { Get-Ram16FrameGen (Get-NamedLine 'RAM16_FG' $menu $More) } else { '' }
 # What the player chose beats what the mode names, wherever it stands: in a new version's folder the F1 menu's choices are
 # in the game's settings.ini alone (Add-KeptChoices in launch-checks.ps1).
 $iniRows = @{}
@@ -568,8 +582,8 @@ if ($checks -and (Get-Command Add-KeptChoices -ErrorAction SilentlyContinue)) {
     $skipRows = @()
     # Only modes 5 and 6 go over a cap; else the game takes it from there itself.
     if ($Fps -le 0) { $skipRows += 'frame_rate' }
-    # Saved frame generation does not count in a fresh start of the 16 GB profile (below).
-    if ($Ram16 -and -not $menuRestart) { $skipRows += 'frame_generation' }
+    # Saved frame generation does not count in a fresh start of the 16 GB profile (below), unless XIAOHU_RAM16_FG says so.
+    if ($Ram16 -and -not $menuRestart -and -not $ram16Fg) { $skipRows += 'frame_generation' }
     # A render scale named by hand: GTA6_RENDER_SCALE, which the launcher sets only where the player chose one.
     if ((Resolve-RenderScaleValue "$env:GTA6_RENDER_SCALE") -or (Resolve-RenderScaleValue $RenderScale) -notin '', '0.58') { $skipRows += 'upscaler_mode' }
     foreach ($from in $global:XiaohuOwnChoices, $global:XiaohuOwnFrameGen) { if ($from) { foreach ($k in $from.Keys) { if ($from[$k]) { $ownNames[$k] = $from[$k] } } } }
@@ -578,6 +592,16 @@ if ($checks -and (Get-Command Add-KeptChoices -ErrorAction SilentlyContinue)) {
     if ($menuRestart) { foreach ($n in $ChoiceRows.Window) { if ($windowNames -notcontains $n) { $ownNames[$n] = "$([Environment]::GetEnvironmentVariable($n))".Trim() } } }
     $kept = @(Add-KeptChoices $menu $More $iniRows $skipRows $ownNames $fromWindow)
     if ($kept.Count) { Write-Host "Chosen in F1, and kept whatever the mode says (settings.ini): $($kept -join ', '). F1 changes it." }
+}
+# The preset "Weaker processor" (XIAOHU_WEAK_CPU; off unless switched on). What it sets is worked out below, once the card is
+# known (Get-WeakCpuPlan in launch-checks.ps1). A value it left in this window at an earlier start is nobody's choice.
+$weakCpuOn = $checks -and (Get-Command Test-WeakCpuSwitch -ErrorAction SilentlyContinue) -and (Test-WeakCpuSwitch $menu $More)
+$weakCpu = $null
+$filledNames = @("$env:XIAOHU_START_FILLED" -split '\s+' | Where-Object { $_ })
+$weakLeft = @($WeakCpuSwitches | Where-Object { $_ -and $filledNames -contains $_.Name } | ForEach-Object { $_.Name })
+if ($weakLeft.Count) {
+    foreach ($n in $weakLeft) { Remove-Item "Env:$n" -ErrorAction SilentlyContinue }
+    $env:XIAOHU_START_FILLED = @($filledNames | Where-Object { $weakLeft -notcontains $_ }) -join ' '
 }
 # Nothing that is proven ready is asked for again (launch-checks.ps1).
 $launchFast = $checks -and (Get-Command Test-LaunchFast -ErrorAction SilentlyContinue) -and (Test-LaunchFast $menu)
@@ -591,8 +615,10 @@ $resExplicit = $PSBoundParameters.ContainsKey('Res')
 if ($ram16On) {
     # 16 GB RAM profile defaults to Series S 1080p with frame generation off; explicit F1 restarts still override.
     $SeriesS = $true
-    $FrameGen = $false
-    $FrameGenReady = $false
+    if ($ram16Fg -ne 'auto') {
+        $FrameGen = $false
+        $FrameGenReady = $false
+    }
 }
 # The 6 GB card profile (XIAOHU_CARD6_PROFILE=1; off by default): Series S 1080p, frame generation off, render scale 0.5.
 # victory.exe sets the whole profile itself, but only what nobody named, and every start from here names these three. What
@@ -660,10 +686,11 @@ $explicitDlssOff = ($Dlss -eq 'off')
 $timesWanted = $FrameGenX
 # Explicit fresh PLAY_16GB (-Ram16) launch (not an F1 SAVE AND RESTART):
 # a stale saved VICTORY_MENU_FRAMEGEN line in victory-settings.txt must not silently force FG back on.
-$ignoreSavedFgForRam16 = [bool]$Ram16 -and -not [bool]$menuRestart
+$freshRam16 = [bool]$Ram16 -and -not [bool]$menuRestart
+$ignoreSavedFgForRam16 = $freshRam16 -and -not $ram16Fg
 if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     if ($ignoreSavedFgForRam16) {
-        if ($menu['VICTORY_MENU_FRAMEGEN'] -match '^[1-6]$') {
+        if ($menu['VICTORY_MENU_FRAMEGEN'] -match '^[1-6]$' -and -not $weakCpuOn) {
             Write-Host "16 GB RAM profile (-Ram16): ignoring saved VICTORY_MENU_FRAMEGEN=$($menu['VICTORY_MENU_FRAMEGEN']) so frame generation stays off (use F1 > SAVE AND RESTART if you want to enable it)."
             if ($reportDetails) { $launchReasons += "16 GB RAM profile (-Ram16): ignored saved VICTORY_MENU_FRAMEGEN=$($menu['VICTORY_MENU_FRAMEGEN'])." }
         }
@@ -672,6 +699,11 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
         $FrameGen = $menu['VICTORY_MENU_FRAMEGEN'] -match '^[1-6]$'
         if ($menu['VICTORY_MENU_FRAMEGEN'] -match '^[2-6]$') { $timesWanted = [int]$menu['VICTORY_MENU_FRAMEGEN'] }
     }
+}
+if ($freshRam16 -and $ram16Fg) {
+    $ram16FgSaid = "16 GB RAM profile: frame generation $(if ($FrameGen) { 'on' } else { 'off' }), as $(if ("$($menu['VICTORY_MENU_FRAMEGEN'])") { 'you saved it' } else { 'the mode has it' }) (XIAOHU_RAM16_FG)."
+    Write-Host $ram16FgSaid
+    if ($reportDetails) { $launchReasons += $ram16FgSaid }
 }
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr', 'fsr4', 'mvfg', 'vfg') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
 # AMD FidelityFX FSR 3 / FSR 4 frame generation generates at most one frame per rendered frame (2X max).
@@ -1045,6 +1077,11 @@ if ($intelCard -or $amdCard) {
 }
 $vfgDir = if ($checks) { Get-VfgDir $repo } elseif ($env:VICTORY_VFG_RUNTIME) { $env:VICTORY_VFG_RUNTIME } else { Join-Path $repo 'nvidia-sdk\vfg' }
 $hasVfgFiles = if ($checks) { Test-VfgFiles $vfgDir } else { Test-Path -LiteralPath (Join-Path $vfgDir 'NVVideoEffects.dll') -PathType Leaf }
+if ($weakCpuOn) {
+    $weakCard = if ($cardMB -gt 0) { [int64]$cardMB } elseif ($selectedCard) { [int64]$selectedCard.DedicatedMB } else { [int64]0 }
+    $weakCpu = Get-WeakCpuPlan $menu $More $iniRows (Get-ChosenFrameGen $fgNamed.Rate $menu $More $false) $weakCard ([bool]$ram16On) ([bool]$FrameGen)
+    if ($weakCpu.FrameGen) { $FrameGen = $true; $timesWanted = 2 }
+}
 $fgAsked = $FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady)
 # `auto` probes DLSS Frame Generation (RTX 40/50, or RTX 20/30 with user-modified NVIDIA SDK DLLs / MFG Unlocker)
 # and falls back to native AMD FSR 3 on stock RTX 20/30. On AMD RDNA 2/3/3.5/4 cards, `auto`, `fsr` and `dlss` (from
@@ -1307,7 +1344,8 @@ if ($NoCard12GB) {
 if ($card6On) { $settings.XIAOHU_CARD6_PROFILE = '1' }
 if ($ram16On) {
     Set-Ram16Settings $settings $ram16Settings $cardMB $card8On $fgOn
-    $barText = if ($settings.VICTORY_WINDOWS_BAR_MB -eq '0') { 'all windows over the title''s memory in the PC''s memory' } else { "up to $($settings.VICTORY_WINDOWS_BAR_MB) MB of the windows over the title's memory on the card" }
+    if ($weakCpu -and $weakCpu.KeepWindows) { $settings.Remove('VICTORY_WINDOWS_BAR_MB') }
+    $barText = if (-not $settings.VICTORY_WINDOWS_BAR_MB) { 'the windows over the title''s memory on the card as it has room' } elseif ($settings.VICTORY_WINDOWS_BAR_MB -eq '0') { 'all windows over the title''s memory in the PC''s memory' } else { "up to $($settings.VICTORY_WINDOWS_BAR_MB) MB of the windows over the title's memory on the card" }
     Write-Host "The 16 GB RAM profile is on (Series S, $barText, $($settings.VICTORY_PIPELINE_WORKERS) shader workers)."
     if ($reportDetails) { $launchReasons += '16 GB RAM profile on (-Ram16 / VICTORY_RAM16_PROFILE=1).' }
 }
@@ -1362,6 +1400,13 @@ if ($ram16AutoOn) {
 $scaleHere = "$env:XIAOHU_UPSCALER_SCALE".Trim()
 if ("$($ownNames['XIAOHU_UPSCALER_SCALE'])" -eq $scaleHere -or -not ((Resolve-RenderScaleValue $scaleHere) -or $scaleHere -match '^(?:native|dlaa|quality|balanced|performance|ultra[ _-]?(?:quality|performance))$')) {
     $null = Set-RenderScaleSetting $settings $RenderScale $menu $explicitDlssOff
+}
+if ($weakCpu) {
+    foreach ($s in $weakCpu.Set) { $settings[$s.Name] = '1' }
+    $weakSets = @($weakCpu.Set | ForEach-Object { $_.Say }) + @(if ($weakCpu.FrameGen -and $FrameGen) { 'frame generation 2x' })
+    $weakLine = "Preset Weaker processor (XIAOHU_WEAK_CPU=1): $(if ($weakSets.Count) { $weakSets -join '; ' } else { 'nothing to set' }). What you chose yourself stays."
+    Write-Host $weakLine
+    if ($reportDetails) { $launchReasons += $weakLine }
 }
 Join-Settings $settings $menu $More
 Resolve-UpscalerSettings $settings $More ([bool]$pcFsr) $Dlss "$env:XIAOHU_UPSCALER"
@@ -1830,7 +1875,7 @@ $explicitHwRt = $moreSetsHwRt -or
     ($settings['XIAOHU_HW_RT'] -and "$($settings['XIAOHU_HW_RT'])".Trim() -ne '') -or
     ($env:VICTORY_HW_RT -and "$env:VICTORY_HW_RT".Trim() -ne '') -or
     ($env:XIAOHU_HW_RT -and "$env:XIAOHU_HW_RT".Trim() -ne '')
-if ($ignoreSavedFgForRam16 -and -not $explicitHwRt) {
+if ($freshRam16 -and -not $explicitHwRt) {
     if (-not $settings['XIAOHU_HW_RT_DEFAULT'] -and -not $env:XIAOHU_HW_RT_DEFAULT -and -not $settings['VICTORY_HW_RT_DEFAULT'] -and -not $env:VICTORY_HW_RT_DEFAULT) {
         $settings['XIAOHU_HW_RT_DEFAULT'] = '0'
     }
@@ -1843,6 +1888,11 @@ $rtNote = if ($checks -and -not $explicitHwRt -and -not $rtDefaultOff) { Get-RtO
 if ($rtNote) {
     Write-Host $rtNote
     if ($reportDetails) { $launchReasons += $rtNote }
+}
+$radeonNote = if ($checks -and (Test-RadeonFastByItself $gpuName) -and -not (Get-NamedLine 'RADEON_FAST' $settings $null)) { Get-RadeonFastNote (Get-RadeonFastEnded $settings $repo) } else { '' }
+if ($radeonNote) {
+    Write-Host $radeonNote
+    if ($reportDetails) { $launchReasons += $radeonNote }
 }
 if ($card12On -and ($settings['XIAOHU_HW_RT'] -eq '1' -or $settings['VICTORY_HW_RT'] -eq '1' -or $env:XIAOHU_HW_RT -eq '1' -or $env:VICTORY_HW_RT -eq '1')) {
     Write-Host '12 GB profile note: Series X + Ray Tracing adds ~470 MB of RT acceleration structures and may exceed a 10-10.8 GB Windows VRAM budget. If you see stutter or VRAM warnings, turn Ray Tracing off or switch to Mode 3 (Series S).'
@@ -1886,7 +1936,9 @@ if ($cbExplicit -and [int]::TryParse("$cbExplicit".Trim(), [ref]$cbParsed) -and 
     # cardmem::target() == 0); omit --card-budget so DXGI's shared UMA budget applies cleanly.
     $cardBudgetMB = $null
 } elseif ($card8On) {
-    if ($cardMB -ge 1024 -and $cardMB -lt $card8BelowMB) {
+    if (Test-WindowsBudgetAlone $settings $cardMB ([bool]($selectedCard -and $selectedCard.IsIntegrated))) {
+        $cardBudgetMB = $null
+    } elseif ($cardMB -ge 1024 -and $cardMB -lt $card8BelowMB) {
         $fgRoom = if ($isHeavyDlssG) { 'dlss' } elseif ($isFsrFg) { 'fsr' } else { '' }
         $cardBudgetMB = [int](Get-SmallCardBudgetMB $cardMB $fgRoom (Test-FgRoomOnce $settings ([bool]($selectedCard -and $selectedCard.IsIntegrated))))
     } else {
@@ -1927,6 +1979,7 @@ if ($menu.Contains('VICTORY_MENU_DLSS') -and "$($menu['VICTORY_MENU_DLSS'])".Tri
 # placement fixed it on that PC. Without frame generation 'fast' stays. XIAOHU_CORES set by the player wins.
 if ($settings.VICTORY_HYBRID_PCORE -eq 'fast' -and $fgOn -and -not $env:XIAOHU_CORES) { $settings.VICTORY_HYBRID_PCORE = '1' }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+if ($weakCpu -and $weakCpu.Set.Count) { $env:XIAOHU_START_FILLED = "$env:XIAOHU_START_FILLED $(@($weakCpu.Set | ForEach-Object { $_.Name }) -join ' ')".Trim() }
 $global:XiaohuOwnFrameGen = @{
     XIAOHU_FRAME_GENERATION = $(if ($null -eq $fgNamed.Rate) { $env:XIAOHU_FRAME_GENERATION })
     XIAOHU_FRAME_GENERATOR = $(if (-not $fgNamed.Kind) { $env:XIAOHU_FRAME_GENERATOR })
@@ -2290,6 +2343,19 @@ if ($code -ne 0 -and -not $menuRestarted) {
     } catch {
         Write-Warning "Could not bundle logs automatically ($($_.Exception.Message))."
     }
+}
+# What held this session back, the processor or the card, in plain words: nothing where the log does not tell.
+if (-not $menuRestarted -and $log -and $checks -and (Get-Command Get-PlayLimitText -ErrorAction SilentlyContinue)) {
+    try {
+        $held = Get-PlayLimit (Read-PlayLimitLines $log)
+        $heldText = Get-PlayLimitText $held $ramMB
+        if ($heldText) {
+            Write-Host ''
+            Write-Host $heldText
+            if ($held.Kind -eq 'cpu' -and -not $weakCpuOn) { Write-Host (Get-CpuText 'how') }
+            Write-Host ''
+        }
+    } catch { }
 }
 # Only a line (scripts\report.ps1 reads the log when asked).
 Write-Host 'A short report of this run (no names or paths, for whoever helps you): double-click REPORT.cmd (or PLAY_FRAMEGEN.cmd report)'

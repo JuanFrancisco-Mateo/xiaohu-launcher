@@ -26,7 +26,7 @@ impl Load {
 }
 
 impl Module {
-    fn is_tgsm(&self, ptr: V) -> bool {
+    pub(super) fn is_tgsm(&self, ptr: V) -> bool {
         matches!(self.types[self.type_of(ptr).0 as usize], TypeDef::Ptr(_, 3))
     }
 

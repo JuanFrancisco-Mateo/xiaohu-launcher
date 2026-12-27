@@ -8,6 +8,9 @@
 //   t253 space1: per-slot raw buffer view shifts (SLOT_SHIFTS)
 //   s0..s1 space0: immediate samplers (s0 point clamp, s1 linear clamp)
 //   [numthreads(8, 4, 1)] (32 lanes = 1 native Wave32)
+//
+// Built twice more with XIAOHU_GI_HOLD 1 and 2 (`gi-hold-metal/`, `gi-hold-all/`), read only with `XIAOHU_GI_HOLD`: a
+// longer memory for the indirect light, see gi_hold.hlsli. Without the define not a line of it is here.
 
 #include "view_heap_layout.hlsli"
 #include "list_words.hlsli"
@@ -242,6 +245,10 @@ void eval_temporal_tap(
     damp_sum = mad(damp, tw, damp_sum);
 }
 
+#ifdef XIAOHU_GI_HOLD
+#include "gi_hold.hlsli"
+#endif
+
 [WaveSize(32)]
 [numthreads(8, 4, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
@@ -386,6 +393,28 @@ void main(uint3 dtid : SV_DispatchThreadID)
     int hist_frames = 1;
     float neg_max_prev_depth = -0.0f;
 
+#ifdef XIAOHU_GI_HOLD
+    const int2 hold_px = int2(px);
+    const int2 hold_last = int2(max_f);
+    const float hold_rough = cur_hist_weight;
+    uint hold_lights = 0u;       // the lights this pixel has: 4 the glossy one, 8 the one through leaves
+    bool hold_still = false;     // the surface does not move by itself, and there is a history
+    float hold_exp = 0.0f;       // the history's exposure
+#if XIAOHU_GI_HOLD == 1
+    bool hold_smooth = false;    // the glossy light is held here
+    int hold_left = 1;
+    float hold_most = 1.0f;
+#else
+    bool hold_rests = true;
+    bool hold_spread = false;    // hold_search's pixels stand in for the reprojection's
+    int4 hold_x = 0;
+    int4 hold_y = 0;
+    uint hold_like = 0u;
+    int hold_stored = 1;
+    float hold_blend = 0.0f;     // the blend of the half-size picture and of what is not held
+#endif
+#endif
+
     float2 prev_ndc = mad(prev_uv, float2(2.0f, -2.0f), float2(-1.0f, 1.0f));
     if (temporal_en && abs(prev_ndc.x) < 1.0f && abs(prev_ndc.y) < 1.0f)
     {
@@ -417,6 +446,19 @@ void main(uint3 dtid : SV_DispatchThreadID)
         duv.y = prev_uv.y - mad(lmul(clip_y, inv_cw), -0.5f, 0.5f);
         float motion_len = sqrt(mad(duv.y, duv.y, duv.x * duv.x));
         float motion_fast = saturate(motion_len * asfloat(0x4479ffffu));
+
+#ifdef XIAOHU_GI_HOLD
+        // How far this point went over the picture since the last frame by the camera, and by itself, in pixels.
+        float2 view_step = (prev_uv - duv - uv) * dims.xy;
+        float2 own_step = duv * dims.xy;
+        hold_still = dot(own_step, own_step) < HOLD_OWN * HOLD_OWN;
+        bool view_rests = dot(view_step, view_step) < HOLD_VIEW * HOLD_VIEW;
+        int2 hold_shift = view_rests ? int2(0, 0) : int2(round(prev_pix_f - float2(px)));
+        Texture2D<uint4> tex_hold_lights = ResourceDescriptorHeap[table_slot(table1, 0x100u)];
+        hold_lights = tex_hold_lights.Load(int3(px, 0)).y;
+        // A metre at this depth in pixels: the view ray's change over one row, times the depth, is what a pixel covers.
+        float hold_metre = 1.0f / max(2.0f * dims.w * length(float3(t1_08.w, t1_18.z, t1_28.y)) * lin_z, 1.0e-5f);
+#endif
 
         float4 abs_z = abs(prev_depth_raw);
         float max_abs_prev_z = max(max(abs_z.w, abs_z.z), max(abs_z.x, abs_z.y));
@@ -455,6 +497,31 @@ void main(uint3 dtid : SV_DispatchThreadID)
             lin_z, inv_lin_z, depth_bias, depth_reject_scale, normal_weight_en, motion_norm_bias, motion_fast, cur_n, mat_class,
             tap_w.w, tap_rough.w, w_sum, frames_sum, damp_sum, max_norm_conf);
 
+#if XIAOHU_GI_HOLD == 2
+        hold_rests = view_rests;
+        // (as tap_w: TL, TR, BL, BR)
+        uint4 hold_counts = uint4(prev_meta.w, prev_meta.z, prev_meta.x, prev_meta.y) & 15u;
+        [branch]
+        if (hold_still && hold_rests && w_sum <= 0.0f && normal_weight_en > 0.0f)
+        {
+            float4 found_w;
+            uint4 found_meta;
+            if (hold_search(tex_prev_depth, tex_prev_norm, tex_prev_meta, base_i, prev_pix_f, max_i, lin_z, cur_n, mat_class,
+                            depth_reject_scale, depth_bias, hold_x, hold_y, found_w, found_meta))
+            {
+                hold_spread = true;
+                tap_w = found_w;
+                w_sum = dot(found_w, 1.0f);
+                tap_rough = float4((found_meta >> 4u) & 3u) * asfloat(0x3eaaaaabu);
+                hold_counts = found_meta & 15u;
+                damp_sum = w_sum;
+                max_norm_conf = 1.0f;
+                // (only its direction is used, by the test of the view's direction: never a zero length)
+                max_abs_prev_z = max(max_abs_prev_z, 1.0f);
+            }
+        }
+#endif
+
         int hist_avg = 1;
         float no_history = 1.0f;
         float norm_conf_damp = 1.0f;
@@ -466,13 +533,33 @@ void main(uint3 dtid : SV_DispatchThreadID)
             norm_conf_damp = (damp_sum * inv_wsum) * max_norm_conf;
             no_history = 0.0f;
         }
+#ifdef XIAOHU_GI_HOLD
+        hold_still = hold_still && (no_history < 0.5f);
+#endif
+#if XIAOHU_GI_HOLD == 2
+        // The stored number is no plain count any more, so it cannot be averaged: the pixel with the most weight gives it.
+        float top_w = max(max(tap_w.x, tap_w.y), max(tap_w.z, tap_w.w));
+        uint hold_was = (tap_w.x == top_w) ? hold_counts.x
+            : ((tap_w.y == top_w) ? hold_counts.y : ((tap_w.z == top_w) ? hold_counts.z : hold_counts.w));
+        if (no_history < 0.5f)
+        {
+            hist_avg = (int(hold_was) + 1 >= HOLD_WHOLE) ? HOLD_COUNT : (int(hold_was) + 1);
+        }
+#endif
 
         // Gather previous diffuse (table 1 +0x120) and disocclusion depth/conf (table 1 +0x0e0).
         Texture2D<float4> tex_prev_diff = ResourceDescriptorHeap[table_slot(table1, 0x120u)];
         Texture2D<float4> tex_prev_disocc = ResourceDescriptorHeap[table_slot(table1, 0x0e0u)];
+#if XIAOHU_GI_HOLD == 2
+        float4 pd_r;
+        float4 pd_g;
+        float4 pd_b;
+        hold_taps(tex_prev_diff, gather_uv, hold_spread, hold_x.zwyx, hold_y.zwyx, pd_r, pd_g, pd_b);
+#else
         float4 pd_r = tex_prev_diff.GatherRed(s1, gather_uv);
         float4 pd_g = tex_prev_diff.GatherGreen(s1, gather_uv);
         float4 pd_b = tex_prev_diff.GatherBlue(s1, gather_uv);
+#endif
         float4 dis_z = tex_prev_disocc.GatherGreen(s1, uv);
 
         // Zero-mask taps with zero weight before multiply (protects against 0 * Inf/NaN).
@@ -540,14 +627,134 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
         float hist_scale = asfloat(cb1.Load(min(cb1_base + 0x1e8u, MAX_BYTE)));
         spec_hist_factor = hist_scale * cur_hist_weight;
+#ifdef XIAOHU_GI_HOLD
+        hold_exp = prev_exp_scale;
+        bool hold_moves = false;
+#if XIAOHU_GI_HOLD == 1
+        hold_smooth = hold_still && (hold_lights & 4u) != 0u && !is_foliage_or_m2 && hold_rough < HOLD_ROUGH;
+        [branch]
+        if (hold_smooth)
+        {
+            hold_moves = hold_beside(tex_mv, tex_depth, tex_gb_flags, hold_px, hold_last, dims.zw, mv_scale * dims.xy,
+                                     view_step, t1_08.xy, lin_z, hold_metre);
+        }
+#else
+        // (asked by every pixel of the group that got here, moving ones too; leaves keep their memory beside a mover)
+        uint hold_lane = (px.x & 7u) + 8u * (px.y & 3u);
+        hold_moves = hold_beside(tex_mv, tex_depth, tex_gb_flags, hold_px, hold_last, hold_lane, dims.zw, mv_scale * dims.xy,
+                                 view_step, t1_08.xy, lin_z, hold_metre) && (gb_flags & 8u) == 0u;
+#endif
+#endif
+#if XIAOHU_GI_HOLD == 1
+        [branch]
+        if (hold_smooth)
+        {
+            Texture2D<float4> tex_new = ResourceDescriptorHeap[table_slot(table1, 0x160u)];
+            Texture2D<float4> tex_old = ResourceDescriptorHeap[table_slot(table1, 0x0a0u)];
+            float3 own_new = tex_new.Load(int3(px, 0)).xyz * pre_exp.x;
+            float3 own_old = tex_old.Load(int3(clamp(hold_px + hold_shift, int2(0, 0), hold_last), 0)).xyz * prev_exp_scale;
+            hold_left = hold_metal(tex_new, tex_old, tex_depth, tex_gb_flags, tex_prev_depth, hold_px, hold_shift, hold_last,
+                                   lin_z, t1_08.xy, mat_class, pre_exp.x, prev_exp_scale, own_new, own_old, hist_avg, hold_moves,
+                                   hold_most);
+        }
+#endif
         if (no_history < 0.5f)
         {
             int cap_i = int(max(1.0f, 16.0f * cap_mod * cur_hist_weight * hist_scale));
             hist_frames = min(cap_i, hist_avg);
         }
 
+#if XIAOHU_GI_HOLD == 2
+        bool hold_long = false;
+        [branch]
+        if (hold_still)
+        {
+            uint hold_both;
+            hold_near(tex_depth, tex_gb_flags, tex_prev_depth, hold_px, hold_shift, hold_last, lin_z, t1_08.xy, mat_class,
+                      hold_like, hold_both);
+            bool lone = (hold_both == 0u);
+            // The new light around this pixel against its own history. Alone (a leaf before the sky) one ray says little:
+            // there only a light that is nowhere around any more counts.
+            float2 own = float2(hold_level(cur_diff), hold_level(prev_diff));
+            float2 level;
+            if (lone)
+            {
+                level = float2(hold_top(tex_cur_diff, hold_px, hold_last, pre_exp.x, own.x), own.y);
+            }
+            else
+            {
+                level = hold_levels(tex_cur_diff, tex_prev_diff, hold_px, hold_shift, hold_last, hold_both, pre_exp.x,
+                                    prev_exp_scale, own);
+            }
+            int way = lone ? min(hold_way(level, HOLD_LONE), 0) : hold_way(level, HOLD_RATIO);
+            bool gone = level.y > HOLD_GONE * level.x;
+            uint others;
+            float2 around = hold_around(tex_cur_diff, tex_prev_diff, tex_depth, tex_prev_depth, hold_px, hold_shift, hold_last,
+                                        hold_lane, lin_z, t1_08.xy, pre_exp.x, prev_exp_scale, own, others);
+            if (way == 0 && others >= 8u)
+            {
+                way = hold_way(around, HOLD_RATIO_FAR);
+            }
+            // A dark metal has next to no matte light, and leaves show what comes through them: those are asked too.
+            [loop]
+            for (uint k = 0u; k < 2u && way == 0; k++)
+            {
+                [branch]
+                if ((hold_lights & (4u << k)) != 0u)
+                {
+                    Texture2D<float4> tex_new = ResourceDescriptorHeap[NonUniformResourceIndex(table_slot(table1, (k == 0u) ? 0x160u : 0x060u))];
+                    Texture2D<float4> tex_old = ResourceDescriptorHeap[NonUniformResourceIndex(table_slot(table1, (k == 0u) ? 0x0a0u : 0x1a0u))];
+                    own.x = hold_level(tex_new.Load(int3(px, 0)).xyz * pre_exp.x);
+                    own.y = hold_level(tex_old.Load(int3(clamp(hold_px + hold_shift, int2(0, 0), hold_last), 0)).xyz * prev_exp_scale);
+                    if (lone)
+                    {
+                        level = float2(hold_top(tex_new, hold_px, hold_last, pre_exp.x, own.x), own.y);
+                    }
+                    else
+                    {
+                        level = hold_levels(tex_new, tex_old, hold_px, hold_shift, hold_last, hold_both, pre_exp.x,
+                                            prev_exp_scale, own);
+                    }
+                    way = lone ? min(hold_way(level, HOLD_LONE), 0) : hold_way(level, HOLD_RATIO_LIGHTS);
+                    gone = level.y > HOLD_GONE * level.x;
+                }
+            }
+
+            int run = hold_run(int(hold_was));
+            run = (way != 0) ? (run + way) : (run - sign(run));
+            bool whole = int(hold_was) >= HOLD_WHOLE;
+            bool opened = whole && way != 0 && (run >= HOLD_UP || run <= -HOLD_DOWN);
+            int left = gone ? 1 : HOLD_OPEN;
+            // Beside something that moves the title's own number counts, if it is more than HOLD_BESIDE: never worse than off.
+            int beside_most = max(hist_frames, HOLD_BESIDE);
+            hist_frames = clamp(opened ? left : hist_avg, 1, HOLD_COUNT);
+            hold_stored = opened ? left : (whole ? hold_store(run) : min(int(hold_was) + 1, HOLD_WHOLE));
+            if (hold_moves)
+            {
+                hist_frames = min(hist_frames, beside_most);
+                hold_stored = min(hold_stored, min(beside_most, HOLD_WHOLE));
+            }
+            hold_long = !hold_moves && hist_frames >= HOLD_COUNT;
+            if (hist_frames <= HOLD_FILL)
+            {
+                cur_diff = hold_mean(tex_cur_diff, hold_px, hold_last, hold_like, pre_exp.x, cur_diff);
+            }
+        }
+        else
+        {
+            hold_stored = min(hist_frames, HOLD_WHOLE);
+        }
+#endif
+
         int max_frames = is_foliage_or_m2 ? int(c084.y) : int(c084.x);
         blend_alpha = 1.0f - rcp(float(min(max_frames, hist_frames)));
+#if XIAOHU_GI_HOLD == 2
+        hold_blend = blend_alpha;
+        if (hold_long)
+        {
+            blend_alpha = max(blend_alpha, 1.0f - rcp(hold_rests ? HOLD_FRAMES : HOLD_MOVING_FRAMES));
+        }
+#endif
 
         // Perceptual sqrt-space blend for HDR (> 1.0) values (0x1118..0x11b0).
         float3 cur_s = select(cur_diff > 1.0f, sqrt(max(cur_diff, 0.0f)), cur_diff);
@@ -563,7 +770,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
     if (diff_rgb9e5)
     {
         RWTexture2D<uint> out_diff_p = ResourceDescriptorHeap[table_slot(table1, 0x2e0u)];
+#if XIAOHU_GI_HOLD == 2
+        out_diff_p[px] = hold_still ? hold_pack(diff_out, hold_dice(px, cur_diff, lin_z)) : pack_rgb9e5(diff_out);
+#else
         out_diff_p[px] = pack_rgb9e5(diff_out);
+#endif
     }
     else
     {
@@ -601,6 +812,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
     out_depth[px] = lmul(has_spec1 ? -1.0f : 1.0f, lin_z);
     out_norm[px] = float4(encode_oct_unorm(cur_n), 0.0f, 0.0f);
     uint packed_meta = (mat_class << 6u) | (uint(cur_spec_bucket * asfloat(0x3edb6db8u)) << 4u) | uint(min(15, hist_frames));
+#if XIAOHU_GI_HOLD == 1
+    // On a smooth surface the glossy light's own count: the title's cap leaves it at one frame there.
+    packed_meta = hold_smooth ? ((packed_meta & 0xf0u) | uint(hold_left)) : packed_meta;
+#elif XIAOHU_GI_HOLD == 2
+    packed_meta = (packed_meta & 0xf0u) | uint(clamp(hold_stored, 1, 15));
+#endif
     out_meta[px] = packed_meta;
 
     // Shared exposure-tonemap scale when either specular path runs.
@@ -618,17 +835,42 @@ void main(uint3 dtid : SV_DispatchThreadID)
     {
         Texture2D<float4> tex_cur_spec1 = ResourceDescriptorHeap[table_slot(table1, 0x160u)];
         float3 s1_col = lmul3(pre_exp.x, tex_cur_spec1.Load(int3(px, 0)).xyz);
+#ifdef XIAOHU_GI_HOLD
+        float3 hold_seed = s1_col;
+#endif
         s1_col = lmul3(rcp(mad(tm_scale, rec709_luma(s1_col), 1.0f)), s1_col);
 
+#if XIAOHU_GI_HOLD == 1
+        // The view's turn around this point since the last frame, in radians, sets how many frames still fit.
+        float hold_turn = length(float3(-cam_dir.x, cam_dir.y, cam_dir.z) + prev_dir);
+        float hold_fit = clamp(HOLD_LAG / max(hold_turn, 1.0e-5f), 1.0f, HOLD_MOVING_FRAMES);
+        float hold_keep = 1.0f - rcp(clamp((hold_left >= HOLD_COUNT) ? hold_most : float(hold_left), 1.0f, hold_fit));
+        if (blend_alpha > 0.0f || (hold_smooth && hold_keep > 0.0f))
+#elif XIAOHU_GI_HOLD == 2
+        [branch]
+        if (hold_still && hist_frames <= HOLD_FILL && hold_like != 0u)
+        {
+            s1_col = hold_fill(tex_cur_spec1, hold_px, hold_last, hold_like, pre_exp.x, tm_scale, s1_col);
+        }
         if (blend_alpha > 0.0f)
+#else
+        if (blend_alpha > 0.0f)
+#endif
         {
             // Gather order: .w=TL(tap_w.x), .z=TR(tap_w.y), .x=BL(tap_w.z), .y=BR(tap_w.w).
             float4 w_gath = float4(tap_w.z, tap_w.w, tap_w.y, tap_w.x);
             bool4 wg_pos = w_gath > 0.0f;
             Texture2D<float4> tex_prev_spec1 = ResourceDescriptorHeap[table_slot(table1, 0x0a0u)];
+#if XIAOHU_GI_HOLD == 2
+            float4 ps_r;
+            float4 ps_g;
+            float4 ps_b;
+            hold_taps(tex_prev_spec1, gather_uv, hold_spread, hold_x.zwyx, hold_y.zwyx, ps_r, ps_g, ps_b);
+#else
             float4 ps_r = tex_prev_spec1.GatherRed(s1, gather_uv);
             float4 ps_g = tex_prev_spec1.GatherGreen(s1, gather_uv);
             float4 ps_b = tex_prev_spec1.GatherBlue(s1, gather_uv);
+#endif
 
             float prev_exp_scale = asfloat(buf_prev_exp.Load(min(shift_t0_4c0, MAX_BYTE)));
             float3 prev_s1;
@@ -637,12 +879,32 @@ void main(uint3 dtid : SV_DispatchThreadID)
             prev_s1.z = lmul(prev_exp_scale, dot4_gath(select(wg_pos, ps_b, 0.0f), w_gath));
 
             float inv_ps1_tm = rcp(mad(rec709_luma(prev_s1), tm_scale, 1.0f));
+#if XIAOHU_GI_HOLD == 2
+            float s1_alpha = lmul(lmul(hold_blend, spec_hist_factor), spec_angle_w);
+            if (hold_still)
+            {
+                // As long as the matte light on a rough surface, on a smoother one until the view has turned by HOLD_LAG.
+                float hold_turn = length(float3(-cam_dir.x, cam_dir.y, cam_dir.z) + prev_dir);
+                float hold_fit = clamp(HOLD_LAG / max(hold_turn, 1.0e-5f), 1.0f, HOLD_MOVING_FRAMES);
+                float hold_keep = (hold_rough >= HOLD_ROUGH) ? blend_alpha : min(blend_alpha, 1.0f - rcp(hold_fit));
+                s1_alpha = max(s1_alpha, hold_keep * spec_angle_w);
+            }
+#else
             float s1_alpha = lmul(lmul(blend_alpha, spec_hist_factor), spec_angle_w);
+#if XIAOHU_GI_HOLD == 1
+            s1_alpha = hold_smooth ? max(s1_alpha, hold_keep * spec_angle_w) : s1_alpha;
+#endif
+#endif
             s1_col = mad(mad(prev_s1, inv_ps1_tm, -s1_col), s1_alpha, s1_col);
         }
 
         s1_col = lmul3(rcp(mad(-rec709_luma(s1_col), tm_scale, 1.0f)), s1_col);
         float3 s1_out = lmul3(pre_exp.y, s1_col);
+#if XIAOHU_GI_HOLD == 1
+        s1_out = hold_smooth ? hold_round_copy(s1_out, hold_dice(px, hold_seed, lin_z)) : s1_out;
+#elif XIAOHU_GI_HOLD == 2
+        s1_out = hold_still ? hold_round_copy(s1_out, hold_dice(px, hold_seed, lin_z)) : s1_out;
+#endif
         if (spec_rgb9e5)
         {
             RWTexture2D<uint> out_spec1_p = ResourceDescriptorHeap[table_slot(table1, 0x260u)];
@@ -675,13 +937,30 @@ void main(uint3 dtid : SV_DispatchThreadID)
     {
         Texture2D<float4> tex_cur_spec2 = ResourceDescriptorHeap[table_slot(table1, 0x060u)];
         float3 s2_col = lmul3(pre_exp.x, tex_cur_spec2.Load(int3(px, 0)).xyz);
+#if XIAOHU_GI_HOLD == 2
+        float hold_u = hold_dice(px, s2_col, lin_z);
+        [branch]
+        if (hold_still && hist_frames <= HOLD_FILL && hold_like != 0u && blend_alpha > 0.0f)
+        {
+            s2_col *= rcp(mad(tm_scale, rec709_luma(s2_col), 1.0f));
+            s2_col = hold_fill(tex_cur_spec2, hold_px, hold_last, hold_like, pre_exp.x, tm_scale, s2_col);
+            s2_col *= rcp(mad(-rec709_luma(s2_col), tm_scale, 1.0f));
+        }
+#endif
 
         if (blend_alpha > 0.0f)
         {
             Texture2D<float4> tex_prev_spec2 = ResourceDescriptorHeap[table_slot(table1, 0x1a0u)];
+#if XIAOHU_GI_HOLD == 2
+            float4 ps2_r;
+            float4 ps2_g;
+            float4 ps2_b;
+            hold_taps(tex_prev_spec2, gather_uv, hold_spread, hold_x.zwyx, hold_y.zwyx, ps2_r, ps2_g, ps2_b);
+#else
             float4 ps2_r = tex_prev_spec2.GatherRed(s1, gather_uv);
             float4 ps2_g = tex_prev_spec2.GatherGreen(s1, gather_uv);
             float4 ps2_b = tex_prev_spec2.GatherBlue(s1, gather_uv);
+#endif
 
             float4 sum_rgb = (ps2_r + ps2_g) + ps2_b;
             float4 w_gath = float4(tap_w.z, tap_w.w, tap_w.y, tap_w.x);
@@ -704,7 +983,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float prev_exp_scale = asfloat(buf_prev_exp.Load(min(shift_t0_4c0, MAX_BYTE)));
                 prev_s2 = lmul3(prev_exp_scale, prev_s2);
                 float inv_ps2_tm = rcp(mad(rec709_luma(prev_s2), tm_scale, 1.0f));
+#if XIAOHU_GI_HOLD == 2
+                float s2_alpha = lmul(lmul(hold_blend, spec_hist_factor), spec_angle_w);
+                s2_alpha = hold_still ? max(s2_alpha, blend_alpha * spec_angle_w) : s2_alpha;
+#else
                 float s2_alpha = lmul(lmul(blend_alpha, spec_hist_factor), spec_angle_w);
+#endif
                 s2_col = mad(mad(prev_s2, inv_ps2_tm, -s2_col), s2_alpha, s2_col);
             }
             s2_col = lmul3(rcp(mad(-rec709_luma(s2_col), tm_scale, 1.0f)), s2_col);
@@ -714,7 +998,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
         if (spec_rgb9e5)
         {
             RWTexture2D<uint> out_spec2_p = ResourceDescriptorHeap[table_slot(table1, 0x280u)];
+#if XIAOHU_GI_HOLD == 2
+            out_spec2_p[px] = hold_still ? hold_pack(s2_out, hold_u) : pack_rgb9e5(s2_out);
+#else
             out_spec2_p[px] = pack_rgb9e5(s2_out);
+#endif
         }
         else
         {
@@ -743,7 +1031,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
             ph_val.x = saturate(float(prev_h & 63u) * asfloat(0x3c820821u));
             ph_val.y = saturate(float((prev_h >> 6u) & 31u) * asfloat(0x3d042108u));
             ph_val.z = saturate(float((prev_h >> 11u) & 31u) * asfloat(0x3d042108u));
+#if XIAOHU_GI_HOLD == 2
+            h_val = mad(ph_val - h_val, hold_blend, h_val);
+#else
             h_val = mad(ph_val - h_val, blend_alpha, h_val);
+#endif
         }
 
         h_val = saturate(h_val);

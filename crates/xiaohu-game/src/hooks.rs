@@ -458,6 +458,51 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
+    /// What the frame reset stands at, and its callback that reads through
+    /// two pointers of it (`xiaohu_gpu::framereset`).
+    pub reset_state: ResetState,
+}
+
+/// A global of the title and an instruction that names it, whose operand is
+/// compared before the global is read: an entry's bytes say that a function is
+/// the one meant, and this says the same of a place in the data.
+#[derive(Debug, Clone, Copy)]
+pub struct Named {
+    /// Offset of the global in the image.
+    pub at: usize,
+    /// Offset of the instruction, where in it the 32-bit displacement of its
+    /// RIP-relative operand is, and its length.
+    pub by: usize,
+    pub operand: usize,
+    pub len: usize,
+}
+
+impl Named {
+    /// The displacement the instruction holds if it names the global.
+    pub const fn displacement(&self) -> [u8; 4] {
+        (self.at.wrapping_sub(self.by + self.len) as u32).to_le_bytes()
+    }
+}
+
+/// The title's frame reset: a loop of 48 callbacks (`+0x2473560`) the render
+/// thread runs at a frame's end.
+#[derive(Debug, Clone, Copy)]
+pub struct ResetState {
+    /// `g_frame_reset_request` as the loop tests it.
+    pub request: Named,
+    /// The loop's byte set around its callbacks, the byte that has it run
+    /// them without its lock, and the count (a u32) that holds it off.
+    pub running: Named,
+    pub forced: Named,
+    pub blockers: Named,
+    /// What the 40th callback, `pass`, makes a pass's four states from: the
+    /// pointer to its render target, which the 18th callback makes again, and
+    /// the pointer to its effect, found by name at the renderer's second init.
+    /// It reads through both.
+    pub target: Named,
+    pub effect: Named,
+    /// Takes nothing; no caller uses its result.
+    pub pass: Function,
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -2100,6 +2145,22 @@ const HOOKS: &[Hooks] = &[Hooks {
         // vmovss xmm1, [rcx+0x94].
         own_resolve_size: Function { rva: 0x7E_9380, entry: &[0xC5, 0xFA, 0x10, 0x89, 0x94, 0x00, 0x00, 0x00], rip_relative: &[] },
         reset_request: 0x75D_E420,
+        reset_state: ResetState {
+            // cmp byte [rip+d], 1.
+            request: Named { at: 0x75D_E420, by: 0x247_35B6, operand: 2, len: 7 },
+            // mov byte [rip+d], 1.
+            running: Named { at: 0x75D_E421, by: 0x247_35A4, operand: 2, len: 7 },
+            // cmp byte [rip+d], 1.
+            forced: Named { at: 0x75D_E422, by: 0x247_3590, operand: 2, len: 7 },
+            // cmp dword [rip+d], 0.
+            blockers: Named { at: 0x75D_E448, by: 0x247_3587, operand: 2, len: 7 },
+            // mov rax, [rip+d].
+            target: Named { at: 0x7B9_7610, by: 0x577_D590, operand: 3, len: 7 },
+            // mov rsi, [rip+d].
+            effect: Named { at: 0x861_5FE8, by: 0x577_D44D, operand: 3, len: 7 },
+            // push r14, rsi, rdi, rbp.
+            pass: Function { rva: 0x577_D3C0, entry: &[0x41, 0x56, 0x56, 0x57, 0x55], rip_relative: &[] },
+        },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
@@ -2463,6 +2524,42 @@ const HOOKS: &[Hooks] = &[Hooks {
                 rip_relative: &[],
             },
         },
+        optical: Some(OpticalView {
+            gameplay: 0x099F_ECE8,
+            director: 0x098C_14E8,
+            directors: 0x098C_14F4,
+            camera: 0x098C_1580,
+            camera_class: 0x098C_1590,
+            cameras: 0x098C_15B4,
+            aims: 0x098D_7819,
+            play_classes: [0x1F13_C983, 0xA2E9_2989],
+            checks: &[
+                // mov rax, [rip + 0x0498b0d1]; ret  -> 0x099f_ece8 (gameplay)
+                OpticalCheck { rva: 0x507_3C10, bytes: &[0x48, 0x8B, 0x05, 0xD1, 0xB0, 0x98, 0x04, 0xC3] },
+                // mov rax, [rip + 0x047d7321]; ret  -> 0x098c_14e8 (director)
+                OpticalCheck { rva: 0x50E_A1C0, bytes: &[0x48, 0x8B, 0x05, 0x21, 0x73, 0x7D, 0x04, 0xC3] },
+                // mov eax, [rip + 0x095718fe]       -> 0x098c_14f4 (directors)
+                OpticalCheck { rva: 0x34_FBF0, bytes: &[0x8B, 0x05, 0xFE, 0x18, 0x57, 0x09] },
+                // mov rcx, [rip + 0x08c54f10]       -> 0x098c_1580 (camera)
+                OpticalCheck { rva: 0xC6_C669, bytes: &[0x48, 0x8B, 0x0D, 0x10, 0x4F, 0xC5, 0x08] },
+                // mov rax, [rcx]; mov edx, 0x1f13c983; call [rax+8]
+                OpticalCheck {
+                    rva: 0xC6_C679,
+                    bytes: &[0x48, 0x8B, 0x01, 0xBA, 0x83, 0xC9, 0x13, 0x1F, 0xFF, 0x50, 0x08],
+                },
+                // mov rax, [rcx]; mov edx, 0xa2e92989; call [rax+8]
+                OpticalCheck {
+                    rva: 0xC6_C696,
+                    bytes: &[0x48, 0x8B, 0x01, 0xBA, 0x89, 0x29, 0xE9, 0xA2, 0xFF, 0x50, 0x08],
+                },
+                // mov [rip + 0x08c54a95], eax       -> 0x098c_1590 (camera_class)
+                OpticalCheck { rva: 0xC6_CAF5, bytes: &[0x89, 0x05, 0x95, 0x4A, 0xC5, 0x08] },
+                // mov [rip + 0x08c54b2d], edi       -> 0x098c_15b4 (cameras)
+                OpticalCheck { rva: 0xC6_CA81, bytes: &[0x89, 0x3D, 0x2D, 0x4B, 0xC5, 0x08] },
+                // cmp byte ptr [rip + 0x05a80408], 1 -> 0x098d_7819 (aims)
+                OpticalCheck { rva: 0x3E5_740A, bytes: &[0x80, 0x3D, 0x08, 0x04, 0xA8, 0x05, 0x01] },
+            ],
+        }),
     }),
     audio_lock_fix: Some(AudioLockFix {
         // `aud_mix_output_streams_q` (+0x5267720) acquires the recursive audio
@@ -2671,6 +2768,32 @@ pub struct FirstPerson {
     pub view_state: usize,
     pub fields: ViewFields,
     pub menu: ViewMenu,
+    /// Camera-selection and aiming globals checked against the image to recover
+    /// forced first-person view after binoculars are put away.
+    pub optical: Option<OpticalView>,
+}
+
+/// One instruction slice verified against the mapped title image before reading
+/// the optical-view globals.
+#[derive(Debug, Clone, Copy)]
+pub struct OpticalCheck {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+}
+
+/// Title globals naming the active camera selection and weapon-aiming state,
+/// with exact code checks proving every offset and class hash in this image.
+#[derive(Debug, Clone, Copy)]
+pub struct OpticalView {
+    pub gameplay: usize,
+    pub director: usize,
+    pub directors: usize,
+    pub camera: usize,
+    pub camera_class: usize,
+    pub cameras: usize,
+    pub aims: usize,
+    pub play_classes: [u32; 2],
+    pub checks: &'static [OpticalCheck],
 }
 
 /// Offsets in the title's view object (type hash 0x2B95EA5E), read in its
@@ -2938,6 +3061,19 @@ mod tests {
         for pair in phases.names.windows(2) {
             assert!(pair[0].0 < pair[1].0, "phase IDs must stay strictly sorted and unique");
         }
+    }
+
+    #[test]
+    fn a_named_global_is_told_by_its_instructions_operand() {
+        let mode = hooks(crate::KNOWN_BUILDS[0].blake3).unwrap().upscaler_mode.unwrap();
+        let r = mode.reset_state;
+        // The loop's test of the request, seven bytes at +0x24735B6: +0x75DE420 lies 0x516AE63 behind its end.
+        assert_eq!(r.request.at, mode.reset_request);
+        assert_eq!(r.request.displacement(), [0x63, 0xAE, 0x16, 0x05]);
+        // The pass's load of its effect at +0x577D44D: 0x2E98B94 to +0x8615FE8.
+        assert_eq!(r.effect.displacement(), [0x94, 0x8B, 0xE9, 0x02]);
+        // A place before the instruction: a negative displacement.
+        assert_eq!(Named { at: 0x100, by: 0x200, operand: 3, len: 7 }.displacement(), [0xF9, 0xFE, 0xFF, 0xFF]);
     }
 
     #[test]

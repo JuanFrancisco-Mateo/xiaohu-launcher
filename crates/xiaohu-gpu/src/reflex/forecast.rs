@@ -1,6 +1,7 @@
-//! `XIAOHU_BRAIN_NEURAL` ("Neural forecast" in the menu; off by default): when
-//! will the card be done with the frame of the tick that is about to begin? The
-//! hold ([`super::hold`]) starts the tick by that.
+//! `XIAOHU_BRAIN_NEURAL` ("Neural forecast" in the menu; on by default where the
+//! hold is, `crate::brain::on_by_itself`): when will the card be done with the frame
+//! of the tick that is about to begin? The hold ([`super::hold`]) starts the tick by
+//! that.
 //!
 //! Licensed under GPL-3.0-or-later.
 //!

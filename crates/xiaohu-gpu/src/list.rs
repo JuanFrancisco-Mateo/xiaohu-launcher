@@ -232,6 +232,55 @@ fn parts_given_up(parts: &mut Vec<Part>) {
     }
 }
 
+/// Marks a closed title list's place in `descriptor::stage` as closed (or kept
+/// if any of its host lists were marked `relied_on`).
+fn all_made(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: one of our lists, closed: nothing records into it.
+    let list = unsafe { &*this.cast::<List>() };
+    let kept = list
+        .earlier
+        .iter()
+        .map(|part| &*part.host)
+        .chain(list.host.as_deref())
+        .any(crate::host::HostList::relied_on);
+    let place = list.state.lock().unwrap_or_else(|e| e.into_inner()).order_place();
+    crate::descriptor::stage::closed(&[place], kept);
+}
+
+/// Checks every list entering `ExecuteCommandLists`; any list whose place was
+/// given up while closed is left out (keeping only safe deferred CPU writes).
+pub(crate) fn going(lists: &[This]) {
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        // SAFETY: one of our lists, closed and submitted.
+        let list = unsafe { &*this.cast::<List>() };
+        let place = list.state.lock().unwrap_or_else(|e| e.into_inner()).order_place();
+        if !crate::descriptor::stage::sent(&[place]) {
+            leave_out(this);
+        }
+    }
+}
+
+fn leave_out(this: This) {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        tracing::warn!("lists: a list given up while closed was submitted after all and is left out");
+    }
+    // SAFETY: one of our lists, closed and submitted.
+    let list = unsafe { &*this.cast::<List>() };
+    crate::dlssfg::discard_recording(this);
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+    for host in list.earlier.iter().map(|part| &*part.host).chain(list.host.as_deref()) {
+        host.keep_writes_only();
+    }
+    list.taken.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Drop for List {
     fn drop(&mut self) {
         // First: [`let_go_of_replaced_pools`] may be at this very list.
@@ -351,7 +400,10 @@ pub(crate) fn with_state_for_upscaler(this: This, f: impl FnOnce(&crate::host::H
         settle(this);
         maybe_cut(this, UPSCALER_UNITS);
     }
-    with_work(this, f);
+    with_work(this, |list, state| {
+        list.rely();
+        f(list, state);
+    });
 }
 
 // State setters do not consume pending writes. Draws, dispatches and
@@ -665,6 +717,7 @@ fn record_work_here(this: This, f: impl FnOnce(&crate::host::HostList) -> bool) 
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.row.end();
         let host = list.host.as_deref()?;
+        host.rely();
         host.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::drawpairs::interrupt(host);
         host.leave_mesh();
@@ -679,6 +732,7 @@ fn record_work_here(this: This, f: impl FnOnce(&crate::host::HostList) -> bool) 
         // SAFETY: one of our lists, by its table.
         let list = unsafe { &*this.cast::<List>() };
         let host = list.host.as_deref()?;
+        host.rely();
         host.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::drawpairs::interrupt(host);
         host.leave_mesh();
@@ -1585,6 +1639,32 @@ const SPARE_STATE_PAYLOAD_BYTES_MOST: usize = 256 << 20;
 /// `XIAOHU_SPARE_STATE_BUDGET=1`.
 const SPARE_STATES_PAYLOAD_BYTES_MOST: usize = 1 << 30;
 
+/// Of the host lists given back ([`IDLE`]), how many still hold barrier
+/// entries of textures placed in layout `pool` of the alias pool, and how many
+/// entries: none should (`XIAOHU_POOL_LET_GO`). Those the title's own lists
+/// were given for their next recording are not looked at.
+pub(crate) fn given_back_holding(pool: u64) -> (usize, usize) {
+    let count = |all: (usize, usize), host: &crate::host::HostList| match host.entries_in_pool(pool) {
+        0 => all,
+        n => (all.0 + 1, all.1 + n),
+    };
+    if crate::perf_flags::thin_pool_split() {
+        let mut all = (0, 0);
+        for compute in [false, true] {
+            for (host, _) in IDLE_SPLIT.lock_bucket(compute).iter() {
+                all = count(all, &*host.0);
+            }
+        }
+        return all;
+    }
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = (0, 0);
+    for Idle(host, _) in idle.direct.iter().chain(&idle.compute) {
+        all = count(all, &**host);
+    }
+    all
+}
+
 fn spare_state_budget_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::perf_flags::env_bool_default_off_with_alias(
@@ -1818,6 +1898,42 @@ pub(super) fn discard_native_fallback(this: This, closed: bool) {
         host.release();
     }
     ensure_host_kind(this, false);
+}
+
+/// Whether `this` records into a host list of the compute type now.
+pub(super) fn records_compute(this: This) -> bool {
+    // SAFETY: exclusively owned by the thread translating `this`, which is not null.
+    unsafe { &*this.cast::<List>() }.host.as_ref().is_some_and(|h| h.is_compute())
+}
+
+/// What `this` records from here on is watched (`crate::builds_beside`).
+pub(super) fn watch_as_compute(this: This) {
+    // SAFETY: settled: nothing else records into it.
+    if let Some(host) = &unsafe { &*this.cast::<List>() }.host {
+        host.watch_as_compute();
+    }
+}
+
+/// The recording of `this` goes on in a host list of the direct type, behind the
+/// one of the compute type (`crate::builds_beside`).
+pub(super) fn go_on_direct(this: This) {
+    // SAFETY: exclusively owned by the thread translating `this`, which is not null.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if let Some(fresh) = fresh_list_of(false) {
+        go_on_in(list, fresh);
+        return;
+    }
+    // Out of memory: the rest is left out, as where no host list could be had at the
+    // recording's begin.
+    tracing::warn!("command lists: no host list for the rest of a compute recording; it is left out");
+    if let Some(done) = list.host.take() {
+        crate::indirect_coalesce::flush(&done);
+        crate::drawpairs::interrupt(&done);
+        crate::barriers::flush(&done);
+        done.close();
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
 }
 
 /// Resets `this` with `pipeline` (used when replaying a deferred `RESET` op
@@ -3280,6 +3396,7 @@ extern "system" fn close(this: This) -> HRESULT {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
+    all_made(this);
     if crate::perf_flags::alias_lists_let_go() && !this.is_null() {
         // SAFETY: the title passes one of our lists. Nothing below touches it.
         let list = unsafe { &*this.cast::<List>() };
@@ -5444,14 +5561,15 @@ fn stage_cross_format_texture_copy(
 const COPY_FOOTPRINT: u32 = 1;
 
 /// Snapshots a hair colour lookup table's CPU footprint on the recording thread
-/// so thin-list deferred translation still sees the pre-reuse bytes when
-/// `XIAOHU_HAIR_TABLE_SNAPSHOT=1`.
+/// so thin-list deferred translation still sees the pre-reuse bytes
+/// (`XIAOHU_HAIR_TABLE_SNAPSHOT`).
 pub(super) fn snapshot_hair_footprint(dst: &CopyLocation, src: &CopyLocation) -> Option<Box<[u8]>> {
     if src.kind != COPY_FOOTPRINT
-        || !crate::hairtables::should_snapshot(dst.kind == COPY_FOOTPRINT, dst.resource as usize)
+        || !crate::hairtables::should_snapshot(dst.kind == COPY_FOOTPRINT, dst.resource as usize, src.footprint.bytes())
     {
         return None;
     }
+    let began = std::time::Instant::now();
     let bytes = src.footprint.bytes()?;
     let len = usize::try_from(bytes).ok()?;
     let data = buffer_range(src.resource, src.footprint.offset, bytes)?;
@@ -5462,6 +5580,7 @@ pub(super) fn snapshot_hair_footprint(dst: &CopyLocation, src: &CopyLocation) ->
     snapshot.try_reserve_exact(len).ok()?;
     snapshot.resize(len, 0);
     crate::host::fill_at_recording(snapshot.as_mut_ptr(), data, len);
+    crate::hairtables::took(bytes, began);
     Some(snapshot.into_boxed_slice())
 }
 
@@ -5602,7 +5721,7 @@ pub(super) fn copy_texture_region_snapshot(
             let snapshot = snapshot.filter(|s| s.len() == bytes as usize);
             let how = crate::hairtables::fill(
                 snapshot.is_some(),
-                || crate::hairtables::should_snapshot(dst.kind == FOOTPRINT, dst.resource as usize),
+                || crate::hairtables::should_snapshot(dst.kind == FOOTPRINT, dst.resource as usize, Some(bytes)),
                 || {
                     // SAFETY: `list` came from it above: one of our lists, recorded by this
                     // thread.
@@ -5612,11 +5731,20 @@ pub(super) fn copy_texture_region_snapshot(
             );
             match (how, snapshot) {
                 (crate::hairtables::Fill::Snapshot, Some(captured)) => {
+                    if crate::perf_flags::hair_table_check() {
+                        let mut now = vec![0u8; captured.len()];
+                        crate::host::fill_at_recording(now.as_mut_ptr(), data, now.len());
+                        crate::hairtables::compared(now[..] == captured[..]);
+                    }
                     // SAFETY: `staging` is a live upload allocation of `bytes` bytes
                     // owned by `list`, disjoint from the recording-thread snapshot.
                     unsafe { std::ptr::copy_nonoverlapping(captured.as_ptr(), staging, captured.len()) };
                 }
-                (crate::hairtables::Fill::Now, _) => list.fill_now(staging, data, bytes as usize),
+                (crate::hairtables::Fill::Now, _) => {
+                    let began = std::time::Instant::now();
+                    list.fill_now(staging, data, bytes as usize);
+                    crate::hairtables::took(bytes, began);
+                }
                 _ => list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint),
             }
             (buffer, 0)

@@ -1,9 +1,19 @@
-//! Opt-in shadows-only NVIDIA DLSS Ray Reconstruction
-//! (`XIAOHU_DLSS_RR_SHADOWS=1` / `VICTORY_DLSS_RR_SHADOWS=1`, default OFF),
-//! evaluated directly through NGX (`NVSDK_NGX_Feature_RayReconstruction = 13`)
-//! at the title's upscaler dispatch (`ffxDispatch`).
+//! Opt-in NVIDIA DLSS Ray Reconstruction, evaluated directly through NGX
+//! (`NVSDK_NGX_Feature_RayReconstruction = 13`) at the title's upscaler
+//! dispatch (`ffxDispatch`), in DLSS Super Resolution's place. Two switches ask
+//! for it, each for itself and both off by default:
+//! - `XIAOHU_DLSS_RR_SHADOWS=1` (`VICTORY_DLSS_RR_SHADOWS=1`): for the
+//!   ray-traced shadows, below;
+//! - `XIAOHU_REFL_RAYS_HIGH=3` (`crate::reflections`, reconstructed): for the
+//!   ray-traced reflections. The shadows' denoiser stays. While it runs the
+//!   reflections' images hold the frame's rays where a mirror moves
+//!   (`crate::refl_calm::raw`, [`takes_rays`]), and it is told how far they went
+//!   and what surface they were sent off. They leave the images some dispatches
+//!   before it stops ([`LEAVES_IN`]), so the picture behind it is never the raw
+//!   one. It begins once the world has stood for a while ([`Wait`]): its making
+//!   takes a moment and does not fall into the loading of a save.
 //!
-//! This module intentionally touches **ray-traced shadows only**:
+//! For the shadows this module touches **ray-traced shadows only**:
 //! - Zero reflection, glass, mirror, water, or SSR title patches.
 //! - Zero reflection shader variants, zero added rays, zero reflection stores.
 //! - Only the two verified RT shadow-mask denoiser bypass sites (`0x142_8187`,
@@ -14,7 +24,7 @@
 //!   `GBuffer.SpecularMvec = NULL`.
 //!
 //! Activation requires ALL of:
-//! - `XIAOHU_DLSS_RR_SHADOWS=1` (or `VICTORY_DLSS_RR_SHADOWS=1`; default OFF),
+//! - one of the two switches,
 //! - a discrete NVIDIA RTX GPU with NGX initialized,
 //! - DLSS Super Resolution selected as the active upscaler,
 //! - hardware ray tracing enabled (`hwrt_policy::decision().enabled`),
@@ -32,8 +42,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -80,6 +90,16 @@ const NGX_RR_BASE_BYTES: u64 = 200 << 20;
 /// ~47.5 MiB at 1080p, ~84 MiB at 1440p, ~190 MiB at 4K).
 const NGX_RR_OUTPUT_BYTES_PER_PIXEL: u64 = 24;
 
+/// NVIDIA's own numbers for preset F (DLSS-RR Integration Guide, June 2026,
+/// table 1): 154 MB at 1920 x 1080, 268 at 2560 x 1440, 579 at 3840 x 2160.
+/// So many bytes an output pixel hold all three; at 4K it is more than the
+/// estimate above.
+const NGX_RR_TABLE_BYTES_PER_PIXEL: u64 = 78;
+
+/// Kept free besides for the reflections where frames are generated: that
+/// makes buffers of its own as it goes.
+const BESIDE_FRAME_GENERATION_BYTES: u64 = 384 << 20;
+
 /// Guide texture footprint: `3 x RGBA16F` = `24` bytes per render pixel (~12 MiB at 960x544).
 const GUIDE_BYTES_PER_RENDER_PIXEL: u64 = 24;
 
@@ -103,9 +123,65 @@ pub(crate) fn parse_rr_shadows_switch_in(xiaohu: Option<&OsStr>, victory: Option
     .unwrap_or(false)
 }
 
+/// The reflections are to be made with it ([`ask_for_reflections`]).
+static FOR_REFLECTIONS: AtomicBool = AtomicBool::new(false);
+/// They are now (`crate::reflections::ask`: a frame plan can go to best and back).
+static REFLECTIONS_NOW: AtomicBool = AtomicBool::new(false);
+/// Dispatches it still does before it stops, with the calmed picture: the rays
+/// leave the reflections' images first, and lists recorded ahead hold them for
+/// a frame or two.
+static LEAVING: AtomicU8 = AtomicU8::new(0);
+const LEAVES_IN: u8 = 3;
+/// The card's memory was short, before it began or in play.
+static OUT_OF_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// The ray-traced reflections are asked for with it, or not after all. Once
+/// before NGX is prepared, which looks for its file then.
+pub fn ask_for_reflections(asked: bool) {
+    FOR_REFLECTIONS.store(asked, Ordering::Release);
+    if !asked {
+        REFLECTIONS_NOW.store(false, Ordering::Release);
+    }
+}
+
+/// From the next frame on the reflections are made with it, or without.
+pub(crate) fn reflections_now(on: bool) {
+    let on = on && FOR_REFLECTIONS.load(Ordering::Acquire);
+    if on {
+        LEAVING.store(0, Ordering::Release);
+    }
+    if REFLECTIONS_NOW.swap(on, Ordering::AcqRel) && !on {
+        LEAVING.store(LEAVES_IN, Ordering::Release);
+    }
+}
+
+/// Whether the reflections' images get the frame's rays as they are: only where
+/// it cleans them, as the last dispatch says it does.
+#[inline]
+pub(crate) fn takes_rays() -> bool {
+    REFLECTIONS_NOW.load(Ordering::Relaxed) && LAST_PATH.load(Ordering::Relaxed) == 2 && ready()
+}
+
+/// The key of what the menu says where the reflections were asked for with it
+/// and it does not run.
+pub(crate) fn why_not() -> Option<&'static str> {
+    if !FOR_REFLECTIONS.load(Ordering::Relaxed) || (can_run() && crate::dlss::upscaler() == crate::dlss::DLSS) {
+        None
+    } else if OUT_OF_MEMORY.load(Ordering::Relaxed) {
+        Some("status.reflections_rr_memory")
+    } else {
+        Some("status.reflections_rr_not_here")
+    }
+}
+
+/// Whether either switch asked for it at the start.
+pub fn switch_requested() -> bool {
+    shadows_requested() || FOR_REFLECTIONS.load(Ordering::Relaxed)
+}
+
 /// Whether the user asked for shadows-only DLSS Ray Reconstruction at startup
 /// (`XIAOHU_DLSS_RR_SHADOWS=1`, default OFF).
-pub fn switch_requested() -> bool {
+pub fn shadows_requested() -> bool {
     static REQUESTED: OnceLock<bool> = OnceLock::new();
     *REQUESTED.get_or_init(|| {
         parse_rr_shadows_switch_in(
@@ -138,6 +214,44 @@ pub fn resolve_bypass_activation(
     rr_ready && patches_total > 0 && patches_applied == patches_total
 }
 
+/// When it may begin for the reflections. The world has been on the screen
+/// without a pause for [`Wait::DISPATCHES`] and [`Wait::TIME`]: what loads with
+/// it is there, the card's memory shows what the game takes, and the moment its
+/// making takes is not one of the loading.
+#[derive(Clone, Copy, Debug, Default)]
+struct Wait {
+    /// The first dispatch of the row, the last one, and how many.
+    row: Option<(Instant, Instant, u32)>,
+    over: bool,
+}
+
+impl Wait {
+    const DISPATCHES: u32 = 240;
+    const TIME: Duration = Duration::from_secs(8);
+    /// A pause this long is a loading screen, and the row begins anew.
+    const PAUSE: Duration = Duration::from_secs(2);
+
+    /// At a dispatch: whether it may run in it.
+    fn over_at(&mut self, now: Instant) -> bool {
+        if !self.over {
+            let (first, _, count) = self
+                .row
+                .filter(|(_, last, _)| now.saturating_duration_since(*last) < Self::PAUSE)
+                .unwrap_or((now, now, 0));
+            self.row = Some((first, now, count + 1));
+            self.over = count >= Self::DISPATCHES && now.saturating_duration_since(first) >= Self::TIME;
+        }
+        self.over
+    }
+}
+
+/// Asked once a dispatch: whether it may begin ([`Wait`]; for the shadows at
+/// once, as ever).
+pub(crate) fn due() -> bool {
+    static WAIT: Mutex<Wait> = Mutex::new(Wait { row: None, over: false });
+    shadows_requested() || WAIT.lock().unwrap_or_else(|e| e.into_inner()).over_at(Instant::now())
+}
+
 static BYPASS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Records whether both verified shadow-mask denoiser bypass patches were applied at startup.
@@ -168,10 +282,10 @@ pub(crate) const fn estimate_rr_vram_bytes(
     let guide_bytes = (render[0] as u64)
         .saturating_mul(render[1] as u64)
         .saturating_mul(GUIDE_BYTES_PER_RENDER_PIXEL);
-    let output_bytes = (output[0] as u64)
-        .saturating_mul(output[1] as u64)
-        .saturating_mul(NGX_RR_OUTPUT_BYTES_PER_PIXEL);
-    let model_estimate = NGX_RR_BASE_BYTES.saturating_add(output_bytes);
+    let output_pixels = (output[0] as u64).saturating_mul(output[1] as u64);
+    let reckoned = NGX_RR_BASE_BYTES.saturating_add(output_pixels.saturating_mul(NGX_RR_OUTPUT_BYTES_PER_PIXEL));
+    let table = output_pixels.saturating_mul(NGX_RR_TABLE_BYTES_PER_PIXEL);
+    let model_estimate = if table > reckoned { table } else { reckoned };
     let ngx_bytes = match ngx_reported_bytes {
         Some(reported) if reported > model_estimate => reported,
         _ => model_estimate,
@@ -309,7 +423,12 @@ pub(crate) fn check_turn_on_vram(
     output: [u32; 2],
     ngx_reported_bytes: Option<u64>,
 ) -> bool {
-    let rr_need = estimate_rr_vram_bytes(render, output, ngx_reported_bytes);
+    let beside = if FOR_REFLECTIONS.load(Ordering::Relaxed) && crate::dlssfg::running().is_some() {
+        BESIDE_FRAME_GENERATION_BYTES
+    } else {
+        0
+    };
+    let rr_need = estimate_rr_vram_bytes(render, output, ngx_reported_bytes).saturating_add(beside);
     let sample = current_vram_sample();
     let verdict = {
         let mut guard = VRAM_GUARD.lock().unwrap_or_else(|e| e.into_inner());
@@ -325,6 +444,7 @@ pub(crate) fn check_turn_on_vram(
             budget,
             used,
         } => {
+            OUT_OF_MEMORY.store(true, Ordering::Release);
             GIVEN_UP.store(true, Ordering::Release);
             release_guide_targets();
             tracing::warn!(
@@ -336,7 +456,7 @@ pub(crate) fn check_turn_on_vram(
                 vram_budget_mb = budget >> 20,
                 render = format_args!("{}x{}", render[0], render[1]),
                 output = format_args!("{}x{}", output[0], output[1]),
-                "DLSS Ray Reconstruction (shadows): refusing to turn on — card budget headroom {} MB is below required {} MB ({} MB RR need + {} MB safety margin; used {}/{} MB); staying on DLSS Super Resolution",
+                "DLSS Ray Reconstruction: refusing to turn on — card budget headroom {} MB is below required {} MB ({} MB RR need + {} MB safety margin; used {}/{} MB); staying on DLSS Super Resolution",
                 headroom >> 20,
                 required >> 20,
                 rr_need >> 20,
@@ -372,27 +492,34 @@ pub(crate) fn check_play_vram() -> bool {
             budget,
             used,
         } => {
-            GIVEN_UP.store(true, Ordering::Release);
-            release_guide_targets();
             tracing::warn!(
                 headroom_mb = headroom >> 20,
                 floor_mb = floor >> 20,
                 vram_used_mb = used >> 20,
                 vram_budget_mb = budget >> 20,
-                "DLSS Ray Reconstruction (shadows): turning off during play — card budget headroom {} MB dropped under {} MB floor (used {}/{} MB); releasing RR resources and falling back to DLSS Super Resolution",
+                "DLSS Ray Reconstruction: turning off during play — card budget headroom {} MB dropped under {} MB floor (used {}/{} MB); releasing RR resources and falling back to DLSS Super Resolution",
                 headroom >> 20,
                 floor >> 20,
                 used >> 20,
                 budget >> 20,
             );
-            false
+            goes_on_leaving()
         }
-        VramGuardVerdict::AlreadyTripped | VramGuardVerdict::RefuseTurnOn { .. } => {
-            GIVEN_UP.store(true, Ordering::Release);
-            release_guide_targets();
-            false
-        }
+        VramGuardVerdict::AlreadyTripped | VramGuardVerdict::RefuseTurnOn { .. } => goes_on_leaving(),
     }
+}
+
+/// At a dispatch behind the guard's verdict in play: true while it still does
+/// some for the reflections, whose rays go first; then it is off for the run.
+fn goes_on_leaving() -> bool {
+    OUT_OF_MEMORY.store(true, Ordering::Release);
+    reflections_now(false);
+    if LEAVING.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    GIVEN_UP.store(true, Ordering::Release);
+    release_guide_targets();
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -673,7 +800,7 @@ pub(crate) fn end_eval_timing(list: &HostList, slot: Option<u32>) {
             vram_headroom_mb = headroom_mb,
             vram_used_mb = used_mb,
             vram_budget_mb = budget_mb,
-            "DLSS Ray Reconstruction (shadows): GPU evaluate cost (1s)"
+            "DLSS Ray Reconstruction: GPU evaluate cost (1s)"
         );
     }
 }
@@ -776,7 +903,34 @@ pub(crate) fn hooks_active() -> bool {
 /// Whether shadows-only DLSS Ray Reconstruction is active for the current dispatch:
 /// it runs in DLSS's place, so with another upscaler it does not.
 pub fn ready() -> bool {
-    can_run() && crate::dlss::upscaler() == crate::dlss::DLSS
+    let asked_now = shadows_requested()
+        || REFLECTIONS_NOW.load(Ordering::Relaxed)
+        || LEAVING.load(Ordering::Relaxed) != 0;
+    asked_now && can_run() && crate::dlss::upscaler() == crate::dlss::DLSS
+}
+
+/// Off for the rest of the run: what it holds can go.
+pub(crate) fn given_up() -> bool {
+    GIVEN_UP.load(Ordering::Relaxed)
+}
+
+/// After so many dispatches in a row of its own the feature of DLSS Super
+/// Resolution beside it is idle; asked again after as many more.
+const SR_IDLE_AFTER: u32 = 300;
+/// Only where less than this is free: making it anew holds a frame up for a
+/// moment, so it stays where there is room.
+const SR_STAYS_ABOVE_BYTES: u64 = 1536 << 20;
+static IN_A_ROW: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the idle feature of DLSS Super Resolution may go to make room, asked
+/// at each dispatch of its own. (With the reflections alone: for the shadows it
+/// stays, as ever.)
+pub(crate) fn sr_may_go() -> bool {
+    let row = IN_A_ROW.load(Ordering::Relaxed);
+    FOR_REFLECTIONS.load(Ordering::Relaxed)
+        && row != 0
+        && row.is_multiple_of(SR_IDLE_AFTER)
+        && current_vram_sample().is_some_and(|v| v.budget != 0 && v.headroom() < SR_STAYS_ABOVE_BYTES)
 }
 
 /// Whether it can run in this session, now or once DLSS is chosen.
@@ -797,7 +951,7 @@ fn log_refused_once(reason: &str) {
     if !REFUSAL_LOGGED.swap(true, Ordering::Relaxed) {
         tracing::info!(
             reason,
-            "DLSS Ray Reconstruction (shadows): staying off ({reason}); keeping standard upscaler"
+            "DLSS Ray Reconstruction: staying off ({reason}); keeping standard upscaler"
         );
     }
 }
@@ -810,7 +964,7 @@ pub(crate) fn note_non_nvidia_skip(adapter: &str) {
     if !REFUSAL_LOGGED.swap(true, Ordering::Relaxed) {
         tracing::info!(
             adapter,
-            "DLSS Ray Reconstruction (shadows): staying off (host adapter is not a discrete NVIDIA RTX GPU)"
+            "DLSS Ray Reconstruction: staying off (host adapter is not a discrete NVIDIA RTX GPU)"
         );
     }
 }
@@ -849,10 +1003,10 @@ pub(crate) fn probe_ngx(map: crate::dlss::Map, model_dirs: &[PathBuf]) -> Option
                     ngx_available = ?available,
                     ngx_needs_driver = ?needs_driver,
                     init_result = %crate::dlss::init_result_text(init_result),
-                    "DLSS Ray Reconstruction (shadows): staying off ({reason}); keeping standard DLSS Super Resolution"
+                    "DLSS Ray Reconstruction: staying off ({reason}); keeping standard DLSS Super Resolution"
                 );
             }
-            Some(format!("Ray Reconstruction (shadows) off ({reason})"))
+            Some(format!("Ray Reconstruction off ({reason})"))
         }
         ActivationStatus::Active => {
             // Hard startup VRAM guard: if the card already lacks RR need + 512 MiB
@@ -880,7 +1034,7 @@ pub(crate) fn probe_ngx(map: crate::dlss::Map, model_dirs: &[PathBuf]) -> Option
                         margin_mb = margin >> 20,
                         vram_used_mb = used >> 20,
                         vram_budget_mb = budget >> 20,
-                        "DLSS Ray Reconstruction (shadows): refusing to turn on at startup — card budget headroom {} MB is below required {} MB ({} MB RR need + {} MB safety margin; used {}/{} MB); keeping standard DLSS Super Resolution",
+                        "DLSS Ray Reconstruction: refusing to turn on at startup — card budget headroom {} MB is below required {} MB ({} MB RR need + {} MB safety margin; used {}/{} MB); keeping standard DLSS Super Resolution",
                         headroom >> 20,
                         required >> 20,
                         rr_need >> 20,
@@ -890,7 +1044,7 @@ pub(crate) fn probe_ngx(map: crate::dlss::Map, model_dirs: &[PathBuf]) -> Option
                     );
                 }
                 return Some(format!(
-                    "Ray Reconstruction (shadows) refused (VRAM headroom {} MB < {} MB required)",
+                    "Ray Reconstruction refused (VRAM headroom {} MB < {} MB required)",
                     headroom >> 20,
                     required >> 20
                 ));
@@ -903,14 +1057,14 @@ pub(crate) fn probe_ngx(map: crate::dlss::Map, model_dirs: &[PathBuf]) -> Option
                         dll = %path.display(),
                         version = %ver,
                         preset = %rr_preset_label(active_rr_preset()),
-                        "DLSS Ray Reconstruction (shadows): ready (nvngx_dlssd.dll loaded from model folder)"
+                        "DLSS Ray Reconstruction: ready (nvngx_dlssd.dll loaded from model folder)"
                     );
                     s
                 }
                 None => {
                     tracing::info!(
                         preset = %rr_preset_label(active_rr_preset()),
-                        "DLSS Ray Reconstruction (shadows): ready, using driver copy of nvngx_dlssd.dll (run Get-NVIDIA-DLSS.cmd to fetch the Streamline model into nvidia-sdk)"
+                        "DLSS Ray Reconstruction: ready, using driver copy of nvngx_dlssd.dll (run Get-NVIDIA-DLSS.cmd to fetch the Streamline model into nvidia-sdk)"
                     );
                     "driver copy (run Get-NVIDIA-DLSS.cmd for current nvngx_dlssd.dll)".to_owned()
                 }
@@ -919,7 +1073,7 @@ pub(crate) fn probe_ngx(map: crate::dlss::Map, model_dirs: &[PathBuf]) -> Option
             AVAILABLE.store(true, Ordering::Release);
             start_prewarm();
             Some(format!(
-                "Ray Reconstruction (shadows) ready (preset {}, model {model_desc})",
+                "Ray Reconstruction ready (preset {}, model {model_desc})",
                 rr_preset_label(active_rr_preset())
             ))
         }
@@ -943,11 +1097,15 @@ fn start_prewarm() {
                 return;
             };
             let _ = alloc_descriptors(&host.device, 0);
-            let _ = guide_pipeline(&host.device);
+            let _ = guide_pipeline(&host.device, false);
             let _ = gpu_timer_ring();
+            if FOR_REFLECTIONS.load(Ordering::Acquire) {
+                let _ = guide_pipeline(&host.device, true);
+                crate::refl_calm::raw::make_ahead(&host.device);
+            }
             tracing::info!(
                 ms = t0.elapsed().as_millis() as u64,
-                "DLSS Ray Reconstruction (shadows): prewarmed guide pipeline off frame path"
+                "DLSS Ray Reconstruction: prewarmed guide pipeline off frame path"
             );
         });
 }
@@ -960,7 +1118,7 @@ pub fn note_non_dlss_upscaler(upscaler_name: &str) {
     if !REFUSAL_LOGGED.swap(true, Ordering::Relaxed) {
         tracing::info!(
             upscaler = upscaler_name,
-            "DLSS Ray Reconstruction (shadows): staying off (requires DLSS Super Resolution as the active upscaler, currently {upscaler_name})"
+            "DLSS Ray Reconstruction: staying off (requires DLSS Super Resolution as the active upscaler, currently {upscaler_name})"
         );
     }
 }
@@ -983,6 +1141,12 @@ pub(crate) fn record_path_taken(by_rr: bool) {
     if by_rr {
         CONSECUTIVE_FAILURES.store(0, Ordering::Relaxed);
         EVALUATED.fetch_add(1, Ordering::Relaxed);
+        IN_A_ROW.fetch_add(1, Ordering::Relaxed);
+        if !REFLECTIONS_NOW.load(Ordering::Acquire) {
+            let _ = LEAVING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1));
+        }
+    } else {
+        IN_A_ROW.store(0, Ordering::Relaxed);
     }
 }
 
@@ -994,7 +1158,7 @@ pub(crate) fn record_failure(why: &str) {
     if streak == 1 {
         tracing::warn!(
             reason = why,
-            "DLSS Ray Reconstruction (shadows): failed ({why}); falling back to DLSS Super Resolution"
+            "DLSS Ray Reconstruction: failed ({why}); falling back to DLSS Super Resolution"
         );
     }
     if streak >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Ordering::Release) {
@@ -1002,7 +1166,7 @@ pub(crate) fn record_failure(why: &str) {
         tracing::error!(
             failures = streak,
             reason = why,
-            "DLSS Ray Reconstruction (shadows): disabled for the rest of this run after {streak} consecutive failures; staying on DLSS Super Resolution"
+            "DLSS Ray Reconstruction: disabled for the rest of this run after {streak} consecutive failures; staying on DLSS Super Resolution"
         );
     }
 }
@@ -1016,7 +1180,7 @@ fn record_guide_fallback(why: &str) {
         *last = why.to_owned();
         tracing::warn!(
             reason = why,
-            "DLSS Ray Reconstruction (shadows): guides unavailable ({why}); using DLSS Super Resolution for this frame"
+            "DLSS Ray Reconstruction: guides unavailable ({why}); using DLSS Super Resolution for this frame"
         );
     }
 }
@@ -1113,6 +1277,30 @@ pub(crate) fn match_gbuffer_pass(
         return None;
     }
     Some([width, height])
+}
+
+/// Whether a target is made like the title's G-buffer: by its description
+/// alone, for the pool is laid out before the first of them is bound.
+fn is_like_the_gbuffer(desc: &D3D12_RESOURCE_DESC) -> bool {
+    let only = |flag: D3D12_RESOURCE_FLAGS| desc.Flags.0 & flag.0 != 0;
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && only(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        && !only(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        && [DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB].contains(&desc.Format)
+        && (desc.DepthOrArraySize, desc.MipLevels, desc.SampleDesc.Count) == (1, 1, 1)
+        // (A picture at any upscaler's setting, not an atlas or a map of the title's.)
+        && desc.Width >= 400
+        && desc.Height >= 200
+        && desc.Width > u64::from(desc.Height)
+}
+
+/// Why a target of the title's shared pool (`crate::poolheap`, on cards of 12 GB
+/// and less) gets memory of its own where Ray Reconstruction may run: that
+/// reads the G-buffer at the upscaler's dispatch, behind the title's last pass
+/// that does, and by then another target may lie in the same memory, whose
+/// picture it would take for the colour of the walls. 2.7 MB each at 1120 x 624.
+pub(crate) fn needs_its_own_memory(desc: &D3D12_RESOURCE_DESC) -> Option<&'static str> {
+    (can_run() && is_like_the_gbuffer(desc)).then_some("like the G-buffer, which DLSS Ray Reconstruction reads behind the title's last pass")
 }
 
 /// Checks whether a G-buffer observation captured at `binding_frame` is fresh relative
@@ -1304,8 +1492,19 @@ fn alloc_descriptors(device: &ID3D12Device, count: u32) -> Result<DescriptorSlic
 /// (sRGB diffuse albedo, gloss + oct24 world normal, F0-squared specular) into
 /// the three NGX Ray Reconstruction linear guide textures (`DiffuseAlbedo`,
 /// `SpecularAlbedo`, `Normals + packed Roughness`). Zero reflection or glass stores.
+///
+/// With `REFLECTIONS` defined (`XIAOHU_REFL_RAYS_HIGH=3`) it goes by the surface
+/// the reflected rays were sent off (`crate::refl_calm::raw`): of car paint that is the
+/// clear coat, whose mirror the G-buffer's roughness, the paint's, would have
+/// blurred. And the reflecting colour is read as the title does by the kind of
+/// the material (`f0c91b4d2578f5bf`, from `0x0c60` on): of skin and hair (19, 21,
+/// 22) only red is one, the other two hold something else; an eye (6) has 0.0465.
 const GUIDE_CONVERT_HLSL: &str = r#"
+#ifdef REFLECTIONS
+#define RR_RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=3))"
+#else
 #define RR_RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=3))"
+#endif
 cbuffer GuideConstants : register(b0) {
     uint width;
     uint height;
@@ -1316,20 +1515,27 @@ cbuffer GuideConstants : register(b0) {
     float3 cam_up;
     float proj_scale_y;
     float3 cam_back;
+#ifdef REFLECTIONS
+    uint has_lobes;
+#endif
 };
 
 Texture2D<float4> gbuf_diffuse  : register(t0);
 Texture2D<float4> gbuf_normals  : register(t1);
 Texture2D<float4> gbuf_specular : register(t2);
+#ifdef REFLECTIONS
+Texture2D<uint> ray_lobes : register(t3);
+#endif
 
 RWTexture2D<float4> out_diffuse  : register(u0);
 RWTexture2D<float4> out_specular : register(u1);
 RWTexture2D<float4> out_normals  : register(u2);
 
+// x in the lower twelve bits, y in the upper (the title's own unpacking, `f0c91b4d2578f5bf`).
 float3 decode_oct24(float3 gba) {
     uint3 bytes = (uint3)round(saturate(gba) * 255.0);
     uint packed = bytes.x | (bytes.y << 8) | (bytes.z << 16);
-    float2 oct = float2((float)((packed >> 12) & 0xfffu), (float)(packed & 0xfffu)) / 2047.5 - 1.0;
+    float2 oct = float2((float)(packed & 0xfffu), (float)((packed >> 12) & 0xfffu)) / 2047.5 - 1.0;
     float3 n = float3(oct, 1.0 - abs(oct.x) - abs(oct.y));
     float fold = saturate(-n.z);
     n.x -= (n.x >= 0.0) ? fold : -fold;
@@ -1370,6 +1576,17 @@ void main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
+    float gloss_inverted = 1.0 - saturate(norm_raw.r);
+#ifdef REFLECTIONS
+    uint lobe = has_lobes != 0 ? ray_lobes[tid.xy] : 0xffffffffu;
+    float lobe_roughness = (float)(lobe >> 24) / 255.0;
+    // Only the smoother of the two: where the title picks one of two layers by
+    // chance the guide would be noisy, which it must not be.
+    if (lobe != 0xffffffffu && lobe_roughness + 0.02 < gloss_inverted) {
+        norm_raw.gba = float3((float)(lobe & 0xffu), (float)((lobe >> 8) & 0xffu), (float)((lobe >> 16) & 0xffu)) / 255.0;
+        gloss_inverted = lobe_roughness;
+    }
+#endif
     float3 n = decode_oct24(norm_raw.gba);
     float n_len2 = dot(n, n);
     n = (n_len2 > 1e-12) ? (n * rsqrt(n_len2)) : float3(0.0, 0.0, 1.0);
@@ -1384,9 +1601,17 @@ void main(uint3 tid : SV_DispatchThreadID) {
         nov = saturate(dot(n, -view_ray));
     }
 
-    float roughness = saturate(1.0 - saturate(norm_raw.r));
+    float roughness = saturate(gloss_inverted);
     float3 x2 = spec_raw * spec_raw;
     float3 f0 = x2 * (2.0 - x2);
+#ifdef REFLECTIONS
+    uint kind = (uint)(255.0 * gbuf_diffuse[tid.xy].a) & 31u;
+    if (kind == 19 || kind == 21 || kind == 22) {
+        f0 = f0.rrr;
+    } else if (kind == 6) {
+        f0 = 0.0465;
+    }
+#endif
     float3 spec_albedo = env_brdf_approx(f0, roughness * roughness, nov);
 
     out_diffuse[tid.xy] = float4(diff_raw, 1.0);
@@ -1404,19 +1629,31 @@ struct GuidePipeline {
 unsafe impl Send for GuidePipeline {}
 unsafe impl Sync for GuidePipeline {}
 
-fn guide_pipeline(device: &ID3D12Device) -> Result<&'static GuidePipeline, String> {
-    static PIPELINE: OnceLock<Result<GuidePipeline, String>> = OnceLock::new();
-    PIPELINE
+/// The guide pass's text, for the reflections or not.
+fn guide_source(reflections: bool) -> std::borrow::Cow<'static, str> {
+    if reflections { format!("#define REFLECTIONS 1\n{GUIDE_CONVERT_HLSL}").into() } else { GUIDE_CONVERT_HLSL.into() }
+}
+
+/// That text from the variant's own root signature on: it has both, the
+/// reflections' first.
+fn guide_root_text(reflections: bool, source: &str) -> &str {
+    let at = source.match_indices("#define RR_RS ").nth(usize::from(!reflections)).map(|(at, _)| at);
+    &source[at.unwrap_or(0)..]
+}
+
+fn guide_pipeline(device: &ID3D12Device, reflections: bool) -> Result<&'static GuidePipeline, String> {
+    static PIPELINES: [OnceLock<Result<GuidePipeline, String>>; 2] = [const { OnceLock::new() }; 2];
+    PIPELINES[usize::from(reflections)]
         .get_or_init(|| {
-            let bytecode = crate::host::compile(
-                GUIDE_CONVERT_HLSL,
-                windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
+            let source = guide_source(reflections);
+            let bytecode = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .map_err(|e| format!("guide conversion shader compile failed: {e}"))?;
+            let root = crate::root_sig_fallback::create_root_signature_or_text(
+                device,
+                &bytecode,
+                guide_root_text(reflections, &source),
             )
-            .map_err(|e| format!("guide conversion shader compile failed: {e}"))?;
-            let root =
-                crate::root_sig_fallback::create_root_signature_or_text(device, &bytecode, GUIDE_CONVERT_HLSL)
-                    .map_err(|e| format!("guide root signature failed: {e}"))?;
+            .map_err(|e| format!("guide root signature failed: {e}"))?;
             // SAFETY: `root` and `bytecode` live through the call.
             unsafe {
                 let pso: ID3D12PipelineState = device
@@ -1430,9 +1667,7 @@ fn guide_pipeline(device: &ID3D12Device) -> Result<&'static GuidePipeline, Strin
                     })
                     .map_err(|e| format!("guide PSO failed: {e}"))?;
                 crate::host::name(&pso, || "layer: DLSS-RR guide conversion".to_owned());
-                tracing::info!(
-                    "DLSS Ray Reconstruction (shadows): guide conversion compute pipeline ready"
-                );
+                tracing::info!(reflections, "DLSS Ray Reconstruction: guide conversion compute pipeline ready");
                 Ok(GuidePipeline { root, pso })
             }
         })
@@ -1455,6 +1690,8 @@ static GUIDE_TARGETS: Mutex<Option<GuideTargets>> = Mutex::new(None);
 pub(crate) fn release_guide_targets() {
     let mut slot = GUIDE_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     let _ = slot.take();
+    drop(slot);
+    crate::refl_calm::raw::release();
 }
 
 fn create_guide_texture(
@@ -1509,7 +1746,7 @@ fn guide_targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resourc
     .map_err(|e| format!("failed creating {}x{} guide textures: {e}", size[0], size[1]))?;
     tracing::info!(
         size = format_args!("{}x{}", size[0], size[1]),
-        "DLSS Ray Reconstruction (shadows): allocated guide textures (3 x RGBA16F)"
+        "DLSS Ray Reconstruction: allocated guide textures (3 x RGBA16F)"
     );
     *slot = Some(GuideTargets {
         size,
@@ -1542,7 +1779,18 @@ pub(crate) struct PreparedGuides {
     pub(crate) view_to_clip: [[f32; 4]; 4],
     pub(crate) roughness_packed: bool,
     pub(crate) timing_slot: Option<u32>,
+    /// What it is told of the reflections, if this frame's are there.
+    pub(crate) reflections: Option<Arc<crate::refl_calm::raw::Guides>>,
     pub(crate) _held: Vec<Held>,
+}
+
+impl PreparedGuides {
+    /// How far the reflected rays went (`DLSSD.SpecularHitDistance`), null if it
+    /// is not known.
+    pub(crate) fn lengths(&self) -> *mut std::ffi::c_void {
+        use windows::core::Interface;
+        self.reflections.as_ref().map_or(std::ptr::null_mut(), |guides| guides.lengths.as_raw())
+    }
 }
 
 /// Builds the 15 root constants for `GUIDE_CONVERT_HLSL`.
@@ -1630,7 +1878,10 @@ pub(crate) fn prepare_guides(
     let (norm_tex, norm_fmt) = pin_gbuf(obs.normals_gloss, "normals G-buffer recycled", &mut held)?;
     let (spec_tex, spec_fmt) = pin_gbuf(obs.specular, "specular G-buffer recycled", &mut held)?;
 
-    let pipe = match guide_pipeline(&host.device) {
+    let for_reflections = FOR_REFLECTIONS.load(Ordering::Relaxed);
+    // (Of the render size the pass has written them in: the picture's.)
+    let reflections = crate::refl_calm::raw::guides(render).filter(|_| for_reflections);
+    let pipe = match guide_pipeline(&host.device, for_reflections) {
         Ok(p) => p,
         Err(why) => {
             record_guide_fallback(&why);
@@ -1644,7 +1895,8 @@ pub(crate) fn prepare_guides(
             return None;
         }
     };
-    let slice = match alloc_descriptors(&host.device, 6) {
+    let reads = if for_reflections { 4 } else { 3 };
+    let slice = match alloc_descriptors(&host.device, reads + 3) {
         Ok(s) => s,
         Err(why) => {
             record_guide_fallback(&why);
@@ -1680,6 +1932,11 @@ pub(crate) fn prepare_guides(
             Some(&srv2d(effective_srv_format(&spec_tex, spec_fmt))),
             slice.cpu(2),
         );
+        if for_reflections {
+            // (None: a view that reads zero; the shader does not look.)
+            let lobes = reflections.as_ref().map(|guides| &guides.lobes);
+            host.device.CreateShaderResourceView(lobes, Some(&srv2d(DXGI_FORMAT_R32_UINT)), slice.cpu(3));
+        }
         let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -1689,11 +1946,14 @@ pub(crate) fn prepare_guides(
         };
         for (i, out_tex) in outputs.iter().enumerate() {
             host.device
-                .CreateUnorderedAccessView(out_tex, None, Some(&uav_desc), slice.cpu(3 + i));
+                .CreateUnorderedAccessView(out_tex, None, Some(&uav_desc), slice.cpu(reads as usize + i));
         }
     }
 
-    let constants = build_guide_constants(render, &cam);
+    let mut constants = build_guide_constants(render, &cam).to_vec();
+    if for_reflections {
+        constants.push(u32::from(reflections.is_some()));
+    }
     let to_uav = [
         transition(&outputs[0], GUIDE_REST_STATE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         transition(&outputs[1], GUIDE_REST_STATE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -1735,6 +1995,7 @@ pub(crate) fn prepare_guides(
         view_to_clip: cam.view_to_clip,
         roughness_packed: true,
         timing_slot,
+        reflections,
         _held: held,
     })
 }
@@ -1748,13 +2009,14 @@ pub(crate) fn log_first_evaluation(preset: u32, render: [u32; 2], output: [u32; 
             output = format_args!("{}x{}", output[0], output[1]),
             preset = %rr_preset_label(preset),
             shadow_denoiser_bypass = bypass_active(),
+            reflections = FOR_REFLECTIONS.load(Ordering::Relaxed),
             model = %model_summary(),
             guides = "Color, Depth, MotionVectors, DLSS.Input.DiffuseAlbedo (RGBA16F), \
                       DLSS.Input.SpecularAlbedo (RGBA16F EnvBRDFApprox), \
                       GBuffer.Normals (RGBA16F oct24 + packed roughness), \
-                      SpecularTracking=none (shadows only; reflections/glass untouched), \
+                      for the reflections DLSSD.SpecularHitDistance (R16F), \
                       WorldToViewMatrix, ViewToClipMatrix",
-            "DLSS Ray Reconstruction (shadows): active on first evaluation"
+            "DLSS Ray Reconstruction: active on first evaluation"
         );
     });
 }
@@ -1764,7 +2026,7 @@ pub(crate) fn log_first_evaluation(preset: u32, render: [u32; 2], output: [u32; 
 pub(crate) fn report_summary(frames: f64) -> String {
     let eval = EVALUATED.swap(0, Ordering::Relaxed) as f64 / frames;
     let fall = FALLBACKS.swap(0, Ordering::Relaxed) as f64 / frames;
-    format!("RR-shadows {eval:.2} evaluated, {fall:.2} fallback")
+    format!("RR {eval:.2} evaluated, {fall:.2} fallback")
 }
 
 #[cfg(test)]
@@ -2076,14 +2338,95 @@ mod tests {
     }
 
     #[test]
-    fn shadows_only_guide_convert_hlsl_compiles_with_d3dcompile() {
-        let bc = crate::host::compile(
-            GUIDE_CONVERT_HLSL,
-            windows::core::s!("main"),
-            windows::core::s!("cs_5_1"),
-        )
-        .expect("guide_convert HLSL must compile");
-        assert!(!bc.is_empty());
-        crate::root_sig_fallback::assert_as_compiled(&bc, GUIDE_CONVERT_HLSL);
+    fn guide_convert_hlsl_compiles_with_d3dcompile_for_shadows_and_reflections() {
+        for reflections in [false, true] {
+            let source = guide_source(reflections);
+            let root = guide_root_text(reflections, &source);
+            let bc = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .expect("guide_convert HLSL must compile");
+            assert!(!bc.is_empty());
+            crate::root_sig_fallback::assert_as_compiled(&bc, root);
+            // Its constants and views are what `prepare_guides` sets.
+            let line = root.lines().next().unwrap_or_default();
+            let (constants, reads) = if reflections { (16, 4) } else { (15, 3) };
+            assert!(line.contains(&format!("num32BitConstants={constants},")), "{line}");
+            assert!(line.contains(&format!("SRV(t0, numDescriptors={reads})")), "{line}");
+        }
+    }
+
+    /// The title packs a normal's x into the lower twelve bits of the three
+    /// bytes and its y into the upper (`encode_oct12` of `f0c91b4d2578f5bf`).
+    #[test]
+    fn the_normal_is_unpacked_as_the_title_packs_it() {
+        let words = "float2((float)(packed & 0xfffu), (float)((packed >> 12) & 0xfffu))";
+        assert!(GUIDE_CONVERT_HLSL.contains(words));
+        let title = include_str!("../../../shaders/replace/f0c91b4d2578f5bf.compute.hlsl");
+        assert!(title.contains("uint p = (qy << 12u) | qx;"));
+        assert!(title.contains("float ox = mad(asfloat(0x3a000801u), float(p & 0xfffu), -1.0f);"));
+    }
+
+    #[test]
+    fn the_gbuffer_is_known_by_its_description_and_left_in_the_pool_unasked() {
+        let target = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1120,
+            Height: 624,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        assert!(is_like_the_gbuffer(&target));
+        for (width, height) in [(427, 240), (640, 360), (960, 544), (3840, 2160)] {
+            assert!(is_like_the_gbuffer(&D3D12_RESOURCE_DESC { Width: width, Height: height, ..target }), "{width}x{height}");
+        }
+        assert!(is_like_the_gbuffer(&D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..target
+        }));
+        for other in [
+            D3D12_RESOURCE_DESC { Width: 2048, Height: 2048, ..target },
+            D3D12_RESOURCE_DESC { MipLevels: 6, ..target },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..target },
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R11G11B10_FLOAT, ..target },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..target },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, ..target },
+        ] {
+            assert!(!is_like_the_gbuffer(&other));
+        }
+        // Nobody asked for it here: every target stays where it was.
+        assert_eq!(needs_its_own_memory(&target), None);
+    }
+
+    #[test]
+    fn it_waits_for_a_world_that_stands() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // 60 pictures a second: by the clock, not by their number.
+        let mut wait = Wait::default();
+        let began = (0..).find(|&n| wait.over_at(at(n * 1000 / 60))).expect("it begins");
+        assert!((470..=490).contains(&began), "{began}");
+        assert!(wait.over_at(at(60_000)), "once begun a loading screen does not stop it");
+        // A few pictures a second: by their number.
+        let mut wait = Wait::default();
+        let began = (0..).find(|&n| wait.over_at(at(n * 200))).expect("it begins");
+        assert_eq!(began, u64::from(Wait::DISPATCHES));
+        // A loading screen in between: anew from there.
+        let mut wait = Wait::default();
+        assert!((0..400).all(|n| !wait.over_at(at(n * 1000 / 60))));
+        let again = 400 * 1000 / 60 + 5_000;
+        assert!((0..400).all(|n| !wait.over_at(at(again + n * 1000 / 60))));
+        assert!((400..600).any(|n| wait.over_at(at(again + n * 1000 / 60))));
+    }
+
+    #[test]
+    fn the_need_holds_nvidias_table() {
+        for (output, table_mb) in [([1920, 1080], 154.08), ([2560, 1440], 268.37), ([3840, 2160], 578.84)] {
+            let need = estimate_rr_vram_bytes([0, 0], output, None) as f64 / f64::from(1 << 20);
+            assert!(need >= table_mb && need < table_mb + 100.0, "{output:?}: {need} MB");
+        }
     }
 }

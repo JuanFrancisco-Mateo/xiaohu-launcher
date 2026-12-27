@@ -373,6 +373,9 @@ struct SettingsKeyInputs<'a> {
     host_f32tof16: bool,
     /// Whether pixel programs read barycentrics from inputs of ours.
     barycentrics_emulated: bool,
+    /// Whether wave sums of doubles that are 0 or 1 are made as counts
+    /// (`xiaohu_shader::emit::double_sums_counted`).
+    double_sums_counted: bool,
     early_depth_recover: bool,
     extra_shader_fixes: bool,
     sun_tile_pack: bool,
@@ -522,8 +525,9 @@ const NORMALIZED_SWITCHES: &[&str] = &[
 /// Canonicalizes `xiaohu_shader::SWITCHES` from `lookup`:
 /// - Switches represented by typed [`SettingsKeyInputs`] fields are excluded
 ///   from raw string hashing.
-/// - `XIAOHU_WIDE_JOINS_ANY_GROUP` is keyed per program by [`emit::by_hash::rules_for`]
-///   only for the programs it affects.
+/// - `XIAOHU_WIDE_JOINS_ANY_GROUP` and `XIAOHU_LOW_LIGHT_HISTORY` (and its
+///   `VICTORY_LOW_LIGHT_HISTORY` alias) are keyed per program by
+///   [`emit::by_hash::rules_for`] only for the programs they affect.
 /// - Any remaining switch is omitted when unset (`None`), and otherwise
 ///   included by name and raw bytes (including present-empty `Some("")`).
 fn collect_extra_switches<'a>(
@@ -532,7 +536,14 @@ fn collect_extra_switches<'a>(
 ) -> BTreeMap<&'a str, Vec<u8>> {
     let mut extra = BTreeMap::<&'a str, Vec<u8>>::new();
     for &name in names {
-        if NORMALIZED_SWITCHES.contains(&name) || name == "XIAOHU_WIDE_JOINS_ANY_GROUP" {
+        if NORMALIZED_SWITCHES.contains(&name)
+            || matches!(
+                name,
+                "XIAOHU_WIDE_JOINS_ANY_GROUP"
+                    | "XIAOHU_LOW_LIGHT_HISTORY"
+                    | "VICTORY_LOW_LIGHT_HISTORY"
+            )
+        {
             continue;
         }
         match lookup(name) {
@@ -612,6 +623,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     }
     if settings.barycentrics_emulated {
         hash_tagged(hash, b"opt", b"barycentrics_emulated", &[1]);
+    }
+    if settings.double_sums_counted {
+        hash_tagged(hash, b"opt", b"double_sums_counted", &[1]);
     }
     if settings.early_depth_recover {
         hash_tagged(hash, b"opt", b"early_depth_recover", &[1]);
@@ -759,6 +773,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         native_f16: xiaohu_shader::emit::native_f16(),
         host_f32tof16: xiaohu_shader::emit::host_f32tof16(),
         barycentrics_emulated: xiaohu_shader::emit::barycentrics_emulated(),
+        double_sums_counted: xiaohu_shader::emit::double_sums_counted(),
         early_depth_recover: xiaohu_shader::emit::early_depth_recover(),
         extra_shader_fixes: xiaohu_shader::emit::extra_shader_fixes(),
         sun_tile_pack: xiaohu_shader::emit::sun_tile_pack(),

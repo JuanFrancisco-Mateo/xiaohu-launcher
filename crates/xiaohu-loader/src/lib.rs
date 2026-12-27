@@ -53,6 +53,7 @@ mod console_insn;
 mod crash;
 mod detour;
 pub mod empty_reads;
+pub mod entry_type;
 pub mod frame_batch_take;
 mod hooks;
 pub mod prepare;

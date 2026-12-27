@@ -85,14 +85,14 @@ fn times_at_start(
 }
 
 /// `name`'s value or its older name's, as it was typed but for blanks.
-fn said<'a>(env: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+pub(crate) fn said<'a>(env: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
     [format!("XIAOHU_{name}"), format!("VICTORY_{name}")]
         .iter()
         .filter_map(|key| env.get(key).map(|v| v.trim()))
         .find(|v| !v.is_empty())
 }
 
-fn is_on(value: &str) -> bool {
+pub(crate) fn is_on(value: &str) -> bool {
     matches!(
         xiaohu_core::switch::unquoted(value).to_ascii_lowercase().as_str(),
         "1" | "on" | "true" | "yes"

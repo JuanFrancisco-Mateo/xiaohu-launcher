@@ -310,4 +310,11 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one console wave, one tile of 8 x 8
+    // pixels), run with ray-traced local shadows above Low. The tile goes one way as a whole, by
+    // counts over its lanes ("some lane's", "every lane's", `s_bcnt1_i32_b64` at 0x130c and 0x132c),
+    // and what it keeps for the frames to come is made of two sums over all 64 lanes (0x602c-0x60c4:
+    // `s_or_saveexec_b64 .., -1`, DPP rows, `v_permlanex16_b32`, `v_readlane_b32` of lanes 32 and 0),
+    // the light of the tile and that of its squares. Each host wave alone would do both for its half.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
 ]

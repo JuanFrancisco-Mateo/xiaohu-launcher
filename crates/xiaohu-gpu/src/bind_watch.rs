@@ -12,9 +12,12 @@
 //!
 //! A call counts in the frame it ends in; its line has both frames. Nothing
 //! is timed or kept with the explainer off.
+//!
+//! Every bind of a title pipeline comes through here, so its first one is
+//! guarded here too ([`First`]), explainer or not.
 use std::cell::RefCell;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::host::FastSet;
@@ -54,19 +57,78 @@ impl Call {
     }
 }
 
+/// Keeps the first bind of a pipeline from running on two threads at once.
+///
+/// The title records on eight threads, and two of them can be the first to bind
+/// the same new pipeline together. Direct3D allows that. NVIDIA's driver seems to
+/// finish a pipeline at its first bind without a guard: players of other builds
+/// sent in crashes inside `nvwgf2umx.dll` with two threads at the same instruction
+/// and the same object, reading through a null pointer (the reference's #801), and
+/// here the driver ended a game that way when a thread of ours bound what a
+/// recorder was binding (`bind_scout`). So the first bind holds a lock of the
+/// pipeline's own. Whoever binds the same one meanwhile waits, as they do in the
+/// driver anyway; other pipelines do not. A later bind costs one load.
+///
+/// Off by default, nobody has shown that it cures anything: `XIAOHU_PSO_FIRST_BIND_LOCK=1`
+/// (alias `VICTORY_PSO_FIRST_BIND_LOCK`) turns it on, together with the lock background
+/// binders share (`pipeline::host::FirstBind`).
+#[derive(Debug, Default)]
+struct First {
+    done: AtomicBool,
+    turn: Mutex<()>,
+}
+
+impl First {
+    #[inline]
+    fn run<R>(&self, bind: impl FnOnce() -> R) -> R {
+        // Acquire: what the finished first bind did happens before this one.
+        if self.done.load(Acquire) { bind() } else { self.early(alone(), bind) }
+    }
+
+    #[cold]
+    fn early<R>(&self, alone: bool, bind: impl FnOnce() -> R) -> R {
+        let turn = alone.then(|| self.turn.lock().unwrap_or_else(|e| e.into_inner()));
+        if turn.is_some() && self.done.load(Acquire) {
+            drop(turn);
+            return bind();
+        }
+        let out = bind();
+        self.done.store(true, Release);
+        out
+    }
+}
+
+/// Whether a first bind is guarded ([`First`]).
+fn alone() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = xiaohu_core::switch::asked_either("XIAOHU_PSO_FIRST_BIND_LOCK", "VICTORY_PSO_FIRST_BIND_LOCK");
+        let on = alone_of(asked);
+        if on {
+            tracing::info!("pipelines: the first bind of each is one thread's (XIAOHU_PSO_FIRST_BIND_LOCK)");
+        }
+        on
+    })
+}
+
+fn alone_of(asked: Option<bool>) -> bool {
+    asked.unwrap_or(false)
+}
+
 /// What a pipeline carries for the watch.
 #[derive(Debug)]
 pub(crate) struct Mark {
+    first: First,
     made: Instant,
     /// Real binds, with the explainer on.
     binds: AtomicU32,
     /// Whether `bind_scout` knows it.
-    pub(crate) scouted: std::sync::atomic::AtomicBool,
+    pub(crate) scouted: AtomicBool,
 }
 
 impl Mark {
     pub(crate) fn new() -> Self {
-        Self { made: Instant::now(), binds: AtomicU32::new(0), scouted: std::sync::atomic::AtomicBool::new(false) }
+        Self { first: First::default(), made: Instant::now(), binds: AtomicU32::new(0), scouted: AtomicBool::new(false) }
     }
 }
 
@@ -230,9 +292,9 @@ fn tid() -> u32 {
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
-/// Runs `set`, the host's `SetPipelineState`, and times it with the explainer
-/// on. `list`: the list's number since its reset; `targets`: a key of the
-/// render targets set before it.
+/// Runs `set`, the host's `SetPipelineState`, the first one of a pipeline alone
+/// ([`First`]), and times it with the explainer on. `list`: the list's number
+/// since its reset; `targets`: a key of the render targets set before it.
 #[inline]
 pub(crate) fn bind<R>(
     p: &crate::pipeline::host::HostPipeline,
@@ -242,6 +304,7 @@ pub(crate) fn bind<R>(
     compute_list: bool,
     set: impl FnOnce() -> R,
 ) -> R {
+    let set = || p.watch.first.run(set);
     if !crate::hitch::enabled() {
         return set();
     }
@@ -398,6 +461,43 @@ mod tests {
         // Another thread with targets the first one had.
         assert_eq!(b.bind(3, 7, 100, |k| all.insert(k)), new(true, true, false));
         assert_eq!(b.bind(3, 8, 100, |k| all.insert(k)), new(true, true, true));
+    }
+
+    /// The first bind is held open until four others have asked: each has to wait for
+    /// it, a bind of another pipeline does not, and afterwards nobody waits any more.
+    #[test]
+    fn the_first_bind_of_a_pipeline_is_one_threads() {
+        let (one, other, over) = (First::default(), First::default(), AtomicBool::new(false));
+        let inside = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                one.early(true, || {
+                    inside.wait();
+                    std::thread::sleep(Duration::from_millis(20));
+                    over.store(true, Release);
+                });
+            });
+            inside.wait();
+            let others: Vec<_> = (0..4).map(|_| scope.spawn(|| one.early(true, || over.load(Acquire)))).collect();
+            assert!(!other.early(true, || over.load(Acquire)), "another pipeline's bind waited");
+            for seen in others {
+                assert!(seen.join().unwrap(), "a bind ran before the first was over");
+            }
+        });
+        let mut nested = false;
+        one.run(|| one.run(|| nested = true));
+        assert!(nested, "a later bind runs inside another's time");
+    }
+
+    #[test]
+    fn first_binds_are_guarded_only_where_somebody_asks() {
+        assert!(!alone_of(None) && !alone_of(Some(false)));
+        assert!(alone_of(Some(true)));
+        // Not guarded: the binds run as they come, two at once as well.
+        let free = First::default();
+        let mut inner = false;
+        free.early(false, || free.early(false, || inner = true));
+        assert!(inner && free.done.load(Acquire));
     }
 
     #[test]

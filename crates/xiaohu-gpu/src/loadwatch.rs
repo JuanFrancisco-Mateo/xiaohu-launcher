@@ -198,6 +198,7 @@ const STANDS_US: u64 = 20_000;
 /// The title stands in a blocking load and asks for its files (`xiaohu` `load_polls`).
 pub fn title_asks_for_files() {
     ASKED_FOR_FILES.store(clock_us() + 1, Relaxed);
+    xiaohu_core::background::title_waits();
 }
 
 /// Whether the title stands in a blocking load now. False where its polls are not known.
@@ -513,6 +514,18 @@ pub fn init_load_boost() {
         "VICTORY_LOAD_BOOST",
         "spare DirectStorage readers while no world is on the screen",
     );
+    if xiaohu_core::background::on() || crate::d3dbg::enabled() {
+        crate::moment::want();
+    }
+}
+
+/// Whether the title shows a menu, a map or a pause: a frame that comes late there
+/// harms nobody. False where nobody can say; a cutscene is none.
+pub(crate) fn in_a_menu() -> bool {
+    match crate::moment::now() {
+        Some(m) => !m.playing && !m.cinematic,
+        None => crate::moment::known(),
+    }
 }
 
 /// Whether the switch is on.
@@ -584,6 +597,10 @@ pub(crate) fn presented(frame: u64) {
     };
     crate::long_frames::presented(frame, now, on_the_hosts_clock(now), took, world, storage);
     crate::late::presented(frame, world);
+    if xiaohu_core::background::on() {
+        let free = !world || !crate::pipeline::world_reached() || in_a_menu();
+        xiaohu_core::background::presented(took, free);
+    }
     DARK.store(dark && pass > 0, Relaxed);
     if crate::perf_flags::first_start() {
         NO_WORLD.store(dark, Relaxed);

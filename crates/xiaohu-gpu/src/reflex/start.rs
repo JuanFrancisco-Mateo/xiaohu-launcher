@@ -1,5 +1,5 @@
-//! `XIAOHU_LIMIT_AT_TICK` (off by default): with a frame rate limit the game's
-//! tick waits, and not the finished frame.
+//! `XIAOHU_LIMIT_AT_TICK` (`auto` by default: with "Quicker controls" and 2x): with
+//! a frame rate limit the game's tick waits, and not the finished frame.
 //!
 //! The title keeps its limit at the end: its submitting thread waits for the
 //! flip ([`crate::frame::wait`]) before each present. Whatever is ready sooner
@@ -39,6 +39,17 @@
 //! title's own), without a limit, where something else holds the ticks
 //! ([`barred`]), and where the frames do not reach the limit: that is the hold's
 //! part ([`super::hold`]), which in turn stands back where a limit binds.
+//!
+//! With `auto` it goes with "Quicker controls" (`crate::brain`): the same promise, kept by
+//! the clock of the limit where the card's queue says nothing. Only with one generated
+//! picture to a frame and with no screen to wait for: 3x and V-Sync beside it have not
+//! been tried ([`auto_acts`]).
+//!
+//! The neural forecast (`super::forecast`) has no part in it. It says when the card will
+//! be done, and with a limit that is reached the card waits: what a tick has to be in time
+//! for is the title's own work and the clock. In the recorded frames an oracle that knows
+//! all of a frame's work beforehand took 0.2 to 0.4 ms from the delay at a limit of 60 and
+//! in a turning view, and 4 ms in a walk at 40, there with seven times the uneven pictures.
 
 use super::*;
 use crate::host::{instant_for_us, now_us};
@@ -48,6 +59,8 @@ const ON: u32 = 1;
 /// On, and the driver's low latency mode rests whenever ticks are held here, not
 /// only once its sleep stood in their way ([`Start::in_way`]).
 const ALONE: u32 = 2;
+/// On where "Quicker controls" would hold the ticks if there were no limit.
+const AUTO: u32 = 3;
 /// The environment has not been read yet.
 const UNREAD: u32 = u32::MAX;
 static MODE: AtomicU32 = AtomicU32::new(UNREAD);
@@ -56,6 +69,9 @@ fn parse(text: &str) -> Option<u32> {
     let text = xiaohu_core::switch::unquoted(text);
     if text.eq_ignore_ascii_case("alone") {
         return Some(ALONE);
+    }
+    if text.eq_ignore_ascii_case("auto") {
+        return Some(AUTO);
     }
     xiaohu_core::switch::on_off(text).map(|on| if on { ON } else { OFF })
 }
@@ -71,16 +87,19 @@ fn mode() -> u32 {
 #[cold]
 fn read() -> u32 {
     let asked = env_var("VICTORY_LIMIT_AT_TICK", "XIAOHU_LIMIT_AT_TICK");
-    let mode = asked.as_deref().map_or(OFF, |text| {
+    // (The tests of this crate need it off where they do not ask for it.)
+    let usual = if cfg!(test) { OFF } else { AUTO };
+    let mode = asked.as_deref().map_or(usual, |text| {
         parse(text).unwrap_or_else(|| {
-            tracing::warn!("XIAOHU_LIMIT_AT_TICK: {text:?} is neither on, off nor alone; off");
+            tracing::warn!("XIAOHU_LIMIT_AT_TICK: {text:?} is neither on, off, auto nor alone; off");
             OFF
         })
     });
     match MODE.compare_exchange(UNREAD, mode, Relaxed, Relaxed) {
         Ok(_) => {
-            if mode != OFF {
+            if mode != OFF && (mode != AUTO || crate::brain::may_hold()) {
                 tracing::info!(
+                    with_quicker_controls = mode == AUTO,
                     driver_rests = mode == ALONE,
                     "limit at the tick: with a frame rate limit the game's tick waits, not the finished frame (XIAOHU_LIMIT_AT_TICK)"
                 );
@@ -93,9 +112,34 @@ fn read() -> u32 {
     }
 }
 
+/// Whether a limit is kept at the tick now.
 #[inline]
 pub(crate) fn on() -> bool {
-    mode() != OFF
+    match mode() {
+        OFF => false,
+        AUTO => crate::brain::may_hold() && auto_acts(crate::dlssfg::generated_each(), hold::waits_for_screen()),
+        _ => true,
+    }
+}
+
+/// Where `auto` goes by itself: `generated` pictures to each frame, `screen`: a picture
+/// waits until the screen is ready for it.
+const fn auto_acts(generated: u32, screen: bool) -> bool {
+    generated == 1 && !screen
+}
+
+/// Changes the switch while the game runs, by the words the environment takes; false for
+/// any other word. What was learned is forgotten: the next flips say where the ticks are.
+pub(crate) fn ask(text: &str) -> bool {
+    let Some(asked) = parse(text) else {
+        return false;
+    };
+    MODE.store(asked, Relaxed);
+    if asked != OFF {
+        crate::moment::want();
+    }
+    state().rest();
+    true
 }
 
 /// A frame is to be whole, and the card done with it, so long before its flip.
@@ -517,8 +561,27 @@ fn state() -> MutexGuard<'static, Start> {
 /// When the render thread posted the frames the submitting thread has not begun,
 /// and how long the one that thread is in had lain there.
 struct Posted {
-    at: VecDeque<u64>,
+    /// The frame's number, and when it was posted.
+    at: VecDeque<(u64, u64)>,
     ready: u64,
+}
+
+impl Posted {
+    fn post(&mut self, number: u64, now: u64) {
+        self.at.push_back((number, now));
+        if self.at.len() > POSTED {
+            self.at.pop_front();
+        }
+    }
+
+    /// The submitting thread begins frame `number`. (By its number and not by its place:
+    /// nothing is noted while no limit is kept here, as in a menu without generated
+    /// pictures, and behind that each frame would take the time of a later one.)
+    fn begin(&mut self, number: u64, now: u64) {
+        let at = self.at.iter().find(|&&(posted, _)| posted == number && number != 0);
+        self.ready = at.map_or(0, |&(_, at)| now.saturating_sub(at));
+        self.at.retain(|&(posted, _)| posted > number);
+    }
 }
 
 /// Never held while anything else is locked or waited for.
@@ -530,20 +593,16 @@ fn posted() -> MutexGuard<'static, Posted> {
 /// The render thread posts a frame ([`super::frame_posted`]).
 pub(super) fn frame_posted(token: u64) {
     if token == 0 && on() {
-        let mut posted = posted();
-        posted.at.push_back(now_us());
-        if posted.at.len() > POSTED {
-            posted.at.pop_front();
-        }
+        let number = hold::last_posted();
+        posted().post(number, now_us());
     }
 }
 
 /// The submit thread begins a frame ([`super::submit_begin`]).
 pub(super) fn submit_begin() {
     if on() {
-        let mut posted = posted();
-        let at = posted.at.pop_front();
-        posted.ready = at.map_or(0, |at| now_us().saturating_sub(at));
+        let number = hold::submitting();
+        posted().begin(number, now_us());
     }
 }
 
@@ -581,9 +640,15 @@ fn barred() -> Option<&'static str> {
 /// The update thread, right before a game tick and behind the driver's sleep of
 /// `slept` us: returns when the tick is to start, with how long it was held (us).
 pub(super) fn before_tick(slept: u64) -> u64 {
+    static RAN: AtomicBool = AtomicBool::new(false);
     if !on() {
+        // What was learned before says nothing of the ticks behind it.
+        if RAN.load(Relaxed) && RAN.swap(false, Relaxed) {
+            state().rest();
+        }
         return 0;
     }
+    RAN.store(true, Relaxed);
     if barred().is_some() {
         state().rest();
         return 0;
@@ -618,13 +683,15 @@ pub(super) fn driver_rests() -> bool {
 }
 
 /// The update thread, ahead of the driver's sleep: asks for its low latency mode
-/// to rest or for its return, in the way of [`super::rest`]. False with the switch off.
+/// to rest or for its return, in the way of [`super::rest`]. False while no limit is kept
+/// here and nothing has to be given back.
 pub(super) fn ask_driver() -> bool {
-    let mode = mode();
-    if mode == OFF {
+    let on = on();
+    if !on && !RESTS.load(Relaxed) {
         return false;
     }
-    let rests = state().driver_to_rest(now_us(), mode == ALONE);
+    // (Turned off, or the pictures ended: its sleep is back at this tick.)
+    let rests = on && state().driver_to_rest(now_us(), mode() == ALONE);
     // (The others that use the pause keep it. And a cutscene has the driver's sleep
     // back at its first tick.)
     let rests = rests

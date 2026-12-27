@@ -915,6 +915,7 @@ impl SceneLeaseManager {
         }
         let went = poses.iter().filter_map(|p| hair_time::said(p.pose_flags)).reduce(f32::max);
         lease.scene_s = went.map(|went| lease.scene_s.unwrap_or(0.0) + f64::from(went));
+        super::super::scene_pace::told(went);
         hair_time::keep(|id| owned.iter().any(|p| p.puppet_id == id));
         lease.without_frame = std::time::Duration::ZERO;
         lease.staged = Some(StagedFrame {
@@ -1223,6 +1224,7 @@ impl SceneLeaseManager {
         let Some(lease) = self.active.as_mut() else {
             SHOWN_SERIAL.store(0, std::sync::atomic::Ordering::Release);
             hair_time::forget();
+            super::super::scene_pace::forget();
             return None;
         };
 
@@ -1543,6 +1545,8 @@ impl SceneLeaseManager {
                 .ticked
                 .replace(now)
                 .map_or(0.0, |was| now.duration_since(was).as_secs_f32());
+            // What is set against it goes by the title's clock.
+            let real_s = super::super::scene_pace::titles_seconds(real_s);
             for sp in &staged.poses {
                 let Some(puppet) = lease.puppets.iter_mut().find(|p| p.puppet_id == sp.puppet_id)
                 else {

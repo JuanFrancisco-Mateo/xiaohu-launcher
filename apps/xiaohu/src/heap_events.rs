@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
+use xiaohu_core::few_cores::live;
 use xiaohu_game::hooks::{Function, HeapEvents, RecordPool, ViewItems};
 use xiaohu_hle::heapfeed::{self, Event};
 
@@ -542,6 +543,29 @@ fn skip_title_clwb() -> bool {
 static CLWB_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static CLWB_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Calls a thread counts by itself before it tells the two counts above: all
+/// the title's job threads come here, thousands of times a frame, and two
+/// counts they share would cost about what the loop left out does.
+const CLWB_TOLD_EVERY: u64 = 256;
+
+/// Counts a call whose loop of `len` bytes was left out. What to tell: the
+/// calls so far and their bytes, at powers of two.
+fn count_skipped(len: usize) -> Option<(u64, u64)> {
+    thread_local! {
+        static HERE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+    let (calls, bytes) = HERE.get();
+    let (calls, bytes) = (calls + 1, bytes + len as u64);
+    if calls < CLWB_TOLD_EVERY {
+        HERE.set((calls, bytes));
+        return None;
+    }
+    HERE.set((0, 0));
+    let skipped = CLWB_SKIPPED.fetch_add(calls, Ordering::Relaxed) + calls;
+    let bytes = CLWB_SKIPPED_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    (skipped / CLWB_TOLD_EVERY).is_power_of_two().then_some((skipped, bytes))
+}
+
 /// Return value left in `rax` by retail `xmem_cache_writeback_range(address, len)`:
 /// its opening `lea rax, [rdx + rcx - 1]` computes the address of the final byte,
 /// wrapping identically to x64 `lea`.
@@ -589,10 +613,10 @@ extern "system" fn written_back<const FAST_UNBATCHED: bool, const SKIP_CLWB: boo
                 }
             }
         }
-        if SKIP_CLWB && heapfeed::on() {
-            let skipped = CLWB_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
-            let bytes = CLWB_SKIPPED_BYTES.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
-            if skipped == 1 || (skipped >= 4096 && skipped.is_power_of_two()) {
+        // (The loop is nothing but `clwb` over the lines, with no fence behind it: whoever reads the bytes on
+        // this PC reads them from the caches, and the feed has copied them above.)
+        if SKIP_CLWB && heapfeed::on() && live::TITLE_CLWB.works() {
+            if let Some((skipped, bytes)) = count_skipped(len) {
                 tracing::info!(
                     skipped,
                     bytes,
@@ -2316,6 +2340,7 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     let _ = compute_way();
     heapfeed::hooked();
     if skip_clwb {
+        live::TITLE_CLWB.set_up();
         tracing::info!(
             "hook: xmem_cache_writeback_range: skipping title clwb loop while graphics heap is fed (XIAOHU_SKIP_TITLE_CLWB)"
         );
@@ -2326,6 +2351,19 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_threads_own_counts_reach_the_shared_ones_together() {
+        // (The counts are the process's, and no other test comes here.)
+        let told = std::thread::spawn(|| (0..2 * CLWB_TOLD_EVERY).filter_map(|_| count_skipped(64)).collect::<Vec<_>>());
+        assert_eq!(
+            told.join().unwrap(),
+            [(CLWB_TOLD_EVERY, 64 * CLWB_TOLD_EVERY), (2 * CLWB_TOLD_EVERY, 128 * CLWB_TOLD_EVERY)]
+        );
+        // One call more on another thread is not told yet.
+        assert_eq!(count_skipped(64), None);
+        assert_eq!(CLWB_SKIPPED.load(Ordering::Relaxed), 2 * CLWB_TOLD_EVERY);
+    }
 
     #[test]
     fn writeback_return_value_matches_x64_lea_wrapping() {

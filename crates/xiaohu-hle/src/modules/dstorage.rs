@@ -37,6 +37,7 @@ use xiaohu_gpu::mips::Destination;
 
 mod completion;
 mod destinations;
+mod past_cache;
 mod stats;
 mod store;
 
@@ -204,13 +205,15 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         );
         File::new(file, seeks, id)
     } else {
+        let seeks = if past_cache::on() { seek_penalty(&file) } else { None };
         tracing::debug!(
             path = name,
             iid = iid_text(iid),
+            seek_penalty = ?seeks,
             own_handles = false,
             "dstorage: file opened"
         );
-        File::new_overlapped(file, id)
+        File::new_overlapped_on(file, seeks, id)
     };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
     put(out, file)
@@ -2326,6 +2329,9 @@ struct File {
     /// True when `file` was opened with `FILE_FLAG_OVERLAPPED` (default when
     /// `XIAOHU_DSTORAGE_OWN_HANDLES` is unset or `0`).
     overlapped: bool,
+    /// Shared overlapped `FILE_FLAG_NO_BUFFERING` handle for SSD reads on
+    /// low-RAM Windows PCs (`past_cache`); lock is only held to clone the `Arc`.
+    direct: Mutex<past_cache::Beside>,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
@@ -2375,6 +2381,7 @@ impl File {
         File {
             file,
             overlapped: false,
+            direct: Mutex::new(past_cache::Beside::of_seeks(seeks, past_cache::on())),
             readers: Mutex::new(Vec::new()),
             max_readers,
             live_readers: Arc::new(AtomicUsize::new(0)),
@@ -2384,7 +2391,12 @@ impl File {
         }
     }
 
+    #[cfg(test)]
     fn new_overlapped(file: std::fs::File, id: Option<store::FileId>) -> Self {
+        Self::new_overlapped_on(file, None, id)
+    }
+
+    fn new_overlapped_on(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
         OPEN_FILES_LIVE.fetch_add(1, Ordering::Relaxed);
         let len = std::sync::OnceLock::new();
         if let Some(size) = id.as_ref().map(store::FileId::size) {
@@ -2393,6 +2405,7 @@ impl File {
         File {
             file,
             overlapped: true,
+            direct: Mutex::new(past_cache::Beside::of_seeks(seeks, past_cache::on())),
             readers: Mutex::new(Vec::new()),
             max_readers: 0,
             live_readers: Arc::new(AtomicUsize::new(0)),
@@ -2400,6 +2413,18 @@ impl File {
             id,
             len,
         }
+    }
+
+    fn direct_handle(&self) -> Option<Arc<std::fs::File>> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
+        };
+        let mut guard = self.direct.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(|| past_cache::reopen(&self.file, FILE_SHARE_READ, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING))
+    }
+
+    fn stop_direct(&self, error: &std::io::Error) {
+        self.direct.lock().unwrap_or_else(|e| e.into_inner()).stop(error, "dstorage");
     }
 
     /// The file's length: seeded from `FileId` or asked of the host at the
@@ -3422,7 +3447,8 @@ fn counted(
     let served = execute(request, into, group);
     let from_a_file = request.options & MEMORY_SOURCE == 0;
     let file_bytes = if from_a_file { u64::from(request.source_size) } else { 0 };
-    xiaohu_gpu::storage_ran(file_bytes, u64::from(request.destination_size), began.elapsed(), spare);
+    let busy = began.elapsed().saturating_sub(xiaohu_core::background::read_waited());
+    xiaohu_gpu::storage_ran(file_bytes, u64::from(request.destination_size), busy, spare);
     served
 }
 
@@ -3591,6 +3617,7 @@ fn run_job_with_priority<'a>(
 ) -> MutexGuard<'a, Lanes> {
     let wake_fast = dstorage_wake_fast();
     stats::started(job.queued);
+    xiaohu_core::background::read_begins(job.class);
     let mut result = execute_guarded(&job, execute);
     // Drop our interest in any coalesced batch read immediately after `execute`
     // (before `mips::landed`) so the shared read buffer is recycled promptly.
@@ -3642,6 +3669,9 @@ fn run_job_with_priority<'a>(
             } else {
                 false
             };
+            // The piece that completes a buffer has it unfolded here: a place of the
+            // background budget, taken with no lock held.
+            let _place = is_mip_buffer.then(xiaohu_core::background::unpack);
             if should_protect {
                 set_boost(true);
             }
@@ -4816,7 +4846,7 @@ fn execute(
         let bytes = stored.bytes();
         let mut decoded = Vec::new();
         if store::check() && store::grow_zeroed(&mut decoded, size).is_ok() {
-            let n = unpacked_source(request, bc, None, file)
+            let n = unpacked_source(request, bc, None, file, &mut None)
                 .and_then(|source| unpack(request, bc, tables, fast_tables, crate_tables, &source, &mut decoded, file))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
@@ -4830,7 +4860,8 @@ fn execute(
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc, coalesced, file)?;
+    let mut place = None;
+    let source = unpacked_source(request, bc, coalesced, file, &mut place)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
@@ -4841,6 +4872,7 @@ fn execute(
             Ok(n)
         })
     })?;
+    drop(place);
     if let Some(kept) = kept {
         kept.put();
     }
@@ -5274,15 +5306,19 @@ fn inflate_source_uninit(
 }
 
 /// A compressed request's source as the last stage takes it: read, and
-/// with zlib before BCPack (the console's order) inflated.
+/// with zlib before BCPack (the console's order) inflated. `place` gets the place
+/// in the background budget (`xiaohu_core::background`), taken once the drive is
+/// done: the last stage goes on in it.
 fn unpacked_source(
     request: &Request,
     bc: u8,
     coalesced: Option<&Arc<CoalescedRead>>,
     file: Option<&store::FileId>,
+    place: &mut Option<xiaohu_core::background::Place>,
 ) -> Result<SourceBytes, HRESULT> {
     let source = read_source_with_group(request, coalesced)
         .map_err(|hr| fail(request, file, hr, "reading the source"))?;
+    *place = Some(xiaohu_core::background::unpack());
     if bc != 0 && request.options & ZLIB != 0 {
         let needed = request.intermediate_size as usize;
         if tls_scratch_active() {
@@ -5942,10 +5978,24 @@ fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io
 
 fn read_file_range(state: &File, offset: u64, out: &mut [u8]) -> Result<(), HRESULT> {
     let _hitch = xiaohu_gpu::hitch_file_read_of(xiaohu_gpu::FileReadSource::Dstorage);
+    let began = std::time::Instant::now();
+    if !out.is_empty()
+        && let Some(direct) = state.direct_handle()
+    {
+        match past_cache::read_overlapped(&direct, out, offset) {
+            Ok(()) => {
+                xiaohu_gpu::storage_waited(began.elapsed());
+                return Ok(());
+            }
+            Err(error) if past_cache::refused_read(&error, offset, out.len(), || state.len()) => {
+                state.stop_direct(&error);
+            }
+            Err(_) => {}
+        }
+    }
     let reader = state.reader();
     let use_overlapped = reader.is_none() && state.overlapped;
     let file = reader.as_ref().map_or(&state.file, |r| &r.file);
-    let began = std::time::Instant::now();
     let read = read_whole(
         out,
         offset,
@@ -8534,7 +8584,7 @@ mod queue_tests {
         }
         // Its source comes out of the joined read, byte for byte its own.
         let packed = &reads[find(5)].1;
-        let source = unpacked_source(&packed.request, 1, packed.coalesced.as_ref(), None).unwrap();
+        let source = unpacked_source(&packed.request, 1, packed.coalesced.as_ref(), None, &mut None).unwrap();
         assert!(matches!(source, SourceBytes::Coalesced(_)), "read alone");
         assert_eq!(&source[..], &std::fs::read(&path_a).unwrap()[4096..8192]);
         drop(source);

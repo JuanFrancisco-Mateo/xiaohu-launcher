@@ -5257,7 +5257,7 @@ fn find_for_hold(
 /// was filled from title level `held` on: the most detailed level and the
 /// level count, clamped to the levels filled, and the minimum level clamp.
 /// False for a view that is not of a texture.
-fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
+pub(crate) fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
     // Where the minimum level clamp is, by view dimension (1D, 1D array,
     // 2D, 2D array, 3D, cube, cube array); the most detailed level and the
     // level count are words 4 and 5 in all of them.
@@ -6620,7 +6620,7 @@ pub(crate) fn upload_memory(len: u64, title: bool) -> Option<(ID3D12Resource, u6
     }
     // The drains take the same lock.
     let _raised = crate::ceiling::raise();
-    if !title && crate::perf_flags::upload_readers_share() {
+    if !title && (crate::perf_flags::upload_readers_share() || crate::heaps::upload_hold()) {
         return upload_shared(len);
     }
     upload_then(len, Refused::Waits { title }, |_| true, |_, cut| cut)
@@ -6644,8 +6644,9 @@ const READERS_WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(1)
 static READERS_SHARED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`upload_memory`] for the storage readers with
-/// `XIAOHU_UPLOAD_READERS_SHARE`: one of those that find the arena used up
-/// makes the next, the others wait for it and are cut from it.
+/// `XIAOHU_UPLOAD_READERS_SHARE` (or `XIAOHU_UPLOAD_HEAP_HOLD`): one of those
+/// that find the arena used up makes the next, the others wait for it and are
+/// cut from it.
 ///
 /// Why: at a load every reader finds the one arena full in the same moment.
 /// Each then made an arena of its own and, with no upload heap kept, a heap of

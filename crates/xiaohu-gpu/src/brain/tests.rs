@@ -175,8 +175,67 @@ fn the_hold_alone_is_nothing_but_the_hold() {
     assert_eq!(orders.flags & (flag::RESTS | flag::FACES | flag::DETAIL), 0);
 }
 
-/// "Neural forecast" (`XIAOHU_BRAIN_NEURAL`): off unless somebody asks, and the frame
-/// plan's word turns what the row turns.
+/// With nothing said it is on for every maker's card but Intel's, and not where the older
+/// switch for the hold was set to off.
+#[test]
+fn it_is_on_by_itself_but_not_on_intels_cards() {
+    for maker in [Some(0x10DE), Some(0x1002), None] {
+        assert_eq!(usual(maker, None), xiaohu_core::menu_defaults::ADAPTIVE_FRAME, "{maker:?}");
+        for on in ["1", "auto", "14"] {
+            assert_eq!(usual(maker, Some(on)), usual(maker, None), "{on}");
+        }
+        for off in ["0", "off", "\"no\""] {
+            assert!(!usual(maker, Some(off)), "{off}");
+        }
+    }
+    assert!(!usual(Some(0x8086), None));
+    // Every other test of this crate goes by "off unless asked for".
+    assert!(!on_by_itself() && !neural_by_itself());
+}
+
+/// An off of the player's own stays under either name, whatever the default is; an empty
+/// line of the settings file is nothing said, and so the default.
+#[test]
+fn what_the_player_said_goes_before_the_default() {
+    const CHILD: &str = "XIAOHU_TEST_BRAIN_SAID";
+    let Ok(want) = std::env::var(CHILD) else {
+        for (name, value, want) in [
+            ("XIAOHU_BRAIN", "0", "off"),
+            ("VICTORY_BRAIN", "off", "off"),
+            ("VICTORY_BRAIN", "1", "on"),
+            ("XIAOHU_BRAIN", "", "default"),
+            ("VICTORY_BRAIN", " ", "default"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args([
+                    "--exact",
+                    "brain::tests::what_the_player_said_goes_before_the_default",
+                    "--nocapture",
+                ])
+                .env_remove("XIAOHU_BRAIN")
+                .env_remove("VICTORY_BRAIN")
+                .env(CHILD, want)
+                .env(name, value)
+                .output()
+                .expect("a second process");
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && said.contains("1 passed"),
+                "{name}={value:?}: {said}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+    for default in [false, true] {
+        let wanted = if want == "default" { default } else { want == "on" };
+        assert_eq!(on_or_off(SWITCH_NAMES, default), wanted, "{want}, by default {default}");
+    }
+    let by_itself = who_asked(SWITCH_NAMES) == "on by itself";
+    assert_eq!(by_itself, want == "default");
+}
+
+/// "Neural forecast" (`XIAOHU_BRAIN_NEURAL`): the frame plan's word turns what the row turns.
 #[test]
 fn the_neural_forecast_is_asked_for() {
     crate::host::alone_in_process::alone(module_path!(), "the_neural_forecast_is_asked_for", &[], || {

@@ -606,6 +606,8 @@ pub fn run(
     // After the settings, which decide what the device it needs is made with (and
     // `init_dred_after_hang`), and after the crash reports: a fault in NVIDIA's core on the thread
     // of its own is written down like one on this thread.
+    // (Before that: it looks for Ray Reconstruction's file only where somebody asks for it.)
+    ask_ray_reconstruction(&hash);
     if upscaler_hooks_fit(&hash, &image) {
         xiaohu_hle::dlss::prepare_ahead();
     }
@@ -636,12 +638,23 @@ pub fn run(
     // SAFETY: as above.
     unsafe { crate::bare_vehicle::install(&hash, image.base()) };
     crate::hooks::stream_stop(&hash, image.base());
-    // SAFETY: as above, for all three.
+    // SAFETY: as above, for all ten.
     unsafe {
         crate::full_pool::install(&hash, image.base());
+        crate::title_ends::install(&hash, image.base());
+        crate::reflected::install(&hash, image.base());
+        crate::aim_range::install(&hash, image.base());
+        crate::title_looks::install(&hash, image.base());
+        crate::queue_turn::install(&hash, image.base());
+        crate::ray_scene::install(&hash, image.base());
+        crate::world_loader::install(&hash, image.base());
         crate::phone_light::install(&hash, image.base());
         crate::loading_screen::install(&hash, image.base());
     }
+    // SAFETY: as above.
+    unsafe { crate::streets::install(&hash, image.base()) };
+    // SAFETY: as above.
+    unsafe { crate::body_detail::install(&hash, image.base()) };
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -666,7 +679,9 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     xiaohu_loader::empty_reads::install(&hash, image.base(), image.info().size_of_image as usize);
+    xiaohu_loader::entry_type::install(&hash, image.base(), image.info().size_of_image as usize);
     dlss(&hash, &image)?;
+    better_reflections(&hash, image.base(), image.info().size_of_image as usize);
     {
         let requested_res = xiaohu_hle::settings::requested_resolution();
         let series_s = matches!(console, Console::SeriesS);
@@ -685,6 +700,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::frame_reset_guard(&hash, image.base());
     crate::hooks::title_presets(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
@@ -693,6 +709,9 @@ pub fn run(
     // The vignette switch (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { xiaohu_hle::screenfx::install(&hash, image.base()) };
+    // The strength of the title's colour tint (F1: color filter), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { xiaohu_hle::color_filter::install(&hash, image.base()) };
     // The gameplay camera's field of view (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { xiaohu_hle::fov::install(&hash, image.base()) };
@@ -1150,13 +1169,6 @@ fn bvh_builder(image: &xiaohu_loader::LoadedImage, hash: &str) -> Result<()> {
         tracing::debug!(hw_rt, "hook: {symbol} (ray-tracing structure builder)");
     }
     bvh::now_hooked(console_prebuild);
-    if hw_rt
-        && xiaohu_core::switch::asked_either("XIAOHU_REFL_RAYS_HIGH", "VICTORY_REFL_RAYS_HIGH")
-            .unwrap_or(xiaohu_core::menu_defaults::REFL_RAYS_HIGH)
-    {
-        xiaohu_hle::settings::more_reflection_rays();
-        tracing::info!("reflections: more rays, by global illumination quality high unless it is set (XIAOHU_REFL_RAYS_HIGH)");
-    }
     if !hw_rt {
         let rt = xiaohu_hle::hwrt_policy::decision();
         crate::outln!(
@@ -1274,6 +1286,127 @@ fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
         apply_reflection_full_grid(hash, image.base(), image.info().size_of_image as usize);
     }
     Ok(())
+}
+
+/// Where the title's image lies, for [`set_reflections`].
+static REFLECTIONS_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The title's numbers, by offsets into its image.
+struct TitleNumbers(usize);
+
+impl xiaohu_game::reflections::Memory for TitleNumbers {
+    fn read(&self, rva: usize) -> u32 {
+        // SAFETY: an aligned number in the data of the mapped image, whose build was checked; others may write it.
+        unsafe { (*((self.0 + rva) as *const std::sync::atomic::AtomicU32)).load(std::sync::atomic::Ordering::Relaxed) }
+    }
+    fn write(&self, rva: usize, value: u32) {
+        // SAFETY: as above; the title's data can be written.
+        unsafe { (*((self.0 + rva) as *const std::sync::atomic::AtomicU32)).store(value, std::sync::atomic::Ordering::Relaxed) }
+    }
+}
+
+/// Puts a level of the reflections into the title's numbers; false if they are
+/// not the ones known.
+fn set_reflections(level: u8) -> bool {
+    use xiaohu_game::reflections::{Level, Outcome, set};
+    let base = REFLECTIONS_IN.load(std::sync::atomic::Ordering::Relaxed);
+    if base == 0 {
+        return false;
+    }
+    match set(&TitleNumbers(base), Level::of_number(level)) {
+        Outcome::Set { running } => {
+            tracing::info!(level, running, "reflections: the title's ray numbers set (running: also those it runs on now)");
+            true
+        }
+        Outcome::Unknown => {
+            tracing::warn!("reflections: the title's table of ray numbers is not the one known; it is left as it is");
+            false
+        }
+    }
+}
+
+/// The reflections asked for with DLSS Ray Reconstruction are told to
+/// `xiaohu_gpu::dlss_rr` ahead of NGX's preparation. Whether they can be is
+/// settled in [`better_reflections`].
+fn ask_ray_reconstruction(hash: &str) {
+    use xiaohu_game::reflections::{BUILD_1021_BLAKE3, Level};
+    let asked = xiaohu_hle::settings::reflections_asked() == Ok(Level::Reconstructed);
+    if asked && hash.eq_ignore_ascii_case(BUILD_1021_BLAKE3) {
+        xiaohu_gpu::dlss_rr::ask_for_reflections(true);
+    }
+}
+
+/// `XIAOHU_REFL_RAYS_HIGH` (0 normal, 1 better, 2 best, 3 best with DLSS Ray
+/// Reconstruction; default normal): more and better ray-traced reflections
+/// (`xiaohu_game::reflections`, `xiaohu_gpu::reflections`). Normal, not a byte
+/// is touched. Before any thread of the title runs, once the host's device is
+/// there.
+fn better_reflections(hash: &str, base: usize, image_size: usize) {
+    use xiaohu_game::reflections::{
+        BEST_NEEDS_MIB, BUILD_1021_BLAKE3, Level, RECONSTRUCTED_NEEDS_MIB, WHOLE_GRID_GLASS, that_fits,
+    };
+    let asked = match xiaohu_hle::settings::reflections_asked() {
+        Ok(level) => level,
+        Err(value) => {
+            tracing::warn!(value = %value, "XIAOHU_REFL_RAYS_HIGH: not 0 to 3, normal, better, best or reconstructed; the title's reflections stay");
+            return;
+        }
+    };
+    if !hash.eq_ignore_ascii_case(BUILD_1021_BLAKE3) || !xiaohu_shader::emit::hw_rt() {
+        if asked != Level::Normal {
+            crate::outln!("reflections    {}: only with ray tracing on (and on the known build); the title's own", asked.name());
+        }
+        return;
+    }
+    REFLECTIONS_IN.store(base, std::sync::atomic::Ordering::Relaxed);
+    let card_mib = xiaohu_gpu::reflections::card_mib();
+    let mut level = that_fits(asked, card_mib);
+    let mut less = (level != asked).then_some("status.reflections_small_card");
+    if level == Level::Best && asked == Level::Reconstructed {
+        less = Some("status.reflections_rr_not_here");
+    }
+    if level.is_whole() {
+        let grid: Vec<_> = WHOLE_GRID_GLASS.iter().chain(water_not_there_yet(base, image_size)).copied().collect();
+        // SAFETY: the build was checked, `base..base + image_size` is the mapped image, every site is verified before the
+        // first is written, and no title thread has started.
+        let done = xiaohu_gpu::reflections::whole_glass_possible()
+            && matches!(unsafe { xiaohu_game::apply_rr_patches(base, image_size, &grid) }, xiaohu_game::RrPatchOutcome::Applied(_));
+        if done {
+            xiaohu_gpu::reflections::whole_grid();
+        } else {
+            level = Level::Better;
+            less = Some("status.reflections_not_best");
+        }
+    }
+    // (With another upscaler chosen it waits for DLSS; the menu says so.)
+    if level == Level::Reconstructed && !xiaohu_gpu::dlss_rr::can_run() {
+        level = Level::Best;
+        less = Some("status.reflections_rr_not_here");
+    }
+    if level != Level::Reconstructed {
+        xiaohu_gpu::dlss_rr::ask_for_reflections(false);
+    }
+    // (Installed at normal too: a run can be taken up to better.)
+    if asked == Level::Normal {
+        xiaohu_gpu::reflections::install_unasked(set_reflections);
+        return;
+    }
+    xiaohu_gpu::reflections::install(set_reflections, level as u8, less);
+    crate::outln!(
+        "reflections    {} (asked: {}; card {card_mib} MiB, best from {BEST_NEEDS_MIB}, reconstructed from {RECONSTRUCTED_NEEDS_MIB})",
+        level.name(),
+        asked.name()
+    );
+}
+
+/// The water's places for the full grid, if `XIAOHU_REFL_FULL_GRID` has not
+/// written them already.
+fn water_not_there_yet(base: usize, image_size: usize) -> &'static [xiaohu_game::CodePatch] {
+    let sites = xiaohu_game::reflection_full_grid_patches(xiaohu_game::FULL_GRID_WATER);
+    // SAFETY: the mapped image, read only.
+    let image = unsafe { std::slice::from_raw_parts(base as *const u8, image_size) };
+    let there = sites.iter().all(|s| image.get(s.rva..s.rva + s.write.len()) == Some(s.write));
+    if there { &[] } else { sites }
 }
 
 /// `XIAOHU_REFL_FULL_GRID=water` (or `4`; default off): traces and resolves
@@ -1443,7 +1576,7 @@ unsafe fn gate_shadow_denoiser(
 /// immediately without touching a single byte of the title image.
 fn apply_rr_shadows_denoiser_bypass(hash: &str, base: usize, image_size: usize) {
     use xiaohu_hle::dlss_rr;
-    if !dlss_rr::can_run() {
+    if !dlss_rr::shadows_requested() || !dlss_rr::can_run() {
         return;
     }
     let Some(sites) = xiaohu_game::identify(hash)

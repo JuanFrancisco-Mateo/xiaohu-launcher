@@ -1,5 +1,6 @@
-//! `XIAOHU_FG_HOLD` (off by default): with our own frame generation the
-//! game's tick waits until the card's queue has drained to a target.
+//! `XIAOHU_FG_HOLD` (off by default; the same hold is on by default through
+//! `XIAOHU_BRAIN`, `crate::brain`): with our own frame generation the game's tick
+//! waits until the card's queue has drained to a target.
 //!
 //! With frame generation the driver's low latency mode mostly holds no tick
 //! back ([`super::band`] says why). The title then runs ahead until the
@@ -331,7 +332,8 @@ enum Why {
     /// No pictures are generated.
     NoFrames,
     Hidden,
-    /// The driver holds the ticks itself.
+    /// The driver holds the ticks itself: NVIDIA's in its sleep before ours
+    /// ([`Hold::driver`]), AMD's or Intel's behind it ([`another_places_the_tick`]).
     Driver,
     /// A frame rate limit or V-Sync.
     Limit,
@@ -498,6 +500,7 @@ impl Minute {
             ),
             (Why::NoFrames, "nothing generated"),
             (Why::Hidden, "window hidden"),
+            (Why::Driver, "Anti-Lag 2 or XeLL places the ticks"),
         ]
         .map(|(why, name)| (name, minute.not[why as usize]))
         .into_iter()
@@ -1211,6 +1214,11 @@ pub(super) fn next_number() -> u64 {
     chain().tick()
 }
 
+/// The number of the frame the render thread posted last; 0: not known.
+pub(super) fn last_posted() -> u64 {
+    chain().posted.back().copied().unwrap_or(0)
+}
+
 /// The number of the frame the submit thread is in; 0: not known.
 pub(super) fn submitting() -> u64 {
     chain().submitting
@@ -1329,13 +1337,31 @@ pub(crate) fn lists_sent(lists: usize) {
 }
 
 /// For the brain's line in the log: who says when the card will be done, and how far
-/// each was off. (Only asked with the network on.)
+/// each was off. (Only asked with the network on.) While no tick is held, why not.
 pub(crate) fn forecast_says() -> String {
-    let mut hold = state();
-    match &mut hold.forecast {
-        Some(forecast) => forecast.says(),
-        None => "none (no hold runs)".to_owned(),
+    let why = resting_text(RESTING.load(Relaxed));
+    let said = state().forecast.as_mut().map(|forecast| forecast.says());
+    match (said, why) {
+        (Some(said), None) => said,
+        (Some(said), Some(why)) => format!("{said}, resting now: {why}"),
+        (None, None) => "none (no hold runs)".to_owned(),
+        (None, Some(why)) => format!("none (no hold runs: {why})"),
     }
+}
+
+/// Why the last tick was not to be held: [`Why`] and one more; 0: it could be.
+static RESTING: AtomicU32 = AtomicU32::new(0);
+
+fn resting_text(why: u32) -> Option<&'static str> {
+    [
+        (Why::NoFrames, "no pictures are generated"),
+        (Why::Hidden, "the window is hidden"),
+        (Why::Driver, "Anti-Lag 2 or XeLL places the ticks"),
+        (Why::Limit, "a frame rate limit or V-Sync"),
+        (Why::NotAsked, "a cutscene, a menu, a load, or the queue is short already"),
+    ]
+    .into_iter()
+    .find_map(|(known, text)| (known as u32 + 1 == why).then_some(text))
 }
 
 /// What the even-show pacer needs in front of the card at a frame's end to put
@@ -1369,7 +1395,7 @@ pub(crate) fn window_shown(swap_chain: &IDXGISwapChain3, result: windows::core::
 
 /// No picture is shown before the screen is ready for it: V-Sync, or Windows
 /// gives no tearing.
-fn waits_for_screen() -> bool {
+pub(super) fn waits_for_screen() -> bool {
     crate::dxgi::vsync_requested() || crate::dxgi::present_tearing_refused()
 }
 
@@ -1395,9 +1421,24 @@ fn cap_binds(cap: Option<u64>, period: u64, held: bool) -> bool {
 
 /// Whether the tick is the title's own: a cutscene, a menu, the map, Photo Mode,
 /// a load, our menu. By the last tick's signs, whoever asks for the hold; our
-/// menu can have come since.
+/// menu can have come since. So is one under a mod's camera or clock ([`a_mods`]).
 fn titles_own() -> bool {
-    crate::overlay::middle_shown() || crate::guard::own_way_before_tick()
+    crate::overlay::middle_shown() || crate::guard::own_way_before_tick() || a_mods()
+}
+
+/// Whether a mod shows the world its own way: it has stopped or slowed the title's
+/// clock, or its camera stands in the title's place (a frozen shot, a film, a
+/// replay). The title's own signs say nothing of that.
+fn a_mods() -> bool {
+    xiaohu_core::mod_api::mod_clock_command() >> 32 != 0
+        || crate::draw::camera_override::edits()
+}
+
+/// Whether somebody else sleeps behind our wait and in front of the tick: Radeon
+/// Anti-Lag 2 or Intel's XeLL, both only where the player turned them on. They place
+/// the tick then: behind two waits it would start later than either reckons with.
+fn another_places_the_tick() -> bool {
+    crate::antilag2::is_active() || crate::xell::is_active()
 }
 
 /// The target now, or why there is none.
@@ -1410,6 +1451,9 @@ fn asked_now(period: u64, held: bool) -> Result<u64, Why> {
         .ok_or(Why::NotAsked)?;
     if HIDDEN.load(Relaxed) {
         return Err(Why::Hidden);
+    }
+    if another_places_the_tick() {
+        return Err(Why::Driver);
     }
     let cap = crate::frame::active_cap_interval()
         .max(crate::frame::fps_cap_interval())
@@ -1542,6 +1586,7 @@ pub(super) fn before_tick(slept: u64) -> u64 {
         hold.ticked(number, now, arrived);
         (held, under)
     };
+    RESTING.store(asked.err().map_or(0, |why| why as u32 + 1), Relaxed);
     let own = (asked == Err(Why::NotAsked) && titles_own()).then(crate::guard::why_own);
     minute().tick(now, under, asked, own);
     if held {
@@ -1717,8 +1762,11 @@ pub(super) fn line() {
         tracing::info!("{said}");
     }
     // (Put into words behind the lock: a tick may be waiting for it.)
+    // (Nothing to say of a minute without generated pictures.)
     let over = minute().over(now_us());
-    if let Some((minute, long)) = over {
+    if let Some((minute, long)) = over
+        && minute.not[Why::NoFrames as usize] != minute.ticks
+    {
         tracing::info!("{}", minute.said(long));
     }
 }
@@ -1819,6 +1867,27 @@ mod tests {
         }
         assert!(!said.contains("hidden"));
         assert_eq!(minute.ticks, 0, "the next one begins");
+    }
+
+    /// A frozen shot, a slowed or a fixed clock of a mod's: the tick is the title's own
+    /// from there on, and no longer once the clock runs as ever. And the log says why the
+    /// network rests, for each reason that lasts.
+    #[test]
+    fn under_a_mods_clock_no_tick_is_held() {
+        crate::host::alone_in_process::alone(module_path!(), "under_a_mods_clock_no_tick_is_held", &[], || {
+            assert!(!a_mods());
+            for (mode, value) in [(1, 0.0), (2, 0.5), (3, 1.0 / 60.0)] {
+                xiaohu_core::mod_api::set_mod_clock(mode, value);
+                assert!(a_mods() && titles_own(), "{mode}");
+                xiaohu_core::mod_api::reset_mod_clock();
+                assert!(!a_mods());
+            }
+            assert!(!another_places_the_tick());
+        });
+        assert_eq!(resting_text(0), None);
+        for why in [Why::NoFrames, Why::Hidden, Why::Driver, Why::Limit, Why::NotAsked] {
+            assert!(resting_text(why as u32 + 1).is_some(), "{why:?}");
+        }
     }
 
     thread_local! {

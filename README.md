@@ -1,18 +1,30 @@
 # Xiaohu
 
-**Xiaohu** is an open-source Xbox Series compatibility layer and launcher
-tuned for **NVIDIA RTX** and **AMD Radeon (RDNA 2/3/3.5/4)** GPUs on Windows.
-Built on a clean, stable v3 engine base with **Xiaohu Launcher**, one-click
-SDK fetchers, automatic 8 GB VRAM / 16 GB RAM profiles, and full backwards
-compatibility with existing `%LOCALAPPDATA%\victory\data` saves,
-`victory-settings.txt` and `VICTORY_*` / `XIAOHU_*` environment switches.
+**Play your own copy of the game on your Windows PC, with ray tracing, DLSS or FSR, and frame generation.**
 
-**Xiaohu is a fork of VIctory** and is licensed under the GPL v3. Everyone whose
-code and ideas it builds on is named in [`CREDITS.md`](CREDITS.md).
+**[Download the newest version](https://github.com/larpxiaohu/xiaohu-launcher/releases/latest)**, unpack the zip, start `Xiaohu-Launcher.cmd`, choose your game folder, press PLAY.
+
+- **For normal PCs.** DLSS, FSR, XeSS and frame generation, on NVIDIA and AMD cards. Cards with 8 GB and PCs with 16 GB of RAM have profiles of their own.
+- **Controls that keep up.** With frame generation on, the game reads your controls later, closer to the picture you see. It is part of PLAY on NVIDIA and AMD cards, and a small neural network helps to time it (experimental).
+- **Make your own clips.** Record what you play, fly a free camera through it, and save it as a video (experimental, story mode).
+
+### What to expect
+
+| Card | Real frames in the city, ray tracing on |
+| --- | --- |
+| RTX 4070 with a fast processor | about 45 to 50 |
+| RTX 3070, RTX 5060, RX 9060 XT | about 20 to 33 |
+
+From our own runs and from players' reports, with DLSS or FSR. Frame generation shows up to twice as many. The first start takes some minutes, because your PC prepares the shaders once.
 
 **This repository contains no game files, code, assets, or proprietary SDK DLLs.**
 You must supply your own unpacked copy of the game. This project is not
 affiliated with or endorsed by the game's developer or publisher.
+
+Free and open source under the GPL v3, a fork of VIctory. Everyone whose code
+and ideas it builds on is named in [`CREDITS.md`](CREDITS.md). Your
+`%LOCALAPPDATA%\victory\data` saves, `victory-settings.txt` and `VICTORY_*` /
+`XIAOHU_*` switches go on working.
 
 ---
 
@@ -103,6 +115,7 @@ loading screen. Run once from an **Administrator PowerShell** (using
 
 ### Low Latency (NVIDIA Reflex & AMD Radeon Anti-Lag 2)
 
+- **Quicker controls, with a neural network** (every NVIDIA and AMD card, on by default): with frame generation the game reads your controls later, closer to the picture they appear in. A small neural network forecasts when your card will be done with a frame, learns while you play, and is used only while it is nearer than our simple rule. The network is young and its own share small so far. Off in `F1` or the launcher (`XIAOHU_BRAIN=0`, `XIAOHU_BRAIN_NEURAL=0`); [more](docs/help.md#quicker-controls-and-the-neural-network).
 - **NVIDIA Reflex** is enabled by default on NVIDIA GPUs (configurable in the `F1` menu or via `XIAOHU_REFLEX` / `VICTORY_REFLEX`: `off`, `on`, `boost`).
 - **AMD Radeon Anti-Lag 2** (DirectX 12, Adrenalin 24.7.1+ on RDNA 1 and newer) is available opt-in (off by default) via the **Radeon Anti-Lag 2** toggle in the `F1` menu / Launcher Settings, `antilag2 = on` in `settings.ini`, or `XIAOHU_ANTILAG2=1` (`VICTORY_ANTILAG2=1`). It paces the game tick right before input polling so queued work stays short. On non-AMD GPUs it performs no library probes and stays inactive.
 

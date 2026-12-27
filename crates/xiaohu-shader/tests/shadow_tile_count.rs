@@ -448,7 +448,7 @@ fn trace_shadow_rays_combines_both_wave32_halves_via_lds() {
     find(&lines, combine1).expect("first 32-lane LDS combine block");
 
     let combine2: &[&str] = &[
-        "GroupMemoryBarrierWithGroupSync();",
+        "AllMemoryBarrierWithGroupSync();",
         "bool _14804 = min(_gs_min_14790[0u], _gs_min_14790[1u]) == max(_gs_max_14790[0u], _gs_max_14790[1u]);",
         "uint _14803 = _14804 ? 1u : 0u;",
         "bool _14818 = min(_gs_min_14767[0u], _gs_min_14767[1u]) == max(_gs_max_14767[0u], _gs_max_14767[1u]);",

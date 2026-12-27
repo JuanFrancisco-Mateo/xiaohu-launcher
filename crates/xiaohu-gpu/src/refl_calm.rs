@@ -74,6 +74,32 @@
 //!
 //! The pipelines are made on a thread of their own when the switch is first
 //! turned on; until they are there the title's images stay as they are.
+//!
+//! **Own rays** (`crate::reflections`, better and best; `strong` of the quick
+//! set alone, which then has best's glass too). Between a pixel's own rays, one
+//! frame in four with a ray for every point of the half grid and one in eight
+//! to sixteen as the title ships, its resolve draws the pixel by 2 % a frame to
+//! a mean of the 5 x 5 rays around it, while the own ray counts an eighth: a
+//! third of what a mirror shows is that blur with all rays, more than half
+//! without. So [`take`] puts the frame's rays, right behind the title's resolve
+//! (the last to read them), each into the pixel it was sent for, and where a
+//! mirror stands the history is made of those (`joined` in the shader). What
+//! moves in a mirror that stands is told by the title's image at the pixel
+//! itself, and that is shown then. From half a pixel of motion a frame on the
+//! title's image is what goes in, as without them: its resolve follows what is
+//! mirrored, which a pixel's rare own ray cannot.
+//!
+//! On a made-up mirror (a recorded car door, the title's sums, 10 % noise a
+//! ray, 27 December 2026): off by 3.0 % and 0.91 of its edges, against 4.6 %
+//! and 0.73 with `strong` alone; with the picture in it moving by a pixel a
+//! frame 26 % against 49 % (the title's own image: 22 %).
+//!
+//! With a ray for every pixel of the glass ([`whole_glass`], best) the title's
+//! resolve draws bars: it keeps the rays of the half grid. Then the glass is
+//! made of the rays alone, whatever the switch says.
+
+/// What DLSS Ray Reconstruction gets of it.
+pub(crate) mod raw;
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -127,6 +153,40 @@ impl Target {
 pub(crate) const VECTORS: (u8, u32) = (0, 528);
 /// The surface's normal and roughness (w) in the opaque resolve's table.
 pub(crate) const SURFACES: (u8, u32) = (1, 88);
+
+/// Where the title's resolve of a target finds the frame's rays, as tables and
+/// dwords: what they met, and a word a ray (the shader's `ray_words`).
+#[derive(Clone, Copy)]
+pub(crate) struct RaysAt {
+    pub(crate) colour: (u8, u32),
+    pub(crate) words: (u8, u32),
+    /// The colour stands at the pixel the ray was sent for, not at the ray's
+    /// place in the grid.
+    by_place: bool,
+}
+
+impl Target {
+    pub(crate) fn rays(self) -> RaysAt {
+        match self {
+            // (`tex_hit` and `tex_pack` of `shaders/replace/71883e40620a567a`.)
+            Target::Opaque => RaysAt { colour: (1, 104), words: (1, 48), by_place: true },
+            Target::Glass => RaysAt { colour: (1, 112), words: (1, 48), by_place: false },
+        }
+    }
+
+    /// Pixels a side to one of its rays.
+    fn grid(self) -> u32 {
+        if self == Target::Glass && whole_glass() { 1 } else { 2 }
+    }
+}
+
+/// Whether views of these sizes can be the rays of an image of `size`.
+pub(crate) fn rays_fit(target: Target, size: [u32; 2], colour: [u32; 2], words: [u32; 2]) -> bool {
+    let grid = target.grid();
+    let points = size.map(|s| s.div_ceil(grid));
+    let holds = |view: [u32; 2], least: [u32; 2]| view[0] >= least[0] && view[1] >= least[1];
+    holds(words, points) && holds(colour, if target.rays().by_place { size } else { points })
+}
 
 /// What the dispatch of a program that has just been recorded is to us.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,6 +451,61 @@ fn without_rays() -> bool {
     })
 }
 
+/// Mirrors that stand are made of their pixels' own rays
+/// (`crate::reflections`).
+static OWN_RAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The title sends a ray for every pixel of the glass (`crate::reflections`):
+/// since its images were made, so it stays.
+static WHOLE_GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn ask_own_rays(own: bool) {
+    if OWN_RAYS.swap(own, Relaxed) != own && on() && let Some(host) = crate::host::host_if_initialized() {
+        make_ahead(&host.device);
+    }
+}
+
+pub(crate) fn glass_is_whole() {
+    WHOLE_GLASS.store(true, Relaxed);
+}
+
+#[inline]
+fn whole_glass() -> bool {
+    WHOLE_GLASS.load(Relaxed)
+}
+
+/// Whether the passes can make the glass's image from the rays themselves on
+/// this card (asked before the title is told to send that many).
+pub(crate) fn can_make_the_glass() -> bool {
+    let (passes, casts) = (may_run() && mode() >= Mode::Strong as u8 && quick_asked(), crate::formatviews::casting().is_some());
+    if !(passes && casts) {
+        tracing::warn!(
+            passes,
+            casts,
+            "reflections: glass with a ray for every pixel needs Calm reflections at strong and a driver that casts texture formats; it keeps the title's grid"
+        );
+    }
+    passes && casts
+}
+
+/// Whether [`take`] has work to do for `target`: what `strong` alone does with
+/// the rays, or glass that cannot be shown without.
+///
+/// Glass on the title's half grid keeps the title's resolve and `calm`. Where it
+/// fills the picture it is held to a ray for every second point there, and made
+/// of its own rays it had saw-teeth: every other two pixels sharp, those between
+/// them the title's blur (a glass door, 27 December 2026).
+#[inline]
+pub(crate) fn takes_rays(target: Target) -> bool {
+    let own = target == Target::Opaque && OWN_RAYS.load(Relaxed) && mode() >= Mode::Strong as u8 && quick_asked();
+    (own || target.grid() == 1) && may_run()
+}
+
+/// The mode `target` runs in: the one asked for, and glass that is made of
+/// the rays alone runs whatever is asked.
+fn mode_on(target: Target) -> u8 {
+    if target.grid() == 1 { Mode::Strong as u8 } else { mode() }
+}
+
 /// Whether the title's reflections as they are now (`rays`: ray-traced) are
 /// ones the passes may run on.
 #[inline]
@@ -409,7 +524,7 @@ pub(crate) fn may_run() -> bool {
 /// screen's and the layer's stand-ins, not rays: only if asked for.)
 #[inline]
 pub(crate) fn on() -> bool {
-    mode() != 0 && may_run()
+    (mode() != 0 || whole_glass()) && may_run()
 }
 
 /// Switched off with a picture of ours still in an image of the title's.
@@ -422,9 +537,10 @@ pub(crate) fn puts_back() -> bool {
     on() || LEAVING.load(Relaxed)
 }
 
-/// Whether `mode` runs `strong` on `target`.
+/// Whether `mode` runs `strong` on `target`: on the glass (a mirror to it) only
+/// for the rays' own samples.
 fn is_strong(mode: u8, target: Target) -> bool {
-    mode >= Mode::Strong as u8 && target == Target::Opaque
+    mode >= Mode::Strong as u8 && (target == Target::Opaque || takes_rays(target))
 }
 
 /// For the settings menu: what it does, or why nothing.
@@ -445,38 +561,46 @@ const COLOUR: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const META: DXGI_FORMAT = DXGI_FORMAT_R32_UINT;
 const PACKED: DXGI_FORMAT = DXGI_FORMAT_R32_UINT;
 
-/// Which set of the passes (the shader's `QUICK`).
+/// Which set of the passes (the shader's `QUICK`, and with it `OWN_RAYS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 enum Set {
     Plain = 0,
     Quick = 1,
+    /// The quick one that takes the rays' own samples. Made only where they
+    /// are asked for: without, nothing here is other than it was.
+    Own = 2,
 }
+const SETS: usize = 3;
 
 impl Set {
     fn source(self, source: &str) -> std::borrow::Cow<'_, str> {
         match self {
             Set::Plain => source.into(),
             Set::Quick => format!("#define QUICK 1\n{source}").into(),
+            Set::Own => format!("#define QUICK 1\n#define OWN_RAYS 1\n{source}").into(),
         }
     }
 
     /// From the set's own root signature on in the shader's text, which has
-    /// both (the quick one's first): for a compiler that leaves it out of
-    /// the code.
+    /// all three (own rays, quick, plain): for a compiler that leaves it out
+    /// of the code.
     fn root_text(self, source: &str) -> &str {
-        let at = match self {
-            Set::Plain => source.rfind("#define RS "),
-            Set::Quick => source.find("#define RS "),
-        };
+        let nth = SETS - 1 - self as usize;
+        let at = source.match_indices("#define RS ").nth(nth).map(|(at, _)| at);
         &source[at.unwrap_or(0)..]
+    }
+
+    /// 32-bit words of [`Constants`] its root signature has.
+    fn constants(self) -> u32 {
+        if self == Set::Own { CONSTANTS } else { CONSTANTS - 2 }
     }
 
     /// Pixels a side of the main pass's groups (the shader's `GROUP`).
     fn group(self) -> u32 {
         match self {
             Set::Plain => 8,
-            Set::Quick => 16,
+            Set::Quick | Set::Own => 16,
         }
     }
 }
@@ -493,6 +617,8 @@ struct Pass {
     copy: [ID3D12PipelineState; 2],
     /// Writes the title's image back.
     back: ID3D12PipelineState,
+    /// [`Set::Own`]'s: the frame's rays, each into its pixel ([`take`]).
+    take: Option<ID3D12PipelineState>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -501,7 +627,7 @@ unsafe impl Sync for Pass {}
 
 /// The pipelines of each [`Set`], once made ([`make_ahead`]); None inside if
 /// they could not be.
-static READY: [OnceLock<Option<Pass>>; 2] = [const { OnceLock::new() }; 2];
+static READY: [OnceLock<Option<Pass>>; SETS] = [const { OnceLock::new() }; SETS];
 
 /// The set asked for while the title runs ([`ask_quick`]); past 1: what
 /// `XIAOHU_REFL_CALM_FAST` says.
@@ -514,10 +640,18 @@ pub(crate) fn ask_quick(quick: bool) {
     ASKED_QUICK.store(u8::from(quick), Relaxed);
 }
 
-/// The set asked for.
+/// The set asked for: with the rays' own samples only where `strong` takes them
+/// or the glass cannot be shown without ([`takes_rays`]).
 fn asked_set() -> Set {
+    if whole_glass() || (OWN_RAYS.load(Relaxed) && mode() >= Mode::Strong as u8 && quick_asked()) {
+        return Set::Own;
+    }
+    if quick_asked() { Set::Quick } else { Set::Plain }
+}
+
+fn quick_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    let quick = match ASKED_QUICK.load(Relaxed) {
+    match ASKED_QUICK.load(Relaxed) {
         AUTO => crate::perf_flags::env_bool_alias(
             &ON,
             "XIAOHU_REFL_CALM_FAST",
@@ -525,14 +659,13 @@ fn asked_set() -> Set {
             "calmer reflections with less work, the same picture",
         ),
         asked => asked != 0,
-    };
-    if quick { Set::Quick } else { Set::Plain }
+    }
 }
 
-/// The set that runs: the one asked for, the other while that is not there.
+/// The set that runs: the one asked for, another while that is not there.
 fn ready() -> Option<&'static Pass> {
-    let asked = asked_set() as usize;
-    [asked, 1 - asked].into_iter().find_map(|set| READY[set].get()?.as_ref())
+    let others = [Set::Quick, Set::Plain, Set::Own];
+    [asked_set()].into_iter().chain(others).find_map(|set| READY[set as usize].get()?.as_ref())
 }
 
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
@@ -558,8 +691,26 @@ fn source() -> std::borrow::Cow<'static, str> {
     SHADER.into()
 }
 
+/// `XIAOHU_REFL_DOT_PEAK=1` (alias `VICTORY_REFL_DOT_PEAK`, default OFF): a lone bright dot is held to the
+/// pixels around it by its strongest colour and not by its luma, which misses the dots of blue neon.
+fn dot_by_peak() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_REFL_DOT_PEAK", "VICTORY_REFL_DOT_PEAK");
+        if on {
+            tracing::info!("calmer reflections: lone dots judged by their strongest colour (XIAOHU_REFL_DOT_PEAK)");
+        }
+        on
+    })
+}
+
+/// `source` as it is compiled: with `peak`, [`dot_by_peak`]'s form of it.
+fn with_dots(source: std::borrow::Cow<'_, str>, peak: bool) -> std::borrow::Cow<'_, str> {
+    if peak { format!("#define DOT_BY_PEAK 1\n{source}").into() } else { source }
+}
+
 fn make(device: &ID3D12Device, source: &str, set: Set) -> windows::core::Result<Pass> {
-    let source = set.source(source);
+    let source = with_dots(set.source(source), dot_by_peak());
     let compile = |entry| crate::host::compile(&source, entry, s!("cs_5_1"));
     let calm = compile(s!("calm"))?;
     let root = crate::root_sig_fallback::create_root_signature_or_text(device, &calm, set.root_text(&source))?;
@@ -579,7 +730,7 @@ fn make(device: &ID3D12Device, source: &str, set: Set) -> windows::core::Result<
             pipeline(&compile(s!("put"))?, "calmer reflections, put")?,
             pipeline(&compile(s!("put_strong"))?, "calmer reflections, put (strong)")?,
         ],
-        Set::Quick => {
+        Set::Quick | Set::Own => {
             let keep = pipeline(&compile(s!("keep"))?, "calmer reflections, the title's image kept")?;
             [keep.clone(), keep]
         }
@@ -592,19 +743,26 @@ fn make(device: &ID3D12Device, source: &str, set: Set) -> windows::core::Result<
         ],
         copy,
         back: pipeline(&compile(s!("back"))?, "calmer reflections, the title's image put back")?,
+        take: match set {
+            Set::Own => Some(pipeline(&compile(s!("take"))?, "calmer reflections, each ray into its pixel")?),
+            _ => None,
+        },
         root,
     })
 }
 
 /// Makes the pipelines of the set asked for on a background thread, once:
 /// the compiler takes a second or more, and the switch can be turned while
-/// the title runs. The plain set if the quick one cannot be made.
+/// the title runs. The quick set if the one with own rays cannot be made, the
+/// plain set if the quick one cannot.
 fn make_ahead(device: &ID3D12Device) {
     use std::sync::atomic::AtomicBool;
-    static STARTED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    static STARTED: [AtomicBool; SETS] = [const { AtomicBool::new(false) }; SETS];
     let mut set = asked_set();
-    if set == Set::Quick && READY[set as usize].get().is_some_and(Option::is_none) {
-        set = Set::Plain;
+    for (failed, next) in [(Set::Own, Set::Quick), (Set::Quick, Set::Plain)] {
+        if set == failed && READY[set as usize].get().is_some_and(Option::is_none) {
+            set = next;
+        }
     }
     if STARTED[set as usize].swap(true, Relaxed) {
         return;
@@ -647,6 +805,8 @@ struct Textures {
     meta: [ID3D12Resource; 2],
     noise: Option<[ID3D12Resource; 2]>,
     kept: ID3D12Resource,
+    /// The frame's rays, each in its pixel ([`take`]).
+    mine: Option<ID3D12Resource>,
 }
 // SAFETY: D3D12 objects are free-threaded; the fields are never changed.
 unsafe impl Send for Textures {}
@@ -654,38 +814,42 @@ unsafe impl Send for Textures {}
 unsafe impl Sync for Textures {}
 
 impl Textures {
-    fn make(device: &ID3D12Device, size: [u32; 2], strong: bool) -> windows::core::Result<Textures> {
-        let make = |format| {
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: u64::from(size[0]),
-                Height: size[1],
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                ..Default::default()
-            };
-            let mut made: Option<ID3D12Resource> = None;
-            // SAFETY: plain creation of a texture.
-            unsafe {
-                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)?;
-            }
-            let made = made.ok_or_else(windows::core::Error::empty)?;
-            crate::hostmem::committed(crate::hostmem::Pool::Stabilise, &heap, &made);
-            // (Read and written every frame, as a render target is.)
-            crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
-            Ok::<_, windows::core::Error>(made)
-        };
+    fn make(device: &ID3D12Device, size: [u32; 2], strong: bool, own: bool) -> windows::core::Result<Textures> {
+        let make = |format| Textures::one(device, size, format);
         Ok(Textures {
             size,
             colour: [make(COLOUR)?, make(COLOUR)?],
             meta: [make(META)?, make(META)?],
             noise: if strong { Some([make(META)?, make(META)?]) } else { None },
             kept: make(PACKED)?,
+            mine: if own { Some(make(PACKED)?) } else { None },
         })
+    }
+
+    /// One texture of `size` that our passes write.
+    fn one(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a texture.
+        unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)?;
+        }
+        let made = made.ok_or_else(windows::core::Error::empty)?;
+        crate::hostmem::committed(crate::hostmem::Pool::Stabilise, &heap, &made);
+        // (Read and written every frame, as a render target is.)
+        crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
+        Ok(made)
     }
 }
 
@@ -710,6 +874,10 @@ struct History {
     ours_in: usize,
     /// The mode it was written in: another reads it otherwise.
     mode: u8,
+    /// The recording that put the frame's rays into the textures' `mine`.
+    rays_of: Option<u64>,
+    /// The recording whose pass had them ([`raw`]).
+    laid: Option<u64>,
 }
 
 static HISTORIES: Mutex<[Option<History>; 2]> = Mutex::new([const { None }; 2]);
@@ -759,26 +927,17 @@ pub(crate) fn reclaim_idle() {
     }
 }
 
-/// The textures of a pass over an image of `size` recorded for `frame`, the
-/// one of the two to read, and whether it holds the frame before.
-/// `image`: the host texture of the title's image the pass will write.
-fn turn(
-    device: &ID3D12Device,
-    target: Target,
-    size: [u32; 2],
-    frame: u64,
-    image: usize,
-    mode: u8,
-) -> Option<(Arc<Textures>, usize, bool)> {
-    let mut histories = HISTORIES.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = &mut histories[target as usize];
+/// Has `slot` hold a history of `target`'s for an image of `size` recorded for
+/// `frame`, with all that `mode` needs; None if it does not.
+fn room(slot: &mut Option<History>, device: &ID3D12Device, target: Target, size: [u32; 2], frame: u64, mode: u8) -> Option<()> {
     // Another view of another size in the same frames: the first one keeps
     // the history (a new render size takes it a few frames later).
     if slot.as_ref().is_some_and(|h| h.textures.size != size && follows(h.frame, frame)) {
         return None;
     }
-    let strong = is_strong(mode, target);
-    if slot.as_ref().is_none_or(|h| h.textures.size != size || (strong && h.textures.noise.is_none())) {
+    let (strong, own) = (is_strong(mode, target), takes_rays(target));
+    let lacks = |t: &Textures| t.size != size || (strong && t.noise.is_none()) || (own && t.mine.is_none());
+    if slot.as_ref().is_none_or(|h| lacks(&h.textures)) {
         // (Its memory is short for a moment at most, as a save loads or the
         // resolution changes: tried again later, not given up for the run.)
         static FAILED: [crate::later::Later; 2] = [const { crate::later::Later::new() }; 2];
@@ -792,7 +951,7 @@ fn turn(
         if slot.as_ref().is_some_and(|h| h.textures.size != size) {
             *slot = None;
         }
-        let textures = Textures::make(device, size, strong)
+        let textures = Textures::make(device, size, strong, own)
             .inspect_err(|error| {
                 if failed.failed(frame) {
                     tracing::warn!(%error, ?target, "calmer reflections: no memory for a history; the title's stay as they are until there is");
@@ -801,9 +960,37 @@ fn turn(
             .ok()?;
         failed.made();
         tracing::info!(?target, width = size[0], height = size[1], "calmer reflections: history made");
-        *slot = Some(History { textures: Arc::new(textures), written: 0, frame: u64::MAX, used_ms: 0, ours_in: 0, mode });
+        let textures = Arc::new(textures);
+        *slot = Some(History { textures, written: 0, frame: u64::MAX, used_ms: 0, ours_in: 0, mode, rays_of: None, laid: None });
     }
+    Some(())
+}
+
+/// The textures of a pass over an image of `size` recorded for `frame`, the
+/// one of the two to read, whether it holds the frame before, and whether
+/// `mine` holds this frame's rays (glass with a ray for every pixel has no
+/// other picture: None without them).
+/// `image`: the host texture of the title's image the pass will write;
+/// `list`: the recording's number.
+fn turn(
+    device: &ID3D12Device,
+    target: Target,
+    size: [u32; 2],
+    frame: u64,
+    image: usize,
+    mode: u8,
+    list: u64,
+) -> Option<(Arc<Textures>, usize, bool, bool)> {
+    let mut histories = HISTORIES.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut histories[target as usize];
+    room(slot, device, target, size, frame, mode)?;
+    let strong = is_strong(mode, target);
     let h = slot.as_mut()?;
+    let own = h.rays_of.take() == Some(list) && h.textures.mine.is_some();
+    h.laid = own.then_some(list);
+    if !own && target.grid() == 1 {
+        return None;
+    }
     let read = h.written;
     let follows = follows(h.frame, frame) && is_strong(h.mode, target) == strong;
     h.mode = mode;
@@ -811,7 +998,7 @@ fn turn(
     h.frame = frame;
     h.used_ms = crate::host::coarse_ms();
     h.ours_in = image;
-    Some((Arc::clone(&h.textures), read, follows))
+    Some((Arc::clone(&h.textures), read, follows, own))
 }
 
 /// Whether a history last written in `last` holds the frame before `now`.
@@ -831,9 +1018,17 @@ struct Constants {
     known: u32,
     mode: u32,
     camera: Camera,
+    /// [`RAYS_OWN`], [`RAYS_WHOLE`] and [`RAYS_BY_PLACE`].
+    rays: u32,
+    /// Pixels a side to a ray.
+    grid: u32,
 }
 const CONSTANTS: u32 = (size_of::<Constants>() / 4) as u32;
-const _: () = assert!(CONSTANTS == 24);
+const _: () = assert!(CONSTANTS == 26);
+/// The shader's `rays`.
+const RAYS_OWN: u32 = 1;
+const RAYS_WHOLE: u32 = 2;
+const RAYS_BY_PLACE: u32 = 4;
 /// The shader's `known`.
 const KNOWN_ROUGHNESS: u32 = 1;
 const KNOWN_CAMERA: u32 = 2;
@@ -846,6 +1041,12 @@ pub(crate) const SLOTS: usize = 9;
 /// The root parameters of the image and what comes after it.
 const IMAGE: u32 = 5;
 const KEPT: u32 = IMAGE + 5;
+/// [`Set::Own`]'s views behind those of [`SLOTS`]: the frame's own rays to
+/// read and to write, and the title's two views of them.
+const MINE: u32 = IMAGE + SLOTS as u32;
+const MINE_OUT: u32 = MINE + 1;
+const RAY_COLOUR: u32 = MINE + 2;
+const RAY_WORDS: u32 = MINE + 3;
 
 /// One of our pipelines, in groups of `group` pixels a side, over a picture
 /// of `size`, and the wait behind it.
@@ -905,7 +1106,7 @@ pub(crate) fn restore(
         let Some(h) = slot.as_mut().filter(|h| h.is_in(image)) else { return false };
         h.ours_in = 0;
         let textures = Arc::clone(&h.textures);
-        if mode() == 0 {
+        if mode_on(target) == 0 {
             // The last one after the switch went off.
             *slot = None;
             LEAVING.store(histories.iter().any(Option::is_some), Relaxed);
@@ -915,7 +1116,7 @@ pub(crate) fn restore(
     let size = textures.size;
     heap.uav_2d_at(slots[0], image, PACKED, 0);
     heap.uav_2d_at(slots[1], &textures.kept, PACKED, 0);
-    let mut constants = [0u32; CONSTANTS as usize];
+    let mut constants = [0u32; CONSTANTS as usize]; // (as many of them go as the set has)
     constants[..2].copy_from_slice(&size);
     let [there, again] =
         crate::barriers::around(image, [0; 6], layout, crate::barriers::ACCESS_UNORDERED_ACCESS);
@@ -929,7 +1130,7 @@ pub(crate) fn restore(
     // unordered access layout until `again`.
     unsafe {
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, pass.set.constants(), constants.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(IMAGE, heap.gpu_handle(slots[0]));
         l.SetComputeRootDescriptorTable(KEPT, heap.gpu_handle(slots[1]));
     }
@@ -941,11 +1142,82 @@ pub(crate) fn restore(
     true
 }
 
+/// Records, right behind the title's resolve of `target`, the frame's rays
+/// each into the pixel it was sent for, for the pass over an image of `size`
+/// on this list ([`after`]). `colour` and `words`: the title's views of them
+/// ([`Target::rays`]) in its `heap`, which the list has set; `slot`: a free one
+/// of that heap. Replaces the list's compute root signature and pipeline; false
+/// if it recorded nothing.
+pub(crate) fn take(
+    list: &HostList,
+    heap: &crate::descriptor::host::HostHeap,
+    target: Target,
+    size: [u32; 2],
+    [colour, words]: [D3D12_GPU_DESCRIPTOR_HANDLE; 2],
+    slot: u32,
+) -> bool {
+    let Some(host) = host() else { return false };
+    let Some(pass) = pass(&host.device) else { return false };
+    let Some(pipeline) = pass.take.as_ref().filter(|_| crate::formatviews::casting().is_some()) else { return false };
+    let mode = mode_on(target);
+    let textures = {
+        let mut histories = HISTORIES.lock().unwrap_or_else(|e| e.into_inner());
+        let held = &mut histories[target as usize];
+        if room(held, &host.device, target, size, crate::frame::current(), mode).is_none() {
+            return false;
+        }
+        let Some(h) = held.as_mut() else { return false };
+        h.rays_of = Some(list.id());
+        Arc::clone(&h.textures)
+    };
+    let Some(mine) = textures.mine.as_ref() else { return false };
+    heap.uav_2d_at(slot, mine, PACKED, 0);
+    let grid = target.grid();
+    let constants = Constants {
+        size,
+        follows: 0,
+        channel: 0,
+        known: 0,
+        mode: u32::from(mode),
+        camera: Camera::NONE,
+        rays: rays_flags(true, grid == 1, target.rays().by_place),
+        grid,
+    };
+    let [[there], [back]] = written([mine]);
+    crate::cardzones::own(list, target.zone());
+    crate::barriers::uav_wait(list);
+    crate::barriers::drop_covered::opaque(list);
+    crate::barriers::record_global(list, None, &[there]);
+    let l = &list.list;
+    // SAFETY: the title's resolve just read both views, so they are in a
+    // layout for it; its heap remains set; our slot holds a live texture the
+    // slot keeps.
+    unsafe {
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+        l.SetComputeRootDescriptorTable(MINE_OUT, heap.gpu_handle(slot));
+        l.SetComputeRootDescriptorTable(RAY_COLOUR, colour);
+        l.SetComputeRootDescriptorTable(RAY_WORDS, words);
+    }
+    run(list, pipeline, 8, size);
+    crate::barriers::record_global(list, None, &[back]);
+    list.hold(Box::new(textures));
+    static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    SAID[target as usize].call_once(|| {
+        tracing::info!(?target, width = size[0], height = size[1], grid, "reflections: the rays' own samples taken, each into its pixel");
+    });
+    true
+}
+
+fn rays_flags(own: bool, whole: bool, by_place: bool) -> u32 {
+    (if own { RAYS_OWN } else { 0 }) | (if whole { RAYS_WHOLE } else { 0 }) | (if by_place { RAYS_BY_PLACE } else { 0 })
+}
+
 /// Records the pass over `image` (the title's), with the surface's `depth`,
 /// the motion `vectors` and what is known of its `rays` in the title's
-/// `heap`, which the list has set, and free `slots` of that heap. Replaces
-/// the list's compute root signature and pipeline; false if it recorded
-/// nothing.
+/// `heap`, which the list has set, and free `slots` of that heap (the last for
+/// the frame's own rays, [`take`]). Replaces the list's compute root signature
+/// and pipeline; false if it recorded nothing.
 pub(crate) fn after(
     list: &HostList,
     heap: &crate::descriptor::host::HostHeap,
@@ -953,7 +1225,7 @@ pub(crate) fn after(
     image: &ID3D12Resource,
     [depth, vectors]: [D3D12_GPU_DESCRIPTOR_HANDLE; 2],
     rays: Rays,
-    slots: [u32; SLOTS],
+    slots: [u32; SLOTS + 1],
 ) -> bool {
     let Some(host) = host() else { return false };
     let Some(pass) = pass(&host.device) else { return false };
@@ -969,17 +1241,31 @@ pub(crate) fn after(
     // SAFETY: a live resource.
     let desc = unsafe { image.GetDesc() };
     let size = [desc.Width as u32, desc.Height];
-    let mode = mode();
+    let mode = mode_on(target);
+    if mode == 0 {
+        return false;
+    }
     let writes = mode != WATCH;
     let strong = is_strong(mode, target);
     let ours_in = if writes { image.as_raw() as usize } else { 0 };
-    let Some((textures, read, follows)) = turn(&host.device, target, size, crate::frame::current(), ours_in, mode) else {
+    let whole = target.grid() == 1;
+    let turned = turn(&host.device, target, size, crate::frame::current(), ours_in, mode, list.id());
+    let Some((textures, read, follows, own)) = turned.filter(|_| !whole || pass.set == Set::Own) else {
+        // (While the passes are being made, a second at the start, the title's image stays.)
+        static SAID: std::sync::Once = std::sync::Once::new();
+        if whole && READY[Set::Own as usize].get().is_some() {
+            SAID.call_once(|| {
+                tracing::warn!("reflections: the glass has a ray for every pixel and they could not be taken; it shows the title's bars (said once)");
+            });
+        }
         return false;
     };
     // Behind a cut of a mod's camera the last frame shows another place.
     let follows = follows && !crate::dlss::editor_cut_now();
     let write = 1 - read;
-    let quick = pass.set == Set::Quick;
+    let quick = pass.set != Set::Plain;
+    let mine = textures.mine.as_ref().filter(|_| own && pass.set == Set::Own);
+    let own_rays = mine.is_some();
     // What a pass only reads: the plain set does it through unordered access.
     let view_read = |slot: u32, texture: &ID3D12Resource| {
         if quick { heap.srv_2d_at(slot, texture, META) } else { heap.uav_2d_at(slot, texture, META, 0) }
@@ -994,8 +1280,13 @@ pub(crate) fn after(
     let noise = textures.noise.as_ref().unwrap_or(&textures.meta);
     view_read(slots[6], &noise[read]);
     heap.uav_2d_at(slots[7], &noise[write], META, 0);
+    let shown = mine.unwrap_or(&textures.kept);
     if quick {
-        heap.srv_2d_at(slots[8], &textures.kept, PACKED);
+        heap.srv_2d_at(slots[8], if whole { shown } else { &textures.kept }, PACKED);
+    }
+    if pass.set == Set::Own {
+        // (Without this frame's rays the shader does not read it: any view of its kind.)
+        heap.srv_2d_at(slots[9], shown, PACKED);
     }
     let mut rays = rays;
     if quick && rays.surfaces.is_some() && rays.surfaces_size != size {
@@ -1013,6 +1304,8 @@ pub(crate) fn after(
         known: known(&rays),
         mode: u32::from(mode),
         camera: rays.lengths.map_or(Camera::NONE, |(_, camera)| camera),
+        rays: rays_flags(own_rays, whole, false),
+        grid: target.grid(),
     };
     // (What is not known the shader does not read: any view of its kind.)
     let surfaces = rays.surfaces.unwrap_or(depth);
@@ -1038,11 +1331,17 @@ pub(crate) fn after(
     // slots keep.
     unsafe {
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+        l.SetComputeRoot32BitConstants(0, pass.set.constants(), (&raw const constants).cast(), 0);
         for (at, table) in [depth, vectors, surfaces, hits].into_iter().enumerate() {
             l.SetComputeRootDescriptorTable(1 + at as u32, table);
         }
-        for (at, slot) in slots.into_iter().take(if quick { SLOTS } else { SLOTS - 1 }).enumerate() {
+        // (The one behind [`SLOTS`] is at [`MINE`].)
+        let views = match pass.set {
+            Set::Plain => SLOTS - 1,
+            Set::Quick => SLOTS,
+            Set::Own => SLOTS + 1,
+        };
+        for (at, slot) in slots.into_iter().take(views).enumerate() {
             l.SetComputeRootDescriptorTable(IMAGE + at as u32, heap.gpu_handle(slot));
         }
     }
@@ -1073,6 +1372,8 @@ pub(crate) fn after(
             mode,
             ray_tracing = xiaohu_shader::emit::hw_rt(),
             set = ?pass.set,
+            own_rays,
+            whole,
             "calmer reflections: first pass recorded"
         );
     }
@@ -1214,13 +1515,19 @@ mod tests {
     fn source_compiles() {
         let plain = [s!("calm"), s!("strong"), s!("put"), s!("put_strong"), s!("back")];
         let quick = [s!("calm"), s!("strong"), s!("keep"), s!("back")];
-        for (set, entries) in [(Set::Plain, &plain[..]), (Set::Quick, &quick[..])] {
+        let own = [s!("calm"), s!("strong"), s!("keep"), s!("back"), s!("take")];
+        for (set, entries) in [(Set::Plain, &plain[..]), (Set::Quick, &quick[..]), (Set::Own, &own[..])] {
             for entry in entries {
                 let source = set.source(SHADER);
                 let code = crate::host::compile(&source, *entry, s!("cs_5_1"));
                 assert!(code.is_ok(), "{set:?}: {:?}", code.err());
                 // What is made of the text where the compiler leaves the root signature out.
                 crate::root_sig_fallback::assert_as_compiled(&code.unwrap(), set.root_text(&source));
+                // And with lone dots judged by their strongest colour.
+                assert_eq!(with_dots(set.source(SHADER), false), source, "off, not a letter more");
+                let peak = with_dots(set.source(SHADER), true);
+                let code = crate::host::compile(&peak, *entry, s!("cs_5_1"));
+                assert!(code.is_ok(), "{set:?}, by peak: {:?}", code.err());
             }
         }
     }
@@ -1230,7 +1537,7 @@ mod tests {
         let quick = SHADER.find("#define GROUP 16").expect("the quick set's groups");
         let plain = SHADER.find("#define GROUP 8").expect("the plain set's groups");
         assert!(quick < plain, "in the two arms of `#ifdef QUICK`");
-        assert_eq!([Set::Plain, Set::Quick].map(Set::group), [8, 16]);
+        assert_eq!([Set::Plain, Set::Quick, Set::Own].map(Set::group), [8, 16, 16]);
     }
 
     #[test]
@@ -1238,8 +1545,15 @@ mod tests {
         let line = |set: Set| set.root_text(SHADER).lines().next().unwrap_or_default().to_owned();
         assert!(line(Set::Quick).contains("SRV(t7)") && !line(Set::Quick).contains("UAV(u1)"));
         assert!(line(Set::Plain).contains("UAV(u1)") && !line(Set::Plain).contains("SRV(t7)"));
-        // A table for each view: the four images of the title's, then ours.
+        assert!(line(Set::Own).contains("SRV(t10)") && !line(Set::Quick).contains("SRV(t8)"));
+        // A table for each view: the four images of the title's, then ours;
+        // behind them the four of the frame's own rays.
         assert_eq!(line(Set::Quick).matches("DescriptorTable").count(), 4 + SLOTS);
+        assert_eq!(line(Set::Own).matches("DescriptorTable").count(), 4 + SLOTS + 4);
+        assert_eq!(line(Set::Own).matches("DescriptorTable").count(), RAY_WORDS as usize);
+        for set in [Set::Plain, Set::Quick, Set::Own] {
+            assert!(line(set).contains(&format!("num32BitConstants={},", set.constants())), "{set:?}");
+        }
         assert_eq!(line(Set::Plain).matches("DescriptorTable").count(), 4 + SLOTS - 1);
     }
 }

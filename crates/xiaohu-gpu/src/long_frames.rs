@@ -46,7 +46,8 @@
 //! took half of what was lost or more. The seven stay as they were, so that old
 //! logs can be compared.
 //!
-//! Cost: with a world on the screen two system calls and a few relaxed loads a
+//! Cost: with a world on the screen two system calls (one of them visits every
+//! processor, 0.13 ms on 16: `XIAOHU_CPU_TIMES_LIGHT`) and a few relaxed loads a
 //! present, no clock of its own (`crate::frame_links`); a median of [`KEPT`]
 //! numbers for a frame over [`LONG_US`]. Nothing while the screen is dark or
 //! the title holds the game for its streaming.
@@ -234,7 +235,7 @@ impl Totals {
             card_us: crate::host::card_waits_so_far().1,
             submissions_us: crate::host::submissions_worked_us(),
             streamed: Streamed::now(),
-            cpu: crate::hitch_subphase::sample_cpu_times(),
+            cpu: crate::hitch_subphase::sample_cpu_times_light(),
             reflex_us: crate::loadwatch::reflex_slept_so_far(),
             helpers_us: crate::shadow::helpers_waited_us(),
             stood_us: crate::freeze::stood_us(),

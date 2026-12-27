@@ -280,6 +280,16 @@ fn idle_us(host: &crate::host::Host) -> u64 {
     resolve_idle_us_for_profile(None, vram_mb, usage_and_budget, cfg.card12)
 }
 
+/// What one chunk to be unmapped counts against [`max_unmaps_per_submit`], in
+/// sixteenths. Geometry's chunks can be smaller than the 4 MiB that bound was made
+/// for (`XIAOHU_PIECES_CHUNK_KB`): as many bytes go back in a submission then as
+/// with large ones, else their memory would stay on the card for sixteen times as
+/// long.
+fn unmap_cost(class: Class, chunk: u64) -> usize {
+    const WHOLE: u64 = 4 << 20;
+    if class == Class::Geometry && chunk < WHOLE { (chunk * 16 / WHOLE).max(1) as usize } else { 16 }
+}
+
 /// Maximum number of idle chunks unmapped per [`send`] submission.
 fn max_unmaps_per_submit(host: &crate::host::Host) -> usize {
     idle_config(host).max_unmaps
@@ -1056,7 +1066,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         );
         let pressure_reclaim = sparse_pressure_reclaim_enabled();
         let mut pressure = None;
-        while !defer_idle && idle_unmapped < max_unmaps {
+        while !defer_idle && idle_unmapped < max_unmaps * 16 {
             let Some(&(at, id, c)) = idle.front() else {
                 break;
             };
@@ -1087,7 +1097,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             crate::texevents::note_sparse_unmap();
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
-            idle_unmapped += 1;
+            idle_unmapped += unmap_cost(e.class, e.chunk);
             idle_unmapped_bytes = idle_unmapped_bytes.saturating_add(e.chunk);
         }
         if (wm_trim || wm_low) && idle_unmapped_bytes > 0 {
@@ -1309,6 +1319,12 @@ mod tests {
         assert_eq!(resolve_max_unmaps_per_submit(Some(14_336)), 6);
         assert_eq!(resolve_max_unmaps_per_submit(Some(16_384)), 8);
         assert_eq!(resolve_max_unmaps_per_submit(Some(24_576)), 8);
+        // As many bytes of geometry go back at once whatever its chunks' size, and other buffers as ever.
+        for chunk in [256u64 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20] {
+            assert_eq!(unmap_cost(Class::Geometry, chunk) as u64 * (4 << 20), chunk * 16, "{chunk}");
+            assert_eq!((unmap_cost(Class::Positions, chunk), unmap_cost(Class::Structures, chunk)), (16, 16));
+        }
+        assert_eq!(unmap_cost(Class::Geometry, 64 << 10), 1);
 
         // 12 GB Series X profile uses pressure-adaptive 6s / 2s idle unmap instead of 15s; env override wins.
         assert_eq!(resolve_idle_us_for_profile(None, Some(12_010), Some((8_000, 10_400)), false), 15_000_000);

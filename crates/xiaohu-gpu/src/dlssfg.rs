@@ -244,6 +244,14 @@ fn fg_vram_headroom_bytes(generator: Generator) -> u64 {
     })
 }
 
+/// What [`fg_vram_headroom_bytes`] comes to for each generator, by its index, on a
+/// card of `own_mb` of its own memory: for `crate::cardmem`, whose figures that one
+/// asks for.
+pub(crate) fn vram_headroom_of_card(own_mb: u64) -> [u64; 3] {
+    let env = env_var("VICTORY_FG_VRAM_HEADROOM_MB", "XIAOHU_FG_VRAM_HEADROOM_MB");
+    Generator::ALL.map(|generator| parse_headroom_mb(env.as_deref(), None, Some(own_mb), generator) << 20)
+}
+
 fn parse_headroom_mb(
     raw: Option<&str>,
     vram_budget_mb: Option<u64>,
@@ -617,6 +625,17 @@ static EVEN_MISSED: LiveSwitch = LiveSwitch::new_on(
     "at 3x a picture whose list came too late moves its place back",
 );
 
+/// `XIAOHU_FG_EVEN_BACK_SOON`: a rest of [`SlowPresents`] ends as soon as presents are quick
+/// again, not after its minute. (26 Dec, two sessions with MVFG at 3x under a cap of 40: the
+/// player had another window in front for some seconds, three presents waited, and for the
+/// minute after that every picture went by its time, 4 to 11 ms late: 22, 2 and 1 ms from
+/// picture to picture instead of 8.3 each. 600 presents in a row had been quick again after
+/// 15 and 23 s. All three sessions of a player had such a rest, none of 122 bench runs.)
+static EVEN_BACK_SOON: LiveSwitch = LiveSwitch::new(
+    "XIAOHU_FG_EVEN_BACK_SOON", "VICTORY_FG_EVEN_BACK_SOON",
+    "pictures go behind lists again as soon as presents are quick again, not after a minute",
+);
+
 /// The frame plan's (`XIAOHU_AT`) steps for frame generation; false: not one of them.
 pub(crate) fn ask_live(what: &str, value: &str) -> bool {
     if what == "fg_beside" {
@@ -634,6 +653,9 @@ pub(crate) fn ask_live(what: &str, value: &str) -> bool {
         "even_follow" => EVEN_FOLLOW.ask(on),
         "even_missed" => EVEN_MISSED.ask(on),
         "even_ahead" => ahead::AHEAD.ask(on),
+        "even_back" => EVEN_BACK_SOON.ask(on),
+        // (For measuring: a rest as three presents that wait begin one.)
+        "even_rest" if on => EVEN_SHOW_SLOW.begin_first_rest(crate::host::now_us()),
         "fg_auto" => ask_auto(on),
         _ => return false,
     }
@@ -896,7 +918,7 @@ impl Generator {
         }
     }
 
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self as usize
     }
 
@@ -5414,6 +5436,10 @@ struct SlowPresents {
     /// The pacer's presents wait, and how many in a row said otherwise.
     waits: AtomicBool,
     against: AtomicU32,
+    /// [`Self::quick_again`]: the pacer's quick presents in a row in this rest, and how many
+    /// of them end it.
+    quick_row: AtomicU32,
+    enough: AtomicU32,
 }
 
 impl SlowPresents {
@@ -5423,6 +5449,12 @@ impl SlowPresents {
     /// Quick presents of the pacer in a row until injections begin again: most of a
     /// second, so that a window at the edge does not go to and fro.
     const QUICK_ROW: u32 = 60;
+    /// With [`EVEN_BACK_SOON`] so many in a row end a rest: two seconds at 120 pictures a
+    /// second, four at 60.
+    const BACK_ROW: u32 = 240;
+    /// A rest that begins this soon behind the end of the last one takes four times as many
+    /// as that: 2, 8, 32 seconds, then the whole minute.
+    const AGAIN_US: u64 = 30_000_000;
 
     const fn new() -> Self {
         Self {
@@ -5432,6 +5464,8 @@ impl SlowPresents {
             until_us: AtomicU64::new(0),
             waits: AtomicBool::new(false),
             against: AtomicU32::new(0),
+            quick_row: AtomicU32::new(0),
+            enough: AtomicU32::new(Self::BACK_ROW),
         }
     }
 
@@ -5457,7 +5491,43 @@ impl SlowPresents {
             return false;
         }
         self.in_a_row.store(0, Relaxed);
+        self.begin_rest(now_us);
+        true
+    }
+
+    fn begin_rest(&self, now_us: u64) {
+        // (0: the first of the run.)
+        let ended_us = self.until_us.load(Relaxed);
+        let again = ended_us != 0 && now_us.saturating_sub(ended_us) < Self::AGAIN_US;
+        self.enough.store(if again { self.enough.load(Relaxed).saturating_mul(4) } else { Self::BACK_ROW }, Relaxed);
+        self.quick_row.store(0, Relaxed);
         self.until_us.store(now_us.saturating_add(Self::REST_US), Relaxed);
+    }
+
+    /// For measuring (`even_rest`): a rest as the first of a run.
+    fn begin_first_rest(&self, now_us: u64) {
+        self.until_us.store(0, Relaxed);
+        self.begin_rest(now_us);
+    }
+
+    /// [`EVEN_BACK_SOON`], behind [`Self::pacer_took`]: in a rest the pacer makes all of the
+    /// presents. Enough of them in a row were quick: what stood in front of the window is gone,
+    /// and the rest ends here. Who goes to another window twice in half a minute waits longer
+    /// the second time; one that stays at the edge comes to whole minutes within the first, and
+    /// to no more of them than before. True: it ended just now.
+    fn quick_again(&self, took: Duration, now_us: u64) -> bool {
+        if now_us >= self.until_us.load(Relaxed) {
+            return false;
+        }
+        if took >= Self::LONG {
+            self.quick_row.store(0, Relaxed);
+            return false;
+        }
+        if self.quick_row.fetch_add(1, Relaxed) + 1 < self.enough.load(Relaxed) {
+            return false;
+        }
+        self.quick_row.store(0, Relaxed);
+        self.until_us.store(now_us, Relaxed);
         true
     }
 
@@ -11644,11 +11714,14 @@ fn pacer<const MODS: bool>() {
                 "take_due",
             );
         }
+        let mut quick_again = false;
         if let Some((sc, meta, mut marks)) = to_present {
             let called = Instant::now();
             present_swap_chain(host, &sc, meta, marks.as_mut(), PresentFrom::Pacer);
             if use_even_show {
-                EVEN_SHOW_SLOW.pacer_took(called.elapsed());
+                let took = called.elapsed();
+                EVEN_SHOW_SLOW.pacer_took(took);
+                quick_again = EVEN_BACK_SOON.on() && EVEN_SHOW_SLOW.quick_again(took, crate::host::now_us());
             }
         }
         if MODS && arm_after_present.is_some() {
@@ -11660,6 +11733,17 @@ fn pacer<const MODS: bool>() {
             }
         }
         drop(_swap);
+        if quick_again {
+            static TIMES: AtomicU32 = AtomicU32::new(0);
+            let times = TIMES.fetch_add(1, Relaxed) + 1;
+            if times <= 20 {
+                tracing::info!(
+                    times,
+                    "frame generation: even-show: presents are quick again, pictures go behind lists again \
+                     (XIAOHU_FG_EVEN_BACK_SOON)"
+                );
+            }
+        }
         if let Some((epoch, target_list, batch_id, place)) = arm_after_present {
             let mut presenting = held(&PRESENTING);
             let _pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
@@ -16037,6 +16121,82 @@ mod even_show_tests {
         assert!(!slow.rests(100 + SlowPresents::REST_US));
         // Afterwards it takes three again.
         assert!(!slow.took(long, 34, 100 + SlowPresents::REST_US));
+    }
+
+    /// `slow` after three presents that wait, at `now`.
+    fn rest_begun(slow: &SlowPresents, now: u64) {
+        let long = Duration::from_millis(8);
+        let frame = now / 1_000;
+        assert_eq!([0, 1, 2].map(|n| slow.took(long, frame + n, now)), [false, false, true]);
+        assert!(slow.rests(now));
+    }
+
+    #[test]
+    fn a_rest_ends_once_presents_are_quick_again() {
+        let slow = SlowPresents::new();
+        let (quick, long) = (Duration::from_micros(200), Duration::from_millis(8));
+        assert!(!slow.quick_again(quick, 5), "no rest, nothing to end");
+        rest_begun(&slow, 1_000_000);
+        // The other window is in front for some seconds: now and then one waits.
+        for n in 0..10 * u64::from(SlowPresents::BACK_ROW) {
+            let took = if n % 100 == 99 { long } else { quick };
+            assert!(!slow.quick_again(took, 1_000_000 + 8_333 * n), "{n}");
+        }
+        assert!(!slow.quick_again(long, 21_000_000));
+        // Then it is gone.
+        let ended = (1..=1_000).find(|&n| slow.quick_again(quick, 21_000_000 + 8_333 * n));
+        assert_eq!(ended, Some(u64::from(SlowPresents::BACK_ROW)));
+        let now = 21_000_000 + 8_333 * u64::from(SlowPresents::BACK_ROW);
+        assert!(!slow.rests(now));
+        assert!(!slow.quick_again(quick, now + 1), "said once");
+    }
+
+    /// How long a rest lasts that begins at `now` with nothing but quick presents behind it,
+    /// 120 a second: in seconds.
+    fn rest_lasts(slow: &SlowPresents, now: u64) -> u64 {
+        rest_begun(slow, now);
+        let quick = Duration::from_micros(200);
+        let ended = (1..=10_000).map(|n| now + 8_333 * n).find(|&at| slow.quick_again(quick, at) || !slow.rests(at));
+        (ended.unwrap() - now) / 1_000_000
+    }
+
+    /// A window at the edge: each rest that comes right behind another takes four times as long,
+    /// up to the minute it always took, and stays there.
+    #[test]
+    fn rests_close_behind_each_other_grow_to_the_whole_minute() {
+        let slow = SlowPresents::new();
+        let mut now = 1_000_000;
+        let mut lasted = Vec::new();
+        for _ in 0..6 {
+            let seconds = rest_lasts(&slow, now);
+            lasted.push(seconds);
+            // The three presents that wait come a second behind the end of it.
+            now += (seconds + 2) * 1_000_000;
+        }
+        assert_eq!(lasted, [1, 7, 31, 60, 60, 60]);
+        // Half a minute without one, and it is judged anew.
+        assert_eq!(rest_lasts(&slow, now + SlowPresents::AGAIN_US), 1);
+    }
+
+    /// Another window for a moment, twice within half a minute (the session of 26 Dec).
+    #[test]
+    fn the_second_look_at_another_window_costs_seconds_too() {
+        let slow = SlowPresents::new();
+        assert_eq!(rest_lasts(&slow, 1_156_000_000), 1);
+        assert_eq!(rest_lasts(&slow, 1_174_000_000), 7);
+        slow.begin_first_rest(1_180_000_000);
+        assert_eq!(slow.enough.load(Relaxed), SlowPresents::BACK_ROW, "for measuring each is the first");
+    }
+
+    /// Without the switch only [`SlowPresents::pacer_took`] is asked: a rest is a minute.
+    #[test]
+    fn a_rest_is_a_minute_where_nobody_asks_for_less() {
+        let slow = SlowPresents::new();
+        rest_begun(&slow, 1_000_000);
+        for _ in 0..10 * SlowPresents::BACK_ROW {
+            slow.pacer_took(Duration::from_micros(200));
+        }
+        assert!(slow.rests(1_000_000 + SlowPresents::REST_US - 1) && !slow.rests(1_000_000 + SlowPresents::REST_US));
     }
 
     /// The pictures of a 4x frame together may take what the one of 2x may.

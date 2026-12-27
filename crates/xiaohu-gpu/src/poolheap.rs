@@ -1856,6 +1856,11 @@ impl Ended {
                 .collect();
             let staged = crate::descriptor::stage::waiting();
             tracing::info!("{}", held_text(placement, self.left, &holds, staged, &first.join(", ")));
+            let (lists, entries) = crate::list::given_back_holding(id);
+            tracing::info!(
+                "alias pool: of placement {placement}, {entries} barrier entries stand on {lists} host lists that have run \
+                 and wait to be used again (XIAOHU_POOL_LET_GO)"
+            );
         }
     }
 }
@@ -3194,7 +3199,9 @@ fn lay_out(
     let mut excluded_addrs: HashSet<usize> = HashSet::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
-        if let Some(reason) = persistent_exclusion_reason(&m.desc, m.initial_layout) {
+        let reason = persistent_exclusion_reason(&m.desc, m.initial_layout)
+            .or_else(|| crate::dlss_rr::needs_its_own_memory(&m.desc));
+        if let Some(reason) = reason {
             if under(address, m.end).next().is_none() {
                 continue;
             }
@@ -3451,11 +3458,29 @@ fn lay_out(
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
+    // Each kind's heap in parts of at most [`heap_most`]; what a member overlaps stays as it was
+    // laid out. Without a limit each kind is one part, and nothing moves.
+    let most = heap_most();
+    let mut offsets = offsets;
+    let mut kinds: Vec<usize> = Vec::with_capacity(heaps_n);
+    let mut parts: Vec<Vec<(u64, u64, usize)>> = Vec::with_capacity(heaps_n);
+    // The heap each member ends up in; `One::heap` stays its kind, of which there are three.
+    let mut part_of: Vec<usize> = ones.iter().map(|o| o.heap).collect();
+    for (kind, there) in placed.into_iter().enumerate() {
+        for part in in_parts(there, |i| ones[i].alignment, most) {
+            for &(from, _, i) in &part {
+                offsets[i] = from;
+                part_of[i] = parts.len();
+            }
+            kinds.push(kind);
+            parts.push(part);
+        }
+    }
     let id = NEXT_POOL_ID.fetch_add(1, Relaxed);
     let pool_live = PoolLive::new();
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
-    for (n, there) in placed.iter().enumerate() {
+    for (n, there) in parts.iter().enumerate() {
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
         let alignment = there
             .iter()
@@ -3467,7 +3492,7 @@ fn lay_out(
             SizeInBytes: top.next_multiple_of(alignment),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
-            Flags: flags[n],
+            Flags: flags[kinds[n]],
         };
         let mut heap: Option<ID3D12Heap> = None;
         let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::HeapGrow);
@@ -3581,7 +3606,7 @@ fn lay_out(
             (
                 o.address,
                 Place {
-                    heap: o.heap,
+                    heap: part_of[i],
                     offset: offsets[i],
                     size: o.size,
                     has_overlap: member_overlaps[i],
@@ -4175,6 +4200,164 @@ const PACK_STRATEGY_NAMES: [&str; 9] = [
     "largest-max-overlap",
     "dsatur-affinity",
 ];
+
+/// The most bytes of one heap of the pool where its members can be told apart into several
+/// (`XIAOHU_ALIAS_HEAP_MAX_MB`): `u64::MAX`, one heap of any size, unless asked for. Windows moves
+/// a heap off the card whole or not at all, and one of the pool's size may find no place on a card
+/// whose memory is in pieces.
+fn heap_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let value = |name| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let asked = value("XIAOHU_ALIAS_HEAP_MAX_MB").or_else(|| value("VICTORY_ALIAS_HEAP_MAX_MB"));
+        heap_most_of(asked.as_deref())
+    })
+}
+
+/// The largest alignment a heap has (multisampled targets, 4 MiB). A heap's size is rounded up to
+/// its alignment, so the limit is a multiple of it.
+const HEAP_ALIGNMENT_MOST: u64 = 4 << 20;
+
+/// [`heap_most`] for the variable's value.
+fn heap_most_of(value: Option<&str>) -> u64 {
+    match value.map(str::trim).filter(|v| !v.is_empty()).map(str::parse::<u64>) {
+        None | Some(Ok(0)) => u64::MAX,
+        Some(Ok(mb)) => (mb.clamp(64, 1 << 20) << 20) & !(HEAP_ALIGNMENT_MOST - 1),
+        Some(Err(_)) => {
+            tracing::warn!("XIAOHU_ALIAS_HEAP_MAX_MB is no number of megabytes: the pool's heaps have no limit");
+            u64::MAX
+        }
+    }
+}
+
+/// `there`, the members of one heap (from, to, member), in as many heaps as
+/// keep each at `most` bytes where that can be: cut only between members with
+/// none lying across, so those that overlap stay in one heap at the same
+/// distance from each other. Members that hang together past `most` get a
+/// heap of their own size. An empty heap stays one empty heap.
+fn in_parts(
+    mut there: Vec<(u64, u64, usize)>,
+    alignment: impl Fn(usize) -> u64,
+    most: u64,
+) -> Vec<Vec<(u64, u64, usize)>> {
+    if there.iter().all(|&(_, to, _)| to <= most) {
+        return vec![there];
+    }
+    there.sort_unstable();
+    let mut parts: Vec<Vec<(u64, u64, usize)>> = Vec::new();
+    // Where the last heap is filled to.
+    let mut filled = 0u64;
+    let mut rest = there.as_slice();
+    while let Some(&(from, mut to, _)) = rest.first() {
+        // The run of members that hang together, from `from` up to `to`.
+        let mut n = 1;
+        while n < rest.len() && rest[n].0 < to {
+            to = to.max(rest[n].1);
+            n += 1;
+        }
+        let (run, after) = rest.split_at(n);
+        rest = after;
+        // Moved by whole multiples of its largest alignment, so every member
+        // of it stays aligned.
+        let unit = run.iter().map(|r| alignment(r.2)).max().unwrap_or(1).max(1);
+        let rest_of_unit = from % unit;
+        let mut at = filled.saturating_sub(rest_of_unit).next_multiple_of(unit) + rest_of_unit;
+        if parts.is_empty() || at + (to - from) > most {
+            parts.push(Vec::new());
+            at = rest_of_unit;
+        }
+        if let Some(part) = parts.last_mut() {
+            part.extend(run.iter().map(|&(a, b, i)| (a - from + at, b - from + at, i)));
+        }
+        filled = at + (to - from);
+    }
+    parts
+}
+
+#[cfg(test)]
+mod heap_parts_tests {
+    use super::{HEAP_ALIGNMENT_MOST, heap_most_of, in_parts};
+
+    const MB: u64 = 1 << 20;
+    const KB64: u64 = 64 << 10;
+
+    #[test]
+    fn a_heap_has_no_limit_unless_one_is_asked_for() {
+        for unset in [None, Some(""), Some("  "), Some("many"), Some("-1"), Some("0")] {
+            assert_eq!(heap_most_of(unset), u64::MAX, "{unset:?}");
+        }
+        assert_eq!(heap_most_of(Some(" 1024 ")), 1024 * MB);
+        assert_eq!(heap_most_of(Some("1")), 64 * MB);
+        assert!(heap_most_of(Some("18446744073709551615")) < u64::MAX);
+    }
+
+    /// The size a heap is made with, rounded up to its alignment, keeps the
+    /// limit as well.
+    #[test]
+    fn a_limit_between_alignments_holds_for_the_rounded_heap() {
+        for mb in [64, 65, 66, 67, 68, 1023] {
+            let most = heap_most_of(Some(&mb.to_string()));
+            assert!(most <= mb * MB && most > (mb - 4) * MB, "{mb}");
+            // Members of 1 MB that do not overlap: the parts are filled up to the limit.
+            let there: Vec<_> = (0..200).map(|i| (i as u64 * 4 * MB, i as u64 * 4 * MB + MB, i)).collect();
+            for part in in_parts(there, |_| HEAP_ALIGNMENT_MOST, most) {
+                let top = part.iter().map(|p| p.1).max().unwrap();
+                assert!(top.next_multiple_of(HEAP_ALIGNMENT_MOST) <= mb * MB, "{mb}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_heap_that_fits_is_left_as_it_was_laid_out() {
+        let there = vec![(100 * MB, 500 * MB, 1), (0, 512 * MB, 0)];
+        assert_eq!(in_parts(there.clone(), |_| KB64, 512 * MB), [there]);
+        assert_eq!(in_parts(vec![], |_| KB64, 512 * MB), [vec![]]);
+        let big = vec![(0, 3249 * MB, 0)];
+        assert_eq!(in_parts(big.clone(), |_| KB64, u64::MAX), [big]);
+    }
+
+    /// Before and after, the same pairs share the same bytes, every member is
+    /// there once with its size and its alignment, and no heap passes the
+    /// limit but one whose members all hang together.
+    #[test]
+    fn members_overlap_after_the_cut_as_they_did_before() {
+        let alignment = |i: usize| if i % 5 == 2 { 4 * MB } else { KB64 };
+        // A layout of 60 members, some over the one before, some apart.
+        let mut there = Vec::new();
+        let (mut end, mut seed) = (0u64, 7u64);
+        for i in 0..60usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let size = (seed >> 32) % (90 * MB) + KB64;
+            let back = if i % 3 == 0 { 0 } else { size / 2 };
+            let from = end.saturating_sub(back).next_multiple_of(alignment(i));
+            there.push((from, from + size, i));
+            end = end.max(from + size);
+        }
+        // One larger than any heap may be.
+        there.push((end.next_multiple_of(4 * MB), end.next_multiple_of(4 * MB) + 700 * MB, 60));
+        let parts = in_parts(there.clone(), alignment, 512 * MB);
+        assert!(parts.len() > 2);
+        let mut found = vec![None; there.len()];
+        for (heap, part) in parts.iter().enumerate() {
+            for &(from, to, i) in part {
+                assert!(found[i].replace((heap, from, to)).is_none(), "member {i} twice");
+            }
+            let top = part.iter().map(|p| p.1).max().unwrap();
+            assert!(top <= 512 * MB || part.len() == 1, "heap {heap} of {} MB", top / MB);
+        }
+        let shared = |a: (u64, u64), b: (u64, u64)| a.1.min(b.1).saturating_sub(a.0.max(b.0));
+        for &(from, to, i) in &there {
+            let (heap, a, b) = found[i].expect("every member has a place");
+            assert_eq!(b - a, to - from);
+            assert_eq!(a % alignment(i), 0, "member {i}");
+            for &(f, t, j) in &there {
+                let (other, c, d) = found[j].unwrap();
+                let now = if other == heap { shared((a, b), (c, d)) } else { 0 };
+                assert_eq!(now, shared((from, to), (f, t)), "members {i} and {j}");
+            }
+        }
+    }
+}
 
 /// Exact D3D12 heap size (`D3D12_HEAP_DESC::SizeInBytes`) that `lay_out` will
 /// request for one heap given its placed intervals `(from, to, item_idx)`.

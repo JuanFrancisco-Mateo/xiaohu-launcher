@@ -492,6 +492,36 @@ impl Module {
         }
     }
 
+    /// Whether every value `v` can have is one of `allowed` (32 bits each), seen through
+    /// selects, bit casts and phis that are filled in.
+    pub(crate) fn only_takes(&self, v: V, allowed: &[u32]) -> bool {
+        self.only_takes_rec(v, allowed, 6)
+    }
+
+    fn only_takes_rec(&self, v: V, allowed: &[u32], depth: u8) -> bool {
+        match v {
+            V::Const(c) => match &self.consts[c as usize].1 {
+                Const::Int(x) => allowed.contains(&(*x as u32)),
+                Const::Float(bits) => allowed.contains(bits),
+                _ => false,
+            },
+            V::Inst(i) if depth > 0 => {
+                let next = depth - 1;
+                match &self.insts[i as usize].op {
+                    Op::Select(_, a, b) => {
+                        self.only_takes_rec(*a, allowed, next) && self.only_takes_rec(*b, allowed, next)
+                    }
+                    Op::Phi(ways) => {
+                        !ways.is_empty() && ways.iter().all(|(x, _)| self.only_takes_rec(*x, allowed, next))
+                    }
+                    Op::Cast(Cast::Bitcast, x) => self.only_takes_rec(*x, allowed, next),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Half-precision IEEE-754 bit pattern of `v` when known at translation time.
     pub(crate) fn half_k(&self, v: V) -> Option<u16> {
         self.half_k_rec(v, 8)
@@ -3759,6 +3789,26 @@ mod tests {
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }
+    #[test]
+    fn only_takes_sees_through_selects_and_refuses_the_rest() {
+        let (mut m, _) = super::pixel_discard_tests::module_with_discard();
+        let entry = m.new_block();
+        let (f32t, zero, one, other) = (m.float(), m.i32(0), m.i32(0x3FF0_0000), m.i32(7));
+        let c = m.cmp(entry, 32, other, zero);
+        let allowed = [0, 0x3FF0_0000];
+        let picked = m.select(entry, c, one, zero);
+        assert!(m.only_takes(zero, &allowed) && m.only_takes(picked, &allowed));
+        let nested = m.select(entry, c, picked, zero);
+        assert!(m.only_takes(nested, &allowed), "a select of a select");
+        let cast = m.cast(entry, Cast::Bitcast, nested, f32t);
+        assert!(m.only_takes(cast, &allowed), "through a bit cast");
+        let wrong = m.select(entry, c, one, other);
+        assert!(!m.only_takes(wrong, &allowed), "7 is not allowed");
+        assert!(!m.only_takes(picked, &[0]), "nor is 1.0 here");
+        let sum = m.bin(entry, Bin::Add, zero, zero);
+        assert!(!m.only_takes(sum, &allowed), "nothing is worked out");
+    }
+
     #[test]
     fn half_k_evaluates_constants_bitcasts_shifts_and_negations() {
         let (mut module, _) = super::pixel_discard_tests::module_with_discard();

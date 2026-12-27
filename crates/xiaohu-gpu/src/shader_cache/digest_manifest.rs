@@ -334,12 +334,12 @@ pub(crate) fn compute_translator_sources_digest(
 /// per-program translation input that can affect emitted `VSH1` bytes
 /// (`wave_lane_count_min`, `host_max_wave`, `XIAOHU_WIDE_JOINS_ANY_GROUP`,
 /// `no_live_quads_except_key`, `host_nvidia`, `host_is_amd`, `host_is_amd_gfx12`,
-/// `host_is_intel`, `host_on_wine`, and `sites::counted`), without altering
+/// `host_is_intel`, `host_on_wine`, `sites::counted`, and `linear_shadow_atlas`), without altering
 /// legacy `shaders/` v2 keys.
 pub(crate) fn current_profile_settings_digest() -> [u8; 32] {
     let base = super::profile_settings_digest();
     let nlq_except = xiaohu_shader::emit::no_live_quads_except_key();
-    compute_profile_settings_digest(
+    let digest = compute_profile_settings_digest(
         &base,
         xiaohu_shader::emit::wave_lane_count_min(),
         crate::devloss::effective_wave(),
@@ -351,7 +351,16 @@ pub(crate) fn current_profile_settings_digest() -> [u8; 32] {
         xiaohu_shader::emit::host_is_intel(),
         xiaohu_shader::emit::host_on_wine(),
         xiaohu_shader::emit::sites::counted(),
-    )
+    );
+    // (Two programs alone go by it, and their own keys say so: here, and not in the settings of
+    // every key, so that turning it translates those two again and no other.)
+    if !xiaohu_shader::emit::linear_shadow_atlas() {
+        return digest;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(&digest);
+    h.update(b"linear_shadow_atlas=1");
+    *h.finalize().as_bytes()
 }
 
 /// The live profile in words, for the log: which list a release would have to

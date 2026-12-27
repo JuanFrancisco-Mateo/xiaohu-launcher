@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
+use super::past_cache::Beside;
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
 /// `XIAOHU_DSTORAGE_CACHE_CHECK=1`, diagnostics builds: a hit is decoded
@@ -1639,9 +1640,47 @@ fn holds_in(store: &Store, request: &Request, file: &FileId) -> bool {
     store.index.try_read().map_or(true, |index| index.contains_key(&Key::of(file, request)))
 }
 
+struct Open {
+    path: PathBuf,
+    file: std::fs::File,
+    past_cache: Beside,
+}
+
+impl Open {
+    fn new(path: &Path, past_cache: bool) -> std::io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)?;
+        let past_cache = Beside::of(&file, past_cache);
+        Ok(Self { path: path.to_path_buf(), file, past_cache })
+    }
+
+    fn read(&mut self, out: &mut [u8], at: u64) -> std::io::Result<()> {
+        if let Some(direct) = self.past_cache.get(|| {
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+            super::past_cache::reopen(&self.file, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_NO_BUFFERING)
+        }) {
+            let _hitch = xiaohu_gpu::hitch_file_read_of(xiaohu_gpu::FileReadSource::DstorageStore);
+            match super::past_cache::read_sync(&direct, out, at) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if super::past_cache::refused_read(&error, at, out.len(), || {
+                        self.file.metadata().map(|m| m.len())
+                    }) =>
+                {
+                    self.past_cache.stop(&error, "dstorage store");
+                }
+                Err(_) => {}
+            }
+        }
+        read_all_at(&self.file, out, at)
+    }
+}
+
 /// Per-thread reader handle and reusable scratch buffer for cache hits.
 struct Reader {
-    open: Option<(PathBuf, std::fs::File)>,
+    open: Option<Open>,
     scratch: Vec<u8>,
 }
 
@@ -1653,17 +1692,12 @@ impl Reader {
         }
     }
 
-    fn file_for(&mut self, path: &Path) -> Option<&std::fs::File> {
-        let matches = self.open.as_ref().is_some_and(|(p, _)| p == path);
+    fn file_for(&mut self, path: &Path) -> Option<&mut Open> {
+        let matches = self.open.as_ref().is_some_and(|open| open.path == path);
         if !matches {
-            self.open = OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .open(path)
-                .ok()
-                .map(|file| (path.to_path_buf(), file));
+            self.open = Open::new(path, super::past_cache::on()).ok();
         }
-        self.open.as_ref().map(|(_, file)| file)
+        self.open.as_mut()
     }
 
     fn return_scratch(&mut self, buf: Vec<u8>) {
@@ -1824,7 +1858,7 @@ impl Wanted<'_> {
                     reader.return_scratch(record);
                     return (Vec::new(), None);
                 };
-                let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
+                let ok = file.read(&mut record[..need], loc.offset).is_ok();
                 (record, Some(ok))
             }
         });
@@ -2102,7 +2136,7 @@ mod tests {
         fn drop(&mut self) {
             let _ = READER.try_with(|cell| {
                 if let Ok(mut reader) = cell.try_borrow_mut()
-                    && reader.open.as_ref().is_some_and(|(p, _)| p.starts_with(&self.0))
+                    && reader.open.as_ref().is_some_and(|open| open.path.starts_with(&self.0))
                 {
                     reader.open = None;
                 }

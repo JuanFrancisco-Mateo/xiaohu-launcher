@@ -383,7 +383,7 @@ fn another_limit_begins_from_nothing_and_none_at_all_ends_it() {
 
 #[test]
 fn the_words_of_the_switch() {
-    for (word, mode) in [("1", ON), ("on", ON), ("0", OFF), ("off", OFF), ("alone", ALONE), ("\"Alone\"", ALONE)] {
+    for (word, mode) in [("1", ON), ("on", ON), ("0", OFF), ("off", OFF), ("alone", ALONE), ("\"Alone\"", ALONE), ("Auto", AUTO)] {
         assert_eq!(parse(word), Some(mode), "{word}");
     }
     assert_eq!(parse("40"), None);
@@ -399,4 +399,52 @@ fn the_logs_line() {
     start.own = true;
     assert!(start.text(&window).unwrap().contains("a cutscene"));
     assert_eq!(start.text(&Window::new()), None);
+}
+
+/// `auto` goes with "Quicker controls", at 2x and where no screen is waited for; the frame
+/// plan's word turns it, and off nothing is left of what was learned.
+#[test]
+fn auto_goes_with_quicker_controls_at_2x() {
+    for (generated, screen, acts) in [(0, false, false), (1, false, true), (1, true, false), (2, false, false), (3, false, false)] {
+        assert_eq!(auto_acts(generated, screen), acts, "{generated} {screen}");
+    }
+    crate::host::alone_in_process::alone(module_path!(), "auto_goes_with_quicker_controls_at_2x", &[], || {
+        assert!(crate::frameplan::take("limit_at_tick", "auto") && !on(), "nothing is generated");
+        assert!(crate::frameplan::take("limit_at_tick", "1") && on());
+        state().lead = 30_000;
+        assert!(!crate::frameplan::take("limit_at_tick", "perhaps") && on());
+        assert_eq!(state().lead, 30_000);
+        assert!(crate::frameplan::take("limit_at_tick", "0") && !on());
+        assert_eq!(state().lead, 0);
+        assert!(!ask_driver());
+        // Its sleep rested as the switch was turned: it is asked back, once.
+        RESTS.store(true, Relaxed);
+        assert!(ask_driver() && !driver_rests());
+        assert!(!ask_driver());
+    });
+}
+
+/// How long a frame lay ready goes by its number: frames that were not noted, and those
+/// no tick built, do not shift it to another one.
+#[test]
+fn a_frame_is_known_by_its_number() {
+    let mut posted = Posted { at: VecDeque::new(), ready: 0 };
+    posted.post(7, 1_000);
+    posted.post(8, 2_000);
+    // Two that were posted before anything was noted.
+    for number in [5, 6] {
+        posted.begin(number, 3_000);
+        assert_eq!((posted.ready, posted.at.len()), (0, 2));
+    }
+    posted.begin(7, 9_000);
+    assert_eq!((posted.ready, posted.at.len()), (8_000, 1));
+    posted.post(0, 9_500);
+    posted.begin(0, 9_600);
+    assert_eq!(posted.ready, 0);
+    posted.begin(8, 10_000);
+    assert_eq!((posted.ready, posted.at.len()), (8_000, 0));
+    for number in 20..40 {
+        posted.post(number, 0);
+    }
+    assert_eq!(posted.at.len(), POSTED);
 }
