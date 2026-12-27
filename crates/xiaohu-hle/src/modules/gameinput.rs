@@ -60,6 +60,12 @@ pub fn playstation_connected() -> bool {
     playstation::present()
 }
 
+/// The strength of the vibration the player chose, in per cent, for the motors
+/// [`crate::xbox_triggers`] drives itself.
+pub(crate) fn vibration_percent() -> u32 {
+    feel::vibration()
+}
+
 /// Whether an XInput pad is connected in any of the four slots right now.
 /// Asked once at start for auto prompt selection when needed.
 #[cfg(windows)]
@@ -3078,8 +3084,16 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
             use xiaohu_core::mod_api::{INPUT, Input};
-            let event = Input { kind: 2, message: 0, hwnd: 0, wparam: 0, lparam: 0, pad: std::ptr::from_ref(state).cast() };
-            let consume = INPUT.active() && INPUT.dispatch(&event);
+            // Under our own menu the mods see a pad at rest: its buttons are the menu's.
+            let menu_open = crate::settings::is_open();
+            let film = xiaohu_core::mod_api::BENCH_FILM.load(std::sync::atomic::Ordering::Relaxed);
+            if film && state.left_trigger > 0.5 {
+                xiaohu_core::mod_api::BENCH_AIMS.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let rest = PadState::default();
+            let seen = if menu_open || film { &rest } else { state };
+            let event = Input { kind: 2, message: 0, hwnd: 0, wparam: 0, lparam: 0, pad: std::ptr::from_ref(seen).cast() };
+            let consume = INPUT.active() && INPUT.dispatch(&event) && !menu_open && !film;
             let given = if consume { PadState::default() } else { *state };
             let PadState { left_trigger, right_trigger, left_x, left_y, right_x, right_y, .. } = given;
             xiaohu_gpu::tick_trace::note_pad([right_x, right_y, left_x, left_y, right_trigger, left_trigger]);

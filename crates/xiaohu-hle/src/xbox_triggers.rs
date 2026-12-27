@@ -589,6 +589,19 @@ pub fn resolve_output_levels(snap: &OutputSnapshot, now_ms: u64, scale: f32) -> 
     ]
 }
 
+/// The levels at the vibration strength the player chose (F1, Controller), "off"
+/// being 0: the grips' come with it already, so it is the triggers' alone here.
+fn at_chosen_strength([low, high, lt, rt]: [f64; 4], percent: u32) -> [f64; 4] {
+    if percent == 100 {
+        return [low, high, lt, rt];
+    }
+    let trigger = |level: f64| {
+        let level = level * f64::from(percent) / 100.0;
+        if level < f64::from(ZERO_CUTOFF) { 0.0 } else { level.min(1.0) }
+    };
+    [low, high, trigger(lt), trigger(rt)]
+}
+
 /// Scales a raw trigger level by `scale`, forcing values below [`ZERO_CUTOFF`] to exact `0.0`.
 pub fn scale_trigger_level(level: f32, scale: f32) -> f32 {
     if !level.is_finite() || !scale.is_finite() || level <= 0.0 || scale <= 0.0 {
@@ -743,7 +756,7 @@ fn output_thread() {
                 vehicle_rt: f32::from_bits(VEH_RT.load(Ordering::Relaxed)),
                 vehicle_ts_ms: VEH_TS_MS.load(Ordering::Acquire),
             };
-            resolve_output_levels(&snap, now, scale)
+            at_chosen_strength(resolve_output_levels(&snap, now, scale), crate::modules::gameinput::vibration_percent())
         };
 
         // Avoid redundant zero packets once already cleanly zeroed, while always refreshing
@@ -1200,6 +1213,18 @@ mod tests {
         let land_outs = run_seq(&land_seq, 1.0);
         assert!(land_outs[1].0 > 0.3 && land_outs[1].1 > 0.3);
         assert_eq!(land_outs[2], (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_triggers_follow_the_vibration_strength() {
+        let asked = [0.25, 0.5, 0.8, 0.02];
+        assert_eq!(at_chosen_strength(asked, 100), asked);
+        assert_eq!(at_chosen_strength(asked, 0), [0.25, 0.5, 0.0, 0.0]);
+        // Too weak to be felt is still.
+        assert_eq!(at_chosen_strength(asked, 50), [0.25, 0.5, 0.4, 0.0]);
+        let [low, high, lt, rt] = at_chosen_strength(asked, 150);
+        assert_eq!([low, high, lt], [0.25, 0.5, 1.0]);
+        assert!((rt - 0.03).abs() < 1e-9);
     }
 
     #[test]

@@ -20,6 +20,10 @@ Xiaohu builds on other people's work. Thank you to:
 - **Larp More Better** (larp-more-better, GPL-3.0-or-later): four faults of the game it mends and the places it found
   for them (a pool without room, the brightness while the phone is opened, loading screens without a limit, prompts
   on the handbrake key). The code for them here is our own.
+- **Redemption Editor** (rossignolli/redemption-editor, GPL-3.0): the replay editor that the camera suite (`camera-suite`) is
+  made from. Its own notices and its source are in that folder.
+- **GTA6 Director** (MIT, Copyright (c) 2026 Marayco): how the look of a person is built once more as a whole: the order of
+  the calls and the game's four routines that go with it. The code for it here is our own.
 - NVIDIA DLSS, frame generation, Reflex and Streamline; AMD FSR; Intel XeSS: upscaling and frame generation.
 - Tracy and PresentMon: measuring frame times.
 

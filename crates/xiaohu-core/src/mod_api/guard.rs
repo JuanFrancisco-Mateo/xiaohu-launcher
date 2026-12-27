@@ -24,6 +24,12 @@ const COMMAND_MASK: u64 = (1 << 40) - 1;
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 
 static REGISTER: Mutex<()> = Mutex::new(());
+/// One input callback at a time. They come from the window's thread, from the
+/// one that reads the raw mouse and from the title's own that asks for the pad.
+static INPUT_CALLS: Mutex<()> = Mutex::new(());
+/// What a mod answers to an input it takes while it wants the Windows pointer:
+/// 1 takes the input and leaves the pointer hidden and held.
+pub const INPUT_FREES_POINTER: i32 = 2;
 pub fn in_mod_callback() -> bool { IN_CALLBACK.get() }
 pub static PRESENT_REGISTRATION: RwLock<()> = RwLock::new(());
 static MODULES: [OnceLock<Module>; 96] = [const { OnceLock::new() }; 96];
@@ -87,7 +93,49 @@ fn release_clock(slot: u8) {
     });
 }
 
+fn release_owner_resources(module: &Module) {
+    release_clock(module.slot);
+    if let Some(release) = SCENE_OWNER_RELEASE.get() {
+        release(module.address);
+    }
+}
+
+/// Resolves the calling mod DLL's base address (or 0 if unresolvable).
+pub fn current_mod_owner_address(caller: usize) -> usize {
+    if let Some(owner) = OWNER.get() {
+        return owner.address;
+    }
+    if caller == 0 {
+        return 0;
+    }
+    #[cfg(all(windows, target_env = "msvc"))]
+    {
+        unsafe { xiaohu_callback_module(caller) }
+    }
+    #[cfg(not(all(windows, target_env = "msvc")))]
+    {
+        0
+    }
+}
+
+/// True if a registered mod DLL at `address` has been quarantined for faulting.
+pub fn mod_owner_disabled(address: usize) -> bool {
+    if address == 0 {
+        return false;
+    }
+    MODULES
+        .iter()
+        .map_while(OnceLock::get)
+        .any(|m| m.address == address && m.disabled.load(Ordering::Acquire))
+}
+
 #[inline]
+/// Whether the callback this is asked from is of the mod that set the clock last.
+pub fn holds_mod_clock() -> bool {
+    let holder = (CLOCK.load(Ordering::Acquire) >> 40) as u8;
+    OWNER.get().is_some_and(|m| u64::from(m.slot) == u64::from(holder))
+}
+
 pub fn mod_clock_command() -> u64 {
     CLOCK.load(Ordering::Acquire) & COMMAND_MASK
 }
@@ -116,6 +164,7 @@ fn start_warning_thread() -> bool {
                 INPUT.log_warnings("input");
                 AUDIO.log_warnings("audio");
                 SUBMITTED.log_warnings("submitted");
+                SCENE_CAPTURE.log_warnings("scene capture");
             }
         })
     else {
@@ -136,6 +185,8 @@ pub(super) struct Subscription<T> {
     module: Option<&'static Module>,
     // Zero until the first slow return, MAX once the worker takes the sample.
     keys: [AtomicU64; 4],
+    /// The last answer to an input was [`INPUT_FREES_POINTER`].
+    frees_pointer: AtomicBool,
     warning_us: AtomicU64,
 }
 
@@ -168,7 +219,7 @@ impl<T: Copy> Subscription<T> {
         let reported_panic = REPORTED_PANIC.replace(previous_panic);
         if fault != 0 || reported_panic {
             if !module.disabled.swap(true, Ordering::AcqRel) {
-                release_clock(module.slot);
+                release_owner_resources(module);
                 tracing::error!(
                     kind,
                     module = %crate::guests::file_name_at(module.address),
@@ -226,6 +277,7 @@ impl<T: Copy> Subscribers<T> {
             callback,
             module,
             keys: Default::default(),
+            frees_pointer: false.into(),
             warning_us: 0.into(),
         });
         self.active.store(true, Ordering::Release);
@@ -242,7 +294,7 @@ impl<T: Copy> Subscribers<T> {
             if !matches(entry) { return true; }
             if let Some(owner) = entry.module
                 && owner.subscriptions.fetch_sub(1, Ordering::AcqRel) == 1 {
-                release_clock(owner.slot);
+                release_owner_resources(owner);
             }
             false
         });
@@ -339,6 +391,7 @@ unsafe extern "C" {
     fn xiaohu_guard_input(cb: InputFn, event: *const Input, consumed: *mut i32) -> u32;
     fn xiaohu_guard_audio(cb: AudioFn, event: *const Audio) -> u32;
     fn xiaohu_guard_submitted(cb: SubmittedFn, frame: u64, queue: *mut c_void) -> u32;
+    fn xiaohu_guard_scene_capture(cb: SceneCaptureFn, snapshot: *const SceneSnapshot) -> u32;
 }
 
 macro_rules! registration {
@@ -374,6 +427,7 @@ registration!(PresentV2Fn);
 registration!(RetiredFn);
 registration!(UpdateFn);
 registration!(PreViewFn);
+registration!(SceneCaptureFn);
 
 impl Subscribers<PreViewFn> {
     pub fn edited_pose(&self, frame: u64, native: ViewPose) -> Option<(ViewPose, bool)> {
@@ -443,6 +497,7 @@ notify!(RetiredFn, "retired", xiaohu_guard_retired, frame: u64, success: i32);
 notify!(PresentFn, "present", xiaohu_guard_present, event: &Present);
 notify!(AudioFn, "audio", xiaohu_guard_audio, event: &Audio);
 notify!(SubmittedFn, "submitted", xiaohu_guard_submitted, frame: u64, queue: *mut c_void);
+notify!(SceneCaptureFn, "scene capture", xiaohu_guard_scene_capture, snapshot: &SceneSnapshot);
 
 impl Subscribers<PresentV2Fn> {
     pub fn upgrade(&self, callback: Option<PresentV2Fn>) -> i32 {
@@ -471,6 +526,15 @@ impl Subscribers<InputFn> {
                 && (held(key) || (key == 0x10 && (held(0xa0) || held(0xa1))))
         })
     }
+    /// Whether a mod wants the Windows pointer let go. A mod that was disabled
+    /// or has left wants nothing any more.
+    pub fn frees_pointer(&self) -> bool {
+        self.active()
+            && self.entries().iter().any(|entry| {
+                entry.frees_pointer.load(Ordering::Acquire)
+                    && entry.module.is_none_or(|m| !m.disabled.load(Ordering::Acquire))
+            })
+    }
     pub fn clear_keys(&self) {
         for entry in self.entries().iter() {
             for word in &entry.keys { word.store(0, Ordering::Release); }
@@ -481,13 +545,27 @@ impl Subscribers<InputFn> {
     }
     pub fn dispatch_key(&self, event: &Input, key: Option<(u8, bool)>) -> bool {
         let entries = self.entries();
+        // A callback whose call brings a message of its own is this thread's.
+        let _one_at_a_time =
+            (!IN_CALLBACK.get()).then(|| INPUT_CALLS.lock().unwrap_or_else(|e| e.into_inner()));
+        // To WM_SETFOCUS and WM_KILLFOCUS a mod answers nothing about the
+        // pointer: what it has open stays open behind another window.
+        let of_focus = event.kind == 1 && matches!(event.message, 0x0007 | 0x0008);
+        // Nor does it say that its window has shut by letting pass the end of a
+        // press it never saw begin, or a dead key (WM_KEYUP, WM_DEADCHAR, their
+        // system twins, the buttons' WM_*UP).
+        let of_no_window = event.kind == 1
+            && matches!(
+                event.message,
+                0x0101 | 0x0103 | 0x0105 | 0x0107 | 0x0202 | 0x0205 | 0x0208 | 0x020c
+            );
         if let Some((vk, _)) = key {
             for entry in entries.iter() {
                 entry.keys[usize::from(vk / 64)].fetch_and(!(1 << (vk % 64)), Ordering::AcqRel);
             }
         }
         entries.iter().any(|entry| {
-            let consumed = entry.call(
+            let answer = entry.call(
                 "input",
                 |f| f(event),
                 |f| {
@@ -503,7 +581,11 @@ impl Subscribers<InputFn> {
                         unreachable!("guarded registration requires Windows MSVC")
                     }
                 },
-            ) != 0;
+            );
+            let consumed = answer != 0;
+            if !of_focus && (consumed || !of_no_window) {
+                entry.frees_pointer.store(answer == INPUT_FREES_POINTER, Ordering::Release);
+            }
             if consumed && let Some((vk, true)) = key {
                 entry.keys[usize::from(vk / 64)].fetch_or(1 << (vk % 64), Ordering::Release);
             }
@@ -531,10 +613,96 @@ mod tests {
             callback: 42,
             module: None,
             keys: Default::default(),
+            frees_pointer: false.into(),
             warning_us: 0.into(),
         };
         assert_eq!(entry.call("test", |f| f, |_| unreachable!()), 42);
         assert_eq!(entry.warning_us.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_pointer_follows_the_last_answer_but_not_the_focus() {
+        extern "C" fn answers(event: *const Input) -> i32 {
+            // SAFETY: the event of the call below.
+            unsafe { (*event).wparam as i32 }
+        }
+        let registry = Subscribers::<InputFn>::new();
+        let says = |kind: u32, message: u32, answer: usize| {
+            registry.dispatch(&Input {
+                kind,
+                message,
+                hwnd: 1,
+                wparam: answer,
+                lparam: 0,
+                pad: std::ptr::null(),
+            })
+        };
+        assert!(!registry.frees_pointer());
+        registry.insert(answers, None);
+        assert!(says(1, 0x0200, 1), "taken");
+        assert!(!registry.frees_pointer(), "and the pointer is still held");
+        assert!(says(1, 0x0200, 2), "taken, as with 1");
+        assert!(registry.frees_pointer());
+        for of_focus in [0x0008, 0x0007] {
+            says(1, of_focus, 0);
+            assert!(registry.frees_pointer(), "still open behind another window");
+        }
+        for passed in [0x0101, 0x0103, 0x0202] {
+            says(1, passed, 0);
+            assert!(registry.frees_pointer(), "a key held since before, a dead key: {passed:#x}");
+        }
+        registry.clear_keys();
+        assert!(registry.frees_pointer());
+        says(1, 0x0101, 1);
+        assert!(!registry.frees_pointer(), "the key that shut it, let go");
+        says(1, 0x0200, 2);
+        assert!(!says(2, 0, 0), "shut, and the pad is what comes next");
+        assert!(!registry.frees_pointer());
+    }
+
+    #[test]
+    fn a_disabled_mod_holds_no_pointer() {
+        let owner = module();
+        let registry = Subscribers::<InputFn>::new();
+        extern "C" fn free(_: *const Input) -> i32 {
+            INPUT_FREES_POINTER
+        }
+        registry.insert(free, Some(owner));
+        registry.entries()[0].frees_pointer.store(true, Ordering::Release);
+        assert!(registry.frees_pointer());
+        owner.disabled.store(true, Ordering::Release);
+        assert!(!registry.frees_pointer());
+    }
+
+    #[test]
+    fn input_callbacks_never_overlap() {
+        static INSIDE: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn slow(_: *const Input) -> i32 {
+            MOST.fetch_max(INSIDE.fetch_add(1, Ordering::AcqRel) + 1, Ordering::AcqRel);
+            std::thread::sleep(Duration::from_millis(2));
+            INSIDE.fetch_sub(1, Ordering::AcqRel);
+            0
+        }
+        let registry = Subscribers::<InputFn>::new();
+        registry.insert(slow, None);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..5 {
+                        registry.dispatch(&Input {
+                            kind: 2,
+                            message: 0,
+                            hwnd: 0,
+                            wparam: 0,
+                            lparam: 0,
+                            pad: std::ptr::null(),
+                        });
+                    }
+                });
+            }
+        });
+        assert_eq!(MOST.load(Ordering::Acquire), 1);
     }
 
     #[test]
@@ -567,6 +735,7 @@ mod tests {
             callback: 7,
             module: Some(module),
             keys: Default::default(),
+            frees_pointer: false.into(),
             warning_us: 0.into(),
         };
         assert_eq!(
@@ -605,6 +774,7 @@ mod tests {
                 disabled: false.into(),
             })) as &'static Module),
             keys: Default::default(),
+            frees_pointer: false.into(),
             warning_us: 0.into(),
         };
         static WORKERS: [OnceLock<Module>; 1] = [OnceLock::new()];
@@ -624,6 +794,7 @@ mod tests {
             callback: (),
             module: Some(worker),
             keys: Default::default(),
+            frees_pointer: false.into(),
             warning_us: 0.into(),
         };
         fault.call("present", |_| unreachable!(), |_| (1, ()));

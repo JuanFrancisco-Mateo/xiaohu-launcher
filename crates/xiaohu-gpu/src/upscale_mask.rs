@@ -481,6 +481,12 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
         .as_ref()
 }
 
+/// Makes the pass while the world loads where XeSS is there to be chosen: it is
+/// else compiled in the first frame after the player picks it in the menu.
+pub(crate) fn prewarm(device: &ID3D12Device) -> bool {
+    crate::xess::ready() && uncovered_on() && pass(device).is_some()
+}
+
 /// Our textures for XeSS, for a picture of `size`.
 #[derive(Clone)]
 struct Own {

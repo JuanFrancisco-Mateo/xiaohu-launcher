@@ -864,6 +864,12 @@ pub fn own_sizes_placed() {
     OWN_PLACED.store(true, Relaxed);
 }
 
+/// Whether they are placed: without them a render scale set for the title's
+/// own upscaler changes nothing.
+pub fn own_sizes_active() -> bool {
+    OWN_PLACED.load(Relaxed)
+}
+
 /// Whether a frame reset is due for the render scale asked of the title's
 /// own upscaler, `upscaler` answering ([`own_scale_waits`]).
 pub fn own_scale_pending(upscaler: u32) -> bool {
@@ -2987,6 +2993,11 @@ static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// The size the title's last upscaler dispatch made its picture in; 0 before.
+pub(crate) fn picture_size() -> [u32; 2] {
+    [SIZES[2].load(Relaxed), SIZES[3].load(Relaxed)]
+}
 /// The jitter passed since the last report: x and y, least and most.
 #[cfg(feature = "diagnostics")]
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
@@ -4156,44 +4167,37 @@ fn ensure_feature(
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
 
 static EDITOR_CUT: AtomicU64 = AtomicU64::new(0);
-// Last frame on which the opt-in title-camera path confirmed the title
-// actually rendered with the editor's active camera (`title_pose_received`).
-// Cleared to 0 as soon as the editor edit ends.
-static EDITOR_TITLE_ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 pub fn editor_camera_cut(frame: u64) {
     EDITOR_CUT.fetch_max(frame, std::sync::atomic::Ordering::Release);
-}
-
-pub(crate) fn editor_title_active(frame: u64) {
-    EDITOR_TITLE_ACTIVE.store(frame, std::sync::atomic::Ordering::Release);
-}
-
-pub(crate) fn clear_editor_title_active() {
-    EDITOR_TITLE_ACTIVE.store(0, std::sync::atomic::Ordering::Release);
 }
 
 pub(crate) fn editor_cut_frame(frame: u64) -> bool {
     frame != 0 && EDITOR_CUT.load(std::sync::atomic::Ordering::Acquire) == frame
 }
 
-fn editor_title_reset_matches(title_camera: bool, active: u64, frame: u64) -> bool {
-    title_camera
-        && frame != 0
-        && active != 0
-        && (active == frame || active.checked_add(1) == Some(frame))
+// On the opt-in title-camera path, reset DLSS/FSR/XeSS ONLY on real camera
+// cuts (never every frame): cover `cut` and pipelined `cut + 1` in case Present
+// ticks between command-list recording and upscaler dispatch, then let history
+// accumulate cleanly across subsequent stationary and smoothly moving frames.
+fn editor_cut_upscaler_matches(title_camera: bool, cut: u64, frame: u64) -> bool {
+    frame != 0
+        && cut != 0
+        && (cut == frame || (title_camera && cut.checked_add(1) == Some(frame)))
 }
 
-fn editor_title_reset_frame(frame: u64) -> bool {
-    editor_title_reset_matches(
-        xiaohu_core::mod_api::TITLE_CAMERA.load(std::sync::atomic::Ordering::Acquire),
-        EDITOR_TITLE_ACTIVE.load(std::sync::atomic::Ordering::Acquire),
-        frame,
-    )
+/// Whether the frame being recorded starts anew because a mod's camera cut:
+/// for whatever of ours keeps a picture from one frame to the next.
+pub(crate) fn editor_cut_now() -> bool {
+    *xiaohu_core::mod_api::ENABLED && editor_upscaler_reset(crate::editor_view_frame())
 }
 
 fn editor_upscaler_reset(frame: u64) -> bool {
-    editor_cut_frame(frame) || editor_title_reset_frame(frame)
+    editor_cut_upscaler_matches(
+        xiaohu_core::mod_api::TITLE_CAMERA.load(std::sync::atomic::Ordering::Acquire),
+        EDITOR_CUT.load(std::sync::atomic::Ordering::Acquire),
+        frame,
+    )
 }
 
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
@@ -4237,8 +4241,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
-    let editor_reset =
-        *xiaohu_core::mod_api::ENABLED && editor_upscaler_reset(crate::editor_view_frame());
+    let editor_reset = editor_cut_now();
     let pending_reset = take_pending_history_reset();
     let force_reset = editor_reset || pending_reset;
     let reset = read::<u8>(desc, 0x198) != 0 || force_reset;
@@ -5363,20 +5366,20 @@ mod tests {
     }
 
     #[test]
-    fn editor_title_upscaler_reset_requires_title_camera_and_covers_pipelined_next_frame() {
-        // Off path / constants fallback (title_camera = false): never resets.
-        assert!(!editor_title_reset_matches(false, 7500, 7500));
-        assert!(!editor_title_reset_matches(false, 7500, 7501));
+    fn editor_cut_upscaler_reset_covers_cut_and_pipelined_next_frame_then_accumulates() {
+        // Off path / constants fallback (title_camera = false): exact frame only.
+        assert!(editor_cut_upscaler_matches(false, 7500, 7500));
+        assert!(!editor_cut_upscaler_matches(false, 7500, 7501));
         // Cleared / frame 0: never resets.
-        assert!(!editor_title_reset_matches(true, 0, 7500));
-        assert!(!editor_title_reset_matches(true, 7500, 0));
-        // Active on title-camera path: resets on the recorded frame and the
-        // pipelined +1 frame if Present ticked before upscaler dispatch.
-        assert!(editor_title_reset_matches(true, 7500, 7500));
-        assert!(editor_title_reset_matches(true, 7500, 7501));
-        // Stale or future frames do not match.
-        assert!(!editor_title_reset_matches(true, 7500, 7499));
-        assert!(!editor_title_reset_matches(true, 7500, 7502));
+        assert!(!editor_cut_upscaler_matches(true, 0, 7500));
+        assert!(!editor_cut_upscaler_matches(true, 7500, 0));
+        // Real cut on title-camera path: resets on `cut` and pipelined `cut + 1`,
+        // then stops resetting so DLSS/FSR/XeSS accumulate history cleanly.
+        assert!(editor_cut_upscaler_matches(true, 7500, 7500));
+        assert!(editor_cut_upscaler_matches(true, 7500, 7501));
+        assert!(!editor_cut_upscaler_matches(true, 7500, 7499));
+        assert!(!editor_cut_upscaler_matches(true, 7500, 7502));
+        assert!(!editor_cut_upscaler_matches(true, 7500, 7525));
     }
 
     #[test]

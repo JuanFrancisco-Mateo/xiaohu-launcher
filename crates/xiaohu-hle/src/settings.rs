@@ -125,7 +125,7 @@ pub(super) struct ExtraDef {
 
 /// The rows for switches that were first to be had in `victory-settings.txt`
 /// alone. Their defaults are one line each in `xiaohu_core::menu_defaults`.
-pub(super) const SWITCH_ROWS: [&str; 16] = [
+pub(super) const SWITCH_ROWS: [&str; 17] = [
     "steady_shadows",
     "reflection_rays",
     "room_light",
@@ -140,6 +140,7 @@ pub(super) const SWITCH_ROWS: [&str; 16] = [
     "road_ahead",
     "console_pace",
     "phone_photos",
+    "camera_suite",
     "fresh_autosave",
     "saved_place",
 ];
@@ -414,6 +415,19 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         about_fallback: "After loading a save you stand where you saved, not at the game's spawn point near it. For your own saves and the fresh autosaves (F3) made while this is on, on foot under the open sky: in buildings, vehicles, water and missions, and whenever something does not fit, the game's own place stays. The save itself is not changed. Takes effect after a restart.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: menu_defaults::SAVED_PLACE as usize,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "camera_suite",
+        victory_var: "XIAOHU_CAMERA_SUITE",
+        xiaohu_var: Some("VICTORY_CAMERA_SUITE"),
+        label_key: "setting.camera_suite.label",
+        label_fallback: "Camera suite (experimental)",
+        about_key: "setting.camera_suite.about",
+        about_fallback: "Films what you play as a real scene: play it back, fly a free camera through it, set camera moves, direct actors and save it as a video. F2 opens it, F4 records. Story mode only. It needs the folder camera-suite; the launcher's Mods page also fetches the video encoder. Takes effect after a restart.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::CAMERA_SUITE as usize,
         live: false,
         is_toggle: true,
     },
@@ -1754,7 +1768,14 @@ fn frame_maker() -> FrameMaker {
 const STREAMLINE_MAKES_FRAMES: &str = "NVIDIA's Streamline makes the frames in this run, with DLSS alone";
 
 impl Opt {
+    /// What the player's choice asks for; nothing while the row does nothing
+    /// ([`menu::RENDER_SCALE`]), so that a value saved in an older version
+    /// neither goes into the title's settings nor counts for the sharpness
+    /// of the textures. It stays in the files.
     fn written(&self) -> Option<f64> {
+        if self.def.key == menu::RENDER_SCALE && !xiaohu_gpu::dlss::own_sizes_active() {
+            return None;
+        }
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -3187,7 +3208,7 @@ pub fn load(path: PathBuf) {
     // Seed Xiaohu extension controls from defaults, then settings.ini [xiaohu],
     // then victory-settings.txt, then env (`XIAOHU_*` / `VICTORY_*`).
     // Never lock options in the F1 menu — env only seeds the starting value.
-    let victory_map = file::victory_txt::read_all();
+    let victory_map = file::victory_txt::read_own();
     let _ = STARTUP_VICTORY.set(victory_map.clone());
     let mut extras: Vec<ExtraOpt> = EXTRAS
         .iter()
@@ -7839,6 +7860,18 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_render_scale_asks_for_nothing_while_the_title_keeps_its_own() {
+        let saved = |key: &str| {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect("the setting exists");
+            Opt { def, wanted: Some(0), running: Some(0), running_env: None, queued: None, title: None, env: None, source: super::Source::Default }
+        };
+        assert!(!xiaohu_gpu::dlss::own_sizes_active(), "nothing in this crate places them");
+        assert_eq!(saved("scaling_mode").written(), None);
+        let taa = saved("taa");
+        assert_eq!(taa.written(), Some(taa.def.choices[0].value));
+    }
+
+    #[test]
     fn every_render_scale_choice_is_its_fraction() {
         let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").expect("render scale setting exists");
         assert_eq!(render_scale(scale, None), None);
@@ -9871,7 +9904,7 @@ mod menu_audit_tests {
     fn every_row_that_needs_a_line_has_a_word_for_each_choice() {
         let rows: Vec<&ExtraDef> =
             EXTRAS.iter().filter(|def| !def.live && !READ_FROM_THE_INI.contains(&def.key)).collect();
-        assert_eq!(rows.len(), 16, "a new restart row: does its switch read settings.ini, or the environment alone?");
+        assert_eq!(rows.len(), 17, "a new restart row: does its switch read settings.ini, or the environment alone?");
         for def in rows {
             for (idx, choice) in def.choices.iter().enumerate() {
                 assert!(idx == def.default_idx || !choice.1.is_empty(), "{} = {}", def.key, choice.0);

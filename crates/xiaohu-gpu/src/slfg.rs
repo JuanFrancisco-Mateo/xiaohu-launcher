@@ -3216,7 +3216,11 @@ pub(crate) fn before_present(
     PRESENTS.fetch_add(1, Relaxed);
     let raw_wanted = crate::dlssfg::asked_count();
     crate::dlssfg::observe_min_fps_present(raw_wanted != 0);
-    let wanted = if crate::dlssfg::min_fps_paused() { 0 } else { raw_wanted };
+    // (Nothing between two frames while a mod's window is open or it edits the whole picture, as in `crate::dlssfg`.)
+    let rests = crate::dlssfg::min_fps_paused()
+        || xiaohu_core::mod_api::INPUT.frees_pointer()
+        || xiaohu_core::mod_api::picture_changed();
+    let wanted = if rests { 0 } else { raw_wanted };
     // The host's presenter lock serializes all writers, including resize
     // (same presenter -> submitted / present_sync order as prepare_swap_chain_change_for).
     // Keep the last mode visible to status() and leave STATE unlocked across
@@ -3311,9 +3315,10 @@ pub(crate) fn before_present(
             Some((texture, _)) => Some(abi::Resource::texture(texture.as_raw(), INPUT_STATE)),
             None => overlay_hudless.map(|t| abi::Resource::texture(t.as_raw(), INPUT_STATE)),
         };
+        // (The copy for the layer's panels is one of the back buffer, bars and all.)
         let bare_extent = hudless_ref
             .as_ref()
-            .map_or(abi::Extent::sized(size), |(_, bare_size)| extent_of(*bare_size));
+            .map_or(picture, |(_, bare_size)| extent_of(*bare_size));
         if let Some((_, bare_size)) = hudless_ref.as_ref() {
             once!(info, size = ?bare_size, "Streamline: the frame without the interface tagged (drawn as the window's picture)");
         }
@@ -4181,6 +4186,10 @@ pub(crate) fn resetting() -> bool {
     true
 }
 
+/// Whether the back buffers may go: DLSS-G is off and holds none. Off by a pause
+/// or the player's choice it has kept its resources ([`State::retained`]), so
+/// those are let go too; where that fails the change goes on, as nothing will
+/// be generated from them.
 fn resizing_with(
     live: bool,
     state: Option<&mut State>,
@@ -4188,13 +4197,22 @@ fn resizing_with(
     quiet: &AtomicU32,
     set_options: impl FnOnce(&abi::DlssgOptions) -> Option<i32>,
 ) -> bool {
-    let Some(s) = state.filter(|s| s.on) else { return true };
+    let Some(s) = state.filter(|s| s.on || s.retained) else { return true };
+    let only_kept = !s.on;
+    if only_kept && !live {
+        return true;
+    }
     if !live {
         once!(warn, "Streamline: frame generation is still on but Streamline is unavailable, retrying the swap chain change at the next present (said once)");
         return false;
     }
     let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
-    let Some(code) = set_options(&options) else {
+    let code = set_options(&options);
+    if only_kept && code != Some(abi::RESULT_OK) {
+        once!(warn, ?code, "Streamline: what frame generation kept when it went off was not let go before the swap chain change (said once)");
+        return true;
+    }
+    let Some(code) = code else {
         once!(warn, "Streamline: slDLSSGSetOptions unavailable, retrying the swap chain change at the next present (said once)");
         return false;
     };
@@ -4204,6 +4222,8 @@ fn resizing_with(
         return false;
     }
     s.on = false;
+    s.retained = false;
+    s.release_owed = false;
     s.restart_pending = false;
     s.restart_rejects = 0;
     s.generated = 0;
@@ -4468,6 +4488,31 @@ pub(super) mod tests {
         assert_eq!(fg_per.load(Relaxed), 1);
         assert_eq!(quiet.load(Relaxed), 0);
         assert!(resizing_with(true, Some(&mut state), &fg_per, &quiet, |_| panic!("already off")));
+    }
+
+    /// Off by a pause, it has kept its buffers: they go before the swap chain's do, and
+    /// where they cannot, the change is not held up for a frame generation that is off.
+    #[test]
+    fn resizing_lets_go_what_frame_generation_kept_when_it_went_off() {
+        let (fg_per, quiet) = (AtomicU32::new(1), AtomicU32::new(0));
+        let kept = || State { retained: true, release_owed: true, ..State::default() };
+        let mut state = kept();
+        assert!(resizing_with(false, Some(&mut state), &fg_per, &quiet, |_| panic!("Streamline is not live")));
+        assert!(state.retained);
+        for result in [Some(abi::RESULT_FEATURE_NOT_SUPPORTED), None] {
+            assert!(resizing_with(true, Some(&mut state), &fg_per, &quiet, |_| result));
+            assert!(state.retained, "still there after {result:?}");
+        }
+        let mut asked = 0;
+        assert!(resizing_with(true, Some(&mut state), &fg_per, &quiet, |options| {
+            asked += 1;
+            assert_eq!(options.mode, abi::DLSSG_OFF);
+            assert_eq!(options.flags & abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF, 0);
+            Some(abi::RESULT_OK)
+        }));
+        assert_eq!(asked, 1);
+        assert!(!state.on && !state.retained && !state.release_owed);
+        assert!(resizing_with(true, Some(&mut state), &fg_per, &quiet, |_| panic!("nothing is kept")));
     }
 
     #[test]

@@ -38746,6 +38746,17 @@ fn with_present_admission<T>(
     ticket
 }
 
+/// Whether a mod is told of the frames shown, and may draw over them.
+fn mods_draw() -> bool {
+    xiaohu_core::mod_api::PRESENT.active() || xiaohu_core::mod_api::PRESENT_V2.active()
+}
+
+/// Whether a mod has a window of its own open over the picture. It draws on the
+/// title's frames alone: with generated ones between them it would flicker.
+fn mod_window_open() -> bool {
+    xiaohu_core::mod_api::INPUT.frees_pointer()
+}
+
 #[cfg(test)]
 mod mod_api_frame_tests {
     use super::*;
@@ -38821,8 +38832,11 @@ impl Host {
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
+        // A picture the title built with its own camera under a mod's is not shown:
+        // the one before it stays, and no mod is told of this one.
+        let held = MODS && crate::draw::camera_override::hold_back(frame);
         finish_present_step(
-            self.present_frame::<MODS>(shown, over, frame),
+            if held { None } else { self.present_frame::<MODS>(shown, over, frame) },
             crate::dlssfg::discard_skipped_present,
             || crate::hudless::discard_skipped_present(&shown.texture),
         )
@@ -39246,6 +39260,7 @@ impl Host {
                     PICTURE_SCALE_FIT.store(desired_scale_fit, Ordering::Relaxed);
                     PICTURE_SIZE.store(desired_picture_size, Ordering::Relaxed);
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    crate::overlay::back_buffers_are(format);
                     tracing::info!(
                         width,
                         height,
@@ -39285,6 +39300,9 @@ impl Host {
         // its own and generates at our present; xiaohu's own stays out.
         let streamline = crate::slfg::live();
         let hide_ui = MODS && crate::hudless::eligible(frame);
+        if MODS {
+            crate::mod_depth::note_present(frame);
+        }
         // `XIAOHU_SL_TITLE_HUDLESS`: Streamline's frame generation gets the
         // title's picture before its interface too (`crate::slfg::before_present`).
         let sl_title_hudless = streamline && crate::slfg::title_hudless_now();
@@ -39299,7 +39317,9 @@ impl Host {
         let clean = if hide_ui { hudless.take() } else { None };
         let sl_title = if sl_title_hudless { hudless.take() } else { None };
         // Nothing is drawn for it while a minimized game rests: it generates nothing then.
-        let sl_generates = streamline && !crate::minimised::rests();
+        let sl_generates = streamline
+            && !crate::minimised::rests()
+            && !(MODS && (mod_window_open() || xiaohu_core::mod_api::picture_changed()));
         // With `XIAOHU_SL_PRESENT_QUEUE`, the queue the swap chain presents on,
         // where frame generation's work for a present runs.
         let own_queue = if streamline { crate::slfg::present_queue() } else { None };
@@ -39329,7 +39349,7 @@ impl Host {
             None
         };
         if !streamline
-            && crate::dlssfg::present::<MODS>(self, &p.swap_chain, shown, &laid, fade, [own.0, own.1], [width, height], format, sync_read_now || hide_ui || crate::minimised::rests(), target.get(), frame, hudless, &mut reflex, &mut fg_capture)
+            && crate::dlssfg::present::<MODS>(self, &p.swap_chain, shown, &laid, fade, [own.0, own.1], [width, height], format, sync_read_now || hide_ui || (MODS && mod_window_open()) || (MODS && xiaohu_core::mod_api::picture_changed()) || crate::minimised::rests(), target.get(), frame, hudless, &mut reflex, &mut fg_capture)
         {
             if crate::perf_flags::vsync_divisor_hold() {
                 crate::frame::hold_to_vblanks(None);
@@ -39550,7 +39570,10 @@ impl Host {
             let mut post_overlay_sync = None;
             let mut post_overlay_async = None;
             let mut post_overlay_transitioned = false;
-            if capture_after_overlay && frame_wanted {
+            // A mod draws over the picture last of all (`mod_present` below):
+            // with one there, the frame is read back behind it.
+            let capture_after_mods = MODS && capture_after_overlay && frame_wanted && mods_draw();
+            if capture_after_overlay && frame_wanted && !capture_after_mods {
                 if async_capture {
                     let targets = crate::capture::AsyncCaptureTargets {
                         screenshot: None,
@@ -39586,6 +39609,18 @@ impl Host {
             let notification = if MODS {
                 self.mod_present(frame, &back, list, index, p.swap_chain.as_raw() as usize)
             } else { None };
+            if capture_after_mods {
+                list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                if async_capture {
+                    let targets = crate::capture::AsyncCaptureTargets { screenshot: None, frame: Some(frame) };
+                    if let Some(res) = crate::capture::try_reserve_async(targets) {
+                        post_overlay_async = res.record(&self.device, list, back);
+                    }
+                } else {
+                    post_overlay_sync = crate::capture::read_back(&self.device, list, back);
+                }
+                list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)]);
+            }
             crate::cardzones::layer_close(list);
             copy.close();
             // With a present queue (`XIAOHU_FG_PACE_FIX`): the window buffer
@@ -39818,12 +39853,26 @@ impl Host {
                         width: desc.Width as u32, height: desc.Height, format: desc.Format.0 as u32,
                         buffer_index: index, frame, timestamp_ns: timestamp_ns(),
                     };
+                    xiaohu_core::mod_api::PICTURE_GIVEN_NS
+                        .store(event.timestamp_ns.max(1), std::sync::atomic::Ordering::Release);
                     PRESENT.dispatch(&event);
                     if PRESENT_V2.active() {
+                        let depth = crate::mod_depth::shown(frame);
+                        let picture = crate::dlss::picture_size();
                         PRESENT_V2.dispatch(&PresentV2 {
                             size: size_of::<PresentV2>() as u32,
                             frame: event,
                             color_space: crate::hdr::mod_color_space(chain),
+                            reserved: 0,
+                            depth: depth.as_ref().map_or(std::ptr::null_mut(), |d| d.copies.depth().as_raw()),
+                            depth_width: depth.as_ref().map_or(0, |d| d.render[0]),
+                            depth_height: depth.as_ref().map_or(0, |d| d.render[1]),
+                            depth_near: depth.as_ref().map_or(0.0, |d| d.near),
+                            depth_far: depth.as_ref().map_or(0.0, |d| d.far),
+                            depth_flags: depth.as_ref().map_or(0, |d| u32::from(d.inverted)),
+                            vertical_fov: depth.as_ref().map_or(0.0, |d| d.fov),
+                            picture_width: picture[0],
+                            picture_height: picture[1],
                         });
                     }
                 }
@@ -39988,6 +40037,7 @@ impl Host {
             };
             crate::picturewatch::say_layers_at_the_swap_chain();
             crate::hdr::apply_swap_chain(&swap_chain, format);
+            crate::overlay::back_buffers_are(format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the

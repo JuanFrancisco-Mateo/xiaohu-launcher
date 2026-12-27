@@ -34,6 +34,8 @@ pub const NEURAL_FORECAST: bool = false;
 pub const SKIP_HIDDEN: bool = false;
 /// "Tune for this PC (experimental)" (`XIAOHU_TUNE`, `xiaohu_gpu::tuner`).
 pub const TUNE_PC: bool = false;
+/// "Camera suite (experimental)" (`XIAOHU_CAMERA_SUITE`, `victory::camera_suite`).
+pub const CAMERA_SUITE: bool = false;
 /// "Phone photos as files" (`XIAOHU_PHONE_PHOTOS`, `xiaohu_hle::phone_photos`).
 pub const PHONE_PHOTOS: bool = false;
 /// "Fresh autosave before missions (experimental)" (`XIAOHU_FRESH_AUTOSAVE`, `xiaohu_hle::fresh_autosave`).

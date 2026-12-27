@@ -39,22 +39,33 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
-static EDITED_FRAME: AtomicU64 = AtomicU64::new(0);
-static EDITED_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// The frames the editor asked for without the interface, and of which view. The
+/// title records a frame while the one before is presented, so each has a place
+/// of its own, by its number: with one place for all, the next frame's request
+/// took it from under the present, which then showed the interface for a frame.
+static EDITED_FRAMES: [AtomicU64; EDITED_PLACES] = [const { AtomicU64::new(0) }; EDITED_PLACES];
+static EDITED_EPOCHS: [AtomicU64; EDITED_PLACES] = [const { AtomicU64::new(0) }; EDITED_PLACES];
+/// More than the frames between recording and present.
+const EDITED_PLACES: usize = 8;
+
+const fn edited_place(frame: u64) -> usize {
+    (frame % EDITED_PLACES as u64) as usize
+}
 
 pub(crate) fn request(frame: u64, epoch: u64) {
-    EDITED_EPOCH.store(epoch, Ordering::Relaxed);
-    EDITED_FRAME.store(frame, Ordering::Release);
+    let place = edited_place(frame);
+    EDITED_EPOCHS[place].store(epoch, Ordering::Relaxed);
+    EDITED_FRAMES[place].store(frame, Ordering::Release);
 }
 
 pub(crate) fn requested(frame: u64) -> bool {
-    frame != 0 && EDITED_FRAME.load(Ordering::Acquire) == frame
+    frame != 0 && EDITED_FRAMES[edited_place(frame)].load(Ordering::Acquire) == frame
 }
 
 pub(crate) fn eligible(frame: u64) -> bool {
     requested(frame) && xiaohu_core::mod_api::VIEW_EPOCH.get().is_some_and(|query| {
         let epoch = query();
-        epoch != 0 && epoch == EDITED_EPOCH.load(Ordering::Relaxed)
+        epoch != 0 && epoch == EDITED_EPOCHS[edited_place(frame)].load(Ordering::Relaxed)
     })
 }
 
@@ -628,6 +639,13 @@ fn editor_capture_expires_with_the_frame() {
     assert!(requested(836));
     assert!(!requested(837));
     assert!(!requested(0));
+    // The next frame is asked for before this one is presented: both stand.
+    request(837, 18);
+    assert!(requested(836) && requested(837));
+    assert_eq!([836, 837].map(|frame| EDITED_EPOCHS[edited_place(frame)].load(Ordering::Relaxed)), [17, 18]);
+    // A place taken by a much later frame is that one's alone.
+    request(836 + EDITED_PLACES as u64, 18);
+    assert!(!requested(836) && requested(837));
 }
 
 #[cfg(test)]

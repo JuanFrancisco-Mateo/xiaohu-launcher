@@ -38,6 +38,11 @@ Download the Xiaohu ZIP from GitHub Releases and extract the whole ZIP into its 
 - **Mods:** Open the **Mods** tab to install `.dll`, `.asi`, or `.zip` mods,
   switch individual mods or all mods off (`XIAOHU_NO_MODS=1`), move unused mods
   out of the way, and see plain-English load errors from the last run.
+- **Camera suite (experimental):** One switch on the **Mods** tab. Films what you
+  play as a real scene to play back, fly through with a free camera and save as a
+  video; `F2` opens it in the game, `F4` records. Story mode only, off until you
+  switch it on ([help](docs/help.md#camera-suite-experimental)). It lies in the
+  folder `camera-suite` with its own licence (GPL-3.0) and source.
 - **Settings Editor (`victory-settings.txt`):** Safely edit `VICTORY_*` and
   `XIAOHU_*` switches without ever creating a stray `victory-settings.txt.txt`.
   Enabling `VICTORY_MNK=1` automatically wires `%LOCALAPPDATA%\victory\bindings.ini`
@@ -62,6 +67,7 @@ Every action in the GUI also works directly from the `.cmd` entrypoints:
 | **`Get-AMD-FSR.cmd`** | Fetches signed AMD FidelityFX SDK v2.4.0 DLLs (~85 MB, FSR 3.1 / FSR 4 upscaler + FSR 3 / FSR 4 FG) directly from AMD's GitHub into `amd-sdk\FidelityFX\bin`. |
 | **`Get-NVIDIA-VFG.cmd`** | Optional NVIDIA Video Effects (VFG, `nvidia-vfx` 0.2.0.0, ~210 MB) runtime into `nvidia-sdk\vfg`. |
 | **`Get-D3D12.cmd`** | Fetches Microsoft's signed **Direct3D 12 Agility SDK `1.620.2`** (`D3D12Core.dll`, SDK 620, ~25 MB) from `nuget.org` into `target\release\D3D12` (required on Windows 10 and Windows 11 for `ID3D12Device15`). |
+| **`Get-FFmpeg.cmd`** | Fetches FFmpeg 9.1 (~105 MB) from its publisher's GitHub into `camera-suite\ReplayEditor\ffmpeg`, for the camera suite only (the launcher runs it when you switch the suite on). A download that broke off goes on where it stopped. |
 | **`REPORT.cmd`** | Generates a privacy-safe diagnostic summary of the latest run. |
 | **`TEST-FOR-US.cmd`** | Helps us test on cards, processors and monitors we do not have: starts the game twice, asks three short questions after each start, and makes one zip for you to send. |
 

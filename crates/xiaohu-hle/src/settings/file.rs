@@ -477,12 +477,25 @@ pub(super) mod victory_txt {
 
     /// Reads all `KEY=VALUE` pairs from `victory-settings.txt` if present
     /// (decoding UTF-16 BOM, UTF-8 BOM, and lossy ANSI comments safely).
+    pub(crate) fn read_own() -> Vec<(String, String)> {
+        path().map_or_else(Vec::new, |p| read_all_of(&p, None))
+    }
+
+    /// [`read_own`], or in a folder without the file the older one's lines.
+    /// For a change; the start itself has those in its environment.
     pub(crate) fn read_all() -> Vec<(String, String)> {
         let Some(p) = path() else { return Vec::new() };
-        let Ok(raw) = xiaohu_core::config::read_settings_text(&p) else {
-            return Vec::new();
+        read_all_of(&p, xiaohu_core::config::loaded_settings_file().as_deref())
+    }
+
+    /// The lines of `p`; where there is none yet and this start read an older
+    /// file (`loaded`), that one's: they are what the first change is laid over.
+    pub(crate) fn read_all_of(p: &std::path::Path, loaded: Option<&std::path::Path>) -> Vec<(String, String)> {
+        let from = match loaded {
+            Some(older) if stands_in_for(p, loaded) => older,
+            _ => p,
         };
-        parse_all(&raw)
+        xiaohu_core::config::read_settings_text(from).map_or_else(|_| Vec::new(), |raw| parse_all(&raw))
     }
 
     /// Updates `updates` in `existing` (`victory-settings.txt` contents) while
@@ -628,6 +641,117 @@ pub(super) mod victory_txt {
         crate::settings::save_ini_with(p, text, |tmp, dst| std::fs::rename(tmp, dst))
     }
 
+    /// Lines that go together: once the start names another value for one of them,
+    /// the row is its own, and a line left of the row would stand for a choice
+    /// (`$ChoiceRows` in `scripts/launch-checks.ps1`).
+    const LAUNCH_ROWS: [&[&str]; 7] = [
+        &["VICTORY_UPSCALER", "XIAOHU_UPSCALER", "VICTORY_PC_FSR", "VICTORY_DLSS"],
+        &["VICTORY_MENU_DLSS", "XIAOHU_UPSCALER_SCALE", "VICTORY_UPSCALER_SCALE"],
+        &[
+            "VICTORY_MENU_FRAMEGEN",
+            "XIAOHU_FRAME_GENERATION",
+            "VICTORY_FRAME_GENERATION",
+            "XIAOHU_FRAMEGEN",
+            "XIAOHU_FRAMEGEN_X",
+            "VICTORY_FRAMEGEN",
+            "VICTORY_FRAMEGEN_X",
+        ],
+        &["VICTORY_MENU_FG_TYPE", "XIAOHU_FRAME_GENERATOR", "VICTORY_FRAME_GENERATOR"],
+        &[
+            "VICTORY_MENU_FPS",
+            "XIAOHU_FRAME_RATE",
+            "VICTORY_FRAME_RATE",
+            "VICTORY_FPS_CAP",
+            "XIAOHU_FRAME_INTERVAL_MS",
+            "VICTORY_FRAME_INTERVAL_MS",
+            "XIAOHU_FRAME_INTERVAL_US",
+            "VICTORY_FRAME_INTERVAL_US",
+        ],
+        &["VICTORY_REFLEX", "XIAOHU_REFLEX", "VICTORY_REFLEX_BOOST", "XIAOHU_REFLEX_BOOST"],
+        &["VICTORY_MNK", "XIAOHU_CONTROLS", "VICTORY_CONTROLS"],
+    ];
+
+    /// Names that say where the game's files lie. The launcher picks the folder
+    /// of the saves before any older file is read, so such a line would send
+    /// the player to other saves from the next start on.
+    const PLACE_LINES: [&str; 5] =
+        ["XIAOHU_HOME", "VICTORY_HOME", "XIAOHU_SETTINGS_FILE", "VICTORY_SETTINGS_FILE", "VICTORY_MENU_FILE"];
+
+    /// Before a line of the older file that did not count at this start (the
+    /// launcher writes the same words, `$OlderLineMark`).
+    pub(crate) const DID_NOT_COUNT: &str = "# from the older file, not in effect here: ";
+
+    /// The text the folder's first file begins with where an `older` one
+    /// counted at this start: all of it, in order. A line that did not count
+    /// stays as a comment, as in force from the next start on it would bring back
+    /// an older choice, or another folder for the saves: one the start went over
+    /// (`came_to`), and an empty one, which would go over the choice that
+    /// `settings.ini` has.
+    pub(crate) fn seed_text(
+        older: &str,
+        came_to: impl Fn(&str, &str) -> xiaohu_core::config::LineAtStart,
+    ) -> String {
+        use xiaohu_core::config::LineAtStart::{OtherNamed, SameNamed};
+
+        fn is_of(names: &[&str], key: &str) -> bool {
+            names.iter().any(|name| key.eq_ignore_ascii_case(name))
+        }
+        let older = older.strip_prefix('\u{FEFF}').unwrap_or(older);
+        // (The last line of a name counts: is it empty, so are the ones before.)
+        let emptied = |key: &str| {
+            let last = older.lines().rev().filter_map(parse_kv).find(|(k, _)| k.eq_ignore_ascii_case(key));
+            last.is_some_and(|(_, v)| v.is_empty())
+        };
+        let mut gone_over: Vec<&[&str]> = Vec::new();
+        for row in LAUNCH_ROWS {
+            if older.lines().filter_map(parse_kv).any(|(k, v)| is_of(row, k) && came_to(k, v) == OtherNamed) {
+                gone_over.push(row);
+            }
+        }
+        let mut text = String::new();
+        for line in older.lines() {
+            let line = line.trim_end_matches('\r');
+            let counted = parse_kv(line).is_none_or(|(k, v)| {
+                let at_start = came_to(k, v);
+                at_start != OtherNamed
+                    && !emptied(k)
+                    && !is_of(&PLACE_LINES, k)
+                    && !(at_start == SameNamed && gone_over.iter().any(|row| is_of(row, k)))
+            });
+            if !counted {
+                text.push_str(DID_NOT_COUNT);
+            }
+            text.push_str(line);
+            text.push_str("\r\n");
+        }
+        text
+    }
+
+    /// What a change is laid over: the folder's own file, or, where there is
+    /// none yet, the older one this start read ([`seed_text`]). An older file
+    /// that cannot be read is an error like the own one's: a file without its
+    /// lines would hide it from then on.
+    fn read_base_for_write(p: &std::path::Path) -> std::io::Result<Option<String>> {
+        base_for_write(p, xiaohu_core::config::loaded_settings_file().as_deref())
+    }
+
+    pub(crate) fn base_for_write(
+        p: &std::path::Path,
+        loaded: Option<&std::path::Path>,
+    ) -> std::io::Result<Option<String>> {
+        if let Some(own) = read_existing_for_write(p)? {
+            return Ok(Some(own));
+        }
+        let Some(older) = loaded.filter(|older| *older != p) else {
+            return Ok(None);
+        };
+        let Some(text) = read_existing_for_write(older)? else {
+            return Ok(None);
+        };
+        tracing::info!("settings: this folder's first victory-settings.txt takes the lines of the older one over");
+        Ok(Some(seed_text(&text, xiaohu_core::config::line_at_start)))
+    }
+
     /// Atomically updates one or more keys in `victory-settings.txt`,
     /// preserving all foreign keys and non-header comments in place.
     /// Decodes UTF-16 / ANSI-comment files safely and returns `Err` on any
@@ -642,7 +766,7 @@ pub(super) mod victory_txt {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let existing = read_existing_for_write(&p)?;
+        let existing = read_base_for_write(&p)?;
         let text = update_text(existing.as_deref(), updates);
         write_atomic_txt(&p, &text)?;
         Ok(p)
@@ -697,7 +821,7 @@ pub(super) mod victory_txt {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let existing = read_existing_for_write(&p)?;
+        let existing = read_base_for_write(&p)?;
         let mut all: Vec<(&str, &str)> = updates.to_vec();
         if let Some(ref raw) = existing {
             let parsed = parse_all(raw);
@@ -843,6 +967,68 @@ mod tests {
         assert_eq!(written, home.victory_settings());
         let text = std::fs::read_to_string(&written).unwrap();
         assert!(text.contains("VICTORY_TEST_KEY=1"), "{text:?}");
+    }
+
+    /// The first change in a new folder: the older file's lines come along, and it stays as it was.
+    #[test]
+    fn a_new_folders_first_file_takes_the_older_ones_lines_over() {
+        let home = xiaohu_core::test_home::TestHome::new("victory-txt-seed");
+        let own = home.victory_settings();
+        let older = own.with_file_name("older-settings.txt");
+        let lines = "\u{FEFF}# mine\r\nXIAOHU_PAD_BIND_A=pad:b\r\n\r\nXIAOHU_LANGUAGE=pl\r\nXIAOHU_HOME=D:/x\r\nno line\r\n";
+        std::fs::write(&older, lines).unwrap();
+        let base = victory_txt::base_for_write(&own, Some(&older)).unwrap();
+        let text = victory_txt::update_text(base.as_deref(), &[("XIAOHU_HDR", "1")]);
+        let want = [
+            victory_txt::header().to_owned(),
+            "# mine".to_owned(),
+            "XIAOHU_PAD_BIND_A=pad:b".to_owned(),
+            String::new(),
+            "XIAOHU_LANGUAGE=pl".to_owned(),
+            format!("{}XIAOHU_HOME=D:/x", victory_txt::DID_NOT_COUNT),
+            "no line".to_owned(),
+            "XIAOHU_HDR=1".to_owned(),
+        ];
+        assert_eq!(text.lines().collect::<Vec<_>>(), want);
+        assert_eq!(std::fs::read_to_string(&older).unwrap(), lines);
+        // What the menu asks of the file before that change is the older one's too.
+        let read = victory_txt::read_all_of(&own, Some(&older));
+        assert!(read.iter().any(|(k, v)| k == "XIAOHU_LANGUAGE" && v == "pl"), "{read:?}");
+        // An older file that is there and cannot be read stops the change: nothing may hide it.
+        assert!(victory_txt::base_for_write(&own, own.parent()).is_err());
+        assert_eq!(victory_txt::base_for_write(&own, None).unwrap(), None);
+        assert_eq!(victory_txt::base_for_write(&own, Some(&own)).unwrap(), None);
+        // The folder's own file, once there, is the only one.
+        std::fs::write(&own, "XIAOHU_HDR=0\r\n").unwrap();
+        assert_eq!(victory_txt::base_for_write(&own, Some(&older)).unwrap().as_deref(), Some("XIAOHU_HDR=0\r\n"));
+        assert_eq!(victory_txt::read_all_of(&own, Some(&older)).len(), 1);
+    }
+
+    /// A line the start went over must not come back in force with the first change.
+    #[test]
+    fn an_older_line_the_start_went_over_stays_as_a_comment() {
+        let named = |name: &str| match name {
+            "VICTORY_MENU_FPS" => Some("120".to_owned()),
+            "XIAOHU_DATA_DIR" => Some("C:/saves".to_owned()),
+            "VICTORY_HW_RT" => Some("1".to_owned()),
+            "VICTORY_FRAME_INTERVAL_MS" => Some("0".to_owned()),
+            _ => None,
+        };
+        let older = "VICTORY_MENU_FPS=60\nVICTORY_FRAME_INTERVAL_MS=0\nVICTORY_DATA_DIR=D:/old\nXIAOHU_HW_RT=1\nVICTORY_REFLEX=on\nXIAOHU_NEAR=2\nVICTORY_REFLEX=\n";
+        let text = victory_txt::seed_text(older, |key, value| xiaohu_core::config::line_at_start_in(named, key, value));
+        let not = victory_txt::DID_NOT_COUNT;
+        let want = [
+            format!("{not}VICTORY_MENU_FPS=60"),
+            // Named alike, but of a row whose choice did not count.
+            format!("{not}VICTORY_FRAME_INTERVAL_MS=0"),
+            format!("{not}VICTORY_DATA_DIR=D:/old"),
+            "XIAOHU_HW_RT=1".to_owned(),
+            format!("{not}VICTORY_REFLEX=on"),
+            "XIAOHU_NEAR=2".to_owned(),
+            format!("{not}VICTORY_REFLEX="),
+        ];
+        assert_eq!(text.lines().collect::<Vec<_>>(), want);
+        assert_eq!(victory_txt::parse_all(&text).len(), 2);
     }
 
     #[test]

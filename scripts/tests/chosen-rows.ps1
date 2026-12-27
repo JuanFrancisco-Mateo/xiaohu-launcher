@@ -218,6 +218,8 @@ try {
                 Test-Same "$id, mode ${mode}, nobody chose: $($n.What)" (& $hdr $got) $first
                 if ($older) { Test-Same "$id, mode ${mode}, as before: $($n.What)" $got (Format-Start (Invoke-Start $older $mode $n)) }
             }
+            # The generator nobody named stays automatic in the game: 3x and 4x chosen later in F1 are then made by MVFG, not held at FSR's 2x.
+            if ($id -ne 'rtx') { Test-Same "$id, mode ${mode}, nobody chose: the generator" "by=$((Get-Game (Invoke-Start $play $mode @{})).by)" 'by=default' }
             foreach ($p in $pairs) {
                 # The game takes a cap from settings.ini where the mode has none.
                 if ($p[0] -like 'frame_rate*' -and -not $modes[$mode].Fps) { continue }
@@ -326,6 +328,17 @@ try {
         & $newFolder
         $a = $s[1]; Test-Same "the launcher's render scale: $($s[0])" "x=$((Resolve-LauncherPlayLaunch -SettingsPath $file -Mode '3' @a).Env['GTA6_RENDER_SCALE'])" "x=$($s[2])"
     }
+    # Render scale clicked after a mode chosen in F1: that very size, in this start and in the next, where nothing is clicked.
+    foreach ($was in 'balanced', 'ultraperformance') { foreach ($s in @('high', '0.75'), @('medium', '0.58')) { foreach ($mode in $modes.Keys) {
+        & $clear
+        [IO.File]::WriteAllText($file, "VICTORY_MENU_DLSS=$was`r`n")
+        foreach ($clicked in $true, $false) {
+            $handed = (Resolve-LauncherPlayLaunch -SettingsPath $file -Mode $mode -RenderScale $s[0] -RenderScaleChangedInSession $clicked).Env['GTA6_RENDER_SCALE']
+            $case = @{ File = [IO.File]::ReadAllText($file).Trim(); Ini = 'upscaler_mode = default'; Env = @{}; Scale = $handed }
+            if ($handed) { $case.Env.GTA6_RENDER_SCALE = $handed }
+            Test-Same "mode $mode, $(if ($clicked) { 'this start' } else { 'the next' }): $was in F1, then $($s[0]) in the launcher" "scale=$((Get-Game (Invoke-Start $play $mode $case)).scale)" "scale=$($s[1])"
+        }
+    } } }
     # What the window shows of a row: the file's line, else what F1 left in settings.ini, else the default.
     foreach ($s in @('', 'quality', 'quality'), @('VICTORY_MENU_DLSS=balanced', 'quality', 'balanced'), @('VICTORY_MENU_DLSS=', 'quality', 'default'), @('XIAOHU_HDR=1', 'default', 'default'), @('', 'sharp', 'default')) {
         & $put $file $s[0]

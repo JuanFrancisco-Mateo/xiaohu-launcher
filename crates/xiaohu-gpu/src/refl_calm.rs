@@ -976,6 +976,8 @@ pub(crate) fn after(
     let Some((textures, read, follows)) = turn(&host.device, target, size, crate::frame::current(), ours_in, mode) else {
         return false;
     };
+    // Behind a cut of a mod's camera the last frame shows another place.
+    let follows = follows && !crate::dlss::editor_cut_now();
     let write = 1 - read;
     let quick = pass.set == Set::Quick;
     // What a pass only reads: the plain set does it through unordered access.

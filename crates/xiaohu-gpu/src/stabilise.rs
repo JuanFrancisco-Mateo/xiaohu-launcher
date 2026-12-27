@@ -349,7 +349,7 @@ fn may_record(device: &ID3D12Device) -> bool {
 
 /// Makes the pass on a thread that records nothing. Whether it is there;
 /// nothing is made on a device that is lost.
-fn make_beside(device: &ID3D12Device) -> bool {
+pub(crate) fn make_beside(device: &ID3D12Device) -> bool {
     crate::device::host_device_removed_reason(device).is_none()
         && pass(device).and_then(|pass| pass.pipeline(device)).is_some()
 }

@@ -46,8 +46,10 @@ pub struct KnownBuild {
     pub rr_shadow_patches: &'static [CodePatch],
 }
 
-/// Shadow-only denoiser-bypass sites (NOP the two RT shadow-mask denoiser calls
-/// so lighting reads the raw traced shadow mask for DLSS Ray Reconstruction).
+/// Shadow-only denoiser-bypass sites: the two calls of the RT shadow-mask
+/// denoiser. Left out, lighting reads the raw traced shadow mask for DLSS Ray
+/// Reconstruction. `write` leaves them out for good; the run aims them at a gate
+/// instead, which leaves them out only while Ray Reconstruction works.
 const RR_SHADOW_PATCHES: &[CodePatch] = &[
     CodePatch {
         name: "shadows: denoise stage bypassed (primary mask)",
@@ -181,6 +183,14 @@ pub enum RrPatchOutcome {
     Failed { name: &'static str, rva: usize, error: String },
 }
 
+/// Where the direct call `code` (`e8` and a 32-bit displacement) at `rva` goes.
+pub fn call_target(rva: usize, code: &[u8]) -> Option<usize> {
+    let &[0xe8, a, b, c, d] = code else {
+        return None;
+    };
+    rva.checked_add(5)?.checked_add_signed(i32::from_le_bytes([a, b, c, d]) as isize)
+}
+
 /// Returns `Ok(())` if every site in `sites` lies within `image` and holds its exact
 /// expected `expect` bytes, or `Err((name, rva))` for the first mismatch.
 pub fn verify_rr_patches(image: &[u8], sites: &[CodePatch]) -> Result<(), (&'static str, usize)> {
@@ -267,6 +277,18 @@ mod tests {
                 assert_eq!(p.expect.len(), p.write.len(), "{}", p.name);
             }
         }
+    }
+
+    /// Both calls name one function, so one gate can stand for the two.
+    #[test]
+    fn the_rr_shadow_sites_call_one_function() {
+        for build in KNOWN_BUILDS {
+            let called = build.rr_shadow_patches.iter().map(|p| call_target(p.rva, p.expect));
+            assert_eq!(called.collect::<Vec<_>>(), vec![Some(0x142_a430); 2], "{}", build.label);
+        }
+        assert_eq!(call_target(0x100, &[0xe8, 0xfb, 0xff, 0xff, 0xff]), Some(0x100));
+        assert_eq!(call_target(0x100, &[0xe9, 0, 0, 0, 0]), None);
+        assert_eq!(call_target(0x100, &[0xe8, 0, 0, 0]), None);
     }
 
     #[test]

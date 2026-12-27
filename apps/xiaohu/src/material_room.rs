@@ -46,6 +46,15 @@ const SLAB_ASKED: usize = 0xA94_3918;
 const LAYOUT: usize = 0xCC_8170;
 // push r15, r14, r13.
 const LAYOUT_ENTRY: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+static ENTRIES: [(usize, &[u8]); 2] = [(SLABS, &SLABS_ENTRY), (LAYOUT, &LAYOUT_ENTRY)];
+
+/// The entries [`install`] hooks, whose code has to be the title's. Not
+/// `layout`'s where the boot pool guard, on by default and placed first, has
+/// its detour there (`guarded`): the detour calls [`before_layout`].
+fn entries(guarded: bool) -> &'static [(usize, &'static [u8])] {
+    if guarded { &ENTRIES[..1] } else { &ENTRIES }
+}
+
 /// In `sizes`, u32 each: KiB of the one buffer and of each of the two buffers
 /// before the pool, records behind it, KiB of the pool.
 const SIZES_AT: usize = 0x10;
@@ -187,14 +196,24 @@ fn pool_kib(room: Room, sizes: Sizes, records: usize, record: usize, size: u64) 
     sizes.pool_kib.saturating_add(more).min(most).max(sizes.pool_kib)
 }
 
-/// Before `layout` runs, with its registers: RCX is `sizes`, the caller's
-/// own copy on its stack.
+/// Before `layout` runs, with its registers: RCX is `sizes`.
 unsafe extern "C" fn laying(regs: *mut Regs) {
+    // SAFETY: the thunk's saved registers, those of the title's call.
+    unsafe { before_layout((*regs).rcx as usize) };
+}
+
+/// Before `layout(sizes, ..)` runs: gives the pool its size. Changes nothing
+/// where none is asked for.
+///
+/// # Safety
+/// `sizes` is the first argument of the title's call, the caller's own copy
+/// on its stack.
+pub(crate) unsafe fn before_layout(sizes: usize) {
     let Some(plan) = PLAN.get() else { return };
-    // SAFETY: the thunk's saved registers; `sizes` is alive for the call and
-    // its caller's to write; the slab's size is a global set before.
+    // SAFETY: `sizes` is alive for the call and its caller's to write; the
+    // slab's size is a global set before.
     unsafe {
-        let at = ((*regs).rcx as usize + SIZES_AT) as *mut Sizes4;
+        let at = (sizes + SIZES_AT) as *mut Sizes4;
         let [one_kib, each_of_two_kib, records, own] = at.read_unaligned();
         let sizes = Sizes { one_kib, each_of_two_kib, records, pool_kib: own };
         let size = ((plan.base + plan.pool.region_size) as *const u64).read_volatile();
@@ -237,10 +256,11 @@ pub(crate) unsafe fn install(hash: &str, base: usize) {
     };
     BASE.store(base, Relaxed);
     let Some(room) = room else { return };
+    let guarded = crate::hooks::boot_pools_init_hooked();
     // SAFETY: mapped code of the build above.
     let known = READS
         .iter()
-        .chain(&[(SLABS, &SLABS_ENTRY[..]), (LAYOUT, &LAYOUT_ENTRY[..])])
+        .chain(entries(guarded))
         .all(|(at, code)| unsafe { std::slice::from_raw_parts((base + at) as *const u8, code.len()) == *code });
     if !known {
         tracing::warn!("material pool: unexpected code, the title's own size is kept");
@@ -250,7 +270,9 @@ pub(crate) unsafe fn install(hash: &str, base: usize) {
     // The layout first: alone it only gives the pool what lies unused.
     // SAFETY: whole instructions at the start of two functions, compared
     // above, that no branch enters; no title thread runs yet.
-    if let Err(e) = unsafe { xiaohu_loader::callhook::hook_entry(base + LAYOUT, &LAYOUT_ENTRY, laying) } {
+    if !guarded
+        && let Err(e) = unsafe { xiaohu_loader::callhook::hook_entry(base + LAYOUT, &LAYOUT_ENTRY, laying) }
+    {
         tracing::warn!("material pool: the title's own size is kept: {e:#}");
         return;
     }
@@ -392,6 +414,27 @@ mod tests {
         let mut other = [1, 2, 3, 4, 4096, 7168, 20_000, 19 * 1024];
         run(&mut other);
         assert_eq!(other[7], 19 * 1024);
+        // The same out of the boot pool guard's detour.
+        let mut guarded = [1u32, 2, 3, 4, 4096, 7168, 20_000, 18 * 1024];
+        // SAFETY: sizes of the test's own.
+        unsafe { before_layout(guarded.as_mut_ptr() as usize) };
+        assert_eq!(guarded, sizes);
+    }
+
+    /// The guard's detour lies over the entry of `layout`: that is not
+    /// compared then, and nothing that is compared lies under it.
+    #[test]
+    fn the_boot_pool_guard_does_not_keep_the_pool_small() {
+        let guard = xiaohu_game::hooks::hooks(xiaohu_game::KNOWN_BUILDS[0].blake3).unwrap().boot_pool_guard.unwrap();
+        assert_eq!(guard.pools_init.rva, LAYOUT);
+        assert!(guard.pools_init.entry.starts_with(&LAYOUT_ENTRY));
+        let places = |guarded: bool| entries(guarded).iter().map(|e| e.0).collect::<Vec<_>>();
+        assert_eq!(places(false), [SLABS, LAYOUT]);
+        assert_eq!(places(true), [SLABS]);
+        let detour = LAYOUT..LAYOUT + guard.pools_init.entry.len();
+        for (at, code) in READS.iter().chain(entries(true)) {
+            assert!(at + code.len() <= detour.start || *at >= detour.end, "{at:#x}");
+        }
     }
 
     #[test]

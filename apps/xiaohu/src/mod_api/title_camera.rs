@@ -1,4 +1,12 @@
 //! World-camera input and viewport copies, matched to a measured scene draw.
+#[path = "title_camera_cull.rs"]
+mod cull;
+#[path = "title_camera_dof.rs"]
+mod dof;
+#[path = "title_camera_hair.rs"]
+mod hair;
+#[path = "title_camera_idle.rs"]
+mod idle;
 use super::view_epoch;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use xiaohu_core::mod_api::{PRE_VIEW, TITLE_CAMERA, ViewPose, valid_view_pose};
@@ -8,6 +16,7 @@ const BYTES: usize = 0x730;
 #[derive(Clone, Copy)]
 struct Record([u32; BYTES / 4]);
 #[repr(C, align(16))]
+#[derive(Clone, Copy)]
 struct Transform([[f32; 4]; 4]);
 
 impl Record {
@@ -93,7 +102,29 @@ impl CameraFrame {
     }
 }
 
+fn with_widened_fov(mut pose: ViewPose) -> ViewPose {
+    if xiaohu_hle::fov::viewport_hook_thunk() != 0 {
+        pose[12] = xiaohu_hle::fov::peek_widened(pose[12]);
+    }
+    pose
+}
+
+/// The editor's camera in place of `native`, a view record of the title: only where
+/// that is the camera the main view was last drawn with.
 fn requested(native: ViewPose) -> Option<(ViewPose, u64)> {
+    requested_by(native, xiaohu_gpu::title_camera_pose)
+}
+
+/// The editor's camera in place of `native`, the camera the title makes its main view
+/// from, wherever that stands.
+fn requested_main(native: ViewPose) -> Option<(ViewPose, u64)> {
+    requested_by(native, xiaohu_gpu::title_main_camera_pose)
+}
+
+fn requested_by(
+    native: ViewPose,
+    ask: fn(u64, u64, ViewPose) -> Option<ViewPose>,
+) -> Option<(ViewPose, u64)> {
     if !TITLE_CAMERA.load(Ordering::Acquire) || !PRE_VIEW.active() {
         return None;
     }
@@ -101,45 +132,91 @@ fn requested(native: ViewPose) -> Option<(ViewPose, u64)> {
     if epoch == 0 {
         return None;
     }
-    let pose = xiaohu_gpu::title_camera_pose(xiaohu_gpu::editor_view_frame(), epoch, native)?;
+    let pose = ask(xiaohu_gpu::editor_view_frame(), epoch, native)?;
     Some((pose, epoch))
+}
+
+/// The title's main viewport (a pointer, made once at `0x140654b10`). The only caller
+/// of the function that holds the viewport call and the interior lookup, `0x140a81b24`,
+/// hands over this one.
+const MAIN_VIEWPORT: usize = 0x0a94_d9f0;
+
+fn is_main_viewport(base: usize, object: *const u8) -> bool {
+    // SAFETY: a global of the hash-verified image mapped at `base`.
+    !object.is_null()
+        && unsafe { ((base + MAIN_VIEWPORT) as *const usize).read_volatile() } == object as usize
+}
+
+fn pose_received(a: &ViewPose, b: &ViewPose) -> bool {
+    a[..9]
+        .iter()
+        .zip(&b[..9])
+        .all(|(x, y)| (x - y).abs() < 0.0005)
+        && a[9..12]
+            .iter()
+            .zip(&b[9..12])
+            .all(|(x, y)| (x - y).abs() < 0.005)
+        && (a[12] - b[12]).abs() < 0.01
 }
 
 unsafe extern "system" fn make_viewport(object: *mut u8, source: *const CameraFrame) -> usize {
     let passthrough: unsafe extern "system" fn(*mut u8, *const CameraFrame) -> usize =
         unsafe { std::mem::transmute(VIEWPORT_PASSTHROUGH.load(Ordering::Acquire)) };
     if !TITLE_CAMERA.load(Ordering::Acquire) || !PRE_VIEW.active() {
+        if cull::has_active_cut_state() {
+            let mut local = unsafe { source.read() };
+            let native = local.native().map(with_widened_fov);
+            if cull::mark_cut_on_exit(&mut local, native) {
+                return unsafe { passthrough(object, &local) };
+            }
+        } else {
+            cull::clear_cut_tick();
+        }
         return unsafe { passthrough(object, source) };
     }
     let base = BASE.load(Ordering::Acquire);
     let original: unsafe extern "system" fn(*mut u8, *const CameraFrame) -> usize =
         unsafe { std::mem::transmute(base + 0x874e80) };
     let mut local = unsafe { source.read() };
-    let native = local.native().map(|mut pose| {
-        if xiaohu_hle::fov::viewport_hook_thunk() != 0 {
-            pose[12] = xiaohu_hle::fov::peek_widened(pose[12]);
-        }
-        pose
-    });
-    if let Some((pose, epoch)) = native.and_then(requested)
+    let native = local.native().map(with_widened_fov);
+    let ask = if is_main_viewport(base, object) {
+        requested_main
+    } else {
+        requested
+    };
+    if let Some((pose, epoch)) = native.and_then(ask)
         && local.apply(&pose).is_some()
         && view_epoch() == epoch
     {
+        cull::mark_cut_on_edited(&mut local, pose);
         unsafe { original(object, &local) }
+    } else if cull::mark_cut_on_exit(&mut local, native) {
+        unsafe { passthrough(object, &local) }
     } else {
         unsafe { passthrough(object, source) }
     }
 }
 
 fn edit(record: &mut Record, base: usize) -> bool {
-    let Some((pose, epoch)) = record.native().and_then(requested) else {
+    let Some(rec_native) = record.native() else {
         return false;
     };
+    let Some((pose, epoch)) = requested(rec_native) else {
+        return false;
+    };
+    // If `make_viewport` already wrote `pose` into this record, keep its retail
+    // previous-frame transform, previous FOV, and jitter intact.
+    if pose_received(&rec_native, &pose) {
+        return false;
+    }
     let Some(transform) = Transform::from_pose(&pose) else {
         return false;
     };
+    let prev_pose = cull::prev_edited_for_publish(pose);
+    let prev_transform = Transform::from_pose(&prev_pose).unwrap_or(transform);
+    let keep_prev = u8::from(prev_pose != pose);
     // Both builders use the Windows x64 ABI. The first consumes two aligned,
-    // packed transforms synchronously. Equal transforms reset camera motion.
+    // packed transforms (curr, prev) synchronously; equal transforms reset motion.
     let build: unsafe extern "system" fn(*mut Record, &Transform, &Transform) =
         unsafe { std::mem::transmute(base + 0x875bc0) };
     let project: unsafe extern "system" fn(*mut Record, f32, f32, f32, f32, u8) =
@@ -149,9 +226,13 @@ fn edit(record: &mut Record, base: usize) -> bool {
         record.scalar(0x6d0),
         record.scalar(0x6d4),
     );
+    if keep_prev != 0 {
+        // Retail `0x1451d15d0` keeps `+0x6e8` (prev FOV) when `keep_prev != 0`.
+        record.0[0x6e8 / 4] = prev_pose[12].to_bits();
+    }
     unsafe {
-        build(record, &transform, &transform);
-        project(record, pose[12], aspect, near, far, 1);
+        build(record, &transform, &prev_transform);
+        project(record, pose[12], aspect, near, far, keep_prev);
     }
     if view_epoch() != epoch {
         return false;
@@ -193,7 +274,7 @@ fn resolve_viewport_site(
 
 // Called at attach before title threads run, on a hash-verified image.
 pub(super) fn install(base: usize, size: usize) {
-    if std::env::var("XIAOHU_EDITOR_TITLE_CAMERA").as_deref() != Ok("1") {
+    if !xiaohu_core::mod_api::asked("XIAOHU_EDITOR_TITLE_CAMERA") {
         return;
     }
     const VIEWPORT_SITE: usize = 0x4a24896;
@@ -262,7 +343,7 @@ pub(super) fn install(base: usize, size: usize) {
         (0x875bc0, &[0x48, 0x81, 0xec, 0x88, 0, 0, 0]),
         (0x51d15d0, &[0x56, 0x48, 0x83, 0xec, 0x30]),
     ];
-    if size <= 0x5f40560 {
+    if size <= 0x5f40560 || size <= MAIN_VIEWPORT + 8 {
         tracing::warn!("editor world camera signatures unavailable");
         return;
     }
@@ -314,7 +395,11 @@ pub(super) fn install(base: usize, size: usize) {
             return;
         }
     }
-    TITLE_CAMERA.store(true, Ordering::Release);
+    cull::install(base, size);
+    hair::install(base, size);
+    dof::install(base, size);
+    idle::install(base, size);
+    super::set_title_camera_capability(true);
     tracing::info!(
         chained_fov = passthrough != base + VIEWPORT_TARGET,
         "editor world camera input hooks ready"
@@ -466,5 +551,19 @@ mod tests {
         assert_eq!(arg, 17);
         assert_eq!(OUTER_HITS.load(Ordering::Relaxed), 1);
         assert_eq!(FOV_HITS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn pose_received_matches_already_edited_record_within_tolerance() {
+        let pose = [
+            1., 0., 0., 0., 1., 0., 0., 0., 1., -2395.77, -5669.606, 5.764, 60.0,
+        ];
+        let mut close = pose;
+        close[9] += 0.002;
+        close[12] += 0.005;
+        assert!(pose_received(&pose, &close));
+        let mut moved = pose;
+        moved[9] += 0.05;
+        assert!(!pose_received(&pose, &moved));
     }
 }

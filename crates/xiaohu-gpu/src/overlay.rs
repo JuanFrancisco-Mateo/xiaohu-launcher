@@ -211,6 +211,23 @@ pub fn show_notice(text: impl Into<String>, duration: Duration) {
     put_content(Place::Notice, Content::Notice(text.into()));
 }
 
+/// [`show_notice`] for what is found out before there is a window: waits for one on a thread of its own, and a little
+/// longer, so that the first pictures of the start are over.
+pub fn show_notice_once_seen(text: String, duration: Duration) {
+    const LOOK: Duration = Duration::from_secs(2);
+    const SETTLE: Duration = Duration::from_secs(10);
+    let made = std::thread::Builder::new().name("xiaohu-notice".to_owned()).spawn(move || {
+        while crate::host::shown_window().is_none() {
+            std::thread::sleep(LOOK);
+        }
+        std::thread::sleep(SETTLE);
+        show_notice(text, duration);
+    });
+    if let Err(e) = made {
+        tracing::warn!(error = %e, "no thread to show a notice from");
+    }
+}
+
 /// Hides the active timed on-screen notice immediately.
 pub fn hide_notice() {
     *NOTICE_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1601,7 +1618,21 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{prepare_menu, record};
+
+/// The format of the swap chain's back buffers (0: there are none yet).
+static BACK_FORMAT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The swap chain has back buffers of `format` from now on.
+pub(crate) fn back_buffers_are(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+    BACK_FORMAT.store(format.0, Ordering::Relaxed);
+}
+
+/// The format our panels are drawn into, once there is a swap chain.
+pub(crate) fn back_format() -> Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> {
+    let format = BACK_FORMAT.load(Ordering::Relaxed);
+    (format != 0).then_some(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format))
+}
 
 /// D3D12 presentation of drawn panels:
 /// - `Place::Corner` & `Place::Top`: direct `CopyTextureRegion` (`0.000 ms`, zero shaders/barriers).
@@ -1669,7 +1700,86 @@ float4 ps(V v) : SV_Target {
         texture: Option<(Arc<GlassTexture>, bool)>,
     }
 
-    impl Blitter {
+    /// How the menu's pipeline for one back buffer format stands.
+    #[derive(Clone)]
+    enum Made {
+        UnderWay,
+        There(Arc<GlassPipeline>),
+        Not,
+    }
+
+    /// The menu's pipelines, one for each back buffer format wanted so far. They
+    /// are never made by who records a panel. That is the frame generation's
+    /// pacer or the title's submitting thread, with the lock both present under:
+    /// on 26 Dec 2026 the game stood 5.7 s there at the first F1 of a new version.
+    static PIPELINES: Mutex<Vec<(i32, Made)>> = Mutex::new(Vec::new());
+
+    /// How the pipeline for `format` stands; `None` for the first who asks, who
+    /// has to make it.
+    fn stands(pipelines: &Mutex<Vec<(i32, Made)>>, format: DXGI_FORMAT) -> Option<Made> {
+        let mut all = pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, made)) = all.iter().find(|(of, _)| *of == format.0) {
+            return Some(made.clone());
+        }
+        all.push((format.0, Made::UnderWay));
+        None
+    }
+
+    /// Says how the making of the pipeline for `format` ended.
+    fn ended(pipelines: &Mutex<Vec<(i32, Made)>>, format: DXGI_FORMAT, made: Made) {
+        let mut all = pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = all.iter_mut().find(|(of, _)| *of == format.0) {
+            entry.1 = made;
+        }
+    }
+
+    /// Makes the pipeline for `format` on this thread, with no lock held.
+    fn make_pipeline(device: &ID3D12Device, format: DXGI_FORMAT) {
+        let started = std::time::Instant::now();
+        let made = match GlassPipeline::new(device, format) {
+            Ok(pipeline) => {
+                tracing::info!(
+                    ms = started.elapsed().as_millis() as u64,
+                    format = format.0,
+                    "overlay: the menu's pipeline is made, beside the game"
+                );
+                Made::There(Arc::new(pipeline))
+            }
+            Err(e) => {
+                tracing::warn!(?e, "overlay: glass alpha-blitter unavailable, using opaque copy fallback");
+                Made::Not
+            }
+        };
+        ended(&PIPELINES, format, made);
+    }
+
+    /// Makes the menu's pipeline for back buffers of `format` now, on the calling
+    /// thread, if nobody has or does.
+    pub(crate) fn prepare_menu(device: &ID3D12Device, format: DXGI_FORMAT) {
+        if stands(&PIPELINES, format).is_none() {
+            make_pipeline(device, format);
+        }
+    }
+
+    /// The menu's pipeline for back buffers of `format` for a thread that must not
+    /// wait: the first call begins it on a thread of its own.
+    fn pipeline_beside(device: &ID3D12Device, format: DXGI_FORMAT) -> Made {
+        if let Some(made) = stands(&PIPELINES, format) {
+            return made;
+        }
+        let its_device = device.clone();
+        let spawned = std::thread::Builder::new()
+            .name("xiaohu-menu-pipeline".into())
+            .spawn(move || make_pipeline(&its_device, format));
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "overlay: no thread to make the menu's pipeline; the menu is shown opaque");
+            ended(&PIPELINES, format, Made::Not);
+            return Made::Not;
+        }
+        Made::UnderWay
+    }
+
+    impl GlassPipeline {
         fn new(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Self> {
             use windows::core::s;
             let vs = crate::host::compile(BLIT_HLSL, s!("vs"), s!("vs_5_1"))?;
@@ -1709,10 +1819,12 @@ float4 ps(V v) : SV_Target {
                 let _igc = crate::intelgen::igc_lock();
                 let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
                 crate::host::name(&pso, || "layer: the menu's picture".to_owned());
-                Ok(Self { pipeline: Arc::new(GlassPipeline { root, pso, format }), texture: None })
+                Ok(Self { root, pso, format })
             }
         }
+    }
 
+    impl Blitter {
         /// The texture for a picture of this size and format, and whether a
         /// list has filled it. Another size or format gets a new one.
         fn texture(
@@ -1925,6 +2037,8 @@ float4 ps(V v) : SV_Target {
         blitter: Option<Blitter>,
         /// The back buffer format no blitter could be made or used for.
         blitter_failed: Option<DXGI_FORMAT>,
+        /// Drawn opaque, as its pipeline is still being made for this format.
+        waits_for: Option<DXGI_FORMAT>,
         inset: u32,
     }
 
@@ -1961,9 +2075,8 @@ float4 ps(V v) : SV_Target {
     /// The place's state for `output`: as it was if it was drawn for the same,
     /// else with the panel to draw again.
     ///
-    /// The blitter stays. It depends on the format alone, and while a window
-    /// is resized every frame is another output: made anew, its two shaders
-    /// were compiled on the presenting thread for each of them.
+    /// The blitter stays: it depends on the format alone, and while a window is
+    /// resized every frame is another output.
     fn drawn_for(drawn: &mut Option<Drawn>, output: Output) -> &mut Drawn {
         let d = drawn.get_or_insert_with(|| Drawn {
             output,
@@ -1974,6 +2087,7 @@ float4 ps(V v) : SV_Target {
             alpha_blend: false,
             blitter: None,
             blitter_failed: None,
+            waits_for: None,
             inset: 0,
         });
         if d.output != output {
@@ -1993,27 +2107,41 @@ float4 ps(V v) : SV_Target {
             self.number = 0;
             self.uploaded_number = 0;
             self.alpha_blend = false;
+            self.waits_for = None;
             self.inset = 0;
         }
 
-        /// Whether there is a blitter for back buffers of `format`, made here if not.
-        fn blitter_ready(&mut self, device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+        /// Whether there is a blitter for back buffers of `format`; `made`: how its
+        /// pipeline stands, asked where there is none.
+        fn blitter_ready(&mut self, format: DXGI_FORMAT, made: impl FnOnce() -> Made) -> bool {
             if self.blitter_failed == Some(format) {
                 return false;
             }
             if self.blitter.as_ref().is_some_and(|b| b.pipeline.format == format) {
                 return true;
             }
-            match Blitter::new(device, format) {
-                Ok(blitter) => {
-                    self.blitter = Some(blitter);
+            self.waits_for = None;
+            match made() {
+                Made::There(pipeline) => {
+                    self.blitter = Some(Blitter { pipeline, texture: None });
                     true
                 }
-                Err(e) => {
-                    tracing::warn!(?e, "overlay: glass alpha-blitter unavailable, using opaque copy fallback");
+                Made::UnderWay => {
+                    self.waits_for = Some(format);
+                    false
+                }
+                Made::Not => {
                     self.blitter_failed = Some(format);
                     false
                 }
+            }
+        }
+
+        /// A panel shown opaque for want of its pipeline is drawn again once that
+        /// is there.
+        fn look_for_pipeline(&mut self, made: impl FnOnce(DXGI_FORMAT) -> Made) {
+            if self.waits_for.is_some_and(|format| !matches!(made(format), Made::UnderWay)) {
+                self.draw_again();
             }
         }
 
@@ -2097,6 +2225,10 @@ float4 ps(V v) : SV_Target {
             if !SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
+            // Only the menu, which somebody opened, stays over a picture a mod films.
+            if place != Place::Middle && xiaohu_core::mod_api::picture_filmed() {
+                continue;
+            }
             if place == Place::Notice {
                 let expired = super::NOTICE_DEADLINE
                     .lock()
@@ -2137,6 +2269,7 @@ float4 ps(V v) : SV_Target {
         let (bx, by, bw, bh) = bounds;
         let output = (width, height, format.0, sq, bounds, texel);
         let d = drawn_for(&mut drawn, output);
+        d.look_for_pipeline(|format| pipeline_beside(&host.device, format));
 
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |content: &Content| {
@@ -2173,7 +2306,8 @@ float4 ps(V v) : SV_Target {
                 return None;
             };
             // Lazily initialize alpha-blitter ONLY for Place::Middle (settings menu).
-            let use_blitter = picture.alpha_blend && d.blitter_ready(&host.device, format);
+            let use_blitter =
+                picture.alpha_blend && d.blitter_ready(format, || pipeline_beside(&host.device, format));
             let (texel, format) = if use_blitter {
                 glass_layout(texel, format, super::menu_whole_alpha())
             } else {
@@ -2311,11 +2445,12 @@ float4 ps(V v) : SV_Target {
             let output = |squeeze: u32, format: DXGI_FORMAT| -> Output {
                 (1920, 1080, format.0, (4096, squeeze), (0, 0, 1920, 1080), Texel::Rgba8)
             };
+            let made = |format| Made::There(Arc::new(GlassPipeline::new(&device, format).expect("pipeline")));
             let mut drawn: Option<Drawn> = None;
 
             // A frame with the menu, its list sent and not yet run.
             let d = drawn_for(&mut drawn, output(4096, FORMAT));
-            assert!(d.blitter_ready(&device, FORMAT));
+            assert!(d.blitter_ready(FORMAT, || made(FORMAT)));
             (d.number, d.uploaded_number) = (7, 7);
             let blitter = d.blitter.as_mut().expect("made above");
             let (texture, filled) = blitter.texture(&device, 64, 32, FORMAT).expect("texture");
@@ -2332,7 +2467,7 @@ float4 ps(V v) : SV_Target {
             // The window's shape changes: the panel is drawn again, with the same pipeline.
             let d = drawn_for(&mut drawn, output(4000, FORMAT));
             assert_eq!((d.number, d.uploaded_number), (0, 0));
-            assert!(d.blitter_ready(&device, FORMAT));
+            assert!(d.blitter_ready(FORMAT, || panic!("it is there")));
             let blitter = d.blitter.as_mut().expect("kept");
             assert!(std::ptr::eq(Arc::as_ptr(&blitter.pipeline), pipeline.as_ptr()), "not made anew");
             let (next, filled) = blitter.texture(&device, 64, 31, FORMAT).expect("texture");
@@ -2341,12 +2476,41 @@ float4 ps(V v) : SV_Target {
 
             // Another format takes another pipeline; the list in the air still has its own.
             let d = drawn_for(&mut drawn, output(4000, OTHER));
-            assert!(d.blitter_ready(&device, OTHER));
+            assert!(d.blitter_ready(OTHER, || made(OTHER)));
             assert!(pipeline.upgrade().is_some());
 
             // The card has run it.
             drop(held);
             assert!(pipeline.upgrade().is_none() && read.upgrade().is_none());
+        }
+
+        /// The thread that records the menu never makes its pipeline: opaque until
+        /// it is there, then drawn once more.
+        #[test]
+        fn the_menu_is_opaque_until_its_pipeline_is_there_and_nobody_waits() {
+            const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+            let pipelines = Mutex::new(Vec::new());
+            assert!(stands(&pipelines, FORMAT).is_none(), "the first one makes it");
+            let asked = |format| stands(&pipelines, format).expect("begun already");
+            assert!(matches!(asked(FORMAT), Made::UnderWay));
+
+            let mut drawn: Option<Drawn> = None;
+            let output: Output = (1920, 1080, FORMAT.0, (4096, 4096), (0, 0, 1920, 1080), Texel::Rgba8);
+            let d = drawn_for(&mut drawn, output);
+            assert!(!d.blitter_ready(FORMAT, || asked(FORMAT)));
+            d.number = 7;
+            d.look_for_pipeline(asked);
+            assert_eq!((d.number, d.blitter_failed), (7, None), "shown as it is, and not given up");
+
+            // (It ended without one, which needs no device.)
+            ended(&pipelines, FORMAT, Made::Not);
+            d.look_for_pipeline(asked);
+            assert_eq!(d.number, 0, "drawn again");
+            assert!(!d.blitter_ready(FORMAT, || asked(FORMAT)));
+            assert_eq!(d.blitter_failed, Some(FORMAT));
+            d.number = 8;
+            d.look_for_pipeline(|_| panic!("nothing is waited for"));
+            assert_eq!(d.number, 8);
         }
 
         #[test]

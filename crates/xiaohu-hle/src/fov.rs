@@ -142,7 +142,7 @@ fn play_only() -> bool {
 fn current_view(held: Option<FovView>) -> Option<FovView> {
     // (Asked either way, for the log.)
     let behind = || vehicle::play_stands_behind() || !play_only();
-    let state = vehicle::gameplay_state();
+    let state = vehicle::gameplay_state_in_title();
     view_now(state, crate::firstperson::in_view, held, behind)
 }
 

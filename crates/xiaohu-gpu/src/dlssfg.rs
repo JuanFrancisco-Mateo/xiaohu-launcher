@@ -3224,7 +3224,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     crate::moment::note_camera(|| CAMERA_SOURCE.get().and_then(|read| read()));
     // Streamline's frame generation (`crate::slfg`), Frame Warp (`crate::framewarp`)
     // and DLSS 5 (`crate::dlss_nr`) read the same depth/camera copies.
-    if !generation_reads_inputs() && !crate::dlss_nr::needs_inputs() {
+    // A mod's own depth of field too (`crate::mod_depth`).
+    if !generation_reads_inputs() && !crate::dlss_nr::needs_inputs() && !crate::mod_depth::needs_inputs() {
         return;
     }
     let _zone = xiaohu_tracy::zone!("frame generation: copy the frame's inputs");
@@ -7847,6 +7848,12 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
+                // Ahead of the read-back, so a saved frame has in it what the
+                // mods draw (`XIAOHU_CAPTURE_OVERLAY`).
+                if MODS && shown == Shown::Kept {
+                    to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
+                    notification = host.mod_present(frame, &back, list, index, chain);
+                }
                 if let Some(cap) = pending_capture.as_mut()
                     && cap.after_overlay
                     && let Some(cap_frame) = cap.frame.take()
@@ -7859,7 +7866,6 @@ impl Presenting {
                     async_post = res.record(&host.device, list, &back);
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
-                if MODS && shown == Shown::Kept { notification = host.mod_present(frame, &back, list, index, chain); }
             }
             display
         });
@@ -9495,7 +9501,7 @@ pub(crate) fn present<const MODS: bool>(
                 },
                 each,
                 stamped_cum: stamp.and_then(|stamp| stamp.mouse),
-                aim: crate::framewarp::frame_aim(&view.to_world, reset, stamp),
+                aim: crate::framewarp::frame_aim(&view.to_world, reset || crate::draw::camera_override::edits(), stamp),
             })
         } else {
             None
@@ -12584,6 +12590,37 @@ pub(crate) fn nr_inputs() -> Option<crate::dlss_nr::NrInputs> {
     })
 }
 
+/// The inputs of the frame last submitted for a mod (`crate::mod_depth`),
+/// asked before the present takes them. They stay for frame generation.
+pub(crate) fn mod_inputs() -> Option<crate::mod_depth::Shown> {
+    let submitted = held(&SUBMITTED);
+    let inputs = submitted.as_ref()?;
+    if !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
+        return None;
+    }
+    let [a, b] = inputs.planes;
+    let (near, far) = (a.min(b), a.max(b).min(1e6));
+    if !(near > 0.0 && far > near && inputs.fov > 0.01 && inputs.fov < 3.1) {
+        return None;
+    }
+    Some(crate::mod_depth::Shown {
+        copies: inputs.copies.clone(),
+        render: inputs.render,
+        near,
+        far,
+        fov: inputs.fov,
+        inverted: inputs.depth_inverted,
+        begun: inputs.begun,
+    })
+}
+
+/// No mod reads the inputs any more: as [`nr_let_go`].
+pub(crate) fn mod_let_go() {
+    if !generation_reads_inputs() && !crate::dlss_nr::needs_inputs() {
+        forget_inputs();
+    }
+}
+
 /// DLSS 5 is done with the inputs: with nothing else that reads them, their
 /// textures go.
 pub(crate) fn nr_let_go() {
@@ -12609,7 +12646,9 @@ pub(crate) fn take_warp_inputs() -> Option<crate::framewarp::PresentInputs> {
         camera: crate::framewarp::DrawnCamera {
             render: inputs.render,
             depth_inverted: inputs.depth_inverted,
-            reset: inputs.reset,
+            // The input turns the title's camera, not the one a mod has put
+            // in its place.
+            reset: inputs.reset || crate::draw::camera_override::edits(),
             to_world: view.to_world,
             to_clip: view.to_clip,
         },

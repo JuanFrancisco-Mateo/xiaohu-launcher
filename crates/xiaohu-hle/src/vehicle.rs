@@ -482,8 +482,8 @@ unsafe fn hold(ac: u64, h: f32, p: f32) {
 }
 
 /// The title is in play: no front end, pause, shop menu or map, and a local player.
-pub(crate) fn in_play(base: usize) -> bool {
-    if crate::mapmouse::is_map_active() || crate::mousehook::is_menu_or_paused() {
+fn in_play<const SAFE: bool>(base: usize) -> bool {
+    if crate::mapmouse::is_map_active() || crate::mousehook::menu_or_paused::<SAFE>() {
         return false;
     }
     // SAFETY: `.data` globals of the 1.0.2.1 image.
@@ -573,7 +573,9 @@ pub(crate) unsafe fn fade_covers_nothing(base: usize) -> bool {
     }
 }
 
-unsafe fn seat_in(base: usize) -> Seat {
+/// (`SAFE`: with it for a thread of ours, which the title does not wait for
+/// when it lets the player or the vehicle go.)
+unsafe fn seat_in<const SAFE: bool>(base: usize) -> Seat {
     // SAFETY: the 1.0.2.1 image's local player, then its entity state,
     // each pointer checked before it is read through.
     unsafe {
@@ -581,11 +583,13 @@ unsafe fn seat_in(base: usize) -> Seat {
         if !ptr_ok(player) {
             Seat::None
         } else {
-            let handle = ((player + 0x9c) as *const u32).read_unaligned();
-            match vehicle_ped_is_in::<false>(base, player, handle) {
+            let Some(handle) = peek::<SAFE, u32>(player + 0x9c) else {
+                return Seat::None;
+            };
+            match vehicle_ped_is_in::<SAFE>(base, player, handle) {
                 None => Seat::None,
-                Some(veh) if is_driver_of::<false>(base, veh, player) => {
-                    classify_driver_seat(vehicle_model_type::<false>(veh))
+                Some(veh) if is_driver_of::<SAFE>(base, veh, player) => {
+                    classify_driver_seat(vehicle_model_type::<SAFE>(veh))
                 }
                 Some(_) => Seat::Passenger,
             }
@@ -599,7 +603,7 @@ unsafe fn seat_in(base: usize) -> Seat {
 /// `base` is the mapped 1.0.2.1 image.
 pub(crate) unsafe fn rides(base: usize) -> bool {
     // SAFETY: the caller's.
-    unsafe { seat_in(base) != Seat::None }
+    unsafe { seat_in::<true>(base) != Seat::None }
 }
 
 /// The image whose state may be read (0: none, or not build 1.0.2.1).
@@ -658,12 +662,23 @@ unsafe fn player_and_another_camera(base: usize) -> [bool; 2] {
 }
 
 /// Read-only gameplay and vehicle snapshot for adaptive triggers & trigger trace.
+/// For any thread.
 pub fn gameplay_state() -> GameplayState {
+    gameplay_state_as::<true>()
+}
+
+/// [`gameplay_state`] for the title's own camera work, every frame: without the
+/// calls into the kernel.
+pub(crate) fn gameplay_state_in_title() -> GameplayState {
+    gameplay_state_as::<false>()
+}
+
+fn gameplay_state_as<const SAFE: bool>() -> GameplayState {
     let base = telemetry_base();
     if base == 0 {
         return GameplayState::default();
     }
-    let playing = in_play(base);
+    let playing = in_play::<SAFE>(base);
     if !playing {
         return GameplayState {
             valid: true,
@@ -674,7 +689,7 @@ pub fn gameplay_state() -> GameplayState {
     }
     // SAFETY: `base` is verified build 1.0.2.1; every pointer read inside is validated.
     unsafe {
-        let seat = seat_in(base);
+        let seat = seat_in::<SAFE>(base);
         let (cinematic, _) = cinematic_camera_active_in(base);
         GameplayState {
             valid: true,
@@ -794,13 +809,13 @@ pub fn seat() -> Seat {
     let seat = if base == 0 {
         reason = "hook_not_installed";
         Seat::None
-    } else if !in_play(base) {
+    } else if !in_play::<true>(base) {
         reason = "not_in_play";
         Seat::None
     } else if !seat_trace() {
         reason = "in_play";
         // SAFETY: BASE identifies the verified title build.
-        unsafe { seat_in(base) }
+        unsafe { seat_in::<true>(base) }
     } else {
         // SAFETY: the 1.0.2.1 image's local player, then its entity state,
         // each pointer checked before it is read through.
@@ -810,16 +825,17 @@ pub fn seat() -> Seat {
                 reason = "invalid_local_player";
                 Seat::None
             } else {
-                ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in::<false>(base, player, ped_handle) {
+                // (0 is no ped's: a player that is gone meanwhile sits nowhere.)
+                ped_handle = peek::<true, u32>(player + 0x9c).unwrap_or(0);
+                match vehicle_ped_is_in::<true>(base, player, ped_handle) {
                     None => {
                         reason = "no_vehicle_component_or_invalid_ped_handle";
                         Seat::None
                     }
                     Some(veh) => {
-                        vehicle_handle = ((veh + 0x9c) as *const u32).read_unaligned();
-                        veh_type = vehicle_model_type::<false>(veh);
-                        if is_driver_of::<false>(base, veh, player) {
+                        vehicle_handle = peek::<true, u32>(veh + 0x9c).unwrap_or(0);
+                        veh_type = vehicle_model_type::<true>(veh);
+                        if is_driver_of::<true>(base, veh, player) {
                             reason = "driver";
                             classify_driver_seat(veh_type)
                         } else {
@@ -891,7 +907,7 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
 pub fn is_cinematic_camera_active() -> bool {
     static LAST: AtomicBool = AtomicBool::new(false);
     let base = BASE.load(Ordering::Acquire);
-    let (active, director) = if base == 0 || !in_play(base) {
+    let (active, director) = if base == 0 || !in_play::<true>(base) {
         (false, "inactive")
     } else {
         // SAFETY: `BASE` is set only for build 1.0.2.1; all director globals lie in `.data`.
@@ -1126,19 +1142,19 @@ unsafe fn vehicle_model_type<const SAFE: bool>(veh: u64) -> Option<u32> {
 /// `base` must point to a validated build 1.0.2.1 image (or synthetic test arena
 /// covering `.data` slots `LOCAL_PLAYER` and `PED_COMP_*`).
 unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
-    // SAFETY: caller guarantees `base` has valid `.data` slots; all dereferenced
-    // pointers pass `ptr_ok`, entity type, and `elem_size` bounds checks.
+    // SAFETY: caller guarantees `base` has valid `.data` slots; the rest is read
+    // through the kernel, as the title may let the player go meanwhile.
     unsafe {
         let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+        if !ptr_ok(player) || peek::<true, u8>(player + 0x30)? != ENTITY_TYPE_PED {
             return None;
         }
-        let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
-        let (comp, elem_size) = ped_comp_with_size::<false>(base, ped_handle, PED_COMP_WEAPON)?;
+        let ped_handle = peek::<true, u32>(player + 0x9c)?;
+        let (comp, elem_size) = ped_comp_with_size::<true>(base, ped_handle, PED_COMP_WEAPON)?;
         if elem_size < PED_WEAPON_HASH_OFF + 4 {
             return None;
         }
-        Some(((comp + PED_WEAPON_HASH_OFF) as *const u32).read_unaligned())
+        peek::<true, u32>(comp + PED_WEAPON_HASH_OFF)
     }
 }
 
@@ -1148,7 +1164,7 @@ unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
 /// through the kernel. Only the wheel/zoom binding requests this lookup.
 pub(crate) fn binoculars_equipped() -> bool {
     let base = BASE.load(Ordering::Acquire);
-    if base == 0 || !in_play(base) {
+    if base == 0 || !in_play::<true>(base) {
         return false;
     }
     fn read<const N: usize>(addr: u64) -> Option<[u8; N]> {
@@ -1187,7 +1203,7 @@ pub(crate) fn binoculars_equipped() -> bool {
 /// `0x4b` (`+0x1714`), or `None` when out of play or on unsupported builds.
 pub fn equipped_weapon_hash() -> Option<u32> {
     let base = BASE.load(Ordering::Acquire);
-    if base == 0 || !in_play(base) {
+    if base == 0 || !in_play::<true>(base) {
         return None;
     }
     // SAFETY: `BASE` is set only for build 1.0.2.1 and `in_play` verified active gameplay.
@@ -1592,6 +1608,16 @@ mod tests {
             assert_eq!(equipped_weapon_hash_in(base), Some(WEAPON_UNARMED_HASH));
             write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, 0xd5dc_4865);
             assert_eq!(equipped_weapon_hash_in(base), Some(0xd5dc_4865));
+            // On foot, read either way.
+            assert_eq!([seat_in::<true>(base), seat_in::<false>(base)], [Seat::None; 2]);
+            // The end of the address space, where nothing is ever mapped: a
+            // component the title has let go of, then the player.
+            pools[PED_COMP_WEAPON * 2] = 0x7fff_ffff_0000;
+            write_u64(&mut arena, PED_COMP_POOLS, pools.as_ptr() as u64);
+            assert_eq!(equipped_weapon_hash_in(base), None);
+            write_u64(&mut arena, LOCAL_PLAYER, 0x7fff_ffff_0000);
+            assert_eq!(equipped_weapon_hash_in(base), None);
+            assert_eq!(seat_in::<true>(base), Seat::None);
         }
     }
 

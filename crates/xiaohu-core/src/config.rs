@@ -636,6 +636,41 @@ pub fn env_source(key: &str) -> EnvSource {
     }
 }
 
+/// What a line of the settings file came to at this start, against what the
+/// environment (the launcher, the player's window) named itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineAtStart {
+    /// The environment named neither the switch nor its other name.
+    ByItself,
+    /// The environment named it too, with the same value.
+    SameNamed,
+    /// The environment named another value: the line did not count.
+    OtherNamed,
+}
+
+/// What `key=value` of the settings file came to at this start ([`LineAtStart`]).
+pub fn line_at_start(key: &str, value: &str) -> LineAtStart {
+    let guard = STARTUP_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map_or(LineAtStart::ByItself, |s| {
+        let named = |name: &str| if s.explicit_env_keys.contains(name) { std::env::var(name).ok() } else { None };
+        line_at_start_in(named, key, value)
+    })
+}
+
+/// [`line_at_start`] with what the environment `named`. One switch has two names, `XIAOHU_` and `VICTORY_`.
+pub fn line_at_start_in(named: impl Fn(&str) -> Option<String>, key: &str, value: &str) -> LineAtStart {
+    let key = key.to_ascii_uppercase();
+    let twin = match key.strip_prefix("XIAOHU_") {
+        Some(rest) => Some(format!("VICTORY_{rest}")),
+        None => key.strip_prefix("VICTORY_").map(|rest| format!("XIAOHU_{rest}")),
+    };
+    match named(&key).or_else(|| twin.and_then(|twin| named(&twin))) {
+        None => LineAtStart::ByItself,
+        Some(said) if said.trim().eq_ignore_ascii_case(unquote(value.trim()).trim()) => LineAtStart::SameNamed,
+        Some(_) => LineAtStart::OtherNamed,
+    }
+}
+
 /// Returns the startup source for the first non-empty key in `keys`, or [`EnvSource::Default`].
 pub fn env_source_any(keys: &[&str]) -> EnvSource {
     for &k in keys {
@@ -1165,6 +1200,7 @@ pub fn resolve_settings_updates(
         ("VICTORY_BRAIN", "XIAOHU_BRAIN"),
         ("VICTORY_BRAIN_PARTS", "XIAOHU_BRAIN_PARTS"),
         ("VICTORY_BRAIN_NEURAL", "XIAOHU_BRAIN_NEURAL"),
+        ("VICTORY_CAMERA_SUITE", "XIAOHU_CAMERA_SUITE"),
         ("VICTORY_SKIP_HIDDEN", "XIAOHU_SKIP_HIDDEN"),
         ("VICTORY_TUNE", "XIAOHU_TUNE"),
         ("VICTORY_FRESH_AUTOSAVE", "XIAOHU_FRESH_AUTOSAVE"),

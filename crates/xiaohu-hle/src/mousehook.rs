@@ -648,10 +648,11 @@ fn frame_warp_look_sample() -> Option<xiaohu_gpu::framewarp::LookSample> {
     }
     if crate::settings::is_open()
         || crate::mapmouse::is_map_active()
-        || is_menu_or_paused()
+        // (Asked for every picture, so without the kernel's reads.)
+        || menu_or_paused::<false>()
         || cached_radial_wheel_active()
         || cached_pool_aim_active()
-        || is_vertical_list_menu_active()
+        || vertical_list_menu_active::<false>()
     {
         return None;
     }
@@ -958,11 +959,31 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 }
 
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
-/// table (`count` entries at `entries`).
-unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+/// table (`count` entries at `entries`). A part that is gone is not shown.
+unsafe fn hud_comp_visible<const SAFE: bool>(base: usize, entries: u64, count: usize, hash: u32) -> bool {
     // SAFETY: the caller checked `entries` points at a table of `count` entries.
-    let shown = unsafe { hud_part::<false>(base, entries, count, hash, &AtomicU32::new(NO_PLACE)) };
+    let shown = unsafe {
+        if SAFE {
+            hud_part::<true>(base, entries, count, hash, place_of(hash))
+        } else {
+            hud_part::<false>(base, entries, count, hash, &AtomicU32::new(NO_PLACE))
+        }
+    };
     shown.unwrap_or(false)
+}
+
+/// Where the part `hash` stood when the input thread looked for it last ([`hud_part`]).
+fn place_of(hash: u32) -> &'static AtomicU32 {
+    static PLACES: [AtomicU32; 6] = [const { AtomicU32::new(NO_PLACE) }; 6];
+    let at = match hash {
+        HUD_PAUSE_MENU => 0,
+        HUD_SHOP_MENU => 1,
+        HUD_QUICK_SELECT => 2,
+        HUD_CELLPHONE => 3,
+        HUD_CELLPHONE_CAMERA => 4,
+        _ => 5,
+    };
+    &PLACES[at]
 }
 
 const NO_PLACE: u32 = u32::MAX;
@@ -986,23 +1007,27 @@ unsafe fn hud_part<const SAFE: bool>(
             mid = hi / 2;
         }
         while lo < hi {
-            match peek::<SAFE, u32>(entry(mid))?.cmp(&hash) {
+            // The part's hash, and at +8 where it is.
+            let [key, _, low, high] = peek::<SAFE, [u32; 4]>(entry(mid))?;
+            match key.cmp(&hash) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => {
                     place.store(mid as u32, Ordering::Relaxed);
-                    let comp = peek::<SAFE, u64>(entry(mid) + 8)?;
+                    let comp = u64::from(low) | u64::from(high) << 32;
                     if !ptr_ok(comp) {
                         return Some(false);
                     }
-                    let vtbl = peek::<SAFE, u64>(comp)?;
+                    // All that is asked of it in one read, up to +0x3c.
+                    let part = peek::<SAFE, [u32; 15]>(comp)?;
+                    let vtbl = u64::from(part[0]) | u64::from(part[1]) << 32;
                     if !ptr_ok(vtbl)
                         || peek::<SAFE, u64>(vtbl + 0x28)? != (base + HUD_STD_STATE_VFN) as u64
                     {
                         return Some(false);
                     }
                     // At +0x38 a u16 that has to be 0, at +0x3a a byte: 2.
-                    let [vis, state] = peek::<SAFE, [u32; 2]>(comp + 0x34)?;
+                    let [vis, state] = [part[0x34 / 4], part[0x38 / 4]];
                     return Some(
                         state & 0x00ff_ffff == 0x0002_0000 && ((vis & 2) != 0 || (vis & 1) == 0),
                     );
@@ -1056,8 +1081,14 @@ fn hud_query_base() -> usize {
     IMAGE_BASE.load(Ordering::Acquire)
 }
 
-/// Whether the title is currently in a pause, frontend, or shop menu.
+/// Whether the title is currently in a pause, frontend, or shop menu. For any
+/// thread: the title takes the HUD down beside it ([`menus_shown`]).
 pub fn is_menu_or_paused() -> bool {
+    menu_or_paused::<true>()
+}
+
+/// [`is_menu_or_paused`], the HUD read as `SAFE` says ([`peek`]).
+pub(crate) fn menu_or_paused<const SAFE: bool>() -> bool {
     let base = hud_query_base();
     if base == 0 {
         return false;
@@ -1072,9 +1103,9 @@ pub fn is_menu_or_paused() -> bool {
         {
             return true;
         }
-        if let Some((entries, count)) = hud_table::<false>(base) {
-            return hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
+        if let Some((entries, count)) = hud_table::<SAFE>(base) {
+            return hud_comp_visible::<SAFE>(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible::<SAFE>(base, entries, count, HUD_SHOP_MENU);
         }
     }
     false
@@ -1122,11 +1153,12 @@ fn query_hud_state() -> (bool, HudMenuState) {
         if !has_local_player {
             return resolve_hud_state(true, false, false, None);
         }
-        let table_result = hud_table::<false>(base).map(|(entries, count)| {
-            let menu_or_shop = hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
-            let wheel = !menu_or_shop && hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
-            (wheel, menu_or_shop)
+        // Read with care, on the input thread: a HUD that goes away meanwhile is one that is not there.
+        let table_result = hud_table::<true>(base).and_then(|(entries, count)| {
+            let shown = |hash| hud_part::<true>(base, entries, count, hash, place_of(hash));
+            let menu_or_shop = shown(HUD_PAUSE_MENU)? || shown(HUD_SHOP_MENU)?;
+            let wheel = !menu_or_shop && shown(HUD_QUICK_SELECT)?;
+            Some((wheel, menu_or_shop))
         });
         resolve_hud_state(true, false, true, table_result)
     }
@@ -1140,11 +1172,12 @@ pub fn is_radial_wheel_active() -> bool {
 
 /// Whether `action_idx` (`0..CONTROL_ACTION_COUNT`) is mapped and active in
 /// `CControl` at `ctrl` (matching `0x14501bdd0` + `0x14501bc50`).
-unsafe fn control_action_active_at(ctrl: usize, action_idx: usize) -> bool {
+unsafe fn control_action_active_at<const SAFE: bool>(ctrl: usize, action_idx: usize) -> bool {
     if action_idx >= CONTROL_ACTION_COUNT || !ptr_ok(ctrl as u64) {
         return false;
     }
-    // SAFETY: caller verified `ctrl` points to a readable `CControl` block.
+    // SAFETY: caller verified `ctrl` points to a readable `CControl` block; its
+    // entries lie on the heap and are read as `SAFE` says.
     unsafe {
         let entries = ((ctrl + CONTROL_ENTRIES_OFF) as *const u64).read_unaligned();
         if !ptr_ok(entries) {
@@ -1161,45 +1194,50 @@ unsafe fn control_action_active_at(ctrl: usize, action_idx: usize) -> bool {
         if !ptr_ok(entry) {
             return false;
         }
-        let flags = ((entry as usize) + CONTROL_ENTRY_FLAGS_OFF) as *const u8;
-        (flags.read() & CONTROL_ENTRY_ACTIVE_BIT) != 0
+        peek::<SAFE, u8>(entry.wrapping_add(CONTROL_ENTRY_FLAGS_OFF as u64))
+            .is_some_and(|flags| flags & CONTROL_ENTRY_ACTIVE_BIT != 0)
     }
 }
 
-unsafe fn control_action_active(base: usize, action_idx: usize) -> bool {
+unsafe fn control_action_active<const SAFE: bool>(base: usize, action_idx: usize) -> bool {
     // SAFETY: `IMAGE_BASE` is set only for build 1.0.2.1; `CONTROL_MGR` lies in its `.data`.
-    unsafe { control_action_active_at(base + CONTROL_MGR, action_idx) }
+    unsafe { control_action_active_at::<SAFE>(base + CONTROL_MGR, action_idx) }
 }
 
 /// Whether a vertical shop / bar / purchase list menu is currently open, while
 /// explicitly excluding the weapon/radio wheel, cellphone, map, and active
 /// on-foot / driving gameplay.
 pub fn is_vertical_list_menu_active() -> bool {
+    vertical_list_menu_active::<true>()
+}
+
+/// [`is_vertical_list_menu_active`], the title's heap read as `SAFE` says ([`peek`]).
+fn vertical_list_menu_active<const SAFE: bool>() -> bool {
     let base = hud_query_base();
     if base == 0 || crate::mapmouse::is_map_active() {
         return false;
     }
     // SAFETY: `IMAGE_BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
-        if let Some((entries, count)) = hud_table::<false>(base) {
-            if hud_comp_visible(base, entries, count, HUD_QUICK_SELECT)
-                || hud_comp_visible(base, entries, count, HUD_CELLPHONE)
-                || hud_comp_visible(base, entries, count, HUD_CELLPHONE_CAMERA)
-                || hud_comp_visible(base, entries, count, HUD_MAP)
+        if let Some((entries, count)) = hud_table::<SAFE>(base) {
+            if hud_comp_visible::<SAFE>(base, entries, count, HUD_QUICK_SELECT)
+                || hud_comp_visible::<SAFE>(base, entries, count, HUD_CELLPHONE)
+                || hud_comp_visible::<SAFE>(base, entries, count, HUD_CELLPHONE_CAMERA)
+                || hud_comp_visible::<SAFE>(base, entries, count, HUD_MAP)
             {
                 return false;
             }
-            if hud_comp_visible(base, entries, count, HUD_SHOP_MENU) {
+            if hud_comp_visible::<SAFE>(base, entries, count, HUD_SHOP_MENU) {
                 return true;
             }
         }
         if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
             return false;
         }
-        control_action_active(base, ACT_GAME_MENU_UP)
-            && control_action_active(base, ACT_GAME_MENU_DOWN)
-            && !control_action_active(base, ACT_MOVE_LR)
-            && !control_action_active(base, ACT_VEH_ACCELERATE)
+        control_action_active::<SAFE>(base, ACT_GAME_MENU_UP)
+            && control_action_active::<SAFE>(base, ACT_GAME_MENU_DOWN)
+            && !control_action_active::<SAFE>(base, ACT_MOVE_LR)
+            && !control_action_active::<SAFE>(base, ACT_VEH_ACCELERATE)
     }
 }
 
@@ -1211,7 +1249,7 @@ pub fn is_pool_aim_active() -> bool {
         return false;
     }
     // SAFETY: `IMAGE_BASE` is set only for the known build; `CONTROL_MGR` lies in its `.data`.
-    unsafe { control_action_active(base, ACT_MINIGAME_POOL_ADJUST_AIM_LR) }
+    unsafe { control_action_active::<true>(base, ACT_MINIGAME_POOL_ADJUST_AIM_LR) }
 }
 
 fn build_matches(blake3_hex: &str) -> bool {
@@ -1501,20 +1539,20 @@ mod tests {
 
         // SAFETY: both buffers are valid heap allocations of the exact expected sizes.
         unsafe {
-            assert!(super::control_action_active_at(
+            assert!(super::control_action_active_at::<true>(
                 ctrl_ptr,
                 super::ACT_MINIGAME_POOL_ADJUST_AIM_LR
             ));
             // Unmapped action (slot 0) must be false.
-            assert!(!super::control_action_active_at(ctrl_ptr, super::ACT_GAME_MENU_UP));
+            assert!(!super::control_action_active_at::<true>(ctrl_ptr, super::ACT_GAME_MENU_UP));
             // Out-of-bounds action index must be false.
-            assert!(!super::control_action_active_at(ctrl_ptr, super::CONTROL_ACTION_COUNT));
+            assert!(!super::control_action_active_at::<true>(ctrl_ptr, super::CONTROL_ACTION_COUNT));
         }
 
         // Clearing active bit (0x02) must mark the action inactive.
         entries[3 * super::CONTROL_ENTRY_STRIDE + super::CONTROL_ENTRY_FLAGS_OFF] = 0x01;
         unsafe {
-            assert!(!super::control_action_active_at(
+            assert!(!super::control_action_active_at::<true>(
                 ctrl_ptr,
                 super::ACT_MINIGAME_POOL_ADJUST_AIM_LR
             ));
@@ -1525,7 +1563,7 @@ mod tests {
             super::CONTROL_ENTRY_ACTIVE_BIT;
         ctrl[super::CONTROL_GEN_OFF] = 6;
         unsafe {
-            assert!(!super::control_action_active_at(
+            assert!(!super::control_action_active_at::<true>(
                 ctrl_ptr,
                 super::ACT_MINIGAME_POOL_ADJUST_AIM_LR
             ));
@@ -1680,7 +1718,10 @@ mod tests {
         }
         // SAFETY: the table and its parts are there.
         let raw = |hash: u32| unsafe {
-            super::hud_comp_visible(base, table.as_ptr() as u64, table.len(), hash)
+            let at = table.as_ptr() as u64;
+            let careful = super::hud_comp_visible::<true>(base, at, table.len(), hash);
+            assert_eq!(super::hud_comp_visible::<false>(base, at, table.len(), hash), careful);
+            careful
         };
         assert!(raw(super::HUD_SHOP_MENU) && !raw(super::HUD_PAUSE_MENU) && !raw(0x7777));
         // A place that is another part's now is no answer.

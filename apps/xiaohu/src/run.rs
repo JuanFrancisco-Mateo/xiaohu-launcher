@@ -1329,14 +1329,121 @@ fn apply_reflection_full_grid(hash: &str, base: usize, image_size: usize) {
     }
 }
 
-/// Applies the two verified ray-traced shadow-mask denoiser bypass sites when
-/// `XIAOHU_DLSS_RR_SHADOWS=1` is active and NGX + startup VRAM guard checks passed.
-/// Leaves every reflection, glass, mirror, water, and SSR site untouched.
-/// When `XIAOHU_DLSS_RR_SHADOWS` is off (default), returns immediately without
-/// touching a single byte of the title image.
+/// The title's shadow-mask denoiser, which [`shadow_denoiser_gate`] goes on to.
+static SHADOW_DENOISER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the title's shadow-mask denoiser is left out this time.
+extern "system" fn shadow_denoiser_left_out() -> u8 {
+    u8::from(xiaohu_hle::dlss_rr::bypass_active())
+}
+
+/// Stands at the title's two calls of its shadow-mask denoiser: goes on to it
+/// with everything as the title passed it, or returns at once while Ray
+/// Reconstruction cleans the shadows. (The denoiser's own arguments are not
+/// known here, so all that can hold one is kept, and `rax` as well.)
+#[unsafe(naked)]
+extern "system" fn shadow_denoiser_gate() {
+    core::arch::naked_asm!(
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "sub rsp, 0x60",
+        "movups [rsp + 0x20], xmm0",
+        "movups [rsp + 0x30], xmm1",
+        "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3",
+        "call {left_out}",
+        "mov r11d, eax",
+        "movups xmm0, [rsp + 0x20]",
+        "movups xmm1, [rsp + 0x30]",
+        "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]",
+        "add rsp, 0x60",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "test r11b, r11b",
+        "jne 2f",
+        "jmp qword ptr [rip + {denoiser}]",
+        "2:",
+        "ret",
+        left_out = sym shadow_denoiser_left_out,
+        denoiser = sym SHADOW_DENOISER,
+    )
+}
+
+#[cfg(test)]
+mod shadow_denoiser_gate_tests {
+    use super::{SHADOW_DENOISER, shadow_denoiser_gate};
+
+    type Denoiser = extern "system" fn(u64, f64, u64, f32, u64, u64) -> u64;
+
+    extern "system" fn denoiser(a: u64, b: f64, c: u64, d: f32, e: u64, f: u64) -> u64 {
+        assert_eq!((a, b, c, d, e, f), (1, 2.5, 3, 4.5, 5, 6));
+        77
+    }
+
+    /// Without Ray Reconstruction (none in a test) the title's denoiser runs, with all it was given.
+    #[test]
+    fn the_gate_goes_on_to_the_denoiser_with_its_arguments() {
+        SHADOW_DENOISER.store(denoiser as *const () as usize, std::sync::atomic::Ordering::Release);
+        // SAFETY: the gate has the signature of the function it goes on to.
+        let gate = unsafe { std::mem::transmute::<*const (), Denoiser>(shadow_denoiser_gate as *const ()) };
+        assert_eq!(gate(1, 2.5, 3, 4.5, 5, 6), 77);
+    }
+}
+
+/// Aims the title's two calls of its shadow-mask denoiser at `gate`; every site
+/// is checked before the first is written. One that fails leaves an earlier one
+/// at the gate, which goes on to the denoiser as long as nobody sets
+/// `dlss_rr::set_bypass_active`.
+///
+/// # Safety
+/// `base..base + size` is the mapped image of the build the sites are of, and no
+/// title thread runs yet.
+unsafe fn gate_shadow_denoiser(
+    base: usize,
+    size: usize,
+    sites: &[xiaohu_game::CodePatch],
+    gate: usize,
+) -> xiaohu_game::RrPatchOutcome {
+    use xiaohu_game::RrPatchOutcome;
+    // SAFETY: the caller's image.
+    let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
+    if let Err((name, rva)) = xiaohu_game::verify_rr_patches(image, sites) {
+        return RrPatchOutcome::Differs { name, rva };
+    }
+    let denoiser = sites.first().and_then(|site| xiaohu_game::call_target(site.rva, site.expect));
+    for site in sites {
+        let call: Option<&[u8; 5]> = site.expect.try_into().ok();
+        let (Some(at), Some(call)) = (denoiser, call) else {
+            return RrPatchOutcome::Differs { name: site.name, rva: site.rva };
+        };
+        if xiaohu_game::call_target(site.rva, call) != denoiser {
+            return RrPatchOutcome::Differs { name: site.name, rva: site.rva };
+        }
+        SHADOW_DENOISER.store(base + at, std::sync::atomic::Ordering::Release);
+        // SAFETY: a checked call of the title's; the gate keeps all it passes.
+        if let Err(error) = unsafe { xiaohu_loader::call_site(base + site.rva, call, gate) } {
+            return RrPatchOutcome::Failed { name: site.name, rva: site.rva, error: error.to_string() };
+        }
+    }
+    RrPatchOutcome::Applied(sites.len())
+}
+
+/// Puts [`shadow_denoiser_gate`] at the two verified calls of the title's
+/// ray-traced shadow-mask denoiser when `XIAOHU_DLSS_RR_SHADOWS=1` is on and
+/// both NGX and the startup VRAM guard agreed, whichever upscaler is chosen: that
+/// can change in play. Leaves every reflection, glass, mirror, water, and SSR site
+/// untouched. When `XIAOHU_DLSS_RR_SHADOWS` is off (default), returns
+/// immediately without touching a single byte of the title image.
 fn apply_rr_shadows_denoiser_bypass(hash: &str, base: usize, image_size: usize) {
     use xiaohu_hle::dlss_rr;
-    if !dlss_rr::ready() {
+    if !dlss_rr::can_run() {
         return;
     }
     let Some(sites) = xiaohu_game::identify(hash)
@@ -1350,12 +1457,12 @@ fn apply_rr_shadows_denoiser_bypass(hash: &str, base: usize, image_size: usize) 
     };
     // SAFETY: build hash matches `KNOWN_BUILDS`, `base..base + image_size` is the
     // mapped PE image, both sites are verified before writing, and no title thread has started.
-    match unsafe { xiaohu_game::apply_rr_patches(base, image_size, sites) } {
+    match unsafe { gate_shadow_denoiser(base, image_size, sites, shadow_denoiser_gate as *const () as usize) } {
         xiaohu_game::RrPatchOutcome::Applied(applied) => {
             let active = dlss_rr::resolve_bypass_activation(true, applied, sites.len());
             dlss_rr::set_bypass_active(active);
             crate::outln!(
-                "title patch    XIAOHU_DLSS_RR_SHADOWS=1: {applied} verified shadow denoiser-bypass patches applied (reflections/glass untouched)"
+                "title patch    XIAOHU_DLSS_RR_SHADOWS=1: {applied} verified shadow denoiser calls gated: left out only while Ray Reconstruction runs (reflections/glass untouched)"
             );
         }
         xiaohu_game::RrPatchOutcome::Differs { name, rva } => {
@@ -1375,10 +1482,10 @@ fn apply_rr_shadows_denoiser_bypass(hash: &str, base: usize, image_size: usize) 
                 patch = name,
                 rva = format_args!("{rva:#x}"),
                 error = %error,
-                "DLSS Ray Reconstruction (shadows): title patch failed and rolled back; keeping stock shadow denoisers"
+                "DLSS Ray Reconstruction (shadows): title patch failed; keeping stock shadow denoisers"
             );
             crate::outln!(
-                "title patch    XIAOHU_DLSS_RR_SHADOWS=1: site {name} (+{rva:#x}) failed ({error}); rolled back"
+                "title patch    XIAOHU_DLSS_RR_SHADOWS=1: site {name} (+{rva:#x}) failed ({error}); keeping stock shadow denoisers"
             );
         }
     }

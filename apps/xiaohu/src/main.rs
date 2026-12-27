@@ -29,6 +29,7 @@ mod amd_try;
 mod amdnr;
 mod bare_vehicle;
 mod bvh_batch;
+mod camera_suite;
 mod census;
 mod console_mode;
 mod copyback;

@@ -1167,6 +1167,14 @@ if ($upscalerOff) {
     $Dlss = 'off'; $explicitDlssOff = $true; $pcFsr = $false
     $isMvfg = $false; $FrameGen = $false; $FrameGenReady = $false; $fgAsked = $false
 }
+# "Upscaler: off" as F1 and the launcher write it, on a card with DLSS: it holds as Series X just so. What is chosen for frame
+# generation stays asked for: it rests without an upscaler, and is there again once one is chosen in F1.
+$lineOf = { param($Name) $v = "$($menu[$Name])".Trim(); if (-not $v -and $More) { $v = "$($More[$Name])".Trim() }; $v }
+$menuUpscalerOff = -not $SeriesS -and -not $noDlss -and -not $pcFsr -and -not $upscalerByHand -and
+    (Resolve-MenuDlssMode "$($menu['VICTORY_MENU_DLSS'])" '') -eq 'off' -and
+    "$(& $lineOf 'VICTORY_UPSCALER')" -in '', 'off', '0' -and "$(& $lineOf 'VICTORY_PC_FSR')" -notin '1', 'on', 'true', 'yes'
+# The generator on automatic where FSR makes the frames: it stays automatic in the game (below), as it was chosen or left.
+$fgAuto = $FgType -eq 'auto' -and ($pcFsr -or $menuUpscalerOff) -and $fgAsked
 if ($pcFsr) {
     if (-not $checks) {
         $fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else { Join-Path $repo 'amd-sdk\FidelityFX\bin' }
@@ -1238,7 +1246,7 @@ if ($effectiveFgType -in 'auto', 'fsr', 'fsr4' -and $fgAsked) {
         Write-Host '85 MB, once, with both the FSR 3.1 / FSR 4 upscaler and FSR 3 / FSR 4 frame generation).'
     }
     # Both named: the generator stays on automatic (config.rs), so FSR makes 2x and MVFG what is more.
-    if ($fgTimes.ByMvfg) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
+    if ($fgTimes.ByMvfg -or $fgAuto) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
     elseif ($effectiveFgType -in 'fsr', 'fsr4') { $settings.Remove('VICTORY_FRAMEGEN') }
     if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
 }
@@ -1532,14 +1540,18 @@ if ($noDlss -and -not $pcFsr) {
 }
 if ($pcFsr) {
     $settings.Remove('VICTORY_DLSS')
-    if (-not $fgTimes.ByMvfg) { $settings.Remove('VICTORY_FRAMEGEN') }
+    # (On automatic it stands beside VICTORY_FSR_FRAMEGEN, also where the player's file has it empty or 0: FSR alone is FSR by name.)
+    if ($fgAuto -and $settings.VICTORY_FSR_FRAMEGEN -in '1', '4') { if ($settings.VICTORY_FRAMEGEN -notmatch '^[2-6]x?$') { $settings.VICTORY_FRAMEGEN = '1' } }
+    elseif (-not $fgTimes.ByMvfg) { $settings.Remove('VICTORY_FRAMEGEN') }
     if (-not ($More -and $More.ContainsKey('XIAOHU_FRAMEGEN'))) { $settings.Remove('XIAOHU_FRAMEGEN') }
     if (-not ($More -and $More.ContainsKey('VICTORY_VFG_X'))) {
         $settings.Remove('VICTORY_VFG_X')
     }
     if ($gtx16Fsr) { $settings.Remove('VICTORY_NATIVE_1440P') }
 }
-if ($isMvfg -and $settings.VICTORY_DLSS -ne '1') {
+if ($isMvfg -and $menuUpscalerOff) {
+    Write-Host "The upscaler is off, as you chose: the game's own is used, and frame generation rests until you choose an upscaler."
+} elseif ($isMvfg -and $settings.VICTORY_DLSS -ne '1') {
     if (-not $SeriesS) { Write-Host 'MVFG without DLSS uses the Series S profile with FSR upscaling.' }
     $SeriesS = $true
     $settings.Remove('VICTORY_NATIVE_1440P')
@@ -1568,7 +1580,7 @@ $settings.VICTORY_MENU_FRAMEGEN = if ($isMvfg) {
 } else {
     '0'
 }
-$settings.VICTORY_MENU_FG_TYPE = if ($isMvfg) { 'mvfg' } elseif ($fgTimes.ByMvfg) { 'auto' } elseif ($pcFsr) { 'fsr4' } else { $FgType }
+$settings.VICTORY_MENU_FG_TYPE = if ($isMvfg) { 'mvfg' } elseif ($fgTimes.ByMvfg -or $FgType -eq 'auto') { 'auto' } elseif ($pcFsr) { 'fsr4' } else { $FgType }
 if ($fpsWanted -gt 0) { $settings.VICTORY_MENU_FPS = [string]$fpsWanted }
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path

@@ -105,6 +105,8 @@ const AFTER_A_NO: f64 = 60.0;
 /// The menu's row: so old the last save must be, and so long it waits for play.
 const PRESS_AFTER: f64 = 60.0;
 const PRESS_WAITS: f64 = 60.0;
+/// So often the title is asked in place of a save it was refused ([`make_up`]).
+const OWED_TRIES: u32 = 3;
 
 const COPY_PREFIX: &str = "before-autosave-";
 const COPY_WORK: &str = ".tmp-before-autosave";
@@ -112,6 +114,8 @@ const COPIES_KEPT: usize = 10;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static PRESSED: AtomicBool = AtomicBool::new(false);
+/// The title was refused a save ([`make_up`]); the next look takes it over.
+static OWED: AtomicBool = AtomicBool::new(false);
 /// A press or a request has no answer yet: looks go on for it, the option off or not.
 static PENDING: AtomicBool = AtomicBool::new(false);
 /// The image, once it is known to be the build above (0: not).
@@ -208,6 +212,24 @@ pub fn press() {
     }
 }
 
+/// The title was refused a save, as a scene of the camera suite was on: after a mission it asks for
+/// its autosave once, and not again when that fails. So it is asked for one in its place at the
+/// first moment of plain play, whatever the option says, until a slot has been written. False
+/// where the title is none this works with.
+pub fn make_up() -> bool {
+    if possible() {
+        OWED.store(true, Ordering::Release);
+    }
+    possible()
+}
+
+/// The title has read a game from its saves: what it was refused before that belongs to another one,
+/// and goes into no slot any more.
+pub(crate) fn game_read() {
+    OWED.store(false, Ordering::Release);
+    watch().owed = 0;
+}
+
 /// Keeps the image's place if all of [`CODE`] is there. Call before the title
 /// runs, for build 1.0.2.1 alone.
 ///
@@ -248,7 +270,7 @@ pub(crate) fn asked() -> bool {
 
 /// Whether [`look`] is to be called now. For every native call of [`CLOCK`].
 pub fn due() -> bool {
-    if !(ON.load(Ordering::Relaxed) || PRESSED.load(Ordering::Relaxed) || PENDING.load(Ordering::Relaxed))
+    if ![&ON, &PRESSED, &PENDING, &OWED].iter().any(|flag| flag.load(Ordering::Relaxed))
         || !possible()
     {
         return false;
@@ -305,17 +327,27 @@ pub unsafe fn look() {
     let (plain, rides) = unsafe { (crate::moment_feed::plain_play(base), crate::vehicle::rides(base)) };
     // SAFETY: the caller's thread and moment.
     let ready = || unsafe { native(base, SAVE_BLOCKS) && !native(base, IN_PROGRESS) };
+    // A mod may hold the title's clock (a frozen shot). Its scripts go on, but what a save waits
+    // for is counted in the frames that stand with it.
+    let stands = xiaohu_core::mod_api::mod_clock_command() >> 32 == 1;
     let sight = Sight {
         mission,
-        plain: plain && !mission && ready(),
+        // (While a scene of the camera suite is on, no save is written: none is asked for.)
+        plain: plain && !mission && !stands && !xgamesave::is_save_gate_closed() && ready(),
         rides,
         slot_taken: byte(SLOT_TAKEN),
     };
     let pressed = PRESSED.swap(false, Ordering::AcqRel);
     let act = {
         let mut watch = watch();
+        if OWED.swap(false, Ordering::AcqRel) {
+            watch.owed = OWED_TRIES;
+        }
         let act = watch.step(now(), sight, ON.load(Ordering::Acquire), pressed, minutes() * 60.0);
-        PENDING.store(watch.pressed.is_some() || watch.asked.is_some(), Ordering::Relaxed);
+        PENDING.store(
+            watch.pressed.is_some() || watch.asked.is_some() || watch.owed > 0,
+            Ordering::Relaxed,
+        );
         act
     };
     match act {
@@ -325,7 +357,7 @@ pub unsafe fn look() {
             "fresh autosave: a mission begins; the last save of this run is that old"
         ),
         Act::Refused(why) => {
-            tracing::info!(why = why.word(), "fresh autosave: not now, as the menu's row was pressed");
+            tracing::info!(why = why.word(), "fresh autosave: not now, as the menu's row was pressed or a save is owed");
             tell(why.text());
         }
         Act::Copy => start_copy(),
@@ -434,6 +466,8 @@ struct Watch {
     starts: Option<f64>,
     pressed: Option<f64>,
     asked: Option<f64>,
+    /// How often the title may still be asked in place of a save it was refused.
+    owed: u32,
     not_before: f64,
     copy: CopyState,
     /// The slot was written while its copy was made: which of the two the copy
@@ -452,6 +486,7 @@ impl Watch {
         starts: None,
         pressed: None,
         asked: None,
+        owed: 0,
         not_before: 0.0,
         copy: CopyState::None,
         again: false,
@@ -517,6 +552,12 @@ impl Watch {
             }
         }
         let pressed = self.pressed.is_some();
+        // Whatever the age of the last save: what the title wanted to keep is in none.
+        let owed = self.owed > 0 && plain >= LOOK_EVERY && now >= self.not_before;
+        if owed && (!s.slot_taken || self.copy == CopyState::Failed) {
+            self.owed = 0;
+            return Act::Refused(if s.slot_taken { Why::NoCopy } else { Why::NotYet });
+        }
         let since = |t: Option<f64>, most: f64| t.is_some_and(|t| now - t <= most);
         let arrived = since(self.left, ARRIVED_FOR) || since(self.starts, STARTS_FOR);
         let may = on
@@ -530,7 +571,7 @@ impl Watch {
             return Act::Copy;
         }
         let time = may && (age >= every || (age >= ARRIVED_AFTER && arrived));
-        if !(pressed || time) {
+        if !(pressed || time || owed) {
             return Act::Wait;
         }
         match self.copy {
@@ -542,7 +583,9 @@ impl Watch {
             CopyState::There => {
                 self.asked = Some(now);
                 self.pressed = None;
-                Act::Ask { age, pressed }
+                self.owed = self.owed.saturating_sub(1);
+                // (The player hears of one that is made up as of one they asked for.)
+                Act::Ask { age, pressed: pressed || owed }
             }
         }
     }
@@ -550,12 +593,14 @@ impl Watch {
     /// The title said no to the request.
     fn refused(&mut self, now: f64) {
         self.asked = None;
+        self.owed = 0;
         self.not_before = now + AFTER_A_NO;
     }
 
     /// A slot was written; whether it is the autosave that was asked for.
     fn saved(&mut self, now: f64, autosave: bool) -> bool {
         self.save = Some(now);
+        self.owed = 0;
         if !autosave {
             return false;
         }

@@ -109,3 +109,55 @@ foreach ($locale in Get-ChildItem -LiteralPath (Join-Path (Split-Path $scripts -
     $line = $msg -f 'DLSS',512,288
     if ($line -notlike '*DLSS*512*288*' -or $line -like '*512 of 288*') { throw "Wrong free or required memory in $locale" }
 }
+. ([scriptblock]::Create((Get-TestFunctions launcher-gui @('Write-AtomicUtf8File','ConvertTo-SettingEntry','Read-SettingsFile','Write-SettingsFile','Set-SettingEntry','Remove-SettingEntry','Read-SettingsForChange')) -join "`n"))
+. ([scriptblock]::Create((Get-TestFunctions camera-suite 'Set-CameraSuiteSwitch') -join "`n"))
+& {
+    $base = if (Test-Path -LiteralPath 'E:\vt\tmp' -PathType Container) { 'E:\vt\tmp' } else { $env:TEMP }
+    $root = Join-Path $base ("cs-switch-{0}-{1}" -f $PID, ([guid]::NewGuid().ToString('N').Substring(0, 6)))
+    $oldDir = Join-Path $root 'old'
+    $newDir = Join-Path $root 'new'
+    [void][IO.Directory]::CreateDirectory($oldDir)
+    [void][IO.Directory]::CreateDirectory($newDir)
+    try {
+        $SelfTest = $false; $Snapshot = $false
+        $SettingsName = 'victory-settings.txt'
+        $OlderLineMark = '# from the older file, not in effect here: '
+        $CameraSuiteSwitch = 'XIAOHU_CAMERA_SUITE'
+        $ChoiceRows = @()
+        $oldFile = Join-Path $oldDir $SettingsName
+        $newFile = Join-Path $newDir $SettingsName
+        function Get-OldSettingsFile { return $oldFile }
+        function Get-WindowGameIni { return '' }
+        $seed = "# prior`r`nXIAOHU_LANGUAGE=pl`r`nXIAOHU_NO_MODS=1`r`nXIAOHU_DATA_DIR=E:\old`r`n"
+        [IO.File]::WriteAllText($oldFile, $seed)
+        Set-CameraSuiteSwitch $newFile '1'
+        $got = [IO.File]::ReadAllText($newFile)
+        if ($got -notlike '*XIAOHU_LANGUAGE=pl*' -or $got -notlike '*XIAOHU_NO_MODS=1*' -or $got -notlike "*${OlderLineMark}XIAOHU_DATA_DIR=E:\old*" -or $got -notlike '*XIAOHU_CAMERA_SUITE=1*') {
+            throw "Older settings were lost when enabling camera suite: $got"
+        }
+        if ([IO.File]::ReadAllText($oldFile) -cne $seed) { throw 'Old settings file was modified' }
+        Remove-Item -LiteralPath $newFile -Force
+        Set-CameraSuiteSwitch $newFile ''
+        if (Test-Path -LiteralPath $newFile) { throw 'Removing absent camera suite switch should not create local file' }
+        [IO.File]::WriteAllText($oldFile, $seed + "XIAOHU_CAMERA_SUITE=1`r`n")
+        Set-CameraSuiteSwitch $newFile ''
+        $gotRm = [IO.File]::ReadAllText($newFile)
+        if ($gotRm -notlike '*XIAOHU_LANGUAGE=pl*' -or $gotRm -notlike '*XIAOHU_CAMERA_SUITE=0*' -or $gotRm -like '*XIAOHU_CAMERA_SUITE=1*') {
+            throw "Removing old camera suite switch failed: $gotRm"
+        }
+        # Switched on in the F1 menu alone: the game would carry that choice into the file again.
+        [IO.File]::WriteAllText($oldFile, $seed)
+        Remove-Item -LiteralPath $newFile -Force
+        function Get-WindowGameIni { return 'settings.ini' }
+        function Read-VictorySettingsMap { return @{} }
+        function Read-GameIniRows { return @{ camera_suite = $iniSays } }
+        $iniSays = 'off'
+        Set-CameraSuiteSwitch $newFile ''
+        if (Test-Path -LiteralPath $newFile) { throw 'A camera suite that is off in settings.ini needs no line' }
+        $iniSays = 'on'
+        Set-CameraSuiteSwitch $newFile ''
+        if ([IO.File]::ReadAllText($newFile) -notlike '*XIAOHU_CAMERA_SUITE=0*') { throw 'The F1 menu choice would bring the removed camera suite back' }
+    } finally {
+        if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }
+    }
+}

@@ -290,6 +290,7 @@ pub mod sharpen;
 pub mod stabilise;
 mod memory;
 mod minimised;
+mod mod_depth;
 pub mod loading_rest;
 mod memdiag;
 mod shadow;
@@ -421,7 +422,11 @@ pub use watch::{
 /// Frame tag used by mod camera callbacks on the title publisher and draw paths.
 pub fn editor_view_frame() -> u64 { queue::presented().saturating_add(1) }
 
-pub use draw::camera_override::title_camera_pose;
+pub use draw::camera_override::{
+    editor_camera_active, editor_camera_keep, editor_camera_pose, title_camera_pose,
+    title_main_camera_pose,
+    title_strands_follow_view,
+};
 
 /// Starts the periodic memory diagnostics worker before title/present threads begin
 /// when opt-in `XIAOHU_MEM_DIAG` / `XIAOHU_LOG_MEMORY_MAP` is enabled.

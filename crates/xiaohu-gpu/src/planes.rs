@@ -622,6 +622,17 @@ fn stretch_requested() -> bool {
     *STRETCH.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_STRETCH", "VICTORY_STRETCH"))
 }
 
+/// Whether a mod films the picture: it then fills the whole buffer the film is taken from. The
+/// black sides that fit it to the window's shape would be in the film, and the picture squeezed
+/// between them; the window stretches it meanwhile. `XIAOHU_EDITOR_FILM_WHOLE=0`: as before.
+fn film_fills_buffer() -> bool {
+    static WHOLE: OnceLock<bool> = OnceLock::new();
+    xiaohu_core::mod_api::picture_filmed()
+        && *WHOLE.get_or_init(|| {
+            std::env::var("XIAOHU_EDITOR_FILM_WHOLE").as_deref() != Ok("0")
+        })
+}
+
 pub(crate) fn picture_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     let pic = crate::host::picture_size()?;
     if crate::host::picture_scale_fit() {
@@ -635,7 +646,7 @@ pub(crate) fn picture_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
 }
 
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    if stretch_requested() {
+    if stretch_requested() || film_fills_buffer() {
         return None;
     }
     let win = crate::host::shown_client_size()?;
@@ -997,6 +1008,12 @@ fn area_for(
 /// is there (made here the first time).
 pub(crate) fn can_blend(host: &crate::host::Host, format: DXGI_FORMAT) -> bool {
     pass(&host.device).is_some_and(|pass| pass.pipeline(&host.device, format, true).is_some())
+}
+
+/// Makes both pipelines for a target of `format`, the one that blends and the one
+/// that does not, on a thread nobody waits for. Whether they are there.
+pub(crate) fn prepare(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    pass(device).is_some_and(|pass| [true, false].into_iter().all(|blend| pass.pipeline(device, format, blend).is_some()))
 }
 
 /// Blends `plane` into `target`, a texture of the [`laid_area`] of a window of

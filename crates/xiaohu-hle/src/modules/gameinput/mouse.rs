@@ -4981,7 +4981,11 @@ fn os_main_button_down() -> bool {
 /// latches, cleared whenever focus is lost, the F1 menu is open, or the world
 /// map is active.
 pub(super) fn live_mouse_buttons() -> u32 {
-    if !foreground_is_ours() || crate::settings::is_open() || crate::mapmouse::is_map_active() {
+    if !foreground_is_ours()
+        || crate::settings::is_open()
+        || crate::mapmouse::is_map_active()
+        || mod_has_pointer()
+    {
         return 0;
     }
     if !foxhound_active() && !CAPTURED.load(Ordering::Relaxed) {
@@ -5317,6 +5321,22 @@ pub(super) fn clear_motion() {
     clear_radial_wheel();
 }
 
+/// Whether a mod holds the Windows pointer (`INPUT_FREES_POINTER`: the camera
+/// suite's editor is open), so the mouse is not taken for the camera. When it
+/// gives the pointer back, a button still down is its click and no shot.
+fn mod_has_pointer() -> bool {
+    static HAD: AtomicBool = AtomicBool::new(false);
+    let has = xiaohu_core::mod_api::INPUT.frees_pointer();
+    if HAD.load(Ordering::Relaxed) != has {
+        HAD.store(has, Ordering::Relaxed);
+        #[cfg(windows)]
+        if !has {
+            front_wait_moves(FRONT_DONE, FRONT_BUTTONS);
+        }
+    }
+    has
+}
+
 fn should_capture_now() -> bool {
     if !mnk_enabled() {
         return false;
@@ -5327,6 +5347,7 @@ fn should_capture_now() -> bool {
 fn should_capture_when_mnk_enabled() -> bool {
     if MANUAL_UNCAPTURED.load(Ordering::Relaxed)
         || crate::settings::is_open()
+        || mod_has_pointer()
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F10_PENDING
         || (MAP_RELEASED.load(Ordering::Relaxed)
             && crate::mapmouse::is_map_active()
@@ -5818,7 +5839,10 @@ const MOUSE_CLIP_LOOK: usize = 0x434C_4950;
 /// count is its thread's, and it may be letting go at this moment.
 #[cfg(windows)]
 fn raw_mouse_packet(lparam: isize, now: u64) {
-    handle_raw_input_lparam(lparam, true);
+    let taken = mod_takes_packet(lparam);
+    if !taken {
+        handle_raw_input_lparam(lparam, true);
+    }
     let hwnd = capture_hwnd();
     if hwnd == 0 || !is_captured() || crate::settings::is_open() {
         return;
@@ -5829,7 +5853,8 @@ fn raw_mouse_packet(lparam: isize, now: u64) {
             os_post_to_window(hwnd, WindowAsk::Clip);
         }
     }
-    if is_map_open_fast()
+    if !taken
+        && is_map_open_fast()
         && !crate::mapmouse::wheel_only()
         && clip_check_due(now, MAP_TAKEN_AT.load(Ordering::Relaxed), false)
         && os_is_foreground(hwnd)
@@ -5840,6 +5865,60 @@ fn raw_mouse_packet(lparam: isize, now: u64) {
         note_kbm_activity();
         os_post_to_window(hwnd, WindowAsk::Map);
     }
+}
+
+/// Whether the mods see a window message: the focus, the keys and the mouse.
+/// While our own menu is open its keys and clicks are its own, or a mod's
+/// window would open on top of it. What ends a press goes to them all the
+/// same, so nothing stays held.
+#[cfg(windows)]
+fn mods_get_message(message: u32, menu_open: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let ends = matches!(
+        message,
+        wm::WM_SETFOCUS
+            | wm::WM_KILLFOCUS
+            | wm::WM_KEYUP
+            | wm::WM_SYSKEYUP
+            | wm::WM_LBUTTONUP
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONUP
+    );
+    ends || (!menu_open && matches!(message, 0x00ff | 0x0100..=0x0109 | 0x0200..=0x020e | 0x02a3))
+}
+
+/// The mods' part in a packet on the raw-input thread. The title's window gets
+/// no `WM_INPUT` then, and they got none either: a camera of theirs did not
+/// turn with the mouse, while the title's own turned behind their backs.
+#[cfg(windows)]
+fn mod_takes_packet(lparam: isize) -> bool {
+    use xiaohu_core::mod_api::{INPUT, Input};
+    if !INPUT.active() || crate::settings::is_open() {
+        return false;
+    }
+    let hwnd = raw_input_hwnd();
+    if !mods_get_packets(hwnd) {
+        return false;
+    }
+    INPUT.dispatch(&Input {
+        kind: 1,
+        message: windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT,
+        hwnd,
+        wparam: 0,
+        lparam,
+        pad: std::ptr::null(),
+    })
+}
+
+/// Whether the mouse is ours to hand on: only while the window is in front.
+#[cfg(windows)]
+fn mods_get_packets(hwnd: usize) -> bool {
+    #[cfg(test)]
+    if let Some(fg) = with_mock_os(|mock| mock.foreground) {
+        return hwnd != 0 && fg == hwnd;
+    }
+    hwnd != 0 && foreground_is_ours()
 }
 
 /// What the raw-input thread asks of the window that holds the mouse.
@@ -6453,7 +6532,8 @@ pub(crate) fn handle_window_message(
     lparam: isize,
 ) -> WindowAction {
     use xiaohu_core::mod_api::{INPUT, Input};
-    if INPUT.active() && matches!(message, 0x0007 | 0x0008 | 0x00ff | 0x0100..=0x0109 | 0x0200..=0x020e | 0x02a3) {
+    let menu_open = crate::settings::is_open();
+    if INPUT.active() && mods_get_message(message, menu_open) {
         let event = Input { kind: 1, message, hwnd: hwnd as usize, wparam, lparam, pad: std::ptr::null() };
         let key = match message {
             wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN | wm::WM_KEYUP | wm::WM_SYSKEYUP if wparam < 256 => {
@@ -6469,8 +6549,13 @@ pub(crate) fn handle_window_message(
         };
         let consumed = INPUT.dispatch_key(&event, key);
         if message == wm::WM_KILLFOCUS { super::clear_mod_keys(); }
-        if consumed {
-            if message == wm::WM_KILLFOCUS { release_focus(hwnd); }
+        // (Under our own menu they only hear of it: the end of a press is the menu's too.)
+        if consumed && !menu_open {
+            if message == wm::WM_KILLFOCUS {
+                release_focus(hwnd);
+            } else if owns_capture(hwnd as usize) && mod_has_pointer() {
+                let _ = set_capture(hwnd, false);
+            }
             return if message == wm::WM_INPUT { WindowAction::DefProc } else { WindowAction::Handled(0) };
         }
     }
@@ -6543,8 +6628,15 @@ pub(crate) fn handle_window_message(
         // SAFETY: plain foreground check on the window thread.
         let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
         if should_hide_pad_cursor(message, lparam, foreground) {
-            // SAFETY: window thread cursor update; null hides cursor over client area.
-            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            // SAFETY: window thread cursor update; null hides cursor over client
+            // area, the arrow is for a mod that has the pointer.
+            unsafe {
+                wm::SetCursor(if mod_has_pointer() {
+                    wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
+                } else {
+                    std::ptr::null_mut()
+                });
+            }
             return WindowAction::Handled(1);
         }
         return WindowAction::PassThrough;
@@ -11545,6 +11637,121 @@ mod tests {
 
         CLIP_CHECKED_AT.store(0, Ordering::Relaxed);
         MAP_TAKEN_AT.store(0, Ordering::Relaxed);
+    }
+
+    /// The camera suite's editor over the picture: the pointer is let go for it
+    /// at once, stays let go behind another window, and is taken back when it
+    /// shuts, but not with the button of the click that shut it still down.
+    #[cfg(windows)]
+    #[test]
+    fn a_mod_with_a_window_of_its_own_gets_the_pointer() {
+        use std::sync::atomic::AtomicI32;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        use xiaohu_core::mod_api::{INPUT, Input};
+
+        static ANSWER: AtomicI32 = AtomicI32::new(0);
+        static PACKETS: AtomicU32 = AtomicU32::new(0);
+        const TEST_RAW: usize = 0x100C;
+        extern "C" fn editor(event: *const Input) -> i32 {
+            // SAFETY: borrowed for the call.
+            let event = unsafe { &*event };
+            if event.hwnd != TEST_RAW {
+                return 0;
+            }
+            if event.message == wm::WM_INPUT {
+                PACKETS.fetch_add(1, Ordering::Relaxed);
+            }
+            ANSWER.load(Ordering::Relaxed)
+        }
+        struct Leaves;
+        impl Drop for Leaves {
+            fn drop(&mut self) {
+                INPUT.unregister(editor as *const () as usize);
+                let _ = mod_has_pointer();
+            }
+        }
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        assert_eq!(INPUT.register(Some(editor)), 1);
+        let _leaves = Leaves;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        let sent = |message: u32, wparam: usize| handle_presenter_message(hwnd, message, wparam, 0);
+        let says = |answer: i32| ANSWER.store(answer, Ordering::Relaxed);
+        MockOsGuard::set_foreground(TEST_RAW);
+
+        // Flying: the packets are the mod's, the mouse stays held.
+        assert!(set_capture(hwnd, true));
+        says(1);
+        MockOsGuard::set_raw_mouse_delta(Some((5, 7)));
+        RAW_MOTION.store(0, Ordering::Relaxed);
+        raw_mouse_packet(0, 1_000_000);
+        assert_eq!(PACKETS.load(Ordering::Relaxed), 1);
+        assert_eq!(RAW_MOTION.load(Ordering::Relaxed), 0, "the game's camera stands");
+        assert!(sent(wm::WM_MOUSEMOVE, 0));
+        assert!(mouse_captured());
+
+        // The editor opens.
+        let _ = MockOsGuard::take_ops();
+        says(2);
+        assert!(sent(wm::WM_MOUSEMOVE, 0));
+        assert!(!mouse_captured());
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
+        );
+        assert!(!set_capture(hwnd, true));
+        assert!(sent(wm::WM_TIMER, KBM_CAPTURE_TIMER));
+        assert!(!mouse_captured(), "the timer does not take it back");
+        assert_eq!(live_mouse_buttons(), 0);
+
+        // Behind another window and back.
+        assert!(sent(wm::WM_KILLFOCUS, 0));
+        assert!(sent(wm::WM_SETFOCUS, 0));
+        says(0);
+        assert!(!sent(wm::WM_KILLFOCUS, 0));
+        assert!(!sent(wm::WM_SETFOCUS, 0));
+        assert!(!mouse_captured(), "a focus message shuts no editor");
+
+        // Shut by a click whose button is still down.
+        FRONT_WAIT.store(FRONT_DONE, Ordering::Relaxed);
+        let _ = with_mock_os(|mock| mock.button_down = true);
+        assert!(!sent(wm::WM_MOUSEMOVE, 0));
+        assert!(!mouse_captured());
+        assert_eq!(live_mouse_buttons(), 0);
+        let _ = with_mock_os(|mock| mock.button_down = false);
+        assert!(sent(wm::WM_TIMER, KBM_CAPTURE_TIMER));
+        assert!(mouse_captured());
+
+        // And the packets are the game's again.
+        RAW_MOTION.store(0, Ordering::Relaxed);
+        raw_mouse_packet(0, 2_000_000);
+        assert_eq!(PACKETS.load(Ordering::Relaxed), 2);
+        CLIP_CHECKED_AT.store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn under_our_menu_the_mods_see_only_what_ends_a_press() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let ends = [
+            wm::WM_SETFOCUS, wm::WM_KILLFOCUS, wm::WM_KEYUP, wm::WM_SYSKEYUP,
+            wm::WM_LBUTTONUP, wm::WM_RBUTTONUP, wm::WM_MBUTTONUP, wm::WM_XBUTTONUP,
+        ];
+        let begins = [
+            wm::WM_KEYDOWN, wm::WM_SYSKEYDOWN, wm::WM_CHAR, wm::WM_MOUSEMOVE,
+            wm::WM_LBUTTONDOWN, wm::WM_MOUSEWHEEL, wm::WM_INPUT, 0x02a3,
+        ];
+        for message in ends {
+            assert!(mods_get_message(message, true) && mods_get_message(message, false));
+        }
+        for message in begins {
+            assert!(!mods_get_message(message, true) && mods_get_message(message, false), "{message:#x}");
+        }
+        assert!(!mods_get_message(wm::WM_TIMER, false));
     }
 
     #[cfg(windows)]

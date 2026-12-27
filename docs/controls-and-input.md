@@ -36,6 +36,9 @@ Stock `xiaohu` only supported keyboard-as-gamepad buttons with no mouse input. O
 | **Xiaohu Settings Menu** | **`F1`** / **`F10`** | — |
 | **Xiaohu Performance Overlay** | **`F9`** | — |
 | **Analog Trigger Keys (minigames)** | **`F11`** | — |
+| **Camera Suite: Editor** (only while the camera suite is on) | **`F2`** | **View** + **Y** |
+| **Camera Suite: Record / Stop** (only while the camera suite is on) | **`F4`** (`Shift+F4` saves the last seconds of play, once that is switched on in the suite's Replay Settings) | **View** + **X** |
+| **Camera Suite: Free Camera** (only while the camera suite is on) | **`Ctrl+F2`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles

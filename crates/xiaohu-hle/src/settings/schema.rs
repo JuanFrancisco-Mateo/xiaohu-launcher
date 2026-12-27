@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use xiaohu_game::settings::{Page, SETTINGS, Setting, Slider, Target, When};
 
 use super::file::victory_txt;
-use super::menu::{PAD_LAYOUT, PAGE0_LAYOUT, Page0Item, UNREAD, opt_offered, section_fallback};
+use super::menu::{PAD_LAYOUT, PAGE0_LAYOUT, Page0Item, opt_offered, section_fallback};
 use super::{
     EXTRAS, ExtraDef, SWITCH_ROWS, choice_label_key, extra_choice_label_key, title_case_choice,
     victory_env_alias, victory_key_for_opt, victory_writes_for_opt,
@@ -88,7 +88,7 @@ struct MenuSchema {
     pages: Vec<PageSpec>,
     sections: Vec<SectionSpec>,
     settings: Vec<SettingSpec>,
-    /// Rows no longer shown ([`UNREAD`]) whose lines may still be in a player's
+    /// Rows not shown ([`opt_offered`]) whose lines may still be in a player's
     /// file: not exported, but their keys stay the menu's.
     hidden: Vec<SettingSpec>,
     managed_keys: BTreeSet<String>,
@@ -900,7 +900,7 @@ fn build_schema() -> MenuSchema {
     }
     let hidden: Vec<SettingSpec> = SETTINGS
         .iter()
-        .filter(|s| UNREAD.contains(&s.key))
+        .filter(|s| !opt_offered(s.key))
         .map(|def| build_opt_spec(def, "untested", None))
         .collect();
 
@@ -1196,7 +1196,7 @@ pub fn menu_schema_json() -> String {
 mod tests {
     use super::*;
     use crate::settings::file::File;
-    use crate::settings::menu::{self, Entry, Menu};
+    use crate::settings::menu::{self, Entry, Menu, UNREAD};
     use crate::settings::{ExtraOpt, Opt, State};
     use std::path::PathBuf;
 
@@ -1658,6 +1658,7 @@ mod tests {
             ("road_ahead", "XIAOHU_ROAD_AHEAD", "VICTORY_ROAD_AHEAD", "framegen", false, defaults::ROAD_AHEAD),
             ("console_pace", "XIAOHU_CONSOLE_PACE", "VICTORY_CONSOLE_PACE", "framegen", false, defaults::CONSOLE_PACE),
             ("phone_photos", "XIAOHU_PHONE_PHOTOS", "VICTORY_PHONE_PHOTOS", "display", true, defaults::PHONE_PHOTOS),
+            ("camera_suite", "XIAOHU_CAMERA_SUITE", "VICTORY_CAMERA_SUITE", "display", false, defaults::CAMERA_SUITE),
             ("fresh_autosave", "XIAOHU_FRESH_AUTOSAVE", "VICTORY_FRESH_AUTOSAVE", "framegen", true, defaults::FRESH_AUTOSAVE),
             ("saved_place", "XIAOHU_SAVED_PLACE", "VICTORY_SAVED_PLACE", "framegen", false, defaults::SAVED_PLACE),
         ] {

@@ -58,6 +58,7 @@ $repo = Split-Path $scripts -Parent
 $script:ReadOnlyMode = [bool]$Snapshot
 $script:SettingsFileOverride = if ($Snapshot -and $SnapshotSettings) { $SnapshotSettings } else { '' }
 try { . (Join-Path $scripts 'launch-checks.ps1') } catch { }
+try { . (Join-Path $scripts 'camera-suite.ps1') } catch { }
 $script:XiaohuVersion = if (Get-Command Get-XiaohuVersion -ErrorAction SilentlyContinue) { Get-XiaohuVersion $repo } else { '' }
 $script:XiaohuBrand = if ($script:XiaohuVersion) { "Xiaohu v$($script:XiaohuVersion)" } else { 'Xiaohu' }
 $script:LauncherTitle = "$($script:XiaohuBrand) Launcher"
@@ -361,6 +362,42 @@ function Get-OldSettingsFile {
     return ''
 }
 
+# Before a line of the old file that does not count in this folder (the F1 menu writes the same words, DID_NOT_COUNT in
+# crates\xiaohu-hle\src\settings\file.rs).
+$OlderLineMark = '# from the older file, not in effect here: '
+
+# The lines a change here is laid over: this folder's victory-settings.txt or, where there is none yet, all those of the old
+# one the game takes then ($OldFile). The file made by the change hides that one from the next start on, and everything chosen
+# before would be gone. Nothing is written into the old file; one that cannot be read stops the change. As comments, with
+# $OlderLineMark: the folders the launcher names itself (Get-OwnSettingLines), or the player would be sent to other saves;
+# empty lines, which the game passed over there and which here would go over the choice settings.ini has; and the lines of a row
+# for which settings.ini ($IniRows) has another choice, the later one, which a start from here takes as long as the file says
+# nothing of the row (Add-KeptChoices).
+function Read-SettingsForChange([string]$Path, [string]$OldFile = $(if ($SelfTest -or $Snapshot) { '' } else { Get-OldSettingsFile }), $IniRows = $null) {
+    $info = @{}
+    $entries = Read-SettingsFile $Path $info
+    if ($info.Exists -or -not $OldFile -or -not (Test-Path -LiteralPath $OldFile -PathType Leaf)) { return , $entries }
+    $entries = Read-SettingsFile $OldFile
+    if ($null -eq $IniRows) {
+        $IniRows = @{}
+        if (Get-WindowGameIni) { $IniRows = Read-GameIniRows (Read-VictorySettingsMap $Path) $repo }
+    }
+    $last = @{}
+    foreach ($e in $entries) { if ($e.Kind -eq 'setting') { $last[$e.Name.ToUpperInvariant()] = $e.Value.Trim('"', "'") } }
+    $not = @{}
+    foreach ($n in $last.Keys) { if (-not $last[$n]) { $not[$n] = $true } }
+    foreach ($n in 'HOME', 'DATA_DIR', 'CACHE_DIR', 'MNK_BINDINGS', 'CONTROLS_INI', 'SETTINGS_FILE', 'MENU_FILE') { $not["XIAOHU_$n"] = $true; $not["VICTORY_$n"] = $true }
+    foreach ($row in $ChoiceRows) {
+        if (-not $row.Key -or -not $IniRows[$row.Key]) { continue }
+        $lines = Get-LinesOfIniChoice $row.Key $IniRows[$row.Key]
+        if (@($lines.Keys | Where-Object { "$($last[$_])" -ine $lines[$_] }).Count) { foreach ($n in @($row.Names) + @($lines.Keys)) { $not[$n] = $true } }
+    }
+    foreach ($e in $entries) {
+        if ($e.Kind -eq 'setting' -and $not[$e.Name.ToUpperInvariant()]) { $e.Kind = 'text'; $e.Raw = "$OlderLineMark$($e.Raw)" }
+    }
+    return , $entries
+}
+
 # The game's own settings.ini with every choice at its default. The F1 menu keeps its choices there too, and they count in
 # every version's folder. Kept as they are, in whatever section: what the player made by hand (the controller's buttons,
 # bind_*, and its sticks, dead zones and vibration, pad_*), the layer's own keys (where the pipeline cache lies, worker
@@ -522,7 +559,7 @@ function Find-StraySettings([string]$Dir) {
 function Merge-StraySettings([string]$Dir, [string[]]$Paths) {
     if ($script:ReadOnlyMode) { throw 'refusing to merge stray settings in read-only snapshot mode' }
     $target = Join-Path $Dir $SettingsName
-    $entries = Read-SettingsFile $target
+    $entries = Read-SettingsForChange $target
     $n = 0
     foreach ($p in $Paths) {
         foreach ($e in (Read-SettingsFile $p)) {
@@ -1137,8 +1174,8 @@ function Resolve-LauncherPlayLaunch {
             if ($hasMenuDlss) {
                 $curDlss = "$($map['VICTORY_MENU_DLSS'])".Trim().ToLowerInvariant()
                 if ($curDlss -notin @('off', '0')) {
-                    $nextDlss = if ($cmd.RenderScale -eq 'high') { 'quality' } else { 'performance' }
-                    [void](Set-SettingEntry $entries 'VICTORY_MENU_DLSS' $nextDlss)
+                    # Back to its default: no mode has this page's 0.75, and any mode named here would go over it.
+                    [void](Set-SettingEntry $entries 'VICTORY_MENU_DLSS' '')
                     $dirty = $true
                 }
             }
@@ -1838,6 +1875,7 @@ function Invoke-LegacyIniMigration([string]$Dir, $Model, $Entries) {
     if (-not $Model.LegacyMigrations -or $Model.LegacyMigrations.Count -eq 0) { return 0 }
     $ini = Read-LauncherIni $Dir
     $moved = 0
+    if (-not (Test-Path -LiteralPath (Join-Path $Dir $SettingsName) -PathType Leaf)) { $Entries = Read-SettingsForChange (Join-Path $Dir $SettingsName) }
     foreach ($item in @($Model.LegacyMigrations)) {
         Apply-F1SettingToEntries $item.Spec $item.CurrentId $Entries $Model.Header
         if ($item.LegacyKey -and $ini.ContainsKey($item.LegacyKey)) {
@@ -1880,7 +1918,7 @@ function Get-SelfTestSchemaFixture {
     "VICTORY_MENU_FPS", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_RES", "VICTORY_MNK",
     "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
     "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
-    "XIAOHU_BRAIN", "XIAOHU_BRAIN_NEURAL", "XIAOHU_SKIP_HIDDEN", "XIAOHU_PHONE_PHOTOS", "XIAOHU_TUNE", "XIAOHU_FRESH_AUTOSAVE", "XIAOHU_CONSOLE_PACE", "XIAOHU_SAVED_PLACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
+    "XIAOHU_BRAIN", "XIAOHU_BRAIN_NEURAL", "XIAOHU_SKIP_HIDDEN", "XIAOHU_PHONE_PHOTOS", "XIAOHU_CAMERA_SUITE", "XIAOHU_TUNE", "XIAOHU_FRESH_AUTOSAVE", "XIAOHU_CONSOLE_PACE", "XIAOHU_SAVED_PLACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
     "XIAOHU_AMBIENT_ROOM_NEAR", "XIAOHU_FG_EVEN_SHOW", "XIAOHU_GI_FRESH", "XIAOHU_REFL_RAYS_HIGH", "XIAOHU_SETTING_GRASS_LOD",
     "XIAOHU_HDR", "XIAOHU_HDR_MAX_NITS", "XIAOHU_HDR_PAPER_WHITE", "XIAOHU_LOAD_TIP",
     "XIAOHU_MFG_UNLOCKER", "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY", "XIAOHU_SKIP_INTRO", "XIAOHU_VSYNC"
@@ -2147,6 +2185,18 @@ function Get-SelfTestSchemaFixture {
       "values": [
         {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_PHONE_PHOTOS", "value": "0"}]},
         {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_PHONE_PHOTOS", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "camera_suite", "page": "xiaohu", "section": "display",
+      "section_label_key": "menu.section.display", "section_label_fallback": "DISPLAY / OVERLAYS",
+      "label_key": "setting.camera_suite.label", "label_fallback": "Camera suite (experimental)",
+      "about_key": "setting.camera_suite.about", "about_fallback": "Films what you play as a real scene: play it back, fly a free camera through it, set camera moves, direct actors and save it as a video. F2 opens it, F4 records. Story mode only. It needs the folder camera-suite; the launcher's Mods page also fetches the video encoder. Takes effect after a restart.",
+      "key": "XIAOHU_CAMERA_SUITE", "read_keys": ["XIAOHU_CAMERA_SUITE", "VICTORY_CAMERA_SUITE"],
+      "kind": "toggle", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_CAMERA_SUITE", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_CAMERA_SUITE", "value": "1"}]}
       ]
     },
     {
@@ -2486,10 +2536,92 @@ function Get-LoadModsEnabled([string]$SettingsPath) {
 
 function Set-LoadModsEnabled([string]$SettingsPath, [bool]$Enabled) {
     if ($script:ReadOnlyMode) { throw 'refusing to write XIAOHU_NO_MODS in read-only snapshot mode' }
-    $entries = Read-SettingsFile $SettingsPath
+    $entries = Read-SettingsForChange $SettingsPath
     $val = if ($Enabled) { '' } else { '1' }
     [void](Set-SettingEntry $entries 'XIAOHU_NO_MODS' $val)
     Write-SettingsFile $SettingsPath $entries
+}
+
+# Extra English texts for the AMDNR row where no locales\*.json can be read (matching locales\en.json).
+$AmdnrExtraEnglish = @{
+    copied_on = 'Copied into {0}. Switched on from the next start.'
+    mods_off  = 'Load mods is off, so AMDNR will not load either.'
+    mods_on   = 'Switch Load mods on'
+}
+
+# One text of the AMDNR row, in the player's language.
+function Get-AmdnrText([string]$Key, [object[]]$With = @(), [hashtable]$Messages = $null) {
+    $words = if ($null -ne $Messages) { $Messages } elseif ($script:AmdnrWords) { $script:AmdnrWords } else { @{} }
+    $fallback = if ($AmdnrExtraEnglish.ContainsKey($Key)) { [string]$AmdnrExtraEnglish[$Key] } elseif ($amdnrEnglish -and $amdnrEnglish.ContainsKey($Key)) { [string]$amdnrEnglish[$Key] } else { '' }
+    $t = Resolve-LocaleText $words "launcher.amdnr.$Key" $fallback
+    for ($i = 0; $i -lt $With.Count; $i++) { $t = $t.Replace("{$i}", [string]$With[$i]) }
+    return $t
+}
+
+function Set-AmdnrEnabled([string]$SettingsPath, [bool]$Enabled) {
+    if ($script:ReadOnlyMode) { throw 'refusing to write XIAOHU_AMDNR in read-only snapshot mode' }
+    $entries = Read-SettingsForChange $SettingsPath
+    [void](Set-SettingEntry $entries 'XIAOHU_AMDNR' $(if ($Enabled) { '1' } else { '0' }))
+    Write-SettingsFile $SettingsPath $entries
+}
+
+# Computes the AMDNR row state alongside Load mods: warns when AMDNR is ticked while XIAOHU_NO_MODS=1.
+function Get-AmdnrRowModel {
+    param(
+        [string]$RepoDir,
+        [string]$GpuName = '',
+        [string]$SettingsPath = '',
+        $Said = $null,
+        [scriptblock]$Named = $null
+    )
+    $entries = if ($SettingsPath) { Read-SettingsFile $SettingsPath } else { New-Object System.Collections.ArrayList }
+    $map = @{}
+    foreach ($e in $entries) { if ($e.Kind -eq 'setting') { $map[$e.Name.ToUpperInvariant()] = $e.Value } }
+    $state = if ($Named) { Get-AmdnrState $RepoDir $GpuName $map $Said $Named } else { Get-AmdnrState $RepoDir $GpuName $map $Said }
+    $modsEnabled = if ($SettingsPath) { Get-LoadModsEnabled $SettingsPath } else { -not ($map.ContainsKey('XIAOHU_NO_MODS') -and "$($map['XIAOHU_NO_MODS'])".Trim() -eq '1') }
+    $modsOffWarn = [bool]($state.Usable -and $state.On -and (-not $modsEnabled))
+    $dot = if ($modsOffWarn) { 'warn' } else { [string]$state.Dot }
+    return @{
+        Entries     = $entries
+        State       = $state
+        ModsEnabled = [bool]$modsEnabled
+        ModsOffWarn = $modsOffWarn
+        Dot         = $dot
+    }
+}
+
+# Applies the post-copy decision after Import-AmdnrCopy / Remove-AmdnrCopy: an accepted copy on an allowed card
+# switches AMDNR on for the next start by itself.
+function Complete-AmdnrImport {
+    param(
+        $Result,
+        [string]$ErrorText = '',
+        [string]$GpuName = '',
+        [string]$SettingsPath = '',
+        [hashtable]$Messages = $null
+    )
+    if ($ErrorText) {
+        return @{ Ok = $false; SwitchedOn = $false; Key = 'err_copy'; Text = (Get-AmdnrText 'err_copy' @($ErrorText) $Messages) }
+    }
+    if (-not $Result -or -not $Result.Ok) {
+        $k = if ($Result -and $Result.Key) { [string]$Result.Key } else { 'err_copy' }
+        $a = if ($Result -and $Result.Args) { @($Result.Args) } else { @() }
+        return @{ Ok = $false; SwitchedOn = $false; Key = $k; Text = (Get-AmdnrText $k $a $Messages) }
+    }
+    $key = [string]$Result.Key
+    $argsArr = if ($Result.Args) { @($Result.Args) } else { @() }
+    $cardAllowed = if (Get-Command Test-AmdnrCard -ErrorAction SilentlyContinue) { (Test-AmdnrCard $GpuName) -ne 'no' } else { $false }
+    if ($key -eq 'copied' -and $cardAllowed -and $SettingsPath) {
+        try {
+            Set-AmdnrEnabled $SettingsPath $true
+            return @{ Ok = $true; SwitchedOn = $true; Key = 'copied_on'; Text = (Get-AmdnrText 'copied_on' $argsArr $Messages) }
+        } catch {
+            $copiedText = Get-AmdnrText 'copied' $argsArr $Messages
+            $saveWhy = Get-SaveFailureText $_ 'Not saved: '
+            return @{ Ok = $true; SwitchedOn = $false; Key = 'copied'; Text = "$copiedText $saveWhy" }
+        }
+    }
+    return @{ Ok = $true; SwitchedOn = $false; Key = $key; Text = (Get-AmdnrText $key $argsArr $Messages) }
 }
 
 function Format-ModSize([int64]$Bytes) {
@@ -3746,15 +3878,16 @@ function Install-UpdateFiles([string]$InstallDir, [string]$ExtractedRoot, [strin
     }
 }
 
-# Replacement shaders the version here brought along, that the new version has no more. The game loads every file in
-# that folder, so one taken out of the release must go here too. Only files that are unchanged since that version.
+# Replacement shaders, and files of the camera suite, the version here brought along, that the new version has no more. The
+# game loads every file in the shaders' folder, so one taken out of the release must go here too; the suite's source zip is
+# named after its version. Only files that are unchanged since that version: what the player fetched is in no list.
 function Get-DroppedShaderFiles([string]$InstallDir, $NewEntries) {
     $old = Read-ReleaseManifestEntries (Join-Path $InstallDir 'RELEASE\MANIFEST.txt')
     if (-not $old.Ok) { return @() }
     $new = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($e in @($NewEntries)) { [void]$new.Add([string]$e.Path) }
     return @(foreach ($e in $old.Entries) {
-            if ($e.Path -notlike 'target\shader-replace\*' -or $new.Contains($e.Path)) { continue }
+            if (($e.Path -notlike 'target\shader-replace\*' -and $e.Path -notlike 'camera-suite\*') -or $new.Contains($e.Path)) { continue }
             $f = Join-Path $InstallDir $e.Path
             if ((Test-Path -LiteralPath $f -PathType Leaf) -and (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -eq $e.Hash) { $e.Path }
         })
@@ -4146,9 +4279,9 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
         # Frame generation saved in F1: 3x and 4x start as 2x where FSR makes it. With XIAOHU_FG_SAVED_X and the generator on
         # automatic they come back as they were.
         @{ Card = $amd; Ram = 32600; What = 'frame generation 3x, generator automatic, as in 3.6'; File = "VICTORY_MENU_FRAMEGEN=3`r`nVICTORY_MENU_FG_TYPE=auto"; Want = '*'
-            Start = @{ VICTORY_FRAMEGEN = ''; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'fsr4' } }
+            Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'auto' } }
         @{ Card = $n1660; Ram = 32600; What = 'frame generation 4x, generator automatic, as in 3.6'; File = 'VICTORY_MENU_FRAMEGEN=4'; Want = '*'
-            Start = @{ VICTORY_FRAMEGEN = ''; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2' } }
+            Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'auto' } }
         @{ Card = $amd; Ram = 32600; What = 'frame generation 3x, generator automatic'; File = "XIAOHU_FG_SAVED_X=1`r`nVICTORY_MENU_FRAMEGEN=3`r`nVICTORY_MENU_FG_TYPE=auto"; Want = '*'
             Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '3'; VICTORY_FSR_FRAMEGEN = '4'; VICTORY_PC_FSR = '1'; VICTORY_MENU_FRAMEGEN = '3'; VICTORY_MENU_FG_TYPE = 'auto' } }
         @{ Card = $arc; Ram = 32600; What = 'frame generation 4x, no generator named'; File = "XIAOHU_FG_SAVED_X=1`r`nVICTORY_MENU_FRAMEGEN=4"; Want = '*'
@@ -4156,15 +4289,17 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
         @{ Card = $amd; Ram = 32600; What = 'frame generation 3x, FSR by name'; File = "XIAOHU_FG_SAVED_X=1`r`nVICTORY_MENU_FRAMEGEN=3`r`nVICTORY_MENU_FG_TYPE=fsr"; Want = '*'
             Start = @{ VICTORY_FRAMEGEN = ''; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'fsr4' } }
         @{ Card = $amd; Ram = 32600; What = 'frame generation 2x, generator automatic'; File = "VICTORY_MENU_FRAMEGEN=2`r`nVICTORY_MENU_FG_TYPE=auto"; Want = '*'
-            Start = @{ VICTORY_FRAMEGEN = ''; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'fsr4' } }
+            Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'auto' } }
         @{ Card = $arc; Ram = 32600; What = 'frame generation 3x, XIAOHU_FG_SAVED_X=0'; File = "VICTORY_MENU_FRAMEGEN=3`r`nXIAOHU_FG_SAVED_X=0"; Want = '*'
-            Start = @{ VICTORY_FRAMEGEN = ''; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'fsr4' } }
+            Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'auto' } }
         @{ Card = $amd; Ram = 32600; Hz = 60; What = 'frame generation 3x, generator automatic, 60 Hz'; File = "XIAOHU_FG_SAVED_X=1`r`nVICTORY_MENU_FRAMEGEN=3`r`nVICTORY_MENU_FG_TYPE=auto"; Want = '*'
-            Start = @{ VICTORY_FRAMEGEN = ''; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'fsr4' } }
+            Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'auto' } }
         @{ Card = $n1660; Ram = 32600; What = 'frame generation 4x, generator automatic'; File = "XIAOHU_FG_SAVED_X=1`r`nVICTORY_MENU_FRAMEGEN=4"; Want = '*'
             Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '4'; VICTORY_PC_FSR = '1'; VICTORY_MENU_FRAMEGEN = '4'; VICTORY_MENU_FG_TYPE = 'auto' } }
         @{ Card = $n4070; Ram = 32600; What = 'frame generation 2x with DLSS'; File = "VICTORY_MENU_FRAMEGEN=2`r`nVICTORY_MENU_FG_TYPE=dlss"; Want = '*'
             Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '2'; VICTORY_FSR_FRAMEGEN = ''; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'dlss' } }
+        @{ Card = $n4070; Ram = 32600; What = 'mode 1, upscaler off in F1, MVFG'; Launcher = "mode=1`r`nmode_chosen=1"; File = "VICTORY_UPSCALER=`r`nVICTORY_MENU_DLSS=off`r`nVICTORY_PC_FSR=`r`nVICTORY_MENU_FG_TYPE=mvfg"; Want = '*'
+            Start = @{ XIAOHU_UPSCALER = 'off'; VICTORY_DLSS = ''; VICTORY_MENU_DLSS = 'off'; VICTORY_NATIVE_1440P = '1'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'mvfg'; __ARGS = '*--console series-x*' } }
         @{ Card = $n4070; Ram = 32600; What = 'common shaders prepared, no list yet'; Choice = 'common'; NoList = $true; Want = '*'; Start = @{ XIAOHU_TWO_TIER = ''; XIAOHU_COMMON_PIPELINES = '' } }
         @{ Card = $n4070; Ram = 32600; What = 'all shaders asked for, no list yet'; Choice = 'all'; NoList = $true; Want = '*'; Start = @{ XIAOHU_TWO_TIER = '0' } }
     )
@@ -4897,6 +5032,7 @@ function Invoke-SelfTestHeadless {
                 @('road_ahead', 'XIAOHU_ROAD_AHEAD', 'VICTORY_ROAD_AHEAD', 'off', 'on', $true, 'Load ahead while driving'),
                 @('console_pace', 'XIAOHU_CONSOLE_PACE', 'VICTORY_CONSOLE_PACE', 'off', 'on', $true, 'Console pace for hidden work'),
                 @('phone_photos', 'XIAOHU_PHONE_PHOTOS', 'VICTORY_PHONE_PHOTOS', 'off', 'on', $false, 'Phone photos as files'),
+                @('camera_suite', 'XIAOHU_CAMERA_SUITE', 'VICTORY_CAMERA_SUITE', 'off', 'on', $true, 'Camera suite (experimental)'),
                 @('fresh_autosave', 'XIAOHU_FRESH_AUTOSAVE', 'VICTORY_FRESH_AUTOSAVE', 'off', 'on', $false, 'Fresh autosave before missions (experimental)'),
                 @('saved_place', 'XIAOHU_SAVED_PLACE', 'VICTORY_SAVED_PLACE', 'off', 'on', $true, 'Stand where I saved (experimental)'))) {
             $swId, $swVar, $swAlias, $swOff, $swOn, $swRestart, $swLabel, $swStart = $sw
@@ -5468,6 +5604,18 @@ function Invoke-SelfTestHeadless {
         $null = Reset-SettingsFile $rsPath $rsData $rsOld
         $rsGot = [IO.File]::ReadAllText($rsPath)
         & $check ($rsGot -ceq "$DefaultSettingsHeader`r`nXIAOHU_PAD_BIND_A=pad:b`r`nXIAOHU_PAD_BIND_B=`r`nVICTORY_PAD_LEFT_DEADZONE=10`r`n") "reset without a file in the folder takes the controller over from the old one, and no folder"
+        # The first change in a folder without a file is laid over the old one's lines, which stay as they are.
+        $seedText = "# my notes`r`nXIAOHU_PAD_BIND_A=pad:b`r`nXIAOHU_DATA_DIR=E:\old`r`nVICTORY_MENU_FPS=60`r`nVICTORY_FRAME_INTERVAL_MS=`r`nVICTORY_REFLEX=boost`r`n`r`nXIAOHU_NEAR=`r`nXIAOHU_LANGUAGE=pl`r`n"
+        [IO.File]::WriteAllText($rsOld, $seedText)
+        Remove-Item -LiteralPath $rsPath
+        $seed = Read-SettingsForChange $rsPath $rsOld @{ frame_rate = '120'; reflex = 'boost' }
+        [void](Set-SettingEntry $seed 'XIAOHU_HDR' '1')
+        Write-SettingsFile $rsPath $seed
+        $seedWant = "# my notes`r`nXIAOHU_PAD_BIND_A=pad:b`r`n${OlderLineMark}XIAOHU_DATA_DIR=E:\old`r`n${OlderLineMark}VICTORY_MENU_FPS=60`r`n${OlderLineMark}VICTORY_FRAME_INTERVAL_MS=`r`nVICTORY_REFLEX=boost`r`n`r`n${OlderLineMark}XIAOHU_NEAR=`r`nXIAOHU_LANGUAGE=pl`r`nXIAOHU_HDR=1`r`n"
+        $seedGot = [IO.File]::ReadAllText($rsPath)
+        & $check ($seedGot -ceq $seedWant -and [IO.File]::ReadAllText($rsOld) -ceq $seedText) "the first change in a new folder keeps the older file's lines; its folders and what settings.ini chose later stay out$(if ($seedGot -cne $seedWant) { ": $seedGot" })"
+        $seedOwn = Read-SettingsForChange $rsPath $rsOld @{}
+        & $check ($seedOwn.Count -eq 10 -and (Read-SettingsForChange (Join-Path $rsDir 'none.txt') '').Count -eq 0) "a folder's own file is the only one a change is laid over"
         $rsTold = @(foreach ($tag in $SupportedLocales) {
                 $own = ([IO.File]::ReadAllText((Join-Path $repo "locales\$tag.json"), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
                 foreach ($k in 'launcher.reset.title', 'launcher.reset.ask', 'launcher.reset.about', 'menu.reset.about', 'menu.reset.confirm', 'menu.reset.done') { if (-not $own.$k) { "${tag}:$k" } }
@@ -5901,6 +6049,16 @@ function Invoke-SelfTestHeadless {
             $smLines[5] -ceq 'XIAOHU_UPSCALER_SCALE=0.75' -and
             $smLines[6] -ceq 'CUSTOM_USER_NOTE=keep_me' -and
             $smLines[8] -ceq '; trailing comment') 'Play with Mode + Render Scale changed in session updates owned keys in place while keeping XIAOHU_RT_COUNTERS, XIAOHU_STREAM_BUDGET, and comments in order'
+
+        # (c1) Render Scale clicked after an upscaler mode was chosen: the mode's line is emptied and the page's own size handed on. "Off" stays, and so does a mode where nothing was clicked.
+        $rsSp = Join-Path (New-Item -ItemType Directory -Force (Join-Path $tmp 'play-scale')).FullName $SettingsName
+        $rsWrong = @(foreach ($c in @('balanced', 'high', $true, '', '0.75'), @('ultraquality', 'medium', $true, '', '0.58'), @('off', 'high', $true, 'off', '0.75'), @('quality', 'high', $false, 'quality', '')) {
+                [IO.File]::WriteAllText($rsSp, "# mine`r`nVICTORY_MENU_DLSS=$($c[0])`r`nCUSTOM_KEEP=1`r`n", (New-Object Text.UTF8Encoding($false)))
+                $rsGot = Resolve-LauncherPlayLaunch -SettingsPath $rsSp -Mode '3' -RenderScale $c[1] -RenderScaleChangedInSession $c[2]
+                $rsSaid = "$(@(Read-VictorySettingsLines $rsSp) -join '|') $($rsGot.Env['GTA6_RENDER_SCALE'])"
+                if ($rsSaid -cne "# mine|VICTORY_MENU_DLSS=$($c[3])|CUSTOM_KEEP=1 $($c[4])") { "$($c[0]), $($c[1]): $rsSaid" }
+            })
+        & $check ($rsWrong.Count -eq 0) "Render Scale clicked after an upscaler mode of F1 counts as it says, 0.58 or 0.75$(if ($rsWrong.Count) { ' (' + ($rsWrong -join '; ') + ')' })"
 
         # (c2) Pipeline LRU cap checkbox: Get-PlayCommand + launcher.ini + settings-keep + eligibility.
         $cPipeOff = Get-PlayCommand '3' -PipelineLruCap 'off' -PipelineLruCapEligible $true
@@ -6406,6 +6564,83 @@ function Invoke-SelfTestHeadless {
         $isBackOn = (Get-LoadModsEnabled $modsSetPath)
         & $check ($isOffNow -and $isBackOn) 'Load mods master switch writes XIAOHU_NO_MODS=1 when off and clears it when switched back on'
 
+        # AMDNR row: warning when Load mods is off while AMDNR is ticked, and auto-enabling an accepted copy on an allowed card.
+        $amdnrSandbox = Join-Path $tmp 'amdnr-selftest'
+        $amdnrSlotDir = Join-Path $amdnrSandbox $amdnrFolder
+        New-Item -ItemType Directory -Force -Path $amdnrSlotDir | Out-Null
+        [IO.File]::WriteAllText((Join-Path $amdnrSlotDir $amdnrFile), 'stub')
+        $amdnrSetPath = Join-Path $amdnrSandbox $SettingsName
+        $amdnrCardOk = 'AMD Radeon RX 7800 XT'
+        $amdnrCardApu = 'AMD Radeon(TM) Graphics'
+        $amdnrNamed = { param($p) $true }
+        Set-AmdnrEnabled $amdnrSetPath $true
+        Set-LoadModsEnabled $amdnrSetPath $false
+        $amWarn = Get-AmdnrRowModel -RepoDir $amdnrSandbox -GpuName $amdnrCardOk -SettingsPath $amdnrSetPath -Named $amdnrNamed
+        Set-LoadModsEnabled $amdnrSetPath $true
+        $amClear = Get-AmdnrRowModel -RepoDir $amdnrSandbox -GpuName $amdnrCardOk -SettingsPath $amdnrSetPath -Named $amdnrNamed
+        & $check ($amWarn.State.On -and (-not $amWarn.ModsEnabled) -and $amWarn.ModsOffWarn -and $amWarn.Dot -eq 'warn' -and $amClear.State.On -and $amClear.ModsEnabled -and (-not $amClear.ModsOffWarn) -and $amClear.Dot -eq 'ok') 'AMDNR warns while Load mods is off and AMDNR is ticked, and clears at once when Load mods is switched on'
+
+        Set-LoadModsEnabled $amdnrSetPath $false
+        Set-AmdnrEnabled $amdnrSetPath $false
+        $amUnticked = Get-AmdnrRowModel -RepoDir $amdnrSandbox -GpuName $amdnrCardOk -SettingsPath $amdnrSetPath -Named $amdnrNamed
+        Set-AmdnrEnabled $amdnrSetPath $true
+        $amNvCard = Get-AmdnrRowModel -RepoDir $amdnrSandbox -GpuName 'NVIDIA GeForce RTX 4070' -SettingsPath $amdnrSetPath -Named $amdnrNamed
+        & $check ((-not $amUnticked.ModsOffWarn) -and (-not $amNvCard.ModsOffWarn)) 'AMDNR Load mods warning stays hidden when AMDNR is unticked or on a disallowed card'
+
+        Remove-Item -LiteralPath $amdnrSetPath -Force
+        $amCopied = Complete-AmdnrImport -Result @{ Ok = $true; Key = 'copied'; Args = @($amdnrFolder) } -GpuName $amdnrCardOk -SettingsPath $amdnrSetPath -Messages $locEn.Messages
+        $amAfterCopy = Get-AmdnrRowModel -RepoDir $amdnrSandbox -GpuName $amdnrCardOk -SettingsPath $amdnrSetPath -Named $amdnrNamed
+        Remove-Item -LiteralPath $amdnrSetPath -Force
+        $amApuCopy = Complete-AmdnrImport -Result @{ Ok = $true; Key = 'copied'; Args = @($amdnrFolder) } -GpuName $amdnrCardApu -SettingsPath $amdnrSetPath -Messages $locEn.Messages
+        Remove-Item -LiteralPath $amdnrSetPath -Force
+        $amRejected = Complete-AmdnrImport -Result @{ Ok = $false; Key = 'err_unknown'; Args = @() } -GpuName $amdnrCardOk -SettingsPath $amdnrSetPath -Messages $locEn.Messages
+        $amBadCard = Complete-AmdnrImport -Result @{ Ok = $true; Key = 'copied'; Args = @($amdnrFolder) } -GpuName 'NVIDIA GeForce RTX 4070' -SettingsPath $amdnrSetPath -Messages $locEn.Messages
+        $amOldAmd = Complete-AmdnrImport -Result @{ Ok = $true; Key = 'copied'; Args = @($amdnrFolder) } -GpuName 'AMD Radeon RX 5700 XT' -SettingsPath $amdnrSetPath -Messages $locEn.Messages
+        $amRemoved = Complete-AmdnrImport -Result @{ Ok = $true; Key = 'removed'; Args = @() } -GpuName $amdnrCardOk -SettingsPath $amdnrSetPath -Messages $locEn.Messages
+        $amCopyWant = $AmdnrExtraEnglish.copied_on.Replace('{0}', $amdnrFolder)
+        & $check ($amCopied.Ok -and $amCopied.SwitchedOn -and $amCopied.Key -eq 'copied_on' -and $amCopied.Text -ceq $amCopyWant -and $amAfterCopy.State.On -and $amApuCopy.SwitchedOn -and (-not $amRejected.Ok) -and (-not $amRejected.SwitchedOn) -and (-not $amBadCard.SwitchedOn) -and (-not $amOldAmd.SwitchedOn) -and (-not $amRemoved.SwitchedOn) -and (-not (Test-Path -LiteralPath $amdnrSetPath))) 'choosing an accepted AMDNR copy switches it on by itself on an allowed Radeon card, and leaves it off on rejection, removal, or disallowed cards'
+
+        $amByHand = Get-AmdnrRowModel -RepoDir $amdnrSandbox -GpuName $amdnrCardOk -SettingsPath $amdnrSetPath -Named $amdnrNamed
+        Set-AmdnrEnabled $amdnrSetPath $false
+        $amStaysOff = Get-AmdnrRowModel -RepoDir $amdnrSandbox -GpuName $amdnrCardOk -SettingsPath $amdnrSetPath -Named $amdnrNamed
+        $amOffLines = [IO.File]::ReadAllLines($amdnrSetPath)
+        & $check ($amByHand.State.HasCopy -and (-not $amByHand.State.On) -and $amByHand.State.State -eq 'ready' -and $amStaysOff.State.HasCopy -and (-not $amStaysOff.State.On) -and $amStaysOff.State.State -eq 'ready' -and ($amOffLines -ccontains 'XIAOHU_AMDNR=0')) 'a copy already in the slot without XIAOHU_AMDNR or switched off by hand stays off'
+
+        $amLocaleBad = New-Object System.Collections.ArrayList
+        foreach ($tag in $SupportedLocales) {
+            $lp = Join-Path $repo "locales\$tag.json"
+            $rawBytes = [IO.File]::ReadAllBytes($lp)
+            if ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF) { [void]$amLocaleBad.Add("${tag}:bom"); continue }
+            $rawLines = [IO.File]::ReadAllLines($lp, [Text.Encoding]::UTF8)
+            $amKeys = @($rawLines | ForEach-Object { if ($_ -match '^\s*"(launcher\.amdnr\.[^"]+)"\s*:') { $Matches[1] } })
+            $amSorted = [string[]]@($amKeys)
+            [Array]::Sort($amSorted, [StringComparer]::Ordinal)
+            if (($amKeys -join '|') -cne ($amSorted -join '|')) { [void]$amLocaleBad.Add("${tag}:unsorted") }
+            $ownMsgs = ([IO.File]::ReadAllText($lp, [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
+            foreach ($k in 'copied_on', 'mods_off', 'mods_on') {
+                $val = [string]$ownMsgs."launcher.amdnr.$k"
+                if (-not $val -or $val.Contains('{0}') -ne $AmdnrExtraEnglish[$k].Contains('{0}')) { [void]$amLocaleBad.Add("${tag}:$k") }
+                elseif ($tag -eq 'en' -and $val -cne $AmdnrExtraEnglish[$k]) { [void]$amLocaleBad.Add("en:$k-mismatch") }
+            }
+        }
+        $amFallbackOk = (Get-AmdnrText 'mods_off' @() @{}) -ceq $AmdnrExtraEnglish.mods_off -and (Get-AmdnrText 'mods_on' @() @{}) -ceq $AmdnrExtraEnglish.mods_on -and (Get-AmdnrText 'copied_on' @($amdnrFolder) @{}) -ceq $amCopyWant
+        & $check ($amLocaleBad.Count -eq 0 -and $amFallbackOk) "AMDNR copied_on, mods_off and mods_on texts parse cleanly (UTF-8, no BOM, sorted) in all $($SupportedLocales.Count) languages$(if ($amLocaleBad.Count) { ": $($amLocaleBad -join ', ')" })"
+
+        $amSrcText = [IO.File]::ReadAllText($PSCommandPath)
+        $amRowMatch = [regex]::Match($amSrcText, 'elseif \(\$r\.Id -eq ''Amdnr''\) \{[^\r\n]*\r?\n[^\r\n]*\r?\n\s*\$extra = ''([^'']+)''')
+        $amXamlOk = $false
+        if ($amRowMatch.Success) {
+            try {
+                [xml]$amXml = "<Root xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>$($amRowMatch.Groups[1].Value)</Root>"
+                $amNs = New-Object System.Xml.XmlNamespaceManager($amXml.NameTable)
+                $amNs.AddNamespace('x', 'http://schemas.microsoft.com/winfx/2006/xaml')
+                $amNames = @($amXml.SelectNodes('//*[@x:Name]', $amNs) | ForEach-Object { $_.GetAttribute('Name', 'http://schemas.microsoft.com/winfx/2006/xaml') })
+                $amXamlOk = ($amNames -contains 'AmdnrNote') -and ($amNames -contains 'AmdnrModsWarn') -and ($amNames -contains 'AmdnrModsWarnText') -and ($amNames -contains 'AmdnrModsOn')
+            } catch { $amXamlOk = $false }
+        }
+        $amWireOk = ($amSrcText -match '(?m)^\$ui\.AmdnrModsOn\.Add_Click\(\{\s*Invoke-SetLoadMods \$true\s*\}\)') -and ($amSrcText -match '(?m)^\s*Invoke-SetLoadMods \(\[bool\]\$ui\.ModsLoadToggle\.IsChecked\)')
+        & $check ($amXamlOk -and $amWireOk) 'AMDNR row XAML keeps the risk text, parses cleanly, and wires Switch Load mods on to the existing master switch path'
+
         # Mod load failure log parser (plain words for 126, 193, 5).
         $failLogPath = Join-Path $modsSandbox 'fake-mod-fail.log'
         $failLogLines = @(
@@ -6430,6 +6665,71 @@ function Invoke-SelfTestHeadless {
             })
         $virusOwn = @((Read-LocaleCatalog $repo 'en').Messages['launcher.mods.virus'])[0]
         & $check ($held.Count -eq 1 -and $held[0].FileName -eq 'held.asi' -and $held[0].Explanation -like 'Windows error 225: the virus scanner*' -and $virusBad.Count -eq 0 -and $ModVirusEnglish -ceq $virusOwn) "a mod the virus scanner blocks (errors 225, 226) is told as that in $($SupportedLocales.Count) languages$(if ($virusBad) { ": not $($virusBad -join ', ')" })"
+
+        # The camera suite: what is there, the one switch, taking it out, and the words for each state.
+        $csRepo = Join-Path $tmp 'camera suite [1]'
+        $csDir = Join-Path $csRepo 'camera-suite'
+        $csLocal = Join-Path $csRepo 'local'
+        foreach ($d in (Join-Path $csRepo 'include'), (Join-Path $csDir 'ReplayEditor\ffmpeg'), (Join-Path $csLocal 'ReplayEditor\clips')) { [void][IO.Directory]::CreateDirectory($d) }
+        $csHeader = "/* words */`r`nstruct A { int b; }; // more`n"
+        [IO.File]::WriteAllText((Join-Path $csRepo 'include\xiaohu_mod_api_v4.h'), $csHeader)
+        & $check ((Get-HeaderFingerprint '') -ceq '811c9dc5' -and (Get-HeaderFingerprint 'foobar /* x') -ceq 'bf9cf968' -and (Get-HeaderFingerprint $csHeader) -ceq (Get-HeaderFingerprint 'struct A{int b;};') -and (Get-HeaderFingerprint 'struct A{int c;};') -cne (Get-HeaderFingerprint $csHeader)) 'camera suite: the fingerprint of the host API is of its code alone, the same number as in camera_suite.rs'
+        $csInfo = Join-Path $csDir 'suite.txt'
+        $csStates = @((Get-CameraSuiteState $csRepo).State)
+        [IO.File]::WriteAllText((Join-Path $csDir 'ReplayEditor.dll'), '12345')
+        $csStates += (Get-CameraSuiteState $csRepo).State
+        $csGood = "version=0.1.0`r`napi=$(Get-HeaderFingerprint $csHeader)`r`ndll_bytes=5`r`n"
+        [IO.File]::WriteAllText($csInfo, $csGood.Replace('dll_bytes=5', 'dll_bytes=6')); $csStates += (Get-CameraSuiteState $csRepo).State
+        [IO.File]::WriteAllText($csInfo, "version=0.1.0`napi=00000000`ndll_bytes=5`n"); $csStates += (Get-CameraSuiteState $csRepo).State
+        [IO.File]::WriteAllText($csInfo, $csGood)
+        $csReady = Get-CameraSuiteState $csRepo; $csStates += $csReady.State
+        & $check (($csStates -join ' ') -ceq 'missing damaged damaged other ready' -and $csReady.Version -eq '0.1.0' -and -not $csReady.Encoder) "camera suite: missing, damaged, of another version and ready are told apart ($($csStates -join ' '))"
+        foreach ($f in $CameraSuiteEncoder) { [IO.File]::WriteAllText((Join-Path $csDir "ReplayEditor\ffmpeg\$f"), 'x') }
+        [IO.File]::WriteAllText((Join-Path $csLocal 'ReplayEditor\clips\a.clip'), '1234567')
+        $csFull = Get-CameraSuiteState $csRepo $csLocal
+        $csFetch = [IO.File]::ReadAllText((Join-Path $scripts 'get-ffmpeg.ps1'))
+        & $check ($csFull.Encoder -and $csFull.TakesBytes -eq 7 -and $csFetch.Contains("`$files = '" + ($CameraSuiteEncoder -join "', '") + "'")) 'camera suite: FFmpeg counts when all the files get-ffmpeg.ps1 puts there are there; the recordings are measured'
+        $csSet = Join-Path $csRepo $SettingsName
+        [IO.File]::WriteAllText($csSet, "# mine`r`nVICTORY_CAMERA_SUITE=on`r`nVICTORY_CUSTOM_TEST=42`r`n")
+        $csOnHand = Test-CameraSuiteOn (Get-EntriesKeyMap (Read-SettingsFile $csSet))
+        Set-CameraSuiteSwitch $csSet '1'; $csText1 = [IO.File]::ReadAllText($csSet); $csOn1 = Test-CameraSuiteOn (Get-EntriesKeyMap (Read-SettingsFile $csSet))
+        Set-CameraSuiteSwitch $csSet '0'; $csText0 = [IO.File]::ReadAllText($csSet); $csOn0 = Test-CameraSuiteOn (Get-EntriesKeyMap (Read-SettingsFile $csSet))
+        & $check ($csOnHand -and $csOn1 -and -not $csOn0 -and $csText1 -ceq "# mine`r`nVICTORY_CUSTOM_TEST=42`r`nXIAOHU_CAMERA_SUITE=1`r`n" -and $csText0 -ceq "# mine`r`nVICTORY_CUSTOM_TEST=42`r`nXIAOHU_CAMERA_SUITE=0`r`n") 'camera suite: one line switches it on and off'
+        $csSay = @(
+            (Get-CameraSuiteText @{ State = 'missing'; TakesBytes = 0 } $false $true $true).Text
+            (Get-CameraSuiteText $csReady $false $true $true).Text
+            (Get-CameraSuiteText $csReady $true $true $true).Text
+            (Get-CameraSuiteText $csFull $true $true $true).Text
+            (Get-CameraSuiteText $csFull $true $false $true).Text
+            (Get-CameraSuiteText $csFull $true $true $false).Text)
+        & $check ($csSay[0] -like 'Not in this folder*' -and $csSay[1] -like 'Off:*fetches FFmpeg*' -and $csSay[2] -like '*Click Get FFmpeg*' -and $csSay[3] -like 'On from the next start.*recordings and projects: 7 B.' -and $csSay[4] -like '*Load mods above is off*' -and $csSay[5] -like 'victory.exe in this folder is older*') 'camera suite: the launcher says what is there, what is missing and what stands in the way'
+        $csBadWords = @(foreach ($tag in $SupportedLocales) {
+                $csMsgs = (Read-LocaleCatalog $repo $tag).Messages
+                foreach ($st in @{ Id = 'damaged'; Key = 'camera_suite.damaged' }, @{ Id = 'other'; Key = 'camera_suite.other_version' }) {
+                    $csGot = (Get-CameraSuiteText @{ State = $st.Id; TakesBytes = 0 } $true $true $true $csMsgs).Text
+                    if (-not $csMsgs[$st.Key] -or $csGot -cne $csMsgs[$st.Key]) { "${tag}:$($st.Id)" }
+                    if ($tag -eq 'en' -and $csGot -cne (Get-CameraSuiteText @{ State = $st.Id; TakesBytes = 0 } $true $true $true).Text) { "fallback:$($st.Id)" }
+                }
+            })
+        & $check ($csBadWords.Count -eq 0) "camera suite: a suite of another version or not whole is told in $($SupportedLocales.Count) languages$(if ($csBadWords.Count) { ": $($csBadWords -join ', ')" })"
+        $csHold = [IO.File]::Open((Join-Path $csDir 'ReplayEditor.dll'), 'Open', 'Read', 'Read')
+        try { $csBusy = Remove-CameraSuiteFolder $csRepo } finally { $csHold.Dispose() }
+        $csWhole = [IO.File]::Exists($csInfo)
+        (Get-Item -LiteralPath $csInfo).IsReadOnly = $true
+        $csGone = Remove-CameraSuiteFolder $csRepo
+        $csLeft = @(Get-ChildItem -LiteralPath $csRepo -Force | ForEach-Object { $_.Name } | Sort-Object) -join ' '
+        & $check (-not $csBusy.Ok -and $csBusy.Error -like '*close the game*' -and $csWhole -and $csGone.Ok -and $csLeft -ceq "include local $SettingsName" -and [IO.File]::Exists((Join-Path $csLocal 'ReplayEditor\clips\a.clip')) -and (Remove-CameraSuiteFolder $csRepo).Ok) "camera suite: taken out whole or not at all, the recordings stay ($($csBusy.Error) | $csLeft)"
+        & $check (-not (Test-IsProtectedUserDataPath 'camera-suite\ReplayEditor.dll')) 'camera suite: an update replaces it with the one that belongs to the new version'
+        $csOld = Join-Path $tmp 'suite of before'
+        foreach ($d in 'RELEASE', 'camera-suite\source', 'camera-suite\ReplayEditor\ffmpeg') { [void][IO.Directory]::CreateDirectory((Join-Path $csOld $d)) }
+        $csHash = @(foreach ($f in 'camera-suite\source\a.zip', 'camera-suite\README.md', 'camera-suite\suite.txt', 'camera-suite\ReplayEditor\ffmpeg\ffmpeg.exe') {
+                [IO.File]::WriteAllText((Join-Path $csOld $f), 'x')
+                if ($f -notlike '*ffmpeg.exe') { "$((Get-FileHash -LiteralPath (Join-Path $csOld $f) -Algorithm SHA256).Hash)  $f" }
+            })
+        [IO.File]::WriteAllLines((Join-Path $csOld 'RELEASE\MANIFEST.txt'), [string[]]$csHash)
+        [IO.File]::WriteAllText((Join-Path $csOld 'camera-suite\README.md'), 'own words')
+        $csDrop = @(Get-DroppedShaderFiles $csOld @(@{ Path = 'camera-suite\suite.txt' })) -join ' '
+        & $check ($csDrop -ceq 'camera-suite\source\a.zip') "camera suite: an update takes away what the new version has no more, not FFmpeg nor a changed file (got '$csDrop')"
 
         # 11. Off-screen snapshot mode check (hidden, no window): writes non-empty valid PNGs and never touches its settings file.
         $snapDir = Join-Path $tmp 'snap-out'
@@ -7191,7 +7491,7 @@ function Invoke-SelfTestHeadless {
         # A folder nobody may write in (Program Files): refused here for this user, and given back afterwards.
         $nwDir = Join-Path $tmp 'no-writing'; $nwScripts = Join-Path $nwDir 'scripts'
         [void][IO.Directory]::CreateDirectory($nwScripts)
-        foreach ($f in 'launch-checks.ps1', 'get-d3d12.ps1', 'get-amd-fsr.ps1', 'get-nvidia-sdks.ps1', 'get-intel-xess.ps1', 'get-nvidia-vfg.ps1') { Copy-Item -LiteralPath (Join-Path $scripts $f) -Destination $nwScripts }
+        foreach ($f in 'launch-checks.ps1', 'get-d3d12.ps1', 'get-amd-fsr.ps1', 'get-nvidia-sdks.ps1', 'get-intel-xess.ps1', 'get-nvidia-vfg.ps1', 'get-ffmpeg.ps1') { Copy-Item -LiteralPath (Join-Path $scripts $f) -Destination $nwScripts }
         $nwWho = "*$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
         $nwBefore = Test-FolderRefused (Join-Path $nwDir 'not\made\yet')
         & "$env:SystemRoot\System32\icacls.exe" $nwDir /deny "${nwWho}:(OI)(CI)(WD,AD)" | Out-Null
@@ -7200,7 +7500,7 @@ function Invoke-SelfTestHeadless {
             $nwText = Get-FolderRefusedText (Join-Path $nwDir 'not\made\yet') $nwDir
             $nwLink = Get-FolderRefusedText (Join-Path $env:LOCALAPPDATA 'victory-run\target\release\D3D12') $nwDir
             $nwSave = try { $null = Save-GameDir $nwDir $fake; 'saved' } catch { Get-SaveFailureText $_ 'raw: ' $nwDir }
-            $nwLoud = @(foreach ($f in 'get-d3d12.ps1', 'get-amd-fsr.ps1', 'get-nvidia-sdks.ps1', 'get-intel-xess.ps1', 'get-nvidia-vfg.ps1') {
+            $nwLoud = @(foreach ($f in 'get-d3d12.ps1', 'get-amd-fsr.ps1', 'get-nvidia-sdks.ps1', 'get-intel-xess.ps1', 'get-nvidia-vfg.ps1', 'get-ffmpeg.ps1') {
                     $said = try { & (Join-Path $nwScripts $f) 6>$null; 'went on' } catch { $_.Exception.Message }
                     if ("$said" -cne $StartEnglish.folder_readonly.Replace('{0}', $nwDir)) { "${f}: $said" }
                 })
@@ -7868,7 +8168,7 @@ function New-SysRowXaml($r) {
         $extra = '<WrapPanel x:Name="Dlss5Actions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="Dlss5Pick" Content="DLSS 5: use your own file..." Padding="12,5" Margin="0,0,6,6" ToolTip="Pick your own nvngx_dlssnr.dll. It is checked for NVIDIA''s signature and copied into nvidia-sdk\DLSS5 in this folder; updates of the launcher leave it there"/><Button x:Name="Dlss5Open" Style="{StaticResource GhostBtn}" Content="Open folder" Padding="10,5" Margin="0,0,6,6" ToolTip="Open nvidia-sdk\DLSS5 in this folder"/></WrapPanel>'
     } elseif ($r.Id -eq 'Amdnr') {
         # The words are set by Show-Amdnr, in the player's language.
-        $extra = '<TextBlock x:Name="AmdnrNote" Style="{StaticResource Muted}" TextWrapping="Wrap" FontSize="12.5" Margin="0,4,0,0"/><StackPanel x:Name="AmdnrActions" Margin="0,8,0,0" IsEnabled="False"><CheckBox x:Name="AmdnrUse" Style="{StaticResource DarkCheck}" IsChecked="False" Margin="0,0,0,8"/><WrapPanel><Button x:Name="AmdnrPick" Padding="12,5" Margin="0,0,6,6"/><Button x:Name="AmdnrRemove" Style="{StaticResource GhostBtn}" Padding="10,5" Margin="0,0,6,6"/><Button x:Name="AmdnrOpen" Style="{StaticResource GhostBtn}" Padding="10,5" Margin="0,0,6,6"/></WrapPanel></StackPanel>'
+        $extra = '<TextBlock x:Name="AmdnrNote" Style="{StaticResource Muted}" TextWrapping="Wrap" FontSize="12.5" Margin="0,4,0,0"/><StackPanel x:Name="AmdnrActions" Margin="0,8,0,0" IsEnabled="False"><CheckBox x:Name="AmdnrUse" Style="{StaticResource DarkCheck}" IsChecked="False" Margin="0,0,0,8"/><Border x:Name="AmdnrModsWarn" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,0,0,8"><StackPanel><TextBlock x:Name="AmdnrModsWarnText" TextWrapping="Wrap" Foreground="#F1DDB8" FontSize="12.5"/><Button x:Name="AmdnrModsOn" Style="{StaticResource AccentBtn}" Padding="10,4" FontSize="12.5" HorizontalAlignment="Left" Margin="0,6,0,0"/></StackPanel></Border><WrapPanel><Button x:Name="AmdnrPick" Padding="12,5" Margin="0,0,6,6"/><Button x:Name="AmdnrRemove" Style="{StaticResource GhostBtn}" Padding="10,5" Margin="0,0,6,6"/><Button x:Name="AmdnrOpen" Style="{StaticResource GhostBtn}" Padding="10,5" Margin="0,0,6,6"/></WrapPanel></StackPanel>'
     } elseif ($r.Id -eq 'D3d12') {
         $extra = '<WrapPanel x:Name="D3d12Actions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="D3d12Get" Style="{StaticResource AccentBtn}" Content="Get D3D12" Padding="12,5" ToolTip="Run Get-D3D12.cmd to download Microsoft Direct3D 12 Agility SDK (D3D12Core.dll, about 25 MB, once)"/></WrapPanel>'
     } elseif ($r.Id -eq 'NvHeap') {
@@ -8785,6 +9085,26 @@ $Xaml = @'
                 <TextBlock TextWrapping="Wrap" Foreground="#F1DDB8" FontSize="13" Text="Mods are currently switched off (XIAOHU_NO_MODS=1). No mods will load when you start the game until you switch Load mods back on."/>
               </Border>
 
+              <Border x:Name="CameraSuiteBox" Style="{StaticResource Card}" Margin="0,0,0,14">
+                <StackPanel>
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
+                      <TextBlock Text="Camera suite (experimental)" Style="{StaticResource H2}"/>
+                      <TextBlock Style="{StaticResource Muted}" FontSize="13" Margin="0,3,0,0" Text="Films what you play as a real scene: play it back, fly a free camera through it, set camera moves, direct actors and save it as a video. In the game F2 opens it and F4 starts and stops a recording. Story mode only, game version 1.0.2.1."/>
+                    </StackPanel>
+                    <ToggleButton x:Name="CameraSuiteToggle" Grid.Column="1" Style="{StaticResource F1Toggle}" Content="Off" IsChecked="False" VerticalAlignment="Center" AutomationProperties.Name="Camera suite"/>
+                  </Grid>
+                  <TextBlock x:Name="CameraSuiteState" Style="{StaticResource Muted}" FontSize="13" Margin="0,8,0,0" TextWrapping="Wrap"/>
+                  <WrapPanel x:Name="CameraSuiteActions" Margin="0,10,0,0">
+                    <Button x:Name="CameraSuiteGet" Content="Get FFmpeg (105 MB)" Margin="0,0,10,6" ToolTip="Run Get-FFmpeg.cmd: fetches FFmpeg from its publisher (once). The camera suite records and saves video with it"/>
+                    <Button x:Name="CameraSuiteTakes" Content="Open recordings" Margin="0,0,10,6"/>
+                    <Button x:Name="CameraSuiteFilms" Content="Open my videos" Margin="0,0,10,6" ToolTip="The folder GTA VI in your Videos, where saved videos go"/>
+                    <Button x:Name="CameraSuiteRemove" Style="{StaticResource DangerBtn}" Content="Remove" Margin="0,0,10,6" AutomationProperties.Name="Remove the camera suite" ToolTip="Deletes the folder camera-suite with FFmpeg and takes its line out of victory-settings.txt. Your recordings stay"/>
+                  </WrapPanel>
+                </StackPanel>
+              </Border>
+
               <Border x:Name="ModsFailBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,0,0,14">
                 <StackPanel>
                   <TextBlock x:Name="ModsFailTitle" FontWeight="SemiBold" Foreground="#F5C96B" FontSize="14" Text="Last run: mod failed to load"/>
@@ -9302,7 +9622,8 @@ function Show-Page([string]$Name) {
     foreach ($p in 'PagePlay', 'PageSystem', 'PageSaves', 'PageMods', 'PageController', 'PageSettings', 'PageReport', 'PageHelp') {
         if ($ui[$p]) { $ui[$p].Visibility = if ($p -eq "Page$Name") { 'Visible' } else { 'Collapsed' } }
     }
-    if ($Name -eq 'Settings') { Update-SettingsUi -IfChanged }
+    if ($Name -eq 'System' -and $null -ne $script:AmdnrState) { Show-Amdnr }
+    elseif ($Name -eq 'Settings') { Update-SettingsUi -IfChanged }
     elseif ($Name -eq 'Controller') { Update-SettingsUi -IfChanged; Show-PadPage }
     elseif ($Name -eq 'Saves') { Update-SavesUi }
     elseif ($Name -eq 'Mods') { Update-ModsUi }
@@ -9465,7 +9786,49 @@ function New-ModRowControl($Entry) {
     return $grid
 }
 
+# The camera suite's card (scripts\camera-suite.ps1 looks, says and deletes).
+function Get-CameraSuiteRepo { if ($Snapshot -and $SnapshotModsRoot) { $SnapshotModsRoot } else { $repo } }
+
+function Update-CameraSuiteUi {
+    # The size of the recordings is read only for a page that shows.
+    $local = if ($Snapshot -and $SnapshotModsRoot) { Join-Path $SnapshotModsRoot 'localappdata' } elseif ($ui.PageMods.Visibility -eq 'Visible') { "$env:LOCALAPPDATA" } else { '' }
+    $st = Get-CameraSuiteState (Get-CameraSuiteRepo) $local
+    $entries = Read-SettingsFile (Get-SettingsPath)
+    $on = Test-CameraSuiteOn (Get-EntriesKeyMap $entries)
+    $knows = -not $script:F1Schema -or @($script:F1Schema.settings | Where-Object { $_.id -eq 'camera_suite' }).Count -gt 0
+    $words = @{}
+    if ($st.State -in 'damaged', 'other') { try { $words = (Read-LocaleCatalog $repo (Get-DesiredLocaleTag $entries)).Messages } catch { } }
+    $said = Get-CameraSuiteText $st $on (Get-LoadModsEnabled (Get-SettingsPath)) $knows $words
+    $ui.CameraSuiteToggle.IsChecked = $on
+    $ui.CameraSuiteToggle.Content = if ($on) { 'On' } else { 'Off' }
+    # Off is always to be had, also for one that cannot start.
+    $ui.CameraSuiteToggle.IsEnabled = $on -or ($st.State -eq 'ready' -and $knows)
+    $ui.CameraSuiteState.Text = $said.Text
+    $ui.CameraSuiteState.Foreground = if ($Brush.ContainsKey($said.Tone)) { $Brush[$said.Tone] } else { $Brush.muted }
+    $ui.CameraSuiteGet.Visibility = if ($st.State -eq 'ready' -and -not $st.Encoder) { 'Visible' } else { 'Collapsed' }
+    $ui.CameraSuiteTakes.Visibility = if ($st.TakesBytes -gt 0) { 'Visible' } else { 'Collapsed' }
+    $ui.CameraSuiteFilms.Visibility = if (-not $Snapshot -and [IO.Directory]::Exists((Get-CameraSuiteFilms))) { 'Visible' } else { 'Collapsed' }
+    $ui.CameraSuiteRemove.Visibility = if ($st.State -ne 'missing') { 'Visible' } else { 'Collapsed' }
+}
+
+function Start-CameraSuiteEncoder {
+    $cmd = Join-Path $repo 'Get-FFmpeg.cmd'
+    if (-not (Test-Path -LiteralPath $cmd -PathType Leaf)) { Set-Status 'Get-FFmpeg.cmd is not in this folder. Extract the whole release zip again.'; return }
+    $ui.CameraSuiteGet.IsEnabled = $false
+    $ui.CameraSuiteRemove.IsEnabled = $false
+    Set-Status 'Fetching FFmpeg for the camera suite in a console window (105 MB, once)...'
+    Start-Background $RunSdkCmd @($cmd, $repo, 'FFmpeg', 'CameraSuiteGet') {
+        param($res, $err)
+        $ui.CameraSuiteGet.IsEnabled = $true
+        $ui.CameraSuiteRemove.IsEnabled = $true
+        Update-CameraSuiteUi
+        $here = (Get-CameraSuiteState $repo).Encoder
+        Set-Status $(if ($here) { 'FFmpeg is there: the camera suite can record and save video.' } else { 'FFmpeg was not fetched. Click Get FFmpeg on the page Mods to try again.' })
+    }
+}
+
 function Update-ModsUi {
+    Update-CameraSuiteUi
     $ctx = Get-ActiveModsContext
     $ui.ModsPathText.Text = $ctx.TargetModsDir
 
@@ -10596,32 +10959,54 @@ function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true, [int64]$CardMB = 0) {
     $ui.NvHeapActions.Visibility = 'Visible'
 }
 
-# One text of the AMDNR row, in the player's language.
-function Get-AmdnrText([string]$Key, [object[]]$With = @()) {
-    $t = Resolve-LocaleText $script:AmdnrWords "launcher.amdnr.$Key" ([string]$amdnrEnglish[$Key])
-    for ($i = 0; $i -lt $With.Count; $i++) { $t = $t.Replace("{$i}", [string]$With[$i]) }
-    return $t
+# Switches the Load mods master switch (XIAOHU_NO_MODS) and updates both the Mods page and the AMDNR row.
+function Invoke-SetLoadMods([bool]$WantOn) {
+    if ($script:ReadOnlyMode) { return }
+    try {
+        Set-LoadModsEnabled (Get-SettingsPath) $WantOn
+        $script:SetStamp = ''
+        if ($WantOn -and $script:Readings -and $script:Readings.AmdnrSaid -and $script:Readings.AmdnrSaid.State -eq 'out' -and "$($script:Readings.AmdnrSaid.Why)" -like '*XIAOHU_NO_MODS*') {
+            $script:Readings.AmdnrSaid = $null
+        }
+        $msg = if ($WantOn) { 'Load mods switched on (XIAOHU_NO_MODS cleared in victory-settings.txt).' } else { 'Load mods switched off (XIAOHU_NO_MODS=1 saved in victory-settings.txt).' }
+        Set-ModsActionMessage $msg $(if ($WantOn) { 'ok' } else { 'warn' })
+        Set-Status $msg
+    } catch {
+        $why = Get-SaveFailureText $_ 'Could not save Load mods switch: '
+        Set-ModsActionMessage $why 'bad'
+        Set-Status $why
+    }
+    Update-ModsUi
+    if ($null -ne $script:AmdnrState) { Show-Amdnr }
 }
 
 # The row of the player's own AMDNR: greyed out, with the reason, on a card it is not made for.
 function Show-Amdnr {
-    if (-not (Get-Command Get-AmdnrState -ErrorAction SilentlyContinue)) { Set-Row 'Amdnr' 'none' 'not read' ''; return }
-    $entries = Read-SettingsFile (Get-SettingsPath)
-    $tag = 'en'
-    try { $loc = Read-LocaleCatalog $repo (Get-DesiredLocaleTag $entries); $script:AmdnrWords = $loc.Messages; $tag = $loc.Tag } catch { $script:AmdnrWords = @{} }
-    $map = @{}
-    foreach ($e in $entries) { if ($e.Kind -eq 'setting') { $map[$e.Name.ToUpperInvariant()] = $e.Value } }
+    if (-not (Get-Command Get-AmdnrState -ErrorAction SilentlyContinue)) {
+        Set-Row 'Amdnr' 'none' 'not read' ''
+        if ($ui.AmdnrModsWarn) { $ui.AmdnrModsWarn.Visibility = 'Collapsed' }
+        return
+    }
+    $path = Get-SettingsPath
     $card = if ($script:Readings) { [string]$script:Readings.GpuName } else { '' }
     $said = if ($script:Readings) { $script:Readings.AmdnrSaid } else { $null }
-    $s = Get-AmdnrState $repo $card $map $said
+    $row = Get-AmdnrRowModel -RepoDir $repo -GpuName $card -SettingsPath $path -Said $said
+    $entries = $row.Entries
+    $tag = 'en'
+    try { $loc = Read-LocaleCatalog $repo (Get-DesiredLocaleTag $entries); $script:AmdnrWords = $loc.Messages; $tag = $loc.Tag } catch { $script:AmdnrWords = @{} }
+    $s = $row.State
     $script:AmdnrState = $s
-    Set-Row 'Amdnr' $s.Dot (Get-AmdnrText $s.Value.Key $s.Value.Args) (@($s.Subs | ForEach-Object { Get-AmdnrText $_.Key $_.Args }) -join ' ')
+    Set-Row 'Amdnr' $row.Dot (Get-AmdnrText $s.Value.Key $s.Value.Args) (@($s.Subs | ForEach-Object { Get-AmdnrText $_.Key $_.Args }) -join ' ')
     $ui.LabAmdnr.Text = (Get-AmdnrText 'label').ToUpper([Globalization.CultureInfo]::GetCultureInfo($tag))
     $ui.AmdnrNote.Text = Get-AmdnrText 'not_ours'
     $ui.AmdnrPick.Content = Get-AmdnrText 'pick'
     $ui.AmdnrRemove.Content = Get-AmdnrText 'remove'
     $ui.AmdnrOpen.Content = Get-AmdnrText 'open'
     $ui.AmdnrUse.Content = Get-AmdnrText 'use'
+    $ui.AmdnrModsWarnText.Text = Get-AmdnrText 'mods_off'
+    $ui.AmdnrModsOn.Content = Get-AmdnrText 'mods_on'
+    $ui.AmdnrModsOn.IsEnabled = [bool]($row.ModsOffWarn -and (-not $script:ReadOnlyMode))
+    $ui.AmdnrModsWarn.Visibility = if ($row.ModsOffWarn) { 'Visible' } else { 'Collapsed' }
     $ui.AmdnrActions.IsEnabled = [bool]$s.Usable
     $grey = if ($s.Usable) { 1.0 } else { 0.5 }
     foreach ($n in 'AmdnrActions', 'AmdnrNote', 'ValAmdnr') { $ui[$n].Opacity = $grey }
@@ -10633,10 +11018,8 @@ function Show-Amdnr {
 }
 
 function Set-AmdnrUse([bool]$On) {
-    $path = Get-SettingsPath
-    $entries = Read-SettingsFile $path
-    [void](Set-SettingEntry $entries 'XIAOHU_AMDNR' $(if ($On) { '1' } else { '0' }))
-    Write-SettingsFile $path $entries
+    Set-AmdnrEnabled (Get-SettingsPath) $On
+    $script:SetStamp = ''
     # What the last start said was of the choice before.
     if ($script:Readings) { $script:Readings.AmdnrSaid = $null }
 }
@@ -10646,7 +11029,7 @@ function Start-Readings {
     $ui.Card6Actions.Visibility = 'Collapsed'; $ui.Card6ApplyBtn.IsEnabled = $false
     $ui.NvHeapActions.Visibility = 'Collapsed'; $ui.NvHeapFixBtn.IsEnabled = $false
     $ui.SdkActions.Visibility = 'Collapsed'; $ui.DlssGet.Visibility = 'Collapsed'; $ui.FsrGet.Visibility = 'Collapsed'; $ui.VfgGet.Visibility = 'Collapsed'
-    $ui.D3d12Actions.Visibility = 'Collapsed'; $ui.Dlss5Actions.Visibility = 'Collapsed'; $ui.AmdnrActions.IsEnabled = $false
+    $ui.D3d12Actions.Visibility = 'Collapsed'; $ui.Dlss5Actions.Visibility = 'Collapsed'; $ui.AmdnrActions.IsEnabled = $false; $ui.AmdnrModsWarn.Visibility = 'Collapsed'
     $ui.RecTitle.Text = 'Reading this PC...'; $ui.RecWhy.Text = ''; $ui.RecUse.IsEnabled = $false
     $ui.CheckList.ItemsSource = $null
     $ui.DriverNoticeCard.Visibility = 'Collapsed'
@@ -11322,10 +11705,11 @@ function Sync-F1ControlsFromEntries($Entries) {
 function Invoke-F1SettingChange($Item, [string]$ChoiceId) {
     $path = Get-SettingsPath
     try {
-        $entries = Read-SettingsFile $path
+        $entries = Read-SettingsForChange $path
         $hdr = if ($script:F1Model) { $script:F1Model.Header } else { $DefaultSettingsHeader }
         Apply-F1SettingToEntries $Item.Spec $ChoiceId $entries $hdr
         Write-SettingsFile $path $entries
+        if ($Item.Id -eq 'upscaler_mode') { $script:RenderScaleChangedInSession = $false }   # the later choice of the two
         $iniNote = Save-GameIniChoices ([ordered]@{ ([string]$Item.Id) = @{ Value = $ChoiceId; Default = [string]$Item.Spec.default } })
         # Clean up any legacy key copy in launcher.ini if one still exists.
         $ini = Read-LauncherIni $script:SettingsDir
@@ -11418,9 +11802,10 @@ function Update-SettingsUi([switch]$IfChanged) {
 function Invoke-SettingsChange([scriptblock]$Change, [string[]]$Names = @()) {
     $path = Get-SettingsPath
     try {
-        $entries = Read-SettingsFile $path
+        $entries = Read-SettingsForChange $path
         $msg = & $Change $entries
         Write-SettingsFile $path $entries
+        if (@($Names | Where-Object { $_ -in 'VICTORY_MENU_DLSS', 'XIAOHU_UPSCALER_SCALE', 'VICTORY_UPSCALER_SCALE' }).Count) { $script:RenderScaleChangedInSession = $false }
         $iniNote = if ($Names.Count -and $script:F1Schema) { Save-GameIniChoices (Get-ChosenRows $script:F1Schema $entries $Names) } else { '' }
         Update-SettingsUi
         $ui.SetStatus.Text = "$msg Saved to $path.$iniNote"
@@ -12108,6 +12493,8 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     if (-not (Confirm-ClearLeftoverGameProcesses)) { return }
     Save-Mode
     Save-RenderScale
+    # Written down now: a mode chosen in F1 from here on is the later choice.
+    $script:RenderScaleChangedInSession = $false
     Save-FlipCover
     Save-PipelineLruCap
     if ($launch.SettingsUpdated) {
@@ -12543,6 +12930,7 @@ $window.Add_StateChanged({
 $window.Add_Activated({
         if ($ui.PageSettings.Visibility -eq 'Visible' -or $ui.PageController.Visibility -eq 'Visible') { Update-SettingsUi -IfChanged }
         elseif ($ui.PageMods.Visibility -eq 'Visible') { Update-ModsUi }
+        elseif ($ui.PageSystem.Visibility -eq 'Visible' -and $null -ne $script:AmdnrState) { Show-Amdnr }
     })
 $ui.Pages.Add_SizeChanged({ Update-Layout })
 
@@ -12825,15 +13213,16 @@ $ui.AmdnrUse.Add_Click({
         Show-Amdnr
         Set-Status $text
     })
+$ui.AmdnrModsOn.Add_Click({ Invoke-SetLoadMods $true })
 $script:AmdnrDone = {
     param($res, $err)
-    $text = if ($err) { Get-AmdnrText 'err_copy' @("$err") } else { Get-AmdnrText $res.Key $res.Args }
-    # With the box ticked already the new copy is on at once.
-    if (-not $err -and $res.Key -eq 'copied' -and $script:AmdnrState.On) { $text = Get-AmdnrText 'saved' }
-    if (-not $err -and $res.Ok -and $script:Readings) { $script:Readings.AmdnrSaid = $null }
+    $card = if ($script:Readings) { [string]$script:Readings.GpuName } else { '' }
+    $done = Complete-AmdnrImport -Result $res -ErrorText "$err" -GpuName $card -SettingsPath (Get-SettingsPath)
+    if ($done.SwitchedOn) { $script:SetStamp = '' }
+    if ($done.Ok -and $script:Readings) { $script:Readings.AmdnrSaid = $null }
     Show-Amdnr
-    if ($err -or -not $res.Ok) { [void][System.Windows.MessageBox]::Show($window, $text, $script:LauncherTitle, 'OK', 'Information') }
-    Set-Status $text
+    if (-not $done.Ok) { [void][System.Windows.MessageBox]::Show($window, $done.Text, $script:LauncherTitle, 'OK', 'Information') }
+    Set-Status $done.Text
 }
 $ui.AmdnrPick.Add_Click({
         if ($script:ReadOnlyMode) { return }
@@ -13076,19 +13465,43 @@ $ui.F1SearchClear.Add_Click({ $ui.F1SearchBox.Text = ''; [void]$ui.F1SearchBox.F
 
 $ui.ModsLoadToggle.Add_Click({
         if ($script:ModsSyncing) { return }
-        $wantOn = [bool]$ui.ModsLoadToggle.IsChecked
+        Invoke-SetLoadMods ([bool]$ui.ModsLoadToggle.IsChecked)
+    })
+$ui.CameraSuiteToggle.Add_Click({
+        $wantOn = [bool]$ui.CameraSuiteToggle.IsChecked
         try {
-            Set-LoadModsEnabled (Get-SettingsPath) $wantOn
+            Set-CameraSuiteSwitch (Get-SettingsPath) $(if ($wantOn) { '1' } else { '0' })
+            # Load mods off would keep it out too. Put on again only where no mod of the player's own comes back with it.
+            if ($wantOn -and -not (Get-LoadModsEnabled (Get-SettingsPath)) -and -not @(Get-ModEntries (Get-ActiveModsContext).SearchFolders | Where-Object { $_.State -eq 'on' }).Count) {
+                Set-LoadModsEnabled (Get-SettingsPath) $true
+            }
             $script:SetStamp = ''
-            $msg = if ($wantOn) { 'Load mods switched on (XIAOHU_NO_MODS cleared in victory-settings.txt).' } else { 'Load mods switched off (XIAOHU_NO_MODS=1 saved in victory-settings.txt).' }
-            Set-ModsActionMessage $msg $(if ($wantOn) { 'ok' } else { 'warn' })
-            Set-Status $msg
-        } catch {
-            $why = Get-SaveFailureText $_ 'Could not save Load mods switch: '
-            Set-ModsActionMessage $why 'bad'
-            Set-Status $why
-        }
+            Set-Status $(if ($wantOn) { 'The camera suite is on from the next start: F2 opens it in the game.' } else { 'The camera suite is off from the next start.' })
+            if ($wantOn -and -not (Get-CameraSuiteState $repo).Encoder -and $ui.CameraSuiteGet.IsEnabled) { Start-CameraSuiteEncoder }
+        } catch { Set-Status (Get-SaveFailureText $_ 'Could not save the camera suite switch: ') }
         Update-ModsUi
+        if ($null -ne $script:AmdnrState) { Show-Amdnr }
+    })
+$ui.CameraSuiteGet.Add_Click({ if (-not $script:ReadOnlyMode) { Start-CameraSuiteEncoder } })
+$ui.CameraSuiteTakes.Add_Click({
+        $dir = Join-Path "$env:LOCALAPPDATA" 'ReplayEditor'
+        if (Test-Path -LiteralPath $dir -PathType Container) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$dir`"" | Out-Null }
+    })
+$ui.CameraSuiteFilms.Add_Click({
+        $dir = Get-CameraSuiteFilms
+        if (Test-Path -LiteralPath $dir -PathType Container) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$dir`"" | Out-Null }
+    })
+$ui.CameraSuiteRemove.Add_Click({
+        if ($script:ReadOnlyMode) { return }
+        $ask = "Delete the camera suite, its settings and its FFmpeg from this folder? Your recordings, projects and videos stay.`n`nTo have it again, copy the folder camera-suite from the release zip."
+        if ([System.Windows.MessageBox]::Show($window, $ask, $script:LauncherTitle, 'YesNo', 'Question') -ne 'Yes') { return }
+        $res = Remove-CameraSuiteFolder $repo
+        if ($res.Ok) {
+            $msg = 'The camera suite is gone. Your recordings are still in %LOCALAPPDATA%\ReplayEditor.'
+            try { Set-CameraSuiteSwitch (Get-SettingsPath) ''; $script:SetStamp = '' } catch { $msg = Get-SaveFailureText $_ 'The folder is deleted, but its switch is still in victory-settings.txt: ' }
+            Set-Status $msg
+        } else { Set-Status $res.Error }
+        Update-CameraSuiteUi
     })
 $ui.ModsOpenFolderBtn.Add_Click({
         $ctx = Get-ActiveModsContext
@@ -13311,7 +13724,7 @@ function Invoke-SelfTest {
         'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
         'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
         'PageController', 'PadTitle', 'PadAbout', 'PadUnavailableBox', 'PadUnavailableText', 'PadSectionsHost', 'PadStatus',
-        'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'Dlss5Actions', 'Dlss5Pick', 'Dlss5Open', 'LabAmdnr', 'AmdnrNote', 'AmdnrActions', 'AmdnrUse', 'AmdnrPick', 'AmdnrRemove', 'AmdnrOpen', 'D3d12Actions', 'D3d12Get',
+        'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'Dlss5Actions', 'Dlss5Pick', 'Dlss5Open', 'LabAmdnr', 'AmdnrNote', 'AmdnrModsWarn', 'AmdnrModsWarnText', 'AmdnrModsOn', 'AmdnrActions', 'AmdnrUse', 'AmdnrPick', 'AmdnrRemove', 'AmdnrOpen', 'D3d12Actions', 'D3d12Get',
         'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn', 'CloseOnPlayBox', 'CloseOnPlayChk',
         'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunReportBtn',
         'F1UnavailableBox', 'F1UnavailableText', 'F1RetryBtn', 'F1MirrorPanel', 'F1TabBar', 'F1SearchBox', 'F1SearchHint', 'F1SearchClear', 'F1SearchCount', 'F1SearchEmpty', 'F1PageAbout', 'F1SectionsHost', 'AdvancedExpander',

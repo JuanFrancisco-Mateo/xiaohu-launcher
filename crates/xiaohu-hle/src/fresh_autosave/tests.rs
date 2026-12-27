@@ -186,6 +186,56 @@ fn the_menus_row_asks_once_the_menu_is_closed_or_says_why_not() {
 }
 
 #[test]
+fn a_save_refused_during_a_scene_is_made_up_once_the_player_plays() {
+    let scene = Sight { plain: false, ..PLAY };
+    let asks = |w: &mut Watch, from: f64, to: f64, s: Sight| {
+        let mut t = from;
+        while t < to {
+            match w.step(t, s, false, false, EVERY) {
+                Act::Wait => t += LOOK_EVERY,
+                act => return Some((t, act)),
+            }
+        }
+        None
+    };
+    // The option is off, and the last save is a moment old.
+    let mut w = Watch::NEW;
+    assert_eq!(asks(&mut w, 0.0, 100.0, PLAY), None);
+    w.saved(100.0, false);
+    w.owed = OWED_TRIES;
+    assert_eq!(asks(&mut w, 100.0, 120.0, scene), None, "one scene after the other");
+    assert_eq!(asks(&mut w, 120.0, 200.0, PLAY), Some((120.5, Act::Copy)));
+    w.copied(true);
+    let ask = Act::Ask { age: 21.0, pressed: true };
+    assert_eq!(asks(&mut w, 121.0, 200.0, PLAY), Some((121.0, ask)));
+    assert!(w.saved(123.0, true));
+    assert_eq!(asks(&mut w, 123.0, 3000.0, PLAY), None, "once");
+
+    // Another save, by hand or by the title itself, does as well.
+    let mut w = ready();
+    w.owed = OWED_TRIES;
+    w.saved(1.0, false);
+    assert_eq!(asks(&mut w, 1.5, 300.0, PLAY), None);
+    // In a mission there is none; the title makes its own after it.
+    w.owed = OWED_TRIES;
+    let mission = Sight { mission: true, plain: false, ..PLAY };
+    assert!(matches!(asks(&mut w, 300.0, 301.0, mission), Some((_, Act::MissionBegins(_)))));
+    assert_eq!(asks(&mut w, 301.0, 400.0, mission), None);
+    // One that is taken and never written is asked for again, but not for ever.
+    let (mut asked, mut t) = (0, 400.0);
+    while let Some((at, act)) = asks(&mut w, t, 3000.0, PLAY) {
+        asked += u32::from(matches!(act, Act::Ask { .. }));
+        t = at + LOOK_EVERY;
+    }
+    assert_eq!(asked, OWED_TRIES);
+    // The title would put a question before it writes, so it is not asked.
+    w.owed = OWED_TRIES;
+    let first = Sight { slot_taken: false, ..PLAY };
+    assert!(matches!(asks(&mut w, 3000.0, 3100.0, first), Some((_, Act::Refused(Why::NotYet)))));
+    assert_eq!(asks(&mut w, 3100.0, 3200.0, first), None, "said once");
+}
+
+#[test]
 fn every_answer_of_the_row_has_its_words() {
     let whys = [
         Why::Mission,

@@ -145,10 +145,12 @@ pub fn set_bypass_active(active: bool) {
     BYPASS_ACTIVE.store(active, Ordering::Release);
 }
 
-/// Whether the shadow-mask denoiser bypass patches are active.
-#[inline(always)]
+/// Whether the title's shadow-mask denoiser is left out now: its two calls ask
+/// before each run. Only while Ray Reconstruction does its work ([`ready`]):
+/// with another upscaler, or once it has given up, the title cleans its shadows
+/// itself again.
 pub fn bypass_active() -> bool {
-    BYPASS_ACTIVE.load(Ordering::Acquire) && hooks_active()
+    BYPASS_ACTIVE.load(Ordering::Acquire) && ready()
 }
 
 // ---------------------------------------------------------------------------
@@ -771,8 +773,14 @@ pub(crate) fn hooks_active() -> bool {
     AVAILABLE.load(Ordering::Relaxed) && !GIVEN_UP.load(Ordering::Relaxed)
 }
 
-/// Whether shadows-only DLSS Ray Reconstruction is active for the current dispatch.
+/// Whether shadows-only DLSS Ray Reconstruction is active for the current dispatch:
+/// it runs in DLSS's place, so with another upscaler it does not.
 pub fn ready() -> bool {
+    can_run() && crate::dlss::upscaler() == crate::dlss::DLSS
+}
+
+/// Whether it can run in this session, now or once DLSS is chosen.
+pub fn can_run() -> bool {
     switch_requested()
         && crate::hwrt_policy::decision().enabled
         && AVAILABLE.load(Ordering::Acquire)

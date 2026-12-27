@@ -11,6 +11,8 @@
 //!   Set `XIAOHU_NO_MODS=1` to disable. When a recognized script-hook plugin host DLL
 //!   ([`ASI_HOSTS`]) is present and loads, `.asi` files beside it are left to that host; if the
 //!   host fails to load, xiaohu loads them as without it.
+//! - The camera suite ([`crate::camera_suite`], `XIAOHU_CAMERA_SUITE`) is loaded before them, from its own folder; a
+//!   DLL of the same name in a `mods` folder is left out then. `XIAOHU_NO_MODS=1` leaves the suite out too.
 //! - With OptiScaler or MFG Unlocker as an `.asi` in a mods folder and its switch off, a plugin
 //!   host beside it stays out too (it would load that `.asi` itself), and the log says so.
 //! - A `winmm.dll` proxy beside `victory.exe`: `victory.exe` imports `winmm.dll`, so Windows has
@@ -639,6 +641,7 @@ pub fn load_mods(amdnr: bool) {
     if std::env::var("XIAOHU_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         return;
     }
+    let suite = crate::camera_suite::take();
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
@@ -665,7 +668,7 @@ pub fn load_mods(amdnr: bool) {
     let looked_in = folders(&dirs);
     let mfg = mfg_asked() && !amdnr;
     let optiscaler = optiscaler_enabled() && !amdnr;
-    let mod_folders: Vec<Vec<PathBuf>> = dirs
+    let mut mod_folders: Vec<Vec<PathBuf>> = dirs
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .map(|entries| {
@@ -681,6 +684,10 @@ pub fn load_mods(amdnr: bool) {
             files
         })
         .collect();
+
+    if let Some(dll) = suite {
+        mod_folders.insert(0, vec![dll]);
+    }
 
     if mod_folders.iter().all(Vec::is_empty) {
         tracing::info!(looked_in = %looked_in, "mods: none found");
@@ -702,11 +709,15 @@ pub fn load_mods(amdnr: bool) {
                 .push(file_name);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
             eprintln!("Mod {name} loaded ({}).", dll.display());
+            crate::camera_suite::note_copy_in_mods(&dll);
         }
         ModEvent::Failed(dll, code) => {
             let name = file_stem(&dll);
             tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
             eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+            if crate::camera_suite::is_it(&dll) {
+                crate::camera_suite::failed(code);
+            }
         }
         ModEvent::LeftToHost { asi, host } => {
             let name = file_stem(&asi);

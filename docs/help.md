@@ -137,6 +137,23 @@ For mouse capture, keybinds, PlayStation icons, and DualSense triggers, see [Con
 
 ---
 
+## Camera suite (experimental)
+
+Films what you play as a real scene: play it back, fly a free camera through it, set camera moves, place actors, and save it as a video. Story mode only, game version 1.0.2.1. It is off until you switch it on, and nothing of it is loaded while it is off.
+
+- **Switch it on:** `Xiaohu-Launcher.cmd` -> **Mods** -> **Camera suite**. The first time this also fetches FFmpeg from its publisher (105 MB once, 245 MB on the drive). It takes effect at the next start. The same switch is in **F1**, but only the launcher fetches FFmpeg.
+- **In the game:** **F4** starts and stops a recording, **F2** opens the suite, **Ctrl+F2** stops the world and frees the camera. On a controller: **View + X** and **View + Y**. **F1** inside the suite shows all keys.
+- **Slow motion in a Frozen Shot:** stop the world with **Ctrl+F2**, set two or more camera points, open the window (**F2**) and choose **World speed** (4, 6, 12 or 25 %). Only while the video is made does the world go on that slowly; at 0 % it stands. What has begun goes on, a car in the air or an explosion, but nobody steers you: a gun you were firing is let go.
+- **Where things are:** recordings and projects in `%LOCALAPPDATA%\ReplayEditor`, videos in `Videos\GTA VI`. Recordings can grow large: the launcher shows their size.
+- **Saving the game:** while a scene is shown, the game writes no save. Close the scene first, then save.
+- **FFmpeg did not come:** click **Get FFmpeg** on the same page, or start **`Get-FFmpeg.cmd`**. A download that broke off goes on where it stopped. Without FFmpeg you can record and play back, but no video is saved.
+- **"Belongs to another version" or "not complete":** the folder `camera-suite` and `victory.exe` are from two releases, or files are missing. Copy the folder from the zip of your version. The game runs without it meanwhile.
+- **It does not start and nothing is said:** look whether **Load mods** on the same page is on.
+- **Switch it off:** the same switch. **Remove** deletes the folder with FFmpeg and the settings made inside the suite; your recordings and videos stay.
+- **Something is wrong in the game:** switch it off first and try again. Then send a report and say what you did in the suite.
+
+---
+
 ## Saves
 
 - **Where they are:** `%LOCALAPPDATA%\victory\data\7952987A\` (both **`saves\`** and **`storage\`** belong together). Open `Xiaohu-Launcher.cmd` -> **Saves** to see your active folder if you changed it.
@@ -157,7 +174,7 @@ For mouse capture, keybinds, PlayStation icons, and DualSense triggers, see [Con
 ## Updates
 
 - **Recommended:** Open **`Xiaohu-Launcher.cmd`**. It checks for new releases automatically once every 24 hours, or click **Check for updates** and then **Update now**. It verifies the release's Ed25519 signature and file SHA-256 checksums before replacing files in place.
-- **Your files stay untouched:** In-place updates keep your saves, `save-backups`, `victory-settings.txt`, `launcher.ini`, `controls.ini`, `game_dir.txt`, `mods`, downloaded SDK folders, and shader caches.
+- **Your files stay untouched:** In-place updates keep your saves, `save-backups`, `victory-settings.txt`, `launcher.ini`, `controls.ini`, `game_dir.txt`, `mods`, downloaded SDK folders, the camera suite's FFmpeg, and shader caches.
 - **Manual ZIP update:** Extract the new ZIP **over your existing Xiaohu folder**. Windows stores its DirectX shader cache per `.exe` path, so extracting into a brand-new folder makes the driver rebuild shaders in the background for about 15 minutes.
 - **First start after updating:** If the update changed shaders, let the one-time rebuild finish without deleting `%LOCALAPPDATA%\victory\cache`.
 

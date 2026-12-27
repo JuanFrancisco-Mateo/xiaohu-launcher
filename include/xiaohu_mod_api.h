@@ -38,7 +38,15 @@ typedef struct XiaohuInput {
     intptr_t lparam;
     const XiaohuPad *pad;
 } XiaohuInput;
-/* Window or title input thread. Return nonzero to consume this event. */
+/* Window, raw mouse or title input thread, never two calls at once. Return
+   nonzero to consume this event. 1: the Windows pointer stays hidden and held
+   while the mouse steers the game. 2: consumed, and the pointer is let go and
+   shown until this callback answers 0 or 1 again, for a mod with a window of
+   its own on the picture. Older hosts take 2 for 1. While the mouse is read on
+   a thread of its own, WM_INPUT comes from there with the game window's hwnd. */
+#define XIAOHU_INPUT_PASS 0
+#define XIAOHU_INPUT_TAKEN 1
+#define XIAOHU_INPUT_TAKEN_FREE_POINTER 2
 typedef int32_t (*XiaohuInputCallback)(const XiaohuInput *);
 typedef struct XiaohuAudio {
     const void *samples; /* borrowed interleaved PCM; NULL means silence */

@@ -34,7 +34,7 @@ use std::collections::BTreeSet;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -99,6 +99,66 @@ static SAVES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static SAVE_DONE_LOCK: Mutex<bool> = Mutex::new(false);
 static SAVE_DONE_CV: Condvar = Condvar::new();
 
+/// When true (owned by an active scene replay lease), all `XGameSave` write
+/// commits and container deletes are refused with `NO_ACCESS` before touching disk.
+static SAVE_GATE_CLOSED: AtomicBool = AtomicBool::new(false);
+static SAVE_GATE_DENIED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns true if the HLE `XGameSave` write/delete gate is currently closed.
+pub fn is_save_gate_closed() -> bool {
+    SAVE_GATE_CLOSED.load(Ordering::Acquire)
+}
+
+/// Number of `XGameSave` submit/delete calls refused while the save gate was closed.
+pub fn save_gate_denied_count() -> u64 {
+    SAVE_GATE_DENIED.load(Ordering::Relaxed)
+}
+
+fn try_close_save_gate_in(
+    in_flight: &AtomicUsize,
+    saves: &Mutex<()>,
+    gate: &AtomicBool,
+) -> Result<(), usize> {
+    let active = in_flight.load(Ordering::SeqCst);
+    if active > 0 {
+        return Err(active);
+    }
+    let _guard = saves.lock().unwrap_or_else(|e| e.into_inner());
+    let active = in_flight.load(Ordering::SeqCst);
+    if active > 0 {
+        return Err(active);
+    }
+    gate.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Closes the HLE `XGameSave` write/delete fence atomically when no save commit
+/// is in flight. Returns `Err(in_flight)` without closing if a commit is active.
+pub fn try_close_save_gate() -> Result<(), usize> {
+    try_close_save_gate_in(&SAVES_IN_FLIGHT, &SAVES, &SAVE_GATE_CLOSED)
+}
+
+/// How many games the title has read from its saves so far: a load is under way or was.
+pub fn games_read() -> u64 {
+    GAMES_READ.load(Ordering::Acquire)
+}
+
+static GAMES_READ: AtomicU64 = AtomicU64::new(0);
+
+/// The title was given these blobs of `container`. The slots' data alone are a game; the headers
+/// it also reads for its menu, the profile and the settings are none.
+fn game_read(container: &str, blobs: &[(String, Vec<u8>)]) {
+    if container.starts_with("SARC") && blobs.iter().any(|(name, _)| name == "Save Game Data") {
+        GAMES_READ.fetch_add(1, Ordering::AcqRel);
+        crate::fresh_autosave::game_read();
+    }
+}
+
+/// Reopens the HLE `XGameSave` write/delete fence.
+pub fn open_save_gate() {
+    SAVE_GATE_CLOSED.store(false, Ordering::SeqCst);
+}
+
 /// Set for good by [`write_no_more`].
 static WRITES_NONE: AtomicBool = AtomicBool::new(false);
 
@@ -109,7 +169,8 @@ pub fn write_no_more() {
     WRITES_NONE.store(true, Ordering::SeqCst);
 }
 
-fn writes() -> bool {
+/// Whether what the title saves is written at all ([`write_no_more`]).
+pub fn writes() -> bool {
     !WRITES_NONE.load(Ordering::SeqCst)
 }
 
@@ -388,6 +449,21 @@ impl Commit {
         bytes: usize,
         work: impl FnOnce() -> HRESULT,
     ) -> HRESULT {
+        self.carry_out_through((&SAVE_GATE_CLOSED, &SAVE_GATE_DENIED), writes, what, name, bytes, work)
+    }
+
+    /// `gate`: whether a scene replay keeps the saves shut, and the count of those it refused.
+    /// Asked with [`SAVES`] held, as [`try_close_save_gate`] shuts it: a save is either done
+    /// before the gate is shut or refused, never half of each.
+    fn carry_out_through(
+        self,
+        gate: (&AtomicBool, &AtomicU64),
+        writes: bool,
+        what: &str,
+        name: &str,
+        bytes: usize,
+        work: impl FnOnce() -> HRESULT,
+    ) -> HRESULT {
         if !writes {
             // Its place in the order goes with it, so nothing waits for it.
             tracing::warn!(container = name, "game save: NOT {what}, as a test drive is on");
@@ -400,6 +476,12 @@ impl Commit {
         } = self;
         let _in_flight = in_flight;
         let _held = place.lock();
+        let (shut, denied) = gate;
+        if shut.load(Ordering::SeqCst) {
+            denied.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(container = name, "game save: NOT {what}, as a scene replay is on; the save before it stays");
+            return NO_ACCESS;
+        }
         let began = Instant::now();
         let hr = work();
         let ms = |time: Duration| format!("{:.1}", time.as_secs_f64() * 1000.0);
@@ -1629,6 +1711,14 @@ impl Update {
         hr
     }
 
+    /// [`Update::submit`] through a gate of the test's own.
+    #[cfg(test)]
+    fn submit_with_gate(&self, gate: &AtomicBool, denied: &AtomicU64) -> HRESULT {
+        Commit::asked().map_or(NO_ACCESS, |commit| {
+            commit.carry_out_through((gate, denied), true, "written", &self.name, 0, || self.write())
+        })
+    }
+
     fn submit_as(&self, commit: Commit) -> HRESULT {
         let bytes: usize = self.changes.iter().filter_map(|(_, data)| data.as_ref()).map(Vec::len).sum();
         commit.carry_out("written", &self.name, bytes, || self.write())
@@ -2661,6 +2751,14 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     Commit::asked().map_or(NO_ACCESS, |commit| delete_as(root, name, commit))
 }
 
+/// [`delete`] through a gate of the test's own.
+#[cfg(test)]
+fn delete_with_gate(root: &Path, name: &str, gate: &AtomicBool, denied: &AtomicU64) -> HRESULT {
+    Commit::asked().map_or(NO_ACCESS, |commit| {
+        commit.carry_out_through((gate, denied), true, "deleted", name, 0, || remove(root, name))
+    })
+}
+
 fn delete_as(root: &Path, name: &str, commit: Commit) -> HRESULT {
     commit.carry_out("deleted", name, 0, || remove(root, name))
 }
@@ -3124,6 +3222,7 @@ extern "system" fn read_blobs(
     // SAFETY: the buffer holds `size` bytes, checked above.
     unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
     crate::saved_place::read(&c.name, &blobs);
+    game_read(&c.name, &blobs);
     put(count, blobs.len() as u32)
 }
 
@@ -3138,7 +3237,10 @@ extern "system" fn read_async(
 ) -> HRESULT {
     let result = match get(container) {
         Some(c) => read(c, names(blob_names, count))
-            .inspect(|blobs| crate::saved_place::read(&c.name, blobs))
+            .inspect(|blobs| {
+                crate::saved_place::read(&c.name, blobs);
+                game_read(&c.name, blobs);
+            })
             .and_then(|blobs| layout(&blobs, 0)),
         None => Err(E_INVALIDARG),
     };
@@ -4511,4 +4613,69 @@ fn exit_save_lock_rejects_in_flight_commits_and_holds_saves_mutex_when_idle() {
     let _ = release_tx.send(());
     let _ = waiter.join();
     assert!(try_lock_saves_for_exit_in(&state.0, &state.3).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn save_gate_denies_submit_and_delete_when_closed_and_refuses_close_while_in_flight() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("xiaohu-save-gate-{}-{unique}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let io = SaveIo::default();
+    let gate = AtomicBool::new(false);
+    let denied = AtomicU64::new(0);
+    let in_flight = AtomicUsize::new(1);
+    let saves = Mutex::new(());
+
+    // Cannot close the gate while a save commit is in flight.
+    assert_eq!(try_close_save_gate_in(&in_flight, &saves, &gate), Err(1));
+    assert!(!gate.load(Ordering::SeqCst));
+
+    // Once idle, closing succeeds.
+    in_flight.store(0, Ordering::SeqCst);
+    assert_eq!(try_close_save_gate_in(&in_flight, &saves, &gate), Ok(()));
+    assert!(gate.load(Ordering::SeqCst));
+
+    // Seed an existing container on disk before closing (using open gate first).
+    gate.store(false, Ordering::SeqCst);
+    let dir = container_dir(&root, "slot0");
+    let seed = Update {
+        name: "slot0".into(),
+        dir: dir.clone(),
+        display: Some("Seed".into()),
+        changes: vec![("save".into(), Some(b"v1-original".to_vec()))],
+    };
+    assert_eq!(seed.submit_with_gate(&gate, &denied), S_OK);
+    assert_eq!(denied.load(Ordering::Relaxed), 0);
+
+    // Close gate: both submit and delete must return NO_ACCESS and leave disk untouched.
+    assert_eq!(try_close_save_gate_in(&in_flight, &saves, &gate), Ok(()));
+    let blocked_write = Update {
+        name: "slot0".into(),
+        dir: dir.clone(),
+        display: Some("Mutated".into()),
+        changes: vec![("save".into(), Some(b"v2-should-not-write".to_vec()))],
+    };
+    assert_eq!(blocked_write.submit_with_gate(&gate, &denied), NO_ACCESS);
+    assert_eq!(delete_with_gate(&root, "slot0", &gate, &denied), NO_ACCESS);
+    assert_eq!(denied.load(Ordering::Relaxed), 2);
+    let intact = current(&io, &dir).unwrap().unwrap();
+    assert_eq!(intact.number, 1);
+    assert_eq!(std::fs::read(intact.blob(0)).unwrap(), b"v1-original");
+
+    // Reopen gate: submit and delete work again.
+    gate.store(false, Ordering::SeqCst);
+    assert_eq!(blocked_write.submit_with_gate(&gate, &denied), S_OK);
+    let updated = current(&io, &dir).unwrap().unwrap();
+    assert_eq!(updated.number, 2);
+    assert_eq!(std::fs::read(updated.blob(0)).unwrap(), b"v2-should-not-write");
+    assert_eq!(delete_with_gate(&root, "slot0", &gate, &denied), S_OK);
+    assert!(current_named(&io, &dir, "slot0").unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
 }

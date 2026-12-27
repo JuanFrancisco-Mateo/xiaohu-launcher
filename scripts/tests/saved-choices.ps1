@@ -110,6 +110,9 @@ foreach ($card in $cards) {
         if ($out.SeriesS -and $up -eq 'own' -and -not $card.Dlss -and -not $card.Name.Contains('RTX') -and $file.XIAOHU_UPSCALER -ne 'off') { [void]$bad.Add("$case -> the game's own upscaler") }
         if ($file.XIAOHU_UPSCALER -eq 'off' -and -not $out.SeriesS -and $up -ne 'unhooked') { [void]$bad.Add("$case -> off by hand, and yet $up") }
         if ($file.XIAOHU_UPSCALER -eq 'off' -and $opts.Res -ne '1080' -and $card.Dlss -and $out.SeriesS) { [void]$bad.Add("$case -> off by hand made it Series S") }
+        $menuOff = $file.VICTORY_MENU_DLSS -eq 'off' -and -not $file.XIAOHU_UPSCALER -and "$($file.VICTORY_UPSCALER)" -in '', 'off' -and $file.VICTORY_PC_FSR -ne '1'
+        if ($menuOff -and -not $opts.SeriesS -and $card.Name -like '*RTX*' -and ($out.SeriesS -or $up -ne 'unhooked')) { [void]$bad.Add("$case -> off in F1, and yet $(if ($out.SeriesS) { 'Series S, ' })$up") }
+        if (-not $file.VICTORY_MENU_FG_TYPE -and $out.S.VICTORY_MENU_FG_TYPE -ne 'auto') { [void]$bad.Add("$case -> nobody named a generator, and yet $($out.S.VICTORY_MENU_FG_TYPE)") }
         if ($set.Fg -and $out.FgOn -ne (Test-GameFrameGen $e)) { [void]$bad.Add("$case -> frame generation: script $($out.FgOn), game $(-not $out.FgOn)") }
     } } }
     Write-Host "$(if ($bad.Count) { 'FAIL' } else { 'ok  ' }) $($card.Id): $count cases; $(($ends.Keys | Sort-Object | ForEach-Object { "$_ $($ends[$_])" }) -join ', ')"

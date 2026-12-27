@@ -217,6 +217,7 @@ fn main() {
         println!("cargo:rerun-if-changed=../../include/xiaohu_present_v2.h");
         println!("cargo:rerun-if-changed=../../include/xiaohu_mod_api_v2.h");
         println!("cargo:rerun-if-changed=../../include/xiaohu_mod_api_v3.h");
+        println!("cargo:rerun-if-changed=../../include/xiaohu_mod_api_v4.h");
         // The test callback lives in a separate archive member. Only tests reference it.
         println!("cargo:rerun-if-changed=tests/native/mod_guard_fixture.c");
         cc::Build::new()

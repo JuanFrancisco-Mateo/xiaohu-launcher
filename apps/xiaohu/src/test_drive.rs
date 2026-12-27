@@ -21,7 +21,7 @@ mod scenes;
 mod sky;
 
 use std::f32::consts::TAU;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,37 @@ struct Asked {
     scene: Option<String>,
     plan: Plan,
     sky: SkyPlan,
+    arms: Arms,
+    slow: Option<Slow>,
+}
+
+/// The world in slow motion while the picture runs on, for films (a scene by name only):
+/// `slow=<0.02 to 1>`, `slowat=<seconds after the left trigger is pulled>`, `slowfor=<seconds>`.
+/// The pad is the title's all the while, see [`xiaohu_core::mod_api::BENCH_FILM`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Slow {
+    scale: f32,
+    after: Duration,
+    lasts: Duration,
+}
+
+/// One weapon requested by `gun=...`: an explicit name/hash, a weapon group (with optional
+/// fallback group), or `auto` (first pistol, first rifle, and first launcher from the live table).
+#[derive(Clone, Debug, PartialEq)]
+enum Gun {
+    Hash(String, u32),
+    Group(&'static str, u32, u32),
+    Auto,
+}
+
+/// What the player gets in hand once the scene has let go of them (a scene by name only): for
+/// films of the replay editor. `gun=<name, 0xhash, pistol, rifle, launcher, or auto>+<...>`,
+/// `ammo=<rounds>`, `wanted=<1 to 5>`.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Arms {
+    guns: Vec<Gun>,
+    ammo: u32,
+    wanted: u32,
 }
 
 /// Reads the switch: `city`, `stay` or points `x/y/z+x/y/z+...`, then `,name=value` as often as
@@ -59,6 +90,15 @@ fn parse(text: &str) -> Result<Asked, String> {
         parse_way(first)?
     };
     let mut sky = SkyPlan::default();
+    let mut arms = Arms {
+        ammo: 300,
+        ..Arms::default()
+    };
+    let mut slow = Slow {
+        scale: 1.0,
+        after: Duration::from_millis(1500),
+        lasts: Duration::from_secs(20),
+    };
     let mut plan = Plan {
         to,
         start: None,
@@ -108,6 +148,29 @@ fn parse(text: &str) -> Result<Asked, String> {
                 }
             }
             "weather" => sky.weather = Some(Weather::parse(value).ok_or_else(wrong)?),
+            "gun" => {
+                for name in value.split('+').filter(|n| !n.is_empty()) {
+                    let gun = match name {
+                        "auto" => Gun::Auto,
+                        "pistol" => Gun::Group("pistol", GROUP_PISTOL, GROUP_REVOLVER),
+                        "rifle" => Gun::Group("rifle", GROUP_RIFLE, GROUP_SMG),
+                        "launcher" => Gun::Group("launcher", GROUP_LAUNCHER, 0),
+                        _ => {
+                            let hash = match name.strip_prefix("0x") {
+                                Some(hex) => u32::from_str_radix(hex, 16).map_err(|_| wrong())?,
+                                None => sky::hash(name),
+                            };
+                            Gun::Hash(name.to_owned(), hash)
+                        }
+                    };
+                    arms.guns.push(gun);
+                }
+            }
+            "ammo" => arms.ammo = number(1.0, 9999.0)? as u32,
+            "wanted" => arms.wanted = number(1.0, 5.0)? as u32,
+            "slow" => slow.scale = number(0.02, 1.0)?,
+            "slowat" => slow.after = Duration::from_secs_f32(number(0.0, 60.0)?),
+            "slowfor" => slow.lasts = Duration::from_secs_f32(number(1.0, 120.0)?),
             "way" => {
                 plan.driver = match value {
                     "car" => true,
@@ -133,6 +196,8 @@ fn parse(text: &str) -> Result<Asked, String> {
         scene: None,
         plan,
         sky,
+        arms,
+        slow: (slow.scale < 1.0).then_some(slow),
     })
 }
 
@@ -252,6 +317,46 @@ const IDLE_CAMERA: Native = native(0x3CD_3DC0, 0x7A1B_32DF_74B5_2D9A);
 /// `()`: sends it away.
 const END_IDLE_CAMERA: Native = native(0x3CD_9730, 0x2C3F_3E76_6539_A5C9);
 
+/// `(ped, GiveWeaponDesc[6], callback, dep_idx) -> promise`: real weapon grant (`0x4A87EA0` is
+/// `GIVE_LOADOUT_TO_PED`). Invoked via its parse + commit helpers below so no script GC promise is
+/// allocated.
+const GIVE_WEAPON_TO_PED: Native = native(0x4A8_7F20, 0xF6B9_0B9A_3B4F_8493);
+/// `(weapon) -> group_hash`
+const WEAPON_GROUP: Native = native(0x4A8_7C60, 0xAE66_00DA_1235_EB35);
+/// `(ped, weapon, at once, where on the body, bool, bool, 0)`
+const SET_CURRENT_WEAPON: Native = native(0x4A8_ECA0, 0xAB68_83F3_5209_6D4D);
+/// `(ped, weapon, 0, bool) -> bool`
+const HAS_WEAPON: Native = native(0x4A8_81D0, 0x770B_D743_7213_4FD0);
+/// `(player, level, 0, bool, bool)`: by how scripts call it, not proven.
+const SET_WANTED: Native = native(0x450_7EF0, 0x9204_68BD_6B92_B932);
+/// `(float)`: how fast the title's time goes. Its worker keeps the number among those of others
+/// who slow the title down and takes the smallest.
+const SET_TIME_SCALE: Native = native(0x3E9_1720, 0xAF7A_B7A9_697D_509F);
+const TIME_SCALE_WORKER: usize = 0x3E9_57B0;
+const TIME_SCALE_WORKER_CODE: [u8; 26] = [
+    0x48, 0x83, 0xEC, 0x18, 0xC5, 0xF8, 0x29, 0x34, 0x24, 0x80, 0x3D, 0xB8, 0x2A, 0xA6, 0x05, 0x00,
+    0x75, 0x7B, 0xC5, 0xFA, 0x11, 0x05, 0x2A, 0x31, 0xF4, 0x02,
+];
+/// What came of it: the scale the title's timers go by.
+const TIME_SCALE: usize = 0x6DF_5B80;
+/// `(ped) -> bool`: the weapon in hand could be fired now.
+const WEAPON_READY: Native = native(0x4A8_93F0, 0xF73B_B8B4_588F_1292);
+/// `(ped) -> bool`: perhaps that they shoot (one bit of the ped's), not proven.
+const SHOOTS: Native = native(0x4BD_1930, 0x32F8_0E5E_CB9E_97D7);
+/// `(player) -> bool`: they take aim.
+const FREE_AIMS: Native = native(0x450_3060, 0x9867_0C68_D163_C034);
+/// Only looked at when a scene asks for arms; without them nothing else changes.
+const ARMING: [Native; 8] = [
+    WEAPON_READY,
+    SHOOTS,
+    FREE_AIMS,
+    GIVE_WEAPON_TO_PED,
+    WEAPON_GROUP,
+    SET_CURRENT_WEAPON,
+    HAS_WEAPON,
+    SET_WANTED,
+];
+
 const ALL: [Native; 25] = [
     FRAME_COUNT,
     PLAYER_PED,
@@ -348,6 +453,98 @@ const FIND_KIND_CODE: [u8; 88] = [
 ];
 /// More entries than this no table of the title's has: then it is not read.
 const MOST_KINDS: u32 = 4096;
+
+/// The title's weapon table (`0x81790`): `*(base + WEAPON_TABLE)` holds count (`u32` at `+0x14`)
+/// and a `u32` offset array (`+0x18`), each non-zero offset relative to `*(base + WEAPON_ARENA)`.
+/// Each entry holds its 32-bit weapon hash at `+0x20` and a definition pointer at `+0x28`
+/// (`0x11FFE60`), whose inner data at `+0x10` holds the weapon group hash at `+0x2C` (`0x213C320`).
+const WEAPON_TABLE: usize = 0xA92_2FC0;
+const WEAPON_ARENA: usize = 0xAB8_3EC0;
+const MOST_WEAPONS: u32 = 4096;
+
+/// Weapon group hashes verified against the title's `IS_WEAPON_*` predicates (`[inner+0x2C]`).
+const GROUP_PISTOL: u32 = 0x18D5_FA97;
+const GROUP_REVOLVER: u32 = 0xBE5B_8969;
+const GROUP_SMG: u32 = 0xC6E9_A5C5;
+const GROUP_RIFLE: u32 = 0x39D5_C192;
+const GROUP_SHOTGUN: u32 = 0x3343_1399;
+const GROUP_SNIPER: u32 = 0xB7BB_D827;
+const GROUP_LAUNCHER: u32 = 0x9928_27F7;
+const GROUP_MELEE: u32 = 0xD493_21D4;
+const GROUP_THROWN: u32 = 0x5C4C_5883;
+const WEAPON_UNARMED: u32 = 0xA271_9263;
+/// `joaat("LOADOUT")`, the inventory transaction reason used by the title's own weapon callers.
+const ADD_REASON_LOADOUT: u32 = 0x0665_32DD;
+
+/// Weapon-native lock (`0x4A87F2F` / `0x4A87F86`), parse (`0x192DA80`), commit (`0x192D2A0`),
+/// and invalid transaction sentinel (`0xAB3CD80`).
+const WEAPON_LOCK: usize = 0xAAD_44E0;
+const LOCK_ENTER: usize = 0x4B40;
+const LOCK_LEAVE: usize = 0x4D9_DAB0;
+const GIVE_WEAPON_PARSE: usize = 0x192_DA80;
+const GIVE_WEAPON_COMMIT: usize = 0x192_D2A0;
+const GIVE_WEAPON_WORKER: usize = 0x192_CE10;
+const INVALID_TX: usize = 0xAB3_CD80;
+
+/// Exact code guards for the weapon table layout and direct parse+commit helpers.
+const FIND_WEAPON: usize = 0x8_1790;
+const FIND_WEAPON_CODE: [u8; 117] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x85, 0xC9, 0x0F,
+    0x84, 0xF5, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x15, 0x14, 0x18, 0x8A, 0x0A, 0x48, 0x85, 0xD2, 0x0F,
+    0x84, 0xE5, 0x00, 0x00, 0x00, 0x80, 0x7A, 0x20, 0x01, 0x89, 0xCE, 0x75, 0x06, 0x80, 0x7A, 0x21,
+    0x01, 0x75, 0x41, 0x8B, 0x42, 0x14, 0x48, 0x85, 0xC0, 0x0F, 0x84, 0xCB, 0x00, 0x00, 0x00, 0x48,
+    0x8B, 0x5A, 0x18, 0x48, 0x8B, 0x0D, 0xE6, 0x26, 0xB0, 0x0A, 0x48, 0x89, 0xC2, 0x45, 0x31, 0xC0,
+    0x48, 0xC1, 0xE2, 0x02, 0x46, 0x8B, 0x0C, 0x03, 0x4A, 0x8D, 0x3C, 0x09, 0x4D, 0x85, 0xC9, 0x4C,
+    0x0F, 0x45, 0xCF, 0x41, 0x39, 0x71, 0x20, 0x74, 0x58, 0x49, 0x83, 0xC0, 0x04, 0x4C, 0x39, 0xC2,
+    0x75, 0xE2, 0xEB, 0x52, 0x8B,
+];
+const GET_WEAPON_DEF: usize = 0x11F_FE60;
+const GET_WEAPON_DEF_CODE: [u8; 27] = [
+    0x48, 0x83, 0xEC, 0x28, 0xE8, 0x27, 0x19, 0xE8, 0xFE, 0x48, 0x85, 0xC0, 0x74, 0x09, 0x48, 0x8B,
+    0x40, 0x28, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0x31, 0xC0, 0xEB, 0xF7,
+];
+const GET_WEAPON_GROUP: usize = 0x213_C320;
+const GET_WEAPON_GROUP_CODE: [u8; 30] = [
+    0x48, 0x83, 0xEC, 0x28, 0xE8, 0x37, 0x3B, 0x0C, 0xFF, 0x48, 0x85, 0xC0, 0x74, 0x0C, 0x48, 0x8B,
+    0x40, 0x10, 0x8B, 0x40, 0x2C, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0x31, 0xC0, 0xEB, 0xF7,
+];
+const GIVE_WEAPON_LOCK: usize = 0x4A8_7F2F;
+const GIVE_WEAPON_LOCK_CODE: [u8; 15] = [
+    0x48, 0x8D, 0x3D, 0xAA, 0xC5, 0x04, 0x06, 0x48, 0x89, 0xF9, 0xE8, 0x02, 0xCC, 0x57, 0xFB,
+];
+const GIVE_WEAPON_UNLOCK: usize = 0x4A8_7F86;
+const GIVE_WEAPON_UNLOCK_CODE: [u8; 5] = [0xE9, 0x25, 0x5B, 0x31, 0x00];
+const GIVE_WEAPON_WORKER_CODE: [u8; 21] = [
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xC8, 0x01, 0x00, 0x00, 0x8B,
+    0x2D, 0x5B, 0xFF, 0x20, 0x09,
+];
+const GIVE_WEAPON_PARSE_CODE: [u8; 64] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28,
+    0x02, 0x00, 0x00, 0x48, 0x89, 0xD7, 0x48, 0x8B, 0x01, 0x48, 0x8B, 0x51, 0x08, 0x48, 0x89, 0x44,
+    0x24, 0x50, 0x48, 0x89, 0x54, 0x24, 0x58, 0x48, 0x85, 0xC0, 0x0F, 0x84, 0x8B, 0x02, 0x00, 0x00,
+    0x49, 0x89, 0xCD, 0x48, 0x8D, 0x4C, 0x24, 0x50, 0x4C, 0x89, 0xC6, 0xE8, 0x80, 0x08, 0x94, 0x03,
+];
+const GIVE_WEAPON_COMMIT_CODE: [u8; 64] = [
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x01, 0x00, 0x00, 0x48, 0x89, 0xCB, 0x48,
+    0x8B, 0x02, 0x48, 0x8B, 0x4A, 0x08, 0x4C, 0x89, 0xCE, 0x48, 0x89, 0x44, 0x24, 0x28, 0x48, 0x89,
+    0x4C, 0x24, 0x30, 0x48, 0x85, 0xC0, 0x0F, 0x84, 0xBA, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x4C, 0x24,
+    0x28, 0x4C, 0x89, 0xC7, 0xE8, 0x67, 0x10, 0x94, 0x03, 0x48, 0x85, 0xC0, 0x0F, 0x84, 0xA4, 0x00,
+];
+
+fn weapon_group_name(group: u32) -> Option<&'static str> {
+    match group {
+        GROUP_PISTOL => Some("pistol"),
+        GROUP_REVOLVER => Some("revolver"),
+        GROUP_SMG => Some("smg"),
+        GROUP_RIFLE => Some("rifle"),
+        GROUP_SHOTGUN => Some("shotgun"),
+        GROUP_SNIPER => Some("sniper"),
+        GROUP_LAUNCHER => Some("launcher"),
+        GROUP_MELEE => Some("melee"),
+        GROUP_THROWN => Some("thrown"),
+        _ => None,
+    }
+}
 
 /// The arguments and the answers of a native; the title reads vectors from here as they are.
 #[repr(C, align(16))]
@@ -446,6 +643,102 @@ impl Title {
         let (nodes, count, links) = self.piece(id as usize & 0xFFFF)?;
         let i = (id >> 16) as usize;
         (i < count).then_some((nodes + i * NODE, links))
+    }
+
+    /// Every entry currently in the title's weapon table (`0x81790`): `(weapon_hash, group_hash)`.
+    fn weapons(&self) -> Vec<(u32, u32)> {
+        // SAFETY: the title's own weapon table, read as `0x81790` / `0x11FFE60` / `0x213C320`
+        // read it (code bytes verified at install), on the script thread; empty until loaded.
+        unsafe {
+            let Some(tbl) = pointer(read(self.base + WEAPON_TABLE)) else {
+                return Vec::new();
+            };
+            let Some(arena) = pointer(read(self.base + WEAPON_ARENA)) else {
+                return Vec::new();
+            };
+            let count: u32 = read(tbl + 0x14);
+            if !(1..=MOST_WEAPONS).contains(&count) {
+                return Vec::new();
+            }
+            let Some(offsets) = pointer(read(tbl + 0x18)) else {
+                return Vec::new();
+            };
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..count as usize {
+                let rel: u32 = read(offsets + i * 4);
+                if rel == 0 {
+                    continue;
+                }
+                let Some(entry) = arena
+                    .checked_add(rel as usize)
+                    .filter(|&p| p >= 0x1_0000 && p < 0x8000_0000_0000)
+                else {
+                    continue;
+                };
+                let hash: u32 = read(entry + 0x20);
+                if hash == 0 {
+                    continue;
+                }
+                let group = pointer(read(entry + 0x28))
+                    .and_then(|def| pointer(read(def + 0x10)))
+                    .map_or(0, |inner| read(inner + 0x2C));
+                out.push((hash, group));
+            }
+            out
+        }
+    }
+
+    /// Queues an asynchronous inventory transaction adding `weapon` with exact `ammo` rounds,
+    /// using the parse + commit helpers behind `GIVE_WEAPON_TO_PED` (`0x4A87F20`) under the
+    /// weapon-native lock without allocating a script GC promise.
+    fn give_weapon(&self, ped: Handle, weapon: u32, ammo: u32) -> bool {
+        #[repr(C, align(16))]
+        struct Desc([u32; 12]);
+        #[repr(C, align(16))]
+        struct Req([u8; 0x90]);
+
+        let desc = Desc([
+            0,
+            0,
+            0,
+            0,
+            weapon,
+            0,                  // preset_hash
+            1,                  // ammo_mode = 1 (exact ammo_count)
+            ammo,               // ammo_count
+            0,                  // unk20
+            ADD_REASON_LOADOUT, // add_reason = joaat("LOADOUT")
+            1,                  // equip_mode = 1 (default policy 2)
+            0,                  // unk2c
+        ]);
+        let mut req = Req([0; 0x90]);
+        // Matches `0x192CE73`: `[req + 0x78] = 0xA1212100`.
+        req.0[0x78..0x7C].copy_from_slice(&0xA121_2100u32.to_le_bytes());
+        let mut tx_id = 0u32;
+        let mut inv_id = u32::MAX;
+
+        // SAFETY: exact code bytes of lock/unlock, `0x192DA80`, `0x192D2A0`, and `0x192CE10`
+        // were checked at install; called on the script thread with matching stack layouts.
+        unsafe {
+            let lock = (self.base + WEAPON_LOCK) as *mut u8;
+            let enter: unsafe extern "system" fn(*mut u8) =
+                std::mem::transmute(self.base + LOCK_ENTER);
+            let leave: unsafe extern "system" fn(*mut u8) =
+                std::mem::transmute(self.base + LOCK_LEAVE);
+            let parse: unsafe extern "system" fn(*const Handle, *const Desc, *mut u8) -> u8 =
+                std::mem::transmute(self.base + GIVE_WEAPON_PARSE);
+            let commit: unsafe extern "system" fn(*mut u32, *const Handle, *mut u32, *mut u8) =
+                std::mem::transmute(self.base + GIVE_WEAPON_COMMIT);
+            enter(lock);
+            let ok = if parse(&ped, &desc, req.0.as_mut_ptr()) != 0 {
+                commit(&mut tx_id, &ped, &mut inv_id, req.0.as_mut_ptr());
+                tx_id != read::<u32>(self.base + INVALID_TX)
+            } else {
+                false
+            };
+            leave(lock);
+            ok
+        }
     }
 }
 
@@ -702,9 +995,233 @@ struct Scene {
     said: bool,
     /// So often the idle camera was sent away.
     idled: u32,
+    arms: Arms,
+    /// Concrete `(label, hash)` list resolved once the live weapon table is read.
+    resolved_guns: Vec<(String, u32)>,
+    /// The scene has let go of the player since; how far the arming is (0 to 3).
+    free_since: Option<Duration>,
+    armed: u8,
+    slow: Option<Slow>,
+    /// Since when the player takes aim, and how far the slow motion is.
+    aims_since: Option<Duration>,
+    slowed: Slowed,
+    /// What was last said of the gun in hand, and how often.
+    gun_was: Option<[bool; 3]>,
+    gun_said: u32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Slowed {
+    NotYet,
+    Now,
+    Over,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_and_give(
+    title: &Title,
+    ped: Handle,
+    table: &[(u32, u32)],
+    ammo: u32,
+    resolved: &mut Vec<(String, u32)>,
+    say: &mut dyn FnMut(String),
+    label: &str,
+    primary: u32,
+    fallback: u32,
+) {
+    let candidates = table
+        .iter()
+        .filter(|&&(h, g)| h != WEAPON_UNARMED && g == primary)
+        .chain(
+            table
+                .iter()
+                .filter(|&&(h, g)| fallback != 0 && h != WEAPON_UNARMED && g == fallback),
+        );
+    for &(hash, _) in candidates {
+        let ok = title.give_weapon(ped, hash, ammo);
+        say(format!(
+            "test scene: gun {label} ({hash:#010x}) queued={ok}"
+        ));
+        if ok {
+            resolved.push((label.to_owned(), hash));
+            return;
+        }
+    }
+    say(format!("test scene: gun {label} not found in weapon table"));
 }
 
 impl Scene {
+    /// Says each change of the gun in hand: whether it could be fired, is aimed, is fired.
+    fn watch_gun(&mut self, now: Duration, title: &Title, say: &mut dyn FnMut(String)) {
+        if self.resolved_guns.is_empty() || self.armed < 3 || self.gun_said >= 200 {
+            return;
+        }
+        let Some([a, b]) = title.player() else {
+            return;
+        };
+        let is = |native, args: &[u64]| title.call(native, args, 1)[0] as u8 != 0;
+        let gun = [
+            is(WEAPON_READY, &[a, b]),
+            is(FREE_AIMS, &[0]),
+            is(SHOOTS, &[a, b]),
+        ];
+        if self.gun_was.replace(gun) != Some(gun) {
+            self.gun_said += 1;
+            let [ready, aims, shoots] = gun.map(u8::from);
+            say(format!(
+                "test scene: weapon ready={ready} aims={aims} shoots={shoots} at {:.3} s",
+                now.as_secs_f32()
+            ));
+        }
+    }
+
+    /// Slow from `after` the aim on, asked for anew each frame (the title's scripts do too), and
+    /// at the end once back to 1.
+    fn slow_down(&mut self, now: Duration, title: &Title, say: &mut dyn FnMut(String)) {
+        let Some(slow) = self.slow.filter(|_| self.slowed != Slowed::Over) else {
+            return;
+        };
+        if self.aims_since.is_none() && !xiaohu_core::mod_api::BENCH_AIMS.load(Relaxed) {
+            return;
+        }
+        let aims = now - *self.aims_since.get_or_insert(now);
+        if aims < slow.after {
+            return;
+        }
+        let over = aims >= slow.after + slow.lasts;
+        let scale = if over { 1.0 } else { slow.scale };
+        title.call(SET_TIME_SCALE, &[float(scale)], 0);
+        // SAFETY: a number of the title's data; the code that writes it was looked at.
+        let is: f32 = unsafe { read(title.base + TIME_SCALE) };
+        if over {
+            self.slowed = Slowed::Over;
+            say(format!(
+                "test scene: SLOW over, the title's time goes at {is:.3}"
+            ));
+        } else if self.slowed == Slowed::NotYet {
+            self.slowed = Slowed::Now;
+            say(format!(
+                "test scene: SLOW {scale:.3}, the title's time goes at {is:.3}"
+            ));
+        }
+    }
+
+    /// Half a second after the scene let go: dump the live weapon table and queue the requested
+    /// weapon transactions; a second later poll `HAS_WEAPON`, equip the first held gun, and set
+    /// wanted; another second later confirm equip once more.
+    fn arm(&mut self, now: Duration, title: &Title, say: &mut dyn FnMut(String)) {
+        let free = now - *self.free_since.get_or_insert(now);
+        let Some([a, b]) = title.player() else {
+            return;
+        };
+        if self.armed == 0 && free >= Duration::from_millis(500) {
+            self.armed = 1;
+            if !self.arms.guns.is_empty() {
+                let table = title.weapons();
+                say(format!("test scene: weapon table {} entries", table.len()));
+                for (chunk_i, chunk) in table.chunks(8).enumerate() {
+                    let start = chunk_i * 8;
+                    let items: Vec<String> = chunk
+                        .iter()
+                        .map(|&(hash, group)| match weapon_group_name(group) {
+                            Some(kind) => format!("{hash:#010x}({kind})"),
+                            None => format!("{hash:#010x}({group:#010x})"),
+                        })
+                        .collect();
+                    say(format!(
+                        "test scene: weapons [{start}..{}]: {}",
+                        start + chunk.len(),
+                        items.join(" ")
+                    ));
+                }
+                let ammo = self.arms.ammo;
+                for want in self.arms.guns.clone() {
+                    match want {
+                        Gun::Auto => {
+                            pick_and_give(
+                                title,
+                                [a, b],
+                                &table,
+                                ammo,
+                                &mut self.resolved_guns,
+                                say,
+                                "pistol",
+                                GROUP_PISTOL,
+                                GROUP_REVOLVER,
+                            );
+                            pick_and_give(
+                                title,
+                                [a, b],
+                                &table,
+                                ammo,
+                                &mut self.resolved_guns,
+                                say,
+                                "rifle",
+                                GROUP_RIFLE,
+                                GROUP_SMG,
+                            );
+                            pick_and_give(
+                                title,
+                                [a, b],
+                                &table,
+                                ammo,
+                                &mut self.resolved_guns,
+                                say,
+                                "launcher",
+                                GROUP_LAUNCHER,
+                                0,
+                            );
+                        }
+                        Gun::Group(label, primary, fallback) => {
+                            pick_and_give(
+                                title,
+                                [a, b],
+                                &table,
+                                ammo,
+                                &mut self.resolved_guns,
+                                say,
+                                label,
+                                primary,
+                                fallback,
+                            );
+                        }
+                        Gun::Hash(name, hash) => {
+                            let ok = title.give_weapon([a, b], hash, ammo);
+                            say(format!("test scene: gun {name} ({hash:#010x}) queued={ok}"));
+                            self.resolved_guns.push((name, hash));
+                        }
+                    }
+                }
+            }
+            return;
+        } else if self.armed == 1 && free >= Duration::from_millis(1500) {
+            self.armed = 2;
+            for (name, hash) in &self.resolved_guns {
+                let has = title.call(HAS_WEAPON, &[a, b, u64::from(*hash), 0, 0], 1)[0] as u8 != 0;
+                say(format!("test scene: gun {name} ({hash:#010x}) has={has}"));
+            }
+            if self.arms.wanted > 0 {
+                title.call(SET_WANTED, &[0, u64::from(self.arms.wanted), 0, 0, 0], 0);
+                say(format!("test scene: wanted {}", self.arms.wanted));
+            }
+        } else if self.armed == 2 && free >= Duration::from_millis(2500) {
+            self.armed = 3;
+        } else {
+            return;
+        }
+        let known = self.resolved_guns.iter().find(|(_, hash)| {
+            title.call(HAS_WEAPON, &[a, b, u64::from(*hash), 0, 0], 1)[0] as u8 != 0
+        });
+        if let Some((name, hash)) = known {
+            title.call(
+                SET_CURRENT_WEAPON,
+                &[a, b, u64::from(*hash), 1, 0, 0, 0, 0],
+                0,
+            );
+            say(format!("test scene: gun {name} ({hash:#010x}) in hand"));
+        }
+    }
+
     /// Whether the scene is there, once that can be said.
     fn verdict(&self, course: &Course, now: Duration) -> Option<String> {
         let name = self.name.as_ref()?;
@@ -725,6 +1242,13 @@ impl Scene {
             return;
         }
         self.sky.tick(now, title, say);
+        if course.over() && self.armed < 3 {
+            self.arm(now, title, say);
+        }
+        if course.over() {
+            self.watch_gun(now, title, say);
+            self.slow_down(now, title, say);
+        }
         // No hand is at the pad: after a while the title would show the player from all sides,
         // in a letterbox, and call that a cinematic camera.
         if title.call(IDLE_CAMERA, &[], 1)[0] as u8 != 0 {
@@ -830,6 +1354,15 @@ unsafe extern "C" fn run_script(regs: *mut Regs) {
     }
 }
 
+/// Where the call at [`SCRIPT_RUN_CALL`] goes once the drive is in; 0 while it is as the title
+/// made it. The scene replay hooks the same call and goes on to this.
+static SCRIPT_CALL: AtomicUsize = AtomicUsize::new(0);
+
+/// Where that call goes now, for another hook of it; `None` when the drive is not in.
+pub fn script_call_target() -> Option<usize> {
+    Some(SCRIPT_CALL.load(Relaxed)).filter(|&thunk| thunk != 0)
+}
+
 /// Puts the drive in if `XIAOHU_TEST_DRIVE` or `XIAOHU_TEST_SCENE` asks for one. Call before the
 /// title runs.
 ///
@@ -837,7 +1370,13 @@ unsafe extern "C" fn run_script(regs: *mut Regs) {
 /// `base` is the mapped image of the title whose hash is `hash`; no thread of it runs yet.
 pub unsafe fn install(hash: &str, base: usize) {
     let known = hash.eq_ignore_ascii_case(crate::hooks::RETAIL_BUILD);
-    let Asked { scene, plan, sky } = match asked(known, |name| std::env::var(name).ok()) {
+    let Asked {
+        scene,
+        plan,
+        sky,
+        mut arms,
+        mut slow,
+    } = match asked(known, |name| std::env::var(name).ok()) {
         None => return,
         Some(Err(why)) => return tracing::warn!("test drive: REFUSED ({SWITCH}, {SCENE}): {why}"),
         Some(Ok(asked)) => asked,
@@ -850,6 +1389,34 @@ pub unsafe fn install(hash: &str, base: usize) {
             "test drive: REFUSED: title+{:#x} is not the native it should be",
             other.at
         );
+    }
+    let matches_code = |at: usize, expected: &[u8]| unsafe {
+        std::slice::from_raw_parts((base + at) as *const u8, expected.len()) == expected
+    };
+    let arm_code_ok = || {
+        matches_code(FIND_WEAPON, &FIND_WEAPON_CODE)
+            && matches_code(GET_WEAPON_DEF, &GET_WEAPON_DEF_CODE)
+            && matches_code(GET_WEAPON_GROUP, &GET_WEAPON_GROUP_CODE)
+            && matches_code(GIVE_WEAPON_LOCK, &GIVE_WEAPON_LOCK_CODE)
+            && matches_code(GIVE_WEAPON_UNLOCK, &GIVE_WEAPON_UNLOCK_CODE)
+            && matches_code(GIVE_WEAPON_WORKER, &GIVE_WEAPON_WORKER_CODE)
+            && matches_code(GIVE_WEAPON_PARSE, &GIVE_WEAPON_PARSE_CODE)
+            && matches_code(GIVE_WEAPON_COMMIT, &GIVE_WEAPON_COMMIT_CODE)
+    };
+    if (!arms.guns.is_empty() || arms.wanted > 0)
+        && (ARMING.iter().any(|n| !n.is_itself(code(n))) || !arm_code_ok())
+    {
+        tracing::warn!(
+            "test scene: no arms: a native or weapon helper is not the one it should be"
+        );
+        arms = Arms::default();
+    }
+    if slow.is_some()
+        && !(SET_TIME_SCALE.is_itself(code(&SET_TIME_SCALE))
+            && matches_code(TIME_SCALE_WORKER, &TIME_SCALE_WORKER_CODE))
+    {
+        tracing::warn!("test scene: no slow motion: the native is not the one it should be");
+        slow = None;
     }
     // SAFETY: as above.
     let search = unsafe {
@@ -870,6 +1437,8 @@ pub unsafe fn install(hash: &str, base: usize) {
         );
     }
     xiaohu_hle::modules::xgamesave::write_no_more();
+    let film = slow.is_some() || crate::mod_api::creep::asked();
+    xiaohu_core::mod_api::BENCH_FILM.store(scene.is_some() && film, Relaxed);
     let _ = RUNNING.set(Mutex::new(Running {
         title: Title { base },
         course: Course::new(plan),
@@ -878,6 +1447,15 @@ pub unsafe fn install(hash: &str, base: usize) {
             sky: Sky::new(sky),
             said: false,
             idled: 0,
+            arms,
+            resolved_guns: Vec::new(),
+            free_since: None,
+            armed: 0,
+            slow,
+            aims_since: None,
+            slowed: Slowed::NotYet,
+            gun_was: None,
+            gun_said: 0,
         },
         began: Instant::now(),
         script: None,
@@ -885,14 +1463,15 @@ pub unsafe fn install(hash: &str, base: usize) {
     }));
     // SAFETY: the caller's promise; refused unless the bytes there are that call.
     let hook = unsafe {
-        xiaohu_loader::callhook::redirect_call(
+        xiaohu_loader::callhook::redirect_call_thunk(
             base + SCRIPT_RUN_CALL,
             base + SCRIPT_RUN,
             run_script,
         )
     };
-    if let Err(e) = hook {
-        tracing::warn!("test drive: NONE: title+{SCRIPT_RUN_CALL:#x} left as it is: {e}");
+    match hook {
+        Ok(thunk) => SCRIPT_CALL.store(thunk, Relaxed),
+        Err(e) => tracing::warn!("test drive: NONE: title+{SCRIPT_RUN_CALL:#x} left as it is: {e}"),
     }
 }
 
@@ -958,6 +1537,11 @@ mod tests {
             "stay,clock=stop,clock=wat",
             "stay,clock=run",
             "stay,weather=a b",
+            "stay,wanted=9",
+            "stay,slow=0",
+            "stay,slow=2",
+            "stay,slowfor=0",
+            "stay,gun=0xZ",
         ] {
             assert!(parse(text).is_err(), "{text}");
         }
@@ -966,7 +1550,9 @@ mod tests {
     #[test]
     fn a_scene_is_a_line_of_the_drive_and_takes_changes() {
         for name in scenes::NAMES {
-            let Asked { scene, plan, sky } = parse_scene(name).unwrap();
+            let Asked {
+                scene, plan, sky, ..
+            } = parse_scene(name).unwrap();
             assert_eq!(scene.as_deref(), Some(name));
             assert!(
                 sky.time.is_some() && !sky.runs && sky.weather.is_some(),
@@ -1061,6 +1647,37 @@ mod tests {
             "a kind without a preset"
         );
         assert_eq!(title.kind(55), None);
+    }
+
+    #[test]
+    fn the_titles_weapons_are_read_as_it_finds_them() {
+        let mut inner = vec![0u64; 0x30 / 8];
+        inner[0x28 / 8] = u64::from(GROUP_PISTOL) << 32;
+        let def = [0u64, 0, inner.as_ptr() as u64];
+        let mut arena = vec![0u64; 0x80 / 8];
+        // Entry at relative offset 0x10 inside the arena: hash at +0x20, def* at +0x28.
+        arena[(0x10 + 0x20) / 8] = 0xD5DC_4865;
+        arena[(0x10 + 0x28) / 8] = def.as_ptr() as u64;
+        // Two u32 offsets [0, 0x10], packed in u64 for 8-byte alignment.
+        let offsets = [u64::from(0x10u32) << 32];
+        let tbl = [0u64, 0, 2u64 << 32, offsets.as_ptr() as u64];
+        let span = (WEAPON_ARENA - WEAPON_TABLE) / 8 + 1;
+        let mut globals = vec![0u64; span];
+        globals[0] = tbl.as_ptr() as u64;
+        globals[span - 1] = arena.as_ptr() as u64;
+        let title = Title {
+            base: (globals.as_ptr() as usize).wrapping_sub(WEAPON_TABLE),
+        };
+        assert_eq!(title.weapons(), vec![(0xD5DC_4865, GROUP_PISTOL)]);
+        let parsed = parse("stay,gun=auto+pistol+0xd5dc4865").unwrap().arms;
+        assert_eq!(
+            parsed.guns,
+            vec![
+                Gun::Auto,
+                Gun::Group("pistol", GROUP_PISTOL, GROUP_REVOLVER),
+                Gun::Hash("0xd5dc4865".into(), 0xD5DC_4865),
+            ]
+        );
     }
 
     #[test]

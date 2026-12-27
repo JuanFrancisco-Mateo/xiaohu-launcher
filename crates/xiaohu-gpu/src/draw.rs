@@ -18000,9 +18000,11 @@ impl State {
             return None;
         };
         let mut bytes = [0u8; crate::refl_calm::CAMERA_BYTES];
-        ((size as usize) >= bytes.len() && crate::host::read_title(address as *const u8, &mut bytes))
-            .then(|| crate::refl_calm::Camera::of(&bytes))
-            .flatten()
+        if (size as usize) < bytes.len() || !crate::host::read_title(address as *const u8, &mut bytes) {
+            return None;
+        }
+        camera_override::as_drawn(&mut bytes);
+        crate::refl_calm::Camera::of(&bytes)
     }
 
     /// Behind a pass of the title's over its ray-traced reflections: what

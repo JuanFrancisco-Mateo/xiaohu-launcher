@@ -2532,6 +2532,9 @@ extern "system" fn ingame_ticking<const MOD_EVENTS: bool>(state: usize) -> usize
     use xiaohu_hle::modules::placement::{CriticalFrameRole, hint_critical_frame_role};
     xiaohu_core::threads::promote_critical_thread(xiaohu_core::threads::CriticalTier::FrameCore);
     hint_critical_frame_role(CriticalFrameRole::Simulation);
+    if MOD_EVENTS {
+        xiaohu_core::mod_api::INGAME_TICK_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     xiaohu_hle::reflex::tick_begin();
@@ -2926,10 +2929,19 @@ fn boot_overlay_flush_dispatch(
     run_original()
 }
 
+/// Whether [`boot_pool_guard`] has its detour on `frame_linear_pools_init`:
+/// what else is to run before that function ([`crate::material_room`]) is
+/// then called from the detour, as the entry is no longer the title's.
+pub(crate) fn boot_pools_init_hooked() -> bool {
+    BOOT_POOLS_INIT_ORIG.load(Ordering::Acquire) != 0
+}
+
 extern "system" fn boot_pools_init_hook(params: u64, arg2: u64, arg3: u64) -> u64 {
     // SAFETY: original `frame_linear_pools_init(params, arg2, arg3)`, three integer arguments.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(BOOT_POOLS_INIT_ORIG.load(Ordering::Acquire)) };
+    // SAFETY: the first argument of the title's call, its caller's sizes.
+    unsafe { crate::material_room::before_layout(params as usize) };
     let result = original(params, arg2, arg3);
     BOOT_POOLS_READY.store(true, Ordering::Release);
     let deferred = BOOT_POOL_GUARD_DEFERRED.load(Ordering::Relaxed);

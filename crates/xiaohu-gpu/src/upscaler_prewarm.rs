@@ -57,8 +57,9 @@ fn asked_ahead() -> bool {
 /// first frames, or in play when the menu turns them on, on a thread of their
 /// own, once: the sharpening (a median of 263 ms in 11 logs), without ray
 /// tracing the stand-in for the indirect light (278 ms in 8), and MVFG's where
-/// it is the generator asked for. Called while the world loads, when the
-/// settings and the ray tracing choice are long made.
+/// it is the generator asked for; then the menu's pipeline, those that draw the
+/// picture into the window, the stabiliser's and XeSS's mask. Called while the
+/// world loads, when the settings and the ray tracing choice are long made.
 pub(crate) fn behind_loading() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -79,10 +80,24 @@ pub(crate) fn behind_loading() {
             let sharpening = crate::sharpen::prewarm(&host.device)
                 .inspect_err(|error| tracing::warn!(%error, "sharpening not made ahead; it is made at its first use"))
                 .is_ok();
+            // What the menu, a change made in it or another window size would else
+            // have made on the thread that presents or records. The menu's first:
+            // nobody waits for it, however long the driver takes over it.
+            let format = crate::overlay::back_format();
+            if let Some(format) = format {
+                crate::overlay::prepare_menu(&host.device, format);
+            }
+            let window = format.is_some_and(|format| crate::planes::prepare(&host.device, format));
+            let stabiliser = crate::stabilise::make_beside(&host.device);
+            let xess_mask = crate::upscale_mask::prewarm(&host.device);
             tracing::info!(
                 light,
                 light_ms,
                 sharpening,
+                menu_format = format.map(|f| f.0),
+                window,
+                stabiliser,
+                xess_mask,
                 ms = started.elapsed().as_millis() as u64,
                 "passes of ours made while the world loads (XIAOHU_PASSES_AHEAD=0: at their first use)"
             );

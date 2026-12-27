@@ -314,6 +314,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("view_menu"),
     Page0Item::Opt("weather"),
     Page0Item::Extra("phone_photos"),
+    Page0Item::Extra("camera_suite"),
     Page0Item::Opt("language"),
     Page0Item::Section("menu.section.controls"),
     Page0Item::Extra("mnk_mode"),
@@ -600,10 +601,23 @@ fn recorder_offered() -> bool {
 pub(super) const UNREAD: [&str; 5] =
     ["grass_lod", "texture_quality", "desired_fps", "graphics_quality_preset", "sharpen_intensity"];
 
+/// The render scale of the title's own upscaler, which keeps to two thirds of
+/// the output unless its sizes are taken over (`dlss::own_sizes_active`).
+pub(super) const RENDER_SCALE: &str = "scaling_mode";
+
 /// Whether the menu and the launcher show the setting `key`. Frame Warp is
-/// out until it is repaired (`framewarp::offered`), and [`UNREAD`] for good.
+/// out until it is repaired (`framewarp::offered`), [`RENDER_SCALE`] while it
+/// does nothing, and [`UNREAD`] for good.
 pub(super) fn opt_offered(key: &str) -> bool {
-    !UNREAD.contains(&key) && (key != "frame_warp" || cfg!(test) || xiaohu_gpu::framewarp::offered())
+    opt_offered_with(
+        key,
+        cfg!(test) || xiaohu_gpu::framewarp::offered(),
+        cfg!(test) || xiaohu_gpu::dlss::own_sizes_active(),
+    )
+}
+
+fn opt_offered_with(key: &str, frame_warp: bool, own_sizes: bool) -> bool {
+    !UNREAD.contains(&key) && (key != "frame_warp" || frame_warp) && (key != RENDER_SCALE || own_sizes)
 }
 
 /// Why the row `key` does nothing as things stand (a message's key), if so:
@@ -2168,6 +2182,8 @@ const RESTART_CLEAR_ENV: &[&str] = &[
     "VICTORY_SKIP_HIDDEN",
     "XIAOHU_PHONE_PHOTOS",
     "VICTORY_PHONE_PHOTOS",
+    "XIAOHU_CAMERA_SUITE",
+    "VICTORY_CAMERA_SUITE",
     "XIAOHU_TUNE",
     "VICTORY_TUNE",
     "XIAOHU_FRESH_AUTOSAVE",
@@ -3368,7 +3384,7 @@ fn extra_icon(key: &str) -> MenuIcon {
         "ray_tracing" | "dlss_rr_shadows" | "steady_shadows" | "room_light" => MenuIcon::Sun,
         "reflection_rays" => MenuIcon::Spark,
         "even_frames" | "fg_by_load" | "adaptive_frame" | "neural_forecast" => MenuIcon::Wave,
-        "skip_hidden" | "phone_photos" => MenuIcon::Eye,
+        "skip_hidden" | "phone_photos" | "camera_suite" => MenuIcon::Eye,
         "tune_pc" => MenuIcon::StarGear,
         "graphics_preset" | "steady_fps" | "fast_detail" | "road_ahead" | "console_pace" => MenuIcon::Gauge,
         "skip_intro" | "load_tip" | "saved_place" => MenuIcon::Bolt,
@@ -7504,6 +7520,15 @@ mod swallow_tests {
         }
         xiaohu_core::i18n::set_language(Some("en"));
         SCREEN.set((60, 1));
+    }
+
+    #[test]
+    fn the_titles_render_scale_has_a_row_only_while_it_does_something() {
+        assert!(xiaohu_game::settings::SETTINGS.iter().any(|s| s.key == RENDER_SCALE));
+        assert!(!opt_offered_with(RENDER_SCALE, true, false));
+        assert!(opt_offered_with(RENDER_SCALE, false, true));
+        assert!(!opt_offered_with("frame_warp", false, true));
+        assert!(opt_offered_with("upscaler", false, false));
     }
 
     #[test]
