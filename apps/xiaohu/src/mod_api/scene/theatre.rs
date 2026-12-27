@@ -1272,19 +1272,35 @@ pub unsafe fn hide_live_prop_twin(
         natives::entity_to_handle_readonly(base, ent)
             .or_else(|| natives::entity_to_handle_for_theatre(base, ent))
     };
-    let Some(handle) = handle else {
-        return false;
+    // What the map put up has no handle until it is asked for one: such a cone stayed in sight
+    // beside its replayed double. It only goes out of sight; what it touches stays as it is.
+    let (handle, actor_kind) = match handle {
+        Some(h) => (h, ACTOR_PROP),
+        None => match unsafe { natives::entity_to_handle_made(base, ent) } {
+            Some(h) => {
+                tracing::info!(stable_id, "scene-props: the living double had no handle; one is made");
+                (h, HIDDEN_LOAD)
+            }
+            None => {
+                tracing::info!(stable_id, "scene-props: the living double is there, but gets no handle");
+                return false;
+            }
+        },
     };
     let recorded = with_runtime(|rt| {
-        rt.machine.record_prop_twin_hidden(FrozenActor {
-            stable_id,
-            actor_kind: ACTOR_PROP,
-            entity_ptr: ent,
-            handle,
-        })
+        rt.machine.record_prop_twin_hidden(FrozenActor { stable_id, actor_kind, entity_ptr: ent, handle })
     });
-    if recorded {
+    if recorded && actor_kind == ACTOR_PROP {
         unsafe { show_prop(base, handle, false) };
+    } else if recorded {
+        unsafe {
+            natives::call_native(
+                base,
+                natives::NATIVE_SET_ENTITY_VISIBLE,
+                &[handle[0], handle[1], 0],
+                0,
+            );
+        }
     }
     recorded
 }
@@ -1301,6 +1317,7 @@ unsafe fn hide_loads_of(
         let handle = unsafe {
             natives::entity_to_handle_readonly(base, ent_ptr)
                 .or_else(|| natives::entity_to_handle_for_theatre(base, ent_ptr))
+                .or_else(|| natives::entity_to_handle_made(base, ent_ptr))
         };
         let Some(handle) = handle.filter(|&h| !natives::is_null_handle(h)) else {
             continue;
@@ -1627,6 +1644,12 @@ pub unsafe fn tick_on_script_thread(
                     continue;
                 };
                 if handle == player_ped {
+                    continue;
+                }
+                // Out of sight already, and by the title's own wish: they are in nobody's way, and at
+                // the end we would show them and set them loose. Should a script show them meanwhile,
+                // the next tick hides them.
+                if unsafe { natives::a_script_hides(base, handle) } {
                     continue;
                 }
                 let recorded = with_runtime(|rt| {
@@ -1965,6 +1988,16 @@ mod tests {
                 .count()
         };
         assert_eq!((back(HIDDEN_LOAD), back(ACTOR_VEHICLE)), (MAX_HIDDEN_LOADS, 1));
+    }
+
+    #[test]
+    fn a_double_that_only_went_out_of_sight_comes_back_as_such() {
+        let mut m = TheatreMachine::new();
+        assert!(m.enter(7, THEATRE_FLAG_PAUSE_SCRIPTS));
+        let cone = FrozenActor { stable_id: 9, actor_kind: HIDDEN_LOAD, entity_ptr: 0x9000, handle: [9, 9] };
+        assert!(m.record_prop_twin_hidden(cone) && !m.record_prop_twin_hidden(cone));
+        assert_eq!(m.frozen_ambient(), &[cone]);
+        assert_eq!(m.actors_frozen(), 0, "it takes no car's place");
     }
 
     #[test]

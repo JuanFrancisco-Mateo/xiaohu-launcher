@@ -51,6 +51,11 @@ const PUT_IN_QUEUE_RVA: usize = 0x058E_20F0;
 /// `<= 1` idle, `4` SAVING, `8` DELETING).
 const GAME_SAVE_USER0_RVA: usize = 0x079F_7858;
 const SAVE_TYPE_PROFILE_DIRECT: u32 = 5;
+/// A game, by hand or by itself (`0x28d03a0`, for `0x289b800` alone). The other kinds are none: 3 is the
+/// container `Player`, 2,012 bytes, written some seconds after a game is read, 9 the profile
+/// (`0x28a01b0`). One of those refused is no reason to tell the player of a game that was not saved,
+/// nor to ask for an autosave.
+const SAVE_TYPE_GAME: u32 = 1;
 /// What the save module is at (`i32`), 0 for nothing. A save is 5 into a slot the player has chosen
 /// and 6 into the autosave's (`0x28b834d` to `0x28b836b`: `5 + (slot < 0)`); the profile's, a load
 /// and a look at the slots have numbers of their own. The title begins no save itself before this
@@ -102,7 +107,7 @@ static AUTOSAVES_PUT_OFF: AtomicU64 = AtomicU64::new(0);
 static TRANSITIONS: AtomicU64 = AtomicU64::new(0);
 /// The lease of the closed gate has ended; mirrors [`SaveGateMachine::releasing`] for the tick.
 static RELEASING: AtomicBool = AtomicBool::new(false);
-/// A game (not the profile) was refused since the gate shut, or an autosave put off: the player is
+/// A game ([`SAVE_TYPE_GAME`]) was refused since the gate shut, or an autosave put off: the player is
 /// told once it is open, not over a scene that may be filmed.
 static GAME_REFUSED: AtomicBool = AtomicBool::new(false);
 
@@ -365,7 +370,7 @@ unsafe fn record_begin_save_denied(user: usize, meta: *const u8, len: u32) {
     WRITE_DENIED.fetch_add(1, Ordering::Relaxed);
     if save_type == SAVE_TYPE_PROFILE_DIRECT {
         PROFILE_WRITE_DENIED.fetch_add(1, Ordering::Relaxed);
-    } else {
+    } else if save_type == SAVE_TYPE_GAME {
         GAME_REFUSED.store(true, Ordering::Release);
     }
     tracing::info!(
@@ -512,6 +517,16 @@ pub fn is_closed() -> bool {
     GATE_CLOSED.load(Ordering::Acquire)
 }
 
+/// The gate was shut for a moment, and no scene came of it. An autosave that was put off just then is
+/// asked for again, and nobody hears of a scene.
+fn not_shut_after_all() {
+    GATE_CLOSED.store(false, Ordering::SeqCst);
+    if GAME_REFUSED.swap(false, Ordering::AcqRel) {
+        let made_up = guard() && xiaohu_hle::fresh_autosave::make_up();
+        tracing::info!(made_up, "scene-save-gate: an autosave was put off as a scene was about to begin; asked for again");
+    }
+}
+
 pub fn try_close(lease_id: u64) -> Result<(), GateRefusal> {
     let mut machine = MACHINE.lock().unwrap_or_else(|e| e.into_inner());
     let base = IMAGE_BASE.load(Ordering::Acquire);
@@ -522,16 +537,10 @@ pub fn try_close(lease_id: u64) -> Result<(), GateRefusal> {
         GATE_CLOSED.store(true, Ordering::SeqCst);
         // Looked at again behind the shut gate: a save may have been put into the queue since.
         if title_user_saving(base) {
-            GATE_CLOSED.store(false, Ordering::SeqCst);
+            not_shut_after_all();
             return Err(1);
         }
-        match xiaohu_hle::modules::xgamesave::try_close_save_gate() {
-            Ok(()) => Ok(()),
-            Err(n) => {
-                GATE_CLOSED.store(false, Ordering::SeqCst);
-                Err(n)
-            }
-        }
+        xiaohu_hle::modules::xgamesave::try_close_save_gate().inspect_err(|_| not_shut_after_all())
     })?;
     RELEASING.store(false, Ordering::Release);
     AUTOSAVES_PUT_OFF.store(0, Ordering::Relaxed);
@@ -783,6 +792,17 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_that_does_not_begin_after_all_leaves_no_word_of_a_refused_save() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        force_open("test");
+        GATE_CLOSED.store(true, Ordering::SeqCst);
+        assert_eq!(unsafe { autosave_wanted_detour(7) }, 0);
+        assert!(GAME_REFUSED.load(Ordering::Acquire));
+        not_shut_after_all();
+        assert!(!is_closed() && !GAME_REFUSED.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn a_question_whether_to_try_a_refused_save_again_keeps_the_gate_shut() {
         // A yes would write what was gathered in the scene. The title's scripts run on for the first
         // frames of the question, and those must not open the gate.
@@ -858,9 +878,15 @@ mod tests {
         assert_eq!(PROFILE_WRITE_DENIED.load(Ordering::Relaxed), profile_before + 1);
         assert!(!GAME_REFUSED.load(Ordering::Acquire));
 
-        let game_meta: [u32; 4] = [0, 0, 2, 0];
+        for no_game in [3, 9] {
+            let meta: [u32; 4] = [0, 0, no_game, 0];
+            unsafe { record_begin_save_denied(0x10, meta.as_ptr().cast::<u8>(), 2012) };
+            assert!(!GAME_REFUSED.load(Ordering::Acquire), "{no_game}");
+        }
+
+        let game_meta: [u32; 4] = [0, 0, SAVE_TYPE_GAME, 0];
         unsafe { record_begin_save_denied(0x10, game_meta.as_ptr().cast::<u8>(), 128) };
-        assert_eq!(WRITE_DENIED.load(Ordering::Relaxed), write_before + 2);
+        assert_eq!(WRITE_DENIED.load(Ordering::Relaxed), write_before + 4);
         assert_eq!(PROFILE_WRITE_DENIED.load(Ordering::Relaxed), profile_before + 1);
         assert!(GAME_REFUSED.load(Ordering::Acquire));
 

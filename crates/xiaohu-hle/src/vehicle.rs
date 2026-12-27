@@ -606,6 +606,19 @@ pub(crate) unsafe fn rides(base: usize) -> bool {
     unsafe { seat_in::<true>(base) != Seat::None }
 }
 
+/// Whether the title is in play, and where the local player sits. For any thread, and whatever
+/// is switched on.
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+pub unsafe fn play_and_seat(base: usize) -> (bool, Seat) {
+    if !in_play::<true>(base) {
+        return (false, Seat::None);
+    }
+    // SAFETY: the caller's.
+    (true, unsafe { seat_in::<true>(base) })
+}
+
 /// The image whose state may be read (0: none, or not build 1.0.2.1).
 fn telemetry_base() -> usize {
     match TELEMETRY_BASE.load(Ordering::Acquire) {

@@ -4094,6 +4094,12 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     })
 }
 
+/// Whether the keys press what the title's Default pad layout wants (there the left stick's click
+/// runs and A jumps; in its Classic layout A runs); `None` where no bindings drive the pad.
+pub(super) fn stand_in_layout_is_default() -> Option<bool> {
+    (mnk_backend() == MnkBackend::Standard).then(|| load_config().pad_layout == PadLayout::Default)
+}
+
 pub(crate) fn driving_rmb_lb() -> bool {
     let _ = load_config();
     DRIVING_RMB_LB.load(Ordering::Relaxed)
@@ -6548,7 +6554,10 @@ pub(crate) fn handle_window_message(
             _ => None,
         };
         let consumed = INPUT.dispatch_key(&event, key);
-        if message == wm::WM_KILLFOCUS { super::clear_mod_keys(); }
+        if message == wm::WM_KILLFOCUS {
+            super::clear_mod_keys();
+            super::held::let_go(super::held::Why::Focus);
+        }
         // (Under our own menu they only hear of it: the end of a press is the menu's too.)
         if consumed && !menu_open {
             if message == wm::WM_KILLFOCUS {

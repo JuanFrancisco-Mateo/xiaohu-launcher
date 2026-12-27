@@ -1160,7 +1160,8 @@ pub unsafe fn gather_snapshot(
             let mut bone_count = 0u32;
             let mut layout_hash = 0u64;
             if pose_active {
-                let remaining = pose::MAX_BONES_PER_SNAPSHOT.saturating_sub(slot.bones.len());
+                let remaining =
+                    pose::MAX_PEOPLE_BONES_PER_SNAPSHOT.saturating_sub(slot.bones.len());
                 let start = slot.bones.len();
                 // The pose ring does not follow puppets; without this the actors of a
                 // Director take would be written down as stiff figures.

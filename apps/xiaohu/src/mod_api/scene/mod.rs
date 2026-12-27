@@ -16,6 +16,7 @@ pub mod lod_hold;
 pub mod look;
 pub mod natives;
 pub mod paint;
+pub mod paint_diff;
 pub mod pose;
 pub mod pose_dump;
 pub mod probe;
@@ -209,6 +210,11 @@ static WORLD_READY: AtomicBool = AtomicBool::new(false);
 static PLAYER_DEAD: AtomicBool = AtomicBool::new(false);
 static WORLD_READY_EPOCH: AtomicU64 = AtomicU64::new(0);
 static WORLD_NOT_READY_REASON: AtomicU8 = AtomicU8::new(WorldNotReadyReason::NotInstalled as u8);
+
+/// As the last tick of the scripts saw it.
+pub(super) fn player_is_dead() -> bool {
+    PLAYER_DEAD.load(Ordering::Acquire)
+}
 
 pub fn is_world_ready() -> bool {
     WORLD_READY.load(Ordering::Acquire)

@@ -805,6 +805,14 @@ impl OwnerLanded {
         }
     }
 
+    /// The list was closed a while ago and is sent only now ([`Self::close`]
+    /// notes how it is sent).
+    pub(crate) fn goes_now(&mut self, host: &crate::host::Host) {
+        if times() && self.zones.marks().closed != 0 {
+            self.sent = Sending::now(host, crate::queues::GRAPHICS);
+        }
+    }
+
     /// The list was closed and not sent after all: nothing of it lands.
     pub(crate) fn not_sent(&mut self) {
         if times() {

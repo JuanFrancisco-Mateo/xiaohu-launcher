@@ -13,7 +13,7 @@ use xiaohu_core::mod_api::{
 };
 
 use super::{
-    anims, appearance, clip_play, far_walk, hair_time, look, natives, paint, pose, pose_dump, promise_hook, props,
+    anims, appearance, clip_play, far_walk, hair_time, look, natives, paint, paint_diff, pose, pose_dump, promise_hook, props,
     riders, save_gate, snapshot, theatre,
 };
 
@@ -1277,6 +1277,7 @@ impl SceneLeaseManager {
         }
 
         // 5. Advance each puppet's spawn/promise/inert state machine & apply staged appearance.
+        let mut to_compare = Vec::new();
         for puppet in &mut lease.puppets {
             // One that took too long counts as failed; if it still comes, it is deleted.
             if let Some(late) = unsafe { advance_puppet(base, player_ped, live_types, puppet) } {
@@ -1353,6 +1354,27 @@ impl SceneLeaseManager {
                     }
                     puppet.applied_paint = Some(paint_ext);
                 }
+                if paint_diff::is_on()
+                    && puppet.actor_kind == ACTOR_VEHICLE
+                    && let Some(seed) = puppet.applied_paint.as_ref().map(|p| p.entity_seed)
+                    && paint_diff::is_due(&mut puppet.look_ticks)
+                {
+                    to_compare.push((puppet.puppet_id, entity_ptr, seed));
+                }
+            }
+        }
+
+        if !to_compare.is_empty() {
+            let ours: Vec<usize> = lease
+                .puppets
+                .iter()
+                .filter_map(|p| match p.phase {
+                    PuppetPhase::Ready { entity_ptr, .. } => Some(entity_ptr),
+                    _ => None,
+                })
+                .collect();
+            for (puppet_id, double, seed) in to_compare {
+                unsafe { paint_diff::compare(base, puppet_id, double, seed, &ours) };
             }
         }
 

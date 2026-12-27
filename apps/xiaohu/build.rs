@@ -68,6 +68,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:xiaohu_local_recording_epoch_v1");
         println!("cargo:rustc-link-arg-bins=/EXPORT:xiaohu_scene_shown_serial_v1");
         println!("cargo:rustc-link-arg-bins=/EXPORT:xiaohu_frozen_step_v1");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:xiaohu_frozen_hold_v1");
         println!("cargo:rustc-link-arg-bins=/EXPORT:xiaohu_get_mod_api");
         println!("cargo:rustc-link-arg-bins=/EXPORT:xiaohu_set_worker_clock");
         println!("cargo:rustc-link-arg-bins=/EXPORT:xiaohu_report_mod_callback_panic");

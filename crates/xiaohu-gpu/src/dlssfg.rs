@@ -104,6 +104,7 @@ use crate::object::This;
 use crate::reflex::Presentation;
 use crate::slfg::{Drained, fence_device_removed, fence_reached};
 
+mod ahead;
 mod beside;
 pub(crate) use beside::before as before_inputs_written;
 
@@ -632,6 +633,7 @@ pub(crate) fn ask_live(what: &str, value: &str) -> bool {
         "even_mvfg" => EVEN_MVFG.ask(on),
         "even_follow" => EVEN_FOLLOW.ask(on),
         "even_missed" => EVEN_MISSED.ask(on),
+        "even_ahead" => ahead::AHEAD.ask(on),
         "fg_auto" => ask_auto(on),
         _ => return false,
     }
@@ -786,6 +788,7 @@ fn maybe_log_even_show_stats() {
         return;
     }
     beside::report();
+    ahead::report();
     let frames = EVEN_SHOW_FRAMES.swap(0, Relaxed);
     let held = EVEN_SHOW_HELD.swap(0, Relaxed);
     let injected = EVEN_SHOW_INJECTED.swap(0, Relaxed);
@@ -3802,6 +3805,44 @@ struct OwnList {
     zones: crate::cardzones::OwnerLanded,
 }
 
+impl OwnList {
+    /// Opens the list, whose last run has finished, records with `record` and closes it.
+    fn record<'a, 'frame: 'a>(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> Option<crate::reflex::FrameWork<'a, 'frame>>,
+    ) -> windows::core::Result<Option<crate::reflex::FrameWork<'a, 'frame>>> {
+        // SAFETY: the list's last run has finished; `record` records into
+        // an open list; the list is closed before it runs.
+        unsafe {
+            self.allocator.Reset()?;
+            self.list.Reset(&self.allocator, None)?;
+            self.zones.begin(&self.list, name);
+            let reflex = record(&self.list, &self.zones);
+            self.zones.close(host, &self.list);
+            self.list.Close()?;
+            Ok(reflex)
+        }
+    }
+
+    /// Sends the closed list, `value` signalled on `fence` behind it.
+    fn send(
+        &self,
+        host: &Host,
+        fence: &ID3D12Fence,
+        value: u64,
+        shows_only: bool,
+        reflex: Option<crate::reflex::FrameWork<'_, '_>>,
+    ) -> windows::core::Result<()> {
+        if shows_only {
+            host.run_own_shown(&self.list, fence, value, reflex)
+        } else {
+            host.run_own(&self.list, fence, value, reflex)
+        }
+    }
+}
+
 /// What the card's time goes under (`crate::cardzones`) in the list that
 /// generates, before the generation; and in a list that shows a picture.
 const CARD_KEPT: &str = "layer: frame generation's copies of the title's picture";
@@ -4630,6 +4671,8 @@ struct Presenting {
     fsr_kept_due: Option<Instant>,
     /// The compute queue DLSS or MVFG is evaluated on with `XIAOHU_FG_BESIDE`.
     side: Option<beside::Side>,
+    /// The title's own picture, recorded before its list comes ([`ahead`]).
+    ahead: ahead::Slot<ahead::Recorded>,
 }
 
 /// Packed manual 2x midframe tracking state: `(gen: 32b, state: 16b, lists: 16b)`.
@@ -5344,13 +5387,13 @@ pub fn rest_generation(rests: bool) {
 /// Whether an injection may be planned now. Besides what the host asks for:
 /// - not while presents wait ([`SlowPresents`]): the injection makes its present on
 ///   the title's submitting thread, with the submission lock;
-/// - not while a mod looks at presents: its code would run under that lock, on a
-///   thread it never saw before.
+/// - while a mod looks at presents only if its call can be made before, by the pacer
+///   ([`ahead`]): in the injection its code would run under that lock, on a thread it
+///   never saw before.
 fn even_show_can_inject(host: &Host) -> bool {
-    use xiaohu_core::mod_api::{ENABLED, PRESENT, PRESENT_V2};
     host.even_show_host_can_inject()
         && !EVEN_SHOW_SLOW.rests(crate::host::now_us())
-        && !(*ENABLED && (PRESENT.active() || PRESENT_V2.active()))
+        && ahead::may_inject(ahead::mods_look(), ahead::on)
 }
 
 static EVEN_SHOW_SLOW: SlowPresents = SlowPresents::new();
@@ -5504,6 +5547,17 @@ pub(crate) fn even_show_inject(host: &Host, claimed_epoch: u32, claimed_target: 
             return;
         }
         match p.even_show.at_list(p.waiting.front().map(|w| (w.batch_id, w.place()))) {
+            AtList::Take if p.mod_still_to_be_called() => {
+                // Never from here: the pacer makes the call and shows the picture, at once.
+                ahead::left_to_pacer();
+                if let Some(front) = p.waiting.front_mut() {
+                    front.at = front.at.min(Instant::now());
+                }
+                drop(presenting);
+                drop(_swap);
+                notify_pacer();
+                return;
+            }
             AtList::Take => {}
             AtList::BehindOlder => {
                 // The pacer shows both, the older one first, and arms the next list.
@@ -7587,6 +7641,7 @@ impl Presenting {
             even_show: EvenShowPacer::new(),
             fsr_kept_due: None,
             side: None,
+            ahead: ahead::Slot::new(),
         })
     }
 
@@ -7633,48 +7688,11 @@ impl Presenting {
         shows_only: bool,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> Option<crate::reflex::FrameWork<'a, 'frame>>,
     ) -> bool {
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
-        if fence_device_removed(finished) {
-            // Neither the retired objects nor an allocator can be reused.
-            return false;
-        }
-        let_go_finished(&mut self.retiring, finished);
-        // (Behind the fence's reading: the list taken below has landed.)
-        self.land();
-        let index = match self.lists.iter().position(|l| l.sent <= finished) {
-            Some(i) => i,
-            None => {
-                match new_fg_list(host) {
-                    Ok(list) => {
-                        self.lists.push(list);
-                        self.lists.len() - 1
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "frame generation: no host list");
-                        return false;
-                    }
-                }
-            }
-        };
+        let Some(index) = self.free_list(host) else { return false };
         let own = &mut self.lists[index];
-        // SAFETY: the list's last run has finished; `record` records into
-        // an open list; the list is closed before it runs.
-        let ran = unsafe {
-            (|| -> windows::core::Result<()> {
-                own.allocator.Reset()?;
-                own.list.Reset(&own.allocator, None)?;
-                own.zones.begin(&own.list, name);
-                let reflex = record(&own.list, &own.zones);
-                own.zones.close(host, &own.list);
-                own.list.Close()?;
-                if shows_only {
-                    host.run_own_shown(&own.list, &self.fence, self.sent + 1, reflex)
-                } else {
-                    host.run_own(&own.list, &self.fence, self.sent + 1, reflex)
-                }
-            })()
-        };
+        let ran = own
+            .record(host, name, record)
+            .and_then(|reflex| own.send(host, &self.fence, self.sent + 1, shows_only, reflex));
         match ran {
             Ok(()) => {
                 self.sent += 1;
@@ -7685,6 +7703,34 @@ impl Presenting {
                 own.zones.not_sent();
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
                 false
+            }
+        }
+    }
+
+    /// The place of a list of ours whose last run has finished, or of a new one. What
+    /// finished lists kept is let go and their marks land. `None`: no list, or the device
+    /// is gone.
+    fn free_list(&mut self, host: &Host) -> Option<usize> {
+        // SAFETY: our fence.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        if fence_device_removed(finished) {
+            // Neither the retired objects nor an allocator can be reused.
+            return None;
+        }
+        let_go_finished(&mut self.retiring, finished);
+        // (Behind the fence's reading: the list taken below has landed.)
+        self.land();
+        if let Some(i) = self.lists.iter().position(|l| l.sent <= finished) {
+            return Some(i);
+        }
+        match new_fg_list(host) {
+            Ok(list) => {
+                self.lists.push(list);
+                Some(self.lists.len() - 1)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "frame generation: no host list");
+                None
             }
         }
     }
@@ -7712,12 +7758,31 @@ impl Presenting {
     /// back buffer (with planes and overlay over it) and returns a handle to
     /// the swap chain so [`present_swap_chain`] can run outside [`PRESENTING`].
     /// Caller MUST hold [`SWAP_PRESENT`] until `Present()` finishes.
+    ///
+    /// A picture recorded already ([`ahead`]) is only sent here.
     fn record_show_from<const MODS: bool>(
         &mut self,
         host: &Host,
         pictures: &Arc<Pictures>,
         shown: Shown,
+        reflex: Option<&mut Presentation<'_>>,
+    ) -> Option<IDXGISwapChain3> {
+        if MODS && let Some(list) = self.take_ahead(host, pictures, shown) {
+            let ran = self.run_ahead(host, list, reflex.map(crate::reflex::FrameWork::Finish));
+            return ran.then(|| self.swap_chain.clone());
+        }
+        self.record_show::<MODS>(host, pictures, shown, reflex, false)
+    }
+
+    /// [`Presenting::record_show_from`] for a picture not recorded yet. `ahead`: it is only
+    /// recorded and put into [`Presenting::ahead`]; nothing is sent, and `None` comes back.
+    fn record_show<const MODS: bool>(
+        &mut self,
+        host: &Host,
+        pictures: &Arc<Pictures>,
+        shown: Shown,
         mut reflex: Option<&mut Presentation<'_>>,
+        ahead: bool,
     ) -> Option<IDXGISwapChain3> {
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -7771,8 +7836,10 @@ impl Presenting {
         };
         let mut async_pre = None;
         let mut async_post = None;
-        beside::behind(host);
-        let ran = self.run_on(host, CARD_SHOWN, shows_only, |list, _| {
+        if !ahead {
+            beside::behind(host);
+        }
+        let record = |list: &ID3D12GraphicsCommandList, _: &crate::cardzones::OwnerLanded| {
             pictures.settle(list);
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -7868,29 +7935,24 @@ impl Presenting {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
             display
-        });
-        if ran {
-            pictures.with_compute.store(false, Relaxed);
+        };
+        let (own, ran) = if ahead {
+            (self.record_aside(host, CARD_SHOWN, record), false)
+        } else {
+            (None, self.run_on(host, CARD_SHOWN, shows_only, record))
+        };
+        let took = ahead::Took {
+            frame,
+            ticket: notification,
+            readbacks: [async_pre, async_post],
+            warped: warped_keep,
+            panel: panel.map(|panel| Box::new(panel) as Box<dyn std::any::Any + Send>),
+        };
+        if let Some(own) = own {
+            self.keep_ahead(pictures, own, took, shows_only);
+            return None;
         }
-        if MODS && let Some(ticket) = notification {
-            host.mod_submitted(ticket, frame, &self.fence, self.sent, ran);
-        }
-        if ran {
-            if let Some(rb) = async_pre {
-                rb.submit(&self.fence, self.sent);
-            }
-            if let Some(rb) = async_post {
-                rb.submit(&self.fence, self.sent);
-            }
-            self.retire(Box::new(pictures.clone()));
-            if let Some(keep) = warped_keep {
-                self.retire(keep);
-            }
-        }
-        if let Some(panel) = panel {
-            // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
-        }
+        self.showed(host, pictures, took, ran);
         ran.then(|| self.swap_chain.clone())
     }
 
@@ -10568,7 +10630,11 @@ fn take_for_resize() -> Result<Option<Presenting>, ()> {
     disable_midframe();
     let taken = {
         let _swap = held(&SWAP_PRESENT);
-        held(&PRESENTING).take()
+        let mut taken = held(&PRESENTING).take();
+        if let Some(p) = taken.as_mut() {
+            p.put_ahead_away();
+        }
+        taken
     };
     let Some(mut p) = taken else {
         RETAINED_OFF.store(false, Release);
@@ -10915,6 +10981,7 @@ fn pacer<const MODS: bool>() {
         WaitObs,
         Sleep(Instant, u64, bool),
         FsrKeptSleep(Instant, u64),
+        RecordAhead,
         PresentNow,
     }
 
@@ -10992,6 +11059,10 @@ fn pacer<const MODS: bool>() {
                                 p.even_show.armed_batch_id,
                                 Instant::now(),
                             );
+                        }
+                        // The picture before it went behind its list, on the title's thread.
+                        if MODS && p.wants_ahead() {
+                            break Action::RecordAhead;
                         }
                     }
                 }
@@ -11394,6 +11465,15 @@ fn pacer<const MODS: bool>() {
                 }
                 continue;
             }
+            Action::RecordAhead => {
+                let _swap = held(&SWAP_PRESENT);
+                let mut presenting = held(&PRESENTING);
+                let _pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
+                if let Some(p) = presenting.as_mut() {
+                    p.record_ahead(host);
+                }
+                continue;
+            }
             Action::PresentNow => {}
         }
 
@@ -11569,6 +11649,14 @@ fn pacer<const MODS: bool>() {
             present_swap_chain(host, &sc, meta, marks.as_mut(), PresentFrom::Pacer);
             if use_even_show {
                 EVEN_SHOW_SLOW.pacer_took(called.elapsed());
+            }
+        }
+        if MODS && arm_after_present.is_some() {
+            // Before its list is waited for: that one can come right away.
+            let mut presenting = held(&PRESENTING);
+            let _pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
+            if let Some(p) = presenting.as_mut() {
+                p.record_ahead(host);
             }
         }
         drop(_swap);

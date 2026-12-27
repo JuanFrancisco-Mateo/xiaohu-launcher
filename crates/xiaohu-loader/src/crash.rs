@@ -94,14 +94,17 @@ fn write_stderr_best_effort(text: &str) {
 /// currently being made and the title's last debug output, and best-effort
 /// prints it (a full or closed stderr does not lose the log entry).
 pub fn log_crash(text: &str) {
-    xiaohu_core::logging::flush_on_termination();
     let text = format!(
         "{text}\n{}{}{}",
         in_flight_block(Some(current_thread_id())),
         title_output(),
         xiaohu_core::guests::remembered_crash_line()
     );
+    // The file first, as for a panic: the wait below can take two seconds, and a second
+    // thread that aborts meanwhile ends the program at once (the C runtime calls the
+    // handler of `SIGABRT` for the first alone).
     append_to_log(&text);
+    xiaohu_core::logging::flush_on_termination();
     write_stderr_best_effort(&text);
 }
 
@@ -546,6 +549,9 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: as above.
     let record = unsafe { &*(*info).ExceptionRecord };
+    if record.ExceptionCode == CPP_EXCEPTION {
+        note_throw(record);
+    }
     if FATAL.contains(&record.ExceptionCode) {
         let is_kill_write = writes_zero(record);
         let action = if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && !is_kill_write {
@@ -778,6 +784,47 @@ unsafe fn thrown(p: &[usize]) -> Option<String> {
         _ => String::new(),
     };
     Some(format!("{first}{value}"))
+}
+
+/// The modules a C++ exception was thrown in so far, by their base address.
+static THROWERS: [std::sync::atomic::AtomicUsize; 16] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 16];
+
+/// Whether `base` is not in `seen` yet; it is from now on. With no place left: no.
+fn first_from(seen: &[std::sync::atomic::AtomicUsize], base: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    for slot in seen {
+        match slot.compare_exchange(0, base, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(there) if there == base => return false,
+            Err(_) => {}
+        }
+    }
+    false
+}
+
+/// Says the first C++ exception of each module that throws one, with its type, and has it
+/// in the log before the throw goes on.
+///
+/// Most are caught where they belong. But a library with a C runtime of its own (a card's
+/// driver, its upscaler, Direct3D) that lets one out of a thread or of a `noexcept` function
+/// ends the program by a fail-fast: exit code 0xC0000409, past every handler of ours and
+/// without a word. This line is then the last one.
+fn note_throw(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) {
+    let p = &record.ExceptionInformation;
+    if record.NumberParameters < 4 || p[0] != CPP_MAGIC || p[3] == 0 || !first_from(&THROWERS, p[3]) {
+        return;
+    }
+    let module = module_and_offset(p[3]).map_or_else(|| format!("{:#x}", p[3]), |(name, _)| name);
+    // SAFETY: the parameters of the throw being dispatched.
+    let what = unsafe { thrown(p) }.unwrap_or_else(|| "?".into());
+    tracing::info!(
+        %module,
+        thread = current_thread_id(),
+        "C++ exception thrown inside this module: {what} (the first of each module is said; most are caught \
+         there, but if the program ends right here without another word, this one was not)"
+    );
+    xiaohu_core::logging::flush_pipeline_breadcrumb();
 }
 
 fn access_violation_detail(
@@ -1574,6 +1621,18 @@ mod tests {
                 format!(" (access violation details unavailable: {count} exception parameter(s))")
             );
         }
+    }
+
+    #[test]
+    fn a_module_that_throws_is_first_once() {
+        use std::sync::atomic::AtomicUsize;
+        let seen: [AtomicUsize; 2] = Default::default();
+        assert!(super::first_from(&seen, 0x1000));
+        assert!(!super::first_from(&seen, 0x1000));
+        assert!(super::first_from(&seen, 0x2000));
+        assert!(!super::first_from(&seen, 0x2000));
+        assert!(!super::first_from(&seen, 0x3000), "no place left: not said, rather than each time");
+        assert!(!super::first_from(&seen, 0x1000));
     }
 
     #[test]

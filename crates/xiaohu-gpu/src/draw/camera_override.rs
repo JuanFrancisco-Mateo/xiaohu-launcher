@@ -233,6 +233,8 @@ struct Decision {
     // The editor's last place, until the title's pictures are taken from elsewhere again:
     // its script camera can stand there for some pictures more.
     left: Option<(u64, ViewPose)>,
+    // The title's own camera in its main viewport, known by its object, and when that was made.
+    main: Option<(u64, ViewPose)>,
 }
 
 const OLDER: usize = 3;
@@ -342,6 +344,7 @@ static DECISION: Mutex<Decision> = Mutex::new(Decision {
     waited_for: None,
     running: false,
     left: None,
+    main: None,
 });
 
 fn same_view(a: &ViewPose, b: &ViewPose) -> bool {
@@ -394,6 +397,20 @@ impl Decision {
                     .checked_sub(seen)
                     .is_some_and(|age| age <= Self::MAX_OBSERVATION_AGE)
             })
+    }
+    // Of a draw that is none of the world's meshes. Where none of those was in sight in this picture
+    // and the one before, as in a look into the sky, it says as much as they do: the title draws, and
+    // with the camera of its main viewport. Without it a freeze was refused there, and a scene did
+    // not get its camera.
+    fn saw_other(&mut self, frame: u64, native: &ViewPose) {
+        let within = |seen: u64, pictures: u64| frame.abs_diff(seen) <= pictures;
+        if !self.observed.is_some_and(|(seen, _)| within(seen, 1))
+            && self.main.is_some_and(|(made, own)| {
+                within(made, Self::MAX_OBSERVATION_AGE) && same_view(&own, native)
+            })
+        {
+            self.observed = Some((frame, *native));
+        }
     }
     fn publish(&mut self, frame: u64, native: ViewPose, pose: ViewPose) {
         if self.published != Some(pose) {
@@ -576,6 +593,9 @@ fn decision(frame: u64, epoch: u64, native: ViewPose, source: Sample) -> Option<
     } else {
         frame
     };
+    if *KEEP && matches!(source, Sample::Main) {
+        state.main = Some((frame, native));
+    }
     if frame < state.frame {
         return None;
     }
@@ -855,10 +875,12 @@ fn edited_words(frame: u64, epoch: u64, words: &Words, seed: bool) -> Option<Wor
             return None;
         }
         if title {
-            let state = DECISION.lock().unwrap_or_else(|e| e.into_inner());
-            if state.epoch != epoch
-                || !(state.recognizes(frame, &base) || state.published_matches(frame, &base))
-            {
+            let mut state = DECISION.lock().unwrap_or_else(|e| e.into_inner());
+            if state.epoch != epoch {
+                return None;
+            }
+            state.saw_other(frame, &base);
+            if !(state.recognizes(frame, &base) || state.published_matches(frame, &base)) {
                 return None;
             }
         }
@@ -1322,6 +1344,43 @@ mod tests {
         assert!(!state.recognizes(4400 + Decision::MAX_OBSERVATION_AGE + 1, &world));
         world[9..12].copy_from_slice(&[0., -3., 1.]);
         assert!(!state.recognizes(4400, &world));
+    }
+
+    #[test]
+    fn a_look_into_the_sky_is_the_main_view_too() {
+        let sky = [
+            1., 0., 0., 0., 1., 0., 0., 0., 1., -2316.3, -4745.1, 30.1, 35.05,
+        ];
+        let mut mirror = sky;
+        mirror[0] = -1.;
+        mirror[8] = -1.;
+        let mut state = Decision::default();
+        // Nobody knows the main viewport yet, or the title makes it and draws nothing with it.
+        state.saw_other(100, &sky);
+        assert!(!state.follows(100));
+        state.main = Some((102, sky));
+        assert!(!state.follows(102));
+        state.saw_other(101, &mirror);
+        assert!(!state.follows(102));
+        // The title's thread is some pictures ahead of the draws.
+        state.saw_other(101, &sky);
+        assert!(state.follows(102) && state.recognizes(102, &sky));
+        // It goes on as long as both do, and no longer.
+        for frame in 102..120 {
+            state.main = Some((frame + 1, sky));
+            state.saw_other(frame, &sky);
+            assert!(state.follows(frame + 1), "{frame}");
+        }
+        state.saw_other(130, &sky);
+        assert!(!state.follows(130));
+        // Where the world's own meshes are in sight, they alone say it.
+        let mut state = Decision {
+            observed: Some((200, mirror)),
+            main: Some((200, sky)),
+            ..Decision::default()
+        };
+        state.saw_other(201, &sky);
+        assert_eq!(state.observed, Some((200, mirror)));
     }
 
     #[test]

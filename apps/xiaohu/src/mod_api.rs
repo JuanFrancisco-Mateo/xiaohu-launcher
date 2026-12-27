@@ -1,6 +1,7 @@
 //! Native process-lifetime mod API. The callbacks stay dormant until a mod registers.
 pub mod creep;
 mod freeze_physics;
+mod freeze_trains;
 mod scene;
 mod solver_guard;
 mod still;
@@ -14,6 +15,7 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use xiaohu_core::mod_api::*;
+use xiaohu_hle::modules::gameinput::held;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -341,6 +343,31 @@ pub extern "C" fn xiaohu_frozen_step_v1(seconds: f32) -> i32 {
     }
     creep::ask(seconds)
 }
+/// While the calling mod makes a film of a world it holds still, step by step: `hold` = 1, said
+/// anew for each view, gives the title what the player held when the world was stopped (aim, fire,
+/// walking, throttle, steering) in place of a pad at rest; 0, or half a second without a word, lets
+/// it go. From a callback of the mod that holds the clock. Returns 1: handed out; 0: nothing is, or
+/// nothing was held; -1: refused.
+#[unsafe(no_mangle)]
+pub extern "C" fn xiaohu_frozen_hold_v1(hold: u32) -> i32 {
+    if !*ENABLED || mod_clock_command() >> 32 != 1 || !holds_mod_clock() {
+        return -1;
+    }
+    held::ask(hold != 0)
+}
+/// The player, for [`held`].
+fn player_seen() -> held::Seen {
+    let step = ORIGINAL.load(Ordering::Acquire);
+    let (in_play, seat) = if step == 0 {
+        Default::default()
+    } else {
+        // SAFETY: `ORIGINAL` is set for the verified, mapped 1.0.2.1 image only.
+        unsafe { xiaohu_hle::vehicle::play_and_seat(step - TIMER_STEP) }
+    };
+    held::Seen { in_play, dead: scene::player_is_dead(), seat }
+}
+/// The title's step of its game timer.
+const TIMER_STEP: usize = 0x222_6040;
 static IMAGE: RwLock<Option<Image>> = RwLock::new(None);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 pub struct Attached;
@@ -349,6 +376,7 @@ impl Drop for Attached {
         let _lifecycle = LIFECYCLE.lock().unwrap();
         still::on_detach();
         scene::on_detach();
+        held::freeze_ends();
         set_title_camera_capability(false);
         *IMAGE.write().unwrap() = None;
         // A title thread winding down can still pass through the installed timer call.
@@ -377,10 +405,11 @@ pub fn attach(hash: &str, base: usize, size: usize, tick_ready: bool) -> Option<
         };
         match result {
             Ok(()) => {
-                ORIGINAL.store(base + 0x2226040, Ordering::Release);
+                ORIGINAL.store(base + TIMER_STEP, Ordering::Release);
                 clock_ready = true;
                 solver_guard::install(base, size);
                 freeze_physics::install(base, size);
+                freeze_trains::install(base, size);
                 title_camera::install(base, size);
                 if *SCENE_ENABLED {
                     // SAFETY: verified retail 1.0.2.1 image mapped at `base`, no title threads running yet.
@@ -467,12 +496,17 @@ pub extern "C" fn xiaohu_mod_clock_from(mode: u32, value: f32, caller: usize) ->
         tracing::info!("mod clock: the world is not frozen while the title saves; ask again in a moment");
         return 0;
     }
+    let stood = mod_clock_command() >> 32 == 1;
     let taken = set_mod_clock_from(mode as u8, value, caller);
     if taken && mode == 1 {
         creep::freeze_begins();
         still::freeze_begins();
+        if !stood {
+            held::freeze_begins(player_seen());
+        }
     } else if taken {
         creep::freeze_ends();
+        held::freeze_ends();
     }
     i32::from(taken)
 }
@@ -484,8 +518,10 @@ unsafe extern "system" fn game_step(timer: *mut u8, dt: f32, scale: f32, clamp: 
     let value = f32::from_bits(command as u32);
     if command >> 32 == 1 {
         still::frozen_tick();
+        held::frozen_tick(player_seen);
     } else {
         still::tick();
+        held::running_tick();
     }
     match command >> 32 {
         1 => match creep::step() {

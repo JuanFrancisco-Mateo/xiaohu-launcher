@@ -26,6 +26,18 @@ function Get-FolderBytes([string]$Path) {
     return $sum
 }
 
+# The lines name=value of a suite.txt; $null when it cannot be read.
+function Read-CameraSuiteInfo([string]$Dir) {
+    $info = @{}
+    try { foreach ($l in [IO.File]::ReadAllLines((Join-Path $Dir 'suite.txt'))) { if ($l -match '^\s*([a-z_0-9]+)=(.*?)\s*$') { $info[$Matches[1]] = $Matches[2] } } } catch { return $null }
+    return $info
+}
+
+# The fingerprint of the host API of the program in this folder ('' when its header is not there).
+function Get-CameraSuiteApi([string]$Repo) {
+    try { return (Get-HeaderFingerprint ([IO.File]::ReadAllText((Join-Path $Repo 'include\xiaohu_mod_api_v4.h')))) } catch { return '' }
+}
+
 # State: 'ready'; 'missing' (no folder with the DLL); 'damaged' (not whole); 'other' (made for another version).
 function Get-CameraSuiteState([string]$Repo, [string]$LocalAppData = '') {
     $dir = Join-Path $Repo $CameraSuiteFolder
@@ -40,13 +52,14 @@ function Get-CameraSuiteState([string]$Repo, [string]$LocalAppData = '') {
     $got.Bytes = Get-FolderBytes $dir
     $enc = Join-Path $dir 'ReplayEditor\ffmpeg'
     $got.Encoder = @($CameraSuiteEncoder | Where-Object { -not [IO.File]::Exists((Join-Path $enc $_)) }).Count -eq 0
-    $info = @{}
-    try { foreach ($l in [IO.File]::ReadAllLines((Join-Path $dir 'suite.txt'))) { if ($l -match '^\s*([a-z_0-9]+)=(.*?)\s*$') { $info[$Matches[1]] = $Matches[2] } } } catch { return $got }
+    $info = Read-CameraSuiteInfo $dir
+    if ($null -eq $info) { return $got }
     $got.Version = "$($info['version'])"
     try {
         if ("$($info['api'])" -notmatch '^[0-9a-f]{8}$' -or "$((New-Object IO.FileInfo($dll)).Length)" -ne "$($info['dll_bytes'])") { return $got }
-        $ours = Get-HeaderFingerprint ([IO.File]::ReadAllText((Join-Path $Repo 'include\xiaohu_mod_api_v4.h')))
     } catch { return $got }
+    $ours = Get-CameraSuiteApi $Repo
+    if (-not $ours) { return $got }
     $got.State = if ($ours -ceq $info['api']) { 'ready' } else { 'other' }
     return $got
 }
@@ -121,4 +134,161 @@ function Set-CameraSuiteSwitch([string]$SettingsPath, [string]$Value) {
     while (Remove-SettingEntry $entries '' 'VICTORY_CAMERA_SUITE') { }
     [void](Set-SettingEntry $entries $CameraSuiteSwitch $Value)
     Write-SettingsFile $SettingsPath $entries
+}
+
+# ---- A newer camera suite from its own releases ------------------------------------------------------------------
+# The suite has releases of its own, between those of the program. A package is called
+# Xiaohu-Camera-Suite-v<version>-api<fingerprint>.zip: the name tells which programs can load it before anything is fetched.
+# It is signed with the release key like the program's own, and holds RELEASE\MANIFEST.txt (signed too) and camera-suite\.
+
+# $Releases: what GitHub lists. Offer: the newest package this program can load. HasUpdate: it is newer than the one here,
+# or the one here cannot start. NeedsProgram: a version newer than both that wants another program.
+function Select-CameraSuiteRelease($Releases, [string]$Api, [string]$State, [string]$Version) {
+    $offer = $null; $newest = ''
+    foreach ($rel in @($Releases | ForEach-Object { $_ })) {
+        if ($null -eq $rel -or $rel.draft) { continue }
+        $sv = ConvertTo-UpdateSemVer "$($rel.tag_name)"
+        if ($null -eq $sv) { continue }
+        foreach ($a in @($rel.assets | ForEach-Object { $_ })) {
+            if ("$($a.name)" -cnotmatch '^Xiaohu-Camera-Suite-v(\d+\.\d+\.\d+)-api([0-9a-f]{8})\.zip$' -or $Matches[1] -cne $sv.Text) { continue }
+            $itsApi = $Matches[2]
+            $sig = @($rel.assets | Where-Object { "$($_.name)" -ceq "$($a.name).sig" })[0]
+            if ($null -eq $sig -or "$($a.browser_download_url)" -notmatch '^https://' -or "$($sig.browser_download_url)" -notmatch '^https://') { continue }
+            if (-not $newest -or (Compare-UpdateVersion $newest $sv.Text) -gt 0) { $newest = $sv.Text }
+            if (-not $Api -or $itsApi -cne $Api) { continue }
+            if ($null -ne $offer -and (Compare-UpdateVersion $offer.Version $sv.Text) -le 0) { continue }
+            $offer = @{
+                Version = $sv.Text; Api = $itsApi; ZipName = "$($a.name)"; ZipUrl = "$($a.browser_download_url)"; ZipSize = [int64]$a.size
+                SigName = "$($sig.name)"; SigUrl = "$($sig.browser_download_url)"
+                NotesUrl = $(if ("$($rel.html_url)" -match '^https://github\.com/') { "$($rel.html_url)" } else { $CameraSuiteReleasesPageUrl })
+            }
+        }
+    }
+    $has = $null -ne $offer -and ($State -ne 'ready' -or (Compare-UpdateVersion $Version $offer.Version) -gt 0)
+    $best = if ($null -ne $offer) { $offer.Version } elseif ($State -eq 'ready') { $Version } else { '' }
+    if ($State -eq 'ready' -and $best -and (Compare-UpdateVersion $best $Version) -gt 0) { $best = $Version }
+    $needs = if ($newest -and (-not $best -or (Compare-UpdateVersion $best $newest) -gt 0)) { $newest } else { '' }
+    return @{ Ok = $true; Offline = $false; Error = ''; Offer = $offer; HasUpdate = [bool]$has; NeedsProgram = $needs }
+}
+
+function Invoke-CheckCameraSuite([string]$Url, [string]$Api, [string]$State, [string]$Version, [scriptblock]$HttpGet = $null) {
+    $http = Invoke-UpdateHttpGetText -Url $Url -HttpGet $HttpGet
+    if (-not $http.Ok) { return @{ Ok = $false; Offline = [bool]$http.Offline; Error = "$($http.Error)"; Offer = $null; HasUpdate = $false; NeedsProgram = '' } }
+    try { $list = ConvertFrom-Json -InputObject "$($http.Body)" -ErrorAction Stop }
+    catch { return @{ Ok = $false; Offline = $false; Error = 'The list of camera suite releases could not be read.'; Offer = $null; HasUpdate = $false; NeedsProgram = '' } }
+    return Select-CameraSuiteRelease $list $Api $State $Version
+}
+
+# Fetches the offered package, checks it and puts it in place: every file or none. FFmpeg, the suite's settings and the
+# recordings stay. Nothing outside camera-suite is written, so the launcher needs no restart.
+function Install-CameraSuiteUpdate {
+    param(
+        [Parameter(Mandatory)][string]$InstallDir,
+        [Parameter(Mandatory)][hashtable]$Offer,
+        [string]$KeygenPath = '',
+        [scriptblock]$OnProgress = $null,
+        [scriptblock]$HttpDownload = $null
+    )
+    # (Under a name of its own: called from inside the download, $OnProgress would be the download's.)
+    $tellSuite = $OnProgress
+    $report = { param([int]$Pct, [string]$Text) if ($null -ne $tellSuite) { try { & $tellSuite 'suite' $Pct $Text } catch { } } }
+    $no = { param([string]$Why, [switch]$Refused, [switch]$Offline, [switch]$NoTool) @{ Ok = $false; Error = $Why; Refused = [bool]$Refused; Offline = [bool]$Offline; NoTool = [bool]$NoTool } }
+    $pubKey = Join-Path $InstallDir 'RELEASE\release-key.pub'
+    if (-not [IO.File]::Exists($pubKey)) { return (& $no 'The key to check the package with (RELEASE\release-key.pub) is not in this folder.' -Refused) }
+    $suiteDir = Join-Path $InstallDir $CameraSuiteFolder
+    if ([IO.Directory]::Exists($suiteDir) -and ([IO.File]::GetAttributes($suiteDir) -band [IO.FileAttributes]::ReparsePoint)) { return (& $no "$suiteDir is a link to another folder: update it there yourself.") }
+    $lock = $null; $stage = Get-UpdateStagingDir $InstallDir; $isBack = $true
+    try {
+        $lock = Open-UpdateLock $InstallDir
+        if ($null -eq $lock) { return (& $no 'Another launcher window is updating this folder already. Let it finish.') }
+        if (-not (Restore-UnfinishedUpdate $InstallDir)) { return (& $no 'The last update did not finish and some of its files are in use. Close the game and other launcher windows, then try again.') }
+        [void][IO.Directory]::CreateDirectory($stage)
+        $zip = Join-Path $stage 'suite.zip'; $sig = "$zip.sig"
+        & $report 5 "Downloading camera suite $($Offer.Version)..."
+        $dl = Invoke-UpdateHttpDownloadFile -Url $Offer.ZipUrl -OutPath $zip -HttpDownload $HttpDownload -OnProgress {
+            param($done, $total)
+            if ($total -gt 0) { & $report ([int][Math]::Min(65, 5 + [Math]::Floor($done * 60.0 / $total))) "Downloading camera suite $($Offer.Version) ($([int]($done * 100.0 / $total)) %)..." }
+        }
+        if ($dl.Ok) { $dl = Invoke-UpdateHttpDownloadFile -Url $Offer.SigUrl -OutPath $sig -HttpDownload $HttpDownload }
+        if (-not $dl.Ok) { return (& $no $dl.Error -Offline:([bool]$dl.Offline)) }
+        & $report 72 'Checking the signature...'
+        $v = Test-Ed25519FileSignature -FilePath $zip -SigPath $sig -PubKeyPath $pubKey -TempDir $stage -KeygenPath $KeygenPath
+        if (-not $v.Ok) { return (& $no $v.Error -Refused:(-not $v.Slow) -NoTool:([bool]$v.NoTool)) }
+        & $report 82 'Unpacking...'
+        $x = Expand-UpdateZipSafely -ZipPath $zip -DestDir (Join-Path $stage 'x')
+        if (-not $x.Ok) { return (& $no $x.Error -Refused:(-not $x.Disk)) }
+        $manPath = Join-Path $x.ExtractedRoot 'RELEASE\MANIFEST.txt'
+        $v = Test-Ed25519FileSignature -FilePath $manPath -SigPath "$manPath.sig" -PubKeyPath $pubKey -TempDir $stage -KeygenPath $KeygenPath
+        if (-not $v.Ok) { return (& $no $v.Error -Refused:(-not $v.Slow) -NoTool:([bool]$v.NoTool)) }
+        $man = Read-ReleaseManifestEntries $manPath
+        if (-not $man.Ok) { return (& $no $man.Error -Refused) }
+        $files = @($man.Entries | ForEach-Object { $_.Path })
+        # Signed or not: this way writes into camera-suite only, and never over FFmpeg.
+        $odd = @($files | Where-Object { $_ -notlike "$CameraSuiteFolder\*" -or $_ -like "$CameraSuiteFolder\ReplayEditor\ffmpeg\*" })
+        if ($odd.Count) { return (& $no "The package holds files that do not belong to the camera suite ($($odd[0])). Nothing was changed." -Refused) }
+        $sum = Test-ExtractedManifestHashes -ExtractedRoot $x.ExtractedRoot -Entries $man.Entries
+        if (-not $sum.Ok) { return (& $no $sum.Error -Refused) }
+        # The signature says who made it, not which one it is: version and program must be those that were offered.
+        $new = Join-Path $x.ExtractedRoot $CameraSuiteFolder
+        $info = Read-CameraSuiteInfo $new
+        $dllBytes = try { "$((New-Object IO.FileInfo((Join-Path $new 'ReplayEditor.dll'))).Length)" } catch { '' }
+        $ours = Get-CameraSuiteApi $InstallDir
+        if ($null -eq $info -or "$($info['version'])" -cne $Offer.Version -or -not $dllBytes -or "$($info['dll_bytes'])" -cne $dllBytes) { return (& $no "The package offered as version $($Offer.Version) is another one inside. Nothing was changed." -Refused) }
+        if (-not $ours -or "$($info['api'])" -cne $ours) { return (& $no 'This camera suite belongs to another version of Xiaohu. Nothing was changed.' -Refused) }
+        & $report 92 'Putting it in place...'
+        # The source zip is named after its version: the one of before goes.
+        $gone = @(Get-StrayCameraSuiteSource $InstallDir $files)
+        $undo = Join-Path $stage 'u'
+        [void][IO.Directory]::CreateDirectory($undo)
+        # What Restore-UnfinishedUpdate needs after a power cut: VERSION tells it that this is still the same program.
+        if ([IO.File]::Exists((Join-Path $InstallDir 'VERSION'))) { [IO.File]::Copy((Join-Path $InstallDir 'VERSION'), (Join-Path $undo 'VERSION'), $true) }
+        [IO.File]::WriteAllLines((Join-Path $stage 'added.txt'), [string[]]@($files | Where-Object { -not [IO.File]::Exists((Join-Path $InstallDir $_)) }))
+        foreach ($f in @([IO.Directory]::GetFiles($x.ExtractedRoot, '*', [IO.SearchOption]::AllDirectories)) + @([IO.Directory]::GetFiles($undo)) + (Join-Path $stage 'added.txt')) {
+            [IO.File]::SetAttributes($f, [IO.FileAttributes]::Normal)
+            $fs = [IO.File]::Open($f, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite)
+            try { $fs.Flush($true) } finally { $fs.Dispose() }
+        }
+        $isBack = $false
+        [IO.File]::WriteAllText((Join-Path $InstallDir '.xiaohu-update\unfinished.txt'), "camera-suite $($Offer.Version)`r`n")
+        $put = Install-UpdateFiles -InstallDir $InstallDir -ExtractedRoot $x.ExtractedRoot -RelPaths $files -UndoDir $undo -Remove $gone
+        if ($put.Ok -or -not $put.Broken) { Clear-UpdateUnfinished $InstallDir; $isBack = $true }
+        if (-not $put.Ok) { return (& $no $put.Error) }
+        & $report 100 "Camera suite $($Offer.Version) is in place."
+        return @{ Ok = $true; Error = ''; Version = $Offer.Version }
+    } catch {
+        $why = Get-UpdateDiskErrorText $_.Exception
+        if (-not $isBack) { try { if (Restore-UnfinishedUpdate $InstallDir) { Clear-UpdateUnfinished $InstallDir; $isBack = $true } } catch { } }
+        return (& $no $(if ($why) { $why } else { "The camera suite could not be updated: $($_.Exception.Message)" }))
+    } finally {
+        # The old files lie in the staging folder: it goes only when they are home.
+        if ($isBack) { try { if ([IO.Directory]::Exists($stage)) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue } } catch { } }
+        if ($null -ne $lock) { $lock.Dispose() }
+    }
+}
+
+# Source zips of other versions of the suite that lie here, when the files of $New bring one along.
+function Get-StrayCameraSuiteSource([string]$InstallDir, [string[]]$New) {
+    if (-not @($New | Where-Object { $_ -like "$CameraSuiteFolder\source\*" }).Count) { return @() }
+    $dir = Join-Path $InstallDir "$CameraSuiteFolder\source"
+    if (-not [IO.Directory]::Exists($dir)) { return @() }
+    return @(foreach ($f in [IO.Directory]::GetFiles($dir, 'ReplayEditor-*.zip')) {
+            $rel = "$CameraSuiteFolder\source\$([IO.Path]::GetFileName($f))"
+            if ($rel -match '\\ReplayEditor-[0-9a-f]{12}\.zip$' -and $New -notcontains $rel) { $rel }
+        })
+}
+
+# The line about versions on the card. $News: the last check ($null: none yet).
+function Get-CameraSuiteNewsText($State, $News) {
+    $have = if ($State.State -eq 'ready' -and $State.Version) { "Version $($State.Version)." } else { '' }
+    if ($null -eq $News) { return $have }
+    if (-not $News.Ok) { return "$have Could not look for a newer one: $($News.Error)".Trim() }
+    if ($News.HasUpdate) {
+        $mb = if ($News.Offer.ZipSize -gt 0) { " ($(($News.Offer.ZipSize / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)) MB)" } else { '' }
+        $more = if ($News.NeedsProgram) { " Version $($News.NeedsProgram) is out too, for a newer Xiaohu." } else { '' }
+        if ($State.State -eq 'ready') { return "Version $($News.Offer.Version) is out$mb, you have $($State.Version).$more" }
+        return "Version $($News.Offer.Version) can be fetched for this Xiaohu$mb.$more"
+    }
+    if ($News.NeedsProgram) { return "$have Version $($News.NeedsProgram) is out, but it needs a newer Xiaohu: update Xiaohu first.".Trim() }
+    if ($have) { return "$have Up to date." }
+    return ''
 }

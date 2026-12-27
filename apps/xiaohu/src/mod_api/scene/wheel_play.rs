@@ -24,9 +24,12 @@
 //! it is pressed in, the second how far it can hang down. A car held in the air since it was made may
 //! have it at 0: its wheels hang, and stand in the road. Those are put where the model has them.
 //!
-//! `XIAOHU_EDITOR_WHEELS=0`: nothing of this, the wheels stand. `2`: should the title's job pass one
+//! `XIAOHU_EDITOR_WHEELS=0`: nothing of this, the wheels stand. `2`, the default (27 Dec 2026: with `1` they mostly stood; a replayed car filmed
+//! from its side turns them with `2`): should the title's job pass one
 //! of our vehicles over (it leaves out those of a list of its own, `[C]` `0x3d8d0c0`), its wheels
-//! are posed at the script tick by `0x3d6cc60`, as the title does it for a vehicle it wakes.
+//! are posed at the script tick by the very function the job calls, `0x4e2a0d0`. (Not by `0x3d6cc60`,
+//! which the title takes for a vehicle it wakes: that goes on to `0x4da45d0`, which moves the
+//! vehicle's animation on, and a worker of the title may be at that at the same moment.)
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -85,8 +88,8 @@ enum Mode {
 static MODE: LazyLock<Mode> = LazyLock::new(|| {
     match std::env::var("XIAOHU_EDITOR_WHEELS").as_deref().map(str::trim) {
         Ok("0" | "off" | "OFF" | "false" | "FALSE") => Mode::Off,
-        Ok("2") => Mode::Pushed,
-        _ => Mode::On,
+        Ok("1") => Mode::On,
+        _ => Mode::Pushed,
     }
 });
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -277,25 +280,18 @@ static ROLLING_PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 static STEPS_ALL: AtomicU64 = AtomicU64::new(0);
 static HUNG_ALL: AtomicU64 = AtomicU64::new(0);
 
-/// `(wheels, vehicle)`: all its wheels are posed now and the skeleton follows (`[C]`; the title:
-/// `0x3d6cd30` -> `0x3d6cc60`).
-const POSE_NOW_RVA: usize = 0x03D6_CC60;
-const POSE_NOW_CODE: [u8; 16] = [
-    0x41, 0x56, 0x56, 0x57, 0x53, 0xB8, 0xA8, 0x1F, 0x00, 0x00, 0xE8, 0xD1, 0xA4, 0x8D, 0x01, 0x48,
-];
-
+/// What the title's job would have done for this vehicle, now.
+///
 /// # Safety
-/// Script thread; `comp` is the wheel component of the vehicle `ent` of now.
-unsafe fn pose_now(base: usize, comp: usize, ent: usize) -> bool {
-    let there = (base + POSE_NOW_RVA) as *const [u8; 16];
-    if !anims::is_available() || unsafe { there.read_unaligned() } != POSE_NOW_CODE {
+/// Script thread; `comp` is the wheel component of a vehicle of ours of now.
+unsafe fn pose_now(base: usize, comp: usize) -> bool {
+    let orig = ORIG.load(Ordering::Acquire);
+    if orig == 0 || !anims::is_available() || unsafe { put_into(comp) }.is_none() {
         return false;
     }
     let _title = unsafe { anims::LiveTitle::new(base) };
-    let pose: unsafe extern "system" fn(usize, usize) =
-        unsafe { std::mem::transmute(base + POSE_NOW_RVA) };
-    unsafe { put_into(comp) };
-    pose::with_joints_of_the_title(|| unsafe { pose(comp, ent) });
+    let pose: unsafe extern "system" fn(usize) = unsafe { std::mem::transmute(orig) };
+    pose::with_joints_of_the_title(|| unsafe { pose(comp) });
     true
 }
 
@@ -387,7 +383,7 @@ pub unsafe fn publish(base: usize, at: usize, ent: usize, motion: &Motion) {
     }
     if passed_over && !new_here && count != 0 {
         let times = PASSED_OVER_ALL.fetch_add(1, Ordering::Relaxed);
-        if *MODE == Mode::Pushed && unsafe { pose_now(base, comp, ent) } && times == 0 {
+        if *MODE == Mode::Pushed && unsafe { pose_now(base, comp) } && times == 0 {
             tracing::info!("scene-wheels: posed at the script tick");
         }
     }

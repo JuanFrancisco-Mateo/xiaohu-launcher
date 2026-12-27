@@ -2,7 +2,8 @@
 //!
 //! The camera suite asks for each of them ([`ask`], `xiaohu_frozen_step_v1`), one for every new
 //! picture of a frozen shot's film ("World speed"). The next tick takes it; without a word the
-//! world stands. The player's hands stay off the game meanwhile: the editor has the pad.
+//! world stands. The player's hands stay off the game meanwhile: the editor has the pad, and the
+//! title what was held at the freeze (`xiaohu_hle::modules::gameinput::held`).
 //!
 //! For films of the bench there is `XIAOHU_FREEZE_CREEP=<step>@<from>+<for>`.
 //!

@@ -38747,7 +38747,7 @@ fn with_present_admission<T>(
 }
 
 /// Whether a mod is told of the frames shown, and may draw over them.
-fn mods_draw() -> bool {
+pub(crate) fn mods_draw() -> bool {
     xiaohu_core::mod_api::PRESENT.active() || xiaohu_core::mod_api::PRESENT_V2.active()
 }
 

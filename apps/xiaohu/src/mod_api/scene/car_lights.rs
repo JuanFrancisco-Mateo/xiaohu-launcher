@@ -5,8 +5,11 @@
 //! every car of a 3D replay was dark.
 //!
 //! What the title knows of a vehicle's lights (`[C]` = read in the code of retail 1.0.2.1):
-//! - `[C]` the light component is column `0x1c` (`0x4e9dbe0`). `[lights + 0x28]` has one bit for
-//!   each group of lights that burns (`0x6c592`), which bit says `0x6bee0(hash of the group)`.
+//! - `[C]` the light component is column `0x1c` (`0x4e9dbe0`). `[lights + 0x20]` has one bit for
+//!   each group of lights that burns, which bit says `0x6bee0(hash of the group)`: the title asks
+//!   it so itself (`0x6bd00` -> `0x4ec39f0`), sets it at `0x6ccaf` and clears it at `0x6cd89`.
+//!   `[lights + 0x28]` marks the groups somebody holds as they are (`0x6cc1d`); it was read here
+//!   at first and is 0 for every car, so the takes of 3.9.0 say of all cars that nothing burns.
 //! - `[C]` `0x19b8910(lights, bits)` lights a vehicle up again from 17 bits, one for each of 17
 //!   groups in an order of its own ([`GROUPS`]); it also sets `[lights + 0x61] |= 2`: lights without
 //!   an engine that runs (`0x6bd80`).
@@ -26,7 +29,7 @@ use super::{anims, appearance, natives};
 
 const VEH_COL_LIGHTS: u32 = 0x1C;
 const LIGHTS_ENTITY_OFF: usize = 0x08;
-const LIGHTS_BURN_OFF: usize = 0x28;
+const LIGHTS_BURN_OFF: usize = 0x20;
 const LIGHTS_STATE_OFF: usize = 0x61;
 const WITHOUT_ENGINE: u8 = 2;
 
@@ -58,8 +61,9 @@ const GROUPS: [(usize, u32); 17] = [
     (0x0654_4B94, 0x82C2_0DEF),
     (0x0654_4BA8, 0x3A6B_40DB),
 ];
-/// In a recording: the bits below are what burnt. Without it nothing is known.
-pub const KNOWN: u32 = 1 << 31;
+/// In a recording: the bits below are what burnt. Without it nothing is known. (Bit 31 was this
+/// mark in 3.9.0, whose bits are all 0: taken at its word every car of such a take would be dark.)
+pub const KNOWN: u32 = 1 << 30;
 /// As a script asks (`SET_VEHICLE_LIGHTS`).
 const AS_A_SCRIPT: u8 = 4;
 /// Ticks the title gets to do what it was asked for.
@@ -92,7 +96,7 @@ unsafe fn is_known(base: usize) -> bool {
     })
 }
 
-/// The bit of each group in `[lights + 0x28]`, as soon as the title has its table; a group this
+/// The bit of each group in `[lights + 0x20]`, as soon as the title has its table; a group this
 /// title's data does not know has none.
 unsafe fn bits(base: usize) -> Option<[Option<u8>; 17]> {
     static FOUND: std::sync::OnceLock<[Option<u8>; 17]> = std::sync::OnceLock::new();
@@ -215,6 +219,12 @@ impl Asked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_take_of_3_9_0_darkens_no_car() {
+        assert_eq!((1u32 << 31) & KNOWN, 0, "its mark counts as: not known");
+        assert_eq!(KNOWN & 0x1_FFFF, 0, "the mark is none of the 17 groups");
+    }
 
     #[test]
     fn what_burns_is_told_in_the_titles_order() {

@@ -12,7 +12,8 @@
 //! `calm` (`crate::refl_calm`: 0 off, 1 on, 2 on but unseen, 3 strong, 4 to 9
 //! trials of it), `calm_fast` (0, 1: which set of its passes, the picture is
 //! the same), `light` (`crate::gi_fresh`: 0 off, 1 on, 2 for longer),
-//! `even_all`, `even_keep`, `even_mvfg`, `even_follow`, `even_missed` and `fg_auto` (on,
+//! `even_all`, `even_keep`, `even_mvfg`, `even_follow`, `even_missed`,
+//! `even_ahead` and `fg_auto` (on,
 //! off: `XIAOHU_FG_EVEN_ALL` and so on, and `XIAOHU_FG_AUTO`,
 //! `crate::dlssfg::ask_live`),
 //! `mvfg` (0, 1: `crate::mvfg`'s finer form, `XIAOHU_MVFG_FINE`),
@@ -163,7 +164,7 @@ pub(crate) fn take(what: &str, value: &str) -> bool {
             crate::passrec::ask(value == "on");
             true
         }
-        "even_all" | "even_keep" | "even_mvfg" | "even_missed" | "even_follow" | "fg_auto" => crate::dlssfg::ask_live(what, value),
+        "even_all" | "even_keep" | "even_mvfg" | "even_missed" | "even_follow" | "even_ahead" | "fg_auto" => crate::dlssfg::ask_live(what, value),
         "brain" | "rest" | "hold" | "gear" | "detail" | "unseen" | "tight" | "three" | "block" | "neural" => {
             crate::brain::ask_word(what, value)
         }

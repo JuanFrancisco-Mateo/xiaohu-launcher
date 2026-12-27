@@ -31,6 +31,7 @@ pub(crate) mod fox_input;
 pub(crate) mod feel;
 mod front_only;
 mod generic;
+pub mod held;
 pub mod hook_keys;
 mod idle_pad;
 mod key_places;
@@ -1934,7 +1935,11 @@ impl Hub {
             .enumerate()
             .filter_map(|(i, p)| p.is_some().then_some(1u8 << i))
             .fold(0u8, |a, b| a | b);
-        let came = mask & !self.connected_pads.swap(mask, Ordering::Relaxed);
+        let were = self.connected_pads.swap(mask, Ordering::Relaxed);
+        let came = mask & !were;
+        if were & !mask != 0 {
+            held::let_go(held::Why::PadGone);
+        }
         let mut used = lock(&self.used_pads);
         // A pad hidden by the focus filter has no real rest sample yet.
         let held = if self.away.load(Ordering::Relaxed) { 0 } else { used.held(&pads, owners) };
@@ -2948,6 +2953,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
     let hub = device.hub();
+    let params = if held::quiet() { std::ptr::null() } else { params };
     let one_pad = hub.one_pad;
     let one_pad_fallback = one_pad && device.index == FALLBACK;
     let target_slot = if one_pad_fallback {
@@ -3094,7 +3100,17 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
             let seen = if menu_open || film { &rest } else { state };
             let event = Input { kind: 2, message: 0, hwnd: 0, wparam: 0, lparam: 0, pad: std::ptr::from_ref(seen).cast() };
             let consume = INPUT.active() && INPUT.dispatch(&event) && !menu_open && !film;
-            let given = if consume { PadState::default() } else { *state };
+            if menu_open {
+                held::let_go(held::Why::OwnMenu);
+            }
+            // SAFETY: our readings name one of the hub's devices.
+            let device = unsafe { (*reading(this).device).index };
+            // A mod has the pad: the title's rests, or holds what it held when the mod stopped
+            // the world. (The mod was shown the pad as it is.)
+            let given = if consume { held::handed(device).unwrap_or_default() } else { *state };
+            if INPUT.active() {
+                held::note(device, given);
+            }
             let PadState { left_trigger, right_trigger, left_x, left_y, right_x, right_y, .. } = given;
             xiaohu_gpu::tick_trace::note_pad([right_x, right_y, left_x, left_y, right_trigger, left_trigger]);
             unsafe { out.write(given) };

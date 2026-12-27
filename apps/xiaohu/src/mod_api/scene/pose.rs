@@ -99,12 +99,17 @@ pub const MAX_QTS_PER_ENTITY: usize = 2 * MAX_BONES_PER_BANK + 1;
 pub const MAX_CAPTURE_QTS_PER_ENTITY: usize = MAX_BONES_PER_BANK;
 /// Max watched capture skeletons (player + nearest peds & vehicles). On a busy pavement 57 people
 /// stand and walk within 45 m; with 32 the movement of those beyond 18 m was not kept. The farther
-/// ones have about 200 joints each, so `MAX_BONES_PER_SNAPSHOT` still holds them.
+/// ones have about 200 joints each, so `MAX_PEOPLE_BONES_PER_SNAPSHOT` still holds them.
 pub const MAX_CAPTURE_ENTITIES: usize = 48;
 /// Max simultaneous host-owned puppet skeletons with active bone overrides.
 pub const MAX_OVERRIDE_PUPPETS: usize = 48;
 /// Total QTS entries capped per emitted `SceneSnapshot`.
-pub const MAX_BONES_PER_SNAPSHOT: usize = 16384;
+pub const MAX_BONES_PER_SNAPSHOT: usize = MAX_PEOPLE_BONES_PER_SNAPSHOT + CAR_BONES_KEPT;
+/// The people are written first and take no more than this. On a busy pavement 38 of them had
+/// 16,341 joints, and a car 3 m from the player got none until they had walked off.
+pub const MAX_PEOPLE_BONES_PER_SNAPSHOT: usize = 16384;
+/// Kept for the cars; nine had 3,150.
+const CAR_BONES_KEPT: usize = 4096;
 /// Triple-buffered seqlock ring per watched entity (zero blocking between workers & main thread).
 pub const ENTITY_RING_SLOTS: usize = 3;
 /// Number of RCU generations for lock-free worker lookup.

@@ -90,6 +90,9 @@ pub const NATIVE_GET_ENTITY_COORDS: usize = 0x03C0_9D00;
 /// `(entity) -> bool`, true for none at all (`0x437550`), and `(entity) -> i32`, 0 at the end.
 const IS_ENTITY_DEAD: Native = native(0x03C0_DDB0, 0x18AF_B445_82A4_E077);
 const GET_ENTITY_HEALTH: Native = native(0x03C0_9F50, 0x158C_3F08_7DC9_7878);
+/// `(entity) -> bool`: whether the title's scripts let it be seen, whatever else hides it
+/// (`0x4f4e390(thing, 2)`; `SET_ENTITY_VISIBLE` writes the same). True where none ever spoke of it.
+const IS_ENTITY_VISIBLE_TO_SCRIPT: Native = native(0x03C0_E750, 0x1880_CDE5_0DEC_38DB);
 pub const NATIVE_GET_ENTITY_HEADING: usize = 0x03C0_9ED0;
 pub const NATIVE_GET_ENTITY_MODEL: usize = 0x03C0_A460;
 
@@ -607,6 +610,20 @@ pub unsafe fn is_dead(image_base: usize, who: EntityHandle) -> bool {
     }
 }
 
+/// Whether a script of the title keeps this one out of sight itself. (Of the few vehicles in the
+/// title's own book, `0x51ccaf0`, it is not known: they keep their reasons there.)
+///
+/// # Safety
+/// As [`call_native`]; `who` exists.
+pub unsafe fn a_script_hides(image_base: usize, who: EntityHandle) -> bool {
+    let n = IS_ENTITY_VISIBLE_TO_SCRIPT;
+    // SAFETY: the caller's promise; the image is bigger than that.
+    unsafe {
+        n.is_itself(std::slice::from_raw_parts((image_base + n.at) as *const u8, HANDLER))
+            && call_native(image_base, n.at, &who, 1)[0] as u8 == 0
+    }
+}
+
 /// Whether `who` is the living player, or the vehicle they are in or came with.
 ///
 /// # Safety
@@ -816,6 +833,42 @@ pub unsafe fn entity_to_handle_for_theatre(image_base: usize, ent: usize) -> Opt
     (!is_null_handle(h)).then_some(h)
 }
 
+/// The title's own entity -> script handle (`0x2a6520(ent, out, 2)`, some 500 callers). Where
+/// `0x26adf0` finds no holder for a handle on the entity, this one adds it (`0x445690`).
+const FN_ENTITY_TO_SCRIPT_HANDLE: usize = 0x002A_6520;
+/// `u64`: the pool those holders come from. The title stops (`int3`) when it is empty.
+const HANDLE_HOLDER_POOL_PTR_RVA: usize = 0x098F_84A0;
+/// Holders that must stay free for the title.
+const HANDLE_HOLDERS_LEFT_LEAST: u32 = 4096;
+
+/// Whether the pool of handle holders has room for more of ours.
+fn holders_to_spare(capacity: u32, in_use: u32) -> bool {
+    capacity <= 0x00FF_FFFF
+        && capacity.checked_sub(in_use).is_some_and(|free| free >= HANDLE_HOLDERS_LEFT_LEAST)
+}
+
+/// Entity -> script handle for things the title's map made (a cone, a chair, luggage): they
+/// carry no holder for a handle until a script asks for one, so both lookups above say `None`.
+///
+/// # Safety
+/// Script thread, during a playback theatre lease; `ent` is a live entity. Never during capture.
+pub unsafe fn entity_to_handle_made(image_base: usize, ent: usize) -> Option<EntityHandle> {
+    if !plausible_ptr(ent) {
+        return None;
+    }
+    let pool = unsafe { read_u64(image_base + HANDLE_HOLDER_POOL_PTR_RVA) as usize };
+    if !plausible_ptr(pool)
+        || !holders_to_spare(unsafe { read_u32(pool + 0x0C) }, unsafe { read_u32(pool + 0x10) })
+    {
+        return None;
+    }
+    let f: unsafe extern "system" fn(usize, *mut EntityHandle, u32) =
+        unsafe { std::mem::transmute(image_base + FN_ENTITY_TO_SCRIPT_HANDLE) };
+    let mut h: EntityHandle = [0; 2];
+    unsafe { f(ent, &mut h, 2) };
+    (!is_null_handle(h)).then_some(h)
+}
+
 /// Thread-safe handle -> entity pointer lookup (`0x4372d0(&handle)`).
 pub unsafe fn handle_to_entity(image_base: usize, handle: EntityHandle) -> usize {
     if is_null_handle(handle) {
@@ -916,6 +969,14 @@ pub unsafe fn entity_skeleton_ptr(image_base: usize, ent: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_handle_is_made_when_the_titles_pool_runs_low() {
+        assert!(holders_to_spare(20_000, 1_000));
+        assert!(!holders_to_spare(20_000, 20_000 - HANDLE_HOLDERS_LEFT_LEAST + 1));
+        assert!(!holders_to_spare(20_000, 20_001), "a count that cannot be");
+        assert!(!holders_to_spare(u32::MAX, 0), "that is no pool");
+    }
 
     #[test]
     fn euler_and_heading_roundtrip_across_orientations() {
