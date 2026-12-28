@@ -1,0 +1,96 @@
+//! What the game costs the PC: how busy its processor and its graphics card are, and the memory of both.
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::FILETIME;
+
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
+
+use super::figures::Figures;
+use crate::render;
+
+/// Time on all processors together: with this program, with nothing, and all there was.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Spent {
+    game: u64,
+    idle: u64,
+    all: u64,
+}
+
+impl Spent {
+    fn now() -> Option<Spent> {
+        let time = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 7];
+        let [born, gone, kernel, user, idle, all_kernel, all_user] = &mut t;
+        // SAFETY: plain questions about this process and the system, with room for the answers.
+        let known = unsafe { GetProcessTimes(GetCurrentProcess(), born, gone, kernel, user) != 0 && GetSystemTimes(idle, all_kernel, all_user) != 0 };
+        // (The kernel's time has the idle time in it.)
+        known.then(|| Spent { game: time(t[2]) + time(t[3]), idle: time(t[4]), all: time(t[5]) + time(t[6]) })
+    }
+
+    /// How busy the processor was since `before`, in percent: with the game, with everything.
+    fn since(self, before: Spent) -> Option<[f32; 2]> {
+        let all = self.all.checked_sub(before.all).filter(|&all| all > 0)? as f32;
+        let part = |n: u64| (100.0 * n as f32 / all).clamp(0.0, 100.0);
+        Some([part(self.game.saturating_sub(before.game)), 100.0 - part(self.idle.saturating_sub(before.idle))])
+    }
+}
+
+/// What was last asked for, and what came of it.
+#[derive(Default)]
+pub(super) struct Load {
+    spent: Option<(Instant, Spent)>,
+    processor: Option<[f32; 2]>,
+}
+
+impl Load {
+    /// Shorter than this the counts of time say little.
+    const OVER: Duration = Duration::from_millis(900);
+
+    /// Puts it all into the figures.
+    pub(super) fn fill(&mut self, figures: &mut Figures, now: Instant) {
+        match self.spent {
+            Some((since, before)) if now.saturating_duration_since(since) >= Self::OVER => {
+                if let Some(spent) = Spent::now() {
+                    self.processor = spent.since(before);
+                    self.spent = Some((now, spent));
+                }
+            }
+            None => self.spent = Spent::now().map(|spent| (now, spent)),
+            _ => {}
+        }
+        figures.processor = self.processor;
+        figures.card = render::card_busy();
+        figures.card_memory = render::card_memory_used();
+        figures.card_later = render::figures::kept().later;
+        figures.waiting = render::pipelines_waiting();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_processor_is_busy_with_what_is_not_idle() {
+        let before = Spent { game: 100, idle: 1000, all: 5000 };
+        let now = Spent { game: 1100, idle: 3500, all: 10_000 };
+        assert_eq!(now.since(before), Some([20.0, 50.0]));
+        assert_eq!(before.since(before), None);
+        // (Idle time is counted by itself, and may be a little more than all.)
+        assert_eq!(Spent { game: 100, idle: 7000, all: 10_000 }.since(before), Some([0.0, 0.0]));
+    }
+
+    #[test]
+    fn this_program_takes_time() {
+        let (mut load, mut figures, t) = (Load::default(), Figures::default(), Instant::now());
+        load.fill(&mut figures, t);
+        assert_eq!(figures.processor, None);
+        let before = Spent::now().unwrap();
+        while Spent::now().unwrap() == before {
+            std::hint::spin_loop();
+        }
+        load.fill(&mut figures, t + Duration::from_secs(1));
+        let [game, all] = figures.processor.unwrap();
+        assert!((0.0..=100.0).contains(&game) && (0.0..=100.0).contains(&all), "{game} {all}");
+    }
+}

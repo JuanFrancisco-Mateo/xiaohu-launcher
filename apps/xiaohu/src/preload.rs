@@ -69,6 +69,30 @@ fn read_settings_kv(path: &Path, mut inherited: BTreeMap<String, String>) -> BTr
     inherited
 }
 
+/// The switches this start filled in by itself, for its card (`nvidia_shaders`, `amd_try`).
+fn own_fills() -> impl Iterator<Item = (String, String)> {
+    use xiaohu_core::config::{EnvSource, env_source};
+    std::env::vars().filter(|(name, _)| env_source(name) == EnvSource::Profile)
+}
+
+/// `settings` with `fills`: a start of the game with these settings fills them in too, so they are in
+/// its key and in that of the prepared shaders. Asked without them, every NVIDIA card and every Radeon
+/// with "Faster on Radeon" was told "Shaders changed" for ever. What the settings name under either
+/// prefix stays theirs.
+fn with_own_fills(
+    mut settings: BTreeMap<String, String>,
+    fills: impl IntoIterator<Item = (String, String)>,
+) -> BTreeMap<String, String> {
+    for (name, value) in fills {
+        let alias = name.replacen("XIAOHU_", "VICTORY_", 1);
+        let named = |key: &str| settings.get(key).is_some_and(|v| !v.trim().is_empty());
+        if !named(&name) && !named(&alias) {
+            settings.insert(name, value);
+        }
+    }
+    settings
+}
+
 fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -1575,7 +1599,7 @@ pub fn shader_key(
         let inherited = explicit_keys.iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
             .collect();
-        read_settings_kv(path, inherited)
+        with_own_fills(read_settings_kv(path, inherited), own_fills())
     });
     // As `run` does, before anything is keyed: what is counted in the cache below is named by whether rays are on. On
     // cards where they are on by themselves (RTX 50) no variable says so, and every shader built counted as none.
@@ -1766,6 +1790,25 @@ mod tests {
         assert_ne!(key("0"), key("1"));
         assert_eq!(key("1"), key("1 "));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What a start fills in for its card is in the key the launcher asks for, and what the player
+    /// named, under either name, stays as named.
+    #[test]
+    fn readiness_key_takes_what_the_start_fills_in() {
+        let kv = |lines: &[(&str, &str)]| -> BTreeMap<String, String> {
+            lines.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()
+        };
+        let key = |settings| fingerprint(KeyInputs::Requested(Some(settings)));
+        let fills = [("XIAOHU_USER_DATA_DENSE", "1"), ("XIAOHU_USER_TABLE_WORDS", "1"), ("XIAOHU_AMD_FAST_FLOAT", "1")];
+        assert_eq!(with_own_fills(kv(&[]), kv(&fills)), kv(&fills));
+        assert_ne!(key(kv(&[])), key(with_own_fills(kv(&[]), kv(&fills))));
+        for name in ["XIAOHU_AMD_FAST_FLOAT", "VICTORY_AMD_FAST_FLOAT"] {
+            let named = with_own_fills(kv(&[(name, "0")]), kv(&fills[2..]));
+            assert_eq!(named, kv(&[(name, "0")]));
+        }
+        // An empty line names nothing.
+        assert_eq!(with_own_fills(kv(&[(fills[0].0, " ")]), kv(&fills[..1])), kv(&fills[..1]));
     }
 
     /// Ray tracing chosen in `settings.ini` alone makes the key of ray tracing on, as the game's

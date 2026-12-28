@@ -6,6 +6,8 @@ param(
     [int]$MB = 2048,
     [string]$Exe = '',
     [switch]$AllowExistingProfile,
+    # Also for the second engine's program: only where the player starts that one. Whoever plays Classic keeps NVIDIA's entry as it is.
+    [switch]$Native,
     [switch]$NoPause,
     # The folder for XIAOHU_NV_DXCACHE_DIR=auto, handed to the Administrator step by the one that asked for it.
     [string]$DxCacheDir = ''
@@ -123,6 +125,7 @@ if (-not (Test-IsAdministrator)) {
     )
     if ($AllowExistingProfile) { $elevArgs += '-AllowExistingProfile' }
     if ($NoPause) { $elevArgs += '-NoPause' }
+    if ($Native) { $elevArgs += '-Native' }
     if ($DxCacheDir) { $elevArgs += @('-DxCacheDir', "`"$DxCacheDir`"") }
     try {
         $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList $elevArgs
@@ -131,6 +134,8 @@ if (-not (Test-IsAdministrator)) {
             Write-Host "NVIDIA shader heap fix finished (target: $MB MiB)." -ForegroundColor Green
         } elseif ($rc -eq 3) {
             Write-Host 'NVIDIA shader heap NOT changed: executable belongs to another program''s NVIDIA profile (exit code 3).' -ForegroundColor Yellow
+        } elseif ($rc -eq 4) {
+            Write-Host "NVIDIA shader heap set for Classic, but NOT for Native (nxiaohu.exe): set it to $MB MiB in NVIDIA Profile Inspector." -ForegroundColor Yellow
         } else {
             Write-Host "NVIDIA shader heap fix exited with code $rc." -ForegroundColor Yellow
         }
@@ -159,6 +164,37 @@ if ($AllowExistingProfile) {
 & $victory @nvApplyArgs
 $applyRc = $LASTEXITCODE
 Write-Host ''
+
+# The second engine's program (nxiaohu.exe), by itself, and only where nobody else's entry is touched. Where the driver finds its name
+# under another program's, nothing is changed, and it is said how to do it by hand.
+# $true: it has its room; $false: it has not.
+function Set-NativeHeap([int]$ClassicRc = 0) {
+    $byHand = { param($of) Write-Host ('Native: NOT changed{0}. To do it by hand: set the shader heap to {1} MiB for nxiaohu.exe in NVIDIA Profile Inspector.' -f $of, $MB) -ForegroundColor Yellow }
+    if (-not (Get-Command Test-IsOwnNvidiaProfile -ErrorAction SilentlyContinue)) { return $false }
+    # (The program writes UTF-8.)
+    $was = $null
+    try { $was = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { }
+    try {
+        . (Join-Path $scripts 'launcher-native.ps1')
+        $ask = { ConvertFrom-NativeHeap ((& $victory nv-profile --exe nxiaohu.exe 2>&1 | ForEach-Object { "$_" }) -join "`n") }
+        $heap = & $ask
+        if ($heap.Checked -and $heap.HeapMB -ge $MB) { return $true }
+        # (One call is for all our programs' names: where Classic's was refused, this one would be too.)
+        if ($ClassicRc -ne 0) { & $byHand ''; return $false }
+        if (-not $heap.Checked) { & $byHand ' (the driver did not say whose entry it is in)'; return $false }
+        if (-not $heap.Ours) { & $byHand (', NVIDIA has it under "' + $heap.Profile + '"'); return $false }
+        Write-Host 'Native: setting it for nxiaohu.exe...'
+        & $victory nv-profile --mb "$MB" --exe nxiaohu.exe 2>&1 | ForEach-Object { Write-Host "$_" }
+        # (Asked again: what counts is what the driver says now.)
+        $now = & $ask
+        if ($now.Checked -and $now.HeapMB -ge $MB) { Write-Host "Native: confirmed at $($now.HeapMB) MiB." -ForegroundColor Green; return $true }
+        & $byHand ''
+    } catch { & $byHand " ($($_.Exception.Message))" }
+    finally { if ($was) { try { [Console]::OutputEncoding = $was } catch { } } }
+    return $false
+}
+$nativeHas = if ($Native -and (Test-Path -LiteralPath (Join-Path $repo 'target\native\xiaohu-native.exe') -PathType Leaf)) { Set-NativeHeap $applyRc } else { $null }
+if ($null -ne $nativeHas) { Write-Host '' }
 
 if ($applyRc -eq 3) {
     $optInCmd = if (Get-Command Format-PowerShellNvHeapCommand -ErrorAction SilentlyContinue) {
@@ -226,5 +262,7 @@ if ($parsed -and $parsed.HeapTarget -eq 'ByPath' -and ($null -eq $gotMb -or $got
     $exitCode = $verifyRc
 }
 
+# (4: Classic's program has it, Native's has not.)
+if ($exitCode -eq 0 -and $nativeHas -eq $false) { $exitCode = 4 }
 Wait-ExitPause
 exit $exitCode

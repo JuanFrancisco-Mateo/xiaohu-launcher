@@ -1,0 +1,14 @@
+Xiaohu Native: the licence of the finished programs
+
+xiaohu-native.exe, xiaohu_native.dll and xiaohu-native-maker.exe are free software: you can redistribute them and/or modify them under the terms of
+the GNU General Public License, version 3, as published by the Free Software Foundation. Version 3 only: TrueKeys by FiveNine, which is part of these
+programs, is under that version alone.
+
+They are distributed in the hope that they will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+The whole text of the licence is in the file LICENSE beside this one. Who made which part, and the notices that go with it, are in NOTICE.md,
+CREDITS.md, NOTICE-KEYS.md, THIRD-PARTY-NOTICES.md and truekeys/THIRD-PARTY.md.
+
+The complete source of these programs, with the scripts that make them, is the folder "native" of the package or commit they came with. The sources
+that are ours alone may also be used under a later version of the licence, as their files say.

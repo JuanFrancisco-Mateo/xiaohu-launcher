@@ -36,7 +36,10 @@ mod tests {
         assert_eq!(VERSION, expected);
         assert_eq!(vtag(), format!("v{expected}"));
         assert_eq!(brand(), format!("Xiaohu v{expected}"));
-        let parts: Vec<&str> = VERSION.split('.').collect();
+        // (A test version has a word behind the number, "4.0.0-beta1": the launcher takes it for older than "4.0.0".)
+        let (number, word) = VERSION.split_once('-').unwrap_or((VERSION, "x"));
+        assert!(!word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric()), "{VERSION:?}");
+        let parts: Vec<&str> = number.split('.').collect();
         assert_eq!(parts.len(), 3, "VERSION must be major.minor.patch: {VERSION:?}");
         assert!(
             parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),

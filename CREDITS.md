@@ -160,4 +160,35 @@ Xiaohu builds on other people's work. Thank you to:
 - NVIDIA DLSS, frame generation, Reflex and Streamline; AMD FSR; Intel XeSS: upscaling and frame generation.
 - Tracy and PresentMon: measuring frame times.
 
+## Xiaohu Native (`native/`)
+
+The second engine is taken over from **Darner** (TrustNo1/Darner, commit 7eff009, GPL-3.0-or-later), renamed and changed here. It is Darner's
+form of **Hustler** by CoinTosser (GPL-3.0-or-later), which stands on **larp** by CNF and LarpCity (GPL-3.0-or-later). Everybody they
+name is named in `native/NOTICE.md` and `native/CREDITS.md`, their own pages word for word; `native/NOTICE-KEYS.md` says which project a mark
+`NOTICE#nn` in the code means. Among them:
+
+- **worldsmith by worldsmithh** and the worldsmith contributors (GPL-3.0-or-later, with the term that this credit stays): the addresses and checks of the game's
+  script functions that `script_watch.rs` calls. The trainer itself is not in here.
+- **TrueKeys** by FiveNine (GPL-3.0-only), with button and key pictures by **Kenney** (CC0): keyboard and mouse. TrueKeys is part of the finished
+  Native programs, so those are given out under the **GNU GPL, version 3 only** (`native/PROGRAM-LICENSE.txt`).
+- **Vodka** by skuza, **vodka-rdna** (VGLALALA), **larp-more-better**, **PengVIn**, **Coroq**, **kelvaroq**, **tequila** (recompdev),
+  **clancy-larp** (ka1qux), **larp-amd** (iceboerg00), **larp-nerr**, **larp-rt-ultra**, **larp-weather-fix** (sov87), **funk-larp**, **Whiskey**
+  (nerofrizzy), **jaxe** (MrEikka), **VIctory** and its forks, **SAS CNF LARP LAUNCHER** (SASKOMANDO), **ImpulseTriggersVI** (okone1995),
+  **VI-Patch** (ZiZc3), all under the GPL version 3; **VI-Ultrawide** (outcome), **Meritline** (SumoNoir), **DriveLab** and **Larp Universal Rain Fix**
+  (KetcappDev), under the MIT licence. The multiplayer and the weapon list after **Menyoo DX12** (joeplenty, MIT) are not in here.
+- **NEAT by clemthohere - https://github.com/clemthohere/NEAT-Xbox-compatibility-layer** (GPL-3.0-or-later, with
+  the term that this line stays), which stands on Hustler too: the second thread that makes the driver's calls and the one that carries big buffers
+  (`render/scribe.rs`, `render/porter.rs`) follow two of its files; mends of eleven faults of the memory, the lists, the textures and the kept
+  pipelines, most of them with its code and its tests (branch `claude/bug-check`; the messages of the commits say which); and the idea of fetching
+  ahead what rays can hit. For PCs with two graphics cards only the fault is from there, the code is ours.
+- **Tequila** (recompdev/tequila, 0.8.1, recompdev and contributors, GPL-3.0-or-later) further: that the interface has a picture
+  of its own at 3840x2160 too; and, written anew here, the exact waits between two commands, one wait between two lists, one
+  change of a texture's layout in place of several, rows read back by address, the rings for particles and the waits of the
+  exposure.
+- **fast-bcpack** (Sergey Aksenov, MIT or Apache-2.0), **libdeflate** (Eric Biggers, MIT), **Opus** (Xiph.Org and others, BSD) and **mimalloc**
+  (Microsoft, MIT); **opus-pure** (Stephen Berry and restsend.com, BSD); **addrlib**, **FidelityFX CAS** and **RCAS** (AMD, MIT); **Image
+  Scaling** (NVIDIA, MIT); the instruction tables of **ACO** in Mesa (Valve, MIT); **FFmpeg**'s reading of the console's sound format (LGPL 2.1 or
+  later, used here under the GPL); Microsoft's **silicon-rans** and the BC2 work of the **Xbox2Windows** contributors (MIT). Their licences word for
+  word are in `native/THIRD-PARTY-NOTICES.md`.
+
 And to every tester who sent logs and reports.

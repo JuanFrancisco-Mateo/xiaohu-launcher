@@ -261,7 +261,7 @@ $VramStays = @(
     'logonui', 'lockapp', 'startmenuexperiencehost', 'searchhost', 'searchapp', 'shellexperiencehost', 'shellhost', 'textinputhost', 'systemsettings', 'widgets', 'widgetservice', 'msedgewebview2'
     'vmmem', 'vmmemwsl', 'gamebar', 'gamebarftserver', 'gamebarpresencewriter', 'narrator', 'magnify'
     # the game, its programs and what they start;
-    'victory', 'xiaohu', 'game_scarlett_master', 'ffmpeg'
+    'victory', 'xiaohu', 'nxiaohu', 'xiaohu-native', 'game_scarlett_master', 'ffmpeg'
     # the game stores and what belongs to them;
     'steam', 'steamwebhelper', 'steamservice', 'gameoverlayui', 'gameoverlayui64', 'epicgameslauncher', 'epicwebhelper', 'eadesktop', 'ealauncher', 'eabackgroundservice', 'eacefsubprocess', 'origin'
     'upc', 'ubisoftconnect', 'ubisoftgamelauncher', 'uplaywebcore', 'galaxyclient', 'galaxyclient helper', 'gogalaxy', 'battle.net', 'agent', 'riotclientservices', 'riotclientux', 'riotclientuxrender'

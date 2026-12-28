@@ -1,0 +1,101 @@
+# Xiaohu Native: a workspace of its own beside Classic's. Its crates never use Classic's and Classic's never use these.
+[workspace]
+resolver = "3"
+members = [
+    # `xiaohu_native.dll`, in which the game's program begins, and `xiaohu-native-maker.exe`, which makes that program.
+    "apps/game",
+    # `xiaohu-native.exe`: makes everything ready and starts the game. The launcher calls it.
+    "apps/start",
+    "crates/*",
+    # TrueKeys (truekeys/README.md): the keyboard and mouse.
+    "truekeys/crates/*",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+xiaohu-native-archive = { path = "crates/xiaohu-native-archive" }
+xiaohu-native-core = { path = "crates/xiaohu-native-core" }
+xiaohu-native-deflate = { path = "crates/xiaohu-native-deflate" }
+xiaohu-native-formats = { path = "crates/xiaohu-native-formats" }
+xiaohu-native-game = { path = "crates/xiaohu-native-game" }
+xiaohu-native-grips = { path = "crates/xiaohu-native-grips" }
+xiaohu-native-input = { path = "crates/xiaohu-native-input" }
+xiaohu-native-loader = { path = "crates/xiaohu-native-loader" }
+xiaohu-native-opus = { path = "crates/xiaohu-native-opus" }
+xiaohu-native-pack = { path = "crates/xiaohu-native-pack" }
+xiaohu-native-pc = { path = "crates/xiaohu-native-pc" }
+xiaohu-native-pe = { path = "crates/xiaohu-native-pe" }
+xiaohu-native-shader = { path = "crates/xiaohu-native-shader" }
+xiaohu-native-sound = { path = "crates/xiaohu-native-sound" }
+xiaohu-native-tracy = { path = "crates/xiaohu-native-tracy" }
+# TrueKeys, by FiveNine (GPL-3.0-only).
+truekeys-controls = { path = "truekeys/crates/controls" }
+truekeys-runtime = { path = "truekeys/crates/runtime" }
+
+# Packages of others. Versions as the base has them, in both of its workspaces.
+# BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
+fast-bcpack = "=0.2.0"
+anyhow = "1.0.104"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
+windows-sys = "0.61.2"
+windows = "0.62.2"
+windows-core = "0.62.2"
+blake3 = "1.8.7"
+memchr = "2.8.3"
+# x86-64 instruction decoding, for the loader's search of title code (MIT).
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+# SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
+opus-pure = "0.2.4"
+# The global allocator of our programs (MIT; Microsoft's mimalloc, built from C++ source with the host compiler, no malloc override).
+mimalloc = { version = "0.1.52", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+type_complexity = "allow"
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+sliced_string_as_bytes = "allow"
+collapsible_match = "allow"
+manual_clamp = "allow"
+implicit_saturating_sub = "allow"
+min_max = "allow"
+undocumented_unsafe_blocks = "allow"
+
+[profile.dev.package."*"]
+# Dependencies (hashing, parsing) are hot paths when chewing through
+# gigabytes of game data; keep them fast even in debug builds.
+opt-level = 2
+
+[profile.release]
+debug = "line-tables-only"
+# All crates as one: the ways between the recorder, the loader and the title's calls are hot.
+lto = "fat"
+
+# For work on it: the link alone takes minutes with the release build's. `build-native.ps1 -Quick`. Not for measuring.
+[profile.quick]
+inherits = "release"
+lto = "thin"
+
+# The development build: release code generation plus the `diagnostics` feature of the crates that have it.
+[profile.diag]
+inherits = "release"
+
+# The profiling build: release code generation plus the `tracy` feature.
+[profile.tracy]
+inherits = "release"

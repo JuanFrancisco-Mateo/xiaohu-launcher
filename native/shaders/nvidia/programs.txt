@@ -1,0 +1,58 @@
+# The programs an NVIDIA card's pack has beside its others (`crates/xiaohu-native-pack/src/nvidia.rs`), a line each:
+#   <group> <hash>.<stage> <word> <what is built of it> ..
+# group: ground, boned, leaves: a source of this folder that stands in the place of the translation while the group's switch is on.
+#        rest: a source of this folder, for its wide build alone, where the engine runs the translation.
+#        base: a source of ../replace the engine runs by itself. same: one of ../replace of which it runs the translation.
+# word:  the dword of `b0, space0` the source takes the host's nought from (-: none; compute programs have none).
+# built: chain    with XIAOHU_SHORT_CHAIN (and its pair with XIAOHU_SHORT_PAIR)
+#        halves   once more with XIAOHU_PAIR_HALVES, for a pipeline of two such programs
+#        words    once more with XIAOHU_PACKED_HALVES, in front of a translated pixel program with its 16-bit values two in a number
+#        wide     once more by `build_support/wide_loads.rs`: only programs that were proved the same on data in both builds
+ground a6a6702e5c2a8ba9.mesh 17 words wide
+ground df4b2c7798c14c90.mesh 17 words
+boned 0a2ea81ca59d6510.mesh 17 words wide
+boned 29f7805ffefc2e63.mesh 17 words wide
+leaves adc5c689b0552cc2.mesh 17 chain halves
+leaves 89a622617919c92a.mesh 17 halves wide
+leaves 903776ba469c8bac.mesh 17 halves wide
+leaves fe660f2d6d57de76.mesh 17 halves
+leaves 64ea0f3428db6a24.pixel 17 halves wide
+leaves d3bf7d8dc468a3d7.pixel 17 halves
+leaves 6539386abadf88c7.pixel 17 halves wide
+leaves 47ec43235084505f.pixel 17 halves wide
+leaves b0e293b1b8fa5a77.pixel 17 halves wide
+rest 18bbb989c875c8fb.mesh 17 wide
+rest 19acd330dacc8f32.pixel 17 wide
+rest 2af15279e972b948.pixel 17 wide
+rest 2bf91065944bcff4.compute - wide
+rest 3084ebdc38f9b9ec.pixel 17 wide
+rest 3b8e20bfbc47af72.pixel 17 wide
+rest 43e24028d4a1faef.pixel 17 wide
+rest 573d1857e903fab5.pixel 17 wide
+rest 6318f669e4f17d65.pixel 10 wide
+rest 71883e40620a567a.compute - wide
+rest 8bbcbda6008eaa37.compute - wide
+rest 915ed81ea580a276.compute - wide
+rest 94d281151ca58b4f.pixel 17 wide
+rest 9b330a4c15bc3e97.mesh 17 wide
+rest b3d05023ed08e15e.pixel 17 wide
+rest da22b2adfd4f76d3.mesh 17 wide
+rest fd08d25a8c755b78.mesh 17 wide
+rest ff2afa5e9a460ff0.mesh 17 wide
+base 02737aba304c298a.compute - wide
+base 3adb6fc86da11a5b.compute - wide
+base 3d121c93c7f9a057.compute - wide
+base 47c46db387f30d7e.compute - wide
+base 559d9f0184e15fe3.compute - wide
+base 5f13c9550dc4ab39.compute - wide
+base 645f920002a6a43f.compute - wide
+base be1e7049f0bd75d0.compute - wide
+base be59cd593738e557.compute - wide
+base c44697c4f620d86e.compute - wide
+base caf96a3229145fa6.compute - wide
+base e4a9f58e3acfcf7b.compute - wide
+same 07fb4c723c4241ed.compute - wide
+same 136986812880cead.compute - wide
+same d3c330847c597f3c.compute - wide
+same d72397c79be4bd1a.compute - wide
+same ecbdc68c0c21db6f.compute - wide

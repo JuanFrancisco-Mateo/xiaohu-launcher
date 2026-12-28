@@ -5,3 +5,6 @@ crates/xiaohu-gpu/src/shader_cache.rs text eol=lf
 # Weights, and frames of the tests: plain numbers, never lines.
 crates/xiaohu-gpu/src/brain/**/*.bin binary
 crates/xiaohu-gpu/src/reflex/*.bin binary
+native/crates/xiaohu-native-pc/src/render/hold/**/*.bin binary
+# Pipelines runs usually draw with: a list of numbers.
+native/crates/xiaohu-native-pc/src/render/usual.bin binary

@@ -1,0 +1,282 @@
+# What Native makes of each setting of Classic. ONE table for three readers: the program (xiaohu-native-core, classic.rs, has it built in), its tests,
+# and the launcher, which says under a row what becomes of it. UTF-8, one row a line, six fields between |.
+#
+#   row | how | names | places | values | unset
+#
+# row     Classic's name of the setting (its id in the settings page); each row there is has its line here.
+# how     same     Native has it, by the same name and words
+#         mapped   Native has it by another name, in other words or in another file
+#         part     Native has it, but not all of it: a value with - here is only in Classic
+#         always   Native always does this; there is nothing to choose
+#         classic  only in Classic so far
+#         needless belongs to the way Classic draws; Native has no use for it
+#         launcher the launcher's own, or a folder of Classic's: Native is not told
+# names   small letters: the key in Classic's settings.ini, today's first, then older ones. LARGE: the lines of victory-settings.txt, the first that is there
+#         counts. (XIAOHU_SETTING_<ROW> is read for each row with a key and is not repeated here.)
+# places  set <key>   a line of Native's settings.ini        menu <row>  a line of its menu_style.ini
+#         keys <key>  a line of its controls.ini             pad <key>   a button in [controller] of its settings.ini
+#         var <NAME>  a variable of Native's                 several places stand between " + ", and so do their values
+# values  between ; : words of Classic's, between commas, = Native's word (none: the first of them is Native's word too).
+#         -  only in Classic     default  as if nothing were chosen     10..999  any number between     pad:*  whatever begins so     *  anything
+#         @switch  off, 0, false, no; on, 1, true, yes     @01  the same, given on as 0 and 1     @quality  low; medium; high; ultra (0 to 3)
+#         @saves   on once there is a save, else off
+# unset   Classic's word for what counts while nobody has chosen, where Native would do something else by itself. @rays: on with an RTX 50, else off.
+#
+# Nothing in Classic's files is ever written. What the player changes in Native's own menu stands in Native's files and comes first. A word that is not
+# among the values is left out with a line in the log: it never stops a start. Add a row here when Classic gets one; a test counts them.
+
+# ---- The picture (settings.ini, [picture])
+language | mapped | language XIAOHU_LANGUAGE VICTORY_LANGUAGE | menu language | en;de;fr;pl;tr;zh-CN;zh-TW;es;pt-BR;ru;it;auto,system=default |
+resolution | same | resolution XIAOHU_NATIVE_OUTPUT VICTORY_NATIVE_OUTPUT XIAOHU_NATIVE_SIZE VICTORY_NATIVE_SIZE XIAOHU_RESOLUTION VICTORY_RESOLUTION | set resolution | 5120x1440;3840x2400;3840x2160,4k,2160p,2160;3840x1600;3840x1200;3840x1080;3440x1440;2880x1920;2880x1800;2560x1600;2560x1440,1440p,1440,1080to1440;2560x1080;2160x1440;1920x1200;1920x1080,1080p,1080;1680x1050;1664x936,936p,936;1600x1200;1600x900;1440x1080;1440x900;1280x960;1280x800;1280x720,720p,720 |
+frame_rate | mapped | frame_rate XIAOHU_FRAME_RATE VICTORY_FRAME_RATE | set frame_rate | uncapped,off,0,1000=unlimited;10..999 |
+vsync | mapped | vsync XIAOHU_VSYNC VICTORY_VSYNC | menu tearing | off,0,false,no=1;on,1,true,yes=0 |
+upscaler | part | upscaler XIAOHU_UPSCALER VICTORY_UPSCALER | set upscaler | off,0;dlss,1;fsr,2;xess,3=- |
+upscaler_mode | same | upscaler_mode XIAOHU_UPSCALER_SCALE VICTORY_UPSCALER_SCALE | set upscaler_mode | native,dlaa;ultra quality,ultraquality,ultra_quality,ultra-quality;quality,0.6667;balanced;performance;ultra performance,ultraperformance,ultra_performance,ultra-performance,0.3333;0.33..1 |
+upscaler_stabilise | classic | upscaler_stabilise XIAOHU_DLSS_STABILISE VICTORY_DLSS_STABILISE | | |
+reflection_calm | classic | reflection_calm XIAOHU_REFL_CALM VICTORY_REFL_CALM | | |
+upscaler_sharpening | same | upscaler_sharpening XIAOHU_SHARPENING VICTORY_NIS_SHARPEN | set upscaler_sharpening | off,0;on=0.5;0..1 | off
+shadow_sharpness | classic | shadow_sharpness XIAOHU_SHADOW_SHARPNESS VICTORY_SHADOW_SHARPNESS | | |
+exposure | same | exposure XIAOHU_EXPOSURE VICTORY_EXPOSURE | set exposure | off,0=0.0;-2..2 |
+frame_generation | same | frame_generation XIAOHU_FRAME_GENERATION VICTORY_FRAME_GENERATION | set frame_generation | off,0;2x,1,2;3x,3;4x,4;5x,5;6x,6 |
+mfg_unlocker | classic | mfg_unlocker XIAOHU_MFG_UNLOCKER VICTORY_MFG_UNLOCKER | | |
+frame_generator | same | frame_generator XIAOHU_FRAME_GENERATOR VICTORY_FRAME_GENERATOR | set frame_generator | dlss,1;fsr,2;mvfg,3;auto=default |
+reflex | same | reflex XIAOHU_REFLEX VICTORY_REFLEX | set reflex | off,0,false;on,1,true;boost,2 |
+antilag2 | mapped | antilag2 XIAOHU_ANTILAG2 VICTORY_ANTILAG2 | var XIAOHU_NATIVE_ANTILAG2 | @01 |
+frame_warp | same | frame_warp XIAOHU_FRAME_WARP VICTORY_FRAME_WARP | set frame_warp | @switch |
+dlss_nr | mapped | dlss_nr XIAOHU_DLSS_NR VICTORY_DLSS_NR | set neural_rendering | @switch |
+texture_detail | same | texture_detail XIAOHU_TEXTURE_DETAIL VICTORY_TEXTURE_DETAIL | set texture_detail | full,0;1 level down,1;2 levels down,2 |
+aniso_16 | mapped | aniso_16 XIAOHU_ANISO_16 VICTORY_ANISO_16 | menu aniso | off,0,false,no=0;on,1,true,yes=16 |
+draw_scale | mapped | draw_scale XIAOHU_DRAW_SCALE VICTORY_DRAW_SCALE | set draw_distance | 20%;30%;40%;50%;60%;70%;80%;90%;100%;110%;120%;130%;140%;150%;0.2..1.5 |
+nvapi_cvv | same | nvapi_cvv XIAOHU_CVV VICTORY_CVV | set nvapi_cvv | @switch |
+first_person | same | first_person XIAOHU_FIRST_PERSON VICTORY_FIRST_PERSON | set first_person | @switch |
+view_menu | always | view_menu XIAOHU_VIEW_MENU VICTORY_VIEW_MENU | | |
+fov_third_on_foot | mapped | fov_third_on_foot | set third_person_fov | 80;85;90;95;100;105;110;115;120 |
+fov_third_vehicle | mapped | fov_third_vehicle | set third_person_vehicle_fov | 80;85;90;95;100;105;110;115;120 |
+fov_first_on_foot | mapped | fov_first_on_foot | set first_person_fov | 80;85;90;95;100;105;110;115;120 |
+fov_first_vehicle | mapped | fov_first_vehicle | set first_person_vehicle_fov | 80;85;90;95;100;105;110;115;120 |
+weather | mapped | weather XIAOHU_WEATHER VICTORY_WEATHER | set weather + var XIAOHU_NATIVE_WEATHER_FIX | game,off,0;story,chapters,1=game;varied,classic,2 + game,off,0=0;story,chapters,1=1;varied,classic,2=0 |
+vignette | mapped | vignette | set vignette + set aim_vignette | @switch |
+screen_gradient | mapped | screen_gradient | set dark_edges | @switch |
+film_grain | classic | film_grain | | |
+lens_flares | mapped | lens_flares | set lens_flare | @switch |
+scaling_mode | same | scaling_mode | set scaling_mode | 1/1,0;1/2,1;2/3,2;3/4,3;4/5,4;5/6,5;7/8,6;9/10,7;11/12,8;14/15,9;29/30,10 |
+taa | same | taa | set taa | 0;1;2 |
+motion_blur | same | motion_blur | set motion_blur | @switch |
+motion_blur_limit | same | motion_blur_limit | set motion_blur_limit | 4;8;12;16;24;32 |
+motion_blur_scale | same | motion_blur_scale | set motion_blur_scale | 0.25;0.5;0.75;1;1.5;2 |
+gamma | same | gamma | set gamma | 0;1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20;21;22;23;24;25;26;27;28;29;30 |
+sync_interval | same | sync_interval | set sync_interval | 1;2;3;4 |
+
+# ---- The game's own fields (settings.ini, [untested]; the same places in the game for both engines)
+desired_fps | same | desired_fps | set desired_fps | 30;40;60 |
+directional_shadow_quality | same | directional_shadow_quality | set directional_shadow_quality | @quality |
+global_illumination_quality | same | global_illumination_quality | set global_illumination_quality | low,0;medium,1;high,2,ultra,3 |
+graphics_quality_preset | same | graphics_quality_preset | set graphics_quality_preset | 0;1;2;3 |
+lighting_quality | same | lighting_quality | set lighting_quality | @quality |
+local_shadow_quality | same | local_shadow_quality | set local_shadow_quality | @quality |
+mirror_quality | same | mirror_quality | set mirror_quality | @quality |
+particle_quality | same | particle_quality | set particle_quality | @quality |
+reflection_quality | same | reflection_quality | set reflection_quality | @quality |
+subsurface_scatter_quality | same | subsurface_scatter_quality | set subsurface_scatter_quality | @quality |
+tessellation | same | tessellation | set tessellation | @quality |
+texture_quality | same | texture_quality | set texture_quality | @quality |
+volumetrics_quality | same | volumetrics_quality | set volumetrics_quality | @quality |
+water_quality | same | water_quality | set water_quality | @quality |
+async_compute_enabled | same | async_compute_enabled | set async_compute_enabled | @switch |
+alpha_transmission | same | alpha_transmission | set alpha_transmission | @quality |
+bvh_quality | same | bvh_quality | set bvh_quality | @quality |
+damage_models_enabled | same | damage_models_enabled | set damage_models_enabled | @switch |
+decal_quality | same | decal_quality | set decal_quality | @quality |
+decoration_texture_shift | same | decoration_texture_shift decoration_resolution_shift | set decoration_texture_shift | 0;1;2;3 |
+deepsurface_quality | same | deepsurface_quality | set deepsurface_quality | @quality |
+directional_screen_space_shadow_quality | same | directional_screen_space_shadow_quality | set directional_screen_space_shadow_quality | 0;1;2;3 |
+fur_display_quality | same | fur_display_quality | set fur_display_quality | @quality |
+grass_lod | same | grass_lod | set grass_lod | 0.25;0.5;0.75;1;1.5;2;4 |
+hair_gpu_memory_budget | same | hair_gpu_memory_budget | set hair_gpu_memory_budget | @quality |
+hair_simulation_quality | same | hair_simulation_quality | set hair_simulation_quality | @quality |
+object_detail_distance | same | object_detail_distance lod_scale | set object_detail_distance | 0.25;0.5;0.75;1;1.5;2;4 |
+texture_distance_all | same | texture_distance_all tex_lod_scale_global | set texture_distance_all | 0.25;0.5;0.75;1;1.5;2;4 |
+texture_distance_high_mat | same | texture_distance_high_mat tex_lod_scale_mat_high | set texture_distance_high_mat | 0.0625;0.125;0.1875;0.25;0.375;0.5;1 |
+texture_distance_medium_mat | same | texture_distance_medium_mat tex_lod_scale_mat_med | set texture_distance_medium_mat | 0.125;0.25;0.375;0.5;0.75;1;2 |
+texture_distance_low_mat | same | texture_distance_low_mat tex_lod_scale_mat_low | set texture_distance_low_mat | 0.25;0.5;0.75;1;1.5;2;4 |
+texture_distance_buildings | same | texture_distance_buildings tex_lod_scale_buildings | set texture_distance_buildings | 0.25;0.5;0.75;1;1.5;2;4 |
+texture_distance_objects | same | texture_distance_objects tex_lod_scale_objects | set texture_distance_objects | 0.25;0.5;0.75;1;1.5;2;4 |
+texture_distance_hd_models | same | texture_distance_hd_models tex_lod_scale_hd | set texture_distance_hd_models | 0.25;0.5;0.75;1;1.5;2;4 |
+texture_distance_lone_hd | same | texture_distance_lone_hd tex_lod_scale_orphan_hd | set texture_distance_lone_hd | 0.25;0.5;0.75;1;1.5;2;4 |
+texture_distance_distant | same | texture_distance_distant tex_lod_scale_lod | set texture_distance_distant | 0.5;1;1.5;2;3;4;8 |
+texture_distance_far_1 | same | texture_distance_far_1 tex_lod_scale_slod1 | set texture_distance_far_1 | 1;2;3;4;6;8;16 |
+texture_distance_far_2 | same | texture_distance_far_2 tex_lod_scale_slod2 | set texture_distance_far_2 | 2;4;6;8;12;16;32 |
+texture_distance_far_3 | same | texture_distance_far_3 tex_lod_scale_slod3 | set texture_distance_far_3 | 4;8;12;16;24;32;64 |
+texture_distance_far_4 | same | texture_distance_far_4 tex_lod_scale_slod4 | set texture_distance_far_4 | 8;16;24;32;48;64;128 |
+small_cull_threshold | same | small_cull_threshold | set small_cull_threshold | 0;0.5;1;2;4 |
+texture_upgrades_a_frame | same | texture_upgrades_a_frame max_tex_upgrades_per_frame | set texture_upgrades_a_frame | 1;2;5;10;20;40 |
+texture_streaming_quality | same | texture_streaming_quality | set texture_streaming_quality | @quality |
+lens_flares_screen_res_div_exponent | same | lens_flares_screen_res_div_exponent | set lens_flares_screen_res_div_exponent | 0;1;2;3;4 |
+people_texture_limit | same | people_texture_limit ped_max_texture_quality | set people_texture_limit | @quality |
+people_props_texture_limit | same | people_props_texture_limit ped_prop_max_texture_quality | set people_props_texture_limit | @quality |
+pom_quality | same | pom_quality | set pom_quality | @quality |
+rt_directional_shadows | same | rt_directional_shadows | set rt_directional_shadows | @quality |
+rt_local_shadows | same | rt_local_shadows | set rt_local_shadows | @quality |
+rt_lod_light_shadows | same | rt_lod_light_shadows | set rt_lod_light_shadows | @switch |
+rt_dynamic_shadows | same | rt_dynamic_shadows | set rt_dynamic_shadows | @switch |
+shadow_alpha_shadow_quality | same | shadow_alpha_shadow_quality | set shadow_alpha_shadow_quality | @quality |
+shadow_alpha_tinted_shadows | same | shadow_alpha_tinted_shadows | set shadow_alpha_tinted_shadows | @switch |
+shadow_grass_shadows | same | shadow_grass_shadows | set shadow_grass_shadows | @quality |
+shadow_long_shadows | same | shadow_long_shadows | set shadow_long_shadows | @switch |
+shadow_particle_shadows | same | shadow_particle_shadows | set shadow_particle_shadows | @switch |
+shadow_soft_shadows | same | shadow_soft_shadows | set shadow_soft_shadows | @quality |
+sharpen_intensity | same | sharpen_intensity | set sharpen_intensity | 0;0.25;0.5;0.75;1;1.25;1.5;2 |
+ssro_sample_count | same | ssro_sample_count | set ssro_sample_count | 1;2;4;8 |
+transfer_queues_enabled | same | transfer_queues_enabled | set transfer_queues_enabled | @switch |
+tree_quality | same | tree_quality | set tree_quality | @quality |
+tree_tessellation_enabled | same | tree_tessellation_enabled | set tree_tessellation_enabled | @switch |
+imposter_quality | same | imposter_quality | set imposter_quality | @quality |
+vehicle_lod_bias | same | vehicle_lod_bias | set vehicle_lod_bias | -1;-0.5;0;0.5;1 |
+vehicle_texture_limit | same | vehicle_texture_limit vehicle_max_texture_quality | set vehicle_texture_limit | @quality |
+vehicle_hd_count | same | vehicle_hd_count | set vehicle_hd_count | 0;1;2;3;4;6;8 |
+volumetrics_lighting_quality | same | volumetrics_lighting_quality | set volumetrics_lighting_quality | @quality |
+volumetrics_raymarch_resolution_unclamped | same | volumetrics_raymarch_resolution_unclamped | set volumetrics_raymarch_resolution_unclamped | @switch |
+water_lighting_quality | same | water_lighting_quality | set water_lighting_quality | @quality |
+water_reflection_res_x | same | water_reflection_res_x | set water_reflection_res_x | 256;512;1024;2048 |
+water_reflection_res_y | same | water_reflection_res_y | set water_reflection_res_y | 128;256;512;1024 |
+water_reflection_ssr | same | water_reflection_ssr | set water_reflection_ssr | @switch |
+water_simulation_quality | same | water_simulation_quality | set water_simulation_quality | @quality |
+water_surface_wave_sim_quality | same | water_surface_wave_sim_quality | set water_surface_wave_sim_quality | @quality |
+water_tessellation_quality | same | water_tessellation_quality | set water_tessellation_quality | @quality |
+weapon_texture_limit | same | weapon_texture_limit weapon_max_texture_quality | set weapon_texture_limit | @quality |
+world_height_shadow_quality | same | world_height_shadow_quality | set world_height_shadow_quality | 0;1;2;3 |
+map_msaa | same | map_msaa | set map_msaa | @switch |
+vrs_enabled | same | vrs_enabled | set vrs_enabled | @switch |
+timecycle_quality | same | timecycle_quality | set timecycle_quality | @quality |
+texture_level_bias | same | texture_level_bias manual_mip_bias | set texture_level_bias | -2;-1;-0.5;0;0.5;1 |
+
+# ---- Rows of Classic's own (settings.ini, [xiaohu], and victory-settings.txt)
+color_filter | classic | color_filter XIAOHU_COLOR_FILTER VICTORY_COLOR_FILTER | | |
+graphics_preset | classic | graphics_preset XIAOHU_PRESET_KEY VICTORY_PRESET_KEY | | |
+performance_preset | classic | performance_preset XIAOHU_PERFORMANCE_PRESET | | |
+radeon_fast | needless | radeon_fast XIAOHU_RADEON_FAST VICTORY_RADEON_FAST | | |
+radeon_test | needless | radeon_test XIAOHU_RADEON_TEST VICTORY_RADEON_TEST | | |
+dlss_preset | same | dlss_preset XIAOHU_DLSS_PRESET VICTORY_DLSS_PRESET | set dlss_preset | auto,0=default;m;k;e;f;j;l |
+ray_tracing | mapped | ray_tracing XIAOHU_HW_RT VICTORY_HW_RT | set ray_tracing | off,0,false,no;on,1,true,yes=hardware;auto=default | @rays
+dlss_rr_shadows | part | dlss_rr_shadows XIAOHU_DLSS_RR_SHADOWS VICTORY_DLSS_RR_SHADOWS | set ray_reconstruction | off,0,false,no=default;on,1,true,yes=on |
+steady_shadows | classic | steady_shadows XIAOHU_GI_FRESH VICTORY_GI_FRESH | | |
+indoor_light | classic | indoor_light XIAOHU_GI_HOLD VICTORY_GI_HOLD | | |
+reflection_rays | part | reflection_rays XIAOHU_REFL_RAYS_HIGH VICTORY_REFL_RAYS_HIGH | set ray_reconstruction | normal,0,off,false,no=default;better,1,on,true,yes=-;best,2=-;reconstructed,3=on |
+room_light | always | room_light XIAOHU_AMBIENT_ROOM_NEAR VICTORY_AMBIENT_ROOM_NEAR | | |
+sharp_shadows | classic | sharp_shadows XIAOHU_SHARP_SHADOWS VICTORY_SHARP_SHADOWS | | |
+screen_textures | mapped | screen_textures XIAOHU_TEXTURES_FOR_SCREEN VICTORY_TEXTURES_FOR_SCREEN | set sharper_textures | @switch |
+even_frames | classic | even_frames XIAOHU_FG_EVEN_SHOW VICTORY_FG_EVEN_SHOW | | |
+fg_by_load | classic | fg_by_load XIAOHU_FG_AUTO VICTORY_FG_AUTO | | |
+adaptive_frame | mapped | adaptive_frame XIAOHU_BRAIN VICTORY_BRAIN | set quicker_controls | @switch |
+# (Native has it too, `neural_forecast`, but nobody's Classic turns it on there before it was measured.)
+neural_forecast | classic | neural_forecast XIAOHU_BRAIN_NEURAL VICTORY_BRAIN_NEURAL | | |
+skip_hidden | classic | skip_hidden XIAOHU_SKIP_HIDDEN VICTORY_SKIP_HIDDEN | | |
+tune_pc | needless | tune_pc XIAOHU_TUNE VICTORY_TUNE | | |
+steady_fps | classic | steady_fps XIAOHU_LOAD_GOVERNOR VICTORY_LOAD_GOVERNOR | | |
+fast_detail | classic | fast_detail XIAOHU_FAST_DETAIL VICTORY_FAST_DETAIL | | |
+road_ahead | classic | road_ahead XIAOHU_ROAD_AHEAD VICTORY_ROAD_AHEAD | | |
+console_pace | classic | console_pace XIAOHU_CONSOLE_PACE VICTORY_CONSOLE_PACE | | |
+phone_photos | mapped | phone_photos XIAOHU_PHONE_PHOTOS VICTORY_PHONE_PHOTOS | menu phone_photos | @01 |
+saved_place | classic | saved_place XIAOHU_SAVED_PLACE VICTORY_SAVED_PLACE | | |
+camera_suite | classic | camera_suite XIAOHU_CAMERA_SUITE VICTORY_CAMERA_SUITE | | |
+skip_intro | mapped | skip_intro XIAOHU_SKIP_INTRO VICTORY_SKIP_INTRO | set skip_intro | auto=@saves;off,0,false,no;on,1,true,yes | auto
+load_tip | classic | load_tip XIAOHU_LOAD_TIP VICTORY_LOAD_TIP | | |
+fresh_autosave | classic | fresh_autosave XIAOHU_FRESH_AUTOSAVE VICTORY_FRESH_AUTOSAVE | | |
+display_mode | mapped | display_mode XIAOHU_DISPLAY_MODE VICTORY_DISPLAY_MODE | set display_mode | automatic,auto=borderless;windowed,window;borderless,borderless-fullscreen,borderless_fullscreen,fullscreen,exclusive |
+hdr | same | hdr XIAOHU_HDR VICTORY_HDR | set hdr | @switch |
+hdr_peak | mapped | hdr_peak XIAOHU_HDR_MAX_NITS VICTORY_HDR_MAX_NITS | menu hdr_max_nits | auto;400;600;800;1000;1500;2000;4000 |
+hdr_paper_white | mapped | hdr_paper_white XIAOHU_HDR_PAPER_WHITE VICTORY_HDR_PAPER_WHITE | menu hdr_paper_white | 80;100;120;150;200;250;300;400;500 |
+fps_pill | mapped | fps_pill VICTORY_FPS_LINE XIAOHU_FPS_LINE | menu fps_line | @01 |
+perf_panel | mapped | perf_panel VICTORY_PANEL XIAOHU_PERF_OVERLAY VICTORY_PERF_OVERLAY | menu perf_overlay | @01 |
+mnk_mode | part | mnk_mode VICTORY_MNK XIAOHU_CONTROLS | menu controls | off,0,false,no,pad,controller,gamepad=pad;on,1,true,yes,mnk,kbm,direct,auto=default;*=- |
+mnk_preset | classic | mnk_preset XIAOHU_MNK_PRESET VICTORY_MNK_PRESET | | |
+env_prompts | same | XIAOHU_PROMPTS VICTORY_PROMPTS | menu prompts | auto;nomouse;xbox,off,0;playstation,ps,dualsense,on,1;nintendo;keys,keycaps,keyboard,kb |
+ds5_icons | mapped | ds5_icons VICTORY_DS5_ICONS VICTORY_DUALSENSE_ICONS VICTORY_DUALSENSE_PROMPTS | menu prompts | off,0,false,no,xbox=xbox;on,1,true,yes,playstation,ps,dualsense=playstation;auto |
+ds5_triggers | part | ds5_triggers XIAOHU_DS_TRIGGERS VICTORY_DS5_TRIGGERS VICTORY_DUALSENSE_TRIGGERS VICTORY_DS_TRIGGERS | menu ds_triggers | off,0,false,no=0;on,1,true,yes=1;classic=1;test,2=-;demo,3=-;release=- | off
+pad_left_sens | classic | pad_left_sens XIAOHU_PAD_LEFT_SENS VICTORY_PAD_LEFT_SENS | | |
+pad_left_curve | classic | pad_left_curve XIAOHU_PAD_LEFT_CURVE VICTORY_PAD_LEFT_CURVE | | |
+pad_left_dead | classic | pad_left_dead XIAOHU_PAD_LEFT_DEADZONE VICTORY_PAD_LEFT_DEADZONE | | |
+pad_right_sens | classic | pad_right_sens XIAOHU_PAD_RIGHT_SENS VICTORY_PAD_RIGHT_SENS | | |
+pad_right_curve | classic | pad_right_curve XIAOHU_PAD_RIGHT_CURVE VICTORY_PAD_RIGHT_CURVE | | |
+pad_right_dead | classic | pad_right_dead XIAOHU_PAD_RIGHT_DEADZONE VICTORY_PAD_RIGHT_DEADZONE | | |
+pad_trigger_dead | classic | pad_trigger_dead XIAOHU_PAD_TRIGGER_DEADZONE VICTORY_PAD_TRIGGER_DEADZONE | | |
+pad_vibration | part | pad_vibration XIAOHU_PAD_VIBRATION VICTORY_PAD_VIBRATION | keys vibration_strength | off,0=0;25;50;75;100;125=100;150=100 |
+xbox_triggers | mapped | xbox_triggers XIAOHU_XBOX_TRIGGER_RUMBLE VICTORY_XBOX_TRIGGER_RUMBLE | keys trigger_vibration_strength | off,0,false,no=0;on,1,true,yes=100 | off
+ps_input | mapped | ps_input XIAOHU_DUALSENSE VICTORY_DUALSENSE | menu dualsense | auto;direct,both,on,1=1;xbox,off,0=0 |
+ds_trigger_strength | mapped | ds_trigger_strength XIAOHU_DS_TRIGGER_STRENGTH VICTORY_DS_TRIGGER_STRENGTH | menu ds_trigger_strength | light=5;normal=10;strong=15 |
+ds_light | mapped | ds_light XIAOHU_DS_LIGHTBAR VICTORY_DS_LIGHTBAR VICTORY_DUALSENSE_LIGHTBAR VICTORY_DS5_LIGHTBAR | menu ds_lightbar | own=default;game=dynamic;blue;green;red;amber;magenta;purple;white;off |
+
+# ---- The launcher's pages
+launcher_mode | launcher | | | |
+launcher_render_scale | launcher | | | |
+launcher_close_while_playing | launcher | | | |
+launcher_flip_cover | needless | XIAOHU_FLIP_COVER VICTORY_FLIP_COVER | | |
+launcher_pipeline_lru_cap | needless | XIAOHU_PIPELINE_LRU_CAP VICTORY_PIPELINE_LRU_CAP | | |
+launcher_weak_cpu | classic | XIAOHU_WEAK_CPU VICTORY_WEAK_CPU | | |
+launcher_card6_profile | mapped | XIAOHU_CARD6_PROFILE VICTORY_CARD6_PROFILE | menu rrb + set texture_detail + set ray_tracing | off,0,false,no=default;on,1,true,yes=1 + off,0,false,no=default;on,1,true,yes=1 level down + off,0,false,no=default;on,1,true,yes=off |
+launcher_ram16_profile | mapped | XIAOHU_RAM16_PROFILE VICTORY_RAM16_PROFILE | menu ram_trim | off,0,false,no=default;on,1,true,yes=soft |
+launcher_frame_rate_by_screen | mapped | XIAOHU_FRAME_RATE_BY_SCREEN VICTORY_FRAME_RATE_BY_SCREEN | var XIAOHU_NATIVE_FRAME_RATE_BY_SCREEN | @01 |
+launcher_load_mods | classic | XIAOHU_NO_MODS VICTORY_NO_MODS | | |
+launcher_playthroughs | launcher | XIAOHU_PLAYTHROUGHS VICTORY_PLAYTHROUGHS | | |
+launcher_pad | launcher | XIAOHU_LAUNCHER_PAD VICTORY_LAUNCHER_PAD | | |
+trophies | mapped | XIAOHU_TROPHIES VICTORY_TROPHIES | menu achievements | @01 |
+trophy_notice | mapped | XIAOHU_TROPHY_NOTICE VICTORY_TROPHY_NOTICE | var XIAOHU_NATIVE_TROPHY_NOTICE | @01 |
+trophy_size | mapped | XIAOHU_TROPHY_SIZE VICTORY_TROPHY_SIZE | var XIAOHU_NATIVE_TROPHY_SIZE | small;normal;large |
+trophy_place | mapped | XIAOHU_TROPHY_PLACE VICTORY_TROPHY_PLACE | var XIAOHU_NATIVE_TROPHY_PLACE | top;top-left;top-right;left;right |
+trophy_volume | mapped | XIAOHU_TROPHY_VOLUME VICTORY_TROPHY_VOLUME | var XIAOHU_NATIVE_TROPHY_VOLUME | 0..100 |
+
+# ---- Switches players know from victory-settings.txt
+env_console | mapped | VICTORY_MENU_CONSOLE XIAOHU_CONSOLE VICTORY_CONSOLE | menu console | series-s;series-x |
+# (Classic takes a card by a part of its name and counts none. A number would be one of Native's own count here, in which NVIDIA's cards come first, and so
+# another card than whoever wrote it meant: it is left where it is.)
+env_adapter | part | XIAOHU_ADAPTER VICTORY_ADAPTER | set adapter | #*=-;0..99=-;* |
+env_monitor | needless | | | |
+env_hdr_min_nits | needless | | | |
+env_dstorage_cache_gb | same | XIAOHU_DSTORAGE_CACHE_GB | var XIAOHU_NATIVE_DSTORAGE_CACHE_GB | 0..4096 |
+env_access_keys_guard | classic | XIAOHU_ACCESS_KEYS_GUARD VICTORY_ACCESS_KEYS_GUARD | | |
+env_window_ghost | classic | XIAOHU_WINDOW_GHOST VICTORY_WINDOW_GHOST | | |
+env_click_to_front | classic | XIAOHU_CLICK_TO_FRONT VICTORY_CLICK_TO_FRONT | | |
+env_window_hold_feed | always | XIAOHU_WINDOW_HOLD_FEED VICTORY_WINDOW_HOLD_FEED | | |
+env_front_at_start | always | XIAOHU_FRONT_AT_START VICTORY_FRONT_AT_START | | |
+env_fit_monitor | always | XIAOHU_FIT_MONITOR VICTORY_FIT_MONITOR | | |
+env_pad_focus_only | classic | XIAOHU_PAD_FOCUS_ONLY VICTORY_PAD_FOCUS_ONLY | | |
+env_rumble_idle_pad | classic | XIAOHU_RUMBLE_IDLE_PAD VICTORY_RUMBLE_IDLE_PAD | | |
+env_pad_taps | classic | XIAOHU_PAD_TAPS VICTORY_PAD_TAPS XIAOHU_INPUT_LONG_FRAMES VICTORY_INPUT_LONG_FRAMES | | |
+env_driving_rmb_lb | classic | XIAOHU_DRIVING_RMB_LB VICTORY_DRIVING_RMB_LB | | |
+env_audio_fallback | classic | XIAOHU_AUDIO_FALLBACK VICTORY_AUDIO_FALLBACK XIAOHU_AUDIO_NULL_PACE XIAOHU_AUDIO_STAND_IN_WATCH | | |
+env_dsp_reverb | classic | XIAOHU_DSP_REVERB VICTORY_DSP_REVERB | | |
+env_sound_threads | classic | XIAOHU_SOUND_THREADS VICTORY_SOUND_THREADS | | |
+env_xma_cores | classic | XIAOHU_XMA_CORES VICTORY_XMA_CORES | | |
+env_reset_next_start | classic | XIAOHU_RESET_NEXT_START VICTORY_RESET_NEXT_START | | |
+env_home | launcher | XIAOHU_HOME VICTORY_HOME | | |
+env_data_dir | launcher | XIAOHU_DATA_DIR VICTORY_DATA_DIR | | |
+env_cache_dir | launcher | XIAOHU_CACHE_DIR VICTORY_CACHE_DIR | | |
+env_game_dir | launcher | XIAOHU_GAME_DIR VICTORY_GAME_DIR | | |
+env_mods_dir | needless | | | |
+env_log_file | launcher | XIAOHU_LOG_FILE VICTORY_LOG_FILE | | |
+
+# ---- The pad's buttons (settings.ini, [controller]). bind_create_* and macro_* of Classic's file go over as they stand.
+bind_a | part | bind_a XIAOHU_PAD_BIND_A VICTORY_PAD_BIND_A | pad bind_a | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_b | part | bind_b XIAOHU_PAD_BIND_B VICTORY_PAD_BIND_B | pad bind_b | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_x | part | bind_x XIAOHU_PAD_BIND_X VICTORY_PAD_BIND_X | pad bind_x | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_y | part | bind_y XIAOHU_PAD_BIND_Y VICTORY_PAD_BIND_Y | pad bind_y | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_lb | part | bind_lb XIAOHU_PAD_BIND_LB VICTORY_PAD_BIND_LB | pad bind_lb | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_rb | part | bind_rb XIAOHU_PAD_BIND_RB VICTORY_PAD_BIND_RB | pad bind_rb | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_lt | part | bind_lt XIAOHU_PAD_BIND_LT VICTORY_PAD_BIND_LT | pad bind_lt | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_rt | part | bind_rt XIAOHU_PAD_BIND_RT VICTORY_PAD_BIND_RT | pad bind_rt | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_ls | part | bind_ls XIAOHU_PAD_BIND_LS VICTORY_PAD_BIND_LS | pad bind_ls | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_rs | part | bind_rs XIAOHU_PAD_BIND_RS VICTORY_PAD_BIND_RS | pad bind_rs | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_view | part | bind_view XIAOHU_PAD_BIND_VIEW VICTORY_PAD_BIND_VIEW | pad bind_view | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_menu | part | bind_menu XIAOHU_PAD_BIND_MENU VICTORY_PAD_BIND_MENU | pad bind_menu | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_up | part | bind_up XIAOHU_PAD_BIND_UP VICTORY_PAD_BIND_UP | pad bind_up | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_down | part | bind_down XIAOHU_PAD_BIND_DOWN VICTORY_PAD_BIND_DOWN | pad bind_down | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_left | part | bind_left XIAOHU_PAD_BIND_LEFT VICTORY_PAD_BIND_LEFT | pad bind_left | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_right | part | bind_right XIAOHU_PAD_BIND_RIGHT VICTORY_PAD_BIND_RIGHT | pad bind_right | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_create | part | bind_create XIAOHU_PAD_BIND_CREATE VICTORY_PAD_BIND_CREATE | pad bind_create | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_touchpad | part | bind_touchpad XIAOHU_PAD_BIND_TOUCHPAD VICTORY_PAD_BIND_TOUCHPAD | pad bind_touchpad | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_guide | part | bind_guide XIAOHU_PAD_BIND_GUIDE VICTORY_PAD_BIND_GUIDE | pad bind_guide | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_misc | part | bind_misc XIAOHU_PAD_BIND_MISC VICTORY_PAD_BIND_MISC | pad bind_misc | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_paddle_r1 | part | bind_paddle_r1 XIAOHU_PAD_BIND_PADDLE_R1 VICTORY_PAD_BIND_PADDLE_R1 | pad bind_paddle_r1 | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_paddle_l1 | part | bind_paddle_l1 XIAOHU_PAD_BIND_PADDLE_L1 VICTORY_PAD_BIND_PADDLE_L1 | pad bind_paddle_l1 | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_paddle_r2 | part | bind_paddle_r2 XIAOHU_PAD_BIND_PADDLE_R2 VICTORY_PAD_BIND_PADDLE_R2 | pad bind_paddle_r2 | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |
+bind_paddle_l2 | part | bind_paddle_l2 XIAOHU_PAD_BIND_PADDLE_L2 VICTORY_PAD_BIND_PADDLE_L2 | pad bind_paddle_l2 | none,off,disabled;menu,f1;perf_panel,stats_panel,panel=stats_panel;first_person,f7;pad:*;pad_*;key:*=-;key_*=- |

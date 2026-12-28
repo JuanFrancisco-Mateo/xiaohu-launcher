@@ -1,0 +1,44 @@
+[package]
+name = "xiaohu-native"
+description = "Makes a Windows program from the player's own copy of the game and starts it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "xiaohu-native"
+path = "src/main.rs"
+
+[dependencies]
+xiaohu-native-core.workspace = true
+xiaohu-native-loader.workspace = true
+xiaohu-native-pack.workspace = true
+xiaohu-native-pe.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+mimalloc.workspace = true
+tracing.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

@@ -6,3 +6,5 @@
 /xess/
 /tester-results/
 /Xiaohu-test-*.zip
+__pycache__/
+*.pyc

@@ -5,6 +5,8 @@
 #
 # Set XIAOHU_REPORT_DIAGNOSTICS=1 before running this report to include switch overrides,
 # startup topology (XIAOHU_DIAG_TOPOLOGY=1 during play) and hitch timing (XIAOHU_HITCH_EXPLAIN=1 during play).
+# The second engine, "Native (beta)", has logs of its own (data-native\logs): where it is chosen or ran in the last 14 days, up
+# to 45 lines of them stand in the report too, on top where its run is the newest one (scripts\launcher-native.ps1).
 # What it reads: the newest run log (VICTORY_LOG_FILE / XIAOHU_LOG_FILE, else the newest *.log in
 # %LOCALAPPDATA%\victory\logs such as xiaohu-v3-*.log or victory-nvidia-*.log, VICTORY_HOME\logs, or
 # %LOCALAPPDATA%\xiaohu\logs / XIAOHU_HOME\logs fallback), this PC's readings (scripts\launch-checks.ps1's or
@@ -60,6 +62,8 @@ $details = $env:VICTORY_REPORT_DETAILS -eq '1' -or $SelfTest
 try {
     $lcTop = Join-Path $PSScriptRoot 'launch-checks.ps1'
     if (Test-Path -LiteralPath $lcTop -PathType Leaf) { . $lcTop }
+    $natTop = Join-Path $PSScriptRoot 'launcher-native.ps1'
+    if (Test-Path -LiteralPath $natTop -PathType Leaf) { . $natTop }
 } catch { }
 
 # ---- Privacy -------------------------------------------------------------------------------------------------
@@ -131,7 +135,7 @@ function New-PrivacyContext([string[]]$GameDirs, [string[]]$Extra = @()) {
     $sorted = @($folders | Sort-Object { $_.Path.Length } -Descending)
     $byLength = @($names | Sort-Object Length -Descending)
     # What the line of a log must hold for Protect-Text to change anything in it (scripts\tester.ps1).
-    $look = '[\\/@\x1b]|in effect: |settings: |^Layer:|^Tail: |Error: preparing|endpoint|wasapi|audio: |host pads: |\{0\.0\.|dev_|pid[_&]|subsys_|largest now: |event 2004: |serial|ssid|gamertag|xuid|account|hostname|(?:user|computer|machine|network|host)[ _]?name|e-?mail|mac[ _]address|(?:[0-9a-f]{2}[:-]){5}|(?:desktop|laptop|win)-'
+    $look = '[\\/@\x1b]|in effect: |settings: |^Layer:|^Tail: |Error: preparing|endpoint|wasapi|audio: |pads: |sound: |haptics: |generic pad|playstation pad|flight stick|(?:name|pad)=|profile \d+ of |\{0\.0\.|dev_|pid[_&]|subsys_|largest now: |event 2004: |serial|ssid|gamertag|xuid|account|hostname|(?:user|computer|machine|network|host)[ _]?name|e-?mail|mac[ _]address|(?:[0-9a-f]{2}[:-]){5}|(?:desktop|laptop|win)-'
     foreach ($n in $byLength) { $look += '|' + ([regex]::Escape($n) -replace '[^\x00-\x7F]+', '[^\x00-\x7F?]+') }
     return @{ Names = $byLength; Folders = $sorted; Words = $words; Look = $look }
 }
@@ -155,13 +159,47 @@ function Protect-Text([string]$Text, $Ctx) {
         if ($t -match '(?i)endpoint|wasapi|audio: ') {
             $t = [regex]::Replace($t, '(?i)(?<=\s(?:name|endpoint)=)(?=\S)(?!<|"<unknown>")(?:"(?:[^"\\]|\\.)*(?:"|$))?.*?(?=\s[A-Za-z_]\w{2,}=|$)', '<sound device>')
         }
+        # The same names in Native's logs, where they stand in the middle of a sentence (native\crates\xiaohu-native-sound:
+        # endpoint.rs, watched.rs). The kind of device stays: "<headphones>", "<speakers>", else "<sound device>".
+        $kind = {
+            param($name)
+            if ($name -match '(?i)virtual|vb-audio|voicemeeter|steam streaming|sonar') { '<virtual sound device>' }
+            elseif ($name -match '(?i)^\W*(speakers|headphones|headset)\b') { '<' + $Matches[1].ToLowerInvariant() + '>' }
+            elseif ($name -match '(?i)nvidia high definition|amd high definition|hdmi|displayport') { '<sound of a screen>' }
+            else { '<sound device>' }
+        }
+        if ($t -match '\bsound: (.+)$' -and $t -notmatch 'host sound: ') {
+            $at = $t.Length - $Matches[1].Length
+            $says = $Matches[1]
+            # (As far as the last of these words: a name may have some of them in it.)
+            $tail = '(?= \(form | in stereo\b| takes (?:no )?sound\b| has taken no sound\b| asks for sound and )'
+            $new = [regex]::Replace($says, "^(no spatial sound on the output Windows names, |plays on (?!the output Windows names))?(?!<)(.+)$tail", { param($m)
+                    $m.Groups[1].Value + (& $kind $m.Groups[2].Value) + $(if ($m.Groups[1].Value -match '^plays on ' -and $m.Groups[2].Value -match ' instead$') { ' instead' })
+                })
+            # A line of these two files that is none we know, and not one of their own sentences, may have a name in it as well.
+            if ($new -ceq $says -and $t -match 'xiaohu_native_sound::(?:endpoint|watched)\b' -and $says -notmatch '^(?:<|plays on (?:the output Windows names|<)|no spatial sound on the output Windows names, <|the output Windows names |that is the controller''s own speaker|Windows does not tell |none of \d+ outputs |another output than |the game )') { $new = '<left out>' }
+            $t = $t.Substring(0, $at) + $new
+        }
         # A pad's name stays where it says no more than the kind of pad ("Sam's pad" does).
-        $t = [regex]::Replace($t, '(?i)(host pads: (?:dis)?connected: )(?=\S)(?!<)(.+?)(?=\s[A-Za-z_]\w{2,}=|$)', { param($m)
-                $own = @($m.Groups[2].Value -split '[^\p{L}\p{N}]+' | Where-Object { $_ -notmatch '^(?:[A-Za-z]?|\d+|8bitdo|adaptive|bluetooth|controller|deck|dualsense|dualshock|edge|elite|f[37]10|for|gamepad|hid|joystick|logitech|microsoft|nintendo|one|playstation|pro|ps[345]|series|sony|steam|switch|usb|virtual|windows|wireless|xbox|xinput)$' })
-                if ($own.Count) { $m.Groups[1].Value + '<pad>' } else { $m.Value }
-            })
+        $padName = { param($m)
+            $own = @($m.Groups[2].Value -split '[^\p{L}\p{N}]+' | Where-Object { $_ -notmatch '^(?:[A-Za-z]?|\d+|8bitdo|adaptive|bluetooth|controller|deck|dualsense|dualshock|edge|elite|f[37]10|for|gamepad|hid|joystick|logitech|microsoft|nintendo|one|playstation|pro|ps[345]|series|sony|steam|switch|usb|virtual|windows|wireless|xbox|xinput)$' })
+            if ($own.Count) { $m.Groups[1].Value + '<pad>' } else { $m.Value }
+        }
+        $t = [regex]::Replace($t, '(?i)(host pads: (?:dis)?connected: )(?=\S)(?!<)(.+?)(?=\s[A-Za-z_]\w{2,}=|$)', $padName)
+        # ... in Native's logs (native\crates\xiaohu-native-input: sdl.rs, generic.rs, playstation.rs, haptics.rs), told in the line's
+        # text, or as a field of it. An output of a pad's is a sound device.
+        $t = [regex]::Replace($t, '(?i)(\bpads: (?:(?:dis)?connected: |let go \([^)]*\): |the first input of |[0-9a-f]{4}:[0-9a-f]{4} is there[^:]*: ))(?=\S)(?!<)(.+?)(?=\s(?:id|slot|nintendo)=|$)', $padName)
+        if ($t -match '\bhaptics: ') {
+            $t = [regex]::Replace($t, '(enhancements are on for ")(?!<)(.+)(?=" and may )', { param($m) $m.Groups[1].Value + (& $kind $m.Groups[2].Value) })
+            $t = [regex]::Replace($t, '(?<=\sname=)(?=\S)(?!<)(?:"(?:[^"\\]|\\.)*(?:"|$))?.*?(?=\s[A-Za-z_]\w{2,}=|$)', { param($m) & $kind $m.Value.Trim('"') })
+        }
+        elseif ($t -match '(?i)xiaohu_native_input|generic pad|playstation pad|flight stick') {
+            $t = [regex]::Replace($t, '(?i)(\s(?:name|pad)=)(?=\S)(?!<)((?:"(?:[^"\\]|\\.)*(?:"|$))?.*?)(?=\s[A-Za-z_]\w{1,}=|$)', $padName)
+        }
+        # What a player calls a profile of theirs (native\crates\xiaohu-native-pc\src\player).
+        $t = [regex]::Replace($t, '(\bprofile \d+ of \d+ plays \()(?!<)(.*)(?=\), with its saves in )', '$1<name>')
         if ($t -match 'largest now: |event 2004: ') {
-            $size = { param($p) if ($p -match '^(?:victory|xiaohu) ') { $p } elseif ($p -match ' (\d[\d.,]* [KMGT]B(?: \(at [\d:]+\))?)$') { "another program $($Matches[1])" } else { 'another program' } }
+            $size = { param($p) if ($p -match '^(?:victory|xiaohu|xiaohu-native|nxiaohu) ') { $p } elseif ($p -match ' (\d[\d.,]* [KMGT]B(?: \(at [\d:]+\))?)$') { "another program $($Matches[1])" } else { 'another program' } }
             $t = [regex]::Replace($t, '(largest now: |event 2004: )([^;]*)', { param($m) $m.Groups[1].Value + (@($m.Groups[2].Value -split ', ' | ForEach-Object { & $size $_ }) -join ', ') })
         }
         # Fields about the player or one device of theirs. (A short number is a counter of ours.)
@@ -220,6 +258,13 @@ function Protect-Text([string]$Text, $Ctx) {
         if ($t -match '^( {11}(?:\d+x )?[\w:]+: |Pipeline (?:warning|detail): )(.+)$') {
             $lead = $Matches[1]
             if (& $slashLeft $Matches[2]) { $t = $lead + '<path in message>' }
+        }
+        # Lines of Native's logs and of its crashes.log ($Ctx.Native, set while they are read), and why it ended: what stands
+        # before the text stays, and so do places in our own source files, for a crash is found by them.
+        elseif ($Ctx.Native -and $t -match '^( {11}(?:\S+Z?\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+[\w:]+: |title said: )?|Native: +(?:ended|not started): )(.*)$') {
+            $lead = $Matches[1]; $said = $Matches[2]
+            $source = '(?<![\w\\/.-])(?:(?:xiaohu|cargo|rustup|crates|apps|native|truekeys)|[\\/]rustc)[\\/][\w\\/.@+-]*\.rs(?::\d+){0,2}(?![\w\\/])'
+            if (& $slashLeft ($said -replace $source, '')) { $t = $lead + '<path in message>' }
         }
         if ($t.StartsWith('Layer:')) {
             $t = $t -replace '[\x00-\x1f\x7f-\x9f\u2028\u2029]', ' '
@@ -3326,7 +3371,7 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
         }
         elseif ($fault -and $fault.Module -eq 'amdxc64.dll') { "the shader compiler of the card's driver crashed ($($fault.Module))" }
         elseif ($fault -and $fault.Module -eq 'nvwgf2umx.dll') { "the NVIDIA graphics driver crashed ($($fault.Module))" }
-        elseif ($fault.Code -eq '0xc0000005' -and $fault.Module -and $fault.Module -notin @('victory.exe','victory.exe','xiaohu.exe','unknown') -and $fault.Module -notmatch '^(?:victory|xiaohu|xiaohu)-image-') {
+        elseif ($fault.Code -eq '0xc0000005' -and $fault.Module -and $fault.Module -notin @('victory.exe','xiaohu.exe','xiaohu-native.exe','nxiaohu.exe','unknown') -and $fault.Module -notmatch '^(?:victory|xiaohu|xiaohu)-image-') {
             "access violation in $($fault.Module) ($($fault.Code))"
         }
         elseif ($record -and $record.Code -eq '0x8007000E') { 'ran out of memory (0x8007000E)' }
@@ -5272,6 +5317,22 @@ function Invoke-Report {
             elseif ($p -match '^(GPU fault: |Config: |Commit: |Hitches: |FrameWait: |Compiling: |Calling: |Last creation: )' -and $p.Length -gt 240) { $p.Substring(0,237) + '...' }
             elseif ($p -and $p.StartsWith('           ') -and $p.Length -gt 120) { $p.Substring(0, 117) + '...' } else { $p }
         } | Where-Object { $null -ne $_ })
+    # The second engine's part, cleaned by the same rules, and cut only after that. (Not where one log was asked for.)
+    try {
+        if (-not $Log -and (Get-Command Get-NativeReportLines -ErrorAction SilentlyContinue)) {
+            $menu = Read-VictorySettingsMap (Join-Path $repo 'victory-settings.txt')
+            $ctx.Native = $true
+            $native = @(Get-NativeReportLines $menu $repo | ForEach-Object {
+                    $p = Protect-Text $_ $ctx
+                    if ($p -and $p.Length -gt 220) { $p.Substring(0, 217) + '...' } else { $p }
+                } | Where-Object { $_ })
+            if ($native.Count) {
+                $last = @(Get-NativeLogs (Get-NativePlace $menu $repo))[0]
+                $first = $last -and (-not $path -or $last.LastWriteTime -gt (Get-Item -LiteralPath $path -ErrorAction Stop).LastWriteTime)
+                $lines = if ($first) { @($native) + '' + @('Classic, its last run:') + $lines } else { $lines + '' + $native }
+            }
+        }
+    } catch { }
     $lines | ForEach-Object { Write-Host $_ }
     # The names of the programs, for the player's eyes alone: in this window, not in the text that is sent.
     try {
@@ -5593,6 +5654,56 @@ function Test-PrivacyMask([string]$Dir) {
         $o = Protect-Text $same $ctx
         if ($o -cne $same) { throw "the mask spoiled a line: $same -> $o" }
     }
+    # Native's logs and its crashes.log: names of sound devices, pads and profiles, and paths, in each kind of line there is.
+    $ctxN = New-PrivacyContext @() @('Jane Doe', 'Jane', 'Rosebud'); $ctxN.Native = $true
+    $snd = '           2026-12-28T17:36:00.123456Z  INFO xiaohu_native_sound::endpoint: sound: '
+    $wat = '           2026-12-28T17:36:00.123456Z  WARN xiaohu_native_sound::watched: sound: '
+    $inp = '           2026-12-28T17:36:00.123456Z  WARN xiaohu_native_input::sdl: '
+    $pcl = '           2026-12-28T17:36:00.123456Z  INFO xiaohu_native_pc::x: '
+    $made = @(
+        @("${snd}Headphones (Sam's AirPods Pro) (form Headphones, 0 spatial formats): the game makes 8 channels", "${snd}<headphones> (form Headphones, 0 spatial formats): the game makes 8 channels"),
+        @("${snd}Sam's takes sound again in stereo box (form Speakers, 4 spatial formats): 7.1.4", "${snd}<sound device> (form Speakers, 4 spatial formats): 7.1.4"),
+        @("${snd}no spatial sound on the output Windows names, Sam's AirPods (form Headset) (refused)", "${snd}no spatial sound on the output Windows names, <sound device> (form Headset) (refused)"),
+        @("${snd}plays on Speakers (Sam's Realtek) in stereo", "${snd}plays on <speakers> in stereo"),
+        @("${snd}plays on CABLE Input (VB-Audio Bob) instead (form Speakers, worn on the head: false)", "${snd}plays on <virtual sound device> instead (form Speakers, worn on the head: false)"),
+        @("${wat}Bob takes sound again", "${wat}<sound device> takes sound again"),
+        @("${wat}LG TV Bob (NVIDIA High Definition Audio) takes no sound (asleep, switched off, or a program's?): another output can be chosen in Windows' sound settings", "${wat}<sound of a screen> takes no sound (asleep, switched off, or a program's?): another output can be chosen in Windows' sound settings"),
+        @("${wat}Headset (Sam's Buds) has taken no sound for 3 s, so the game plays on in silence until it does, or until Windows names another output", "${wat}<headset> has taken no sound for 3 s, so the game plays on in silence until it does, or until Windows names another output"),
+        @("${wat}Bob's asks for sound and the game's thread for it stands; the stream stays (said once)", "${wat}<sound device> asks for sound and the game's thread for it stands; the stream stays (said once)"),
+        @("${wat}some new sentence about Sam's AirPods", "${wat}<left out>"),
+        @("${inp}pads: 057E:2009 is there, but SDL does not know it as a pad, so it is not read: Sam's Switch id=3", "${inp}pads: 057E:2009 is there, but SDL does not know it as a pad, so it is not read: <pad> id=3"),
+        @("${inp}pads: disconnected: Sam's Xbox Controller slot=0", "${inp}pads: disconnected: <pad> slot=0"),
+        @("${inp}pads: connected: Bob slot=0 nintendo=false", "${inp}pads: connected: <pad> slot=0 nintendo=false"),
+        @("${inp}pads: let go (another reads it): Bob slot=1", "${inp}pads: let go (another reads it): <pad> slot=1"),
+        @("${inp}pads: the first input of Bob slot=1", "${inp}pads: the first input of <pad> slot=1"),
+        @("${inp}generic pad gone name=Sam's Stick", "${inp}generic pad gone name=<pad>"),
+        @("${inp}PlayStation pad connected path=\\?\hid#vid_054c&pid_0ce6&mi_03#8&30242f7f&0&0000#{4d1e55b2} pad=`"Sam's DualSense`" bluetooth=true", $null),
+        @("${inp}haptics: Windows audio enhancements are on for `"Speakers (Sam's DualSense)`" and may reshape the haptics: turn them off (Sound settings)", "${inp}haptics: Windows audio enhancements are on for `"<speakers>`" and may reshape the haptics: turn them off (Sound settings)"),
+        @("${inp}haptics: controller returned null mix format; retrying name=`"Headphones (Sam's DualSense)`"", "${inp}haptics: controller returned null mix format; retrying name=<headphones>"),
+        @("${pcl}profile 2 of 3 plays (Sam's (own) saves), with its saves in D:\Sam\secret", "${pcl}profile 2 of 3 plays (<name>), with its saves in D:\<path>"),
+        @("${pcl}files: Sam Placeholder/secret/x is opened anew", "${pcl}<path in message>"),
+        @('           title said: could not open Sam Placeholder/secret/x', '           title said: <path in message>'),
+        @('           Sam Placeholder\secret\x.dll+0x1234', '           <path in message>'),
+        @("           sound: Sam's AirPods takes no sound (asleep)", '           sound: <sound device> takes no sound (asleep)'),
+        @('Native:    ended: could not read Sam Placeholder/secret/x', 'Native:    ended: <path in message>'),
+        @('Native:    ended: E:\Sam\secret\nxiaohu.exe: refused', 'Native:    ended: E:\<path>: refused'))
+    foreach ($pair in $made) {
+        $o = Protect-Text $pair[0] $ctxN
+        $through = @(@($private -ne 'doe') + 'buds', 'realtek', 'own\)' | Where-Object { "$o".IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+        if ($null -eq $o -or $through.Count) { throw "of Native's came past the mask ($($through -join ', ')): $($pair[0]) -> $o" }
+        if ($null -ne $pair[1] -and $o -cne $pair[1]) { throw "of Native's masked wrongly: $($pair[0]) -> $o" }
+        if (-not [regex]::IsMatch($pair[0], $ctxN.Look, 'IgnoreCase')) { throw "the tester's look does not see: $($pair[0])" }
+    }
+    foreach ($same in @("${snd}plays on the output Windows names (worn on the head: false, another than before: false)", "${snd}the output Windows names is free again",
+            "${snd}that is the controller's own speaker: for sound from the PC's, choose those in Windows' sound settings", "${snd}none of 3 outputs has spatial sound: the game is silent until one has",
+            "${inp}pads: disconnected: Xbox Series X Controller slot=0", "${inp}pads: connected: DualSense Wireless Controller slot=0 nintendo=false", "${inp}generic pad gone name=Logitech F310",
+            "${pcl}frames: 60.0 fps, 3500 draws/frame, 12/40", "           thread 'pc-panels' panicked at xiaohu\native\crates\xiaohu-native-pc\src\panels\mod.rs:12:5:", '           at /rustc/48a229c/library/std/src/io/stdio.rs:1166:9',
+            '           nxiaohu.exe+0x4d2a1, xiaohu_native.dll+0x1f20', 'Native:    ended: the game closed itself (0xC0000005)')) {
+        $o = Protect-Text $same $ctxN
+        if ($o -cne $same) { throw "the mask spoiled a line of Native's: $same -> $o" }
+    }
+    $o = Protect-Text 'Commit:    3 GB free; largest now: nxiaohu 9.0 GB, xiaohu-native 0.1 GB, my diary 3.0 GB' $ctxN
+    if ($o -cne 'Commit:    3 GB free; largest now: nxiaohu 9.0 GB, xiaohu-native 0.1 GB, another program 3.0 GB') { throw "Native's programs by name: $o" }
     # The account has the word without its capital; a name in other letters has no short form (~1).
     $o = Protect-Text 'for Max: max=43.1 MAX_FRAMES=2' (New-PrivacyContext @() @('max'))
     if ($o -cne 'for <user>: max=43.1 MAX_FRAMES=2') { throw "a name that is a word of ours too: $o" }
@@ -5637,6 +5748,7 @@ function Test-PrivacyMask([string]$Dir) {
         $said = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
         if ($said.IndexOf($word, [StringComparison]::Ordinal) -lt 0) { throw 'the report in UTF-8 garbles a letter' }
     } finally { $script:Log = $savedLog; $script:ExtraNames = $savedNames; $script:GameDir = $savedDir }
+    Write-Host "ok: $($made.Count) lines of Native's with a sound device's, a pad's or a profile's name, or a path, do not come past it either"
     Write-Host "ok: $($lines.Count) lines made up to get a name, a path or a serial number past the mask do not"
 }
 
