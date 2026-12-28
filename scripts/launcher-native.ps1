@@ -807,6 +807,13 @@ function Test-NativeAnswer([string]$Text, $Place) {
     return $true
 }
 
+# Why its program could not even be started. What Windows' Smart App Control stops (4551) has nothing to do with the folders.
+function Get-NativeBlockedText($Exception) {
+    $e = $Exception.GetBaseException()
+    if ($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 4551) { return (Get-NativeText 'ask_smartapp') }
+    return "$(Get-NativeText 'folder_unsure') $($e.Message)"
+}
+
 # Runs `config` and looks at the answer. '' where the folders are ours, else why Native must not start.
 function Get-NativeAnswerTrouble($Psi, $Place, [int]$Seconds = 20) {
     $p = $null
@@ -817,7 +824,7 @@ function Get-NativeAnswerTrouble($Psi, $Place, [int]$Seconds = 20) {
         [void]$err.Wait(2000)
         if (-not $out.Wait(2000) -or -not (Test-NativeAnswer $out.Result $Place)) { return (Get-NativeText 'folder_unsure') }
         return ''
-    } catch { return "$(Get-NativeText 'folder_unsure') $($_.Exception.GetBaseException().Message)" }
+    } catch { return (Get-NativeBlockedText $_.Exception) }
     finally { if ($p) { $p.Dispose() } }
 }
 
@@ -1182,7 +1189,7 @@ function Get-NativeHeap([string]$VictoryExe) {
 # by a scanner so that it takes the game for running already. '' for any other reason.
 function Get-NativeScannerHint([string]$Why, [string]$Repo, [string]$Language = '') {
     if ($Why -match '(?i)os error 4551\b') { return (Get-NativeText 'ask_smartapp' @() $Language) }   # (Smart App Control's own)
-    if ($Why -match '(?i)os error (?:5|32|33|225|226)\b|\b(?:nxiaohu|xiaohu-native)\.exe\b.*os error [23]\b|running already|is infected|virus|unwanted software') { return (Get-NativeText 'scanner' @((Join-Path $Repo 'target\native')) $Language) }
+    if ($Why -match '(?i)os error (?:5|32|33|225|226)\b|(?:\b(?:nxiaohu|xiaohu-native)\.exe\b|starting the program that makes the pipelines).*os error [23]\b|running already|is infected|virus|unwanted software') { return (Get-NativeText 'scanner' @((Join-Path $Repo 'target\native')) $Language) }
     return ''
 }
 

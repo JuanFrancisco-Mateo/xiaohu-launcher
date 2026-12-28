@@ -618,6 +618,9 @@ public static class XiaohuCloudTest {
     $free = ConvertFrom-NativeHeap "victory.exe: profile `"Xiaohu`", shader heap 2048 MiB`nnxiaohu.exe: in no profile, shader heap not set (the driver's 512 MiB), dxcache dir not set (driver default); lookup `"nxiaohu.exe`""
     Test-That ((Test-NativeHeapAsk $free) -and (Test-NativeHeapAsk $free 'yes') -and -not (Test-NativeHeapAsk $free 'no') -and -not (Test-NativeHeapAsk $h1) -and -not (Test-NativeHeapAsk $h3) -and -not (Test-NativeHeapAsk $h4) -and -not (Test-NativeHeapAsk $null)) 'with the driver''s own 512 MB the player is asked before the start, and a No is kept'
     Test-That ((Get-NativeScannerHint 'starting C:\a\nxiaohu.exe: blocked (os error 4551)' $repo 'en') -ceq $NativeEnglish.ask_smartapp) 'what Smart App Control stops is said by its name'
+    Test-That ((& $hint 'starting the program that makes the pipelines: The system cannot find the file specified. (os error 2)') -and -not (& $hint 'reading the list of pipelines: not found (os error 2)')) 'the game''s program gone before the pipelines: a scanner, in words'
+    $NativeLanguage = 'en'; $sac = Get-NativeBlockedText (New-Object ComponentModel.Win32Exception(4551)); $gone = Get-NativeBlockedText (New-Object ComponentModel.Win32Exception(2)); $NativeLanguage = ''
+    Test-That ($sac -ceq $NativeEnglish.ask_smartapp -and $gone.StartsWith($NativeEnglish.folder_unsure)) 'Smart App Control does not hide behind the folders'
 
     # ---- What a virus scanner holds, and what still works behind the game ----
     $held = Join-Path $root 'held one'; Put "$held\a.txt"

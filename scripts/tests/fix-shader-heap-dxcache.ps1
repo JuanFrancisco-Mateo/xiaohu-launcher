@@ -45,6 +45,34 @@ function Start-Process { param($FilePath, $Verb, [switch]$Wait, [switch]$PassThr
     Check ($told -ieq 'nv-profile|--mb|2048|--dxcache-dir|D:\NvCache') 'a folder by name: as before'
     $told = Get-Told @('')
     Check ($told -ieq 'nv-profile|--mb|2048') 'no line: as before'
+    # The second engine: a double-click, which names nothing, sets its program too wherever it is in the folder.
+    [IO.File]::Copy("$scripts\launcher-native.ps1", "$root\scripts\launcher-native.ps1")
+    [IO.File]::WriteAllText("$root\fake.ps1", @'
+$at = $PSScriptRoot; [IO.File]::AppendAllText("$at\calls", ($args -join "|") + "`n"); $global:LASTEXITCODE = 0
+$state = @([IO.File]::ReadAllText("$at\state").Trim() -split ' ')
+if ($state[0] -eq 'none') { $global:LASTEXITCODE = 1; return }
+if ($args -contains '--mb') { if ($args -contains 'nxiaohu.exe') { if ($state[1] -eq 'deaf') { $global:LASTEXITCODE = 1 } else { [IO.File]::WriteAllText("$at\state", "2048 $($state[1])") } }; return }
+'victory.exe: profile "Xiaohu (shader heap)", matched application "victory.exe" (lookup "victory.exe"), shader heap 2048 MiB (0x80000000), dxcache dir not set (driver default), dxcache cap not set'
+if ($args -contains 'nxiaohu.exe') {
+    if ($state[1] -eq 'foreign') { 'nxiaohu.exe: profile "Some Game", matched application "nxiaohu.exe" (lookup "nxiaohu.exe"), shader heap not set (the driver''s 512 MiB), dxcache dir not set' }
+    elseif ($state[0] -eq '2048') { 'nxiaohu.exe: profile "Xiaohu (shader heap)", matched application "nxiaohu.exe" (lookup "nxiaohu.exe"), shader heap 2048 MiB (0x80000000), dxcache dir not set' }
+    else { 'nxiaohu.exe: in no profile, shader heap not set (the driver''s 512 MiB), dxcache dir not set (driver default); lookup "nxiaohu.exe"' }
+}
+'@)
+    function Get-Set([string]$State, [bool]$There, [hashtable]$More = @{}) {
+        [IO.File]::WriteAllText("$root\state", $State); [IO.File]::Delete("$root\calls"); $exe = "$root\target\native\xiaohu-native.exe"
+        if ($There) { [void][IO.Directory]::CreateDirectory((Split-Path $exe)); [IO.File]::WriteAllText($exe, 'x') } elseif ([IO.File]::Exists($exe)) { [IO.File]::Delete($exe) }
+        $global:HeapTestAdmin = $true
+        & $fix -MB 2048 -Exe "$root\fake.ps1" -NoPause @More 6> $null
+        "$LASTEXITCODE $([IO.File]::ReadAllText("$root\state").Trim()) $(@([IO.File]::ReadAllLines("$root\calls") | Where-Object { $_ -match '--mb.*nxiaohu' }).Count) $(@([IO.File]::ReadAllLines("$root\calls") | Where-Object { $_ -match 'allow' }).Count)"
+    }
+    $said = Get-Set '512 none' $true; Check ($said -ceq '0 2048 none 1 0') "a double-click sets both engines ($said)"
+    $said = Get-Set '2048 none' $true; Check ($said -ceq '0 2048 none 0 0') "what has its room is left alone ($said)"
+    $said = Get-Set 'none none' $true; Check ($said -ceq '1 none none 0 0') "without an NVIDIA driver it ends as before, and nothing is asked for Native ($said)"
+    $said = Get-Set '512 none' $false; Check ($said -ceq '0 512 none 0 0') "without Native in the folder nothing is said or set for it ($said)"
+    $said = Get-Set '512 foreign' $true; Check ($said -ceq '0 512 foreign 0 0') "another program's entry is not touched, and Classic's part counts as done ($said)"
+    $said = Get-Set '512 foreign' $true @{ Native = $true }; Check ($said -ceq '4 512 foreign 0 0') "before a start of Native that is told ($said)"
+    $said = Get-Set '512 deaf' $true @{ Native = $true }; Check ($said -ceq '4 512 deaf 1 0') "a driver that does not take it: told, not called done ($said)"
 }
 finally {
     foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $before[$n]) }

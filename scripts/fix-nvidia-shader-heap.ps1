@@ -6,7 +6,8 @@ param(
     [int]$MB = 2048,
     [string]$Exe = '',
     [switch]$AllowExistingProfile,
-    # Also for the second engine's program: only where the player starts that one. Whoever plays Classic keeps NVIDIA's entry as it is.
+    # The second engine's program gets its room as well wherever it is in this folder. With this one it is Native that is about to be
+    # played: then it is a failure (4) if only that part did not come off.
     [switch]$Native,
     [switch]$NoPause,
     # The folder for XIAOHU_NV_DXCACHE_DIR=auto, handed to the Administrator step by the one that asked for it.
@@ -193,7 +194,8 @@ function Set-NativeHeap([int]$ClassicRc = 0) {
     finally { if ($was) { try { [Console]::OutputEncoding = $was } catch { } } }
     return $false
 }
-$nativeHas = if ($Native -and (Test-Path -LiteralPath (Join-Path $repo 'target\native\xiaohu-native.exe') -PathType Leaf)) { Set-NativeHeap $applyRc } else { $null }
+# (Not where nothing could be set at all, as without an NVIDIA card: that is said below, once.)
+$nativeHas = if ($applyRc -in 0, 3 -and (Test-Path -LiteralPath (Join-Path $repo 'target\native\xiaohu-native.exe') -PathType Leaf)) { Set-NativeHeap $applyRc } else { $null }
 if ($null -ne $nativeHas) { Write-Host '' }
 
 if ($applyRc -eq 3) {
@@ -263,6 +265,6 @@ if ($parsed -and $parsed.HeapTarget -eq 'ByPath' -and ($null -eq $gotMb -or $got
 }
 
 # (4: Classic's program has it, Native's has not.)
-if ($exitCode -eq 0 -and $nativeHas -eq $false) { $exitCode = 4 }
+if ($Native -and $exitCode -eq 0 -and $nativeHas -eq $false) { $exitCode = 4 }
 Wait-ExitPause
 exit $exitCode
