@@ -52,6 +52,7 @@ use crate::host::{Host, HostList, bus_beside};
 use crate::resource::HostTexture;
 
 pub mod buffers;
+mod exposure;
 pub(crate) mod readbacks;
 
 macro_rules! once {
@@ -211,6 +212,7 @@ pub(crate) fn mapped(
             add(MAP_BUFFER, 1);
             #[cfg(feature = "diagnostics")]
             buffers::judge_read(address);
+            exposure::mapped(resource as usize);
             Some(address as *mut u8)
         }
         Err(why) => {

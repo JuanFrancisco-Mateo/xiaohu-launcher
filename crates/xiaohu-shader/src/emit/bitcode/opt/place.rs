@@ -304,7 +304,8 @@ mod tests {
     fn two_sides(steps: u32, divide: bool) -> (Shader, [usize; 4]) {
         let mut s = Shader::new(false);
         let i32t = s.t.i32;
-        let entry = s.m.new_block();
+        // key-kept: was let entry = s.m.new_block();
+        let entry = s.entry;
         let [left, right, end] = [(); 3].map(|()| s.m.new_block());
         let a = s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let one = s.m.i32(1);
@@ -365,7 +366,8 @@ mod tests {
     fn a_value_goes_down_to_its_readers_but_not_into_a_loop() {
         let mut s = Shader::new(false);
         let i32t = s.t.i32;
-        let entry = s.m.new_block();
+        // key-kept: was let entry = s.m.new_block();
+        let entry = s.entry;
         let [before, body, end] = [(); 3].map(|()| s.m.new_block());
         let a = s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let three = s.m.i32(3);

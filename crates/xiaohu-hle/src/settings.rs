@@ -221,7 +221,7 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.radeon_fast.label",
         label_fallback: "Faster on Radeon",
         about_key: "setting.radeon_fast.about",
-        about_fallback: "For AMD Radeon cards: the game's calculations use what these cards do fastest, and cards before the RX 9000 upscale with FSR 3.1, which costs less than FSR 4 but looks a little less sharp. New, and on by itself with the RX 6000, 7000 and 9000. Turn it off if something looks wrong. If the card stops or a start fails with it, it stays off by itself. Takes effect after a restart; the first start then takes longer while the shaders are prepared again.",
+        about_fallback: "For AMD Radeon cards: the game's calculations use what these cards do fastest, and cards before the RX 9000 upscale with FSR 3.1, which costs less than FSR 4 but looks a little less sharp. New, and on by itself with the RX 6000, 7000 and 9000. Turn it off if something looks wrong. If the card stops or a start fails with it, it stays off by itself. Takes effect after a restart. The first start then takes longer while the shaders are prepared again.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: 0,
         live: false,
@@ -9873,10 +9873,13 @@ mod hdr_settings_tests {
     /// startup, so any option variable that entered the warm manifest's identity
     /// would discard `warm-map.bin` on the next start. Every start option keeps
     /// the warm manifest except hardware ray tracing, which changes translated
-    /// shaders and pipelines; an option added later must be classified here.
+    /// shaders and pipelines, and the calmer indoor light, which takes another build
+    /// of one replacement and so another pipeline; an option added later must be
+    /// classified here.
     #[test]
     fn every_start_variable_is_classified_for_the_warm_manifest() {
-        const IN_THE_IDENTITY: [&str; 2] = ["XIAOHU_HW_RT", "VICTORY_HW_RT"];
+        const IN_THE_IDENTITY: [&str; 4] =
+            ["XIAOHU_HW_RT", "VICTORY_HW_RT", "XIAOHU_GI_HOLD", "VICTORY_GI_HOLD"];
         let mut vars = Vec::new();
         for def in super::EXTRAS {
             vars.push(def.victory_var);

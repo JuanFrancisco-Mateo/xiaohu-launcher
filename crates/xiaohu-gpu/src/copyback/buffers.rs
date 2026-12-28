@@ -328,6 +328,19 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
     made
 }
 
+/// Where the texel of texture `resource` lies, if it is one of four 32-bit floats alone, and has
+/// a buffer.
+pub(super) fn one_float4(resource: usize) -> Option<usize> {
+    let kepts = kept();
+    let k = kepts.by_resource.get(&resource)?;
+    let f = &k.footprint.Footprint;
+    (f.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT
+        && (f.Width, f.Height, f.Depth) == (1, 1, 1)
+        && k.footprint.Offset == 0
+        && k.size >= 16)
+        .then_some(k.data)
+}
+
 fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
     if !crate::resource::is_resource(this) {

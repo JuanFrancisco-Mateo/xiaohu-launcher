@@ -4891,8 +4891,14 @@ mod tests {
         }
         for file in ["foliage_mesh_common.hlsli", "gbuf_foliage_mesh_common.hlsli", "foliage_mesh_short.hlsli"] {
             let text = std::fs::read_to_string(dir.join(file)).expect(file);
-            assert!(text.contains("linearIdx / divisor") && text.contains("linearIdx % divisor"), "{file}");
-            assert!(!text.contains("if (int(packedIndir) > -1)"), "{file}: the branch the division stood in");
+            let [whole, rest] = ["linearIdx / divisor", "linearIdx % divisor"].map(|division| {
+                assert_eq!(text.matches(division).count(), 1, "{file}: {division}");
+                text.find(division).unwrap()
+            });
+            // The divisions stand together, with nothing but the choice of a zero between them, and
+            // ahead of the entry's own branch where there is one (the short form picks in it).
+            assert!(whole < rest && !text[whole..rest].contains(['{', '}']), "{file}");
+            assert!(text.find("if (int(packedIndir) > -1)").is_none_or(|branch| rest < branch), "{file}");
         }
     }
 

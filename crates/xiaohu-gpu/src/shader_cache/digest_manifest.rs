@@ -524,7 +524,8 @@ pub fn sources_digest_of_tree(root: &Path) -> Result<[u8; 32], String> {
             return Err(format!("that release has another {name}: its cache keys cannot be made here"));
         }
     }
-    Ok(super::sources_digest_from(texts.iter().map(String::as_str)))
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    Ok(super::sources_digest_from(super::key_sources_of(&texts).iter().map(|s| &**s)))
 }
 
 #[allow(clippy::too_many_arguments)]

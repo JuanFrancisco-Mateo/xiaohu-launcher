@@ -642,7 +642,7 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
             hasher.update(b"\n");
         }
 
-        for src in xiaohu_shader::sources() {
+        for src in xiaohu_gpu::shader_cache::key_sources() {
             hasher.update(src.as_bytes());
             hasher.update(b"\0");
         }
@@ -964,6 +964,8 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
         "VICTORY_SHADER_PLAIN_BRANCH",
         "XIAOHU_USER_TABLE_HOT",
         "XIAOHU_MESH_FLAT",
+        "XIAOHU_WIRE_SHADOWS",
+        "VICTORY_WIRE_SHADOWS",
     ];
 
     for &sw in xiaohu_shader::SWITCHES.iter().chain(extra_switches.iter()) {
@@ -981,6 +983,12 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
     // Only where it is on: a name hashed when unset would change the key on every PC.
     if hot {
         hasher.update(b"user_table_hot=1\n");
+    }
+    // One program goes by it (`by_hash::WIRE_SHADOWS`), on where nobody asks.
+    let wires = [get("XIAOHU_WIRE_SHADOWS"), get("VICTORY_WIRE_SHADOWS")];
+    let wires = wires.into_iter().flatten().find(|v| !v.trim().is_empty());
+    if wires.is_some_and(|v| xiaohu_core::switch::on_off(xiaohu_core::switch::unquoted(&v)) == Some(false)) {
+        hasher.update(b"wire_shadows=0\n");
     }
     let shift_words = get("XIAOHU_SHIFT_WORDS").is_some();
     if shift_words {

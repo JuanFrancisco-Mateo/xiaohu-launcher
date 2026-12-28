@@ -17282,8 +17282,12 @@ impl State {
                 "dispatch: more than 65,535 groups in a dimension, past D3D12's limit, cut to 65,535"
             );
         }
-        // (Nothing on a host that is no Intel adapter's; two programs' dispatches on one.)
+        // (The dispatches of the few programs that weigh the exposure.)
         if !static_meta_on || p.static_meta.needs_exposure_check {
+            if p.stages.first().is_some_and(|s| crate::barriers::sums_left_out(&s.shader.hash)) {
+                list.draw_counts.dropped();
+                return;
+            }
             for stage in &p.stages {
                 crate::barriers::exposure_wait(list, &stage.shader.hash);
             }

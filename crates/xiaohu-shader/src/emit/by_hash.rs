@@ -75,6 +75,26 @@ fn low_light_history_rules(len: usize, fnv: u64, on: bool) -> impl Iterator<Item
     LOW_LIGHT_HISTORY.iter().filter(move |r| on && r.len == len && r.fnv == fnv)
 }
 
+// key-kept: new {
+/// The shadows of wires in the sun's maps, turned to the sun and at least a point wide: see the file.
+const WIRE_SHADOWS: &[Code] = include!("by_hash/wire_shadows.rs");
+
+/// Whether the program of [`WIRE_SHADOWS`] is translated with its rule: on, unless
+/// `XIAOHU_WIRE_SHADOWS` (or `VICTORY_WIRE_SHADOWS`) is an off word. No other program depends on it.
+fn wire_shadows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_WIRE_SHADOWS", "VICTORY_WIRE_SHADOWS") != Some(false)
+    })
+}
+
+/// The rules of [`WIRE_SHADOWS`] for the program whose code has `len` bytes and [`code_key`] `fnv`,
+/// if `on`.
+fn wire_shadow_rules(len: usize, fnv: u64, on: bool) -> impl Iterator<Item = &'static Code> {
+    WIRE_SHADOWS.iter().filter(move |r| on && r.len == len && r.fnv == fnv)
+}
+
+// key-kept: }
 /// The two translated programs that write the ray-traced lamp shadows' atlas, in the byte the seven
 /// replacements of that path keep in their `linear-atlas/` builds: see the file.
 const SHADOW_ATLAS: &[Code] = include!("by_hash/shadow_atlas.rs");
@@ -235,6 +255,9 @@ fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Cod
         .filter(move |r| reflection_fade || (r.len, r.fnv) != REFLECTION_FADE_KEY)
         .filter(move |r| r.len == len && r.fnv == fnv)
         .chain(low_light_history_rules(len, fnv, low_light_history()))
+        // key-kept: new {
+        .chain(wire_shadow_rules(len, fnv, wire_shadows()))
+        // key-kept: }
         .chain(shadow_atlas_rules(len, fnv, linear_shadow_atlas()))
 }
 
@@ -1990,6 +2013,41 @@ mod tests {
         assert!(CODE.iter().all(|r| (r.len, r.fnv) != (there.len, there.fnv)));
     }
 
+    // key-kept: new {
+    /// The switch adds one rule to one program and nothing to any other. What it leaves for the
+    /// code after it: the map's matrix in `s[4:19]`, and the place moved in `v3`, `v2` and `v1`.
+    #[test]
+    fn a_wires_shadow_faces_the_sun_and_covers_a_point() {
+        let [rule] = WIRE_SHADOWS else { panic!("one stretch") };
+        assert!(rule.every_host && rule.to <= rule.len);
+        assert!(rule.words.len() * 4 <= rule.to - rule.from);
+        let code: Vec<u8> =
+            rule.words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> =
+            crate::gfx10::decode(&code).unwrap().iter().map(|i| i.text(true)).collect();
+        assert_eq!(text.len(), 31, "{text:#?}");
+        assert!(text[0].starts_with("s_buffer_load_dwordx16 s[4:19], s[4:7]"), "{}", text[0]);
+        // Half a point of a map of 640, a hundredth over; and where it is not asked for.
+        assert!(rule.words.contains(&0x3ACE_D917) && rule.words.contains(&0.1f32.to_bits()));
+        assert!((f32::from_bits(0x3ACE_D917) * 640.0 - 1.01).abs() < 1e-3);
+        assert_eq!(
+            text[27..],
+            ["v_fmac_f32 v3, v6, v4", "v_fmac_f32 v2, v7, v4", "v_fmac_f32 v1, v8, v4", "s_endpgm"]
+        );
+        for (on, rules) in [(true, 1), (false, 0)] {
+            assert_eq!(wire_shadow_rules(rule.len, rule.fnv, on).count(), rules);
+            assert_eq!(wire_shadow_rules(rule.len, rule.fnv ^ 1, on).count(), 0);
+        }
+        // Nor to any program of another rule, nor to any other of its own length.
+        let others = CODE.iter().chain(LOW_LIGHT_HISTORY).chain(SHADOW_ATLAS).chain(REFLECTION_CACHE);
+        let others = others.chain(&SUN_TILE_PACK_CODE).map(|r| (r.len, r.fnv));
+        let made_up = (0..20_000u32).map(|i| (rule.len, code_key(&i.to_le_bytes())));
+        for (len, fnv) in others.chain(made_up) {
+            assert_eq!(wire_shadow_rules(len, fnv, true).count(), 0, "{len} {fnv:#x}");
+        }
+    }
+
+    // key-kept: }
     /// The two writers of the lamp shadows' atlas store `round(63 v) << 2 | (3 - class)`: what the
     /// words say, that they fill their places whole, and that no other rule meets them.
     #[test]

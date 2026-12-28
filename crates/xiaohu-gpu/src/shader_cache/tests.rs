@@ -117,6 +117,8 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
         "XIAOHU_WIDE_JOINS_ANY_GROUP",
         "XIAOHU_LOW_LIGHT_HISTORY",
         "VICTORY_LOW_LIGHT_HISTORY",
+        "XIAOHU_WIRE_SHADOWS",
+        "VICTORY_WIRE_SHADOWS",
     ];
     let got = collect_extra_switches(&names, |name| match name {
         "XIAOHU_SHADER_OPT" => Some(OsString::from("0")),
@@ -139,12 +141,16 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
         "XIAOHU_WIDE_JOINS_ANY_GROUP" => Some(OsString::from("1")),
         "XIAOHU_LOW_LIGHT_HISTORY" => Some(OsString::from("1")),
         "VICTORY_LOW_LIGHT_HISTORY" => Some(OsString::from("1")),
+        "XIAOHU_WIRE_SHADOWS" => Some(OsString::from("0")),
+        "VICTORY_WIRE_SHADOWS" => Some(OsString::from("0")),
         "XIAOHU_NAN_SCRUB" => Some(OsString::from("")),
         _ => None,
     });
     assert!(xiaohu_shader::SWITCHES.contains(&"XIAOHU_WIDE_JOINS_ANY_GROUP"));
     assert!(xiaohu_shader::SWITCHES.contains(&"XIAOHU_LOW_LIGHT_HISTORY"));
     assert!(xiaohu_shader::SWITCHES.contains(&"VICTORY_LOW_LIGHT_HISTORY"));
+    assert!(xiaohu_shader::SWITCHES.contains(&"XIAOHU_WIRE_SHADOWS"));
+    assert!(xiaohu_shader::SWITCHES.contains(&"VICTORY_WIRE_SHADOWS"));
     assert_eq!(got.len(), 1);
     assert_eq!(got.get("XIAOHU_NAN_SCRUB").map(Vec::as_slice), Some(&[][..]));
     assert!(!got.contains_key("XIAOHU_WIDE_JOINS_ANY_GROUP"));
@@ -1764,4 +1770,55 @@ fn a_list_that_still_names_the_old_translation_is_found_out() {
         flush_writer();
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 3.10.1 after 3.10.0: the key of every prepared shader begins with the same digest, and what is
+/// told apart behind it (settings, the program, its own rules) did not change but for the program
+/// of `by_hash::WIRE_SHADOWS`. (This fails with the next change to the translator, which wants
+/// new keys: then take the marks and the two digests out, and this with them.)
+#[test]
+fn the_shaders_prepared_by_3_10_0_are_kept() {
+    let printed = "39fbc974ee1ec9745a9873408ead3fc839b485968f8b3d556d078f009d97e99e";
+    assert_eq!(current_shader_sources_digest_hex(), printed);
+    let sources = xiaohu_shader::sources();
+    assert_eq!(sources_digest_from(sources.iter().copied()), SOURCES_KEYED_AS_KEPT);
+    assert_eq!(key_sources().len(), sources.len());
+    assert!(key_sources().iter().all(|s| !s.contains("key-kept") && !s.contains("WIRE_SHADOWS")));
+    let changed = key_sources().iter().zip(sources).filter(|(key, own)| ***key != ***own).count();
+    assert_eq!(changed, 3, "lib.rs, emit/by_hash.rs and emit/bitcode/opt/place.rs");
+}
+
+#[test]
+fn any_other_change_to_the_translator_makes_its_own_keys() {
+    let sources = xiaohu_shader::sources();
+    for i in 0..sources.len() {
+        let edited = format!("{} ", sources[i]);
+        let mut all = sources.to_vec();
+        all[i] = &edited;
+        let keys = key_sources_of(&all);
+        assert!(keys.iter().zip(&all).all(|(key, own)| **key == **own), "{i}");
+    }
+}
+
+#[test]
+fn marks_give_the_text_from_before() {
+    let now = "a\n    // key-kept: new {\n    b\n    // key-kept: }\n  // key-kept: was c = 1;\n  c = 2;\nd";
+    assert_eq!(without_marks(now), "a\n  c = 1;\nd");
+    assert!(matches!(without_marks("a\nb\n"), Cow::Borrowed("a\nb\n")));
+}
+
+/// The switch of the wires' shadows is in the key of their program alone, whatever it says.
+#[test]
+fn the_wires_switch_is_in_no_other_programs_key() {
+    let with = |value: Option<&str>| {
+        let extra = collect_extra_switches(xiaohu_shader::SWITCHES, |name| {
+            value.filter(|_| name.ends_with("_WIRE_SHADOWS")).map(OsString::from)
+        });
+        build_digest_from(&BuildKeyInputs {
+            sources_digest: sources_digest(),
+            settings: base_settings(&extra),
+        })
+    };
+    assert_eq!(with(None), with(Some("0")));
+    assert_eq!(with(None), with(Some("1")));
 }

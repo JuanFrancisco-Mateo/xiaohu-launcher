@@ -1500,10 +1500,7 @@ impl StaticDispatchMeta {
         };
         let tess_domain_mesh = mesh && stages.iter().any(|s| s.shader.is_tess_domain_mesh());
         let needs_exposure_check = compute
-            && stages.iter().any(|s| {
-                s.shader.hash.eq_ignore_ascii_case(crate::barriers::EXPOSURE_SUMS)
-                    || s.shader.hash.eq_ignore_ascii_case(crate::barriers::EXPOSURE_METERS)
-            });
+            && stages.iter().any(|s| crate::barriers::weighs_exposure(&s.shader.hash));
         let window_mask = !compute
             && stages
                 .iter()

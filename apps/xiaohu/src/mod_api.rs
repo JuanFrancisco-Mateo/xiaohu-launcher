@@ -18,6 +18,11 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use xiaohu_core::mod_api::*;
 use xiaohu_hle::modules::gameinput::held;
 
+/// Whether a scene of the replay editor sets the hour and the weather now.
+pub fn scene_holds_sky() -> bool {
+    scene::holds_sky()
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Api {

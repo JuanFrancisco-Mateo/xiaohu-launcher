@@ -991,6 +991,8 @@ const IN_WORLD: Duration = Duration::from_secs(3);
 struct Scene {
     name: Option<String>,
     sky: Sky,
+    /// A scene of the replay editor has its own hour and weather: ours are not looked after.
+    rests: Rests,
     /// `READY` or `VOID` was said.
     said: bool,
     /// So often the idle camera was sent away.
@@ -1008,6 +1010,40 @@ struct Scene {
     /// What was last said of the gun in hand, and how often.
     gun_was: Option<[bool; 3]>,
     gun_said: u32,
+}
+
+/// Whether the bench's sky waits while a scene of the replay editor has its own.
+///
+/// Both set it otherwise: the scene in every tick, the bench four times a second and after it, so
+/// that one picture in every 0.27 s was of the bench's hour. With dusk in the scene and noon here
+/// that was a white flash, and a film that met such a picture kept it.
+/// `XIAOHU_TEST_SKY_RESTS=0`: as before, to compare.
+struct Rests {
+    asked: bool,
+    now: bool,
+    times: u32,
+}
+
+impl Rests {
+    fn new(asked: bool) -> Self {
+        Self { asked, now: false, times: 0 }
+    }
+
+    /// Whether to leave the sky alone in this tick, `held` being that a scene has it.
+    fn tick(&mut self, held: bool, say: &mut dyn FnMut(String)) -> bool {
+        let rests = self.asked && held;
+        if rests && !self.now {
+            self.times += 1;
+            if self.times.is_power_of_two() {
+                say(format!(
+                    "test scene: a scene of the editor has the sky, ours rests, {} times",
+                    self.times
+                ));
+            }
+        }
+        self.now = rests;
+        rests
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1241,7 +1277,9 @@ impl Scene {
         if !course.in_world(now, IN_WORLD) || title.player().is_none() {
             return;
         }
-        self.sky.tick(now, title, say);
+        if !self.rests.tick(crate::mod_api::scene_holds_sky(), say) {
+            self.sky.tick(now, title, say);
+        }
         if course.over() && self.armed < 3 {
             self.arm(now, title, say);
         }
@@ -1445,6 +1483,7 @@ pub unsafe fn install(hash: &str, base: usize) {
         scene: Scene {
             name: scene,
             sky: Sky::new(sky),
+            rests: Rests::new(std::env::var("XIAOHU_TEST_SKY_RESTS").as_deref().map(str::trim) != Ok("0")),
             said: false,
             idled: 0,
             arms,
@@ -1478,6 +1517,23 @@ pub unsafe fn install(hash: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_benchs_sky_rests_while_a_scene_has_its_own() {
+        let mut log = Vec::new();
+        let mut rests = Rests::new(true);
+        let held = [false, true, true, true, false, false, true, false, true];
+        let left: Vec<bool> = held
+            .iter()
+            .map(|&h| rests.tick(h, &mut |line| log.push(line)))
+            .collect();
+        assert_eq!(left, held);
+        assert_eq!(log.len(), 2, "said at the first and the second scene: {log:?}");
+
+        let mut as_before = Rests::new(false);
+        assert!(held.iter().all(|&h| !as_before.tick(h, &mut |line| log.push(line))));
+        assert_eq!(log.len(), 2);
+    }
 
     #[test]
     fn the_switch_takes_the_city_or_points() {

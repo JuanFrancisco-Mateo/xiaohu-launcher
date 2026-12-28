@@ -201,10 +201,16 @@ pub fn manifest_sources() -> &'static [&'static str] {
             include_str!("emit/by_hash/reflection_cache.rs"),
             include_str!("emit/by_hash/rounded_point_samples.rs"),
             include_str!("emit/by_hash/rules.rs"),
+            // key-kept: new {
+            include_str!("emit/by_hash/shadow_atlas.rs"),
+            // key-kept: }
             include_str!("emit/by_hash/stripped_gone.rs"),
             include_str!("emit/by_hash/tile_balance_clamp.rs"),
             include_str!("emit/by_hash/whole.rs"),
             include_str!("emit/by_hash/whole_records.rs"),
+            // key-kept: new {
+            include_str!("emit/by_hash/wire_shadows.rs"),
+            // key-kept: }
         ];
         sources()
             .iter()
@@ -280,6 +286,10 @@ pub const SWITCHES: &[&str] = &[
     "XIAOHU_LOOP_REPORT",
     "XIAOHU_LOW_LIGHT_HISTORY",
     "VICTORY_LOW_LIGHT_HISTORY",
+    // key-kept: new {
+    "XIAOHU_WIRE_SHADOWS",
+    "VICTORY_WIRE_SHADOWS",
+    // key-kept: }
     "XIAOHU_MESH_EDGE_FLAGS",
     "XIAOHU_MESH_FOLD",
     "VICTORY_MESH_FOLD",

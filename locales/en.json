@@ -731,7 +731,7 @@
     "setting.pom_quality.label": "Parallax occlusion quality",
     "setting.ps_input.about": "How a DualSense or DualShock 4 is read. Auto: directly, unless Windows already lists an Xbox controller. Direct: always, beside Xbox controllers. As an Xbox controller: only through Steam Input or DS4Windows; trigger effects and light bar are then theirs. If every press counts twice, choose Auto.",
     "setting.ps_input.label": "PlayStation controller input",
-    "setting.radeon_fast.about": "For AMD Radeon cards: the game's calculations use what these cards do fastest, and cards before the RX 9000 upscale with FSR 3.1, which costs less than FSR 4 but looks a little less sharp. New, and on by itself with the RX 6000, 7000 and 9000. Turn it off if something looks wrong. If the card stops or a start fails with it, it stays off by itself. Takes effect after a restart; the first start then takes longer while the shaders are prepared again.",
+    "setting.radeon_fast.about": "For AMD Radeon cards: the game's calculations use what these cards do fastest, and cards before the RX 9000 upscale with FSR 3.1, which costs less than FSR 4 but looks a little less sharp. New, and on by itself with the RX 6000, 7000 and 9000. Turn it off if something looks wrong. If the card stops or a start fails with it, it stays off by itself. Takes effect after a restart. The first start then takes longer while the shaders are prepared again.",
     "setting.radeon_fast.label": "Faster on Radeon",
     "setting.ray_tracing.about": "Hardware-accelerated DXR ray tracing on supported GPUs. On by default on NVIDIA RTX 50 cards, off elsewhere; saved to victory-settings.txt and settings.ini and takes effect at next start.",
     "setting.ray_tracing.label": "Ray Tracing (HW DXR)",

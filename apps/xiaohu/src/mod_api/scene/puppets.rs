@@ -1443,6 +1443,9 @@ impl SceneLeaseManager {
         // 6. Apply latest staged frame (root transforms, seating, calendar, weather).
         let shown = lease.staged.as_ref().map_or(0, |staged| staged.sample_serial);
         if let Some(staged) = lease.staged.as_ref() {
+            if staged.calendar.is_some() || staged.weather.is_some() {
+                super::sky_is_written();
+            }
             if let Some(cal) = staged.calendar {
                 if lease.saved_calendar.is_none() {
                     let orig = unsafe { snapshot::read_calendar_best_effort(base) };

@@ -223,6 +223,22 @@ pub fn is_world_ready() -> bool {
 /// Ticks of the scene's script, one a frame.
 static SCRIPT_TICKS: AtomicU64 = AtomicU64::new(0);
 
+/// The tick a scene last wrote its hour or weather in, by [`SCRIPT_TICKS`]; 0: none did.
+static SKY_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+fn sky_is_written() {
+    SKY_WRITTEN.store(SCRIPT_TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+/// Whether a scene has the hour and the weather now: it writes them in every tick of its script.
+pub(super) fn holds_sky() -> bool {
+    holds_sky_at(SKY_WRITTEN.load(Ordering::Relaxed), SCRIPT_TICKS.load(Ordering::Relaxed))
+}
+
+fn holds_sky_at(written: u64, now: u64) -> bool {
+    written != 0 && written == now
+}
+
 /// How often the scene's script has run; nothing where none does or the title loads.
 pub(super) fn script_ticks() -> Option<u64> {
     let ticks = SCRIPT_TICKS.load(Ordering::Relaxed);
@@ -493,6 +509,7 @@ pub fn on_detach() {
     publish_world_ready(0, Err(WorldNotReadyReason::NotInstalled));
     super::set_scene_capabilities(0);
     SCRIPT_TICKS.store(0, Ordering::Relaxed);
+    SKY_WRITTEN.store(0, Ordering::Relaxed);
     PLAYER_DEAD.store(false, Ordering::Release);
     IMAGE_BASE.store(0, Ordering::Release);
     clip_play::on_detach();
@@ -1529,6 +1546,14 @@ unsafe extern "C" fn on_script_tick(regs: *mut Regs) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scene_has_the_sky_in_the_ticks_it_writes_it_and_no_longer() {
+        assert!(!holds_sky_at(0, 0), "no script ran yet");
+        assert!(!holds_sky_at(0, 7), "no scene wrote");
+        assert!(holds_sky_at(7, 7));
+        assert!(!holds_sky_at(7, 8), "the scene is over");
+    }
 
     fn good_sample(epoch: u64, ingame_ticks: u64) -> WorldReadySample {
         WorldReadySample {

@@ -2021,7 +2021,7 @@ function Get-SelfTestSchemaFixture {
       "id": "radeon_fast", "page": "xiaohu", "section": "visual",
       "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
       "label_key": "setting.radeon_fast.label", "label_fallback": "Faster on Radeon",
-      "about_key": "setting.radeon_fast.about", "about_fallback": "For AMD Radeon cards: the game's calculations use what these cards do fastest, and cards before the RX 9000 upscale with FSR 3.1, which costs less than FSR 4 but looks a little less sharp. New, and on by itself with the RX 6000, 7000 and 9000. Turn it off if something looks wrong. If the card stops or a start fails with it, it stays off by itself. Takes effect after a restart; the first start then takes longer while the shaders are prepared again.",
+      "about_key": "setting.radeon_fast.about", "about_fallback": "For AMD Radeon cards: the game's calculations use what these cards do fastest, and cards before the RX 9000 upscale with FSR 3.1, which costs less than FSR 4 but looks a little less sharp. New, and on by itself with the RX 6000, 7000 and 9000. Turn it off if something looks wrong. If the card stops or a start fails with it, it stays off by itself. Takes effect after a restart. The first start then takes longer while the shaders are prepared again.",
       "key": "XIAOHU_RADEON_FAST", "read_keys": ["XIAOHU_RADEON_FAST", "VICTORY_RADEON_FAST"],
       "kind": "toggle", "default": "off", "restart_needed": true,
       "values": [

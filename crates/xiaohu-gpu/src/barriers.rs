@@ -4495,6 +4495,53 @@ pub(crate) const EXPOSURE_SUMS: &str = "214cae4f6e1ef745";
 #[allow(dead_code)]
 pub(crate) const EXPOSURE_CLEARS: &str = "d511f57ab09c0a90";
 
+/// The same two of the title's other way to weigh the picture, without depth: the sums
+/// (one buffer) and their meter. By their code, which has the same two gaps; not seen in a run.
+const EXPOSURE_SUMS_FLAT: &str = "bf7d40e70aecfd3f";
+const EXPOSURE_METERS_FLAT: &str = "647d1f745d5a8a3a";
+
+fn sums_exposure(hash: &str) -> bool {
+    hash.eq_ignore_ascii_case(EXPOSURE_SUMS) || hash.eq_ignore_ascii_case(EXPOSURE_SUMS_FLAT)
+}
+
+fn meters_exposure(hash: &str) -> bool {
+    hash.eq_ignore_ascii_case(EXPOSURE_METERS) || hash.eq_ignore_ascii_case(EXPOSURE_METERS_FLAT)
+}
+
+/// Whether [`exposure_wait`] has anything to do ahead of the program `hash` on some card.
+pub(crate) fn weighs_exposure(hash: &str) -> bool {
+    sums_exposure(hash) || meters_exposure(hash)
+}
+
+/// For tests (`XIAOHU_TEST_EXPOSURE_EMPTY=<seconds>`): whether the dispatch of `hash` is left
+/// out because it sums the exposure's histograms and an empty stretch runs. The histograms are
+/// then as a card leaves them that clears them behind the sums. Full and empty stretches of so
+/// many seconds take turns, a full one first.
+pub(crate) fn sums_left_out(hash: &str) -> bool {
+    static SECONDS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(seconds) = *SECONDS.get_or_init(|| {
+        let seconds = std::env::var("XIAOHU_TEST_EXPOSURE_EMPTY").ok()?.trim().parse().ok().filter(|s| *s > 0)?;
+        tracing::warn!(seconds, "exposure: its sums are left out by turns, a TEST (XIAOHU_TEST_EXPOSURE_EMPTY)");
+        Some(seconds)
+    }) else {
+        return false;
+    };
+    if !sums_exposure(hash) {
+        return false;
+    }
+    let empty = empty_stretch(FIRST.get_or_init(std::time::Instant::now).elapsed().as_secs(), seconds);
+    if WAS.swap(empty, std::sync::atomic::Ordering::Relaxed) != empty {
+        tracing::info!(frame = crate::frame::current(), empty, "exposure: the test's histograms");
+    }
+    empty
+}
+
+fn empty_stretch(since_first: u64, seconds: u64) -> bool {
+    since_first / seconds.max(1) % 2 == 1
+}
+
 /// The wait ahead of a dispatch of [`EXPOSURE_SUMS`]: compute work that stores through
 /// unordered access is done before compute work that reads or stores through it starts.
 /// What a UAV barrier of no one resource says, for the compute stage only: nothing of
@@ -4505,8 +4552,8 @@ pub(crate) const EXPOSURE_WAIT: Global = Global {
     access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
 };
 
-/// `XIAOHU_EXPOSURE_WAIT` (alias `VICTORY_EXPOSURE_WAIT`) as asked: `1` on, `0` off, unset by
-/// the host ([`exposure_waits`]).
+/// `XIAOHU_EXPOSURE_WAIT` (alias `VICTORY_EXPOSURE_WAIT`) as asked: `1` on with the wide form
+/// on any card ([`exposure_flushes`]), `0` off, unset by the host ([`exposure_waits`]).
 fn exposure_wait_asked() -> Option<bool> {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
@@ -4516,12 +4563,15 @@ fn exposure_wait_asked() -> Option<bool> {
     })
 }
 
-/// Whether a dispatch of the compute program `hash` gets [`EXPOSURE_WAIT`] ahead of it:
-/// [`EXPOSURE_SUMS`] only, on an Intel adapter (`intel`: `crate::host::is_intel_vendor`,
-/// under Windows and under Wine alike) unless `XIAOHU_EXPOSURE_WAIT` (`asked`) says
-/// otherwise. On any other host with the variable unset: never.
+/// Whether a dispatch of the compute program `hash` gets [`EXPOSURE_WAIT`] ahead of it, on
+/// every card unless `XIAOHU_EXPOSURE_WAIT=0` (`asked`): [`EXPOSURE_SUMS`], and on a card that
+/// is not Intel's (`intel`: `crate::host::is_intel_vendor`) with the variable unset
+/// [`EXPOSURE_METERS`] too, which reads through unordered access what the sums stored behind a
+/// barrier of the title's that names reads alone. (Intel's cards have what was measured on
+/// them, and `1` what it always meant.)
 fn exposure_waits(asked: Option<bool>, intel: bool, hash: &str) -> bool {
-    asked.unwrap_or(intel) && hash.eq_ignore_ascii_case(EXPOSURE_SUMS)
+    asked.unwrap_or(true)
+        && (sums_exposure(hash) || (asked.is_none() && !intel && meters_exposure(hash)))
 }
 
 /// The title's compute program that meters the exposure from the histograms' sums.
@@ -4539,8 +4589,7 @@ pub(crate) const EXPOSURE_FLUSH: Global =
 /// `crate::host::is_intel`) unless `XIAOHU_EXPOSURE_WAIT` (`asked`) says otherwise. Under
 /// Wine (ANV) [`EXPOSURE_WAIT`] alone is used.
 fn exposure_flushes(asked: Option<bool>, intel_windows: bool, hash: &str) -> bool {
-    asked.unwrap_or(intel_windows)
-        && (hash.eq_ignore_ascii_case(EXPOSURE_SUMS) || hash.eq_ignore_ascii_case(EXPOSURE_METERS))
+    asked.unwrap_or(intel_windows) && weighs_exposure(hash)
 }
 
 /// The barriers ahead of a dispatch of the compute program `hash`: [`EXPOSURE_FLUSH`] where
@@ -4580,6 +4629,10 @@ fn exposure_flush(list: &HostList, barriers: &[Global]) {
 /// exposure runs away and everything but the HUD turns white, usually from a scene cut on
 /// (observed on Arc B580 under both Windows and Linux/ANV). A compute-stage unordered-access
 /// barrier ahead of [`EXPOSURE_SUMS`] prevents the overlap (about one barrier per frame).
+///
+/// No maker's card is told an order there, so none is left to its luck: with nothing counted the
+/// meter says 0, and the title answers with the most exposure it allows. (A player's RX 9060 XT
+/// showed that picture, white from a scene cut on; that this was its cause is not proven.)
 pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     let barriers = exposure_barriers(
         exposure_wait_asked(),
@@ -4595,12 +4648,12 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
-        list.note_op(|| format!("wait (ours, before the exposure histograms' sums): global {}", EXPOSURE_WAIT.text()));
+        list.note_op(|| format!("wait (ours, before the exposure histograms' sums or the meter): global {}", EXPOSURE_WAIT.text()));
         other_barrier(list);
     }
     // (With device-removed data on: the report names this barrier as the layer's.)
     #[cfg(not(feature = "diagnostics"))]
-    list.note_own("layer: wait before the exposure histograms' sums (XIAOHU_EXPOSURE_WAIT)");
+    list.note_own("layer: wait before the exposure histograms' sums or the meter (XIAOHU_EXPOSURE_WAIT)");
     record(&list.list7, &[EXPOSURE_WAIT], &[]);
     dirty_stages::observe_global(list, EXPOSURE_WAIT);
     drop_covered::barrier(list, &[EXPOSURE_WAIT], &[]);
@@ -9012,13 +9065,18 @@ mod tests {
         assert_ne!(after.access[0] & ACCESS_RTAS_WRITE, 0);
     }
 
-    /// The wait is ahead of the one program, on an Intel adapter, unless asked otherwise.
+    /// The wait is ahead of the sums on every card, unless asked otherwise, and ahead of the
+    /// meter on those that are not Intel's.
     #[test]
-    fn exposure_wait_is_for_one_program_on_intel_adapters() {
-        // Unset: by the adapter's vendor.
-        assert!(exposure_waits(None, true, EXPOSURE_SUMS));
-        assert!(exposure_waits(None, true, "214CAE4F6E1EF745"));
-        assert!(!exposure_waits(None, false, EXPOSURE_SUMS));
+    fn exposure_wait_is_for_the_sums_on_every_card() {
+        // Unset: on, whoever made the card.
+        for intel in [true, false] {
+            assert!(exposure_waits(None, intel, EXPOSURE_SUMS));
+            assert!(exposure_waits(None, intel, "214CAE4F6E1EF745"));
+            assert_eq!(exposure_waits(None, intel, EXPOSURE_METERS), !intel);
+            assert!(!exposure_waits(Some(true), intel, EXPOSURE_METERS), "asked for: the flush covers it");
+            assert!(!exposure_waits(Some(false), intel, EXPOSURE_METERS));
+        }
         // Asked: whatever the adapter.
         assert!(exposure_waits(Some(true), false, EXPOSURE_SUMS));
         assert!(!exposure_waits(Some(false), true, EXPOSURE_SUMS));
@@ -9030,6 +9088,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The title's flat way is ordered as the other, and the test's stretches take turns.
+    #[test]
+    fn the_flat_exposure_programs_wait_too_and_the_test_takes_turns() {
+        for intel in [true, false] {
+            assert!(exposure_waits(None, intel, EXPOSURE_SUMS_FLAT));
+            assert_eq!(exposure_waits(None, intel, EXPOSURE_METERS_FLAT), !intel);
+            assert_eq!(exposure_flushes(None, intel, EXPOSURE_SUMS_FLAT), intel);
+        }
+        for hash in [EXPOSURE_SUMS, EXPOSURE_METERS, EXPOSURE_SUMS_FLAT, EXPOSURE_METERS_FLAT] {
+            assert!(weighs_exposure(hash));
+            assert!(!sums_left_out(hash), "nothing is left out unasked");
+        }
+        assert!(!weighs_exposure(EXPOSURE_CLEARS));
+        let stretches: Vec<bool> = [0, 19, 20, 39, 40, 60].map(|s| empty_stretch(s, 20)).into();
+        assert_eq!(stretches, [false, false, true, true, false, true]);
     }
 
     /// The wait is one D3D12 takes as a global barrier, names the compute stage and
@@ -9178,7 +9253,9 @@ mod tests {
         assert_eq!(ahead(false, true, EXPOSURE_SUMS), [EXPOSURE_WAIT], "Arc A, and Wine");
         assert!(ahead(false, true, EXPOSURE_METERS).is_empty());
         for hash in [EXPOSURE_SUMS, EXPOSURE_METERS] {
-            assert!(ahead(false, false, hash).is_empty(), "other makers' cards");
+            // (`waits` is whether the card is Intel's.)
+            assert_eq!(ahead(false, false, hash), [EXPOSURE_WAIT], "other makers' cards");
+            assert!(exposure_barriers(Some(false), true, true, hash).is_empty(), "asked off");
         }
         for hash in [EXPOSURE_SUMS, EXPOSURE_METERS, "E622B718B6D9B057"] {
             assert!(exposure_flushes(None, true, hash), "{hash}");
