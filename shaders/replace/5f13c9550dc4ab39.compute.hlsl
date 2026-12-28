@@ -55,6 +55,7 @@
 // of W is read.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _160;
 
@@ -187,7 +188,7 @@ void comp_main()
         float _496 = mad(asfloat(heap_ByteAddressBuffer(_248).Load<uint>((min(((_271 < _244) ? _269 : _271), 2147483584u) >> 2u) * 4 + 0)), mad(((_469 == 0.0f) || _354) ? 0.0f : _474, 2.0f, -1.0f), _264.z);
         float _497 = mad(_268, mad(((_473 == 0.0f) || _357) ? 0.0f : _485, 2.0f, -1.0f), _264.x);
         bool _538;
-        if (((((((0.0f <= _455) && (!(isnan(_497) || isnan(_497)))) && (!(isnan(_495) || isnan(_495)))) && (!(isnan(_496) || isnan(_496)))) && (!(isnan(_352) || isnan(_352)))) && (!(isnan(_492) || isnan(_492)))) && (!(isnan(_351) || isnan(_351))))
+        if ((0.0f <= _455) && ray_sound(float3(_497, _495, _496), float3(_352, _492, _351)))
         {
             RayDesc _1ident = {float3(_497, _495, _496), 0.0f, float3(_352, _492, _351), _455};
             // Site 1 (console entry 0x3c8): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x40.

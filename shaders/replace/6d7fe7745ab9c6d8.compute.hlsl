@@ -119,6 +119,7 @@
 //   the same in every lane once that descriptor is.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _31330;
 
@@ -1045,7 +1046,7 @@ void comp_main()
                                             float3 rq_o = float3(asfloat(_12621), asfloat(_12619), asfloat(_12660));
                                             float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                             float rq_tmax = asfloat(_12682);
-                                            if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                            if ((0.0f < rq_tmax) && ray_sound(rq_o, rq_d))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -2944,7 +2945,7 @@ void comp_main()
                                                 float3 rq_o = float3(asfloat(_17043), asfloat(_17093), asfloat(_17046));
                                                 float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                 float rq_tmax = asfloat(_17135);
-                                                if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                                if ((0.0f < rq_tmax) && ray_sound(rq_o, rq_d))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -3812,7 +3813,7 @@ void comp_main()
                                                             float3 rq_o = float3(asfloat(_20284), asfloat(_20287), asfloat(_20327));
                                                             float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                             float rq_tmax = asfloat(_20356);
-                                                            if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                                            if ((0.0f < rq_tmax) && ray_sound(rq_o, rq_d))
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -5753,7 +5754,7 @@ void comp_main()
                                             float3 rq_o = float3(asfloat(_1121), asfloat(_1123), asfloat(_1164));
                                             float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                             float rq_tmax = asfloat(_1184);
-                                            if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                            if ((0.0f < rq_tmax) && ray_sound(rq_o, rq_d))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -7616,7 +7617,7 @@ void comp_main()
                                                 float3 rq_o = float3(asfloat(_5504), asfloat(_5457), asfloat(_5454));
                                                 float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                 float rq_tmax = asfloat(_5544);
-                                                if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                                if ((0.0f < rq_tmax) && ray_sound(rq_o, rq_d))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -8415,7 +8416,7 @@ void comp_main()
                                                             float3 rq_o = float3(asfloat(_8521), asfloat(_8524), asfloat(_8564));
                                                             float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                             float rq_tmax = asfloat(_8591);
-                                                            if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                                            if ((0.0f < rq_tmax) && ray_sound(rq_o, rq_d))
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -11299,7 +11300,7 @@ void comp_main()
                                                 float3 rq_o = float3(asfloat(_803), asfloat(_807), asfloat(_799));
                                                 float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                 float rq_tmax = asfloat(_26379);
-                                                if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                                if ((0.0f < rq_tmax) && ray_sound(rq_o, rq_d))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;

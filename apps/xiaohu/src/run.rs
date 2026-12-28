@@ -532,7 +532,8 @@ pub fn run(
         xiaohu_gpu::dxgi::vsync_status_line(xiaohu_gpu::dxgi::vsync_requested())
     );
     // Without a chosen size the title keeps its own pool and planes, at 3840x2160
-    // too: that is the way back when it stops at start.
+    // too: that is the way back when it stops at start. Not on a Radeon
+    // ([`second_plane_unasked`]).
     if let Some(res) = xiaohu_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         let aspect = xiaohu_game::settings::aspect_group(res.0, res.1)
@@ -573,6 +574,16 @@ pub fn run(
         // plane (its 4K interface) as before, so the interface stays sharp.
         xiaohu_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
         crate::outln!("resolution     small-console display capped at 1920x1080 (XIAOHU_SERIES_S_OUTPUT_CAP=1)");
+    } else if second_plane_unasked(
+        matches!(console, Console::SeriesS),
+        xiaohu_gpu::selected_is_radeon() && !xiaohu_gpu::on_wine(),
+        xiaohu_core::switch::asked_either("XIAOHU_AMD_4K_TWO_PLANE", "VICTORY_AMD_4K_TWO_PLANE"),
+    ) {
+        let on = interface_plane_at_4k(false, STOCK_X, crate::hooks::ui_pool_for_resolution(&hash, image.base(), false, STOCK_X));
+        if on {
+            xiaohu_hle::settings::interface_plane_at_4k();
+        }
+        tracing::info!(on, "resolution: no size chosen, on a Radeon the interface has a plane of its own (XIAOHU_AMD_4K_TWO_PLANE=0: the title's way)");
     }
     xiaohu_loader::report_crashes();
     xiaohu_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -766,6 +777,13 @@ pub fn run(
     // Live Cascade 0 sun shadow sharpness (F1 / XIAOHU_SHADOW_SHARPNESS), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::sunshadow::install(image.base(), image.info().size_of_image as usize) };
+    // Finer shadow maps for the sun and for lamps (XIAOHU_SHARP_SHADOWS, off), and textures for the size of
+    // the screen (XIAOHU_TEXTURES_FOR_SCREEN, off): build 1.0.2.1 only, before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe {
+        crate::sharp_shadows::install(&hash, image.base());
+        crate::screen_textures::install(&hash, image.base());
+    }
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -781,6 +799,8 @@ pub fn run(
     unsafe { crate::material_room::install(&hash, image.base()) };
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::texture_room::install(&hash, image.base()) };
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::object_room::install(&hash, image.base()) };
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::instance_room::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::heap_events::heap_events(&hash, image.base());
@@ -799,6 +819,9 @@ pub fn run(
     // Opt-in Xbox impulse trigger motors (default OFF: XIAOHU_XBOX_TRIGGER_RUMBLE=1).
     // SAFETY: mapped title image; no title thread runs yet.
     unsafe { xiaohu_hle::xbox_triggers::install(&hash, image.base()) };
+    // The trophies the title counts, taken down on this PC (off: XIAOHU_TROPHIES=1).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { xiaohu_hle::trophies::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -854,10 +877,32 @@ pub fn run(
     Ok(())
 }
 
+/// Series X's stock output size.
+const STOCK_X: (u32, u32) = (3840, 2160);
+
+/// Whether the interface gets its plane where no output size was chosen, as with 3840x2160 chosen:
+/// on a Radeon with its own driver. Another project's RX 6700 XT stopped (0x887A0006, a page fault)
+/// in each of 28 runs with the picture and the interface in one plane at that size, and in none
+/// with two. `XIAOHU_AMD_4K_TWO_PLANE`: `0` never, `1` on any card. Series S has two by itself.
+fn second_plane_unasked(series_s: bool, radeon: bool, asked: Option<bool>) -> bool {
+    !series_s && asked.unwrap_or(radeon)
+}
+
+#[cfg(test)]
+#[test]
+fn a_radeon_gets_the_second_plane_where_no_size_is_chosen() {
+    assert!(second_plane_unasked(false, true, None));
+    assert!(!second_plane_unasked(false, false, None));
+    assert!(!second_plane_unasked(true, true, None));
+    assert!(!second_plane_unasked(false, true, Some(false)));
+    assert!(second_plane_unasked(false, false, Some(true)));
+    assert!(!second_plane_unasked(true, false, Some(true)));
+}
+
 /// Whether the title is to give the interface a plane of its own at Series X's
 /// stock output size; at the others the settings turn it on by themselves.
 fn interface_plane_at_4k(series_s: bool, chosen: (u32, u32), pool_holds_both: bool) -> bool {
-    pool_holds_both && !series_s && chosen == (3840, 2160)
+    pool_holds_both && !series_s && chosen == STOCK_X
 }
 
 #[cfg(test)]

@@ -41,6 +41,7 @@
 //   first hit and t min 0 as the near walk.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _162;
 
@@ -212,7 +213,7 @@ void comp_main()
         uint _583 = (countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u;
         _42[_583] = 4294967295u;
         bool _626;
-        if (((((((0.0f <= _570) && (!(isnan(_433) || isnan(_433)))) && (!(isnan(_432) || isnan(_432)))) && (!(isnan(_434) || isnan(_434)))) && (!(isnan(_581) || isnan(_581)))) && (!(isnan(_580) || isnan(_580)))) && (!(isnan(_582) || isnan(_582))))
+        if ((0.0f <= _570) && ray_sound(float3(_433, _432, _434), float3(_581, _580, _582)))
         {
             RayDesc _2ident = {float3(_433, _432, _434), 0.0f, float3(_581, _580, _582), _570};
             // Site 1 (console entry 0x438): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x40.
@@ -259,7 +260,7 @@ void comp_main()
             precise float _682 = 0.0f - _658;
             precise float _683 = 0.0f - _666;
             bool _722;
-            if (((((((0.0f <= _630) && (!(isnan(_676) || isnan(_676)))) && (!(isnan(_678) || isnan(_678)))) && (!(isnan(_680) || isnan(_680)))) && (!(isnan(_682) || isnan(_682)))) && (!(isnan(_683) || isnan(_683)))) && (!(isnan(_681) || isnan(_681))))
+            if ((0.0f <= _630) && ray_sound(float3(_676, _678, _680), float3(_682, _683, _681)))
             {
                 RayDesc _3ident = {float3(_676, _678, _680), 0.0f, float3(_682, _683, _681), _630};
                 // Site 2 (console entry 0xc30): structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES, mask 0x40.

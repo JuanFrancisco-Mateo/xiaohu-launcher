@@ -278,7 +278,7 @@ float rq_t = 0.0f;
 float2 rq_bary = 0.0f.xx;
 bool rq_front = false;
 uint rq_count = 0u;
-if ((rq_tmin < rq_tmax) && !isnan({min}) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+if ((rq_tmin < rq_tmax) && !isnan({min}) && ray_sound(rq_origin, rq_direction))
 {{
     uint contribution, geometry, primitive;
     rq_hit = trace_{name}(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -322,6 +322,8 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "shadow_replacements_keep_wave32_on_both_host_profiles"])
             .env("XIAOHU_SHADER_REPLACE", &dir)
+            // (the ordinary files are compared, not their wide builds)
+            .env("XIAOHU_WIDE_LOADS", "0")
             .env("XIAOHU_HW_RT", "1")
             .status()
             .unwrap();

@@ -9,6 +9,9 @@
 //! the ray tracing structures beside the draws 0.31. AMD's and Intel's cards have not been measured,
 //! nor NVIDIA's with less memory, nor anything under Wine.
 //!
+//! `XIAOHU_RADEON_TRIES=1` (alias `VICTORY_RADEON_TRIES`, off by default) goes with `auto` on a
+//! Radeon: nobody has measured one, so it finds out itself ([`Why::Tries`]). `here`: any card.
+//!
 //! It only fills in switches that are not set, as [`crate::few_cores_set`] does. Where the player
 //! has another switch that orders the card's work, or has turned a piece of it off, it sets none:
 //! the three others are nothing without the queue.
@@ -33,6 +36,11 @@ const PARTS: [(&str, &str); 4] = [
     ("XIAOHU_CLEAR_BARS_ONLY", "1"),
 ];
 
+/// What is set where the card is to find out itself ([`Why::Tries`]).
+const TRIED: [(&str, &str); 2] = [("XIAOHU_QUEUE_BESIDE", "1"), ("XIAOHU_TUNE", "1")];
+/// The tuner's name for it (`xiaohu_gpu::tuner`).
+const TRIED_AS: &str = "two_queues";
+
 /// Other ways to order the card's work. On, in whatever form, they win.
 const RIVALS: [&str; 4] =
     ["XIAOHU_LANES", "XIAOHU_BARRIER_DIRTY_STAGES", "XIAOHU_SCOPED_BARRIERS", "XIAOHU_ONE_QUEUE"];
@@ -47,6 +55,7 @@ const LEAST_MB: u64 = 9_500;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Card {
     pub nvidia: bool,
+    pub radeon: bool,
     /// Of the GeForce GTX kind: no ray tracing, and an older way to share the card out.
     pub gtx: bool,
     pub memory_mb: u64,
@@ -56,6 +65,11 @@ pub(crate) struct Card {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Why {
     Set,
+    /// `auto` with `XIAOHU_RADEON_TRIES`: it is there, unused at first, and the tuner turns it on and off by
+    /// turns while somebody plays, and leaves it on only where it is faster.
+    Tries,
+    /// That, and an earlier run has found that it is not, or went down with it.
+    Settled,
     /// `auto`, and the card is not one it was measured for.
     Card,
     /// `auto`, under Wine.
@@ -115,6 +129,19 @@ fn decide(always: bool, card: Card, wine: bool, hung: bool, value: impl Fn(&str)
     }
 }
 
+/// `why`, where the card may find out itself (`may`).
+fn tried(why: Why, may: bool, hung: bool, settled: bool, tuner_off: bool) -> Why {
+    match why {
+        Why::Card | Why::Set if !may => why,
+        Why::Card | Why::Set if hung => Why::Hang,
+        Why::Card | Why::Set if settled => Why::Settled,
+        Why::Card | Why::Set if tuner_off => Why::Other("XIAOHU_TUNE"),
+        Why::Card | Why::Set => Why::Tries,
+        // (Wine, a lost card, another switch.)
+        _ => why,
+    }
+}
+
 /// What [`apply`] did, for [`Applied::report`] once logging runs.
 pub(crate) struct Applied {
     asked: Option<Asked>,
@@ -131,19 +158,31 @@ pub(crate) struct Applied {
 /// anything reads the switches.
 pub(crate) unsafe fn apply(card: Card) -> Option<Applied> {
     use crate::few_cores_set::value;
+    use xiaohu_core::queue_beside::{Tries, tries};
     let said = value(SWITCH).or_else(|| value(ALIAS));
     let asked = asked(said.as_deref());
     if asked == Some(Asked::Never) {
         return None;
     }
-    let hung = xiaohu_core::config::Config::load()
-        .is_ok_and(|config| xiaohu_gpu::dred_after_hang::second_queue_hung(&config.data_dir));
-    let why = decide(asked == Some(Asked::Always), card, xiaohu_gpu::on_wine(), hung, value);
-    let (set, kept) = if why == Why::Set {
-        crate::few_cores_set::not_set(&PARTS, |name| value(name).is_some())
-    } else {
-        (Vec::new(), Vec::new())
+    let folder = xiaohu_core::config::Config::load().ok().map(|config| config.data_dir);
+    let hung = folder.as_deref().is_some_and(xiaohu_gpu::dred_after_hang::second_queue_hung);
+    let mut why = decide(asked == Some(Asked::Always), card, xiaohu_gpu::on_wine(), hung, value);
+    if asked != Some(Asked::Always) {
+        let may = match tries() {
+            Tries::No => false,
+            Tries::Radeon => card.radeon,
+            Tries::Here => true,
+        };
+        let settled = folder.as_deref().is_some_and(|folder| xiaohu_gpu::tuner::settled_against(folder, TRIED_AS));
+        let tuner_off = either("XIAOHU_TUNE", value).is_some_and(|v| is_off(&v));
+        why = tried(why, may, hung, settled, tuner_off);
+    }
+    let parts: &[_] = match why {
+        Why::Set => &PARTS,
+        Why::Tries => &TRIED,
+        _ => &[],
     };
+    let (set, kept) = crate::few_cores_set::not_set(parts, |name| value(name).is_some());
     // SAFETY: the caller guarantees a single-threaded start.
     unsafe { crate::few_cores_set::fill(&set) };
     Some(Applied { asked, why, card, set, kept })
@@ -155,12 +194,18 @@ impl Applied {
         if self.asked.is_none() {
             tracing::warn!("{SWITCH}: not a value it takes (0, 1 or auto); as with auto");
         }
-        let Card { nvidia, gtx, memory_mb } = self.card;
+        let Card { nvidia, gtx, memory_mb, .. } = self.card;
         match &self.why {
             Why::Set => {
                 let set = self.set.iter().map(|(name, v)| format!("{name}={v}")).collect::<Vec<_>>().join(" ");
                 tracing::info!(set = %set, kept = ?self.kept, "second queue ({SWITCH}): on");
             }
+            Why::Tries => {
+                tracing::info!(kept = ?self.kept, "second queue ({SWITCH}): tried by turns while you play, and kept where it is faster (XIAOHU_RADEON_TRIES)");
+            }
+            Why::Settled => tracing::info!(
+                "second queue ({SWITCH}): off, this PC has found it no faster, or went down with it (tuned-for-this-pc.txt in the data folder)"
+            ),
             Why::Card => tracing::info!(nvidia, gtx, memory_mb, "second queue ({SWITCH}): off, not measured on such a card"),
             Why::Wine => tracing::info!("second queue ({SWITCH}): off, not measured under Wine"),
             Why::Hang => tracing::warn!(
@@ -175,7 +220,18 @@ impl Applied {
 mod tests {
     use super::*;
 
-    const GOOD: Card = Card { nvidia: true, gtx: false, memory_mb: 11_994 };
+    const GOOD: Card = Card { nvidia: true, radeon: false, gtx: false, memory_mb: 11_994 };
+
+    #[test]
+    fn a_radeon_tries_it_only_where_nothing_was_found_against_it() {
+        let on = |why| tried(why, true, false, false, false);
+        assert_eq!((on(Why::Card), on(Why::Set)), (Why::Tries, Why::Tries));
+        assert_eq!((on(Why::Wine), on(Why::Other("XIAOHU_LANES"))), (Why::Wine, Why::Other("XIAOHU_LANES")));
+        assert_eq!(tried(Why::Card, false, false, false, false), Why::Card, "not asked for");
+        assert_eq!(tried(Why::Card, true, true, false, false), Why::Hang);
+        assert_eq!(tried(Why::Card, true, false, true, false), Why::Settled);
+        assert_eq!(tried(Why::Card, true, false, false, true), Why::Other("XIAOHU_TUNE"));
+    }
 
     fn with(set: &[(&str, &str)], always: bool, card: Card) -> Why {
         decide(always, card, false, false, |name| {

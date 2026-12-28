@@ -830,6 +830,7 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let scale = xiaohu_core::upscale::lit_scale(width, height, asked);
     let size = xiaohu_core::upscale::scaled_size(width, height, scale);
     crate::indirect::note_scene((width, height), size);
+    crate::finer_textures::drawn(size.0, width);
     if scale < asked {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {

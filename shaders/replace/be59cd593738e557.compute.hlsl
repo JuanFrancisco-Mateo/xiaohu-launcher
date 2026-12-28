@@ -129,6 +129,7 @@
 //   to the screen and an image read there (0x2af8 onward) [I: screen-space colour of the reflected point].
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _158;
 
@@ -833,7 +834,7 @@ void comp_main()
                                         uint _1522 = asuint(_1521);
                                         _50[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                                         float _1535 = asfloat(_1316);
-                                        bool _1569 = ((((((0.0f <= _1535) && (!(isnan(_1521) || isnan(_1521)))) && (!(isnan(_1519) || isnan(_1519)))) && (!(isnan(_1517) || isnan(_1517)))) && (!(isnan(_757) || isnan(_757)))) && (!(isnan(_767) || isnan(_767)))) && (!(isnan(_773) || isnan(_773)));
+                                        bool _1569 = (0.0f <= _1535) && ray_sound(float3(_1521, _1519, _1517), float3(_757, _767, _773));
                                         if (_1569)
                                         {
                                             RayDesc _6ident = {float3(_1521, _1519, _1517), 0.0f, float3(_757, _767, _773), _1535};
@@ -1188,7 +1189,7 @@ void comp_main()
                                             bool _1888 = !(isnan(_757) || isnan(_757));
                                             bool _1893 = !(isnan(_767) || isnan(_767));
                                             bool _1898 = !(isnan(_773) || isnan(_773));
-                                            bool _1899 = ((((((0.0f <= _1867) && (!(isnan(_1845) || isnan(_1845)))) && (!(isnan(_1844) || isnan(_1844)))) && (!(isnan(_1843) || isnan(_1843)))) && _1888) && _1893) && _1898;
+                                            bool _1899 = (0.0f <= _1867) && _1888 && _1893 && _1898 && ray_sound(float3(_1845, _1844, _1843), float3(_757, _767, _773));
                                             if (_1899)
                                             {
                                                 RayDesc _7ident = {float3(_1845, _1844, _1843), 0.0f, float3(_757, _767, _773), _1867};
@@ -1344,7 +1345,7 @@ void comp_main()
                                                         float _1946 = mad(_1940, _773, _1843);
                                                         uint64_t _1952 = (uint64_t(_133) | (uint64_t(_134 & 65535u) << 32ull)) >> 8ull;
                                                         _50[_1865] = 4294967295u;
-                                                        bool _1975 = ((((((0.0f <= _1941) && (!(isnan(_1944) || isnan(_1944)))) && (!(isnan(_1945) || isnan(_1945)))) && (!(isnan(_1946) || isnan(_1946)))) && _1888) && _1893) && _1898;
+                                                        bool _1975 = (0.0f <= _1941) && _1888 && _1893 && _1898 && ray_sound(float3(_1944, _1945, _1946), float3(_757, _767, _773));
                                                         if (_1975)
                                                         {
                                                             RayDesc _8ident = {float3(_1944, _1945, _1946), 0.0f, float3(_757, _767, _773), _1941};

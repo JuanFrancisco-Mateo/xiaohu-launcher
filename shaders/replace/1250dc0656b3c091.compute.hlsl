@@ -112,6 +112,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _1127;
 static bool _176155;
@@ -3492,7 +3493,7 @@ void comp_main()
                                     float2 rq_bary = 0.0f.xx;
                                     bool rq_front = false;
                                     uint rq_count = 0u;
-                                    if ((rq_tmin < rq_tmax) && !isnan(_3759) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                    if ((rq_tmin < rq_tmax) && !isnan(_3759) && ray_sound(rq_origin, rq_direction))
                                     {
                                         uint contribution, geometry, primitive;
                                         rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -3809,7 +3810,7 @@ void comp_main()
                                                     float2 rq_bary = 0.0f.xx;
                                                     bool rq_front = false;
                                                     uint rq_count = 0u;
-                                                    if ((rq_tmin < rq_tmax) && !isnan(_3759) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                    if ((rq_tmin < rq_tmax) && !isnan(_3759) && ray_sound(rq_origin, rq_direction))
                                                     {
                                                         uint contribution, geometry, primitive;
                                                         rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -4191,7 +4192,7 @@ void comp_main()
                                                 float2 rq_bary = 0.0f.xx;
                                                 bool rq_front = false;
                                                 uint rq_count = 0u;
-                                                if ((rq_tmin < rq_tmax) && !isnan(_3825) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                if ((rq_tmin < rq_tmax) && !isnan(_3825) && ray_sound(rq_origin, rq_direction))
                                                 {
                                                     uint contribution, geometry, primitive;
                                                     rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -5485,7 +5486,7 @@ void comp_main()
                                             float2 rq_bary = 0.0f.xx;
                                             bool rq_front = false;
                                             uint rq_count = 0u;
-                                            if ((rq_tmin < rq_tmax) && !isnan(_16254) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                            if ((rq_tmin < rq_tmax) && !isnan(_16254) && ray_sound(rq_origin, rq_direction))
                                             {
                                                 uint contribution, geometry, primitive;
                                                 rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -5724,7 +5725,7 @@ void comp_main()
                                                             float2 rq_bary = 0.0f.xx;
                                                             bool rq_front = false;
                                                             uint rq_count = 0u;
-                                                            if ((rq_tmin < rq_tmax) && !isnan(_16254) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                            if ((rq_tmin < rq_tmax) && !isnan(_16254) && ray_sound(rq_origin, rq_direction))
                                                             {
                                                                 uint contribution, geometry, primitive;
                                                                 rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -6003,7 +6004,7 @@ void comp_main()
                                                         float2 rq_bary = 0.0f.xx;
                                                         bool rq_front = false;
                                                         uint rq_count = 0u;
-                                                        if ((rq_tmin < rq_tmax) && !isnan(_16316) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                        if ((rq_tmin < rq_tmax) && !isnan(_16316) && ray_sound(rq_origin, rq_direction))
                                                         {
                                                             uint contribution, geometry, primitive;
                                                             rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -8798,7 +8799,7 @@ void comp_main()
                                                 float2 rq_bary = 0.0f.xx;
                                                 bool rq_front = false;
                                                 uint rq_count = 0u;
-                                                if ((rq_tmin < rq_tmax) && !isnan(_30960) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                if ((rq_tmin < rq_tmax) && !isnan(_30960) && ray_sound(rq_origin, rq_direction))
                                                 {
                                                     uint contribution, geometry, primitive;
                                                     rq_hit = trace_near_6(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -9133,7 +9134,7 @@ void comp_main()
                                                                 float2 rq_bary = 0.0f.xx;
                                                                 bool rq_front = false;
                                                                 uint rq_count = 0u;
-                                                                if ((rq_tmin < rq_tmax) && !isnan(_30960) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                                if ((rq_tmin < rq_tmax) && !isnan(_30960) && ray_sound(rq_origin, rq_direction))
                                                                 {
                                                                     uint contribution, geometry, primitive;
                                                                     rq_hit = trace_near_7(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -9543,7 +9544,7 @@ void comp_main()
                                                             float2 rq_bary = 0.0f.xx;
                                                             bool rq_front = false;
                                                             uint rq_count = 0u;
-                                                            if ((rq_tmin < rq_tmax) && !isnan(_30975) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                            if ((rq_tmin < rq_tmax) && !isnan(_30975) && ray_sound(rq_origin, rq_direction))
                                                             {
                                                                 uint contribution, geometry, primitive;
                                                                 rq_hit = trace_far_6(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -10991,7 +10992,7 @@ void comp_main()
                                                         float2 rq_bary = 0.0f.xx;
                                                         bool rq_front = false;
                                                         uint rq_count = 0u;
-                                                        if ((rq_tmin < rq_tmax) && !isnan(_43338) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                        if ((rq_tmin < rq_tmax) && !isnan(_43338) && ray_sound(rq_origin, rq_direction))
                                                         {
                                                             uint contribution, geometry, primitive;
                                                             rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -11234,7 +11235,7 @@ void comp_main()
                                                                         float2 rq_bary = 0.0f.xx;
                                                                         bool rq_front = false;
                                                                         uint rq_count = 0u;
-                                                                        if ((rq_tmin < rq_tmax) && !isnan(_43338) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                                        if ((rq_tmin < rq_tmax) && !isnan(_43338) && ray_sound(rq_origin, rq_direction))
                                                                         {
                                                                             uint contribution, geometry, primitive;
                                                                             rq_hit = trace_near_7(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -11511,7 +11512,7 @@ void comp_main()
                                                                     float2 rq_bary = 0.0f.xx;
                                                                     bool rq_front = false;
                                                                     uint rq_count = 0u;
-                                                                    if ((rq_tmin < rq_tmax) && !isnan(_43353) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                                    if ((rq_tmin < rq_tmax) && !isnan(_43353) && ray_sound(rq_origin, rq_direction))
                                                                     {
                                                                         uint contribution, geometry, primitive;
                                                                         rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -14986,7 +14987,7 @@ void comp_main()
                                     float2 rq_bary = 0.0f.xx;
                                     bool rq_front = false;
                                     uint rq_count = 0u;
-                                    if ((rq_tmin < rq_tmax) && !isnan(_58776) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                    if ((rq_tmin < rq_tmax) && !isnan(_58776) && ray_sound(rq_origin, rq_direction))
                                     {
                                         uint contribution, geometry, primitive;
                                         rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -15317,7 +15318,7 @@ void comp_main()
                                                     float2 rq_bary = 0.0f.xx;
                                                     bool rq_front = false;
                                                     uint rq_count = 0u;
-                                                    if ((rq_tmin < rq_tmax) && !isnan(_58776) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                    if ((rq_tmin < rq_tmax) && !isnan(_58776) && ray_sound(rq_origin, rq_direction))
                                                     {
                                                         uint contribution, geometry, primitive;
                                                         rq_hit = trace_near_13(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -15723,7 +15724,7 @@ void comp_main()
                                                 float2 rq_bary = 0.0f.xx;
                                                 bool rq_front = false;
                                                 uint rq_count = 0u;
-                                                if ((rq_tmin < rq_tmax) && !isnan(_58838) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                if ((rq_tmin < rq_tmax) && !isnan(_58838) && ray_sound(rq_origin, rq_direction))
                                                 {
                                                     uint contribution, geometry, primitive;
                                                     rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -17042,7 +17043,7 @@ void comp_main()
                                             float2 rq_bary = 0.0f.xx;
                                             bool rq_front = false;
                                             uint rq_count = 0u;
-                                            if ((rq_tmin < rq_tmax) && !isnan(_71238) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                            if ((rq_tmin < rq_tmax) && !isnan(_71238) && ray_sound(rq_origin, rq_direction))
                                             {
                                                 uint contribution, geometry, primitive;
                                                 rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -17286,7 +17287,7 @@ void comp_main()
                                                             float2 rq_bary = 0.0f.xx;
                                                             bool rq_front = false;
                                                             uint rq_count = 0u;
-                                                            if ((rq_tmin < rq_tmax) && !isnan(_71238) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                            if ((rq_tmin < rq_tmax) && !isnan(_71238) && ray_sound(rq_origin, rq_direction))
                                                             {
                                                                 uint contribution, geometry, primitive;
                                                                 rq_hit = trace_near_13(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -17573,7 +17574,7 @@ void comp_main()
                                                         float2 rq_bary = 0.0f.xx;
                                                         bool rq_front = false;
                                                         uint rq_count = 0u;
-                                                        if ((rq_tmin < rq_tmax) && !isnan(_71300) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                        if ((rq_tmin < rq_tmax) && !isnan(_71300) && ray_sound(rq_origin, rq_direction))
                                                         {
                                                             uint contribution, geometry, primitive;
                                                             rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -20341,7 +20342,7 @@ void comp_main()
                                                 float2 rq_bary = 0.0f.xx;
                                                 bool rq_front = false;
                                                 uint rq_count = 0u;
-                                                if ((rq_tmin < rq_tmax) && !isnan(_85928) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                if ((rq_tmin < rq_tmax) && !isnan(_85928) && ray_sound(rq_origin, rq_direction))
                                                 {
                                                     uint contribution, geometry, primitive;
                                                     rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -20673,7 +20674,7 @@ void comp_main()
                                                                 float2 rq_bary = 0.0f.xx;
                                                                 bool rq_front = false;
                                                                 uint rq_count = 0u;
-                                                                if ((rq_tmin < rq_tmax) && !isnan(_85928) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                                if ((rq_tmin < rq_tmax) && !isnan(_85928) && ray_sound(rq_origin, rq_direction))
                                                                 {
                                                                     uint contribution, geometry, primitive;
                                                                     rq_hit = trace_near_13(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -21072,7 +21073,7 @@ void comp_main()
                                                             float2 rq_bary = 0.0f.xx;
                                                             bool rq_front = false;
                                                             uint rq_count = 0u;
-                                                            if ((rq_tmin < rq_tmax) && !isnan(_85943) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                            if ((rq_tmin < rq_tmax) && !isnan(_85943) && ray_sound(rq_origin, rq_direction))
                                                             {
                                                                 uint contribution, geometry, primitive;
                                                                 rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -22491,7 +22492,7 @@ void comp_main()
                                                         float2 rq_bary = 0.0f.xx;
                                                         bool rq_front = false;
                                                         uint rq_count = 0u;
-                                                        if ((rq_tmin < rq_tmax) && !isnan(_98256) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                        if ((rq_tmin < rq_tmax) && !isnan(_98256) && ray_sound(rq_origin, rq_direction))
                                                         {
                                                             uint contribution, geometry, primitive;
                                                             rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -22724,7 +22725,7 @@ void comp_main()
                                                                         float2 rq_bary = 0.0f.xx;
                                                                         bool rq_front = false;
                                                                         uint rq_count = 0u;
-                                                                        if ((rq_tmin < rq_tmax) && !isnan(_98256) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                                        if ((rq_tmin < rq_tmax) && !isnan(_98256) && ray_sound(rq_origin, rq_direction))
                                                                         {
                                                                             uint contribution, geometry, primitive;
                                                                             rq_hit = trace_near_13(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -22982,7 +22983,7 @@ void comp_main()
                                                                     float2 rq_bary = 0.0f.xx;
                                                                     bool rq_front = false;
                                                                     uint rq_count = 0u;
-                                                                    if ((rq_tmin < rq_tmax) && !isnan(_98271) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                                    if ((rq_tmin < rq_tmax) && !isnan(_98271) && ray_sound(rq_origin, rq_direction))
                                                                     {
                                                                         uint contribution, geometry, primitive;
                                                                         rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -26246,7 +26247,7 @@ void comp_main()
                                 float2 rq_bary = 0.0f.xx;
                                 bool rq_front = false;
                                 uint rq_count = 0u;
-                                if ((rq_tmin < rq_tmax) && !isnan(_113749) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                if ((rq_tmin < rq_tmax) && !isnan(_113749) && ray_sound(rq_origin, rq_direction))
                                 {
                                     uint contribution, geometry, primitive;
                                     rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -26532,7 +26533,7 @@ void comp_main()
                                                 float2 rq_bary = 0.0f.xx;
                                                 bool rq_front = false;
                                                 uint rq_count = 0u;
-                                                if ((rq_tmin < rq_tmax) && !isnan(_113749) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                if ((rq_tmin < rq_tmax) && !isnan(_113749) && ray_sound(rq_origin, rq_direction))
                                                 {
                                                     uint contribution, geometry, primitive;
                                                     rq_hit = trace_near_13(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -26878,7 +26879,7 @@ void comp_main()
                                             float2 rq_bary = 0.0f.xx;
                                             bool rq_front = false;
                                             uint rq_count = 0u;
-                                            if ((rq_tmin < rq_tmax) && !isnan(_113752) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                            if ((rq_tmin < rq_tmax) && !isnan(_113752) && ray_sound(rq_origin, rq_direction))
                                             {
                                                 uint contribution, geometry, primitive;
                                                 rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -28136,7 +28137,7 @@ void comp_main()
                                         float2 rq_bary = 0.0f.xx;
                                         bool rq_front = false;
                                         uint rq_count = 0u;
-                                        if ((rq_tmin < rq_tmax) && !isnan(_126144) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                        if ((rq_tmin < rq_tmax) && !isnan(_126144) && ray_sound(rq_origin, rq_direction))
                                         {
                                             uint contribution, geometry, primitive;
                                             rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -28357,7 +28358,7 @@ void comp_main()
                                                         float2 rq_bary = 0.0f.xx;
                                                         bool rq_front = false;
                                                         uint rq_count = 0u;
-                                                        if ((rq_tmin < rq_tmax) && !isnan(_126144) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                        if ((rq_tmin < rq_tmax) && !isnan(_126144) && ray_sound(rq_origin, rq_direction))
                                                         {
                                                             uint contribution, geometry, primitive;
                                                             rq_hit = trace_near_13(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -28604,7 +28605,7 @@ void comp_main()
                                                     float2 rq_bary = 0.0f.xx;
                                                     bool rq_front = false;
                                                     uint rq_count = 0u;
-                                                    if ((rq_tmin < rq_tmax) && !isnan(_126147) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                    if ((rq_tmin < rq_tmax) && !isnan(_126147) && ray_sound(rq_origin, rq_direction))
                                                     {
                                                         uint contribution, geometry, primitive;
                                                         rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -31257,7 +31258,7 @@ void comp_main()
                                             float2 rq_bary = 0.0f.xx;
                                             bool rq_front = false;
                                             uint rq_count = 0u;
-                                            if ((rq_tmin < rq_tmax) && !isnan(_140698) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                            if ((rq_tmin < rq_tmax) && !isnan(_140698) && ray_sound(rq_origin, rq_direction))
                                             {
                                                 uint contribution, geometry, primitive;
                                                 rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -31579,7 +31580,7 @@ void comp_main()
                                                             float2 rq_bary = 0.0f.xx;
                                                             bool rq_front = false;
                                                             uint rq_count = 0u;
-                                                            if ((rq_tmin < rq_tmax) && !isnan(_140698) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                            if ((rq_tmin < rq_tmax) && !isnan(_140698) && ray_sound(rq_origin, rq_direction))
                                                             {
                                                                 uint contribution, geometry, primitive;
                                                                 rq_hit = trace_near_13(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -31963,7 +31964,7 @@ void comp_main()
                                                         float2 rq_bary = 0.0f.xx;
                                                         bool rq_front = false;
                                                         uint rq_count = 0u;
-                                                        if ((rq_tmin < rq_tmax) && !isnan(_140710) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                        if ((rq_tmin < rq_tmax) && !isnan(_140710) && ray_sound(rq_origin, rq_direction))
                                                         {
                                                             uint contribution, geometry, primitive;
                                                             rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -33338,7 +33339,7 @@ void comp_main()
                                                     float2 rq_bary = 0.0f.xx;
                                                     bool rq_front = false;
                                                     uint rq_count = 0u;
-                                                    if ((rq_tmin < rq_tmax) && !isnan(_152869) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                    if ((rq_tmin < rq_tmax) && !isnan(_152869) && ray_sound(rq_origin, rq_direction))
                                                     {
                                                         uint contribution, geometry, primitive;
                                                         rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -33545,7 +33546,7 @@ void comp_main()
                                                                     float2 rq_bary = 0.0f.xx;
                                                                     bool rq_front = false;
                                                                     uint rq_count = 0u;
-                                                                    if ((rq_tmin < rq_tmax) && !isnan(_152869) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                                    if ((rq_tmin < rq_tmax) && !isnan(_152869) && ray_sound(rq_origin, rq_direction))
                                                                     {
                                                                         uint contribution, geometry, primitive;
                                                                         rq_hit = trace_near_13(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
@@ -33762,7 +33763,7 @@ void comp_main()
                                                                 float2 rq_bary = 0.0f.xx;
                                                                 bool rq_front = false;
                                                                 uint rq_count = 0u;
-                                                                if ((rq_tmin < rq_tmax) && !isnan(_152881) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                                if ((rq_tmin < rq_tmax) && !isnan(_152881) && ray_sound(rq_origin, rq_direction))
                                                                 {
                                                                     uint contribution, geometry, primitive;
                                                                     rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,

@@ -32,7 +32,7 @@
 //! Once below the reserve the policy holds until [`RESUME`] is free, so a PC
 //! that moves about the reserve does not change rules every second.
 //!
-//! With `XIAOHU_UPLOAD_HEAP_HOLD` (off by default) those kept until [`IDLE`]
+//! With `XIAOHU_UPLOAD_HEAP_HOLD` (on by default) those kept until [`IDLE`]
 //! stay for as long as memory is short ([`due_with_hold`]): as many heaps, but
 //! no longer only for 15 s. A title that streams in bursts, one at each cut of a
 //! scene, is quiet for longer than that between two of them, and made the same

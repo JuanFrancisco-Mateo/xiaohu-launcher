@@ -81,10 +81,20 @@ is compiled once more with `XIAOHU_PORTABLE_FORMS`, and always with `-Gis`, into
 ## Builds for a Radeon
 
 A source that includes `radeon_floats.hlsli` is compiled once more with `XIAOHU_RADEON_FLOATS` into `radeon/` and
-`heap-2097152/radeon/`: the console's product is made by two instructions there and not by five (counted with AMD's Radeon
-GPU Analyzer, which runs the Windows driver's compiler without such a card). `XIAOHU_AMD_FAST_FLOAT` loads them on a
-Radeon. Judge a replacement for Radeon cards by that tool: several that are short in DXIL are longer than the translation
-in the card's own code.
+`heap-2097152/radeon/`. `XIAOHU_AMD_FAST_FLOAT` loads them on a Radeon. Judge a replacement for Radeon cards by AMD's
+Radeon GPU Analyzer, which runs the Windows driver's compiler without such a card: several that are short in DXIL are
+longer than the translation in the card's own code. Three things make these builds short:
+
+- The console's product (zero times anything is zero) is five instructions there, the plain one is one, and for finite
+  factors they are the same. So these builds use the plain one, and `radeon_floats.hlsli` has a word for each of the few
+  places where the program itself can make an infinity. Before using it in another source go through every product: which
+  factor is a reciprocal, a logarithm or an `rsqrt` of something that can be zero?
+- They are strict (`-Gis`), as those words are tests for what is no number. But `-Gis` also marks every `mad` as precise,
+  and AMD's compiler makes two instructions of a marked one, where the console and the translation have one. The build
+  takes the marks out of the finished file (`apps/xiaohu/build_support/dxil_fused.rs`).
+- Work whose result weighs nothing is left out by a branch, where AMD's compiler would do it for all.
+
+`#ifdef XIAOHU_RADEON_FLOATS` keeps the ordinary build as it was, byte for byte: compare the two files.
 When packaging, take both folders along.
 
 A pixel program's inputs must sit in the registers the translation has them in, also the ones it does not read: that
@@ -179,6 +189,31 @@ them itself. Not the same picture to the bit: the mix is ours, not the rasterize
 bits; equal corners stay exact. `short-pair/` holds the mesh programs with this and the shorter chain
 (`XIAOHU_SHORT_PAIR`). `XIAOHU_REPLACE_PAIR_HALVES=1` takes them on an NVIDIA card, both programs or neither
 (`pair_halves` in `shader_replace.rs`): the same mesh programs with another pixel program keep their other builds.
+
+`pair-pack/` is the same for a mesh program that is NOT replaced: the title packs many outputs as two halves in one
+number itself, the translation spreads them to floats, and with `XIAOHU_PAIR_PACK` it leaves them packed. A replaced
+pixel program then needs a build that reads them so: every source that names `XIAOHU_PACKED_HALVES` is compiled once
+more with it defined, into `pair-pack/`; `packed_halves.hlsli` says how the numbers lie. The rows of all
+other inputs stay as they are. The other way round it goes too: a replaced MESH program with a build in `pair-pack/`
+sends its words in the register of a float it no longer writes, and the pixel program's translation is made to read them
+(`pack_pixel` in `emit/pair_pack.rs`; `ground_plants.hlsli`). Pack only as many as the next step needs, or all with
+`XIAOHU_PAIR_PACK=all`: a translated mesh program has no group memory and takes 512 bytes beside its outputs, so groups
+a core = 96 / (numbers + 1), whole ones: 47, 31, 23, 18 are the steps.
+
+## Foliage pairs with fewer numbers a vertex
+
+The same folders hold the foliage's pairs (`foliage_pair.hlsli`; the same defines), which go by a switch of their own,
+`XIAOHU_REPLACE_PAIR_FOLIAGE=1` (`PAIR_FOLIAGE` in `shader_replace.rs`). They read 28 or 29 numbers, three groups a core;
+at 21 four fit (the step is 22 for a program with group memory, 23 without).
+- `adc5c689b0552cc2` + `64ea0f3428db6a24` or `d3bf7d8dc468a3d7`, `89a622617919c92a` + `6539386abadf88c7`: a plant's colour and fade are one flat
+  word (same bits); TEXCOORD11 is the view times TEXCOORD4, made in the pixel program's silhouette test alone; TEXCOORD3
+  is the cross product of the corners' tangent and normal, made at the three corners and mixed.
+- `903776ba469c8bac` + `47ec43235084505f`, `fe660f2d6d57de76` + `b0e293b1b8fa5a77`: COLOR2 is the instance's word (same
+  bits); for COLOR1 the place in the palette goes over, with the sign of the bitangent and the fade in one word, and the
+  pixel program reads the material's palette at the three corners.
+
+`d3bf7d8dc468a3d7` is made from its translation and is loaded for its pair alone (`PAIR_ONLY`). A change to what one of
+these mesh programs sends belongs in both structs of its include, and in `foliage_mesh_short.hlsli`.
 
 ## The one rule: you replace the code, not the interface
 

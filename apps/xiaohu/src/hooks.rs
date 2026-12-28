@@ -3727,6 +3727,7 @@ extern "system" fn own_render_size(this: usize, width: *mut i32, height: *mut i3
     }
     let (w, h) = taken.unwrap_or(title);
     xiaohu_hle::dlss::note_own_render_size(w, h);
+    xiaohu_gpu::finer_textures::drawn(w, out_width);
     let said = (u64::from(w as u32) << 32) | u64::from(h as u32);
     if OWN_SAID.swap(said, Ordering::Relaxed) != said {
         tracing::info!(

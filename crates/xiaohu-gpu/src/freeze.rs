@@ -129,12 +129,19 @@ pub(crate) enum Stage {
     /// The driver's `ExecuteCommandLists` and `Signal`, and our waits put on
     /// the queues around them.
     Sending,
+    /// Meanwhile: a picture of frame generation shown between two of its lists
+    /// (`crate::present_stand`). Not in [`Stage::Sending`].
+    Showing,
 }
 
-pub(crate) const STAGES: usize = Stage::Sending as usize + 1;
+pub(crate) const STAGES: usize = Stage::Showing as usize + 1;
 
-pub(crate) const STAGE_NAMES: [&str; STAGES] =
-    ["waiting for the submission lock", "preparing a submission", "handing a submission to the driver"];
+pub(crate) const STAGE_NAMES: [&str; STAGES] = [
+    "waiting for the submission lock",
+    "preparing a submission",
+    "handing a submission to the driver",
+    "Windows' Present of a picture among its lists",
+];
 
 /// The longest of each since the last present, in microseconds.
 static LONGEST_US: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
@@ -160,11 +167,14 @@ pub(crate) fn prepares(ahead_us: u64, now_us: u64) {
 pub(crate) fn sends(prepared_us: u64, now_us: u64) {
     LONGEST_US[Stage::Preparing as usize].fetch_max(prepared_us, Relaxed);
     AT.store(packed(Stage::Sending, now_us), Relaxed);
+    crate::present_stand::begin_submission();
 }
 
 /// The driver has it, `took_us` after [`sends`].
 pub(crate) fn sent(took_us: u64) {
-    LONGEST_US[Stage::Sending as usize].fetch_max(took_us, Relaxed);
+    let shown_us = crate::present_stand::in_submission();
+    LONGEST_US[Stage::Sending as usize].fetch_max(took_us.saturating_sub(shown_us), Relaxed);
+    LONGEST_US[Stage::Showing as usize].fetch_max(shown_us, Relaxed);
     AT.store(0, Relaxed);
 }
 

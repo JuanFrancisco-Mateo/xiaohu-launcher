@@ -41,7 +41,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
-use std::sync::mpsc::{SyncSender, TryRecvError, sync_channel};
+use std::sync::mpsc::{SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -978,10 +978,12 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("hwrt_policy.rs", include_str!("../hwrt_policy.rs")),
     ("indirect.rs", include_str!("../indirect.rs")),
     ("nullviews.rs", include_str!("../nullviews.rs")),
+    ("pair_pack.rs", include_str!("../pair_pack.rs")),
     ("pipeline.rs", include_str!("../pipeline.rs")),
     ("pipeline/archive.rs", include_str!("archive.rs")),
     ("pipeline/blobs.rs", include_str!("blobs.rs")),
     ("pipeline/catalog.rs", include_str!("catalog.rs")),
+    ("pipeline/compile_room.rs", include_str!("compile_room.rs")),
     ("pipeline/crash_journal.rs", include_str!("crash_journal.rs")),
     ("pipeline/created.rs", include_str!("created.rs")),
     ("pipeline/drive.rs", include_str!("drive.rs")),
@@ -1032,6 +1034,8 @@ const SCOPED_WARM_SOURCES_DOMAIN: &[u8] = b"xiaohu-warm-sources-scoped-v1";
 /// Runtime/scheduling/VRAM/draw/hitch modules are omitted; format and RT root-UAV
 /// tables from `resource.rs` and `rt.rs` are hashed by evaluated value instead.
 const SCOPED_PIPELINE_SOURCES: &[(&str, &str)] = &[
+    // Which pairs of programs a pipeline takes in their packed form: DXIL selection too.
+    ("pair_pack.rs", include_str!("../pair_pack.rs")),
     ("pipeline.rs", include_str!("../pipeline.rs")),
     ("pipeline/created.rs", include_str!("created.rs")),
     ("pipeline/host.rs", include_str!("host.rs")),
@@ -1072,6 +1076,7 @@ const SCOPED_EXCLUDED: &[(&str, &str)] = &[
     ("pipeline/archive.rs", "archive recipe loader for opt-in precompilation; pending and blob keys come from actual shaders and state"),
     ("pipeline/blobs.rs", "blob I/O; key framing is pinned by BLOB_KEY_FORMAT_TAG and `blob_key_framing_is_pinned`"),
     ("pipeline/catalog.rs", "record storage; pending keys are recomputed from the described state"),
+    ("pipeline/compile_room.rs", "scheduling: when a compile may begin; one it refuses gets no blob, never another one"),
     ("pipeline/crash_journal.rs", "names what the driver compiles in a file of its own; a pipeline it leaves out gets no blob, never another one"),
     ("pipeline/drive.rs", "scheduling"),
     ("pipeline/first_start.rs", "scheduling"),
@@ -1238,6 +1243,10 @@ const WARM_MANIFEST_ENV_VARS: &[&str] = &[
     "VICTORY_GROUP_VOTE",
     "XIAOHU_REPLACE_PAIR_HALVES",
     "VICTORY_REPLACE_PAIR_HALVES",
+    "XIAOHU_PAIR_PACK",
+    "VICTORY_PAIR_PACK",
+    "XIAOHU_REPLACE_PAIR_FOLIAGE",
+    "VICTORY_REPLACE_PAIR_FOLIAGE",
     "XIAOHU_REPLACE_ROAD_GRAD",
     "VICTORY_REPLACE_ROAD_GRAD",
     "XIAOHU_NVIDIA_SHADOW_REPLACE",
@@ -1264,6 +1273,10 @@ const WARM_MANIFEST_ENV_VARS: &[&str] = &[
     "VICTORY_AMD_WHOLE_TILES",
     "XIAOHU_REPLACE_RIGID_PLANTS",
     "VICTORY_REPLACE_RIGID_PLANTS",
+    "XIAOHU_REPLACE_GROUND_PLANTS",
+    "VICTORY_REPLACE_GROUND_PLANTS",
+    "XIAOHU_REPLACE_BONED_THINGS",
+    "VICTORY_REPLACE_BONED_THINGS",
     "XIAOHU_REPLACE_LEAVE_SLOW",
     "VICTORY_REPLACE_LEAVE_SLOW",
     "XIAOHU_DEPTH_ONLY_PIXELS",
@@ -1281,8 +1294,8 @@ const WARM_MANIFEST_ENV_VARS: &[&str] = &[
 ];
 
 /// AMD root-signature layout switches (`pipeline/host.rs`: `constants_first`,
-/// `deny_unused_stages`), `XIAOHU_MESH_CONSERVATIVE` and
-/// `XIAOHU_INTEL_SHARED_ROOTS`: they change a pipeline's description or root
+/// `deny_unused_stages`), `XIAOHU_MESH_CONSERVATIVE`, `XIAOHU_INTEL_SHARED_ROOTS` and
+/// `XIAOHU_PAIR_PACK` (another code for the two programs of a pipeline): they change a pipeline's description or root
 /// signature, so its blob key, with no settings value capturing them. Hashed by
 /// raw value only when set, so fingerprints without them stay as they were.
 const ROOT_LAYOUT_ENV_VARS: &[&str] = &[
@@ -1294,6 +1307,8 @@ const ROOT_LAYOUT_ENV_VARS: &[&str] = &[
     "VICTORY_MESH_CONSERVATIVE",
     "XIAOHU_INTEL_SHARED_ROOTS",
     "VICTORY_INTEL_SHARED_ROOTS",
+    "XIAOHU_PAIR_PACK",
+    "VICTORY_PAIR_PACK",
 ];
 
 /// Whether the environment variable `name` may change [`warm_map_fingerprint`]
@@ -2988,6 +3003,8 @@ struct Counts {
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
+    /// Entries that found the queue full while a draw waited ([`Aside`]).
+    set_aside: AtomicU64,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -3012,6 +3029,7 @@ static COUNTS: Counts = Counts {
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
+    set_aside: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -3347,6 +3365,9 @@ fn pipeline_inner_with_ir<T>(
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
 
+    // Before the turn below: nobody waits behind one that waits for memory.
+    let room = super::make::compile_room::enter(kind, ir_bytes)?;
+
     // In-flight singleflight deduplication: if another worker is actively
     // compiling this exact blob key, wait for it to finish and then try a
     // fast `queued_map` RAM hit before invoking the driver compiler again.
@@ -3490,6 +3511,7 @@ fn pipeline_inner_with_ir<T>(
         let _call = call(CALL_MAKE, &call_key);
         create(None)?
     };
+    drop(room);
     let driver = created.elapsed();
     COUNTS.without[kind_idx].add(driver);
     note_created(false, driver);
@@ -3572,6 +3594,98 @@ enum Job {
     /// flushed to `.pak` + `.idx`, indexed in `pack_index`, and removed from
     /// `queued_map`.
     Flush(Arc<(Mutex<bool>, Condvar)>),
+    /// Nothing but a wake: there is something [`Aside`].
+    Rest,
+}
+
+/// Entries whose writer's queue was full while a draw waited for their
+/// pipeline. The writer takes them with what it gets next; the thread that made
+/// the pipeline goes on and hands it to the draw instead of standing before a
+/// slow disk with it.
+#[derive(Default)]
+struct Aside {
+    entries: [Vec<PendingEntry>; WRITER_SHARDS],
+    bytes: usize,
+}
+
+/// More than this is not set aside: the thread waits for the disk then, as it
+/// does with a pipeline no draw waits for.
+const ASIDE_MOST: usize = 64 << 20;
+
+static ASIDE: Mutex<Aside> = Mutex::new(Aside { entries: [const { Vec::new() }; WRITER_SHARDS], bytes: 0 });
+
+impl Aside {
+    fn put(&mut self, shard: usize, entry: PendingEntry) -> Result<(), PendingEntry> {
+        if self.bytes + entry.record.len() > ASIDE_MOST {
+            return Err(entry);
+        }
+        self.bytes += entry.record.len();
+        self.entries[shard].push(entry);
+        Ok(())
+    }
+
+    fn take(&mut self, shard: usize) -> Vec<PendingEntry> {
+        let taken = std::mem::take(&mut self.entries[shard]);
+        self.bytes -= taken.iter().map(|e| e.record.len()).sum::<usize>();
+        taken
+    }
+}
+
+/// `XIAOHU_PIPELINE_WRITE_LATER`, on by default: whether an entry is set aside
+/// ([`Aside`]) where a draw waits for its pipeline.
+fn write_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_PIPELINE_WRITE_LATER", "VICTORY_PIPELINE_WRITE_LATER")
+            .unwrap_or(true);
+        if !on {
+            tracing::info!("pipeline blobs: a pipeline is given to its draw only once its entry is queued (XIAOHU_PIPELINE_WRITE_LATER=0)");
+        }
+        on
+    })
+}
+
+/// Gives `entry` to the writer behind `sender`: at once if there is room in its
+/// queue, else aside while `waited_for` says that a draw waits for the pipeline
+/// (asked again and again: one can come to wait meanwhile), else when there is
+/// room. False if there is no writer any more.
+fn send_entry(
+    sender: &SyncSender<Job>,
+    aside: &Mutex<Aside>,
+    shard: usize,
+    entry: PendingEntry,
+    waited_for: impl Fn() -> bool,
+) -> bool {
+    let mut entry = entry;
+    loop {
+        let PendingEntry { key, record, replace } = entry;
+        match sender.try_send(Job::Entry { key, record, replace }) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(Job::Entry { key, record, replace })) => {
+                entry = PendingEntry { key, record, replace };
+            }
+            Err(TrySendError::Full(_)) => unreachable!("what comes back is what was sent"),
+        }
+        if waited_for() {
+            let put = aside.lock().unwrap_or_else(|e| e.into_inner()).put(shard, entry);
+            match put {
+                Ok(()) => {
+                    COUNTS.set_aside.fetch_add(1, Relaxed);
+                    // The writer looks aside after everything it receives. With its queue
+                    // still full it receives something after this; else this wakes it.
+                    if let Err(TrySendError::Disconnected(_)) = sender.try_send(Job::Rest) {
+                        for left in aside.lock().unwrap_or_else(|e| e.into_inner()).take(shard) {
+                            forget_key(left.key);
+                        }
+                    }
+                    return true;
+                }
+                Err(back) => entry = back,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 static WRITERS: OnceLock<[Option<SyncSender<Job>>; WRITER_SHARDS]> = OnceLock::new();
@@ -3605,7 +3719,15 @@ fn queue_in(dir: Option<&Path>, key: [u8; 16], record: Arc<Vec<u8>>, replace: bo
         .queue_peak
         .fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     let shard = pack_shard(&key);
-    if !send_shard(shard, Job::Entry { key, record, replace }) {
+    let sent = if write_later() {
+        writers()[shard].as_ref().is_some_and(|sender| {
+            let entry = PendingEntry { key, record, replace };
+            send_entry(sender, &ASIDE, shard, entry, super::make::current_compile_is_urgent)
+        })
+    } else {
+        send_shard(shard, Job::Entry { key, record, replace })
+    };
+    if !sent {
         forget_key(key);
     }
 }
@@ -3692,6 +3814,7 @@ fn writers() -> &'static [Option<SyncSender<Job>>; WRITER_SHARDS] {
                             ctrl @ (Job::Created | Job::Flush(_)) => {
                                 control = Some(ctrl);
                             }
+                            Job::Rest => {}
                         }
                         while control.is_none() && batch_bytes < BATCH_MAX_BYTES {
                             match jobs.try_recv() {
@@ -3702,8 +3825,13 @@ fn writers() -> &'static [Option<SyncSender<Job>>; WRITER_SHARDS] {
                                 Ok(ctrl @ (Job::Created | Job::Flush(_))) => {
                                     control = Some(ctrl);
                                 }
+                                Ok(Job::Rest) => {}
                                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
                             }
+                        }
+                        for entry in ASIDE.lock().unwrap_or_else(|e| e.into_inner()).take(shard) {
+                            batch_bytes += entry.record.len();
+                            batch.push(entry);
                         }
                         flush_batch(&mut writer, &mut batch, &mut batch_bytes);
                         if let Some(ctrl) = control {
@@ -3717,7 +3845,7 @@ fn writers() -> &'static [Option<SyncSender<Job>>; WRITER_SHARDS] {
                                     *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
                                     cv.notify_all();
                                 }
-                                Job::Entry { .. } => unreachable!(),
+                                Job::Entry { .. } | Job::Rest => unreachable!(),
                             }
                         }
                     }
@@ -3831,6 +3959,7 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        set_aside = COUNTS.set_aside.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),
@@ -4053,6 +4182,47 @@ pub(crate) fn wait_for_writer_idle() {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    /// A full queue does not hold a pipeline a draw waits for: its entry goes aside, and the
+    /// writer has it after what it receives next.
+    #[test]
+    fn a_draw_does_not_wait_for_the_disk() {
+        let (sender, jobs) = sync_channel::<Job>(1);
+        let aside = Mutex::new(Aside::default());
+        let entry = |n: u32, bytes: usize| PendingEntry { key: key_for(n), record: Arc::new(vec![0; bytes]), replace: false };
+        assert!(send_entry(&sender, &aside, 1, entry(1, 10), || panic!("there is room")));
+        assert!(send_entry(&sender, &aside, 1, entry(2, 20), || true));
+        assert!(send_entry(&sender, &aside, 1, entry(3, 30), || true));
+        assert!(matches!(jobs.try_recv(), Ok(Job::Entry { key, .. }) if key == key_for(1)));
+        // The other shards' writers find nothing of theirs.
+        assert!(aside.lock().unwrap().take(0).is_empty());
+        let taken: Vec<_> = aside.lock().unwrap().take(1).into_iter().map(|e| e.key).collect();
+        assert_eq!(taken, [key_for(2), key_for(3)]);
+        assert_eq!(aside.lock().unwrap().bytes, 0);
+        assert!(jobs.try_recv().is_err(), "no wake was needed: the queue was full");
+
+        // Nobody waits: the thread does, until there is room.
+        assert!(send_entry(&sender, &aside, 1, entry(4, 10), || true));
+        let waits = std::thread::spawn(move || send_entry(&sender, &aside, 1, entry(5, 10), || false));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!waits.is_finished());
+        assert!(matches!(jobs.recv(), Ok(Job::Entry { key, .. }) if key == key_for(4)));
+        assert!(waits.join().unwrap());
+        assert!(matches!(jobs.recv(), Ok(Job::Entry { key, .. }) if key == key_for(5)));
+    }
+
+    #[test]
+    fn what_is_set_aside_has_a_limit_and_a_writer_that_is_gone_gets_nothing() {
+        let entry = |bytes: usize| PendingEntry { key: key_for(7), record: Arc::new(vec![0; bytes]), replace: false };
+        let mut aside = Aside::default();
+        assert!(aside.put(0, entry(ASIDE_MOST)).is_ok());
+        assert!(aside.put(1, entry(1)).is_err());
+        assert_eq!(aside.take(0).len(), 1);
+        assert!(aside.put(1, entry(1)).is_ok());
+        let (sender, jobs) = sync_channel::<Job>(1);
+        drop(jobs);
+        assert!(!send_entry(&sender, &Mutex::new(Aside::default()), 0, entry(1), || true));
+    }
 
     #[test]
     fn unidentified_devices_do_not_retain_records_without_a_writer() {

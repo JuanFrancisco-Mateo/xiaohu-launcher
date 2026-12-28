@@ -76,6 +76,7 @@
 // site 3; how often the console's cap is reached for these rays.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _743;
 static bool _16628;
@@ -1581,7 +1582,7 @@ void comp_main()
                         uint site1_contribution = 0u;
                         uint site1_geometry = 0u;
                         uint site1_count = 0u;
-                        if ((site1_tmin <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
+                        if ((site1_tmin <= site1_tmax) && ray_sound(site1_origin, site1_direction))
                         {
                             RayDesc site1_ray = {site1_origin, site1_tmin, site1_direction, site1_tmax};
                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
@@ -1713,7 +1714,7 @@ void comp_main()
                                 uint site2_contribution = 0u;
                                 uint site2_geometry = 0u;
                                 uint site2_count = 0u;
-                                if ((site2_tmin <= site2_tmax) && !any(isnan(site2_origin)) && !any(isnan(site2_direction)))
+                                if ((site2_tmin <= site2_tmax) && ray_sound(site2_origin, site2_direction))
                                 {
                                     RayDesc site2_ray = {site2_origin, site2_tmin, site2_direction, site2_tmax};
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site2_q;
@@ -2186,7 +2187,7 @@ void comp_main()
                                     uint site3_contribution = 0u;
                                     uint site3_geometry = 0u;
                                     uint site3_count = 0u;
-                                    if ((site3_tmin <= site3_tmax) && !any(isnan(site3_origin)) && !any(isnan(site3_direction)))
+                                    if ((site3_tmin <= site3_tmax) && ray_sound(site3_origin, site3_direction))
                                     {
                                         RayDesc site3_ray = {site3_origin, site3_tmin, site3_direction, site3_tmax};
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site3_q;
@@ -2286,7 +2287,7 @@ void comp_main()
                                             uint site4_contribution = 0u;
                                             uint site4_geometry = 0u;
                                             uint site4_count = 0u;
-                                            if ((site4_tmin <= site4_tmax) && !any(isnan(site4_origin)) && !any(isnan(site4_direction)))
+                                            if ((site4_tmin <= site4_tmax) && ray_sound(site4_origin, site4_direction))
                                             {
                                                 RayDesc site4_ray = {site4_origin, site4_tmin, site4_direction, site4_tmax};
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site4_q;

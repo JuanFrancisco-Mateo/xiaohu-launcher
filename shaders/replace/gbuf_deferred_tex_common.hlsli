@@ -211,6 +211,38 @@ float sanitize_export(float x)
     return select(isnan(x), 0.0f, r);
 }
 
+#ifdef XIAOHU_PAIR_HALVES
+#include "foliage_pair.hlsli"
+
+struct PairInput
+{
+    noperspective float4 pos       : SV_Position;  // reg 0: xyzw (xy w used)
+    linear float2        uv0       : TEXCOORD0;    // reg 1: xy
+    linear float         detFade   : TEXCOORD9;    // reg 1: z
+    linear float3        normal    : TEXCOORD1;    // reg 2: xyz
+    linear float3        tangent   : TEXCOORD4;    // reg 3: xyz
+    linear float3        worldPos  : TEXCOORD3;    // reg 4: xyz
+    linear float4        prevClip  : TEXCOORD10;   // reg 5: xyzw (xy w used)
+    nointerpolation uint corner    : COLOR1;       // place in the palette (22), sign (2), fade (8)
+    nointerpolation uint plant     : COLOR2;       // the instance's word
+    float3               bary      : SV_Barycentrics;
+};
+
+// What the rows of the ordinary build hold (those read).
+struct PsInput
+{
+    float4 pos;
+    float4 color1;
+    float2 uv0;
+    float  detFade;
+    float3 normal;
+    float4 tangent;
+    float3 worldPos;
+    float4 color2;
+    float4 prevClip;
+    float4 alphaFade;
+};
+#else
 struct PsInput
 {
     noperspective float4 pos       : SV_Position;  // reg 0: xyzw (xy w used)
@@ -224,6 +256,7 @@ struct PsInput
     linear float4        prevClip  : TEXCOORD10;   // reg 7: xyzw (xy w used)
     nointerpolation float4 alphaFade : TEXCOORD17; // reg 8: xyzw (x used)
 };
+#endif
 
 struct PsOutput
 {
@@ -234,8 +267,20 @@ struct PsOutput
     float2 mrt4 : SV_Target4;
 };
 
+#ifdef XIAOHU_PAIR_HALVES
+PsOutput main(PairInput sent)
+{
+    PsInput inp;
+    inp.pos      = sent.pos;
+    inp.uv0      = sent.uv0;
+    inp.detFade  = sent.detFade;
+    inp.normal   = sent.normal;
+    inp.worldPos = sent.worldPos;
+    inp.prevClip = sent.prevClip;
+#else
 PsOutput main(PsInput inp)
 {
+#endif
     // --- User data & batched uniform descriptor-table loads ---
     uint udShift = XIAOHU_HOST_ZERO(ud[4].y);
     uint4 ud2 = ud[2u + udShift];
@@ -285,6 +330,25 @@ PsOutput main(PsInput inp)
     uint slot_detail = bindless_slot(matIdx03.w);
     uint slot_spec   = bindless_slot(matIdx45.x);
     uint slot_norm   = bindless_slot(matIdx45.y);
+
+#ifdef XIAOHU_PAIR_HALVES
+    // What the mesh program no longer sends. The palette is the material's own (its third word).
+    uint3 corners = uint3(
+        GetAttributeAtVertex(sent.corner, 0),
+        GetAttributeAtVertex(sent.corner, 1),
+        GetAttributeAtVertex(sent.corner, 2));
+    Texture1D<float4> tex_palette = ResourceDescriptorHeap[bindless_slot(matIdx03.z)];
+    inp.color1 = float4(pair_mix3(
+        tex_palette.Load(int2(int(corners.x & 0x003fffffu), 0)).xyz,
+        tex_palette.Load(int2(int(corners.y & 0x003fffffu), 0)).xyz,
+        tex_palette.Load(int2(int(corners.z & 0x003fffffu), 0)).xyz, sent.bary), 0.0f);
+    uint3 signs = (corners >> 22u) & 3u;
+    float3 side = select((signs & 2u) != 0u, float3(-1.0f, -1.0f, -1.0f), float3(signs));
+    inp.tangent = float4(sent.tangent, pair_mix(side, sent.bary));
+    inp.color2 = float4(pair_tint(sent.plant),
+        (sent.plant >> 31u) != 0u ? float((sent.plant >> 24u) & 0x7fu) * asfloat(0x3c010204u) : 1.0f);
+    inp.alphaFade = float4(pair_fade(corners.x >> 24u), 0.0f, 0.0f, 0.0f);
+#endif
 
     // Per-object header, world origin, camera inverse-projection, rain flags.
     float  objWetFlag = asfloat(buf_t1_060.Load(raw_addr(t1_060_base, 0x0000u)));

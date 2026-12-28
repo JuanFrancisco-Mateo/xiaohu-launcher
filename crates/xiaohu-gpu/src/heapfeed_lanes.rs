@@ -544,8 +544,7 @@ fn refill<'a>(lane: &'a ThreadLane, g: MutexGuard<'a, LaneState>) -> Option<Mute
                 drop(g);
                 // (The caller then goes by `FEED`, which asks again and keeps
                 // the announcement if it is refused: `super::owe`.)
-                let m = want.make_or_owe()?;
-                let mut made = Some(m);
+                let mut made = want.make_or_owe()?;
                 cut = commit_and_cut(Detached::default(), &mut made);
                 drop(made);
                 g = lane.lock();

@@ -1,6 +1,7 @@
 // xiaohu-dxc: -Gis
 // Optimized SM 6.6 pixel shader replacement candidate for 6539386abadf88c7
 // Skinned foliage G-buffer PS (paired with mesh 89a622617919c92a).
+// Built once more with XIAOHU_PAIR_HALVES into pair-halves/ (README, "Foliage pairs with fewer numbers a vertex").
 // Exact ABI & bit-exact semantics (-O3 -Gis); compiled for 1M and 2M view heaps.
 #include "view_heap_layout.hlsli"
 #include "host_forms.hlsli"
@@ -24,6 +25,24 @@ struct PSIn {
     float4 col1      : COLOR1;
     float4 tc6       : TEXCOORD6;
 };
+
+#ifdef XIAOHU_PAIR_HALVES
+#include "foliage_pair.hlsli"
+
+struct PairIn {
+    float4 pos         : SV_Position;
+    float4 tc0         : TEXCOORD0;
+    nointerpolation float3 tc1 : TEXCOORD1;
+    nointerpolation float side : TEXCOORD12;
+    nointerpolation float3 tc2 : TEXCOORD2;
+    nointerpolation uint plant : COLOR3;
+    float3 tc4         : TEXCOORD4;
+    float  col1        : COLOR1;
+    float4 tc6         : TEXCOORD6;
+    bool   front       : SV_IsFrontFace;
+    float3 bary        : SV_Barycentrics;
+};
+#endif
 
 struct PSOut {
     float4 rt0 : SV_Target0;
@@ -125,7 +144,19 @@ static void quad_derivs(float v, out float dx, out float dy) {
     dy = q2 - q0;
 }
 
+#ifdef XIAOHU_PAIR_HALVES
+PSOut main(PairIn sent) {
+    PSIn inp = (PSIn)0;
+    inp.pos   = sent.pos;
+    inp.tc0   = sent.tc0;
+    inp.col3  = pair_fade(sent.plant >> 24u);
+    inp.tc4   = sent.tc4;
+    inp.front = sent.front;
+    inp.col1  = float4(pair_tint(sent.plant), sent.col1);
+    inp.tc6   = sent.tc6;
+#else
 PSOut main(PSIn inp) {
+#endif
     PSOut outv = (PSOut)0;
 
     uint row = XIAOHU_HOST_ZERO(ud[4].y);
@@ -167,7 +198,18 @@ PSOut main(PSIn inp) {
     bool alive_grazing = true;
     [branch]
     if (c160x_nz || c144w_nz) {
+#ifdef XIAOHU_PAIR_HALVES
+        // The place seen from the camera: the view's rows, as the mesh program took them.
+        uint cb_view_off;
+        ByteAddressBuffer buf_view = open_cbv(table_entry(t1_base, 384u), cb_view_off);
+        float3 vm0 = asfloat(buf_view.Load3(min(cb_view_off, 0x7fffffc0u)));
+        float3 vm1 = asfloat(buf_view.Load3(min(cb_view_off + 16u, 0x7fffffc0u)));
+        float3 vm2 = asfloat(buf_view.Load3(min(cb_view_off + 32u, 0x7fffffc0u)));
+        float3 vm3 = asfloat(buf_view.Load3(min(cb_view_off + 48u, 0x7fffffc0u)));
+        float3 wp = mad(vm2, inp.tc4.z, mad(vm1, inp.tc4.y, pair_lmul3(vm0, inp.tc4.xxx))) + vm3;
+#else
         float3 wp = inp.tc11;
+#endif
         float3 dpx, dpy;
         quad_derivs(wp.x, dpx.x, dpy.x);
         quad_derivs(wp.y, dpx.y, dpy.y);
@@ -407,6 +449,22 @@ PSOut main(PSIn inp) {
         }
     }
 
+#ifdef XIAOHU_PAIR_HALVES
+    // The bitangent at the corners, as the mesh program made it, and the mix of all three
+    // (here, not at the start: a pixel thrown out above needs none of it).
+    float3 pairN[3] = { GetAttributeAtVertex(sent.tc1, 0), GetAttributeAtVertex(sent.tc1, 1), GetAttributeAtVertex(sent.tc1, 2) };
+    float3 pairT[3] = { GetAttributeAtVertex(sent.tc2, 0), GetAttributeAtVertex(sent.tc2, 1), GetAttributeAtVertex(sent.tc2, 2) };
+    float3 pairS = float3(GetAttributeAtVertex(sent.side, 0), GetAttributeAtVertex(sent.side, 1), GetAttributeAtVertex(sent.side, 2));
+    float3 pairB[3];
+    [unroll]
+    for (uint corner = 0u; corner < 3u; ++corner)
+    {
+        pairB[corner] = pair_lmul3(pair_cross(pairT[corner], pairN[corner]), pairS[corner].xxx);
+    }
+    inp.tc1 = pair_mix3(pairN[0], pairN[1], pairN[2], sent.bary);
+    inp.tc2 = pair_mix3(pairT[0], pairT[1], pairT[2], sent.bary);
+    inp.tc3 = pair_mix3(pairB[0], pairB[1], pairB[2], sent.bary);
+#endif
     // 7. Sample normal map (Texture 1, sampler 75) and material map (Texture 2, sampler 67)
     float face_sign = inp.front ? 1.0f : -1.0f;
     float3 vn_signed = float3(

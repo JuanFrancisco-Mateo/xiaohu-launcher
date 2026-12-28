@@ -69,7 +69,12 @@ struct RawBufRef {
 };
 
 uint table_raw_entry(uint table_base, uint byte_off) {
+#ifdef XIAOHU_RADEON_FLOATS
+    // (every offset is a multiple of 32, and the place of a word is below 2^30: no limit needed)
+    return table_lists.Load(((table_base >> 5u) << 2u) + (byte_off >> 3u));
+#else
     return table_lists.Load(min(((table_base + byte_off) >> 5u) << 2u, MAX_BYTE));
+#endif
 }
 
 uint table_slot(uint table_base, uint byte_off) {
@@ -124,9 +129,10 @@ float3 raw_f3(RawBufRef b, uint off) { return asfloat(raw_u3(b, off)); }
 float4 raw_f4(RawBufRef b, uint off) { return asfloat(raw_u4(b, off)); }
 
 #ifdef XIAOHU_RADEON_FLOATS
-float lmul(float a, float b) { return radeon_mul(a, b); }
-float3 lmul3(float a, float3 b) { return radeon_mul(a, b); }
-float3 lmul3v(float3 a, float3 b) { return radeon_mul(a, b); }
+// The plain product (radeon_floats.hlsli): the factors are finite, or zero times them ends in zero all the same.
+float lmul(float a, float b) { return a * b; }
+float3 lmul3(float a, float3 b) { return a * b; }
+float3 lmul3v(float3 a, float3 b) { return a * b; }
 #else
 float lmul(float a, float b) {
     return select(((asuint(a) & 0x7f800000u) == 0u) | ((asuint(b) & 0x7f800000u) == 0u), 0.0f, a * b);
@@ -160,12 +166,20 @@ uint pack_rgb9e5(float3 c) {
 }
 
 int med3_i(int x, int lo, int hi) {
+#ifdef XIAOHU_RADEON_FLOATS
+    return clamp(x, lo, hi); // (hi is never below lo)
+#else
     return max(min(x, lo), min(max(x, lo), hi));
+#endif
 }
 
 float frac_exact(float x) {
     float f = frac(x);
+#ifdef XIAOHU_RADEON_FLOATS
+    return f; // (a Radeon's own instruction is the console's: never 1)
+#else
     return (f >= 1.0f) ? asfloat(0x3f7fffffu) : f;
+#endif
 }
 
 float len_yxz(float3 v) {
@@ -324,12 +338,18 @@ float3 sample_probe_atlas_spec(
     float2 c0 = clamp(float2(lmul(oct_uv.x, sz0), lmul(oct_uv.y, sz0)), 0.5f, sz0 - 0.5f);
     float2 c1 = clamp(float2(lmul(oct_uv.x, sz1), lmul(oct_uv.y, sz1)), 0.5f, sz1 - 0.5f);
 
+#ifdef XIAOHU_RADEON_FLOATS
+    // (8 / size is a power of two: the same numbers without a division)
+    float2 uv0 = mad(c0, float(1u << (uint(mip0) & 31u)), float2(tile_x, tile_y)) * atlas_inv_size;
+    float2 uv1 = mad(c1, float(1u << (uint(mip1) & 31u)), float2(tile_x, tile_y)) * atlas_inv_size;
+#else
     float inv_sz0 = 1.0f / sz0;
     float inv_sz1 = 1.0f / sz1;
     float2 uv0 = float2(lmul(mad(8.0f * c0.x, inv_sz0, tile_x), atlas_inv_size.x),
                         lmul(mad(8.0f * c0.y, inv_sz0, tile_y), atlas_inv_size.y));
     float2 uv1 = float2(lmul(mad(8.0f * c1.x, inv_sz1, tile_x), atlas_inv_size.x),
                         lmul(mad(8.0f * c1.y, inv_sz1, tile_y), atlas_inv_size.y));
+#endif
 
     float3 s0 = atlas_tex.SampleLevel(samp_linear, uv0, mip0).xyz;
     float3 s1 = atlas_tex.SampleLevel(samp_linear, uv1, mip1).xyz;
@@ -441,6 +461,57 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     bool is_foliage_flag = (((gb_flags >> 3u) & 1u) == 1u);
     float flag_f = is_foliage_flag ? 1.0f : 0.0f;
 
+#ifdef XIAOHU_RADEON_FLOATS
+    // What the classification below comes to, by the material alone: which ones let light through always, which only
+    // with a thickness, and which keep it as one number, in the upper half of a byte, or as a profile of three.
+    RawBufRef sky_buf = open_raw_buf(table0, 0x3e0u);
+    uint gb_lo3 = gb_flags & 7u;
+    bool has_translucent = false;
+    float trans_thick = 0.0f;
+    float3 trans_rgb = float3(0.0f, 0.0f, 0.0f);
+    if (gb_lo3 != 4u && (gb_flags & 3u) != 1u) {
+        uint mat_id = uint(255.0f * tex_mat.Load(int3(depth_coord, 0)).w) & 31u;
+        uint mat_bit = 1u << mat_id;
+        float sss_param = tex_sss.Load(int3(depth_coord, 0)).w;
+        if (mat_id == 19u) {
+            has_translucent = true;
+            trans_thick = sss_param;
+            Texture2D<float4> tex_extra = ResourceDescriptorHeap[table_slot(table0, 0xe20u)];
+            float2 extra = tex_extra.Load(int3(depth_coord, 0)).zw;
+            uint h = (uint(255.0f * extra.y) << 8u) + uint(255.0f * extra.x);
+            uint profile_idx = raw_u1(sky_buf, (h > 0x7fffu) ? 0x5e0u : 0x5e4u);
+            RawBufRef sss_buf = open_raw_buf(table0, 0x660u);
+            uint pb = profile_idx * 48u;
+            float3 sss_rgb = asfloat(0x3a83126fu) * raw_f3(sss_buf, pb + 16u);
+            if (any(sss_rgb > 0.0f)) {
+                float3 p_params = raw_f3(sss_buf, pb + 36u); // exp, min, max
+                float thick = mad(p_params.z - p_params.y, exp2(p_params.x * RADEON_LOG2(1.0f - trans_thick)), p_params.y);
+                float3 e = exp2((asfloat(0xbef6384fu) * thick) * (1.0f / max(asfloat(0x38d1b717u), sss_rgb)));
+                trans_rgb = (0.25f * e) * mad(e, e, 3.0f);
+            }
+        } else if ((mat_bit & 0x181400a0u) != 0u || ((mat_bit & 0x0000181cu) != 0u && sss_param > 0.0f)) {
+            has_translucent = true; // 5, 7, 18, 20, 27, 28; 2, 3, 4, 11, 12 with a thickness
+            float raw_thick = (mat_id == 27u) ? asfloat(0x3d888889u) * float((uint(255.0f * sss_param) >> 4u) & 0xfu) : sss_param;
+            if (raw_thick > 0.0f) {
+                float x = saturate((1.0f - tex_opac.Load(int3(depth_coord, 0)).y) * raw_thick);
+                trans_thick = x;
+                float d = asfloat(0x3e4ccccdu) * x;
+                if (d > 0.0f) {
+                    float t = saturate(x + x);
+                    float e = exp2((1.0f / max(asfloat(0x38d1b717u), d)) * mad(t * t, asfloat(0x3dbb208eu), asfloat(0xbdc4f9d9u)));
+                    float tr = (0.25f * e) * mad(e, e, 3.0f);
+                    trans_rgb = float3(tr, tr, tr);
+                }
+            }
+        }
+    }
+    CbvRef cb_cam_off = open_cbv(table1, 0x220u);
+    float3 cam_origin = cbv_f3(cb_cam_off, 0x0c0u);
+    float3 world_pos = view_pos - cam_origin;
+    float3 view_dir = lmul3(rsqrt(mad(view_ray.z, view_ray.z, mad(view_ray.x, view_ray.x, view_ray.y * view_ray.y))), view_ray);
+    float3 trans_weight = asfloat(0x3f747643u) * trans_rgb;
+    bool spec1_alt_exp = has_translucent && (gb_lo3 == 3u);
+#else
     uint mat_id = uint(lmul(255.0f, tex_mat.Load(int3(depth_coord, 0)).w)) & 31u;
     uint mat_mask = MAT_FLAG_LUT[mat_id];
     float sss_param = tex_sss.Load(int3(depth_coord, 0)).w;
@@ -554,7 +625,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     } else if (any(sss_rgb > 0.0f)) {
         uint pb = profile_idx * 48u;
         float3 p_params = float3(raw_f1(sss_buf, pb + 36u), raw_f1(sss_buf, pb + 40u), raw_f1(sss_buf, pb + 44u)); // +36=exp, +40=min, +44=max
-        float thick = mad(p_params.z - p_params.y, exp2(lmul(p_params.x, log2(1.0f - trans_thick))), p_params.y);
+        float thick = mad(p_params.z - p_params.y, exp2(lmul(p_params.x, RADEON_LOG2(1.0f - trans_thick))), p_params.y);
         float k = asfloat(0xbef6384fu) * thick;
         float3 inv_s = float3(
             1.0f / max(asfloat(0x38d1b717u), sss_rgb.x),
@@ -574,6 +645,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     bool has_translucent = (!skip_trans) && (gb_lo2 != 1u);
     float3 trans_weight = has_translucent ? (asfloat(0x3f747643u) * trans_rgb) : float3(0.0f, 0.0f, 0.0f);
     bool spec1_alt_exp = has_translucent && (gb_lo3 == 3u);
+#endif
 
     // G-buffer normal, roughness, cloud/height attenuation
     Texture2D<float4> tex_gb_norm = ResourceDescriptorHeap[table_slot(table1, 0x0a0u)];
@@ -705,6 +777,37 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
                 uint px_i = pdata.x & 0x1fffu;
                 uint py_i = (pdata.x >> 13u) & 0x1fffu;
+#ifdef XIAOHU_RADEON_FLOATS
+                float3 pn; float pn_rz, pn_il;
+                decode_u8_normal_zp(pdata.z, pn, pn_rz, pn_il);
+
+                float ndot = max(0.0f, dot_yxz(pn, surf_n));
+                float dz = p_depth - lin_depth;
+                float rel_dz = lmul(abs(dz), inv_depth_safe);
+                float w_depth = saturate(asfloat(0x3faaaaabu) * (-rel_dz) + 1.0f);
+                float w = 0.0f;
+                // A probe that faces away or lies too far off weighs nothing, whatever the rest gives.
+                if (w_depth > 0.0f && ndot > 0.0f) {
+                    float ux = lmul(cam_res.z, float(px_i) + 0.5f);
+                    float uy = lmul(cam_res.w, float(py_i) + 0.5f);
+                    float p_ndc_x = mad(ux, 2.0f, -1.0f);
+                    float p_ndc_y = mad(uy, -2.0f, 1.0f);
+
+                    float3 ray;
+                    ray.x = mad(cam_x.x, p_ndc_x, mad(cam_x.y, p_ndc_y, cam_x.z));
+                    ray.y = mad(cam_y.x, p_ndc_x, mad(cam_y.y, p_ndc_y, cam_y.z));
+                    ray.z = mad(cam_z.x, p_ndc_x, mad(cam_z.y, p_ndc_y, cam_z.z));
+                    float3 p_pos = lmul3(p_depth, ray);
+
+                    float plane_dist = mad(p_pos.x, surf_n.x, mad(p_pos.y, surf_n.y, mad(p_pos.z, surf_n.z, pix_plane_d)));
+                    float plane_norm = RADEON_HELD(abs(plane_dist)) * inv_lin_depth;
+                    float w_plane = exp2(asfloat(0xc8f42400u) * (plane_norm * plane_norm));
+
+                    float2 dp = float2(mad(f_grid_w, ux, -probe_uv.x), mad(f_grid_h, uy, -probe_uv.y));
+                    float w_spatial = exp2(asfloat(0xc038aa3bu) * mad(dp.x, dp.x, dp.y * dp.y));
+                    w = lmul(lmul(lmul(ndot * ndot, w_spatial), w_plane), w_depth);
+                }
+#else
                 float3 pn; float pn_rz, pn_il;
                 decode_u8_normal_zp(pdata.z, pn, pn_rz, pn_il);
 
@@ -732,6 +835,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 float w_depth = saturate(asfloat(0x3faaaaabu) * (-rel_dz) + 1.0f);
 
                 float w = lmul(lmul(lmul(ndot * ndot, w_spatial), w_plane), w_depth);
+#endif
 
                 float fb_score = lmul(max(0.5f, ndot), 1.0f / (abs(dz) + 1.0f));
                 if (fb_score > fallback_best) {
@@ -739,7 +843,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                     fallback_idx = probe_idx;
                 }
 
+#ifdef XIAOHU_RADEON_FLOATS
+                if (w >= asfloat(0x00800000u)) { // (what is smaller counts as zero: 1 / w stays finite)
+#else
                 if (w > 0.0f) {
+#endif
                     weight_sum += w;
                     uint h = probe_idx + noise_seed;
                     h = mad24(h, 0x00c083c5u, 0x3c6ef35fu);
@@ -801,7 +909,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float len_sum = mad(len_yxz(bn_u), w_u, mad(len_yxz(bn_d), w_d, mad(len_yxz(bn_l), w_l, mad(len_yxz(bn_r), w_r, len_yxz(bn_c)))));
     float3 bn_avg = lmul3(inv_w_sum, bn_sum);
     float len_avg = lmul(inv_w_sum, len_sum);
-    float bn_inv_len = rsqrt(mad(bn_avg.z, bn_avg.z, mad(bn_avg.x, bn_avg.x, bn_avg.y * bn_avg.y)));
+    float bn_inv_len = RADEON_HELD(rsqrt(mad(bn_avg.z, bn_avg.z, mad(bn_avg.x, bn_avg.x, bn_avg.y * bn_avg.y))));
     float3 bn_scaled = lmul3(bn_inv_len, lmul3(len_avg, bn_avg));
     float bn_len = len_yxz(bn_scaled);
 
@@ -814,7 +922,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         float exp_hi = is_foliage_flag ? cbv_f1(cb1, 0x0e4u) : cbv_f1(cb1, 0x1fcu);
         float2 bent_p = cbv_f2(cb1, 0x0dcu);
         float power = mad(exp_hi - bent_p.y, dist_f, bent_p.y);
-        ao_vis = exp2(lmul(power, log2(bn_len)));
+        ao_vis = exp2(lmul(power, RADEON_LOG2(bn_len)));
         float bent_scale = bent_p.x;
         if (has_translucent) {
             float bent_p_trans = cbv_f1(cb1, 0x0f8u);
@@ -825,7 +933,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             float inv_ao = 1.0f / ao_vis;
             float3 bn_dir = lmul3(inv_ao, bn_scaled);
             float3 mixed_n = mad(mad(inv_ao, -bn_scaled, surf_n), blend, bn_dir);
-            sh_n = lmul3(rsqrt(mad(mixed_n.z, mixed_n.z, mad(mixed_n.x, mixed_n.x, mixed_n.y * mixed_n.y))), mixed_n);
+            sh_n = lmul3(RADEON_HELD(rsqrt(mad(mixed_n.z, mixed_n.z, mad(mixed_n.x, mixed_n.x, mixed_n.y * mixed_n.y)))), mixed_n);
         }
         cone_cos = saturate(1.0f - blend);
     }
@@ -893,7 +1001,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
 
     // Translucent back-lit RGB9E5 probe gather (T1 + 0x080)
+#ifdef XIAOHU_RADEON_FLOATS
+    if (has_translucent && any(trans_weight > 0.0f)) { // (nothing gets through: nothing to add)
+#else
     if (has_translucent) {
+#endif
         Buffer<uint> back_buf = ResourceDescriptorHeap[table_slot(table1, 0x080u)];
         float3 back_sum = float3(0.0f, 0.0f, 0.0f);
         float back_wsum = 0.0f;
@@ -957,9 +1069,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         float3 sky_tint = raw_f3(sky_buf, 0x4fcu);
 
         float z_fade = saturate(mad(world_pos.z, sky_z_fade.x, sky_z_fade.y));
-        float z_pow = exp2(lmul(sky_pow, log2(z_fade)));
+        float z_pow = exp2(lmul(sky_pow, RADEON_LOG2(z_fade)));
         float one_m_z = saturate(1.0f - z_pow);
+#ifdef XIAOHU_RADEON_FLOATS
+        float sky_mip = sky_mip_scale * one_m_z;
+#else
         float sky_mip = select((asuint(one_m_z) & 0x7f800000u) == 0u, 0.0f, sky_mip_scale * one_m_z);
+#endif
         float2 sky_uv = mad(sky_uv_xform.zw, world_pos.xy, sky_uv_xform.xy);
 
         Texture2D<float4> tex_sky = ResourceDescriptorHeap[table_slot(table0, 0xb80u)];
@@ -988,14 +1104,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         out_diff_p[px] = pack_rgb9e5(out_diff);
     } else {
         RWTexture2D<float4> out_diff_u = ResourceDescriptorHeap[table_slot(table1, 0x1c0u)];
-        out_diff_u[px] = float4(out_diff, 0.0f);
+        out_diff_u[px] = float4(RADEON_NUMBER(out_diff), 0.0f);
     }
 
     // Metadata pack (T1 + 0x160) & specular dispatch flags (T1 + 0x100)
     Buffer<uint4> meta_buf = ResourceDescriptorHeap[table_slot(table0, 0x5c0u)];
     uint probe_meta_y = meta_buf[min(chosen_probe, MAX_ELEMENT)].y;
     float meta_pow = cbv_f1(cb1, 0x080u);
-    float meta_val = exp2(lmul(meta_pow, log2(mad(asfloat(0xbb808081u), float(probe_meta_y), 1.0f))));
+    float meta_val = exp2(lmul(meta_pow, RADEON_LOG2(mad(asfloat(0xbb808081u), float(probe_meta_y), 1.0f))));
 
     float bent_dot = dot_yxz(lmul3(bn_len, sh_n), surf_n);
     float bent_ao = saturate(asfloat(0x3f969696u) * bent_dot);
@@ -1049,12 +1165,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             ao_exp = max(s1_exp.x, lmul(s1_exp.y, th2));
         } else {
             float2 s1_exp = cbv_f2(cb1, 0x0e8u);
+#ifdef XIAOHU_RADEON_FLOATS
+            float prod = s1_exp.y * th2;
+#else
             float prod = select((asuint(th2) & 0x7f800000u) == 0u, 0.0f, s1_exp.y * th2);
+#endif
             ao_exp = max(s1_exp.x, prod);
         }
-        float ao_factor = exp2(lmul(log2(bent_ao), ao_exp));
+        float ao_factor = exp2(lmul(RADEON_LOG2(bent_ao), ao_exp));
 
-        out_spec1[px] = float4(lmul3(ao_factor, spec1_c), 0.0f);
+        out_spec1[px] = float4(RADEON_NUMBER(lmul3(ao_factor, spec1_c)), 0.0f);
     }
 
     // Specular 2 (T1 + 0x1a0)
@@ -1062,7 +1182,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         RWTexture2D<float4> out_spec2 = ResourceDescriptorHeap[table_slot(table1, 0x1a0u)];
         float3 refl2 = mad(surf_n, -(2.0f * dot_yxz(view_dir, surf_n)), view_dir);
         float3 spec2_c = sample_probe_atlas_spec(tex_atlas, atlas_inv_size, chosen_probe, probe_n, probe_raw_z, probe_inv_len, refl2, roughness, rough_mip_scale);
-        out_spec2[px] = float4(spec2_c, 0.0f);
+        out_spec2[px] = float4(RADEON_NUMBER(spec2_c), 0.0f);
     }
 
     // Half-res packed 6-5-5 output (T1 + 0x200) on even pixels

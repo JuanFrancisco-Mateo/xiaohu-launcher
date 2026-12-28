@@ -1549,6 +1549,11 @@ static ON_PRESENT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 /// Optional HLE diagnostic sampled at the title boundary.
 pub static HLE_COUNT_PRESENT: std::sync::OnceLock<fn(u64)> = std::sync::OnceLock::new();
 
+/// Optional test-only hook invoked once per present with `(frame, total_draws)`.
+/// Remains unset unless `XIAOHU_TEST_UPSCALE_CYCLE` is enabled.
+pub static TEST_UPSCALE_CYCLE_PRESENT: std::sync::OnceLock<fn(u64, u64)> =
+    std::sync::OnceLock::new();
+
 /// Sets what runs after each present.
 pub fn on_present(hook: fn()) {
     let _ = ON_PRESENT.set(hook);
@@ -1718,11 +1723,15 @@ extern "system" fn present<const MODS: bool>(
             }
         }
     }
-    crate::capture::frame_drew(frame, crate::draw::drawn());
+    let total_draws = crate::draw::drawn();
+    crate::capture::frame_drew(frame, total_draws);
     #[cfg(feature = "diagnostics")]
     crate::framerec::presented(frame);
     if crate::replay::is_enabled() {
-        crate::replay::on_present(frame, crate::draw::drawn());
+        crate::replay::on_present(frame, total_draws);
+    }
+    if let Some(hook) = TEST_UPSCALE_CYCLE_PRESENT.get() {
+        hook(frame, total_draws);
     }
     #[cfg(feature = "diagnostics")]
     if crate::capture::listed(frame) {

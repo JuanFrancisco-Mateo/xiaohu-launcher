@@ -51,6 +51,7 @@
 // translation as here); only lane 0's code uses what it reads.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _1338;
 static bool _7550;
@@ -80,7 +81,7 @@ static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH
 // t min <= t max; a lane whose ray fails it misses.
 bool ray_valid(RayDesc r)
 {
-    return !(isnan(r.TMin) || isnan(r.TMax) || any(isnan(r.Origin)) || any(isnan(r.Direction))) && r.TMin <= r.TMax;
+    return !(isnan(r.TMin) || isnan(r.TMax)) && ray_sound(r.Origin, r.Direction) && r.TMin <= r.TMax;
 }
 
 static uint3 gl_WorkGroupID;

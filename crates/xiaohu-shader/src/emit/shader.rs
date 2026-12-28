@@ -1074,6 +1074,7 @@ impl Shader {
         props: (u32, u32),
         first_lane: bool,
     ) -> V {
+        let nonuniform = nonuniform || (!matches!(index, V::Const(_)) && super::index_by_lane_here());
         // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4): table-backed descriptor
         // indices loaded via `rawBufferLoad` live in a VGPR. Passing a non-scalar
         // VGPR into `createHandleFromHeap(..., nonuniform=false)` in pixel shaders
@@ -1304,6 +1305,14 @@ impl Shader {
         let recover_early_depth = early_depth_override.unwrap_or_else(super::early_depth_recover);
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // Ahead of the clean-up, which then sees the ways the writes leave empty.
+        if self.mesh.is_some()
+            && super::mesh_outputs_once()
+            && let Some([threads, ..]) = self.threads
+            && self.m.write_mesh_outputs_once(threads)
+        {
+            MESH_ONCE_PROGRAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -1347,6 +1356,12 @@ impl Shader {
                     FLAT_READS.fetch_add(reads, std::sync::atomic::Ordering::Relaxed);
                 }
             }
+            // After the clean-up, which shows what is sent and read, and before the fold and the
+            // flags. Does nothing but for the pairs `pair_pack` makes.
+            if super::pair_pack::at_finish(&mut self) {
+                use super::bitcode::opt::{DEAD, FOLD, LOADS, REUSE};
+                self.m.optimise(passes & (DEAD | FOLD | LOADS | REUSE));
+            }
             if !self.pixel
                 && self.mesh.is_none()
                 && passes & super::bitcode::opt::REUSE != 0
@@ -1357,6 +1372,10 @@ impl Shader {
                 use super::bitcode::opt::{DEAD, FACTS, FIXED, FOLD, LOADS, REUSE};
                 self.m.optimise(passes & (DEAD | FOLD | REUSE | FACTS | LOADS | FIXED));
                 PLACED_PROGRAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            // Last: a join's size counts what is written.
+            if super::amd_tails() && passes & super::bitcode::opt::DEAD != 0 && self.m.copy_tails() > 0 {
+                TAILS_PROGRAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let used = self.m.usage();
             if dxil_opt != 0 && used.wave_ops {
@@ -1810,6 +1829,9 @@ impl Shader {
 
         if super::amd_join_edges() {
             self.m.skip_empty_edges();
+        }
+        if super::amd_nest_joins(super::by_hash::current_hash()) && self.m.nest_joins(16) > 0 {
+            NESTED_PROGRAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
@@ -2890,6 +2912,17 @@ pub fn mesh_flat_asked() -> bool {
     *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_MESH_FLAT"))
 }
 
+/// The programs of this process's translations that `XIAOHU_MESH_OUTPUTS_ONCE` changed.
+static MESH_ONCE_PROGRAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn mesh_once_programs() -> u64 {
+    MESH_ONCE_PROGRAMS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The programs of this process's translations that `XIAOHU_AMD_TAILS` changed.
+static TAILS_PROGRAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The programs of this process's translations that `XIAOHU_AMD_NEST_JOINS` changed.
+static NESTED_PROGRAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PLACED_PROGRAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The programs of this process's translations that `XIAOHU_AMD_PLACE_VALUES` changed.

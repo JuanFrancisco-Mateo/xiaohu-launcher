@@ -54,7 +54,12 @@ static const uint MAT_FLAG_LUT[32] = {
 };
 
 uint table_entry(uint table_base, uint byte_off) {
+#ifdef XIAOHU_RADEON_FLOATS
+    // (every offset is a multiple of 32, and the place of a word is below 2^30: no limit needed)
+    return table_lists.Load(((table_base >> 5u) << 2u) + (byte_off >> 3u));
+#else
     return table_lists.Load(min(((table_base + byte_off) >> 5u) << 2u, MAX_BYTE));
+#endif
 }
 
 uint table_slot(uint table_base, uint byte_off) {
@@ -105,9 +110,10 @@ RawBufRef open_raw(uint table_base, uint byte_off) {
 }
 
 #ifdef XIAOHU_RADEON_FLOATS
-float lmul(float a, float b) { return radeon_mul(a, b); }
-float3 lmul3(float a, float3 b) { return radeon_mul(a, b); }
-float3 lmul3v(float3 a, float3 b) { return radeon_mul(a, b); }
+// The plain product (radeon_floats.hlsli): the factors are finite, or zero times them ends in zero all the same.
+float lmul(float a, float b) { return a * b; }
+float3 lmul3(float a, float3 b) { return a * b; }
+float3 lmul3v(float3 a, float3 b) { return a * b; }
 #else
 float lmul(float a, float b) {
     bool za = (asuint(a) & 0x7f800000u) == 0u;
@@ -197,7 +203,7 @@ float3 decode_ts_normal_world(float u_raw, float v_raw, float3 b1, float3 b2, fl
 }
 
 float3 norm_exact(float3 v) {
-    float rsq = rsqrt(mad(v.z, v.z, mad(v.x, v.x, v.y * v.y)));
+    float rsq = RADEON_HELD(rsqrt(mad(v.z, v.z, mad(v.x, v.x, v.y * v.y))));
     return lmul3(rsq, v);
 }
 
@@ -272,7 +278,11 @@ bool test_spec_frustum_and_dither(
     float4 p4,
     bool gbuf_flag_bit3
 ) {
+#ifdef XIAOHU_RADEON_FLOATS
+    if (surf_type == 6u && asfloat(raw_300.load1(0x160u)) == 1.0f) { // (without it the planes decide nothing)
+#else
     if (surf_type == 6u) {
+#endif
         float lin_d = (depth_ab.y * depth_ab.x) / mad(depth_ab.y - depth_ab.x, depth, depth_ab.x);
         float3 P = view_dir_unnorm * lin_d;
         float4 pl0 = asfloat(raw_300.load4(0x20cu));
@@ -318,6 +328,58 @@ bool test_spec_frustum_and_dither(
         : saturate(mad(cb_100.z, v10, cb_100.w));
     return max(prob_b, prob_a) > rng;
 }
+
+#ifdef XIAOHU_RADEON_FLOATS
+// The colour of the mirror image after thickness, coat and water. Asked at the end alone, by the smooth surfaces that
+// no ray is sent from.
+float3 f0_adjusted(float3 f0, uint flags, float3 sss_eff, uint sss_flag_56, float4 state, float water_d, RawBufRef raw_2c0) {
+    float coat_inv = state.x;
+    float coat_f0_eff = state.y;
+    float coat_w_eff = state.z;
+    float wet_29 = state.w;
+    // F0 tint / coat / wetness / water adjustments (0x2a64..0x2dc8)
+    if ((flags & 12u) == 12u) {
+        float3 f_t = saturate((25.0f * sss_eff) * f0);
+        if (sss_flag_56 != 0u) {
+            float lum = mad(asfloat(0x3f372474u), f_t.y, mad(asfloat(0x3e59999au), f_t.x, asfloat(0x3d93a92au) * f_t.z));
+            float s16 = asfloat(raw_2c0.load1(0x140u));
+            f_t = mad(s16, lum - f_t, f_t);
+        }
+        float w_tint = coat_inv;
+        if ((flags & 0x2420u) == 32u) {
+            float m = saturate(asfloat(0x42055556u) * max(max(sss_eff.x, sss_eff.y), sss_eff.z));
+            w_tint = (m * m * coat_inv) * mad(-2.0f, m, 3.0f);
+        }
+        f0 = mad(w_tint, f_t - f0, f0);
+    }
+
+    if ((flags & 1u) != 0u) {
+        float sc = sqrt(coat_f0_eff);
+        float inv_1ms = 1.0f / (1.0f - sc);
+        float k_m = mad(-(1.0f + sc), inv_1ms, 1.0f);
+        float k_p = mad(1.0f + sc, inv_1ms, 1.0f);
+        float3 sf = sqrt(f0);
+        float3 r = saturate(mad(k_p, sf, k_m) / mad(k_m, sf, k_p));
+        f0 = mad(mad(r, r, -f0), coat_w_eff, f0);
+    }
+
+    if (((flags & 0x80u) == 0u) && (wet_29 > 0.0f)) {
+        float3 fw = f0_ior_water(f0);
+        float w_w = ((flags & 1u) == 0u) ? wet_29 : (wet_29 * (1.0f - coat_w_eff));
+        f0 = mad(fw - f0, w_w, f0);
+    }
+
+    if (((flags & 0x80u) == 0u) && (water_d > 0.0f)) {
+        float3 fw = f0_ior_water(f0);
+        if ((flags & 1u) != 0u) {
+            f0 = mad(fw - f0, 1.0f - coat_w_eff, f0);
+        } else {
+            f0 = fw;
+        }
+    }
+    return f0;
+}
+#endif
 
 [WaveSize(32)]
 [numthreads(64, 1, 1)]
@@ -394,6 +456,12 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     float3 tangent = float3(0.0f, 0.0f, 0.0f);
     float3 bitangent = float3(0.0f, 0.0f, 0.0f);
     float3 f0 = float3(0.0f, 0.0f, 0.0f);
+#ifdef XIAOHU_RADEON_FLOATS
+    float3 f0_sss = float3(0.0f, 0.0f, 0.0f);
+    float4 f0_state = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float f0_water = 0.0f;
+    uint f0_profile = 0u;
+#endif
     float aniso_val = 0.0f;
     float rough_0 = 0.0f;
     float rough_1 = 0.0f;
@@ -559,10 +627,14 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                     rough_sec = gbuf_13c0.y;
                 } else if ((mat_flags & 0x8001u) == 0x8001u) {
                     float3 b1, b2;
+#ifndef XIAOHU_RADEON_FLOATS
                     frisvad_basis(n_prim, b1, b2);
+#endif
                     uint q36 = uint(255.0f * gbuf_13c0.y);
                     if ((mat_flags & 0x10000u) == 0u) {
+#ifndef XIAOHU_RADEON_FLOATS // (no use of a tangent without bit 2 of the flags)
                         tangent = decode_tangent_3bit(gbuf_13c0.z, q36, b1, b2);
+#endif
                         uint q42 = uint(mad(asfloat(0x3ffeffffu), gbuf_bc0.w, asfloat(0x3b808081u)));
                         coat_w_raw = saturate(asfloat(0x40008102u) * mad(asfloat(0xbf008081u), float(q42), gbuf_bc0.w));
                         coat_f0 = (q42 != 0u) ? asfloat(0x3da3d70au) : asfloat(0x3d23d70au);
@@ -570,6 +642,9 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                         uint q42 = uint(255.0f * gbuf_bc0.w);
                         coat_w_raw = asfloat(0x3d888889u) * float(q42 & 15u);
                         rough_sec = asfloat(0x3d888889u) * float((q42 >> 4u) & 15u);
+#ifdef XIAOHU_RADEON_FLOATS
+                        frisvad_basis(n_prim, b1, b2);
+#endif
                         n_base = decode_ts_normal_world(gbuf_13c0.z, gbuf_13c0.w, b1, b2, n_prim);
                         tangent = float3(0.0f, 0.0f, 0.0f);
                         coat_f0 = (q36 != 0u) ? asfloat(0x3da3d70au) : asfloat(0x3d23d70au);
@@ -624,11 +699,13 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                     }
                     rough_sec = 0.0f;
                 } else if ((mat_flags & 0x8040u) == 0x8040u) {
+#ifndef XIAOHU_RADEON_FLOATS // (no use of a tangent without bit 2 of the flags)
                     float3 b1, b2;
                     frisvad_basis(n_prim, b1, b2);
                     uint q42 = uint(mad(asfloat(0x40feffffu), gbuf_bc0.w, asfloat(0x3b808081u)));
                     float ang = saturate(asfloat(0x41039ce7u) * mad(asfloat(0xbe008081u), float(q42), gbuf_bc0.w));
                     tangent = decode_tangent_3bit(ang, q42, b1, b2);
+#endif
                     rough_sec = 0.0f;
                 } else {
                     if ((mat_flags & 0x1000u) == 0u) {
@@ -661,6 +738,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                         aniso_raw = mad(a36, 2.0f, -1.0f);
                         tangent = decode_tangent_1bit(gbuf_13c0.x, q36 & 1u, b1, b2);
                     }
+#ifndef XIAOHU_RADEON_FLOATS // (no use of a tangent without bit 2 of the flags)
                     if ((flags & 0x8200u) == 0x8000u) {
                         if ((flags & 0x10000u) == 0u) {
                             float3 b1, b2;
@@ -671,6 +749,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                             tangent = float3(0.0f, 0.0f, 0.0f);
                         }
                     }
+#endif
                     if (((flags >> 3u) & 1u) != 0u) {
                         sss_raw = gbuf_13c0.xyz;
                         sss_rough_a = gbuf_13c0.w;
@@ -745,7 +824,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                             float4 s8_11 = asfloat(cb_15c0.load4(0x50u));
                             rough_base = s12_13.x;
                             aniso_raw = s12_13.y;
-                            float t_pow = exp2(lmul(s8_11.z, log2(saturate(lmul(s8_11.x, r_len)))));
+                            float t_pow = exp2(lmul(s8_11.z, RADEON_LOG2(saturate(lmul(s8_11.x, r_len)))));
                             float3 delta = mad(-dir_raw, rsq_dir, -p1_vec);
                             float3 nb_raw = mad(-t_pow, lmul3(s8_11.y, delta), mad(s8_11.y, delta, p1_vec));
                             float rsq_nb = rsqrt(mad(nb_raw.z, nb_raw.z, mad(nb_raw.x, nb_raw.x, nb_raw.y * nb_raw.y)));
@@ -822,6 +901,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             float rsq_e = rsqrt(mad(oz, oz, mad(ox, ox, oy * oy)));
             n_diff_b = float3(lmul(ox, rsq_e), lmul(oy, rsq_e), lmul(oz, rsq_e));
 
+#ifndef XIAOHU_RADEON_FLOATS // (no use of a tangent without bit 2 of the flags)
             float3 b1, b2;
             frisvad_basis(n_prim, b1, b2);
             uint q36 = uint(255.0f * gbuf_13c0.y);
@@ -835,6 +915,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             w1 = n1 ? -w1 : w1;
             w2 = n2 ? -w2 : w2;
             tangent = mad(b2, w2, lmul3(w1, b1));
+#endif
 
             eye_wet_59 = saturate(asfloat(0x41ac3006u) * f0.x);
             float f0_eye = bm_hit ? asfloat(0x3bbf35bau) : asfloat(0x3d3e4dd8u);
@@ -850,6 +931,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         float r_base_c = saturate(rough_add + rough_base);
         float r_sec_c = saturate(rough_add + rough_sec);
 
+#ifndef XIAOHU_RADEON_FLOATS // (there at the end, where alone it is used)
         // Compute bitangent (0x24fc..0x25c4)
         if ((flags & 0x8200u) == 0x8200u) {
             float3 ref_v = (abs(n_geom.z) < asfloat(0x3f7d70a4u)) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
@@ -861,6 +943,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
             float3 bv = cross_exact(tangent, n_geom);
             bitangent = norm_exact(bv);
         }
+#endif
 
         float aniso_s = (aniso_neg != 0u) ? -aniso_raw : aniso_raw;
         aniso_val = lmul(clamp(aniso_s, asfloat(0xbf733333u), asfloat(0x3f733333u)), coat_inv);
@@ -989,6 +1072,12 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         }
         has_second_lobe = (v51_sel != -1) || (((flags & 8u) != 0u) && any_sss);
 
+#ifdef XIAOHU_RADEON_FLOATS
+        f0_sss = sss_eff;
+        f0_state = float4(coat_inv, coat_f0_eff, coat_w_eff, wet_29);
+        f0_water = water_d;
+        f0_profile = sss_flag_56;
+#else
         // F0 tint / coat / wetness / water adjustments (0x2a64..0x2dc8)
         if ((flags & 12u) == 12u) {
             float3 f_t = saturate((25.0f * sss_eff) * f0);
@@ -1029,6 +1118,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                 f0 = fw;
             }
         }
+#endif
 
         rough_0 = (((flags >> 13u) & 1u) != 0u) ? r_extra : r_main;
         coat_rough_base = v10_wet;
@@ -1117,12 +1207,19 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     // Anisotropic bent specular normal (0x3bd4..0x3c8c)
     bool is_aniso_lobe0 = (lobe_sel == 0u) && (((flags >> 2u) & 1u) != 0u);
     if (use_rt_spec && is_aniso_lobe0) {
+#ifdef XIAOHU_RADEON_FLOATS
+        float3 aniso_dir = tangent;
+        if (!(aniso_val < 0.0f)) {
+            aniso_dir = norm_exact(cross_exact(tangent, n_geom)); // (flags with bit 2 never have 0x8200)
+        }
+#else
         float3 aniso_dir = (aniso_val < 0.0f) ? tangent : bitangent;
+#endif
         float r2 = r_out_w * r_out_w;
         float w_bend = lmul(saturate(5.0f * (r2 * r2)), abs(aniso_val));
         float3 bent = cross_exact(cross_exact(aniso_dir, V), aniso_dir);
         n_spec = mad(w_bend, bent - n_spec, n_spec);
-        float rsq_ns = rsqrt(mad(n_spec.z, n_spec.z, mad(n_spec.x, n_spec.x, n_spec.y * n_spec.y)));
+        float rsq_ns = RADEON_HELD(rsqrt(mad(n_spec.z, n_spec.z, mad(n_spec.x, n_spec.x, n_spec.y * n_spec.y))));
         n_spec = lmul3(rsq_ns, n_spec);
     }
 
@@ -1144,8 +1241,16 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
         }
         uint sub = ((m_code == 30u) || (m_code == 2u)) ? 2u : ((m_code == 13u) ? 3u : 1u);
         out_f |= sub;
+#ifdef XIAOHU_RADEON_FLOATS
+        float f0_sat = 0.0f;
+        if ((v10_cls < asfloat(0x3d4ccccdu)) && ((lobe_sel - 1u) > 1u)) {
+            f0 = f0_adjusted(f0, flags, f0_sss, f0_profile, f0_state, f0_water, open_raw(table0, 0x2c0u));
+            f0_sat = saturate(asfloat(0x402cf915u) * (max(max(f0.x, f0.y), f0.z) + asfloat(0xbda3d70au)));
+        }
+#else
         float max_f0 = max(max(f0.x, f0.y), f0.z);
         float f0_sat = saturate(asfloat(0x402cf915u) * (max_f0 + asfloat(0xbda3d70au)));
+#endif
         if ((f0_sat == 1.0f) && (v10_cls < asfloat(0x3d4ccccdu)) && ((lobe_sel - 1u) > 1u)) {
             out_f |= 0x80u;
         }

@@ -460,6 +460,7 @@ mod mock_host {
                 submitted: Mutex::new([0; 2]),
                 graphics_turn: GraphicsTurn::default(),
                 warm_pipeline_release: WarmPipelineRelease(None),
+                stale_sweep: crate::host::StaleSchedule::new(),
                 present_queue: None,
                 signalled: [const { AtomicU64::new(0) }; 2],
                 waited: Mutex::new([0; 2]),

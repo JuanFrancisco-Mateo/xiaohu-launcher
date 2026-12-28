@@ -1884,7 +1884,7 @@ static WATCH_INDEX_NO_STALL_INIT: OnceLock<bool> = OnceLock::new();
 static WATCH_INDEX_NO_STALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Resolve `XIAOHU_WATCH_INDEX_NO_STALL` (alias `VICTORY_WATCH_INDEX_NO_STALL`)
-/// on the startup thread (default OFF).
+/// on the startup thread (default ON since 28 Dec 2026; off in this crate's own tests).
 ///
 /// When on, `Picks::name_changed` uses a chunked sorted interval index that
 /// handles `by_watch` insertions and removals incrementally in O(log N) without
@@ -1892,7 +1892,7 @@ static WATCH_INDEX_NO_STALL: std::sync::atomic::AtomicBool = std::sync::atomic::
 /// and wide (`> 256` ranges) queries through the index instead of falling back
 /// to an O(|by_watch|) full hash-map scan. Exact old `WatchIndex` path when off.
 pub fn init_watch_index_no_stall() {
-    let on = env_bool_default_off_with_alias(
+    let on = env_bool_on_but_in_tests(
         &WATCH_INDEX_NO_STALL_INIT,
         "XIAOHU_WATCH_INDEX_NO_STALL",
         "VICTORY_WATCH_INDEX_NO_STALL",
@@ -4582,7 +4582,7 @@ pub(crate) fn pool_retire_by_look() -> bool {
     )
 }
 
-/// `XIAOHU_POOL_LET_GO` (alias `VICTORY_POOL_LET_GO`, default off): a host
+/// `XIAOHU_POOL_LET_GO` (alias `VICTORY_POOL_LET_GO`, default on): a host
 /// list notes the entries of its barriers also where a texture was used ahead
 /// of the first of them, so that they are applied at its submission and go when
 /// it has run (`crate::host` `clear_bits_missing`). Off: they stay on the list,
@@ -4591,7 +4591,7 @@ pub(crate) fn pool_retire_by_look() -> bool {
 #[inline]
 pub(crate) fn pool_let_go() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off_with_alias(
+    env_bool_on_but_in_tests(
         &ON,
         "XIAOHU_POOL_LET_GO",
         "VICTORY_POOL_LET_GO",
@@ -5295,11 +5295,11 @@ pub(crate) fn cpu_times_light() -> bool {
 
 /// Whether empty upload heaps stay for as long as memory is short, and one is
 /// made for all threads that want one at once (`XIAOHU_UPLOAD_HEAP_HOLD`, alias
-/// `VICTORY_UPLOAD_HEAP_HOLD`, default OFF until a run has shown the gain).
+/// `VICTORY_UPLOAD_HEAP_HOLD`, default ON, off in this crate's own tests).
 /// Read it through `crate::heaps::upload_hold`.
 pub(crate) fn upload_heap_hold() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off_with_alias(
+    env_bool_on_but_in_tests(
         &ON,
         "XIAOHU_UPLOAD_HEAP_HOLD",
         "VICTORY_UPLOAD_HEAP_HOLD",
@@ -7441,11 +7441,11 @@ pub(crate) fn kept_trim_bound() -> bool {
 }
 
 /// Have one upload heap made ahead on a thread of ours, and kept while empty,
-/// on cards under 10 GB too (`XIAOHU_UPLOAD_HEAP_AHEAD`, default OFF;
+/// on cards under 10 GB too (`XIAOHU_UPLOAD_HEAP_AHEAD`, default ON;
 /// `crate::heaps`). With `XIAOHU_ALLOC_OFF_FRAME` on it changes nothing.
 pub(crate) fn upload_heap_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_UPLOAD_HEAP_AHEAD"))
+    *ON.get_or_init(|| xiaohu_core::switch::asked("XIAOHU_UPLOAD_HEAP_AHEAD").unwrap_or(!cfg!(test)))
 }
 
 /// Begin the stock of upload heaps while the first world of a run loads, and
@@ -7524,11 +7524,14 @@ pub(crate) fn heap_parts_uploads() -> bool {
 }
 
 /// Keep one idle upload arena beside the one in use while there is memory to
-/// spare (`XIAOHU_STAGING_KEEP`, alias `VICTORY_STAGING_KEEP`, default OFF;
+/// spare, and have one thread make an arena for all that want one at once
+/// (`XIAOHU_STAGING_KEEP`, alias `VICTORY_STAGING_KEEP`, default ON;
 /// `crate::staging`).
 pub(crate) fn staging_keep() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_STAGING_KEEP", "VICTORY_STAGING_KEEP"))
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_STAGING_KEEP", "VICTORY_STAGING_KEEP").unwrap_or(!cfg!(test))
+    })
 }
 
 /// Do not send the parts of a buffer object again that are zeros and were zeros

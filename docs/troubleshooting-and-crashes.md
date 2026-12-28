@@ -79,6 +79,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** The title keeps what its streaming knows of each texture in a pool of 40,000 records and stops itself when the pool is empty. xiaohu has it made for 60,000 (`XIAOHU_TEXTURE_ROOM`, on by default; `play.log`: `texture records: the title's pool holds 60000 instead of 40000`).
 - **Fix:** Start again from the last save. If the line above is missing from `play.log`, remove `XIAOHU_TEXTURE_ROOM=0` from your settings; if it is there and the crash came all the same, add your zip-logs to a report.
 
+### `+0x515566b` — Crashes Near a Crowded Place
+- **Exact Cause:** The title makes each thing of the world near the player in full, in a pool of 1,500, and stops itself when the pool is empty. A longer draw distance or more traffic than the title's own can fill it. xiaohu has it made for 3,000 (`XIAOHU_OBJECT_ROOM`, on by default; `play.log`: `things of the world: the title's pool holds 3000 instead of 1500`).
+- **Fix:** Start again from the last save and lower the draw distance. If the line above is missing from `play.log`, remove `XIAOHU_OBJECT_ROOM=0` from your settings; if it is there and the crash came all the same, add your zip-logs to a report.
+
 ### `+0xfa05d` / `+0xf9f58` — Crashes After a Very Long Session
 - **Exact Cause:** The title keeps the constants and texture tables of all materials in one pool of 18 MiB, and its allocator does not check that it found room. With none left it writes or reads far outside its own list.
 - **Fix:** Start again from the last save. If it comes again, set `XIAOHU_MATERIAL_POOL_MIB=64` (46 MB more of memory and of card memory) and add your zip-logs to a report: `play.log` has lines `material pool: ... in use, the most so far`.

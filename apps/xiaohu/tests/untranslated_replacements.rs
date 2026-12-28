@@ -63,6 +63,8 @@ fn a_program_that_does_not_translate_takes_its_replacement_only_with_an_interfac
                 "a_program_that_does_not_translate_takes_its_replacement_only_with_an_interface",
             ])
             .env("XIAOHU_SHADER_REPLACE", &dir)
+            // (the ordinary files are compared, not their wide builds)
+            .env("XIAOHU_WIDE_LOADS", "0")
             .output()
             .unwrap();
         let out = String::from_utf8_lossy(&child.stdout);

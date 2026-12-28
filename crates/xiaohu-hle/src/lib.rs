@@ -57,6 +57,7 @@ pub mod gameclock;
 mod movesteps;
 pub mod title_limits;
 pub mod title_presets;
+pub mod trophies;
 mod host;
 pub mod moment_feed;
 pub mod one_game;

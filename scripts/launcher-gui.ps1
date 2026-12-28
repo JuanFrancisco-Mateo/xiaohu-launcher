@@ -11,6 +11,8 @@
 #             without a byte-order mark and with CRLF line ends; foreign keys and comments are kept in place.
 #   TWO QUESTIONS on the page Play (scripts\launcher-wish.ps1): what matters more, at a first start; how it ran, after
 #             playing. Their answers set only what nobody has chosen, marked as the launcher's own, with Undo.
+#   GRAPHICS MEMORY on the page Play (scripts\graphics-memory.ps1): which programs hold memory of the card, and closing the
+#             ones the player ticked, now or each time before Play. Nothing is ticked by itself.
 #   REPORT    scripts\report.ps1 run as REPORT.cmd runs it, its text shown with a Copy button.
 # The last mode chosen is kept in launcher.ini beside PLAY_FRAMEGEN.cmd (not in victory-settings.txt: every
 # VICTORY_ line there goes to the game as a switch and into each log's first line).
@@ -27,7 +29,7 @@ param(
     [string]$Preview = '',
     # With -Preview: the window's size in pixels at 100 % (960x520 is a 1920x1080 screen at 200 %).
     [string]$PreviewSize = '1200x800',
-    [ValidateSet('Play', 'System', 'Saves', 'Mods', 'Controller', 'Settings', 'Report', 'Help')][string]$PreviewPage = 'Play',
+    [ValidateSet('Play', 'System', 'Saves', 'Mods', 'Trophies', 'Controller', 'Settings', 'Report', 'Help')][string]$PreviewPage = 'Play',
     [ValidateSet('', 'medium', 'high')][string]$PreviewRenderScale = '',
     [ValidateSet('', 'on', 'off')][string]$PreviewFlipCover = '',
     # Off-screen snapshot mode: renders all tabs and Settings pages to PNGs in this folder without showing a window
@@ -62,6 +64,8 @@ $script:SettingsFileOverride = if ($Snapshot -and $SnapshotSettings) { $Snapshot
 try { . (Join-Path $scripts 'launch-checks.ps1') } catch { }
 try { . (Join-Path $scripts 'camera-suite.ps1') } catch { }
 try { . (Join-Path $scripts 'launcher-wish.ps1') } catch { }
+try { . (Join-Path $scripts 'graphics-memory.ps1') } catch { }
+try { . (Join-Path $scripts 'launcher-trophies.ps1') } catch { }
 $script:XiaohuVersion = if (Get-Command Get-XiaohuVersion -ErrorAction SilentlyContinue) { Get-XiaohuVersion $repo } else { '' }
 $script:XiaohuBrand = if ($script:XiaohuVersion) { "Xiaohu v$($script:XiaohuVersion)" } else { 'Xiaohu' }
 $script:LauncherTitle = "$($script:XiaohuBrand) Launcher"
@@ -1728,7 +1732,7 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
             $sid = [string]$s.id
             if ($notNvidia -and $sid -in @('reflex', 'dlss_preset', 'mfg_unlocker')) { continue }
             if ($isIntelGpu -and $sid -eq 'antilag2') { continue }
-            if (-not $isAmdGpu -and $sid -eq 'radeon_fast') { continue }
+            if (-not $isAmdGpu -and $sid -in @('radeon_fast', 'radeon_test')) { continue }
             if ($isGtx16 -and $sid -in @('dlss_preset', 'mfg_unlocker', 'ray_tracing', 'dlss_rr_shadows', 'steady_shadows', 'indoor_light', 'reflection_rays')) { continue }
             # On by themselves on every maker's card but Intel's (victory.exe: brain::on_by_itself).
             if ($isIntelGpu -and $sid -in @('adaptive_frame', 'neural_forecast')) { $s = $s | Select-Object -Property *; $s.default = 'off' }
@@ -1834,6 +1838,15 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
             $fgKept = (Resolve-FrameGenTimes $fgX $fgBy (Test-CardWithoutDlss $GpuName) $CardMB ((Get-NamedLine 'FG_NO_8GB_CAP' $keyMap $null) -eq '1') { 240 } $keepSavedX).Why -notin 'memory', 'fsr'
         }
         $itemsById['frame_generation'].Hint = if ($fgNeedsUpscalerHint) { $fgNeedsUpscalerHint } else { Get-FgSmallCardHint $fgCurId $CardMB 7000 $Card8BelowMB $fgKept }
+    }
+    # What "default" of the frame-rate cap is on this screen, in place of "Title".
+    if ($itemsById.ContainsKey('frame_rate') -and (Get-Command Get-DefaultFrameRate -ErrorAction SilentlyContinue)) {
+        $capTimes = if ($fgNeedsUpscalerHint -or $fgCurId -eq 'off') { 1 } elseif ($fgCurId -match '^([2-6])x$') { [int]$Matches[1] } elseif (Test-ModeFrameGen $script:Mode) { 2 } else { 1 }
+        $capDefault = Get-DefaultFrameRate $keyMap $barHz $capTimes
+        $capChoice = @($itemsById['frame_rate'].Choices | Where-Object { $_.Id -ieq 'default' })[0]
+        if ($capDefault -and $capChoice) {
+            $capChoice.Label = "$(Format-TitleCaseChoice (Resolve-LocaleText $msgs 'menu.value.default' 'default')) ($((Resolve-LocaleText $msgs 'menu.value.by_screen' '{0} on this screen').Replace('{0}', [string]$capDefault)))"
+        }
     }
     if ($itemsById.ContainsKey('upscaler')) {
         $itemsById['upscaler'].Hint = Get-XessFileHint $upCurId $XessRoot
@@ -1942,7 +1955,8 @@ function Get-SelfTestSchemaFixture {
     "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
     "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
     "XIAOHU_BRAIN", "XIAOHU_BRAIN_NEURAL", "XIAOHU_SKIP_HIDDEN", "XIAOHU_PHONE_PHOTOS", "XIAOHU_CAMERA_SUITE", "XIAOHU_TUNE", "XIAOHU_FRESH_AUTOSAVE", "XIAOHU_CONSOLE_PACE", "XIAOHU_SAVED_PLACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
-    "XIAOHU_AMBIENT_ROOM_NEAR", "XIAOHU_FG_EVEN_SHOW", "XIAOHU_GI_FRESH", "XIAOHU_GI_HOLD", "XIAOHU_RADEON_FAST", "XIAOHU_COLOR_FILTER", "XIAOHU_REFL_RAYS_HIGH", "XIAOHU_SETTING_GRASS_LOD",
+    "XIAOHU_AMBIENT_ROOM_NEAR", "XIAOHU_FG_EVEN_SHOW", "XIAOHU_GI_FRESH", "XIAOHU_GI_HOLD", "XIAOHU_RADEON_FAST", "XIAOHU_RADEON_TEST", "XIAOHU_COLOR_FILTER", "XIAOHU_REFL_RAYS_HIGH", "XIAOHU_SETTING_GRASS_LOD",
+    "XIAOHU_SHARP_SHADOWS", "XIAOHU_TEXTURES_FOR_SCREEN",
     "XIAOHU_HDR", "XIAOHU_HDR_MAX_NITS", "XIAOHU_HDR_PAPER_WHITE", "XIAOHU_LOAD_TIP",
     "XIAOHU_MFG_UNLOCKER", "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY", "XIAOHU_SKIP_INTRO", "XIAOHU_VSYNC"
   ],
@@ -2030,6 +2044,18 @@ function Get-SelfTestSchemaFixture {
       ]
     },
     {
+      "id": "radeon_test", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.radeon_test.label", "label_fallback": "Radeon test set",
+      "about_key": "setting.radeon_test.about", "about_fallback": "For AMD Radeon cards, with \"Faster on Radeon\" on: also uses what could make them faster still but has not run on a Radeon yet. The picture is meant to stay the same. If the card stops with it, it is not used again with this version. Takes effect after a restart. The first start then takes longer while the shaders are prepared again.",
+      "key": "XIAOHU_RADEON_TEST", "read_keys": ["XIAOHU_RADEON_TEST", "VICTORY_RADEON_TEST"],
+      "kind": "toggle", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_RADEON_TEST", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_RADEON_TEST", "value": "1"}]}
+      ]
+    },
+    {
       "id": "indoor_light", "page": "xiaohu", "section": "visual",
       "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
       "label_key": "setting.indoor_light.label", "label_fallback": "Calmer indoor light",
@@ -2066,6 +2092,30 @@ function Get-SelfTestSchemaFixture {
       "values": [
         {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_AMBIENT_ROOM_NEAR", "value": "0"}]},
         {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_AMBIENT_ROOM_NEAR", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "sharp_shadows", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.sharp_shadows.label", "label_fallback": "Sharper sun and lamp shadows",
+      "about_key": "setting.sharp_shadows.about", "about_fallback": "The sun's shadows get finer maps and stay sharp farther out, and so do lamps at night. Takes up to about 450 MB more graphics memory (250 MB or less on cards under 11 GB) and some frame rate, most where many shadows are in view (reckoned: 1 to 3 ms a frame, not measured yet). Takes effect after a restart.",
+      "key": "XIAOHU_SHARP_SHADOWS", "read_keys": ["XIAOHU_SHARP_SHADOWS", "VICTORY_SHARP_SHADOWS"],
+      "kind": "toggle", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_SHARP_SHADOWS", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_SHARP_SHADOWS", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "screen_textures", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.screen_textures.label", "label_fallback": "Sharper textures",
+      "about_key": "setting.screen_textures.about", "about_fallback": "With DLSS, FSR or XeSS the game loads textures only as fine as the smaller picture it draws needs them, and above about 100 km/h it holds finer ones back. On loads them for the size of your screen, at any speed, so roads and walls look sharper. Takes about 0.5 GB more graphics memory at 1080p and 1 GB or more at 1440p and 4K, and a little frame rate (reckoned, not measured yet). When the card runs short of memory it steps back by itself. Takes effect after a restart.",
+      "key": "XIAOHU_TEXTURES_FOR_SCREEN", "read_keys": ["XIAOHU_TEXTURES_FOR_SCREEN", "VICTORY_TEXTURES_FOR_SCREEN"],
+      "kind": "toggle", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_TEXTURES_FOR_SCREEN", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_TEXTURES_FOR_SCREEN", "value": "1"}]}
       ]
     },
     {
@@ -5121,6 +5171,7 @@ function Invoke-SelfTestHeadless {
         $amdFgTypeIds = @($modelAmd.ItemsById['frame_generator'].Choices | ForEach-Object { $_.Id })
         $amdHid = @('reflex', 'dlss_preset', 'mfg_unlocker' | Where-Object { $modelAmd.ItemsById.ContainsKey($_) }).Count -eq 0
         & $check ($modelAmd.ItemsById.ContainsKey('radeon_fast') -and $modelAmd.ItemsById['radeon_fast'].CurrentId -eq 'on' -and (New-F1SettingsModel $schema $entries0 $locEn @{} 'AMD Radeon RX 5700 XT').ItemsById['radeon_fast'].CurrentId -eq 'off' -and -not $model0.ItemsById.ContainsKey('radeon_fast') -and -not $modelIntel.ItemsById.ContainsKey('radeon_fast')) 'the row Faster on Radeon is shown for Radeon cards alone, on by itself from the RX 6000 on'
+        & $check ($modelAmd.ItemsById.ContainsKey('radeon_test') -and $modelAmd.ItemsById['radeon_test'].CurrentId -eq 'off' -and -not $model0.ItemsById.ContainsKey('radeon_test') -and -not $modelIntel.ItemsById.ContainsKey('radeon_test')) 'the Radeon test set is shown for Radeon cards alone, and off'
         $rfDir = (New-Item -ItemType Directory -Force (Join-Path $tmp 'radeon-ended')).FullName
         $rfFile = Join-Path $rfDir 'radeon-fast-off.marker'
         $rfEntries = Read-SettingsFile (Join-Path $rfDir 'victory-settings.txt')
@@ -5298,6 +5349,8 @@ function Invoke-SelfTestHeadless {
                 @('indoor_light', 'XIAOHU_GI_HOLD', 'VICTORY_GI_HOLD', 'off', 'metal', $true, 'Calmer indoor light'),
                 @('reflection_rays', 'XIAOHU_REFL_RAYS_HIGH', 'VICTORY_REFL_RAYS_HIGH', 'normal', 'better', $true, 'Ray-traced reflections'),
                 @('room_light', 'XIAOHU_AMBIENT_ROOM_NEAR', 'VICTORY_AMBIENT_ROOM_NEAR', 'off', 'on', $true, 'Room light (experimental)'),
+                @('sharp_shadows', 'XIAOHU_SHARP_SHADOWS', 'VICTORY_SHARP_SHADOWS', 'off', 'on', $true, 'Sharper sun and lamp shadows'),
+                @('screen_textures', 'XIAOHU_TEXTURES_FOR_SCREEN', 'VICTORY_TEXTURES_FOR_SCREEN', 'off', 'on', $true, 'Sharper textures'),
                 @('even_frames', 'XIAOHU_FG_EVEN_SHOW', 'VICTORY_FG_EVEN_SHOW', 'off', 'on', $false, 'Even frames', 'on'),
                 @('fg_by_load', 'XIAOHU_FG_AUTO', 'VICTORY_FG_AUTO', 'off', 'on', $false, '2x or 3x by load'),
                 @('adaptive_frame', 'XIAOHU_BRAIN', 'VICTORY_BRAIN', 'off', 'on', $false, 'Quicker controls', 'on'),
@@ -5472,6 +5525,21 @@ function Invoke-SelfTestHeadless {
         & $check (($capReads -join ',') -ceq 'uncapped,uncapped,default,default,25,47,default,uncapped') "frame_rate: saved values read back, under 10 and over 1000 count for nothing, a frame's time is no rate ($($capReads -join ','))"
         $threw = try { Apply-F1SettingToEntries $capSpec '9' $sayEntries $model0.Header; $false } catch { $true }
         & $check $threw 'frame_rate=9 is not written'
+        # The limit where nobody chose one goes by the screen: the rows of victory.exe's own test (by_screen.rs), and what the row then says.
+        $rateRows = @(@(0, '0 0 0 0'), @(50, '0 0 0 0'), @(59.94, '0 0 0 0'), @(59, '0 0 0 0'), @(60, '0 0 0 0'), @(74.97, '60 37 30 30'), @(74, '60 37 30 30'), @(75, '60 37 30 30'),
+            @(100, '60 50 33 30'), @(119.88, '60 60 40 30'), @(119, '60 60 40 30'), @(120, '60 60 40 30'), @(144, '60 60 48 36'), @(165, '60 60 55 41'), @(240, '60 60 60 60'))
+        $rateWrong = foreach ($rr in $rateRows) { $rrGot = @(1..4 | ForEach-Object { Get-ScreenFrameRate $rr[0] $_ }) -join ' '; if ($rrGot -cne $rr[1]) { "$($rr[0]) Hz: $rrGot" } }
+        & $check (-not $rateWrong) "the limit by the screen: $($rateRows.Count) rates, frame generation off to 4x$(if ($rateWrong) { ': ' + (@($rateWrong) -join '; ') })"
+        $sayDefault = foreach ($sd in @(@(144, 'VICTORY_MENU_FRAMEGEN=2'), @(75, 'VICTORY_MENU_FRAMEGEN=2'), @(75, 'VICTORY_MENU_FRAMEGEN=0'), @(60, ''), @(0, ''), @(144, 'XIAOHU_FRAME_RATE_BY_SCREEN=0'), @(144, 'XIAOHU_FPS_CAP=90'),
+                @(144, 'XIAOHU_FRAME_INTERVAL_MS=25'), @(144, "VICTORY_MENU_FPS=1000`nVICTORY_FRAME_INTERVAL_MS=0"), @(144, 'VICTORY_MENU_FPS=30'))) {
+            [IO.File]::WriteAllText($spAlias, "$($sd[1])`n", (New-Object Text.UTF8Encoding($false)))
+            Get-F1SliderText (New-F1SettingsModel $schema (Read-SettingsFile $spAlias) $locEn @{} -ScreenHz $sd[0]).ItemsById['frame_rate'] 'default' 2
+        }
+        $sayWant = @(60, 37, 60, 30, 0, 0, 0, 0, 60, 60 | ForEach-Object { if ($_) { "Default ($_ on this screen)" } else { 'Default (Title)' } })
+        & $check (($sayDefault -join '|') -ceq ($sayWant -join '|')) "slider: the default says its number on this screen ($($sayDefault -join '|'))"
+        $sayTongues = foreach ($tag in $SupportedLocales) { $own = Read-LocaleCatalog $repo $tag; $t = Get-F1SliderText (New-F1SettingsModel $schema (Read-SettingsFile $spAlias) $own @{} -ScreenHz 144).ItemsById['frame_rate'] 'default'
+            if (-not $own.Messages['menu.value.by_screen'] -or $t -notlike "*$($own.Messages['menu.value.by_screen'].Replace('{0}', '60'))*") { "${tag}: $t" } }
+        & $check (-not $sayTongues) "slider: and in $($SupportedLocales.Count) languages$(if ($sayTongues) { ': ' + (@($sayTongues) -join '; ') })"
 
         $spLegacy = Join-Path $tmp 'legacy-tearing.txt'
         [IO.File]::WriteAllText($spLegacy, "XIAOHU_TEARING=0`r`n", (New-Object Text.UTF8Encoding($false)))
@@ -5777,6 +5845,11 @@ function Invoke-SelfTestHeadless {
                 $own = Read-LocaleCatalog $repo $tag
                 foreach ($k in $CpuEnglish.Keys) { $w = [string]$own.Messages["launcher.cpu.$k"]; if (-not $w -or (Get-CpuText $k @() $tag) -cne $w -or ($tag -eq 'en' -and $w -cne $CpuEnglish[$k])) { "${tag}:$k" } }
             })
+        $vmOff = @(foreach ($tag in $SupportedLocales) {
+                $own = Read-LocaleCatalog $repo $tag
+                foreach ($k in $VramEnglish.Keys) { $w = [string]$own.Messages["launcher.vram.$k"]; if (-not $w -or (Get-VramText $k @() $tag) -cne $w -or ($tag -eq 'en' -and $w -cne $VramEnglish[$k])) { "${tag}:$k" } }
+            })
+        & $check ($VramEnglish.Count -ge 25 -and $vmOff.Count -eq 0) "graphics memory is told in $($SupportedLocales.Count) languages$(if ($vmOff.Count) { ": wrong $($vmOff -join ', ')" })"
         & $check ($CpuEnglish.Count -ge 18 -and $wkOff.Count -eq 0) "the preset Weaker processor is told in $($SupportedLocales.Count) languages$(if ($wkOff.Count) { ": wrong $($wkOff -join ', ')" })"
         & $check ((Test-WeakProcessor 'AMD Ryzen 5 5500' 12) -and -not (Test-WeakProcessor 'AMD Ryzen 7 9800X3D' 16) -and (Get-WeakCpuPlan ([ordered]@{}) $null @{} $null 8151 $true $false).FrameGen -and -not (Get-WeakCpuPlan ([ordered]@{}) $null @{} 0 8151 $true $false).FrameGen -and -not (Get-WeakCpuPlan ([ordered]@{}) $null @{} $null 6144 $true $false).FrameGen) 'the preset Weaker processor: who it is for, and frame generation only where nobody turned it off'
         Test-WishParts $check
@@ -9264,6 +9337,7 @@ $Xaml = @'
               </RadioButton>
               <RadioButton x:Name="NavSaves" Style="{StaticResource Nav}" Tag="&#xE74E;" Content="Sa_ves" ToolTip="Ctrl+3"/>
               <RadioButton x:Name="NavMods" Style="{StaticResource Nav}" Tag="&#xE7B8;" Content="_Mods" ToolTip="Ctrl+4"/>
+              <RadioButton x:Name="NavTrophies" Style="{StaticResource Nav}" Tag="&#xE734;" Content="_Trophies" ToolTip="Ctrl+9"/>
               <RadioButton x:Name="NavController" Style="{StaticResource Nav}" Tag="&#xE7FC;" Content="C_ontroller" ToolTip="Ctrl+8"/>
               <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE713;" Content="_Settings" ToolTip="Ctrl+5"/>
               <RadioButton x:Name="NavReport" Style="{StaticResource Nav}" Tag="&#xE8A5;" Content="_Report" ToolTip="Ctrl+6"/>
@@ -9453,6 +9527,42 @@ $Xaml = @'
                   </StackPanel>
                 </Button>
               </UniformGrid>
+
+              <!-- Graphics memory (graphics-memory.ps1, Show-Vram): the words are set there, in the player's language. -->
+              <Border x:Name="VramBox" Background="#121722" BorderBrush="#1F2738" BorderThickness="1" CornerRadius="12" Padding="14,9" Margin="0,0,0,14" Visibility="Collapsed">
+                <StackPanel>
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBlock x:Name="VramTitle" Text="" Style="{StaticResource Caps}" VerticalAlignment="Center" Margin="2,0,14,0"/>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                      <TextBlock x:Name="VramUse" Text="" FontSize="13.5" FontWeight="SemiBold" Foreground="#F4F7FC" TextWrapping="Wrap"/>
+                      <ProgressBar x:Name="VramBar" Style="{StaticResource PrebuildBar}" Height="6" Minimum="0" Maximum="100" Value="0" Margin="0,5,0,0"/>
+                    </StackPanel>
+                    <Button x:Name="VramShowBtn" Grid.Column="2" Style="{StaticResource GhostBtn}" Content="" Padding="11,6" Margin="14,0,0,0" VerticalAlignment="Center"/>
+                  </Grid>
+                  <TextBlock x:Name="VramSaid" Text="" FontSize="13" Foreground="#FDE68A" TextWrapping="Wrap" Margin="2,9,0,0" Visibility="Collapsed"/>
+                  <Button x:Name="VramForceBtn" Style="{StaticResource GhostBtn}" Content="" Padding="11,5" Margin="0,7,0,0" HorizontalAlignment="Left" Visibility="Collapsed"/>
+                  <Border x:Name="VramAsk" Style="{StaticResource WarnCard}" Padding="14,10" Margin="0,9,0,0" Visibility="Collapsed">
+                    <StackPanel>
+                      <TextBlock x:Name="VramAskText" Text="" FontSize="13.5" Foreground="#F5E3BE" TextWrapping="Wrap"/>
+                      <WrapPanel Margin="0,9,0,-4">
+                        <Button x:Name="VramNoBtn" Content="" Padding="14,6" Margin="0,0,8,4"/>
+                        <Button x:Name="VramYesBtn" Style="{StaticResource DangerBtn}" Content="" Padding="14,6" Margin="0,0,0,4"/>
+                      </WrapPanel>
+                    </StackPanel>
+                  </Border>
+                  <StackPanel x:Name="VramPanel" Margin="0,9,0,0" Visibility="Collapsed">
+                    <TextBlock x:Name="VramAbout" Style="{StaticResource Muted}" FontSize="12.5" Margin="2,0,0,8"/>
+                    <StackPanel x:Name="VramRows"/>
+                    <TextBlock x:Name="VramRest" Style="{StaticResource Muted}" FontSize="12.5" Margin="2,8,0,0"/>
+                    <CheckBox x:Name="VramEachChk" Style="{StaticResource DarkCheck}" Content="" Margin="2,11,0,0" HorizontalAlignment="Left"/>
+                    <WrapPanel Margin="0,11,0,-2">
+                      <Button x:Name="VramCloseBtn" Style="{StaticResource AccentBtn}" Content="" Padding="14,6" Margin="0,0,8,4" IsEnabled="False"/>
+                      <Button x:Name="VramAgainBtn" Style="{StaticResource GhostBtn}" Content="" Padding="11,6" Margin="0,0,0,4"/>
+                    </WrapPanel>
+                  </StackPanel>
+                </StackPanel>
+              </Border>
 
               <!-- Mode picker header + compact inline Render Scale selector -->
               <Grid x:Name="ModeHeaderGrid" Margin="0,0,0,10">
@@ -9726,6 +9836,11 @@ $Xaml = @'
                 </StackPanel>
               </Border>
             </StackPanel>
+          </ScrollViewer>
+
+          <!-- TROPHIES: filled by launcher-trophies.ps1 -->
+          <ScrollViewer x:Name="PageTrophies" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,26" Focusable="False">
+            <StackPanel x:Name="TrophiesHost"/>
           </ScrollViewer>
 
           <!-- SETTINGS -->
@@ -10205,7 +10320,7 @@ function Open-Logs {
 # ---- Pages and layout -------------------------------------------------------------------------------------------
 
 function Show-Page([string]$Name) {
-    foreach ($p in 'PagePlay', 'PageSystem', 'PageSaves', 'PageMods', 'PageController', 'PageSettings', 'PageReport', 'PageHelp') {
+    foreach ($p in 'PagePlay', 'PageSystem', 'PageSaves', 'PageMods', 'PageTrophies', 'PageController', 'PageSettings', 'PageReport', 'PageHelp') {
         if ($ui[$p]) { $ui[$p].Visibility = if ($p -eq "Page$Name") { 'Visible' } else { 'Collapsed' } }
     }
     if ($Name -eq 'System' -and $null -ne $script:AmdnrState) { Show-Amdnr }
@@ -10213,6 +10328,7 @@ function Show-Page([string]$Name) {
     elseif ($Name -eq 'Controller') { Update-SettingsUi -IfChanged; Show-PadPage }
     elseif ($Name -eq 'Saves') { Update-SavesUi }
     elseif ($Name -eq 'Mods') { Update-ModsUi }
+    elseif ($Name -eq 'Trophies') { Update-TrophiesUi }
 }
 
 # ---- Mods page --------------------------------------------------------------------------------------------------
@@ -11917,6 +12033,7 @@ function Show-Readings($r, $err) {
     Update-GlanceStrip
     if ($null -eq $script:F1Schema -and $r.BuiltFullPath -and $r.BuiltFullPath -ne $script:F1SchemaTriedExe) { Start-F1SchemaLoad }
     elseif ($null -ne $script:F1Schema) { Build-F1SettingsUi (Read-SettingsFile (Get-SettingsPath)) }
+    Start-Vram
     $errs = @($r.Errors)
     Set-Status $(if ($errs.Count) { "This PC read, with gaps: $($errs -join '; ')" } else { 'This PC read.' })
 }
@@ -12010,7 +12127,7 @@ function New-F1SliderControl($Item) {
             $to = Get-F1SliderPlace $row.Item.Slider $e.NewValue $e.OldValue ([Windows.Input.Mouse]::LeftButton -eq 'Pressed')
             # (Comes here again with the place it goes to.)
             if ($to -ne $e.NewValue) { $s.Value = $to; return }
-            $row.Text.Text = Get-F1SliderText $row.Item (Get-F1SliderId $row.Item.Slider $to ([string]$row.Item.DefaultId)) $(if ($script:F1Model) { $script:F1Model.TimesShown } else { 1 })
+            $row.Text.Text = Get-F1SliderText $(if ($script:F1Model) { $script:F1Model.ItemsById[$row.Item.Id] } else { $row.Item }) (Get-F1SliderId $row.Item.Slider $to ([string]$row.Item.DefaultId)) $(if ($script:F1Model) { $script:F1Model.TimesShown } else { 1 })
             $row.Rest.Stop()
             $row.Rest.Start()
         })
@@ -12450,6 +12567,8 @@ function Start-F1SchemaLoad {
             Build-F1SettingsUi $entries
             $script:SetStamp = ''
             Update-SettingsUi
+            # (With the rows came the rate of the screen.)
+            Show-NeuralNote
         } catch {
             Show-F1Unavailable "Invalid settings-schema JSON: $($_.Exception.Message)"
         }
@@ -12656,7 +12775,7 @@ function Start-PlayLimit {
 function Show-NeuralNote {
     if (-not $ui.NeuralNote -or -not (Get-Command Get-NeuralState -ErrorAction SilentlyContinue)) { return }
     $map = Read-VictorySettingsMap (Get-SettingsPath)
-    $state = Get-NeuralState $map $script:GameIniRows "$(Get-ReadGpuName)" ([bool](Test-ModeFrameGen $script:Mode)) ($script:Mode -eq '16') ($script:Mode -in '5', '6')
+    $state = Get-NeuralState $map $script:GameIniRows "$(Get-ReadGpuName)" ([bool](Test-ModeFrameGen $script:Mode)) ($script:Mode -eq '16') ($script:Mode -in '5', '6') $(if ($script:F1Schema -and $script:F1Schema.PSObject.Properties['screen_hz']) { [double]$script:F1Schema.screen_hz } else { 0 })
     $ui.NeuralNote.Text = if ($state) { Get-NeuralText $state (Get-DesiredLocaleTag (Read-SettingsFile (Get-SettingsPath))) } else { '' }
     $ui.NeuralNote.Visibility = if ($state) { 'Visible' } else { 'Collapsed' }
 }
@@ -12948,6 +13067,202 @@ function Reset-Ask {
     Write-LauncherIni $script:SettingsDir $ini
     $script:AskState = ''; $script:AskClosed = $true
     Update-Ask
+}
+
+# ---- Graphics memory (graphics-memory.ps1 reads, decides and closes) --------------------------------------------
+
+$script:Vram = $null          # the last reading
+$script:VramAt = [datetime]::MinValue
+$script:VramBusy = $false
+$script:VramOpen = @()        # what stayed open after "Close these now": the only ones that may be ended by force
+$script:VramIcons = @{}
+$script:VramSyncing = $false
+$VramWork = {
+    param([string]$Scripts, [string]$What, [hashtable]$Place, $Rows, [hashtable]$Ini)
+    . (Join-Path $Scripts 'graphics-memory.ps1')
+    if (-not $Place.Card) {   # Play was pressed before this PC was read
+        . (Join-Path $Scripts 'launch-checks.ps1')
+        $Place.Card = [string](Get-SelectedCard (Get-NamedLine 'ADAPTER' (Read-VictorySettingsMap $Place.Settings))).Name
+    }
+    if ($What -eq 'before') { return (Invoke-VramBeforePlay $Ini $Place) }
+    # The list may be minutes old: the ticked programs as they run now. By force it is those the player was asked about.
+    $done = switch ($What) {
+        'close' { $keys = @($Rows | ForEach-Object { $_.Key }); Close-VramPrograms @((Read-Vram $Place).Rows | Where-Object { $_.Key -in $keys }) }
+        'end' { Stop-VramPrograms $Rows }
+    }
+    if ($done) { Start-Sleep -Milliseconds 400 }   # the driver gives the memory back a little later
+    return @{ Done = $done; Now = (Read-Vram $Place) }
+}
+
+function Get-VramPlace {
+    $r = if ($script:Readings) { $script:Readings } else { @{} }
+    return @{ Card = [string]$r.GpuName; Windows = [string]$env:SystemRoot; Repo = [string]$repo; Settings = [string](Get-SettingsPath); Game = $(if ($r.TomlGame) { [string]$r.TomlGame } else { [string]$r.GameDir }) }
+}
+function Get-VramNames($Rows) { return (@($Rows | ForEach-Object { $_.Title }) -join ', ') }
+# What the closing came to, in one line.
+function Get-VramSaid($Done, [string]$Lang) {
+    if (-not $Done) { return '' }
+    $said = @()
+    if (@($Done.Closed).Count) { $said += Get-VramText 'closed' @(Get-VramNames $Done.Closed) $Lang }
+    if (@($Done.Open).Count) { $said += Get-VramText 'still' @(Get-VramNames $Done.Open) $Lang }
+    return ($said -join ' ')
+}
+function Set-VramSaid([string]$Text) {
+    $ui.VramSaid.Text = $Text
+    $ui.VramSaid.Visibility = if ($Text) { 'Visible' } else { 'Collapsed' }
+}
+
+# 'read', 'close' or 'end' in the background, then the card anew.
+function Start-Vram([string]$What = 'read', $Rows = @()) {
+    if ($SelfTest -or $Snapshot -or $script:ReadOnlyMode -or $script:VramBusy -or -not $script:Readings -or -not (Get-Command Read-Vram -ErrorAction SilentlyContinue)) { return }
+    $script:VramBusy = $true
+    if ($What -ne 'read') { $script:VramOpen = @(); Set-VramSaid (Get-VramText 'closing' @() (Get-AskLanguage)) }
+    Show-Vram $script:Vram
+    Start-Background $VramWork @($scripts, $What, (Get-VramPlace), $Rows, @{}) {
+        param($res, $err)
+        $script:VramBusy = $false; $script:VramAt = Get-Date
+        if ($res -and $res.Done) { $script:VramOpen = @($res.Done.Open); Set-VramSaid (Get-VramSaid $res.Done (Get-AskLanguage)) }
+        elseif ($err) { Set-VramSaid '' }
+        Show-Vram $(if ($res) { $res.Now } else { @{ State = 'unread'; Rows = @() } })
+    }
+}
+
+function Get-VramIcon([string]$Path) {
+    if (-not $script:VramIcons.ContainsKey($Path)) {
+        $script:VramIcons[$Path] = $null
+        try {
+            Add-Type -AssemblyName System.Drawing
+            $i = [Drawing.Icon]::ExtractAssociatedIcon($Path)
+            try {
+                $img = [Windows.Interop.Imaging]::CreateBitmapSourceFromHIcon($i.Handle, [Windows.Int32Rect]::Empty, [Windows.Media.Imaging.BitmapSizeOptions]::FromEmptyOptions())
+                $img.Freeze(); $script:VramIcons[$Path] = $img
+            } finally { $i.Dispose() }
+        } catch { }
+    }
+    return $script:VramIcons[$Path]
+}
+
+function New-VramRowControl($Row, [bool]$On, [string]$Lang) {
+    $grid = New-Object Windows.Controls.Grid
+    $grid.Margin = New-Object Windows.Thickness(2, 5, 0, 5)
+    foreach ($w in (New-Object Windows.GridLength(1, [Windows.GridUnitType]::Star)), [Windows.GridLength]::Auto) {
+        $c = New-Object Windows.Controls.ColumnDefinition; $c.Width = $w; [void]$grid.ColumnDefinitions.Add($c)
+    }
+    $mb = "$([Math]::Round($Row.MB)) MB"
+    $name = New-Object Windows.Controls.TextBlock
+    $name.Text = [string]$Row.Title; $name.FontSize = 13.5; $name.FontWeight = 'SemiBold'; $name.Foreground = $Brush.text
+    $name.TextTrimming = 'CharacterEllipsis'; $name.VerticalAlignment = 'Center'; $name.MaxWidth = 460
+    $inside = New-Object Windows.Controls.StackPanel; $inside.Orientation = 'Horizontal'
+    $icon = if ($Row.Path) { Get-VramIcon $Row.Path } else { $null }
+    if ($icon) {
+        $img = New-Object Windows.Controls.Image; $img.Source = $icon; $img.Width = 18; $img.Height = 18
+        $img.Margin = New-Object Windows.Thickness(0, 0, 9, 0); $img.VerticalAlignment = 'Center'
+        [void]$inside.Children.Add($img)
+    }
+    [void]$inside.Children.Add($name)
+    $tick = New-Object Windows.Controls.CheckBox
+    $tick.Style = $ui.RootBorder.FindResource('DarkCheck'); $tick.HorizontalAlignment = 'Left'; $tick.Content = $inside
+    $tick.IsChecked = $On; $tick.Tag = [string]$Row.Key
+    [Windows.Automation.AutomationProperties]::SetName($tick, "$($Row.Title), $mb")
+    $tick.Add_Click({ param($s, $e) Set-VramTicked ([string]$s.Tag) ([bool]$s.IsChecked) })
+    $left = New-Object Windows.Controls.StackPanel; $left.Margin = New-Object Windows.Thickness(0, 0, 14, 0)
+    [void]$left.Children.Add($tick)
+    if ($Row.Class) {
+        $warn = New-Object Windows.Controls.TextBlock
+        $warn.Text = Get-VramText "w_$($Row.Class)" @($(if ($Row.Class -eq 'browser') { $Row.Windows })) $Lang
+        $warn.FontSize = 12; $warn.Foreground = $Brush.warn; $warn.TextWrapping = 'Wrap'; $warn.Margin = New-Object Windows.Thickness(28, 2, 0, 0)
+        [void]$left.Children.Add($warn)
+    }
+    [void]$grid.Children.Add($left)
+    $size = New-Object Windows.Controls.TextBlock
+    $size.Text = $mb; $size.FontSize = 13; $size.Foreground = $Brush.muted
+    [Windows.Controls.Grid]::SetColumn($size, 1); [void]$grid.Children.Add($size)
+    return $grid
+}
+
+function Show-Vram($r) {
+    if (-not (Get-Command Get-VramText -ErrorAction SilentlyContinue)) { return }
+    $script:Vram = $r
+    $lang = Get-AskLanguage
+    $culture = [Globalization.CultureInfo]::CurrentUICulture
+    try { $culture = [Globalization.CultureInfo]::GetCultureInfo($lang) } catch { }
+    $ui.VramBox.Visibility = 'Visible'
+    $ui.VramTitle.Text = (Get-VramText 'title' @() $lang).ToUpper($culture)
+    $gb = { param([double]$MB) ($MB / 1024).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) }
+    $ok = [bool]($r -and $r.State -eq 'ok')
+    $ui.VramUse.Text = if ($ok) { Get-VramText 'use' @((& $gb $r.UsedMB), (& $gb $r.TotalMB)) $lang } elseif (-not $r) { Get-VramText 'reading' @() $lang } else { Get-VramText $(if ($r.State -eq 'shared') { 'shared' } else { 'unread' }) @() $lang }
+    $ui.VramBar.Visibility = if ($ok) { 'Visible' } else { 'Collapsed' }
+    $ui.VramBar.Value = if ($ok) { [Math]::Min(100, 100 * $r.UsedMB / $r.TotalMB) } else { 0 }
+    $open = $ok -and "$($ui.VramShowBtn.Tag)" -eq 'open'
+    $ui.VramShowBtn.Visibility = if ($ok) { 'Visible' } else { 'Collapsed' }
+    $ui.VramShowBtn.Content = Get-VramText $(if ($open) { 'hide' } else { 'show' }) @() $lang
+    $ui.VramForceBtn.Content = Get-VramText 'force' @() $lang
+    $ui.VramForceBtn.Visibility = if ($ok -and @($script:VramOpen).Count -and -not $script:VramBusy) { 'Visible' } else { 'Collapsed' }
+    $ui.VramAsk.Visibility = 'Collapsed'
+    $ui.VramPanel.Visibility = if ($open) { 'Visible' } else { 'Collapsed' }
+    $ui.VramRows.Children.Clear()
+    if (-not $open) { return }
+    $ini = Read-LauncherIni $script:SettingsDir
+    $ticks = @(Get-VramTicks $ini)
+    $ui.VramAbout.Text = if ($r.TotalMB -ge $VramPlentyMB) { Get-VramText 'plenty' @([Math]::Round($r.TotalMB / 1024)) $lang } else { Get-VramText 'about' @() $lang }
+    foreach ($row in @($r.Rows)) { [void]$ui.VramRows.Children.Add((New-VramRowControl $row ($row.Key -in $ticks) $lang)) }
+    $ui.VramRest.Text = (@($(if (-not @($r.Rows).Count) { Get-VramText 'none' @() $lang }), (Get-VramText 'rest' @([Math]::Round($r.RestMB)) $lang)) | Where-Object { $_ }) -join ' '
+    $ui.VramEachChk.Content = Get-VramText 'each' @() $lang
+    $script:VramSyncing = $true
+    try { $ui.VramEachChk.IsChecked = Get-VramEach $ini } finally { $script:VramSyncing = $false }
+    $ui.VramCloseBtn.Content = Get-VramText 'close' @() $lang
+    $ui.VramCloseBtn.IsEnabled = -not $script:VramBusy -and @($r.Rows | Where-Object { $_.Key -in $ticks }).Count -gt 0
+    $ui.VramAgainBtn.Content = Get-VramText 'again' @() $lang
+    $ui.VramAgainBtn.IsEnabled = -not $script:VramBusy
+}
+
+function Set-VramTicked([string]$Key, [bool]$On) {
+    try {
+        $ini = Read-LauncherIni $script:SettingsDir
+        Set-VramTick $ini $Key $On
+        Write-LauncherIni $script:SettingsDir $ini
+    } catch { Set-Status (Get-SaveFailureText $_ 'Could not save launcher.ini: ') }
+    $ticks = @(Get-VramTicks (Read-LauncherIni $script:SettingsDir))
+    $ui.VramCloseBtn.IsEnabled = -not $script:VramBusy -and @($script:Vram.Rows | Where-Object { $_.Key -in $ticks }).Count -gt 0
+}
+
+# Before the game starts: asks the ticked programs to close, if the player chose that. The window goes on meanwhile. Go:
+# false when it was closed. Said: what to tell. Whoever stays open stays open, and the game starts all the same.
+function Close-VramBeforePlay([scriptblock]$Work = $VramWork) {
+    $o = @{ Go = $true; Said = '' }
+    if ($script:ReadOnlyMode -or -not (Get-Command Test-VramBeforePlay -ErrorAction SilentlyContinue)) { return $o }
+    $ini = Read-LauncherIni $script:SettingsDir
+    if (-not (Test-VramBeforePlay $ini)) { return $o }
+    $lang = Get-AskLanguage
+    $rs = $null; $ps = $null
+    Set-LaunchButtonsEnabled $false
+    Set-Status (Get-VramText 'closing' @() $lang)
+    try {
+        $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        try { $iss.ExecutionPolicy = [Microsoft.PowerShell.ExecutionPolicy]::Bypass } catch { }
+        $rs = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss); $rs.Open()
+        $ps = [PowerShell]::Create(); $ps.Runspace = $rs
+        [void]$ps.AddScript($Work.ToString()).AddArgument($scripts).AddArgument('before').AddArgument((Get-VramPlace)).AddArgument(@()).AddArgument($ini)
+        $run = $ps.BeginInvoke()
+        $until = (Get-Date).AddSeconds(20)
+        while (-not $run.IsCompleted -and (Get-Date) -lt $until) {
+            Wait-LeftoverPollSlice -Milliseconds 100 -SliceMs 50 -Pump { Invoke-LauncherUiPump }
+            if (-not $SelfTest -and -not $window.IsLoaded) { $o.Go = $false; return $o }
+        }
+        if ($run.IsCompleted) {
+            $got = $ps.EndInvoke($run)
+            if ($got -and $got.Count) { $o.Said = Get-VramSaid $got[0] $lang }
+        } else { $ps.Stop() }
+    } catch { }   # the game starts without it
+    finally {
+        if ($ps) { $ps.Dispose() }
+        if ($rs) { $rs.Dispose() }
+        Set-LaunchButtonsEnabled $true
+    }
+    $script:VramOpen = @()   # nothing is ended by force for this choice
+    Set-VramSaid $o.Said
+    if ($ui.VramForceBtn) { $ui.VramForceBtn.Visibility = 'Collapsed'; $ui.VramAsk.Visibility = 'Collapsed' }
+    return $o
 }
 
 function Update-LastRunBanner {
@@ -13516,6 +13831,8 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     $c = $launch.Command
     if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
     if (-not (Confirm-ClearLeftoverGameProcesses)) { return }
+    $vram = Close-VramBeforePlay
+    if (-not $vram.Go) { return }
     Save-Mode
     Save-RenderScale
     # Written down now: a mode chosen in F1 from here on is the later choice.
@@ -13563,7 +13880,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     $script:CloseOnLaunch = [bool]$script:CloseWhilePlaying
     Set-LaunchButtonsEnabled $false
     Set-GameState 'warn' 'Starting (see the console window)'
-    Set-Status "Started $($c.File)$(if ($script:Mode -ne '16') { " $($script:Mode)" }). $(if ($script:CloseOnLaunch) { 'The launcher will close once the game window opens.' } else { 'The launcher comes back when the game has ended.' })"
+    Set-Status "Started $($c.File)$(if ($script:Mode -ne '16') { " $($script:Mode)" }). $(if ($script:CloseOnLaunch) { 'The launcher will close once the game window opens.' } else { 'The launcher comes back when the game has ended.' })$(if ($vram.Said) { " $($vram.Said)" })"
     $script:Minimized = $true
     $window.WindowState = 'Minimized'
     $GameTimer.Start()
@@ -13953,6 +14270,7 @@ $window.Add_StateChanged({
 $window.Add_Activated({
         if ($ui.PageSettings.Visibility -eq 'Visible' -or $ui.PageController.Visibility -eq 'Visible') { Update-SettingsUi -IfChanged }
         elseif ($ui.PageMods.Visibility -eq 'Visible') { Update-ModsUi }
+        elseif ($ui.PageTrophies.Visibility -eq 'Visible') { Update-TrophiesUi }
         elseif ($ui.PageSystem.Visibility -eq 'Visible' -and $null -ne $script:AmdnrState) { Show-Amdnr }
     })
 $ui.Pages.Add_SizeChanged({ Update-Layout })
@@ -13961,6 +14279,7 @@ $ui.NavPlay.Add_Checked({ Show-Page 'Play' })
 $ui.NavSystem.Add_Checked({ Show-Page 'System' })
 $ui.NavSaves.Add_Checked({ Show-Page 'Saves' })
 $ui.NavMods.Add_Checked({ Show-Page 'Mods' })
+if (Get-Command Initialize-TrophiesPage -ErrorAction SilentlyContinue) { Initialize-TrophiesPage } else { $ui.NavTrophies.Visibility = 'Collapsed' }
 $ui.NavController.Add_Checked({ Show-Page 'Controller' })
 $ui.NavSettings.Add_Checked({ Show-Page 'Settings' })
 $ui.NavReport.Add_Checked({ Show-Page 'Report' })
@@ -14028,6 +14347,45 @@ $ui.AskAgainBtn.Add_Click({
         $script:AskAgain = $true; $script:AskState = ''
         Update-Ask
         [void]$ui.AskBtn1.Focus()
+    })
+$ui.VramShowBtn.Add_Click({
+        $ui.VramShowBtn.Tag = if ("$($ui.VramShowBtn.Tag)" -eq 'open') { '' } else { 'open' }
+        Show-Vram $script:Vram
+        if ($ui.VramShowBtn.Tag) { Start-Vram }
+    })
+$ui.VramAgainBtn.Add_Click({ Start-Vram })
+$ui.VramEachChk.Add_Click({
+        if ($script:VramSyncing) { return }
+        try {
+            $h = Read-LauncherIni $script:SettingsDir
+            $h[$VramEachIniKey] = if ($ui.VramEachChk.IsChecked) { '1' } else { '0' }
+            Write-LauncherIni $script:SettingsDir $h
+        } catch { Set-Status (Get-SaveFailureText $_ 'Could not save launcher.ini: ') }
+    })
+$ui.VramCloseBtn.Add_Click({
+        $ticks = @(Get-VramTicks (Read-LauncherIni $script:SettingsDir))
+        $rows = @($script:Vram.Rows | Where-Object { $_.Key -in $ticks })
+        if ($rows.Count) { Start-Vram 'close' $rows }
+    })
+# By force: asked once more, with the names. "Yes" is for these programs only.
+$ui.VramForceBtn.Add_Click({
+        $lang = Get-AskLanguage
+        $ui.VramAskText.Text = Get-VramText 'force_ask' @(Get-VramNames $script:VramOpen) $lang
+        $ui.VramNoBtn.Content = Get-VramText 'force_no' @() $lang
+        $ui.VramYesBtn.Content = Get-VramText 'force_yes' @() $lang
+        $ui.VramForceBtn.Visibility = 'Collapsed'
+        $ui.VramAsk.Visibility = 'Visible'
+        [void]$ui.VramNoBtn.Focus()
+    })
+$ui.VramNoBtn.Add_Click({ $script:VramOpen = @(); $ui.VramAsk.Visibility = 'Collapsed'; Set-VramSaid '' })
+$ui.VramYesBtn.Add_Click({
+        $rows = @($script:VramOpen)
+        $ui.VramAsk.Visibility = 'Collapsed'
+        if ($rows.Count) { Start-Vram 'end' $rows }
+    })
+# The number is of now: read again when the player comes back to this window. Not while the list is open and being read.
+$window.Add_Activated({
+        if ($ui.PagePlay.Visibility -eq 'Visible' -and "$($ui.VramShowBtn.Tag)" -ne 'open' -and $script:Vram -and $ui.VramAsk.Visibility -ne 'Visible' -and ((Get-Date) - $script:VramAt).TotalSeconds -gt 15) { Start-Vram }
     })
 $ui.WeakCpuUseBtn.Add_Click({ Set-WeakCpu $true })
 $ui.CpuPresetBtn.Add_Click({ Set-WeakCpu ("$($ui.CpuPresetBtn.Tag)" -eq '1') })
@@ -14605,7 +14963,7 @@ $ui.RepCopy.Add_Click({
 $script:Pad = @{ Api = $null; Slot = -1; Starting = $false; Asked = $false; State = @{ Held = -1; Repeat = ''; At = [datetime]::MinValue } }
 $PadTimer = New-Object Windows.Threading.DispatcherTimer
 $PadTimer.Interval = [TimeSpan]::FromSeconds(3)
-$PadNav = 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavController', 'NavSettings', 'NavReport', 'NavHelp'
+$PadNav = 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavTrophies', 'NavController', 'NavSettings', 'NavReport', 'NavHelp'
 
 function Invoke-PadAction([string]$Press) {
     $asked = $ui.PrebuildOverlay.Visibility -eq 'Visible'
@@ -14683,6 +15041,7 @@ $window.Add_PreviewKeyDown({
         elseif ($e.Key -eq $K::D6 -or $e.Key -eq $K::NumPad6) { $ui.NavReport.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::D7 -or $e.Key -eq $K::NumPad7) { $ui.NavHelp.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::D8 -or $e.Key -eq $K::NumPad8) { $ui.NavController.IsChecked = $true; $e.Handled = $true }
+        elseif (($e.Key -eq $K::D9 -or $e.Key -eq $K::NumPad9) -and $ui.NavTrophies.Visibility -eq 'Visible') { $ui.NavTrophies.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::Enter) { if ($ui.PagePlay.Visibility -eq 'Visible' -and $ui.PlayBtn.IsEnabled) { Start-Game; $e.Handled = $true } }
     })
 
@@ -14767,9 +15126,10 @@ function Invoke-SelfTest {
         'PageSystem', 'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
         'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
         'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
-        'PageController', 'PadTitle', 'PadAbout', 'PadUnavailableBox', 'PadUnavailableText', 'PadSectionsHost', 'PadStatus',
+        'NavTrophies', 'PageTrophies', 'TrophiesHost', 'PageController', 'PadTitle', 'PadAbout', 'PadUnavailableBox', 'PadUnavailableText', 'PadSectionsHost', 'PadStatus',
         'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'Dlss5Actions', 'Dlss5Pick', 'Dlss5Open', 'LabAmdnr', 'AmdnrNote', 'AmdnrModsWarn', 'AmdnrModsWarnText', 'AmdnrModsOn', 'AmdnrActions', 'AmdnrUse', 'AmdnrPick', 'AmdnrRemove', 'AmdnrOpen', 'D3d12Actions', 'D3d12Get',
         'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn', 'CloseOnPlayBox', 'CloseOnPlayChk',
+        'VramBox', 'VramTitle', 'VramUse', 'VramBar', 'VramShowBtn', 'VramSaid', 'VramForceBtn', 'VramAsk', 'VramAskText', 'VramNoBtn', 'VramYesBtn', 'VramPanel', 'VramAbout', 'VramRows', 'VramRest', 'VramEachChk', 'VramCloseBtn', 'VramAgainBtn',
         'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunLimit', 'LastRunReportBtn', 'AskCard', 'AskTitle', 'AskText', 'AskBtn1', 'AskBtn2', 'AskBtn3', 'AskBtn4', 'AskQuietBtn', 'AskAgainBtn', 'WeakCpuCard', 'WeakCpuTitle', 'WeakCpuText', 'WeakCpuUseBtn', 'WeakCpuLaterBtn', 'CpuNote', 'CpuActions', 'CpuPresetBtn',
         'F1UnavailableBox', 'F1UnavailableText', 'F1RetryBtn', 'F1MirrorPanel', 'F1TabBar', 'F1SearchBox', 'F1SearchHint', 'F1SearchClear', 'F1SearchCount', 'F1SearchEmpty', 'F1PageAbout', 'F1SectionsHost', 'AdvancedExpander',
         'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'SetResetTitle', 'SetResetAbout', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
@@ -14951,12 +15311,14 @@ function Invoke-SelfTest {
                 @('Quicker controls off', 'VICTORY_BRAIN=off', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'off'), @('the forecast off', 'XIAOHU_BRAIN_NEURAL=0', @{}, 'AMD Radeon RX 9070 XT', $true, $false, 'off'),
                 @('a limit in F1', 'VICTORY_MENU_FPS=60', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 60'), @('no limit', 'VICTORY_MENU_FPS=1000', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'on'),
                 @('a limit in settings.ini', '', @{ frame_rate = '40' }, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 40'), @('uncapped by name', 'XIAOHU_FRAME_RATE=uncapped', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'on'),
-                @('off in settings.ini alone', '', @{ adaptive_frame = 'off' }, 'NVIDIA GeForce RTX 4070', $true, $false, 'off'), @('an empty line goes over settings.ini', 'XIAOHU_BRAIN=', @{ adaptive_frame = 'off' }, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 30'))) {
+                @('off in settings.ini alone', '', @{ adaptive_frame = 'off' }, 'NVIDIA GeForce RTX 4070', $true, $false, 'off'), @('an empty line goes over settings.ini', 'XIAOHU_BRAIN=', @{ adaptive_frame = 'off' }, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 30'),
+                @('nothing chosen at 144 Hz', '', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 60', 144), @('at 75 Hz', '', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 37', 75), @('3x at 120 Hz', 'VICTORY_MENU_FRAMEGEN=3', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 40', 120),
+                @('30 chosen at 144 Hz', 'VICTORY_MENU_FPS=30', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 30', 144), @('back to the default at 144 Hz', 'VICTORY_MENU_FPS=', @{ frame_rate = '30' }, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 60', 144), @('the rule off', 'XIAOHU_FRAME_RATE_BY_SCREEN=0', @{}, 'NVIDIA GeForce RTX 4070', $true, $false, 'limit 30', 144))) {
             [IO.File]::WriteAllText($sp, "$($nn[1])`n", (New-Object Text.UTF8Encoding($false)))
-            $nnGot = Get-NeuralState (Read-VictorySettingsMap $sp) $nn[2] $nn[3] $nn[4] $nn[5]
+            $nnGot = Get-NeuralState (Read-VictorySettingsMap $sp) $nn[2] $nn[3] $nn[4] $nn[5] $false $(if ($nn.Count -gt 7) { $nn[7] } else { 0 })
             if ($nnGot -cne $nn[6]) { "$($nn[0]): '$nnGot'" }
         }
-        & $check (-not $nnWrong) "the line about the neural network fits the next start (20 of them)$(if ($nnWrong) { ': ' + (@($nnWrong) -join '; ') })"
+        & $check (-not $nnWrong) "the line about the neural network fits the next start (26 of them)$(if ($nnWrong) { ': ' + (@($nnWrong) -join '; ') })"
         $nnGone = foreach ($tag in $SupportedLocales) { $own = (Read-LocaleCatalog $repo $tag).Messages; foreach ($k in $NeuralEnglish.Keys) { $w = [string]$own["launcher.neural.$k"]; if (-not $w -or (Get-NeuralText "$k 60" $tag) -cne $w.Replace('{0}', '60') -or ($tag -eq 'en') -ne ($w -ceq $NeuralEnglish[$k])) { "${tag}:$k" } } }
         & $check ($NeuralEnglish.Count -eq 4 -and -not $nnGone) "the neural network's line is told in $($SupportedLocales.Count) languages$(if ($nnGone) { ": wrong $(@($nnGone) -join ', ')" })"
         $nnWas = $script:Readings, $script:Mode, $script:ModeFromUser, $script:GameIniRows
@@ -15010,6 +15372,55 @@ function Invoke-SelfTest {
             Show-LastRunSummary $null
             Show-WeakCpu
         }
+
+        # Graphics memory, clicked through with made-up programs (what is read and closed: scripts\tests\graphics-memory.ps1).
+        $vrSaw = New-Object System.Collections.Generic.List[string]
+        $vrIs = { param([bool]$Ok, [string]$What) if (-not $Ok) { $vrSaw.Add($What) } }
+        $vrClick = { param($On) $On.RaiseEvent((New-Object Windows.RoutedEventArgs([Windows.Controls.Primitives.ButtonBase]::ClickEvent))) }
+        $vrIni = Join-Path $tmp $IniName; $vrMark = Join-Path $tmp 'vram-looked.txt'
+        $vrWas = $script:Readings
+        try {
+            foreach ($f in $sp, $vrIni) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } }
+            $vrRows = @(@{ Key = 'one/M'; Title = 'One'; MB = [double]400; Class = 'browser'; Windows = 3; Path = ''; Processes = @() }, @{ Key = 'two/M'; Title = 'Two'; MB = [double]90; Class = ''; Windows = 1; Path = ''; Processes = @() })
+            $vrNow = @{ State = 'ok'; UsedMB = [double]1434; TotalMB = [double]8151; RestMB = [double]944; Rows = $vrRows }
+            $script:Readings = @{ GpuName = 'x'; GameDir = '' }
+            Show-Vram $vrNow
+            & $vrIs ($ui.VramUse.Text -ceq (Get-VramText 'use' @('1.4', '8.0')) -and $ui.VramPanel.Visibility -eq 'Collapsed' -and $ui.VramRows.Children.Count -eq 0) "closed at first ($($ui.VramUse.Text))"
+            & $vrClick $ui.VramShowBtn
+            $vrTicks = @($ui.VramRows.Children | ForEach-Object { $_.Children[0].Children[0] })
+            & $vrIs ($vrTicks.Count -eq 2 -and @($vrTicks | Where-Object { $_.IsChecked }).Count -eq 0 -and -not $ui.VramEachChk.IsChecked -and -not $ui.VramCloseBtn.IsEnabled) 'nothing is ticked by itself'
+            & $vrIs ($ui.VramRows.Children[0].Children[0].Children[1].Text -ceq (Get-VramText 'w_browser' @(3)) -and $ui.VramRest.Text -like '*944*' -and $ui.VramAbout.Text -ceq (Get-VramText 'about')) 'the words beside the programs'
+            # Before Play: a job that leaves a mark, to see whether it was started at all.
+            $vrWork = [scriptblock]::Create("param(`$Scripts, `$What, `$Place, `$Rows, `$Ini) [IO.File]::AppendAllText('$($vrMark -replace "'", "''")', `$What); @{ Closed = @(@{ Title = 'Two' }); Open = @(@{ Title = 'One' }) }")
+            $vrGo = Close-VramBeforePlay $vrWork
+            $vrTicks[1].IsChecked = $true; & $vrClick $vrTicks[1]
+            & $vrIs ($ui.VramCloseBtn.IsEnabled -and (Read-LauncherIni $tmp)[$VramCloseIniKey] -ceq 'two/M') 'a tick is written down'
+            $vrGo2 = Close-VramBeforePlay $vrWork
+            & $vrIs ($vrGo.Go -and $vrGo2.Go -and -not "$($vrGo.Said)$($vrGo2.Said)" -and -not (Test-Path -LiteralPath $vrMark)) 'before Play nothing is looked at unless both are chosen'
+            $ui.VramEachChk.IsChecked = $true; & $vrClick $ui.VramEachChk
+            $vrGo = Close-VramBeforePlay $vrWork
+            & $vrIs ($vrGo.Go -and (Test-Path -LiteralPath $vrMark) -and [IO.File]::ReadAllText($vrMark) -ceq 'before' -and $vrGo.Said -ceq "$(Get-VramText 'closed' @('Two')) $(Get-VramText 'still' @('One'))") "before Play, when chosen ($($vrGo.Said))"
+            & $vrIs ($ui.VramForceBtn.Visibility -eq 'Collapsed' -and $script:VramOpen.Count -eq 0 -and $ui.PlayBtn.IsEnabled -and $ui.VramSaid.Text -ceq $vrGo.Said) 'who stays open is named, and force is not offered then'
+            $vrGo = Close-VramBeforePlay ([scriptblock]::Create('throw 1'))
+            & $vrIs ($vrGo.Go -and -not $vrGo.Said) 'a fault there never keeps the game from starting'
+            Show-Vram $vrNow
+            & $vrIs ($ui.VramRows.Children[1].Children[0].Children[0].IsChecked -and -not $ui.VramRows.Children[0].Children[0].Children[0].IsChecked -and $ui.VramEachChk.IsChecked) 'both are remembered'
+            # By force: only after the names were asked about, and "Leave them open" forgets them.
+            $script:VramOpen = @($vrRows[0]); Show-Vram $vrNow
+            & $vrIs ($ui.VramForceBtn.Visibility -eq 'Visible' -and $ui.VramAsk.Visibility -eq 'Collapsed') 'force is offered, not done'
+            & $vrClick $ui.VramForceBtn
+            & $vrIs ($ui.VramAsk.Visibility -eq 'Visible' -and $ui.VramAskText.Text -ceq (Get-VramText 'force_ask' @('One'))) 'it asks with the names'
+            & $vrClick $ui.VramNoBtn
+            & $vrIs ($ui.VramAsk.Visibility -eq 'Collapsed' -and $script:VramOpen.Count -eq 0) 'left open'
+            Show-Vram @{ State = 'ok'; UsedMB = [double]2000; TotalMB = [double]12010; RestMB = [double]2000; Rows = @() }
+            & $vrIs ($ui.VramAbout.Text -ceq (Get-VramText 'plenty' @(12)) -and $ui.VramRest.Text -like "$(Get-VramText 'none')*") 'a card with 12 GB is told that it hardly matters'
+            foreach ($st in 'shared', 'unread') { Show-Vram @{ State = $st; Rows = @() }; & $vrIs ($ui.VramUse.Text -ceq (Get-VramText $st) -and $ui.VramShowBtn.Visibility -eq 'Collapsed' -and $ui.VramPanel.Visibility -eq 'Collapsed') "$st is said" }
+        } finally {
+            $script:Readings = $vrWas; $script:VramOpen = @(); $script:Vram = $null; $ui.VramShowBtn.Tag = ''
+            Set-VramSaid ''; $ui.VramBox.Visibility = 'Collapsed'; Set-Status ''
+            foreach ($f in $vrIni, $vrMark) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } }
+        }
+        & $check ($vrSaw.Count -eq 0) "graphics memory: shown, ticked, remembered, asked before force, silent before Play unless chosen$(if ($vrSaw.Count) { ": wrong: $($vrSaw -join '; ')" })"
 
         # The two questions, clicked through on a made-up PC: asked, answered, taken back, skipped, asked again.
         $akWas = $script:Readings, $script:PlayLimit, $script:Mode, $script:ModeFromUser, $script:ModeSaved, $script:GameIniRows, $script:Recommended, $script:RunFacts, $script:LastRunSummary
@@ -15286,6 +15697,7 @@ function Invoke-SelfTest {
             $script:SetStamp = ''
             Update-SettingsUi
             & $check ($script:PadControls['pad_left_sens'][0].Control.SelectedItem.Tag.Id -eq '150' -and $padCombo.SelectedItem.Tag.Id -eq 'default') 'the Controller tab follows the file'
+            Test-TrophiesPage $check (Join-Path $tmp 'trophies')
             Show-Page 'Play'
             [void](Wait-Background 60)
         } finally {
@@ -15637,6 +16049,30 @@ function Invoke-Snapshot {
             Hide-AskCard
         }
 
+        # Graphics memory, with made-up programs: what runs on this PC is nobody's business.
+        if (Get-Command Get-VramText -ErrorAction SilentlyContinue) {
+            $vrMade = { param([string]$Key, [string]$Title, [double]$MB, [string]$Class, [int]$Windows) @{ Key = $Key; Title = $Title; MB = $MB; Class = $Class; Windows = $Windows; Path = ''; Processes = @() } }
+            $vrRows = @((& $vrMade 'a' 'Web browser' 412 'browser' 3), (& $vrMade 'b' 'Voice chat' 188 'voice' 1), (& $vrMade 'c' 'Video recorder' 143 'record' 1), (& $vrMade 'd' 'Music player' 96 '' 1))
+            $vrNow = @{ State = 'ok'; UsedMB = [double]1434; TotalMB = [double]8151; RestMB = [double]595; Rows = $vrRows }
+            Show-Vram $vrNow
+            Save-VisualToPng $root $w $h $scale (Join-Path $outDir 'tab-play-memory-closed.png')
+            $ui.VramShowBtn.Tag = 'open'
+            Show-Vram $vrNow
+            foreach ($i in 0, 3) { $ui.VramRows.Children[$i].Children[0].Children[0].IsChecked = $true }
+            $ui.VramCloseBtn.IsEnabled = $true
+            $root.UpdateLayout(); $ui.PlayScroll.ScrollToVerticalOffset(150)
+            Save-VisualToPng $root $w $h $scale (Join-Path $outDir 'tab-play-memory.png')
+            $script:VramOpen = @($vrRows[1])
+            Set-VramSaid (Get-VramSaid @{ Closed = @($vrRows[0], $vrRows[3]); Open = $script:VramOpen } (Get-AskLanguage))
+            $ui.VramShowBtn.Tag = ''
+            Show-Vram $vrNow
+            $ui.VramForceBtn.RaiseEvent((New-Object Windows.RoutedEventArgs([Windows.Controls.Button]::ClickEvent)))
+            $ui.PlayScroll.ScrollToVerticalOffset(0)
+            Save-VisualToPng $root $w $h $scale (Join-Path $outDir 'tab-play-memory-ask.png')
+            $script:VramOpen = @(); Set-VramSaid ''
+            Show-Vram $vrNow
+        }
+
         if ($SnapshotUpdateBanner) {
             $verClean = $SnapshotUpdateBanner.Trim().TrimStart('v', 'V')
             $mockUpd = @{ HasUpdate = $true; HasAssets = $true; RemoteVersion = $verClean; BannerText = "Xiaohu v$verClean is out"; NotesUrl = $UpdateReleasesPageUrl; ZipSize = [int64]38692454 }
@@ -15690,6 +16126,12 @@ function Invoke-Snapshot {
         Show-Page 'Mods'
         Update-Layout ($w - 220 - 2)
         Save-ScrollableSnapshot $root $ui.PageMods $w $h $scale $outDir 'tab-mods'
+
+        # Trophies tab
+        $ui.NavTrophies.IsChecked = $true
+        Show-Page 'Trophies'
+        Update-Layout ($w - 220 - 2)
+        Save-ScrollableSnapshot $root $ui.PageTrophies $w $h $scale $outDir 'tab-trophies'
 
         # Controller tab
         $ui.NavController.IsChecked = $true

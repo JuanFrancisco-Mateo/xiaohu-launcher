@@ -109,6 +109,7 @@
 // - Site 3: whether a triangle was committed, its t and the front-face t the body kept.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _564;
 
@@ -635,7 +636,7 @@ void comp_main()
                     uint _1078 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
                     _66[_1078 >> 2u] = 4294967295u;
                     float _1082 = asfloat(_972);
-                    bool _1116 = ((((((0.0f <= _1082) && (!(isnan(_476) || isnan(_476)))) && (!(isnan(_478) || isnan(_478)))) && (!(isnan(_481) || isnan(_481)))) && (!(isnan(_759) || isnan(_759)))) && (!(isnan(_769) || isnan(_769)))) && (!(isnan(_726) || isnan(_726)));
+                    bool _1116 = (0.0f <= _1082) && ray_sound(float3(_476, _478, _481), float3(_759, _769, _726));
                     if (_1116)
                     {
                         RayDesc _6ident = {float3(_476, _478, _481), 0.0f, float3(_759, _769, _726), _1082};
@@ -1608,7 +1609,7 @@ void comp_main()
                             uint _1692 = (_670 >= 0.0f) ? _671 : 1176256512u;
                             _66[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                             float _1695 = asfloat(_1692);
-                            bool _1727 = ((((((0.0f <= _1695) && (!(isnan(_1518) || isnan(_1518)))) && (!(isnan(_1520) || isnan(_1520)))) && (!(isnan(_1522) || isnan(_1522)))) && (!(isnan(_759) || isnan(_759)))) && (!(isnan(_769) || isnan(_769)))) && (!(isnan(_726) || isnan(_726)));
+                            bool _1727 = (0.0f <= _1695) && ray_sound(float3(_1518, _1520, _1522), float3(_759, _769, _726));
                             if (_1727)
                             {
                                 RayDesc _7ident = {float3(_1518, _1520, _1522), 0.0f, float3(_759, _769, _726), _1695};
@@ -3828,7 +3829,7 @@ void comp_main()
                         heap_RWByteAddressBuffer(min(_4359, NULL_SLOT)).InterlockedAdd((min(((_4372 < _4370) ? _4371 : _4372), 2147483584u) >> 2u) * 4 + 0, 1u, _4378);
                     }
                     _66[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
-                    bool _4418 = (((((!(isnan(_476) || isnan(_476))) && (!(isnan(_478) || isnan(_478)))) && (!(isnan(_481) || isnan(_481)))) && (!(isnan(_759) || isnan(_759)))) && (!(isnan(_769) || isnan(_769)))) && (!(isnan(_726) || isnan(_726)));
+                    bool _4418 = ray_sound(float3(_476, _478, _481), float3(_759, _769, _726));
                     if (_4418)
                     {
                         RayDesc _8ident = {float3(_476, _478, _481), 0.0f, float3(_759, _769, _726), 10000.0f};

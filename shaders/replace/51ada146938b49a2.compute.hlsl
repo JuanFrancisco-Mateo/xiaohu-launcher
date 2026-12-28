@@ -66,6 +66,7 @@
 // (site 1's also `v_cmpx_eq_u32 0, v14` at 0x121c). No instance, t, barycentric or field read.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _1431;
 
@@ -423,7 +424,7 @@ void comp_main()
                 if (_1120 ? false : _1119)
                 {
                     bool _1369;
-                    if (((((((_1144 <= _1145) && (!(isnan(_872) || isnan(_872)))) && (!(isnan(_875) || isnan(_875)))) && (!(isnan(_876) || isnan(_876)))) && (!(isnan(_1173) || isnan(_1173)))) && (!(isnan(_1174) || isnan(_1174)))) && (!(isnan(_1175) || isnan(_1175))))
+                    if ((_1144 <= _1145) && ray_sound(float3(_872, _875, _876), float3(_1173, _1174, _1175)))
                     {
                         RayDesc _6ident = {float3(_872, _875, _876), _1144, float3(_1173, _1174, _1175), _1145};
                         // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
@@ -526,7 +527,7 @@ void comp_main()
                             precise float _1227 = 1.0f / _1175;
                             uint _1228 = asuint(_1227);
                             bool _1267;
-                            if (((((((_1144 <= _1145) && (!(isnan(_872) || isnan(_872)))) && (!(isnan(_875) || isnan(_875)))) && (!(isnan(_876) || isnan(_876)))) && (!(isnan(_1173) || isnan(_1173)))) && (!(isnan(_1174) || isnan(_1174)))) && (!(isnan(_1175) || isnan(_1175))))
+                            if ((_1144 <= _1145) && ray_sound(float3(_872, _875, _876), float3(_1173, _1174, _1175)))
                             {
                                 RayDesc _8ident = {float3(_872, _875, _876), _1144, float3(_1173, _1174, _1175), _1145};
                                 // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).

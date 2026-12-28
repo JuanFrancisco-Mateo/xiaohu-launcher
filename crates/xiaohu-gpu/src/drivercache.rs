@@ -411,6 +411,8 @@ enum WarmMode {
     Off,
     Auto,
     Force,
+    /// On a thread of its own that nobody waits for ([`warm_beside`]).
+    Beside,
 }
 
 impl WarmMode {
@@ -419,13 +421,14 @@ impl WarmMode {
             Self::Off => "off",
             Self::Auto => "on (ram-gated)",
             Self::Force => "force",
+            Self::Beside => "beside",
         }
     }
 }
 
 /// Parses `XIAOHU_DRIVER_CACHE_WARM` (alias `VICTORY_DRIVER_CACHE_WARM`).
 /// Default OFF; `1`/`on`/`true`/`yes`/`auto` enables the RAM-gated probe;
-/// `force` bypasses the RAM gate.
+/// `force` bypasses the RAM gate; `beside` is [`warm_beside`].
 fn decide_warm(primary: Option<&OsStr>, alias: Option<&OsStr>) -> WarmMode {
     let raw = primary
         .filter(|v| !v.is_empty())
@@ -445,6 +448,9 @@ fn decide_warm(primary: Option<&OsStr>, alias: Option<&OsStr>) -> WarmMode {
     }
     if xiaohu_core::switch::match_word(word, &["auto"]).is_some() {
         return WarmMode::Auto;
+    }
+    if xiaohu_core::switch::match_word(word, &["beside"]).is_some() {
+        return WarmMode::Beside;
     }
     match xiaohu_core::switch::asked_in(WARM_SWITCH, Some(val)) {
         Some(true) => WarmMode::Auto,
@@ -681,6 +687,40 @@ fn warm_startup_with(
     }
 }
 
+/// `XIAOHU_DRIVER_CACHE_WARM=beside`: once the start's pipelines are made, a thread of its own asks the driver for one
+/// program it cannot know ([`crate::indirect::make_unknown`]). At the first such program NVIDIA's driver reads its whole
+/// cache, seconds for a file of some gigabytes; else that falls on the first new program in play, and the frame stands
+/// as long. The other two modes ask for one of ours, which from the second start on Windows' own cache answers. Nothing
+/// waits for this thread; a pipeline made meanwhile may wait inside the driver as long as the reading takes. Not where
+/// the cache does not fit into free memory.
+fn warm_beside() {
+    let cache = dxcache_dir().and_then(|dir| cache_dir_bytes(&dir));
+    let free = crate::host::available_physical_ram();
+    let (cache_mb, free_mb) = (cache.map(|b| b >> 20), free.map(|b| b >> 20));
+    if !fits_in_ram(free, cache) {
+        tracing::info!(cache_mb, free_mb, "driver shader cache: not read ahead, too little memory is free");
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("xiaohu-dxcache-beside".into()).spawn(move || {
+        PROBING.store(true, Ordering::Release);
+        let _guard = ProbingGuard;
+        let began = Instant::now();
+        let made = crate::indirect::make_unknown();
+        let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            made,
+            ms,
+            cache_mb,
+            free_mb_before = free_mb,
+            free_mb_after = crate::host::available_physical_ram().map(|b| b >> 20),
+            "driver shader cache: read ahead with a program the driver could not know (XIAOHU_DRIVER_CACHE_WARM=beside)"
+        );
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "driver shader cache: no thread to read it ahead");
+    }
+}
+
 /// Opt-in startup NVIDIA DXCache probe and multi-file indirect-clamp warm
 /// (`XIAOHU_DRIVER_CACHE_WARM`, alias `VICTORY_DRIVER_CACHE_WARM`, default OFF).
 ///
@@ -699,6 +739,10 @@ pub(crate) fn warm_at_startup(feed_watchdog: fn(), warm_clamp: fn() -> bool) {
         let is_nvidia = crate::host::host_vendor() == crate::hwrt_policy::NVIDIA_VENDOR_ID
             && !crate::host::on_wine();
         if mode == WarmMode::Off || !is_nvidia {
+            return;
+        }
+        if mode == WarmMode::Beside {
+            warm_beside();
             return;
         }
         let began = Instant::now();
@@ -1632,6 +1676,7 @@ mod tests {
         assert_eq!(decide_warm(Some(OsStr::new("auto")), None), WarmMode::Auto);
         assert_eq!(decide_warm(None, Some(OsStr::new("on"))), WarmMode::Auto);
         assert_eq!(decide_warm(Some(OsStr::new("force")), None), WarmMode::Force);
+        assert_eq!(decide_warm(Some(OsStr::new(" Beside ")), None), WarmMode::Beside);
         assert_eq!(decide_warm(Some(OsStr::new("0")), Some(OsStr::new("1"))), WarmMode::Off);
     }
 

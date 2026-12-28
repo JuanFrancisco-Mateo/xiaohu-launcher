@@ -382,12 +382,19 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether the pass that unpacks a shape's packed indices looks at each place it reads and each
+/// index it writes (`XIAOHU_RT_MESHLET_BOUNDS`, on AMD cards by default): [`DECODE`], not
+/// [`ORIGINAL_DECODE`]. The pass reads through a root view, which has no end: a header still loading
+/// sends it anywhere, and a Radeon's driver may stop the card over that. A triangle that fails has
+/// all its corners at the first vertex, and no ray meets it. What passes is the same: the ends are
+/// the bytes copied and the vertices the build itself is told of.
 fn checked_meshlets() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let enabled = crate::perf_flags::opt_in_with_alias("XIAOHU_RT_MESHLET_BOUNDS", "VICTORY_RT_MESHLET_BOUNDS");
-        tracing::info!(enabled, "XIAOHU_RT_MESHLET_BOUNDS");
-        enabled
+        let asked = xiaohu_core::switch::asked_either("XIAOHU_RT_MESHLET_BOUNDS", "VICTORY_RT_MESHLET_BOUNDS");
+        let on = asked.unwrap_or_else(xiaohu_shader::emit::host_is_amd);
+        tracing::info!(on, "host ray tracing: packed indices are checked as they are unpacked (XIAOHU_RT_MESHLET_BOUNDS)");
+        on
     })
 }
 
@@ -1952,11 +1959,30 @@ fn take_structures(m: &mut BTreeMap<u64, Structure>, range: std::ops::Range<u64>
     m.extract_if(range, |_, _| true).inspect(|(_, s)| note_removed(s)).collect()
 }
 
+#[derive(Default)]
+struct LiveCounts {
+    bottoms: usize,
+    leases: usize,
+    spans: usize,
+    ranges: usize,
+}
+
+impl LiveCounts {
+    fn note(&mut self, top: bool, lease: bool, span: bool, range: bool) {
+        if !top {
+            self.bottoms += 1;
+            self.leases += usize::from(lease);
+            self.spans += usize::from(span);
+            self.ranges += usize::from(range);
+        }
+    }
+}
+
 /// Appends bottom-level entries and their optional holds. The table and offsets have one
 /// item per bottom level; the hold lists and ranges contain only present values.
 fn live_parts<'a, I, B, L, S, R>(
     items: I,
-    count: usize,
+    counts: LiveCounts,
     buffer_key: impl Fn(&B) -> usize,
 ) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>)
 where
@@ -1977,13 +2003,13 @@ where
     S: Clone + 'a,
     R: Clone + 'a,
 {
-    let mut table = Vec::with_capacity(count * 2);
-    let mut offsets = Vec::with_capacity(count);
+    let mut table = Vec::with_capacity(counts.bottoms * 2);
+    let mut offsets = Vec::with_capacity(counts.bottoms);
     let mut buffers = Vec::new();
-    let mut held_buffers = crate::host::FastSet::with_capacity_and_hasher(count, Default::default());
-    let mut leases = Vec::with_capacity(count);
-    let mut spans = Vec::with_capacity(count);
-    let mut ranges = Vec::with_capacity(count);
+    let mut held_buffers = crate::host::FastSet::with_capacity_and_hasher(counts.bottoms, Default::default());
+    let mut leases = Vec::with_capacity(counts.leases);
+    let mut spans = Vec::with_capacity(counts.spans);
+    let mut ranges = Vec::with_capacity(counts.ranges);
     for (top, address, gpu, offset, buffer, lease, span, range) in items {
         if top {
             continue;
@@ -2043,7 +2069,12 @@ fn live() -> Arc<Live> {
             return live.clone();
         }
         // Build the persistent arrays directly, in the order of title addresses.
-        let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
+        let mut counts = LiveCounts::default();
+        if let Some(m) = m.as_ref() {
+            for s in m.values() {
+                counts.note(s.top, s.lease.is_some(), s.span.is_some(), s.range.is_some());
+            }
+        }
         let items = m
             .as_ref()
             .into_iter()
@@ -2061,7 +2092,7 @@ fn live() -> Arc<Live> {
                 )
             });
         let (table, offsets, buffers, leases, spans, ranges) =
-            live_parts(items, count, |r| r.as_raw() as usize);
+            live_parts(items, counts, |r| r.as_raw() as usize);
         (at, table, offsets, buffers, leases, spans, ranges)
     };
     let live = Arc::new(Live {
@@ -2332,7 +2363,46 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
+    if let Some(title) = title.filter(|&title| title != 0) {
+        named_but_missing(title, hash);
+    }
     Some((ready.empty_gpu, pool))
+}
+
+/// A program was given the empty top level for one the title names: for that
+/// frame its rays meet nothing (reflections and shadows of an empty world). Said
+/// once a minute at most, so that a log tells whether a flicker is this.
+#[cold]
+fn named_but_missing(title: u64, hash: &str) {
+    static SINCE: Mutex<(u64, Option<std::time::Instant>)> = Mutex::new((0, None));
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    since.0 += 1;
+    if !say_missing(since.1.map(|said| said.elapsed())) {
+        return;
+    }
+    let times = std::mem::take(&mut since.0);
+    since.1 = Some(std::time::Instant::now());
+    drop(since);
+    tracing::info!(
+        times,
+        structure = format_args!("{title:#x}"),
+        program = hash,
+        "host ray tracing: a program's rays met an empty world, as the structure the title names was not there (times \
+         since the last such line; expected while the world loads)"
+    );
+}
+
+/// Whether a line is due: the first, and one a minute.
+fn say_missing(since_said: Option<std::time::Duration>) -> bool {
+    since_said.is_none_or(|t| t >= std::time::Duration::from_secs(60))
+}
+
+#[cfg(test)]
+#[test]
+fn an_empty_world_is_said_once_a_minute() {
+    use std::time::Duration;
+    assert!(say_missing(None) && say_missing(Some(Duration::from_secs(60))));
+    assert!(!say_missing(Some(Duration::from_secs(59))));
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -3142,9 +3212,9 @@ pub(crate) fn freed(at: u64) -> bool {
         // (a reserved block's memory goes once no span of it is left either)
         if let Some(sparse) = block.sparse {
             // Dropping Sparse schedules tile unmaps for the next submission.
-            crate::host::retire((block.resource, sparse));
+            crate::host::retire_held((block.resource, sparse), crate::host::retire);
         } else {
-            crate::host::retire_reference(block.resource);
+            crate::host::retire_held(block.resource, crate::host::retire_reference);
         }
         return false;
     }
@@ -3318,9 +3388,9 @@ impl Shown {
         // Spans and bottom-level holds return leases and schedule sparse unmaps
         // at completion. Only a bare view reference is release-only.
         if self.span.is_some() || self.holds.is_some() {
-            crate::host::retire(self);
+            crate::host::retire_held(self, crate::host::retire);
         } else {
-            crate::host::retire_reference(self.resource);
+            crate::host::retire_held(self.resource, crate::host::retire_reference);
         }
     }
 }
@@ -3466,7 +3536,7 @@ fn shown_built(
             }
             drop(slots);
             if !retired.is_empty() {
-                crate::host::retire(retired);
+                crate::host::retire_held(retired, crate::host::retire);
             }
             return;
         }
@@ -4105,7 +4175,11 @@ impl Job {
     }
 
     fn plan(&self, current: Option<BuildSource>, gpu: u64) -> BuildPlan {
-        plan_build(current, self.top, self.flags, self.geom_sig, gpu, self.info.ResultDataMaxSizeInBytes)
+        let full = self.info.ResultDataMaxSizeInBytes;
+        let room = self.scratch.map(|(_, range)| range);
+        let whole = self.top && tops_whole() && whole_fits(current, full, self.info.ScratchDataSizeInBytes, room);
+        let flags = if whole { self.flags & !0x20 } else { self.flags };
+        plan_build(current, self.top, flags, self.geom_sig, gpu, full)
     }
 }
 
@@ -7633,9 +7707,10 @@ fn parse_rt_max_batch(raw: Option<&str>) -> Option<usize> {
 const RDNA2_MAX_BATCH: usize = 4;
 
 /// The limit from what is asked (`raw`: a number, `0` for none, `auto` for [`RDNA2_MAX_BATCH`]
-/// on a card of that kind). None where nothing is: no such card has run with it yet.
+/// on a card of that kind). Where nothing is, as with `auto`: a wait more costs little, and two
+/// other projects have had the bound on for such cards since they hung without it.
 fn rt_max_batch_for(raw: Option<&str>, rdna2: bool) -> Option<usize> {
-    if raw.is_some_and(|asked| asked.trim().eq_ignore_ascii_case("auto")) {
+    if raw.is_none_or(|asked| asked.trim().is_empty() || asked.trim().eq_ignore_ascii_case("auto")) {
         return rdna2.then_some(RDNA2_MAX_BATCH);
     }
     parse_rt_max_batch(raw)
@@ -7650,7 +7725,7 @@ fn rt_max_batch() -> Option<usize> {
         if let Some(n) = cap {
             tracing::info!(
                 max_batch = n,
-                by_card = raw.as_deref().is_some_and(|asked| asked.trim().eq_ignore_ascii_case("auto")),
+                by_card = raw.as_deref().is_none_or(|asked| asked.trim().eq_ignore_ascii_case("auto")),
                 "rt: concurrent AS build batch cap enabled (XIAOHU_RT_MAX_BATCH; 0 takes it off)"
             );
         }
@@ -8182,6 +8257,59 @@ fn batch_needs_barrier(
     active_scratch.push(scratch);
     active_dest.push(dest);
     needs_barrier
+}
+
+/// Whether a build of `full` bytes, with `scratch` of them beside, fits where an update of
+/// `current` was asked for: a structure compacted since, or scratch memory for an update alone
+/// (`room`; `None`: the layer's own, which is taken as large as it must be), does not hold it.
+fn whole_fits(current: Option<BuildSource>, full: u64, scratch: u64, room: Option<u64>) -> bool {
+    current.is_none_or(|c| c.bytes >= full) && room.is_none_or(|range| scratch <= range)
+}
+
+/// Whether top levels are built anew where the title asks for an update, so long as that fits
+/// ([`whole_fits`]): on a Radeon under Windows, whose driver two other projects saw stop the card
+/// at updates of them (`XIAOHU_RT_TOP_UPDATE=1`: updated as asked; `0`: built anew on any card).
+/// The rays meet the same instances.
+fn tops_whole() -> bool {
+    static WHOLE: OnceLock<bool> = OnceLock::new();
+    *WHOLE.get_or_init(|| {
+        let asked = xiaohu_core::switch::asked_either("XIAOHU_RT_TOP_UPDATE", "VICTORY_RT_TOP_UPDATE");
+        let whole = !asked.unwrap_or(!crate::amdgen::is_windows_amd());
+        if whole {
+            tracing::info!("host ray tracing: top levels are built anew, not updated (XIAOHU_RT_TOP_UPDATE=1 updates them)");
+        }
+        whole
+    })
+}
+
+/// The two gathers of the traced light whose dispatches a wait for all writes goes before and
+/// after on a Radeon: `Primary_GatherVBuffer_WithFar` and `IrradianceCache_GatherVBuffer_WithFar`.
+const GATHERS: [u64; 2] = [0x3592_426e_3e91_42d8, 0xb58e_b3ca_6ee4_6427];
+
+/// Whether a dispatch of the program `hash` has that wait (`XIAOHU_RT_GATHER_BARRIER`, by default
+/// on a Radeon under Windows alone): another project saw the card stop at the first of them on the
+/// way into the world, and not with it.
+pub(crate) fn gather_waits(hash: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    GATHERS.contains(&hash)
+        && *ON.get_or_init(|| {
+            let on = xiaohu_core::switch::asked_either("XIAOHU_RT_GATHER_BARRIER", "VICTORY_RT_GATHER_BARRIER")
+                .unwrap_or_else(|| xiaohu_shader::emit::hw_rt() && crate::amdgen::is_windows_amd());
+            if on {
+                tracing::info!(
+                    "host ray tracing: a wait for all writes before and after the gathers (XIAOHU_RT_GATHER_BARRIER=0 leaves it out)"
+                );
+            }
+            on
+        })
+}
+
+/// That wait.
+pub(crate) fn gather_wait(list: &ID3D12GraphicsCommandList) {
+    // SAFETY: an open list; the barrier names no resource.
+    unsafe {
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+    }
 }
 
 /// Checks whether an existing structure `(top, updatable, build_flags, geom_sig)` can legally be
@@ -11501,7 +11629,44 @@ mod stale_live_tests {
 
 #[cfg(test)]
 mod live_parts_tests {
-    use super::live_parts;
+    use super::{LiveCounts, live_parts};
+
+    #[test]
+    fn optional_holds_reserve_only_the_values_that_are_kept() {
+        use std::sync::Arc;
+        let resource = 17u64;
+        let hold = Arc::new(1u64);
+        for n in [0, 1, 8, 63, 512] {
+            for mode in 0..4 {
+                let items: Vec<_> = (0..n)
+                    .map(|i| {
+                        let top = i % 7 == 0;
+                        let lease = (mode == 0 || (mode == 3 && i % 2 == 0)).then_some(&hold);
+                        let span = (mode == 1 || (mode == 3 && i % 2 != 0)).then_some(&hold);
+                        let range = (mode != 2 && i % 3 != 0).then_some(&hold);
+                        (top, i as u64, i as u64 * 2, i as u32, &resource, lease, span, range)
+                    })
+                    .collect();
+                let mut counts = LiveCounts::default();
+                for (top, _, _, _, _, lease, span, range) in &items {
+                    counts.note(*top, lease.is_some(), span.is_some(), range.is_some());
+                }
+                let expected: Vec<_> = items.iter().filter(|x| !x.0).collect();
+                let (table, offsets, buffers, leases, spans, ranges) =
+                    live_parts(items.iter().copied(), counts, |r| *r as usize);
+                assert_eq!(table, expected.iter().flat_map(|x| [x.1, x.2]).collect::<Vec<_>>());
+                assert_eq!(offsets, expected.iter().map(|x| x.3).collect::<Vec<_>>());
+                assert_eq!(buffers.len(), usize::from(!expected.is_empty()));
+                assert_eq!(leases.len(), expected.iter().filter(|x| x.5.is_some()).count());
+                assert_eq!(spans.len(), expected.iter().filter(|x| x.6.is_some()).count());
+                assert_eq!(ranges.len(), expected.iter().filter(|x| x.7.is_some()).count());
+                assert_eq!(leases.capacity(), leases.len());
+                assert_eq!(spans.capacity(), spans.len());
+                assert_eq!(ranges.capacity(), ranges.len());
+                assert_eq!(Arc::strong_count(&hold), 1 + leases.len() + spans.len() + ranges.len());
+            }
+        }
+    }
 
     #[test]
     fn live_parts_keeps_entry_arrays_aligned_and_filters_optional_holds() {
@@ -11542,7 +11707,11 @@ mod live_parts_tests {
                 Some(&ranges[1]),
             ),
         ];
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3, |r| usize::from(*r));
+        let (table, offsets, buffers, leases, spans, ranges) = live_parts(
+            items,
+            LiveCounts { bottoms: 3, leases: 1, spans: 1, ranges: 2 },
+            |r| usize::from(*r),
+        );
         assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
         assert_eq!(offsets, [1, 2, 3]);
         assert_eq!(buffers, [2, 3, 4]);
@@ -11559,7 +11728,11 @@ mod live_parts_tests {
             (false, 0x10, 0x110, 1, &slab, None::<&u8>, None::<&u8>, Some(&ranges[0])),
             (false, 0x20, 0x220, 2, &slab, None, None, Some(&ranges[1])),
         ];
-        let (table, offsets, buffers, _, _, ranges) = live_parts(items, 2, |r| usize::from(*r));
+        let (table, offsets, buffers, _, _, ranges) = live_parts(
+            items,
+            LiveCounts { bottoms: 2, leases: 0, spans: 0, ranges: 2 },
+            |r| usize::from(*r),
+        );
         assert_eq!(table, [0x10, 0x110, 0x20, 0x220]);
         assert_eq!(offsets, [1, 2]);
         assert_eq!(buffers, [7]);
@@ -12114,7 +12287,7 @@ mod live_parts_tests {
                 let items = map.iter().map(|(&at, s)| {
                     (false, at, s.gpu, 0, &(), None::<&()>, None::<&()>, None::<&()>)
                 });
-                tables.push(live_parts(items, map.len(), |_| 0).0);
+                tables.push(live_parts(items, LiveCounts { bottoms: map.len(), ..Default::default() }, |_| 0).0);
             }
             for job in batch {
                 if !recording_job(job, clear) { continue; }
@@ -12679,6 +12852,17 @@ mod live_parts_tests {
             assert_eq!(reserve(s, 0x23, bare), 8192, "different transform presence");
             assert_eq!(reserve(s, 0x23, geom_signature(false, 2, &[triangle, triangle])), 8192, "different geometry count");
         }
+    }
+
+    /// An update turned into a whole build takes no more than it was given.
+    #[test]
+    fn a_top_level_is_built_whole_only_where_that_fits() {
+        use super::{BuildSource, whole_fits};
+        let of = |bytes| Some(BuildSource { layout: (true, true, 0x01, 7), bytes, gpu: 4096 });
+        assert!(whole_fits(of(8192), 8192, 4096, Some(4096)));
+        assert!(whole_fits(None, 8192, 4096, None) && whole_fits(of(8192), 8192, 1 << 20, None));
+        assert!(!whole_fits(of(8191), 8192, 4096, Some(4096)), "compacted since");
+        assert!(!whole_fits(of(8192), 8192, 4096, Some(4095)), "scratch memory for an update alone");
     }
 
     #[test]
@@ -14777,8 +14961,8 @@ mod prebuilt_compaction_tests {
 
         // The card decides only where nothing is asked.
         assert_eq!(rt_max_batch_for(None, false), None, "NVIDIA, Intel, AMD's other generations");
-        assert_eq!(rt_max_batch_for(None, true), None, "no RX 6000 has run with it yet");
-        assert_eq!(rt_max_batch_for(Some(" "), true), None);
+        assert_eq!(rt_max_batch_for(None, true), Some(4), "RX 6000, by itself");
+        assert_eq!(rt_max_batch_for(Some(" "), true), Some(4));
         assert_eq!(rt_max_batch_for(Some(" Auto "), true), Some(4), "RX 6000");
         assert_eq!(rt_max_batch_for(Some("auto"), false), None);
         assert_eq!(rt_max_batch_for(Some("0"), true), None);

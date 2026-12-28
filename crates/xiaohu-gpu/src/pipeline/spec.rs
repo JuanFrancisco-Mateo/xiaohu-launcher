@@ -658,7 +658,7 @@ fn worker_queue() -> &'static Arc<WorkerQueue> {
             wake: Condvar::new(),
         });
         let bg = Arc::clone(&queue);
-        let _ = std::thread::Builder::new()
+        let _ = xiaohu_core::threads::deep()
             .name("xiaohu-compute-spec".into())
             .spawn(move || worker_loop(bg));
         queue

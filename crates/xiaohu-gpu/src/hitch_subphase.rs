@@ -22,8 +22,8 @@
 //! - Off (default): at most one relaxed atomic load on any path (zero added
 //!   work on per-draw code; background refresher thread is never started).
 //! - On: the frame thread NEVER enumerates threads, opens/closes handles, or
-//!   waits on locks. A low-priority background thread (`xiaohu-subphase`) runs
-//!   `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)` every 10 s, opens up to
+//!   waits on locks. A low-priority background thread (`xiaohu-subphase`) goes
+//!   through this process's threads (`xiaohu_core::own_threads`) every 10 s, opens up to
 //!   [`MAX_THREADS`] (64) query handles with cached `GetThreadDescription`
 //!   names, and publishes the immutable list via a lock-free atomic swap
 //!   ([`ListExchange`]). The frame thread picks up the new list with one atomic
@@ -620,6 +620,18 @@ fn snapshot_process_tids(out: &mut [u32; SNAPSHOT_CAP]) -> Option<(usize, usize)
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
+    let (mut told, mut all) = (0usize, 0usize);
+    let whole = xiaohu_core::own_threads::each(|tid| {
+        if let Some(slot) = out.get_mut(told) {
+            *slot = tid;
+            told += 1;
+        }
+        all += 1;
+    });
+    if whole {
+        return Some((told, all));
+    }
+
     // SAFETY: no preconditions.
     let pid = unsafe { GetCurrentProcessId() };
     // SAFETY: kernel32 snapshot of system threads; closed before returning.
@@ -1048,7 +1060,7 @@ impl FrameState {
 }
 
 /// Runs on the background refresher thread ONLY: enumerates process threads
-/// via `CreateToolhelp32Snapshot`, opens up to [`MAX_THREADS`] query handles,
+/// (`xiaohu_core::own_threads`), opens up to [`MAX_THREADS`] query handles,
 /// queries their optional OS thread descriptions, and returns an immutable
 /// [`PublishedList`] ready for lock-free swap onto the frame thread.
 fn build_published_list(generation: u64, frame_tid: u32) -> Option<PublishedList> {
@@ -1120,7 +1132,7 @@ fn refresh_worker_loop() {
             b'a' as u16, b's' as u16, b'e' as u16, 0,
         ];
         // SAFETY: current thread pseudo-handle and NUL-terminated UTF-16 literal.
-        // Low priority ensures `CreateToolhelp32Snapshot` never preempts frame
+        // Low priority ensures the look through the threads never preempts frame
         // submission, render threads, or background GPU allocation workers.
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);

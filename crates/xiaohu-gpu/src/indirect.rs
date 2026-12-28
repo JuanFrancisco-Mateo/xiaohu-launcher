@@ -483,6 +483,34 @@ pub(crate) fn make_from(device: &ID3D12Device, source: &str) -> windows::core::R
     Ok(Clamp { root, pso, single: None })
 }
 
+/// A program that writes `stamp`: another for each.
+fn unknown_source(stamp: u64) -> String {
+    format!(
+        "RWByteAddressBuffer u : register(u0);\n\
+         [numthreads(1, 1, 1)] void main() {{ u.Store2(0, uint2({}u, {}u)); }}\n",
+        stamp as u32,
+        (stamp >> 32) as u32
+    )
+}
+
+/// Makes and drops a pipeline no driver can have seen: it holds the time
+/// (`crate::drivercache`).
+pub(crate) fn make_unknown() -> bool {
+    let Some(host) = host() else { return false };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let stamp = now.map_or(0, |t| t.as_nanos() as u64);
+    root_signature(&host.device)
+        .and_then(|root| compile_pipeline(&host.device, &root, &unknown_source(stamp)))
+        .is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn a_program_nobody_knows_is_another_each_time() {
+    let (a, b) = (unknown_source(7), unknown_source(7 + (1 << 32)));
+    assert!(a.contains("uint2(7u, 0u)") && b.contains("uint2(7u, 1u)"), "{a}{b}");
+}
+
 pub(crate) fn compile_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,

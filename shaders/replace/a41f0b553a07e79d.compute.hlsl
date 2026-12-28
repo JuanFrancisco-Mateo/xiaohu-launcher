@@ -88,6 +88,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _349;
 static bool _85620;
@@ -3939,7 +3940,7 @@ void comp_main()
                                     float2 rq_bary = 0.0f.xx;
                                     bool rq_front = false;
                                     uint rq_count = 0u;
-                                    if ((rq_tmin < rq_tmax) && !isnan(_3939) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                    if ((rq_tmin < rq_tmax) && !isnan(_3939) && ray_sound(rq_origin, rq_direction))
                                     {
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
@@ -4978,7 +4979,7 @@ void comp_main()
                                             float2 rq_bary = 0.0f.xx;
                                             bool rq_front = false;
                                             uint rq_count = 0u;
-                                            if ((rq_tmin < rq_tmax) && !isnan(_8952) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                            if ((rq_tmin < rq_tmax) && !isnan(_8952) && ray_sound(rq_origin, rq_direction))
                                             {
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
@@ -7572,7 +7573,7 @@ void comp_main()
                                                 float2 rq_bary = 0.0f.xx;
                                                 bool rq_front = false;
                                                 uint rq_count = 0u;
-                                                if ((rq_tmin < rq_tmax) && !isnan(_16202) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                if ((rq_tmin < rq_tmax) && !isnan(_16202) && ray_sound(rq_origin, rq_direction))
                                                 {
                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                     RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
@@ -8731,7 +8732,7 @@ void comp_main()
                                                         float2 rq_bary = 0.0f.xx;
                                                         bool rq_front = false;
                                                         uint rq_count = 0u;
-                                                        if ((rq_tmin < rq_tmax) && !isnan(_21211) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                        if ((rq_tmin < rq_tmax) && !isnan(_21211) && ray_sound(rq_origin, rq_direction))
                                                         {
                                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
@@ -12337,7 +12338,7 @@ void comp_main()
                                     float2 rq_bary = 0.0f.xx;
                                     bool rq_front = false;
                                     uint rq_count = 0u;
-                                    if ((rq_tmin < rq_tmax) && !isnan(_30973) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                    if ((rq_tmin < rq_tmax) && !isnan(_30973) && ray_sound(rq_origin, rq_direction))
                                     {
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
@@ -13379,7 +13380,7 @@ void comp_main()
                                             float2 rq_bary = 0.0f.xx;
                                             bool rq_front = false;
                                             uint rq_count = 0u;
-                                            if ((rq_tmin < rq_tmax) && !isnan(_35935) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                            if ((rq_tmin < rq_tmax) && !isnan(_35935) && ray_sound(rq_origin, rq_direction))
                                             {
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
@@ -15959,7 +15960,7 @@ void comp_main()
                                                 float2 rq_bary = 0.0f.xx;
                                                 bool rq_front = false;
                                                 uint rq_count = 0u;
-                                                if ((rq_tmin < rq_tmax) && !isnan(_43171) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                if ((rq_tmin < rq_tmax) && !isnan(_43171) && ray_sound(rq_origin, rq_direction))
                                                 {
                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                     RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
@@ -17118,7 +17119,7 @@ void comp_main()
                                                         float2 rq_bary = 0.0f.xx;
                                                         bool rq_front = false;
                                                         uint rq_count = 0u;
-                                                        if ((rq_tmin < rq_tmax) && !isnan(_48181) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                        if ((rq_tmin < rq_tmax) && !isnan(_48181) && ray_sound(rq_origin, rq_direction))
                                                         {
                                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
@@ -20718,7 +20719,7 @@ void comp_main()
                                 float2 rq_bary = 0.0f.xx;
                                 bool rq_front = false;
                                 uint rq_count = 0u;
-                                if ((rq_tmin < rq_tmax) && !isnan(_57869) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                if ((rq_tmin < rq_tmax) && !isnan(_57869) && ray_sound(rq_origin, rq_direction))
                                 {
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                     RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
@@ -21778,7 +21779,7 @@ void comp_main()
                                         float2 rq_bary = 0.0f.xx;
                                         bool rq_front = false;
                                         uint rq_count = 0u;
-                                        if ((rq_tmin < rq_tmax) && !isnan(_62836) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                        if ((rq_tmin < rq_tmax) && !isnan(_62836) && ray_sound(rq_origin, rq_direction))
                                         {
                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
@@ -24349,7 +24350,7 @@ void comp_main()
                                             float2 rq_bary = 0.0f.xx;
                                             bool rq_front = false;
                                             uint rq_count = 0u;
-                                            if ((rq_tmin < rq_tmax) && !isnan(_70071) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                            if ((rq_tmin < rq_tmax) && !isnan(_70071) && ray_sound(rq_origin, rq_direction))
                                             {
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
@@ -25537,7 +25538,7 @@ void comp_main()
                                                     float2 rq_bary = 0.0f.xx;
                                                     bool rq_front = false;
                                                     uint rq_count = 0u;
-                                                    if ((rq_tmin < rq_tmax) && !isnan(_75089) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                    if ((rq_tmin < rq_tmax) && !isnan(_75089) && ray_sound(rq_origin, rq_direction))
                                                     {
                                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };

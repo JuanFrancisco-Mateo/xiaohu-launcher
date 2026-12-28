@@ -252,6 +252,56 @@ pub(crate) fn others(buffer: &mut Vec<u64>) -> Option<Others> {
     who(written, buffer.as_ptr() as usize, u64::from(std::process::id()), u64::from(me))
 }
 
+/// The state of thread `tid` of the game and what it waits for, as Windows
+/// numbers them (`KTHREAD_STATE`, `KWAIT_REASON`).
+pub(crate) fn waits_for(buffer: &mut Vec<u64>, tid: u32) -> Option<(u32, u32)> {
+    let length = ask(buffer)?;
+    // SAFETY: the buffer holds at least `length` bytes, all of them written; any byte is a `u8`.
+    let written = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), length) };
+    waits_in(written, u64::from(std::process::id()), u64::from(tid))
+}
+
+fn waits_in(bytes: &[u8], own: u64, tid: u64) -> Option<(u32, u32)> {
+    /// The word behind the state.
+    const REASON: usize = STATE + 4;
+    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")));
+    let u64_at = |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")));
+    let mut process = 0usize;
+    loop {
+        let next = u32_at(process)? as usize;
+        if u64_at(process + PROCESS_ID)? == own {
+            let first = process + PROCESS_BYTES;
+            return (0..u32_at(process + THREADS)? as usize)
+                .map(|i| first + i * THREAD_BYTES)
+                .find(|at| u64_at(at + THREAD_ID) == Some(tid))
+                .and_then(|at| Some((u32_at(at + STATE)?, u32_at(at + REASON)?)));
+        }
+        if next == 0 {
+            return None;
+        }
+        process += next;
+    }
+}
+
+/// A thread that sleeps, asked of Windows itself: found, and waiting for its time.
+#[test]
+fn a_sleeping_thread_is_found_with_its_reason() {
+    let (send, tid) = std::sync::mpsc::channel();
+    let sleeps = std::thread::spawn(move || {
+        // SAFETY: a plain query.
+        send.send(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }).expect("asked for");
+        std::thread::sleep(Duration::from_millis(600));
+    });
+    let tid = tid.recv().expect("said at once");
+    std::thread::sleep(Duration::from_millis(100));
+    let mut buffer = Vec::new();
+    let (state, reason) = waits_for(&mut buffer, tid).expect("a thread of ours");
+    // (`Sleep` is DelayExecution; Rust sleeps on a timer where Windows has a fine one: UserRequest.)
+    assert!(At::from(state) == At::Waiting && matches!(reason, 4 | 6), "{state} {reason}");
+    assert_eq!(waits_for(&mut buffer, u32::MAX), None);
+    sleeps.join().expect("slept");
+}
+
 fn look(buffer: &mut Vec<u64>, me: u32, roles: [u32; ROLES]) -> Option<Look> {
     let began = Instant::now();
     let length = ask(buffer)?;

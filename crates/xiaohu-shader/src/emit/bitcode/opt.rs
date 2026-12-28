@@ -65,6 +65,8 @@ mod guarded_facts;
 mod known_bits;
 mod place;
 mod road;
+mod nests;
+mod tails;
 
 pub use dxil_passes::{DXIL_ALL, DXIL_BARRIERS, DXIL_MUL, DXIL_QUAD, DXIL_REGS, DXIL_WAVE};
 pub use fp_class::fp_class_stats;
@@ -5317,6 +5319,8 @@ impl Module {
                 .collect();
             (repl, heap)
         };
+        // (marks that stand there for the card's sake stay)
+        let heap = if crate::emit::index_by_lane_here() { Vec::new() } else { heap };
         if !heap.is_empty() {
             let no = self.bool(false);
             for &i in &heap {

@@ -428,6 +428,88 @@ impl Host {
     }
 }
 
+/// Switch for the stale texture descriptor sweeps (`XIAOHU_RESET_STALE_SWEEP=1`,
+/// alias `VICTORY_RESET_STALE_SWEEP=1`). Off by default (`0` = as today): a slot
+/// has no sign of its own that the title is done with it, so nothing proves that
+/// a list recorded after the texture's release does not pick the slot by its old
+/// index.
+pub(crate) fn stale_sweep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_RESET_STALE_SWEEP", "VICTORY_RESET_STALE_SWEEP") == Some(true)
+    })
+}
+
+/// Schedules post-frame-reset stale texture descriptor sweeps when
+/// `regions::pool_placements()` advances past its initial placement, whether
+/// or not alias-pool heap sharing (`poolheap`) is enabled.
+///
+/// Waits [`Self::WAIT_FRAMES`] frames after each reset before the first sweep
+/// so recorded, unsubmitted command lists from before the reset cannot lose a
+/// texture descriptor. Steady-state cost when idle: relaxed atomic loads
+/// (`pool_placements`, `seen`, `due`).
+struct StaleSchedule {
+    seen: std::sync::atomic::AtomicU64,
+    ready_frame: std::sync::atomic::AtomicU64,
+    due: std::sync::atomic::AtomicU64,
+    left: std::sync::atomic::AtomicU64,
+}
+
+impl StaleSchedule {
+    /// Frames to wait after a pool replacement before the first stale-texture
+    /// sweep (`crate::released`: pre-reset recorded lists have been submitted
+    /// by then, and what was released at the reset is old enough).
+    const WAIT_FRAMES: u64 = crate::released::FRAMES;
+    /// Follow-up delays (ms) after the first post-reset look: +1s, +3s, +7s.
+    const STEPS_MS: [u64; 3] = [1_000, 2_000, 4_000];
+
+    fn new() -> Self {
+        Self {
+            seen: std::sync::atomic::AtomicU64::new(0),
+            ready_frame: std::sync::atomic::AtomicU64::new(0),
+            due: std::sync::atomic::AtomicU64::new(u64::MAX),
+            left: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Returns true if a stale-texture sweep is due for `placement` at `frame`
+    /// and `now` ms. Called under `Host::submitted`.
+    fn check(&self, placement: u64, frame: u64, now: u64) -> bool {
+        let seen = self.seen.load(Ordering::Relaxed);
+        if placement > seen {
+            self.seen.store(placement, Ordering::Relaxed);
+            if placement > 1 {
+                self.ready_frame
+                    .store(frame.saturating_add(Self::WAIT_FRAMES), Ordering::Relaxed);
+                self.left.store(Self::STEPS_MS.len() as u64 + 1, Ordering::Relaxed);
+                self.due.store(now, Ordering::Relaxed);
+            }
+            return false;
+        }
+        if self.due.load(Ordering::Relaxed) > now {
+            return false;
+        }
+        let left = self.left.load(Ordering::Relaxed);
+        if left == 0 {
+            self.due.store(u64::MAX, Ordering::Relaxed);
+            return false;
+        }
+        if left == Self::STEPS_MS.len() as u64 + 1 && frame < self.ready_frame.load(Ordering::Relaxed) {
+            return false;
+        }
+        let next = left - 1;
+        self.left.store(next, Ordering::Relaxed);
+        let due = if next > 0 {
+            let idx = Self::STEPS_MS.len() - next as usize;
+            now.saturating_add(Self::STEPS_MS[idx])
+        } else {
+            u64::MAX
+        };
+        self.due.store(due, Ordering::Relaxed);
+        true
+    }
+}
+
 pub(crate) struct Host {
     /// Dropped BEFORE `device` (declaration order) so `IAmdExtAntiLagApi::Release`
     /// and `xellDestroyContext` always run before `ID3D12Device` is released.
@@ -443,6 +525,7 @@ pub(crate) struct Host {
     /// (`dlssfg::Presenting::show`). Never held across CPU preparation.
     graphics_turn: GraphicsTurn,
     warm_pipeline_release: WarmPipelineRelease,
+    stale_sweep: StaleSchedule,
     /// `XIAOHU_FG_PACE_FIX`: the queue the swap chain presents from and frame
     /// generation's lists run on (`crate::presentq`); none: both on `queues[GRAPHICS]`.
     present_queue: Option<crate::presentq::PresentQueue>,
@@ -3198,6 +3281,29 @@ impl<T> AfterLists<T> {
 pub(crate) fn retire_after_lists<T: 'static>(object: T, retire: fn(T)) {
     let object = AfterLists(object, retire);
     crate::descriptor::stage::after_live_lists(Box::new(move || object.go()));
+}
+
+/// `how(object)` ([`retire`] or one of its kind), where asked for once every list live now has ended
+/// too ([`retire_after_lists`]): for textures and the memory of ray tracing's structures. Lists
+/// keep what they are known to use; a Radeon's driver stops the card over one they do not, where
+/// NVIDIA's reads what is there. It only makes things stay longer, by a frame or so. Where a list
+/// stays live and very much waits for it, as without this (`XIAOHU_RETIRE_HOLD=1`; off by itself).
+pub(crate) fn retire_held<T: 'static>(object: T, how: fn(T)) {
+    const MOST: usize = 1 << 15;
+    static HOLDS: OnceLock<bool> = OnceLock::new();
+    let holds = *HOLDS.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_RETIRE_HOLD", "VICTORY_RETIRE_HOLD")
+            .unwrap_or(false);
+        if on {
+            tracing::info!("textures and ray tracing's memory go once every list live then has ended (XIAOHU_RETIRE_HOLD=0: sooner)");
+        }
+        on
+    });
+    if holds && crate::descriptor::stage::waiting().0 < MOST {
+        retire_after_lists(object, how);
+    } else {
+        how(object);
+    }
 }
 
 /// Payload stored in `RETIRED_RELEASE` / `SUBMIT_WINDOW.pending_release`.
@@ -8034,6 +8140,9 @@ fn create() -> windows::core::Result<Host> {
         xiaohu_shader::emit::set_host_is_amd_gfx12(
             is_amd && crate::amdgen::generation(device_id) == Some(crate::amdgen::AmdGen::Rdna4),
         );
+        xiaohu_shader::emit::set_host_is_amd_rdna2(
+            is_amd && crate::amdgen::generation(device_id) == Some(crate::amdgen::AmdGen::Rdna2),
+        );
         // Before the translator is asked for anything (the translation cache's key later):
         // its defaults for Intel and AMD cards under Windows.
         xiaohu_shader::emit::set_host_intel(is_intel_vendor());
@@ -8274,6 +8383,7 @@ fn create() -> windows::core::Result<Host> {
             submitted: Mutex::new([0; 2]),
             graphics_turn: GraphicsTurn::default(),
             warm_pipeline_release: WarmPipelineRelease(None),
+            stale_sweep: StaleSchedule::new(),
             present_queue,
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
@@ -16437,6 +16547,59 @@ fn touches_other(
             .any(|&(owner, a, b)| owner != copy && a < to && b > from)
 }
 
+/// Insert one nonempty range in an already sorted, joined index. Its ends
+/// rise with its starts, so both boundaries can be found without visiting
+/// unrelated spans. Adjacent ranges join just as in `shadow::joined`.
+fn insert_flight_range(ranges: &mut Vec<(usize, usize)>, (from, to): (usize, usize)) {
+    debug_assert!(ranges.windows(2).all(|p| p[0].1 < p[1].0));
+    let at = ranges.partition_point(|r| r.1 < from);
+    let end = at + ranges[at..].partition_point(|r| r.0 <= to);
+    if at == end {
+        ranges.insert(at, (from, to));
+    } else {
+        ranges[at] = (ranges[at].0.min(from), ranges[end - 1].1.max(to));
+        if end > at + 1 {
+            ranges.drain(at + 1..end);
+        }
+    }
+}
+
+/// The same insertion, but an interval may only join others of its owner.
+fn insert_flight_copy_range(ranges: &mut Vec<(usize, usize, usize)>, (owner, from, to): (usize, usize, usize)) {
+    debug_assert!(ranges.windows(2).all(|p| {
+        p[0].0 < p[1].0 || (p[0].0 == p[1].0 && p[0].2 < p[1].1)
+    }));
+    let at = ranges.partition_point(|r| (r.0, r.2) < (owner, from));
+    let end = at + ranges[at..].partition_point(|r| r.0 == owner && r.1 <= to);
+    if at == end {
+        ranges.insert(at, (owner, from, to));
+    } else {
+        ranges[at] = (owner, ranges[at].1.min(from), ranges[end - 1].2.max(to));
+        if end > at + 1 {
+            ranges.drain(at + 1..end);
+        }
+    }
+}
+
+/// A few appended ranges can be joined directly into the retained prefix.
+/// Move only the tail to the stack first: the existing vector has capacity
+/// for all possible insertions, so this path cannot allocate.
+#[inline(never)]
+fn incremental_flight_ranges<T: Copy>(
+    ranges: &mut Vec<T>,
+    before: usize,
+    mut insert: impl FnMut(&mut Vec<T>, T),
+) {
+    let added = ranges.len() - before;
+    debug_assert!((1..=4).contains(&added));
+    let mut tail = [ranges[before]; 4];
+    tail[..added].copy_from_slice(&ranges[before..]);
+    ranges.truncate(before);
+    for range in tail.into_iter().take(added) {
+        insert(ranges, range);
+    }
+}
+
 /// Extend the already joined flight ranges, skipping submissions with no writes.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     let before = ranges.len();
@@ -16445,6 +16608,10 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
         trim_flight_ranges(ranges);
     }
     if ranges.len() != before {
+        if before >= 32 && ranges.len() - before <= 4 {
+            incremental_flight_ranges(ranges, before, insert_flight_range);
+            return;
+        }
         *ranges = crate::shadow::joined(std::mem::take(ranges));
     }
 }
@@ -16469,6 +16636,10 @@ fn join_copy_ranges(
         trim_flight_ranges(ranges);
     }
     if ranges.len() == before {
+        return;
+    }
+    if before >= 32 && ranges.len() - before <= 4 {
+        incremental_flight_ranges(ranges, before, insert_flight_copy_range);
         return;
     }
     ranges.sort_unstable();
@@ -16529,6 +16700,77 @@ mod flight_range_tests {
                 eprintln!("relay {relay} {n} x {m} ns min/median/max {} {} {}", times[0], times[7], times[14]);
             }
         }
+    }
+
+    #[test]
+    fn small_flight_extensions_match_full_resort_and_retain_storage() {
+        let mut state = 0x4821_8f9au64;
+        for n in [0, 1, 7, 31, 32, 63, 128, 512, 4096] {
+            for shape in 0..5 {
+                let initial: Vec<_> = (0..n).map(|i| (i % 7, i * 16, i * 16 + 8)).collect();
+                let (mut all, mut copies) = (Vec::new(), Vec::new());
+                join_ranges(&mut all, initial.iter().map(|r| (r.1, r.2)));
+                join_copy_ranges(&mut copies, initial.iter().copied());
+                for step in 0..256 {
+                    let more: Vec<_> = (0..step % 9).map(|i| {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let k = (state >> 32) as usize % (n + 1);
+                        let owner = if shape == 4 { usize::MAX } else { k % 7 };
+                        let from = match shape {
+                            0 => k * 16 + 1,
+                            1 => k * 16 + 8,
+                            2 => n * 16 + step * 32 + i * 4,
+                            _ => (state >> 16) as usize % ((n + 1) * 16),
+                        };
+                        let to = if step % 13 == 0 {
+                            from
+                        } else {
+                            from + match shape {
+                                0 | 2 => 2,
+                                1 => 8,
+                                _ => 1 + state as usize % 35,
+                            }
+                        };
+                        (owner, from, to)
+                    }).collect();
+                    let mut expected = all.clone();
+                    expected.extend(more.iter().filter(|r| r.1 < r.2).map(|r| (r.1, r.2)));
+                    let expected = crate::shadow::joined(expected);
+                    let mut expected_copies = copies.clone();
+                    expected_copies.extend(more.iter().filter(|r| r.1 < r.2).copied());
+                    expected_copies.sort_unstable();
+                    expected_copies.dedup_by(|next, last| {
+                        if next.0 != last.0 || next.1 > last.2 {
+                            return false;
+                        }
+                        last.2 = last.2.max(next.2);
+                        true
+                    });
+                    all.reserve(more.len());
+                    copies.reserve(more.len());
+                    let prior = (all.as_ptr(), copies.as_ptr());
+                    let (a, c) = (all.len(), copies.len());
+                    join_ranges(&mut all, more.iter().map(|r| (r.1, r.2)));
+                    join_copy_ranges(&mut copies, more.iter().copied());
+                    assert_eq!(all, expected, "{n} {shape} {step}");
+                    assert_eq!(copies, expected_copies, "{n} {shape} {step}");
+                    if a >= 32 {
+                        assert_eq!(all.as_ptr(), prior.0);
+                    }
+                    if c >= 32 {
+                        assert_eq!(copies.as_ptr(), prior.1);
+                    }
+                }
+            }
+        }
+        let mut all: Vec<_> = (0..64).map(|i| (i * 10, i * 10 + 5)).collect();
+        all.push((usize::MAX - 5, usize::MAX));
+        join_ranges(&mut all, [(usize::MAX - 6, usize::MAX - 5)]);
+        assert_eq!(all.last(), Some(&(usize::MAX - 6, usize::MAX)));
+        let mut copies: Vec<_> = (0..64).map(|i| (0, i * 10, i * 10 + 5)).collect();
+        copies.push((usize::MAX, usize::MAX - 5, usize::MAX));
+        join_copy_ranges(&mut copies, [(usize::MAX, usize::MAX - 6, usize::MAX - 5), (1, 0, usize::MAX)]);
+        assert_eq!(copies[copies.len() - 2..], [(1, 0, usize::MAX), (usize::MAX, usize::MAX - 6, usize::MAX)]);
     }
 
     #[test]
@@ -17116,6 +17358,90 @@ pub(crate) fn renderer_resetting() {
     }
     crate::framewarp::before_resize();
     let _ = discard_deferred_frame(crate::slfg::resetting(), crate::dlssfg::for_streamline);
+}
+
+/// Things made between two submissions that the next one has to be given.
+struct Left<T> {
+    there: std::sync::atomic::AtomicBool,
+    kept: Mutex<Vec<T>>,
+}
+
+impl<T> Left<T> {
+    const fn new() -> Self {
+        Self { there: std::sync::atomic::AtomicBool::new(false), kept: Mutex::new(Vec::new()) }
+    }
+
+    fn put(&self, more: Vec<T>) {
+        if !more.is_empty() {
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            kept.extend(more);
+            self.there.store(true, Ordering::Release);
+        }
+    }
+
+    /// One load where there is nothing.
+    fn take(&self) -> Vec<T> {
+        if !self.there.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        self.there.store(false, Ordering::Release);
+        std::mem::take(&mut *kept)
+    }
+}
+
+/// The buffer views [`replaced_pools_go_first`] made again, whose bytes the next lists read.
+static FRESH_LEFT: Left<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Left::new();
+
+/// `XIAOHU_POOL_GO_FIRST` (alias `VICTORY_POOL_GO_FIRST`, default off): the title has reserved its
+/// next pool of targets, on its render thread in a frame reset, and gave the last one back before.
+///
+/// Without this the last one's heap leaves the card at the submissions behind the next one's
+/// making: for 0.3 to 0.5 s both are there (764 and 799 MB at 1080p on a Series S), and the calmer
+/// reflections' histories of the old size too. A card of 8 GB is past its budget then, and what
+/// Windows moves out in that half second it may not bring back.
+///
+/// The reset has settled the card already ([`renderer_resetting`]); here it is asked again. It
+/// waits a quarter of a second at the most, in a reset that takes 0.6 to 0.8 s.
+pub(crate) fn replaced_pools_go_first() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_POOL_GO_FIRST", "VICTORY_POOL_GO_FIRST");
+        tracing::info!(on, "alias pool: a replaced one leaves the card before the next is made (XIAOHU_POOL_GO_FIRST)");
+        on
+    });
+    if !on || !crate::poolheap::may_have_replaced() {
+        return;
+    }
+    let Some(host) = host_if_initialized() else { return };
+    let used = || host.video_memory().map_or(0, |[_, used, ..]| used >> 20);
+    let (began, before) = (std::time::Instant::now(), used());
+    crate::refl_calm::let_go();
+    let (all, held) = host.let_replaced_pools_go_first();
+    tracing::info!(
+        ms = began.elapsed().as_millis() as u64,
+        card_mb_before = before,
+        card_mb_after = used(),
+        all_gone = all,
+        still_held = held,
+        "alias pool: the replaced one was let go of before the next is made (XIAOHU_POOL_GO_FIRST)"
+    );
+}
+
+#[cfg(test)]
+mod left_tests {
+    #[test]
+    fn what_is_left_is_given_once_and_together() {
+        let left = super::Left::new();
+        assert!(left.take().is_empty());
+        left.put(vec![1, 2]);
+        left.put(Vec::new());
+        left.put(vec![3]);
+        assert_eq!(left.take(), [1, 2, 3]);
+        assert!(left.take().is_empty());
+        left.put(vec![4]);
+        assert_eq!(left.take(), [4]);
+    }
 }
 
 /// For tests: marks the line as being landed (a settle then waits), or
@@ -23299,8 +23625,10 @@ impl Host {
         let pre_qpc = crate::present_trace::now_qpc_if_enabled();
         let meta = meta.or_tick(reflex.as_ref().map_or(0, |frame| frame.tick_qpc()));
         let called = used_tearing.then(std::time::Instant::now);
+        let standing = crate::present_stand::begin();
         let (hr, fence_seq) =
             self.present_call(swap_chain, sync_interval, flags, drawn_on_graphics, reflex, pre_qpc != 0);
+        drop(standing);
         if let Some(called) = called {
             crate::screenpath::presented(swap_chain, called.elapsed());
         }
@@ -23833,35 +24161,99 @@ impl Host {
     }
 
     /// Has the heaps of the alias pool's layouts the title replaced let go
-    /// (`crate::poolheap` `replaced_due`): the view slots that still show a
-    /// resource placed there are made again from their records. The flights
-    /// are settled first, only if there is such a slot: none reads a slot
-    /// while it is written. Called under the submission lock, whose value is
-    /// `submitted`, at time `now` ([`now_ms`]).
+    /// (`crate::poolheap` `replaced_due`) and, after a frame reset
+    /// (`regions::pool_placements()` advancing past the initial placement) or
+    /// once enough textures were released while held (`crate::released`),
+    /// clears stale non-pool texture descriptor slots as well so committed
+    /// textures and alias-pool textures (`XIAOHU_ALIAS_SHARE=0`) are not pinned
+    /// indefinitely. Buffer slots are left to the heap pass. The flights are
+    /// settled first, only if there is at least one slot to remake. Called
+    /// under `self.submitted`, at time `now` ([`now_ms`]).
     fn let_replaced_pools_go(&self, submitted: &mut [u64; 2], now: u64, fresh: &mut crate::descriptor::host::Refreshes) {
-        let Some(heaps) = crate::poolheap::replaced_due(now) else { return };
+        self.let_replaced_pools_go_with_frame(submitted, now, crate::frame::current(), fresh);
+    }
+
+    fn let_replaced_pools_go_with_frame(
+        &self,
+        submitted: &mut [u64; 2],
+        now: u64,
+        frame: u64,
+        fresh: &mut crate::descriptor::host::Refreshes,
+    ) {
+        let placement = crate::regions::pool_placements();
+        let sweep_stale =
+            stale_sweep_enabled() && crate::released::look(self.stale_sweep.check(placement, frame, now), now, frame);
+        let heaps = crate::poolheap::replaced_due(now);
+        if heaps.is_none() && !sweep_stale {
+            return;
+        }
         let began = std::time::Instant::now();
-        let slots = crate::descriptor::slots_placed_in(&heaps);
-        tracing::info!(
-            slots = slots.len(),
-            us = began.elapsed().as_micros() as u64,
-            "alias pool: view slots of replaced layouts looked for (XIAOHU_POOL_SLOT_MARKS)"
-        );
-        let let_go = if slots.is_empty() {
-            vec![0; heaps.len()]
+        let heaps_slice = heaps.as_deref().unwrap_or(&[]);
+        let slots = crate::descriptor::slots_placed_in(heaps_slice, sweep_stale.then_some(frame));
+        if heaps.is_some() {
+            tracing::info!(
+                slots = slots.len(),
+                us = began.elapsed().as_micros() as u64,
+                "alias pool: view slots of replaced layouts looked for (XIAOHU_POOL_SLOT_MARKS)"
+            );
+        }
+        let (let_go, stale_let_go) = if slots.is_empty() {
+            (vec![0; heaps_slice.len()], 0)
         } else {
             self.settle(submitted, WHY_POOL);
-            crate::descriptor::remake_placed_in(&slots, &heaps, fresh)
+            crate::descriptor::remake_placed_in(&slots, heaps_slice, sweep_stale.then_some(frame), fresh)
         };
-        crate::poolheap::replaced_looked(now, &heaps, &let_go);
+        if sweep_stale {
+            let elapsed_ms = began.elapsed().as_millis() as u64;
+            if stale_let_go > 0 || elapsed_ms >= 5 {
+                tracing::info!(
+                    placement,
+                    stale_let_go,
+                    elapsed_ms,
+                    "stale view slots let go of released textures"
+                );
+            }
+        }
+        if let Some(heaps) = heaps {
+            crate::poolheap::replaced_looked(now, &heaps, &let_go);
+        }
+    }
+
+    /// [`replaced_pools_go_first`]: with every flight landed, the view slots that show a replaced
+    /// pool are made again, and what the card has done with is let go of. Whether all of it is
+    /// gone or off the card, and how many layouts still have something in them.
+    fn let_replaced_pools_go_first(&self) -> (bool, usize) {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let rest = || until.saturating_duration_since(std::time::Instant::now());
+        {
+            let mut submitted = lock_submitted(&self.submitted);
+            self.settle(&mut submitted, WHY_POOL);
+            let mut fresh = FRESH_LEFT.take();
+            self.let_replaced_pools_go(&mut submitted, now_ms(), &mut fresh);
+            FRESH_LEFT.put(fresh);
+        }
+        // Lists that have run and are not cleared yet name the pool's textures.
+        let cleared = drain_landed(rest());
+        bury(FINISHED.load(Ordering::Acquire));
+        let busy = || REAPER_ENTRIES.load(Ordering::Acquire) != 0 || crate::poolheap::evicting();
+        while busy() && !rest().is_zero() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        (cleared && !busy(), crate::poolheap::let_go_of_ended())
     }
 
     /// [`Host::let_replaced_pools_go`] at time `now`, as a submission then
     /// would.
     #[cfg(test)]
     pub(crate) fn let_replaced_pools_go_at(&self, now: u64) {
+        self.let_replaced_pools_go_at_frame(now, crate::frame::current());
+    }
+
+    /// [`Host::let_replaced_pools_go`] at time `now` and `frame`.
+    #[cfg(test)]
+    pub(crate) fn let_replaced_pools_go_at_frame(&self, now: u64, frame: u64) {
         let mut submitted = lock_submitted(&self.submitted);
-        self.let_replaced_pools_go(&mut submitted, now, &mut Vec::new());
+        self.let_replaced_pools_go_with_frame(&mut submitted, now, frame, &mut Vec::new());
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -23938,7 +24330,7 @@ impl Host {
         heap_pass_order(runs);
         // Both slot remakes settle before taking a making stripe. The
         // submission lock excludes new GPU readers until this batch is sent.
-        let mut fresh = Vec::new();
+        let mut fresh = if runs.is_empty() { Vec::new() } else { FRESH_LEFT.take() };
         self.let_replaced_pools_go(&mut submitted, COARSE_MS.load(Ordering::Relaxed), &mut fresh);
         if !runs.is_empty() {
             crate::descriptor::host::handoff(
@@ -43342,7 +43734,7 @@ impl Host {
             reservation.commit();
         }
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        crate::residency::set_heap_of_its_own(&self.device, &heap, pool);
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
     }
@@ -43411,7 +43803,7 @@ impl Host {
         MADE[5].fetch_add(size, Ordering::Relaxed);
         reservation.commit();
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        crate::residency::set_heap_of_its_own(&self.device, &heap, pool);
         note_buffer("unordered access, over a GPU_UPLOAD heap of its own", &buffer, size);
         Some((buffer, heap, data.cast()))
     }
@@ -51873,5 +52265,44 @@ mod copy_pre_send_tests {
         for at in starts {
             crate::shadow::unregister(at as usize, at);
         }
+    }
+
+    #[test]
+    fn stale_schedule_skips_initial_placement_and_sweeps_replacements_with_backoff() {
+        let schedule = super::StaleSchedule::new();
+        // Before any alias pool placement and on the first (world-entry) placement: no sweep.
+        assert!(!schedule.check(0, 0, 100));
+        assert!(!schedule.check(1, 0, 200));
+        assert!(!schedule.check(1, 10, 10_000));
+
+        // First replacement (1 -> 2) at frame 10: waits 3 frames for pre-reset
+        // recorded lists to submit, then sweeps and follows up at +1s, +3s, +7s.
+        assert!(!schedule.check(2, 10, 10_000));
+        assert!(!schedule.check(2, 11, 10_016));
+        assert!(!schedule.check(2, 12, 10_033));
+        assert!(schedule.check(2, 13, 10_050));
+        assert!(!schedule.check(2, 14, 11_049));
+        assert!(schedule.check(2, 15, 11_050));
+        assert!(!schedule.check(2, 20, 13_049));
+        assert!(schedule.check(2, 21, 13_050));
+        assert!(!schedule.check(2, 30, 17_049));
+        assert!(schedule.check(2, 31, 17_050));
+        assert!(!schedule.check(2, 32, 17_051));
+        assert!(!schedule.check(2, 100, 100_000));
+
+        // A later replacement restarts the 3-frame wait + backoff schedule.
+        assert!(!schedule.check(3, 100, 200_000));
+        assert!(!schedule.check(3, 102, 200_033));
+        assert!(schedule.check(3, 103, 200_050));
+        assert!(!schedule.check(3, 104, 200_550));
+        assert!(schedule.check(3, 105, 201_050));
+
+        // Jumping directly from 0 -> 2 schedules the same 3-frame wait + backoff.
+        let jumped = super::StaleSchedule::new();
+        assert!(!jumped.check(2, 5, 5_000));
+        assert!(!jumped.check(2, 7, 5_033));
+        assert!(jumped.check(2, 8, 5_050));
+        assert!(!jumped.check(2, 9, 6_049));
+        assert!(jumped.check(2, 10, 6_050));
     }
 }

@@ -277,7 +277,7 @@ fn wants_a_thread(later: &mut Later) -> bool {
 }
 
 fn start_thread() {
-    let spawned = std::thread::Builder::new().name("xiaohu-pipelines-later".into()).spawn(make_them);
+    let spawned = xiaohu_core::threads::deep().name("xiaohu-pipelines-later".into()).spawn(make_them);
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines (XIAOHU_FIRST_START): no thread for the ones put off; each is made when asked for");
         LATER.lock().unwrap_or_else(|e| e.into_inner()).running = false;

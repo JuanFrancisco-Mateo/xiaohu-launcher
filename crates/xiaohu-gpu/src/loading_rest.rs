@@ -1,4 +1,18 @@
-//! A loading screen goes at a screen's rate, not at the card's.
+//! A loading screen goes at a screen's rate, not at the card's; and so does every other picture
+//! without a world in it.
+//!
+//! **Menus and all else without a world** (`XIAOHU_NO_WORLD_FPS`, on: 125 a second). Where no world has
+//! been drawn for [`WORLD_STAYS`], a present waits until the last one is 8 ms old: the menu before
+//! the game, the start and the loading before it, a map over the whole picture. They ran at 400 to
+//! 1,700 a second, a processor core's worth of presents beside the threads that load and make
+//! pipelines. A scene with a world, the one with a tip while a save loads too, is never held.
+//!
+//! No load gets longer by it: 44 starts of 1,255 in the logs of December 2026 had a limit of 30 to 60
+//! frames for the whole game. From the start to the game's phases they took 15.2 s at best against 15.1
+//! without a limit, and from there to the world 11.0 s in the middle of 30 of them against 11.7 of
+//! 1,202. Were a step of the load bound to a picture, a twentieth of the pictures had shown it.
+//!
+//! **The loading screen itself**, slower still:
 //!
 //! The title draws a still picture then, and without a limit of the player's it presents it 600 to
 //! 1,700 times a second: the card gets hot and loud over nothing, and some coils whistle. With
@@ -20,6 +34,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const USUAL_FPS: u32 = 60;
+/// `XIAOHU_NO_WORLD_FPS` unasked.
+const MENU_FPS: u32 = 125;
+/// Lines about stretches without a world in a session.
+const MOST_LINES: u64 = 40;
 /// A world drawn so short a time ago is still there.
 const WORLD_STAYS: Duration = Duration::from_millis(250);
 
@@ -48,6 +66,30 @@ fn interval() -> Option<Duration> {
             .find(|v| !v.trim().is_empty());
         fps_of(asked.as_deref()).map(|fps| Duration::from_secs(1) / fps)
     })
+}
+
+/// `XIAOHU_NO_WORLD_FPS` (alias `VICTORY_NO_WORLD_FPS`, on): the time from one present to the next where
+/// there is no world; `None`: full speed, as before.
+fn menu_interval() -> Option<Duration> {
+    static INTERVAL: OnceLock<Option<Duration>> = OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let asked = ["XIAOHU_NO_WORLD_FPS", "VICTORY_NO_WORLD_FPS"]
+            .iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|v| !v.trim().is_empty());
+        let fps = menu_fps_of(asked.as_deref());
+        tracing::info!(fps, "pictures without a world in them, menus and loading: at most so many a second (XIAOHU_NO_WORLD_FPS)");
+        fps.map(|fps| Duration::from_secs(1) / fps)
+    })
+}
+
+/// Unasked and for an on word [`MENU_FPS`], else as [`fps_of`].
+fn menu_fps_of(value: Option<&str>) -> Option<u32> {
+    let on = |v: &str| matches!(v.trim().to_ascii_lowercase().as_str(), "" | "1" | "on" | "true" | "yes");
+    match value {
+        Some(v) if !on(v) => fps_of(value),
+        _ => Some(MENU_FPS),
+    }
 }
 
 /// Whether a loading screen is held back at all in this run.
@@ -86,9 +128,27 @@ struct Rest {
     last: Option<Instant>,
     /// The loading screen that is up.
     screen: Option<Screen>,
+    /// The stretch without a world under way, with `XIAOHU_NO_WORLD_FPS`.
+    empty: Option<Screen>,
 }
 
-/// One loading screen: its first present, how many there were, and how many waited for how long.
+/// The least time between two presents, `None`: any.
+#[derive(Clone, Copy)]
+struct Intervals {
+    /// On the title's loading screen.
+    loading: Option<Duration>,
+    /// Wherever no world is drawn.
+    menu: Option<Duration>,
+}
+
+/// What has ended with a present.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Gone {
+    screen: Option<Screen>,
+    empty: Option<Screen>,
+}
+
+/// One loading screen, or stretch without a world: its first present, how many there were, and how many waited for how long.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Screen {
     since: Instant,
@@ -99,37 +159,45 @@ struct Screen {
 
 impl Rest {
     const fn new() -> Self {
-        Self { pass: 0, drawn: None, last: None, screen: None }
+        Self { pass: 0, drawn: None, last: None, screen: None, empty: None }
     }
 
     /// A present at `now`; `pass` is the last one over a world. Until when the title's thread is to
-    /// wait, and the loading screen that has gone with this present.
+    /// wait, and what has gone with this present.
     fn present(
         &mut self,
         now: Instant,
         loading: bool,
         pass: u64,
-        interval: Duration,
-    ) -> (Option<Instant>, Option<Screen>) {
+        least: Intervals,
+    ) -> (Option<Instant>, Gone) {
         if pass != self.pass {
             self.pass = pass;
             self.drawn = Some(now);
         }
         let last = self.last.replace(now);
-        if !loading {
-            return (None, self.screen.take());
+        let world = self.drawn.is_some_and(|at| now.saturating_duration_since(at) < WORLD_STAYS);
+        let count = |slot: &mut Option<Screen>, there: bool| {
+            if !there {
+                return slot.take();
+            }
+            slot.get_or_insert(Screen { since: now, presents: 0, held: 0, waited: Duration::ZERO }).presents += 1;
+            None
+        };
+        let gone = Gone {
+            screen: count(&mut self.screen, loading && least.loading.is_some()),
+            empty: count(&mut self.empty, !world && least.menu.is_some()),
+        };
+        if world {
+            return (None, gone);
         }
-        let screen = self.screen.get_or_insert(Screen { since: now, presents: 0, held: 0, waited: Duration::ZERO });
-        screen.presents += 1;
-        if self.drawn.is_some_and(|at| now.saturating_duration_since(at) < WORLD_STAYS) {
-            return (None, None);
-        }
-        (last.map(|last| last + interval).filter(|&until| until > now), None)
+        let interval = least.loading.filter(|_| loading).max(least.menu);
+        (last.zip(interval).map(|(last, interval)| last + interval).filter(|&until| until > now), gone)
     }
 
     fn waited(&mut self, from: Instant, to: Instant) {
         self.last = Some(to);
-        if let Some(screen) = &mut self.screen {
+        for screen in [&mut self.screen, &mut self.empty].into_iter().flatten() {
             screen.held += 1;
             screen.waited += to.saturating_duration_since(from);
         }
@@ -140,17 +208,27 @@ static REST: Mutex<Rest> = Mutex::new(Rest::new());
 
 /// At the end of each present of the title's, on its thread, with no lock of ours held.
 pub(crate) fn presented() {
-    let Some(interval) = interval() else { return };
-    let screen = SCREEN.load(Relaxed);
-    if screen == 0 {
+    let least = Intervals { loading: interval(), menu: menu_interval() };
+    if least.menu.is_none() && (least.loading.is_none() || SCREEN.load(Relaxed) == 0) {
         return;
     }
-    // SAFETY: readable for the run (`watch`); the title writes the byte in one piece.
-    let loading = unsafe { (screen as *const u8).read_volatile() } != 0;
+    let loading = least.loading.is_some() && is_loading_screen();
     let now = Instant::now();
     let (until, gone) =
-        REST.lock().unwrap_or_else(|e| e.into_inner()).present(now, loading, crate::draw::last_heap_pass(), interval);
-    if let Some(gone) = gone {
+        REST.lock().unwrap_or_else(|e| e.into_inner()).present(now, loading, crate::draw::last_heap_pass(), least);
+    if let Some(gone) = gone.empty.filter(|gone| gone.held > 0) {
+        static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if LINES.fetch_add(1, Relaxed) < MOST_LINES {
+            tracing::info!(
+                seconds = format_args!("{:.1}", now.saturating_duration_since(gone.since).as_secs_f32()),
+                pictures = gone.presents,
+                held = gone.held,
+                waited_s = format_args!("{:.1}", gone.waited.as_secs_f32()),
+                "a world is there again; the pictures without one were held back (XIAOHU_NO_WORLD_FPS=0: at full speed)"
+            );
+        }
+    }
+    if let Some(gone) = gone.screen {
         tracing::info!(
             seconds = format_args!("{:.1}", now.saturating_duration_since(gone.since).as_secs_f32()),
             pictures = gone.presents,
@@ -174,17 +252,34 @@ mod tests {
 
     const FRAME: Duration = Duration::from_micros(16_667);
     const MS: Duration = Duration::from_millis(1);
+    /// The loading screen alone is held.
+    const LOADING: Intervals = Intervals { loading: Some(FRAME), menu: None };
+    /// As it comes: 125 a second.
+    const MENU: Intervals = Intervals { loading: None, menu: Some(Duration::from_millis(8)) };
 
     /// Presents a millisecond of work apart for `secs`; `world`: each draws one.
     fn play(rest: &mut Rest, at: &mut Instant, secs: u64, loading: bool, world: bool) -> (u64, Option<Screen>) {
-        let (mut presents, mut gone) = (0, None);
+        let (presents, gone) = play_by(rest, at, secs, loading, world, LOADING);
+        assert_eq!(gone.empty, None);
+        (presents, gone.screen)
+    }
+
+    fn play_by(
+        rest: &mut Rest,
+        at: &mut Instant,
+        secs: u64,
+        loading: bool,
+        world: bool,
+        least: Intervals,
+    ) -> (u64, Gone) {
+        let (mut presents, mut gone) = (0, Gone::default());
         let end = *at + Duration::from_secs(secs);
         while *at < end {
             *at += MS;
             presents += 1;
             let pass = rest.pass + u64::from(world);
-            let (until, g) = rest.present(*at, loading, pass, FRAME);
-            gone = gone.or(g);
+            let (until, g) = rest.present(*at, loading, pass, least);
+            gone = Gone { screen: gone.screen.or(g.screen), empty: gone.empty.or(g.empty) };
             if let Some(until) = until {
                 let from = std::mem::replace(at, until);
                 rest.waited(from, until);
@@ -217,12 +312,46 @@ mod tests {
     }
 
     #[test]
+    fn what_has_no_world_goes_at_125_and_a_world_is_left_alone() {
+        let (mut rest, mut at) = (Rest::new(), Instant::now());
+        let (shown, gone) = play_by(&mut rest, &mut at, 10, false, false, MENU);
+        assert!((1_100..=1_255).contains(&shown), "a menu: {shown}");
+        assert_eq!(gone, Gone::default());
+        // The loading screen is no exception, with or without its own switch.
+        let (shown, _) = play_by(&mut rest, &mut at, 4, true, false, MENU);
+        assert!((440..=502).contains(&shown), "a loading screen: {shown}");
+        let both = Intervals { loading: Some(FRAME), ..MENU };
+        let (shown, _) = play_by(&mut rest, &mut at, 4, true, false, both);
+        assert!((225..=242).contains(&shown), "the slower of the two: {shown}");
+        let (shown, gone) = play_by(&mut rest, &mut at, 5, false, true, both);
+        assert_eq!(shown, 5_000, "the world");
+        let empty = gone.empty.expect("said once there is a world");
+        assert!(empty.held + 1 >= empty.presents && empty.waited > Duration::from_secs(14));
+        // A menu over the world: from a quarter of a second behind the last one on.
+        let (shown, _) = play_by(&mut rest, &mut at, 1, false, false, both);
+        assert!((325..=346).contains(&shown), "{shown}");
+        let off = Intervals { loading: None, menu: None };
+        assert_eq!(play_by(&mut rest, &mut at, 2, false, false, off).0, 2_000);
+    }
+
+    #[test]
+    fn a_menu_goes_at_125_unless_asked_otherwise() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some(" Yes ")] {
+            assert_eq!(menu_fps_of(on), Some(125), "{on:?}");
+        }
+        for off in [Some("0"), Some("off"), Some("False"), Some("no")] {
+            assert_eq!(menu_fps_of(off), None, "{off:?}");
+        }
+        assert_eq!((menu_fps_of(Some("60")), menu_fps_of(Some("999"))), (Some(60), Some(240)));
+    }
+
+    #[test]
     fn a_picture_that_took_longer_anyway_does_not_wait() {
         let (mut rest, start) = (Rest::new(), Instant::now());
         for n in 0..5 {
-            assert_eq!(rest.present(start + FRAME * n, true, 0, FRAME).0, None);
+            assert_eq!(rest.present(start + FRAME * n, true, 0, LOADING).0, None);
         }
-        assert_eq!(rest.present(start + FRAME * 4 + MS, true, 0, FRAME).0, Some(start + FRAME * 5));
+        assert_eq!(rest.present(start + FRAME * 4 + MS, true, 0, LOADING).0, Some(start + FRAME * 5));
     }
 
     #[test]

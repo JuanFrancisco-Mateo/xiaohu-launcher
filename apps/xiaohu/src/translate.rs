@@ -227,6 +227,7 @@ pub fn run(
     pipelines: bool,
     list: bool,
     jobs: Option<usize>,
+    pairs: Option<(PathBuf, PathBuf)>,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
@@ -307,6 +308,9 @@ pub fn run(
     // Without a device, `XIAOHU_HOST_F32TOF16=1` alone turns the host's conversion on.
     if !xiaohu_gpu::apply_host_f32tof16(f32tof16) && xiaohu_shader::emit::host_f32tof16_asked() {
         eprintln!("XIAOHU_HOST_F32TOF16=1 ignored: the host device did not pass the check");
+    }
+    if let Some((pairs, out)) = pairs {
+        return crate::pair_pack::run(&paths, &pairs, &out, validate);
     }
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));

@@ -18,6 +18,12 @@
 #include "host_forms.hlsli"
 #include "list_words.hlsli"
 
+// Both of the other builds at once (`short-pair/`).
+#ifdef XIAOHU_SHORT_PAIR
+#define XIAOHU_SHORT_CHAIN
+#define XIAOHU_PAIR_HALVES
+#endif
+
 XIAOHU_USER_DATA(ud, 5)
 
 XIAOHU_TABLE_LISTS(table_lists)
@@ -1196,6 +1202,23 @@ void eval_skin_matrix(
 
 // ---- Output Vertex Signature (11 elements, 10 vectors, 0 primitive outputs) ----
 
+#ifdef XIAOHU_PAIR_HALVES
+// 21 numbers for the 29 the pixel programs read (`foliage_pair.hlsli`): a plant's colour and fade are
+// one flat word, the pixel program makes TEXCOORD11 of TEXCOORD4 and TEXCOORD3 of the corners' normal and
+// tangent. Only with the pixel programs' own XIAOHU_PAIR_HALVES builds.
+struct VertexOut
+{
+    precise float4 pos         : SV_Position; // reg 0 xyzw, noperspective
+    float4 tc0                 : TEXCOORD0;   // reg 1 xyzw, linear (zw: read by none)
+    nointerpolation float3 tc1 : TEXCOORD1;   // reg 2 xyz, the corners' normal
+    nointerpolation float side : TEXCOORD12;  // reg 2 w, the corners' sign of the bitangent
+    nointerpolation float3 tc2 : TEXCOORD2;   // reg 3 xyz, the corners' tangent
+    nointerpolation uint plant : COLOR3;      // reg 3 w, tint (bytes 0 to 2) and fade (byte 3)
+    float3 tc4                 : TEXCOORD4;   // reg 4 xyz, linear
+    float  col1                : COLOR1;      // reg 4 w, linear
+    float4 tc6                 : TEXCOORD6;   // reg 5 xyzw, linear (z: read by none)
+};
+#else
 struct VertexOut
 {
     precise float4 pos        : SV_Position; // reg 0 xyzw, noperspective
@@ -1210,6 +1233,7 @@ struct VertexOut
     float4 col1               : COLOR1;      // reg 8 xyzw, linear
     float4 tc6                : TEXCOORD6;   // reg 9 xyzw, linear
 };
+#endif
 
 #ifdef XIAOHU_SHORT_CHAIN
 #include "foliage_mesh_short.hlsli"
@@ -1973,6 +1997,14 @@ void main(
             VertexOut vout;
             vout.pos  = clipPos;
             vout.tc0  = float4(uv0, 1.0f, 1.0f);
+#ifdef XIAOHU_PAIR_HALVES
+            vout.tc1  = worldN;
+            vout.side = bitanSign;
+            vout.tc2  = worldT;
+            vout.plant = (instColorPacked & 0x00ffffffu) | (((instPack >> 16u) & 0xffu) << 24u);
+            vout.tc4  = currWorld;
+            vout.col1 = lmul(vertColor.w, instAlphaScale);
+#else
             vout.tc1  = worldN;
             vout.col3 = instFade;
             vout.tc11 = viewPos;
@@ -1981,6 +2013,7 @@ void main(
             vout.tc4  = currWorld;
             vout.tc5  = ((rigIdx & 0xffu) << 16u) | instIdx;
             vout.col1 = float4(instTint, lmul(vertColor.w, instAlphaScale));
+#endif
             vout.tc6  = tc6Out;
             verts[gtid] = vout;
         }

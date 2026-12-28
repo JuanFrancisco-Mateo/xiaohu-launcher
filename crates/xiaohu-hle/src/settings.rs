@@ -6,10 +6,12 @@
 //! - Hosts the Xiaohu modern glass settings menu ([`menu`]) and save
 //!   export/import ([`save_share`]).
 
+mod by_screen;
 mod file;
 mod menu;
 mod schema;
 mod slider;
+mod upscale_cycle;
 pub mod pause;
 
 use std::path::{Path, PathBuf};
@@ -140,12 +142,15 @@ impl ExtraDef {
 
 /// The rows for switches that were first to be had in `victory-settings.txt`
 /// alone. Their defaults are one line each in `xiaohu_core::menu_defaults`.
-pub(super) const SWITCH_ROWS: [&str; 19] = [
+pub(super) const SWITCH_ROWS: [&str; 22] = [
     "radeon_fast",
+    "radeon_test",
     "steady_shadows",
     "indoor_light",
     "reflection_rays",
     "room_light",
+    "sharp_shadows",
+    "screen_textures",
     "even_frames",
     "fg_by_load",
     "adaptive_frame",
@@ -222,6 +227,19 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_fallback: "Faster on Radeon",
         about_key: "setting.radeon_fast.about",
         about_fallback: "For AMD Radeon cards: the game's calculations use what these cards do fastest, and cards before the RX 9000 upscale with FSR 3.1, which costs less than FSR 4 but looks a little less sharp. New, and on by itself with the RX 6000, 7000 and 9000. Turn it off if something looks wrong. If the card stops or a start fails with it, it stays off by itself. Takes effect after a restart. The first start then takes longer while the shaders are prepared again.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: 0,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "radeon_test",
+        victory_var: "XIAOHU_RADEON_TEST",
+        xiaohu_var: Some("VICTORY_RADEON_TEST"),
+        label_key: "setting.radeon_test.label",
+        label_fallback: "Radeon test set",
+        about_key: "setting.radeon_test.about",
+        about_fallback: "For AMD Radeon cards, with \"Faster on Radeon\" on: also uses what could make them faster still but has not run on a Radeon yet. The picture is meant to stay the same. If the card stops with it, it is not used again with this version. Takes effect after a restart. The first start then takes longer while the shaders are prepared again.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: 0,
         live: false,
@@ -332,6 +350,32 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         about_fallback: "Experimental: keeps rooms from turning milky while a window is in view and dark once it is not. Takes effect after a restart. Only for when ray tracing is off.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: menu_defaults::AMBIENT_ROOM_NEAR as usize,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "sharp_shadows",
+        victory_var: "XIAOHU_SHARP_SHADOWS",
+        xiaohu_var: Some("VICTORY_SHARP_SHADOWS"),
+        label_key: "setting.sharp_shadows.label",
+        label_fallback: "Sharper sun and lamp shadows",
+        about_key: "setting.sharp_shadows.about",
+        about_fallback: "The sun's shadows get finer maps and stay sharp farther out, and so do lamps at night. Takes up to about 450 MB more graphics memory (250 MB or less on cards under 11 GB) and some frame rate, most where many shadows are in view (reckoned: 1 to 3 ms a frame, not measured yet). Takes effect after a restart.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::SHARP_SHADOWS as usize,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "screen_textures",
+        victory_var: "XIAOHU_TEXTURES_FOR_SCREEN",
+        xiaohu_var: Some("VICTORY_TEXTURES_FOR_SCREEN"),
+        label_key: "setting.screen_textures.label",
+        label_fallback: "Sharper textures",
+        about_key: "setting.screen_textures.about",
+        about_fallback: "With DLSS, FSR or XeSS the game loads textures only as fine as the smaller picture it draws needs them, and above about 100 km/h it holds finer ones back. On loads them for the size of your screen, at any speed, so roads and walls look sharper. Takes about 0.5 GB more graphics memory at 1080p and 1 GB or more at 1440p and 4K, and a little frame rate (reckoned, not measured yet). When the card runs short of memory it steps back by itself. Takes effect after a restart.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::SCREEN_TEXTURES as usize,
         live: false,
         is_toggle: true,
     },
@@ -1862,6 +1906,13 @@ impl Opt {
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            // (The frame rate goes by the screen where nobody chose one.)
+            .or_else(|| by_screen::in_force(self))
+    }
+
+    /// What is in force with nothing chosen: the limit that goes by the screen, or the title's own value.
+    fn unchosen(&self) -> Option<f64> {
+        by_screen::in_force(self).or(self.title)
     }
 
     fn when(&self, live: bool) -> When {
@@ -1913,6 +1964,7 @@ impl Opt {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None if self.def.key == "scaling_mode" => "title (console default)".to_owned(),
+            None if let Some(n) = by_screen::number(self) => format!("default ({n} on this screen)"),
             None => match self.title_in_effect() {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -1936,6 +1988,10 @@ impl Opt {
             None if self.def.key == "scaling_mode" => {
                 let title_word = title_case_choice(xiaohu_core::i18n::text("menu.value.title"));
                 format!("{title_word} ({})", xiaohu_core::i18n::text("menu.value.console_default"))
+            }
+            None if let Some(n) = by_screen::number(self) => {
+                let default_word = title_case_choice(xiaohu_core::i18n::text("menu.value.default"));
+                format!("{default_word} ({})", xiaohu_core::i18n::format("menu.value.by_screen", &[&n]))
             }
             None => {
                 let title_word = title_case_choice(xiaohu_core::i18n::text("menu.value.title"));
@@ -1983,7 +2039,7 @@ impl Opt {
         if let Some(i) = pick {
             return Some(self.def.choices[i].value);
         }
-        if let Some(v) = self.title {
+        if let Some(v) = self.unchosen() {
             return Some(v);
         }
         self.def
@@ -2052,7 +2108,7 @@ impl Opt {
         match self.running {
             Some(i) => self.def.choices[i].text.to_owned(),
             None => self
-                .title
+                .unchosen()
                 .map(|v| self.number(v))
                 .or_else(|| self.def.target.layer_default().map(str::to_owned))
                 .unwrap_or_else(|| "default".to_owned()),
@@ -2066,7 +2122,7 @@ impl Opt {
         match self.wanted {
             Some(i) => self.def.choices[i].text.to_owned(),
             None => self
-                .title
+                .unchosen()
                 .map(|v| self.number(v))
                 .or_else(|| self.def.target.layer_default().map(str::to_owned))
                 .unwrap_or_else(|| "default".to_owned()),
@@ -2166,6 +2222,11 @@ pub fn snapshot() -> SettingsSnapshot {
     };
     let mut entries = Vec::with_capacity(s.opts.len() + s.extras.len());
     for o in &s.opts {
+        if let (None, None, Some(v)) = (&o.env, o.running, by_screen::in_force(o)) {
+            let source = "default for this screen";
+            entries.push(SettingEntry { key: o.def.key, value: o.number(v), source, is_default: true });
+            continue;
+        }
         let (value, is_default) = match (&o.env, o.running) {
             (Some((raw, v)), _) => (o.number(*v), raw.is_empty()),
             (None, Some(i)) => (o.def.choices[i].text.to_owned(), false),
@@ -3607,6 +3668,40 @@ pub fn load(path: PathBuf) {
             crate::modules::gameinput::mouse::handle_presenter_message,
         ));
     }
+    upscale_cycle::init();
+}
+
+/// Applies a live `upscaler_mode` (`Target::UpscalerScale`, `When::Reset`) scale
+/// change through the exact same `Opt::when` + `ours` code path as the F10 menu's
+/// `change_opt`, without modifying `settings.ini` or persisted menu env vars.
+fn apply_live_upscaler_scale(scale: f64) -> Option<f64> {
+    let mut guard = state();
+    let s = guard.as_mut()?;
+    let live = s.live;
+    let opt = s.opts.iter_mut().find(|o| o.def.key == "upscaler_mode")?;
+    let def = opt.def;
+    match opt.when(live) {
+        When::Now | When::Reset if !def.target.in_block() => {
+            let applied = if is_series_s_native_clamped(
+                scale,
+                crate::console::current() == crate::console::Console::SeriesS,
+            ) {
+                2.0 / 3.0
+            } else {
+                scale
+            };
+            if let Some(idx) = def
+                .choices
+                .iter()
+                .position(|c| (c.value - applied).abs() < 0.002)
+            {
+                opt.running = Some(idx);
+            }
+            ours(def.target, Some(scale));
+            Some(applied)
+        }
+        _ => None,
+    }
 }
 
 /// Alt+Enter switched the window, on the window's thread (`xiaohu_gpu::on_alt_enter`).
@@ -3865,6 +3960,7 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
+        by_screen::begin(s);
     }
     #[cfg(feature = "diagnostics")]
     if live {
@@ -4398,6 +4494,8 @@ pub unsafe fn applying(block: *mut u8) {
         }
         let cap = if performance { performance_cap(o.def.key, was) } else { None };
         match o.written().or(cap) {
+            // (Another screen's limit is on its way: the block still holds the last one's.)
+            None if o.def.key == by_screen::ROW && o.queued.is_some() && o.title.is_some() => {}
             None => {
                 // A later apply finds the draw scale's or the preset's value
                 // here, not the title's.
@@ -4530,6 +4628,11 @@ pub unsafe fn asking(manager: usize) {
     unsafe { crate::title_presets::once(manager) };
     #[cfg(feature = "diagnostics")]
     count::asked();
+    if by_screen::due()
+        && let Some(s) = state().as_mut()
+    {
+        by_screen::follow(s);
+    }
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -4606,7 +4709,7 @@ pub unsafe fn asking(manager: usize) {
                 pick.map_or("default", |i| o.def.choices[i].text)
             ));
         } else if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = pick.map(|i| o.def.choices[i].value).or_else(|| o.unchosen())
         {
             let preserve_jitter = preserve_upscaler_jitter_enabled();
             let external_upscaler = preserve_jitter && xiaohu_gpu::dlss::external_requested();
@@ -10130,7 +10233,7 @@ mod menu_audit_tests {
     fn every_row_that_needs_a_line_has_a_word_for_each_choice() {
         let rows: Vec<&ExtraDef> =
             EXTRAS.iter().filter(|def| !def.live && !READ_FROM_THE_INI.contains(&def.key)).collect();
-        assert_eq!(rows.len(), 19, "a new restart row: does its switch read settings.ini, or the environment alone?");
+        assert_eq!(rows.len(), 22, "a new restart row: does its switch read settings.ini, or the environment alone?");
         for def in rows {
             for (idx, choice) in def.choices.iter().enumerate() {
                 assert!(idx == def.default_idx || !choice.1.is_empty(), "{} = {}", def.key, choice.0);

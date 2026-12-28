@@ -78,6 +78,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _189;
 static bool _32396;
@@ -2395,7 +2396,7 @@ void comp_main()
                             float2 rq_bary = 0.0f.xx;
                             bool rq_front = false;
                             uint rq_count = 0u;
-                            if ((rq_tmin < rq_tmax) && !isnan(_3841) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                            if ((rq_tmin < rq_tmax) && !isnan(_3841) && ray_sound(rq_origin, rq_direction))
                             {
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
@@ -8207,7 +8208,7 @@ void comp_main()
                             float2 rq_bary = 0.0f.xx;
                             bool rq_front = false;
                             uint rq_count = 0u;
-                            if ((rq_tmin < rq_tmax) && !isnan(_19318) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                            if ((rq_tmin < rq_tmax) && !isnan(_19318) && ray_sound(rq_origin, rq_direction))
                             {
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };

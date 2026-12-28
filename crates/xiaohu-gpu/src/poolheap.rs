@@ -1756,6 +1756,33 @@ pub(crate) fn evictions() -> (u64, u64) {
     (HANDED.load(Relaxed), COUNT[EVICTED].load(Relaxed))
 }
 
+/// Heaps on their way to the driver's `Evict` ([`Evicted`]).
+static EVICTING: AtomicU64 = AtomicU64::new(0);
+
+/// Whether there is a layout the title may have replaced: three loads.
+pub(crate) fn may_have_replaced() -> bool {
+    OLDEST.load(Relaxed) < crate::regions::pool_placements() || DUE.load(Relaxed) != u64::MAX
+}
+
+/// Whether the driver is still to be told of heaps that may leave the card.
+pub(crate) fn evicting() -> bool {
+    EVICTING.load(Relaxed) != 0
+}
+
+/// Lets go of the replaced layouts nothing is placed in any more, now and not at the next look.
+/// How many layouts still have something in them.
+pub(crate) fn let_go_of_ended() -> usize {
+    let (ended, still) = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return 0 };
+        let ended = s.ended(left);
+        s.publish();
+        (ended, s.replaced.len())
+    };
+    ended.into_iter().for_each(Ended::say);
+    still
+}
+
 /// Dropped after the last submission that could use these heaps. An idle
 /// retire can drop inline under a texture lock, and synchronous completion
 /// under the submission lock. Only the worker makes the driver call.
@@ -1769,7 +1796,10 @@ impl Drop for Evicted {
         static WORKER: OnceLock<Option<Arc<crate::work_queue::WorkQueue<Heaps>>>> = OnceLock::new();
         let worker = WORKER.get_or_init(|| {
             crate::work_queue::spawn_pool("xiaohu-pool-evict", 1, None, 0, |_| {}, |heaps: Heaps| {
-                let Some(host) = crate::host::host_if_initialized() else { return };
+                let Some(host) = crate::host::host_if_initialized() else {
+                    EVICTING.fetch_sub(1, Relaxed);
+                    return;
+                };
                 if evict(&heaps, |heaps| {
                     let pageables: Vec<_> = heaps.iter().cloned().map(|h| Some(ID3D12Pageable::from(h))).collect();
                     // SAFETY: the host created these heaps, held through the call.
@@ -1779,9 +1809,12 @@ impl Drop for Evicted {
                 }) {
                     COUNT[EVICTED].fetch_add(1, Relaxed);
                 }
+                EVICTING.fetch_sub(1, Relaxed);
             })
         });
+        EVICTING.fetch_add(1, Relaxed);
         if !worker.as_ref().is_some_and(|q| q.push(self.0.clone())) {
+            EVICTING.fetch_sub(1, Relaxed);
             COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
         }
     }

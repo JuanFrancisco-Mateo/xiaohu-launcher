@@ -598,8 +598,10 @@ fn transfer_bytes(width: u64) -> u64 {
 
 impl Twin {
     fn retire(self: std::sync::Arc<Self>) {
-        let entries = 1 + usize::from(self.plane.is_some()) + usize::from(self.through.is_some());
-        crate::host::retire_release_payload(entries, 0, self);
+        crate::host::retire_held(self, |twin| {
+            let entries = 1 + usize::from(twin.plane.is_some()) + usize::from(twin.through.is_some());
+            crate::host::retire_release_payload(entries, 0, twin);
+        });
     }
 }
 
@@ -731,8 +733,8 @@ pub(crate) fn twin_if_made<'a>(this: This) -> Option<&'a std::sync::Arc<Twin>> {
 }
 
 /// Returns a reference to the colour twin of depth+UAV texture `this`,
-/// creating it lazily under `r.host.twin_lock` on first UAV or
-/// entering-UAV-barrier use when `XIAOHU_LAZY_DEPTH_TWINS` deferred its
+/// creating it lazily under `r.host.twin_lock` on first UAV use or at the
+/// first barrier into or out of unordered access when `XIAOHU_LAZY_DEPTH_TWINS` deferred its
 /// creation. Returns `None` for non-depth/non-UAV resources or if twin
 /// creation is unsupported or failed (cached in `twin_refused`).
 pub(crate) fn ensure_twin_ref<'a>(this: This) -> Option<&'a std::sync::Arc<Twin>> {
@@ -1803,7 +1805,8 @@ pub(crate) struct HostTexture {
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
 /// one for all, or one each (by subresource index: mip, then slice, then
 /// plane) once the title named some apart.
-struct Layouts {
+#[derive(Clone)]
+pub(crate) struct Layouts {
     all: u32,
     each: Vec<u32>,
 }
@@ -1811,6 +1814,25 @@ struct Layouts {
 impl Layouts {
     fn new(layout: u32) -> Self {
         Self { all: layout, each: Vec::new() }
+    }
+
+    pub(crate) fn uniform(&self) -> Option<u32> {
+        self.each.is_empty().then_some(self.all)
+    }
+
+    pub(crate) fn each_layouts(&self) -> &[u32] {
+        &self.each
+    }
+
+    /// Snapshot iterator in the same whole/flattened order as `ranges()`,
+    /// without expanding each layout word into a tuple allocation.
+    #[cfg(test)]
+    pub(crate) fn ranges_iter(&self) -> impl Iterator<Item = ([u32; 6], u32)> + '_ {
+        self.each
+            .is_empty()
+            .then_some((crate::barriers::WHOLE, self.all))
+            .into_iter()
+            .chain(self.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)))
     }
 
     fn ranges(&self) -> Vec<([u32; 6], u32)> {
@@ -2266,6 +2288,78 @@ pub(crate) fn written_is(address: u64, texture: &windows::Win32::Graphics::Direc
         Ok(made) => made.as_ref().is_some_and(|(copy, _)| copy.texture == *texture),
         Err(starting) => starting,
     }
+}
+
+/// Per-pass snapshot of live title textures' host `ID3D12Resource` pointers
+/// (raw COM interface addresses) so descriptor sweeps check live ownership in
+/// O(1) without locking `TEXTURES` per slot or under any making stripe.
+///
+/// Built once per sweep phase under `TEXTURES` -> `active_makers` (never
+/// blocking on a maker). If any texture is currently creating its host copy
+/// (`starting_any`), ownership queries conservatively return `true`.
+pub(crate) struct LiveTextures {
+    /// The frame of the sweep.
+    pub(crate) frame: u64,
+    all: std::collections::HashSet<usize>,
+    written_at: std::collections::HashSet<(usize, u64)>,
+    starting_any: bool,
+}
+
+impl LiveTextures {
+    pub(crate) fn snapshot(frame: u64) -> Self {
+        let mut all = std::collections::HashSet::new();
+        let mut written_at = std::collections::HashSet::new();
+        let mut starting_any = false;
+        let live = textures();
+        for &object in live.iter() {
+            let r = resource(object as This);
+            match r.host.made_or_starting() {
+                Ok(Some((copy, _))) => {
+                    let raw = windows::core::Interface::as_raw(&copy.texture) as usize;
+                    all.insert(raw);
+                    if !fills(&r.desc) {
+                        written_at.insert((raw, r.data() as u64));
+                    }
+                }
+                Ok(None) => {}
+                Err(true) => starting_any = true,
+                Err(false) => {}
+            }
+        }
+        Self { frame, all, written_at, starting_any }
+    }
+
+    /// O(1) check: whether any live title texture in this snapshot owns `raw`.
+    pub(crate) fn owns_any(&self, raw: usize) -> bool {
+        self.starting_any || self.all.contains(&raw)
+    }
+
+    /// O(1) check: whether any live host-written title texture at `address` in
+    /// this snapshot owns `raw` (handles multiple written textures aliasing one
+    /// address where `TARGETS_AT` stores only the most recently listed one).
+    pub(crate) fn owns_written_at(&self, raw: usize, address: u64) -> bool {
+        self.starting_any || self.written_at.contains(&(raw, address))
+    }
+}
+
+#[cfg(test)]
+fn live_written_matches(address: u64, mut matches: impl FnMut(&Resource) -> bool) -> bool {
+    {
+        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&at) = targets.get(&address)
+            && matches(resource(at as This))
+        {
+            return true;
+        }
+    }
+    let live = textures();
+    for &object in live.iter() {
+        let r = resource(object as This);
+        if !fills(&r.desc) && r.data() as u64 == address && matches(r) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `this` is a texture [`texture_at`] made for views placed in
@@ -3003,6 +3097,22 @@ impl LayoutTracker {
         }
     }
 
+    fn snapshot_fast(&self) -> Layouts {
+        if let Some(layout) = self.uniform_layout() {
+            return Layouts::new(layout);
+        }
+        let layouts = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.uniform.load(std::sync::atomic::Ordering::Acquire);
+        if cur != LAYOUT_MIXED {
+            return Layouts::new(cur as u32);
+        }
+        layouts.clone()
+    }
+
+    fn snapshot_legacy(&self) -> Layouts {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     #[inline]
     fn stated_fast(&self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
@@ -3222,6 +3332,16 @@ impl HostTexture {
         }
     }
 
+    /// The same layout state as [`HostTexture::layouts`], in compact
+    /// form. The caller builds and records barriers after the lock is gone.
+    pub(crate) fn layout_snapshot(&self) -> Layouts {
+        if crate::perf_flags::texture_stated_fast() {
+            self.layouts.snapshot_fast()
+        } else {
+            self.layouts.snapshot_legacy()
+        }
+    }
+
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     #[inline]
@@ -3323,7 +3443,7 @@ impl HostTexture {
 
     /// Keep the host copy through completion, charging only its last owner.
     pub(crate) fn retire(self: std::sync::Arc<Self>) {
-        crate::host::retire_release_payload(1, 0, self);
+        crate::host::retire_held(self, |texture| crate::host::retire_release_payload(1, 0, texture));
     }
 }
 
@@ -4200,6 +4320,23 @@ impl Drop for Resource {
         }
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
+        // What slots still show is let go of by a sweep (`crate::released`).
+        // It is owed to one only where nothing else brings a look: the
+        // title's streamed textures (`crate::texevents`) and those in the
+        // alias pool's heaps (`crate::poolheap`) have their own.
+        if crate::host::stale_sweep_enabled() {
+            let twin = made
+                .as_ref()
+                .and_then(|(_, twin)| twin.as_ref())
+                .or(lazy_twin.as_ref());
+            let twins = twin
+                .into_iter()
+                .flat_map(|twin| std::iter::once(&twin.colour).chain(&twin.plane));
+            for copy in made.iter().map(|(host, _)| host).chain(twins) {
+                let owed = (!fills(&self.desc) && !copy.pooled()).then_some(copy.allocation_bytes);
+                crate::released::released(&copy.texture, owed);
+            }
+        }
         if let Some((host, twin)) = made {
             #[cfg(test)]
             if let Some(probe) = copyback_tests::BEFORE_TEXTURE_RETIRE.take() {
@@ -5519,6 +5656,59 @@ pub(crate) mod copyback_tests {
     }
 
     #[test]
+    fn compact_brackets_match_expanded_ranges_and_queue_eligibility() {
+        use crate::barriers::{
+            ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS,
+            Texture, WHOLE, around, bracket_for_queue, compute_layouts, holds,
+        };
+        let describe = |b: &Texture| (b.sync, b.access, b.layout, b.sub, b.flags);
+        let mut texture = Arc::into_inner(host_texture()).expect("fresh fixture");
+        let check = |texture: &HostTexture| {
+            let reference = texture.layouts();
+            let compact = texture.layout_snapshot();
+            assert_eq!(compact.ranges_iter().collect::<Vec<_>>(), reference);
+            for access in [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS] {
+                let mut expected = Vec::new();
+                let mut compute = true;
+                for &(sub, layout) in &reference {
+                    compute &= compute_layouts([layout; 2]);
+                    if !holds(layout, access) {
+                        let [to, back] = around(&texture.texture, sub, layout, access);
+                        expected.push((describe(&to), describe(&back)));
+                    }
+                }
+                let (to, back, actual_compute) = bracket_for_queue(texture, access);
+                assert_eq!(actual_compute, compute);
+                assert_eq!(
+                    to.iter().zip(&back).map(|(a, b)| (describe(a), describe(b))).collect::<Vec<_>>(),
+                    expected
+                );
+                assert_eq!(to.len(), expected.len());
+                assert_eq!(back.len(), expected.len());
+                assert_eq!(to.spilled(), expected.len() > 1);
+                assert_eq!(back.spilled(), expected.len() > 1);
+            }
+        };
+        for shape in [[1, 1, 1], [4, 3, 2], [1, 32, 1], [0, 1, 1]] {
+            texture.shape = shape;
+            for layout in (0..32).chain([u32::MAX]) {
+                texture.stated(WHOLE, layout);
+                check(&texture);
+                let before = texture.layout_snapshot();
+                let prior = texture.layouts();
+                let total = shape[0] * shape[1] * shape[2];
+                for i in [0, 1, total.saturating_sub(1), total] {
+                    texture.stated([i, 0, 0, 0, 0, 0], (layout.wrapping_add(i).wrapping_add(1)) % 32);
+                    check(&texture);
+                }
+                texture.stated([0, 1, 0, u32::MAX, 0, u32::MAX], 19);
+                check(&texture);
+                assert_eq!(before.ranges_iter().collect::<Vec<_>>(), prior);
+            }
+        }
+    }
+
+    #[test]
     fn bracket_snapshot_preserves_queue_and_pairs() {
         use crate::barriers::{ACCESS_COPY_SOURCE, WHOLE, bracket_for_queue};
         let mut texture = Arc::into_inner(host_texture()).expect("fresh fixture");
@@ -5526,7 +5716,7 @@ pub(crate) mod copyback_tests {
         texture.stated(WHOLE, 19);
         let (to, back, compute) = bracket_for_queue(&texture, ACCESS_COPY_SOURCE);
         assert!(!compute);
-        assert_eq!((to.capacity(), back.capacity()), (0, 0));
+        assert!(!to.spilled() && !back.spilled());
 
         for i in [3, 1] {
             texture.stated([i, 0, 0, 0, 0, 0], 8);
@@ -5539,12 +5729,14 @@ pub(crate) mod copyback_tests {
             assert_eq!(a.sub, b.sub);
             assert_eq!((a.layout, b.layout), ([8, 7], [7, 8]));
         }
+        assert!(to.spilled() && back.spilled());
         assert_eq!((to.capacity(), back.capacity()), (2, 2));
 
         texture.stated(WHOLE, 8);
         let (to, back, compute) = bracket_for_queue(&texture, ACCESS_COPY_SOURCE);
         assert!(compute);
         assert_eq!((to.len(), back.len()), (1, 1));
+        assert!(!to.spilled() && !back.spilled());
         assert_eq!((to[0].sub, back[0].sub), (WHOLE, WHOLE));
         assert_eq!((to[0].layout, back[0].layout), ([8, 7], [7, 8]));
     }
@@ -8015,6 +8207,33 @@ mod host_init_tests {
         assert!(host_waits(this));
         assert!(host_copy_made(this).is_none());
         assert_eq!(resource_release(this), 0);
+        assert_eq!(heap_release(heap), 0);
+    }
+
+    #[test]
+    fn live_written_matches_preserves_aliased_written_texture_across_targets_at_overwrite_and_removal() {
+        let _alone = alone();
+        let heap = heap();
+        let t1 = title_texture(heap, 16);
+        let t2 = title_texture(heap, 32);
+        let addr = resource(t1).data() as u64;
+        assert_eq!(resource(t2).data() as u64, addr);
+        assert_eq!(target_at(addr).map(|pin| pin.get()), Some(t2), "t2 overwrites TARGETS_AT");
+
+        // Both t1 and t2 are alive at `addr`: t1 must still match despite
+        // `TARGETS_AT` pointing at t2.
+        assert!(live_written_matches(addr, |r| std::ptr::eq(r, resource(t1))));
+        assert!(live_written_matches(addr, |r| std::ptr::eq(r, resource(t2))));
+
+        // Releasing t2 clears `TARGETS_AT[addr]`, yet live t1 must still match.
+        assert_eq!(resource_release(t2), 0);
+        assert_eq!(target_at(addr).map(|pin| pin.get()), None);
+        assert!(live_written_matches(addr, |r| std::ptr::eq(r, resource(t1))));
+
+        // Once t1 is released too, no live written texture matches it.
+        let t1_ptr = resource(t1) as *const Resource;
+        assert_eq!(resource_release(t1), 0);
+        assert!(!live_written_matches(addr, |r| std::ptr::eq(r, t1_ptr)));
         assert_eq!(heap_release(heap), 0);
     }
 }

@@ -558,7 +558,7 @@ impl LiveSwitch {
         Self { name, alias, what, unsaid: false, state: AtomicU32::new(0) }
     }
 
-    /// On by default, for what goes with something that is off by default itself.
+    /// On by default.
     const fn new_on(name: &'static str, alias: &'static str, what: &'static str) -> Self {
         Self { name, alias, what, unsaid: true, state: AtomicU32::new(0) }
     }
@@ -631,7 +631,7 @@ static EVEN_MISSED: LiveSwitch = LiveSwitch::new_on(
 /// minute after that every picture went by its time, 4 to 11 ms late: 22, 2 and 1 ms from
 /// picture to picture instead of 8.3 each. 600 presents in a row had been quick again after
 /// 15 and 23 s. All three sessions of a player had such a rest, none of 122 bench runs.)
-static EVEN_BACK_SOON: LiveSwitch = LiveSwitch::new(
+static EVEN_BACK_SOON: LiveSwitch = LiveSwitch::new_on(
     "XIAOHU_FG_EVEN_BACK_SOON", "VICTORY_FG_EVEN_BACK_SOON",
     "pictures go behind lists again as soon as presents are quick again, not after a minute",
 );
@@ -1383,6 +1383,27 @@ pub fn times_shown() -> u32 {
     };
     let each = [generated_each(), crate::slfg::planned_each()].into_iter().find(|&each| each != 0);
     each.unwrap_or_else(rests) + 1
+}
+
+/// How many pictures there are to be for each of the title's frames as frame generation is
+/// asked for: for a limit that goes by it (`XIAOHU_FRAME_RATE_BY_SCREEN`). A menu, a load or
+/// a rest changes nothing here. 1: none are generated. Before the device is there nobody
+/// knows what a generator offers, and what was asked for counts.
+pub fn times_to_be() -> u32 {
+    let asked = asked();
+    if asked == 0 || !crate::dlss::on() {
+        return 1;
+    }
+    let each = if min_fps_paused() {
+        asked
+    } else if crate::slfg::live() {
+        crate::slfg::planned_each()
+    } else if OFFERED.iter().any(|offer| offer.get().is_some()) {
+        offered().map_or(0, |(_, most)| asked.min(most))
+    } else {
+        asked
+    };
+    each + 1
 }
 
 /// [`generated_each`], or the most `XIAOHU_FG_AUTO` may go to by itself while it is on: what
@@ -3899,6 +3920,8 @@ struct Pictures {
     /// The title's fade in `over` ([`crate::planes::Fade`]), as bits.
     fade: AtomicU32,
     kept: ID3D12Resource,
+    /// `kept` is a texture no shader may write ([`Presenting::pictures_for`]).
+    plain: bool,
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
@@ -8180,9 +8203,11 @@ impl Presenting {
         key: (u32, u32, i32),
         count: usize,
         over_for: &[(u64, u32, i32)],
+        plain: bool,
     ) -> bool {
         self.pictures_pool.iter().any(|p| {
             p.made_for == key
+                && p.plain == plain
                 && p.generated.len() == count
                 && p.over_for == over_for
                 && !self.is_pictures_in_waiting(p)
@@ -8191,6 +8216,11 @@ impl Presenting {
 
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
+    ///
+    /// `plain`: the title's own picture goes into a texture no shader may
+    /// write, as AMD's generator wants it ([`crate::fsrfg::plain_picture`]).
+    /// Only a copy writes it, for every generator.
+    #[allow(clippy::too_many_arguments)]
     fn pictures_for(
         &mut self,
         size: [u32; 2],
@@ -8199,6 +8229,7 @@ impl Presenting {
         over: &[Over],
         even_pace: bool,
         once: Option<[u32; 2]>,
+        plain: bool,
     ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         // Reuse a free slot directly when the entire pool still matches. Checking
@@ -8208,7 +8239,7 @@ impl Presenting {
             && let Some(first) = self.pictures_pool.first()
             && first.over_for.len() == over.len()
             && self.pictures_pool.iter().all(|p| {
-                p.made_for == key && p.generated.len() == count && p.over_for == first.over_for
+                p.made_for == key && p.plain == plain && p.generated.len() == count && p.over_for == first.over_for
             })
             && let Some(free) = self.pictures_pool.iter().find(|p| !self.is_pictures_in_waiting(p))
             && over
@@ -8229,7 +8260,7 @@ impl Presenting {
         let mut kept_pool = Vec::with_capacity(self.pictures_pool.len());
         let mut stale = Vec::new();
         for pic in self.pictures_pool.drain(..) {
-            if pic.made_for == key && pic.generated.len() == count && pic.over_for == over_for {
+            if pic.made_for == key && pic.plain == plain && pic.generated.len() == count && pic.over_for == over_for {
                 kept_pool.push(pic);
             } else {
                 stale.push(pic);
@@ -8253,7 +8284,8 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
+        let kept_flags = if plain { D3D12_RESOURCE_FLAG_NONE } else { desc.Flags };
+        let kept = texture(&D3D12_RESOURCE_DESC { Flags: kept_flags, ..desc }, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
@@ -8286,6 +8318,7 @@ impl Presenting {
             tick_qpc: AtomicI64::new(0),
             fade: AtomicU32::new(crate::planes::Fade::NONE.to_bits()),
             kept,
+            plain,
             generated,
             over,
             made_for: key,
@@ -9536,11 +9569,12 @@ pub(crate) fn present<const MODS: bool>(
     // checks DXGI local VRAM before allocating new FG textures / features, and
     // debounces steady-state pressure (3 consecutive samples < 64 MiB free).
     let headroom_bytes = if by_room { 0 } else { fg_vram_headroom_bytes(generator) };
+    let plain = generator == Generator::Fsr && crate::fsrfg::plain_picture();
     if headroom_bytes > 0 {
         let needs_feature = !fits;
         let over_key: Vec<_> =
             over.iter().map(|plane| over_kept(describe(&plane.0.texture).1, once)).collect();
-        let needs_pictures = !p.has_free_pictures(picture, planned as usize, &over_key);
+        let needs_pictures = !p.has_free_pictures(picture, planned as usize, &over_key, plain);
         let needs_alloc = needs_feature || needs_pictures;
         let sample_now = needs_alloc || p.vram_paused || p.vram_sample_tick == 0;
         p.vram_sample_tick = (p.vram_sample_tick + 1) % VRAM_SAMPLE_INTERVAL;
@@ -9579,7 +9613,7 @@ pub(crate) fn present<const MODS: bool>(
         }
         p.room.stop_waiting();
     }
-    let Some(pictures) = p.pictures_for(size, format, planned as usize, over, even_pace, once) else {
+    let Some(pictures) = p.pictures_for(size, format, planned as usize, over, even_pace, once, plain) else {
         // No card memory for them now, as a new resolution or a save that
         // loads can leave it for a moment: tried again after the cooldown a
         // refused feature has. (Counted as failures of the generator, eight
@@ -9840,6 +9874,8 @@ pub(crate) fn present<const MODS: bool>(
                             up,
                             right,
                             forward,
+                            to_earlier: (!reset).then(|| single(&view.clip_to_clip_of(&earlier))),
+                            vectors_at_output: inputs.vectors_at_output,
                             hudless: hudless.as_ref(),
                         };
                         got_bare = Some(frame.hudless.is_some());

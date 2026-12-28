@@ -1687,6 +1687,14 @@ void main(
                 );
                 vout.pos  = clipPos;
                 vout.tc0  = float4(uv0, 1.0f, 1.0f);
+#ifdef XIAOHU_PAIR_HALVES
+                vout.tc1  = worldN;
+                vout.side = bitanSign;
+                vout.tc2  = worldT;
+                vout.plant = (colorWord & 0x00ffffffu) | (((e[k].instPack >> 16u) & 0xffu) << 24u);
+                vout.tc4  = currWorld;
+                vout.col1 = lmul(vertColor.w, instAlphaScale);
+#else
                 vout.tc1  = worldN;
                 vout.col3 = instFade;
                 vout.tc11 = viewPos;
@@ -1695,6 +1703,7 @@ void main(
                 vout.tc4  = currWorld;
                 vout.tc5  = ((rigIdx & 0xffu) << 16u) | instIdx[k];
                 vout.col1 = float4(instTint, lmul(vertColor.w, instAlphaScale));
+#endif
                 vout.tc6  = tc6Out;
             }
             else if (waveValid && (g < waveVerts))

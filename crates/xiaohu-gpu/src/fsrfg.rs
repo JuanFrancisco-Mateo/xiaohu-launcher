@@ -34,6 +34,8 @@
 //! safety"): it is made, used and destroyed under [`crate::dlssfg`]'s lock
 //! of its presenting side.
 
+pub(crate) mod earlier;
+
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -80,6 +82,21 @@ pub(crate) enum EnvMode {
     Ml,
     /// `VICTORY_FSR_FRAMEGEN=0` / `off` / `false` / `no`: explicitly off.
     Off,
+}
+
+/// `XIAOHU_FSR_FG_PLAIN_PICTURE` (alias `VICTORY_FSR_FG_PLAIN_PICTURE`), on by
+/// default: AMD's generator is given the title's picture in a texture no shader
+/// may write, like one of a swap chain. Its library (3.1.6) makes another,
+/// worse frame of the same picture where shaders may
+/// (`D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`): what comes out from behind a
+/// moving thing is smeared.
+pub(crate) fn plain_picture() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("XIAOHU_FSR_FG_PLAIN_PICTURE")
+            .or_else(|| std::env::var_os("VICTORY_FSR_FG_PLAIN_PICTURE"))
+            .is_none_or(|v| xiaohu_core::switch::on_off(&v.to_string_lossy()) != Some(false))
+    })
 }
 
 /// Parses `VICTORY_FSR_FRAMEGEN` (`"1"` analytical FSR 3, `"4"` FSR 4 ML, `"0"`/`"off"` off).
@@ -326,6 +343,10 @@ pub(crate) struct Context {
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
+    /// The learned generator (4.x), not the analytical one.
+    learned: bool,
+    /// The frame's depth and motion made anew ([`earlier`]).
+    earlier: earlier::Earlier,
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -379,6 +400,11 @@ pub(crate) struct Frame<'a> {
     pub up: [f32; 3],
     pub right: [f32; 3],
     pub forward: [f32; 3],
+    /// From this camera's clip space to that of the frame before (rows to the
+    /// left); none after a reset. And whether the motion vectors are as large
+    /// as the picture.
+    pub to_earlier: Option<[[f32; 4]; 4]>,
+    pub vectors_at_output: bool,
     /// The colour without the interface (`crate::hudless`), read by the
     /// configuration; none: the input stays empty.
     pub hudless: Option<&'a ID3D12Resource>,
@@ -535,7 +561,7 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { handle, next: AtomicU64::new(0), provider, memory })
+        Ok(Context { handle, next: AtomicU64::new(0), provider, memory, learned: is_ml, earlier: earlier::Earlier::new() })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -586,6 +612,9 @@ impl Context {
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));
         }
+        let made_anew = self.earlier.given(list, f, hudless, self.learned);
+        let [depth, vectors] =
+            made_anew.as_ref().map_or([f.depth, f.vectors], |[depth, vectors]| [depth, vectors]);
         let frame_ms = if f.frame_ms.is_finite() && f.frame_ms > 0.0 { f.frame_ms } else { 16.667 };
         let prepare = Prepare {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
@@ -602,8 +631,8 @@ impl Context {
             fov: f.fov,
             // As AMD's sample: the runtime's own unit.
             meters: 0.0,
-            depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
-            vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
+            depth: ffx::resource(depth, ffx::STATE_COMPUTE_READ),
+            vectors: ffx::resource(vectors, ffx::STATE_COMPUTE_READ),
             position: f.position,
             up: f.up,
             right: f.right,
@@ -1074,6 +1103,8 @@ mod tests {
                 next: AtomicU64::new(5),
                 provider: String::new(),
                 memory: 0,
+                learned: false,
+                earlier: earlier::Earlier::new(),
             });
             let (list, _log) = crate::host::pix_test_support::mock_host_list();
             let frame = Frame {
@@ -1096,6 +1127,8 @@ mod tests {
                 right: [1.0, 0.0, 0.0],
                 forward: [0.0, 1.0, 0.0],
                 hudless: None,
+                to_earlier: None,
+                vectors_at_output: false,
             };
             assert_eq!(context.generate(&list.list, &frame).err().as_deref(), Some(REMOVED));
             assert_eq!(context.next.load(Relaxed), 5, "no frame number is taken");

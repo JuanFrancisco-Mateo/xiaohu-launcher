@@ -75,7 +75,10 @@ pub static BURSTS: Part = Part::new("bursts");
 /// `XIAOHU_FEW_CORES_FIRST`.
 pub static LIGHT_FIRST: Part = Part::new("light_first");
 
-static PARTS: [&Part; 9] = [
+/// `XIAOHU_MIPS_FRAME_US`.
+pub static MIP_SHARE: Part = Part::new("mip_share");
+
+static PARTS: [&Part; 10] = [
     &REC_FAST,
     &LANE_NEAR,
     &RECORD_AHEAD,
@@ -85,6 +88,7 @@ static PARTS: [&Part; 9] = [
     &WORLD_ON_TIME,
     &BURSTS,
     &LIGHT_FIRST,
+    &MIP_SHARE,
 ];
 
 /// Whether `word` is one of them, set up or not.

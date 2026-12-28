@@ -3433,7 +3433,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let wm = watermark_status_line();
     let fl = fast_lower_status_line();
     let stock = crate::vram_stock::status_line();
-    format!("{}{gov}{wm}{fl}{stock}", format_budget_line(snapshot, &classes, &heaps, c, staging))
+    let moved = crate::moved_out::status_line();
+    format!("{}{gov}{wm}{fl}{stock}{moved}", format_budget_line(snapshot, &classes, &heaps, c, staging))
 }
 
 fn format_budget_line(

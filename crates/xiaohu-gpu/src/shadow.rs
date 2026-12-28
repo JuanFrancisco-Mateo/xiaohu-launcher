@@ -7212,7 +7212,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
                     drop(made.take());
                     match want.make_or_owe() {
                         Some(m) => {
-                            made = Some(m);
+                            made = m;
                             continue;
                         }
                         None => {
@@ -7267,7 +7267,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
             }
             Err(want) => {
                 match unlock_for_upload_alloc(shadow, sends, made.take(), || want.make_or_owe()) {
-                    Some(m) => made = Some(m),
+                    Some(m) => made = m,
                     None => {
                         owe_upload(shadow);
                         return;

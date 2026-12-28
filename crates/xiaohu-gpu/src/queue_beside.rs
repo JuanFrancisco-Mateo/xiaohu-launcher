@@ -52,8 +52,28 @@ const JOINED: u32 = 64;
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        xiaohu_core::queue_beside::asked().is_some() && crate::queues::native_compute_queue()
+        let on = xiaohu_core::queue_beside::asked().is_some() && crate::queues::native_compute_queue();
+        if on && xiaohu_core::queue_beside::tries() != xiaohu_core::queue_beside::Tries::No {
+            // (Whoever asks first makes it so, ahead of its own answer.)
+            NOW.store(ONE, SeqCst);
+        }
+        on
     })
+}
+
+/// The tuner finds out whether two queues are faster ([`xiaohu_core::queue_beside::tries`]).
+pub(crate) fn tries() -> bool {
+    on() && xiaohu_core::queue_beside::tries() != xiaohu_core::queue_beside::Tries::No
+}
+
+/// The word `two_queues` of `crate::live_words`.
+pub(crate) fn ask_two(two: bool) {
+    ask("queue_beside", if two { "7" } else { "one" });
+}
+
+/// The calls with the title's compute that ran on the compute queue.
+pub(crate) fn ran_beside() -> u64 {
+    CALLS[crate::queues::COMPUTE].load(Relaxed)
 }
 
 pub(crate) fn part(part: u8) -> bool {

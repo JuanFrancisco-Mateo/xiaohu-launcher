@@ -1,5 +1,6 @@
 // xiaohu-dxc: -Gis
 // Hand-optimized exact SM 6.6 replacement candidate for 64ea0f3428db6a24.pixel
+// Built once more with XIAOHU_PAIR_HALVES into pair-halves/ (README, "Foliage pairs with fewer numbers a vertex").
 // Verified bit-exact under -O3 -Gis across 1M and 2M view heaps
 #include "view_heap_layout.hlsli"
 #include "host_forms.hlsli"
@@ -31,13 +32,58 @@ struct PSIn {
     float4 in_11 : TEXCOORD6;
 };
 
+#ifdef XIAOHU_PAIR_HALVES
+#include "foliage_pair.hlsli"
+
+struct PairIn {
+    float4 pos         : SV_Position;
+    float4 tc0         : TEXCOORD0;
+    nointerpolation float3 tc1 : TEXCOORD1;
+    nointerpolation float side : TEXCOORD12;
+    nointerpolation float3 tc2 : TEXCOORD2;
+    nointerpolation uint plant : COLOR3;
+    float3 tc4         : TEXCOORD4;
+    float  col1        : COLOR1;
+    float4 tc6         : TEXCOORD6;
+    bool   front       : SV_IsFrontFace;
+    float3 bary        : SV_Barycentrics;
+};
+#endif
+
+#ifdef XIAOHU_PAIR_HALVES
+// The place seen from the camera: the view's rows, as the mesh program took them.
+static float3 pair_view_place(uint t1_base, float3 place) {
+    uint e = t252.Load(((t1_base + 320u) >> 5u) << 2u);
+    bool in_heap = (e >> 31u) != 0u;
+    uint base = select(in_heap, e << 4u, 0u);
+    ByteAddressBuffer view = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(select(in_heap, HEAP_VIEW_SLOT, min(e, NULL_SLOT)))];
+    float3 vm0 = asfloat(view.Load3(min(base, 0x7fffffc0u)));
+    float3 vm1 = asfloat(view.Load3(min(base + 16u, 0x7fffffc0u)));
+    float3 vm2 = asfloat(view.Load3(min(base + 32u, 0x7fffffc0u)));
+    float3 vm3 = asfloat(view.Load3(min(base + 48u, 0x7fffffc0u)));
+    return mad(vm2, place.z, mad(vm1, place.y, pair_lmul3(vm0, place.xxx))) + vm3;
+}
+#endif
+
 struct PSOut {
     float4 out_0 : SV_Target0;
     float3 out_1 : SV_Target1;
     float2 out_2 : SV_Target2;
 };
 
+#ifdef XIAOHU_PAIR_HALVES
+PSOut main(PairIn sent) {
+    PSIn inp = (PSIn)0;
+    inp.in_0  = sent.pos;
+    inp.in_1  = sent.tc0;
+    inp.in_3  = pair_fade(sent.plant >> 24u);
+    inp.in_7  = sent.tc4;
+    inp.in_9  = sent.front;
+    inp.in_10 = float4(pair_tint(sent.plant), sent.col1);
+    inp.in_11 = sent.tc6;
+#else
 PSOut main(PSIn inp) {
+#endif
     PSOut ps_out = (PSOut)0;
     float v1 = 0.0f;
     float v2 = 0.0f;
@@ -481,6 +527,11 @@ PSOut main(PSIn inp) {
         v600 = true;
     }
     if (_g_223) {
+#ifdef XIAOHU_PAIR_HALVES
+        float3 seen = pair_view_place(v11, sent.tc4);
+        v18 = seen.x; v20 = seen.y; v22 = seen.z;
+        v19 = asuint(v18); v21 = asuint(v20); v23 = asuint(v22);
+#endif
         uint v224 = QuadReadLaneAt(v19, 0u);
         uint v225 = QuadReadLaneAt(v19, 1u);
         uint v226 = QuadReadLaneAt(v23, 0u);
@@ -583,6 +634,11 @@ PSOut main(PSIn inp) {
         _g_577 = true;
     }
     if (_g_398) {
+#ifdef XIAOHU_PAIR_HALVES
+        float3 seen = pair_view_place(v11, sent.tc4);
+        v18 = seen.x; v20 = seen.y; v22 = seen.z;
+        v19 = asuint(v18); v21 = asuint(v20); v23 = asuint(v22);
+#endif
         uint v399 = QuadReadLaneAt(v19, 0u);
         uint v400 = QuadReadLaneAt(v19, 1u);
         uint v401 = QuadReadLaneAt(v23, 0u);
@@ -1421,6 +1477,25 @@ PSOut main(PSIn inp) {
     } else {
         v1444 = 0x3f800000u;
     }
+#ifdef XIAOHU_PAIR_HALVES
+    // The bitangent at the corners, as the mesh program made it, and the mix of all three
+    // (here, not at the start: a pixel thrown out above needs none of it).
+    float3 pairN[3] = { GetAttributeAtVertex(sent.tc1, 0), GetAttributeAtVertex(sent.tc1, 1), GetAttributeAtVertex(sent.tc1, 2) };
+    float3 pairT[3] = { GetAttributeAtVertex(sent.tc2, 0), GetAttributeAtVertex(sent.tc2, 1), GetAttributeAtVertex(sent.tc2, 2) };
+    float3 pairS = float3(GetAttributeAtVertex(sent.side, 0), GetAttributeAtVertex(sent.side, 1), GetAttributeAtVertex(sent.side, 2));
+    float3 pairB[3];
+    [unroll]
+    for (uint corner = 0u; corner < 3u; ++corner)
+    {
+        pairB[corner] = pair_lmul3(pair_cross(pairT[corner], pairN[corner]), pairS[corner].xxx);
+    }
+    inp.in_2 = pair_mix3(pairN[0], pairN[1], pairN[2], sent.bary);
+    inp.in_5 = pair_mix3(pairT[0], pairT[1], pairT[2], sent.bary);
+    inp.in_6 = pair_mix3(pairB[0], pairB[1], pairB[2], sent.bary);
+    v192 = inp.in_2.x; v201 = inp.in_2.y; v194 = inp.in_2.z;
+    v200 = inp.in_5.x; v198 = inp.in_5.y; v203 = inp.in_5.z;
+    v197 = inp.in_6.x; v196 = inp.in_6.y; v199 = inp.in_6.z;
+#endif
     uint v1445 = (0x80000000u & v62);
     uint v1446 = (0x3f800000u | v1445);
     float v1447 = asfloat(v1446);

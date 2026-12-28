@@ -35,6 +35,7 @@
 //   a count past 0xfffe as a hit.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
@@ -114,7 +115,7 @@ void comp_main()
         float _207 = mad(_204, _202, 0.0f);
         bool _251;
         float _253;
-        if (((((((0.0f <= _157) && (!(isnan(_146) || isnan(_146)))) && (!(isnan(_147) || isnan(_147)))) && (!(isnan(_148) || isnan(_148)))) && (!(isnan(_205) || isnan(_205)))) && (!(isnan(_206) || isnan(_206)))) && (!(isnan(_207) || isnan(_207))))
+        if ((0.0f <= _157) && ray_sound(float3(_146, _147, _148), float3(_205, _206, _207)))
         {
             RayDesc _1ident = {float3(_146, _147, _148), 0.0f, float3(_205, _206, _207), _157};
             // Site 1 (console entry 0x170): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xd5.

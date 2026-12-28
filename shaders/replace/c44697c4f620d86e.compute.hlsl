@@ -53,6 +53,7 @@
 // program that reads the records does with the cap's geometry 0x3ff.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _203;
 
@@ -81,7 +82,7 @@ static uint _primitive1;
 // t min <= t max; a lane whose ray fails it misses.
 bool ray_valid(RayDesc r)
 {
-    return !(isnan(r.TMin) || isnan(r.TMax) || any(isnan(r.Origin)) || any(isnan(r.Direction))) && r.TMin <= r.TMax;
+    return !(isnan(r.TMin) || isnan(r.TMax)) && ray_sound(r.Origin, r.Direction) && r.TMin <= r.TMax;
 }
 
 static uint3 gl_WorkGroupID;

@@ -28,6 +28,12 @@
 //! Heap creation is serialized, but the filling lock is dropped before any
 //! call to the host device. Threads waiting for a new heap sleep on its
 //! condition variable instead of holding the lock.
+//!
+//! Every fourth copy needs a new heap, and on a full card the driver can take
+//! tens of milliseconds for one, on the thread that records. So
+//! [`READY`] of them stand ready (`XIAOHU_COPY_HEAPS_AHEAD`, on by default),
+//! made by a thread of their own from the first heap on; one that finds none
+//! ready makes its own, as before.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
@@ -90,11 +96,28 @@ struct Filling<H> {
 struct FillingState<H> {
     current: Option<Filling<H>>,
     creating: bool,
+    /// Heaps made ahead, with nothing in them.
+    ahead: Vec<H>,
 }
 
 struct Allocator<H> {
     state: Mutex<FillingState<H>>,
+    /// A heap was made, or could not be.
     ready: Condvar,
+    /// One of those made ahead was taken.
+    taken: Condvar,
+}
+
+/// Heaps that stand ready at most: 4 MB of the card's memory. A street that
+/// comes into view asks for some hundred copies at once.
+const READY: usize = 16;
+
+/// `XIAOHU_COPY_HEAPS_AHEAD` (alias `VICTORY_COPY_HEAPS_AHEAD`), on by default.
+fn ahead() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_COPY_HEAPS_AHEAD", "VICTORY_COPY_HEAPS_AHEAD").unwrap_or(true)
+    });
+    *ON
 }
 
 impl<H: Clone> Allocator<H> {
@@ -103,9 +126,26 @@ impl<H: Clone> Allocator<H> {
             state: Mutex::new(FillingState {
                 current: None,
                 creating: false,
+                ahead: Vec::new(),
             }),
             ready: Condvar::new(),
+            taken: Condvar::new(),
         }
+    }
+
+    /// Sleeps until fewer than `most` heaps stand ready, then makes one with
+    /// `make`, no lock held. Whether it could be made.
+    fn stock_one(&self, most: usize, make: impl FnOnce() -> Option<H>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.ahead.len() >= most {
+            state = self.taken.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(state);
+        let Some(heap) = make() else { return false };
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).ahead.push(heap);
+        // (One that waits for another thread's making takes this one.)
+        self.ready.notify_all();
+        true
     }
 
     /// Reserves a place, making one heap at a time and never holding the
@@ -121,6 +161,16 @@ impl<H: Clone> Allocator<H> {
                 && let Some(offset) = f.cutter.cut(size)
             {
                 return Some((f.heap.clone(), offset));
+            }
+            if let Some(heap) = state.ahead.pop() {
+                let mut cutter = Cutter::default();
+                let offset = cutter.cut(size)?;
+                let old = state.current.replace(Filling { heap: heap.clone(), cutter });
+                drop(state);
+                self.taken.notify_one();
+                // As below: perhaps its last reference.
+                drop(old);
+                return Some((heap, offset));
             }
             if state.creating {
                 state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -197,12 +247,38 @@ static PLACED: AtomicU64 = AtomicU64::new(0);
 static HEAPS: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
+fn new_heap() -> Option<ID3D12Heap> {
+    let heap = crate::host::host()?.buffer_heap(Pool::Copies, SLAB)?;
+    crate::host::name(&heap, || "small host copies, a heap of them".to_owned());
+    Some(heap)
+}
+
+/// The thread that makes heaps ahead, from the first heap on ([`ahead`]).
+fn stock_from_now_on() {
+    let spawned = std::thread::Builder::new().name("xiaohu-copy-heaps".into()).spawn(|| {
+        loop {
+            let made = {
+                let _bg = crate::hitch::bg_alloc_scope();
+                FILLING.stock_one(READY, new_heap)
+            };
+            if made {
+                HEAPS.fetch_add(1, Relaxed);
+            } else {
+                // No room now: whoever needs one asks for itself meanwhile.
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "host copies: no thread to make their heaps ahead, each is made as it is needed");
+    }
+}
+
 /// A place for a copy of `size` bytes: a heap and the offset in it. A new
 /// heap where the one being filled has no room.
 fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
     FILLING.place(size, || {
-        let heap = crate::host::host()?.buffer_heap(Pool::Copies, SLAB)?;
-        crate::host::name(&heap, || "small host copies, a heap of them".to_owned());
+        let heap = new_heap()?;
         if HEAPS.fetch_add(1, Relaxed) == 0 {
             tracing::info!(
                 slab = SLAB,
@@ -212,6 +288,9 @@ fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
                 MOST >> 10,
                 SLAB >> 10
             );
+            if ahead() {
+                stock_from_now_on();
+            }
         }
         Some(heap)
     })
@@ -419,5 +498,66 @@ mod allocator_tests {
         );
 
         assert_eq!(allocator.place(K64, || Some(42)), Some((42, 0)));
+    }
+
+    #[test]
+    fn a_heap_that_stands_ready_goes_before_one_that_is_made() {
+        let allocator = Allocator::<usize>::new();
+        assert!(allocator.stock_one(2, || Some(11)) && allocator.stock_one(2, || Some(12)));
+        assert_eq!(allocator.place(3 * K64, || unreachable!()), Some((12, 0)));
+        assert_eq!(allocator.place(K64, || unreachable!()), Some((12, 3 * K64)), "the room left first");
+        assert_eq!(allocator.place(K64, || unreachable!()), Some((11, 0)));
+        assert_eq!(allocator.place(SLAB - K64, || unreachable!()), Some((11, K64)));
+        assert_eq!(allocator.place(K64, || Some(13)), Some((13, 0)), "none ready: made here");
+        assert!(!allocator.stock_one(1, || None));
+        assert_eq!(allocator.place(3 * K64, || unreachable!()), Some((13, K64)), "a refusal changes nothing");
+    }
+
+    #[test]
+    fn the_maker_sleeps_until_one_is_taken_and_never_holds_the_lock() {
+        let allocator = Arc::new(Allocator::<usize>::new());
+        assert!(allocator.stock_one(1, || Some(1)));
+        let made = Arc::new(AtomicUsize::new(0));
+        let maker = {
+            let (allocator, made) = (Arc::clone(&allocator), Arc::clone(&made));
+            thread::spawn(move || {
+                allocator.stock_one(1, || {
+                    assert!(allocator.state.try_lock().is_ok());
+                    made.store(1, Ordering::SeqCst);
+                    Some(2)
+                })
+            })
+        };
+        thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(made.load(Ordering::SeqCst), 0, "one stands ready");
+        assert_eq!(allocator.place(SLAB - K64, || unreachable!()), Some((1, 0)));
+        assert!(maker.join().unwrap());
+        assert_eq!(allocator.place(SLAB - K64, || unreachable!()), Some((2, 0)));
+    }
+
+    #[test]
+    fn one_that_waits_for_another_threads_heap_takes_one_made_ahead() {
+        let allocator = Arc::new(Allocator::<usize>::new());
+        let (began, making) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let maker = {
+            let allocator = Arc::clone(&allocator);
+            thread::spawn(move || {
+                allocator.place(SLAB - K64, || {
+                    began.send(()).unwrap();
+                    let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
+                    Some(1)
+                })
+            })
+        };
+        making.recv().unwrap();
+        let waiter = {
+            let allocator = Arc::clone(&allocator);
+            thread::spawn(move || allocator.place(SLAB - K64, || Some(3)))
+        };
+        assert!(allocator.stock_one(1, || Some(2)));
+        assert_eq!(waiter.join().unwrap(), Some((2, 0)));
+        go.send(()).unwrap();
+        assert_eq!(maker.join().unwrap(), Some((1, 0)));
     }
 }

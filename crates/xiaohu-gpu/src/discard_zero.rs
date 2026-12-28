@@ -431,6 +431,12 @@ const VERIFIED_UAV_RULES: &[ClassRule] = &[
     uav(F_R16_UINT, R2, R2, 1, 1, 1),
 ];
 
+/// The one volume that is left as it is with the others: the title writes all of it before it
+/// reads it, and zeroed it made the smoke of explosions black on an RX 6700 XT in another
+/// project's build.
+const SMOKE_VOLUME: TexClass =
+    TexClass { format: 54, width: 32, height: 16, depth: 64, mips: 1, layers: 1, layout: AfterLayout::Uav };
+
 /// `SHADER_RESOURCE` (`LAYOUT_UNDEFINED -> LAYOUT_SHADER_RESOURCE`) discards
 /// enter a read-only layout directly and are not provably written before read
 /// across cuts, menus, loading screens, resizes, or optional passes; kept empty
@@ -473,7 +479,7 @@ fn matches_scaled_extent(w: u32, h: u32, base: (u32, u32), div: u32) -> bool {
 ///    and 16-px rounded extents) and ALL multi-mip textures (`mips > 1`,
 ///    including compositing chains, bloom/reflection pyramids, and shadow/normal
 ///    atlases).
-/// 4. All 3D volumes (`depth > 1`) and array/cubemap textures (`layers > 1`).
+/// 4. All 3D volumes (`depth > 1`) but [`SMOKE_VOLUME`], and array/cubemap textures (`layers > 1`).
 /// 5. `R32_UINT` (`42`, view-cast to `R9G9B9E5_SHAREDEXP` reflection/GI radiance
 ///    where finite poison `4096` has exponent 0) and `R8G8_UNORM` (`49`, format
 ///    of known partial-coverage full-res mask targets).
@@ -503,7 +509,7 @@ pub(crate) fn hard_must_zero(class: &TexClass, render: (u32, u32), output: (u32,
     if class.mips > 1 {
         return true;
     }
-    if class.depth > 1 || class.layers > 1 {
+    if (class.depth > 1 && *class != SMOKE_VOLUME) || class.layers > 1 {
         return true;
     }
     if matches!(class.format, F_R32_UINT | F_R8G8_UNORM) {
@@ -565,6 +571,7 @@ impl ResolvedTable {
         };
         insert_rules(VERIFIED_UAV_RULES, true);
         insert_rules(EXTRA_SRV_RULES, false);
+        skippable.insert(SMOKE_VOLUME, true);
         Self { render, output, skippable }
     }
 
@@ -1605,6 +1612,21 @@ mod tests {
                     "resolved class violates hard_must_zero: {class:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn one_volume_alone_is_left_as_it_is() {
+        let table = ResolvedTable::build(TEST_PC.0, TEST_PC.1);
+        assert_eq!(table.decide(DiscardZeroMode::SkipUav, &SMOKE_VOLUME).0, Act::Skip);
+        assert_eq!(table.decide(DiscardZeroMode::Off, &SMOKE_VOLUME).0, Act::Zero);
+        for other in [
+            TexClass { depth: 32, ..SMOKE_VOLUME },
+            TexClass { width: 64, ..SMOKE_VOLUME },
+            TexClass { format: F_R32_FLOAT, ..SMOKE_VOLUME },
+            TexClass { layout: AfterLayout::Srv, ..SMOKE_VOLUME },
+        ] {
+            assert_eq!(table.decide(DiscardZeroMode::SkipUav, &other).0, Act::Zero, "{other:?}");
         }
     }
 

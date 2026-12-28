@@ -81,6 +81,43 @@ fn per_list() -> bool {
     })
 }
 
+/// The most lists opened on one allocator between two resets (`XIAOHU_AMD_ALLOC_CAP`, alias
+/// `VICTORY_AMD_ALLOC_CAP`; unset or `0`: no bound). `card`: [`LISTS_ON_RDNA4`] on an RX 9000, whose
+/// driver is reported to wait 5 to 7 ms once an allocator outgrows its first piece of memory, and
+/// no bound on another card. A number from 2 on: that many, on any card.
+fn most_lists_for(value: Option<&str>, rdna4: bool) -> u32 {
+    let value = value.map(str::trim).unwrap_or_default();
+    if value.eq_ignore_ascii_case("card") {
+        return if rdna4 { LISTS_ON_RDNA4 } else { u32::MAX };
+    }
+    value.parse().ok().filter(|&n| n >= 2).unwrap_or(u32::MAX)
+}
+
+const LISTS_ON_RDNA4: u32 = 10;
+
+#[cfg(test)]
+#[test]
+fn the_bound_on_lists_is_for_the_rx_9000_or_as_asked() {
+    for none in [None, Some(""), Some("0"), Some("1"), Some("some")] {
+        assert_eq!(most_lists_for(none, true), u32::MAX, "{none:?}");
+    }
+    assert_eq!((most_lists_for(Some(" Card "), true), most_lists_for(Some("card"), false)), (LISTS_ON_RDNA4, u32::MAX));
+    assert_eq!(most_lists_for(Some("6"), false), 6);
+}
+
+fn most_lists() -> u32 {
+    static MOST: OnceLock<u32> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let said = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let raw = said("XIAOHU_AMD_ALLOC_CAP").or_else(|| said("VICTORY_AMD_ALLOC_CAP"));
+        let most = most_lists_for(raw.as_deref(), crate::amdgen::is_host_amd_rx9000());
+        if most != u32::MAX {
+            tracing::info!(most, "command allocators: so many lists on one between two resets (XIAOHU_AMD_ALLOC_CAP)");
+        }
+        most
+    })
+}
+
 /// `XIAOHU_INTEL_ALLOCATOR_HOMES=1` (off), for testers with an Arc B card: with one allocator a
 /// list each recording thread keeps its own free ones too ([`Home`]) and takes from the pool
 /// they all share only when it has none. No allocator is let go when a thread ends: releasing
@@ -320,6 +357,8 @@ struct Pooled {
     atomic_state: AllocState,
     target: PoolTarget,
     state: Mutex<State>,
+    /// Lists opened on it since its reset ([`most_lists`]).
+    opens: AtomicU32,
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every use of this
@@ -420,6 +459,7 @@ fn reset_one(pooled: &Pooled) {
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
+    pooled.opens.store(0, Relaxed);
     COUNTS[RESET].fetch_add(1, Relaxed);
 }
 
@@ -983,7 +1023,11 @@ fn open_with<T>(
                     taken.let_go();
                     taken.frame = frame;
                 }
-                let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
+                let most = most_lists();
+                let found = taken.by_kind[kind]
+                    .iter()
+                    .find(|p| p.opens.load(Relaxed) < most && claim(p, frame))
+                    .cloned();
                 match found {
                     Some(p) => Ok(p),
                     None => {
@@ -1006,6 +1050,7 @@ fn open_with<T>(
                 Ok(p)
             })?
     };
+    pooled.opens.fetch_add(1, Relaxed);
     let lease = Lease { pooled: Some(pooled), recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
     let made = with(&lease.pooled.as_ref().expect("live lease").allocator)?;
@@ -1112,7 +1157,7 @@ fn take(
                 } else {
                     PoolTarget::DropOnFree
                 };
-                Arc::new(Pooled { allocator, kind, atomic_state: AllocState::new(), target, state: Mutex::default() })
+                Arc::new(Pooled { allocator, kind, atomic_state: AllocState::new(), target, state: Mutex::default(), opens: AtomicU32::new(0) })
             }
         }
     };

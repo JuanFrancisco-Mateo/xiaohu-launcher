@@ -26,6 +26,16 @@ You need not know the settings. The launcher (`Xiaohu-Launcher.cmd`, page **Play
 
 ---
 
+## Free graphics memory before you play
+
+On the page **Play** of the launcher, **Graphics memory** shows how much of your card's memory is in use, and **Show programs** which programs hold it. Tick the ones you can do without and click **Close these now**. **Do this each time before Play** closes the ticked ones at every start from the launcher. Nothing is ticked by itself, and your ticks are remembered.
+
+- On a card with 8 GB this leaves about **0.3 GB** more for the game. It does not promise more fps, and with 12 GB or more it hardly matters.
+- A program is asked to close, as if you had clicked its X. If it has unsaved work or a question for you, it stays open and the launcher says so. Only then can you end it by force, after a second question, and never by the choice "each time".
+- Windows' own parts, drivers, security programs, game stores and the game are never offered. The names of your programs are not written into any log or report.
+
+---
+
 ## Low FPS
 
 Press **F9** (or run **`REPORT.cmd`**). If your graphics card is near 100%, turn settings down in this order (open **F1** in-game, or pick a lighter preset in `Xiaohu-Launcher.cmd`):
@@ -74,6 +84,17 @@ Opens the launcher with switches for faster and more even frames with frame gene
 - **It saves nothing.** What you have set yourself stays, also a frame generator you chose by name: the gain was measured with **MVFG**. To go back, start `Xiaohu-Launcher.cmd`.
 - **AMD and Intel cards:** it adds nothing there: the four small switches it could set are on in every start.
 
+### Trophies
+
+`Xiaohu-Launcher.cmd` -> **Trophies** shows the game's 54 trophies: what you have won, how far you are with the others. **Keep trophies** (`XIAOHU_TROPHIES=1`, off by default) switches it on from the next start.
+
+- **It stays on your PC.** No account, nothing is sent, and it has no link to Xbox. The game counts its trophies itself, and only that is read: nothing in the game or in your saves is changed.
+- **What your save already has** is taken over quietly in the first 90 seconds you play. The best of all your saves counts, also after you load an older one.
+- **A notice in the game** with a soft sound when you win one. It waits for menus, the map, cutscenes, photo mode and films of the camera suite. Its size, place and volume are on the same page, and so is its switch.
+- **Four trophies stay hidden** until you win them or click on them, as they would give away the story.
+- **Where:** `achievements.txt` beside the game's `settings.ini`. Copy it along if you move to another PC.
+- **Game version 1.0.2.1 only.** With another one nothing is written down, and the log says so.
+
 ### Fresh autosave before missions (experimental)
 
 In **F1** (under **FRAME GEN / PERFORMANCE**) or `Xiaohu-Launcher.cmd` -> **Settings**, **Fresh autosave before missions (experimental)** (`XIAOHU_FRESH_AUTOSAVE=1`, off by default) has the game make its own autosave now and then while you play freely, so that one from shortly before is there when a mission or an encounter begins. **F3** asks for one at once.
@@ -98,7 +119,7 @@ What to expect: 40 to 60 rendered frames a second is what our test PC makes (RTX
 - **The card's memory is over its budget.** In three logs a frame then took 7 to 22% longer. On an 8 GB card use Series S at 1080p, and take `XIAOHU_STREAM_BUDGET` out of `victory-settings.txt` if you raised it above 2500.
 - **16 GB of RAM.** One player's PC (Ryzen 5 5500, RTX 5060) took a sixth less time for a frame with 24 GB than with 16 GB.
 - **Laptops, or a card that seems held back:** plug it in, choose the maker's performance mode, and turn off WhisperMode, Battery Boost and any maximum frame rate in the NVIDIA app. To see how fast an NVIDIA card really runs, add the line `XIAOHU_CARD_CLOCKS=1` to `victory-settings.txt`, play ten minutes and run `REPORT.cmd`.
-- **Exactly 30:** that is the game's own frame-rate cap. Choose another one in **F1**.
+- **Exactly 30:** that is the game's own frame-rate cap, which stays on a screen of less than 75 Hz. On a faster one it is 60, or with frame generation as many as fill the screen. Choose another one in **F1**.
 
 ---
 

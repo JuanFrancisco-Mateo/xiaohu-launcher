@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn a_kept_pair_comes_back_as_it_was() {
+    let pair = [vec![1u8, 2, 3], vec![4u8, 5]];
+    assert_eq!(pair_of_bytes(&pair_bytes(Some(&pair))), Some(Some(pair)));
+    assert_eq!(pair_of_bytes(&pair_bytes(None)), Some(None));
+    assert_eq!(pair_of_bytes(b""), None);
+    let cut = pair_bytes(Some(&[vec![1u8; 9], vec![2u8; 9]]));
+    assert_eq!(pair_of_bytes(&cut[..20]), None);
+}
+
+#[test]
 fn shader_writer_channel_bound_scales_with_ram() {
     let gib = 1u64 << 30;
     assert_eq!(resolve_shader_writer_channel_bound(Some(16 * gib)), 64);
@@ -47,6 +57,8 @@ fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> Settings
         amd_join_edges: false,
         amd_scalar_clamp: false,
         amd_rq_lane_guard: false,
+        amd_lane_index: false,
+        amd_rain_index: false,
         shader_cfg_simplify: true,
         shader_float_bitcast_opt: true,
         shader_known_bits: false,
@@ -1772,39 +1784,19 @@ fn a_list_that_still_names_the_old_translation_is_found_out() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 3.10.1 after 3.10.0: the key of every prepared shader begins with the same digest, and what is
-/// told apart behind it (settings, the program, its own rules) did not change but for the program
-/// of `by_hash::WIRE_SHADOWS`. (This fails with the next change to the translator, which wants
-/// new keys: then take the marks and the two digests out, and this with them.)
 #[test]
-fn the_shaders_prepared_by_3_10_0_are_kept() {
-    let printed = "39fbc974ee1ec9745a9873408ead3fc839b485968f8b3d556d078f009d97e99e";
-    assert_eq!(current_shader_sources_digest_hex(), printed);
-    let sources = xiaohu_shader::sources();
-    assert_eq!(sources_digest_from(sources.iter().copied()), SOURCES_KEYED_AS_KEPT);
-    assert_eq!(key_sources().len(), sources.len());
-    assert!(key_sources().iter().all(|s| !s.contains("key-kept") && !s.contains("WIRE_SHADOWS")));
-    let changed = key_sources().iter().zip(sources).filter(|(key, own)| ***key != ***own).count();
-    assert_eq!(changed, 3, "lib.rs, emit/by_hash.rs and emit/bitcode/opt/place.rs");
-}
-
-#[test]
-fn any_other_change_to_the_translator_makes_its_own_keys() {
-    let sources = xiaohu_shader::sources();
-    for i in 0..sources.len() {
-        let edited = format!("{} ", sources[i]);
-        let mut all = sources.to_vec();
-        all[i] = &edited;
-        let keys = key_sources_of(&all);
-        assert!(keys.iter().zip(&all).all(|(key, own)| **key == **own), "{i}");
+fn indices_by_lane_have_keys_of_their_own() {
+    let none = BTreeMap::new();
+    let with = |amd_lane_index, amd_rain_index| {
+        build_digest_from(&BuildKeyInputs {
+            sources_digest: sources_digest(),
+            settings: SettingsKeyInputs { amd_lane_index, amd_rain_index, ..base_settings(&none) },
+        })
+    };
+    let keys = [with(false, false), with(true, false), with(false, true), with(true, true)];
+    for (i, key) in keys.iter().enumerate() {
+        assert!(!keys[..i].contains(key), "{i}");
     }
-}
-
-#[test]
-fn marks_give_the_text_from_before() {
-    let now = "a\n    // key-kept: new {\n    b\n    // key-kept: }\n  // key-kept: was c = 1;\n  c = 2;\nd";
-    assert_eq!(without_marks(now), "a\n  c = 1;\nd");
-    assert!(matches!(without_marks("a\nb\n"), Cow::Borrowed("a\nb\n")));
 }
 
 /// The switch of the wires' shadows is in the key of their program alone, whatever it says.

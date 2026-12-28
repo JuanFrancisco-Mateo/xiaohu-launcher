@@ -76,6 +76,122 @@ struct Binding {
     structure: bool,
 }
 
+impl Binding {
+    /// Whether it is the table over the view heap that wide builds take their raw views from:
+    /// `t0` up without an end, in [`HEAP_VIEWS_SPACE`].
+    fn is_heap_views(&self) -> bool {
+        (self.kind, self.space, self.lower, self.upper, self.structure) == (4, HEAP_VIEWS_SPACE, 0, u32::MAX, false)
+    }
+}
+
+/// The register space of the table that shows the whole bound view heap from its start
+/// (`apps/xiaohu/build_support/wide_loads.rs`).
+pub(crate) const HEAP_VIEWS_SPACE: u32 = 4;
+/// The place of that table among a program's root views ([`HostShader::root_srvs`]): no parameter of
+/// the title's, which are far fewer.
+pub(crate) const SLOT_HEAP_VIEWS: u8 = 247;
+
+/// The folder beside a replacement with its wide build.
+const WIDE_LOADS_SUBDIR: &str = "wide-loads";
+
+/// The programs whose wide build is used: those it was compared for with the ordinary one, word for word
+/// on made-up data on an RTX 4070 with most of their reads and outputs reached, and is not slower for. A program that is not here keeps its ordinary file, a new one
+/// too until it was compared. (Not here for its time: `d4f7cbbbf181e452`, 0.036 ms a frame more on an
+/// RTX 4070.) In order.
+const WIDE_LOADS_PROVED: &[&str] = &[
+    "02737aba304c298a", "07fb4c723c4241ed", "0a2ea81ca59d6510", "136986812880cead", "18bbb989c875c8fb",
+    "19acd330dacc8f32", "1cd9bc634417a981", "1f1fbd86759b3da2", "29f7805ffefc2e63", "2af15279e972b948",
+    "2bf91065944bcff4", "2dc364df5d3278b8", "2fe078146e7045ff", "3084ebdc38f9b9ec", "32ed072b9f845048",
+    "34fb51b8a0312e82", "36f04a4ed0ad1d9b", "3adb6fc86da11a5b", "3b8e20bfbc47af72", "3d121c93c7f9a057",
+    "43e24028d4a1faef", "47c46db387f30d7e", "47ec43235084505f", "559d9f0184e15fe3", "573d1857e903fab5",
+    "5f13c9550dc4ab39", "6318f669e4f17d65", "645f920002a6a43f", "64ea0f3428db6a24", "6539386abadf88c7",
+    "71883e40620a567a", "7c649c422f6208e4", "89a622617919c92a", "8bbcbda6008eaa37", "903776ba469c8bac",
+    "915ed81ea580a276", "940c2635dc1312f4", "94d281151ca58b4f", "9b330a4c15bc3e97", "a53a7977fe762268",
+    "a6a6702e5c2a8ba9", "a9a0b814cd938ec0", "b0e293b1b8fa5a77", "b3d05023ed08e15e", "b96880482a17f632",
+    "be1e7049f0bd75d0", "be59cd593738e557", "c4183d3cbee28e8e", "c44697c4f620d86e", "caf96a3229145fa6",
+    "d3bf7d8dc468a3d7", "d3c330847c597f3c", "d72397c79be4bd1a", "da22b2adfd4f76d3", "e4a9f58e3acfcf7b",
+    "ecbdc68c0c21db6f", "f0c91b4d2578f5bf", "f607780aa8e502d0", "fd08d25a8c755b78", "ff2afa5e9a460ff0",
+];
+
+/// Which replacements are taken as their wide builds (`wide-loads/`): raw views out of a table over the
+/// view heap and reads of constants that name their alignment, which an NVIDIA card runs up to four times
+/// as fast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WideLoads {
+    Off,
+    /// [`WIDE_LOADS_PROVED`].
+    Proved,
+    /// Every one that has such a build (for comparing them).
+    All,
+}
+
+/// `XIAOHU_WIDE_LOADS` (alias `VICTORY_WIDE_LOADS`), read once: `auto`, or nothing asked, the proved ones
+/// on an NVIDIA card under Windows; `1` the proved ones on any card; `all` every one; `0` none.
+fn wide_loads() -> WideLoads {
+    static ASKED: OnceLock<WideLoads> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let said = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let asked = said("XIAOHU_WIDE_LOADS").or_else(|| said("VICTORY_WIDE_LOADS"));
+        let wide = wide_loads_for(asked.as_deref(), rules_vendor, crate::host::on_wine);
+        tracing::info!(?wide, "shader replacements: wide builds (XIAOHU_WIDE_LOADS)");
+        wide
+    })
+}
+
+/// Whether any wide build is taken.
+fn wide_loads_enabled() -> bool {
+    wide_loads() != WideLoads::Off
+}
+
+/// The folders with other builds of the same programs that have wide ones too: those were not compared,
+/// and only [`WideLoads::All`] takes them. The files for the larger view heap are among them: a good part
+/// differ from the compared ones by more than the heap's numbers.
+const WIDE_LOADS_NOT_FROM: [&str; 9] = [
+    "heap-2097152",
+    LIST_WORDS_SUBDIR,
+    LINEAR_ATLAS_SUBDIR,
+    NVIDIA_STRUCTURED_SUBDIR,
+    SHORT_WIND_SUBDIR,
+    SHORT_CHAIN_SUBDIR,
+    PAIR_HALVES_SUBDIR,
+    SHORT_PAIR_SUBDIR,
+    PAIR_PACK_SUBDIR,
+];
+
+/// Whether program `hash`, of a file in folder `dir`, is taken as its wide build where it has one.
+fn wide_loads_take(wide: WideLoads, hash: &str, dir: &Path) -> bool {
+    match wide {
+        WideLoads::Off => false,
+        WideLoads::Proved => {
+            WIDE_LOADS_PROVED.binary_search(&hash).is_ok()
+                && !dir.file_name().is_some_and(|d| WIDE_LOADS_NOT_FROM.iter().any(|not| d == *not))
+        }
+        WideLoads::All => true,
+    }
+}
+
+/// [`wide_loads`] from what is asked; with nothing or `auto` from the card's maker and the system.
+fn wide_loads_for(
+    asked: Option<&str>,
+    vendor: impl FnOnce() -> Option<u32>,
+    wine: impl FnOnce() -> bool,
+) -> WideLoads {
+    let own = || if vendor() == Some(NVIDIA_VENDOR_ID) && !wine() { WideLoads::Proved } else { WideLoads::Off };
+    let Some(asked) = asked else { return own() };
+    let word = xiaohu_core::switch::unquoted(asked);
+    if word.eq_ignore_ascii_case("auto") {
+        return own();
+    }
+    if word.eq_ignore_ascii_case("all") {
+        return WideLoads::All;
+    }
+    match xiaohu_core::switch::asked_in("XIAOHU_WIDE_LOADS", Some(asked.as_ref())) {
+        Some(true) => WideLoads::Proved,
+        Some(false) => WideLoads::Off,
+        None => own(),
+    }
+}
+
 /// DXIL's resource kind of a `RaytracingAccelerationStructure`.
 const KIND_STRUCTURE: u32 = 16;
 
@@ -145,6 +261,9 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
+    /// What the ordinary file holds where [`Self::bytes`] and [`Self::bindings`] are its wide build's
+    /// ([`wide_loads_enabled`]).
+    ordinary: Option<Vec<u8>>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -188,7 +307,7 @@ struct File {
     /// all seven are ([`settle_shadow_atlas`]).
     linear_atlas: Option<Box<File>>,
     /// Optional opt-in sidecar compiled with `-DXIAOHU_SHORT_CHAIN` in `short-chain/<file>`
-    /// ([`short_chain`], default OFF): a mesh program whose reads go out side by side.
+    /// ([`short_chain`]): a mesh program whose reads go out side by side.
     short_chain: Option<Box<File>>,
     /// Optional opt-in sidecar compiled with `-DXIAOHU_GROUP_VOTE` in `group-vote/<file>`
     /// (`XIAOHU_GROUP_VOTE=1`, default OFF; `crate::group_vote`).
@@ -198,6 +317,10 @@ struct File {
     /// Optional opt-in sidecar that sends or takes a colour as halves, in `pair-halves/<file>`
     /// (of a [`File::short_chain`] build: `short-pair/<file>`); used by [`pair_halves`] alone.
     pair_halves: Option<Box<File>>,
+    /// Optional opt-in sidecar of a pixel program compiled with `-DXIAOHU_PACKED_HALVES` in
+    /// `pair-pack/<file>`: it takes floats as halves, two in a number, from a translated mesh
+    /// program made to send them so (`crate::pair_pack`, through [`pair_pack`] alone).
+    pair_pack: Option<Box<File>>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
     /// Same program and interface compiled with `XIAOHU_COMMITTED_GUARD` defined (`intel/`),
@@ -207,6 +330,11 @@ struct File {
 }
 
 impl File {
+    /// Whether it takes raw views from the table over the view heap ([`SLOT_HEAP_VIEWS`]).
+    fn takes_heap_views(&self) -> bool {
+        self.bindings.iter().any(Binding::is_heap_views)
+    }
+
     /// Whether this replacement executes hardware ray tracing (`RayQuery` / TLAS bindings).
     fn is_rt(&self) -> bool {
         !self.views.is_empty() || self.heap || self.bindings.iter().any(|b| b.structure)
@@ -369,6 +497,18 @@ pub(crate) fn identity() -> [u8; 32] {
     if list_words_enabled() {
         hash.update(b"list-words=1");
     }
+    match wide_loads() {
+        WideLoads::Off => {}
+        WideLoads::Proved => {
+            hash.update(b"wide-loads=");
+            for name in WIDE_LOADS_PROVED {
+                hash.update(name.as_bytes());
+            }
+        }
+        WideLoads::All => {
+            hash.update(b"wide-loads=all");
+        }
+    }
     if short_wind_enabled() {
         hash.update(b"short-wind=1");
     }
@@ -386,7 +526,15 @@ pub(crate) fn identity() -> [u8; 32] {
         hash.update(b"group-vote=1");
     }
     if pair_halves_enabled() {
-        hash.update(b"pair-halves=1");
+        if pair_halves_asked() {
+            hash.update(b"pair-halves=1");
+        }
+        if pair_foliage_asked() {
+            hash.update(b"pair-foliage=1");
+        }
+    }
+    if crate::pair_pack::wanted() {
+        hash.update(b"pair-pack=1");
     }
     match manifest_match_mode() {
         MatchMode::Off => {}
@@ -521,17 +669,28 @@ fn folder_identity_with(dir: &Path, include_candidates: bool) -> [u8; 32] {
         subdirs.push(GROUP_VOTE_SUBDIR);
         subdirs.push("heap-2097152/group-vote");
     }
-    if pair_halves_asked() {
+    if pairs_asked() {
         subdirs.push(PAIR_HALVES_SUBDIR);
         subdirs.push("heap-2097152/pair-halves");
         subdirs.push(SHORT_PAIR_SUBDIR);
         subdirs.push("heap-2097152/short-pair");
     }
+    if crate::pair_pack::wanted() {
+        subdirs.push(PAIR_PACK_SUBDIR);
+        subdirs.push("heap-2097152/pair-pack");
+    }
     if portable_wanted() {
         subdirs.push(PORTABLE_SUBDIR);
         subdirs.push("heap-2097152/portable");
     }
-    for sub in subdirs {
+    let mut subdirs: Vec<String> = subdirs.into_iter().map(str::to_owned).collect();
+    if wide_loads_enabled() {
+        let wide: Vec<String> =
+            subdirs.iter().map(|s| format!("{s}/{WIDE_LOADS_SUBDIR}").trim_start_matches('/').to_owned()).collect();
+        // (most folders have none)
+        subdirs.extend(wide.into_iter().filter(|s| dir.join(s).is_dir()));
+    }
+    for sub in &subdirs {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -867,6 +1026,9 @@ const GROUP_VOTE_SUBDIR: &str = "group-vote";
 /// together ([`pair_halves`]): of the ordinary mesh programs, and of those in `short-chain/`.
 const PAIR_HALVES_SUBDIR: &str = "pair-halves";
 const SHORT_PAIR_SUBDIR: &str = "short-pair";
+/// Subfolder under `shader-replace/` holding the pixel programs that take halves two in a number
+/// from a translated mesh program (`crate::pair_pack`).
+const PAIR_PACK_SUBDIR: &str = "pair-pack";
 
 /// Subfolder under `shader-replace/` holding opt-in candidate replacements
 /// compiled from `shaders/replace-candidates/` (`XIAOHU_REPLACE_CANDIDATES=1`, default off).
@@ -1136,7 +1298,7 @@ pub fn gi_hold() -> GiHold {
 }
 
 /// Which mesh replacements are taken as their builds with a shorter chain of reads
-/// (`XIAOHU_REPLACE_SHORT_CHAIN`, alias `VICTORY_REPLACE_SHORT_CHAIN`, default OFF).
+/// (`XIAOHU_REPLACE_SHORT_CHAIN`, alias `VICTORY_REPLACE_SHORT_CHAIN`, default [`SHORT_BY_ITSELF`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ShortChain {
     Off,
@@ -1182,6 +1344,11 @@ impl ShortChain {
     }
 }
 
+/// The mesh program that has its shorter chain where nobody says otherwise: trees. Measured in the
+/// game together with their pairs (`XIAOHU_REPLACE_PAIR_FOLIAGE`) on an RTX 4070, -0.21 ms a frame
+/// in the city; the other three are not measured there.
+const SHORT_BY_ITSELF: &str = "adc5c689";
+
 /// [`ShortChain`] as this run asks for it, on an NVIDIA card only: how a group's threads share a
 /// wave, and with it what the other order is worth, was measured on one alone.
 fn short_chain() -> &'static ShortChain {
@@ -1190,7 +1357,7 @@ fn short_chain() -> &'static ShortChain {
         let asked = ["XIAOHU_REPLACE_SHORT_CHAIN", "VICTORY_REPLACE_SHORT_CHAIN"]
             .into_iter()
             .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
-        let asked = ShortChain::parse(asked.as_deref());
+        let asked = ShortChain::parse(Some(asked.as_deref().unwrap_or(SHORT_BY_ITSELF)));
         if asked.any() && rules_vendor() != Some(NVIDIA_VENDOR_ID) {
             return ShortChain::Off;
         }
@@ -1198,29 +1365,82 @@ fn short_chain() -> &'static ShortChain {
     })
 }
 
-/// Whether `XIAOHU_REPLACE_PAIR_HALVES` (alias `VICTORY_REPLACE_PAIR_HALVES`, default OFF) is
-/// asked on an NVIDIA card: safe to cache at startup before the host device probes barycentrics.
+/// Whether the pairs of `switch` (or its `alias`) are taken: on an NVIDIA card, unless told not to.
+fn on_nvidia_unless_off(switch: &str, alias: &str) -> bool {
+    xiaohu_core::switch::asked_either(switch, alias).unwrap_or(true) && on_nvidia()
+}
+
+/// Whether `XIAOHU_REPLACE_PAIR_HALVES` (alias `VICTORY_REPLACE_PAIR_HALVES`, default on) is
+/// on and the card an NVIDIA one: safe to cache at startup before the host device probes barycentrics.
 fn pair_halves_asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| {
-        xiaohu_core::switch::asked_either("XIAOHU_REPLACE_PAIR_HALVES", "VICTORY_REPLACE_PAIR_HALVES") == Some(true)
-            && rules_vendor() == Some(NVIDIA_VENDOR_ID)
+        on_nvidia_unless_off("XIAOHU_REPLACE_PAIR_HALVES", "VICTORY_REPLACE_PAIR_HALVES")
     })
 }
 
+/// The foliage programs whose builds in `pair-halves/` and `short-pair/` go by
+/// `XIAOHU_REPLACE_PAIR_FOLIAGE`: four mesh programs and their five pixel programs.
+const PAIR_FOLIAGE: [&str; 9] = [
+    "adc5c689b0552cc2",
+    "64ea0f3428db6a24",
+    PAIR_ONLY,
+    "89a622617919c92a",
+    "6539386abadf88c7",
+    "903776ba469c8bac",
+    "47ec43235084505f",
+    "fe660f2d6d57de76",
+    "b0e293b1b8fa5a77",
+];
+
+/// The pixel program of [`PAIR_FOLIAGE`] whose replacement is there for its pair build alone: it
+/// does what the translation does, so without the pair the translation runs ([`left_out_alone`]).
+const PAIR_ONLY: &str = "d3bf7d8dc468a3d7";
+
+/// Whether the replacement `hash` is left out because its pair is not taken, with `pairs` for
+/// "the foliage's pairs are" ([`PAIR_ONLY`]).
+fn left_out_alone(hash: &str, pairs: bool) -> bool {
+    hash == PAIR_ONLY && !pairs
+}
+
+/// Whether `XIAOHU_REPLACE_PAIR_FOLIAGE` (alias `VICTORY_REPLACE_PAIR_FOLIAGE`, default on) is
+/// on and the card an NVIDIA one: the pairs of [`PAIR_FOLIAGE`].
+fn pair_foliage_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        on_nvidia_unless_off("XIAOHU_REPLACE_PAIR_FOLIAGE", "VICTORY_REPLACE_PAIR_FOLIAGE")
+    })
+}
+
+/// Whether any pair is asked for.
+fn pairs_asked() -> bool {
+    pair_halves_asked() || pair_foliage_asked()
+}
+
+/// Which of the two switches (`halves`, `foliage`) has a say over the pair build of a replacement
+/// file: the foliage's own over the foliage, the other over the rest.
+fn pair_wanted(file: &Path, halves: bool, foliage: bool) -> bool {
+    let of_foliage = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| PAIR_FOLIAGE.iter().any(|h| n.starts_with(h)));
+    if of_foliage { foliage } else { halves }
+}
+
 /// Whether a pipeline of two programs that have such builds takes them ([`pair_halves`];
-/// `XIAOHU_REPLACE_PAIR_HALVES`, alias `VICTORY_REPLACE_PAIR_HALVES`, default OFF): on an NVIDIA
+/// `XIAOHU_REPLACE_PAIR_HALVES` and `XIAOHU_REPLACE_PAIR_FOLIAGE`, default on): on an NVIDIA
 /// card alone, whose room for mesh outputs is what they save, and where a pixel program can ask for
 /// its barycentrics (`barycentrics_emulated` is checked live because `open` runs before `Host::create`).
 fn pair_halves_enabled() -> bool {
-    pair_halves_asked() && !xiaohu_shader::emit::barycentrics_emulated()
+    pairs_asked() && !xiaohu_shader::emit::barycentrics_emulated()
 }
 
 /// The code of the two stages of a mesh pipeline as their builds that go together, if both have one
 /// and the pipeline holds the replacements they belong to: `mesh` and `pixel` are each a program's
-/// hash and the code the pipeline would take. The mesh program then sends a colour as halves in two
-/// numbers and the pixel program mixes it, so one without the other is a wrong picture: a pipeline
-/// takes both or neither, and its cached name goes by the codes it takes.
+/// hash and the code the pipeline would take. The mesh program then sends less (a colour as halves in
+/// two numbers; the foliage's in `foliage_pair.hlsli`) and the pixel program makes the rest of it, so
+/// one without the other is a wrong picture: a pipeline takes both or neither, and its cached name
+/// goes by the codes it takes.
 pub(crate) fn pair_halves(
     mesh: (&str, &[u8]),
     pixel: (&str, &[u8]),
@@ -1232,15 +1452,43 @@ pub(crate) fn pair_halves(
         (active_file(mesh.0, "mesh", false)?, mesh.1),
         (active_file(pixel.0, "pixel", false)?, pixel.1),
     )?;
-    static LOGGED: AtomicBool = AtomicBool::new(false);
-    if !LOGGED.swap(true, Relaxed) {
-        tracing::info!(
-            mesh = mesh.0,
-            pixel = pixel.0,
-            "a mesh and a pixel program send a colour as halves between them (XIAOHU_REPLACE_PAIR_HALVES)"
-        );
+    static LOGGED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    let foliage = PAIR_FOLIAGE.contains(&mesh.0);
+    if !LOGGED[usize::from(foliage)].swap(true, Relaxed) {
+        if foliage {
+            tracing::info!(
+                mesh = mesh.0,
+                pixel = pixel.0,
+                "a foliage mesh program sends 21 numbers a vertex to its pixel program (XIAOHU_REPLACE_PAIR_FOLIAGE)"
+            );
+        } else {
+            tracing::info!(
+                mesh = mesh.0,
+                pixel = pixel.0,
+                "a mesh and a pixel program send a colour as halves between them (XIAOHU_REPLACE_PAIR_HALVES)"
+            );
+        }
     }
     Some([std::sync::Arc::from(&ms.bytes[..]), std::sync::Arc::from(&ps.bytes[..])])
+}
+
+/// The build of the replaced pixel or mesh program `hash` that takes or sends halves two in a
+/// number (`crate::pair_pack`), if it has one that binds nothing the ordinary build does not, and
+/// the pipeline holds the ordinary build (`code`).
+pub(crate) fn pair_pack(hash: &str, stage: &'static str, code: &[u8]) -> Option<&'static [u8]> {
+    let file = active_file(hash, stage, false)?;
+    let build = file.pair_pack.as_deref()?;
+    let known = |b: &Binding| {
+        file.bindings.iter().any(|f| {
+            (f.kind, f.space, f.lower, f.upper, f.structure) == (b.kind, b.space, b.lower, b.upper, b.structure)
+        })
+    };
+    (file.bytes == code && build.bindings.iter().all(known)).then_some(&build.bytes[..])
+}
+
+/// Whether the card is an NVIDIA one.
+pub(crate) fn on_nvidia() -> bool {
+    rules_vendor() == Some(NVIDIA_VENDOR_ID)
 }
 
 /// [`pair_halves`] of two files, each with the code the pipeline holds: none if that is not the
@@ -1267,6 +1515,9 @@ fn attach_pairs(
     manifest: Option<ExpectedManifest<'_>>,
     refused: &mut u64,
 ) {
+    if !pair_wanted(&base.path, pair_halves_asked(), pair_foliage_asked()) {
+        return;
+    }
     let pair = sidecar_build(PAIR_HALVES_SUBDIR, dir, base, bundled, manifest, refused);
     base.pair_halves = pair;
     let short = base
@@ -1777,7 +2028,7 @@ fn structured_sidecar_path(base_path: &Path) -> PathBuf {
 /// NVIDIA's translations declare. Off NVIDIA the translation is used instead,
 /// as before 3.3.6. For testing there: `XIAOHU_REPLACE_AMD_SET=safe`
 /// ([`AMD_SAFE`]), or `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1` for all of them.
-const NVIDIA_ONLY: [&str; 47] = [
+const NVIDIA_ONLY: [&str; 51] = [
     // (in `shaders/replace-candidates/`)
     "2809db6c31de483d",
     "9d1d228b02e56a96",
@@ -1826,6 +2077,10 @@ const NVIDIA_ONLY: [&str; 47] = [
     "4cde906781d9b043",
     "b37565055f2f7d3b",
     "6695d7f5e3f6d351",
+    "a6a6702e5c2a8ba9",
+    "df4b2c7798c14c90",
+    "0a2ea81ca59d6510",
+    "29f7805ffefc2e63",
 ];
 
 /// The replacements of [`NVIDIA_ONLY`] read as sound on a card of another maker, and whether
@@ -1836,7 +2091,8 @@ const NVIDIA_ONLY: [&str; 47] = [
 /// Kept equal to the sources by `apps/xiaohu/tests/shader_sources.rs`.
 ///
 /// Not here, and so never loaded by the set: `a53a7977fe762268`, `be6ce5d849d51127`,
-/// `55679a0547649d0b` and `71883e40620a567a`. They run a 64-lane console wave as waves of 32
+/// `55679a0547649d0b` and `71883e40620a567a` (nor those of [`GROUND_PLANTS`] and [`BONED_THINGS`],
+/// which no other card has run). They run a 64-lane console wave as waves of 32
 /// that meet at group barriers, the first and third also in branches; a card with 64 lanes
 /// runs their translations without any of it.
 const AMD_SAFE: [(&str, bool); 40] = [
@@ -2319,6 +2575,41 @@ fn rigid_plants_replaced() -> bool {
     })
 }
 
+/// The mesh programs of the ground cover: grass and small plants in the open.
+const GROUND_PLANTS: [&str; 2] = ["a6a6702e5c2a8ba9", "df4b2c7798c14c90"];
+
+/// `XIAOHU_REPLACE_GROUND_PLANTS` (alias `VICTORY_REPLACE_GROUND_PLANTS`, default on with an
+/// NVIDIA card): the replacements of [`GROUND_PLANTS`] are used. Measured in the game with those of
+/// [`BONED_THINGS`] on an RTX 4070: -0.18 ms a frame in the city, about 1.2 in a meadow.
+fn ground_plants_replaced() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_REPLACE_GROUND_PLANTS", "VICTORY_REPLACE_GROUND_PLANTS")
+            .unwrap_or_else(on_nvidia);
+        if on {
+            tracing::info!("shader replacements: the ground cover's plants are in (XIAOHU_REPLACE_GROUND_PLANTS)");
+        }
+        on
+    })
+}
+
+/// The mesh programs of things that hang on bones, vehicles among them.
+const BONED_THINGS: [&str; 2] = ["0a2ea81ca59d6510", "29f7805ffefc2e63"];
+
+/// `XIAOHU_REPLACE_BONED_THINGS` (alias `VICTORY_REPLACE_BONED_THINGS`, default on with an
+/// NVIDIA card): the replacements of [`BONED_THINGS`] are used ([`ground_plants_replaced`]).
+fn boned_things_replaced() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_REPLACE_BONED_THINGS", "VICTORY_REPLACE_BONED_THINGS")
+            .unwrap_or_else(on_nvidia);
+        if on {
+            tracing::info!("shader replacements: the things on bones are in (XIAOHU_REPLACE_BONED_THINGS)");
+        }
+        on
+    })
+}
+
 /// Replacements written for speed that take the card longer than the translations they stand for,
 /// by the times of single programs in 672 runs of the game on an RTX 4070 (9 to 25 Dec 2026):
 /// the light cache's check and shading `5a51983c7d66607b` + `a53a7977fe762268` 0.55 against
@@ -2369,13 +2660,126 @@ fn slow_ones_for(asked: Option<&str>, vendor: impl FnOnce() -> Option<u32>) -> b
     xiaohu_core::switch::asked_in("XIAOHU_REPLACE_LEAVE_SLOW", Some(asked.as_ref())).unwrap_or(false)
 }
 
+/// Replacements that are longer in a Radeon's own code than the translations they stand for, by more
+/// than a tenth, by AMD's compiler for an RX 7800 XT with `XIAOHU_AMD_FAST_FLOAT` (27 Dec 2026; the
+/// tiles of the sun's shadows `191ecaed66eea3b1` 12,520 vector instructions and 167 registers
+/// against 6,005 and 72). They were written for waves of 32 lanes, where a console wave of 64 is
+/// two; a Radeon has the 64. Instructions counted, no time measured. Sorted.
+///
+/// One traces rays (`3592426e3e9142d8`, the traced light's first gather). Its last loop goes on for
+/// as long as the ray has candidates, and it is the program most Radeons stopped in that another
+/// project has the drivers' reports of (20 of 42). Its translation, which an Arc runs already, ends
+/// such a loop, and is shorter there too.
+const LONGER_ON_RADEON: [&str; 8] = [
+    "136986812880cead",
+    "191ecaed66eea3b1",
+    "2561af9577c47289",
+    "3592426e3e9142d8",
+    "7c1419b5888b6d38",
+    "b1eb5db361c10621",
+    "c07823591d4c66c0",
+    "c4183d3cbee28e8e",
+];
+
+/// The same of programs that trace rays, each with as many ray queries as its translation (27 Dec
+/// 2026: a tenth to a half longer). Apart, since their translations have not been looked at on a
+/// Radeon: in ours each lane follows its own instance, in the console's the wave does. Sorted.
+const RAYS_LONGER_ON_RADEON: [&str; 31] = [
+    "002e93a6cc2aa355",
+    "02737aba304c298a",
+    "0873f80dd84a3c5c",
+    "08e50a381bf0a55d",
+    "0e64f14fae060d04",
+    "0f9382de73901605",
+    "0fa0a1fcb90a8d21",
+    "17829ac71aab4e8d",
+    "306e8053bb5c7b83",
+    "36f04a4ed0ad1d9b",
+    "381ef16494cc782d",
+    "3adb6fc86da11a5b",
+    "3d121c93c7f9a057",
+    "41d9434155880e8a",
+    "47c46db387f30d7e",
+    "51ada146938b49a2",
+    "645f920002a6a43f",
+    "6d7fe7745ab9c6d8",
+    "8e5d070d8d4793ea",
+    "9ac4b1d124bf5473",
+    "a1b20bc47e3c9597",
+    "a74a0746279f960d",
+    "aeb93e0888250bd3",
+    "afeea48bbb9913ad",
+    "b58eb3ca6ee46427",
+    "be1e7049f0bd75d0",
+    "be59cd593738e557",
+    "c44697c4f620d86e",
+    "ca91c1392fd098a4",
+    "caf96a3229145fa6",
+    "d5f6125b52723fc9",
+];
+
+/// What `XIAOHU_REPLACE_LEAVE_LONGER` (alias `VICTORY_REPLACE_LEAVE_LONGER`) leaves to the
+/// translation on a Radeon whose waves have 64 lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaveLonger {
+    None,
+    /// [`LONGER_ON_RADEON`].
+    Plain,
+    /// Those and [`RAYS_LONGER_ON_RADEON`].
+    Rays,
+}
+
+fn leave_longer_of(asked: Option<&str>) -> LeaveLonger {
+    match asked.map(|v| xiaohu_core::switch::unquoted(v).to_ascii_lowercase()).as_deref() {
+        Some("rays") => LeaveLonger::Rays,
+        Some("1" | "on" | "true" | "yes") => LeaveLonger::Plain,
+        _ => LeaveLonger::None,
+    }
+}
+
+fn left_out_as_longer(hash: &str, leave: LeaveLonger) -> bool {
+    let of = |list: &[&str]| list.binary_search(&hash).is_ok();
+    match leave {
+        LeaveLonger::None => false,
+        LeaveLonger::Plain => of(&LONGER_ON_RADEON),
+        LeaveLonger::Rays => of(&LONGER_ON_RADEON) || of(&RAYS_LONGER_ON_RADEON),
+    }
+}
+
+/// [`LeaveLonger`] of this run. Asks the adapter itself, as [`ray_bins_translated`] does.
+fn leave_longer() -> LeaveLonger {
+    static ASKED: OnceLock<LeaveLonger> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let said = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let asked = said("XIAOHU_REPLACE_LEAVE_LONGER").or_else(|| said("VICTORY_REPLACE_LEAVE_LONGER"));
+        let leave = leave_longer_of(asked.as_deref());
+        if leave == LeaveLonger::None || rules_vendor() != Some(crate::antilag2::PCI_VENDOR_AMD) {
+            return LeaveLonger::None;
+        }
+        tracing::info!(
+            ?leave,
+            plain = LONGER_ON_RADEON.len(),
+            rays = RAYS_LONGER_ON_RADEON.len(),
+            "shader replacements: those longer in a Radeon's code than the translations are left out \
+             (XIAOHU_REPLACE_LEAVE_LONGER)"
+        );
+        leave
+    });
+    // (with waves of 32 lanes a translation is two halves that meet, which these were written against)
+    if xiaohu_shader::emit::host_uses_wave32() { LeaveLonger::None } else { asked }
+}
+
 /// [`resolve_kept_file`], but none for a program whose translation gives the better picture on
-/// this card ([`HALF_TILES`]), or is asked for ([`RIGID_PLANTS`]), or gives the same one sooner
-/// ([`SLOWER_THAN_TRANSLATED`]).
+/// this card ([`HALF_TILES`]), or is asked for ([`RIGID_PLANTS`], [`GROUND_PLANTS`],
+/// [`BONED_THINGS`]), or gives the same one sooner ([`SLOWER_THAN_TRANSLATED`]).
 fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool) -> Option<&'a File> {
     if (RIGID_PLANTS.contains(&hash) && !rigid_plants_replaced())
+        || (GROUND_PLANTS.contains(&hash) && !ground_plants_replaced())
+        || (BONED_THINGS.contains(&hash) && !boned_things_replaced())
         || left_out_for_half_tiles(hash, whole_tiles_translated())
         || left_out_as_slower(hash, slow_ones_translated())
+        || left_out_alone(hash, pair_foliage_asked() && pair_halves_enabled())
+        || left_out_as_longer(hash, leave_longer())
     {
         return None;
     }
@@ -2415,6 +2819,10 @@ fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool)
     if pair_halves_enabled() && kept.pair_halves.is_some() {
         return Some(kept);
     }
+    // The same for `crate::pair_pack`.
+    if crate::pair_pack::wanted() && kept.pair_pack.is_some() {
+        return Some(kept);
+    }
     // (attached only with [`list_words_enabled`], and to the ordinary builds)
     Some(kept.list_words.as_deref().unwrap_or(kept))
 }
@@ -2431,7 +2839,9 @@ fn resolve_kept_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: 
         MakerBuild::Ordinary => base,
         MakerBuild::Portable => portable_file(hash, stage)?,
     };
+    // (a longer memory of the indirect light, where the player asks for it, goes before)
     if xiaohu_shader::emit::amd_fast_float() != 0
+        && base.gi_hold.is_none()
         && let Some(own) = base.radeon.as_deref()
     {
         if log_decision {
@@ -3183,9 +3593,15 @@ fn read_with_candidates_checked(
             base.group_vote = votes;
         }
     }
-    if pair_halves_asked() {
+    if pairs_asked() {
         for base in files.values_mut() {
             attach_pairs(dir, base, bundled, manifest, &mut refused);
+        }
+    }
+    if crate::pair_pack::wanted() {
+        for base in files.values_mut() {
+            let packed = sidecar_build(PAIR_PACK_SUBDIR, dir, base, bundled, manifest, &mut refused);
+            base.pair_pack = packed;
         }
     }
     // A wide variant inherits the portable file's interface and structure views.
@@ -3365,8 +3781,12 @@ fn read_with_candidates_checked(
                         }
                         wide.group_vote = votes;
                     }
-                    if pair_halves_asked() {
+                    if pairs_asked() {
                         attach_pairs(&wide_dir, &mut wide, bundled, manifest, &mut refused);
+                    }
+                    if crate::pair_pack::wanted() {
+                        let packed = sidecar_build(PAIR_PACK_SUBDIR, &wide_dir, &wide, bundled, manifest, &mut refused);
+                        wide.pair_pack = packed;
                     }
                     file.wide = Some(Box::new(wide));
                 }
@@ -3750,6 +4170,33 @@ fn load_checked(
     bundled: bool,
     manifest: Option<ExpectedManifest<'_>>,
 ) -> Result<((String, &'static str), File), String> {
+    let (key, mut file) = load_one(path, bundled, manifest)?;
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name())
+        && wide_loads_take(wide_loads(), &key.0, dir)
+    {
+        let wide = dir.join(WIDE_LOADS_SUBDIR).join(name);
+        if wide.is_file() {
+            match load_one(&wide, bundled, manifest) {
+                Ok((_, wide)) => {
+                    file.ordinary = Some(std::mem::replace(&mut file.bytes, wide.bytes));
+                    file.bindings = wide.bindings;
+                    file.digest_set = wide.digest_set;
+                }
+                Err(why) => {
+                    tracing::warn!(file = %wide.display(), "wide shader replacement refused: {why}; the ordinary one is used");
+                }
+            }
+        }
+    }
+    Ok((key, file))
+}
+
+/// The file at `path` alone.
+fn load_one(
+    path: &Path,
+    bundled: bool,
+    manifest: Option<ExpectedManifest<'_>>,
+) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
@@ -3779,6 +4226,7 @@ fn load_checked(
         bytes,
         digest_set,
         bindings,
+        ordinary: None,
         views: Vec::new(),
         heap: false,
         interface: None,
@@ -3799,6 +4247,7 @@ fn load_checked(
         group_vote: None,
         vote: false,
         pair_halves: None,
+        pair_pack: None,
         wide: None,
         intel: None,
     };
@@ -4053,7 +4502,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader, console_layout: boo
         );
         file = self::file(hash, stage)?;
     }
-    let undeclared = file.bindings.iter().find_map(|b| {
+    if file.takes_heap_views() && !with.root_srvs.contains(&SLOT_HEAP_VIEWS) {
+        with.root_srvs.push(SLOT_HEAP_VIEWS);
+    }
+    let undeclared = file.bindings.iter().filter(|b| !b.is_heap_views()).find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
     });
@@ -4284,6 +4736,7 @@ pub fn heap_structures(hash: &str) -> bool {
 fn hash_files_with_resolver<'a>(
     map: &'a HashMap<(ReplacementHash, &'static str), File>,
     hw_rt: bool,
+    ordinary: bool,
     mut resolve: impl FnMut(&str, &str, &'a File) -> Option<&'a File>,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -4303,8 +4756,9 @@ fn hash_files_with_resolver<'a>(
         h.update(b":");
         h.update(stage.as_bytes());
         h.update(b"\0");
-        h.update(&(file.bytes.len() as u64).to_le_bytes());
-        h.update(&file.bytes);
+        let bytes = file.ordinary.as_ref().filter(|_| ordinary).unwrap_or(&file.bytes);
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
         h.update(&[u8::from(file.heap), u8::from(file.interface.is_some())]);
         if let Some(words) = &file.words {
             h.update(format!("{words:?}").as_bytes());
@@ -4338,9 +4792,10 @@ fn hash_files_with_guard(
     map: &HashMap<(ReplacementHash, &'static str), File>,
     hw_rt: bool,
     guard: bool,
+    ordinary: bool,
     resolve: Resolve,
 ) -> [u8; 32] {
-    hash_files_with_resolver(map, hw_rt, |hash, stage, base| {
+    hash_files_with_resolver(map, hw_rt, ordinary, |hash, stage, base| {
         let base = host_build(hash, base, guard)?;
         let variant = select_heap_variant(base)?;
         resolve(hash, stage, variant, false)
@@ -4348,7 +4803,7 @@ fn hash_files_with_guard(
 }
 
 fn hash_files(map: &HashMap<(ReplacementHash, &'static str), File>, hw_rt: bool) -> [u8; 32] {
-    hash_files_with_guard(map, hw_rt, committed_guard(), resolve_file)
+    hash_files_with_guard(map, hw_rt, committed_guard(), false, resolve_file)
 }
 
 /// Deterministic 32-byte digest of all active replacement shaders for a given
@@ -4362,7 +4817,8 @@ fn hash_files(map: &HashMap<(ReplacementHash, &'static str), File>, hw_rt: bool)
 pub fn digest_for_hw_rt_with_guard(hw_rt: bool, guard: bool) -> [u8; 32] {
     let _ = open();
     crate::descriptor::host::probe_view_limit();
-    hash_files_with_guard(files(), hw_rt, guard, resolve_kept_file)
+    // (nor for the wide builds of a run that takes them: the ordinary files count here)
+    hash_files_with_guard(files(), hw_rt, guard, true, resolve_kept_file)
 }
 
 /// What the `.words` files and the `list-words/` builds beside the loaded replacements hold, whether
@@ -4886,9 +5342,11 @@ mod tests {
     #[test]
     fn no_mesh_replacement_divides_inside_a_branch() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-        for hash in RIGID_PLANTS {
+        for hash in RIGID_PLANTS.into_iter().chain(GROUND_PLANTS).chain(BONED_THINGS) {
             assert!(NVIDIA_ONLY.contains(&hash), "{hash} is a replacement of ours");
         }
+        let ground = std::fs::read_to_string(dir.join("ground_plants.hlsli")).unwrap();
+        assert!(ground.contains("inst = slotAt / pieces, piece = slotAt - inst * pieces;"), "for every thread");
         for file in ["foliage_mesh_common.hlsli", "gbuf_foliage_mesh_common.hlsli", "foliage_mesh_short.hlsli"] {
             let text = std::fs::read_to_string(dir.join(file)).expect(file);
             let [whole, rest] = ["linearIdx / divisor", "linearIdx % divisor"].map(|division| {
@@ -5098,7 +5556,7 @@ mod tests {
         let loaded = read(&dir).expect("shader-replace folder should read cleanly");
         let added_refused = REFUSED.load(Relaxed) - before_refused;
         assert_eq!(added_refused, 0, "expected 0 refused replacement shader files");
-        assert_eq!(loaded.len(), 130, "expected all 130 compiled replacement shaders");
+        assert_eq!(loaded.len(), 135, "expected all 135 compiled replacement shaders");
         assert_eq!(loaded.values().filter(|f| !f.views.is_empty()).count(), 64);
         assert_eq!(loaded.values().filter(|f| f.interface.is_some()).count(), 6);
         for ((hash, stage), f) in &loaded {
@@ -5119,6 +5577,7 @@ mod tests {
             path: PathBuf::from("0123456789abcdef.compute.dxil"),
             bytes: vec![1, 2, 3, 4],
             digest_set: false,
+            ordinary: None,
             bindings: Vec::new(),
             views: Vec::new(),
             heap: false,
@@ -5140,6 +5599,7 @@ mod tests {
         group_vote: None,
         vote: false,
         pair_halves: None,
+        pair_pack: None,
             wide: None,
             intel: None,
         };
@@ -5351,6 +5811,7 @@ mod tests {
             path: PathBuf::from("nvidia-od/191ecaed66eea3b1.compute.dxil"),
             bytes: vec![9, 8, 7, 6, 5],
             digest_set: false,
+            ordinary: None,
             bindings: Vec::new(),
             views: Vec::new(),
             heap: false,
@@ -5372,6 +5833,7 @@ mod tests {
         group_vote: None,
         vote: false,
         pair_halves: None,
+        pair_pack: None,
             wide: None,
             intel: None,
         };
@@ -5379,6 +5841,7 @@ mod tests {
             path: PathBuf::from("nvidia-small/191ecaed66eea3b1.compute.dxil"),
             bytes: vec![4, 3, 2, 1],
             digest_set: false,
+            ordinary: None,
             bindings: Vec::new(),
             views: Vec::new(),
             heap: false,
@@ -5400,6 +5863,7 @@ mod tests {
         group_vote: None,
         vote: false,
         pair_halves: None,
+        pair_pack: None,
             wide: None,
             intel: None,
         };
@@ -5407,6 +5871,7 @@ mod tests {
             path: PathBuf::from("191ecaed66eea3b1.compute.dxil"),
             bytes: vec![1, 2, 3, 4],
             digest_set: false,
+            ordinary: None,
             bindings: Vec::new(),
             views: Vec::new(),
             heap: false,
@@ -5428,16 +5893,17 @@ mod tests {
         group_vote: None,
         vote: false,
         pair_halves: None,
+        pair_pack: None,
             wide: None,
             intel: None,
         };
         let mut m = HashMap::new();
         m.insert((ReplacementHash::parse(NVIDIA_616_OOM_HASH).unwrap(), NVIDIA_616_OOM_STAGE), o3);
 
-        let d_o3 = hash_files_with_resolver(&m, false, |_, _, f| Some(f));
-        let d_small = hash_files_with_resolver(&m, false, |_, _, f| f.small.as_deref());
-        let d_od = hash_files_with_resolver(&m, false, |_, _, f| f.od.as_deref());
-        let d_skip = hash_files_with_resolver(&m, false, |_, _, _| None);
+        let d_o3 = hash_files_with_resolver(&m, false, false, |_, _, f| Some(f));
+        let d_small = hash_files_with_resolver(&m, false, false, |_, _, f| f.small.as_deref());
+        let d_od = hash_files_with_resolver(&m, false, false, |_, _, f| f.od.as_deref());
+        let d_skip = hash_files_with_resolver(&m, false, false, |_, _, _| None);
         assert_ne!(d_o3, d_small);
         assert_ne!(d_o3, d_od);
         assert_ne!(d_o3, d_skip);
@@ -5467,6 +5933,7 @@ mod tests {
             path: PathBuf::from(name),
             bytes,
             digest_set: false,
+            ordinary: None,
             bindings: Vec::new(),
             views: Vec::new(),
             heap: false,
@@ -5488,6 +5955,7 @@ mod tests {
         group_vote: None,
         vote: false,
         pair_halves: None,
+        pair_pack: None,
             wide: None,
             intel: None,
         };
@@ -5496,9 +5964,9 @@ mod tests {
         o3.structured = Some(Box::new(leaf("nvidia-structured/191ecaed66eea3b1.compute.dxil", vec![9, 9, 9, 9])));
         let mut m = HashMap::new();
         m.insert((ReplacementHash::parse(NVIDIA_616_OOM_HASH).unwrap(), NVIDIA_616_OOM_STAGE), o3);
-        let d_o3 = hash_files_with_resolver(&m, false, |_, _, f| Some(f));
-        let d_small = hash_files_with_resolver(&m, false, |_, _, f| f.small.as_deref());
-        let d_structured = hash_files_with_resolver(&m, false, |_, _, f| f.structured.as_deref());
+        let d_o3 = hash_files_with_resolver(&m, false, false, |_, _, f| Some(f));
+        let d_small = hash_files_with_resolver(&m, false, false, |_, _, f| f.small.as_deref());
+        let d_structured = hash_files_with_resolver(&m, false, false, |_, _, f| f.structured.as_deref());
         assert_ne!(d_structured, d_o3);
         assert_ne!(d_structured, d_small);
     }
@@ -5509,6 +5977,7 @@ mod tests {
             path: PathBuf::from("heap-2097152/nvidia-od/191ecaed66eea3b1.compute.dxil"),
             bytes: vec![20, 21, 22, 23],
             digest_set: false,
+            ordinary: None,
             bindings: Vec::new(),
             views: Vec::new(),
             heap: false,
@@ -5530,6 +5999,7 @@ mod tests {
         group_vote: None,
         vote: false,
         pair_halves: None,
+        pair_pack: None,
             wide: None,
             intel: None,
         };
@@ -5537,6 +6007,7 @@ mod tests {
             path: PathBuf::from("heap-2097152/nvidia-small/191ecaed66eea3b1.compute.dxil"),
             bytes: vec![30, 31, 32, 33],
             digest_set: false,
+            ordinary: None,
             bindings: Vec::new(),
             views: Vec::new(),
             heap: false,
@@ -5558,6 +6029,7 @@ mod tests {
         group_vote: None,
         vote: false,
         pair_halves: None,
+        pair_pack: None,
             wide: None,
             intel: None,
         };
@@ -5565,6 +6037,7 @@ mod tests {
             path: PathBuf::from("heap-2097152/191ecaed66eea3b1.compute.dxil"),
             bytes: vec![10, 11, 12, 13],
             digest_set: false,
+            ordinary: None,
             bindings: Vec::new(),
             views: Vec::new(),
             heap: false,
@@ -5586,6 +6059,7 @@ mod tests {
         group_vote: None,
         vote: false,
         pair_halves: None,
+        pair_pack: None,
             wide: None,
             intel: None,
         };
@@ -5601,6 +6075,7 @@ mod tests {
             path: PathBuf::from("191ecaed66eea3b1.compute.dxil"),
             bytes: vec![1, 2, 3, 4],
             digest_set: false,
+            ordinary: None,
             bindings: Vec::new(),
             views: Vec::new(),
             heap: false,
@@ -5622,18 +6097,19 @@ mod tests {
         group_vote: None,
         vote: false,
         pair_halves: None,
+        pair_pack: None,
             wide: Some(Box::new(wide)),
             intel: None,
         };
         let mut m = HashMap::new();
         m.insert((ReplacementHash::parse(NVIDIA_616_OOM_HASH).unwrap(), NVIDIA_616_OOM_STAGE), portable);
 
-        let d_portable = hash_files_with_resolver(&m, false, |_, _, f| Some(f));
-        let d_wide = hash_files_with_resolver(&m, false, |_, _, f| f.wide.as_deref());
-        let d_wide_od = hash_files_with_resolver(&m, false, |_, _, f| {
+        let d_portable = hash_files_with_resolver(&m, false, false, |_, _, f| Some(f));
+        let d_wide = hash_files_with_resolver(&m, false, false, |_, _, f| f.wide.as_deref());
+        let d_wide_od = hash_files_with_resolver(&m, false, false, |_, _, f| {
             f.wide.as_deref().and_then(|w| w.od.as_deref())
         });
-        let d_wide_small = hash_files_with_resolver(&m, false, |_, _, f| {
+        let d_wide_small = hash_files_with_resolver(&m, false, false, |_, _, f| {
             f.wide.as_deref().and_then(|w| w.small.as_deref())
         });
         assert_ne!(d_portable, d_wide);
@@ -6085,6 +6561,7 @@ mod env_tests {
                 path: std::path::PathBuf::from("member.dxil"),
                 bytes: Vec::new(),
                 digest_set: false,
+                ordinary: None,
                 bindings: Vec::new(),
                 views: Vec::new(),
                 heap: false,
@@ -6106,6 +6583,7 @@ mod env_tests {
                 group_vote: None,
                 vote: false,
                 pair_halves: None,
+                pair_pack: None,
                 wide: None,
                 intel: None,
             }
@@ -6398,6 +6876,7 @@ mod env_tests {
                 path: std::path::PathBuf::from("x.dxil"),
                 bytes: bytes.to_vec(),
                 digest_set: false,
+                ordinary: None,
                 bindings: Vec::new(),
                 views: Vec::new(),
                 heap: false,
@@ -6419,6 +6898,7 @@ mod env_tests {
         vote: false,
                 short_chain: None,
                 pair_halves: pair.map(|p| Box::new(file(p, None))),
+                pair_pack: None,
                 wide: None,
                 intel: None,
             }
@@ -6432,8 +6912,24 @@ mod env_tests {
         assert!(super::pair_of((&mesh, &[1]), (&pixel, &[9])).is_none(), "the translation's code");
     }
 
+    /// Each of the two switches has a say over its own pairs alone.
+    #[test]
+    fn a_pair_build_goes_by_its_own_switch() {
+        let wanted = |name: &str, halves, foliage| super::pair_wanted(std::path::Path::new(name), halves, foliage);
+        for hash in super::PAIR_FOLIAGE {
+            for name in [format!("x/{hash}.mesh.dxil"), format!("heap-2097152/{hash}.pixel.dxil")] {
+                assert!(wanted(&name, false, true) && !wanted(&name, true, false), "{name}");
+            }
+        }
+        for name in ["18bbb989c875c8fb.mesh.dxil", "2af15279e972b948.pixel.dxil"] {
+            assert!(wanted(name, true, false) && !wanted(name, false, true), "{name}");
+        }
+        assert!(super::left_out_alone(super::PAIR_ONLY, false) && !super::left_out_alone(super::PAIR_ONLY, true));
+        assert!(!super::left_out_alone("64ea0f3428db6a24", false), "a replacement of its own");
+    }
+
     /// The sources that name the pair's define: two mesh programs and the one pixel program that
-    /// takes what they send.
+    /// takes what they send, and the foliage's four mesh and five pixel programs.
     #[test]
     fn pair_builds_are_two_mesh_programs_and_their_pixel_program() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
@@ -6447,9 +6943,15 @@ mod env_tests {
             found.sort();
             found
         };
+        let of_foliage = |n: &String| super::PAIR_FOLIAGE.iter().any(|h| n.starts_with(h));
         let meshes = ["18bbb989c875c8fb.mesh.hlsl", "fd08d25a8c755b78.mesh.hlsl"];
-        assert_eq!(named("XIAOHU_PAIR_HALVES"), [meshes[0], "2af15279e972b948.pixel.hlsl", meshes[1]]);
-        assert_eq!(named("XIAOHU_SHORT_PAIR"), meshes);
+        let (foliage, world): (Vec<_>, Vec<_>) = named("XIAOHU_PAIR_HALVES").into_iter().partition(of_foliage);
+        assert_eq!(world, [meshes[0], "2af15279e972b948.pixel.hlsl", meshes[1]]);
+        assert_eq!(foliage.len(), super::PAIR_FOLIAGE.len());
+        assert_eq!(foliage.iter().filter(|n| n.ends_with(".mesh.hlsl")).count(), 4);
+        let (foliage, world): (Vec<_>, Vec<_>) = named("XIAOHU_SHORT_PAIR").into_iter().partition(of_foliage);
+        assert_eq!(world, meshes);
+        assert_eq!(foliage, ["89a622617919c92a.mesh.hlsl", "adc5c689b0552cc2.mesh.hlsl"]);
     }
 
     /// The four programs that have such a build name its define themselves (the build looks in the
@@ -6513,6 +7015,21 @@ mod env_tests {
         assert_eq!(super::folder_identity_with(&tmp, false), before);
     }
 
+    #[test]
+    fn what_is_longer_on_a_radeon_is_left_out_as_asked() {
+        use super::{LONGER_ON_RADEON, LeaveLonger, RAYS_LONGER_ON_RADEON, leave_longer_of, left_out_as_longer};
+        for off in [None, Some("0"), Some("off"), Some("some")] {
+            assert_eq!(leave_longer_of(off), LeaveLonger::None, "{off:?}");
+        }
+        assert_eq!((leave_longer_of(Some("1")), leave_longer_of(Some(" Rays "))), (LeaveLonger::Plain, LeaveLonger::Rays));
+        assert!(LONGER_ON_RADEON.is_sorted() && RAYS_LONGER_ON_RADEON.is_sorted());
+        let (tiles, rays) = ("191ecaed66eea3b1", RAYS_LONGER_ON_RADEON[0]);
+        assert!(!LONGER_ON_RADEON.contains(&rays));
+        for (leave, want) in [(LeaveLonger::None, (false, false)), (LeaveLonger::Plain, (true, false)), (LeaveLonger::Rays, (true, true))] {
+            assert_eq!((left_out_as_longer(tiles, leave), left_out_as_longer(rays, leave)), want);
+        }
+    }
+
     /// Each is one of the set that may load off NVIDIA in its ordinary form.
     #[test]
     fn radeon_builds_are_of_programs_the_radeon_set_can_load() {
@@ -6531,7 +7048,7 @@ mod env_tests {
             .map(|path| path.file_name().unwrap().to_str().unwrap()[..16].to_owned())
             .collect();
         found.sort();
-        assert_eq!(found, ["2dc364df5d3278b8", "940c2635dc1312f4", "f0c91b4d2578f5bf"]);
+        assert_eq!(found, ["2dc364df5d3278b8", "34fb51b8a0312e82", "940c2635dc1312f4", "f0c91b4d2578f5bf"]);
         for hash in found {
             assert!(super::AMD_SAFE.iter().any(|&(safe, portable)| safe == hash && !portable), "{hash}");
         }
@@ -6587,12 +7104,48 @@ mod env_tests {
     }
 
     #[test]
+    fn wide_loads_are_an_nvidia_cards_own_and_only_the_proved_ones() {
+        use super::WideLoads::{All, Off, Proved};
+        let of = |asked, vendor, wine| super::wide_loads_for(asked, || Some(vendor), || wine);
+        let (nvidia, amd) = (super::NVIDIA_VENDOR_ID, 0x1002);
+        for asked in [None, Some("auto"), Some("nonsense")] {
+            assert_eq!(of(asked, nvidia, false), Proved, "{asked:?}");
+            assert_eq!(of(asked, nvidia, true), Off, "{asked:?}");
+            assert_eq!(of(asked, amd, false), Off, "{asked:?}");
+        }
+        assert_eq!(of(Some("0"), nvidia, false), Off);
+        assert_eq!(of(Some("1"), amd, true), Proved);
+        assert_eq!(of(Some("all"), amd, false), All);
+        assert!(super::WIDE_LOADS_PROVED.windows(2).all(|w| w[0] < w[1]), "in order: it is searched");
+        let from = |wide, hash, dir: &str| super::wide_loads_take(wide, hash, std::path::Path::new(dir));
+        assert!(from(Proved, "6318f669e4f17d65", "shader-replace"));
+        assert!(!from(Proved, "d4f7cbbbf181e452", "shader-replace"));
+        assert!(!from(Off, "6318f669e4f17d65", "shader-replace"));
+        for other in super::WIDE_LOADS_NOT_FROM {
+            assert!(!from(Proved, "6318f669e4f17d65", &format!("shader-replace/{other}")), "{other}");
+            assert!(!from(Proved, "6318f669e4f17d65", &format!("shader-replace/heap-2097152/{other}")), "{other}");
+        }
+        assert!(from(All, "d4f7cbbbf181e452", "shader-replace/heap-2097152/pair-pack"));
+    }
+
+    #[test]
+    fn only_the_table_over_the_whole_heap_is_taken_for_it() {
+        let table = super::Binding { kind: 4, space: super::HEAP_VIEWS_SPACE, lower: 0, upper: u32::MAX, structure: false };
+        assert!(table.is_heap_views());
+        assert!(!super::Binding { upper: 7, ..table }.is_heap_views());
+        assert!(!super::Binding { kind: 7, ..table }.is_heap_views());
+        assert!(!super::Binding { space: super::ROOT_CBV_SPACE, ..table }.is_heap_views());
+        assert!(!super::Binding { structure: true, ..table }.is_heap_views());
+    }
+
+    #[test]
     fn guarded_list_is_sorted_and_missing_guarded_build_falls_back_to_translation() {
         fn file(intel: Option<super::File>, wide: bool) -> super::File {
             super::File {
                 path: std::path::PathBuf::from("x.compute.dxil"),
                 bytes: vec![1],
                 digest_set: false,
+                ordinary: None,
                 bindings: Vec::new(),
                 views: Vec::new(),
                 heap: false,
@@ -6614,6 +7167,7 @@ mod env_tests {
                 group_vote: None,
         vote: false,
                 pair_halves: None,
+                pair_pack: None,
                 wide: wide.then(|| Box::new(file(None, false))),
                 intel: intel.map(Box::new),
             }
@@ -6665,6 +7219,7 @@ mod env_tests {
             path: std::path::PathBuf::from("group-vote/6318f669e4f17d65.pixel.dxil"),
             bytes: vec![1],
             digest_set: false,
+            ordinary: None,
             bindings: Vec::new(),
             views: Vec::new(),
             heap: false,
@@ -6686,6 +7241,7 @@ mod env_tests {
             group_vote: None,
             vote: false,
             pair_halves: None,
+            pair_pack: None,
             wide: None,
             intel: None,
         };
@@ -6707,6 +7263,7 @@ mod env_tests {
             path: std::path::PathBuf::from("x.dxil"),
             bytes: bytes.to_vec(),
             digest_set: false,
+            ordinary: None,
             bindings,
             views: Vec::new(),
             heap: false,
@@ -6728,6 +7285,7 @@ mod env_tests {
             group_vote: None,
             vote: false,
             pair_halves: pair.map(Box::new),
+            pair_pack: None,
             wide: None,
             intel: None,
         };

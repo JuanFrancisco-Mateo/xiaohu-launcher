@@ -14,6 +14,7 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`out`]: console lines that do not panic when they cannot be written.
+//! * [`own_threads`]: this process's threads, without a list of the whole PC's.
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
 //! * [`upscale`]: the render size while an upscaler answers, on the title's grid.
 
@@ -32,6 +33,7 @@ pub mod logging;
 pub mod menu_defaults;
 pub mod mod_api;
 pub mod out;
+pub mod own_threads;
 pub mod pad;
 pub mod pipeline_in_flight;
 pub mod policy;

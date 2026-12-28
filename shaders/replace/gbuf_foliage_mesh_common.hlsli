@@ -1191,6 +1191,25 @@ void eval_skin_matrix(
 
 // ---- Output Vertex Signature (10 elements / 9 registers, exact match to b0e293b1 & 47ec4323) ----
 
+#ifdef XIAOHU_PAIR_HALVES
+// 21 numbers for the 28 the pixel program reads (`foliage_pair.hlsli`): the plant's word (COLOR2) goes as
+// it is, and the place in the palette goes for the colour read from it. Only with the pixel program's own
+// XIAOHU_PAIR_HALVES build.
+struct VertexOut
+{
+    precise float4 pos          : SV_Position; // reg 0: xyzw, noperspective
+    precise float2 uv0          : TEXCOORD0;   // reg 1: xy,   linear
+    precise float  instScale    : TEXCOORD9;   // reg 1: z,    linear
+    precise float3 worldN       : TEXCOORD1;   // reg 2: xyz,  linear
+    precise float3 worldT       : TEXCOORD4;   // reg 3: xyz,  linear
+    precise float3 worldPos     : TEXCOORD3;   // reg 4: xyz,  linear
+    precise float4 prevClip     : TEXCOORD10;  // reg 5: xyzw, linear (z: read by none)
+    nointerpolation uint corner : COLOR1;      // place in the palette (22), sign of the bitangent (2), fade (8)
+    nointerpolation uint plant  : COLOR2;      // tint and scale of the tint, as in the instance
+};
+static const uint CORNER_NONE = 0x003fffffu;   // past any palette: a read gives 0; no sign, no fade
+static const uint PLANT_NONE  = 0x80000000u;   // four zeros
+#else
 struct VertexOut
 {
     precise float4 pos          : SV_Position; // reg 0: xyzw, noperspective
@@ -1204,6 +1223,7 @@ struct VertexOut
     precise float4 prevClip             : TEXCOORD10;  // reg 7: xyzw, linear
     nointerpolation precise float4 tc17 : TEXCOORD17;  // reg 8: xyzw, nointerpolation
 };
+#endif
 
 groupshared uint2 gs_waveCounts[4];
 #ifdef FOLIAGE_VOTE
@@ -1715,7 +1735,11 @@ void main(
         uint lutStr  = 256u >> lutRem;
         uint lutRows = lutW16 >> ((8u - lutRem) & 31u);
         uint lutRow  = (paletteRow >= lutRows) ? (lutRows - 1u) : paletteRow;
+#ifdef XIAOHU_PAIR_HALVES
+        uint lutPlace = min(lutRow * lutStr + lutSubIdx, CORNER_NONE);
+#else
         float4 color1 = texLut.Load(int2(int(lutRow * lutStr + lutSubIdx), 0));
+#endif
 
         float3 currBasePos = localPos;
         float3 prevBasePos = localPos;
@@ -1996,6 +2020,16 @@ void main(
         {
             VertexOut vout;
             vout.pos       = clipPos;
+#ifdef XIAOHU_PAIR_HALVES
+            vout.uv0       = uv0;
+            vout.instScale = instScale;
+            vout.worldN    = worldN;
+            vout.worldT    = worldT;
+            vout.worldPos  = currWorld;
+            vout.prevClip  = prevClipOut;
+            vout.corner    = lutPlace | (bitanSign < 0.0f ? 0x00800000u : 0x00400000u) | (((instPack >> 16u) & 0xffu) << 24u);
+            vout.plant     = instColorPacked;
+#else
             vout.color1    = color1;
             vout.uv0       = uv0;
             vout.instScale = instScale;
@@ -2005,17 +2039,26 @@ void main(
             vout.color2    = float4(instTint, instAlphaScale);
             vout.prevClip  = prevClipOut;
             vout.tc17      = float4(instFade, float(instIdx), instWindFlag, instSeedF);
+#endif
             verts[gtid] = vout;
         }
         else if (gtid < emitVerts)
         {
             VertexOut zout = (VertexOut)0;
+#ifdef XIAOHU_PAIR_HALVES
+            zout.corner = CORNER_NONE;
+            zout.plant  = PLANT_NONE;
+#endif
             verts[gtid] = zout;
         }
     }
     else if (gtid < emitVerts)
     {
         VertexOut zout = (VertexOut)0;
+#ifdef XIAOHU_PAIR_HALVES
+        zout.corner = CORNER_NONE;
+        zout.plant  = PLANT_NONE;
+#endif
         if (waveValid && (gtid < waveVerts))
         {
 #if GBUF_FOLIAGE_SKINNED

@@ -1,5 +1,7 @@
 //! Room on cards of 6 and 8 GB, all of it behind one switch:
 //! `XIAOHU_SMALL_CARD_ROOM=1` (alias `VICTORY_SMALL_CARD_ROOM`), off until its run.
+//! One part is on there by itself, as it takes nothing from anybody: no second copy
+//! of a depth texture before a shader writes one ([`BY_ITSELF`]). `0` leaves it out too.
 //!
 //! What it goes by, counted in players' logs of two such cards (an RTX 5060 and an
 //! RTX 3070, 3,300 looks of 5 s in the world) and in runs of a larger card told to
@@ -63,12 +65,15 @@ const SETS: [(&str, For); 8] = [
     ("XIAOHU_STREAM_ELASTIC", For::All),
 ];
 
+/// What such a card gets where nobody has said a word about the switch.
+const BY_ITSELF: [&str; 1] = ["XIAOHU_LAZY_DEPTH_TWINS"];
+
 /// `name` without its `XIAOHU_`, as [`said`] takes it.
 fn short(name: &str) -> &str {
     name.trim_start_matches("XIAOHU_")
 }
 
-/// What this start sets, as (name, value): nothing without the switch, on another
+/// What this start sets, as (name, value): [`BY_ITSELF`] without the switch, nothing on another
 /// card (`own_mb` of its own memory, 0 where that is not to count) or on graphics
 /// `built_in` to the processor. `set`: what the start has set itself so far.
 fn sets_for(
@@ -78,10 +83,12 @@ fn sets_for(
     built_in: bool,
     nvidia: bool,
 ) -> Vec<(String, String)> {
-    if !said(env, short(SWITCH)).is_some_and(is_on) || !CARDS_MB.contains(&own_mb) || built_in {
+    let asked = said(env, short(SWITCH)).map(is_on);
+    if asked == Some(false) || !CARDS_MB.contains(&own_mb) || built_in {
         return Vec::new();
     }
     SETS.iter()
+        .filter(|(name, _)| asked == Some(true) || BY_ITSELF.contains(name))
         .filter(|(_, cards)| *cards == For::All || nvidia)
         .filter(|(name, _)| said(env, short(name)).is_none() && !set.iter().any(|(s, _)| s == name))
         .map(|(name, _)| ((*name).to_owned(), "1".to_owned()))
@@ -135,12 +142,24 @@ mod tests {
             assert_eq!(names(&on, mb, false, true), "", "{mb}");
         }
         assert_eq!(names(&on, 6_144, true, false), "");
-        for off in [vec![], vec![("XIAOHU_SMALL_CARD_ROOM", "0")], vec![("XIAOHU_SMALL_CARD_ROOM", "")]] {
-            assert_eq!(names(&off, 7_895, false, true), "", "{off:?}");
-        }
+        assert_eq!(names(&[("XIAOHU_SMALL_CARD_ROOM", "0")], 7_895, false, true), "");
         // The name asked for first counts.
         let both = [("XIAOHU_SMALL_CARD_ROOM", "off"), ("VICTORY_SMALL_CARD_ROOM", "1")];
         assert_eq!(names(&both, 7_895, false, true), "");
+    }
+
+    #[test]
+    fn a_small_card_gets_one_part_by_itself() {
+        for unsaid in [vec![], vec![("XIAOHU_SMALL_CARD_ROOM", "")]] {
+            assert_eq!(names(&unsaid, 7_895, false, true), "LAZY_DEPTH_TWINS");
+            assert_eq!(names(&unsaid, 8_176, false, false), "LAZY_DEPTH_TWINS");
+            for mb in [4_096, 10_053, 12_010, 0] {
+                assert_eq!(names(&unsaid, mb, false, true), "", "{mb}");
+            }
+            assert_eq!(names(&unsaid, 6_144, true, false), "", "in the processor");
+        }
+        assert_eq!(names(&[("XIAOHU_LAZY_DEPTH_TWINS", "0")], 7_895, false, true), "");
+        assert!(BY_ITSELF.iter().all(|name| SETS.iter().any(|(set, _)| set == name)));
     }
 
     #[test]

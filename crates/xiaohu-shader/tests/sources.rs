@@ -66,10 +66,12 @@ const SCOPED: &[&str] = &[
 const AUX: &[&str] = &[
     "accesses.rs",
     "emit/bary_gs.rs",
+    "emit/bitcode/links.rs",
     "emit/buffer_tests.rs",
     "emit/host.rs",
     "emit/loop_exit_tests.rs",
     "emit/lower_tests.rs",
+    "emit/pair_pack.rs",
     "emit/rayquery_tests.rs",
     "emit/rect.rs",
     "emit/sampler_tests.rs",
@@ -389,7 +391,9 @@ fn manifest_sources_covers_every_non_test_and_data_file_once() {
             .to_string_lossy()
             .replace('\\', "/");
         let listed = manifest.iter().any(|s| *s == text);
-        if AUX.contains(&name.as_str()) && name != "emit/rect.rs" && name != "emit/bary_gs.rs" {
+        // Outside a translation, but what they make is in pipelines kept on disk.
+        let makes = ["emit/rect.rs", "emit/bary_gs.rs", "emit/pair_pack.rs", "emit/bitcode/links.rs"];
+        if AUX.contains(&name.as_str()) && !makes.contains(&name.as_str()) {
             assert!(
                 !listed,
                 "{name}: auxiliary file should not be in `manifest_sources`"

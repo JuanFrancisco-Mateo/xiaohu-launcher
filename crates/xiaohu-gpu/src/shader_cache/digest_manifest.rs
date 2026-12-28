@@ -501,6 +501,8 @@ pub fn sources_digest_of_tree(root: &Path) -> Result<[u8; 32], String> {
         .and_then(|(_, rest)| rest.split_once(']'))
         .map(|(list, _)| list)
         .ok_or("no `sources()` list in that release's lib.rs")?;
+    // (the list has comments between its files)
+    let list: String = list.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
     let mut texts = Vec::new();
     for item in list.split(',').map(str::trim).filter(|i| !i.is_empty()) {
         let name = item
@@ -524,8 +526,7 @@ pub fn sources_digest_of_tree(root: &Path) -> Result<[u8; 32], String> {
             return Err(format!("that release has another {name}: its cache keys cannot be made here"));
         }
     }
-    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-    Ok(super::sources_digest_from(super::key_sources_of(&texts).iter().map(|s| &**s)))
+    Ok(super::sources_digest_from(texts.iter().map(String::as_str)))
 }
 
 #[allow(clippy::too_many_arguments)]

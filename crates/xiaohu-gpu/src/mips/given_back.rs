@@ -19,7 +19,8 @@
 //! nothing of a handle it gave back.
 //!
 //! What it costs the title is counted and said once a minute, also with the
-//! switch off: the longest of one frame is the number that decides.
+//! switch off. On by itself since a walk of 28 Dec 2026: the title's threads
+//! spent 236 ms a minute on it without the switch and 3 with it.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -41,7 +42,7 @@ const SAID_EVERY_MS: u64 = 60_000;
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = xiaohu_core::switch::on_either(SWITCH, ALIAS);
+        let on = xiaohu_core::switch::asked_either(SWITCH, ALIAS).unwrap_or(true);
         if on {
             tracing::info!("mips: textures the title gives back are let go by a thread of ours ({SWITCH})");
         }

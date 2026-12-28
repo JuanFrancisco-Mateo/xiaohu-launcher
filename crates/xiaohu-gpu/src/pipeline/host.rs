@@ -2217,6 +2217,8 @@ fn root_for_stages(
                     let static_scratch = !uav
                         && slot == xiaohu_shader::emit::SLOT_TABLES
                         && static_scratch_srv();
+                    // The whole bound view heap, which the title writes while lists are recorded.
+                    let heap_views = !uav && slot == crate::shader_replace::SLOT_HEAP_VIEWS;
                     let range_idx = ranges.len();
                     ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                         RangeType: if uav {
@@ -2224,9 +2226,13 @@ fn root_for_stages(
                         } else {
                             D3D12_DESCRIPTOR_RANGE_TYPE_SRV
                         },
-                        NumDescriptors: 1,
-                        BaseShaderRegister: u32::from(slot),
-                        RegisterSpace: ROOT_CBV_SPACE,
+                        NumDescriptors: if heap_views { u32::MAX } else { 1 },
+                        BaseShaderRegister: if heap_views { 0 } else { u32::from(slot) },
+                        RegisterSpace: if heap_views {
+                            crate::shader_replace::HEAP_VIEWS_SPACE
+                        } else {
+                            ROOT_CBV_SPACE
+                        },
                         Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
                             | if static_scratch {
                                 D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
@@ -2395,7 +2401,10 @@ fn root_for_stages(
     // (Named by the codes `HostPipeline::build_once` takes.)
     let pair = match (stage_kind, stages, &code0, &code1) {
         (STAGE_KIND_MESH, [ms, ps], Some(mc), Some(pc)) => {
-            crate::shader_replace::pair_halves((&*ms.0.hash, &mc[..]), (&*ps.0.hash, &pc[..]))
+            crate::shader_replace::pair_halves((&*ms.0.hash, &mc[..]), (&*ps.0.hash, &pc[..])).or_else(|| {
+                let lean = |i: usize| leans.get(i).copied().unwrap_or(false);
+                crate::pair_pack::pair((&**ms.0, ms.3, ms.2 || lean(0), mc), (&**ps.0, ps.3, ps.2 || lean(1), pc))
+            })
         }
         _ => None,
     };
@@ -2463,7 +2472,7 @@ pub(crate) fn stage_root_dwords(host: &xiaohu_shader::emit::HostShader) -> u32 {
     dwords = dwords.saturating_add((host.promoted_cbvs.len() as u32).saturating_mul(2));
     dwords = dwords.saturating_add(host.promoted_srvs.len() as u32);
     for &slot in &host.root_srvs {
-        dwords = dwords.saturating_add(if slot == xiaohu_shader::emit::SLOT_TABLES { 1 } else { 2 });
+        dwords = dwords.saturating_add(if tabled(D3D12_ROOT_PARAMETER_TYPE_SRV, slot) { 1 } else { 2 });
     }
     for &slot in &host.root_uavs {
         let root_desc = slot == xiaohu_shader::emit::SLOT_FAULTS
@@ -2859,7 +2868,12 @@ impl HostPipeline {
         keep_pso: bool,
     ) -> (Option<HostPipeline>, bool, Option<ID3D12PipelineState>) {
         let mut refused = false;
-        let made = Self::build_once(shaders, g, quad, pending_key, preload_drop, keep_pso, false, &mut refused);
+        let mut made = Self::build_once(shaders, g, quad, pending_key, preload_drop, keep_pso, false, &mut refused);
+        // Two programs made for each other (`crate::pair_pack`) go back to their ordinary code.
+        if refused && crate::pair_pack::give_up(shaders) {
+            refused = false;
+            made = Self::build_once(shaders, g, quad, pending_key, preload_drop, keep_pso, false, &mut refused);
+        }
         if !refused {
             return made;
         }
@@ -3070,9 +3084,16 @@ impl HostPipeline {
             }
         }
         // Two programs with builds that go together take both of them (as `root_for_stages` names them).
-        if let (STAGE_KIND_MESH, [ms, ps], [mc, pc]) = (stage_kind, &stages[..], &codes[..])
-            && let Some(pair) = crate::shader_replace::pair_halves((&*ms.0.hash, &mc[..]), (&*ps.0.hash, &pc[..]))
-        {
+        let pair = match (stage_kind, &stages[..], &codes[..]) {
+            (STAGE_KIND_MESH, [ms, ps], [mc, pc]) => {
+                crate::shader_replace::pair_halves((&*ms.0.hash, &mc[..]), (&*ps.0.hash, &pc[..])).or_else(|| {
+                    let lean = |i: usize| leans.get(i).copied().unwrap_or(false);
+                    crate::pair_pack::pair((&**ms.0, ms.3, ms.2 || lean(0), mc), (&**ps.0, ps.3, ps.2 || lean(1), pc))
+                })
+            }
+            _ => None,
+        };
+        if let Some(pair) = pair {
             codes = pair.into();
         }
         let code = |i: usize| {
@@ -4427,7 +4448,8 @@ fn tabled(kind: D3D12_ROOT_PARAMETER_TYPE, slot: u8) -> bool {
             || slot == xiaohu_shader::emit::sites::SLOT_RT_COUNTS
             || crate::rt::is_positions_slot(slot))
     } else {
-        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == xiaohu_shader::emit::SLOT_TABLES
+        kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+            && (slot == xiaohu_shader::emit::SLOT_TABLES || slot == crate::shader_replace::SLOT_HEAP_VIEWS)
     }
 }
 

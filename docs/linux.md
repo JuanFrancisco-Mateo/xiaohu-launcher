@@ -66,7 +66,7 @@ What you set yourself always wins: in the menu (**F1**, or **View + Menu** on a 
 
 - To fill the whole screen, add `XIAOHU_RESOLUTION=1280x800`. If the game does not start with it, take the line out again.
 - Leave ray tracing and frame generation off.
-- A steady 30 looks better than an uneven 40: set the frame limit in the Deck's own menu, or add `XIAOHU_FRAME_RATE=30`.
+- A steady 30 looks better than an uneven 40: set the frame limit in the Deck's own menu, or add `XIAOHU_FRAME_RATE=30`. Where nobody chose a limit, it is 30 on a Deck.
 - If memory runs short, `XIAOHU_VIEW_HEAP=portable` saves some. The shaders are made ready again after that change.
 
 ## DLSS on NVIDIA cards

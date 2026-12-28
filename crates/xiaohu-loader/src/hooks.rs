@@ -73,6 +73,11 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         what_helps: "start again from the last save; if play.log has no line `texture records: the title's pool holds 60000`, remove XIAOHU_TEXTURE_ROOM=0 from your settings, and if it has one, add your zip-logs to a report",
     },
     KnownEnd {
+        rvas: &[0x515566b],
+        cause: "the title's pool of the things of the world that are there in full ran empty, which a crowded place with a longer draw distance or more traffic can bring about; xiaohu makes the pool twice as large (XIAOHU_OBJECT_ROOM)",
+        what_helps: "start again from the last save and lower the draw distance; if play.log has no line `things of the world: the title's pool holds 3000`, remove XIAOHU_OBJECT_ROOM=0 from your settings, and if it has one, add your zip-logs to a report",
+    },
+    KnownEnd {
         rvas: &[0xfa05d, 0xf9f58],
         cause: "the title's pool for the constants and texture tables of materials (18 MiB) had no room left, which its allocator does not check; a very long session may bring that about",
         what_helps: "start again from the last save; if it comes again, set XIAOHU_MATERIAL_POOL_MIB=64, which makes the pool larger for 46 MB more of memory and of card memory, and please add your zip-logs to a report",

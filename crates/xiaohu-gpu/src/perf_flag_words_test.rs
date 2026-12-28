@@ -398,7 +398,6 @@ fn every_switch_takes_every_documented_word() {
 /// its shipped reader says where nobody asks. The same as without it, 3.6's way.
 #[rustfmt::skip]
 const UNPROVEN: &[(&str, fn() -> bool)] = &[
-    ("XIAOHU_AMD_GUARD_WAITS", crate::amdgen::amd_guard_waits),
     ("XIAOHU_CARD_CLOCK_LEAN", crate::host::card_clock_lean),
     ("XIAOHU_CPU_TIMES_LIGHT", cpu_times_light),
     ("XIAOHU_D3D_BG_WATCH", crate::d3dbg::enabled_from_env),
@@ -416,7 +415,6 @@ const UNPROVEN: &[(&str, fn() -> bool)] = &[
     ("XIAOHU_PAGER_COMMIT_APART", crate::pager::commit_apart),
     ("XIAOHU_PIECES_MAKE_OFF_LOCK", pieces_make_off_lock),
     ("XIAOHU_PLACED_FREE_UNLOCKED", crate::pager::placed_free_unlocked),
-    ("XIAOHU_POOL_LET_GO", pool_let_go),
     ("XIAOHU_POOL_MAKE_APART", pool_make_apart),
     ("XIAOHU_POOL_RETIRE_BY_LOOK", pool_retire_by_look),
     ("XIAOHU_POOL_SLOT_MARKS", pool_slot_marks),
@@ -429,10 +427,8 @@ const UNPROVEN: &[(&str, fn() -> bool)] = &[
     ("XIAOHU_SKIP_ZEROS", skip_zeros),
     ("XIAOHU_SL_FG_ROOM", crate::cardmem::streamline_counts),
     ("XIAOHU_SL_REFLEX_FPS", crate::reflex::limits_through_streamline),
-    ("XIAOHU_STAGING_KEEP", staging_keep),
     ("XIAOHU_STAGE_RANGED_ORDERED", stage_ranged_ordered),
     ("XIAOHU_TEX_SKIP_IDLE", tex_skip_idle),
-    ("XIAOHU_UPLOAD_HEAP_HOLD", upload_heap_hold),
     ("XIAOHU_VIEW_KEEPS_TARGET", view_keeps_target),
     ("XIAOHU_WC_HEAP_APART", crate::wcdemand::apart),
     ("XIAOHU_WIDE_FADES", crate::planes::wide_fades),
@@ -445,6 +441,7 @@ const UNPROVEN: &[(&str, fn() -> bool)] = &[
 fn what_has_not_been_run_is_off_until_asked_for() {
     let on: Vec<&str> = UNPROVEN.iter().filter(|(_, read)| read()).map(|row| row.0).collect();
     assert!(on.is_empty(), "on, though nobody asks: {on:?}");
+    assert!(crate::amdgen::amd_guard_waits(), "asked only where AMD's guard is in place");
     // What is the other way round: 3.6 makes these.
     assert!(crate::mvfg::reads_bare(), "the picture without the interface, for MVFG too");
     for mb in [None, Some(4_096), Some(7_895), Some(12_010)] {
@@ -464,11 +461,14 @@ fn heap_parts_can_be_for_uploads_alone() {
 #[test]
 fn the_table_says_that_what_has_not_been_run_is_off() {
     let table = include_str!("../../../docs/environment-variables.md");
-    let others = ["XIAOHU_AMD_WHOLE_TILES", "XIAOHU_DSTORAGE_JOIN_PACKED", "XIAOHU_PASSES_ASIDE", "XIAOHU_REPLACE_LEAVE_SLOW", "XIAOHU_RT_MAX_BATCH"];
+    let others = ["XIAOHU_AMD_WHOLE_TILES", "XIAOHU_DSTORAGE_JOIN_PACKED", "XIAOHU_PASSES_ASIDE", "XIAOHU_REPLACE_LEAVE_SLOW"];
     for name in UNPROVEN.iter().map(|row| row.0).chain(others) {
         let row = table.lines().find(|line| line.starts_with(&format!("| `{name}` |"))).expect(name);
         assert_eq!(row.split(" | ").nth(2), Some("`0` (off)"), "{name}");
     }
+    // (By the card, and off again by its word: `rt.rs`, `rt_max_batch_for`.)
+    let row = table.lines().find(|line| line.starts_with("| `XIAOHU_RT_MAX_BATCH` |")).unwrap();
+    assert_eq!(row.split(" | ").nth(2), Some("`auto`"));
 }
 
 #[test]

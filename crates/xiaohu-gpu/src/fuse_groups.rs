@@ -47,7 +47,8 @@ pub(crate) const ROWS: usize = 512;
 const VIEWS: usize = 6;
 
 /// Whether the switch was on at the start (`XIAOHU_FUSE_GROUPS`, alias `VICTORY_FUSE_GROUPS`).
-/// NVIDIA cards alone: elsewhere nothing says that the front end is what the time goes to.
+/// NVIDIA's cards and AMD's: on an RTX 4070 the front end is what the time goes to, on a Radeon that
+/// is supposed and to be tried (`XIAOHU_AMD_TRY=test`). Nowhere on by itself.
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -122,7 +123,7 @@ pub(crate) fn prepare(
     root: &ID3D12RootSignature,
     ordinary: &ID3D12PipelineState,
 ) {
-    if !PROGRAMS.contains(&shader.hash_u64) || !enabled() || !xiaohu_shader::emit::host_nvidia() {
+    if !PROGRAMS.contains(&shader.hash_u64) || !enabled() || !(xiaohu_shader::emit::host_nvidia() || xiaohu_shader::emit::host_is_amd()) {
         return;
     }
     let refused = |why: &str| {

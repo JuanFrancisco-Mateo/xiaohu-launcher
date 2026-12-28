@@ -43,8 +43,8 @@ param(
     # on an RTX 40/50; 2X only), fsr4 (AMD PC FidelityFX FSR 3.1/4 upscaler + FSR 4 / FSR 3 FG; 2X only),
     # or mvfg / vfg (built-in motion-vector frame generation, 2X-4X on any GPU: NVIDIA, AMD, or Intel).
     [ValidateSet('auto', 'dlss', 'fsr', 'fsr4', 'mvfg', 'vfg')][string]$FgType = 'auto',
-    # Frame-rate cap: 0 (default) leaves the title / settings.ini default; 1..60 maps to XIAOHU_FRAME_RATE;
-    # > 60 (e.g. 120 or 1000) requests uncapped frame pacing (VICTORY_FRAME_INTERVAL_MS=0).
+    # Frame-rate cap: 0 (default) sets none, and where the player chose none either victory.exe goes by the screen
+    # (XIAOHU_FRAME_RATE_BY_SCREEN); 10..999 maps to XIAOHU_FRAME_RATE; 1000 is no cap (VICTORY_FRAME_INTERVAL_MS=0).
     [ValidateRange(0, 1000)][int]$Fps = 0,
     # -Fps also gives the title its own frame rate (VICTORY_FRAME_INTERVAL_MS), so that its simulation steps by the
     # time that passed: with only our clock faster, each frame still moved game time 1/30 s and above 30 fps the game
@@ -1369,7 +1369,7 @@ if ($checks) {
         }
         $checkLines = @(Format-LaunchChecks $readings ($FrameGen -and $effectiveFgType -notin 'fsr', 'fsr4', 'mvfg', 'vfg') $cardMB $card8On $card8How $card6On (Test-NeedsHags $gpuName $effectiveFgType))
         # For the log: what was read (0 or empty: not read).
-        $checkRead = 'ram_mb={0} commit_mb={1} card_mb={2} hags={3} battery={4} power_saver={5} cold={6}' -f $readings.RamMB, $readings.CommitMB, $cardMB, $readings.Hags, [int]$readings.OnBattery, [int]$readings.PowerSaver, $(if ($null -eq $readings.Cold) { '' } else { [int]$readings.Cold })
+        $checkRead = 'ram_mb={0} commit_mb={1} card_mb={2} hags={3} battery={4} power_saver={5} cold={6} energy_saver={7}' -f $readings.RamMB, $readings.CommitMB, $cardMB, $readings.Hags, [int]$readings.OnBattery, [int]$readings.PowerSaver, $(if ($null -eq $readings.Cold) { '' } else { [int]$readings.Cold }), [int][bool]$readings.EnergySaver
     }
     catch { }
 }

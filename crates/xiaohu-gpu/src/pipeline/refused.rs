@@ -34,7 +34,7 @@ const AT_ONCE: usize = 2;
 /// Memory Windows can still give this process, at least, for a try: what the
 /// workers ask for before they compile side by side
 /// (`super::pace_worker_compile`).
-const ROOM: u64 = 1536 << 20;
+pub(super) const ROOM: u64 = 1536 << 20;
 
 /// How many refusals and how many returns are each said in a line of their
 /// own; past it, every power of two.
@@ -250,7 +250,12 @@ fn has_room(commit: Option<u64>, card: Option<(u64, u64)>) -> bool {
 
 fn room() -> bool {
     has_room(
-        super::host_memory_status().map(|(_, _, commit)| commit),
+        // (One put off there for want of room is not kept waiting by a smaller figure here.)
+        if super::compile_room::on() {
+            super::compile_room::promised(ROOM)
+        } else {
+            super::host_memory_status().map(|(_, _, commit)| commit)
+        },
         crate::cardmem::last_used_and_budget(),
     )
 }

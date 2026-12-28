@@ -7780,6 +7780,14 @@ impl<'a> Lower<'a> {
                 // 32 lanes (a host whose waves are only 32 lanes needs no attribute).
                 s.wave_size = Some(32);
             }
+            // (A program that minds no width, on a card it was timed on: `amd_whole_waves`.)
+            if s.wave_size.is_none()
+                && !host_uses_wave32()
+                && s.threads.is_some_and(|t| t.iter().product::<u32>().is_multiple_of(64))
+                && super::amd_whole_waves(super::by_hash::current_hash())
+            {
+                s.wave_size = Some(64);
+            }
         }
         let mut no_barrier = FxSet::default();
         if let StageIo::Ms(ms) = &x.native.io {
@@ -11208,7 +11216,10 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
-        // Native clamp fast-path for med3(x, lo_const, hi_const).
+        // Native clamp fast-path for med3(x, lo_const, hi_const). To the bit on an RTX 4070 for every
+        // x, NaN and both zeros among them (10,008 cases, 11 Dec 2026), but for a bound of -0 or a
+        // denormal one: those keep the long way.
+        let plain = |k: f32| k.to_bits() == 0 || k.is_normal() || k.is_infinite();
         if host_float_bits() & 4 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
@@ -11218,8 +11229,8 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
             if let Some((v, k1, k2, x, y)) = ordered
-                && !x.is_nan()
-                && !y.is_nan()
+                && plain(x)
+                && plain(y)
             {
                 let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
                 let raised = self.binary(35, v, lo);
@@ -12679,6 +12690,11 @@ impl<'a> Lower<'a> {
             // shortcut: outputs past the cap even at the lane count are
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
+            self.s.mesh = Some(mesh);
+        } else if super::mesh_outputs_once() && mesh.max_primitives > threads {
+            // Those past the lanes only ever reach the host culled, and culling them takes a write
+            // at another lane's index, which keeps the outputs from being written once.
+            mesh.max_primitives = threads;
             self.s.mesh = Some(mesh);
         }
         let e = self.s.entry;
@@ -26149,6 +26165,27 @@ mod int_image_load_tests {
             assert_eq!(read.read(ModeIeee), Some(mode.value));
         }
         assert!(ir::without_skips(&program, true).is_none());
+    }
+
+    #[test]
+    fn the_short_clamp_leaves_out_the_bounds_a_card_may_take_otherwise() {
+        let emit = |bits: u32, body: &[u32]| {
+            let previous = super::set_test_host_float_bits(Some(bits));
+            let made = emit_image_load_cs(body);
+            super::set_test_host_float_bits(previous);
+            made
+        };
+        // v_mov_b32 v2, <bound>; v_med3_f32 v0, v1, v2, 1.0
+        let clamp = |bound: u32| {
+            let med3 = vop3(0x157, 0, 257, 258, 242);
+            [0x7E04_02FF, bound, med3[0], med3[1]]
+        };
+        for short in [0x0000_0000, 0xBF80_0000, 0x3E80_0000, 0xFF80_0000] {
+            assert_ne!(emit(4, &clamp(short)), emit(0, &clamp(short)), "{short:#010x}");
+        }
+        for long in [0x8000_0000, 0x0000_0001, 0x807F_FFFF, 0x7FC0_0000] {
+            assert_eq!(emit(4, &clamp(long)), emit(0, &clamp(long)), "{long:#010x}");
+        }
     }
 
     #[test]

@@ -84,6 +84,7 @@
 //   and site 3's nearest front t depend on that order as the console's own do.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _591;
 static bool _19957;
@@ -779,7 +780,7 @@ void comp_main()
                                         float3 rq_o = float3(_6698, _6699, _6700);
                                         float3 rq_d = float3(_830, _826, _834);
                                         float rq_tmax = asfloat(1176256512u);
-                                        if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                        if ((0.0f < rq_tmax) && ray_sound(rq_o, rq_d))
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -2497,7 +2498,7 @@ void comp_main()
                                         float3 rq_o = float3(_1243, _1244, _1245);
                                         float3 rq_d = float3(_830, _826, _834);
                                         float rq_tmax = asfloat(1176256512u);
-                                        if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                        if ((0.0f < rq_tmax) && ray_sound(rq_o, rq_d))
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -5289,7 +5290,7 @@ void comp_main()
                                             float3 rq_o = float3(_848, _851, _854);
                                             float3 rq_d = float3(_830, _826, _834);
                                             float rq_tmax = asfloat(_14404);
-                                            if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                            if ((0.0f < rq_tmax) && ray_sound(rq_o, rq_d))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;

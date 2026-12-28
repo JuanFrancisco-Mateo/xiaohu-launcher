@@ -134,6 +134,11 @@ pub(crate) fn fsr_3_by_itself() -> bool {
         }
 }
 
+/// Whether the host is a card or processor graphics of AMD's with AMD's own driver, not under Wine.
+pub(crate) fn is_windows_amd() -> bool {
+    xiaohu_shader::emit::host_is_amd() && !crate::host::on_wine()
+}
+
 /// Whether the host is an RDNA 2 card or processor graphics (RX 6000, Radeon 680M) with
 /// AMD's own driver, not under Wine.
 pub(crate) fn is_windows_rdna2() -> bool {
@@ -232,12 +237,13 @@ pub(crate) fn amd_compiler_guard() -> bool {
 /// Whether a title thread that needs a pipeline AMD's compiler has not seen
 /// leaves it to a worker, where [`amd_compiler_guard`] catches a crash in it.
 /// Asked only once that guard is in place, so on no other maker's card.
-/// `XIAOHU_AMD_GUARD_WAITS` (alias `VICTORY_AMD_GUARD_WAITS`), off until its
-/// run on such a card: the waiting thread compiles, and a crash there ends the game.
+/// `XIAOHU_AMD_GUARD_WAITS=0` (alias `VICTORY_AMD_GUARD_WAITS`): the waiting thread
+/// compiles, and a crash there ends the game. On by itself: another project's build
+/// does the same, and ran on an RX 6700 XT.
 pub(crate) fn amd_guard_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        xiaohu_core::switch::asked_either("XIAOHU_AMD_GUARD_WAITS", "VICTORY_AMD_GUARD_WAITS").unwrap_or(false)
+        xiaohu_core::switch::asked_either("XIAOHU_AMD_GUARD_WAITS", "VICTORY_AMD_GUARD_WAITS").unwrap_or(true)
     })
 }
 
@@ -299,6 +305,8 @@ pub(crate) fn log_amd_switches(is_amd: bool, device_id: u32) {
         join_edges = u8::from(xiaohu_shader::emit::amd_join_edges()),
         scalar_clamp = u8::from(xiaohu_shader::emit::amd_scalar_clamp()),
         rq_lane_guard = u8::from(xiaohu_shader::emit::amd_rq_lane_guard()),
+        lane_index = u8::from(xiaohu_shader::emit::amd_lane_index()),
+        rain_index = u8::from(xiaohu_shader::emit::amd_rain_index()),
         worker_cap = u8::from(amd_worker_cap()),
         compiler_guard = u8::from(amd_compiler_guard()),
         guard_waits = u8::from(amd_compiler_guard() && amd_guard_waits()),
@@ -325,6 +333,8 @@ pub(crate) fn active_amd_switches_summary() -> String {
         ("join_edges", xiaohu_shader::emit::amd_join_edges()),
         ("scalar_clamp", xiaohu_shader::emit::amd_scalar_clamp()),
         ("rq_lane_guard", xiaohu_shader::emit::amd_rq_lane_guard()),
+        ("lane_index", xiaohu_shader::emit::amd_lane_index()),
+        ("rain_index", xiaohu_shader::emit::amd_rain_index()),
         ("worker_cap", amd_worker_cap()),
         ("compiler_guard", amd_compiler_guard()),
         ("sampler_guard", amd_sampler_guard()),

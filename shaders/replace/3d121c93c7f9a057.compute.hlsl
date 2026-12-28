@@ -90,6 +90,7 @@
 // - Site 2: whether a triangle was committed and its t; no structure memory is read.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _400;
 
@@ -451,7 +452,7 @@ void comp_main()
                         {
                             _65[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                             float _733 = asfloat(_524);
-                            bool _767 = ((((((0.0f <= _733) && (!(isnan(_438) || isnan(_438)))) && (!(isnan(_433) || isnan(_433)))) && (!(isnan(_444) || isnan(_444)))) && (!(isnan(_662) || isnan(_662)))) && (!(isnan(_657) || isnan(_657)))) && (!(isnan(_601) || isnan(_601)));
+                            bool _767 = (0.0f <= _733) && ray_sound(float3(_438, _433, _444), float3(_662, _657, _601));
                             if (_767)
                             {
                                 RayDesc _4ident = {float3(_438, _433, _444), 0.0f, float3(_662, _657, _601), _733};
@@ -1443,7 +1444,7 @@ void comp_main()
                     {
                         _65[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                         float _2264 = asfloat(_524);
-                        bool _2281 = (((0.0f <= _2264) && (!(isnan(_438) || isnan(_438)))) && (!(isnan(_433) || isnan(_433)))) && (!(isnan(_444) || isnan(_444)));
+                        bool _2281 = (0.0f <= _2264) && ray_sound(float3(_438, _433, _444), float3(0.0f, 0.0f, 1.0f));
                         if (_2281)
                         {
                             RayDesc _5ident = {float3(_438, _433, _444), 0.0f, float3(0.0f, 0.0f, 1.0f), _2264};

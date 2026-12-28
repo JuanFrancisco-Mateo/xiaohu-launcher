@@ -66,6 +66,24 @@ pub fn shown_screen_hz() -> u32 {
     rate.map_or_else(main_screen_hz, whole_hz)
 }
 
+/// The rate of the screen the game's window is on, in Hz as it is set in Windows now, before
+/// there is a window that of the main screen; `None` where Windows does not say.
+pub fn shown_screen_rate() -> Option<f64> {
+    let window = crate::host::shown_window();
+    match monitor_refresh(window.map_or(0, |hwnd| hwnd.0 as usize)) {
+        Some(rate) => Some(f64::from(rate.num) / f64::from(rate.den.max(1))),
+        // (That one is the main screen's: a window may be on another.)
+        None if window.is_none() => Some(main_screen_hz()).filter(|&hz| hz > 1).map(|hz| f64::from(as_named(hz))),
+        None => None,
+    }
+}
+
+/// A rate of [`main_screen_hz`] as a screen is named: Windows cuts 59.94, 74.97, 119.88 and
+/// 143.86 to 59, 74, 119 and 143 there.
+fn as_named(hz: u32) -> u32 {
+    if matches!(hz, 59 | 74 | 99 | 119 | 143 | 164 | 239 | 359) { hz + 1 } else { hz }
+}
+
 fn whole_hz(rate: RefreshRate) -> u32 {
     let (num, den) = (u64::from(rate.num), u64::from(rate.den.max(1)));
     u32::try_from((num + den / 2) / den).unwrap_or(0)
@@ -74,14 +92,17 @@ fn whole_hz(rate: RefreshRate) -> u32 {
 fn monitor_device_name(hwnd: usize) -> Option<[u16; 32]> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW,
+        MonitorFromWindow,
     };
+    // (0: no window yet, the main screen.)
+    let which = if hwnd == 0 { MONITOR_DEFAULTTOPRIMARY } else { MONITOR_DEFAULTTONEAREST };
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     // SAFETY: `MONITORINFOEXW` begins with `MONITORINFO` and `cbSize` names the full struct.
     let ok = unsafe {
         GetMonitorInfoW(
-            MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST),
+            MonitorFromWindow(HWND(hwnd as *mut _), which),
             std::ptr::from_mut(&mut info).cast::<MONITORINFO>(),
         )
     };
@@ -202,5 +223,15 @@ mod tests {
         assert_eq!(validate_rational(0, 1), None);
         assert_eq!(validate_rational(60, 0), None);
         assert_eq!(validate_rational(1, 1), None);
+    }
+
+    #[test]
+    fn a_rate_cut_to_whole_hz_is_the_screens_again() {
+        for (cut, named) in [(59, 60), (74, 75), (99, 100), (119, 120), (143, 144), (164, 165), (239, 240)] {
+            assert_eq!(as_named(cut), named, "{cut}");
+        }
+        for whole in [50, 60, 75, 90, 100, 120, 144, 165, 240, 360] {
+            assert_eq!(as_named(whole), whole);
+        }
     }
 }

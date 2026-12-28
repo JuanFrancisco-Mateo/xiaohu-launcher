@@ -1650,13 +1650,17 @@ mod tests {
         let rt = at("ray_tracing");
         let light = [at("steady_shadows"), at("indoor_light"), at("reflection_rays"), at("room_light")];
         assert_eq!(light, [rt + 2, rt + 3, rt + 4, rt + 5]);
+        assert_eq!([at("sharp_shadows"), at("screen_textures")], [rt + 6, at("texture_detail") + 1]);
         assert_eq!(at("even_frames"), at("frame_generator") + 1);
         for (id, var, alias, section, live, on) in [
             ("steady_shadows", "XIAOHU_GI_FRESH", "VICTORY_GI_FRESH", "visual", true, defaults::GI_FRESH),
             ("indoor_light", "XIAOHU_GI_HOLD", "VICTORY_GI_HOLD", "visual", false, defaults::GI_HOLD != 0),
             ("reflection_rays", "XIAOHU_REFL_RAYS_HIGH", "VICTORY_REFL_RAYS_HIGH", "visual", false, defaults::REFL_RAYS_HIGH != 0),
             ("radeon_fast", "XIAOHU_RADEON_FAST", "VICTORY_RADEON_FAST", "visual", false, false),
+            ("radeon_test", "XIAOHU_RADEON_TEST", "VICTORY_RADEON_TEST", "visual", false, false),
             ("room_light", "XIAOHU_AMBIENT_ROOM_NEAR", "VICTORY_AMBIENT_ROOM_NEAR", "visual", false, defaults::AMBIENT_ROOM_NEAR),
+            ("sharp_shadows", "XIAOHU_SHARP_SHADOWS", "VICTORY_SHARP_SHADOWS", "visual", false, defaults::SHARP_SHADOWS),
+            ("screen_textures", "XIAOHU_TEXTURES_FOR_SCREEN", "VICTORY_TEXTURES_FOR_SCREEN", "visual", false, defaults::SCREEN_TEXTURES),
             ("even_frames", "XIAOHU_FG_EVEN_SHOW", "VICTORY_FG_EVEN_SHOW", "framegen", true, defaults::FG_EVEN_SHOW),
             ("fg_by_load", "XIAOHU_FG_AUTO", "VICTORY_FG_AUTO", "framegen", true, defaults::FG_BY_LOAD),
             ("adaptive_frame", "XIAOHU_BRAIN", "VICTORY_BRAIN", "framegen", true, defaults::ADAPTIVE_FRAME),

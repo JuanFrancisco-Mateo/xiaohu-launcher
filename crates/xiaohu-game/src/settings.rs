@@ -626,7 +626,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
-        about: "The most frames a second the game itself draws, any whole number, or uncapped for none. Frame generation comes on top: 60 with 2x shows 120.",
+        about: "The most frames a second the game itself draws, any whole number, or uncapped for none. Frame generation comes on top: 60 with 2x shows 120. Default goes by the screen: 60 from 75 Hz on (with frame generation no more than fill the screen), 30 below.",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
         // every apply. "uncapped" (1000.0) writes 59 to the title so its

@@ -2,9 +2,11 @@
 // Optimized SM 6.6 pixel shader replacement candidate for 19acd330dacc8f32
 // G-buffer PS (paired with mesh 0a2ea81ca59d6510)
 // Exact ABI & semantics; compiled for both 1,000,000 and 2,097,152 view heaps.
+// Built once more with XIAOHU_PACKED_HALVES into pair-pack/: 20 of the 21 halves it reads in 10 numbers (40 numbers a vertex become 30).
 #include "view_heap_layout.hlsli"
 #include "host_forms.hlsli"
 #include "list_words.hlsli"
+#include "packed_halves.hlsli"
 
 XIAOHU_USER_DATA(ud, 5)
 XIAOHU_TABLE_LISTS(table_lists)
@@ -27,6 +29,12 @@ struct PSIn {
   float4 in13 : TEXCOORD6;
   float3 in14 : TEXCOORD10;
   float4 in16 : TEXCOORD19;
+#ifdef XIAOHU_PACKED_HALVES
+  nointerpolation uint4 halves0 : HALVES0;
+  nointerpolation uint4 halves1 : HALVES1;
+  nointerpolation uint4 halves2 : HALVES2;
+  float3 bary : SV_Barycentrics;
+#endif
 };
 
 struct PSOut {
@@ -1562,7 +1570,7 @@ PSOut main(PSIn inp) {
   v257 = (v128 << 5u);
   v258 = inp.in13.w;
   v259 = asuint(v258);
-  v260 = inp.in12.z;
+  v260 = XIAOHU_HALF_IN(inp.in12.z, inp.halves1, w, 16u);
   v261 = asuint(v260);
   v262 = (v243 >> 16u);
   v263 = (v170 == 1065353216u);
@@ -1633,7 +1641,7 @@ PSOut main(PSIn inp) {
   v329 = inp.in3;
   v330 = f16tof32(v299);
   v331 = mad(v330, 0.5f, 0.0f);
-  v332 = inp.in13.y;
+  v332 = XIAOHU_HALF_IN(inp.in13.y, inp.halves2, y, 0u);
   v333 = asuint(v332);
   v334 = XIAOHU_FIRST_LANE((v212 >> 5u));
   v340 = asfloat(v300);
@@ -1653,17 +1661,17 @@ PSOut main(PSIn inp) {
   v365 = asuint(v364);
   v366 = trunc(v331);
   v367 = asuint(v366);
-  v368 = inp.in13.z;
+  v368 = XIAOHU_HALF_IN(inp.in13.z, inp.halves2, y, 16u);
   v369 = asuint(v368);
-  v370 = inp.in12.x;
+  v370 = XIAOHU_HALF_IN(inp.in12.x, inp.halves1, z, 16u);
   v371 = asuint(v370);
-  v372 = inp.in12.y;
+  v372 = XIAOHU_HALF_IN(inp.in12.y, inp.halves1, w, 0u);
   v373 = asuint(v372);
-  v374 = inp.in12.w;
+  v374 = XIAOHU_HALF_IN(inp.in12.w, inp.halves2, x, 0u);
   v375 = asuint(v374);
   v376 = (-0.0f - v366);
   v377 = mad(v330, 0.5f, v376);
-  v378 = inp.in13.x;
+  v378 = XIAOHU_HALF_IN(inp.in13.x, inp.halves2, x, 16u);
   v379 = asuint(v378);
   v380 = inp.in8.x;
   v381 = asuint(v380);
@@ -1899,34 +1907,34 @@ PSOut main(PSIn inp) {
   v625 = v620.w;
   v629 = select(abs(v593) < asfloat(0x00800000u), 0.0f, (v593) * (v165));
   v630 = asuint(v629);
-  v631 = inp.in2.x;
+  v631 = XIAOHU_HALF_IN(inp.in2.x, inp.halves0, z, 0u);
   v632 = asuint(v631);
-  v633 = inp.in2.z;
+  v633 = XIAOHU_HALF_IN(inp.in2.z, inp.halves0, w, 0u);
   v634 = asuint(v633);
-  v635 = inp.in2.y;
+  v635 = XIAOHU_HALF_IN(inp.in2.y, inp.halves0, z, 16u);
   v636 = asuint(v635);
-  v637 = inp.in1.x;
+  v637 = XIAOHU_HALF_IN(inp.in1.x, inp.halves0, x, 0u);
   v638 = asuint(v637);
-  v639 = inp.in1.y;
+  v639 = XIAOHU_HALF_IN(inp.in1.y, inp.halves0, x, 16u);
   v640 = asuint(v639);
-  v641 = inp.in1.z;
+  v641 = XIAOHU_HALF_IN(inp.in1.z, inp.halves0, y, 0u);
   v642 = asuint(v641);
-  v643 = inp.in9.y;
+  v643 = XIAOHU_HALF_IN(inp.in9.y, inp.halves1, x, 0u);
   v644 = asuint(v643);
-  v645 = inp.in9.x;
+  v645 = XIAOHU_HALF_IN(inp.in9.x, inp.halves0, w, 16u);
   v646 = asuint(v645);
-  v647 = inp.in9.z;
+  v647 = XIAOHU_HALF_IN(inp.in9.z, inp.halves1, x, 16u);
   v648 = asuint(v647);
-  v649 = inp.in10.z;
+  v649 = XIAOHU_HALF_IN(inp.in10.z, inp.halves1, z, 0u);
   v650 = asuint(v649);
   v651 = inp.in14.z;
   v652 = inp.in14.y;
   v654 = inp.in14.x;
-  v655 = inp.in10.y;
+  v655 = XIAOHU_HALF_IN(inp.in10.y, inp.halves1, y, 16u);
   v656 = asuint(v655);
-  v657 = inp.in10.x;
+  v657 = XIAOHU_HALF_IN(inp.in10.x, inp.halves1, y, 0u);
   v658 = asuint(v657);
-  v659 = inp.in1.w;
+  v659 = XIAOHU_HALF_IN(inp.in1.w, inp.halves0, y, 16u);
   v660 = asuint(v659);
   v661 = inp.in16.x;
   v663 = inp.in16.w;

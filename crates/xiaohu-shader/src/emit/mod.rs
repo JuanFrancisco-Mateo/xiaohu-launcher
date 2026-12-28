@@ -123,6 +123,7 @@ mod lower;
 mod loop_exit_tests;
 mod made;
 mod own_bits;
+pub mod pair_pack;
 #[cfg(all(test, windows))]
 mod rayquery_tests;
 #[cfg(test)]
@@ -1320,7 +1321,84 @@ pub const DEFAULT_AMD_NO_LIVE_QUADS_HASHES: &[u64] = &[
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
     0xc10e_7d95_d826_6d2a,
+    // The glass and another of its kind (28 Dec 2026): an RX 9070 XT lost its device over the
+    // first, in another build, where killed lanes ran on to the end. Leaving at the kill is what
+    // that build's players have had for both since. Here they ran on with a live group of four.
+    0xb375_6505_5f2f_7d3b,
+    0x35df_f737_5942_8365,
+    // The first one's twin: two RX 7600 XT stopped in its draw, indoors and in a garage, in a third
+    // build.
+    0x1af4_a50c_7fb4_0c97,
 ];
+
+/// Whether the active host GPU is of the RX 6000's generation (RDNA 2).
+static HOST_IS_AMD_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records that (called once by `xiaohu-gpu` during device creation, before shader translation or
+/// cache keying).
+pub fn set_host_is_amd_rdna2(is_rdna2: bool) {
+    HOST_IS_AMD_RDNA2.store(is_rdna2, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Two programs whose index into the view heap comes from behind a branch each lane takes for
+/// itself: decals thrown on a surface, and the bounced light. A lane that did not take it holds 0.
+/// An RX 6000 told that the index is the same in every lane can take the wrong lane's, a view of
+/// another kind, and lose its device.
+const INDEX_BY_LANE: [u64; 2] = [0x3e28_ebd6_128b_d351, 0x3e7c_51f5_a390_d0f0];
+
+/// The three programs of falling rain: each drop takes its views by numbers of its own. A Radeon
+/// told that they are the same in every lane, or given the first lane's, draws green and blue
+/// streaks (seen by another project on an RX 6700 XT; with the mark they are grey).
+const RAIN_BY_LANE: [u64; 3] = [0x175b_7bea_0cfc_9a9c, 0x6497_4027_a11d_aa59, 0x89e9_ab13_95b5_d1c9];
+
+/// Whether [`INDEX_BY_LANE`] say that their indices differ by lane (`XIAOHU_AMD_LANE_INDEX`, alias
+/// `VICTORY_AMD_LANE_INDEX`): on for RX 6000 cards; `0` never, `1` on every card.
+pub fn amd_lane_index() -> bool {
+    lane_index_asked().unwrap_or_else(|| HOST_IS_AMD_RDNA2.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether [`RAIN_BY_LANE`] do, by the same switch: on for every AMD card.
+pub fn amd_rain_index() -> bool {
+    lane_index_asked().unwrap_or_else(host_is_amd)
+}
+
+fn lane_index_asked() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(on) = TEST_AMD_LANE_INDEX.get() {
+        return Some(on);
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_LANE_INDEX", "VICTORY_AMD_LANE_INDEX");
+        parse_bool_override(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    })
+}
+
+/// [`amd_lane_index`] or [`amd_rain_index`] for the program being translated.
+pub(crate) fn index_by_lane_here() -> bool {
+    let program = by_hash::current_hash();
+    (INDEX_BY_LANE.contains(&program) && amd_lane_index()) || (RAIN_BY_LANE.contains(&program) && amd_rain_index())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`lane_index_asked`] says.
+    pub(crate) static TEST_AMD_LANE_INDEX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[test]
+fn the_listed_programs_alone_index_by_lane() {
+    for on in [false, true] {
+        crate::scope::with_cell(&TEST_AMD_LANE_INDEX, Some(on), || {
+            let listed = INDEX_BY_LANE.iter().chain(&RAIN_BY_LANE).map(|&hash| (hash, true));
+            for (hash, listed) in listed.chain([(0x1234, false)]) {
+                let _program = by_hash::enter_hash(hash);
+                assert_eq!(index_by_lane_here(), on && listed, "{hash:#x}");
+            }
+        });
+    }
+}
 
 /// Default pixel shaders excluded from `XIAOHU_NO_LIVE_QUADS=all` on Windows
 /// Intel (kept empty until live bisecting confirms the exact culprit hashes).
@@ -1964,6 +2042,113 @@ fn fast_float_asked() -> (u32, bool) {
     })
 }
 
+fn parse_mesh_once(value: Option<&str>) -> (bool, bool) {
+    let here = value.is_some_and(|v| v.trim().eq_ignore_ascii_case("here"));
+    (here || parse_bool_override(value) == Some(true), here)
+}
+
+/// Whether a mesh program writes each of its outputs in one place (`bitcode/mesh_once.rs`;
+/// `XIAOHU_MESH_OUTPUTS_ONCE`, alias `VICTORY_MESH_OUTPUTS_ONCE`; default off; `1` on an AMD card
+/// only, `here` on every card, to look at the picture). AMD's compiler keeps an output written in
+/// several places in the group's memory, 3 to 29 KB of it in the game's own mesh programs, and
+/// one written once in the lane's registers.
+pub fn mesh_outputs_once() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_OUTPUTS_ONCE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (on, here) = *ASKED.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_MESH_OUTPUTS_ONCE", "VICTORY_MESH_OUTPUTS_ONCE");
+        parse_mesh_once(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    });
+    on && (here || host_is_amd())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the answer of [`mesh_outputs_once`].
+    pub(crate) static TEST_MESH_OUTPUTS_ONCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether joins entered from the side are copied in loops (`bitcode/opt/tails.rs`;
+/// `XIAOHU_AMD_TAILS`, alias `VICTORY_AMD_TAILS`; default off; `1` on an AMD card only, `here` on
+/// every card, to look at the picture).
+pub fn amd_tails() -> bool {
+    static ASKED: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (on, here) = *ASKED.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_TAILS", "VICTORY_AMD_TAILS");
+        parse_mesh_once(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    });
+    on && (here || host_is_amd())
+}
+
+/// Whether the compute program `hash` has its joins put inside one another
+/// (`bitcode/opt/nests.rs`; `XIAOHU_AMD_NEST_JOINS`, alias `VICTORY_AMD_NEST_JOINS`; default off;
+/// `1` on an AMD card only, `here` on every card, to look at the picture). One program is known to
+/// need it.
+pub(crate) fn amd_nest_joins(hash: u64) -> bool {
+    static ASKED: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (on, here) = *ASKED.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_NEST_JOINS", "VICTORY_AMD_NEST_JOINS");
+        parse_mesh_once(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    });
+    on && (here || host_is_amd()) && hash == bitcode::opt::ACTIVATE_RAYS
+}
+
+/// Programs whose lanes never meet, which another project's player found faster in waves of 64 lanes
+/// than of 32 on an RX 9070 at 2560x1440, with the milliseconds of a frame each took so and so.
+const WHOLE_WAVE_PROGRAMS: [u64; 24] = [
+    0xb58e_b3ca_6ee4_6427, // 0.099, 0.044
+    0x8cb2_7ccf_2d50_c606, // 0.181, 0.146
+    0xc381_deae_d1ad_b29e, // 0.049, 0.025
+    0x6802_9c67_dca0_1425, // 0.047, 0.033
+    0x4fb4_1636_9fc5_0b6e, // 0.037, 0.025
+    0x0016_7d58_cc5a_78d7, // 0.034, 0.023
+    0x53bf_43a0_abcc_da0e, // 0.027, 0.017
+    0x6bb4_93a3_9685_ddcc, // 0.071, 0.061
+    0x09a7_3f5b_cb3e_e2e8, // 0.033, 0.024
+    0x1171_43a2_78e9_a631, // 0.056, 0.048
+    0xe10b_afd8_8a74_67ad, // 0.012, 0.004
+    0x565c_c0b3_8920_b229, // 0.017, 0.010
+    0xef05_293f_6107_fc99, // 0.023, 0.016
+    0x9f01_7d90_1137_7efa, // 0.017, 0.011
+    0x7ddd_1b51_1732_d145, // 0.028, 0.023
+    0x11bb_ed94_ee7a_3243, // 0.023, 0.018
+    0x87bf_9e3f_2bf2_f052, // 0.010, 0.005
+    0xdce0_85c0_7b94_14b6, // 0.025, 0.021
+    0x5ee3_4f7a_7bda_e85b, // 0.005, 0.001
+    0x914e_8614_1fa3_b37f, // 0.020, 0.016
+    0x0908_c3a8_5098_c08c, // 0.032, 0.029
+    0x5d11_3aa6_8307_60b6, // 0.018, 0.015
+    0x0452_fc2d_2e2f_c4c3, // 0.005, 0.001
+    0xd46d_fa0a_9022_64ca, // 0.017, 0.014
+];
+
+/// Whether the compute program `hash` asks for waves of 64 lanes, where its code minds no width
+/// (`XIAOHU_AMD_WHOLE_WAVES`, alias `VICTORY_AMD_WHOLE_WAVES`; default off; `1` on an RX 9000 alone,
+/// whose driver takes 32 otherwise). The same threads run the same code.
+pub(crate) fn amd_whole_waves(hash: u64) -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ASKED.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_WHOLE_WAVES", "VICTORY_AMD_WHOLE_WAVES");
+        parse_bool_override(raw.as_deref().and_then(std::ffi::OsStr::to_str)) == Some(true)
+    });
+    whole_waves_for(on, host_is_amd() && host_is_amd_gfx12(), hash)
+}
+
+fn whole_waves_for(on: bool, rx_9000: bool, hash: u64) -> bool {
+    on && rx_9000 && WHOLE_WAVE_PROGRAMS.contains(&hash)
+}
+
+#[cfg(test)]
+#[test]
+fn whole_waves_are_for_listed_programs_on_an_rx_9000() {
+    let one = WHOLE_WAVE_PROGRAMS[0];
+    assert!(whole_waves_for(true, true, one));
+    assert!(!whole_waves_for(false, true, one) && !whole_waves_for(true, false, one) && !whole_waves_for(true, true, one + 1));
+}
+
 /// What `XIAOHU_AMD_PLACE_VALUES` says: nothing, the one program known to need it, or every
 /// compute program that gains enough by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2024,6 +2209,13 @@ mod radeon_switch_tests {
         assert_eq!(parse_fast_float(Some(" 1 ")), (all, false));
         assert_eq!(parse_fast_float(Some("on,here")), (all, true));
         assert_eq!(parse_fast_float(Some("minmax, HALVES")), (FAST_MAX_MIN | FAST_HALVES, false));
+    }
+
+    #[test]
+    fn mesh_outputs_are_written_once_as_asked() {
+        for (text, want) in [(None, (false, false)), (Some("0"), (false, false)), (Some("1"), (true, false)), (Some(" Here "), (true, true))] {
+            assert_eq!(parse_mesh_once(text), want, "{text:?}");
+        }
     }
 
     #[test]

@@ -1817,7 +1817,8 @@ impl Pending {
                 || (ahead_on && self.lasting())
                 || is_carry_resident)
             && !commit_low
-            && KEPT_WARM_GRAPHICS.load(Ordering::Relaxed) < cap;
+            && KEPT_WARM_GRAPHICS.load(Ordering::Relaxed) < cap
+            && room_on_card();
         let always_keep = keep_compute || keep_all_graphics;
         let guarded = keep_quad || keep_warm || world || ahead || sibling;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
@@ -3177,6 +3178,68 @@ fn drawn_headroom_low(commit_headroom: Option<u64>, avail_phys: Option<u64>, phy
     commit_low || phys_low
 }
 
+/// `XIAOHU_PIPELINE_CARD_CAP` (alias `VICTORY_PIPELINE_CARD_CAP`): the part of the card's budget in
+/// percent past which no more graphics pipelines are kept ahead of their first draw; 0, the
+/// default, for no such bound. AMD's driver keeps a pipeline's code in the card's memory, and the
+/// list of those drawn before grows with every hour of play: on a small card a warm start fills
+/// with them what the world's own memory is placed in, which then lies in the PC's.
+fn pipeline_card_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        ["XIAOHU_PIPELINE_CARD_CAP", "VICTORY_PIPELINE_CARD_CAP"]
+            .iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|v| !v.trim().is_empty())
+            .map_or(0, |v| card_cap_of(&v))
+    })
+}
+
+fn card_cap_of(asked: &str) -> u64 {
+    match xiaohu_core::switch::unquoted(asked).trim().parse::<u64>() {
+        Ok(percent @ 0..=100) => percent,
+        _ => {
+            tracing::warn!("XIAOHU_PIPELINE_CARD_CAP: expected a number from 0 to 100, no bound");
+            0
+        }
+    }
+}
+
+/// Whether a card with this `budget`, of which `used` bytes are taken, keeps one more.
+fn card_keeps_more(percent: u64, budget: u64, used: u64) -> bool {
+    percent == 0 || budget == 0 || used <= budget / 100 * percent
+}
+
+/// Whether one more pipeline is kept ahead of its first draw ([`pipeline_card_cap`]): looked at for
+/// each 32nd, and once not, not again. The others are on the disk and are loaded as they are drawn.
+fn room_on_card() -> bool {
+    static FULL: AtomicBool = AtomicBool::new(false);
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    let percent = pipeline_card_cap();
+    if percent == 0 {
+        return true;
+    }
+    if FULL.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(32) {
+        return true;
+    }
+    let Some(card) = crate::cardmem::figures() else { return true };
+    if card_keeps_more(percent, card.budget, card.used) {
+        return true;
+    }
+    if !FULL.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            card_used_mb = card.used >> 20,
+            card_budget_mb = card.budget >> 20,
+            percent,
+            kept = KEPT_WARM_GRAPHICS.load(Ordering::Relaxed),
+            "pipelines: no more are kept ahead of their first draw, the card's memory is for the world (XIAOHU_PIPELINE_CARD_CAP)"
+        );
+    }
+    false
+}
+
 /// Count only candidates subject to the commit guard. An ordinary draw on every
 /// stride boundary of the overall graphics counter used to suppress every sample.
 fn retain_built_graphics(
@@ -4380,6 +4443,70 @@ pub(crate) fn waited_so_far() -> (u64, u64) {
     let (from_blob, compiled) = super::blobs::in_play_counts();
     (from_blob.n.saturating_add(compiled.n), BLOCKED_US.load(Ordering::Relaxed))
 }
+
+/// `XIAOHU_PIPELINE_WAIT_MOST_S` (alias `VICTORY_PIPELINE_WAIT_MOST_S`, default
+/// off): the longest [`wait_for`] waits for one pipeline another thread makes. A
+/// compile that never ends held the title for good, its watchdog fed meanwhile.
+fn wait_most() -> Option<Duration> {
+    static MOST: OnceLock<Option<Duration>> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_PIPELINE_WAIT_MOST_S")
+            .or_else(|_| std::env::var("VICTORY_PIPELINE_WAIT_MOST_S"))
+            .ok();
+        let most = parse_wait_most(raw.as_deref());
+        if let Some(most) = most {
+            tracing::info!(
+                s = most.as_secs(),
+                "pipelines: what is drawn with one that is not made by then is left out (XIAOHU_PIPELINE_WAIT_MOST_S)"
+            );
+        }
+        most
+    })
+}
+
+/// An on word is a minute; a compile that takes some ten seconds is a slow one, not a dead one.
+fn parse_wait_most(raw: Option<&str>) -> Option<Duration> {
+    let raw = raw.map(xiaohu_core::switch::unquoted)?.trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "1" | "on" | "true" | "yes" => Some(Duration::from_secs(60)),
+        text => text.parse::<u64>().ok().filter(|&s| s != 0).map(|s| Duration::from_secs(s.clamp(20, 600))),
+    }
+}
+
+/// Pipelines [`wait_for`] waits for no more: draws and dispatches with them are left out until
+/// they are made.
+static NOT_WAITED_FOR: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+/// How many, so that a wait costs one load while there are none.
+static NOT_WAITED_FOR_N: AtomicUsize = AtomicUsize::new(0);
+
+fn waited_for_no_more(p: &Arc<Pending>) -> bool {
+    NOT_WAITED_FOR_N.load(Ordering::Acquire) != 0
+        && NOT_WAITED_FOR.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|q| Arc::ptr_eq(p, q))
+}
+
+#[cold]
+#[inline(never)]
+fn wait_no_more(p: &Arc<Pending>, waited: Duration) {
+    let n = {
+        let mut list = NOT_WAITED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+        if !list.iter().any(|q| Arc::ptr_eq(p, q)) {
+            list.push(Arc::clone(p));
+        }
+        NOT_WAITED_FOR_N.store(list.len(), Ordering::Release);
+        list.len()
+    };
+    tracing::error!(
+        n,
+        s = waited.as_secs(),
+        being_made = p.queue_state.load(Ordering::Acquire) == MAKING,
+        compute = p.computes(),
+        pipeline = %p.key(),
+        shaders = %p.named(),
+        "pipeline: not made in all this time, what is drawn with it is left out until it is \
+         (XIAOHU_PIPELINE_WAIT_MOST_S)"
+    );
+}
+
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
@@ -4393,7 +4520,13 @@ pub(crate) fn waited_so_far() -> (u64, u64) {
 /// here, the title's next need is a compiler of its own beside the
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
+///
+/// With `XIAOHU_PIPELINE_WAIT_MOST_S` it can come back with the pipeline not made
+/// ([`wait_most`]), and does so at once from then on.
 fn wait_for(p: &Arc<Pending>, frame: u64) {
+    if waited_for_no_more(p) {
+        return;
+    }
     let _zone = xiaohu_tracy::zone!("pipeline: wait until made");
     let _hitch_wait = super::hitch_detail::enter_draw_wait();
     waiting_for(p);
@@ -4453,6 +4586,11 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 continue;
             }
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+            if wait_most().is_some_and(|most| started.elapsed() >= most) && !p.is_resolved() {
+                drop(held);
+                wait_no_more(p, started.elapsed());
+                break;
+            }
             if started.elapsed() >= said {
                 said *= 2;
                 tracing::warn!(
@@ -4918,7 +5056,7 @@ fn frame_thread_compiles(droppable: bool, now: Compiles, room: bool) -> bool {
 /// game on a title thread, which cannot be parked there either: nothing would
 /// ever wake it. A load from the disk stays with the thread that waits, which
 /// then does nothing but load ([`make_here`]).
-/// Only with `XIAOHU_AMD_GUARD_WAITS`; else, as before, the waiting thread compiles.
+/// With `XIAOHU_AMD_GUARD_WAITS=0` the waiting thread compiles, as before 3.7.
 fn left_to_the_guard(p: &Pending) -> bool {
     guard_takes_waits()
         && first_start::needs_a_guarded_thread(true, WORKERS.load(Ordering::Relaxed), || {
@@ -6436,7 +6574,7 @@ fn pretranslate_unique_shaders_cancellable(
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
             // Translation is optional here. Any remaining shaders translate on demand.
-            let Ok(handle) = std::thread::Builder::new().spawn_scoped(s, || {
+            let Ok(handle) = xiaohu_core::threads::deep().spawn_scoped(s, || {
                 // THREAD_PRIORITY_BELOW_NORMAL (-1) + E-core hint so shader
                 // translation never starves live D3D12 submission or title threads.
                 xiaohu_core::threads::hint_background();
@@ -7049,7 +7187,7 @@ fn maybe_start_carry_verify() -> bool {
         plan
     };
     let item_count = plan.items.len();
-    let spawned = std::thread::Builder::new()
+    let spawned = xiaohu_core::threads::deep()
         .name("xiaohu-pipelines-carry-verify".into())
         .spawn(move || {
             xiaohu_core::threads::hint_background();
@@ -7244,7 +7382,7 @@ fn maybe_start_tier2_trickle() {
         return;
     }
     let total = plan.items.len();
-    let spawned = std::thread::Builder::new()
+    let spawned = xiaohu_core::threads::deep()
         .name("xiaohu-pipelines-trickle".into())
         .spawn(move || {
             // THREAD_PRIORITY_BELOW_NORMAL (-1) + E-core hint: avoids Windows
@@ -8622,12 +8760,14 @@ pub fn wait_until_all_made() {
     feeder();
     crate::drivercache::warm_at_startup(feeder, || crate::indirect::own_pipeline().is_some());
     {
+        // Serialize the burst-retirement predicate with workers parking on AVAILABLE.
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         AT_PHASES.store(false, Ordering::Release);
-        AVAILABLE.notify_all();
+        IN_PHASES_CREATE.store(false, Ordering::Relaxed);
+        // Release: pairs with the Acquire load in `next_for_worker` (`burst_workers_active`).
+        PHASES_DONE.store(true, Ordering::Release);
     }
-    IN_PHASES_CREATE.store(false, Ordering::Relaxed);
-    PHASES_DONE.store(true, Ordering::Release);
+    AVAILABLE.notify_all();
     if STAY.some_leave() {
         // Those that sleep would stay counted as free ones a draw may wait for.
         wake_workers();
@@ -8970,6 +9110,7 @@ fn progress() {
                             "XIAOHU_MESH_FLAT: branches of mesh programs made selects by this run's translations, excluding cache hits"
                         );
                     }
+                    crate::pair_pack::log_summary();
                     let cold = if loaded_with_blob == 0 && skipped_with_blob == 0 && created_without_blob > 0 {
                         "yes"
                     } else if created_without_blob > (loaded_with_blob + skipped_with_blob) && created_without_blob >= 50 {
@@ -10228,7 +10369,15 @@ fn next_for_worker(index: usize, steady: usize, warm_extra: bool) -> Option<(Arc
             }
         }
         let hold_or_phases = HOLD.load(Ordering::Acquire) || AT_PHASES.load(Ordering::Acquire);
-        if leaves(index, steady, warming_up() || AT_PHASES.load(Ordering::Acquire)) {
+        if leaves(
+            index,
+            steady,
+            burst_workers_active(
+                hold_or_phases,
+                PHASES_HOOKED.load(Ordering::Acquire),
+                PHASES_DONE.load(Ordering::Acquire),
+            ),
+        ) {
             // This retiring extra worker may have consumed the only wake for a queued job.
             AVAILABLE.notify_one();
             return None;
@@ -10508,7 +10657,13 @@ pub(crate) fn pipelines_serialized() -> bool {
     let total_phys = host_memory_status().map(|(total, _, _)| total);
     let env_val = worker_env_val();
     let force = worker_count_forced();
-    let (bg, _) = resolve_worker_count_for(logical, env_val.as_deref(), total_phys, force);
+    let (bg, _) = resolve_worker_count_for_host(
+        logical,
+        env_val.as_deref(),
+        total_phys,
+        force,
+        crate::host::host_is_uma(),
+    );
     bg <= 1
 }
 
@@ -10555,19 +10710,77 @@ fn parse_worker_env(default_workers: usize, logical: usize, env_val: Option<&str
     }
 }
 
+/// Approximate physical RAM reserved for the GPU's own working set on
+/// unified-memory (UMA) hosts, where GPU allocations share system RAM.
+const UMA_GPU_RAM_RESERVE_GIB: u64 = 16;
+
+/// Default steady pipeline worker count for `logical` processors, `total_phys`
+/// physical RAM bytes, and unified-memory (`uma`) hosts.
+///
+/// Discrete hosts use our normal CPU/RAM scaling (`(logical / 2).clamp(2, 8)`
+/// under 20 GiB, else `(logical * 3 / 4).clamp(2, 24)`, capped by
+/// [`ram_worker_cap`]). UMA hosts share system RAM and memory bandwidth with
+/// the GPU, so they subtract [`UMA_GPU_RAM_RESERVE_GIB`] before applying
+/// [`ram_worker_cap`] (falling back to 4 when RAM is unknown). They use at most
+/// half of `logical` processors with more than 32 GiB, else a quarter, 2 to 4:
+/// on a handheld with 8 threads and 16 GiB each further compile takes about
+/// half a gigabyte from the title and its GPU memory.
+fn steady_workers_for(logical: usize, total_phys: Option<u64>, uma: bool) -> usize {
+    let low_ram = total_phys.is_some_and(|total| total > 0 && total < (20 << 30));
+    let discrete_raw = if low_ram {
+        (logical / 2).clamp(2, 8)
+    } else {
+        (logical * 3 / 4).clamp(2, 24)
+    };
+    let discrete = discrete_raw.min(ram_worker_cap(total_phys)).max(2);
+    if !uma {
+        return discrete;
+    }
+    let ram_gib = total_phys.filter(|&b| b > 0).map(|b| b >> 30);
+    let uma_mem = match total_phys.filter(|&b| b > 0) {
+        Some(total) => ram_worker_cap(Some(total.saturating_sub(UMA_GPU_RAM_RESERVE_GIB << 30).max(1))),
+        None => 4,
+    };
+    // A PC sold with n GiB reports a little under it, never more.
+    let uma_cpu = if ram_gib.is_some_and(|gb| gb > 32) {
+        (logical / 2).clamp(2, 24)
+    } else {
+        (logical / 4).clamp(2, 4)
+    };
+    discrete.min(uma_cpu).min(uma_mem).max(2)
+}
+
 /// Resolves `(workers, clamped_from)` for [`worker_count`] given logical CPU
-/// count, optional env override, total physical RAM, and explicit force flag.
+/// count, optional env override, total physical RAM, and explicit force flag
+/// on a discrete host.
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_worker_count_for(
     logical: usize,
     env_val: Option<&str>,
     total_phys: Option<u64>,
     force: bool,
 ) -> (usize, Option<usize>) {
-    let low_ram = total_phys.is_some_and(|total| total > 0 && total < (20 << 30));
-    let default_workers = if low_ram {
-        (logical / 2).clamp(2, 8)
+    resolve_worker_count_for_host(logical, env_val, total_phys, force, false)
+}
+
+/// Resolves `(workers, clamped_from)` for [`worker_count`] on discrete or UMA
+/// hosts.
+fn resolve_worker_count_for_host(
+    logical: usize,
+    env_val: Option<&str>,
+    total_phys: Option<u64>,
+    force: bool,
+    uma: bool,
+) -> (usize, Option<usize>) {
+    let default_workers = if uma {
+        steady_workers_for(logical, total_phys, true)
     } else {
-        (logical * 3 / 4).clamp(2, 24)
+        let low_ram = total_phys.is_some_and(|total| total > 0 && total < (20 << 30));
+        if low_ram {
+            (logical / 2).clamp(2, 8)
+        } else {
+            (logical * 3 / 4).clamp(2, 24)
+        }
     };
     let raw = parse_worker_env(default_workers, logical, env_val);
     if force {
@@ -10581,7 +10794,8 @@ fn resolve_worker_count_for(
 
 /// How many background workers make pipelines: capped by physical RAM
 /// (`<=16.5 GiB -> 4`, `<=24.5 GiB -> 6`, `<=32.5 GiB -> 12`,
-/// `<=64.5 GiB -> 16`, `>64.5 GiB -> 24`) unless
+/// `<=64.5 GiB -> 16`, `>64.5 GiB -> 24`, with UMA hosts reserving 16 GiB for
+/// shared GPU memory and scaling past 4 only above 32 GiB) unless
 /// `VICTORY_PIPELINE_WORKERS_FORCE=1` is set (paired with 2–4 NORMAL-priority
 /// urgent workers that also help drain startup/batch-2 warmup during
 /// `HOLD || AT_PHASES`), and serialized to `1` on Intel adapters unless
@@ -10591,11 +10805,12 @@ fn worker_count() -> usize {
     *COUNT.get_or_init(|| {
         let logical = xiaohu_core::sim_pc::logical_processors(4);
         let total_phys = host_memory_status().map(|(total, _, _)| total);
+        let uma = crate::host::host_is_uma();
         let env_val = worker_env_val();
         let force = worker_count_forced();
         let ram_cap = ram_worker_cap(total_phys);
         let (mut workers, clamped_from) =
-            resolve_worker_count_for(logical, env_val.as_deref(), total_phys, force);
+            resolve_worker_count_for_host(logical, env_val.as_deref(), total_phys, force, uma);
         if crate::intelgen::is_intel_host() && !intel_parallel_pso_override() {
             tracing::info!(
                 requested_workers = workers,
@@ -10606,7 +10821,6 @@ fn worker_count() -> usize {
             workers = 1;
         } else if crate::intelgen::is_intel_host() && crate::intelgen::intel_worker_cap() && !force {
             let ram_gib = total_phys.map(|b| b >> 30);
-            let uma = crate::host::host_is_uma();
             let cap = intel_ram_worker_cap(ram_gib, uma);
             if workers > cap {
                 tracing::info!(
@@ -10639,6 +10853,7 @@ fn worker_count() -> usize {
             workers,
             ram_cap,
             low_ram = is_low_ram_host(),
+            uma,
             "host pipeline workers: started"
         );
         workers
@@ -10920,8 +11135,16 @@ fn urgent_takes(slot: usize, queue: &Queue) {
     }
 }
 
+/// Whether extra startup burst workers (`steady..while_held`) stay live:
+/// during startup warmup (`holding`), or until the title's render phases are
+/// built (`phases_hooked && !phases_done`) so cold first-run menu batches and
+/// initial world-load batches compile at burst concurrency before play starts.
+fn burst_workers_active(holding: bool, phases_hooked: bool, phases_done: bool) -> bool {
+    holding || (phases_hooked && !phases_done)
+}
+
 /// Whether background worker `index` leaves: one of the extra hold-only workers
-/// once the hold ends.
+/// once the burst ends.
 fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
@@ -11304,7 +11527,7 @@ fn spawn_bg_worker(
     };
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     let planned_mask = None;
-    let spawned = std::thread::Builder::new()
+    let spawned = xiaohu_core::threads::deep()
         .name(name)
         .spawn(move || bg_worker(i, steady, explicit, warm_extra, planned_mask));
     if let Err(e) = spawned {
@@ -11503,7 +11726,7 @@ fn workers() -> bool {
             let planned_mask = plan.get(started_urgent).copied();
             #[cfg(not(all(windows, target_arch = "x86_64")))]
             let planned_mask = None;
-            let spawned = std::thread::Builder::new()
+            let spawned = xiaohu_core::threads::deep()
                 .name(format!("xiaohu-pipelines-urgent-{slot_idx}"))
                 .spawn(move || urgent_worker(slot_idx, urgent_prio, planned_mask));
             if let Err(e) = spawned {
@@ -12902,16 +13125,19 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
 /// Skipped by default on RX 9000 (`XIAOHU_AMD_LEAVE_OUT=default`).
 const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
 
+/// The depth pass of the glass of car lamps (`PS_AlphaPrepass`): with it the lamps sparkle on
+/// Radeon cards. The glass itself is drawn by other programs and stays. Two other projects leave it
+/// out on such cards, one of them after a look at an RX 6700 XT.
+const AMD_LAMP_PREPASS: &str = "3f1c61d954b46f31";
+
 /// Parses `XIAOHU_AMD_LEAVE_OUT` / `VICTORY_AMD_LEAVE_OUT` into lowercase
-/// 16-hex hashes to skip for the active host (`is_amd`, `is_rx9000`).
+/// 16-hex hashes to skip for the active host (`is_amd`: with AMD's own driver, `is_rx9000`).
 fn parse_amd_leave_out(value: Option<&str>, is_amd: bool, is_rx9000: bool) -> Vec<String> {
     let raw = value.map(str::trim).filter(|s| !s.is_empty());
+    let by_card = [(is_rx9000, AMD_MESH_RX9000), (is_amd, AMD_LAMP_PREPASS)];
+    let by_card = || by_card.into_iter().filter(|&(on, _)| on).map(|(_, hash)| hash);
     let Some(raw) = raw else {
-        return if is_rx9000 {
-            vec![AMD_MESH_RX9000.to_string()]
-        } else {
-            Vec::new()
-        };
+        return by_card().map(str::to_owned).collect();
     };
     let lower = raw.to_ascii_lowercase();
     if matches!(lower.as_str(), "0" | "off" | "none" | "false") {
@@ -12931,11 +13157,7 @@ fn parse_amd_leave_out(value: Option<&str>, is_amd: bool, is_rx9000: bool) -> Ve
         let tl = tok.to_ascii_lowercase();
         match tl.as_str() {
             "1" | "on" => push_unique(AMD_MESH_RX9000),
-            "default" => {
-                if is_rx9000 || (is_amd && is_rx9000) {
-                    push_unique(AMD_MESH_RX9000);
-                }
-            }
+            "default" => by_card().for_each(&mut push_unique),
             _ => {
                 let hex = tl.strip_prefix("0x").unwrap_or(&tl);
                 if hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -12953,7 +13175,7 @@ fn amd_leave_out() -> &'static [String] {
         let val = std::env::var("XIAOHU_AMD_LEAVE_OUT")
             .or_else(|_| std::env::var("VICTORY_AMD_LEAVE_OUT"))
             .ok();
-        let is_amd = xiaohu_shader::emit::host_is_amd();
+        let is_amd = crate::amdgen::is_windows_amd();
         let is_rx9000 = crate::amdgen::is_host_amd_rx9000();
         parse_amd_leave_out(val.as_deref(), is_amd, is_rx9000)
     })
@@ -13532,7 +13754,7 @@ mod amd_guard {
         } else {
             format!("xiaohu-pipelines-r{n}")
         };
-        let spawned = std::thread::Builder::new().name(name).spawn(move || match place {
+        let spawned = xiaohu_core::threads::deep().name(name).spawn(move || match place {
             WorkerPlace::Background { index, steady, warm_extra } => {
                 bg_worker(index, steady, explicit, warm_extra, None);
             }
@@ -13798,6 +14020,8 @@ pub type Tier1ReadyCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
 /// See [`PreloadOptions::on_leave`].
 pub type PreloadLeaveCallback = Arc<dyn Fn(&PreloadReport) -> i32 + Send + Sync>;
 
+#[path = "compile_room.rs"]
+pub(super) mod compile_room;
 #[path = "crash_journal.rs"]
 pub(super) mod crash_journal;
 #[path = "first_start.rs"]
@@ -15508,7 +15732,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                 let dedup_skipped = &dedup_skipped;
                 let emit_tier1_ready = &emit_tier1_ready;
                 let is_cancelled = &is_cancelled;
-                let spawned = std::thread::Builder::new().spawn_scoped(s, move || {
+                let spawned = xiaohu_core::threads::deep().spawn_scoped(s, move || {
                     xiaohu_core::threads::hint_background();
                     set_current_thread_priority(-1);
 
@@ -15715,6 +15939,32 @@ mod window_visibility_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_limit_of_a_wait_is_read() {
+        let s = |raw| parse_wait_most(raw).map(|d| d.as_secs());
+        assert_eq!([None, Some("0"), Some("off"), Some("no"), Some(""), Some("soon")].map(s), [None; 6]);
+        assert_eq!([Some("1"), Some("on"), Some("YES")].map(s), [Some(60); 3]);
+        assert_eq!([Some("45"), Some("5"), Some("9999")].map(s), [Some(45), Some(20), Some(600)]);
+    }
+
+    /// One that was waited for in vain holds up nobody again, and no other is taken for it.
+    #[test]
+    fn one_waited_for_in_vain_is_not_waited_for_again() {
+        let named = |key: &str| Arc::new(Pending::new_with_key(Vec::new(), None, key.to_owned()));
+        let (stuck, other) = (named("compute:stuck"), named("compute:stuck"));
+        assert!(!waited_for_no_more(&stuck));
+        wait_no_more(&stuck, Duration::from_secs(60));
+        wait_no_more(&stuck, Duration::from_secs(60));
+        assert!(waited_for_no_more(&stuck) && !waited_for_no_more(&other));
+        let began = Instant::now();
+        wait_for(&stuck, 1);
+        assert!(began.elapsed() < Duration::from_millis(500) && !stuck.is_resolved());
+        let mut list = NOT_WAITED_FOR.lock().unwrap();
+        assert_eq!(list.iter().filter(|q| Arc::ptr_eq(q, &stuck)).count(), 1);
+        list.retain(|q| !Arc::ptr_eq(q, &stuck));
+        NOT_WAITED_FOR_N.store(list.len(), Ordering::Release);
+    }
 
     #[test]
     fn a_long_card_wait_feeds_the_watchdog_until_its_guard_drops() {
@@ -17110,6 +17360,71 @@ mod tests {
     }
 
     #[test]
+    fn uma_steady_workers_scale_with_memory_after_gpu_reserve() {
+        let gib = 1u64 << 30;
+        // Discrete hosts stay identical to `resolve_worker_count_for`.
+        for (logical, ram) in [
+            (4, Some(15 * gib)),
+            (12, Some(31 * gib)),
+            (18, Some(47 * gib)),
+            (24, Some(63 * gib)),
+            (32, Some(127 * gib)),
+            (16, None),
+        ] {
+            assert_eq!(
+                steady_workers_for(logical, ram, false),
+                resolve_worker_count_for(logical, None, ram, false).0,
+                "discrete mismatch for logical={logical} ram={ram:?}"
+            );
+        }
+        // UMA hosts up to 32 GiB keep a quarter of the processors, 2 to 4.
+        assert_eq!(steady_workers_for(8, Some(15 * gib), true), 2);
+        assert_eq!(steady_workers_for(10, Some(15 * gib), true), 2);
+        assert_eq!(steady_workers_for(12, Some(23 * gib), true), 3);
+        assert_eq!(steady_workers_for(12, Some(31 * gib), true), 3);
+        assert_eq!(steady_workers_for(12, None, true), 3);
+        assert_eq!(steady_workers_for(16, Some(31 * gib), true), 4);
+        assert_eq!(steady_workers_for(4, Some(31 * gib), true), 2);
+        // Unknown or zero RAM on UMA falls back to 4.
+        assert_eq!(steady_workers_for(18, None, true), 4);
+        assert_eq!(steady_workers_for(18, Some(0), true), 4);
+        // Higher-memory UMA hosts scale past 4 up to half their logical cores and remaining RAM.
+        assert_eq!(steady_workers_for(14, Some(35 * gib), true), 6); // 36 GiB: 35-16=19 -> cap 6
+        assert_eq!(steady_workers_for(14, Some(47 * gib), true), 7); // 48 GiB, 14T: half=7, cap=12
+        assert_eq!(steady_workers_for(18, Some(47 * gib), true), 9); // 48 GiB, 18T: half=9, cap=12
+        assert_eq!(steady_workers_for(16, Some(63 * gib), true), 8); // 64 GiB, 16T: half=8, cap=16
+        assert_eq!(steady_workers_for(24, Some(63 * gib), true), 12); // 64 GiB, 24T: half=12, cap=16
+        assert_eq!(steady_workers_for(32, Some(127 * gib), true), 16); // 128 GiB, 32T: half=16, cap=24
+        // Never exceeds the discrete target or drops below 2.
+        assert_eq!(steady_workers_for(1, Some(127 * gib), true), 2);
+        assert_eq!(steady_workers_for(4, Some(127 * gib), true), 2);
+        // Resolver applies UMA default when unset, while explicit overrides still respect RAM cap.
+        assert_eq!(resolve_worker_count_for_host(16, None, Some(31 * gib), false, true), (4, None));
+        assert_eq!(resolve_worker_count_for_host(18, None, Some(47 * gib), false, true), (9, None));
+        assert_eq!(resolve_worker_count_for_host(18, Some("12"), Some(47 * gib), false, true), (12, None));
+    }
+
+    #[test]
+    fn burst_workers_stay_live_until_render_phases_finish_when_hooked() {
+        // Cold first run: startup warmup finished early (`holding = false`), but
+        // render phases are not built yet, so burst workers stay live for the
+        // title's menu and world-load pipeline batches.
+        assert!(burst_workers_active(false, true, false));
+        assert!(!leaves(4, 4, burst_workers_active(false, true, false)));
+        assert!(!leaves(15, 9, burst_workers_active(false, true, false)));
+        // Once render phases finish and startup warmup is over, extra workers leave.
+        assert!(!burst_workers_active(false, true, true));
+        assert!(leaves(9, 9, burst_workers_active(false, true, true)));
+        assert!(!leaves(8, 9, burst_workers_active(false, true, true)));
+        // If startup warmup is still active when render phases finish, hold still keeps them.
+        assert!(burst_workers_active(true, true, true));
+        // Without the render-phases hook, retirement follows `holding` alone.
+        assert!(burst_workers_active(true, false, false));
+        assert!(!burst_workers_active(false, false, false));
+        assert!(leaves(9, 9, burst_workers_active(false, false, false)));
+    }
+
+    #[test]
     fn queue_pops_requested_before_compute_before_graphics() {
         let vs1 = super::super::shader("vertex", b"queue-test-vs-1");
         let ps1 = super::super::shader("pixel", b"queue-test-ps-1");
@@ -17883,6 +18198,16 @@ mod tests {
     }
 
     #[test]
+    fn a_small_card_keeps_room_for_the_world() {
+        use super::{card_cap_of, card_keeps_more};
+        assert_eq!(["0", "60", " \"100\" ", "101", "much"].map(card_cap_of), [0, 60, 100, 0, 0]);
+        let gb = 1u64 << 30;
+        assert!(card_keeps_more(60, 7 * gb, 4 * gb) && !card_keeps_more(60, 7 * gb, 5 * gb));
+        assert!(card_keeps_more(0, 7 * gb, 7 * gb), "no bound asked for");
+        assert!(card_keeps_more(60, 0, gb), "a budget not known yet");
+    }
+
+    #[test]
     fn guarded_pipeline_completions_sample_even_with_interleaved_demand_and_honor_a_pause() {
         let builds = AtomicU64::new(0);
         let low = AtomicBool::new(false);
@@ -18476,10 +18801,12 @@ mod leave_out_tests {
     }
 
     #[test]
-    fn amd_leave_out_defaults_to_rx9000_only_and_supports_overrides() {
-        use super::{AMD_MESH_RX9000, parse_amd_leave_out};
-        assert_eq!(parse_amd_leave_out(None, true, true), vec![AMD_MESH_RX9000]);
-        assert!(parse_amd_leave_out(None, true, false).is_empty());
+    fn amd_leave_out_goes_by_the_card_and_supports_overrides() {
+        use super::{AMD_LAMP_PREPASS, AMD_MESH_RX9000, parse_amd_leave_out};
+        assert_eq!(parse_amd_leave_out(None, true, true), vec![AMD_MESH_RX9000, AMD_LAMP_PREPASS]);
+        assert_eq!(parse_amd_leave_out(None, true, false), vec![AMD_LAMP_PREPASS]);
+        assert_eq!(parse_amd_leave_out(Some("default"), true, false), vec![AMD_LAMP_PREPASS]);
+        assert_eq!(parse_amd_leave_out(Some(AMD_MESH_RX9000), true, true), vec![AMD_MESH_RX9000]);
         assert!(parse_amd_leave_out(None, false, false).is_empty());
         assert!(parse_amd_leave_out(Some("0"), true, true).is_empty());
         assert!(parse_amd_leave_out(Some("off"), true, true).is_empty());
@@ -18487,7 +18814,7 @@ mod leave_out_tests {
         assert_eq!(parse_amd_leave_out(Some("on"), false, false), vec![AMD_MESH_RX9000]);
         assert_eq!(
             parse_amd_leave_out(Some("default,0x4CC64E0E379E2541"), true, true),
-            vec![AMD_MESH_RX9000, "4cc64e0e379e2541"]
+            vec![AMD_MESH_RX9000, AMD_LAMP_PREPASS, "4cc64e0e379e2541"]
         );
     }
 

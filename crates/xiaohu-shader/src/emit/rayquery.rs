@@ -8293,7 +8293,11 @@ fn emit_trace_ray_inline(
     );
 }
 
-/// Checks that the ray is ordered and its non-negative lower bound fits inside TMax.
+/// Checks that the ray may be given to the card: its non-negative lower bound fits inside TMax, no
+/// infinity and no NaN is in its origin or direction, and the direction is not nought. D3D12 leaves
+/// any other undefined, and other projects saw Radeon cards stop at some the title makes in the pass
+/// that sorts its reflection rays. One that fails meets nothing. (`shaders/replace/ray_sound.hlsli`
+/// asks the same of the programs written by hand.)
 /// Compares the endpoint bits so the guard agrees with the range passed to TraceRayInline
 /// even when floating-point comparisons flush subnormals.
 fn emit_ray_valid(
@@ -8329,9 +8333,35 @@ fn emit_ray_valid(
         let ordered = s.m.cmp(c, pred::ORD, tmin, tmax);
         (s.m.bin(c, Bin::And, ordered, in_order), clamped)
     };
-    for &v in origin.iter().chain(&direction) {
-        let ordered = s.m.cmp(c, pred::ORD, v, v);
-        valid = s.m.bin(c, Bin::And, valid, ordered);
+    // By the bits, without the signs: the largest of all six is below infinity's, and those of the
+    // direction are not all nought.
+    let no_sign = s.m.i32(0x7FFF_FFFF);
+    let sizes = origin.map(|v| (v, false)).into_iter().chain(direction.map(|v| (v, true)));
+    let (mut largest, mut moves) = (None, None);
+    for (v, of_direction) in sizes {
+        let bits = s.m.cast(c, Cast::Bitcast, v, s.t.i32);
+        let size = s.m.bin(c, Bin::And, bits, no_sign);
+        largest = Some(match largest {
+            None => size,
+            Some(before) => {
+                // (UMax)
+                s.op(c, "binary.i32", crate::emit::bitcode::Attr::ReadNone, s.t.i32, 39, &[before, size])
+            }
+        });
+        if of_direction {
+            moves = Some(match moves {
+                None => size,
+                Some(before) => s.m.bin(c, Bin::Or, before, size),
+            });
+        }
+    }
+    if let (Some(largest), Some(moves)) = (largest, moves) {
+        let finite = s.m.cmp(c, pred::IULT, largest, inf);
+        let nought = s.m.i32(0);
+        let moves = s.m.cmp(c, pred::NE, moves, nought);
+        for sound in [finite, moves] {
+            valid = s.m.bin(c, Bin::And, valid, sound);
+        }
     }
     (valid, clamped_tmin)
 }
@@ -8814,6 +8844,36 @@ mod tests {
                 Some(0),
                 ExpectTmin::Any,
             ),
+            (
+                "infinite_origin_rejected",
+                ray_case(0.5, 1.0, [0.0, f32::NEG_INFINITY, 0.0], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "infinite_direction_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [f32::INFINITY, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "direction_of_nought_rejected",
+                ray_case(0.5, 1.0, [1.0; 3], [0.0, f32::from_bits(0x8000_0000), 0.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "largest_numbers_stay_valid",
+                ray_case(0.5, 1.0, [f32::MAX, f32::MIN, 0.0], [f32::MIN, 0.0, 0.0]),
+                Some(1),
+                ExpectTmin::Exact(0.5f32.to_bits()),
+            ),
+            (
+                "smallest_direction_stays_valid",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, f32::from_bits(0x8000_0001), 0.0]),
+                Some(1),
+                ExpectTmin::Exact(0.5f32.to_bits()),
+            ),
         ];
 
         let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -8885,8 +8945,9 @@ mod tests {
             for ((name, input, want_valid, want_tmin), [got_valid, got_tmin]) in cases.iter().zip(got) {
                 if !clamp_tmin {
                     let tmax = f64::from(f32::from_bits(input[1]));
-                    let ordered = input[2..].iter().all(|&bits| !f32::from_bits(bits).is_nan());
-                    assert_eq!([got_valid, got_tmin], [u32::from(ordered && tmax >= 0.0), 0], "{label}/{name}");
+                    let finite = input[2..].iter().all(|&bits| f32::from_bits(bits).is_finite());
+                    let moves = input[5..].iter().any(|&bits| f32::from_bits(bits) != 0.0);
+                    assert_eq!([got_valid, got_tmin], [u32::from(finite && moves && tmax >= 0.0), 0], "{label}/{name}");
                     continue;
                 }
                 if let Some(want_valid) = want_valid {

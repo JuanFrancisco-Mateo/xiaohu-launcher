@@ -25,6 +25,30 @@ pub fn hint_background() {
     }
 }
 
+/// Bytes of stack `text` (`XIAOHU_WORKER_STACK_MB`) asks for: 2 to 64 MB, else 8.
+fn worker_stack(text: Option<&str>) -> usize {
+    text.and_then(|t| t.trim().parse::<usize>().ok())
+        .filter(|mb| (2..=64).contains(mb))
+        .unwrap_or(8)
+        << 20
+}
+
+/// The beginnings of a thread that translates shaders or has the driver make
+/// pipelines of them: with 8 MB of stack instead of the 2 every thread of ours
+/// has (`XIAOHU_WORKER_STACK_MB`, alias `VICTORY_WORKER_STACK_MB`). Both walk a
+/// program's nested blocks by calls within calls, and how deep that goes is the
+/// program's doing; a stack that runs out ends the game without a word.
+/// Windows only sets addresses aside for it: memory is taken as it is used.
+pub fn deep() -> std::thread::Builder {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    let bytes = *BYTES.get_or_init(|| {
+        let text = std::env::var("XIAOHU_WORKER_STACK_MB")
+            .or_else(|_| std::env::var("VICTORY_WORKER_STACK_MB"));
+        worker_stack(text.ok().as_deref())
+    });
+    std::thread::Builder::new().stack_size(bytes)
+}
+
 /// Record the number of P-cores (fast cores) on a hybrid CPU so GPU worker
 /// pools (such as parallel command-list recording) avoid oversubscribing them.
 pub fn set_hybrid_fast_cores(count: usize) {
@@ -125,4 +149,31 @@ pub use crate::critical_threads::{
 #[inline]
 pub fn process_priority_raised() -> bool {
     PROCESS_PRIORITY_RAISED.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stack_of_a_worker_is_eight_megabytes_or_what_was_asked() {
+        for (text, mb) in [(None, 8), (Some("16"), 16), (Some(" 2 "), 2), (Some("1"), 8), (Some("65"), 8), (Some("x"), 8)] {
+            assert_eq!(worker_stack(text), mb << 20, "{text:?}");
+        }
+    }
+
+    /// 5 MB of calls within calls, which the usual 2 MB cannot hold.
+    #[test]
+    fn a_deep_thread_goes_deeper_than_the_usual_one() {
+        #[inline(never)]
+        fn down(left: usize) -> usize {
+            let room = std::hint::black_box([left as u8; 4096]);
+            if left == 0 { 0 } else { 1 + down(left - 1) + usize::from(room[left % 4096] != left as u8) }
+        }
+        if std::env::var_os("XIAOHU_WORKER_STACK_MB").is_some() || std::env::var_os("VICTORY_WORKER_STACK_MB").is_some() {
+            return;
+        }
+        let calls = (5 << 20) / 4096;
+        assert_eq!(deep().spawn(move || down(calls)).unwrap().join().unwrap(), calls);
+    }
 }

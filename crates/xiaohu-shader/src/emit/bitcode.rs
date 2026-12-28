@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 mod even;
+pub(crate) mod links;
+mod mesh_once;
 pub mod opt;
 mod pairs;
 

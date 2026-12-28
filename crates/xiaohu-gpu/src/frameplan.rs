@@ -42,13 +42,15 @@
 //! `crate::dlssfg`); `small`, `record_first`, `thin_light`, `overlap` and `copy_early` (1,
 //! 0: `crate::live_words`), and so `staging_keep` and `skip_zeros`; for few
 //! cores, each with its switch on, `rec_fast`, `lane_near`, `record_ahead`, `title_clwb`, `ray_scene`,
-//! `queue_turn`, `world_on_time`, `bursts` and `light_first` (0, 1: `xiaohu_core::few_cores::live`); `bus_beside` (0 to 3), `bus_up` and `bus_down` (0, 1:
+//! `queue_turn`, `world_on_time`, `bursts`, `light_first` and `mip_share` (0, 1: `xiaohu_core::few_cores::live`); `bus_beside` (0 to 3), `bus_up` and `bus_down` (0, 1:
 //! `XIAOHU_BUS_BESIDE`, `crate::host::bus_beside`); `tex_arena` (0, 1:
 //! `XIAOHU_TEX_ARENA_ON_CARD`, `crate::texevents`); `lanes` (0, 1, or lanes by name:
 //! `crate::lanes`), `lane_guard` (0, tell, 1: `crate::lane_guard`); `tune` (0, 1:
 //! `XIAOHU_TUNE`, `crate::tuner`); `builds_beside` (0, 1: `XIAOHU_BUILDS_BESIDE`,
 //! `crate::builds_beside`); `feed` and `feed_stays` (0, 1: `XIAOHU_REFLEX_FEED`,
-//! `crate::reflex::feed`). For measuring only: `zero_fill` (1, 0:
+//! `crate::reflex::feed`); `fsr_ghosts` (0, 1, all: `XIAOHU_FSR_FG_CAR_GHOSTS`,
+//! `crate::fsrfg::earlier`); `screen_textures` (0, 1: with `XIAOHU_TEXTURES_FOR_SCREEN` on,
+//! `crate::finer_textures`; textures take seconds to come and go). For measuring only: `zero_fill` (1, 0:
 //! `crate::discard_zero::ask_fill`, the picture may be wrong at 0).
 
 use std::sync::Mutex;
@@ -221,9 +223,11 @@ pub(crate) fn take(what: &str, value: &str) -> bool {
             crate::live_words::ask(what, value)
         }
         "rec_fast" | "lane_near" | "record_ahead" | "title_clwb" | "ray_scene" | "queue_turn" | "world_on_time"
-        | "bursts" | "light_first" => crate::live_words::ask(what, value),
+        | "bursts" | "light_first" | "mip_share" => crate::live_words::ask(what, value),
         "fuse_groups" => crate::fuse_groups::ask(value),
+        "fsr_ghosts" => crate::fsrfg::earlier::ask(value),
         "fill_waits" => crate::fill_waits::ask(value),
+        "screen_textures" => crate::finer_textures::ask_word(value),
         "lean_recorder" => crate::live_words::ask(what, value),
         _ => crate::rests::ask_by_word(what, value) || crate::twin_late::ask_live(what, value),
     }

@@ -10,6 +10,8 @@
 //!   (`Place::Corner`, [`perf`]), copied directly with `CopyTextureRegion`
 //!   (zero barriers, zero shaders, `0.000 ms` GPU overhead while menu is closed).
 //! - Pipeline compilation progress (`Place::Top`, `crate::pipeline`).
+//! - The notice of a trophy won (`Place::Trophy`, [`trophy`]), copied like the
+//!   corner's readings.
 //!
 //! When no panel is shown, present reads one atomic flag (`SHOWN`) and does
 //! nothing; nothing runs on recording threads.
@@ -17,6 +19,7 @@
 mod font;
 mod menu_ui;
 pub mod perf;
+pub mod trophy;
 
 pub use menu_ui::{
     MenuIcon, MenuRow, MenuView, PageTab, RowControl, SidebarTab, SliderHit, render_menu_rgba, render_notice_rgba,
@@ -106,21 +109,33 @@ pub struct Panel {
 /// - `Corner`: 1 Hz FPS pill or F9 perf panel ([`show_in_corner`])
 /// - `Top`: pipeline compilation progress ([`show_at_top`])
 /// - `Notice`: timed non-interactive toast notice ([`show_notice`])
+/// - `Trophy`: a trophy won, where the player wants it ([`show_trophy`])
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
     Notice = 3,
+    Trophy = 4,
 }
 
-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Notice];
+const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Notice, Place::Trophy];
 
 #[derive(Clone)]
 enum Content {
     Grid(Panel),
     Menu(MenuView),
     Notice(String),
+    Trophy(TrophyCard),
+}
+
+/// A trophy's notice, and the card as it was drawn for a picture of that width
+/// and height.
+#[derive(Clone)]
+struct TrophyCard {
+    trophy: trophy::Trophy,
+    size: trophy::Size,
+    ready: Option<std::sync::Arc<(u32, u32, Picture)>>,
 }
 
 struct Slot {
@@ -128,9 +143,12 @@ struct Slot {
     content: Mutex<Option<(u64, Content)>>,
 }
 
-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), content: Mutex::new(None) } }; 4];
+static SLOTS: [Slot; PLACES.len()] =
+    [const { Slot { shown: AtomicBool::new(false), content: Mutex::new(None) } }; PLACES.len()];
 /// Expiry instant for the timed [`Place::Notice`] banner, if any.
 static NOTICE_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
+/// The same for [`Place::Trophy`].
+static TROPHY_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 /// Whether any panel shows: the one thing present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 static CHANGING: Mutex<()> = Mutex::new(());
@@ -232,6 +250,24 @@ pub fn show_notice_once_seen(text: String, duration: Duration) {
 pub fn hide_notice() {
     *NOTICE_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     take_away(Place::Notice);
+}
+
+/// Shows the notice of a trophy won for `duration`, in place of the one shown
+/// there. The card is drawn here, on the calling thread, for the output as it is.
+pub fn show_trophy(trophy: trophy::Trophy, look: trophy::Look, duration: Duration) {
+    let ready = crate::host::output_size().map(|[width, height]| {
+        let (_, _, w, h) = copy::overlay_bounds(width, height, crate::planes::picture_viewport([width, height]));
+        std::sync::Arc::new((w, h, trophy::raster(&trophy, look.size, w, h)))
+    });
+    trophy::keep_spot(look.spot);
+    *TROPHY_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + duration);
+    put_content(Place::Trophy, Content::Trophy(TrophyCard { trophy, size: look.size, ready }));
+}
+
+/// Takes a trophy's notice away at once.
+pub fn hide_trophy() {
+    *TROPHY_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    take_away(Place::Trophy);
 }
 
 /// Whether any panel is currently shown.
@@ -416,6 +452,7 @@ fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
 }
 
 /// A panel drawn: `width` x `height` pixels, straight RGBA, rows top to bottom.
+#[derive(Clone)]
 pub(crate) struct Picture {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -1646,7 +1683,7 @@ mod copy {
 
     use super::{
         Band, Content, Look, PLACES, Place, SLOTS, Texel, encode, menu_ui, picture, raster, scale, size, squeeze,
-        squeeze_of,
+        squeeze_of, trophy,
     };
 
     const BLIT_HLSL: &str = r#"
@@ -2185,7 +2222,7 @@ float4 ps(V v) : SV_Target {
         None
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+    static DRAWN: [Mutex<Option<Drawn>>; PLACES.len()] = [const { Mutex::new(None) }; PLACES.len()];
 
     pub(super) fn texel(format: DXGI_FORMAT, hdr10: bool) -> Option<Texel> {
         Some(match format {
@@ -2239,10 +2276,20 @@ float4 ps(V v) : SV_Target {
                     continue;
                 }
             }
+            if place == Place::Trophy {
+                let over = super::TROPHY_DEADLINE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some_and(|until| std::time::Instant::now() >= until);
+                if over {
+                    super::hide_trophy();
+                    continue;
+                }
+            }
             if let Some((resources, rect)) =
                 record_one(host, list, back, format, texel, width, height, place, &occupied)
             {
-                if matches!(place, Place::Corner | Place::Top) {
+                if matches!(place, Place::Corner | Place::Top | Place::Notice) {
                     occupied.push(rect);
                 }
                 buffers.push(resources);
@@ -2291,6 +2338,16 @@ float4 ps(V v) : SV_Target {
                 (Place::Notice, Content::Notice(text)) => {
                     let pic = menu_ui::raster_notice(text, bw, bh);
                     let inset = (14.0 * menu_ui::menu_scale(bw, bh)).round().max(8.0) as u32;
+                    (pic.width + 2 * inset <= bw && pic.height + 2 * inset <= bh).then_some(())?;
+                    (pic, inset)
+                }
+                (Place::Trophy, Content::Trophy(card)) => {
+                    let pic = match card.ready.as_deref() {
+                        Some((w, h, pic)) if (*w, *h) == (bw, bh) => pic.clone(),
+                        // (The window's size changed since.)
+                        _ => trophy::raster(&card.trophy, card.size, bw, bh),
+                    };
+                    let inset = trophy::inset(bw, bh);
                     (pic.width + 2 * inset <= bw && pic.height + 2 * inset <= bh).then_some(())?;
                     (pic, inset)
                 }
@@ -2357,6 +2414,7 @@ float4 ps(V v) : SV_Target {
                 let y = y.min(by + bh.saturating_sub(f.Height + inset));
                 (x, y)
             }
+            Place::Trophy => trophy::at(trophy::spot(), bounds, (f.Width, f.Height), inset, occupied),
         };
         let rect = (x, y, f.Width, f.Height);
         if place == Place::Middle {

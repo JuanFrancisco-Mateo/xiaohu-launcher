@@ -92,6 +92,8 @@ struct Totals {
     submitted: Submitted,
     /// Likewise: the longest of each `crate::freeze::Stage`.
     stages_us: [u64; STAGES],
+    /// What Windows had moved out of the game's card memory (`crate::moved_out`).
+    moved_out: Option<u64>,
 }
 
 /// Where a frame's submissions lay (`crate::frame_links`).
@@ -241,6 +243,7 @@ impl Totals {
             stood_us: crate::freeze::stood_us(),
             submitted,
             stages_us,
+            moved_out: crate::moved_out::last(),
         }
     }
 }
@@ -321,6 +324,8 @@ struct Long {
     stand_us: u64,
     /// Since a world, or the scene shown while loading, came on the screen.
     shown_us: u64,
+    /// What Windows had moved out of the game's card memory at the present before, and at this one.
+    moved_out: [Option<u64>; 2],
 }
 
 impl Long {
@@ -537,6 +542,7 @@ impl LongFrames {
             stood_us: std::array::from_fn(|i| now.stood_us[i].saturating_sub(before.stood_us[i])),
             stages_us: now.stages_us,
             stand_us: now.submitted.most_us,
+            moved_out: [before.moved_out, now.moved_out],
             shown_us: now_us.saturating_sub(self.shown_at_us),
         };
         let cause = long.cause(self.processors, &self.all, &self.all_links);
@@ -635,6 +641,7 @@ impl LongFrames {
         let _ = write!(out, "; the longest stand between two submissions of the longest {:.1} ms", ms(l.stand_us));
         // The scene shown while loading is drawn as a world is: its frames are not frames of play.
         let _ = write!(out, "; the longest came {:.1} s after the last loading or streaming pause", ms(l.shown_us) / 1e3);
+        out.push_str(&crate::moved_out::around_text(l.moved_out[0], l.moved_out[1]));
         out
     }
 }
@@ -929,7 +936,7 @@ mod tests {
         // 131 ms in one buffer's making, a bind beside it.
         r.totals.stood_us[0] += 131 * MS;
         r.totals.stood_us[3] += 6 * MS;
-        r.totals.stages_us = [MS / 2, 4 * MS, 9 * MS];
+        r.totals.stages_us = [MS / 2, 4 * MS, 9 * MS, 0];
         r.frame(159, 4, 2, true);
         r.totals.stages_us = [0; STAGES];
         // Two recorders in the driver's binds.
@@ -948,7 +955,7 @@ mod tests {
         for part in [
             "; of the unnamed, half or more was: buffers made with memory of their own 1 (134 ms), slow pipeline binds in the driver 1 (40 ms); since the start: buffers ",
             "in the longest, in threads' time: buffers made with memory of their own 131.0 ms, heaps made on another thread 0.0 ms, the pass over the heap's buffer views 0.0 ms, slow pipeline binds in the driver 6.0 ms; ",
-            "; the longest stages of its submissions: waiting for the submission lock 0.5 ms, preparing a submission 4.0 ms, handing a submission to the driver 9.0 ms; the longest stand ",
+            "; the longest stages of its submissions: waiting for the submission lock 0.5 ms, preparing a submission 4.0 ms, handing a submission to the driver 9.0 ms, Windows' Present of a picture among its lists 0.0 ms; the longest stand ",
         ] {
             assert!(r.lines[0].contains(part), "{part} in {}", r.lines[0]);
         }

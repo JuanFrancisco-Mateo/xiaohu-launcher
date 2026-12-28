@@ -642,7 +642,7 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
             hasher.update(b"\n");
         }
 
-        for src in xiaohu_gpu::shader_cache::key_sources() {
+        for src in xiaohu_shader::sources() {
             hasher.update(src.as_bytes());
             hasher.update(b"\0");
         }
@@ -966,6 +966,16 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
         "XIAOHU_MESH_FLAT",
         "XIAOHU_WIRE_SHADOWS",
         "VICTORY_WIRE_SHADOWS",
+        "XIAOHU_MESH_OUTPUTS_ONCE",
+        "VICTORY_MESH_OUTPUTS_ONCE",
+        "XIAOHU_AMD_LANE_INDEX",
+        "VICTORY_AMD_LANE_INDEX",
+        "XIAOHU_AMD_TAILS",
+        "VICTORY_AMD_TAILS",
+        "XIAOHU_AMD_NEST_JOINS",
+        "VICTORY_AMD_NEST_JOINS",
+        "XIAOHU_AMD_WHOLE_WAVES",
+        "VICTORY_AMD_WHOLE_WAVES",
     ];
 
     for &sw in xiaohu_shader::SWITCHES.iter().chain(extra_switches.iter()) {
@@ -989,6 +999,22 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
     let wires = wires.into_iter().flatten().find(|v| !v.trim().is_empty());
     if wires.is_some_and(|v| xiaohu_core::switch::on_off(xiaohu_core::switch::unquoted(&v)) == Some(false)) {
         hasher.update(b"wire_shadows=0\n");
+    }
+    // Asked for on a Radeon alone (`amd_try`), and hashed only then, as above.
+    let once = [get("XIAOHU_MESH_OUTPUTS_ONCE"), get("VICTORY_MESH_OUTPUTS_ONCE")];
+    let once = once.into_iter().flatten().find(|v| !v.trim().is_empty());
+    if let Some(v) = once.filter(|v| xiaohu_core::switch::on_off(xiaohu_core::switch::unquoted(v)) != Some(false)) {
+        hasher.update(b"mesh_outputs_once=");
+        hasher.update(v.as_bytes());
+        hasher.update(b"\n");
+    }
+    for name in ["XIAOHU_AMD_LANE_INDEX", "VICTORY_AMD_LANE_INDEX", "XIAOHU_AMD_TAILS", "VICTORY_AMD_TAILS", "XIAOHU_AMD_NEST_JOINS", "VICTORY_AMD_NEST_JOINS", "XIAOHU_AMD_WHOLE_WAVES", "VICTORY_AMD_WHOLE_WAVES"] {
+        if let Some(v) = get(name).filter(|v| !v.trim().is_empty()) {
+            hasher.update(name.as_bytes());
+            hasher.update(b"=");
+            hasher.update(v.as_bytes());
+            hasher.update(b"\n");
+        }
     }
     let shift_words = get("XIAOHU_SHIFT_WORDS").is_some();
     if shift_words {

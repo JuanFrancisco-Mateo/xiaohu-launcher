@@ -744,6 +744,23 @@ impl Shader {
         })
     }
 
+    /// The program translated as [`Shader::translated`] has it, past the shader cache: for the
+    /// thread that makes a pair of it (`crate::pair_pack`). A program whose code is a
+    /// replacement's has none.
+    pub(crate) fn translate_apart(&self) -> Result<xiaohu_shader::emit::HostShader, String> {
+        let layout = self.user_layout(false, true);
+        crate::descriptor::host::probe_view_limit();
+        catch_translation(self.stage, &self.hash, false, || {
+            let translate = || xiaohu_shader::emit::translate(&self.container);
+            match layout {
+                UserLayout::Process => translate(),
+                UserLayout::ListWords => xiaohu_shader::emit::with_list_words(translate),
+                UserLayout::Console => return Err("a layout of its own".to_owned()),
+            }
+            .map_err(|e| e.to_string())
+        })
+    }
+
     pub(crate) fn translated(&self) -> Option<&Translated> {
         timed(
             &self.translated,

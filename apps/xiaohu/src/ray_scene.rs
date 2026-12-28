@@ -1,4 +1,4 @@
-//! `XIAOHU_RAY_SCENE_REST` (alias `VICTORY_RAY_SCENE_REST`), off by default, title build 1.0.2.1 only: with ray
+//! `XIAOHU_RAY_SCENE_REST` (alias `VICTORY_RAY_SCENE_REST`), on by default, title build 1.0.2.1 only: with ray
 //! tracing off the title does not prepare its scene for rays.
 //!
 //! **What the title does.** On the console rays are always there. In every frame one recording thread goes
@@ -10,6 +10,10 @@
 //! **What this does.** The same function has a short form, for its menus, which leaves the list of instances
 //! empty (its argument is 0, `+0x16EF2FD`). It takes that one in every frame while ray tracing is off. As
 //! nothing goes to the queue beside then, the title is told that it is not in use for this either (`+0x325EDD8`).
+//!
+//! **With rays on** (or `XIAOHU_BVH_MISS=0`, where rays read the title's own structures) nothing is put in place
+//! unless the switch is set. Ray tracing cannot come on in a run (the menu's row holds for the next start), and both
+//! calls ask again in every frame.
 //!
 //! `swap` is for measuring: the short form and the title's own by turns of 600 frames, and `play.log` compares
 //! what the work and the frames took. `XIAOHU_AT` can change the form too, with the switch on (`ray_scene=0|1`).
@@ -55,6 +59,7 @@ enum Ask {
 fn ask(value: &str) -> Ask {
     let value = xiaohu_core::switch::unquoted(value.trim()).trim();
     match xiaohu_core::switch::on_off(value) {
+        _ if value.is_empty() => Ask::On,
         Some(true) => Ask::On,
         None if value.eq_ignore_ascii_case("swap") => Ask::Swap,
         _ => Ask::Off,
@@ -179,9 +184,12 @@ extern "system" fn prepares(in_full: u8) {
 /// # Safety
 /// `base` is the mapped title image, never unmapped; no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
-    let Ok(value) = std::env::var(SWITCH).or_else(|_| std::env::var(SWITCH_ALIAS)) else { return };
+    let value = std::env::var(SWITCH).or_else(|_| std::env::var(SWITCH_ALIAS)).unwrap_or_default();
     let asked = ask(&value);
     if asked == Ask::Off {
+        return;
+    }
+    if value.trim().is_empty() && !no_ray_reads_it() {
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
@@ -224,9 +232,15 @@ mod tests {
 
     #[test]
     fn the_switch_takes_its_words() {
-        for (value, want) in
-            [("", Ask::Off), ("off", Ask::Off), ("what", Ask::Off), ("\"1\"", Ask::On), (" SWAP ", Ask::Swap)]
-        {
+        for (value, want) in [
+            ("", Ask::On),
+            (" ", Ask::On),
+            ("0", Ask::Off),
+            ("off", Ask::Off),
+            ("what", Ask::Off),
+            ("\"1\"", Ask::On),
+            (" SWAP ", Ask::Swap),
+        ] {
             assert_eq!(ask(value), want, "{value:?}");
         }
     }

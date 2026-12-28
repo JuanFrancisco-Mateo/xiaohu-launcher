@@ -172,6 +172,45 @@ impl ButtonLayout {
     }
 }
 
+/// The buttons a pad says are held from the moment it is opened on, by number.
+/// They press nothing until they were let go once: a second pad that lies on a
+/// button, or one whose report is not what it describes, would hold a button of
+/// the game for good. A pad that says nothing until something changes has its
+/// first report later than [`Stuck::AT_ONCE`]: that is a press, and counts.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Stuck(Option<Vec<u16>>);
+
+#[cfg(any(windows, test))]
+impl Stuck {
+    /// A pad that reports all the time has done so by then.
+    const AT_ONCE: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// Takes those out of `pressed` that were never let go; returns how many
+    /// are left. `since` the pad was opened.
+    fn leave_out(&mut self, pressed: &mut [u16], since: std::time::Duration) -> usize {
+        let stuck = self.0.get_or_insert_with(|| {
+            let held = if since < Self::AT_ONCE { pressed.to_vec() } else { Vec::new() };
+            if !held.is_empty() {
+                tracing::info!(buttons = ?held, "generic HID pad: held as it was opened, not read until let go once");
+            }
+            held
+        });
+        if stuck.is_empty() {
+            return pressed.len();
+        }
+        stuck.retain(|n| pressed.contains(n));
+        let mut left = 0;
+        for i in 0..pressed.len() {
+            if !stuck.contains(&pressed[i]) {
+                pressed[left] = pressed[i];
+                left += 1;
+            }
+        }
+        left
+    }
+}
+
 /// Decodes a HID Hat Switch value into D-pad bits (`UP`, `DOWN`, `LEFT`, `RIGHT`).
 pub fn hat_to_dpad(value: i32, logical_min: i32, logical_max: i32) -> u32 {
     if value < logical_min || value > logical_max {
@@ -599,6 +638,7 @@ mod win {
         let report_len = caps.InputReportByteLength as usize;
         let mut report = vec![0u8; report_len];
         let mut usages = vec![0u16; 64];
+        let (mut stuck, opened) = (super::Stuck::default(), std::time::Instant::now());
 
         // SAFETY: event handle owned for the lifetime of this reader thread.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
@@ -663,8 +703,10 @@ mod win {
                 )
             };
             if st == HIDP_STATUS_SUCCESS {
+                let pressed = usage_count.min(usages.len() as u32) as usize;
+                let pressed = stuck.leave_out(&mut usages[..pressed], opened.elapsed());
                 layout.apply_buttons(
-                    &usages[..usage_count.min(usages.len() as u32) as usize],
+                    &usages[..pressed],
                     &mut pad,
                     super::super::bindings::reads_extra(),
                 );
@@ -767,6 +809,28 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_button_held_as_the_pad_is_opened_counts_once_it_was_let_go() {
+        use std::time::Duration;
+        let (now, later) = (Duration::from_millis(8), Duration::from_secs(4));
+        let after = |stuck: &mut Stuck, held: &[u16], since| {
+            let mut held = held.to_vec();
+            let left = stuck.leave_out(&mut held, since);
+            held.truncate(left);
+            held
+        };
+        let mut stuck = Stuck::default();
+        assert_eq!(after(&mut stuck, &[1, 5], now), [0u16; 0]);
+        assert_eq!(after(&mut stuck, &[1, 2, 5], later), [2], "the others work");
+        assert_eq!(after(&mut stuck, &[5], later), [0u16; 0]);
+        assert_eq!(after(&mut stuck, &[1, 5], later), [1], "1 was let go, 5 never");
+        // At rest as it is opened, or silent until its first press: nothing is left out.
+        let mut rest = Stuck::default();
+        assert_eq!(after(&mut rest, &[], now), [0u16; 0]);
+        assert_eq!(after(&mut rest, &[3], now), [3]);
+        assert_eq!(after(&mut Stuck::default(), &[7], later), [7]);
+    }
 
     #[test]
     fn layout_parse_accepts_12_16_and_20_buttons_and_rejects_other_lengths() {

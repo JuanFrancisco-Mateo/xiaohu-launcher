@@ -861,6 +861,10 @@ pub(crate) fn resolve_subresource_layout(
     Some(layout)
 }
 
+/// Most brackets name a whole texture and need at most one transition on
+/// each side. Larger mixed-layout pairs reserve their exact spill size.
+pub(crate) type TextureBrackets = smallvec::SmallVec<[Texture; 1]>;
+
 /// The texture barriers that take host texture `texture` of a title
 /// texture, at a submission (ahead of or behind its lists: the layouts it
 /// has are those of the lists submitted, `HostTexture::layouts`), to a
@@ -870,35 +874,65 @@ pub(crate) fn resolve_subresource_layout(
 /// it back: none for a subresource whose layout holds the access. One in
 /// no layout (the title's last barrier left it UNDEFINED) is taken from
 /// and back to UNDEFINED with no access, as the specification asks.
-pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
+pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (TextureBrackets, TextureBrackets) {
     let (there, back, _) = bracket_for_queue(texture, access);
     (there, back)
 }
 
 /// Include queue compatibility even for subresources that need no transition.
-pub(crate) fn bracket_for_queue(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>, bool) {
-    let mut layouts = texture.layouts();
-    let mut compute = true;
-    // Readable ranges still constrain the queue. Filter the snapshot in
-    // place so both outputs have an exact size without repeating holds.
-    layouts.retain(|&(_, layout)| {
-        compute &= is_native_compute_layout(layout);
-        !holds(layout, access)
-    });
-    let mut there = Vec::with_capacity(layouts.len());
-    let mut back = Vec::with_capacity(layouts.len());
-    for (sub, layout) in layouts {
-        let [to, from] = around(&texture.texture, sub, layout, access);
-        there.push(to);
-        back.push(from);
-    }
+pub(crate) fn bracket_for_queue(texture: &crate::resource::HostTexture, access: u32) -> (TextureBrackets, TextureBrackets, bool) {
+    let layouts = texture.layout_snapshot();
+    let (mut there, mut back, compute) =
+        bracket_ranges(&layouts, access, |sub, layout, access| around(&texture.texture, sub, layout, access));
     if crate::perf_flags::scoped_barriers() && there.len() > 1 {
         let shape = texture.shape();
-        merge_texture_runs(&mut there, |_| Some(shape));
-        merge_texture_runs(&mut back, |_| Some(shape));
+        let len = merge_texture_runs_slice(&mut there, |_| Some(shape));
+        there.truncate(len);
+        let len = merge_texture_runs_slice(&mut back, |_| Some(shape));
+        back.truncate(len);
     }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
+    (there, back, compute)
+}
+
+fn bracket_ranges(
+    layouts: &crate::resource::Layouts,
+    access: u32,
+    mut around: impl FnMut([u32; 6], u32, u32) -> [Texture; 2],
+) -> (TextureBrackets, TextureBrackets, bool) {
+    if let Some(layout) = layouts.uniform() {
+        let compute = is_native_compute_layout(layout);
+        if holds(layout, access) {
+            return (TextureBrackets::new(), TextureBrackets::new(), compute);
+        }
+        let [to, from] = around(WHOLE, layout, access);
+        return (smallvec::smallvec![to], smallvec::smallvec![from], compute);
+    }
+    let each = layouts.each_layouts();
+    let mut compute = true;
+    // Readable ranges still constrain the queue. Count exact transitions
+    // over the compact, detached words; no tuple array is materialized.
+    let count = each
+        .iter()
+        .filter(|&&layout| {
+            compute &= is_native_compute_layout(layout);
+            !holds(layout, access)
+        })
+        .count();
+    if count == 0 {
+        return (TextureBrackets::new(), TextureBrackets::new(), compute);
+    }
+    let mut there = TextureBrackets::with_capacity(count);
+    let mut back = TextureBrackets::with_capacity(count);
+    for (i, &layout) in each.iter().enumerate() {
+        if holds(layout, access) {
+            continue;
+        }
+        let [to, from] = around([i as u32, 0, 0, 0, 0, 0], layout, access);
+        there.push(to);
+        back.push(from);
+    }
     (there, back, compute)
 }
 
@@ -1050,12 +1084,12 @@ fn merge_adjacent_sub_ranges(
 /// when they share `(sync, access, layout, flags)` and cover duplicate or
 /// contiguous subresource spans (folding multi-axis spans such as all mips of
 /// consecutive slices into one box or [`WHOLE`]).
-fn merge_texture_runs(
-    textures: &mut Vec<Texture>,
+fn merge_texture_runs_slice(
+    textures: &mut [Texture],
     mut shape_of: impl FnMut(*mut core::ffi::c_void) -> Option<[u32; 3]>,
-) {
+) -> usize {
     if textures.len() <= 1 {
-        return;
+        return textures.len();
     }
     let mut write = 0usize;
     for read in 0..textures.len() {
@@ -1079,6 +1113,14 @@ fn merge_texture_runs(
             }
         }
     }
+    write
+}
+
+fn merge_texture_runs(
+    textures: &mut Vec<Texture>,
+    shape_of: impl FnMut(*mut core::ffi::c_void) -> Option<[u32; 3]>,
+) {
+    let write = merge_texture_runs_slice(textures, shape_of);
     textures.truncate(write);
 }
 
@@ -2530,6 +2572,19 @@ fn classify_twin_barrier([from, to]: [u32; 2]) -> TwinBarrierCopy {
     }
 }
 
+impl TwinBarrierCopy {
+    /// Whether the twin is made at such a barrier where it is not there yet
+    /// (`XIAOHU_LAZY_DEPTH_TWINS`): at both copies. Lists are recorded side by
+    /// side, so the barrier out can be recorded before the list ahead of it on
+    /// the card has made the twin and has shaders write it: with no copy
+    /// recorded, what they wrote never came back to the texture. A texture no
+    /// shader writes never leaves unordered access and still gets no twin.
+    #[inline]
+    fn makes_twin(self) -> bool {
+        self != TwinBarrierCopy::None
+    }
+}
+
 /// What orders the colour twin's accesses at a title barrier on its depth
 /// texture: the texture barrier made of the entry does not name the twin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2800,7 +2855,7 @@ impl Read {
         let lazy = crate::perf_flags::lazy_depth_twins();
         let twin = if lazy {
             if depth_unordered {
-                if copy_dir == TwinBarrierCopy::In {
+                if copy_dir.makes_twin() {
                     crate::resource::ensure_twin(resource)
                 } else {
                     crate::resource::twin_if_made(resource).cloned()
@@ -3150,7 +3205,7 @@ impl Read {
         let lazy = crate::perf_flags::lazy_depth_twins();
         let twin = if lazy {
             if depth_unordered {
-                if copy_dir == TwinBarrierCopy::In {
+                if copy_dir.makes_twin() {
                     crate::resource::ensure_twin_ref(resource)
                 } else {
                     crate::resource::twin_if_made(resource)
@@ -10137,6 +10192,8 @@ mod tests {
             for other in defined_non_uav {
                 assert_eq!(classify_twin_barrier([other, uav]), TwinBarrierCopy::In);
                 assert_eq!(classify_twin_barrier([uav, other]), TwinBarrierCopy::Out);
+                // Both copies need the twin, made or not: the list that leaves can be recorded first.
+                assert!(classify_twin_barrier([other, uav]).makes_twin() && classify_twin_barrier([uav, other]).makes_twin());
             }
         }
         // Pure depth/SRV/copy transitions never trigger twin copies or lazy materialisation.
@@ -10145,6 +10202,7 @@ mod tests {
             assert_eq!(classify_twin_barrier([a, LAYOUT_UNDEFINED]), TwinBarrierCopy::None);
             for &b in &defined_non_uav {
                 assert_eq!(classify_twin_barrier([a, b]), TwinBarrierCopy::None);
+                assert!(!classify_twin_barrier([a, b]).makes_twin());
             }
         }
     }

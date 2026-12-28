@@ -22,7 +22,6 @@ pub use digest_manifest::{
 };
 pub use reuse::reuse_preload_entries;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -350,6 +349,10 @@ struct SettingsKeyInputs<'a> {
     amd_join_edges: bool,
     amd_scalar_clamp: bool,
     amd_rq_lane_guard: bool,
+    /// (on RX 6000 cards: `xiaohu_shader::emit::amd_lane_index`)
+    amd_lane_index: bool,
+    /// (on every AMD card: `xiaohu_shader::emit::amd_rain_index`)
+    amd_rain_index: bool,
     shader_cfg_simplify: bool,
     shader_float_bitcast_opt: bool,
     shader_known_bits: bool,
@@ -426,70 +429,7 @@ fn hash_tagged(hash: &mut blake3::Hasher, domain: &[u8], key: &[u8], value: &[u8
 }
 
 fn sources_digest() -> [u8; 32] {
-    sources_digest_from(key_sources().iter().map(|s| &**s))
-}
-
-/// [`sources_digest`] of 3.10.0, as its `victory.exe shader-digest-manifest --print-sources-digest`
-/// prints it.
-const SOURCES_KEPT: [u8; 32] = [
-    0x39, 0xfb, 0xc9, 0x74, 0xee, 0x1e, 0xc9, 0x74, 0x5a, 0x98, 0x73, 0x40, 0x8e, 0xad, 0x3f, 0xc8,
-    0x39, 0xb4, 0x85, 0x96, 0x8f, 0x8b, 0x3d, 0x55, 0x6d, 0x07, 0x8f, 0x00, 0x9d, 0x97, 0xe9, 0x9e,
-];
-
-/// [`sources_digest_from`] of the one state of the translator's sources that is keyed as
-/// [`SOURCES_KEPT`]: what differs from 3.10.0 there stands between marks ([`without_marks`]) and
-/// changes the translation of no program but those whose own keys say so (`emit::rules_for`), so
-/// that every other shader a player has prepared stays good. With any other change to any of the
-/// sources this digest is another one, and they are keyed by their text again. When that is
-/// wanted (the next change to the translator itself), take these two and the marks out.
-const SOURCES_KEYED_AS_KEPT: [u8; 32] = [
-    0x98, 0xd1, 0xa8, 0x25, 0xff, 0x04, 0x19, 0xc3, 0x29, 0xc2, 0xd0, 0x95, 0x8f, 0x1f, 0x89, 0xe3,
-    0x08, 0xd5, 0x99, 0x4b, 0x52, 0x62, 0x7b, 0xfd, 0x1d, 0xba, 0x52, 0xe9, 0xea, 0xe5, 0xba, 0x01,
-];
-
-/// The translator's sources as the keys take them ([`key_sources_of`]).
-pub fn key_sources() -> &'static [Cow<'static, str>] {
-    static SOURCES: OnceLock<Vec<Cow<'static, str>>> = OnceLock::new();
-    SOURCES.get_or_init(|| key_sources_of(xiaohu_shader::sources()))
-}
-
-/// `sources` themselves; those of [`SOURCES_KEYED_AS_KEPT`] as they were in 3.10.0.
-fn key_sources_of<'a>(sources: &[&'a str]) -> Vec<Cow<'a, str>> {
-    if sources_digest_from(sources.iter().copied()) == SOURCES_KEYED_AS_KEPT {
-        let kept: Vec<_> = sources.iter().map(|&source| without_marks(source)).collect();
-        if sources_digest_from(kept.iter().map(|s| &**s)) == SOURCES_KEPT {
-            return kept;
-        }
-    }
-    sources.iter().map(|&source| Cow::Borrowed(source)).collect()
-}
-
-/// `source` before what its marks stand for: without the lines from `// key-kept: new {` to
-/// `// key-kept: }`, and with the line behind `// key-kept: was ` for the one below it.
-fn without_marks(source: &str) -> Cow<'_, str> {
-    if !source.contains("// key-kept: ") {
-        return Cow::Borrowed(source);
-    }
-    let mut before = String::with_capacity(source.len());
-    let mut lines = source.split_inclusive('\n');
-    while let Some(line) = lines.next() {
-        let text = line.trim();
-        if text == "// key-kept: new {" {
-            for line in lines.by_ref() {
-                if line.trim() == "// key-kept: }" {
-                    break;
-                }
-            }
-        } else if let Some(was) = text.strip_prefix("// key-kept: was ") {
-            before.push_str(&line[..line.len() - line.trim_start().len()]);
-            before.push_str(was);
-            before.push('\n');
-            lines.next();
-        } else {
-            before.push_str(line);
-        }
-    }
-    Cow::Owned(before)
+    sources_digest_from(xiaohu_shader::sources().iter().copied())
 }
 
 fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
@@ -503,6 +443,8 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 
 /// Switches already represented by typed fields in [`SettingsKeyInputs`].
 const NORMALIZED_SWITCHES: &[&str] = &[
+    "XIAOHU_AMD_LANE_INDEX",
+    "VICTORY_AMD_LANE_INDEX",
     "XIAOHU_SHADER_LOOP_LIMIT",
     "XIAOHU_SHADER_OPT",
     "XIAOHU_SHADER_D2",
@@ -680,6 +622,12 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.amd_rq_lane_guard {
         hash_tagged(hash, b"opt", b"amd_rq_lane_guard", &[1]);
     }
+    if settings.amd_lane_index {
+        hash_tagged(hash, b"opt", b"amd_lane_index", &[1]);
+    }
+    if settings.amd_rain_index {
+        hash_tagged(hash, b"opt", b"amd_rain_index", &[1]);
+    }
     // Recorded only when on, so the keys of other hosts stay as they were.
     if settings.native_f16 {
         hash_tagged(hash, b"opt", b"native_f16", &[1]);
@@ -819,6 +767,8 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         amd_join_edges: xiaohu_shader::emit::amd_join_edges(),
         amd_scalar_clamp: xiaohu_shader::emit::amd_scalar_clamp(),
         amd_rq_lane_guard: xiaohu_shader::emit::amd_rq_lane_guard(),
+        amd_lane_index: xiaohu_shader::emit::amd_lane_index(),
+        amd_rain_index: xiaohu_shader::emit::amd_rain_index(),
         shader_cfg_simplify: xiaohu_shader::emit::shader_cfg_simplify(),
         shader_float_bitcast_opt: xiaohu_shader::emit::shader_float_bitcast_opt(),
         shader_known_bits: xiaohu_shader::emit::shader_known_bits(),
@@ -1118,6 +1068,61 @@ fn translation(
         ),
         None => translate(container),
     }
+}
+
+/// The place in the shader cache of what `crate::pair_pack` made of two codes.
+pub(crate) struct KeptPair(Option<(&'static Cache, CacheKey)>);
+
+/// The pair made of the ordinary codes `mesh` and `pixel`, and of `built`, the build of a replaced
+/// pixel program that goes with it: by all the bytes, by what makes the pairs and by the
+/// translator, whose settings are in them. `whole`: with every half (`pair_pack::Form::Whole`).
+pub(crate) fn kept_pair(mesh: &[u8], pixel: &[u8], built: Option<&[u8]>, whole: bool) -> KeptPair {
+    let [pack, links] = xiaohu_shader::PAIR_PACK_SOURCES;
+    KeptPair(CACHE.get().map(|cache| {
+        let form: &[u8] = if whole { b"whole" } else { b"step" };
+        let parts: [&[u8]; 7] =
+            [&build()[..], pack.as_bytes(), links.as_bytes(), form, mesh, pixel, built.unwrap_or_default()];
+        (cache, CacheKey::from_parts("shader-pair.dxil", 1, &parts))
+    }))
+}
+
+impl KeptPair {
+    /// `Some(None)`: known to keep its ordinary programs.
+    pub(crate) fn read(&self) -> Option<Option<[Vec<u8>; 2]>> {
+        let (cache, key) = self.0.as_ref()?;
+        pair_of_bytes(&cache.read_bytes(key)?)
+    }
+
+    pub(crate) fn write(self, codes: Option<&[Vec<u8>; 2]>) {
+        if let Some((cache, key)) = self.0
+            && !PRELOAD_READ_ONLY.load(Ordering::Relaxed)
+        {
+            enqueue_write(cache, key, pair_bytes(codes), false);
+        }
+    }
+}
+
+const PAIR_TAG: &[u8; 8] = b"XHPAIR1\0";
+
+fn pair_bytes(codes: Option<&[Vec<u8>; 2]>) -> Vec<u8> {
+    let mut out = PAIR_TAG.to_vec();
+    if let Some([ms, ps]) = codes {
+        out.extend((ms.len() as u64).to_le_bytes());
+        out.extend(ms);
+        out.extend(ps);
+    }
+    out
+}
+
+fn pair_of_bytes(bytes: &[u8]) -> Option<Option<[Vec<u8>; 2]>> {
+    let rest = bytes.strip_prefix(&PAIR_TAG[..])?;
+    if rest.is_empty() {
+        return Some(None);
+    }
+    let (len, codes) = rest.split_first_chunk::<8>()?;
+    let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+    let (ms, ps) = codes.split_at_checked(len)?;
+    (!ms.is_empty() && !ps.is_empty()).then(|| Some([ms.to_vec(), ps.to_vec()]))
 }
 
 /// Converter version for shader cache entries (v2 distinguishes 32-lane hosts).

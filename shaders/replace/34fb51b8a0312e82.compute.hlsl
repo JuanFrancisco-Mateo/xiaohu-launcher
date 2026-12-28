@@ -13,6 +13,7 @@
 // longer memory for the indirect light, see gi_hold.hlsli. Without the define not a line of it is here.
 
 #include "view_heap_layout.hlsli"
+#include "radeon_floats.hlsli"
 #include "list_words.hlsli"
 
 XIAOHU_USER_DATA(ud, 2)
@@ -27,7 +28,12 @@ static const uint MAX_BYTE = 2147483584u;
 
 uint list_word(uint table_base, uint byte_off)
 {
+#ifdef XIAOHU_RADEON_FLOATS
+    // (every offset is a multiple of 32, and the place of a word is below 2^30: no limit needed)
+    return table_lists.Load(((table_base >> 5u) << 2u) + (byte_off >> 3u));
+#else
     return table_lists.Load(min(((table_base + byte_off) >> 5u) << 2u, MAX_BYTE));
+#endif
 }
 
 uint table_slot(uint table_base, uint byte_off)
@@ -60,6 +66,13 @@ uint raw_off(uint base, uint off)
     return min((s < base) ? off : s, MAX_BYTE);
 }
 
+#ifdef XIAOHU_RADEON_FLOATS
+// The plain product (radeon_floats.hlsli): the factors are finite, or zero times them ends in zero all the same.
+float lmul(float a, float b) { return a * b; }
+float3 lmul3(float a, float3 b) { return a * b; }
+// (the correction is of the last place, for a card whose own reciprocal is not the console's)
+float rcp_rounded(float a) { return 1.0f / a; }
+#else
 float lmul(float a, float b)
 {
     return ((asuint(a) & 0x7f800000u) == 0u || (asuint(b) & 0x7f800000u) == 0u) ? 0.0f : (a * b);
@@ -94,6 +107,7 @@ float rcp_rounded(float a)
     uint rb2  = (rb - down) + up;
     return asfloat(select(normal, rb2, r0));
 }
+#endif
 
 float dot4_gath(float4 v, float4 w)
 {
@@ -104,7 +118,11 @@ float dot4_gath(float4 v, float4 w)
 float2 frac_exact(float2 x)
 {
     float2 f = frac(x);
+#ifdef XIAOHU_RADEON_FLOATS
+    return f; // (a Radeon's own instruction is the console's: never 1)
+#else
     return select(f >= 1.0f, asfloat(0x3f7fffffu), f);
+#endif
 }
 
 float rec709_luma(float3 c)
@@ -249,6 +267,77 @@ void eval_temporal_tap(
 #include "gi_hold.hlsli"
 #endif
 
+#ifdef XIAOHU_RADEON_FLOATS
+// eval_temporal_tap for the four at once, without branches. In the order TL, TR, BL, BR: a pixel that does not count
+// has the weight zero, and adding it changes no sum.
+void eval_temporal_taps(
+    int2 tc,
+    int2 max_coord,
+    float2 f,
+    float4 abs_prev_z,
+    float4 prev_nx,
+    float4 prev_ny,
+    uint4 prev_meta,
+    float lin_z,
+    float inv_lin_z,
+    float depth_bias,
+    float depth_reject_scale,
+    float normal_weight_en,
+    float motion_norm_bias,
+    float motion_fast,
+    float3 cur_n,
+    uint mat_class,
+    out float4 tap_w,
+    out float4 tap_rough,
+    out float w_sum,
+    out float frames_sum,
+    out float damp_sum,
+    out float max_norm_conf)
+{
+    bool x0 = tc.x >= 0 && tc.x < max_coord.x;
+    bool x1 = tc.x + 1 >= 0 && tc.x + 1 < max_coord.x;
+    bool y0 = tc.y >= 0 && tc.y < max_coord.y;
+    bool y1 = tc.y + 1 >= 0 && tc.y + 1 < max_coord.y;
+    bool4 counts = and(bool4(x0 && y0, x1 && y0, x0 && y1, x1 && y1), abs_prev_z != 0.0f);
+
+    float4 dz = abs_prev_z - lin_z;
+    float4 rel_z = min(abs(dz), abs(dz + depth_bias)) * inv_lin_z;
+    tap_rough = float4((prev_meta >> 4u) & 3u) * asfloat(0x3eaaaaabu);
+    float4 reject = select((prev_meta >> 6u) == mat_class, saturate(rel_z * depth_reject_scale), 1.0f);
+
+    // (without the test of the directions nothing is held against a pixel, as the title has it)
+    max_norm_conf = 1.0f;
+    if (normal_weight_en > 0.0f)
+    {
+        float4 ox = mad(prev_nx, 2.0f, -1.0f);
+        float4 oy = mad(prev_ny, 2.0f, -1.0f);
+        float4 nz = (1.0f - abs(ox)) - abs(oy);
+        float4 t = saturate(-nz);
+        ox += select(ox >= 0.0f, -t, t);
+        oy += select(oy >= 0.0f, -t, t);
+        float4 inv_len = rsqrt(mad(nz, nz, mad(ox, ox, oy * oy)));
+        float4 ndot = mad(inv_len * nz, cur_n.z, mad(inv_len * ox, cur_n.x, (inv_len * oy) * cur_n.y));
+        float4 nc = select(counts, 1.0f, 0.0f);
+        if ((mat_class - 1u) < 2u)
+        {
+            nc *= saturate((ndot + (0.01f - motion_norm_bias)) * 100.0f);
+        }
+        max_norm_conf = max(max(nc.x, nc.y), max(nc.z, nc.w));
+        reject = select(ndot < 0.75f, 1.0f, reject);
+    }
+
+    float2 omf = 1.0f - f;
+    float4 bili_w = float4(omf.x * omf.y, f.x * omf.y, omf.x * f.y, f.x * f.y);
+    float4 one_minus_reject = select(counts, 1.0f - reject, 0.0f);
+    tap_w = bili_w * one_minus_reject;
+    float4 damp = mad(-0.5f * saturate(64.0f * rel_z), motion_fast, 1.0f);
+    float4 prev_frames = float4(prev_meta & 15u);
+    w_sum = mad(bili_w.w, one_minus_reject.w, mad(bili_w.z, one_minus_reject.z, mad(bili_w.y, one_minus_reject.y, tap_w.x)));
+    frames_sum = mad(tap_w.w, prev_frames.w, mad(tap_w.z, prev_frames.z, mad(tap_w.y, prev_frames.y, tap_w.x * prev_frames.x)));
+    damp_sum = mad(damp.w, tap_w.w, mad(damp.z, tap_w.z, mad(damp.y, tap_w.y, damp.x * tap_w.x)));
+}
+#endif
+
 [WaveSize(32)]
 [numthreads(8, 4, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
@@ -308,7 +397,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
 
     float py_h = float(px.y) + 0.5f;
+#ifdef XIAOHU_RADEON_FLOATS
+    float uv_y = dims.w * py_h;
+#else
     float uv_y = ((asuint(py_h) & 0x7f800000u) == 0u) ? 0.0f : (dims.w * py_h);
+#endif
     float2 uv = saturate(float2(lmul(dims.z, float(px.x) + 0.5f), uv_y));
 
     // Current G-buffer & gather inputs.
@@ -439,7 +532,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float clip_x = mad(m2.x, cam_pos.z, mad(m1.x, cam_pos.y, lmul(m0.x, cam_pos.x))) + m3.x;
         float clip_y = mad(m2.y, cam_pos.z, mad(m1.y, cam_pos.y, lmul(m0.y, cam_pos.x))) + m3.y;
         float clip_w = mad(m2.w, cam_pos.z, mad(m1.w, cam_pos.y, lmul(m0.w, cam_pos.x))) + m3.w;
-        float inv_cw = rcp(clip_w);
+        float inv_cw = RADEON_HELD(rcp(clip_w));
 
         float2 duv;
         duv.x = mad(-0.5f, lmul(clip_x, inv_cw), prev_uv.x - 0.5f);
@@ -483,6 +576,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float max_norm_conf = 0.0f;
         float4 tap_rough = 0.0f;
 
+#ifdef XIAOHU_RADEON_FLOATS
+        eval_temporal_taps(base_i, max_i, f, abs_z.wzxy, prev_nx.wzxy, prev_ny.wzxy, prev_meta.wzxy, lin_z, inv_lin_z, depth_bias,
+            depth_reject_scale, normal_weight_en, motion_norm_bias, motion_fast, cur_n, mat_class,
+            tap_w, tap_rough, w_sum, frames_sum, damp_sum, max_norm_conf);
+#else
         // Gather order: .w = TL(0,0), .z = TR(1,0), .x = BL(0,1), .y = BR(1,1).
         eval_temporal_tap(true, base_i + int2(0, 0), max_i, omf.x * omf.y, abs_z.w, float2(prev_nx.w, prev_ny.w), prev_meta.w,
             lin_z, inv_lin_z, depth_bias, depth_reject_scale, normal_weight_en, motion_norm_bias, motion_fast, cur_n, mat_class,
@@ -496,6 +594,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         eval_temporal_tap(false, base_i + int2(1, 1), max_i, f.x * f.y, abs_z.y, float2(prev_nx.y, prev_ny.y), prev_meta.y,
             lin_z, inv_lin_z, depth_bias, depth_reject_scale, normal_weight_en, motion_norm_bias, motion_fast, cur_n, mat_class,
             tap_w.w, tap_rough.w, w_sum, frames_sum, damp_sum, max_norm_conf);
+#endif
 
 #if XIAOHU_GI_HOLD == 2
         hold_rests = view_rests;
@@ -530,7 +629,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float inv_wsum = rcp_rounded(w_sum);
             tap_w *= inv_wsum;
             hist_avg = int(mad(frames_sum, inv_wsum, 0.5f)) + 1;
-            norm_conf_damp = (damp_sum * inv_wsum) * max_norm_conf;
+            // Without a tolerance (GI at Low) no tap compares its surface, and the match stays 0: the history keeps its
+            // weight there, as in the translation (`by_hash::LOW_LIGHT_HISTORY`), or each frame would start from nothing.
+            norm_conf_damp = damp_sum * inv_wsum;
+            if (normal_weight_en > 0.0f)
+            {
+                norm_conf_damp *= max_norm_conf;
+            }
             no_history = 0.0f;
         }
 #ifdef XIAOHU_GI_HOLD
@@ -547,6 +652,72 @@ void main(uint3 dtid : SV_DispatchThreadID)
         }
 #endif
 
+#if defined(XIAOHU_RADEON_FLOATS) && !defined(XIAOHU_GI_HOLD)
+        // Without a history nothing below is asked: its weight is zero, and one frame is kept.
+        bool is_foliage_or_m2 = is_mat1 || (gb_low3 == 2u);
+        float3 prev_diff = 0.0f;
+        if (w_sum > 0.0f)
+        {
+            Texture2D<float4> tex_prev_diff = ResourceDescriptorHeap[table_slot(table1, 0x120u)];
+            float4 pd_r = tex_prev_diff.GatherRed(s1, gather_uv);
+            float4 pd_g = tex_prev_diff.GatherGreen(s1, gather_uv);
+            float4 pd_b = tex_prev_diff.GatherBlue(s1, gather_uv);
+
+            // Zero-mask taps with zero weight before multiply (protects against 0 * Inf/NaN).
+            float4 w_gath = tap_w.zwyx; // map to Gather (.x=BL, .y=BR, .z=TR, .w=TL)
+            bool4 wg_pos = w_gath > 0.0f;
+            float prev_exp_scale = asfloat(buf_prev_exp.Load(min(shift_t0_4c0, MAX_BYTE)));
+            prev_diff = prev_exp_scale * float3(dot4_gath(select(wg_pos, pd_r, 0.0f), w_gath),
+                dot4_gath(select(wg_pos, pd_g, 0.0f), w_gath), dot4_gath(select(wg_pos, pd_b, 0.0f), w_gath));
+
+            // The occlusion's change and the roughness' cut the history's length for a part of the surfaces alone.
+            float cap_mod = norm_conf_damp;
+            float rough_reject_en = asfloat(cb1.Load(min(cb1_base + 0x0dcu, MAX_BYTE)));
+            if ((rough_reject_en > 0.0f) && ((gb_flags & 23u) != 3u) && (gb_low3 != 5u) && (cur_flag_bit7 > 0.0f))
+            {
+                Texture2D<float4> tex_prev_disocc = ResourceDescriptorHeap[table_slot(table1, 0x0e0u)];
+                float4 dis_z = tex_prev_disocc.GatherGreen(s1, uv);
+                float4 c200 = asfloat(cb1.Load4(min(cb1_base + 0x200u, MAX_BYTE)));
+                float2 df = frac(mad(c200.xy, uv, -0.5f));
+                float2 omdf = 1.0f - df;
+                float4 dis_rel = abs(dis_z - lin_z) * rcp(max(asfloat(0x3a83126fu), lin_z));
+                float4 dis_w = select(dis_rel < asfloat(0x3d4ccccdu),
+                    float4(omdf.x * df.y, df.x * df.y, df.x * omdf.y, omdf.x * omdf.y), 0.0f);
+                float dis_conf = 1.0f;
+                if (any(dis_w > 0.0f))
+                {
+                    float4 dis_v = tex_prev_disocc.GatherRed(s1, uv);
+                    float dis_sum = (dis_w.x + dis_w.y) + (dis_w.z + dis_w.w);
+                    float dis_acc = mad(dis_v.z, dis_w.z, mad(dis_v.w, dis_w.w, mad(dis_v.x, dis_w.x, dis_v.y * dis_w.y)));
+                    dis_conf = dis_acc * rcp(dis_sum);
+                }
+                float dis_sq = saturate(dis_conf);
+                dis_sq *= dis_sq;
+                dis_sq *= dis_sq;
+
+                float2 c0b8 = asfloat(cb1.Load2(min(cb1_base + 0x0b8u, MAX_BYTE)));
+                float inv_rr = rcp(c0b8.x - c0b8.y);
+                inv_rr = isinf(inv_rr) ? abs(inv_rr) : inv_rr;
+                float prev_rough_avg = mad(tap_rough.z, tap_w.z, mad(tap_rough.w, tap_w.w, mad(tap_rough.x, tap_w.x, tap_rough.y * tap_w.y)));
+                float rough_f = saturate((abs(cur_roughness - prev_rough_avg) - c0b8.y) * inv_rr);
+                float rough_mod = mad(c200.z, cur_roughness - 1.0f, 1.0f);
+                cap_mod = dis_sq * norm_conf_damp * rough_f * rough_mod;
+            }
+
+            if (is_foliage_or_m2)
+            {
+                float2 c190 = asfloat(cb1.Load2(min(cb1_base + 0x190u, MAX_BYTE)));
+                if (c190.x > 0.0f)
+                {
+                    cur_hist_weight = mad(c190.y, 1.0f - cur_hist_weight, cur_hist_weight);
+                }
+            }
+
+            float hist_scale = asfloat(cb1.Load(min(cb1_base + 0x1e8u, MAX_BYTE)));
+            spec_hist_factor = hist_scale * cur_hist_weight;
+            hist_frames = min(int(max(1.0f, 16.0f * cap_mod * cur_hist_weight * hist_scale)), hist_avg);
+        }
+#else
         // Gather previous diffuse (table 1 +0x120) and disocclusion depth/conf (table 1 +0x0e0).
         Texture2D<float4> tex_prev_diff = ResourceDescriptorHeap[table_slot(table1, 0x120u)];
         Texture2D<float4> tex_prev_disocc = ResourceDescriptorHeap[table_slot(table1, 0x0e0u)];
@@ -745,6 +916,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             hold_stored = min(hist_frames, HOLD_WHOLE);
         }
 #endif
+#endif
 
         int max_frames = is_foliage_or_m2 ? int(c084.y) : int(c084.x);
         blend_alpha = 1.0f - rcp(float(min(max_frames, hist_frames)));
@@ -757,8 +929,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
 #endif
 
         // Perceptual sqrt-space blend for HDR (> 1.0) values (0x1118..0x11b0).
+#ifdef XIAOHU_RADEON_FLOATS
+        float3 cur_s = select(cur_diff > 1.0f, sqrt(cur_diff), cur_diff);
+        float3 prev_s = select(prev_diff > 1.0f, sqrt(prev_diff), prev_diff);
+#else
         float3 cur_s = select(cur_diff > 1.0f, sqrt(max(cur_diff, 0.0f)), cur_diff);
         float3 prev_s = select(prev_diff > 1.0f, sqrt(max(prev_diff, 0.0f)), prev_diff);
+#endif
         float3 blended = mad(prev_s - cur_s, blend_alpha, cur_s);
         cur_diff = select(blended > 1.0f, blended * blended, blended);
 
@@ -779,7 +956,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     else
     {
         RWTexture2D<float4> out_diff_u = ResourceDescriptorHeap[table_slot(table1, 0x2c0u)];
-        out_diff_u[px] = float4(diff_out, 0.0f);
+        out_diff_u[px] = float4(RADEON_NUMBER(diff_out), 0.0f);
     }
 
     // Specular flags from table 1 +0x100 (.y).
@@ -789,6 +966,26 @@ void main(uint3 dtid : SV_DispatchThreadID)
     bool has_spec2 = ((cur_flags_y & 8u) != 0u);
 
     // Compute previous view direction alignment weight for specular temporal blend (0x12a8..0x1424).
+#if defined(XIAOHU_RADEON_FLOATS) && !defined(XIAOHU_GI_HOLD)
+    float spec_angle_w = 0.0f;
+    if (blend_alpha > 0.0f && (has_spec1 || has_spec2))
+    {
+        float4 p150 = asfloat(cb1.Load4(min(cb1_base + 0x150u, MAX_BYTE)));
+        float4 p160 = asfloat(cb1.Load4(min(cb1_base + 0x160u, MAX_BYTE)));
+        float4 p170 = asfloat(cb1.Load4(min(cb1_base + 0x170u, MAX_BYTE)));
+        float3 prev_ray;
+        prev_ray.x = lmul(neg_max_prev_depth, mad(p150.x, prev_ndc.x, mad(p150.y, prev_ndc.y, p150.z)));
+        prev_ray.y = lmul(neg_max_prev_depth, mad(p160.x, prev_ndc.x, mad(p160.y, prev_ndc.y, p160.z)));
+        prev_ray.z = lmul(neg_max_prev_depth, mad(p170.x, prev_ndc.x, mad(p170.y, prev_ndc.y, p170.z)));
+
+        float inv_cam_len = rsqrt(mad(cam_pos.z, cam_pos.z, mad(cam_pos.y, cam_pos.y, cam_pos.x * cam_pos.x)));
+        float inv_prev_len = rsqrt(mad(prev_ray.z, prev_ray.z, mad(prev_ray.x, prev_ray.x, prev_ray.y * prev_ray.y)));
+        float3 cam_dir = float3(lmul(inv_cam_len, -cam_pos.x), lmul(inv_cam_len, cam_pos.y), lmul(inv_cam_len, cam_pos.z));
+        float3 prev_dir = lmul3(inv_prev_len, prev_ray);
+        float cos_align = mad(-cam_dir.z, prev_dir.z, mad(cam_dir.x, prev_dir.x, -lmul(cam_dir.y, prev_dir.y)));
+        spec_angle_w = saturate((cos_align + asfloat(0xbf7eb852u)) * asfloat(0x4348000du));
+    }
+#else
     float4 p150 = asfloat(cb1.Load4(min(cb1_base + 0x150u, MAX_BYTE)));
     float4 p160 = asfloat(cb1.Load4(min(cb1_base + 0x160u, MAX_BYTE)));
     float4 p170 = asfloat(cb1.Load4(min(cb1_base + 0x170u, MAX_BYTE)));
@@ -803,6 +1000,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 prev_dir = lmul3(inv_prev_len, prev_ray);
     float cos_align = mad(-cam_dir.z, prev_dir.z, mad(cam_dir.x, prev_dir.x, -lmul(cam_dir.y, prev_dir.y)));
     float spec_angle_w = saturate((cos_align + asfloat(0xbf7eb852u)) * asfloat(0x4348000du));
+#endif
 
     // Write signed linear depth (`-lin_z` when `has_spec1`, `+lin_z` otherwise), oct normal, and meta.
     RWTexture2D<float4> out_depth = ResourceDescriptorHeap[table_slot(table1, 0x200u)];
@@ -913,10 +1111,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
         else
         {
             RWTexture2D<float4> out_spec1_u = ResourceDescriptorHeap[table_slot(table1, 0x320u)];
-            out_spec1_u[px] = float4(s1_out, 0.0f);
+            out_spec1_u[px] = float4(RADEON_NUMBER(s1_out), 0.0f);
         }
         RWTexture2D<float4> out_spec1_always = ResourceDescriptorHeap[table_slot(table1, 0x300u)];
-        out_spec1_always[px] = float4(s1_out, 0.0f);
+        out_spec1_always[px] = float4(RADEON_NUMBER(s1_out), 0.0f);
     }
 
     // Specular 2 temporal resolve (0x175c..0x1b60).
@@ -1007,7 +1205,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         else
         {
             RWTexture2D<float4> out_spec2_u = ResourceDescriptorHeap[table_slot(table1, 0x2a0u)];
-            out_spec2_u[px] = float4(s2_out, 0.0f);
+            out_spec2_u[px] = float4(RADEON_NUMBER(s2_out), 0.0f);
         }
     }
 

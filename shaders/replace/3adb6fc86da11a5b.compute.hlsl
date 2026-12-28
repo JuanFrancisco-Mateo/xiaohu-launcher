@@ -69,6 +69,7 @@
 // - Which scene the two views are: the views file places them; what the title builds there is not read here.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _592;
 static bool _13229;
@@ -738,7 +739,7 @@ void comp_main()
                                     float _1196 = mad(9.9999997473787516355514526367188e-05f, _474, _663);
                                     float _1197 = mad(9.9999997473787516355514526367188e-05f, _463, _660);
                                     float _q1_tmax = asfloat(_1128);
-                                    bool _q1_traced = (0.0f <= _q1_tmax) && (!isnan(_1197)) && (!isnan(_1196)) && (!isnan(_1194)) && (!isnan(_463)) && (!isnan(_474)) && (!isnan(_479));
+                                    bool _q1_traced = (0.0f <= _q1_tmax) && ray_sound(float3(_1197, _1196, _1194), float3(_463, _474, _479));
                                     if (_q1_traced)
                                     {
                                         RayDesc _q1_ray = {float3(_1197, _1196, _1194), 0.0f, float3(_463, _474, _479), _q1_tmax};
@@ -1312,7 +1313,7 @@ void comp_main()
 
                                 // Site 2 (console E 0x1b50, X 0x2720): structure view 1 (scene1), the ray at E: origin P (v10 v12 v13),
                                 // direction v7 v8 v9, t min 0, t max v26 10000.0.
-                                bool _q2_traced = (!isnan(_660)) && (!isnan(_663)) && (!isnan(_666)) && (!isnan(_463)) && (!isnan(_474)) && (!isnan(_479));
+                                bool _q2_traced = ray_sound(float3(_660, _663, _666), float3(_463, _474, _479));
                                 if (_q2_traced)
                                 {
                                     RayDesc _q2_ray = {float3(_660, _663, _666), 0.0f, float3(_463, _474, _479), 10000.0f};
@@ -1511,7 +1512,7 @@ void comp_main()
 
                                     // Site 3 (console E 0x28c0, X 0x3490): structure view 1 (scene1), the ray at E: origin P (v10 v12 v13),
                                     // direction v7 v8 v9, t min 0, t max v28 10000.0.
-                                    bool _q3_traced = (!isnan(_660)) && (!isnan(_663)) && (!isnan(_666)) && (!isnan(_463)) && (!isnan(_474)) && (!isnan(_479));
+                                    bool _q3_traced = ray_sound(float3(_660, _663, _666), float3(_463, _474, _479));
                                     if (_q3_traced)
                                     {
                                         RayDesc _q3_ray = {float3(_660, _663, _666), 0.0f, float3(_463, _474, _479), 10000.0f};

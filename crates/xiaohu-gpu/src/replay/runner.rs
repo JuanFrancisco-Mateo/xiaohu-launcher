@@ -20,6 +20,7 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
 use xiaohu_shader::RootType;
+use crate::shader_replace::{HEAP_VIEWS_SPACE, SLOT_HEAP_VIEWS};
 use xiaohu_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
@@ -301,6 +302,9 @@ impl ReplayDevice {
             xiaohu_shader::emit::set_host_is_amd(is_amd);
             xiaohu_shader::emit::set_host_is_amd_gfx12(
                 is_amd && crate::amdgen::generation(desc.DeviceId) == Some(crate::amdgen::AmdGen::Rdna4),
+            );
+            xiaohu_shader::emit::set_host_is_amd_rdna2(
+                is_amd && crate::amdgen::generation(desc.DeviceId) == Some(crate::amdgen::AmdGen::Rdna2),
             );
             xiaohu_shader::emit::set_host_intel(is_intel);
             xiaohu_shader::emit::set_view_heap_limit(REPLAY_VIEW_HEAP_SIZE - 1);
@@ -608,9 +612,10 @@ fn compile_program(
                     || slot == sites::SLOT_RT_COUNTS
                     || crate::rt::is_positions_slot(slot))
             } else {
-                kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == SLOT_TABLES
+                kind == D3D12_ROOT_PARAMETER_TYPE_SRV && (slot == SLOT_TABLES || slot == SLOT_HEAP_VIEWS)
             };
             if tabled {
+                let heap_views = !is_uav && slot == SLOT_HEAP_VIEWS;
                 let r_idx = ranges.len();
                 ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: if is_uav {
@@ -618,9 +623,9 @@ fn compile_program(
                     } else {
                         D3D12_DESCRIPTOR_RANGE_TYPE_SRV
                     },
-                    NumDescriptors: 1,
-                    BaseShaderRegister: u32::from(slot),
-                    RegisterSpace: ROOT_CBV_SPACE,
+                    NumDescriptors: if heap_views { u32::MAX } else { 1 },
+                    BaseShaderRegister: if heap_views { 0 } else { u32::from(slot) },
+                    RegisterSpace: if heap_views { HEAP_VIEWS_SPACE } else { ROOT_CBV_SPACE },
                     Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
                         | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
                     OffsetInDescriptorsFromTableStart: 0,
@@ -1700,6 +1705,8 @@ fn replay_dispatch(
         for &(slot, param) in &prog.root_srvs {
             if slot == SLOT_TABLES {
                 list.SetComputeRootDescriptorTable(param, slot_tables_gpu);
+            } else if slot == SLOT_HEAP_VIEWS {
+                list.SetComputeRootDescriptorTable(param, view_gpu(0));
             } else if slot == SLOT_SHIFTS {
                 list.SetComputeRootShaderResourceView(param, shifts_va);
             } else if slot == SLOT_STRIDES {

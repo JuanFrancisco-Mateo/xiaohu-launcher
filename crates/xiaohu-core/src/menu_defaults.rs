@@ -32,6 +32,10 @@ pub const FG_BY_LOAD: bool = false;
 pub const LOAD_GOVERNOR: bool = false;
 /// "Less detail while driving fast" (`XIAOHU_FAST_DETAIL`).
 pub const FAST_DETAIL: bool = false;
+/// "Sharper textures" (`XIAOHU_TEXTURES_FOR_SCREEN`, `xiaohu_gpu::finer_textures`).
+pub const SCREEN_TEXTURES: bool = false;
+/// "Sharper sun and lamp shadows" (`XIAOHU_SHARP_SHADOWS`, `apps/xiaohu` `sharp_shadows.rs`).
+pub const SHARP_SHADOWS: bool = false;
 /// "Load ahead while driving" (`XIAOHU_ROAD_AHEAD`).
 pub const ROAD_AHEAD: bool = false;
 /// "Console pace for hidden work" (`XIAOHU_CONSOLE_PACE`, `crate::console_pace`).

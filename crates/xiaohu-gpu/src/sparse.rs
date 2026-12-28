@@ -20,7 +20,8 @@
 //! mapped. So what uses bytes of a buffer holds a [`Span`] of them ([`Sparse::span`]): each
 //! chunk it touches counts one more user, and a chunk with no memory takes its piece then, at
 //! the call, so that a want of heap memory is known where the work can still be refused. The
-//! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
+//! span's drop counts the users down. (Of ray tracing's on a Radeon no idle chunk is unmapped while
+//! its buffer lives: [`ray_memory_stays`].) A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
 //! back at once: nothing on a queue maps it. A mapped chunk with no user for [`idle_us`] is
 //! unmapped: a structure freed and another built in its place a frame later costs no queue
@@ -383,13 +384,14 @@ struct Entry<T = crate::heaps::Tiles, R = Free<ID3D12Resource>> {
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
 /// whose last user went (by that time, oldest first; one used again since is passed over), and
-/// buffers ended with chunks mapped.
+/// buffers ended with chunks mapped, each with the last submission started and the frame when it
+/// ended ([`may_end`]).
 struct Registry<T = crate::heaps::Tiles, R = Free<ID3D12Resource>> {
     buffers: BTreeMap<u64, Entry<T, R>>,
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
     idle: VecDeque<(u64, u64, u32)>,
-    dead: Vec<u64>,
+    dead: Vec<(u64, u64, u64)>,
 }
 
 static SPARSE: Mutex<Registry> =
@@ -895,6 +897,7 @@ impl Drop for Sparse {
     /// NULL at the next [`send`], and the buffer goes then. (No span of it is left: each holds
     /// it.)
     fn drop(&mut self) {
+        let (started, frame) = (crate::host::started(), crate::frame::current());
         let ended = {
             let mut r = registry();
             let Some(entry) = r.buffers.get_mut(&self.id) else { return };
@@ -908,7 +911,7 @@ impl Drop for Sparse {
                 r.buffers.remove(&self.id).map(|e| e.resource.0)
             } else {
                 entry.dead = true;
-                r.dead.push(self.id);
+                r.dead.push((self.id, started, frame));
                 PENDING.store(true, Ordering::Release);
                 None
             }
@@ -1016,6 +1019,49 @@ const fn should_defer_idle_unmaps(async_paging: bool, has_maps: bool, card_over:
     async_paging && has_maps && !card_over
 }
 
+/// The frames an ended buffer of ray tracing's keeps its chunks past the submissions started
+/// before its end.
+const ENDED_FRAMES: u64 = 4;
+
+/// `XIAOHU_RT_STAYS_MAPPED` (alias `VICTORY_RT_STAYS_MAPPED`), by default on a Radeon under Windows
+/// alone: no idle chunk of ray tracing's buffers is mapped to NULL while its buffer lives, and those
+/// of one that ended only once the submissions started before its end have finished, and
+/// [`ENDED_FRAMES`] more. Another project saw an RX 9060 XT stop in the traced light's first gather
+/// in 3 of 4 runs of the same journeys through the map, and in none with this; it held 971 MB for
+/// ray tracing then, 934 without.
+fn ray_memory_stays() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_RT_STAYS_MAPPED", "VICTORY_RT_STAYS_MAPPED")
+            .unwrap_or_else(crate::amdgen::is_windows_amd);
+        if on {
+            tracing::info!("ray tracing: idle memory of structures stays theirs while their buffer lives (XIAOHU_RT_STAYS_MAPPED=0: it is given back)");
+        }
+        on
+    })
+}
+
+/// Whether idle chunks of a buffer of `class` stay mapped, with [`ray_memory_stays`] `on`.
+fn stays(on: bool, class: Class) -> bool {
+    on && class != Class::Geometry
+}
+
+/// Whether the chunks of a buffer that ended when `ended.0` was the last submission started, in the
+/// frame `ended.1`, may go.
+fn may_end(ended: (u64, u64), finished: u64, frame: u64) -> bool {
+    finished >= ended.0 && frame >= ended.1.saturating_add(ENDED_FRAMES)
+}
+
+#[cfg(test)]
+#[test]
+fn ray_tracings_memory_waits_for_its_submissions_and_some_frames() {
+    assert!(!may_end((10, 100), 9, 100 + ENDED_FRAMES), "a submission started before its end runs");
+    assert!(!may_end((10, 100), 10, 99 + ENDED_FRAMES));
+    assert!(may_end((10, 100), 10, 100 + ENDED_FRAMES));
+    assert_eq!([Class::Positions, Class::Structures, Class::Geometry].map(|c| stays(true, c)), [true, true, false]);
+    assert!(!stays(false, Class::Structures));
+}
+
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
 /// [`idle_us`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
@@ -1027,6 +1073,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     let now = crate::host::now_us();
     let idle_timeout = idle_us(host);
     let max_unmaps = max_unmaps_per_submit(host);
+    let keeps = ray_memory_stays();
+    let (finished, frame) = (crate::host::finished(), crate::frame::current());
     let (mut maps, mut unmaps, mut geom_maps, mut geom_unmaps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
@@ -1083,6 +1131,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
                 continue;
             }
+            // (It goes with its buffer.)
+            if stays(keeps, e.class) {
+                continue;
+            }
             let Some(k) = e.chunks.remove(&c) else { continue };
             let tiles = (e.chunk / TILE) as u32;
             let op = Op { resource: e.resource.0.clone(), tile: c * tiles, tiles, heap: None };
@@ -1106,7 +1158,12 @@ pub(crate) fn send(host: &crate::host::Host) {
                 idle_unmapped_bytes,
             );
         }
-        for id in std::mem::take(dead) {
+        for (id, after, at_frame) in std::mem::take(dead) {
+            let waits = buffers.get(&id).is_some_and(|e| stays(keeps, e.class));
+            if waits && !may_end((after, at_frame), finished, frame) {
+                dead.push((id, after, at_frame));
+                continue;
+            }
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             let to_copy = uses_copy_queue(e.class);

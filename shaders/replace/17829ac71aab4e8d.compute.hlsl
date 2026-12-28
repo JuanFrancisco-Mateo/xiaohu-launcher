@@ -30,6 +30,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _11989;
 static bool _12032;
@@ -470,7 +471,7 @@ void comp_main()
                         float3 rq1_origin = float3(_1146, _1149, _1150);
                         float3 rq1_direction = float3(_984, _975, _990);
                         bool rq1_hit = false;
-                        if (_1159 && (0.0f <= _1082) && (_1082 < _1167) && !any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
+                        if (_1159 && (0.0f <= _1082) && (_1082 < _1167) && ray_sound(rq1_origin, rq1_direction))
                         {
                             uint rq1_count = 0u;
                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
@@ -687,7 +688,7 @@ void comp_main()
                                 float3 rq2_direction = float3(_984, _975, _990);
                                 bool rq2_hit = false;
                                 float rq2_t = 0.0f;
-                                if ((0.0f <= _1153) && (_1153 < _4636) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
+                                if ((0.0f <= _1153) && (_1153 < _4636) && ray_sound(rq2_origin, rq2_direction))
                                 {
                                     uint rq2_count = 0u;
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;

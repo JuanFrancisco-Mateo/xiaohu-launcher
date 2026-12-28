@@ -535,7 +535,9 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
             type Filter = extern "system" fn(*const c_void) -> i32;
             // SAFETY: the title registered this filter.
             let filter: Filter = unsafe { std::mem::transmute(filter) };
-            filter(info)
+            // (It may wait for what never comes: the game would stay there, dead.)
+            // SAFETY: the system's pointers for the exception being dispatched.
+            unsafe { xiaohu_loader::crash_exit::limited(info.cast(), || filter(info)) }
         }
     }
 }

@@ -565,6 +565,30 @@ fn takes_over(fps: Option<f64>, live: bool, true_limit: bool) -> bool {
     live && true_limit && fps.is_none_or(|fps| limit_interval(fps).is_some())
 }
 
+/// The switch that holds a frame rate now, beside the row of the menu: a limit is chosen
+/// then, and none goes by the screen (`XIAOHU_FRAME_RATE_BY_SCREEN`). One whose place a
+/// choice in the menu took holds nothing.
+pub fn limited_by_variable() -> Option<&'static str> {
+    limiting_switch(
+        fps_cap_interval().is_some(),
+        asked_ms().is_some() && !MENU_TOOK_MS.load(Ordering::Relaxed),
+        interval_override_us().is_some(),
+        crate::reflex::current_fps_limit().is_some(),
+    )
+}
+
+/// [`limited_by_variable`] of whether each of them has a value.
+fn limiting_switch(cap: bool, ms: bool, us: bool, reflex: bool) -> Option<&'static str> {
+    [
+        (cap, "XIAOHU_FPS_CAP"),
+        (ms, "XIAOHU_FRAME_INTERVAL_MS"),
+        (us, "XIAOHU_FRAME_INTERVAL_US"),
+        (reflex, "XIAOHU_REFLEX_FPS"),
+    ]
+    .into_iter()
+    .find_map(|(holds, name)| holds.then_some(name))
+}
+
 /// Last frame interval explicitly requested by the title (nanoseconds).
 static LAST_TITLE_INTERVAL_NS: AtomicU64 = AtomicU64::new(16_667_000);
 
@@ -959,6 +983,12 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// As if `frame` frames had begun, for a test in a process of its own.
+#[cfg(test)]
+pub(crate) fn set_current(frame: u64) {
+    FRAME.store(frame, Ordering::Relaxed);
+}
+
 /// Frames the render thread recorded anew under a token they had: their item
 /// moves no count (`crate::reflex::frame_posted`), so they get no heap pass.
 pub(crate) static REPEATED: AtomicU64 = AtomicU64::new(0);
@@ -1250,6 +1280,7 @@ pub(crate) extern "system" fn wait(
         xiaohu_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        crate::finer_textures::tick();
         crate::rt::stale_tick(frame);
         crate::resource::idle_residency_tick(frame);
         crate::stall::start();
@@ -2499,6 +2530,16 @@ mod tests {
 
         let title = Duration::from_micros(33_333);
         assert_eq!(interval_of(MENU_DEFAULT, None, || None, title), title);
+    }
+
+    #[test]
+    fn a_switch_that_holds_a_rate_is_a_choice() {
+        assert_eq!(limiting_switch(false, false, false, false), None);
+        assert_eq!(limiting_switch(true, true, false, false), Some("XIAOHU_FPS_CAP"));
+        // (An interval of 0 too: it asks for no limit.)
+        assert_eq!(limiting_switch(false, true, false, false), Some("XIAOHU_FRAME_INTERVAL_MS"));
+        assert_eq!(limiting_switch(false, false, true, false), Some("XIAOHU_FRAME_INTERVAL_US"));
+        assert_eq!(limiting_switch(false, false, false, true), Some("XIAOHU_REFLEX_FPS"));
     }
 
     #[test]

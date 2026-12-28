@@ -1081,6 +1081,11 @@ enum Again<'a, T = Shadow> {
     /// of these heaps of replaced layouts of the alias pool
     /// ([`HostHeap::lets_go`]); nothing is made of any other.
     Placed(&'a [usize], &'a mut Refreshes<T>),
+    /// As `Yes`, for a non-pool texture slot whose kept resource (`before`,
+    /// with its pre-queried `host_written_tex` flag and per-pass live-texture
+    /// snapshot) is no longer named by its record ([`HostHeap::lets_go_stale`]).
+    /// Always nulls the slot rather than remaking a view off-draw.
+    Stale(&'a ID3D12Resource, bool, &'a crate::resource::LiveTextures),
 }
 
 impl<'a, T> Again<'a, T> {
@@ -1133,6 +1138,62 @@ fn names_title_texture(view: &View) -> bool {
         View::Placed(_, resource, _) => resource[0] != BUFFER,
         View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_) => false,
     }
+}
+
+/// Pure staleness decision for a non-pool texture slot.
+///
+/// Evaluates cheap checks first (`stays`, `held`, `registry_owned`) and probes
+/// `live_texture_owner` only when `view` is `None` and the slot is neither
+/// held nor registry-owned. Preserves live object views, unchanged non-texture
+/// views (e.g. `View::Constant`), live host-written placed textures (across
+/// aliased targets at one address), live/lingering `texevents` registry slots
+/// (including UAV-capable placed SRVs and evicted ownerless entries), evicted
+/// ownerless view-table entries over still-live non-registry textures,
+/// rewritten `texevents::takes` slots awaiting the streaming drain, and any
+/// deferred or held slot.
+#[allow(clippy::too_many_arguments)]
+fn stale_texture_slot_decides(
+    unchanged: bool,
+    view: Option<&View>,
+    host_written_tex: bool,
+    live_written: impl FnOnce(u64) -> bool,
+    live_texture_owner: impl FnOnce() -> bool,
+    takes: impl FnOnce(&View) -> bool,
+    registry_owned: impl FnOnce() -> bool,
+    held: impl FnOnce() -> bool,
+) -> bool {
+    const BUFFER: u32 = 1;
+    let stays = if unchanged {
+        match view {
+            Some(View::Shader(..) | View::Unordered(..)) => true,
+            Some(View::Placed(_, resource, desc)) if resource[0] != BUFFER => {
+                !host_written_tex || live_written(u64::from(desc[10]) | u64::from(desc[11]) << 32)
+            }
+            Some(_) => true,
+            None => false,
+        }
+    } else {
+        !host_written_tex && view.is_some_and(takes)
+    };
+    if stays || held() || registry_owned() {
+        return false;
+    }
+    view.is_some() || !live_texture_owner()
+}
+
+/// Classifies a kept host D3D12 resource as `(is_buffer_resource,
+/// has_host_written_flags)`. `is_buffer_resource` excludes buffer-backed slots
+/// (including `View::Constant`, which does not set `is_buffer_bit`).
+/// `has_host_written_flags` identifies textures carrying RT/DS/UAV flags;
+/// `texevents::slot_owned` disambiguates UAV-capable streaming textures.
+fn classify_kept_resource(kept: &ID3D12Resource) -> (bool, bool) {
+    const TARGET_DEPTH_UNORDERED: i32 = 0x7;
+    // SAFETY: plain read-only COM getter returning the resource desc by value.
+    let d = unsafe { kept.GetDesc() };
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return (true, false);
+    }
+    (false, (d.Flags.0 & TARGET_DEPTH_UNORDERED) != 0)
 }
 
 /// Buffer views refused by validation or creation since the start.
@@ -1232,7 +1293,53 @@ fn shift_for_stride_inner(shift: u32, stride_word: u32, enabled: bool) -> u32 {
 /// typed buffer view (`VIEW_ATOMIC_INT`), whose element index for `buffer_atomic_*`
 /// is `off >> 2` relative to the start of the typed view. Elsewhere `shift` as it is.
 pub(super) fn shift_for_stride(shift: u32, stride_word: u32) -> u32 {
+    count_shift(shift, stride_word);
     shift_for_stride_inner(shift, stride_word, table_atomics())
+}
+
+/// The row of [`count_shift`]'s table for an element of `stride` bytes: a multiple of 16, of 8, of
+/// neither, no element (a view that is no buffer's, a null one).
+fn stride_row(stride: u32) -> usize {
+    match stride {
+        0 => 3,
+        s if s.is_multiple_of(16) => 0,
+        s if s.is_multiple_of(8) => 1,
+        _ => 2,
+    }
+}
+
+/// With `XIAOHU_COUNT_SHIFTS=1` (alias `VICTORY_COUNT_SHIFTS`): how many views were made at each shift
+/// (0, 4, 8, 12 bytes), by the kind of their stride, said every 65,536 views; and the first 16 views
+/// whose element is whole rows of 16 bytes and which are shifted all the same. Were there none, a read
+/// of such an element could name 16 bytes (`apps/xiaohu/build_support/wide_loads.rs`).
+fn count_shift(shift: u32, stride_word: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_COUNT_SHIFTS", "VICTORY_COUNT_SHIFTS").unwrap_or(false)
+    }) {
+        return;
+    }
+    static MADE: [[AtomicU64; 4]; 4] = [const { [const { AtomicU64::new(0) }; 4] }; 4];
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    static ODD: AtomicU64 = AtomicU64::new(0);
+    let stride = stride_word & xiaohu_shader::emit::VIEW_STRIDE_BITS_ATOMIC;
+    let row = stride_row(stride);
+    MADE[row][(shift / 4).min(3) as usize].fetch_add(1, Relaxed);
+    if row == 0 && shift != 0 && ODD.fetch_add(1, Relaxed) < 16 {
+        tracing::warn!(stride, shift, "view shifts: a view of whole rows of 16 bytes begins off them");
+    }
+    if ALL.fetch_add(1, Relaxed) % 65_536 == 65_535 {
+        let made = MADE.each_ref().map(|r| r.each_ref().map(|n| n.load(Relaxed)));
+        tracing::info!(
+            "view shifts (views made at 0, 4, 8, 12 bytes): element a multiple of 16 {:?}, of 8 {:?}, of neither {:?}, \
+             no element {:?}",
+            made[0],
+            made[1],
+            made[2],
+            made[3]
+        );
+    }
 }
 
 /// Buffer view descriptor fields that distinguish two host views over the same
@@ -2393,6 +2500,7 @@ pub(crate) mod drawstat {
 /// so a free run that lies across `next` is found too. From `next == 0` the
 /// first part is the whole ring and there is nothing before `next` to come
 /// back for.
+#[cfg(test)]
 fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
     let next = next.min(len);
     let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
@@ -2400,22 +2508,59 @@ fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize
 }
 
 /// The first of `n` free slots in a row in `taken` (a ring of `taken.len()`
-/// slots), searched from `next` ([`search_order`]). A run does not wrap past
+/// slots), searched from `next`. A run does not wrap past
 /// the end of the ring.
 fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
     let len = taken.len();
     if n == 0 || n > len {
         return None;
     }
-    let (mut run, mut last) = (0, usize::MAX);
-    for at in search_order(len, next, n) {
-        if at != last.wrapping_add(1) {
-            run = 0;
-        }
-        last = at;
-        run = if taken[at] { 0 } else { run + 1 };
+    let next = next.min(len);
+    if n == 1 && next < len && !taken[next] {
+        return Some(next);
+    }
+    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
+    // Two separate scans: a run can cross next, but not the ring's end.
+    scan_free_run(&taken[next..], next, n).or_else(|| scan_free_run(&taken[..back], 0, n))
+}
+
+/// Search a single contiguous portion of the ring. A short scalar prefix
+/// handles ordinary near-cursor allocations without testing whole blocks.
+/// In a long scan, skip fully taken/free groups; mixed ones are visited
+/// in exactly the original order, with a run carried between groups.
+fn scan_free_run(taken: &[bool], start: usize, n: usize) -> Option<usize> {
+    let mut run = 0;
+    let (front, remaining) = taken.split_at(taken.len().min(32));
+    for (i, &taken) in front.iter().enumerate() {
+        run = if taken { 0 } else { run + 1 };
         if run == n {
-            return Some(at + 1 - n);
+            return Some(start + i + 1 - n);
+        }
+    }
+    let (chunks, tail) = remaining.as_chunks::<16>();
+    for (c, chunk) in chunks.iter().enumerate() {
+        let at = start + front.len() + c * 16;
+        if *chunk == [true; 16] {
+            run = 0;
+        } else if *chunk == [false; 16] {
+            if run + 16 >= n {
+                return Some(at - run);
+            }
+            run += 16;
+        } else {
+            for (i, &taken) in chunk.iter().enumerate() {
+                run = if taken { 0 } else { run + 1 };
+                if run == n {
+                    return Some(at + i + 1 - n);
+                }
+            }
+        }
+    }
+    let at = start + front.len() + chunks.len() * 16;
+    for (i, &taken) in tail.iter().enumerate() {
+        run = if taken { 0 } else { run + 1 };
+        if run == n {
+            return Some(at + i + 1 - n);
         }
     }
     None
@@ -2598,6 +2743,11 @@ impl HostHeap {
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    /// The GPU handle of the heap's first slot.
+    pub(crate) fn gpu_start(&self) -> u64 {
+        self.gpu
     }
 
     /// The GPU address of the table of element strides by title slot (view
@@ -2855,33 +3005,80 @@ impl HostHeap {
     }
 
     /// The title slots that have to let go of a resource placed in one of
-    /// `heaps` ([`HostHeap::lets_go`]): for a pass made after the title
-    /// replaced its alias pool (`crate::poolheap`). Reads the slots that may
-    /// show one ([`PoolSlots`]).
-    pub(crate) fn slots_placed_in(&self, heaps: &[usize], handle: impl Fn(u32) -> u64) -> Vec<u32> {
-        if self.sampler {
+    /// `heaps` ([`HostHeap::lets_go`]) or, when `live_tex` is `Some`, a stale
+    /// non-pool texture ([`HostHeap::lets_go_stale`]). Buffer slots are
+    /// skipped by the stale sweep (the heap pass already refreshes them).
+    /// When `live_tex` is `None`, iterates only [`PoolSlots`].
+    pub(crate) fn slots_placed_in(
+        &self,
+        heaps: &[usize],
+        live_tex: Option<&crate::resource::LiveTextures>,
+        handle: impl Fn(u32) -> u64,
+    ) -> Vec<u32> {
+        let sweep_stale = live_tex.is_some();
+        if self.sampler || (heaps.is_empty() && !sweep_stale) {
             return Vec::new();
         }
-        // Many slots show the same few resources: each is asked about once.
-        // (An address another resource has by the time it is met again gives
-        // a wrong answer, which the next look, or the making, sets right.)
-        let mut asked: std::collections::HashMap<usize, bool> = Default::default();
+        // Many slots show the same few resources: cache per-resource metadata
+        // within this pass. Ownership lookups use the O(1) `live_tex` snapshot.
+        let mut asked: std::collections::HashMap<usize, (bool, bool, bool)> = Default::default();
         let mut slots = Vec::new();
-        for index in self.pool_slots.iter() {
-            let placed = self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| {
-                *asked
-                    .entry(windows::core::Interface::as_raw(kept) as usize)
-                    .or_insert_with(|| crate::poolheap::heap_of(kept).is_some_and(|heap| heaps.contains(&heap)))
-            });
-            if !placed {
-                continue;
+        let mut inspect = |index: u32| {
+            let is_buf = self.is_buffer_bit(index);
+            if heaps.is_empty() && is_buf {
+                return;
+            }
+            let Some(kept) = self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+                return;
+            };
+            let raw = windows::core::Interface::as_raw(&kept) as usize;
+            let (in_heaps, is_buf_res, host_tex) = *asked
+                .entry(raw)
+                .or_insert_with(|| {
+                    let in_heaps = !heaps.is_empty()
+                        && crate::poolheap::heap_of(&kept).is_some_and(|heap| heaps.contains(&heap));
+                    // A texture that lives, or was released a moment ago,
+                    // stays as a buffer does.
+                    let old = !in_heaps && live_tex.is_some_and(|live| crate::released::aged(&kept, live.frame));
+                    let (is_buf_res, host_tex) = if old { classify_kept_resource(&kept) } else { (true, false) };
+                    (in_heaps, is_buf_res, host_tex)
+                });
+            if !in_heaps && (!sweep_stale || is_buf || is_buf_res) {
+                return;
             }
             let _stripe = self.lock_stripe(index);
             let made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
-            let [tag, i, generation] = super::read_record::<3>(handle(index));
+            let h = handle(index);
+            let [tag, i, generation] = super::read_record::<3>(h);
+            let unchanged = made == (u64::from(generation) << 32 | u64::from(i));
             let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-            if self.lets_go(index, made == u64::from(generation) << 32 | u64::from(i), view.as_ref(), heaps).is_some() {
-                slots.push(index);
+            if in_heaps {
+                if self.lets_go(index, unchanged, view.as_ref(), heaps).is_some() {
+                    slots.push(index);
+                }
+            } else if let Some(live_tex) = live_tex {
+                // Re-check kept identity without cloning again, dropping the
+                // `kept` mutex guard before calling `lets_go_stale`.
+                let same = self.kept[index as usize]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|c| windows::core::Interface::as_raw(c) as usize == raw);
+                if same
+                    && !self.is_buffer_bit(index)
+                    && self.lets_go_stale(index, unchanged, view.as_ref(), &kept, raw, h, host_tex, live_tex)
+                {
+                    slots.push(index);
+                }
+            }
+        };
+        if sweep_stale {
+            for index in 0..self.count {
+                inspect(index);
+            }
+        } else {
+            for index in self.pool_slots.iter() {
+                inspect(index);
             }
         }
         slots
@@ -2889,15 +3086,70 @@ impl HostHeap {
 
     /// Makes title slot `index` again from its record at `handle`, if it
     /// still has to let go of a resource placed in one of `heaps`
-    /// ([`HostHeap::lets_go`]): which heap's it let go of. No submission in
-    /// flight may read the slot.
-    pub(crate) fn remake_placed_in(&self, index: u32, handle: u64, heaps: &[usize], fresh: &mut Refreshes) -> Option<usize> {
+    /// ([`HostHeap::lets_go`]) or a stale non-pool texture
+    /// ([`HostHeap::lets_go_stale`]). Returns `(which_heap_if_in_heaps,
+    /// released_any)`. No submission in flight may read the slot.
+    pub(crate) fn remake_placed_in(
+        &self,
+        index: u32,
+        handle: u64,
+        heaps: &[usize],
+        live_tex: Option<&crate::resource::LiveTextures>,
+        fresh: &mut Refreshes,
+    ) -> (Option<usize>, bool) {
         let shown = || self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let before = shown()?;
-        let heap = crate::poolheap::heap_of(&before)?;
-        let which = heaps.iter().position(|&h| h == heap)?;
-        let _ = self.make_from(index, handle, By::Drain, Again::Placed(heaps, fresh));
-        (shown().as_ref() != Some(&before)).then_some(which)
+        let Some(before) = shown() else { return (None, false) };
+        let which = if !heaps.is_empty() {
+            crate::poolheap::heap_of(&before).and_then(|heap| heaps.iter().position(|&h| h == heap))
+        } else {
+            None
+        };
+        if which.is_some() {
+            let _ = self.make_from(index, handle, By::Drain, Again::Placed(heaps, fresh));
+            let changed = shown().as_ref() != Some(&before);
+            (changed.then_some(which).flatten(), changed)
+        } else if let Some(live_tex) = live_tex
+            && !self.is_buffer_bit(index)
+        {
+            let (is_buf_res, host_tex) = classify_kept_resource(&before);
+            // (Asked again: the slot may show another texture since it was found.)
+            if is_buf_res || !crate::released::aged(&before, live_tex.frame) {
+                return (None, false);
+            }
+            let _ = self.make_from(index, handle, By::Drain, Again::Stale(&before, host_tex, live_tex));
+            let changed = shown().as_ref() != Some(&before);
+            (None, changed)
+        } else {
+            (None, false)
+        }
+    }
+
+    /// Whether non-buffer title slot `index` no longer matches its record at
+    /// `handle` and is safe to release (not held for an unsubmitted list,
+    /// `slotfree`, or a `texevents` registry/streaming transition). Called
+    /// under the slot's stripe.
+    #[allow(clippy::too_many_arguments)]
+    fn lets_go_stale(
+        &self,
+        index: u32,
+        unchanged: bool,
+        view: Option<&View>,
+        kept: &ID3D12Resource,
+        raw: usize,
+        handle: u64,
+        host_written_tex: bool,
+        live_tex: &crate::resource::LiveTextures,
+    ) -> bool {
+        stale_texture_slot_decides(
+            unchanged,
+            view,
+            host_written_tex,
+            |addr| live_tex.owns_written_at(raw, addr) || crate::resource::written_is(addr, kept),
+            || live_tex.owns_any(raw),
+            crate::texevents::takes,
+            || crate::texevents::slot_owned(handle),
+            || self.buffer_slot_held(index) || crate::slotfree::waits(handle) || crate::texevents::slot_held(handle),
+        )
     }
 
     /// Whether title slot `index`, whose record names `view` (none: no view,
@@ -4587,24 +4839,45 @@ impl HostHeap {
             view
         });
         let placed_pass = matches!(again, Again::Placed(..));
+        #[cfg(feature = "diagnostics")]
+        let stale_pass = matches!(again, Again::Stale(..));
         if let Again::Placed(heaps, _) = again {
             // (Asked under the lock: the slot may have been made again, by
             // the title's write or a draw, since it was found.)
             if self.lets_go(index, prev_made == key, view.as_ref(), heaps).is_none() {
                 return (None, None, None, false);
             }
-            // No slot is made here of a record that names a texture of the
-            // title's ([`names_title_texture`]): the title may release it on
-            // another thread meanwhile, which a draw that reads the slot
-            // rules out and this pass does not. The slot is made null and
-            // left, as one not made yet, for what reads it next.
+            // No slot is made here of a record that names a texture (the title
+            // may release it meanwhile): the slot is made null and left, as
+            // one not made yet, for what reads it next.
             view = view.filter(|view| !names_title_texture(view));
+        } else if let Again::Stale(before, host_tex, live_tex) = again {
+            if self.is_buffer_bit(index) {
+                return (None, None, None, false);
+            }
+            let Some(kept) = self
+                .kept
+                .get(index as usize)
+                .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            else {
+                return (None, None, None, false);
+            };
+            let raw = windows::core::Interface::as_raw(&kept) as usize;
+            if raw != windows::core::Interface::as_raw(before) as usize {
+                return (None, None, None, false);
+            }
+            if !self.lets_go_stale(index, prev_made == key, view.as_ref(), &kept, raw, handle, host_tex, live_tex) {
+                return (None, None, None, false);
+            }
+            // Never remake a texture or buffer view off-draw; null the stale
+            // texture slot and leave it for the next draw or write.
+            view = None;
         }
-        // (The pass after a replaced pool: no draw or write of the title's
-        // stands behind it, so what it says names no object of the title's.)
+        // (The pass after a replaced pool / frame reset: no draw or write of
+        // the title's stands behind it, so diagnostics must not touch title objects.)
         #[cfg(feature = "diagnostics")]
-        let pass = placed_pass;
-        let force = matches!(again, Again::Yes | Again::Apart | Again::Placed(..));
+        let pass = placed_pass || stale_pass;
+        let force = matches!(again, Again::Yes | Again::Apart | Again::Placed(..) | Again::Stale(..));
         let mut selected = None;
         // A submission holds no title object alive. Revalidate the key under
         // the stripe and use the captured address for object-backed views.
@@ -10022,6 +10295,146 @@ mod tests {
     }
 
     #[test]
+    fn stale_texture_slot_decision_protects_streamed_holds_and_releases_dead_textures() {
+        let mut tex_res = [0u32; 14];
+        tex_res[0] = 3; // TEXTURE2D
+        let mut tex_desc = [0u32; 16];
+        tex_desc[10] = 0x4000;
+        let placed_tex = View::Placed(false, tex_res, tex_desc);
+        let obj_srv = View::Shader(0x1234, None);
+        let cbv = View::Constant(0x5000, 256);
+
+        // Ended view: released unless held, registry-owned, or a live title
+        // texture still owns `kept` (evicted ownerless view-table entry).
+        // Cheap `held` / `registry_owned` checks must short-circuit BEFORE
+        // `live_texture_owner` so queued `slotfree` frees never probe owners.
+        assert!(stale_texture_slot_decides(false, None, false, |_| false, || false, |_| false, || false, || false));
+        assert!(!stale_texture_slot_decides(false, None, false, |_| false, || true, |_| false, || false, || false));
+        assert!(!stale_texture_slot_decides(true, None, true, |_| false, || true, |_| false, || false, || false));
+        assert!(!stale_texture_slot_decides(
+            false,
+            None,
+            false,
+            |_| false,
+            || panic!("live_texture_owner must not be probed for held slot"),
+            |_| false,
+            || panic!("registry_owned must not be probed when held is true"),
+            || true,
+        ));
+        assert!(!stale_texture_slot_decides(
+            false,
+            None,
+            false,
+            |_| false,
+            || panic!("live_texture_owner must not be probed for registry-owned slot"),
+            |_| false,
+            || true,
+            || false,
+        ));
+
+        // Unchanged constant/buffer views are never treated as stale textures.
+        assert!(!stale_texture_slot_decides(
+            true,
+            Some(&cbv),
+            false,
+            |_| false,
+            || panic!("live_texture_owner must not be probed for unchanged CBV"),
+            |_| false,
+            || panic!("registry_owned must not be probed for unchanged CBV"),
+            || panic!("held must not be probed for unchanged CBV"),
+        ));
+
+        // Rewritten streamed texture (texevents::hold / REMADE_AWAY / pending drain):
+        // must NOT be cleared, and must NOT probe `registry_owned` or `held` needlessly.
+        assert!(!stale_texture_slot_decides(
+            false,
+            Some(&placed_tex),
+            false,
+            |_| false,
+            || panic!("live_texture_owner must not be probed when stays is true"),
+            |_| true,
+            || panic!("registry_owned must not be probed when stays is true"),
+            || panic!("held must not be probed when stays is true"),
+        ));
+
+        // Ready, unheld UAV-capable placed SRV owned by `texevents` registry:
+        // host_written_tex is true (ALLOW_UNORDERED_ACCESS) and live_written is
+        // false, yet registry_owned preserves it (unchanged, rewritten, and evicted).
+        assert!(!stale_texture_slot_decides(
+            true,
+            Some(&placed_tex),
+            true,
+            |_| false,
+            || panic!("live_texture_owner must not be probed for Some(view)"),
+            |_| true,
+            || true,
+            || false,
+        ));
+        assert!(!stale_texture_slot_decides(
+            false,
+            Some(&placed_tex),
+            true,
+            |_| false,
+            || panic!("live_texture_owner must not be probed for Some(view)"),
+            |_| true,
+            || true,
+            || false,
+        ));
+        assert!(!stale_texture_slot_decides(
+            true,
+            None,
+            true,
+            |_| false,
+            || panic!("live_texture_owner must not be probed for evicted ownerless registry texture"),
+            |_| false,
+            || true,
+            || false,
+        ));
+
+        // Rewritten slot previously holding a dead host-written RT (not in registry):
+        // released unless actively held.
+        assert!(stale_texture_slot_decides(false, Some(&placed_tex), true, |_| false, || false, |_| true, || false, || false));
+        assert!(!stale_texture_slot_decides(false, Some(&placed_tex), true, |_| false, || false, |_| true, || false, || true));
+
+        // Unchanged streamed placed texture stays even when live_written is false;
+        // unchanged dead host-written RT (not in registry) is released;
+        // live host-written RT short-circuits before registry_owned.
+        assert!(!stale_texture_slot_decides(
+            true,
+            Some(&placed_tex),
+            false,
+            |_| false,
+            || false,
+            |_| true,
+            || panic!("registry_owned must not be probed when host_written_tex is false"),
+            || panic!("held must not be probed for live streamed texture"),
+        ));
+        assert!(stale_texture_slot_decides(true, Some(&placed_tex), true, |_| false, || false, |_| true, || false, || false));
+        assert!(!stale_texture_slot_decides(
+            true,
+            Some(&placed_tex),
+            true,
+            |_| true,
+            || false,
+            |_| true,
+            || panic!("registry_owned must not be probed when live_written is true"),
+            || panic!("held must not be probed when live_written is true"),
+        ));
+
+        // Unchanged live object view stays without probing `registry_owned` or `held`.
+        assert!(!stale_texture_slot_decides(
+            true,
+            Some(&obj_srv),
+            true,
+            |_| false,
+            || false,
+            |_| false,
+            || panic!("registry_owned must not be probed for live object view"),
+            || panic!("held must not be probed for live object view"),
+        ));
+    }
+
+    #[test]
     fn stripe_publishes_actual_make_and_retries_a_missing_or_changed_backing() {
         let users = Arc::new(BufferUsers::default());
         let stripe = MadeStripe(Mutex::default());
@@ -13258,7 +13671,7 @@ mod tests {
         // A look for another pool's heaps goes over the same slots and finds none.
         let records = vec![0u128; 2 * 4096];
         let base = records.as_ptr() as u64;
-        assert!(heap.slots_placed_in(&[usize::MAX], |index| base + u64::from(index) * 32).is_empty());
+        assert!(heap.slots_placed_in(&[usize::MAX], None, |index| base + u64::from(index) * 32).is_empty());
         assert_eq!(looked(), each(3));
 
         // Written over by the title, by either way a slot is filled.
@@ -13672,6 +14085,73 @@ mod free_run_tests {
         assert_eq!(free_run(&ring("...."), 0, 5), None);
         assert_eq!(free_run(&ring("...."), 0, 0), None);
         assert_eq!(free_run(&ring("...."), 9, 4), Some(0));
+    }
+
+    fn scalar_reference(taken: &[bool], next: usize, n: usize) -> Option<usize> {
+        let len = taken.len();
+        if n == 0 || n > len {
+            return None;
+        }
+        let (mut run, mut last) = (0, usize::MAX);
+        for at in search_order(len, next, n) {
+            if at != last.wrapping_add(1) {
+                run = 0;
+            }
+            last = at;
+            run = if taken[at] { 0 } else { run + 1 };
+            if run == n {
+                return Some(at + 1 - n);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn every_small_ring_matches_the_scalar_search() {
+        for len in 0..=12 {
+            for mask in 0..1usize << len {
+                let taken: Vec<_> = (0..len).map(|k| mask & (1 << k) != 0).collect();
+                for next in 0..=len + 1 {
+                    for n in 0..=len + 1 {
+                        assert_eq!(free_run(&taken, next, n), scalar_reference(&taken, next, n));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_ring_and_chunk_edges_match_the_scalar_search() {
+        let mut seed = 0x5bad5eadu32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        for len in [17, 31, 32, 33, 63, 64, 65, 127, 128, 4096, 1 << 17] {
+            for occupied in [1, 5, 50, 95, 99] {
+                let taken: Vec<_> = (0..len).map(|_| random() % 100 < occupied).collect();
+                for _ in 0..100 {
+                    let next = random() % (len + 2);
+                    let n = if random() % 2 == 0 { random() % 32 } else { random() % (len + 2) };
+                    assert_eq!(free_run(&taken, next, n), scalar_reference(&taken, next, n));
+                }
+            }
+        }
+        let mut taken = vec![true; 1 << 17];
+        // Across the scalar prefix and into consecutive free groups.
+        taken[29..100].fill(false);
+        assert_eq!(free_run(&taken, 0, 71), Some(29));
+        assert_eq!(free_run(&taken, 40, 71), Some(29));
+        assert_eq!(free_run(&taken, 0, 72), None);
+        // The last group and a partial tail cannot join the beginning.
+        taken.fill(true);
+        taken[..20].fill(false);
+        let len = taken.len();
+        taken[len - 20..].fill(false);
+        assert_eq!(free_run(&taken, len - 30, 40), None);
+        assert_eq!(free_run(&taken, len - 30, 20), Some(len - 20));
     }
 
     #[test]

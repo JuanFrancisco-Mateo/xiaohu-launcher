@@ -335,6 +335,33 @@ fn plain(raw: u32) -> bool {
     signs_of(raw & !bare) == 0
 }
 
+/// What is in the way of a notice over the picture (`crate::trophies`), 0 when
+/// nothing is. Aiming, looking at somebody and a cut are part of play and are
+/// not. `None`: the title cannot be read. For any thread.
+pub(crate) fn in_the_way_of_a_notice() -> Option<u32> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `BASE` is set for the known build alone, which is mapped until its worker threads are joined; what the
+    // title could let go of is copied through the kernel.
+    Some(in_the_way(unsafe { look(base, true) }.raw))
+}
+
+fn in_the_way(raw: u32) -> u32 {
+    let bare = if raw & raw::FADE_BARE != 0 { raw::FADE } else { 0 };
+    signs_of(raw & !bare)
+        & (sign::UNKNOWN
+            | sign::OVERLAY
+            | sign::LOADING
+            | sign::PAUSED
+            | sign::MENU
+            | sign::MAP
+            | sign::PHOTO
+            | sign::CUTSCENE
+            | sign::FADE)
+}
+
 /// Whether one of the switches rests work at a pace of its own, without the
 /// load governor (`xiaohu_core::console_pace` and the five it stands for).
 fn rests_by_a_switch() -> bool {
@@ -576,6 +603,25 @@ mod tests {
             crate::inputrules::context(joaat("CUTSCENE")).is_none(),
             "the group is no context"
         );
+    }
+
+    #[test]
+    fn a_notice_waits_for_all_that_is_not_play() {
+        assert_eq!(in_the_way(0), 0);
+        assert_eq!(in_the_way(raw::CONTEXT_AIM | raw::CONTEXT_LOCK_ON | raw::CUT | raw::HUD_MAP), 0);
+        assert_eq!(in_the_way(raw::FADE | raw::FADE_BARE), 0);
+        for (seen, sign) in [
+            (raw::FADE, sign::FADE),
+            (raw::CONTEXT_PHOTO, sign::PHOTO),
+            (raw::MOUSE_MAP, sign::MAP),
+            (raw::OTHER_CAMERA, sign::CUTSCENE),
+            (raw::MENU_PAUSE, sign::PAUSED),
+            (raw::NO_PLAYER, sign::LOADING),
+            (raw::OVERLAY, sign::OVERLAY),
+            (raw::NO_HUD, sign::UNKNOWN),
+        ] {
+            assert_eq!(in_the_way(seen | raw::CONTEXT_AIM), sign);
+        }
     }
 
     #[test]

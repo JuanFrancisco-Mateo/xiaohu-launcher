@@ -32,12 +32,11 @@ const ALIAS: &str = "VICTORY_FEW_CORES";
 /// What it is where nobody has said anything. `When::Never` here turns the default back.
 const BY_ITSELF: When = When::WithFew;
 
-const PARTS: [(&str, &str); 13] = [
+const PARTS: [(&str, &str); 12] = [
     // The same work in fewer steps.
     ("XIAOHU_RECORDER_FAST", "1"),
     ("XIAOHU_DEDUP_READABLE", "1"),
     ("XIAOHU_SKIP_TITLE_CLWB", "1"),
-    ("XIAOHU_RAY_SCENE_REST", "1"),
     ("XIAOHU_CARD_CLOCK_LEAN", "1"),
     ("XIAOHU_KEYS_ON_INPUT", "1"),
     // Who waits or is not urgent leaves its processor to the frame.

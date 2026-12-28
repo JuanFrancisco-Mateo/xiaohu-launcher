@@ -319,6 +319,11 @@ const fn effective_idle_ms(trim_pressure: bool, low_reserve: bool) -> u64 {
 /// (52 of them in 26 minutes of play on 24 Dec 2026). Uploads that fill one in
 /// more than [`IDLE_MS`] let the other go just before its turn and had it made
 /// again: the picture then came 7 ms late at the card.
+///
+/// With the same switch one thread makes an arena for all that want one at
+/// once ([`one_for_all`]). Each made its own before, and the system makes them
+/// one after another: six of them in one frame, the last after 51 ms, in a
+/// walk through the city at night (28 Dec 2026; frames of 63, 44 and 41 ms).
 const KEPT_SPARES: usize = 1;
 /// Free card memory with which a spare in it stays.
 const KEEP_CARD_FREE: u64 = 1 << 30;
@@ -1054,21 +1059,57 @@ impl Want {
             crate::host::name(&buffer, || name.into());
         }
         (self.made)(!self.own, bytes);
-        Some(Made { buffer, data, own: self.own, len: bytes })
+        Some(Made { buffer, data, own: self.own, len: bytes, turn: None })
     }
 
     /// [`Want::make`] for a caller that owes the bytes to a later submission
     /// where there is none (`crate::heapfeed`, `crate::shadow`, `pay_owed`).
+    /// `Some(None)`: another thread made an arena for the same user meanwhile
+    /// (`XIAOHU_STAGING_KEEP`); the caller cuts again, and asks again if there is
+    /// still no room.
     /// `XIAOHU_TEST_UPLOAD_REFUSE` refuses here (and `crate::pieces`' own asks):
     /// what is asked for by [`Want::make`] itself has no second way.
-    pub(crate) fn make_or_owe(self) -> Option<Made> {
+    pub(crate) fn make_or_owe(self) -> Option<Option<Made>> {
         static ASKED: AtomicU64 = AtomicU64::new(0);
         if let Some(each) = crate::perf_flags::test_upload_refuse()
             && !ASKED.fetch_add(1, Relaxed).is_multiple_of(each)
         {
             return None;
         }
-        self.make()
+        if self.own || !keeps_spare() {
+            return self.make().map(Some);
+        }
+        static MAKERS: UploadGate = UploadGate::new();
+        let (made, turn) = match one_for_all(&MAKERS, self.name, MAKER_WAIT_MOST, || self.make())? {
+            Some(made) => made,
+            None => return Some(None),
+        };
+        Some(Some(Made { turn, ..made }))
+    }
+}
+
+/// The longest a thread waits for another's arena before it makes its own: such
+/// a making takes 9 to 13 ms alone (tens beside others).
+const MAKER_WAIT_MOST: Duration = Duration::from_millis(60);
+
+/// `make` by one thread at a time for each `name`. `Some(Some(..))`: what this
+/// thread made, and its turn, to be let go once that is where the others find
+/// it. `Some(None)`: this thread waited while another made one. `None`: refused
+/// (the others are woken, and the next one asks). No lock is held while a thread
+/// makes or waits.
+fn one_for_all<'a, M>(
+    gate: &'a UploadGate,
+    name: &'static str,
+    most: Duration,
+    make: impl FnOnce() -> Option<M>,
+) -> Option<Option<(M, Option<UploadTicket<'a>>)>> {
+    match gate.turn_with(name, most) {
+        UploadTurn::Again => Some(None),
+        UploadTurn::Make(turn) => {
+            // (A thread below normal priority holds up those that wait for it.)
+            let _raised = turn.is_some().then(crate::ceiling::raise_to_be_waited_for);
+            make().map(|made| Some((made, turn)))
+        }
     }
 }
 
@@ -1078,6 +1119,9 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+    /// The turn of the thread that made it for all ([`one_for_all`]): it ends
+    /// when this is among the arenas ([`Staging::cut_with`]), or is dropped.
+    turn: Option<UploadTicket<'static>>,
 }
 
 /// Bounded wait for a sibling thread coalescing behind an active upload arena maker.
@@ -1602,6 +1646,56 @@ mod tests {
         assert!(panicker.join().is_err());
         assert!(parked.join().unwrap());
         assert!(gate.try_ticket("panic-arena").is_some());
+    }
+
+    #[test]
+    fn one_arena_is_made_for_all_that_want_one_at_once() {
+        const LONG: Duration = Duration::from_secs(20);
+        let gate = UploadGate::new();
+        let (makings, arenas) = (AtomicU64::new(0), AtomicU64::new(0));
+        let make = |waiters: usize| {
+            assert!(gate.wait_until_waiting(waiters, LONG));
+            makings.fetch_add(1, Relaxed);
+            Some(())
+        };
+        std::thread::scope(|s| {
+            let (began_tx, began) = std::sync::mpsc::channel();
+            let maker = s.spawn({
+                let (gate, make, arenas) = (&gate, &make, &arenas);
+                move || {
+                    let made = one_for_all(gate, "fed", LONG, || {
+                        began_tx.send(()).unwrap();
+                        make(5)
+                    });
+                    let Some(Some(((), turn))) = made else { panic!("refused") };
+                    assert!(turn.is_some());
+                    // Among the arenas first, then the others go on.
+                    arenas.fetch_add(1, Relaxed);
+                    drop(turn);
+                }
+            });
+            began.recv_timeout(LONG).unwrap();
+            let others: Vec<_> = (0..5)
+                .map(|_| {
+                    s.spawn(|| {
+                        let again = matches!(one_for_all(&gate, "fed", LONG, || make(0)), Some(None));
+                        (again, arenas.load(Relaxed))
+                    })
+                })
+                .collect();
+            for other in others {
+                assert_eq!(other.join().unwrap(), (true, 1));
+            }
+            maker.join().unwrap();
+        });
+        assert_eq!(makings.load(Relaxed), 1);
+        // Refused: nobody stands behind it, and the next one asks.
+        assert!(one_for_all(&gate, "fed", LONG, || None::<()>).is_none());
+        assert!(gate.try_ticket("fed").is_some());
+        // Another user's arena is not waited for, and a slow making not for long.
+        let _turn = gate.try_ticket("fed").unwrap();
+        assert!(matches!(one_for_all(&gate, "objects", LONG, || Some(())), Some(Some(((), Some(_))))));
+        assert!(matches!(one_for_all(&gate, "fed", Duration::from_millis(5), || Some(())), Some(Some(((), None)))));
     }
 
     #[test]

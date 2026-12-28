@@ -2562,7 +2562,7 @@ fn draw_footer_bar(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text_centered_y(
+pub(super) fn draw_text_centered_y(
     c: &mut Canvas<'_>,
     x: i32,
     cy: f32,
@@ -2729,7 +2729,7 @@ fn wrap_lines(
     (lines, cut)
 }
 
-fn wrap_proportional(
+pub(super) fn wrap_proportional(
     text: &str,
     max_w: u32,
     px_height: u32,

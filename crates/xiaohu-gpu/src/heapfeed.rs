@@ -1665,7 +1665,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             return;
         };
         match want.make_or_owe() {
-            Some(m) => made = Some(m),
+            Some(m) => made = m,
             None => {
                 owe([(a, end)]);
                 return;
@@ -2017,7 +2017,7 @@ pub fn written_batch(ranges: &[(usize, usize)], event: Event) {
         }
         if let Some((want, next_idx, next_at)) = wanted {
             match want.make_or_owe() {
-                Some(m) => made = Some(m),
+                Some(m) => made = m,
                 None => {
                     // This range from where it stood, and those behind it.
                     owe(std::iter::once((next_at, buf[next_idx].1)).chain(buf[next_idx + 1..m].iter().copied()));

@@ -1683,6 +1683,28 @@ function Read-PlayLimitLines([string]$Path, [int]$Head = 262144, [int]$Tail = 52
     } catch { return @() } finally { if ($fs) { $fs.Dispose() } }
 }
 
+# The limit where nobody has chosen one, by the screen (victory.exe's rule, xiaohu_hle settings\by_screen.rs; the same rows
+# in both tests): from 75 Hz on 60 of the game's own frames, with frame generation ($Times pictures shown for each) no more
+# than fill the screen, never under 30. 0: the game's own 30 (a slower screen, or a rate that cannot be read).
+function Get-ScreenFrameRate([double]$Hz, [int]$Times = 1) {
+    $n = [int][math]::Floor($Hz + 0.5)
+    # (Windows cuts 59.94, 74.97, 119.88 and the like to whole Hz where it is asked the short way.)
+    if ($Hz -in 59, 74, 99, 119, 143, 164, 239, 359) { $n++ }
+    if ($n -lt 75) { return 0 }
+    return [int][math]::Max(30, [math]::Min(60, [math]::Floor($n / [math]::Max(1, $Times))))
+}
+
+# What "default" of the frame-rate row comes to at the next start; 0 where that is not known here or the rule has no say: it is
+# turned off (XIAOHU_FRAME_RATE_BY_SCREEN=0), or another line holds a rate. (An interval beside a saved rate is that rate's
+# own, and goes with it.)
+function Get-DefaultFrameRate($Menu, [double]$Hz, [int]$Times = 1) {
+    if ($Hz -le 1 -or (Get-NamedLine 'FRAME_RATE_BY_SCREEN' $Menu) -match '^"?(0|off|false|no)"?$') { return 0 }
+    if ((Get-NamedLine 'FPS_CAP' $Menu) -notin '', '0', 'off' -or (Get-NamedLine 'FRAME_INTERVAL_US' $Menu) -or (Get-NamedLine 'REFLEX_FPS' $Menu)) { return 0 }
+    if ((Get-NamedLine 'FRAME_INTERVAL_MS' $Menu) -and -not (Get-NamedLine 'MENU_FPS' $Menu)) { return 0 }
+    $rate = Get-ScreenFrameRate $Hz $Times
+    return $(if ($rate) { $rate } else { 30 })
+}
+
 # launcher.neural.* of locales\en.json, for a folder where no language file can be read.
 $NeuralEnglish = @{
     limit = 'Neural network: on. It rests while the limit of {0} frames a second is reached.'
@@ -1696,12 +1718,12 @@ function Get-NeuralText([string]$State, [string]$Language = '') {
 }
 
 # Whether the next start has the neural network, for the line beside PLAY: 'on', 'limit <n>' (on, but it rests while the frames
-# keep to that limit; where nobody chose one the game's own is 30, and modes 5 and 6, $Free, have none), 'no_fg' (it has nothing to work with),
+# keep to that limit; where nobody chose one it goes by the screen's rate, $ScreenHz, 0 for not known, and modes 5 and 6, $Free, have none), 'no_fg' (it has nothing to work with),
 # 'off' (the player turned it, or Quicker controls, off), '' for nothing to say: no card read yet, or an Intel card, where both
 # are off unless the player turned them on. $Menu: the lines of victory-settings.txt. $Rows: those of the game's settings.ini,
 # which count where the file says nothing. $ModeFg: the mode has frame generation by itself; $Ram16: it is the 16 GB one, which
 # leaves out the F1 row's choice unless XIAOHU_RAM16_FG brings it back.
-function Get-NeuralState($Menu, [hashtable]$Rows, [string]$Card, [bool]$ModeFg, [bool]$Ram16 = $false, [bool]$Free = $false) {
+function Get-NeuralState($Menu, [hashtable]$Rows, [string]$Card, [bool]$ModeFg, [bool]$Ram16 = $false, [bool]$Free = $false, [double]$ScreenHz = 0) {
     if (-not $Card) { return '' }
     $off = '^"?(0|off|false|no)"?$'
     $said = { param([string]$Name, [string]$Row)
@@ -1722,7 +1744,10 @@ function Get-NeuralState($Menu, [hashtable]$Rows, [string]$Card, [bool]$ModeFg, 
     $rate = "$($Menu['VICTORY_MENU_FPS'])".Trim()
     if (-not $rate) { $rate = Get-NamedLine 'FRAME_RATE' $Menu }
     if (-not $rate -and -not $Menu.Contains('VICTORY_MENU_FPS') -and $Rows) { $rate = "$($Rows['frame_rate'])".Trim() }
-    if (-not $rate -or $rate -match '^(default|title)$') { $rate = if ($Free) { '1000' } else { '30' } }
+    if (-not $rate -or $rate -match '^(default|title)$') {
+        $byScreen = Get-DefaultFrameRate $Menu $ScreenHz $(if ($fg -match '^([2-6])x?$') { [int]$Matches[1] } else { 2 })
+        $rate = if ($Free) { '1000' } elseif ($byScreen) { [string]$byScreen } else { '30' }
+    }
     $limit = 0.0
     if (-not [double]::TryParse($rate, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$limit)) { $limit = 0 }
     $cap = 0.0
@@ -2176,6 +2201,43 @@ function Set-PlayPowerPlan([guid]$Plan) {
     } catch { return $false }
 }
 
+# The power mode Windows runs now, not the one picked in its settings: 0 energy saver, 1 best power efficiency, 2 balanced,
+# 3 to 5 faster ones; -1 not told (before Windows 10 1809, or no answer in $WaitMs). Since Windows 11 24H2 the energy saver
+# can be on while the PC is plugged in. It then holds the processor's clock down, and neither the power plan nor the power
+# mode that Get-LaunchReadings reads says so. Windows answers through a call back on a thread of its own.
+function Get-EffectivePowerMode([int]$WaitMs = 500) {
+    try {
+        if (-not ('XiaohuPowerMode' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+public static class XiaohuPowerMode {
+    delegate void Told(int mode, IntPtr context);
+    [DllImport("powrprof.dll")] static extern int PowerRegisterForEffectivePowerModeNotifications(uint version, Told told, IntPtr context, out IntPtr handle);
+    [DllImport("powrprof.dll")] static extern int PowerUnregisterFromEffectivePowerModeNotifications(IntPtr handle);
+    static volatile int mode = -1;
+    static readonly ManualResetEvent answered = new ManualResetEvent(false);
+    // Kept for as long as the program runs: Windows may still be in it.
+    static readonly Told told = delegate(int m, IntPtr c) { mode = m; answered.Set(); };
+    public static int Now(int waitMs) {
+        IntPtr handle;
+        if (PowerRegisterForEffectivePowerModeNotifications(2, told, IntPtr.Zero, out handle) < 0) return -1;
+        answered.WaitOne(waitMs);
+        PowerUnregisterFromEffectivePowerModeNotifications(handle);
+        return mode;
+    }
+}
+'@ -ErrorAction Stop
+        }
+        return [int][XiaohuPowerMode]::Now($WaitMs)
+    } catch { return -1 }
+}
+
+# Whether that mode holds the processor back though nothing the player can see says so: plugged in, and no warning of
+# another kind about it (battery, power plan, power mode).
+function Test-EnergySaverHolds([int]$Mode, [bool]$OnBattery, [bool]$PowerSaver) { return ($Mode -in 0, 1 -and -not $OnBattery -and -not $PowerSaver) }
+
 function Get-WindowsPerfAdvice($Readings) {
     $plan = switch ([string](Get-PlayPowerPlan)) {
         '381b4222-f694-41f0-9685-ff5bb260df2e' { 'Balanced (try High performance on AC)' }
@@ -2272,7 +2334,7 @@ function Test-SmartAppControl {
 # its storage WMI classes, over a second a drive, or a compiled call, a third of a second and more.)
 function Get-LaunchReadings([string]$GameDir, [string]$CacheDir) {
     $r = @{ RamMB = [int64]0; CommitMB = [int64]0; TotalCommitMB = [int64]0; PageDrives = @(); DataDrive = ''; GameDrive = ''; FreeMB = @{}; Hags = ''
-        WindowsBuild = (Get-WindowsBuildNumber); DriverAdvice = $null; Cold = $null; OnBattery = $false; PowerSaver = $false
+        WindowsBuild = (Get-WindowsBuildNumber); DriverAdvice = $null; Cold = $null; OnBattery = $false; PowerSaver = $false; EnergySaver = $false
         MemoryChannel = ''; Microcode = ''; SmartAppControl = $null }
     $free = {
         param($d)
@@ -2369,6 +2431,7 @@ function Get-LaunchReadings([string]$GameDir, [string]$CacheDir) {
         $r.PowerSaver = "$($k.ActivePowerScheme)" -like 'a1841308-3541-4fab-bc81-f71556f20b4a' -or "$overlay" -like '961cc777-2547-4f9d-8174-7d86181b8a7a'
     }
     catch { }
+    if (-not $r.OnBattery -and -not $r.PowerSaver) { $r.EnergySaver = Test-EnergySaverHolds (Get-EffectivePowerMode) $false $false }
     return $r
 }
 
@@ -2434,6 +2497,9 @@ function Get-VramCardAdvice([int64]$CardMB, [bool]$Card8On, [string]$Card8How, [
     return "The card has $CardMB MB of its own memory (8 GB class, under 10 GB; game budget about $budget MB, less what other programs hold). Close other GPU apps, prefer Series S 1080p with Performance scale (0.5), turn ray tracing off first if VRAM fills or stutters, keep frame generation at 2x max (or off if VRAM stays tight), step Texture Detail down 1 level (F1 > Picture / XIAOHU_TEXTURE_DETAIL=1) if textures sharpen late, and keep stream budget at 2500 MB or default. The 8 GB profile is $c8State $Card8How."
 }
 
+# launcher.power.energy_saver of locales\en.json, for a folder where no language file can be read.
+$EnergySaverEnglish = 'Windows'' energy saver is on: it holds the processor back even while the PC is plugged in, and the game runs slower. Switch it off for playing (Settings > System > Power > Energy saver).'
+
 # The lines to show (none when all is well). $R: Get-LaunchReadings. $CardMB: the card's own memory (0 not read).
 # $Card8On, $Card8How: whether the 8 GB profile is on and how to change that, e.g. '(-NoCard8GB turns it off)'.
 # $NeedsHags: whether the frame generation of this start needs GPU scheduling (Test-NeedsHags).
@@ -2488,6 +2554,9 @@ function Format-LaunchChecks($R, [bool]$FrameGen, [int64]$CardMB, [bool]$Card8On
         }
         if ($R.PowerSaver) {
             $lines += 'Windows saves power (power saver, or best power efficiency): choose Best performance (Settings > System > Power & battery).'
+        }
+        if ($R.EnergySaver) {
+            $lines += Get-LauncherText 'launcher.power.energy_saver' $EnergySaverEnglish
         }
         if ($R.NvHeap -and $R.NvHeap.NeedsFix -and $R.NvHeap.Detail) {
             $lines += [string]$R.NvHeap.Detail

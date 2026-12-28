@@ -275,13 +275,16 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Extra("indoor_light"),
     Page0Item::Extra("reflection_rays"),
     Page0Item::Extra("room_light"),
+    Page0Item::Extra("sharp_shadows"),
     Page0Item::Opt("exposure"),
     Page0Item::Extra("color_filter"),
     Page0Item::Opt("texture_detail"),
+    Page0Item::Extra("screen_textures"),
     Page0Item::Opt("aniso_16"),
     Page0Item::Extra("graphics_preset"),
     Page0Item::Extra("performance_preset"),
     Page0Item::Extra("radeon_fast"),
+    Page0Item::Extra("radeon_test"),
     Page0Item::Action(Action::RestoreLegacyPreset),
     Page0Item::Section("menu.section.framegen"),
     Page0Item::Opt("frame_generation"),
@@ -680,7 +683,7 @@ fn entries_of(s: &State, layout: &[Page0Item]) -> Vec<Entry> {
                     out.push(Entry::Opt(i));
                 }
             }
-            Page0Item::Extra("radeon_fast") if !cfg!(test) && !xiaohu_gpu::selected_is_radeon() => {}
+            Page0Item::Extra("radeon_fast" | "radeon_test") if !cfg!(test) && !xiaohu_gpu::selected_is_radeon() => {}
             Page0Item::Extra(key) => {
                 if let Some(i) = find_extra(s, key) {
                     out.push(Entry::Extra(i));
@@ -3007,6 +3010,10 @@ fn set_opt(s: &mut State, o: usize, to: Pick, files: Files) {
     }
     if def.key == "frame_rate" {
         super::apply_frame_rate_pacing(to.map(|i| def.choices[i].value), true);
+        super::by_screen::row_given(s.manager.is_some());
+        if to.is_none() && let Some(limit) = super::by_screen::limit() {
+            super::apply_frame_rate_pacing(Some(limit), true);
+        }
     }
     if def.key == "upscaler_mode"
         && to.is_some()
@@ -3387,13 +3394,14 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
 fn extra_icon(key: &str) -> MenuIcon {
     match key {
         "dlss_preset" => MenuIcon::Cube,
-        "ray_tracing" | "dlss_rr_shadows" | "steady_shadows" | "indoor_light" | "room_light" => MenuIcon::Sun,
+        "ray_tracing" | "dlss_rr_shadows" | "steady_shadows" | "indoor_light" | "room_light" | "sharp_shadows" => MenuIcon::Sun,
+        "screen_textures" => MenuIcon::Layers,
         "reflection_rays" => MenuIcon::Spark,
         "color_filter" => MenuIcon::Sun,
         "even_frames" | "fg_by_load" | "adaptive_frame" | "neural_forecast" => MenuIcon::Wave,
         "skip_hidden" | "phone_photos" | "camera_suite" => MenuIcon::Eye,
         "tune_pc" => MenuIcon::StarGear,
-        "graphics_preset" | "radeon_fast" | "steady_fps" | "fast_detail" | "road_ahead" | "console_pace" => MenuIcon::Gauge,
+        "graphics_preset" | "radeon_fast" | "radeon_test" | "steady_fps" | "fast_detail" | "road_ahead" | "console_pace" => MenuIcon::Gauge,
         "skip_intro" | "load_tip" | "saved_place" => MenuIcon::Bolt,
         "fresh_autosave" => MenuIcon::Export,
         "hdr" | "hdr_peak" | "hdr_paper_white" => MenuIcon::Spark,
@@ -7374,6 +7382,68 @@ mod swallow_tests {
         // Closing the menu does not wait.
         close(&mut s);
         assert_eq!((text(&s), s.file.get("frame_rate")), (None, Some("default")));
+        super::super::apply_frame_rate_pacing(None, false);
+        QUEUED.store(queued, Ordering::Relaxed);
+    }
+
+    /// The limit where nobody chose one (`XIAOHU_FRAME_RATE_BY_SCREEN`).
+    #[test]
+    fn another_screens_limit_is_taken_up_at_the_second_look() {
+        use super::super::by_screen::{begin_for_test, end_for_test, follow, limit, number, read_for_test};
+        let _guard = crate::settings::test_globals();
+        let queued = QUEUED.load(Ordering::Relaxed);
+        let (mut s, o) = at_the_slider();
+        (s.opts[o].wanted, s.opts[o].running, s.opts[o].title) = (None, None, Some(30.0));
+        begin_for_test(Some(144), 2);
+        follow(&mut s);
+        assert_eq!((limit(), s.opts[o].queued), (Some(60.0), None), "nothing new");
+        // The window goes to a screen of 60 Hz.
+        read_for_test(Some(60), 2);
+        follow(&mut s);
+        assert_eq!((limit(), s.opts[o].queued), (Some(60.0), None), "the first look");
+        follow(&mut s);
+        assert_eq!((limit(), s.opts[o].queued), (None, Some(None)), "the title's own again");
+        assert_eq!(s.opts[o].unchosen(), Some(30.0));
+        s.opts[o].queued = None;
+        // A screen that says nothing changes nothing.
+        begin_for_test(Some(144), 2);
+        read_for_test(None, 2);
+        follow(&mut s);
+        follow(&mut s);
+        assert_eq!((limit(), s.opts[o].queued), (Some(60.0), None));
+        // Beside a number of the player's own only the text of "default" goes along.
+        s.opts[o].wanted = Bar::of(s.opts[o].def, 60).unwrap().pick(At::Number(30));
+        s.opts[o].running = s.opts[o].wanted;
+        read_for_test(Some(75), 2);
+        follow(&mut s);
+        follow(&mut s);
+        assert_eq!((number(&s.opts[o]), s.opts[o].queued, s.opts[o].written()), (Some(37), None, Some(30.0)));
+        end_for_test();
+        super::super::apply_frame_rate_pacing(None, false);
+        QUEUED.store(queued, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn back_to_default_is_the_limit_of_this_screen() {
+        use super::super::by_screen::{begin_for_test, end_for_test};
+        let _guard = crate::settings::test_globals();
+        let _lang_guard = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let home = xiaohu_core::test_home::TestHome::new("menu-by-screen");
+        let queued = QUEUED.load(Ordering::Relaxed);
+        let (mut s, o) = at_the_slider();
+        begin_for_test(Some(144), 2);
+        s.opts[o].title = Some(30.0);
+        s.live = true;
+        change_opt(&mut s, o, None);
+        assert_eq!(shown_slider(&s).0, "Default (60 on this screen)");
+        let saved = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(saved.contains("VICTORY_MENU_FPS=\r\n"), "{saved:?}");
+        // What the title is given once it asks.
+        assert_eq!((s.opts[o].queued, s.opts[o].unchosen()), (Some(None), Some(60.0)));
+        s.opts[o].running = None;
+        assert_eq!(s.opts[o].written(), Some(60.0));
+        end_for_test();
         super::super::apply_frame_rate_pacing(None, false);
         QUEUED.store(queued, Ordering::Relaxed);
     }

@@ -16,12 +16,20 @@
 //! The file is a line per achievement, `<id> <percent>` (tab-separated when
 //! written), after a `#` comment. With `XIAOHU_ACHIEVEMENTS_FILE=1` a worker
 //! merges pending maxima under a file lock and replaces the file on increases.
+//!
+//! With `XIAOHU_TROPHIES=1` (`crate::trophies`) the same worker takes what the
+//! title counts itself and shows a notice of each one won. What it has to
+//! remember beside the progress stands in comment lines, which a version
+//! without them reads past: `# taken over`, once what the save had is in the
+//! file, and `# won <id> <time>`, the moment one was won in seconds since 1970.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use crate::trophies::Desk;
 
 /// The file's name, beside `settings.ini` (`runtime::Title::achievements_file`).
 pub(crate) const FILE: &str = "achievements.txt";
@@ -40,6 +48,44 @@ const HEADER: &str =
 
 /// Progress by id, each percentage 0 to 100.
 pub(crate) type Progress = BTreeMap<u32, u8>;
+
+const TAKEN_OVER: &str = "# taken over";
+const WON: &str = "# won ";
+
+/// What the file says beside the progress (`crate::trophies`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Notes {
+    /// What a save had before anybody looked is in the file: from here on what
+    /// is won is won now.
+    pub taken_over: bool,
+    /// When each was won, in seconds since 1970; none for those a save had.
+    pub won: BTreeMap<u32, u64>,
+}
+
+fn parse_notes(text: &str) -> Notes {
+    let mut notes = Notes::default();
+    for line in text.trim_start_matches('\u{FEFF}').lines().map(str::trim) {
+        if line == TAKEN_OVER {
+            notes.taken_over = true;
+        } else if let Some(rest) = line.strip_prefix(WON) {
+            let mut f = rest.split_whitespace();
+            if let (Some(id), Some(at), None) = (
+                f.next().and_then(|t| t.parse::<u32>().ok()),
+                f.next().and_then(|t| t.parse::<u64>().ok()),
+                f.next(),
+            ) && (notes.won.len() < MAX_IDS || notes.won.contains_key(&id))
+            {
+                // The first time counts.
+                notes
+                    .won
+                    .entry(id)
+                    .and_modify(|had| *had = at.min(*had))
+                    .or_insert(at);
+            }
+        }
+    }
+    notes
+}
 
 /// Whether a URL is the achievements progress update,
 /// `https://achievements.xboxlive.com/users/<user>/achievements/<scid>/update`:
@@ -384,9 +430,16 @@ pub(crate) fn parse_file(text: &str) -> Option<(Progress, usize)> {
     (lines == 0 || !out.is_empty()).then_some((out, skipped))
 }
 
-/// The file's text for `progress`.
-pub(crate) fn format_file(progress: &Progress) -> String {
+/// The file's text for `progress` and `notes`.
+fn format_file(progress: &Progress, notes: &Notes) -> String {
     let mut out = String::from(HEADER);
+    if notes.taken_over {
+        out.push_str(TAKEN_OVER);
+        out.push('\n');
+    }
+    for (id, at) in &notes.won {
+        out.push_str(&format!("{WON}{id} {at}\n"));
+    }
     for (id, percent) in progress {
         out.push_str(&format!("{id}\t{percent}\n"));
     }
@@ -405,11 +458,11 @@ pub(crate) fn merge(kept: &mut Progress, update: &Progress) -> Vec<(u32, u8)> {
 /// Reads a progress file: missing is empty; UTF-16 by its byte order mark
 /// or UTF-8, as the settings are read. An error for a file that cannot be
 /// read or has no valid line.
-pub(crate) fn read_file(path: &Path) -> std::io::Result<Progress> {
+pub(crate) fn read_file(path: &Path) -> std::io::Result<(Progress, Notes)> {
     use xiaohu_core::host_files::{SHORT_WAITS_MS, read_held};
     let bytes = match read_held(path, SHORT_WAITS_MS) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Progress::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e),
     };
     let text = crate::modules::gameinput::mouse::decode_controls(&bytes);
@@ -418,18 +471,47 @@ pub(crate) fn read_file(path: &Path) -> std::io::Result<Progress> {
     if skipped > 0 {
         tracing::warn!(path = %path.display(), skipped, "achievements: lines not understood, dropped at the next write");
     }
-    Ok(progress)
+    Ok((progress, parse_notes(&text)))
 }
 
 /// Writes `progress` to `path` whole: to a file beside it, flushed and then
 /// renamed over it, so that a crash or a power cut leaves the old file or the new.
-pub(crate) fn write_file(path: &Path, progress: &Progress) -> std::io::Result<()> {
+fn write_file(path: &Path, progress: &Progress, notes: &Notes) -> std::io::Result<()> {
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {
         std::fs::create_dir_all(dir)?;
     }
-    crate::settings::save_ini_with(path, &format_file(progress), |new, path| std::fs::rename(new, path))
+    crate::settings::save_ini_with(path, &format_file(progress, notes), |new, path| {
+        std::fs::rename(new, path)
+    })
+}
+
+/// Puts a file nobody can read out of the way, under a name of its own beside
+/// it: nothing of the player's is written over.
+fn set_aside(path: &Path, now: u64) -> std::io::Result<std::path::PathBuf> {
+    let mut last = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+    for n in 0..100 {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(
+            ".unreadable-{now}{}",
+            if n == 0 {
+                String::new()
+            } else {
+                format!("-{n}")
+            }
+        ));
+        let to = std::path::PathBuf::from(name);
+        if to.exists() {
+            continue;
+        }
+        match std::fs::rename(path, &to) {
+            Ok(()) => return Ok(to),
+            Err(e) => last = e,
+        }
+        break;
+    }
+    Err(last)
 }
 
 pub(crate) fn enabled() -> bool {
@@ -466,17 +548,23 @@ impl Drop for Recording {
 
 /// Start recording just before the title thread starts.
 pub fn start() -> Option<Recording> {
-    if !enabled() {
+    let desk = crate::trophies::desk();
+    if crate::trophies::sample() {
+        // A look at the notice: nothing is taken down and no file is touched.
+        return start_writer(None, desk);
+    }
+    if !enabled() && desk.is_none() {
         return None;
     }
     let title = crate::runtime::title();
     if title.storage.as_os_str().is_empty() {
         return None;
     }
-    start_writer(title.achievements_file())
+    start_writer(Some(title.achievements_file()), desk)
 }
 
-fn start_writer(path: std::path::PathBuf) -> Option<Recording> {
+/// `path`: the file, none to write nothing. `desk`: who tells the player.
+fn start_writer(path: Option<std::path::PathBuf>, desk: Option<Desk>) -> Option<Recording> {
     let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
     if worker.is_some() {
         return None;
@@ -484,7 +572,7 @@ fn start_writer(path: std::path::PathBuf) -> Option<Recording> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     match std::thread::Builder::new()
         .name("achievements".into())
-        .spawn(move || writer(&path))
+        .spawn(move || writer(path.as_deref(), desk))
     {
         Ok(handle) => {
             *worker = Some(handle);
@@ -516,23 +604,59 @@ pub(crate) fn finish() {
 /// Coalesce pending increases while the caller still owns the request body.
 pub(crate) fn noted_update(body: &[u8]) {
     if let Some(update) = parse_update(body) {
-        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.accepting {
-            for (id, percent) in update {
-                raise(&mut queue.pending, id, percent);
-            }
-            READY.notify_one();
-        }
+        note(update);
     }
 }
 
-fn writer(path: &Path) {
+/// One count of the title's own (`crate::trophies`), on its thread.
+pub(crate) fn noted(id: u32, percent: u8) {
+    note([(id, percent)]);
+}
+
+fn note(update: impl IntoIterator<Item = (u32, u8)>) {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.accepting {
+        for (id, percent) in update {
+            raise(&mut queue.pending, id, percent);
+        }
+        READY.notify_one();
+    }
+}
+
+/// What could not be written is tried again after this, and not only when the
+/// title counts the next time.
+const TRY_AGAIN: Duration = Duration::from_secs(15);
+
+fn writer(path: Option<&Path>, mut desk: Option<Desk>) {
     let mut unsaved = Progress::new();
+    let mut words = Notes::default();
+    // Not before this again, after a write that failed.
+    let mut not_before: Option<Instant> = None;
+    if let (Some(path), Some(desk)) = (path, desk.as_mut()) {
+        // A file that cannot be read now is looked at again when something is written.
+        if let Ok((_, notes)) = read_file(path) {
+            desk.begins(notes.taken_over);
+        }
+    }
     loop {
+        let again = not_before.map(|at| at.saturating_duration_since(Instant::now()));
+        let wait = [desk.as_ref().and_then(Desk::next_look), again]
+            .into_iter()
+            .flatten()
+            .min();
         let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut queue = READY
-            .wait_while(queue, |q| q.accepting && q.pending.is_empty())
-            .unwrap_or_else(|e| e.into_inner());
+        let idle = |q: &mut Queue| q.accepting && q.pending.is_empty();
+        let mut queue = match wait {
+            None => READY
+                .wait_while(queue, idle)
+                .unwrap_or_else(|e| e.into_inner()),
+            Some(wait) => {
+                READY
+                    .wait_timeout_while(queue, wait, idle)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            }
+        };
         let closing = !queue.accepting;
         let pending = std::mem::take(&mut queue.pending);
         drop(queue);
@@ -540,18 +664,58 @@ fn writer(path: &Path) {
         for (id, percent) in pending {
             raise(&mut unsaved, id, percent);
         }
-        if !unsaved.is_empty() {
-            match save(path, &unsaved, || {
-                QUEUE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .lock_deadline
-            }) {
-                Ok(()) => unsaved.clear(),
-                Err(e) => tracing::warn!(%e, path = %path.display(), "could not save achievements"),
+        if let Some(desk) = desk.as_mut() {
+            let said = desk.look(Instant::now(), closing);
+            words.taken_over |= said.taken_over;
+            words.won.extend(said.won);
+        }
+        let Some(path) = path else {
+            unsaved.clear();
+            words = Notes::default();
+            if closing {
+                return;
+            }
+            continue;
+        };
+        let deadline = || {
+            QUEUE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lock_deadline
+        };
+        let due = closing || not_before.is_none_or(|at| Instant::now() >= at);
+        if due && (!unsaved.is_empty() || words != Notes::default()) {
+            match save(path, &unsaved, &words, deadline) {
+                Ok(saved) => {
+                    unsaved.clear();
+                    words = Notes::default();
+                    not_before = None;
+                    if let Some(desk) = desk.as_mut() {
+                        desk.saved(
+                            &saved.raised,
+                            saved.was_taken_over,
+                            Instant::now(),
+                            now_unix(),
+                        );
+                    }
+                }
+                Err(e) => {
+                    not_before = Some(Instant::now() + TRY_AGAIN);
+                    tracing::warn!(%e, path = %path.display(), "could not save achievements");
+                }
             }
         }
         if closing {
+            // When the last ones were won.
+            let last = desk
+                .as_mut()
+                .map(|desk| desk.look(Instant::now(), true))
+                .unwrap_or_default();
+            if last != Notes::default()
+                && let Err(e) = save(path, &Progress::new(), &last, deadline)
+            {
+                tracing::warn!(%e, "could not save when the last trophies were won");
+            }
             if !unsaved.is_empty() {
                 tracing::warn!(
                     count = unsaved.len(),
@@ -563,11 +727,27 @@ fn writer(path: &Path) {
     }
 }
 
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// What a write changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Saved {
+    /// What went up, with its new percentage.
+    raised: Vec<(u32, u8)>,
+    /// [`Notes::taken_over`] as the file had it before.
+    was_taken_over: bool,
+}
+
 fn save(
     path: &Path,
     update: &Progress,
+    words: &Notes,
     deadline: impl Fn() -> Option<Instant>,
-) -> std::io::Result<()> {
+) -> std::io::Result<Saved> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -586,11 +766,23 @@ fn save(
             result => break result?,
         }
     };
-    let mut progress = read_file(path)?;
+    let (mut progress, had) = match read_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            let aside = set_aside(path, now_unix())?;
+            tracing::warn!(%e, aside = %aside.display(), "achievements: the file cannot be understood; it is kept under another name and a new one begun");
+            Default::default()
+        }
+        read => read?,
+    };
     let raised = merge(&mut progress, update);
-    if !raised.is_empty() {
-        write_file(path, &progress)?;
-        for (id, percent) in raised {
+    let mut notes = had.clone();
+    notes.taken_over |= words.taken_over;
+    for (&id, &at) in &words.won {
+        notes.won.entry(id).or_insert(at);
+    }
+    if !raised.is_empty() || notes != had {
+        write_file(path, &progress, &notes)?;
+        for &(id, percent) in &raised {
             if percent == 100 {
                 tracing::info!(id, "achievement unlocked");
             } else {
@@ -598,7 +790,10 @@ fn save(
             }
         }
     }
-    Ok(())
+    Ok(Saved {
+        raised,
+        was_taken_over: had.taken_over,
+    })
 }
 
 #[cfg(test)]
@@ -784,7 +979,7 @@ mod tests {
     #[test]
     fn file_round_trip_and_hand_edits() {
         let kept = p(&[(3, 100), (12, 40)]);
-        let text = format_file(&kept);
+        let text = format_file(&kept, &Notes::default());
         assert!(text.starts_with('#'));
         assert!(text.ends_with("3\t100\n12\t40\n"));
         assert_eq!(parse_file(&text), Some((kept, 0)));
@@ -793,6 +988,108 @@ mod tests {
         assert_eq!(parse_file(""), Some((Progress::new(), 0)));
         assert_eq!(parse_file("# only a note\n\n"), Some((Progress::new(), 0)));
         assert_eq!(parse_file("junk\nmore junk\n"), None);
+    }
+
+    fn read(path: &Path) -> Progress {
+        read_file(path).unwrap().0
+    }
+
+    fn won(pairs: &[(u32, u64)]) -> BTreeMap<u32, u64> {
+        pairs.iter().copied().collect()
+    }
+
+    #[test]
+    fn what_stands_beside_the_progress_is_kept_in_comments() {
+        let kept = p(&[(3, 100), (12, 40)]);
+        let notes = Notes {
+            taken_over: true,
+            won: won(&[(3, 1_798_310_619)]),
+        };
+        let text = format_file(&kept, &notes);
+        assert!(text.ends_with("# taken over\n# won 3 1798310619\n3\t100\n12\t40\n"));
+        assert_eq!(parse_notes(&text), notes);
+        assert_eq!(
+            parse_file(&text),
+            Some((kept, 0)),
+            "a reader without them reads past them"
+        );
+        let odd = "\u{FEFF}# won 4 7 8\r\n# won x 7\r\n# won 5 9\r\n#won 6 1\r\n# won 5 8\r\n# taken over by me\r\n5 100\r\n";
+        assert_eq!(
+            parse_notes(odd),
+            Notes {
+                taken_over: false,
+                won: won(&[(5, 8)])
+            }
+        );
+    }
+
+    #[test]
+    fn what_a_save_had_is_kept_and_nothing_goes_back() {
+        let dir = temp_dir("trophies");
+        let path = dir.join(FILE);
+        let none = Notes::default();
+        let first = save(&path, &p(&[(1, 100), (18, 40)]), &none, || None).unwrap();
+        assert_eq!(
+            first,
+            Saved {
+                raised: vec![(1, 100), (18, 40)],
+                was_taken_over: false
+            }
+        );
+        let over = Notes {
+            taken_over: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            save(&path, &Progress::new(), &over, || None).unwrap(),
+            Saved::default()
+        );
+        // An older save is loaded: less, and what is not new says nothing.
+        let older = save(&path, &p(&[(1, 0), (18, 10)]), &none, || None).unwrap();
+        assert!(older.raised.is_empty() && older.was_taken_over);
+        assert_eq!(
+            save(&path, &p(&[(18, 100)]), &none, || None)
+                .unwrap()
+                .raised,
+            [(18, 100)]
+        );
+        let at = |time| Notes {
+            won: won(&[(18, time)]),
+            ..Default::default()
+        };
+        save(&path, &Progress::new(), &at(50), || None).unwrap();
+        save(&path, &Progress::new(), &at(60), || None).unwrap();
+        let (progress, notes) = read_file(&path).unwrap();
+        assert_eq!(progress, p(&[(1, 100), (18, 100)]));
+        assert_eq!(
+            (notes.taken_over, notes.won),
+            (true, won(&[(18, 50)])),
+            "the first time counts"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_nobody_can_read_is_put_aside_whole() {
+        let dir = temp_dir("aside");
+        let path = dir.join(FILE);
+        std::fs::create_dir_all(&dir).unwrap();
+        const BROKEN: &[u8] = b"\x00\x01garbage\n";
+        std::fs::write(&path, BROKEN).unwrap();
+        save(&path, &p(&[(7, 100)]), &Notes::default(), || None).unwrap();
+        assert_eq!(read(&path), p(&[(7, 100)]));
+        let aside: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("achievements.txt.unreadable-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read(aside[0].path()).unwrap(), BROKEN);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -809,10 +1106,10 @@ mod tests {
     fn file_write_and_read() {
         let dir = temp_dir("rw");
         let path = dir.join("sub").join(FILE);
-        assert_eq!(read_file(&path).unwrap(), Progress::new());
-        write_file(&path, &p(&[(1, 40)])).unwrap();
-        write_file(&path, &p(&[(1, 100), (2, 5)])).unwrap();
-        assert_eq!(read_file(&path).unwrap(), p(&[(1, 100), (2, 5)]));
+        assert_eq!(read_file(&path).unwrap(), Default::default());
+        write_file(&path, &p(&[(1, 40)]), &Notes::default()).unwrap();
+        write_file(&path, &p(&[(1, 100), (2, 5)]), &Notes::default()).unwrap();
+        assert_eq!(read(&path), p(&[(1, 100), (2, 5)]));
         let leftovers = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
         assert_eq!(leftovers, 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -824,21 +1121,25 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt as _;
         let dir = temp_dir("held");
         let path = dir.join(FILE);
-        write_file(&path, &p(&[(1, 40)])).unwrap();
+        write_file(&path, &p(&[(1, 40)]), &Notes::default()).unwrap();
         let held_for_a_moment = || {
-            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(20));
                 drop(held);
             })
         };
         let release = held_for_a_moment();
-        assert_eq!(read_file(&path).unwrap(), p(&[(1, 40)]));
+        assert_eq!(read(&path), p(&[(1, 40)]));
         release.join().unwrap();
         let release = held_for_a_moment();
-        write_file(&path, &p(&[(1, 100)])).unwrap();
+        write_file(&path, &p(&[(1, 100)]), &Notes::default()).unwrap();
         release.join().unwrap();
-        assert_eq!(read_file(&path).unwrap(), p(&[(1, 100)]));
+        assert_eq!(read(&path), p(&[(1, 100)]));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -849,15 +1150,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(FILE);
         let lock = crate::playtime::lock_total(&path, true).unwrap();
-        let recorder = start_writer(path.clone()).unwrap();
+        let recorder = start_writer(Some(path.clone()), None).unwrap();
         noted_update(br#"{"achievements":[{"id":"7","percentComplete":60}]}"#);
         noted_update(br#"{"achievements":[{"id":"7","percentComplete":20}]}"#);
         drop(lock);
         drop(recorder);
-        assert_eq!(read_file(&path).unwrap(), p(&[(7, 60)]));
+        assert_eq!(read(&path), p(&[(7, 60)]));
         // Exercise the same singleton again, with the peer still locked through shutdown.
         let lock = crate::playtime::lock_total(&path, true).unwrap();
-        let recorder = start_writer(path.clone()).unwrap();
+        let recorder = start_writer(Some(path.clone()), None).unwrap();
         noted_update(br#"{"achievements":[{"id":"8","percentComplete":90}]}"#);
         let (done, finished) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -868,7 +1169,7 @@ mod tests {
         drop(lock);
         worker.join().unwrap();
         result.expect("finish returned while the peer still held the lock");
-        assert_eq!(read_file(&path).unwrap(), p(&[(7, 60)]));
+        assert_eq!(read(&path), p(&[(7, 60)]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -882,11 +1183,17 @@ mod tests {
                 let (ready, path) = (&ready, &path);
                 scope.spawn(move || {
                     ready.wait();
-                    save(path, &p(&[(1, percent), (id, 100)]), || None).unwrap();
+                    save(
+                        path,
+                        &p(&[(1, percent), (id, 100)]),
+                        &Notes::default(),
+                        || None,
+                    )
+                    .unwrap();
                 });
             }
         });
-        assert_eq!(read_file(&path).unwrap(), p(&[(1, 90), (2, 100), (3, 100)]));
+        assert_eq!(read(&path), p(&[(1, 90), (2, 100), (3, 100)]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -898,7 +1205,7 @@ mod tests {
         let mut bytes = vec![0xFF, 0xFE];
         bytes.extend("3\t100\r\n".encode_utf16().flat_map(u16::to_le_bytes));
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(read_file(&path).unwrap(), p(&[(3, 100)]));
+        assert_eq!(read(&path), p(&[(3, 100)]));
         std::fs::write(&path, b"\x00\x01garbage\n").unwrap();
         assert!(read_file(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);

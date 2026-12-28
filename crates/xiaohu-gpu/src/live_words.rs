@@ -17,6 +17,7 @@
 //!   start of a submission.
 //! - `staging_keep` (`XIAOHU_STAGING_KEEP`): one idle upload arena stays beside
 //!   the one in use.
+//! - `two_queues` (`XIAOHU_RADEON_TRIES`): the title's compute on a queue of its own.
 //! - `skip_zeros` (`XIAOHU_SKIP_ZEROS`): the parts of a buffer object that are
 //!   zeros on the card already are not sent again.
 //! - `thin_light` and `overlap` hold off, or let go on, what
@@ -24,7 +25,7 @@
 //!   the start. Without that they are not known.
 //! - So do the words of `xiaohu_core::few_cores::live`, for processors with few
 //!   cores: `rec_fast`, `lane_near`, `record_ahead`, `title_clwb`, `ray_scene`,
-//!   `queue_turn`, `world_on_time`, `bursts` and `light_first`.
+//!   `queue_turn`, `world_on_time`, `bursts` and `light_first`, and `mip_share`.
 //!
 //! `1` is on. `0` is off, but for `small`, where it is what the switches
 //! themselves say: a player's own choice stays.
@@ -132,6 +133,8 @@ pub(crate) fn ask(what: &str, value: &str) -> bool {
         "copy_early" => COPY_EARLY.ask(on),
         "staging_keep" => STAGING_KEEP.ask(on),
         "skip_zeros" => SKIP_ZEROS.ask(on),
+        // (Nothing where the start made no second queue.)
+        "two_queues" => crate::queue_beside::ask_two(on),
         "thin_light" if crate::list::phases_deferred() => THIN_LIGHT.ask(on),
         "overlap" if crate::overlap::there() => OVERLAP.ask(on),
         _ if xiaohu_core::few_cores::live::is_word(what) => {
@@ -151,6 +154,7 @@ pub(crate) fn ready(what: &str) -> bool {
     match what {
         "small" => crate::gi_fill::skip_ready(),
         "record_first" => cfg!(windows),
+        "two_queues" => crate::queue_beside::tries(),
         "copy_early" => crate::perf_flags::opt_copy_batch(),
         "thin_light" => crate::list::phases_deferred(),
         "overlap" => crate::overlap::there(),
@@ -166,6 +170,7 @@ pub(crate) fn did(what: &str) -> u64 {
     match what {
         "small" => SMALL.load(Relaxed) + crate::twin_late::left_out(),
         "record_first" => RECORD_FIRST.did.load(Relaxed),
+        "two_queues" => crate::queue_beside::ran_beside(),
         "copy_early" => COPY_EARLY.did.load(Relaxed),
         "thin_light" => THIN_LIGHT.did.load(Relaxed),
         "overlap" => OVERLAP.did.load(Relaxed),

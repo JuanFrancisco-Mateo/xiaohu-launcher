@@ -304,7 +304,6 @@ mod tests {
     fn two_sides(steps: u32, divide: bool) -> (Shader, [usize; 4]) {
         let mut s = Shader::new(false);
         let i32t = s.t.i32;
-        // key-kept: was let entry = s.m.new_block();
         let entry = s.entry;
         let [left, right, end] = [(); 3].map(|()| s.m.new_block());
         let a = s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
@@ -354,7 +353,7 @@ mod tests {
 
     #[test]
     fn a_program_that_gains_too_little_is_left_as_it_was() {
-        for (merged, share) in [(17, 0), (8, 90), (LEAST_MERGED, LEAST_SHARE)] {
+        for (merged, share) in [(25, 0), (8, 90), (LEAST_MERGED, LEAST_SHARE)] {
             let (mut s, blocks) = two_sides(8, false);
             assert!(!s.m.place_shared_values_from(merged, share), "{merged} {share}");
             assert_eq!(sizes(&s.m, blocks), [1, 16, 16, 0]);
@@ -366,7 +365,6 @@ mod tests {
     fn a_value_goes_down_to_its_readers_but_not_into_a_loop() {
         let mut s = Shader::new(false);
         let i32t = s.t.i32;
-        // key-kept: was let entry = s.m.new_block();
         let entry = s.entry;
         let [before, body, end] = [(); 3].map(|()| s.m.new_block());
         let a = s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);

@@ -370,6 +370,14 @@ pub fn check(
         }
     }
 
+    // 1b. NVIDIA's shader cache switched off: every start, and every new place, makes its shaders anew.
+    if crate::nvprofile::disk_cache_is_off() {
+        let said = xiaohu_core::i18n::text("advisor.nv_cache_off");
+        tracing::warn!("nvidia: the driver's shader cache is switched off for this program: every start makes every shader anew");
+        eprintln!("[Xiaohu advisor] {said}");
+        xiaohu_gpu::overlay::show_notice_once_seen(said.to_string(), std::time::Duration::from_secs(20));
+    }
+
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
         eprintln!(

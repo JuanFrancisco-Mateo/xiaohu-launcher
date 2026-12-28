@@ -1818,9 +1818,11 @@ fn place_pool(owned: &mut BTreeMap<usize, (usize, Owner)>, base: usize, end: usi
 /// a part of a reservation the title placed itself), cut out of the pool's
 /// ranges: the pool that held those addresses was given back. Taken buffers
 /// lie in the write-combined heap, which is never given back.
-fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) {
+/// Whether the pool was placed again: the title has given the one before back by then
+/// ([`place_pool`]).
+fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) -> bool {
     if title_placed && (kind, flags, protect) != POOL {
-        return;
+        return false;
     }
     let mut owned = OWNED.write();
     let end = base.saturating_add(len);
@@ -1854,9 +1856,8 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     }
     // After the ranges: who sees the new count finds them. A pool the title freed
     // counts too: the memory of its layout (`crate::poolheap`) goes by this alone.
-    if pool || changed {
-        POOL_PLACEMENTS.fetch_add(1, Release);
-    }
+    let before = if pool || changed { POOL_PLACEMENTS.fetch_add(1, Release) } else { 0 };
+    pool && before != 0
 }
 
 /// Rebuilds `snapshot` from `regions` for [`in_execute_read`].
@@ -1937,7 +1938,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     if len == 0 {
         return;
     }
-    own(base, len, kind, flags, protect, title_placed);
+    let pool_again = own(base, len, kind, flags, protect, title_placed);
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
@@ -1967,6 +1968,10 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     // Last: a thread that keeps what it read of these with the count, and asks
     // again only when the count moves, must not keep the ones before.
     RESERVED.fetch_add(1, Release);
+    drop(table);
+    if pool_again {
+        crate::host::replaced_pools_go_first();
+    }
 }
 
 /// The host chose `[base, base + len)` for a new reservation, which it does
@@ -2671,7 +2676,8 @@ mod tests {
         let before = pool_placements();
         own(base, len, kind, flags, protect, false);
         let first = pool_placements();
-        own(base, len, kind, flags, protect, false);
+        assert!(own(base, len, kind, flags, protect, false), "placed again: the old one may go");
+        assert!(!own(base + 2 * len, len, 0x2000, GRAPHICS_HEAP, 0x4, false), "another reservation");
         let second = pool_placements();
         assert!(before < first && first < second, "{before} {first} {second}");
         assert_eq!(pool_range_of(base + 0x1000), Some((base, base + len)));

@@ -1,6 +1,7 @@
 // xiaohu-dxc: -Gis
 // b0e293b1b8fa5a77, pixel: DeferredTex G-buffer pixel shader replacement (SM 6.6).
 // Paired with mesh shader fe660f2d6d57de76 (~37 draws/frame).
+// Built once more with XIAOHU_PAIR_HALVES into pair-halves/ (README, "Foliage pairs with fewer numbers a vertex").
 #include "view_heap_layout.hlsli"
 #include "host_forms.hlsli"
 #define T1_CAMERA_OFF 0x00e0u

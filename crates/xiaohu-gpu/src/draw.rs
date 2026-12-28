@@ -14702,6 +14702,16 @@ impl State {
                         }
                     }
                     for &(slot, param) in &stage.root_srvs {
+                        if slot == crate::shader_replace::SLOT_HEAP_VIEWS {
+                            // Ours: the bound view heap from its start, as a table.
+                            let Some(start) = self.view_heap_start() else {
+                                once!("view heap: a shader takes views from the start of one that is not set");
+                                return false;
+                            };
+                            // SAFETY: an open list; the table begins at the bound view heap's start.
+                            unsafe { self.sent.set(list, compute, param, Arg::Table, start) };
+                            continue;
+                        }
                         if slot == xiaohu_shader::emit::SLOT_TABLES {
                             // Ours: the stage's table lists, a one-view table of
                             // the scratch chunk that holds them.
@@ -14806,6 +14816,16 @@ impl State {
                             arrays[k as usize] = Some(array);
                             // SAFETY: an open list; the structure lives while the list holds it.
                             unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                            continue;
+                        }
+                        if srv && slot == crate::shader_replace::SLOT_HEAP_VIEWS {
+                            // Ours: the bound view heap from its start, as a table.
+                            let Some(start) = self.view_heap_start() else {
+                                once!("view heap: a shader takes views from the start of one that is not set");
+                                return false;
+                            };
+                            // SAFETY: an open list; the table begins at the bound view heap's start.
+                            unsafe { self.sent.set(list, compute, param, Arg::Table, start) };
                             continue;
                         }
                         if srv && slot == xiaohu_shader::emit::SLOT_TABLES {
@@ -15839,6 +15859,18 @@ impl State {
     #[inline]
     fn fast_heap_tables() -> bool {
         crate::perf_flags::fast_heap_tables()
+    }
+
+    /// For a shader that takes raw buffer views through a table over the view heap
+    /// (`crate::shader_replace::SLOT_HEAP_VIEWS`): the GPU handle the bound view heap starts at.
+    fn view_heap_start(&self) -> Option<u64> {
+        self.heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?
+            .host()
+            .map(crate::descriptor::host::HostHeap::gpu_start)
     }
 
     /// For a shader that reads buffers through descriptors from tables or
@@ -17325,6 +17357,10 @@ impl State {
         if side_by_side && split_base.is_none() {
             self.announce_run(list, p, &[]);
         }
+        let waits = p.stages.first().is_some_and(|s| crate::rt::gather_waits(s.shader.hash_u64));
+        if waits {
+            crate::rt::gather_wait(&list.list);
+        }
         match split_base {
             Some((param, dword)) => {
                 // More than the host runs in one dimension: in parts.
@@ -17342,6 +17378,9 @@ impl State {
             None => crate::bind_watch::time(crate::bind_watch::Call::Dispatch, || {
                 crate::overlap::dispatch(list, [x, y, z]);
             }),
+        }
+        if waits {
+            crate::rt::gather_wait(&list.list);
         }
         order_compute_output(list, p);
         if let Some(tok) = replay_token {
@@ -23748,6 +23787,10 @@ impl State {
         let unseen = self.unseen_begins(list, p, (kind, max), counter.is_some());
         let look = crate::tight_cull::look_begins(list, (kind, max), counter.is_some());
         let (counter_buf, counter_offset) = unseen.count().or(counter).map_or((None, 0), |(buffer, at)| (Some(buffer), at));
+        let waits = kind == DISPATCH && p.stages.first().is_some_and(|s| crate::rt::gather_waits(s.shader.hash_u64));
+        if waits {
+            crate::rt::gather_wait(&list.list);
+        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -23764,6 +23807,9 @@ impl State {
                 })
             }
         };
+        if waits {
+            crate::rt::gather_wait(&list.list);
+        }
         if let Some(trial) = trial {
             // SAFETY: the same call with the same list, arguments and signature.
             trial.after(list, &p.pso, || unsafe {
@@ -24313,6 +24359,11 @@ impl State {
                     let look = crate::tight_cull::look_begins(list, (kind, max), counter_slot.is_some());
                     let (counter_buf, counter_offset) =
                         unseen.count().map_or((counter_buf, counter_offset), |(buffer, at)| (Some(buffer), at));
+                    let waits =
+                        kind == DISPATCH && p.stages.first().is_some_and(|s| crate::rt::gather_waits(s.shader.hash_u64));
+                    if waits {
+                        crate::rt::gather_wait(&list.list);
+                    }
                     unsafe {
                         if let Some((base, plan, signature)) = &parts {
                             crate::indirect::execute_split(list, signature, (bounded_ref, at), *base, *plan);
@@ -24334,6 +24385,9 @@ impl State {
                             })
                         }
                     };
+                    if waits {
+                        crate::rt::gather_wait(&list.list);
+                    }
                     if let Some(trial) = trial {
                         // SAFETY: the same call with the same list, arguments and signature.
                         trial.after(list, &p.pso, || unsafe {

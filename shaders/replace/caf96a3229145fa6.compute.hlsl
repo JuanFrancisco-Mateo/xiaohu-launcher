@@ -35,6 +35,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static bool _10055;
 static uint _10291;
@@ -3316,7 +3317,7 @@ void comp_main()
                                 float3 rq_origin = float3(asfloat(_3964), asfloat(_3966), asfloat(_3961));
                                 float3 rq_direction = float3(asfloat(_4039), asfloat(_4043), asfloat(_4048));
                                 float rq_tmax = asfloat(_4294);
-                                if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                if ((0.0f <= rq_tmax) && ray_sound(rq_origin, rq_direction))
                                 {
                                     RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;

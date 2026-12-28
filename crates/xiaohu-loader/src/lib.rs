@@ -51,6 +51,7 @@ macro_rules! eprint {
 mod clwb_patch;
 mod console_insn;
 mod crash;
+pub mod crash_exit;
 mod detour;
 pub mod empty_reads;
 pub mod entry_type;

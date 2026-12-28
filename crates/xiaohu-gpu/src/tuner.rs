@@ -106,7 +106,14 @@ fn few_processors() -> bool {
 /// What is tried, in this order. (Another one is a line here. It must be exact,
 /// right in either form for every list on its way, and worth 0.1 ms or more:
 /// less than that takes hours of play to see.)
-const SWITCHES: [Switch; 2] = [
+const SWITCHES: [Switch; 3] = [
+    // (Only with `XIAOHU_RADEON_TRIES`. The lists on their way when it changes run as they were
+    // made, and the submissions behind them wait for all before: `crate::queue_beside`.)
+    Switch {
+        candidate: Candidate { name: "two_queues", limit: Limit::Card, skip_frames: 20 },
+        set_by: &["ONE_QUEUE", "SECOND_QUEUE"],
+        may: crate::queue_beside::tries,
+    },
     Switch {
         candidate: Candidate { name: "small", limit: Limit::Card, skip_frames: 10 },
         set_by: &[
@@ -452,6 +459,24 @@ pub(crate) fn device_lost() {
     GONE.store(true, Release);
 }
 
+/// Whether an earlier run on this PC has settled that `name` stays off: it was on when the game
+/// went down, or this version was not better for it anywhere. For what is set up at the start.
+pub fn settled_against(data_dir: &std::path::Path, name: &str) -> bool {
+    std::fs::read_to_string(data_dir.join(FILE)).is_ok_and(|text| says_no(&text, name, xiaohu_core::version::VERSION))
+}
+
+fn says_no(text: &str, name: &str, version: &str) -> bool {
+    let words: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("switch ")?.trim().strip_prefix(name)?.strip_prefix(' ')?.split_whitespace().next())
+        .collect();
+    // (The game went down before anybody could write "wrong": it stands as the one on trial.)
+    let down = text.lines().any(|l| l.trim() == "run=open") && text.lines().any(|l| l.trim() == format!("trying={name}"));
+    let here = text.lines().any(|l| l.starts_with("pc=") && l.trim_end().ends_with(&format!("| {version}")));
+    let open = |word: &&str| ["open", "likely", "kept", "sure"].contains(word);
+    down || words.contains(&"wrong") || here && !words.is_empty() && !words.iter().any(open)
+}
+
 /// Intel's drivers under which the card is lost whatever we do: the switch on
 /// trial would be blamed for it, and for good.
 const LOSES_THE_CARD: [&str; 1] = ["32.0.101.9175"];
@@ -536,6 +561,19 @@ mod tests {
         assert!(!ask_word("maybe"));
         assert!(!ask_word(""));
         ENABLED.store(prev, Release);
+    }
+
+    #[test]
+    fn what_was_settled_against_is_not_set_up_again() {
+        let no = |text: &str| says_no(text, "two_queues", "3.10.2");
+        let pc = "pc=RX 7800 XT | 25.1 | 3.10.2\nrun=ended\n";
+        assert!(!no("") && !no(pc) && !no(&format!("{pc}switch small not-faster in=a\n")));
+        assert!(no(&format!("{pc}switch two_queues not-faster in=a\n")));
+        assert!(!no(&format!("{pc}switch two_queues not-faster in=a\nswitch two_queues kept in=b\n")));
+        let other = "pc=RX 7800 XT | 25.1 | 3.10.1\nrun=ended\n";
+        assert!(!no(&format!("{other}switch two_queues long-frames in=a\n")), "another version is asked anew");
+        assert!(no(&format!("{other}switch two_queues wrong in=a\n")));
+        assert!(no("pc=x\nrun=open\ntrying=two_queues\n") && !no("pc=x\nrun=open\ntrying=small\n"));
     }
 
     #[test]

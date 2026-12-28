@@ -1,3 +1,4 @@
+#include "ray_sound.hlsli"
 // trace_shadow_rays.hlsli: the trace of the light shadow passes' CS_TraceShadowRays programs, shared by
 // the replacements of _Full (07c93bfb77fecebb), _Eighth (96ccb14ef981fd85), _Quarter (0e64f14fae060d04),
 // _Half (002e93a6cc2aa355) and FullAdaptive (dbdbf36298727135). Each program runs it twice per trace, on two
@@ -616,7 +617,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
 {
     ShadowRaysHit h = shadow_rays_miss(tmax);
     float t0 = max(tmin, 0.0f);
-    if (!(t0 < tmax) || isnan(tmin) || any(isnan(origin)) || any(isnan(direction)))
+    if (!(t0 < tmax) || isnan(tmin) || !ray_sound(origin, direction))
     {
         return h;
     }

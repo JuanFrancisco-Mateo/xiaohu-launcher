@@ -927,6 +927,19 @@ pub(crate) fn reclaim_idle() {
     }
 }
 
+/// The title makes its targets again: the histories (43 to 225 MB) go now, before the new targets
+/// take their memory, and not when the next pass finds another size. Lists that use them hold them.
+pub(crate) fn let_go() {
+    let gone: Vec<_> = {
+        let mut histories = HISTORIES.lock().unwrap_or_else(|e| e.into_inner());
+        LEAVING.store(false, Relaxed);
+        histories.iter_mut().filter_map(Option::take).map(|h| h.textures).collect()
+    };
+    if !gone.is_empty() {
+        crate::host::retire(gone);
+    }
+}
+
 /// Has `slot` hold a history of `target`'s for an image of `size` recorded for
 /// `frame`, with all that `mode` needs; None if it does not.
 fn room(slot: &mut Option<History>, device: &ID3D12Device, target: Target, size: [u32; 2], frame: u64, mode: u8) -> Option<()> {

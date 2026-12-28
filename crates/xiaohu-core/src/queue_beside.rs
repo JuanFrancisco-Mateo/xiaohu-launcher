@@ -42,9 +42,56 @@ pub fn asked() -> Option<Priority> {
     })
 }
 
+/// Whether the second queue is to be found out about while somebody plays (`XIAOHU_RADEON_TRIES`,
+/// alias `VICTORY_RADEON_TRIES`, off by default): the run begins on one queue, and the tuner
+/// (`xiaohu_gpu::tuner`) changes between that and two and keeps what is faster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tries {
+    No,
+    /// On an AMD card.
+    Radeon,
+    /// `here`: on any card, to see that it does what it should.
+    Here,
+}
+
+fn tries_of(value: Option<&str>) -> Tries {
+    let value = value.map_or("", |v| crate::switch::unquoted(v).trim());
+    if value.eq_ignore_ascii_case("here") {
+        Tries::Here
+    } else if crate::switch::on_off(value) == Some(true) {
+        Tries::Radeon
+    } else {
+        Tries::No
+    }
+}
+
+/// [`Tries`] as asked for. The player's own word on the second queue goes before it.
+pub fn tries() -> Tries {
+    static ASKED: OnceLock<Tries> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let said = |name: &str| {
+            let blank = |v: &String| !v.trim().is_empty();
+            std::env::var(format!("XIAOHU_{name}")).ok().filter(blank).or_else(|| std::env::var(format!("VICTORY_{name}")).ok().filter(blank))
+        };
+        if said("SECOND_QUEUE").is_some_and(|v| crate::switch::on_off(crate::switch::unquoted(&v)).is_some()) {
+            return Tries::No;
+        }
+        tries_of(said("RADEON_TRIES").as_deref())
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Priority, overruled, read};
+    use super::{Priority, Tries, overruled, read, tries_of};
+
+    #[test]
+    fn it_is_tried_only_when_asked_for() {
+        for (value, want) in
+            [(None, Tries::No), (Some("0"), Tries::No), (Some("some"), Tries::No), (Some("\"on\""), Tries::Radeon), (Some(" Here "), Tries::Here)]
+        {
+            assert_eq!(tries_of(value), want, "{value:?}");
+        }
+    }
 
     #[test]
     fn one_queue_or_no_compute_queue_wins_over_it() {

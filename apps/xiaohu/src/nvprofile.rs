@@ -9,6 +9,7 @@
 //! dedicated to `xiaohu` so global cache contention or size limits do not evict warm shaders.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 
@@ -20,6 +21,8 @@ pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
 pub const SHADER_DISK_CACHE_PATH_SETTING: u32 = 0x0019_9FFF;
 /// The driver setting: NVIDIA `PS_SHADERDISKCACHE_MAX_SIZE` in MiB (`DWORD`).
 pub const SHADER_DISK_CACHE_MAX_SIZE_SETTING: u32 = 0x00AC_8497;
+/// The driver setting: NVIDIA `PS_SHADERDISKCACHE` (`DWORD`): 0 off, 1 on (the driver's own choice).
+pub const SHADER_DISK_CACHE_SETTING: u32 = 0x0019_8FFF;
 /// `PS_SHADERDISKCACHE_MAX_SIZE` value for an unlimited shader disk cache.
 pub const SHADER_DISK_CACHE_UNLIMITED: u32 = u32::MAX;
 /// Minimum finite shader disk-cache cap accepted when configuring a profile (MiB).
@@ -615,6 +618,10 @@ impl Drs {
         )
     }
 
+    fn dxcache_on(&self, profile: Handle) -> Result<Option<u32>> {
+        self.get_dword(profile, SHADER_DISK_CACHE_SETTING, "shader disk cache")
+    }
+
     fn set_dxcache_cap(&self, profile: Handle, mb: u32) -> Result<()> {
         self.set_dword(profile, SHADER_DISK_CACHE_MAX_SIZE_SETTING, mb)
     }
@@ -686,6 +693,8 @@ trait DrsBackend {
     fn set_dxcache_cap(&mut self, profile: Self::ProfileHandle, mb: u32) -> Result<()>;
     fn dxcache_cap(&self, profile: Self::ProfileHandle) -> Result<Option<u32>>;
     fn global_dxcache_cap(&self) -> Result<Option<u32>>;
+    /// [`SHADER_DISK_CACHE_SETTING`] as the game's profile has it, else as all programs have it.
+    fn dxcache_on(&self, profile: Option<Self::ProfileHandle>) -> Result<Option<u32>>;
     fn save(&mut self) -> Result<()>;
 }
 
@@ -738,6 +747,15 @@ impl DrsBackend for Drs {
 
     fn global_dxcache_cap(&self) -> Result<Option<u32>> {
         Drs::dxcache_cap(self, Drs::global_profile(self)?)
+    }
+
+    fn dxcache_on(&self, profile: Option<Handle>) -> Result<Option<u32>> {
+        if let Some(profile) = profile
+            && let Some(on) = Drs::dxcache_on(self, profile)?
+        {
+            return Ok(Some(on));
+        }
+        Drs::dxcache_on(self, Drs::global_profile(self)?)
     }
 
     fn save(&mut self) -> Result<()> {
@@ -931,7 +949,26 @@ fn report_each(
 /// An unavailable driver or failed lookup is unknown, not the 512 MiB default.
 pub fn startup_heap(exe: Result<String>) -> Option<HeapRead> {
     let drs = Drs::open().ok()?;
+    if let Ok(key) = &exe {
+        DISK_CACHE_OFF.store(disk_cache_off(&drs, key), Ordering::Relaxed);
+    }
     startup_heap_with(&drs, exe)
+}
+
+static DISK_CACHE_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Whether NVIDIA's shader cache was switched off for this program when
+/// [`startup_heap`] asked: the driver then makes every shader anew at every start.
+pub fn disk_cache_is_off() -> bool {
+    DISK_CACHE_OFF.load(Ordering::Relaxed)
+}
+
+/// Off by its switch, or by a size of 0 ("Disabled" in the driver's settings
+/// has been either). What cannot be read is on, as it is unless somebody chose.
+fn disk_cache_off(drs: &impl DrsBackend, exe: &str) -> bool {
+    let profile = effective_application(exe, |key| drs.application(key)).ok().and_then(|(app, _)| app).map(|app| app.profile);
+    let size = profile.and_then(|p| drs.dxcache_cap(p).ok().flatten()).or_else(|| drs.global_dxcache_cap().ok().flatten());
+    drs.dxcache_on(profile).ok().flatten() == Some(0) || size == Some(0)
 }
 
 fn startup_heap_with(drs: &impl DrsBackend, exe: Result<String>) -> Option<HeapRead> {
@@ -1437,6 +1474,7 @@ mod tests {
         heap_bytes: Option<u32>,
         dxcache_dir: Option<String>,
         dxcache_cap: Option<u32>,
+        dxcache_on: Option<u32>,
     }
 
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -1462,6 +1500,7 @@ mod tests {
         persisted: FakeStore,
         staged: FakeStore,
         global_cap: Option<u32>,
+        global_on: Option<u32>,
         saved: bool,
         save_calls: usize,
         mutations: usize,
@@ -1476,6 +1515,7 @@ mod tests {
                 persisted: store.clone(),
                 staged: store,
                 global_cap: None,
+                global_on: None,
                 saved: false,
                 save_calls: 0,
                 mutations: 0,
@@ -1580,6 +1620,10 @@ mod tests {
             Ok(self.global_cap)
         }
 
+        fn dxcache_on(&self, profile: Option<usize>) -> Result<Option<u32>> {
+            Ok(profile.and_then(|p| self.staged.profiles[p].dxcache_on).or(self.global_on))
+        }
+
         fn save(&mut self) -> Result<()> {
             self.save_calls += 1;
             if self.fail_on == Some(FailWrite::Save) {
@@ -1589,6 +1633,29 @@ mod tests {
             self.saved = true;
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_shader_cache_somebody_switched_off_is_seen() {
+        let path = r"C:\Games\xiaohu.exe";
+        let with = |own: [Option<u32>; 2], all: [Option<u32>; 2]| {
+            let mut drs = FakeDrs::new(vec![FakeProfile {
+                name: PROFILE.to_owned(),
+                apps: names(&[path]),
+                dxcache_on: own[0],
+                dxcache_cap: own[1],
+                ..FakeProfile::default()
+            }]);
+            (drs.global_on, drs.global_cap) = (all[0], all[1]);
+            [path, r"C:\Games\in-no-profile.exe"].map(|exe| disk_cache_off(&drs, exe))
+        };
+        let (on, off) = (Some(1), Some(0));
+        assert_eq!(with([None, None], [None, None]), [false, false], "nobody chose");
+        assert_eq!(with([None, None], [off, None]), [true, true]);
+        assert_eq!(with([None, None], [None, off]), [true, true], "a size of 0");
+        assert_eq!(with([on, Some(4096)], [off, off]), [false, true], "the game's own profile goes before");
+        assert_eq!(with([off, None], [on, None]), [true, false]);
+        assert_eq!(with([on, None], [None, Some(SHADER_DISK_CACHE_UNLIMITED)]), [false, false]);
     }
 
     #[test]
@@ -1749,6 +1816,7 @@ mod tests {
             heap_bytes: Some(bytes_of(1024)),
             dxcache_dir: None,
             dxcache_cap: Some(8192),
+            dxcache_on: None,
         };
         let mut drs = FakeDrs::new(vec![foreign.clone()]);
         let persisted_before = drs.persisted.clone();
@@ -1850,6 +1918,7 @@ mod tests {
                 heap_bytes: Some(bytes_of(1024)),
                 dxcache_dir: None,
                 dxcache_cap: Some(4096),
+                dxcache_on: None,
             };
             let mut drs = FakeDrs::new(vec![foreign]);
             drs.fail_on = Some(fail_on);
@@ -1898,6 +1967,7 @@ mod tests {
             heap_bytes: Some(bytes_of(1024)),
             dxcache_dir: Some(r"C:\shared-cache".to_owned()),
             dxcache_cap: Some(4096),
+            dxcache_on: None,
         };
         let mut drs = FakeDrs::new(vec![foreign.clone()]);
         drs.fail_on = Some(FailWrite::Save);

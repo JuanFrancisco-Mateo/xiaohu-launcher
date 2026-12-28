@@ -47,6 +47,7 @@
 // show as rays counted there and not here).
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static bool _3734;
 static uint _3772;
@@ -344,7 +345,7 @@ void comp_main()
             bool site1_hit = false;
             float site1_t = 0.0f;
             bool site1_front = false;
-            if ((_687 <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
+            if ((_687 <= site1_tmax) && ray_sound(site1_origin, site1_direction))
             {
                 RayDesc site1_ray = {site1_origin, _687, site1_direction, site1_tmax};
                 RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;

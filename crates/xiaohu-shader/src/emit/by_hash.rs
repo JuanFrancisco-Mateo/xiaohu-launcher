@@ -75,7 +75,6 @@ fn low_light_history_rules(len: usize, fnv: u64, on: bool) -> impl Iterator<Item
     LOW_LIGHT_HISTORY.iter().filter(move |r| on && r.len == len && r.fnv == fnv)
 }
 
-// key-kept: new {
 /// The shadows of wires in the sun's maps, turned to the sun and at least a point wide: see the file.
 const WIRE_SHADOWS: &[Code] = include!("by_hash/wire_shadows.rs");
 
@@ -94,7 +93,6 @@ fn wire_shadow_rules(len: usize, fnv: u64, on: bool) -> impl Iterator<Item = &'s
     WIRE_SHADOWS.iter().filter(move |r| on && r.len == len && r.fnv == fnv)
 }
 
-// key-kept: }
 /// The two translated programs that write the ray-traced lamp shadows' atlas, in the byte the seven
 /// replacements of that path keep in their `linear-atlas/` builds: see the file.
 const SHADOW_ATLAS: &[Code] = include!("by_hash/shadow_atlas.rs");
@@ -255,9 +253,7 @@ fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Cod
         .filter(move |r| reflection_fade || (r.len, r.fnv) != REFLECTION_FADE_KEY)
         .filter(move |r| r.len == len && r.fnv == fnv)
         .chain(low_light_history_rules(len, fnv, low_light_history()))
-        // key-kept: new {
         .chain(wire_shadow_rules(len, fnv, wire_shadows()))
-        // key-kept: }
         .chain(shadow_atlas_rules(len, fnv, linear_shadow_atlas()))
 }
 
@@ -1282,7 +1278,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 7);
-        assert_eq!(aux.len(), 13);
+        assert_eq!(aux.len(), 15);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -2013,7 +2009,6 @@ mod tests {
         assert!(CODE.iter().all(|r| (r.len, r.fnv) != (there.len, there.fnv)));
     }
 
-    // key-kept: new {
     /// The switch adds one rule to one program and nothing to any other. What it leaves for the
     /// code after it: the map's matrix in `s[4:19]`, and the place moved in `v3`, `v2` and `v1`.
     #[test]
@@ -2047,7 +2042,6 @@ mod tests {
         }
     }
 
-    // key-kept: }
     /// The two writers of the lamp shadows' atlas store `round(63 v) << 2 | (3 - class)`: what the
     /// words say, that they fill their places whole, and that no other rule meets them.
     #[test]

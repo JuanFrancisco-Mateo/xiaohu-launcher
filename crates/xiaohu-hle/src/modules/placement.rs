@@ -1286,6 +1286,38 @@ fn get_module_file_name_w_fn() -> Option<GetModuleFileNameWFn> {
     resolve_opt_fn(&FN, "kernel32.dll", "GetModuleFileNameW")
 }
 
+/// The ids of this process's threads: asked of it alone, or, where that is off
+/// (`XIAOHU_OWN_THREADS=0`) or not known, out of a list of the whole PC's.
+/// `None` if Windows refused.
+fn own_thread_ids() -> Option<Vec<u32>> {
+    if let Some(ids) = xiaohu_core::own_threads::ids() {
+        return Some(ids);
+    }
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    let (snap_fn, first_fn, next_fn, close_fn) =
+        (create_toolhelp32_snapshot_fn()?, thread32_first_fn()?, thread32_next_fn()?, close_handle_fn()?);
+    let own_pid = host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)();
+    let snapshot = snap_fn(TH32CS_SNAPTHREAD, 0);
+    if snapshot.is_null() || snapshot == (-1isize) as *mut c_void {
+        return None;
+    }
+    let mut entry = RawThreadEntry32 {
+        dw_size: size_of::<RawThreadEntry32>() as u32,
+        ..Default::default()
+    };
+    let mut ids = Vec::with_capacity(256);
+    let mut more = first_fn(snapshot, &mut entry) != 0;
+    while more {
+        if entry.th32_owner_process_id == own_pid {
+            ids.push(entry.th32_thread_id);
+        }
+        entry.dw_size = size_of::<RawThreadEntry32>() as u32;
+        more = next_fn(snapshot, &mut entry) != 0;
+    }
+    close_fn(snapshot);
+    Some(ids)
+}
+
 /// D3D12 runtime and GPU driver DLLs whose normal/low-priority background
 /// shader-compile threads can be softly steered to compute-tile E-cores.
 const RUNTIME_COMPILE_MODULES: [&str; 4] = [
@@ -1402,7 +1434,7 @@ fn thread_start_module_basename(thread: *mut c_void) -> Option<String> {
     full.rsplit(['\\', '/']).next().map(str::to_owned)
 }
 
-/// Scans the current process's threads via `CreateToolhelp32Snapshot` and
+/// Goes through this process's threads ([`own_thread_ids`]) and
 /// softly steers newly created D3D/driver background shader-compile threads
 /// onto `sets` via `SetThreadSelectedCpuSets` (never hard affinity).
 fn sweep_runtime_compile_threads(
@@ -1412,90 +1444,68 @@ fn sweep_runtime_compile_threads(
     self_tid: u32,
     sets: &[u32],
 ) -> usize {
-    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
     const THREAD_QUERY_INFORMATION: u32 = 0x0040;
     const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
     const THREAD_SET_LIMITED_INFORMATION: u32 = 0x0400;
 
-    let (Some(snap_fn), Some(first_fn), Some(next_fn), Some(open_fn), Some(close_fn), Some(prio_fn)) = (
-        create_toolhelp32_snapshot_fn(),
-        thread32_first_fn(),
-        thread32_next_fn(),
-        open_thread_fn(),
-        close_handle_fn(),
-        get_thread_priority_fn(),
-    ) else {
+    let (Some(open_fn), Some(close_fn), Some(prio_fn)) =
+        (open_thread_fn(), close_handle_fn(), get_thread_priority_fn())
+    else {
         return 0;
     };
 
-    let own_pid = host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)();
     let registered = protected_tids().registered;
-    let snapshot = snap_fn(TH32CS_SNAPTHREAD, 0);
-    let invalid = (-1isize) as *mut c_void;
-    if snapshot.is_null() || snapshot == invalid {
+    let Some(ids) = own_thread_ids() else {
         return 0;
-    }
-
-    let mut entry = RawThreadEntry32 {
-        dw_size: size_of::<RawThreadEntry32>() as u32,
-        ..Default::default()
     };
     let mut live_tids = BTreeSet::new();
     let mut newly_steered = 0usize;
-
-    let mut more = first_fn(snapshot, &mut entry) != 0;
-    while more {
-        if entry.th32_owner_process_id == own_pid {
-            let tid = entry.th32_thread_id;
-            live_tids.insert(tid);
-            if tid != self_tid
-                && !steered.contains(&tid)
-                && !ignored.contains(&tid)
-                && !is_protected_tid(tid)
-            {
-                let mut thread =
-                    open_fn(THREAD_QUERY_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, tid);
-                if thread.is_null() {
-                    thread = open_fn(
-                        THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION,
-                        0,
-                        tid,
-                    );
-                }
-                if !thread.is_null() {
-                    let prio = prio_fn(thread);
-                    let desc = thread_description(thread);
-                    let module = thread_start_module_basename(thread);
-                    if should_offload_runtime_thread(desc.as_deref(), module.as_deref(), prio) {
-                        if apply_selected_cpu_sets(thread, sets) {
-                            steered.insert(tid);
-                            pending.remove(&tid);
-                            newly_steered += 1;
-                        }
-                    } else {
-                        let unnamed = desc.as_deref().is_none_or(|s| s.trim().is_empty());
-                        let system_pool = module.as_deref().is_some_and(|m| {
-                            m.eq_ignore_ascii_case("ntdll.dll")
-                                || m.eq_ignore_ascii_case("kernel32.dll")
-                        });
-                        // Give unnamed OS threadpool workers one extra 2s tick
-                        // in case D3D sets their thread description right after
-                        // creation, then stop inspecting them.
-                        if unnamed && system_pool && prio <= 0 && pending.insert(tid) {
-                            // Re-check once on the next tick.
-                        } else {
-                            pending.remove(&tid);
-                            ignored.insert(tid);
-                        }
+    for tid in ids {
+        live_tids.insert(tid);
+        if tid != self_tid
+            && !steered.contains(&tid)
+            && !ignored.contains(&tid)
+            && !is_protected_tid(tid)
+        {
+            let mut thread =
+                open_fn(THREAD_QUERY_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, tid);
+            if thread.is_null() {
+                thread = open_fn(
+                    THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION,
+                    0,
+                    tid,
+                );
+            }
+            if !thread.is_null() {
+                let prio = prio_fn(thread);
+                let desc = thread_description(thread);
+                let module = thread_start_module_basename(thread);
+                if should_offload_runtime_thread(desc.as_deref(), module.as_deref(), prio) {
+                    if apply_selected_cpu_sets(thread, sets) {
+                        steered.insert(tid);
+                        pending.remove(&tid);
+                        newly_steered += 1;
                     }
-                    close_fn(thread);
+                } else {
+                    let unnamed = desc.as_deref().is_none_or(|s| s.trim().is_empty());
+                    let system_pool = module.as_deref().is_some_and(|m| {
+                        m.eq_ignore_ascii_case("ntdll.dll")
+                            || m.eq_ignore_ascii_case("kernel32.dll")
+                    });
+                    // Give unnamed OS threadpool workers one extra 2s tick
+                    // in case D3D sets their thread description right after
+                    // creation, then stop inspecting them.
+                    if unnamed && system_pool && prio <= 0 && pending.insert(tid) {
+                        // Re-check once on the next tick.
+                    } else {
+                        pending.remove(&tid);
+                        ignored.insert(tid);
+                    }
                 }
+                close_fn(thread);
             }
         }
-        entry.dw_size = size_of::<RawThreadEntry32>() as u32;
-        more = next_fn(snapshot, &mut entry) != 0;
     }
-    close_fn(snapshot);
 
     // Prune exited threads so caches stay bounded and recycled TIDs are re-evaluated.
     steered.retain(|tid| live_tids.contains(tid));
@@ -1644,7 +1654,7 @@ fn driver_bg_for_few_cores(few: Option<usize>, cpus: &[CpuSetEntry], allowed: u6
 }
 
 /// The pause after the `looks`-th look for the driver's threads. A look walks
-/// over every thread of the PC, some milliseconds on a small one, so with our
+/// over every thread of the game (of the PC with `XIAOHU_OWN_THREADS=0`), so with our
 /// own rule the ones after the first two minutes are ten times rarer.
 fn driver_bg_pause(by_rule: bool, looks: u32) -> std::time::Duration {
     std::time::Duration::from_secs(if by_rule && looks >= 40 { 30 } else { 3 })
@@ -1777,38 +1787,23 @@ struct DriverBgWatch {
 /// gives each matched thread `target` (and idle priority under `idle`),
 /// touching only threads whose mask differs.
 fn driver_bg_pass(watch: &mut DriverBgWatch, self_tid: u32, target: Option<u64>, idle: bool) {
-    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
     const THREAD_SET_INFORMATION: u32 = 0x0020;
     const THREAD_QUERY_INFORMATION: u32 = 0x0040;
     const THREAD_PRIORITY_IDLE: i32 = -15;
     const UNNAMED_PASSES: u8 = 3;
 
-    let (Some(snap_fn), Some(first_fn), Some(next_fn), Some(open_fn), Some(close_fn), Some(prio_fn)) = (
-        create_toolhelp32_snapshot_fn(),
-        thread32_first_fn(),
-        thread32_next_fn(),
-        open_thread_fn(),
-        close_handle_fn(),
-        get_thread_priority_fn(),
-    ) else {
+    let (Some(open_fn), Some(close_fn), Some(prio_fn)) =
+        (open_thread_fn(), close_handle_fn(), get_thread_priority_fn())
+    else {
         return;
     };
-    let own_pid = host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)();
     let registered = protected_tids().registered;
-    let snapshot = snap_fn(TH32CS_SNAPTHREAD, 0);
-    if snapshot.is_null() || snapshot == (-1isize) as *mut c_void {
+    let Some(ids) = own_thread_ids() else {
         return;
-    }
-    let mut entry = RawThreadEntry32 {
-        dw_size: size_of::<RawThreadEntry32>() as u32,
-        ..Default::default()
     };
     let mut live = BTreeSet::new();
-    let mut more = first_fn(snapshot, &mut entry) != 0;
-    while more {
-        let tid = entry.th32_thread_id;
-        if entry.th32_owner_process_id == own_pid
-            && live.insert(tid)
+    for tid in ids {
+        if live.insert(tid)
             && tid != self_tid
             && !watch.matched.contains_key(&tid)
             && !watch.ignored.contains(&tid)
@@ -1841,10 +1836,7 @@ fn driver_bg_pass(watch: &mut DriverBgWatch, self_tid: u32, target: Option<u64>,
                 }
             }
         }
-        entry.dw_size = size_of::<RawThreadEntry32>() as u32;
-        more = next_fn(snapshot, &mut entry) != 0;
     }
-    close_fn(snapshot);
 
     // Exited threads: their handles closed, their ids forgotten.
     watch.matched.retain(|tid, handle| {

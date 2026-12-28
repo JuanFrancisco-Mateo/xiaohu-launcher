@@ -185,6 +185,7 @@
 //   reads the candidate instance's +52, +60 and +48 and its triangle's +48.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static uint _491;
 
@@ -763,7 +764,7 @@ void comp_main()
                         uint _2280 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
                         _67[_2280 >> 2u] = 4294967295u;
                         float _2283 = asfloat(_929);
-                        bool _2315 = ((((((0.0f <= _2283) && (!(isnan(_408) || isnan(_408)))) && (!(isnan(_406) || isnan(_406)))) && (!(isnan(_410) || isnan(_410)))) && (!(isnan(_689) || isnan(_689)))) && (!(isnan(_699) || isnan(_699)))) && (!(isnan(_656) || isnan(_656)));
+                        bool _2315 = (0.0f <= _2283) && ray_sound(float3(_408, _406, _410), float3(_689, _699, _656));
                         if (_2315)
                         {
                             RayDesc _16ident = {float3(_408, _406, _410), 0.0f, float3(_689, _699, _656), _2283};
@@ -1910,7 +1911,7 @@ void comp_main()
                             uint _1841 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
                             _67[_1841 >> 2u] = 4294967295u;
                             float _1844 = asfloat(_929);
-                            bool _1876 = ((((((0.0f <= _1844) && (!(isnan(_408) || isnan(_408)))) && (!(isnan(_406) || isnan(_406)))) && (!(isnan(_410) || isnan(_410)))) && (!(isnan(_689) || isnan(_689)))) && (!(isnan(_699) || isnan(_699)))) && (!(isnan(_656) || isnan(_656)));
+                            bool _1876 = (0.0f <= _1844) && ray_sound(float3(_408, _406, _410), float3(_689, _699, _656));
                             if (_1876)
                             {
                                 RayDesc _17ident = {float3(_408, _406, _410), 0.0f, float3(_689, _699, _656), _1844};
@@ -2897,7 +2898,7 @@ void comp_main()
                             bool _1078 = !(isnan(_689) || isnan(_689));
                             bool _1083 = !(isnan(_699) || isnan(_699));
                             bool _1088 = !(isnan(_656) || isnan(_656));
-                            bool _1089 = ((((((0.0f <= _1055) && (!(isnan(_408) || isnan(_408)))) && (!(isnan(_406) || isnan(_406)))) && (!(isnan(_410) || isnan(_410)))) && _1078) && _1083) && _1088;
+                            bool _1089 = (0.0f <= _1055) && _1078 && _1083 && _1088 && ray_sound(float3(_408, _406, _410), float3(_689, _699, _656));
                             if (_1089)
                             {
                                 RayDesc _18ident = {float3(_408, _406, _410), 0.0f, float3(_689, _699, _656), _1055};
@@ -3333,7 +3334,7 @@ void comp_main()
                                         float _1188 = mad(_1177, _699, _406);
                                         uint64_t _1194 = (uint64_t(_148) | (uint64_t(_149 & 65535u) << 32ull)) >> 8ull;
                                         _67[_1052] = 4294967295u;
-                                        bool _1217 = ((((((0.0f <= _1178) && (!(isnan(_1184) || isnan(_1184)))) && (!(isnan(_1188) || isnan(_1188)))) && (!(isnan(_1186) || isnan(_1186)))) && _1078) && _1083) && _1088;
+                                        bool _1217 = (0.0f <= _1178) && _1078 && _1083 && _1088 && ray_sound(float3(_1184, _1188, _1186), float3(_689, _699, _656));
                                         if (_1217)
                                         {
                                             RayDesc _19ident = {float3(_1184, _1188, _1186), 0.0f, float3(_689, _699, _656), _1178};
@@ -4577,7 +4578,7 @@ void comp_main()
                             {
                                 _67[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                                 float _2911 = asfloat(_2730);
-                                bool _2943 = ((((((0.0f <= _2911) && (!(isnan(_2726) || isnan(_2726)))) && (!(isnan(_2724) || isnan(_2724)))) && (!(isnan(_2728) || isnan(_2728)))) && (!(isnan(_689) || isnan(_689)))) && (!(isnan(_699) || isnan(_699)))) && (!(isnan(_656) || isnan(_656)));
+                                bool _2943 = (0.0f <= _2911) && ray_sound(float3(_2726, _2724, _2728), float3(_689, _699, _656));
                                 if (_2943)
                                 {
                                     RayDesc _20ident = {float3(_2726, _2724, _2728), 0.0f, float3(_689, _699, _656), _2911};
@@ -5428,7 +5429,7 @@ void comp_main()
                                     bool _3451 = !(isnan(_689) || isnan(_689));
                                     bool _3456 = !(isnan(_699) || isnan(_699));
                                     bool _3461 = !(isnan(_656) || isnan(_656));
-                                    bool _3462 = ((((((0.0f <= _3430) && (!(isnan(_3284) || isnan(_3284)))) && (!(isnan(_3261) || isnan(_3261)))) && (!(isnan(_3307) || isnan(_3307)))) && _3451) && _3456) && _3461;
+                                    bool _3462 = (0.0f <= _3430) && _3451 && _3456 && _3461 && ray_sound(float3(_3284, _3261, _3307), float3(_689, _699, _656));
                                     if (_3462)
                                     {
                                         RayDesc _21ident = {float3(_3284, _3261, _3307), 0.0f, float3(_689, _699, _656), _3430};
@@ -5852,7 +5853,7 @@ void comp_main()
                                                 float _3558 = mad(_3549, _689, _3284);
                                                 uint64_t _3565 = (uint64_t(_148) | (uint64_t(_149 & 65535u) << 32ull)) >> 8ull;
                                                 _67[_3428] = 4294967295u;
-                                                bool _3588 = ((((((0.0f <= _3550) && (!(isnan(_3558) || isnan(_3558)))) && (!(isnan(_3555) || isnan(_3555)))) && (!(isnan(_3556) || isnan(_3556)))) && _3451) && _3456) && _3461;
+                                                bool _3588 = (0.0f <= _3550) && _3451 && _3456 && _3461 && ray_sound(float3(_3558, _3555, _3556), float3(_689, _699, _656));
                                                 if (_3588)
                                                 {
                                                     RayDesc _22ident = {float3(_3558, _3555, _3556), 0.0f, float3(_689, _699, _656), _3550};
@@ -7565,7 +7566,7 @@ void comp_main()
                         float _5704 = asfloat(_5625);
                         float _5705 = asfloat(_5624);
                         float _5706 = asfloat(_5623);
-                        bool _5736 = (((((!(isnan(_5701) || isnan(_5701))) && (!(isnan(_5702) || isnan(_5702)))) && (!(isnan(_5703) || isnan(_5703)))) && (!(isnan(_5704) || isnan(_5704)))) && (!(isnan(_5705) || isnan(_5705)))) && (!(isnan(_5706) || isnan(_5706)));
+                        bool _5736 = ray_sound(float3(_5701, _5702, _5703), float3(_5704, _5705, _5706));
                         if (_5736)
                         {
                             RayDesc _23ident = {float3(_5701, _5702, _5703), 0.0f, float3(_5704, _5705, _5706), 10000.0f};

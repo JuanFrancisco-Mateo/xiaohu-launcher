@@ -1,6 +1,7 @@
 //! Places where the title ends the game, or stands still for good, over something its own code does
-//! not look at, build 1.0.2.1 only: `XIAOHU_TITLE_ENDS` (alias `VICTORY_TITLE_ENDS`), off by default.
-//! `1` puts all of the guards in, names with commas between them only those ([`GUARDS`]).
+//! not look at, build 1.0.2.1 only: `XIAOHU_TITLE_ENDS` (alias `VICTORY_TITLE_ENDS`). By default all of the
+//! guards are in but four ([`ASKED_FOR`]); `1` puts those in as well, `0` none, names with commas between them
+//! only those ([`GUARDS`]).
 //!
 //! Each was found and explained by other projects, from what their players met on PCs: more frames
 //! a second than on the console, threads that lose their processor for a while, mods. Each place was
@@ -10,6 +11,7 @@
 
 mod asset_pass;
 mod job_room;
+mod late_lists;
 mod lost_entity;
 mod missing_parts;
 mod phase_ring;
@@ -52,13 +54,22 @@ const GUARDS: &[Guard] = &[
     missing_parts::SETTINGS,
     job_room::GUARD,
     phase_ring::GUARD,
+    late_lists::REQUESTS,
+    late_lists::UPLOADS,
+    late_lists::SAVES,
     asset_pass::GUARD,
 ];
 
+/// Not in by themselves: the one keeps some kilobytes at each change of a setting, the other can hold a
+/// loading thread for five seconds where the title would have ended the game.
+const ASKED_FOR: [&str; 4] = ["settings", "jobs", "saves", "assets"];
+
 /// Whether the guard `name` is asked for by the switch's value.
 fn wanted(value: Option<&str>, name: &str) -> bool {
-    let Some(value) = value else { return false };
-    let value = xiaohu_core::switch::unquoted(value.trim()).trim();
+    let value = xiaohu_core::switch::unquoted(value.unwrap_or_default().trim()).trim();
+    if value.is_empty() {
+        return !ASKED_FOR.contains(&name);
+    }
     match xiaohu_core::switch::on_off(value) {
         Some(on) => on,
         None => value.split(',').any(|word| word.trim().eq_ignore_ascii_case(name)),
@@ -144,7 +155,11 @@ mod tests {
 
     #[test]
     fn a_guard_goes_in_only_when_it_is_asked_for() {
-        for off in [None, Some(""), Some("0"), Some(" off "), Some("something"), Some("\"0\"")] {
+        for unsaid in [None, Some(""), Some(" ")] {
+            let left_out: Vec<_> = GUARDS.iter().map(|g| g.name).filter(|name| !wanted(unsaid, name)).collect();
+            assert_eq!(left_out, ASKED_FOR, "{unsaid:?}");
+        }
+        for off in [Some("0"), Some(" off "), Some("something"), Some("\"0\"")] {
             assert!(GUARDS.iter().all(|guard| !wanted(off, guard.name)), "{off:?}");
         }
         for on in ["1", "on", " YES ", "\"1\""] {

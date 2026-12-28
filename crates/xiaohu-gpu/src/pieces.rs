@@ -388,8 +388,8 @@ struct Buffer {
     slots: u32,
     /// The size it was made with. An own buffer takes less than its slots' addresses.
     bytes: u64,
-    /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    /// A large buffer's free units.
+    free: Option<FreeUnits>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -592,15 +592,42 @@ impl State {
     }
 
     /// Live pieces whose system range meets `[a, b)`, by address.
+    /// Use the address-ordered primary map when the query would look through
+    /// far more system buckets than there are live pieces.
     fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
+        let first = a / REACH;
+        let last = (b.max(a + 1) - 1) / REACH;
+        // Each live piece is indexed in every system bucket it meets, under STATE.
+        // Walking the primary map already yields unique addresses in result order.
+        if last > first && last - first >= self.pieces.len().saturating_mul(4) {
+            return self.pieces.iter().filter(|(_, p)| p.meets(a, b)).map(|(&address, _)| address).collect();
+        }
         let mut found = Vec::new();
-        for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
+        for part in first..=last {
             let Some(there) = self.by_system.get(&part) else { continue };
-            found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+            // A spanning piece is already collected at the first queried bucket
+            // it meets: the query's first bucket or its own first bucket.
+            found.extend(there.iter().copied().filter(|address| {
+                self.pieces.get(address).is_some_and(|p| (part == first || part == p.system / REACH) && p.meets(a, b))
+            }));
         }
         found.sort_unstable();
         found.dedup();
         found
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn has_meeting(&self, a: usize, b: usize) -> bool {
+        let first = a / REACH;
+        let last = (b.max(a + 1) - 1) / REACH;
+        if last > first && last - first >= self.pieces.len().saturating_mul(4) {
+            return self.pieces.values().any(|p| p.meets(a, b));
+        }
+        (first..=last).any(|part| {
+            self.by_system.get(&part).is_some_and(|there| {
+                there.iter().any(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b)))
+            })
+        })
     }
 
     /// Making a piece only reports overlaps. Fills and releases always need
@@ -654,7 +681,7 @@ impl State {
                         self.zero(slot, first, n);
                     }
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                        free.give(first, n);
                         UNITS_HELD.fetch_sub(u64::from(n) * UNIT, Relaxed);
                     }
                     if let Some(span) = span {
@@ -747,7 +774,7 @@ impl State {
     fn take_empty(&mut self, now: u64) -> Vec<EmptyWholeDrop> {
         let mut idle = Vec::new();
         for (&slot, b) in &mut self.buffers {
-            let empty = b.sparse.is_none() && b.free.as_ref().is_some_and(|free| free.get(&0) == Some(&UNITS));
+            let empty = b.sparse.is_none() && b.free.as_ref().is_some_and(|free| free.whole());
             b.empty_since = empty.then(|| b.empty_since.unwrap_or(now));
             if b.empty_since.is_some_and(|since| now.saturating_sub(since) >= EMPTY_MS) {
                 idle.push(slot);
@@ -849,7 +876,7 @@ impl State {
         // for the table alone.)
         let start = slot_address(slot);
         crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(FreeUnits::new);
         // Count only installed buffers. Falling back from sparse can
         // still fail to allocate the whole buffer.
         if large && sparse.is_none() {
@@ -879,7 +906,7 @@ impl State {
     /// and the first unit.
     fn first_fit(&mut self, n: u32) -> Option<(u32, u32)> {
         self.buffers.iter_mut().find_map(|(&slot, b)| {
-            let first = take_units(b.free.as_mut()?, n)?;
+            let first = b.free.as_mut()?.take(n)?;
             b.empty_since = None;
             Some((slot, first))
         })
@@ -922,7 +949,7 @@ impl State {
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
+                (slot, free.take(n)?)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -932,7 +959,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -1131,7 +1158,7 @@ fn room_off_lock(
                 }
                 let n = (len / UNIT) as u32;
                 if let Some(free) = state().as_mut().and_then(|s| s.buffers.get_mut(&slot)).and_then(|b| b.free.as_mut()) {
-                    give(free, first, n);
+                    free.give(first, n);
                 }
                 UNITS_HELD.fetch_sub(u64::from(n) * UNIT, Relaxed);
                 add(NO_BUFFER, 1);
@@ -1284,30 +1311,141 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
-    }
-    Some(first)
+/// `XIAOHU_PIECES_LONGEST` (alias `VICTORY_PIECES_LONGEST`, default on): a full
+/// buffer is not walked through again for a piece longer than what it had left.
+fn longest_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_PIECES_LONGEST", "VICTORY_PIECES_LONGEST").unwrap_or(true);
+        tracing::info!(on, "streamed geometry: a full buffer's longest free run is remembered (XIAOHU_PIECES_LONGEST)");
+        on
+    })
 }
 
-/// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
-    {
-        free.remove(&a);
-        first = a;
-        n += len;
+/// A large buffer's free units.
+///
+/// Every new piece asks the buffers in turn, under the table's lock. One that is full but for
+/// short runs was walked from end to end each time; what the walk found is kept, and the buffer
+/// passed over until units come back that may change the answer. Which run is taken is the same.
+#[derive(Debug)]
+struct FreeUnits {
+    /// First unit → units, apart.
+    runs: BTreeMap<u32, u32>,
+    /// No run is longer.
+    most: u32,
+}
+
+/// The same runs: `most` may be too large for one and not for the other.
+impl PartialEq for FreeUnits {
+    fn eq(&self, other: &Self) -> bool {
+        self.runs == other.runs
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
+}
+
+impl FreeUnits {
+    fn new() -> Self {
+        Self { runs: BTreeMap::from([(0, UNITS)]), most: UNITS }
     }
-    free.insert(first, n);
+
+    /// Nothing is taken.
+    fn whole(&self) -> bool {
+        self.runs.get(&0) == Some(&UNITS)
+    }
+
+    /// `n` units from the first free run that has them.
+    fn take(&mut self, n: u32) -> Option<u32> {
+        if n > self.most && longest_kept() {
+            return None;
+        }
+        let mut most = 0;
+        let found = self.runs.iter().find(|&(_, &len)| {
+            most = most.max(len);
+            len >= n
+        });
+        let Some((&first, &len)) = found else {
+            self.most = most;
+            return None;
+        };
+        self.runs.remove(&first);
+        if len > n {
+            self.runs.insert(first + n, len - n);
+        }
+        Some(first)
+    }
+
+    /// Units `[first, first + n)` free again, joined with their neighbours.
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        if let Some((&a, &len)) = self.runs.range(..first).next_back()
+            && a + len == first
+        {
+            self.runs.remove(&a);
+            first = a;
+            n += len;
+        }
+        if let Some(len) = self.runs.remove(&(first + n)) {
+            n += len;
+        }
+        self.runs.insert(first, n);
+        self.most = self.most.max(n);
+    }
+}
+
+#[cfg(test)]
+mod free_units_tests {
+    use super::*;
+
+    /// The answers of a walk through all runs, as it was made before.
+    fn walked(runs: &BTreeMap<u32, u32>, n: u32) -> Option<u32> {
+        runs.iter().find(|&(_, &len)| len >= n).map(|(&first, _)| first)
+    }
+
+    #[test]
+    fn a_full_buffer_is_passed_over_until_enough_comes_back() {
+        let mut free = FreeUnits::new();
+        assert_eq!(free.take(UNITS), Some(0));
+        assert_eq!(free.take(1), None);
+        assert_eq!(free.most, 0);
+        free.give(8, 8);
+        free.give(24, 8);
+        assert_eq!(free.take(9), None);
+        assert_eq!(free.most, 8, "what the walk found");
+        // Joined with both beside it.
+        free.give(16, 8);
+        assert_eq!(free.most, 24);
+        assert_eq!(free.take(20), Some(8));
+        free.give(8, 20);
+        free.give(0, 8);
+        free.give(32, UNITS - 32);
+        assert!(free.whole());
+        assert_eq!(free, FreeUnits::new());
+    }
+
+    /// Takes and gives in a mixed order: always the run a walk would take.
+    #[test]
+    fn the_run_taken_is_the_one_a_walk_takes() {
+        let (mut free, mut held, mut seed) = (FreeUnits::new(), Vec::new(), 0x9E37_79B9u32);
+        let mut next = |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % below
+        };
+        for _ in 0..20_000 {
+            if held.is_empty() || next(5) < 3 {
+                let below = if next(8) == 0 { UNITS / 8 } else { UNITS / 64 };
+                let n = 1 + next(below);
+                let expected = walked(&free.runs, n);
+                assert_eq!(free.take(n), expected);
+                held.extend(expected.map(|first| (first, n)));
+            } else {
+                let at = next(held.len() as u32) as usize;
+                let (first, n) = held.swap_remove(at);
+                free.give(first, n);
+            }
+            assert!(free.runs.values().all(|&len| len <= free.most));
+        }
+        assert!(held.len() > 8, "the buffer was filled");
+    }
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -2134,7 +2272,7 @@ pub(crate) fn ours(at: usize, len: usize, kind: Ours) {
     if RANGE[1].load(Relaxed) == 0 || !crate::pager::in_arena(at, len.max(1)) {
         return;
     }
-    let meets = state().as_ref().is_some_and(|s| !s.meeting(at, at + len.max(1)).is_empty());
+    let meets = state().as_ref().is_some_and(|s| s.has_meeting(at, at + len.max(1)));
     if meets {
         add(OURS + kind as usize, 1);
     }
@@ -2880,7 +3018,7 @@ mod tests {
             let g = state();
             let s = g.as_ref().unwrap();
             assert!(!s.making);
-            assert_eq!(s.buffers[&0].free, Some(BTreeMap::from([(0, UNITS)])));
+            assert_eq!(s.buffers[&0].free, Some(FreeUnits::new()));
             assert_eq!(s.taken, [true, false, false, false]);
         }
         assert!(answer(ADDRESS).is_some_and(|copy| copy.span() == (ADDRESS, LARGE)));
@@ -3454,7 +3592,7 @@ mod tests {
 
         // Reused between looks: idle clock resets.
         let (_, reused) = s.first_fit(2).expect("reused");
-        give(s.buffers.get_mut(&0).unwrap().free.as_mut().unwrap(), reused, 2);
+        s.buffers.get_mut(&0).unwrap().free.as_mut().unwrap().give(reused, 2);
         assert!(s.take_empty(empty + EMPTY_MS).is_empty(), "reused resets empty_since");
         assert_eq!(s.take_empty(empty + 2 * EMPTY_MS).len(), 1);
         assert!(s.buffers.is_empty() && !s.taken[0], "slot is free for the next buffer");
@@ -3508,5 +3646,118 @@ mod tests {
         assert_eq!(s.held_bytes(), [0, 0, size], "waits for the submission");
         let _ = s.settle_at(1 + REST_FRAMES, now_inst, false, (2, 2));
         assert_eq!(s.held_bytes(), [0; 3]);
+    }
+}
+
+#[cfg(test)]
+mod system_query_tests {
+    use super::*;
+
+    fn put(s: &mut State, address: u64, system: usize, used: usize) {
+        let p = Piece {
+            id: address,
+            slot: 0,
+            offset: 0,
+            len: used as u64,
+            system,
+            used,
+            object: 0,
+            bind: 0,
+            kind: Kind::Other,
+            written: false,
+            span: None,
+            #[cfg(feature = "diagnostics")]
+            bound: 0,
+        };
+        assert!(s.pieces.insert(address, p).is_none());
+        for part in system / REACH..=(system + used.max(1) - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
+        }
+    }
+
+    fn reference(s: &State, a: usize, b: usize) -> Vec<u64> {
+        let mut found = Vec::new();
+        for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
+            let Some(there) = s.by_system.get(&part) else { continue };
+            found.extend(there.iter().copied().filter(|address| s.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    #[test]
+    fn system_queries_match_bucket_reference() {
+        let mut s = State::default();
+        for i in 0..250 {
+            let k = (i * 173) % 250;
+            put(&mut s, k as u64, k * 19731, (i * 10229) % (3 * REACH));
+        }
+        put(&mut s, 500, 3 * REACH - 1, 2 * REACH + 2);
+        put(&mut s, 501, 5 * REACH, 0);
+        put(&mut s, 502, usize::MAX - 2 * REACH, 2 * REACH - 1);
+        // Missing IDs are ignored even with an otherwise valid index.
+        s.by_system.entry(3).or_default().extend([999, 500]);
+        for pass in 0..5 {
+            for i in 0..9000 {
+                let a = (i * 36557) % (128 * REACH);
+                let b = match i % 7 {
+                    0 => a,
+                    1 => a.saturating_sub(1),
+                    2 => a + 1,
+                    3 => a + REACH,
+                    4 => a + 8 * REACH,
+                    5 => a + 128 * REACH,
+                    _ => a + 2048 * REACH,
+                };
+                let expected = reference(&s, a, b);
+                assert_eq!(s.meeting(a, b), expected, "{a} {b}");
+                #[cfg(feature = "diagnostics")]
+                assert_eq!(s.has_meeting(a, b), !expected.is_empty());
+            }
+            for (a, b) in [
+                (0, REACH),
+                (3 * REACH - 1, 3 * REACH),
+                (3 * REACH, 5 * REACH),
+                (5 * REACH, 5 * REACH + 1),
+                (usize::MAX - 2 * REACH, usize::MAX - 1),
+                (5 * REACH, 5 * REACH),
+            ] {
+                let expected = reference(&s, a, b);
+                assert_eq!(s.meeting(a, b), expected);
+                #[cfg(feature = "diagnostics")]
+                assert_eq!(s.has_meeting(a, b), !expected.is_empty());
+            }
+            for address in pass * 50..(pass + 1) * 50 {
+                let p = s.pieces.remove(&(address as u64)).unwrap();
+                for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
+                    if let Some(there) = s.by_system.get_mut(&part) {
+                        there.retain(|&a| a != address as u64);
+                        if there.is_empty() {
+                            s.by_system.remove(&part);
+                        }
+                    }
+                }
+            }
+        }
+        let empty = State::default();
+        assert_eq!(empty.meeting(0, REACH << 20), reference(&empty, 0, REACH << 20));
+        #[cfg(feature = "diagnostics")]
+        assert!(!empty.has_meeting(0, REACH << 20));
+    }
+
+    #[test]
+    fn spanning_query_keeps_one_candidate_per_piece() {
+        let mut s = State::default();
+        put(&mut s, 1, 0, 64 * REACH);
+        for i in 0..64 {
+            put(&mut s, i + 2, (i as usize + 100) * REACH, 1);
+        }
+        // Bucket path: the piece begins before the first queried bucket.
+        let found = s.meeting(REACH, 64 * REACH);
+        assert_eq!(found, [1]);
+        assert!(found.capacity() < 64, "repeated bucket IDs filled the result buffer");
+        // Wide direct path must preserve the same sorted release order.
+        assert_eq!(s.meeting(0, REACH << 20), reference(&s, 0, REACH << 20));
     }
 }

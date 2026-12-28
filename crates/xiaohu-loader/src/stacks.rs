@@ -81,6 +81,12 @@ struct Aligned(CONTEXT);
 
 /// The ids of this process's threads except the caller's.
 fn other_threads() -> Vec<u32> {
+    if let Some(mut ids) = xiaohu_core::own_threads::ids() {
+        // SAFETY: a plain query of the calling thread.
+        let me = unsafe { GetCurrentThreadId() };
+        ids.retain(|&id| id != me);
+        return ids;
+    }
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (

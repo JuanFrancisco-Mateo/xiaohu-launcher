@@ -46,6 +46,11 @@ mod shader_sources;
 #[path = "build_support/dxc_path.rs"]
 mod dxc_path;
 use shader_sources::source_files;
+#[path = "build_support/wide_loads.rs"]
+mod wide_loads;
+#[cfg(windows)]
+#[path = "build_support/dxc_assembler.rs"]
+mod dxc_assembler;
 #[path = "build_support/pgo.rs"]
 mod pgo;
 
@@ -281,8 +286,9 @@ fn compile(
     // strict IEEE float order (no reassociation) carries this line and is
     // built with `-Gis` in every variant. A `portable/` build always is: without it the DXIL lets
     // the driver take every float for a finite number, and what an NVIDIA driver makes of the
-    // sources' own NaN and infinity tests says nothing about another maker's.
-    let strict = define == Some(PORTABLE_DEFINE)
+    // sources' own NaN and infinity tests says nothing about another maker's. So is a `radeon/`
+    // build, but its multiply-adds stay whole (`dxil_fused`).
+    let strict = matches!(define, Some(PORTABLE_DEFINE | RADEON_DEFINE))
         || std::fs::read_to_string(from).is_ok_and(|s| s.lines().any(|l| l.trim() == "// xiaohu-dxc: -Gis"));
     if strict {
         command.arg("-Gis");
@@ -318,8 +324,21 @@ fn compile(
             String::from_utf8_lossy(&run.stderr)
         ));
     }
+    if define == Some(RADEON_DEFINE) {
+        let whole = std::fs::read(&part)
+            .map_err(|e| e.to_string())
+            .and_then(|file| dxil_fused::without_precise(&file))
+            .and_then(|(file, _)| std::fs::write(&part, file).map_err(|e| e.to_string()));
+        if let Err(e) = whole {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("{} for a Radeon: {e}", from.display()));
+        }
+    }
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
+
+#[path = "build_support/dxil_fused.rs"]
+mod dxil_fused;
 
 #[path = "build_support/dxc_jobs.rs"]
 mod dxc_jobs;
@@ -380,13 +399,18 @@ const GROUP_VOTE_INCLUDE: &str = "\"group_vote.hlsli\"";
 /// every source that names them. Loaded only with `XIAOHU_REPLACE_PAIR_HALVES`, both or neither.
 const PAIR_HALVES_DEFINE: &str = "XIAOHU_PAIR_HALVES";
 const SHORT_PAIR_DEFINE: &str = "XIAOHU_SHORT_PAIR";
+/// The define of a pixel replacement's build that takes halves two in a number from a translated
+/// mesh program (`pair-pack/`), made of every source that names it. Loaded only with
+/// `XIAOHU_PAIR_PACK`.
+const PAIR_PACK_DEFINE: &str = "XIAOHU_PACKED_HALVES";
 /// The define of a replacement's build for a card of another maker (`portable/`), made of every
 /// source that includes [`PORTABLE_INCLUDE`]. Loaded only with `XIAOHU_REPLACE_AMD_SET` (or
 /// `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1`).
 const PORTABLE_DEFINE: &str = "XIAOHU_PORTABLE_FORMS";
 const PORTABLE_INCLUDE: &str = "host_forms.hlsli";
 /// The define of a replacement's build with a Radeon's cheaper product (`radeon/`), made of every
-/// source that includes [`RADEON_INCLUDE`]. Loaded only with `XIAOHU_AMD_FAST_FLOAT`.
+/// source that includes [`RADEON_INCLUDE`]. Strict, with its multiply-adds whole
+/// ([`dxil_fused`]). Loaded only with `XIAOHU_AMD_FAST_FLOAT`.
 const RADEON_DEFINE: &str = "XIAOHU_RADEON_FLOATS";
 const RADEON_INCLUDE: &str = "\"radeon_floats.hlsli\"";
 
@@ -424,6 +448,69 @@ fn word_defines(path: &Path) -> Result<Vec<String>, String> {
     Ok(defines)
 }
 
+/// The folder, beside the outputs it is made of, of the replacements' wide builds (`wide_loads`):
+/// loaded as `XIAOHU_WIDE_LOADS` says, on NVIDIA cards by itself.
+const WIDE_LOADS_SUBDIR: &str = "wide-loads";
+
+/// Makes the wide build of each compiled replacement: its listing, changed by [`wide_loads::widen`],
+/// assembled, validated and signed by the `dxcompiler.dll` beside `dxc`. A program that takes no raw
+/// view from the heap is copied as it is.
+#[cfg(windows)]
+fn make_wide_builds(compiler: &Path, assembler: &Path, jobs: &[(PathBuf, PathBuf)]) {
+    if jobs.is_empty() {
+        return;
+    }
+    let one = |tools: &dxc_assembler::Assembler, from: &Path, to: &Path| -> Result<wide_loads::Changed, String> {
+        let run = Command::new(compiler).arg("-dumpbin").arg(from).output().map_err(|e| format!("dxc -dumpbin: {e}"))?;
+        if !run.status.success() {
+            return Err(format!("dxc -dumpbin: {}", String::from_utf8_lossy(&run.stderr)));
+        }
+        let listing = String::from_utf8(run.stdout).map_err(|e| format!("its listing: {e}"))?;
+        let (bytes, changed) = match wide_loads::widen(&listing.replace("\r\n", "\n"))? {
+            Some((text, changed)) => {
+                let part = to.with_extension("ll.part");
+                std::fs::write(&part, text).map_err(|e| format!("{}: {e}", part.display()))?;
+                let made = tools.assemble(&part);
+                let _ = std::fs::remove_file(&part);
+                (made?, changed)
+            }
+            None => (std::fs::read(from).map_err(|e| e.to_string())?, wide_loads::Changed::default()),
+        };
+        let part = to.with_extension("dxil.part");
+        std::fs::write(&part, bytes).map_err(|e| format!("{}: {e}", part.display()))?;
+        std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))?;
+        Ok(changed)
+    };
+    for (_, to) in jobs {
+        let dir = to.parent().expect("a file in a folder");
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    }
+    let next = AtomicUsize::new(0);
+    let failed = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..parallel_jobs().min(jobs.len()) {
+            scope.spawn(|| {
+                let tools = match dxc_assembler::Assembler::open(assembler) {
+                    Ok(tools) => tools,
+                    Err(e) => return failed.lock().unwrap().push(e),
+                };
+                while let Some((from, to)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    match one(&tools, from, to) {
+                        // (in the build's own output, not on the screen)
+                        Ok(c) => eprintln!("wide build {}: {} views, {} loads", to.display(), c.views, c.loads),
+                        Err(e) => failed.lock().unwrap().push(format!("{}: {e}", from.display())),
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    assert!(failed.is_empty(), "wide builds of the replacement shaders:\n{}", failed.join("\n"));
+}
+
+#[cfg(not(windows))]
+fn make_wide_builds(_: &Path, _: &Path, _: &[(PathBuf, PathBuf)]) {}
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
@@ -446,6 +533,7 @@ fn replacements() {
     let group_vote_out = out.join("group-vote");
     let pair_halves_out = out.join("pair-halves");
     let short_pair_out = out.join("short-pair");
+    let pair_pack_out = out.join("pair-pack");
     let portable_out = out.join("portable");
     let list_words_out = out.join("list-words");
     let intel_out = out.join("intel");
@@ -463,6 +551,7 @@ fn replacements() {
     let wide_group_vote_out = wide_out.join("group-vote");
     let wide_pair_halves_out = wide_out.join("pair-halves");
     let wide_short_pair_out = wide_out.join("short-pair");
+    let wide_pair_pack_out = wide_out.join("pair-pack");
     let wide_portable_out = wide_out.join("portable");
     let wide_list_words_out = wide_out.join("list-words");
     println!("cargo:rerun-if-changed={}", shaders.display());
@@ -493,7 +582,14 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", wide_short_chain_out.display());
     println!("cargo:rerun-if-changed={}", group_vote_out.display());
     println!("cargo:rerun-if-changed={}", wide_group_vote_out.display());
-    for dir in [&pair_halves_out, &short_pair_out, &wide_pair_halves_out, &wide_short_pair_out] {
+    for dir in [
+        &pair_halves_out,
+        &short_pair_out,
+        &pair_pack_out,
+        &wide_pair_halves_out,
+        &wide_short_pair_out,
+        &wide_pair_pack_out,
+    ] {
         println!("cargo:rerun-if-changed={}", dir.display());
     }
     println!("cargo:rerun-if-changed={}", portable_out.display());
@@ -558,6 +654,14 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
+    include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build_support/dxil_fused.rs")));
+    // (their own programs alone, not the outputs they are made of)
+    let mut wide_tools = include;
+    for tool in ["wide_loads.rs", "dxc_assembler.rs"] {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("build_support").join(tool);
+        println!("cargo:rerun-if-changed={}", file.display());
+        wide_tools = wide_tools.max(modified(&file));
+    }
     struct VariantSpec {
         path: PathBuf,
         from: Option<SystemTime>,
@@ -570,6 +674,26 @@ fn replacements() {
         words: Vec<String>,
     }
 
+    // The wide builds (`wide_loads`) are made of the outputs of the folders an NVIDIA card's files come
+    // from, each in a folder of its own beside them.
+    let assembler = compiler.with_file_name("dxcompiler.dll");
+    let mut wide_folders: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) && assembler.is_file() {
+        for dir in [&out, &wide_out] {
+            let of = |sub: &str| dir.join(sub);
+            wide_folders.extend([dir.clone(), of("list-words"), of("linear-atlas"), of("nvidia-structured"), of("short-wind")]);
+            // (the builds for a pair: the ordinary one stands for their root signature, so all or none are wide)
+            wide_folders.extend([of("short-chain"), of("pair-halves"), of("short-pair"), of("pair-pack")]);
+        }
+        for dir in &wide_folders {
+            println!("cargo:rerun-if-changed={}", dir.join(WIDE_LOADS_SUBDIR).display());
+        }
+    } else {
+        println!(
+            "cargo:warning=no dxcompiler.dll beside dxc ({}): the replacements' wide builds (XIAOHU_WIDE_LOADS) are not made",
+            compiler.display()
+        );
+    }
     let mut failed: Vec<String> = Vec::new();
     let mut expected_rel = std::collections::BTreeSet::new();
     let mut sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -626,6 +750,7 @@ fn replacements() {
         let needs_short_chain = source.contains(SHORT_CHAIN_DEFINE);
         let needs_pair_halves = source.contains(PAIR_HALVES_DEFINE);
         let needs_short_pair = source.contains(SHORT_PAIR_DEFINE);
+        let needs_pair_pack = source.contains(PAIR_PACK_DEFINE);
         let needs_loop_bounds = source
             .lines()
             .any(|line| line.trim_start().starts_with("#include") && line.contains(LOOP_BOUNDS_INCLUDE));
@@ -726,6 +851,10 @@ fn replacements() {
             let heap_size = uses_layout.then_some(1_000_000);
             variants.push((short_pair_out.clone(), "-O3", heap_size, false, Some(SHORT_PAIR_DEFINE)));
         }
+        if needs_pair_pack {
+            let heap_size = uses_layout.then_some(1_000_000);
+            variants.push((pair_pack_out.clone(), "-O3", heap_size, false, Some(PAIR_PACK_DEFINE)));
+        }
         if uses_layout {
             variants.push((wide_out.clone(), "-O3", Some(2_097_152), false, None));
             if name == "191ecaed66eea3b1.compute" {
@@ -775,6 +904,9 @@ fn replacements() {
             }
             if needs_short_pair {
                 variants.push((wide_short_pair_out.clone(), "-O3", Some(2_097_152), false, Some(SHORT_PAIR_DEFINE)));
+            }
+            if needs_pair_pack {
+                variants.push((wide_pair_pack_out.clone(), "-O3", Some(2_097_152), false, Some(PAIR_PACK_DEFINE)));
             }
         }
         let words_file = sources.join(format!("{name}.words"));
@@ -965,6 +1097,15 @@ fn replacements() {
         "replacement shaders:\n{}",
         failed.join("\n")
     );
+    let mut wide_jobs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for spec in &variant_specs {
+        let (Some(dir), Some(file)) = (spec.to.parent(), spec.to.file_name()) else { continue };
+        if wide_folders.iter().any(|d| d == dir) {
+            let to = dir.join(WIDE_LOADS_SUBDIR).join(file);
+            expected_rel.insert(to.strip_prefix(&out).unwrap_or_else(|e| panic!("{}: {e}", to.display())).to_path_buf());
+            wide_jobs.push((spec.to.clone(), to));
+        }
+    }
     publisher
         .prepare_targets(&expected_rel)
         .unwrap_or_else(|e| panic!("{e}"));
@@ -1032,6 +1173,9 @@ fn replacements() {
         "replacement shaders:\n{}",
         failed.join("\n")
     );
+    // (an output just made anew is newer than its wide build)
+    wide_jobs.retain(|(from, to)| modified(to).is_none_or(|made| Some(made) < modified(from) || Some(made) < wide_tools));
+    make_wide_builds(&compiler, &assembler, &wide_jobs);
     let pruned = publisher
         .commit(&expected_rel)
         .unwrap_or_else(|e| panic!("{e}"));

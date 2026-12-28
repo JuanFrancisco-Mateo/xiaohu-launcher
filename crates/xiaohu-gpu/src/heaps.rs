@@ -1640,10 +1640,16 @@ fn heap_make_coalesce() -> bool {
 /// So twelve threads that want a quarter of a heap each make three. No thread
 /// waits for a turn, for a clock or for another waiter: only for a making the
 /// system had in hand before this thread's own would have been asked for.
+///
+/// With `XIAOHU_HEAP_ROOM_WAKES` a waiter also looks again when room that long
+/// has come back meanwhile ([`MakerGate::came`]), and makes its own heap when
+/// the making has not ended after [`MAKER_WAIT`].
 struct MakerState {
     /// Number and room not spoken for yet, the oldest first.
     running: Vec<(u64, u64)>,
     last_number: u64,
+    /// How often room came back while somebody waited.
+    came: u64,
     #[cfg(test)]
     waiters: usize,
 }
@@ -1659,23 +1665,66 @@ impl MakerState {
     fn runs(&self, number: u64) -> bool {
         self.running.iter().any(|making| making.0 == number)
     }
+
+    /// What [`Self::join`] spoke for is for others again, if that making still runs.
+    fn give_up(&mut self, number: u64, len: u64) {
+        if let Some(making) = self.running.iter_mut().find(|making| making.0 == number) {
+            making.1 += len;
+        }
+    }
 }
+
+/// `XIAOHU_HEAP_ROOM_WAKES` (alias `VICTORY_HEAP_ROOM_WAKES`, default on). A
+/// thread that waited for the maker of an upload heap stood for as long as
+/// Windows took, up to 0.4 s with memory short, though the submissions that
+/// ended meanwhile gave back more room than it wanted.
+fn heap_room_wakes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_HEAP_ROOM_WAKES", "VICTORY_HEAP_ROOM_WAKES").unwrap_or(true);
+        tracing::info!(
+            on,
+            "placed buffer heaps: who waits for one being made takes room that comes back (XIAOHU_HEAP_ROOM_WAKES)"
+        );
+        on
+    })
+}
+
+/// The longest a thread waits for another's making with `XIAOHU_HEAP_ROOM_WAKES`. The longest
+/// made on a frame thread took 0.44 s: this is for one that does not come.
+const MAKER_WAIT: Duration = Duration::from_secs(1);
+
+/// Waits that ended before the making did: with room that came back, and at [`MAKER_WAIT`].
+static WAITS_CUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// [`MakerState`] and who waits. Lock order is strictly `MakerGate::state ->
 /// POOLS`.
 struct MakerGate {
     state: Mutex<MakerState>,
     ended: Condvar,
+    /// The shortest part waited for since the last wake, `u64::MAX`: none. Set with the pool
+    /// locked, behind a look that found no room: whoever gives some back later sees it.
+    smallest: AtomicU64,
+    /// [`heap_room_wakes`].
+    wakes: fn() -> bool,
     #[cfg(test)]
     waiters_changed: Condvar,
 }
 
 impl MakerGate {
+    #[cfg(test)]
     const fn new() -> Self {
+        Self::that(|| false)
+    }
+
+    const fn that(wakes: fn() -> bool) -> Self {
         Self {
+            smallest: AtomicU64::new(u64::MAX),
+            wakes,
             state: Mutex::new(MakerState {
                 running: Vec::new(),
                 last_number: 0,
+                came: 0,
                 #[cfg(test)]
                 waiters: 0,
             }),
@@ -1690,6 +1739,25 @@ impl MakerGate {
         state.last_number += 1;
         state.running.push((state.last_number, room));
         Making { gate: self, number: state.last_number }
+    }
+
+    /// `span` bytes in a row are free: whoever waits for no more than that looks again. Called
+    /// with the pool let go. One relaxed load where nobody waits.
+    #[inline]
+    fn came(&self, span: u64) {
+        if span >= self.smallest.load(Ordering::Relaxed) {
+            self.wake();
+        }
+    }
+
+    #[cold]
+    fn wake(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // (Those that find no room say again what they want.)
+        self.smallest.store(u64::MAX, Ordering::Relaxed);
+        state.came += 1;
+        drop(state);
+        self.ended.notify_all();
     }
 
     #[cfg(test)]
@@ -1726,7 +1794,7 @@ impl Drop for Making<'_> {
     }
 }
 
-static MAKER_GATES: [MakerGate; KIND_COUNT] = [const { MakerGate::new() }; KIND_COUNT];
+static MAKER_GATES: [MakerGate; KIND_COUNT] = [const { MakerGate::that(heap_room_wakes) }; KIND_COUNT];
 
 /// Whether others may wait for a heap this thread makes. Not for a thread below
 /// normal priority (the texture workers): on a full processor it stands for as
@@ -1762,7 +1830,8 @@ enum MakerTaken<T> {
 /// `make_and_install` runs or this thread waits. `room`: what a heap made here
 /// would leave for others; `None`: nobody is to wait for this thread. Behind a
 /// shortage nobody waits either: one retries, the others get none, as without
-/// the gate. Also how long the thread waited; its own making is not in it.
+/// the gate. With `XIAOHU_HEAP_ROOM_WAKES` one that waits looks again whenever
+/// room it could use came back. Also how long the thread waited; its own making is not in it.
 fn take_from_pool_maker<T, Guard>(
     len: u64,
     to_dirty: bool,
@@ -1776,8 +1845,10 @@ where
     T: Clone,
     Guard: std::ops::DerefMut<Target = Pool<T>>,
 {
+    let wakes = (gate.wakes)();
     let mut waited = Duration::ZERO;
-    let mut has_waited = false;
+    // The one making this thread waits for or has waited for, and since when.
+    let mut awaited: Option<(u64, Instant)> = None;
     let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
     let (attempt, making) = loop {
         let mut pool = lock_pool();
@@ -1785,24 +1856,48 @@ where
         if existing.is_some() || reclaimed {
             on_pool_check(&mut pool, existing.is_some(), reclaimed);
         }
+        // (Without `wakes` the wait was over only with the making.)
+        let still = awaited.filter(|&(making, _)| state.runs(making));
         if let Some((heap, number, at, fresh)) = existing {
+            if let Some((making, _)) = still {
+                state.give_up(making, len);
+                WAITS_CUT[0].fetch_add(1, Ordering::Relaxed);
+            }
             return (Some(MakerTaken::Existing(heap, number, at, fresh)), waited);
         }
-        let joined = if !has_waited && matches!(pool.creation, HeapCreation::Ready(_)) {
-            state.join(len)
-        } else {
-            None
+        let wait = match still {
+            Some((making, since)) if since.elapsed() >= MAKER_WAIT => {
+                state.give_up(making, len);
+                WAITS_CUT[1].fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            Some(_) => still,
+            None if awaited.is_none() && matches!(pool.creation, HeapCreation::Ready(_)) => {
+                state.join(len).map(|making| (making, Instant::now()))
+            }
+            None => None,
         };
-        if let Some(number) = joined {
+        if let Some((number, began)) = wait {
+            awaited = wait;
+            if wakes {
+                gate.smallest.fetch_min(len, Ordering::Relaxed);
+            }
             drop(pool);
-            has_waited = true;
             #[cfg(test)]
             {
                 state.waiters += 1;
                 gate.waiters_changed.notify_all();
             }
-            let began = Instant::now();
-            state = gate.ended.wait_while(state, |s| s.runs(number)).unwrap_or_else(|e| e.into_inner());
+            state = if wakes {
+                let came = state.came;
+                let left = MAKER_WAIT.saturating_sub(began.elapsed());
+                gate.ended
+                    .wait_timeout_while(state, left, |s| s.runs(number) && s.came == came)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            } else {
+                gate.ended.wait_while(state, |s| s.runs(number)).unwrap_or_else(|e| e.into_inner())
+            };
             waited = began.elapsed();
             #[cfg(test)]
             {
@@ -2921,6 +3016,9 @@ fn refill_to(device: &ID3D12Device, kind_idx: usize, stock: usize, loading: bool
         recovered
     };
     let installed = discard_heap.is_none();
+    if installed {
+        MAKER_GATES[kind_idx].came(heap_size);
+    }
     if chain_next {
         dispatch_refill(device, kind);
     }
@@ -3917,6 +4015,8 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     } else {
         false
     };
+    // The longest free run of the heap the piece went back to, where somebody waits for one.
+    let mut came = 0;
     let (released, ga_released, trigger_scrub, ga_idle_rel, ga_burst_rel, ga_press_rel): (
         Vec<(usize, Heap)>,
         Vec<(Kind, Heap)>,
@@ -4096,8 +4196,14 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         } else {
             false
         };
+        if MAKER_GATES[kind].smallest.load(Ordering::Relaxed) != u64::MAX {
+            came = pools[kind].heaps.get(heap).and_then(Option::as_ref).map_or(0, |h| h.slots.max_free_run());
+        }
         (out, ga_out, trigger_scrub, ga_idle, ga_burst, ga_press)
     };
+    if came > 0 {
+        MAKER_GATES[kind].came(came);
+    }
     if ga_idle_rel > 0 {
         GROW_AHEAD_STATS[GA_RELEASED_IDLE].fetch_add(ga_idle_rel, Ordering::Relaxed);
     }
@@ -4462,6 +4568,19 @@ fn format_waited_for_maker([threads, longest_us]: [u64; 2]) -> String {
     format!("; {threads} threads waited for one being made, the longest {:.1} ms", longest_us as f64 / 1000.0)
 }
 
+/// [`WAITS_CUT`], since the start.
+fn format_waits_cut([came_back, gave_up]: [u64; 2]) -> String {
+    if came_back == 0 && gave_up == 0 {
+        return String::new();
+    }
+    let more = if gave_up == 0 {
+        String::new()
+    } else {
+        format!(", {gave_up} made their own after {} ms", MAKER_WAIT.as_millis())
+    };
+    format!("; since the start {came_back} of those that waited took room that came back before the heap was there{more}")
+}
+
 /// Microseconds spent creating buffer heaps on frame threads since the start
 /// (when `XIAOHU_UPLOAD_HEAP_KEEP` is on, default on).
 pub(crate) fn waited_creates_us_total() -> u64 {
@@ -4518,9 +4637,10 @@ pub(crate) fn waited_creates_line() {
         KEPT_RELEASED.load(Ordering::Relaxed),
     ];
     tracing::info!(
-        "{}{}",
+        "{}{}{}",
         format_waited_creates_line(by_kind, sums, sampled_free_ram(), kept),
-        format_waited_for_maker(waited)
+        format_waited_for_maker(waited),
+        format_waits_cut([0, 1].map(|n| WAITS_CUT[n].load(Ordering::Relaxed)))
     );
 }
 
@@ -8167,6 +8287,108 @@ mod shared_buf_pool_tests {
             format_waited_for_maker([9, 81_200]),
             "; 9 threads waited for one being made, the longest 81.2 ms"
         );
+    }
+
+    /// One thread makes a heap and does not come back; what the thread that waits for it gets.
+    fn waits_beside_a_maker(
+        gate: &MakerGate,
+        pool: &Mutex<Pool<u32>>,
+        meanwhile: impl FnOnce(),
+    ) -> (Option<MakerTaken<u32>>, Duration) {
+        let (began_tx, began_rx) = std::sync::mpsc::channel();
+        let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                take_part(STEP, false, || pool.lock().unwrap(), gate, |_, _, _| {}, |attempt| {
+                    began_tx.send(()).unwrap();
+                    let _ = end_rx.recv_timeout(LONG);
+                    Some(install_test_heap(pool, 1, STEP, attempt))
+                });
+            });
+            began_rx.recv_timeout(LONG).unwrap();
+            let second = s.spawn(move || {
+                take_from_pool_maker(
+                    2 * STEP,
+                    false,
+                    || pool.lock().unwrap(),
+                    gate,
+                    None,
+                    |_, _, _| {},
+                    |attempt| Some(install_test_heap(pool, 2, 2 * STEP, attempt)),
+                )
+            });
+            assert!(gate.wait_until_waiting(1, LONG));
+            meanwhile();
+            let got = second.join().unwrap();
+            {
+                let state = gate.state.lock().unwrap();
+                assert_eq!(state.running.len(), 1, "the first is still at it");
+                assert_eq!(state.running[0].1, HEAP - STEP, "what was spoken for is free for others");
+            }
+            end_tx.send(()).unwrap();
+            got
+        })
+    }
+
+    /// A pool whose one heap is full.
+    fn full_pool() -> Mutex<Pool<u32>> {
+        let mut slots = HeapSlots::new(HEAP);
+        slots.cut(0, HEAP, HEAP);
+        let mut pool = Pool::<u32>::new();
+        pool.heaps.push(Some(Heap { heap: 7, slots, empty_since: None, pregrown: false }));
+        Mutex::new(pool)
+    }
+
+    /// As [`put_back`] does it.
+    fn give_back(pool: &Mutex<Pool<u32>>, gate: &MakerGate, at: u64, len: u64) {
+        let run = {
+            let mut pool = pool.lock().unwrap();
+            let slots = &mut pool.heaps[0].as_mut().unwrap().slots;
+            slots.give(at, len);
+            slots.max_free_run()
+        };
+        gate.came(run);
+    }
+
+    #[test]
+    fn room_that_comes_back_ends_a_wait_for_a_heap() {
+        let (pool, gate) = (full_pool(), MakerGate::that(|| true));
+        let (got, waited) = waits_beside_a_maker(&gate, &pool, || {
+            // Too short for the one that waits: nobody is woken for it.
+            give_back(&pool, &gate, 0, STEP);
+            assert_eq!(gate.state.lock().unwrap().came, 0);
+            assert_eq!(gate.smallest.load(Ordering::Relaxed), 2 * STEP);
+            // With the piece beside it, it is long enough.
+            give_back(&pool, &gate, STEP, STEP);
+        });
+        assert!(matches!(got, Some(MakerTaken::Existing(7, 0, 0, _))));
+        assert!(waited < MAKER_WAIT, "{waited:?}");
+    }
+
+    #[test]
+    fn a_heap_that_does_not_come_is_waited_for_a_second() {
+        let (pool, gate) = (full_pool(), MakerGate::that(|| true));
+        let (got, waited) = waits_beside_a_maker(&gate, &pool, || ());
+        assert!(matches!(got, Some(MakerTaken::Created(2, ..))), "it makes its own");
+        assert!(waited >= MAKER_WAIT, "{waited:?}");
+    }
+
+    #[test]
+    fn without_a_waiter_nobody_is_woken() {
+        let gate = MakerGate::that(|| true);
+        gate.came(HEAP);
+        assert_eq!(gate.state.lock().unwrap().came, 0);
+        assert_eq!(gate.smallest.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn cut_waits_are_told() {
+        assert_eq!(format_waits_cut([0, 0]), "");
+        assert_eq!(
+            format_waits_cut([4, 0]),
+            "; since the start 4 of those that waited took room that came back before the heap was there"
+        );
+        assert!(format_waits_cut([4, 1]).ends_with(", 1 made their own after 1000 ms"));
     }
 
     #[test]

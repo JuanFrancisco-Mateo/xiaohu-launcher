@@ -67,6 +67,7 @@ mod nvidia_shaders;
 mod nvprofile;
 mod own_log;
 mod phone_light;
+mod pair_pack;
 #[cfg(windows)]
 mod p1_ops;
 mod pieces;
@@ -92,8 +93,11 @@ mod structure_room;
 mod subrender;
 mod subrender_async;
 mod sunshadow;
+mod sharp_shadows;
+mod screen_textures;
 #[cfg(windows)]
 mod tdr_cmd;
+mod object_room;
 mod texture_room;
 mod test_drive;
 mod aim_range;
@@ -314,6 +318,12 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
+        /// Only make the pairs of mesh and pixel programs this list names (`XIAOHU_PAIR_PACK`),
+        /// and write them to `--out`.
+        #[arg(long, hide = true, value_name = "FILE", requires = "out")]
+        pairs: Option<PathBuf>,
+        #[arg(long, hide = true, value_name = "DIR")]
+        out: Option<PathBuf>,
     },
     /// Compile and cache missing D3D12 host pipelines from earlier runs
     /// (`created-pipelines.bin`) without starting the title.
@@ -1546,6 +1556,7 @@ fn run_cli() -> Result<()> {
         let card = second_queue::Card {
             nvidia: xiaohu_gpu::dxgi::selected_adapter()
                 .is_some_and(|card| card.vendor_id == xiaohu_gpu::hwrt_policy::NVIDIA_VENDOR_ID),
+            radeon: xiaohu_gpu::selected_is_radeon(),
             gtx: name.is_some_and(xiaohu_gpu::gtx::is_gtx_name),
             memory_mb: info.and_then(|info| info.vram_mb).unwrap_or(0),
         };
@@ -1739,6 +1750,8 @@ fn run_cli() -> Result<()> {
             pipelines,
             list,
             jobs,
+            pairs,
+            out,
         } => {
             // `XIAOHU_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
@@ -1747,7 +1760,8 @@ fn run_cli() -> Result<()> {
             {
                 xiaohu_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+            let pairs = pairs.zip(out);
+            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get), pairs)
         }
         Command::Preload {
             game_dir,

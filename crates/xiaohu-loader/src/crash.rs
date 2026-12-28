@@ -213,6 +213,7 @@ pub fn report_crashes() {
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
     }
+    crate::crash_exit::start();
     crate::console_insn::configure();
     crate::console_insn::log_startup_features();
     crate::console_insn::start_stats_thread();

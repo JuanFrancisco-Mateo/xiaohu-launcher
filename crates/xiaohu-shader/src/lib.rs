@@ -74,6 +74,11 @@ pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
 pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
 const BARY_GS_SOURCE: &str = include_str!("emit/bary_gs.rs");
 const RECT_SOURCE: &str = include_str!("emit/rect.rs");
+const PAIR_PACK_SOURCE: &str = include_str!("emit/pair_pack.rs");
+const LINKS_SOURCE: &str = include_str!("emit/bitcode/links.rs");
+/// What makes a pair of programs send halves two in a number (`emit/pair_pack.rs`), by which
+/// the pairs kept on disk tell whether it made them (`xiaohu-gpu` `pair_pack`).
+pub const PAIR_PACK_SOURCES: [&str; 2] = [PAIR_PACK_SOURCE, LINKS_SOURCE];
 
 /// The translator's core sources, by which translations kept on disk tell
 /// whether this translator made them (`xiaohu-gpu` `shader_cache`): a
@@ -96,6 +101,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/d2.rs"),
         include_str!("emit/bitcode/even.rs"),
         include_str!("emit/bitcode/even/every.rs"),
+        include_str!("emit/bitcode/mesh_once.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/closing_count.rs"),
         include_str!("emit/bitcode/opt/dxil_passes.rs"),
@@ -106,6 +112,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/known_bits.rs"),
         include_str!("emit/bitcode/opt/place.rs"),
         include_str!("emit/bitcode/opt/road.rs"),
+        include_str!("emit/bitcode/opt/nests.rs"),
+        include_str!("emit/bitcode/opt/tails.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/direct.rs"),
@@ -155,7 +163,8 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
 /// DXIL validator wrapper, the synthetic geometry shaders `rect_list_gs` and
-/// `barycentric_gs`, the tests in `emit/lower_tests.rs`, and what only looks at a
+/// `barycentric_gs`, the pairs of `emit/pair_pack.rs` (a translation outside one is the same
+/// without it), the tests in `emit/lower_tests.rs`, and what only looks at a
 /// program's code without translating it (`places.rs`, `accesses.rs`).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
@@ -165,6 +174,8 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/host.rs"),
         include_str!("emit/loop_exit_tests.rs"),
         include_str!("emit/lower_tests.rs"),
+        PAIR_PACK_SOURCE,
+        LINKS_SOURCE,
         include_str!("emit/rayquery_tests.rs"),
         include_str!("emit/sampler_tests.rs"),
         RECT_SOURCE,
@@ -201,22 +212,19 @@ pub fn manifest_sources() -> &'static [&'static str] {
             include_str!("emit/by_hash/reflection_cache.rs"),
             include_str!("emit/by_hash/rounded_point_samples.rs"),
             include_str!("emit/by_hash/rules.rs"),
-            // key-kept: new {
             include_str!("emit/by_hash/shadow_atlas.rs"),
-            // key-kept: }
             include_str!("emit/by_hash/stripped_gone.rs"),
             include_str!("emit/by_hash/tile_balance_clamp.rs"),
             include_str!("emit/by_hash/whole.rs"),
             include_str!("emit/by_hash/whole_records.rs"),
-            // key-kept: new {
             include_str!("emit/by_hash/wire_shadows.rs"),
-            // key-kept: }
         ];
         sources()
             .iter()
             .chain(scoped_sources())
             .copied()
             .chain([BARY_GS_SOURCE, RECT_SOURCE])
+            .chain(PAIR_PACK_SOURCES)
             .chain(data)
             .collect()
     });
@@ -244,12 +252,20 @@ pub const SWITCHES: &[&str] = &[
     "VICTORY_AMD_NO_LIVE_QUADS",
     "XIAOHU_AMD_PLACE_VALUES",
     "VICTORY_AMD_PLACE_VALUES",
+    "XIAOHU_AMD_LANE_INDEX",
+    "VICTORY_AMD_LANE_INDEX",
     "XIAOHU_AMD_RQ_LANE_GUARD",
     "VICTORY_AMD_RQ_LANE_GUARD",
     "XIAOHU_AMD_SCALAR_CLAMP",
     "VICTORY_AMD_SCALAR_CLAMP",
     "XIAOHU_AMD_WAVE32_BALLOTS",
     "VICTORY_AMD_WAVE32_BALLOTS",
+    "XIAOHU_AMD_TAILS",
+    "VICTORY_AMD_TAILS",
+    "XIAOHU_AMD_NEST_JOINS",
+    "VICTORY_AMD_NEST_JOINS",
+    "XIAOHU_AMD_WHOLE_WAVES",
+    "VICTORY_AMD_WHOLE_WAVES",
     "XIAOHU_AMD_WAVE32_FALLBACK",
     "VICTORY_AMD_WAVE32_FALLBACK",
     "XIAOHU_AMD_WAVE32_LANE_MASK",
@@ -286,14 +302,14 @@ pub const SWITCHES: &[&str] = &[
     "XIAOHU_LOOP_REPORT",
     "XIAOHU_LOW_LIGHT_HISTORY",
     "VICTORY_LOW_LIGHT_HISTORY",
-    // key-kept: new {
     "XIAOHU_WIRE_SHADOWS",
     "VICTORY_WIRE_SHADOWS",
-    // key-kept: }
     "XIAOHU_MESH_EDGE_FLAGS",
     "XIAOHU_MESH_FOLD",
     "VICTORY_MESH_FOLD",
     "XIAOHU_MESH_FLAT",
+    "XIAOHU_MESH_OUTPUTS_ONCE",
+    "VICTORY_MESH_OUTPUTS_ONCE",
     "XIAOHU_NAN_SCRUB",
     "VICTORY_NAN_SCRUB",
     "XIAOHU_NVIDIA_USER_ZERO",

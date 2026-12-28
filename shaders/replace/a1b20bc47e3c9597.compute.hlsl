@@ -27,6 +27,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "ray_sound.hlsli"
 
 static bool _16615;
 static uint _16702;
@@ -628,7 +629,7 @@ void comp_main()
                     float rq_t = 0.0f;
                     uint rq_contribution = 0u;
                     uint rq_geometry = 0u;
-                    if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                    if ((rq_tmin < rq_tmax) && ray_sound(rq_origin, rq_direction))
                     {
                         uint rq_count = 0u;
                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -797,7 +798,7 @@ void comp_main()
                             float rq_t = 0.0f;
                             uint rq_contribution = 0u;
                             uint rq_geometry = 0u;
-                            if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                            if ((rq_tmin < rq_tmax) && ray_sound(rq_origin, rq_direction))
                             {
                                 uint rq_count = 0u;
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -1231,7 +1232,7 @@ void comp_main()
                                     float rq_t = 0.0f;
                                     uint rq_contribution = 0u;
                                     uint rq_geometry = 0u;
-                                    if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                    if ((rq_tmin < rq_tmax) && ray_sound(rq_origin, rq_direction))
                                     {
                                         uint rq_count = 0u;
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -1397,7 +1398,7 @@ void comp_main()
                                             float rq_t = 0.0f;
                                             uint rq_contribution = 0u;
                                             uint rq_geometry = 0u;
-                                            if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                            if ((rq_tmin < rq_tmax) && ray_sound(rq_origin, rq_direction))
                                             {
                                                 uint rq_count = 0u;
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;

@@ -821,6 +821,7 @@ pub(crate) fn before(
     let mut root_srvs = Vec::new();
     for &(slot, _) in &stage.root_srvs {
         if slot == xiaohu_shader::emit::SLOT_TABLES
+            || slot == crate::shader_replace::SLOT_HEAP_VIEWS
             || slot == xiaohu_shader::emit::SLOT_STRIDES
             || slot == xiaohu_shader::emit::SLOT_SHIFTS
             || slot == xiaohu_shader::emit::SLOT_MEMORY

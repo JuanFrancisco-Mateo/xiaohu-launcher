@@ -73,6 +73,7 @@ use xiaohu_game::hooks::Function;
 use xiaohu_hle::mips::{self as layer, Kind, Range};
 
 mod first_range;
+mod share;
 
 /// The table of the build and where the image is.
 struct At {
@@ -802,8 +803,17 @@ fn held_for_growth(entries: u32, cur: u32, w: u32, end: Option<u32>) -> u32 {
 /// `tex_mip_create_texture_fresh_range_q`, which only it calls: the job's
 /// drops, then its loads, then the count and the job moved to the reading
 /// list, stamped with the reader's issued sequence.
+///
+/// What is due after it may have to wait for the next frame ([`share`]).
 extern "system" fn residency_update(job: u64) -> u64 {
-    let t = at();
+    let (t, began) = (at(), std::time::Instant::now());
+    let seq = begin_job(t, job);
+    // SAFETY: the image of the build the replacements are for, under the title's lock.
+    unsafe { share::begun(t.base, t.g(t.m.globals.jobs_pending), began) };
+    seq
+}
+
+fn begin_job(t: &At, job: u64) -> u64 {
     let job = job as usize;
     let mut counter: i32 = 0;
     // SAFETY: the title's job, its ring and entries, its lists; under the
