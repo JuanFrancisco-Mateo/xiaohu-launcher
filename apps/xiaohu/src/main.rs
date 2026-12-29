@@ -1089,12 +1089,16 @@ unsafe fn apply_play_cli_overrides(
 }
 
 /// Resolves the console profile for `xiaohu play`: explicit CLI flags win over
-/// `VICTORY_MENU_CONSOLE=series-s`, defaulting to `Console::SeriesX`.
+/// `XIAOHU_CONSOLE` / `VICTORY_CONSOLE` (the F1 menu's row), which wins over the
+/// older `VICTORY_MENU_CONSOLE=series-s`, defaulting to `Console::SeriesX`.
 fn resolve_play_console(cli_console: Option<Console>, series_s: bool) -> Console {
     if series_s {
         return Console::SeriesS;
     }
     if let Some(c) = cli_console {
+        return c;
+    }
+    if let Some(c) = resolve_console_from_settings(|k| std::env::var(k).ok()) {
         return c;
     }
     if std::env::var("VICTORY_MENU_CONSOLE")
@@ -1103,6 +1107,19 @@ fn resolve_play_console(cli_console: Option<Console>, series_s: bool) -> Console
         return Console::SeriesS;
     }
     Console::SeriesX
+}
+
+/// `XIAOHU_CONSOLE` / `VICTORY_CONSOLE` as a console model; `None` when unset
+/// or not one of `series-x` / `series-s`.
+fn resolve_console_from_settings(env: impl Fn(&str) -> Option<String>) -> Option<Console> {
+    let raw = env("XIAOHU_CONSOLE")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env("VICTORY_CONSOLE").filter(|v| !v.trim().is_empty()))?;
+    match raw.trim() {
+        v if v.eq_ignore_ascii_case("series-x") => Some(Console::SeriesX),
+        v if v.eq_ignore_ascii_case("series-s") => Some(Console::SeriesS),
+        _ => None,
+    }
 }
 
 /// Locates the title executable for `xiaohu play`.
@@ -2315,6 +2332,19 @@ fn scans_report_a_missing_root_even_when_another_exists() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_console_row_reaches_play() {
+        let none = |_: &str| None;
+        assert_eq!(resolve_console_from_settings(none), None);
+        let set = |k: &'static str, v: &'static str| move |asked: &str| (asked == k).then(|| v.to_owned());
+        assert_eq!(resolve_console_from_settings(set("XIAOHU_CONSOLE", "series-s")), Some(Console::SeriesS));
+        assert_eq!(resolve_console_from_settings(set("XIAOHU_CONSOLE", " Series-X ")), Some(Console::SeriesX));
+        assert_eq!(resolve_console_from_settings(set("VICTORY_CONSOLE", "series-s")), Some(Console::SeriesS));
+        // An empty or unknown word leaves the older switches to decide.
+        assert_eq!(resolve_console_from_settings(set("XIAOHU_CONSOLE", "")), None);
+        assert_eq!(resolve_console_from_settings(set("XIAOHU_CONSOLE", "ps5")), None);
+    }
 
     // Startup changes the environment. Run it in a child with a scratch settings file.
     fn startup_case(test: &str, file: &str, vars: &[(&str, &str)]) {

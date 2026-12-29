@@ -743,6 +743,8 @@
     "setting.camera_suite.label": "Estudio de cámara (experimental)",
     "setting.color_filter.about": "Experimental: la intensidad del tono cálido propio del juego. 100 % es el juego tal cual, 0 % quita el tono. Cambia al instante y no cuesta nada. Aún sin confirmar en el juego. Solo para la versión 1.0.2.1.",
     "setting.color_filter.label": "Filtro de color",
+    "setting.console.about": "El modelo de consola que ve el título: Series X es el de 1440p (como hasta ahora); Series S es el más ligero de 1080p, con memorias más pequeñas y menos cosas dibujadas. Se aplica tras reiniciar.",
+    "setting.console.label": "Consola",
     "setting.console_pace.about": "La consola muestra 30 fotogramas por segundo y el juego hace una vez por fotograma trabajo que apenas se ve. Activado, lo hace 30 veces por segundo con cualquier tasa de fps: la forma fina de las caras, el mantenimiento de la luz guardada (con ray tracing) y el agua fuera de la vista; el mapa de charcos descansa mientras saldría igual. Las caras y la luz cambiante pueden ir un instante por detrás. La ganancia aún no se ha medido. Se aplica tras reiniciar.",
     "setting.console_pace.label": "Ritmo de consola para lo oculto",
     "setting.damage_models_enabled.about": "Modelos de daño de vehículos y objetos.",

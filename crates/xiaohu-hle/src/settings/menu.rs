@@ -281,6 +281,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("texture_detail"),
     Page0Item::Extra("screen_textures"),
     Page0Item::Opt("aniso_16"),
+    Page0Item::Extra("console"),
     Page0Item::Extra("graphics_preset"),
     Page0Item::Extra("performance_preset"),
     Page0Item::Extra("radeon_fast"),

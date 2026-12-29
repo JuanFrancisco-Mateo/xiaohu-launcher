@@ -194,6 +194,19 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         is_toggle: false,
     },
     ExtraDef {
+        key: "console",
+        victory_var: "XIAOHU_CONSOLE",
+        xiaohu_var: Some("VICTORY_CONSOLE"),
+        label_key: "setting.console.label",
+        label_fallback: "Console",
+        about_key: "setting.console.about",
+        about_fallback: "The console model the title sees: Series X is the 1440p one (as before); Series S is the lighter 1080p one, with smaller memory pools and less drawn. Takes effect after a restart.",
+        choices: &[("series_x", "series-x", "Series X"), ("series_s", "series-s", "Series S")],
+        default_idx: 0,
+        live: false,
+        is_toggle: false,
+    },
+    ExtraDef {
         key: "graphics_preset",
         victory_var: "XIAOHU_PRESET_KEY",
         xiaohu_var: Some("VICTORY_PRESET_KEY"),
@@ -10233,7 +10246,7 @@ mod menu_audit_tests {
     fn every_row_that_needs_a_line_has_a_word_for_each_choice() {
         let rows: Vec<&ExtraDef> =
             EXTRAS.iter().filter(|def| !def.live && !READ_FROM_THE_INI.contains(&def.key)).collect();
-        assert_eq!(rows.len(), 22, "a new restart row: does its switch read settings.ini, or the environment alone?");
+        assert_eq!(rows.len(), 23, "a new restart row: does its switch read settings.ini, or the environment alone?");
         for def in rows {
             for (idx, choice) in def.choices.iter().enumerate() {
                 assert!(idx == def.default_idx || !choice.1.is_empty(), "{} = {}", def.key, choice.0);
