@@ -6,6 +6,7 @@
 //! 2. **The converter** (`LONGER`): where a Radeon's own compiler makes more of the program by hand.
 //! 3. **By hand for a Radeon** (`OWN`): the probes' light and the mask of the reflections.
 //! 4. **What no Radeon has run yet** (`TEST`, off): four more programs that trace rays by the converter, and the light of the frames before.
+//! 5. **Rays without boxes** (`NO_BOXES`, off): those of 1. that looked for boxes, too, told not to. The game's structures hold triangles alone.
 //!
 //! **Not by Classic's translator.** It finds the rays in fifteen more programs, and a Radeon's compiler makes up to four tenths less of those than of the
 //! ones by hand. But for the six where that is most it has no corners of the triangle a ray hit, and makes some up whose face looks back along the ray:
@@ -22,6 +23,8 @@ include!(concat!(env!("OUT_DIR"), "/radeon.rs"));
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Careful,
+    /// The same, and its rays look for triangles alone. Only where the first looks for more.
+    Boxless,
     Held,
     Classic,
 }
@@ -66,13 +69,18 @@ fn form(hash: u64, kinds: &[Kind]) -> Option<&'static Ours> {
     FORMS.iter().find(|(kind, own)| own.hash == hash && kinds.contains(kind)).map(|f| &f.1)
 }
 
+/// Program `hash` with the care a Radeon's rays want, `boxless` where it has that form.
+fn careful_form(hash: u64, boxless: bool) -> Option<&'static Ours> {
+    boxless.then(|| form(hash, &[Kind::Boxless])).flatten().or_else(|| form(hash, &[Kind::Careful]))
+}
+
 /// What this card's pack has for program `hash` of `stage`.
 pub(crate) fn chosen(hash: u64, stage: HwStage) -> Chosen {
     if emit::radeon().is_none() || stage != HwStage::Cs {
         return Chosen::Base;
     }
     // (On a card without rays the base's own form, whose rays all miss, is the right one.)
-    let careful = if emit::host_ray_queries() && radeon::has(radeon::CURES) { form(hash, &[Kind::Careful]) } else { None };
+    let careful = if emit::host_ray_queries() && radeon::has(radeon::CURES) { careful_form(hash, radeon::has(radeon::NO_BOXES)) } else { None };
     let by_hand = || careful.or_else(|| ours::of(hash, stage));
     let longer = LONGER.contains(&hash) && radeon::has(radeon::LONGER) || LONGER_RAYS.contains(&hash) && radeon::has(radeon::TEST);
     if longer || hash == ENDLESS && radeon::has(radeon::CURES) {
@@ -91,9 +99,20 @@ mod tests {
     #[test]
     fn every_program_that_traces_has_a_careful_form_and_each_form_is_whole() {
         let careful: BTreeSet<u64> = FORMS.iter().filter(|f| f.0 == Kind::Careful).map(|f| f.1.hash).collect();
-        assert_eq!((careful.len(), FORMS.len()), (64, 68));
+        let boxless: BTreeSet<u64> = FORMS.iter().filter(|f| f.0 == Kind::Boxless).map(|f| f.1.hash).collect();
+        assert_eq!((careful.len(), boxless.len(), FORMS.len()), (64, 53, 64 + 53 + 4));
         assert_eq!(careful, ours::traced());
         assert!(FORMS.iter().all(|f| f.1.binds_what_the_base_does()), "one binds something else than the base's own");
+    }
+
+    #[test]
+    fn a_program_without_boxes_is_another_and_only_when_asked_for() {
+        for hash in ours::traced() {
+            let (usual, boxless) = (form(hash, &[Kind::Careful]).expect("a careful form"), form(hash, &[Kind::Boxless]));
+            assert!(std::ptr::eq(careful_form(hash, false).unwrap(), usual), "{hash:016x}");
+            assert!(std::ptr::eq(careful_form(hash, true).unwrap(), boxless.unwrap_or(usual)), "{hash:016x}");
+            assert!(boxless.is_none_or(|own| own.code != usual.code), "{hash:016x}: the compiler made the same of both");
+        }
     }
 
     #[test]

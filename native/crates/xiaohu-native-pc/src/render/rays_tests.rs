@@ -122,6 +122,32 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert_eq!(r.built(0x1230_0000, is, 100, false), NOWHERE, "memory of somebody else");
 }
 
+/// Where the card notes them, a list finds what those before it have built, and nothing sooner; and else the processor writes as ever.
+#[test]
+fn a_structure_is_noted_where_the_card_builds_it() {
+    let Some((gpu, mut r)) = rays() else { return };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let (a, b, c) = (r.take(4096).unwrap(), r.take(4096).unwrap(), r.take(4096).unwrap());
+    let at = |r: &Rays, of: u64| (of - r.structures.va) / ALIGN * 4;
+    // SAFETY: the mapping of the test's own.
+    let place = |r: &Rays, of: u64| unsafe { ((r.places.cpu + at(r, of) as usize) as *const u32).read_volatile() };
+    assert!(!r.by_card, "no card was seen: nothing is otherwise");
+    let first = r.built(a, is, 5000, false);
+    assert_eq!((place(&r, a), r.noted(a, false)), (first, None));
+    r.by_card = true;
+    let second = r.built(b, is, 5000, false);
+    assert_eq!((place(&r, b), r.noted(b, false)), (NOWHERE, Some((r.places.va + at(&r, b), second))));
+    // Nothing is said of what nobody built, or of what is not ours.
+    assert_eq!([c, c + 256, 0x1230_0000].map(|of| r.noted(of, false)), [None; 3]);
+    gpu.run(|l| note(l, &[r.noted(b, false).unwrap()]));
+    assert_eq!((place(&r, a), place(&r, b)), (first, second));
+    // Made smaller, the smaller one is noted; and one of instances is there for no instance.
+    r.made_small(b, c);
+    assert_eq!((place(&r, c), r.noted(c, false).map(|n| n.1), r.noted(c, true).map(|n| n.1)), (NOWHERE, Some(second), Some(NOWHERE)));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 #[test]
 fn a_structure_is_as_big_as_what_the_card_takes_for_it() {
     let Some((gpu, r)) = rays() else { return };
@@ -289,7 +315,139 @@ fn small_corners_come_out_where_they_were() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// Where nothing is traced the engine still takes memory for structures and gives it back, further up than a short list goes.
+#[test]
+fn a_short_list_of_places_has_nothing_written_behind_it() {
+    assert_eq!([(true, false), (true, true), (false, false)].map(|(on, short)| list_of(on, short)), [32 << 20; 3]);
+    assert_eq!(list_of(false, true), SHORT_LIST);
+    let Some(gpu) = Gpu::get() else { return };
+    let mapper = crate::render::mapper::Mapper::new(&gpu.device).unwrap();
+    TEST_SHORT_LIST.set(true);
+    let [without, with] = [D3D12_RAYTRACING_TIER_1_0.0, super::super::card::rays_of(&gpu.device)].map(|tier| Rays::on_a_card(&gpu.device, &mapper, tier, None).expect("structures for rays"));
+    TEST_SHORT_LIST.set(false);
+    assert_eq!((without.places.bytes, without.places().1[2]), (SHORT_LIST, 16_384));
+    assert_eq!(with.places.bytes, list_of(with.on(), true));
+    let is = Built { flags: 0, sum: 1, small: false };
+    let stretch = without.take_stretch(16 << 20).unwrap();
+    for at in [0, 8 << 20, (16 << 20) - 1024] {
+        assert!(without.piece(stretch + at, 1024));
+        without.built(stretch + at, is, 0, false);
+        without.given_back(stretch + at, "");
+    }
+    (0..=super::super::field::FRAMES).for_each(|_| without.frame());
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// A normal as it is kept, told back as the programs do (`rt_vertices` in `shaders/replace`).
+fn told_back(word: u32) -> [f32; 3] {
+    let [x, y] = [word as i16, (word >> 16) as i16].map(|n| f32::from(n) / 32767.0);
+    let z = 1.0 - x.abs() - y.abs();
+    let sign = |n: f32| if n >= 0.0 { 1.0 } else { -1.0 };
+    let n = if z < 0.0 { [(1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y), z] } else { [x, y, z] };
+    let long = n.iter().map(|n| n * n).sum::<f32>().sqrt();
+    n.map(|n| n / long)
+}
+
+#[test]
+fn a_triangle_keeps_which_way_it_looks_in_four_bytes() {
+    let Some((gpu, r)) = rays() else { return };
+    // Along each axis exactly; one without area, two whose corners lie in a row or are no numbers: none; and many that look anywhere.
+    let mut all = vec![
+        [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]],
+        [[5.0, 5.0, 5.0], [5.0, 7.0, 5.0], [5.0, 5.0, 8.0]],
+        [[2.0, 2.0, 2.0]; 3],
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+        [[0.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0], [0.0, 1.0, 0.0]],
+    ];
+    let mut seed = 3;
+    all.extend((0..200).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| (chance(&mut seed) % 20_000) as f32 / 100.0 - 100.0))));
+    let bytes: Vec<u8> = all.iter().flatten().flatten().flat_map(|f| f.to_bits().to_le_bytes()).collect();
+    // The second of two geometries, behind seven triangles of the first; moved, and one axis turned round, which turns every triangle round.
+    for (turned, sign) in [(1.0f32, 1.0f32), (-1.0, -1.0)] {
+        let rows = [1.0, 0.0, 0.0, 30.0, 0.0, 1.0, 0.0, -4.0, 0.0, 0.0, turned, 9.0].map(f32::to_bits);
+        let (here, first) = (all.len() as u32, 7);
+        let mut words = rows.to_vec();
+        words.extend([here, first, 1, 2, FLOATS_3, 12, 0, 3 * here, 0, 0, 0, first + here]);
+        let out = 5 + (first + here) as usize;
+        assert_eq!(beside_of(true, 2, u64::from(first + here)), 4 * out as u64);
+        let got = run(&gpu, &r, Program::Normals, &bytes, &words, here.div_ceil(64), out);
+        // (The first geometry writes the nought in front and how many there are.)
+        assert_eq!(got[..12], [0, 0, 0, first, first + here, 0, 0, 0, 0, 0, 0, 0]);
+        let got = &got[12..];
+        if turned > 0.0 {
+            assert_eq!(got[..3], [0, 0x7fff_7fff, 0x7fff]);
+        }
+        assert_eq!(got[3..6], [0x8000_8000; 3]);
+        for (&word, v) in got.iter().zip(&all).skip(6) {
+            let v = v.map(|[x, y, z]| [x, y, z * turned].map(f64::from));
+            let [a, b] = [1, 2].map(|c: usize| std::array::from_fn::<f64, 3, _>(|i| v[c][i] - v[0][i]));
+            let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+            let long = n.iter().map(|n| n * n).sum::<f64>().sqrt();
+            if long < 100.0 {
+                continue;
+            }
+            let off = told_back(word).iter().zip(n).map(|(&got, want)| (f64::from(got) - want / long).powi(2)).sum::<f64>().sqrt();
+            // (A fiftieth of a degree. What the two numbers lose is a two hundred and fiftieth at the most, the rest is for the corners' own rounding.)
+            assert!(off < 3.5e-4, "{word:#x} for {v:?}, {sign}: off by {off}");
+        }
+    }
+    // One that knows corners alone finds no geometries there.
+    let first = [0u32; 12].into_iter().chain([1, 0, 0, 1, FLOATS_3, 12, 0, 3, 0, 0, 0, 1]).collect::<Vec<_>>();
+    assert_eq!(run(&gpu, &r, Program::Normals, &bytes, &first, 1, 5), [0, 1, 0, 1, 0x8000_8000], "all of it lies in one point");
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn normals_take_a_ninth_of_the_room_of_corners() {
+    assert_eq!([beside_of(false, 1, 0), beside_of(true, 1, 0)], [12, 16]);
+    assert_eq!([beside_of(false, 3, 1000), beside_of(true, 3, 1000)], [36_020, 4024]);
+}
+
 /// A pass before the first build is left out on a Radeon alone, and never where nothing will be built.
+#[test]
+fn structures_of_instances_are_built_as_the_switch_says() {
+    assert_eq!([None, Some("0"), Some(" 1 "), Some("2"), Some("what")].map(Tops::said), [Tops::Traced, Tops::Traced, Tops::Asked, Tops::Between, Tops::Traced]);
+    let of = |flags| [Tops::Traced, Tops::Asked, Tops::Between].map(|t| t.flags(flags));
+    assert_eq!(of(FAST_BUILD | ALLOW_UPDATE), [FAST_TRACE | ALLOW_UPDATE, FAST_BUILD | ALLOW_UPDATE, ALLOW_UPDATE]);
+    // (Only what the engine wants fast to build is touched, and never are both asked for: Direct3D takes one of them.)
+    assert_eq!(of(FAST_TRACE), [FAST_TRACE; 3]);
+    assert_eq!(of(0), [0; 3]);
+}
+
+#[test]
+fn builds_wait_as_the_switch_says_and_an_rx_6000_has_nothing_beside_them() {
+    let of = |value| [None, Some(Radeon::Rdna2), Some(Radeon::Later)].map(|radeon| Waits::said(value, radeon));
+    assert_eq!([of(None), of(Some("0")), of(Some("what"))], [[Waits::All; 3]; 3]);
+    assert_eq!(of(Some(" 1")), [Waits::Own; 3]);
+    assert_eq!(of(Some("2")), [Waits::Beside, Waits::Own, Waits::Beside]);
+}
+
+/// What Direct3D takes: each stage does one of the accesses, and each access is one of the stages'. (Its table, as far as these go.)
+#[test]
+fn the_waits_of_builds_are_such_as_direct3d_takes() {
+    let (written, read) = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0, D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0);
+    let (from, to) = (D3D12_BARRIER_ACCESS_COPY_SOURCE.0, D3D12_BARRIER_ACCESS_COPY_DEST.0);
+    let (structure, made) = (D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0);
+    let may = [
+        (D3D12_BARRIER_SYNC_COMPUTE_SHADING.0, written | read | structure | made),
+        (D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0, read | structure | made),
+        (D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0, structure | made),
+        (D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0, written | structure),
+        (D3D12_BARRIER_SYNC_COPY.0, from | to),
+    ];
+    for place in [Place::Unpacked, Place::Row, Place::Done] {
+        for (sync, access) in place.between() {
+            let of = may.iter().filter(|(stage, _)| sync.0 & stage != 0);
+            assert_eq!(of.clone().fold(0, |all, (stage, _)| all | stage), sync.0, "{place:?}: a stage without a rule here");
+            assert!(of.clone().all(|(_, may)| access.0 & may != 0), "{place:?}: a stage that does none of it");
+            assert_eq!(of.fold(access.0, |left, (_, may)| left & !may), 0, "{place:?}: an access of no stage");
+        }
+    }
+}
+
 #[test]
 fn only_a_radeon_with_rays_waits_for_a_first_build() {
     let Some(gpu) = Gpu::get() else { return };

@@ -143,6 +143,34 @@ pub(crate) fn anywhere() {
     }
 }
 
+/// With fewer fast cores than this a frame's long jobs would stand in line for them while slow ones idle.
+const ENOUGH: usize = 6;
+
+/// Windows' names of the fast processors, where this PC has two kinds and enough of the fast; none elsewhere.
+pub(crate) fn fast() -> &'static [u32] {
+    use xiaohu_native_core::processors::{fast_cores, fast_ones};
+    static FAST: OnceLock<Vec<u32>> = OnceLock::new();
+    FAST.get_or_init(|| if crate::panels::on_wine() || fast_cores() < ENOUGH { Vec::new() } else { fast_ones() })
+}
+
+/// The thread that has this works on the fast processors, until it lets go of it.
+pub(crate) struct OnFast(std::marker::PhantomData<*const ()>);
+
+/// The calling thread works on the fast processors from now on: a wish, as in [`keep`]. None where [`fast`] has none, or Windows does not take it.
+pub(crate) fn on_fast() -> Option<OnFast> {
+    let there = fast();
+    // SAFETY: a wish for this thread, with names Windows gave.
+    let done = !there.is_empty() && unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), there.as_ptr(), there.len() as u32) } != 0;
+    done.then_some(OnFast(std::marker::PhantomData))
+}
+
+impl Drop for OnFast {
+    fn drop(&mut self) {
+        // SAFETY: this thread's own wish is taken back; what the process keeps to goes on.
+        unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), std::ptr::null(), 0) };
+    }
+}
+
 /// Where work may lie that nobody waits for: the slower cores of a processor with two kinds, if there are four or more; else the last quarter of twelve
 /// processors and more, whole cores of them. With fewer nowhere. `all`: Windows' names in their order, each with its kind (the higher the faster).
 fn aside_of(all: &[(u32, u8)]) -> Vec<u32> {
@@ -263,6 +291,27 @@ mod tests {
         // (On a processor of one piece both change nothing.)
         keep(false);
         anywhere();
+    }
+
+    #[test]
+    fn a_thread_is_on_the_fast_cores_only_while_it_wants_to() {
+        use windows_sys::Win32::System::Threading::GetThreadSelectedCpuSets;
+        if crate::panels::on_wine() {
+            assert!(on_fast().is_none());
+            return;
+        }
+        let wishes = || {
+            let (mut now, mut many) = ([0u32; 1024], 0u32);
+            // SAFETY: a plain question about this thread, with room for the answer.
+            assert!(unsafe { GetThreadSelectedCpuSets(GetCurrentThread(), now.as_mut_ptr(), now.len() as u32, &mut many) } != 0);
+            now[..many as usize].iter().copied().collect::<BTreeSet<_>>()
+        };
+        let there = on_fast();
+        // (With one kind of core there is nothing to wish for.)
+        assert_eq!(there.is_some(), !fast().is_empty());
+        assert_eq!(wishes(), fast().iter().copied().collect());
+        drop(there);
+        assert!(wishes().is_empty());
     }
 
     #[test]

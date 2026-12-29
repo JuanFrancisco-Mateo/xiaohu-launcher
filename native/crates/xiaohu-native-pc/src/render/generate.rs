@@ -262,6 +262,16 @@ pub(crate) fn is_kept_when_full() -> bool {
     super::guard::keeps_generated()
 }
 
+/// Reserves card memory for frame generation from the start (F1 choice, off by default).
+pub(crate) fn keep_room(on: bool) {
+    super::guard::keep_room(on);
+}
+
+#[cfg(test)]
+pub(crate) fn keeps_room() -> bool {
+    super::guard::keeps_room()
+}
+
 /// Notes a confirmed player choice of `frame_generation` in F1 (`0`: off, `> 0`: 2x..6x).
 pub(crate) fn player_chose(count: u32) {
     super::guard::player_chose_fg(count);
@@ -407,6 +417,23 @@ pub(crate) fn times_to_be() -> u32 {
         () if !known => asked,
         () => allowed(asked, who, number, &answers).unwrap_or(0),
     }
+}
+
+/// Who is planned to generate frames, how many to each engine frame (`1` = 2x), and whether Streamline owns the swap chain.
+pub(super) fn planned() -> Option<(Generator, u32, bool)> {
+    let (asked, number, answers) = (ASKED.load(Relaxed), WHO.load(Relaxed), answers());
+    if asked == 0 || super::upscaler::will_be_own() {
+        return None;
+    }
+    let sl = super::streamline::live() || super::streamline::has_reflex();
+    let who = chosen(asked, number, Can::of(&answers), by_count());
+    let known = OFFERED.iter().any(|o| o.get().is_some());
+    let each = match () {
+        () if sl && who == Generator::Dlss => super::streamline::most().map_or(asked, |most| asked.min(most)),
+        () if !known => asked,
+        () => allowed(asked, who, number, &answers).unwrap_or(0),
+    };
+    (each > 0).then_some((who, each, sl && who == Generator::Dlss))
 }
 
 /// How many Streamline is to make to each frame, where it is the one who does ([`super::streamline`]).

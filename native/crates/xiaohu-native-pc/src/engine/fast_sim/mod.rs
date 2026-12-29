@@ -3,10 +3,15 @@
 //! All offsets, function signatures and object layouts below are for this image only.
 //! The first thread prepares every change before the engine runs. A mismatch leaves
 //! every site alone. Once writes begin, an error must abort startup (start::begin).
+//!
+//! `XIAOHU_NATIVE_PC_WORLD_JOBS=1` ([`WORLD_JOBS`]) takes [`simulation`] alone: the engine's own jobs in fewer steps, with the same result. Nothing moves less
+//! often by it. `XIAOHU_NATIVE_FAST_SIM=1` has [`entity_rates`] with it, which lets people, cars and effects far away or out of sight move less often.
 mod entity_rates;
 mod simulation;
 
 use std::sync::atomic::AtomicUsize;
+
+use super::parts::WORLD_JOBS;
 
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -42,6 +47,11 @@ fn enabled(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// What goes in: nothing, or the jobs, and whether the rates with them.
+fn asked(all: bool, jobs: bool) -> Option<bool> {
+    (all || jobs).then_some(all)
+}
+
 /// All ranges must belong to mapped, readable code. No concurrent patchers.
 unsafe fn validate(sites: &mut [(usize, &[u8], &str)]) -> Result<(), String> {
     sites.sort_unstable_by_key(|s| s.0);
@@ -66,13 +76,16 @@ unsafe fn same(base: usize, start: usize, end: usize, expected: &str) -> bool {
 }
 
 impl Plan {
-    unsafe fn prepare(base: usize) -> Result<Self, String> {
+    /// `rates`: also what makes things move less often.
+    unsafe fn prepare(base: usize, rates: bool) -> Result<Self, String> {
         let mut plan = Plan::default();
         // SAFETY: install checked the build. Modules only populate the plan and their
         // private state here, and have no callers until all hooks have been placed.
         unsafe {
             simulation::prepare(base, &mut plan)?;
-            entity_rates::prepare(base, &mut plan)?;
+            if rates {
+                entity_rates::prepare(base, &mut plan)?;
+            }
         }
         let mut sites = Vec::new();
         for call in &plan.calls {
@@ -135,17 +148,27 @@ impl Plan {
 /// # Safety
 /// Called once on the first thread with the verified Native image, before the engine runs.
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
-    if !enabled(std::env::var("XIAOHU_NATIVE_FAST_SIM").ok().as_deref()) {
+    let jobs = WORLD_JOBS.wanted();
+    let Some(rates) = asked(enabled(std::env::var("XIAOHU_NATIVE_FAST_SIM").ok().as_deref()), jobs) else {
         return Ok(());
-    }
+    };
     if crate::title::BUILD != BUILD {
         tracing::warn!("fast simulation: unsupported build, left off");
         return Ok(());
     }
-    match unsafe { Plan::prepare(base) } {
-        Ok(plan) => unsafe { plan.apply() },
+    match unsafe { Plan::prepare(base, rates) } {
+        Ok(plan) => {
+            unsafe { plan.apply() }?;
+            if jobs {
+                WORLD_JOBS.is_there("the world's own jobs take fewer steps");
+            }
+            Ok(())
+        }
         Err(reason) => {
             tracing::warn!(%reason, "fast simulation: left off");
+            if jobs {
+                WORLD_JOBS.is_not(&reason);
+            }
             Ok(())
         }
     }
@@ -168,6 +191,13 @@ mod tests {
             assert!(!enabled(value));
         }
         assert!(enabled(Some("1")));
+    }
+
+    #[test]
+    fn the_jobs_alone_never_bring_the_rates_with_them() {
+        assert_eq!(asked(false, false), None);
+        assert_eq!(asked(false, true), Some(false));
+        assert_eq!([asked(true, false), asked(true, true)], [Some(true); 2]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 # The programs an NVIDIA card's pack has beside its others (`crates/xiaohu-native-pack/src/nvidia.rs`), a line each:
 #   <group> <hash>.<stage> <word> <what is built of it> ..
-# group: ground, boned, leaves: a source of this folder that stands in the place of the translation while the group's switch is on.
+# group: ground, boned, leaves, rays: a source of this folder that stands in the place of the translation while the group's switch is on.
+#        fog: the same, for programs with an older source here too (`rest`): the source is <hash>-march.<stage>.hlsl.
 #        rest: a source of this folder, for its wide build alone, where the engine runs the translation.
 #        base: a source of ../replace the engine runs by itself. same: one of ../replace of which it runs the translation.
 #        light, surface: written anew, a source of this folder that binds what the translation does and stands in its place while the group's
@@ -62,3 +63,8 @@ same ecbdc68c0c21db6f.compute - wide
 light 731a39171b568298.compute =7d861062889a77cf
 light 2f03a2df10503cef.compute =262d988e35347c52
 light 5c6224a6bc3a4066.compute =26d9d6d93414a1d9
+rays 2809db6c31de483d.compute -
+rays 9d1d228b02e56a96.compute -
+rays b1317a69b11072be.compute -
+fog 8bbcbda6008eaa37-march.compute -
+fog 915ed81ea580a276-march.compute -

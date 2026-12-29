@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
 use crate::system::{self, Game};
-use crate::{achievements, advice, engine, impulse, panels, player, render, rows, scale, scene, script_watch, scripthook, session, settings, title};
+use crate::{achievements, advice, engine, impulse, panels, player, rate_probe, render, rows, scale, scene, script_watch, scripthook, session, settings, title};
 
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.
@@ -180,12 +180,13 @@ fn set_up() -> Result<Option<usize>, String> {
     at.own = player::begins(&at.data, &at.game)?;
     render::begins_again(&places);
     render::streamline::remembers_in(&places.pipelines);
-    // (Libraries of others are not loaded, from no folder. What came with an overlay is looked for all the same.)
+    // (Libraries of others are not loaded, from no folder, but the player's VISE at the very end if they ask for it. What came with an overlay is looked for all the same.)
     system::file_reads::look();
     let image = xiaohu_native_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
     // SAFETY: the program of this build, and nothing of it has run.
     unsafe { xiaohu_native_input::look_for_others(base) };
+    panels::before_settings(&at.data.join("settings.ini"));
     settings::load(at.data.join("settings.ini"));
     rows::begins(base, image.info().size_of_image as usize);
     xiaohu_native_core::i18n::initialize(None);
@@ -222,6 +223,8 @@ fn set_up() -> Result<Option<usize>, String> {
         scripthook::install(title::BUILD, base);
         script_watch::install();
         impulse::install();
+        // (Only with `XIAOHU_NATIVE_RATE_PROBE`: a test's.)
+        rate_probe::install();
     }
     let libraries = system::libraries();
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();
@@ -230,7 +233,10 @@ fn set_up() -> Result<Option<usize>, String> {
     tracing::info!("everything is in place; the game begins");
     xiaohu_native_core::logging::write_behind();
     // SAFETY: all that the program and its libraries ask for is filled in.
-    unsafe { image.enter(libraries, || {}) }.map(Some).map_err(said)
+    let entry = unsafe { image.enter(libraries, || {}) }.map_err(said)?;
+    // (Off by itself: docs/VISE.md. Behind everything of ours, and before the game's first instruction.)
+    crate::vise::start(&at.program, &at.game, base, image.info());
+    Ok(Some(entry))
 }
 
 /// What a crash leaves behind for whoever looks for its cause.

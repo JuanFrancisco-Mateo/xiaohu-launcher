@@ -112,6 +112,27 @@ pub(super) fn more() -> bool {
     *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_LONG_FRAME_MORE"))
 }
 
+/// `XIAOHU_NATIVE_PC_LONG_FRAME_ALL=1` (off by default): also a frame that only sticks out ([`sticks_out`]) has a line. The slowest of 100 are nearly all of
+/// that kind: 5 to 15 ms over their neighbours, too short for [`FELT`], and half of them too many for [`TOLD`].
+fn all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_LONG_FRAME_ALL");
+        if on {
+            tracing::info!("PC renderer: each frame that sticks out has a line of its own, {ALL_MOST} at the most (XIAOHU_NATIVE_PC_LONG_FRAME_ALL=1)");
+        }
+        on
+    })
+}
+
+/// So many lines more than usual a run may have for [`all`].
+const ALL_MOST: u64 = 3000;
+
+/// Whether a frame took a quarter longer than usual, and 4 ms at the least. (Nobody knows, if nobody knows what is usual.)
+fn sticks_out(took: Duration, usual: Duration) -> bool {
+    !usual.is_zero() && took > (usual * 5 / 4).max(usual + Duration::from_millis(4))
+}
+
 /// Records an extra log-only timing when [`more`] is enabled.
 pub(super) fn extra(kind: Extra, time: Duration) {
     if !more() {
@@ -182,6 +203,8 @@ pub(super) struct Slow {
     before: Sums,
     extra_before: ExtraSums,
     longest: Vec<Long>,
+    /// How many lines there were for frames that only stick out.
+    stuck_out: u64,
 }
 
 /// From when on a frame is one a player feels, when one usually takes `usual`.
@@ -217,15 +240,19 @@ impl Slow {
         } else {
             ([Duration::ZERO; EXTRA_NAMES.len()], [[0; 2]; EXTRA_NAMES.len()])
         };
+        // (Whoever does not ask for it has what there always was.)
+        let small = took <= FELT && all() && self.stuck_out < ALL_MOST && sticks_out(took, usual);
+        self.stuck_out += u64::from(small);
+        let line = || went_to(number, took, usual, &longest, &of, &extra_longest, &extra_of, more);
         if !is_long(took, usual) {
-            return None;
+            return small.then(line);
         }
         let at = self.longest.partition_point(|l| l.took >= took);
         if at < TOLD {
             self.longest.insert(at, Long { number, took, over: SystemTime::now(), of });
             self.longest.truncate(TOLD);
         }
-        (took > FELT).then(|| went_to(number, took, usual, &longest, &of, &extra_longest, &extra_of, more))
+        (took > FELT || small).then(line)
     }
 
     /// The longest since the last call, one a line.
@@ -367,6 +394,21 @@ mod tests {
         // At many frames a second half as much again is still little.
         assert!(!is_long(ms(10), ms(5)) && is_long(ms(12), ms(5)));
         assert!(!is_long(ms(900), Duration::ZERO));
+    }
+
+    #[test]
+    fn a_frame_that_only_sticks_out_has_no_line_unless_somebody_asks() {
+        let ms = Duration::from_millis;
+        assert!(!sticks_out(ms(25), ms(20)) && sticks_out(ms(26), ms(20)));
+        // At many frames a second a quarter more is nothing.
+        assert!(!sticks_out(ms(9), ms(5)) && sticks_out(ms(10), ms(5)));
+        assert!(!sticks_out(ms(900), Duration::ZERO));
+        if std::env::var_os("XIAOHU_NATIVE_PC_LONG_FRAME_ALL").is_none() {
+            assert!(!all());
+            let mut slow = Slow::default();
+            assert!(slow.frame(1, ms(27), ms(20)).is_none() && slow.frame(2, ms(45), ms(20)).is_none());
+            assert_eq!(slow.stuck_out, 0);
+        }
     }
 
     #[test]

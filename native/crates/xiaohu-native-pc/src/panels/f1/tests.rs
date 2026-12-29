@@ -424,7 +424,43 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
         base::begin::rows(&file);
         assert!(!crate::render::generate::is_kept_when_full());
     }
-    for key in ["advice.fg_memory.head", "advice.fg_memory.rests", "look.start.fg_keep_full.label", "look.start.fg_keep_full.about"] {
+    if std::env::var_os("XIAOHU_NATIVE_FG_ROOM").is_none() {
+        let fg_room = extra::start("fg_room").unwrap();
+        assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(fg_room)).is_none());
+        assert!(!crate::render::generate::keeps_room());
+        extra::set(state().as_mut().unwrap(), fg_room, 1);
+        assert!(crate::render::generate::keeps_room() && menus().contains("fg_room = 1"), "{}", menus());
+        crate::render::generate::keep_room(false);
+        base::begin::rows(&file);
+        assert!(crate::render::generate::keeps_room());
+        extra::set(state().as_mut().unwrap(), fg_room, 0);
+        base::begin::rows(&file);
+        assert!(!crate::render::generate::keeps_room());
+    }
+    // "60 fps" and the two rows it takes with it: off by themselves, one line each in the menu's file, and no other row is written.
+    if ["XIAOHU_NATIVE_FPS60", "XIAOHU_NATIVE_OPTIMISED", "XIAOHU_NATIVE_REFLEX_OWN_LEAD"].iter().all(|v| std::env::var_os(v).is_none()) {
+        for key in ["fps60", "optimised", "reflex_own_lead"] {
+            let row = extra::start(key).unwrap();
+            // ("60 fps" is for some cards alone, and says so on the others.)
+            let works = base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(row)).is_none();
+            assert_eq!(works, key != "fps60" || base::begin::sixty_fits(), "{key}");
+            assert_eq!((extra::current(state().as_ref().unwrap(), row), extra::fixed(row)), (0, false), "{key}");
+            let before = (menus(), kept());
+            if key == "optimised" {
+                extra::set(state().as_mut().unwrap(), row, 2);
+                assert!(menus().contains("optimised = 2") && extra::current(state().as_ref().unwrap(), row) == 2);
+            }
+            extra::set(state().as_mut().unwrap(), row, 1);
+            assert!(menus().contains(&format!("{key} = 1")) && kept() == before.1, "{}", menus());
+            assert_eq!(extra::current(state().as_ref().unwrap(), row), 1, "{key}");
+            extra::set(state().as_mut().unwrap(), row, 0);
+            assert_eq!((menus(), kept()), before, "{key}");
+        }
+    }
+    for key in ["look.start.fps60.label", "look.start.fps60.about", "look.start.optimised.about", "look.start.reflex_own_lead.about", "advice.fps60.card", "menu.choice.optimised_all", "menu.choice.optimised_small"] {
+        assert!(i18n::lookup(key).is_some(), "{key}");
+    }
+    for key in ["advice.fg_memory.head", "advice.fg_memory.rests", "look.start.fg_keep_full.label", "look.start.fg_keep_full.about", "look.start.fg_room.label", "look.start.fg_room.about"] {
         assert!(i18n::lookup(key).is_some(), "{key}");
     }
     // The language of its texts is chosen in it, and kept.

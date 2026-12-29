@@ -21,6 +21,51 @@ use super::slow::{self, On};
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
 
+/// Also flush recent pipeline recency at 60 s and on clean exit (`XIAOHU_NATIVE_DRAWN_FLUSH=1`, off by default),
+/// so pipelines drawn near the player's last save/exit move to the front of `drawn.bin` on the next start.
+fn flush_drawn_lately() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_DRAWN_FLUSH");
+        if on {
+            tracing::info!("PC renderer: recently drawn pipelines are also noted at 60 s and on clean exit (XIAOHU_NATIVE_DRAWN_FLUSH=1)");
+        }
+        on
+    });
+    *ON
+}
+
+fn lately_window(now: u32, last_noted: u32, flush_on: bool) -> Option<u32> {
+    const FIRST: u32 = LATELY / 2;
+    if now.is_multiple_of(LATELY) {
+        Some(now.saturating_sub(LATELY))
+    } else if flush_on && now == FIRST && last_noted < FIRST {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod drawn_flush_tests {
+    use super::{LATELY, flush_drawn_lately, lately_window};
+
+    #[test]
+    fn drawn_flush_is_off_by_default_and_adds_first_minute_tick() {
+        if std::env::var_os("XIAOHU_NATIVE_DRAWN_FLUSH").is_none() {
+            assert!(!flush_drawn_lately());
+        }
+        // OFF matches stock: only multiples of LATELY (120).
+        assert_eq!(lately_window(60, 0, false), None);
+        assert_eq!(lately_window(120, 0, false), Some(0));
+        assert_eq!(lately_window(240, 120, false), Some(120));
+        // ON also notes once at 60 s so short runs record recency, without repeating if already noted.
+        assert_eq!(lately_window(59, 0, true), None);
+        assert_eq!(lately_window(60, 0, true), Some(1));
+        assert_eq!(lately_window(60, 60, true), None);
+        assert_eq!(lately_window(LATELY, 60, true), Some(0));
+    }
+}
+
 /// How many of the pipelines this PC drew with a start makes, where so many may stay ([`super::pipelines::kept_with`]): three quarters. The rest of the room
 /// is for what is new. `XIAOHU_NATIVE_PC_RENDER_START_MOST=1`: a PC with 32 GB or more leaves only a sixteenth, by another project's word: one that had drawn with 6,661 left 517 of them out, and in play each came from disk while a frame waited
 /// for it, up to 17 of them behind each other. One with less memory leaves a quarter: each takes 0.3 to 0.5 MB of it.
@@ -61,6 +106,65 @@ fn full_at_start() -> bool {
         on
     });
     *ON
+}
+
+/// Slots kept free for [`Programs::mirrors`] when [`complete_at_start`] fills the preload cap (266 to 272 mirror pipelines in `usual` + `before`).
+const MIRROR_RESERVE: usize = 288;
+/// Speculative `usual` ceiling under [`complete_at_start`]: fills a 4,096 cap up to 3,808 without bloating 8,192+ caps past stock's 6,144.
+const USUAL_COMPLETE_MOST: usize = 6_144;
+
+/// Fill the preload cap while keeping [`MIRROR_RESERVE`] slots for mirrors, apply it to `usual` for first runs too, and fall back to
+/// `usual`'s neighbour table when a draw misses (`XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE=1`, off by default).
+pub(super) fn complete_at_start() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE");
+        if on {
+            tracing::info!(
+                "PC renderer: a start fills the pipeline room (keeping {} for mirrors) and fetches usual neighbours on a miss (XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE=1)",
+                MIRROR_RESERVE
+            );
+        }
+        on
+    });
+    *ON
+}
+
+fn mirrors_ahead_on() -> bool {
+    crate::system::ram::on("XIAOHU_NATIVE_PC_RENDER_MIRRORS_AHEAD")
+}
+
+fn ahead_limit(
+    most: usize,
+    complete: bool,
+    full: bool,
+    mirrors_on: bool,
+    much_memory: impl FnOnce() -> bool,
+    nearly_all: impl FnOnce() -> bool,
+) -> usize {
+    if complete {
+        let reserve = if mirrors_on && most > MIRROR_RESERVE { MIRROR_RESERVE } else { 0 };
+        if most <= super::pipelines::KEPT || much_memory() {
+            most - reserve
+        } else {
+            at_start(most, false)
+        }
+    } else {
+        at_start_of(most, full, nearly_all)
+    }
+}
+
+fn usual_limit(most: usize, complete: bool, mirrors_on: bool, nearly_all: impl FnOnce() -> bool) -> usize {
+    if complete {
+        let reserve = if mirrors_on && most > MIRROR_RESERVE { MIRROR_RESERVE } else { 0 };
+        (most - reserve).min(USUAL_COMPLETE_MOST)
+    } else {
+        at_start(most, nearly_all())
+    }
+}
+
+fn usual_beside() -> &'static super::ahead::Beside {
+    static ALL: LazyLock<super::ahead::Beside> = LazyLock::new(|| super::ahead::Beside::of(super::usual::all().to_vec()));
+    &ALL
 }
 
 /// What the engine's object stands for.
@@ -106,6 +210,8 @@ pub(crate) struct Programs {
     wait: Duration,
     /// The list of what is drawn with, for the next start.
     drawn: Option<Drawn>,
+    /// Last turn whose recency list was written to `drawn`.
+    last_lately: AtomicU32,
     /// Those a draw waited for, whose neighbours nobody has looked up yet ([`Self::work_beside`]).
     lone: (Mutex<VecDeque<Wanted>>, Condvar),
     pub(crate) counts: Counts,
@@ -164,7 +270,7 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, drawn: None, lone: Default::default(), counts: Counts::default(), failed: Mutex::default(), over: Mutex::default() }
+        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, drawn: None, last_lately: AtomicU32::new(0), lone: Default::default(), counts: Counts::default(), failed: Mutex::default(), over: Mutex::default() }
     }
 
     /// With the raw forms of `pack`.
@@ -179,13 +285,15 @@ impl Programs {
 
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
-        before.iter().take(at_start_of(self.pipelines.most(), full_at_start(), nearly_all)).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        let limit = ahead_limit(self.pipelines.most(), complete_at_start(), full_at_start(), mirrors_ahead_on(), super::pipelines::much_memory, nearly_all);
+        before.iter().take(limit).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
     }
 
     /// Makes what runs usually draw with ([`super::usual`]), as far as the room of [`Self::ahead`] goes, behind the `before` of this PC's own runs.
     /// How many that are, and how many of the list had none on disk or no room any more. `ram`: what the PC has.
     pub(crate) fn usual(&self, before: &[Wanted], ram: Option<crate::system::ram::Ram>) -> [usize; 3] {
-        let room = at_start(self.pipelines.most(), nearly_all()).saturating_sub(before.len()).min(super::usual::room(ram));
+        let limit = usual_limit(self.pipelines.most(), complete_at_start(), mirrors_ahead_on(), nearly_all);
+        let room = limit.saturating_sub(before.len()).min(super::usual::room(ram));
         let mut all = super::usual::wanted(before);
         let listed = all.len();
         // (One that is not on disk would be compiled beside the game. That is for the step before play.)
@@ -202,7 +310,7 @@ impl Programs {
     /// 6 to 29 ms from disk (29 Dec 2026). The list of [`super::usual`] has them far behind what every run draws with, where a start has no room any more. They
     /// are known by the names of their programs, which are there once the engine has made its pipelines ([`super::purpose::met`]).
     pub(crate) fn mirrors(&self, before: &[Wanted], ram: Option<crate::system::ram::Ram>) -> usize {
-        if !crate::system::ram::on("XIAOHU_NATIVE_PC_RENDER_MIRRORS_AHEAD") {
+        if !mirrors_ahead_on() {
             return 0;
         }
         let s = self.pipelines.stats();
@@ -231,10 +339,31 @@ impl Programs {
     pub(crate) unsafe fn turn(&self, through: &dyn Fn(Instant) -> bool) {
         // SAFETY: the caller's.
         let now = unsafe { self.pipelines.turn(through) };
-        if now.is_multiple_of(LATELY)
+        if let Some(since) = lately_window(now, self.last_lately.load(Relaxed), flush_drawn_lately())
             && let Some(d) = &self.drawn
         {
-            d.lately(&self.pipelines.wanted_since(now - LATELY));
+            d.lately(&self.pipelines.wanted_since(since));
+            self.last_lately.store(now, Relaxed);
+        }
+    }
+
+    /// Writes pipelines drawn since the last `lately` tick without blocking (for clean exit before `drawn_is_written`).
+    pub(crate) fn note_lately_now(&self) {
+        if !flush_drawn_lately() {
+            return;
+        }
+        let Some(d) = &self.drawn else { return };
+        let now = self.pipelines.turn_now();
+        let last = self.last_lately.load(Relaxed);
+        if now <= last {
+            return;
+        }
+        let since = last.saturating_add(1).max(1);
+        if let Some(names) = self.pipelines.try_wanted_since(since)
+            && !names.is_empty()
+        {
+            d.lately(&names);
+            self.last_lately.store(now, Relaxed);
         }
     }
 
@@ -260,8 +389,8 @@ impl Programs {
                 let raw = of.compute.filter(|&hash| (self.has_raw)(hash)).map(|_| self.pipelines.get(&raw_form(&of), false));
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
-                let light = light::part_of(&of);
                 let title = super::purpose::title([of.compute, of.pixel, of.mesh, of.vertex]);
+                let light = light::part_of(&of, title);
                 let purpose = super::purpose::of_program(title);
                 Some(Arc::new(Program { light, title, purpose, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), stood_in: Default::default(), raw, samples, sample_mask }))
             }
@@ -383,7 +512,8 @@ impl Programs {
 
     /// Whether a draw that waits brings the pipelines beside its own ([`Drawn::knows_neighbours`]): then somebody is to be at [`Self::work_beside`].
     pub(crate) fn brings_neighbours(&self) -> bool {
-        !self.wait.is_zero() && self.drawn.as_ref().is_some_and(Drawn::knows_neighbours)
+        !self.wait.is_zero()
+            && (self.drawn.as_ref().is_some_and(Drawn::knows_neighbours) || (complete_at_start() && !super::usual::all().is_empty()))
     }
 
     /// A draw waits for a pipeline. Its thread only says so: to look 128 of them up takes longer than one from disk.
@@ -411,12 +541,25 @@ impl Programs {
     /// processor for that.
     pub(super) fn bring_neighbours(&self) {
         let next = || self.lone.0.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let complete = complete_at_start();
         while let Some((of, quad)) = next() {
             let kept = self.pipelines.missing(&of, quad).is_ok_and(|(what, _)| what == super::pipelines::Missing::Nothing);
             // (Not asked for the others otherwise: what is given out once is not given out again for a while.)
-            let Some(drawn) = self.drawn.as_ref().filter(|_| kept) else { continue };
-            let made = drawn.beside(&of, quad, self.pipelines.turn_now(), super::pipelines::STAYS).filter(|(of, quad)| self.pipelines.prepare_kept(of, *quad));
-            self.counts.beside.fetch_add(made.count() as u64, Relaxed);
+            if !kept {
+                continue;
+            }
+            let turn = self.pipelines.turn_now();
+            let queue = |of: &Pipeline, quad: bool| if complete { self.pipelines.prepare_beside(of, quad) } else { self.pipelines.prepare_kept(of, quad) };
+            let mut added = 0u64;
+            let drawn_knows = complete && self.drawn.as_ref().is_some_and(|d| d.knows_neighbour(&of, quad));
+            if let Some(drawn) = self.drawn.as_ref() {
+                added += drawn.beside(&of, quad, turn, super::pipelines::STAYS).filter(|(of, quad)| queue(of, *quad)).count() as u64;
+            }
+            if !drawn_knows && complete {
+                let name = super::ahead::name_of(&of, quad);
+                added += usual_beside().beside(name, turn, super::pipelines::STAYS).filter(|(of, quad)| queue(of, *quad)).count() as u64;
+            }
+            self.counts.beside.fetch_add(added, Relaxed);
         }
     }
 
@@ -486,8 +629,12 @@ impl Programs {
 
 #[cfg(test)]
 mod tests {
-    use super::{at_start, at_start_of, of_a_mirror};
-    use crate::render::pipelines::kept_with;
+    use super::{MIRROR_RESERVE, ahead_limit, at_start, at_start_of, of_a_mirror, usual_limit};
+    use crate::render::ahead::{
+        Beside, name_of,
+        tests::{compute, of},
+    };
+    use crate::render::pipelines::{STAYS, kept_with};
 
     #[test]
     fn mirrors_are_known_by_name() {
@@ -510,5 +657,40 @@ mod tests {
         assert_eq!(at_start_of(small, true, || panic!("short-circuited when full")), 4_096);
         let roomy = kept_with(16 << 30, 12 << 30, Some(2048));
         assert_eq!(at_start_of(roomy, true, || false), 8_192);
+    }
+
+    #[test]
+    fn complete_at_start_reserves_mirror_room_and_fills_usual_safely() {
+        let small = kept_with(16 << 30, 6 << 30, None);
+        let roomy = kept_with(16 << 30, 12 << 30, Some(2048));
+        // OFF matches stock (and existing AHEAD_FULL).
+        assert_eq!(ahead_limit(small, false, false, true, || panic!("unused when off"), || false), 3_072);
+        assert_eq!(usual_limit(small, false, true, || false), 3_072);
+        // ON: leaves MIRROR_RESERVE slots for mirrors on 4,096 caps and on 8,192+ with >=20 GiB RAM,
+        // while keeping 16 GB PCs at 6,144 on 8,192 caps so preload never adds +1,760 PSOs on 16 GB.
+        assert_eq!(ahead_limit(small, true, false, true, || false, || panic!("short-circuited")), 4_096 - MIRROR_RESERVE);
+        assert_eq!(usual_limit(small, true, true, || panic!("short-circuited")), 4_096 - MIRROR_RESERVE);
+        assert_eq!(ahead_limit(roomy, true, false, true, || false, || false), 6_144);
+        assert_eq!(ahead_limit(roomy, true, false, true, || true, || false), 8_192 - MIRROR_RESERVE);
+        assert_eq!(usual_limit(roomy, true, true, || false), 6_144);
+        // Without MIRRORS_AHEAD, all 4,096 slots go to ahead/usual.
+        assert_eq!(ahead_limit(small, true, false, false, || false, || false), 4_096);
+        assert_eq!(usual_limit(small, true, false, || false), 4_096);
+    }
+
+    #[test]
+    fn usual_beside_returns_neighbours_with_cooldown() {
+        let list: Vec<_> = (1..=140u64).map(|h| (of(&compute(h)), false)).collect();
+        let beside = Beside::of(list.clone());
+        let known = name_of(&list[70].0, false);
+        let unknown = name_of(&of(&compute(999)), false);
+        assert!(beside.contains(known) && !beside.contains(unknown));
+        let first: Vec<_> = beside.beside(known, 1, STAYS).collect();
+        assert_eq!(first.len(), 64);
+        // Repeated misses within STAYS turns do not re-queue the same chunk (and `contains` stays true).
+        assert_eq!(beside.beside(known, 10, STAYS).count(), 0);
+        assert!(beside.contains(known));
+        // Past STAYS turns, the chunk can be prefetched again.
+        assert_eq!(beside.beside(known, 1 + STAYS + 1, STAYS).count(), 64);
     }
 }

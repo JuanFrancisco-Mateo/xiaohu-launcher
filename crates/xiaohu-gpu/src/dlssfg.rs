@@ -1415,6 +1415,20 @@ pub(crate) fn planned_each() -> u32 {
     }
 }
 
+/// Generator and generated-frame count planned for startup room reservation (`XIAOHU_FG_ROOM=1`),
+/// before `GENERATED_EACH` becomes non-zero on the first generated frame.
+pub(crate) fn planned_for_room() -> (Generator, u32) {
+    let asked = asked();
+    if asked == 0 || !crate::dlss::on() || min_fps_paused() || crate::slfg::live() {
+        return (Generator::Dlss, 0);
+    }
+    if OFFERED.iter().any(|offer| offer.get().is_some()) {
+        offered().map_or((Generator::Dlss, 0), |(generator, most)| (generator, asked.min(most)))
+    } else {
+        (chosen(), asked)
+    }
+}
+
 /// The generator card memory is set aside for on NVIDIA cards of 6 and 8 GB, and
 /// for how many frames to each of the title's: as [`planned_each`] says, and what is
 /// asked of Streamline while it is there (`crate::slfg::planned_each`), which

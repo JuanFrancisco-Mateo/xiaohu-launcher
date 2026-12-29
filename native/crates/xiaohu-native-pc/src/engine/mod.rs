@@ -9,6 +9,7 @@ use xiaohu_native_game::hooks::{Function, Hooks};
 
 mod bare_vehicle;
 mod bedside;
+mod body_detail;
 pub mod budget;
 pub mod car_detail;
 mod console_only;
@@ -57,6 +58,7 @@ mod weather;
 mod weathers;
 pub mod wide_interface;
 
+pub(crate) use mends::{over_60, scripts_asked};
 pub use small::leave_out_levels;
 
 /// Where the engine has its functions and data.
@@ -151,6 +153,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         queue_turn::install(base);
         one_shot::install(base);
         console_only::install(base);
+        body_detail::install(base);
     }
     cutscene_bars::install(base);
     // SAFETY: by contract.

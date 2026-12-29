@@ -332,4 +332,19 @@ fn what_rays_would_find_is_estimated() {
     let by_number = unpacked(room.shows(KEPT).0);
     assert!(by_number.iter().zip(light).all(|(a, b)| (a - b).abs() < 0.02), "{by_number:?} for {light:?}: {}", room.d.r.line());
     room.d.quiet();
+
+    // The same light where four pixels at one depth share the dear part of it.
+    if !super::super::estimate::has_shared() {
+        // (Whoever builds makes it first: see the head of `shaders/estimate.hlsl`, entry `raise_shared`.)
+        return eprintln!("shaders/estimate_raise_shared.dxil was never compiled: not tested");
+    }
+    let Some(mut room) = Room::new(false) else { return };
+    room.d.r.estimate.shared.store(true, Relaxed);
+    for _ in 0..3 {
+        (0..2).for_each(|p| room.run(p, 0));
+        room.d.r.frame();
+    }
+    let shared = unpacked(room.shows(KEPT).0);
+    assert!(shared.iter().zip(light).all(|(a, b)| (a - b).abs() < 0.02), "{shared:?} for {light:?}: {}", room.d.r.line());
+    room.d.quiet();
 }

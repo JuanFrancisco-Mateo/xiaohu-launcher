@@ -3,6 +3,7 @@
 
 use super::TITLE;
 use crate::engine::fast_sim::{Call, Entry};
+use crate::engine::parts::WORLD_JOBS;
 use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 
 const REQUESTS: usize = 0x258_b150;
@@ -57,7 +58,7 @@ unsafe extern "win64" fn requests(queue: *const u8, context: usize, bucket: i32)
             .add(queue.add(0x14).cast::<u32>().read() as usize)
             .read();
         let count = list.count.min(256);
-        if count > 1 {
+        if count > 1 && WORLD_JOBS.works() {
             let loading = group.add(0x38).cast::<*const u32>().read();
             let slots = ((base + SLOTS) as *const Slots).read();
             let checked = queue.add(0x168e0).cast::<usize>().read() == base + LOADED;

@@ -56,7 +56,7 @@ pub(super) fn sum(words: &[u8]) -> u64 {
 /// What was met one after the other: where a player comes into a shop, some dozens are drawn with for the first time within a moment, and the next time
 /// again. So a draw that waits for one of them has those beside it made too, all at once instead of one behind the other.
 #[derive(Default)]
-struct Beside {
+pub(super) struct Beside {
     met: Vec<Wanted>,
     at: HashMap<Name, usize>,
     /// The turn in which each piece of [`PIECE`] was given out last, nought for never.
@@ -67,21 +67,25 @@ struct Beside {
 /// worth it.
 fn brings_those_beside() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| cfg!(test) || xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_BESIDE"))
+    *ON.get_or_init(|| cfg!(test) || xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_BESIDE") || super::programs::complete_at_start())
 }
 
 /// So many are made together, and as many again if the one that is waited for stands in the second half of its piece.
 const PIECE: usize = 64;
 
 impl Beside {
-    fn of(met: Vec<Wanted>) -> Beside {
+    pub(super) fn of(met: Vec<Wanted>) -> Beside {
         let at = met.iter().enumerate().map(|(i, (of, quad))| (name_of(of, *quad), i)).collect();
         let given = (0..met.len().div_ceil(PIECE)).map(|_| AtomicU32::new(0)).collect();
         Beside { met, at, given }
     }
 
+    pub(super) fn contains(&self, name: Name) -> bool {
+        self.at.contains_key(&name)
+    }
+
     /// Those beside one, without what was given out within the last `lately` turns.
-    fn beside(&self, name: Name, turn: u32, lately: u32) -> impl Iterator<Item = &Wanted> {
+    pub(super) fn beside(&self, name: Name, turn: u32, lately: u32) -> impl Iterator<Item = &Wanted> {
         let at = self.at.get(&name).copied();
         let pieces = at.map_or(0..0, |at| at / PIECE..(at + PIECE / 2) / PIECE + 1);
         let fresh = move |piece: &usize| {
@@ -305,6 +309,11 @@ impl Drawn {
     /// Whether [`Self::beside`] knows anything.
     pub(crate) fn knows_neighbours(&self) -> bool {
         !self.beside.met.is_empty()
+    }
+
+    /// Whether earlier runs met this pipeline (so [`Self::beside`] owns its neighbours, even while its chunk is on cooldown).
+    pub(crate) fn knows_neighbour(&self, of: &Pipeline, quad: bool) -> bool {
+        self.beside.contains(name_of(of, quad))
     }
 
     /// What earlier runs met beside a pipeline, but for what was asked for that way within the last `lately` turns ([`Beside`]).

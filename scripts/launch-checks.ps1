@@ -2217,6 +2217,20 @@ function Test-RtOnByItself([string]$Name) {
     return [bool]($Name -match 'Blackwell' -or ($Name -match 'RTX 50' -and $Name -notmatch 'Quadro|RTX 5000|\bAda\b'))
 }
 
+# What ray tracing is where nobody chose, for the words beside "Default": 'on', 'off', or '' where the card (or for Native an RTX 50's
+# memory) is not known. The engines' own rules: Classic's hwrt_policy.rs (an RTX 50 of any size) and Native's settings\classic.rs, `rays`
+# (an RTX 50 of 11 GiB or more; $NewLook: the launcher starts a new player without them). In mode 16 both start without.
+# $DefaultWord: what the player wrote as XIAOHU_HW_RT_DEFAULT, which Classic alone reads.
+$NativeRaysLeastMB = 11264
+function Get-RtDefault([string]$Engine, [string]$Name, [int64]$CardMB = 0, [string]$Mode = '', [bool]$NewLook = $false, [string]$DefaultWord = '') {
+    if ($Name -notmatch 'NVIDIA|GeForce|Quadro|Radeon|\bAMD\b|\bIntel\b|\bArc\b') { return '' }
+    if ($Mode -eq '16' -or -not (Test-RtOnByItself $Name)) { return 'off' }
+    if ($Engine -ine 'native') { return $(if ($DefaultWord.Trim() -in '0', 'off', 'false', 'no') { 'off' } else { 'on' }) }
+    if ($NewLook) { return 'off' }
+    if ($CardMB -le 0) { return '' }
+    return $(if ($CardMB -ge $NativeRaysLeastMB) { 'on' } else { 'off' })
+}
+
 # What a player with such a card is told at the start where its memory is tight: under 10 GB of its own, or the 12 GB profile
 # ($Card12: Series X). '' for every other card, and where its memory is not known (0).
 function Get-RtOnByItselfNote([string]$Name, [int64]$CardMB, [bool]$Card12) {

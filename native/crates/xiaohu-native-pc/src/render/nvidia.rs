@@ -8,6 +8,8 @@
 //! | `XIAOHU_NATIVE_LEAVES` | trees and bushes: [`LEAVES`] | -0.21 ms in the city |
 //! | `XIAOHU_NATIVE_WIDE_LOADS` | the wide builds: `1` where the engine runs one of ours anyway, `all` also where it runs a translation | -0.35 to -0.5 ms for sixty |
 //! | `XIAOHU_NATIVE_LIGHT_FORMS` | off by itself: compute programs of the light written anew, the same bits on made-up data: [`LIGHT`] | not measured |
+//! | `XIAOHU_NATIVE_FOG_MARCH` | off by itself: the march through fog, air and clouds with a step's reads asked for together: [`FOG`] | 28 to 41 % less time for the two against the older texts, outside the game |
+//! | `XIAOHU_NATIVE_RAY_JOBS` | off by itself: the lists of rays and of places to light made by a whole group, not by a thread or two: [`RAY_JOBS`] | not measured |
 //! | `XIAOHU_NATIVE_MESH_TRIM` | off by itself: mesh programs without what their pixel program does not read ([`super::meshtrim`]) | not measured |
 //! | `XIAOHU_NATIVE_WIDE_PAIRS` | off by itself: the wide builds of ours for a pair too (leaves; with the next the ground and things on bones) | never compared |
 //! | `XIAOHU_NATIVE_PAIR_PACK` | off by itself: 16-bit values two in a number between a mesh and a pixel program | -0.15 ms in the city |
@@ -49,6 +51,15 @@ const BASE: [u64; 12] = [
 /// lights, a step of the greatest value by tiles, and the air that shimmers laid over the picture. All three on an RTX 4070.
 const LIGHT: [u64; 3] = [0x2f03_a2df_1050_3cef, 0x5c62_24a6_bc3a_4066, 0x731a_3917_1b56_8298];
 
+/// What puts rays into lists of 32 (the probes' and the reflections'), and what sorts the places to light by their kind. The translation has one to four
+/// threads at the lists, and one group at the sorting, while the card stands empty behind them. The same bytes as the translation's in the translating
+/// engine, on made-up data; of the sorted list the same places in the same ranges, whose order within a range the card makes with either.
+const RAY_JOBS: [u64; 3] = [0x2809_db6c_31de_483d, 0x9d1d_228b_02e5_6a96, 0xb131_7a69_b110_72be];
+
+/// The march through fog, air and clouds (`CS_Gather_Classified_2` and `_3`: without and with the scene's fog volumes). The title reads a texture, waits, and
+/// reads the next; ours asks for all of a step together. Each value is that of the title's program but for its last digits (sums are fused elsewhere).
+const FOG: [u64; 2] = [0x8bbc_bda6_008e_aa37, 0x915e_d81e_a580_a276];
+
 /// Which wide builds are taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wide {
@@ -85,6 +96,8 @@ pub(super) struct Asked {
     boned: bool,
     leaves: bool,
     light: bool,
+    rays: bool,
+    fog: bool,
     wide: Wide,
     wide_pairs: bool,
     pairs: bool,
@@ -92,7 +105,7 @@ pub(super) struct Asked {
 }
 
 /// Nothing of it.
-const NONE: Asked = Asked { ground: false, boned: false, leaves: false, light: false, wide: Wide::No, wide_pairs: false, pairs: false, trim: false };
+const NONE: Asked = Asked { ground: false, boned: false, leaves: false, light: false, rays: false, fog: false, wide: Wide::No, wide_pairs: false, pairs: false, trim: false };
 
 impl Asked {
     /// By what the environment `says`. `wine`: the wide builds were not measured there, and are taken if they are asked for alone.
@@ -109,6 +122,8 @@ impl Asked {
             boned: on("XIAOHU_NATIVE_BONED_THINGS"),
             leaves: on("XIAOHU_NATIVE_LEAVES"),
             light: asked("XIAOHU_NATIVE_LIGHT_FORMS"),
+            fog: asked("XIAOHU_NATIVE_FOG_MARCH"),
+            rays: asked("XIAOHU_NATIVE_RAY_JOBS"),
             wide: match &*word("XIAOHU_NATIVE_WIDE_LOADS") {
                 "0" | "off" | "false" | "no" => Wide::No,
                 "all" => Wide::All,
@@ -130,6 +145,8 @@ impl Asked {
             Some(self.boned)
         } else if LIGHT.contains(&hash) {
             Some(self.light)
+        } else if RAY_JOBS.contains(&hash) {
+            Some(self.rays)
         } else {
             leaves.then_some(self.leaves)
         }
@@ -141,6 +158,8 @@ impl Asked {
             return &[];
         }
         match self.stands(hash) {
+            // (The wide build beside it is of the older text, which has no switch but that of the wide builds.)
+            None if self.fog && FOG.contains(&hash) => &[super::pack::OWN],
             Some(false) => &[],
             // (Without the mesh program it was made for there is no pair.)
             Some(true) if hash == WITH_ITS_PAIR && behind.is_none_or(|mesh| !is_pair(mesh, hash)) => &[],
@@ -227,6 +246,8 @@ fn lacking(asked: Asked, pack: &Pack) -> Vec<String> {
         (asked.boned, "XIAOHU_NATIVE_BONED_THINGS", any(&BONED, Stage::Mesh, OWN)),
         (asked.leaves, "XIAOHU_NATIVE_LEAVES", any(&leaves, Stage::Mesh, OWN)),
         (asked.light, "XIAOHU_NATIVE_LIGHT_FORMS", any(&LIGHT, Stage::Compute, OWN)),
+        (asked.fog, "XIAOHU_NATIVE_FOG_MARCH", any(&FOG, Stage::Compute, OWN)),
+        (asked.rays, "XIAOHU_NATIVE_RAY_JOBS", any(&RAY_JOBS, Stage::Compute, OWN)),
         (asked.wide != Wide::No, "XIAOHU_NATIVE_WIDE_LOADS", any(&BASE, Stage::Compute, WIDE)),
         (asked.wide_pairs, "XIAOHU_NATIVE_WIDE_PAIRS", any(&leaves, Stage::Mesh, OWN_PAIR_WIDE)),
         (asked.pairs, "XIAOHU_NATIVE_PAIR_PACK", any(&GROUND, Stage::Mesh, OWN_PAIR)),
@@ -351,7 +372,7 @@ pub(super) mod tests {
             assert_eq!(Asked::of(maker, true, |_| Some("all".to_owned())), NONE);
         }
         assert!(key_of(NONE).is_empty() && key_of(says(&[])) != key_of(says(&[("XIAOHU_NATIVE_LEAVES", "0")])) && key_of(says(&[])) == key_of(says(&[("XIAOHU_NATIVE_LEAVES", "1")])));
-        let every = GROUND.into_iter().chain(LIGHT).chain(BONED).chain(BASE).chain(LEAVES.iter().flat_map(|(m, p)| p.iter().copied().chain([*m])));
+        let every = GROUND.into_iter().chain(FOG).chain(LIGHT).chain(RAY_JOBS).chain(BONED).chain(BASE).chain(LEAVES.iter().flat_map(|(m, p)| p.iter().copied().chain([*m])));
         for hash in every {
             for stage in [Stage::Mesh, Stage::Pixel, Stage::Compute, Stage::Quad] {
                 assert!(NONE.forms(hash, stage, Some(LEAVES[0].0)).is_empty());
@@ -386,6 +407,40 @@ pub(super) mod tests {
         assert_eq!(forms(says(&[("XIAOHU_NATIVE_LIGHT_FORMS", "1")])), LIGHT.map(|_| vec![WIDE, OWN]));
         let others = GROUND.into_iter().chain(BONED).chain(BASE).chain(LEAVES.iter().flat_map(|(m, p)| p.iter().copied().chain([*m])));
         assert!(others.into_iter().all(|h| !LIGHT.contains(&h)));
+    }
+
+    /// So are those that put the rays into lists; other switches leave them alone.
+    #[test]
+    fn the_jobs_of_the_rays_have_to_be_asked_for() {
+        let forms = |a: Asked| RAY_JOBS.map(|h| a.forms(h, Stage::Compute, None).to_vec());
+        assert_eq!(forms(says(&[])), RAY_JOBS.map(|_| vec![]));
+        assert_eq!(forms(says(&[("XIAOHU_NATIVE_WIDE_LOADS", "all"), ("XIAOHU_NATIVE_LIGHT_FORMS", "1")])), RAY_JOBS.map(|_| vec![]));
+        assert_eq!(forms(says(&[("XIAOHU_NATIVE_RAY_JOBS", "1")])), RAY_JOBS.map(|_| vec![WIDE, OWN]));
+        assert_eq!(forms(says(&[("XIAOHU_NATIVE_RAY_JOBS", "1"), ("XIAOHU_NATIVE_WIDE_LOADS", "0")])), RAY_JOBS.map(|_| vec![OWN]));
+        assert_ne!(key_of(says(&[])), key_of(says(&[("XIAOHU_NATIVE_RAY_JOBS", "1")])));
+        let others = GROUND.into_iter().chain(BONED).chain(BASE).chain(LIGHT).chain(LEAVES.iter().flat_map(|(m, p)| p.iter().copied().chain([*m])));
+        assert!(others.into_iter().all(|h| !RAY_JOBS.contains(&h)));
+    }
+
+    /// The other march has to be asked for as well. The wide build of the older text goes by its own switch, and gives way to it.
+    #[test]
+    fn the_other_march_through_fog_has_to_be_asked_for() {
+        let forms = |a: Asked| FOG.map(|h| a.forms(h, Stage::Compute, None).to_vec());
+        assert_eq!(forms(says(&[])), FOG.map(|_| vec![]));
+        assert_eq!(forms(says(&[("XIAOHU_NATIVE_WIDE_LOADS", "all"), ("XIAOHU_NATIVE_LIGHT_FORMS", "1")])), FOG.map(|_| vec![WIDE]));
+        for wide in ["0", "1", "all", "8bbcbda6008eaa37,915ed81ea580a276"] {
+            let both = Asked::of(NVIDIA, false, |name| match name {
+                "XIAOHU_NATIVE_FOG_MARCH" => Some("1".to_owned()),
+                "XIAOHU_NATIVE_WIDE_LOADS" => Some(wide.to_owned()),
+                _ => None,
+            });
+            assert_eq!(forms(both), FOG.map(|_| vec![OWN]), "{wide}");
+        }
+        assert_ne!(key_of(says(&[])), key_of(says(&[("XIAOHU_NATIVE_FOG_MARCH", "1")])));
+        assert!(!Asked::of(0x1002, false, |_| Some("1".to_owned())).fog);
+        // It is of no other group: those are asked first, or a switch would have two meanings.
+        assert!(FOG.into_iter().all(|h| says(&[("XIAOHU_NATIVE_FOG_MARCH", "1")]).stands(h).is_none()));
+        assert_eq!(lacking(says(&[("XIAOHU_NATIVE_FOG_MARCH", "1")]), &pack("nvidia", &[])).iter().filter(|l| *l == "XIAOHU_NATIVE_FOG_MARCH").count(), 1);
     }
 
     #[test]
@@ -453,8 +508,8 @@ pub(super) mod tests {
         // A switch that is on while the pack has nothing for it is named.
         let lacks = |said| lacking(says(said), &pack);
         assert_eq!(lacks(&[]), ["XIAOHU_NATIVE_BONED_THINGS", "XIAOHU_NATIVE_WIDE_LOADS"]);
-        let named = [("XIAOHU_NATIVE_BONED_THINGS", "0"), ("XIAOHU_NATIVE_WIDE_LOADS", "0000000000000063"), ("XIAOHU_NATIVE_LIGHT_FORMS", "1"), ("XIAOHU_NATIVE_WIDE_PAIRS", "1")];
-        assert_eq!(lacks(Box::leak(Box::new(named))), ["XIAOHU_NATIVE_LIGHT_FORMS", "XIAOHU_NATIVE_WIDE_LOADS", "XIAOHU_NATIVE_WIDE_LOADS=0000000000000063"]);
+        let named = [("XIAOHU_NATIVE_BONED_THINGS", "0"), ("XIAOHU_NATIVE_WIDE_LOADS", "0000000000000063"), ("XIAOHU_NATIVE_LIGHT_FORMS", "1"), ("XIAOHU_NATIVE_WIDE_PAIRS", "1"), ("XIAOHU_NATIVE_RAY_JOBS", "1")];
+        assert_eq!(lacks(Box::leak(Box::new(named))), ["XIAOHU_NATIVE_LIGHT_FORMS", "XIAOHU_NATIVE_RAY_JOBS", "XIAOHU_NATIVE_WIDE_LOADS", "XIAOHU_NATIVE_WIDE_LOADS=0000000000000063"]);
         assert!(lacking(NONE, &pack).is_empty());
         // Should the driver not take ours, the usual one runs in its place where it binds the same.
         let instead = |hash, code: &[u8]| pack.usual_instead(hash, Stage::Mesh, code).map(|c| c.to_vec());

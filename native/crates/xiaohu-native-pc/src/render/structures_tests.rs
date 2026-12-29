@@ -7,6 +7,8 @@ use super::*;
 const TRACES: u64 = 0x7ace;
 /// A ray for each of eight places along x, two apart. For each: how far away it hit and what (a hundred numbers of instances, geometries and
 /// triangles), and the hit triangle's corners as they are kept in the pool.
+///
+/// With `NORMALS` in front, in the place of the corners: the triangle's normal as it is kept, and the word in front of the structure's others.
 const RAYS: &str = "
     RaytracingAccelerationStructure scene : register(t248, space1);
     RWByteAddressBuffer places : register(u248, space1);
@@ -24,20 +26,32 @@ const RAYS: &str = "
         uint2 hit = 0;
         float3 corner[3] = { float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0) };
         uint all = 0;
+        uint2 kept = 0;
         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
             uint g = q.CommittedGeometryIndex(), t = q.CommittedPrimitiveIndex();
             hit = uint2(asuint(q.CommittedRayT()), q.CommittedInstanceID() * 10000 + g * 100 + t);
             uint at = places.Load(4 * q.CommittedInstanceIndex());
             if (at == 0xffffffff) all = 0xffffffff;
+#ifdef NORMALS
+            else {
+                uint count = pool.Load(at + 4), first = pool.Load(at + 8 + 4 * g);
+                all = pool.Load(at + 8 + 4 * count);
+                kept = uint2(pool.Load(at + 4 * (count + 3) + 4 * (first + t)), pool.Load(at));
+            }
+#else
             else {
                 uint count = pool.Load(at), first = pool.Load(at + 4 + 4 * g);
                 all = pool.Load(at + 4 + 4 * count);
                 for (uint c = 0; c < 3; ++c) corner[c] = asfloat(pool.Load3(at + 4 * (count + 2) + 36 * (first + t) + 12 * c));
             }
+#endif
         }
         o.Store2(48 * n, hit);
         o.Store(48 * n + 8, all);
         for (uint c = 0; c < 3; ++c) o.Store3(48 * n + 12 + 12 * c, asuint(corner[c]));
+#ifdef NORMALS
+        o.Store2(48 * n + 12, kept);
+#endif
     }";
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -60,7 +74,11 @@ struct Scene {
 
 impl Scene {
     fn new() -> Option<Scene> {
-        let code = compiled("cs_6_6", RAYS)?;
+        Scene::of(RAYS)
+    }
+
+    fn of(rays: &str) -> Option<Scene> {
+        let code = compiled("cs_6_6", rays)?;
         let data = Data {
             stage: COMPUTE,
             roots: [vec![], vec![248], vec![ROOT_UAV, 248, 254]],
@@ -168,6 +186,20 @@ fn rays_hit_what_the_engine_described_on_a_card_of_amds() {
     rays_hit_what_was_described();
 }
 
+/// The same where no more waits than has to, on each kind of card; and the debug layer has nothing to say of it.
+#[test]
+fn rays_hit_what_the_engine_described_with_fewer_waits() {
+    use super::super::super::card::{Radeon, TEST_RADEON};
+    use super::super::super::rays::TEST_WAITS;
+    for (radeon, waits) in [(None, "1"), (None, "2"), (Some(Radeon::Rdna2), "1"), (Some(Radeon::Rdna2), "2"), (Some(Radeon::Later), "2")] {
+        TEST_RADEON.set(radeon);
+        TEST_WAITS.set(Some(waits));
+        rays_hit_what_was_described();
+    }
+    TEST_WAITS.set(None);
+    TEST_RADEON.set(None);
+}
+
 fn rays_hit_what_was_described() {
     let Some(mut s) = Scene::new() else { return };
     // Nothing is shown, and then something nobody built: rays hit nothing.
@@ -268,6 +300,57 @@ fn rays_hit_what_was_described() {
     s.top(&[(0.0, 1, a_at), (0.0, 2, unbuilt), (0.0, 3, HIGH), (0.0, 4, small + 8), (f32::NAN, 5, small), (0.0, 7, other), (2.0, 6, small)]);
     let got = s.hits();
     assert_eq!((got[0], got[1]), (MISS, hit(60000, 2.0, 3, 0.0)));
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+/// With normals beside them structures are built, brought up to date and made smaller as with corners, and each hit finds its own triangle's.
+#[test]
+fn a_hit_finds_the_normal_of_its_triangle() {
+    use super::super::super::rays::TEST_NORMALS;
+    let was = TEST_NORMALS.replace(true);
+    let scene = Scene::of(&format!("#define NORMALS\n{RAYS}"));
+    TEST_NORMALS.set(was);
+    let Some(mut s) = scene else { return };
+    let floats = |c: &[[f32; 3]]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+    // Two that look one way and the other in the first geometry. In the second the first of them once more, 4 to the right and 1 away.
+    let plain = HIGH + 0x100;
+    let mut round = corners(2.0, 6.0);
+    round.swap(1, 2);
+    s.d.write(plain, &floats(&[corners(0.0, 5.0), round].concat()));
+    let moved = s.d.m.of([1.0f32, 0.0, 0.0, 4.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+    let first = s.geometry([0, 6], [0, 6], 0, 0, plain, 12);
+    let second = s.geometry([0, 6], [0, 3], moved as u64, 0, plain, 12);
+    let size = s.size_object(SIZES);
+    let (a, a_at) = s.record(ALLOW_UPDATE | ALLOW_COMPACTION | 4, &[first, second], size);
+    // SAFETY: records of the test's.
+    unsafe { s.d.rec.build(&[a], &[a_at], &[0]) };
+    s.top(&[(0.0, 1, a_at)]);
+    // (The word of the normal and the nought in front, by their bits.)
+    let seen = |s: &mut Scene| -> Vec<(f32, u32, u32, u32, u32)> {
+        s.hits()[..3].iter().map(|h| (h.far, h.what, h.all, h.corners[0][0].to_bits(), h.corners[0][1].to_bits())).collect()
+    };
+    assert_eq!(seen(&mut s), [(15.0, 10000, 3, 0, 0), (16.0, 10001, 3, 0x7fff_7fff, 0), (16.0, 10100, 3, 0, 0)]);
+
+    // The first one's corners move: it leans now, halfway between -x and z.
+    s.d.write(plain, &floats(&[[0.0, 0.0, 5.0], [1.0, 0.0, 6.0], [0.0, 1.0, 5.0]]));
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[a], &[a_at], &[1]) };
+    s.top(&[(0.0, 1, a_at)]);
+    let leans = |word: u32| ((word as i16) + 16384).abs() <= 1 && (word >> 16) as i16 == 0;
+    let got = seen(&mut s);
+    assert!(got[0].2 == 3 && leans(got[0].3) && leans(got[2].3) && got[1].3 == 0x7fff_7fff, "{got:x?}");
+
+    // Made smaller, it keeps them.
+    let size = s.d.memory(SIZES, 2);
+    let small = s.d.r.rays.take(size[0].into()).unwrap();
+    // SAFETY: as above.
+    unsafe { s.d.rec.make_small(&[a_at], &[small]) };
+    s.top(&[(0.0, 4, small)]);
+    let got = seen(&mut s);
+    assert!(got[0].1 == 40000 && leans(got[0].3) && got[1].3 == 0x7fff_7fff, "{got:x?}");
+    let line = s.d.r.rays.line();
+    assert!(line.ends_with("; beside them are normals alone"), "{line}");
     s.d.rec.segment();
     s.d.quiet();
 }

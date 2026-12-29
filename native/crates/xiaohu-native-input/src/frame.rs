@@ -273,6 +273,8 @@ pub(crate) fn begin(script: Option<Scripted>) {
 pub(crate) fn next() -> Keys {
     let window = keys::window();
     let focused = window.is_some();
+    // (Before anybody asks who has the input.)
+    crate::vise_input::frame();
     let (out, (made, world)) = (crate::held_out(), crate::progress());
     FOCUSED.store(focused, Relaxed);
     crate::key_places::frame(window);
@@ -610,6 +612,21 @@ mod tests {
         reader.pads[0] = Some(PadState { buttons: X, ..PadState::REST });
         let pads = reader.pads(Mode::Auto, true, 0, |_| {});
         assert_eq!((pads.all.buttons, pads.used), (A | X, Some(LastInput::Pad)));
+    }
+
+    /// (The menu's directions and what closed it are still held as it goes. By AryanPatelx, pull request 15.)
+    #[test]
+    fn what_was_held_in_vises_menu_does_not_reach_the_game() {
+        use crate::pad::{DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
+        let mut reader = Reader::new(None);
+        let with = |buttons| PadState { buttons, ..PadState::REST };
+        assert_eq!(reader.game_pad(false, with(A)), with(A));
+        assert_eq!(reader.game_pad(false, PadState::REST), PadState::REST);
+        let around = PadState { left_x: -0.8, left_y: 0.7, ..with(UP | DOWN | LEFT | RIGHT | B | LEFT_SHOULDER | RIGHT_SHOULDER) };
+        assert_eq!(reader.game_pad(true, around), PadState::REST);
+        assert_eq!(reader.game_pad(false, with(UP | RIGHT | B)).buttons, 0);
+        assert_eq!(reader.game_pad(false, PadState::REST), PadState::REST);
+        assert_eq!(reader.game_pad(false, with(UP | RIGHT)), with(UP | RIGHT));
     }
 
     #[test]

@@ -727,6 +727,26 @@ fn a_large_card_keeps_more_of_itself_free() {
     assert_eq!(reserve(30_700 * MIB) / MIB, 6137);
 }
 
+#[test]
+fn fg_room_raises_reserve_within_half_budget_and_is_unchanged_when_zero() {
+    const MIB: u64 = 1 << 20;
+    for room in [0, 7_100, 10_788, 15_200, 22_300] {
+        assert_eq!(reserve_for(room * MIB, 0), reserve(room * MIB), "{room}");
+    }
+    assert_eq!(reserve_for(7_100 * MIB, 396 * MIB), (1024 + 396) * MIB);
+    assert_eq!(reserve_for(10_788 * MIB, 531 * MIB), (1024 + 531) * MIB);
+    assert_eq!(reserve_for(15_200 * MIB, 918 * MIB), (1024 + 918) * MIB);
+    assert_eq!(reserve_for(22_300 * MIB, 918 * MIB) / MIB, 3337 + 918);
+    // Never reserves more than half the budget (or less than the base reserve).
+    assert_eq!(reserve_for(4_096 * MIB, 3_000 * MIB), 2_048 * MIB);
+    assert_eq!(reserve_for(0, 512 * MIB), RESERVE);
+    // Before FG allocates, `trim_limit_for` holds unallocated FG room + compaction slack; once live (`fg_room == 0`, `mend == true`), it does not double-count.
+    let (budget, used, heaps, spare, kept) = (10_816 * MIB, 9_500 * MIB, 3_200 * MIB, 200 * MIB, 2_000 * MIB);
+    let before_fg = trim_limit_for(budget, used, heaps, spare, kept, 0, 0, 0, true, 531 * MIB);
+    let while_live = trim_limit_for(budget, used + 531 * MIB, heaps, spare, kept, 0, 0, 0, true, 0);
+    assert_eq!(before_fg, while_live);
+}
+
 /// A texture evicted from the card is copied into GPU-visible system memory by the copy queue and comes back without storage reads.
 #[test]
 fn a_kept_texture_comes_back_from_gpu_visible_memory_without_a_read() {
@@ -1084,6 +1104,18 @@ fn zero_host_budget_never_allocates_snapshots() {
 }
 
 #[test]
+fn host_cache_longer_ttl_is_off_by_default_and_guards_16gb_ram() {
+    if std::env::var_os("XIAOHU_NATIVE_TEXTURE_HOST_LONGER").is_none() {
+        assert!(!longer_host_ttl());
+    }
+    assert_eq!(host_ttl_secs_for(false, false), HOST_TTL.as_secs());
+    assert_eq!(host_ttl_secs_for(false, true), HOST_TTL.as_secs());
+    // 16 GB RAM PCs keep the short 30 s TTL even when enabled so system RAM is never hoarded.
+    assert_eq!(host_ttl_secs_for(true, true), HOST_TTL.as_secs());
+    assert_eq!(host_ttl_secs_for(true, false), HOST_TTL_LONG.as_secs());
+}
+
+#[test]
 fn a_wait_for_the_books_is_told_of() {
     let books = std::sync::Mutex::new(());
     let told = || super::slow::sums()[super::On::Books as usize];
@@ -1123,4 +1155,38 @@ fn heap_mend_is_off_by_default_and_evicts_before_compaction_deadlock() {
     assert_eq!(trim_limit(budget, used, heaps, spare, kept, eased, 0, 0, true), trim_limit(budget, used, heaps, spare, kept, eased, 0, 0, false));
     // With ample free VRAM nothing is evicted.
     assert!(trim_limit(budget, 7_000 * MIB, heaps, spare, kept, 0, 0, 0, true) > kept);
+}
+
+#[test]
+fn kept_tight_caps_tight_budgets_cushions_roomy_ram_and_keeps_large_cards_open() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if std::env::var_os("XIAOHU_NATIVE_KEPT_TIGHT").is_none() {
+        assert!(!kept_tight());
+    }
+    let plenty_commit = 32 * GIB;
+    // Real 8 GB card (~7.2 GiB) and 8 GB video memory limit (8192 MiB): capped at 256 MiB and cushioned by host_cache on >= 20 GiB RAM.
+    for room in [7_200 * MIB, 8 * GIB] {
+        assert_eq!(apply_kept_tight(room, 600 * MIB, 500 * MIB, false, false, plenty_commit), (KEPT_TIGHT, true));
+        // Steady state at or below cap does not spuriously mark pressure.
+        assert_eq!(apply_kept_tight(room, 256 * MIB, 500 * MIB, false, false, plenty_commit), (KEPT_TIGHT, false));
+        // Tighter caller cap wins while still cushioning on roomy RAM.
+        assert_eq!(apply_kept_tight(room, 400 * MIB, 128 * MIB, false, false, plenty_commit), (128 * MIB, true));
+        // On <= 16 GB RAM (`careful`) or commit-bound trims, evicted VRAM textures drop cleanly instead of copying back into RAM.
+        assert_eq!(apply_kept_tight(room, 600 * MIB, 500 * MIB, false, true, plenty_commit), (KEPT_TIGHT, false));
+        assert_eq!(apply_kept_tight(room, 600 * MIB, 128 * MIB, false, false, 128 * MIB), (128 * MIB, false));
+        // Existing VRAM pressure is always preserved.
+        assert_eq!(apply_kept_tight(room, 256 * MIB, 500 * MIB, true, true, plenty_commit), (KEPT_TIGHT, true));
+    }
+    // Roomy cards (10, 12, 16, 24 GB) and unknown budget (0): cap and pressure untouched.
+    for room in [0, 9 * GIB, 10_816 * MIB, 15_200 * MIB, 22_300 * MIB] {
+        assert_eq!(apply_kept_tight(room, 2_950 * MIB, 2_400 * MIB, false, false, plenty_commit), (2_400 * MIB, false));
+    }
+    // 12 GB Series S snapshot (sq.log): compaction slack trims once without double-evicting on the next tick.
+    let (budget, used, heaps, spare, kept) = (10_816 * MIB, 10_024 * MIB, 4_332 * MIB, 223 * MIB, 2_950 * MIB);
+    let mended = trim_limit(budget, used, heaps, spare, kept, 0, 0, 0, true);
+    assert_eq!(mended, 2_941 * MIB - heaps / 8);
+    assert_eq!(mended >> 20, 2_399);
+    assert!(spare + (kept - mended) >= heaps / 8);
+    assert_eq!(trim_limit(budget, used, heaps, spare + (kept - mended), mended, 0, 0, 0, true), mended);
 }

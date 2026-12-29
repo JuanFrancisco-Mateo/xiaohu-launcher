@@ -25,7 +25,7 @@ impl Line {
     fn read(text: &str) -> Self {
         let words: Vec<&str> = text.split_whitespace().collect();
         let [group, name, zero, built @ ..] = &words[..] else { panic!("programs.txt: `{text}`") };
-        assert!(["ground", "boned", "leaves", "light", "surface", "rest", "base", "same"].contains(group), "programs.txt: `{text}`");
+        assert!(["ground", "boned", "leaves", "rays", "fog", "light", "surface", "rest", "base", "same"].contains(group), "programs.txt: `{text}`");
         assert!(built.iter().all(|b| ["chain", "halves", "words", "wide"].contains(b)), "programs.txt: `{text}`");
         let like = zero.strip_prefix('=').map(str::to_owned);
         assert_eq!(like.is_some(), ["light", "surface"].contains(group), "programs.txt: `{text}`");
@@ -44,7 +44,7 @@ impl Line {
 
     /// Whether it stands in the place of the translation as it is.
     fn stands(&self) -> bool {
-        ["ground", "boned", "leaves", "light", "surface"].contains(&&*self.group)
+        ["ground", "boned", "leaves", "rays", "fog", "light", "surface"].contains(&&*self.group)
     }
 }
 
@@ -142,6 +142,8 @@ pub fn make(dxc: &Path, base: &Path) {
     let mut out = String::from("fn programs(all: &'static [u8]) -> Vec<Own> {\n    vec![\n");
     for line in &lines {
         let (hash, stage) = line.name.split_once('.').expect("two parts");
+        // (A program with two sources: `<hash>-<word>` is the second.)
+        let hash = hash.split('-').next().expect("a hash");
         let mut put = |there: bool, form: &str| {
             if !there {
                 return "None".to_owned();

@@ -157,15 +157,37 @@ static DEPTH: Mutex<Depth> = Mutex::new(Depth::new());
 /// that of their own; how often something was added; and what pictures of ours took.
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-/// Whether this rule is chosen.
+/// Whether this rule holds the ticks now.
 pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = xiaohu_native_core::switch::word("XIAOHU_NATIVE_LEAD", &["depth"]).is_some();
-        if on {
-            tracing::info!("lead: ticks go by how much lies in front of the card, up to {} times a frame's time", cap());
+    let (by_word, by_own) = chosen();
+    holds(by_word, by_own, super::reflex::makes_pictures())
+}
+
+/// Chosen by its own name it always does; with [`super::reflex::own_lead`] not while we make pictures: their pace was measured with the first rule alone.
+fn holds(by_word: bool, by_own: bool, pictures: bool) -> bool {
+    by_word || (by_own && !pictures)
+}
+
+/// Whether it comes and goes with the pictures we make.
+pub(super) fn rests_beside_pictures() -> bool {
+    let (by_word, by_own) = chosen();
+    by_own && !by_word
+}
+
+/// By its own name, and by [`super::reflex::own_lead`].
+fn chosen() -> (bool, bool) {
+    static CHOSEN: OnceLock<(bool, bool)> = OnceLock::new();
+    *CHOSEN.get_or_init(|| {
+        let by_word = xiaohu_native_core::switch::word("XIAOHU_NATIVE_LEAD", &["depth"]).is_some();
+        let by_own = super::reflex::own_lead() && !super::card::maker().is_some_and(|m| m != super::driver_profile::NVIDIA);
+        if by_word || by_own {
+            tracing::info!(
+                "lead: ticks go by how much lies in front of the card, up to {} times a frame's time{}",
+                cap(),
+                if by_word { "" } else { ", but not while we make pictures (XIAOHU_NATIVE_REFLEX_OWN_LEAD)" }
+            );
         }
-        on
+        (by_word, by_own)
     })
 }
 
@@ -641,6 +663,22 @@ mod tests {
         Frame { n, began, built: None, waited: 0.0, held, given: None }
     }
 
+    #[test]
+    fn our_own_lead_lets_go_while_pictures_are_made_and_the_rule_by_name_does_not() {
+        // By name, by our own lead, with pictures of ours: whether this rule holds.
+        for (by_word, by_own, pictures, is) in [
+            (false, false, false, false),
+            (false, true, false, true),
+            (false, true, true, false),
+            (true, false, true, true),
+            (true, true, true, true),
+        ] {
+            assert_eq!(holds(by_word, by_own, pictures), is, "{by_word} {by_own} {pictures}");
+        }
+        // It is switched off and on again in play, and is as before each time.
+        assert_eq!([false, true, false, true].map(|pictures| holds(false, true, pictures)), [true, false, true, false]);
+    }
+
     /// Frames of 14.4 ms and pictures of 1.6 behind them, whose lists come 4 ms late in every tenth and 8 in every twenty-fifth: the card hardly ever stands,
     /// and a tick does not begin earlier than it needs for that.
     #[test]
@@ -805,6 +843,52 @@ mod tests {
     fn how_deep_it_may_be_can_be_said_and_has_bounds() {
         assert_eq!([None, Some(""), Some("x"), Some("NaN")].map(cap_of), [CAP; 4]);
         assert_eq!([Some("0.9"), Some(" 9 "), Some("0")].map(cap_of), [0.9, 2.0, 0.6]);
+    }
+
+    /// Without generated pictures (19 ms GPU frame, 10 ms spread-out lists and uneven spikes): the card stays fed and `pictures` stays 0.
+    #[test]
+    fn without_generated_pictures_a_card_stays_fed() {
+        let start = Instant::now();
+        let at = |ms: f64| start + time(ms);
+        let mut d = Depth::new();
+        let (mut tick, mut card, mut batch, mut from, mut stood) = (0.0f64, 0.0f64, 0u64, 0.0, 0.0);
+        let mut coming: Vec<(f64, u8, u64)> = Vec::new();
+        for f in 1..=300u64 {
+            let came = tick;
+            let most = ms(d.most());
+            loop {
+                coming.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                let past = coming.partition_point(|e| e.0 <= tick);
+                for (t, what, n) in coming.drain(..past) {
+                    match what {
+                        0 => d.sent(What::Batch(n), at(t)),
+                        1 => _ = d.done(What::Batch(n), at(t)),
+                        _ => _ = d.whole(n),
+                    }
+                }
+                let left = ms(d.left(f, at(tick))).min((came + most - tick).max(0.0));
+                if left <= 0.1 {
+                    break;
+                }
+                tick += left.min(0.5);
+            }
+            d.frames.push_back(begun(f, at(tick), tick - came));
+            let late = if f % 25 == 0 { 6.0 } else if f % 10 == 0 { 3.0 } else { 0.0 };
+            for (after, takes) in [(5.0, 6.0), (9.0 + late * 0.5, 6.5), (13.0 + late, 6.5)] {
+                batch += 1;
+                let sent = tick + after;
+                stood += if f > 100 { f64::max(sent - card, 0.0) } else { 0.0 };
+                card = card.max(sent) + takes;
+                coming.extend([(sent, 0, batch), (card, 1, batch)]);
+            }
+            coming.push((tick + 13.0 + late + 0.01, 2, f));
+            if f == 100 {
+                from = card;
+            }
+            tick += 12.0;
+        }
+        let each = (card - from) / 200.0;
+        assert!(each < 19.3 && stood / 200.0 < 0.15 && d.pictures == 0.0 && d.lead < 45.0, "{each} ms a frame, stood {}, lead {}", stood / 200.0, d.lead);
     }
 
     #[test]

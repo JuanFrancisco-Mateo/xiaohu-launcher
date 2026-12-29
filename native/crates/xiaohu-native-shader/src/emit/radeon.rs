@@ -32,9 +32,12 @@ pub const TEST: u32 = 1 << 8;
 /// were lost. On by itself on an RX 9000: an RX 9060 XT ran so for 36,000 frames (29 Dec 2026). On an RX 7000 off, for nobody has run one: there they leave at
 /// the kill as on an RX 6000, on which that has run for 27,000.
 pub const KILLS: u32 = 1 << 9;
+/// The rays of our own programs are told that there are no boxes to look for, only triangles (`xiaohu-native-pack/build_radeon.rs`, `boxless`), as the
+/// converter's always are. Over [`CURES`], whose programs they are. Off unless asked for: no Radeon has run it.
+pub const NO_BOXES: u32 = 1 << 10;
 
 /// Each with its switch's name.
-pub const GROUPS: [(u32, &str); 10] = [
+pub const GROUPS: [(u32, &str); 11] = [
     (CURES, "XIAOHU_NATIVE_RADEON_CURES"),
     (JOINS, "XIAOHU_NATIVE_RADEON_JOINS"),
     (TAILS, "XIAOHU_NATIVE_RADEON_TAILS"),
@@ -45,10 +48,11 @@ pub const GROUPS: [(u32, &str); 10] = [
     (LONGER, "XIAOHU_NATIVE_RADEON_LONGER"),
     (TEST, "XIAOHU_NATIVE_RADEON_TEST"),
     (KILLS, "XIAOHU_NATIVE_RADEON_KILLS_GO_ON"),
+    (NO_BOXES, "XIAOHU_NATIVE_RADEON_NO_BOXES"),
 ];
 pub const ALL: u32 = (1 << GROUPS.len()) - 1;
 /// Those that are on where nothing is asked, but on an RX 9000 ([`usual`]).
-pub const USUAL: u32 = ALL & !(TEST | WAVES | KILLS);
+pub const USUAL: u32 = ALL & !(TEST | WAVES | KILLS | NO_BOXES);
 
 /// Those that are on where nothing is asked: each kind of card has the form that has run on it, and an RX 7000 the RX 6000's.
 pub const fn usual(rx_9000: bool) -> u32 {
@@ -199,6 +203,7 @@ mod tests {
         }
         assert!(![Some(Radeon::Rdna2), None].into_iter().any(|card| with(card, ALL, false, || kills_go_on(some))));
         assert_eq!((usual(false) & (WAVES | KILLS | TEST), usual(true) & (WAVES | KILLS | TEST)), (0, WAVES | KILLS));
+        assert_eq!([false, true].map(|rx_9000| usual(rx_9000) & NO_BOXES), [0; 2], "only when it is asked for");
     }
 
     #[test]

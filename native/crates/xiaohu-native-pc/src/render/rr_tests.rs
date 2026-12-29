@@ -215,11 +215,12 @@ fn mirrored_light_is_as_bright_as_the_engine_makes_it() {
     gpu.write_buffer(&scales, 0, &[2f32.to_le_bytes(), 0.5f32.to_le_bytes()].concat());
     // SAFETY: a plain question.
     let at = unsafe { scales.GetGPUVirtualAddress() };
-    let run = |light: &dyn Fn(u32, u32) -> u32, scales: u64| {
+    let run = |light: &dyn Fn(u32, u32) -> u32, scales: u64, times: f32| {
         fill(&gpu, &samples, DXGI_FORMAT_R11G11B10_FLOAT, 4, light);
         fill(&gpu, &lit, DXGI_FORMAT_R32_UINT, 4, |_, _| 7);
         let own = if scales == 0 { [2f32.to_bits(), 0.5f32.to_bits(), 1] } else { [0; 3] };
-        let words = [1f32.to_bits(), 1f32.to_bits(), 4f32.to_bits(), 0x1688, own[0], own[1], own[2]];
+        let mut words = [1f32.to_bits(), 1f32.to_bits(), 4f32.to_bits(), 0x1688, own[0], own[1], own[2]];
+        energy::press(&mut words, times);
         let l = energy::Lit { samples: &samples, rays: &rays, material: (&material, 28), exposure: &exposure, lit: &lit, scales, words };
         gpu.run(|list| energy::record(&gpu.device, list, &l).unwrap());
         let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, (PITCH * SIZE[1]).into(), D3D12_RESOURCE_FLAG_NONE);
@@ -232,22 +233,28 @@ fn mirrored_light_is_as_bright_as_the_engine_makes_it() {
     };
     for from in [at, 0] {
         // What is as bright everywhere stays so; what no ray of this picture is behind is the engine's.
-        let even = run(&|_, _| grey(2), from);
+        let even = run(&|_, _| grey(2), from, 1.0);
         for y in 0..SIZE[1] {
             assert_eq!([even(0, y), even(1, y)], [7, 7]);
             assert!((2..SIZE[0]).all(|x| (bright(even(x, y)) - 4.0).abs() < 0.05), "row {y}: {}", bright(even(9, y)));
         }
         // One bright point in sixteen: the mean is far below the plain one, and above the dark ones'.
-        let spots = run(&|x, y| if x % 4 == 0 && y % 4 == 0 { grey(6) } else { grey(0) }, from);
+        let spots = run(&|x, y| if x % 4 == 0 && y % 4 == 0 { grey(6) } else { grey(0) }, from, 1.0);
         let points: Vec<f32> = (0..SIZE[1]).flat_map(|y| (2..SIZE[0]).map(move |x| (x, y))).map(|(x, y)| bright(spots(x, y))).collect();
         let mean = points.iter().sum::<f32>() / points.len() as f32;
         let plain = (0..SIZE[1]).flat_map(|y| (2..SIZE[0]).map(move |x| (x, y))).map(|(x, y)| if x % 4 == 0 && y % 4 == 0 { 64.0 } else { 1.0 }).sum::<f32>() / points.len() as f32;
         assert!(mean > 1.0 && mean < 0.6 * plain, "{mean} of {plain}");
         assert!(bright(spots(8, 8)) < 32.0 && bright(spots(8, 8)) > bright(spots(9, 9)), "{} beside {}", bright(spots(8, 8)), bright(spots(9, 9)));
+        // Held down four times as strongly the bright points are darker, and what is as bright everywhere is not.
+        let held = run(&|x, y| if x % 4 == 0 && y % 4 == 0 { grey(6) } else { grey(0) }, from, 4.0);
+        let of_spots = |lit: &dyn Fn(u32, u32) -> u32| (0..SIZE[1]).step_by(4).flat_map(|y| (4..SIZE[0]).step_by(4).map(move |x| (x, y))).map(|(x, y)| bright(lit(x, y))).sum::<f32>();
+        assert!(of_spots(&held) < 0.9 * of_spots(&spots), "{} of {}", of_spots(&held), of_spots(&spots));
+        let even = run(&|_, _| grey(2), from, 4.0);
+        assert!((0..SIZE[1]).all(|y| (2..SIZE[0]).all(|x| (bright(even(x, y)) - 4.0).abs() < 0.05)));
     }
     // Scales that are numbers and whose product is none: all of it is the engine's.
     fill(&gpu, &exposure, DXGI_FORMAT_R32_FLOAT, 4, |_, _| f32::MAX.to_bits());
-    let none = run(&|_, _| grey(2), at);
+    let none = run(&|_, _| grey(2), at, 1.0);
     assert!((0..SIZE[1]).all(|y| (0..SIZE[0]).all(|x| none(x, y) == 7)));
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }

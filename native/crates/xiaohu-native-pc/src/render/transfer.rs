@@ -237,6 +237,22 @@ pub(super) unsafe fn within(object: usize) -> u64 {
     unsafe { if get::<u16>(object + 0x10) & 0x2040 != 0 { u64::from(get::<u32>(object + 0x14)) } else { 0 } }
 }
 
+/// What the clock calls a copy where they are told apart ([`clock::in_parts`]): into what, out of what, and in which part of the frame.
+fn called(to: Option<&Shape>, from: Option<&Shape>, of_processor: bool, phase: Option<u32>) -> (u64, String) {
+    let of = |t: Option<&Shape>| match t {
+        Some(t) if t.depth > 1 => format!("{}x{}x{} f{}", t.width, t.height, t.depth, t.format),
+        Some(t) => format!("{}x{} f{}", t.width, t.height, t.format),
+        None => "bytes".to_owned(),
+    };
+    let source = if of_processor { "the processor's".to_owned() } else { of(from) };
+    let phase = phase.map_or_else(String::new, |p| format!(", {}", crate::engine::order::phase_name(p)));
+    let name = format!("copies: {} <- {source}{phase}", of(to));
+    let mut kind = DefaultHasher::new();
+    (2u8, &name).hash(&mut kind);
+    // (Draws and dispatches by pass have one of the two highest bits, and the kinds with a name of their own are small numbers.)
+    ((kind.finish() & !(3u64 << 62)) | 1 << 61, name)
+}
+
 impl Recorder {
     /// Clears those of the context's targets `targets` has a bit for, and the depth and stencil, to the values the engine keeps with each
     /// texture.
@@ -316,9 +332,16 @@ impl Recorder {
                 return;
             }
             self.barriers();
-            self.mark(clock::COPIES, || "copies".into());
             let r = self.shared();
             let of_processor = get::<i32>(from) == 1;
+            if clock::in_parts() {
+                let shape = |end: usize| r.textures.get(get::<usize>(end + end::OBJECT)).map(|t| t.title);
+                let source = if of_processor { None } else { shape(from) };
+                let (kind, name) = called(shape(to).as_ref(), source.as_ref(), of_processor, crate::engine::order::phase());
+                self.mark(kind, || name.clone());
+            } else {
+                self.mark(clock::COPIES, || "copies".into());
+            }
             let done = if of_processor && is_texture(get(to + end::OBJECT)) {
                 self.rows_in(to, from)
             } else if of_processor {
@@ -1022,5 +1045,21 @@ impl Recorder {
             self.tracker.memory();
             self.worked = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod names {
+    use super::*;
+
+    #[test]
+    fn copies_are_told_apart_by_what_goes_where() {
+        let shape = |width, depth| Shape { dimension: 3, width, height: 960, depth, mips: 1, format: 41, samples: 1, flags: 0 };
+        let (a, b) = (shape(1704, 1), shape(852, 6));
+        let (kind, name) = called(Some(&a), Some(&b), false, None);
+        assert_eq!(name, "copies: 1704x960 f41 <- 852x960x6 f41");
+        assert_eq!((kind >> 61, called(Some(&a), Some(&b), false, None).0), (1, kind));
+        assert_eq!(called(None, Some(&a), true, None).1, "copies: bytes <- the processor's");
+        assert_ne!(called(Some(&b), Some(&a), false, None).0, kind);
     }
 }

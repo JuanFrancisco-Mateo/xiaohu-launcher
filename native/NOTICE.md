@@ -44,6 +44,12 @@
 > engine (GPL-3.0-or-later). Its letters are fonts that Windows has on the player's PC (Segoe UI, Cascadia Mono or Consolas, Microsoft YaHei UI,
 > Microsoft JhengHei UI): they are asked for by name, and none is given out with the program.
 
+> Added here, not in the base: `render/files.rs` (`XIAOHU_NATIVE_KEPT_TIGHT`: under a small limit fewer textures nobody shows are kept): the idea from **Tequila** (`recompdev/tequila`, commit `f0890fd`) and **Suspect** 3.1.1 (`DKSus17/Suspect`, patch 64), both GPL-3.0-or-later; written anew here.
+
+> Added here, not in the base: targets and depth textures at rest in the direct queue's own layout while the game has one queue (`render/textures.rs`, `render/layouts.rs`, `render/start.rs`, `engine/threads.rs`, `XIAOHU_NATIVE_PC_RENDER_NEAR`): after **Darner** (`tyr0nsur/Darner`, commits `ef80b712` and `e2862ff6`, GPL-3.0-or-later); joined here with our second queue, neural rendering and frame warp.
+
+> Added here, not in the base: **The march through fog, air and clouds** that asks for a step's textures together (`shaders/nvidia/fog_march.hlsli`, off by itself): its arithmetic is taken over from **Coroq** (InternalEXE/coroq), copyright (C) 2026 the Coroq contributors, GPL-3.0-or-later, and was changed on 24 and 29 December 2026.
+
 Darner is free software under the **GNU General Public License, version 3 or later** ([LICENSE](LICENSE)). This notice records upstream projects, authorship, and license terms for code and other material used by Darner. Project and product names may also appear in source code and documentation when needed to identify a compatibility target, dependency, protocol, or upstream project. Those names remain the property of their respective owners. Where the code and docs say "the original base", "an earlier fork" or "an earlier project", this file names the project they mean.
 
 ## Where the code comes from
@@ -240,6 +246,8 @@ Darner is free software under the **GNU General Public License, version 3 or lat
   - From **Hurricane** v2.6.1 and v2.6.3 by Kham-Dev (`github.com/Kham-Dev/Hurricane`, GPL-3.0-or-later): the stack put in order in the middle of a function (`xiaohu-native-loader` `callhook.rs`, commit `2a13610`); the lower floor for textures on cards under 10 GiB (`system/aim.rs`, commit `8b2926e`); recording threads by the fast cores (`engine/threads.rs`, after `larp-core/src/topology.rs`).
   - From **Tequila** v0.8.2 by recompdev and contributors (`github.com/recompdev/tequila`, GPL-3.0): fewer workers that look on after a short quiet (`engine/jobs.rs`, commit `07b78c18`); the heaps of the files' textures are not held while one is made (`render/files_card.rs`, commit `05539adb` by recompdev); the card's, the tick's and the sleep's time apart in the line of a long frame (`render/slow.rs`, after commit `63255c78` by Marc Mas).
   - A picture of the window waited for beside the frames (`render/screen.rs`, `render/pictures.rs`) follows our Classic engine's `crates/xiaohu-gpu/src/capture.rs`.
+
+- **VISE where the player has it** (`xiaohu-native-pc` `vise.rs`, `xiaohu-native-input` `vise_input.rs`, `docs/VISE.md`; off by itself): by **AryanPatelx**, pull request 15 (GPL-3.0-or-later): VISE begun without its stand-in for the controller library, the profile made for our larger program, and the input kept from the game while its menu is open; changed and joined here with our own work. **VISE** (VI Script Extender) is by letilav0 (<https://github.com/letilav0/VISE>, MIT): only the names and forms of three of its functions, of its menu's table and of its profile are used here, and nothing of it is given out with the program.
 
 Darner's own contributors are in the git history.
 

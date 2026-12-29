@@ -8,7 +8,8 @@
 //! ([`generate::Lie::Home`]) between lists. Only by name (`frame_generator = mvfg`): nobody who leaves it open gets it.
 //!
 //! The finer form of the passes makes the pictures; `XIAOHU_NATIVE_MVFG_FINE=0`: the plain one, as Classic has it. `XIAOHU_NATIVE_MVFG_FEWER_PASSES=1`: a picture in 6 passes in the place of 16, the same
-//! picture. `XIAOHU_NATIVE_MVFG_OFF`: rules left out for comparing ([`rules`]). `XIAOHU_NATIVE_MVFG_SHOTS=<n>`: what it makes, as files ([`shots`]).
+//! picture. `XIAOHU_NATIVE_MVFG_OFF`: rules left out for comparing ([`rules`]). `XIAOHU_NATIVE_MVFG_MENDS=1`: what is mended and not yet proven in play
+//! ([`mends`]). `XIAOHU_NATIVE_MVFG_SHOTS=<n>`: what it makes, as files ([`shots`]).
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -114,6 +115,28 @@ fn rules(list: &str) -> u32 {
     list.split(',').map(of).fold(0, |all, one| all | one)
 }
 
+/// The mends of the last pass, off: `1` for all, or names with commas between. band: no strip of moved road before the line where the newer frame ends.
+/// chance: no single unmoved pixels. smear: no dark dashes of a running thing's blur beside it. tried: no bites in its outline. dark: a shadow stays under
+/// its car by night. (The last three in the finer form alone.)
+/// And one that costs a pass and memory, by its name alone (`1,arm`), in the finer form: [`ARM`].
+fn mends(said: &str) -> u32 {
+    const ALL: [(&str, u32); 5] = [("band", 2048), ("chance", 4096), ("smear", 8192), ("tried", 16384), ("dark", 32768)];
+    let said = said.trim().to_ascii_lowercase();
+    let has = |name: &str| said.split(',').any(|one| one.trim() == name);
+    let every = ["1", "on", "true", "yes"].into_iter().any(has);
+    let arm = if has("arm") { ARM } else { 0 };
+    ALL.iter().filter(|(name, _)| every || has(name)).fold(arm, |all, (_, one)| all | one)
+}
+
+/// A limb that the newer frame hides in part is carried on whole, not cut along the newer frame's outline.
+const ARM: u32 = 65536;
+
+/// The numbers in `keys`: one to a texel, the counters, and for [`ARM`] one more to a texel: the newer frame's depth where the texel was before.
+fn numbers(grid: [u32; 2], mends: u32) -> u32 {
+    let texels = grid[0] * grid[1];
+    texels + COUNTERS + if mends & ARM != 0 { texels } else { 0 }
+}
+
 /// The passes of one picture in order, each with its level: 16, or 6 with fewer.
 fn turns(fewer: bool) -> impl Iterator<Item = (usize, usize)> {
     let step = if fewer { DOWN_STEP } else { 1 };
@@ -170,6 +193,7 @@ struct Programs {
     fine: bool,
     fewer: bool,
     off: u32,
+    mends: u32,
 }
 
 // SAFETY: D3D12's objects are free-threaded.
@@ -193,11 +217,12 @@ fn programs(device: &ID3D12Device) -> Made {
     let all = Programs::new(device, fine(), asked("XIAOHU_NATIVE_MVFG_FEWER_PASSES")).map(Arc::new);
     match &all {
         Ok(p) => tracing::info!(
-            "frame generation: MVFG's programs are made in {} ms: {}, a picture in {} passes{}",
+            "frame generation: MVFG's programs are made in {} ms: {}, a picture in {} passes{}{}",
             began.elapsed().as_millis(),
             if p.fine { "the finer form" } else { "the plain form" },
             turns(p.fewer).count(),
-            if p.off == 0 { String::new() } else { format!(", rules left out: {:#x}", p.off) }
+            if p.off == 0 { String::new() } else { format!(", rules left out: {:#x}", p.off) },
+            if p.mends == 0 { String::new() } else { format!(", mends: {:#x}", p.mends) }
         ),
         Err(why) => tracing::warn!("frame generation: MVFG's programs are not made: {why}"),
     }
@@ -242,7 +267,8 @@ impl Programs {
             own.push((*pass, make(if fine && *pass == RESOLVE_FILL { FILL_FINE } else { *code })?));
         }
         let off = std::env::var("XIAOHU_NATIVE_MVFG_OFF").map_or(0, |list| rules(&list));
-        Ok(Programs { device: device.clone(), signature, plain, own, fine, fewer, off })
+        let mends = std::env::var("XIAOHU_NATIVE_MVFG_MENDS").map_or(0, |list| mends(&list));
+        Ok(Programs { device: device.clone(), signature, plain, own, fine, fewer, off, mends })
     }
 
     fn of(&self, pass: usize) -> Option<&ID3D12PipelineState> {
@@ -392,7 +418,7 @@ impl Context {
         }
         let written = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let moves = |size| generate::texture(device, &generate::plain(size, MOVES, written));
-        let bytes = (u64::from(grid[0]) * u64::from(grid[1]) + u64::from(COUNTERS)) * 4;
+        let bytes = u64::from(numbers(grid, programs.mends)) * 4;
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: bytes,
@@ -499,7 +525,7 @@ impl Context {
                 scale_a: if there { before.scale } else { scale },
                 t: 0.5,
                 level: 0,
-                flags: self.programs.off | flags.iter().map(|&(on, flag)| if on { flag } else { 0 }).sum::<u32>(),
+                flags: self.programs.off | self.programs.mends | flags.iter().map(|&(on, flag)| if on { flag } else { 0 }).sum::<u32>(),
                 planes: said.planes,
                 tail: self.grid[0] * self.grid[1],
                 jitter,
@@ -569,7 +595,7 @@ impl Context {
         let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_UINT,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: self.grid[0] * self.grid[1] + COUNTERS, ..Default::default() } },
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: numbers(self.grid, self.programs.mends), ..Default::default() } },
         };
         // SAFETY: as above.
         unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), at(READS + 1)) };
@@ -596,6 +622,10 @@ impl Context {
             };
             if there {
                 run(PREP, 0, base, self.grid)?;
+                if self.programs.mends & ARM != 0 {
+                    // (Its second half, told by the level.)
+                    run(PREP, 0, &Constants { level: 1, ..*base }, self.grid)?;
+                }
             }
             for k in 0..count {
                 let mut c = *base;

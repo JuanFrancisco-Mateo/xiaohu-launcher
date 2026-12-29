@@ -142,7 +142,7 @@ impl ExtraDef {
 
 /// The rows for switches that were first to be had in `victory-settings.txt`
 /// alone. Their defaults are one line each in `xiaohu_core::menu_defaults`.
-pub(super) const SWITCH_ROWS: [&str; 22] = [
+pub(super) const SWITCH_ROWS: [&str; 23] = [
     "radeon_fast",
     "radeon_test",
     "steady_shadows",
@@ -153,6 +153,7 @@ pub(super) const SWITCH_ROWS: [&str; 22] = [
     "screen_textures",
     "even_frames",
     "fg_by_load",
+    "fg_room",
     "adaptive_frame",
     "neural_forecast",
     "skip_hidden",
@@ -243,7 +244,7 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.ram_profile.label",
         label_fallback: "16 GB RAM profile",
         about_key: "setting.ram_profile.about",
-        about_fallback: "For a PC with 16 GB of RAM: Default follows the chosen mode; On uses Series S 1080p, frame generation off and lower memory caps in Classic (as PLAY_16GB.cmd and Mode 16 do), and soft RAM trimming in Native. Takes effect after a restart.",
+        about_fallback: "For a PC with 16 GB of RAM: Default follows the chosen mode; On uses Series S 1080p, frame generation off and lower memory caps in Classic (as PLAY_16GB.cmd and Mode 16 do), and soft RAM trimming in Native. Takes effect after a restart. In Classic it is always on in Mode 16: choose another mode to turn it off.",
         choices: &[
             ("default", "", "Default (as the mode has it)"),
             ("off", "0", "off"),
@@ -436,6 +437,19 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         about_fallback: "Frame generation runs at 2x, and at 3x while the game's own frame rate stays low, so that the picture stays near your monitor's rate. At 3x the picture reacts a little later, and more of what you see is generated. Needs frame generation at 2x or 3x, with MVFG as the generator or a card that offers 3x by itself. Not tested much yet. Changes at once.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: menu_defaults::FG_BY_LOAD as usize,
+        live: true,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "fg_room",
+        victory_var: "XIAOHU_FG_ROOM",
+        xiaohu_var: Some("VICTORY_FG_ROOM"),
+        label_key: "setting.fg_room.label",
+        label_fallback: "Keep room for frame generation",
+        about_key: "setting.fg_room.about",
+        about_fallback: "Holds video memory free for frame generation from the start, ahead of textures kept for later, so it is less likely to pause when memory fills up. Textures you look away from may reload from disk sooner, and far textures may soften earlier on a full card. Off keeps today's automatic rules. Changes at once.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::FG_ROOM as usize,
         live: true,
         is_toggle: true,
     },
@@ -1523,7 +1537,7 @@ pub(super) fn hdr_display(choice: &str, windows_hdr_on: Option<bool>) -> String 
 /// five whose switches know their default themselves: a value the row does not understand is left to them. The light
 /// bar's is one as well: a colour typed as `RRGGBB` is none of the row's.
 fn applied_at_start(def: &ExtraDef, source: Source) -> bool {
-    (def.live || def.key == "dlss_preset") && !(matches!(def.key, "even_frames" | "fg_by_load" | "adaptive_frame" | "neural_forecast" | "skip_hidden" | "tune_pc" | "fast_detail" | "ds_light") && source == Source::Default)
+    (def.live || def.key == "dlss_preset") && !(matches!(def.key, "even_frames" | "fg_by_load" | "fg_room" | "adaptive_frame" | "neural_forecast" | "skip_hidden" | "tune_pc" | "fast_detail" | "ds_light") && source == Source::Default)
 }
 
 fn apply_extra(def: &ExtraDef, idx: usize) {
@@ -1549,6 +1563,7 @@ fn apply_extra(def: &ExtraDef, idx: usize) {
         "steady_shadows" => xiaohu_gpu::gi_fresh::ask_on(idx != 0),
         "color_filter" => crate::color_filter::ask(feel::percent(def.choices[idx].0).unwrap_or(100)),
         "fg_by_load" => xiaohu_gpu::dlssfg::ask_auto(idx != 0),
+        "fg_room" => xiaohu_gpu::cardmem::ask_fg_room(idx != 0),
         "adaptive_frame" => xiaohu_gpu::brain::ask(idx != 0),
         "neural_forecast" => xiaohu_gpu::brain::ask_neural(idx != 0),
         "skip_hidden" => xiaohu_gpu::brain::ask_skip_hidden(idx != 0),
@@ -3902,14 +3917,19 @@ fn choices_without_effect(
     lines
 }
 
+/// Whether a variable has a line in `victory-settings.txt` or a value in the environment. The launcher sets `VICTORY_MENU_CONSOLE` for the mode at
+/// every start: there it is nobody's choice, only in the file.
+fn is_named(name: &str, lines: &[(String, String)], in_environment: impl Fn(&str) -> bool) -> bool {
+    lines.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) || !name.eq_ignore_ascii_case("VICTORY_MENU_CONSOLE") && in_environment(name)
+}
+
 /// Says the choices [`choices_without_effect`] found and writes their lines, for the next start.
 fn carry_choices(extras: &mut [ExtraOpt], lines: &[(String, String)]) {
     if !xiaohu_core::switch::asked_either("XIAOHU_CARRY_CHOICES", "VICTORY_CARRY_CHOICES").unwrap_or(true) {
         return;
     }
     let found = choices_without_effect(extras, |name| {
-        lines.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
-            || std::env::var_os(name).is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+        is_named(name, lines, |name| std::env::var_os(name).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))
     });
     if found.is_empty() {
         return;
@@ -9988,7 +10008,7 @@ mod hdr_settings_tests {
         for source in [super::Source::SettingsIni, super::Source::VictorySettings, super::Source::EnvOrLauncher] {
             assert!(super::applied_at_start(even, source), "{source:?}");
         }
-        for key in ["fg_by_load", "adaptive_frame", "neural_forecast", "skip_hidden", "tune_pc", "fast_detail"] {
+        for key in ["fg_by_load", "fg_room", "adaptive_frame", "neural_forecast", "skip_hidden", "tune_pc", "fast_detail"] {
             assert!(!super::applied_at_start(row(key), super::Source::Default), "{key}");
             assert!(super::applied_at_start(row(key), super::Source::VictorySettings), "{key}");
         }
@@ -10481,6 +10501,19 @@ mod menu_audit_tests {
         carry_choices(&mut rows, &lines);
         assert!(rows.iter().all(|row| row.running == row.wanted));
         assert_eq!(std::fs::read_to_string(home.victory_settings()).unwrap(), text);
+    }
+
+    /// The console chosen in F1 goes along into a new folder, though the launcher names the mode's at every start.
+    #[test]
+    fn the_modes_console_does_not_hide_the_chosen_one() {
+        let set = |name: &str| name == "VICTORY_MENU_CONSOLE";
+        let found = |lines: &[(String, String)]| choices_without_effect(&mut rows_from_ini(&[("console", "series_s")]), |name| is_named(name, lines, set));
+        assert_eq!(found(&[]), [("XIAOHU_CONSOLE", "series-s")]);
+        // A line of the player's own counts, by the old name too.
+        assert!(found(&[("VICTORY_MENU_CONSOLE".to_owned(), "series-x".to_owned())]).is_empty());
+        assert!(found(&[("XIAOHU_CONSOLE".to_owned(), String::new())]).is_empty());
+        // Any other variable that is set is a choice as before.
+        assert!(is_named("XIAOHU_CONSOLE", &[], |_| true) && !is_named("VICTORY_MENU_CONSOLE", &[], |_| true));
     }
 
     #[test]

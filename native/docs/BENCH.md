@@ -8,7 +8,7 @@ engine's title. So **the `native/` folder does not compile without `apps/xiaohu/
 
 | Switch | What it does |
 |---|---|
-| `XIAOHU_TEST_SCENE=<name>,seat=foot[,name=value..]` | the scene: `parking`, `city-day`, `city-night`, `rain`, `bridge`, `forest`, and Classic's fields after it (`route`, `speed`, `for`, `stand`, `after`, `time`, `weather`, `clock`, `heading`, `start`). On foot only; cars, weapons and slow motion are refused. Refused without `XIAOHU_NATIVE_DATA_DIR` and `XIAOHU_NATIVE_INPUT_SCRIPT`. **No save of the game is written or deleted in such a run** |
+| `XIAOHU_TEST_SCENE=<name>,seat=foot[,name=value..]` | the scene: `parking`, `city-day`, `city-night`, `rain`, `bridge`, `forest`, and Classic's fields after it (`route`, `speed`, `for`, `stand`, `after`, `time`, `weather`, `clock`, `heading`, `start`, `wanted`: 1 to 5 stars behind the way's end, for a gunfight at one place, after `peace` seconds there, 45, to hold it against). On foot only; cars, weapons and slow motion are refused. Refused without `XIAOHU_NATIVE_DATA_DIR` and `XIAOHU_NATIVE_INPUT_SCRIPT`. **No save of the game is written or deleted in such a run** |
 | `XIAOHU_NATIVE_BENCH_PART=<0.2 to 1>` | with a scene: how much of the output's width and height is drawn for DLSS or FSR, any number |
 | `XIAOHU_NATIVE_LOG_FRAME_TIMES=1` | the frame lines below without a scene (a scene has them by itself) |
 | `XIAOHU_NATIVE_CAPTURE=<folder>` | a file `now` moved into the folder asks for the window's picture: `frame-<n>.png` there |

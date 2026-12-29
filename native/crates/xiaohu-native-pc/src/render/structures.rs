@@ -1,5 +1,6 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
-use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
+use super::super::careful::{self, Part};
+use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Place, Program as Step, SMALL_HEAD, TOP, Waits};
 use super::super::records;
 use super::*;
 use crate::system::pieces;
@@ -64,6 +65,31 @@ struct Build {
     size: Option<(u64, usize)>,
 }
 
+/// What the clock calls builds that run beside each other: for each whether it is of instances, and whether it is there already. (`parts`: [`clock::in_parts`].)
+fn called(builds: impl Iterator<Item = (bool, bool)>, parts: bool) -> (u64, &'static str) {
+    if !parts {
+        return (clock::STRUCTURES, "structures for rays");
+    }
+    let (mut tops, mut new, mut moved) = (false, false, false);
+    for (top, again) in builds {
+        *(if top {
+            &mut tops
+        } else if again {
+            &mut moved
+        } else {
+            &mut new
+        }) = true;
+    }
+    match (tops, new, moved) {
+        (true, false, false) => (clock::TOPS, "structures for rays: of instances"),
+        (false, true, false) => (clock::NEW_ONES, "structures for rays: new ones"),
+        (false, false, true) => (clock::MOVED_ONES, "structures for rays: brought up to date"),
+        (false, true, true) => (clock::NEW_AND_MOVED, "structures for rays: new ones and others brought up to date"),
+        // (The engine asks for those of instances by themselves.)
+        _ => (clock::STRUCTURES, "structures for rays"),
+    }
+}
+
 /// An address on the card as our programs take one: on 16 bytes, and what is left of it.
 fn split(va: u64) -> (u64, u32) {
     (va & !15, (va & 15) as u32)
@@ -114,7 +140,8 @@ impl Recorder {
             self.barriers();
             let r = self.shared();
             let list = self.list();
-            self.mark(clock::STRUCTURES, || "structures for rays".into());
+            let (kind, name) = if clock::in_parts() { (clock::SMALLER, "structures for rays: made smaller") } else { (clock::STRUCTURES, "structures for rays") };
+            self.mark(kind, || name.into());
             self.tracker.memory();
             self.tracker.emit(&list);
             for (&from, &to) in from.iter().zip(to) {
@@ -132,7 +159,8 @@ impl Recorder {
                 r.rays.made_small(from, to);
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
             }
-            rays::barrier(&list);
+            rays::note(&list, &to.iter().filter_map(|&to| r.rays.noted(to, false)).collect::<Vec<_>>());
+            rays::wait(&list, r.rays.waits, Place::Done);
             self.tracker.memory();
             self.worked = true;
         }
@@ -171,7 +199,7 @@ impl Recorder {
     /// As [`Recorder::begin`]; the tables are up to date.
     pub(super) unsafe fn asks_too_early(&mut self, n: usize, roots: &Roots, plan: &Plan) -> bool {
         let r = self.shared();
-        if !r.rays.waits_for_the_first_build() {
+        if !r.rays.waits_for_the_first_build() || runs_unbuilt(self.hashes()[0], careful::on(Part::Unbuilt)) {
             return false;
         }
         for v in plan.stages.iter().flat_map(|stage| &stage.structures) {
@@ -284,6 +312,11 @@ impl Recorder {
         } else {
             self.reach("a ray structure's input", address, len);
         }
+        // (Bytes in two pieces of the title's memory cannot be shown, and the first piece may be there already: the builder would read on behind its end.)
+        if careful::on(Part::Inputs) && address != 0 && !lies_whole(space, address, len) {
+            self.shared().why_of("a ray structure's input goes past what the card is shown", || format!("{len} bytes at {address:#x}"));
+            return 0;
+        }
         space.va(address)
     }
 
@@ -320,6 +353,10 @@ impl Recorder {
         }
         let mut places = Vec::with_capacity(geometries.len());
         for g in &geometries {
+            if !g.of_triangles() {
+                // (No program here takes one for a hit, and `XIAOHU_NATIVE_RADEON_NO_BOXES` counts on there being none.)
+                r.why("a geometry of boxes for rays");
+            }
             let [numbers, corners] = g.bytes();
             let numbers_at = if g.counts().0 != 0 { self.on_card(g.numbers_at(), numbers) } else { 0 };
             // (What says how to read small corners lies in front of them.)
@@ -344,7 +381,8 @@ impl Recorder {
         unsafe { self.make_room(batch, needs, job.to) }?;
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
-        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
+        let (keeping, beside) = all.keeps(geometries.len() as u64, triangles.into());
+        let kept = if top { 4 * u64::from(job.of.count) } else { beside };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
         let place = all.built(job.to, is, kept, top);
 
@@ -396,7 +434,7 @@ impl Recorder {
                 words.extend([g.number_bytes(), numbers_from, place, triangles]);
                 let of_nothing = r.nothing.va;
                 let from = [if from == 0 { of_nothing } else { from }, if others == 0 { of_nothing } else { others }];
-                batch.beside.push(Run { step: Step::Positions, words, from, to: all.pool(), beside: 0, groups: here.div_ceil(THREADS).max(1) });
+                batch.beside.push(Run { step: keeping, words, from, to: all.pool(), beside: 0, groups: here.div_ceil(THREADS).max(1) });
             }
             first += g.triangles();
         }
@@ -482,6 +520,7 @@ impl Recorder {
             let buffer = if small { crate::render::promise::again_in_words(|| rays::own_buffer(&r.device, bytes), || ()) } else { rays::own_buffer(&r.device, bytes) }?;
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
+            careful::lies(va, bytes, careful::BENCH, 0);
             let counts = &r.rays.counts;
             counts.bench_bytes.fetch_add(bytes, Relaxed);
             if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
@@ -490,6 +529,7 @@ impl Recorder {
                     counts.bench_grew.fetch_add(1, Relaxed);
                     tracing::info!("PC renderer: a build for rays needs {} KiB: its buffer grows from {} to {} MiB, in {:.2} ms", needs >> 10, old.bytes >> 20, bytes >> 20, began.elapsed().as_secs_f32() * 1e3);
                 }
+                careful::gone(old.va);
                 r.rays.no_longer(old.buffer);
             } else {
                 counts.benches.fetch_add(1, Relaxed);
@@ -509,9 +549,11 @@ impl Recorder {
         }
         let r = self.shared();
         let list = self.list();
-        self.mark(clock::STRUCTURES, || "structures for rays".into());
+        let (kind, name) = called(batch.builds.iter().map(|b| (b.of.kind == TOP, b.again)), clock::in_parts());
+        self.mark(kind, || name.into());
         self.tracker.memory();
         self.tracker.emit(&list);
+        let waits = r.rays.waits;
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
             let run = |runs: &[Run]| {
@@ -536,17 +578,17 @@ impl Recorder {
             }
             if !batch.unpacking.is_empty() {
                 run(&batch.unpacking);
-                rays::barrier(&list);
+                rays::wait(&list, waits, Place::Unpacked);
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
             run(&batch.beside);
             let at_once = r.rays.at_once();
             if at_once.is_some() && !batch.beside.is_empty() {
-                rays::barrier(&list);
+                rays::wait(&list, waits, Place::Unpacked);
             }
             for (i, b) in batch.builds.iter().enumerate() {
                 if at_once.is_some_and(|most| i != 0 && i % most == 0) {
-                    rays::barrier(&list);
+                    rays::wait(&list, waits, Place::Row);
                 }
                 self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
                 let flags = if b.again { r.rays.again(b.of.wanted()) } else { b.of.wanted() };
@@ -563,9 +605,12 @@ impl Recorder {
                 });
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
-            rays::barrier(&list);
+            rays::note(&list, &batch.builds.iter().filter_map(|b| r.rays.noted(b.to, b.of.kind == TOP)).collect::<Vec<_>>());
+            rays::wait(&list, waits, Place::Done);
+            let mut taken = false;
             for b in batch.builds.iter().filter(|b| b.of.kind == TOP) {
                 if self.take_instances(&list, b.to, b.instances, b.of.count) {
+                    taken = true;
                     self.state = 0;
                     self.sets[1] = Set::default();
                 }
@@ -586,12 +631,61 @@ impl Recorder {
                 list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
                 copied = true;
             }
-            if copied {
-                rays::barrier(&list);
+            match waits {
+                Waits::All => {
+                    if copied {
+                        rays::barrier(&list);
+                    }
+                    self.tracker.memory();
+                }
+                // (It ends with a wait for everything, in front of what comes next: also for the sizes, and for what was kept of instances.)
+                Waits::Own => self.tracker.memory(),
+                // (Who may touch what was built was told to wait above. The sizes are for the processor, some frames from now.)
+                Waits::Beside if taken => self.tracker.memory(),
+                Waits::Beside if copied => self.tracker.wait(Wait::COPIED),
+                Waits::Beside => {}
             }
         }
-        self.tracker.memory();
         self.worked = true;
+    }
+}
+
+/// Whether bytes end where the buffer they begin in does, or before: the card has no address that serves for the rest.
+fn lies_whole(space: &Space, address: u64, len: u64) -> bool {
+    len <= space.room(address)
+}
+
+#[cfg(test)]
+#[test]
+fn an_input_that_goes_past_a_piece_of_memory_is_seen() {
+    let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+    pieces::open_with(&gpu.device).expect("a device that opens memory");
+    let space = Space::new(&gpu.device).expect("the space");
+    let (bytes, piece) = (1u64 << 20, pieces::new(1 << 20, 0).expect("a piece") as u64);
+    space.show(piece, 64, Wants::Always("a test")).expect("shown");
+    let last = piece + bytes - 64;
+    space.show(last, 64, Wants::Always("a test")).expect("shown");
+    assert!(lies_whole(&space, last, 64) && lies_whole(&space, piece, bytes));
+    // What is behind it is another piece's, or nobody's: it cannot be shown, and what is there of it has an address all the same.
+    assert!(space.show(last, 100, Wants::Always("a test")).is_err() && space.va(last) != 0);
+    assert!(!lies_whole(&space, last, 100) && !lies_whole(&space, piece, bytes + 1));
+    // In a window there is room behind everything.
+    assert!(lies_whole(&space, 70 << 30, 1 << 30));
+}
+
+/// Whether a pass runs though a structure it names was never built, over the one with nothing in it: it writes then that its rays hit nothing, and what comes
+/// behind does not read what lay there before. All but the one that may not come back from there. (`as_classic`: our classic engine has it so on a Radeon,
+/// and Native with [`Part::Unbuilt`].)
+fn runs_unbuilt(program: Option<u64>, as_classic: bool) -> bool {
+    as_classic && program != Some(GATHERS[0])
+}
+
+#[cfg(test)]
+#[test]
+fn every_pass_waits_for_a_first_build_unless_it_is_to_be_as_in_classic() {
+    for program in [None, Some(1), Some(GATHERS[0]), Some(GATHERS[1])] {
+        assert!(!runs_unbuilt(program, false));
+        assert_eq!(runs_unbuilt(program, true), program != Some(0x3592_426e_3e91_42d8));
     }
 }
 
@@ -608,6 +702,15 @@ fn a_bench_begins_as_large_as_it_is_told_to_and_holds_every_build() {
     }
     assert_eq!([0, 1 << 20, 32 << 20, (32 << 20) + 1].map(|needs| bench_of(needs, false) >> 20), [32, 32, 32, 64]);
     assert_eq!([0, 1 << 20, 8 << 20, (8 << 20) + 1, 20 << 20, 40 << 20].map(|needs| bench_of(needs, true) >> 20), [8, 8, 8, 16, 32, 64]);
+}
+
+#[cfg(test)]
+#[test]
+fn builds_are_told_apart_by_what_is_done_where_that_is_asked_for() {
+    let (top, new, moved) = ((true, false), (false, false), (false, true));
+    let all: [&[(bool, bool)]; 5] = [&[top, top], &[new], &[moved, moved], &[moved, new], &[top, new]];
+    assert_eq!(all.map(|b| called(b.iter().copied(), true).0), [clock::TOPS, clock::NEW_ONES, clock::MOVED_ONES, clock::NEW_AND_MOVED, clock::STRUCTURES]);
+    assert!(all.iter().all(|b| called(b.iter().copied(), false) == (clock::STRUCTURES, "structures for rays")));
 }
 
 /// (The least a packed buffer is, for a source that says nothing.)

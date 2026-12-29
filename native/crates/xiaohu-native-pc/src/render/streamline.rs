@@ -1186,6 +1186,7 @@ impl State {
             tracing::info!("Streamline: frame generation off, the engine makes its pictures anew ({})", abi::result_name(code));
         }
         (self.on, self.generated, self.retained, self.earlier) = (false, 0, false, None);
+        super::guard::set_fg_live(false);
         self.calm = Calm::default();
         // (While it waits for that it shows none, and nothing is wrong with it.)
         self.silent.none = None;
@@ -1237,6 +1238,7 @@ impl State {
             // (Asked once, whatever it says.)
             self.retained = false;
             self.kept.clear();
+            super::guard::set_fg_live(self.on);
         }
         if !fine(code) {
             return well(code, "slDLSSGSetOptions");
@@ -1244,6 +1246,7 @@ impl State {
         tracing::info!("Streamline: frame generation {} ({})", if made > 0 { format!("on, {}x", made + 1) } else { format!("off, {why}") }, abi::result_name(code));
         (self.on, self.generated) = (made > 0, made);
         self.retained |= made > 0;
+        super::guard::set_fg_live(self.on || self.retained);
         Ok(())
     }
 }
@@ -1343,6 +1346,7 @@ pub(super) fn off() {
         }
         (state.on, state.generated, state.retained, state.earlier) = (false, 0, false, None);
         state.kept.clear();
+        super::guard::set_fg_live(false);
     }
 }
 

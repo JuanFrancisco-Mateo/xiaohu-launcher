@@ -1708,6 +1708,7 @@ mod tests {
             ("screen_textures", "XIAOHU_TEXTURES_FOR_SCREEN", "VICTORY_TEXTURES_FOR_SCREEN", "visual", false, defaults::SCREEN_TEXTURES),
             ("even_frames", "XIAOHU_FG_EVEN_SHOW", "VICTORY_FG_EVEN_SHOW", "framegen", true, defaults::FG_EVEN_SHOW),
             ("fg_by_load", "XIAOHU_FG_AUTO", "VICTORY_FG_AUTO", "framegen", true, defaults::FG_BY_LOAD),
+            ("fg_room", "XIAOHU_FG_ROOM", "VICTORY_FG_ROOM", "framegen", true, defaults::FG_ROOM),
             ("adaptive_frame", "XIAOHU_BRAIN", "VICTORY_BRAIN", "framegen", true, defaults::ADAPTIVE_FRAME),
             ("neural_forecast", "XIAOHU_BRAIN_NEURAL", "VICTORY_BRAIN_NEURAL", "framegen", true, defaults::NEURAL_FORECAST),
             ("skip_hidden", "XIAOHU_SKIP_HIDDEN", "VICTORY_SKIP_HIDDEN", "framegen", true, defaults::SKIP_HIDDEN),

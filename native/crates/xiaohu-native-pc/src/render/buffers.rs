@@ -430,6 +430,12 @@ impl Buffers {
             n(&c.microseconds) as f64 / 1000.0,
             self.whys.lock().unwrap_or_else(|e| e.into_inner()),
         ) + &rings::line()
+            + &if memory::pool_is_told() {
+                let all: Vec<(u64, u64, u64)> = self.books().by_object.values().map(|&(at, len)| (at, len, len)).collect();
+                memory::pool_pages("buffers", all.into_iter())
+            } else {
+                String::new()
+            }
     }
 }
 

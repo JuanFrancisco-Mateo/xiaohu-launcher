@@ -137,6 +137,8 @@ pub(crate) struct InPlace {
     stage: AtomicU8,
     /// Frames' ends at which the card still had memory of its own there.
     waited: AtomicU8,
+    /// The log has it that this one was left out.
+    said: AtomicBool,
 }
 
 /// Queues, for [`InPlace::owed`]. (The greater one is the one that is waited for longer.)
@@ -145,6 +147,27 @@ pub(super) const COMPUTE: u8 = 2;
 /// So many copies of a texture are made before it counts whether anybody has asked where it lies. (Whoever has it made and drawn into, and looks after some
 /// frames, finds what he would without all this.)
 const UNASKED: u32 = 64;
+
+/// `XIAOHU_NATIVE_PC_ROWS_NET=<frames>` (2 to 600; off): what is left out because nobody has the address ([`ROWS_ASKED`]) is brought all the same once in so
+/// many frames. Should somebody have a way to the memory that nobody knows of, what he finds there is that old at the most, and not for ever.
+/// (What lists of a compute queue leave out does not come round: that queue is off by itself.)
+const NET: &str = "XIAOHU_NATIVE_PC_ROWS_NET";
+
+/// How many frames that is; 0: nothing is brought.
+fn net() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let every = net_of(std::env::var(NET).ok().as_deref());
+        if every != 0 {
+            tracing::info!("PC renderer: rows nobody has the address of come once in {every} frames ({NET})");
+        }
+        every
+    })
+}
+
+fn net_of(said: Option<&str>) -> u64 {
+    said.and_then(|v| v.trim().parse().ok()).filter(|n| (2..=600).contains(n)).unwrap_or(0)
+}
 
 /// Rows of a texture in the title's memory.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,6 +237,8 @@ pub(crate) struct Tex {
     /// Its flags on the card.
     pub(crate) flags: u32,
     pub(crate) planes: u32,
+    /// Targets and depth textures rest in `DIRECT_QUEUE_COMMON` when on one queue.
+    pub(crate) near: bool,
     /// The card has no depth texture that shaders write. They write these of the same texels, one for each plane, which lie at home as well;
     /// the copies there and back are made where the engine says who comes next (`layouts.rs`).
     /// They are made with it, or where the engine first says that shaders write it ([`Textures::twin`]). Set and none: it has none, or they were refused.
@@ -607,6 +632,7 @@ struct Cards {
     /// Of [`STAND_INS`]: whether the other one is needed.
     stand_in: [bool; 3],
     device: ID3D12Device10,
+    one_queue: bool,
 }
 
 /// A texture that was given up: in which frame, and whether it was to go before that has passed, but somebody had it.
@@ -674,6 +700,8 @@ pub(crate) struct Textures {
     wrote: Mutex<Vec<Arc<Tex>>>,
     /// Those somebody asked for after a copy on a compute queue was left out: whether a frame has ended since, and how many copies there were.
     late: Mutex<Vec<(Arc<Tex>, bool, u32)>>,
+    /// Those that were left out and come back in their turn ([`NET`]), and the frame in which each was left out first.
+    resting: Mutex<Vec<(Arc<Tex>, u64)>>,
     pub(crate) counts: Counts,
     /// Somebody makes what shaders write of a depth texture, and has it shown ([`Self::twin`]).
     twinning: Mutex<()>,
@@ -747,13 +775,14 @@ impl Textures {
             r.is_err() || s.Support1.0 & both != both
         });
         Ok(Textures {
-            cards: Cards { stand_in, device: device.cast().map_err(err("the device is no ID3D12Device10"))? },
+            cards: Cards { stand_in, device: device.cast().map_err(err("the device is no ID3D12Device10"))?, one_queue: false },
             by_object: RwLock::default(),
             targets: RwLock::default(),
             copied: RwLock::default(),
             next: AtomicU32::new(1),
             wrote: Mutex::default(),
             late: Mutex::default(),
+            resting: Mutex::default(),
             counts: Counts::default(),
             twinning: Mutex::default(),
             failed: Mutex::new(Vec::new()),
@@ -943,6 +972,8 @@ impl Textures {
     /// The same without what shaders write in its place ([`Tex::lacks_twins`]), for one the engine clears to `clear` ([`resources::cleared_to`]).
     fn make_for(&self, title: Shape, clear: Option<[u32; 5]>) -> Result<Tex, String> {
         let (format, mut casts, flags) = self.plan(&title);
+        let near = self.cards.one_queue && flags & (TARGET | DEPTH) != 0;
+        let home = if near { D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON } else { D3D12_BARRIER_LAYOUT_COMMON };
         let desc = |format: u32, flags: u32| D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION(title.dimension as i32),
             Width: title.width,
@@ -964,7 +995,7 @@ impl Textures {
                     &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                     D3D12_HEAP_FLAG_NONE,
                     &desc(format, flags),
-                    D3D12_BARRIER_LAYOUT_COMMON,
+                    home,
                     clear.map(std::ptr::from_ref),
                     None,
                     if list.is_empty() { None } else { Some(&list) },
@@ -1016,7 +1047,13 @@ impl Textures {
             // SAFETY: a texture just made; the name is copied.
             let _ = unsafe { resource.SetName(&name) };
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins_shown: AtomicBool::new(twins.get().is_some()), twins_refused: AtomicU64::new(0), twins, bytes: all, beside: AtomicU64::new(0), in_place: None, laid: 0, used: stale::Used::now(), dead: AtomicBool::new(false), came_back: AtomicBool::new(false) })
+        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, near, twins_shown: AtomicBool::new(twins.get().is_some()), twins_refused: AtomicU64::new(0), twins, bytes: all, beside: AtomicU64::new(0), in_place: None, laid: 0, used: stale::Used::now(), dead: AtomicBool::new(false), came_back: AtomicBool::new(false) })
+    }
+
+    /// Targets and depth textures rest in `DIRECT_QUEUE_COMMON` (`Tex::near`) when on one queue.
+    pub(super) fn on_one_queue(mut self, on: bool) -> Self {
+        self.cards.one_queue = on;
+        self
     }
 
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a
@@ -1043,6 +1080,7 @@ impl Textures {
             owed: AtomicU8::new(0),
             stage: AtomicU8::new(InPlace::NOT_YET),
             waited: AtomicU8::new(0),
+            said: AtomicBool::new(false),
         })
     }
 
@@ -1184,6 +1222,9 @@ impl Textures {
     /// One that a list for `queue` wrote stays where it is, because nobody has the address of the title's memory for it.
     pub(super) fn left_out(&self, t: &Arc<Tex>, queue: u8) {
         let Some(p) = &t.in_place else { return };
+        if p.given_up() {
+            return;
+        }
         // (If somebody asks at this moment, either he finds this or it is found below that he did.)
         // (Of both queues the compute queue's counts: its copy has to wait longer.)
         p.owed.fetch_max(queue, SeqCst);
@@ -1192,6 +1233,55 @@ impl Textures {
         }
         self.counts.rows_left.fetch_add(1, Relaxed);
         self.counts.left_bytes.fetch_add(p.rows.bytes, Relaxed);
+        if !p.said.swap(true, Relaxed) {
+            tracing::info!(
+                "PC renderer: rows nobody has the address of stay with the card: tex{} {}x{}, format {}, {} KiB",
+                t.id,
+                t.title.width,
+                t.title.height,
+                t.title.format,
+                p.rows.bytes >> 10
+            );
+        }
+    }
+
+    /// Of those that were left out, whatever has waited for `every` frames is brought at this frame's end.
+    fn come_round(&self, left: &[Arc<Tex>], every: u64) {
+        if every == 0 {
+            return;
+        }
+        let now = self.frame.load(Relaxed);
+        let mut due = Vec::new();
+        {
+            let mut resting = self.resting.lock().unwrap_or_else(|e| e.into_inner());
+            for t in left {
+                if t.in_place.as_ref().is_some_and(|p| !p.given_up() && p.owed.load(SeqCst) == GRAPHICS)
+                    && !resting.iter().any(|(o, _)| o.id == t.id)
+                {
+                    resting.push((t.clone(), now));
+                }
+            }
+            resting.retain(|(t, since)| {
+                // (One that was brought meanwhile, that is given up, or that a compute queue owes waits for nothing here.)
+                let waits = t.in_place.as_ref().is_some_and(|p| !p.given_up() && p.owed.load(SeqCst) == GRAPHICS);
+                let is_due = waits && now.saturating_sub(*since) + 1 >= every;
+                if is_due {
+                    due.push(t.clone());
+                }
+                waits && !is_due
+            });
+        }
+        for t in &due {
+            if let Some(p) = &t.in_place
+                && p.owed.compare_exchange(GRAPHICS, 0, SeqCst, SeqCst).is_ok()
+            {
+                if left.iter().any(|o| o.id == t.id) {
+                    self.counts.rows_left.fetch_sub(1, Relaxed);
+                    self.counts.left_bytes.fetch_sub(p.rows.bytes, Relaxed);
+                }
+                self.wrote(vec![t.clone()]);
+            }
+        }
     }
 
     /// The title has the address of the texture at `object` from now on. What was left out before goes there at the next frame's end.
@@ -1199,6 +1289,9 @@ impl Textures {
         if let Some(t) = self.get(object)
             && let Some(p) = &t.in_place
         {
+            if p.said.load(Relaxed) {
+                tracing::info!("PC renderer: somebody asks for the address of tex{}, which was left out so far: its rows come from now on", t.id);
+            }
             self.owed(&t, p);
         }
     }
@@ -1214,6 +1307,11 @@ impl Textures {
 
     /// The frame's end: those that were written since the last one and nobody has the address of are left out, and those somebody asked for late come along.
     pub(crate) fn choose(&self) {
+        self.choose_with(net());
+    }
+
+    /// The same, with what is left out coming round once in `every` frames (0: never).
+    fn choose_with(&self, every: u64) {
         let mut due = Vec::new();
         self.late.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|(t, ended, copies)| {
             // (One that was written again since, by a list that knew of it, is there; one that was given up is nobody's.)
@@ -1227,12 +1325,14 @@ impl Textures {
         let left: Vec<Arc<Tex>> =
             self.wrote.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |t| !t.in_place.as_ref().is_some_and(InPlace::wanted)).collect();
         left.iter().for_each(|t| self.left_out(t, GRAPHICS));
+        self.come_round(&left, every);
     }
 
     fn retire(&self, t: Arc<Tex>) {
         if let Some(p) = &t.in_place {
             // (Nobody reads it there any more, and by the frame's end the memory may be somebody else's.)
             self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|o| o.id != t.id);
+            self.resting.lock().unwrap_or_else(|e| e.into_inner()).retain(|(o, _)| o.id != t.id);
             if p.give_up()
                 && let Some(tell) = self.left.get()
             {
@@ -1529,6 +1629,16 @@ impl Textures {
         Some(bytes)
     }
 
+    /// What those in the engine's pool of render targets would take if they shared memory as on the console ([`crate::system::memory::pool_pages`]).
+    fn pool_line(&self) -> String {
+        if !crate::system::memory::pool_is_told() {
+            return String::new();
+        }
+        let all = self.all();
+        let lies = lies(&all);
+        crate::system::memory::pool_pages("textures", all.iter().zip(&lies).map(|((_, t), l)| (l.at, l.bytes, t.all_bytes())))
+    }
+
     /// Those nobody wrote for long, for the log: which sizes have most of it, and how much is surely no part of the picture any more ([`stale`]).
     fn old_ones(&self) -> String {
         let all = self.all();
@@ -1620,7 +1730,7 @@ impl Textures {
             c.rows_later.load(Relaxed),
             c.rows_left.load(Relaxed),
             c.left_bytes.load(Relaxed) >> 20,
-            self.old_ones() + &self.twins_line() + &self.dead_line() + &went()
+            self.old_ones() + &self.twins_line() + &self.dead_line() + &went() + &self.pool_line()
         )
     }
 }
@@ -1659,6 +1769,65 @@ mod tests {
 
     fn words(dimension: u32, width: u32, height: u32, depth: u32, mips: u32, format: u32, samples: u32, flags: u32) -> [u32; 14] {
         [dimension, 0, 0, 0, width, 0, height, depth | mips << 16, format, samples, 0, 0, flags, 0]
+    }
+
+    #[test]
+    fn only_a_number_of_frames_has_rows_come_round() {
+        assert_eq!([Some("8"), Some(" 2 "), Some("600")].map(net_of), [8, 2, 600]);
+        assert_eq!([None, Some(""), Some("0"), Some("1"), Some("601"), Some("-4"), Some("on")].map(net_of), [0; 7]);
+    }
+
+    /// What nobody has the address of is left out after its first copies; with a net it comes once in so many frames, also when it is written no more.
+    #[test]
+    fn what_is_left_out_comes_round() {
+        let Some(gpu) = Gpu::get() else { return };
+        let memory = Box::leak(vec![0u8; 64 << 10].into_boxed_slice()).as_ptr() as u64;
+        for (every, copies) in [(0, 0), (2, 20), (4, 10), (8, 5)] {
+            let textures = Textures::new(&gpu.device).expect("textures");
+            let mut of = words(3, 64, 64, 1, 1, 28, 1, TARGET);
+            of[11] = 0x100;
+            let object = resources::tests::plain(of, memory);
+            let t = textures.of(object, &of).expect("a texture");
+            let p = t.in_place.as_ref().expect("a place in the title's memory");
+            let ends = |writes: bool| {
+                if writes {
+                    textures.wrote(vec![t.clone()]);
+                }
+                textures.choose_with(every);
+                let brought = textures.written().len();
+                (0..brought).for_each(|_| p.copied());
+                textures.frame();
+                brought
+            };
+            // Whoever had it made may have the address: every frame.
+            assert_eq!((0..3).map(|_| ends(true)).sum::<usize>(), 3);
+            resources::nobody_has(object);
+            while p.copies.load(Relaxed) < UNASKED {
+                p.copied();
+            }
+            assert_eq!((0..40).map(|_| ends(true)).sum::<usize>(), copies, "once in {every} frames");
+            assert_eq!(textures.counts.rows_left.load(Relaxed), (40 - copies) as u64, "brought frames are not left out");
+            // Written once more and then no more: it comes, once.
+            assert_eq!((0..20).map(|n| ends(n == 0)).sum::<usize>(), usize::from(every != 0));
+            assert!(textures.resting.lock().unwrap().is_empty());
+            // What a compute queue also owes does not enter `late` via the net.
+            if every != 0 {
+                textures.wrote(vec![t.clone()]);
+                textures.choose_with(every);
+                textures.left_out(&t, COMPUTE);
+                for _ in 0..every {
+                    textures.frame();
+                    textures.choose_with(every);
+                }
+                assert!(textures.late.lock().unwrap().is_empty() && textures.resting.lock().unwrap().is_empty());
+            }
+            // A retired texture is neither counted nor logged as left out.
+            let before = textures.counts.rows_left.load(Relaxed);
+            p.said.store(false, Relaxed);
+            p.give_up();
+            textures.left_out(&t, GRAPHICS);
+            assert_eq!((textures.counts.rows_left.load(Relaxed), p.said.load(Relaxed)), (before, false));
+        }
     }
 
     /// Without a list or a view that has it, a texture can go and come again; else it stays.

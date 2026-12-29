@@ -49,11 +49,16 @@ struct Asked {
     sky: SkyPlan,
     /// The title draws its small map in the game that is loaded, and is waited for until it does.
     map: bool,
+    /// Stars, once the way is over (nought: none), and so long the player stands there in peace before.
+    wanted: u32,
+    peace: Duration,
 }
 
 /// A scene's name, then `,name=value` as often as wanted, a later one before an earlier one: `heading` (degrees), `start` (a point), `route` (points
 /// `x/y/z+x/y/z+...`), `way` (`slide`), `seat` (`foot`), `speed` (m/s), `after`, `stand` and `for` (seconds), `time` (`HH:MM`), `clock` (`stop`, `run`),
-/// `weather`, `map` (`no`: the loaded game has no small map, so nobody waits for it). Classic's grammar without its cars, weapons and slow motion.
+/// `weather`, `map` (`no`: the loaded game has no small map, so nobody waits for it), `wanted` (1 to 5: the police come behind the way's end, for a
+/// gunfight), `peace` (seconds at the way's end before they come, 45: what is measured there is what the fight is held against). Classic's grammar
+/// without its cars, weapons and slow motion.
 fn parse(text: &str) -> Result<Asked, String> {
     let (name, more) = text.trim().split_once(',').map_or((text.trim(), None), |(name, more)| (name.trim(), Some(more)));
     let line = scenes::line(name).ok_or_else(|| format!("no scene '{name}', there are {}", scenes::NAMES.join(", ")))?;
@@ -65,7 +70,7 @@ fn parse(text: &str) -> Result<Asked, String> {
         "stay" => Where::Stay,
         points => way(points)?,
     };
-    let (mut sky, mut map) = (SkyPlan::default(), true);
+    let (mut sky, mut map, mut wanted, mut peace) = (SkyPlan::default(), true, 0, None);
     let mut plan = Plan {
         to,
         start: None,
@@ -119,6 +124,8 @@ fn parse(text: &str) -> Result<Asked, String> {
                     _ => return Err(wrong()),
                 }
             }
+            "wanted" => wanted = number(1.0, 5.0)? as u32,
+            "peace" => peace = Some(Duration::from_secs_f32(number(1.0, 600.0)?)),
             "speed" => plan.speed = number(5.0, 80.0)?,
             "after" => plan.after = Duration::from_secs_f32(number(1.0, 600.0)?),
             "stand" => plan.stand = Duration::from_secs_f32(number(0.0, 600.0)?),
@@ -129,11 +136,14 @@ fn parse(text: &str) -> Result<Asked, String> {
     if sky.runs && sky.time.is_none() {
         return Err("'clock' needs a 'time'".into());
     }
+    if peace.is_some() && wanted == 0 {
+        return Err("'peace' needs 'wanted'".into());
+    }
     // (Asking the title for a car near a place needs a guard of Classic's that is not here.)
     if plan.to != Where::Stay && (plan.driver || plan.seat != Seat::Foot) {
         return Err("Native goes on foot only: add seat=foot, for both engines".into());
     }
-    Ok(Asked { scene: name.to_owned(), plan, sky, map })
+    Ok(Asked { scene: name.to_owned(), plan, sky, map, wanted, peace: peace.unwrap_or(Police::PEACE) })
 }
 
 /// Points `x/y/z+x/y/z+...`, two at least.
@@ -182,7 +192,35 @@ const SCRIPTS: [u32; 6] = [0x08D1_7348, 0xB63F_E7D7, 0xBAB1_B2FB, 0x0E8E_47D1, 0
 /// A scene is looked after only when the player has been in the world for so long.
 const IN_WORLD: Duration = Duration::from_secs(3);
 
-/// What goes on beside the way: the sky, the camera, and the word whether the scene is there.
+/// The police of a scene with a gunfight. While the way goes on they are sent away ([`World::calm`]), so they come behind it.
+struct Police {
+    wanted: u32,
+    peace: Duration,
+    next: Option<Duration>,
+    asked: bool,
+}
+
+impl Police {
+    /// So long the player stands at the way's end before they are asked for: the same place without a fight, in the same run.
+    const PEACE: Duration = Duration::from_secs(45);
+    /// They are asked for again and again after that: the title forgets a player it does not see.
+    const AGAIN: Duration = Duration::from_secs(20);
+
+    /// The stars to ask for now, if it is time; and whether it is the first time.
+    fn due(&mut self, over: bool, now: Duration) -> Option<(u32, bool)> {
+        if self.wanted == 0 || !over {
+            return None;
+        }
+        let next = *self.next.get_or_insert(now + self.peace);
+        if now < next {
+            return None;
+        }
+        self.next = Some(now + Self::AGAIN);
+        Some((self.wanted, !std::mem::replace(&mut self.asked, true)))
+    }
+}
+
+/// What goes on beside the way: the sky, the camera, the police, and the word whether the scene is there.
 struct Scene {
     name: String,
     sky: Sky,
@@ -190,6 +228,7 @@ struct Scene {
     said: bool,
     /// So often the idle camera was sent away.
     idled: u32,
+    police: Police,
 }
 
 impl Scene {
@@ -211,6 +250,12 @@ impl Scene {
             return;
         }
         self.sky.tick(now, title, say);
+        if let Some((stars, first)) = self.police.due(course.ready() && course.over(), now) {
+            title.call(title::SET_WANTED, &[0, u64::from(stars), 0, 0, 0], 0);
+            if first {
+                say(format!("test scene: wanted {stars}"));
+            }
+        }
         // No hand is at the pad: after a while the title would show the player from all sides, in a letterbox.
         if title.is(IDLE_CAMERA, &[]) {
             title.call(END_IDLE_CAMERA, &[], 0);
@@ -309,7 +354,7 @@ pub(crate) unsafe fn install(base: usize) {
     let var = |name: &str| std::env::var(name).ok();
     meter::begins();
     shots::begins();
-    let Asked { scene, plan, sky, map } = match asked(var) {
+    let Asked { scene, plan, sky, map, wanted, peace } = match asked(var) {
         None => return,
         Some(Err(why)) => return tracing::warn!("test drive: REFUSED ({SCENE}): {why}"),
         Some(Ok(asked)) => asked,
@@ -317,6 +362,10 @@ pub(crate) unsafe fn install(base: usize) {
     // SAFETY: by contract.
     if let Some(why) = unsafe { title::missing(base) } {
         return tracing::warn!("test drive: REFUSED: {why}");
+    }
+    // SAFETY: by contract.
+    if wanted > 0 && !unsafe { title::has_police(base) } {
+        return tracing::warn!("test drive: REFUSED: the native for the police is not the one it should be");
     }
     if let Some(part) = var(PART) {
         match part.trim().parse::<f64>().ok().filter(|part| (0.2..=1.0).contains(part)) {
@@ -332,7 +381,7 @@ pub(crate) unsafe fn install(base: usize) {
     let _ = RUNNING.set(Mutex::new(Running {
         title: Title { base, map },
         course: Course::new(plan),
-        scene: Scene { name: scene, sky: Sky::new(sky), said: false, idled: 0 },
+        scene: Scene { name: scene, sky: Sky::new(sky), said: false, idled: 0, police: Police { wanted, peace, next: None, asked: false } },
         began: Instant::now(),
         script: None,
         frame: u64::MAX,
@@ -368,6 +417,18 @@ mod tests {
         for text in ["city-day", "city-day,seat=must", "city-day,seat=foot,way=car", "city-day,seat=foot,gun=auto", "nowhere", "", "city-day,seat=foot,for=soon"] {
             assert!(parse(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn the_police_come_behind_the_way_and_again() {
+        assert_eq!([parse("city-day,seat=foot").unwrap().wanted, parse("city-day,seat=foot,for=40,wanted=5").unwrap().wanted], [0, 5]);
+        assert!(parse("parking,wanted=6").is_err() && parse("parking,wanted=0").is_err() && parse("parking,peace=20").is_err());
+        assert_eq!([parse("parking,wanted=5").unwrap().peace, parse("parking,peace=20,wanted=5").unwrap().peace], [45, 20].map(Duration::from_secs));
+        let at = Duration::from_millis;
+        let mut p = Police { wanted: 5, peace: at(30_000), next: None, asked: false };
+        assert_eq!([p.due(false, at(9000)), p.due(true, at(10_000)), p.due(true, at(39_900))], [None; 3]);
+        assert_eq!([p.due(true, at(40_000)), p.due(true, at(59_900)), p.due(true, at(60_000))], [Some((5, true)), None, Some((5, false))]);
+        assert_eq!(Police { wanted: 0, peace: at(0), next: None, asked: false }.due(true, at(99_000)), None);
     }
 
     #[test]

@@ -1012,4 +1012,14 @@ mod tests {
         assert_eq!((explicit.menu("console"), explicit.is_by_mode("console"), explicit.menu("ram_trim"), explicit.is_by_mode("ram_trim")), (Some("series-x"), false, Some("soft"), false));
         assert!(explicit.odd.is_empty(), "{:?}", explicit.odd);
     }
+
+    #[test]
+    fn fg_room_maps_from_classic_lines_and_ini_to_native_menu() {
+        assert_eq!(translate("", "", "").menu("fg_room"), None);
+        assert_eq!(translate("", "", "XIAOHU_FG_ROOM=1\n").menu("fg_room"), Some("1"));
+        assert_eq!(translate("", "", "VICTORY_FG_ROOM=on\n").menu("fg_room"), Some("1"));
+        assert_eq!(translate("", "", "XIAOHU_FG_ROOM=0\n").menu("fg_room"), Some("0"));
+        assert_eq!(translate("", "[xiaohu]\nfg_room = on\n", "").menu("fg_room"), Some("1"));
+        assert_eq!(translate("", "[xiaohu]\nfg_room = off\n", "").menu("fg_room"), Some("0"));
+    }
 }

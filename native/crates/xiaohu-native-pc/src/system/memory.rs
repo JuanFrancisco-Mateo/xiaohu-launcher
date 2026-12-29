@@ -4,7 +4,7 @@
 //! range is a range: the heaps have memory at once, in pieces the card can be shown ([`pieces`]), what is streamed gets it as it comes
 //! ([`super::streamed`]), the heap both processors use as it is handed out, and the pool of the render targets has none: each of those is a
 //! texture on the card, and its address no more than a name.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
@@ -288,7 +288,50 @@ pub(crate) extern "system" fn pool_range(bytes: usize) -> usize {
 pub(crate) fn in_pool(at: u64) -> bool {
     POOL_RANGES.read().unwrap_or_else(PoisonError::into_inner).iter().any(|[from, to]| (*from as u64..*to as u64).contains(&at))
 }
-extern "system" fn pool_page(_at: usize, _number: u64) {}
+/// The engine lays page `number` of the pool behind the 64 KiB at `at`. Ours have memory of their own, so this is only for the log ([`pool_pages`]).
+extern "system" fn pool_page(at: usize, number: u64) {
+    if pool_is_told() {
+        POOL_MAPPED.lock().unwrap_or_else(PoisonError::into_inner).insert(at / PAGE, number);
+    }
+}
+
+/// Which page lies behind which 64 KiB of the pool's addresses, if somebody wants to know.
+static POOL_MAPPED: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
+
+/// `XIAOHU_NATIVE_POOL_PAGES=1`: the log says how many pages the engine would have needed for what we give memory of its own.
+pub(crate) fn pool_is_told() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_POOL_PAGES"))
+}
+
+/// For the log: `all` are things in the engine's memory, each with its address, its bytes there and the bytes it has on the card. Of those in the pool: how
+/// much they have on the card, how many addresses they lie over, how many different pages are behind those, and how many the pool has in all.
+pub(crate) fn pool_pages(what: &str, all: impl Iterator<Item = (u64, u64, u64)>) -> String {
+    let mapped = POOL_MAPPED.lock().unwrap_or_else(PoisonError::into_inner);
+    let [n, card, addresses, pages, bare] = behind(&mapped, all.filter(|&(at, ..)| in_pool(at)));
+    let whole = mapped.values().collect::<HashSet<_>>().len() as u64;
+    let mib = |pages: u64| pages * PAGE as u64 >> 20;
+    format!(
+        "; the engine's pool: {n} {what} with {} MiB on the card lie over {} MiB of addresses and {} MiB of pages ({} MiB without a page); {} MiB of pages in all",
+        card >> 20,
+        mib(addresses),
+        mib(pages),
+        mib(bare),
+        mib(whole)
+    )
+}
+
+/// How many there are, their bytes on the card, and in pages of 64 KiB: the different addresses, the different pages behind them, and addresses without one.
+fn behind(mapped: &BTreeMap<usize, u64>, all: impl Iterator<Item = (u64, u64, u64)>) -> [u64; 5] {
+    let (mut n, mut card, mut addresses) = (0, 0, HashSet::new());
+    for (at, bytes, on_card) in all.filter(|a| a.1 != 0) {
+        (n, card) = (n + 1, card + on_card);
+        addresses.extend(at as usize / PAGE..=(at + bytes - 1) as usize / PAGE);
+    }
+    let pages: HashSet<u64> = addresses.iter().filter_map(|at| mapped.get(at).copied()).collect();
+    let bare = addresses.iter().filter(|at| !mapped.contains_key(at)).count();
+    [n, card, addresses.len() as u64, pages.len() as u64, bare as u64]
+}
 
 // ---- The block of the frames' data ---------------------------------------------------------------------------------------------------------
 
@@ -478,6 +521,16 @@ mod tests {
         // SAFETY: asks about an address, into a place of ours.
         unsafe { VirtualQuery(Some(at as *const c_void), &mut what, size_of_val(&what)) };
         what.State == MEM_COMMIT && what.Protect == PAGE_READWRITE
+    }
+
+    #[test]
+    fn things_that_share_pages_are_counted_once() {
+        const P: u64 = PAGE as u64;
+        // Addresses 10 to 13 and 20 to 23 show the same four pages, 30 another; nothing is behind 40.
+        let mapped: BTreeMap<usize, u64> = (0..4).flat_map(|n| [(10 + n, 100 + n as u64), (20 + n, 100 + n as u64)]).chain([(30, 7)]).collect();
+        let all = [(10 * P, 4 * P, 5 * P), (20 * P + 256, 3 * P, 3 * P), (30 * P, 1, P), (40 * P, P, P), (50 * P, 0, P)];
+        assert_eq!(behind(&mapped, all.into_iter()), [4, 10 * P, 4 + 4 + 1 + 1, 4 + 1, 1]);
+        assert_eq!(behind(&mapped, std::iter::empty()), [0; 5]);
     }
 
     #[test]

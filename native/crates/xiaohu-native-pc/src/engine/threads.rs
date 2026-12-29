@@ -47,7 +47,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use xiaohu_native_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -64,6 +64,12 @@ struct Live {
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
+static ONE_QUEUE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title runs on one queue (async compute patched off).
+pub(crate) fn one_queue() -> bool {
+    ONE_QUEUE.load(Ordering::Relaxed)
+}
 
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
@@ -956,6 +962,7 @@ pub fn recording_threads(base: usize) {
     if four_keep && logical <= 4 && asked_env.is_none() && keep_built_on_four(None, logical, true, super::threads_async::asked()) {
         match disable_async_compute(s, base) {
             Ok(()) => {
+                ONE_QUEUE.store(true, Ordering::Relaxed);
                 tracing::info!(
                     "recording threads: keeping title's {BUILT} on {logical} threads; async compute off (XIAOHU_NATIVE_FOUR_THREAD_WORKERS=1)"
                 );
@@ -1021,10 +1028,13 @@ pub fn recording_threads(base: usize) {
     }
 
     match place(s, base, tls, threads, kept.is_some()) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {}",
-            if super::threads_async::kept() { "on" } else { "off" }
-        ),
+        Ok(replayed) => {
+            ONE_QUEUE.store(!super::threads_async::kept(), Ordering::Relaxed);
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {}",
+                if super::threads_async::kept() { "on" } else { "off" }
+            );
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }

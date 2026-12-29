@@ -64,6 +64,12 @@ pub(crate) const CLEARS: u64 = 3;
 pub(crate) const ASIDE: u64 = 4;
 pub(crate) const STRUCTURES: u64 = 5;
 pub(crate) const ROWS: u64 = 6;
+/// With [`in_parts`]: structures of instances, new ones of geometry, those brought up to date, both of these at once, smaller copies.
+pub(crate) const TOPS: u64 = 7;
+pub(crate) const NEW_ONES: u64 = 8;
+pub(crate) const MOVED_ONES: u64 = 9;
+pub(crate) const NEW_AND_MOVED: u64 = 10;
+pub(crate) const SMALLER: u64 = 11;
 
 pub(crate) struct Clock {
     heap: ID3D12QueryHeap,
@@ -333,6 +339,14 @@ pub(crate) fn by_program() -> bool {
 #[inline]
 pub(crate) fn by_pass() -> bool {
     wanted() == 3
+}
+
+/// `XIAOHU_NATIVE_PC_RENDER_TIMES_PARTS=1` (off), beside `XIAOHU_NATIVE_PC_RENDER_TIMES` (1 to 3): copies are told apart by what goes where, and structures for rays by
+/// what is done to them, in place of one line for each. For looking alone: it sets some timestamps more and changes nothing the card does.
+#[inline]
+pub(crate) fn in_parts() -> bool {
+    static PARTS: OnceLock<bool> = OnceLock::new();
+    wanted() > 0 && *PARTS.get_or_init(|| std::env::var("XIAOHU_NATIVE_PC_RENDER_TIMES_PARTS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Starts the clock, for all frames or for a few of them.

@@ -30,14 +30,10 @@ cbuffer Constants : register(b0)
     uint flags;
     float nearp;    // the near and far plane distances
     float farp;
-#ifdef MVFG_FINE
-    uint tail;       // where the two counters behind the keys are
+    uint tail;       // where the two counters behind the keys are, and behind them what F_ARM keeps
     float2 jitterB;  // a place of the picture is this far on in B's depth and motion, render pixels
     float2 jitterA;  // and in A's
     float white;     // the interface's white as the pictures are stored: 1, or in HDR what its nits are there
-#else
-    uint pad0;
-#endif
 };
 
 // flags
@@ -52,6 +48,13 @@ cbuffer Constants : register(b0)
 #define F_MVFLIP 256u  // the title's vectors point the other way
 #define F_NOFRINGE 0x80000000u
 #define F_BARE 512u    // the frames are without the title's interface, withInterface is B with it (MVFG_FINE)
+// Mends, each to be asked for (XIAOHU_NATIVE_MVFG_MENDS). Without them the picture is what it was.
+#define F_BAND 2048u   // shading that stays in place is kept up to the line where B leaves the frame, and past it
+#define F_CHANCE 4096u // one pixel alike by chance in A and B is no overlay
+// (The rest in the resolve of MVFG_FINE only.)
+#define F_SMEAR 8192u  // a sample in the motion blur of a near thing is left to the other frame
+#define F_TRIED 16384u // another motion is taken only if A shows its thing too
+#define F_DARK 32768u  // shading that stays in place is told from the ground in a dark picture too
 
 Texture2D<float4> frameA : register(t0);
 Texture2D<float4> frameB : register(t1);
@@ -87,12 +90,43 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
 // The part of a level in use: the textures can be larger, made for a larger picture before, and hold its texels there.
 uint2 level_of(uint l) { return max((rsz + (1u << l) - 1u) >> l, 1u); }
 
+// The sixth mend: what A shows whole and B hides in part (a forearm that swings behind the body) is carried on by its own
+// motion, not cut along B's outline. In the form of MVFG_FINE only, and only by its name.
+#define F_ARM 65536u
+
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 o = int2(id.xy);
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
+    // F_ARM, a second time over the texels, with level 1: to each texel of A the nearest depth of B's that was there. (0:
+    // none was, B hides or has lost it. 1: the sky.)
+    [branch] if (level != 0u)
+    {
+        const float z = rzB(o);
+        const float4 d = dil[o];
+        const float2 back = d.w > 0.5 && z > 0.0 && z > d.z * 0.9 ? d.xy : mB(o);
+        if (!(z >= 0.0) || !isfinite(z) || !all(isfinite(back)))
+            return;
+        const uint bits = z > 0.0 ? max(asuint(z), 1u) : 1u;
+        const int2 f = int2(floor((float2(o) + 0.5 - jitterB + back) * (float2(rszA) / float2(rsz)) + jitterA - 0.5));
+        for (int j = 0; j < 4; ++j)
+        {
+            const int2 q = f + int2(j & 1, j >> 1);
+            if (q.x < 0 || q.y < 0 || q.x >= int(rszA.x) || q.y >= int(rszA.y))
+                continue;
+            const uint i = tail + 2u + uint(q.y) * rszA.x + uint(q.x);
+            if (keys[i] < bits)
+            {
+                uint was;
+                InterlockedMax(keys[i], bits, was);
+            }
+        }
+        return;
+    }
+    if ((flags & F_ARM) != 0u && o.x < int(rszA.x) && o.y < int(rszA.y))
+        keys[tail + 2u + uint(o.y) * rszA.x + uint(o.x)] = 0u;
     const int2 DIRS[8] = { int2(1, 0), int2(1, 1), int2(0, 1), int2(-1, 1), int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, -1) };
     float bd = -1.0, fd = 1e30;
     int2 bq = o;
@@ -192,6 +226,67 @@ void splat(float2 pos, uint key, float4 v)
 #endif
     }
 }
+#ifdef MVFG_FINE
+// The nearest depth of B's that was at texel q of A, as pass 1 left it.
+uint seen_at(int2 q)
+{
+    q = clamp(q, int2(0, 0), int2(rszA) - 1);
+    return keys[tail + 2u + uint(q.y) * rszA.x + uint(q.x)];
+}
+// Whether a thing of A at `zA` stood clearly before that: B has lost it.
+bool lost(float zA, uint seen) { return zA < meters(asfloat(seen)) * 0.78 - 0.15; }
+// F_ARM: A's texel o to its place at time t by its own motion, if it belongs to a thing that B has lost and before whose
+// place B sees the background. (A thing that only moves otherwise than in the frame before is found by B's motion, which is
+// that of this very step: it is not lost.) Its key is one band behind B's and says 0 where B's says how slow, which is 1 at
+// the least: whatever of B is about as near wins, and the last pass knows whose texel it is.
+void carry(int2 o)
+{
+    if (o.x >= int(rszA.x) || o.y >= int(rszA.y))
+        return;
+    const float z = rzA(o), zA = meters(z);
+    if (!(z > 0.0) || !isfinite(z))
+        return;
+    uint seen = seen_at(o);
+    // (Nearly every texel ends here.)
+    if (!lost(zA, seen))
+        return;
+    // Not beside something that B still has: the edges of the two frames never fall on the same texels.
+    for (int e = 0; e < 25; ++e)
+        seen = max(seen, seen_at(o + int2(e % 5, e / 5) - 2));
+    if (!lost(zA, seen))
+        return;
+    // Not hair, leaves, wires and fences, whose texels come and go with the jitter.
+    int solid = 0;
+    for (int s = 0; s < 4; ++s)
+    {
+        const int2 way = s == 0 ? int2(1, 0) : s == 1 ? int2(-1, 0) : s == 2 ? int2(0, 1) : int2(0, -1);
+        solid += meters(rzA(o + way)) < zA * 1.2 + 0.1 ? 1 : 0;
+    }
+    if (solid < 3)
+        return;
+    // Where B hides the place as well, only the rest of a thing that is cut there. The ground that went behind something, or
+    // out of the frame, is a gap as before, and the last pass knows what to do with it.
+    if (seen == 0u)
+    {
+        bool cut_off = false;
+        for (int k = 0; k < 16; ++k)
+        {
+            const int2 way = (k & 3) == 0 ? int2(1, 0) : (k & 3) == 1 ? int2(-1, 0) : (k & 3) == 2 ? int2(0, 1) : int2(0, -1);
+            const int2 n = o + way * (3 << (k >> 2));
+            const uint there = seen_at(n);
+            const float zn = meters(rzA(n));
+            cut_off = cut_off || (there != 0u && abs(zn - zA) < zA * 0.2 && lost(zn, there));
+        }
+        if (!cut_off)
+            return;
+    }
+    // Not what leaves the frame: near the camera a thing goes up to three times as far as in the frame before.
+    const float2 m = mA(o), at = (float2(o) + 0.5 - jitterA) * (float2(rsz) / float2(rszA)), to = at - 3.0 * m;
+    const int band = clamp(int(floor((log2(z) + 40.0) * 3.8018)), 0, 255) - 1;
+    if (all(isfinite(m)) && all(to >= 0.0) && all(to < float2(rsz)) && band > 0)
+        splat(at - t * m - 0.5, (uint(band) << 24) | ((uint(o.y) & 255u) << 8) | (uint(o.x) & 255u), float4(m, z, 1.0));
+}
+#endif
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 o = int2(id.xy);
@@ -216,6 +311,10 @@ void splat(float2 pos, uint key, float4 v)
                 InterlockedAdd(keys[tail], 1u, was);
         }
     }
+#endif
+#ifdef MVFG_FINE
+    [branch] if ((flags & F_ARM) != 0u)
+        carry(o);
 #endif
     const float4 v = dil[o];
     if (v.w < 0.5)
@@ -386,6 +485,24 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     return false;
 }
+// Whether, of the four places 2 px from `p`, at least three changed by less than `within` from A to B.
+bool stays_around(int2 p, float within)
+{
+    int ns = 0;
+    for (int k = 0; k < 4; ++k)
+    {
+        const int2 n = p + (k == 0 ? int2(2, 0) : k == 1 ? int2(-2, 0) : k == 2 ? int2(0, 2) : int2(0, -2));
+        const float3 dn = abs(fetch(frameA, n).rgb - fetch(frameB, n).rgb);
+        ns += max(dn.r, max(dn.g, dn.b)) < within ? 1 : 0;
+    }
+    return ns >= 3;
+}
+// Whether the place of B that the motion `m` (render pixels) brings to the pixel centre `c` is outside the frame.
+bool from_outside(float2 c, float2 m)
+{
+    const float2 q = c / float2(osz) * float2(rsz) - (1.0 - t) * m;
+    return !(all(q >= float2(0.0, 0.0)) && all(q < float2(rsz)));
+}
 #ifndef MVFG_FINE
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
@@ -405,7 +522,9 @@ bool near_edge(bool inA_, int2 q, float zP)
     // turning): B's own motion here
     if (v.w < 0.5)
         v = float4(mB(r), rzB(r), 1.0);
-    const bool hole = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
+    // (F_BAND: B's last texels reach past the line where B leaves the frame. That is as good as a gap.)
+    const bool band = (flags & F_BAND) != 0u;
+    const bool hole = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u || (band && from_outside(float2(p) + 0.5, v.xy));
     // A gap because B's part has left the frame, not because something covers it (at speed: a line and a box along the
     // bottom and right): B's own motion continued past the frame edge, followed back to the last place inside the frame.
     bool offB = false;
@@ -536,7 +655,10 @@ bool near_edge(bool inA_, int2 q, float zP)
     {
         bool want = false;
         float kdis = 1.0;
-        if (visA && visB && wA > 0.05 && wA < 0.95 && (flags & (F_NOCORE | F_NOBOTH)) == 0u)
+        // (F_BAND: where the frame's edge has left one of them under a twentieth the rule goes on. It ended there, some
+        // pixels before the line where the next one begins, and at speed a strip of moved road stood between them.)
+        const bool faded = band && (wA >= 0.95 || (fA < 1.0 && softA >= 1.0));
+        if (visA && visB && ((wA > 0.05 && wA < 0.95) || faded) && (flags & (F_NOCORE | F_NOBOTH)) == 0u)
         {
             const float3 dw3 = abs(cA.rgb - cB.rgb);
             kdis = saturate((max(dw3.r, max(dw3.g, dw3.b)) - 10.0) / 10.0);
@@ -604,8 +726,14 @@ bool near_edge(bool inA_, int2 q, float zP)
     {
         const float3 dwv = abs(cA.rgb - cB.rgb);
         const float dw = max(dwv.r, max(dwv.g, dwv.b));
-        if (du < 0.25 * dw && du < 24.0 && dw > 48.0)
-            o = a0 * (1.0 - t) + b0 * t;
+        [branch] if (du < 0.25 * dw && du < 24.0 && dw > 48.0)
+        {
+            bool overlay = true;
+            [branch] if ((flags & F_CHANCE) != 0u)
+                overlay = stays_around(p, min(0.25 * dw, 24.0));
+            if (overlay)
+                o = a0 * (1.0 - t) + b0 * t;
+        }
     }
     outImg[p] = out_of(o.rgb, b0.a);
 }
@@ -701,6 +829,35 @@ bool cut()
 
 bool inside(float2 q) { return all(q >= float2(0.0, 0.0)) && all(q < float2(osz)); }
 
+// Whether A shows, where `n` (motion, depth) leads, something about as far as `n`: the limits of visA below. Where A has
+// something nearer there, that its color is B's is chance, and the sample is thrown away behind it: bites of the road in
+// the outline of a shirt.
+bool thereA(float2 pr, float4 n)
+{
+    const float zA = meters(rzA(texelA((pr + t * n.xy) * float2(rszA) / float2(rsz)))), zn = meters(n.z);
+    const float far_k = (flags & F_NOCORE) == 0u ? length(n.xy * float2(osz) / float2(rsz)) / 150.0 : 0.0;
+    return zA > zn * 0.97 - 0.05 && zA < zn * (1.3 + far_k) + 1.0;
+}
+
+// Whether a sample of the background lies in the motion blur of something nearer: near_edge for blur, which reaches past
+// the outline as far as that thing moves on the screen, and only along its way. (A car that stands on the screen has none,
+// however fast the road goes under it.) `q`: a texel of A's or B's depth.
+bool smeared(bool inA_, int2 q, float zP)
+{
+    for (int k = 0; k < 8; ++k)
+    {
+        const int reach = k < 4 ? 3 : 6;
+        const int2 way = (k & 3) == 0 ? int2(1, 0) : (k & 3) == 1 ? int2(-1, 0) : (k & 3) == 2 ? int2(0, 1) : int2(0, -1);
+        const int2 n = q + way * reach;
+        [branch] if (meters(inA_ ? rzA(n) : rzB(n)) < zP * 0.8 - 0.1)
+        {
+            if (abs(dot(inA_ ? mA(n) : mB(n), float2(way))) > 3.0 * float(reach))
+                return true;
+        }
+    }
+    return false;
+}
+
 // How far A and B are from showing the same at the pixel centre `c` if it moves by `m` (render pixels).
 float differ(float2 c, float2 m, float2 sc)
 {
@@ -745,7 +902,12 @@ bool goesA(float2 pr, float2 m) { return alike(mA(texelA((pr + t * m) * float2(r
     float4 v = motion_at(r);
     if (v.w < 0.5)
         v = float4(mB(texelB(pr)), rzB(texelB(pr)), 1.0);
-    const bool hole = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
+    // (F_BAND: as above.)
+    const bool band = (flags & F_BAND) != 0u;
+    const uint key = keys[uint(r.y) * rsz.x + uint(r.x)];
+    // (F_ARM: A's own texel, of a thing that B does not show.)
+    const bool ofA = (flags & F_ARM) != 0u && key != 0u && ((key >> 16) & 255u) == 0u;
+    const bool hole = key == 0u || (band && !ofA && from_outside(c, v.xy));
     // As above: a gap because B's part has left the frame.
     bool offB = false;
     if (hole && (flags & F_NOCORE) == 0u)
@@ -814,7 +976,7 @@ bool goesA(float2 pr, float2 m) { return alike(mA(texelA((pr + t * m) * float2(r
     bool onA = false, onB = false;
     if (length(v.xy) * sc.x > 2.0)
     {
-        const float soft = clamp(SOFT * first, 2.5, 60.0);
+        const float soft = ofA ? 2.5 : clamp(SOFT * first, 2.5, 60.0);
         // (Where the motion brings the same as the place itself there is nothing to tell apart.)
         if (du < soft && largest(abs(cA.rgb * (1.0 - t) + cB.rgb * t - still.rgb)) > 2.5 && stands(p, soft))
         {
@@ -823,7 +985,7 @@ bool goesA(float2 pr, float2 m) { return alike(mA(texelA((pr + t * m) * float2(r
         }
         // (Only where both land on the motion's own thing. Beside a leg that stands before the road one of them is the leg:
         // that explains the difference, and grains of the road that were alike by chance left dots of the leg on it.)
-        if (first > 24.0 && first < 1e3 && goesA(pr, v.xy) && goesB(pr, v.xy))
+        if (!ofA && first > 24.0 && first < 1e3 && goesA(pr, v.xy) && goesB(pr, v.xy))
         {
             const bool a = stands(int2(c + t * v.xy * sc), soft), b = stands(int2(c - (1.0 - t) * v.xy * sc), soft);
             onA = a && !b;
@@ -833,7 +995,7 @@ bool goesA(float2 pr, float2 m) { return alike(mA(texelA((pr + t * m) * float2(r
     // Where the motion found takes A and B to different things, it is often not this place's: beside a silhouette it is
     // the near thing's, spread by a texel or two so that its soft edge moves with it. What B and A have where the pixel
     // comes from, and what is around, are tried, and the one A and B agree on best is kept.
-    if (!hole && !onA && !onB && first > TRY_FROM)
+    if (!hole && !ofA && !onA && !onB && first > TRY_FROM)
     {
         const int2 AROUND[8] = { int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
         const int2 qb = texelB(pr - (1.0 - t) * v.xy), qa = texelA((pr + t * v.xy) * (sc / scA));
@@ -855,9 +1017,15 @@ bool goesA(float2 pr, float2 m) { return alike(mA(texelA((pr + t * m) * float2(r
                 const float d = differ(c, n.xy, sc);
                 if (d < best)
                 {
-                    best = d;
-                    v.xyz = n.xyz;
-                    moved = true;
+                    bool there = true;
+                    [branch] if ((flags & F_TRIED) != 0u)
+                        there = thereA(pr, n);
+                    if (there)
+                    {
+                        best = d;
+                        v.xyz = n.xyz;
+                        moved = true;
+                    }
                 }
             }
         }
@@ -867,15 +1035,15 @@ bool goesA(float2 pr, float2 m) { return alike(mA(texelA((pr + t * m) * float2(r
             cB = bilinear(frameB, c - (1.0 - t) * v.xy * sc);
         }
     }
-    const float2 m = v.xy * sc;
-    const float2 qA = c + t * m;
-    const float2 qB = c - (1.0 - t) * m;
-    const bool inA = inside(qA), inB = inside(qB);
-    const float zP = meters(v.z);
+    float2 m = v.xy * sc;
+    float2 qA = c + t * m;
+    float2 qB = c - (1.0 - t) * m;
+    bool inA = inside(qA), inB = inside(qB);
+    float zP = meters(v.z);
     bool visA = inA && !onA;
     float softA = 1.0;
     float2 mA_land = float2(1e4, 1e4);
-    const bool visB0 = !hole && inB && !onB;
+    const bool visB0 = !hole && !ofA && inB && !onB;
     if (visA)
     {
         const int2 ra = texelA(qA / scA);
@@ -890,16 +1058,39 @@ bool goesA(float2 pr, float2 m) { return alike(mA(texelA((pr + t * m) * float2(r
         }
     }
     bool visB = visB0;
+    // (F_ARM: a texel is laid down up to one beside its place. Where A has the background there, that is what is here: B's if
+    // it has it, else A's.)
+    [branch] if (ofA && !visA && inA && all(isfinite(mA_land)))
+    {
+        zP = meters(rzA(texelA(qA / scA)));
+        m = mA_land * sc;
+        qA = c + t * m;
+        qB = c - (1.0 - t) * m;
+        inA = inside(qA);
+        inB = inside(qB);
+        const float zB = meters(rzB(texelB(qB / sc)));
+        visB = inB && goesB(pr, mA_land) && zB > zP * 0.7 - 0.05;
+        visA = inA && !visB;
+        cA = bilinear(frameA, qA);
+        cB = bilinear(frameB, qB);
+    }
+    const float dw = largest(abs(cA.rgb - cB.rgb));
     if (visA && visB && (flags & F_NOFRINGE) == 0u)
     {
-        const bool eA = near_edge(true, texelA(qA / scA), zP);
-        const bool eB = near_edge(false, texelB(qB / sc), zP);
+        bool eA = near_edge(true, texelA(qA / scA), zP);
+        bool eB = near_edge(false, texelB(qB / sc), zP);
+        // (F_SMEAR: the texels beside a near thing carry its motion, so what goes with the background is two texels from it
+        // at the least, and near_edge sees the thing by rounding only: dark dashes where the background begins.)
+        [branch] if ((flags & F_SMEAR) != 0u && !eA && !eB && dw > 6.0)
+        {
+            eA = smeared(true, texelA(qA / scA), zP);
+            eB = smeared(false, texelB(qB / sc), zP);
+        }
         if (eA && !eB)
             visA = false;
         else if (eB && !eA)
             visB = false;
     }
-    const float dw = largest(abs(cA.rgb - cB.rgb));
     const float few = (flags & F_NOCORE) == 0u ? 200.0 : 48.0;
     const float fA = saturate(min(min(qA.x, lim.x - qA.x), min(qA.y, lim.y - qA.y)) / few);
     const float fB = saturate(min(min(qB.x, lim.x - qB.x), min(qB.y, lim.y - qB.y)) / few);
@@ -927,12 +1118,19 @@ bool goesA(float2 pr, float2 m) { return alike(mA(texelA((pr + t * m) * float2(r
     {
         bool want = false;
         float differs = 1.0, edge = 0.0;
-        if (visA && visB && wA > 0.05 && wA < 0.95 && (flags & (F_NOCORE | F_NOBOTH)) == 0u)
+        // (F_DARK: a car's shadow on a road by night is a step of under ten. Measured against how bright the place is.)
+        const float dim = (flags & F_DARK) != 0u ? clamp(largest(max(max(cA.rgb, cB.rgb), max(a0.rgb, b0.rgb))) / 64.0, 0.25, 1.0) : 1.0;
+        // (F_BAND: as above.)
+        const bool faded = band && (wA >= 0.95 || (fA < 1.0 && softA >= 1.0));
+        if (visA && visB && ((wA > 0.05 && wA < 0.95) || faded) && (flags & (F_NOCORE | F_NOBOTH)) == 0u)
         {
-            differs = saturate((dw - 10.0) / 10.0);
+            differs = saturate((dw - 10.0 * dim) / (10.0 * dim));
             // How far the frame's edge has moved the shares from what this time gives each: 0 none, 1 one frame alone.
+            // (F_BAND: A alone is t away from its share, B alone 1 - t. By the larger of the two the first of two or three
+            // pictures came to a half only, and stepped to 1 at the line.)
+            const float whole = band ? (wA > 1.0 - t ? t : 1.0 - t) : max(t, 1.0 - t);
             if (min(fA, fB) < 1.0)
-                edge = saturate((abs(wA - (1.0 - t)) / max(t, 1.0 - t) - 0.1) / 0.8);
+                edge = saturate((abs(wA - (1.0 - t)) / whole - 0.1) / 0.8);
             want = max(differs, edge) > 0.0;
         }
         else if (wA <= 0.05 && !hole && inA && inB)
@@ -957,7 +1155,7 @@ bool goesA(float2 pr, float2 m) { return alike(mA(texelA((pr + t * m) * float2(r
             // Only where the place stays and what the motion brings there does not: beside leaves and edges two means
             // are alike by chance, and the unmoved picture stood among the moved one.
             if (inA && inB && stays < 12.0)
-                differs *= saturate((largest(abs(lp5(frameA, qA) - lp5(frameB, qB))) - 2.0 * stays - 4.0) / 6.0);
+                differs *= saturate((largest(abs(lp5(frameA, qA) - lp5(frameB, qB))) - 2.0 * stays - 4.0 * dim) / (6.0 * dim));
             o.rgb = lerp(o.rgb, still.rgb, max(differs, edge) * (1.0 - saturate((stays - 6.0) / 6.0)));
         }
     }
@@ -966,7 +1164,7 @@ bool goesA(float2 pr, float2 m) { return alike(mA(texelA((pr + t * m) * float2(r
     // A thin near thing (a pole, a wire) passing between its places in A and B, both of which show what is behind it
     // here: not the place itself, at any distance.
     const float z0 = min(meters(rzA(texelA(c / scA))), meters(rzB(texelB(pr))));
-    const bool thin = visA && visB && z0 > 1.5 && zP < z0 * 0.85;
+    const bool thin = visA && (visB || ofA) && z0 > 1.5 && zP < z0 * 0.85;
     if (!thin)
     {
         // Plain and the same in both: the inside of a panel, if the motion brings two different things here.
@@ -981,7 +1179,11 @@ bool goesA(float2 pr, float2 m) { return alike(mA(texelA((pr + t * m) * float2(r
             }
             panel = ns >= 3;
         }
-        if (panel || (visA && visB && du < 0.25 * dw && du < 24.0 && dw > 48.0))
+        // (F_CHANCE: on a grainy lit road, in hair and in stripes one pixel in many is alike by chance.)
+        bool overlay = visA && visB && du < 0.25 * dw && du < 24.0 && dw > 48.0;
+        [branch] if (overlay && (flags & F_CHANCE) != 0u)
+            overlay = stays_around(p, min(0.25 * dw, 24.0));
+        if (panel || overlay)
             o = still;
     }
     outImg[p] = shown(o, p, b0);

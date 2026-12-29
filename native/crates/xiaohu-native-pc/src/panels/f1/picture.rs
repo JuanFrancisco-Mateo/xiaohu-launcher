@@ -32,7 +32,7 @@ pub(super) const PRESET: &str = "picture_preset";
 #[rustfmt::skip]
 const PRESETS: &[(&str, Preset)] = &[
     ("ultra", Preset { series_s: true, x_res: "1080to1440", s_res: "540", dlss: "performance", rt: "off", ambient: "", specular: "", air: "", painted: "", textures: "low" }),
-    ("low", Preset { series_s: true, x_res: "1080to1440", s_res: "540", dlss: "performance", rt: "off", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "half" }),
+    ("low", Preset { series_s: true, x_res: "1080to1440", s_res: "626", dlss: "balanced", rt: "off", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "half" }),
     ("medium", Preset { series_s: true, x_res: "1080to1440", s_res: "720", dlss: "quality", rt: "off", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "half" }),
     ("high", Preset { series_s: false, x_res: "1080to1440", s_res: "720", dlss: "quality", rt: "off", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "medium" }),
     ("veryhigh", Preset { series_s: false, x_res: "1440", s_res: "720", dlss: "dlaa", rt: "hardware", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "" }),
@@ -44,8 +44,51 @@ const PRESETS: &[(&str, Preset)] = &[
 /// to 2560x1440 (preserving the screen's aspect) so 12 GB cards stay inside VRAM.
 const CARD_16_GB: u64 = 15 << 30;
 
+/// Below this no preset turns rays on, as they are not on by themselves there either (`settings::classic::rays`): a card of 8 GB was full with them, and
+/// lost the device. The row for them still does, and one who has them on keeps them.
+const RAYS_LEAST: u64 = 11 << 30;
+
+fn too_small_for_rays(memory: u64) -> bool {
+    memory > 0 && memory < RAYS_LEAST
+}
+
 fn below_16gb(memory: u64) -> bool {
     memory > 0 && memory < CARD_16_GB
+}
+
+/// All of 4K's pixels are too many for a card of 16 GB, which gets DLSS Quality for them (an RTX 5080 took 43 ms a frame and needed up to 14.5 of its 15 GB).
+/// From 20 GB on, where the memory is not known, and in a smaller picture the preset's own mode stays.
+fn four_k_by_memory(sets: &mut [Set], memory: u64) {
+    // (A card of 20 GB shows a little less.)
+    const CARD_20_GB: u64 = 19 << 30;
+    let pixels = |size: &str| size.split_once('x').and_then(|(w, h)| Some(w.parse::<u64>().ok()? * h.parse::<u64>().ok()?));
+    let four_k = sets.iter().any(|set| matches!(*set, Set::Opt("resolution", size) if pixels(size) >= Some(3840 * 2160)));
+    if !four_k || !(1..CARD_20_GB).contains(&memory) {
+        return;
+    }
+    quality_for_native(sets);
+}
+
+fn quality_for_native(sets: &mut [Set]) {
+    for set in sets {
+        if *set == Set::Opt("upscaler_mode", "native") {
+            *set = Set::Opt("upscaler_mode", "quality");
+        }
+    }
+}
+
+/// Series X at 2560x1440 with Quality and whole textures needs 7 GB without rays and 8 with them, so from 10 GB on no preset takes a level away there.
+fn whole_textures_by_memory(sets: &mut [Set], memory: u64) {
+    // (A card of 10 GB shows a little less.)
+    const CARD_10_GB: u64 = 19 << 29;
+    if memory < CARD_10_GB || !sets.contains(&Set::Console(false)) {
+        return;
+    }
+    for set in sets {
+        if matches!(*set, Set::Opt("texture_detail", _)) {
+            *set = Set::Opt("texture_detail", "default");
+        }
+    }
 }
 
 /// One of Xiaohu Native's presets, by its own values.
@@ -82,16 +125,24 @@ impl Preset {
         let memory = crate::render::card_memory();
         let memory = if memory > 0 { memory } else { crate::render::card_memory_to_be() };
         let mut sets = self.sets_for(screen, small_card, below_16gb(memory));
+        four_k_by_memory(&mut sets, memory);
+        whole_textures_by_memory(&mut sets, memory);
         if crate::render::is_a_radeon() {
+            // (An RX 9060 XT of 16 GB took 30 ms a frame with all of 2560x1440 drawn.)
+            quality_for_native(&mut sets);
+        }
+        if crate::render::is_a_radeon() || too_small_for_rays(memory) {
             sets.retain(leaves_rays_alone);
         }
         sets
     }
 
     fn sets_for(&self, screen: Option<(u32, u32)>, small_card: bool, under_16gb: bool) -> Vec<Set> {
+        // "Very high" on a 4K screen: 4K with Balanced draws fewer pixels than 2560x1440 in full, needs less memory and has the screen's own size.
+        let fills_4k = !self.series_s && self.x_res == "1440" && !under_16gb && screen.is_some_and(|(w, h)| h >= 2160 && w < 2 * h);
         let base = if self.series_s {
             "1920x1080"
-        } else if self.x_res == "4k" && !under_16gb {
+        } else if fills_4k || (self.x_res == "4k" && !under_16gb) {
             "3840x2160"
         } else {
             "2560x1440"
@@ -109,6 +160,8 @@ impl Preset {
             }
         } else if under_16gb && self.dlss == "dlaa" {
             "quality"
+        } else if fills_4k {
+            "balanced"
         } else {
             self.dlss
         };
@@ -341,6 +394,17 @@ mod tests {
     }
 
     #[test]
+    fn very_high_fills_a_4k_screen_and_draws_less_there() {
+        let veryhigh = PRESETS.iter().find(|(n, _)| *n == "veryhigh").unwrap().1;
+        let mode = |screen, under_16gb| {
+            let sets = veryhigh.sets_for(Some(screen), false, under_16gb);
+            sets.iter().find_map(|s| match *s { Set::Opt("upscaler_mode", text) => Some(text), _ => None }).unwrap()
+        };
+        assert_eq!([mode((3840, 2160), false), mode((2560, 1440), false), mode((5120, 2160), false)], ["balanced", "native", "native"]);
+        assert_eq!(mode((3840, 2160), true), "quality");
+    }
+
+    #[test]
     fn veryhigh_and_max_use_quality_below_16gb_and_honest_ray_tracing() {
         assert!(!below_16gb(0));
         assert!(below_16gb(8 << 30));
@@ -365,6 +429,41 @@ mod tests {
     }
 
     #[test]
+    fn max_draws_all_of_4k_only_from_20_gb_on() {
+        let of = |name: &str, screen: Option<(u32, u32)>, mib: u64| {
+            let mut sets = PRESETS.iter().find(|(n, _)| *n == name).unwrap().1.sets_for(screen, false, below_16gb(mib << 20));
+            let all = sets.clone();
+            four_k_by_memory(&mut sets, mib << 20);
+            // Nothing but the upscaler's mode is another one.
+            assert!(all.iter().zip(&sets).all(|(was, now)| was == now || matches!(now, Set::Opt("upscaler_mode", _))), "{name}");
+            let row = |key: &str| sets.iter().find_map(|set| match *set { Set::Opt(k, text) if k == key => Some(text), _ => None }).unwrap();
+            (row("resolution"), row("upscaler_mode"))
+        };
+        for (mib, mode) in [(16_303, "quality"), (15_900, "quality"), (20_464, "native"), (24_564, "native"), (32_607, "native"), (0, "native")] {
+            assert_eq!(of("max", None, mib), ("3840x2160", mode), "{mib}");
+        }
+        assert_eq!(of("max", None, 12_282), ("2560x1440", "quality"));
+        // A smaller picture keeps the preset's own mode, and so do the other presets.
+        assert_eq!(of("max", Some((3440, 1440)), 16_303), ("3440x1440", "native"));
+        assert_eq!(of("veryhigh", None, 16_303), ("2560x1440", "native"));
+        assert_eq!(of("high", None, 16_303), ("2560x1440", "quality"));
+    }
+
+    #[test]
+    fn textures_are_whole_from_10_gb_on_and_each_small_preset_draws_more_than_the_last() {
+        let row = |name: &str, key: &str, mib: u64| {
+            let mut sets = PRESETS.iter().find(|(n, _)| *n == name).unwrap().1.sets_for(None, false, below_16gb(mib << 20));
+            whole_textures_by_memory(&mut sets, mib << 20);
+            sets.iter().find_map(|set| match *set { Set::Opt(k, text) if k == key => Some(text), _ => None }).unwrap()
+        };
+        for (mib, detail) in [(0, "1 level down"), (8_188, "1 level down"), (10_053, "default"), (24_564, "default")] {
+            assert_eq!(row("high", "texture_detail", mib), detail, "{mib}");
+        }
+        assert_eq!(row("low", "texture_detail", 24_564), "1 level down");
+        assert_eq!(["ultra", "low", "medium"].map(|name| row(name, "upscaler_mode", 24_564)), ["performance", "balanced", "quality"]);
+    }
+
+    #[test]
     fn no_preset_turns_rays_on_where_nobody_has_tried_them() {
         for (name, preset) in PRESETS {
             let mut sets = preset.sets_for(None, false, true);
@@ -375,6 +474,12 @@ mod tests {
     }
 
     #[test]
+    fn no_preset_turns_rays_on_where_they_fill_the_card() {
+        // 8 GB, 10 GB (an RTX 3080), 12 GB as cards say it, 16 GB, and one that says nothing.
+        assert_eq!([8151u64, 10_240, 12_227, 16_303, 0].map(|mib| too_small_for_rays(mib << 20)), [true, true, false, false, false]);
+    }
+
+    #[test]
     fn presets_keep_16_9_unchanged_and_fill_wide_or_tall_screens() {
         // Every 16:9 screen (and an unknown screen) keeps the exact stock 16:9 preset sizes.
         for screen in [None, Some((1366, 768)), Some((1920, 1080)), Some((2560, 1440)), Some((3840, 2160))] {
@@ -382,7 +487,9 @@ mod tests {
             assert_eq!(resolution_of("low", screen, false), "1920x1080", "{screen:?}");
             assert_eq!(resolution_of("medium", screen, false), "1920x1080", "{screen:?}");
             assert_eq!(resolution_of("high", screen, false), "2560x1440", "{screen:?}");
-            assert_eq!(resolution_of("veryhigh", screen, false), "2560x1440", "{screen:?}");
+            let very_high = if screen == Some((3840, 2160)) { "3840x2160" } else { "2560x1440" };
+            assert_eq!(resolution_of("veryhigh", screen, false), very_high, "{screen:?}");
+            assert_eq!(resolution_for("veryhigh", screen, false, true), "2560x1440", "{screen:?} <16 GB");
             assert_eq!(resolution_of("max", screen, false), "3840x2160", "{screen:?}");
         }
         // 21:9 screens stay in 21:9 instead of locking 16:9 side bars.

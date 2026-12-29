@@ -82,7 +82,8 @@ impl<'a> Around<'a> {
         let mut out = Vec::new();
 
         let packed = self.packed(hash, container, first, behind).map(|one| one.map(|(code, layout)| made(code, layout, PACKED)));
-        if let Some(own) = PROGRAMS.iter().find(|o| o.hash == hash && o.stage == name(stage)) {
+        // (One may have two lines: a wide build of the older text, and another text that stands in the place.)
+        for own in PROGRAMS.iter().filter(|o| o.hash == hash && o.stage == name(stage)) {
             let host = || guarded(|| by_program(hash, || emit::with_unknown_rows(behind, || bound(false, || emit::translate(container)))).map_err(|e| e.to_string()));
             for (code, form) in [(own.code, OWN), (own.wide, WIDE)] {
                 if let Some(code) = code {
@@ -258,7 +259,10 @@ mod tests {
     fn every_line_is_there_once_and_has_what_its_group_needs() {
         let mut seen = HashSet::new();
         for o in PROGRAMS.iter() {
-            assert!(seen.insert((o.hash, o.stage)), "{:016x} twice", o.hash);
+            // (No form twice: beside one that stands in a place there may be a wide build of another text.)
+            for (form, there) in [(OWN, o.code.is_some()), (WIDE, o.wide.is_some())] {
+                assert!(!there || seen.insert((o.hash, o.stage, form)), "{:016x} twice", o.hash);
+            }
             // One that stands in a place has its own code; the others are there for their wide builds.
             assert!(o.code.is_some() || o.wide.is_some() && o.pair.is_none(), "{:016x}", o.hash);
             assert_eq!(o.zero.is_some(), o.stage != "compute" && o.like.is_none(), "{:016x}", o.hash);
@@ -266,7 +270,7 @@ mod tests {
                 assert!(code.starts_with(b"DXBC"));
             }
         }
-        assert_eq!(PROGRAMS.iter().filter(|o| o.code.is_some() && o.like.is_none()).count(), 13);
+        assert_eq!(PROGRAMS.iter().filter(|o| o.code.is_some() && o.like.is_none()).count(), 18);
         assert!(PROGRAMS.iter().filter(|o| o.like.is_some()).all(|o| o.code.is_some() && o.pair.is_none() && o.wide.is_none()));
     }
 

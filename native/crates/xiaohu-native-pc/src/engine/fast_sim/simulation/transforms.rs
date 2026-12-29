@@ -1,5 +1,6 @@
 use super::TITLE;
 use crate::engine::fast_sim::Call;
+use crate::engine::parts::WORLD_JOBS;
 use std::arch::x86_64::*;
 use std::cell::Cell;
 
@@ -79,6 +80,9 @@ unsafe extern "win64" fn transform(context: *const u8, out: *mut Output, index: 
     unsafe {
         let original =
             std::mem::transmute::<usize, Transform>(TITLE.get().unwrap().base + TRANSFORM);
+        if !WORLD_JOBS.works() {
+            return original(context, out, index);
+        }
         let slot = ((context.addr() >> 6) ^ index as usize) & (SLOTS - 1);
         let misses = MISSES.with(|state| state[slot].get());
         if misses > RETRY {

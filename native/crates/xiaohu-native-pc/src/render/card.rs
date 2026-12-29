@@ -65,7 +65,7 @@ impl Radeon {
 }
 
 /// The RX 9000 cards for sure, by maker and number.
-fn is_rx_9000(vendor: u32, device: u32) -> bool {
+pub(super) fn is_rx_9000(vendor: u32, device: u32) -> bool {
     vendor == 0x1002 && matches!(device, 0x7500..=0x75ff)
 }
 
@@ -576,6 +576,8 @@ pub(super) fn make() -> Result<(), String> {
             );
         }
         hear(&device);
+        // (Before the pieces: whether they stay is one of its parts.)
+        super::careful::begins(is_rx_9000(said.VendorId, said.DeviceId), super::light::wanted() && can.rays >= D3D12_RAYTRACING_TIER_1_1.0);
         // (What the game's heaps are made of is opened from here on, before the game has it.)
         crate::system::pieces::may_stay(Radeon::of(said.VendorId, said.DeviceId).is_some());
         crate::system::pieces::open_with(&device)?;

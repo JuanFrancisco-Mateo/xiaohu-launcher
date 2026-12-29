@@ -453,10 +453,25 @@ fn fg_headroom_by(generator: crate::dlssfg::Generator, generated_each: u32) -> u
 fn fg_headroom_now() -> u64 {
     if FG_ROOM_ONCE.get() == Some(&true) {
         let (generator, each) = crate::dlssfg::reserved_each();
+        let (generator, each) = if each == 0 && fg_room_asked() {
+            crate::dlssfg::planned_for_room()
+        } else {
+            (generator, each)
+        };
         fg_headroom_by(generator, each)
     } else {
         match crate::dlssfg::planned_each() {
-            0 => fg_headroom_beside(0, crate::slfg::planned_each(), streamline_counts),
+            0 => {
+                let sl = crate::slfg::planned_each();
+                if sl > 0 {
+                    fg_headroom_beside(0, sl, streamline_counts_for_fg_room)
+                } else if fg_room_asked() {
+                    let (generator, each) = crate::dlssfg::planned_for_room();
+                    fg_headroom_of_large(generator, each, mvfg_by_pictures)
+                } else {
+                    0
+                }
+            }
             each => fg_headroom_of_large(crate::dlssfg::reserved_each().0, each, mvfg_by_pictures),
         }
     }
@@ -498,6 +513,12 @@ pub(crate) fn streamline_counts() -> bool {
         tracing::info!(on, "card memory: room is kept for Streamline's frame generation too (XIAOHU_SL_FG_ROOM)");
         on
     })
+}
+
+fn streamline_counts_for_fg_room() -> bool {
+    streamline_counts()
+        || (xiaohu_core::switch::asked_either("XIAOHU_SL_FG_ROOM", "VICTORY_SL_FG_ROOM").is_none()
+            && fg_room_asked())
 }
 
 /// `XIAOHU_CARD_COUNT_ONCE` (alias `VICTORY_CARD_COUNT_ONCE`), off until its
@@ -727,10 +748,65 @@ fn fg_headroom_in_target_override() -> Option<bool> {
     })
 }
 
+static FG_ROOM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FG_ROOM_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn parse_fg_room_env(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+fn init_fg_room_asked() {
+    FG_ROOM_INIT.get_or_init(|| {
+        let parsed = ["XIAOHU_FG_ROOM", "VICTORY_FG_ROOM"]
+            .into_iter()
+            .find_map(|name| {
+                let raw = std::env::var(name).ok().filter(|v| !v.trim().is_empty())?;
+                parse_fg_room_env(Some(&raw)).map(|on| (name, on))
+            });
+        if let Some((name, on)) = parsed {
+            FG_ROOM_ASKED.store(on, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(
+                on,
+                "card memory: keep room for frame generation ({name})"
+            );
+        }
+    });
+}
+
+/// Live F1 / settings toggle (`XIAOHU_FG_ROOM`, off by default): reserve frame
+/// generation's headroom in [`Figures::target`] and copy placement from the start.
+/// Off (`false`) leaves `XIAOHU_FG_HEADROOM_IN_TARGET` and [`card12_profile`] intact.
+pub fn ask_fg_room(on: bool) {
+    init_fg_room_asked();
+    if FG_ROOM_ASKED.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        tracing::info!(
+            on,
+            "card memory: keep room for frame generation (XIAOHU_FG_ROOM), as the settings have it"
+        );
+    }
+}
+
+fn fg_room_asked() -> bool {
+    init_fg_room_asked();
+    FG_ROOM_ASKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn fg_in_large_with(
+    explicit_target: Option<bool>,
+    fg_room: bool,
+    card12: impl FnOnce() -> bool,
+) -> bool {
+    fg_room || explicit_target.unwrap_or_else(card12)
+}
+
 /// Whether budgets of 7.5 GiB and more keep frame generation's headroom free,
 /// in the target and in the placement of copies alike.
 fn fg_in_large() -> bool {
-    fg_headroom_in_target_override().unwrap_or_else(card12_profile)
+    fg_in_large_with(fg_headroom_in_target_override(), fg_room_asked(), card12_profile)
 }
 
 /// Optional override (`XIAOHU_PLACE_LIMIT_PCT`, 0..=100) for the copy-placement
@@ -5294,5 +5370,26 @@ mod vram_reserve_tests {
         assert_eq!(ceiling(pool, 500 * MB), 2500 * MB);
         assert_eq!(ceiling(pool + moved, 500 * MB - moved), 2500 * MB);
         assert_eq!(ceiling(pool - moved, 500 * MB + moved), 2500 * MB);
+    }
+
+    #[test]
+    fn fg_room_env_parser_and_off_preserves_automatic_large_card_rules() {
+        for on in ["1", "on", "true", "yes", " ON "] {
+            assert_eq!(parse_fg_room_env(Some(on)), Some(true));
+        }
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert_eq!(parse_fg_room_env(Some(off)), Some(false));
+        }
+        for unset in [None, Some(""), Some("auto")] {
+            assert_eq!(parse_fg_room_env(unset), None);
+        }
+        // Off (including explicit XIAOHU_FG_ROOM=0 or On->Off) keeps card12_profile and explicit env rules intact.
+        assert!(fg_in_large_with(None, false, || true));
+        assert!(!fg_in_large_with(None, false, || false));
+        assert!(fg_in_large_with(Some(true), false, || false));
+        assert!(!fg_in_large_with(Some(false), false, || true));
+        // On forces FG headroom in target on >= 7.5 GiB budgets.
+        assert!(fg_in_large_with(None, true, || false));
+        assert!(fg_in_large_with(Some(false), true, || false));
     }
 }

@@ -417,8 +417,10 @@ struct Copies {
     look: Vec<(u64, u32, u64)>,
 }
 
-/// Bytes for all of them.
-const COPIES: u64 = 32 << 20;
+/// Bytes for all of them. (Of 32 MiB none was used in any log, up to 36 minutes long: the second addresses did not run out.)
+fn copies_bytes() -> u64 {
+    if super::space::small_rooms() { 8 << 20 } else { 32 << 20 }
+}
 /// Copies of a frame that are looked at again.
 const LOOKS: usize = 64;
 
@@ -665,7 +667,7 @@ impl Views {
         tables: Arc<Mapped>,
         files: Arc<Files>,
     ) -> Result<Arc<Views>, String> {
-        let copies = space.near(COPIES)?;
+        let copies = space.near(copies_bytes())?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let v = Arc::new(Views {
             device: device.clone(),
@@ -828,7 +830,7 @@ impl Views {
         if was != short
             && was & BYTES != 0
             && let Some(copy) = (u64::from(was & !BYTES) * 16).checked_sub(self.copies_at.1)
-            && copy < COPIES
+            && copy < copies_bytes()
         {
             self.copies.lock().unwrap_or_else(|e| e.into_inner()).release(slot, copy, self.frame.load(Relaxed));
         }
@@ -1978,7 +1980,7 @@ impl Views {
         all.extend([
             self.blocks.limit("ring_blocks"),
             Limit::new("view_slots", self.counts.highest.load(Relaxed), 0, TITLE.into()),
-            Limit::new("view_copies_kib", c >> 10, 0, COPIES >> 10),
+            Limit::new("view_copies_kib", c >> 10, 0, copies_bytes() >> 10),
         ]);
         counts.extend([
             ("ring_waited", self.blocks.waited.load(Relaxed)),

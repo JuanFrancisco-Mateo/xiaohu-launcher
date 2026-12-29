@@ -2,6 +2,8 @@
 //! somebody has said it outside. They count from the next start on.
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// The rows, the variables, and what the variable gets for a value of the row where that is another text.
 const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
@@ -27,12 +29,107 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("fg_backend", "XIAOHU_NATIVE_FG_BACKEND", &[("auto", ""), ("ngx", ""), ("xiaohu-native", "ngx")]),
 ];
 
+/// The choice "60 fps" (`XIAOHU_NATIVE_FPS60`, the row `fps60`; off by itself): what it says for one start. Nothing of it is written into the player's files,
+/// so without it every row is again as it was. Ray tracing, the window's size, frame generation and Reflex itself stay as they are. What costs less already
+/// stays too ([`costs_less`]).
+const SIXTY: &[(&str, &str)] = &[(MODEL, "k"), (SCALE, "balanced"), ("XIAOHU_NATIVE_OPTIMISED", SIXTY_SET), ("XIAOHU_NATIVE_REFLEX_OWN_LEAD", "1")];
+const MODEL: &str = "XIAOHU_NATIVE_DLSS_PRESET";
+const SCALE: &str = "XIAOHU_NATIVE_UPSCALER_SCALE";
+/// Which set of "Simpler far things" it takes: `1` (trees and fog too) or `2` (those stay, small things go sooner).
+const SIXTY_SET: &str = "1";
+
+/// Whether what the player or the launcher chose costs the card no more than what "60 fps" would put in its place. `scale`: the part of the width that is
+/// drawn. `model`: DLSS's, by its number.
+fn costs_less(variable: &str, scale: Option<f64>, model: Option<f64>) -> bool {
+    /// Balanced, and model E: on older cards K takes much longer than that one.
+    const BALANCED: f64 = 0.58;
+    const E: f64 = 5.0;
+    match variable {
+        SCALE => scale.is_some_and(|part| part <= BALANCED),
+        MODEL => model == Some(E),
+        _ => false,
+    }
+}
+
+/// Whether "60 fps" is for the card that draws: so far for an RTX 40 or 50 alone, for it was measured on no other.
+static FITS: OnceLock<bool> = OnceLock::new();
+
+fn fits(card: Option<&str>) -> bool {
+    card.is_some_and(crate::render::is_rtx_40_or_50)
+}
+
+pub(crate) fn sixty_fits() -> bool {
+    *FITS.get_or_init(|| fits(crate::render::card_to_be().map(|(_, name, _)| name).as_deref()))
+}
+
+/// Rows of the menu's own file whose switch is asked for while the settings are read, so before [`rows`].
+const EARLY: &[(&str, &str)] = &[("optimised", "XIAOHU_NATIVE_OPTIMISED"), ("reflex_own_lead", "XIAOHU_NATIVE_REFLEX_OWN_LEAD")];
+
+/// "60 fps" counts in this run.
+static SIXTY_ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether "60 fps" says what this variable is: the menu shows its row, and does not change it.
+pub(crate) fn of_sixty(variable: &str) -> bool {
+    SIXTY_ON.load(Relaxed) && SIXTY.iter().any(|(of, _)| *of == variable)
+}
+
+/// Whether "60 fps" counts in this run, whatever was clicked since it began.
+pub(crate) fn sixty_runs() -> bool {
+    SIXTY_ON.load(Relaxed)
+}
+
+/// Whether "60 fps" is chosen: the variable goes before the menu's file.
+fn is_sixty(outside: Option<&str>, kept: Option<&str>) -> bool {
+    let said = outside.filter(|v| !v.trim().is_empty()).or(kept).unwrap_or_default();
+    ["1", "on", "true", "yes"].contains(&said.trim().to_ascii_lowercase().as_str())
+}
+
+/// Before the settings are read: the rows that count from then on, and the choice "60 fps". What somebody has said outside stays.
+pub(crate) fn before_settings(settings: &Path) {
+    let kept = |row: &str| super::super::menu_value(settings, row);
+    let mut sixty = is_sixty(std::env::var("XIAOHU_NATIVE_FPS60").ok().as_deref(), kept("fps60").as_deref());
+    if sixty {
+        let chosen = crate::settings::before_load(settings);
+        if !*FITS.get_or_init(|| fits(chosen.card.as_deref())) {
+            tracing::info!("menu: the choice \"60 fps\" is for an RTX 40 or 50 so far, and {} draws: everything stays as chosen", chosen.card.as_deref().unwrap_or("no card known"));
+            sixty = false;
+        } else {
+            tracing::info!("menu: the choice \"60 fps\" is on: DLSS model K, Balanced, simpler far things (set {SIXTY_SET}), our own lead with Reflex (F1 > Picture > 60 fps, or XIAOHU_NATIVE_FPS60=0: off)");
+            for &(variable, value) in SIXTY {
+                if costs_less(variable, chosen.scale, chosen.model) {
+                    tracing::info!("menu: 60 fps: {variable} stays as chosen, which costs no more");
+                } else {
+                    give(variable, value, "60 fps");
+                }
+            }
+        }
+    }
+    SIXTY_ON.store(sixty, Relaxed);
+    if sixty {
+        return;
+    }
+    for &(row, variable) in EARLY {
+        if let Some(value) = kept(row).as_deref().and_then(|value| early(row, value)) {
+            give(variable, value, &format!("{row} is kept"));
+        }
+    }
+}
+
+/// What the variable of such a row gets; none: the row is off.
+fn early(row: &str, value: &str) -> Option<&'static str> {
+    match (row, value) {
+        (_, "1") => Some("1"),
+        ("optimised", "2") => Some("2"),
+        _ => None,
+    }
+}
+
 /// What the row "Controls" asks of the parts that read pads and keys.
 const CONTROLS: &[(&str, &[(&str, &str)])] =
     &[("mnk", &[("XIAOHU_NATIVE_MNK", "1"), ("XIAOHU_NATIVE_NO_PADS", "1")]), ("pad", &[("XIAOHU_NATIVE_MNK", "0")]), ("dualsense", &[("XIAOHU_NATIVE_MNK", "0"), ("XIAOHU_NATIVE_DUALSENSE", "1"), ("XIAOHU_NATIVE_PROMPTS", "playstation")])];
 
 pub(crate) fn has(row: &str) -> bool {
-    row == "controls" || ROWS.iter().any(|r| r.0 == row)
+    row == "controls" || row == "fps60" || EARLY.iter().any(|r| r.0 == row) || ROWS.iter().any(|r| r.0 == row)
 }
 
 /// What the row's variable gets.
@@ -137,6 +234,11 @@ pub(crate) fn rows(settings: &Path) {
         None => kept.get("fg_keep_full").is_some_and(|v| v == "1"),
     };
     crate::render::generate::keep_when_full(keep_fg);
+    let fg_room = match std::env::var("XIAOHU_NATIVE_FG_ROOM").ok().filter(|v| !v.trim().is_empty()) {
+        Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"),
+        None => kept.get("fg_room").is_some_and(|v| v == "1"),
+    };
+    crate::render::generate::keep_room(fg_room);
 }
 
 #[cfg(test)]
@@ -158,6 +260,53 @@ mod tests {
         assert_eq!([Some("0"), Some("off"), Some("1")].map(|t| tears(t, None)), [Some((shows, "1")), Some((shows, "1")), Some((shows, "0"))]);
         assert_eq!([Some("1"), Some("0")].map(|n| tears(None, n)), [Some((row, "0")), Some((row, "1"))]);
         assert_eq!([tears(None, None), tears(Some(" "), None), tears(Some("0"), Some("0"))], [None; 3]);
+    }
+
+    #[test]
+    fn sixty_is_off_by_itself_and_names_what_the_menu_and_the_settings_have() {
+        assert!(!is_sixty(None, None) && !is_sixty(Some(" "), None) && !is_sixty(None, Some("0")));
+        assert!(is_sixty(None, Some("1")) && is_sixty(Some(" On "), None) && is_sixty(Some(""), Some("1")));
+        // What is said outside goes before the menu.
+        assert!(!is_sixty(Some("0"), Some("1")) && is_sixty(Some("1"), Some("0")));
+        let rows = super::super::super::extra::STARTS;
+        for (row, variable) in EARLY.iter().chain(&[("fps60", "XIAOHU_NATIVE_FPS60")]) {
+            let of = rows.iter().find(|o| o.key == *row).unwrap_or_else(|| panic!("{row}"));
+            assert_eq!((of.first, of.values[0].0, of.values[1].0), (Some(*variable), "0", "1"), "{row}");
+            assert!(has(row));
+        }
+        for (variable, value) in SIXTY {
+            let setting = xiaohu_native_game::settings::SETTINGS.iter().find(|s| s.env == Some(*variable));
+            let there = setting.map_or_else(|| EARLY.iter().any(|r| r.1 == *variable && early(r.0, value) == Some(*value)), |s| s.choices.iter().any(|c| c.text == *value));
+            assert!(there, "{variable}");
+        }
+        assert_eq!([early("optimised", "1"), early("optimised", "2"), early("optimised", "0"), early("reflex_own_lead", "2")], [Some("1"), Some("2"), None, None]);
+    }
+
+    #[test]
+    fn sixty_never_raises_the_pictures_size_and_leaves_model_e() {
+        // Native, Quality and nothing chosen go down to Balanced. Balanced, Performance and less stay.
+        assert!([None, Some(1.0), Some(0.77), Some(2.0 / 3.0), Some(0.6)].iter().all(|&part| !costs_less(SCALE, part, None)));
+        assert!([0.58, 0.5, 0.45, 1.0 / 3.0].iter().all(|&part| costs_less(SCALE, Some(part), None)));
+        // M (13), L (12), J (10) and nothing chosen become K.
+        assert!([None, Some(13.0), Some(12.0), Some(10.0)].iter().all(|&model| !costs_less(MODEL, None, model)));
+        assert!(costs_less(MODEL, None, Some(5.0)));
+        // Each looks at its own alone, and the other two always count.
+        assert!(!costs_less(SCALE, None, Some(5.0)) && !costs_less(MODEL, Some(0.5), None));
+        assert!(SIXTY[2..].iter().all(|(variable, _)| !costs_less(variable, Some(0.5), Some(5.0))));
+        let choices = |env: &str| xiaohu_native_game::settings::SETTINGS.iter().find(|s| s.env == Some(env)).unwrap().choices;
+        let value = |env: &str, text: &str| choices(env).iter().find(|c| c.text == text).map(|c| c.value);
+        assert_eq!([value(SCALE, "balanced"), value(MODEL, "e")], [Some(0.58), Some(5.0)]);
+    }
+
+    #[test]
+    fn sixty_is_for_an_rtx_40_or_50_alone() {
+        for card in ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA GeForce RTX 5080"] {
+            assert!(fits(Some(card)), "{card}");
+        }
+        for card in ["NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 2060", "Quadro RTX 4000", "Quadro RTX 5000", "NVIDIA GeForce GTX 1660 Ti", "AMD Radeon RX 7800 XT", "Intel(R) Arc(TM) B580 Graphics"] {
+            assert!(!fits(Some(card)), "{card}");
+        }
+        assert!(!fits(None));
     }
 
     #[test]

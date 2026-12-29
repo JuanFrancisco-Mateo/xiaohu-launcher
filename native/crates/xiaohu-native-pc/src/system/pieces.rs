@@ -18,6 +18,7 @@ use windows::core::Interface;
 
 use super::memory::{PAGE, commit, range};
 use crate::d3d::err;
+use crate::render::careful::{self, Part};
 use crate::render::slow::{self, On};
 
 /// Whole pages of 64 KiB, and the heap they are for the card (none: there was no card when they were new). They stay as long as the process does.
@@ -81,12 +82,31 @@ fn stay_for(radeon: bool, asked: Option<&str>) -> u64 {
     }
 }
 
+/// From so much memory of the PC's on all pieces stay by themselves on an RX 9000 with rays ([`Part::Pieces`]).
+const PLENTY: u64 = 23 << 30;
+
+/// The same where nobody asked, on such a card: all of them, some 1.8 GB, or a quarter of the PC's memory where that is less than [`PLENTY`] (with 16 GB
+/// 4 GB, so all as well; an eighth was so near to what there is that the last pieces could have been put away). It is memory the game has anyway, which
+/// Windows then cannot put on the disk. `ram`: 0 where nobody knows.
+fn stay_by_themselves(careful: bool, ram: impl FnOnce() -> u64) -> u64 {
+    if !careful {
+        return 0;
+    }
+    match ram() {
+        0 => 4 << 30,
+        ram if ram >= PLENTY => u64::MAX,
+        ram => ram / 4,
+    }
+}
+
 /// What [`stay_for`] said.
 static MOST: AtomicU64 = AtomicU64::new(0);
 
 /// For the pieces from here on: whether the card is one of AMD's.
 pub(crate) fn may_stay(radeon: bool) {
-    let most = stay_for(radeon, std::env::var("XIAOHU_NATIVE_PC_PIECES_STAY").ok().as_deref());
+    let asked = std::env::var("XIAOHU_NATIVE_PC_PIECES_STAY").ok();
+    let by_themselves = || stay_by_themselves(careful::on(Part::Pieces), || super::ram::now().map_or(0, |ram| ram.all));
+    let most = if asked.is_some() { stay_for(radeon, asked.as_deref()) } else { by_themselves() };
     if most != 0 {
         tracing::info!("memory: {} of the game's stay in reach of the card from when they are new (XIAOHU_NATIVE_PC_PIECES_STAY)", if most == u64::MAX { "all pieces".to_owned() } else { format!("up to {} MiB", most >> 20) });
     }
@@ -102,6 +122,7 @@ fn opened(card: &ID3D12Device13, at: usize, bytes: usize) -> windows::core::Resu
     // SAFETY: memory of ours that nobody else knows of yet.
     unsafe {
         let heap: ID3D12Heap = card.OpenExistingHeapFromAddress1(at as *const c_void, bytes)?;
+        careful::piece(card, &heap, at, bytes);
         // (Much of it the card is never shown: until it is, Windows may do with the pages as with any other. See `render::space`.)
         static KEPT: AtomicU64 = AtomicU64::new(0);
         if !stays(&KEPT, MOST.load(Relaxed), bytes) {
@@ -123,6 +144,13 @@ mod tests {
         let kept = AtomicU64::new(0);
         assert_eq!([60, 50, 40, 1].map(|bytes| stays(&kept, 100, bytes)), [true, false, true, false]);
         assert!(!stays(&AtomicU64::new(0), 0, 0) && stays(&kept, u64::MAX, 1 << 40));
+    }
+
+    #[test]
+    fn pieces_stay_by_themselves_on_an_rx_9000_with_rays_alone() {
+        assert_eq!(stay_by_themselves(false, || unreachable!("nobody asks how much the PC has")), 0);
+        assert_eq!([8u64, 16, 32].map(|gib| stay_by_themselves(true, || gib << 30)), [2 << 30, 4 << 30, u64::MAX]);
+        assert_eq!(stay_by_themselves(true, || 0), 4 << 30);
     }
 
     #[test]

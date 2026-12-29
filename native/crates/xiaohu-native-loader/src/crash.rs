@@ -788,6 +788,9 @@ unsafe fn report_in(what: &str, info: *const EXCEPTION_POINTERS, file: Option<&s
         context.R14,
         context.R15
     ));
+    if all && let Some(mods) = of_mods(MODS.try_lock().ok().and_then(|which| *which)) {
+        line(mods);
+    }
     // On disk before the stack of a crashed thread is walked and what it
     // worked on is read: a fault of our own while that is done ends the
     // process, and this much is known by then.
@@ -825,6 +828,18 @@ unsafe fn report_in(what: &str, info: *const EXCEPTION_POINTERS, file: Option<&s
             last.unwritten = last.unwritten.take().or(unwritten);
         }
     }
+}
+
+/// The mods of others that were loaded into this process, by name; nothing for most.
+static MODS: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+/// Every report of a crash from here on names `which`.
+pub fn note_loaded_mods(which: Option<&'static str>) {
+    *MODS.lock().unwrap_or_else(|e| e.into_inner()) = which;
+}
+
+fn of_mods(which: Option<&str>) -> Option<String> {
+    which.map(|which| format!("  mods loaded: {which} (the crash may be theirs: does it come without them?)"))
 }
 
 /// Somebody who can say more about an address: whose memory it is.

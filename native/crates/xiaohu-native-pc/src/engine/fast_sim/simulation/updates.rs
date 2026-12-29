@@ -1,4 +1,5 @@
 use super::{Ranges, TITLE};
+use crate::engine::parts::WORLD_JOBS;
 use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch, _rdtsc};
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
@@ -20,6 +21,9 @@ struct Batch {
 
 const _: () = assert!(size_of::<Entry>() == 32);
 const WIDTH: u32 = 8;
+/// The function `drain` stands in for. Both take pieces off the same counter, so some workers may be in one and some in the other.
+const DRAIN: usize = 0x4ee_a9a0;
+type Drain = unsafe extern "win64" fn(*const Ranges, usize, usize, usize);
 type Update = unsafe extern "win64" fn(*mut u8, *mut u8, u32, u64);
 
 thread_local! {
@@ -79,8 +83,12 @@ impl Batch {
     }
 }
 
-pub(super) unsafe extern "win64" fn drain(group: *const Ranges) {
+/// (The last three only go on to the function it stands in for, as they came.)
+pub(super) unsafe extern "win64" fn drain(group: *const Ranges, second: usize, third: usize, fourth: usize) {
     let base = TITLE.get().unwrap().base;
+    if !WORLD_JOBS.works() {
+        return unsafe { std::mem::transmute::<usize, Drain>(base + DRAIN)(group, second, third, fourth) };
+    }
     unsafe {
         let group = &*group;
         let items = ((base + 0x77a_e168) as *const *const Entry).read();

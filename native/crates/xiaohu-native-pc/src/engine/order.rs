@@ -23,12 +23,17 @@
 //! project's word the slowest hundredth of the input's delay was 2 to 7 ms shorter so, in three pairs of flights through the city on 12 threads. Not measured
 //! here.) It never stands as high as a long one: with 12 fast processors or fewer it goes no higher than the engine's workers do there.
 //!
+//! `XIAOHU_NATIVE_PC_FAST_CORES=1` (off): beside slow cores, whoever records a long job does so on a fast one as long as it does. Windows mostly puts it there
+//! by itself. On such a processor the log says how often it did not for the lighting, and how long that took then: more than that the switch cannot win.
+//!
 //! `XIAOHU_NATIVE_PC_JOB_ORDER=0` leaves all of it as the engine has it. What was measured is in the log either way.
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
+use super::parts::FAST_CORES;
+use crate::system::cores;
 use xiaohu_native_game::hooks::{Hooks, PhaseRing};
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
@@ -127,6 +132,9 @@ struct State {
     lit: [AtomicU32; 2],
     others: AtomicU32,
     work: AtomicU32,
+    /// Where there are slow cores, of the lighting since the last line: how often it was on a fast one at both ends and what that took (microseconds), and the
+    /// same of the other times.
+    lit_on: [[AtomicU64; 2]; 2],
     /// How many threads are in a job they took ahead of its turn.
     ahead: AtomicU32,
     tally: Mutex<Tally>,
@@ -257,6 +265,7 @@ impl State {
             lit: [const { AtomicU32::new(0) }; 2],
             others: AtomicU32::new(0),
             work: AtomicU32::new(0),
+            lit_on: Default::default(),
             ahead: AtomicU32::new(0),
             tally: Mutex::new(Tally::NONE),
         }
@@ -355,9 +364,16 @@ impl State {
             false if short_ones_too() => raise(rank_of_short(above_the_rest())),
             false => None,
         };
+        // (Behind the rank: with it the thread need not stand in line there behind the engine's workers.)
+        let long = self.on && kind.takes.load(Relaxed) >= LONG;
+        let there = if long && FAST_CORES.is_in_place() && FAST_CORES.works() { cores::on_fast() } else { None };
+        let lighting = self.lighting == Some(took.kind);
+        let slow = if lighting { crate::render::on_slow_core() } else { None };
         TAKES.set(kind.takes.load(Relaxed));
         let answer = f();
         TAKES.set(0);
+        let slow = slow.map(|began| began || crate::render::on_slow_core() == Some(true));
+        drop(there);
         if let Some(own) = own {
             // SAFETY: the calling thread's own.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(own)) };
@@ -367,7 +383,12 @@ impl State {
         kind.takes.store(average(kind.takes.load(Relaxed), ended.saturating_sub(began).max(1)), Relaxed);
         self.last.fetch_max(ended.min(u32::MAX / 256) * 256 + took.kind as u32, Relaxed);
         self.work.fetch_add(ended.saturating_sub(began), Relaxed);
-        if self.lighting == Some(took.kind) {
+        if let Some(slow) = slow {
+            let [n, all] = &self.lit_on[usize::from(slow)];
+            n.fetch_add(1, Relaxed);
+            all.fetch_add(u64::from(ended.saturating_sub(began)), Relaxed);
+        }
+        if lighting {
             self.lit[0].store(began, Relaxed);
             self.lit[1].store(ended, Relaxed);
         } else {
@@ -381,6 +402,22 @@ impl State {
 
     fn name(&self, kind: usize) -> String {
         self.names.iter().find(|(id, _)| *id as usize == kind).map_or_else(|| format!("job {kind}"), |(_, name)| name.to_string())
+    }
+
+    /// Where the lighting was since the last time, for the log; nothing where all cores are of one kind.
+    fn lit_where(&self) -> String {
+        let [fast, slow] = self.lit_on.each_ref().map(|on| on.each_ref().map(|n| n.swap(0, Relaxed)));
+        if fast[0] + slow[0] == 0 {
+            return String::new();
+        }
+        let each = |[n, all]: [u64; 2]| all as f64 / 1000.0 / n.max(1) as f64;
+        format!(
+            "; the lighting was on a fast core at both ends {} times, {:.1} ms each, and on a slow one at one of them {} times, {:.1} ms each",
+            fast[0],
+            each(fast),
+            slow[0],
+            each(slow)
+        )
     }
 
     fn line(&self) -> Option<String> {
@@ -419,7 +456,7 @@ impl State {
                 each(t.sooner),
                 f64::from(t.much) * 100.0 / f64::from(t.lit)
             )
-        })
+        } + &self.lit_where())
     }
 }
 
@@ -507,6 +544,13 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         super::before(base, &ring.task_init, made as *const () as usize, &MADE, WHAT)?;
         xiaohu_native_loader::call_site(base + ring.take.rva, &ring.take.bytes, lock_to_take as *const () as usize)
             .map_err(|e| format!("the engine: {WHAT} at +{:#x}: {e}", ring.take.rva))?;
+    }
+    if on && FAST_CORES.wanted() {
+        if cores::fast().is_empty() {
+            FAST_CORES.is_not("this processor has no slow cores beside six fast ones or more");
+        } else {
+            FAST_CORES.is_there("the longest recording jobs are done on fast cores");
+        }
     }
     tracing::info!("the engine: {}", if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" });
     Ok(())
@@ -739,6 +783,21 @@ mod tests {
         let off = Ring::new(0, false);
         off.takes(&[(1, LONG)]);
         assert_eq!(off.state.record(Took { kind: 1, ahead: false }, rank), own);
+    }
+
+    #[test]
+    fn the_log_says_where_the_lighting_was() {
+        let ring = Ring::new(0, true);
+        assert_eq!(ring.state.lit_where(), "");
+        for (on, n, us) in [(0, 3, 30_000), (1, 1, 13_500)] {
+            ring.state.lit_on[on][0].store(n, Relaxed);
+            ring.state.lit_on[on][1].store(us, Relaxed);
+        }
+        assert_eq!(
+            ring.state.lit_where(),
+            "; the lighting was on a fast core at both ends 3 times, 10.0 ms each, and on a slow one at one of them 1 times, 13.5 ms each"
+        );
+        assert_eq!(ring.state.lit_where(), "", "it begins anew");
     }
 
     #[test]

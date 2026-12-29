@@ -38,6 +38,11 @@ pub fn fast_cores() -> usize {
     now()[2]
 }
 
+/// Windows' names of the fast ones, for a wish of a thread's ("run there"); none where all that this process may use are of one kind.
+pub fn fast_ones() -> Vec<u32> {
+    fast_among(&every(), held(), &wished())
+}
+
 fn now() -> [usize; 3] {
     let all = std::thread::available_parallelism().map_or(1, |n| n.get());
     count(all, &every(), held(), &wished())
@@ -99,10 +104,23 @@ fn entries(mut text: &[u8]) -> Vec<One> {
     all
 }
 
+/// Of `every` one, those in the mask and among the wished.
+fn may_use<'a>(every: &'a [One], mask: Option<usize>, wished: &[u32]) -> Vec<&'a One> {
+    let masked = |one: &&One| mask.is_none_or(|mask| one.group == 0 && one.number < 64 && mask >> one.number & 1 != 0);
+    every.iter().filter(masked).filter(|one| wished.is_empty() || wished.contains(&one.id)).collect()
+}
+
+/// The names of the fast ones of these; none if there are no others beside them.
+fn fast_among(every: &[One], mask: Option<usize>, wished: &[u32]) -> Vec<u32> {
+    let may = may_use(every, mask, wished);
+    let best = may.iter().map(|one| one.class).max();
+    let fast: Vec<u32> = may.iter().filter(|one| Some(one.class) == best).map(|one| one.id).collect();
+    if fast.len() == may.len() { Vec::new() } else { fast }
+}
+
 /// Of `every` one, `all` in number, those in the mask and among the wished; of these the fast ones; and the cores these are on.
 fn count(all: usize, every: &[One], mask: Option<usize>, wished: &[u32]) -> [usize; 3] {
-    let masked = |one: &&One| mask.is_none_or(|mask| one.group == 0 && one.number < 64 && mask >> one.number & 1 != 0);
-    let may: Vec<_> = every.iter().filter(masked).filter(|one| wished.is_empty() || wished.contains(&one.id)).collect();
+    let may = may_use(every, mask, wished);
     if may.is_empty() {
         // (Windows says nothing of them, or a wish that no longer fits: then it goes by the mask.)
         let n = mask.map_or(all, |mask| (mask.count_ones() as usize).min(all)).max(1);
@@ -144,6 +162,20 @@ mod tests {
         assert_eq!([count(16, &pc(12, 4), None, &[]), count(20, &pc(12, 8), None, &[])], [[16, 12, 6], [20, 12, 6]]);
         // Held to the slow ones alone: these are its best.
         assert_eq!(count(16, &pc(12, 4), Some(0xF000), &[]), [4; 3]);
+    }
+
+    #[test]
+    fn the_fast_ones_have_names_only_beside_slow_ones() {
+        // Eight fast cores of one thread each, not in a row, among sixteen slow ones.
+        let is_fast = |n: u32| matches!(n, 0..2 | 10..14 | 22..24);
+        let mixed: Vec<One> = (0..24).map(|n| One { id: 256 + n, group: 0, number: n as u8, core: n as u8, class: u8::from(is_fast(n)) }).collect();
+        assert_eq!(fast_among(&mixed, None, &[]), [256, 257, 266, 267, 268, 269, 278, 279]);
+        assert_eq!(count(24, &mixed, None, &[]), [24, 8, 8]);
+        // Held to some of both, by a mask and by a wish; and to one kind alone, where there is nothing to choose.
+        assert_eq!(fast_among(&mixed, Some(0xF), &[]), [256, 257]);
+        assert_eq!(fast_among(&mixed, None, &[257, 258]), [257]);
+        assert!(fast_among(&mixed, Some(0b11), &[]).is_empty() && fast_among(&mixed, Some(0xFC), &[]).is_empty());
+        assert!(fast_among(&pc(16, 0), None, &[]).is_empty() && fast_among(&[], None, &[]).is_empty());
     }
 
     #[test]

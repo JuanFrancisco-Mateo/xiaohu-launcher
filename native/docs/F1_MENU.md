@@ -39,6 +39,9 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Presets | menu `picture_preset` | nat-menu |
+| 60 fps | menu `fps60` | next start (`base/begin.rs`) |
+| Simpler far things | menu `optimised` | next start |
+| Our own lead (Reflex) | menu `reflex_own_lead` | next start |
 
 ### Output
 

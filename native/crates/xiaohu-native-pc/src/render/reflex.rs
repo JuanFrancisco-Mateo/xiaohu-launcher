@@ -185,7 +185,16 @@ fn alike(before: u8, now: u8) -> bool {
 
 /// Whether we make pictures between the engine's from here on.
 pub(super) fn generates(ours: bool) {
-    GENERATES.store(ours, Relaxed);
+    // (Where the rule of [`own_lead`] is let go of or taken up again, what the other one knows is of another time.)
+    if GENERATES.swap(ours, Relaxed) != ours && super::lead_depth::rests_beside_pictures() {
+        tracing::info!("lead: {} (XIAOHU_NATIVE_REFLEX_OWN_LEAD)", if ours { "our own lead rests while we make pictures" } else { "our own lead holds the ticks again" });
+        lead::anew();
+    }
+}
+
+/// We make pictures, or are about to. (As [`api`] has it, whoever else rests.)
+pub(super) fn makes_pictures() -> bool {
+    GENERATES.load(Relaxed)
 }
 
 /// We do now: neither Streamline nor Intel's library, nor nobody.
@@ -217,9 +226,28 @@ fn meant(wanted: u8, needed: bool) -> u8 {
     if needed { wanted.max(ON) } else { wanted }
 }
 
+/// `XIAOHU_NATIVE_REFLEX_OWN_LEAD=1` (off by itself): even without generated pictures (and without V-Sync), hold ticks by our own depth rule
+/// ([`super::lead_depth`]) instead of NVIDIA's sleep, keeping driver low-latency mode off and latency markers on. Beside generated pictures, whoever makes
+/// them, everything is as without it, until a run has shown that it does no harm there.
+pub(super) fn own_lead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_REFLEX_OWN_LEAD"))
+}
+
+/// Whether [`own_lead`] takes over the wait: only without generated pictures and without V-Sync (`lead_depth` stops holding under V-Sync, while
+/// driver `low_latency` would be off).
+fn own_active(own: bool, generates: bool, refresh_interval: u32) -> bool {
+    own && !generates && refresh_interval == 0
+}
+
+/// Whether [`lead`] (rather than [`hold`]) holds ticks when [`ours`] is active (`hold` acts only while we generate pictures).
+pub(super) fn lead_waits(hold_on: bool, generates: bool) -> bool {
+    !(hold_on && generates)
+}
+
 /// A mode that is on, and who sees to the wait.
-fn waited(mode: u8, generates: bool) -> u8 {
-    if mode != OFF && generates { mode | OURS } else { mode }
+fn waited(mode: u8, generates: bool, own_lead: bool) -> u8 {
+    if mode != OFF && (generates || own_lead) { mode | OURS } else { mode }
 }
 
 /// Whether the driver is asked for the card's highest clock. Not beside our own wait: asked for it with the low latency mode off, it held pictures back
@@ -230,8 +258,9 @@ fn boosted(mode: u8, ours: bool) -> bool {
 
 fn api() -> Option<Way> {
     let generates = GENERATES.load(Relaxed);
-    let asked = || lifted(meant(WANTED.load(Relaxed), streamline::needs_reflex()), LIGHT.load(Relaxed), ACTIVE.load(Relaxed), generates);
-    let wanted = if RESTS.load(Relaxed) { OFF } else { waited(asked(), generates) };
+    let own = own_active(own_lead(), generates || streamline::needs_reflex(), super::refresh::interval());
+    let asked = || lifted(meant(WANTED.load(Relaxed), streamline::needs_reflex()), LIGHT.load(Relaxed), ACTIVE.load(Relaxed), generates || own);
+    let wanted = if RESTS.load(Relaxed) { OFF } else { waited(asked(), generates, own) };
     if GIVEN.load(Acquire) != wanted {
         give(wanted);
     }
@@ -491,8 +520,8 @@ fn tick_begins() {
         }
         Way::Driver(_) if ours() => {
             let frame = number();
-            // (One of them holds a tick, never both.)
-            if !hold::on() {
+            // (One of them holds a tick, never both; `hold` acts only while we generate pictures.)
+            if lead_waits(hold::on(), ours_generates()) {
                 lead::waits(frame);
             }
             (0, frame)
@@ -677,10 +706,13 @@ mod tests {
 
     #[test]
     fn the_wait_is_ours_while_we_make_pictures_and_the_mode_is_on() {
-        assert_eq!([OFF, ON, BOOST].map(|m| waited(m, false)), [OFF, ON, BOOST]);
-        assert_eq!([OFF, ON, BOOST].map(|m| waited(m, true)), [OFF, ON | OURS, BOOST | OURS]);
+        assert_eq!([OFF, ON, BOOST].map(|m| waited(m, false, false)), [OFF, ON, BOOST]);
+        assert_eq!([OFF, ON, BOOST].map(|m| waited(m, true, false)), [OFF, ON | OURS, BOOST | OURS]);
+        assert_eq!([OFF, ON, BOOST].map(|m| waited(m, false, true)), [OFF, ON | OURS, BOOST | OURS]);
         assert_eq!([OFF, ON, BOOST].map(|m| boosted(m, false)), [false, false, true]);
         assert_eq!([OFF, ON, BOOST].map(|m| boosted(m, true)), [false; 3]);
+        assert_eq!([(false, false), (true, false), (false, true), (true, true)].map(|(h, g)| lead_waits(h, g)), [true, true, true, false]);
+        assert_eq!([(false, false, 0), (true, false, 0), (true, false, 1), (true, true, 0)].map(|(o, g, r)| own_active(o, g, r)), [false, true, false, false]);
     }
 
     #[test]

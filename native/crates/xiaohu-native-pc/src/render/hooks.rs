@@ -24,7 +24,7 @@ use super::room_left::{self, Limit};
 use super::labels;
 use super::objects;
 use super::on256;
-use super::pool::{MORE, Pool};
+use super::pool::{Pool, more};
 use super::present::FrameEnd;
 use super::screen::Screen;
 use super::recorder::{Inbox, Recorder, Renderer, Said, Work, waiting};
@@ -102,6 +102,12 @@ pub(super) fn space() -> Option<&'static super::space::Space> {
 
 pub(super) fn pipelines_waiting() -> u64 {
     STATE.get().map_or(0, |s| s.r.programs.waiting())
+}
+
+pub(super) fn note_drawn_lately() {
+    if let Some(s) = STATE.get() {
+        s.r.programs.note_lately_now();
+    }
 }
 
 pub(super) fn pictures_given_up() -> u64 {
@@ -712,7 +718,7 @@ impl State {
 extern "system" fn frames_laid_out() -> u64 {
     listening("the size of the frames' data", |s| {
         // SAFETY: the engine reads its settings in the function this stands before.
-        match unsafe { engine::more_frames(s.base, MORE) } {
+        match unsafe { engine::more_frames(s.base, more()) } {
             Ok(()) => s.pool.larger.store(true, Relaxed),
             Err(why) => s.r.why(&why),
         }
@@ -724,7 +730,7 @@ extern "system" fn frames_shared_out(sizes: *mut [u32; 8], a: u64, b: i32) -> u6
     listening("the shares of the frames' data", |s| {
         if s.pool.larger.load(Relaxed) {
             // SAFETY: the numbers of the caller's, which it has made for this call.
-            unsafe { (*sizes)[7] += (MORE >> 10) as u32 };
+            unsafe { (*sizes)[7] += (more() >> 10) as u32 };
         }
     });
     let answer = original!(O_FRAMES_SHARED_OUT, fn(*mut [u32; 8], u64, i32) -> u64, sizes, a, b);

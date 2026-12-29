@@ -435,7 +435,9 @@ impl Proxy {
             HERE.store(properties.most.min(generate::MOST), Relaxed);
             tracing::info!("frame generation: the window's buffers are XeSS's, which makes up to {} to a frame here and shows them itself", properties.most);
             let now = Now { id: 0, last: 0, count: 0, on: false, troubles: 0, trouble: String::new(), first: true, took: Took::default(), figures: Default::default() };
-            Ok((swap.cast().map_err(crate::d3d::err("XeSS's swap chain"))?, Proxy { api, flags, now: RefCell::new(now), fg, xell }))
+            let swap = swap.cast().map_err(crate::d3d::err("XeSS's swap chain"))?;
+            super::guard::set_fg_live(true);
+            Ok((swap, Proxy { api, flags, now: RefCell::new(now), fg, xell }))
         }
     }
 
@@ -596,6 +598,7 @@ impl Proxy {
 
 impl Drop for Proxy {
     fn drop(&mut self) {
+        super::guard::set_fg_live(false);
         tracing::info!("frame generation: XeSS's swap chain goes; {}", self.line());
         // (A tick may just be held back by it. The next one is made only after this one is gone.)
         super::reflex::by_intel(None);

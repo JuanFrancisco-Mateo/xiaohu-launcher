@@ -31,7 +31,7 @@ pub(in crate::panels::f1) fn left_out(item: Item) -> bool {
 
 /// Rows of the menu's own file that do what they say here: the menu's own, the figures of F9, and the mouse's.
 const WORKS: &[&str] =
-    &["perf_overlay", "panel_shown", "menu_layout", "menu_graphs", "picture_preset", "sensitivity", "invert_y", "vehicle_auto_center", "gas_rise", "cutscene_gate", "fg_keep_full", "cutscene_bars", "view_notice", "view_key", "building_notice", "lt_strength", "rt_strength",
+    &["perf_overlay", "panel_shown", "menu_layout", "menu_graphs", "picture_preset", "sensitivity", "invert_y", "vehicle_auto_center", "gas_rise", "cutscene_gate", "fg_keep_full", "fg_room", "cutscene_bars", "view_notice", "view_key", "building_notice", "lt_strength", "rt_strength",
       "strength_step", "trigger_vibration_strength", "preload_workers", "ultrawide", "ultrawide_scale"];
 
 /// Rows whose question this program does not have: what it always does.
@@ -60,6 +60,9 @@ fn of_option(key: &str) -> &'static str {
 
 /// Why a row of the menu's own file cannot be changed.
 fn why(row: &str) -> &'static str {
+    if row == "fps60" {
+        return extra::name("advice.fps60.card");
+    }
     let always = ALWAYS.iter().find(|(of, _)| *of == row).map(|(_, why)| *why);
     always.or_else(|| super::at_once::why(row)).or_else(|| lighting::locked(row).then(|| lighting::locked_note(row).map(extra::name)).flatten()).unwrap_or(LATER)
 }
@@ -88,7 +91,7 @@ pub(in crate::panels::f1) fn not_ready(s: &State, item: Item) -> Option<&'static
 
 /// The same for a row of the menu's own file.
 pub(in crate::panels::f1) fn start(row: &str) -> bool {
-    !lighting::locked(row) && (WORKS.contains(&row) || row.starts_with("vibration_") || super::at_once::is(row) || super::begin::has(row) || super::ours::is(row))
+    !lighting::locked(row) && (row != "fps60" || super::begin::sixty_fits()) && (WORKS.contains(&row) || row.starts_with("vibration_") || super::at_once::is(row) || super::begin::has(row) || super::ours::is(row))
 }
 
 #[cfg(test)]

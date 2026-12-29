@@ -8,6 +8,11 @@
 //! - `far_corners`: flowers and other small things near the player are gone for single frames, with the camera still too.
 //! - `water_glass`: windows are black when they are seen from under water.
 //! - `phone_light` (asked for): the eye forgets the dark or the light it had got used to when the phone is opened.
+//! - `timer_carry` (asked for): whole-millisecond timer steps drop each frame's fraction and run slow at high frame rates.
+//! - `short_steps` (asked for): nine movements never step by less than a 30th to 120th of a second and run too fast above 60 fps.
+//! - `real_time` (asked for): a frame shorter than the limit's length moves the game on by that whole length.
+//!
+//! The last three and the real rate for scripts (`script_rate`) are what more than 60 frames a second need: [`OVER_60`] asks for all four.
 //!
 //! The findings are in `CREDITS.md`. Each was read again in the title here; the code is our own.
 
@@ -15,7 +20,10 @@ mod far_corners;
 mod first_move;
 mod hair_sun;
 mod phone_light;
+mod real_time;
 mod script_rate;
+mod short_steps;
+mod timer_carry;
 mod water_glass;
 
 use xiaohu_native_loader::DetourError;
@@ -45,7 +53,31 @@ const MENDS: &[Mend] = &[
     far_corners::MEND,
     water_glass::MEND,
     phone_light::MEND,
+    timer_carry::MEND,
+    short_steps::MEND,
+    real_time::MEND,
 ];
+
+/// Asks for all that a rate above 60 frames a second needs, and for that rate where nobody chose one (`settings/by_screen.rs`). Of what it asks for each
+/// has a switch of its own, which goes first.
+const OVER_60: &str = "XIAOHU_NATIVE_OVER_60";
+const FOR_OVER_60: [&str; 3] = [timer_carry::MEND.switch, short_steps::MEND.switch, real_time::MEND.switch];
+
+/// Whether [`OVER_60`] asks for them.
+pub(crate) fn over_60() -> bool {
+    xiaohu_native_core::switch::on(OVER_60)
+}
+
+/// How often scripts asked for the frame rate, and what they were told last (nought: they did not ask).
+pub(crate) fn scripts_asked() -> (u32, i32) {
+    script_rate::so_far()
+}
+
+/// Whether one of them is wanted: by its own `switch` if that says anything, else by [`OVER_60`].
+fn for_over_60(switch: &str) -> bool {
+    let says = std::env::var_os(switch).is_some_and(|value| !value.to_string_lossy().trim().is_empty());
+    xiaohu_native_core::switch::on(if says { switch } else { OVER_60 })
+}
 
 /// Puts in what is wanted. A line in the log for each.
 ///
@@ -54,7 +86,11 @@ const MENDS: &[Mend] = &[
 pub(super) unsafe fn install(base: usize) {
     for mend in MENDS {
         let Mend { switch, does, .. } = mend;
-        let wanted = if mend.by_itself { !super::title_ends::left_out(switch) } else { xiaohu_native_core::switch::on(switch) };
+        let wanted = match () {
+            () if mend.by_itself => !super::title_ends::left_out(switch),
+            () if FOR_OVER_60.contains(switch) => for_over_60(switch),
+            () => xiaohu_native_core::switch::on(switch),
+        };
         if !wanted {
             tracing::info!("the engine: left as the title has it: {does} ({switch})");
             continue;
@@ -94,6 +130,8 @@ mod tests {
             assert!(mend.switch.starts_with("XIAOHU_NATIVE_") && !mend.sites.is_empty() && mend.sites.iter().all(|site| !site.1.is_empty()));
             assert!(MENDS[..n].iter().all(|other| other.switch != mend.switch));
         }
+        // Those for more than 60 are in the list, and none of them is in by itself.
+        assert!(FOR_OVER_60.iter().all(|switch| MENDS.iter().any(|mend| mend.switch == *switch && !mend.by_itself)));
     }
 
     #[test]

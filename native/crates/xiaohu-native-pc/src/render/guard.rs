@@ -353,6 +353,12 @@ static LOOKED: AtomicU64 = AtomicU64::new(0);
 static AWAY: AtomicBool = AtomicBool::new(false);
 /// F1 setting (`fg_keep_full`, off by default): keep frame generation running when memory is full (up to [`hard_limit`]).
 static KEEP_FULL: AtomicBool = AtomicBool::new(false);
+/// F1 / launcher setting (`fg_room`, off by default): hold card memory free for frame generation from the start.
+static FG_ROOM: AtomicBool = AtomicBool::new(false);
+/// Whether frame generation currently holds its GPU allocations (false before creation and after teardown).
+static FG_LIVE: AtomicBool = AtomicBool::new(false);
+/// Planned output `(width, height, hdr)` recorded before the first frame so [`fg_room_reserved`] works from the start.
+static PLANNED_OUT: Mutex<(u32, u32, bool)> = Mutex::new((0, 0, false));
 /// Session override set when the player turns frame generation off while resting and back on within a minute.
 static INSISTED: AtomicBool = AtomicBool::new(false);
 static INSIST: Mutex<Insist> = Mutex::new(Insist::new());
@@ -390,6 +396,89 @@ pub(super) fn keep_generated(on: bool) {
     if was != on {
         tracing::info!("PC renderer: frame generation {} when the card's memory is full", if on { "stays on" } else { "rests" });
     }
+}
+
+/// Sets the F1 / launcher choice to reserve card memory for frame generation from the start (off by default).
+pub(super) fn keep_room(on: bool) {
+    let was = FG_ROOM.swap(on, Relaxed);
+    if was != on {
+        tracing::info!(
+            "PC renderer: {} for frame generation (fg_room)",
+            if on { "keeping card memory free from the start" } else { "sharing the usual card reserve" }
+        );
+    }
+}
+
+/// Whether `fg_room` is enabled.
+#[cfg(test)]
+pub(super) fn keeps_room() -> bool {
+    FG_ROOM.load(Relaxed)
+}
+
+/// Notes whether frame generation currently holds its GPU allocations.
+pub(super) fn set_fg_live(live: bool) {
+    FG_LIVE.store(live, Relaxed);
+}
+
+/// Records the planned output resolution and HDR flag before the first frame.
+pub(super) fn plan_output(width: u32, height: u32, hdr: bool) {
+    *PLANNED_OUT.lock().unwrap_or_else(PoisonError::into_inner) = (width, height, hdr);
+}
+
+/// Estimated VRAM bytes needed for frame generation by `who` at `pixels` (`texel` bytes/pixel, separate UI plane `over`,
+/// `each` generated frames per engine frame, `streamline` swap chain).
+pub(super) fn room_for(who: super::generate::Generator, pixels: u64, texel: u64, over: u64, each: u32, streamline: bool) -> u64 {
+    use super::generate::Generator;
+    if each == 0 {
+        return 0;
+    }
+    let extra = u64::from(each.saturating_sub(1));
+    if pixels == 0 {
+        return match who {
+            Generator::Mvfg => 256 * MIB + extra * 32 * MIB,
+            _ => TAKE + extra * 64 * MIB,
+        };
+    }
+    let frame_set = pixels * texel * (1 + u64::from(each));
+    let pics = 4 * (frame_set + over);
+    match who {
+        Generator::Dlss if streamline => 3 * frame_set + pixels * texel + 96 * MIB + 56 * pixels,
+        Generator::Dlss => pics + 96 * MIB + 56 * pixels,
+        Generator::Fsr => pics + 64 * MIB + 40 * pixels,
+        Generator::Mvfg => pics + 16 * MIB + 28 * pixels,
+        Generator::Xess => 96 * MIB + 48 * pixels + (4 + 2 * u64::from(each)) * pixels * texel,
+    }
+}
+
+/// Bytes held free for frame generation (`0` when `fg_room` is off or frame generation is not planned).
+pub(super) fn fg_room_reserved() -> u64 {
+    if !FG_ROOM.load(Relaxed) {
+        return 0;
+    }
+    let Some((who, each, streamline)) = super::generate::planned() else {
+        return 0;
+    };
+    let like = *LIKE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (pixels, texel, over) = if like.pixels > 0 {
+        (like.pixels, like.texel, like.over)
+    } else {
+        let (w, h, hdr) = *PLANNED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+        let pixels = u64::from(w) * u64::from(h);
+        let texel = if hdr { 8 } else { 4 };
+        let over = if w == 0 || h == 0 || ((w, h) == (3840, 2160) && !crate::engine::budget::apart()) {
+            0
+        } else {
+            let (uw, uh) = crate::engine::budget::interface_size(w, h);
+            u64::from(uw) * u64::from(uh) * 4
+        };
+        (pixels, texel, over)
+    };
+    room_for(who, pixels, texel, over, each, streamline)
+}
+
+/// Reserved FG bytes that are not yet reflected in DXGI `used` (0 once FG holds its GPU allocations or when `fg_room` is off).
+pub(super) fn fg_room_unallocated() -> u64 {
+    if FG_LIVE.load(Relaxed) { 0 } else { fg_room_reserved() }
 }
 
 /// Called when the player confirms `frame_generation` in F1 (`count == 0`: off, `> 0`: 2x..6x).
@@ -543,6 +632,20 @@ const DEMOTED_SLACK: u64 = 64 * MIB;
 /// What is left of the card until they do; below nought: what is over.
 pub(super) fn left([used, room]: [u64; 2]) -> i64 {
     room as i64 - FREE as i64 - used as i64
+}
+
+fn left_for_fg_room([used, room]: [u64; 2], unallocated: u64) -> i64 {
+    if unallocated == 0 {
+        return left([used, room]);
+    }
+    let margin = FREE.saturating_add(unallocated).min(room / 2).max(FREE);
+    let diff = i128::from(room) - i128::from(margin) - i128::from(used);
+    diff.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// Like [`left`], holding unallocated frame-generation room out of `Aim` when `fg_room` is on.
+pub(super) fn left_for_large(card: [u64; 2]) -> i64 {
+    left_for_fg_room(card, fg_room_unallocated())
 }
 
 fn left_for_headroom([active, room]: [u64; 2], demoted_active: u64) -> i64 {
@@ -782,5 +885,43 @@ mod tests {
         assert_eq!(soft_reserve(4_096 * MIB), 1_024 * MIB);
         assert_eq!(soft_reserve(7_083 * MIB), 7_083 * MIB / 6);
         assert_eq!(soft_reserve(14_913 * MIB), 14_913 * MIB / 6);
+    }
+
+    #[test]
+    fn fg_room_sizes_generators_and_holds_unallocated_headroom_without_double_counting() {
+        use super::super::generate::Generator;
+        let ui4k = 3840 * 2160 * 4;
+        let p1080 = 1920 * 1080;
+        let p1440 = 2560 * 1440;
+        let p4k = 3840 * 2160;
+        // 0 when no generated frames are asked for.
+        assert_eq!(room_for(Generator::Dlss, p1080, 4, ui4k, 0, false), 0);
+        // 1080p / 1440p / 4K 2x..4x DLSS (direct & Streamline), FSR, MVFG, XeSS (SDR & HDR).
+        assert_eq!(room_for(Generator::Dlss, p1080, 4, ui4k, 1, false) / MIB, 396);
+        assert_eq!(room_for(Generator::Dlss, p1440, 4, ui4k, 1, false) / MIB, 531);
+        assert_eq!(room_for(Generator::Dlss, p4k, 4, ui4k, 1, false) / MIB, 918);
+        assert_eq!(room_for(Generator::Dlss, p4k, 4, ui4k, 3, false) / MIB, 1171);
+        assert_eq!(room_for(Generator::Dlss, p1080, 4, ui4k, 1, true) / MIB, 262);
+        assert_eq!(room_for(Generator::Dlss, p1440, 4, 0, 1, true) / MIB, 391);
+        assert_eq!(room_for(Generator::Dlss, p4k, 4, 0, 1, true) / MIB, 760);
+        assert_eq!(room_for(Generator::Fsr, p1080, 4, ui4k, 1, false) / MIB, 332);
+        assert_eq!(room_for(Generator::Fsr, p1440, 4, ui4k, 1, false) / MIB, 443);
+        assert_eq!(room_for(Generator::Fsr, p4k, 4, ui4k, 1, false) / MIB, 760);
+        assert_eq!(room_for(Generator::Mvfg, p1080, 4, ui4k, 1, false) / MIB, 261);
+        assert_eq!(room_for(Generator::Mvfg, p1440, 4, ui4k, 1, false) / MIB, 353);
+        assert_eq!(room_for(Generator::Mvfg, p4k, 4, ui4k, 1, false) / MIB, 617);
+        assert_eq!(room_for(Generator::Xess, p1080, 4, 0, 1, false) / MIB, 238);
+        assert_eq!(room_for(Generator::Xess, p1440, 4, 0, 1, false) / MIB, 349);
+        assert_eq!(room_for(Generator::Xess, p4k, 4, 0, 1, false) / MIB, 665);
+        assert_eq!(room_for(Generator::Xess, p4k, 8, 0, 1, false) / MIB, 855);
+        // When off or once FG is live (unallocated == 0), large-card headroom is bit-for-bit identical to `left`.
+        assert_eq!(left_for_fg_room([10_000 * MIB, 10_788 * MIB], 0), left([10_000 * MIB, 10_788 * MIB]));
+        // Before FG allocates, unallocated room is added to `FREE` so `Aim` stays continuous across FG allocation.
+        let before = left_for_fg_room([9_500 * MIB, 10_788 * MIB], 531 * MIB);
+        let after = left_for_fg_room([(9_500 + 531) * MIB, 10_788 * MIB], 0);
+        assert_eq!(before, after);
+        assert_eq!(before, (10_788 - 256 - 531 - 9_500) as i64 * MIB as i64);
+        // Roomy card stays strongly positive (no texture softening).
+        assert!(left_for_fg_room([9_000 * MIB, 15_200 * MIB], 918 * MIB) > 4_000 * MIB as i64);
     }
 }

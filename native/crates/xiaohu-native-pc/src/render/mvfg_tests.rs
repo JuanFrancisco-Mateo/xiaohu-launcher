@@ -53,6 +53,17 @@ fn numbers_of_a_frame_that_say_nothing_are_not_taken() {
     assert_eq!((rules(""), rules("nogap, mvflip,nofringe,what")), (0, 8 | 256 | 0x8000_0000));
 }
 
+#[test]
+fn a_mend_is_there_when_it_is_asked_for() {
+    assert_eq!(["", "0", "off", "what"].map(mends), [0; 4]);
+    assert_eq!((mends(" 1 "), mends("On"), mends("band, dark")), (0xf800, 0xf800, 2048 | 32768));
+    assert_eq!((mends("arm"), mends("1, arm")), (ARM, 0xf800 | ARM));
+    assert_eq!([0, 0xf800, ARM].map(|of| numbers([3, 2], of)), [8, 8, 14]);
+    // Bits of its own: 512 is the picture without its interface.
+    let others = DEPTH_INVERTED | LINEAR | SHOW_B | 512 | rules("nogap,noedge,noshade,nocore,noboth,mvflip,nofringe");
+    assert_eq!(mends("1,arm") & others, 0);
+}
+
 /// What a scene shows at a place: no two places a few pixels apart are alike.
 fn scene(x: f32, y: f32) -> [f32; 3] {
     let turn = std::f32::consts::TAU;
@@ -113,8 +124,12 @@ fn pictures_between_two_show_the_scene_on_its_way() {
         fill(&gpu, &vectors, MOVES_AS, vectors_size, &vec![back; (vectors_size[0] * vectors_size[1]) as usize]);
         let said = Said { vectors_size, ..SAID };
         let inputs = Inputs { copies: Arc::new(Copies::for_tests(depth.clone(), vectors)), said, view: None, consumed: Default::default() };
-        for (fine, fewer) in [(false, false), (false, true), (true, false), (true, true)] {
-            let programs = Arc::new(Programs::new(&gpu.device, fine, fewer).unwrap());
+        // (The last with all that is mended: here it changes nothing.)
+        let old = [(false, false, "0"), (false, true, "0"), (true, false, "0"), (true, true, "0")];
+        for (fine, fewer, mended) in old.into_iter().chain([(false, false, "1"), (true, true, "1"), (true, false, "1,arm")]) {
+            let mut programs = Programs::new(&gpu.device, fine, fewer).unwrap();
+            programs.mends = mends(mended);
+            let programs = Arc::new(programs);
             let of = For { size: SIZE, format: FORMAT, render: said.render };
             for each in [1u32, 3] {
                 let into: Vec<_> = (0..each).map(|_| texture(SIZE, FORMAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)).collect();
@@ -123,7 +138,7 @@ fn pictures_between_two_show_the_scene_on_its_way() {
                     // SAFETY: a list that has run before anything goes.
                     gpu.run(|list| unsafe { context.record(list, &Work { picture, into: &into, inputs: &inputs, reset }) }.unwrap());
                 };
-                let what = format!("movements {vectors_size:?}, fine {fine}, fewer {fewer}, {each} to a frame");
+                let what = format!("movements {vectors_size:?}, fine {fine}, fewer {fewer}, mended {mended}, {each} to a frame");
                 // Nothing before it, and nobody said so.
                 record(&pictures[1], false);
                 into.iter().for_each(|t| assert_eq!(off(SIZE, &words(&gpu, t, FORMAT, SIZE), &moved(SIZE, 8.0)), 0, "{what}"));
@@ -137,6 +152,122 @@ fn pictures_between_two_show_the_scene_on_its_way() {
                     assert!(worst <= 3, "{what}: picture {k} is off by {worst}");
                 }
             }
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// Light that stays on the screen while the ground goes down under it fast, as behind a car: a slow ramp from top to bottom, the same in both frames.
+/// Beside the line where the newer frame ends a strip some pixels high was moved with the ground, between two parts that were not.
+#[test]
+fn no_strip_lies_across_the_road_where_the_newer_frame_ends() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [256, 512];
+    const RENDER: [u32; 2] = [128, 256];
+    const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const TEXELS: usize = 128 * 256;
+    let texture = |size, format, flags| generate::texture(&gpu.device, &generate::plain(size, format, flags)).unwrap();
+    let light: Vec<u32> = (0..SIZE[1]).flat_map(|y| [0xff00_0000 | (96 + y / 16) * 0x01_0101; SIZE[0] as usize]).collect();
+    let picture = texture(SIZE, FORMAT, D3D12_RESOURCE_FLAG_NONE);
+    fill(&gpu, &picture, FORMAT, SIZE, &light);
+    let depth = texture(RENDER, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    fill(&gpu, &depth, DXGI_FORMAT_R32_FLOAT, RENDER, &[0.1f32.to_bits(); TEXELS]);
+    // 64 drawn pixels down in a frame, so 64 up to where it was (as a half, the second of the two numbers).
+    let vectors = texture(RENDER, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    fill(&gpu, &vectors, DXGI_FORMAT_R16G16_FLOAT, RENDER, &[0xD400_0000; TEXELS]);
+    let said = Said { render: RENDER, vectors_size: RENDER, ..SAID };
+    let inputs = Inputs { copies: Arc::new(Copies::for_tests(depth, vectors)), said, view: None, consumed: Default::default() };
+    let of = For { size: SIZE, format: FORMAT, render: RENDER };
+    // By how much the worst pixel of the lower half's middle is off.
+    let worst = |mended: &str, each: u32| {
+        let mut programs = Programs::new(&gpu.device, true, false).unwrap();
+        programs.mends = mends(mended);
+        let into: Vec<_> = (0..each).map(|_| texture(SIZE, FORMAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)).collect();
+        let context = Context::with(Arc::new(programs), of, marks(&said)).unwrap();
+        for reset in [true, false] {
+            // SAFETY: a list that has run before anything goes.
+            gpu.run(|list| unsafe { context.record(list, &Work { picture: &picture, into: &into, inputs: &inputs, reset }) }.unwrap());
+        }
+        let off = |t: &ID3D12Resource| {
+            let is = words(&gpu, t, FORMAT, SIZE);
+            let middle = |i: &usize| (100..156).contains(&(i % SIZE[0] as usize)) && (256..504).contains(&(i / SIZE[0] as usize));
+            (0..is.len()).filter(middle).map(|i| (is[i] & 255).abs_diff(light[i] & 255)).max().unwrap_or(0)
+        };
+        into.iter().map(off).max().unwrap_or(0)
+    };
+    // (So that what is asked below says something.)
+    assert!(worst("0", 1) >= 3, "there is no strip without the mend: {}", worst("0", 1));
+    for each in [1, 2, 3] {
+        for mended in ["band", "1", "1,arm"] {
+            let off = worst(mended, each);
+            assert!(off <= 2, "{each} to a frame, mends {mended}: off by {off}");
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// A forearm that goes behind a body: the newer frame has the ground at one part of its place and the body at the other, and it was cut between them.
+/// Below it a leg that goes twice as fast as in the frame before, which the newer frame still has, and a thin post that it lost: nothing of these is
+/// carried on.
+#[test]
+fn a_limb_hidden_in_the_newer_frame_stays_whole() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [256, 128];
+    const RENDER: [u32; 2] = [128, 64];
+    const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const MOVES_AS: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
+    const ROAD: u32 = 0xffc8_c8c8;
+    const BODY: u32 = 0xff28_2828;
+    const LIMB: u32 = 0xff28_64b4;
+    const LEG: u32 = 0xffb4_5032;
+    /// Left and right, top and bottom in drawn pixels, the color, the depth, and the movement to where it was (across, as a half).
+    type Thing = (std::ops::Range<u32>, std::ops::Range<u32>, u32, f32, u32);
+    let texture = |size, format| generate::texture(&gpu.device, &generate::plain(size, format, D3D12_RESOURCE_FLAG_NONE)).unwrap();
+    let frame = |things: &[Thing]| {
+        // (The last that has the texel.)
+        let at = |x: u32, y: u32| things.iter().rev().find(|(across, down, ..)| across.contains(&x) && down.contains(&y));
+        let places = |size: [u32; 2]| (0..size[1]).flat_map(move |y| (0..size[0]).map(move |x| (x, y)));
+        let drawn = |of: &dyn Fn(Option<&Thing>) -> u32| -> Vec<u32> { places(RENDER).map(|(x, y)| of(at(x, y))).collect() };
+        let shown: Vec<u32> = places(SIZE).map(|(x, y)| at(x / 2, y / 2).map_or(ROAD, |t| t.2)).collect();
+        let [picture, depth, vectors] = [(SIZE, FORMAT), (RENDER, DXGI_FORMAT_R32_FLOAT), (RENDER, MOVES_AS)].map(|(size, format)| texture(size, format));
+        fill(&gpu, &picture, FORMAT, SIZE, &shown);
+        fill(&gpu, &depth, DXGI_FORMAT_R32_FLOAT, RENDER, &drawn(&|t| t.map_or(0.02f32, |t| t.3).to_bits()));
+        fill(&gpu, &vectors, MOVES_AS, RENDER, &drawn(&|t| t.map_or(0, |t| t.4)));
+        let said = Said { render: RENDER, vectors_size: RENDER, ..SAID };
+        (picture, Inputs { copies: Arc::new(Copies::for_tests(depth, vectors)), said, view: None, consumed: Default::default() })
+    };
+    // The forearm was 12 to the left before (0xCA00), the body 30 to the right (0x4F80), the leg 10 (0x4900) and then 20 (0x4D00).
+    let post = (90..91, 36..56, LEG, 0.08, 0);
+    let before = frame(&[(28..52, 8..28, LIMB, 0.075, 0xCA00), (68..110, 8..28, BODY, 0.08, 0x4F80), (50..62, 36..56, LEG, 0.08, 0x4900), post]);
+    let after = frame(&[(38..80, 8..28, BODY, 0.08, 0x4F80), (30..42, 36..56, LEG, 0.08, 0x4D00)]);
+    // The first of two pictures between, a line of it.
+    let line = |mended: &str, fewer: bool, y: u32| {
+        let mut programs = Programs::new(&gpu.device, true, fewer).unwrap();
+        programs.mends = mends(mended);
+        let written = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let into = [(); 2].map(|()| generate::texture(&gpu.device, &generate::plain(SIZE, FORMAT, written)).unwrap());
+        let of = For { size: SIZE, format: FORMAT, render: RENDER };
+        let context = Context::with(Arc::new(programs), of, marks(&before.1.said)).unwrap();
+        for ((picture, inputs), reset) in [(&before, true), (&after, false)] {
+            // SAFETY: a list that has run before anything goes.
+            gpu.run(|list| unsafe { context.record(list, &Work { picture, into: &into, inputs, reset }) }.unwrap());
+        }
+        words(&gpu, &into[0], FORMAT, SIZE)[(y * SIZE[0]) as usize..][..SIZE[0] as usize].to_vec()
+    };
+    let is = |a: u32, b: u32| (0..3).all(|c| (a >> (8 * c) & 255).abs_diff(b >> (8 * c) & 255) <= 6);
+    assert!(is(line("1", false, 36)[70], ROAD), "it is not cut without the mend");
+    for (mended, fewer) in [("arm", false), ("arm", true), ("1,arm", false)] {
+        let arm = line(mended, fewer, 36);
+        // A third of its way on it is at 64 to 112, the body at 116 to 200, which lies before it.
+        for x in (68..74).chain([80, 92, 104]) {
+            assert!(is(arm[x], LIMB), "{mended}, fewer {fewer}: the arm is cut at {x}: {:#x}", arm[x]);
+        }
+        assert!(is(arm[130], BODY), "{mended}, fewer {fewer}: the arm is before the body");
+        let below = line(mended, fewer, 92);
+        for x in (114..120).chain(176..188) {
+            assert!(is(below[x], ROAD), "{mended}, fewer {fewer}: something of the leg or the post is at {x}: {:#x}", below[x]);
         }
     }
     let said = gpu.complaints();

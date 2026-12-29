@@ -36,6 +36,8 @@ use crate::system::window;
 
 /// The buffer of the tables' words: one for every persistent view, twice, and what draws of [`super::space`]'s frames in flight need besides.
 const TABLES: u64 = 64 << 20;
+/// The same with [`super::space::small_rooms`]: the views' words take 4.7 MiB, and of the 64 KiB pieces behind them 110 were the most in any log. Here are 309.
+const SMALL_TABLES: u64 = 24 << 20;
 /// Threads that make pipelines, where nobody says otherwise.
 const PIPELINE_THREADS: usize = 8;
 
@@ -169,14 +171,22 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     tracing::info!("PC renderer: {threads} threads make pipelines (XIAOHU_NATIVE_PC_PIPELINE_THREADS=auto: by the processors)");
     let pipelines = Pipelines::with(&device, pack.clone(), super::filling::threads_in_play(threads), compiled)?.at_most(most).without(broken(&device, folder.as_deref()).map(|broken| if super::filling::amds_compiler() { broken.in_play() } else { broken })).guarded(without_it);
     let space = Arc::new(Space::new(&device)?);
-    let textures = Arc::new(Textures::new(&device)?);
-    let tables = Arc::new(space.near(TABLES)?);
+    let asked_near = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_NEAR");
+    let near = rest_near(crate::engine::threads::one_queue(), asked_near);
+    if asked_near && !near {
+        tracing::warn!("PC renderer: XIAOHU_NATIVE_PC_RENDER_NEAR=1 ignored because more than one queue is active");
+    } else if near {
+        tracing::info!("PC renderer: targets and depth rest in DIRECT_QUEUE_COMMON (XIAOHU_NATIVE_PC_RENDER_NEAR=1)");
+    }
+    let textures = Arc::new(Textures::new(&device)?.on_one_queue(near));
+    let tables = Arc::new(space.near(if super::space::small_rooms() { SMALL_TABLES } else { TABLES })?);
     let files = Files::new(&device)?;
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
     // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it
     // starts, and draws into atlases when something appears.
     let wait = if std::env::var("XIAOHU_NATIVE_PC_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") { Duration::ZERO } else { WAIT };
     let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn).with_raw_of(pack.clone());
+    super::rays::the_programs_find_normals(super::rays::wants_normals() && super::renewed::finds_normals(&pack));
     super::clock::start(&device);
     crate::panels::card_in_the_log();
     {
@@ -204,6 +214,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }));
     super::libraries::device_is(made.address());
     let r = Arc::new(Renderer::new(&device, engine, space, textures, views.clone(), programs, lists.clone())?);
+    if super::careful::on(super::careful::Part::Record) {
+        let (files, r) = (files.clone(), r.clone());
+        super::crash::ask_heaps(Box::new(move |object, va| files.heap_there(object, va).or_else(|| r.rays.heap_there(object))));
+    }
     let thread = |name: String, f: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new().name(name).spawn(f).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))
     };
@@ -356,9 +370,22 @@ fn alive(beats: &AtomicU64, waiting: u64, since: Option<Instant>) -> Option<Inst
     since.or_else(|| Some(Instant::now()))
 }
 
+/// Whether targets and depth rest in `DIRECT_QUEUE_COMMON`: only when asked (`XIAOHU_NATIVE_PC_RENDER_NEAR=1`) and on one queue.
+fn rest_near(one_queue: bool, asked: bool) -> bool {
+    one_queue && asked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn near_layout_needs_both_the_switch_and_one_queue() {
+        assert!(!rest_near(true, false));
+        assert!(!rest_near(false, false));
+        assert!(!rest_near(false, true));
+        assert!(rest_near(true, true));
+    }
 
     #[test]
     fn threads_for_pipelines_go_by_the_processors_only_when_asked_to() {

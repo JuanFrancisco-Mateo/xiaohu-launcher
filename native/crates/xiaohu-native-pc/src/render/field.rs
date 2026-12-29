@@ -282,6 +282,14 @@ impl Field {
         }
     }
 
+    /// For the report of a lost card: the first tile of the block whose heap Windows means by `object`.
+    pub(super) fn heap_there(&self, object: usize) -> Option<u32> {
+        // (Nobody waits for a lock when everything has stopped.)
+        let books = self.books.try_lock().ok()?;
+        let n = books.blocks.iter().position(|b| b.heap.as_ref().is_some_and(|heap| super::careful::is_same(heap, object)))?;
+        Some(n as u32 * TILES)
+    }
+
     /// Bytes dealt out, and bytes of memory.
     pub(super) fn bytes(&self) -> (u64, u64) {
         let b = self.lock();

@@ -1,7 +1,7 @@
 //! The engine's frames as the rest of the program counts them: which one it is at, how many a second the player wants at the most, whether the world
 //! is drawn yet, and how fast they are shown.
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -253,6 +253,51 @@ pub(super) fn usual() -> Duration {
     SHOWN.usual()
 }
 
+/// Somebody asks for [`real_rate`]; and that rate (nought: not known yet).
+static FOLLOWED: AtomicBool = AtomicBool::new(false);
+static REAL: AtomicI32 = AtomicI32::new(0);
+/// Play goes on for so long before the rate is looked at (again).
+const REAL_EVERY: Duration = Duration::from_secs(2);
+
+/// From now on [`real_rate`] is known.
+pub(crate) fn follow_real_rate() {
+    FOLLOWED.store(true, Relaxed);
+}
+
+/// How many of the engine's frames (not generated ones) there are a second in play, as a steady whole number: what is held on to through pauses,
+/// menus and loads, whose own rate says nothing. None: there was no play yet.
+pub(crate) fn real_rate() -> Option<i32> {
+    Some(REAL.load(Relaxed)).filter(|&rate| rate > 0)
+}
+
+/// With each frame that is shown `now`.
+fn follow_real(now: Instant) {
+    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    let plays = OF_THE_WORLD.load(Relaxed) && !xiaohu_native_input::paused() && !crate::panels::open() && !super::idle::rests() && unseen().is_none() && behind().is_none();
+    let mut since = SINCE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !plays {
+        *since = None;
+    } else if now.saturating_duration_since(*since.get_or_insert(now)) >= REAL_EVERY {
+        *since = Some(now);
+        if let Some(rate) = steady(REAL.load(Relaxed), usual()) {
+            REAL.store(rate, Relaxed);
+        }
+    }
+}
+
+/// The rate for frames that take `usual`: `before` as long as it is within a twelfth of that, so that it does not go up and down with every look; and
+/// one of the title's own modes where it is that by a hair. (None: nobody knows how long they take.)
+fn steady(before: i32, usual: Duration) -> Option<i32> {
+    if usual.is_zero() {
+        return None;
+    }
+    let rate = (1.0 / usual.as_secs_f64()).round().clamp(1.0, 1000.0) as i32;
+    if before > 0 && (rate - before).abs() * 12 <= before {
+        return Some(before);
+    }
+    Some([30, 40, 60, 120].into_iter().find(|mode| (rate - mode).abs() * 30 <= *mode).unwrap_or(rate))
+}
+
 /// It shows another one.
 pub(super) fn shown() {
     static RATE: Mutex<Option<Rate>> = Mutex::new(None);
@@ -284,6 +329,9 @@ pub(super) fn shown() {
         (past, slow, felt)
     };
     crate::test_drive::meter::shown(now, drawn);
+    if FOLLOWED.load(Relaxed) {
+        follow_real(now);
+    }
     if let Some((line, pc)) = felt {
         let memory = super::card::memory().map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory)));
         tracing::info!("{line}{memory}; the driver's own threads worked {:.1} ms a second lately{pc}", super::driver::lately());
@@ -434,6 +482,17 @@ mod tests {
         let said: Vec<_> = [5140, 5200, 5310].into_iter().chain((7..=100).map(|i| 5010 + i * 50)).filter_map(|ms| one(&mut rate, at(ms))).collect();
         assert_eq!(said, [("19.6 fps, 51.1 ms a frame, the longest 110.0 ms, 1 long".to_owned(), 98, 490)]);
         assert_eq!(one(&mut rate, at(17000)), Some(("0.1 fps, 6990.0 ms a frame, the longest 6990.0 ms, 1 long".to_owned(), 1, 5)));
+    }
+
+    #[test]
+    fn the_real_rate_is_steady_and_follows_what_changes() {
+        let of = |before, fps: f64| steady(before, Duration::from_secs_f64(1.0 / fps));
+        assert_eq!(steady(60, Duration::ZERO), None);
+        assert_eq!([29.6, 41.0, 59.2, 61.9, 117.0, 123.0].map(|fps| of(0, fps)), [30, 40, 60, 60, 120, 120].map(Some));
+        assert_eq!([35.0, 52.0, 73.0, 97.0, 144.0].map(|fps| of(0, fps)), [35, 52, 73, 97, 144].map(Some));
+        // Near enough to what was said: it stays. So it is never off by more than that.
+        assert_eq!([(60, 55.0), (60, 65.0), (120, 111.0), (30, 32.0)].map(|(before, fps)| of(before, fps)), [60, 60, 120, 30].map(Some));
+        assert_eq!([(60, 54.0), (60, 66.0), (120, 109.0), (30, 33.0)].map(|(before, fps)| of(before, fps)), [54, 66, 109, 33].map(Some));
     }
 
     #[test]

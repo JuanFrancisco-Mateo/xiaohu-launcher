@@ -20,28 +20,31 @@
 //!
 //! | Tier | Budget | Starts from | Basis |
 //! |---|---|---|---|
-//! | 0 | under 5.5 GB | ULTRA PERFORMANCE rows at 640x360, DLSS Ultra Performance | player reports (4-6 GB laptops, 9-20 fps) |
-//! | 1 | 5.5 to 9 GB | LOW (Series S, 960x540, DLSS Performance) | **measured**: an RTX 2070 SUPER 8 GB, ReBAR off; player reports agree (10-22 fps) |
-//! | 2 | 9 to 14 GB | RTX: Series X at the monitor's size, 2560x1440 at the most, DLSS Quality; others: MEDIUM (Series S) | what a start without picks is on more than 8 GB; player reports |
-//! | 3 | 14 to 20 GB | play-rig's picks: Series X, 2560x1440 native, DLSS Quality | play-rig (one RTX 4080 16 GB, two runs) and player reports |
-//! | 4 | 20 GB and more | MAX rows, 4K only on a 4K monitor | a guess (four player reports) |
+//! | 0 | under 6.3 GB | ULTRA PERFORMANCE rows at 960x540, DLSS Performance; a 6 GB card with textures one level down, as the launcher starts it | reckoned (`fits.rs`: about 4.5 GB of the 5.1 to 5.3 a 6 GB card leaves), not measured |
+//! | 1 | 6.3 to 9 GB | LOW (Series S, 1120x624, DLSS Balanced), an RTX card with full textures: as the launcher starts it | reckoned (about 5.2 GB of 7.0 to 7.3) from runs on an RTX 4070, one of them held to 8 GB |
+//! | 2 | 9 to 14 GB | RTX: Series X at the monitor's size, 2560x1440 with DLSS Balanced at the most, slower ones 1920x1080 ([`fast_for_tier_2`]); Radeon and Arc by their [`pace`] | measured on an RTX 4070 12 GB and in the records of three Radeons, the others reckoned from them |
+//! | 3 | 14 to 20 GB | Series X: 2560x1440 with DLSS Quality, on a 4K monitor 3840x2160 with Performance, on one of 1080 lines all of its pixels; an RTX 4060 Ti or 5060 Ti 1920x1080 with Quality | reckoned from one RTX 5080's logs and an RTX 4070 |
+//! | 4 | 20 GB and more | MAX rows, 4K only on a 4K monitor and with DLSS Quality there | a guess (four player reports) |
 //!
-//! Only tier 1 rests on our own measured runs. "Player reports" are fps numbers players posted
+//! Tier 2 alone rests on runs of ours on such a card, an RTX 4070 (tier 1 once did: one RTX 2070 SUPER with a much older engine). "Player reports" are fps numbers players posted
 //! on the project's chat server in December 2026 (their claims; no logs read), not measurements.
 //!
 //! Caps on the tier (player reports, Dec 2026): 16 GB of memory or less -> at most tier 1
-//! (those PCs sat near 10 fps and crashed in the city, whatever the card); RTX 20/30 and cards
+//! (those PCs sat near 10 fps and crashed in the city, whatever the card), with 1280x720 drawn on a larger card; RTX 20/30 and cards
 //! without DLSS -> at most tier 2 (fps follows the generation more than the memory: a 24 GB
-//! RTX 3090 ran like an 8 GB card); a laptop card -> at most tier 1.
+//! RTX 3090 ran like an 8 GB card); a laptop card -> at most tier 1, but an RTX one of
+//! 12 GB or more is a slower card of tier 2.
 //!
 //! After the tier: a card with no upscaler of its maker's (a GTX), and one of AMD's or Intel's
 //! under 9 GB, plays Series S at 1280x720 with a 1920x1080 picture. AMD's and Intel's of tier 2
-//! have FSR for the larger pictures and start as an RTX of that tier does, their textures whole
-//! from 14 GB on. (Nobody has measured that here yet.)
-//! Ray tracing is never picked (it crashed with "device removed" on nearly every card class that
-//! tried it). DLSS frame generation 2x only on an RTX 40 or later with GPU scheduling on and
-//! tier 2 or more (under 9 GB its room starves the textures); RTX 20/30 leave it off (FSR 3
-//! stays an opt-in in F1). A 100 Hz or faster monitor: no frame cap.
+//! have FSR for the larger pictures, their size goes by how fast they are ([`pace`]), and their
+//! textures are whole from a budget of 10.5 GB on.
+//! Ray tracing has no row in the picks: where nobody chose, the card decides (`settings::classic`:
+//! on with an RTX 50 of 12 GB or more, off with every other card), and the reasons say so.
+//! DLSS frame generation 2x only on an RTX 40 or later with GPU scheduling on,
+//! tier 2 or more (under 9 GB its room starves the textures) and a screen of 85 Hz or more
+//! (`FG_LEAST_HZ`); RTX 20/30 leave it off (FSR 3 stays an opt-in in F1). The frame cap is none
+//! of the picks: it goes by the screen (`settings::by_screen`, 30 to 60 frames of the game's own).
 //!
 //! Left out of Xiaohu Native's: the Resizable BAR check through the Vulkan loader (it changes no pick,
 //! only a note, and loads Vulkan's layers into the process), so [`Hardware::rebar`] stays unknown.
@@ -57,7 +60,7 @@ mod settings {
     const PRESETS: &[(&str, &[(&str, &str)])] = &[
         ("ultra", &[("XIAOHU_NATIVE_MENU_CONSOLE", "series-s"), (S_RES, "540"), (X_RES, "1080to1440"), (DLSS, "performance"), (RT, "off"),
             ("XIAOHU_NATIVE_AMBIENT", ""), ("XIAOHU_NATIVE_AMBIENT_SPECULAR", ""), ("XIAOHU_NATIVE_AMBIENT_AIR", ""), ("XIAOHU_NATIVE_PAINTED_EVERY", ""), ("XIAOHU_NATIVE_TEXTURE_QUALITY", "low")]),
-        ("low", &[("XIAOHU_NATIVE_MENU_CONSOLE", "series-s"), (S_RES, "540"), (X_RES, "1080to1440"), (DLSS, "performance"), (RT, "off"),
+        ("low", &[("XIAOHU_NATIVE_MENU_CONSOLE", "series-s"), (S_RES, "626"), (X_RES, "1080to1440"), (DLSS, "balanced"), (RT, "off"),
             ("XIAOHU_NATIVE_AMBIENT", "0.8"), ("XIAOHU_NATIVE_AMBIENT_SPECULAR", "1"), ("XIAOHU_NATIVE_AMBIENT_AIR", "1"), ("XIAOHU_NATIVE_PAINTED_EVERY", ""), ("XIAOHU_NATIVE_TEXTURE_QUALITY", "half")]),
         ("medium", &[("XIAOHU_NATIVE_MENU_CONSOLE", "series-s"), (S_RES, "720"), (X_RES, "1080to1440"), (DLSS, "quality"), (RT, "off"),
             ("XIAOHU_NATIVE_AMBIENT", "0.8"), ("XIAOHU_NATIVE_AMBIENT_SPECULAR", "1"), ("XIAOHU_NATIVE_AMBIENT_AIR", "1"), ("XIAOHU_NATIVE_PAINTED_EVERY", ""), ("XIAOHU_NATIVE_TEXTURE_QUALITY", "half")]),
@@ -122,6 +125,40 @@ fn rtx_model(name: &str) -> Option<u32> {
     if model.len() == 4 { model.parse().ok() } else { None }
 }
 
+/// How large a picture a Radeon or an Arc with 10 GB or more draws well, without rays.
+///
+/// From players' records of 29 Dec 2026, in the world with rays off: an RX 9070 XT took 13.2 ms a frame (the middle of 15 looks) at 1120x624 drawn, an
+/// RX 6950 XT 17.4 ms (144 looks) at 1280x720, and an RX 9060 XT 29.9 ms (102 looks) at 2560x1440, with 21.5 ms of its card in the one look at 1704x960.
+/// The other cards are reckoned from these three by what they do in other games: no RX 7000 and no Arc has sent a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pace {
+    /// 2560x1440 with Quality (1704x960 drawn): about 17 ms on an RX 9070 XT.
+    Fast,
+    /// 2560x1440 with Balanced (1485x835): about 19 to 22 ms.
+    Middle,
+    /// 1920x1080 with Quality (1280x720): about 20 ms on an RX 9060 XT.
+    Slow,
+}
+
+/// By the card's name; one that is not known here is a slow one.
+fn pace(name: &str) -> Pace {
+    let name = letters_and_digits(name);
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let Some(model) = words.iter().position(|w| *w == "RX").and_then(|at| words.get(at + 1)) else { return Pace::Slow };
+    match *model {
+        "9070" | "7900" => Pace::Fast,
+        "6900" | "6950" | "7800" => Pace::Middle,
+        "6800" if words.contains(&"XT") => Pace::Middle,
+        _ => Pace::Slow,
+    }
+}
+
+/// A laptop's Radeon, by its number: the name has no word for it ("RX 7600M XT", "RX 6800S").
+fn radeon_laptop(name: &str) -> bool {
+    let number = |w: &str| w.len() == 4 && w.bytes().all(|b| b.is_ascii_digit());
+    letters_and_digits(name).split_whitespace().any(|w| w.strip_suffix(['M', 'S']).is_some_and(number))
+}
+
 pub const NVIDIA: u32 = 0x10DE;
 pub const AMD: u32 = 0x1002;
 pub const INTEL: u32 = 0x8086;
@@ -164,7 +201,7 @@ impl Gpu {
 
     /// A laptop's card ("... Laptop GPU"): kept lower, as 8 GB laptops capped near 6.6 GB.
     pub fn laptop(&self) -> bool {
-        self.name.to_ascii_lowercase().contains("laptop")
+        self.name.to_ascii_lowercase().contains("laptop") || (self.vendor_id == AMD && radeon_laptop(&self.name))
     }
 
     /// The budget, or when unknown play-rig's estimate from the card's own memory (93.3 %).
@@ -316,8 +353,8 @@ impl Tier {
     /// The tier of a budget in MB.
     pub fn of_budget(mb: u64) -> Tier {
         match mb {
-            0..5_500 => Tier::T0,
-            5_500..9_000 => Tier::T1,
+            0..CARD_6_GB_MB => Tier::T0,
+            CARD_6_GB_MB..9_000 => Tier::T1,
             9_000..14_000 => Tier::T2,
             14_000..20_000 => Tier::T3,
             _ => Tier::T4,
@@ -331,8 +368,8 @@ impl Tier {
     /// Its budgets, in words.
     pub fn range(self) -> &'static str {
         match self {
-            Tier::T0 => "under 5.5 GB",
-            Tier::T1 => "5.5 to 9 GB",
+            Tier::T0 => "under 6.3 GB",
+            Tier::T1 => "6.3 to 9 GB",
             Tier::T2 => "9 to 14 GB",
             Tier::T3 => "14 to 20 GB",
             Tier::T4 => "20 GB and more",
@@ -350,19 +387,14 @@ impl Tier {
         }
     }
 
-    /// Whether its pick rests on our own measured runs (only tier 1's does).
-    pub fn measured(self) -> bool {
-        self == Tier::T1
-    }
-
     /// What its pick rests on.
     pub fn basis(self) -> &'static str {
         match self {
-            Tier::T0 => "player reports, Dec 2026, not measured",
-            Tier::T1 => "measured on an 8 GB RTX 2070 SUPER; player reports, Dec 2026, agree",
-            Tier::T2 => "player reports, Dec 2026, not measured",
+            Tier::T0 => "reckoned to fit, not measured on such a card",
+            Tier::T1 => "reckoned from runs on an RTX 4070, not measured on such a card",
+            Tier::T2 => "measured on an RTX 4070 12 GB, Dec 2026; other cards are reckoned from it",
             Tier::T3 => {
-                "play-rig's picks (two runs on an RTX 4080 16 GB) and player reports, Dec 2026"
+                "reckoned from an RTX 5080's logs and runs on an RTX 4070, Dec 2026"
             }
             Tier::T4 => "a guess from four player reports, Dec 2026, not measured",
         }
@@ -413,15 +445,37 @@ const DLSS: &str = "XIAOHU_NATIVE_MENU_DLSS";
 const RT: &str = "XIAOHU_NATIVE_MENU_RT";
 const FRAMEGEN: &str = "XIAOHU_NATIVE_MENU_FRAMEGEN";
 const FG_TYPE: &str = "XIAOHU_NATIVE_MENU_FG_TYPE";
-const FPS: &str = "XIAOHU_NATIVE_MENU_FPS";
+/// From this rate of the screen on frame generation 2x is picked. The cap is the screen's rate divided by the pictures to a frame, so below it 2x
+/// holds the game's own frames to 30 at 60 Hz and to 37 at 75 Hz. An RTX 4070 makes 44 with 2x and 53 without (2560x1440, DLSS Quality): from
+/// 90 Hz on (some of those say 89) the cap takes nothing away.
+const FG_LEAST_HZ: u32 = 85;
+/// Memory from which rays are on by themselves with an RTX 50, in MB (`settings::classic::rays`).
+const RAYS_LEAST_MB: u64 = 11 * 1024;
 /// The commit play-rig wants free, and under which it makes the fewest pipelines at once.
 const COMMIT_COMFORT_MB: u64 = 32 * 1024;
 const COMMIT_TIGHT_MB: u64 = 26 * 1024;
-/// Memory up to which a PC counts as a 16 GB one (Windows shows a little under the size sold).
-const RAM_16_GB_MB: u64 = 16 * 1024 + 512;
+/// Memory up to which a PC counts as a 16 GB one: under 20 GB, as in the launcher and in `system/ram.rs`.
+const RAM_16_GB_MB: u64 = 20 * 1024 - 1;
 /// ... and as a 32 GB one.
 const RAM_32_GB_MB: u64 = 32 * 1024 + 512;
 const PLAYERS: &str = "player reports, Dec 2026";
+
+/// Whether a card of tier 2 draws Series X at 2560x1440 with DLSS Balanced in about 17 ms, as an RTX 4070 does (December 2026: 17.9 with rays, which
+/// take 1.4 of them, and 0.5 more for the filtering and the sharpening a player has). An RTX 3060 has the memory for it and about half of the speed, and
+/// a laptop's card has less of it than the desktop's of the same name.
+fn fast_for_tier_2(gpu: &Gpu) -> bool {
+    let of = |model: u32| match model / 100 {
+        30 => model % 100 >= 80,
+        40 | 50 => model % 100 >= 70,
+        _ => false,
+    };
+    !gpu.laptop() && gpu.rtx().is_some_and(|(_, workstation)| !workstation) && rtx_model(&gpu.name).is_some_and(of)
+}
+
+/// The budget under which a card is one of 6 GB. (Those show 5.1 to 5.7 GB, by what Windows holds back, and fell into two tiers; one of 8 GB shows 7.0 to 7.5, a laptop's 6.6.)
+const CARD_6_GB_MB: u64 = 6_500;
+/// ... and one of 4 GB, which not even the lightest rows fit.
+const CARD_4_GB_MB: u64 = 4_600;
 
 fn gb(mb: u64) -> String {
     format!("{:.1} GB", mb as f64 / 1024.0)
@@ -472,7 +526,11 @@ pub fn recommend(hw: &Hardware) -> Recommendation {
             ),
         );
     }
-    if hw.gpu.as_ref().is_some_and(Gpu::laptop) {
+    // (An RTX one of 12 GB or more is no 8 GB one: what is said of those is no reason to give it their picture. It draws as the slower cards of tier 2.)
+    let laptop = hw.gpu.as_ref().is_some_and(Gpu::laptop);
+    if laptop && rtx.is_some() && budget_tier >= Tier::T2 {
+        cap(Tier::T2, "a laptop card of 12 GB or more: slower than the desktop's of its name (a guess)".to_owned());
+    } else if laptop {
         cap(
             Tier::T1,
             format!("a laptop card: 8 GB laptops capped near 6.6 GB and stuttered ({PLAYERS})"),
@@ -498,7 +556,16 @@ pub fn recommend(hw: &Hardware) -> Recommendation {
 
     let fsr = hw.gpu.as_ref().filter(|g| tier == Tier::T2 && matches!(g.vendor_id, AMD | INTEL));
     // (A start without picks is a Series X on more than 8 GB: a pick is no step down from that where DLSS or FSR is to be had.)
-    let base = if tier == Tier::T2 && (rtx.is_some() || fsr.is_some()) { "high" } else { tier.base_preset() };
+    // (Held to tier 1 by the PC's memory alone. What that is short of is room for the console's world and its textures: at 1280x720 and at 1704x960
+    // the same drive took the same 22 GB. So the card draws what it can.)
+    let by_memory = tier == Tier::T1 && budget_tier >= Tier::T2 && !laptop;
+    let base = if by_memory {
+        "medium"
+    } else if tier == Tier::T2 && (rtx.is_some() || fsr.is_some()) {
+        "high"
+    } else {
+        tier.base_preset()
+    };
     let base_rows = settings::preset_rows(base).unwrap_or(&[]);
     let mut rows: Vec<(&'static str, &'static str)> = base_rows.to_vec();
     let set =
@@ -512,40 +579,62 @@ pub fn recommend(hw: &Hardware) -> Recommendation {
         "tier {}: preset {} ({})",
         tier.number(),
         base.to_uppercase(),
-        tier.basis()
+        if by_memory { "the PC's memory holds it, not the card" } else { tier.basis() }
     ));
 
     match tier {
+        // (A card of 6 GB, as in the launcher. The second level less saves some 170 MiB more, which it does not need.)
+        Tier::T0 if budget_mb >= CARD_4_GB_MB => {
+            set(&mut rows, "XIAOHU_NATIVE_TEXTURE_QUALITY", "half");
+            reasons.push("a card of 6 GB: Series S at 960x540, textures one level down: about 4.5 GB of a little over 5".to_owned());
+        }
         Tier::T0 if rtx.is_some() => {
-            // What the 4-6 GB laptops ended on: the cheapest scene with DLSS Ultra Performance.
-            set(&mut rows, S_RES, "360");
-            set(&mut rows, DLSS, "ultraperformance");
-            reasons.push(format!(
-                "tier 0: Series S at 640x360 with DLSS Ultra Performance and low textures, what 4-6 GB laptops ended on at 9-20 fps ({PLAYERS})"
-            ));
+            // (640x360 is no help: an RX 6950 XT took 17.2 ms with it and 17.9 with 1280x720, for most of a frame does not hang on the pixels.)
+            reasons.push("tier 0: Series S at 960x540 with DLSS Performance and low textures".to_owned());
+        }
+        // (Full textures cost no time while they fit, and they do.)
+        Tier::T1 if rtx.is_some() && (hw.ram_mb == 0 || hw.ram_mb > RAM_16_GB_MB) => {
+            set(&mut rows, "XIAOHU_NATIVE_TEXTURE_QUALITY", "");
+            reasons.push("tier 1: Series S at 1120x624 with DLSS Balanced and full textures: about 5.2 GB".to_owned());
         }
         Tier::T2 if rtx.is_some() => {
-            reasons.push("tier 2: Series X with DLSS Quality".to_owned());
-            if rtx.is_some_and(|(series, _)| series >= 40) {
-                set(&mut rows, "XIAOHU_NATIVE_TEXTURE_QUALITY", "");
-            }
+            reasons.push("tier 2: Series X".to_owned());
+            // (By the memory, not by the generation: Series X at 2560x1440 with Quality, no rays and whole textures needs 6.7 to 7.0 GiB.)
+            set(&mut rows, "XIAOHU_NATIVE_TEXTURE_QUALITY", "");
         }
         Tier::T2 if fsr.is_some() => {
-            reasons.push("tier 2: Series X with FSR Quality".to_owned());
-            if budget_tier >= Tier::T3 {
+            reasons.push("tier 2: Series X with FSR".to_owned());
+            // (Whole textures at 2560x1440 with Quality need about 7 GB without rays: a card of 12 GB has 4 to spare.)
+            if budget_mb >= 10_500 {
                 set(&mut rows, "XIAOHU_NATIVE_TEXTURE_QUALITY", "");
             }
         }
         Tier::T3 => {
             set(&mut rows, DLSS, "quality");
-            reasons.push("tier 3: DLSS Quality, as play-rig picks".to_owned());
+            reasons.push("tier 3: DLSS Quality".to_owned());
         }
         _ => {}
     }
     let height = hw.monitor.map(|m| m.height).filter(|h| *h > 0);
+    // Tier 2 by the card's speed and the screen's shape. (Quality at 2560x1440 took the RTX 4070 17.7 ms without rays, and most looks at it were
+    // under 60 fps. 32:9 has twice the pixels.)
+    let slower = tier == Tier::T2 && rtx.is_some() && !hw.gpu.as_ref().is_some_and(fast_for_tier_2);
+    if tier == Tier::T2 && rtx.is_some() {
+        let mode = match hw.monitor {
+            Some(m) if m.height > 0 && m.width >= 3 * m.height => "performance",
+            Some(m) if !slower && (1..1440).contains(&m.height) => "quality",
+            _ => "balanced",
+        };
+        set(&mut rows, DLSS, mode);
+        reasons.push(format!(
+            "{}: DLSS {mode}",
+            if slower { "a card slower than an RTX 4070: Series X at 1080 lines" } else { "a card about as fast as an RTX 4070 or faster" }
+        ));
+    }
     if tier >= Tier::T3 || (tier == Tier::T2 && (rtx.is_some() || fsr.is_some())) {
         // 4K only where the monitor shows it (or is unknown); else what it has the lines for.
         let res = match height {
+            _ if slower => "1080to1440",
             Some(h) if h < 1440 => "1080to1440",
             Some(h) if h < 2160 => "1440",
             _ if tier == Tier::T4 => "4k",
@@ -561,27 +650,76 @@ pub fn recommend(hw: &Hardware) -> Recommendation {
             }
         }
     }
-    if rows.iter().any(|(k, v)| *k == RT && *v != "off") {
+    if rows.contains(&(X_RES, "4k")) {
+        // (An RTX 5080 took 40 ms with all of 4K drawn, and 24 to 27 with Quality.)
+        set(&mut rows, DLSS, "quality");
+        reasons.push("4K: DLSS Quality, as all of its pixels are too many for the cards there are".to_owned());
+    }
+    // (The picks have no row for rays: they stay as they are, and the reason says what that is.)
+    let rays_by_itself = rtx.is_some_and(|(series, _)| series >= 50) && hw.gpu.as_ref().is_some_and(|g| g.dedicated_mb >= RAYS_LEAST_MB);
+    if rays_by_itself || rows.iter().any(|(k, v)| *k == RT && *v != "off") {
         set(&mut rows, RT, "off");
         reasons.push(format!(
-            "ray tracing off: it crashed (device removed) on nearly every card class that tried it ({PLAYERS}); F1 RAY TRACING to try it"
+            "ray tracing left as it is: unless chosen otherwise it is {} with this card; F1 RAY TRACING changes it",
+            if rays_by_itself { "on" } else { "off" }
         ));
+    }
+    // What is drawn goes by how fast the card is as well: 16 GB are on cards of very different speed. (An RTX 5080 took 24 to 29 ms at 4K with
+    // Quality and Ray Reconstruction, which alone was 5.2, and an RTX 4070 17.9 and 19.5 ms at 2560x1440 with Balanced and Quality; the rest is
+    // reckoned from these. At 1920x1080 Quality stays: what Balanced draws there is under a million pixels.)
+    let slow = hw.gpu.as_ref().and_then(|g| rtx_model(&g.name)).is_some_and(|model| model % 100 == 60);
+    let shows_4k = hw.monitor.is_some_and(|m| m.height >= 2160 && m.width < 2 * m.height);
+    if tier == Tier::T3 && slow {
+        // (As the launcher starts them.)
+        set(&mut rows, X_RES, "1080to1440");
+        reasons.push("much memory on a slower card: Series X at 1080 lines".to_owned());
+    } else if tier == Tier::T3 && shows_4k {
+        // 1920x1080 is drawn, more than Quality draws for 2560x1440, and the screen gets its own size.
+        set(&mut rows, X_RES, "4k");
+        set(&mut rows, DLSS, "performance");
+        reasons.push("a 4K monitor: 3840x2160 with DLSS Performance".to_owned());
+    } else if tier == Tier::T3 && height.is_some_and(|lines| lines < 1440) {
+        // (Two million pixels: fewer than Quality draws for 4K.)
+        set(&mut rows, DLSS, "dlaa");
+        reasons.push("a monitor of less than 1440 lines: all of its pixels are drawn (DLAA)".to_owned());
     }
 
     match (hw.gpu.as_ref(), rtx) {
         (Some(_), Some((series, _))) => reasons.push(format!("RTX {series} series: DLSS")),
-        (Some(g), None) if fsr.is_some() => reasons.push(format!("an {} card: FSR (not measured on one yet)", g.vendor())),
+        (Some(g), None) if fsr.is_some() => {
+            let pace = pace(&g.name);
+            let wide = hw.monitor.is_some_and(|m| m.height > 0 && m.width >= 2 * m.height);
+            if pace == Pace::Slow {
+                set(&mut rows, X_RES, "1080to1440");
+            }
+            // (Under a million pixels a smaller picture saves little: at 1080 lines it is Quality.)
+            if wide || (pace == Pace::Middle && height.is_none_or(|lines| lines >= 1440)) {
+                set(&mut rows, DLSS, "balanced");
+            }
+            reasons.push(format!(
+                "an {} card: FSR, and the picture by how fast the card is ({})",
+                g.vendor(),
+                match pace {
+                    Pace::Fast => "2560x1440 at the most",
+                    Pace::Middle => "2560x1440 at the most, with Balanced there",
+                    Pace::Slow => "1920x1080",
+                }
+            ));
+        }
         (gpu, _) => {
             set(&mut rows, CONSOLE, "series-s");
-            set(&mut rows, S_RES, "720");
-            set(&mut rows, DLSS, "off");
+            // (A GTX 16 with 6 GB: 960x540, as the launcher has it.)
+            let least = tier == Tier::T0 && gpu.is_some_and(|g| g.vendor_id == NVIDIA);
+            set(&mut rows, S_RES, if least { "540" } else { "720" });
+            set(&mut rows, DLSS, if least { "performance" } else { "off" });
             let what = match gpu {
                 Some(g) if g.vendor_id == NVIDIA => "an NVIDIA card without RTX".to_owned(),
                 Some(g) => format!("an {} card", g.vendor()),
                 None => "no card found".to_owned(),
             };
             reasons.push(format!(
-                "{what}: no DLSS, so Series S at 1280x720 with a 1920x1080 picture (other sizes need DLSS)"
+                "{what}: no DLSS, so Series S at {} with a 1920x1080 picture (FSR)",
+                if least { "960x540" } else { "1280x720" }
             ));
             if gpu.is_some_and(|g| matches!(g.vendor_id, AMD | INTEL)) {
                 reasons.push(format!(
@@ -593,6 +731,8 @@ pub fn recommend(hw: &Hardware) -> Recommendation {
     }
 
     let mut extra: Vec<(&'static str, &'static str)> = Vec::new();
+    // (0 and 1 are "the screen's own": not known.)
+    let slow_screen = hw.monitor.map(|m| m.refresh_hz).filter(|hz| (2..FG_LEAST_HZ).contains(hz));
     match rtx {
         Some((series, _)) if series >= 40 => {
             if hw.hags == Some(false) {
@@ -600,11 +740,20 @@ pub fn recommend(hw: &Hardware) -> Recommendation {
                 reasons.push(format!(
                     "RTX {series} series: frame generation off, GPU scheduling is off (DLSS frame generation needs it)"
                 ));
+            } else if by_memory {
+                extra.push((FRAMEGEN, "0"));
+                reasons.push(format!("RTX {series} series: frame generation off with {} of memory, not measured there", gb(hw.ram_mb)));
             } else if tier < Tier::T2 {
                 extra.push((FRAMEGEN, "0"));
                 reasons.push(format!(
                     "RTX {series} series: frame generation off at tier {}, its room starves the textures under 9 GB (measured on 8 GB; {PLAYERS})",
                     tier.number()
+                ));
+            } else if let Some(hz) = slow_screen {
+                extra.push((FRAMEGEN, "0"));
+                reasons.push(format!(
+                    "RTX {series} series: frame generation off, the screen shows {hz} pictures a second and 2x would hold the game's own frames to {}",
+                    (hz / 2).max(30)
                 ));
             } else {
                 extra.push((FRAMEGEN, "2"));
@@ -626,13 +775,6 @@ pub fn recommend(hw: &Hardware) -> Recommendation {
             reasons
                 .push("frame generation off (FSR 3 frame generation in F1 if wanted)".to_owned());
         }
-    }
-    if let Some(m) = hw.monitor.filter(|m| m.refresh_hz >= 100) {
-        extra.push((FPS, "1000"));
-        reasons.push(format!(
-            "no frame cap: a {} Hz monitor is above anything the layer renders",
-            m.refresh_hz
-        ));
     }
     // The Resizable BAR changes no pick (play-rig has no rule for it): a note.
     match hw.rebar {
@@ -781,9 +923,8 @@ pub const ROWS: [&str; 5] = [CONSOLE_ROW, RESOLUTION_ROW, MODE_ROW, FRAMEGEN_ROW
 
 /// The picks of `rec` on this build's rows, `(row, value)`, in [`ROWS`]' order. Xiaohu Native's rows
 /// without one here are left out: ray tracing (always off in the picks; this build has no ray
-/// tracing row), the frame cap (`1000` on a fast monitor; this build's frame cap row has no
-/// "none", and unset it already follows the title), the frame generator's type (auto, this
-/// build's default), PRESETS and the lighting rows (not in this build).
+/// tracing row), the frame generator's type (auto, this build's default), PRESETS and the
+/// lighting rows (not in this build).
 ///
 /// - console: as picked;
 /// - output size: Series S 1920x1080 (Xiaohu Native's Series S picture), Series X 2560x1440, 1920x1080 on a monitor of fewer lines, or
@@ -1172,6 +1313,22 @@ fn monitor() -> Option<Monitor> {
 mod tests {
     use super::*;
 
+    /// Little memory holds the console and the textures, not how much the card draws.
+    #[test]
+    fn a_large_card_in_a_pc_with_little_memory_draws_what_it_can() {
+        for (name, vendor, gb) in [("NVIDIA GeForce RTX 4070", NVIDIA, 12), ("NVIDIA GeForce RTX 4090", NVIDIA, 24), ("AMD Radeon RX 9070 XT", AMD, 16)] {
+            // (18 GB: a PC with 16 and 4, less what its own graphics take.)
+            for ram in [12, 16, 18] {
+                assert_eq!(picks(name, vendor, gb, ram, 1440), ["series-s", "1920x1080", "quality", "off", "1 level down"], "{name}, {ram} GB");
+            }
+        }
+        // A small card is what it was, however much memory there is.
+        for name in ["NVIDIA GeForce RTX 4060", "NVIDIA GeForce RTX 3070"] {
+            assert_eq!(picks(name, NVIDIA, 8, 16, 1440)[..4], picks(name, NVIDIA, 8, 32, 1440)[..4], "{name}");
+        }
+        assert_eq!(picks("NVIDIA GeForce RTX 4070", NVIDIA, 12, 24, 1440)[0], "series-x", "24 GB are enough");
+    }
+
     fn picks(name: &str, vendor_id: u32, gb: u64, ram_gb: u64, lines: u32) -> [&'static str; 5] {
         let gpu = Gpu { name: name.into(), vendor_id, dedicated_mb: gb * 1024, ..Gpu::default() };
         let monitor = Monitor { width: lines * 16 / 9, height: lines, refresh_hz: 144 };
@@ -1180,20 +1337,203 @@ mod tests {
         ROWS.map(|row| all.iter().find(|(key, _)| *key == row).unwrap().1)
     }
 
+    /// Series X at 2560x1440 is for cards about as fast as an RTX 4070 or faster.
+    #[test]
+    fn cards_of_10_to_12_gb_go_by_their_speed_and_the_screen() {
+        let of = |name: &str, gb: u64, (width, height): (u32, u32)| {
+            let gpu = Gpu { name: name.into(), vendor_id: NVIDIA, dedicated_mb: gb * 1024, ..Gpu::default() };
+            let monitor = Some(Monitor { width, height, refresh_hz: 144 });
+            let hw = Hardware { gpu: Some(gpu), ram_mb: 32 << 10, hags: Some(true), monitor, ..Hardware::default() };
+            let all = base_picks(&recommend(&hw));
+            [CONSOLE_ROW, RESOLUTION_ROW, MODE_ROW].map(|row| all.iter().find(|(key, _)| *key == row).unwrap().1)
+        };
+        let (full_hd, qhd, wide, widest, uhd) = ((1920, 1080), (2560, 1440), (3440, 1440), (5120, 1440), (3840, 2160));
+        for (name, gb, screen, size, mode) in [
+            ("NVIDIA GeForce RTX 4070", 12, full_hd, "1920x1080", "quality"),
+            ("NVIDIA GeForce RTX 4070", 12, qhd, "2560x1440", "balanced"),
+            ("NVIDIA GeForce RTX 4070 SUPER", 12, qhd, "2560x1440", "balanced"),
+            ("NVIDIA GeForce RTX 5070", 12, wide, "3440x1440", "balanced"),
+            ("NVIDIA GeForce RTX 4070 Ti", 12, widest, "5120x1440", "performance"),
+            ("NVIDIA GeForce RTX 4070", 12, uhd, "2560x1440", "balanced"),
+            // (Windows does not say.)
+            ("NVIDIA GeForce RTX 4070", 12, (0, 0), "2560x1440", "balanced"),
+            ("NVIDIA GeForce RTX 3080", 10, qhd, "2560x1440", "balanced"),
+            ("NVIDIA GeForce RTX 3090", 24, qhd, "2560x1440", "balanced"),
+            ("NVIDIA GeForce RTX 3080 Ti", 12, qhd, "2560x1440", "balanced"),
+            // The memory, and not the speed.
+            ("NVIDIA GeForce RTX 3060", 12, full_hd, "1920x1080", "balanced"),
+            ("NVIDIA GeForce RTX 3060", 12, qhd, "1920x1080", "balanced"),
+            ("NVIDIA GeForce RTX 3060", 12, uhd, "1920x1080", "balanced"),
+            ("NVIDIA GeForce RTX 2080 Ti", 11, qhd, "1920x1080", "balanced"),
+            ("NVIDIA GeForce RTX 4080 Laptop GPU", 12, (2560, 1600), "1920x1200", "balanced"),
+            ("NVIDIA RTX 3500 Ada Generation Laptop GPU", 12, qhd, "1920x1080", "balanced"),
+        ] {
+            assert_eq!(of(name, gb, screen), ["series-x", size, mode], "{name}, {screen:?}");
+        }
+        // A laptop's card of 8 GB is what it was.
+        assert_eq!(of("NVIDIA GeForce RTX 4070 Laptop GPU", 8, qhd)[..2], ["series-s", "1920x1080"]);
+    }
+
+    /// With 16 GB or more the size goes by the monitor, and what is drawn of it by how fast the card is.
+    #[test]
+    fn large_cards_go_by_their_speed_and_the_monitor() {
+        for name in ["NVIDIA GeForce RTX 5080", "NVIDIA GeForce RTX 4080 SUPER", "NVIDIA GeForce RTX 5070 Ti", "NVIDIA GeForce RTX 4070 Ti SUPER"] {
+            assert_eq!(picks(name, NVIDIA, 16, 32, 2160), ["series-x", "3840x2160", "performance", "2x", "full"], "{name}");
+            assert_eq!(picks(name, NVIDIA, 16, 32, 1440), ["series-x", "2560x1440", "quality", "2x", "full"], "{name}");
+            assert_eq!(picks(name, NVIDIA, 16, 32, 1080), ["series-x", "1920x1080", "native", "2x", "full"], "{name}");
+        }
+        // As much memory on slower cards: 1080 lines on every screen.
+        for name in ["NVIDIA GeForce RTX 4060 Ti", "NVIDIA GeForce RTX 5060 Ti"] {
+            for lines in [1080, 1440, 2160] {
+                assert_eq!(picks(name, NVIDIA, 16, 32, lines), ["series-x", "1920x1080", "quality", "2x", "full"], "{name} {lines}");
+            }
+        }
+        // Laptops of 12 GB and more are one kind.
+        for (name, gb) in [("NVIDIA GeForce RTX 3080 Laptop GPU", 16), ("NVIDIA GeForce RTX 4090 Laptop GPU", 16), ("NVIDIA GeForce RTX 5090 Laptop GPU", 24)] {
+            assert_eq!(picks(name, NVIDIA, gb, 32, 1440)[..3], ["series-x", "1920x1080", "balanced"], "{name}");
+        }
+        // Smaller laptops and PCs with 16 GB of memory are as careful as before.
+        for (name, gb, ram) in [("NVIDIA GeForce RTX 4080 Laptop GPU", 8, 32), ("NVIDIA GeForce RTX 4090 Laptop GPU", 16, 16), ("NVIDIA GeForce RTX 5080", 16, 16)] {
+            assert_eq!(picks(name, NVIDIA, gb, ram, 2160)[..2], ["series-s", "1920x1080"], "{name}");
+        }
+        // 5120x2160 has a third more pixels than 4K: 3440x1440 there.
+        let gpu = Gpu { name: "NVIDIA GeForce RTX 5080".into(), vendor_id: NVIDIA, dedicated_mb: 16_303, ..Gpu::default() };
+        let wide = Hardware { gpu: Some(gpu), ram_mb: 32 << 10, monitor: Some(Monitor { width: 5120, height: 2160, refresh_hz: 165 }), ..Hardware::default() };
+        assert!(base_picks(&recommend(&wide)).contains(&(RESOLUTION_ROW, "3440x1440")));
+    }
+
+    /// Radeon and Arc cards with 10 GB or more go by how fast they are and by the screen. Generated frames are off on all of them.
+    #[test]
+    fn a_radeon_gets_the_picture_it_is_fast_enough_for() {
+        let (fast, middle, slow) = (["2560x1440", "quality"], ["2560x1440", "balanced"], ["1920x1080", "quality"]);
+        for (name, vendor, gb, at_1440) in [
+            ("AMD Radeon RX 9070 XT", AMD, 16, fast),
+            ("AMD Radeon RX 7900 XTX", AMD, 24, fast),
+            ("AMD Radeon RX 7800 XT", AMD, 16, middle),
+            ("AMD Radeon RX 6950 XT", AMD, 16, middle),
+            ("AMD Radeon RX 6800 XT", AMD, 16, middle),
+            ("AMD Radeon RX 6800", AMD, 16, slow),
+            ("AMD Radeon RX 9060 XT", AMD, 16, slow),
+            ("AMD Radeon RX 6700 XT", AMD, 12, slow),
+            ("AMD Radeon PRO W7900", AMD, 48, slow),
+            ("Intel(R) Arc(TM) B580 Graphics", INTEL, 12, slow),
+            ("Intel(R) Arc(TM) A770 Graphics", INTEL, 16, slow),
+        ] {
+            assert_eq!(picks(name, vendor, gb, 32, 1440), ["series-x", at_1440[0], at_1440[1], "off", "full"], "{name}");
+            assert_eq!(picks(name, vendor, gb, 32, 1080), ["series-x", "1920x1080", "quality", "off", "full"], "{name}");
+        }
+        // One of 10 GB has less to spare, so its textures lack a level.
+        assert_eq!(picks("AMD Radeon RX 6700", AMD, 10, 32, 1440), ["series-x", "1920x1080", "quality", "off", "1 level down"]);
+        // A laptop's Radeon does not say so in words.
+        for name in ["AMD Radeon RX 6800M", "AMD Radeon RX 6850M XT", "AMD Radeon RX 7900M", "AMD Radeon(TM) RX 6800S"] {
+            assert_eq!(picks(name, AMD, 12, 32, 1440)[..2], ["series-s", "1920x1080"], "{name}");
+        }
+        // A wide screen has a third more pixels.
+        let wide = |name: &str| {
+            let gpu = Gpu { name: name.into(), vendor_id: AMD, dedicated_mb: 16_304, ..Gpu::default() };
+            let monitor = Some(Monitor { width: 3440, height: 1440, refresh_hz: 144 });
+            let rec = recommend(&Hardware { gpu: Some(gpu), ram_mb: 32 << 10, monitor, ..Hardware::default() });
+            [RESOLUTION_ROW, MODE_ROW].map(|row| base_picks(&rec).into_iter().find(|(key, _)| *key == row).unwrap().1)
+        };
+        assert_eq!(wide("AMD Radeon RX 9070 XT"), ["3440x1440", "balanced"]);
+        assert_eq!(wide("AMD Radeon RX 9060 XT"), ["2560x1080", "balanced"]);
+    }
+
     #[test]
     fn a_large_radeon_is_not_held_to_the_smaller_console() {
-        assert_eq!(picks("AMD Radeon RX 9060 XT", AMD, 16, 32, 1440), ["series-x", "2560x1440", "quality", "off", "full"]);
-        assert_eq!(picks("AMD Radeon RX 7700 XT", AMD, 12, 32, 1440), ["series-x", "2560x1440", "quality", "off", "1 level down"]);
+        assert_eq!(picks("AMD Radeon RX 9060 XT", AMD, 16, 32, 1440), ["series-x", "1920x1080", "quality", "off", "full"]);
+        assert_eq!(picks("AMD Radeon RX 7700 XT", AMD, 12, 32, 1440), ["series-x", "1920x1080", "quality", "off", "full"]);
         assert_eq!(picks("AMD Radeon RX 9070 XT", AMD, 16, 32, 1080), ["series-x", "1920x1080", "quality", "off", "full"]);
         assert_eq!(picks("Intel(R) Arc(TM) B580 Graphics", INTEL, 12, 32, 1440)[0], "series-x");
         // Smaller ones, and PCs with 16 GB, are as careful as before, and so is a card without an upscaler of its own.
         for (name, vendor, gb, ram) in [("AMD Radeon RX 7600", AMD, 8, 32), ("AMD Radeon RX 9070 XT", AMD, 16, 16), ("NVIDIA GeForce GTX 1080 Ti", NVIDIA, 11, 32)] {
             assert_eq!(picks(name, vendor, gb, ram, 1440)[..3], ["series-s", "1920x1080", "quality"], "{name}");
         }
-        assert_eq!(picks("NVIDIA GeForce RTX 4070", NVIDIA, 12, 32, 1440), ["series-x", "2560x1440", "quality", "2x", "full"]);
+        assert_eq!(picks("NVIDIA GeForce RTX 4070", NVIDIA, 12, 32, 1440), ["series-x", "2560x1440", "balanced", "2x", "full"]);
         let gpu = Gpu { name: "NVIDIA GeForce RTX 4070".into(), vendor_id: NVIDIA, dedicated_mb: 12282, ..Gpu::default() };
         let wide = Hardware { gpu: Some(gpu), ram_mb: 32 << 10, monitor: Some(Monitor { width: 3440, height: 1440, refresh_hz: 144 }), ..Hardware::default() };
         assert!(base_picks(&recommend(&wide)).contains(&(RESOLUTION_ROW, "3440x1440")));
-        assert_eq!(picks("NVIDIA GeForce RTX 3080", NVIDIA, 10, 32, 1440), ["series-x", "2560x1440", "quality", "off", "1 level down"]);
+        assert_eq!(picks("NVIDIA GeForce RTX 3080", NVIDIA, 10, 32, 1440), ["series-x", "2560x1440", "balanced", "off", "full"]);
+        assert_eq!(picks("NVIDIA GeForce RTX 3090", NVIDIA, 24, 32, 1440), ["series-x", "2560x1440", "balanced", "off", "full"]);
+    }
+
+    #[test]
+    fn a_small_card_starts_as_the_launcher_starts_it() {
+        for name in ["NVIDIA GeForce RTX 5060", "NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA GeForce RTX 3070", "NVIDIA GeForce RTX 2070 SUPER"] {
+            assert_eq!(picks(name, NVIDIA, 8, 32, 1440), ["series-s", "1920x1080", "balanced", "off", "full"], "{name}");
+        }
+        // A PC with 16 GB keeps its lighter textures.
+        assert_eq!(picks("NVIDIA GeForce RTX 4060", NVIDIA, 8, 16, 1080)[4], "1 level down");
+        for name in ["NVIDIA GeForce RTX 2060", "NVIDIA GeForce RTX 3050 6GB Laptop GPU", "NVIDIA GeForce GTX 1660 Ti"] {
+            assert_eq!(picks(name, NVIDIA, 6, 32, 1080), ["series-s", "1920x1080", "performance", "off", "1 level down"], "{name}");
+        }
+        for (budgets, tier) in [([4_900, 5_226, 5_500, 5_732, 6_144], Tier::T0), ([6_600, 6_758, 7_189, 7_420, 8_188], Tier::T1)] {
+            assert!(budgets.iter().all(|&mb| Tier::of_budget(mb) == tier), "{tier:?}");
+        }
+    }
+
+    /// Under a million pixels a smaller picture saves little and shows much.
+    #[test]
+    fn the_part_that_is_drawn_goes_by_the_card() {
+        for (name, gb, ram, want) in [
+            ("NVIDIA GeForce RTX 3050 Laptop GPU", 4, 32, "performance"),
+            ("NVIDIA GeForce RTX 2060", 6, 32, "performance"),
+            ("NVIDIA GeForce RTX 4060", 8, 32, "balanced"),
+            ("NVIDIA GeForce RTX 5060 Laptop GPU", 8, 32, "balanced"),
+            ("NVIDIA GeForce RTX 4080", 16, 16, "quality"),
+            ("NVIDIA GeForce RTX 5080", 16, 32, "native"),
+        ] {
+            assert_eq!(picks(name, NVIDIA, gb, ram, 1080)[2], want, "{name}");
+        }
+        assert_eq!(picks("NVIDIA GeForce RTX 4090", NVIDIA, 24, 32, 2160)[1..3], ["3840x2160", "quality"]);
+        assert_eq!(picks("NVIDIA GeForce RTX 4090", NVIDIA, 24, 32, 1440)[1..3], ["2560x1440", "native"]);
+    }
+
+    /// An RTX 50 of 12 GB or more has rays on by itself: no reason may call them off there.
+    #[test]
+    fn the_reasons_say_what_the_rays_are() {
+        let reasons = |name: &str, gb: u64| {
+            let gpu = Gpu { name: name.into(), vendor_id: NVIDIA, dedicated_mb: gb * 1024, ..Gpu::default() };
+            recommend(&Hardware { gpu: Some(gpu), ram_mb: 32 << 10, hags: Some(true), ..Hardware::default() }).reasons.join("; ")
+        };
+        for (name, gb) in [("NVIDIA GeForce RTX 5070", 12), ("NVIDIA GeForce RTX 5080", 16), ("NVIDIA GeForce RTX 5090", 32)] {
+            let said = reasons(name, gb);
+            assert!(said.contains("it is on with this card") && !said.contains("ray tracing off"), "{name}: {said}");
+        }
+        for (name, gb) in [("NVIDIA GeForce RTX 4080", 16), ("NVIDIA GeForce RTX 4090", 24)] {
+            assert!(reasons(name, gb).contains("it is off with this card"), "{name}");
+        }
+        assert!(!reasons("NVIDIA GeForce RTX 5060", 8).contains("it is on with this card"));
+    }
+
+    /// The frame generation picked for a card on a 1440p screen of `refresh_hz`, and all the reasons.
+    fn made_for(name: &str, gb: u64, refresh_hz: u32) -> (&'static str, String) {
+        let gpu = Gpu { name: name.into(), vendor_id: NVIDIA, dedicated_mb: gb * 1024, ..Gpu::default() };
+        let monitor = Monitor { width: 2560, height: 1440, refresh_hz };
+        let rec = recommend(&Hardware { gpu: Some(gpu), ram_mb: 32 << 10, hags: Some(true), monitor: Some(monitor), ..Hardware::default() });
+        let made = base_picks(&rec).into_iter().find(|(key, _)| *key == FRAMEGEN_ROW).unwrap().1;
+        (made, rec.reasons.join("; "))
+    }
+
+    #[test]
+    fn a_slow_screen_gets_no_generated_frames() {
+        for (hz, want) in [(50, "off"), (59, "off"), (60, "off"), (75, "off"), (89, "2x"), (90, "2x"), (120, "2x"), (240, "2x"), (0, "2x"), (1, "2x")] {
+            assert_eq!(made_for("NVIDIA GeForce RTX 4070", 12, hz).0, want, "{hz} Hz");
+        }
+        assert!(made_for("NVIDIA GeForce RTX 4070", 12, 60).1.contains("own frames to 30"));
+        assert!(made_for("NVIDIA GeForce RTX 4070", 12, 75).1.contains("own frames to 37"));
+        // What had none keeps none on a fast screen.
+        assert_eq!([("NVIDIA GeForce RTX 5060", 8), ("NVIDIA GeForce RTX 3080", 10)].map(|(name, gb)| made_for(name, gb, 144).0), ["off"; 2]);
+    }
+
+    #[test]
+    fn the_reasons_say_what_the_rays_and_the_cap_are() {
+        for (name, gb) in [("NVIDIA GeForce RTX 5080", 16), ("NVIDIA GeForce RTX 5070", 12)] {
+            let on = made_for(name, gb, 144).1;
+            assert!(on.contains("it is on with this card") && !on.contains("no frame cap"), "{on}");
+        }
+        assert!(!made_for("NVIDIA GeForce RTX 5060", 8, 144).1.contains("it is on with this card"));
+        let off = made_for("NVIDIA GeForce RTX 4080", 16, 144).1;
+        assert!(off.contains("it is off with this card"), "{off}");
     }
 }

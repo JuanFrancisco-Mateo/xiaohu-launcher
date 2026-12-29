@@ -5,6 +5,9 @@
 //! brighter where something bright is mirrored in part. So right behind the resolve each point's own sample is scaled by its weight among its
 //! neighbours (`shaders/rr_energy.hlsl`); the mean is the engine's then, and each point still has a sample of its own.
 //!
+//! The engine's numbers leave a lone ray that met a lamp far above a dark floor around it, and Ray Reconstruction may show it as a spark that twinkles.
+//! With `XIAOHU_NATIVE_RR_HOLD_SPARKS` both numbers are taken some times as strong ([`press`]). Off by itself.
+//!
 //! A point without a ray of this picture keeps what the engine wrote. From Xiaohu Native's `dlss/rr/energy.rs` (GPL-3.0-or-later).
 use super::super::rays;
 use super::super::records::Says;
@@ -43,6 +46,31 @@ pub(super) struct Lit<'a> {
     pub(super) lit: &'a Tex,
     pub(super) scales: u64,
     pub(super) words: [u32; WORDS],
+}
+
+/// How many times as strong lone bright rays are held down, by the switch's value. `None`: as the engine does it.
+fn harder(value: Option<&str>) -> Option<f32> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(4.0),
+        text => text.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 1.0).map(|n| n.min(64.0)),
+    }
+}
+
+/// `XIAOHU_NATIVE_RR_HOLD_SPARKS=1` (four times) or a number from 2 to 64; off if not set.
+fn asked_harder() -> Option<f32> {
+    static ASKED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| harder(std::env::var("XIAOHU_NATIVE_RR_HOLD_SPARKS").ok().as_deref()))
+}
+
+/// Makes the engine's two `s` so many times as strong. What is as bright as all around it stays as bright; the rim of a mirrored lamp, where only some
+/// of the rays meet it, gets darker with the sparks.
+pub(super) fn press(words: &mut [u32; WORDS], times: f32) {
+    for word in &mut words[..2] {
+        let stronger = f32::from_bits(*word) * times;
+        if stronger.is_finite() && stronger > 0.0 {
+            *word = stronger.to_bits();
+        }
+    }
 }
 
 /// Records it; all textures are at home, before and after.
@@ -135,6 +163,14 @@ impl Recorder {
             for (word, at) in words.iter_mut().zip(PRESSED) {
                 *word = (at + 4 <= u64::from(bytes)).then(|| number(frame + at)).flatten().ok_or_else(|| missing("the frame's constants are"))?;
             }
+            if let Some(times) = asked_harder() {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    let [s1, s2, taps] = [0, 1, 2].map(|i| f32::from_bits(words[i]));
+                    tracing::info!("Ray Reconstruction: lone bright rays are held down {times} times as strongly as the engine does it (its numbers: {s1}, {s2}, {taps})");
+                }
+                press(&mut words, times);
+            }
             let (format, mapping) = shown.map_or((0, PLAIN), |d| (d[0], d[2]));
             words[3] = mapping;
             // By what light is scaled: the card may have written it, so it is read there if memory of the card's shows it.
@@ -154,5 +190,29 @@ impl Recorder {
             });
             done
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparks_are_held_down_only_if_asked() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("-3"), Some("NaN"), Some("inf"), Some("much")] {
+            assert_eq!(harder(off), None, "{off:?}");
+        }
+        assert_eq!([Some("1"), Some(" ON "), Some("8"), Some("1000")].map(harder), [Some(4.0), Some(4.0), Some(8.0), Some(64.0)]);
+    }
+
+    /// Only the two numbers change, and never into one the program would refuse.
+    #[test]
+    fn only_the_engines_two_numbers_get_stronger() {
+        let mut words = [0.5f32.to_bits(), 2f32.to_bits(), 8f32.to_bits(), PLAIN, 5, 6, 1];
+        press(&mut words, 4.0);
+        assert_eq!(words, [2f32.to_bits(), 8f32.to_bits(), 8f32.to_bits(), PLAIN, 5, 6, 1]);
+        let mut words = [0f32.to_bits(), f32::MAX.to_bits(), 0, 0, 0, 0, 0];
+        press(&mut words, 4.0);
+        assert_eq!(words, [0f32.to_bits(), f32::MAX.to_bits(), 0, 0, 0, 0, 0]);
     }
 }

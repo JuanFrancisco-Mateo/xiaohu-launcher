@@ -151,6 +151,11 @@ fn console_of(kept: Option<String>, memory: u64) -> Option<String> {
     kept.or_else(|| crate::settings::is_small(memory).then(|| "series-s".to_owned()))
 }
 
+/// The rows of the menu's own file that count while the settings are read. (`path`: `settings.ini`, not read yet.)
+pub(crate) fn before_settings(path: &Path) {
+    base::begin::before_settings(path);
+}
+
 /// The menu for the settings in `path` (`settings.ini`), once those are read.
 pub(crate) fn load(path: PathBuf) {
     i18n::initialize(menu_value(&path, "language").as_deref());

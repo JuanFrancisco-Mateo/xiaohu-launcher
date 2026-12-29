@@ -4,7 +4,7 @@
 //! What lies on the card counts there as well, byte for byte: Windows keeps a place for it, in case it has to go. So textures that are only kept for the
 //! next one who wants them ([`super::files`]) can take the last of a PC's memory while a large card has plenty. Here is how much of them may stay.
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -136,15 +136,21 @@ fn stays(kept: u64, spare: u64, left: u64) -> u64 {
 ///
 /// `XIAOHU_NATIVE_KEPT_TEXTURES_MB=auto`: on a PC with 16 GB or less a gigabyte, and less while Windows could promise hardly any more without a larger page
 /// file, for they are part of what makes that grow (as if there were none of them: else some would go, and come again by turns); `<n>`: so many MiB on any
-/// PC; `0` or nothing said: as many as there is room for. (Not by itself until runs have shown what it costs: every texture that went is read again when it
-/// is wanted.)
+/// PC; `0` or nothing said: as many as there is room for. `XIAOHU_NATIVE_KEPT_TIGHT=1` (off by default): on a PC with 16 GB or less, when
+/// `XIAOHU_NATIVE_KEPT_TEXTURES_MB` is unset, caps by the tighter of free physical RAM (with 512 MiB step-up hysteresis) and commit without them, so a large
+/// system-managed page file does not hide physical RAM pressure.
 /// `kept` and `spare`: as in [`may_stay`].
 pub(super) fn may_be_kept(kept: u64, spare: u64) -> u64 {
     static ASKED: OnceLock<Kept> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
-        let asked = kept_as(std::env::var("XIAOHU_NATIVE_KEPT_TEXTURES_MB").ok().as_deref(), crate::system::ram::is_careful());
+        let asked = kept_as_with(
+            std::env::var("XIAOHU_NATIVE_KEPT_TEXTURES_MB").ok().as_deref(),
+            crate::system::ram::is_careful(),
+            super::files::kept_tight(),
+        );
         if asked != Kept::All {
-            tracing::info!("PC renderer: textures nobody shows: {asked:?} (XIAOHU_NATIVE_KEPT_TEXTURES_MB)");
+            let why = if asked == Kept::ByRamAndCommit { "XIAOHU_NATIVE_KEPT_TIGHT" } else { "XIAOHU_NATIVE_KEPT_TEXTURES_MB" };
+            tracing::info!("PC renderer: textures nobody shows: {asked:?} ({why})");
         }
         asked
     });
@@ -152,6 +158,14 @@ pub(super) fn may_be_kept(kept: u64, spare: u64) -> u64 {
         Kept::All => u64::MAX,
         Kept::Most(bytes) => bytes,
         Kept::ByWhatIsLeft => promise().map_or(GIB, |p| by_what_is_left(without_them(p.left, kept, spare))),
+        Kept::ByRamAndCommit => {
+            static PHYS_TIER: AtomicU8 = AtomicU8::new(2);
+            crate::system::ram::now().map_or(GIB / 2, |ram| {
+                let (phys, bytes) = by_ram_and_commit(PHYS_TIER.load(Relaxed), ram.free, ram.promise, kept, spare);
+                PHYS_TIER.store(phys, Relaxed);
+                bytes
+            })
+        }
     }
 }
 
@@ -161,11 +175,19 @@ enum Kept {
     /// Bytes.
     Most(u64),
     ByWhatIsLeft,
+    ByRamAndCommit,
 }
 
+#[cfg(test)]
 fn kept_as(said: Option<&str>, careful: bool) -> Kept {
+    kept_as_with(said, careful, false)
+}
+
+fn kept_as_with(said: Option<&str>, careful: bool, by_ram: bool) -> Kept {
     match said.map(str::trim) {
-        None | Some("") => Kept::All,
+        None | Some("") => {
+            if by_ram && careful { Kept::ByRamAndCommit } else { Kept::All }
+        }
         Some(word) if word.eq_ignore_ascii_case("auto") => {
             if careful { Kept::ByWhatIsLeft } else { Kept::All }
         }
@@ -185,13 +207,45 @@ fn without_them(left: u64, kept: u64, spare: u64) -> u64 {
     left.saturating_add(kept).saturating_add(spare)
 }
 
-/// `left`: [`without_them`].
-fn by_what_is_left(left: u64) -> u64 {
-    match left / GIB {
-        0..2 => GIB / 4,
-        2..4 => GIB / 2,
+fn tier_bytes(tier: u8) -> u64 {
+    match tier {
+        0 => GIB / 4,
+        1 => GIB / 2,
         _ => GIB,
     }
+}
+
+fn commit_tier(left: u64) -> u8 {
+    match left / GIB {
+        0..2 => 0,
+        2..4 => 1,
+        _ => 2,
+    }
+}
+
+/// `left`: [`without_them`].
+fn by_what_is_left(left: u64) -> u64 {
+    tier_bytes(commit_tier(left))
+}
+
+/// Tier for physical free RAM with 512 MiB step-up hysteresis so freeing card-backed commit never bounces across the 2 GiB or 4 GiB line.
+fn phys_tier_after(was: u8, free: u64) -> u8 {
+    const HYSTERESIS: u64 = 512 * MIB;
+    if free < 2 * GIB {
+        0
+    } else if free < 4 * GIB {
+        if was == 0 && free < 2 * GIB + HYSTERESIS { 0 } else { 1 }
+    } else if was < 2 && free < 4 * GIB + HYSTERESIS {
+        1
+    } else {
+        2
+    }
+}
+
+fn by_ram_and_commit(was_phys: u8, free_phys: u64, left_commit: u64, kept: u64, spare: u64) -> (u8, u64) {
+    let phys = phys_tier_after(was_phys, free_phys);
+    let tier = commit_tier(without_them(left_commit, kept, spare)).min(phys);
+    (phys, tier_bytes(tier))
 }
 
 /// The player hears once that there is hardly any left.
@@ -322,6 +376,41 @@ mod tests {
             let most = by_what_is_left(before);
             assert!((0..=most / MIB).step_by(16).all(|kept| by_what_is_left(without_them(before - kept * MIB, kept * MIB, 0)) == most));
         }
+    }
+
+    #[test]
+    fn kept_tight_tracks_physical_ram_and_commit_with_hysteresis() {
+        // Off by default, and never touches >= 20 GiB PCs; explicit KEPT_TEXTURES_MB always wins.
+        assert_eq!(kept_as_with(None, true, false), Kept::All);
+        assert_eq!(kept_as_with(None, false, true), Kept::All);
+        assert_eq!(kept_as_with(None, true, true), Kept::ByRamAndCommit);
+        assert_eq!(kept_as_with(Some(""), true, true), Kept::ByRamAndCommit);
+        assert_eq!(kept_as_with(Some("0"), true, true), Kept::All);
+        assert_eq!(kept_as_with(Some("768"), true, true), Kept::Most(768 * MIB));
+        assert_eq!(kept_as_with(Some("auto"), true, true), Kept::ByWhatIsLeft);
+
+        // Large page file (38 GiB commit left): physical RAM drives the cap with 512 MiB step-up hysteresis.
+        let mut phys = 2u8;
+        for (free, want_tier, want_bytes) in [
+            (5 * GIB, 2, GIB),
+            (4 * GIB, 2, GIB),
+            (4 * GIB - 1, 1, GIB / 2),
+            (4 * GIB + 512 * MIB - 1, 1, GIB / 2),
+            (4 * GIB + 512 * MIB, 2, GIB),
+            (2 * GIB - 1, 0, GIB / 4),
+            (2 * GIB + 512 * MIB - 1, 0, GIB / 4),
+            (2 * GIB + 512 * MIB, 1, GIB / 2),
+            (4 * GIB + 256 * MIB, 1, GIB / 2),
+            (4 * GIB + 512 * MIB, 2, GIB),
+        ] {
+            let (next, bytes) = by_ram_and_commit(phys, free, 38 * GIB, 512 * MIB, 64 * MIB);
+            assert_eq!((next, bytes), (want_tier, want_bytes), "free={free}");
+            phys = next;
+        }
+
+        // Small/fixed page file: low commit headroom still tightens even when physical RAM is free.
+        assert_eq!(by_ram_and_commit(2, 6 * GIB, 1500 * MIB, 0, 0), (2, GIB / 4));
+        assert_eq!(by_ram_and_commit(2, 6 * GIB, 3 * GIB, 0, 0), (2, GIB / 2));
     }
 
     #[test]

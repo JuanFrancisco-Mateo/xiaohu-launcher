@@ -53,6 +53,7 @@ pub(super) fn begin(s: &mut State, goal: usize, series_s: bool, c: &Choices, rep
     if !menu::console_fixed() {
         own = optimise::with_menu_value(&own, "console", if series_s { "series-s" } else { "series-x" });
     }
+    own = with_sixty(&own, super::base::begin::sixty_runs());
     super::save(&settings, &ini.text()).map_err(said)?;
     super::save(&super::menu_path(&settings), &own).map_err(said)?;
     match std::fs::copy(optimise::dlss5_file(&s.path.with_file_name("")), copy.join("dlss5.ini")) {
@@ -64,6 +65,12 @@ pub(super) fn begin(s: &mut State, goal: usize, series_s: bool, c: &Choices, rep
     s.menu.note = Some(tr("bench.run.restarting").to_owned());
     crate::system::again(with, Vec::new());
     Ok(())
+}
+
+/// The menu's file for the run, with "60 fps" as it is now: the steps are for that. A click on it that waits for the next start would count in the run, and
+/// hold the upscaler's mode at one value in every measure.
+fn with_sixty(own: &str, runs: bool) -> String {
+    optimise::with_menu_value(own, "fps60", if runs { "1" } else { "0" })
 }
 
 /// In the run itself: F1 or Esc ends it, or a pad's way to open the menu or go back, and the player's keys and pads do nothing else. In the player's game: takes a result that waits, once.
@@ -278,6 +285,12 @@ fn results_text(job: &Job, picks: &[usize], m: &Measure, slot: Option<usize>, sa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_on_60_fps_that_waits_for_a_start_does_not_count_in_the_run() {
+        assert_eq!(with_sixty("console = series-x\nfps60 = 1\n", false), "console = series-x\nfps60 = 0\n");
+        assert_eq!(with_sixty("console = series-x\n", true), "console = series-x\nfps60 = 1\n");
+    }
 
     #[test]
     fn keys_and_pads_end_the_run() {

@@ -181,6 +181,8 @@ function ConvertTo-WishPc($R, [string]$Recommended = '3') {
         Card6 = $card -gt 0 -and $card -lt $below6
         Weak = [bool](Test-WeakProcessor $cpu $threads)
         Many = $threads -ge 16
+        # The processor held the last session back, by its log (Get-AskPc).
+        CpuHeld = $false
         # Old Radeons and GTX 10 have the game's own upscaling alone: another render scale does nothing there.
         Scales = -not $R.NoDlss -or $R.AmdFsr4 -or $R.IsIntel -or $R.IsGtx16
         Fg = [bool]($gpu -and -not $R.IsGtx16 -and (-not $R.NoDlss -or $R.AmdFsr4 -or $R.IsIntel))
@@ -190,8 +192,15 @@ function ConvertTo-WishPc($R, [string]$Recommended = '3') {
         RtByItself = [bool]($gpu -and (Test-RtOnByItself $gpu))
         Sharp = ($rtx -and $card -ge 10000) -or $fast
         Fast = [bool]$fast
+        # Cards that make more than 60 frames of Series S at 1080p with Balanced in Native (an RTX 4070: 71 to 74): "More fps" draws no less there.
+        Brisk = [bool]($card -ge 9500 -and $gpu -match '\bRTX\s*(?:30[89]0|40[789]0|50[789]0)\b' -and $gpu -notmatch 'Laptop')
         # What a new player begins with here (Get-AskPc): Classic's render scale High, and no rays by themselves with Native.
         StartHigh = $false; NoRays = $false
+        # Native is what starts (Get-AskPc). It has neither the preset "Weaker processor" nor the F1 row "Performance preset" (both
+        # are "classic" in native\shared\classic-settings.txt): neither is set, offered or promised there.
+        Native = $false
+        # Native on a screen under 85 Hz: with frame generation 2x its limit holds the game's own frames to 30 at 60 Hz (settings\by_screen.rs).
+        SlowScreen = $false
     }
 }
 
@@ -252,25 +261,31 @@ function Get-WishPlan([string]$Wish, $Pc, $St) {
         elseif ($mode -ne '16') { $want['fg'] = '0'; if ($Pc.RtByItself) { $want['rt'] = '0' } }
     } else {
         if ($Wish -eq 'fps') {
-            if ($Pc.Scales) { $want['scale'] = 'performance' }
+            if ($Pc.Scales) { $want['scale'] = $(if ($Pc.Native -and $Pc.Brisk) { 'balanced' } else { 'performance' }) }
             if ($Pc.RtByItself -and $mode -ne '16') { $want['rt'] = '0' }
-            # The game's own limit is 30; modes 5 and 6 have none.
-            if ($mode -notin '5', '6') { $want['cap'] = '60' }
+            # A slow screen has room for the game's own frames alone: without generated ones the limit is 60 there by itself.
+            if ($Pc.SlowScreen -and $Pc.Fg -and $mode -notin '2', '16' -and (Get-WishRowState 'fg' $St).Who -ne 'hand') { $want['fg'] = '0' }
+            # Modes 5 and 6 have no limit.
+            elseif ($mode -notin '5', '6') { $want['cap'] = '60' }
         } elseif ($Wish -eq 'picture') {
             if ($Pc.Scales -and $mode -notin '1', '2', '4', '6' -and -not $Pc.StartHigh) { $want['scale'] = 'quality' }   # (High is more than that)
             if ($Pc.Rt -and (-not $Pc.RtByItself -or $Pc.NoRays) -and $mode -ne '16') { $want['rt'] = '1' }
         }
     }
     if ($Wish -ne 'picture') {
+        # (Fewer pixels take nothing off the processor: only a softer picture would come of it.)
+        if ($Pc.CpuHeld) { $want.Remove('scale') }
         # (With 16 GB of RAM it is also what turns frame generation on.)
         $weak = Get-WishWeakPlan $Pc $St $mode
-        if (($Pc.Weak -and ($weak.Set.Count -or $weak.FrameGen)) -or ($Wish -eq 'fps' -and $weak.FrameGen)) { $want['weak'] = '1' }
+        # (One that an earlier answer set for Classic stays there.)
+        $here = -not $Pc.Native -or (Get-WishRowState 'weak' $St).Who -eq 'own'
+        if ($here -and ((($Pc.Weak -or $Pc.CpuHeld) -and ($weak.Set.Count -or $weak.FrameGen)) -or ($Wish -eq 'fps' -and $weak.FrameGen))) { $want['weak'] = '1' }
     }
     foreach ($row in $want.Keys) { if ((Get-WishRowState $row $St).Who -eq 'hand') { $kept += $row } else { $set[$row] = $want[$row] } }
 
     $parts = @(@{ Key = $(if ($mode -in '1', '3', '16') { "p_mode_$mode" } else { 'p_mode' }); With = @($mode) })
     if ($set.Contains('card6')) { $parts += @{ Key = 'p_card6' } }
-    $weakSets = if ($set.Contains('weak')) { Get-WishWeakPlan $Pc $St $mode } else { $null }
+    $weakSets = if ($set.Contains('weak') -and -not $Pc.Native) { Get-WishWeakPlan $Pc $St $mode } else { $null }
     $f = Get-WishRowState 'fg' $St
     if ($set['fg'] -eq '0') { $parts += @{ Key = 'p_fg_off' } }
     elseif (-not $Pc.FgHeld -and $f.Who -ne 'hand' -and -not $set.Contains('card6') -and (($Pc.Fg -and $mode -notin '2', '16') -or ($weakSets -and $weakSets.FrameGen))) { $parts += @{ Key = 'p_fg' } }
@@ -282,7 +297,7 @@ function Get-WishPlan([string]$Wish, $Pc, $St) {
     $gpu = if ($Pc.Gpu) { $Pc.Gpu } else { '?' }
     $why = if ($Pc.Card6) { @{ Key = 'w_card6'; With = @($Pc.CardGB) } }
         elseif ($Pc.Ram16 -and $mode -eq '16') { @{ Key = 'w_ram16'; With = @($Pc.RamGB) } }
-        elseif ($Wish -ne 'picture' -and $Pc.Weak -and $set.Contains('weak')) { @{ Key = 'w_cpu' } }
+        elseif ($Wish -ne 'picture' -and $Pc.Weak -and $weakSets) { @{ Key = 'w_cpu' } }
         elseif ($Wish -eq 'fps' -and $set.Count) { @{ Key = 'w_fps'; With = @($gpu) } }
         elseif ($Wish -eq 'picture' -and $set.Count) { @{ Key = 'w_picture'; With = @($gpu) } }
         else { @{ Key = 'w_balanced'; With = @($gpu, $Pc.RamGB) } }
@@ -336,8 +351,8 @@ function Get-HowOffer([string]$Answer, $Limit, [string[]]$Causes, $Pc, $St) {
     $down = @{ Row = 'scale'; Value = $(if ($now.Scale -gt 0.6) { 'balanced' } else { 'performance' }); Offer = 'o_scale_down'; When = $Pc.Scales -and $now.Scale -gt 0.51 }
     $rtOff = @{ Row = 'rt'; Value = '0'; Offer = 'o_rt_off'; When = $now.Rt }
     $mode3 = @{ Row = 'mode'; Value = '3'; Offer = 'o_mode_3'; When = $heavy -and -not $Pc.Ram16 }
-    $weak = @{ Row = 'weak'; Value = '1'; Offer = 'o_weak'; When = -not $now.Weak -and $weakPlan.Set.Count -gt 0 }
-    $preset = @{ Row = 'preset'; Value = '1'; Offer = 'o_preset'; When = -not $now.Weak -and -not $now.Preset }
+    $weak = @{ Row = 'weak'; Value = '1'; Offer = 'o_weak'; When = -not $Pc.Native -and -not $now.Weak -and $weakPlan.Set.Count -gt 0 }
+    $preset = @{ Row = 'preset'; Value = '1'; Offer = 'o_preset'; When = -not $Pc.Native -and -not $now.Weak -and -not $now.Preset }
     $fgOn = @{ Row = 'fg'; Value = '2'; Offer = 'o_fg'; When = -not $now.Fg -and $Pc.Fg -and -not $Pc.FgHeld -and $now.Mode -ne '16' -and -not $Pc.Card6 }
     $steps = @(); $end = $null
     if ($Answer -eq 'slow') {

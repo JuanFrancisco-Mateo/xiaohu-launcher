@@ -4,7 +4,7 @@ Everything here is on by itself for AMD's cards and does nothing for any other: 
 programs are byte for byte what they are without this file. (To see it again: `crates/xiaohu-native-pack/tests/forms.rs`, once before and once after.)
 
 ## Groups, each with a switch
-`0`, `off`, `false` or `no` turns one off, `1` and the like on. All but `TEST` and `KILLS_GO_ON` are on: they are what Radeons run with in our classic engine. What is
+`0`, `off`, `false` or `no` turns one off, `1` and the like on. All but `TEST`, `NO_BOXES` and `KILLS_GO_ON` are on: they are what Radeons run with in our classic engine. What is
 otherwise stands in the word for the kind of card (`amd-64-later-other4`), so the pack is made again with it.
 
 | Switch `XIAOHU_NATIVE_RADEON_...` | What | Where |
@@ -18,6 +18,7 @@ otherwise stands in the word for the kind of card (`amd-64-later-other4`), so th
 | `OWN` | The probes' light and the mask of the reflections, by hand for a Radeon | `pack/build_radeon.rs` |
 | `LONGER` | The converter's where the program by hand is longer in a Radeon's code | `pack/src/radeon.rs` |
 | `TEST` (off) | What no Radeon has run: four more programs with rays by the converter, and the light of the frames before by hand | `pack/src/radeon.rs` |
+| `NO_BOXES` (off) | The rays of the programs by hand are told that there are only triangles (`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`), as the converter's always are: 53 of the 64 looked for boxes, too. Needs `CURES`; `TEST` goes before it for its four | `pack/build_radeon.rs`, `boxless` |
 | `KILLS_GO_ON` (on with an RX 9000, off with an RX 7000) | Killed lanes of a pixel program go on to its end, but for the seven programs cards were lost over. Off, they leave at the kill as on an RX 6000. An RX 9060 XT ran 36,000 frames with it on | `emit/radeon.rs`, `kills_go_on` |
 
 ## The cures
@@ -57,6 +58,23 @@ none has been seen on a card with this renderer yet.
 
 Without a switch: the pass for glass (`cad3ecfdcdcf2a7d`) is left out on every Radeon under Windows (`left_out`), and a program that asks for a ray
 structure in a table nobody set gets one with nothing in it, not address nought (`Rays::of_no_table`).
+
+### An RX 9000 with rays
+Three of three RX 9000 cards were lost with ray tracing on (29 Dec 2026: two RX 9070 XT runs, one RX 9060 XT), none without. Twice the card could not read an
+address where only a heap was. The cause is not proven. What follows is on by itself with such a card (device 0x7500 to 0x75ff) under Windows while ray tracing is
+on, and does nothing for any other or without rays (`render/careful.rs`, with a test over all numbers of cards). No other pack is needed.
+
+| Switch `XIAOHU_NATIVE_RX9000_...`, `0` off | What | Where |
+|---|---|---|
+| `PIECES` | The game's memory stays in reach of the card from when it is new. Else each piece is opened as a heap and put away until it is shown; Classic opens none. **It hides a read that strays there and does not mend it.** All of it, some 1.8 GB, from 24 GB of the PC's memory on; below that a quarter of it, which is all as well with 16 GB. Windows cannot put that on the disk. `XIAOHU_NATIVE_PC_PIECES_STAY` goes first | `system/pieces.rs`, `stay_by_themselves` |
+| `NOTHING` | What stands for bytes nobody bound has 4 GiB of addresses and no memory, so it reads as noughts wherever a program looks. It had 1 MiB, and the converter sends an offset out of all bounds to 64 bytes less than 2 GiB behind the beginning | `render/recorder.rs`, `nothing_without_end` |
+| `PLACES` | A structure is noted in the list of places by the card, in the list of commands that builds it, and not by the processor when that is recorded. So no list takes a structure for built that a later one builds. Classic gives each list a table of its own | `render/rays.rs`, `noted` |
+| `INPUTS` | What a structure is built of counts as missing where it goes over the end of the piece of the game's memory that the card is shown; the builder read on behind it | `render/structures.rs`, `lies_whole` |
+| `RECORD` | A lost card's report says what of ours lies at the address, before it and behind it (the game's memory shown or not, windows, heaps, structures, what builds work in, textures), what a read out of all bounds began in, and names all pieces begun, not 38 | `render/careful.rs`, `render/crash.rs`, `around_it` |
+| `UNBUILT` | **Off by itself, `1` turns it on.** Of the passes before a first build only `3592426e3e9142d8` is left out, as in Classic; the others write that nothing was hit. Radeons were reported to stop there, and no loss of an RX 9000 on record came while a world was loading | `render/structures.rs`, `runs_unbuilt` |
+| `HITS` | The programs that shade hits wait for what is before them, sixteen at a time, and what is computed behind waits for them | `render/recorder.rs`, `turn_of_hits` |
+
+F1 says beside Ray tracing on every RX 9000 that it is experimental there, with rays or without: that is the one thing such a card has otherwise without them.
 
 ## What was not taken from Classic, and why
 - Its program by hand for the light of the frames before (`34fb51b8a0312e82`): a third shorter, but only because it has neither the light leaves borrow

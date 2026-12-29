@@ -25,6 +25,7 @@ mod impulse;
 pub mod panels;
 mod phone_photos;
 pub mod player;
+mod rate_probe;
 pub mod render;
 pub mod rows;
 pub mod scale;
@@ -39,3 +40,5 @@ pub mod system;
 // (Only with `XIAOHU_TEST_SCENE`: the bench's way through the world, the same as Classic's.)
 mod test_drive;
 pub mod title;
+// (Only if the player asks for it: docs/VISE.md.)
+mod vise;

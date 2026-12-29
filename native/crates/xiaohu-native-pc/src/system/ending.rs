@@ -385,6 +385,7 @@ fn cleans_up() {
         stop();
     }
     // (What the next start makes first. Written behind the threads that draw, and the process lets go of nothing.)
+    crate::render::note_drawn_lately();
     crate::render::drawn_is_written(Duration::from_millis(1500), false);
 }
 

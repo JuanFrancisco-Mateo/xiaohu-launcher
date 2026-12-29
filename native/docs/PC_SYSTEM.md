@@ -52,12 +52,12 @@ Before it, `xiaohu-native.exe` writes the monitor's size into the settings of a 
    (The process that only compiles pipelines goes no further than this: PC_RENDER.md, "Pipelines before play".)
 4. Nobody else plays with the same saves (`system/alone.rs`): two would write over each other's. A file in the player's folder is held open that nobody can
    open meanwhile. If another game has it, that one's window comes to the front and this one ends; if it is just about to end, it is waited for.
-5. Libraries of others are not loaded, from no folder. Whether one that came all the same (an overlay) changes what is read from files is looked at.
+5. Libraries of others are not loaded, from no folder, but the player's own VISE, behind all of this and only if they ask for it (VISE.md). Whether one that came all the same (an overlay) changes what is read from files is looked at.
 6. The settings, for the next steps ask for them.
 7. The engine's recording threads: that step aims the engine's instructions at larger arrays, so it comes before everything that copies instructions.
 8. The card and its device; the size the game draws in; the sound; the changes in the engine; the settings' hook; the renderer.
 9. The system: its services, memory, files, and the last free places of what the program asks others for. One that nobody fills ends the start by name.
-10. Input; it leaves the game alone while our menu is open, and never else: whoever watches a test can take over at any time.
+10. Input; it leaves the game alone while our menu is open (or VISE's, where that was loaded), and never else: whoever watches a test can take over at any time.
 
 Whatever goes wrong is said in the log, and in a window if there is nobody to read one. What tests ask for (`XIAOHU_NATIVE_SCENE`, `XIAOHU_NATIVE_PC_CENSUS`) comes in
 between and does nothing otherwise.
@@ -160,11 +160,20 @@ None changes what happens while the game's code goes well.
 | Switch | By itself | What it mends |
 |---|---|---|
 | `XIAOHU_NATIVE_SCRIPT_RATE` | on | without a limit for the frame rate scripts are told 1,000 frames a second and wait too long; they are told 60 (`+0x3E87E6E`) |
+| `XIAOHU_NATIVE_SCRIPT_RATE_REAL` | off | part of the one above: with a limit above 60, or none, scripts are told how many frames there really are, never more than the limit. Told 120 where 60 are drawn, one that counts frames waits twice as long |
 | `XIAOHU_NATIVE_HAIR_SUN_SHADOWS` | on | hair with the sun behind it glows through at the light quality the game starts with (`+0x3B10A5`). On in Classic, too |
 | `XIAOHU_NATIVE_CULL_AREA` | off | flowers beside the player are gone for single frames: the far corners of the area for near things are worked out in 64 bits (`+0x55CA220`, eight calls a frame). Asked for in Classic |
 | `XIAOHU_NATIVE_WATER_GLASS` | on | windows are black when they are seen from under water (`+0x205046`). Asked for in Classic |
 | `XIAOHU_NATIVE_FIRST_MOVE` | on | a thing just made counts as moved from the middle of the map, and its shadow with ray tracing is dots (`+0x8FBD8`). On in Classic |
 | `XIAOHU_NATIVE_PHONE_LIGHT` | off | the eye forgets the light it had got used to when the phone is opened or closed (`+0x3C23680`, `+0x3C35F40`). Asked for in Classic, too |
+| `XIAOHU_NATIVE_TIMER_CARRY` | off | whole-millisecond timer steps drop each frame's fraction and run 4 to 6 % slow at 120 fps; what is left counts in the next step (`+0x22260F7`). On in Classic |
+| `XIAOHU_NATIVE_SHORT_STEPS` | off | nine movements (turning on foot, pace, water) never step by less than a 30th to a 120th of a second and run too fast above 60 fps; they follow shorter frames now (`+0x22268F2`, 18 reads). Off in Classic, too |
+| `XIAOHU_NATIVE_REAL_GAME_TIME` | off | a frame that is shorter than the limit's own length, as after a late one, moves the game on by the whole length, so the game runs somewhat fast; it goes by the real length now (`+0x222605A`, `+0x2226854`). On in Classic |
+
+**More than 60 real frames a second** (`XIAOHU_NATIVE_OVER_60=1`, off by itself): asks for `TIMER_CARRY`, `SHORT_STEPS`, `REAL_GAME_TIME` and `SCRIPT_RATE_REAL` at once, and where nobody
+chose a frame rate the limit by the screen goes up to 120 and not 60. A switch of its own (`0`, or another word of `XIAOHU_NATIVE_FRAME_RATE_BY_SCREEN`) goes first. Not above 120: the
+engine has two places for a frame's sound commands, and the mixer reads one no earlier than 16 ms later, so from about 125 on each frame waits for it. `XIAOHU_NATIVE_RATE_PROBE=1` (for a test) says in the
+log how fast the player turns on foot, how the game's time goes against the wall's, and how much too long a wait counted in frames takes (`rate_probe.rs`).
 
 For AMD's cards there is `XIAOHU_NATIVE_PC_PIECES_STAY=<MiB>` (`1`: all; off by itself; `system/pieces.rs`): so much of the game's memory stays in reach of the card
 from when it is new, up to 1.8 GB of the PC's memory. For a Radeon that is lost while things are loaded.
@@ -181,13 +190,18 @@ Slow cores beside fast ones do not count for that, but they do for how many thre
 | Part | Switch | By itself | What it does |
 |---|---|---|---|
 | `ray_rest` | `XIAOHU_NATIVE_PC_RAY_REST` | on | without ray tracing the engine does not prepare its scene for the rays in every frame |
+| `hits_rest` | `XIAOHU_NATIVE_PC_HITS_REST` | off until a run has shown the same pictures | without ray tracing the programs that shade what a ray hit (`CS_RaytracingResolve`, some hundreds of dispatches a frame over nothing) are not recorded; the log counts them as left out |
+| `estimate_shared` | `XIAOHU_NATIVE_ESTIMATE_SHARED` | off until the pictures were compared | without ray tracing our own light around is worked out once for four pixels at one depth, not for each (`shaders/estimate.hlsl`, `raise_shared`) |
 | `ray_ahead` | `XIAOHU_NATIVE_PC_RAY_AHEAD` | off | with it, what the engine goes through for the rays is fetched into the cache before |
 | `wakes` | `XIAOHU_NATIVE_PC_WAKES` | no | a worker on its way to sleep is woken without a call into the system, and looks into both pools before it sleeps |
 | `few_look` | `XIAOHU_NATIVE_PC_FEW_LOOK` | on with four threads or fewer, else off, for few cores | one worker for each four fast processors, not all thirteen, looks on for a job before it sleeps, and for 15 us, not 30 (the log's lines "jobs:" have both) |
+| `fast_cores` | `XIAOHU_NATIVE_PC_FAST_CORES` | off | beside slow cores, with six fast ones or more, a recording job of 3 ms or more is done on a fast one (the log's line "recording:" says where the lighting was) |
+| `world_jobs` | `XIAOHU_NATIVE_PC_WORLD_JOBS` | off | the world's own jobs (things, people, cars, what is to be loaded) take fewer steps to the same result (`engine/fast_sim/simulation`); nothing moves less often, for which `XIAOHU_NATIVE_FAST_SIM=1` is |
 | `keep_yield` | `XIAOHU_NATIVE_PC_KEEP_YIELD` | off | two threads the frame waits for do not give their processor away in the middle of it |
 | `queue_turn` | `XIAOHU_NATIVE_PC_QUEUE_TURN` | off | who waits for his turn in one of the engine's queues lets the thread run that he waits for |
 | `scribe` | `XIAOHU_NATIVE_PC_SCRIBE` | off | a second thread makes the driver's calls of long recording jobs (`render/scribe.rs`) |
 | `porter` | `XIAOHU_NATIVE_PC_PORTER` | off | buffers of 256 KiB and more go to the card beside the engine's threads (`render/porter.rs`) |
+| `body_detail` | `XIAOHU_NATIVE_BODY_DETAIL` | off | **is seen**: people a few steps away have fewer joints and a simpler look, `XIAOHU_NATIVE_BODY_DETAIL_SHARE` percent of the engine's own distances and numbers (60) |
 | (does not turn) | `XIAOHU_NATIVE_PC_LOCK_LOOP` | off | who waits for a lock looks before it reaches |
 | (does not turn) | `XIAOHU_NATIVE_PC_CONSOLE_ONLY` | on | what a processor does not know of the console's gets other code instead of an exception; nothing on AMD's |
 | (does not turn) | `XIAOHU_NATIVE_SOUND_APART` | off, for few cores | one thread decodes at the mixer's priority, those for Opus packets stand a step above the usual ("Sound") |

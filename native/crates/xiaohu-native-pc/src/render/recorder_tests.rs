@@ -1580,6 +1580,34 @@ fn the_plants_of_the_fields_are_drawn_in_turn_on_an_rx_7000() {
     assert!(!rx_7000(Some(FIELD_PLANTS), true, true) && !rx_7000(Some(FIELD_PLANTS), false, false));
 }
 
+/// Where the converter sends an offset out of all bounds there are noughts too: the card copies them from there.
+#[test]
+fn nothing_has_noughts_wherever_a_program_looks() {
+    let Some(gpu) = Gpu::get() else { return };
+    let [as_ever, nothing] = [false, true].map(|without_end| super::nothing(&gpu.device, without_end).expect("a buffer"));
+    assert_eq!([as_ever.bytes, nothing.bytes], [NOTHING, 4 << 30]);
+    for at in [0, 0x0fff_fffc, 0x7fff_ffc0, 0xffff_fff0] {
+        assert!(nothing.va != 0 && gpu.read_buffer(&nothing.resource, at, 16) == [0; 16], "{at:#x}");
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+#[test]
+fn what_shades_hits_waits_by_the_sixteen() {
+    assert!(shades_hits("CS_RaytracingResolve") && shades_hits("CS_DummyResolve"));
+    assert!(["", "CS_RayMiss", "CS_GenerateShaderBinOffsets"].iter().all(|title| !shades_hits(title)));
+    let mut run = 0;
+    let mut waits = |shades| {
+        let (waits, now) = turn_of_hits(shades, run);
+        run = now;
+        waits
+    };
+    assert!(!waits(false), "others go as they went");
+    let row: Vec<bool> = (0..40).map(|_| waits(true)).collect();
+    assert_eq!((0..40).filter(|&n| row[n]).collect::<Vec<_>>(), [0, 16, 32]);
+    assert_eq!([waits(false), waits(false)], [true, false], "what comes behind waits once");
+}
+
 #[test]
 fn the_gathers_wait_on_amds_driver_alone() {
     assert_eq!(GATHERS.map(|p| [gathers(Some(p), true), gathers(Some(p), false)]), [[true, false]; 2]);

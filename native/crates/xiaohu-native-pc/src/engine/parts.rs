@@ -103,6 +103,12 @@ impl Part {
 
 /// Without ray tracing the scene for the rays rests ([`super::ray_scene`]).
 pub(crate) static RAY_REST: Part = Part::new("ray_rest", "XIAOHU_NATIVE_PC_RAY_REST", When::Always);
+/// Without it, what shades the hits of rays is not recorded, for there are none (`render/light.rs`, `HITS`). Not by itself until a run has shown the same
+/// pictures.
+pub(crate) static HITS_REST: Part = Part::new("hits_rest", "XIAOHU_NATIVE_PC_HITS_REST", When::Never);
+/// Without it, our own light around is worked out once for four pixels at one depth (`render/estimate.rs`). Not by itself until somebody has compared the
+/// pictures.
+pub(crate) static ESTIMATE_SHARED: Part = Part::new("estimate_shared", "XIAOHU_NATIVE_ESTIMATE_SHARED", When::Never);
 /// With it, what rays can hit is fetched before the engine goes through it ([`super::ray_ahead`]).
 pub(crate) static RAY_AHEAD: Part = Part::new("ray_ahead", "XIAOHU_NATIVE_PC_RAY_AHEAD", When::Never);
 /// A worker that is not asleep yet is woken without the system ([`super::bedside`]). Meant for few processors; not by itself until a run has shown it.
@@ -110,6 +116,12 @@ pub(crate) static WAKES: Part = Part::new("wakes", "XIAOHU_NATIVE_PC_WAKES", Whe
 /// Fewer workers look on for a job before they sleep, by how many fast processors there are ([`super::jobs`]). Meant for few processors; by itself with four
 /// threads or fewer, where all thirteen that look on kept the engine's own loader of the world waiting.
 pub(crate) static FEW_LOOK: Part = Part::new("few_look", "XIAOHU_NATIVE_PC_FEW_LOOK", When::FewCoresAsked);
+/// Beside slow cores, whoever records a long job does so on a fast one ([`super::order`], `system/cores.rs`). Not by itself until a run on such a processor
+/// has shown it.
+pub(crate) static FAST_CORES: Part = Part::new("fast_cores", "XIAOHU_NATIVE_PC_FAST_CORES", When::Never);
+/// The world's own jobs (things, people, cars and what is to be loaded for them) come to the same end in fewer steps ([`super::fast_sim`], without what makes
+/// anything move less often). Not by itself until a run with few processors has shown it. How such work is cut into pieces stays ours while it is held off.
+pub(crate) static WORLD_JOBS: Part = Part::new("world_jobs", "XIAOHU_NATIVE_PC_WORLD_JOBS", When::Never);
 /// Two threads the frame waits for keep their processor ([`super::one_shot`]). Meant for few processors; not by itself until a run has shown it.
 pub(crate) static KEEP_YIELD: Part = Part::new("keep_yield", "XIAOHU_NATIVE_PC_KEEP_YIELD", When::Never);
 /// Who waits for his turn in a queue lets the others run ([`super::queue_turn`]). Not by itself: measured 28 Dec 2026 together with [`LOCK_LOOP`] on 16
@@ -142,6 +154,8 @@ pub(crate) static FG_SHOW: Part = Part::new("fg_show", "XIAOHU_NATIVE_FG_SHOW", 
 pub(crate) static FG_SLEEPS: Part = Part::new("fg_sleeps", "XIAOHU_NATIVE_FG_SLEEPS", When::Never);
 /// Before new pictures are made the engine's queue waits for the window's only as far as that reads the ones that are written now.
 pub(crate) static FG_OWN_WAITS: Part = Part::new("fg_own_waits", "XIAOHU_NATIVE_FG_OWN_WAITS", When::Never);
+/// People a few steps away have fewer joints and a simpler look ([`super::body_detail`]). It is seen, so never by itself.
+pub(crate) static BODY_DETAIL: Part = Part::new("body_detail", "XIAOHU_NATIVE_BODY_DETAIL", When::Never);
 static NOTHING: Part = Part::new("nothing", "XIAOHU_NATIVE_PC_NOTHING", When::Never);
 
 /// Who waits for a lock looks before it reaches ([`super::lock_loop`]). (Bytes that a thread may stand in cannot change while the game runs.) Not by itself,
@@ -165,9 +179,9 @@ pub(crate) static SECONDS_BACK: Part = Part::new("seconds_back", "XIAOHU_NATIVE_
 pub(crate) static CONSOLE_ONLY: Part = Part::new("console_only", "XIAOHU_NATIVE_PC_CONSOLE_ONLY", When::Always);
 
 /// Those that can take turns.
-static PARTS: [&Part; 20] = [
-    &RAY_REST, &RAY_AHEAD, &WAKES, &FEW_LOOK, &KEEP_YIELD, &QUEUE_TURN, &SCRIBE, &PORTER, &EXACT_WAITS, &ONE_WAIT, &FEWER_CHANGES, &DISCARDS, &ROWS_ASKED,
-    &SECOND_QUEUE, &FG_PASS, &FG_SHOW, &FG_SLEEPS, &FG_OWN_WAITS, &SAME_VIEWS, &NOTHING,
+static PARTS: [&Part; 25] = [
+    &RAY_REST, &HITS_REST, &ESTIMATE_SHARED, &RAY_AHEAD, &WAKES, &FEW_LOOK, &FAST_CORES, &WORLD_JOBS, &KEEP_YIELD, &QUEUE_TURN, &SCRIBE, &PORTER, &EXACT_WAITS, &ONE_WAIT, &FEWER_CHANGES, &DISCARDS, &ROWS_ASKED,
+    &SECOND_QUEUE, &FG_PASS, &FG_SHOW, &FG_SLEEPS, &FG_OWN_WAITS, &SAME_VIEWS, &BODY_DETAIL, &NOTHING,
 ];
 
 // ---------------------------------------------------------------------------
@@ -402,7 +416,7 @@ mod tests {
         if ["XIAOHU_NATIVE_PC_FEW_LOOK", "XIAOHU_NATIVE_FEW_CORES", "XIAOHU_NATIVE_PC_PARTS"].iter().all(|n| std::env::var_os(n).is_none()) {
             assert_eq!(FEW_LOOK.wanted(), xiaohu_native_core::few::four_threads());
         }
-        for part in [&WAKES, &SAME_VIEWS, &KEEP_YIELD, &EXACT_WAITS, &DISCARDS, &ROWS_ASKED, &RINGS, &FG_SLEEPS, &FG_OWN_WAITS] {
+        for part in [&HITS_REST, &ESTIMATE_SHARED, &FAST_CORES, &WORLD_JOBS, &WAKES, &SAME_VIEWS, &KEEP_YIELD, &EXACT_WAITS, &DISCARDS, &ROWS_ASKED, &RINGS, &FG_SLEEPS, &FG_OWN_WAITS] {
             assert!(matches!(part.when, When::Never), "{}", part.word);
         }
     }

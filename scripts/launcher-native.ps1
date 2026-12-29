@@ -812,6 +812,44 @@ function Read-NativeTable([string]$Repo) {
     return $rows
 }
 
+# The settings page has its rows from Classic's program. One of Native's own is put beside them: "60 fps", a switch the F1 menu has too (row fps60).
+# Off, or its line taken out, and everything is as it was: it changes no other line. $Schema: ConvertFrom-F1SchemaJson's; what it is given it gives back.
+# Only an RTX 40 or 50 is offered it.
+function Test-NativeSixtyCard([string]$Name) { return ($Name -match '\bRTX\s*[45]0[5-9]0\b' -and $Name -notmatch 'Quadro') }
+$NativeSixtyLabel = '60 fps (Native)'
+$NativeSixtyAbout = 'Only in the Native engine, for cards of the RTX 40 and 50 series so far. Aims at 60 drawn frames a second in the city by day on cards like the RTX 4070; heavy places stay below. The picture gets a little softer, far things simpler, and the controls answer slightly later. Ray tracing and frame generation stay as you have them. Off puts everything back. From the next start.'
+function Add-NativeOnlyRows($Schema) {
+    $all = @($Schema.settings)
+    if ($all | Where-Object { $_.id -eq 'fps60' }) { return $Schema }
+    $at = -1
+    for ($i = 0; $i -lt $all.Count; $i++) { if ($all[$i].id -in 'console', 'upscaler_mode') { $at = $i; break } }
+    if ($at -lt 0) { return $Schema }
+    $by = $all[$at]
+    $value = {
+        param([string]$Id, [string]$Is, [string]$Name, [string[]]$Also)
+        [pscustomobject]@{ id = $Id; value = $Is; label_key = "menu.choice.$Id"; label_detail_key = $null; label_detail_fallback = $null; label_fallback = $Name; aliases = $Also
+            writes = @([pscustomobject]@{ key = 'XIAOHU_FPS60'; value = $Is }) }
+    }
+    $row = [pscustomobject]@{
+        id = 'fps60'; page = $by.page; section = $by.section; section_label_key = $by.section_label_key; section_label_fallback = $by.section_label_fallback
+        label_key = 'setting.fps60.label'; label_fallback = $NativeSixtyLabel; about_key = 'setting.fps60.about'; about_fallback = $NativeSixtyAbout
+        key = 'XIAOHU_FPS60'; read_keys = @('XIAOHU_FPS60', 'VICTORY_FPS60'); kind = 'toggle'; default = 'off'; restart_needed = $true
+        values = @((& $value 'off' '0' 'Off' @('0', 'off', 'false', 'no')), (& $value 'on' '1' 'On' @('1', 'on', 'true', 'yes')))
+    }
+    $before = if ($at) { @($all[0..($at - 1)]) } else { @() }
+    $Schema.settings = @($before) + $row + @($all[$at..($all.Count - 1)])
+    if ($Schema.PSObject.Properties['managed_keys']) { $Schema.managed_keys = @($Schema.managed_keys) + 'XIAOHU_FPS60' }
+    return $Schema
+}
+# "60 fps" clicked in the launcher is the later choice of the two, so what F1 kept of it in Native's menu_style.ini goes: that
+# comes first there, and "Off" here would leave it on. No other line changes. 'gone', 'none' (F1 kept nothing), or 'plays': Native
+# runs, has the file in its hands, and nothing is changed.
+function Clear-NativeSixtyKept($Place) {
+    if (-not $Place -or $Place.Trouble -or -not $Place.Title -or -not (Read-NativeKeptRows $Place).Menu.ContainsKey('fps60')) { return 'none' }
+    if (Test-NativePlaying $Place) { return 'plays' }
+    return $(if (Remove-NativeMenuKeys (Join-Path $Place.Title 'menu_style.ini') @('fps60') $Place) { 'gone' } else { 'none' })
+}
+
 # Whether Native has a word for a choice of ours. $Values: that field of the table, "words=its word; ..." with - for none.
 function Test-NativeWord([string]$Values, [string]$Choice) {
     $c = $Choice.Trim()
@@ -1312,6 +1350,8 @@ function New-NativeStart([string]$Exe, [string]$Arguments, $Place, [string]$Game
     $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding($false)
     $psi.StandardErrorEncoding = $psi.StandardOutputEncoding
     $of = $psi.EnvironmentVariables
+    # ("Load mods" off is a switch of Classic's; Native has it under a name of its own, for a player who has turned VISE on.)
+    $noMods = @(foreach ($k in 'XIAOHU_NO_MODS', 'VICTORY_NO_MODS') { if ($Menu) { "$($Menu[$k])" }; "$($of[$k])" }) | Where-Object { $_.Trim() -eq '1' }
     foreach ($k in @($of.Keys)) { if ($k -match '^(?:XIAOHU|VICTORY|GTA6)_' -and $k -notmatch '^XIAOHU_NATIVE_') { $of.Remove($k) } }
     if ($Menu) { foreach ($k in @($Menu.Keys)) { if ($k -match '^XIAOHU_NATIVE_' -and "$($Menu[$k])") { $of[$k] = "$($Menu[$k])" } } }
     foreach ($k in $More.Keys) { $of[$k] = "$($More[$k])" }
@@ -1336,6 +1376,7 @@ function New-NativeStart([string]$Exe, [string]$Arguments, $Place, [string]$Game
     $try = Get-NativeTry
     $of.Remove('XIAOHU_NATIVE_TRY')
     if ($try) { foreach ($k in $try.Keys) { $of[$k] = $try[$k] } }
+    if ($noMods) { $of['XIAOHU_NATIVE_NO_MODS'] = '1' }
     return $psi
 }
 
@@ -2228,6 +2269,8 @@ function Get-NativeReportLines($Menu, [string]$Repo, [int]$Most = 45, [datetime]
             Read-NativeLines $g.FullName
         })
     foreach ($l in @(Get-NativeFormNews $news)) { [void]$out.Add($l) }
+    $mods = @($news | Where-Object { $_ -match '\bmods: (?:VISE (?:loaded|did not load)|off \(VISE skipped\))' } | Select-Object -Last 1)
+    if ($mods.Count -and $mods[0] -match '\b(mods: .+)$') { [void]$out.Add("Native:    $($Matches[1].Trim())") }
     foreach ($g in $run) {
         $lines = @(Read-NativeLines $g.FullName)
         [void]$out.Add("Native:    log of $($g.LastWriteTime.ToString('yyyy-MM-dd HH:mm', $inv)), $([int][Math]::Ceiling($g.Length / 1KB)) KB, $($lines.Count) lines")

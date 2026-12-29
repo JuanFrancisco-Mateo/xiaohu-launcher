@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessorNumberEx, GetCurrentThread, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessorNumberEx, GetCurrentThread, GetCurrentThreadId, GetProcessTimes};
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
 /// Longer than this between two ticks and the game was not in play (a load, a film, the engine's menu).
@@ -115,6 +116,18 @@ fn slow(cores: &[(u8, u8)]) -> u64 {
     cores.iter().filter(|c| c.1 < fastest && c.0 < 64).fold(0, |all, c| all | 1 << c.0)
 }
 
+/// Whether the calling thread is on a slow core just now; none where all are of one kind.
+pub(crate) fn on_slow_core() -> Option<bool> {
+    let slow = slow_cores();
+    if slow == 0 {
+        return None;
+    }
+    let mut on = Default::default();
+    // SAFETY: a plain question about this thread.
+    unsafe { GetCurrentProcessorNumberEx(&mut on) };
+    Some(on.Group == 0 && slow >> on.Number & 1 != 0)
+}
+
 /// `tick`, with the time of its thread counted.
 pub(super) fn timed<T>(tick: impl FnOnce() -> T) -> T {
     let begins = At::now();
@@ -124,10 +137,7 @@ pub(super) fn timed<T>(tick: impl FnOnce() -> T) -> T {
             BETWEEN.add(apart);
         }
     }
-    let mut on = Default::default();
-    // SAFETY: a plain question about this thread.
-    unsafe { GetCurrentProcessorNumberEx(&mut on) };
-    if on.Group == 0 && slow_cores() >> on.Number & 1 != 0 {
+    if on_slow_core() == Some(true) {
         SLOW.fetch_add(1, Relaxed);
     }
     struct Running(bool);
@@ -175,14 +185,30 @@ fn longest_with(within: Duration, active_started: Option<u64>) -> Option<String>
     Some(format!("the engine's thread took {:.1} ms for a tick, {:.1} of them at work", all as f64 / 1000.0, ran as f64 / 1000.0))
 }
 
+/// What all threads of this program together had of the processors since `last` (milliseconds). With what the jobs' and the recording's lines say, and the
+/// driver's, it tells how much of a frame is the engine's own work: that counts where a PC has few processors.
+fn program(last: &mut Option<u64>) -> Option<f64> {
+    let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [born, gone, kernel, user] = &mut t;
+    // SAFETY: a plain question about this process, with room for the answers.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), born, gone, kernel, user) } == 0 {
+        return None;
+    }
+    let now = t[2..].iter().map(|t| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)).sum::<u64>();
+    last.replace(now).map(|was| now.saturating_sub(was) as f64 / 10_000.0)
+}
+
 /// What was counted since the last line; none if there was no tick.
 pub(super) fn line() -> Option<String> {
     let ((n, [each, works, waits, longest]), (_, [apart, busy, idle, _])) = (TICKS.take(), BETWEEN.take());
     let slow = SLOW.swap(0, Relaxed);
+    static HAD: Mutex<Option<u64>> = Mutex::new(None);
+    let all = program(&mut HAD.lock().unwrap_or_else(PoisonError::into_inner));
     (n > 0).then(|| {
         let slow = if slow_cores() == 0 { String::new() } else { format!("; {:.0} % of them began on a slow core", 100.0 * slow as f64 / n as f64) };
+        let all = all.map_or_else(String::new, |ms| format!("; all threads of the program worked {:.1} ms for each", ms / n as f64));
         format!(
-            "the engine's thread: {n} ticks of {each:.1} ms, {works:.1} of them at work and {waits:.1} not, the longest {longest:.1} ms; between two {apart:.1} ms, {busy:.1} at work and {idle:.1} not{slow}"
+            "the engine's thread: {n} ticks of {each:.1} ms, {works:.1} of them at work and {waits:.1} not, the longest {longest:.1} ms; between two {apart:.1} ms, {busy:.1} at work and {idle:.1} not{slow}{all}"
         )
     })
 }
@@ -213,6 +239,18 @@ mod tests {
             })
             .fold(0.0, f64::max);
         assert!(share > 0.7, "at work: {share}");
+    }
+
+    #[test]
+    fn what_the_program_worked_is_counted_from_the_last_time() {
+        let mut last = None;
+        assert_eq!(program(&mut last), None);
+        let began = Instant::now();
+        // (Windows counts this every few milliseconds. Another program may have the processor for a while.)
+        while began.elapsed() < Duration::from_millis(200) {
+            std::hint::spin_loop();
+        }
+        assert!(program(&mut last).unwrap() > 30.0);
     }
 
     #[test]

@@ -14,6 +14,9 @@
 //! * their two filters: the sum of nine values, where their mean was meant, does not fit the atlas's byte;
 //! * the masks of materials: the surface's specular colour by the game's own curve.
 //!
+//! Six more run with a switch alone ([`NORMALS`], `XIAOHU_NATIVE_RAY_NORMALS=1`): they shade what the rays of the reflections hit, and find the hit triangle's
+//! normal beside its structure as well as its three corners. (Ours, from `shaders/replace-normals`; the pack has those of `shaders/replace` still.)
+//!
 //! And one that a single kind of PC runs ([`ROUNDS_ON_RADV`]): the program that works out animation graphs in rounds. On AMD cards under
 //! vkd3d-proton RADV can read old values between two rounds, which deforms faces; ours keeps the first 4096 words in group memory. Nobody
 //! has seen the fault on another PC, and the pack's stays there. Its source is beside it in `shaders/programs`.
@@ -38,6 +41,23 @@ static RENEWED: [(u64, &[&[u8]]); 9] = [
     (0xc078_2359_1d4c_66c0, &[include_bytes!("../../shaders/programs/c07823591d4c66c0.tabled.dxil"), include_bytes!("../../shaders/programs/c07823591d4c66c0.dxil")]),
     (0xf0c9_1b4d_2578_f5bf, &[include_bytes!("../../shaders/programs/f0c91b4d2578f5bf.tabled.dxil"), include_bytes!("../../shaders/programs/f0c91b4d2578f5bf.dxil")]),
 ];
+
+/// The programs that look a hit's triangle up beside its structure, as they are since they find a normal there, too (`rt_vertices` in their sources). All of
+/// them or none, for what lies there is the same for all ([`finds_normals`]). Corners they read as those before them did.
+static NORMALS: [(u64, &[&[u8]]); 6] = [
+    (0x08e5_0a38_1bf0_a55d, &[include_bytes!("../../shaders/programs/08e50a381bf0a55d.dxil")]),
+    (0x0fa0_a1fc_b90a_8d21, &[include_bytes!("../../shaders/programs/0fa0a1fcb90a8d21.dxil")]),
+    (0x381e_f164_94cc_782d, &[include_bytes!("../../shaders/programs/381ef16494cc782d.dxil")]),
+    (0x41d9_4341_5588_0e8a, &[include_bytes!("../../shaders/programs/41d9434155880e8a.dxil")]),
+    (0x6d7f_e774_5ab9_c6d8, &[include_bytes!("../../shaders/programs/6d7fe7745ab9c6d8.dxil")]),
+    (0x8e5d_070d_8d47_93ea, &[include_bytes!("../../shaders/programs/8e5d070d8d4793ea.dxil")]),
+];
+
+/// Whether `pack` hands out every one of [`NORMALS`] as it is here. (Not one for a Radeon, whose own take a care with their rays that these do not, nor one for
+/// a card without rays, nor where a folder has another program in the place of one.)
+pub(super) fn finds_normals(pack: &super::pack::Pack) -> bool {
+    NORMALS.iter().all(|&(hash, forms)| pack.program(hash, Stage::Compute).is_ok_and(|program| forms.iter().any(|form| **form == program.code[..])))
+}
 
 /// For AMD cards under Wine alone. (Of the size of a wave it asks nothing: it goes by the group's own numbers, and has no operation on waves.)
 static ROUNDS_ON_RADV: (u64, &[&[u8]]) = (0x0aa7_9340_9479_4dbf, &[include_bytes!("../../shaders/programs/0aa7934094794dbf.dxil")]);
@@ -106,14 +126,19 @@ pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> 
     if (hash == NOT_ON_AMDS || OWN_ON_RADEON.contains(&hash)) && super::card::radeon().is_some() {
         return None;
     }
-    on(RADV.load(Relaxed), hash, stage, code)
+    let normals = super::rays::wants_normals() && super::card::radeon().is_none();
+    normals.then(|| among(&NORMALS, hash, stage, code)).flatten().or_else(|| on(RADV.load(Relaxed), hash, stage, code))
 }
 
 fn on(radv: bool, hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
+    among(RENEWED.iter().chain(radv.then_some(&ROUNDS_ON_RADV)), hash, stage, code)
+}
+
+fn among(all: impl IntoIterator<Item = &'static (u64, &'static [&'static [u8]])>, hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
     if stage != Stage::Compute {
         return None;
     }
-    let forms = RENEWED.iter().chain(radv.then_some(&ROUNDS_ON_RADV)).find(|r| r.0 == hash)?.1;
+    let forms = all.into_iter().find(|r| r.0 == hash)?.1;
     let there = declared(code)?;
     forms.iter().copied().find(|new| declared(new).as_ref() == Some(&there) && (traces(code) || !traces(new)))
 }
@@ -190,6 +215,33 @@ mod tests {
     #[test]
     fn the_graphs_program_binds_what_the_packs_does() {
         assert_eq!(declared(ROUNDS_ON_RADV.1[0]).unwrap(), [[2, 0, 0, 0], [2, 1, 128, 128], [4, 1, 252, 252]]);
+    }
+
+    /// Those that find normals look into the pool, trace, and run for nobody who does not ask.
+    #[test]
+    fn the_programs_that_find_normals_run_by_a_switch_alone() {
+        for (hash, forms) in NORMALS {
+            assert!(forms.len() == 1 && forms[0].starts_with(b"DXBC") && traces(forms[0]), "{hash:016x}");
+            let binds = declared(forms[0]).unwrap();
+            for place in [248, 254] {
+                assert!(binds.iter().any(|b| b[0] >= 6 && b[1..] == [1, place, place]), "{hash:016x}: {binds:?}");
+            }
+            assert_eq!(among(&NORMALS, hash, Stage::Compute, forms[0]).unwrap().as_ptr(), forms[0].as_ptr());
+            assert!(among(&NORMALS, hash, Stage::Pixel, forms[0]).is_none());
+            assert!(RENEWED.iter().all(|r| r.0 != hash) && on(true, hash, Stage::Compute, forms[0]).is_none());
+            assert_eq!(of(hash, Stage::Compute, forms[0]).is_some(), crate::render::rays::wants_normals(), "{hash:016x}");
+        }
+    }
+
+    /// Each finds its place in this PC's pack, which is what [`finds_normals`] asks for with the switch on.
+    #[test]
+    #[ignore = "needs the pack of the game's programs, one that is not for a Radeon"]
+    fn the_programs_that_find_normals_bind_what_the_real_packs_do() {
+        let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
+        for (hash, forms) in NORMALS {
+            let there = pack.program(hash, Stage::Compute).unwrap();
+            assert_eq!(declared(&there.code), declared(forms[0]), "{hash:016x}");
+        }
     }
 
     #[test]

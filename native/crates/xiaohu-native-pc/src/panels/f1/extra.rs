@@ -32,6 +32,8 @@ pub(super) struct Start {
 }
 
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
+/// The two sets of `settings/optimised.rs`.
+const OPTIMISED: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.optimised_all"), ("2", "menu.choice.optimised_small")];
 
 /// The preload's worker counts the menu offers, auto first.
 pub const PRELOAD_WORKERS: &[(&str, &str)] = &[
@@ -644,6 +646,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "building_notice", store: Store::Menu, values: SHOWN_HIDDEN, first: None },
     Start { key: "cutscene_gate", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_CUTSCENE_GATE") },
     Start { key: "fg_keep_full", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FG_KEEP_FULL") },
+    Start { key: "fg_room", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FG_ROOM") },
     Start { key: "what_limits_fps", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_ADVISOR") },
     Start { key: "fps_line", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_FPS_LINE") },
     // Xiaohu Native's Stats rows: what the panel (F3) shows, at once (`XIAOHU_NATIVE_PANEL_*`).
@@ -738,6 +741,10 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "hid_pads", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_HID_PADS") },
     // Xiaohu Native's Picture rows (`super::picture`).
     Start { key: "picture_preset", store: Store::Menu, values: PICTURE_PRESETS, first: None },
+    // For one start (`base::begin::before_settings`): nothing of it is written into the other rows.
+    Start { key: "fps60", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FPS60") },
+    Start { key: "optimised", store: Store::Menu, values: OPTIMISED, first: Some("XIAOHU_NATIVE_OPTIMISED") },
+    Start { key: "reflex_own_lead", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_REFLEX_OWN_LEAD") },
     Start {
         key: "aspect_ratio",
         store: Store::Menu,
@@ -1035,7 +1042,7 @@ pub(super) fn fixed(i: usize) -> bool {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
         // Set by the user, or because of the Controls choice (a DualSense picked
         // fixes its pads and prompts), not from the menu's own row.
-        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && (!by_menu(var) || follows_var(var)),
+        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && (!by_menu(var) || follows_var(var) || super::base::begin::of_sixty(var)),
         None => false,
     }
 }
@@ -1103,7 +1110,8 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
             // (Any other word leaves it to the program, as `render::streamline` reads it.)
             _ => Some("auto".to_owned()),
         },
-        "XIAOHU_NATIVE_FG_KEEP_FULL" => match v.to_ascii_lowercase().as_str() {
+        "XIAOHU_NATIVE_FG_KEEP_FULL" | "XIAOHU_NATIVE_FG_ROOM" | "XIAOHU_NATIVE_FPS60" | "XIAOHU_NATIVE_OPTIMISED" | "XIAOHU_NATIVE_REFLEX_OWN_LEAD" => match v.to_ascii_lowercase().as_str() {
+            "2" if o.key == "optimised" => Some("2".to_owned()),
             "1" | "on" | "true" | "yes" => Some("1".to_owned()),
             _ => Some("0".to_owned()),
         },
@@ -1185,6 +1193,7 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "cutscene_bars",
     "cutscene_gate",
     "fg_keep_full",
+    "fg_room",
     "view_notice",
     "view_key",
     "building_notice",
@@ -1416,6 +1425,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     }
     if o.key == "fg_keep_full" {
         crate::render::generate::keep_when_full(value == "1");
+        return;
+    }
+    if o.key == "fg_room" {
+        crate::render::generate::keep_room(value == "1");
         return;
     }
     if o.key == "fg_backend" && value == "streamline" {

@@ -45,6 +45,10 @@ const FRAMES: u64 = 6;
 const RESERVE: u64 = 1 << 30;
 /// A card that has more than this leaves a third of what is beyond it, too.
 const PLENTY: u64 = 12 << 30;
+/// Card budgets below this (8 GB cards and the 8 GB video memory limit) cap cold textures at [`KEPT_TIGHT`] when [`kept_tight`] is on.
+const TIGHT_CARD: u64 = 9 << 30;
+/// Maximum bytes of cold unshown textures kept on a tight card budget when [`kept_tight`] is on.
+const KEPT_TIGHT: u64 = 256 << 20;
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
 /// Bytes of loaded textures that wait for a thread to lay them out. (Past it whoever brings one does it himself.)
@@ -92,8 +96,38 @@ pub(super) fn heap_mend() -> bool {
     *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_FILES_HEAP_MEND"))
 }
 
-/// Allowed bytes of cold kept textures on the card given budget, heap footprint, and hole slack.
-fn trim_limit(budget: u64, used: u64, heaps: u64, spare: u64, kept: u64, eased: u64, want: u64, beside: u64, mend: bool) -> u64 {
+/// `XIAOHU_NATIVE_KEPT_TIGHT=1` (off by default): cap cold unshown textures at 256 MiB on tight card budgets (< 9 GiB, covering 8 GB cards
+/// and the 8 GB video memory limit) with RAM snapshot capture on >= 20 GiB PCs, include compaction-floor slack so heaps do not deadlock near
+/// the reserve on any card, and on <= 16 GB PCs cap cold textures by physical free RAM and commit headroom ([`promise::may_be_kept`]).
+pub(super) fn kept_tight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_KEPT_TIGHT");
+        if on {
+            tracing::info!(
+                "PC renderer: tight cold-texture cache on (XIAOHU_NATIVE_KEPT_TIGHT=1: {} MiB cap under {} GiB card budget, compaction slack, RAM-aware on <=16 GB PCs)",
+                KEPT_TIGHT >> 20,
+                TIGHT_CARD >> 30,
+            );
+        }
+        on
+    })
+}
+
+/// Cold-texture cap and RAM-snapshot capture trigger for [`kept_tight`], applied after capture headroom.
+/// Roomy cards (>= 9 GiB) stay uncapped; on tight budgets (< 9 GiB), roomy-RAM PCs (`!careful`) with spare commit (`commit_limit > capped`)
+/// mark `pressure` while trimming so `host_cache` absorbs evicted textures in RAM without churning tight 16 GB RAM.
+fn apply_kept_tight(room: u64, kept: u64, most: u64, pressure: bool, careful: bool, commit_limit: u64) -> (u64, bool) {
+    if room == 0 || room >= TIGHT_CARD {
+        return (most, pressure);
+    }
+    let capped = most.min(KEPT_TIGHT);
+    let capture = !careful && commit_limit > capped && kept > capped;
+    (capped, pressure || capture)
+}
+
+/// Allowed bytes of cold kept textures on the card given budget, heap footprint, hole slack, and unallocated FG room.
+fn trim_limit_for(budget: u64, used: u64, heaps: u64, spare: u64, kept: u64, eased: u64, want: u64, beside: u64, mend: bool, fg_room: u64) -> u64 {
     let others = used.saturating_sub(spare + kept);
     // (Evicting textures leaves holes inside heaps until compaction moves survivors out; allow for them while making room.)
     let holes = if want > 0 { (heaps / 8).max(96 << 20).min(heaps) } else { 0 };
@@ -101,8 +135,13 @@ fn trim_limit(budget: u64, used: u64, heaps: u64, spare: u64, kept: u64, eased: 
     let eased_holes = if eased > 0 { heaps / 8 } else { 0 };
     let slack = if mend { (heaps / 8).max(64 << 20).min(heaps).saturating_sub(eased_holes) } else { 0 };
     // (Two may ask for room: a card Windows moves things out of, and pictures that wait to be generated again. The one that asks for more has it.)
-    let need = reserve(budget).saturating_add(eased).saturating_add(slack).max(want.saturating_add(holes));
+    let need = reserve_for(budget, fg_room).saturating_add(eased).saturating_add(slack).max(want.saturating_add(holes));
     budget.saturating_sub(need).saturating_sub(others).saturating_sub(beside)
+}
+
+#[cfg(test)]
+fn trim_limit(budget: u64, used: u64, heaps: u64, spare: u64, kept: u64, eased: u64, want: u64, beside: u64, mend: bool) -> u64 {
+    trim_limit_for(budget, used, heaps, spare, kept, eased, want, beside, mend, 0)
 }
 
 /// Tests: the card is through with a texture so long after its first bytes at the soonest (`XIAOHU_NATIVE_PC_RENDER_LATE_FILES`, milliseconds).
@@ -278,8 +317,33 @@ struct Stored {
 
 /// How long a snapshot stays when the texture is not evicted from the card again.
 const HOST_TTL: Duration = Duration::from_secs(30);
+/// Longer snapshot TTL on >=20 GiB RAM PCs (`XIAOHU_NATIVE_TEXTURE_HOST_LONGER=1`, off by default): keeps evicted snapshots up to 3 minutes while `allowed` has room.
+const HOST_TTL_LONG: Duration = Duration::from_secs(180);
 /// At most so many expired names are remembered for [`HostCache::expired_asked`].
 const EXPIRED_KEYS: usize = 4096;
+
+fn longer_host_ttl() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_TEXTURE_HOST_LONGER");
+        if on {
+            tracing::info!(
+                "PC renderer: RAM-VRAM texture snapshots stay {} s when RAM is roomy (XIAOHU_NATIVE_TEXTURE_HOST_LONGER=1)",
+                HOST_TTL_LONG.as_secs()
+            );
+        }
+        on
+    })
+}
+
+fn host_ttl_secs_for(longer: bool, careful: bool) -> u64 {
+    if longer && !careful { HOST_TTL_LONG.as_secs() } else { HOST_TTL.as_secs() }
+}
+
+fn host_ttl_secs() -> u64 {
+    let longer = longer_host_ttl();
+    host_ttl_secs_for(longer, longer && crate::system::ram::is_careful())
+}
 
 /// Whole textures evicted from the card and kept in GPU-visible system memory, so a later request comes back by a copy queue read.
 struct HostCache {
@@ -470,7 +534,7 @@ impl HostCache {
         let Some((old_order, last_tick, resident)) = self.entries.get(&id).map(|e| (e.order, e.last_tick, e.resident)) else {
             return false;
         };
-        if tick.saturating_sub(last_tick) >= HOST_TTL.as_secs() {
+        if tick.saturating_sub(last_tick) >= host_ttl_secs() {
             if let Some(e) = self.unlink(id) {
                 self.expired += 1;
                 self.expired_bytes += e.bytes;
@@ -502,7 +566,7 @@ impl HostCache {
     fn expire(&mut self, tick: u64, released: &mut Vec<Arc<HostSnapshot>>) {
         let mut changed = false;
         while let Some((&(last, _), &id)) = self.lru.first_key_value() {
-            if tick.saturating_sub(last) < HOST_TTL.as_secs() {
+            if tick.saturating_sub(last) < host_ttl_secs() {
                 break;
             }
             if let Some(e) = self.unlink(id) {
@@ -703,9 +767,23 @@ fn reserve(room: u64) -> u64 {
     RESERVE.max(room.saturating_sub(PLENTY) / 3)
 }
 
+/// [`reserve`] plus any unallocated frame-generation room held by `fg_room`, capped at half the card budget.
+fn reserve_for(room: u64, fg_room: u64) -> u64 {
+    let base = reserve(room);
+    if fg_room == 0 {
+        return base;
+    }
+    base.saturating_add(fg_room).min(room / 2).max(base)
+}
+
 /// Whether free memory is low enough that textures leaving the card are real pressure, not just the reserve being kept empty.
+fn under_pressure_for(room: u64, used: u64, fg_room: u64) -> bool {
+    room.saturating_sub(used) < reserve_for(room, fg_room) * 3 / 4
+}
+
+#[cfg(test)]
 fn under_pressure(room: u64, used: u64) -> bool {
-    room.saturating_sub(used) < reserve(room) * 3 / 4
+    under_pressure_for(room, used, 0)
 }
 
 /// The levels a handle is to have next: from `first` on, of which `new` (from, up to) come with reads of their own.
@@ -1140,7 +1218,7 @@ impl Files {
             let mut released = Vec::new();
             let mut books = self.books();
             let tick = books.store.host.tick();
-            if tick.saturating_sub(done.tick) >= HOST_TTL.as_secs() {
+            if tick.saturating_sub(done.tick) >= host_ttl_secs() {
                 books.store.host.skip();
                 books.store.host.publish();
                 drop(snap);
@@ -1839,9 +1917,12 @@ impl Files {
             (Some((_, used)), Back::Seldom) => self.card.fetch_back_seldom(super::strayed::bytes(), used, self.card.given()),
             _ => {}
         }
+        let fg_active = super::guard::fg_room_reserved() > 0;
+        let fg_unallocated = super::guard::fg_room_unallocated();
         let (heaps, spare) = self.card.memory();
         let eased = budget.map_or(0, |(room, used)| {
-            let usual = if super::guard::soft_headroom() && room > 0 { super::guard::soft_reserve(room).max(reserve(room)) } else { reserve(room) };
+            let base = reserve_for(room, fg_unallocated);
+            let usual = if super::guard::soft_headroom() && room > 0 { super::guard::soft_reserve(room).max(base) } else { base };
             let card = super::unseen::Card { room, free: room.saturating_sub(used), usual, kept: self.kept_for_later() };
             super::unseen::left_free(card, heaps, spare)
         });
@@ -1858,18 +1939,25 @@ impl Files {
         books.store.host.allowed = allowed;
         books.store.host.trim(&mut released);
         let kept = books.store.kept_bytes;
-        let pressure = budget.is_some_and(|(room, used)| under_pressure(room, used));
+        let pressure = budget.is_some_and(|(room, used)| under_pressure_for(room, used, fg_unallocated));
         let want = self.want_free.load(Relaxed);
-        let most = budget.map_or(UNTOLD, |(budget, used)| trim_limit(budget, used, heaps, spare, kept, eased, want, beside, heap_mend()));
+        let tight = kept_tight();
+        let most = budget.map_or(UNTOLD, |(budget, used)| trim_limit_for(budget, used, heaps, spare, kept, eased, want, beside, heap_mend() || tight || fg_active, fg_unallocated));
         // Leave room only for captures that actually still hold VRAM while waiting for their copy to finish.
         let headroom = self.counts.capture_bytes.load(Relaxed).min(CAPTURE_HEADROOM);
-        let most = most.min(promise::may_stay(kept, spare)).saturating_sub(headroom).min(promise::may_be_kept(kept, spare));
+        let commit_limit = promise::may_stay(kept, spare);
+        let most = most.min(commit_limit).saturating_sub(headroom).min(promise::may_be_kept(kept, spare));
+        let (most, pressure) = if tight {
+            apply_kept_tight(budget.map_or(0, |(room, _)| room), kept, most, pressure, crate::system::ram::is_careful(), commit_limit)
+        } else {
+            (most, pressure)
+        };
         let (most, pressure) = if super::guard::soft_headroom() {
             let most = budget.map_or(most, |(budget, used)| {
-                super::guard::soft_most([budget, used], [heaps, spare], kept, eased, reserve(budget), beside, most)
+                super::guard::soft_most([budget, used], [heaps, spare], kept, eased, reserve_for(budget, fg_unallocated), beside, most)
             });
             let pressure = pressure
-                || budget.is_some_and(|(room, used)| room > 0 && room.saturating_sub(used) < super::guard::soft_reserve(room).max(reserve(room)) * 3 / 4);
+                || budget.is_some_and(|(room, used)| room > 0 && room.saturating_sub(used) < super::guard::soft_reserve(room).max(reserve_for(room, fg_unallocated)) * 3 / 4);
             (most, pressure)
         } else {
             (most, pressure)
@@ -2164,6 +2252,11 @@ impl Files {
             self.counts.released.fetch_add(1, Relaxed);
             books.remove(handle, self.frame.load(Relaxed));
         }
+    }
+
+    /// See [`Card::heap_there`].
+    pub(super) fn heap_there(&self, object: usize, va: u64) -> Option<String> {
+        self.card.heap_there(object, va)
     }
 
     pub(crate) fn line(&self) -> String {

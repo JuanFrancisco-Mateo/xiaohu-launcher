@@ -7,6 +7,9 @@
 //!
 //! Before 24H2 Windows can have them too, where its developer mode is on, if it is asked before the first device ([`ask_windows`]).
 //!
+//! What a card shows without Resizable BAR is not enough for all of it, but it is for what the engine writes all the time and never says it is done with: the
+//! constants, and the heap in which the card counts what is to be drawn. `XIAOHU_NATIVE_PC_NOREBAR_WINDOW=1` puts that there ([`window`]). Off until measured.
+//!
 //! `XIAOHU_NATIVE_PC_RENDER_GPU_UPLOAD=0` does as if Windows had none, to try this on a card that has both.
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -59,6 +62,11 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 static MAKES: OnceLock<CreateHeap> = OnceLock::new();
 /// How much of it there is, asked again while the game runs ([`left`]).
 static ASKS: OnceLock<Query> = OnceLock::new();
+
+/// The same two where all goes by copies, for one heap in what the driver shows ([`window`]). (Not [`MAKES`]: who finds that takes all heaps from there.)
+static WINDOW: OnceLock<(CreateHeap, Query)> = OnceLock::new();
+/// So much of what the driver shows stays free: it has things of its own there, and so have other programs.
+const SPARE: u64 = 32 << 20;
 
 #[cfg(test)]
 pub(crate) fn asked() -> bool {
@@ -193,6 +201,52 @@ pub(super) fn left(device: &ID3D12Device) -> Option<(u64, u64)> {
     (unsafe { ASKS.get()?(device.as_raw(), &mut all, &mut free) } == 0).then_some((all, free))
 }
 
+/// `XIAOHU_NATIVE_PC_NOREBAR_WINDOW=1`, on a card that is not known to crawl over what the processor wrote in place.
+pub(super) fn window_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_NOREBAR_WINDOW")) && !super::crawl::by_copies()
+}
+
+fn finds_room(free: u64, bytes: u64) -> bool {
+    free >= bytes.saturating_add(SPARE)
+}
+
+/// Whether the driver shows only a small non-Resizable-BAR window (256 MiB or less).
+pub(super) fn is_small_window(all: u64) -> bool {
+    !enough(all)
+}
+
+/// Whether `bytes` find room in what NVIDIA's driver shows the processor, however little that is: how much it shows, and how much of it is free. From here on
+/// [`in_window`] makes heaps there.
+pub(super) fn window(device: &ID3D12Device, bytes: u64) -> Result<(u64, u64), String> {
+    if super::card::maker().is_some_and(|maker| maker != NVIDIA) {
+        return Err("the card is not NVIDIA's".into());
+    }
+    let driver = Driver::load().map_err(|e| e.0)?;
+    // SAFETY: as in [`seen`].
+    let both: (CreateHeap, Query) = unsafe { (driver.get(CREATE_HEAP).map_err(|e| e.0)?, driver.get(QUERY).map_err(|e| e.0)?) };
+    let _ = WINDOW.set(both);
+    let (all, free) = window_left(device).ok_or("the driver does not say how much it shows")?;
+    if !finds_room(free, bytes) {
+        return Err(format!("{} MiB of {} are free, and {} and {} to spare are needed", free >> 20, all >> 20, bytes >> 20, SPARE >> 20));
+    }
+    Ok((all, free))
+}
+
+/// As [`left`], for [`window`].
+pub(super) fn window_left(device: &ID3D12Device) -> Option<(u64, u64)> {
+    let &(_, query) = WINDOW.get()?;
+    let (mut all, mut free) = (0, 0);
+    // SAFETY: as in [`seen`].
+    (unsafe { query(device.as_raw(), &mut all, &mut free) } == 0).then_some((all, free))
+}
+
+/// A heap there. (Behind [`window`].)
+pub(super) fn in_window(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D12Heap, String> {
+    let &(makes, _) = WINDOW.get().ok_or("nobody asked the driver for it")?;
+    by_driver(device, desc, makes)
+}
+
 /// A heap for buffers in memory of the card's that the processor writes in place: `desc` is one of Windows' own kind. Where there is none it is ordinary
 /// memory, which the card reads over the bus.
 pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D12Heap, String> {
@@ -209,6 +263,10 @@ pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D
         unsafe { device.CreateHeap(&desc, &mut heap) }.map_err(crate::d3d::err("a heap of ordinary memory"))?;
         return heap.ok_or_else(|| "no heap of ordinary memory".into());
     };
+    by_driver(device, desc, *makes)
+}
+
+fn by_driver(device: &ID3D12Device, desc: &D3D12_HEAP_DESC, makes: CreateHeap) -> Result<ID3D12Heap, String> {
     let properties = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_CUSTOM,
         CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
@@ -243,6 +301,13 @@ mod tests {
     #[test]
     fn as_much_as_without_resizable_bar_is_too_little() {
         assert_eq!([0, 256 << 20, (256 << 20) + 1, 12 << 30].map(enough), [false, false, true, true]);
+    }
+
+    #[test]
+    fn the_window_of_an_old_bar_has_room_for_what_the_engine_only_writes() {
+        // (120 MiB of the frames' data; a card without Resizable BAR shows some 200 to 256.)
+        assert_eq!([256, 214, 152, 151, 0].map(|free| finds_room(free << 20, 120 << 20)), [true, true, true, false, false]);
+        assert_eq!([0, 256 << 20, (256 << 20) + 1].map(is_small_window), [true, true, false]);
     }
 
     /// (Passes by on a card without it.)

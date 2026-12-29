@@ -463,12 +463,13 @@ pub(super) fn waits(frame: u64) {
 
 /// What was counted since the last line; none if there was nothing, or the wait is not ours.
 pub(super) fn line() -> Option<String> {
+    let active = super::reflex::ours() && super::reflex::lead_waits(super::hold::on(), super::reflex::ours_generates());
     if lead_depth::on() {
-        return lead_depth::line().filter(|_| super::reflex::ours() && !super::hold::on());
+        return lead_depth::line().filter(|_| active);
     }
     let [frames, worked, stood, waited, leads, late, held, ours] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
     let each = |us: u64| us as f64 / 1000.0 / frames.max(1) as f64;
-    (frames > 0 && super::reflex::ours() && !super::hold::on()).then(|| {
+    (frames > 0 && active).then(|| {
         format!(
             "lead: {frames} frames; in each the card worked {:.1} ms and stood {:.2}, its tick waited {:.1} ms and began {:.1} ms before the card was through with the one before, and {:.1} ms before it was through with its own; that may be {} times what lies between two frames, which kept the lead from growing after {held}",
             each(worked),

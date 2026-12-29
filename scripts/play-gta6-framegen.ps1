@@ -8,10 +8,10 @@
 #        2 Series X 1440p, no frame generation
 #        3 Series S 1080p + frame generation 2x (Recommended, default)
 #        4 Series X 1440p + frame generation 2x (same as mode 1)
-#        5 EXTREME: Series S 1080p + frame generation 2x + uncapped FPS + big pools
-#        6 EXTREME: Series X 1440p + frame generation 2x + uncapped FPS + big pools
+#        5 EXTREME: Series S 1080p + frame generation 2x + no frame-rate limit
+#        6 EXTREME: Series X 1440p + frame generation 2x + no frame-rate limit
 #        7 LOW SPEC (8 GB cards): Series S 1080p + frame generation 2x + the 8 GB profile
-#          (less texture memory, a little softer; it turns itself on anyway on a card under 10 GB)
+#          (a card under 10 GB has that profile by itself: mode 3 is the same there)
 #        9 Series X 1080p + frame generation 2x (Series X detail at 1920x1080 output)
 # Render scale (DLSS and FSR): -RenderScale medium|high (or GTA6_RENDER_SCALE=medium|high|0.33..1.0).
 #   medium = 0.58 (Recommended, default); high = 0.75 (sharper, slower with ray tracing on).
@@ -825,9 +825,9 @@ if ($Ram16) {
         '2' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value }; $what = 'Series X 2560x1440, no frame generation' }
         '3' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series S 1080p, frame generation 2x (Recommended, default)' }
         '4' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 2560x1440, frame generation 2x (same as mode 1)' }
-        '5' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S 1080p, frame generation 2x, no cap, big pools' }
-        '6' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, frame generation 2x, no cap, big pools' }
-        '7' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Card8GB = $true }; $what = 'LOW SPEC: Series S 1080p, frame generation 2x, the 8 GB profile (less texture memory)' }
+        '5' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S 1080p, frame generation 2x, no frame-rate limit' }
+        '6' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, frame generation 2x, no frame-rate limit' }
+        '7' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Card8GB = $true }; $what = 'LOW SPEC: Series S 1080p, frame generation 2x, the 8 GB profile (less of the card''s memory)' }
         '9' { $opts = @{ Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 1920x1080, frame generation 2x (Series X detail at 1080p)' }
     }
 }

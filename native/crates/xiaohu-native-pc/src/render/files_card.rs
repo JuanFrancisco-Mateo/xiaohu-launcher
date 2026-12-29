@@ -1032,6 +1032,31 @@ impl Card {
         Ok(Some((heap, Place { kind, heap: n, at, bytes })))
     }
 
+    /// For the report of a lost card that could not read `va`: the heap Windows means by `object`, and what lies in it. Nobody says where the card has a
+    /// heap for textures alone. If it begins on a multiple of its size, `va` is so far in it; what lies there then, before and behind that is told.
+    pub(super) fn heap_there(&self, object: usize, va: u64) -> Option<String> {
+        // (Nobody waits for a lock when everything has stopped.)
+        let heaps = self.heaps.try_lock().ok()?;
+        let h = heaps.iter().flatten().flatten().find(|h| super::careful::is_same(&h.heap, object))?;
+        let at = va % h.bytes.max(1);
+        let mut text = format!("a heap for pictures, {} bytes, {} held, {} pieces in it{}; by its size at {at}", h.bytes, h.used, h.of.len(), if h.beside { ", beside the card" } else { "" });
+        let one = |found: Option<(&u64, &(u64, Weak<Tex>))>| found.map(|(from, (bytes, tex))| (*from, *bytes, tex.upgrade()));
+        let last = one(h.of.range(..=at).next_back());
+        let before = last.as_ref().and_then(|(from, ..)| one(h.of.range(..*from).next_back()));
+        let behind = one(h.of.range(at + 1..).next());
+        // (The last who has a texture gives its place back, for which the books have to be free.)
+        drop(heaps);
+        for (what, found) in [("there or before", last), ("before that", before), ("behind", behind)] {
+            let Some((from, bytes, tex)) = found else { continue };
+            text += &format!("; {what}: {bytes} bytes at {from}");
+            if let Some(tex) = tex {
+                let d = &tex.desc;
+                text += &format!(", {} x {} x {} of kind {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0);
+            }
+        }
+        Some(text)
+    }
+
     /// Empty heaps go, on Wine too.
     #[cfg(test)]
     pub(super) fn heaps_go(&self) {
@@ -1389,7 +1414,8 @@ impl Card {
         let given = guard::given(room);
         self.given.store(given, Relaxed);
         let room = limit::of(given);
-        let floor = SHORT.max(self.want_free.load(Relaxed));
+        let fg_floor = SHORT.saturating_add(guard::fg_room_unallocated()).min(room / 2);
+        let floor = SHORT.max(self.want_free.load(Relaxed)).max(fg_floor);
         let free = room.saturating_sub(used);
         self.short.store(guard::is_short(free, floor, self.short.load(Relaxed)) || super::unseen::is_in_the_way(), Relaxed);
         self.rank_early.store(

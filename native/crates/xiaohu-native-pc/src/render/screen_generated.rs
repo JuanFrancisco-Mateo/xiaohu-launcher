@@ -141,6 +141,9 @@ impl Generated {
     pub(super) fn lets_go(&mut self) -> bool {
         let was = self.feature.is_some() || !self.pictures.is_empty();
         (self.feature, self.pictures, self.earlier) = (None, Vec::new(), None);
+        if was {
+            super::super::guard::set_fg_live(false);
+        }
         was
     }
 
@@ -311,6 +314,7 @@ impl State {
                 (g.pictures, g.feature, g.refused) = (Vec::new(), None, None);
                 generate::refused(false);
                 generate::let_go();
+                super::super::guard::set_fg_live(false);
             } else {
                 g.pictures.retain(|p| p.of.2 == each);
             }
@@ -407,8 +411,17 @@ impl State {
             self.generated.copying = fg_times::Part::new("a frame's copies and icons", &self.device, &self.queue).ok();
         }
         let begun = self.generated.copying.as_mut().and_then(|part| part.begins(&list));
-        // SAFETY: an open list of ours; the engine's picture is at home and kept with the list.
-        let worked = unsafe { super::super::neural::over(&self.device, &list, &of.picture.resource, bright_white, &mut self.air.all[n].keeps) };
+        let allow_neural = super::super::neural::asked();
+        if allow_neural {
+            // SAFETY: an open direct list; the engine's picture rests at home and lives until the list has run.
+            unsafe { super::super::layouts::lay_open(&list, of.picture, true) };
+        }
+        // SAFETY: an open list of ours; the engine's picture is at home (or opened to COMMON above) and kept with the list.
+        let worked = unsafe { super::super::neural::over(&self.device, &list, &of.picture.resource, bright_white, allow_neural, &mut self.air.all[n].keeps) };
+        if allow_neural {
+            // SAFETY: as above.
+            unsafe { super::super::layouts::lay_open(&list, of.picture, false) };
+        }
         // (Neural rendering's has the format of the engine's, or a kin the card copies.)
         let copies: Vec<_> = std::iter::once((worked.as_ref().map_or(&of.picture.resource, |w| &w.0), &pictures.real)).chain(of.over.map(|o| &o.0.resource).zip(pictures.over.as_ref())).collect();
         let into: Vec<_> = copies.iter().map(|&(_, to)| to).collect();
@@ -603,6 +616,7 @@ impl State {
             of: key,
         });
         self.generated.pictures.push(made.clone());
+        super::super::guard::set_fg_live(true);
         Ok(made)
     }
 

@@ -938,13 +938,13 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let now = clean_in.then(Instant::now);
     let gap_reset = now.is_some_and(|t| history_gap_reset(asked.last_dispatch, t));
     let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
-    let part = quality(render[0] as f32 / output[0].max(1) as f32);
+    // (By the largest picture the engine asks for, which it is made for: where the size wanders it is not made anew with each step that crosses, and a small first
+    // picture does not make another step of it.)
+    let part = quality(asked.most[0].max(render[0]) as f32 / output[0].max(1) as f32);
     let raw_model = MODEL.load(Relaxed);
     let defaulted = raw_model == OURS;
     let rule = default_rule();
-    // (By the largest picture the engine asks for: where the size wanders, DLSS is not made anew with each step it crosses.)
-    let step = if rule == DefaultRule::Measured { quality(asked.most[0].max(render[0]) as f32 / output[0].max(1) as f32) } else { part };
-    let wished = wished_of(raw_model, step, dlss_tier(), rule);
+    let wished = wished_of(raw_model, part, dlss_tier(), rule);
     let fits = |f: &Feature, model: u32| f.model == model && f.output == output && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure);
     if !asked.feature.as_ref().is_some_and(|f| fits(f, wished) && (f.part == part || !defaulted || matches!(rule, DefaultRule::Legacy | DefaultRule::Measured))) {
         leave(asked.feature.take());

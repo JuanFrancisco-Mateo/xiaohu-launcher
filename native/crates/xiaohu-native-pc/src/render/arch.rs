@@ -139,6 +139,11 @@ pub(super) fn classify_dlss_tier(vendor_id: u32, device_id: u32, description: &s
     DlssTier::Other
 }
 
+/// By its name alone: an RTX 40 or 50, or one of the same make for work.
+pub(super) fn is_rtx_40_or_50(name: &str) -> bool {
+    matches!(classify_dlss_tier(0, 0, name), DlssTier::Ada | DlssTier::Blackwell)
+}
+
 pub(super) fn classify_adapter_description(description: &str) -> Arch {
     let upper = description.to_ascii_uppercase();
     let has_ada = upper

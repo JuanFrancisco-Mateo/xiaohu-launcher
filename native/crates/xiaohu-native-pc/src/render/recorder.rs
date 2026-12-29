@@ -27,6 +27,7 @@ use windows::core::Interface;
 use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
 use super::card::Radeon;
+use super::careful::{self, Part};
 use super::fast::{Map, Rows};
 use super::kept::Kept;
 use super::clock;
@@ -372,7 +373,7 @@ impl Renderer {
             ],
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE, asked_for("XIAOHU_NATIVE_PC_TABLE_PIECES")),
             short: Short::default(),
-            nothing: Mapped::new(device, NOTHING)?,
+            nothing: nothing(device, careful::on(Part::Nothing))?,
             kept: Kept::new(space.clone()),
             rays: Rays::new(device, space.mapper())?,
             estimate: Estimate::default(),
@@ -690,6 +691,52 @@ fn gathers_in_turn() -> bool {
     *ON.get_or_init(|| super::filling::amds_compiler() && crate::system::ram::on("XIAOHU_NATIVE_RADEON_GATHERS"))
 }
 
+/// What stands for constants and raw bytes nobody bound. (`without_end`: [`nothing_without_end`]. Where that cannot be had it is as on every other card: it
+/// stops no start.)
+fn nothing(device: &ID3D12Device, without_end: bool) -> Result<Mapped, String> {
+    if without_end {
+        match nothing_without_end(device) {
+            Ok(made) => return Ok(made),
+            Err(why) => tracing::warn!("PC renderer: what nobody bound has {} KiB as on other cards: {why}", NOTHING >> 10),
+        }
+    }
+    Mapped::new(device, NOTHING)
+}
+
+/// In place of [`NOTHING`] with [`Part::Nothing`]: addresses for all that 32 bits reach, and no memory. What is read there is nought, and what is written
+/// is lost, as in the windows ([`super::space`]) where nothing lies.
+fn nothing_without_end(device: &ID3D12Device) -> Result<Mapped, String> {
+    const BYTES: u64 = 4 << 30;
+    let desc = super::space::buffer_desc(BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let mut resource: Option<ID3D12Resource> = None;
+    // SAFETY: a plain creation.
+    unsafe { device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource) }.map_err(err("addresses with nothing behind them"))?;
+    let resource = resource.ok_or("no addresses with nothing behind them")?;
+    // SAFETY: a plain query.
+    let va = unsafe { resource.GetGPUVirtualAddress() };
+    careful::lies(va, BYTES, careful::NOTHING, 0);
+    Ok(Mapped { resource, va, cpu: 0, bytes: BYTES, short: 0 })
+}
+
+/// So many programs that shade hits run beside each other at the most with [`Part::Hits`]. (The engine has some hundreds in a row, with no wait between them.)
+const HITS_TOGETHER: u32 = 16;
+
+/// The programs of that row, by what the engine calls them.
+fn shades_hits(title: &str) -> bool {
+    title == super::light::SHADES_HITS || title == "CS_DummyResolve"
+}
+
+/// Whether a dispatch waits for all before it, and how many that shade hits have run since the last such wait. `shades`: it is one; `run`: how many had, 0
+/// where the one before was none.
+fn turn_of_hits(shades: bool, run: u32) -> (bool, u32) {
+    match (shades, run) {
+        (false, 0) => (false, 0),
+        (false, _) => (true, 0),
+        (true, 0 | HITS_TOGETHER) => (true, 1),
+        (true, _) => (false, run + 1),
+    }
+}
+
 /// Where a table's entry leads.
 #[derive(Clone, Copy, Debug)]
 struct Cell {
@@ -873,6 +920,8 @@ pub(crate) struct Recorder {
     last_view: Option<(u64, BufferView)>,
     /// Words gathered for a table before they are copied into the tables' buffer.
     word_scratch: Vec<u32>,
+    /// See [`turn_of_hits`].
+    hits: u32,
 }
 
 /// Where the program of an object is kept in [`Recorder::program_cache`]. (`XIAOHU_NATIVE_PC_MORE_PROGRAMS=0`: in 16 places, as before.)
@@ -962,6 +1011,7 @@ impl Recorder {
             skin: None,
             last_view: None,
             word_scratch: Vec::new(),
+            hits: 0,
         })
     }
 
@@ -1214,7 +1264,7 @@ impl Recorder {
         if !unsafe { self.begin() } {
             return false;
         }
-        textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
+        textures.iter().for_each(|t| self.tracker.open(t));
         // (Libraries of others want the driver's list.)
         self.without_scribe();
         self.mark(clock::ASIDE, || "lists of our own".into());
@@ -1617,6 +1667,11 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
+            if indirect.is_some() && self.hashes()[0].is_some_and(|h| super::gi_pace::skip_check(h, r.space.frames())) {
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (GI check pace)", None, None, None);
+                return;
+            }
             let list = self.list();
             if clock::running().is_some() {
                 if clock::by_pass() {
@@ -1651,6 +1706,13 @@ impl Recorder {
             let gathers = gathers(self.hashes()[0], gathers_in_turn());
             if gathers {
                 self.tracker.memory();
+            }
+            if careful::on(Part::Hits) {
+                let (waits, run) = turn_of_hits(self.program.as_ref().is_some_and(|(_, p)| shades_hits(p.title)), self.hits);
+                self.hits = run;
+                if waits {
+                    self.tracker.memory();
+                }
             }
             // (Only lists for a compute queue ever owe something.)
             if self.tracker.owes() {
@@ -2903,6 +2965,12 @@ impl Recorder {
                 if let Some(to) = words.get_mut(i as usize) {
                     *to = word;
                 }
+            }
+            if n == 1
+                && let Some(hash) = self.hashes()[0]
+                && let Some(cells) = super::gi_pace::cells_for(hash, r.space.frames())
+            {
+                super::gi_pace::apply_budget(hash, cells, &w.from, &mut words);
             }
             let words = &words[..(w.count as usize).min(64)];
             match w.at {

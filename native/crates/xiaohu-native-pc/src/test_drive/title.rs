@@ -37,6 +37,8 @@ const SET_INVINCIBLE: Native = native(0x3C1_4370, 0x3BD9_0347_5A3C_78C9);
 const SET_CAN_BE_DAMAGED: Native = native(0x3C1_3310, 0x46F1_79E0_F2F9_2ADD);
 /// `(player)`
 const CLEAR_WANTED: Native = native(0x44F_D1D0, 0x39D4_C7A1_A4BE_6172);
+/// `(player, level, 0, bool, bool)`: by how scripts call it, not proven. Only looked at when a scene asks for the police ([`has_police`]).
+pub(super) const SET_WANTED: Native = native(0x450_7EF0, 0x9204_68BD_6B92_B932);
 /// `(vector, float *height, vector *normal) -> bool`
 const GROUND: Native = native(0x3E8_5910, 0x9CE6_1954_D5D6_3565);
 /// `() -> hours`, and minutes: of the title's calendar.
@@ -174,6 +176,15 @@ pub(super) unsafe fn missing(base: usize) -> Option<String> {
         return Some(format!("title+{:#x} is not the native it should be", other.at));
     }
     (code(FIND_KIND, FIND_KIND_CODE.len()) != FIND_KIND_CODE).then(|| format!("title+{FIND_KIND:#x} is not the search for a weather it should be"))
+}
+
+/// Whether the native that sends the police is the one it should be.
+///
+/// # Safety
+/// As for [`missing`].
+pub(super) unsafe fn has_police(base: usize) -> bool {
+    // SAFETY: code of the mapped program.
+    SET_WANTED.is_itself(unsafe { std::slice::from_raw_parts((base + SET_WANTED.at) as *const u8, HANDLER) })
 }
 
 impl Title {

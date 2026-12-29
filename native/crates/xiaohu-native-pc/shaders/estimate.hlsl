@@ -3,6 +3,7 @@
 //
 //   dxc -HV 2018 -T cs_6_6 -E <entry> -Fo estimate_<entry>.dxil estimate.hlsl
 //   (corner: vs_6_6, mirror: ps_6_6)
+//   (raise_shared: until it is compiled its file is empty, and its switch does nothing)
 #define RS "RootConstants(num32BitConstants=6, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE))," \
            "DescriptorTable(UAV(u0, flags=DESCRIPTORS_VOLATILE)), UAV(u1), UAV(u2)"
 #define CX 64
@@ -504,6 +505,115 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     // Nothing of what the program left: it is the sky's light where it is true, and else blocks of what its memory held.
     light[p] = pack(found);
+}
+
+// `raise` with its dear part shared by the four pixels of a quad that lie at one depth: the points are ten pixels and more apart, so what they hold
+// differs next to nothing from one pixel to the next. Where an edge runs through the quad each pixel has its own, as in `raise`. The work is dealt out
+// evenly: a list of the places to work out first, then all threads take from it; pixels that only waited for a neighbour would cost the same as before.
+#define WIDE 16
+#define QUADS (WIDE / 2)
+// Four pixels are at one depth if they differ by no more than this (1/z, which is even across a flat surface).
+static const float ONE_DEPTH = 0.02;
+groupshared uint places;
+groupshared uint place_at[WIDE * WIDE];
+groupshared bool as_one[QUADS * QUADS];
+groupshared float4 around_r[WIDE * WIDE];
+groupshared float4 around_g[WIDE * WIDE];
+groupshared float4 around_b[WIDE * WIDE];
+groupshared float opens[WIDE * WIDE];
+
+float3 facing(int2 p, float2 size, float3 c) {
+    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
+    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    return dot(n, c) > 0.0 ? -n : n;
+}
+
+[RootSignature(RS)]
+[numthreads(WIDE, WIDE, 1)]
+void raise_shared(uint3 group : SV_GroupID, uint3 at : SV_DispatchThreadID, uint3 part : SV_GroupThreadID, uint one : SV_GroupIndex) {
+    float2 size = float2(width, height);
+    int2 corner = int2(group.xy) * WIDE;
+    // Preserve the title's light until a keep and gather have executed. (No way out in front of the barriers.)
+    bool ready = cells[CELLS].a != 0.0 && points[POINTS_READY].x != 0.0;
+    // (Above 0 `other` is the light of rooms as Classic has it: no shade in creases, less of the mean.)
+    float creases = other > 0.0 ? 0.0 : strength;
+    if (one == 0) places = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (one < QUADS * QUADS) {
+        uint2 q = uint2(one % QUADS, one / QUADS) * 2;
+        float most = 0.0, least = 1e9;
+        for (uint i = 0; i < 4; i++) {
+            float d = depth.Load(int3(min(corner + int2(q) + int2(i & 1, i >> 1), int2(size) - 1), 0));
+            most = max(most, d);
+            least = min(least, d);
+        }
+        bool same = most - least <= ONE_DEPTH * most;
+        as_one[one] = same;
+        uint count = same ? 1 : 4, first;
+        InterlockedAdd(places, count, first);
+        for (uint k = 0; k < count; k++) place_at[first + k] = (q.y + (k >> 1)) * WIDE + q.x + (k & 1);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (one < places) {
+        uint to = place_at[one];
+        int2 p = corner + int2(to % WIDE, to / WIDE);
+        float3 c = seen(p, size);
+        float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
+        float open = 1.0;
+        float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
+        if (creases > 0.0 && px >= 1.5 && c.z < 400.0) {
+            float3 n = facing(p, size, c);
+            float hidden = 0.0;
+            const int N = 12;
+            for (int i = 0; i < N; i++) {
+                float a = i * 2.399963 + noise * 6.2831853;
+                float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
+                float3 v = seen(p + int2(round(o)), size) - c;
+                float vv = dot(v, v);
+                float over = dot(v, n) - 0.004 * c.z - 0.005;
+                hidden += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            }
+            open = saturate(1.0 - creases * 2.0 * hidden / N);
+        }
+        float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
+        int2 g0 = int2(floor(g));
+        float2 f = g - float2(g0);
+        float4 sr = 0, sg = 0, sb = 0;
+        float sum = 0;
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+            float4 zs = points[OTHER_Z + q.y * PX + q.x];
+            float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+            // The point's own surface, then the others of its tile, where it has them.
+            for (uint j = 0; j < 4; j++) {
+                if (j > 0 && zs[j] <= 0.0) continue;
+                float w = (b.x * b.y + 1e-3) * at_depth(zs[j], c.z);
+                uint from = (q.y * PX + q.x) * 3 + (j > 0 ? OTHERS + (j - 1) * PX * PY * 3 : 0);
+                sr += w * points[from];
+                sg += w * points[from + 1];
+                sb += w * points[from + 2];
+                sum += w;
+            }
+        }
+        around_r[to] = sr / sum;
+        around_g[to] = sg / sum;
+        around_b[to] = sb / sum;
+        opens[to] = open;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!ready || at.x >= width || at.y >= height) return;
+    int2 p = int2(at.xy);
+    float3 n = facing(p, size, seen(p, size));
+    uint2 mine = as_one[part.y / 2 * QUADS + part.x / 2] ? part.xy / 2 * 2 : part.xy;
+    uint of = mine.y * WIDE + mine.x;
+    float4 sr = around_r[of], sg = around_g[of], sb = around_b[of];
+    float3 all = float3(sr.w, sg.w, sb.w);
+    float3 found = clamp(all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)), 0.2 * all, 2.5 * all);
+    found = (lerp(found, cells[CELLS].rgb, other > 0.0 ? 0.2 : MEAN_SHARE) + evenly()) * level * opens[of];
+    light[p] = pack((isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0));
 }
 
 // The same light everywhere, whatever there is.

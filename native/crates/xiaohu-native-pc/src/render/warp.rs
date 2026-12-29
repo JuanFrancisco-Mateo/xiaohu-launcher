@@ -510,9 +510,12 @@ impl Warp {
 
     /// The picture the engine shows, turned: another one that is shown in its place, at home. None: it is shown as it is. `keeps` stays until the list has
     /// run.
-    pub(super) fn shows(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, picture: Picture, keeps: &mut Keeps) -> Option<ID3D12Resource> {
+    pub(super) fn shows(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, picture: Picture, allow: bool, keeps: &mut Keeps) -> Option<ID3D12Resource> {
         if !wanted() {
             (self.made, self.shown) = (None, None);
+            return None;
+        }
+        if !allow {
             return None;
         }
         let Some((inputs, view)) = generate::take().and_then(|i| i.view.map(|view| (i, view))) else {
@@ -545,6 +548,7 @@ impl Warp {
 
     /// The same for a picture Streamline makes others of, about the eye: with what Streamline has to be told of the turn. `window`: the size of its buffers,
     /// which the picture has to fill.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn before_streamline(
         &mut self,
         device: &ID3D12Device,
@@ -552,10 +556,14 @@ impl Warp {
         picture: Picture,
         inputs: Option<&Inputs>,
         window: [u32; 2],
+        allow: bool,
         keeps: &mut Keeps,
     ) -> Option<(ID3D12Resource, Field)> {
         if !wanted() || !tuning().generated || !tells(tuning().field, arch()) || picture.size != window {
             self.aside();
+            return None;
+        }
+        if !allow {
             return None;
         }
         let Some((inputs, view)) = inputs.and_then(|i| i.view.as_ref().map(|view| (i, view))) else {

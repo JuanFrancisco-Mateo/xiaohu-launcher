@@ -166,6 +166,10 @@ Xiaohu builds on other people's work. Thank you to:
   with the PC plugged in, and which question tells it (`Get-EffectivePowerMode` in `scripts/launch-checks.ps1`, our own code).
 - **JuanFrancisco-Mateo** (pull request 13, GPL-3.0): `XIAOHU_PRESET_SETTINGS`, so a graphics preset's own picture settings stand in place of the player's saved ones for that run while leaving the saved files untouched (`crates/xiaohu-hle/src/title_presets.rs`, `crates/xiaohu-hle/src/settings.rs`).
 - **JuanFrancisco-Mateo** (pull request 14, GPL-3.0): exposing Console and the 16 GB RAM profile as F1 and launcher Settings rows and wiring `XIAOHU_CONSOLE` into `resolve_play_console`.
+- **AryanPatelx** (pull request 15, GPL-3.0-or-later): VISE in the Native engine for players who have it and ask for it: begun without its
+  controller library, with a profile for Native's program, and the game's input held back while its menu is open
+  (`native/crates/xiaohu-native-pc/src/vise.rs`, `native/crates/xiaohu-native-input/src/vise_input.rs`; joined with our own work).
+- **VISE** (VI Script Extender) by letilav0 (letilav0/VISE, MIT): the script extender itself. It is not part of Xiaohu; players install it themselves.
 - NVIDIA DLSS, frame generation, Reflex and Streamline; AMD FSR; Intel XeSS: upscaling and frame generation.
 - Tracy and PresentMon: measuring frame times.
 

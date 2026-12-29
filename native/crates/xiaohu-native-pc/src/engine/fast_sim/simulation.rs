@@ -3,6 +3,7 @@ mod transforms;
 mod updates;
 
 use crate::engine::fast_sim::{Call, Plan, same};
+use crate::engine::parts::WORLD_JOBS;
 use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -39,7 +40,8 @@ static TITLE: OnceLock<Simulation> = OnceLock::new();
 unsafe extern "win64" fn visit(context: usize, node: *const u8) {
     let title = TITLE.get().unwrap();
     unsafe {
-        for offset in [0x18, 0x1c] {
+        let ahead: &[usize] = if WORLD_JOBS.works() { &[0x18, 0x1c] } else { &[] };
+        for &offset in ahead {
             let link = node.add(offset).cast::<u32>().read_unaligned();
             let index = link & 0x7fff_ffff;
             if index != 0 {

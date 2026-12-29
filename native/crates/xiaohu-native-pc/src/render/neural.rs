@@ -64,6 +64,11 @@ pub(crate) fn ask_part(part: f32) {
     PART.store(part.clamp(0.25, 1.0).to_bits(), Relaxed);
 }
 
+/// Whether neural rendering is asked for just now.
+pub(super) fn asked() -> bool {
+    ASKED.load(Relaxed)
+}
+
 /// The model has worked since it was switched on.
 static WORKED: AtomicBool = AtomicBool::new(false);
 
@@ -729,6 +734,7 @@ pub(super) unsafe fn over(
     list: &ID3D12GraphicsCommandList7,
     picture: &ID3D12Resource,
     white: Option<f32>,
+    allow: bool,
     keeps: &mut Vec<Box<dyn Any + Send>>,
 ) -> Option<(ID3D12Resource, DXGI_FORMAT)> {
     let mut s = held(&SESSION);
@@ -740,6 +746,9 @@ pub(super) unsafe fn over(
             s.told = Told { last: String::new(), waits: None };
             tracing::info!("neural rendering: switched off");
         }
+        return None;
+    }
+    if !allow {
         return None;
     }
     let inputs = held(&WAY).ran.take();

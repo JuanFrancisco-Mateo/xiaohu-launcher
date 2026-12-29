@@ -205,10 +205,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         // SHARPENER, TEXTURE LOD BIAS; the base's own beside the Xiaohu Native row
         // nearest them.
         &[
-            ("look.section.presets", &["+picture_preset"]),
+            ("look.section.presets", &["+picture_preset", "+fps60", "+optimised"]),
             (
                 "look.section.output",
-                &["resolution", "*console", "+aspect_ratio", "+ultrawide", "+ultrawide_scale", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "frame_warp", "frame_warp_reach", "+adapter"],
+                &["resolution", "*console", "+aspect_ratio", "+ultrawide", "+ultrawide_scale", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "+reflex_own_lead", "frame_warp", "frame_warp_reach", "+adapter"],
             ),
             ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
             ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance", "car_detail_distance"]),
@@ -263,7 +263,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_keep_full", "stay_under_screen", "quicker_controls", "neural_forecast", "+fg_backend", "+fsr4_int8", "+cutscene_gate", "+movie_gate"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_keep_full", "+fg_room", "stay_under_screen", "quicker_controls", "neural_forecast", "+fg_backend", "+fsr4_int8", "+cutscene_gate", "+movie_gate"]),
         ],
     ),
     (
@@ -900,8 +900,8 @@ fn tabs(s: &State) -> Vec<Tab> {
                 section.items.retain(|i|match *i {
                     Item::Opt(o)=>simple(s.opts[o].def.key)&&!unused(s,&s.opts[o]),
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
-                        "picture_preset"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"shadow_lift"
-                        |"fg_keep_full"
+                        "picture_preset"|"fps60"|"optimised"|"reflex_own_lead"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"shadow_lift"
+                        |"fg_keep_full"|"fg_room"
                         // The menu's own layout: never only in Expert, or a column with its
                         // switch out of reach leaves no way back (anth_iv, 12-17).
                         |"menu_key"|"menu_layout"|"menu_graphs"),
@@ -1939,6 +1939,7 @@ fn suggested_tier(height: u32, budget: u64) -> &'static str {
         0..=4 => "low",
         5..=7 => "medium",
         12.. if height >= 1440 => "veryhigh",
+        12.. => "high",
         8.. if height > 1080 => "high",
         _ => "medium",
     }
@@ -2980,6 +2981,9 @@ fn view(s: &State) -> View {
             }
             if let Some(note) = waiting(s, i) {
                 notes = vec![t(note).to_owned()];
+            }
+            if o.key == "ray_tracing" && crate::render::rays_are_on_trial() {
+                notes.push(t("look.start.ray_tracing.experimental").to_owned());
             }
             (
                 super::extra::words(o.key, "label").to_owned(),

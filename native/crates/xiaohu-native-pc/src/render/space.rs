@@ -47,6 +47,7 @@ use windows::core::{HSTRING, Interface};
 
 use super::cached::Cached;
 use super::card;
+use super::careful;
 use super::cvv;
 use super::files;
 use super::files_card::Stretches;
@@ -170,6 +171,28 @@ fn dealt_from(maker: Option<u32>, said: Option<&str>) -> u64 {
 /// Empty heaps of `each` bytes above the reserve, regardless of their age.
 fn excess_heaps(empty: usize, each: u64) -> usize {
     empty.saturating_sub((SPARE / each) as usize)
+}
+
+/// Empty heaps that stay in any case where what is free in the others counts, too.
+const SPARE_LEAST: u64 = 8 << 20;
+
+/// The same where `holes`, the bytes free in heaps something lies in, are part of the reserve: a granule goes into any heap. In every log there were 48
+/// empty heaps beside 50 to 500 MiB of such holes. (No less than [`SPARE`] stays free in all, which is more than [`LOW`], so none is made again for it.)
+fn excess_beside(empty: usize, each: u64, holes: u64) -> usize {
+    empty.saturating_sub(SPARE.saturating_sub(holes).max(SPARE_LEAST).div_ceil(each) as usize)
+}
+
+/// `XIAOHU_NATIVE_FIXED_ROOM_SMALL=1` (off by itself until a run has shown it): what is set aside once for good on the card is as large as was ever used of
+/// it, and half as much again or more, and empty heaps for buffers do not stay where others have room.
+pub(super) fn small_rooms() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FIXED_ROOM_SMALL");
+        if on {
+            tracing::info!("PC renderer: the rooms set aside for tables, copies of constants and materials are small (XIAOHU_NATIVE_FIXED_ROOM_SMALL=1)");
+        }
+        on
+    })
 }
 
 /// On a Radeon empty heaps go back to the card only when less than this is free of what Windows gives us: more than what makes a card short of memory, or
@@ -479,6 +502,8 @@ pub(crate) struct Space {
     mapper: Arc<Mapper>,
     /// The processor cannot write the card's memory in place: what it writes goes by copies ([`Mapper::carry`]).
     copies: bool,
+    /// But the part of the frames' data that the engine only writes is to lie where the driver shows some of the card's memory ([`cvv::window`]).
+    window: bool,
     /// How large the heaps are whose granules are dealt out ([`dealt_from`]).
     dealt: u64,
     /// Somebody is in [`Space::work`], and is to look at the books.
@@ -784,6 +809,7 @@ impl Space {
             }),
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
+            window: copies && cvv::window_wanted(),
             dealt,
             worker: AtomicBool::new(false),
             called: Condvar::new(),
@@ -1120,6 +1146,7 @@ impl Space {
         let _ = unsafe { resource.SetName(&HSTRING::from(format!("window {:#x} -{earlier}", at * STEP))) };
         // SAFETY: a plain query.
         let va = unsafe { resource.GetGPUVirtualAddress() };
+        careful::lies(va, 2 * STEP, careful::WINDOW, at * STEP);
         Ok(cell.get_or_init(|| Window { resource, va }))
     }
 
@@ -1420,6 +1447,7 @@ impl Space {
         let (resource, flags) = made(both).or_else(|_| made(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))?;
         // SAFETY: a plain query.
         let va = unsafe { resource.GetGPUVirtualAddress() };
+        careful::lies(va, to - from, careful::SHOWN, from);
         Ok(Shown {
             resource,
             va,
@@ -1721,6 +1749,9 @@ impl Space {
         let (mut going, mut spared) = (Vec::new(), Vec::new());
         // (Counted once: there are thousands of heaps, and hundreds can run empty in one frame.)
         let mut empty = None;
+        // (On a Radeon that keeps them they go only when somebody needs them, as before.)
+        let small = small_rooms() && !keeps_heaps();
+        let mut holes = 0;
         while let Some(&(since, n, at)) = b.empty.front()
             && (since + KEPT <= now || most != 0 && card::is_done_with(at))
         {
@@ -1729,8 +1760,13 @@ impl Space {
             if !idle(&b.heaps[n as usize]) || b.empty.iter().any(|e| e.1 == n) {
                 continue;
             }
-            let empty = empty.get_or_insert_with(|| b.heaps.iter().filter(|t| idle(t)).count());
-            if excess_heaps(*empty, self.dealt) == 0 || going.len() >= most {
+            let empty = empty.get_or_insert_with(|| {
+                let empty = b.heaps.iter().filter(|t| idle(t)).count();
+                holes = (b.free.len() as u64 * GRANULE).saturating_sub(empty as u64 * self.dealt);
+                empty
+            });
+            let excess = if small { excess_beside(*empty, self.dealt, holes) } else { excess_heaps(*empty, self.dealt) };
+            if excess == 0 || going.len() >= most {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
@@ -2265,7 +2301,86 @@ impl Space {
                 return Ok((vec![(card + own, self.heap(card + own)?)], card + own));
             }
         }
+        if card != 0
+            && self.window
+            && let Some(first) = self.in_window(card, own)
+        {
+            return Ok((vec![(card, first)], card));
+        }
         Ok((vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)], 0))
+    }
+
+    /// Without Resizable BAR: memory of the card's in the little that NVIDIA's driver shows the processor, with ordinary memory behind it. `None`: there is no
+    /// room, or no such place, and all of it is ordinary memory as before.
+    fn in_window(&self, card: u64, own: u64) -> Option<Heap> {
+        const TRIES: usize = 8;
+        let (all, before) = cvv::window(&self.device, card)
+            .inspect_err(|why| tracing::info!("PC renderer: the frames' data: none of it in what the driver shows of the card's memory: {why}"))
+            .ok()?;
+        // (There is room for one at a time. So each goes before the next is made, and something small keeps its place, or the next would come there again.)
+        let (mut kept, mut found, mut last) = (Vec::new(), None, 0);
+        for _ in 0..TRIES {
+            let free = Holes::new();
+            let first = match self.heap_of(card, UPLOAD, D3D12_HEAP_FLAG_NONE) {
+                Ok(first) => first,
+                Err(why) => {
+                    tracing::info!("PC renderer: the frames' data: the driver gives none of what it shows of the card's memory: {why}");
+                    break;
+                }
+            };
+            let fits = ordinary_at(first.cpu + card as usize, own as usize);
+            drop(free);
+            if fits {
+                // (It counts with the heaps, as the block that is one does.)
+                let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
+                self.counts.heaps_most.fetch_max(now, Relaxed);
+                found = Some(first);
+                break;
+            }
+            let at = first.cpu;
+            drop(first);
+            self.counts.heaps.fetch_sub(card, Relaxed);
+            if std::mem::replace(&mut last, at) == at {
+                // (Addresses the driver has set aside for itself: ours cannot hold the place there, and every other one would come there too.)
+                tracing::info!("PC renderer: the frames' data: the driver has only the one place for it, {at:#x}, and something lies behind");
+                break;
+            }
+            // SAFETY: addresses nobody has are reserved, or nothing happens.
+            kept.push(unsafe { VirtualAlloc(Some(at as *const _), GRANULE as usize, MEM_RESERVE, PAGE_NOACCESS) });
+        }
+        for at in kept.iter().filter(|at| !at.is_null()) {
+            // SAFETY: what was reserved above.
+            let _ = unsafe { VirtualFree(*at, 0, MEM_RELEASE) };
+        }
+        let after = cvv::window_left(&self.device).map(|(_, free)| free);
+        tracing::info!(
+            "PC renderer: the frames' data: {} MiB in what the driver shows of the card's memory ({} MiB; {} free before, {} after), {} places tried in vain",
+            if found.is_some() { card >> 20 } else { 0 },
+            all >> 20,
+            before >> 20,
+            after.unwrap_or(0) >> 20,
+            kept.len()
+        );
+        let spilled = found.is_some() && after.is_none_or(|after| !landed_in_window(before, after, card));
+        if spilled {
+            if cvv::is_small_window(all) {
+                tracing::warn!("PC renderer: the driver put the frames' data somewhere else than in what it shows: falling back to ordinary memory");
+                if let Some(first) = found.take() {
+                    let ordinary = first.cpu + card as usize;
+                    drop(first);
+                    // SAFETY: `ordinary_at` reserved and committed `own` bytes at `ordinary` above.
+                    let _ = unsafe { VirtualFree(ordinary as *mut _, 0, MEM_RELEASE) };
+                    self.counts.heaps.fetch_sub(card + own, Relaxed);
+                }
+            } else {
+                tracing::warn!("PC renderer: the driver put the frames' data somewhere else than in what it shows: the card may read it over the bus");
+            }
+        }
+        if found.is_some() {
+            // (The card now reads what the processor wrote in place, so the crawling guard watches it too.)
+            super::crawl::chosen(true);
+        }
+        found
     }
 
     /// Memory the processor writes in place: the card's, or where that cannot be, ordinary memory that the card reads over the bus.
@@ -2298,7 +2413,8 @@ impl Space {
         // SAFETY: plain creations; the whole heap as one buffer gives the processor's address of it, mapped for good.
         unsafe {
             let heap = if properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD {
-                cvv::heap(&self.device, &desc)?
+                // (Where all goes by copies only [`Self::in_window`] asks for this kind.)
+                if self.copies { cvv::in_window(&self.device, &desc)? } else { cvv::heap(&self.device, &desc)? }
             } else {
                 let mut heap: Option<ID3D12Heap> = None;
                 self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
@@ -2311,6 +2427,7 @@ impl Space {
                 .CreatePlacedResource(&heap, 0, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
                 .map_err(err("a heap's buffer"))?;
             let whole = whole.ok_or("no buffer over the heap")?;
+            careful::lies(whole.GetGPUVirtualAddress(), bytes, careful::DATA, 0);
             let mut cpu = std::ptr::null_mut();
             if properties.Type != D3D12_HEAP_TYPE_DEFAULT {
                 whole.Map(0, None, Some(&mut cpu)).map_err(err("a heap's mapping"))?;
@@ -2473,6 +2590,11 @@ impl Space {
             + &if self.copies { format!(", {} of their writes from other memory; {} MiB beside the card in place of its own", c.from_elsewhere.load(Relaxed), mib(&c.beside)) } else { String::new() }
             + &cvv::left(&self.device).map_or_else(String::new, |(all, free)| format!("; NVIDIA's driver shows the processor {} MiB of the card's memory, {} of them free", all >> 20, free >> 20))
     }
+}
+
+/// Whether the driver actually placed `card` bytes inside the CPU-visible window (at least half of `card` came off the free count).
+fn landed_in_window(before: u64, after: u64, card: u64) -> bool {
+    before.saturating_sub(after) >= card / 2
 }
 
 /// Ordinary memory of nought at this very address, for good. `false`: something lies there.
@@ -2852,6 +2974,44 @@ mod tests {
         println!("{}", space.line());
     }
 
+    #[test]
+    fn a_spilled_window_heap_is_told_from_one_that_landed() {
+        let card = 120 << 20;
+        assert!(landed_in_window(214 << 20, 94 << 20, card));
+        assert!(landed_in_window(214 << 20, 154 << 20, card));
+        assert!(!landed_in_window(214 << 20, 155 << 20, card));
+        assert!(!landed_in_window(214 << 20, 214 << 20, card));
+        assert!(!landed_in_window(100 << 20, 150 << 20, card));
+    }
+
+    /// (Passes by where the driver shows nothing, or too little.)
+    #[test]
+    fn without_resizable_bar_what_the_engine_only_writes_lies_in_the_drivers_window() {
+        let Some(gpu) = Gpu::get() else { return };
+        // (As large as in play. A small one goes into addresses the driver has set aside for itself, and nothing of ours can lie behind it there.)
+        let (frames, len, read) = (3u64 << 34, 2020 * GRANULE, 1920 * GRANULE);
+        if let Err(why) = cvv::window(&gpu.device, read) {
+            return println!("none here: {why}");
+        }
+        let mut space = Space::by_copies(&gpu.device).expect("the space");
+        space.window = true;
+        let cpu = space.arena(frames, len, GRANULE, read).expect("the arena");
+        assert_eq!(space.arena.get().map(|a| a.on_card), Some(read), "no such place was found");
+        assert_eq!(space.bytes_on_card(), read, "and the rest is counted as the PC's");
+        for at in [8, read - 8, read + 8, len - 8] {
+            // SAFETY: inside the block, which is mapped for good.
+            unsafe {
+                ((cpu + at as usize) as *mut u64).write_volatile(at ^ 0x55);
+                // (Of the first part the engine never says it is done with it.)
+                assert_eq!(space.written_back(cpu + at as usize, 8), at >= read);
+            }
+            let (window, place) = space.place(frames + at).expect("a window");
+            assert_eq!(gpu.read_buffer(window, place, 8), (at ^ 0x55).to_le_bytes(), "the frames' data at {at:#x}");
+        }
+        println!("{}", space.line());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
     /// There the processor reads the engine's own bytes, which the copies were made of.
     #[test]
     fn without_resizable_bar_a_buffer_is_read_in_the_titles_memory() {
@@ -2877,7 +3037,8 @@ mod tests {
         // SAFETY: inside the mapping.
         unsafe { (near.cpu as *mut u32).add(5).write_volatile(77) };
         assert_eq!(gpu.read_buffer(&near.resource, 20, 4), 77u32.to_le_bytes());
-        let (frames, len, read) = (3u64 << 34, 300 * GRANULE, 200 * GRANULE);
+        // (As large as in play. A small one goes into addresses the driver has set aside for itself, and nothing of ours can lie behind it there.)
+        let (frames, len, read) = (3u64 << 34, 2020 * GRANULE, 1920 * GRANULE);
         let cpu = space.arena(frames, len, GRANULE, read).expect("the arena");
         for at in [8, read - 8, read + 8, len - 8] {
             // SAFETY: inside the block, which is mapped for good.
@@ -3072,6 +3233,22 @@ mod tests {
         assert_eq!(excess_heaps(empty - returned + 1, HEAP), 1);
         assert_eq!(returned as u64 * HEAP, 48 << 20);
         assert_eq!((empty - returned) as u64 * HEAP, 48 << 20);
+    }
+
+    #[test]
+    fn what_is_free_in_used_heaps_is_part_of_the_reserve() {
+        let mib = |n: u64| n << 20;
+        // Without holes it is as before; with many a few stay.
+        assert_eq!([HEAP, HEAP_ELSEWHERE].map(|each| excess_beside(50, each, 0)), [HEAP, HEAP_ELSEWHERE].map(|each| excess_heaps(50, each)));
+        assert_eq!([20, 40, 46, 500].map(|holes| excess_beside(48, HEAP, mib(holes))), [20, 40, 40, 40]);
+        assert_eq!(excess_beside(12, HEAP_ELSEWHERE, mib(46)), 10);
+        assert_eq!(excess_beside(5, HEAP, mib(500)), 0);
+        for (each, holes) in [HEAP, HEAP_ELSEWHERE].into_iter().flat_map(|each| (0..200).map(move |n| (each, mib(n)))) {
+            // What stays is never so little that heaps are made ahead again, and then nothing more goes.
+            let stay = 200 - excess_beside(200, each, holes);
+            assert!(stay as u64 * each + holes >= SPARE && SPARE > LOW as u64 * GRANULE);
+            assert_eq!(excess_beside(stay, each, holes), 0);
+        }
     }
 
     #[test]

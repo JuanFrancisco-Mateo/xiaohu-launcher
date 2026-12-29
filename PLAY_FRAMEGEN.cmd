@@ -59,9 +59,9 @@ echo   2. Series X 1440p, no frame gen
 if "%XIAOHU_AUTO_PROFILE%"=="1" echo   3. Series S 1080p + frame gen
 if not "%XIAOHU_AUTO_PROFILE%"=="1" echo   3. Series S 1080p + frame gen                  (Recommended, default)
 echo   4. Series X 1440p + frame gen                  (same as mode 1)
-echo   5. EXTREME Series S 1080p: frame gen + uncapped FPS + big pools
-echo   6. EXTREME Series X 1440p: frame gen + uncapped FPS + big pools
-echo   7. LOW SPEC (8 GB cards): Series S 1080p + frame gen, less texture memory
+echo   5. EXTREME Series S 1080p: frame gen + no frame-rate limit
+echo   6. EXTREME Series X 1440p: frame gen + no frame-rate limit
+echo   7. LOW SPEC (8 GB cards): Series S 1080p + frame gen (same as mode 3 on cards under 10 GB)
 echo   8. 16 GB RAM PCs: Series S 1080p, no frame gen, lower memory caps (same as PLAY_16GB.cmd)
 echo   9. Series X 1080p + frame gen: Series X detail at 1920x1080
 echo   P. Prepare shaders now (optional, ahead of time; does not start the game)

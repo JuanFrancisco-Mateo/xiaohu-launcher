@@ -5,9 +5,13 @@
 //! with it waits many times too long at the rate a PC really has. Without a limit they hear 60 now, the fastest of the title's
 //! own modes. A limit that is set is told as it is, and the rate itself stays what the player chose.
 //!
+//! That is still wrong where a limit above 60 is set and the PC draws fewer: a script that is told 120 where 60 are drawn waits twice as long. With
+//! `XIAOHU_NATIVE_SCRIPT_RATE_REAL=1` or `XIAOHU_NATIVE_OVER_60=1` (off by itself) it hears then how many there really are ([`crate::render::frames::real_rate`]), never more than
+//! the limit. Up to a limit of 60, as on a console, nothing changes.
+//!
 //! The finding is in `CREDITS.md`. Read again in the title here; the code is our own.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use xiaohu_native_loader::DetourError;
 
@@ -47,21 +51,40 @@ static SITES: [Site; 2] = [
 const HIGHEST: i32 = 300;
 /// The fastest of the title's own modes.
 const FASTEST: i32 = 60;
+/// Scripts hear the real rate where the limit is above [`FASTEST`].
+const REAL: &str = "XIAOHU_NATIVE_SCRIPT_RATE_REAL";
+/// Fewer than that nobody is told: the console's slowest mode is 30, and a wait of no frames would be none.
+const FEWEST: i32 = 20;
 
 static TITLES: AtomicUsize = AtomicUsize::new(0);
+static FOLLOWS: AtomicBool = AtomicBool::new(false);
+/// How often scripts asked, and what they heard last.
+static ASKED: AtomicU32 = AtomicU32::new(0);
+static HEARD: AtomicI32 = AtomicI32::new(0);
+
+pub(super) fn so_far() -> (u32, i32) {
+    (ASKED.load(Relaxed), HEARD.load(Relaxed))
+}
 
 fn told(asked: i32) -> i32 {
     if asked > HIGHEST { FASTEST } else { asked }
 }
 
+/// The same where scripts hear how many frames there really are. (None: not known yet, before the world is there. Then the fastest of the title's own.)
+fn told_real(asked: i32, real: Option<i32>) -> i32 {
+    if asked <= FASTEST { asked } else { real.map_or(FASTEST, |real| real.clamp(FEWEST, asked)) }
+}
+
 /// # Safety
 /// [`TITLES`] is the title's function.
 unsafe extern "system" fn rate() -> i32 {
-    static SAID: AtomicBool = AtomicBool::new(false);
     // SAFETY: the function this stands in for: it takes nothing and answers a number.
     let asked = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn() -> i32>(TITLES.load(Relaxed))() };
-    let told = told(asked);
-    if !SAID.swap(true, Relaxed) {
+    let told = if FOLLOWS.load(Relaxed) { told_real(asked, crate::render::frames::real_rate()) } else { told(asked) };
+    ASKED.fetch_add(1, Relaxed);
+    // (It may go up and down all through the game.)
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if HEARD.swap(told, Relaxed) != told && SAID.fetch_add(1, Relaxed) < 30 {
         tracing::info!("the engine: a script asked for the frame rate and was told {told}; the title runs for {asked}");
     }
     told
@@ -71,6 +94,11 @@ unsafe extern "system" fn rate() -> i32 {
 /// [`Mend::place`].
 unsafe fn place(base: usize) -> Result<(), DetourError> {
     TITLES.store(base.wrapping_add(RATE), Relaxed);
+    if super::for_over_60(REAL) {
+        crate::render::frames::follow_real_rate();
+        FOLLOWS.store(true, Relaxed);
+        tracing::info!("the engine: where the limit is above {FASTEST}, scripts are told how many frames there really are ({REAL}=1)");
+    }
     // SAFETY: a direct call, just compared, of a function with the signature of ours.
     unsafe { xiaohu_native_loader::call_site(base.wrapping_add(ASKS), &ASKS_CODE, rate as *const () as usize) }
 }
@@ -89,6 +117,18 @@ mod tests {
     #[test]
     fn a_limit_is_told_as_it_is() {
         assert_eq!([0, 30, 40, 60, 120, 300, 1000].map(told), [0, 30, 40, 60, 120, 300, 60]);
+    }
+
+    #[test]
+    fn a_limit_above_the_consoles_is_told_as_what_the_card_draws() {
+        // As on a console: as before, whatever is drawn.
+        assert_eq!([0, 20, 30, 40, 48, 60].map(|asked| told_real(asked, Some(35))), [0, 20, 30, 40, 48, 60]);
+        // Above that what there is, never more than the limit, and without a limit too.
+        assert_eq!([72, 120, 144, 300, 1000].map(|asked| told_real(asked, Some(118))), [72, 118, 118, 118, 118]);
+        assert_eq!([72, 120, 1000].map(|asked| told_real(asked, Some(50))), [50; 3]);
+        assert_eq!(told_real(120, Some(3)), FEWEST);
+        // Not known yet.
+        assert_eq!([30, 120, 1000].map(|asked| told_real(asked, None)), [30, 60, 60]);
     }
 
     /// The command's own instructions, with another rate behind them.

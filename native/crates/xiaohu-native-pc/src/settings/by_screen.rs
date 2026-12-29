@@ -1,5 +1,6 @@
 //! The most frames a second where the player chose no number: by the screen (`XIAOHU_NATIVE_FRAME_RATE_BY_SCREEN=0`: the engine's own 30 everywhere;
-//! `=old`: the 4.1.0 rule of 30 below 75 Hz and at most 60 from 75 Hz on; `=120`: up to 120).
+//! `=old`: the 4.1.0 rule of 30 below 75 Hz and at most 60 from 75 Hz on; `=120`: up to 120, which `XIAOHU_NATIVE_OVER_60=1` asks for as well,
+//! together with what the engine needs for it).
 //! From Classic's `settings/by_screen.rs` (GPL-3.0-or-later), and the same rule.
 //!
 //! The engine keeps to 30 by itself, on every card. From 60 Hz on the limit is the screen's rate divided by the pictures there are to each frame,
@@ -119,8 +120,13 @@ fn parse_rule(raw: Option<&str>) -> Rule {
     }
 }
 
+/// The switch's own word goes first.
+fn rule_with(raw: Option<&str>, over_60: bool) -> Rule {
+    if over_60 && raw.is_none_or(|v| v.trim().is_empty()) { Rule::High } else { parse_rule(raw) }
+}
+
 fn rule() -> Rule {
-    parse_rule(std::env::var("XIAOHU_NATIVE_FRAME_RATE_BY_SCREEN").ok().as_deref())
+    rule_with(std::env::var("XIAOHU_NATIVE_FRAME_RATE_BY_SCREEN").ok().as_deref(), crate::engine::over_60())
 }
 
 /// What an option nobody chose anything for is to be by this rule.
@@ -251,6 +257,8 @@ mod tests {
                 .map(parse_rule),
             [Rule::Screen, Rule::Screen, Rule::Screen, Rule::Off, Rule::Off, Rule::Old, Rule::Old, Rule::Old, Rule::High, Rule::Screen]
         );
+        assert_eq!([None, Some(" "), Some("0"), Some("1")].map(|raw| rule_with(raw, true)), [Rule::High, Rule::High, Rule::Off, Rule::Screen]);
+        assert_eq!([None, Some("120")].map(|raw| rule_with(raw, false)), [Rule::Screen, Rule::High]);
     }
 
     #[test]

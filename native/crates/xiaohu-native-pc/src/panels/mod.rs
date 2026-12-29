@@ -189,6 +189,11 @@ pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
     if ANY.load(Acquire) { lock(&PANES).clone() } else { Vec::new() }
 }
 
+/// Before the settings in this file are read: what the menu keeps that counts for them.
+pub fn before_settings(settings: &std::path::Path) {
+    f1::before_settings(settings);
+}
+
 /// The menu reads what the player chose in it. (`settings`: the file they are in, which has been read.)
 pub fn load(settings: std::path::PathBuf) {
     f1::load(settings);

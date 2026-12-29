@@ -37,12 +37,15 @@ pub(crate) enum Layout {
     Depth,
     /// Depth that is tested against and may be read by shaders at the same time.
     DepthRead,
+    /// At home in `COMMON` for a pass outside the direct queue's own layouts ([`Tex::near`]).
+    Open,
 }
 
 impl Layout {
-    fn api(self) -> D3D12_BARRIER_LAYOUT {
+    fn api(self, near: bool) -> D3D12_BARRIER_LAYOUT {
         match self {
-            Layout::Home => D3D12_BARRIER_LAYOUT_COMMON,
+            Layout::Home if near => D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+            Layout::Home | Layout::Open => D3D12_BARRIER_LAYOUT_COMMON,
             Layout::Written => D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
             Layout::Target => D3D12_BARRIER_LAYOUT_RENDER_TARGET,
             Layout::Depth => D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
@@ -54,7 +57,7 @@ impl Layout {
     fn uses(self) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
         match self {
             // (Read by anybody, and copied from and into.)
-            Layout::Home => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON),
+            Layout::Home | Layout::Open => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON),
             Layout::Written => (
                 D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0),
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
@@ -177,6 +180,7 @@ struct Change {
     /// The texture's ([`Tex::id`]).
     id: u32,
     resource: usize,
+    near: bool,
     /// What shaders write in place of each of its planes (0: the texture has none such).
     twins: [usize; 2],
     /// The levels and slices there are.
@@ -232,15 +236,15 @@ impl Pending {
 }
 
 /// One texture barrier.
-fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>) -> D3D12_TEXTURE_BARRIER {
+fn barrier(resource: usize, near: bool, from: Layout, to: Layout, range: Option<Range>) -> D3D12_TEXTURE_BARRIER {
     let ((before, wrote), (after, does)) = (from.uses(), to.uses());
     D3D12_TEXTURE_BARRIER {
         SyncBefore: before,
         SyncAfter: after,
         AccessBefore: wrote,
         AccessAfter: does,
-        LayoutBefore: from.api(),
-        LayoutAfter: to.api(),
+        LayoutBefore: from.api(near),
+        LayoutAfter: to.api(near),
         // SAFETY: the texture's own pointer, which its state keeps alive; it is only lent (nothing counts it).
         pResource: unsafe { std::mem::transmute::<usize, std::mem::ManuallyDrop<Option<ID3D12Resource>>>(resource) },
         Subresources: range.map_or(D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() }, Range::api),
@@ -325,12 +329,26 @@ fn hand_over(list: &ID3D12GraphicsCommandList7, c: &Change) {
     }
 }
 
+/// Moves a texture that rests in the direct queue's own layout into `COMMON` (`open`) and back, in a list without a [`Tracker`].
+///
+/// # Safety
+/// `list` is open on a direct queue, and `tex` rests at home and lives until `list` has run.
+pub(super) unsafe fn lay_open(list: &ID3D12GraphicsCommandList7, tex: &Tex, open: bool) {
+    if !tex.near {
+        return;
+    }
+    let (from, to) = if open { (Layout::Home, Layout::Open) } else { (Layout::Open, Layout::Home) };
+    let b = [barrier(windows::core::Interface::as_raw(&tex.resource) as usize, true, from, to, None)];
+    put(list, &Waits::default(), &mut Vec::new(), &b);
+}
+
 impl Change {
     fn new(tex: &Tex, from: Layout, to: Layout, range: Option<Range>) -> Change {
         let [mips, slices, _] = shape(tex);
         Change {
             id: tex.id,
             resource: windows::core::Interface::as_raw(&tex.resource) as usize,
+            near: tex.near,
             twins: tex.twins().map(|t| t.map_or(0, |t| windows::core::Interface::as_raw(t) as usize)),
             of: [mips, slices],
             from,
@@ -360,7 +378,7 @@ impl Change {
     fn of_twins(&self, from: Layout, to: Layout) -> impl Iterator<Item = D3D12_TEXTURE_BARRIER> {
         let (twins, of, parts) = (self.twins, self.range, self.parts());
         (parts.planes[0]..parts.planes[0] + parts.planes[1])
-            .map(move |plane| barrier(twins[plane as usize], from, to, of.map(|r| Range { planes: [0, 1], ..r })))
+            .map(move |plane| barrier(twins[plane as usize], false, from, to, of.map(|r| Range { planes: [0, 1], ..r })))
     }
 
     /// Whether the two have a subresource in common (of the same texture).
@@ -412,7 +430,7 @@ impl Tracker {
         let [mips, slices, _] = shape(&state.tex);
         let mut each = range.each(mips, slices);
         let Some(first) = each.next() else { return };
-        state.wrote |= range.each(mips, slices).any(|i| to(i) != Layout::Home);
+        state.wrote |= range.each(mips, slices).any(|i| !matches!(to(i), Layout::Home | Layout::Open));
         let (from, target) = (state.now[first], to(first));
         let alike = each.all(|i| state.now[i] == from && to(i) == target);
         if alike {
@@ -540,6 +558,21 @@ impl Tracker {
         if let Some(state) = self.states.get_mut(&tex.id) {
             Self::turn(&mut self.pending, &mut self.waits, state, range, |_| Layout::Home);
         }
+    }
+
+    /// As [`Self::visit`], and into `COMMON` where the texture rests in the direct queue's own layout ([`Tex::near`]), for a library of another's.
+    pub(crate) fn open(&mut self, tex: &Arc<Tex>) {
+        if !tex.near {
+            self.visit(tex, Range::whole(tex));
+            return;
+        }
+        tex.touch();
+        if self.owed {
+            self.writes(None);
+        }
+        self.entry(tex);
+        let state = self.states.get_mut(&tex.id).expect("just there");
+        Self::turn(&mut self.pending, &mut self.waits, state, Range::whole(tex), |_| Layout::Open);
     }
 
     /// What was at home for a command goes back to what the engine said.
@@ -735,19 +768,19 @@ impl Tracker {
             after.clear();
             for c in of {
                 if !c.hands_over() {
-                    before.push(barrier(c.resource, c.from, c.to, c.range));
+                    before.push(barrier(c.resource, c.near, c.from, c.to, c.range));
                     continue;
                 }
                 match (c.from, c.to) {
                     (Layout::Written, to) => {
                         before.extend(c.of_twins(Layout::Written, Layout::Home));
                         if to != Layout::Home {
-                            after.push(barrier(c.resource, Layout::Home, to, c.range));
+                            after.push(barrier(c.resource, c.near, Layout::Home, to, c.range));
                         }
                     }
                     (from, _) => {
                         if from != Layout::Home {
-                            before.push(barrier(c.resource, from, Layout::Home, c.range));
+                            before.push(barrier(c.resource, c.near, from, Layout::Home, c.range));
                         }
                         after.extend(c.of_twins(Layout::Home, Layout::Written));
                     }
@@ -796,8 +829,8 @@ mod tests {
     #[test]
     fn on_a_compute_queue_no_stage_that_draws_is_waited_for() {
         for (from, to) in [(Layout::Home, Layout::Written), (Layout::Written, Layout::Home)] {
-            let asked = barrier(0, from, to, None);
-            let mut b = [barrier(0, from, to, None)];
+            let asked = barrier(0, false, from, to, None);
+            let mut b = [barrier(0, false, from, to, None)];
             for_compute(&mut b);
             let [b] = b;
             for (asked, is, layout) in [(asked.SyncBefore, b.SyncBefore, from), (asked.SyncAfter, b.SyncAfter, to)] {
@@ -1039,7 +1072,7 @@ mod tests {
     /// On a card with little memory a depth texture gets its twins as shaders are first to write it, which can be behind a change that still waits.
     #[test]
     fn a_change_that_waits_learns_of_twins_made_meanwhile() {
-        let change = |twins, from, to| Change { id: 1, resource: 0x10, twins, of: [1, 1], from, to, range: None, anew: false };
+        let change = |twins, from, to| Change { id: 1, resource: 0x10, near: false, twins, of: [1, 1], from, to, range: None, anew: false };
         for (first, then) in [(Layout::Home, Layout::Written), (Layout::Depth, Layout::Written)] {
             let mut waits = Pending::default();
             assert!(!waits.push(change([0; 2], Layout::Target, first)));
@@ -1055,7 +1088,7 @@ mod tests {
     #[test]
     fn a_compute_queue_is_told_of_its_own_stage_alone() {
         for (from, to) in [(Layout::Home, Layout::Written), (Layout::Written, Layout::Home), (Layout::Written, Layout::Written)] {
-            let mut all = [barrier(0, from, to, None)];
+            let mut all = [barrier(0, false, from, to, None)];
             for_compute(&mut all);
             for (sync, is) in [(all[0].SyncBefore, from), (all[0].SyncAfter, to)] {
                 let wanted = match is {
@@ -1064,7 +1097,7 @@ mod tests {
                 };
                 assert_eq!(sync.0, wanted, "{is:?}");
             }
-            assert_eq!((all[0].LayoutBefore, all[0].LayoutAfter), (from.api(), to.api()));
+            assert_eq!((all[0].LayoutBefore, all[0].LayoutAfter), (from.api(false), to.api(false)));
         }
     }
 
@@ -1463,6 +1496,46 @@ mod tests {
         for y in [0, 63] {
             assert_eq!((row(0, y), row(1, y), row(2, y), row(3, y)), (depth(3), depth(254), vec![7; 64], vec![0x85; 64]), "row {y}");
         }
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn near_textures_rest_in_direct_queue_common_and_open_into_common() {
+        assert_eq!(Layout::Home.api(false), D3D12_BARRIER_LAYOUT_COMMON);
+        assert_eq!(Layout::Home.api(true), D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON);
+        assert_eq!(Layout::Open.api(true), D3D12_BARRIER_LAYOUT_COMMON);
+        let rest = barrier(0, true, Layout::Target, Layout::Home, None);
+        assert_eq!((rest.LayoutBefore, rest.LayoutAfter), (D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON));
+        let open = barrier(0, true, Layout::Home, Layout::Open, None);
+        assert_eq!((open.LayoutBefore, open.LayoutAfter), (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON, D3D12_BARRIER_LAYOUT_COMMON));
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures").on_one_queue(true);
+        let (target, depth, plain) = (texture(&textures, 1, 1, 28, TARGET), texture(&textures, 1, 1, 45, DEPTH), texture(&textures, 1, 1, 28, UNORDERED));
+        assert_eq!((target.near, depth.near, plain.near), (true, true, false));
+        let mut ro = Tracker::default();
+        ro.enter(false);
+        ro.open(&target);
+        assert!(!ro.states.get(&target.id).expect("opened").wrote);
+        let work = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let mut t = Tracker::default();
+        t.enter(false);
+        gpu.run(|l| {
+            // SAFETY: a buffer of ours that outlives the run.
+            unsafe { l.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: work.GetGPUVirtualAddress(), Value: 1 }, None) };
+            t.bind(&[Bound { tex: target.clone(), range: Range::whole(&target), layout: Layout::Target }, Bound { tex: depth.clone(), range: Range::whole(&depth), layout: Layout::Depth }]);
+            t.emit(l);
+            t.open(&target);
+            t.emit(l);
+            t.after_visit(&target, Range::whole(&target));
+            t.leave();
+            t.emit(l);
+            // SAFETY: direct queue list; target rests at home.
+            unsafe {
+                lay_open(l, &target, true);
+                lay_open(l, &target, false);
+            }
+        });
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }

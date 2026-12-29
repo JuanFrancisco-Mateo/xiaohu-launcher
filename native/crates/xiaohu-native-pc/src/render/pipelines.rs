@@ -104,7 +104,7 @@ pub struct Made {
     /// For [`Self::wait`]: whether there is the one or the other. Whoever takes the state away holds this meanwhile.
     done: Mutex<bool>,
     told: Condvar,
-    /// How urgently it was asked for: [`NOT_ASKED`], [`AHEAD`] or [`NOW`]; [`BEGUN`] from the time on that a thread makes it.
+    /// How urgently it was asked for: [`NOT_ASKED`], [`AHEAD`], [`BESIDE`] or [`NOW`]; [`BEGUN`] from the time on that a thread makes it.
     asked: AtomicU8,
     /// What its state is made of. None: there will be none.
     recipe: Option<Recipe>,
@@ -129,8 +129,9 @@ struct State {
 
 const NOT_ASKED: u8 = 0;
 const AHEAD: u8 = 1;
-const NOW: u8 = 2;
-const BEGUN: u8 = 3;
+const BESIDE: u8 = 2;
+const NOW: u8 = 3;
+const BEGUN: u8 = 4;
 /// What the driver is at for longer than this no draw waits for any more: every frame would, for as long as draws wait.
 const STUCK: Duration = Duration::from_secs(30);
 /// What the driver refuses after more than this is not tried again. (It takes a few seconds at most; one that took minutes took all of the PC's memory.)
@@ -306,13 +307,15 @@ impl Made {
         self.told.notify_all();
     }
 
-    /// For one thread alone: whether it is to make it now. (It stands in two queues when it was asked for ahead of its time first.)
+    /// For one thread alone: whether it is to make it now, and at which urgency it was queued. (It stands in two queues when it was asked for ahead of its time first.)
+    fn begin_as(&self) -> Option<u8> {
+        let was = self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | BESIDE | NOW).then_some(BEGUN)).ok()?;
+        self.since.store(clock(), Ordering::Release);
+        Some(was)
+    }
+
     fn begin(&self) -> bool {
-        let begins = self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | NOW).then_some(BEGUN)).is_ok();
-        if begins {
-            self.since.store(clock(), Ordering::Release);
-        }
-        begins
+        self.begin_as().is_some()
     }
 
     /// The driver has been at it for so long that it may never be done with it. Then what it is.
@@ -560,6 +563,15 @@ impl Pipelines {
 
     /// [`Self::prepare`] for one that is kept on disk and that nobody asked for yet. Whether it was one. (What it is made of is put together once for both.)
     pub(super) fn prepare_kept(&self, of: &Pipeline, quad: bool) -> bool {
+        self.prepare_kept_as(of, quad, AHEAD)
+    }
+
+    /// As [`Self::prepare_kept`], for a mid-play neighbour prefetch: stays on the background queue but counts as fresh for [`FRESH`] so eviction does not drop it at once.
+    pub(super) fn prepare_beside(&self, of: &Pipeline, quad: bool) -> bool {
+        self.prepare_kept_as(of, quad, BESIDE)
+    }
+
+    fn prepare_kept_as(&self, of: &Pipeline, quad: bool, urgency: u8) -> bool {
         let s = &*self.shared;
         let quad = quad && of.compute.is_none();
         let key = key(of, quad);
@@ -578,7 +590,7 @@ impl Pipelines {
         let kept = recipe.code(&s.pack, s.broken.get()).is_ok_and(|(_, _, name, _)| recipe.missing(name, compiled, s.finished.get(), s.broken.get()) == Missing::Nothing);
         if kept {
             lock(&s.all).entry(key).or_insert(made);
-            drop(s.ask(of, quad, AHEAD));
+            drop(s.ask(of, quad, urgency));
         }
         kept
     }
@@ -729,6 +741,14 @@ impl Pipelines {
         let mut of: Vec<(u32, Name)> = lock(&self.shared.there).iter().map(|m| (m.last.load(Ordering::Relaxed), m.name)).filter(|(last, _)| *last >= turn.max(1)).collect();
         of.sort_by_key(|(last, _)| std::cmp::Reverse(*last));
         of.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// As [`Self::wanted_since`], returning `None` if `there` is currently locked (non-blocking for clean shutdown).
+    pub(crate) fn try_wanted_since(&self, turn: u32) -> Option<Vec<Name>> {
+        let there = self.shared.there.try_lock().ok()?;
+        let mut of: Vec<(u32, Name)> = there.iter().map(|m| (m.last.load(Ordering::Relaxed), m.name)).filter(|(last, _)| *last >= turn.max(1)).collect();
+        of.sort_by_key(|(last, _)| std::cmp::Reverse(*last));
+        Some(of.into_iter().map(|(_, name)| name).collect())
     }
 
     /// What is kept on disk, in words.
@@ -965,8 +985,9 @@ impl Shared {
     }
 
     fn make_one(&self, made: &Arc<Made>) {
-        let now = made.asked.load(Ordering::Acquire) == NOW;
-        let Some(recipe) = made.recipe.as_ref().filter(|_| made.begin()) else { return };
+        let Some(recipe) = made.recipe.as_ref() else { return };
+        let Some(was) = made.begin_as() else { return };
+        let now = was == NOW;
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
         let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get());
@@ -1019,7 +1040,7 @@ impl Shared {
         }
         let there = result.is_ok();
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
-        made.finish(result, !now);
+        made.finish(result, was == AHEAD);
         if there {
             lock(&self.there).push(made.clone());
         }
@@ -1787,6 +1808,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn neighbour_prefetches_stay_fresh_and_upgrade_to_now() {
+        let made = Made::refused("test".into(), 0);
+        made.asked.store(BESIDE, Ordering::Release);
+        assert_eq!(made.begin_as(), Some(BESIDE));
+        assert_eq!(made.begin_as(), None);
+        // A draw arriving before a worker begins upgrades BESIDE to NOW.
+        made.asked.store(BESIDE, Ordering::Release);
+        made.asked.fetch_max(NOW, Ordering::AcqRel);
+        assert_eq!(made.begin_as(), Some(NOW));
+        let startup = |u: u8| u == AHEAD;
+        assert!(!is_fresh(startup(AHEAD), Duration::ZERO));
+        assert!(is_fresh(startup(BESIDE), Duration::ZERO) && !is_fresh(startup(BESIDE), FRESH));
+        assert!(is_fresh(startup(NOW), Duration::ZERO));
+    }
+
+    #[test]
     fn some_of_amds_cards_go_without_the_pass_for_glass() {
         let of = |hash| [Some(Radeon::Rdna2), Some(Radeon::Later), Some(Radeon::Rdna3), None].map(|card| left_out(hash, card, false, false));
         assert_eq!((of(GLASS), of(LAMP_GLASS), of(GLASS + 1)), ([true, true, true, false], [true, true, true, false], [false; 4]));
@@ -2108,6 +2145,11 @@ pub(crate) mod tests {
         want.sort_unstable();
         assert_eq!(lately, want);
         assert_eq!((pipelines.wanted_since(1).len(), pipelines.wanted_since(1).last()), (3, Some(&all[3].name)));
+        assert_eq!(pipelines.try_wanted_since(2).as_deref().map(<[_]>::len), Some(2));
+        {
+            let _held = lock(&pipelines.shared.there);
+            assert_eq!(pipelines.try_wanted_since(1), None);
+        }
         // They are the driver's again as soon as the card is through with the lists of that time.
         turns(1, true);
         assert_eq!(going(), 0);
@@ -2118,6 +2160,11 @@ pub(crate) mod tests {
         assert!(all[2].wait(long).is_some() && pipelines.want(&all[2]));
         let s = pipelines.stats();
         assert_eq!((s.made, s.waiting, s.gone, there()), (7, 0, 3, vec![0, 1, 1, 1, 1, 0]));
+        // (It too is done a moment before it is among those that are there.)
+        let began = Instant::now();
+        while lock(&pipelines.shared.there).len() < 4 && began.elapsed() < long {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         // Four are too many, and three of them nobody's any more. The new one stays.
         turns(STAYS - 1, true);
         assert_eq!(there(), [0, 1, 1, 0, 1, 0]);

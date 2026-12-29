@@ -114,6 +114,13 @@ pub(super) fn of_work(name: &str) -> (&'static str, &str) {
     if let Some(program) = name.split(' ').find(|word| STAGES.iter().any(|s| word.starts_with(s))) {
         return (of_program(program), program);
     }
+    // (In parts: `clock::in_parts`.)
+    if name.starts_with("structures for rays: ") {
+        return (BUILDS, name);
+    }
+    if name.starts_with("copies: ") {
+        return (COPIES, name);
+    }
     let what = match name {
         "lists of our own" => OWN,
         "structures for rays" => BUILDS,
@@ -314,6 +321,8 @@ mod tests {
             ("our own: guides", (OWN, "guides")),
             ("structures for rays", (BUILDS, "structures for rays")),
             ("copies", (COPIES, "copies")),
+            ("structures for rays: of instances", (BUILDS, "structures for rays: of instances")),
+            ("copies: 1704x960 f41 <- 1704x960 f41", (COPIES, "copies: 1704x960 f41 <- 1704x960 f41")),
             ("cs=0123456789abcdef", (OTHER, "cs=0123456789abcdef")),
         ] {
             assert_eq!(of_work(name), what);

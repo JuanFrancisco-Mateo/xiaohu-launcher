@@ -571,11 +571,14 @@ $menu = Read-SettingsMenuFile $menuFile
 # Whether a start with the 16 GB RAM profile leaves frame generation as the mode and the player have it ('': no, as until
 # now). XIAOHU_RAM16_FG, Get-Ram16FrameGen in launch-checks.ps1.
 $ram16Fg = if ($checks -and (Get-Command Get-Ram16FrameGen -ErrorAction SilentlyContinue)) { Get-Ram16FrameGen (Get-NamedLine 'RAM16_FG' $menu $More) } else { '' }
+# (The window's own words count only where the file has neither line: a restart from F1 still has the old line's 1 there after the row
+# was set back to its default.)
+$ram16InFile = $menu.Contains('XIAOHU_RAM16_PROFILE') -or $menu.Contains('VICTORY_RAM16_PROFILE')
 $ram16Request = @(
     $menu['XIAOHU_RAM16_PROFILE'],
     $menu['VICTORY_RAM16_PROFILE'],
-    $env:XIAOHU_RAM16_PROFILE,
-    $env:VICTORY_RAM16_PROFILE
+    $(if (-not $ram16InFile) { $env:XIAOHU_RAM16_PROFILE }),
+    $(if (-not $ram16InFile) { $env:VICTORY_RAM16_PROFILE })
 ) | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' } | Select-Object -First 1
 $ram16On = [bool]$Ram16 -or ($ram16Request -match '^(?i)(1|on|true|yes)$')
 # -Ram16 and the row "16 GB RAM profile", which writes XIAOHU_RAM16_PROFILE, put saved frame generation and the saved console

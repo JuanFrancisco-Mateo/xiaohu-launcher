@@ -117,7 +117,15 @@ foreach ($card in $cards) {
         try { $o = Invoke-Start $play $c[0] $c[1] $false @{} } catch { [void]$bad.Add("$($c[0] -join ' ') -> $_"); continue }
         if ($o.Fg -ne $c[2] -or $o.SeriesS -ne ($c[3] -or $card.Name -match 'Intel')) { [void]$bad.Add("$($c[0] -join ' ') -> frame generation $($o.Fg), Series S $($o.SeriesS)") }
     }
-    Show ($bad.Count -eq 0) "$($card.Name): $($cases.Count + 8 + $beside.Count) starts$(if ($bad.Count) { ': ' + ($bad -join '; ') })"
+    # The old line's 1 is still in the window when F1 starts the game again. Back to the default, both lines are empty: the profile is
+    # off then, at that restart as at a fresh start. Without a line in the file the window's word counts, as ever.
+    $left = @{ VICTORY_RAM16_PROFILE = '1' }; $empty = 'XIAOHU_RAM16_PROFILE=', 'VICTORY_RAM16_PROFILE='
+    $window = @(@($empty, $true, $true), @($empty, $false, $true), @(@('XIAOHU_RAM16_PROFILE=0', 'VICTORY_RAM16_PROFILE='), $true, $true), @(@('VICTORY_RAM16_PROFILE='), $true, $true), @(@(), $false, $false))
+    foreach ($c in $window) {
+        $o = Invoke-Start $play $c[0] $three $c[1] $left
+        if ($o.Fg -ne $c[2]) { [void]$bad.Add("$(if ($c[0].Count) { $c[0] -join ' ' } else { 'no line' }), restart $($c[1]), window VICTORY_RAM16_PROFILE=1 -> frame generation $($o.Fg)") }
+    }
+    Show ($bad.Count -eq 0) "$($card.Name): $($cases.Count + 8 + $beside.Count + $window.Count) starts$(if ($bad.Count) { ': ' + ($bad -join '; ') })"
     if ($old) {
         $not = New-Object System.Collections.ArrayList; $n = 0
         foreach ($opts in $plain, $given, $three) { foreach ($line in 'VICTORY_MENU_FRAMEGEN=', 'VICTORY_MENU_FRAMEGEN=0', 'VICTORY_MENU_FRAMEGEN=2', 'VICTORY_MENU_FRAMEGEN=4', 'XIAOHU_FRAME_GENERATION=2x', 'VICTORY_RAM16_PROFILE=1', 'XIAOHU_CARD6_PROFILE=1',

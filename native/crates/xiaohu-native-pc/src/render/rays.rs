@@ -10,10 +10,11 @@
 //! * Triangles whose corners are packed in blocks and positions in 8 bytes are unpacked just before a build ([`Geometry`]).
 //! * A structure that comes finished in one of the game's files is the console's own. The geometry it was made of comes with it, and it is
 //!   built from that.
-//! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
+//! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours, or its
+//!   normal alone ([`wants_normals`]).
 use std::collections::HashMap;
 use std::hash::Hasher;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -23,6 +24,7 @@ use windows::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, Vi
 use windows::core::{Interface, w};
 
 use super::card::Radeon;
+use super::careful::{self, Part};
 use super::fast::Sum;
 use super::field::{ALIGN, Field};
 use super::mapper::Mapper;
@@ -51,6 +53,67 @@ const SMALL_BENCH: &str = "XIAOHU_NATIVE_RAY_BENCH_SMALL";
 pub(super) fn small_bench() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::system::ram::on(SMALL_BENCH))
+}
+
+/// The list of places where no rays are traced: nobody looks into it then.
+const SHORT_LIST: u64 = 64 << 10;
+#[cfg(test)]
+thread_local! {
+    /// [`short_list`] on this thread.
+    static TEST_SHORT_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `XIAOHU_NATIVE_RAY_LIST_SHORT=1`: with ray tracing off the list of places is [`SHORT_LIST`] bytes and not 32 MiB, which lie on the card for good.
+fn short_list() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if TEST_SHORT_LIST.get() {
+        return true;
+    }
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RAY_LIST_SHORT"))
+}
+
+/// The bytes of the list of places: a word for every [`ALIGN`] bytes of the structures' memory, if anybody (`on`) looks into it.
+fn list_of(on: bool, short: bool) -> u64 {
+    if on || !short { SPAN / ALIGN * 4 } else { SHORT_LIST }
+}
+
+const NORMALS: &str = "XIAOHU_NATIVE_RAY_NORMALS";
+/// The programs that look a hit's triangle up all find a normal there, too ([`the_programs_find_normals`]).
+static FOUND: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+thread_local! {
+    /// Structures made on this thread are taken to have such programs.
+    pub(super) static TEST_NORMALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `XIAOHU_NATIVE_RAY_NORMALS=1`: beside a structure each triangle's normal is kept, 4 bytes, and not its corners, 36. It is all that the six programs that look
+/// there make of them. They have to be newer ones than those of 4.1.1 ([`super::renewed`]); a pack for a Radeon has its own, and corners stay there.
+pub(super) fn wants_normals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on(NORMALS))
+}
+
+/// Said before the first [`Rays`] is made: whether each of those programs, as the pack hands it out, finds normals. Else corners are kept as ever.
+pub(super) fn the_programs_find_normals(they_do: bool) {
+    FOUND.store(they_do, Relaxed);
+    if wants_normals() {
+        let what = if they_do { "a triangle's normal is kept beside its structure, 4 bytes in place of 36" } else { "corners are kept as before, for a program of this pack finds nothing else" };
+        tracing::info!("PC renderer: {NORMALS}=1: {what}");
+    }
+}
+
+fn normals_are_kept() -> bool {
+    #[cfg(test)]
+    if TEST_NORMALS.get() {
+        return true;
+    }
+    FOUND.load(Relaxed)
+}
+
+/// The bytes beside a structure of so many geometries and triangles, with the words in front of them (`rays.hlsl`).
+fn beside_of(normals: bool, geometries: u64, triangles: u64) -> u64 {
+    if normals { 4 * (geometries + 3) + 4 * triangles } else { 4 * (geometries + 2) + 36 * triangles }
 }
 
 const FAST_TRACE: u32 = 4;
@@ -85,16 +148,92 @@ pub(super) struct Inputs {
     pub(super) at: u64,
 }
 
-/// `XIAOHU_NATIVE_PC_RENDER_TOP_BUILD=1` (a trial): structures of instances are built the way the engine asks for, fast to build.
-fn as_asked() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("XIAOHU_NATIVE_PC_RENDER_TOP_BUILD").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!("PC renderer: structures of instances are built as the engine asks");
+/// How a structure of instances is built that the engine wants fast to build (`XIAOHU_NATIVE_PC_RENDER_TOP_BUILD`, a trial). By Direct3D's rule of thumb
+/// one to be traced fast takes two to three times as long as one of which nothing is said, and one to be built fast a half to a third as long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tops {
+    /// To be traced fast: what is done where nothing is asked.
+    Traced,
+    /// `1`: as the engine asks.
+    Asked,
+    /// `2`: neither.
+    Between,
+}
+
+impl Tops {
+    fn said(value: Option<&str>) -> Tops {
+        match value.map(str::trim) {
+            Some("1") => Tops::Asked,
+            Some("2") => Tops::Between,
+            _ => Tops::Traced,
         }
-        on
-    })
+    }
+
+    fn wanted() -> Tops {
+        static SAID: std::sync::OnceLock<Tops> = std::sync::OnceLock::new();
+        *SAID.get_or_init(|| {
+            let tops = Tops::said(std::env::var("XIAOHU_NATIVE_PC_RENDER_TOP_BUILD").ok().as_deref());
+            match tops {
+                Tops::Traced => {}
+                Tops::Asked => tracing::info!("PC renderer: structures of instances are built as the engine asks"),
+                Tops::Between => tracing::info!("PC renderer: structures of instances are built neither to be traced fast nor to be built fast"),
+            }
+            tops
+        })
+    }
+
+    /// The flags for the card's builder, for the engine's.
+    fn flags(self, flags: u32) -> u32 {
+        match self {
+            _ if flags & FAST_BUILD == 0 => flags,
+            Tops::Traced => flags & !FAST_BUILD | FAST_TRACE,
+            Tops::Asked => flags,
+            Tops::Between => flags & !(FAST_BUILD | FAST_TRACE),
+        }
+    }
+}
+
+/// How far builds, and the programs of ours before them, hold up the rest of the card (`XIAOHU_NATIVE_STRUCTURE_WAITS`, a trial).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Waits {
+    /// Between any two parts of it everything waits for everything ([`barrier`]): what is done where nothing is asked.
+    All,
+    /// `1`: each part waits for those whose work it reads, and no caches but theirs are emptied. In front of the whole and behind it everything waits.
+    Own,
+    /// `2`: and what the engine draws behind it need not wait for the builds; what computes, copies or builds does. Not on an RX 6000, where nothing is to
+    /// run beside builds ([`Rays::at_once`]).
+    Beside,
+}
+
+impl Waits {
+    fn said(value: Option<&str>, radeon: Option<Radeon>) -> Waits {
+        match value.map(str::trim) {
+            Some("1") => Waits::Own,
+            Some("2") if radeon == Some(Radeon::Rdna2) => Waits::Own,
+            Some("2") => Waits::Beside,
+            _ => Waits::All,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The switch's value for the [`Rays`] made on this thread.
+    pub(super) static TEST_WAITS: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+fn waits(radeon: Option<Radeon>) -> Waits {
+    #[cfg(test)]
+    if let Some(value) = TEST_WAITS.get() {
+        return Waits::said(Some(value), radeon);
+    }
+    let said = Waits::said(std::env::var("XIAOHU_NATIVE_STRUCTURE_WAITS").ok().as_deref(), radeon);
+    match said {
+        Waits::All => {}
+        Waits::Own => tracing::info!("PC renderer: the parts of a build of structures for rays wait for each other alone (XIAOHU_NATIVE_STRUCTURE_WAITS)"),
+        Waits::Beside => tracing::info!("PC renderer: the parts of a build of structures for rays wait for each other alone, and draws do not wait for them (XIAOHU_NATIVE_STRUCTURE_WAITS=2)"),
+    }
+    said
 }
 
 impl Inputs {
@@ -109,10 +248,10 @@ impl Inputs {
     }
 
     /// The flags for the card's builder. Rays go through the structures of instances many times a frame, and they are small: they are built to
-    /// be traced fast, not to be built fast.
+    /// be traced fast, not to be built fast ([`Tops`]).
     pub(super) fn wanted(&self) -> u32 {
         let flags = self.flags & KNOWN & !PERFORM_UPDATE;
-        if self.kind == TOP && flags & FAST_BUILD != 0 && !as_asked() { flags & !FAST_BUILD | FAST_TRACE } else { flags }
+        if self.kind == TOP { Tops::wanted().flags(flags) } else { flags }
     }
 
     /// The geometries of a structure (none of one of instances).
@@ -288,15 +427,18 @@ pub(super) enum Program {
     Corners,
     Positions,
     Instances,
+    /// In place of [`Program::Positions`] ([`wants_normals`]).
+    Normals,
 }
 
-const CODE: [&[u8]; 4] = [
+const CODE: [&[u8]; 5] = [
     include_bytes!("../../shaders/rays_triangles.dxil"),
     include_bytes!("../../shaders/rays_corners.dxil"),
     include_bytes!("../../shaders/rays_positions.dxil"),
     include_bytes!("../../shaders/rays_instances.dxil"),
+    include_bytes!("../../shaders/rays_normals.dxil"),
 ];
-/// In place of the last for a Radeon: an instance left out has no mask either, and none lies flat in the world (`rays.hlsl`).
+/// In place of the fourth for a Radeon: an instance left out has no mask either, and none lies flat in the world (`rays.hlsl`).
 const INSTANCES_OF_RADEON: &[u8] = include_bytes!("../../shaders/rays_instances_radeon.dxil");
 
 /// In place of the second for a Radeon: corners that are no numbers lie at one point (`rays.hlsl`).
@@ -367,7 +509,9 @@ pub(crate) struct Rays {
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
     pub(super) signature: ID3D12RootSignature,
-    programs: [ID3D12PipelineState; 4],
+    programs: [ID3D12PipelineState; 5],
+    /// Normals are kept beside structures and not corners ([`wants_normals`]).
+    normals: bool,
     /// A structure with no instances, for programs whose own is not there.
     pub(super) nothing: u64,
     /// The bytes a structure without geometry takes.
@@ -380,6 +524,9 @@ pub(crate) struct Rays {
     not_again: u32,
     /// One of AMD's cards: see [`Self::may_be_updated`] and [`Self::at_once`].
     radeon: Option<Radeon>,
+    pub(super) waits: Waits,
+    /// The card writes the list of places itself where a structure is built ([`Self::noted`], [`Part::Places`]).
+    by_card: bool,
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
@@ -391,6 +538,56 @@ pub(crate) struct Rays {
 unsafe impl Send for Rays {}
 // SAFETY: as above.
 unsafe impl Sync for Rays {}
+
+/// Where in a build something waits, with [`Waits::Own`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    /// Behind our own programs, whose triangles and instances the builds read, and others of our programs.
+    Unpacked,
+    /// Between builds that have nothing of each other's, for cards that are to have few at once.
+    Row,
+    /// Behind builds and smaller copies: for who traces them, builds on them or copies them, reads what was kept beside them or their sizes, or writes over
+    /// what they were built from.
+    Done,
+}
+
+impl Place {
+    /// The stages and accesses that are waited for, and those that wait. Each stage does one of the accesses at least, and each access is one of a stage's,
+    /// or Direct3D does not take it (DirectX-Specs, D3D12EnhancedBarriers.md, "Access Bits Barrier Sync Compatibility"). A build reads triangles and
+    /// instances as a shader's resource; its notes are writes of its own.
+    fn between(self) -> [(D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS); 2] {
+        const COMPUTE: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        const BUILD: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+        const SMALLER: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE;
+        const SIZES: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO;
+        const WRITTEN: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        const READ: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        let structures = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ;
+        match self {
+            Place::Unpacked => [(COMPUTE, WRITTEN), (COMPUTE | BUILD, WRITTEN | READ | structures)],
+            Place::Row => [(BUILD, structures); 2],
+            Place::Done => [
+                (COMPUTE | BUILD | SMALLER | SIZES, WRITTEN | structures),
+                (
+                    COMPUTE | BUILD | SMALLER | SIZES | D3D12_BARRIER_SYNC_COPY,
+                    WRITTEN | READ | structures | D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+                ),
+            ],
+        }
+    }
+}
+
+/// [`barrier`], or no more than `place` needs.
+pub(super) fn wait(list: &ID3D12GraphicsCommandList7, waits: Waits, place: Place) {
+    if waits == Waits::All {
+        return barrier(list);
+    }
+    let [before, after] = place.between();
+    let one = [D3D12_GLOBAL_BARRIER { SyncBefore: before.0, SyncAfter: after.0, AccessBefore: before.1, AccessAfter: after.1 }];
+    let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: one.as_ptr() } };
+    // SAFETY: a list of the caller's; the barrier lives for the call.
+    unsafe { list.Barrier(&[group]) };
+}
 
 /// What reads and writes structures, and what builds them, waits for what did before.
 pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
@@ -414,6 +611,17 @@ pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
     };
     // SAFETY: a list of the caller's; the barriers live for the call.
     unsafe { list.Barrier(&[group]) };
+}
+
+/// Has the card write these words where they belong ([`Rays::noted`]), and what follows find them.
+pub(super) fn note(list: &ID3D12GraphicsCommandList7, words: &[(u64, u32)]) {
+    if words.is_empty() {
+        return;
+    }
+    let all: Vec<_> = words.iter().map(|&(at, word)| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at, Value: word }).collect();
+    // SAFETY: a list of the caller's; an array of so many, read during the call; places in a buffer of ours that lives as long as the renderer.
+    unsafe { list.WriteBufferImmediate(all.len() as u32, all.as_ptr(), None) };
+    barrier(list);
 }
 
 /// The API's description of a build's inputs. (`descriptions` has to live as long as it is used.)
@@ -493,11 +701,15 @@ impl Rays {
                 std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
                 made.map_err(err("a program for builds"))
             };
-            (queue, signature.clone(), [make(CODE[0])?, make(if radeon.is_some() && broken_points() { CORNERS_OF_RADEON } else { CODE[1] })?, make(CODE[2])?, make(if radeon.is_some() { INSTANCES_OF_RADEON } else { CODE[3] })?])
+            (queue, signature.clone(), [make(CODE[0])?, make(if radeon.is_some() && broken_points() { CORNERS_OF_RADEON } else { CODE[1] })?, make(CODE[2])?, make(if radeon.is_some() { INSTANCES_OF_RADEON } else { CODE[3] })?, make(CODE[4])?])
         };
         let (structures, numbers) = apart(|| Field::new(device, mapper, SPAN, builds))?;
         let pool = Field::new(device, mapper, POOL, false)?;
-        let places = Mapped::new(device, SPAN / ALIGN * 4)?;
+        let on = tier >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays();
+        let places = Mapped::new(device, list_of(on, short_list()))?;
+        if places.bytes == SHORT_LIST {
+            tracing::info!("PC renderer: no rays, and the list of their structures takes {} KiB in place of {} MiB", places.bytes >> 10, list_of(true, true) >> 20);
+        }
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
         let least = if builds { ask(&own, &inputs(BOTTOM, FAST_TRACE, 0, 0, &[]))[0] } else { NOBODY };
@@ -505,14 +717,19 @@ impl Rays {
         let nothing = if builds { empty(device, &own, &queue, &structures, mapper)? } else { structures.va + structures.take(NOBODY)? };
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
+        for (va, bytes, what) in [(structures.va, SPAN, careful::STRUCTURES), (pool.va, POOL, careful::BESIDE), (places.va, places.bytes, careful::PLACES)] {
+            careful::lies(va, bytes, what, 0);
+        }
         Ok(Rays {
             device: own,
             nothing,
             least,
-            on: tier >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays(),
+            on,
             builds,
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
             radeon,
+            waits: waits(radeon),
+            by_card: careful::on(Part::Places),
             structures,
             _numbers: numbers,
             pool,
@@ -522,6 +739,7 @@ impl Rays {
             dealt: Mutex::default(),
             signature,
             programs,
+            normals: normals_are_kept(),
             frame: AtomicU64::new(0),
             old: Mutex::default(),
             past: Mutex::default(),
@@ -552,6 +770,11 @@ impl Rays {
         flags & !self.not_again | PERFORM_UPDATE
     }
 
+    /// What fills the room beside a structure of so many geometries and triangles, and how large that is.
+    pub(super) fn keeps(&self, geometries: u64, triangles: u64) -> (Program, u64) {
+        (if self.normals { Program::Normals } else { Program::Positions }, beside_of(self.normals, geometries, triangles))
+    }
+
     pub(super) fn program(&self, which: Program) -> &ID3D12PipelineState {
         &self.programs[which as usize]
     }
@@ -569,7 +792,15 @@ impl Rays {
         self.pool.va
     }
     pub(super) fn places(&self) -> (u64, [u32; 3]) {
-        (self.places.va, [self.structures.va as u32, (self.structures.va >> 32) as u32, (SPAN / ALIGN) as u32])
+        (self.places.va, [self.structures.va as u32, (self.structures.va >> 32) as u32, (self.places.bytes / 4) as u32])
+    }
+
+    /// Writes down what an instance finds of the structure that begins at `at`. (A short list has room for the first ones alone, and no reader.)
+    fn place_is(&self, at: u64, word: u32) {
+        let entry = at / ALIGN;
+        if entry < self.places.bytes / 4 {
+            self.places.put(entry as u32, word);
+        }
     }
 
     /// An address lies in the structures' memory.
@@ -648,7 +879,7 @@ impl Rays {
         self.fading().retain(|&(_, from, len)| {
             let over = from != at && from < at + bytes && at < from + len;
             if over {
-                self.places.put((from / ALIGN) as u32, NOWHERE);
+                self.place_is(from, NOWHERE);
             }
             !over
         });
@@ -771,7 +1002,9 @@ impl Rays {
         }
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
-        self.places.put((at / ALIGN) as u32, if top { NOWHERE } else { place.unwrap_or(UNKEPT) });
+        if !self.by_card {
+            self.place_is(at, if top { NOWHERE } else { place.unwrap_or(UNKEPT) });
+        }
         place.unwrap_or(NOWHERE)
     }
 
@@ -793,7 +1026,26 @@ impl Rays {
             }
             (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
         }
-        self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
+        if !self.by_card {
+            self.place_is(to, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
+        }
+    }
+
+    /// With [`Part::Places`]: what the list of places has to say of the structure at `address`, which the list being recorded has just built (`top`: one of
+    /// instances) or made smaller, and where the card writes that ([`note`]). `None`: the processor has written it.
+    ///
+    /// The processor writes there as soon as something is recorded, and lists from before may still be on their way: they then take a structure for built
+    /// that is not yet, and the builder and the rays go through whatever lies there. Our classic engine gives each list a table of its own. Here there is
+    /// one table for all, and with this each list finds in it what those before it have built, and no more.
+    pub(super) fn noted(&self, address: u64, top: bool) -> Option<(u64, u32)> {
+        let entry = address.wrapping_sub(self.structures.va) / ALIGN;
+        if !self.by_card || entry >= self.places.bytes / 4 {
+            return None;
+        }
+        let taken = self.taken();
+        let t = taken.get(&(entry * ALIGN)).filter(|t| t.built.is_some())?;
+        let word = if top { NOWHERE } else { t.beside.map_or(UNKEPT, |(place, _)| place as u32) };
+        Some((self.places.va + 4 * entry, word))
     }
 
     /// What a program gets that asks for a structure in a table nobody set. (On a Radeon it can stop the card for good to begin a ray in what lies at
@@ -808,6 +1060,12 @@ impl Rays {
     /// rays off all of them would be missing for good.)
     pub(super) fn waits_for_the_first_build(&self) -> bool {
         self.on && self.radeon.is_some() && unbuilt_is_left_out()
+    }
+
+    /// For the report of a lost card: which heap of ours Windows means by `object`.
+    pub(super) fn heap_there(&self, object: usize) -> Option<String> {
+        let all = [(&self.structures, careful::STRUCTURES), (&self.pool, careful::BESIDE)];
+        all.into_iter().find_map(|(field, what)| Some(format!("a heap for {what}, tile {}", field.heap_there(object)?)))
     }
 
     /// For a structure of instances: where in the pool it is said where each one's triangles are.
@@ -838,7 +1096,7 @@ impl Rays {
             self.fading().retain(|&(since, at, _)| {
                 let stays = since + super::field::FRAMES > now;
                 if !stays && taken.get(&at).is_none_or(|t| t.built.is_none()) {
-                    self.places.put((at / ALIGN) as u32, NOWHERE);
+                    self.place_is(at, NOWHERE);
                 }
                 stays
             });
@@ -888,7 +1146,7 @@ impl Rays {
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
-             the builds work in {} buffers of {} MiB{small}",
+             the builds work in {} buffers of {} MiB{small}{}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -915,7 +1173,8 @@ impl Rays {
             c.counted.swap(0, Relaxed) >> 20,
             n(&c.allowed) >> 20,
             n(&c.benches),
-            n(&c.bench_bytes) >> 20
+            n(&c.bench_bytes) >> 20,
+            if self.normals { "; beside them are normals alone" } else { "" }
         )
     }
 }

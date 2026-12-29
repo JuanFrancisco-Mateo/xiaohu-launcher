@@ -13,6 +13,7 @@ mod classic;
 mod controller;
 mod file;
 mod flare_floor;
+mod optimised;
 pub(crate) mod shape;
 
 pub use classic::begin as begin_with_classics;
@@ -281,6 +282,23 @@ fn clear_by_mode_dlss_preset(opts: &mut [Opt], by_card: bool) {
 
 const RAYS: &str = "ray_tracing";
 
+/// Without rays the engine's probes make their light at the least effort, where nobody chose one ([`less_of_what_is_drawn_over`]). Off until a run has shown
+/// the same pictures: the shine of rough things and the reflections come from the same passes.
+const LESS_PROBES: &str = "XIAOHU_NATIVE_RAYLESS_PROBES";
+const PROBES: &str = "global_illumination_quality";
+
+/// Without rays every texel of the light that the engine's probes give walls and floors is written over by the estimate of ours (`shaders/estimate.hlsl`,
+/// `raise`), so how good it is shows nowhere. What the player chose, here or in Classic, stays, and so does the engine's own with `own` in the file.
+fn less_of_what_is_drawn_over(opts: &mut [Opt]) {
+    let of = |found: &dyn Fn(&Opt) -> bool| opts.iter().find(|o| found(o)).and_then(Opt::value);
+    // (Nothing chosen: the engine has rays, and the estimate is there.)
+    let drawn_over = of(&|o| o.def.key == RAYS) == Some(0.0) && of(&|o| o.def.target == Target::Light(Light::Estimate)) != Some(0.0);
+    let Some(o) = opts.iter_mut().find(|o| o.def.key == PROBES).filter(|o| drawn_over && !o.is_chosen() && !o.alone) else { return };
+    let Some(low) = choice(o.def, "low").flatten().map(|i| o.def.choices[i].value) else { return };
+    (o.classic, o.by_mode) = (Some(low), true);
+    tracing::info!("settings: without rays the light of the engine's probes is written over by ours: {PROBES} is low, as nobody chose it ({LESS_PROBES}=0: not)");
+}
+
 fn is_radeon(name: &str) -> bool {
     let name = name.trim().to_ascii_lowercase();
     name.contains("radeon") || name.starts_with("amd ")
@@ -410,6 +428,9 @@ pub fn load(path: PathBuf) {
     xiaohu_native_input::pad_bindings::load(of_classic.chain(file.entries().map(|e| (e.key, e.value))));
     let mut opts = options(&path, &file);
     let turned_off = without_what_lost_the_card(&path, &mut opts);
+    if xiaohu_native_core::switch::on(LESS_PROBES) {
+        less_of_what_is_drawn_over(&mut opts);
+    }
     crate::render::crawl::beside(&path);
     // (Under Wine the record has nothing in it, and each draw takes four times as long.)
     if watched_start(&path) && !crate::panels::on_wine() {
@@ -442,6 +463,24 @@ static AROUND: OnceLock<Around> = OnceLock::new();
 pub(crate) fn screen_and_small() -> (Option<(u32, u32)>, bool) {
     let around = AROUND.get().copied().unwrap_or_default();
     (around.screen, around.small_card)
+}
+
+/// What counts of the player's settings before [`load`] reads them: the card that will draw, the part of the width that is drawn, and DLSS's model by its
+/// number (none: nobody chose).
+#[derive(Debug, Default)]
+pub(crate) struct Before {
+    pub(crate) card: Option<String>,
+    pub(crate) scale: Option<f64>,
+    pub(crate) model: Option<f64>,
+}
+
+/// Writes nothing and tells nobody.
+pub(crate) fn before_load(path: &Path) -> Before {
+    let text = read(path).ok().flatten().unwrap_or_default();
+    let opts = options(path, &file::File::parse(&text));
+    let of = |target: Target| opts.iter().find(|o| o.def.target == target).and_then(Opt::value);
+    let card = classic::drawing(of(Target::Ours(Ours::Adapter)), &crate::render::cards_to_choose()).map(|(name, _)| name.clone());
+    Before { card, scale: of(Target::UpscalerScale), model: of(Target::DlssPreset) }
 }
 
 /// For the process that only compiles, before it opens the card: tells of the one option without which the card may not do there though it does in the
@@ -590,7 +629,7 @@ fn tell(o: &Opt) {
         Target::Fov(view) => engine::view_angle::set(view, engine::view_angle::Asked::from_setting(view, value)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
-        Target::CarDetailDistance => engine::car_detail::set(value.map(|v| v as f32)),
+        Target::CarDetailDistance => engine::car_detail::set(value.or_else(|| (!o.alone).then(optimised::car_detail).flatten()).map(|v| v as f32)),
         Target::Hdr => crate::render::hdr::set(value == Some(1.0)),
         Target::Reflex => crate::render::reflex::set(value),
         Target::FrameWarp => crate::render::warp::ask(value == Some(1.0)),
@@ -740,19 +779,36 @@ pub(crate) fn shown() -> Vec<Shown> {
     let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def) || output.is_some_and(|size| in_vain(o.def.target, size)));
     // (The size that fills the screen, where nobody chose one: the menu shows it, and its shape.)
     let settled = guard.as_ref().filter(|s| !s.opts.iter().any(|o| o.def.at_launch() && o.is_chosen())).and_then(|s| chosen(&s.opts)).map(|(shape, _)| shape.smaller.unwrap_or(shape.output));
+    let external = crate::render::upscaler::external_wished().unwrap_or_else(|| guard.as_ref().is_some_and(|s| upscaled(&s.opts)));
     let of_classic = |o: &Opt| match (o.def.target, settled) {
         (Target::OutputSize { .. }, Some((w, h))) => Some(format!("{w}x{h}")),
         (Target::Ours(Ours::AspectRatio), Some(size)) if o.value().is_none() => shape::name(size).map(str::to_owned),
         _ => o.of_classic().map(|v| o.text(v)),
     };
+    let opt_on = optimised::enabled();
+    let opt_scale = opt_on && guard.as_ref().is_some_and(|s| draw_scale(&s.opts, true).is_some_and(|(_, from_opt)| from_opt));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
         def: o.def,
         usual: match o.def.key {
+            "draw_distance" if opt_scale && optimised::second() => format!("{:.0}%", optimised::DRAW_SCALE_2 * 100.0),
+            "small_cull_threshold" if opt_scale && optimised::second() => {
+                o.own.map(|own| o.text(optimised::small_things(o.def.key, o.alone, own).unwrap_or(own))).unwrap_or_default()
+            }
             "scaling_mode" => crate::scale::unsaid(o.def.choices.iter().map(|c| c.text)).unwrap_or_default().to_owned(),
             "sync_interval" => crate::render::refresh::unsaid().to_string(),
+            // (It is held at another one than the title's own where the picture is large.)
+            flare_floor::KEY => o.own.map(|own| o.text(flare_floor::expected(None, own, output, external).unwrap_or(own))).unwrap_or_default(),
             "dlss_preset" if crate::render::dlss::card_defaults_on() => "auto".to_owned(),
             by_screen::ROW if by_screen::number().is_some() => by_screen::number().unwrap_or_default().to_string(),
-            _ => o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
+            "draw_distance" if opt_scale => format!("{:.0}%", optimised::DRAW_SCALE * 100.0),
+            "car_detail_distance" if opt_on && !o.alone => o.text(optimised::CAR_DETAIL),
+            _ => o
+                .own
+                .and_then(|own| optimised::held_with(o.def.key, None, o.alone, own, opt_on))
+                .map(|v| o.text(v))
+                .or_else(|| o.def.target.layer_default().map(str::to_owned))
+                .or_else(|| o.own.map(|v| o.text(v)))
+                .unwrap_or_default(),
         },
         pick: o.pick,
         classic: of_classic(o),
@@ -1012,13 +1068,35 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
 /// # Safety
 /// `block` is a block of the engine's settings, and nobody else is at it.
 unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
+    // SAFETY: by contract.
+    unsafe { applying_with(s, block, optimised::enabled()) }
+}
+
+/// Active draw-distance scale and whether it came from the optimised profile rather than a player choice.
+fn draw_scale(opts: &[Opt], opt_on: bool) -> Option<(f64, bool)> {
+    let draw = opts.iter().find(|o| o.def.target == Target::DrawScale);
+    if let Some(v) = draw.and_then(Opt::value) {
+        return Some((v, false));
+    }
+    if !opt_on || draw.is_some_and(|o| o.alone) {
+        return None;
+    }
+    if opts.iter().any(|o| o.def.key == "object_detail_distance" && (o.value().is_some() || o.alone)) {
+        return None;
+    }
+    optimised::draw_scale_with(opt_on).map(|v| (v, true))
+}
+
+/// # Safety
+/// As for [`applying`].
+unsafe fn applying_with(s: &mut State, block: Block, opt_on: bool) -> Option<String> {
     let first = s.output.is_none();
     if first {
         by_screen::begin(&s.opts);
     }
     let upscaled = upscaled(&s.opts);
     let external = crate::render::upscaler::external_wished().unwrap_or(upscaled);
-    let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
+    let scale = draw_scale(&s.opts, opt_on);
     let mut ours = Vec::new();
     // SAFETY: by contract; the places of the fields are the table's.
     unsafe {
@@ -1034,7 +1112,18 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
             let now = if o.def.key == flare_floor::KEY {
                 flare_floor::for_engine(o.value(), own, output, external)
             } else {
-                o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?))
+                o.for_engine(upscaled)
+                    .or_else(|| {
+                        let (scale, from_opt) = scale?;
+                        if from_opt && let Some(v) = optimised::small_things(o.def.key, o.alone, own) {
+                            return Some(v);
+                        }
+                        if from_opt && o.alone {
+                            return None;
+                        }
+                        at_distance(o.def.key, own, scale)
+                    })
+                    .or_else(|| optimised::held_with(o.def.key, o.value(), o.alone, own, opt_on))
             };
             if now.is_none() && o.value().is_some() {
                 ours.push(format!("{} stays {} ({} is only for the engine's own upscaler)", o.def.key, o.text(was), o.text(o.value().unwrap_or_default())));
@@ -1054,6 +1143,8 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
             let (w, h) = *s.output.get_or_insert_with(|| chosen.unwrap_or_else(|| shape::listed((w, h))));
             block.takes(o.def.target, size(w, h));
             interface(block, (w, h));
+            let hdr = s.opts.iter().find(|o| o.def.target == Target::Hdr).and_then(Opt::value) == Some(1.0);
+            crate::render::plan_fg_output(w, h, hdr);
             ours.push(format!("the picture is {w}x{h}"));
         }
     }
@@ -1066,9 +1157,16 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
 /// # Safety
 /// As for [`applying`]; it is only read.
 unsafe fn otherwise(s: &State, block: Block) -> String {
+    // SAFETY: by contract.
+    unsafe { otherwise_with(s, block, optimised::enabled()) }
+}
+
+/// # Safety
+/// As for [`otherwise`].
+unsafe fn otherwise_with(s: &State, block: Block, opt_on: bool) -> String {
     let upscaled = upscaled(&s.opts);
     let external = crate::render::upscaler::external_wished().unwrap_or(upscaled);
-    let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
+    let scale = draw_scale(&s.opts, opt_on);
     let mut found = Vec::new();
     // (The size of the picture is ours to settle, and what the engine has not heard of yet is no difference.)
     for o in s.opts.iter().filter(|o| !o.def.at_launch() && !s.changed.contains(&o.def.key)) {
@@ -1077,7 +1175,19 @@ unsafe fn otherwise(s: &State, block: Block) -> String {
         let meant = if o.def.key == flare_floor::KEY {
             flare_floor::expected(o.value(), own, s.output, external).unwrap_or(own)
         } else {
-            o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).unwrap_or(own)
+            o.for_engine(upscaled)
+                .or_else(|| {
+                    let (scale, from_opt) = scale?;
+                    if from_opt && let Some(v) = optimised::small_things(o.def.key, o.alone, own) {
+                        return Some(v);
+                    }
+                    if from_opt && o.alone {
+                        return None;
+                    }
+                    at_distance(o.def.key, own, scale)
+                })
+                .or_else(|| optimised::held_with(o.def.key, o.value(), o.alone, own, opt_on))
+                .unwrap_or(own)
         };
         if (is - meant).abs() > 1e-3 {
             found.push(format!("{} = {} (F1 has {})", o.def.key, o.text(is), o.text(meant)));
@@ -1165,7 +1275,12 @@ static CHECK_DRAW: AtomicBool = AtomicBool::new(false);
 
 /// Restores `world` from `1.0` back to the last applied `object_detail_distance` when owned by saved/live settings.
 fn restore_world_lod(s: &State, world: &mut f32) -> Option<f32> {
-    let owned = s.opts.iter().any(|o| matches!(o.def.key, "draw_distance" | "object_detail_distance") && o.value().is_some());
+    restore_world_lod_with(s, world, optimised::enabled())
+}
+
+fn restore_world_lod_with(s: &State, world: &mut f32, opt_on: bool) -> Option<f32> {
+    let owned = draw_scale(&s.opts, opt_on).is_some()
+        || s.opts.iter().any(|o| o.def.key == "object_detail_distance" && o.value().is_some());
     let lod = s.applied_lod?;
     if owned && *world == 1.0 && lod != 1.0 && lod > 0.0 && lod <= 4.0 {
         *world = lod;
@@ -1248,11 +1363,18 @@ const BY_DISTANCE: [&str; 3] = ["object_detail_distance", "grass_lod", "small_cu
 /// # Safety
 /// As for [`applying`].
 unsafe fn changing(s: &mut State, block: Block) -> String {
+    // SAFETY: by contract.
+    unsafe { changing_with(s, block, optimised::enabled()) }
+}
+
+/// # Safety
+/// As for [`changing`].
+unsafe fn changing_with(s: &mut State, block: Block, opt_on: bool) -> String {
     let changed = std::mem::take(&mut s.changed);
-    let farther = changed.contains(&"draw_distance");
+    let farther = changed.contains(&"draw_distance") || (opt_on && changed.contains(&"object_detail_distance"));
     let upscaled = upscaled(&s.opts);
     let external = crate::render::upscaler::external_wished().unwrap_or(upscaled);
-    let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
+    let scale = draw_scale(&s.opts, opt_on);
     let mut given = Vec::new();
     for o in &s.opts {
         let key = o.def.key;
@@ -1260,7 +1382,19 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
         let v = if key == flare_floor::KEY {
             flare_floor::for_engine(o.value(), own, s.output, external).unwrap_or(own)
         } else {
-            o.for_engine(upscaled).or_else(|| at_distance(key, own, scale?)).unwrap_or(own)
+            o.for_engine(upscaled)
+                .or_else(|| {
+                    let (scale, from_opt) = scale?;
+                    if from_opt && let Some(v) = optimised::small_things(key, o.alone, own) {
+                        return Some(v);
+                    }
+                    if from_opt && o.alone {
+                        return None;
+                    }
+                    at_distance(key, own, scale)
+                })
+                .or_else(|| optimised::held_with(key, o.value(), o.alone, own, opt_on))
+                .unwrap_or(own)
         };
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
@@ -1388,6 +1522,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             if let Some(why) = why {
                 tracing::warn!("settings: {why}: it is {w}x{h}");
             }
+            crate::render::plan_fg_output(w, h, wanted(Target::Hdr) == Some(1.0));
+        } else {
+            crate::render::plan_fg_output(1920, 1080, wanted(Target::Hdr) == Some(1.0));
         }
         WORLD_LOD.store(base + manager.world_lod, Release);
         if let Err(e) = xiaohu_native_loader::detour(base + manager.lod_init.rva, manager.lod_init.entry, manager.lod_init.rip_relative, lod_init as *const () as usize, &LOD_INIT) {
@@ -1969,6 +2106,33 @@ mod tests {
     }
 
     #[test]
+    fn the_probes_are_at_their_least_only_without_rays_and_where_nobody_chose() {
+        let low = |file: &str| {
+            let mut all = opts(file);
+            for key in [RAYS, PROBES, "light_estimate"] {
+                (opt(&mut all, key).classic, opt(&mut all, key).by_mode) = (None, false);
+            }
+            less_of_what_is_drawn_over(&mut all);
+            opt(&mut all, PROBES).value()
+        };
+        assert_eq!(low("ray_tracing = off\n"), Some(0.0));
+        assert_eq!(low(""), None, "unset means rays on");
+        assert_eq!(low("ray_tracing = hardware\n"), None, "with rays the light is seen");
+        assert_eq!(low("ray_tracing = off\nlight_estimate = off\n"), None, "nothing is written over it");
+        // What stands in the file comes first.
+        assert_eq!(low("ray_tracing = off\nglobal_illumination_quality = high\n"), Some(2.0));
+        assert_eq!(low("ray_tracing = off\nglobal_illumination_quality = own\n"), None);
+        // Classic's explicit choice stays; launcher mode defaults give way.
+        for (by_mode, want) in [(false, Some(2.0)), (true, Some(0.0))] {
+            let mut all = opts("ray_tracing = off\n");
+            (opt(&mut all, PROBES).classic, opt(&mut all, PROBES).by_mode) = (Some(2.0), by_mode);
+            (opt(&mut all, "light_estimate").classic, opt(&mut all, "light_estimate").by_mode) = (None, false);
+            less_of_what_is_drawn_over(&mut all);
+            assert_eq!(opt(&mut all, PROBES).value(), want, "by_mode={by_mode}");
+        }
+    }
+
+    #[test]
     fn card_defaults_drop_launcher_by_mode_preset_but_keep_every_player_choice() {
         let mut all = opts("");
         {
@@ -2186,6 +2350,93 @@ mod tests {
                     assert!(!otherwise(&s, block).contains(flare_floor::KEY));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn optimised_profile_caps_selected_fields_and_holds_world_lod_when_enabled() {
+        let mut raw = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = Block(raw.as_mut_ptr().cast());
+        let seed = |b: Block| unsafe {
+            b.takes(setting("resolution").target, size(2560, 1440));
+            for (k, v) in [
+                ("object_detail_distance", 1.0), ("small_cull_threshold", 0.0), ("tree_quality", 1.0),
+                ("imposter_quality", 1.0), ("vehicle_hd_count", 4.0), ("volumetrics_lighting_quality", 2.0),
+                ("volumetrics_raymarch_quality", 2.0), ("bvh_quality", 2.0), ("global_illumination_quality", 1.0),
+                ("directional_shadow_quality", 2.0),
+            ] {
+                b.takes(setting(k).target, v);
+            }
+        };
+        let get = |b: Block, k: &str| unsafe { b.has(setting(k).target) };
+        seed(block);
+        let mut s_off = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new(), applied_lod: None };
+        // SAFETY: `raw` is a full-sized aligned settings block.
+        unsafe { applying_with(&mut s_off, block, false) };
+        assert_eq!((get(block, "object_detail_distance"), get(block, "vehicle_hd_count"), get(block, "bvh_quality")), (Some(1.0), Some(4.0), Some(2.0)));
+
+        seed(block);
+        let mut s_on = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("tree_quality = high\n"), output: None, changed: Vec::new(), applied_lod: None };
+        // SAFETY: as above.
+        unsafe {
+            applying_with(&mut s_on, block, true);
+            assert_eq!(get(block, "object_detail_distance"), Some(0.75));
+            assert_eq!(get(block, "small_cull_threshold"), Some(0.625));
+            assert_eq!(get(block, "tree_quality"), Some(2.0));
+            assert_eq!(get(block, "imposter_quality"), Some(0.0));
+            assert_eq!(get(block, "vehicle_hd_count"), Some(1.0));
+            assert_eq!(get(block, "volumetrics_lighting_quality"), Some(0.0));
+            assert_eq!(get(block, "volumetrics_raymarch_quality"), Some(0.0));
+            assert_eq!(get(block, "bvh_quality"), Some(0.0));
+            assert_eq!(get(block, "global_illumination_quality"), Some(1.0));
+            assert_eq!(get(block, "directional_shadow_quality"), Some(2.0));
+            assert_eq!(otherwise_with(&s_on, block, true), "");
+        }
+        let mut world = 1.0f32;
+        assert_eq!(restore_world_lod_with(&s_on, &mut world, true), Some(0.75));
+        assert_eq!(world, 0.75);
+
+        // Explicit `= own` opt-outs and direct `object_detail_distance` always win over the optimised profile.
+        seed(block);
+        let mut s_own = State {
+            path: PathBuf::new(),
+            unread: None,
+            turned_off: None,
+            opts: opts("draw_distance = own\nbvh_quality = own\ntree_quality = own\ncar_detail_distance = own\n"),
+            output: None,
+            changed: Vec::new(),
+            applied_lod: None,
+        };
+        // SAFETY: as above.
+        unsafe {
+            applying_with(&mut s_own, block, true);
+            assert_eq!(get(block, "object_detail_distance"), Some(1.0));
+            assert_eq!(get(block, "small_cull_threshold"), Some(0.0));
+            assert_eq!(get(block, "bvh_quality"), Some(2.0));
+            assert_eq!(get(block, "tree_quality"), Some(1.0));
+            assert_eq!(get(block, "vehicle_hd_count"), Some(1.0));
+            assert_eq!(otherwise_with(&s_own, block, true), "");
+        }
+        let mut world = 1.0f32;
+        assert_eq!(restore_world_lod_with(&s_own, &mut world, true), None);
+
+        // Choosing `object_detail_distance` directly does not silently inject optimised `small_cull_threshold`.
+        seed(block);
+        let mut s_detail = State {
+            path: PathBuf::new(),
+            unread: None,
+            turned_off: None,
+            opts: opts("object_detail_distance = 1\n"),
+            output: None,
+            changed: Vec::new(),
+            applied_lod: None,
+        };
+        // SAFETY: as above.
+        unsafe {
+            applying_with(&mut s_detail, block, true);
+            assert_eq!(get(block, "object_detail_distance"), Some(1.0));
+            assert_eq!(get(block, "small_cull_threshold"), Some(0.0));
+            assert_eq!(otherwise_with(&s_detail, block, true), "");
         }
     }
 }

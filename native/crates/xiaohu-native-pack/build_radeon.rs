@@ -2,6 +2,7 @@
 //! and `radeon.rs`, where each has its own in it.
 //!
 //! - `careful`: every program that traces rays, with `careful_rays.hlsli` before it, and each branch on a ray's hit kept a branch.
+//! - `boxless`: those of them whose rays look for boxes as well as triangles, told that there are none (`without_boxes`). Beside the first, for a switch.
 //! - `held`: the program that gathers the indirect light over the frames, in strict floats, with what is no number kept out of the pictures the
 //!   next frame reads.
 //! - `classic`: three programs of the light probes and the mask of the reflections, as Classic builds them for a Radeon (`shaders/replace` beside
@@ -79,17 +80,54 @@ fn asks_for_more(text: &str) -> (String, usize) {
     (out + rest, places)
 }
 
-fn source(job: &Job) -> String {
-    let text = std::fs::read_to_string(&job.from).unwrap_or_else(|e| panic!("{}: {e}", job.from.display()));
-    match job.form {
-        "careful" => {
-            // (What the ray programs count for a log: nobody binds a place for that here.)
-            let kept: String = text.lines().filter(|l| !l.trim_start().starts_with("rt_counts.") && !l.contains("rt_counts : register(u252")).map(|l| l.to_owned() + "\n").collect();
-            // (Where the program looks at each of its rays for a NaN itself, that place takes the whole test, and no ray is looked at twice.)
-            let (asked, places) = asks_for_more(&kept);
-            let (define, kept) = if places > 0 && places == kept.matches(".TraceRayInline(").count() { ("#define CAREFUL_ASKED_BEFORE\n", asked) } else { ("", kept) };
-            define.to_owned() + "#include \"careful_rays.hlsli\"\n" + &ends(&branches(&kept))
+/// `text` with each of its queries told to pass over boxes, and how many had not been told. Direct3D then shows it none ("ray traversals done via `myRayQuery`
+/// will not enumerate procedural primitives", DirectX-Specs, Raytracing.md, RayQuery), and AMD's compiler leaves the code for them out of the walk. What a
+/// ray hits stays: no program here ever takes a box for a hit, and the game's structures have none.
+fn without_boxes(text: &str) -> (String, usize) {
+    const QUERY: &str = "RayQuery<";
+    const TOLD: &str = "RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES";
+    assert!(!text.contains("CommitProceduralPrimitiveHit") && !text.contains("RAY_FLAG_SKIP_TRIANGLES"), "a program that wants boxes");
+    let (mut out, mut rest, mut untold) = (String::with_capacity(text.len()), text, 0);
+    while let Some((before, behind)) = rest.split_once(QUERY) {
+        let (flags, more) = behind.split_once('>').expect("the flags of a query");
+        out += &format!("{before}{QUERY}{flags}");
+        if !flags.contains(TOLD) {
+            out += &format!(" | {TOLD}");
+            untold += 1;
         }
+        out.push('>');
+        rest = more;
+    }
+    (out + rest, untold)
+}
+
+/// A program with rays as [`careful`] has it, without boxes, and in how many places that is something else. The one query that stands in a file several
+/// share is changed in a copy of that file: the file itself is for the other cards' programs, too.
+fn boxless(job: &Job) -> (String, usize) {
+    const SHARED: &str = "#include \"trace_shadow_rays.hlsli\"\n";
+    let text = careful(&read(&job.from));
+    let whole = if text.contains(SHARED) { text.replacen(SHARED, &(read(&job.beside.join("trace_shadow_rays.hlsli")) + "\n"), 1) } else { text };
+    without_boxes(&whole)
+}
+
+fn read(from: &Path) -> String {
+    std::fs::read_to_string(from).unwrap_or_else(|e| panic!("{}: {e}", from.display()))
+}
+
+fn careful(text: &str) -> String {
+    // (What the ray programs count for a log: nobody binds a place for that here.)
+    let kept: String = text.lines().filter(|l| !l.trim_start().starts_with("rt_counts.") && !l.contains("rt_counts : register(u252")).map(|l| l.to_owned() + "\n").collect();
+    // (Where the program looks at each of its rays for a NaN itself, that place takes the whole test, and no ray is looked at twice.)
+    let (asked, places) = asks_for_more(&kept);
+    let (define, kept) = if places > 0 && places == kept.matches(".TraceRayInline(").count() { ("#define CAREFUL_ASKED_BEFORE\n", asked) } else { ("", kept) };
+    define.to_owned() + "#include \"careful_rays.hlsli\"\n" + &ends(&branches(&kept))
+}
+
+fn source(job: &Job) -> String {
+    let text = read(&job.from);
+    match job.form {
+        "careful" => careful(&text),
+        "boxless" => boxless(job).0,
         "held" => HOLDS.iter().fold(text, |text, (old, new)| {
             assert_eq!(text.matches(old).count(), 1, "{}: `{old}`", job.name);
             text.replace(old, new)
@@ -135,6 +173,8 @@ pub fn main(dxc: &Path, root: &Path, out: &Path) {
         strict,
     };
     let mut jobs: Vec<Job> = names.iter().map(|name| base(name, "careful", false)).collect();
+    let look_for_boxes: Vec<Job> = names.iter().map(|name| base(name, "boxless", false)).filter(|job| boxless(job).1 != 0).collect();
+    jobs.extend(look_for_boxes);
     jobs.push(base(HELD, "held", true));
     jobs.extend(CLASSIC.iter().map(|name| Job {
         name: (*name).to_owned(),
@@ -165,7 +205,7 @@ pub fn main(dxc: &Path, root: &Path, out: &Path) {
         let from = all.len();
         all.extend(&code);
         let hash = job.name.split('.').next().expect("a hash");
-        list += &format!("        Form {{ hash: 0x{hash}, kind: Kind::{}, code: &all[{from}..{}] }},\n", ["Careful", "Held", "Classic"][["careful", "held", "classic"].iter().position(|f| *f == job.form).expect("a form")], all.len());
+        list += &format!("        Form {{ hash: 0x{hash}, kind: Kind::{}, code: &all[{from}..{}] }},\n", ["Careful", "Boxless", "Held", "Classic"][["careful", "boxless", "held", "classic"].iter().position(|f| *f == job.form).expect("a form")], all.len());
     }
     list += "    ]\n}\n";
     std::fs::write(out.join("radeon.bin"), &all).expect("our programs for a Radeon");

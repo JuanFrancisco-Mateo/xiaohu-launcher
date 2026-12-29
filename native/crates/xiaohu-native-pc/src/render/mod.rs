@@ -31,6 +31,7 @@ pub(crate) mod buffers;
 mod cached;
 mod carry;
 pub(crate) mod canvas;
+pub(crate) mod careful;
 mod card;
 pub(crate) mod clock;
 pub(crate) mod compiled;
@@ -71,6 +72,7 @@ mod filling;
 mod finished;
 pub mod generate;
 mod given_back;
+mod gi_pace;
 mod guard;
 pub(crate) mod files;
 pub(crate) mod host_cache;
@@ -155,6 +157,7 @@ mod tokens;
 mod trial;
 mod usual;
 mod tick;
+pub(crate) use tick::on_slow_core;
 mod turns;
 pub(crate) mod views;
 pub(crate) mod warp;
@@ -186,6 +189,11 @@ pub(crate) fn first_card() -> Option<(u32, u64)> {
 }
 
 pub(crate) use upscaler::Lack;
+
+/// Whether ray tracing is only on trial on the player's card, which the menu says beside its row: with an RX 9000 under Windows ([`careful`]).
+pub(crate) fn rays_are_on_trial() -> bool {
+    card::rx_9000() && !crate::panels::on_wine()
+}
 
 /// See [`upscaler::lacks`].
 pub(crate) fn lacks_dlss() -> Option<(Lack, String)> {
@@ -227,6 +235,11 @@ pub fn contact_sheet(path: &std::path::Path) {
 /// How many of the engine's pipelines are asked for and not made yet.
 pub fn pipelines_waiting() -> u64 {
     hooks::pipelines_waiting()
+}
+
+/// Notes pipelines drawn since the last periodic recency tick without blocking (`XIAOHU_NATIVE_DRAWN_FLUSH=1`).
+pub(crate) fn note_drawn_lately() {
+    hooks::note_drawn_lately();
 }
 
 /// What was drawn with so far is written down when this comes back, or `most` is over; `last`: and nothing more is ([`ahead::written`]).
@@ -296,6 +309,11 @@ pub(crate) fn card_to_be() -> Option<(windows::Win32::Graphics::Dxgi::IDXGIAdapt
     card::to_be()
 }
 
+/// Whether the card of this name is an RTX 40 or 50.
+pub(crate) fn is_rtx_40_or_50(name: &str) -> bool {
+    arch::is_rtx_40_or_50(name)
+}
+
 /// The graphics cards of this PC by name, the fastest first.
 pub(crate) fn card_names() -> Vec<String> {
     card::names()
@@ -310,6 +328,7 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
 /// And whether the PC has memory to spare besides.
 pub(crate) fn card_memory_left() -> Option<(i64, bool)> {
     let [used, room] = card::memory_used()?;
+    let room = room.saturating_sub(guard::fg_room_unallocated().min(room / 2));
     let later = handles::files().map_or(0, |files| files.kept_for_later());
     Some((limit::left([used.saturating_sub(later), room]), limit::ordinary_has(0)))
 }
@@ -318,6 +337,7 @@ pub(crate) fn card_memory_left() -> Option<(i64, bool)> {
 /// allocated) so [`unseen`] trims do not trigger the tight small-card floor while upward growth still uses real [`card_memory_left`].
 pub(crate) fn card_memory_left_with_emergency() -> Option<(i64, i64, bool)> {
     let [used, room] = card::memory_used()?;
+    let room = room.saturating_sub(guard::fg_room_unallocated().min(room / 2));
     let (kept, holes) = handles::files().map_or((0, 0), |files| {
         (files.kept_for_later(), if crate::panels::on_wine() { 0 } else { files.memory().1 })
     });
@@ -332,14 +352,20 @@ pub(crate) fn large_card_left() -> Option<(i64, bool)> {
     let files = handles::files();
     let later = files.map_or(0, |files| files.kept_for_later());
     if !guard::soft_headroom() {
-        return Some((guard::left([used.saturating_sub(later), room]), limit::ordinary_has(0)));
+        return Some((guard::left_for_large([used.saturating_sub(later), room]), limit::ordinary_has(0)));
     }
     if room == 0 {
         return None;
     }
+    let room = room.saturating_sub(guard::fg_room_unallocated().min(room / 2));
     let spare = files.map_or(0, |files| files.memory().1);
     let active = used.saturating_sub(later.saturating_add(spare));
     Some((guard::left_with_demoted([active, room], strayed::demoted_active()), limit::ordinary_has(0)))
+}
+
+/// Records the planned output resolution and HDR flag before the first frame so `fg_room` can reserve from the start.
+pub(crate) fn plan_fg_output(width: u32, height: u32, hdr: bool) {
+    guard::plan_output(width, height, hdr);
 }
 
 /// Whether anybody looks after a full card ([`guard`]).

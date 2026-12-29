@@ -55,6 +55,7 @@ mod touchpad;
 pub mod truekeys;
 mod vehicle;
 pub mod vibration;
+mod vise_input;
 pub mod ways;
 mod xinput;
 
@@ -94,7 +95,7 @@ pub struct Host {
     pub frame: fn() -> u64,
     /// The world has been drawn: such a script leaves out what was meant for the menus before it.
     pub world_drawn: fn() -> bool,
-    /// Pads, keys and mouse are kept from the game: a panel of ours has them. Nothing else may ever do that, no test either: whoever sits there can
+    /// Pads, keys and mouse are kept from the game: a panel of ours has them. Nothing else may ever do that (but VISE's menu, [`set_vise_enabled`]), no test either: whoever sits there can
     /// always take over. Asked once a frame and for every message.
     pub held_out: fn() -> bool,
     /// Does what the player asked. On the thread that makes the frame, which it must not hold up.
@@ -149,8 +150,14 @@ fn hold(controls: &[u32]) {
     }
 }
 
+/// VISE was loaded for the player: while its menu is open the pads, the keys and the mouse are kept from the game as for a panel of ours. (Ours can
+/// be opened over it all the same, so nobody is shut out.) Without this call nothing of VISE is ever asked.
+pub fn set_vise_enabled(on: bool) {
+    vise_input::set_enabled(on);
+}
+
 fn held_out() -> bool {
-    HOST.get().is_some_and(|host| (host.held_out)())
+    vise_input::open() || HOST.get().is_some_and(|host| (host.held_out)())
 }
 
 fn ask(what: Asked) {

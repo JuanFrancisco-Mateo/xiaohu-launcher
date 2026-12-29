@@ -24,11 +24,18 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
 use windows::core::{Interface, PCSTR, PCWSTR};
 
+use super::careful::{self, Part};
 use super::recorder::Open;
 use super::record::said;
 
 /// So many names are told of a list that stopped, from the last one before the commands the card was at.
 const NAMES: usize = 40;
+/// The same with [`Part::Record`]: all that were begun. (A card reads some 80 ahead.)
+const ALL_NAMES: usize = 600;
+
+fn names() -> usize {
+    if careful::on(Part::Record) { ALL_NAMES } else { NAMES }
+}
 
 /// What a marker stands for.
 pub(crate) struct Crumb {
@@ -250,7 +257,12 @@ fn by_our_marks() -> String {
 }
 
 /// The pieces of a list that the card had begun and not ended; none: all had ended.
-fn under_way(crumbs: &[Crumb], [begun, ended]: [u32; 2]) -> Option<String> {
+fn under_way(crumbs: &[Crumb], said: [u32; 2]) -> Option<String> {
+    under_way_of(crumbs, said, names())
+}
+
+/// The same, with so many names at the most.
+fn under_way_of(crumbs: &[Crumb], [begun, ended]: [u32; 2], names: usize) -> Option<String> {
     let (begun, ended, all) = (begun as usize, ended as usize, crumbs.len());
     if ended > all {
         return None;
@@ -262,7 +274,7 @@ fn under_way(crumbs: &[Crumb], [begun, ended]: [u32; 2]) -> Option<String> {
         let _ = write!(text, "; it was at the only piece under way, of \"{}\"", crumbs[ended].name);
     }
     text += "; there:";
-    for (i, crumb) in crumbs.iter().enumerate().take(until + 3).skip(ended.saturating_sub(2)).take(NAMES) {
+    for (i, crumb) in crumbs.iter().enumerate().take(until + 3).skip(ended.saturating_sub(2)).take(names) {
         let _ = write!(text, " [{}{} {}{}]", i + 1, if (ended..until).contains(&i) { " HERE" } else { "" }, crumb.says(), if crumb.many { " and later ones" } else { "" });
     }
     Some(text)
@@ -456,6 +468,15 @@ pub(crate) fn ask(says: Where, all: All) {
     let _ = ALL.set(all);
 }
 
+/// Who knows one of our heaps by the number of its object and the address in question.
+type Heaps = Box<dyn Fn(usize, u64) -> Option<String> + Send + Sync>;
+static HEAPS: OnceLock<Heaps> = OnceLock::new();
+
+/// `says` is asked which heap of ours it is that Windows names at such an address. (With [`Part::Record`].)
+pub(super) fn ask_heaps(says: Heaps) {
+    let _ = HEAPS.set(says);
+}
+
 /// All that is known of a device that is gone, for the end of a message. Whoever asks later (the present that fails) is told the same.
 pub(crate) fn told(device: &ID3D12Device) -> String {
     static SAID: OnceLock<String> = OnceLock::new();
@@ -519,13 +540,17 @@ fn known(device: &ID3D12Device, names: bool) -> String {
     let mut text = String::new();
     if watched() {
         text += &fault(device, names);
+        if careful::on(Part::Record) {
+            text += &around_it(device);
+        }
     }
     if by_windows() {
         text += &lists_of(device, names);
     } else if ours() {
         text += &by_our_marks();
     }
-    if !text.contains(COULD_NOT_READ)
+    // (With [`Part::Record`] with an address, too: what lies around it says more than its number.)
+    if (careful::on(Part::Record) || !text.contains(COULD_NOT_READ))
         && let Some(all) = ALL.get()
     {
         let _ = write!(text, "; addresses of the card's: {}", all());
@@ -538,6 +563,16 @@ const COULD_NOT_READ: &str = "; it could not read ";
 /// An address as the device gives it. Intel's begin above bit 47, which is repeated above there, and the one its card could not read comes without that.
 fn whole(at: u64) -> u64 {
     if at >> 47 == 1 { at | 0xffff << 48 } else { at }
+}
+
+/// Where a thing begins whose read past all bounds ends at `at`. The converter takes an offset that is out of all bounds (one below nought is, too) for the
+/// last there can be: 64 bytes less than 2 GiB behind the beginning of raw bytes, or the last of 2^27 texels. From a thing that begins on 64 KiB all of
+/// these lie in the last 4 KiB before such a border, so another address has none.
+fn begins(at: u64) -> impl Iterator<Item = u64> {
+    /// Raw bytes and texels of 16 bytes; of 12, 8, 4, 2 and 1.
+    const REACH: [u64; 6] = [16 << 27, 12 << 27, 8 << 27, 4 << 27, 2 << 27, 1 << 27];
+    let border = (at | 0xfff) + 1;
+    REACH.into_iter().filter(move |_| border.is_multiple_of(64 << 10)).filter_map(move |reach| border.checked_sub(reach).filter(|&from| from != 0))
 }
 
 /// The address the card could not read, what is there now, and what was there and went lately.
@@ -567,6 +602,40 @@ fn fault(device: &ID3D12Device, names: bool) -> String {
         }
         text
     }
+}
+
+/// What of ours is at the address the card could not read, before it and behind it, and which heaps Windows has there. (In words a record has.)
+fn around_it(device: &ID3D12Device) -> String {
+    let Ok(kept) = device.cast::<ID3D12DeviceRemovedExtendedData1>() else { return String::new() };
+    // SAFETY: as in [`fault`]; of an object only its number is taken.
+    let (va, objects) = unsafe {
+        let Ok(found) = kept.GetPageFaultAllocationOutput1() else { return String::new() };
+        let (mut objects, mut node) = (Vec::new(), found.pHeadExistingAllocationNode);
+        while let Some(n) = node.as_ref()
+            && objects.len() < 12
+        {
+            objects.extend(Option::as_ref(&n.pObject).map(|object| object.as_raw() as usize));
+            node = n.pNext;
+        }
+        (whole(found.PageFaultVA), objects)
+    };
+    if va == 0 {
+        return String::new();
+    }
+    let (is_there, mut text) = careful::around(va);
+    for from in begins(va) {
+        if let Some(what) = careful::ends_before(from, va) {
+            text += &format!("; or it was read as of {from:#x}, behind the end of {what}");
+        }
+    }
+    for object in objects {
+        match HEAPS.get().and_then(|says| says(object, va)) {
+            Some(heap) => text += &format!("; it is {heap}"),
+            None if !is_there => text += "; a heap there is not on our own list",
+            None => {}
+        }
+    }
+    text
 }
 
 /// What the runtime kept of the lists the card did not finish: of ours by our names, of any other (the window's, Streamline's, a library's) what it is called.
@@ -649,6 +718,18 @@ mod tests {
         }
     }
 
+    /// The addresses of an RX 9070 XT and an RX 9060 XT (29 Dec 2026).
+    #[test]
+    fn a_read_past_all_bounds_leads_back_to_where_its_thing_begins() {
+        assert_eq!([0x7_96c3_f000, 0x7_a67f_f000].map(|at| begins(at).next()), [Some(0x7_16c4_0000), Some(0x7_2680_0000)]);
+        assert_eq!(begins(0x7_96c3_f000).collect::<Vec<_>>(), [0x7_16c4_0000, 0x7_36c4_0000, 0x7_56c4_0000, 0x7_76c4_0000, 0x7_86c4_0000, 0x7_8ec4_0000]);
+        // From the beginning on, as the converter bounds a raw read, and as it bounds one of texels of four bytes.
+        for reach in [0x7fff_ffc0, 4 * 0x07ff_ffff] {
+            assert!(begins(0x5_1234_0000 + reach).any(|from| from == 0x5_1234_0000), "{reach:#x}");
+        }
+        assert_eq!([0, 0xf000, 0x7_96c3_e000, 0x7_96c4_0000].map(|at| begins(at).count()), [0; 4]);
+    }
+
     #[test]
     fn the_record_is_on_when_asked_for_and_after_a_loss() {
         assert_eq!([wanted(None, false), wanted(None, true)], [[false; 2], [true; 2]]);
@@ -724,6 +805,15 @@ mod tests {
         let many = [Crumb { name: "draw cs=0".into(), size: None, marked: true, many: true }];
         let text = under_way(&many, [1, 0]).unwrap();
         assert!(text.contains("[1 HERE draw cs=0 and later ones]") && !text.contains("only piece"), "{text}");
+    }
+
+    #[test]
+    fn all_that_was_begun_has_a_name_where_that_is_wanted() {
+        let crumbs: Vec<Crumb> = (0..1584).map(|i| Crumb { name: format!("cs={i}"), size: None, marked: true, many: false }).collect();
+        let named = |text: Option<String>| text.unwrap().matches(" HERE").count();
+        // (What the record of an RX 9070 XT had: 79 were under way, and 38 of them had names.)
+        assert_eq!([NAMES, ALL_NAMES].map(|most| named(under_way_of(&crumbs, [966, 887], most))), [38, 79]);
+        assert_eq!(named(under_way(&crumbs, [966, 887])), 38, "and so it is on every other card");
     }
 
     #[test]

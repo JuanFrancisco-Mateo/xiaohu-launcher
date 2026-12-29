@@ -951,13 +951,16 @@ fn make_of<C: AsRef<[u8]> + Sync>(
         let mut missing = Vec::new();
         let halves = pairs(&large, &pixels, &mut missing);
         hold().went.missing.extend(missing);
+        // (They go in by their own order and not by which thread is done first: so a mesh program's forms have the same numbers in every pack.)
+        let done = Mutex::new(BTreeMap::new());
         let half = |n: usize| {
             let half: &Half<'_> = &halves[n];
             let made = checked(half.made(), check);
-            hold().add(made, false);
+            done.lock().unwrap_or_else(|e| e.into_inner()).insert(n, made);
         };
         let from = containers.len() as u64;
         all = each(halves.len(), threads, &half, &|done| tell(from + (total - from) * done as u64 / halves.len().max(1) as u64, total));
+        done.into_inner().unwrap_or_else(|e| e.into_inner()).into_values().for_each(|made| hold().add(made, false));
     }
 
     let State { pack, mut went, failed, .. } = state.into_inner().unwrap_or_else(|e| e.into_inner());

@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicU32;
 use xiaohu_native_game::settings::Light;
 
 use super::*;
+use crate::engine::parts::ESTIMATE_SHARED;
 use crate::render::desc::Pipeline;
 use crate::render::decode::pc_format;
 use crate::render::rays::own_buffer;
@@ -156,6 +157,7 @@ enum Part {
     Neutral,
     Nothing,
     Measured,
+    RaiseShared,
 }
 const CODE: [&[u8]; 12] = [
     include_bytes!("../../shaders/estimate_keep.dxil"),
@@ -171,8 +173,35 @@ const CODE: [&[u8]; 12] = [
     include_bytes!("../../shaders/estimate_nothing.dxil"),
     include_bytes!("../../shaders/estimate_measured.dxil"),
 ];
+/// Compiled from `raise_shared` in `shaders/estimate.hlsl`; empty until somebody compiles it.
+const CODE_SHARED: &[u8] = include_bytes!("../../shaders/estimate_raise_shared.dxil");
 const CORNER: &[u8] = include_bytes!("../../shaders/estimate_corner.dxil");
 const MIRROR: &[u8] = include_bytes!("../../shaders/estimate_mirror.dxil");
+
+/// What each part is called where the card's time goes by names ([`clock`]): without one it counted as the engine's program in front of it.
+const NAMES: [&str; 13] = [
+    "light estimate: keep", "light estimate: mean", "light estimate: place", "light estimate: gather", "light estimate: gather more", "light estimate: raise",
+    "light estimate: air", "light estimate: reflect", "light estimate: bound", "light estimate: neutral", "light estimate: nothing", "light estimate: measured",
+    "light estimate: raise, shared",
+];
+
+/// Whether the light of each pixel may be worked out once for four at one depth (`raise_shared` in `shaders/estimate.hlsl`, [`ESTIMATE_SHARED`]): only without
+/// rays, and only with a program of its own (its file is empty until somebody compiles it).
+fn shares(rays: bool) -> bool {
+    if rays || !ESTIMATE_SHARED.wanted() {
+        return false;
+    }
+    if !has_shared() {
+        ESTIMATE_SHARED.is_not("shaders/estimate_raise_shared.dxil was never compiled");
+        return false;
+    }
+    ESTIMATE_SHARED.is_there("our own light around is worked out once for four pixels at one depth");
+    true
+}
+
+pub(super) fn has_shared() -> bool {
+    !CODE_SHARED.is_empty()
+}
 
 /// The bytes of what is kept from frame to frame, as `shaders/estimate.hlsl` has it: the cells and the points.
 const CELLS: u64 = 64 * 36;
@@ -182,6 +211,8 @@ const POINT_BYTES: u64 = (160 * 90 * 16 + 2) * 16;
 struct Passes {
     signature: ID3D12RootSignature,
     parts: Vec<ID3D12PipelineState>,
+    /// Created on first use when `ESTIMATE_SHARED` is active; failure here never breaks the other passes.
+    raise_shared: OnceLock<Option<ID3D12PipelineState>>,
     /// For a mirror's view, by the format of what is drawn into.
     mirror: Mutex<Vec<(u32, Option<ID3D12PipelineState>)>>,
     cells: ID3D12Resource,
@@ -202,6 +233,8 @@ struct Colours {
 pub(super) struct Estimate {
     /// Nothing is built for rays in this run.
     pub(super) without_rays: AtomicBool,
+    /// See [`shares`].
+    pub(super) shared: AtomicBool,
     passes: OnceLock<Option<Passes>>,
     colours: Mutex<Option<Colours>>,
     /// The roles somebody followed already (for the log).
@@ -210,7 +243,8 @@ pub(super) struct Estimate {
 
 impl Default for Estimate {
     fn default() -> Estimate {
-        Estimate { without_rays: AtomicBool::new(!crate::render::light::rays()), passes: OnceLock::new(), colours: Mutex::default(), said: AtomicU32::new(0) }
+        let rays = crate::render::light::rays();
+        Estimate { without_rays: AtomicBool::new(!rays), shared: AtomicBool::new(shares(rays)), passes: OnceLock::new(), colours: Mutex::default(), said: AtomicU32::new(0) }
     }
 }
 
@@ -223,22 +257,38 @@ fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
     D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() }
 }
 
+fn compute_pso(device: &ID3D12Device, signature: &ID3D12RootSignature, bytes: &[u8]) -> Result<ID3D12PipelineState, String> {
+    // SAFETY: plain creation; a program of ours, whose root signature stands in it.
+    unsafe {
+        let mut desc =
+            D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())), CS: code(bytes), ..Default::default() };
+        let made = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
+        std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+        made.map_err(err("a program of the light estimate"))
+    }
+}
+
 impl Passes {
     fn new(device: &ID3D12Device) -> Result<Passes, String> {
-        // SAFETY: plain creations; programs of ours, whose root signature stands in each of them.
-        let (signature, parts) = unsafe {
-            let signature: ID3D12RootSignature = device.CreateRootSignature(0, CODE[0]).map_err(err("the light estimate's root signature"))?;
-            let make = |bytes: &&[u8]| {
-                let mut desc =
-                    D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())), CS: code(bytes), ..Default::default() };
-                let made = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
-                std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
-                made.map_err(err("a program of the light estimate"))
-            };
-            (signature.clone(), CODE.iter().map(make).collect::<Result<Vec<_>, _>>()?)
-        };
+        // SAFETY: plain creation; programs of ours, whose root signature stands in each of them.
+        let signature: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, CODE[0]) }.map_err(err("the light estimate's root signature"))?;
+        let parts = CODE.iter().map(|bytes| compute_pso(device, &signature, bytes)).collect::<Result<Vec<_>, _>>()?;
         // (New memory of the card's is nought: nothing is kept yet, which the programs ask first.)
-        Ok(Passes { signature, parts, mirror: Mutex::default(), cells: own_buffer(device, CELL_BYTES)?, points: own_buffer(device, POINT_BYTES)? })
+        Ok(Passes { signature, parts, raise_shared: OnceLock::new(), mirror: Mutex::default(), cells: own_buffer(device, CELL_BYTES)?, points: own_buffer(device, POINT_BYTES)? })
+    }
+
+    /// The shared-quad `raise` pipeline, built once on first use; `None` if uncompiled or refused by the driver.
+    fn raise_shared(&self, device: &ID3D12Device) -> Option<&ID3D12PipelineState> {
+        self.raise_shared
+            .get_or_init(|| {
+                if CODE_SHARED.is_empty() {
+                    return None;
+                }
+                compute_pso(device, &self.signature, CODE_SHARED)
+                    .inspect_err(|e| tracing::warn!("light estimate: raise_shared unavailable, falling back to raise: {e}"))
+                    .ok()
+            })
+            .as_ref()
     }
 
     /// The pipeline that adds light into a target of `format`.
@@ -425,7 +475,16 @@ impl Recorder {
             list.SetComputeRootUnorderedAccessView(3, p.cells.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(4, p.points.GetGPUVirtualAddress());
             for &(part, [x, y], z) in parts {
-                list.SetPipelineState(&p.parts[part as usize]);
+                // (The high bits keep these apart from the engine's objects and from draws and passes.)
+                self.timed(1 << 61 | part as u64, || format!("our own: {}", NAMES[part as usize]));
+                let pso = match part {
+                    Part::RaiseShared => match p.raise_shared(&self.r.device) {
+                        Some(pso) => pso,
+                        None => continue,
+                    },
+                    _ => &p.parts[part as usize],
+                };
+                list.SetPipelineState(pso);
                 list.Dispatch(x, y, z);
                 barrier(list, false);
             }
@@ -479,7 +538,14 @@ impl Recorder {
                     let Some(depth) = self.read_by(1, &roots, plan, |s| s.shows_depth(false) && s.size() == size) else {
                         return self.r.why("light estimate: no depth of the picture's size where the engine resolves its light");
                     };
-                    let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Raise, groups, 1)];
+                    let use_shared = self.r.estimate.shared.load(Relaxed)
+                        && ESTIMATE_SHARED.works()
+                        && self.passes().is_some_and(|p| p.raise_shared(&self.r.device).is_some());
+                    let raise = match use_shared {
+                        true => (Part::RaiseShared, size.map(|s| s.div_ceil(16)), 1),
+                        false => (Part::Raise, groups, 1),
+                    };
+                    let parts = [GATHERED[0], GATHERED[1], GATHERED[2], raise];
                     self.run_passes(list, &image, depth.slot, [wanted.share, 0.0], size, &parts);
                 }
                 Role::Keeps => self.run_passes(list, &image, image.slot, [wanted.share, 0.0], size, &[(Part::Keep, [64, 36], 1), (Part::Mean, [1, 1], 1)]),

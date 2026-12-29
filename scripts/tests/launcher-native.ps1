@@ -1020,6 +1020,22 @@ public static class XiaohuCloudTest {
         $env:VICTORY_XESS_PATH = $savedXessEnv.V
     }
 
+    # ---- "60 fps": one row of Native's own beside Classic's ----
+    $sixtyOf = { '{"managed_keys":["A"],"pages":[1],"settings":[{"id":"x"},{"id":"console","page":"p","section":"visual","section_label_key":"k","section_label_fallback":"f"},{"id":"upscaler_mode"}]}' | ConvertFrom-Json }
+    $sixty = Add-NativeOnlyRows (Add-NativeOnlyRows (& $sixtyOf))
+    $sixtyRow = @($sixty.settings | Where-Object { $_.id -eq 'fps60' })
+    Test-That ((@($sixty.settings | ForEach-Object { $_.id }) -join ' ') -ceq 'x fps60 console upscaler_mode' -and $sixtyRow.Count -eq 1 -and $sixtyRow[0].section -eq 'visual' -and
+        $sixtyRow[0].default -eq 'off' -and (@($sixty.managed_keys) -join ' ') -ceq 'A XIAOHU_FPS60') '60 fps is one row beside the console, off by itself'
+    Test-That ((@($sixtyRow[0].values | ForEach-Object { "$($_.id):$($_.writes[0].key)=$($_.writes[0].value)" }) -join ' ') -ceq 'off:XIAOHU_FPS60=0 on:XIAOHU_FPS60=1') '60 fps writes its own line and no other'
+    $sixtyCards = @('NVIDIA GeForce RTX 4070', 'NVIDIA GeForce RTX 4060 Laptop GPU', 'NVIDIA GeForce RTX 4070 Ti SUPER', 'NVIDIA GeForce RTX 5080', 'NVIDIA GeForce RTX 3080', 'NVIDIA GeForce RTX 2060',
+        'Quadro RTX 4000', 'Quadro RTX 5000', 'NVIDIA GeForce GTX 1660 Ti', 'AMD Radeon RX 7800 XT', 'Intel(R) Arc(TM) B580 Graphics' | ForEach-Object { [int](Test-NativeSixtyCard $_) }) -join ''
+    Test-That ($sixtyCards -ceq '11110000000') "60 fps is offered on an RTX 40 or 50 alone ($sixtyCards)"
+    $sixtyText = ([IO.File]::ReadAllText((Join-Path $tree 'locales\en.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
+    Test-That ($sixtyText.'setting.fps60.label' -ceq $NativeSixtyLabel -and $sixtyText.'setting.fps60.about' -ceq $NativeSixtyAbout) '60 fps says the same with and without the language files'
+    $sixtyNone = Add-NativeOnlyRows ('{"pages":[1],"settings":[{"id":"x"}]}' | ConvertFrom-Json)
+    Test-That (@($sixtyNone.settings).Count -eq 1) 'without those rows nothing is added'
+    if ([IO.File]::Exists($real)) { Test-That (-not (Get-NativeRowNote (Read-NativeTable $tree) 'fps60' '1' 'On' 'en').Dim) 'Native has 60 fps' }
+
     # ---- Native on a Radeon: which PC, which card, and what is said where not ----
     $n40 = 'NVIDIA GeForce RTX 4070', 12010; $r6 = 'AMD Radeon RX 6700 XT', 12272; $small = 'AMD Radeon(TM) Graphics', 512
     foreach ($c in @(
@@ -1073,6 +1089,16 @@ public static class XiaohuCloudTest {
     $null = Restore-NativeBackupFile $nIni ($utf8.GetBytes($seedNIni)) $true $nc.Place
     $null = Restore-NativeBackupFile $nMenu ($utf8.GetBytes($seedNMenu)) $true $nc.Place
     Test-That (([IO.File]::ReadAllText($nIni) -ceq $seedNIni) -and ([IO.File]::ReadAllText($nMenu) -ceq $seedNMenu)) 'Restore-NativeBackupFile restores Native settings.ini and menu_style.ini byte for byte'
+
+    # "60 fps": the later click counts, in the launcher or in F1.
+    $sixtySeed = "console = series-s`r`nfps60 = 1`r`noptimised = 1`r`n"
+    Put $nMenu $sixtySeed; Put "$($nc.Title)\playing" ''
+    $holds = New-Object IO.FileStream("$($nc.Title)\playing", [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try { $sixtySaid = @(Clear-NativeSixtyKept $nc.Place) } finally { $holds.Dispose() }
+    $sixtyLeft = [IO.File]::ReadAllText($nMenu) -ceq $sixtySeed
+    $sixtySaid += (Clear-NativeSixtyKept $nc.Place), (Clear-NativeSixtyKept $nc.Place), (Clear-NativeSixtyKept $null)
+    Test-That (($sixtySaid -join ' ') -ceq 'plays gone none none' -and $sixtyLeft -and [IO.File]::ReadAllText($nMenu) -ceq "console = series-s`r`noptimised = 1`r`n") "60 fps clicked in the launcher takes F1's older word for it away, and nothing else ($($sixtySaid -join ' '))"
+    [IO.File]::Delete("$($nc.Title)\playing"); Put $nMenu $seedNMenu
 
     # ---- Words ----
     $used = @([regex]::Matches($text + [IO.File]::ReadAllText((Join-Path $scripts 'launcher-gui.ps1')), "Get-NativeText '([a-z_]+)'") | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)

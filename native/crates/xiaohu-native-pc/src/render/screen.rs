@@ -426,18 +426,24 @@ impl State {
         // SAFETY: an open list of ours; the buffer, the pictures (kept with the list) and the panels' sheets live until it has run.
         let read = unsafe {
             let bright = planes[under].colours == BRIGHT;
+            let allow_neural = self.generated.worked.is_none() && super::neural::asked();
+            let allow_warp = (gathers || !self.generated.on()) && warp::wanted();
+            let opened = self.generated.worked.is_none() && (allow_neural || allow_warp);
+            if opened {
+                super::layouts::lay_open(&list, &picture, true);
+            }
             // (Before the interface and the panels come over it.)
             let worked = match self.generated.worked.take() {
                 Some(worked) => {
                     flight.keeps.push(Box::new(worked.0.clone()));
                     Some(worked)
                 }
-                None => super::neural::over(&self.device, &list, &picture.resource, bright.then_some(chain.white), &mut flight.keeps),
+                None => super::neural::over(&self.device, &list, &picture.resource, bright.then_some(chain.white), allow_neural, &mut flight.keeps),
             };
             let (texture, format_of_it) = worked.as_ref().map_or((&picture.resource, format), |(t, f)| (t, *f));
             let turned = if gathers {
                 let of = warp::Picture { texture, size: picture_is, format: format_of_it };
-                let turned = self.warp.before_streamline(&self.device, &list, of, inputs.as_ref(), size, &mut flight.keeps);
+                let turned = self.warp.before_streamline(&self.device, &list, of, inputs.as_ref(), size, allow_warp, &mut flight.keeps);
                 turned.map(|(texture, said)| {
                     field = Some(said);
                     texture
@@ -448,8 +454,11 @@ impl State {
                 }
                 None
             } else {
-                self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, &mut flight.keeps)
+                self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, allow_warp, &mut flight.keeps)
             };
+            if opened {
+                super::layouts::lay_open(&list, &picture, false);
+            }
             let under = || Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright };
             if let Some((plain, view)) = &plain {
                 let laid = Laid { under: under(), over: None, moved: None, white: chain.white };
