@@ -34,7 +34,9 @@
 //! "Faster on Radeon" has the like, `radeon-fast-off.marker`, and for a start that ends before the
 //! game runs too: it is written when the start begins ([`radeon_fast_starts`]) and taken away once
 //! the game ran a while or was ended in order. What is left says that the set is off by itself
-//! ([`radeon_fast_ended`]).
+//! ([`radeon_fast_ended`]): after an ended start until the version is another, after a lost card for
+//! good. An RX 6000 that is lost is written there without the set too: what it hung with is not to
+//! come back with the next start (`apps/xiaohu` `amd_try.rs`).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -238,17 +240,19 @@ pub(crate) fn note_device_removed(reason_hr: Option<u32>) {
         return;
     };
     if !HANG_SEEN_WRITTEN.swap(true, Ordering::Relaxed) {
-        if RADEON_FAST.load(Ordering::Relaxed) {
+        let fast = RADEON_FAST.load(Ordering::Relaxed);
+        if fast || crate::amdgen::is_host_windows_rdna2() {
             RADEON_FAST_STARTS.store(false, Ordering::SeqCst);
             match write_radeon_fast(&state.data_dir, xiaohu_core::version::VERSION, RadeonFastEnded::Card) {
                 Ok(()) => tracing::info!(
                     marker = RADEON_FAST_FILE_NAME,
-                    "the card was lost with \"Faster on Radeon\" on: it is off by itself from the next start on (XIAOHU_RADEON_FAST=1 keeps it on)"
+                    fast,
+                    "the Radeon was lost: \"Faster on Radeon\" is off by itself from the next start on (XIAOHU_RADEON_FAST=1 keeps it on)"
                 ),
                 Err(err) => tracing::warn!(
                     marker = RADEON_FAST_FILE_NAME,
                     error = %err,
-                    "could not record that the card was lost with \"Faster on Radeon\" on"
+                    "could not record that the Radeon was lost"
                 ),
             }
         }
@@ -463,8 +467,12 @@ pub fn note_radeon_fast() {
     RADEON_FAST.store(true, Ordering::Relaxed);
 }
 
-/// Whether an earlier run of this version with "Faster on Radeon" lost the card on this PC, or its
-/// start ended. As it was when first asked, so not of this run ([`radeon_fast_starts`] asks first).
+/// Whether an earlier run with "Faster on Radeon" lost the card on this PC (an RX 6000: any run), or
+/// a start of this version with it ended. As it was when first asked, so not of this run
+/// ([`radeon_fast_starts`] asks first).
+///
+/// The lost card counts with every later version too: turned on again by an update, the set would
+/// have all shaders made anew, only to hang once more.
 pub fn radeon_fast_ended() -> Option<RadeonFastEnded> {
     static ENDED: OnceLock<Option<RadeonFastEnded>> = OnceLock::new();
     *ENDED.get_or_init(|| {
@@ -473,13 +481,23 @@ pub fn radeon_fast_ended() -> Option<RadeonFastEnded> {
     })
 }
 
+/// The same of this version alone: for a set the player asked for, which a later version may try again.
+pub fn radeon_fast_ended_with_this_version() -> bool {
+    xiaohu_core::config::Config::load()
+        .is_ok_and(|config| radeon_fast_mark(&config.data_dir).is_some_and(|(of, _)| of == xiaohu_core::version::VERSION))
+}
+
 fn radeon_fast_ended_with(data_dir: &Path, version: &str) -> Option<RadeonFastEnded> {
+    let (of, why) = radeon_fast_mark(data_dir)?;
+    (why == RadeonFastEnded::Card || of == version).then_some(why)
+}
+
+/// What the mark says: the version, and why.
+fn radeon_fast_mark(data_dir: &Path) -> Option<(String, RadeonFastEnded)> {
     let body = std::fs::read_to_string(data_dir.join(RADEON_FAST_FILE_NAME)).ok()?;
     let value = |key: &str| body.lines().find_map(|line| line.trim().strip_prefix(key));
-    if value("version=") != Some(version) {
-        return None;
-    }
-    Some(if value("why=") == Some(RadeonFastEnded::Card.word()) { RadeonFastEnded::Card } else { RadeonFastEnded::Start })
+    let why = if value("why=") == Some(RadeonFastEnded::Card.word()) { RadeonFastEnded::Card } else { RadeonFastEnded::Start };
+    Some((value("version=")?.to_owned(), why))
 }
 
 fn write_radeon_fast(data_dir: &Path, version: &str, why: RadeonFastEnded) -> std::io::Result<()> {
@@ -596,15 +614,17 @@ mod tests {
     }
 
     #[test]
-    fn what_ended_with_faster_on_radeon_is_known_until_the_version_is_another() {
+    fn a_lost_radeon_is_known_for_good_and_an_ended_start_until_the_version_is_another() {
         let home = xiaohu_core::test_home::TestHome::new("radeon_fast_ended");
         let dir = home.data_dir();
         assert_eq!(radeon_fast_ended_with(&dir, "3.10.0"), None, "nothing written");
         for why in [RadeonFastEnded::Start, RadeonFastEnded::Card] {
             write_radeon_fast(&dir, "3.10.0", why).unwrap();
             assert_eq!(radeon_fast_ended_with(&dir, "3.10.0"), Some(why));
-            assert_eq!(radeon_fast_ended_with(&dir, "3.10.1"), None);
-            assert_eq!(radeon_fast_ended_with(&dir, "3.10"), None);
+            let later = (why == RadeonFastEnded::Card).then_some(why);
+            assert_eq!(radeon_fast_ended_with(&dir, "3.10.1"), later);
+            assert_eq!(radeon_fast_ended_with(&dir, "3.10"), later);
+            assert_eq!(radeon_fast_mark(&dir), Some(("3.10.0".to_owned(), why)));
         }
     }
 

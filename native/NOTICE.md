@@ -19,10 +19,17 @@
 > - `engine/effects.rs`, the blur that is put back once; `render/pipelines.rs`, which unused pipelines go first: Suspect's own.
 > - `system/pieces.rs`, `XIAOHU_NATIVE_PC_PIECES_STAY`: LFreitag's pull request 3 to hustler-amd (8ea6a7d); taken over.
 > - `xiaohu-native-input` `mouselook.rs`, the raw mouse that comes back with the focus: Suspect's own; taken over.
+> - `render/dlss.rs` and `render/arch.rs`, per-card and per-mode default DLSS Super Resolution presets (`XIAOHU_NATIVE_DLSS_MODEL_BY_CARD`): written anew for Xiaohu Native; per-card Turing/Ampere split matches our Classic engine (`crates/xiaohu-gpu/src/dlss.rs`), and the FP8-absent K rule and Ada Quality/Balanced K split reflect public NVIDIA DLSS SDK guidance and prior GPL-3.0-or-later implementations in Suspect 3.1.1, Hurricane 2.6.3, Tequila 0.8.2, and Vodka 0.9.1.
 >
 > From our own Classic engine: `engine/mends/first_move.rs` (that a first move is none was found by manupa14, larp-more-better's pull request 578),
 > `hair_sun.rs`, `far_corners.rs` (found by the PengVIn contributors), `water_glass.rs` (the find and the eight bytes are the **Coroq** contributors',
 > copyright (C) 2026) and `phone_light.rs` (found by larp-more-better).
+>
+> Added here, not in the base: `settings/flare_floor.rs` (`XIAOHU_NATIVE_FLARE_FLOOR`, night lens-flare resolution floor <= 270 px, `div` 2..=3): from **Tequila** (`recompdev/tequila`, v0.8.2, commits `79831197` / #201 and `34b3c5cc` by Marc Mas, after Issue #129 by wbkepler, larp-more-better `ce391be`/`fb6174f`/`9fc9098`, and neon-flamingo `534a9de`/`55dab14`, GPL-3.0-or-later); written anew here.
+>
+> Added here, not in the base: `engine/small.rs` (`full_sun_shadows`, `XIAOHU_NATIVE_FULL_SUN_SHADOWS`, keeps sun shadows at full resolution): call site and bytes from our own Classic `apps/xiaohu/src/sharp_shadows.rs`, after **Peacerabbit/lmb-sun-shadow-fix** (v0.8.1-shadowfix-3) and **Tequila** (`recompdev/tequila`, v0.8.2, commit `d54775e7` `no_halfres`, GPL-3.0-or-later); written anew here.
+>
+> Added here, not in the base: `render/xess.rs` (pause/reset on live multiplier change, smoothed non-Intel frame time, and last-present status checks): fixes adapted from **Tequila** (`recompdev/tequila`, v0.8.2, commit `ef01cace` / #152 by Marc Mas, and its `Took` smoother, GPL-3.0-or-later); written anew here.
 >
 > **The licence of the finished programs** (`xiaohu-native.exe`, `xiaohu_native.dll`, `xiaohu-native-maker.exe`, and the program they make of the
 > player's own copy of the game) is the **GNU GPL, version 3 only**, because TrueKeys is part of them ([PROGRAM-LICENSE.txt](PROGRAM-LICENSE.txt)).
@@ -207,6 +214,12 @@ Darner is free software under the **GNU General Public License, version 3 or lat
 - **Textures go on a thread of their own** (native: `render/textures.rs`, `let_go`): the idea is Hurricane's by Kham-Dev,
   <https://github.com/Kham-Dev/Hurricane>, commit `4d601c1` (`crates/hurricane-dx12/src/render/textures.rs`, GPL-3.0-or-later); written anew here.
 - **Brazilian Portuguese texts** (`locales/pt-BR.json`): most of the wording is StonecatCollie's.
+- **The plants of the fields on an RX 7000** (`render/recorder.rs`, `in_turn`): that a renderer of this kind needs the wait there, and on by itself, is from
+  Hurricane by Kham (`github.com/Kham-Dev/Hurricane`, commit `1f2f502`, GPL-3.0-or-later). The code is our own.
+- **No rays before a first build on a Radeon** (`render/structures.rs`, `asks_too_early`): that such a renderer leaves out every pass over a structure that was not
+  built yet, and not one program's alone, is from Hurricane by Kham, too (commit `01d4b89`, GPL-3.0-or-later). The code is our own.
+- **What AMD's driver has kept** (`render/prepare.rs`, `Proof`; `render/driver.rs`): that it keeps finished code in files of its own, loses what it had not written, and is asked once
+  more by another process, with what was measured on an RX 7900 XT and an RX 9070 XT, is from Hurricane by Kham (commit `7b14731`, GPL-3.0-or-later). Written anew.
 
 - From **Tequila** v0.8.2 by recompdev and contributors (`github.com/recompdev/tequila`, GPL-3.0; its `native/` comes from the same base as ours):
   - 01: **The threads of this process are asked of the process** (`xiaohu-native-loader` `stacks.rs`, `ids_from_process`): the cause and the function, by mayathaim-hue, commit `633334d0`.
@@ -215,6 +228,18 @@ Darner is free software under the **GNU General Public License, version 3 or lat
   - 04: **More programs at a recorder's hand** (`render/recorder.rs`, `program_place`): that 16 are too few, commits `a7bb59ad` and `ff01d4c3`. The code is our own.
   - 05: **Who looks on is counted only where a limit asks for it** (`engine/jobs.rs`, `look_on`): the state before commit `07b78c18`.
   - 06: **Short lists of textures in play** (`render/files_card.rs`, `many`): the number and its reason, commit `fa99cd5a`. The code is our own.
+
+- From **Tequila** v0.8.2 by recompdev and contributors (`github.com/recompdev/tequila`, GPL-3.0; its `native/` shares our base):
+  - **Linear-clamp fallback for unwritten sampler slots 128..2047** (`render/views.rs`, `fallback_sampler_words`): commit `0bb9b166` (adapted from VK v0.9.2 #1272 by hajrs / ZerefDragnee1l, GPL-3.0-or-later).
+  - **Zero out `+Inf` and `NaN` in RR-miss fallback upscale** (`shaders/stretch.hlsl`, `render/stretch.rs`): the `+Inf` bloom-wash cause and guard, commit `7d757965`. Adapted to our Catmull-Rom `stretch.hlsl`.
+  - **Multiplicative dark-shadow lift below 40 nits in HDR** (`shaders/screen.hlsl`, `render/laid.rs`, `render/screen.rs`): public #252 by mayathaim-hue, commit `b2ede9d7`.
+  - **Per-list placed readback buffers and startup clock for GPU timestamps** (`render/work.rs`, `render/start.rs`, `render/recorder.rs`): commits `119581c1` and `6d9d9136` (#111). Adapted to our graphics-queue clock.
+
+- For 4.1.1, each written anew here:
+  - From **Suspect** v3.1.0 and v3.1.1 by DKSus17 (`github.com/DKSus17/Suspect`, `native/features.patch`, GPL-3.0-or-later): an old target touched while it is put behind gets its rank back in any case (`render/textures.rs`, commit `3017c156`); a refused number of generated pictures is remembered (`render/streamline.rs`, commit `e613f15b`); all pipelines that were drawn with can be made at the start (`render/programs.rs`, patch 24 of 92).
+  - From **Hurricane** v2.6.1 and v2.6.3 by Kham-Dev (`github.com/Kham-Dev/Hurricane`, GPL-3.0-or-later): the stack put in order in the middle of a function (`xiaohu-native-loader` `callhook.rs`, commit `2a13610`); the lower floor for textures on cards under 10 GiB (`system/aim.rs`, commit `8b2926e`); recording threads by the fast cores (`engine/threads.rs`, after `larp-core/src/topology.rs`).
+  - From **Tequila** v0.8.2 by recompdev and contributors (`github.com/recompdev/tequila`, GPL-3.0): fewer workers that look on after a short quiet (`engine/jobs.rs`, commit `07b78c18`); the heaps of the files' textures are not held while one is made (`render/files_card.rs`, commit `05539adb` by recompdev); the card's, the tick's and the sleep's time apart in the line of a long frame (`render/slow.rs`, after commit `63255c78` by Marc Mas).
+  - A picture of the window waited for beside the frames (`render/screen.rs`, `render/pictures.rs`) follows our Classic engine's `crates/xiaohu-gpu/src/capture.rs`.
 
 Darner's own contributors are in the git history.
 

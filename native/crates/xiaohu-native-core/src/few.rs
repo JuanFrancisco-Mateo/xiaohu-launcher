@@ -44,6 +44,17 @@ fn of(fast: usize, cores: usize) -> Class {
     }
 }
 
+/// Whether so many processors are so few that the engine's own threads leave none for the rest: four, whatever cores they are on. ([`Class::Four`] is
+/// another thing: four cores with two threads each are in it, and one with slow cores beside four fast ones.)
+pub const fn is_four_threads(usable: usize) -> bool {
+    usable <= 4
+}
+
+/// The same of what this process may use.
+pub fn four_threads() -> bool {
+    is_four_threads(processors::usable())
+}
+
 /// Whether the part with this switch is on. `by_itself`: also without a word of the player's. (Not before runs with six and with four cores have shown it.)
 pub fn on(switch: &str, by_itself: bool) -> bool {
     let said = |name: &str| std::env::var_os(name).is_some().then(|| super::switch::on(name));
@@ -64,6 +75,12 @@ mod tests {
         let pcs = [(16, 8), (12, 6), (8, 4), (6, 6), (8, 8), (6, 3), (12, 12), (16, 7)];
         use Class::*;
         assert_eq!(pcs.map(|(fast, cores)| of(fast, cores)), [Many, Six, Four, Six, Six, Four, Six, Many]);
+    }
+
+    #[test]
+    fn four_threads_are_no_more_than_four() {
+        assert_eq!([1, 2, 3, 4].map(is_four_threads), [true; 4]);
+        assert_eq!([5, 6, 8, 12, 16, 24, 32].map(is_four_threads), [false; 7]);
     }
 
     #[test]

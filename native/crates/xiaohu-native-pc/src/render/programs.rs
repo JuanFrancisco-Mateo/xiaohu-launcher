@@ -3,7 +3,7 @@
 //! The engine draws with an object of its device's; what it described when it created the object was written down then
 //! ([`super::device::described`]). An object's address is used again when it is gone, so the description decides: another one at the same address
 //! is another pipeline.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
@@ -14,7 +14,7 @@ use super::created;
 use super::desc::Pipeline;
 use super::fast::Map;
 use super::light;
-use super::pipelines::{Made, Pipelines};
+use super::pipelines::{Made, Missing, Pipelines};
 use super::relative::{self, StandsIn};
 use super::slow::{self, On};
 
@@ -27,6 +27,10 @@ const LATELY: u32 = 120;
 /// `nearly_all`: it has that much, and [`nearly_all`].
 fn at_start(most: usize, nearly_all: bool) -> usize {
     if !nearly_all { most * 3 / 4 } else { most * 15 / 16 }
+}
+
+fn at_start_of(most: usize, full: bool, nearly_all: impl FnOnce() -> bool) -> usize {
+    if full { most } else { at_start(most, nearly_all()) }
 }
 
 /// Off by itself: what it costs at the start, and in memory, nobody has measured here.
@@ -44,6 +48,19 @@ fn nearly_all() -> bool {
 /// Whether the engine draws mirrors with a program of this name.
 fn of_a_mirror(name: &str) -> bool {
     name.contains("Mirror") || name.contains("MIRROR")
+}
+
+/// Preload up to all kept pipelines this PC drew with (`XIAOHU_NATIVE_PC_RENDER_AHEAD_FULL=1`, off by default), including on 16 GB PCs:
+/// eviction removes newest unused pipelines first (`Pipelines::goes`), and the generic `usual` list stays at `at_start` to avoid speculative RAM bloat.
+fn full_at_start() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_AHEAD_FULL");
+        if on {
+            tracing::info!("PC renderer: a start makes up to all drawn pipelines that may stay (XIAOHU_NATIVE_PC_RENDER_AHEAD_FULL=1)");
+        }
+        on
+    });
+    *ON
 }
 
 /// What the engine's object stands for.
@@ -93,6 +110,8 @@ pub(crate) struct Programs {
     lone: (Mutex<VecDeque<Wanted>>, Condvar),
     pub(crate) counts: Counts,
     failed: Mutex<Vec<String>>,
+    /// How often each compute program was passed over ([`Programs::passed_over`]).
+    over: Mutex<HashMap<u64, u64>>,
 }
 
 #[derive(Default)]
@@ -145,7 +164,7 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, drawn: None, lone: Default::default(), counts: Counts::default(), failed: Mutex::default() }
+        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, drawn: None, lone: Default::default(), counts: Counts::default(), failed: Mutex::default(), over: Mutex::default() }
     }
 
     /// With the raw forms of `pack`.
@@ -160,7 +179,7 @@ impl Programs {
 
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
-        before.iter().take(at_start(self.pipelines.most(), nearly_all())).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        before.iter().take(at_start_of(self.pipelines.most(), full_at_start(), nearly_all)).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
     }
 
     /// Makes what runs usually draw with ([`super::usual`]), as far as the room of [`Self::ahead`] goes, behind the `before` of this PC's own runs.
@@ -194,8 +213,14 @@ impl Programs {
     }
 
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
+    /// (AMD's compiler gets them from the threads for pipelines, when nothing else is to do: a crash of its there does not end the game, and here it would.)
     pub(crate) fn keep(&self, list: &Path) -> usize {
         let all = created::pipelines(list).unwrap_or_default();
+        if super::filling::amds_compiler() {
+            let new: Vec<_> = all.iter().filter(|of| matches!(self.pipelines.missing(of, false), Ok((Missing::Whole, _)))).collect();
+            new.iter().for_each(|of| drop(self.pipelines.prepare(of, false)));
+            return new.len();
+        }
         all.iter().filter(|of| self.pipelines.keep(of, false) == Ok(true)).count()
     }
 
@@ -246,6 +271,7 @@ impl Programs {
                 None
             }
         };
+        program.iter().for_each(|p| super::record::uses(|| p.names()));
         self.by_object.write().unwrap_or_else(|e| e.into_inner()).insert(object, (words, program.clone()));
         program
     }
@@ -311,6 +337,22 @@ impl Programs {
             self.counts.late.fetch_add(1, Relaxed);
         }
         there.then_some(made)
+    }
+
+    /// A dispatch goes without its pipeline. What it should have written stays as it was, and a draw that takes its numbers from there takes old ones, or
+    /// some nobody wrote: so the log names the program and the frame, at the first time and whenever there were twice as many. (Not what the player
+    /// leaves out.)
+    pub(crate) fn passed_over(&self, p: &Program, frame: u64) {
+        let Some(hash) = p.of.compute.filter(|_| !light::left_out(p.light)) else { return };
+        let times = {
+            let mut over = self.over.lock().unwrap_or_else(|e| e.into_inner());
+            let times = over.entry(hash).or_default();
+            *times += 1;
+            *times
+        };
+        if times.is_power_of_two() {
+            tracing::warn!("PC renderer: compute pass cs={hash:016x} left out in frame {frame}, for want of its pipeline ({times} times so far)");
+        }
     }
 
     /// The other form of a pipeline whose own is not there (`quad`: the one that leaves pixels out), if that is there and may draw in its place. (To be drawn with
@@ -444,7 +486,7 @@ impl Programs {
 
 #[cfg(test)]
 mod tests {
-    use super::{at_start, of_a_mirror};
+    use super::{at_start, at_start_of, of_a_mirror};
     use crate::render::pipelines::kept_with;
 
     #[test]
@@ -459,5 +501,14 @@ mod tests {
         assert_eq!((of(true), of(false)), ([7_680, 15_360], [6_144, 12_288]));
         // 16 GB, most of it free: as many stay, three quarters of them come at the start.
         assert_eq!(at_start(kept_with(16 << 30, 12 << 30, Some(2048)), false), 6_144);
+    }
+
+    #[test]
+    fn full_at_start_preloads_all_kept_pipelines_on_sixteen_gb() {
+        let small = kept_with(16 << 30, 6 << 30, None);
+        assert_eq!(at_start_of(small, false, || false), 3_072);
+        assert_eq!(at_start_of(small, true, || panic!("short-circuited when full")), 4_096);
+        let roomy = kept_with(16 << 30, 12 << 30, Some(2048));
+        assert_eq!(at_start_of(roomy, true, || false), 8_192);
     }
 }

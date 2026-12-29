@@ -310,6 +310,9 @@ unsafe impl Send for Context {}
 impl Drop for Context {
     /// (Only when the card is through with all it recorded.)
     fn drop(&mut self) {
+        if super::crash::is_gone() {
+            return;
+        }
         // SAFETY: made by the library, and nobody uses it any more.
         unsafe { (self.library.destroy)(&mut self.made, std::ptr::null()) };
     }
@@ -390,7 +393,26 @@ impl Context {
     ///
     /// # Safety
     /// `desc` is the engine's description of a picture; `list` is open and ours, and what is named stays until the card is through with it.
+    #[cfg(test)]
     pub(super) unsafe fn record(&mut self, list: &ID3D12GraphicsCommandList7, desc: *const u8, textures: [Option<&ID3D12Resource>; OUT + 1], sharpness: f32) -> Result<(), String> {
+        // SAFETY: by contract.
+        unsafe { self.record_clean(list, desc, textures, sharpness, false, false) }
+    }
+
+    /// As [`Self::record`], optionally sanitizing non-finite/non-positive scalars and forcing a history reset.
+    ///
+    /// # Safety
+    /// As [`Self::record`].
+    pub(super) unsafe fn record_clean(
+        &mut self,
+        list: &ID3D12GraphicsCommandList7,
+        desc: *const u8,
+        textures: [Option<&ID3D12Resource>; OUT + 1],
+        sharpness: f32,
+        clean: bool,
+        force_reset: bool,
+    ) -> Result<(), String> {
+        super::crash::here()?;
         // SAFETY: by contract.
         let mut picture = unsafe { desc.cast::<Picture>().read_unaligned() };
         picture.header.next = std::ptr::null_mut();
@@ -399,11 +421,38 @@ impl Context {
             *named = texture.map_or(NONE, |t| describe(t, if n == OUT { WRITTEN } else { READ }));
         }
         (picture.sharpen, picture.sharpness) = (u8::from(sharpness > 0.0), sharpness);
+        if clean {
+            sanitize_picture(&mut picture, force_reset);
+        }
         // SAFETY: by contract.
         match unsafe { (self.library.dispatch)(&mut self.made, &picture.header) } {
             0 => Ok(()),
             said => Err(format!("the library refuses a picture ({said})")),
         }
+    }
+}
+
+/// Replaces non-finite jitter, zero/non-finite motion-vector scale, non-positive/non-finite
+/// pre-exposure and frame delta, and applies a forced temporal history reset.
+fn sanitize_picture(picture: &mut Picture, force_reset: bool) {
+    for j in &mut picture.jitter {
+        if !j.is_finite() {
+            *j = 0.0;
+        }
+    }
+    for s in &mut picture.vectors {
+        if !s.is_finite() || *s == 0.0 {
+            *s = 1.0;
+        }
+    }
+    if !picture.pre_exposure.is_finite() || picture.pre_exposure <= 0.0 {
+        picture.pre_exposure = 1.0;
+    }
+    if !picture.milliseconds.is_finite() || picture.milliseconds <= 0.0 {
+        picture.milliseconds = 16.667;
+    }
+    if force_reset {
+        picture.reset = 1;
     }
 }
 

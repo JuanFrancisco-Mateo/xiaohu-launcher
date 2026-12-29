@@ -164,6 +164,8 @@ Xiaohu builds on other people's work. Thank you to:
   (`crates/xiaohu-gpu/src/loading_rest.rs`, our own code); that the old render targets have to go before the new ones are made
   (`XIAOHU_POOL_GO_FIRST` in `crates/xiaohu-gpu/src/host.rs`, our own code); that Windows' energy saver can hold a processor back
   with the PC plugged in, and which question tells it (`Get-EffectivePowerMode` in `scripts/launch-checks.ps1`, our own code).
+- **JuanFrancisco-Mateo** (pull request 13, GPL-3.0): `XIAOHU_PRESET_SETTINGS`, so a graphics preset's own picture settings stand in place of the player's saved ones for that run while leaving the saved files untouched (`crates/xiaohu-hle/src/title_presets.rs`, `crates/xiaohu-hle/src/settings.rs`).
+- **JuanFrancisco-Mateo** (pull request 14, GPL-3.0): exposing Console and the 16 GB RAM profile as F1 and launcher Settings rows and wiring `XIAOHU_CONSOLE` into `resolve_play_console`.
 - NVIDIA DLSS, frame generation, Reflex and Streamline; AMD FSR; Intel XeSS: upscaling and frame generation.
 - Tracy and PresentMon: measuring frame times.
 
@@ -183,6 +185,8 @@ name is named in `native/NOTICE.md` and `native/CREDITS.md`, their own pages wor
   (nerofrizzy), **jaxe** (MrEikka), **VIctory** and its forks, **SAS CNF LARP LAUNCHER** (SASKOMANDO), **ImpulseTriggersVI** (okone1995),
   **VI-Patch** (ZiZc3), all under the GPL version 3; **VI-Ultrawide** (outcome), **Meritline** (SumoNoir), **DriveLab** and **Larp Universal Rain Fix**
   (KetcappDev), under the MIT licence. The multiplayer and the weapon list after **Menyoo DX12** (joeplenty, MIT) are not in here.
+- **z3r0's port** by GamingRipperDoc (GPL-3.0-or-later), by way of larp (gamingwithhomie): no library for
+  upscaling is called on a card that is gone.
 - **NEAT by clemthohere - https://github.com/clemthohere/NEAT-Xbox-compatibility-layer** (GPL-3.0-or-later, with
   the term that this line stays), which stands on Hustler too: the second thread that makes the driver's calls and the one that carries big buffers
   (`render/scribe.rs`, `render/porter.rs`) follow two of its files; mends of eleven faults of the memory, the lists, the textures and the kept

@@ -55,6 +55,7 @@ fn f3_shows_all_or_nothing() {
 
 #[test]
 fn the_fps_line_says_classics_words() {
+    let _words = crate::panels::WORDS.read().unwrap_or_else(|e| e.into_inner());
     let short = rows::Short::default();
     let words = |numbers: &Figures, detail, slow| rows::pill(numbers, detail, slow, &short).rows[0].spans.iter().map(|s| (s.column, s.text.clone())).collect::<Vec<_>>();
     let mut numbers = Figures { frame: Some(1000.0 / 54.3), ..Figures::default() };
@@ -75,6 +76,7 @@ fn the_fps_line_says_classics_words() {
 
 #[test]
 fn the_panel_has_classics_rows_by_itself_and_the_others_if_they_are_wanted() {
+    let _words = crate::panels::WORDS.read().unwrap_or_else(|e| e.into_inner());
     let mut facts = facts();
     facts.numbers.shown = Some(118.4);
     let panel = facts.panel(&Look::default());
@@ -99,6 +101,7 @@ fn the_panel_has_classics_rows_by_itself_and_the_others_if_they_are_wanted() {
 
 #[test]
 fn the_upscaler_s_line_says_what_ray_reconstruction_does() {
+    let _words = crate::panels::WORDS.read().unwrap_or_else(|e| e.into_inner());
     let mut facts = facts();
     for (state, want, tone) in [
         (State::Off, "DLSS", Tone::Value),
@@ -115,6 +118,7 @@ fn the_upscaler_s_line_says_what_ray_reconstruction_does() {
 
 #[test]
 fn what_is_not_as_it_should_be_has_a_line() {
+    let _words = crate::panels::WORDS.read().unwrap_or_else(|e| e.into_inner());
     let mut facts = facts();
     assert!(["frame gen", "Frame gen", "PCIe lanes", "Window"].iter().all(|name| value(&facts.panel(&whole()), name).is_none()));
     (facts.numbers.less, facts.lanes, facts.size) = (Some([3, 2]), Some(2), [1920, 1080]);
@@ -128,6 +132,7 @@ fn what_is_not_as_it_should_be_has_a_line() {
 /// Textures that only stay while there is room fill a large card. That is no lack of memory, and the panel says what it is.
 #[test]
 fn a_card_filled_with_what_stays_for_later_is_not_called_full() {
+    let _words = crate::panels::WORDS.read().unwrap_or_else(|e| e.into_inner());
     let gb = |n: f64| (n * f64::from(1 << 30)) as u64;
     let row = |later: f64| {
         let mut f = facts();
@@ -142,6 +147,7 @@ fn a_card_filled_with_what_stays_for_later_is_not_called_full() {
 
 #[test]
 fn what_is_counted_is_said_for_each_frame() {
+    let _words = crate::panels::WORDS.read().unwrap_or_else(|e| e.into_inner());
     let before = Counted { frames: 100, draws: 1000, ..Default::default() };
     let mut now = Counted { frames: 110, draws: 51_000, late: 20, ..Default::default() };
     now.held[On::Mapping as usize] = 30_000_000;
@@ -154,6 +160,7 @@ fn what_is_counted_is_said_for_each_frame() {
 
 #[test]
 fn what_says_the_same_is_not_painted_again() {
+    let _words = crate::panels::WORDS.read().unwrap_or_else(|e| e.into_inner());
     let mut laid = Laid::default();
     let panel = facts().panel(&whole());
     let mut lay = |picture, scale, right| laid.lay(panel.clone(), &Look::default(), picture, scale, right, 1.0).unwrap();
@@ -173,6 +180,7 @@ fn what_says_the_same_is_not_painted_again() {
 /// This PC and nothing drawn: every question has an answer or none, and the panel is there.
 #[test]
 fn it_is_there_before_the_first_frame() {
+    let _words = crate::panels::WORDS.read().unwrap_or_else(|e| e.into_inner());
     let (mut overlay, now) = (Overlay::default(), Instant::now());
     let numbers = Figures::of_frames(&[]);
     for (i, all) in [true, true, false].into_iter().enumerate() {
@@ -183,6 +191,7 @@ fn it_is_there_before_the_first_frame() {
 /// Both sizes over a picture, as files to look at: in the folder `pictures` of the folder that was built in.
 #[test]
 fn pictures_of_both_sizes() {
+    let _words = crate::panels::WORDS.read().unwrap_or_else(|e| e.into_inner());
     let folder = std::env::current_exe().unwrap().ancestors().nth(3).unwrap().join("pictures");
     std::fs::create_dir_all(&folder).unwrap();
     let mut facts = facts();

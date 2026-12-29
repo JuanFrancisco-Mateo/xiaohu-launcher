@@ -155,6 +155,11 @@ pub fn world_drawn() -> bool {
     IN_THE_WORLD.load(Relaxed)
 }
 
+/// The last frame was one of the world's (not a film, a menu, or a load).
+pub(super) fn of_the_world() -> bool {
+    OF_THE_WORLD.load(Relaxed)
+}
+
 /// A frame begins: its number.
 pub(super) fn begins(_: Duration) -> u64 {
     BEGUN.fetch_add(1, Relaxed) + 1
@@ -263,9 +268,15 @@ pub(super) fn shown() {
             crate::engine::parts::frame(took);
         }
         let since = rate.meanwhile.frame();
+        let card_max = super::submit::frame_card_max();
         // (What the engine's thread made is shown one or two frames later.)
         let felt = rate.slow.frame(so_far(), took, usual).filter(|_| world_drawn()).map(|line| {
-            let parts = [super::tick::longest(took + 2 * usual), since.map(|s| s.to_string())];
+            let parts = [
+                super::tick::longest(took + 2 * usual),
+                super::reflex::last_sleep(took + 2 * usual),
+                card_max,
+                since.map(|s| s.to_string()),
+            ];
             (line, parts.into_iter().flatten().map(|p| format!("; {p}")).collect::<String>())
         });
         let past = rate.one(now, drawn);

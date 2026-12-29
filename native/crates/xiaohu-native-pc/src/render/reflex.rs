@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use xiaohu_native_game::hooks::Hooks;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
@@ -411,6 +411,36 @@ static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// How long a tick was held back lately, in microseconds: each new one counts for a sixteenth.
 static LATELY: AtomicU64 = AtomicU64::new(0);
+/// Most recent inter-tick sleep for `long frame` when `slow::more()` is enabled.
+static SLEEP_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_SLEEP_AT: AtomicU64 = AtomicU64::new(0);
+static LAST_SLEEP_US: AtomicU64 = AtomicU64::new(0);
+
+fn sleep_epoch_us() -> u64 {
+    SLEEP_EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+fn record_sleep(us: u64) {
+    if !super::slow::more() {
+        return;
+    }
+    LAST_SLEEP_US.store(us, Relaxed);
+    LAST_SLEEP_AT.store(sleep_epoch_us() + 1, Release);
+}
+
+/// Latest inter-tick pacing sleep within `within` (when >= 1 ms and `slow::more()` is on).
+pub(super) fn last_sleep(within: Duration) -> Option<String> {
+    if !super::slow::more() {
+        return None;
+    }
+    let at = LAST_SLEEP_AT.load(Acquire);
+    if at == 0 {
+        return None;
+    }
+    let age = sleep_epoch_us().saturating_sub(at - 1);
+    let us = LAST_SLEEP_US.load(Relaxed);
+    (age <= within.as_micros() as u64 && us >= 1_000).then(|| format!("tick sleep {:.1} ms", us as f64 / 1000.0))
+}
 
 fn lately(before: u64, slept: u64) -> u64 {
     (before * 15 + slept) / 16
@@ -437,9 +467,13 @@ fn mark(way: &Way, frame: u64, kind: Kind) {
 
 fn tick_begins() {
     let Some(way) = api() else {
+        let began = super::slow::more().then(Instant::now);
         // (No driver of NVIDIA's holds anything here. Of these two one at the most does.)
         hold::before_tick();
         antilag::tick();
+        if let Some(began) = began {
+            record_sleep(began.elapsed().as_micros() as u64);
+        }
         return;
     };
     // (Intel's library on a card of AMD's, say: that holds the ticks now.)
@@ -469,6 +503,7 @@ fn tick_begins() {
     // (It holds none unless we make the pictures, when the driver holds none.)
     hold::before_tick();
     let slept = began.elapsed().as_micros() as u64;
+    record_sleep(slept);
     COUNTS[0].fetch_add(1, Relaxed);
     COUNTS[1].fetch_add(slept, Relaxed);
     COUNTS[2].fetch_max(slept, Relaxed);

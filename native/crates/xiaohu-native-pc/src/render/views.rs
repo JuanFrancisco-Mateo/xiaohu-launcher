@@ -40,7 +40,7 @@ use super::samplers::{self, Samplers};
 use super::slow::{self, On};
 use super::room_left::Limit;
 use super::space::{Space, Wants};
-use super::textures::{Shape, Tex, Textures, as_desc};
+use super::textures::{self, Shape, Tex, Textures, as_desc};
 use crate::d3d::err;
 use crate::engine::parts::SECONDS_BACK;
 use crate::system::pieces;
@@ -66,6 +66,14 @@ const LISTED: u32 = 1 << 21;
 pub(crate) const SAMPLERS: u32 = 128;
 /// Samplers of ours: programs name them by number too, some with a number of up to eleven bits.
 const SAMPLER_SLOTS: u32 = 2048;
+
+/// Initial words for a sampler slot before the engine writes one: linear, and clamped past the engine's own 128 slots so shaders indexing an
+/// unwritten slot do not wrap the opposite texture edge. `clamp`: unless `XIAOHU_NATIVE_PC_SAMPLER_CLAMP=0`; then every slot wraps.
+fn fallback_sampler_words(slot: u32, clamp: bool) -> [u32; 13] {
+    let mode = if clamp && slot >= SAMPLERS { D3D12_TEXTURE_ADDRESS_MODE_CLAMP.0 as u32 } else { D3D12_TEXTURE_ADDRESS_MODE_WRAP.0 as u32 };
+    [D3D12_FILTER_MIN_MAG_MIP_LINEAR.0 as u32, mode, mode, mode, 0, 1, 0, 0, 0, 0, 0, 0, f32::MAX.to_bits()]
+}
+
 /// Frames after which no list reads a view that was written over, or a place that was given back.
 pub(super) const FRAMES: u64 = 6;
 /// The same for a block of the ring: as many frames as [`super::ends::BEHIND`] waits for the card, so a block is given back only
@@ -476,10 +484,25 @@ unsafe fn sum(address: u64, size: u32) -> u64 {
     })
 }
 
+/// What a slot's view of a texture of ours was asked for with, for when that one goes though its object stays ([`Views::wait_again`]).
+#[derive(Clone, Copy)]
+struct Asked {
+    object: Name,
+    shape: [u32; 14],
+    words: Option<[u32; 10]>,
+    unordered: bool,
+}
+
+/// The name of the object at `object`. (Tests name objects by small numbers of their own, at which there is no memory.)
+fn named(object: usize) -> Name {
+    if cfg!(test) && object < 1 << 20 { Name { object, turn: 0 } } else { Name::of(object) }
+}
+
 /// What a slot's view shows, alive as long as the slot says so.
 #[derive(Clone)]
 enum Keep {
-    Ours(Arc<Tex>),
+    /// (The second only where such ones may go at all.)
+    Ours(Arc<Tex>, Option<Box<Asked>>),
     File(FileTexture),
 }
 
@@ -503,6 +526,8 @@ const COUNTED: u8 = u8::MAX / CAME + 1;
 struct Unborn {
     slot: u32,
     turn: u32,
+    /// The object, where another may have its address by the time a texture is made ([`Views::wait_again`]).
+    name: Option<Name>,
     /// What the view was asked for with ([`Views::own`]).
     shape: [u32; 14],
     words: Option<[u32; 10]>,
@@ -692,8 +717,9 @@ impl Views {
         for slot in 0..SLOTS {
             v.null(slot, 4);
         }
+        let clamp = crate::system::ram::on("XIAOHU_NATIVE_PC_SAMPLER_CLAMP");
         for s in 0..SAMPLER_SLOTS {
-            v.sampler(s, &[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0x7f7f_ffff]);
+            v.sampler(s, &fallback_sampler_words(s, clamp));
         }
         let (window, at) = v.space.place_of_any(0).ok_or("the space has no first window")?;
         debug_assert_eq!(at, 0);
@@ -1182,7 +1208,7 @@ impl Views {
             // (Constants keep a second address from going to others for as long as they are shown.)
             None if !self.is_short(place) || !SECONDS_BACK.on() => return,
             None => {}
-            Some(Keep::Ours(t)) if Arc::strong_count(t) == 1 => {
+            Some(Keep::Ours(t, _)) if Arc::strong_count(t) == 1 => {
                 self.counts.ended.fetch_add(1, Relaxed);
                 self.counts.ended_bytes.fetch_add(t.bytes, Relaxed);
             }
@@ -1200,8 +1226,8 @@ impl Views {
     /// (No list is begun that the card is not through with, and none begins until this returns.)
     pub(crate) fn let_go_of(&self, these: &HashSet<u32>) {
         // Copies of views that were made for a draw may show them too.
-        self.went.fetch_add(1, Relaxed);
-        let is = |k: &Keep| matches!(k, Keep::Ours(t) if these.contains(&t.id));
+        self.went.fetch_add(1, Release);
+        let is = |k: &Keep| matches!(k, Keep::Ours(t, _) if these.contains(&t.id));
         let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let slots: Vec<u32> = (0..SHARDS as u32).flat_map(|n| shard(n).iter().filter(|(_, k)| is(k)).map(|(&slot, _)| slot).collect::<Vec<_>>()).collect();
         for slot in slots {
@@ -1220,6 +1246,41 @@ impl Views {
         };
         // (Released outside the lock.)
         drop(gone);
+    }
+
+    /// These textures of ours (by their numbers) go though their objects stay ([`Textures::dead_go`]): the slots that show one show nothing, and wait for the
+    /// next one of the object as if there had been none yet. Lists that are under way may still read what a slot showed, so nothing goes here.
+    pub(crate) fn wait_again(&self, these: &HashSet<u32>) {
+        let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let asked = |k: &Keep| match k {
+            Keep::Ours(t, Some(asked)) if these.contains(&t.id) => Some(**asked),
+            _ => None,
+        };
+        let slots: Vec<u32> =
+            (0..SHARDS as u32).flat_map(|n| shard(n).iter().filter(|(_, k)| asked(k).is_some()).map(|(&slot, _)| slot).collect::<Vec<_>>()).collect();
+        for slot in slots {
+            {
+                let _making = self.places.making(slot);
+                // (Somebody may have written another view there meanwhile.)
+                let its = shard(slot).get(&slot).and_then(asked);
+                let Some(a) = its else { continue };
+                let turn = self.turn(slot, None);
+                self.null(slot, a.words.map_or(4, |w| w[1].clamp(2, 10)));
+                self.waits_for_birth(&mut self.unborn(), a.object.object, Unborn { slot, turn, name: Some(a.object), shape: a.shape, words: a.words, unordered: a.unordered });
+            }
+            self.tell_borrowers(slot);
+        }
+        // (Behind the last of them: whoever copies views and does not know of this yet has a list that was begun before.)
+        self.went.fetch_add(1, Release);
+    }
+
+    /// A slot waits for the texture of `object`.
+    fn waits_for_birth(&self, unborn: &mut Map<usize, Vec<Unborn>>, object: usize, one: Unborn) {
+        let its = unborn.entry(object).or_default();
+        if its.len() > 64 {
+            its.retain(|v| self.turns[v.slot as usize].load(Relaxed) == v.turn);
+        }
+        its.push(one);
     }
 
     /// Writes the view the record of `place` speaks of, at `record`, into the place's own slot.
@@ -1352,6 +1413,10 @@ impl Views {
     pub(crate) fn born(&self, object: usize) {
         let Some(all) = self.unborn().remove(&object) else { return };
         for v in all {
+            // (It waited for another object, which is gone.)
+            if v.name.is_some_and(|n| n != named(object)) {
+                continue;
+            }
             {
                 let _making = self.places.making(v.slot);
                 if self.turns[v.slot as usize].load(Relaxed) != v.turn {
@@ -1360,6 +1425,10 @@ impl Views {
                 self.own(v.slot, object, &v.shape, v.words.as_ref(), v.unordered);
             }
             self.tell_borrowers(v.slot);
+        }
+        if textures::dead_may_go() || textures::twins_wait() {
+            // Copies that were made of these slots in this frame show nothing.
+            self.went.fetch_add(1, Release);
         }
     }
 
@@ -1486,7 +1555,7 @@ impl Views {
         }
         let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         shard.get(&slot).map(|k| match k {
-            Keep::Ours(t) => format!("tex{}", t.id),
+            Keep::Ours(t, _) => format!("tex{}", t.id),
             Keep::File(t) => super::listing::file(t),
         })
     }
@@ -1516,9 +1585,9 @@ impl Views {
         slot >= TITLE
     }
 
-    /// Changes whenever textures went from under the views.
+    /// Changes whenever textures went from under the views, or came back.
     pub(crate) fn went(&self) -> u64 {
-        self.went.load(Relaxed)
+        self.went.load(Acquire)
     }
 
     /// The number of the frame.
@@ -1603,11 +1672,8 @@ impl Views {
                 // (Whoever makes it now puts it into the books first and looks here after that.)
                 tex = self.textures.fitting(object, shape);
                 if tex.is_none() {
-                    let its = unborn.entry(object).or_default();
-                    if its.len() > 64 {
-                        its.retain(|v| self.turns[v.slot as usize].load(Relaxed) == v.turn);
-                    }
-                    its.push(Unborn { slot, turn, shape: *shape, words: words.copied(), unordered });
+                    let name = textures::dead_may_go().then(|| named(object));
+                    self.waits_for_birth(&mut unborn, object, Unborn { slot, turn, name, shape: *shape, words: words.copied(), unordered });
                     return;
                 }
             } else if unordered {
@@ -1627,20 +1693,24 @@ impl Views {
                 self.null(slot, words.map_or(4, |w| w[1].clamp(2, 10)));
                 let mut unborn = self.unborn();
                 if t.lacks_twins() {
-                    let its = unborn.entry(object).or_default();
-                    if its.len() > 64 {
-                        its.retain(|v| self.turns[v.slot as usize].load(Relaxed) == v.turn);
-                    }
-                    its.push(Unborn { slot, turn, shape: *shape, words: words.copied(), unordered });
+                    let name = textures::dead_may_go().then(|| named(object));
+                    self.waits_for_birth(&mut unborn, object, Unborn { slot, turn, name, shape: *shape, words: words.copied(), unordered });
                     return;
                 }
             }
         }
         match tex.as_ref().and_then(|t| t.view(words, unordered)) {
-            Some((words, part)) => {
+            Some((view, part)) => {
                 let tex = tex.expect("it has a view");
-                self.turn(slot, Some(Keep::Ours(tex.clone())));
-                self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
+                let lasts = !Self::of_ring(slot) && textures::dead_may_go();
+                let asked = lasts.then(|| Box::new(Asked { object: named(object), shape: *shape, words: words.copied(), unordered }));
+                self.turn(slot, Some(Keep::Ours(tex.clone(), asked)));
+                // (It has gone since it was found above. Either this is seen here, or [`Self::wait_again`] finds the slot: that looks through the shard behind
+                // saying so, and the slot was written into it just now under the same lock.)
+                if lasts && tex.is_dead() {
+                    return self.own(slot, object, shape, words, unordered);
+                }
+                self.texture(slot, tex.viewed(unordered, part.plane), Some(&view), unordered);
             }
             None => {
                 self.turn(slot, None);
@@ -2544,6 +2614,48 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
+    /// A dead texture goes though views show it: those show nothing until something is done with its object again.
+    #[test]
+    fn views_of_a_dead_texture_wait_for_the_next_one() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures.clone(), tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let of = Arc::downgrade(&v);
+        textures.on_birth(Box::new(move |object| of.upgrade().expect("the views").born(object)));
+        let shape = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 5, 0];
+        let (first, stays) = (textures.of(0x7000, &shape).expect("a texture"), textures.of(0x8000, &shape).expect("a texture"));
+        let (id, other, alive) = (first.id, format!("tex{}", stays.id), Arc::downgrade(&first));
+        drop(first);
+        for (slot, object, unordered) in [(101, 0x7000, false), (102, 0x7000, true), (103, 0x7000, false), (104, 0x8000, false)] {
+            v.own(slot, object, &shape, None, unordered);
+        }
+        let shown = || [101, 102, 103, 104].map(|slot| v.shown(slot));
+        let its = Some(format!("tex{id}"));
+        assert_eq!(shown(), [its.clone(), its.clone(), its, Some(other.clone())]);
+        // It goes. A slot that comes to show it afterwards waits as the others do.
+        let went = v.went();
+        assert!(textures.dead_goes_now(0x7000, |these| v.wait_again(these)));
+        assert_ne!(v.went(), went);
+        v.own(105, 0x7000, &shape, None, false);
+        assert_eq!((shown(), v.shown(105)), ([None, None, None, Some(other.clone())], None));
+        assert!(alive.strong_count() > 0, "a list may read it");
+        // One of the places gets another view meanwhile.
+        v.own(103, 0x8000, &shape, None, false);
+        (0..=FRAMES).for_each(|_| v.frame());
+        (0..=FRAMES).for_each(|_| textures.frame_with(|_| false, false, |_| {}));
+        assert_eq!(alive.strong_count(), 1);
+        textures.frame_with(|_| true, false, |_| {});
+        assert_eq!(alive.strong_count(), 0);
+        // Something is drawn into the object again.
+        let went = v.went();
+        let next = Some(format!("tex{}", textures.of(0x7000, &shape).expect("another").id));
+        assert_ne!(v.went(), went, "copies of the views from before show nothing");
+        assert_eq!((shown(), v.shown(105)), ([next.clone(), next.clone(), Some(other.clone()), Some(other)], next));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
     /// What is said to be a format for buffers is one, and what is none is refused before the card hears of it.
     #[test]
     fn a_buffer_is_shown_in_the_formats_there_are_for_it() {
@@ -3009,5 +3121,17 @@ mod tests {
         assert_eq!((c.entries.load(Relaxed), c.same.load(Relaxed), c.no_room.load(Relaxed)), (11, 4, 0));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn unwritten_sampler_slots_clamp_unless_switched_off() {
+        for clamp in [true, false] {
+            for slot in [0, SAMPLERS - 1, SAMPLERS, SAMPLER_SLOTS - 1] {
+                let desc = as_desc::<D3D12_SAMPLER_DESC, 13>(&fallback_sampler_words(slot, clamp));
+                let expected = if clamp && slot >= SAMPLERS { D3D12_TEXTURE_ADDRESS_MODE_CLAMP } else { D3D12_TEXTURE_ADDRESS_MODE_WRAP };
+                assert_eq!([desc.AddressU, desc.AddressV, desc.AddressW], [expected; 3], "slot {slot} clamp {clamp}");
+                assert_eq!((desc.Filter, desc.MaxAnisotropy, desc.MaxLOD), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1, f32::MAX));
+            }
+        }
     }
 }

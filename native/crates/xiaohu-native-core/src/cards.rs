@@ -14,6 +14,19 @@ pub fn any() -> bool {
     crate::switch::on(ANY)
 }
 
+/// Lets a card be chosen that has next to nothing of its own beside a real one: the small one in the processor, for our own tries on it. In no player's
+/// file, and alone it chooses nothing: the card has to be named as well.
+pub const SMALL: &str = "XIAOHU_NATIVE_SMALL_CARD";
+
+/// The memory a card has to have of its own to be chosen beside others that have as much.
+pub fn enough() -> u64 {
+    enough_with(crate::switch::on(SMALL))
+}
+
+fn enough_with(small: bool) -> u64 {
+    if small { 0 } else { 2 << 30 }
+}
+
 /// Puts the cards this version is for before the others; among both the order stays as it was, Windows' own.
 pub fn ours_first<T>(cards: &mut [T], any: bool, is_ours: impl Fn(&T) -> bool) {
     if !any {
@@ -70,6 +83,11 @@ mod tests {
             // (The player's number and a part of the name count in that order for everybody.)
             assert_eq!((card_place(&order, "#1"), card_place(&order, "geforce")), (Some(0), Some(0)));
         }
+    }
+
+    #[test]
+    fn a_small_card_is_chosen_with_its_switch_alone() {
+        assert_eq!((enough_with(false), enough_with(true)), (2 << 30, 0));
     }
 
     #[test]

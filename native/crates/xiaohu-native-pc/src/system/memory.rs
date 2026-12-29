@@ -97,6 +97,7 @@ fn again(mut gets: impl FnMut() -> bool, none: impl Fn() -> bool) -> bool {
         }
     }
     *VAIN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    promise::in_vain();
     // (What follows says why, by the last error.)
     gets()
 }

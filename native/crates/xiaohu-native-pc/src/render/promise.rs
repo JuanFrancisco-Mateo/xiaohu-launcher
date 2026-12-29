@@ -27,13 +27,25 @@ fn now() -> u64 {
 
 /// Until then the page files' growth does not count.
 static DOUBTED: AtomicU64 = AtomicU64::new(0);
-/// A request failed and nobody has told the player yet.
+/// A request failed for good and nobody has told the player yet.
 static REFUSED: AtomicBool = AtomicBool::new(false);
+/// Until then one that failed for good counts ([`is_out`]).
+static OUT: AtomicU64 = AtomicU64::new(0);
 
-/// Windows had no memory for somebody: what is only kept goes at once, as far as it has to.
+/// Windows had no memory for somebody at that moment: what is only kept goes at once, as far as it has to. Whoever wanted it asks again, and as a rule gets it.
 pub(crate) fn refused() {
     DOUBTED.store(now() + DOUBT, Relaxed);
+}
+
+/// Somebody asked again for as long as anybody does, and got none.
+pub(crate) fn in_vain() {
+    OUT.store(now() + DOUBT, Relaxed);
     REFUSED.store(true, Relaxed);
+}
+
+/// Whether somebody lately got none however often he asked.
+pub(super) fn is_out() -> bool {
+    now() < OUT.load(Relaxed)
 }
 
 /// Whether Windows refused somebody lately.
@@ -51,18 +63,18 @@ fn asks_again() -> bool {
 /// that do so are others than this one), and it is asked for again, for half a second in all. Without it a frame is drawn with what is not there, and that
 /// can take the card down. After it was in vain nobody waits like that for a while: the game would stand still.
 pub(super) fn again<T>(make: impl Fn() -> windows::core::Result<T>) -> windows::core::Result<T> {
-    asked_again(make, |e| e.code() == windows::Win32::Foundation::E_OUTOFMEMORY, || (), &VAIN, refused)
+    asked_again(make, |e| e.code() == windows::Win32::Foundation::E_OUTOFMEMORY, || (), &VAIN, [&refused, &in_vain])
 }
 
 /// The same of something that says why in words. `gives`: what this thread itself can give back before each time; it holds none of the locks for that.
 pub(super) fn again_in_words<T>(make: impl Fn() -> Result<T, String>, gives: impl Fn()) -> Result<T, String> {
-    asked_again(make, |why| why.contains("0x8007000E"), gives, &VAIN, refused)
+    asked_again(make, |why| why.contains("0x8007000E"), gives, &VAIN, [&refused, &in_vain])
 }
 
 /// Until then nobody waits: it was in vain just now.
 static VAIN: AtomicU64 = AtomicU64::new(0);
 
-fn asked_again<T, E>(make: impl Fn() -> Result<T, E>, none: impl Fn(&E) -> bool, gives: impl Fn(), vain: &AtomicU64, refused: fn()) -> Result<T, E> {
+fn asked_again<T, E>(make: impl Fn() -> Result<T, E>, none: impl Fn(&E) -> bool, gives: impl Fn(), vain: &AtomicU64, [refused, in_vain]: [&dyn Fn(); 2]) -> Result<T, E> {
     const WAITS: [u64; 4] = [15, 60, 150, 300];
     let is_none = |made: &Result<T, E>| made.as_ref().is_err_and(&none);
     let mut made = make();
@@ -84,6 +96,7 @@ fn asked_again<T, E>(make: impl Fn() -> Result<T, E>, none: impl Fn(&E) -> bool,
         }
     }
     vain.store(now() + 20_000, Relaxed);
+    in_vain();
     made
 }
 
@@ -315,6 +328,8 @@ mod tests {
     fn what_is_refused_for_want_of_memory_is_asked_for_again() {
         use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
         let (asked, vain) = (std::cell::Cell::new(0), AtomicU64::new(0));
+        // How often others were to give back, and how often it was for good.
+        let told = [const { std::cell::Cell::new(0) }; 2];
         let after = |many: u32, why: windows::core::HRESULT| {
             asked.set(0);
             let make = || {
@@ -322,14 +337,17 @@ mod tests {
                 if asked.get() > many { Ok(asked.get()) } else { Err(windows::core::Error::from(why)) }
             };
             // (The other tests of this program are not to hear of it.)
-            asked_again(make, |e| e.code() == E_OUTOFMEMORY, || (), &vain, || ())
+            asked_again(make, |e| e.code() == E_OUTOFMEMORY, || (), &vain, [&|| told[0].set(told[0].get() + 1), &|| told[1].set(told[1].get() + 1)])
         };
-        assert_eq!((after(0, E_OUTOFMEMORY).unwrap(), after(2, E_OUTOFMEMORY).unwrap()), (1, 3));
+        let told = || told.each_ref().map(std::cell::Cell::get);
+        assert_eq!((after(0, E_OUTOFMEMORY).unwrap(), told()), (1, [0, 0]));
+        // One that passes is no reason to tell the player, nor for frame generation to rest.
+        assert_eq!((after(2, E_OUTOFMEMORY).unwrap(), told()), (3, [1, 0]));
         // Another reason does not pass.
-        assert!(after(2, E_INVALIDARG).is_err() && asked.get() == 1);
+        assert!(after(2, E_INVALIDARG).is_err() && asked.get() == 1 && told() == [1, 0]);
         // In vain: the next one does not wait.
-        assert!(after(u32::MAX, E_OUTOFMEMORY).is_err() && asked.get() == 5);
-        assert!(after(2, E_OUTOFMEMORY).is_err() && asked.get() == 1);
+        assert!(after(u32::MAX, E_OUTOFMEMORY).is_err() && asked.get() == 5 && told() == [2, 1]);
+        assert!(after(2, E_OUTOFMEMORY).is_err() && asked.get() == 1 && told() == [3, 1]);
     }
 
     #[test]

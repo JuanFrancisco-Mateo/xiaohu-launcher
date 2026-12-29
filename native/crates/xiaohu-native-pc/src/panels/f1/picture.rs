@@ -35,9 +35,18 @@ const PRESETS: &[(&str, Preset)] = &[
     ("low", Preset { series_s: true, x_res: "1080to1440", s_res: "540", dlss: "performance", rt: "off", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "half" }),
     ("medium", Preset { series_s: true, x_res: "1080to1440", s_res: "720", dlss: "quality", rt: "off", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "half" }),
     ("high", Preset { series_s: false, x_res: "1080to1440", s_res: "720", dlss: "quality", rt: "off", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "medium" }),
-    ("veryhigh", Preset { series_s: false, x_res: "1440", s_res: "720", dlss: "dlaa", rt: "software", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "" }),
+    ("veryhigh", Preset { series_s: false, x_res: "1440", s_res: "720", dlss: "dlaa", rt: "hardware", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "" }),
     ("max", Preset { series_s: false, x_res: "4k", s_res: "720", dlss: "dlaa", rt: "hardware", ambient: "0.8", specular: "1", air: "1", painted: "4", textures: "" }),
 ];
+
+/// Cards below 16 GB (15 GiB accounts for Windows reporting slightly under 16 GB) use DLSS Quality
+/// instead of native/DLAA on future clicks of "Very high" and "Max", and step "Max" down from 4K
+/// to 2560x1440 (preserving the screen's aspect) so 12 GB cards stay inside VRAM.
+const CARD_16_GB: u64 = 15 << 30;
+
+fn below_16gb(memory: u64) -> bool {
+    memory > 0 && memory < CARD_16_GB
+}
 
 /// One of Xiaohu Native's presets, by its own values.
 #[derive(Clone, Copy, Debug)]
@@ -70,13 +79,19 @@ enum Set {
 impl Preset {
     fn sets(&self) -> Vec<Set> {
         let (screen, small_card) = crate::settings::screen_and_small();
-        self.sets_for(screen, small_card)
+        let memory = crate::render::card_memory();
+        let memory = if memory > 0 { memory } else { crate::render::card_memory_to_be() };
+        let mut sets = self.sets_for(screen, small_card, below_16gb(memory));
+        if crate::render::is_a_radeon() {
+            sets.retain(leaves_rays_alone);
+        }
+        sets
     }
 
-    fn sets_for(&self, screen: Option<(u32, u32)>, small_card: bool) -> Vec<Set> {
+    fn sets_for(&self, screen: Option<(u32, u32)>, small_card: bool, under_16gb: bool) -> Vec<Set> {
         let base = if self.series_s {
             "1920x1080"
-        } else if self.x_res == "4k" {
+        } else if self.x_res == "4k" && !under_16gb {
             "3840x2160"
         } else {
             "2560x1440"
@@ -92,6 +107,8 @@ impl Preset {
                 "360" => "ultraperformance",
                 _ => "quality",
             }
+        } else if under_16gb && self.dlss == "dlaa" {
+            "quality"
         } else {
             self.dlss
         };
@@ -118,6 +135,11 @@ impl Preset {
             Set::Start("XIAOHU_NATIVE_AMBIENT_AIR", self.air),
         ]
     }
+}
+
+/// (Nobody has tried rays on a Radeon yet: no preset turns them on there, only the row for them. One that has them off still says so.)
+fn leaves_rays_alone(set: &Set) -> bool {
+    !matches!(*set, Set::Start("XIAOHU_NATIVE_MENU_RT", value) if value != "off")
 }
 
 /// The start row of variable `var` and the index of `value` among its
@@ -294,16 +316,62 @@ pub(super) fn value_name(key: &str, value: &str, name: &'static str) -> String {
 mod tests {
     use super::*;
 
-    fn resolution_of(name: &str, screen: Option<(u32, u32)>, small_card: bool) -> &'static str {
+    fn resolution_for(name: &str, screen: Option<(u32, u32)>, small_card: bool, under_16gb: bool) -> &'static str {
         let preset = PRESETS.iter().find(|(n, _)| *n == name).unwrap().1;
         preset
-            .sets_for(screen, small_card)
+            .sets_for(screen, small_card, under_16gb)
             .into_iter()
             .find_map(|set| match set {
                 Set::Opt("resolution", text) => Some(text),
                 _ => None,
             })
             .unwrap()
+    }
+
+    fn resolution_of(name: &str, screen: Option<(u32, u32)>, small_card: bool) -> &'static str {
+        resolution_for(name, screen, small_card, false)
+    }
+
+    fn upscaler_and_rt(name: &str, under_16gb: bool) -> (&'static str, &'static str) {
+        let preset = PRESETS.iter().find(|(n, _)| *n == name).unwrap().1;
+        let sets = preset.sets_for(None, false, under_16gb);
+        let mode = sets.iter().find_map(|s| match *s { Set::Opt("upscaler_mode", text) => Some(text), _ => None }).unwrap();
+        let rt = sets.iter().find_map(|s| match *s { Set::Start("XIAOHU_NATIVE_MENU_RT", text) => Some(text), _ => None }).unwrap();
+        (mode, rt)
+    }
+
+    #[test]
+    fn veryhigh_and_max_use_quality_below_16gb_and_honest_ray_tracing() {
+        assert!(!below_16gb(0));
+        assert!(below_16gb(8 << 30));
+        assert!(below_16gb(12_282 << 20));
+        assert!(!below_16gb(15_900 << 20));
+        assert!(!below_16gb(24 << 30));
+        for name in ["veryhigh", "max"] {
+            assert_eq!(upscaler_and_rt(name, true), ("quality", "hardware"), "{name} <16 GB");
+            assert_eq!(upscaler_and_rt(name, false), ("native", "hardware"), "{name} >=16 GB");
+        }
+        // On cards below 16 GB, "Max" steps down from 4K to 2560x1440 (preserving screen aspect on 21:9).
+        for screen in [None, Some((1920, 1080)), Some((2560, 1440)), Some((3840, 2160))] {
+            assert_eq!(resolution_for("max", screen, false, true), "2560x1440", "{screen:?} <16 GB");
+            assert_eq!(resolution_for("max", screen, false, false), "3840x2160", "{screen:?} >=16 GB");
+        }
+        assert_eq!(resolution_for("max", Some((3440, 1440)), false, true), "3440x1440");
+        assert_eq!(resolution_for("max", Some((3840, 1600)), false, true), "3440x1440");
+        // (A small card has fewer pixels on such a screen, in its shape.)
+        assert_eq!(resolution_for("max", Some((3440, 1440)), true, true), "2560x1080");
+        assert_eq!(upscaler_and_rt("high", true), ("quality", "off"));
+        assert_eq!(upscaler_and_rt("high", false), ("quality", "off"));
+    }
+
+    #[test]
+    fn no_preset_turns_rays_on_where_nobody_has_tried_them() {
+        for (name, preset) in PRESETS {
+            let mut sets = preset.sets_for(None, false, true);
+            let all = sets.len();
+            sets.retain(leaves_rays_alone);
+            assert_eq!(all - sets.len(), usize::from(["veryhigh", "max"].contains(name)), "{name}");
+        }
     }
 
     #[test]

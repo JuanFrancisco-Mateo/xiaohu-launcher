@@ -101,10 +101,28 @@ foreach ($card in $cards) {
         $o = Invoke-Start $play @('VICTORY_RAM16_PROFILE=1', "XIAOHU_RAM16_FG=$($c[0])") $three $false @{}
         if ($o.Fg -ne $c[1]) { [void]$bad.Add("mode 3 with the profile's line, switch '$($c[0])' -> frame generation $($o.Fg)") }
     }
-    Show ($bad.Count -eq 0) "$($card.Name): $($cases.Count + 8) starts$(if ($bad.Count) { ': ' + ($bad -join '; ') })"
+    # What was saved beside the profile. The older line, which the launcher's preset writes, leaves frame generation and the
+    # console as they were saved. The row "16 GB RAM profile" (it writes the other name and empties this one) is like PLAY_16GB.
+    # And the row "Console" goes over the mode, over the older line of the console and over the profile. (Intel cards always
+    # play as Series S.)
+    $x = 'VICTORY_MENU_CONSOLE=series-x'; $fg2 = 'VICTORY_MENU_FRAMEGEN=2'; $old16 = 'VICTORY_RAM16_PROFILE=1'; $row16 = 'VICTORY_RAM16_PROFILE=', 'XIAOHU_RAM16_PROFILE=1'
+    $noFg = $three.Clone(); $noFg.Remove('FrameGen')
+    $beside = @(
+        @(@($old16, $fg2), $noFg, $true, $true), @(@($old16, $x), $noFg, $false, $false), @(@($old16, $fg2, $x), $noFg, $true, $false),
+        @(($row16 + $fg2), $noFg, $false, $true), @(($row16 + $x), $noFg, $false, $true), @(($row16 + $fg2 + $x), $noFg, $false, $true), @($row16, $three, $false, $true),
+        @(@('XIAOHU_RAM16_PROFILE=', 'VICTORY_RAM16_PROFILE='), $three, $true, $true), @(@('XIAOHU_RAM16_PROFILE=0', $old16), $three, $true, $true),
+        @(@('XIAOHU_CONSOLE=series-x'), $noFg, $false, $false), @(@('XIAOHU_CONSOLE=', 'VICTORY_MENU_CONSOLE='), $noFg, $false, $true),
+        @(@('XIAOHU_CONSOLE=series-s', $x), $noFg, $false, $true), @(($row16 + 'XIAOHU_CONSOLE=series-x'), $noFg, $false, $false))
+    foreach ($c in $beside) {
+        try { $o = Invoke-Start $play $c[0] $c[1] $false @{} } catch { [void]$bad.Add("$($c[0] -join ' ') -> $_"); continue }
+        if ($o.Fg -ne $c[2] -or $o.SeriesS -ne ($c[3] -or $card.Name -match 'Intel')) { [void]$bad.Add("$($c[0] -join ' ') -> frame generation $($o.Fg), Series S $($o.SeriesS)") }
+    }
+    Show ($bad.Count -eq 0) "$($card.Name): $($cases.Count + 8 + $beside.Count) starts$(if ($bad.Count) { ': ' + ($bad -join '; ') })"
     if ($old) {
         $not = New-Object System.Collections.ArrayList; $n = 0
-        foreach ($opts in $plain, $given, $three) { foreach ($line in 'VICTORY_MENU_FRAMEGEN=', 'VICTORY_MENU_FRAMEGEN=0', 'VICTORY_MENU_FRAMEGEN=2', 'VICTORY_MENU_FRAMEGEN=4', 'XIAOHU_FRAME_GENERATION=2x', 'VICTORY_RAM16_PROFILE=1', 'XIAOHU_CARD6_PROFILE=1') { foreach ($restart in $false, $true) {
+        foreach ($opts in $plain, $given, $three) { foreach ($line in 'VICTORY_MENU_FRAMEGEN=', 'VICTORY_MENU_FRAMEGEN=0', 'VICTORY_MENU_FRAMEGEN=2', 'VICTORY_MENU_FRAMEGEN=4', 'XIAOHU_FRAME_GENERATION=2x', 'VICTORY_RAM16_PROFILE=1', 'XIAOHU_CARD6_PROFILE=1',
+                'VICTORY_MENU_CONSOLE=series-x', 'VICTORY_MENU_CONSOLE=series-s', "VICTORY_RAM16_PROFILE=1`r`nVICTORY_MENU_FRAMEGEN=2", "VICTORY_RAM16_PROFILE=1`r`nVICTORY_MENU_CONSOLE=series-x",
+                "VICTORY_RAM16_PROFILE=1`r`nVICTORY_MENU_FRAMEGEN=2`r`nVICTORY_MENU_CONSOLE=series-x") { foreach ($restart in $false, $true) {
             $was = Invoke-Start $old @($line) $opts $restart @{}; $is = Invoke-Start $play @($line) $opts $restart @{}; $n++
             # (VICTORY_MENU_PLAY is the script's own path.)
             $other = @(@($was.S.Keys) + @($is.S.Keys) | Sort-Object -Unique | Where-Object { $_ -ne 'VICTORY_MENU_PLAY' -and "$($was.S[$_])" -cne "$($is.S[$_])" })

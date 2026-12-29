@@ -281,6 +281,8 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("texture_detail"),
     Page0Item::Extra("screen_textures"),
     Page0Item::Opt("aniso_16"),
+    Page0Item::Extra("console"),
+    Page0Item::Extra("ram_profile"),
     Page0Item::Extra("graphics_preset"),
     Page0Item::Extra("performance_preset"),
     Page0Item::Extra("radeon_fast"),
@@ -7397,8 +7399,8 @@ mod swallow_tests {
         begin_for_test(Some(144), 2);
         follow(&mut s);
         assert_eq!((limit(), s.opts[o].queued), (Some(60.0), None), "nothing new");
-        // The window goes to a screen of 60 Hz.
-        read_for_test(Some(60), 2);
+        // The window goes to a screen of 50 Hz.
+        read_for_test(Some(50), 2);
         follow(&mut s);
         assert_eq!((limit(), s.opts[o].queued), (Some(60.0), None), "the first look");
         follow(&mut s);

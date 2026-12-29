@@ -7,7 +7,7 @@
 //!
 //! The log asks too, with each of its regular lines, for the three seconds behind it ([`line`]): with a limit of the frame rate, a card that needs longer
 //! and longer for a frame shows in nothing else until it is over the limit.
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,9 @@ use crate::d3d::err;
 
 /// Lists that have a clock, by their number.
 const LISTS: usize = 2048;
+/// Lists whose placed readback buffers share one heap (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT` each).
+const ROOM: usize = 32;
+const EACH: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
 /// So long after the last question there still is one (it comes about twice a second).
 const ASKED: Duration = Duration::from_secs(3);
 /// An answer is about so many frames at least: the lists of the last ones are not through yet when they are counted.
@@ -28,11 +31,57 @@ const NONE: u8 = 0;
 const BEGUN: u8 = 1;
 const ENDED: u8 = 2;
 
+/// `XIAOHU_NATIVE_WORK_SPLIT_BUFFERS=1`: a buffer for each list's answers, and the clock made as the renderer starts (off by itself until a run has shown it;
+/// the tests have it). Without it all lists share one, and the clock is made when somebody asks for the first time.
+fn split_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(test) || xiaohu_native_core::switch::on("XIAOHU_NATIVE_WORK_SPLIT_BUFFERS"))
+}
+
+/// Dedicated readback buffers for [`ROOM`] lists so concurrent queues never write one D3D12 resource at the same time.
+struct Room {
+    answers: [(ID3D12Resource, usize); ROOM],
+    /// Dropped last, after every placed resource.
+    _heap: ID3D12Heap,
+}
+
+impl Room {
+    fn new(device: &ID3D12Device) -> Result<Room, String> {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: ROOM as u64 * EACH,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            ..Default::default()
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: a plain creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }.map_err(err("room for timestamps"))?;
+        let heap = heap.ok_or("no room for timestamps")?;
+        let mut all = Vec::with_capacity(ROOM);
+        for i in 0..ROOM as u64 {
+            let (mut buffer, mut seen): (Option<ID3D12Resource>, _) = (None, std::ptr::null_mut());
+            // SAFETY: disjoint placement inside `heap`, which lives as long as `Room`; mapped for its lifetime.
+            unsafe {
+                device
+                    .CreatePlacedResource(&heap, i * EACH, &super::space::buffer_desc(EACH, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+                    .map_err(err("room for timestamps"))?;
+                let buffer = buffer.ok_or("no room for timestamps")?;
+                buffer.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
+                all.push((buffer, seen as usize));
+            }
+        }
+        Ok(Room { answers: all.try_into().map_err(|_| "no room for timestamps")?, _heap: heap })
+    }
+}
+
+enum Storage {
+    Split([OnceLock<Option<Room>>; LISTS / ROOM]),
+    Shared(ID3D12Resource, usize),
+}
+
 struct Work {
     heap: ID3D12QueryHeap,
-    answers: ID3D12Resource,
-    /// The answers, for the processor.
-    seen: usize,
+    storage: Storage,
     lists: [AtomicU8; LISTS],
     sums: Mutex<Sums>,
 }
@@ -96,21 +145,55 @@ impl Work {
     fn new(device: &ID3D12Device) -> Result<Work, String> {
         let count = (2 * LISTS) as u32;
         let of = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 };
-        let there = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-        let desc = super::space::buffer_desc(u64::from(count) * 8, D3D12_RESOURCE_FLAG_NONE);
         // SAFETY: plain creations; the descriptions live for the calls. The buffer stays mapped as long as it lives.
         unsafe {
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).map_err(err("a queue to ask"))?;
             let rate = queue.GetTimestampFrequency().map_err(err("the card's clock"))? as f64 / 1000.0;
-            let (mut heap, mut answers): (Option<ID3D12QueryHeap>, Option<ID3D12Resource>) = (None, None);
+            let mut heap: Option<ID3D12QueryHeap> = None;
             device.CreateQueryHeap(&of, &mut heap).map_err(err("timestamps"))?;
-            device
-                .CreateCommittedResource(&there, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut answers)
-                .map_err(err("room for timestamps"))?;
-            let (heap, answers) = (heap.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
-            let mut seen = std::ptr::null_mut();
-            answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
-            Ok(Work { heap, answers, seen: seen as usize, lists: [const { AtomicU8::new(NONE) }; LISTS], sums: Mutex::new(Sums { rate, ..Sums::default() }) })
+            let heap = heap.ok_or("no timestamps")?;
+            let storage = if split_buffers() {
+                let rooms = [const { OnceLock::new() }; LISTS / ROOM];
+                // Populate the first room at startup so early lists and tests can resolve immediately without recording-thread allocation.
+                _ = rooms[0].set(Some(Room::new(device)?));
+                Storage::Split(rooms)
+            } else {
+                let there = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+                let desc = super::space::buffer_desc(u64::from(count) * 8, D3D12_RESOURCE_FLAG_NONE);
+                let mut answers: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(&there, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut answers)
+                    .map_err(err("room for timestamps"))?;
+                let answers = answers.ok_or("no room for timestamps")?;
+                let mut seen = std::ptr::null_mut();
+                answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
+                Storage::Shared(answers, seen as usize)
+            };
+            Ok(Work { heap, storage, lists: [const { AtomicU8::new(NONE) }; LISTS], sums: Mutex::new(Sums { rate, ..Sums::default() }) })
+        }
+    }
+
+    /// Ensures readback buffers exist for lists `0..lists` (called on the asking thread, never while recording).
+    fn makes_room(&self, device: &ID3D12Device, lists: usize) {
+        let Storage::Split(rooms) = &self.storage else { return };
+        let need = lists.min(LISTS).div_ceil(ROOM);
+        let mut added = false;
+        for room in &rooms[..need] {
+            let _ = room.get_or_init(|| {
+                added = true;
+                Room::new(device).inspect_err(|why| tracing::warn!("PC renderer: room for timestamps: {why}")).ok()
+            });
+        }
+        if added {
+            // (The frames counted so far lack the lists that had no room: they would say that the card works less than it does.)
+            self.sums().forget();
+        }
+    }
+
+    fn answers(&self, number: usize) -> Option<(&ID3D12Resource, u64, usize)> {
+        match &self.storage {
+            Storage::Split(rooms) => rooms.get(number / ROOM)?.get()?.as_ref().map(|r| (&r.answers[number % ROOM].0, 0, r.answers[number % ROOM].1)),
+            Storage::Shared(answers, seen) => (number < LISTS).then_some((answers, u64::from(2 * number as u32) * 8, seen + 16 * number)),
         }
     }
 
@@ -120,6 +203,7 @@ impl Work {
 
     fn begins(&self, open: &Open, asked: bool) {
         let Some(list) = self.lists.get(open.number) else { return };
+        let asked = asked && self.answers(open.number).is_some();
         list.store(if asked { BEGUN } else { NONE }, Relaxed);
         if asked {
             // SAFETY: a list that is open; a place of its own in the heap.
@@ -129,19 +213,21 @@ impl Work {
 
     fn ends(&self, open: &Open) {
         let Some(list) = self.lists.get(open.number).filter(|list| list.load(Relaxed) == BEGUN) else { return };
+        let Some((answers, offset, _)) = self.answers(open.number) else { return };
         let first = 2 * open.number as u32;
         // SAFETY: as above; the answers have a place for each.
         unsafe {
             open.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, first + 1);
-            open.list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, 2, &self.answers, u64::from(first) * 8);
+            open.list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, 2, answers, offset);
         }
         list.store(ENDED, Release);
     }
 
     fn landed(&self, number: usize) {
         if self.lists.get(number).is_some_and(|list| list.swap(NONE, AcqRel) == ENDED) {
+            let Some((_, _, seen)) = self.answers(number) else { return };
             // SAFETY: the answers of this list, which the card has written: the list is through, and is not used again before this call is.
-            let [from, to] = unsafe { ((self.seen + 16 * number) as *const [u64; 2]).read_volatile() };
+            let [from, to] = unsafe { (seen as *const [u64; 2]).read_volatile() };
             self.sums().worked(from, to);
         }
     }
@@ -150,6 +236,8 @@ impl Work {
 static WORK: OnceLock<Option<Work>> = OnceLock::new();
 /// Milliseconds of [`time`] until which there is a question.
 static UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Highest list number seen + 1, so [`ask`] knows how many rooms to prepare.
+static MADE: AtomicUsize = AtomicUsize::new(ROOM);
 
 fn time() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -165,9 +253,18 @@ fn there() -> Option<&'static Work> {
     WORK.get()?.as_ref()
 }
 
+/// Creates the card's clock at renderer startup so F9/F10 and log threads do not lazily create queues/heaps mid-play.
+pub(super) fn start(device: &ID3D12Device) {
+    if !split_buffers() {
+        return;
+    }
+    let _ = WORK.get_or_init(|| Work::new(device).inspect_err(|why| tracing::warn!("PC renderer: the card's work is not timed: {why}")).ok());
+}
+
 /// A list was opened.
 #[inline]
 pub(super) fn begins(open: &Open) {
+    MADE.fetch_max(open.number.saturating_add(1).min(LISTS), Relaxed);
     if let Some(work) = there() {
         work.begins(open, asked());
     }
@@ -199,7 +296,9 @@ pub(super) fn frame() {
 fn ask() -> Option<&'static Work> {
     let device = &super::card::get()?.device;
     UNTIL.store(time() + ASKED.as_millis() as u64, Relaxed);
-    WORK.get_or_init(|| Work::new(device).inspect_err(|why| tracing::warn!("PC renderer: the card's work is not timed: {why}")).ok()).as_ref()
+    let work = WORK.get_or_init(|| Work::new(device).inspect_err(|why| tracing::warn!("PC renderer: the card's work is not timed: {why}")).ok()).as_ref()?;
+    work.makes_room(device, MADE.load(Relaxed));
+    Some(work)
 }
 
 /// How much of a frame the card works, in percent. Nothing in the first second somebody asks.
@@ -267,7 +366,7 @@ mod tests {
         let [from, to] = [(); 2].map(|()| committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_NONE));
         let run = |number, asked| {
             gpu.run(|list| {
-                let open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() };
+                let open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), calls: Vec::new(), crumbs: Vec::new() };
                 work.begins(&open, asked);
                 // SAFETY: buffers of this size; nobody else uses them.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };

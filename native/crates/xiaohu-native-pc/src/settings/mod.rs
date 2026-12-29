@@ -12,6 +12,7 @@ pub(crate) mod by_screen;
 mod classic;
 mod controller;
 mod file;
+mod flare_floor;
 pub(crate) mod shape;
 
 pub use classic::begin as begin_with_classics;
@@ -251,14 +252,53 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     }
     let by_card = |o: &Opt| (o.def.key == RAYS && of_classic.setting(RAYS) == Some(xiaohu_native_core::classic::BY_RAYS)) || o.by_mode;
     // (Which card draws may stand in either file, so what goes by the card comes last.)
-    if opts.iter().any(by_card) {
+    // (Every card is let in: that is how the launcher starts Native on a Radeon.)
+    let any = xiaohu_native_core::cards::any();
+    if any || opts.iter().any(by_card) {
         let chosen = opts.iter().find(|o| o.def.target == Target::Ours(Ours::Adapter)).and_then(Opt::value);
-        within(&mut opts, by_card, classic::drawing(chosen, &crate::render::cards_to_choose()));
+        let cards = crate::render::cards_to_choose();
+        let card = classic::drawing(chosen, &cards);
+        let radeon = any && card.is_some_and(|(name, _)| is_radeon(name));
+        if radeon {
+            waits_for_a_choice_here(&mut opts);
+        }
+        within(&mut opts, |o| by_card(o) || (radeon && o.def.key == RAYS), card);
     }
+    clear_by_mode_dlss_preset(&mut opts, crate::render::dlss::card_defaults_on());
     opts
 }
 
+/// When Native chooses the DLSS model by card and mode, drop the launcher's mode-line default
+/// (`by_mode`), while keeping any explicit player choice from the environment, F1, or Classic's files.
+fn clear_by_mode_dlss_preset(opts: &mut [Opt], by_card: bool) {
+    if !by_card {
+        return;
+    }
+    for o in opts.iter_mut().filter(|o| o.def.target == Target::DlssPreset && o.by_mode) {
+        (o.classic, o.by_mode) = (None, false);
+    }
+}
+
 const RAYS: &str = "ray_tracing";
+
+fn is_radeon(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    name.contains("radeon") || name.starts_with("amd ")
+}
+
+/// On a Radeon rays and generated pictures are off until somebody chooses them in Native's own settings: next to nobody has tried either there, and what was
+/// chosen in Classic was for another engine (nor does the title's own word count, which has the rays on). And DLSS chosen in Classic is FSR here: no
+/// Radeon has it, and the engine's own upscaler would draw.
+fn waits_for_a_choice_here(opts: &mut [Opt]) {
+    for o in opts {
+        (o.classic, o.by_mode) = match o.def.target {
+            _ if o.def.key == RAYS => (None, false),
+            Target::FrameGeneration => (meant(o.def, "off"), false),
+            Target::Upscaler if o.classic == meant(o.def, "dlss") => (meant(o.def, "fsr"), o.by_mode),
+            _ => continue,
+        };
+    }
+}
 
 /// What nobody chose goes by the card that draws: ray tracing, and on a small card what the launcher's mode asks too much of it. What the player chose, here
 /// or in Classic, stays. `by_card`: the options with such a value.
@@ -411,11 +451,12 @@ pub fn of_the_card(path: &Path) {
     options(path, &file::File::parse(&text)).iter().filter(|o| matches!(o.def.target, Target::NvapiCvv)).for_each(tell);
 }
 
-/// What the player should know of the file.
-pub(crate) fn trouble() -> Option<String> {
+/// What the player should know of the file: over which head, and the words.
+pub(crate) fn trouble() -> Option<(&'static str, String)> {
     let guard = state();
     let s = guard.as_ref()?;
-    s.unread.clone().or_else(|| s.turned_off.as_ref().map(|(_, said)| said.clone()))
+    let unread = s.unread.as_ref().map(|said| ("Settings", said));
+    unread.or_else(|| s.turned_off.as_ref().map(|(_, said)| ("Graphics card", said))).map(|(head, said)| (head, said.clone()))
 }
 
 /// Beside the settings: the option the card was lost with, for the next start.
@@ -494,9 +535,12 @@ fn lost_with(file: &Path, version: &str) -> bool {
 fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(Vec<&'static str>, String)> {
     let rows = std::fs::read_to_string(loss(path)).ok()?;
     if let Err(e) = std::fs::remove_file(loss(path)) {
-        tracing::warn!("settings: {} stays: {e}", loss(path).display());
+        // (Else it would be off at every start, whatever the player chooses.)
+        tracing::warn!("settings: {} stays, and what it names stays on: {e}", loss(path).display());
+        return None;
     }
-    let raised = |o: &Opt, row: &str| row.split_whitespace().any(|key| key == o.def.key) && o.value() != Some(0.0) && o.value().is_some();
+    // (What the environment holds stays as it is there: nothing could be turned off.)
+    let raised = |o: &Opt, row: &str| o.env.is_none() && row.split_whitespace().any(|key| key == o.def.key) && o.value() != Some(0.0) && o.value().is_some();
     let row = rows.lines().find(|row| opts.iter().any(|o| raised(o, row)))?;
     let (mut keys, mut said) = (Vec::new(), Vec::new());
     for o in opts.iter_mut().filter(|o| raised(o, row)) {
@@ -706,6 +750,7 @@ pub(crate) fn shown() -> Vec<Shown> {
         usual: match o.def.key {
             "scaling_mode" => crate::scale::unsaid(o.def.choices.iter().map(|c| c.text)).unwrap_or_default().to_owned(),
             "sync_interval" => crate::render::refresh::unsaid().to_string(),
+            "dlss_preset" if crate::render::dlss::card_defaults_on() => "auto".to_owned(),
             by_screen::ROW if by_screen::number().is_some() => by_screen::number().unwrap_or_default().to_string(),
             _ => o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
         },
@@ -738,7 +783,10 @@ fn idle(_of: &Setting) -> bool {
 /// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
 /// does not, or that it only counts until the game ends.
 pub(crate) fn choose(key: &str, pick: Option<usize>) -> Result<(), String> {
-    let (path, def) = take(key, pick)?;
+    let (path, def, value) = take(key, pick)?;
+    if def.target == Target::FrameGeneration {
+        crate::render::generate::player_chose(value.unwrap_or(0.0) as u32);
+    }
     keep_chosen(&path, def)
 }
 
@@ -753,8 +801,8 @@ pub(crate) fn named(key: &str, value: &str) -> Result<Option<usize>, String> {
     pick.ok_or_else(|| format!("no setting is {key} = {value}"))
 }
 
-/// The choice counts, as far as that is possible at once. The file, and the option it is.
-fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), String> {
+/// The choice counts, as far as that is possible at once. The file, the option it is, and its resolved value.
+fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting, Option<f64>), String> {
     let mut guard = state();
     let s = guard.as_mut().ok_or("there are no settings")?;
     let o = s.opts.iter_mut().find(|o| o.def.key == key).ok_or("nobody knows it")?;
@@ -767,6 +815,7 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     // (`default` in the menu is Classic's again, as the file says it from now on.)
     (o.pick, o.alone) = (pick, false);
     let def = o.def;
+    let value = o.value();
     s.turned_off.take_if(|(of, _)| of.contains(&key));
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
     tell(o);
@@ -783,7 +832,11 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
         *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         CHANGED.store(true, Release);
     }
-    Ok((s.path.clone(), def))
+    if def.target == Target::Upscaler && flare_floor::enabled() {
+        s.changed.push(flare_floor::KEY);
+        CHANGED.store(true, Release);
+    }
+    Ok((s.path.clone(), def, value))
 }
 
 /// Whether words over the picture name the view when it changes.
@@ -964,14 +1017,25 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
         by_screen::begin(&s.opts);
     }
     let upscaled = upscaled(&s.opts);
+    let external = crate::render::upscaler::external_wished().unwrap_or(upscaled);
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut ours = Vec::new();
     // SAFETY: by contract; the places of the fields are the table's.
     unsafe {
+        let output = s.output.or_else(|| chosen(&s.opts).map(|(shape, _)| shape.output)).or_else(|| {
+            let o = s.opts.iter().find(|o| o.def.at_launch())?;
+            // SAFETY: by contract; the places of the fields are the table's.
+            let (w, h) = size_of(unsafe { block.has(o.def.target) }?);
+            Some(shape::listed((w, h)))
+        });
         for o in &mut s.opts {
             let Some(was) = block.has(o.def.target) else { continue };
             let own = *o.own.get_or_insert(was);
-            let now = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?));
+            let now = if o.def.key == flare_floor::KEY {
+                flare_floor::for_engine(o.value(), own, output, external)
+            } else {
+                o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?))
+            };
             if now.is_none() && o.value().is_some() {
                 ours.push(format!("{} stays {} ({} is only for the engine's own upscaler)", o.def.key, o.text(was), o.text(o.value().unwrap_or_default())));
             }
@@ -1003,13 +1067,18 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
 /// As for [`applying`]; it is only read.
 unsafe fn otherwise(s: &State, block: Block) -> String {
     let upscaled = upscaled(&s.opts);
+    let external = crate::render::upscaler::external_wished().unwrap_or(upscaled);
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut found = Vec::new();
     // (The size of the picture is ours to settle, and what the engine has not heard of yet is no difference.)
     for o in s.opts.iter().filter(|o| !o.def.at_launch() && !s.changed.contains(&o.def.key)) {
         // SAFETY: by contract; the places of the fields are the table's.
         let (Some(own), Some(is)) = (o.own, unsafe { block.has(o.def.target) }) else { continue };
-        let meant = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).unwrap_or(own);
+        let meant = if o.def.key == flare_floor::KEY {
+            flare_floor::expected(o.value(), own, s.output, external).unwrap_or(own)
+        } else {
+            o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).unwrap_or(own)
+        };
         if (is - meant).abs() > 1e-3 {
             found.push(format!("{} = {} (F1 has {})", o.def.key, o.text(is), o.text(meant)));
         }
@@ -1182,12 +1251,17 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     let changed = std::mem::take(&mut s.changed);
     let farther = changed.contains(&"draw_distance");
     let upscaled = upscaled(&s.opts);
+    let external = crate::render::upscaler::external_wished().unwrap_or(upscaled);
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut given = Vec::new();
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key))) else { continue };
-        let v = o.for_engine(upscaled).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
+        let v = if key == flare_floor::KEY {
+            flare_floor::for_engine(o.value(), own, s.output, external).unwrap_or(own)
+        } else {
+            o.for_engine(upscaled).or_else(|| at_distance(key, own, scale?)).unwrap_or(own)
+        };
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         if key == "object_detail_distance" {
@@ -1335,6 +1409,29 @@ mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt as _;
 
+    #[test]
+    fn a_radeon_has_rays_and_generated_pictures_off_until_they_are_chosen_here() {
+        let mut all: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: None, classic: None, by_mode: false, alone: false, own: None }).collect();
+        let place = |key: &str| SETTINGS.iter().position(|def| def.key == key).unwrap();
+        let [rays, pictures, upscaler, mode] = ["ray_tracing", "frame_generation", "upscaler", "upscaler_mode"].map(place);
+        for (at, word) in [(rays, "hardware"), (pictures, "2x"), (upscaler, "dlss"), (mode, "native")] {
+            all[at].classic = meant(all[at].def, word);
+            assert!(all[at].value().is_some(), "{word}");
+        }
+        waits_for_a_choice_here(&mut all);
+        within(&mut all, |o| o.def.key == RAYS, Some(&("AMD Radeon RX 6700 XT".to_owned(), 12 << 30)));
+        let value = |all: &[Opt], at: usize| all[at].value();
+        let word = |at: usize, word: &str| meant(&SETTINGS[at], word);
+        assert_eq!([rays, pictures, upscaler, mode].map(|at| value(&all, at)), [word(rays, "off"), word(pictures, "off"), word(upscaler, "fsr"), word(mode, "native")]);
+        // Chosen in Native's own menu they count.
+        for (at, chosen) in [(rays, "hardware"), (pictures, "2x")] {
+            let wanted = word(at, chosen);
+            all[at].pick = SETTINGS[at].choices.iter().position(|c| Some(c.value) == wanted);
+            assert_eq!(value(&all, at), wanted, "{chosen}");
+        }
+        assert_eq!(["AMD Radeon RX 6700 XT", "amd custom gpu 0405", "NVIDIA GeForce RTX 4070", "Intel(R) Arc(TM) B580 Graphics"].map(is_radeon), [true, true, false, false]);
+    }
+
     fn opts(text: &str) -> Vec<Opt> {
         let mut all = options(Path::new("settings.ini"), &file::File::parse(text));
         // (Whoever runs the tests may have some of the variables.)
@@ -1461,9 +1558,9 @@ mod tests {
                 applying(s, block);
                 assert_eq!((block.get(at, kind), otherwise(s, block)), (want, String::new()));
             }
-            // Frame generation goes to 4x: after two looks that say so. Then a screen of 60, where the engine's own counts again.
+            // Frame generation goes to 4x: after two looks that say so. Then 60 Hz without FG (60) and 50 Hz (engine's own 30).
             by_screen::begin_for_test(Some(144), 2);
-            for (hertz, times, want) in [(144, 4, 36.0), (60, 4, 30.0)] {
+            for (hertz, times, want) in [(144, 4, 36.0), (60, 1, 60.0), (60, 2, 30.0), (50, 1, 30.0)] {
                 by_screen::read_for_test(Some(hertz), times);
                 assert_eq!([by_screen::follow(&free), by_screen::follow(&free), by_screen::follow(&free)], [false, true, false]);
                 free.changed.push(by_screen::ROW);
@@ -1872,6 +1969,39 @@ mod tests {
     }
 
     #[test]
+    fn card_defaults_drop_launcher_by_mode_preset_but_keep_every_player_choice() {
+        let mut all = opts("");
+        {
+            let o = opt(&mut all, "dlss_preset");
+            (o.classic, o.by_mode) = (Some(13.0), true);
+        }
+        clear_by_mode_dlss_preset(&mut all, false);
+        assert_eq!(opt(&mut all, "dlss_preset").value(), Some(13.0));
+        clear_by_mode_dlss_preset(&mut all, true);
+        assert_eq!(opt(&mut all, "dlss_preset").value(), None);
+
+        // Classic's own file (by_mode = false) is a player choice and stays.
+        let mut classic = opts("");
+        {
+            let o = opt(&mut classic, "dlss_preset");
+            (o.classic, o.by_mode) = (Some(13.0), false);
+        }
+        clear_by_mode_dlss_preset(&mut classic, true);
+        assert_eq!(opt(&mut classic, "dlss_preset").value(), Some(13.0));
+
+        // F1 and environment choices always win over launcher by_mode.
+        let mut f1 = opts("[picture]\ndlss_preset = k\n");
+        {
+            let o = opt(&mut f1, "dlss_preset");
+            (o.classic, o.by_mode) = (Some(5.0), true);
+        }
+        clear_by_mode_dlss_preset(&mut f1, true);
+        assert_eq!(opt(&mut f1, "dlss_preset").value(), Some(11.0));
+        opt(&mut f1, "dlss_preset").env = Some(10.0);
+        assert_eq!(opt(&mut f1, "dlss_preset").value(), Some(10.0));
+    }
+
+    #[test]
     fn the_start_after_a_lost_card_is_watched_and_then_no_more() {
         let at = std::env::temp_dir().join(format!("xiaohu-native-watch-{}", std::process::id()));
         std::fs::create_dir_all(&at).unwrap();
@@ -1951,6 +2081,23 @@ mod tests {
         assert_eq!(off.map(|mut keys| { keys.sort(); keys }), Some(vec!["shadow_alpha_tinted_shadows", "shadow_soft_shadows"]));
         assert!(text.contains("shadow_soft_shadows = default") && text.contains("shadow_alpha_tinted_shadows = off"), "{text}");
         assert_eq!(start("vignette = on\n").0, None);
+        // Ray tracing, with a Radeon that was lost while it was on: off, and off it stays, with nothing more to say.
+        std::fs::write(&path, "ray_tracing = hardware\nvignette = on\n").unwrap();
+        let start = || {
+            std::fs::write(loss(&path), "ray_tracing").unwrap();
+            let mut opts = options(&path, &file::File::parse(&std::fs::read_to_string(&path).unwrap()));
+            let off = without_what_lost_the_card(&path, &mut opts).map(|(keys, _)| keys);
+            (off, opts.iter().find(|o| o.def.key == "ray_tracing").unwrap().value())
+        };
+        assert_eq!(start(), (Some(vec!["ray_tracing"]), Some(0.0)));
+        assert_eq!(start(), (None, Some(0.0)));
+        // Held by the environment it stays on: nothing is said, and the player's file stays as it is.
+        std::fs::write(&path, "ray_tracing = hardware\n").unwrap();
+        std::fs::write(loss(&path), "ray_tracing").unwrap();
+        let mut opts = options(&path, &file::File::parse("ray_tracing = hardware\n"));
+        opts.iter_mut().find(|o| o.def.key == "ray_tracing").unwrap().env = Some(1.0);
+        assert!(without_what_lost_the_card(&path, &mut opts).is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ray_tracing = hardware\n");
         std::fs::remove_dir_all(&at).unwrap();
     }
 
@@ -2011,5 +2158,34 @@ mod tests {
         world = 1.0;
         assert_eq!(restore_world_lod(&s, &mut world), None);
         assert_eq!(world, 1.0);
+    }
+
+    #[test]
+    fn lens_flare_setting_is_at_the_proved_offset_and_held_only_where_nobody_chose() {
+        assert_eq!(
+            setting(flare_floor::KEY).target,
+            Target::Field { at: 0x568, kind: Kind::I32 }
+        );
+        if std::env::var_os("XIAOHU_NATIVE_FLARE_FLOOR").is_none() {
+            let mut raw = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = Block(raw.as_mut_ptr().cast());
+            let flares = setting(flare_floor::KEY).target;
+            let res = setting("resolution").target;
+            // SAFETY: `raw` is a full-sized aligned settings block.
+            unsafe {
+                block.takes(res, size(3840, 2160));
+                block.takes(flares, 2.0);
+            }
+            for (chosen, held) in [("", 3.0), ("lens_flares_screen_res_div_exponent = 2\n", 2.0), ("lens_flares_screen_res_div_exponent = 0\n", 0.0)] {
+                let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(&format!("resolution = 3840x2160\n{chosen}")), output: None, changed: Vec::new(), applied_lod: None };
+                // SAFETY: as above.
+                unsafe {
+                    block.takes(flares, 2.0);
+                    applying(&mut s, block);
+                    assert_eq!(block.has(flares), Some(held), "{chosen}");
+                    assert!(!otherwise(&s, block).contains(flare_floor::KEY));
+                }
+            }
+        }
     }
 }

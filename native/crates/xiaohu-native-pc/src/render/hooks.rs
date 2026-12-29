@@ -1041,6 +1041,7 @@ extern "system" fn frame_ends() -> u64 {
         s.r.frame();
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         super::many::OURS.frame(s.r.counts.dispatches.load(Relaxed));
+        super::record::frame();
         super::lead::ended();
         s.r.views.settle();
         // SAFETY: the engine's image, with its pool, and records it gave back.

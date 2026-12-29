@@ -903,6 +903,40 @@ $modeNames = [ordered]@{
     '5' = 'EXTREME Series S 1080p'; '6' = 'EXTREME Series X 1440p'; '7' = 'LOW SPEC, for 8 GB cards'; '8' = 'PCs with 16 GB of memory'; '9' = 'Series X 1080p with frame generation'
 }
 
+# Before the first test: on an RTX card without NVIDIA's DLSS files, say so and offer to fetch them (the same
+# way Get-NVIDIA-DLSS.cmd does). Never asks when the player chose "upscaler off" by hand. $true to go on, $false to stop.
+function Confirm-TesterDlss($Pc) {
+    if (-not $Pc -or -not (Get-Command Test-RtxDlssMissing -ErrorAction SilentlyContinue)) { return $true }
+    $map = Read-VictorySettingsMap $settingsFile
+    $iniRows = if (Get-Command Read-GameIniRows -ErrorAction SilentlyContinue) { Read-GameIniRows $map $repo } else { @{} }
+    $slNamed = (Get-DlssNamed $map).Dir
+    $hasDlss = Test-DlssFiles (Get-DlssDir $repo $slNamed)
+    if (-not (Test-RtxDlssMissing "$($Pc.CardName)" $hasDlss $map $iniRows)) { return $true }
+    Write-Host ''
+    Say "NVIDIA's DLSS files are missing on this PC, so the game would run without DLSS and without its frame generation. A test without DLSS tells us little." 'Yellow'
+    if ($slNamed) {
+        Say 'A custom DLSS folder is set in victory-settings.txt (or the environment), and it has no DLSS files. Remove that line or put the files there.'
+        return (Ask 'Press Enter to stop for now, or type S and Enter to test without DLSS anyway' @('s', 'q') 'q') -eq 's'
+    }
+    Say 'I can get them from NVIDIA now (about 120 MB, once), the same as Get-NVIDIA-DLSS.cmd.'
+    $a = Ask 'Press Enter to get NVIDIA DLSS now, type S to test without DLSS anyway, or Q to stop' @('y', 's', 'q') 'y'
+    if ($a -eq 'q') { return $false }
+    if ($a -eq 's') { return $true }
+    $fetch = if ($Hook -and [IO.File]::Exists((Join-Path $Hook 'get-dlss.ps1'))) { Join-Path $Hook 'get-dlss.ps1' } else { Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1' }
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $fetch -To (Join-Path $repo 'nvidia-sdk') }
+    catch { Say "Could not get NVIDIA's DLSS files: $($_.Exception.Message)" 'Yellow' }
+    finally { $ErrorActionPreference = $oldEap }
+    if (Test-DlssFiles (Get-DlssDir $repo $slNamed)) {
+        Say "NVIDIA's DLSS files are ready now." 'Green'
+        return $true
+    }
+    $why = Get-DlssFetchWhyText (Get-DlssFetchNote (Join-Path $repo 'nvidia-sdk')) 'en'; if ($why) { Say $why 'Yellow' }
+    Say "NVIDIA's DLSS files are still missing. You can also run Get-NVIDIA-DLSS.cmd in this folder later." 'Yellow'
+    return (Ask 'Press Enter to stop for now, or type S and Enter to test without DLSS anyway' @('s', 'q') 'q') -eq 's'
+}
+
 # $true: go on with the tests. $false: stop here and pack.
 function Invoke-Test($s, $t, $row, [string[]]$Names) {
     while ($true) {
@@ -1185,10 +1219,13 @@ function Invoke-Main {
     }
 
     if (-not $script:afterResume) {
-        foreach ($t in $s.tests) {
-            if ($t.skipped) { continue }
-            $row = $table.Tests | Where-Object { $_.Id -eq $t.id } | Select-Object -First 1
-            if (-not (Invoke-Test $s $t $row $names)) { break }
+        $hasRuns = @($s.tests | ForEach-Object { $_.starts } | Where-Object { @($_.runs).Count }).Count -gt 0
+        if ($hasRuns -or (Confirm-TesterDlss $s.pc)) {
+            foreach ($t in $s.tests) {
+                if ($t.skipped) { continue }
+                $row = $table.Tests | Where-Object { $_.Id -eq $t.id } | Select-Object -First 1
+                if (-not (Invoke-Test $s $t $row $names)) { break }
+            }
         }
     }
     if (-not @($s.tests | ForEach-Object { $_.starts } | Where-Object { @($_.runs).Count }).Count) {

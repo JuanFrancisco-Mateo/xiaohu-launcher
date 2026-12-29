@@ -149,7 +149,8 @@ function Get-WishRowState([string]$Row, $St) {
     if ($iniSays) { return @{ Who = 'hand'; Value = $iniSays } }
     if ($Row -eq 'scale') {
         # The render scale of the Play page, and an upscaler that is switched off.
-        if ("$($St.Ini['render_scale'])" -eq 'high') { return @{ Who = 'hand'; Value = '0.75' } }
+        # (High can be what the launcher began with: start_vis.)
+        if ("$($St.Ini['render_scale'])" -eq 'high') { return @{ Who = $(if ("$($St.Ini['start_vis'])" -eq '1' -and "$($St.Ini['render_scale_chosen'])" -ne '1') { 'none' } else { 'hand' }); Value = '0.75' } }
         if ("$($St.Ini['render_scale_chosen'])" -eq '1') { return @{ Who = 'hand'; Value = '0.58' } }
         if ("$($St.Rows['upscaler'])" -in 'off', '0') { return @{ Who = 'hand'; Value = 'off' } }
     }
@@ -189,6 +190,8 @@ function ConvertTo-WishPc($R, [string]$Recommended = '3') {
         RtByItself = [bool]($gpu -and (Test-RtOnByItself $gpu))
         Sharp = ($rtx -and $card -ge 10000) -or $fast
         Fast = [bool]$fast
+        # What a new player begins with here (Get-AskPc): Classic's render scale High, and no rays by themselves with Native.
+        StartHigh = $false; NoRays = $false
     }
 }
 
@@ -203,12 +206,12 @@ function Get-WishNow($Pc, $St) {
     $n = 0.0
     $scale = if ($scales.ContainsKey($s)) { $scales[$s] }
         elseif ([double]::TryParse($s, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n) -and $n -gt 0.2 -and $n -le 1.0) { $n }
-        elseif ($card6) { 0.5 } else { 0.58 }
+        elseif ($card6) { 0.5 } elseif ($Pc.StartHigh) { 0.75 } else { 0.58 }
     $rt = & $on 'rt'; $fg = & $on 'fg'
     $weak = (& $on 'weak') -in '1', 'on', 'true', 'yes'
     return @{
         Mode = $mode; Scale = $scale; Weak = $weak; Card6 = $card6; Preset = (& $on 'preset') -in '1', 'on', 'true', 'yes'
-        Rt = if ($rt) { $rt -in '1', 'on', 'true', 'yes' } else { $Pc.RtByItself -and $mode -ne '16' -and -not $card6 }
+        Rt = if ($rt) { $rt -in '1', 'on', 'true', 'yes' } else { $Pc.RtByItself -and -not $Pc.NoRays -and $mode -ne '16' -and -not $card6 }
         Fg = if ($mode -eq '16') { $weak -and $Pc.Fg -and $Pc.CardMB -ge 7000 -and $fg -notin '0', 'off' }
             elseif ($fg) { $fg -notin '0', '1', 'off', 'false', 'no' } else { $Pc.Fg -and $mode -ne '2' -and -not $card6 }
     }
@@ -236,7 +239,7 @@ function Test-FirstWishDue($St) {
 function Get-WishPlan([string]$Wish, $Pc, $St) {
     $mode = if ($Pc.Ram16) { '16' }
         elseif ($Wish -eq 'picture' -and $Pc.Fast -and $Pc.Many -and $Pc.RamMB -ge 30000) { '1' }
-        elseif ($Pc.Recommended -eq '16' -or ($Wish -eq 'fps' -and $Pc.Recommended -eq '9')) { '3' } else { $Pc.Recommended }
+        elseif ($Pc.Recommended -eq '16' -or ($Wish -eq 'fps' -and $Pc.Recommended -in '1', '9')) { '3' } else { $Pc.Recommended }
     $set = [ordered]@{}; $kept = @()
     $ms = Get-WishRowState 'mode' $St
     if ($ms.Who -eq 'hand') { $kept += 'mode'; if ($ms.Value) { $mode = $ms.Value } }
@@ -254,8 +257,8 @@ function Get-WishPlan([string]$Wish, $Pc, $St) {
             # The game's own limit is 30; modes 5 and 6 have none.
             if ($mode -notin '5', '6') { $want['cap'] = '60' }
         } elseif ($Wish -eq 'picture') {
-            if ($Pc.Scales -and $mode -notin '1', '2', '4', '6') { $want['scale'] = 'quality' }
-            if ($Pc.Rt -and -not $Pc.RtByItself -and $mode -ne '16') { $want['rt'] = '1' }
+            if ($Pc.Scales -and $mode -notin '1', '2', '4', '6' -and -not $Pc.StartHigh) { $want['scale'] = 'quality' }   # (High is more than that)
+            if ($Pc.Rt -and (-not $Pc.RtByItself -or $Pc.NoRays) -and $mode -ne '16') { $want['rt'] = '1' }
         }
     }
     if ($Wish -ne 'picture') {

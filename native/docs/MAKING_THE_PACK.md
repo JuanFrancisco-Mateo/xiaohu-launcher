@@ -138,14 +138,14 @@ for AMD's cards (`emit::set_radeon`, all of it NOTICE#04's, see `NOTICE.md`), wh
 
 * a pixel program reads a place that is the same for all its lanes of the first one, and bounds it after that (`views_of_the_first_lane`). It is the
   last thing done to a program, because the clean-up before it takes such reads away as needless;
-* no lane asks its quad whether it goes on past a kill: on RX 6000 cards killed lanes leave there, on later ones all go on, and what the killed ones
-  write is thrown away;
+* no lane asks its quad whether it goes on past a kill: killed lanes leave there. On an RX 9000 all go on, and what the killed
+  ones write is thrown away; so it was on an RX 7000 until version 13 (`XIAOHU_NATIVE_RADEON_KILLS_GO_ON=1` brings that back);
 * what the threads of a group hand each other through a view behind a barrier is coherent for the whole card;
 * `3e28ebd6128bd351` says of its places that they differ between lanes, on RX 6000 cards.
 
 Four more things are ours, after what our classic engine does on these cards (none seen on a Radeon in this engine yet):
 
-* on the later cards the killed lanes of four programs leave at the kill as well (`emit/mod.rs`, `LEAVING`): the glass and its kind, over which an
+* also where the killed lanes go on, those of four programs leave at the kill (`emit/mod.rs`, `LEAVING`): the glass and its kind, over which an
   RX 9070 XT and two RX 7600 XT were lost;
 * no float operation is said to know no NaN and no infinity, and a multiply for which 0 times anything is 0 stays one (`emit::loose_products`).
   AMD's compiler goes by the former, and an infinity out of memory is seen by neither: with ray tracing on, shade was nearly black. The median of three

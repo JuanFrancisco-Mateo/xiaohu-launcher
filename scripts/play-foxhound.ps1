@@ -571,6 +571,16 @@ $menu = Read-SettingsMenuFile $menuFile
 # Whether a start with the 16 GB RAM profile leaves frame generation as the mode and the player have it ('': no, as until
 # now). XIAOHU_RAM16_FG, Get-Ram16FrameGen in launch-checks.ps1.
 $ram16Fg = if ($checks -and (Get-Command Get-Ram16FrameGen -ErrorAction SilentlyContinue)) { Get-Ram16FrameGen (Get-NamedLine 'RAM16_FG' $menu $More) } else { '' }
+$ram16Request = @(
+    $menu['XIAOHU_RAM16_PROFILE'],
+    $menu['VICTORY_RAM16_PROFILE'],
+    $env:XIAOHU_RAM16_PROFILE,
+    $env:VICTORY_RAM16_PROFILE
+) | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' } | Select-Object -First 1
+$ram16On = [bool]$Ram16 -or ($ram16Request -match '^(?i)(1|on|true|yes)$')
+# -Ram16 and the row "16 GB RAM profile", which writes XIAOHU_RAM16_PROFILE, put saved frame generation and the saved console
+# aside. The older line VICTORY_RAM16_PROFILE=1 (the launcher's preset writes it) leaves both as they were saved.
+$ram16Fresh = [bool]$Ram16 -or ("$($menu['XIAOHU_RAM16_PROFILE'])".Trim() -match '^(?i)(1|on|true|yes)$')
 # What the player chose beats what the mode names, wherever it stands: in a new version's folder the F1 menu's choices are
 # in the game's settings.ini alone (Add-KeptChoices in launch-checks.ps1).
 $iniRows = @{}
@@ -583,7 +593,7 @@ if ($checks -and (Get-Command Add-KeptChoices -ErrorAction SilentlyContinue)) {
     # Only modes 5 and 6 go over a cap; else the game takes it from there itself.
     if ($Fps -le 0) { $skipRows += 'frame_rate' }
     # Saved frame generation does not count in a fresh start of the 16 GB profile (below), unless XIAOHU_RAM16_FG says so.
-    if ($Ram16 -and -not $menuRestart -and -not $ram16Fg) { $skipRows += 'frame_generation' }
+    if ($ram16Fresh -and -not $menuRestart -and -not $ram16Fg) { $skipRows += 'frame_generation' }
     # A render scale named by hand: GTA6_RENDER_SCALE, which the launcher sets only where the player chose one.
     if ((Resolve-RenderScaleValue "$env:GTA6_RENDER_SCALE") -or (Resolve-RenderScaleValue $RenderScale) -notin '', '0.58') { $skipRows += 'upscaler_mode' }
     foreach ($from in $global:XiaohuOwnChoices, $global:XiaohuOwnFrameGen) { if ($from) { foreach ($k in $from.Keys) { if ($from[$k]) { $ownNames[$k] = $from[$k] } } } }
@@ -605,11 +615,6 @@ if ($weakLeft.Count) {
 }
 # Nothing that is proven ready is asked for again (launch-checks.ps1).
 $launchFast = $checks -and (Get-Command Test-LaunchFast -ErrorAction SilentlyContinue) -and (Test-LaunchFast $menu)
-$ram16Request = if ($menu.Contains('VICTORY_RAM16_PROFILE')) { $menu['VICTORY_RAM16_PROFILE'] }
-    elseif ($menu.Contains('XIAOHU_RAM16_PROFILE')) { $menu['XIAOHU_RAM16_PROFILE'] }
-    elseif ($env:VICTORY_RAM16_PROFILE) { $env:VICTORY_RAM16_PROFILE }
-    else { $env:XIAOHU_RAM16_PROFILE }
-$ram16On = [bool]$Ram16 -or ($ram16Request -eq '1')
 $fpsWanted = $Fps
 $resExplicit = $PSBoundParameters.ContainsKey('Res')
 if ($ram16On) {
@@ -665,7 +670,14 @@ if ($fgNamed.Kind) {
     Write-Host "Frame generator: $FgType, as XIAOHU_FRAME_GENERATOR asks."
 }
 foreach ($u in $fgNamed.Unknown) { Write-Host "Not known, so left out: $u (off or 2x to 6x; dlss, fsr or mvfg)." }
-if (-not ($Ram16 -and -not $menuRestart) -and $menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
+$explicitConsole = @(
+    $menu['XIAOHU_CONSOLE'],
+    $menu['VICTORY_CONSOLE'],
+    $(if (-not $menu.Contains('XIAOHU_CONSOLE') -and -not $menu.Contains('VICTORY_CONSOLE')) { $env:XIAOHU_CONSOLE }),
+    $(if (-not $menu.Contains('XIAOHU_CONSOLE') -and -not $menu.Contains('VICTORY_CONSOLE')) { $env:VICTORY_CONSOLE })
+) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ -ne '' } | Select-Object -First 1
+if ($explicitConsole -in 'series-s', 'series-x') { $SeriesS = $explicitConsole -eq 'series-s' }
+elseif (-not ($ram16Fresh -and -not $menuRestart) -and $menu['VICTORY_MENU_CONSOLE'] -in 'series-s', 'series-x') { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
 if ($SeriesS -and -not $resExplicit) { $Res = '1080' }
 if ($menu['VICTORY_MENU_RES'] -in '1080', '1440', '1080to1440', '4k', '936', '720') { $Res = $menu['VICTORY_MENU_RES'] }
 $oldMenu = $null
@@ -684,11 +696,12 @@ if ($resByHand) {
 if ($menu.Contains('VICTORY_MENU_DLSS')) { $Dlss = Resolve-MenuDlssMode $menu['VICTORY_MENU_DLSS'] $Dlss }
 $explicitDlssOff = ($Dlss -eq 'off')
 $timesWanted = $FrameGenX
-# Explicit fresh PLAY_16GB (-Ram16) launch (not an F1 SAVE AND RESTART):
+# Explicit fresh PLAY_16GB (-Ram16) or 16 GB RAM profile row launch (not an F1 SAVE AND RESTART):
 # a stale saved VICTORY_MENU_FRAMEGEN line in victory-settings.txt must not silently force FG back on.
-$freshRam16 = [bool]$Ram16 -and -not [bool]$menuRestart
+$freshRam16 = $ram16Fresh -and -not [bool]$menuRestart
 $ignoreSavedFgForRam16 = $freshRam16 -and -not $ram16Fg
-if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
+# (An empty line is "Default (Off)" of the F1 menu: off, whatever the mode. No line, or the word: the mode's.)
+if ($menu.Contains('VICTORY_MENU_FRAMEGEN') -and $menu['VICTORY_MENU_FRAMEGEN'] -notin 'default', 'auto') {
     if ($ignoreSavedFgForRam16) {
         if ($menu['VICTORY_MENU_FRAMEGEN'] -match '^[1-6]$' -and -not $weakCpuOn) {
             Write-Host "16 GB RAM profile (-Ram16): ignoring saved VICTORY_MENU_FRAMEGEN=$($menu['VICTORY_MENU_FRAMEGEN']) so frame generation stays off (use F1 > SAVE AND RESTART if you want to enable it)."
@@ -1262,9 +1275,14 @@ if (-not $pcFsr -and $Dlss -ne 'off') {
             $settings.VICTORY_MOVIE_GATE_SCENE = '1'
         }
     } else {
-        if ($reportDetails) { $launchReasons += 'Missing NVIDIA files: running without DLSS and frame generation.' }
+        # (Not a word of it where the player has chosen FSR, XeSS or none: nothing is missing then.)
+        $dlssWanted = -not ($checks -and (Get-Command Test-DlssNotWanted -ErrorAction SilentlyContinue)) -or -not (Test-DlssNotWanted $menu $iniRows)
+        $dlssWhy = if (-not $checks -or -not (Get-Command Get-DlssFetchNote -ErrorAction SilentlyContinue)) { '' }
+            elseif ($slNamed -or $env:XIAOHU_DLSS_PATH -or $env:VICTORY_STREAMLINE_DIR) { ' The folder named for them has none.' }
+            else { $n = Get-DlssFetchNote (Join-Path $repo 'nvidia-sdk'); if ($n.Kind) { " The last fetch failed: $("$($n.Kind) $($n.Code)".Trim())" } else { '' } }
+        if ($reportDetails -and $dlssWanted) { $launchReasons += "Missing NVIDIA files: running without DLSS and frame generation.$dlssWhy" }
         Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
-        Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
+        Write-Host "repository folder fetches them from NVIDIA once (about 120 MB); VICTORY_STREAMLINE_DIR names another folder."
     }
 }
 # AMD FSR 3 / FSR 4 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
@@ -1875,7 +1893,7 @@ $explicitHwRt = $moreSetsHwRt -or
     ($settings['XIAOHU_HW_RT'] -and "$($settings['XIAOHU_HW_RT'])".Trim() -ne '') -or
     ($env:VICTORY_HW_RT -and "$env:VICTORY_HW_RT".Trim() -ne '') -or
     ($env:XIAOHU_HW_RT -and "$env:XIAOHU_HW_RT".Trim() -ne '')
-if ($freshRam16 -and -not $explicitHwRt) {
+if ([bool]$Ram16 -and -not [bool]$menuRestart -and -not $explicitHwRt) {
     if (-not $settings['XIAOHU_HW_RT_DEFAULT'] -and -not $env:XIAOHU_HW_RT_DEFAULT -and -not $settings['VICTORY_HW_RT_DEFAULT'] -and -not $env:VICTORY_HW_RT_DEFAULT) {
         $settings['XIAOHU_HW_RT_DEFAULT'] = '0'
     }

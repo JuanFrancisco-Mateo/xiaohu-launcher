@@ -72,6 +72,16 @@ fn what_is_late_is_not_unpacked_behind_the_game() {
 }
 
 #[test]
+fn anti_starvation_promotes_helpers_at_50ms_on_four_threads_only() {
+    let (fresh, past) = (LATE_FEW - Duration::from_millis(1), LATE_FEW);
+    assert_eq!([SOON, SOMETIME].map(|lane| unpacked_at_with(true, lane, fresh, true)), [THREAD_PRIORITY_BELOW_NORMAL; 2]);
+    assert_eq!([SOON, SOMETIME].map(|lane| unpacked_at_with(true, lane, past, true)), [THREAD_PRIORITY_NORMAL; 2]);
+    assert_eq!([SOON, SOMETIME].map(|lane| unpacked_at_with(true, lane, past, false)), [THREAD_PRIORITY_BELOW_NORMAL; 2]);
+    assert!(no_starve_for(true, 4) && no_starve_for(true, 2));
+    assert!(!no_starve_for(false, 4) && !no_starve_for(true, 5) && !no_starve_for(true, 6) && !no_starve_for(true, 8));
+}
+
+#[test]
 fn it_knows_what_is_being_read_into() {
     let mut places = Places::default();
     places.add(0x10_0000, 1, 0x1000);

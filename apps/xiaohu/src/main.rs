@@ -1089,20 +1089,45 @@ unsafe fn apply_play_cli_overrides(
 }
 
 /// Resolves the console profile for `xiaohu play`: explicit CLI flags win over
-/// `VICTORY_MENU_CONSOLE=series-s`, defaulting to `Console::SeriesX`.
+/// `XIAOHU_CONSOLE` / `VICTORY_CONSOLE` (the F1 menu's row), which win over the
+/// older `VICTORY_MENU_CONSOLE=series-s`, defaulting to `Console::SeriesX`.
 fn resolve_play_console(cli_console: Option<Console>, series_s: bool) -> Console {
+    resolve_play_console_from_env(cli_console, series_s, |k| std::env::var(k).ok())
+}
+
+fn resolve_play_console_from_env(
+    cli_console: Option<Console>,
+    series_s: bool,
+    env: impl Fn(&str) -> Option<String>,
+) -> Console {
     if series_s {
         return Console::SeriesS;
     }
     if let Some(c) = cli_console {
         return c;
     }
-    if std::env::var("VICTORY_MENU_CONSOLE")
-        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("series-s"))
+    if let Some(c) = resolve_console_from_settings(|k| env(k)) {
+        return c;
+    }
+    if env("VICTORY_MENU_CONSOLE")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("series-s"))
     {
         return Console::SeriesS;
     }
     Console::SeriesX
+}
+
+/// `XIAOHU_CONSOLE` / `VICTORY_CONSOLE` as a console model; `None` when unset
+/// or not one of `series-x` / `series-s`.
+fn resolve_console_from_settings(env: impl Fn(&str) -> Option<String>) -> Option<Console> {
+    let raw = env("XIAOHU_CONSOLE")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env("VICTORY_CONSOLE").filter(|v| !v.trim().is_empty()))?;
+    match raw.trim() {
+        v if v.eq_ignore_ascii_case("series-x") => Some(Console::SeriesX),
+        v if v.eq_ignore_ascii_case("series-s") => Some(Console::SeriesS),
+        _ => None,
+    }
 }
 
 /// Locates the title executable for `xiaohu play`.
@@ -2315,6 +2340,64 @@ fn scans_report_a_missing_root_even_when_another_exists() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_console_row_reaches_play() {
+        let from = |pairs: &'static [(&'static str, &'static str)]| {
+            move |asked: &str| {
+                pairs
+                    .iter()
+                    .find(|&&(k, _)| k == asked)
+                    .map(|&(_, v)| v.to_owned())
+            }
+        };
+        assert_eq!(resolve_console_from_settings(from(&[])), None);
+        assert_eq!(
+            resolve_console_from_settings(from(&[("XIAOHU_CONSOLE", "series-s")])),
+            Some(Console::SeriesS)
+        );
+        assert_eq!(
+            resolve_console_from_settings(from(&[("XIAOHU_CONSOLE", " Series-X ")])),
+            Some(Console::SeriesX)
+        );
+        assert_eq!(
+            resolve_console_from_settings(from(&[("VICTORY_CONSOLE", "series-s")])),
+            Some(Console::SeriesS)
+        );
+        assert_eq!(
+            resolve_console_from_settings(from(&[("XIAOHU_CONSOLE", ""), ("VICTORY_CONSOLE", "series-s")])),
+            Some(Console::SeriesS)
+        );
+        // An empty or unknown word leaves the older switches to decide.
+        assert_eq!(resolve_console_from_settings(from(&[("XIAOHU_CONSOLE", "")])), None);
+        assert_eq!(resolve_console_from_settings(from(&[("XIAOHU_CONSOLE", "ps5")])), None);
+        // Precedence: CLI flags > XIAOHU_CONSOLE / VICTORY_CONSOLE > VICTORY_MENU_CONSOLE > Series X.
+        assert_eq!(
+            resolve_play_console_from_env(Some(Console::SeriesX), true, from(&[("XIAOHU_CONSOLE", "series-x")])),
+            Console::SeriesS
+        );
+        assert_eq!(
+            resolve_play_console_from_env(Some(Console::SeriesX), false, from(&[("XIAOHU_CONSOLE", "series-s")])),
+            Console::SeriesX
+        );
+        assert_eq!(
+            resolve_play_console_from_env(
+                None,
+                false,
+                from(&[("XIAOHU_CONSOLE", "series-x"), ("VICTORY_MENU_CONSOLE", "series-s")])
+            ),
+            Console::SeriesX
+        );
+        assert_eq!(
+            resolve_play_console_from_env(
+                None,
+                false,
+                from(&[("XIAOHU_CONSOLE", ""), ("VICTORY_MENU_CONSOLE", "series-s")])
+            ),
+            Console::SeriesS
+        );
+        assert_eq!(resolve_play_console_from_env(None, false, from(&[])), Console::SeriesX);
+    }
 
     // Startup changes the environment. Run it in a child with a scratch settings file.
     fn startup_case(test: &str, file: &str, vars: &[(&str, &str)]) {

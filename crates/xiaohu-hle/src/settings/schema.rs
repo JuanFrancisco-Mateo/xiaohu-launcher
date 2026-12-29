@@ -155,6 +155,7 @@ pub(super) fn extra_read_keys(def: &ExtraDef) -> Vec<String> {
         push_unique_str(&mut keys, x);
     }
     match def.key {
+        "console" => push_unique_str(&mut keys, "VICTORY_MENU_CONSOLE"),
         "display_mode" => push_unique_str(&mut keys, "VICTORY_DISPLAY_MODE"),
         "fps_pill" => push_unique_str(&mut keys, "XIAOHU_FPS_LINE"),
         "perf_panel" => push_unique_str(&mut keys, "VICTORY_PERF_OVERLAY"),
@@ -601,6 +602,22 @@ fn build_extra_spec(
         if def.key == "graphics_preset" {
             push_unique_str(&mut aliases, if ini_val == "low" { "7c3f7b63" } else { "default" });
         }
+        if def.key == "ram_profile" {
+            match ini_val {
+                "default" => push_unique_str(&mut aliases, "auto"),
+                "off" => {
+                    for a in ["false", "no"] {
+                        push_unique_str(&mut aliases, a);
+                    }
+                }
+                "on" => {
+                    for a in ["true", "yes"] {
+                        push_unique_str(&mut aliases, a);
+                    }
+                }
+                _ => {}
+            }
+        }
         if def.key == "skip_intro" {
             match ini_val {
                 "auto" => push_unique_str(&mut aliases, "default"),
@@ -704,13 +721,41 @@ fn build_extra_spec(
             label_detail_fallback: None,
             label_fallback,
             aliases,
-            writes: vec![WritePair {
-                key: def.victory_var.to_owned(),
-                value: vic_val.to_owned(),
-            }],
-            clear_if: Vec::new(),
+            writes: {
+                let mut writes = vec![WritePair {
+                    key: def.victory_var.to_owned(),
+                    value: vic_val.to_owned(),
+                }];
+                if def.key == "graphics_preset" {
+                    // Choosing a preset of the game also asks for its own picture
+                    // settings to stand in place of the player's; the console's
+                    // own (no key) asks for nothing.
+                    writes.push(WritePair {
+                        key: "XIAOHU_PRESET_SETTINGS".to_owned(),
+                        value: if vic_val.is_empty() { "" } else { "1" }.to_owned(),
+                    });
+                }
+                writes
+            },
+            clear_if: if def.key == "graphics_preset" {
+                vec![ClearRule {
+                    key: "VICTORY_PRESET_SETTINGS",
+                    when_value: "*",
+                }]
+            } else {
+                Vec::new()
+            },
             match_when: Vec::new(),
         });
+    }
+
+    if matches!(def.key, "console" | "ram_profile")
+        && let Some(first) = values.first_mut()
+    {
+        first.label_key = Some("menu.value.default");
+        first.label_detail_key = Some("launcher.mode.fg_default");
+        first.label_detail_fallback = Some("as the mode has it".to_owned());
+        first.label_fallback = "Default (as the mode has it)".to_owned();
     }
 
     let default_id = def
@@ -1749,6 +1794,21 @@ mod tests {
         assert_eq!(row.read_keys, vec!["XIAOHU_PRESET_KEY", "VICTORY_PRESET_KEY"]);
         let values: Vec<_> = row.values.iter().map(|v| (v.id.as_str(), v.value.as_str())).collect();
         assert_eq!(values, [("series_s", ""), ("low", "0x7c3f7b63")]);
+        let writes = |id: &str| -> Vec<(&str, &str)> {
+            let v = row.values.iter().find(|v| v.id == id).expect(id);
+            v.writes.iter().map(|w| (w.key.as_str(), w.value.as_str())).collect()
+        };
+        assert_eq!(
+            writes("low"),
+            [("XIAOHU_PRESET_KEY", "0x7c3f7b63"), ("XIAOHU_PRESET_SETTINGS", "1")]
+        );
+        assert_eq!(writes("series_s"), [("XIAOHU_PRESET_KEY", ""), ("XIAOHU_PRESET_SETTINGS", "")]);
+        for v in &row.values {
+            let clear: Vec<_> = v.clear_if.iter().map(|c| (c.key, c.when_value)).collect();
+            assert_eq!(clear, [("VICTORY_PRESET_SETTINGS", "*")], "{}", v.id);
+        }
+        assert!(schema.managed_keys.contains("XIAOHU_PRESET_SETTINGS"));
+        assert!(schema.managed_keys.contains("VICTORY_PRESET_SETTINGS"));
         assert!(row.about_fallback.contains("Takes effect after a restart."));
     }
 
@@ -1964,5 +2024,39 @@ mod tests {
                 "a reset must leave the hand-written {kept}"
             );
         }
+    }
+
+    #[test]
+    fn console_and_ram_profile_export_with_mode_default_and_aliases() {
+        let schema = build_schema();
+        let console = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "console" && s.page == "xiaohu")
+            .expect("console in xiaohu page schema");
+        assert_eq!(console.section.as_deref(), Some("visual"));
+        assert_eq!((console.kind, console.default_id.as_str(), console.restart_needed), ("choice", "default", true));
+        assert_eq!(console.read_keys, vec!["XIAOHU_CONSOLE", "VICTORY_CONSOLE", "VICTORY_MENU_CONSOLE"]);
+        let c_vals: Vec<_> = console.values.iter().map(|v| (v.id.as_str(), v.value.as_str())).collect();
+        assert_eq!(c_vals, [("default", ""), ("series_s", "series-s"), ("series_x", "series-x")]);
+        assert_eq!(console.values[0].label_key, Some("menu.value.default"));
+        assert_eq!(console.values[0].label_detail_key, Some("launcher.mode.fg_default"));
+        assert!(schema.managed_keys.contains("XIAOHU_CONSOLE"));
+
+        let ram = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "ram_profile" && s.page == "xiaohu")
+            .expect("ram_profile in xiaohu page schema");
+        assert_eq!(ram.section.as_deref(), Some("visual"));
+        assert_eq!((ram.kind, ram.default_id.as_str(), ram.restart_needed), ("choice", "default", true));
+        assert_eq!(ram.read_keys, vec!["XIAOHU_RAM16_PROFILE", "VICTORY_RAM16_PROFILE"]);
+        let r_vals: Vec<_> = ram.values.iter().map(|v| (v.id.as_str(), v.value.as_str())).collect();
+        assert_eq!(r_vals, [("default", ""), ("off", "0"), ("on", "1")]);
+        assert_eq!(ram.values[0].label_key, Some("menu.value.default"));
+        assert_eq!(ram.values[0].label_detail_key, Some("launcher.mode.fg_default"));
+        assert!(ram.values[2].aliases.iter().any(|a| a == "true"));
+        assert!(schema.managed_keys.contains("XIAOHU_RAM16_PROFILE"));
+        assert!(all_reset_keys().iter().any(|k| k == "VICTORY_RAM16_PROFILE"));
     }
 }

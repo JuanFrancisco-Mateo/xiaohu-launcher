@@ -35,6 +35,11 @@ pub(crate) fn beside() -> bool {
     BESIDE.load(Relaxed)
 }
 
+/// Whether the player set an explicit video memory limit (`card_budget` / `XIAOHU_NATIVE_CARD_BUDGET_MB`).
+pub(crate) fn limited() -> bool {
+    MOST.load(Relaxed) != 0
+}
+
 /// Of so many bytes that there are, those the game may have.
 pub(crate) fn of(bytes: u64) -> u64 {
     match MOST.load(Relaxed) {

@@ -132,6 +132,11 @@ pub(crate) fn rows(settings: &Path) {
     crate::panels::building::tell(kept.get("building_notice").is_none_or(|v| v != "0"));
     crate::settings::let_f7(kept.get("view_key").is_none_or(|v| v != "0"));
     crate::render::generate::rest_in_cutscenes(kept.get("cutscene_gate").is_some_and(|v| v == "1"));
+    let keep_fg = match std::env::var("XIAOHU_NATIVE_FG_KEEP_FULL").ok().filter(|v| !v.trim().is_empty()) {
+        Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"),
+        None => kept.get("fg_keep_full").is_some_and(|v| v == "1"),
+    };
+    crate::render::generate::keep_when_full(keep_fg);
 }
 
 #[cfg(test)]

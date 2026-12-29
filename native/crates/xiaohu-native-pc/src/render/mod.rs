@@ -123,6 +123,8 @@ pub(crate) mod programs;
 pub(crate) mod promise;
 pub(crate) mod rays;
 pub(crate) mod read_back;
+mod record;
+pub(crate) use record::{crashes as record_crash, ends as record_ends, ends_by_itself as record_ends_itself, ends_here as record_ends_here, flush as record_flush, settings as record_settings};
 pub(crate) mod recorder;
 mod rectangles;
 mod relative;
@@ -168,6 +170,7 @@ mod barriers_cost;
 #[cfg(test)]
 mod indirect_cost;
 
+pub(crate) use broken::nothing_in_hand;
 pub(crate) use files::Landing;
 pub use prepare::{compile_everything, only_compiles};
 pub use start::{Places, install};
@@ -258,6 +261,11 @@ pub(crate) fn is_steam_deck() -> bool {
     card::is_steam_deck()
 }
 
+/// The card is one of AMD's, under Windows.
+pub(crate) fn is_a_radeon() -> bool {
+    card::radeon().is_some() && !crate::panels::on_wine()
+}
+
 /// Whether rays find anything in this run: settled at the start (`light`).
 pub(crate) fn finds_with_rays() -> bool {
     light::rays()
@@ -306,16 +314,42 @@ pub(crate) fn card_memory_left() -> Option<(i64, bool)> {
     Some((limit::left([used.saturating_sub(later), room]), limit::ordinary_has(0)))
 }
 
+/// Like [`card_memory_left`], also returning the headroom with reclaimable file-heap holes counted (omitted on Wine, where empty heaps stay
+/// allocated) so [`unseen`] trims do not trigger the tight small-card floor while upward growth still uses real [`card_memory_left`].
+pub(crate) fn card_memory_left_with_emergency() -> Option<(i64, i64, bool)> {
+    let [used, room] = card::memory_used()?;
+    let (kept, holes) = handles::files().map_or((0, 0), |files| {
+        (files.kept_for_later(), if crate::panels::on_wine() { 0 } else { files.memory().1 })
+    });
+    let left = limit::left([used.saturating_sub(kept), room]);
+    let severe_left = limit::left([used.saturating_sub(kept.saturating_add(holes)), room]);
+    Some((left, severe_left, limit::ordinary_has(0)))
+}
+
 /// What a large card has left until textures lose detail; below nought: what is over. And whether the PC has memory to spare besides.
 pub(crate) fn large_card_left() -> Option<(i64, bool)> {
     let [used, room] = card::memory_used()?;
-    let later = handles::files().map_or(0, |files| files.kept_for_later());
-    Some((guard::left([used.saturating_sub(later), room]), limit::ordinary_has(0)))
+    let files = handles::files();
+    let later = files.map_or(0, |files| files.kept_for_later());
+    if !guard::soft_headroom() {
+        return Some((guard::left([used.saturating_sub(later), room]), limit::ordinary_has(0)));
+    }
+    if room == 0 {
+        return None;
+    }
+    let spare = files.map_or(0, |files| files.memory().1);
+    let active = used.saturating_sub(later.saturating_add(spare));
+    Some((guard::left_with_demoted([active, room], strayed::demoted_active()), limit::ordinary_has(0)))
 }
 
 /// Whether anybody looks after a full card ([`guard`]).
 pub(crate) fn guards_the_card() -> bool {
     guard::on()
+}
+
+/// Whether proactive VRAM headroom and the deep overflow floor are enabled ([`guard::soft_headroom`]).
+pub(crate) fn soft_headroom() -> bool {
+    guard::soft_headroom()
 }
 
 /// The card's name.
@@ -325,7 +359,9 @@ pub(crate) fn card_name() -> Option<String> {
 
 /// How busy the card is, in percent, by its driver's word and by the time of our own lists ([`work`]).
 pub(crate) fn card_busy() -> Option<f32> {
-    work::busier(driver_profile::busy(), work::share())
+    // (NVIDIA's driver speaks of its own card, which may stand idle beside the one that draws.)
+    let said = if card::is_amds() { None } else { driver_profile::busy() };
+    work::busier(said, work::share())
 }
 
 /// Where so many bytes of the game's files go that somebody wants at this address.

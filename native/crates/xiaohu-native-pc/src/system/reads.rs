@@ -246,13 +246,41 @@ struct Counts {
 
 /// A read that waited for so long is not one of many that can wait.
 const LATE: Duration = Duration::from_millis(500);
+/// Earlier helper promotion on `<= 4` usable threads when `XIAOHU_NATIVE_READS_NO_STARVE=1` (off by default).
+const LATE_FEW: Duration = Duration::from_millis(50);
+
+fn no_starve_for(asked: bool, usable: usize) -> bool {
+    asked && usable <= 4
+}
+
+fn no_starve() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = xiaohu_native_core::switch::on("XIAOHU_NATIVE_READS_NO_STARVE");
+        if !asked {
+            return false;
+        }
+        let usable = xiaohu_native_core::processors::usable();
+        let on = no_starve_for(asked, usable);
+        if on {
+            tracing::info!("files: anti-starvation helper priority active on {usable} threads (XIAOHU_NATIVE_READS_NO_STARVE=1)");
+        }
+        on
+    })
+}
 
 /// How a read is unpacked: the helpers' stand behind the game's threads. (What plays next does not, whoever does it. Neither does what is late: on
 /// a processor that is busy with the game on all its threads the helpers came to nothing, and what they had begun came last of all. A player's log,
 /// 6 threads: 39 MiB a second for each of ours, for 200 to 800 elsewhere, up to 2,700 reads waiting and the longest 1 to 3 s all the time; the
 /// road and what stands beside it were missing.)
+fn unpacked_at_with(helps: bool, lane: usize, waited: Duration, no_starve: bool) -> THREAD_PRIORITY {
+    let limit = if no_starve { LATE_FEW } else { LATE };
+    if helps && lane != URGENT && waited < limit { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }
+}
+
+#[cfg(test)]
 fn unpacked_at(helps: bool, lane: usize, waited: Duration) -> THREAD_PRIORITY {
-    if helps && lane != URGENT && waited < LATE { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }
+    unpacked_at_with(helps, lane, waited, false)
 }
 
 /// The threads and what they have to do.
@@ -342,7 +370,7 @@ impl Reads {
             lanes: Mutex::default(),
             more: Condvar::new(),
             help: Condvar::new(),
-            help_from: threads * 4,
+            help_from: if no_starve() { threads * 2 } else { threads * 4 },
             enough: threads,
             places: Mutex::default(),
             numbers: AtomicU64::new(1),
@@ -398,7 +426,7 @@ impl Reads {
             self.counts.waited.fetch_max(waited.as_micros() as u64, Relaxed);
             self.counts.late.fetch_add(if waited < LATE { 0 } else { 1 + behind.len() as u64 }, Relaxed);
             self.counts.helped.fetch_add(if helps { 1 + behind.len() as u64 } else { 0 }, Relaxed);
-            room.unpacks_at = Some(unpacked_at(helps, lane, waited));
+            room.unpacks_at = Some(unpacked_at_with(helps, lane, waited, no_starve()));
             if behind.is_empty() {
                 self.finish(next, None, &mut room);
             } else {

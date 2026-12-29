@@ -19,7 +19,8 @@ pub(crate) enum When {
     /// (Nobody just now: what was meant for them waits for a run that shows it.)
     #[allow(dead_code)]
     WithFew,
-    /// Where there are few cores and `XIAOHU_NATIVE_FEW_CORES=1` asks for all that is for them (`xiaohu-native-core`, `few.rs`).
+    /// Where there are few cores and `XIAOHU_NATIVE_FEW_CORES=1` asks for all that is for them (`xiaohu-native-core`, `few.rs`), and by itself where the game
+    /// has no more than four threads.
     FewCoresAsked,
     Never,
 }
@@ -53,7 +54,7 @@ impl Part {
         let by_itself = || match self.when {
             When::Always => true,
             When::WithFew => few(),
-            When::FewCoresAsked => xiaohu_native_core::few::on(self.switch, false),
+            When::FewCoresAsked => xiaohu_native_core::few::on(self.switch, xiaohu_native_core::few::four_threads()),
             When::Never => false,
         };
         let said = std::env::var_os(self.switch).is_some().then(|| xiaohu_native_core::switch::on(self.switch));
@@ -106,8 +107,8 @@ pub(crate) static RAY_REST: Part = Part::new("ray_rest", "XIAOHU_NATIVE_PC_RAY_R
 pub(crate) static RAY_AHEAD: Part = Part::new("ray_ahead", "XIAOHU_NATIVE_PC_RAY_AHEAD", When::Never);
 /// A worker that is not asleep yet is woken without the system ([`super::bedside`]). Meant for few processors; not by itself until a run has shown it.
 pub(crate) static WAKES: Part = Part::new("wakes", "XIAOHU_NATIVE_PC_WAKES", When::Never);
-/// Fewer workers look on for a job before they sleep, by how many fast processors there are ([`super::jobs`]). Meant for few processors; not by itself until a
-/// run has shown it.
+/// Fewer workers look on for a job before they sleep, by how many fast processors there are ([`super::jobs`]). Meant for few processors; by itself with four
+/// threads or fewer, where all thirteen that look on kept the engine's own loader of the world waiting.
 pub(crate) static FEW_LOOK: Part = Part::new("few_look", "XIAOHU_NATIVE_PC_FEW_LOOK", When::FewCoresAsked);
 /// Two threads the frame waits for keep their processor ([`super::one_shot`]). Meant for few processors; not by itself until a run has shown it.
 pub(crate) static KEEP_YIELD: Part = Part::new("keep_yield", "XIAOHU_NATIVE_PC_KEEP_YIELD", When::Never);
@@ -396,8 +397,11 @@ mod tests {
 
     #[test]
     fn what_no_run_has_shown_is_not_there_by_itself() {
-        // (With few cores this one can be asked for together with others: never without a word.)
+        // (With few cores this one can be asked for together with others. Without a word it is there with four threads or fewer alone.)
         assert!(matches!(FEW_LOOK.when, When::FewCoresAsked));
+        if ["XIAOHU_NATIVE_PC_FEW_LOOK", "XIAOHU_NATIVE_FEW_CORES", "XIAOHU_NATIVE_PC_PARTS"].iter().all(|n| std::env::var_os(n).is_none()) {
+            assert_eq!(FEW_LOOK.wanted(), xiaohu_native_core::few::four_threads());
+        }
         for part in [&WAKES, &SAME_VIEWS, &KEEP_YIELD, &EXACT_WAITS, &DISCARDS, &ROWS_ASKED, &RINGS, &FG_SLEEPS, &FG_OWN_WAITS] {
             assert!(matches!(part.when, When::Never), "{}", part.word);
         }

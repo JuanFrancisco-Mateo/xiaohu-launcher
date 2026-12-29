@@ -86,6 +86,25 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `XIAOHU_NATIVE_PC_FILES_HEAP_MEND=1` (off by default): account for the compaction hole floor when trimming kept textures and release the heap lock across `CreateHeap`.
+pub(super) fn heap_mend() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_FILES_HEAP_MEND"))
+}
+
+/// Allowed bytes of cold kept textures on the card given budget, heap footprint, and hole slack.
+fn trim_limit(budget: u64, used: u64, heaps: u64, spare: u64, kept: u64, eased: u64, want: u64, beside: u64, mend: bool) -> u64 {
+    let others = used.saturating_sub(spare + kept);
+    // (Evicting textures leaves holes inside heaps until compaction moves survivors out; allow for them while making room.)
+    let holes = if want > 0 { (heaps / 8).max(96 << 20).min(heaps) } else { 0 };
+    // (`unseen::left_free` already adds `heaps / 8` whenever `eased > 0`; do not count it twice.)
+    let eased_holes = if eased > 0 { heaps / 8 } else { 0 };
+    let slack = if mend { (heaps / 8).max(64 << 20).min(heaps).saturating_sub(eased_holes) } else { 0 };
+    // (Two may ask for room: a card Windows moves things out of, and pictures that wait to be generated again. The one that asks for more has it.)
+    let need = reserve(budget).saturating_add(eased).saturating_add(slack).max(want.saturating_add(holes));
+    budget.saturating_sub(need).saturating_sub(others).saturating_sub(beside)
+}
+
 /// Tests: the card is through with a texture so long after its first bytes at the soonest (`XIAOHU_NATIVE_PC_RENDER_LATE_FILES`, milliseconds).
 fn late_files() -> Duration {
     static LATE: OnceLock<Duration> = OnceLock::new();
@@ -1822,7 +1841,8 @@ impl Files {
         }
         let (heaps, spare) = self.card.memory();
         let eased = budget.map_or(0, |(room, used)| {
-            let card = super::unseen::Card { room, free: room.saturating_sub(used), usual: reserve(room), kept: self.kept_for_later() };
+            let usual = if super::guard::soft_headroom() && room > 0 { super::guard::soft_reserve(room).max(reserve(room)) } else { reserve(room) };
+            let card = super::unseen::Card { room, free: room.saturating_sub(used), usual, kept: self.kept_for_later() };
             super::unseen::left_free(card, heaps, spare)
         });
         // (While some lie beside the card, those nobody shows go first.)
@@ -1840,17 +1860,20 @@ impl Files {
         let kept = books.store.kept_bytes;
         let pressure = budget.is_some_and(|(room, used)| under_pressure(room, used));
         let want = self.want_free.load(Relaxed);
-        let most = budget.map_or(UNTOLD, |(budget, used)| {
-            let others = used.saturating_sub(spare + kept);
-            // (Evicting textures leaves holes inside heaps until compaction moves survivors out; allow for them while making room.)
-            let holes = if want > 0 { (heaps / 8).max(96 << 20).min(heaps) } else { 0 };
-            // (Two may ask for room: a card Windows moves things out of, and pictures that wait to be generated again. The one that asks for more has it.)
-            let need = (reserve(budget) + eased).max(want.saturating_add(holes));
-            budget.saturating_sub(need).saturating_sub(others).saturating_sub(beside)
-        });
+        let most = budget.map_or(UNTOLD, |(budget, used)| trim_limit(budget, used, heaps, spare, kept, eased, want, beside, heap_mend()));
         // Leave room only for captures that actually still hold VRAM while waiting for their copy to finish.
         let headroom = self.counts.capture_bytes.load(Relaxed).min(CAPTURE_HEADROOM);
         let most = most.min(promise::may_stay(kept, spare)).saturating_sub(headroom).min(promise::may_be_kept(kept, spare));
+        let (most, pressure) = if super::guard::soft_headroom() {
+            let most = budget.map_or(most, |(budget, used)| {
+                super::guard::soft_most([budget, used], [heaps, spare], kept, eased, reserve(budget), beside, most)
+            });
+            let pressure = pressure
+                || budget.is_some_and(|(room, used)| room > 0 && room.saturating_sub(used) < super::guard::soft_reserve(room).max(reserve(room)) * 3 / 4);
+            (most, pressure)
+        } else {
+            (most, pressure)
+        };
         let evicted = books.store.trim(most);
         self.counts.trimmed.fetch_add(evicted.len() as u64, Relaxed);
         let gave = kept - books.store.kept_bytes;

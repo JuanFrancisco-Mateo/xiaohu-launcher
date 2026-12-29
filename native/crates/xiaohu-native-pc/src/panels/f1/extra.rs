@@ -475,7 +475,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "dlss_preset",
         store: Store::Menu,
-        values: &[("default", "look.dlss_preset.default"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")],
+        values: &[("default", "look.dlss_preset.default"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L"), ("e", "E")],
         first: Some("XIAOHU_NATIVE_DLSS_PRESET"),
     },
     Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_HDR") },
@@ -643,6 +643,7 @@ pub(super) const STARTS: &[Start] = &[
     // The small window while the picture waits for shaders (`crate::panels::building`).
     Start { key: "building_notice", store: Store::Menu, values: SHOWN_HIDDEN, first: None },
     Start { key: "cutscene_gate", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_CUTSCENE_GATE") },
+    Start { key: "fg_keep_full", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FG_KEEP_FULL") },
     Start { key: "what_limits_fps", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_ADVISOR") },
     Start { key: "fps_line", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_FPS_LINE") },
     // Xiaohu Native's Stats rows: what the panel (F3) shows, at once (`XIAOHU_NATIVE_PANEL_*`).
@@ -1102,6 +1103,10 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
             // (Any other word leaves it to the program, as `render::streamline` reads it.)
             _ => Some("auto".to_owned()),
         },
+        "XIAOHU_NATIVE_FG_KEEP_FULL" => match v.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some("1".to_owned()),
+            _ => Some("0".to_owned()),
+        },
         "XIAOHU_NATIVE_ADAPTER" => adapter_token(crate::panels::f1::base::gpu::adapter::cards(), v, crate::panels::f1::base::gpu::adapter::active_name()),
         "XIAOHU_NATIVE_SUPERSAMPLING" => {
             if crate::panels::f1::base::core::supersample::is_off(v) {
@@ -1179,6 +1184,7 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "pause_bars",
     "cutscene_bars",
     "cutscene_gate",
+    "fg_keep_full",
     "view_notice",
     "view_key",
     "building_notice",
@@ -1406,6 +1412,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     }
     if o.key == "cutscene_gate" {
         crate::render::generate::rest_in_cutscenes(value == "1");
+        return;
+    }
+    if o.key == "fg_keep_full" {
+        crate::render::generate::keep_when_full(value == "1");
         return;
     }
     if o.key == "fg_backend" && value == "streamline" {

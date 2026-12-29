@@ -66,6 +66,17 @@ const ASLEEP: u32 = 25;
 /// How the engine's threads waited for words of ours: over at once, soon, by our call, by the time ([`ASLEEP`]); how long they slept in all.
 static WAITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static SLEPT: AtomicU64 = AtomicU64::new(0);
+/// Longest GPU list latency (begin -> fence completion, microseconds) since the last frame was shown.
+static FRAME_LONGEST: AtomicU64 = AtomicU64::new(0);
+
+/// Returns and resets the longest GPU list completion latency landed since the last frame, for `long frame` when `slow::more()` is on.
+pub(super) fn frame_card_max() -> Option<String> {
+    if !super::slow::more() {
+        return None;
+    }
+    let us = FRAME_LONGEST.swap(0, Relaxed);
+    (us > 0).then(|| format!("card list max {:.1} ms", us as f64 / 1000.0))
+}
 
 /// A word of ours that the engine's processor looks at: how far a queue is.
 #[repr(C, align(64))]
@@ -158,7 +169,7 @@ struct Pair {
 #[derive(Default)]
 struct Going {
     group: Vec<Option<ID3D12CommandList>>,
-    ran: Vec<(usize, Vec<u64>)>,
+    ran: Vec<(usize, Vec<u64>, Vec<u32>)>,
     notes: Vec<(u64, u32)>,
     signalled: u64,
 }
@@ -166,8 +177,8 @@ struct Going {
 /// What happens when a queue has come to signal `n`.
 struct Landing {
     n: u64,
-    /// The pairs that are free again, and what was in them ([`Open::marks`]).
-    ran: Vec<(usize, Vec<u64>)>,
+    /// The pairs that are free again, and what was in them ([`Open::marks`], [`Open::calls`]).
+    ran: Vec<(usize, Vec<u64>, Vec<u32>)>,
     notes: Vec<(u64, u32)>,
     word: Arc<Word>,
     value: u64,
@@ -219,19 +230,50 @@ pub(crate) struct Submission {
 }
 
 impl Submission {
+    /// The start's queues and fences are asked for again where memory is refused for a moment, and a queue in front of the others is one beside them where it is
+    /// refused for want of memory. `XIAOHU_NATIVE_QUEUE_RETRY=0`: each is asked for once.
+    fn retries_queue() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::system::ram::on("XIAOHU_NATIVE_QUEUE_RETRY"))
+    }
+
     /// `graphics`: the card's queue that runs the engine's graphics queue. Those for its compute queues are made here.
     pub(crate) fn new(device: &ID3D12Device, graphics: ID3D12CommandQueue, mapper: Arc<Mapper>) -> Result<Submission, String> {
+        let retry = Self::retries_queue();
+        let high = std::cell::Cell::new(crate::engine::threads_async::kept());
         let card = |queue: ID3D12CommandQueue, kind| -> Result<Card, String> {
             // SAFETY: a plain creation.
-            let done = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for our lists"))?;
+            let done: ID3D12Fence = if retry {
+                super::promise::again(|| unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) })
+            } else {
+                unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            }
+            .map_err(err("a fence for our lists"))?;
             Ok(Card { queue, kind, done, going: Mutex::default(), landing: Mutex::default() })
         };
         let compute = || {
             // (In front of the draws where both have work: so it was measured, `threads_async.rs`.)
-            let priority = if crate::engine::threads_async::kept() { D3D12_COMMAND_QUEUE_PRIORITY_HIGH } else { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL };
-            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, Priority: priority.0, ..Default::default() };
+            let priority = if high.get() { D3D12_COMMAND_QUEUE_PRIORITY_HIGH } else { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL };
+            let mut desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, Priority: priority.0, ..Default::default() };
             // SAFETY: a plain creation.
-            card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for dispatches"))?, 1)
+            let queue: windows::core::Result<ID3D12CommandQueue> = if retry {
+                if priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH {
+                    match unsafe { device.CreateCommandQueue(&desc) } {
+                        Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
+                            tracing::warn!("PC renderer: high-priority compute queue refused for want of memory; trying normal priority");
+                            high.set(false);
+                            desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0;
+                            super::promise::again(|| unsafe { device.CreateCommandQueue(&desc) })
+                        }
+                        other => other,
+                    }
+                } else {
+                    super::promise::again(|| unsafe { device.CreateCommandQueue(&desc) })
+                }
+            } else {
+                unsafe { device.CreateCommandQueue(&desc) }
+            };
+            card(queue.map_err(err("a queue for dispatches"))?, 1)
         };
         Ok(Submission {
             cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?],
@@ -270,7 +312,7 @@ impl Submission {
                             super::generate::ran(open.name);
                             labels::went("run", which, open.name, 0);
                             g.group.push(Some(list));
-                            g.ran.push((open.number, open.marks));
+                            g.ran.push((open.number, open.marks, open.calls));
                             self.counts.ran[which].fetch_add(1, Relaxed);
                         }
                         _ => {
@@ -382,8 +424,8 @@ impl Submission {
                     }
                     landing.pop_front().expect("just seen")
                 };
-                for (pair, marks) in &l.ran {
-                    clock::landed(card.kind, *pair, marks);
+                for (pair, marks, calls) in &l.ran {
+                    clock::landed(card.kind, *pair, marks, calls);
                     super::work::landed(card.kind, *pair);
                     super::rings::landed(*pair);
                     self.give_back(*pair);
@@ -455,7 +497,11 @@ impl Submission {
         let kind = {
             let pair = &mut lock(&self.pairs)[pair];
             (pair.begun, pair.sent) = (false, false);
-            self.counts.longest.fetch_max(pair.since.elapsed().as_micros() as u64, Relaxed);
+            let age = pair.since.elapsed().as_micros() as u64;
+            self.counts.longest.fetch_max(age, Relaxed);
+            if super::slow::more() {
+                FRAME_LONGEST.fetch_max(age, Relaxed);
+            }
             pair.kind
         };
         lock(&self.free[kind]).push(pair);
@@ -593,12 +639,12 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() });
+            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), calls: Vec::new(), crumbs: Vec::new() });
         }
         let (allocator, list) = self.make(kind)?;
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), calls: Vec::new(), crumbs: Vec::new() })
     }
 
     fn send(&self, open: Open, token: usize) {
@@ -703,28 +749,59 @@ impl Signals {
         })
     }
 
+    /// `XIAOHU_NATIVE_FENCE_RETRY=1`: retry lazy runtime fence creation on transient out-of-memory instead of silently dropping the signal.
+    fn retries_fence() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_FENCE_RETRY"))
+    }
+
     /// The word's fence, for one who writes `value` or waits (`None`); and whether anybody was seen to write it (now, or before).
     fn fence(&self, address: u64, value: Option<u64>) -> Option<(ID3D12Fence, bool)> {
+        let update = |s: &mut Signal, retried: bool| -> Option<(ID3D12Fence, bool)> {
+            if let Some(value) = value {
+                if retried && s.followed && value <= s.last {
+                    // Another writer already signalled at or past `value` while we retried; do not step `last` or the fence backwards.
+                    return None;
+                }
+                if value < s.last {
+                    self.fell.fetch_add(1, Relaxed);
+                }
+                s.last = value;
+                if !std::mem::replace(&mut s.followed, true) {
+                    // From now on it is signalled as it is written: nothing may set it to what the memory said some time ago.
+                    lock(&self.late).retain(|l| l.by_card || l.address != address);
+                }
+            }
+            Some((s.fence.clone(), s.followed))
+        };
         let mut all = lock(&self.all);
-        let s = match all.entry(address) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        match all.entry(address) {
+            std::collections::hash_map::Entry::Occupied(e) => return update(e.into_mut(), false),
             std::collections::hash_map::Entry::Vacant(e) => {
                 // SAFETY: a plain creation. (If it fails the device is gone, and the next call says it.)
-                let fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-                e.insert(Signal { fence, followed: false, last: 0 })
-            }
-        };
-        if let Some(value) = value {
-            if value < s.last {
-                self.fell.fetch_add(1, Relaxed);
-            }
-            s.last = value;
-            if !std::mem::replace(&mut s.followed, true) {
-                // From now on it is signalled as it is written: nothing may set it to what the memory said some time ago.
-                lock(&self.late).retain(|l| l.by_card || l.address != address);
+                match unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
+                    Ok(fence) => return update(e.insert(Signal { fence, followed: false, last: 0 }), false),
+                    Err(_) if !Self::retries_fence() => return None,
+                    Err(why) if why.code() != windows::Win32::Foundation::E_OUTOFMEMORY => {
+                        tracing::error!("PC renderer: no fence for word {address:#x}: {why}");
+                        return None;
+                    }
+                    Err(_) => {}
+                }
             }
         }
-        Some((s.fence.clone(), s.followed))
+        drop(all);
+        // SAFETY: a plain creation, outside `self.all` so retries do not hold the map lock.
+        let made: ID3D12Fence = match super::promise::again(|| unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }) {
+            Ok(fence) => fence,
+            Err(why) => {
+                tracing::error!("PC renderer: no fence for word {address:#x}: {why}");
+                return None;
+            }
+        };
+        let mut all = lock(&self.all);
+        let s = all.entry(address).or_insert(Signal { fence: made, followed: false, last: 0 });
+        update(s, true)
     }
 
     fn write(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {

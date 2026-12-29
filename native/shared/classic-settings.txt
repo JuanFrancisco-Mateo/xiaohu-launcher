@@ -34,12 +34,12 @@ upscaler | part | upscaler XIAOHU_UPSCALER VICTORY_UPSCALER | set upscaler | off
 upscaler_mode | same | upscaler_mode XIAOHU_UPSCALER_SCALE VICTORY_UPSCALER_SCALE | set upscaler_mode | native,dlaa;ultra quality,ultraquality,ultra_quality,ultra-quality;quality,0.6667;balanced;performance;ultra performance,ultraperformance,ultra_performance,ultra-performance,0.3333;0.33..1 |
 upscaler_stabilise | classic | upscaler_stabilise XIAOHU_DLSS_STABILISE VICTORY_DLSS_STABILISE | | |
 reflection_calm | classic | reflection_calm XIAOHU_REFL_CALM VICTORY_REFL_CALM | | |
-upscaler_sharpening | same | upscaler_sharpening XIAOHU_SHARPENING VICTORY_NIS_SHARPEN | set upscaler_sharpening | off,0;on=0.5;0..1 | off
+upscaler_sharpening | same | upscaler_sharpening XIAOHU_SHARPENING VICTORY_NIS_SHARPEN | set upscaler_sharpening | off,0,false,no;on=0.5;0..1 |
 shadow_sharpness | classic | shadow_sharpness XIAOHU_SHADOW_SHARPNESS VICTORY_SHADOW_SHARPNESS | | |
 exposure | same | exposure XIAOHU_EXPOSURE VICTORY_EXPOSURE | set exposure | off,0=0.0;-2..2 |
 frame_generation | same | frame_generation XIAOHU_FRAME_GENERATION VICTORY_FRAME_GENERATION | set frame_generation | off,0;2x,1,2;3x,3;4x,4;5x,5;6x,6 |
 mfg_unlocker | classic | mfg_unlocker XIAOHU_MFG_UNLOCKER VICTORY_MFG_UNLOCKER | | |
-frame_generator | same | frame_generator XIAOHU_FRAME_GENERATOR VICTORY_FRAME_GENERATOR | set frame_generator | dlss,1;fsr,2;mvfg,3;auto=default |
+frame_generator | same | frame_generator XIAOHU_FRAME_GENERATOR VICTORY_FRAME_GENERATOR | set frame_generator | dlss,1;fsr,2;mvfg,3;xess,5;auto=default |
 reflex | same | reflex XIAOHU_REFLEX VICTORY_REFLEX | set reflex | off,0,false;on,1,true;boost,2 |
 antilag2 | mapped | antilag2 XIAOHU_ANTILAG2 VICTORY_ANTILAG2 | var XIAOHU_NATIVE_ANTILAG2 | @01 |
 frame_warp | same | frame_warp XIAOHU_FRAME_WARP VICTORY_FRAME_WARP | set frame_warp | @switch |
@@ -152,7 +152,7 @@ texture_level_bias | same | texture_level_bias manual_mip_bias | set texture_lev
 
 # ---- Rows of Classic's own (settings.ini, [xiaohu], and victory-settings.txt)
 color_filter | classic | color_filter XIAOHU_COLOR_FILTER VICTORY_COLOR_FILTER | | |
-graphics_preset | classic | graphics_preset XIAOHU_PRESET_KEY VICTORY_PRESET_KEY | | |
+graphics_preset | classic | graphics_preset XIAOHU_PRESET_KEY VICTORY_PRESET_KEY XIAOHU_PRESET_SETTINGS VICTORY_PRESET_SETTINGS | | |
 performance_preset | classic | performance_preset XIAOHU_PERFORMANCE_PRESET | | |
 radeon_fast | needless | radeon_fast XIAOHU_RADEON_FAST VICTORY_RADEON_FAST | | |
 radeon_test | needless | radeon_test XIAOHU_RADEON_TEST VICTORY_RADEON_TEST | | |
@@ -192,7 +192,7 @@ mnk_mode | part | mnk_mode VICTORY_MNK XIAOHU_CONTROLS | menu controls | off,0,f
 mnk_preset | classic | mnk_preset XIAOHU_MNK_PRESET VICTORY_MNK_PRESET | | |
 env_prompts | same | XIAOHU_PROMPTS VICTORY_PROMPTS | menu prompts | auto;nomouse;xbox,off,0;playstation,ps,dualsense,on,1;nintendo;keys,keycaps,keyboard,kb |
 ds5_icons | mapped | ds5_icons VICTORY_DS5_ICONS VICTORY_DUALSENSE_ICONS VICTORY_DUALSENSE_PROMPTS | menu prompts | off,0,false,no,xbox=xbox;on,1,true,yes,playstation,ps,dualsense=playstation;auto |
-ds5_triggers | part | ds5_triggers XIAOHU_DS_TRIGGERS VICTORY_DS5_TRIGGERS VICTORY_DUALSENSE_TRIGGERS VICTORY_DS_TRIGGERS | menu ds_triggers | off,0,false,no=0;on,1,true,yes=1;classic=1;test,2=-;demo,3=-;release=- | off
+ds5_triggers | part | ds5_triggers XIAOHU_DS_TRIGGERS VICTORY_DS5_TRIGGERS VICTORY_DUALSENSE_TRIGGERS VICTORY_DS_TRIGGERS | menu ds_triggers | off,0,false,no=0;on,1,true,yes=1;classic=1;test,2=-;demo,3=-;release=- |
 pad_left_sens | classic | pad_left_sens XIAOHU_PAD_LEFT_SENS VICTORY_PAD_LEFT_SENS | | |
 pad_left_curve | classic | pad_left_curve XIAOHU_PAD_LEFT_CURVE VICTORY_PAD_LEFT_CURVE | | |
 pad_left_dead | classic | pad_left_dead XIAOHU_PAD_LEFT_DEADZONE VICTORY_PAD_LEFT_DEADZONE | | |
@@ -201,10 +201,12 @@ pad_right_curve | classic | pad_right_curve XIAOHU_PAD_RIGHT_CURVE VICTORY_PAD_R
 pad_right_dead | classic | pad_right_dead XIAOHU_PAD_RIGHT_DEADZONE VICTORY_PAD_RIGHT_DEADZONE | | |
 pad_trigger_dead | classic | pad_trigger_dead XIAOHU_PAD_TRIGGER_DEADZONE VICTORY_PAD_TRIGGER_DEADZONE | | |
 pad_vibration | part | pad_vibration XIAOHU_PAD_VIBRATION VICTORY_PAD_VIBRATION | keys vibration_strength | off,0=0;25;50;75;100;125=100;150=100 |
-xbox_triggers | mapped | xbox_triggers XIAOHU_XBOX_TRIGGER_RUMBLE VICTORY_XBOX_TRIGGER_RUMBLE | keys trigger_vibration_strength | off,0,false,no=0;on,1,true,yes=100 | off
+xbox_triggers | mapped | xbox_triggers XIAOHU_XBOX_TRIGGER_RUMBLE VICTORY_XBOX_TRIGGER_RUMBLE | keys trigger_vibration_strength | off,0,false,no=0;on,1,true,yes=100 |
 ps_input | mapped | ps_input XIAOHU_DUALSENSE VICTORY_DUALSENSE | menu dualsense | auto;direct,both,on,1=1;xbox,off,0=0 |
 ds_trigger_strength | mapped | ds_trigger_strength XIAOHU_DS_TRIGGER_STRENGTH VICTORY_DS_TRIGGER_STRENGTH | menu ds_trigger_strength | light=5;normal=10;strong=15 |
 ds_light | mapped | ds_light XIAOHU_DS_LIGHTBAR VICTORY_DS_LIGHTBAR VICTORY_DUALSENSE_LIGHTBAR VICTORY_DS5_LIGHTBAR | menu ds_lightbar | own=default;game=dynamic;blue;green;red;amber;magenta;purple;white;off |
+console | mapped | console XIAOHU_CONSOLE VICTORY_CONSOLE VICTORY_MENU_CONSOLE | menu console | series-s,series_s;series-x,series_x |
+ram_profile | mapped | ram_profile XIAOHU_RAM16_PROFILE VICTORY_RAM16_PROFILE | menu ram_trim | off,0,false,no=default;on,1,true,yes=soft |
 
 # ---- The launcher's pages
 launcher_mode | launcher | | | |
@@ -214,8 +216,8 @@ launcher_flip_cover | needless | XIAOHU_FLIP_COVER VICTORY_FLIP_COVER | | |
 launcher_pipeline_lru_cap | needless | XIAOHU_PIPELINE_LRU_CAP VICTORY_PIPELINE_LRU_CAP | | |
 launcher_weak_cpu | classic | XIAOHU_WEAK_CPU VICTORY_WEAK_CPU | | |
 launcher_card6_profile | mapped | XIAOHU_CARD6_PROFILE VICTORY_CARD6_PROFILE | menu rrb + set texture_detail + set ray_tracing | off,0,false,no=default;on,1,true,yes=1 + off,0,false,no=default;on,1,true,yes=1 level down + off,0,false,no=default;on,1,true,yes=off |
-launcher_ram16_profile | mapped | XIAOHU_RAM16_PROFILE VICTORY_RAM16_PROFILE | menu ram_trim | off,0,false,no=default;on,1,true,yes=soft |
-launcher_frame_rate_by_screen | mapped | XIAOHU_FRAME_RATE_BY_SCREEN VICTORY_FRAME_RATE_BY_SCREEN | var XIAOHU_NATIVE_FRAME_RATE_BY_SCREEN | @01 |
+launcher_ram16_profile | mapped | ram_profile XIAOHU_RAM16_PROFILE VICTORY_RAM16_PROFILE | menu ram_trim | off,0,false,no=default;on,1,true,yes=soft |
+launcher_frame_rate_by_screen | mapped | XIAOHU_FRAME_RATE_BY_SCREEN VICTORY_FRAME_RATE_BY_SCREEN | var XIAOHU_NATIVE_FRAME_RATE_BY_SCREEN | off,0,false,no=0;on,1,true,yes,60=1;old,legacy=old;120=120 |
 launcher_load_mods | classic | XIAOHU_NO_MODS VICTORY_NO_MODS | | |
 launcher_playthroughs | launcher | XIAOHU_PLAYTHROUGHS VICTORY_PLAYTHROUGHS | | |
 launcher_pad | launcher | XIAOHU_LAUNCHER_PAD VICTORY_LAUNCHER_PAD | | |
@@ -226,7 +228,7 @@ trophy_place | mapped | XIAOHU_TROPHY_PLACE VICTORY_TROPHY_PLACE | var XIAOHU_NA
 trophy_volume | mapped | XIAOHU_TROPHY_VOLUME VICTORY_TROPHY_VOLUME | var XIAOHU_NATIVE_TROPHY_VOLUME | 0..100 |
 
 # ---- Switches players know from victory-settings.txt
-env_console | mapped | VICTORY_MENU_CONSOLE XIAOHU_CONSOLE VICTORY_CONSOLE | menu console | series-s;series-x |
+env_console | mapped | console XIAOHU_CONSOLE VICTORY_CONSOLE VICTORY_MENU_CONSOLE | menu console | series-s,series_s;series-x,series_x |
 # (Classic takes a card by a part of its name and counts none. A number would be one of Native's own count here, in which NVIDIA's cards come first, and so
 # another card than whoever wrote it meant: it is left where it is.)
 env_adapter | part | XIAOHU_ADAPTER VICTORY_ADAPTER | set adapter | #*=-;0..99=-;* |

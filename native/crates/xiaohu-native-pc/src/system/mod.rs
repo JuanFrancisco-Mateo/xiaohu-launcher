@@ -49,7 +49,7 @@ use windows::core::HRESULT;
 pub use alone::alone;
 pub(crate) use classic::keep_classic_out;
 pub use ending::{after_the_one_before, end};
-pub(crate) use ending::{again, before_an_abort, broken, gone, log_beside, lost};
+pub(crate) use ending::{again, before_an_abort, broken, end_here, gone, log_beside, lost};
 pub(crate) use imports::Ours;
 pub(crate) use memory::{Allocate, Free, allocator};
 pub use movies::libraries;
@@ -177,11 +177,13 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     }
     let own = program::own().ok_or("this is not the game's own PC program")?;
     BASE.store(base, Relaxed);
+    let card_bytes = crate::render::card_memory();
     let asked = streamed::Asked {
-        target: game.stream_budget.or_else(|| small_card(crate::render::limit::of(crate::render::card_memory()))),
+        target: game.stream_budget.or_else(|| small_card(crate::render::limit::of(card_bytes))),
         // (What the player says, counts.)
         follows: game.stream_budget.is_none(),
         falls: game.stream_budget.is_none() && crate::render::guards_the_card(),
+        small_card: small_card(card_bytes).is_some(),
         awaited: reads::into,
     };
     let store = game.unpacked.as_ref().filter(|_| !file_reads::changed()).and_then(|(folder, bytes)| {

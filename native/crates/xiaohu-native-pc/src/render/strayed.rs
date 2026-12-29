@@ -26,10 +26,26 @@ const EVERY: Duration = Duration::from_secs(3);
 pub(crate) const WORTH_A_WORD: u64 = 64 << 20;
 
 static BYTES: AtomicU64 = AtomicU64::new(0);
+/// Active (above `MINIMUM` rank) card memory Windows confirmed demoted across two consecutive samples ([`by_rank`]).
+static DEMOTED_ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of ours that count as the card's and lie outside, when that was looked at last.
 pub(crate) fn bytes() -> u64 {
     BYTES.load(Relaxed)
+}
+
+/// Bytes of active (above `MINIMUM` rank) card memory Windows has demoted out of the card, confirmed over two samples.
+pub(crate) fn demoted_active() -> u64 {
+    DEMOTED_ACTIVE.load(Relaxed)
+}
+
+/// Active (non-`MINIMUM`) demoted bytes from [`by_rank`], confirmed across two samples (`min(prev, now)`):
+/// filters single-sample glitches on rise and drops immediately on recovery.
+fn confirm_demoted(ranks: Option<[u64; 5]>, prev: &mut u64) -> u64 {
+    let now = ranks.map_or(0, |r| r[1].saturating_add(r[2]).saturating_add(r[3]).saturating_add(r[4]));
+    let confirmed = (*prev).min(now);
+    *prev = now;
+    confirmed
 }
 
 /// Looks at it from now on, on a thread of its own: Windows takes its time with its counters. (Wine has none of them.)
@@ -104,8 +120,16 @@ fn in_words(ranks: Option<[u64; 5]>) -> String {
 fn watch(luid: LUID) {
     let mut said = 0;
     let (mut counter, mut usual) = (None, None);
+    let mut prev_demoted = 0;
     loop {
         std::thread::sleep(EVERY);
+        let ranks = if super::guard::soft_headroom() {
+            let ranks = by_rank(luid);
+            DEMOTED_ACTIVE.store(confirm_demoted(ranks, &mut prev_demoted), Relaxed);
+            Some(ranks)
+        } else {
+            None
+        };
         // (There is no counter until the card has given this process something.)
         if counter.is_none() {
             counter = Counter::of(luid);
@@ -124,7 +148,7 @@ fn watch(luid: LUID) {
             tracing::info!(
                 "PC renderer: Windows has {} MiB of the card's memory outside: {}. (Heaps of the files' textures: {unseen} MiB with nothing in view, {seen} with something in view.)",
                 now >> 20,
-                in_words(by_rank(luid))
+                in_words(ranks.unwrap_or_else(|| by_rank(luid)))
             );
         }
     }
@@ -188,15 +212,17 @@ impl Drop for Counter {
 /// Whether the files' textures move into new memory for what Windows took ([`super::files_card`], `fetch_back`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Back {
+    /// Off by default: textures nobody shows give way instead (`super::unseen`), and moving gigabytes into new heaps
+    /// caused startup false moves on roomy cards, long stalls, and no measured frame-time gain.
     No,
-    /// Whenever there is room again.
+    /// Whenever there is room again: `XIAOHU_NATIVE_FETCH_BACK=always`.
     Always,
     /// Only after the card was really full, and five minutes apart: `XIAOHU_NATIVE_FETCH_BACK=1`.
     Seldom,
 }
 
-/// [`super::unseen::Moves`] says when, as textures nobody shows give way for it. In the logs of 12 players (another project's), without that rule, the frames
-/// were no shorter after such a move and one player's took twice as long while it went on. So there is a way to have it seldom, and one to have none.
+/// Off by default; `XIAOHU_NATIVE_FETCH_BACK=1` enables it only after the card was really full (and five minutes apart),
+/// and `=always` restores the previous always-on behaviour for testing.
 pub(super) fn comes_back() -> Back {
     static WANTED: std::sync::OnceLock<Back> = std::sync::OnceLock::new();
     *WANTED.get_or_init(|| wanted(std::env::var("XIAOHU_NATIVE_FETCH_BACK").ok().as_deref()))
@@ -205,17 +231,20 @@ pub(super) fn comes_back() -> Back {
 fn wanted(said: Option<&str>) -> Back {
     match said.map(str::trim) {
         Some("1") => Back::Seldom,
-        Some("0") => Back::No,
-        _ => Back::Always,
+        Some(s) if s.eq_ignore_ascii_case("always") => Back::Always,
+        _ => Back::No,
     }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn textures_move_back_unless_somebody_says_no() {
-        let all = [None, Some(""), Some("0"), Some(" 1 ")];
-        assert_eq!(all.map(super::wanted), [super::Back::Always, super::Back::Always, super::Back::No, super::Back::Seldom]);
+    fn textures_do_not_move_back_unless_asked() {
+        let all = [None, Some(""), Some("0"), Some("bad"), Some(" 1 "), Some("always"), Some(" ALWAYS ")];
+        assert_eq!(
+            all.map(super::wanted),
+            [super::Back::No, super::Back::No, super::Back::No, super::Back::No, super::Back::Seldom, super::Back::Always, super::Back::Always]
+        );
     }
 
     use super::super::testgpu::Gpu;
@@ -256,5 +285,20 @@ mod tests {
         let luid = unsafe { gpu.device.GetAdapterLuid() };
         let counter = Counter::of(luid).expect("the counter of this process");
         println!("{} MiB of the PC's memory for the card", counter.read().expect("its value") >> 20);
+    }
+
+    #[test]
+    fn confirm_demoted_ignores_minimum_and_single_sample_glitches() {
+        let mib = |n: u64| n << 20;
+        let mut prev = 0;
+        // Cold `MINIMUM` demotions never count as active eviction.
+        assert_eq!(confirm_demoted(Some([mib(500), 0, 0, 0, 0]), &mut prev), 0);
+        assert_eq!(confirm_demoted(Some([mib(500), 0, 0, 0, 0]), &mut prev), 0);
+        // Single-sample spike does not fire; two consecutive active samples confirm; recovery clears immediately.
+        assert_eq!(confirm_demoted(Some([0, 0, mib(384), 0, 0]), &mut prev), 0);
+        assert_eq!(confirm_demoted(Some([0, 0, mib(256), 0, 0]), &mut prev), mib(256));
+        assert_eq!(confirm_demoted(Some([0, 0, 0, 0, 0]), &mut prev), 0);
+        // Missing `D3DKMTQueryStatistics` clears immediately.
+        assert_eq!(confirm_demoted(None, &mut prev), 0);
     }
 }

@@ -263,7 +263,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "stay_under_screen", "quicker_controls", "neural_forecast", "+fg_backend", "+fsr4_int8", "+cutscene_gate", "+movie_gate"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_keep_full", "stay_under_screen", "quicker_controls", "neural_forecast", "+fg_backend", "+fsr4_int8", "+cutscene_gate", "+movie_gate"]),
         ],
     ),
     (
@@ -901,6 +901,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                     Item::Opt(o)=>simple(s.opts[o].def.key)&&!unused(s,&s.opts[o]),
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
                         "picture_preset"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"shadow_lift"
+                        |"fg_keep_full"
                         // The menu's own layout: never only in Expert, or a column with its
                         // switch out of reach leaves no way back (anth_iv, 12-17).
                         |"menu_key"|"menu_layout"|"menu_graphs"),
@@ -1657,6 +1658,40 @@ fn t(key: &str) -> &str {
     crate::panels::f1::base::core::i18n::text(key)
 }
 
+/// Picks offered for an option row (default `None` first, then selectable choice indices).
+/// XeSS as frame generator is offered only when its files are present and the card has Shader Model 6.4,
+/// unless already saved so the player can see and change it.
+pub(super) fn opt_picks(opt: &super::Opt, xess_ready: bool) -> Vec<super::Pick> {
+    (0..=opt.def.choices.len())
+        .map(menu::pick)
+        .filter(|&pick| {
+            !pick.is_some_and(|i| {
+                opt.def.key == "frame_generator"
+                    && opt.def.choices[i].text == "xess"
+                    && !xess_ready
+                    && opt.wanted != Some(i)
+            })
+        })
+        .collect()
+}
+
+fn opt_index(opt: &super::Opt, picks: &[super::Pick]) -> usize {
+    if picks.len() == opt.def.choices.len() + 1 {
+        menu::index(opt.wanted)
+    } else {
+        picks.iter().position(|&p| p == opt.wanted).unwrap_or(0)
+    }
+}
+
+/// Plain-words note shown on `frame_generator` when XeSS is unavailable and `running` does not already say why.
+pub(super) fn xess_missing_note(key: &str, offered: Result<(), String>, running: &str) -> Option<String> {
+    if key != "frame_generator" {
+        return None;
+    }
+    let Err(why) = offered else { return None };
+    (!running.contains(&why)).then(|| format!("XeSS is not offered: {why}"))
+}
+
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
@@ -1668,7 +1703,10 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
             let r = neural::row(k);
             Some((r.values.len(), r.at))
         }
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() => {
+            let picks = opt_picks(&s.opts[o], crate::render::generate::xess_offered().is_ok());
+            Some((picks.len(), opt_index(&s.opts[o], &picks)))
+        }
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(TEXT_DEFAULT))),
         // (PRESETS is stepped and applied by its own keys.)
         Item::Start(i) if super::picture::is_preset(i) => None,
@@ -1690,8 +1728,11 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             s.menu.note = neural::set(&s.path, k, Some(to)).err();
         }
         Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
-                menu::change(s, o, menu::pick(to));
+            let picks = opt_picks(&s.opts[o], crate::render::generate::xess_offered().is_ok());
+            if let Some(&pick) = picks.get(to)
+                && s.opts[o].wanted != pick
+            {
+                menu::change(s, o, pick);
             }
         }
         Item::Text => menu::set_value(s, "text", (to != TEXT_DEFAULT).then_some(TEXTS[to].0)),
@@ -2378,10 +2419,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 Some(var) => s.menu.note = Some(crate::panels::f1::base::core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
-                    let count = s.opts[o].def.choices.len() + 1;
-                    let now = menu::index(s.opts[o].wanted);
+                    let picks = opt_picks(&s.opts[o], crate::render::generate::xess_offered().is_ok());
+                    let count = picks.len();
+                    let now = opt_index(&s.opts[o], &picks);
                     let next = if back { (now + count - 1) % count } else { (now + 1) % count };
-                    menu::change(s, o, menu::pick(next));
+                    menu::change(s, o, picks[next]);
                 }
             },
             None => {}
@@ -2714,8 +2756,10 @@ fn view(s: &State) -> View {
                             pending: false,
                         },
                         None => {
-                            let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
+                            let picks = opt_picks(opt, crate::render::generate::xess_offered().is_ok());
+                            let values: Vec<String> = picks
+                                .iter()
+                                .map(|&pick| with_size(s, opt, pick, opt.display_text(pick)))
                                 .collect();
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
                             let control = match opt.wanted {
@@ -2724,7 +2768,6 @@ fn view(s: &State) -> View {
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
                             let value = if !s.menu.look.expert && opt.wanted.is_none() {
                                 let name=match opt.def.key {
                                     "upscaler"=>"Automatic".to_owned(),
@@ -2979,8 +3022,17 @@ fn view(s: &State) -> View {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            let picks = opt_picks(opt, crate::render::generate::xess_offered().is_ok());
+            let options: Vec<(String, bool)> = picks
+                .iter()
+                .map(|&pick| {
+                    let label = match pick {
+                        None => default_text.clone(),
+                        Some(i) => opt.display_text(Some(i)),
+                    };
+                    (with_size(s, opt, pick, label), opt.wanted == pick)
+                })
+                .collect();
             let mut notes = Vec::new();
             if opt.def.key == "upscaler" {
                 notes.push("Select DLSS and use the DLSS 5 tab for optional neural rendering.".to_owned());
@@ -2997,13 +3049,27 @@ fn view(s: &State) -> View {
                 _ => {
                     let when = opt.when(s.live);
                     let soon = matches!(when, When::Now | When::Reset);
+                    if matches!(opt.def.key, "frame_generation" | "frame_generator") {
+                        super::fits::refresh_fg_tip(s);
+                    }
                     let running = if opt.wanted != opt.running && !soon {
                         crate::panels::f1::base::core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
                     } else {
                         super::ours_status(opt.def.target)
                     };
-                    // A line after a tab: plain help under the note, quieter.
-                    notes.push(format!("{}\t{running}", super::file::when_localized(when)));
+                    if matches!(opt.def.key, "frame_generation" | "frame_generator")
+                        && (opt.wanted == opt.running || soon)
+                        && crate::render::generate::is_resting_for_memory()
+                    {
+                        notes.insert(0, format!("{}{running}", dmenu::WARNS));
+                        notes.push(super::file::when_localized(when));
+                    } else {
+                        // A line after a tab: plain help under the note, quieter.
+                        notes.push(format!("{}\t{running}", super::file::when_localized(when)));
+                    }
+                    if let Some(note) = xess_missing_note(opt.def.key, crate::render::generate::xess_offered(), &running) {
+                        notes.push(note);
+                    }
                 }
             }
             if opt.env.is_none() {
@@ -3033,7 +3099,9 @@ fn view(s: &State) -> View {
     };
     if let Some(why) = subject.and_then(|item| not_ready(s, item)) {
         notes = vec![why.to_owned()];
-    } else if let Some(line) = subject.and_then(|item| super::fits::for_row(s, item, s.menu.look.choosing)) {
+    } else if (s.menu.look.choosing.is_some() || !notes.first().is_some_and(|n| n.starts_with(dmenu::WARNS)))
+        && let Some(line) = subject.and_then(|item| super::fits::for_row(s, item, s.menu.look.choosing))
+    {
         notes.insert(0, format!("{}{line}", dmenu::WARNS));
     }
     // An untested option of the title's: its effect here is not known.

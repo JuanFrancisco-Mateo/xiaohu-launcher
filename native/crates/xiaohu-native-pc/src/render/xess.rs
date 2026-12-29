@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU32, Ordering::*};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -51,8 +51,10 @@ const BUFFER: u32 = 4;
 /// It is good on this list, at this place, and not longer.
 const ONLY_NOW: u32 = 1;
 const WARNINGS: u32 = 2;
-/// Our textures between lists: `D3D12_RESOURCE_STATE_COMMON` ([`generate::Lie::Home`]).
+/// Our copied textures (`DEPTH`, `VECTORS`, `WITHOUT_INTERFACE`) rest in `D3D12_RESOURCE_STATE_COMMON` ([`generate::Lie::Home`]).
 const HOME: i32 = 0;
+/// The swap-chain backbuffer (`BUFFER`) is transitioned to `D3D12_RESOURCE_STATE_PRESENT` (`0`) in `screen.rs` before `tells()`.
+const PRESENT: i32 = 0;
 
 #[repr(C)]
 struct Init {
@@ -145,12 +147,20 @@ struct Api {
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
+/// Plain-words reason shown in F1 when Intel's XeSS frame generation DLLs are missing.
+pub(super) const MISSING_FILES: &str =
+    "Intel's XeSS frame generation files (libxess_fg.dll and libxell.dll) are missing. Run Get-Intel-XeSS.cmd in the Xiaohu folder to fetch them from Intel.";
+
 /// Where the player has the files, or where they were looked for.
 fn folder() -> &'static Result<PathBuf, String> {
     static FOLDER: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     FOLDER.get_or_init(|| {
         let (folder, passed) = files::first(&files::places_of_intels())
-            .map_err(|looked| format!("Intel's {PART} and {LATENCY} are not there (`Get-Intel-XeSS.cmd` fetches them); looked for in: {looked}"))?;
+            .map_err(|looked| {
+                // Keep exact search paths in the log; return plain words for F1.
+                tracing::info!("frame generation: XeSS: files not found; looked in: {looked}");
+                MISSING_FILES.to_owned()
+            })?;
         if !passed.is_empty() {
             tracing::info!("frame generation: XeSS: passed by: {passed}");
         }
@@ -158,9 +168,33 @@ fn folder() -> &'static Result<PathBuf, String> {
     })
 }
 
+/// XeSS frame generation requires Shader Model 6.4+ and both Intel DLLs (`libxess_fg.dll` and `libxell.dll`).
+fn offer(folder: Result<PathBuf, String>, shader_model: i32) -> Result<u32, String> {
+    if shader_model < super::card::SHADER_MODEL_6_4 {
+        return Err("this card does not support Shader Model 6.4".into());
+    }
+    folder.map(|_| MOST)
+}
+
 /// Says whether it can be had. Nothing of Intel's is loaded before it is chosen.
-pub(super) fn install() {
-    generate::offered(Generator::Xess, folder().clone().map(|_| MOST));
+pub(super) fn install(device: &ID3D12Device) {
+    generate::offered(Generator::Xess, offer(folder().clone(), super::card::shader_model_of(device)));
+}
+
+#[cfg(test)]
+mod offer_tests {
+    use super::*;
+
+    #[test]
+    fn xess_is_offered_only_with_sm64_and_files() {
+        let found = Ok(PathBuf::from("xess"));
+        assert_eq!(offer(found.clone(), super::super::card::SHADER_MODEL_6_4), Ok(MOST));
+        assert_eq!(offer(found.clone(), 0x66), Ok(MOST));
+        let old_card = offer(found, 0x63).unwrap_err();
+        assert!(old_card.contains("Shader Model 6.4"), "{old_card}");
+        let missing = offer(Err(MISSING_FILES.to_owned()), 0x66).unwrap_err();
+        assert!(missing.contains("libxess_fg.dll") && missing.contains("libxell.dll") && missing.contains("Get-Intel-XeSS.cmd"), "{missing}");
+    }
 }
 
 /// What its swap chain said that it makes to a frame here; [`MOST`] before that.
@@ -239,6 +273,9 @@ struct Context(Handle, unsafe extern "C" fn(Handle) -> i32);
 
 impl Drop for Context {
     fn drop(&mut self) {
+        if super::crash::is_gone() {
+            return;
+        }
         // SAFETY: made by the library, and nobody else has it.
         let code = unsafe { (self.1)(self.0) };
         if code != 0 {
@@ -273,6 +310,41 @@ impl Latency {
     }
 }
 
+/// Smoothed real-frame duration in milliseconds for cards that are not Intel's.
+/// On non-Intel GPUs XeSS FG paces generated frames from `Constants.milliseconds`, so raw
+/// frame-to-frame jitter or a single hitch would jolt pacing and a long pause would send a huge delta.
+#[derive(Default)]
+struct Took {
+    last: Option<Instant>,
+    ms: f32,
+}
+
+impl Took {
+    /// Records a frame timestamp and returns the smoothed frame time in ms (`0.0` on the first
+    /// frame or after a pause >= 250 ms). Single-frame spikes are clamped to 1.25x of the running
+    /// average and blended with a 1/8 EMA, with a 1.0 ms floor.
+    fn one(&mut self, now: Instant) -> f32 {
+        const STOP: Duration = Duration::from_millis(250);
+        const SPREAD: f32 = 1.25;
+        self.ms = match self.last.replace(now).map(|last| now.saturating_duration_since(last)) {
+            Some(took) if took < STOP => {
+                let took = (took.as_secs_f32() * 1000.0).max(1.0);
+                if self.ms == 0.0 {
+                    took
+                } else {
+                    self.ms + (took.clamp(self.ms / SPREAD, self.ms * SPREAD) - self.ms) / 8.0
+                }
+            }
+            _ => 0.0,
+        };
+        self.ms
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 struct Now {
     /// The number of the present that comes, which its markers have too, and the highest there was.
     id: u32,
@@ -282,8 +354,8 @@ struct Now {
     troubles: u32,
     trouble: String,
     first: bool,
-    /// When the frame before was told of.
-    told: Option<Instant>,
+    /// Smoothed real-frame duration for non-Intel frame pacing.
+    took: Took,
     /// Since the last line: presents, those told of, pictures it says it showed.
     figures: [u64; 3],
 }
@@ -362,7 +434,7 @@ impl Proxy {
             }
             HERE.store(properties.most.min(generate::MOST), Relaxed);
             tracing::info!("frame generation: the window's buffers are XeSS's, which makes up to {} to a frame here and shows them itself", properties.most);
-            let now = Now { id: 0, last: 0, count: 0, on: false, troubles: 0, trouble: String::new(), first: true, told: None, figures: Default::default() };
+            let now = Now { id: 0, last: 0, count: 0, on: false, troubles: 0, trouble: String::new(), first: true, took: Took::default(), figures: Default::default() };
             Ok((swap.cast().map_err(crate::d3d::err("XeSS's swap chain"))?, Proxy { api, flags, now: RefCell::new(now), fg, xell }))
         }
     }
@@ -382,6 +454,7 @@ impl Proxy {
     }
 
     fn has_trouble(&self, now: &mut Now, why: String) {
+        now.took.clear();
         let _ = self.switch(now, false);
         now.troubles += 1;
         if now.trouble != why {
@@ -399,6 +472,9 @@ impl Proxy {
     /// # Safety
     /// `list` is open and draws the window's buffer; the textures are at home, and live until it has run.
     pub(super) unsafe fn tells(&self, list: &ID3D12GraphicsCommandList7, id: u64, work: Option<Work>) {
+        if super::crash::is_gone() {
+            return;
+        }
         let now = &mut *self.now.borrow_mut();
         now.id = id as u32;
         // (A picture no tick made may have come between two that one did, with a number above the second's: the library wants them to rise.)
@@ -406,42 +482,59 @@ impl Proxy {
         now.last = now.last.max(now.id);
         let of = work.and_then(|work| work.inputs.view.filter(|_| work.each > 0).map(|view| (work, view)));
         let Some((work, view)) = of else {
+            now.took.clear();
             if let Err(why) = self.switch(now, false) {
                 self.has_trouble(now, why);
             }
             return;
         };
         let said = &work.inputs.said;
-        let at = Instant::now();
-        // (None before it, or a pause: it takes 0 for not known.)
-        let milliseconds = now.told.replace(at).filter(|_| now.on).map_or(0.0, |last| at.saturating_duration_since(last).as_secs_f32() * 1000.0);
+        // Keep the smoothed frame time across live multiplier switches; only menus, pauses, or faults clear `took`.
+        let milliseconds = now.took.one(Instant::now());
         let told = (|| {
             if flags(said) != self.flags {
                 return Err(format!("its depth or movements are of another kind ({:#x}, not {:#x})", flags(said), self.flags));
             }
-            if now.count != work.each {
+            valid_sizes(said.render, said.vectors_size, work.canvas.picture)?;
+            match change_count(
+                now.count,
+                work.each,
+                most(),
+                || self.switch(now, false),
                 // SAFETY: a context of ours.
-                well("so many pictures", unsafe { (self.api.set_count)(self.fg.0, work.each) })?;
-                now.count = work.each;
+                |each| unsafe { (self.api.set_count)(self.fg.0, each) },
+            )? {
+                CountStep::Same => {}
+                CountStep::Changed(count) => now.count = count,
+                CountStep::Kept { count, code } => {
+                    tracing::warn!("frame generation: XeSS: refused {} to a frame ({code}); keeping {count}", work.each.clamp(1, most().max(1)));
+                    HERE.fetch_min(count, Relaxed);
+                }
             }
             let copies = &work.inputs.copies;
             let Canvas { at, picture, .. } = work.canvas;
-            for (what, kind, resource, at, size) in [
-                ("its depth", DEPTH, copies.depth.as_raw(), [0; 2], said.render),
-                ("its movements", VECTORS, copies.vectors.as_raw(), [0; 2], said.vectors_size),
-                ("its picture", WITHOUT_INTERFACE, work.plain.as_raw(), at, picture),
-                ("the window's buffer", BUFFER, null_mut(), at, picture),
+            // State contract: `generate::copy` leaves `depth` and `vectors` in `COMMON` (`HOME`),
+            // `screen::target(..., false)` leaves `plain` in `COMMON` (`HOME`), and `screen::barrier`
+            // transitions the swap-chain backbuffer to `PRESENT` (`0`) right before `tells()`.
+            // Note: `copies.vectors` currently arrives raw from `generate::copied` because Native
+            // does not yet have a compiled NaN/Inf motion-vector compute sanitizer pass; when one
+            // is added, leave its output in `COMMON` so `state: HOME` stays valid.
+            for (what, kind, resource, at, size, state) in [
+                ("its depth", DEPTH, copies.depth.as_raw(), [0; 2], said.render, HOME),
+                ("its movements", VECTORS, copies.vectors.as_raw(), [0; 2], said.vectors_size, HOME),
+                ("its picture", WITHOUT_INTERFACE, work.plain.as_raw(), at, picture, HOME),
+                ("the window's buffer", BUFFER, null_mut(), at, picture, PRESENT),
             ] {
-                let told = Told { kind, good_for: ONLY_NOW, at, size, resource, state: HOME };
+                let told = Told { kind, good_for: ONLY_NOW, at, size, resource, state };
                 // SAFETY: the caller's.
                 well(what, unsafe { (self.api.tell)(self.fg.0, list.as_raw(), now.id, &told) })?;
             }
             let constants = Constants {
                 view: single(&view.from_world),
                 projection: single(&view.to_clip),
-                jitter: said.jitter,
-                vectors_scale: said.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
-                // (What it had before a pause is of another time.)
+                jitter: finite_jitter(said.jitter),
+                vectors_scale: finite_scale(said.vectors_scale),
+                // Reset history after a pause or after `change_count` paused for a live multiplier change.
                 reset: (said.reset || !now.on).into(),
                 milliseconds,
             };
@@ -468,9 +561,11 @@ impl Proxy {
         // SAFETY: a context of ours, a place for the answer.
         let code = unsafe { (self.api.shown)(self.fg.0, &mut shown) };
         now.figures[0] += 1;
-        let made = if now.on { between(code, &shown) } else { Ok(0) };
-        match made {
-            Err(why) => self.has_trouble(now, why),
+        match present_outcome(now.on, code, &shown) {
+            Err(why) => {
+                self.has_trouble(now, why);
+                0
+            }
             Ok(n) => {
                 if n > 0 {
                     now.troubles = 0;
@@ -479,14 +574,16 @@ impl Proxy {
                     }
                 }
                 now.figures[2] += u64::from(n) + 1;
+                n
             }
         }
-        made_or_none(code, &shown, now.on)
     }
 
     /// The window's buffers are about to change.
     pub(super) fn off(&self) {
-        let _ = self.switch(&mut self.now.borrow_mut(), false);
+        let mut now = self.now.borrow_mut();
+        now.took.clear();
+        let _ = self.switch(&mut now, false);
     }
 
     /// For the log's figures.
@@ -511,15 +608,71 @@ impl Drop for Proxy {
     }
 }
 
-/// How many pictures the last present put before the frame's own.
-fn between(code: i32, shown: &Shown) -> Result<u32, String> {
-    well("the last present", code)?;
-    well("a picture", shown.answer)?;
-    Ok(shown.pictures.saturating_sub(1))
+/// Outcome of updating XeSS's interpolated frame count before tagging a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountStep {
+    /// Count already matches the clamped target; no pause or reset needed.
+    Same,
+    /// Paused (if active) and applied the new count; caller tags with `reset = 1`.
+    Changed(u32),
+    /// Driver refused more; kept the last working count, which is the most from now on.
+    Kept { count: u32, code: i32 },
 }
 
-fn made_or_none(code: i32, shown: &Shown, on: bool) -> u32 {
-    if on { between(code, shown).unwrap_or(0) } else { 0 }
+/// Pauses XeSS before changing the interpolated frame count so `now.on` becomes `false` and the
+/// next tagged frame sets `Constants.reset = 1`. When more are refused after a working count was
+/// already set, keeps that count instead of failing the frame. When fewer are refused the frame fails:
+/// kept, the same would be asked, paused for and refused with every frame, and nobody would end it.
+fn change_count(
+    current: u32,
+    want: u32,
+    most: u32,
+    mut pause: impl FnMut() -> Result<(), String>,
+    mut set_count: impl FnMut(u32) -> i32,
+) -> Result<CountStep, String> {
+    let want = want.clamp(1, most.max(1));
+    if current == want {
+        return Ok(CountStep::Same);
+    }
+    pause()?;
+    let code = set_count(want);
+    if code >= 0 {
+        return Ok(CountStep::Changed(want));
+    }
+    if want < current || current == 0 {
+        return Err(format!("so many pictures ({code})"));
+    }
+    Ok(CountStep::Kept { count: current, code })
+}
+
+/// Replaces non-finite jitter values with `0.0` so NaN/Inf cannot poison temporal history.
+fn finite_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|j| if j.is_finite() { j } else { 0.0 })
+}
+
+/// Replaces zero or non-finite motion-vector scale values with `1.0`.
+fn finite_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
+}
+
+/// Rejects empty dimensions before tagging resources into `libxess_fg.dll`.
+fn valid_sizes(render: [u32; 2], vectors: [u32; 2], picture: [u32; 2]) -> Result<(), String> {
+    if render.contains(&0) || vectors.contains(&0) || picture.contains(&0) {
+        return Err(format!("empty picture size (render {render:?}, vectors {vectors:?}, picture {picture:?})"));
+    }
+    Ok(())
+}
+
+/// Interprets `xefgSwapChainGetLastPresentStatus`: a negative return code is always an error
+/// (even while paused); while enabled, a negative `shown.answer` is also an error; otherwise
+/// returns generated pictures (`pictures.saturating_sub(1)`) when enabled, or `0` while paused.
+fn present_outcome(on: bool, code: i32, shown: &Shown) -> Result<u32, String> {
+    well("the last present", code)?;
+    if !on {
+        return Ok(0);
+    }
+    well("a picture", shown.answer)?;
+    Ok(shown.pictures.saturating_sub(1))
 }
 
 #[cfg(test)]

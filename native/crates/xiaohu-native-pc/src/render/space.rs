@@ -69,12 +69,16 @@ const PER: u64 = STEP / GRANULE;
 /// One live granule keeps the entire heap. Deal from small heaps to limit unused space.
 /// Whole allocations such as the lasting copies of constants keep their own sizes.
 const HEAP: u64 = 1 << 20;
+/// For cards that are not NVIDIA's they are larger. With the small ones a Radeon drew 6 frames a second where it had drawn 26, and under Linux about 1 GiB of
+/// the buffers lay beside the card's memory. It costs some 100 to 200 MiB of memory nobody uses. (An NVIDIA card has the small ones under Wine too, until
+/// somebody has looked at the others there.)
+const HEAP_ELSEWHERE: u64 = 4 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
 /// ... and up to 48 MiB of empty heaps stay for reuse.
-const SPARE: usize = (48 << 20) / HEAP as usize;
+const SPARE: u64 = 48 << 20;
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
@@ -152,9 +156,39 @@ struct Heap {
     cpu: usize,
 }
 
-/// Empty heaps above the reserve, regardless of their age.
-fn excess_heaps(empty: usize) -> usize {
-    empty.saturating_sub(SPARE)
+/// How large the heaps are whose granules are dealt out: `XIAOHU_NATIVE_PC_RENDER_BUFFER_HEAP=1` or `4` (MiB), or what fits the system. `maker` is the
+/// card's, if it is known.
+fn dealt_from(maker: Option<u32>, said: Option<&str>) -> u64 {
+    match said.map(str::trim) {
+        Some("1") => 1 << 20,
+        Some("4") => 4 << 20,
+        _ if maker.is_some_and(|m| m != super::driver_profile::NVIDIA) => HEAP_ELSEWHERE,
+        _ => HEAP,
+    }
+}
+
+/// Empty heaps of `each` bytes above the reserve, regardless of their age.
+fn excess_heaps(empty: usize, each: u64) -> usize {
+    empty.saturating_sub((SPARE / each) as usize)
+}
+
+/// On a Radeon empty heaps go back to the card only when less than this is free of what Windows gives us: more than what makes a card short of memory, or
+/// they alone could hold one of 8 GB so, and less than the gigabyte the files' textures leave free ([`super::files`]), or they would go on every card.
+const FREE: u64 = card::SHORT + super::guard::BETWEEN + (64 << 20);
+
+/// `XIAOHU_NATIVE_RADEON_KEEPS_HEAPS=0`: heaps with nothing in them go back after a while, as on other cards. Otherwise they stay on a Radeon under
+/// Windows, and what shows them goes on showing them until their places are dealt out again: a program that reads there late finds memory, and not a
+/// place with nothing behind it, which is said to have cost such cards. (Our classic engine keeps what lies behind its buffers mapped, too.)
+fn keeps_heaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| card::radeon().is_some() && !crate::panels::on_wine() && crate::system::ram::on("XIAOHU_NATIVE_RADEON_KEEPS_HEAPS"))
+}
+
+/// How many empty heaps go back at once where they stay otherwise: as many as bring back what is to be free. `memory`: what we have of the card's and what
+/// we may have; `going`: heaps on their way back already, of `each` bytes. (Where nobody can say how much there is, it is as on other cards.)
+fn heaps_wanted(memory: Option<[u64; 2]>, going: usize, each: u64) -> usize {
+    let Some([used, room]) = memory else { return usize::MAX };
+    (FREE.saturating_sub(room.saturating_sub(used)).div_ceil(each) as usize).saturating_sub(going)
 }
 
 /// A heap by its number.
@@ -172,8 +206,8 @@ impl Tiles {
     fn whole(heap: Heap) -> Tiles {
         Tiles { heap: Some(heap), used: 0, shows: Vec::new() }
     }
-    fn dealt(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, shows: vec![Vec::new(); (HEAP / GRANULE) as usize] }
+    fn dealt(heap: Heap, bytes: u64) -> Tiles {
+        Tiles { heap: Some(heap), used: 0, shows: vec![Vec::new(); (bytes / GRANULE) as usize] }
     }
     fn there(&self) -> &Heap {
         self.heap.as_ref().expect("a heap something lies in is there")
@@ -445,6 +479,8 @@ pub(crate) struct Space {
     mapper: Arc<Mapper>,
     /// The processor cannot write the card's memory in place: what it writes goes by copies ([`Mapper::carry`]).
     copies: bool,
+    /// How large the heaps are whose granules are dealt out ([`dealt_from`]).
+    dealt: u64,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
     called: Condvar,
@@ -717,6 +753,12 @@ impl Space {
 
     fn made(device: &ID3D12Device, copies: bool) -> Result<Space, String> {
         let second = second();
+        // (A test has the small ones, whatever card it runs on, unless it says otherwise.)
+        let maker = if cfg!(test) { None } else { card::maker() };
+        let dealt = dealt_from(maker, std::env::var("XIAOHU_NATIVE_PC_RENDER_BUFFER_HEAP").ok().as_deref());
+        if dealt != HEAP {
+            tracing::info!("PC renderer: the buffers' memory comes in heaps of {} MiB", dealt >> 20);
+        }
         Ok(Space {
             second_from: second.as_ref().map_or(0, |s| s.from),
             device: device.clone(),
@@ -742,6 +784,7 @@ impl Space {
             }),
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
+            dealt,
             worker: AtomicBool::new(false),
             called: Condvar::new(),
             frame: AtomicU64::new(0),
@@ -1633,7 +1676,7 @@ impl Space {
         if more {
             let heap = promise::again_in_words(|| self.heap_to_deal(), || ())?;
             self.counts.ahead.fetch_add(1, Relaxed);
-            Self::deal(&mut self.lock(), heap);
+            self.deal(&mut self.lock(), heap);
         }
         Ok(true)
     }
@@ -1649,29 +1692,37 @@ impl Space {
     }
 
     fn let_heaps_go(&self, gone: Vec<Heap>) {
-        self.counts.heaps.fetch_sub(HEAP * gone.len() as u64, Relaxed);
+        self.counts.heaps.fetch_sub(self.dealt * gone.len() as u64, Relaxed);
         self.counts.heaps_gone.fetch_add(gone.len() as u64, Relaxed);
     }
 
     /// The granules of a heap are there for whoever needs some. Its number.
-    fn deal(b: &mut Backing, heap: Heap) -> u32 {
+    fn deal(&self, b: &mut Backing, heap: Heap) -> u32 {
         let n = b.vacant.pop_first().unwrap_or(b.heaps.len() as u32);
         match b.heaps.get_mut(n as usize) {
-            Some(t) => *t = Tiles::dealt(heap),
-            None => b.heaps.push(Tiles::dealt(heap)),
+            Some(t) => *t = Tiles::dealt(heap, self.dealt),
+            None => b.heaps.push(Tiles::dealt(heap, self.dealt)),
         }
-        b.free.extend((0..(HEAP / GRANULE) as u32).map(|t| (n, t)));
+        b.free.extend((0..(self.dealt / GRANULE) as u32).map(|t| (n, t)));
         n
     }
 
-    /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
+    /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`]; on a Radeon
+    /// only as many as somebody needs ([`keeps_heaps`]).
     fn heaps_go(&self, b: &mut Backing, now: u64) {
+        let all = !keeps_heaps() || b.empty.is_empty() || promise::is_in_doubt();
+        let most = if all { usize::MAX } else { heaps_wanted(card::memory_used(), b.gone.len(), self.dealt) };
+        self.heaps_go_but(b, now, most);
+    }
+
+    /// (`most`: so many at once.)
+    fn heaps_go_but(&self, b: &mut Backing, now: u64, most: usize) {
         let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
         let (mut going, mut spared) = (Vec::new(), Vec::new());
         // (Counted once: there are thousands of heaps, and hundreds can run empty in one frame.)
         let mut empty = None;
         while let Some(&(since, n, at)) = b.empty.front()
-            && (since + KEPT <= now || card::is_done_with(at))
+            && (since + KEPT <= now || most != 0 && card::is_done_with(at))
         {
             b.empty.pop_front();
             // (Used again since: if it ran empty again, that is written down behind this one.)
@@ -1679,7 +1730,7 @@ impl Space {
                 continue;
             }
             let empty = empty.get_or_insert_with(|| b.heaps.iter().filter(|t| idle(t)).count());
-            if excess_heaps(*empty) == 0 {
+            if excess_heaps(*empty, self.dealt) == 0 || going.len() >= most {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
@@ -1719,7 +1770,7 @@ impl Space {
         while b.free.len() < tiles {
             let hurry = std::time::Instant::now();
             match self.heap_to_deal() {
-                Ok(heap) => made.push(Self::deal(b, heap)),
+                Ok(heap) => made.push(self.deal(b, heap)),
                 Err(why) => {
                     // (No tile of them was ever mapped or dealt out.)
                     let gone = made.into_iter().filter_map(|n| self.nothing_leads_to(b, n)).collect();
@@ -2180,7 +2231,9 @@ impl Space {
             let says = |tries: usize, holes: usize, filled: usize| {
                 tracing::info!("PC renderer: the frames' data: {tries} tries for a place, {filled} of {holes} holes filled meanwhile, {:.0} ms", began.elapsed().as_secs_f64() * 1e3);
             };
-            while cards.len() < 64 && (cards.len() as u64 + 1) * (card + own) <= TRIED {
+            // (All of these are there at once: on a Radeon no more than a quarter of what Windows gives us, but one pair in any case.)
+            let most = card::radeon().and_then(|_| card::memory_used()).map_or(TRIED, |[_, room]| TRIED.min(room / 4).max(card + own));
+            while cards.len() < 64 && (cards.len() as u64 + 1) * (card + own) <= most {
                 let free = Holes::new();
                 let first = self.heap(card)?;
                 let fits = ordinary_at(first.cpu + card as usize, own as usize);
@@ -2231,7 +2284,7 @@ impl Space {
         if tests::none_left() {
             return Err("the card has no memory left for this test".into());
         }
-        self.heap_of(HEAP, if self.copies { UNSEEN } else { UPLOAD }, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)
+        self.heap_of(self.dealt, if self.copies { UNSEEN } else { UPLOAD }, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)
     }
 
     fn heap_of(&self, bytes: u64, properties: D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS) -> Result<Heap, String> {
@@ -2379,7 +2432,7 @@ impl Space {
             let of = b.heaps.iter().filter(|t| t.heap.is_some() && !t.shows.is_empty());
             let heaps = of.fold((0, 0, 0), |(n, empty, half), t| {
                 let used = u64::from(t.used) * GRANULE;
-                (n + (HEAP >> 20), empty + u64::from(used == 0), half + u64::from(used != 0 && used < HEAP / 2))
+                (n + (self.dealt >> 20), empty + u64::from(used == 0), half + u64::from(used != 0 && used < self.dealt / 2))
             });
             (b.meant.values().filter(|m| m.named.is_some()).count(), heaps)
         };
@@ -2961,6 +3014,39 @@ mod tests {
         }
     }
 
+    /// ... and the reserve is as large with either.
+    #[test]
+    fn heaps_are_larger_for_other_makers_cards_than_nvidias() {
+        let [small, large] = [1 << 20, 4 << 20];
+        assert_eq!([None, Some(0x10de), Some(0x1002), Some(0x8086)].map(|maker| dealt_from(maker, None)), [small, small, large, large]);
+        assert_eq!([("1", 0x1002), ("4", 0x10de), ("x", 0x10de)].map(|(said, maker)| dealt_from(Some(maker), Some(said))), [small, large, small]);
+        assert_eq!([small, large].map(|each| excess_heaps(50, each)), [2, 38]);
+    }
+
+    /// Heaps of 4 MiB go back and come as those of 1 MiB do, and the books know how large they are.
+    #[test]
+    fn larger_heaps_are_dealt_out_whole() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut space = Space::new(&gpu.device).expect("the space");
+        space.dealt = HEAP_ELSEWHERE;
+        let at = 70u64 << 30;
+        space.hold(at, SPARE + HEAP_ELSEWHERE + GRANULE).expect("held");
+        let there = |space: &Space| (space.counts.heaps.load(Relaxed) / HEAP_ELSEWHERE, space.counts.heaps_gone.load(Relaxed));
+        assert_eq!(there(&space), (SPARE / HEAP_ELSEWHERE + 2, 0));
+        let far = at + SPARE + HEAP_ELSEWHERE;
+        let bytes = bytes_of(5, 64);
+        // SAFETY: our own vector.
+        unsafe { space.write(far, bytes.as_ptr(), 64) }.expect("written");
+        gpu.run(|_| {});
+        let (buffer, offset) = space.place(far).expect("a place");
+        assert_eq!(gpu.read_buffer(buffer, offset, 64), bytes);
+        space.let_go(at, SPARE + HEAP_ELSEWHERE + GRANULE);
+        (0..2 * FRAMES + 2 * KEPT).for_each(|_| space.frame());
+        assert_eq!(space.lock().heaps.iter().filter(|t| t.heap.is_some()).count() as u64, SPARE / HEAP_ELSEWHERE);
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{said:?}");
+    }
+
     #[test]
     fn sparse_buffers_leave_one_mib_per_live_heap_and_48_mib_spare() {
         // Fill 128 MiB in order, then leave only the first granule of each 4 MiB in use.
@@ -2981,11 +3067,76 @@ mod tests {
         }
         assert_eq!(unused, 30 << 20);
         assert_eq!(LOW as u64 * GRANULE, 32 << 20);
-        let returned = excess_heaps(empty);
-        assert_eq!(excess_heaps(empty - returned), 0);
-        assert_eq!(excess_heaps(empty - returned + 1), 1);
+        let returned = excess_heaps(empty, HEAP);
+        assert_eq!(excess_heaps(empty - returned, HEAP), 0);
+        assert_eq!(excess_heaps(empty - returned + 1, HEAP), 1);
         assert_eq!(returned as u64 * HEAP, 48 << 20);
         assert_eq!((empty - returned) as u64 * HEAP, 48 << 20);
+    }
+
+    #[test]
+    fn a_radeon_gives_back_as_many_heaps_as_are_wanted() {
+        let gib = |n: u64| n << 30;
+        for each in [HEAP, HEAP_ELSEWHERE] {
+            assert_eq!(heaps_wanted(None, 0, each), usize::MAX);
+            assert_eq!([gib(8), gib(16) - FREE].map(|used| heaps_wanted(Some([used, gib(16)]), 0, each)), [0, 0]);
+            assert_eq!(heaps_wanted(Some([gib(16) - FREE + 1, gib(16)]), 0, each), 1);
+            assert_eq!(heaps_wanted(Some([gib(17), gib(16)]), 0, each) as u64, FREE / each);
+        }
+        // One byte too few is a heap; those on their way back count; and past the end all that is to be free is wanted.
+        let short = Some([gib(16) - FREE + (100 << 20), gib(16)]);
+        assert_eq!([0, 60, 200].map(|going| heaps_wanted(short, going, HEAP)), [100, 40, 0]);
+        assert_eq!([0, 10, 50].map(|going| heaps_wanted(short, going, HEAP_ELSEWHERE)), [25, 15, 0]);
+    }
+
+    #[test]
+    fn empty_heaps_do_not_hold_a_card_of_8_gb_short_of_memory() {
+        let room = 7168u64 << 20;
+        for each in [HEAP, HEAP_ELSEWHERE] {
+            // As short as it gets before anybody looks: what goes back brings it over the line behind which it is no longer short.
+            let free = card::SHORT - (16 << 20);
+            let back = heaps_wanted(Some([room - free, room]), 0, each) as u64 * each;
+            assert!(free + back >= card::SHORT + super::super::guard::BETWEEN, "{back}");
+            // Some go before it is short, and none while the files' textures leave their gigabyte.
+            assert!(heaps_wanted(Some([room - (850 << 20), room]), 0, each) > 0);
+            assert_eq!(heaps_wanted(Some([room - (1 << 30), room]), 0, each), 0);
+        }
+    }
+
+    /// As on a Radeon ([`keeps_heaps`]): what is empty stays and goes on being shown, until so many are wanted.
+    #[test]
+    fn heaps_that_stay_are_still_to_be_seen() {
+        let Some(gpu) = Gpu::get() else { return };
+        [HEAP, HEAP_ELSEWHERE].into_iter().for_each(|each| heaps_of_a_size_stay(&gpu, each));
+    }
+
+    fn heaps_of_a_size_stay(gpu: &Gpu, each: u64) {
+        let mut space = Space::new(&gpu.device).expect("the space");
+        space.dealt = each;
+        let (at, heaps) = (3u64 << 30, SPARE / each + 4);
+        space.hold(at, heaps * each).expect("held");
+        let bytes = bytes_of(1, 64);
+        // SAFETY: our own vector.
+        unsafe { space.write(at, bytes.as_ptr(), 64) }.expect("written");
+        gpu.run(|_| {});
+        space.let_go(at, heaps * each);
+        (0..FRAMES).for_each(|_| space.frame());
+        let idle = |b: &Backing| b.heaps.iter().filter(|t| t.used == 0 && t.heap.is_some() && !t.shows.is_empty()).count() as u64;
+        let goes = |now: u64, most: usize| {
+            let mut b = space.lock();
+            let before = b.gone.len();
+            space.heaps_go_but(&mut b, now, most);
+            (b.gone.len() - before, idle(&b))
+        };
+        // Long after: none of them, and they are not forgotten.
+        let later = |n: u64| 1_000_000 + n * KEPT;
+        assert_eq!([0, 1].map(|n| goes(later(n), 0)), [(0, heaps); 2]);
+        assert_eq!(space.lock().empty.len() as u64, heaps);
+        // Three are wanted, then all: the reserve stays.
+        assert_eq!(goes(later(2), 3), (3, heaps - 3));
+        assert_eq!(goes(later(3), usize::MAX), (1, heaps - 4));
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{said:?}");
     }
 
     #[test]
@@ -2994,8 +3145,8 @@ mod tests {
         let space = Space::new(&gpu.device).expect("the space");
         // So many stay in any case: they are used by something, and let go at the end only.
         let spare = 60u64 << 30;
-        space.hold(spare, SPARE as u64 * HEAP).expect("held");
-        let there = || (space.counts.heaps.load(Relaxed) / HEAP - SPARE as u64, space.counts.heaps_gone.load(Relaxed));
+        space.hold(spare, SPARE).expect("held");
+        let there = || (space.counts.heaps.load(Relaxed) / HEAP - SPARE / HEAP, space.counts.heaps_gone.load(Relaxed));
         let frames = |n: u64| (0..n).for_each(|_| space.frame());
         let put = |address: u64, seed: usize, len: u32| {
             space.hold(address, len.into()).expect("held");
@@ -3029,7 +3180,7 @@ mod tests {
         assert_eq!(space.short(c, 64), Some(short), "a second address is used again");
         assert!(seen(short, 64) == of_c[..64]);
         assert!(seen(b + GRANULE, 64) == of_b[GRANULE as usize..][..64], "nobody reads there, but it is still to be seen");
-        space.let_go(spare, SPARE as u64 * HEAP);
+        space.let_go(spare, SPARE);
         frames(FRAMES + KEPT - 1);
         assert_eq!(there(), (3, 0));
         frames(FRAMES + 1);
@@ -3044,13 +3195,13 @@ mod tests {
         assert_eq!(gpu.read_buffer(twelve, at, 24), vec![0; 24]);
         assert!(seen(short, 64) == of_c[..64] && seen(c, 100) == of_c, "what leads elsewhere by now stays");
         // Used again, they have memory again, and a new heap has the number of one that went.
-        let more = 2 + SPARE as u64;
+        let more = 2 + SPARE / HEAP;
         let of_b = put(b, 4, (more * HEAP) as u32);
         assert!(seen(b, 3 * HEAP / 2) == of_b[..(3 * HEAP / 2) as usize]);
         assert!(seen(before, 1 << 20) == of_b[1 << 20..2 << 20]);
         assert!(seen(b + (more - 1) * HEAP, 64) == of_b[((more - 1) * HEAP) as usize..][..64]);
         assert!(seen(short, 64) == of_c[..64]);
-        assert_eq!((there(), space.lock().heaps.len()), ((3, 2), SPARE + 3));
+        assert_eq!((there(), space.lock().heaps.len()), ((3, 2), (SPARE / HEAP) as usize + 3));
         println!("{}", space.line());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
@@ -3085,7 +3236,7 @@ mod tests {
         space.frame();
         assert_eq!(now(), [2 * low, 1, 0]);
         work();
-        assert_eq!(now(), [2 * low, 1, 2 * low + 1 - SPARE as u64]);
+        assert_eq!(now(), [2 * low, 1, 2 * low + 1 - SPARE / HEAP]);
         assert_eq!(c.heaps.load(Relaxed), 48 << 20);
         println!("{}", space.line());
         let said = gpu.complaints();

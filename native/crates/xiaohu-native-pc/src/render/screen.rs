@@ -74,8 +74,23 @@ pub(crate) trait Shots: Send {
         false
     }
     fn take(&self, frame: u64, shot: Shot);
+    /// Takes a queued readback off the present thread; `None` if handled, `Some(pending)` to fall back to synchronous settle.
+    fn take_async(&self, _frame: u64, pending: PendingShot) -> Option<PendingShot> {
+        Some(pending)
+    }
     /// There is none of this frame, and that is why. Whoever waits for it is told, and the next frames are not held up by it.
     fn fails(&self, _frame: u64, _why: String) {}
+}
+
+/// A readback already queued on the card, waiting for `fence` to reach `until`.
+pub(crate) struct PendingShot {
+    fence: ID3D12Fence,
+    until: u64,
+    bytes: ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    pitch: usize,
+    white: f32,
 }
 
 /// What the window showed.
@@ -186,14 +201,22 @@ impl Screen {
         let began = Instant::now();
         let mut s = lock(&self.0);
         let stood = began.elapsed();
+        slow::extra(slow::Extra::ScreenLock, stood);
         if s.lost || count == 0 || first.is_null() {
             return;
         }
+        // (Before a library for generated pictures is asked for one on a card that is gone. That ends here, not in its driver: see `crash::is_gone`.)
+        if super::card::is_amds() {
+            ends_if_gone(&s.device, "the card had stopped before it");
+        }
+        let mut noted = false;
         // SAFETY: the caller's.
-        let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) });
+        let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) }, began, &mut noted);
         s.has_pacer(&self.0);
         s.microseconds += began.elapsed().as_micros() as u64;
-        slow::spent(On::Screen, began.elapsed());
+        if !noted {
+            slow::spent(On::Screen, began.elapsed());
+        }
         s.generated.handed(stood, began.elapsed());
         if let Err(why) = done {
             super::neural::not_run();
@@ -253,7 +276,7 @@ fn shown_as(format: u32) -> Option<DXGI_FORMAT> {
 }
 
 impl State {
-    fn show(&mut self, planes: &[Plane]) -> Result<(), String> {
+    fn show(&mut self, planes: &[Plane], began: Instant, noted: &mut bool) -> Result<(), String> {
         let frame = frames::so_far() + 1;
         // The picture is the one for a bright screen, if there is one (it comes second then); else the first.
         let under = planes.iter().position(|p| p.colours == BRIGHT).unwrap_or(0);
@@ -357,6 +380,10 @@ impl State {
         if !through && !intels && self.generates(&engines, self.shots.wants(frame))? {
             self.shown += 1;
             self.covered += u64::from(over.is_some());
+            if slow::more() {
+                slow::spent(On::Screen, began.elapsed());
+                *noted = true;
+            }
             frames::shown();
             return Ok(());
         }
@@ -480,13 +507,19 @@ impl State {
         flight.pictures.push(picture);
         self.covered += u64::from(over.is_some());
         flight.pictures.extend(over.map(|(t, ..)| t));
+        if let Some((bytes, _)) = &read {
+            flight.keeps.push(Box::new(bytes.clone()));
+        }
         air.fly(n, queue)?;
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = air.n);
         if let Some((bytes, footprint)) = read {
             let white = chain.white;
-            match air.settle(queue).and_then(|()| mapped(&bytes)) {
-                Ok(rows) => self.shots.take(frame, Shot { size, format: shown, pitch: footprint.RowPitch as usize, rows, white }),
-                Err(why) => self.shots.fails(frame, why),
+            let pending = PendingShot { fence: air.fence.clone(), until: air.n, bytes, size, format: shown, pitch: footprint.RowPitch as usize, white };
+            if let Some(pending) = self.shots.take_async(frame, pending) {
+                match air.settle(queue).and_then(|()| mapped(&pending.bytes)) {
+                    Ok(rows) => self.shots.take(frame, Shot { size, format: shown, pitch: pending.pitch, rows, white }),
+                    Err(why) => self.shots.fails(frame, why),
+                }
             }
         }
         if let Some(front) = &self.front {
@@ -516,6 +549,10 @@ impl State {
         (0..between).for_each(|_| frames::given(true));
         frames::given(false);
         self.shown += 1;
+        if slow::more() {
+            slow::spent(On::Screen, began.elapsed());
+            *noted = true;
+        }
         frames::shown();
         Ok(())
     }
@@ -765,14 +802,19 @@ unsafe fn read_back(
 
 /// What is in memory of the processor's that the card wrote.
 fn mapped(from: &ID3D12Resource) -> Result<Vec<u8>, String> {
+    let began = slow::more().then(Instant::now);
     let mut p = std::ptr::null_mut();
     // SAFETY: the card is through with it (the caller waited); read within its size.
-    unsafe {
+    let result = unsafe {
         from.Map(0, None, Some(&mut p)).map_err(err("a picture of the window"))?;
         let bytes = std::slice::from_raw_parts(p.cast::<u8>(), from.GetDesc().Width as usize).to_vec();
         from.Unmap(0, None);
         Ok(bytes)
+    };
+    if let Some(began) = began {
+        slow::extra(slow::Extra::ShotMap, began.elapsed());
     }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -950,10 +992,16 @@ impl Air {
 
     /// Until the card is through with all, the last present as well: it comes after its list, and has the window's buffer until it is done.
     fn settle(&mut self, queue: &ID3D12CommandQueue) -> Result<(), String> {
+        let began = slow::more().then(Instant::now);
         let n = self.mark(queue)?;
-        self.wait(n)?;
-        self.lets_go();
-        Ok(())
+        let done = self.wait(n);
+        if done.is_ok() {
+            self.lets_go();
+        }
+        if let Some(began) = began {
+            slow::extra(slow::Extra::ScreenSettle, began.elapsed());
+        }
+        done
     }
 
     /// The same, but no longer than so long.
@@ -984,6 +1032,9 @@ impl Air {
     fn open(&mut self, device: &ID3D12Device) -> Result<usize, String> {
         // SAFETY: a plain query.
         let done = unsafe { self.fence.GetCompletedValue() };
+        if done == u64::MAX {
+            return Err("the card is gone".into());
+        }
         let oldest = (0..self.all.len()).min_by_key(|&i| self.all[i].until);
         let i = match oldest {
             Some(i) if self.all[i].until <= done || self.all.len() >= IN_THE_AIR => i,
@@ -1562,7 +1613,7 @@ impl Pass {
             let by = picture[0] as f32 / size[0] as f32;
             let [width, height] = size.map(|n| (n as f32).to_bits());
             let [red, green, blue] = wanted.tint(bright).map(f32::to_bits);
-            let lift = wanted.lift.to_bits();
+            let lift = if laid.white > 0.0 && !super::laid::lift_in_hdr() { 0.0f32 } else { wanted.lift }.to_bits();
             #[rustfmt::skip]
             let constants = [
                 slot, slot + 1, what, laid.white.to_bits(),
@@ -1597,6 +1648,130 @@ impl Pass {
 // Pictures of the window for the test scenes
 // ---------------------------------------------------------------------------
 
+/// `XIAOHU_NATIVE_PC_CAPTURE_ASYNC=1` (off by default): wait for screenshot readbacks, convert to RGB and encode PNG off the present thread.
+fn capture_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_CAPTURE_ASYNC"))
+}
+
+/// At most this many readbacks wait or encode off the present thread at once; excess bursts fall back to synchronous settle.
+const MAX_ASYNC_SHOTS: usize = 2;
+static ASYNC_SHOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct AsyncShotSlot;
+
+impl AsyncShotSlot {
+    fn try_take() -> Option<Self> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let mut cur = ASYNC_SHOTS.load(Acquire);
+        while cur < MAX_ASYNC_SHOTS {
+            match ASYNC_SHOTS.compare_exchange_weak(cur, cur + 1, AcqRel, Acquire) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for AsyncShotSlot {
+    fn drop(&mut self) {
+        ASYNC_SHOTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Waits for `fence` to reach `n` on a worker thread, failing if the device is gone or `longest` elapses.
+fn wait_fence(fence: &ID3D12Fence, n: u64, longest: Duration) -> Result<(), String> {
+    // SAFETY: a live fence and an event of this call's own.
+    unsafe {
+        let mut done = fence.GetCompletedValue();
+        if done == u64::MAX {
+            return Err("the card's device is gone".into());
+        }
+        if done >= n {
+            return Ok(());
+        }
+        let event = CreateEventW(None, false, false, None).map_err(err("an event for a picture of the window"))?;
+        let asked = fence.SetEventOnCompletion(n, event).map_err(err("a picture of the window"));
+        if asked.is_ok() {
+            let _ = WaitForSingleObject(event, longest.as_millis() as u32);
+        }
+        let _ = CloseHandle(event);
+        asked?;
+        done = fence.GetCompletedValue();
+        if done == u64::MAX {
+            Err("the card's device is gone".into())
+        } else if done >= n {
+            Ok(())
+        } else {
+            Err(format!("the card has not come to a picture in {} s", longest.as_secs()))
+        }
+    }
+}
+
+/// Reads a completed readback buffer straight into packed RGB texels with one allocation.
+fn mapped_rgb(from: &ID3D12Resource, size: [u32; 2], format: DXGI_FORMAT, pitch: usize, white: f32) -> Result<([u32; 2], Vec<u8>), String> {
+    let mut p = std::ptr::null_mut();
+    // SAFETY: the card is through with it (the caller waited); read within its size and unmapped before returning.
+    let texels = unsafe {
+        from.Map(0, None, Some(&mut p)).map_err(err("a picture of the window"))?;
+        let rows = std::slice::from_raw_parts(p.cast::<u8>(), from.GetDesc().Width as usize);
+        let texels = rgb_from_rows(size, format, pitch, white, rows);
+        from.Unmap(0, None);
+        texels
+    };
+    texels.map(|texels| (size, texels)).ok_or_else(|| format!("a picture of format {} is not written down", format.0))
+}
+
+/// Converts raw backbuffer rows directly into packed 8-bit RGB with a single pre-sized allocation.
+fn rgb_from_rows(size: [u32; 2], format: DXGI_FORMAT, pitch: usize, white: f32, rows: &[u8]) -> Option<Vec<u8>> {
+    if !matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM) {
+        return None;
+    }
+    let [width, height] = size.map(|n| n as usize);
+    if width == 0 || height == 0 {
+        return Some(Vec::new());
+    }
+    let row_bytes = width.checked_mul(4)?;
+    if pitch < row_bytes {
+        return None;
+    }
+    let mut out = Vec::with_capacity(width.checked_mul(height)?.checked_mul(3)?);
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => {
+            let order = if format == DXGI_FORMAT_B8G8R8A8_UNORM { [2, 1, 0] } else { [0, 1, 2] };
+            let mut seen = 0usize;
+            for row in rows.chunks(pitch).take(height) {
+                if row.len() < row_bytes {
+                    return None;
+                }
+                seen += 1;
+                for t in row[..row_bytes].chunks_exact(4) {
+                    out.extend_from_slice(&[t[order[0]], t[order[1]], t[order[2]]]);
+                }
+            }
+            (seen == height).then_some(out)
+        }
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            let top = brightest_rows(size, format, pitch, white, rows);
+            let mut seen = 0usize;
+            for row in rows.chunks(pitch).take(height) {
+                if row.len() < row_bytes {
+                    return None;
+                }
+                seen += 1;
+                for w in row[..row_bytes].chunks_exact(4) {
+                    let c = tenths(w);
+                    let rgb = if white > 0.0 { dimmed(c, f64::from(white), top) } else { c }.map(|c| (c * 255.0).round() as u8);
+                    out.extend_from_slice(&rgb);
+                }
+            }
+            (seen == height).then_some(out)
+        }
+        _ => None,
+    }
+}
+
 /// For whoever asked for one ([`pictures`]).
 pub(super) struct Asked;
 
@@ -1620,6 +1795,31 @@ impl Shots for Asked {
         pictures::give(frame, texels.map(|texels| (shot.size, texels)).ok_or_else(why));
     }
 
+    fn take_async(&self, frame: u64, pending: PendingShot) -> Option<PendingShot> {
+        if !capture_async() {
+            return Some(pending);
+        }
+        let Some(slot) = AsyncShotSlot::try_take() else {
+            return Some(pending);
+        };
+        let paths = pictures::claim(frame);
+        if paths.is_empty() {
+            return None;
+        }
+        let fallback = paths.clone();
+        let PendingShot { fence, until, bytes, size, format, pitch, white } = pending;
+        let work = move || {
+            let _slot = slot;
+            let result = wait_fence(&fence, until, LONGEST).and_then(|()| mapped_rgb(&bytes, size, format, pitch, white));
+            pictures::finish(paths, result);
+        };
+        if let Err(e) = std::thread::Builder::new().name("pc-picture".into()).spawn(work) {
+            tracing::warn!("PC renderer: a picture of the window: {e}");
+            pictures::finish(fallback, Err(e.to_string()));
+        }
+        None
+    }
+
     fn fails(&self, frame: u64, why: String) {
         pictures::give(frame, Err(why));
     }
@@ -1632,14 +1832,21 @@ fn plain(shot: &Shot) -> Option<Vec<u8>> {
 
 /// How bright a picture for a screen in HDR gets, as so many times white, leaving out the few brightest places (the sun, sparks). 1: not above white.
 fn brightest(shot: &Shot) -> f64 {
+    brightest_rows(shot.size, shot.format, shot.pitch, shot.white, &shot.rows)
+}
+
+fn brightest_rows(size: [u32; 2], format: DXGI_FORMAT, pitch: usize, white: f32, rows: &[u8]) -> f64 {
     // (Of every 17th texel. More than this much has to share what is left below white with everything else.)
     const MOST: f64 = 6.0;
-    if shot.white <= 0.0 || shot.format != DXGI_FORMAT_R10G10B10A2_UNORM {
+    if white <= 0.0 || format != DXGI_FORMAT_R10G10B10A2_UNORM || pitch == 0 {
         return 1.0;
     }
-    let row = 4 * shot.size[0] as usize;
-    let texels = shot.rows.chunks(shot.pitch).take(shot.size[1] as usize).flat_map(|r| r[..row].chunks_exact(4));
-    let mut all: Vec<f64> = texels.step_by(17).map(|w| most(light(tenths(w), f64::from(shot.white)))).collect();
+    let row = 4 * size[0] as usize;
+    if pitch < row {
+        return 1.0;
+    }
+    let texels = rows.chunks(pitch).take(size[1] as usize).filter(|r| r.len() >= row).flat_map(|r| r[..row].chunks_exact(4));
+    let mut all: Vec<f64> = texels.step_by(17).map(|w| most(light(tenths(w), f64::from(white)))).collect();
     if all.is_empty() {
         return 1.0;
     }

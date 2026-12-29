@@ -5,7 +5,7 @@
 //! DLSS, which is recorded in a list of ours where the engine's call stands ([`Recorder::aside`]). The library with NVIDIA's part of it comes with the
 //! driver and is called through its exports (`nvsdk_ngx.h`); nothing of it is in this program. From Xiaohu Native's `dlss.rs` (GPL-3.0-or-later).
 use std::collections::HashMap;
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, OsStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
+use super::arch::{DlssTier, dlss_tier};
 use super::clock;
 use super::fsr;
 use super::passes::{Is, plain, turn};
@@ -284,6 +285,7 @@ struct Feature {
     output: [u32; 2],
     auto_exposure: bool,
     model: u32,
+    part: i32,
 }
 
 #[derive(Default)]
@@ -304,6 +306,8 @@ struct Asked {
     refused: Option<(([u32; 2], [u32; 2], u32), Instant)>,
     /// Which made the picture before this one (that with the rays: `true`); none: there is nothing before the next.
     last: Option<bool>,
+    /// Wall-clock time of the last successful upscaler dispatch (for pause-gap history reset).
+    last_dispatch: Option<Instant>,
 }
 
 static CONTEXTS: Mutex<Option<HashMap<usize, Asked>>> = Mutex::new(None);
@@ -335,6 +339,9 @@ fn leave(feature: Option<Feature>) {
 
 /// Lets go of features left long ago. The library is ours meanwhile.
 fn sweep(ngx: &Ngx) {
+    if super::crash::is_gone() {
+        return;
+    }
     held(&LEFT).retain(|&(since, handle, params)| {
         let stays = since.elapsed() < GONE;
         if !stays {
@@ -362,7 +369,7 @@ pub(super) fn takes() -> Option<Old> {
         let mut gone = Vec::new();
         for asked in all.iter_mut().flat_map(|all| all.values_mut()) {
             gone.extend([asked.feature.take(), asked.rays.take()].into_iter().flatten().map(|f| (f.handle, f.params)));
-            (asked.last, asked.before, asked.steady) = (None, None, None);
+            (asked.last, asked.last_dispatch, asked.before, asked.steady) = (None, None, None, None);
         }
         gone
     })?;
@@ -418,7 +425,7 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         if upscaler::who() == Who::Fsr {
             held(&LEFT_FSR).retain(|(since, _)| since.elapsed() < GONE);
             let device = super::card::get().map(|card| card.device.clone());
-            match device.ok_or("there is no card".to_owned()).and_then(|device| fsr::Context::new(&device, desc)) {
+            match device.ok_or("there is no card".to_owned()).and_then(|device| super::crash::here().and_then(|()| fsr::Context::new(&device, desc))) {
                 Ok(context) => asked.fsr = Some(context),
                 Err(why) => tracing::warn!("FSR: not made: {why}{}", if there() { "; DLSS does it" } else { "" }),
             }
@@ -459,12 +466,93 @@ fn halton(mut index: i32, base: i32) -> f32 {
     sum
 }
 
+const PHASES_MIN_SR: i32 = 16;
 const PHASES_WITH_RAYS: i32 = 32;
+/// Wall-clock gap after which temporal history is reset when `XIAOHU_NATIVE_DLSS_CLEAN_INPUTS=1`.
+const MAX_HISTORY_GAP: Duration = Duration::from_secs(1);
+
+/// Opt-in `XIAOHU_NATIVE_DLSS_MIN_PHASES=1` (default off): floors DLSS SR jitter phases to 16
+/// per NVIDIA's DLSS Programming Guide section 2.2 (raising DLAA from 8 and Ultra Quality from 14).
+fn min_phases() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_DLSS_MIN_PHASES");
+        if on {
+            tracing::info!("DLSS: minimum 16 jitter phases for Super Resolution (XIAOHU_NATIVE_DLSS_MIN_PHASES=1)");
+        }
+        on
+    })
+}
+
+/// Opt-in `XIAOHU_NATIVE_DLSS_CLEAN_INPUTS=1` (default off): nulls `ExposureTexture` when
+/// `DLSS_AUTO_EXPOSURE` is set, sanitizes non-finite/non-positive scalars for DLSS and FSR,
+/// and resets temporal history after a >1 s pause or failed dispatch.
+fn clean_inputs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_DLSS_CLEAN_INPUTS");
+        if on {
+            tracing::info!("DLSS/FSR: sanitized inputs, auto-exposure exclusion and pause-gap reset active (XIAOHU_NATIVE_DLSS_CLEAN_INPUTS=1)");
+        }
+        on
+    })
+}
+
+/// Diagnostic switch `XIAOHU_NATIVE_DLSS_JITTER=negate` (default off): negates DLSS jitter offsets
+/// for empirical sign verification.
+fn negate_jitter() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::word("XIAOHU_NATIVE_DLSS_JITTER", &["negate"]).is_some();
+        if on {
+            tracing::info!("DLSS: jitter offsets negated (XIAOHU_NATIVE_DLSS_JITTER=negate)");
+        }
+        on
+    })
+}
+
+fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
+}
+
+fn sanitize_pre_exposure(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 1.0 }
+}
+
+fn sanitize_frame_ms(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 16.667 }
+}
+
+/// Passes null `ExposureTexture` when `clean` is on and the feature uses `DLSS_AUTO_EXPOSURE`
+/// (Super Resolution only; Ray Reconstruction does not set the auto-exposure feature flag).
+fn effective_exposure(auto_exposure: bool, rays: bool, raw: *mut c_void, clean: bool) -> *mut c_void {
+    if clean && auto_exposure && !rays { std::ptr::null_mut() } else { raw }
+}
+
+fn history_gap_reset(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|prev| now.saturating_duration_since(prev) > MAX_HISTORY_GAP)
+}
 
 /// How many such places there are for a width drawn and a width shown.
-fn phases(render: u32, output: u32, rays: bool) -> i32 {
+fn phases_for(render: u32, output: u32, rays: bool, min_sr: bool) -> i32 {
     let by_size = (8 * u128::from(output).pow(2)).div_ceil(u128::from(render.max(1)).pow(2)).min(i32::MAX as u128) as i32;
-    if rays { by_size.max(PHASES_WITH_RAYS) } else { by_size }
+    if rays {
+        by_size.max(PHASES_WITH_RAYS)
+    } else if min_sr {
+        by_size.max(PHASES_MIN_SR)
+    } else {
+        by_size
+    }
+}
+
+/// How many such places there are for a width drawn and a width shown.
+#[cfg(test)]
+fn phases(render: u32, output: u32, rays: bool) -> i32 {
+    phases_for(render, output, rays, false)
 }
 
 extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
@@ -490,7 +578,7 @@ extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
                 if out.is_null() {
                     return WRONG;
                 }
-                out.write(phases(field(desc, 0x10), field(desc, 0x14), rr::on()));
+                out.write(phases_for(field(desc, 0x10), field(desc, 0x14), rr::on(), min_phases()));
             }
             0x1_0005 => {
                 let (index, count) = (field::<i32>(desc, 0x10), field::<i32>(desc, 0x14));
@@ -526,7 +614,9 @@ fn quality(part: f32) -> i32 {
     }
 }
 
+const PRESET_E: u32 = 5;
 const PRESET_K: u32 = 11;
+const PRESET_L: u32 = 12;
 const PRESET_M: u32 = 13;
 /// No model is chosen.
 const OURS: u32 = u32::MAX;
@@ -534,6 +624,96 @@ static MODEL: AtomicU32 = AtomicU32::new(OURS);
 
 /// The library chooses the model by itself.
 const ITS_OWN: u32 = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefaultRule {
+    Legacy,
+    SdkPreset,
+    /// As [`DefaultRule::Legacy`], but K on an RTX 40 at Quality and Balanced: 1.1 ms cheaper than M, and on films as sharp where nothing moves. While driving
+    /// it is about 7 % softer, so it is not so by itself (`XIAOHU_NATIVE_DLSS_MODEL_BY_CARD=1`).
+    Measured,
+    ByCard,
+}
+
+fn parse_card_switch(raw: Option<&OsStr>) -> Option<DefaultRule> {
+    let raw = raw?;
+    let text = raw.to_string_lossy();
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "1" | "on" | "true" | "yes" => Some(DefaultRule::Measured),
+        "all" => Some(DefaultRule::ByCard),
+        "0" | "off" | "false" | "no" => Some(DefaultRule::Legacy),
+        _ => {
+            tracing::warn!("XIAOHU_NATIVE_DLSS_MODEL_BY_CARD: {raw:?} is not a switch word, read as off; use 1, all or 0");
+            Some(DefaultRule::Legacy)
+        }
+    }
+}
+
+fn resolve_default_rule(card_raw: Option<&OsStr>, sdk_preset: bool) -> DefaultRule {
+    match parse_card_switch(card_raw) {
+        Some(rule) => rule,
+        None if sdk_preset => DefaultRule::SdkPreset,
+        None => DefaultRule::Legacy,
+    }
+}
+
+fn default_rule() -> DefaultRule {
+    static RULE: OnceLock<DefaultRule> = OnceLock::new();
+    *RULE.get_or_init(|| {
+        let raw = std::env::var_os("XIAOHU_NATIVE_DLSS_MODEL_BY_CARD");
+        let sdk = xiaohu_native_core::switch::on("XIAOHU_NATIVE_DLSS_SDK_PRESET");
+        resolve_default_rule(raw.as_deref(), sdk)
+    })
+}
+
+/// Whether the model goes by the card and the step here, so that the launcher's own choice for older cards is not wanted: with
+/// `XIAOHU_NATIVE_DLSS_MODEL_BY_CARD=all` or `XIAOHU_NATIVE_DLSS_SDK_PRESET=1`. By itself, and with `=1` ([`DefaultRule::Measured`]), that choice counts.
+pub(crate) fn card_defaults_on() -> bool {
+    matches!(default_rule(), DefaultRule::SdkPreset | DefaultRule::ByCard)
+}
+
+/// Default Super Resolution model when no model was chosen by hand (`MODEL == OURS`).
+/// `part` is NGX `PerfQualityValue`: 5=DLAA, 2=Quality, 1=Balanced, 0=Performance, 3=UltraPerformance.
+fn default_preset_for_quality(part: i32, tier: DlssTier, rule: DefaultRule) -> u32 {
+    match rule {
+        DefaultRule::Measured if tier == DlssTier::Ada && matches!(part, 1 | 2) => PRESET_K,
+        DefaultRule::Legacy | DefaultRule::Measured => if part == 5 { PRESET_K } else { PRESET_M },
+        DefaultRule::SdkPreset => match part {
+            0 => PRESET_M,
+            3 => PRESET_L,
+            _ => PRESET_K,
+        },
+        DefaultRule::ByCard => match tier {
+            // Matches shipped launcher/Classic defaults; DLAA stays E until measured on Turing/AmpereLight.
+            DlssTier::Turing | DlssTier::AmpereLight => PRESET_E,
+            DlssTier::AmpereDesktop => PRESET_K,
+            // Measured on RTX 4070 at Quality (1.21 vs 2.30 ms); UltraPerf stays M until L is measured.
+            DlssTier::Ada => match part {
+                0 | 3 => PRESET_M,
+                _ => PRESET_K,
+            },
+            // Unmeasured on RTX 50 and unknown cards: stay as today (K at DLAA, M elsewhere).
+            DlssTier::Blackwell | DlssTier::Other => if part == 5 { PRESET_K } else { PRESET_M },
+        },
+    }
+}
+
+/// The model a feature is made for, and asked for by from then on. By [`DefaultRule::Legacy`] that is [`OURS`], which stands for one model at each step
+/// ([`hint`]): where the size wanders over a step, what is there goes on, as in 4.1.0.
+fn wished_of(chosen: u32, step: i32, tier: DlssTier, rule: DefaultRule) -> u32 {
+    match rule {
+        _ if chosen != OURS => chosen,
+        DefaultRule::Legacy => OURS,
+        rule => default_preset_for_quality(step, tier, rule),
+    }
+}
+
+/// What the library is told of `model` for the step `part`.
+fn hint(model: u32, part: i32) -> u32 {
+    // (No card has another by that rule.)
+    if model == OURS { default_preset_for_quality(part, DlssTier::Other, DefaultRule::Legacy) } else { model }
+}
 
 /// The model the player wants, by the library's number. Another one than before is a new try, also for a DLSS that was given up: what was refused with the
 /// one before is not counted against it.
@@ -625,7 +805,8 @@ fn is_the_models_fault(wished: u32, not_taken: Option<u32>, before: u32) -> bool
 ///
 /// `model`: that of the one without rays; the other has its own ([`rr::model`]).
 #[allow(clippy::too_many_arguments)]
-fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [u32; 2], auto_exposure: bool, rays: bool, model: u32) -> Result<Feature, String> {
+fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [u32; 2], part: i32, auto_exposure: bool, rays: bool, model: u32, defaulted: bool) -> Result<Feature, String> {
+    super::crash::here()?;
     let mut params = std::ptr::null_mut();
     // SAFETY: a place for the answer.
     let said = unsafe { (ngx.allocate)(&mut params) };
@@ -636,7 +817,7 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
     for (name, value) in [(c"CreationNodeMask", 1), (c"VisibilityNodeMask", 1), (c"Width", render[0]), (c"Height", render[1]), (c"OutWidth", output[0]), (c"OutHeight", output[1])] {
         map.u32(name, value);
     }
-    map.i32(c"PerfQualityValue", quality(render[0] as f32 / output[0].max(1) as f32));
+    map.i32(c"PerfQualityValue", part);
     map.i32(c"DLSS.Feature.Create.Flags", marks(flags, auto_exposure, rays));
     map.i32(c"DLSS.Enable.Output.Subrects", 0);
     map.i32(c"FreeMemOnReleaseFeature", 1);
@@ -657,9 +838,14 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
             map.u32(name, model);
         }
     } else {
-        map.u32(c"DLSS.Hint.Render.Preset.DLAA", if model == OURS { PRESET_K } else { model });
-        for name in [c"DLSS.Hint.Render.Preset.Quality", c"DLSS.Hint.Render.Preset.Balanced", c"DLSS.Hint.Render.Preset.Performance", c"DLSS.Hint.Render.Preset.UltraPerformance"] {
-            map.u32(name, if model == OURS { PRESET_M } else { model });
+        for (name, step) in [
+            (c"DLSS.Hint.Render.Preset.DLAA", 5),
+            (c"DLSS.Hint.Render.Preset.Quality", 2),
+            (c"DLSS.Hint.Render.Preset.Balanced", 1),
+            (c"DLSS.Hint.Render.Preset.Performance", 0),
+            (c"DLSS.Hint.Render.Preset.UltraPerformance", 3),
+        ] {
+            map.u32(name, hint(model, step));
         }
     }
     super::ngx_memory::give(map);
@@ -671,8 +857,13 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
         unsafe { (ngx.destroy)(params) };
         return Err(format!("{render:?} to {output:?} is refused ({said:#x})"));
     }
-    tracing::info!("{}: made for {render:?} to {output:?}, model {}, number {}", if rays { "Ray Reconstruction" } else { "DLSS" }, letter(model), MADE.fetch_add(1, Relaxed) + 1);
-    Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model })
+    let named = if !rays && defaulted && model != ITS_OWN {
+        format!("{} (default)", letter(hint(model, part)))
+    } else {
+        letter(model)
+    };
+    tracing::info!("{}: made for {render:?} to {output:?}, model {named}, number {}", if rays { "Ray Reconstruction" } else { "DLSS" }, MADE.fetch_add(1, Relaxed) + 1);
+    Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model, part })
 }
 
 /// A model for people.
@@ -725,6 +916,7 @@ extern "system" fn dispatch(context: *mut usize, desc: *const u8) -> u32 {
 /// # Safety
 /// The recorder's context is this thread's, and `desc` is the engine's description of a picture.
 unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(), String> {
+    super::crash::here()?;
     let renderer = r.renderer();
     // SAFETY: fields of the description, by its header.
     let at = |offset: usize| unsafe { field::<usize>(desc, offset) };
@@ -742,9 +934,19 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let asked = all.as_mut().and_then(|all| all.get_mut(&name)).ok_or("the engine did not begin with it")?;
     // (Nought where the engine has no such mask. Ray Reconstruction takes the first, for raw reflections.)
     let masks = if asked.fsr.is_some() || (rr::on() && rr::raw()) { [0xD8, 0x108].map(|offset| renderer.textures.get(at(offset))) } else { [None, None] };
+    let clean_in = clean_inputs();
+    let now = clean_in.then(Instant::now);
+    let gap_reset = now.is_some_and(|t| history_gap_reset(asked.last_dispatch, t));
     let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
+    let part = quality(render[0] as f32 / output[0].max(1) as f32);
+    let raw_model = MODEL.load(Relaxed);
+    let defaulted = raw_model == OURS;
+    let rule = default_rule();
+    // (By the largest picture the engine asks for: where the size wanders, DLSS is not made anew with each step it crosses.)
+    let step = if rule == DefaultRule::Measured { quality(asked.most[0].max(render[0]) as f32 / output[0].max(1) as f32) } else { part };
+    let wished = wished_of(raw_model, step, dlss_tier(), rule);
     let fits = |f: &Feature, model: u32| f.model == model && f.output == output && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure);
-    if !asked.feature.as_ref().is_some_and(|f| fits(f, MODEL.load(Relaxed))) {
+    if !asked.feature.as_ref().is_some_and(|f| fits(f, wished) && (f.part == part || !defaulted || matches!(rule, DefaultRule::Legacy | DefaultRule::Measured))) {
         leave(asked.feature.take());
         asked.last = asked.last.filter(|rays| *rays);
     }
@@ -783,9 +985,18 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             read.dedup_by_key(|t| t.id);
             read.iter().for_each(|t| turn(list, &t.resource, Is::Home, Is::Read));
             let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
+            let force_reset = clean_in && (gap_reset || asked.last != Some(false));
             clock::part("FSR or XeSS");
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
-            done = unsafe { context.record(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength()) };
+            done = unsafe { context.record_clean(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength(), clean_in, force_reset) };
+            if clean_in {
+                if done.is_ok() {
+                    asked.last = Some(false);
+                    asked.last_dispatch = now;
+                } else {
+                    asked.last = None;
+                }
+            }
             read.iter().for_each(|t| turn(list, &t.resource, Is::Read, Is::Home));
             turn(list, &out.resource, Is::Written, Is::Home);
             if done.is_ok() {
@@ -808,30 +1019,46 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         }
         let most = [asked.most[0].max(render[0]), asked.most[1].max(render[1])];
         // What both of its kinds are told; the answer of the library.
-        let make = |f: &Feature, fresh: bool, picture: &ID3D12Resource| {
+        let make = |f: &Feature, fresh: bool, picture: &ID3D12Resource, rays: bool| {
             let map = Map(f.params as *mut Params);
             map.resource(c"Color", picture.as_raw());
             map.resource(c"Output", between.as_ref().unwrap_or(&out.resource).as_raw());
             map.resource(c"Depth", depth.resource.as_raw());
             map.resource(c"MotionVectors", vectors.resource.as_raw());
-            map.resource(c"ExposureTexture", exposure.as_ref().map_or(std::ptr::null_mut(), |t| t.resource.as_raw()));
+            let raw_exposure = exposure.as_ref().map_or(std::ptr::null_mut(), |t| t.resource.as_raw());
+            map.resource(c"ExposureTexture", effective_exposure(f.auto_exposure, rays, raw_exposure, clean_in));
             let or_one = |v: f32| if v == 0.0 { 1.0 } else { v };
+            let mut eval_jitter = if clean_in { sanitize_jitter(jitter) } else { jitter };
+            if negate_jitter() {
+                eval_jitter = [-eval_jitter[0], -eval_jitter[1]];
+            }
+            let (mv_scale, pre_exposure, frame_ms) = if clean_in {
+                (
+                    sanitize_mv_scale([number(0x170), number(0x174)]),
+                    sanitize_pre_exposure(number(0x194)),
+                    sanitize_frame_ms(number(0x190)),
+                )
+            } else {
+                ([or_one(number(0x170)), or_one(number(0x174))], or_one(number(0x194)), number(0x190))
+            };
             for (name, value) in [
-                (c"Jitter.Offset.X", jitter[0]),
-                (c"Jitter.Offset.Y", jitter[1]),
-                (c"MV.Scale.X", or_one(number(0x170))),
-                (c"MV.Scale.Y", or_one(number(0x174))),
+                (c"Jitter.Offset.X", eval_jitter[0]),
+                (c"Jitter.Offset.Y", eval_jitter[1]),
+                (c"MV.Scale.X", mv_scale[0]),
+                (c"MV.Scale.Y", mv_scale[1]),
                 (c"Sharpness", 0.0),
-                (c"DLSS.Pre.Exposure", or_one(number(0x194))),
+                (c"DLSS.Pre.Exposure", pre_exposure),
                 (c"DLSS.Exposure.Scale", 1.0),
-                (c"FrameTimeDeltaInMsec", number(0x190)),
+                (c"FrameTimeDeltaInMsec", frame_ms),
             ] {
                 map.f32(name, value);
             }
-            map.i32(c"Reset", i32::from(reset || fresh));
+            map.i32(c"Reset", i32::from(reset || fresh || gap_reset));
             map.u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
             clock::part(if found.is_some() { "Ray Reconstruction" } else { "DLSS" });
+            // (Much was recorded since the first look.)
+            super::crash::here()?;
             // SAFETY: an open list of ours; the feature and the textures stay for as long as the card needs them.
             let said = unsafe { (ngx.evaluate)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
             if well(said) { Ok(()) } else { Err(format!("the library refuses a picture ({said:#x})")) }
@@ -840,10 +1067,11 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             if let Some(found) = &found {
                 let made = (|| {
                     let scale = [0x170, 0x174].map(|at| if number(at) == 0.0 { 1.0 } else { number(at) });
-                    let before = asked.before.take().filter(|_| !reset && asked.last == Some(true));
+                    let before = asked.before.take().filter(|_| !(reset || gap_reset) && asked.last == Some(true));
                     let (guides, motion) = rr::guides(&renderer.device, list, found, render, &rr::Before { view: before.as_ref(), scale })?;
                     if asked.rays.is_none() {
-                        asked.rays = Some(feature(ngx, asked.flags, list.as_raw(), most, output, auto_exposure, true, ITS_OWN)?);
+                        let rr_part = quality(most[0] as f32 / output[0].max(1) as f32);
+                        asked.rays = Some(feature(ngx, asked.flags, list.as_raw(), most, output, rr_part, auto_exposure, true, ITS_OWN, false)?);
                     }
                     let f = asked.rays.as_ref().ok_or("it is not made")?;
                     let map = Map(f.params as *mut Params);
@@ -863,12 +1091,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     map.pointer(c"ViewToClipMatrix", projection.as_ptr().cast());
                     let clean = if hdr && rr::raw() { rr::light(&renderer.device, list, &color, masks[0].as_deref(), render) } else { None };
                     map.resource(c"DLSS.Input.Bias.Current.Color.Mask", clean.as_ref().map_or(std::ptr::null_mut(), |c| c[1].as_raw()));
-                    make(f, asked.last != Some(true), clean.as_ref().map_or(&color.resource, |c| &c[0]))
+                    make(f, asked.last != Some(true), clean.as_ref().map_or(&color.resource, |c| &c[0]), true)
                 })();
                 match made {
                     Ok(()) => {
                         rr::made();
                         asked.last = Some(true);
+                        if clean_in {
+                            asked.last_dispatch = now;
+                        }
                         asked.missed = 0;
                         asked.before = found.exact.then_some(found.view);
                         let (since, pictures) = asked.steady.get_or_insert_with(|| (Instant::now(), 0));
@@ -900,10 +1131,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     Err(why) => once(&why),
                 }
             }
-            let of = (render, output, MODEL.load(Relaxed));
+            let of = (render, output, wished);
             let mut why = None;
             if asked.feature.is_none() && !rests(asked.refused, of, Instant::now()) {
-                match with_a_model(of.2, |model| feature(ngx, asked.flags, list.as_raw(), most, output, auto_exposure, false, model)) {
+                match with_a_model(of.2, |model| feature(ngx, asked.flags, list.as_raw(), most, output, part, auto_exposure, false, model, defaulted)) {
                     // (It stands for the model that was wished, or it would be made anew for each picture.)
                     Ok(f) => (asked.feature, asked.refused) = (Some(Feature { model: of.2, ..f }), None),
                     Err(refusal) => {
@@ -913,9 +1144,12 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 }
             }
             if let Some(f) = &asked.feature {
-                match make(f, asked.last != Some(false), &color.resource) {
+                match make(f, asked.last != Some(false), &color.resource, false) {
                     Ok(()) => {
                         asked.last = Some(false);
+                        if clean_in {
+                            asked.last_dispatch = now;
+                        }
                         if held(&MAKES_NONE).take().is_some() {
                             upscaler::tries_dlss_again();
                         }
@@ -1119,5 +1353,85 @@ mod tests {
         assert_eq!((query(std::ptr::null_mut(), desc.as_mut_ptr().cast()), count), (DONE, 32));
         desc[0] = 5;
         assert_eq!(query(std::ptr::null_mut(), desc.as_mut_ptr().cast()), UNKNOWN);
+    }
+
+    #[test]
+    fn card_and_mode_defaults_preserve_old_switch_and_keep_unmeasured_entries_unchanged() {
+        let parts = [5, 2, 1, 0, 3];
+        for tier in [DlssTier::Blackwell, DlssTier::Ada, DlssTier::AmpereDesktop, DlssTier::AmpereLight, DlssTier::Turing, DlssTier::Other] {
+            assert_eq!(parts.map(|q| default_preset_for_quality(q, tier, DefaultRule::Legacy)), [PRESET_K, PRESET_M, PRESET_M, PRESET_M, PRESET_M]);
+            assert_eq!(parts.map(|q| default_preset_for_quality(q, tier, DefaultRule::SdkPreset)), [PRESET_K, PRESET_K, PRESET_K, PRESET_M, PRESET_L]);
+        }
+        assert_eq!(parts.map(|q| default_preset_for_quality(q, DlssTier::Ada, DefaultRule::ByCard)), [PRESET_K, PRESET_K, PRESET_K, PRESET_M, PRESET_M]);
+        assert_eq!(parts.map(|q| default_preset_for_quality(q, DlssTier::Blackwell, DefaultRule::ByCard)), [PRESET_K, PRESET_M, PRESET_M, PRESET_M, PRESET_M]);
+        assert_eq!(parts.map(|q| default_preset_for_quality(q, DlssTier::Other, DefaultRule::ByCard)), [PRESET_K, PRESET_M, PRESET_M, PRESET_M, PRESET_M]);
+        assert_eq!(parts.map(|q| default_preset_for_quality(q, DlssTier::AmpereDesktop, DefaultRule::ByCard)), [PRESET_K; 5]);
+        assert_eq!(parts.map(|q| default_preset_for_quality(q, DlssTier::AmpereLight, DefaultRule::ByCard)), [PRESET_E; 5]);
+        assert_eq!(parts.map(|q| default_preset_for_quality(q, DlssTier::Turing, DefaultRule::ByCard)), [PRESET_E; 5]);
+        assert_eq!(resolve_default_rule(None, false), DefaultRule::Legacy);
+        assert_eq!(resolve_default_rule(None, true), DefaultRule::SdkPreset);
+        assert_eq!(resolve_default_rule(Some(OsStr::new("1")), false), DefaultRule::Measured);
+        assert_eq!(resolve_default_rule(Some(OsStr::new("all")), false), DefaultRule::ByCard);
+        assert_eq!(resolve_default_rule(Some(OsStr::new("0")), true), DefaultRule::Legacy);
+        assert_eq!(resolve_default_rule(Some(OsStr::new("off")), true), DefaultRule::Legacy);
+    }
+
+    /// DLSS is made anew where another model is wished than it was made for. By itself that is never so when only the size changes.
+    #[test]
+    fn a_size_that_wanders_over_a_step_wishes_for_the_same_model() {
+        let parts = [5, 2, 1, 0, 3];
+        for tier in [DlssTier::Blackwell, DlssTier::Ada, DlssTier::AmpereDesktop, DlssTier::AmpereLight, DlssTier::Turing, DlssTier::Other] {
+            assert_eq!(parts.map(|step| wished_of(OURS, step, tier, DefaultRule::Legacy)), [OURS; 5]);
+        }
+        // The library has the model for each step from the start, as 4.1.0 told it.
+        assert_eq!(parts.map(|step| hint(OURS, step)), [PRESET_K, PRESET_M, PRESET_M, PRESET_M, PRESET_M]);
+        // What the player chose is the same at each, and what it is left to choose itself.
+        for chosen in [PRESET_E, PRESET_K, ITS_OWN] {
+            assert_eq!(parts.map(|step| wished_of(chosen, step, DlssTier::Ada, DefaultRule::Legacy)), [chosen; 5]);
+            assert_eq!(parts.map(|step| hint(chosen, step)), [chosen; 5]);
+        }
+        // The other rules are as they were.
+        assert_eq!(parts.map(|step| wished_of(OURS, step, DlssTier::Ada, DefaultRule::Measured)), [PRESET_K, PRESET_K, PRESET_K, PRESET_M, PRESET_M]);
+    }
+
+    #[test]
+    fn only_an_rtx_40_at_quality_and_balanced_has_another_model_where_that_is_asked_for() {
+        let parts = [5, 2, 1, 0, 3];
+        assert_eq!(parts.map(|q| default_preset_for_quality(q, DlssTier::Ada, DefaultRule::Measured)), [PRESET_K, PRESET_K, PRESET_K, PRESET_M, PRESET_M]);
+        for tier in [DlssTier::Blackwell, DlssTier::AmpereDesktop, DlssTier::AmpereLight, DlssTier::Turing, DlssTier::Other] {
+            assert_eq!(parts.map(|q| default_preset_for_quality(q, tier, DefaultRule::Measured)), parts.map(|q| default_preset_for_quality(q, tier, DefaultRule::Legacy)));
+        }
+        // (The launcher's choice for an RTX 20 or 30 is only put aside where the switches ask for that.)
+        if ["XIAOHU_NATIVE_DLSS_MODEL_BY_CARD", "XIAOHU_NATIVE_DLSS_SDK_PRESET"].iter().all(|k| std::env::var_os(k).is_none()) {
+            assert!(!card_defaults_on());
+        }
+        // The sizes the engine asks for at 1920, 2560 and 3440 wide.
+        assert_eq!([1280.0 / 1920.0, 1704.0 / 2560.0, 1120.0 / 1920.0, 1488.0 / 2560.0, 1280.0 / 2560.0].map(quality), [2, 2, 1, 1, 0]);
+    }
+
+    #[test]
+    fn min_sr_phases_raises_dlaa_and_ultra_quality_to_sixteen() {
+        assert_eq!([2560, 1971, 1704, 1280].map(|render| phases_for(render, 2560, false, false)), [8, 14, 19, 32]);
+        assert_eq!([2560, 1971, 1704, 1280].map(|render| phases_for(render, 2560, false, true)), [16, 16, 19, 32]);
+        assert_eq!([2560, 1971, 1704, 853].map(|render| phases_for(render, 2560, true, true)), [32, 32, 32, 73]);
+    }
+
+    #[test]
+    fn clean_inputs_sanitizes_scalars_exposure_and_pause_gap() {
+        assert_eq!(sanitize_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+        assert_eq!(sanitize_jitter([-0.25, 0.375]), [-0.25, 0.375]);
+        assert_eq!(sanitize_mv_scale([0.0, f32::NAN]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([-1.0, -0.5]), [-1.0, -0.5]);
+        assert_eq!([sanitize_pre_exposure(0.0), sanitize_pre_exposure(-2.0), sanitize_pre_exposure(f32::NAN), sanitize_pre_exposure(2.5)], [1.0, 1.0, 1.0, 2.5]);
+        assert_eq!([sanitize_frame_ms(0.0), sanitize_frame_ms(-1.0), sanitize_frame_ms(f32::INFINITY), sanitize_frame_ms(11.1)], [16.667, 16.667, 16.667, 11.1]);
+        let ptr = 0x1000usize as *mut c_void;
+        assert_eq!(effective_exposure(true, false, ptr, false), ptr);
+        assert_eq!(effective_exposure(true, false, ptr, true), std::ptr::null_mut(), "auto-exposure SR drops conflicting texture");
+        assert_eq!(effective_exposure(true, true, ptr, true), ptr, "RR keeps exposure texture when auto-exposure flag is off");
+        assert_eq!(effective_exposure(false, false, ptr, true), ptr);
+        let t0 = Instant::now();
+        assert!(!history_gap_reset(None, t0));
+        assert!(!history_gap_reset(Some(t0), t0 + Duration::from_millis(500)));
+        assert!(history_gap_reset(Some(t0), t0 + Duration::from_millis(1001)));
     }
 }

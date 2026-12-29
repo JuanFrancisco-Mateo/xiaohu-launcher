@@ -7,7 +7,7 @@
 //! Nothing in the title takes another one while the game runs. The data hold
 //! five.
 //!
-//! Three switches, all off:
+//! Four switches, all off:
 //! - `XIAOHU_PRESET_LIST=1`: one log line with the keys. Reads only.
 //! - `XIAOHU_PRESET_DUMP=1`: every preset field by field, side by side, read
 //!   by the title's own function into blocks of ours ([`booting`]).
@@ -18,10 +18,17 @@
 //!   ones ([`SUN_SHADOWS_AT`]). What the title makes of the console itself
 //!   (memory pools, texture budgets) does not come from the preset and is not
 //!   touched. The layer's settings go over all this at the apply that follows.
+//! - `XIAOHU_PRESET_SETTINGS=1`: the picture settings of the preset taken go
+//!   in place of the player's own for that run (the files keep them, and the
+//!   settings of [`KEPT`] stay the player's). Only when the boot really took
+//!   another preset ([`took`]).
 
 use std::ops::Range;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use xiaohu_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target};
 
@@ -199,6 +206,49 @@ fn asked() -> &'static Asked {
 /// Whether the boot's choice is to be hooked at all.
 pub fn wanted() -> bool {
     asked().dump || asked().key.is_some()
+}
+
+/// Set once the boot really took another preset ([`booting`]).
+static TOOK: AtomicBool = AtomicBool::new(false);
+/// Set when [`merge`] kept the console's medium sun shadows instead of the
+/// preset's low ones ([`SUN_SHADOWS_AT`]).
+static KEPT_SUN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the boot really took another preset.
+pub fn took() -> bool {
+    TOOK.load(Acquire)
+}
+
+/// Whether `XIAOHU_PRESET_SETTINGS` (alias `VICTORY_PRESET_SETTINGS`) asks
+/// for the preset's own picture settings in place of the player's.
+pub fn settings_win() -> bool {
+    static WIN: OnceLock<bool> = OnceLock::new();
+    *WIN.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_PRESET_SETTINGS", "VICTORY_PRESET_SETTINGS"))
+}
+
+/// Whether a word of [`PICTURE`] is one the preset sets: all but [`KEPT`],
+/// and [`SUN_SHADOWS_AT`] when [`merge`] kept the console's medium shadows.
+fn sets(at: usize, kept_sun: bool) -> bool {
+    PICTURE.contains(&at)
+        && !(kept_sun && at == SUN_SHADOWS_AT)
+        && !KEPT.iter().any(|k| (k.0..k.0 + 4).contains(&at))
+}
+
+/// Whether the preset taken owns this setting this run, in place of whatever
+/// the player chose.
+pub(crate) fn covers(target: Target, took: bool, asked: bool, kept_sun: bool) -> bool {
+    took
+        && asked
+        && match target {
+            Target::Field { at, .. } => sets(at, kept_sun),
+            _ => false,
+        }
+}
+
+/// [`covers`] for this run. Short-circuits on [`took`] so runs without another
+/// preset never touch the environment.
+pub fn wins(target: Target) -> bool {
+    took() && covers(target, true, settings_win(), KEPT_SUN.load(Relaxed))
 }
 
 /// The menu's "Low": the title's own lighter preset.
@@ -430,12 +480,17 @@ pub unsafe fn booting(manager: usize, block: usize, own: impl FnOnce() -> u64, l
                 // SAFETY: the caller's block, writable and this thread's alone.
                 let bytes = unsafe { std::slice::from_raw_parts_mut(block as *mut u8, BLOCK_SIZE) };
                 let (changed, kept) = merge(bytes, preset.bytes());
+                KEPT_SUN.store(kept.contains(&"directional_shadow_quality"), Relaxed);
+                TOOK.store(true, Release);
                 tracing::info!(
                     "title presets: {} in place of {}: {changed} words of the picture part changed; kept from the console's where they differ: {}",
                     name(key),
                     name(taken),
                     if kept.is_empty() { "none".to_owned() } else { kept.join(", ") }
                 );
+                if settings_win() {
+                    tracing::info!("title presets: XIAOHU_PRESET_SETTINGS: the preset's picture settings go in place of the player's own this run");
+                }
             }
         },
     }
@@ -445,8 +500,8 @@ pub unsafe fn booting(manager: usize, block: usize, own: impl FnOnce() -> u64, l
 #[cfg(test)]
 mod tests {
     use super::{
-        BLOCK_SIZE, Block, Choice, GROUP, KEPT, KEY_AT, PICTURE, SETTINGS, SUN_SHADOWS_AT, TEXT, Target, choose, keys, merge,
-        name, parse_key, rows, word, word_text,
+        BLOCK_SIZE, Block, Choice, GROUP, KEPT, KEY_AT, PICTURE, SETTINGS, SUN_SHADOWS_AT, TEXT, Target, choose, covers, keys,
+        merge, name, parse_key, rows, word, word_text,
     };
 
     #[test]
@@ -564,6 +619,29 @@ mod tests {
         assert_eq!(word_text(u32::MAX), "-1");
         assert_eq!(word_text(0.5f32.to_bits()), "0.5");
         assert_eq!(word_text(0xCAFE_BABE), "0xcafebabe");
+    }
+
+    #[test]
+    fn a_preset_owns_the_picture_settings_but_not_the_kept_ones() {
+        use xiaohu_game::settings::Kind;
+        let field = |at| Target::Field { at, kind: Kind::U32 };
+        // Water quality and a word no option names: the player's own one stands down.
+        for at in [0x4DC, 0x470] {
+            assert!(covers(field(at), true, true, true), "+{at:#x}");
+            assert!(!covers(field(at), true, false, true), "+{at:#x}");
+            assert!(!covers(field(at), false, true, true), "+{at:#x}");
+        }
+        // Sun shadows stay the console's only where merge() kept medium (Series S), not on Series X.
+        assert!(!covers(field(SUN_SHADOWS_AT), true, true, true));
+        assert!(covers(field(SUN_SHADOWS_AT), true, true, false));
+        // Kept from the console's and the video part.
+        for at in [0x490, 0x4CC, 0x564, 0x594, 0x628, 0x654] {
+            assert!(!covers(field(at), true, true, false), "+{at:#x}");
+        }
+        assert!(!covers(Target::Reflex, true, true, false));
+        // Nothing took another preset in these tests.
+        assert!(!super::took());
+        assert!(!super::wins(field(0x4DC)));
     }
 
     #[test]

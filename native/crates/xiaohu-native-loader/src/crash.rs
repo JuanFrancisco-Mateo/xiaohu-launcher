@@ -1020,8 +1020,21 @@ fn module_of(address: usize) -> Option<String> {
     // SAFETY: `module` is a loaded module; the buffer length is passed.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
-    let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    behind(&path, address, module as usize)
+}
+
+/// How far `address` lies behind the beginning of the module of this path. (None where it lies before it, as Wine has been seen to answer: whoever
+/// writes a crash down must not fail over that.)
+fn behind(path: &str, address: usize, module: usize) -> Option<String> {
+    let name = path.rsplit('\\').next().unwrap_or(path);
+    Some(format!("{name}+{:#x}", address.checked_sub(module)?))
+}
+
+#[cfg(test)]
+#[test]
+fn an_address_before_its_module_is_only_a_number() {
+    assert_eq!(behind(r"C:\a folder\b.dll", 0x1_8000_1234, 0x1_8000_0000).as_deref(), Some("b.dll+0x1234"));
+    assert_eq!((behind("b.dll", 0x10, 0x10).as_deref(), behind("b.dll", 0xf, 0x10)), (Some("b.dll+0x0"), None));
 }
 
 /// What is at `address`, for an access violation there: nothing, memory

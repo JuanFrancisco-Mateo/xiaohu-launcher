@@ -5,6 +5,7 @@
 //! Together that can be more than the frame took, for many threads work on one; and what the engine itself was slow with is not in it: a long frame
 //! with next to nothing noted is the engine's (or Windows').
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -79,6 +80,49 @@ static LONGEST: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.l
 /// A frame of the world that takes longer than this has a line of its own.
 const FELT: Duration = Duration::from_millis(50);
 
+/// Extra log-only timings shown on `long frame` when `XIAOHU_NATIVE_PC_LONG_FRAME_MORE=1` (off by default).
+#[derive(Clone, Copy)]
+pub(super) enum Extra {
+    /// `CreateHeap` for file textures (`files_card`).
+    TexHeap,
+    /// Waiting for the window's lock in `Screen::show`.
+    ScreenLock,
+    /// Draining the window's queue (`Air::settle`: screenshots, resize, Streamline retire).
+    ScreenSettle,
+    /// Mapping and copying a screenshot readback buffer.
+    ShotMap,
+    /// Creating a frame generator feature (`screen_generated::Feature::new`).
+    Generator,
+}
+
+const EXTRA_NAMES: [&str; 5] = [
+    "creating texture heaps",
+    "waiting for the screen",
+    "draining the screen's queue",
+    "reading a screenshot back",
+    "making a frame generator",
+];
+
+static EXTRA_SPENT: [[AtomicU64; 2]; EXTRA_NAMES.len()] = [const { [const { AtomicU64::new(0) }; 2] }; EXTRA_NAMES.len()];
+static EXTRA_LONGEST: [AtomicU64; EXTRA_NAMES.len()] = [const { AtomicU64::new(0) }; EXTRA_NAMES.len()];
+
+/// `XIAOHU_NATIVE_PC_LONG_FRAME_MORE=1` (off by default): log extra hitch phases, per-kind sums, in-flight ticks, tick sleeps, and GPU list peaks on `long frame`.
+pub(super) fn more() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_LONG_FRAME_MORE"))
+}
+
+/// Records an extra log-only timing when [`more`] is enabled.
+pub(super) fn extra(kind: Extra, time: Duration) {
+    if !more() {
+        return;
+    }
+    EXTRA_LONGEST[kind as usize].fetch_max(time.as_nanos() as u64, Relaxed);
+    let [all, times] = &EXTRA_SPENT[kind as usize];
+    all.fetch_add(time.as_nanos() as u64, Relaxed);
+    times.fetch_add(1, Relaxed);
+}
+
 /// A frame may have been held up for so long.
 pub(crate) fn spent(on: On, time: Duration) {
     LONGEST[on as usize].fetch_max(time.as_nanos() as u64, Relaxed);
@@ -121,6 +165,7 @@ pub(super) fn is_over(began: Option<Instant>, says: impl FnOnce() -> String) {
 }
 
 type Sums = [[u64; 2]; NAMES.len()];
+type ExtraSums = [[u64; 2]; EXTRA_NAMES.len()];
 
 /// A frame that took long.
 struct Long {
@@ -135,6 +180,7 @@ struct Long {
 #[derive(Default)]
 pub(super) struct Slow {
     before: Sums,
+    extra_before: ExtraSums,
     longest: Vec<Long>,
 }
 
@@ -158,6 +204,19 @@ impl Slow {
             *new -= old;
         }
         self.before = now;
+        let more = more();
+        let (extra_longest, extra_of) = if more {
+            let el = EXTRA_LONGEST.each_ref().map(|n| Duration::from_nanos(n.swap(0, Relaxed)));
+            let en = EXTRA_SPENT.each_ref().map(|s| s.each_ref().map(|n| n.load(Relaxed)));
+            let mut eo = en;
+            for (new, old) in eo.iter_mut().flatten().zip(self.extra_before.iter().flatten()) {
+                *new -= old;
+            }
+            self.extra_before = en;
+            (el, eo)
+        } else {
+            ([Duration::ZERO; EXTRA_NAMES.len()], [[0; 2]; EXTRA_NAMES.len()])
+        };
         if !is_long(took, usual) {
             return None;
         }
@@ -166,7 +225,7 @@ impl Slow {
             self.longest.insert(at, Long { number, took, over: SystemTime::now(), of });
             self.longest.truncate(TOLD);
         }
-        (took > FELT).then(|| went_to(number, took, usual, &longest, &of))
+        (took > FELT).then(|| went_to(number, took, usual, &longest, &of, &extra_longest, &extra_of, more))
     }
 
     /// The longest since the last call, one a line.
@@ -177,13 +236,43 @@ impl Slow {
 
 /// What a long frame's time went to: of each kind the longest one, for those side by side do not add up, and how many there were. What is left when
 /// the usual time and the longest of all are taken away is the engine's own, the card's or Windows'.
-fn went_to(number: u64, took: Duration, usual: Duration, longest: &[Duration; NAMES.len()], of: &Sums) -> String {
-    let mut held: Vec<_> = longest.iter().zip(of).zip(NAMES).map(|((&time, &[_, n]), name)| (time, n, name)).filter(|h| h.0 >= LITTLE).collect();
+#[allow(clippy::too_many_arguments)]
+fn went_to(
+    number: u64,
+    took: Duration,
+    usual: Duration,
+    longest: &[Duration; NAMES.len()],
+    of: &Sums,
+    extra_longest: &[Duration; EXTRA_NAMES.len()],
+    extra_of: &ExtraSums,
+    more: bool,
+) -> String {
+    let mut held: Vec<(Duration, Duration, u64, &str)> = longest
+        .iter()
+        .zip(of)
+        .zip(NAMES)
+        .map(|((&time, &[sum, n]), name)| (time, Duration::from_nanos(sum), n, name))
+        .filter(|h| h.0 >= LITTLE || (more && h.2 > 1 && h.1 >= LITTLE))
+        .collect();
+    if more {
+        held.extend(
+            extra_longest
+                .iter()
+                .zip(extra_of)
+                .zip(EXTRA_NAMES)
+                .map(|((&time, &[sum, n]), name)| (time, Duration::from_nanos(sum), n, name))
+                .filter(|h| h.0 >= LITTLE || (h.2 > 1 && h.1 >= LITTLE)),
+        );
+    }
     held.sort_by_key(|h| std::cmp::Reverse(h.0));
     let left = took.saturating_sub(usual).saturating_sub(held.first().map_or(Duration::ZERO, |h| h.0));
     let mut line = format!("long frame {number}: {:.1} ms, usual {:.1}; the longest of each kind:", ms(took), ms(usual));
-    for (time, n, name) in &held {
-        let _ = write!(line, " {name} {:.1} ms ({n}),", ms(*time));
+    for (time, sum, n, name) in &held {
+        if more && *n > 1 && *sum > *time {
+            let _ = write!(line, " {name} {:.1}/{:.1} ms ({n}),", ms(*time), ms(*sum));
+        } else {
+            let _ = write!(line, " {name} {:.1} ms ({n}),", ms(*time));
+        }
     }
     let _ = write!(line, " unexplained {:.1} ms", ms(left));
     line
@@ -278,5 +367,25 @@ mod tests {
         // At many frames a second half as much again is still little.
         assert!(!is_long(ms(10), ms(5)) && is_long(ms(12), ms(5)));
         assert!(!is_long(ms(900), Duration::ZERO));
+    }
+
+    #[test]
+    fn long_frame_more_is_off_by_default_and_shows_sums_and_extra_kinds() {
+        let ms = Duration::from_millis;
+        if std::env::var_os("XIAOHU_NATIVE_PC_LONG_FRAME_MORE").is_none() {
+            assert!(!more());
+        }
+        let mut longest = [Duration::ZERO; NAMES.len()];
+        let mut of = [[0u64; 2]; NAMES.len()];
+        longest[On::Programs as usize] = ms(20);
+        of[On::Programs as usize] = [ms(120).as_nanos() as u64, 8];
+        let mut extra_longest = [Duration::ZERO; EXTRA_NAMES.len()];
+        let mut extra_of = [[0u64; 2]; EXTRA_NAMES.len()];
+        extra_longest[Extra::TexHeap as usize] = ms(95);
+        extra_of[Extra::TexHeap as usize] = [ms(95).as_nanos() as u64, 1];
+        let stock = went_to(9, ms(140), ms(15), &longest, &of, &extra_longest, &extra_of, false);
+        assert!(stock.contains("waiting for graphics programs 20.0 ms (8),") && !stock.contains("creating texture heaps"), "{stock}");
+        let detailed = went_to(9, ms(140), ms(15), &longest, &of, &extra_longest, &extra_of, true);
+        assert!(detailed.contains("creating texture heaps 95.0 ms (1),") && detailed.contains("waiting for graphics programs 20.0/120.0 ms (8),"), "{detailed}");
     }
 }

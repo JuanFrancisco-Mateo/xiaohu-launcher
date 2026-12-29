@@ -649,7 +649,7 @@ fn emit_ray_valid(
         valid = s.m.bin(c, Bin::And, valid, ordered);
     }
     if crate::emit::radeon::has(crate::emit::radeon::CURES) {
-        let sound = emit_ray_sound(s, c, origin, direction);
+        let sound = emit_ray_sound(s, c, origin, direction, clamped_tmin);
         valid = s.m.bin(c, Bin::And, valid, sound);
     }
     (valid, clamped_tmin)
@@ -657,8 +657,9 @@ fn emit_ray_valid(
 
 /// Whether no infinity is in where the ray starts and where it goes, and it goes somewhere (for a Radeon: D3D12 leaves any other undefined, the
 /// title makes some in the pass that sorts its reflection rays, and such cards stopped there). Told by the bits, without the signs: the largest
-/// of all six is below infinity's, and those of the direction are not all nought. The same as `shaders/replace/ray_sound.hlsli` of Classic.
-fn emit_ray_sound(s: &mut crate::emit::shader::Shader, c: usize, origin: [V; 3], direction: [V; 3]) -> V {
+/// of all six is below infinity's, and one of the direction's is a normal number: a card may take smaller ones (below 2^-126) for nought. The same as `shaders/replace/ray_sound.hlsli` of Classic.
+/// (With where it begins: one that begins at infinity would pass if it ended there too, as in `careful_rays.hlsli`.)
+fn emit_ray_sound(s: &mut crate::emit::shader::Shader, c: usize, origin: [V; 3], direction: [V; 3], tmin: V) -> V {
     let (i32t, no_sign) = (s.t.i32, s.m.i32(0x7FFF_FFFF));
     let [o, d] = [origin, direction].map(|v| {
         v.map(|v| {
@@ -666,16 +667,18 @@ fn emit_ray_sound(s: &mut crate::emit::shader::Shader, c: usize, origin: [V; 3],
             s.m.bin(c, Bin::And, bits, no_sign)
         })
     });
-    let mut largest = o[0];
-    for &size in o[1..].iter().chain(&d) {
+    let begins = s.m.cast(c, Cast::Bitcast, tmin, i32t);
+    let mut largest = s.m.bin(c, Bin::And, begins, no_sign);
+    for &size in o.iter().chain(&d) {
         // (UMax)
         largest = s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[largest, size]);
     }
     let either = s.m.bin(c, Bin::Or, d[0], d[1]);
     let any = s.m.bin(c, Bin::Or, either, d[2]);
-    let (infinity, nought) = (s.m.i32(f32::INFINITY.to_bits()), s.m.i32(0));
+    let (infinity, least) = (s.m.i32(f32::INFINITY.to_bits()), s.m.i32(f32::MIN_POSITIVE.to_bits()));
     let finite = s.m.cmp(c, pred::IULT, largest, infinity);
-    let moves = s.m.cmp(c, pred::NE, any, nought);
+    // (The bits of all three together are below its own only if each number is.)
+    let moves = s.m.cmp(c, pred::IUGE, any, least);
     s.m.bin(c, Bin::And, finite, moves)
 }
 

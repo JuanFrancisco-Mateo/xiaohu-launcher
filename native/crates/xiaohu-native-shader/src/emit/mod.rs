@@ -987,9 +987,9 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
 ///
-/// On an AMD card ([`set_radeon`]) no lane asks its quad: with that form its driver lost the card seconds into the world. Every lane goes on
-/// past the kill there and is left out where the program writes, so its neighbours keep what they sample with; on RX 6000 cards, where nobody
-/// has tried that, the killed ones leave at the kill, and so do those of a few programs ([`LEAVING`]) on the later ones.
+/// On an AMD card ([`set_radeon`]) no lane asks its quad: with that form its driver lost the card seconds into the world. The killed ones leave at the
+/// kill. That is what an RX 6700 XT ran with for 27,000 frames (29 Dec 2026). On an RX 9000 every lane goes on past the kill, left out where the program
+/// writes, so that its neighbours keep what they sample with (NOTICE#04): an RX 9060 XT ran so for 36,000 ([`radeon::KILLS`]).
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
@@ -997,9 +997,8 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let translated = || match radeon() {
-        Some(Radeon::Rdna2) => structure::without_live_quads(|| translate_structured(c, native, p)),
-        Some(Radeon::Later) if LEAVING.contains(&by_hash::hash(c)) || radeon::leaves_at_the_kill(by_hash::hash(c)) => structure::without_live_quads(|| translate_structured(c, native, p)),
-        Some(Radeon::Later) => lower::with_kills_going_on(|| translate_structured(c, native, p)),
+        Some(_) if radeon::kills_go_on(by_hash::hash(c)) => lower::with_kills_going_on(|| translate_structured(c, native, p)),
+        Some(_) => structure::without_live_quads(|| translate_structured(c, native, p)),
         None => translate_structured(c, native, p),
     };
     match translated() {
@@ -1012,7 +1011,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
 }
 
 /// Pixel programs with which AMD's later cards (RX 7000 and 9000) were lost while killed lanes went on in them. Our classic engine has them leave at
-/// the kill there too.
+/// the kill there too. (They count with [`radeon::KILLS`]: without it all leave.)
 const LEAVING: [u64; 4] = [
     // Eight textures, seen in NOTICE#04.
     0xc5d4_ff74_b695_d1f2,

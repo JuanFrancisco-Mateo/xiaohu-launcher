@@ -6,6 +6,8 @@ use crate::system::pieces;
 
 /// Room for builds to work in, at first. A build that needs more gets it.
 const BENCH: u64 = 32 << 20;
+/// The same with [`rays::small_bench`].
+const SMALL: u64 = 8 << 20;
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
@@ -160,6 +162,36 @@ impl Recorder {
                 r.rays.nothing
             }
         }
+    }
+
+    /// Whether a program of `plan` names a structure that was never built, on a card that must not begin a ray for it then
+    /// ([`Rays::waits_for_the_first_build`]). It is counted as in [`Self::structure_of`], which is not asked for it any more.
+    ///
+    /// # Safety
+    /// As [`Recorder::begin`]; the tables are up to date.
+    pub(super) unsafe fn asks_too_early(&mut self, n: usize, roots: &Roots, plan: &Plan) -> bool {
+        let r = self.shared();
+        if !r.rays.waits_for_the_first_build() {
+            return false;
+        }
+        for v in plan.stages.iter().flat_map(|stage| &stage.structures) {
+            let Some(i) = roots.table_at(v.slot) else { continue };
+            // SAFETY: the caller's.
+            let Some(at) = (unsafe { self.structure_named(n, i, v.entry) }) else { continue };
+            if matches!(r.rays.at(at), Some((_, None))) {
+                r.rays.counts.early.fetch_add(1, Relaxed);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        "PC renderer: {} is left out, for the structure for rays at {at:#x} was not built yet; so is every pass before a first build \
+                         (XIAOHU_NATIVE_RADEON_UNBUILT=0: they run)",
+                        self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default()
+                    );
+                });
+                return true;
+            }
+        }
+        false
     }
 
     /// The address in the record there, whether something is built at it or not.
@@ -431,21 +463,33 @@ impl Recorder {
 
     /// Sees to it that the bench has room for a build. (`to`: what is built there twice is built one after the other.)
     unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64) -> Result<(), String> {
+        let (small, needs) = (rays::small_bench(), bytes);
         let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
+        if small {
+            let counts = &self.shared().rays.counts;
+            counts.bench_most.fetch_max(needs, Relaxed);
+            counts.bench_full.fetch_add(u64::from(full && !batch.builds.is_empty()), Relaxed);
+        }
         if full || batch.builds.iter().any(|b| b.to == to) {
             // SAFETY: the caller's.
             unsafe { self.finish(batch) };
         }
         if self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
             let r = self.shared();
-            let bytes = bytes.next_power_of_two().max(BENCH);
-            let buffer = rays::own_buffer(&r.device, bytes)?;
+            let bytes = bench_of(needs, small);
+            let began = Instant::now();
+            // (A structure of the game's files is built once: where there is no memory just now, some is waited for. Large ones were rare, small ones grow in play.)
+            let buffer = if small { crate::render::promise::again_in_words(|| rays::own_buffer(&r.device, bytes), || ()) } else { rays::own_buffer(&r.device, bytes) }?;
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
             let counts = &r.rays.counts;
             counts.bench_bytes.fetch_add(bytes, Relaxed);
             if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
                 counts.bench_bytes.fetch_sub(old.bytes, Relaxed);
+                if small {
+                    counts.bench_grew.fetch_add(1, Relaxed);
+                    tracing::info!("PC renderer: a build for rays needs {} KiB: its buffer grows from {} to {} MiB, in {:.2} ms", needs >> 10, old.bytes >> 20, bytes >> 20, began.elapsed().as_secs_f32() * 1e3);
+                }
                 r.rays.no_longer(old.buffer);
             } else {
                 counts.benches.fetch_add(1, Relaxed);
@@ -549,6 +593,21 @@ impl Recorder {
         self.tracker.memory();
         self.worked = true;
     }
+}
+
+/// How large a buffer is that is made for a build of `needs` bytes. (Twice as large each time, and it stays so: a recorder makes a few in a whole run.)
+fn bench_of(needs: u64, small: bool) -> u64 {
+    needs.next_power_of_two().max(if small { SMALL } else { BENCH })
+}
+
+#[cfg(test)]
+#[test]
+fn a_bench_begins_as_large_as_it_is_told_to_and_holds_every_build() {
+    if std::env::var_os("XIAOHU_NATIVE_RAY_BENCH_SMALL").is_none() {
+        assert!(rays::small_bench());
+    }
+    assert_eq!([0, 1 << 20, 32 << 20, (32 << 20) + 1].map(|needs| bench_of(needs, false) >> 20), [32, 32, 32, 64]);
+    assert_eq!([0, 1 << 20, 8 << 20, (8 << 20) + 1, 20 << 20, 40 << 20].map(|needs| bench_of(needs, true) >> 20), [8, 8, 8, 16, 32, 64]);
 }
 
 /// (The least a packed buffer is, for a source that says nothing.)

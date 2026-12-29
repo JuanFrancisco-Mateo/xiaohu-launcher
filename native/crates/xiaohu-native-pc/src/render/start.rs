@@ -98,7 +98,11 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
         };
         // (A process that only compiles may have other company than the game, and it is the game that has to read right.)
         let anew: Option<sampler_places::Anew> = if prepare::only_compiles().is_none() { Some(&mut anew) } else { None };
-        sampler_places::hold(device, queue, folder, anew)?;
+        // (AMD's driver has no such table: a sampler of a program stands in what it compiled. The question wants to the last bit what an NVIDIA card
+        // reads, and with a wrong answer nothing at all would be kept.)
+        if !super::card::is_amds() || std::env::var("XIAOHU_NATIVE_SAMPLER_PLACES").is_ok_and(|v| v.trim() == "1") {
+            sampler_places::hold(device, queue, folder, anew)?;
+        }
         all.ok_or_else(|| "they are open no more".to_owned())
     });
     let compiled = compiled.map_err(say).ok();
@@ -128,7 +132,10 @@ fn begun_anew(folder: &Path, head: [u8; HEAD]) -> Result<Compiled, String> {
 
 /// The pipelines this driver's compiler crashes on, as far as that is known. The log names them.
 pub(super) fn broken(device: &ID3D12Device, folder: Option<&Path>) -> Option<Broken> {
-    let broken = Broken::open(folder?, &compiled::card(device).ok()?);
+    let mut broken = Broken::open(folder?, &compiled::card(device).ok()?);
+    if super::filling::amds_compiler() {
+        broken = broken.after_play();
+    }
     broken.say();
     Some(broken)
 }
@@ -147,6 +154,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
     let device = device.clone();
     let folder = folder(places);
+    super::work::start(&device);
     prepare::before_play(&device, places);
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
     super::rr::made::if_wanted(&places.programs.with_file_name("render.raw.pack"));
@@ -159,7 +167,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let most = std::env::var("XIAOHU_NATIVE_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let threads = pipeline_threads(std::env::var("XIAOHU_NATIVE_PC_PIPELINE_THREADS").ok().as_deref(), xiaohu_native_core::processors::usable());
     tracing::info!("PC renderer: {threads} threads make pipelines (XIAOHU_NATIVE_PC_PIPELINE_THREADS=auto: by the processors)");
-    let pipelines = Pipelines::with(&device, pack.clone(), threads, compiled)?.at_most(most).without(broken(&device, folder.as_deref())).guarded(without_it);
+    let pipelines = Pipelines::with(&device, pack.clone(), super::filling::threads_in_play(threads), compiled)?.at_most(most).without(broken(&device, folder.as_deref()).map(|broken| if super::filling::amds_compiler() { broken.in_play() } else { broken })).guarded(without_it);
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
     let tables = Arc::new(space.near(TABLES)?);
@@ -294,9 +302,12 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                  disk and {more} find no room",
                 before.len()
             );
-            match driver::wake(&device) {
-                Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
-                Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
+            // (Not AMD's: this thread is none of those a crash of its may cost.)
+            if !super::filling::amds_compiler() {
+                match driver::wake(&device) {
+                    Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
+                    Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
+                }
             }
             // (What a draw asked for meanwhile is waited for with them.)
             while r.programs.waiting() > 0 && began.elapsed() < Duration::from_secs(300) {
@@ -305,7 +316,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             tracing::info!("PC renderer: what was to be made ahead is there {:.1} s after it was begun; {} still wait", began.elapsed().as_secs_f64(), r.programs.waiting());
             let new = r.programs.keep(&own);
             if new > 0 {
-                tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
+                let done = if super::filling::amds_compiler() { "wait to be compiled" } else { "are compiled and kept" };
+                tracing::info!("PC renderer: {new} pipelines the last runs met {done}");
             }
             // (By now the engine has made most of its pipelines, and all when it draws the world: then the rest is known by name.)
             let mut mirrors = r.programs.mirrors(&before, crate::system::ram::now());

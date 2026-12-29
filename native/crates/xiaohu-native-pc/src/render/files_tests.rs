@@ -1100,3 +1100,27 @@ fn a_wait_for_the_books_is_told_of() {
         assert!(waits.join().unwrap() >= 30_000_000);
     });
 }
+
+#[test]
+fn heap_mend_is_off_by_default_and_evicts_before_compaction_deadlock() {
+    const MIB: u64 = 1 << 20;
+    if std::env::var_os("XIAOHU_NATIVE_PC_FILES_HEAP_MEND").is_none() {
+        assert!(!heap_mend());
+    }
+    // Measured state before a 227 ms CreateHeap stall on a 12 GB card: free 826 MiB < 1024 MiB reserve, 231 MiB spare holes < 5052/8 compaction floor.
+    let (budget, used, heaps, spare, kept) = (10_788 * MIB, 9_962 * MIB, 5_052 * MIB, 231 * MIB, 3_879 * MIB);
+    let stock = trim_limit(budget, used, heaps, spare, kept, 0, 0, 0, false);
+    assert!(stock > kept, "stock lets kept stay untouched while below reserve: {stock}");
+    let mended = trim_limit(budget, used, heaps, spare, kept, 0, 0, 0, true);
+    assert!(mended < kept, "mended evicts kept to open holes and wake compaction: {mended}");
+    let evicted = kept - mended;
+    assert!(spare + evicted >= heaps / 8, "new spare crosses compaction threshold");
+    // Stability on the next trim tick before compaction returns any heap: kept+spare is invariant so nothing more evicts.
+    let next = trim_limit(budget, used, heaps, spare + evicted, mended, 0, 0, 0, true);
+    assert_eq!(next, mended);
+    // When `unseen::left_free` is active (`eased = more + heaps / 8`), `heaps / 8` is not counted twice.
+    let eased = 608 * MIB + heaps / 8;
+    assert_eq!(trim_limit(budget, used, heaps, spare, kept, eased, 0, 0, true), trim_limit(budget, used, heaps, spare, kept, eased, 0, 0, false));
+    // With ample free VRAM nothing is evicted.
+    assert!(trim_limit(budget, 7_000 * MIB, heaps, spare, kept, 0, 0, 0, true) > kept);
+}

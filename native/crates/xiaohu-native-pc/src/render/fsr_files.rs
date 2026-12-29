@@ -1,7 +1,8 @@
 //! Where AMD's files for FSR are looked for, which the player has: this program brings none.
 //!
 //! In this order: the folder `XIAOHU_NATIVE_FSR_PATH` names, which the launcher sets to the one its `Get-AMD-FSR.cmd` fills; `fsr` beside this program; `fsr`
-//! beside `xiaohu-native.exe`, which is one folder above `native`, where it puts this program. The first with what it takes is it. Nothing is fetched here.
+//! beside `xiaohu-native.exe`, which is one folder above `native`, where it puts this program; and, for a start without the launcher, the folder
+//! `Get-AMD-FSR.cmd` fills in the Xiaohu folder, which is two above that. The first with what it takes is it. Nothing is fetched here.
 use std::path::{Path, PathBuf};
 
 use super::{LIBRARY, UPSCALER};
@@ -35,11 +36,25 @@ pub(in super::super) fn home() -> Option<PathBuf> {
 
 pub(super) fn places() -> Vec<Place> {
     let program = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
-    all(of("XIAOHU_NATIVE_FSR_PATH"), program.as_deref())
+    let mut all = all(of("XIAOHU_NATIVE_FSR_PATH"), program.as_deref());
+    // (With an NVIDIA card only what the launcher names counts, and the folders beside the programs, as ever.)
+    if super::super::card::is_nvidias() {
+        all.retain(|place| place.what != FETCHED);
+    }
+    all
 }
 
+const FETCHED: &str = "from Get-AMD-FSR.cmd";
+
 fn all(named: Option<PathBuf>, program: Option<&Path>) -> Vec<Place> {
-    beside(Place { what: "XIAOHU_NATIVE_FSR_PATH", folder: named, files: &USED }, "fsr", program)
+    let mut all = beside(Place { what: "XIAOHU_NATIVE_FSR_PATH", folder: named, files: &USED }, "fsr", program);
+    // (`<Xiaohu>\target\native\native`.)
+    let is = |folder: &Path, name: &str| folder.file_name().is_some_and(|is| is.eq_ignore_ascii_case(name));
+    let above = program.filter(|p| is(p, "native")).and_then(Path::parent).filter(|p| is(p, "native")).and_then(Path::parent).filter(|p| is(p, "target"));
+    if let Some(xiaohu) = above.and_then(Path::parent) {
+        all.push(Place { what: FETCHED, folder: Some(xiaohu.join(r"amd-sdk\FidelityFX\bin")), files: &USED });
+    }
+    all
 }
 
 /// The folder that is `named`, those called `folder` beside the program and beside `xiaohu-native.exe`.
@@ -115,6 +130,13 @@ mod tests {
         // Only `native` has xiaohu-native.exe above it.
         assert_eq!(all(None, Some(&root)).len(), 2);
         assert_eq!(all(None, Some(&program)).len(), 3);
+        // In a Xiaohu folder the one `Get-AMD-FSR.cmd` fills, last.
+        let xiaohu = root.join("a folder");
+        let program = xiaohu.join(r"target\native\native");
+        let fetched = xiaohu.join(r"amd-sdk\FidelityFX\bin");
+        put(&fetched, &USED);
+        assert_eq!(all(None, Some(&program)).len(), 4);
+        assert_eq!(first(&all(None, Some(&program))), Ok((fetched, String::new())));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

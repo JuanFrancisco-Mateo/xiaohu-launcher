@@ -7,6 +7,7 @@ cbuffer cb : register(b0) {
     uint2 from;    // the part of the picture the engine drew
     uint2 to;      // how large it is to be
     float2 jitter; // where in its pixels the engine drew this frame
+    uint finite_only; // non-zero: treat +Inf and NaN as 0 so bloom never washes the frame white
 };
 Texture2D in_texture : register(t0);
 RWTexture2D<float4> out_texture : register(u0);
@@ -30,7 +31,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 all = 0.0, least = 3.4e38, most = 0.0;
     for (int y = 0; y < 4; y++) {
         for (int x = 0; x < 4; x++) {
-            float3 c = max(load(int2(first) + int2(x - 1, y - 1)), 0.0);
+            float3 raw = load(int2(first) + int2(x - 1, y - 1));
+            if (finite_only != 0u) {
+                raw = select(isfinite(raw), raw, 0.0);
+            }
+            float3 c = max(raw, 0.0);
             all += c * (across[x] * down[y]);
             if ((x == 1 || x == 2) && (y == 1 || y == 2)) {
                 least = min(least, c);

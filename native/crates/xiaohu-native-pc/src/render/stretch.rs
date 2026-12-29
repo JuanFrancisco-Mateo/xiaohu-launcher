@@ -3,7 +3,7 @@
 //! With Ray Reconstruction on, the engine now and then draws a picture that lacks something it needs. DLSS alone can make such a picture, but
 //! has to be made first, which takes up to half a gigabyte at 3840x2160. On a card that was nearly full, one such picture took a second. So the
 //! first few in a row are made like this. So is every one that DLSS refuses: else the screen would keep the picture before.
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -20,17 +20,23 @@ pub(super) fn wanted(missed: u32) -> bool {
 const PROGRAM: &[u8] = include_bytes!("../../shaders/stretch.dxil");
 static PASS: Mutex<Option<Pass>> = Mutex::new(None);
 
+/// What is no number, or endless, is black in a stretched picture: one such texel made the whole frame white. (`XIAOHU_NATIVE_STRETCH_FINITE=0`: it stays.)
+fn finite_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(test) || crate::system::ram::on("XIAOHU_NATIVE_STRETCH_FINITE"))
+}
+
 /// Records it: the first `from` pixels of `color`, which is at home before and after, drawn `jitter` beside their middles, over the first `to` pixels
 /// of `into`, which programs write.
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: Seen, from: [u32; 2], into: Seen, to: [u32; 2], jitter: [f32; 2]) -> Result<(), String> {
     let mut pass = PASS.lock().unwrap_or_else(|e| e.into_inner());
     if pass.is_none() {
-        *pass = Some(Pass::new(device, PROGRAM, 6, 1, 1)?);
+        *pass = Some(Pass::new(device, PROGRAM, 7, 1, 1)?);
         tracing::info!("upscaler: a picture is only stretched: DLSS refused it, or Ray Reconstruction lacks something for it (up to {FEW} of those in a row, without a DLSS of their own)");
     }
     let pass = pass.as_mut().ok_or("no program for it")?;
     turn(list, color.0, Is::Home, Is::Read);
-    pass.run(device, list, &[from[0], from[1], to[0], to[1], jitter[0].to_bits(), jitter[1].to_bits()], &[Some(color)], &[into], to.map(|s| s.div_ceil(8)));
+    pass.run(device, list, &[from[0], from[1], to[0], to[1], jitter[0].to_bits(), jitter[1].to_bits(), u32::from(finite_only())], &[Some(color)], &[into], to.map(|s| s.div_ceil(8)));
     turn(list, color.0, Is::Read, Is::Home);
     Ok(())
 }

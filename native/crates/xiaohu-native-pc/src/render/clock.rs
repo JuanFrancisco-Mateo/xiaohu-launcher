@@ -1,9 +1,11 @@
 //! The card's time of our lists, by what they do (`XIAOHU_NATIVE_PC_RENDER_TIMES`: 1 by programs of dispatches and by targets of draws, 2 by programs of
-//! draws too). `XIAOHU_NATIVE_PC_RENDER_TIMES_NAMED=<n>`: so many kinds are named.
+//! draws too, 3 by pass: engine render phase, target shape, and work kind).
+//! `XIAOHU_NATIVE_PC_RENDER_TIMES_NAMED=<n>`: so many kinds are named.
 //!
 //! Without the variable a few frames in some minutes are looked at ([`EVERY`], [`LOOKED_AT`]), and the log has a line of each time: a player's frames that
 //! take longer after an hour can be held against those before. A few are looked at as well once frames stay slow ([`SLOW`]): a PC with half a frame a
 //! second never came to the next time. Between them there are no timestamps. (`XIAOHU_NATIVE_PC_RENDER_TIMES=0`: none at all.)
+//! For a record of the run ([`super::record`]) more frames are looked at, more often, and draws by their programs ([`ForRecord`]).
 //!
 //! A list takes a timestamp of the card's wherever the kind of its work changes, and one at its end. When the card is through with it
 //! ([`super::submit`] knows), the time between two of them is added to what the work was. Nothing waits for a timestamp. Work of two kinds that
@@ -30,6 +32,8 @@ const LISTS: usize = 2048;
 const EXAMPLES: usize = 4;
 /// Kinds a report names, on the graphics queue and on the compute queue.
 const NAMED: [usize; 2] = [36, 14];
+/// Kinds a pass report (`XIAOHU_NATIVE_PC_RENDER_TIMES=3`) names by default.
+const NAMED_PASS: [usize; 2] = [128, 48];
 
 /// Without the variable: from so many frames so many are looked at, and the line comes so many later, when the card is through with them. (Lists are
 /// recorded ahead of the frame that ends, so of the first and the last one only a part is: with more of them that matters less.)
@@ -46,6 +50,12 @@ const REST: Duration = Duration::from_secs(300);
 const MARKS_THEN: usize = 1024;
 const LISTS_THEN: usize = 512;
 const NAMED_THEN: [usize; 2] = [16, 6];
+/// The same three for a record, and which frames it looks at: so many, first so long after the world was there, then as often as this. (A list that draws
+/// the world changes its program some thousand times.)
+const OF_RECORD: (usize, usize, [usize; 2]) = (4096, 512, [60, 30]);
+const LOOKED_AT_FOR_RECORD: u64 = 32;
+const FIRST_FOR_RECORD: Duration = Duration::from_secs(30);
+const EVERY_FOR_RECORD: Duration = Duration::from_secs(120);
 
 /// The end of a list: what goes back to its layout between lists.
 pub(crate) const HOME: u64 = 1;
@@ -64,6 +74,8 @@ pub(crate) struct Clock {
     marks: usize,
     lists: usize,
     named: [usize; 2],
+    /// Mode 3 (`XIAOHU_NATIVE_PC_RENDER_TIMES=3`): group by pass and show command counts.
+    by_pass: bool,
     /// Ticks of a millisecond.
     rate: f64,
     sums: Mutex<Sums>,
@@ -75,8 +87,8 @@ pub(crate) struct Clock {
 struct Sums {
     frames: u64,
     queues: [Queue; 2],
-    /// Ticks and stretches of a kind, by queue.
-    kinds: HashMap<(usize, u64), (u64, u64)>,
+    /// Ticks, stretches and calls of a kind, by queue.
+    kinds: HashMap<(usize, u64), (u64, u64, u64)>,
     /// Lists beyond [`LISTS`].
     without: u64,
 }
@@ -94,7 +106,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Clock {
-    fn new(device: &ID3D12Device, (marks_of, lists, named): (usize, usize, [usize; 2])) -> Result<Clock, String> {
+    fn new(device: &ID3D12Device, (marks_of, lists, named): (usize, usize, [usize; 2]), by_pass: bool) -> Result<Clock, String> {
         let count = (marks_of * lists) as u32;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
         let desc = super::space::buffer_desc(u64::from(count) * 8, D3D12_RESOURCE_FLAG_NONE);
@@ -112,18 +124,25 @@ impl Clock {
             let (heap, answers) = (marks.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
             let mut seen = std::ptr::null_mut();
             answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
-            Ok(Clock { heap, answers, seen: seen as usize, marks: marks_of, lists, named, rate, sums: Mutex::default(), names: Mutex::default() })
+            Ok(Clock { heap, answers, seen: seen as usize, marks: marks_of, lists, named, by_pass, rate, sums: Mutex::default(), names: Mutex::default() })
         }
     }
 
     /// What is recorded from here on is work of this kind; `name` says what that is, the first time.
     pub(crate) fn mark(&self, open: &mut Open, kind: u64, name: impl FnOnce() -> String) {
-        if open.number >= self.lists || open.marks.len() >= self.marks - 1 || open.marks.last() == Some(&kind) {
+        if open.number >= self.lists {
+            return;
+        }
+        if open.marks.last() == Some(&kind) || open.marks.len() >= self.marks - 1 {
+            if let Some(last) = open.calls.last_mut() {
+                *last = last.saturating_add(1);
+            }
             return;
         }
         // SAFETY: a list that is open; a place of its own in the heap.
         unsafe { open.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, (open.number * self.marks + open.marks.len()) as u32) };
         open.marks.push(kind);
+        open.calls.push(1);
         lock(&self.names).entry(kind).or_insert_with(name);
     }
 
@@ -142,7 +161,7 @@ impl Clock {
     }
 
     /// The card is through with list `number`, which ran on `queue` behind those that were told of before.
-    pub(crate) fn landed(&self, queue: usize, number: usize, marks: &[u64]) {
+    pub(crate) fn landed(&self, queue: usize, number: usize, marks: &[u64], calls: &[u32]) {
         let mut s = lock(&self.sums);
         if number >= self.lists || marks.is_empty() {
             s.without += 1;
@@ -154,6 +173,7 @@ impl Clock {
             let k = s.kinds.entry((queue, kind)).or_default();
             k.0 += at[i + 1].saturating_sub(at[i]);
             k.1 += 1;
+            k.2 += u64::from(calls.get(i).copied().unwrap_or(1));
         }
         let q = &mut s.queues[queue];
         let (from, to) = (at[0], at[marks.len()]);
@@ -191,7 +211,7 @@ impl Clock {
         let ms = |ticks: u64| ticks as f64 / self.rate / frames;
         let mut text = format!("the card's time per frame over {} frames ({} lists had no clock):", s.frames, s.without);
         for (n, q) in s.queues.iter().enumerate() {
-            let mut kinds: Vec<(u64, u64, u64)> = s.kinds.iter().filter(|((of, _), _)| *of == n).map(|((_, k), (t, c))| (*t, *c, *k)).collect();
+            let mut kinds: Vec<(u64, u64, u64, u64)> = s.kinds.iter().filter(|((of, _), _)| *of == n).map(|((_, k), (t, s, c))| (*t, *s, *c, *k)).collect();
             kinds.sort_by_key(|k| std::cmp::Reverse(k.0));
             let shown = kinds.len().min(self.named[n]);
             text.push_str(&format!(
@@ -203,9 +223,13 @@ impl Clock {
                 ms(kinds[shown..].iter().map(|k| k.0).sum()),
                 kinds.len() - shown,
             ));
-            for (ticks, count, kind) in &kinds[..shown] {
+            for (ticks, stretches, calls, kind) in &kinds[..shown] {
                 let name = names.get(kind).map_or("?", |n| n.as_str());
-                text.push_str(&format!(" | {:.3} ms ({:.1}x) {name}", ms(*ticks), *count as f64 / frames));
+                if self.by_pass {
+                    text.push_str(&format!(" | {:.3} ms ({:.1}x, {:.0} cmds) {name}", ms(*ticks), *stretches as f64 / frames, *calls as f64 / frames));
+                } else {
+                    text.push_str(&format!(" | {:.3} ms ({:.1}x) {name}", ms(*ticks), *stretches as f64 / frames));
+                }
             }
             text.push(';');
         }
@@ -223,7 +247,7 @@ fn by_purpose(s: &Sums, names: &HashMap<u64, String>, ms: impl Fn(u64) -> f64) -
     let mut text = String::from("what the card's time per frame went to:");
     for (n, queue) in ["graphics", "compute"].iter().enumerate() {
         let mut all: HashMap<&str, HashMap<&str, u64>> = HashMap::new();
-        for ((_, kind), (ticks, _)) in s.kinds.iter().filter(|((of, _), _)| *of == n) {
+        for ((_, kind), (ticks, _, _)) in s.kinds.iter().filter(|((of, _), _)| *of == n) {
             let (what, which) = super::purpose::of_work(names.get(kind).map_or("?", |n| n.as_str()));
             *all.entry(what).or_default().entry(which).or_default() += ticks;
         }
@@ -252,22 +276,38 @@ static CLOCK: OnceLock<Option<Clock>> = OnceLock::new();
 static ON: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    static OWN: RefCell<Option<(&'static Clock, Open)>> = const { RefCell::new(None) };
+    static OWN: RefCell<Option<(Option<&'static Clock>, Open)>> = const { RefCell::new(None) };
 }
 
 /// Runs `f`, which records a list of our own into `open`: what it does counts by its parts ([`part`]).
 pub(crate) fn parts(clock: Option<&'static Clock>, open: &mut Open, f: impl FnOnce()) {
-    let Some(clock) = clock else { return f() };
-    let lent = Open { list: open.list.clone(), number: open.number, name: open.name, marks: std::mem::take(&mut open.marks), crumbs: Vec::new() };
+    if clock.is_none() && !super::crash::ours() {
+        return f();
+    }
+    let lent = Open { list: open.list.clone(), number: open.number, name: open.name, marks: std::mem::take(&mut open.marks), calls: std::mem::take(&mut open.calls), crumbs: std::mem::take(&mut open.crumbs) };
+    /// (Also when `f` panics: what is recorded after that does not belong to this list.)
+    struct Over;
+    impl Drop for Over {
+        fn drop(&mut self) {
+            OWN.take();
+        }
+    }
     OWN.set(Some((clock, lent)));
+    let _over = Over;
     f();
-    open.marks = OWN.take().map_or_else(Vec::new, |(_, lent)| lent.marks);
+    (open.marks, open.calls, open.crumbs) = OWN.take().map_or_else(Default::default, |(_, lent)| (lent.marks, lent.calls, lent.crumbs));
 }
 
 /// What this thread records from here on into a list of our own is this part of it. (Anywhere else it says nothing.)
 pub(crate) fn part(name: &'static str) {
     OWN.with_borrow_mut(|own| {
-        if let Some((clock, open)) = own {
+        if let Some((_, open)) = own
+            && super::crash::ours()
+        {
+            let list = open.list.clone();
+            super::crash::mark(open, &list, format!("our own: {name}"));
+        }
+        if let Some((Some(clock), open)) = own {
             let kind = name.bytes().fold(0xcbf2_9ce4_8422_2325, |sum: u64, b| (sum ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
             clock.mark(open, kind, || format!("our own: {name}"));
         }
@@ -284,18 +324,32 @@ pub(crate) fn wanted() -> u32 {
     variable().unwrap_or(0)
 }
 
+/// Whether draws are told apart by their programs, not by their targets alone.
+pub(crate) fn by_program() -> bool {
+    wanted() > 1 || variable().is_none() && super::record::on()
+}
+
+/// `XIAOHU_NATIVE_PC_RENDER_TIMES=3`: group draws and dispatches by pass (phase, target shape, sub-pass).
+#[inline]
+pub(crate) fn by_pass() -> bool {
+    wanted() == 3
+}
+
 /// Starts the clock, for all frames or for a few of them.
 pub(crate) fn start(device: &ID3D12Device) {
     CLOCK.get_or_init(|| {
+        let by_pass = wanted() == 3;
         let size = match variable() {
+            None if super::record::on() => OF_RECORD,
             None => (MARKS_THEN, LISTS_THEN, NAMED_THEN),
             Some(0) => return None,
             Some(_) => {
                 let named = std::env::var("XIAOHU_NATIVE_PC_RENDER_TIMES_NAMED").ok().and_then(|n| n.trim().parse().ok());
-                (MARKS, LISTS, named.map_or(NAMED, |n| [n; 2]))
+                let default = if by_pass { NAMED_PASS } else { NAMED };
+                (MARKS, LISTS, named.map_or(default, |n| [n; 2]))
             }
         };
-        let clock = Clock::new(device, size).inspect_err(|why| tracing::warn!(why, "PC renderer: no clock of the card's")).ok()?;
+        let clock = Clock::new(device, size, by_pass).inspect_err(|why| tracing::warn!(why, "PC renderer: no clock of the card's")).ok()?;
         ON.store(wanted() > 0, Relaxed);
         Some(clock)
     });
@@ -313,6 +367,7 @@ fn there() -> Option<&'static Clock> {
 
 /// The list is closed next. (The frames that are looked at may be over since it was begun.)
 pub(crate) fn closes(open: &mut Open) {
+    super::crash::closes(open);
     if !open.marks.is_empty()
         && let Some(clock) = there()
     {
@@ -322,11 +377,11 @@ pub(crate) fn closes(open: &mut Open) {
 
 /// See [`Clock::landed`].
 #[inline]
-pub(crate) fn landed(queue: usize, number: usize, marks: &[u64]) {
+pub(crate) fn landed(queue: usize, number: usize, marks: &[u64], calls: &[u32]) {
     if (!marks.is_empty() || wanted() > 0)
         && let Some(clock) = there()
     {
-        clock.landed(queue, number, marks);
+        clock.landed(queue, number, marks, calls);
     }
 }
 
@@ -383,15 +438,52 @@ impl Looks {
     }
 }
 
+/// Which frames are looked at for a record.
+struct ForRecord {
+    frame: u64,
+    from: Option<u64>,
+    /// When the next look begins; none: the world is not there yet.
+    next: Option<Instant>,
+}
+
+impl ForRecord {
+    const NEW: ForRecord = ForRecord { frame: 0, from: None, next: None };
+
+    /// A frame is over; `world`: the game's world was drawn by now.
+    fn then(&mut self, now: Instant, world: bool) -> Then {
+        let frame = self.frame;
+        self.frame += 1;
+        if let Some(from) = self.from {
+            return match frame - from {
+                n if n <= LOOKED_AT_FOR_RECORD => Then::Seen(n == LOOKED_AT_FOR_RECORD),
+                n if n < LOOKED_AT_FOR_RECORD + LATER => Then::Nothing,
+                _ => {
+                    self.from = None;
+                    Then::Says
+                }
+            };
+        }
+        if !world || now < *self.next.get_or_insert(now + FIRST_FOR_RECORD) {
+            return Then::Nothing;
+        }
+        self.next = Some(now + EVERY_FOR_RECORD);
+        self.from = Some(frame);
+        Then::Begins
+    }
+}
+
 /// A frame is over. Lines for the log, if frames were looked at and the card is through with them.
 pub(crate) fn frame() -> Option<[String; 2]> {
     static LOOKS: Mutex<(Looks, Option<Instant>)> = Mutex::new((Looks::NEW, None));
+    static OF_THE_RECORD: Mutex<ForRecord> = Mutex::new(ForRecord::NEW);
     let clock = there()?;
     if wanted() > 0 {
         clock.frame();
         return None;
     }
-    let then = {
+    let then = if super::record::on() {
+        lock(&OF_THE_RECORD).then(Instant::now(), super::frames::world_drawn())
+    } else {
         let (looks, before) = &mut *lock(&LOOKS);
         let now = Instant::now();
         looks.then(before.replace(now).map_or(Duration::ZERO, |before| now - before))
@@ -405,7 +497,13 @@ pub(crate) fn frame() -> Option<[String; 2]> {
                 ON.store(false, Relaxed);
             }
         }
-        Then::Says => return Some(clock.brief()),
+        Then::Says => {
+            let lines = clock.brief();
+            if super::record::on() {
+                super::record::line("times", super::record::said!("{} marks; {}", if super::crash::is_full() { "many" } else { "few" }, super::record::listed(&lines[0])));
+            }
+            return Some(lines);
+        }
     }
     None
 }
@@ -421,14 +519,15 @@ mod tests {
     #[test]
     fn a_list_says_how_long_the_card_took_for_each_kind_of_work() {
         let Some(gpu) = Gpu::get() else { return };
-        let clock = Clock::new(&gpu.device, (MARKS, LISTS, NAMED)).expect("a clock");
+        let clock = Clock::new(&gpu.device, (MARKS, LISTS, NAMED), false).expect("a clock");
         let bytes = 32 << 20;
         let made = |n: u8| super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes, [D3D12_RESOURCE_FLAG_NONE; 2][usize::from(n)]);
         let (from, to) = (made(0), made(1));
         for number in [3usize, 7] {
             let mut marks = Vec::new();
+            let mut calls = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() };
+                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), calls: Vec::new(), crumbs: Vec::new() };
                 clock.mark(&mut open, 11, || "a large copy".into());
                 // SAFETY: buffers of this size; nobody else uses them.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };
@@ -438,16 +537,17 @@ mod tests {
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, 256) };
                 clock.close(&mut open);
                 marks = open.marks;
+                calls = open.calls;
             });
             assert_eq!(marks, [11, 12]);
-            clock.landed(0, number, &marks);
+            clock.landed(0, number, &marks, &calls);
         }
-        clock.landed(1, LISTS, &[11]);
+        clock.landed(1, LISTS, &[11], &[1]);
         (0..2).for_each(|_| clock.frame());
         {
             let s = lock(&clock.sums);
             let (large, small, q) = (s.kinds[&(0, 11)], s.kinds[&(0, 12)], s.queues[0]);
-            assert_eq!((large.1, small.1, q.lists, s.without), (2, 2, 2, 1));
+            assert_eq!((large.1, large.2, small.1, small.2, q.lists, s.without), (2, 4, 2, 2, 2, 1));
             assert!(large.0 > small.0, "{large:?} {small:?}");
             assert!(q.busy >= large.0 && q.busy <= q.last - q.first, "{} of {}", q.busy, q.last - q.first);
         }
@@ -468,8 +568,8 @@ mod tests {
         let mut names = HashMap::from([(1, "cs=01 CS_FinalGather_0".to_owned()), (2, "cs=02 CS_IrradianceCache_Shade".to_owned()), (3, "our own: DLSS".to_owned())]);
         names.extend((10..16).map(|n| (n, format!("cs={n} CS_Bloom{n}"))));
         let mut s = Sums::default();
-        s.kinds.extend([((0, 1), (500, 1)), ((0, 2), (1500, 2)), ((0, 3), (700, 1)), ((1, 1), (40, 1)), ((0, 99), (10, 1))]);
-        s.kinds.extend((10..16).map(|n| ((0, n), (n, 1))));
+        s.kinds.extend([((0, 1), (500, 1, 1)), ((0, 2), (1500, 2, 2)), ((0, 3), (700, 1, 1)), ((1, 1), (40, 1, 1)), ((0, 99), (10, 1, 1))]);
+        s.kinds.extend((10..16).map(|n| ((0, n), (n, 1, 1))));
         assert_eq!(by_purpose(&s, &names, |ticks| ticks as f64 / 100.0), concat!(
             "what the card's time per frame went to: on the graphics queue | light around 20.00 ms (CS_IrradianceCache_Shade 15.00, CS_FinalGather_0 5.00)",
             " | upscaler 7.00 ms (DLSS 7.00) | after the picture 0.75 ms (CS_Bloom15 0.15, CS_Bloom14 0.14, CS_Bloom13 0.13, CS_Bloom12 0.12, 2 more)",
@@ -487,6 +587,19 @@ mod tests {
             std::iter::once((from, Then::Begins)).chain(seen).chain([(from + LOOKED_AT + LATER, Then::Says)])
         };
         assert_eq!(all, one(EVERY).chain(one(2 * EVERY)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_record_looks_at_frames_of_the_world_alone_and_again_after_a_while() {
+        let (mut looks, began) = (ForRecord::NEW, Instant::now());
+        let mut at = |second: u64, world: bool| looks.then(began + Duration::from_secs(second), world);
+        assert!((0..100).all(|s| at(s, false) == Then::Nothing));
+        assert!((100..130).all(|s| at(s, true) == Then::Nothing));
+        assert_eq!(at(130, true), Then::Begins);
+        let rest: Vec<Then> = (0..LOOKED_AT_FOR_RECORD + LATER).map(|_| at(131, true)).collect();
+        assert_eq!(rest.iter().filter(|t| **t == Then::Seen(false)).count() as u64, LOOKED_AT_FOR_RECORD - 1);
+        assert_eq!((rest[LOOKED_AT_FOR_RECORD as usize - 1], *rest.last().unwrap()), (Then::Seen(true), Then::Says));
+        assert_eq!((at(249, true), at(250, true)), (Then::Nothing, Then::Begins));
     }
 
     #[test]
@@ -516,18 +629,18 @@ mod tests {
     #[test]
     fn the_small_clock_keeps_to_its_room() {
         let Some(gpu) = Gpu::get() else { return };
-        let clock = Clock::new(&gpu.device, (4, 8, [1, 1])).expect("a clock");
+        let clock = Clock::new(&gpu.device, (4, 8, [1, 1]), false).expect("a clock");
         let mut all = Vec::new();
         for (number, kinds) in [(0usize, 0u64), (7, 9), (8, 2)] {
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() };
+                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), calls: Vec::new(), crumbs: Vec::new() };
                 (0..kinds).for_each(|kind| clock.mark(&mut open, kind, || format!("kind {kind}")));
                 clock.close(&mut open);
-                all.push((number, open.marks));
+                all.push((number, open.marks, open.calls));
             });
         }
-        assert_eq!(all, [(0, vec![]), (7, vec![0, 1, 2]), (8, vec![])]);
-        all.iter().filter(|(_, marks)| !marks.is_empty()).for_each(|(number, marks)| clock.landed(0, *number, marks));
+        assert_eq!(all, [(0, vec![], vec![]), (7, vec![0, 1, 2], vec![1, 1, 7]), (8, vec![], vec![])]);
+        all.iter().filter(|(_, marks, _)| !marks.is_empty()).for_each(|(number, marks, calls)| clock.landed(0, *number, marks, calls));
         clock.frame();
         let [line, _] = clock.brief();
         assert!(line.contains("in 2 kinds more than these") && line.contains("kind "), "{line}");
@@ -540,15 +653,16 @@ mod tests {
     #[ignore = "a measurement"]
     fn what_marks_cost() {
         let Some(gpu) = Gpu::get() else { return };
-        let clock = Clock::new(&gpu.device, (8192, 4, NAMED)).expect("a clock");
+        let clock = Clock::new(&gpu.device, (8192, 4, NAMED), false).expect("a clock");
         let made = || super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 1 << 20, D3D12_RESOURCE_FLAG_NONE);
         let (from, to) = (made(), made());
         let mut took = [Vec::new(), Vec::new()];
         for round in 0..40 {
             let with = round % 2;
             let mut marks = Vec::new();
+            let mut calls = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number: with, name: 0, marks: Vec::new(), crumbs: Vec::new() };
+                let mut open = Open { list: list.cast().unwrap(), number: with, name: 0, marks: Vec::new(), calls: Vec::new(), crumbs: Vec::new() };
                 clock.mark(&mut open, 1000, String::new);
                 for i in 0..4000u64 {
                     if with == 1 {
@@ -559,8 +673,9 @@ mod tests {
                 }
                 clock.close(&mut open);
                 marks = open.marks;
+                calls = open.calls;
             });
-            clock.landed(with, with, &marks);
+            clock.landed(with, with, &marks, &calls);
             let q = std::mem::take(&mut *lock(&clock.sums)).queues[with];
             took[with].push(q.busy as f64 / clock.rate);
         }
@@ -571,15 +686,17 @@ mod tests {
     #[test]
     fn a_list_as_long_as_the_longest_has_a_time_for_every_kind() {
         let Some(gpu) = Gpu::get() else { return };
-        let clock = Clock::new(&gpu.device, (MARKS, 8, NAMED)).expect("a clock");
+        let clock = Clock::new(&gpu.device, (MARKS, 8, NAMED), false).expect("a clock");
         let mut marks = Vec::new();
+        let mut calls = Vec::new();
         gpu.run(|list| {
-            let mut open = Open { list: list.cast().unwrap(), number: 1, name: 0, marks: Vec::new(), crumbs: Vec::new() };
+            let mut open = Open { list: list.cast().unwrap(), number: 1, name: 0, marks: Vec::new(), calls: Vec::new(), crumbs: Vec::new() };
             (0..900).for_each(|kind| clock.mark(&mut open, kind, || "one of many".into()));
             clock.close(&mut open);
             marks = open.marks;
+            calls = open.calls;
         });
-        clock.landed(0, 1, &marks);
+        clock.landed(0, 1, &marks, &calls);
         assert_eq!((marks.len(), lock(&clock.sums).kinds.len()), (900, 900));
         assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
     }
@@ -587,10 +704,10 @@ mod tests {
     #[test]
     fn a_list_of_our_own_says_what_its_parts_are() {
         let Some(gpu) = Gpu::get() else { return };
-        let clock: &'static Clock = Box::leak(Box::new(Clock::new(&gpu.device, (MARKS, 8, NAMED)).expect("a clock")));
+        let clock: &'static Clock = Box::leak(Box::new(Clock::new(&gpu.device, (MARKS, 8, NAMED), false).expect("a clock")));
         let mut marks = Vec::new();
         gpu.run(|list| {
-            let mut open = Open { list: list.cast().unwrap(), number: 5, name: 0, marks: Vec::new(), crumbs: Vec::new() };
+            let mut open = Open { list: list.cast().unwrap(), number: 5, name: 0, marks: Vec::new(), calls: Vec::new(), crumbs: Vec::new() };
             clock.mark(&mut open, ASIDE, || "lists of our own".into());
             parts(Some(clock), &mut open, || ["one", "another", "another"].into_iter().for_each(part));
             part("nobody's");
@@ -603,5 +720,20 @@ mod tests {
         assert_eq!(names.len(), 3);
         drop(names);
         assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+    }
+
+    #[test]
+    fn pass_labels_roll_up_into_purposes() {
+        let names = HashMap::from([
+            (1, "pass [g-buffer, opaque | 6RT+D 1704x960 | vehicles]".to_owned()),
+            (2, "pass [cascade shadows 2 | 0RT+D 1024x1024 | shadows]".to_owned()),
+            (3, "pass [lighting | cs | gi/probes]".to_owned()),
+        ]);
+        let mut s = Sums::default();
+        s.kinds.extend([((0, 1), (420, 3, 180)), ((0, 2), (250, 1, 95)), ((0, 3), (900, 2, 42))]);
+        let line = by_purpose(&s, &names, |ticks| ticks as f64 / 100.0);
+        assert!(line.contains("light around 9.00 ms (lighting | cs | gi/probes 9.00)"), "{line}");
+        assert!(line.contains("things 4.20 ms (g-buffer, opaque | 6RT+D 1704x960 | vehicles 4.20)"), "{line}");
+        assert!(line.contains("shadows 2.50 ms (cascade shadows 2 | 0RT+D 1024x1024 | shadows 2.50)"), "{line}");
     }
 }

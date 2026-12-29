@@ -847,6 +847,17 @@ struct Had {
     bars: bool,
 }
 
+/// Where more pictures were wanted than it says it makes, and the lesser number is refused too, what was wanted is remembered, so it is not asked for again
+/// with every present. `XIAOHU_NATIVE_SL_REFUSED_ONCE=0`: the lesser number is.
+fn refused_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::system::ram::on("XIAOHU_NATIVE_SL_REFUSED_ONCE"))
+}
+
+fn refused_wanted(asked: u32, clamped: u32, once: bool) -> u32 {
+    if once { asked } else { clamped }
+}
+
 /// The most pictures to a frame it says it makes on this card, or took (nought: not asked yet), and what was wanted when that turned out to be less.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Most {
@@ -855,6 +866,13 @@ struct Most {
 }
 
 impl Most {
+    /// It named more and then refused them, but makes one: that is the most for whoever goes by it too ([`most`]), such as the limit by the screen.
+    /// `wanted`: [`refused_wanted`].
+    fn is_one(wanted: u32) -> Most {
+        MOST.store(1, Relaxed);
+        Most { number: 1, wanted }
+    }
+
     /// Whether it is asked before `count` is wanted of it: the first time, and each time the player picks another number than the one it did not go to.
     /// (Its answer was once kept for the whole run. A mod that lifts the limit may be late, and then 2x stayed until the next start.)
     fn is_open(&mut self, count: u32) -> bool {
@@ -1212,7 +1230,7 @@ impl State {
             tracing::warn!("Streamline: {}x is refused ({}), 2x is tried", count + 1, abi::result_name(code));
             (made, code) = (1, self.set(f, 1, retain, size));
             if fine(code) {
-                self.most = Most { number: 1, wanted: count };
+                self.most = Most::is_one(refused_wanted(self.asked, count, refused_once()));
             }
         }
         if lets_go {

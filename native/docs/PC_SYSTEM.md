@@ -73,7 +73,7 @@ Whoever has it open just then is waited for, up to three seconds; if it cannot b
 written (`xiaohu-native-core/src/classic.rs`). `shared/classic-settings.txt` says for every row of Classic's where it goes here and by which word; the
 launcher reads the same table. The order: a variable `XIAOHU_NATIVE_...`; what was changed in this program's menu, which goes to its own files;
 `victory-settings.txt`; Classic's `settings.ini`; the launcher's Play page; what Classic does by itself where this program would do something else (ray
-tracing on with an RTX 50 alone, the first film left out once there is a save, no sharpening, no trigger effects). So `default` in this file means "as in
+tracing on with an RTX 50 alone, the first film left out once there is a save). So `default` in this file means "as in
 Classic", and `own` means the game's (or ours) whatever Classic has. Words nobody knows are left out and named in the log.
 
 | Variable | |
@@ -161,9 +161,9 @@ None changes what happens while the game's code goes well.
 |---|---|---|
 | `XIAOHU_NATIVE_SCRIPT_RATE` | on | without a limit for the frame rate scripts are told 1,000 frames a second and wait too long; they are told 60 (`+0x3E87E6E`) |
 | `XIAOHU_NATIVE_HAIR_SUN_SHADOWS` | on | hair with the sun behind it glows through at the light quality the game starts with (`+0x3B10A5`). On in Classic, too |
-| `XIAOHU_NATIVE_CULL_AREA` | on | flowers beside the player are gone for single frames: the far corners of the area for near things are worked out in 64 bits (`+0x55CA220`, eight calls a frame). Asked for in Classic |
+| `XIAOHU_NATIVE_CULL_AREA` | off | flowers beside the player are gone for single frames: the far corners of the area for near things are worked out in 64 bits (`+0x55CA220`, eight calls a frame). Asked for in Classic |
 | `XIAOHU_NATIVE_WATER_GLASS` | on | windows are black when they are seen from under water (`+0x205046`). Asked for in Classic |
-| `XIAOHU_NATIVE_FIRST_MOVE` | off | a thing just made counts as moved from the middle of the map, and its shadow with ray tracing is dots (`+0x8FBD8`). On in Classic |
+| `XIAOHU_NATIVE_FIRST_MOVE` | on | a thing just made counts as moved from the middle of the map, and its shadow with ray tracing is dots (`+0x8FBD8`). On in Classic |
 | `XIAOHU_NATIVE_PHONE_LIGHT` | off | the eye forgets the light it had got used to when the phone is opened or closed (`+0x3C23680`, `+0x3C35F40`). Asked for in Classic, too |
 
 For AMD's cards there is `XIAOHU_NATIVE_PC_PIECES_STAY=<MiB>` (`1`: all; off by itself; `system/pieces.rs`): so much of the game's memory stays in reach of the card
@@ -183,7 +183,7 @@ Slow cores beside fast ones do not count for that, but they do for how many thre
 | `ray_rest` | `XIAOHU_NATIVE_PC_RAY_REST` | on | without ray tracing the engine does not prepare its scene for the rays in every frame |
 | `ray_ahead` | `XIAOHU_NATIVE_PC_RAY_AHEAD` | off | with it, what the engine goes through for the rays is fetched into the cache before |
 | `wakes` | `XIAOHU_NATIVE_PC_WAKES` | no | a worker on its way to sleep is woken without a call into the system, and looks into both pools before it sleeps |
-| `few_look` | `XIAOHU_NATIVE_PC_FEW_LOOK` | off, for few cores | one worker for each four fast processors, not all thirteen, looks on for a job before it sleeps, and for 15 us, not 30 (the log's lines "jobs:" have both) |
+| `few_look` | `XIAOHU_NATIVE_PC_FEW_LOOK` | on with four threads or fewer, else off, for few cores | one worker for each four fast processors, not all thirteen, looks on for a job before it sleeps, and for 15 us, not 30 (the log's lines "jobs:" have both) |
 | `keep_yield` | `XIAOHU_NATIVE_PC_KEEP_YIELD` | off | two threads the frame waits for do not give their processor away in the middle of it |
 | `queue_turn` | `XIAOHU_NATIVE_PC_QUEUE_TURN` | off | who waits for his turn in one of the engine's queues lets the thread run that he waits for |
 | `scribe` | `XIAOHU_NATIVE_PC_SCRIBE` | off | a second thread makes the driver's calls of long recording jobs (`render/scribe.rs`) |
@@ -450,8 +450,9 @@ The player can have it begin again as it is, or with another profile (`system::a
 If the card stops answering, what is known of it is written down and the game ends (`render/crash.rs`). The game's own reporter of crashes would send
 them away; it is kept and never called.
 
-A crash is written down first; then the same is done as far as it goes, by a thread of its own that is waited for four seconds: whoever crashed may hold
-what the others need. When the game has made no progress for half a minute, a thread of the engine's ends it by a crash on purpose (it writes to address
+A crash is written down first (`crashes.log`); then the same is done as far as it goes, the saves before all else, and only then the log hears what is
+known of it. Another thread does all this and is waited for a few seconds each time, for whoever crashed may hold what is needed; it is there from the
+start on, as a new thread comes to nothing while somebody has the lock of Windows' loader. When the game has made no progress for half a minute, a thread of the engine's ends it by a crash on purpose (it writes to address
 nought at `+0x23CF683`, or without that routine at `+0x2215C35` or `+0x2215DA9`). Of such a crash the log says how far the card has come with what each
 queue was given, and where every thread is, a line to each stack (`xiaohu_native_loader::dump_stacks`).
 

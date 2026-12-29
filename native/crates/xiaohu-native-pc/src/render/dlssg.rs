@@ -142,7 +142,7 @@ pub(super) struct Feature {
 
 impl Drop for Feature {
     fn drop(&mut self) {
-        let Some(ngx) = NGX.get() else { return };
+        let Some(ngx) = NGX.get().filter(|_| !super::crash::is_gone()) else { return };
         let _one = held(&ONE);
         // SAFETY: made by the library for us; no list uses it any more.
         unsafe {
@@ -155,6 +155,7 @@ impl Drop for Feature {
 impl Feature {
     /// `list` is open.
     pub(super) fn new(list: &ID3D12GraphicsCommandList7, of: For) -> Result<Feature, String> {
+        super::crash::here()?;
         let ngx = NGX.get().ok_or("the driver's part is not there")?;
         let _one = held(&ONE);
         let mut params = std::ptr::null_mut();
@@ -386,6 +387,7 @@ impl Work<'_> {
     /// `list` is open; all textures lie for it as the library wants them (what it reads for shaders to read, what it writes for them to write), and
     /// live, as does the feature, until the list has run.
     pub(super) unsafe fn record(&self, list: &ID3D12GraphicsCommandList7) -> Result<(), String> {
+        super::crash::here()?;
         let ngx = NGX.get().ok_or("the driver's part is not there")?;
         let map = Map(self.feature.params as *mut Params);
         let (said, view) = (&self.inputs.said, self.view);

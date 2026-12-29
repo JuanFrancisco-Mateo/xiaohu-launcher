@@ -210,6 +210,7 @@ fn renew(s: &mut State) {
         o.title = o.def.choices.iter().find(|c| c.text == is.usual).map(|c| c.value).or_else(|| is.usual.parse().ok());
         o.env = is.fixed.as_ref().map(|(value, _)| (value.clone(), parse(o.def, value).flatten().map_or(0.0, |i| o.def.choices[i].value)));
     }
+    fits::refresh_fg_tip(s);
 }
 
 /// The language Windows has, in the menu's file: with nothing there Classic's would count.
@@ -310,6 +311,25 @@ fn of_classic(key: &str) -> Option<String> {
     let value = classic.menu(key)?;
     let less = (key == "console" && classic.is_by_mode(key)).then(|| crate::settings::console_instead(value, *CARD.get_or_init(crate::render::card_memory_to_be)));
     Some(less.flatten().unwrap_or(value).to_owned())
+}
+
+/// Start-time notice when the active settings exceed the card's video memory budget.
+pub(crate) fn memory_notice() -> Option<(String, String)> {
+    state().as_ref().and_then(fits::start_notice)
+}
+
+/// Cached locale key of the single best non-FG memory fix for `render::guard` (lock-free).
+pub(crate) fn fg_memory_tip() -> Option<&'static str> {
+    fits::fg_tip_key()
+}
+
+/// Refreshes the cached best-fix tip without blocking if F1 is busy.
+pub(crate) fn refresh_fg_memory_tip() {
+    if let Ok(guard) = STATE.try_lock()
+        && let Some(s) = guard.as_ref()
+    {
+        fits::refresh_fg_tip(s);
+    }
 }
 
 /// Whether the menu's own files know this row and this value of it.

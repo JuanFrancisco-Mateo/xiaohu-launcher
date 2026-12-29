@@ -66,6 +66,8 @@ thread_local! {
     static TOOK: Cell<Option<Took>> = const { Cell::new(None) };
     /// How long the one it records usually takes (microseconds; nought: it records none that was in the ring).
     static TAKES: Cell<u32> = const { Cell::new(0) };
+    /// The render phase this thread is recording right now.
+    static PHASE: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 /// The frames since the last line in the log.
@@ -78,10 +80,17 @@ struct Tally {
     rest: u64,
     /// How often each kind was the last one done.
     last: [u32; KINDS],
+    /// Of the frames with lighting, how many there were; all together: what their jobs took, when the last of the others was done, and by how much sooner the
+    /// frame could have been done had the lighting been two jobs ([`sooner`]). And in how many that is half a millisecond or more.
+    lit: u32,
+    work: u64,
+    others: u64,
+    sooner: u64,
+    much: u32,
 }
 
 impl Tally {
-    const NONE: Tally = Tally { frames: 0, jobs: 0, done: [0; 600], rest: 0, last: [0; KINDS] };
+    const NONE: Tally = Tally { frames: 0, jobs: 0, done: [0; 600], rest: 0, last: [0; KINDS], lit: 0, work: 0, others: 0, sooner: 0, much: 0 };
 
     /// So many of a hundred frames were done after so many milliseconds.
     fn within(&self, of_hundred: u32) -> f32 {
@@ -97,6 +106,8 @@ impl Tally {
 
 struct State {
     ring: &'static PhaseRing,
+    /// Offset of the phase number inside the engine's invoke record ([`xiaohu_native_game::hooks::RenderPhases::id`]).
+    id: usize,
     names: &'static [(u32, &'static str)],
     /// The engine's function that locks the ring, and its count of recording threads.
     lock: usize,
@@ -110,6 +121,12 @@ struct State {
     began: AtomicU64,
     jobs: AtomicU32,
     last: AtomicU32,
+    /// The lighting's kind, and of the frame under way: when it began and when it was done, when the last of the others was, and what all of them took
+    /// (microseconds). Only for the log.
+    lighting: Option<usize>,
+    lit: [AtomicU32; 2],
+    others: AtomicU32,
+    work: AtomicU32,
     /// How many threads are in a job they took ahead of its turn.
     ahead: AtomicU32,
     tally: Mutex<Tally>,
@@ -140,6 +157,13 @@ fn choice(waits: &[Waits], threads: u32) -> usize {
         }
     }
     chosen.0
+}
+
+/// By how much sooner a frame would be done at the most if its lighting, which `began` and was `done` then, were two halves side by side: no sooner than one
+/// half, than the last of the others as they were (`others`), and than the threads could do all of the work were none ever idle (`share`).
+fn sooner([began, done]: [u32; 2], others: u32, share: u32) -> u32 {
+    let half = began + done.saturating_sub(began) / 2;
+    done.saturating_sub(half.max(others).max(share))
 }
 
 /// From when on a job can begin, after one that was thought to at `before` was taken at `taken` and began at `began`. If its thread stood in between it could
@@ -216,9 +240,10 @@ fn raise(rank: THREAD_PRIORITY) -> Option<i32> {
 }
 
 impl State {
-    fn new(ring: &'static PhaseRing, names: &'static [(u32, &'static str)], lock: usize, threads: usize, on: bool) -> State {
+    fn new(ring: &'static PhaseRing, id: usize, names: &'static [(u32, &'static str)], lock: usize, threads: usize, on: bool) -> State {
         State {
             ring,
+            id,
             names,
             lock,
             threads,
@@ -228,6 +253,10 @@ impl State {
             began: AtomicU64::new(0),
             jobs: AtomicU32::new(0),
             last: AtomicU32::new(0),
+            lighting: names.iter().find(|(_, name)| *name == "lighting").map(|(id, _)| *id as usize),
+            lit: [const { AtomicU32::new(0) }; 2],
+            others: AtomicU32::new(0),
+            work: AtomicU32::new(0),
             ahead: AtomicU32::new(0),
             tally: Mutex::new(Tally::NONE),
         }
@@ -246,6 +275,7 @@ impl State {
     fn begins(&self) {
         let now = self.clock();
         let (before, last, jobs) = (self.began.swap(now, Relaxed), self.last.swap(0, Relaxed), self.jobs.swap(0, Relaxed));
+        let (lit, others, work) = (self.lit.each_ref().map(|at| at.swap(0, Relaxed)), self.others.swap(0, Relaxed), self.work.swap(0, Relaxed));
         let done = last / 256;
         // (Not what lies between two worlds.)
         if done == 0 || now - before > 1_000_000 {
@@ -258,6 +288,16 @@ impl State {
         t.done[slot] += 1;
         t.rest += (now - before).saturating_sub(u64::from(done));
         t.last[last as usize % 256] += 1;
+        if lit[1] != 0 {
+            // SAFETY: the engine's count of its recording threads, which is there as long as it is.
+            let threads = unsafe { (self.threads as *const u32).read_volatile() }.max(1);
+            let sooner = sooner(lit, others, work / threads);
+            t.lit += 1;
+            t.work += u64::from(work);
+            t.others += u64::from(others);
+            t.sooner += u64::from(sooner);
+            t.much += u32::from(sooner >= 500);
+        }
     }
 
     /// A thread has locked the ring at `ring` to take a job: puts the one it is to take in front. That one, unless there is none.
@@ -326,6 +366,13 @@ impl State {
         // (Two threads with jobs of the same kind may lose one of two readings: it is an average of many.)
         kind.takes.store(average(kind.takes.load(Relaxed), ended.saturating_sub(began).max(1)), Relaxed);
         self.last.fetch_max(ended.min(u32::MAX / 256) * 256 + took.kind as u32, Relaxed);
+        self.work.fetch_add(ended.saturating_sub(began), Relaxed);
+        if self.lighting == Some(took.kind) {
+            self.lit[0].store(began, Relaxed);
+            self.lit[1].store(ended, Relaxed);
+        } else {
+            self.others.fetch_max(ended, Relaxed);
+        }
         if took.ahead {
             self.ahead.fetch_sub(1, Relaxed);
         }
@@ -360,13 +407,47 @@ impl State {
             t.rest as f64 / 1000.0 / f64::from(t.frames),
             last.join(", "),
             long.join(", "),
-        ))
+        ) + &if t.lit == 0 {
+            String::new()
+        } else {
+            let each = |all: u64| all as f64 / 1000.0 / f64::from(t.lit);
+            format!(
+                "; the jobs took {:.1} ms a frame together, all but the lighting were done after {:.1}; with the lighting in two halves a frame would be done {:.2} ms sooner at \
+                 the most, half a millisecond and more in {:.0} %",
+                each(t.work),
+                each(t.others),
+                each(t.sooner),
+                f64::from(t.much) * 100.0 / f64::from(t.lit)
+            )
+        })
     }
 }
 
 /// How the recording of the frames since the last time went, for the log.
 pub(crate) fn line() -> Option<String> {
     STATE.get()?.line()
+}
+
+/// The render phase this thread is recording right now (`None`: outside `RenderPhases::invoke`).
+#[inline]
+pub(crate) fn phase() -> Option<u32> {
+    PHASE.get()
+}
+
+/// The engine's name for render phase `id`, or `"phase <id>"` if it has none in the table.
+pub(crate) fn phase_name(id: u32) -> String {
+    STATE
+        .get()
+        .and_then(|s| s.names.iter().find(|(n, _)| *n == id).map(|(_, name)| (*name).to_owned()))
+        .unwrap_or_else(|| format!("phase {id}"))
+}
+
+struct PhaseGuard(Option<u32>);
+
+impl Drop for PhaseGuard {
+    fn drop(&mut self) {
+        PHASE.set(self.0);
+    }
 }
 
 /// In place of the engine's `(job, record, number, index, count)`: a job is about to be queued, as the frame's `index`th.
@@ -394,6 +475,13 @@ extern "system" fn lock_to_take(ring: usize) -> usize {
 
 /// In place of the engine's call of a job.
 extern "system" fn record(what: usize) -> u64 {
+    let _phase = STATE.get().filter(|_| what != 0).map(|s| {
+        let prev = PHASE.get();
+        // SAFETY: the engine's render-phase invoke record, valid for this call; `s.id` is `RenderPhases::id`.
+        let id = unsafe { ((what + s.id) as *const u32).read_unaligned() };
+        PHASE.set(Some(id));
+        PhaseGuard(prev)
+    });
     // SAFETY: the function this stands in for, with its argument.
     let engines = || unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> u64>(RECORD.load(Acquire))(what) };
     // (The render thread has some of its own, which never were in the ring.)
@@ -412,7 +500,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let on = std::env::var("XIAOHU_NATIVE_PC_JOB_ORDER").map_or(true, |v| v.trim() != "0");
     let to = i32::from_le_bytes(ring.take.bytes[1..].try_into().expect("four bytes"));
     let lock = (base + ring.take.rva + 5).wrapping_add_signed(to as isize);
-    let _ = STATE.set(State::new(ring, phases.names, lock, base + ring.threads, on));
+    let _ = STATE.set(State::new(ring, phases.id, phases.names, lock, base + ring.threads, on));
     // SAFETY (all of it): by contract; ours take and give what the engine's do.
     unsafe {
         super::before(base, &phases.invoke, record as *const () as usize, &RECORD, WHAT)?;
@@ -500,6 +588,16 @@ mod tests {
     }
 
     #[test]
+    fn two_halves_of_the_lighting_win_no_more_than_the_rest_leaves() {
+        // The others are done long before, and the threads are half idle: it is the half that counts.
+        assert_eq!(sooner([200, 8_200], 3_000, 3_500), 4_000);
+        // The last of the others, or all of the work on six threads, leave less.
+        assert_eq!((sooner([200, 8_200], 6_900, 3_500), sooner([200, 8_200], 6_900, 7_800)), (1_300, 400));
+        // It was not the last one done, or did not begin at once.
+        assert_eq!((sooner([200, 8_200], 9_000, 5_000), sooner([5_000, 8_000], 1_000, 1_000)), (0, 1_500));
+    }
+
+    #[test]
     fn when_a_job_can_begin_is_learnt() {
         assert_eq!(ready_at(0, 100, 150), 0, "it began when it was taken: no reason to think it has to wait");
         assert_eq!(ready_at(0, 100, 4_100), 4_100, "its thread stood for 4 ms");
@@ -535,7 +633,7 @@ mod tests {
         fn new(read: u32, on: bool) -> Ring {
             let phases = super::super::places().unwrap().render_phases.as_ref().unwrap();
             let threads = Box::leak(Box::new(8u32));
-            let state = State::new(&phases.ring, phases.names, 0, std::ptr::from_ref(threads) as usize, on);
+            let state = State::new(&phases.ring, phases.id, phases.names, 0, std::ptr::from_ref(threads) as usize, on);
             let mut ring = Ring { words: vec![0; phases.ring.len + 8], jobs: Vec::new(), state };
             ring.set(phases.ring.read_at, read);
             ring

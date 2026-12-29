@@ -189,6 +189,15 @@ function Get-LaunchReadings { throw 'not read here' }
     }
     $said = Get-PlayLimitText @{ Kind = 'cpu'; Fps = 23.6; Busy = 81; Cap = 0 } 16257 'en'
     Test-That ($said -like 'The processor held the last session back*24 drawn frames*only 81 % busy*24 GB of RAM*' -and $said -notmatch '\{\d\}') "the line of a processor, with 16 GB of RAM: $said"
+    # Native in Classic's place: only where this PC can run it, on an RTX card, behind a session the processor held back, and not after a no.
+    $rtx = 'NVIDIA GeForce RTX 4070'; $cpu = @{ Kind = 'cpu' }; $shut = @{ Key = 'pc_small_card' }
+    $got = @(foreach ($c in @('classic', $rtx, $true, $null, $cpu, $false), @('', $rtx, $true, $null, $cpu, $false), @('native', $rtx, $true, $null, $cpu, $false), @('classic', $rtx, $false, $null, $cpu, $false), @('classic', $rtx, $true, $shut, $cpu, $false),
+            @('classic', $rtx, $true, $null, @{ Kind = 'card' }, $false), @('classic', $rtx, $true, $null, @{ Kind = 'cap' }, $false), @('classic', $rtx, $true, $null, $null, $false), @('classic', $rtx, $true, $null, $cpu, $true),
+            @('classic', 'NVIDIA GeForce GTX 1660 Ti', $true, $null, $cpu, $false), @('classic', 'AMD Radeon RX 7800 XT', $true, $null, $cpu, $false), @('classic', '', $true, $null, $cpu, $false)) { [int]((Get-NativeAdvice $c[0] $c[1] $c[2] $c[3] $c[4] $c[5]) -ceq 'offer_native') }) -join ''
+    Test-That ($got -ceq '110000000000') "Native is offered where it can run and may help, and nowhere else ($got)"
+    $rx = 'AMD Radeon RX 6700 XT'
+    $got = @((Get-NativeAdvice 'classic' $rx $true $null $null $false $true $true), (Get-NativeAdvice 'classic' $rx $true $null $cpu $false $true $false), (Get-NativeAdvice 'classic' $rx $true $null $null $true $true $true), (Get-NativeAdvice 'native' $rx $true $null $null $false $true $true), (Get-NativeAdvice 'classic' $rx $true $shut $null $false $true $true), (Get-NativeAdvice 'classic' $rtx $true $null $null $false $false $true), (Get-NativeAdvice 'classic' 'AMD Radeon RX 7800 XT' $true $null $null $false $true $true), (Get-NativeAdvice 'classic' 'AMD Radeon PRO W6800' $true $null $null $false $true $true)) -join '/'
+    Test-That ($got -ceq 'offer_native_lost6//////offer_native_lost/offer_native_lost6') "on a Radeon it is offered where Classic lost the card, and not after a no ($got)"
     Test-That ((Get-PlayLimitText @{ Kind = 'cpu'; Fps = 23.6; Busy = 81; Cap = 0 } 32600 'en') -notlike '*24 GB*' -and (Get-PlayLimitText @{ Kind = 'cap'; Fps = 30; Busy = 50; Cap = 30 } 0 'en') -like '*limit of 30 *' -and (Get-PlayLimitText @{ Kind = '' }) -ceq '' -and (Get-PlayLimitText $null) -ceq '') 'the other lines, and none where nothing is known'
 } finally {
     & $clear

@@ -3,7 +3,7 @@
 //! A frame that takes long while neither the card nor the lists are behind it takes long here. Then two things are to be told apart: the thread works
 //! all the time, or it waits for somebody. The processor counts how long the thread was running; the rest of the time it was not. On a processor with
 //! cores of two kinds a thread that Windows leaves on the slow ones works, and still takes twice as long, so that is counted too.
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,13 @@ static SLOW: AtomicU64 = AtomicU64::new(0);
 static ENDED: Mutex<Option<At>> = Mutex::new(None);
 /// The last ones: when they ended, their microseconds, those of them the thread ran.
 static LAST: Mutex<[Option<(Instant, u64, u64)>; 8]> = Mutex::new([None; 8]);
+/// Start time of an active tick, as microseconds since `EPOCH` + 1 (0: no tick running).
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+fn epoch_us() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
 
 /// The slow cores of a processor that has two kinds, by their numbers in Windows' first group; none if all are of one kind.
 fn slow_cores() -> u64 {
@@ -123,7 +130,21 @@ pub(super) fn timed<T>(tick: impl FnOnce() -> T) -> T {
     if on.Group == 0 && slow_cores() >> on.Number & 1 != 0 {
         SLOW.fetch_add(1, Relaxed);
     }
+    struct Running(bool);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            if self.0 {
+                ACTIVE.store(0, Release);
+            }
+        }
+    }
+    let track = super::slow::more();
+    if track {
+        ACTIVE.store(epoch_us() + 1, Release);
+    }
+    let _running = Running(track);
     let done = tick();
+    drop(_running);
     let ends = At::now();
     let (all, ran) = ends.since(&begins);
     TICKS.add((all, ran));
@@ -137,8 +158,20 @@ pub(super) fn timed<T>(tick: impl FnOnce() -> T) -> T {
 
 /// The longest of the last ticks that ended no longer ago than this, for a long frame's line.
 pub(super) fn longest(within: Duration) -> Option<String> {
+    let active = super::slow::more().then(|| ACTIVE.load(Acquire)).filter(|&s| s != 0);
+    longest_with(within, active)
+}
+
+fn longest_with(within: Duration, active_started: Option<u64>) -> Option<String> {
     let last = *LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_, all, ran) = last.into_iter().flatten().filter(|(ended, ..)| ended.elapsed() <= within).max_by_key(|t| t.1)?;
+    let finished = last.into_iter().flatten().filter(|(ended, ..)| ended.elapsed() <= within).max_by_key(|t| t.1);
+    if let Some(started) = active_started {
+        let so_far = epoch_us().saturating_sub(started - 1);
+        if so_far > finished.map_or(0, |t| t.1) {
+            return Some(format!("the engine's thread is still in a tick ({:.1} ms so far)", so_far as f64 / 1000.0));
+        }
+    }
+    let (_, all, ran) = finished?;
     Some(format!("the engine's thread took {:.1} ms for a tick, {:.1} of them at work", all as f64 / 1000.0, ran as f64 / 1000.0))
 }
 
@@ -218,5 +251,14 @@ mod tests {
         assert_eq!(timed(|| 8), 8);
         let line = line().unwrap();
         assert!(line.starts_with("the engine's thread: ") && line.contains(" ticks of "), "{line}");
+    }
+
+    #[test]
+    fn an_in_flight_tick_is_reported_when_asked() {
+        // (The clock may have begun only just now, and another test's tick may have ended this moment: so none that ended counts here.)
+        let began = epoch_us() + 1;
+        std::thread::sleep(Duration::from_millis(3));
+        let line = longest_with(Duration::ZERO, Some(began)).unwrap();
+        assert!(line.starts_with("the engine's thread is still in a tick ("), "{line}");
     }
 }

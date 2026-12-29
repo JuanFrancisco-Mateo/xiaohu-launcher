@@ -16,6 +16,45 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| crate::system::ram::on("XIAOHU_NATIVE_CARD_GUARD"))
 }
 
+/// `XIAOHU_NATIVE_VRAM_HEADROOM=1` (off by default): proactive soft reserve (`max(1 GiB, budget/6)` capped at `budget/4`, paced by 64 MiB),
+/// active-demotion-aware streamed-texture trimming, and a `3/8` deep overflow floor once active + demoted memory exceeds the card budget by 256 MiB.
+pub(super) fn soft_headroom() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_VRAM_HEADROOM");
+        if on {
+            tracing::info!("PC renderer: proactive VRAM headroom on (XIAOHU_NATIVE_VRAM_HEADROOM=1)");
+        }
+        on
+    })
+}
+
+/// Proactive reserve kept free before Windows evicts when [`soft_headroom`] is on: a sixth of the card budget (at least 1 GiB, at most a quarter).
+pub(super) fn soft_reserve(room: u64) -> u64 {
+    (room / 6).max(1024 * MIB).min(room / 4)
+}
+
+/// Maximum cold-cache reduction per trim tick (250 ms) toward [`soft_reserve`].
+const SOFT_STEP: u64 = 64 * MIB;
+
+/// Paced cold-texture cap including `heaps / 8` compaction slack so `files` trims before WDDM evicts, while staying consistent with `unseen` (`eased`)
+/// and never exceeding `hard`.
+pub(super) fn soft_most([budget, used]: [u64; 2], [heaps, spare]: [u64; 2], kept: u64, eased: u64, reserve: u64, beside: u64, hard: u64) -> u64 {
+    if budget == 0 {
+        return hard;
+    }
+    let others = used.saturating_sub(spare.saturating_add(kept));
+    let base = soft_reserve(budget).max(reserve);
+    if eased > 0 {
+        let need = base.saturating_add(eased);
+        return budget.saturating_sub(need).saturating_sub(others).saturating_sub(beside).min(hard);
+    }
+    let slack = (heaps / 8).max(64 * MIB).min(heaps);
+    let need = base.saturating_add(slack);
+    let target = budget.saturating_sub(need).saturating_sub(others).saturating_sub(beside);
+    target.max(kept.saturating_sub(SOFT_STEP)).min(hard)
+}
+
 // ---- What Windows gives us -----------------------------------------------------------------------------------------------------------------
 
 /// What Windows gives goes up and down by some 50 MiB all the time: the mean of the last frames' answers counts.
@@ -66,7 +105,7 @@ pub(super) fn given(now: u64) -> u64 {
 /// How much more has to be free than what makes the card short of memory before it is no longer so. (Else it would be short in every other frame, and
 /// heaps go back and come anew. But textures that are only kept fill the card up to its last gigabyte, less what is free in their heaps
 /// ([`super::files`]): it has to be over well before that.)
-const BETWEEN: u64 = 64 * MIB;
+pub(super) const BETWEEN: u64 = 64 * MIB;
 
 /// Whether the card is short of memory with `free` bytes left, when that begins below `line`; `was`: whether it was.
 pub(super) fn is_short(free: u64, line: u64, was: bool) -> bool {
@@ -78,6 +117,18 @@ pub(super) fn is_short(free: u64, line: u64, was: bool) -> bool {
 /// So far beyond what Windows gives us, and for so long, before they go. (A player's 8 GB card ran on without harm at 105 MiB beyond.)
 const OVER: u64 = 128 * MIB;
 const OVER_FOR: u64 = 10_000;
+/// Window within which turning frame generation off while resting and back on in F1 keeps it on for this run.
+const INSIST_WINDOW: u64 = 60_000;
+/// Grace window after `!generates` clears an active rest, so the `off` pick from F1 still counts as turning off while resting.
+const CLEAR_GRACE: u64 = 2_000;
+/// Minimum time between in-game memory-rest notices so oscillating memory cannot spam the player.
+const NOTICE_APART: u64 = 300_000;
+
+/// Last-resort over-budget ceiling that even `fg_keep_full` / `Insist` cannot bypass, to guard against severe overcommit and device loss.
+/// (`6 GB`: 512 MiB, `8 GB`: ~590 MiB, `12 GB`: ~911 MiB, `16 GB+`: 1,024 MiB.)
+fn hard_limit(room: u64) -> u64 {
+    (room / 12).max(512 * MIB).min(1024 * MIB)
+}
 /// The rest after that, in milliseconds, doubled up to so many times when they had been back for less than so long: making them anew takes the driver a
 /// third of a second.
 const REST: u64 = 30_000;
@@ -131,6 +182,10 @@ struct Seen {
     outside: u64,
     /// What the pictures take by their size.
     by_size: u64,
+    /// Player chose to keep frame generation on even when memory is full; only the last-resort limit applies.
+    keep_full: bool,
+    /// Windows or the driver lately refused memory to somebody who asked for it again and again ([`super::promise::is_out`]). (One refusal that passes is none.)
+    in_doubt: bool,
 }
 
 /// Whether generated pictures stand aside for want of memory. (The times are milliseconds.)
@@ -160,15 +215,20 @@ impl Aside {
     }
 
     /// One look. Whether they are away.
-    fn look(&mut self, now: u64, Seen { used, room, kept, outside, by_size }: Seen) -> bool {
+    fn look(&mut self, now: u64, Seen { used, room, kept, outside, by_size, keep_full, in_doubt }: Seen) -> bool {
         self.wants = None;
         if room == 0 {
             return self.away;
         }
         if !self.away {
-            if used <= room + OVER {
+            let active = used.saturating_sub(kept);
+            let limit = if keep_full { hard_limit(room) } else { OVER };
+            let oom_now = in_doubt && active > room;
+            let over = active > room.saturating_add(limit) || oom_now;
+            let wait = if oom_now { 0 } else { OVER_FOR };
+            if !over {
                 self.over = None;
-            } else if now - *self.over.get_or_insert(now) >= OVER_FOR {
+            } else if now - *self.over.get_or_insert(now) >= wait {
                 if self.back.is_none_or(|back| now - back >= SOON) {
                     self.times = 0;
                 }
@@ -202,18 +262,178 @@ impl Aside {
     }
 }
 
+/// Tracks whether the player switched frame generation off while resting for memory and back on within [`INSIST_WINDOW`].
+#[derive(Debug, Default)]
+struct Insist {
+    /// When `!generates` cleared an active rest (handles the race between `settings::choose` turning FG off and notifying `Insist`).
+    cleared_away: Option<u64>,
+    /// When the player explicitly chose `frame_generation = off` while resting for memory.
+    turned_off: Option<u64>,
+    insisted: bool,
+}
+
+impl Insist {
+    const fn new() -> Insist {
+        Insist { cleared_away: None, turned_off: None, insisted: false }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn saw_cleared_away(&mut self, now: u64) {
+        self.cleared_away = Some(now);
+    }
+
+    /// A confirmed `frame_generation` pick in F1 (`count == 0`: off, `> 0`: 2x..6x).
+    /// Returns `true` only when the player turns frame generation off while it is resting for memory and turns it back on within [`INSIST_WINDOW`].
+    fn chose(&mut self, now: u64, count: u32, away: bool) -> bool {
+        if self.insisted {
+            return false;
+        }
+        if count == 0 {
+            let was_resting = away || self.cleared_away.is_some_and(|at| now.saturating_sub(at) <= CLEAR_GRACE);
+            self.cleared_away = None;
+            self.turned_off = was_resting.then_some(now);
+            return false;
+        }
+        self.cleared_away = None;
+        if self.turned_off.take().is_some_and(|at| now.saturating_sub(at) <= INSIST_WINDOW) {
+            self.insisted = true;
+            return true;
+        }
+        false
+    }
+}
+
+/// Defers the in-game memory-rest notice while films, menus, cutscenes, or Photo Mode have the screen,
+/// drops it if frame generation returns before the screen clears, and rate-limits repeats.
+#[derive(Debug, Default)]
+struct NoticeGate {
+    pending: bool,
+    last_shown: Option<u64>,
+}
+
+impl NoticeGate {
+    const fn new() -> NoticeGate {
+        NoticeGate { pending: false, last_shown: None }
+    }
+
+    fn queue(&mut self) {
+        self.pending = true;
+    }
+
+    fn clear(&mut self) {
+        self.pending = false;
+    }
+
+    /// Returns `true` at most once per rest event (and no oftener than [`NOTICE_APART`]) once `blocked` is false.
+    fn take_if_ready(&mut self, now: u64, away: bool, blocked: bool) -> bool {
+        if !away {
+            self.pending = false;
+            return false;
+        }
+        if !self.pending || blocked {
+            return false;
+        }
+        if self.last_shown.is_some_and(|at| now.saturating_sub(at) < NOTICE_APART) {
+            self.pending = false;
+            return false;
+        }
+        self.pending = false;
+        self.last_shown = Some(now);
+        true
+    }
+}
+
 /// None: nobody makes any.
 static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
 /// When that was looked at last.
 static LOOKED: AtomicU64 = AtomicU64::new(0);
 static AWAY: AtomicBool = AtomicBool::new(false);
+/// F1 setting (`fg_keep_full`, off by default): keep frame generation running when memory is full (up to [`hard_limit`]).
+static KEEP_FULL: AtomicBool = AtomicBool::new(false);
+/// Session override set when the player turns frame generation off while resting and back on within a minute.
+static INSISTED: AtomicBool = AtomicBool::new(false);
+static INSIST: Mutex<Insist> = Mutex::new(Insist::new());
+static NOTICE: Mutex<NoticeGate> = Mutex::new(NoticeGate::new());
 
 /// Whether generated pictures give their memory to the rest of the game now.
 pub(super) fn stands_aside() -> bool {
     AWAY.load(Relaxed)
 }
 
-/// Why there are none meanwhile.
+/// Whether frame generation stays on past [`OVER`] (F1 choice or off-then-on within a minute); [`hard_limit`] and OOM still guard against loss.
+pub(super) fn keeps_generated() -> bool {
+    KEEP_FULL.load(Relaxed) || INSISTED.load(Relaxed)
+}
+
+fn release_aside() {
+    AWAY.store(false, Relaxed);
+    NOTICE.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    if ASIDE.lock().unwrap_or_else(PoisonError::into_inner).take().is_some()
+        && let Some(files) = super::handles::files()
+    {
+        files.want_free(0);
+    }
+}
+
+/// Sets the F1 choice to keep frame generation running even when the card's memory is full (off by default).
+pub(super) fn keep_generated(on: bool) {
+    let was = KEEP_FULL.swap(on, Relaxed);
+    if on {
+        release_aside();
+    } else {
+        INSIST.lock().unwrap_or_else(PoisonError::into_inner).reset();
+        INSISTED.store(false, Relaxed);
+    }
+    if was != on {
+        tracing::info!("PC renderer: frame generation {} when the card's memory is full", if on { "stays on" } else { "rests" });
+    }
+}
+
+/// Called when the player confirms `frame_generation` in F1 (`count == 0`: off, `> 0`: 2x..6x).
+pub(super) fn player_chose_fg(count: u32) {
+    if KEEP_FULL.load(Relaxed) {
+        return;
+    }
+    let unlocked = INSIST.lock().unwrap_or_else(PoisonError::into_inner).chose(clock(), count, AWAY.load(Relaxed));
+    if unlocked {
+        INSISTED.store(true, Relaxed);
+        release_aside();
+        tracing::info!("PC renderer: frame generation was turned off and back on within a minute: keeping it on when memory is full");
+    }
+}
+
+fn notice_blocked() -> bool {
+    crate::panels::open()
+        || !super::frames::world_drawn()
+        || !super::frames::of_the_world()
+        || crate::script_watch::cutscene_plays()
+        || xiaohu_native_input::paused()
+        || xiaohu_native_input::in_the_way().is_some()
+}
+
+/// Heading and plain-words reason with the best single step for the in-game notice, in the player's language.
+pub(super) fn rest_notice() -> (String, String) {
+    crate::panels::refresh_fg_memory_tip();
+    (xiaohu_native_core::i18n::text("advice.fg_memory.head").to_owned(), rest_message())
+}
+
+/// Plain-words reason with the best single step for the F1 row and notice, in the player's language.
+pub(super) fn rest_message() -> String {
+    rest_message_with(crate::panels::fg_memory_tip())
+}
+
+fn rest_message_with(tip_key: Option<&str>) -> String {
+    let base = xiaohu_native_core::i18n::text("advice.fg_memory.rests");
+    match tip_key {
+        Some(key) => format!("{base} {}", xiaohu_native_core::i18n::text(key)),
+        None => base.to_owned(),
+    }
+}
+
+/// Why there are none meanwhile (for the English log).
 pub(super) const WHY: &str = "the card's memory is full; they come back by themselves when there is room (less detail of textures, or a lower resolution, makes some)";
 
 fn clock() -> u64 {
@@ -222,8 +442,8 @@ fn clock() -> u64 {
 }
 
 /// A frame ended. `raw`: what is in use of the card and what Windows gives us of it; `generates`: whether there are generated pictures, or would be if the
-/// card had room; `kept`: the bytes of textures nobody shows, and who has them leave so much free.
-pub(super) fn frame(raw: Option<[u64; 2]>, generates: fn() -> bool, (kept, leave): (fn() -> u64, fn(u64))) {
+/// card had room; `kept`: `[kept_for_later, spare]` bytes of textures nobody shows, and who has them leave so much free.
+pub(super) fn frame(raw: Option<[u64; 2]>, generates: fn() -> bool, (kept, leave): (fn() -> [u64; 2], fn(u64))) {
     const OFTEN: u64 = 250;
     if !on() {
         return;
@@ -236,28 +456,78 @@ pub(super) fn frame(raw: Option<[u64; 2]>, generates: fn() -> bool, (kept, leave
         return;
     }
     let generates = generates();
-    let mut aside = ASIDE.lock().unwrap_or_else(PoisonError::into_inner);
     if !generates {
-        if aside.take().is_some() {
-            AWAY.store(false, Relaxed);
-            leave(0);
+        let was_away = {
+            let mut aside = ASIDE.lock().unwrap_or_else(PoisonError::into_inner);
+            let was = aside.as_ref().is_some_and(|a| a.away);
+            if aside.take().is_some() {
+                AWAY.store(false, Relaxed);
+                leave(0);
+                NOTICE.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            }
+            was
+        };
+        if was_away && !keeps_generated() {
+            INSIST.lock().unwrap_or_else(PoisonError::into_inner).saw_cleared_away(now);
         }
         return;
     }
-    let is = aside.get_or_insert_with(Aside::default);
+    let keep_full = keeps_generated();
+    let in_doubt = super::promise::is_out();
     let room = super::limit::of(given(room));
-    let was = is.away;
+    let limit = if keep_full { hard_limit(room) } else { OVER };
+    let need_kept = AWAY.load(Relaxed) || used > room.saturating_add(limit) || (in_doubt && used > room);
+    let [later, spare] = if need_kept { kept() } else { [0, 0] };
     let by_size = LIKE.lock().unwrap_or_else(PoisonError::into_inner).takes(super::generate::times_to_be() - 1);
-    let away = is.look(now, Seen { used, room, kept: if was { kept() } else { 0 }, outside: super::strayed::bytes(), by_size });
-    leave(is.wants.unwrap_or(0));
-    if away != was {
-        AWAY.store(away, Relaxed);
-        let [used, room, takes] = [used, room, is.takes(by_size)].map(|bytes| bytes >> 20);
-        if away {
-            tracing::warn!("PC renderer: the card is full ({used} of {room} MiB): frame generation gives its memory back for now, and comes back with {takes} MiB free");
-        } else {
-            tracing::info!("PC renderer: {used} of {room} MiB of the card are in use: there is room for frame generation again ({takes} MiB)");
+    let outside = super::strayed::bytes();
+    let (away, went_away) = {
+        let mut aside = ASIDE.lock().unwrap_or_else(PoisonError::into_inner);
+        let is = aside.get_or_insert_with(Aside::default);
+        let was = is.away;
+        let away = is.look(
+            now,
+            Seen {
+                used,
+                room,
+                kept: if was { later.saturating_add(spare) } else { later },
+                outside,
+                by_size,
+                keep_full,
+                in_doubt,
+            },
+        );
+        leave(is.wants.unwrap_or(0));
+        if away != was {
+            AWAY.store(away, Relaxed);
+            let [used, room, takes] = [used, room, is.takes(by_size)].map(|bytes| bytes >> 20);
+            if away {
+                tracing::warn!(
+                    "PC renderer: the card is full ({used} of {room} MiB{}): frame generation gives its memory back for now, and comes back with {takes} MiB free",
+                    if keep_full { "; hard safety limit" } else { "" },
+                );
+            } else {
+                tracing::info!("PC renderer: {used} of {room} MiB of the card are in use: there is room for frame generation again ({takes} MiB)");
+            }
         }
+        (away, away && !was)
+    };
+    let fire_notice = {
+        let mut gate = NOTICE.lock().unwrap_or_else(PoisonError::into_inner);
+        if went_away {
+            gate.queue();
+        }
+        if !away {
+            gate.clear();
+            false
+        } else if gate.pending {
+            gate.take_if_ready(now, true, notice_blocked())
+        } else {
+            false
+        }
+    };
+    if fire_notice {
+        let (head, text) = rest_notice();
+        crate::panels::notice(head, text);
     }
 }
 
@@ -265,10 +535,28 @@ pub(super) fn frame(raw: Option<[u64; 2]>, generates: fn() -> bool, (kept, leave
 
 /// So much is free at the least on a full card before textures lose detail.
 const FREE: u64 = 256 * MIB;
+/// Higher headroom margin before streamed textures trim when [`soft_headroom`] is on.
+const FREE_HEADROOM: u64 = 512 * MIB;
+/// Small active-demotion noise ignored before subtracting demoted memory from texture headroom.
+const DEMOTED_SLACK: u64 = 64 * MIB;
 
 /// What is left of the card until they do; below nought: what is over.
 pub(super) fn left([used, room]: [u64; 2]) -> i64 {
     room as i64 - FREE as i64 - used as i64
+}
+
+fn left_for_headroom([active, room]: [u64; 2], demoted_active: u64) -> i64 {
+    let moved = demoted_active.saturating_sub(DEMOTED_SLACK);
+    let diff = i128::from(room) - i128::from(FREE_HEADROOM) - i128::from(active) - i128::from(moved);
+    diff.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// Like [`left`], plus subtracts Windows-demoted active card memory when [`soft_headroom`] is on.
+pub(super) fn left_with_demoted(card: [u64; 2], demoted_active: u64) -> i64 {
+    if !soft_headroom() {
+        return left(card);
+    }
+    left_for_headroom(card, demoted_active)
 }
 
 #[cfg(test)]
@@ -345,7 +633,7 @@ mod tests {
         let mut on = |aside: &mut Aside, seconds: u64, [used, kept, outside]: [u64; 3], by_size: u64| {
             for _ in 0..seconds * 4 {
                 now += 250;
-                aside.look(now, Seen { used: used * MIB, room: 15_005 * MIB, kept: kept * MIB, outside: outside * MIB, by_size });
+                aside.look(now, Seen { used: used * MIB, room: 15_005 * MIB, kept: kept * MIB, outside: outside * MIB, by_size, ..Seen::default() });
             }
             (aside.away, aside.wants.map(|bytes| bytes >> 20))
         };
@@ -376,7 +664,123 @@ mod tests {
     }
 
     #[test]
+    fn cold_kept_textures_do_not_pause_and_keep_full_still_obeys_hard_limit() {
+        // Cold `kept` textures covering a 600 MiB excess do not pause frame generation before `files` trims them.
+        let mut aside = Aside::default();
+        for q in 0..120 {
+            assert!(!aside.look(q * 250, Seen { used: 11_536 * MIB, room: 10_936 * MIB, kept: 600 * MIB, ..Seen::default() }));
+        }
+        // `keep_full` tolerates moderate over-budget use (+400 MiB on 12 GB), up to `hard_limit` (~911 MiB).
+        let mut kept_on = Aside::default();
+        for q in 0..120 {
+            assert!(!kept_on.look(q * 250, Seen { used: 11_336 * MIB, room: 10_936 * MIB, keep_full: true, ..Seen::default() }));
+        }
+        // Exceeding `hard_limit` for 10 s still rests frame generation even with `keep_full`.
+        let mut paused = false;
+        for q in 120..165 {
+            paused = kept_on.look(q * 250, Seen { used: 11_900 * MIB, room: 10_936 * MIB, keep_full: true, ..Seen::default() });
+        }
+        assert!(paused);
+        // Active OOM refusal (`in_doubt`) over budget pauses immediately even with `keep_full`.
+        let mut oom = Aside::default();
+        assert!(oom.look(1_000, Seen { used: 11_000 * MIB, room: 10_936 * MIB, keep_full: true, in_doubt: true, ..Seen::default() }));
+    }
+
+    #[test]
+    fn off_then_on_while_resting_unlocks_but_switching_multipliers_does_not() {
+        let mut insist = Insist::new();
+        // Without a prior rest, toggling off and on does not disable the guard.
+        assert!(!insist.chose(10_000, 0, false));
+        assert!(!insist.chose(15_000, 1, false));
+        assert!(!insist.insisted);
+        // Trying 2x -> 3x -> 4x or lowering 4x -> 3x -> 2x while resting never unlocks by accident.
+        for (t, count) in [(20_000, 2), (22_000, 3), (24_000, 2), (26_000, 1)] {
+            assert!(!insist.chose(t, count, true));
+        }
+        assert!(!insist.insisted);
+        // Switching off while resting, then back on within 60 s, unlocks for this run.
+        assert!(!insist.chose(30_000, 0, true));
+        assert!(insist.chose(35_000, 1, false));
+        assert!(insist.insisted);
+        // Resetting restores normal guard behaviour; race with `!generates` clearing `away` within CLEAR_GRACE also counts.
+        insist.reset();
+        assert!(!insist.insisted);
+        insist.saw_cleared_away(100_000);
+        assert!(!insist.chose(100_250, 0, false));
+        assert!(insist.chose(110_000, 2, false));
+        // Waiting more than 60 s between off and on does not unlock.
+        insist.reset();
+        assert!(!insist.chose(200_000, 0, true));
+        assert!(!insist.chose(265_000, 1, false));
+        assert!(!insist.insisted);
+    }
+
+    #[test]
+    fn notice_gate_defers_while_blocked_drops_on_return_and_rate_limits() {
+        let mut gate = NoticeGate::new();
+        gate.queue();
+        // Held during films/menus/Photo Mode, fired once as soon as gameplay resumes.
+        assert!(!gate.take_if_ready(10_000, true, true));
+        assert!(gate.take_if_ready(15_000, true, false));
+        assert!(!gate.take_if_ready(16_000, true, false));
+        // Oscillating back into rest within NOTICE_APART does not spam.
+        gate.queue();
+        assert!(!gate.take_if_ready(90_000, true, false));
+        // Returning to normal before screen clears drops the pending notice.
+        gate.queue();
+        assert!(!gate.take_if_ready(400_000, true, true));
+        assert!(!gate.take_if_ready(401_000, false, true));
+        assert!(!gate.take_if_ready(402_000, true, false));
+        // After NOTICE_APART elapses, a fresh rest notifies once again.
+        gate.queue();
+        assert!(gate.take_if_ready(405_000, true, false));
+    }
+
+    #[test]
+    fn rest_notice_uses_localized_plain_words() {
+        let _words = crate::panels::WORDS.read().unwrap_or_else(|e| e.into_inner());
+        for key in ["advice.fg_memory.head", "advice.fg_memory.rests", "look.fits.tip.quality", "look.fits.tip.textures"] {
+            assert!(xiaohu_native_core::i18n::lookup(key).is_some(), "{key}");
+        }
+        let plain = rest_message_with(None);
+        let quality = rest_message_with(Some("look.fits.tip.quality"));
+        let textures = rest_message_with(Some("look.fits.tip.textures"));
+        assert!(!plain.is_empty() && quality.starts_with(&plain) && quality != plain && quality != textures);
+        assert!(!quality.contains("advice.") && !textures.contains("look.fits."));
+    }
+
+    #[test]
     fn textures_lose_detail_only_on_a_full_card() {
         assert!(left([10_000 * MIB, 11_000 * MIB]) > 0 && left([10_800 * MIB, 11_000 * MIB]) < 0);
+    }
+
+    #[test]
+    fn soft_headroom_paces_trim_and_counts_demoted_memory() {
+        if std::env::var_os("XIAOHU_NATIVE_VRAM_HEADROOM").is_none() {
+            assert!(!soft_headroom());
+        }
+        // Missing/zero budget leaves the hard cap untouched.
+        assert_eq!(soft_most([0, 0], [0, 0], 1_000 * MIB, 0, 1_024 * MIB, 0, 1_024 * MIB), 1_024 * MIB);
+        // Roomy 16 GB card keeps its full cold cache untouched.
+        assert_eq!(soft_most([15_000 * MIB, 10_000 * MIB], [3_000 * MIB, 200 * MIB], 2_000 * MIB, 0, 1_024 * MIB, 0, u64::MAX), 4_325 * MIB);
+        // Tight 16 GB card (966 MiB free, 3,661 MiB kept) paces down 64 MiB/tick instead of waiting for WDDM eviction.
+        let first = soft_most([14_913 * MIB, 13_947 * MIB], [4_576 * MIB, 290 * MIB], 3_661 * MIB, 0, 1_024 * MIB, 0, 3_700 * MIB);
+        assert_eq!(first, 3_597 * MIB);
+        // Once `unseen` fires (`eased > 0`, already including `heaps/8`), trim responds promptly without pacing or double-counting slack.
+        let eased = soft_most([14_913 * MIB, 13_947 * MIB], [4_576 * MIB, 290 * MIB], 3_661 * MIB, 1_468 * MIB, 1_024 * MIB, 0, 3_700 * MIB);
+        assert!(eased < 3_597 * MIB);
+        // Active overflow with 576 MiB demoted stays negative even when DXGI free briefly hits 776 MiB, without hitting deep floor (`-768 MiB`).
+        assert!(left([10_160 * MIB, 10_936 * MIB]) > 0);
+        let mild = left_for_headroom([10_160 * MIB, 10_936 * MIB], 576 * MIB);
+        assert!(mild < 0 && mild > -(768 * MIB as i64));
+        // Still free with 0 demoted stays above `-768 MiB` (cannot enter the 3/8 floor without real overcommit or active demotion).
+        assert!(left_for_headroom([10_700 * MIB, 10_936 * MIB], 0) > -(768 * MIB as i64));
+        // Active + demoted well past budget crosses `-768 MiB` into the 3/8 floor.
+        assert!(left_for_headroom([11_166 * MIB, 10_936 * MIB], 960 * MIB) < -(768 * MIB as i64));
+        // Reserve scales cleanly across 0/4/6/8/12/16/24 GB budgets.
+        assert_eq!(soft_reserve(0), 0);
+        assert_eq!(soft_reserve(4_096 * MIB), 1_024 * MIB);
+        assert_eq!(soft_reserve(7_083 * MIB), 7_083 * MIB / 6);
+        assert_eq!(soft_reserve(14_913 * MIB), 14_913 * MIB / 6);
     }
 }

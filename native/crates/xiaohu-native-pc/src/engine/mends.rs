@@ -3,7 +3,7 @@
 //! without it then.
 //!
 //! - `script_rate`: without a limit for the frame rate scripts are told 1,000 frames a second, and wait too long.
-//! - `first_move` (asked for): a thing just made counts as flown in from the middle of the map, and its shadow is dots.
+//! - `first_move`: a thing just made counts as flown in from the middle of the map, and its shadow is dots.
 //! - `hair_sun`: hair with the sun behind it glows through and through at the light quality the title starts with.
 //! - `far_corners`: flowers and other small things near the player are gone for single frames, with the camera still too.
 //! - `water_glass`: windows are black when they are seen from under water.

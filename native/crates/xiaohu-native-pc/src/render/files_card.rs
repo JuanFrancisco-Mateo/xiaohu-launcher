@@ -251,6 +251,25 @@ fn has_ranks() -> bool {
     *ON.get_or_init(|| ram::on("XIAOHU_NATIVE_TEXTURES_RANK"))
 }
 
+/// Heaps of textures nobody shows get the lowest rank already where less than [`early_rank_floor`] is free, so that Windows takes those first when it takes
+/// something. Nothing is given back for it, and no picture changes. Only with `XIAOHU_NATIVE_EARLY_TEXTURE_RANK=1`: on a full card it was no help (one run each: 25 frames a
+/// second with it and 28 without). By itself they get it once the card is short.
+fn early_rank_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_EARLY_TEXTURE_RANK");
+        if on {
+            tracing::info!("PC renderer: textures nobody shows get the lowest rank before the card is short (XIAOHU_NATIVE_EARLY_TEXTURE_RANK=1)");
+        }
+        on
+    })
+}
+
+/// Free-memory floor below which cold texture heaps are ranked `MINIMUM`: a sixth of the budget (at least 1 GiB, at most a quarter).
+fn early_rank_floor(room: u64) -> u64 {
+    (room / 6).max(1024 << 20).min(room / 4)
+}
+
 struct Heap {
     heap: ID3D12Heap,
     /// [`rank`], as Windows was told last.
@@ -812,6 +831,8 @@ pub(super) struct Card {
     /// Textures in blocks may begin with a level that ends within one.
     broken_blocks: bool,
     heaps: Mutex<[Vec<Option<Heap>>; 2]>,
+    /// Serializes `CreateHeap` misses when `heap_mend()` releases `heaps` across heap creation.
+    grow: Mutex<()>,
     graves: Mutex<Vec<(ID3D12Resource, Place)>>,
     /// Ordinary memory on its way back to Windows, and how much each is.
     going: Mutex<VecDeque<(u64, Goes)>>,
@@ -821,6 +842,8 @@ pub(super) struct Card {
     short: AtomicBool,
     /// Some heap currently has a residency priority other than `NORMAL` ([`Self::ranks`]).
     ranked_any: AtomicBool,
+    /// Less than [`early_rank_floor`] is free ([`early_rank_on`]).
+    rank_early: AtomicBool,
     /// Wine/vkd3d-proton: keep empty texture heaps allocated for stretch reuse and skip heap compaction moves.
     keep_heaps: AtomicBool,
     /// What Windows moved out comes back, and when.
@@ -873,11 +896,13 @@ impl Card {
                 sent: Mutex::new(0),
                 broken_blocks: asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool(),
                 heaps: Mutex::default(),
+                grow: Mutex::default(),
                 graves: Mutex::default(),
                 going: Mutex::default(),
                 moves: Mutex::default(),
                 short: AtomicBool::new(false),
                 ranked_any: AtomicBool::new(false),
+                rank_early: AtomicBool::new(false),
                 keep_heaps: AtomicBool::new(crate::panels::on_wine()),
                 back: Mutex::default(),
                 left: AtomicI64::new(i64::MAX),
@@ -923,31 +948,44 @@ impl Card {
         let bytes = bytes.max(1).next_multiple_of(STEP[kind]);
         let size = HEAP[kind].max(bytes);
         let since = if let Some(Moves::Away(since)) = moves { since } else { None };
-        let mut heaps = lock(&self.heaps);
-        // (What is free on the card costs nothing more. What is beside it is for when no more is to be had there.)
-        let full = since.is_none() && limit::beside() && self.left.load(Relaxed) < size as i64;
-        // (An empty heap goes. What only moves together does not need it, and what leaves the card would never leave it: from one heap into the empty one, and
-        // back when that one is the empty one.)
-        let not_the_empty = |beside: bool| moves == Some(Moves::Together) || full && !beside && moves == Some(Moves::Away(None));
-        for beside in [false, true].into_iter().take(1 + usize::from(full)) {
-            for (n, h) in heaps[kind].iter_mut().enumerate() {
-                if let Some(h) = h
-                    && h.beside == beside
-                    && h.closing.is_none()
-                    && (h.used > 0 || !not_the_empty(beside))
-                    && since.is_none_or(|s| h.born >= s)
-                    && let Some(at) = h.stretches.take(bytes)
-                {
-                    h.empty = None;
-                    h.used += bytes;
-                    h.of.insert(at, (bytes, of.clone()));
-                    return Ok(Some((h.heap.clone(), Place { kind, heap: n, at, bytes })));
+        let release_lock = super::files::heap_mend();
+        let mut growing = None;
+        let (held, full) = loop {
+            let mut heaps = lock(&self.heaps);
+            // (What is free on the card costs nothing more. What is beside it is for when no more is to be had there.)
+            let full = since.is_none() && limit::beside() && self.left.load(Relaxed) < size as i64;
+            // (An empty heap goes. What only moves together does not need it, and what leaves the card would never leave it: from one heap into the empty one, and
+            // back when that one is the empty one.)
+            let not_the_empty = |beside: bool| moves == Some(Moves::Together) || full && !beside && moves == Some(Moves::Away(None));
+            for beside in [false, true].into_iter().take(1 + usize::from(full)) {
+                for (n, h) in heaps[kind].iter_mut().enumerate() {
+                    if let Some(h) = h
+                        && h.beside == beside
+                        && h.closing.is_none()
+                        && (h.used > 0 || !not_the_empty(beside))
+                        && since.is_none_or(|s| h.born >= s)
+                        && let Some(at) = h.stretches.take(bytes)
+                    {
+                        h.empty = None;
+                        h.used += bytes;
+                        h.of.insert(at, (bytes, of.clone()));
+                        return Ok(Some((h.heap.clone(), Place { kind, heap: n, at, bytes })));
+                    }
                 }
             }
-        }
-        if moves == Some(Moves::Together) {
-            return Ok(None);
-        }
+            if moves == Some(Moves::Together) {
+                return Ok(None);
+            }
+            if !release_lock {
+                break (Some(heaps), full);
+            }
+            if growing.is_some() {
+                break (None, full);
+            }
+            // Drop `heaps` before serializing on `grow`, then re-search once for any new heap published meanwhile.
+            drop(heaps);
+            growing = Some(lock(&self.grow));
+        };
         let began = Instant::now();
         let make = |properties: D3D12_HEAP_PROPERTIES| {
             let desc = D3D12_HEAP_DESC {
@@ -972,6 +1010,7 @@ impl Card {
         };
         let heap = heap.ok_or("no heap for textures")?;
         let took = began.elapsed().as_micros() as u64;
+        slow::extra(slow::Extra::TexHeap, Duration::from_micros(took));
         self.counts.heaps.fetch_add(1, Relaxed);
         self.counts.heaps_took.fetch_add(took, Relaxed);
         self.counts.heaps_most.fetch_max(took, Relaxed);
@@ -979,6 +1018,7 @@ impl Card {
         let at = stretches.take(bytes).ok_or("a heap too short")?;
         let of = BTreeMap::from([(at, (bytes, of.clone()))]);
         let new = Some(Heap { heap: heap.clone(), counts: D3D12_RESIDENCY_PRIORITY_NORMAL, bytes: size, used: bytes, stretches, of, empty: None, closing: None, rests: None, no_room: None, beside, born: Instant::now() });
+        let mut heaps = held.unwrap_or_else(|| lock(&self.heaps));
         let n = match heaps[kind].iter().position(Option::is_none) {
             Some(n) => {
                 heaps[kind][n] = new;
@@ -1149,7 +1189,7 @@ impl Card {
     /// Every [`PARTS`]th heap from the one numbered `part` on while the card is short of memory: whether it counts as much as it should, and Windows is
     /// told if not ([`rank`]). On a card with room nothing is done at all (any ranks set earlier are restored to `NORMAL` once).
     fn ranks(&self, part: usize) {
-        if !self.short.load(Relaxed) {
+        if !self.short.load(Relaxed) && !self.rank_early.load(Relaxed) {
             if !self.ranked_any.load(Relaxed) {
                 return;
             }
@@ -1338,14 +1378,24 @@ impl Card {
 
     /// What we may have of the card's memory, and what we have.
     pub(super) fn budget(&self) -> Option<(u64, u64)> {
-        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        // SAFETY: a plain query into our own structure.
-        unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
-        let given = guard::given(info.Budget);
+        // (As the renderer's card says it, which knows one that shares the PC's memory; the tests have none.)
+        let asked = || {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: a plain query into our own structure.
+            unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+            Some([info.CurrentUsage, info.Budget])
+        };
+        let [used, room] = super::card::raw().or_else(asked)?;
+        let given = guard::given(room);
         self.given.store(given, Relaxed);
-        let (room, used) = (limit::of(given), info.CurrentUsage);
+        let room = limit::of(given);
         let floor = SHORT.max(self.want_free.load(Relaxed));
-        self.short.store(guard::is_short(room.saturating_sub(used), floor, self.short.load(Relaxed)) || super::unseen::is_in_the_way(), Relaxed);
+        let free = room.saturating_sub(used);
+        self.short.store(guard::is_short(free, floor, self.short.load(Relaxed)) || super::unseen::is_in_the_way(), Relaxed);
+        self.rank_early.store(
+            room > 0 && early_rank_on() && guard::is_short(free, early_rank_floor(room), self.rank_early.load(Relaxed)),
+            Relaxed,
+        );
         self.left.store(limit::left([used, room]), Relaxed);
         Some((room, used))
     }
@@ -3049,5 +3099,19 @@ mod tests {
         }
         assert_eq!(card.memory().0, before_all, "reused allocations should fit in retained heaps: {}", card.line());
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn early_rank_floor_scales_across_card_sizes_and_is_off_by_default() {
+        const MIB: u64 = 1 << 20;
+        if std::env::var_os("XIAOHU_NATIVE_EARLY_TEXTURE_RANK").is_none() {
+            assert!(!early_rank_on());
+        }
+        assert_eq!(early_rank_floor(0), 0);
+        assert_eq!(early_rank_floor(4_096 * MIB), 1_024 * MIB);
+        assert_eq!(early_rank_floor(7_083 * MIB), 7_083 * MIB / 6);
+        assert_eq!(early_rank_floor(10_936 * MIB), 10_936 * MIB / 6);
+        assert_eq!(early_rank_floor(14_913 * MIB), 14_913 * MIB / 6);
+        assert_eq!(early_rank_floor(22_300 * MIB), 22_300 * MIB / 6);
     }
 }

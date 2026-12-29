@@ -17,8 +17,8 @@ bool careful_is_sound(float3 origin, float3 direction)
     uint3 o = asuint(origin) & 0x7FFFFFFFu;
     uint3 d = asuint(direction) & 0x7FFFFFFFu;
     uint largest = max(max(max(o.x, o.y), o.z), max(max(d.x, d.y), d.z));
-    // (`and`, not `&&`: that is a branch.)
-    return and(largest < 0x7F800000u, (d.x | d.y | d.z) != 0u);
+    // (`and`, not `&&`: that is a branch. 0x00800000 is the smallest normal number: a card may take a smaller one for nought, and three of those go nowhere.)
+    return and(largest < 0x7F800000u, (d.x | d.y | d.z) >= 0x00800000u);
 }
 
 // When a ray begins and ends: not behind where it starts, and the end not before the beginning. A beginning below nought is nought (as in the

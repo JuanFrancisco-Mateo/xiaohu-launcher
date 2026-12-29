@@ -1,9 +1,10 @@
-# Fetches the Intel XeSS runtime libraries (libxess.dll for XeSS-SR upscaling and libxell.dll for
-# Intel XeLL low latency) from Intel's official GitHub release (intel/xess) into xess\ in the
-# program folder (git-ignored), alongside Intel's LICENSE.txt and third-party-programs.txt.
-# They are Intel's files under the Intel Simplified Software License (saved beside them: read it);
-# this repository does not carry them, so each person gets them directly from Intel. Both the
-# release archive and each unpacked DLL are checked against the pinned SHA-256 of the tested SDK.
+# Fetches the Intel XeSS runtime libraries (libxess.dll for XeSS-SR upscaling, libxess_fg.dll for
+# XeSS frame generation, and libxell.dll for Intel XeLL low latency) from Intel's official GitHub
+# release (intel/xess) into xess\ in the program folder (git-ignored), alongside Intel's
+# LICENSE.txt and third-party-programs.txt. They are Intel's files under the Intel Simplified
+# Software License (saved beside them: read it); this repository does not carry them, so each
+# person gets them directly from Intel. The release archive and pinned DLLs are checked by SHA-256;
+# any DLL without a pinned hash yet is verified by the archive's hash and Intel's Authenticode signature.
 param(
     [string]$Version = '3.0.2',
     [string]$To = ''
@@ -18,8 +19,11 @@ $verNum = $Version.TrimStart('v')
 # Pinned Intel XeSS SDK release archive and extracted file SHA-256 hashes (SDK 3.0.2).
 $zipSha256 = '88B8A373F30E33F3558A77A93E634F11B8132FC3047EA1A8EDEEAD32B8471990'
 $dlls = [ordered]@{
-    'libxess.dll' = @{ Entry = 'bin/libxess.dll'; Sha256 = '251659DD84A3E84DE67C886A4186E01F3ECA49B00641906FE38BB6B807E5D5B7' }
-    'libxell.dll' = @{ Entry = 'bin/libxell.dll'; Sha256 = 'D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7' }
+    'libxess.dll'    = @{ Entry = 'bin/libxess.dll'; Sha256 = '251659DD84A3E84DE67C886A4186E01F3ECA49B00641906FE38BB6B807E5D5B7'; CheckIntelSig = $false }
+    'libxell.dll'    = @{ Entry = 'bin/libxell.dll'; Sha256 = 'D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7'; CheckIntelSig = $false }
+    # TODO: pin the uppercase SHA-256 of bin/libxess_fg.dll from XeSS_SDK_3.0.2.zip once verified from a real download.
+    # Until pinned, this DLL is verified by the archive's pinned SHA-256 and Intel's Authenticode signature.
+    'libxess_fg.dll' = @{ Entry = 'bin/libxess_fg.dll'; Sha256 = ''; CheckIntelSig = $true }
 }
 $notices = [ordered]@{
     'LICENSE.txt'              = 'LICENSE.txt'
@@ -47,11 +51,33 @@ function Get-File([string]$Url, [string]$OutPath) {
     $part
 }
 
+# Checks that a DLL carries a valid Authenticode signature issued to Intel (CN or O field).
+function Test-IntelSigned([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return @{ Ok = $false; Detail = 'file not found' }
+    }
+    $sig = try { Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop } catch { return @{ Ok = $false; Detail = $_.Exception.Message } }
+    $who = if ($sig -and $sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
+    $ok = [bool]($sig -and ($sig.Status -eq 'Valid') -and ($who -match '(?:^|,\s*)(?:CN|O)=[^,]*\bIntel\b'))
+    $detail = if ($sig) { "$($sig.Status)$(if ($who) { ', ' + $who })" } else { 'no signature result' }
+    return @{ Ok = $ok; Detail = $detail }
+}
+
 Write-Host "Intel XeSS runtime (XeSS SDK $verNum), from github.com/intel/xess:"
 $allPresent = $true
 foreach ($name in $dlls.Keys) {
+    $spec = $dlls[$name]
     $target = Join-Path $dest $name
-    if ((Test-Path -LiteralPath $target) -and (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -eq $dlls[$name].Sha256) {
+    $ok = $false
+    if (Test-Path -LiteralPath $target -PathType Leaf) {
+        if ($spec.Sha256) {
+            $ok = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -eq $spec.Sha256
+        } elseif ($spec.CheckIntelSig) {
+            # Without a pinned file hash yet, require a valid Intel signature before reusing a file on disk.
+            $ok = (Test-IntelSigned $target).Ok
+        }
+    }
+    if ($ok) {
         Write-Host "  $name already there"
     } else {
         $allPresent = $false
@@ -97,15 +123,25 @@ try {
             if (-not $entry) { throw "archive is missing $($spec.Entry)" }
             $target = Join-Path $dest $name
             $tmpOut = "$target.part"
+            try {
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmpOut, $true)
-            if ($verNum -eq '3.0.2') {
+            if ($verNum -eq '3.0.2' -and $spec.Sha256) {
                 $h = (Get-FileHash -LiteralPath $tmpOut -Algorithm SHA256).Hash
                 if ($h -ne $spec.Sha256) {
                     Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
                     throw "$name is not the file this build was tested with (SHA-256 $h); not kept"
                 }
             }
+            # Verify Intel's Authenticode signature for files that require it or have no pinned file hash yet.
+            if ($spec.CheckIntelSig -or -not $spec.Sha256) {
+                $sig = Test-IntelSigned $tmpOut
+                if (-not $sig.Ok) {
+                    Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+                    throw "$name is not validly signed by Intel ($($sig.Detail)); not kept"
+                }
+            }
             Move-Item -LiteralPath $tmpOut -Destination $target -Force
+            } finally { Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue }   # (Whatever stopped it: no half file stays.)
             $len = (Get-Item -LiteralPath $target).Length
             Write-Host ("  {0}  {1}" -f $name, $(if ($len -ge 1MB) { '{0:N1} MB' -f ($len / 1MB) } else { '{0:N0} KB' -f ($len / 1KB) }))
         }

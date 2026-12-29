@@ -203,6 +203,18 @@ pub(super) fn part() -> Option<f32> {
     (wish.who != Who::Own).then(|| f32::from_bits(wish.part))
 }
 
+/// Whether an external upscaler (DLSS or FSR) will run for the current choice, once [`install`] has probed them.
+/// None before libraries have been probed.
+pub(crate) fn external_wished() -> Option<bool> {
+    if KEPT.load(Relaxed) {
+        Some(false)
+    } else if LOOKED.load(Relaxed) {
+        Some(asked().who != Who::Own)
+    } else {
+        None
+    }
+}
+
 impl std::fmt::Display for Choice {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}, the engine draws {:.3} of the output's width and height", self.who.name(), f32::from_bits(self.part))
@@ -397,9 +409,14 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
     let mode = hooks.upscaler_mode.as_ref().ok_or("the engine: the choice of the upscaler is not in the table for this build")?;
     KEPT.store(kept, Relaxed);
     if !kept && let Some(card) = super::card::get() {
-        super::dlss::install(&card.device);
+        // (On a PC with a card of each maker NVIDIA's library is there, and would be handed the other one's device.)
+        if super::card::is_amds() && !crate::panels::on_wine() {
+            tracing::info!("DLSS: not looked for, the card is not NVIDIA's");
+        } else {
+            super::dlss::install(&card.device);
+        }
         super::fsr::install(&card.device);
-        super::xess::install();
+        super::xess::install(&card.device);
         LOOKED.store(true, Relaxed);
     }
     super::generate::camera_is(base, hooks);

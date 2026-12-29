@@ -8,11 +8,11 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 /// The name stands in the first so many bytes of a program. (Of 14,744 with a name the last one begins at byte 3,107.)
-const HEAD: usize = 4096;
+const HEAD: usize = 65536;
 /// What the compiler puts behind each.
 const TAIL: &str = "_Wrapped";
 /// How names begin, by stage.
-const STAGES: [&str; 5] = ["CS_", "PS_", "MS_", "VS_", "AS_"];
+const STAGES: [&str; 8] = ["CS_", "PS_", "MS_", "VS_", "AS_", "DS_", "HS_", "GS_"];
 
 const OTHER: &str = "other";
 const BEFORE: &str = "before drawing";
@@ -32,9 +32,9 @@ const BUILDS: &str = "structures for rays";
 const COPIES: &str = "copies";
 
 /// The first line that has a word of a program's name says what it is for. (So their order counts: a glass that breaks is no matter of patches of water.)
-const WORDS: [(&str, &[&str]); 13] = [
+const WORDS: [(&str, &[&str]); 14] = [
     (THINGS, &["Weathering", "Windshield", "Octa", "EntityMask", "entitymask", "PropFoliage"]),
-    (THROUGH, &["Glass", "Vfx", "AlphaTransmission", "AlphTransmission", "AlphaPrepass", "Particle", "Sprite", "PreRender", "Refraction", "corona", "Oit", "Trail_"]),
+    (THROUGH, &["Glass", "Vfx", "AlphaTransmission", "AlphTransmission", "AlphaPrepass", "ShadeAlpha", "lightAtlas", "Particle", "Sprite", "PreRender", "Refraction", "corona", "Oit", "Trail_"]),
     (INTERFACE, &["Bink", "GPSDraw", "Minimap", "MapBG", "MapFires", "FOW", "QrCode", "Reticule", "Rounded", "AreaDraw", "AreaPoly", "PhotoMode", "STUDIOSHOT"]),
     (AROUND, &["ScreenProbe", "Irradiance", "Primary_", "FinalGather", "BentCone", "AmbientMap", "AmbientCube", "SkyRadianceCache", "LightMixer", "ScreenSpaceRadiance", "PrefilterEnvMap", "SkyProbe", "Voxel"]),
     // (Only of dispatches: what is drawn with bones is a thing.)
@@ -44,17 +44,18 @@ const WORDS: [(&str, &[&str]); 13] = [
     ]),
     (AIR, &[
         "Raymarch", "Gather_Classified", "RayCoords", "Fog", "Cloud", "Sky", "Volumetric", "InscatteringVolume", "Atmosphere", "Scattering", "Transmittance", "AerialPerspective", "Density", "WindField", "GlobalWind", "Lightning", "Weather",
-        "Rain", "FireVolume", "Diffusion",
+        "Rain", "FireVolume", "Diffusion", "PrecisionVolume", "BoundaryIndirection",
     ]),
-    (SHADOWS, &["Shadow", "Cascade", "ESMGaussian", "JumpFlood", "NormalCones", "DenoiseSpatial"]),
+    (SHADOWS, &["Shadow", "shadow", "Cascade", "ESMGaussian", "JumpFlood", "NormalCones", "DenoiseSpatial"]),
+    (THROUGH, &["alphathreshold", "Transmission"]),
     (REFLECTIONS, &[
         "Reflect", "Mirror", "MIRROR_", "Raytrac", "RayPrePass", "RayBudget", "RayMiss", "RayBin", "RayTile", "RayCount", "VBuffer", "DeferredGather", "DeferredFallback", "TemporalResolve_", "TemporalResolve1", "TemporalResolve2",
-        "TemporalResolveOpaque", "TemporalResolveAlpha", "TemporalResolveWater", "SpatialFilter", "ResolveGBuffer", "GatherAlpha", "ShaderBin", "Tiling_", "GlossChain", "SVGF", "PPR_", "ResolveScreenSpace", "DenoiseInfo",
+        "TemporalResolveOpaque", "TemporalResolveAlpha", "TemporalResolveWater", "SpatialFilter", "ResolveGBuffer", "GatherAlpha", "ShaderBin", "Tiling_", "GlossChain", "SVGF", "PPR_", "ResolveScreenSpace", "DenoiseInfo", "VirtualTable", "ReconstructSurfaces",
     ]),
     (WATER, &["Water", "Ocean", "Foam", "Ripple", "SurfaceWave", "FFT", "Disturb", "BoatHull", "NearPlane", "FacingCount", "Patch", "Subdivision", "TileClassificationNeighborhood", "ClassifyTiles", "FillTile", "ClearTile"]),
     (AFTER, &[
         "Bloom", "SceneColor", "TAA", "TemporalAA", "LUT", "DOF", "CoC", "MotionBlur", "Lens", "Flare", "Ghost", "Glare", "Composite", "Luminance", "Exposure", "Histogram", "Gaussian", "PostFX", "PostFx", "Sharpen", "Upscale", "Disocclusion",
-        "Vignette", "Distortion", "HDR", "Aberrative", "Autofocus", "Tonemap", "Mosaic", "FreezeFrame", "Dithering", "BilateralBlur", "HeatHaze", "TurbulentDisplace", "Overlay",
+        "Vignette", "Distortion", "HDR", "Aberrative", "Autofocus", "Tonemap", "Mosaic", "FreezeFrame", "Dithering", "BilateralBlur", "HeatHaze", "TurbulentDisplace", "Overlay", "PassthroughCopy", "BlitColour", "SingleDrawBlur",
     ]),
     (LIGHT, &["Lighting", "PBR_MATERIAL", "Material", "SSS", "Light", "Hair", "Emissive"]),
     (THINGS, &["Deferred", "Textured", "GBuf", "Depth", "Transform", "Terrain", "Ped", "Stencil", "Cable", "Rope", "Mask", "Decoration", "Decal", "Imposter", "Trail", "Velocity", "Position", "Skin", "MinMax"]),
@@ -74,7 +75,7 @@ pub(super) fn met(hash: u64, code: &[u8]) {
 fn name(code: &[u8]) -> Option<&str> {
     let head = &code[..code.len().min(HEAD)];
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let begins = |i: usize| STAGES.iter().any(|s| head[i..].starts_with(s.as_bytes())) && (i == 0 || !is_word(head[i - 1]));
+    let begins = |i: usize| STAGES.iter().any(|s| head[i..].starts_with(s.as_bytes())) && (i == 0 || !is_word(head[i - 1]) || head[i - 1] == b'_');
     (0..head.len()).filter(|&i| begins(i)).find_map(|i| {
         let word = head[i..].split(|&b| !is_word(b)).next()?;
         let name = std::str::from_utf8(word).ok()?.strip_suffix(TAIL)?;
@@ -102,6 +103,10 @@ pub(super) fn of_program(name: &str) -> &'static str {
 
 /// What work is for that the clock has under this name; and what of it that is, in short.
 pub(super) fn of_work(name: &str) -> (&'static str, &str) {
+    if let Some(rest) = name.strip_prefix("pass [").and_then(|s| s.strip_suffix(']')) {
+        let sub = rest.rsplit(" | ").next().unwrap_or(rest);
+        return (of_subpass(sub), rest);
+    }
     if let Some(part) = name.strip_prefix("our own: ") {
         let upscales = ["DLSS", "Ray Reconstruction", "FSR or XeSS", "sharpening"].contains(&part);
         return (if upscales { UPSCALER } else { OWN }, part);
@@ -116,6 +121,130 @@ pub(super) fn of_work(name: &str) -> (&'static str, &str) {
         _ => OTHER,
     };
     (what, name)
+}
+
+/// Semantic sub-pass of a draw for pass-grouped timing (`XIAOHU_NATIVE_PC_RENDER_TIMES=3`).
+pub(super) fn draw_pass(title: &str, phase: Option<u32>, depth_only: bool) -> &'static str {
+    if depth_only {
+        if matches!(phase, Some(21..=26 | 46..=48)) {
+            return "shadows";
+        }
+        if phase == Some(65) {
+            return "depth";
+        }
+    }
+    match of_program(title) {
+        SHADOWS => "shadows",
+        WATER => "water",
+        THROUGH => "glass/transparent",
+        AIR => "sky/air",
+        REFLECTIONS => "reflections",
+        LIGHT => "lighting",
+        AROUND => "gi/probes",
+        AFTER => "post/bloom/dof",
+        INTERFACE => "interface",
+        THINGS => {
+            if has_any(title, &["Foliage", "Tree", "Grass", "Leaf", "Leaves", "Bark", "Plant", "Octa", "Imposter"]) {
+                "foliage"
+            } else if has_any(title, &["Vehicle", "Car", "Livery", "Wheel", "Tyre", "Windshield"]) {
+                "vehicles"
+            } else if has_any(title, &["Ped", "Hair", "Skin", "Cloth", "Face", "Eye"]) {
+                "peds"
+            } else if has_any(title, &["Terrain", "Road", "Landscape", "Ground"]) {
+                "terrain"
+            } else if has_any(title, &["Decal", "Weathering", "Trail"]) {
+                "decals"
+            } else if has_any(title, &["Prop", "Cable", "Rope", "Decoration"]) {
+                "props"
+            } else if depth_only || has_any(title, &["Depth", "Prepass"]) {
+                "depth"
+            } else {
+                "world/opaque"
+            }
+        }
+        _ => pass_of_phase(phase, depth_only, false),
+    }
+}
+
+/// Semantic sub-pass of a compute dispatch for pass-grouped timing (`XIAOHU_NATIVE_PC_RENDER_TIMES=3`).
+pub(super) fn compute_pass(title: &str, phase: Option<u32>) -> &'static str {
+    match of_program(title) {
+        BEFORE => {
+            if has_any(title, &["BatchCull", "Meshlet", "Imposter"]) {
+                "cull/meshlets"
+            } else if has_any(title, &["DepthPyramid", "MinMax"]) {
+                "depth pyramid"
+            } else if has_any(title, &["Skin", "Strand", "Hair", "Operation", "Technique", "Pose", "Blendshape", "Morphable", "Collision", "Projection"]) {
+                "skin/hair/face"
+            } else {
+                "before/other"
+            }
+        }
+        AROUND => "gi/probes",
+        REFLECTIONS => "rt reflections",
+        SHADOWS => "rt/tiled shadows",
+        LIGHT => "direct lighting",
+        AIR => "volumetrics/sky",
+        WATER => "water sim",
+        THROUGH => "particles/alpha",
+        AFTER => {
+            if has_any(title, &["Bloom", "Glare", "Flare", "Gaussian", "BilateralBlur", "SingleDrawBlur"]) {
+                "bloom"
+            } else if has_any(title, &["DOF", "CoC", "MotionBlur", "Autofocus"]) {
+                "dof/motion"
+            } else {
+                "post/tonemap"
+            }
+        }
+        INTERFACE => "interface",
+        THINGS => "world/compute",
+        _ => pass_of_phase(phase, false, true),
+    }
+}
+
+fn has_any(name: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| name.contains(w))
+}
+
+/// Fallback sub-pass from the engine's render phase when a program has no name or matched nothing.
+fn pass_of_phase(phase: Option<u32>, depth_only: bool, compute: bool) -> &'static str {
+    match phase {
+        Some(21..=26 | 46..=48) => if compute { "rt/tiled shadows" } else { "shadows" },
+        Some(65) => if compute { "depth pyramid" } else { "depth" },
+        Some(74) => "decals",
+        Some(9 | 76 | 77) => "foliage",
+        Some(38 | 79) => "peds",
+        Some(33 | 34) => "terrain",
+        Some(35 | 66 | 67 | 69 | 70 | 73 | 78 | 82) => {
+            if compute { "cull/meshlets" } else if depth_only { "depth" } else { "world/opaque" }
+        }
+        Some(45) => "cull/meshlets",
+        Some(11 | 17) => if compute { "water sim" } else { "water" },
+        Some(15 | 59) => if compute { "post/tonemap" } else { "post/bloom/dof" },
+        Some(18 | 43) => if compute { "rt reflections" } else { "reflections" },
+        Some(19) => "gi/probes",
+        Some(1) => if compute { "direct lighting" } else { "lighting" },
+        Some(36 | 40 | 41) => if compute { "volumetrics/sky" } else { "sky/air" },
+        Some(2 | 6 | 29..=31) => "interface",
+        _ => if depth_only { "depth" } else { "other" },
+    }
+}
+
+fn of_subpass(sub: &str) -> &'static str {
+    match sub {
+        "foliage" | "vehicles" | "peds" | "terrain" | "decals" | "props" | "depth" | "world/opaque" | "world/compute" => THINGS,
+        "shadows" | "rt/tiled shadows" => SHADOWS,
+        "gi/probes" => AROUND,
+        "reflections" | "rt reflections" => REFLECTIONS,
+        "lighting" | "direct lighting" => LIGHT,
+        "sky/air" | "volumetrics/sky" => AIR,
+        "water" | "water sim" => WATER,
+        "glass/transparent" | "particles/alpha" => THROUGH,
+        "bloom" | "dof/motion" | "post/tonemap" | "post/bloom/dof" => AFTER,
+        "cull/meshlets" | "depth pyramid" | "skin/hair/face" | "before/other" => BEFORE,
+        "interface" => INTERFACE,
+        _ => OTHER,
+    }
 }
 
 #[cfg(test)]
@@ -203,5 +332,27 @@ mod tests {
         // The first name stays.
         met(0xb15_0001, &code("PS_another"));
         assert_eq!(title([Some(0xb15_0001)]), "PS_draw");
+    }
+
+    #[test]
+    fn pass_names_and_missed_programs_are_classified() {
+        let code = |text: &str| [&b"DXBC\0"[..], text.as_bytes(), b"\0"].concat();
+        assert_eq!(name(&code("DS_CascadeShadows_PNTriTexture_12345678_Wrapped")), Some("DS_CascadeShadows_PNTriTexture"));
+        assert_eq!(name(&code("ptfx_CS_lightAtlas_Sprite_7939318e_Wrapped")), Some("CS_lightAtlas_Sprite"));
+        assert_eq!(of_program("PS_shadow_alphathreshold"), SHADOWS);
+        assert_eq!(of_program("PS_Transmission_alphathreshold_mv_uvdistort"), THROUGH);
+        assert_eq!(of_program("CS_TransmissionVolumetrics_Tiled"), AIR);
+        assert_eq!(of_program("CS_VirtualTable_SortJobs"), REFLECTIONS);
+        assert_eq!(of_program("CS_ShadeAlpha"), THROUGH);
+        assert_eq!(of_program("PS_PassthroughCopy"), AFTER);
+        assert_eq!(draw_pass("PS_PropFoliageDeferredTo_GBuffer", Some(76), false), "foliage");
+        assert_eq!(draw_pass("", Some(25), true), "shadows");
+        assert_eq!(draw_pass("PS_DeferredTextured", Some(65), true), "depth");
+        assert_eq!(compute_pass("CS_BatchCullMeshlets", Some(67)), "cull/meshlets");
+        assert_eq!(compute_pass("CS_BloomDownsampleKaris", Some(15)), "bloom");
+        assert_eq!(
+            of_work("pass [g-buffer, opaque | 6RT+D 1704x960 | vehicles]"),
+            (THINGS, "g-buffer, opaque | 6RT+D 1704x960 | vehicles"),
+        );
     }
 }

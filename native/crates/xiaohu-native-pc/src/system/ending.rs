@@ -5,7 +5,7 @@
 //! taken down, for they run until the last moment.
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
@@ -78,6 +78,9 @@ pub(super) fn install() {
     // SAFETY: a function of ours that is there for good.
     unsafe { SetConsoleCtrlHandler(Some(console_ends), 1) };
     watches_panics();
+    if let Err(why) = std::thread::Builder::new().name("pc-end".into()).spawn(helps) {
+        tracing::warn!("no thread waits for a crash: {why}");
+    }
 }
 
 /// A panic that comes to the edge of a function the engine calls ends the process there, past every handler of crashes and the C library's own: its
@@ -100,6 +103,9 @@ fn is_the_last(message: &str) -> bool {
 
 /// The process is about to end, for the code at `at` crashed. What was handed in to be saved still goes to disk, and nothing goes on shaking.
 fn crashed(at: usize) {
+    // (Before all else, and the saves alone: what is said of the crash takes locks and time, and may crash itself. So may the rest that is to be done at the
+    // end, which comes behind the log.)
+    saves_are_written(&saves::LINE);
     // (The thread that ends the game only looks at the clock. What the others wait for is what one wants to know.)
     if STOOD_STILL.contains(&at.wrapping_sub(super::base())) {
         within(Duration::from_secs(4), stood_still);
@@ -113,11 +119,15 @@ fn crashed(at: usize) {
                 }
                 tracing::error!("what was reported of it:\n{}", report.text.trim_end());
             }
+            match KNOWN_ENDS.iter().find(|stop| stop.0 == at.wrapping_sub(super::base())) {
+                Some((_, why)) => crate::render::record_ends_here(why),
+                None => crate::render::record_crash(&xiaohu_native_loader::locate(at)),
+            }
         });
     }
     // (And what is said from here on is written at once.)
     within(Duration::from_secs(4), xiaohu_native_core::logging::write_at_once);
-    seen_to(&saves::LINE, cleans_up);
+    within(REST, cleans_up);
     // (Unless another thread was at it for longer than one waits.)
     within(Duration::from_secs(4), xiaohu_native_core::logging::written);
 }
@@ -125,17 +135,59 @@ fn crashed(at: usize) {
 /// Who waits for whom, and whether it is the card.
 fn stood_still() {
     tracing::error!("the game has stood still for half a minute and ends itself; {}; this is where its threads are:", crate::render::how_far());
+    crate::render::record_ends_here("the game stood still for half a minute");
     xiaohu_native_loader::dump_stacks();
 }
 
-/// Has a thread of its own do it, and waits so long for that at the most: whoever crashed may hold what it needs. Whether it was done.
+/// Has another thread do it, and waits so long for that at the most: whoever crashed may hold what it needs. Whether it was done.
 fn within(time: Duration, f: impl FnOnce() + Send + 'static) -> bool {
     let (done, ready) = mpsc::channel();
-    let f = move || {
-        f();
-        let _ = done.send(());
-    };
-    std::thread::Builder::new().name("pc-end".into()).spawn(f).is_ok() && ready.recv_timeout(time).is_ok()
+    let work = Work { f: Box::new(f), done };
+    if WAITS.swap(false, AcqRel) {
+        *lock(&DESK.0) = Some(work);
+        DESK.1.notify_one();
+    } else if std::thread::Builder::new().name("pc-end".into()).spawn(move || work.is_done(|| ())).is_err() {
+        return false;
+    }
+    ready.recv_timeout(time).is_ok()
+}
+
+/// What somebody waits for in [`within`].
+struct Work {
+    f: Box<dyn FnOnce() + Send>,
+    done: mpsc::Sender<()>,
+}
+
+impl Work {
+    /// Does it, then `free`, and then says that it is done. (If it breaks nobody says so, and whoever waits hears that nobody will.)
+    fn is_done(self, free: impl FnOnce()) {
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(self.f)).is_ok();
+        free();
+        if done {
+            let _ = self.done.send(());
+        }
+    }
+}
+
+/// The thread that is there from the start on for this: a new one comes to nothing while somebody has the lock of Windows' loader, and that may be who
+/// crashed. What it is given, and whether it waits for something. (While it is at one thing that takes too long, new ones have to do.)
+static DESK: (Mutex<Option<Work>>, Condvar) = (Mutex::new(None), Condvar::new());
+static WAITS: AtomicBool = AtomicBool::new(false);
+
+fn helps() {
+    WAITS.store(true, Release);
+    loop {
+        let mut desk = lock(&DESK.0);
+        let work = loop {
+            match desk.take() {
+                Some(work) => break work,
+                None => desk = DESK.1.wait(desk).unwrap_or_else(|e| e.into_inner()),
+            }
+        };
+        drop(desk);
+        // (Free before whoever waited goes on: the next thing may come at once.)
+        work.is_done(|| WAITS.store(true, Release));
+    }
 }
 
 /// What else is to stop at the end: gamepads that shake.
@@ -220,31 +272,51 @@ pub fn end(why: &str) {
     end_then(why, || {});
 }
 
+/// Ends the game on the thread that calls this: it is told, its saves go to disk, and the process ends. For a thread of our own that is there already
+/// when a new one might not start (a stuck library holding the loader's lock).
+pub(crate) fn end_here(why: &str) {
+    if !begins_to_end() {
+        // (Another end is under way already; if a stuck library holds its thread, do not leave the process there for ever.)
+        std::thread::sleep(ASIDE + LONGEST + REST);
+        tracing::warn!("the game ends now: {why}, and the end before it did not finish in time");
+        // (That one may not have come to the saves at all, and the game ran on: none may be cut in half.)
+        gone(0);
+    }
+    // (In the words the launcher looks for: the message may have been behind the game, and then it says why.)
+    tracing::error!("the game ends here: {why}");
+    crate::render::record_ends(why);
+    crate::render::streamline::ended_in_good_order();
+    finish(|| {});
+}
+
 /// The same, and `then` right before the process is gone.
 fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
     if !begins_to_end() {
         return;
     }
     tracing::info!("the game ends: {why}");
+    crate::render::record_ends(why);
     crate::render::streamline::ended_in_good_order();
     // (Not on the thread that asks: the engine may wait for that one while it puts itself aside.)
-    let end = move || {
-        let (done, ready) = mpsc::channel();
-        let told = move || {
-            puts_aside(&CONSTRAINED, &ROUTINES);
-            let _ = done.send(());
-        };
-        if std::thread::Builder::new().name("pc-aside".into()).spawn(told).is_ok() && ready.recv_timeout(ASIDE).is_err() {
-            tracing::info!("the engine did not put itself aside in time");
-        }
-        ends_once_saved(&saves::LINE, LONGEST, || _ = within(REST, cleans_up), || {
-            then();
-            over(0)
-        });
-    };
-    if std::thread::Builder::new().name("pc-end".into()).spawn(end).is_err() {
+    if std::thread::Builder::new().name("pc-end".into()).spawn(move || finish(then)).is_err() {
         gone(1);
     }
+}
+
+/// The engine puts itself aside, what it handed in is saved, and the process ends.
+fn finish(then: impl FnOnce()) {
+    let (done, ready) = mpsc::channel();
+    let told = move || {
+        puts_aside(&CONSTRAINED, &ROUTINES);
+        let _ = done.send(());
+    };
+    if std::thread::Builder::new().name("pc-aside".into()).spawn(told).is_ok() && ready.recv_timeout(ASIDE).is_err() {
+        tracing::info!("the engine did not put itself aside in time");
+    }
+    ends_once_saved(&saves::LINE, LONGEST, || _ = within(REST, cleans_up), || {
+        then();
+        over(0)
+    });
 }
 
 /// The way to an end that loses no save: what the game handed in is written, then the rest is done; and what the game handed in meanwhile is written as
@@ -265,13 +337,17 @@ fn ends_once_saved(line: &saves::Line, at_most: Duration, cleans_up: impl FnOnce
 /// answer. (A program with a window hears of it only so.)
 pub(super) fn session_ends() {
     tracing::info!("Windows ends the session");
+    crate::render::record_ends_here("Windows ends the session");
     ends_soon(0);
 }
 
 /// Ctrl+C, or the console's window is closed. Windows has a thread of its own call this, and ends the process when it comes back.
 unsafe extern "system" fn console_ends(_what: u32) -> i32 {
     const BY_THE_CONSOLE: u32 = 0xC000_013A;
-    let _ = std::panic::catch_unwind(|| ends_soon(BY_THE_CONSOLE));
+    let _ = std::panic::catch_unwind(|| {
+        crate::render::record_ends_here("the console ends it");
+        ends_soon(BY_THE_CONSOLE)
+    });
     0
 }
 
@@ -322,8 +398,13 @@ pub(crate) fn gone(code: u32) -> ! {
 /// The process ends, whatever is being written.
 fn over(code: u32) -> ! {
     super::access_keys::ends();
+    // (Whoever closes the game, its window or the console, signs out, or has a card that stopped: no pipeline is to blame for that.)
+    if code != ABORTED {
+        crate::render::nothing_in_hand();
+    }
     // (The game may have drawn on while its saves were waited for.)
     crate::render::drawn_is_written(Duration::from_millis(800), true);
+    crate::render::record_flush();
     xiaohu_native_core::logging::written();
     // SAFETY: this process; nothing runs on after it.
     unsafe { TerminateProcess(GetCurrentProcess(), code) };
@@ -333,6 +414,7 @@ fn over(code: u32) -> ! {
 /// The game ends itself.
 extern "system" fn leave(code: i32) -> ! {
     tracing::info!("the game ends itself ({code}), asked at {}", from());
+    crate::render::record_ends_itself(code as u32);
     begins_to_end();
     ends_once_saved(&saves::LINE, LONGEST, || _ = within(REST, cleans_up), || over(code as u32));
     gone(code as u32)
@@ -353,6 +435,7 @@ const ABORTED: u32 = 3;
 
 /// The game or a library of it cannot go on.
 extern "system" fn given_up() -> ! {
+    crate::render::record_ends_here("the game or a library of it gave up");
     xiaohu_native_loader::log_crash(&format!("the game gave up, at {}", from()));
     ends_with(ABORTED)
 }
@@ -360,6 +443,7 @@ extern "system" fn given_up() -> ! {
 /// Something of ours cannot go on, and without it the game cannot. (Never `std::process::abort`: that is the end at once, with a save half handed in.)
 pub(crate) fn broken(why: &str) -> ! {
     tracing::error!("the game ends here: {why}");
+    crate::render::record_ends_here("something of ours cannot go on; the log says what");
     xiaohu_native_loader::log_crash(&format!("xiaohu-native: the game cannot go on: {why}"));
     ends_with(ABORTED)
 }
@@ -374,13 +458,17 @@ pub(crate) fn before_an_abort() {
 /// What an end that is not in good order does first: the saves handed in are written, as long as that takes on a slow drive, and nobody comes to them any
 /// more, whoever ends the process behind this; then the rest. (By other threads: this one may hold what they wait for.)
 fn seen_to(line: &'static saves::Line, cleans_up: fn()) {
+    saves_are_written(line);
+    within(REST, cleans_up);
+}
+
+fn saves_are_written(line: &'static saves::Line) {
     let writes = move || {
         if !line.close(SAVES) {
             tracing::warn!("saves: not everything handed in is on disk yet, and the game ends");
         }
     };
     within(SAVES + Duration::from_secs(1), writes);
-    within(REST, cleans_up);
 }
 
 /// The last things, and the end. The first who comes here sees to it; whoever comes after waits for it.
@@ -744,6 +832,28 @@ mod tests {
     #[test]
     fn who_asked_can_be_said() {
         assert!(!from().is_empty());
+    }
+
+    /// One thing after the other goes to the thread that is there, also behind one that broke; beside one that takes too long a new thread does it.
+    #[test]
+    fn what_a_crash_needs_done_is_done_by_the_thread_that_waits_for_it() {
+        const LONG: Duration = Duration::from_secs(20);
+        std::thread::Builder::new().name("pc-end-that-waits".into()).spawn(helps).unwrap();
+        // (Other tests give it work, too, and this one asks again then.)
+        let by = || {
+            let (says, who) = mpsc::channel();
+            assert!(within(LONG, move || says.send(std::thread::current().name().unwrap().to_owned()).unwrap()));
+            who.recv().unwrap()
+        };
+        let by_it = || (0..10_000).any(|_| by() == "pc-end-that-waits" || { std::thread::sleep(Duration::from_millis(1)); false });
+        assert!(by_it() && by_it());
+        assert!(!within(LONG, || panic!("the test's own: a thing that breaks")));
+        assert!(by_it());
+        let (go_on, waits) = mpsc::channel::<()>();
+        assert!(!within(Duration::from_millis(1), move || _ = waits.recv()));
+        assert!(within(LONG, || ()));
+        drop(go_on);
+        assert!(by_it());
     }
 
     /// In a process of its own, which it ends.

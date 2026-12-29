@@ -495,7 +495,7 @@ impl Recorder {
             self.mark(clock::COPIES, || "copies".into());
             let object = get::<usize>(item + 0x30);
             let api = get::<usize>(object + 0x20);
-            let done = match self.shared().textures.get(api) {
+            let done = match self.shared().textures.touched(api) {
                 Some(t) => self.rows_of_item(item, &t),
                 // (Nothing was drawn into it so far.)
                 None if self.r.draws(api) => return,
@@ -728,7 +728,7 @@ impl Recorder {
                 let planes = if matches!(get::<u8>(object + 0x3f), 0x14 | 0x76) { 2 } else { 1 };
                 return Ok(Side::Rows(object, address, [u32::from(get::<u8>(object + 0x42)).max(1), slices.max(1), planes]));
             }
-            if let Some(t) = r.textures.get(api) {
+            if let Some(t) = r.textures.touched(api) {
                 return Ok(Side::Ours(t));
             }
             let Some(What::Texture { desc, address }) = resources::what(api) else { return Err("a texture that is none".into()) };

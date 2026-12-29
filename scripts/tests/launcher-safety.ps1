@@ -161,3 +161,36 @@ foreach ($locale in Get-ChildItem -LiteralPath (Join-Path (Split-Path $scripts -
         if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }
     }
 }
+. ([scriptblock]::Create((Get-TestFunctions launch-checks @('Test-AmdCard','Test-NvidiaCard','Test-CardWithoutDlss','Test-RtxCard','Test-DlssNotWanted','Test-RtxDlssMissing')) -join "`n"))
+& {
+    foreach ($yes in 'NVIDIA GeForce RTX 4070', 'NVIDIA GeForce RTX 2060', 'NVIDIA GeForce RTX 5080', 'NVIDIA RTX 4000 Ada Generation', 'NVIDIA RTX PRO 6000 Blackwell', 'Quadro RTX 6000', 'NVIDIA L40S') {
+        if (-not (Test-RtxCard $yes)) { throw "Missed RTX card: $yes" }
+    }
+    foreach ($no in '', 'AMD Radeon RX 9070 XT', 'Intel(R) Arc(TM) B580 Graphics', 'NVIDIA GeForce GTX 1660', 'NVIDIA GeForce GTX 1080 Ti', 'NVIDIA GeForce GT 1030') {
+        if (Test-RtxCard $no) { throw "Non-RTX treated as RTX: $no" }
+    }
+    $savedUp = $env:XIAOHU_UPSCALER; $savedVUp = $env:VICTORY_UPSCALER
+    try {
+        Remove-Item Env:XIAOHU_UPSCALER, Env:VICTORY_UPSCALER -ErrorAction SilentlyContinue
+        if (-not (Test-RtxDlssMissing 'NVIDIA GeForce RTX 4070' $false @{} @{})) { throw 'Missing DLSS on RTX was not flagged' }
+        if (Test-RtxDlssMissing 'NVIDIA GeForce RTX 4070' $true @{} @{}) { throw 'Present DLSS on RTX was flagged' }
+        if (Test-RtxDlssMissing 'AMD Radeon RX 9070 XT' $false @{} @{}) { throw 'Non-RTX without DLSS was flagged' }
+        if (Test-RtxDlssMissing 'NVIDIA GeForce RTX 4070' $false @{ XIAOHU_UPSCALER = 'off' } @{}) { throw 'XIAOHU_UPSCALER=off was not respected' }
+        if (Test-RtxDlssMissing 'NVIDIA GeForce RTX 4070' $false @{ VICTORY_UPSCALER = 'off' } @{}) { throw 'VICTORY_UPSCALER=off was not respected' }
+        if (Test-RtxDlssMissing 'NVIDIA GeForce RTX 4070' $false @{ VICTORY_UPSCALER = ''; VICTORY_MENU_DLSS = 'off'; VICTORY_PC_FSR = '' } @{}) { throw 'VICTORY_MENU_DLSS=off was not respected' }
+        if (Test-RtxDlssMissing 'NVIDIA GeForce RTX 4070' $false @{} @{ upscaler = 'off' }) { throw 'settings.ini upscaler=off was not respected' }
+        if (-not (Test-RtxDlssMissing 'NVIDIA GeForce RTX 4070' $false @{ VICTORY_UPSCALER = '' } @{ upscaler = 'off' })) { throw 'Default in victory-settings.txt did not override old settings.ini off' }
+        if (-not (Test-RtxDlssMissing 'NVIDIA GeForce RTX 4070' $false @{ VICTORY_MENU_DLSS = 'quality' } @{ upscaler = 'off' })) { throw 'Mode in victory-settings.txt did not override old settings.ini off' }
+        if (-not (Test-RtxDlssMissing 'NVIDIA GeForce RTX 4070' $false @{} @{ upscaler = 'dlss' })) { throw 'settings.ini upscaler=dlss was wrongly treated as off' }
+        foreach ($m in @{ VICTORY_UPSCALER = 'fsr'; VICTORY_PC_FSR = '1' }, @{ VICTORY_PC_FSR = '1' }, @{ XIAOHU_UPSCALER = 'fsr' }, @{ XIAOHU_UPSCALER = '2' }, @{ VICTORY_UPSCALER = 'xess'; VICTORY_PC_FSR = '' }, @{ XIAOHU_UPSCALER = 'xess' }) {
+            if (Test-RtxDlssMissing 'NVIDIA GeForce RTX 4070' $false $m @{}) { throw "another upscaler was chosen, and the files were called missing: $($m.Keys) $($m.Values)" }
+        }
+        foreach ($r in 'fsr', '2', 'xess', '0') { if (Test-RtxDlssMissing 'NVIDIA GeForce RTX 4070' $false @{} @{ upscaler = $r }) { throw "settings.ini upscaler=$r was called missing" } }
+        foreach ($m in @{ XIAOHU_UPSCALER = 'dlss' }, @{ VICTORY_UPSCALER = 'default' }, @{ VICTORY_UPSCALER = 'dlss'; VICTORY_PC_FSR = '' }) { if (-not (Test-RtxDlssMissing 'NVIDIA GeForce RTX 4070' $false $m @{ upscaler = 'fsr' })) { throw "DLSS is wanted, and nothing was said: $($m.Keys) $($m.Values)" } }
+        $env:XIAOHU_UPSCALER = 'off'
+        if (Test-RtxDlssMissing 'NVIDIA GeForce RTX 4070' $false @{} @{}) { throw 'Env XIAOHU_UPSCALER=off was not respected' }
+    } finally {
+        if ($null -ne $savedUp) { $env:XIAOHU_UPSCALER = $savedUp } else { Remove-Item Env:XIAOHU_UPSCALER -ErrorAction SilentlyContinue }
+        if ($null -ne $savedVUp) { $env:VICTORY_UPSCALER = $savedVUp } else { Remove-Item Env:VICTORY_UPSCALER -ErrorAction SilentlyContinue }
+    }
+}

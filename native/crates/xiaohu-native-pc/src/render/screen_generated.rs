@@ -61,13 +61,17 @@ struct Feature {
 impl Feature {
     /// `list` is open.
     fn new(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: Made) -> Result<Feature, String> {
+        let began = slow::more().then(Instant::now);
         let library = match of.by {
-            Generator::Dlss => Library::Dlss(dlssg::Feature::new(list, of.of)?),
-            Generator::Fsr => Library::Fsr(fsrg::Generation::new(device, of.of, of.marks)?),
-            Generator::Mvfg => Library::Mvfg(mvfg::Context::new(device, of.of, of.marks)?),
-            Generator::Xess => return Err("XeSS makes them at the present".into()),
+            Generator::Dlss => dlssg::Feature::new(list, of.of).map(Library::Dlss),
+            Generator::Fsr => fsrg::Generation::new(device, of.of, of.marks).map(Library::Fsr),
+            Generator::Mvfg => mvfg::Context::new(device, of.of, of.marks).map(Library::Mvfg),
+            Generator::Xess => Err("XeSS makes them at the present".into()),
         };
-        Ok(Feature { library, of })
+        if let Some(began) = began {
+            slow::extra(slow::Extra::Generator, began.elapsed());
+        }
+        Ok(Feature { library: library?, of })
     }
 }
 

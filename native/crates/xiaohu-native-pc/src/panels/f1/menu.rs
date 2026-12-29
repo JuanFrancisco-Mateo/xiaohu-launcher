@@ -215,6 +215,7 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
     let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
+    super::fits::refresh_fg_tip(s);
     if s.menu.unread {
         s.menu.note = Some("Not kept yet: another program holds the menu's file.".to_owned());
         return;

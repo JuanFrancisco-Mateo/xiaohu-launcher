@@ -28,9 +28,13 @@ pub const LONGER: u32 = 1 << 7;
 /// What no Radeon has run yet, in our classic engine neither: four programs that trace rays as the converter has them, and the light of the frames
 /// before by hand (there too). Off unless asked for.
 pub const TEST: u32 = 1 << 8;
+/// Killed lanes of a pixel program go on to its end on the cards after the RX 6000 (`lower::with_kills_going_on`), but for seven programs over which cards
+/// were lost. On by itself on an RX 9000: an RX 9060 XT ran so for 36,000 frames (29 Dec 2026). On an RX 7000 off, for nobody has run one: there they leave at
+/// the kill as on an RX 6000, on which that has run for 27,000.
+pub const KILLS: u32 = 1 << 9;
 
 /// Each with its switch's name.
-pub const GROUPS: [(u32, &str); 9] = [
+pub const GROUPS: [(u32, &str); 10] = [
     (CURES, "XIAOHU_NATIVE_RADEON_CURES"),
     (JOINS, "XIAOHU_NATIVE_RADEON_JOINS"),
     (TAILS, "XIAOHU_NATIVE_RADEON_TAILS"),
@@ -40,28 +44,34 @@ pub const GROUPS: [(u32, &str); 9] = [
     (OWN, "XIAOHU_NATIVE_RADEON_OWN"),
     (LONGER, "XIAOHU_NATIVE_RADEON_LONGER"),
     (TEST, "XIAOHU_NATIVE_RADEON_TEST"),
+    (KILLS, "XIAOHU_NATIVE_RADEON_KILLS_GO_ON"),
 ];
 pub const ALL: u32 = (1 << GROUPS.len()) - 1;
-/// Those that are on where nothing is asked: what Radeons run with in our classic engine.
-pub const USUAL: u32 = ALL & !TEST;
+/// Those that are on where nothing is asked, but on an RX 9000 ([`usual`]).
+pub const USUAL: u32 = ALL & !(TEST | WAVES | KILLS);
+
+/// Those that are on where nothing is asked: each kind of card has the form that has run on it, and an RX 7000 the RX 6000's.
+pub const fn usual(rx_9000: bool) -> u32 {
+    if rx_9000 { USUAL | WAVES | KILLS } else { USUAL }
+}
 
 static ON: AtomicU32 = AtomicU32::new(USUAL);
 static RX_9000: AtomicBool = AtomicBool::new(false);
 
-/// The groups that are otherwise than in [`USUAL`] by their switches: `0`, `off`, `false` or `no`, and `1`, `on`, `true` or `yes`. `said` has a
-/// switch's value.
-pub fn otherwise(said: impl Fn(&str) -> Option<String>) -> u32 {
+/// The groups that are otherwise than [`usual`] on this kind of card by their switches: `0`, `off`, `false` or `no`, and `1`, `on`, `true` or `yes`. `said`
+/// has a switch's value.
+pub fn otherwise(rx_9000: bool, said: impl Fn(&str) -> Option<String>) -> u32 {
     let asked = |name: &str| match said(name)?.trim().to_ascii_lowercase().as_str() {
         "0" | "off" | "false" | "no" => Some(false),
         "1" | "on" | "true" | "yes" => Some(true),
         _ => None,
     };
-    GROUPS.iter().filter(|g| asked(g.1).is_some_and(|on| on != (USUAL & g.0 != 0))).fold(0, |all, g| all | g.0)
+    GROUPS.iter().filter(|g| asked(g.1).is_some_and(|on| on != (usual(rx_9000) & g.0 != 0))).fold(0, |all, g| all | g.0)
 }
 
 /// For the programs made from now on in this process: the groups that are otherwise than usual, and whether the card is an RX 9000.
 pub fn set(otherwise: u32, rx_9000: bool) {
-    ON.store((USUAL ^ otherwise) & ALL, Relaxed);
+    ON.store((usual(rx_9000) ^ otherwise) & ALL, Relaxed);
     RX_9000.store(rx_9000, Relaxed);
 }
 
@@ -91,12 +101,18 @@ fn rx_9000_has(group: u32) -> bool {
 /// Three more pixel programs with which Radeons were lost under our classic engine while killed lanes went on in them (`super::LEAVING` has the others).
 const LEAVE_AT_THE_KILL: [u64; 3] = [0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18_c894, 0xc10e_7d95_d826_6d2a];
 
-pub(crate) fn leaves_at_the_kill(hash: u64) -> bool {
+fn leaves_at_the_kill(hash: u64) -> bool {
     has(CURES) && LEAVE_AT_THE_KILL.contains(&hash)
 }
 
+/// Whether the killed lanes of the pixel program `hash` go on to its end: with [`KILLS`], on a card after the RX 6000.
+pub(crate) fn kills_go_on(hash: u64) -> bool {
+    has(KILLS) && radeon() == Some(Radeon::Later) && !super::LEAVING.contains(&hash) && !leaves_at_the_kill(hash)
+}
+
 /// The bounced light. Its place in the heap comes from behind a branch each lane takes for itself; a lane that did not take it holds 0. An
-/// RX 6000 told that the place is the same in every lane can take the wrong lane's, a view of another kind, and lose its device.
+/// RX 6000 told that the place is the same in every lane can take the wrong lane's, a view of another kind, and lose its device. (That is our classic
+/// engine's translation. Here the program opens no place in the heap by a number of its own, so it is the same on every Radeon: seen in the pack.)
 const BOUNCED_LIGHT: u64 = 0x3e7c_51f5_a390_d0f0;
 
 /// Falling rain: each drop takes its views by numbers of its own. Told that they are the same in every lane, a Radeon draws green and blue
@@ -158,11 +174,31 @@ mod tests {
         for (group, name) in GROUPS {
             assert!(!with(None, ALL, true, || has(group)), "{name}");
             assert!(with(Some(Radeon::Later), ALL, false, || has(group)), "{name}");
-            let other = otherwise(|n| (n == name).then(|| if group == TEST { "1" } else { " Off " }.to_owned()));
-            assert_eq!(other, group, "{name}");
+            for rx_9000 in [false, true] {
+                let other = otherwise(rx_9000, |n| (n == name).then(|| if group & usual(rx_9000) == 0 { "1" } else { " Off " }.to_owned()));
+                assert_eq!(other, group, "{name}");
+            }
             assert!(!with(Some(Radeon::Rdna2), ALL & !group, false, || has(group)), "{name}");
         }
-        assert_eq!([None, Some("1"), Some("0"), Some("what")].map(|v| otherwise(|_| v.map(str::to_owned))), [0, TEST, USUAL, 0]);
+        for rx_9000 in [false, true] {
+            let all = [None, Some("1"), Some("0"), Some("what")].map(|v| otherwise(rx_9000, |_| v.map(str::to_owned)));
+            assert_eq!(all, [0, ALL & !usual(rx_9000), usual(rx_9000), 0]);
+        }
+    }
+
+    /// An RX 9000 has the form that ran on one, and an RX 7000, which nobody has tried, the RX 6000's unless somebody asks for the other.
+    #[test]
+    fn killed_lanes_go_on_where_that_has_run_or_is_asked_for() {
+        let some = 0x0123_4567_89ab_cdef;
+        for rx_9000 in [false, true] {
+            assert_eq!(with(Some(Radeon::Later), usual(rx_9000), rx_9000, || kills_go_on(some)), rx_9000);
+            assert!(with(Some(Radeon::Later), ALL, rx_9000, || kills_go_on(some)));
+            for hash in LEAVE_AT_THE_KILL.into_iter().chain(super::super::LEAVING) {
+                assert!(!with(Some(Radeon::Later), ALL, rx_9000, || kills_go_on(hash)), "{hash:016x}");
+            }
+        }
+        assert!(![Some(Radeon::Rdna2), None].into_iter().any(|card| with(card, ALL, false, || kills_go_on(some))));
+        assert_eq!((usual(false) & (WAVES | KILLS | TEST), usual(true) & (WAVES | KILLS | TEST)), (0, WAVES | KILLS));
     }
 
     #[test]

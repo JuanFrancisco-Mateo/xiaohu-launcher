@@ -1610,7 +1610,7 @@ function Read-RunLog([string]$Path) {
         LogVersion = ''; LogRamMB = 0; LogCommitLimitMB = [int64]0; LogCardMB = 0; HostGpuFailure = $false
         OtherCommitPeakMB = [int64]0; OtherCommitPeakSysMB = [int64]0; OtherCommitPeakProcMB = [int64]0
         FgUploadStutterBlocks = 0; FgUploadStutterGrows = 0; FgUploadStutterMaxMs = 0.0
-        LowRamMade = 0; LowRamMadeMs = 0.0; LowRamMadeBeside = 0.0; XessInstead = ''
+        LowRamMade = 0; LowRamMadeMs = 0.0; LowRamMadeBeside = 0.0; XessInstead = ''; NvidiaFilesMissing = $false; NvidiaFilesWhy = ''
         CardBusyWorldCount = 0; CardBusy100Count = 0
         WorldMakingMax = 0; WorldMakingBlocks = 0; LastMakingPending = 0; InPlayCompiledCount = 0; InPlayCompiledMs = 0.0
         PageFaultsTotal = [int64]0; PageFaultsPeakDelta = [int64]0
@@ -1751,6 +1751,10 @@ function Read-RunLog([string]$Path) {
                 $r.Model = "$($Matches[1]).$($Matches[2])"; $r.Rejected = $true
                 $r.Stage = [math]::Max(3, $r.Stage)
             }
+        }
+        if ($l -match '^# launcher:\s*Missing NVIDIA files\b') {
+            $r.NvidiaFilesMissing = $true
+            $r.NvidiaFilesWhy = if ($l -match 'The folder named for them has none') { 'named' } elseif ($l -match 'The last fetch failed: ([a-z]+)(?: ([\w ]{1,60}))?\s*$') { "$($Matches[1]) $($Matches[2])".Trim() } else { '' }
         }
         if ($r.Lines -le 3 -and ($l.StartsWith('# console=') -or ($l.StartsWith('# xiaohu=') -and $l -match '\bconsole='))) {
             $r.Header = $l
@@ -4228,12 +4232,32 @@ function Get-LighterStep($Run, [string]$Of) {
         if ($Run.FgOn) { return @{ Key = 'fg off'; Do = 'Turn frame generation off in the F1 menu.' } }
         return @{ Key = 'smaller'; Do = 'Choose a smaller output size in the launcher.' }
     }
+    if ($Run.NvidiaFilesMissing -and "$($Run.UpscalerNote)" -notlike 'DLSS*') {
+        return @{ Key = 'nvidia files'; Do = (Get-NvidiaFilesDo $Run) }
+    }
     return @{ Key = 'upscaler'; Do = 'Choose a faster upscaler setting in the F1 menu, Performance for instance.' }
 }
 
 $script:closePrograms = 'Close other programs before you play, first the browser and anything that records.'
 $script:growPageFile = 'Let Windows manage the size of the page file, on a drive with 40 GB free.'
 $script:sendReport = 'You need not change anything for this: send us this report.'
+$script:getNvidiaDlss = 'Click Get NVIDIA DLSS on the Play page in Xiaohu-Launcher.cmd, or run Get-NVIDIA-DLSS.cmd in the Xiaohu folder once.'
+# What was missing, with why the last fetch failed where the start knew it, and what to do about it.
+function Get-NvidiaFilesWhat($Run) {
+    $why = switch -Regex ("$($Run.NvidiaFilesWhy)") {
+        '^named' { ' The folder named for them in the settings has none.' }
+        '^net' { " NVIDIA's place on github.com could not be reached$(if ($Run.NvidiaFilesWhy -match '^net (.+)$') { " ($($Matches[1]))" }): the connection, a VPN or a firewall." }
+        '^room' { ' The drive was full when they were fetched.' }
+        '^access' { ' Windows did not let the launcher write into its folder: a virus scanner, Controlled folder access or a protected folder.' }
+        '^signed' { " A file came without NVIDIA's valid signature and was removed." }
+        '^other' { " The fetch failed ($($Run.NvidiaFilesWhy -replace '^other ?'))." }
+    }
+    return "NVIDIA's DLSS files were missing, so the game ran without DLSS$(if (-not $Run.FgOn) { ' and without frame generation' }).$why"
+}
+function Get-NvidiaFilesDo($Run) {
+    if ("$($Run.NvidiaFilesWhy)" -eq 'named') { return 'Take the line VICTORY_STREAMLINE_DIR or XIAOHU_DLSS_PATH out of victory-settings.txt, or put the files into that folder.' }
+    return $script:getNvidiaDlss
+}
 
 # What the log proves, as findings for the player: Rank (higher first), Key (one thing to do; findings that share it are
 # told together), What, Do. A number or a line of the log stands behind each; what only may be is said so.
@@ -4247,6 +4271,12 @@ function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]
     $other = Get-OtherCommitFact $Run
     $card = Get-CardMemoryFact $Run $CardMB
     $speed = Get-SpeedFact $Run
+
+    # Missing NVIDIA DLSS / Streamline files on an RTX card: without them neither DLSS nor DLSS frame generation runs.
+    $nvidiaMissing = [bool]$Run.NvidiaFilesMissing -and "$($Run.UpscalerNote)" -notlike 'DLSS*'
+    if ($nvidiaMissing) {
+        & $add 105 'nvidia files' (Get-NvidiaFilesWhat $Run) (Get-NvidiaFilesDo $Run)
+    }
 
     # Memory of the PC. Refused memory is the worst: it can also draw wrong or hang the card.
     $refused = [math]::Max([int64]$w.Refused, [int64]$w.Paid + [int64]$w.Without)
@@ -4355,6 +4385,7 @@ function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]
         $scale = if ($Run.InEffectMode -and "$($Run.InEffectMode['render'])" -match '\(scale (0\.\d+|1\.0+)\)') { [double]::Parse($Matches[1], $inv) } else { 0.0 }
         if ($Run.FgOn -and $scale -gt 0.55) { & $add 62 'upscaler' $say 'Choose a faster upscaler setting in the F1 menu, Performance for instance.' }
         elseif ($Run.FgOn) { & $add 62 'close' $say $script:closePrograms }
+        elseif ($nvidiaMissing) { & $add 62 'nvidia files' $say (Get-NvidiaFilesDo $Run) }
         # (It needs memory of both kinds: our own settings leave it off with 16 GB of RAM and on a 6 GB card.)
         elseif (([int64]$Run.LogRamMB -gt 0 -and [int64]$Run.LogRamMB -lt 20480) -or ($card.SizeMB -gt 0 -and $card.SizeMB -lt 7000)) { & $add 62 'close' $say $script:closePrograms }
         else { & $add 62 'fg on' $say 'Turn frame generation (2x) on in the F1 menu: it shows more pictures without more work for the processor.' }
@@ -4367,7 +4398,7 @@ function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]
         & $add 59 'clock' "At $($speed.Fps.ToString('0', $inv)) rendered frames a second one thing matters that this log does not say: how fast the graphics card really ran." 'Add the line XIAOHU_CARD_CLOCKS=1 to victory-settings.txt, play ten minutes and send us the new report.'
     }
     if ($BarOff -and $speed -and $speed.Fps -lt 40.0) {
-        & $add 44 'bar' 'Resizable BAR is off. That cost 6% of the frame rate in our test, and more where much is drawn.' 'Turn on Resizable BAR (also called Above 4G Decoding or Smart Access Memory) in the BIOS of your PC.'
+        & $add 44 'bar' 'Resizable BAR is off. That cost 6% of the frame rate in our test, and more where much is drawn.' 'Open the launcher, page "This PC", row "Resizable BAR": it looks how your Windows starts and then shows the steps. Change nothing in the BIOS before that: on a PC whose Windows starts the old way (Legacy) it would not start any more.'
     }
 
     # Shaders, where they were built in play (behind a loading screen they disturb nobody).
@@ -4536,6 +4567,10 @@ function Get-PlainCauses($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]$Sy
     $verParsed = ConvertTo-ReportVersion $verRaw
 
     if ($Run) {
+        if ($Run.NvidiaFilesMissing -and "$($Run.UpscalerNote)" -notlike 'DLSS*') {
+            $items.Add("- $(Get-NvidiaFilesWhat $Run) $(Get-NvidiaFilesDo $Run)")
+        }
+
         # (1) Frame-thread 128 MB upload heap grows coinciding with >150 ms stutters = PC short of memory.
         if ([int]$Run.FgUploadStutterBlocks -gt 0) {
             $nBlk = [int]$Run.FgUploadStutterBlocks
@@ -5393,6 +5428,15 @@ function Invoke-Report {
         }
         catch { }
         try { Set-Clipboard -Value $text -ErrorAction Stop; Write-Host 'Also on the clipboard: paste it where you were asked for it.' } catch { }
+        # The records of Native on a Radeon, whole.
+        try {
+            if (-not $Log -and (Get-Command Copy-NativeRecords -ErrorAction SilentlyContinue)) {
+                $records = @(Copy-NativeRecords (Get-NativePlace (Read-VictorySettingsMap (Join-Path $repo 'victory-settings.txt')) $repo) $repo)
+                if ($records.Count) {
+                    Write-Host "Please send these files from this folder: victory-report.txt, $($records -join ', ')"
+                }
+            }
+        } catch { }
     }
     return $lines
 }
@@ -7500,6 +7544,11 @@ function Invoke-SelfTest {
             @{ Name = 'a long picture beside quick blocks'; Rows = @($nwLowRam | ForEach-Object { $_ -replace 'in 349\.3 ms, the longest 255\.1 ms', 'in 9.3 ms, the longest 5.1 ms' }); Want = @()
                 Numbers = @('  short of memory: 3 blocks made in 9.3 ms on frame threads beside a picture of 568.3 ms') }
             @{ Name = 'XeSS without its file'; Rows = @(& $nwRow 3 'WARN xiaohu_gpu::dlss: XeSS was chosen but is not there (Intel XeSS runtime not found (no libxess.dll in xess\; run Get-Intel-XeSS.cmd)); in its place upscales: FSR'); Want = @('1. XeSS was chosen, but its file was not there: FSR upscaled in its place.*Get-Intel-XeSS.cmd*') }
+            @{ Name = 'missing NVIDIA files, slow processor'; Rows = @('# launcher: Missing NVIDIA files: running without DLSS and frame generation.'); Fps = '24.0'; Busy = 60; Want = @("1. NVIDIA's DLSS files were missing*without DLSS and without frame generation.*Your processor and memory hold the game up more*at 24 rendered*Get NVIDIA DLSS*Get-NVIDIA-DLSS.cmd*") }
+            @{ Name = 'missing NVIDIA files, and why'; Rows = @('# launcher: Missing NVIDIA files: running without DLSS and frame generation. The last fetch failed: net NameResolutionFailure'); Want = @("1. NVIDIA's DLSS files were missing*github.com could not be reached (NameResolutionFailure)*Get-NVIDIA-DLSS.cmd*") }
+            @{ Name = 'an empty folder named for NVIDIA files'; Rows = @('# launcher: Missing NVIDIA files: running without DLSS and frame generation. The folder named for them has none.'); Want = @("1. NVIDIA's DLSS files were missing*folder named for them*Take the line VICTORY_STREAMLINE_DIR or XIAOHU_DLSS_PATH out*") }
+            @{ Name = 'missing NVIDIA files, with card reset'; Rows = @('# launcher: Missing NVIDIA files: running without DLSS and frame generation.', $nwRemoved); Want = @("1. NVIDIA's DLSS files were missing*Get-NVIDIA-DLSS.cmd*", '2. The graphics card stopped answering or was reset.*') }
+            @{ Name = 'missing NVIDIA files, DLSS ran anyway'; Rows = @('# launcher: Missing NVIDIA files: running without DLSS and frame generation.', (& $nwRow 3 'INFO xiaohu_gpu::dlss: render=1280x720 output=2560x1440 perf_quality=Performance preset=M flags=0x1 DLSS: feature made')); Want = @() }
             @{ Name = 'nearly full'; Rows = @(& $nwRow 100 'WARN xiaohu_gpu::shadow: Low Windows commit headroom: only 1.4 GiB left'); Want = @('1. RAM and page file together were nearly full.*page file*') }
             @{ Name = 'a small card'; Rows = @($nwRescue); Want = @("1. The graphics card's memory was too small*3 times*smaller output size*"); Numbers = @('  streaming rescue: 2 at its stop, 1 in a wait, budget up to 2884 MB') }
             @{ Name = 'a full card'; Rows = @(& $nwBudget 11800 11242); Want = @("1. The graphics card's memory was full (up to 11.5 GB used, down to 11.0 GB allowed by Windows).*smaller output size*") }

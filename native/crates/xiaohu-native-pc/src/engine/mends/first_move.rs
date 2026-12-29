@@ -1,5 +1,5 @@
-//! How far the title says a thing moved in its first frame. Only with `XIAOHU_NATIVE_FIRST_MOVE=1`: Classic does this by
-//! itself, but nobody has looked at it with this renderer yet.
+//! How far the title says a thing moved in its first frame. (`XIAOHU_NATIVE_FIRST_MOVE=0`: what it says. Classic does this by
+//! itself too.)
 //!
 //! **What goes wrong.** When the title hands an object's state to its drawable (`0x8EEE0`) it
 //! stores the way the drawable came since the last time, packed into 32 bits, at `+0xF4` of the
@@ -21,7 +21,7 @@ use super::{Mend, Site};
 
 pub(super) const MEND: Mend = Mend {
     switch: "XIAOHU_NATIVE_FIRST_MOVE",
-    by_itself: false,
+    by_itself: true,
     does: "things just made count as standing still",
     sites: &SITES,
     place,

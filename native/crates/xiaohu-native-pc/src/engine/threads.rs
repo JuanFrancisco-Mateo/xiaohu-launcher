@@ -298,6 +298,43 @@ mod tests {
         assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
         assert_eq!(resolve_workers(None, 8, 12), Some(6));
     }
+
+    #[test]
+    fn recording_workers_by_fast_cores_avoid_hybrid_e_core_spill() {
+        // Stays >= BUILT + 1 (6) on <=4 fast cores so title async-compute stays off unless 5 is asked.
+        assert_eq!(default_workers_by_fast(8, 8, 4), Some(6));
+        assert_eq!(default_workers_by_fast(8, 16, 4), Some(6));
+        // SMT-off 8C/8T (or affinity 0x5555): capped by logical/2 so 8 logical threads are not oversubscribed.
+        assert_eq!(default_workers_by_fast(8, 8, 8), Some(6));
+        // 6C/12T, 6P+4E (16T, 6P), 6P+8E (20T, 6P), 6P/6T+8E (14T, 6P): all 6 instead of spilling onto E-cores.
+        assert_eq!(default_workers_by_fast(8, 12, 6), Some(6));
+        assert_eq!(default_workers_by_fast(8, 16, 6), Some(6));
+        assert_eq!(default_workers_by_fast(8, 20, 6), Some(6));
+        assert_eq!(default_workers_by_fast(8, 14, 6), Some(6));
+        // 8C/16T and 8P/8T+12E (20T, 8P): stay at 8.
+        assert_eq!(default_workers_by_fast(8, 16, 8), Some(8));
+        assert_eq!(default_workers_by_fast(8, 20, 8), Some(8));
+        assert_eq!(default_workers_by_fast(5, 16, 8), None);
+        // Explicit override still wins; invalid values fall back to fast-core cap.
+        assert_eq!(resolve_workers_with(None, 8, 16, Some(6)), Some(6));
+        assert_eq!(resolve_workers_with(None, 8, 8, Some(4)), Some(6));
+        assert_eq!(resolve_workers_with(Some("5"), 8, 16, Some(6)), None);
+        assert_eq!(resolve_workers_with(Some("7"), 8, 16, Some(6)), Some(7));
+        assert_eq!(resolve_workers_with(Some("bad"), 8, 16, Some(6)), Some(6));
+    }
+
+    #[test]
+    fn four_thread_mode_keeps_titles_five_recorders_without_async_compute() {
+        assert!(!keep_built_on_four(None, 4, false, false));
+        assert!(keep_built_on_four(None, 4, true, false));
+        assert!(keep_built_on_four(None, 2, true, false));
+        // More than 4 usable threads, explicit worker override, or requested async compute keep existing behavior.
+        assert!(!keep_built_on_four(None, 5, true, false));
+        assert!(!keep_built_on_four(None, 6, true, false));
+        assert!(!keep_built_on_four(None, 8, true, false));
+        assert!(!keep_built_on_four(Some("6"), 4, true, false));
+        assert!(!keep_built_on_four(None, 4, true, true));
+    }
 }
 
 unsafe extern "C" {
@@ -821,10 +858,30 @@ fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
 }
 
+/// Recording-thread count capped by fast physical cores (`XIAOHU_NATIVE_SUBRENDER_BY_FAST=1`).
+///
+/// Caps [`default_workers`] at `fast_cores` (`6` on 6P+4E / 6P+8E hybrids instead of `8`, `6` on 8C/8T and 4C/8T, `8` on 8C/16T+),
+/// while staying above [`BUILT`] (`5`) so the title's async-compute switch stays unchanged unless the user explicitly asks for `5`.
+fn default_workers_by_fast(most: usize, logical_frame_threads: usize, fast_cores: usize) -> Option<usize> {
+    if most <= BUILT {
+        return None;
+    }
+    Some(fast_cores.min(logical_frame_threads / 2).clamp(BUILT + 1, most))
+}
+
 /// Parses `XIAOHU_NATIVE_SUBRENDER_WORKERS` if set, otherwise returns [`default_workers`].
+#[cfg(test)]
 fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usize) -> Option<usize> {
+    resolve_workers_with(asked, most, logical_frame_threads, None)
+}
+
+fn resolve_workers_with(asked: Option<&str>, most: usize, logical_frame_threads: usize, fast_cores: Option<usize>) -> Option<usize> {
+    let default = || match fast_cores {
+        Some(cores) => default_workers_by_fast(most, logical_frame_threads, cores),
+        None => default_workers(most, logical_frame_threads),
+    };
     let Some(text) = asked else {
-        return default_workers(most, logical_frame_threads);
+        return default();
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n <= BUILT => {
@@ -839,7 +896,7 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
         }
         Ok(n) => Some(n),
         Err(_) => {
-            let fallback = default_workers(most, logical_frame_threads);
+            let fallback = default();
             let shown = fallback.unwrap_or(BUILT);
             tracing::warn!("recording threads: XIAOHU_NATIVE_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {shown}");
             fallback
@@ -847,12 +904,40 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
     }
 }
 
+/// When `four_thread_keep_built` is set (`XIAOHU_NATIVE_FOUR_THREAD_WORKERS=1`, off by default),
+/// the process has at most 4 usable logical threads, no explicit worker count was asked, and async
+/// compute was not requested, keep the title's built-in [`BUILT`] (5) recording threads while still
+/// patching its async-compute switch off.
+fn keep_built_on_four(
+    asked: Option<&str>,
+    logical_frame_threads: usize,
+    four_thread_keep_built: bool,
+    keep_async: bool,
+) -> bool {
+    asked.is_none() && four_thread_keep_built && logical_frame_threads <= 4 && !keep_async
+}
+
+/// Patches only the title's async-compute switch off so keeping [`BUILT`] (5) recording threads
+/// stays consistent with `threads_async::kept() == false` (`render/hooks.rs`, `engine/order.rs`).
+fn disable_async_compute(s: &Subrender, base: usize) -> Result<(), String> {
+    let mut new = s.async_compute.old.to_vec();
+    if let Some(last) = new.last_mut() {
+        *last = 0;
+    }
+    // SAFETY: `s` is for this exact image at `base`, bytes are verified before patching, and no title code runs yet.
+    unsafe { xiaohu_native_loader::patch(base + s.async_compute.rva, s.async_compute.old, &new) }
+        .map_err(|e| format!("async compute's switch at title+{:#x} not patched: {e}", s.async_compute.rva))
+}
+
 /// The recording threads to run, if more than the build's: what
 /// `XIAOHU_NATIVE_SUBRENDER_WORKERS` asks for, else [`default_workers`] for the
 /// effective title/frame processor pool.
-fn asked(most: usize) -> Option<usize> {
-    let logical = xiaohu_native_core::processors::usable();
-    resolve_workers(std::env::var("XIAOHU_NATIVE_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
+fn asked(asked_env: Option<&str>, logical: usize, most: usize) -> Option<usize> {
+    let fast_cores = xiaohu_native_core::switch::on("XIAOHU_NATIVE_SUBRENDER_BY_FAST").then(xiaohu_native_core::processors::fast_cores);
+    if let Some(cores) = fast_cores {
+        tracing::info!("recording threads: capping by {cores} fast cores (XIAOHU_NATIVE_SUBRENDER_BY_FAST=1)");
+    }
+    resolve_workers_with(asked_env, most, logical, fast_cores)
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -865,8 +950,22 @@ pub fn recording_threads(base: usize) {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return;
     };
+    let asked_env = std::env::var("XIAOHU_NATIVE_SUBRENDER_WORKERS").ok();
+    let logical = xiaohu_native_core::processors::usable();
+    let four_keep = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FOUR_THREAD_WORKERS");
+    if four_keep && logical <= 4 && asked_env.is_none() && keep_built_on_four(None, logical, true, super::threads_async::asked()) {
+        match disable_async_compute(s, base) {
+            Ok(()) => {
+                tracing::info!(
+                    "recording threads: keeping title's {BUILT} on {logical} threads; async compute off (XIAOHU_NATIVE_FOUR_THREAD_WORKERS=1)"
+                );
+                return;
+            }
+            Err(e) => tracing::warn!("recording threads: {e}; falling back to default worker count"),
+        }
+    }
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(xiaohu_native_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked(asked_env.as_deref(), logical, (BUILT + s.added.len().min(xiaohu_native_loader::MAX_ADDED)).min(8)) else { return };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = xiaohu_native_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");

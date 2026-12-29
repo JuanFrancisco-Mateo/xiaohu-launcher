@@ -67,22 +67,28 @@ pub(super) fn wanted_bare(n: u64) -> bool {
     wishes().iter().any(|w| w.bare && !w.taken && w.from <= n)
 }
 
+/// Claims every pending wish for frame `n` so later frames do not capture it again.
+pub(super) fn claim(n: u64) -> Vec<PathBuf> {
+    let mut all = wishes();
+    all.iter_mut().filter(|w| !w.taken && w.from <= n).map(|w| (w.taken = true, w.path.clone()).1).collect()
+}
+
+/// Encodes and writes a claimed picture on the caller's thread, then marks each wish done.
+pub(super) fn finish(paths: Vec<PathBuf>, picture: Result<([u32; 2], Vec<u8>), String>) {
+    let file = picture.map(|(size, texels)| png(size, &texels));
+    for path in paths {
+        let done = file.as_ref().map_err(Clone::clone).and_then(|file| std::fs::write(&path, file).map_err(|e| e.to_string()));
+        if let Some(w) = wishes().iter_mut().find(|w| w.path == path && w.taken) {
+            w.done = Some(done);
+        }
+    }
+}
+
 /// Frame `n`: its size and its texels (red, green, blue), or why there is none of it.
 pub(super) fn give(n: u64, picture: Result<([u32; 2], Vec<u8>), String>) {
-    let paths: Vec<_> = {
-        let mut all = wishes();
-        all.iter_mut().filter(|w| !w.taken && w.from <= n).map(|w| (w.taken = true, w.path.clone()).1).collect()
-    };
+    let paths = claim(n);
     // (Packing it takes longer than a frame.)
-    let write = move || {
-        let file = picture.map(|(size, texels)| png(size, &texels));
-        for path in paths {
-            let done = file.as_ref().map_err(Clone::clone).and_then(|file| std::fs::write(&path, file).map_err(|e| e.to_string()));
-            if let Some(w) = wishes().iter_mut().find(|w| w.path == path && w.taken) {
-                w.done = Some(done);
-            }
-        }
-    };
+    let write = move || finish(paths, picture);
     // (Without a thread nobody hears of it, and who waits gives up by itself.)
     if let Err(e) = std::thread::Builder::new().name("pc-picture".into()).spawn(write) {
         tracing::warn!("PC renderer: a picture of the window: {e}");

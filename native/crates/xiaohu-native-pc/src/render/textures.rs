@@ -38,6 +38,13 @@ const FRAMES: u64 = 6;
 const MANY: u64 = 64;
 /// When so many bytes wait for their frames to pass, they go before the engine makes others ([`Textures::make_room`]).
 const WAITING: u64 = 256 << 20;
+/// With less than this free the card is short ([`super::card::short`] says the same), and dead ones give their memory back ([`frees_dead`]).
+const ENOUGH: u64 = 768 << 20;
+/// So many of them go at once at the most, and so much once this has come together; then these frames nothing more goes. (All slots there are have to be looked
+/// through for their views each time.)
+const DEAD_AT_ONCE: usize = 16;
+const DEAD_BYTES: u64 = 64 << 20;
+const DEAD_EVERY: u64 = 10;
 /// Depth formats and the typeless ones shaders read them through.
 const DEPTH_FORMATS: [(u32, u32); 4] = [(20, 19), (40, 39), (45, 44), (55, 53)];
 /// Formats shaders cannot write, and the ones they write them through.
@@ -222,6 +229,10 @@ pub(crate) struct Tex {
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
     pub(super) used: stale::Used,
+    /// It gave its memory back as a dead one ([`Textures::dead_go`]): nobody finds it any more, and no slot is to show it.
+    dead: AtomicBool,
+    /// It was made in the place of such a one: it has to lie idle for much longer to be taken for one.
+    came_back: AtomicBool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -229,13 +240,19 @@ unsafe impl Send for Tex {}
 // SAFETY: as above.
 unsafe impl Sync for Tex {}
 
-/// Whether what shaders write of a depth texture is made only when they do (`XIAOHU_NATIVE_LATE_TWINS=1`). It saves about 160 MiB, but not by itself on any
-/// card: with no memory left just then the depth texture itself would be put into a layout only what shaders write may have, and the other threads that
-/// record would wait half a second. No run has shown it yet either.
-fn twins_wait() -> bool {
+/// Whether what shaders write of a depth texture is made only when they do ([`LATE_BY_ITSELF`]; `XIAOHU_NATIVE_LATE_TWINS=1` and `=0`). Most depth textures they
+/// may write they never write. With no memory left just then nothing is written until there is some ([`Textures::twin`]), and the depth texture stays in a
+/// layout it may have (`layouts.rs`, `Tracker::state`).
+pub(super) fn twins_wait() -> bool {
     static WAIT: OnceLock<bool> = OnceLock::new();
-    *WAIT.get_or_init(|| std::env::var_os(LATE_TWINS).is_some() && xiaohu_native_core::switch::on(LATE_TWINS))
+    *WAIT.get_or_init(|| match std::env::var_os(LATE_TWINS) {
+        Some(_) => xiaohu_native_core::switch::on(LATE_TWINS),
+        None => LATE_BY_ITSELF,
+    })
 }
+
+/// (Together with the smaller buffers for rays 240 MiB less of a full card, 29 Dec 2026: two runs each, and never without memory for one.)
+const LATE_BY_ITSELF: bool = true;
 
 const LATE_TWINS: &str = "XIAOHU_NATIVE_LATE_TWINS";
 
@@ -244,6 +261,71 @@ fn frees_the_old() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::system::ram::on("XIAOHU_NATIVE_FREE_OLD_TARGETS"))
 }
+
+/// After old targets were put behind, those touched meanwhile get their rank back in any case, also where the thread that draws had cleared the mark
+/// before the rank was taken from them. `XIAOHU_NATIVE_STALE_RESCUE=0`: only where the mark still stands.
+fn rescues_demoted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::system::ram::on("XIAOHU_NATIVE_STALE_RESCUE"))
+}
+
+/// Which textures that nobody writes any more give their memory back when the card is short, though views show them still.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dead {
+    None,
+    /// Those another was written over in the engine's memory ([`stale::written_over`]): on the console nothing of them is left.
+    WrittenOver,
+    /// Whatever [`stale::over_with`] says. A picture of the frame's size may still be read by somebody who has not written it (and a whole set of them comes back
+    /// at once, some hundred MiB in one frame): this is for measuring, and not for players.
+    All,
+}
+
+const FREE_DEAD: &str = "XIAOHU_NATIVE_FREE_DEAD_TARGETS";
+
+fn dead_of(said: Option<&str>) -> Option<Dead> {
+    said.is_some_and(|s| s.trim().eq_ignore_ascii_case("all")).then_some(Dead::All)
+}
+
+/// `XIAOHU_NATIVE_FREE_DEAD_TARGETS=1` (off by itself until a run has shown it), or `all`.
+fn frees_dead() -> Dead {
+    static WHICH: OnceLock<Dead> = OnceLock::new();
+    *WHICH.get_or_init(|| {
+        let said = std::env::var(FREE_DEAD).ok();
+        let which = dead_of(said.as_deref()).unwrap_or_else(|| if xiaohu_native_core::switch::on(FREE_DEAD) { Dead::WrittenOver } else { Dead::None });
+        if which != Dead::None {
+            tracing::info!("PC renderer: dead targets give their memory back when the card is short: {which:?}, after {} idle frames", dead_after());
+        }
+        which
+    })
+}
+
+/// Whether any may go. (Tests let them go themselves.)
+#[inline]
+pub(super) fn dead_may_go() -> bool {
+    cfg!(test) || frees_dead() != Dead::None
+}
+
+/// For so many frames nobody wrote it: `XIAOHU_NATIVE_FREE_DEAD_FRAMES`, or as many as [`stale`] waits.
+fn dead_after() -> u32 {
+    static AFTER: OnceLock<u32> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let said = std::env::var("XIAOHU_NATIVE_FREE_DEAD_FRAMES").ok().and_then(|s| s.trim().parse::<u32>().ok());
+        said.map_or(stale::OLD, |n| n.clamp(600, 1_000_000))
+    })
+}
+
+/// Whether memory is wanted back: `memory` is what we have of the card's and may have, `strayed` what Windows moved out of it, `going` what is on its way back
+/// already.
+fn wants_dead(memory: Option<[u64; 2]>, strayed: u64, going: u64, short: bool, low: bool) -> bool {
+    match memory {
+        _ if low => true,
+        Some([used, room]) => room.saturating_add(going) < used.saturating_add(strayed).saturating_add(ENOUGH),
+        None => short,
+    }
+}
+
+/// What shaders write in place of each plane of a depth texture, and the memory of the card's behind that.
+type Twins = ([Option<ID3D12Resource>; 2], u64);
 
 /// The plain numbers shaders write in place of plane `plane` of a depth texture made in the typeless `format`.
 fn twin_format(format: u32, plane: u32) -> u32 {
@@ -261,6 +343,17 @@ impl Tex {
         if self.used.again() {
             stale::count(&self.memory(), false);
         }
+    }
+
+    /// Its memory goes back ([`Textures::dead_go`]): a slot that is to show it has to look again.
+    pub(super) fn is_dead(&self) -> bool {
+        self.dead.load(Acquire)
+    }
+
+    /// Nobody wrote it for so long that it may be a dead one.
+    fn idle(&self, now: u32) -> bool {
+        let after = if self.came_back.load(Relaxed) { dead_after().saturating_mul(4) } else { dead_after() };
+        now.saturating_sub(self.used.last()) >= after
     }
 
     /// All that has memory of its own.
@@ -520,6 +613,8 @@ struct Cards {
 struct Gone {
     frame: u64,
     held: bool,
+    /// A dead one ([`Textures::dead_go`]): it waits for every list that was begun before this, too.
+    when: Option<Instant>,
     /// All of its bytes when it was given up: what is counted then is taken off again.
     bytes: u64,
     tex: Arc<Tex>,
@@ -597,6 +692,15 @@ pub(crate) struct Textures {
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    /// The dead ones that may go, the largest first: object and number.
+    dead: Mutex<VecDeque<(usize, u32)>>,
+    /// Bytes of those that went and still wait for lists.
+    going: AtomicU64,
+    /// Held while dead ones are taken out of the books and their views away, and while a new one is entered: so whoever makes one anew and tells its slots
+    /// ([`Self::born`]) finds them all.
+    leaving: Mutex<()>,
+    /// Objects whose texture went as a dead one.
+    went_dead: Mutex<HashSet<usize>>,
 }
 
 #[derive(Default)]
@@ -606,6 +710,8 @@ pub(crate) struct Counts {
     pub(crate) failed: AtomicU64,
     pub(crate) released: AtomicU64,
     pub(crate) twins: AtomicU64,
+    /// How often there was no memory for them when shaders were to write ([`Textures::twin`]).
+    twins_refused: AtomicU64,
     /// Targets and depth textures, and those of them that were made for the value they are cleared to.
     drawn_into: AtomicU64,
     cleared: AtomicU64,
@@ -624,6 +730,9 @@ pub(crate) struct Counts {
     /// Bytes given up so far, and those of what was only old.
     given_up: AtomicU64,
     old: AtomicU64,
+    /// Dead ones ([`Textures::dead_go`]): how many could go when that was last looked at, and their bytes; how many went, their bytes, at how many times, and the
+    /// longest that took; how many were made anew, their bytes, and the longest that took (microseconds).
+    dead: [AtomicU64; 9],
     /// Bytes made and given up until the frame before.
     before: [AtomicU64; 2],
 }
@@ -656,6 +765,10 @@ impl Textures {
             frame: AtomicU64::new(0),
             born: OnceLock::new(),
             left: OnceLock::new(),
+            dead: Mutex::default(),
+            going: AtomicU64::new(0),
+            leaving: Mutex::default(),
+            went_dead: Mutex::default(),
         })
     }
 
@@ -711,12 +824,28 @@ impl Textures {
         Ok(made)
     }
 
-    /// Makes what shaders write in place of a depth texture, if that is not there. (All of it or nothing. One at a time: [`Self::twin`], or whoever made
-    /// the texture and has not shown it to anybody.)
+    /// Makes what shaders write in place of a depth texture, if that is not there. (For whoever made the texture and has not shown it to anybody.)
     fn put_twins(&self, t: &Tex) -> Result<(), String> {
-        if !t.lacks_twins() {
-            return Ok(());
+        if t.lacks_twins() {
+            let made = self.make_twins(t)?;
+            self.gets_twins(t, made);
         }
+        Ok(())
+    }
+
+    /// The texture has these from now on. Gives them back if it had some already.
+    fn gets_twins(&self, t: &Tex, (twins, all): Twins) -> Option<Twins> {
+        if let Err(twins) = t.twins.set(twins) {
+            return Some((twins, all));
+        }
+        t.beside.fetch_add(all, Relaxed);
+        self.counts.bytes.fetch_add(all, Relaxed);
+        self.counts.twins.fetch_add(1, Relaxed);
+        None
+    }
+
+    /// Makes them, all or nothing, for nobody yet. (With no memory left whoever asks waits for some, up to half a second: he must hold no lock.)
+    fn make_twins(&self, t: &Tex) -> Result<Twins, String> {
         let (mut twins, mut all) = ([None, None], 0);
         for (plane, twin) in twins.iter_mut().enumerate().take(t.planes as usize) {
             let desc = D3D12_RESOURCE_DESC1 {
@@ -751,12 +880,7 @@ impl Textures {
                 other => return Err(format!("{:?}, the one shaders write: {:?}", t.title, other.err())),
             }
         }
-        if t.twins.set(twins).is_ok() {
-            t.beside.fetch_add(all, Relaxed);
-            self.counts.bytes.fetch_add(all, Relaxed);
-            self.counts.twins.fetch_add(1, Relaxed);
-        }
-        Ok(())
+        Ok((twins, all))
     }
 
     /// Shaders write a texture of the engine's from here on (`object`: its own): what they write in its place is there when this returns, and the slots
@@ -777,19 +901,33 @@ impl Textures {
         if refused() {
             return;
         }
-        // (Who comes second waits until the slots show them, too: else it would record its work with slots that show nothing.)
-        let _one = self.twinning.lock().unwrap_or_else(|e| e.into_inner());
-        if t.twins_shown.load(Acquire) || refused() {
-            return;
-        }
-        if let Err(why) = self.put_twins(t) {
-            t.twins_refused.store(now, Relaxed);
-            return self.could_not(why);
-        }
-        if let Some(tell) = self.born.get() {
-            tell(object);
-        }
-        t.twins_shown.store(true, Release);
+        // Made with nothing held: whoever wants those of another texture does not wait for it. (Two that want the same may both make them. The first stay.)
+        let made = if t.lacks_twins() { Some(self.make_twins(t)) } else { None };
+        let made = match made {
+            Some(Err(why)) if t.lacks_twins() => {
+                t.twins_refused.store(now, Relaxed);
+                self.counts.twins_refused.fetch_add(1, Relaxed);
+                return self.could_not(why);
+            }
+            // (Somebody else has made them meanwhile, or there were some.)
+            made => made.and_then(Result::ok),
+        };
+        let spare = {
+            // (Who comes second waits until the slots show them, too: else it would record its work with slots that show nothing.)
+            let _one = self.twinning.lock().unwrap_or_else(|e| e.into_inner());
+            if t.twins_shown.load(Acquire) {
+                made
+            } else {
+                let spare = made.and_then(|made| self.gets_twins(t, made));
+                if let Some(tell) = self.born.get() {
+                    tell(object);
+                }
+                t.twins_shown.store(true, Release);
+                spare
+            }
+        };
+        // (Freed outside the lock.)
+        drop(spare);
     }
 
     /// One could not be made: the first few are told.
@@ -878,7 +1016,7 @@ impl Textures {
             // SAFETY: a texture just made; the name is copied.
             let _ = unsafe { resource.SetName(&name) };
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins_shown: AtomicBool::new(twins.get().is_some()), twins_refused: AtomicU64::new(0), twins, bytes: all, beside: AtomicU64::new(0), in_place: None, laid: 0, used: stale::Used::now() })
+        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins_shown: AtomicBool::new(twins.get().is_some()), twins_refused: AtomicU64::new(0), twins, bytes: all, beside: AtomicU64::new(0), in_place: None, laid: 0, used: stale::Used::now(), dead: AtomicBool::new(false), came_back: AtomicBool::new(false) })
     }
 
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a
@@ -927,10 +1065,12 @@ impl Textures {
     pub(crate) fn of(&self, object: usize, words: &[u32; 14]) -> Option<Arc<Tex>> {
         let shape = Shape::of(words);
         let there = |all: &Map<usize, Arc<Tex>>| all.get(&object).filter(|t| t.fits(&shape)).cloned();
-        let known = there(&self.by_object.read().unwrap_or_else(|e| e.into_inner()));
+        let known = self.touched_if(object, |t| t.fits(&shape));
         if known.is_some() {
             return known;
         }
+        let dead = dead_may_go();
+        let began = dead.then(Instant::now);
         let clear = resources::cleared_to(object).filter(|_| CLEAR_VALUES.on());
         let whole = |t: Tex| if twins_wait() { Ok(t) } else { self.put_twins(&t).map(|()| t) };
         match self.make_for(shape, clear).and_then(whole) {
@@ -940,6 +1080,8 @@ impl Textures {
                 #[cfg(test)]
                 tests::MEANWHILE.take().into_iter().for_each(|f| f());
                 let before = {
+                    // (Not while dead ones leave: see there.)
+                    let _leaving = dead.then(|| self.leaving.lock().unwrap_or_else(|e| e.into_inner()));
                     let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(first) = there(&all) {
                         // (Nobody has seen this one.)
@@ -950,6 +1092,18 @@ impl Textures {
                 };
                 self.counts.made.fetch_add(1, Relaxed);
                 self.counts.in_place.fetch_add(t.in_place.is_some().into(), Relaxed);
+                if let Some(began) = began
+                    && self.went_dead.lock().unwrap_or_else(|e| e.into_inner()).remove(&object)
+                {
+                    t.came_back.store(true, Relaxed);
+                    let took = began.elapsed().as_micros() as u64;
+                    let [.., n, bytes, longest] = &self.counts.dead;
+                    bytes.fetch_add(t.all_bytes(), Relaxed);
+                    longest.fetch_max(took, Relaxed);
+                    if n.fetch_add(1, Relaxed) < 12 {
+                        tracing::info!("PC renderer: a dead target is made anew: {:?}, {} KiB, in {took} us", t.title, t.all_bytes() >> 10);
+                    }
+                }
                 if let Some(before) = before {
                     self.counts.again.fetch_add(1, Relaxed);
                     self.retire(before);
@@ -989,6 +1143,9 @@ impl Textures {
                     all.remove(&address);
                 }
             }
+        }
+        if dead_may_go() {
+            self.went_dead.lock().unwrap_or_else(|e| e.into_inner()).remove(&object);
         }
         if let Some(id) = self.get(object).map(|t| t.id) {
             self.released(object, id);
@@ -1086,7 +1243,7 @@ impl Textures {
         self.counts.given_up.fetch_add(bytes, Relaxed);
         self.waiting.fetch_add(bytes, Relaxed);
         let mut gone = self.gone.lock().unwrap_or_else(|e| e.into_inner());
-        gone.push_back(Gone { frame: self.frame.load(Relaxed), held: false, bytes, tex: t });
+        gone.push_back(Gone { frame: self.frame.load(Relaxed), held: false, when: None, bytes, tex: t });
     }
 
     /// How many bytes were given up and are not gone yet.
@@ -1134,7 +1291,14 @@ impl Textures {
                     g.held = Arc::strong_count(&g.tex) > 1;
                     held += if g.held { g.bytes } else { 0 };
                 }
-                if these.contains(&g.tex.id) && Arc::strong_count(&g.tex) == 1 { went.push(g.tex) } else { gone.push_back(g) }
+                if these.contains(&g.tex.id) && Arc::strong_count(&g.tex) == 1 {
+                    if g.when.is_some() {
+                        self.going.fetch_sub(g.bytes, Relaxed);
+                    }
+                    went.push(g.tex);
+                } else {
+                    gone.push_back(g);
+                }
             }
         }
         let (count, bytes) = (went.len(), went.iter().map(|t| t.all_bytes()).sum::<u64>());
@@ -1154,6 +1318,26 @@ impl Textures {
         self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()
     }
 
+    /// The same for whoever is about to write it or to copy out of it. It is no dead one from here on: that is said before anybody can take it for one
+    /// ([`Self::dead_go`] has the books to itself).
+    #[inline]
+    pub(crate) fn touched(&self, object: usize) -> Option<Arc<Tex>> {
+        self.touched_if(object, |_| true)
+    }
+
+    fn touched_if(&self, object: usize, wanted: impl Fn(&Tex) -> bool) -> Option<Arc<Tex>> {
+        let (t, counted_least) = {
+            let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
+            let t = all.get(&object).filter(|t| wanted(t))?.clone();
+            let counted_least = dead_may_go() && t.used.again();
+            (t, counted_least)
+        };
+        if counted_least {
+            stale::count(&t.memory(), false);
+        }
+        Some(t)
+    }
+
     /// A texture in memory at `address` is ours because something is copied into it.
     pub(crate) fn copied(&self, address: u64, object: usize) {
         if address != 0 {
@@ -1167,32 +1351,154 @@ impl Textures {
     }
 
     /// A frame ended: what was released [`FRAMES`] ago is used by no list.
+    #[cfg(test)]
     pub(crate) fn frame(&self) {
+        self.frame_with(|_| true, false, |_| {});
+    }
+
+    /// The same. `through`: whether the card is through with every list that was begun before a time; `hangs`: one does not end; `unseen` takes the views of
+    /// textures away, by their numbers ([`super::views::Views::wait_again`]).
+    pub(crate) fn frame_with(&self, through: impl Fn(Instant) -> bool, hangs: bool, unseen: impl FnOnce(&HashSet<u32>)) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
-        let mut done = Vec::new();
+        let (mut done, mut later) = (Vec::new(), VecDeque::new());
         {
             let mut gone = self.gone.lock().unwrap_or_else(|e| e.into_inner());
             while gone.front().is_some_and(|g| g.frame + FRAMES <= now) {
-                done.extend(gone.pop_front());
+                let Some(g) = gone.pop_front() else { break };
+                if g.when.is_none_or(&through) { done.push(g) } else { later.push_back(g) }
+            }
+            // (Those a list may still read stay in front.)
+            while let Some(g) = later.pop_back() {
+                gone.push_front(g);
             }
         }
         self.waiting.fetch_sub(done.iter().filter(|g| !g.held).map(|g| g.bytes).sum(), Relaxed);
+        self.going.fetch_sub(done.iter().filter(|g| g.when.is_some()).map(|g| g.bytes).sum(), Relaxed);
         self.tell_of_many(done.iter().map(|g| g.bytes).sum());
         // (Freed outside the lock.)
         let_go(done);
         if let Some(now) = stale::frame() {
             self.put_behind(now);
         }
+        if !hangs && now.is_multiple_of(DEAD_EVERY) && frees_dead() != Dead::None {
+            self.dead_go_if_wanted(unseen);
+        }
+    }
+
+    /// Notes which dead ones may go when the card is short. `lies`: where each of `all` lies; `over`: what [`stale::over_with`] says of it.
+    fn note_dead(&self, which: Dead, all: &[(usize, Arc<Tex>)], lies: &[stale::Lies], over: &[bool], now: u32) {
+        let may = |n: usize| {
+            let (object, t) = &all[n];
+            // (What the processor reads in place, and what was a texture of the files', is somebody's still.)
+            *object >= 0x1_0000 && t.title.drawn() && t.in_place.is_none() && t.idle(now) && (which == Dead::All && over[n] || stale::written_over(&lies[n], lies))
+        };
+        let mut these: Vec<(u64, usize, u32)> = (0..all.len()).filter(|&n| may(n)).map(|n| (all[n].1.all_bytes(), all[n].0, all[n].1.id)).collect();
+        these.sort_unstable_by_key(|&(bytes, ..)| std::cmp::Reverse(bytes));
+        self.counts.dead[0].store(these.len() as u64, Relaxed);
+        self.counts.dead[1].store(these.iter().map(|t| t.0).sum(), Relaxed);
+        *self.dead.lock().unwrap_or_else(|e| e.into_inner()) = these.into_iter().map(|(_, object, id)| (object, id)).collect();
+    }
+
+    fn dead_go_if_wanted(&self, unseen: impl FnOnce(&HashSet<u32>)) {
+        if self.dead.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return;
+        }
+        let going = self.going.load(Relaxed);
+        if wants_dead(super::card::memory_used(), super::strayed::bytes(), going, super::card::short(), super::promise::is_low()) {
+            self.dead_go(stale::now(), unseen);
+        }
+    }
+
+    /// Some of the dead ones ([`Self::note_dead`]) give their memory back, though their objects stay and slots show them. How many, and their bytes.
+    ///
+    /// * Whoever writes one says so with the books open for reading ([`Self::touched`]), and here nobody else has them: so none goes that is about to be written.
+    /// * Out of the books, a slot that still comes to show it sees that it is dead ([`Tex::is_dead`]) and looks again.
+    /// * `unseen` has every slot that shows one show nothing, and wait for the texture that is made when something is done with the object again, as for one that
+    ///   was never made. No such texture is entered meanwhile.
+    /// * Only then is the time taken: a list that was begun before it may have read a slot, one that is begun later cannot. The memory goes when the card is
+    ///   through with the former and [`FRAMES`] have passed ([`Self::frame_with`]).
+    pub(super) fn dead_go(&self, now: u32, unseen: impl FnOnce(&HashSet<u32>)) -> (usize, u64) {
+        let began = Instant::now();
+        let _leaving = self.leaving.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut these, mut bytes): (Vec<(usize, Arc<Tex>)>, u64) = (Vec::new(), 0);
+        {
+            let mut dead = self.dead.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+            while these.len() < DEAD_AT_ONCE && bytes < DEAD_BYTES {
+                let Some((object, id)) = dead.pop_front() else { break };
+                if all.get(&object).is_some_and(|t| t.id == id && t.idle(now))
+                    && let Some(t) = all.remove(&object)
+                {
+                    t.dead.store(true, Release);
+                    bytes += t.all_bytes();
+                    these.push((object, t));
+                }
+            }
+        }
+        if these.is_empty() {
+            return (0, 0);
+        }
+        self.went_dead.lock().unwrap_or_else(|e| e.into_inner()).extend(these.iter().map(|(object, _)| *object));
+        unseen(&these.iter().map(|(_, t)| t.id).collect());
+        let (when, frame, count) = (Some(Instant::now()), self.frame.load(Relaxed), these.len());
+        // (They count as held: nobody makes the card stand still to have them sooner, [`Self::make_room`].)
+        let these: Vec<Gone> = these.into_iter().map(|(_, tex)| Gone { frame, held: true, when, bytes: tex.all_bytes(), tex }).collect();
+        self.going.fetch_add(these.iter().map(|g| g.bytes).sum(), Relaxed);
+        self.gone.lock().unwrap_or_else(|e| e.into_inner()).extend(these);
+        let [_, _, n, all, times, longest, ..] = &self.counts.dead;
+        n.fetch_add(count as u64, Relaxed);
+        all.fetch_add(bytes, Relaxed);
+        longest.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+        if times.fetch_add(1, Relaxed) < 12 {
+            tracing::info!("PC renderer: {count} dead targets give {} MiB back, for there is little memory left ({} us)", bytes >> 20, began.elapsed().as_micros());
+        }
+        (count, bytes)
+    }
+
+    /// The texture of `object` goes as a dead one, whatever its age. Whether it did.
+    #[cfg(test)]
+    pub(super) fn dead_goes_now(&self, object: usize, unseen: impl FnOnce(&HashSet<u32>)) -> bool {
+        let Some(t) = self.get(object) else { return false };
+        *self.dead.lock().unwrap() = VecDeque::from([(object, t.id)]);
+        self.dead_go(t.used.last() + dead_after(), unseen).0 == 1
+    }
+
+    fn dead_line(&self) -> String {
+        if frees_dead() == Dead::None {
+            return String::new();
+        }
+        let [could, theirs, n, bytes, times, longest, anew, again, making] = self.counts.dead.each_ref().map(|n| n.load(Relaxed));
+        format!(
+            "; dead ones: {could} with {} MiB could go, {n} with {} MiB went at {times} times (the longest {:.2} ms), {anew} with {} MiB were made anew (the longest {:.2} ms)",
+            theirs >> 20,
+            bytes >> 20,
+            longest as f64 / 1000.0,
+            again >> 20,
+            making as f64 / 1000.0,
+        )
     }
 
     /// What is no part of the picture any more counts least when the card is full ([`stale`]).
     fn put_behind(&self, now: u32) {
         let all = self.all();
-        let over = stale::over_with(&lies(&all), now);
+        let lies = lies(&all);
+        let over = stale::over_with(&lies, now);
         let these: Vec<&Arc<Tex>> = all.iter().zip(&over).filter(|((_, t), over)| **over && t.used.goes_first()).map(|((_, t), _)| t).collect();
         stale::count(&these.iter().flat_map(|t| t.memory()).collect::<Vec<_>>(), true);
-        // (Something may have been done with one just now, before it counted least.)
-        these.iter().filter(|t| now.saturating_sub(t.used.last()) < stale::OLD_PICTURE).for_each(|t| t.touch());
+        // (Something may have been done with one just now, before it counted least or while it was told to:
+        // then `t.touch()` alone sees `least` already cleared and skips restoring residency priority.)
+        let rescue = rescues_demoted();
+        these.iter().filter(|t| now.saturating_sub(t.used.last()) < stale::OLD_PICTURE).for_each(|t| {
+            if rescue {
+                t.used.again();
+                stale::count(&t.memory(), false);
+            } else {
+                t.touch();
+            }
+        });
+        if frees_dead() != Dead::None {
+            self.note_dead(frees_dead(), &all, &lies, &over, now);
+        }
         if !frees_the_old() || !(super::card::short() || super::promise::is_low()) {
             return;
         }
@@ -1227,12 +1533,16 @@ impl Textures {
     fn old_ones(&self) -> String {
         let all = self.all();
         let now = all.iter().map(|(_, t)| t.used.last()).max().unwrap_or(0);
-        let over_with = stale::over_with(&lies(&all), now);
+        let lies = lies(&all);
+        let over_with = stale::over_with(&lies, now);
         let mut kinds: Vec<([u64; 4], u64, u64)> = Vec::new();
-        let (mut old, mut over, mut least) = ([0; 2], [0; 2], 0);
-        for ((_, t), over_with) in all.iter().zip(over_with) {
+        let (mut old, mut over, mut written, mut least) = ([0; 2], [0; 2], [0; 2], 0);
+        for (((_, t), over_with), l) in all.iter().zip(over_with).zip(&lies) {
             if over_with {
                 over = [over[0] + 1, over[1] + t.all_bytes()];
+                if stale::written_over(l, &lies) {
+                    written = [written[0] + 1, written[1] + t.all_bytes()];
+                }
             }
             if t.used.is_least() {
                 least += t.all_bytes();
@@ -1249,7 +1559,7 @@ impl Textures {
         }
         kinds.sort_by_key(|&(_, _, bytes)| std::cmp::Reverse(bytes));
         let most: Vec<String> = kinds.iter().take(8).map(|([w, h, d, f], n, bytes)| format!("{n}x {w}x{h}x{d} f{f} {}", bytes >> 20)).collect();
-        format!("; {} with {} MiB nobody wrote for {} frames ({}); {} with {} MiB are surely over with, {} MiB go first when the card is full, {} MiB went", old[0], old[1] >> 20, stale::OLD, most.join(", "), over[0], over[1] >> 20, least >> 20, self.counts.old.load(Relaxed) >> 20)
+        format!("; {} with {} MiB nobody wrote for {} frames ({}); {} with {} MiB are surely over with, {} MiB go first when the card is full, {} MiB went; of those over with {} with {} MiB were written over", old[0], old[1] >> 20, stale::OLD, most.join(", "), over[0], over[1] >> 20, least >> 20, self.counts.old.load(Relaxed) >> 20, written[0], written[1] >> 20)
     }
 
     /// The log hears of a frame in which the game made its pictures anew (after some of its settings changed): both the old and the new ones take
@@ -1275,6 +1585,19 @@ impl Textures {
         self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.all_bytes()).sum()
     }
 
+    /// How many depth textures have what shaders write beside them, how many wait for that, and how often there was no memory for it.
+    fn twins_line(&self) -> String {
+        if !twins_wait() {
+            return String::new();
+        }
+        let (mut have, mut bytes, mut wait) = (0u32, 0, 0u32);
+        for t in self.by_object.read().unwrap_or_else(|e| e.into_inner()).values() {
+            let beside = t.beside.load(Relaxed);
+            (have, bytes, wait) = (have + u32::from(beside != 0), bytes + beside, wait + u32::from(t.lacks_twins()));
+        }
+        format!("; what shaders write beside depth textures: {have} have it with {} MiB, {wait} do without, {} times there was no memory for it", bytes >> 20, self.counts.twins_refused.load(Relaxed))
+    }
+
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.all_bytes()));
@@ -1297,7 +1620,7 @@ impl Textures {
             c.rows_later.load(Relaxed),
             c.rows_left.load(Relaxed),
             c.left_bytes.load(Relaxed) >> 20,
-            self.old_ones() + &went()
+            self.old_ones() + &self.twins_line() + &self.dead_line() + &went()
         )
     }
 }
@@ -1314,7 +1637,8 @@ fn lies(all: &[(usize, Arc<Tex>)]) -> Vec<stale::Lies> {
     all.iter()
         .map(|(object, t)| {
             // (No memory lies this low: a test's texture, which stands for no object.)
-            let (at, bytes) = match (*object >= 0x1_0000).then(|| resources::what(*object)).flatten() {
+            let least = if cfg!(test) { 1 << 20 } else { 0x1_0000 };
+            let (at, bytes) = match (*object >= least).then(|| resources::what(*object)).flatten() {
                 Some(What::Texture { desc, address }) => (address, sizes::of(&desc).map_or(0, |s| s.bytes)),
                 _ => (0, 0),
             };
@@ -1354,10 +1678,94 @@ mod tests {
     }
 
     #[test]
+    fn dead_ones_go_only_when_they_are_told_to_and_the_card_is_short() {
+        if std::env::var_os(FREE_DEAD).is_none() {
+            assert_eq!(frees_dead(), Dead::None);
+        }
+        assert_eq!([Some("all"), Some(" All "), Some("1"), Some(""), None].map(dead_of), [Some(Dead::All), Some(Dead::All), None, None, None]);
+        let mib = |used: u64, room: u64| Some([used << 20, room << 20]);
+        let wants = |memory, strayed: u64, going: u64| wants_dead(memory, strayed << 20, going << 20, false, false);
+        assert!(!wants(mib(9_000, 10_936), 0, 0) && wants(mib(10_369, 10_936), 0, 0));
+        // What Windows moved out is wanted as well, and what is on its way back is as good as there.
+        assert!(wants(mib(10_100, 10_936), 576, 0) && !wants(mib(10_369, 10_936), 0, 300));
+        assert!(wants(mib(11_294, 10_936), 960, 384));
+        // Nobody knows the card's memory; Windows has no more to promise.
+        assert!(wants_dead(None, 0, 0, true, false) && !wants_dead(None, 0, 0, false, false) && wants_dead(mib(1, 9_000), 0, 0, false, true));
+    }
+
+    #[test]
+    fn a_dead_one_goes_when_the_lists_are_through_and_comes_back_when_it_is_used() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let of = words(3, 256, 256, 1, 1, 28, 1, TARGET);
+        let now = 10 * dead_after();
+        let objects: Vec<usize> = (0..DEAD_AT_ONCE + 2).map(|n| 0x2_0000 + n * 0x100).collect();
+        let ids: Vec<u32> = objects.iter().map(|&o| textures.of(o, &of).expect("a texture")).inspect(|t| t.used.was(1)).map(|t| t.id).collect();
+        let note = || {
+            let all = textures.all();
+            textures.note_dead(Dead::All, &all, &lies(&all), &vec![true; all.len()], now);
+        };
+        note();
+        assert_eq!(textures.counts.dead[0].load(Relaxed), objects.len() as u64);
+        // One is written after it was noted: it stays.
+        textures.touched(objects[0]).expect("it is there").used.was(now);
+        let mut unseen = HashSet::new();
+        let (count, bytes) = textures.dead_go(now, |these| unseen = these.clone());
+        assert_eq!((count, unseen.len(), unseen.contains(&ids[0])), (DEAD_AT_ONCE, DEAD_AT_ONCE, false));
+        assert!(bytes > 0 && textures.get(objects[0]).is_some());
+        let gone: Vec<usize> = objects.iter().copied().filter(|&o| textures.get(o).is_none()).collect();
+        assert_eq!(gone.len(), DEAD_AT_ONCE);
+        // A list may read them however many frames end.
+        (0..3 * FRAMES).for_each(|_| textures.frame_with(|_| false, true, |_| {}));
+        assert_eq!((textures.given_up(), textures.going.load(Relaxed)), (bytes, bytes));
+        textures.frame_with(|_| true, true, |_| {});
+        assert_eq!((textures.given_up(), textures.going.load(Relaxed), textures.waiting.load(Relaxed)), (0, 0, 0));
+        // Made anew, it is taken for a dead one only after much longer.
+        let anew = textures.of(gone[0], &of).expect("another");
+        assert!(!ids.contains(&anew.id) && !anew.is_dead() && textures.counts.dead[6].load(Relaxed) == 1);
+        anew.used.was(now);
+        assert!(!anew.idle(now + dead_after()) && anew.idle(now + 4 * dead_after()));
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
     fn what_shaders_write_of_a_depth_texture_is_there_from_the_start_unless_asked_otherwise() {
         if std::env::var_os(LATE_TWINS).is_none() {
-            assert!(!twins_wait());
+            assert_eq!(twins_wait(), LATE_BY_ITSELF);
         }
+    }
+
+    /// Several threads want them at once: they are there once, the slots are told once, and nobody goes on before that. Those of another texture are made while
+    /// somebody has the lock.
+    #[test]
+    fn what_shaders_write_is_made_with_nothing_held_and_shown_once() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let shape = Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 1, format: 53, samples: 1, flags: DEPTH | UNORDERED };
+        let told = Arc::new(AtomicU64::new(0));
+        let hears = told.clone();
+        textures.on_birth(Box::new(move |object| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            hears.fetch_add(object as u64, Relaxed);
+        }));
+        let t = textures.make_for(shape, None).expect("a texture");
+        let before = t.all_bytes();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    textures.twin(9, &t);
+                    assert_eq!(told.load(Relaxed), 9, "the slots show them");
+                });
+            }
+        });
+        assert_eq!((told.load(Relaxed), textures.counts.twins.load(Relaxed)), (9, 1));
+        assert!(t.written() && t.all_bytes() > before);
+        let other = textures.make_for(shape, None).expect("another");
+        let held = textures.twinning.lock().unwrap();
+        assert!(textures.make_twins(&other).is_ok_and(|(twins, bytes)| twins[0].is_some() && bytes > 0));
+        drop(held);
+        assert!(other.lacks_twins() && !other.written(), "it has none until it gets them");
+        assert!(gpu.complaints().is_empty());
     }
 
     /// What shaders write of a depth texture can be made when they do.
@@ -1533,6 +1941,8 @@ mod tests {
             for (n, (w, name)) in cases.iter().enumerate() {
                 let t = all.of(0x1000 + n, w).unwrap_or_else(|| panic!("{name}: not made: {:?} {:?}", all.failed.lock().unwrap(), gpu.complaints()));
                 assert!(Arc::ptr_eq(&t, &all.of(0x1000 + n, w).unwrap()), "{name}: made twice");
+                // (What shaders write in place of a depth texture is made when they first do.)
+                all.twin(0x1000 + n, &t);
                 // A view of everything needs a format where the texture has none itself.
                 let typed = |w: &mut Option<[u32; 10]>, unordered: bool| {
                     if typeless(t.format) && !t.depth() {
@@ -1616,5 +2026,19 @@ mod tests {
 
     fn cases_first() -> [u32; 14] {
         words(3, 256, 256, 1, 1, 10, 1, TARGET | UNORDERED)
+    }
+
+    /// Simulates the demotion race: `goes_first()` marks `least`, a draw thread calls `again()` before
+    /// `SetResidencyPriority(MINIMUM)` lands, leaving `again() == false` so `touch()` alone would skip restoration.
+    #[test]
+    fn stale_rescue_restores_after_race_with_demote() {
+        let used = stale::Used::now();
+        assert!(used.goes_first());
+        assert!(used.again());
+        assert!(!used.is_least());
+        assert!(!used.again());
+        if std::env::var_os("XIAOHU_NATIVE_STALE_RESCUE").is_none() {
+            assert!(rescues_demoted());
+        }
     }
 }

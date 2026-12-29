@@ -2561,7 +2561,7 @@ pub(crate) fn scrub_shared_from_bg(device: &ID3D12Device) -> u64 {
             let size = h.slots.size;
             crate::hostmem::heap_of_pieces_gone(Kind::Shared.place(), size);
             COUNT[3].fetch_add(1, Ordering::Relaxed);
-            if crate::intelgen::intel_heap_retire() {
+            if heap_retire_enabled() {
                 crate::host::drop_later(h);
             } else {
                 drop(h);
@@ -3959,7 +3959,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let stock = stock_now(free_ram);
     let any_managed =
         alloc_off_frame || buf_commit_pool || shared_buf_pool || grow_ahead_on || upload_ahead;
-    let safe_retire = crate::intelgen::intel_heap_retire();
+    let safe_retire = heap_retire_enabled();
     let (started, finished) = if safe_retire {
         crate::host::submissions()
     } else {
@@ -4446,9 +4446,15 @@ fn again_after<R>(
     }
 }
 
+/// Whether placed-buffer slice reuse and empty-heap drops wait for in-flight submissions.
+#[inline]
+fn heap_retire_enabled() -> bool {
+    crate::intelgen::intel_heap_retire() || crate::amdgen::amd_heap_retire()
+}
+
 /// Whether empty upload heaps must wait for submissions that still run.
 fn uploads_in_flight() -> bool {
-    crate::intelgen::intel_heap_retire() && {
+    heap_retire_enabled() && {
         let (started, finished) = crate::host::submissions();
         started > finished
     }
@@ -4501,7 +4507,7 @@ pub(crate) fn sweep_kept_uploads(now: Instant) {
     let released = {
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];
-        if crate::intelgen::intel_heap_retire() {
+        if heap_retire_enabled() {
             pool.reclaim_retired();
         }
         for h in pool.heaps.iter_mut().flatten() {
@@ -4650,7 +4656,7 @@ pub(crate) fn waited_creates_line() {
 fn release_grow_ahead_heap_off_thread(kind: Kind, heap: Heap) {
     let size = heap.slots.size;
     let gone = ReleasedHeap { kind, size, _heap: heap };
-    let in_flight = if crate::intelgen::intel_heap_retire() {
+    let in_flight = if heap_retire_enabled() {
         let (started, finished) = crate::host::submissions();
         started > finished
     } else {
@@ -4678,7 +4684,7 @@ fn sweep_grow_ahead_spares(now: Instant) {
     let pc_grow_ok = pc_grow_ahead_allowed(free_ram, 0, tight, cp);
     let pc_burst_ok =
         pc_grow_ahead_allowed(free_ram, room_ahead(Kind::Upload).saturating_mul(2), tight, cp);
-    let safe_retire = crate::intelgen::intel_heap_retire();
+    let safe_retire = heap_retire_enabled();
     let finished = if safe_retire {
         crate::host::submissions().1
     } else {
@@ -4855,7 +4861,7 @@ fn sweep_rays<T>(table: &Mutex<[Pool<T>; KIND_COUNT]>, now: Instant, mut retire:
 /// under `XIAOHU_VRAM_WATERMARKS` `trim_pressure`, even if no recent `put_back`
 /// ran. Never touches live or still-retiring pieces.
 pub(crate) fn trim_idle_card_spares() -> (usize, u64) {
-    let safe_retire = crate::intelgen::intel_heap_retire();
+    let safe_retire = heap_retire_enabled();
     let (started, finished) = if safe_retire {
         crate::host::submissions()
     } else {
@@ -4915,7 +4921,7 @@ pub(crate) fn trim_idle_card_spares() -> (usize, u64) {
 /// pool (called by `vram_governor` under memory pressure). Never touches heaps with
 /// live or still-retiring pieces. Returns `(heaps_released, bytes_released)`.
 pub(crate) fn release_empty_spares() -> (usize, u64) {
-    let safe_retire = crate::intelgen::intel_heap_retire();
+    let safe_retire = heap_retire_enabled();
     let shared_dirty_on = shared_buf_pool_active();
     let (started, finished) = if safe_retire {
         crate::host::submissions()

@@ -177,6 +177,100 @@ unsafe fn sun_layers(base: usize, profiles: &Load, all: bool) -> Result<(), Stri
     unsafe { super::mend(base, profiles.rva, profiles.old, profiles.new, "how far the sun's shadows reach") }
 }
 
+/// Keeps directional sun shadows (CSM) on the already-allocated full-resolution target instead of
+/// dropping to half width (e.g. 2048 -> 1024 at High) in busy scenes and right after entering the
+/// world (`XIAOHU_NATIVE_FULL_SUN_SHADOWS=1`, off by itself).
+///
+/// Every address and byte sequence below is proved for retail build 1.0.2.1 (`b99f876b...`) in our
+/// Classic `apps/xiaohu/src/sharp_shadows.rs`: `+0x0146_E483` is the sole call (`call +0x0328_2450`)
+/// asking whether to fall back to half-res sun shadows, returning a boolean in `al`. Replacing that
+/// 5-byte call with `xor eax, eax; nop dword ptr [rax]` keeps full resolution without a detour. All
+/// four surrounding/callee sites are checked first; any mismatch refuses the patch and logs a warning.
+mod full_sun_shadows {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    pub(super) const SWITCH: &str = "XIAOHU_NATIVE_FULL_SUN_SHADOWS";
+
+    /// Sole call to `HALF_FN` (`ShouldUseHalfResShadows(view) -> al`).
+    pub(super) const HALF_CALL: usize = 0x0146_E483;
+    pub(super) const HALF_FN: usize = 0x0328_2450;
+    /// `call +0x0328_2450` (`disp32 = 0x0328_2450 - (0x0146_E483 + 5) = 0x01E1_3FC8`).
+    pub(super) const HALF_CALL_WAS: [u8; 5] = [0xE8, 0xC8, 0x3F, 0xE1, 0x01];
+    /// `xor eax, eax; nop dword ptr [rax]` (returns `false` in `al`, same 5-byte length).
+    pub(super) const HALF_CALL_IS: [u8; 5] = [0x31, 0xC0, 0x0F, 0x1F, 0x00];
+
+    /// Retail 1.0.2.1 sites verified before patching (`apps/xiaohu/src/sharp_shadows.rs`).
+    pub(super) const SITES: [(usize, &[u8]); 4] = [
+        (0x0146_E480, &[0x48, 0x89, 0xF1]),
+        (HALF_CALL, &HALF_CALL_WAS),
+        (0x0146_E488, &[0xC5, 0xA2, 0x2A, 0x05]),
+        (HALF_FN, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x58, 0x48, 0x89, 0xCE]),
+    ];
+
+    /// Decodes the relative `E8 rel32` target of `call_bytes` at `site`.
+    #[cfg(test)]
+    pub(super) fn call_target(site: usize, call_bytes: &[u8; 5]) -> Option<usize> {
+        if call_bytes[0] != 0xE8 {
+            return None;
+        }
+        let disp = i32::from_le_bytes([call_bytes[1], call_bytes[2], call_bytes[3], call_bytes[4]]);
+        Some(site.checked_add(5)?.wrapping_add_signed(disp as isize))
+    }
+
+    /// Returns the first site whose bytes differ from `base`, or `None` if all match.
+    ///
+    /// # Safety
+    /// Every `(rva, expected)` in `sites` lies within the mapped image at `base`.
+    unsafe fn mismatch(base: usize, sites: &[(usize, &[u8])]) -> Option<usize> {
+        sites.iter().find_map(|&(rva, expected)| {
+            // SAFETY: inside the mapped image, by contract.
+            let actual = unsafe { std::slice::from_raw_parts(base.wrapping_add(rva) as *const u8, expected.len()) };
+            (actual != expected).then_some(rva)
+        })
+    }
+
+    /// Verifies `sites` and patches `patch_rva` from `HALF_CALL_WAS` to `HALF_CALL_IS`.
+    /// Refuses and logs on any mismatch or patch error without aborting startup.
+    ///
+    /// # Safety
+    /// `base` maps every site in `sites` and `patch_rva`, and no thread executes `patch_rva`.
+    pub(super) unsafe fn apply_sites(base: usize, sites: &[(usize, &[u8])], patch_rva: usize) -> bool {
+        // SAFETY: by contract.
+        if let Some(at) = unsafe { mismatch(base, sites) } {
+            tracing::warn!(
+                "the engine: full-resolution sun shadows: title+{at:#x} is not the code expected, leaving half-res fallback untouched"
+            );
+            return false;
+        }
+        // SAFETY: `HALF_CALL_WAS` was just verified; no title thread runs yet.
+        match unsafe { xiaohu_native_loader::patch(base.wrapping_add(patch_rva), &HALF_CALL_WAS, &HALF_CALL_IS) } {
+            Ok(()) => {
+                tracing::info!("the engine: sun shadows stay at full resolution ({SWITCH}=0: as the title has it)");
+                true
+            }
+            Err(error) => {
+                tracing::warn!("the engine: full-resolution sun shadows patch failed ({error}), leaving untouched");
+                false
+            }
+        }
+    }
+
+    /// Installs the full-resolution sun-shadow patch when `enabled` is true on retail 1.0.2.1.
+    ///
+    /// # Safety
+    /// `base` is the mapped image of `crate::title::BUILD` and no title thread runs yet.
+    pub(super) unsafe fn install(base: usize, enabled: bool) {
+        if !enabled {
+            return;
+        }
+        if !crate::title::BUILD.eq_ignore_ascii_case(RETAIL_BUILD) {
+            tracing::warn!("the engine: full-resolution sun shadows: unsupported title build, leaving untouched");
+            return;
+        }
+        // SAFETY: by contract.
+        let _ = unsafe { apply_sites(base, &SITES, HALF_CALL) };
+    }
+}
+
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), String> {
@@ -191,6 +285,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         // turn. (Found by SASKOMANDO: NOTICE#22 1.4.2, GPL-3.0.)
         super::change(base, turn.rva, turn.old, turn.new, "the camera's turn")?;
         sun_layers(base, layers, xiaohu_native_core::switch::on("XIAOHU_NATIVE_SUN_SHADOW_LAYERS") && !crate::render::finds_with_rays())?;
+        full_sun_shadows::install(base, xiaohu_native_core::switch::on(full_sun_shadows::SWITCH));
         reflections(base)?;
         cells(base)?;
         probes::install(base)?;
@@ -314,5 +409,52 @@ mod tests {
         // SAFETY: as above.
         unsafe { cells(base) }.unwrap();
         assert_eq!(wide(&image), [16, 16, 16, 24]);
+    }
+
+    #[test]
+    fn full_sun_shadows_call_targets_halfres_predicate_and_verifies_sites() {
+        use full_sun_shadows::*;
+
+        // Arithmetic: E8 rel32 at HALF_CALL reaches HALF_FN, and call-site guards are contiguous.
+        assert_eq!(call_target(HALF_CALL, &HALF_CALL_WAS), Some(HALF_FN));
+        assert_eq!(call_target(HALF_CALL, &HALF_CALL_IS), None);
+        assert_eq!(HALF_CALL_WAS.len(), HALF_CALL_IS.len());
+        assert_eq!(SITES[0].0 + SITES[0].1.len(), SITES[1].0);
+        assert_eq!(SITES[1].0 + SITES[1].1.len(), SITES[2].0);
+
+        // Synthetic image with all four sites packed into 64 bytes.
+        let mut image = vec![0xCCu8; 0x40];
+        let packed: [(usize, &[u8]); 4] = [
+            (0x10, SITES[0].1),
+            (0x13, SITES[1].1),
+            (0x18, SITES[2].1),
+            (0x28, SITES[3].1),
+        ];
+        for &(off, bytes) in &packed {
+            image[off..off + bytes.len()].copy_from_slice(bytes);
+        }
+        let before = image.clone();
+
+        // Off: touches nothing.
+        let base_off = image.as_ptr() as usize;
+        // SAFETY: `enabled` is false so `base_off` is never dereferenced.
+        unsafe { install(base_off, false) };
+        assert_eq!(image, before);
+
+        // Mismatch in any site (e.g. callee prologue) refuses and leaves every byte untouched.
+        image[0x28] ^= 1;
+        let bad = image.clone();
+        // SAFETY: this test's own buffer.
+        assert!(!unsafe { apply_sites(image.as_mut_ptr() as usize, &packed, 0x13) });
+        assert_eq!(image, bad);
+        image[0x28] ^= 1;
+
+        // All four sites match: patches only the 5-byte call to `xor eax, eax; nop`.
+        // SAFETY: as above.
+        assert!(unsafe { apply_sites(image.as_mut_ptr() as usize, &packed, 0x13) });
+        assert_eq!(&image[0x13..0x18], &HALF_CALL_IS);
+        assert_eq!(&image[0x10..0x13], SITES[0].1);
+        assert_eq!(&image[0x18..0x1C], SITES[2].1);
+        assert_eq!(&image[0x28..0x28 + SITES[3].1.len()], SITES[3].1);
     }
 }

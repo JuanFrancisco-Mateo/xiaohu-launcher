@@ -40,8 +40,13 @@ impl Course {
         if let Some(why) = line.strip_prefix(FAILED) {
             return Said::Failed(why.to_owned());
         }
-        match line.strip_prefix(STEP).and_then(|rest| rest.splitn(3, ' ').nth(2)) {
-            Some(rest) => Said::Print(format!("{STEP}{} {} {rest}", self.now, self.of.max(self.now))),
+        // (Most have one step. One that comes to a second counts on from ours.)
+        let own = |rest: &str| {
+            let first = rest.split(' ').next()?.parse::<usize>().unwrap_or(1);
+            Some((self.now + first.saturating_sub(1), rest.splitn(3, ' ').nth(2)?.to_owned()))
+        };
+        match line.strip_prefix(STEP).and_then(own) {
+            Some((now, rest)) => Said::Print(format!("{STEP}{now} {} {rest}", self.of.max(now))),
             None => Said::Print(line.to_owned()),
         }
     }
@@ -69,6 +74,7 @@ mod tests {
     fn two_processes_make_one_count() {
         let second = Course { now: 2, of: 2 };
         assert_eq!(second.says(&line(1, 1, "preload.step.build", (3, 9), Some((1, 4)))), Said::Print("step 2 2 preload.step.build 3 9 1 4".into()));
+        assert_eq!(second.says(&line(2, 2, "preload.step.build", (0, 5), None)), Said::Print("step 3 3 preload.step.build 0 5".into()));
         assert_eq!(second.says("steps done\r"), Said::Nothing);
         assert_eq!(second.says("failed: the disk is full\r"), Said::Failed("the disk is full".into()));
         assert_eq!(second.says("native         made 9 programs"), Said::Print("native         made 9 programs".into()));

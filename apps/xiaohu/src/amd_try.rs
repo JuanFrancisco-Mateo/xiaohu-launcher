@@ -53,9 +53,12 @@
 //! `VICTORY_RADEON_FAST`) is the step `new` on a Radeon and nothing on another card. Where nobody
 //! has chosen, the card's series says (`xiaohu_core::menu_defaults`): on with an RX 6000, 7000 and
 //! 9000, until the card was lost or a start of the game ended with it on this PC
-//! (`xiaohu_gpu::dred_after_hang`), then off for as long as the version is the same, but for
-//! FSR 3.1, which has nothing to do with either; frame generation is by FSR 3.1 then too.
-//! `XIAOHU_AMD_TRY` wins.
+//! (`xiaohu_gpu::dred_after_hang`), then off (after a lost card for good, after an ended start for as
+//! long as the version is the same), but for FSR 3.1, which has nothing to do with either; frame
+//! generation is by FSR 3.1 then too. `XIAOHU_AMD_TRY` wins.
+//!
+//! An RX 6000 that was lost has one thing more from then on, whatever the row says
+//! ([`AFTER_A_LOSS`]): its next start is not to be the one that hung.
 //!
 //! It only fills in switches that are not set: a switch the player or the
 //! launcher names, under either prefix, keeps its value. It asks for no
@@ -180,6 +183,20 @@ const FSR_ALONE: usize = 9;
 /// it lost its card may have been version 4.
 const FSR: &[(&str, &str)] = &[("XIAOHU_FSR_VERSION", "card"), ("XIAOHU_FSR_FG_VERSION", "3.1")];
 
+/// What an RX 6000 has under Windows once it was lost: in every pixel program a killed lane leaves at
+/// the kill, and does not go on with its group of four. An RX 6700 XT hung 2 of 2 times within seconds
+/// in the world, with the row on and with it off (29 Dec 2026); our native engine, which has it so on
+/// each RX 6000, ran on the same card. Not on by itself for all of them: it makes every shader anew.
+const AFTER_A_LOSS: &[(&str, &str)] = &[("XIAOHU_AMD_NO_LIVE_QUADS", "all")];
+/// All names of that switch: whoever has said one of them has chosen.
+const LIVE_QUADS: [&str; 4] =
+    ["XIAOHU_NO_LIVE_QUADS", "VICTORY_NO_LIVE_QUADS", "XIAOHU_AMD_NO_LIVE_QUADS", "VICTORY_AMD_NO_LIVE_QUADS"];
+
+/// [`AFTER_A_LOSS`], where it is to be.
+fn after_a_loss(lost: bool, is_set: impl Fn(&str) -> bool) -> &'static [(&'static str, &'static str)] {
+    if lost && !LIVE_QUADS.iter().any(|name| is_set(name)) { AFTER_A_LOSS } else { &[] }
+}
+
 /// The lists of switches of `step`.
 fn lists(step: usize) -> Vec<&'static [(&'static str, &'static str)]> {
     match step {
@@ -295,7 +312,8 @@ fn left_over(filled: &str, value: impl Fn(&str) -> Option<String>) -> Vec<&'stat
     let mut left = Vec::new();
     let steps = STEPS.iter().copied().flatten().chain(QUEUE_BESIDE).chain(RAY_TRACING);
     let steps = steps.chain(FAST_CARD).chain(PROBES).chain(SINCE_3_10).chain(NARROWER).chain(&FSR[1..]);
-    for &(name, v) in steps.chain(UNDER_10_GB).chain(UNDER_13_GB).chain(TESTED).chain(TESTED_UNDER_10_GB) {
+    let steps = steps.chain(UNDER_10_GB).chain(UNDER_13_GB).chain(AFTER_A_LOSS);
+    for &(name, v) in steps.chain(TESTED).chain(TESTED_UNDER_10_GB) {
         // (Some are in more than one list.)
         if filled.contains(&name) && value(name).as_deref() == Some(v) && !left.contains(&name) {
             left.push(name);
@@ -319,31 +337,36 @@ pub(crate) unsafe fn apply() -> Option<Applied> {
         }
     }
     let mut left_off = None;
+    let mut lost = false;
     let asked = match value(SWITCH).or_else(|| value(ALIAS)) {
         Some(asked) => asked,
         None => {
+            lost = xiaohu_gpu::selected_is_windows_rdna2()
+                && dred_after_hang::radeon_fast_ended() == Some(RadeonFastEnded::Card);
             let said = value(ROW).or_else(|| value(ROW_ALIAS));
             let on = row_on(said.as_deref(), xiaohu_gpu::selected_is_radeon, xiaohu_gpu::radeon_faster_by_itself);
             if !on {
                 let off = said.as_deref().map(|v| step_of(xiaohu_core::switch::unquoted(v))) == Some(Some(0));
-                let ended = dred_after_hang::radeon_fast_ended()
-                    .filter(|_| !off && xiaohu_gpu::radeon_faster_by_series())?;
-                left_off = Some(ended);
-                String::new()
+                left_off = dred_after_hang::radeon_fast_ended()
+                    .filter(|_| !off && xiaohu_gpu::radeon_faster_by_series());
+                // (Nothing of the row, then, but maybe what a lost card has.)
+                if left_off.is_some() { "" } else { "0" }.to_owned()
             } else {
                 dred_after_hang::note_radeon_fast();
                 // (Not again where the card was lost with it, though the row itself is asked for.)
                 let test = value(ROW_TEST).or_else(|| value(ROW_TEST_ALIAS));
                 let test = test.is_some_and(|v| step_of(xiaohu_core::switch::unquoted(&v)) == Some(1));
-                if test && dred_after_hang::radeon_fast_ended().is_none() { "test" } else { "new" }.to_owned()
+                if test && !dred_after_hang::radeon_fast_ended_with_this_version() { "test" } else { "new" }.to_owned()
             }
         }
     };
     let step = if left_off.is_some() { Some(FSR_ALONE) } else { step_of(&asked) };
-    if step == Some(0) {
+    let more = after_a_loss(lost, |name| value(name).is_some());
+    if step == Some(0) && more.is_empty() {
         return None;
     }
-    let (set, kept) = plan_on(step.unwrap_or(0), own_mb(), |name| value(name).is_some());
+    let (mut set, kept) = plan_on(step.unwrap_or(0), own_mb(), |name| value(name).is_some());
+    set.extend_from_slice(more);
     for &(name, v) in &set {
         // SAFETY: the caller guarantees a single-threaded start.
         unsafe { std::env::set_var(name, v) };
@@ -377,13 +400,21 @@ pub(crate) fn watch_start() {
 impl Applied {
     /// One line, so that a tester's log says which step it was.
     pub(crate) fn report(&self) {
+        if self.set.contains(&AFTER_A_LOSS[0]) {
+            tracing::warn!(
+                "the RX 6000 was lost in an earlier run: its pixel programs leave at the kill from now on, and all shaders are made anew once (XIAOHU_AMD_NO_LIVE_QUADS=all; =default takes it back)"
+            );
+        }
+        if self.step == Some(0) {
+            return;
+        }
         if let Some(ended) = self.left_off {
             let why = match ended {
-                RadeonFastEnded::Card => "the card was lost while it was on",
+                RadeonFastEnded::Card => "the card was lost in an earlier run",
                 RadeonFastEnded::Start => "the last start with it ended before the game ran",
             };
             tracing::warn!(
-                "Faster on Radeon ({ROW}): off by itself, because {why}, with this version; the row in the F1 menu, or {ROW}=1, turns it on all the same"
+                "Faster on Radeon ({ROW}): off by itself, because {why}; the row in the F1 menu, or {ROW}=1, turns it on all the same"
             );
             return;
         }
@@ -421,6 +452,20 @@ mod tests {
         let filled = all.iter().map(|&(name, _)| name).collect::<Vec<_>>().join(" ");
         let held = |name: &str| all.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_owned());
         assert_eq!(left_over(&filled, held).len(), all.len());
+    }
+
+    /// Only where the card was lost, never over what the player said, and taken back at the next start.
+    #[test]
+    fn a_lost_rx_6000_leaves_at_the_kill_unless_the_player_said_otherwise() {
+        assert!(after_a_loss(false, |_| false).is_empty());
+        assert_eq!(after_a_loss(true, |_| false), AFTER_A_LOSS);
+        for said in LIVE_QUADS {
+            assert!(after_a_loss(true, |name| name == said).is_empty(), "{said}");
+        }
+        let held = |name: &str| (name == "XIAOHU_AMD_NO_LIVE_QUADS").then(|| "all".to_owned());
+        assert_eq!(left_over("XIAOHU_AMD_NO_LIVE_QUADS", held), ["XIAOHU_AMD_NO_LIVE_QUADS"]);
+        // (No step has it by itself.)
+        assert!((0..=TEST).all(|step| lists(step).into_iter().flatten().all(|(name, _)| !LIVE_QUADS.contains(name))));
     }
 
     /// The blend of the probes' light over the frames, which no Radeon has run in our build.

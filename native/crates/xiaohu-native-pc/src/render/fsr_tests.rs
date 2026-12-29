@@ -207,3 +207,26 @@ fn the_library_makes_a_picture_larger() {
     let complaints = gpu.complaints();
     assert!(complaints.is_empty(), "{}", complaints.join(" | "));
 }
+
+#[test]
+fn sanitize_picture_guards_bad_scalars_and_applies_forced_reset() {
+    // SAFETY: plain numeric struct.
+    let mut pic: Picture = unsafe { std::mem::zeroed() };
+    pic.jitter = [f32::NAN, -0.25];
+    pic.vectors = [0.0, f32::NEG_INFINITY];
+    pic.pre_exposure = -1.0;
+    pic.milliseconds = 0.0;
+    pic.reset = 0;
+    sanitize_picture(&mut pic, true);
+    assert_eq!(pic.jitter, [0.0, -0.25]);
+    assert_eq!(pic.vectors, [1.0, 1.0]);
+    assert_eq!(pic.pre_exposure, 1.0);
+    assert_eq!(pic.milliseconds, 16.667);
+    assert_eq!(pic.reset, 1);
+    pic.reset = 0;
+    pic.vectors = [-1.0, -1.0];
+    pic.pre_exposure = 2.0;
+    pic.milliseconds = 8.33;
+    sanitize_picture(&mut pic, false);
+    assert_eq!((pic.vectors, pic.pre_exposure, pic.milliseconds, pic.reset), ([-1.0, -1.0], 2.0, 8.33, 0));
+}

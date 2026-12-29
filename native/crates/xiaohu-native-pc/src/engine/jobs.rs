@@ -90,6 +90,15 @@ impl Pool {
     fn has_some(&self) -> bool {
         self.queues().iter().any(|q| q.put.load(Relaxed) != q.taken.load(Relaxed))
     }
+
+    /// Snapshot of this pool's queue heads to tell whether any job arrived or was taken.
+    fn quiet_position(&self) -> u64 {
+        let mut sum = 0u64;
+        for q in self.queues() {
+            sum = sum.wrapping_add(u64::from(q.put.load(Relaxed))).wrapping_add(u64::from(q.taken.load(Relaxed)) << 32);
+        }
+        sum
+    }
 }
 
 /// How long a worker looks on, and how many may at the same time.
@@ -101,6 +110,8 @@ struct Look {
 
 const USUAL: Look = Look { micros: 30, at_once: ALL };
 const ALL: u32 = 64;
+/// Short quiet stretch before extra workers sleep and leave one tail looker per pool (`XIAOHU_NATIVE_PC_JOB_TAIL=1`).
+const SHORT_US: u32 = 15;
 
 /// Where the game has so many fast processors: one worker for each two cores looks on, for less than such a job takes. (How many and how long is reckoned,
 /// not measured: `XIAOHU_NATIVE_PC_JOB_LOOK=30,15x3,10x2,10x1` measures it.)
@@ -213,6 +224,10 @@ struct State {
     since: Mutex<(Instant, Vec<u32>)>,
     /// How many look on just now.
     looking: Alone,
+    /// After [`SHORT_US`] without queue activity, at most one worker per pool keeps looking (`XIAOHU_NATIVE_PC_JOB_TAIL=1`).
+    tail_only: bool,
+    /// One active tail-looker slot per pool.
+    tails: [Alone; 2],
 }
 
 /// (On a line of its own: all of the workers write it.)
@@ -233,7 +248,17 @@ impl State {
             std::hint::spin_loop();
         }
         let ticks = (ticks() - from) as f64 / (at.elapsed().as_secs_f64() * 1e6);
-        State { looks, by_part: false, ticks: ticks.max(1.0) as u64, base, now: AtomicUsize::new(LOADING), since: Mutex::new((at, Vec::new())), looking: Alone(AtomicU32::new(0)) }
+        State {
+            looks,
+            by_part: false,
+            ticks: ticks.max(1.0) as u64,
+            base,
+            now: AtomicUsize::new(LOADING),
+            since: Mutex::new((at, Vec::new())),
+            looking: Alone(AtomicU32::new(0)),
+            tail_only: false,
+            tails: [Alone(AtomicU32::new(0)), Alone(AtomicU32::new(0))],
+        }
     }
 
     fn look(&self, turn: usize) -> Look {
@@ -368,6 +393,10 @@ unsafe extern "system" fn last_look(pool: *const Pool) -> usize {
     }
 }
 
+fn tail_slot(pool: &Pool) -> usize {
+    (std::ptr::from_ref(pool) as usize / size_of::<Pool>()) & 1
+}
+
 /// There was nothing in `pool`: looks there and in its second one until there is something or the time is over (nought).
 ///
 /// # Safety
@@ -385,6 +414,12 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         // SAFETY: the engine's own, or none.
         let second = unsafe { pool.second.as_ref() };
         let (begun, most) = (ticks(), u64::from(look.micros) * state.ticks);
+        let short_ticks = u64::from(SHORT_US) * state.ticks;
+        let check_tail = state.tail_only && short_ticks < most;
+        let slot = tail_slot(pool);
+        let mut has_tail = false;
+        let mut quiet_pos = if check_tail { (pool.quiet_position(), second.map_or(0, Pool::quiet_position)) } else { (0, 0) };
+        let mut quiet_since = begun;
         let gone = loop {
             for from in [Some(pool), second].into_iter().flatten() {
                 if from.has_some() {
@@ -395,14 +430,31 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
                     }
                 }
             }
-            let gone = ticks().saturating_sub(begun);
+            let now = ticks();
+            let gone = now.saturating_sub(begun);
             if found != 0 || gone >= most || pool.runs.load(Relaxed) == 0 {
                 break gone;
+            }
+            if check_tail && !has_tail {
+                let now_pos = (pool.quiet_position(), second.map_or(0, Pool::quiet_position));
+                if now_pos != quiet_pos {
+                    quiet_pos = now_pos;
+                    quiet_since = now;
+                } else if now.saturating_sub(quiet_since) >= short_ticks {
+                    if state.tails[slot].0.compare_exchange(0, 1, Acquire, Relaxed).is_ok() {
+                        has_tail = true;
+                    } else {
+                        break gone;
+                    }
+                }
             }
             for _ in 0..PAUSES {
                 _mm_pause();
             }
         };
+        if has_tail {
+            state.tails[slot].0.store(0, Release);
+        }
         count(if found != 0 { What::Found } else { What::Nothing }, 1);
         count(What::Looked, gone);
     }
@@ -469,8 +521,20 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         looks.push(fewer(xiaohu_native_core::processors::fast()));
         FEW_LOOK.is_there("fewer of its workers look on before they sleep");
     }
+    let mut tail_only = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_JOB_TAIL");
+    if tail_only {
+        if !looks.iter().any(|l| l.micros > SHORT_US) {
+            tracing::warn!("the engine: XIAOHU_NATIVE_PC_JOB_TAIL=1 has no effect when all look times are <= {SHORT_US} us");
+            tail_only = false;
+        } else {
+            tracing::info!("the engine: after {SHORT_US} us quiet, one worker per pool keeps looking on (XIAOHU_NATIVE_PC_JOB_TAIL=1)");
+            if by_part {
+                tracing::warn!("the engine: XIAOHU_NATIVE_PC_JOB_TAIL=1 is inactive while XIAOHU_NATIVE_PC_FEW_LOOK ({SHORT_US} us) is active");
+            }
+        }
+    }
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
-    let _ = STATE.set(State { by_part, ..State::new(base, looks) });
+    let _ = STATE.set(State { by_part, tail_only, ..State::new(base, looks) });
     for (call, ours, engines) in [(&ASKS, next as *const () as usize, &TAKE), (&SLEEPS, sleep as *const () as usize, &SLEEP), (&WOKEN_AT, wake as *const () as usize, &WAKE)] {
         engines.store(base + call.to, Release);
         // SAFETY: by contract; the bytes are compared, and ours take and give what the engine's do.
@@ -633,5 +697,28 @@ mod tests {
             state.frame(Duration::from_millis(16));
             assert_eq!(state.now.load(Relaxed), turn);
         }
+    }
+
+    #[test]
+    fn quiet_pool_keeps_one_tail_looker_after_short_deadline() {
+        let state = State { tail_only: true, ..State::new(0, vec![USUAL]) };
+        let pools = pools([8, 5]);
+        let (slot0, slot1) = (tail_slot(&pools[0]), tail_slot(&pools[1]));
+        assert_ne!(slot0, slot1);
+
+        // When another worker already holds the pool's tail slot, a quiet worker stops near SHORT_US.
+        state.tails[slot0].0.store(1, Relaxed);
+        let (job, counted) = look_for(&state, Look { micros: 5000, at_once: ALL }, &pools[0]);
+        assert_eq!((job, counted[What::Found as usize], counted[What::Nothing as usize]), (0, 0, 1));
+        assert!(counted[What::Looked as usize] < 1000 * state.ticks);
+        state.tails[slot0].0.store(0, Relaxed);
+
+        // When the slot is free, one worker holds it to the full deadline and releases it on exit.
+        let (job, counted) = look_for(&state, Look { micros: 500, at_once: ALL }, &pools[0]);
+        assert_eq!((job, counted[What::Found as usize], counted[What::Nothing as usize]), (0, 0, 1));
+        assert!(counted[What::Looked as usize] >= 500 * state.ticks);
+        assert_eq!(state.tails[slot0].0.load(Relaxed), 0);
+        // FEW_LOOK uses SHORT_US directly, so tail_only does not shorten it further.
+        assert!(fewer(12).micros <= SHORT_US);
     }
 }

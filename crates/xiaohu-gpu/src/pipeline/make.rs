@@ -6539,12 +6539,17 @@ fn pretranslate_unique_shaders_cancellable(
             .cmp(&a.container_len())
             .then_with(|| aq.cmp(bq))
     });
+    let total_bytes: u64 = unique
+        .iter()
+        .map(|(s, _)| (s.container_len() as u64).max(1))
+        .sum();
     let threads = workers.clamp(1, 32).min(count);
     if report_progress {
         println!("[preload] translating {count} unique shaders with {threads} CPU worker(s)");
     }
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
+    let done_bytes = AtomicU64::new(0);
     let phase_began = Instant::now();
     let progress_done = (Mutex::new(false), Condvar::new());
     std::thread::scope(|s| {
@@ -6562,8 +6567,15 @@ fn pretranslate_unique_shaders_cancellable(
                         break;
                     }
                     let d = done.load(Ordering::Relaxed);
+                    let db = done_bytes.load(Ordering::Relaxed);
                     let elapsed = phase_began.elapsed().as_secs_f64().max(0.001);
-                    let pct = (d as f64 / count as f64) * 100.0;
+                    // Largest shaders translate first (LPT), so weight progress by container bytes
+                    // to reflect actual Step 1 work instead of stalling near 1-2% on the heaviest ones.
+                    let pct = if total_bytes > 0 {
+                        ((db as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        (d as f64 / count as f64) * 100.0
+                    };
                     let rate = d as f64 / elapsed;
                     println!(
                         "[preload] phase=translate {d} / {count} ({pct:.1}%) | {rate:.1}/s | {elapsed:.0}s"
@@ -6594,6 +6606,7 @@ fn pretranslate_unique_shaders_cancellable(
                     } else if shader.translated.get().is_none() {
                         let _ = shader.translated();
                     }
+                    done_bytes.fetch_add((shader.container_len() as u64).max(1), Ordering::Relaxed);
                     done.fetch_add(1, Ordering::Relaxed);
                 }
             }) else {
@@ -11034,14 +11047,29 @@ fn preload_worker_counts(archive_on: bool) -> (usize, usize) {
         );
         workers = 8;
     }
+    let (mut translate_workers, native_workers) = offline_worker_counts(workers, false);
+    if env_val.is_none() && preload_full_translate() {
+        translate_workers = logical.clamp(1, 32).max(translate_workers);
+    }
     tracing::info!(
-        workers,
+        workers = native_workers,
+        translate_workers,
         ram_cap,
         archive_on,
         low_ram = is_low_ram_host(),
         "offline preload workers: configured"
     );
-    offline_worker_counts(workers, false)
+    (translate_workers, native_workers)
+}
+
+/// Opt-in switch (OFF by default): let Step 1 CPU shader translation use every
+/// logical thread (up to 32) even when Step 2 driver compilation is capped
+/// (e.g. AMD 8-worker cap or 16 GB RAM cap). Step 1 does not call the GPU driver.
+fn preload_full_translate() -> bool {
+    xiaohu_core::switch::on_either(
+        "XIAOHU_PRELOAD_FULL_TRANSLATE",
+        "VICTORY_PRELOAD_FULL_TRANSLATE",
+    )
 }
 
 fn offline_worker_counts(workers: usize, serialize_native: bool) -> (usize, usize) {

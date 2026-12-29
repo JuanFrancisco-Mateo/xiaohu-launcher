@@ -56,7 +56,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), calls: Vec::new(), crumbs: Vec::new() })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -1569,4 +1569,19 @@ fn a_barrier_counts_where_no_layout_of_ours_changes() {
     for (layouts, access) in [([2, 6], [0x8, 0x80]), ([4, 5], [0x20, 0x40]), ([6, 2], [0x80, 0x8]), ([6, 3], [0x80, 0x10]), ([6, 7], [0x80, 0x800]), ([6, 6], [0x80, 0x8000_0000])] {
         assert!(!at_the_same_place(layouts, access), "{layouts:?}");
     }
+}
+
+#[test]
+fn the_plants_of_the_fields_are_drawn_in_turn_on_an_rx_7000() {
+    let cards = [Some(Radeon::Rdna2), Some(Radeon::Rdna3), Some(Radeon::Later), None];
+    assert_eq!(cards.map(|card| in_turn(Some(FIELD_PLANTS), card, false, true)), [false, true, false, false]);
+    let rx_7000 = |mesh, wine, asked| in_turn(mesh, Some(Radeon::Rdna3), wine, asked);
+    assert!(!rx_7000(Some(FIELD_PLANTS + 1), false, true) && !rx_7000(None, false, true));
+    assert!(!rx_7000(Some(FIELD_PLANTS), true, true) && !rx_7000(Some(FIELD_PLANTS), false, false));
+}
+
+#[test]
+fn the_gathers_wait_on_amds_driver_alone() {
+    assert_eq!(GATHERS.map(|p| [gathers(Some(p), true), gathers(Some(p), false)]), [[true, false]; 2]);
+    assert!(!gathers(None, true) && !gathers(Some(GATHERS[0] + 1), true));
 }

@@ -1,5 +1,4 @@
-//! A window seen from under water shows what is behind it: on with `XIAOHU_NATIVE_WATER_GLASS=1`; off by itself until somebody
-//! has seen it here. (Classic has the same, asked for as `glass`.)
+//! A window seen from under water shows what is behind it: `XIAOHU_NATIVE_WATER_GLASS=0`: as the title has it. (Classic has the same, asked for as `glass`.)
 //!
 //! The title draws glass over a copy of the scene behind it. Two passes of plain glass, 0x0B and 0x2B, get
 //! black in that copy's place (`+0x205046`). With the camera under water the glass is drawn once more behind the
@@ -12,7 +11,7 @@ use super::{Mend, Site};
 
 pub(super) const MEND: Mend = Mend {
     switch: "XIAOHU_NATIVE_WATER_GLASS",
-    by_itself: false,
+    by_itself: true,
     does: "glass seen from under water has the scene behind it",
     sites: &SITES,
     place,

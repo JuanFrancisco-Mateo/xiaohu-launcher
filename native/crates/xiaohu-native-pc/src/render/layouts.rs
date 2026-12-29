@@ -794,6 +794,29 @@ mod tests {
     }
 
     #[test]
+    fn on_a_compute_queue_no_stage_that_draws_is_waited_for() {
+        for (from, to) in [(Layout::Home, Layout::Written), (Layout::Written, Layout::Home)] {
+            let asked = barrier(0, from, to, None);
+            let mut b = [barrier(0, from, to, None)];
+            for_compute(&mut b);
+            let [b] = b;
+            for (asked, is, layout) in [(asked.SyncBefore, b.SyncBefore, from), (asked.SyncAfter, b.SyncAfter, to)] {
+                if layout == Layout::Home {
+                    assert_eq!(is, asked, "everything, as before");
+                } else {
+                    assert_eq!(is.0, D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0);
+                }
+            }
+            assert_eq!((b.AccessBefore, b.AccessAfter, b.LayoutBefore, b.LayoutAfter), (asked.AccessBefore, asked.AccessAfter, asked.LayoutBefore, asked.LayoutAfter));
+        }
+        let mut t = Tracker::default();
+        t.enter_of_compute();
+        assert!(t.compute);
+        t.enter(false);
+        assert!(!t.compute);
+    }
+
+    #[test]
     fn the_engines_short_ranges_and_barriers_name_the_same_parts() {
         let Some(gpu) = Gpu::get() else { return };
         let textures = Textures::new(&gpu.device).expect("textures");

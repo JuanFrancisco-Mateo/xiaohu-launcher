@@ -640,9 +640,9 @@ function Get-StableExe([string]$Exe, [string]$Repo, [string]$Link = '') {
 # launch-checks.ps1 and play-gta6-framegen.ps1, the same.) Join-Path of Windows PowerShell cannot take this form.
 function ConvertTo-LongPath([string]$Path, [int]$Below = 160) {
     if ($Path.Length + $Below -lt 260 -or $Path -match '^\\\\[?.]\\') { return $Path }
-    # (In that form Windows takes a path as it is written: one backslash between two names, none at the end.)
+    # (In that form Windows takes a path as it is written: one backslash between two names, none at the end but a drive's own.)
     $plain = $Path.Replace('/', '\').TrimEnd('\')
-    if ($Path -match '^[A-Za-z]:[\\/]') { return "\\?\$($plain -replace '\\{2,}', '\')" }
+    if ($Path -match '^[A-Za-z]:[\\/]') { return "\\?\$($plain -replace '\\{2,}', '\')$(if ($plain.Length -eq 2) { '\' })" }
     if ($Path -match '^\\\\[^\\]') { return "\\?\UNC\$($plain.Substring(2) -replace '\\{2,}', '\')" }
     return $Path
 }
@@ -778,6 +778,97 @@ function Get-DlssDir([string]$Repo, [string]$Named = '') {
         if (Test-DlssFiles $installed) { return $installed }
     }
     return $local
+}
+
+# launcher.dlss.* of locales\en.json, for a folder where no language file can be read.
+$DlssEnglish = @{
+    fsr_btn        = 'Get AMD FSR'
+    fsr_failed     = 'AMD''s files for FSR could not be fetched. {0} Without them the picture is softer, and AMD''s frame generation does not run.'
+    fsr_why_net    = 'AMD''s place on github.com could not be reached ({0}). Check the connection, a VPN or a firewall.'
+    fsr_why_signed = 'A file was not the one this version was tried with and was not kept. Try again.'
+    get_btn        = 'Get NVIDIA DLSS'
+    get_tip        = 'Run Get-NVIDIA-DLSS.cmd to download NVIDIA Streamline and DLSS files (about 120 MB, once)'
+    missing_failed = 'NVIDIA''s DLSS files could not be fetched. {0} Without them this card plays without DLSS and without its frame generation.'
+    missing_named  = 'The folder named for NVIDIA''s DLSS files has none of them: {0}. So this card plays without DLSS and without its frame generation. Take {1} out of the settings, or put the files into that folder.'
+    missing_play   = 'NVIDIA''s DLSS files are not here yet. PLAY gets them first (about 120 MB, once), or get them now. Without them this card plays without DLSS and without its frame generation.'
+    why_access     = 'Windows did not let us write into the folder: a virus scanner, Controlled folder access or a protected folder can be the reason.'
+    why_net        = 'NVIDIA''s place on github.com could not be reached ({0}). Check the connection, a VPN or a firewall.'
+    why_other      = 'What went wrong: {0}.'
+    why_room       = 'The drive is full.'
+    why_signed     = 'A file came without NVIDIA''s valid signature and was removed. Try again.'
+}
+function Get-DlssText([string]$Key, [object[]]$With = @(), [string]$Language = '') { return (Get-LauncherText "launcher.dlss.$Key" ([string]$DlssEnglish[$Key]) $With $Language) }
+
+# NVIDIA cards that use NVIDIA's DLSS files (GeForce RTX 20/30/40/50 and RTX/Ada/Blackwell/L40 workstation cards).
+function Test-RtxCard([string]$Name) {
+    return [bool]($Name -and (Test-NvidiaCard $Name) -and -not (Test-CardWithoutDlss $Name) -and ($Name -match '\bRTX\b|\bAda\b|\bBlackwell\b|\bL40'))
+}
+
+# Whether the player has chosen another way than DLSS by hand (off, FSR, XeSS), in the order a start reads it: victory-settings.txt and
+# this window, then the game's settings.ini. Then nothing of NVIDIA's is missing.
+function Test-DlssNotWanted($Menu, $IniRows = $null) {
+    $read = { param([string]$Key) if ($Menu -and $Menu.Contains($Key)) { "$($Menu[$Key])".Trim().ToLowerInvariant() } else { '' } }
+    foreach ($n in 'XIAOHU_UPSCALER', 'VICTORY_UPSCALER') {
+        foreach ($v in (& $read $n), "$([Environment]::GetEnvironmentVariable($n))".Trim().ToLowerInvariant()) { if ($v -and $v -notin 'default', 'auto') { return $v -notin 'dlss', '1' } }
+    }
+    if ((& $read 'VICTORY_PC_FSR') -in '1', 'on', 'true', 'yes') { return $true }
+    $mode = & $read 'VICTORY_MENU_DLSS'
+    if ($mode) { return $mode -in 'off', '0' }
+    # (A row of the file counts before settings.ini, an empty one too: "Default".)
+    foreach ($n in 'XIAOHU_UPSCALER', 'VICTORY_UPSCALER', 'VICTORY_PC_FSR', 'VICTORY_DLSS') { if ($Menu -and $Menu.Contains($n)) { return $false } }
+    $v = if ($IniRows -and $IniRows.Contains('upscaler')) { "$($IniRows['upscaler'])".Trim().ToLowerInvariant() } else { '' }
+    return $v -in 'off', '0', 'fsr', '2', 'xess', '3'
+}
+# Whether NVIDIA's DLSS files are missing for this player: an RTX card, none there, and no other way chosen.
+function Test-RtxDlssMissing([string]$GpuName, [bool]$HasDlss, $Menu = $null, $IniRows = $null) {
+    return (Test-RtxCard $GpuName) -and (-not $HasDlss) -and (-not (Test-DlssNotWanted $Menu $IniRows))
+}
+# The folder the player has named for them, in the order a start reads it: Name (of the line) and Dir, both '' where none is named.
+function Get-DlssNamed($Menu) {
+    foreach ($n in 'VICTORY_STREAMLINE_DIR', 'XIAOHU_DLSS_PATH') { $v = if ($Menu) { "$($Menu[$n])".Trim() } else { '' }; if ($v) { return @{ Name = $n; Dir = $v } } }
+    foreach ($n in 'XIAOHU_DLSS_PATH', 'VICTORY_STREAMLINE_DIR') { $v = "$([Environment]::GetEnvironmentVariable($n))".Trim(); if ($v) { return @{ Name = $n; Dir = $v } } }
+    return @{ Name = ''; Dir = '' }
+}
+
+# Why the last fetch of them failed, kept until one succeeds: "<kind> <code>", without names or folders, for it goes into the log of
+# the run and into the report. Beside the files; where that folder cannot be written, in Windows' folder for such things.
+function Get-DlssFetchNotes([string]$Sdk) { return @((Join-Path $Sdk 'fetch-failed.txt'), (Join-Path ([IO.Path]::GetTempPath()) "xiaohu-$([IO.Path]::GetFileName($Sdk))-fetch-failed.txt")) }
+function Get-FetchWhy($ErrorRecord) {
+    $all = @(); for ($e = $ErrorRecord.Exception; $e -and $all.Count -lt 12; $e = $e.InnerException) { $all += $e }
+    foreach ($e in $all) {
+        $code = '{0:X8}' -f $e.HResult
+        if ($code -in '80070070', '80070027') { return 'room' }
+        if ($e -is [UnauthorizedAccessException] -or $e -is [Security.SecurityException] -or $code -in '80070005', '800700E1', '800704EC') { return 'access' }
+    }
+    if ("$($ErrorRecord.Exception.Message)" -match '^Not validly signed by NVIDIA|is not the file this build was tested with') { return 'signed' }
+    foreach ($e in $all) {
+        if ($e -is [Net.WebException]) { $n = 0; try { $n = [int]$e.Response.StatusCode } catch { }; return "net $(if ($n) { "HTTP $n" } else { $e.Status })" }
+    }
+    $last = $all | Select-Object -Last 1
+    return "other $(if ($last) { "$($last.GetType().Name) $('{0:X8}' -f $last.HResult)" } else { 'unknown' })"
+}
+function Set-DlssFetchNote([string]$Sdk, [string]$Why) {
+    foreach ($f in Get-DlssFetchNotes $Sdk) { try { if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } } catch { } }
+    if (-not $Why) { return }
+    foreach ($f in Get-DlssFetchNotes $Sdk) { try { [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($f)); [IO.File]::WriteAllText($f, $Why); return } catch { } }
+}
+# Kind and Code; Kind '' where no fetch has failed since the last good one.
+function Get-DlssFetchNote([string]$Sdk) {
+    foreach ($f in Get-DlssFetchNotes $Sdk) {
+        try { if ([IO.File]::Exists($f) -and [IO.File]::ReadAllText($f) -match '^(net|room|access|signed|other)(?: ([\w ]{1,60}))?\s*$') { return @{ Kind = $Matches[1]; Code = "$($Matches[2])".Trim() } } } catch { }
+    }
+    return @{ Kind = ''; Code = '' }
+}
+function Get-DlssFetchWhyText($Note, [string]$Language = '', [switch]$Amd) { return $(if ($Note.Kind) { Get-DlssText "$(if ($Amd -and $Note.Kind -in 'net', 'signed') { 'fsr_' })why_$($Note.Kind)" @($(if ($Note.Code) { $Note.Code } else { '?' })) $Language } else { '' }) }
+
+# What to say where they are missing: Text, and Get, whether fetching them would help. (A fetch goes into nvidia-sdk here: where another
+# folder is named, a start does not look there.)
+function Get-DlssNotice($Menu, [string]$Repo, [string]$Language = '') {
+    $named = Get-DlssNamed $Menu
+    if ($named.Name) { return @{ Get = $false; Text = (Get-DlssText 'missing_named' @($named.Dir, $named.Name) $Language) } }
+    $note = Get-DlssFetchNote (Join-Path $Repo 'nvidia-sdk')
+    if ($note.Kind) { return @{ Get = $true; Text = (Get-DlssText 'missing_failed' @((Get-DlssFetchWhyText $note $Language)) $Language) } }
+    return @{ Get = $true; Text = (Get-DlssText 'missing_play' @() $Language) }
 }
 
 # ---- DLSS 5 with a file of the player's own (crates/xiaohu-gpu/src/dlss_nr.rs reads the same folder) ----
@@ -1372,6 +1463,14 @@ function Get-EffectiveCardMB([int64]$RealMB, [int64]$SimMB) {
     return $RealMB
 }
 
+# What This PC says where the screen hangs on other graphics than the card the game draws with ($ScreenOn, Get-SelectedCard's). Warn: it can be
+# mended with the cable. A laptop is made so, and is only told. $null where there is nothing to say.
+function Get-ScreenOnNote([string]$ScreenOn, [string]$Card, [string]$Language = '') {
+    if (-not $ScreenOn -or -not $Card) { return $null }
+    $text = (Get-LauncherText 'launcher.native.screen_other' 'Your screen is connected to {0}, but the game runs on {1}. Windows then copies every picture over, which can make the game less smooth. Best: plug the screen into the graphics card. On a laptop, look for a setting that switches the screen to the graphics card (MUX).' @($ScreenOn, $Card) $Language).TrimEnd('.')
+    return @{ Warn = $Card -notmatch '\b(?:Laptop|Mobile|Max-Q)\b|\bRX\s*\d{4}(?:M|S)\b'; Text = $text }
+}
+
 # Atomically resolves (Name, DedicatedMB, DriverVersion, HasMonitor, IsIntegrated) for the single card the game
 # will run on. Reads the display adapter registry keys and Win32_VideoController once so callers never mix one
 # adapter's name/driver with another adapter's VRAM on hybrid iGPU + dGPU systems.
@@ -1691,24 +1790,27 @@ function Read-PlayLimitLines([string]$Path, [int]$Head = 262144, [int]$Tail = 52
 }
 
 # The limit where nobody has chosen one, by the screen (victory.exe's rule, xiaohu_hle settings\by_screen.rs; the same rows
-# in both tests): from 75 Hz on 60 of the game's own frames, with frame generation ($Times pictures shown for each) no more
-# than fill the screen, never under 30. 0: the game's own 30 (a slower screen, or a rate that cannot be read).
-function Get-ScreenFrameRate([double]$Hz, [int]$Times = 1) {
+# in both tests): from 60 Hz on the screen's rate divided by $Times (pictures shown per frame), 30 to 60. $Rule is
+# XIAOHU_FRAME_RATE_BY_SCREEN: old is the 4.1.0 rule (from 75 Hz on), 120 lets it go up to 120. 0: the game's own 30 (slower or unknown).
+function Get-ScreenFrameRate([double]$Hz, [int]$Times = 1, [string]$Rule = '') {
     $n = [int][math]::Floor($Hz + 0.5)
     # (Windows cuts 59.94, 74.97, 119.88 and the like to whole Hz where it is asked the short way.)
     if ($Hz -in 59, 74, 99, 119, 143, 164, 239, 359) { $n++ }
-    if ($n -lt 75) { return 0 }
-    return [int][math]::Max(30, [math]::Min(60, [math]::Floor($n / [math]::Max(1, $Times))))
+    $least = if ($Rule -in 'old', 'legacy') { 75 } else { 60 }
+    $most = if ($Rule -eq '120') { 120 } else { 60 }
+    if ($n -lt $least) { return 0 }
+    return [int][math]::Max(30, [math]::Min($most, [math]::Floor($n / [math]::Max(1, $Times))))
 }
 
 # What "default" of the frame-rate row comes to at the next start; 0 where that is not known here or the rule has no say: it is
 # turned off (XIAOHU_FRAME_RATE_BY_SCREEN=0), or another line holds a rate. (An interval beside a saved rate is that rate's
 # own, and goes with it.)
 function Get-DefaultFrameRate($Menu, [double]$Hz, [int]$Times = 1) {
-    if ($Hz -le 1 -or (Get-NamedLine 'FRAME_RATE_BY_SCREEN' $Menu) -match '^"?(0|off|false|no)"?$') { return 0 }
+    $by = Get-NamedLine 'FRAME_RATE_BY_SCREEN' $Menu
+    if ($Hz -le 1 -or $by -match '^"?(0|off|false|no)"?$') { return 0 }
     if ((Get-NamedLine 'FPS_CAP' $Menu) -notin '', '0', 'off' -or (Get-NamedLine 'FRAME_INTERVAL_US' $Menu) -or (Get-NamedLine 'REFLEX_FPS' $Menu)) { return 0 }
     if ((Get-NamedLine 'FRAME_INTERVAL_MS' $Menu) -and -not (Get-NamedLine 'MENU_FPS' $Menu)) { return 0 }
-    $rate = Get-ScreenFrameRate $Hz $Times
+    $rate = Get-ScreenFrameRate $Hz $Times "$by".Trim('"')
     return $(if ($rate) { $rate } else { 30 })
 }
 
@@ -1744,7 +1846,7 @@ function Get-NeuralState($Menu, [hashtable]$Rows, [string]$Card, [bool]$ModeFg, 
     if ($quick -match $off -or $net -match $off) { return 'off' }
     $fg = Get-NamedLine 'FRAME_GENERATION' $Menu
     if (-not $fg -and (-not $Ram16 -or (Get-Ram16FrameGen (Get-NamedLine 'RAM16_FG' $Menu)))) {
-        $fg = if ($Menu.Contains('VICTORY_MENU_FRAMEGEN')) { "$($Menu['VICTORY_MENU_FRAMEGEN'])".Trim() } elseif ($Rows) { "$($Rows['frame_generation'])".Trim() } else { '' }
+        $fg = if ($Menu.Contains('VICTORY_MENU_FRAMEGEN')) { $v = "$($Menu['VICTORY_MENU_FRAMEGEN'])".Trim(); if ($v) { $v } else { '0' } } elseif ($Rows) { "$($Rows['frame_generation'])".Trim() } else { '' }
     }
     $has = if (-not $fg -or $fg -match '^(auto|default)$') { $ModeFg } else { $fg -match '^[2-6]x?$|^(on|true|yes)$' }
     if (-not $has) { return 'no_fg' }
@@ -1775,6 +1877,10 @@ $CpuEnglish = @{
     now_off    = 'The preset "Weaker processor" is off from the next start.'
     now_on     = 'The preset "Weaker processor" is on from the next start.'
     offer_few  = 'This PC has few processor cores for this game ({0} cores, {1} threads): it was made for seven of its own. This preset takes work off the processor.'
+    offer_native = 'In the last session the processor held Classic back, not the graphics card. Native, the new engine, needs less of the processor, and the picture does not get simpler for it. Its first start prepares the shaders once, which can take many minutes. It plays a copy of your saves; what you play there does not come back to Classic.'
+    offer_native_lost = 'The graphics card stopped in the last session of Classic. Native, the new engine, works in another way and may run where Classic stops; on a Radeon it is still a beta. Its first start prepares the shaders once, which can take many minutes. It plays a copy of your saves; what you play there does not come back to Classic.'
+    offer_native_lost6 = 'The graphics card stopped in the last session of Classic. Native, the new engine, has run on a Radeon RX 6700 XT where Classic had stopped twice; on a Radeon it is still a beta. Its first start prepares the shaders once, which can take many minutes. It plays a copy of your saves; what you play there does not come back to Classic. If you stay with Classic, it uses more careful shaders from now on and prepares them all once more.'
+    use_native = 'Switch to Native'
     offer_held = 'In the last session the processor held the game back, not the graphics card. This preset takes work off the processor.'
     series_x   = 'You play a Series X mode: there shadows lose some detail too. Mode 3 (Series S) draws less and spares a weaker processor the most.'
     sets       = 'Buildings and things get simpler a little nearer to you, and ripples on water are simpler.'
@@ -1785,6 +1891,166 @@ $CpuEnglish = @{
 }
 function Get-CpuText([string]$Key, [object[]]$With = @(), [string]$Language = '') { return (Get-LauncherText "launcher.cpu.$Key" ([string]$CpuEnglish[$Key]) $With $Language) }
 
+# ---- Resizable BAR: how much of the card's memory the processor reaches at once. Only looked at -----------------------------------
+
+# launcher.rebar.* of locales\en.json, for a folder where no language file can be read.
+$RebarEnglish = @{
+    boot_new    = 'We looked: this Windows starts with UEFI. That is right.'
+    boot_old    = 'We looked: this Windows starts the old way (Legacy, a drive with MBR). Do NOT turn CSM off: Windows would not start any more. Stop here; Windows has to be moved to UEFI first, by somebody who knows how.'
+    by_log      = 'So it was at the last start of the game.'
+    gain        = 'Resizable BAR helps with loading and stutter in some games. We have not measured how much it brings here.'
+    hide        = 'Hide the steps'
+    how         = 'How to turn it on'
+    link        = 'NVIDIA''s page about it'
+    never_sub   = 'NVIDIA does not offer it for this card: there is nothing to turn on.'
+    off         = 'Off'
+    off_driver  = 'The PC offers it, but the graphics driver does not use it: the newest driver comes first.'
+    off_sub     = 'The processor reaches the card''s memory only {0} MB at a time.'
+    on          = 'On'
+    on_sub      = 'The processor reaches {0} of the card''s {1} in one piece.'
+    shared      = 'Not needed'
+    shared_sub  = 'This graphics unit uses the PC''s own memory.'
+    step_bios   = 'Restart, open the BIOS (mostly with Del or F2) and set: "Above 4G Decoding" on, "Resizable BAR" on (with AMD also called "Smart Access Memory"), CSM off. Write down what was there before.'
+    step_card   = 'RTX 3060 Ti, 3070, 3080 and 3090 cards bought early may need an update from the card''s maker. Use only the maker''s own tool for exactly your card: a wrong one can ruin it.'
+    step_driver = 'Install the newest graphics driver.'
+    step_end    = 'Start Windows and press F5 here. Xiaohu changes none of this by itself.'
+    step_key    = 'Is the drive encrypted (BitLocker, device encryption)? Have the recovery key at hand first: Windows can ask for it after a change in the BIOS.'
+    step_look   = 'Look how Windows starts: press Windows+R, type msinfo32 and press Enter. Beside "BIOS Mode" it must say UEFI.'
+    step_none   = 'Not there? Then the PC may be too old for it, or the mainboard needs a newer BIOS from its maker. On a laptop its maker decides, and often there is no such setting.'
+    unknown     = 'Not known'
+    unknown_sub = 'Neither the driver nor Windows told us. This never blocks a start.'
+}
+$RebarLinkUrl = 'https://www.nvidia.com/en-us/geforce/news/geforce-rtx-30-series-resizable-bar-support/'
+$RebarSmallMB = 256   # the window every card has without it
+function Get-RebarText([string]$Key, [object[]]$With = @(), [string]$Language = '') { return (Get-LauncherText "launcher.rebar.$Key" ([string]$RebarEnglish[$Key]) $With $Language) }
+
+# The three places that are asked. (Functions of their own: the test has stand-ins for them.)
+# What nvidia-smi says of the cards' memory; '' where there is none, or no answer within 3 s.
+function Get-SmiMemoryText {
+    try {
+        $smi = Get-Command nvidia-smi -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $smi) { return '' }
+        $info = [Diagnostics.ProcessStartInfo]::new($smi.Source, '-q -d MEMORY')
+        $info.UseShellExecute = $false; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true; $info.CreateNoWindow = $true
+        $p = [Diagnostics.Process]::Start($info)
+        $out = $p.StandardOutput.ReadToEndAsync()
+        if (-not $p.WaitForExit(3000)) { try { $p.Kill() } catch { }; return '' }
+        return "$($out.Result)"
+    } catch { return '' }
+}
+# The PCI devices of the graphics cards with this name.
+function Get-CardDeviceIds([string]$Name) {
+    try { return @(Get-CimInstance Win32_VideoController -OperationTimeoutSec 3 -ErrorAction Stop | Where-Object { "$($_.Name)".Trim() -ieq $Name.Trim() -and "$($_.PNPDeviceID)" -like 'PCI\*' } | ForEach-Object { [string]$_.PNPDeviceID }) } catch { return @() }
+}
+# The ranges Windows has given a device, as reg.exe writes them, in hex. (.NET does not read a value of this kind; and the list of
+# ranges Windows' own management has, Win32_DeviceMemoryAddress, leaves out all of 4 GB and more, so that every card with Resizable BAR
+# would look as if it had none.)
+function Get-DeviceRangeHex([string]$DeviceId) {
+    try {
+        $said = @(& "$env:SystemRoot\System32\reg.exe" query "HKLM\SYSTEM\CurrentControlSet\Enum\$DeviceId\Control" /v AllocConfig 2>$null | ForEach-Object { "$_" }) -join ' '
+        return [regex]::Match($said, 'REG_RESOURCE_LIST\s+([0-9A-Fa-f]+)').Groups[1].Value
+    } catch { return '' }
+}
+
+# BAR1 in MB; 0 where not exactly one card answers.
+function ConvertFrom-SmiBar([string]$Text) {
+    if ([regex]::Matches($Text, '(?m)^GPU [0-9A-Fa-f]+:').Count -ne 1) { return [int64]0 }
+    $m = [regex]::Matches($Text, 'BAR1 Memory Usage\s+Total\s*:\s*(\d+)\s*MiB')
+    return $(if ($m.Count -eq 1) { [int64]$m[0].Groups[1].Value } else { [int64]0 })
+}
+# The largest memory range in a CM_RESOURCE_LIST, in MB; 0 where it is none that we know.
+function Get-LargestRangeMB([string]$Hex) {
+    $most = [double]0
+    try {
+        if ($Hex.Length -lt 40 -or $Hex.Length % 2) { return [int64]0 }
+        $b = New-Object byte[] ($Hex.Length / 2); for ($i = 0; $i -lt $b.Length; $i++) { $b[$i] = [Convert]::ToByte($Hex.Substring(2 * $i, 2), 16) }
+        $at = 4
+        for ($l = [BitConverter]::ToUInt32($b, 0); $l -gt 0 -and $at + 16 -le $b.Length; $l--) {
+            $n = [BitConverter]::ToUInt32($b, $at + 12); $at += 16
+            for (; $n -gt 0 -and $at + 20 -le $b.Length; $n--) {
+                # Type 3: memory. 7: large memory, whose length counts in units its flags name. (5 has data of its own behind it: the end.)
+                if ($b[$at] -eq 5) { return [int64][Math]::Floor($most / 1MB) }
+                if ($b[$at] -in 3, 7) {
+                    $size = [double][BitConverter]::ToUInt32($b, $at + 12); $flags = [BitConverter]::ToUInt16($b, $at + 2)
+                    if ($b[$at] -eq 7) { $size *= $(if ($flags -band 0x200) { 256.0 } elseif ($flags -band 0x400) { 65536.0 } elseif ($flags -band 0x800) { 4294967296.0 } else { 1.0 }) }
+                    if ($size -gt $most) { $most = $size }
+                }
+                $at += 20
+            }
+        }
+    } catch { return [int64]0 }
+    return [int64][Math]::Floor($most / 1MB)
+}
+# 'on' or 'off' where the log of the last run says it by itself, else ''. (That the card gave the game no such memory says nothing of the BIOS.)
+function Get-RebarLogWord([string]$LogPath) {
+    try {
+        if (-not $LogPath -or -not [IO.File]::Exists($LogPath)) { return '' }
+        $fs = New-Object IO.FileStream($LogPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+        try { $b = New-Object byte[] ([Math]::Min(1MB, $fs.Length)); $n = $fs.Read($b, 0, $b.Length) } finally { $fs.Dispose() }
+        $text = [Text.Encoding]::UTF8.GetString($b, 0, $n) -replace '\x1b\[[0-9;]*m', ''
+    } catch { return '' }
+    if ($text -match 'card memory the CPU maps[^\r\n]*supported=true') { return 'on' }
+    if ($text -match 'NVAPI CVV is not larger than 256 MiB|Resizable BAR is off\)') { return 'off' }
+    return ''
+}
+# NVIDIA gives it from the RTX 30 on. (By whole numbers, as never_has_resizable_bar in cards.rs: an RTX 2050 is one of the later kind.)
+function Test-CardWithoutRebar([string]$Name) { return $Name -match 'NVIDIA|GeForce|Quadro|TITAN' -and $Name -match '\bGTX?\s*\d|\bMX\s*\d|RTX\s*20[678]0|\bTITAN\b|\bQuadro\b' }
+
+# State: on, off, never (off, and not to be had for this card), shared (a graphics unit without memory of its own), unknown.
+# The driver's word goes first: it is what the game gets.
+function Get-RebarState([string]$Name, [int64]$SmiMB = 0, [int64]$RangeMB = 0, [string]$LogWord = '') {
+    $o = @{ State = 'unknown'; WindowMB = [int64]0; ByLog = $false; Unused = $false }
+    if (-not $Name) { return $o }
+    if (Test-IntegratedCard $Name) { $o.State = $(if (Test-VirtualCard $Name) { 'unknown' } else { 'shared' }); return $o }
+    # (Under 64 MB is no window into the memory, only the card's registers.)
+    $o.WindowMB = [int64]$(if ($SmiMB -gt 0) { $SmiMB } elseif ($RangeMB -ge 64) { $RangeMB } else { 0 })
+    if ($o.WindowMB) { $o.State = $(if ($o.WindowMB -gt $RebarSmallMB) { 'on' } else { 'off' }) }
+    elseif ($LogWord) { $o.State = $LogWord; $o.ByLog = $true }
+    if ($o.State -eq 'off') { if (Test-CardWithoutRebar $Name) { $o.State = 'never' } else { $o.Unused = $RangeMB -gt $RebarSmallMB } }
+    return $o
+}
+function Read-Rebar([string]$Name, [string]$LogPath = '') {
+    $smi = if ($Name -match 'NVIDIA|GeForce|Quadro|TITAN') { ConvertFrom-SmiBar (Get-SmiMemoryText) } else { [int64]0 }
+    # (Two cards of one name: only where both say the same.)
+    $ranges = @(if ($Name) { Get-CardDeviceIds $Name | ForEach-Object { Get-LargestRangeMB (Get-DeviceRangeHex $_) } | Select-Object -Unique })
+    $o = Get-RebarState $Name $smi $(if ($ranges.Count -eq 1) { $ranges[0] } else { 0 }) (Get-RebarLogWord $LogPath)
+    $o.Boot = if ($o.State -eq 'off') { Get-BootWay } else { '' }
+    return $o
+}
+# How this Windows was started: 'new' (UEFI), 'old' (BIOS or CSM), '' where Windows does not say.
+function Get-BootWay {
+    try {
+        if (-not ('XiaohuBoot.Native' -as [type])) { Add-Type -Namespace XiaohuBoot -Name Native -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool GetFirmwareType(out uint type);' }
+        $type = [uint32]0
+        if ([XiaohuBoot.Native]::GetFirmwareType([ref]$type)) { switch ([int]$type) { 1 { return 'old' } 2 { return 'new' } } }
+    } catch { }
+    return ''
+}
+
+# The row on This PC: Dot, Value, Sub; Steps ('' where there is nothing to turn on) and Link, whether NVIDIA's page belongs to them.
+function Get-RebarRow($Rebar, [string]$Name, [int64]$CardMB = 0, [string]$Language = '') {
+    $t = { param([string]$Key, [object[]]$With = @()) Get-RebarText $Key $With $Language }
+    $gb = { param([int64]$MB) ($MB / 1024.0).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture) + ' GB' }
+    $state = if ($Rebar) { "$($Rebar.State)" } else { 'unknown' }
+    $o = @{ Dot = 'none'; Value = (& $t 'unknown'); Sub = (& $t 'unknown_sub'); Steps = ''; Link = $false }
+    $log = @(if ($Rebar -and $Rebar.ByLog) { & $t 'by_log' })
+    switch ($state) {
+        'on' { $o.Dot = 'ok'; $o.Value = & $t 'on'; $o.Sub = (@($log) + @(if ($Rebar.WindowMB -and $CardMB) { & $t 'on_sub' @((& $gb ([Math]::Min($Rebar.WindowMB, $CardMB))), (& $gb $CardMB)) })) -join ' ' }
+        'never' { $o.Dot = 'ok'; $o.Value = & $t 'off'; $o.Sub = & $t 'never_sub' }
+        'shared' { $o.Dot = 'ok'; $o.Value = & $t 'shared'; $o.Sub = & $t 'shared_sub' }
+        'off' {
+            $o.Dot = 'warn'; $o.Value = & $t 'off'
+            $o.Sub = (@($log) + @(if ($Rebar.WindowMB) { & $t 'off_sub' @($Rebar.WindowMB) }) + @(if ($Rebar.Unused) { & $t 'off_driver' }) + (& $t 'gain')) -join ' '
+            $o.Link = $Name -match 'RTX\s*(?:3060\s*Ti|3070|3080|3090)\b' -and $Name -notmatch 'Laptop|Mobile|Max-Q' -and $Rebar.Boot -ne 'old'
+            $steps = @((& $t 'step_driver'), (@((& $t 'step_look')) + @(if ($Rebar.Boot) { & $t "boot_$($Rebar.Boot)" }) -join ' '))
+            # (With a Windows of the old way it ends there: what comes next would keep it from starting.)
+            if ($Rebar.Boot -ne 'old') { $steps += (& $t 'step_key'), "$(& $t 'step_bios') $(& $t 'step_none')"; if ($o.Link) { $steps += & $t 'step_card' }; $steps += & $t 'step_end' }
+            $o.Steps = @(for ($i = 0; $i -lt $steps.Count; $i++) { "$($i + 1). $($steps[$i])" }) -join "`n"
+        }
+    }
+    return $o
+}
+
 # What held the last session back, in the player's language; '' where there is nothing to say. $RamMB: the PC's memory.
 function Get-PlayLimitText($Limit, [int64]$RamMB = 0, [string]$Language = '') {
     if (-not $Limit -or -not $Limit.Kind) { return '' }
@@ -1794,6 +2060,20 @@ function Get-PlayLimitText($Limit, [int64]$RamMB = 0, [string]$Language = '') {
     # (Measured on one PC that its processor held back, with 16 GB and later with 24.)
     if ($Limit.Kind -eq 'cpu' -and $RamMB -gt 0 -and $RamMB -lt 17408) { $text += ' ' + (Get-CpuText 'held_ram' @() $Language) }
     return $text
+}
+
+# Whether Native is offered in Classic's place: the processor held the last session back, this PC can run Native ($Has: it is here, $Closed: why it
+# is shut) on an RTX card, and the player has neither turned it down nor played it. And on a Radeon it is open for ($Radeon), where Classic
+# has just lost the card ($Lost). Only ever offered. Returns the text's key, '' for no.
+function Get-NativeAdvice([string]$Engine, [string]$Card, [bool]$Has, $Closed, $Limit, [bool]$TurnedDown, [bool]$Radeon = $false, [bool]$Lost = $false) {
+    if ($Engine -eq 'native' -or -not $Has -or $Closed -or $TurnedDown) { return '' }
+    # (An RX 6000 has more to be told: a player's report, and what Classic does behind such a loss from now on, apps\xiaohu amd_try.rs.)
+    if ($Radeon -and $Lost) { return $(if ($Card -match '\b(?:RX\s*|Pro\s+W)6\d{3}(?!\d)') { 'offer_native_lost6' } else { 'offer_native_lost' }) }
+    return $(if ($Limit -and "$($Limit.Kind)" -eq 'cpu' -and (Test-RtxCard $Card)) { 'offer_native' } else { '' })
+}
+# Whether Classic's last run lost the graphics card: it leaves a note then, and its next start takes it away (dred_after_hang.rs).
+function Test-ClassicLostCard($Menu, [string]$Repo) {
+    try { $data = Get-GameDataDir $Menu $Repo; return [bool]($data -and (Test-Path -LiteralPath (Join-Path $data 'device-removed.marker') -PathType Leaf)) } catch { return $false }
 }
 
 # Whether the preset is offered, and why: 'held' the last session's log says so, 'few' the processor has few threads; '' no.
@@ -1959,8 +2239,8 @@ function Test-AmdCard([string]$Name) {
 # and their relatives.
 function Test-RadeonFastByItself([string]$Name) { return (Test-AmdFsr4Card $Name) }
 
-# What ended an earlier run of this version with "Faster on Radeon" on this PC, as victory.exe wrote it down
-# (dred_after_hang.rs): 'card', 'start', or '' for nothing. It is off by itself then.
+# What ended an earlier run with "Faster on Radeon" on this PC, as victory.exe wrote it down (dred_after_hang.rs): 'card' (of
+# whichever version, and of an RX 6000 without it too), 'start' (of this version), or '' for nothing. It is off by itself then.
 function Get-RadeonFastEnded($Menu, [string]$Repo) {
     try {
         $data = Get-GameDataDir $Menu $Repo
@@ -1968,13 +2248,13 @@ function Get-RadeonFastEnded($Menu, [string]$Repo) {
         $file = Join-Path $data 'radeon-fast-off.marker'
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return '' }
         $lines = @([IO.File]::ReadAllLines($file) | ForEach-Object { $_.Trim() })
-        if ($lines -cnotcontains "version=$(Get-XiaohuVersion $Repo)") { return '' }
-        return $(if ($lines -ccontains 'why=card') { 'card' } else { 'start' })
+        if ($lines -ccontains 'why=card') { return 'card' }
+        return $(if ($lines -ccontains "version=$(Get-XiaohuVersion $Repo)") { 'start' } else { '' })
     } catch { return '' }
 }
 function Get-RadeonFastNote([string]$Ended) {
     if (-not $Ended) { return '' }
-    $why = if ($Ended -eq 'card') { 'the graphics card stopped while it was on' } else { 'the last start with it ended before the game ran' }
+    $why = if ($Ended -eq 'card') { 'the graphics card stopped in an earlier run' } else { 'the last start with it ended before the game ran' }
     return "Faster on Radeon is off by itself: $why. Turn it on in the F1 menu or the launcher to try it again."
 }
 

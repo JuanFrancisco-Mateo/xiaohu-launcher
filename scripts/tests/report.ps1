@@ -132,6 +132,28 @@ try {
     $ErrorActionPreference = 'Stop'
     Test-That ($outFull -match 'Native:\s+4 saves copied at 2026-12-28T12:00:00Z, 0 left out') 'report reads header from a > 8 KB seeded-from.txt'
     if ($All) { Write-Host $outFull }
+
+    # ---- Missing NVIDIA files finding (Finding #1, right advice, no "turn frame generation on") ----
+    $noDlssLog = Join-Path $cDir 'victory-nvidia-20260101-120000-1000.log'
+    Put $noDlssLog (@(
+        '# xiaohu=v4.1.0 exe=victory.exe console=series-x build=release card_mb=12282'
+        '# launcher: 12 GB profile: on (12282 MB VRAM, Series X; -NoCard12GB turns it off)'
+        '# launcher: Missing NVIDIA files: running without DLSS and frame generation.'
+        '# check: ram_mb=32668 commit_mb=65436 card_mb=12282'
+        '2026-01-01T12:00:01.000000Z  INFO xiaohu_gpu::device: Xiaohu host device: created on high-performance adapter adapter=NVIDIA GeForce RTX 4070 vendor=0x10de device=0x2786 own_memory_mb=12282'
+        '2026-01-01T12:00:02.000000Z  INFO victory::in_effect: in effect: mode: console=Series X (launcher); output=2560x1440 (environment / launcher); render=native; upscaler=off (environment / launcher); fg=off (frame generation needs an upscaler); fps_cap=uncapped (environment / launcher)'
+        '2026-01-01T12:01:00.000000Z  INFO xiaohu_gpu::host: 23.0 fps, 43.5 ms/frame (12.0 ms preparing: copies 0.1 ms 0.1 MB; 5.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 6000 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 56% busy'
+        '2026-01-01T12:04:00.000000Z  INFO xiaohu_gpu::host: 23.5 fps, 42.5 ms/frame (12.0 ms preparing: copies 0.1 ms 0.1 MB; 5.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 6000 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 58% busy'
+        '2026-01-01T12:07:00.000000Z  INFO xiaohu_gpu::host: 24.0 fps, 41.7 ms/frame (12.0 ms preparing: copies 0.1 ms 0.1 MB; 5.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 6000 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 60% busy'
+    ) -join "`r`n") + "`r`n"
+    $details = $false
+    $noDlssRun = Read-RunLog $noDlssLog
+    $noDlssLines = @(Format-PlayerFindings (Get-PlayerFindings $noDlssRun 12282))
+    Test-That ($noDlssRun.NvidiaFilesMissing) 'Read-RunLog detects Missing NVIDIA files even with details off'
+    Test-That ($noDlssLines.Count -ge 2 -and $noDlssLines[1] -like "1. NVIDIA's DLSS files were missing*Get NVIDIA DLSS*Get-NVIDIA-DLSS.cmd*") "Missing NVIDIA files is finding #1 with the right advice ($($noDlssLines -join ' | '))"
+    Test-That ((@($noDlssLines) -join ' ') -notlike '*Turn frame generation*') 'Missing NVIDIA files suppresses "Turn frame generation on" advice'
+    $noDlssPlain = @(Get-PlainCauses $noDlssRun 12282)
+    Test-That ($noDlssPlain.Count -ge 2 -and $noDlssPlain[1] -like "- NVIDIA's DLSS files were missing*Get-NVIDIA-DLSS.cmd*") 'Get-PlainCauses puts Missing NVIDIA files first too'
 } catch {
     Test-That $false "test failed: $($_.Exception.Message) at $($_.InvocationInfo.ScriptLineNumber)"
 } finally {

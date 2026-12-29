@@ -106,6 +106,52 @@ fn a_picture_with_bars_is_made_between_them() {
 }
 
 #[test]
+fn earlier_depth_honours_safe_and_off_switches() {
+    if std::env::var_os("XIAOHU_NATIVE_FSR_FG_SAFE").is_none() {
+        assert!(fg_safe());
+    }
+    if std::env::var_os("XIAOHU_NATIVE_FSR_NO_EARLIER_DEPTH").is_none() {
+        assert!(!no_earlier_depth());
+    }
+    let at_render = said();
+    let at_output = Said { vectors_size: OF.size, ..said() };
+    assert!(distances_wanted(&at_render, false, false));
+    assert!(distances_wanted(&at_render, true, false));
+    assert!(distances_wanted(&at_output, false, false));
+    assert!(!distances_wanted(&at_output, true, false));
+    assert!(!distances_wanted(&at_render, false, true));
+    assert!(!distances_wanted(&at_render, true, true));
+}
+
+#[test]
+fn plain_distances_hands_over_textures_without_uav_flag() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [320, 180];
+    let copies = copies(&gpu, SIZE);
+    let picture = generate::texture(&gpu.device, &plain(SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, D3D12_RESOURCE_FLAG_NONE)).unwrap();
+    let road = Road::frame(3);
+    let [now, moved, _] = road.gives(SIZE);
+    fill(&gpu, &copies.depth, DXGI_FORMAT_R32_FLOAT, SIZE, &now);
+    fill(&gpu, &copies.vectors, DXGI_FORMAT_R16G16_FLOAT, SIZE, &moved);
+    let said = Said { render: SIZE, vectors_size: SIZE, ..generate::tests::SAID_LARGE };
+    let words_of = distance_words(&said, &road.view(0), &road.view(1)).unwrap();
+    let mut distances = Distances::default();
+    let mut raw = Err(String::new());
+    let mut plain_out = Err(String::new());
+    gpu.run(|list| raw = distances.record_with(list, &copies, &picture, &words_of, SIZE, false));
+    gpu.run(|list| plain_out = distances.record_with(list, &copies, &picture, &words_of, SIZE, true));
+    let [raw, plain_out] = [raw.unwrap(), plain_out.unwrap()];
+    for t in &plain_out {
+        // SAFETY: a plain query on a live texture.
+        assert!(!unsafe { t.GetDesc() }.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+    }
+    assert_eq!(words(&gpu, &plain_out[0], DXGI_FORMAT_R32_FLOAT, SIZE), words(&gpu, &raw[0], DXGI_FORMAT_R32_FLOAT, SIZE));
+    assert_eq!(words(&gpu, &plain_out[1], DXGI_FORMAT_R16G16_FLOAT, SIZE), words(&gpu, &raw[1], DXGI_FORMAT_R16G16_FLOAT, SIZE));
+    let complaints = gpu.complaints();
+    assert!(complaints.is_empty(), "{}", complaints.join(" | "));
+}
+
+#[test]
 fn a_frame_is_three_calls_of_one_number_and_a_refusal_says_which() {
     let Some(gpu) = Gpu::get() else { return };
     let library: &'static Library = Box::leak(Box::new(Library { create, destroy, query, dispatch, configure }));

@@ -260,9 +260,9 @@ function Invoke-SaveBackupMaintenance {
 # launch-checks.ps1 and play-gta6-framegen.ps1, the same.) Join-Path of Windows PowerShell cannot take this form.
 function ConvertTo-LongPath([string]$Path, [int]$Below = 160) {
     if ($Path.Length + $Below -lt 260 -or $Path -match '^\\\\[?.]\\') { return $Path }
-    # (In that form Windows takes a path as it is written: one backslash between two names, none at the end.)
+    # (In that form Windows takes a path as it is written: one backslash between two names, none at the end but a drive's own.)
     $plain = $Path.Replace('/', '\').TrimEnd('\')
-    if ($Path -match '^[A-Za-z]:[\\/]') { return "\\?\$($plain -replace '\\{2,}', '\')" }
+    if ($Path -match '^[A-Za-z]:[\\/]') { return "\\?\$($plain -replace '\\{2,}', '\')$(if ($plain.Length -eq 2) { '\' })" }
     if ($Path -match '^\\\\[^\\]') { return "\\?\UNC\$($plain.Substring(2) -replace '\\{2,}', '\')" }
     return $Path
 }
@@ -1042,9 +1042,12 @@ if (-not $NoBackup) {
 # 3. NVIDIA's DLSS and frame generation files, once (skip auto-download when a custom VICTORY_STREAMLINE_DIR / XIAOHU_DLSS_PATH is configured).
 $hasDlssFiles = if ($checks -and (Get-Command Test-DlssFiles -ErrorAction SilentlyContinue)) { Test-DlssFiles $sl } else { (Test-Path -LiteralPath (Join-Path $sl 'nvngx_dlss.dll')) -or (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')) }
 if (-not $noDlss -and -not $slCustom -and -not $hasDlssFiles) {
-    Write-Host 'Getting NVIDIA DLSS files (about 70 MB, once) ...'
+    Write-Host 'Getting NVIDIA DLSS files (about 120 MB, once) ...'
     try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') }
-    catch { Write-Host "Could not get them ($($_.Exception.Message)): the game runs without DLSS and frame generation." }
+    catch {
+        Write-Host "Could not get them ($($_.Exception.Message)): the game runs without DLSS and its frame generation."
+        if ($checks -and (Get-Command Get-DlssFetchNote -ErrorAction SilentlyContinue)) { $why = Get-DlssFetchWhyText (Get-DlssFetchNote (Join-Path $repo 'nvidia-sdk')); if ($why) { Write-Host $why } }
+    }
 }
 # (GPU scheduling off with frame generation: play-foxhound.ps1's checks say it, with the others, before the game loads.)
 

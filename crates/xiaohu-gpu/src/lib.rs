@@ -65,6 +65,7 @@ pub mod brain_marks;
 pub(crate) mod amdgen;
 pub use amdgen::{
     faster_by_itself as radeon_faster_by_itself, faster_by_series as radeon_faster_by_series, selected_is_radeon,
+    selected_is_windows_rdna2,
 };
 pub(crate) mod intelgen;
 pub mod antilag2;

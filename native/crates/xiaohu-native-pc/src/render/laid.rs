@@ -1,5 +1,5 @@
 //! What the player wants of the finished picture (`docs/PC_RENDER.md`, "Present"): the present's draw goes by it ([`super::screen`]).
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use super::frames;
@@ -62,9 +62,15 @@ fn is_radar(width: u32, height: u32, format: u32) -> bool {
 /// How much lighter the dark parts of it get, the bits of it.
 static LIFT: AtomicU32 = AtomicU32::new(0);
 
-/// 0 (not at all) to 0.3 of the screen's white. (On an ordinary screen only.)
+/// 0 (not at all) to 0.3: of the screen's white on an ordinary display, or a tenth of the dark-shadow multiplier on HDR (`screen.hlsl`).
 pub(crate) fn set_lift(lift: f32) {
     LIFT.store(if lift.is_finite() { lift.clamp(0.0, 0.3) } else { 0.0 }.to_bits(), Relaxed);
+}
+
+/// `XIAOHU_NATIVE_HDR_SHADOW_LIFT=1`: the lift works on a screen in HDR too (off by itself until a run has shown it; the tests have it).
+pub(super) fn lift_in_hdr() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(test) || xiaohu_native_core::switch::on("XIAOHU_NATIVE_HDR_SHADOW_LIFT"))
 }
 
 /// All of it, as it is for one present.

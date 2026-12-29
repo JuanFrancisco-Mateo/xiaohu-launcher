@@ -119,7 +119,7 @@ What to expect: 40 to 60 rendered frames a second is what our test PC makes (RTX
 - **The card's memory is over its budget.** In three logs a frame then took 7 to 22% longer. On an 8 GB card use Series S at 1080p, and take `XIAOHU_STREAM_BUDGET` out of `victory-settings.txt` if you raised it above 2500.
 - **16 GB of RAM.** One player's PC (Ryzen 5 5500, RTX 5060) took a sixth less time for a frame with 24 GB than with 16 GB.
 - **Laptops, or a card that seems held back:** plug it in, choose the maker's performance mode, and turn off WhisperMode, Battery Boost and any maximum frame rate in the NVIDIA app. To see how fast an NVIDIA card really runs, add the line `XIAOHU_CARD_CLOCKS=1` to `victory-settings.txt`, play ten minutes and run `REPORT.cmd`.
-- **Exactly 30:** that is the game's own frame-rate cap, which stays on a screen of less than 75 Hz. On a faster one it is 60, or with frame generation as many as fill the screen. Choose another one in **F1**.
+- **Exactly 30:** that is the game's own frame-rate cap, which stays on a screen of less than 60 Hz. From 60 Hz on it is 60, or with frame generation as many as fill the screen, but at least 30. Choose another one in **F1**.
 
 ---
 

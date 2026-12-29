@@ -93,6 +93,18 @@ pub(crate) fn is_host_amd_rx9000() -> bool {
     xiaohu_shader::emit::host_is_amd() && generation(host_device_id()) == Some(AmdGen::Rdna4)
 }
 
+/// Whether the active host is a card of the RX 6000's generation (RDNA 2) under Windows.
+pub(crate) fn is_host_windows_rdna2() -> bool {
+    xiaohu_shader::emit::host_is_amd() && !crate::host::on_wine() && generation(host_device_id()) == Some(AmdGen::Rdna2)
+}
+
+/// The same of the card selected for this run, before there is a device.
+pub fn selected_is_windows_rdna2() -> bool {
+    !crate::host::on_wine()
+        && crate::dxgi::selected_adapter()
+            .is_some_and(|card| card.vendor_id == crate::antilag2::PCI_VENDOR_AMD && generation(card.device_id) == Some(AmdGen::Rdna2))
+}
+
 /// Whether the card selected for this run is a Radeon: for the row "Faster on Radeon", which is
 /// asked for before there is a device.
 pub fn selected_is_radeon() -> bool {
@@ -212,6 +224,14 @@ fn cached_amd_windows_bool(
     )
 }
 
+/// Whether placed-buffer slice reuse and empty-heap drops wait for in-flight
+/// submissions on AMD (same fence-safe retirement path used on Intel).
+/// Default: OFF. Opt-in: `XIAOHU_AMD_HEAP_RETIRE=1` (alias `VICTORY_AMD_HEAP_RETIRE`).
+pub(crate) fn amd_heap_retire() -> bool {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    cached_amd_bool(&OVERRIDE, "XIAOHU_AMD_HEAP_RETIRE", "VICTORY_AMD_HEAP_RETIRE", false)
+}
+
 /// Whether pipeline worker threads are capped to at most 8 by default on
 /// native Windows AMD (`amdxc64.dll` crashes more frequently under heavy
 /// parallel compilation). Off by default under Wine/Proton (no `amdxc64.dll`).
@@ -307,6 +327,7 @@ pub(crate) fn log_amd_switches(is_amd: bool, device_id: u32) {
         rq_lane_guard = u8::from(xiaohu_shader::emit::amd_rq_lane_guard()),
         lane_index = u8::from(xiaohu_shader::emit::amd_lane_index()),
         rain_index = u8::from(xiaohu_shader::emit::amd_rain_index()),
+        heap_retire = u8::from(amd_heap_retire()),
         worker_cap = u8::from(amd_worker_cap()),
         compiler_guard = u8::from(amd_compiler_guard()),
         guard_waits = u8::from(amd_compiler_guard() && amd_guard_waits()),
@@ -335,6 +356,7 @@ pub(crate) fn active_amd_switches_summary() -> String {
         ("rq_lane_guard", xiaohu_shader::emit::amd_rq_lane_guard()),
         ("lane_index", xiaohu_shader::emit::amd_lane_index()),
         ("rain_index", xiaohu_shader::emit::amd_rain_index()),
+        ("heap_retire", amd_heap_retire()),
         ("worker_cap", amd_worker_cap()),
         ("compiler_guard", amd_compiler_guard()),
         ("sampler_guard", amd_sampler_guard()),

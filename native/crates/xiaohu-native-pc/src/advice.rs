@@ -80,6 +80,15 @@ pub(crate) fn begins() {
     if let Some((head, text)) = small_card(&crate::settings::held(), crate::render::card_memory(), crate::settings::output()) {
         crate::panels::notice(head, text);
     }
+    if let Some((head, text)) = crate::panels::memory_notice() {
+        crate::panels::notice(head, text);
+    }
+    // (With a Radeon: ray tracing that is off since the card stopped with it. The words are the menu's, where "here" is the row.)
+    if crate::render::is_a_radeon()
+        && let Some((head, text)) = crate::settings::trouble()
+    {
+        crate::panels::notice(head, text.replace(" here.", " in the F1 menu."));
+    }
     if let Some(text) = without_dlss(crate::render::lacks_dlss()) {
         crate::panels::notice("DLSS", text);
     }

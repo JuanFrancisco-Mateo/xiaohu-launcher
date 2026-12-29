@@ -557,6 +557,8 @@ pub struct Asked {
     pub follows: bool,
     /// On a card that has room for all the engine wants: it aims for less only once that is full after all.
     pub falls: bool,
+    /// Whether the physical card itself has less than 10 GiB (ignoring any F1/env `card_budget` cap).
+    pub small_card: bool,
     /// Whether something is being read into these bytes.
     pub awaited: fn(usize, usize) -> bool,
 }
@@ -599,7 +601,7 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         // be there, such as a map or a phone, comes out of it too, and has nobody to make room for it.
         if let Some((asked, target)) = asked.and_then(|asked| Some((asked, asked.target?))).filter(|&(_, target)| target < budget) {
             let shares = of_kinds(place::SHARES);
-            let aim = Aim::new(shares.map(|share| share.load(Relaxed)), target, budget);
+            let aim = Aim::new(shares.map(|share| share.load(Relaxed)), target, budget, asked.small_card);
             shares.iter().zip(aim.now).for_each(|(share, now)| share.store(now, Relaxed));
             tracing::info!(
                 "streamed memory: the engine aims for {} MiB, in a pool of {} MiB{}",
@@ -624,10 +626,24 @@ pub(super) fn follow() {
     let mut aim = AIM.lock().unwrap_or_else(PoisonError::into_inner);
     let Some((aim, last)) = aim.as_mut().filter(|(_, last)| last.elapsed() >= Duration::from_secs(1)) else { return };
     *last = Instant::now();
-    let left = if aim.falls() { crate::render::large_card_left() } else { crate::render::card_memory_left() };
-    let (left, spare) = left.map_or((None, false), |(left, spare)| (Some(left), spare));
+    let (left, severe_left, spare) = if aim.falls() {
+        crate::render::large_card_left().map_or((None, None, false), |(left, spare)| (Some(left), Some(left), spare))
+    } else if aim.has_emergency() {
+        crate::render::card_memory_left_with_emergency()
+            .map_or((None, None, false), |(left, severe, spare)| (Some(left), Some(severe), spare))
+    } else {
+        crate::render::card_memory_left().map_or((None, None, false), |(left, spare)| (Some(left), Some(left), spare))
+    };
+    let recover_left = if aim.falls() && !crate::render::generate::is_resting_for_memory() {
+        let outside = if crate::render::soft_headroom() { 0 } else { crate::render::strayed::bytes() };
+        let outside = i64::try_from(outside).unwrap_or(i64::MAX);
+        left.map(|left| left.saturating_sub(outside))
+    } else {
+        None
+    };
+    let may_drop = !crate::render::limit::limited() && !crate::render::limit::beside();
     let before = aim.end();
-    if aim.step(of_kinds(place::OF_KINDS).map(|used| used.load(Relaxed)), left, spare) {
+    if aim.step(of_kinds(place::OF_KINDS).map(|used| used.load(Relaxed)), left, severe_left, recover_left, spare, may_drop) {
         of_kinds(place::SHARES).iter().zip(aim.now).for_each(|(share, now)| share.store(now, Relaxed));
         if let Some(most) = aim.end().filter(|_| before != aim.end()) {
             let what = if most { "the card has room: the engine aims for as much as on the console" } else { "the card is full: the engine aims for less again" };

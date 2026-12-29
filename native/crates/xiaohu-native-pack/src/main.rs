@@ -46,7 +46,7 @@ fn validator() -> Option<PathBuf> {
 fn run() -> Result<(), String> {
     let (mut files, mut check, mut against, mut threads) = (Vec::new(), false, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
     let (mut raw, mut before) = (false, None);
-    let mut card = Card { nvidia: true, amd: false, rdna2: false, lanes: 32, rays: true, rdna4: false, other: xiaohu_native_shader::emit::radeon::otherwise(|name| std::env::var(name).ok()) };
+    let mut card = Card { nvidia: true, amd: false, rdna2: false, lanes: 32, rays: true, rdna4: false, other: xiaohu_native_shader::emit::radeon::otherwise(false, |name| std::env::var(name).ok()) };
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
         match a.as_str() {
@@ -58,7 +58,7 @@ fn run() -> Result<(), String> {
             "--threads" => threads = arguments.next().and_then(|n| n.parse().ok()).ok_or("--threads wants a number")?,
             "--amd" => card = Card { nvidia: false, amd: true, lanes: 64, ..card },
             "--rdna2" => card = Card { nvidia: false, amd: true, rdna2: true, lanes: 64, ..card },
-            "--rdna4" => card = Card { nvidia: false, amd: true, rdna4: true, lanes: 64, ..card },
+            "--rdna4" => card = Card { nvidia: false, amd: true, rdna4: true, lanes: 64, other: xiaohu_native_shader::emit::radeon::otherwise(true, |name| std::env::var(name).ok()), ..card },
             "--other" => card = Card { nvidia: false, amd: false, lanes: 32, ..card },
             "--no-rays" => card.rays = false,
             _ => files.push(a),

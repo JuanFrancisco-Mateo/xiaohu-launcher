@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use super::compiled::{HEAD, Name};
@@ -27,10 +27,15 @@ pub(super) struct Finished {
 }
 
 impl Finished {
+    /// The file with the names, for this place.
+    pub(super) fn file(folder: &Path, place: &Place) -> PathBuf {
+        folder.join(format!("finished-{}.bin", place.name))
+    }
+
     /// `folder`: where the first halves are kept, `head`: what theirs begin with ([`super::compiled::card`]).
     pub(super) fn open(folder: &Path, head: &[u8; HEAD], place: &Place) -> std::io::Result<Finished> {
         let [begins, before] = [TAG, BEFORE].map(|tag| [&tag[..], head, &place.made.to_le_bytes()].concat());
-        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(folder.join(format!("finished-{}.bin", place.name)))?;
+        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(Self::file(folder, place))?;
         let (mut have, mut known) = (Vec::new(), HashSet::new());
         file.read_to_end(&mut have)?;
         if let Some(names) = have.strip_prefix(&before[..]) {

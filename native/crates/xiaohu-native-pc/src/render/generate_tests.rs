@@ -129,6 +129,26 @@ fn whoever_can_does_it_unless_one_is_named() {
     assert_eq!((over(0), over(3)), ([Dlss, Dlss, Fsr, Mvfg], [Dlss, Dlss, Fsr, Mvfg]));
 }
 
+/// XeSS is strictly opt-in on NVIDIA and AMD cards even when its files are present and every other generator is absent.
+#[test]
+fn xess_is_never_chosen_by_itself_on_nvidia_or_amd() {
+    use Generator::Xess;
+    for amds in [false, true] {
+        for dlss in [None, Some(1), Some(3)] {
+            for fsr in [None, Some(1)] {
+                for mvfg in [false, true] {
+                    for by_count in [false, true] {
+                        for count in 1..=5 {
+                            let can = Can { dlss, fsr, xess: Some(3), mvfg, amds };
+                            assert_ne!(chosen(count, 0, can, by_count), Xess, "{amds} {dlss:?} {fsr:?} {mvfg} {by_count} {count}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Before any library has said anything, whoever is named is waited for, and if nobody is, DLSS: Streamline is loaded by that, or not. (Of the answers
 /// themselves nothing counts then. In the process of the tests some may have been given.)
 #[test]

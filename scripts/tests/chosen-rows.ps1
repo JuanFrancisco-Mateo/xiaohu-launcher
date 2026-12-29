@@ -350,6 +350,43 @@ try {
     Test-Same 'line ends, comments, a row that was not there' ([IO.File]::ReadAllText($ini) -replace "`r", '~' -replace "`n", '|') '[picture]~|reflex = on ; mine~|[xiaohu]~|hdr = on~|skip_intro = on~|[controller]~|bind_a = x~|'
     [IO.File]::Delete($ini); $null = Set-GameIniChoices $ini ([ordered]@{ reflex = @{ Value = 'on'; Default = 'default' } })
     Test-Same 'no settings.ini, none made' "x=$([IO.File]::Exists($ini))" 'x=False'
+
+    # An empty VICTORY_MENU_CONSOLE= lets the mode decide. An empty VICTORY_MENU_FRAMEGEN= is what F1's "Default (Off)" writes: it stays off
+    # (an update must not turn it on for somebody who has it off). No line, or the word "default": the mode's.
+    Set-Card 'rtx'
+    foreach ($mode in '1', '2', '3') {
+        $wantFg = if ($mode -eq '2') { 'off' } else { '2x' }
+        $wantCon = if ($mode -eq '3') { 'series-s' } else { 'series-x' }
+        $oEmpty = Invoke-Start $play $mode @{ File = "VICTORY_MENU_FRAMEGEN=`nVICTORY_MENU_CONSOLE="; Ini = "frame_generation = off" }
+        Test-Same "mode ${mode}, empty lines of both" "$($oEmpty.Console) fg=$((Get-Game $oEmpty).fg)" "$wantCon fg=off"
+        $oWord = Invoke-Start $play $mode @{ File = 'VICTORY_MENU_FRAMEGEN=default' }; $oNone = Invoke-Start $play $mode @{ File = '# nothing' }
+        Test-Same "mode ${mode}, the word default, and no line" "fg=$((Get-Game $oWord).fg) fg=$((Get-Game $oNone).fg)" "fg=$wantFg fg=$wantFg"
+    }
+
+    # Mode conflict detection, Apply-ModeValues, and reversible Undo-ModeValues end-to-end through play-foxhound.ps1.
+    foreach ($n in 'Write-LauncherIni', 'ConvertTo-ModeSize', 'ConvertTo-ModeFg', 'Get-ModeExpectedValues', 'Get-ModeFileSha256', 'Read-GameIniPathRows', 'Get-ModeConflicts', 'Clear-ModeUndo', 'Apply-ModeValues', 'Undo-ModeValues') {
+        $f = @($ast.FindAll({ param($x) $x -is [Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $false))[0]
+        if (-not $f) { throw "launcher-gui.ps1 has no function $n" }
+        . ([scriptblock]::Create($f.Extent.Text))
+    }
+    $ModeBackupFile = 'victory-settings.backup-before-mode.txt'; $ModeBackupIni = 'settings.backup-before-mode.ini'; $ModeBackupNatIni = 'native-settings.backup-before-mode.ini'; $ModeBackupNatMenu = 'native-menu.backup-before-mode.ini'
+    $mcDir = Join-Path $root 'mc-e2e'
+    [void][IO.Directory]::CreateDirectory($mcDir)
+    $mcFile = Join-Path $mcDir 'victory-settings.txt'
+    $mcSeedFile = "VICTORY_MENU_RES=1080`r`nVICTORY_RESOLUTION=1920x1080`r`nVICTORY_MENU_FRAMEGEN=2`r`nVICTORY_MENU_DLSS=quality`r`nXIAOHU_HDR=1`r`n"
+    $mcSeedIni = "; kept comment`r`n[picture]`r`nresolution = 1920x1080`r`nframe_generation = 2x`r`nupscaler_mode = quality`r`n"
+    [IO.File]::WriteAllText($mcFile, $mcSeedFile)
+    [IO.File]::WriteAllText($ini, $mcSeedIni)
+    $mcApplied = Apply-ModeValues -Mode '2' -SettingsPath $mcFile -LauncherDir $mcDir -GameIniPath $ini -Engine 'classic'
+    Test-Same 'Apply-ModeValues returns conflicting rows for Mode 2' (($mcApplied.Rows) -join ',') 'resolution,frame_generation'
+    $mcOut2 = Invoke-Start $play '2' @{ File = [IO.File]::ReadAllText($mcFile).Trim(); IniText = [IO.File]::ReadAllText($ini) }
+    $mcGame2 = Get-Game $mcOut2
+    Test-Same 'Mode 2 after Apply-ModeValues uses 2560x1440 + FG off while keeping quality scale' "size=$(& $sizeOf $mcOut2) fg=$($mcGame2.fg) scale=$($mcGame2.scale)" 'size=2560x1440 fg=off scale=0.6667'
+    $mcOut1 = Invoke-Start $play '1' @{ File = [IO.File]::ReadAllText($mcFile).Trim(); IniText = [IO.File]::ReadAllText($ini) }
+    $mcGame1 = Get-Game $mcOut1
+    Test-Same 'Mode 1 after Apply-ModeValues uses 2560x1440 + FG 2x while keeping quality scale' "size=$(& $sizeOf $mcOut1) fg=$($mcGame1.fg) scale=$($mcGame1.scale)" 'size=2560x1440 fg=2x scale=0.6667'
+    $mcUndone = Undo-ModeValues -SettingsPath $mcFile -LauncherDir $mcDir -GameIniPath $ini
+    Test-Same 'Undo-ModeValues restores original F1 settings byte for byte' "$($mcUndone.Restored)|$([IO.File]::ReadAllText($mcFile) -ceq $mcSeedFile)|$([IO.File]::ReadAllText($ini) -ceq $mcSeedIni)" 'True|True|True'
 } finally {
     & $clear
     foreach ($k in $was.Keys) { [Environment]::SetEnvironmentVariable($k, $was[$k]) }

@@ -34,6 +34,111 @@ impl Arch {
 const ARCH_UNSET: u8 = u8::MAX;
 static ARCH: AtomicU8 = AtomicU8::new(ARCH_UNSET);
 
+const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
+
+/// NVIDIA GPU tier for default DLSS Super Resolution model selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DlssTier {
+    /// RTX 50 / Blackwell (native FP8).
+    Blackwell,
+    /// RTX 40 / Ada / L40 (native FP8).
+    Ada,
+    /// Desktop RTX 3070/3080/3090 and Ampere workstation RTX A* (FP16, no FP8).
+    AmpereDesktop,
+    /// RTX 3050/3060, RTX 2050, and RTX 30 Laptop/Mobile/Max-Q (no FP8, tighter power/VRAM).
+    AmpereLight,
+    /// RTX 20 / Quadro RTX / TITAN RTX (Turing, 1st-gen Tensor Cores, no FP8).
+    Turing,
+    /// Unknown or non-NVIDIA adapter.
+    Other,
+}
+
+impl DlssTier {
+    const fn to_u8(self) -> u8 {
+        match self {
+            DlssTier::Blackwell => 0,
+            DlssTier::Ada => 1,
+            DlssTier::AmpereDesktop => 2,
+            DlssTier::AmpereLight => 3,
+            DlssTier::Turing => 4,
+            DlssTier::Other => 5,
+        }
+    }
+
+    const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(DlssTier::Blackwell),
+            1 => Some(DlssTier::Ada),
+            2 => Some(DlssTier::AmpereDesktop),
+            3 => Some(DlssTier::AmpereLight),
+            4 => Some(DlssTier::Turing),
+            5 => Some(DlssTier::Other),
+            _ => None,
+        }
+    }
+}
+
+static DLSS_TIER: AtomicU8 = AtomicU8::new(ARCH_UNSET);
+
+fn is_ampere_light(vendor_id: u32, device_id: u32, upper: &str) -> bool {
+    let light_name = upper.contains("LAPTOP")
+        || upper.contains("MOBILE")
+        || upper.contains("MAX-Q")
+        || upper.contains("RTX 3050")
+        || upper.contains("RTX 3060")
+        || upper.contains("RTX 2050");
+    // GA104 Mobile + RTX 3060 Ti GDDR6X + GA106/GA107; excludes 0x24B0..=0x24B5 (desktop RTX A4000).
+    let light_id = vendor_id == PCI_VENDOR_NVIDIA
+        && matches!(device_id, 0x249C..=0x24AF | 0x24B6..=0x24DF | 0x2500..=0x25FF);
+    light_name || light_id
+}
+
+pub(super) fn classify_dlss_tier(vendor_id: u32, device_id: u32, description: &str) -> DlssTier {
+    if vendor_id != 0 && vendor_id != PCI_VENDOR_NVIDIA {
+        return DlssTier::Other;
+    }
+    let upper = description.to_ascii_uppercase();
+    // Hardware PCI IDs for Turing and Ampere come before "RTX 40"/"RTX 50" name checks so
+    // Quadro RTX 4000/5000 (0x1EB1/0x1EB0) or RTX 2050 (0x25AD) cannot be misclassified by name.
+    if vendor_id == PCI_VENDOR_NVIDIA {
+        if matches!(device_id, 0x1E00..=0x1F9F | 0x2180..=0x21FF) {
+            return DlssTier::Turing;
+        }
+        if matches!(device_id, 0x2200..=0x223F | 0x2400..=0x25FF) {
+            return if is_ampere_light(vendor_id, device_id, &upper) {
+                DlssTier::AmpereLight
+            } else {
+                DlssTier::AmpereDesktop
+            };
+        }
+    }
+    let has_ada = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == "ADA");
+    if has_ada || upper.contains("L40") || (upper.contains("RTX 40") && !upper.contains("QUADRO")) {
+        return DlssTier::Ada;
+    }
+    if (upper.contains("RTX 50") && !upper.contains("QUADRO")) || upper.contains("BLACKWELL") {
+        return DlssTier::Blackwell;
+    }
+    let turing_name = (upper.contains("RTX 20") && !upper.contains("RTX 2050"))
+        || upper.contains("GTX 16")
+        || upper.contains("QUADRO RTX")
+        || upper.contains("TITAN RTX");
+    if turing_name {
+        return DlssTier::Turing;
+    }
+    let ampere_name = upper.contains("RTX 30") || upper.contains("RTX 2050") || upper.contains("RTX A");
+    if ampere_name {
+        return if is_ampere_light(vendor_id, device_id, &upper) {
+            DlssTier::AmpereLight
+        } else {
+            DlssTier::AmpereDesktop
+        };
+    }
+    DlssTier::Other
+}
+
 pub(super) fn classify_adapter_description(description: &str) -> Arch {
     let upper = description.to_ascii_uppercase();
     let has_ada = upper
@@ -64,12 +169,19 @@ pub(super) fn card_is(device: &windows::Win32::Graphics::Direct3D12::ID3D12Devic
     };
     let Ok(desc) = desc else { return };
     let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-    let kind = if desc.VendorId == 0x10DE { classify_adapter_description(&String::from_utf16_lossy(&desc.Description[..end])) } else { Arch::Other };
+    let name = String::from_utf16_lossy(&desc.Description[..end]);
+    let kind = if desc.VendorId == PCI_VENDOR_NVIDIA { classify_adapter_description(&name) } else { Arch::Other };
     ARCH.store(kind.to_u8(), Ordering::Release);
+    let tier = classify_dlss_tier(desc.VendorId, desc.DeviceId, &name);
+    DLSS_TIER.store(tier.to_u8(), Ordering::Release);
 }
 
 pub(super) fn arch() -> Arch {
     Arch::from_u8(ARCH.load(Ordering::Acquire)).unwrap_or(Arch::Other)
+}
+
+pub(super) fn dlss_tier() -> DlssTier {
+    DlssTier::from_u8(DLSS_TIER.load(Ordering::Acquire)).unwrap_or(DlssTier::Other)
 }
 
 #[cfg(test)]
@@ -96,5 +208,36 @@ mod tests {
         assert_eq!(classify_adapter_description("NVIDIA TITAN RTX"), Arch::AmpereTuring);
         assert_eq!(classify_adapter_description("AMD Radeon RX 7900 XTX"), Arch::Other);
         assert_eq!(classify_adapter_description("Microsoft Basic Display Adapter"), Arch::Other);
+    }
+
+    #[test]
+    fn dlss_tier_splits_turing_ampere_light_ampere_desktop_ada_and_blackwell() {
+        let nv = PCI_VENDOR_NVIDIA;
+        assert_eq!(classify_dlss_tier(nv, 0x2B85, "NVIDIA GeForce RTX 5090"), DlssTier::Blackwell);
+        assert_eq!(classify_dlss_tier(nv, 0x2BB1, "NVIDIA RTX PRO 6000 Blackwell"), DlssTier::Blackwell);
+        assert_eq!(classify_dlss_tier(nv, 0x2786, "NVIDIA GeForce RTX 4070"), DlssTier::Ada);
+        assert_eq!(classify_dlss_tier(nv, 0x28E0, "NVIDIA GeForce RTX 4060 Laptop GPU"), DlssTier::Ada);
+        assert_eq!(classify_dlss_tier(nv, 0x28B0, "NVIDIA RTX 2000 Ada Generation"), DlssTier::Ada);
+        assert_eq!(classify_dlss_tier(nv, 0x27B0, "NVIDIA RTX 3000 Ada Generation"), DlssTier::Ada);
+        assert_eq!(classify_dlss_tier(nv, 0x26B2, "NVIDIA RTX 5000 Ada Generation"), DlssTier::Ada);
+        assert_eq!(classify_dlss_tier(nv, 0x2206, "NVIDIA GeForce RTX 3080"), DlssTier::AmpereDesktop);
+        assert_eq!(classify_dlss_tier(nv, 0x2484, "NVIDIA GeForce RTX 3070"), DlssTier::AmpereDesktop);
+        assert_eq!(classify_dlss_tier(nv, 0x2231, "NVIDIA RTX A5000"), DlssTier::AmpereDesktop);
+        assert_eq!(classify_dlss_tier(nv, 0x24B0, "NVIDIA RTX A4000"), DlssTier::AmpereDesktop);
+        assert_eq!(classify_dlss_tier(nv, 0x24B7, "NVIDIA RTX A4000 Laptop GPU"), DlssTier::AmpereLight);
+        assert_eq!(classify_dlss_tier(nv, 0x2489, "NVIDIA GeForce RTX 3060 Ti"), DlssTier::AmpereLight);
+        assert_eq!(classify_dlss_tier(nv, 0x2504, "NVIDIA GeForce RTX 3060"), DlssTier::AmpereLight);
+        assert_eq!(classify_dlss_tier(nv, 0x2507, "NVIDIA GeForce RTX 3050"), DlssTier::AmpereLight);
+        assert_eq!(classify_dlss_tier(nv, 0x249D, "NVIDIA GeForce RTX 3070 Laptop GPU"), DlssTier::AmpereLight);
+        assert_eq!(classify_dlss_tier(nv, 0x25AD, "NVIDIA GeForce RTX 2050"), DlssTier::AmpereLight);
+        assert_eq!(classify_dlss_tier(nv, 0x1F08, "NVIDIA GeForce RTX 2060"), DlssTier::Turing);
+        assert_eq!(classify_dlss_tier(nv, 0x1E07, "NVIDIA GeForce RTX 2080 Ti"), DlssTier::Turing);
+        assert_eq!(classify_dlss_tier(nv, 0x1EB1, "Quadro RTX 4000"), DlssTier::Turing);
+        assert_eq!(classify_dlss_tier(nv, 0x1EB1, "NVIDIA RTX 4000"), DlssTier::Turing);
+        assert_eq!(classify_dlss_tier(nv, 0x1EB0, "NVIDIA RTX 5000"), DlssTier::Turing);
+        assert_eq!(classify_dlss_tier(nv, 0x1E02, "NVIDIA TITAN RTX"), DlssTier::Turing);
+        assert_eq!(classify_dlss_tier(nv, 0x3000, "NVIDIA GeForce RTX 6090"), DlssTier::Other);
+        assert_eq!(classify_dlss_tier(0x1002, 0x744C, "AMD Radeon RX 7900 XTX"), DlssTier::Other);
+        assert_eq!(classify_dlss_tier(0x8086, 0xE20B, "Intel(R) Arc(TM) B580 Graphics"), DlssTier::Other);
     }
 }

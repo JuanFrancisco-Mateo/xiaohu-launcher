@@ -124,12 +124,6 @@ impl Wait {
     /// Behind a dispatch, for whatever comes.
     pub(crate) const WRITTEN_BY_ONE: Wait = Wait { sync: [COMPUTE, ALL], access: [WRITTEN, COMMON] };
 
-    /// From one dispatch to the next that writes in the same place.
-    pub(crate) const IN_TURN: Wait = Wait { sync: [COMPUTE; 2], access: [WRITTEN; 2] };
-
-    /// The same from draw to draw.
-    pub(crate) const DRAWS_IN_TURN: Wait = Wait { sync: [VERTEX | PIXEL; 2], access: [WRITTEN; 2] };
-
     /// NVIDIA's driver may let a copy or the card's own arguments past it.
     fn is_weak(&self) -> bool {
         self.access == [COMMON; 2] && self.sync != [ALL; 2] || self.access[1] == COMMON && self.sync[1] & (ALL | COPY) == COPY
@@ -403,7 +397,7 @@ mod tests {
 
     #[test]
     fn our_own_waits_are_such_as_direct3d_takes() {
-        for w in [Wait::WRITTEN_BY_ONE, Wait::IN_TURN, Wait::DRAWS_IN_TURN, Wait::COPIED, Wait::FULL] {
+        for w in [Wait::WRITTEN_BY_ONE, Wait::COPIED, Wait::FULL] {
             assert!(w.goes_together() && (0..2).all(|i| valid(w.sync[i], w.access[i])), "{w:?}");
         }
     }

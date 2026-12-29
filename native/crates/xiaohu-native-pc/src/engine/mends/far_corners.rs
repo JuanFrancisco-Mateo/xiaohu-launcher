@@ -1,5 +1,5 @@
-//! The area in which near things are drawn whole keeps still while the camera does: on with `XIAOHU_NATIVE_CULL_AREA=1`; off by
-//! itself until somebody has seen it here.
+//! The area in which near things are drawn whole keeps still while the camera does (with `XIAOHU_NATIVE_CULL_AREA=1`; not by itself, for it may cost
+//! frames: 29 Dec 2026).
 //! (Classic has the same, asked for as `nearby`.)
 //!
 //! Once a frame the title makes that area from the corners of its view (`+0xA1C600`): each corner's point at

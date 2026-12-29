@@ -26,7 +26,7 @@ cbuffer C : register(b0) {
     float by;
     // How much of the height is black, from above and from below, beside the interface.
     float beside;
-    // How much lighter its dark parts get, on an ordinary screen (from Xiaohu Native's planes.rs, GPL-3.0-or-later).
+    // How much lighter its dark parts get: additive on an ordinary screen, multiplicative below 40 nits in HDR (`lifted`).
     float lift;
     float unused;
     // What its red, green and blue are multiplied by besides, for how warm it is (`Wanted::tint`); 1 each: they stay as they are.
@@ -149,6 +149,15 @@ float3 mean(Texture2D<float4> picture, float2 p, bool bright) {
     return bright ? pq(sum) : pow(sum, 1.0 / 2.2);
 }
 
+// Lifts dark HDR pixels while preserving pure black, hue, and every pixel at or above `LIT` nits bit-for-bit.
+static const float LIT = 40.0;
+
+float3 lifted(float3 c) {
+    float3 nits = nits_of(c);
+    float y = dot(nits, float3(0.2627, 0.6780, 0.0593));
+    return y > 0.0 && y < LIT ? pq(nits * (1.0 + 10.0 * lift * (1.0 - smoothstep(-1.0, log2(LIT), log2(y))))) : c;
+}
+
 float4 texel(float4 pixel : SV_Position) : SV_Target {
     float2 at = pixel.xy - origin;
     if (any(at < 0.0) || any(at >= size))
@@ -160,7 +169,9 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
     float3 more = times * tint;
     if (any(more != 1.0))
         c.rgb = white > 0.0 ? pq(nits_of(c.rgb) * more) : pow(saturate(pow(max(c.rgb, 0.0), 2.2) * more), 1.0 / 2.2);
-    if (lift > 0.0 && !(white > 0.0)) {
+    if (lift > 0.0 && white > 0.0) {
+        c.rgb = lifted(c.rgb);
+    } else if (lift > 0.0) {
         float dark = saturate(1.0 - 2.0 * max(c.r, max(c.g, c.b)));
         c.rgb += lift * dark * dark;
     }

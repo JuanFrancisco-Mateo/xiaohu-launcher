@@ -168,18 +168,43 @@ pub(in super::super) struct Generation {
     distances: Mutex<Distances>,
 }
 
+struct DepthPair {
+    written: [ID3D12Resource; 2],
+    /// Plain (non-UAV) copies handed to the library unless `XIAOHU_NATIVE_FSR_FG_SAFE=0`.
+    given: Option<[ID3D12Resource; 2]>,
+}
+
 /// A frame's depth as the camera of the frame before saw it, which is what the library takes it for (`shaders/earlier_depth.hlsl`): with a frame's
 /// own, the back of a car that drives on is drawn once more on the road that has just come out from under it.
 #[derive(Default)]
 struct Distances {
     pass: Option<Pass>,
     /// Depth and movements, one pair for each size there was: a list on its way may still use one of another.
-    depths: Vec<([u32; 2], [ID3D12Resource; 2])>,
+    depths: Vec<([u32; 2], DepthPair)>,
     /// The picture of the frame before, by size and format, and whether the last frame left one.
     pictures: Vec<([u32; 2], DXGI_FORMAT, ID3D12Resource)>,
     left: Option<usize>,
     /// None are to be had.
     broken: bool,
+}
+
+/// Whether FSR frame generation hands over plain (non-UAV) earlier-depth copies and skips earlier-depth on output-sized vectors.
+/// On by default; `XIAOHU_NATIVE_FSR_FG_SAFE=0` restores the previous behaviour.
+fn fg_safe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        const NAME: &str = "XIAOHU_NATIVE_FSR_FG_SAFE";
+        std::env::var_os(NAME).is_none() || xiaohu_native_core::switch::on(NAME)
+    })
+}
+
+fn no_earlier_depth() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_FSR_NO_EARLIER_DEPTH"))
+}
+
+fn distances_wanted(said: &Said, safe: bool, no_earlier: bool) -> bool {
+    !no_earlier && (!safe || said.vectors_size == said.render)
 }
 
 const EARLIER_DEPTH: &[u8] = include_bytes!("../../shaders/earlier_depth.dxil");
@@ -207,6 +232,18 @@ fn scale(said: &Said) -> [f32; 2] {
 impl Distances {
     /// Records both. All is at home, before it and behind it.
     fn record(&mut self, list: &ID3D12GraphicsCommandList7, copies: &Copies, picture: &ID3D12Resource, words: &[u32], render: [u32; 2]) -> Result<[ID3D12Resource; 2], String> {
+        self.record_with(list, copies, picture, words, render, fg_safe())
+    }
+
+    fn record_with(
+        &mut self,
+        list: &ID3D12GraphicsCommandList7,
+        copies: &Copies,
+        picture: &ID3D12Resource,
+        words: &[u32],
+        render: [u32; 2],
+        plain_outputs: bool,
+    ) -> Result<[ID3D12Resource; 2], String> {
         let reads = [&copies.depth, &copies.vectors];
         // SAFETY: plain questions.
         let descs = reads.map(|t| unsafe { t.GetDesc() });
@@ -218,8 +255,23 @@ impl Distances {
         if self.pass.is_none() {
             self.pass = Some(Pass::new(&device, EARLIER_DEPTH, EARLIER_DEPTH_WORDS as u32, 4, 2)?);
         }
-        if !self.depths.iter().any(|(of, _)| *of == size) {
-            self.depths.push((size, [passes::texture(&device, size, DXGI_FORMAT_R32_FLOAT)?, passes::texture(&device, size, DXGI_FORMAT_R16G16_FLOAT)?]));
+        let make_given = || -> Result<[ID3D12Resource; 2], String> {
+            Ok([
+                generate::texture(&device, &generate::plain(size, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE))?,
+                generate::texture(&device, &generate::plain(size, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE))?,
+            ])
+        };
+        let slot = match self.depths.iter().position(|(of, _)| *of == size) {
+            Some(i) => i,
+            None => {
+                let written = [passes::texture(&device, size, DXGI_FORMAT_R32_FLOAT)?, passes::texture(&device, size, DXGI_FORMAT_R16G16_FLOAT)?];
+                let given = if plain_outputs { Some(make_given()?) } else { None };
+                self.depths.push((size, DepthPair { written, given }));
+                self.depths.len() - 1
+            }
+        };
+        if plain_outputs && self.depths[slot].1.given.is_none() {
+            self.depths[slot].1.given = Some(make_given()?);
         }
         // SAFETY: a plain question.
         let shown = unsafe { picture.GetDesc() };
@@ -230,7 +282,9 @@ impl Distances {
             words[22..].copy_from_slice(&of.0);
         }
         let pictures: Vec<_> = std::iter::once(picture).chain(before.map(|p| &p.2)).collect();
-        let (Some(pass), Some((_, into))) = (&mut self.pass, self.depths.iter().find(|(of, _)| *of == size)) else { return Err("no texture for it".into()) };
+        let Some(pass) = &mut self.pass else { return Err("no texture for it".into()) };
+        let pair = &self.depths[slot].1;
+        let into = &pair.written;
         let [a, b] = [0, 1].map(|i| Some((reads[i], passes::plain(descs[i].Format))));
         let seen = [a, b, Some((picture, passes::plain(of.1))), before.map(|p| (&p.2, passes::plain(of.1)))];
         reads.iter().chain(&pictures).for_each(|t| passes::turn(list, t, Is::Home, Is::Read));
@@ -238,6 +292,18 @@ impl Distances {
         pass.run(&device, list, &words, &seen, &[(&into[0], DXGI_FORMAT_R32_FLOAT), (&into[1], DXGI_FORMAT_R16G16_FLOAT)], render.map(|n| n.div_ceil(8)));
         into.iter().for_each(|t| passes::turn(list, t, Is::Written, Is::Home));
         reads.iter().chain(&pictures).for_each(|t| passes::turn(list, t, Is::Read, Is::Home));
+        if plain_outputs && let Some(given) = &pair.given {
+            let to = [&given[0], &given[1]];
+            // SAFETY: an open list; both pairs are at home, where copies read, and live until the list has run.
+            unsafe {
+                // (The library's barriers for these are of the older kind: keep `given` on those alone.)
+                old(list, &to, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.CopyResource(&given[0], &into[0]);
+                list.CopyResource(&given[1], &into[1]);
+                old(list, &to, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            }
+            return Ok(given.clone());
+        }
         Ok(into.clone())
     }
 
@@ -275,6 +341,9 @@ impl Distances {
 
 impl Drop for Generation {
     fn drop(&mut self) {
+        if super::super::crash::is_gone() {
+            return;
+        }
         let mut context = self.context as *mut c_void;
         // SAFETY: made by the library, and no list uses it any more.
         let said = unsafe { (self.library.destroy)(&mut context, std::ptr::null()) };
@@ -344,6 +413,7 @@ pub(in super::super) struct Work<'a> {
 
 impl Generation {
     pub(in super::super) fn new(device: &ID3D12Device, of: For, marks: u32) -> Result<Generation, String> {
+        super::super::crash::here()?;
         Generation::of(FSR.get().ok_or("AMD's library is not there")?, device, of, marks)
     }
 
@@ -397,6 +467,9 @@ impl Generation {
     /// they are not to be had.
     fn distances(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Option<[ID3D12Resource; 2]> {
         let (said, copies) = (&work.inputs.said, &work.inputs.copies);
+        if !distances_wanted(said, fg_safe(), no_earlier_depth()) {
+            return None;
+        }
         let mut distances = self.distances.lock().unwrap_or_else(|e| e.into_inner());
         if distances.broken {
             return None;
@@ -434,6 +507,7 @@ impl Generation {
             part,
             frame,
         };
+        super::super::crash::here()?;
         // SAFETY: a context of the library's, a description that is there for the call.
         well("what is wanted of a picture", unsafe { (self.library.configure)(&mut context, &configure.header) })?;
         let [right, up, forward, at] = work.view.axes();

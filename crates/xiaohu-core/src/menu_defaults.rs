@@ -11,7 +11,9 @@ pub const GI_FRESH: bool = false;
 pub const GI_HOLD: u8 = 0;
 /// "Faster on Radeon" (`XIAOHU_RADEON_FAST`, `apps/xiaohu` `amd_try.rs`), for each series of cards by itself: true
 /// is on where nobody has chosen, until the card was lost or a start ended with it (`radeon_fast_ended` in
-/// `xiaohu_gpu::dred_after_hang`). Every other Radeon is off.
+/// `xiaohu_gpu::dred_after_hang`). Every other Radeon is off. (It is part of the shaders' key: whoever
+/// changes a line here has all players of that series make their shaders anew. So only together with a
+/// change to the translator, which does so anyway.)
 pub const RADEON_FAST_RX_6000: bool = true;
 pub const RADEON_FAST_RX_7000: bool = true;
 pub const RADEON_FAST_RX_9000: bool = true;

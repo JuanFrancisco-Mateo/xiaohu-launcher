@@ -273,10 +273,26 @@ fn ready(place: &Place) -> Result<Ready> {
     Ok(Ready { made_for, job, later })
 }
 
+/// Whether the caller asked not to compile before this start (`XIAOHU_NATIVE_PC_RENDER_PREPARE=0` or `later: ...`).
+fn skip_prepare(asked: Option<&str>) -> Option<String> {
+    let asked = asked?.trim();
+    if asked == "0" {
+        return Some("not before this start".to_owned());
+    }
+    asked.strip_prefix("later:").map(|why| {
+        let why = why.trim();
+        if why.is_empty() { "left to a later start".to_owned() } else { why.to_owned() }
+    })
+}
+
 /// Has the pipelines made that are missing. `None`: none is; else why some are left to a later time.
 fn pipelines(place: &Place, made_for: &str, job: &prepare::Job, course: &mut Course) -> Result<Option<String>> {
     if job.is_done() {
         return Ok(None);
+    }
+    if let Some(why) = skip_prepare(std::env::var("XIAOHU_NATIVE_PC_RENDER_PREPARE").ok().as_deref()) {
+        println!("native         pipelines are left to a later start: {why}");
+        return Ok(Some(why));
     }
     if let Some(why) = job.just_looked() {
         println!("native         the setup before this start made what it could; the rest is made when the game is closed");
@@ -293,6 +309,7 @@ fn pipelines(place: &Place, made_for: &str, job: &prepare::Job, course: &mut Cou
     }
     // (Twice where the first time finds that the programs came to harm on the disk: they are made again in between.)
     let mut skipped = String::new();
+    let mut last_why = String::new();
     for again in [true, false] {
         let mut other = job.command("native-prepare")?;
         place.around(&mut other, made_for)?;
@@ -307,6 +324,7 @@ fn pipelines(place: &Place, made_for: &str, job: &prepare::Job, course: &mut Cou
         let why = failed.unwrap_or_else(|| ended.to_string());
         println!("native         not every pipeline was made before play: {why}");
         skipped = format!("not all were made: {why}");
+        last_why = why;
         if !again || making::missing(&place.folder, made_for, &making::STEPS).is_empty() {
             break;
         }
@@ -314,6 +332,11 @@ fn pipelines(place: &Place, made_for: &str, job: &prepare::Job, course: &mut Cou
         course.of += 1;
         make(&place.game, &place.folder, made_for, course)?;
         course.now += 1;
+    }
+    // On a Radeon the game does not begin silently with nothing compiled: the launcher asks the player. (Elsewhere it does, as ever: what a draw needs is
+    // compiled in play then.)
+    if card::kind(&job.card).starts_with("amd-") && !job.has_compiled() {
+        bail!("{}", prepare::without_the_game(&last_why));
     }
     Ok(Some(skipped))
 }
@@ -751,5 +774,18 @@ mod tests {
         std::fs::write(at.0.join(LOG_BESIDE), "WARN one\nERROR xiaohu_native_pc::start: the game cannot start: the disk is full\n").unwrap();
         let why = watch(ends("1"), Some(&none), &at.0).unwrap_err().to_string();
         assert!(why.starts_with("the game ended while starting: the disk is full (its log: ") && why.contains("native.log"), "{why}");
+    }
+
+    #[test]
+    fn a_start_without_compiling_is_asked_explicitly() {
+        assert_eq!(skip_prepare(None), None);
+        assert_eq!(skip_prepare(Some("")), None);
+        assert_eq!(skip_prepare(Some("1")), None);
+        assert_eq!(skip_prepare(Some("0")).as_deref(), Some("not before this start"));
+        assert_eq!(skip_prepare(Some("later:")).as_deref(), Some("left to a later start"));
+        assert_eq!(
+            skip_prepare(Some("later: the player started without compiling")).as_deref(),
+            Some("the player started without compiling")
+        );
     }
 }

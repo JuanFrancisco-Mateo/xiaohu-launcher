@@ -18,6 +18,14 @@ if ($ImportDlssNr) {
     Write-Host $done.Text
     exit $(if ($done.Ok) { 0 } else { 1 })
 }
+# Whatever ends this script early is kept in a word or two: the launcher and the log of the next start then say why the files are missing.
+$fetchCause = $null
+function Save-Why([string]$Why) { try { & { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); Set-DlssFetchNote $args[0] $args[1] } $sdk $Why } catch { } }
+trap {
+    $cause = if ($fetchCause) { $fetchCause } else { $_ }
+    Save-Why $(try { & { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); Get-FetchWhy $args[0] } $cause } catch { 'other unknown' })
+    break
+}
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar makes it many times slower
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $sdk = if ($To) { $To } else { Join-Path (Split-Path $PSScriptRoot -Parent) 'nvidia-sdk' }
@@ -33,7 +41,8 @@ function Get-File([string]$Url, [string]$To) {
     # curl does not know the proxy set in Windows, and some networks stop it: Windows' own way is tried after it.
     $got = $false
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-        & curl.exe --location --fail --silent --show-error --progress-bar --output $part $Url
+        # (What curl says of an error must not end this script in Windows PowerShell: the other way is still to be tried.)
+        & { $ErrorActionPreference = 'Continue'; & curl.exe --location --fail --silent --show-error --progress-bar --output $part $Url }
         $got = $LASTEXITCODE -eq 0
     }
     if (-not $got) {
@@ -43,7 +52,7 @@ function Get-File([string]$Url, [string]$To) {
             if ($web.Proxy) { $web.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials }
             $web.DownloadFile($Url, $part)
         }
-        catch { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue; throw "could not get $Url ($($_.Exception.Message))" }
+        catch { $script:fetchCause = $_; Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue; throw "could not get $Url ($($_.Exception.Message))" }
     }
     Move-Item -LiteralPath $part -Destination $To -Force
 }
@@ -149,8 +158,9 @@ if (-not $missing) {
     # Unpacked into a folder like Program Files: said in plain words before anything is fetched.
     $refused = try { & { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); Get-FolderRefusedText $args[0] } $bin } catch { '' }
     if ($refused) {
+        Save-Why 'access'
         # A start script that called this one says it in its own words and goes on.
-        if ($MyInvocation.ScriptName) { throw $refused }
+        if ($MyInvocation.ScriptName) { $fetchCause = New-Object Management.Automation.ErrorRecord((New-Object UnauthorizedAccessException($refused)), 'refused', 'PermissionDenied', $null); throw $refused }
         Write-Host $refused
         exit 1
     }
@@ -186,6 +196,7 @@ if (-not $missing) {
 Assert-NvidiaSigned $dlls
 $still = @($dlls | Where-Object { -not (Test-Path -LiteralPath (Join-Path $bin $_)) })
 if ($still) { throw "Not there after all: $($still -join ', ')" }
+Save-Why ''
 Write-Host "  licences: $(Join-Path $sl 'license.txt') (Streamline) and the *.license.txt files in $bin (DLSS, Reflex)"
 Write-Host ''
 Write-Host 'Done. They are used from the next start.'

@@ -394,6 +394,7 @@ fn older(lines: &mut BTreeMap<String, String>) {
             "dlss" => Some("dlss"),
             "fsr" | "fsr3" | "fsr4" => Some("fsr"),
             "mvfg" | "vfg" => Some("mvfg"),
+            "xess" => Some("xess"),
             _ => None,
         });
         if let Some(who) = who {
@@ -483,6 +484,12 @@ fn older(lines: &mut BTreeMap<String, String>) {
 
 /// What Classic has for Native: the Play page's words, the text of its `settings.ini` and that of `victory-settings.txt`.
 pub fn translate(play: &str, ini: &str, lines: &str) -> Classic {
+    translate_for(play, ini, lines, crate::cards::any())
+}
+
+/// `any`: every card is let in ([`crate::cards`]). NVIDIA's do not come first then, so where Classic has a number, which stays behind here, the card the
+/// launcher names counts: it looked at the same cards and asks the player about that one.
+fn translate_for(play: &str, ini: &str, lines: &str, any: bool) -> Classic {
     let (play, ini, mut lines) = (pairs(play), ini_entries(ini), lines_of(lines));
     older(&mut lines);
     let mut out = Classic::default();
@@ -506,7 +513,13 @@ pub fn translate(play: &str, ini: &str, lines: &str) -> Classic {
                         out.by_mode.insert(name.to_owned());
                     }
                 }
-                Some(Means::OnlyInClassic) => out.only_there.push(format!("{} = {said}", row.id)),
+                Some(Means::OnlyInClassic) => {
+                    out.only_there.push(format!("{} = {said}", row.id));
+                    let named = play.get(row.id).filter(|_| any && row.id == "env_adapter").and_then(|word| means(values, word));
+                    if let Some(Means::Word(word)) = named {
+                        out.give(to, name, word);
+                    }
+                }
                 Some(Means::Unset) if !row.unset.is_empty() => by_itself.push(row),
                 _ => {}
             }
@@ -783,13 +796,26 @@ mod tests {
     #[test]
     fn what_classic_does_by_itself_counts_where_nobody_chose() {
         let out = translate("", "", "");
-        assert_eq!((out.setting("ray_tracing"), out.setting("skip_intro"), out.setting("upscaler_sharpening")), (Some(BY_RAYS), Some(BY_SAVES), Some("off")));
-        assert_eq!((out.menu("ds_triggers"), out.key("trigger_vibration_strength")), (Some("0"), Some("0")));
+        assert_eq!((out.setting("ray_tracing"), out.setting("skip_intro"), out.setting("upscaler_sharpening")), (Some(BY_RAYS), Some(BY_SAVES), None));
+        assert_eq!((out.menu("ds_triggers"), out.key("trigger_vibration_strength")), (None, None));
         // (And nothing else: with no word of the player's Native is as it is by itself.)
-        assert_eq!((out.set.len(), out.menu.len(), out.keys.len(), out.vars.len(), out.pads.len()), (3, 1, 1, 0, 0), "{out:?}");
+        assert_eq!((out.set.len(), out.menu.len(), out.keys.len(), out.vars.len(), out.pads.len()), (2, 0, 0, 0, 0), "{out:?}");
         let ray = |text| translate("", "ray_tracing = on\n", text).setting("ray_tracing").map(str::to_owned);
         assert_eq!(["", "XIAOHU_HW_RT=0", "VICTORY_HW_RT=auto", "VICTORY_HW_RT="].map(ray), ["hardware", "off", BY_RAYS, BY_RAYS].map(|v| Some(v.to_owned())));
     }
+
+    #[test]
+    fn explicit_classic_trigger_choices_still_carry_over() {
+        let off_ini = translate("", "ds5_triggers = off\nxbox_triggers = off\n", "");
+        assert_eq!((off_ini.menu("ds_triggers"), off_ini.key("trigger_vibration_strength")), (Some("0"), Some("0")));
+        let off_lines = translate("", "", "XIAOHU_DS_TRIGGERS=0\nXIAOHU_XBOX_TRIGGER_RUMBLE=0\n");
+        assert_eq!((off_lines.menu("ds_triggers"), off_lines.key("trigger_vibration_strength")), (Some("0"), Some("0")));
+        let on_ini = translate("", "ds5_triggers = on\nxbox_triggers = on\n", "");
+        assert_eq!((on_ini.menu("ds_triggers"), on_ini.key("trigger_vibration_strength")), (Some("1"), Some("100")));
+        let cleared = translate("", "ds5_triggers = off\nxbox_triggers = off\n", "XIAOHU_DS_TRIGGERS=\nXIAOHU_XBOX_TRIGGER_RUMBLE=\n");
+        assert_eq!((cleared.menu("ds_triggers"), cleared.key("trigger_vibration_strength")), (None, None));
+    }
+
 
     /// The names the launcher and the menu of Classic write, beside today's.
     #[test]
@@ -805,6 +831,7 @@ mod tests {
             ("VICTORY_UPSCALER=dlss\nVICTORY_PC_FSR=\nVICTORY_MENU_DLSS=dlaa\n", ["dlss", "native", "", ""]),
             ("VICTORY_MENU_FRAMEGEN=3\nVICTORY_MENU_FG_TYPE=fsr\n", ["", "", "3x", "fsr"]),
             ("VICTORY_MENU_FRAMEGEN=0\nVICTORY_MENU_FG_TYPE=auto\n", ["", "", "off", ""]),
+            ("VICTORY_MENU_FRAMEGEN=2\nVICTORY_MENU_FG_TYPE=xess\n", ["", "", "2x", "xess"]),
             ("VICTORY_FRAMEGEN=0\n", ["", "", "off", ""]),
             ("VICTORY_FRAMEGEN=1\nVICTORY_FRAMEGEN_X=4\n", ["", "", "4x", ""]),
             ("VICTORY_FSR_FRAMEGEN=4\n", ["", "", "2x", "fsr"]),
@@ -877,6 +904,11 @@ mod tests {
         assert_eq!(drawn_with(""), (None, 0));
         // The launcher names NVIDIA's card where nobody else names one.
         assert_eq!(translate("env_adapter=NVIDIA GeForce RTX 4060 Laptop GPU", "", "").setting("adapter"), Some("NVIDIA GeForce RTX 4060 Laptop GPU"));
+        // With every card let in it is the launcher's behind a number of Classic's, and behind no name.
+        let launchers = |line: &str, any: bool| translate_for("env_adapter=AMD Radeon RX 7800 XT", "", line, any).setting("adapter").map(str::to_owned);
+        assert_eq!(launchers("XIAOHU_ADAPTER=#2", true).as_deref(), Some("AMD Radeon RX 7800 XT"));
+        assert_eq!(launchers("XIAOHU_ADAPTER=#2", false), None);
+        assert_eq!([launchers("XIAOHU_ADAPTER=4060", true).as_deref(), launchers("", true).as_deref()], [Some("4060"), Some("AMD Radeon RX 7800 XT")]);
         // A number set for Native itself counts, as the player sees the cards numbered in its menu.
         assert_eq!([card_place(&cards, "#1"), card_place(&cards, "#2")], [Some(0), Some(1)]);
     }
@@ -940,5 +972,44 @@ mod tests {
         assert_eq!(find(&[]), (Some(other), Some(own.clone())));
         assert_eq!(find(&[(INI, ini.clone()), (LINES, at.0.join("none.txt"))]), (Some(ini.clone()), Some(at.0.join("none.txt"))));
         assert_eq!((std::fs::read_to_string(&ini).unwrap(), std::fs::read_dir(&title).unwrap().count()), ("hdr = on\n".to_owned(), 1));
+    }
+
+    #[test]
+    fn upscaler_sharpening_keeps_native_default_when_unset_and_honors_explicit_choices() {
+        // Untouched or explicitly reset to default: Native keeps its own 0.2 default.
+        assert_eq!(translate("", "", "").setting("upscaler_sharpening"), None);
+        assert_eq!(translate("", "[picture]\nupscaler_sharpening = default\n", "").setting("upscaler_sharpening"), None);
+        assert_eq!(translate("", "[picture]\nupscaler_sharpening = off\n", "VICTORY_NIS_SHARPEN=\n").setting("upscaler_sharpening"), None);
+        assert_eq!(translate("", "", "VICTORY_NIS_SHARPEN=default\n").setting("upscaler_sharpening"), None);
+        // Explicit off or numeric values in Classic files stay honored.
+        for word in ["off", "0", "false", "no"] {
+            assert_eq!(translate("", &format!("[picture]\nupscaler_sharpening = {word}\n"), "").setting("upscaler_sharpening"), Some("off"), "ini {word}");
+            assert_eq!(translate("", "", &format!("VICTORY_NIS_SHARPEN={word}\n")).setting("upscaler_sharpening"), Some("off"), "lines {word}");
+        }
+        // (Nought is off.)
+        assert_eq!(translate("", "", "XIAOHU_SHARPENING=0.0\n").setting("upscaler_sharpening"), Some("off"));
+        assert_eq!(translate("", "[picture]\nupscaler_sharpening = 0.25\n", "").setting("upscaler_sharpening"), Some("0.25"));
+        assert_eq!(translate("", "", "XIAOHU_SHARPENING=on\n").setting("upscaler_sharpening"), Some("0.5"));
+        // Play-page start value (0.2) applies only when the player made no explicit choice.
+        let play = translate("upscaler_sharpening=0.2", "", "");
+        assert_eq!((play.setting("upscaler_sharpening"), play.is_by_mode("upscaler_sharpening")), (Some("0.2"), true));
+        let explicit = translate("upscaler_sharpening=0.2", "[picture]\nupscaler_sharpening = off\n", "");
+        assert_eq!((explicit.setting("upscaler_sharpening"), explicit.is_by_mode("upscaler_sharpening")), (Some("off"), false));
+        let lines = translate("upscaler_sharpening=0.2", "", "VICTORY_NIS_SHARPEN=off\n");
+        assert_eq!((lines.setting("upscaler_sharpening"), lines.is_by_mode("upscaler_sharpening")), (Some("off"), false));
+    }
+
+    #[test]
+    fn console_and_ram_profile_rows_preserve_mode_defaults_when_unset() {
+        // Untouched or cleared back to empty: the mode stays by_mode=true (so 8 GB cards still clamp Series X -> Series S).
+        let mode = "console=series-x;launcher_ram16_profile=1";
+        let untouched = translate(mode, "", "");
+        assert_eq!((untouched.menu("console"), untouched.is_by_mode("console"), untouched.menu("ram_trim"), untouched.is_by_mode("ram_trim")), (Some("series-x"), true, Some("soft"), true));
+        let cleared = translate(mode, "[xiaohu]\nconsole = series_x\nram_profile = off\n", "XIAOHU_CONSOLE=\nVICTORY_MENU_CONSOLE=\nXIAOHU_RAM16_PROFILE=\nVICTORY_RAM16_PROFILE=\n");
+        assert_eq!((cleared.menu("console"), cleared.is_by_mode("console"), cleared.menu("ram_trim"), cleared.is_by_mode("ram_trim")), (Some("series-x"), true, Some("soft"), true));
+        // Explicit choice in either file beats the mode and marks by_mode=false; cleared alias does not hide XIAOHU_RAM16_PROFILE=1.
+        let explicit = translate("console=series-s", "[xiaohu]\nconsole = series_x\n", "VICTORY_RAM16_PROFILE=\nXIAOHU_RAM16_PROFILE=1\n");
+        assert_eq!((explicit.menu("console"), explicit.is_by_mode("console"), explicit.menu("ram_trim"), explicit.is_by_mode("ram_trim")), (Some("series-x"), false, Some("soft"), false));
+        assert!(explicit.odd.is_empty(), "{:?}", explicit.odd);
     }
 }

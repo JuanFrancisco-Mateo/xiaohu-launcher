@@ -43,6 +43,16 @@ pub(super) const TOP: u32 = 0;
 const BOTTOM: u32 = 1;
 pub(super) const ALLOW_UPDATE: u32 = 1;
 pub(super) const ALLOW_COMPACTION: u32 = 2;
+
+const SMALL_BENCH: &str = "XIAOHU_NATIVE_RAY_BENCH_SMALL";
+
+/// Whether the buffers builds work in begin small (`XIAOHU_NATIVE_RAY_BENCH_SMALL=0`: as large as they were). Each recorder that has built has one for good, 256 MiB with
+/// eight of them.
+pub(super) fn small_bench() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::system::ram::on(SMALL_BENCH))
+}
+
 const FAST_TRACE: u32 = 4;
 const FAST_BUILD: u32 = 8;
 const PERFORM_UPDATE: u32 = 0x20;
@@ -289,6 +299,21 @@ const CODE: [&[u8]; 4] = [
 /// In place of the last for a Radeon: an instance left out has no mask either, and none lies flat in the world (`rays.hlsl`).
 const INSTANCES_OF_RADEON: &[u8] = include_bytes!("../../shaders/rays_instances_radeon.dxil");
 
+/// In place of the second for a Radeon: corners that are no numbers lie at one point (`rays.hlsl`).
+const CORNERS_OF_RADEON: &[u8] = include_bytes!("../../shaders/rays_corners_radeon.dxil");
+
+/// `XIAOHU_NATIVE_RADEON_BROKEN_POINTS=0`: a Radeon gets [`CODE`]'s, too.
+fn broken_points() -> bool {
+    crate::system::ram::on("XIAOHU_NATIVE_RADEON_BROKEN_POINTS")
+}
+
+/// `XIAOHU_NATIVE_RADEON_UNBUILT=0`: on a Radeon, too, a pass over a structure nobody built yet runs, over the one with nothing in it. (AMD's own driver, under
+/// Windows.)
+fn unbuilt_is_left_out() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::panels::on_wine() && crate::system::ram::on("XIAOHU_NATIVE_RADEON_UNBUILT"))
+}
+
 /// Since the start.
 #[derive(Default)]
 pub(crate) struct Counts {
@@ -305,6 +330,10 @@ pub(crate) struct Counts {
     /// The buffers builds work in, one of each recorder that has built, and their bytes. They stay.
     pub(super) benches: AtomicU64,
     pub(super) bench_bytes: AtomicU64,
+    /// Where they begin small: the most one build needed, how often others waited for want of room there, and how often one got a larger buffer.
+    pub(super) bench_most: AtomicU64,
+    pub(super) bench_full: AtomicU64,
+    pub(super) bench_grew: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
     asked: AtomicU64,
     taken: AtomicU64,
@@ -464,7 +493,7 @@ impl Rays {
                 std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
                 made.map_err(err("a program for builds"))
             };
-            (queue, signature.clone(), [make(CODE[0])?, make(CODE[1])?, make(CODE[2])?, make(if radeon.is_some() { INSTANCES_OF_RADEON } else { CODE[3] })?])
+            (queue, signature.clone(), [make(CODE[0])?, make(if radeon.is_some() && broken_points() { CORNERS_OF_RADEON } else { CODE[1] })?, make(CODE[2])?, make(if radeon.is_some() { INSTANCES_OF_RADEON } else { CODE[3] })?])
         };
         let (structures, numbers) = apart(|| Field::new(device, mapper, SPAN, builds))?;
         let pool = Field::new(device, mapper, POOL, false)?;
@@ -767,6 +796,20 @@ impl Rays {
         self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
     }
 
+    /// What a program gets that asks for a structure in a table nobody set. (On a Radeon it can stop the card for good to begin a ray in what lies at
+    /// address nought. Others take that for a structure with nothing in it, and get it as before.)
+    pub(super) fn of_no_table(&self) -> u64 {
+        if self.radeon.is_some() { self.nothing } else { 0 }
+    }
+
+    /// Whether a pass that names a structure with memory of its own waits for the first build of that, which is to say that it is left out until then. While a world
+    /// loads the engine has rays begin in some it has not had built yet. Radeons are reported to stop for good there, in the structure with nothing in it that stands
+    /// for them. It is a matter of a few passes: 3 in each of four runs of up to 20 minutes on another card. (Not where nothing is ever built: with the
+    /// rays off all of them would be missing for good.)
+    pub(super) fn waits_for_the_first_build(&self) -> bool {
+        self.on && self.radeon.is_some() && unbuilt_is_left_out()
+    }
+
     /// For a structure of instances: where in the pool it is said where each one's triangles are.
     pub(super) fn beside(&self, address: u64) -> Option<u64> {
         self.taken().get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
@@ -833,6 +876,11 @@ impl Rays {
             pieces += if t.dealt { t.len } else { 0 };
             built += u64::from(t.built.is_some());
         }
+        let small = if small_bench() {
+            format!(" (one build needed {} KiB at the most; {} times the others had to wait for room, {} grew)", n(&c.bench_most) >> 10, n(&c.bench_full), n(&c.bench_grew))
+        } else {
+            String::new()
+        };
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
@@ -840,7 +888,7 @@ impl Rays {
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
-             the builds work in {} buffers of {} MiB",
+             the builds work in {} buffers of {} MiB{small}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),

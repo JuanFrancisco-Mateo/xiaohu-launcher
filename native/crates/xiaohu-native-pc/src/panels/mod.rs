@@ -7,7 +7,7 @@ mod awards_glyphs;
 pub(crate) mod brand;
 pub(crate) mod building;
 mod f1;
-pub(crate) use f1::{benchmark_goes_on, set_by_menu, set_by_rows};
+pub(crate) use f1::{benchmark_goes_on, fg_memory_tip, memory_notice, refresh_fg_memory_tip, set_by_menu, set_by_rows};
 #[cfg(test)]
 pub(crate) use f1::menu_has;
 pub(crate) use f1::base::rig::{on_wine, windows_build};
@@ -64,6 +64,9 @@ static GONE: AtomicBool = AtomicBool::new(false);
 /// Whether the menu is open is there once in a program: the tests that open it, or say that it is closed, take turns.
 #[cfg(test)]
 static ALONE: Mutex<()> = Mutex::new(());
+/// Whoever reads the panels' words in a test has this for reading, and the test that changes their language for writing.
+#[cfg(test)]
+pub(crate) static WORDS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// What the thread hears of.
 enum Event {

@@ -21,8 +21,16 @@ const QUERY: u32 = 0x2632_2bc3;
 const CREATE_HEAP: u32 = 0x924b_e9d6;
 /// `NV_D3D12_HEAP_FLAG_CPUVISIBLE_VIDMEM`.
 const SEEN: u32 = 1;
+/// `NVAPI_OUT_OF_MEMORY` from `nvapi_lite_common.h`.
+const OUT_OF_MEMORY: i32 = -130;
 /// A card shows as much without Resizable BAR.
 const LITTLE: u64 = 256 << 20;
+
+/// `XIAOHU_NATIVE_CVV_OOM_RETRY=0`: do not mark `NVAPI_OUT_OF_MEMORY` (`-130`) with `0x8007000E` so `promise::again_in_words` retries it.
+fn marks_oom() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::system::ram::on("XIAOHU_NATIVE_CVV_OOM_RETRY"))
+}
 
 /// `NV_HEAP_PARAMS_V1`.
 #[repr(C)]
@@ -214,6 +222,7 @@ pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D
     unsafe {
         match makes(device.as_raw(), &desc, &params, &ID3D12Heap::IID, &mut made) {
             0 if !made.is_null() => Ok(ID3D12Heap::from_raw(made)),
+            OUT_OF_MEMORY if marks_oom() => Err(format!("a heap by NvAPI_D3D12_CreateHeap2: {OUT_OF_MEMORY} (0x8007000E)")),
             said => Err(format!("a heap by NvAPI_D3D12_CreateHeap2: {said}")),
         }
     }

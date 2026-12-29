@@ -36,6 +36,11 @@ pub(super) fn frame() -> Option<u32> {
     now.is_multiple_of(EVERY).then_some(now)
 }
 
+/// The number of the frame that is under way.
+pub(super) fn now() -> u32 {
+    NOW.load(Relaxed)
+}
+
 /// A size as the one it is counted with: the second set of pictures is rounded up to 32, 3840x2176 beside a frame of 3840x2160.
 fn rounded(size: [u64; 2]) -> [u64; 2] {
     size.map(|n| n.next_multiple_of(32))
@@ -113,6 +118,13 @@ pub(super) fn over_with(all: &[Lies], now: u32) -> Vec<bool> {
     let picture = |l: &Lies| l.size[0] != l.size[1] && sizes.iter().any(|&(size, n)| size == rounded(l.size) && n >= PICTURES);
     let over = |l: &Lies| l.at != 0 && all.iter().any(|o| o.last > l.last && o.at != 0 && o.at < l.at.saturating_add(l.bytes) && l.at < o.at.saturating_add(o.bytes));
     all.iter().map(|l| (now.saturating_sub(l.last) >= OLD_PICTURE && picture(l)) || (is_old(l.last, now) && over(l))).collect()
+}
+
+/// Whether another of `all` was written in this one's memory of the engine's since it was written itself: on the console nothing whole is left of it then, and
+/// whoever reads it before he writes it reads somebody else's bytes. (Of what the engine did not say where or how large it is, nobody knows.)
+pub(super) fn written_over(l: &Lies, all: &[Lies]) -> bool {
+    let known = |l: &Lies| l.at != 0 && l.bytes != 0;
+    known(l) && all.iter().any(|o| known(o) && o.last > l.last && o.at < l.at.saturating_add(l.bytes) && l.at < o.at.saturating_add(o.bytes))
 }
 
 /// These count least when the card has not enough for everybody, or as much as others that are drawn into.
@@ -196,5 +208,19 @@ mod tests {
         assert!(!used.again() && !used.is_least());
         assert!(used.goes_first() && !used.goes_first() && used.is_least());
         assert!(used.again() && !used.again() && !used.is_least());
+    }
+
+    #[test]
+    fn only_what_another_was_written_into_is_written_over() {
+        let at = |at: u64, bytes: u64, last: u32| Lies { at, bytes, size: [1024, 1024], last };
+        let one = at(0x1000_0000, 4 << 20, 100);
+        // Its last page is enough; the page behind it is not.
+        assert!(written_over(&one, &[one, at(0x1000_0000 + (4 << 20) - 0x1_0000, 1 << 20, 101)]));
+        assert!(!written_over(&one, &[one, at(0x1000_0000 + (4 << 20), 1 << 20, 101)]));
+        // Written before it, or in the same frame.
+        assert!(!written_over(&one, &[one, at(0x1000_0000, 4 << 20, 99), at(0x1000_0000, 4 << 20, 100)]));
+        // Nobody knows where the other lies, or how large either is.
+        assert!(!written_over(&one, &[at(0, u64::MAX, 101), at(0x1000_0000, 0, 101)]));
+        assert!(!written_over(&at(0x1000_8000, 0, 100), &[at(0x1000_0000, 4 << 20, 101)]));
     }
 }

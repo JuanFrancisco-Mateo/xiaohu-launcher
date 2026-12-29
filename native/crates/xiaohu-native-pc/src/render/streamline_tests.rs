@@ -299,6 +299,30 @@ fn it_is_asked_again_how_many_it_makes_once_another_number_is_picked() {
     assert!(!most.is_open(2) && most.is_open(4));
 }
 
+/// The limit by the screen divided 144 Hz by 4 while 2x was made.
+#[test]
+fn what_it_refused_is_no_number_for_others() {
+    let before = MOST.swap(3, Relaxed);
+    let mut one = Most::is_one(refused_wanted(3, 3, true));
+    assert_eq!((one, most()), (Most { number: 1, wanted: 3 }, Some(1)));
+    assert!(!one.is_open(3) && one.is_open(2), "it is asked once more when another number is picked");
+    MOST.store(before, Relaxed);
+}
+
+#[test]
+fn refused_multiplier_remembers_unclamped_request_when_enabled() {
+    assert_eq!(refused_wanted(5, 3, false), 3);
+    assert_eq!(refused_wanted(5, 3, true), 5);
+    let mut old = Most { number: 1, wanted: refused_wanted(5, 3, false) };
+    assert!(old.is_open(5), "clamped wanted re-queries on every present");
+    let mut fixed = Most { number: 1, wanted: refused_wanted(5, 3, true) };
+    assert!(!fixed.is_open(5), "unclamped wanted is not retried until another number is picked");
+    assert!(fixed.is_open(4));
+    if std::env::var_os("XIAOHU_NATIVE_SL_REFUSED_ONCE").is_none() {
+        assert!(refused_once());
+    }
+}
+
 #[test]
 fn without_it_nothing_is_wanted_of_it_and_nothing_changes() {
     assert!(!live() && !has_reflex() && !needs_reflex() && !on() && !is_over());

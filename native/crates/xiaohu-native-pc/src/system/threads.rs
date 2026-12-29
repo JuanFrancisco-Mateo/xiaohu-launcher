@@ -156,8 +156,41 @@ fn at_most(wish: i32, processors: usize) -> i32 {
 /// console they have what the rest of the game leaves of its processors. On a PC other programs and the driver's compiler stand there as well, and
 /// with all processors busy such a thread stood ready for seconds and did not run. Below normal is still under every thread that works on a frame.
 /// The rule is Xiaohu Native's (`xiaohu-native-hle` `placement.rs`, `title_priority`), as is `XIAOHU_NATIVE_TITLE_PRIORITIES=0`, which passes the wish on.
+fn at_least_with(wish: i32, to_normal: bool) -> i32 {
+    if to_normal && (THREAD_PRIORITY_IDLE..=THREAD_PRIORITY_BELOW_NORMAL).contains(&wish) {
+        THREAD_PRIORITY_NORMAL
+    } else if (THREAD_PRIORITY_IDLE..=THREAD_PRIORITY_LOWEST).contains(&wish) {
+        THREAD_PRIORITY_BELOW_NORMAL
+    } else {
+        wish
+    }
+}
+
+#[cfg(test)]
 fn at_least(wish: i32) -> i32 {
-    if (THREAD_PRIORITY_IDLE..=THREAD_PRIORITY_LOWEST).contains(&wish) { THREAD_PRIORITY_BELOW_NORMAL } else { wish }
+    at_least_with(wish, false)
+}
+
+fn lifts_to_normal_for(asked: bool, usable: usize) -> bool {
+    asked && xiaohu_native_core::few::is_four_threads(usable)
+}
+
+/// With four threads or fewer such a thread stands beside the workers that look for jobs, not behind them: the world's loader is one, and cars were missing
+/// close by on such a PC. (`XIAOHU_NATIVE_STREAM_THREAD_NORMAL=0`: behind them, as on every other PC.)
+fn lifts_to_normal() -> bool {
+    static LIFT_NORMAL: OnceLock<bool> = OnceLock::new();
+    *LIFT_NORMAL.get_or_init(|| {
+        let asked = super::ram::on("XIAOHU_NATIVE_STREAM_THREAD_NORMAL");
+        if !asked {
+            return false;
+        }
+        let usable = xiaohu_native_core::processors::usable();
+        let on = lifts_to_normal_for(asked, usable);
+        if on {
+            tracing::info!("threads: lifting idle/lowest/below-normal title threads to normal on {usable} threads (XIAOHU_NATIVE_STREAM_THREAD_NORMAL=0: not)");
+        }
+        on
+    })
 }
 
 fn lifts() -> bool {
@@ -173,7 +206,7 @@ extern "system" fn priority(thread: HANDLE, wish: i32) -> i32 {
     // SAFETY: the engine's thread.
     unsafe {
         let held = HOLDS.load(Relaxed) && lock(&HELD).as_ref().is_some_and(|held| held.contains(&GetThreadId(thread)));
-        let wish = if held { THREAD_PRIORITY_HIGHEST } else if lifts() { at_least(wish) } else { wish };
+        let wish = if held { THREAD_PRIORITY_HIGHEST } else if lifts() { at_least_with(wish, lifts_to_normal()) } else { wish };
         SetThreadPriority(thread, at_most(wish, processors()))
     }
 }
@@ -254,6 +287,24 @@ mod tests {
             .unwrap()
         };
         assert_eq!([THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL].map(stands), [-1, -1, 0]);
+    }
+
+    #[test]
+    fn low_threads_lift_to_normal_on_four_threads_only() {
+        // With more, whatever the switch says, each wish becomes what it did before there was one.
+        for wish in -15..=15 {
+            let before = if (-15..=-2).contains(&wish) { -1 } else { wish };
+            for (asked, usable) in [(true, 5), (true, 6), (true, 8), (true, 12), (true, 16), (true, 32), (false, 4)] {
+                assert_eq!(at_least_with(wish, lifts_to_normal_for(asked, usable)), before, "{wish}, {usable}");
+            }
+        }
+        if std::env::var_os("XIAOHU_NATIVE_STREAM_THREAD_NORMAL").is_none() {
+            assert_eq!(lifts_to_normal(), xiaohu_native_core::few::four_threads());
+        }
+        assert_eq!([-15, -2, -1, 0, 1, 2, 15].map(|w| at_least_with(w, true)), [0, 0, 0, 0, 1, 2, 15]);
+        assert_eq!([-15, -2, -1, 0, 1, 2, 15].map(|w| at_least_with(w, false)), [-1, -1, -1, 0, 1, 2, 15]);
+        assert!(lifts_to_normal_for(true, 4) && lifts_to_normal_for(true, 2));
+        assert!(!lifts_to_normal_for(false, 4) && !lifts_to_normal_for(true, 5) && !lifts_to_normal_for(true, 6) && !lifts_to_normal_for(true, 8));
     }
 
     #[test]

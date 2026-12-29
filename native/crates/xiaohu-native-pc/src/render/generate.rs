@@ -76,7 +76,12 @@ static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() };
 static GAVE_UP: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 /// Why there is none by one that was never heard of.
 const UNHEARD: [&str; 4] =
-    ["DLSS is not to be had here", "AMD's library is not to be had here (`Get-AMD-FSR.cmd` fetches it)", "Intel's library is not to be had here (`Get-Intel-XeSS.cmd` fetches it)", ""];
+    [
+        "DLSS is not to be had here",
+        "AMD's library is not to be had here (`Get-AMD-FSR.cmd` fetches it)",
+        super::xess::MISSING_FILES,
+        "",
+    ];
 /// The library refuses pictures like the ones there are now.
 static REFUSED: AtomicBool = AtomicBool::new(false);
 
@@ -218,6 +223,15 @@ pub(super) fn offered(who: Generator, most: Result<u32, String>) {
     let _ = OFFERED[who.place()].set(most);
 }
 
+/// Whether XeSS frame generation is available on this card (Shader Model 6.4+ and files present),
+/// or a plain-words explanation why it is not offered.
+pub(crate) fn xess_offered() -> Result<(), String> {
+    match answers()[Generator::Xess.place()].as_ref() {
+        Ok(_) => Ok(()),
+        Err(why) => Err(why.clone()),
+    }
+}
+
 /// It failed too often. (Another goes on where one can: [`chosen`].)
 pub(super) fn give_up(who: Generator, why: String) {
     tracing::warn!("frame generation: {who}'s is given up until the next start: {why}");
@@ -238,10 +252,30 @@ pub(crate) fn rest_in_cutscenes(on: bool) {
     }
 }
 
+/// Keeps frame generation running even when the card's memory is full (F1 choice, off by default).
+pub(crate) fn keep_when_full(on: bool) {
+    super::guard::keep_generated(on);
+}
+
+#[cfg(test)]
+pub(crate) fn is_kept_when_full() -> bool {
+    super::guard::keeps_generated()
+}
+
+/// Notes a confirmed player choice of `frame_generation` in F1 (`0`: off, `> 0`: 2x..6x).
+pub(crate) fn player_chose(count: u32) {
+    super::guard::player_chose_fg(count);
+}
+
+/// Whether frame generation is asked for but currently resting because the card's memory is full.
+pub(crate) fn is_resting_for_memory() -> bool {
+    is_asked() && super::guard::stands_aside()
+}
+
 /// What it does now, for the menu.
 pub(crate) fn status() -> String {
-    if is_asked() && super::guard::stands_aside() {
-        return format!("No frame generation for now: {}", super::guard::WHY);
+    if is_resting_for_memory() {
+        return super::guard::rest_message();
     }
     // (Without an upscaler it waits for good, and why is said below.)
     if asked_of_streamline() > 0
@@ -272,11 +306,14 @@ fn with_aside(said: String, aside: Option<String>) -> String {
     }
 }
 
-/// The player asks for pictures and gets none, for a reason that does not pass by itself ([`status`] says which).
+/// The player asks for pictures and gets none ([`status`] says why).
 pub(crate) fn is_missing() -> bool {
+    if is_resting_for_memory() {
+        return true;
+    }
     // (What Streamline waits for passes.)
     let by_streamline = asked_of_streamline() > 0 && !super::upscaler::is_own() && super::streamline::live();
-    !by_streamline && !super::guard::stands_aside() && missing(&stands(), REFUSED.load(Relaxed))
+    !by_streamline && missing(&stands(), REFUSED.load(Relaxed))
 }
 
 fn missing((asked, _, wanted): &(u32, Generator, Result<u32, String>), refused: bool) -> bool {

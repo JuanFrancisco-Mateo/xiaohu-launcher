@@ -88,6 +88,7 @@ try {
     foreach ($f in 'tester.ps1', 'tester-tests.psd1', 'launch-checks.ps1', 'report.ps1') { Copy-Item -LiteralPath (Join-Path $source "scripts\$f") -Destination (Join-Path $repo 'scripts') }
     Put (Join-Path $repo 'VERSION') "9.9.9`n"
     Put (Join-Path $repo '.xiaohu-root') 'marker'
+    Put (Join-Path $repo 'nvidia-sdk\Streamline\bin\x64\nvngx_dlss.dll') 'x'
     Put (Join-Path $repo 'target\shader-replace\portable\made-up.dxil') 'x'
     $known = 'XIAOHU_REPLACE_AMD_SET XIAOHU_CARD_TIMES XIAOHU_FIRST_START XIAOHU_PIPELINE_CACHE_DIR XIAOHU_FG_EVEN_SHOW XIAOHU_FG_EVEN_SHOW_MULTI XIAOHU_HYBRID_POOL_ROOM XIAOHU_UPLOAD_HEAP_AHEAD'
     $exe = Join-Path $repo 'target\release\victory.exe'   # read for the switches it knows, never run
@@ -368,6 +369,71 @@ exit $LASTEXITCODE
         if ($got -ne $r[3]) { "$($r[0]): $got instead of $($r[3])" }
     })
     Check ($bad.Count -eq 0) "a saved frame generation is counted as the launcher starts it $($bad -join '; ')"
+
+    # 14c. Missing NVIDIA DLSS files on RTX: offer to fetch before the first test; respect upscaler off by hand.
+    Clear-Results
+    $dlssDll = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64\nvngx_dlss.dll'
+    $dlssHook = Join-Path $hook 'get-dlss.ps1'
+    $dlssFailFlag = Join-Path $hook 'dlss-fail.txt'
+    Put $dlssHook @'
+param([string]$To = '')
+if ([IO.File]::Exists((Join-Path $PSScriptRoot 'dlss-fail.txt'))) { throw 'network down' }
+$dir = Join-Path $To 'Streamline\bin\x64'
+[void][IO.Directory]::CreateDirectory($dir)
+[IO.File]::WriteAllText((Join-Path $dir 'nvngx_dlss.dll'), 'fetched')
+'@
+    Put $settings $mine; $mark = Get-SettingsMark
+    # (a) RTX without DLSS, player presses Enter to fetch -> downloads, then completes the test.
+    if ([IO.File]::Exists($dlssDll)) { [IO.File]::Delete($dlssDll) }
+    Set-Pc 'small'; Set-Plan @('quit', 'quit')
+    $r = Invoke-Tester @('', '1', '', '', '1', '', '2', '', '1', '', '1')
+    Check ($r.Code -eq 0 -and $r.Text -match "NVIDIA's DLSS files are missing" -and $r.Text -match 'ready now' -and [IO.File]::Exists($dlssDll) -and @(Get-Seen).Count -eq 2 -and @(Get-Zip).Count -eq 1) 'missing DLSS on RTX: Enter fetches files and runs the test'
+    Check ((Get-SettingsMark) -ceq $mark) 'fetching DLSS leaves settings untouched'
+    Test-Clean 'after fetching DLSS'
+    Clear-Results
+    # (b) RTX without DLSS, player types Q to stop -> no starts, nothing left behind.
+    if ([IO.File]::Exists($dlssDll)) { [IO.File]::Delete($dlssDll) }
+    Set-Plan @('quit')
+    $r = Invoke-Tester @('', '1', 'q')
+    Check ($r.Code -eq 0 -and $r.Text -match "NVIDIA's DLSS files are missing" -and @(Get-Seen).Count -eq 0 -and -not [IO.File]::Exists($dlssDll)) 'missing DLSS on RTX: Q stops before the first start'
+    Test-Clean 'after stopping for missing DLSS'
+    Clear-Results
+    # (b2) RTX without DLSS, player types S to test without DLSS anyway -> runs without fetching.
+    Set-Plan @('quit')
+    $r = Invoke-Tester @('', '1', 's', '', '1', '', '2', 'q')
+    Check ($r.Code -eq 0 -and $r.Text -match "NVIDIA's DLSS files are missing" -and @(Get-Seen).Count -eq 1 -and -not [IO.File]::Exists($dlssDll)) 'missing DLSS on RTX: S continues without DLSS'
+    Test-Clean 'after continuing without DLSS'
+    Clear-Results
+    # (c) RTX without DLSS, fetch fails -> stops on Enter without starting the game.
+    Put $dlssFailFlag '1'
+    Set-Plan @('quit')
+    $r = Invoke-Tester @('', '1', '', '')
+    [IO.File]::Delete($dlssFailFlag)
+    Check ($r.Code -eq 0 -and $r.Text -match 'network down' -and $r.Text -match 'still missing' -and @(Get-Seen).Count -eq 0) 'failed DLSS fetch stops cleanly on Enter'
+    Test-Clean 'after failed DLSS fetch'
+    Clear-Results
+    # (d) RTX without DLSS, player explicitly chose upscaler off by hand -> no question asked, choice kept.
+    Put $settings "XIAOHU_UPSCALER=off`r`n"; $offMark = Get-SettingsMark
+    Set-Plan @('quit')
+    $r = Invoke-Tester @('', '1', '', '1', '', '2', 'q')
+    Check ($r.Code -eq 0 -and $r.Text -notmatch "NVIDIA's DLSS files are missing" -and @(Get-Seen).Count -eq 1 -and (Get-SettingsMark) -ceq $offMark) 'XIAOHU_UPSCALER=off skips DLSS prompt and keeps player choice'
+    Test-Clean 'after upscaler off in settings file'
+    Clear-Results
+    Put $settings $mine; $mark = Get-SettingsMark
+    Put $ini "upscaler = off`r`n"; $offIni = [IO.File]::ReadAllText($ini)
+    Set-Plan @('quit')
+    $r = Invoke-Tester @('', '1', '', '1', '', '2', 'q')
+    Check ($r.Code -eq 0 -and $r.Text -notmatch "NVIDIA's DLSS files are missing" -and @(Get-Seen).Count -eq 1 -and [IO.File]::ReadAllText($ini) -ceq $offIni) 'settings.ini upscaler=off skips DLSS prompt and keeps player choice'
+    Test-Clean 'after upscaler off in settings.ini'
+    Clear-Results
+    # (e) Non-RTX card without DLSS -> no question asked.
+    Set-Pc 'amd'; Set-Plan @('quit')
+    $r = Invoke-Tester @('', '1', '', '1', '', '2', 'q')
+    Check ($r.Code -eq 0 -and $r.Text -notmatch "NVIDIA's DLSS files are missing" -and @(Get-Seen).Count -eq 1) 'AMD card without NVIDIA DLSS gets no DLSS prompt'
+    Test-Clean 'after AMD without DLSS'
+    Clear-Results
+    Put $dlssDll 'x'
+    if ([IO.File]::Exists($dlssHook)) { [IO.File]::Delete($dlssHook) }
 
     # 15. The list itself: every row whole, simple words of the switches documented or named in the list's own notes.
     $table = Import-PowerShellDataFile -LiteralPath (Join-Path $source 'scripts\tester-tests.psd1')

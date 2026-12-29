@@ -3,16 +3,23 @@
 //!
 //! What a choice needs is reckoned ([`Wish::needs`]) and not measured, so the line says "about". It counts what the game cannot do without. The textures it
 //! only keeps for later fill any card in time and go as soon as something else needs the room: counting them would warn everybody. The numbers are fitted
-//! to the logs of three set-ups, as an RTX 4070 and an RTX 5080 wrote them ("used" less "kept", at its highest but for the moments of a change):
+//! to the logs of nine runs on RTX 4070, RTX 5070 and RTX 5080 ("used" less "kept", with real `textures`, `space`, `files` and `structures` parts):
 //!
 //! | | the game drew | needed | reckoned |
 //! | --- | --- | --- | --- |
-//! | Series S, 1920x1080, rays | 1120x624 | 5.6 to 6.2 GiB | 5.8 |
-//! | the same, a picture generated to each | 1120x624 | 5.9 to 6.1 GiB | 6.2 |
-//! | Series X, 3840x2160, rays, Ray Reconstruction, sharper textures, generated pictures | 2560x1440 | 10.3 to 10.4 GiB | 10.6 |
-//! | the same | 3840x2160 | 13.4 to 15.4 GiB | 14.9 |
+//! | Series S, 1920x1080, rays | 1120x624 | 5.6 to 6.2 GiB | 5.9 |
+//! | the same, a picture generated to each | 1120x624 | 5.9 to 6.1 GiB | 6.1 |
+//! | Series S, 2560x1440, Quality, rays | 1704x960 | 6.7 to 7.2 GiB | 6.8 |
+//! | Series X, 2560x1440, Performance, rays | 1280x720 | 7.0 to 7.6 GiB | 7.2 |
+//! | Series X, 2560x1440, Quality, rays off | 1704x960 | 6.7 to 7.0 GiB | 7.0 |
+//! | Series X, 2560x1440, Quality, rays | 1704x960 | 7.6 to 8.0 GiB | 7.9 |
+//! | Series X, 3440x1440, native, rays (36 min) | 3440x1440 | 10.1 to 11.0 GiB | 11.0 |
+//! | Series X, 3840x2160, rays, Ray Reconstruction, sharper textures, generated pictures | 2560x1440 | 10.3 to 10.4 GiB | 10.7 |
+//! | the same | 3840x2160 | 13.4 to 15.4 GiB | 15.0 |
 //!
 //! What was not measured alone is a guess, and marked as one below.
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
 use super::base::core::i18n;
 use super::extra::{self, STARTS};
 use super::look::Item;
@@ -41,6 +48,8 @@ struct Wish {
     farther: f64,
     /// HDR10 output (16-bit swap chain, post-FX and generated-picture surfaces).
     hdr: bool,
+    /// An external upscaler (DLSS or FSR) is active, so Upscaler mode (`DLSS/FSR4`) applies.
+    upscaled: bool,
 }
 
 impl Wish {
@@ -48,19 +57,20 @@ impl Wish {
     fn needs(&self) -> u64 {
         let out = f64::from(self.out.0) * f64::from(self.out.1) / 1e6;
         let drawn = out * self.part * self.part;
-        // What is there whatever is chosen: the engine's buffers and heaps, the driver's own, and the pictures of no particular size.
-        let mut all = 3742.0;
-        // The textures in use. (A level less: a guess.)
-        let textures = if self.series_s { 960.0 } else { 1005.0 };
+        // What is there whatever is chosen: `space` heaps (Series X is ~380 MiB larger than Series S), driver/DLSS and fixed targets.
+        let mut all = if self.series_s { 3360.0 } else { 3740.0 };
+        // Active in-view `files` textures and heap slack (1,166..1,410 MiB on S; 1,236..1,788 MiB on X). (A level less: a guess.)
+        let textures = if self.series_s { 1160.0 } else { 1620.0 };
         all += textures * [1.0, 0.5, 0.35][self.coarser.min(2) as usize];
-        // The pictures the engine draws into, and what goes with their size.
-        all += 120.0 * out + 835.0 * drawn;
+        // The pictures the engine draws into (`textures`), and what goes with their size.
+        all += 70.0 * out + 930.0 * drawn;
+        // Ray-tracing structures (`structures`: ~704 MiB on S, ~900..1,050 MiB on X).
         if self.rays {
-            all += if self.series_s { 430.0 } else { 744.0 };
+            all += if self.series_s { 700.0 } else { 940.0 };
         }
         // (A guess: it was never off in the runs that had it.)
         if self.reconstruction {
-            all += 107.0 * drawn;
+            all += 25.0 * drawn;
         }
         // (Guess: 16-bit HDR swap chain and display/post-FX targets.)
         if self.hdr {
@@ -70,7 +80,7 @@ impl Wish {
             // (Each extra generated picture takes four buffered surfaces of W*H*bpp in `screen_generated::Pictures`.)
             let bpp = if self.hdr { 8.0 } else { 4.0 };
             let extra = 4.0 * out * 1e6 * bpp / (MIB as f64);
-            all += 225.0 + if self.hdr { 144.0 } else { 72.0 } * out + extra * f64::from(self.generated - 1);
+            all += 120.0 + if self.hdr { 84.0 } else { 42.0 } * out + extra * f64::from(self.generated - 1);
         }
         // (Both guesses. They are small: what the engine streams has a budget of its own, which these do not raise.)
         if self.sharper {
@@ -165,6 +175,7 @@ impl Preview {
             coarser: self.value(s, "texture_detail").map_or(0, |less| less.abs() as u32),
             farther: s.opts.iter().filter(|o| is_distance(o.def.key)).filter_map(farther).sum(),
             hdr: self.row(s, "hdr") == "1",
+            upscaled: upscaler != Some(0.0),
         }
     }
 
@@ -213,6 +224,7 @@ fn baseline_small() -> u64 {
         coarser: 0,
         farther: 0.0,
         hdr: false,
+        upscaled: true,
     }
     .needs()
 }
@@ -229,19 +241,136 @@ fn is_over(now: u64, room: u64) -> bool {
     fit(now, room) == Some(Fit::Over) && (fit(baseline_small(), room).is_none() || now > baseline_small())
 }
 
+/// The one single change that frees the most video memory for this setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tip {
+    Quality,
+    Resolution,
+    Rays,
+    Textures,
+    FrameGen,
+    Console,
+}
+
+impl Tip {
+    const fn key(self) -> &'static str {
+        match self {
+            Tip::Quality => "look.fits.tip.quality",
+            Tip::Resolution => "look.fits.tip.resolution",
+            Tip::Rays => "look.fits.tip.rays",
+            Tip::Textures => "look.fits.tip.textures",
+            Tip::FrameGen => "look.fits.tip.frame_gen",
+            Tip::Console => "look.fits.tip.console",
+        }
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Tip::Quality => 1,
+            Tip::Resolution => 2,
+            Tip::Rays => 3,
+            Tip::Textures => 4,
+            Tip::FrameGen => 5,
+            Tip::Console => 6,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Tip> {
+        match code {
+            1 => Some(Tip::Quality),
+            2 => Some(Tip::Resolution),
+            3 => Some(Tip::Rays),
+            4 => Some(Tip::Textures),
+            5 => Some(Tip::FrameGen),
+            6 => Some(Tip::Console),
+            _ => None,
+        }
+    }
+}
+
+/// One step down in vertical height, keeping the screen's shape.
+fn lower_out((w, h): (u32, u32)) -> Option<(u32, u32)> {
+    let next_h = if h > 1440 { 1440 } else if h > 1080 { 1080 } else { return None };
+    let next_w = ((u64::from(w) * u64::from(next_h) + u64::from(h) / 2) / u64::from(h)) as u32;
+    Some((next_w, next_h))
+}
+
+fn best_tip(wish: &Wish) -> Option<Tip> {
+    best_tip_of(wish, true)
+}
+
+/// Best single change when frame generation is already resting for memory (never advises turning FG off).
+fn best_fg_tip(wish: &Wish) -> Option<Tip> {
+    best_tip_of(wish, false)
+}
+
+fn best_tip_of(wish: &Wish, include_fg: bool) -> Option<Tip> {
+    let now = wish.needs();
+    // Dropping native/DLAA to Quality keeps the screen's output size and sharp UI while freeing 1 to 4+ GB.
+    if wish.upscaled && wish.part > 0.70 {
+        let saved = now.saturating_sub(Wish { part: 2.0 / 3.0, ..wish.clone() }.needs());
+        if saved >= 512 {
+            return Some(Tip::Quality);
+        }
+    }
+    let mut best: Option<(u64, Tip)> = None;
+    let mut try_fix = |tip: Tip, alt: Wish| {
+        let saved = now.saturating_sub(alt.needs());
+        if saved > 0 && best.is_none_or(|(most, _)| saved > most) {
+            best = Some((saved, tip));
+        }
+    };
+    if wish.upscaled && wish.part > 0.70 {
+        try_fix(Tip::Quality, Wish { part: 2.0 / 3.0, ..wish.clone() });
+    }
+    if let Some(out) = lower_out(wish.out) {
+        try_fix(Tip::Resolution, Wish { out, ..wish.clone() });
+    }
+    if wish.rays {
+        try_fix(Tip::Rays, Wish { rays: false, reconstruction: false, ..wish.clone() });
+    }
+    if wish.coarser == 0 {
+        try_fix(Tip::Textures, Wish { coarser: 1, ..wish.clone() });
+    }
+    if include_fg && wish.generated > 0 {
+        try_fix(Tip::FrameGen, Wish { generated: 0, ..wish.clone() });
+    }
+    if !wish.series_s {
+        try_fix(Tip::Console, Wish { series_s: true, ..wish.clone() });
+    }
+    best.map(|(_, tip)| tip)
+}
+
+static FG_TIP: AtomicU8 = AtomicU8::new(0);
+
+/// Caches the single best non-FG memory fix for `render::guard` without needing `f1::STATE`.
+pub(super) fn refresh_fg_tip(s: &State) {
+    FG_TIP.store(best_fg_tip(&Preview::default().wish(s)).map_or(0, Tip::code), Relaxed);
+}
+
+/// Locale key of the best single change to free memory while frame generation rests, if one applies.
+pub(super) fn fg_tip_key() -> Option<&'static str> {
+    Tip::from_code(FG_TIP.load(Relaxed)).map(Tip::key)
+}
+
 /// GB as the bar above has them.
 fn gb(mib: u64) -> String {
     format!("{:.1}", mib as f64 / 1024.0)
 }
 
-fn says(fit: Fit, needs: u64, room: u64) -> String {
-    i18n::format(if fit == Fit::Over { "look.fits.over" } else { "look.fits.close" }, &[&gb(needs), &gb(room)])
+fn says(fit: Fit, needs: u64, room: u64, tip: Option<Tip>) -> String {
+    let line = i18n::format(if fit == Fit::Over { "look.fits.over" } else { "look.fits.close" }, &[&gb(needs), &gb(room)]);
+    match tip {
+        Some(tip) => format!("{line} {}", i18n::text(tip.key())),
+        None => line,
+    }
 }
 
-/// MiB of the card's memory the game may have: as Windows says now, else about what it leaves of all.
+/// MiB of the card's memory the game may have: as Windows says now (live or at start), else about what it leaves of all.
 fn room() -> u64 {
-    let now = super::base::gpu::overlay::perf::live().2.map(|(_, room)| room / MIB).filter(|&room| room > 0);
-    now.unwrap_or_else(|| crate::render::card_memory_to_be() / MIB * 92 / 100)
+    let live = super::base::gpu::overlay::perf::live().2.map(|(_, room)| room / MIB).filter(|&room| room > 0);
+    let direct = || crate::render::card_memory_used().map(|[_, room]| room / MIB).filter(|&room| room > 0);
+    live.or_else(direct).unwrap_or_else(|| crate::render::card_memory_to_be() / MIB * 90 / 100)
 }
 
 /// Whether the memory hangs on this row.
@@ -261,9 +390,19 @@ pub(super) fn for_row(s: &State, item: Item, choosing: Option<usize>) -> Option<
         return None;
     }
     let now = Preview::default().wish(s).needs();
-    let needs = Preview::of(s, item, choosing).wish(s).needs();
+    let wish = Preview::of(s, item, choosing).wish(s);
+    let needs = wish.needs();
     let room = room();
-    for_choice(now, needs, room).map(|fit| says(fit, needs, room))
+    for_choice(now, needs, room).map(|fit| says(fit, needs, room, best_tip(&wish)))
+}
+
+/// Start-time notice when the active settings exceed the card's budget: one plain line with the single best change.
+pub(super) fn start_notice(s: &State) -> Option<(String, String)> {
+    let wish = Preview::default().wish(s);
+    FG_TIP.store(best_fg_tip(&wish).map_or(0, Tip::code), Relaxed);
+    let now = wish.needs();
+    let room = room();
+    is_over(now, room).then(|| (i18n::text("advice.memory.head").to_owned(), says(Fit::Over, now, room, best_tip(&wish))))
 }
 
 /// For the marks beside the rows: all that is chosen together does not fit.
@@ -297,8 +436,8 @@ mod tests {
     use super::*;
 
     fn runs() -> [Wish; 4] {
-        let small = Wish { out: (1920, 1080), part: 0.5813, series_s: true, rays: true, reconstruction: false, generated: 0, sharper: false, coarser: 0, farther: 0.0, hdr: false };
-        let large = Wish { out: (3840, 2160), part: 2.0 / 3.0, series_s: false, rays: true, reconstruction: true, generated: 1, sharper: true, coarser: 0, farther: 1.0, hdr: false };
+        let small = Wish { out: (1920, 1080), part: 0.5813, series_s: true, rays: true, reconstruction: false, generated: 0, sharper: false, coarser: 0, farther: 0.0, hdr: false, upscaled: true };
+        let large = Wish { out: (3840, 2160), part: 2.0 / 3.0, series_s: false, rays: true, reconstruction: true, generated: 1, sharper: true, coarser: 0, farther: 1.0, hdr: false, upscaled: true };
         [small.clone(), Wish { generated: 1, ..small }, large.clone(), Wish { part: 1.0, ..large }]
     }
 
@@ -374,11 +513,70 @@ mod tests {
     }
 
     #[test]
+    fn it_reckons_nat70_and_ultrawide_overflow_logs() {
+        let base = Wish { out: (2560, 1440), part: 2.0 / 3.0, series_s: false, rays: true, reconstruction: false, generated: 0, sharper: false, coarser: 0, farther: 0.0, hdr: false, upscaled: true };
+        let sq = Wish { series_s: true, ..base.clone() };
+        let xp = Wish { part: 0.5, ..base.clone() };
+        let xq_nort = Wish { rays: false, ..base.clone() };
+        let xq = base.clone();
+        let uw_dlaa = Wish { out: (3440, 1440), part: 1.0, ..base.clone() };
+        let uw_qual = Wish { out: (3440, 1440), part: 2.0 / 3.0, ..base };
+        for (wish, [middle, highest]) in [
+            (sq, [6864, 7340]),
+            (xp, [7190, 7746]),
+            (xq_nort, [6858, 7126]),
+            (xq.clone(), [7827, 8188]),
+            (uw_dlaa.clone(), [10363, 11294]),
+        ] {
+            let needs = wish.needs();
+            assert!((middle..=highest + highest / 25).contains(&needs), "{wish:?}: {needs}, {middle} to {highest}");
+        }
+        // RTX 4070 12 GB (10,698 MiB): 1440p Quality X+RT and 3440x1440 Quality X+RT stay completely clean.
+        assert_eq!([fit(xq.needs(), 10_698), fit(uw_qual.needs(), 10_698)], [None; 2]);
+        // 12 GB cards (10,600..11,242 MiB): 3440x1440 DLAA X+RT overflowed in 36 min and now warns Over across 12 GB budgets.
+        assert_eq!([fit(uw_dlaa.needs(), 10_600), fit(uw_dlaa.needs(), 10_936), fit(uw_dlaa.needs(), 11_242)], [Some(Fit::Over); 3]);
+        assert_eq!(best_tip(&uw_dlaa), Some(Tip::Quality));
+        // With the external upscaler off, best_tip does not advise changing the disabled DLSS/FSR4 mode row.
+        assert_eq!(best_tip(&Wish { upscaled: false, ..uw_dlaa.clone() }), Some(Tip::Resolution));
+        // Turning rays off at 3440x1440 DLAA fits 10,936 MiB cleanly.
+        assert_eq!(fit(Wish { rays: false, ..uw_dlaa }.needs(), 10_936), None);
+    }
+
+    #[test]
+    fn best_tip_picks_the_single_biggest_saving() {
+        let [small, _, quality_4k, dlaa_4k] = runs();
+        assert_eq!(best_tip(&dlaa_4k), Some(Tip::Quality));
+        assert_eq!(best_tip(&quality_4k), Some(Tip::Resolution));
+        assert_eq!(best_tip(&small), Some(Tip::Rays));
+        assert_eq!(best_tip(&Wish { rays: false, ..small }), Some(Tip::Textures));
+    }
+
+    #[test]
+    fn best_fg_tip_handles_native_quality_low_textures_and_series_s() {
+        let [small, _, quality_4k, dlaa_4k] = runs();
+        // Native/DLAA and Ultra Quality at 4K both point to Quality; already-Quality at 4K points to Resolution.
+        assert_eq!(best_fg_tip(&dlaa_4k), Some(Tip::Quality));
+        assert_eq!(best_fg_tip(&Wish { part: 0.77, ..dlaa_4k.clone() }), Some(Tip::Quality));
+        assert_eq!(best_fg_tip(&quality_4k), Some(Tip::Resolution));
+        // Already low textures at 1080p without rays suggests Series S on Series X, and omits bogus tips when already on Series S.
+        let low_1080_x = Wish { out: (1920, 1080), part: 2.0 / 3.0, series_s: false, rays: false, reconstruction: false, generated: 1, coarser: 1, ..small.clone() };
+        assert_eq!(best_fg_tip(&low_1080_x), Some(Tip::Console));
+        let low_1080_s = Wish { series_s: true, ..low_1080_x };
+        assert_eq!(best_fg_tip(&low_1080_s), None);
+        // Never recommends turning Frame Generation off while FG is already resting.
+        assert_ne!(best_fg_tip(&Wish { generated: 5, hdr: true, ..low_1080_s }), Some(Tip::FrameGen));
+    }
+
+    #[test]
     fn the_line_says_about_and_has_both_numbers() {
         i18n::initialize(Some("en"));
         for fit in [Fit::Over, Fit::Close] {
-            let line = says(fit, 15_227, 14_992);
-            assert!(line.contains("about 14.9 GB") && line.contains("14.6"), "{line}");
+            let line = says(fit, 15_227, 14_992, Some(Tip::Quality));
+            assert!(line.contains("about 14.9 GB") && line.contains("14.6") && line.contains("Quality"), "{line}");
+        }
+        assert!(i18n::lookup("advice.memory.head").is_some());
+        for tip in [Tip::Quality, Tip::Resolution, Tip::Rays, Tip::Textures, Tip::FrameGen, Tip::Console] {
+            assert!(i18n::lookup(tip.key()).is_some(), "{tip:?}");
         }
     }
 }

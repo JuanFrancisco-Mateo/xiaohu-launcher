@@ -48,6 +48,9 @@ use super::plan::{Plan, Source};
 use super::slow::{self, On};
 use super::{joined, meshtrim, nvidia, rectangles, rootsig, sampler_places, values};
 
+#[path = "parked.rs"]
+mod parked;
+
 /// shaders/quad_mask.hlsl, as its header says how.
 pub const QUAD_MASK_SHADER: &[u8] = include_bytes!("../../shaders/quad_mask.dxil");
 
@@ -520,10 +523,12 @@ impl Pipelines {
         self
     }
 
-    /// For play: one the driver is never done with does not take all of the PC's memory ([`super::filling`]). `ends` ends the game; it hears whether
+    /// For play: one the driver is never done with does not take all of the PC's memory ([`super::filling`]), and one AMD's crashes on does not end the
+    /// game ([`parked`]). `ends` ends the game; it hears whether
     /// the next start will leave that one out. Behind [`Self::without`].
     pub(super) fn guarded(self, ends: fn(bool)) -> Self {
         super::filling::guard(Arc::downgrade(&self.shared), |shared| shared.broken.get(), ends);
+        parked::watch(&self.shared);
         self
     }
 
@@ -743,7 +748,10 @@ impl Drop for Pipelines {
         };
         self.shared.work.notify_all();
         for t in self.threads.drain(..) {
-            let _ = t.join();
+            // (One that stands in the driver never ends.)
+            if !parked::lost_some() {
+                let _ = t.join();
+            }
         }
         for made in left {
             if made.begin() {
@@ -857,14 +865,23 @@ impl Shared {
             Pixel::MaskAlone => stages.push((Stage::Quad, &QUAD_MASK_BINDINGS)),
         }
         let rootsig::Signature { bytes, plan } = rootsig::build(&stages, inputs).map_err(|e| self.wrong(&programs, e))?;
-        let name = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
+        let mut name = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
+        let mut graphics = of.graphics.as_ref().map(|g| self.state_of(g, quad));
+        if let Some(g) = &mut graphics
+            && g.rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+            && not_conservative(of.mesh, card::radeon(), crate::panels::on_wine(), crate::system::ram::on("XIAOHU_NATIVE_RADEON_CABLES"))
+        {
+            g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+            // (Another pipeline than the one with it, which may be kept already.)
+            name = compiled::name(name, b"not conservative");
+        }
         let (signature, plan) = self.signature(bytes, plan)?;
         let rectangles = if of.graphics.as_ref().is_some_and(|g| g.topology == TOPOLOGY_RECTANGLES) { Rectangles::GeometryStage } else { Rectangles::No };
         let lasting = stages.iter().all(|(_, b)| sampler_places::lasting(&b.static_samplers));
         if !lasting && !self.said.swap(true, Ordering::AcqRel) {
             tracing::warn!("PC renderer: {programs}: a sampler that is not in the list; such pipelines are compiled anew in every run");
         }
-        Ok((plan, Recipe { signature, programs, rectangles, graphics: of.graphics.as_ref().map(|g| self.state_of(g, quad)), name, lasting, whole: AtomicBool::new(false), of: None }))
+        Ok((plan, Recipe { signature, programs, rectangles, graphics, name, lasting, whole: AtomicBool::new(false), of: None }))
     }
 
     fn wrong(&self, programs: &Programs, why: impl std::fmt::Display) -> String {
@@ -916,7 +933,9 @@ impl Shared {
                 // SAFETY: this thread's own priority.
                 let _ = unsafe { SetThreadPriority(GetCurrentThread(), if behind { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
             }
+            let at_it = parked::AtIt::with(&made, ahead);
             self.make_one(&made);
+            drop(at_it);
             if ahead {
                 lock(&self.queues).at_ahead -= 1;
                 // (Whoever left the next one to others because too many were at it.)
@@ -961,6 +980,9 @@ impl Shared {
             super::promise::refused();
             std::thread::sleep(Duration::from_millis(wait));
             result = tried();
+            if wait == 1500 && result.as_ref().is_err_and(|why| for_want_of_memory(why)) {
+                super::promise::in_vain();
+            }
         }
         let micros = began.elapsed().as_micros() as u64;
         // (From disk, and the driver at work for long all the same: [`super::finished::loaded`]. Only what a draw waits for.)
@@ -1088,8 +1110,8 @@ struct Programs {
     pair: Option<[Code; 2]>,
 }
 
-/// The pass that notes where breakable glass is see-through, before it is drawn. On AMD's RX 6000 and 9000 cards it brings the driver down or stops the
-/// card for good; on RX 7000 cards it runs. Car windows may look darker without. (From NOTICE#04, GPL-3.0-or-later: VGLALALA.)
+/// The pass that notes where breakable glass is see-through, before it is drawn. On AMD's cards it brings the driver down or stops the card for good: seen
+/// on RX 6000 and 9000. Our classic engine leaves it out on RX 7000 too. Car windows may look darker without. (From NOTICE#04, GPL-3.0-or-later: VGLALALA.)
 const GLASS: u64 = 0xcad3_ecfd_cdcf_2a7d;
 
 /// The same pass for the glass of car lamps. With it the lamps sparkle on Radeons; the glass itself is drawn by other programs and stays.
@@ -1097,11 +1119,20 @@ const LAMP_GLASS: u64 = 0x3f1c_61d9_54b4_6f31;
 /// A mesh program over which RX 9000 cards were lost. (These two as in our classic engine.)
 const LOSES_RX_9000: u64 = 0x06a8_af4c_9121_76a2;
 
-/// Whether the renderer's card goes without the program `hash`. `rx_9000`: it is one of those for sure. (The last two are AMD's own driver's, which
-/// there is under Windows alone.)
+/// The mesh program of cables. The engine asks for conservative rasterization in one of its pipelines, and RX 7000 cards are lost in its draws.
+const CABLES: u64 = 0x38ad_582f_523f_d7cf;
+
+/// Whether the pipelines of mesh program `mesh` are made without the conservative rasterization the engine asks for. Cables far away get a little thinner.
+/// (As in our classic engine; AMD's own driver, under Windows. `asked`: `XIAOHU_NATIVE_RADEON_CABLES`, `0`: as the engine asks.)
+fn not_conservative(mesh: Option<u64>, card: Option<Radeon>, wine: bool, asked: bool) -> bool {
+    asked && !wine && card == Some(Radeon::Rdna3) && mesh == Some(CABLES)
+}
+
+/// Whether the renderer's card goes without the program `hash`. `rx_9000`: it is one of those for sure. (Under Windows AMD's own driver has trouble with
+/// all three; under Wine there is another, and there the glass alone, which RX 7000 cards draw.)
 fn left_out(hash: u64, card: Option<Radeon>, rx_9000: bool, wine: bool) -> bool {
     match hash {
-        GLASS => matches!(card, Some(Radeon::Rdna2 | Radeon::Later)),
+        GLASS => card.is_some() && (!wine || card != Some(Radeon::Rdna3)),
         LAMP_GLASS => card.is_some() && !wine,
         LOSES_RX_9000 => rx_9000 && !wine,
         _ => false,
@@ -1298,6 +1329,7 @@ impl Recipe {
             if self.lasting && broken.is_some_and(|b| b.has(name)) {
                 return Err(format!("this driver's compiler crashes on it, so it is left out ({name:032x})"));
             }
+            parked::hands(name);
             let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
             if let Some(blob) = compiled.get(name) {
                 if let Ok(state) = self.make_of(device, &first, pixel.as_deref(), Some(&blob)) {
@@ -1329,7 +1361,8 @@ impl Recipe {
     /// The driver refused pipeline `name`, made of these codes. Where there is something else that binds the same, that is taken from now on: the two
     /// programs as they are without a pair's, the usual one beside ours, or the plain form. With this card, driver and build of Direct3D, for the list is of
     /// those. And a form for this card goes on it in any case: what stands behind that is a pipeline of its own ([`Shared::usual_for`]). A usual one
-    /// that has nothing behind it does not: it may have been refused for something that is not there the next time, and every card runs it.
+    /// that has nothing behind it does not: it may have been refused for something that is not there the next time, and every card runs it. (AMD's driver
+    /// alone is not asked for such a one again: each start would, and each draw of the game's that wants it.)
     fn refused(&self, device: &ID3D12Device2, pack: &Pack, broken: Option<&Broken>, (first, pixel, name): (&Code, Option<&Taken>, Name), why: &str) {
         let of = &self.programs.first;
         let ours = self.holds_ours(first, pixel.map(|p| &**p));
@@ -1339,7 +1372,8 @@ impl Recipe {
             None if pack.usual_instead(of.hash, of.stage, first).is_some() => Some("its usual form"),
             None => (!of.own && pack.plain(of.hash, of.stage).is_some()).then_some("its plain form"),
         };
-        if instead.is_none() && !ours {
+        let alone = instead.is_none() && !ours;
+        if alone && !(super::filling::amds_compiler() && !for_want_of_memory(why)) {
             return;
         }
         // SAFETY: a plain query. (A device that is gone refuses everything.)
@@ -1348,6 +1382,13 @@ impl Recipe {
         let codes = [Some(first), pixel.and_then(|p| if let Taken::Of(code) = p { Some(code) } else { None })];
         if codes.iter().flatten().any(|code| pack.came_to_harm(code)) {
             return codes.iter().flatten().for_each(|code| pack.look_at(code));
+        }
+        if alone {
+            if !broken.has(name) {
+                tracing::warn!("PC renderer: the driver refuses {} ({why}), and is not asked again ({name:032x})", self.programs);
+                broken.add_refused(name, &self.programs.to_string(), why);
+            }
+            return;
         }
         broken.add(name, &format!("{}{}", self.programs, if ours { nvidia::IN_THIS_FORM } else { "" }));
         match instead {
@@ -1447,6 +1488,7 @@ impl Recipe {
 
     fn wrong(&self, pack: &Pack, why: &str) -> String {
         self.programs.look(pack);
+        super::record::refused(&self.programs, why);
         format!("{}: {why}", self.programs)
     }
 
@@ -1747,9 +1789,18 @@ pub(crate) mod tests {
     #[test]
     fn some_of_amds_cards_go_without_the_pass_for_glass() {
         let of = |hash| [Some(Radeon::Rdna2), Some(Radeon::Later), Some(Radeon::Rdna3), None].map(|card| left_out(hash, card, false, false));
-        assert_eq!((of(GLASS), of(LAMP_GLASS), of(GLASS + 1)), ([true, true, false, false], [true, true, true, false], [false; 4]));
+        assert_eq!((of(GLASS), of(LAMP_GLASS), of(GLASS + 1)), ([true, true, true, false], [true, true, true, false], [false; 4]));
         assert_eq!([false, true].map(|rx_9000| left_out(LOSES_RX_9000, Some(Radeon::Later), rx_9000, false)), [false, true]);
         assert_eq!([GLASS, LAMP_GLASS, LOSES_RX_9000].map(|hash| left_out(hash, Some(Radeon::Later), true, true)), [true, false, false]);
+        assert_eq!([Some(Radeon::Rdna2), Some(Radeon::Rdna3), None].map(|card| left_out(GLASS, card, false, true)), [true, false, false]);
+    }
+
+    #[test]
+    fn cables_are_not_conservative_on_an_rx_7000() {
+        let cards = [Some(Radeon::Rdna2), Some(Radeon::Rdna3), Some(Radeon::Later), None];
+        assert_eq!(cards.map(|card| not_conservative(Some(CABLES), card, false, true)), [false, true, false, false]);
+        let rx_7000 = |mesh, wine, asked| not_conservative(mesh, Some(Radeon::Rdna3), wine, asked);
+        assert!(!rx_7000(Some(CABLES + 1), false, true) && !rx_7000(None, false, true) && !rx_7000(Some(CABLES), true, true) && !rx_7000(Some(CABLES), false, false));
     }
 
     #[test]

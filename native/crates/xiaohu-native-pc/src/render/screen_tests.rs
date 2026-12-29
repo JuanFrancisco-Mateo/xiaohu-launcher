@@ -624,7 +624,7 @@ fn the_picture_is_cooler_or_warmer_under_the_interface() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
-/// Dark parts get lighter and bright ones do not, nor does the interface, nor anything on a screen in HDR.
+/// Dark parts get lighter and bright ones do not, nor does the interface; in HDR dark pixels lift while black and >= 40 nits stay unchanged.
 #[test]
 fn dark_parts_of_the_picture_are_lifted() {
     let Some(gpu) = Gpu::get() else { return };
@@ -645,7 +645,18 @@ fn dark_parts_of_the_picture_are_lifted() {
     plain.wanted = || PLAIN;
     let ten_bits = DXGI_FORMAT_R10G10B10A2_UNORM;
     let [bright, want] = [&mut pass, &mut plain].map(|p| drawn(&gpu, p, SIZE, ten_bits, 100.0, &under, false, None));
-    assert_eq!(bright.rows, want.rows);
+    let chan = |word: u32| word & 0x3ff;
+    // Pure black stays pure black; dark non-zero HDR pixels lift; bright pixels (x=12: (192/255)^2.2 * 100 ~ 53.5 nits >= 40 nits) stay unchanged.
+    assert_eq!(at(&bright, 0, 2), at(&want, 0, 2), "black stays black in HDR");
+    assert!(
+        (1..6).any(|x| chan(at(&bright, x, 2)) > chan(at(&want, x, 2))),
+        "dark HDR pixels are lifted"
+    );
+    assert_eq!(
+        chan(at(&bright, 12, 2)),
+        chan(at(&want, 12, 2)),
+        "bright HDR pixels stay unchanged"
+    );
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
@@ -754,7 +765,7 @@ fn a_library_makes_pictures_between_those_of_a_window() {
         fsr::install(&gpu.device);
         generate::ask_generator(Some(2));
     } else if intels {
-        xess::install();
+        xess::install(&gpu.device);
         generate::ask_generator(Some(5));
     } else {
         println!("{:?}", dlss::prepare(&gpu.device, &nvidia_files::folders()));
@@ -1109,9 +1120,14 @@ fn the_game_ends_when_the_device_is_gone() {
     }
     let device = device.unwrap();
     ends_if_gone(&device, "a test's failure");
+    let mut air = Air::new(&device).unwrap();
+    assert!(crate::render::crash::here().is_ok());
     println!("there: goes on");
     // SAFETY: a device of this process alone, which has no other use for it.
     unsafe { device.cast::<ID3D12Device5>().unwrap().RemoveDevice() };
+    // (No list is begun for a present, and no library is called: `stops` is what the thread says that finds the card gone.)
+    crate::render::crash::stops();
+    assert_eq!((air.open(&device).err().as_deref(), crate::render::crash::here()), (Some("the card is gone"), Err("the card is gone".into())));
     ends_if_gone(&device, "a test's failure");
     println!("gone: goes on");
 }
@@ -1140,4 +1156,48 @@ fn a_bright_picture_keeps_what_is_above_white() {
     assert!((brightest(&shot(3_400)) - 4.0).abs() < 0.1, "{}", brightest(&shot(3_400)));
     assert_eq!(brightest(&shot(1)), 1.0);
     assert_eq!(brightest(&Shot { white: 0.0, ..shot(3_400) }), 1.0);
+}
+
+#[test]
+fn async_capture_is_off_by_default_and_converts_rows_in_one_pass() {
+    if std::env::var_os("XIAOHU_NATIVE_PC_CAPTURE_ASYNC").is_none() {
+        assert!(!capture_async());
+    }
+    // Two rows of 2 pixels with 256-byte row pitch and an unpadded last row (as D3D12 readbacks are).
+    let mut rows = vec![0u8; 256 + 8];
+    rows[0..8].copy_from_slice(&[10, 20, 30, 255, 40, 50, 60, 255]);
+    rows[256..264].copy_from_slice(&[70, 80, 90, 255, 100, 110, 120, 255]);
+    assert_eq!(
+        rgb_from_rows([2, 2], DXGI_FORMAT_R8G8B8A8_UNORM, 256, 0.0, &rows),
+        Some(vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
+    );
+    assert_eq!(
+        rgb_from_rows([2, 2], DXGI_FORMAT_B8G8R8A8_UNORM, 256, 0.0, &rows),
+        Some(vec![30, 20, 10, 60, 50, 40, 90, 80, 70, 120, 110, 100])
+    );
+    // 10-bit SDR and HDR (white = 100 nits) match legacy plain() + RGB packing byte-for-byte.
+    let w0: u32 = 1023 | (512 << 10) | (0 << 20);
+    let w1: u32 = 0 | (1023 << 10) | (256 << 20);
+    let hdr_rows: Vec<u8> = [w0, w1].into_iter().flat_map(u32::to_le_bytes).collect();
+    for white in [0.0f32, 100.0f32] {
+        let legacy: Vec<u8> = plain(&Shot { size: [2, 1], format: DXGI_FORMAT_R10G10B10A2_UNORM, pitch: 8, rows: hdr_rows.clone(), white })
+            .unwrap()
+            .chunks_exact(4)
+            .flat_map(|t| [t[0], t[1], t[2]])
+            .collect();
+        assert_eq!(rgb_from_rows([2, 1], DXGI_FORMAT_R10G10B10A2_UNORM, 8, white, &hdr_rows), Some(legacy));
+    }
+    assert_eq!(rgb_from_rows([2, 2], DXGI_FORMAT_R8G8B8A8_UNORM, 256, 0.0, &rows[..256]), None);
+    assert_eq!(rgb_from_rows([2, 1], DXGI_FORMAT_R16G16B16A16_FLOAT, 16, 0.0, &rows), None);
+    assert_eq!(rgb_from_rows([2, 1], DXGI_FORMAT_R8G8B8A8_UNORM, 4, 0.0, &rows), None);
+}
+
+#[test]
+fn async_capture_bounds_in_flight_slots() {
+    let s1 = AsyncShotSlot::try_take().expect("first slot");
+    let s2 = AsyncShotSlot::try_take().expect("second slot");
+    assert!(AsyncShotSlot::try_take().is_none(), "third request falls back to sync");
+    drop(s1);
+    let s3 = AsyncShotSlot::try_take().expect("slot freed");
+    drop((s2, s3));
 }

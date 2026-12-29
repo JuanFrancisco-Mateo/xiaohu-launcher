@@ -200,7 +200,7 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.graphics_preset.label",
         label_fallback: "Graphics preset",
         about_key: "setting.graphics_preset.about",
-        about_fallback: "Which of the game's own presets it starts with. Series S is the one of the console, as before (or Series X's, if you start as that). Low is a lighter one: simpler light, grass, fog and distance, for about 4 % more fps (measured on an RTX 4070). Settings you chose yourself still count. Takes effect after a restart.",
+        about_fallback: "Which of the game's own presets it starts with. Series S is the one of the console, as before (or Series X's, if you start as that). Low is a lighter one: simpler light, grass, fog and distance, for about 4 % more fps (measured on an RTX 4070). Choosing Low uses its picture settings for that run; your own F1 choices stay saved for Series S. Takes effect after a restart.",
         choices: &[("series_s", "", "Series S"), ("low", "0x7c3f7b63", "low")],
         default_idx: 0,
         live: false,
@@ -218,6 +218,40 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         default_idx: 0,
         live: false,
         is_toggle: true,
+    },
+    ExtraDef {
+        key: "console",
+        victory_var: "XIAOHU_CONSOLE",
+        xiaohu_var: Some("VICTORY_CONSOLE"),
+        label_key: "setting.console.label",
+        label_fallback: "Console",
+        about_key: "setting.console.about",
+        about_fallback: "The console model the title sees: Default follows the chosen mode; Series S is the lighter 1080p one with smaller memory pools and less drawn; Series X is the 1440p one. Takes effect after a restart.",
+        choices: &[
+            ("default", "", "Default (as the mode has it)"),
+            ("series_s", "series-s", "Series S"),
+            ("series_x", "series-x", "Series X"),
+        ],
+        default_idx: 0,
+        live: false,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "ram_profile",
+        victory_var: "XIAOHU_RAM16_PROFILE",
+        xiaohu_var: Some("VICTORY_RAM16_PROFILE"),
+        label_key: "setting.ram_profile.label",
+        label_fallback: "16 GB RAM profile",
+        about_key: "setting.ram_profile.about",
+        about_fallback: "For a PC with 16 GB of RAM: Default follows the chosen mode; On uses Series S 1080p, frame generation off and lower memory caps in Classic (as PLAY_16GB.cmd and Mode 16 do), and soft RAM trimming in Native. Takes effect after a restart.",
+        choices: &[
+            ("default", "", "Default (as the mode has it)"),
+            ("off", "0", "off"),
+            ("on", "1", "on"),
+        ],
+        default_idx: 0,
+        live: false,
+        is_toggle: false,
     },
     ExtraDef {
         key: "radeon_fast",
@@ -1185,7 +1219,12 @@ impl ExtraOpt {
         if self.def.key == "ray_tracing" {
             return ray_tracing_display(idx, xiaohu_gpu::hwrt_policy::decision().card_default_on);
         }
-        let (_, _, disp) = self.def.choices[idx.min(self.def.choices.len() - 1)];
+        let (ini_val, _, disp) = self.def.choices[idx.min(self.def.choices.len() - 1)];
+        if ini_val == "default" && matches!(self.def.key, "console" | "ram_profile") {
+            let def = title_case_choice(xiaohu_core::i18n::text("menu.value.default"));
+            let by_mode = xiaohu_core::i18n::text("launcher.mode.fg_default");
+            return format!("{def} ({by_mode})");
+        }
         let text = match extra_choice_label_key(disp) {
             Some(k @ ("look.display.automatic" | "look.display.windowed" | "look.display.borderless")) => {
                 xiaohu_core::i18n::text(k).to_owned()
@@ -1377,6 +1416,22 @@ fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
         return match t.to_ascii_lowercase().as_str() {
             "" | "default" | "series_s" | "series s" => Some(0),
             _ => (crate::title_presets::parse_key(t) == Some(crate::title_presets::LOW)).then_some(1),
+        };
+    }
+    if def.key == "console" {
+        return match t.to_ascii_lowercase().as_str() {
+            "" | "default" => Some(0),
+            "series_s" | "series-s" | "series s" => Some(1),
+            "series_x" | "series-x" | "series x" => Some(2),
+            _ => None,
+        };
+    }
+    if def.key == "ram_profile" {
+        return match t.to_ascii_lowercase().as_str() {
+            "" | "default" | "auto" => Some(0),
+            "0" | "off" | "false" | "no" => Some(1),
+            "1" | "on" | "true" | "yes" => Some(2),
+            _ => None,
         };
     }
     if SWITCH_ROWS.contains(&def.key) {
@@ -1773,12 +1828,19 @@ pub(super) fn sync_victory_for_extra(
     victory_val: &str,
 ) -> std::io::Result<PathBuf> {
     let read_keys = schema::extra_read_keys(def);
-    let aliases: Vec<&str> = read_keys
+    let mut aliases: Vec<&str> = read_keys
         .iter()
         .map(String::as_str)
         .filter(|k| !k.eq_ignore_ascii_case(def.victory_var))
         .collect();
-    file::victory_txt::update_many_clearing_aliases(&[(def.victory_var, victory_val)], &aliases)
+    let mut pairs: Vec<(&str, &str)> = vec![(def.victory_var, victory_val)];
+    if def.key == "graphics_preset" {
+        // As the launcher writes it: a preset of the game also asks for its own
+        // picture settings in place of the player's, and clears the old alias.
+        pairs.push(("XIAOHU_PRESET_SETTINGS", if victory_val.is_empty() { "" } else { "1" }));
+        aliases.push("VICTORY_PRESET_SETTINGS");
+    }
+    file::victory_txt::update_many_clearing_aliases(&pairs, &aliases)
 }
 
 /// Maps a `XIAOHU_*` environment variable name to its backwards-compatible
@@ -3221,6 +3283,10 @@ fn resolve_extra_from_victory_and_env(
         .iter()
         .filter(|k| k.starts_with("XIAOHU_"))
         .chain(read_keys.iter().filter(|k| !k.starts_with("XIAOHU_")))
+        // play-foxhound.ps1 always puts VICTORY_MENU_CONSOLE in the process env for the
+        // mode; leave the row at Default (as the mode has it) unless saved in the file
+        // or set via XIAOHU_CONSOLE / VICTORY_CONSOLE.
+        .filter(|k| !(def.key == "console" && k.eq_ignore_ascii_case("VICTORY_MENU_CONSOLE")))
         .find_map(|k| {
             let val = env_lookup(k)?;
             if val.trim().is_empty() {
@@ -4025,7 +4091,14 @@ fn scaled_draw_value(key: &str, base: f64, scale: f64) -> f64 {
 /// "Low" has 0.75, and the title's LOD start-up stores 1 over it. Both consoles
 /// have 1, which needs no hold (`None`).
 fn lod_want_value(opts: &[Opt]) -> Option<f64> {
+    lod_want_value_with(opts, crate::title_presets::wins)
+}
+
+fn lod_want_value_with(opts: &[Opt], preset_wins: impl Fn(Target) -> bool) -> Option<f64> {
     let lod = opts.iter().find(|o| matches!(o.def.key, LOD_KEY | "lod_scale"))?;
+    if preset_wins(lod.def.target) {
+        return lod.title.filter(|v| v.is_finite() && *v > 0.0 && *v != 1.0);
+    }
     if let Some(value) = lod.written() {
         return Some(value);
     }
@@ -4039,25 +4112,40 @@ fn lod_want_value(opts: &[Opt]) -> Option<f64> {
 /// preset's distance (the title's own if that is less) where the player has
 /// chosen neither an object detail distance nor a draw scale.
 fn lod_want_now(s: &State) -> Option<f64> {
+    lod_want_now_with(s, crate::title_presets::wins)
+}
+
+fn lod_want_now_with(s: &State, preset_wins: impl Fn(Target) -> bool) -> Option<f64> {
     if performance_preset_runs(s)
         && draw_scale_value(&s.opts).is_none_or(|v| v == 1.0)
         && let Some(lod) = s.opts.iter().find(|o| o.def.key == LOD_KEY)
         && lod.written().is_none()
+        && !preset_wins(lod.def.target)
         && let Some(title) = lod.title.filter(|v| v.is_finite() && *v > 0.0)
     {
         return Some(title.min(PERFORMANCE_DETAIL_DISTANCE));
     }
-    lod_want_value(&s.opts)
+    lod_want_value_with(&s.opts, preset_wins)
 }
 
 /// Applies draw scale to the title's captured values, leaving explicit raw
-/// settings overrides untouched.
+/// settings overrides and preset-owned picture fields untouched.
 ///
 /// # Safety
 /// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
 unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    // SAFETY: same contract as `apply_draw_scale`.
+    unsafe { apply_draw_scale_with(block, opts, scale, crate::title_presets::wins) };
+}
+
+unsafe fn apply_draw_scale_with(
+    block: *mut u8,
+    opts: &[Opt],
+    scale: Option<f64>,
+    preset_wins: impl Fn(Target) -> bool,
+) {
     for o in opts {
-        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
+        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() || preset_wins(o.def.target) {
             continue;
         }
         let Some(base) = o.title else { continue };
@@ -4468,6 +4556,11 @@ fn effective_title_value(key: &str, v: f64, preserve_jitter: bool, external_upsc
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
+    // SAFETY: same contract as `applying`.
+    unsafe { applying_with(block, crate::title_presets::wins) };
+}
+
+unsafe fn applying_with(block: *mut u8, preset_wins: impl Fn(Target) -> bool) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let performance = performance_preset_runs(s);
@@ -4475,6 +4568,11 @@ pub unsafe fn applying(block: *mut u8) {
         tracing::info!("Performance preset enabled: sun shadows up to medium, low local shadows, object detail distance up to 0.75, low water simulation; explicit settings take priority");
     }
     let first = !s.applied;
+    if first && crate::title_presets::took() && crate::title_presets::settings_win() {
+        tracing::info!(
+            "settings: XIAOHU_PRESET_SETTINGS: the preset's picture settings stand in place of the player's own this run"
+        );
+    }
     let draw_scale = draw_scale_value(&s.opts).filter(|&v| v != 1.0);
     s.applied = true;
     let mut ours = Vec::new();
@@ -4492,8 +4590,12 @@ pub unsafe fn applying(block: *mut u8) {
         if first {
             own.push((o.def.key, o.number(was)));
         }
-        let cap = if performance { performance_cap(o.def.key, was) } else { None };
-        match o.written().or(cap) {
+        // The preset the boot took owns this setting this run: the player's own
+        // choice stays in the files and counts again once the switch is off.
+        let preset_wins_field = preset_wins(o.def.target);
+        let cap = if performance && !preset_wins_field { performance_cap(o.def.key, was) } else { None };
+        let written = if preset_wins_field { None } else { o.written() };
+        match written.or(cap) {
             // (Another screen's limit is on its way: the block still holds the last one's.)
             None if o.def.key == by_screen::ROW && o.queued.is_some() && o.title.is_some() => {}
             None => {
@@ -4501,7 +4603,8 @@ pub unsafe fn applying(block: *mut u8) {
                 // here, not the title's.
                 if first
                     || o.title.is_none()
-                    || !((draw_scale.is_some() || performance) && is_draw_scale_controlled(o.def.key))
+                    || (!preset_wins_field
+                        && !((draw_scale.is_some() || performance) && is_draw_scale_controlled(o.def.key)))
                 {
                     o.title = Some(was);
                 }
@@ -4549,12 +4652,12 @@ pub unsafe fn applying(block: *mut u8) {
     }
     if let Some(scale) = draw_scale {
         // SAFETY: the caller's block is writable and BLOCK_SIZE bytes.
-        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
+        unsafe { apply_draw_scale_with(block, &s.opts, Some(scale), &preset_wins) };
         if first {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
-    lod_want(lod_want_now(s));
+    lod_want(lod_want_now_with(s, &preset_wins));
     if first {
         let mut title_fps = String::new();
         let mut title_sync = String::new();
@@ -4708,6 +4811,9 @@ pub unsafe fn asking(manager: usize) {
                 "draw_scale={}",
                 pick.map_or("default", |i| o.def.choices[i].text)
             ));
+        } else if crate::title_presets::wins(o.def.target) {
+            // The preset owns this picture field this run; the choice stays
+            // saved in the files and counts again once the switch is off.
         } else if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or_else(|| o.unchosen())
         {
@@ -7754,9 +7860,9 @@ mod tests {
     use super::{
         EXTRAS, ExtraOpt, LOD_KEY, LOD_WANT, Opt, Pick, QUEUED, State, TEST_STATE_LOCK,
         FrameMaker, STREAMLINE_MAKES_FRAMES, When,
-        alt_enter_switched_state, apply_draw_scale, applying, asking, display_mode_fixed_by_env,
-        env, env_values, env_with, file, get, legacy_ui_size, lod_governed, lod_hold, lod_say, lod_want_now, lod_want_value,
-        menu, parse, put, render_scale, scaled_draw_value, state,
+        alt_enter_switched_state, apply_draw_scale, apply_draw_scale_with, applying, applying_with, asking, display_mode_fixed_by_env,
+        env, env_values, env_with, file, get, legacy_ui_size, lod_governed, lod_hold, lod_say, lod_want_now, lod_want_now_with,
+        lod_want_value, lod_want_value_with, menu, parse, put, render_scale, scaled_draw_value, state,
     };
 
     // Settings that rebuild the title's renderer wait for the next start on Intel cards alone,
@@ -9232,6 +9338,105 @@ mod tests {
         }
     }
 
+    #[test]
+    fn preset_ownership_skips_draw_scale_and_raw_lod_overrides() {
+        let owns = |t: Target| crate::title_presets::covers(t, true, true, true);
+        let half = draw_scale_opt(Some(draw_scale_choice("50%")));
+        let lod = field_opt(LOD_KEY, Some(lod_choice("2")), Some(0.75));
+        assert_eq!(lod_want_value_with(&[lod, half], owns), Some(0.75));
+
+        let perf_state = preset_state(vec![field_opt(LOD_KEY, None, Some(1.5)), draw_scale_opt(None)], true, true);
+        assert_eq!(lod_want_now_with(&perf_state, owns), Some(1.5));
+        assert_eq!(lod_want_now_with(&perf_state, |_| false), Some(0.75));
+
+        let lod_b = field_opt(LOD_KEY, None, Some(0.75));
+        let grass_b = field_opt("grass_lod", Some(0), Some(0.75));
+        let cull_b = field_opt("small_cull_threshold", None, Some(0.25));
+        let opts = [lod_b, grass_b, cull_b, draw_scale_opt(Some(draw_scale_choice("50%")))];
+        let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = block.as_mut_ptr().cast::<u8>();
+        // SAFETY: this test owns a BLOCK_SIZE-aligned, writable block.
+        unsafe {
+            put(block, opts[0].def.target, 0.75);
+            put(block, opts[1].def.target, 0.75);
+            put(block, opts[2].def.target, 0.25);
+            apply_draw_scale_with(block, &opts, Some(0.5), owns);
+            assert_eq!(get(block, opts[0].def.target), Some(0.75));
+            assert_eq!(get(block, opts[1].def.target), Some(0.75));
+            assert_eq!(get(block, opts[2].def.target), Some(0.25));
+        }
+    }
+
+    #[test]
+    fn applying_lets_preset_picture_settings_win_and_restores_player_values_when_off() {
+        let _state_lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_want = LOD_WANT.swap(0, Ordering::Relaxed);
+        let pick = |key: &str, text: &str| {
+            setting_by_key(key)
+                .choices
+                .iter()
+                .position(|c| c.text == text)
+                .expect(text)
+        };
+        let make_opts = || {
+            vec![
+                field_opt("water_quality", Some(pick("water_quality", "ultra")), None),
+                field_opt("directional_shadow_quality", Some(pick("directional_shadow_quality", "high")), None),
+                field_opt(LOD_KEY, Some(lod_choice("2")), None),
+                field_opt("grass_lod", Some(pick("grass_lod", "0.25")), None),
+                field_opt("small_cull_threshold", Some(pick("small_cull_threshold", "4")), None),
+                field_opt("gamma", Some(pick("gamma", "20")), None),
+                field_opt("frame_rate", Some(pick("frame_rate", "60")), None),
+                draw_scale_opt(Some(draw_scale_choice("50%"))),
+            ]
+        };
+        let run = |preset_wins: fn(Target) -> bool| {
+            LOD_WANT.store(0, Ordering::Relaxed);
+            *state() = Some(preset_state(make_opts(), true, false));
+            let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let ptr = block.as_mut_ptr().cast::<u8>();
+            // SAFETY: owned BLOCK_SIZE buffer on this thread.
+            let out = unsafe {
+                put(ptr, setting_by_key("water_quality").target, 0.0);
+                put(ptr, setting_by_key("directional_shadow_quality").target, 1.0);
+                put(ptr, setting_by_key(LOD_KEY).target, 0.75);
+                put(ptr, setting_by_key("grass_lod").target, 0.75);
+                put(ptr, setting_by_key("small_cull_threshold").target, 0.25);
+                put(ptr, setting_by_key("gamma").target, 15.0);
+                put(ptr, setting_by_key("frame_rate").target, 30.0);
+                applying_with(ptr, preset_wins);
+                (
+                    get(ptr, setting_by_key("water_quality").target),
+                    get(ptr, setting_by_key("directional_shadow_quality").target),
+                    get(ptr, setting_by_key(LOD_KEY).target),
+                    get(ptr, setting_by_key("grass_lod").target),
+                    get(ptr, setting_by_key("small_cull_threshold").target),
+                    get(ptr, setting_by_key("gamma").target),
+                    get(ptr, setting_by_key("frame_rate").target),
+                    f32::from_bits(LOD_WANT.load(Ordering::Relaxed)),
+                )
+            };
+            let _ = state().take();
+            out
+        };
+        // Series S + Low (kept_sun=true): preset owns picture fields; sun shadows, KEPT (gamma) and video (frame_rate) stay the player's.
+        assert_eq!(
+            run(|t| crate::title_presets::covers(t, true, true, true)),
+            (Some(0.0), Some(2.0), Some(0.75), Some(0.75), Some(0.25), Some(20.0), Some(60.0), 0.75)
+        );
+        // Series X + Low (kept_sun=false): preset owns sun shadows too.
+        assert_eq!(
+            run(|t| crate::title_presets::covers(t, true, true, false)),
+            (Some(0.0), Some(1.0), Some(0.75), Some(0.75), Some(0.25), Some(20.0), Some(60.0), 0.75)
+        );
+        // Switch off (leaving the preset): every saved player choice takes effect again.
+        assert_eq!(
+            run(|_| false),
+            (Some(3.0), Some(2.0), Some(2.0), Some(0.25), Some(4.0), Some(20.0), Some(60.0), 2.0)
+        );
+        LOD_WANT.store(saved_want, Ordering::Relaxed);
+    }
+
     /// A state of these options with the Performance preset on or off.
     fn preset_state(opts: Vec<Opt>, performance: bool, applied: bool) -> State {
         let def = EXTRAS.iter().find(|e| e.key == "performance_preset").expect("the preset's row");
@@ -10233,7 +10438,7 @@ mod menu_audit_tests {
     fn every_row_that_needs_a_line_has_a_word_for_each_choice() {
         let rows: Vec<&ExtraDef> =
             EXTRAS.iter().filter(|def| !def.live && !READ_FROM_THE_INI.contains(&def.key)).collect();
-        assert_eq!(rows.len(), 22, "a new restart row: does its switch read settings.ini, or the environment alone?");
+        assert_eq!(rows.len(), 24, "a new restart row: does its switch read settings.ini, or the environment alone?");
         for def in rows {
             for (idx, choice) in def.choices.iter().enumerate() {
                 assert!(idx == def.default_idx || !choice.1.is_empty(), "{} = {}", def.key, choice.0);
@@ -10395,5 +10600,56 @@ mod menu_audit_tests {
         };
         let counts = [shown(false, 2), shown(true, 1), shown(true, 2)];
         assert_eq!(counts, [0, 1, 1]);
+    }
+
+    #[test]
+    fn console_and_ram_profile_default_to_mode_and_ignore_launcher_env_console() {
+        let _guard = test_globals();
+        let home = xiaohu_core::test_home::TestHome::new("console-ram-profile");
+        let console = EXTRAS.iter().find(|e| e.key == "console").unwrap();
+        let ram = EXTRAS.iter().find(|e| e.key == "ram_profile").unwrap();
+
+        assert_eq!(parse_extra(console, ""), Some(0));
+        assert_eq!(parse_extra(console, "default"), Some(0));
+        assert_eq!(parse_extra(console, "series-s"), Some(1));
+        assert_eq!(parse_extra(console, "series_s"), Some(1));
+        assert_eq!(parse_extra(console, "Series X"), Some(2));
+        assert_eq!(parse_extra(console, "ps5"), None);
+
+        assert_eq!(parse_extra(ram, ""), Some(0));
+        assert_eq!(parse_extra(ram, "default"), Some(0));
+        assert_eq!(parse_extra(ram, "0"), Some(1));
+        assert_eq!(parse_extra(ram, "off"), Some(1));
+        assert_eq!(parse_extra(ram, "1"), Some(2));
+        assert_eq!(parse_extra(ram, "true"), Some(2));
+        assert_eq!(parse_extra(ram, "maybe"), None);
+
+        // Launcher-set VICTORY_MENU_CONSOLE in process env leaves Console at Default (as the mode has it).
+        assert_eq!(
+            resolve_extra_from_victory_and_env(console, &[], &|k| {
+                (k == "VICTORY_MENU_CONSOLE").then(|| "series-s".to_owned())
+            }),
+            None
+        );
+        // Saved VICTORY_MENU_CONSOLE in victory-settings.txt is still read.
+        let from_file = vec![("VICTORY_MENU_CONSOLE".to_owned(), "series-s".to_owned())];
+        assert_eq!(
+            resolve_extra_from_victory_and_env(console, &from_file, &|_| None),
+            Some((1, Source::VictorySettings))
+        );
+        // Saving to default writes an empty XIAOHU_CONSOLE= and clears stale aliases.
+        std::fs::write(
+            home.victory_settings(),
+            "VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_CONSOLE=series-s\r\nVICTORY_RAM16_PROFILE=1\r\n",
+        )
+        .unwrap();
+        sync_victory_for_extra(console, "").unwrap();
+        sync_victory_for_extra(ram, "1").unwrap();
+        let text = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(text.contains("XIAOHU_CONSOLE=\r\n"), "{text:?}");
+        assert!(text.contains("VICTORY_CONSOLE=\r\n"), "{text:?}");
+        assert!(text.contains("VICTORY_MENU_CONSOLE=\r\n"), "{text:?}");
+        assert!(text.contains("XIAOHU_RAM16_PROFILE=1\r\n"), "{text:?}");
+        assert!(text.contains("VICTORY_RAM16_PROFILE=\r\n"), "{text:?}");
     }
 }

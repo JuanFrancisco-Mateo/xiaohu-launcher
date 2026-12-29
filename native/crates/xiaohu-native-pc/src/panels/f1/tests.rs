@@ -101,6 +101,30 @@ fn the_frame_generator_by_itself_is_named() {
     assert_eq!(opt("frame_generation").def.target.layer_default(), Some("off"));
 }
 
+#[test]
+fn xess_choice_in_f1_follows_files_and_sm64_and_explains_when_missing() {
+    let def = SETTINGS.iter().find(|def| def.key == "frame_generator").unwrap();
+    let xess_idx = def.choices.iter().position(|c| c.text == "xess").expect("xess choice");
+    let opt = |wanted| Opt { def, wanted, running: None, title: None, classic: None, env: None, ready: true };
+    // Not ready and not saved: XeSS is hidden from the list.
+    let hidden = look::opt_picks(&opt(None), false);
+    assert!(!hidden.contains(&Some(xess_idx)));
+    assert_eq!(hidden.len(), def.choices.len());
+    // Ready (files present + SM 6.4+): XeSS is offered.
+    let offered = look::opt_picks(&opt(None), true);
+    assert!(offered.contains(&Some(xess_idx)));
+    assert_eq!(offered.len(), def.choices.len() + 1);
+    // Saved in settings.ini while files are missing: still shown so the player can see and change it.
+    assert!(look::opt_picks(&opt(Some(xess_idx)), false).contains(&Some(xess_idx)));
+    // Plain-words note when missing, suppressed if already offered or already stated in status.
+    let missing = "Intel's XeSS frame generation files (libxess_fg.dll and libxell.dll) are missing. Run Get-Intel-XeSS.cmd in the Xiaohu folder to fetch them from Intel.";
+    let note = look::xess_missing_note("frame_generator", Err(missing.into()), "Frame generation is off").unwrap();
+    assert!(note.contains("libxess_fg.dll") && note.contains("Get-Intel-XeSS.cmd"), "{note}");
+    assert_eq!(look::xess_missing_note("frame_generator", Err(missing.into()), &format!("No frame generation: XeSS: {missing}")), None);
+    assert_eq!(look::xess_missing_note("frame_generator", Ok(()), ""), None);
+    assert_eq!(look::xess_missing_note("upscaler", Err(missing.into()), ""), None);
+}
+
 /// (Part of the test below: the menu is open.)
 fn words_of_an_input_method_reach_the_search(panels: &mut crate::panels::Panels) {
     use crate::panels::Event;
@@ -116,6 +140,7 @@ fn words_of_an_input_method_reach_the_search(panels: &mut crate::panels::Panels)
     let box_has = || look::searched(state().as_ref().unwrap());
     let found = || look::found(state().as_ref().unwrap());
 
+    let _words = crate::panels::WORDS.write().unwrap_or_else(|e| e.into_inner());
     speak("zh-CN");
     let name = menu::setting_label(&SETTINGS[option("crowd_density")]).to_owned();
     assert!(!name.is_ascii(), "{name}");
@@ -385,6 +410,23 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     extra::set(state().as_mut().unwrap(), switch, 0);
     base::begin::rows(&file);
     assert!(crate::settings::f7_counts());
+    // Keeping frame generation when the card's memory is full: off by default, live and persisted across starts.
+    if std::env::var_os("XIAOHU_NATIVE_FG_KEEP_FULL").is_none() {
+        let keep_fg = extra::start("fg_keep_full").unwrap();
+        assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(keep_fg)).is_none());
+        assert!(!crate::render::generate::is_kept_when_full());
+        extra::set(state().as_mut().unwrap(), keep_fg, 1);
+        assert!(crate::render::generate::is_kept_when_full() && menus().contains("fg_keep_full = 1"), "{}", menus());
+        crate::render::generate::keep_when_full(false);
+        base::begin::rows(&file);
+        assert!(crate::render::generate::is_kept_when_full());
+        extra::set(state().as_mut().unwrap(), keep_fg, 0);
+        base::begin::rows(&file);
+        assert!(!crate::render::generate::is_kept_when_full());
+    }
+    for key in ["advice.fg_memory.head", "advice.fg_memory.rests", "look.start.fg_keep_full.label", "look.start.fg_keep_full.about"] {
+        assert!(i18n::lookup(key).is_some(), "{key}");
+    }
     // The language of its texts is chosen in it, and kept.
     let language = option("language");
     let german = SETTINGS[language].choices.iter().position(|c| c.text == "de");

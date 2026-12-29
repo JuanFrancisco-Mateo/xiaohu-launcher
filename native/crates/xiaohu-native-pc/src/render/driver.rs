@@ -21,7 +21,7 @@ use windows::Win32::Foundation::{CloseHandle, FILETIME};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
 use windows::core::Interface;
 
 use crate::d3d::err;
@@ -162,6 +162,75 @@ pub(super) fn files() -> Vec<String> {
         at = end;
     }
     all.into_iter().collect()
+}
+
+/// AMD's driver under Windows gives Windows next to nothing (45 KB for all of the game's pipelines, measured on an RX 7900 XT). The finished code is in files of
+/// its own, `<the program's name, the card, the driver>.<number>.parc`: each process writes one, and reads all there are when it first has to do with the compiler.
+/// (It does not keep them mapped, so [`files`] does not find them: they are known by their folder and their times.)
+const OF_AMDS: &str = r"AMD\DxcCache";
+/// Less than this in them is as good as nothing. (A few hundred pipelines are 16 MiB.)
+const NEW: u64 = 1 << 20;
+
+/// When this process began, as the times of files are counted. (Not known: later than any file.)
+fn begun() -> u64 {
+    let [mut made, mut gone, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: a plain question about this process.
+    let asked = unsafe { GetProcessTimes(GetCurrentProcess(), &mut made, &mut gone, &mut kernel, &mut user) };
+    asked.map_or(u64::MAX, |()| u64::from(made.dwHighDateTime) << 32 | u64::from(made.dwLowDateTime))
+}
+
+/// Those of AMD's files that were made (`made`) or else written in at `since` or later: how long each is, and when it was written in last.
+fn of_amds(local: &Path, since: u64, made: bool) -> Vec<(u64, u64)> {
+    let mut all = Vec::new();
+    for file in std::fs::read_dir(local.join(OF_AMDS)).into_iter().flatten().flatten().map(|file| file.path()) {
+        // (Asked of the file itself: what the folder says of one that is open may be old.)
+        if file.extension().is_some_and(|e| e == "parc")
+            && let Ok(is) = std::fs::metadata(&file)
+            && (if made { is.creation_time() } else { is.last_write_time() }) >= since
+        {
+            all.push((is.len(), is.last_write_time()));
+        }
+    }
+    all
+}
+
+/// Whether AMD's driver has made its files for this process only now, and nothing is in them yet. It does that some time after it was woken; more than three
+/// seconds nobody waits for it.
+pub(super) fn are_new() -> bool {
+    let (began, since) = (Instant::now(), begun());
+    loop {
+        if let Some(new) = locals().iter().find_map(|local| are_new_in(local, since)) {
+            return new;
+        }
+        if began.elapsed() >= Duration::from_secs(3) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// None: it has made none since then.
+fn are_new_in(local: &Path, since: u64) -> Option<bool> {
+    let made = of_amds(local, since, true);
+    (!made.is_empty()).then(|| made.iter().map(|(bytes, _)| bytes).sum::<u64>() < NEW)
+}
+
+/// Waits until AMD's driver has written what it has: the files it wrote in since this process began stay as they are for `STILL`. No longer than `MOST`:
+/// whoever started this process does not wait for ever either. (It writes on threads of its own, and says nowhere when it is through.)
+pub(super) fn amds_are_written() {
+    const STILL: Duration = Duration::from_secs(3);
+    const MOST: Duration = Duration::from_secs(8);
+    let (locals, since) = (locals(), begun());
+    let look = || -> Vec<(u64, u64)> { locals.iter().flat_map(|local| of_amds(local, since, false)).collect() };
+    let began = Instant::now();
+    let (mut last, mut still) = (look(), Instant::now());
+    while still.elapsed() < STILL && began.elapsed() < MOST {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = look();
+        if now != last {
+            (last, still) = (now, Instant::now());
+        }
+    }
 }
 
 const WINDOWS: &str = r"D3DSCache\";
@@ -363,6 +432,22 @@ mod tests {
         for name in others {
             assert!(local.join(name).exists(), "{name}");
         }
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn files_of_amds_with_nothing_in_them_are_new() {
+        let local = crate::render::compiled::tests::folder("new-files");
+        assert_eq!(are_new_in(&local, 0), None, "there is no such folder");
+        std::fs::create_dir_all(local.join(OF_AMDS)).unwrap();
+        let file = |name: &str, bytes: u64| std::fs::write(local.join(OF_AMDS).join(name), vec![1; bytes as usize]).unwrap();
+        file("e9bc.ebc6.71ef.14e5.txt", 2 * NEW);
+        assert_eq!(are_new_in(&local, 0), None);
+        file("e9bc.ebc6.71ef.14e5.0.parc", 100);
+        assert_eq!((are_new_in(&local, begun()), are_new_in(&local, u64::MAX)), (Some(true), None), "made by this process, and not by one that begins later");
+        file("e9bc.ebc6.71ef.14e5.1.parc", NEW);
+        assert_eq!(are_new_in(&local, 0), Some(false));
+        assert_eq!((of_amds(&local, 0, false).len(), of_amds(&local, u64::MAX, false).len()), (2, 0));
         let _ = std::fs::remove_dir_all(&local);
     }
 
