@@ -1071,6 +1071,28 @@ function Save-Mode([string]$Dir = $script:SettingsDir, [string]$Mode = $script:M
     } catch { Set-Status (Get-SaveFailureText $_ 'Could not save launcher.ini: ') }
 }
 
+# The settings a mode of the Play page stands for. Choosing a mode writes them like any other setting in this window, so the Settings
+# tab and the F1 menu of the game read the same files (one source of truth).
+function Get-ModeSettingChoices([string]$Mode) {
+    $out = [ordered]@{}
+    $out['console'] = if ($Mode -in '3', '5', '7', '16') { 'series_s' } else { 'series_x' }
+    $out['resolution'] = if ($Mode -in '1', '2', '4', '6') { '2560x1440' } else { '1920x1080' }
+    $out['frame_generation'] = if (Test-ModeFrameGen $Mode) { '2x' } else { 'off' }
+    if ($Mode -in '5', '6') { $out['frame_rate'] = 'uncapped' }
+    $out['upscaler_mode'] = if ((Resolve-RenderScale $script:RenderScale) -eq 'high') { 'quality' } else { 'balanced' }
+    return $out
+}
+
+# Writes those rows where the Settings tab writes every other choice (settings.ini and victory-settings.txt).
+function Apply-ModeToSettings([string]$Mode) {
+    if (-not $Mode -or -not $script:F1Model -or $script:ReadOnlyMode) { return }
+    $choices = Get-ModeSettingChoices $Mode
+    foreach ($id in @($choices.Keys)) {
+        $item = $script:F1Model.ItemsById[$id]
+        if ($item) { Invoke-F1SettingChange $item ([string]$choices[$id]) }
+    }
+}
+
 # What PLAY (or Check setup / Preload Shaders) runs: the .cmd, its cmd.exe arguments, and the render scale / flip cover / pipeline cap env values.
 function Get-PlayCommand([string]$Mode, [switch]$Check, [switch]$Preload, [string]$RenderScale = 'medium', [string]$FlipCover = 'on', [string]$PipelineLruCap = 'off', [bool]$PipelineLruCapEligible = $true) {
     $file = if ($Mode -eq '16' -and -not $Preload) { 'PLAY_16GB.cmd' } else { 'PLAY_FRAMEGEN.cmd' }
@@ -15031,7 +15053,7 @@ $ui.GlanceShaderBtn.Add_Click({ $ui.NavSystem.IsChecked = $true; Show-Page 'Syst
 $ui.GlanceRamBtn.Add_Click({ $ui.NavSystem.IsChecked = $true; Show-Page 'System' })
 $ui.GlanceFpsBtn.Add_Click({ $ui.NavReport.IsChecked = $true; Show-Page 'Report' })
 $ui.PlayPcBadgeBtn.Add_Click({ $ui.NavSystem.IsChecked = $true; Show-Page 'System' })
-$ui.PlayRecPillBtn.Add_Click({ if ($script:Recommended) { $script:ModeChangedInSession = $true; Select-Mode $script:Recommended -FromUser; Save-Mode; $ui.RecUse.IsEnabled = $false; Start-ShaderStatusRefresh } })
+$ui.PlayRecPillBtn.Add_Click({ if ($script:Recommended) { $script:ModeChangedInSession = $true; Select-Mode $script:Recommended -FromUser; Save-Mode; Apply-ModeToSettings $script:Mode; $ui.RecUse.IsEnabled = $false; Start-ShaderStatusRefresh } })
 $ui.PlayPrepareBtn.Add_Click({ Show-PrepareShadersDialog })
 $ui.PlayReportQuickBtn.Add_Click({ $ui.NavReport.IsChecked = $true; Show-Page 'Report'; Start-Report })
 $ui.SysRefreshBtn.Add_Click({ Start-Readings })
@@ -15065,6 +15087,7 @@ foreach ($m in $Modes) {
             $script:ModeChangedInSession = $true
             Select-Mode ([string]$s.Tag) -FromUser
             Save-Mode
+            Apply-ModeToSettings $script:Mode
             $ui.RecUse.IsEnabled = $script:Recommended -and $script:Mode -ne $script:Recommended
             Show-WeakCpu
             Start-ShaderStatusRefresh
@@ -15153,7 +15176,7 @@ $ui.PipeLruCapChk.Add_Click({
         Select-PipelineLruCap $choice
         Save-PipelineLruCap
     })
-$ui.RecUse.Add_Click({ if ($script:Recommended) { $script:ModeChangedInSession = $true; Select-Mode $script:Recommended -FromUser; Save-Mode; $ui.RecUse.IsEnabled = $false; Start-ShaderStatusRefresh } })
+$ui.RecUse.Add_Click({ if ($script:Recommended) { $script:ModeChangedInSession = $true; Select-Mode $script:Recommended -FromUser; Save-Mode; Apply-ModeToSettings $script:Mode; $ui.RecUse.IsEnabled = $false; Start-ShaderStatusRefresh } })
 $ui.PlayBtn.Add_Click({ Start-Game })
 $ui.EngineClassic.Add_Checked({ if (-not $script:EngineSyncing) { Set-Engine 'classic' } })
 $ui.EngineNative.Add_Checked({ if (-not $script:EngineSyncing) { Set-Engine 'native' } })
