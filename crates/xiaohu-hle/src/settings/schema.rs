@@ -704,10 +704,22 @@ fn build_extra_spec(
             label_detail_fallback: None,
             label_fallback,
             aliases,
-            writes: vec![WritePair {
-                key: def.victory_var.to_owned(),
-                value: vic_val.to_owned(),
-            }],
+            writes: {
+                let mut writes = vec![WritePair {
+                    key: def.victory_var.to_owned(),
+                    value: vic_val.to_owned(),
+                }];
+                if def.key == "graphics_preset" {
+                    // Choosing a preset of the game also asks for its own picture
+                    // settings to stand in place of the player's; the console's
+                    // own (no key) asks for nothing.
+                    writes.push(WritePair {
+                        key: "XIAOHU_PRESET_SETTINGS".to_owned(),
+                        value: if vic_val.is_empty() { "" } else { "1" }.to_owned(),
+                    });
+                }
+                writes
+            },
             clear_if: Vec::new(),
             match_when: Vec::new(),
         });
@@ -1749,6 +1761,15 @@ mod tests {
         assert_eq!(row.read_keys, vec!["XIAOHU_PRESET_KEY", "VICTORY_PRESET_KEY"]);
         let values: Vec<_> = row.values.iter().map(|v| (v.id.as_str(), v.value.as_str())).collect();
         assert_eq!(values, [("series_s", ""), ("low", "0x7c3f7b63")]);
+        let writes = |id: &str| -> Vec<(&str, &str)> {
+            let v = row.values.iter().find(|v| v.id == id).expect(id);
+            v.writes.iter().map(|w| (w.key.as_str(), w.value.as_str())).collect()
+        };
+        assert_eq!(
+            writes("low"),
+            [("XIAOHU_PRESET_KEY", "0x7c3f7b63"), ("XIAOHU_PRESET_SETTINGS", "1")]
+        );
+        assert_eq!(writes("series_s"), [("XIAOHU_PRESET_KEY", ""), ("XIAOHU_PRESET_SETTINGS", "")]);
         assert!(row.about_fallback.contains("Takes effect after a restart."));
     }
 

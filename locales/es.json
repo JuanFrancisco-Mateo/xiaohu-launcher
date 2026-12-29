@@ -813,7 +813,7 @@
     "setting.gamma.label": "Gamma",
     "setting.global_illumination_quality.about": "Calidad de la iluminación global.",
     "setting.global_illumination_quality.label": "Iluminación global",
-    "setting.graphics_preset.about": "Con cuál de sus propios ajustes predefinidos arranca el juego. Series S es el de la consola, como hasta ahora (o el de Series X, si arrancas así). Bajo es más ligero: luz, hierba, niebla y lejanía más simples, con alrededor de un 4 % más de fps (medido en una RTX 4070). Los ajustes que elegiste tú siguen valiendo. Se aplica tras reiniciar.",
+    "setting.graphics_preset.about": "Con cuál de sus propios ajustes predefinidos arranca el juego. Series S es el de la consola, como hasta ahora (o el de Series X, si arrancas así). Bajo es más ligero: luz, hierba, niebla y lejanía más simples, con alrededor de un 4 % más de fps (medido en una RTX 4070). Los ajustes que elegiste tú siguen valiendo, salvo que XIAOHU_PRESET_SETTINGS=1 pida en su lugar los ajustes de imagen del preset. Se aplica tras reiniciar.",
     "setting.graphics_preset.label": "Ajuste gráfico predefinido",
     "setting.graphics_quality_preset.about": "El número del preset de gráficos del título; no se encontró quién lo lea.",
     "setting.graphics_quality_preset.label": "Preset de calidad gráfica",

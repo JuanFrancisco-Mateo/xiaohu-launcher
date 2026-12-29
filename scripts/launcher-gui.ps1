@@ -1958,7 +1958,7 @@ function Get-SelfTestSchemaFixture {
     "VICTORY_MENU_FPS", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_RES", "VICTORY_MNK",
     "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
     "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
-    "XIAOHU_BRAIN", "XIAOHU_BRAIN_NEURAL", "XIAOHU_SKIP_HIDDEN", "XIAOHU_PHONE_PHOTOS", "XIAOHU_CAMERA_SUITE", "XIAOHU_TUNE", "XIAOHU_FRESH_AUTOSAVE", "XIAOHU_CONSOLE_PACE", "XIAOHU_SAVED_PLACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
+    "XIAOHU_BRAIN", "XIAOHU_BRAIN_NEURAL", "XIAOHU_SKIP_HIDDEN", "XIAOHU_PHONE_PHOTOS", "XIAOHU_CAMERA_SUITE", "XIAOHU_TUNE", "XIAOHU_FRESH_AUTOSAVE", "XIAOHU_CONSOLE_PACE", "XIAOHU_SAVED_PLACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_PRESET_SETTINGS", "XIAOHU_ROAD_AHEAD",
     "XIAOHU_AMBIENT_ROOM_NEAR", "XIAOHU_FG_EVEN_SHOW", "XIAOHU_GI_FRESH", "XIAOHU_GI_HOLD", "XIAOHU_RADEON_FAST", "XIAOHU_RADEON_TEST", "XIAOHU_COLOR_FILTER", "XIAOHU_REFL_RAYS_HIGH", "XIAOHU_SETTING_GRASS_LOD",
     "XIAOHU_SHARP_SHADOWS", "XIAOHU_TEXTURES_FOR_SCREEN",
     "XIAOHU_HDR", "XIAOHU_HDR_MAX_NITS", "XIAOHU_HDR_PAPER_WHITE", "XIAOHU_LOAD_TIP",
@@ -2147,12 +2147,12 @@ function Get-SelfTestSchemaFixture {
       "id": "graphics_preset", "page": "xiaohu", "section": "visual",
       "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
       "label_key": "setting.graphics_preset.label", "label_fallback": "Graphics preset",
-      "about_key": "setting.graphics_preset.about", "about_fallback": "Which of the game's own presets it starts with. Series S is the one of the console, as before (or Series X's, if you start as that). Low is a lighter one: simpler light, grass, fog and distance, for about 4 % more fps (measured on an RTX 4070). Settings you chose yourself still count. Takes effect after a restart.",
+      "about_key": "setting.graphics_preset.about", "about_fallback": "Which of the game's own presets it starts with. Series S is the one of the console, as before (or Series X's, if you start as that). Low is a lighter one: simpler light, grass, fog and distance, for about 4 % more fps (measured on an RTX 4070). Settings you chose yourself still count, unless XIAOHU_PRESET_SETTINGS=1 asks for the preset's own picture settings instead. Takes effect after a restart.",
       "key": "XIAOHU_PRESET_KEY", "read_keys": ["XIAOHU_PRESET_KEY", "VICTORY_PRESET_KEY"],
       "kind": "choice", "default": "series_s", "restart_needed": true,
       "values": [
-        {"id": "series_s", "value": "", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Series S", "aliases": ["", "series_s", "Series S", "default"], "writes": [{"key": "XIAOHU_PRESET_KEY", "value": ""}]},
-        {"id": "low", "value": "0x7c3f7b63", "label_key": "menu.choice.low", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Low", "aliases": ["0x7c3f7b63", "low", "7c3f7b63"], "writes": [{"key": "XIAOHU_PRESET_KEY", "value": "0x7c3f7b63"}]}
+        {"id": "series_s", "value": "", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Series S", "aliases": ["", "series_s", "Series S", "default"], "writes": [{"key": "XIAOHU_PRESET_KEY", "value": ""}, {"key": "XIAOHU_PRESET_SETTINGS", "value": ""}]},
+        {"id": "low", "value": "0x7c3f7b63", "label_key": "menu.choice.low", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Low", "aliases": ["0x7c3f7b63", "low", "7c3f7b63"], "writes": [{"key": "XIAOHU_PRESET_KEY", "value": "0x7c3f7b63"}, {"key": "XIAOHU_PRESET_SETTINGS", "value": "1"}]}
       ]
     },
     {
@@ -5421,11 +5421,11 @@ function Invoke-SelfTestHeadless {
         Apply-F1SettingToEntries $gpItem.Spec 'low' $gpEntries $mGp.Header
         Write-SettingsFile $spIntro $gpEntries
         $mGpLow = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
-        & $check ((@(([IO.File]::ReadAllText($spIntro)) -split "`r`n") -ccontains 'XIAOHU_PRESET_KEY=0x7c3f7b63') -and $mGpLow.ItemsById['graphics_preset'].CurrentId -eq 'low') 'graphics_preset=low writes XIAOHU_PRESET_KEY=0x7c3f7b63 and reads back'
+        & $check ((@(([IO.File]::ReadAllText($spIntro)) -split "`r`n") -ccontains 'XIAOHU_PRESET_KEY=0x7c3f7b63') -and (@(([IO.File]::ReadAllText($spIntro)) -split "`r`n") -ccontains 'XIAOHU_PRESET_SETTINGS=1') -and $mGpLow.ItemsById['graphics_preset'].CurrentId -eq 'low') 'graphics_preset=low writes XIAOHU_PRESET_KEY=0x7c3f7b63 and XIAOHU_PRESET_SETTINGS=1 and reads back'
         Apply-F1SettingToEntries $mGpLow.ItemsById['graphics_preset'].Spec 'series_s' $gpEntries $mGpLow.Header
         Write-SettingsFile $spIntro $gpEntries
         $mGpOwn = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
-        & $check ((@(([IO.File]::ReadAllText($spIntro)) -split "`r`n") -ccontains 'XIAOHU_PRESET_KEY=') -and $mGpOwn.ItemsById['graphics_preset'].CurrentId -eq 'series_s') 'graphics_preset=series_s round-trips via empty XIAOHU_PRESET_KEY='
+        & $check ((@(([IO.File]::ReadAllText($spIntro)) -split "`r`n") -ccontains 'XIAOHU_PRESET_KEY=') -and (@(([IO.File]::ReadAllText($spIntro)) -split "`r`n") -ccontains 'XIAOHU_PRESET_SETTINGS=') -and $mGpOwn.ItemsById['graphics_preset'].CurrentId -eq 'series_s') 'graphics_preset=series_s round-trips via empty XIAOHU_PRESET_KEY= and XIAOHU_PRESET_SETTINGS='
         [IO.File]::WriteAllText($spIntro, "VICTORY_PRESET_KEY=7c3f7b63`r`n", (New-Object Text.UTF8Encoding($false)))
         $mGpHand = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
         & $check ($mGpHand.ItemsById['graphics_preset'].CurrentId -eq 'low') 'VICTORY_PRESET_KEY=7c3f7b63 typed by hand shows as low'

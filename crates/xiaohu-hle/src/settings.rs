@@ -200,7 +200,7 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.graphics_preset.label",
         label_fallback: "Graphics preset",
         about_key: "setting.graphics_preset.about",
-        about_fallback: "Which of the game's own presets it starts with. Series S is the one of the console, as before (or Series X's, if you start as that). Low is a lighter one: simpler light, grass, fog and distance, for about 4 % more fps (measured on an RTX 4070). Settings you chose yourself still count. Takes effect after a restart.",
+        about_fallback: "Which of the game's own presets it starts with. Series S is the one of the console, as before (or Series X's, if you start as that). Low is a lighter one: simpler light, grass, fog and distance, for about 4 % more fps (measured on an RTX 4070). Settings you chose yourself still count, unless XIAOHU_PRESET_SETTINGS=1 asks for the preset's own picture settings instead. Takes effect after a restart.",
         choices: &[("series_s", "", "Series S"), ("low", "0x7c3f7b63", "low")],
         default_idx: 0,
         live: false,
@@ -1778,7 +1778,13 @@ pub(super) fn sync_victory_for_extra(
         .map(String::as_str)
         .filter(|k| !k.eq_ignore_ascii_case(def.victory_var))
         .collect();
-    file::victory_txt::update_many_clearing_aliases(&[(def.victory_var, victory_val)], &aliases)
+    let mut pairs: Vec<(&str, &str)> = vec![(def.victory_var, victory_val)];
+    if def.key == "graphics_preset" {
+        // As the launcher writes it: a preset of the game also asks for its own
+        // picture settings in place of the player's.
+        pairs.push(("XIAOHU_PRESET_SETTINGS", if victory_val.is_empty() { "" } else { "1" }));
+    }
+    file::victory_txt::update_many_clearing_aliases(&pairs, &aliases)
 }
 
 /// Maps a `XIAOHU_*` environment variable name to its backwards-compatible
@@ -4026,7 +4032,7 @@ fn scaled_draw_value(key: &str, base: f64, scale: f64) -> f64 {
 /// have 1, which needs no hold (`None`).
 fn lod_want_value(opts: &[Opt]) -> Option<f64> {
     let lod = opts.iter().find(|o| matches!(o.def.key, LOD_KEY | "lod_scale"))?;
-    if let Some(value) = lod.written() {
+    if let Some(value) = lod.written().filter(|_| !crate::title_presets::wins(lod.def.target)) {
         return Some(value);
     }
     match draw_scale_value(opts).filter(|&s| s != 1.0) {
@@ -4043,6 +4049,7 @@ fn lod_want_now(s: &State) -> Option<f64> {
         && draw_scale_value(&s.opts).is_none_or(|v| v == 1.0)
         && let Some(lod) = s.opts.iter().find(|o| o.def.key == LOD_KEY)
         && lod.written().is_none()
+        && !crate::title_presets::wins(lod.def.target)
         && let Some(title) = lod.title.filter(|v| v.is_finite() && *v > 0.0)
     {
         return Some(title.min(PERFORMANCE_DETAIL_DISTANCE));
@@ -4057,7 +4064,7 @@ fn lod_want_now(s: &State) -> Option<f64> {
 /// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
 unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
     for o in opts {
-        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
+        if !is_draw_scale_controlled(o.def.key) || (o.written().is_some() && !crate::title_presets::wins(o.def.target)) {
             continue;
         }
         let Some(base) = o.title else { continue };
@@ -4475,6 +4482,11 @@ pub unsafe fn applying(block: *mut u8) {
         tracing::info!("Performance preset enabled: sun shadows up to medium, low local shadows, object detail distance up to 0.75, low water simulation; explicit settings take priority");
     }
     let first = !s.applied;
+    if first && crate::title_presets::took() && crate::title_presets::settings_win() {
+        tracing::info!(
+            "settings: XIAOHU_PRESET_SETTINGS: the preset's picture settings stand in place of the player's own this run"
+        );
+    }
     let draw_scale = draw_scale_value(&s.opts).filter(|&v| v != 1.0);
     s.applied = true;
     let mut ours = Vec::new();
@@ -4492,8 +4504,12 @@ pub unsafe fn applying(block: *mut u8) {
         if first {
             own.push((o.def.key, o.number(was)));
         }
-        let cap = if performance { performance_cap(o.def.key, was) } else { None };
-        match o.written().or(cap) {
+        // The preset the boot took owns this setting this run: the player's own
+        // choice stays in the files and counts again once the switch is off.
+        let preset_wins = crate::title_presets::wins(o.def.target);
+        let cap = if performance && !preset_wins { performance_cap(o.def.key, was) } else { None };
+        let written = if preset_wins { None } else { o.written() };
+        match written.or(cap) {
             // (Another screen's limit is on its way: the block still holds the last one's.)
             None if o.def.key == by_screen::ROW && o.queued.is_some() && o.title.is_some() => {}
             None => {

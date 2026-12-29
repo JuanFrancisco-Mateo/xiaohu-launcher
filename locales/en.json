@@ -814,7 +814,7 @@
     "setting.gamma.label": "Gamma",
     "setting.global_illumination_quality.about": "Quality of the global illumination.",
     "setting.global_illumination_quality.label": "Global illumination quality",
-    "setting.graphics_preset.about": "Which of the game's own presets it starts with. Series S is the one of the console, as before (or Series X's, if you start as that). Low is a lighter one: simpler light, grass, fog and distance, for about 4 % more fps (measured on an RTX 4070). Settings you chose yourself still count. Takes effect after a restart.",
+    "setting.graphics_preset.about": "Which of the game's own presets it starts with. Series S is the one of the console, as before (or Series X's, if you start as that). Low is a lighter one: simpler light, grass, fog and distance, for about 4 % more fps (measured on an RTX 4070). Settings you chose yourself still count, unless XIAOHU_PRESET_SETTINGS=1 asks for the preset's own picture settings instead. Takes effect after a restart.",
     "setting.graphics_preset.label": "Graphics preset",
     "setting.graphics_quality_preset.about": "The title's graphics preset number; no reader of it was found.",
     "setting.graphics_quality_preset.label": "Graphics quality preset",
