@@ -14669,7 +14669,7 @@ function Start-NativeGame {
     Save-Mode
     Save-RenderScale
     $script:Nat = @{ Exe = $exe; Place = $place; Game = $game; Menu = $menu; Play = @{}; Phase = 'look'; Proc = $null; Reads = $null; Lines = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]')
-        State = (New-NativeProgress); Stop = $false; Killed = $false; Said = ''; HeapSaid = ''; StopAt = $null; Awake = 0.0; Tick = $null; Started = $null; Seen = $false; Stable = $false; WindowSince = $null; IdleSince = $null; LogBytes = [int64]-1; LogAt = $null; Cpu = -1.0; CpuAt = $null; Close = (Get-SavedCloseWhilePlaying $script:SettingsDir) }
+        State = (New-NativeProgress); Stop = $false; Killed = $false; Said = ''; HeapSaid = ''; HeapRun = $null; StopAt = $null; Awake = 0.0; Tick = $null; Started = $null; Seen = $false; Stable = $false; WindowSince = $null; IdleSince = $null; LogBytes = [int64]-1; LogAt = $null; Cpu = -1.0; CpuAt = $null; Close = (Get-SavedCloseWhilePlaying $script:SettingsDir) }
     $script:EngineBusy = $true
     Set-LaunchButtonsEnabled $false
     Show-NativePanel $lang
@@ -14685,17 +14685,22 @@ function Start-NativeGame {
         $script:CardMBSeen = [int64]$r.CardMB
         $script:Nat.Play = @{ XIAOHU_NATIVE_CLASSIC_PLAY = (Get-NativePlayLine $script:Mode $script:RenderScale $r.CardMB $r.RamMB $r.Card $r.Model) }
         # (In another program's entry it is never changed, only said.)
-        if ($r.Heap -and $r.Heap.Low -and -not $r.Heap.Ours) { $script:Nat.HeapSaid = Get-NativeText 'heap_failed' @() (Get-AskLanguage) }
+        if ($r.Heap -and $r.Heap.Low -and -not $r.Heap.Ours) { $script:Nat.HeapSaid = "$(Get-NativeText 'heap_failed' @() (Get-AskLanguage)) (NVIDIA: `"$($r.Heap.Profile)`")" }
         $mb = Get-RecommendedNvidiaShaderHeapMB $r.CardMB
         if (-not (Confirm-NativeHeap $r.Heap $mb)) { Start-NativePrepare; return }
         Start-Background $RunNvHeapFix @((Join-Path $repo 'Fix-NVIDIA-ShaderHeap.cmd'), $repo, $mb, (Resolve-VictoryBinary), $true) {
             param($f, $err)
             if (-not $script:Nat) { return }
+            $script:Nat.HeapRun = $(if ($f) { $f } else { @{ Code = -1; Output = "$err" } })
             # (The driver is asked again: what the tool says of itself is mostly about Classic's program.)
             Start-Background $ReadNativeHeap @($scripts, (Resolve-VictoryBinary)) {
                 param($heap, $err)
                 if (-not $script:Nat) { return }
-                if ($err -or -not $heap -or -not $heap.Checked -or $heap.Low) { $script:Nat.HeapSaid = Get-NativeText 'heap_failed' @() (Get-AskLanguage) }
+                if ($err -or -not $heap -or -not $heap.Checked -or $heap.Low) {
+                    # (Why, and not the same question again at the next start.)
+                    $script:Nat.HeapSaid = Get-NativeHeapWhy $script:Nat.HeapRun $heap (Get-AskLanguage)
+                    try { $h = Read-LauncherIni $script:SettingsDir; $h['native_heap'] = "failed $($script:XiaohuVersion)".Trim(); Write-LauncherIni $script:SettingsDir $h } catch { }
+                }
                 Start-NativePrepare
             }
         }
@@ -14715,10 +14720,10 @@ function Confirm-NativePc($Ask) {
     try { $h = Read-LauncherIni $script:SettingsDir; $h['native_told'] = $ids; Write-LauncherIni $script:SettingsDir $h } catch { }
     return $true
 }
-# Whether NVIDIA's room for shaders is to be set for Native's program now. A No is kept (native_heap in launcher.ini).
+# Whether NVIDIA's room for shaders is to be set for Native's program now. A No is kept (native_heap in launcher.ini), and so is a try that failed.
 function Confirm-NativeHeap($Heap, [int]$MB) {
     $kept = ''; try { $kept = "$((Read-LauncherIni $script:SettingsDir)['native_heap'])" } catch { }
-    if ($SelfTest -or -not (Test-NativeHeapAsk $Heap $kept)) { return $false }
+    if ($SelfTest -or -not (Test-NativeHeapAsk $Heap $kept $script:XiaohuVersion)) { return $false }
     if (-not (Test-Path -LiteralPath (Join-Path $repo 'Fix-NVIDIA-ShaderHeap.cmd') -PathType Leaf)) { return $false }
     $lang = Get-AskLanguage
     $text = Get-NativeText 'ask_heap' @($Heap.HeapMB, $MB) $lang

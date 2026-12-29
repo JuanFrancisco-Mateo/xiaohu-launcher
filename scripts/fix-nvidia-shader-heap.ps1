@@ -158,16 +158,57 @@ Write-Host ''
 Write-Host "Applying NVIDIA driver profile (0x001ABC0F = $MB MiB)..."
 if ($dxArgs.Count) { Write-Host "NVIDIA shader cache (DXCache) from victory-settings.txt: $($dxArgs -join ' ')" }
 $nvApplyArgs = @('nv-profile', '--mb', "$MB") + @($dxArgs)
+$nativeHere = Test-Path -LiteralPath (Join-Path $repo 'target\native\xiaohu-native.exe') -PathType Leaf
+
+# Whose NVIDIA entry each of our programs' names is in: Exe, Profile ('' for none), App (the name the entry has it by). Only reads.
+# Empty where the driver did not tell of every name.
+function Get-HeapEntries {
+    $names = @('victory.exe', 'xiaohu.exe') + @(if ($nativeHere) { 'nxiaohu.exe' })
+    $was = $null
+    # (The program writes UTF-8.)
+    try { $was = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { }
+    try {
+        $more = @($names | ForEach-Object { '--exe'; $_ })
+        $rows = @(foreach ($l in @(& $victory nv-profile @more 2>&1 | ForEach-Object { "$_" })) {
+                if ($l -match '(?i)^\s*([^\\/:]+\.exe):\s*(?:profile\s+"([^"]*)",\s*matched application\s+"([^"]*)"|in\s+no\s+profile\b)') { [pscustomobject]@{ Exe = $Matches[1]; Profile = "$($Matches[2])"; App = "$($Matches[3])" } }
+            })
+        if (@($names | Where-Object { @($rows | ForEach-Object { $_.Exe }) -notcontains $_ }).Count) { return @() }
+        return $rows
+    } catch { return @() }
+    finally { if ($was) { try { [Console]::OutputEncoding = $was } catch { } } }
+}
+# Another program's entry is changed only by one who says so to a plain question. Nobody to ask: no.
+function Confirm-OtherEntry($Rows) {
+    if ($NoPause) { return $false }
+    foreach ($r in $Rows) { Write-Host ('NVIDIA has {0} under "{1}", the entry of another program.' -f $r.Exe, $r.Profile) -ForegroundColor Yellow }
+    Write-Host "Setting $MB MiB there counts for every program of that entry, and nv-profile --remove does not take it back."
+    try { return ("$(Read-Host 'Do it all the same? Y for yes, Enter for no')" -match '^\s*y(?:es)?\s*$') } catch { return $false }
+}
+
+# One call writes for all our programs' names or, where one of them is in another program's entry, for none.
+$foreign = @(); $dxLeft = $false
 if ($AllowExistingProfile) {
     Write-Host 'Note: -AllowExistingProfile is set (existing non-Xiaohu NVIDIA profiles will also be updated).'
+    if ($nativeHere) { $nvApplyArgs += @('--exe', 'nxiaohu.exe') }
     $nvApplyArgs += '--allow-existing-profile'
+} elseif (Get-Command Test-IsNvidiaNamesake -ErrorAction SilentlyContinue) {
+    $entries = @(Get-HeapEntries)
+    $foreign = @($entries | Where-Object { -not (Test-IsOwnNvidiaProfile $_.Profile) } | Sort-Object Exe, Profile, App -Unique)
+    $classic = @($foreign | Where-Object { $_.Exe -ine 'nxiaohu.exe' })
+    $others = @($classic | Where-Object { -not ($_.Exe -ieq 'victory.exe' -and (Test-IsNvidiaNamesake $_.Profile $_.App)) })
+    if ($classic.Count -and (-not $others.Count -or (Confirm-OtherEntry $others))) {
+        if ($classic.Count -gt $others.Count) { Write-Host "NVIDIA itself keeps the name victory.exe under an old game, `"The Culling`": that entry gets the same $MB MiB." }
+        # (Only the room: the folder of NVIDIA's cache is not put into an entry that is not ours. Native's name goes along unless it is itself in another's.)
+        $nvApplyArgs = @('nv-profile', '--mb', "$MB") + @(if ($nativeHere -and $classic.Count -eq $foreign.Count) { '--exe'; 'nxiaohu.exe' }) + '--allow-existing-profile'
+        $dxLeft = [bool]$dxArgs.Count
+    }
 }
 & $victory @nvApplyArgs
 $applyRc = $LASTEXITCODE
 Write-Host ''
 
-# The second engine's program (nxiaohu.exe), by itself, and only where nobody else's entry is touched. Where the driver finds its name
-# under another program's, nothing is changed, and it is said how to do it by hand.
+# The second engine's program (nxiaohu.exe). Where the driver finds its name under another program's, that entry is changed only with
+# -AllowExistingProfile or a Yes to the question; else nothing is changed, and it is said how to do it by hand.
 # $true: it has its room; $false: it has not.
 function Set-NativeHeap([int]$ClassicRc = 0) {
     $byHand = { param($of) Write-Host ('Native: NOT changed{0}. To do it by hand: set the shader heap to {1} MiB for nxiaohu.exe in NVIDIA Profile Inspector.' -f $of, $MB) -ForegroundColor Yellow }
@@ -179,13 +220,17 @@ function Set-NativeHeap([int]$ClassicRc = 0) {
         . (Join-Path $scripts 'launcher-native.ps1')
         $ask = { ConvertFrom-NativeHeap ((& $victory nv-profile --exe nxiaohu.exe 2>&1 | ForEach-Object { "$_" }) -join "`n") }
         $heap = & $ask
-        if ($heap.Checked -and $heap.HeapMB -ge $MB) { return $true }
+        if ($heap.Checked -and $heap.HeapMB -ge $MB) { Write-Host "Native: confirmed at $($heap.HeapMB) MiB." -ForegroundColor Green; return $true }
         # (One call is for all our programs' names: where Classic's was refused, this one would be too.)
         if ($ClassicRc -ne 0) { & $byHand ''; return $false }
         if (-not $heap.Checked) { & $byHand ' (the driver did not say whose entry it is in)'; return $false }
-        if (-not $heap.Ours) { & $byHand (', NVIDIA has it under "' + $heap.Profile + '"'); return $false }
+        $may = @(if ($AllowExistingProfile) { '--allow-existing-profile' })
+        if (-not $heap.Ours -and -not $AllowExistingProfile) {
+            if (-not (Confirm-OtherEntry @([pscustomobject]@{ Exe = 'nxiaohu.exe'; Profile = $heap.Profile }))) { & $byHand (', NVIDIA has it under "' + $heap.Profile + '"'); return $false }
+            $may = @('--allow-existing-profile')
+        }
         Write-Host 'Native: setting it for nxiaohu.exe...'
-        & $victory nv-profile --mb "$MB" --exe nxiaohu.exe 2>&1 | ForEach-Object { Write-Host "$_" }
+        & $victory nv-profile --mb "$MB" --exe nxiaohu.exe @may 2>&1 | ForEach-Object { Write-Host "$_" }
         # (Asked again: what counts is what the driver says now.)
         $now = & $ask
         if ($now.Checked -and $now.HeapMB -ge $MB) { Write-Host "Native: confirmed at $($now.HeapMB) MiB." -ForegroundColor Green; return $true }
@@ -195,7 +240,7 @@ function Set-NativeHeap([int]$ClassicRc = 0) {
     return $false
 }
 # (Not where nothing could be set at all, as without an NVIDIA card: that is said below, once.)
-$nativeHas = if ($applyRc -in 0, 3 -and (Test-Path -LiteralPath (Join-Path $repo 'target\native\xiaohu-native.exe') -PathType Leaf)) { Set-NativeHeap $applyRc } else { $null }
+$nativeHas = if ($applyRc -in 0, 3 -and $nativeHere) { Set-NativeHeap $applyRc } else { $null }
 if ($null -ne $nativeHas) { Write-Host '' }
 
 if ($applyRc -eq 3) {
@@ -205,7 +250,8 @@ if ($applyRc -eq 3) {
         "& '$($victory.Replace("'", "''"))' nv-profile --mb $MB --allow-existing-profile$(if ($dxArgs.Count) { ' ' + ($dxArgs -join ' ') })"
     }
     $optInHelper = if ($MB -eq 1024) { 'Fix-NVIDIA-ShaderHeap.cmd -MB 1024 -AllowExistingProfile' } else { 'Fix-NVIDIA-ShaderHeap.cmd -AllowExistingProfile' }
-    Write-Host 'REFUSED: this executable belongs to another program''s NVIDIA profile (exit code 3).' -ForegroundColor Yellow
+    $who = @($foreign | Where-Object { $_.Exe -ine 'nxiaohu.exe' } | ForEach-Object { '{0} is under "{1}"' -f $_.Exe, $_.Profile } | Select-Object -Unique) -join ', '
+    Write-Host "REFUSED: this executable belongs to another program's NVIDIA profile$(if ($who) { ": $who" }) (exit code 3)." -ForegroundColor Yellow
     Write-Host 'Nothing was changed. You have two choices:'
     Write-Host '  1. Remove the executable from that profile in NVIDIA Profile Inspector, then run Fix-NVIDIA-ShaderHeap.cmd again.'
     Write-Host '  2. Opt in to updating that existing profile (affects every program in it; nv-profile --remove will not undo it):'
@@ -222,6 +268,7 @@ if ($applyRc -ne 0) {
     exit $applyRc
 }
 
+if ($dxLeft) { Write-Host 'The shader cache folder and size from victory-settings.txt were NOT set there. Fix-NVIDIA-ShaderHeap.cmd -AllowExistingProfile sets them too.' -ForegroundColor Yellow }
 Write-Host 'Verifying NVIDIA driver profile...'
 $verifyOut = @(& $victory nv-profile 2>&1)
 $verifyRc = $LASTEXITCODE

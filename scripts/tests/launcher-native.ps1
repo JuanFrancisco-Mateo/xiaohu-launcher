@@ -593,14 +593,23 @@ public static class XiaohuCloudTest {
         'if ($has[3]) { $has[3] }' + "`n" +
         'switch ($has[1]) { "ours" { "nxiaohu.exe: in no profile, shader heap $heap" } "chance" { "nxiaohu.exe: profile `"X4`", matched application `"x*metrolog.exe`", shader heap $heap" } "other" { "nxiaohu.exe: profile `"Some Game`", matched application `"nxiaohu.exe`", shader heap $heap" } }')
     $tool = {
-        param([string[]]$state, [int]$rc = 0)
+        param([string[]]$state, [int]$rc = 0, [bool]$allow = $false, [bool]$yes = $false)
         [IO.File]::WriteAllLines((Join-Path $root 'fake\state.txt'), $state); [IO.File]::Delete((Join-Path $root 'fake\asked.txt'))
-        $r = & { param($victory, $MB, $rc) . ([scriptblock]::Create($step)); Set-NativeHeap $rc } $fake 2048 $rc 6>$null
+        $r = & { param($victory, $MB, $rc, $AllowExistingProfile, $yes) function Confirm-OtherEntry($Rows) { $yes }; . ([scriptblock]::Create($step)); Set-NativeHeap $rc } $fake 2048 $rc $allow $yes 6>$null
         "$r/$([IO.File]::ReadAllLines((Join-Path $root 'fake\state.txt'))[0])/$(@([IO.File]::ReadAllLines((Join-Path $root 'fake\asked.txt')) | Where-Object { $_ -match '--mb' }).Count)"
     }
     $said = @((& $tool @('0', 'ours', '', '')), (& $tool @('0', 'chance', '', '')), (& $tool @('2048', 'chance', '', '')), (& $tool @('0', 'other', '', '')), (& $tool @('0', 'ours', 'deaf', '')), (& $tool @('0', 'ours', '', '') 3), (& $tool @('0', 'nobody', '', ''))) -join ' '
     Test-That ($said -ceq 'True/2048/1 False/0/0 True/2048/0 False/0/0 False/0/1 False/0/0 False/0/0') "an entry that is not ours is never changed, and it is set only where the driver says so afterwards ($said)"
-    Test-That ($step -notmatch 'allow-existing') 'the tool has no way to change another program''s entry for this one'
+    $said = @((& $tool @('0', 'other', '', '') 0 $true), (& $tool @('0', 'other', '', '') 0 $false $true), (& $tool @('0', 'other', '', '') 3 $false $true)) -join ' '
+    Test-That ($said -ceq 'True/2048/1 True/2048/1 False/0/0') "another program's entry is changed with -AllowExistingProfile or after a Yes ($said)"
+    # Why it did not come off, in a sentence, and no second question in the same version.
+    $row = 'nxiaohu.exe: in no profile, shader heap not set (the driver''s 512 MiB), dxcache dir not set'
+    $o1 = ConvertFrom-NativeHeap "victory.exe: profile `"The Culling`", matched application `"victory.exe`" (lookup `"C:\x\victory.exe`"), shader heap not set`n$row"
+    $o2 = ConvertFrom-NativeHeap "victory.exe: profile `"Some Game`", matched application `"victory.exe`" (lookup `"C:\x\victory.exe`"), shader heap not set`n$row"
+    $o3 = ConvertFrom-NativeHeap "victory.exe: profile `"The Culling`", matched application `"vic*.exe`" (lookup `"C:\x\victory.exe`"), shader heap not set`n$row"
+    Test-That ($o1.Other -ceq '' -and $o2.Other -ceq 'Some Game' -and $o3.Other -ceq 'The Culling' -and $o1.Low -and $o1.Ours -and $o2.Ours) "NVIDIA's own entry for our name is told from another program's ($($o1.Other)|$($o2.Other)|$($o3.Other))"
+    $w1 = Get-NativeHeapWhy @{ Code = 1; Output = 'ERROR: Administrator elevation was canceled or failed: x' } $o1 'en'; $w2 = Get-NativeHeapWhy @{ Code = 3; Output = '' } $o2 'en'; $w3 = Get-NativeHeapWhy @{ Code = 4; Output = '' } $o1 'en'; $w4 = Get-NativeHeapWhy $null $null 'en'
+    Test-That ($w1.Contains('(Fix-NVIDIA-ShaderHeap.cmd - UAC: no)') -and $w2.Contains('"Some Game"') -and $w3.Contains('code 4') -and $w4.Contains('code -1') -and $w1.StartsWith($NativeEnglish.heap_failed)) "why it could not be set is said ($w2)"
     $hint = { param($why) [bool](Get-NativeScannerHint $why $repo 'en') }
     Test-That ((& $hint 'writing: Access is denied. (os error 5)') -and (& $hint 'starting C:\a b\native\nxiaohu.exe: The system cannot find the file specified. (os error 2)') -and (& $hint 'starting C:\a b\native\xiaohu-native.exe: not found (os error 2)') -and (& $hint 'native         the game is running already') -and -not (& $hint 'reading C:\x.rpf: not found (os error 2)') -and -not (& $hint 'the disk is full (os error 112)') -and -not (& $hint 'os error 53')) 'a file a virus scanner took is said in words, other faults are not laid on it'
 
@@ -616,7 +625,7 @@ public static class XiaohuCloudTest {
     [IO.File]::Delete("$($dirs[0])\nxiaohu.exe"); [IO.File]::Delete("$($dirs[0])\xiaohu-native.exe")
 
     $free = ConvertFrom-NativeHeap "victory.exe: profile `"Xiaohu`", shader heap 2048 MiB`nnxiaohu.exe: in no profile, shader heap not set (the driver's 512 MiB), dxcache dir not set (driver default); lookup `"nxiaohu.exe`""
-    Test-That ((Test-NativeHeapAsk $free) -and (Test-NativeHeapAsk $free 'yes') -and -not (Test-NativeHeapAsk $free 'no') -and -not (Test-NativeHeapAsk $h1) -and -not (Test-NativeHeapAsk $h3) -and -not (Test-NativeHeapAsk $h4) -and -not (Test-NativeHeapAsk $null)) 'with the driver''s own 512 MB the player is asked before the start, and a No is kept'
+    Test-That ((Test-NativeHeapAsk $free) -and (Test-NativeHeapAsk $free 'yes') -and -not (Test-NativeHeapAsk $free 'no') -and -not (Test-NativeHeapAsk $free 'failed 4.0.2' '4.0.2') -and (Test-NativeHeapAsk $free 'failed 4.0.2' '4.0.3') -and -not (Test-NativeHeapAsk $h1) -and -not (Test-NativeHeapAsk $h3) -and -not (Test-NativeHeapAsk $h4) -and -not (Test-NativeHeapAsk $null)) 'with the driver''s own 512 MB the player is asked before the start, and a No is kept'
     Test-That ((Get-NativeScannerHint 'starting C:\a\nxiaohu.exe: blocked (os error 4551)' $repo 'en') -ceq $NativeEnglish.ask_smartapp) 'what Smart App Control stops is said by its name'
     Test-That ((& $hint 'starting the program that makes the pipelines: The system cannot find the file specified. (os error 2)') -and -not (& $hint 'reading the list of pipelines: not found (os error 2)')) 'the game''s program gone before the pipelines: a scanner, in words'
     $NativeLanguage = 'en'; $sac = Get-NativeBlockedText (New-Object ComponentModel.Win32Exception(4551)); $gone = Get-NativeBlockedText (New-Object ComponentModel.Win32Exception(2)); $NativeLanguage = ''

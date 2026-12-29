@@ -3199,6 +3199,10 @@ function Test-IsOwnNvidiaProfile([string]$ProfileName) {
     return ($n -ieq 'Xiaohu (shader heap)' -or $n -ieq 'Victory (shader heap)')
 }
 
+# NVIDIA's driver itself keeps the name victory.exe under a game that is long gone, "The Culling": our program is in that entry on
+# every PC where nobody has moved it. (Only by that very name: an entry that takes it in by a pattern is another matter.) Pure.
+function Test-IsNvidiaNamesake([string]$ProfileName, [string]$Application) { return ("$ProfileName".Trim() -ieq 'The Culling' -and "$Application".Trim() -ieq 'victory.exe') }
+
 # Pure parser for `victory.exe nv-profile` stdout/stderr. Never throws.
 # Recognizes victory.exe, xiaohu.exe, renamed exes, and full launch paths (junctions / XIAOHU_STABLE_PATH).
 function ConvertFrom-NvidiaShaderHeapOutput([string]$Text, [bool]$IsNvidiaHint = $true, [int64]$CardMB = 0, [string]$ExeName = '') {

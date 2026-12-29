@@ -1152,10 +1152,12 @@ function Test-NativePc($Pc, $Room, [string]$Language = '') {
 
 # NVIDIA's shader room for Native's program, as the driver finds it by the program's name. $Text: what `victory.exe nv-profile
 # --exe nxiaohu.exe` says. HeapMB; Low: under 1 GB; Profile: whose it is; Ours: it can be set without touching another
-# program's; ByChance: another program's only through a pattern with * in it (NVIDIA has one that takes in our name).
+# program's; ByChance: another program's only through a pattern with * in it (NVIDIA has one that takes in our name). Other: the entry
+# of another program that Classic's name is in, apart from the one the tool may change.
 function ConvertFrom-NativeHeap([string]$Text) {
-    $o = @{ Checked = $false; HeapMB = 0; Low = $false; Profile = ''; Ours = $false; ByChance = $false }
+    $o = @{ Checked = $false; HeapMB = 0; Low = $false; Profile = ''; Ours = $false; ByChance = $false; Other = '' }
     foreach ($l in ($Text -split '\r?\n')) {
+        if ($l -match '(?i)^\s*(?:victory|xiaohu)\.exe:\s*profile\s+"([^"]*)"(?:,\s*matched application\s+"([^"]*)")?') { if (-not $o.Other -and -not (Test-IsOwnNvidiaProfile $Matches[1]) -and -not (Test-IsNvidiaNamesake $Matches[1] "$($Matches[2])")) { $o.Other = $Matches[1] }; continue }
         if ($l -notmatch '(?i)^\s*nxiaohu\.exe:\s*(?:profile\s+"([^"]*)"|in\s+no\s+profile)') { continue }
         $o.Profile = "$($Matches[1])"
         $heap = [regex]::Match($l, '(?i)shader heap\s+(not\s+set|(\d+)\s*MiB)')
@@ -1170,8 +1172,15 @@ function ConvertFrom-NativeHeap([string]$Text) {
     return $o
 }
 # Whether it is asked before a start: with the driver's 512 MB the game is known to crash after a while. $Kept: 'no' once the player
-# has said so. Never for another program's entry, which we do not change.
-function Test-NativeHeapAsk($Heap, [string]$Kept = '') { return [bool]($Heap -and $Heap.Checked -and $Heap.Low -and $Heap.Ours -and $Kept -ne 'no') }
+# has said so, "failed" and the version where the tool could not do it: only a later version, which may do better, asks once more.
+# Never for another program's entry, which we do not change.
+function Test-NativeHeapAsk($Heap, [string]$Kept = '', [string]$Version = '') { return [bool]($Heap -and $Heap.Checked -and $Heap.Low -and $Heap.Ours -and $Kept -ne 'no' -and $Kept -ne "failed $Version".Trim()) }
+# Why the room is still small behind the tool, in a sentence. $Run: how the tool ended (Code, Output); $Heap: what the driver says now.
+function Get-NativeHeapWhy($Run, $Heap, [string]$Language = '') {
+    $code = if ($Run) { [int]$Run.Code } else { -1 }
+    $why = if ("$(if ($Run) { $Run.Output })" -match 'elevation was canceled') { 'UAC: no' } elseif ($code -eq 3 -and $Heap -and $Heap.Other) { "NVIDIA: `"$($Heap.Other)`"" } else { "code $code" }
+    return "$(Get-NativeText 'heap_failed' @() $Language) (Fix-NVIDIA-ShaderHeap.cmd - $why)"
+}
 function Get-NativeHeap([string]$VictoryExe) {
     if (-not $VictoryExe -or -not [IO.File]::Exists($VictoryExe)) { return (ConvertFrom-NativeHeap '') }
     try {
