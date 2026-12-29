@@ -1076,6 +1076,7 @@ function Save-Mode([string]$Dir = $script:SettingsDir, [string]$Mode = $script:M
 function Get-ModeSettingChoices([string]$Mode) {
     $out = [ordered]@{}
     $out['console'] = if ($Mode -in '3', '5', '7', '16') { 'series_s' } else { 'series_x' }
+    $out['ram_profile'] = if ($Mode -eq '16') { 'on' } else { 'off' }
     $out['resolution'] = if ($Mode -in '1', '2', '4', '6') { '2560x1440' } else { '1920x1080' }
     $out['frame_generation'] = if (Test-ModeFrameGen $Mode) { '2x' } else { 'off' }
     if ($Mode -in '5', '6') { $out['frame_rate'] = 'uncapped' }

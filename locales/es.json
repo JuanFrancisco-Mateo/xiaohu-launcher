@@ -903,6 +903,8 @@
     "setting.radeon_fast.label": "Más rápido en Radeon",
     "setting.radeon_test.about": "Para tarjetas AMD Radeon, con «Más rápido en Radeon» activado: usa también lo que podría acelerarlas aún más, pero que todavía no se ha ejecutado en ninguna Radeon. La imagen debería quedar igual. Si la tarjeta se detiene con ello, no se vuelve a usar con esta versión. Se aplica tras reiniciar; el primer inicio tarda más porque los shaders se preparan de nuevo.",
     "setting.radeon_test.label": "Paquete de prueba para Radeon",
+    "setting.ram_profile.about": "Para un PC con 16 GB de RAM: Series S 1080p, generación de fotogramas desactivada y límites de memoria más bajos (lo que hacen PLAY_16GB.cmd y el Modo 16). Se aplica tras reiniciar.",
+    "setting.ram_profile.label": "Perfil 16 GB de RAM",
     "setting.ray_tracing.about": "Ray tracing DXR acelerado por hardware en GPU compatibles. Activado por defecto en tarjetas NVIDIA RTX 50, desactivado en el resto; se guarda en victory-settings.txt y settings.ini y se aplica en el próximo arranque.",
     "setting.ray_tracing.label": "Ray Tracing",
     "setting.reflection_calm.about": "Estabiliza los reflejos con ray tracing que centellean o tiemblan (brillo de ventanas en suelos de madera, cristales o pintura de coches) sobre el reductor de ruido del juego: desactivado lo deja al juego, activado es para cámara quieta, Strong (predeterminado en NVIDIA y AMD) mantiene estables los suelos rugosos también al mover la cámara. Se aplica al momento. Requiere ray tracing.",

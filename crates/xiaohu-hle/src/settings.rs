@@ -207,6 +207,19 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         is_toggle: false,
     },
     ExtraDef {
+        key: "ram_profile",
+        victory_var: "XIAOHU_RAM16_PROFILE",
+        xiaohu_var: Some("VICTORY_RAM16_PROFILE"),
+        label_key: "setting.ram_profile.label",
+        label_fallback: "16 GB RAM profile",
+        about_key: "setting.ram_profile.about",
+        about_fallback: "For a PC with 16 GB of RAM: Series S 1080p, frame generation off and lower memory caps (what PLAY_16GB.cmd and Mode 16 do). Takes effect after a restart.",
+        choices: &[("off", "0", "Off"), ("on", "1", "On")],
+        default_idx: 0,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
         key: "graphics_preset",
         victory_var: "XIAOHU_PRESET_KEY",
         xiaohu_var: Some("VICTORY_PRESET_KEY"),
@@ -1791,7 +1804,12 @@ pub(super) fn sync_victory_for_extra(
         .map(String::as_str)
         .filter(|k| !k.eq_ignore_ascii_case(def.victory_var))
         .collect();
-    file::victory_txt::update_many_clearing_aliases(&[(def.victory_var, victory_val)], &aliases)
+    let mut pairs: Vec<(&str, &str)> = vec![(def.victory_var, victory_val)];
+    if def.key == "console" {
+        // play-foxhound.ps1 reads the console from VICTORY_MENU_CONSOLE.
+        pairs.push(("VICTORY_MENU_CONSOLE", victory_val));
+    }
+    file::victory_txt::update_many_clearing_aliases(&pairs, &aliases)
 }
 
 /// Maps a `XIAOHU_*` environment variable name to its backwards-compatible
@@ -10246,7 +10264,7 @@ mod menu_audit_tests {
     fn every_row_that_needs_a_line_has_a_word_for_each_choice() {
         let rows: Vec<&ExtraDef> =
             EXTRAS.iter().filter(|def| !def.live && !READ_FROM_THE_INI.contains(&def.key)).collect();
-        assert_eq!(rows.len(), 23, "a new restart row: does its switch read settings.ini, or the environment alone?");
+        assert_eq!(rows.len(), 24, "a new restart row: does its switch read settings.ini, or the environment alone?");
         for def in rows {
             for (idx, choice) in def.choices.iter().enumerate() {
                 assert!(idx == def.default_idx || !choice.1.is_empty(), "{} = {}", def.key, choice.0);

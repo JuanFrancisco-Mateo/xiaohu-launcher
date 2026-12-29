@@ -704,10 +704,21 @@ fn build_extra_spec(
             label_detail_fallback: None,
             label_fallback,
             aliases,
-            writes: vec![WritePair {
-                key: def.victory_var.to_owned(),
-                value: vic_val.to_owned(),
-            }],
+            writes: {
+                let mut writes = vec![WritePair {
+                    key: def.victory_var.to_owned(),
+                    value: vic_val.to_owned(),
+                }];
+                if def.key == "console" {
+                    // play-foxhound.ps1 reads the console from VICTORY_MENU_CONSOLE:
+                    // the row writes both lines.
+                    writes.push(WritePair {
+                        key: "VICTORY_MENU_CONSOLE".to_owned(),
+                        value: vic_val.to_owned(),
+                    });
+                }
+                writes
+            },
             clear_if: Vec::new(),
             match_when: Vec::new(),
         });
