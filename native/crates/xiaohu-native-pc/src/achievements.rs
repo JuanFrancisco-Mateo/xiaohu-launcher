@@ -133,19 +133,9 @@ fn text_in(all: &str, key: &str) -> Option<String> {
     Some(text)
 }
 
-/// The texts in the player's language: the one named, else that of Windows.
+/// The texts in the language of Xiaohu Native's others: F1's row "Interface language", else what `XIAOHU_NATIVE_LANGUAGE` names, else Windows'.
 fn texts() -> &'static str {
-    static TEXT: OnceLock<&str> = OnceLock::new();
-    TEXT.get_or_init(|| {
-        let named = std::env::var("XIAOHU_NATIVE_LANGUAGE").ok().filter(|tag| !matches!(tag.trim(), "" | "auto" | "system"));
-        let tag = named.unwrap_or_else(|| {
-            let mut name = [0; 85];
-            // SAFETY: room for a name as long as they get.
-            let n = unsafe { windows_sys::Win32::Globalization::GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) };
-            String::from_utf16_lossy(&name[..(n.max(1) - 1) as usize])
-        });
-        language(&tag)
-    })
+    language(xiaohu_native_core::i18n::language())
 }
 
 fn language(tag: &str) -> &'static str {
@@ -153,7 +143,7 @@ fn language(tag: &str) -> &'static str {
     TEXTS.iter().find(|(name, _)| Some(*name) == known).unwrap_or(&TEXTS[0]).1
 }
 
-fn text(key: &str) -> String {
+pub(crate) fn text(key: &str) -> String {
     text_in(texts(), key).or_else(|| text_in(TEXTS[0].1, key)).unwrap_or_else(|| key.to_owned())
 }
 

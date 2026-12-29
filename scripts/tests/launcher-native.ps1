@@ -62,6 +62,17 @@ try {
     }
     Test-That ((Get-NativePlace @{ XIAOHU_DATA_DIR = "$appHome\data-native" } $repo).Trouble) 'Classic''s saves in the folder of Native: refused'
     Test-That ((Get-NativePlace @{ XIAOHU_NATIVE_CACHE_DIR = "$appHome\cache" } $repo).Trouble) 'Classic''s cache is refused'
+    $two = @(foreach ($n in 'XIAOHU_CACHE_DIR', 'VICTORY_CACHE_DIR') { foreach ($x in "$root\s", "$root\s\in", $root, "$root\t") { [bool](Get-NativePlace @{ XIAOHU_NATIVE_CACHE_DIR = "$root\s"; $n = $x } $repo).Trouble } }) -join ','
+    Test-That ($two -ceq 'True,True,True,False,True,True,True,False') "one folder for the shaders of both is refused, by either name of Classic's line ($two)"
+    # The row "Shader folder": where the shaders may go.
+    $NativeLanguage = 'en'; $gd = "$root\sf\game"; Put "$gd\game_scarlett_master.exe"; Put "$root\sf\mine\letter.txt"; Put "$root\sf\had\pipelines\x.bin"; Put "$root\sf\a file"
+    $m = @{ XIAOHU_CACHE_DIR = "$root\sf\classic"; XIAOHU_NATIVE_CACHE_DIR = "$root\sf\native" }
+    $may = { param($e, $f, [int64]$free = 99999) $r = Test-ShaderFolder $e $f $m $repo $gd $free; if ($r.Why) { @('inside', 'write', 'room' | Where-Object { $r.Why.StartsWith(($NativeEnglish["shader_$_"] -split '\{')[0]) })[0] } else { $r.Path.Replace("$root\sf\", '') } }
+    $was = Get-TreeText "$root\sf"
+    $no = @(foreach ($f in "$root\sf\classic", "$root\sf\classic\in", "$gd\shaders", $gd, "$appHome\data\x", "$appHome\data-native", "$root\sf\a file", 'Q?:\x', "$root\sf\a file\x") { & $may 'native' $f }) + @((& $may 'classic' "$root\sf\native\x"), (& $may 'classic' "$appHome\cache-native"), (& $may 'native' "$root\sf\small\one" 2000))
+    Test-That (($no -join ',') -ceq 'inside,inside,inside,inside,inside,inside,write,write,write,inside,inside,room' -and (Get-TreeText "$root\sf") -ceq $was) "not with the other engine, the game, the saves or on a file or a full drive, and nothing is left behind ($($no -join ','))"
+    $yes = @((& $may 'native' "$root\sf\new\deep"), (& $may 'native' "$root\sf\mine"), (& $may 'classic' "$root\sf\mine"), (& $may 'classic' "$root\sf\had\"), (& $may 'native' ''), (& $may 'native' "$root\sf\native")) -join ','
+    Test-That ($yes -ceq 'new\deep,mine\Xiaohu-Shaders-Native,mine\Xiaohu-Shaders-Classic,had,,native' -and [IO.File]::Exists("$root\sf\mine\letter.txt") -and @([IO.Directory]::GetFiles("$root\sf", '.xiaohu-try*', 'AllDirectories')).Count -eq 0) "a new folder, one with shaders, and one inside a folder with other things ($yes)"; $NativeLanguage = ''
     $other = Get-NativePlace @{ XIAOHU_NATIVE_DATA_DIR = "$root\elsewhere" } $repo
     Test-That (-not $other.Trouble -and $other.Data -eq "$root\elsewhere") 'another folder named by hand is taken'
     $throws = { param($p) try { Assert-NativeWrite $p $place; $false } catch { $true } }
@@ -330,7 +341,7 @@ public static class XiaohuCloudTest {
         $every = Read-NativeTable $tree
         Test-That ($every.Count -gt 200 -and @($every.Values | Where-Object { $_.How -notin 'same', 'mapped', 'part', 'always', 'classic', 'needless', 'launcher' }).Count -eq 0 -and -not (Test-NativeWord $every.upscaler.Values 'xess') -and (Test-NativeWord $every.upscaler_mode.Values 'ultra quality')) "the table of this tree can be read ($($every.Count) rows)"
     }
-    Test-That ((Get-NativePlayLine '3' 'medium') -ceq 'console=series-s;resolution=1920x1080;upscaler_mode=balanced;frame_generation=2x' -and (Get-NativePlayLine '6' 'high') -ceq 'console=series-x;resolution=2560x1440;upscaler_mode=ultra quality;frame_generation=2x;frame_rate=uncapped' -and (Get-NativePlayLine '16') -ceq 'console=series-s;resolution=1920x1080;upscaler_mode=balanced;frame_generation=off;ray_tracing=off;launcher_ram16_profile=1') 'the mode of the Play page in Classic''s own words'
+    Test-That ((Get-NativePlayLine '3' 'medium') -ceq 'console=series-s;resolution=1920x1080;upscaler_mode=balanced;frame_generation=2x' -and (Get-NativePlayLine '6' 'high') -ceq 'console=series-x;resolution=2560x1440;upscaler_mode=0.75;frame_generation=2x;frame_rate=uncapped' -and (Get-NativePlayLine '16') -ceq 'console=series-s;resolution=1920x1080;upscaler_mode=balanced;frame_generation=off;ray_tracing=off;launcher_ram16_profile=1') 'the mode of the Play page in Classic''s own words'
 
     # ---- Its program: a stand-in ----
     $code = 'using System;using System.IO;using System.Threading;class P{static int Main(string[] a){var e=(Func<string,string>)(n=>Environment.GetEnvironmentVariable(n)??"");string how=e("XIAOHU_NATIVE_TEST");Console.OutputEncoding=new System.Text.UTF8Encoding(false);' +
@@ -564,6 +575,82 @@ public static class XiaohuCloudTest {
     }
     Test-That ((Test-NativeModeCut '1' 8151) -and -not (Test-NativeModeCut '3' 8151) -and -not (Test-NativeModeCut '1' 12000) -and -not (Test-NativeModeCut '1' 0)) 'the player is told only where he gets less than he chose'
 
+    # Who has chosen the upscaler's quality before the page: Native's menu, the file of the lines, Classic's menu.
+    $kp = @{ Title = (Join-Path $root 'kept\title'); ClassicIni = (Join-Path $root 'kept\classic.ini') }
+    $said = @("[$(Get-NativeKeptScale @{} $kp)]"); Put $kp.ClassicIni "[picture]`r`nupscaler_mode = performance`r`nupscaler_mode = quality ; mine`r`n"
+    $said += Get-NativeKeptScale @{} $kp; $said += Get-NativeKeptScale @{ XIAOHU_UPSCALER_SCALE = '0.6' } $kp; $said += Get-NativeKeptScale @{ XIAOHU_UPSCALER_SCALE = '' } $kp
+    Put "$($kp.Title)\settings.ini" "upscaler_mode = balanced`r`n"; $said += Get-NativeKeptScale @{ XIAOHU_UPSCALER_SCALE = '0.6' } $kp
+    Put "$($kp.Title)\settings.ini" "upscaler_mode = default`r`n"; $said += Get-NativeKeptScale @{} $kp
+    Put $kp.ClassicIni "upscaler_mode = default`r`n"; $said += "[$(Get-NativeKeptScale @{} $kp)]"
+    Test-That (($said -join ' ') -ceq '[] quality 0.6 quality balanced quality []') "what the player chose by name before the page is known ($($said -join ' '))"
+
+    # So the size of the picture, by all its names.
+    $kp = @{ Title = (Join-Path $root 'kept2\title'); ClassicIni = (Join-Path $root 'kept2\classic.ini') }
+    $said = @("[$(Get-NativeKeptSize @{ XIAOHU_UPSCALER_SCALE = '0.6' } $kp)]"); Put $kp.ClassicIni "[picture]`r`nupscaler_mode = quality`r`nresolution = 2560x1440`r`n"
+    $said += Get-NativeKeptSize @{} $kp; $said += Get-NativeKeptSize @{ VICTORY_NATIVE_SIZE = '1920x1080' } $kp; $said += Get-NativeKeptSize @{ XIAOHU_SETTING_RESOLUTION = '3440x1440' } $kp
+    Put "$($kp.Title)\settings.ini" "resolution = 3840x2160`r`n"; $said += Get-NativeKeptSize @{ XIAOHU_RESOLUTION = '1080p' } $kp
+    Test-That (($said -join ' ') -ceq '[] 2560x1440 1920x1080 3440x1440 3840x2160') "a size the player has chosen is known, wherever it was ($($said -join ' '))"
+    if ([IO.File]::Exists($real)) {
+        $fsNames = @([regex]::Matches((@([IO.File]::ReadAllLines($real)) -match '^resolution \|')[0], '\b(?:XIAOHU|VICTORY)_[A-Z_]+') | ForEach-Object { $_.Value })
+        $body = "${function:Get-NativeKeptSize}"; $lost = @($fsNames | Where-Object { -not $body.Contains("'$_'") })
+        Test-That ($fsNames.Count -ge 6 -and $lost.Count -eq 0) "none of the names the table has for it is left out ($($lost -join ', '))"
+    }
+
+    # ---- The picture at a first start, by the card and the screen ----
+    $fsOf = { param($name, $mb, [int[]]$at) $s = Get-NativeFirstSize $name $mb $at[0] $at[1]; if ($s) { $s } else { '-' } }
+    $screens = @(@(1920, 1080), @(2560, 1080), @(2560, 1440), @(3440, 1440), @(3840, 1600), @(2560, 1600), @(2880, 1800), @(3840, 2160), @(3840, 1080), @(5120, 1440), @(5120, 2160), @(1440, 2560), @(0, 0))
+    $fsRow = { param($name, $mb) @($screens | ForEach-Object { & $fsOf $name $mb $_ }) -join ' ' }
+    $mid = '- - 2560x1440 2560x1440 2560x1440 2560x1440 2560x1440 2560x1440 - - 2560x1440 - -'
+    $top = '- - 2560x1440 2560x1440 2560x1440 2560x1440 2560x1440 3840x2160 - 2560x1440 2560x1440 - -'
+    $fsNone = '- - - - - - - - - - - - -'
+    foreach ($case in @(
+            @('NVIDIA GeForce RTX 5080', 15977, $mid), @('NVIDIA GeForce RTX 5070 Ti', 15922, $mid), @('NVIDIA GeForce RTX 4080 SUPER', 16376, $mid), @('NVIDIA GeForce RTX 4070 Ti SUPER', 16376, $mid),
+            @('NVIDIA GeForce RTX 3090', 24576, $mid), @('NVIDIA GeForce RTX 3090 Ti', 24564, $mid), @('NVIDIA GeForce RTX 4090 Laptop GPU', 16376, $mid), @('NVIDIA GeForce RTX 5090 Laptop GPU', 24463, $mid),
+            @('NVIDIA GeForce RTX 4090', 24564, $top), @('NVIDIA GeForce RTX 5090', 32607, $top),
+            # Full at 1080 lines already, or too slow for its memory, or measured by nobody.
+            @('NVIDIA GeForce RTX 4070', 12282, $fsNone), @('NVIDIA GeForce RTX 5070', 12227, $fsNone), @('NVIDIA GeForce RTX 4070 Ti', 12282, $fsNone), @('NVIDIA GeForce RTX 5070 Ti Laptop GPU', 12227, $fsNone), @('NVIDIA GeForce RTX 3080', 10240, $fsNone),
+            @('NVIDIA GeForce RTX 4060 Ti', 16380, $fsNone), @('NVIDIA GeForce RTX 5060 Ti', 16311, $fsNone), @('NVIDIA GeForce RTX 5060', 8151, $fsNone), @('NVIDIA RTX A4000', 16376, $fsNone), @('AMD Radeon RX 9070 XT', 16304, $fsNone), @('', 0, $fsNone))) {
+        $got = & $fsRow $case[0] $case[1]
+        Test-That ($got -ceq $case[2]) "the first picture with $($case[0]) $($case[1]) ($got)"
+    }
+    # Only where nobody chose: the mode the launcher picks for these cards has it, no other mode does, and all else in the line stays.
+    $plain = Get-NativePlayLine '9' 'medium' 15977 32000; $more = Get-NativePlayLine '9' 'medium' 15977 32000 -Size '2560x1440'
+    Test-That ($plain -like 'console=series-x;resolution=1920x1080;upscaler_mode=balanced;*' -and $more -ceq $plain.Replace('1920x1080', '2560x1440')) "a larger picture, and nothing else ($more)"
+    $fsOther = @(foreach ($m in '1', '2', '3', '4', '5', '6', '7', '16') { if ((Get-NativePlayLine $m 'high' 15977 32000 -Size '3840x2160') -cne (Get-NativePlayLine $m 'high' 15977 32000)) { $m } })
+    Test-That ($fsOther.Count -eq 0 -and (Get-NativePlayLine '9' 'medium' 8151 32000 -Size '2560x1440') -like '*;resolution=1920x1080;*') "a mode with a size of its own keeps it, and a small card 1080 lines ($($fsOther -join ', '))"
+    $fsWide = @{ W = 3440; H = 1440 }
+    $note = { param($mode, $chosen, $kept, $name, $mb, $screen = $fsWide) $n = Get-NativeSizeNote $mode $chosen $kept $name $mb $screen; if ($n) { "$($n.Key):$($n.With -join 'x')" } else { '-' } }
+    $said = @((& $note '9' $false '' 'NVIDIA GeForce RTX 5080' 15977), (& $note '9' $false '' 'NVIDIA GeForce RTX 4090' 24564 @{ W = 3840; H = 2160 }), (& $note '3' $false '' 'NVIDIA GeForce RTX 4070' 12282), (& $note '9' $false '' 'NVIDIA GeForce RTX 4060 Ti' 16380),
+        (& $note '9' $true '' 'NVIDIA GeForce RTX 5080' 15977), (& $note '3' $false '3440x1440' 'NVIDIA GeForce RTX 4070' 12282), (& $note '3' $false '' 'NVIDIA GeForce RTX 5060' 8151), (& $note '1' $false '' 'NVIDIA GeForce RTX 4070' 12282), (& $note '3' $false '' 'NVIDIA GeForce RTX 4070' 12282 @{ W = 1920; H = 1080 }), (& $note '3' $false '' '' 0)) -join ' '
+    Test-That ($said -ceq 'size_larger:1440p size_larger:2160p size_smaller:3440x1440 size_smaller:3440x1440 - - - - - -') "the Play page says so, and tells a wide screen on a smaller card where to raise it ($said)"
+    $s = Get-NativeScreen
+    Test-That ($s.W -ge 0 -and $s.H -ge 0 -and ($s.W -gt 0) -eq ($s.H -gt 0)) "this screen is $($s.W)x$($s.H)"
+
+    # ---- A build that took the PC down ----
+    $lg = Join-Path $root 'build logs'; $down = { $true }; $up = { $false }; $end = { param($w) "2026-12-29 01:00:00 start: scope=all`r`n2026-12-29 01:05:00 end: outcome=$w; exit_code=0`r`n" }
+    $ask = { param($d) "$(Test-BuildTookPcDown $lg $d)" }
+    $got = @((& $ask $down)); Put "$lg\shader-build-20261229-010000.log" "2026-12-29 01:00:00 start: scope=all`r`n2026-12-29 01:04:00 progress: step=2; done=7198/84607"
+    $got += (& $ask $down); $got += (& $ask $up); Put "$lg\shader-build-20261229-020000.log" (& $end 'cancelled'); $got += (& $ask $down)
+    Put "$lg\shader-build-20261229-030000.log" (& $end 'finished'); $got += (& $ask $down); Put "$lg\shader-build-20261229-040000.log" ("`0" * 300); $got += (& $ask $down); Put "$lg\shader-build-20261229-050000.log" (& $end 'failed'); $got += (& $ask $down)
+    Test-That (($got -join ',') -ceq 'False,True,False,True,False,True,True') "only a build without an end behind which the PC went down counts, until one has finished ($($got -join ','))"
+    $names = 'XIAOHU_WORKERS_BY_LAUNCHER', 'XIAOHU_PIPELINE_WORKERS', 'VICTORY_PIPELINE_WORKERS', 'XIAOHU_PRELOAD_THREADS', 'VICTORY_PRELOAD_THREADS', 'XIAOHU_PRELOAD_CPU', 'VICTORY_PRELOAD_CPU', 'XIAOHU_NATIVE_PRELOAD_JOBS'; $was4 = @{}; foreach ($n in $names) { $was4[$n] = [Environment]::GetEnvironmentVariable($n); Remove-Item "Env:$n" -ErrorAction SilentlyContinue }
+    try {
+        $few = Get-GentleThreads; $gm = @{ XIAOHU_DATA_DIR = "$root\gentle" }; $go = { param($m, $d = $down) Get-GentleBuild $lg $m $repo $d }
+        $got = @((& $go $gm), (& $go $gm $up), (& $go @{ XIAOHU_DATA_DIR = "$root\gentle"; XIAOHU_PRELOAD_THREADS = '6' }))
+        $env:VICTORY_PIPELINE_WORKERS = '12'; $got += (& $go $gm); $env:XIAOHU_WORKERS_BY_LAUNCHER = '1'; $got += (& $go $gm)
+        Put "$root\gentle\7952987A\settings.ini" "[xiaohu]`r`npreload_threads = default`r`n"; $got += (& $go $gm); Put "$root\gentle\7952987A\settings.ini" "[xiaohu]`r`npreload_threads = 8`r`n"; $got += (& $go $gm)
+        Test-That (($got -join ',') -ceq "$few,0,0,0,$few,$few,0" -and ((2, 8, 12, 16, 64 | ForEach-Object { Get-GentleThreads $_ }) -join ',') -ceq '2,2,3,4,4') "a gentle build has 2 to 4 threads, and a number the player named stays ($($got -join ','))"
+        $w = Enter-GentleBuild 3; $in = "$env:XIAOHU_PIPELINE_WORKERS/$env:VICTORY_PIPELINE_WORKERS/$env:XIAOHU_WORKERS_BY_LAUNCHER"; Exit-GentleBuild $w
+        Test-That ($in -ceq '3/12/0' -and -not (Test-Path Env:XIAOHU_PIPELINE_WORKERS) -and $env:XIAOHU_WORKERS_BY_LAUNCHER -ceq '1' -and $env:VICTORY_PIPELINE_WORKERS -ceq '12') "it counts for the build alone: before the game starts all is as it was ($in)"
+        $np = @{ Title = "$root\gentle\native"; ClassicIni = '' }; $t0 = 'running 2026-12-29T01:00:00Z'; $ng = { param($mark, $m = @{}, $d = $down) Get-NativeGentleThreads $mark $m $np $d }
+        $got = @((& $ng ''), (& $ng $t0), (& $ng $t0 @{} $up), (& $ng 'gentle 2026-12-29T01:00:00Z' @{} $up), (& $ng $t0 @{ XIAOHU_NATIVE_PRELOAD_JOBS = '6' }), (& $ng 'running x'))
+        Put "$($np.Title)\settings.ini" "preload_workers = 6`r`n"; $got += (& $ng $t0)
+        Test-That (($got -join ',') -ceq "0,$few,0,$few,0,0,0") "the same for Native's setup, by its mark ($($got -join ','))"
+    } finally { Exit-GentleBuild $was4 }
+    Test-That (-not (Test-PcWentDown (Get-Date).AddMinutes(-1))) 'Windows'' own log can be asked, and this PC has not gone down in the last minute'
+    $q = Get-PrebuildOptionTexts @{ Minutes = 11 } @{ Minutes = 3 }
+    Test-That ($q.AllDesc -match '\b11\b' -and $q.CommonDesc -match '\b3\b' -and $q.AllTitle -and $q.CommonTitle -and $q.AllTitle -cne $q.CommonTitle) "the question before playing has its minutes ($($q.CommonTitle): $($q.CommonDesc))"
+
     # ---- The game's files ----
     $gd = Join-Path $root 'game files'
     Put "$gd\game_scarlett_master.exe" ('x' * 1048580); Put "$gd\levels.rpf"
@@ -608,8 +695,20 @@ public static class XiaohuCloudTest {
     $o2 = ConvertFrom-NativeHeap "victory.exe: profile `"Some Game`", matched application `"victory.exe`" (lookup `"C:\x\victory.exe`"), shader heap not set`n$row"
     $o3 = ConvertFrom-NativeHeap "victory.exe: profile `"The Culling`", matched application `"vic*.exe`" (lookup `"C:\x\victory.exe`"), shader heap not set`n$row"
     Test-That ($o1.Other -ceq '' -and $o2.Other -ceq 'Some Game' -and $o3.Other -ceq 'The Culling' -and $o1.Low -and $o1.Ours -and $o2.Ours) "NVIDIA's own entry for our name is told from another program's ($($o1.Other)|$($o2.Other)|$($o3.Other))"
-    $w1 = Get-NativeHeapWhy @{ Code = 1; Output = 'ERROR: Administrator elevation was canceled or failed: x' } $o1 'en'; $w2 = Get-NativeHeapWhy @{ Code = 3; Output = '' } $o2 'en'; $w3 = Get-NativeHeapWhy @{ Code = 4; Output = '' } $o1 'en'; $w4 = Get-NativeHeapWhy $null $null 'en'
-    Test-That ($w1.Contains('(Fix-NVIDIA-ShaderHeap.cmd - UAC: no)') -and $w2.Contains('"Some Game"') -and $w3.Contains('code 4') -and $w4.Contains('code -1') -and $w1.StartsWith($NativeEnglish.heap_failed)) "why it could not be set is said ($w2)"
+    $o4 = ConvertFrom-NativeHeap "victory.exe: profile `"The Culling`", matched application `"victory.exe`" (lookup `"C:\x\victory.exe`"), shader heap not set`nxiaohu.exe: profile `"Some Game`", matched application `"xiaohu.exe`" (lookup `"xiaohu.exe`"), shader heap not set`n$row"
+    $o5 = ConvertFrom-NativeHeap "custom.exe: profile `"Some Game`", matched application `"custom.exe`" (lookup `"custom.exe`"), shader heap not set`n$row"
+    $o6 = ConvertFrom-NativeHeap 'nxiaohu.exe: profile "Xiaohu (shader heap)", matched application "nxiaohu.exe" (lookup "nxiaohu.exe"), shader heap 1023.5 MiB (0x3FF80000)'
+    Test-That ($o4.Other -ceq 'Some Game' -and $o5.Other -ceq 'Some Game' -and $o6.Checked -and $o6.HeapMB -eq 1023 -and $o6.Low -and -not (Test-NativeHeapAsk $o4) -and -not (Test-NativeHeapAsk $o2) -and (Test-NativeHeapAsk $o1)) 'where another program''s entry stands in the way of the tool nobody is asked for a permission that leads to nothing'
+    $no = @{ Code = 1; Output = 'ERROR: Administrator elevation was canceled or failed: x' }; $four = @{ Code = 4; Output = '' }
+    $w1 = Get-NativeHeapWhy $no $o1 'en'; $w2 = Get-NativeHeapWhy $null $o2 'en'; $w3 = Get-NativeHeapWhy $four $o1 'en'; $w4 = Get-NativeHeapWhy $null $null 'en'; $w5 = Get-NativeHeapWhy @{ Code = $null } $null 'en'
+    Test-That ($w1.Contains($NativeEnglish.heap_why_no) -and $w2.Contains('"Some Game"') -and $w3.Contains('code 4') -and $w4.Contains('code -1') -and $w5.Contains('code -1') -and $w1.StartsWith($NativeEnglish.heap_failed) -and $w1.EndsWith($NativeEnglish.heap_later)) "why it could not be set is said ($w2)"
+    $full = ConvertFrom-NativeHeap 'nxiaohu.exe: profile "Xiaohu (shader heap)", matched application "nxiaohu.exe", shader heap 2048 MiB'
+    $kept = @((Get-NativeHeapKept '' $o1 $four '4.0.3'), (Get-NativeHeapKept '' $o1 $no '4.0.3'), (Get-NativeHeapKept '' $o2 @{ Code = 3 } '4.0.3'), (Get-NativeHeapKept 'failed 4.0.3' $full), (Get-NativeHeapKept 'no 4.0.3' $full), (Get-NativeHeapKept 'failed 4.0.3' $o1), (Get-NativeHeapKept '' $full $four '4.0.3')) -join '|'
+    Test-That ($kept -ceq 'failed 4.0.3|||' + '|no 4.0.3|failed 4.0.3|') "a failed try is kept until the room is there; a No to Windows and an entry in the way are no failed try ($kept)"
+    $names = [Management.Automation.Language.Parser]::ParseFile((Join-Path $scripts 'fix-nvidia-shader-heap.ps1'), [ref]$null, [ref]$null).Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-HeapNames' }, $true).Extent.Text
+    . ([scriptblock]::Create($names))
+    $said = @(((Get-HeapNames 'C:\a b\victory.exe' $true) -join ','), ((Get-HeapNames 'C:\a\Custom.exe' $true) -join ','), ((Get-HeapNames 'C:\a\xiaohu.exe' $false) -join ',')) -join ' '
+    Test-That ($said -ceq 'victory.exe,xiaohu.exe,nxiaohu.exe victory.exe,xiaohu.exe,Custom.exe,nxiaohu.exe victory.exe,xiaohu.exe') "the driver is asked for every name the call writes for, a renamed program's too ($said)"
     $hint = { param($why) [bool](Get-NativeScannerHint $why $repo 'en') }
     Test-That ((& $hint 'writing: Access is denied. (os error 5)') -and (& $hint 'starting C:\a b\native\nxiaohu.exe: The system cannot find the file specified. (os error 2)') -and (& $hint 'starting C:\a b\native\xiaohu-native.exe: not found (os error 2)') -and (& $hint 'native         the game is running already') -and -not (& $hint 'reading C:\x.rpf: not found (os error 2)') -and -not (& $hint 'the disk is full (os error 112)') -and -not (& $hint 'os error 53')) 'a file a virus scanner took is said in words, other faults are not laid on it'
 
@@ -624,10 +723,10 @@ public static class XiaohuCloudTest {
     } finally { foreach ($p in $made) { Stop-NativeTree $p; [void]$p.WaitForExit(5000); $p.Dispose() }; [Environment]::SetEnvironmentVariable('XIAOHU_NATIVE_TEST', $was3) }
     [IO.File]::Delete("$($dirs[0])\nxiaohu.exe"); [IO.File]::Delete("$($dirs[0])\xiaohu-native.exe")
 
-    $free = ConvertFrom-NativeHeap "victory.exe: profile `"Xiaohu`", shader heap 2048 MiB`nnxiaohu.exe: in no profile, shader heap not set (the driver's 512 MiB), dxcache dir not set (driver default); lookup `"nxiaohu.exe`""
-    Test-That ((Test-NativeHeapAsk $free) -and (Test-NativeHeapAsk $free 'yes') -and -not (Test-NativeHeapAsk $free 'no') -and -not (Test-NativeHeapAsk $free 'failed 4.0.2' '4.0.2') -and (Test-NativeHeapAsk $free 'failed 4.0.2' '4.0.3') -and -not (Test-NativeHeapAsk $h1) -and -not (Test-NativeHeapAsk $h3) -and -not (Test-NativeHeapAsk $h4) -and -not (Test-NativeHeapAsk $null)) 'with the driver''s own 512 MB the player is asked before the start, and a No is kept'
+    $free = ConvertFrom-NativeHeap "victory.exe: profile `"Xiaohu (shader heap)`", shader heap 2048 MiB`nnxiaohu.exe: in no profile, shader heap not set (the driver's 512 MiB), dxcache dir not set (driver default); lookup `"nxiaohu.exe`""
+    Test-That ((Test-NativeHeapAsk $free) -and (Test-NativeHeapAsk $free 'yes') -and (Test-NativeHeapAsk $free 'no' '4.0.1') -and (Test-NativeHeapAsk $free 'no 4.0.1' '4.0.2') -and -not (Test-NativeHeapAsk $free 'no 4.0.1' '4.0.1') -and -not (Test-NativeHeapAsk $free 'no') -and -not (Test-NativeHeapAsk $free 'failed 4.0.2' '4.0.2') -and (Test-NativeHeapAsk $free 'failed 4.0.2' '4.0.3') -and -not (Test-NativeHeapAsk $h1) -and -not (Test-NativeHeapAsk $h3) -and -not (Test-NativeHeapAsk $h4) -and -not (Test-NativeHeapAsk $null)) 'with the driver''s own 512 MB the player is asked before the start, and a No is kept until the next version'
     Test-That ((Get-NativeScannerHint 'starting C:\a\nxiaohu.exe: blocked (os error 4551)' $repo 'en') -ceq $NativeEnglish.ask_smartapp) 'what Smart App Control stops is said by its name'
-    Test-That ((& $hint 'starting the program that makes the pipelines: The system cannot find the file specified. (os error 2)') -and -not (& $hint 'reading the list of pipelines: not found (os error 2)')) 'the game''s program gone before the pipelines: a scanner, in words'
+    Test-That ((& $hint 'starting the program that makes the pipelines: The system cannot find the file specified. (os error 2)') -and (& $hint 'failed: starting nxiaohu.exe, which makes the pipelines: The system cannot find the file specified. (os error 2)') -and -not (& $hint 'reading the list of pipelines: not found (os error 2)')) 'the game''s program gone before the pipelines: a scanner, in words'
     $NativeLanguage = 'en'; $sac = Get-NativeBlockedText (New-Object ComponentModel.Win32Exception(4551)); $gone = Get-NativeBlockedText (New-Object ComponentModel.Win32Exception(2)); $NativeLanguage = ''
     Test-That ($sac -ceq $NativeEnglish.ask_smartapp -and $gone.StartsWith($NativeEnglish.folder_unsure)) 'Smart App Control does not hide behind the folders'
 
@@ -683,6 +782,31 @@ public static class XiaohuCloudTest {
     [IO.File]::SetLastWriteTime($log, (Get-Date).AddHours(-1)); $b5 = Test-NativeStartBad (& $mark -5) $place
     Test-That ($b1.Bad -and $b1.Why -and -not $b2.Bad -and $b3.Bad -and -not $b4.Bad -and $b5.Bad) 'the next launcher knows of a start that froze the PC, and not of one that ran'
     Test-That (@(Get-NativeReportLines @{} $repo)[0] -like 'Engine:*Classic is chosen*' -and @(Get-NativeReportLines @{} $repo -Now (Get-Date).AddDays(20)).Count -eq 0) 'Classic is chosen and it ran lately: it is in the report, later not'
+    $form = "WARN xiaohu_native_pc::render::nvidia: PC renderer: FORM NOT TAKEN: the driver does not take mesh 00000000000000a{0} with pixel 00000000000000b0 in the form for NVIDIA's cards, so the usual one runs: the card refuses it`r`n"
+    $early = "WARN xiaohu_native_pc::render::nvidia: PC renderer: THE PACK LACKS PROGRAMS for XIAOHU_NATIVE_LEAVES, XIAOHU_NATIVE_WIDE_LOADS: those switches do nothing until it is made anew (delete render.pack)`r`n" +
+        "WARN xiaohu_native_pc::render::broken: PC renderer: not compiled: 0123456789abcdef0123456789abcdef compute 00000000000000c0, in the form for NVIDIA's cards: the usual one runs`r`n" +
+        "WARN xiaohu_native_pc::render::broken: PC renderer: not compiled: 1123456789abcdef0123456789abcdef mesh 00000000000000d0`r`n"
+    $says = { @(Get-NativeReportLines @{} $repo | Where-Object { $_ -cmatch 'FORM NOT TAKEN by|^Native: +(?:THE PACK LACKS|not compiled)' }) }
+    Put $log ($early + ($form -f 1) + ($form -f 1) + ("WARN another`r`n" * 20))
+    $f1 = @(& $says)
+    Test-That ($f1.Count -eq 4 -and $f1[3] -like '*by this driver: 1, mesh 00000000000000d0' -and $f1[0] -like '*runs: compute 00000000000000c0' -and $f1[1] -like '*runs: mesh 00000000000000a1 with pixel 00000000000000b0' -and $f1[2] -like '*LACKS PROGRAMS for XIAOHU_NATIVE_LEAVES, XIAOHU_NATIVE_WIDE_LOADS') "programs the driver did not take and switches without programs are named, though other warnings came after ($($f1 -join ' | '))"
+    Put $log ($early + ("INFO filler line of a long log`r`n" * 50000) + (1..6 | ForEach-Object { $form -f $_ }))
+    $f2 = @(& $says)
+    Test-That ($f2.Count -eq 7 -and $f2[0] -like '*compute 00000000000000c0' -and $f2[4] -like '*: 7 in all' -and $f2[5] -like '*LACKS PROGRAMS*') "in a long log too, four of them and how many there are ($($f2 -join ' | '))"
+    Put $log "INFO fine`r`n"
+    Test-That (@(& $says).Count -eq 0) 'nothing of it where all of them were taken'
+    # seeded-from.txt: header above > 4 KB of checksums is still read; missing date/count leaves the line out.
+    $seedFile = Join-Path $place.Title 'seeded-from.txt'
+    $bigSums = (1..120 | ForEach-Object { ('0' * 64) + "  saves\0009000000000001\slot_$_\v1\blob" }) -join "`r`n"
+    Put $seedFile ("# header`r`ncopied=2026-12-28T12:00:00Z`r`nfrom=classic`r`nsaves=3`r`nleft_out=1`r`n" + $bigSums + "`r`n")
+    Test-That ((@(Get-NativeReportLines @{} $repo) -contains 'Native:    3 saves copied at 2026-12-28T12:00:00Z, 1 left out')) 'a long seeded-from.txt still has its header read'
+    Put $seedFile "# no fields yet`r`nfrom=classic`r`n"
+    Test-That (-not (@(Get-NativeReportLines @{} $repo) -like '*saves copied*')) 'seeded-from.txt without count or date leaves the line out'
+    Put $seedFile "saves=2`r`n"
+    Test-That ((Format-NativeSeedLine $seedFile) -ceq 'Native:    2 saves copied') 'seeded-from.txt with count alone has no empty date or left out'
+    Put $seedFile "copied=2026-12-28T12:00:00Z`r`n"
+    Test-That ((Format-NativeSeedLine $seedFile) -ceq 'Native:    saves copied at 2026-12-28T12:00:00Z') 'seeded-from.txt with date alone has no empty count or left out'
+    [IO.File]::Delete($seedFile)
     if (-not $NoReport) {
         $who = 'Bob Secret'
         Put $log ("INFO card: AMD Radeon RX 6600`r`nINFO opening C:\Users\$who\Documents\x.bin`r`nWARN user $env:USERNAME on $env:COMPUTERNAME`r`nINFO data in $($place.Data)\saves mail bob@example.org`r`nERROR start: the game cannot start: no room for C:\Users\$who\y`r`n")

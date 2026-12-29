@@ -27,6 +27,8 @@ pub struct Counts {
     /// Blocks that were done later than a step after they were given or not taken at all, and the longest any took from there to its end.
     pub late: AtomicU64,
     pub longest: AtomicU64,
+    /// The longest a packet took from when it was given to its end. (It has some tens of milliseconds.)
+    pub longest_packet: AtomicU64,
 }
 
 pub fn add(count: &AtomicU64, more: u64) {
@@ -58,7 +60,7 @@ impl Counts {
         );
         let _ = write!(
             line,
-            "Opus {} packets in {:.0} ms, {} bad; reverb {} blocks in {:.0} ms, {} late, the longest {:.1} ms",
+            "Opus {} packets in {:.0} ms, {} bad; reverb {} blocks in {:.0} ms, {} late, the longest {:.1} ms; a packet {:.1} ms on its way at the most",
             of(&self.packets),
             ms(&self.packet_time),
             of(&self.bad_packets),
@@ -66,6 +68,7 @@ impl Counts {
             ms(&self.block_time),
             of(&self.late),
             ms(&self.longest),
+            ms(&self.longest_packet),
         );
         line
     }

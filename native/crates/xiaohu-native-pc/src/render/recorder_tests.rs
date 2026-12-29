@@ -77,6 +77,9 @@ impl Lists for AtOnce {
     fn through(&self, when: Instant) -> bool {
         self.open.lock().unwrap().values().all(|(_, since)| *since > when)
     }
+    fn since(&self, open: &Open) -> Instant {
+        self.open.lock().unwrap()[&open.number].1
+    }
 }
 
 // The engine's functions.
@@ -623,6 +626,14 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     (want[1], want[8], want[3]) = (0, 0, 0);
     assert_eq!(d.results(want.len()), want);
     d.rec.segment();
+    // What a segment has sent counts as its own until it is over: a later list of it waits for none of that.
+    assert_eq!(d.rec.mine(), None);
+    // SAFETY: as above.
+    assert!(unsafe { d.rec.aside(&[], |_| ()) && d.rec.begin() });
+    let first = d.rec.first.expect("one was sent");
+    assert!(first <= d.rec.began && d.rec.mine() == Some(first));
+    d.rec.segment();
+    assert_eq!((d.rec.first, d.rec.mine()), (None, None));
     d.r.frame();
     d.quiet();
     true

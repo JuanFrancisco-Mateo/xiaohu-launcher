@@ -3,7 +3,7 @@
 //! menu has beyond Classic's is drawn in the same way: the search, the switch for all settings, the buttons over the foot with their menus.
 //!
 //! Sizes are Classic's units: 1120 x 826 for the box, one a texel at 1080 lines.
-use super::dmenu::{ActionBar, BarLine, BarMenu, BarSpot, EntryLook, Hit, Hits, Mark, MenuRow, MenuView, RowKind, Tone};
+use super::dmenu::{ActionBar, BarLine, BarMenu, BarSpot, EntryLook, Hit, Hits, Mark, MenuRow, MenuView, RowKind, Tone, WARNS};
 use crate::panels::brand::canvas::*;
 use crate::panels::brand::font::{Weight, measure_proportional};
 use crate::panels::brand::pen::{Ink, NONE, Pen, Rgb, solid};
@@ -493,7 +493,9 @@ fn values(p: &mut Pen, v: &MenuView, g: &Geo, chosen: usize, first: usize) {
 
 /// What the row does, and what is to be known about it; what a change just did comes first, in orange.
 fn about(p: &mut Pen, v: &MenuView, g: &Geo) {
-    let ([y0, y1], warns) = (g.about, !v.note.is_empty());
+    // (Lines that warn come before the help too, where there is room for them in any case.)
+    let warnings = || v.notes.iter().filter_map(|note| note.strip_prefix(WARNS));
+    let ([y0, y1], warns) = (g.about, !v.note.is_empty() || warnings().next().is_some());
     let [left, right] = [12.0, g.w - 12.0];
     p.round([left, y0, right, y1], 8.0, if warns { ink::INFO_AMBER } else { ink::INFO }, 1.0, if warns { ink::PICKED_EDGE } else { ink::EDGE_INFO });
     let x = if g.dock { left + 14.0 } else { 58.0 };
@@ -503,11 +505,9 @@ fn about(p: &mut Pen, v: &MenuView, g: &Geo) {
     }
     let room = right - 14.0 - x;
     let mut parts: Vec<(&str, Rgb)> = Vec::new();
-    if warns {
-        parts.push((&v.note, ink::ABOUT_AMBER));
-    }
+    parts.extend(std::iter::once(&*v.note).chain(warnings()).map(|text| (text, ink::ABOUT_AMBER)));
     parts.push((&v.about, ink::ABOUT));
-    for note in &v.notes {
+    for note in v.notes.iter().filter(|note| !note.starts_with(WARNS)) {
         let (first, plain) = note.split_once('\t').unwrap_or((note, ""));
         parts.extend([(first, ink::COUNTER), (plain, ink::KEY_DOES)].into_iter().filter(|(text, _)| !text.trim().is_empty()));
     }

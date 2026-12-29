@@ -14,7 +14,6 @@ use std::time::Instant;
 use xiaohu_native_opus::Decoder;
 
 use crate::counts::{add, time};
-use crate::crew::{Haste, Job};
 use crate::{Sound, guard, lock, memory, program, sound};
 
 const STREAMS: usize = 256;
@@ -92,6 +91,7 @@ struct Packet {
     samples: *mut f32,
     drop: usize,
     channels: usize,
+    given: Instant,
 }
 
 #[derive(Default)]
@@ -168,10 +168,10 @@ impl Sound {
             data.copy_from_nonoverlapping(request.packet.add(HEAD), bytes);
             let samples = block.add(SLOTS * PACKET + slot * SAMPLES).cast();
             let (drop, channels) = ((request.drop as usize).min(FRAMES), request.channels.clamp(1, 2) as usize);
-            lock(&stream.decoding).packet = Some(Packet { data, bytes, samples, drop, channels });
+            lock(&stream.decoding).packet = Some(Packet { data, bytes, samples, drop, channels, given: Instant::now() });
         }
         stream.way.store(ON_ITS_WAY, Release);
-        self.crew.send(Job::Packet(at), Haste::Soon);
+        self.send_packet(at);
     }
 
     /// A thread's turn: the packet on its way in stream `at`.
@@ -179,7 +179,7 @@ impl Sound {
         let stream = &self.streams.0[at];
         let mut decoding = lock(&stream.decoding);
         let Decoding { decoder, packet } = &mut *decoding;
-        let Some(Packet { data, bytes, samples, drop, channels }) = *packet else {
+        let Some(Packet { data, bytes, samples, drop, channels, given }) = *packet else {
             return;
         };
         let begun = Instant::now();
@@ -206,8 +206,11 @@ impl Sound {
             }
         };
         *packet = None;
+        // (As soon as it is done the engine's mixer may leave the next one here, and it must not wait for a thread below it that has just lost its processor.)
+        std::mem::drop(decoding);
         self.packet_done(stream, frames * channels);
         time(&self.counts.packets, &self.counts.packet_time, begun);
+        self.counts.longest_packet.fetch_max(given.elapsed().as_nanos() as u64, Relaxed);
     }
 
     /// After an error of ours in the middle of a packet: silence, and a new decoder for the next.

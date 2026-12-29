@@ -8,6 +8,8 @@
 //! A list takes a timestamp of the card's wherever the kind of its work changes, and one at its end. When the card is through with it
 //! ([`super::submit`] knows), the time between two of them is added to what the work was. Nothing waits for a timestamp. Work of two kinds that
 //! overlaps on the card counts for the later one, and a queue's time holds whatever the other queue's work took from it.
+//!
+//! Behind each such line comes a second one that adds up all of it, the short ones too, by what it is for ([`super::purpose`]).
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -24,6 +26,8 @@ use crate::d3d::err;
 const MARKS: usize = 2048;
 /// Lists that have some, by their number.
 const LISTS: usize = 2048;
+/// So many programs are named for each purpose.
+const EXAMPLES: usize = 4;
 /// Kinds a report names, on the graphics queue and on the compute queue.
 const NAMED: [usize; 2] = [36, 14];
 
@@ -166,11 +170,11 @@ impl Clock {
     }
 
     /// What was looked at is over and done with: neither its sums nor its names (textures get other numbers) are for the next time.
-    fn brief(&self) -> String {
+    fn brief(&self) -> [String; 2] {
         super::crawl::took(self.worked());
-        let line = self.line();
+        let lines = self.lines();
         lock(&self.names).clear();
-        line
+        lines
     }
 
     /// How many milliseconds of a frame the card worked on the graphics queue, since the last report.
@@ -179,8 +183,8 @@ impl Clock {
         s.queues[0].busy as f64 / self.rate / s.frames.max(1) as f64
     }
 
-    /// The time since the last report, per frame.
-    pub(crate) fn line(&self) -> String {
+    /// The time since the last report, per frame: by kinds of work, the longest first; and by what they are for.
+    pub(crate) fn lines(&self) -> [String; 2] {
         let s = std::mem::take(&mut *lock(&self.sums));
         let names = lock(&self.names);
         let frames = s.frames.max(1) as f64;
@@ -205,8 +209,37 @@ impl Clock {
             }
             text.push(';');
         }
-        text
+        [text, by_purpose(&s, &names, ms)]
     }
+}
+
+/// All of it by what it is for, each with its longest programs. `ms`: of some ticks, per frame.
+fn by_purpose(s: &Sums, names: &HashMap<u64, String>, ms: impl Fn(u64) -> f64) -> String {
+    fn longest<K>(of: impl IntoIterator<Item = (K, u64)>) -> Vec<(K, u64)> {
+        let mut all: Vec<_> = of.into_iter().collect();
+        all.sort_by_key(|(_, ticks)| std::cmp::Reverse(*ticks));
+        all
+    }
+    let mut text = String::from("what the card's time per frame went to:");
+    for (n, queue) in ["graphics", "compute"].iter().enumerate() {
+        let mut all: HashMap<&str, HashMap<&str, u64>> = HashMap::new();
+        for ((_, kind), (ticks, _)) in s.kinds.iter().filter(|((of, _), _)| *of == n) {
+            let (what, which) = super::purpose::of_work(names.get(kind).map_or("?", |n| n.as_str()));
+            *all.entry(what).or_default().entry(which).or_default() += ticks;
+        }
+        if all.is_empty() {
+            continue;
+        }
+        text.push_str(&format!(" on the {queue} queue"));
+        for ((what, of), ticks) in longest(all.into_iter().map(|(what, of)| { let ticks = of.values().sum::<u64>(); ((what, of), ticks) })) {
+            let of = longest(of);
+            let named: Vec<String> = of.iter().take(EXAMPLES).map(|(which, ticks)| format!("{which} {:.2}", ms(*ticks))).collect();
+            let more = if of.len() > EXAMPLES { format!(", {} more", of.len() - EXAMPLES) } else { String::new() };
+            text.push_str(&format!(" | {what} {:.2} ms ({}{more})", ms(ticks), named.join(", ")));
+        }
+        text.push(';');
+    }
+    text
 }
 
 // SAFETY: D3D12 objects are free-threaded; a list's place among the answers is its own.
@@ -350,8 +383,8 @@ impl Looks {
     }
 }
 
-/// A frame is over. A line for the log, if frames were looked at and the card is through with them.
-pub(crate) fn frame() -> Option<String> {
+/// A frame is over. Lines for the log, if frames were looked at and the card is through with them.
+pub(crate) fn frame() -> Option<[String; 2]> {
     static LOOKS: Mutex<(Looks, Option<Instant>)> = Mutex::new((Looks::NEW, None));
     let clock = there()?;
     if wanted() > 0 {
@@ -418,14 +451,31 @@ mod tests {
             assert!(large.0 > small.0, "{large:?} {small:?}");
             assert!(q.busy >= large.0 && q.busy <= q.last - q.first, "{} of {}", q.busy, q.last - q.first);
         }
-        let line = clock.line();
+        let [line, purposes] = clock.lines();
         assert!(line.contains("over 2 frames") && line.contains("a large copy") && line.contains("a small one"), "{line}");
-        assert!(clock.line().contains("over 0 frames") && lock(&clock.sums).kinds.is_empty());
+        assert!(purposes.contains(" on the graphics queue | other ") && purposes.contains("(a large copy ") && !purposes.contains("compute"), "{purposes}");
+        assert!(clock.lines()[0].contains("over 0 frames") && lock(&clock.sums).kinds.is_empty());
         assert!(!lock(&clock.names).is_empty());
         clock.brief();
         assert!(lock(&clock.names).is_empty());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// Whatever has no line of its own is in it all the same.
+    #[test]
+    fn all_of_it_is_added_up_by_what_it_is_for() {
+        let mut names = HashMap::from([(1, "cs=01 CS_FinalGather_0".to_owned()), (2, "cs=02 CS_IrradianceCache_Shade".to_owned()), (3, "our own: DLSS".to_owned())]);
+        names.extend((10..16).map(|n| (n, format!("cs={n} CS_Bloom{n}"))));
+        let mut s = Sums::default();
+        s.kinds.extend([((0, 1), (500, 1)), ((0, 2), (1500, 2)), ((0, 3), (700, 1)), ((1, 1), (40, 1)), ((0, 99), (10, 1))]);
+        s.kinds.extend((10..16).map(|n| ((0, n), (n, 1))));
+        assert_eq!(by_purpose(&s, &names, |ticks| ticks as f64 / 100.0), concat!(
+            "what the card's time per frame went to: on the graphics queue | light around 20.00 ms (CS_IrradianceCache_Shade 15.00, CS_FinalGather_0 5.00)",
+            " | upscaler 7.00 ms (DLSS 7.00) | after the picture 0.75 ms (CS_Bloom15 0.15, CS_Bloom14 0.14, CS_Bloom13 0.13, CS_Bloom12 0.12, 2 more)",
+            " | other 0.10 ms (? 0.10); on the compute queue | light around 0.40 ms (CS_FinalGather_0 0.40);"
+        ));
+        assert_eq!(by_purpose(&Sums::default(), &names, |_| 0.0), "what the card's time per frame went to:");
     }
 
     #[test]
@@ -479,7 +529,7 @@ mod tests {
         assert_eq!(all, [(0, vec![]), (7, vec![0, 1, 2]), (8, vec![])]);
         all.iter().filter(|(_, marks)| !marks.is_empty()).for_each(|(number, marks)| clock.landed(0, *number, marks));
         clock.frame();
-        let line = clock.brief();
+        let [line, _] = clock.brief();
         assert!(line.contains("in 2 kinds more than these") && line.contains("kind "), "{line}");
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));

@@ -273,7 +273,10 @@ impl Submission {
                             g.ran.push((open.number, open.marks));
                             self.counts.ran[which].fetch_add(1, Relaxed);
                         }
-                        _ => self.lost(open, &self.counts.wrong),
+                        _ => {
+                            crate::engine::threads_async::stops("a list was of the wrong kind for its queue and did not run");
+                            self.lost(open, &self.counts.wrong);
+                        }
                     }
                 }
                 Order::Wait { address, value } => {
@@ -565,6 +568,10 @@ impl Submission {
 impl Lists for Submission {
     fn through(&self, when: Instant) -> bool {
         Submission::through(self, when)
+    }
+
+    fn since(&self, open: &Open) -> Instant {
+        lock(&self.pairs)[open.number].since
     }
 
     fn open(&self, compute: bool) -> Result<Open, String> {

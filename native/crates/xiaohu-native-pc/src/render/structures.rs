@@ -182,6 +182,7 @@ impl Recorder {
                 return;
             }
             self.barriers();
+            self.puts_together(true);
             let r = self.shared();
             let mut batch = Batch::default();
             for job in jobs {
@@ -242,7 +243,7 @@ impl Recorder {
     fn on_card(&self, address: u64, len: u64) -> u64 {
         let space = &self.shared().space;
         let address = space.title_address(address);
-        if address != 0 && !space.backed(address, len) && pieces::around(address as usize).is_none() {
+        if address != 0 && (!space.backed(address, len) || space.is_copy(address, len)) && pieces::around(address as usize).is_none() {
             // (Streamed memory, and its buffer is gone: see [`Space::copy_for_now`](super::super::space::Space::copy_for_now).)
             if let Err(why) = space.copy_for_now(address, len) {
                 self.shared().why_of("a ray structure's input is gone", || why.clone());
@@ -346,6 +347,9 @@ impl Recorder {
                 0
             } else {
                 let (at, to) = self.room(48, 16);
+                if !self.had_room() {
+                    return Err("no room for where a geometry lies".into());
+                }
                 // SAFETY: room for them.
                 unsafe { to.cast::<[f32; 12]>().write_unaligned(rows) };
                 r.views.tables.va + at

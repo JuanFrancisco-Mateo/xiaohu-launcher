@@ -8,9 +8,11 @@
 //! it goes by first and changes nothing when a byte differs. None changes what happens while the
 //! title's own code goes well.
 
+mod absent_part;
 mod lost_entity;
 mod missing_parts;
 mod phase_ring;
+mod unlisted_size;
 mod vehicle_places;
 
 use xiaohu_native_loader::DetourError;
@@ -18,7 +20,7 @@ use xiaohu_native_loader::DetourError;
 const SWITCH: &str = "XIAOHU_NATIVE_TITLE_ENDS";
 
 /// A place in the title and the code that stands there.
-struct Site {
+pub(super) struct Site {
     at: usize,
     code: &'static [u8],
 }
@@ -45,6 +47,8 @@ const GUARDS: &[Guard] = &[
     missing_parts::INTERIOR,
     missing_parts::PAGE,
     missing_parts::CHILD,
+    absent_part::GUARD,
+    unlisted_size::GUARD,
     phase_ring::GUARD,
 ];
 
@@ -151,7 +155,7 @@ fn said(times: u64) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -201,15 +205,15 @@ mod tests {
     /// A piece of the title's address space, for tests that run the title's own instructions with a
     /// guard in them.
     #[cfg(windows)]
-    pub(super) struct Image {
-        pub(super) base: usize,
+    pub(in crate::engine) struct Image {
+        pub(in crate::engine) base: usize,
         pages: usize,
     }
 
     #[cfg(windows)]
     impl Image {
         /// `sites` and `more` at their places, from the first to the last; `int3` between them.
-        pub(super) fn of(sites: &[Site], more: &[(usize, &[u8])]) -> Self {
+        pub(in crate::engine) fn of(sites: &[Site], more: &[(usize, &[u8])]) -> Self {
             use windows_sys::Win32::System::Memory::{
                 MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
             };
@@ -235,7 +239,7 @@ mod tests {
         }
 
         /// The address of the title's `at`.
-        pub(super) fn at(&self, at: usize) -> usize {
+        pub(in crate::engine) fn at(&self, at: usize) -> usize {
             self.base.wrapping_add(at)
         }
     }

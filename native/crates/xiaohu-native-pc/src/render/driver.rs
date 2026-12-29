@@ -14,6 +14,7 @@ use std::ffi::c_void;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
@@ -244,6 +245,41 @@ pub(super) fn look(last: &mut Option<(Instant, Duration)>) {
         // (One of them may have ended, and its time with it.)
         LATELY.store((now.1.saturating_sub(was).as_secs_f64() / (now.0 - when).as_secs_f64().max(0.001) * 1e6) as u64, Relaxed);
     }
+    aside();
+}
+
+/// What `XIAOHU_NATIVE_DRIVER_THREADS` says: nothing (Windows chooses), or the processors of [`crate::system::cores::aside`], perhaps with their number.
+fn places(said: Option<&str>) -> Option<Option<usize>> {
+    match said.unwrap_or_default().trim() {
+        "1" | "on" => Some(None),
+        n => n.parse().ok().filter(|&n| n > 1).map(Some),
+    }
+}
+
+/// Keeps those threads where they are in few others' way, if it is asked for.
+///
+/// They work for minutes, on up to a third of a player's processors, and Windows puts them on the other half of the very cores the engine records on. It is
+/// a wish, and for several processors: held hard to two of them, one that has a lock of the driver's could keep a frame waiting.
+fn aside() {
+    static THERE: OnceLock<Vec<u32>> = OnceLock::new();
+    static KNOWN: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+    let there = THERE.get_or_init(|| match places(std::env::var("XIAOHU_NATIVE_DRIVER_THREADS").ok().as_deref()) {
+        Some(last) => crate::system::cores::aside(last),
+        None => Vec::new(),
+    });
+    if there.is_empty() {
+        return;
+    }
+    let all = xiaohu_native_loader::Thread::others();
+    let now: BTreeSet<u32> = all.iter().filter(|t| t.name().starts_with("D3D Background")).map(|t| t.id()).collect();
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let new = now.iter().filter(|id| !known.contains(*id)).filter(|id| crate::system::cores::puts_aside(**id, there)).count();
+    if new > 0 {
+        let on = there.len();
+        tracing::info!("PC renderer: {new} threads the driver compiles with beside the game keep to {on} processors (XIAOHU_NATIVE_DRIVER_THREADS=0: to none)");
+    }
+    // (Not more than there are now: Windows gives a number again to another thread.)
+    *known = now;
 }
 
 /// How many milliseconds they worked in a second.
@@ -408,5 +444,12 @@ mod tests {
         println!("its own threads took {:?} until now; {looks} looks", behind());
         assert!(looks > 5);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn its_threads_are_left_alone_unless_somebody_says_where() {
+        assert!([None, Some(""), Some(" 0 "), Some("off"), Some("-3"), Some("x")].map(places).iter().all(Option::is_none));
+        assert_eq!([Some("1"), Some(" on ")].map(places), [Some(None); 2]);
+        assert_eq!(places(Some("4")), Some(Some(4)));
     }
 }

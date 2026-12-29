@@ -23,6 +23,7 @@ mod ahead;
 mod alike;
 mod antilag;
 mod asked;
+mod awake;
 mod arch;
 pub mod bindings;
 mod broken;
@@ -37,6 +38,7 @@ mod crash;
 pub(crate) mod crawl;
 pub(crate) use crash::after_loss as watch_the_card;
 pub(crate) mod cvv;
+mod drain;
 mod driver;
 mod driver_profile;
 pub(crate) mod created;
@@ -83,6 +85,7 @@ pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod laid;
 mod lead;
+mod lead_depth;
 mod lend;
 pub(crate) mod light;
 mod layouts;
@@ -90,6 +93,7 @@ pub(crate) mod libraries;
 pub(crate) mod limit;
 pub(crate) mod mapper;
 mod meanwhile;
+mod meshtrim;
 mod met;
 mod ngx_memory;
 mod nvidia;
@@ -104,6 +108,7 @@ mod passes;
 pub mod pictures;
 mod porter;
 mod present;
+mod purpose;
 mod listing;
 mod looks;
 mod room_left;
@@ -120,6 +125,8 @@ pub(crate) mod rays;
 pub(crate) mod read_back;
 pub(crate) mod recorder;
 mod rectangles;
+mod relative;
+mod reset;
 pub(crate) mod reflex;
 pub(crate) mod records;
 pub(crate) mod renewed;
@@ -217,6 +224,11 @@ pub fn contact_sheet(path: &std::path::Path) {
 /// How many of the engine's pipelines are asked for and not made yet.
 pub fn pipelines_waiting() -> u64 {
     hooks::pipelines_waiting()
+}
+
+/// What was drawn with so far is written down when this comes back, or `most` is over; `last`: and nothing more is ([`ahead::written`]).
+pub(crate) fn drawn_is_written(most: std::time::Duration, last: bool) -> bool {
+    ahead::written(most, last)
 }
 
 /// Whether pipelines nobody wants any more stay ([`pipelines::all_stay`]).

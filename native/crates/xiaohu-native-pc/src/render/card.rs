@@ -85,6 +85,11 @@ pub(super) fn is_amds() -> bool {
     NUMBERS.get().is_some_and(|&[maker, _]| maker == 0x1002)
 }
 
+/// The renderer's card is NVIDIA's. (Nobody's until there is one.)
+pub(super) fn is_nvidias() -> bool {
+    NUMBERS.get().is_some_and(|&[maker, _]| maker == 0x10de)
+}
+
 /// The PC is a Steam Deck, by its processor's graphics.
 pub(crate) fn is_steam_deck() -> bool {
     NUMBERS.get().is_some_and(|&numbers| deck(numbers))
@@ -187,7 +192,18 @@ static IS_SHORT: AtomicBool = AtomicBool::new(false);
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
     let raw = memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
-    super::guard::frame(raw, super::generate::is_made);
+    super::guard::frame(
+        raw,
+        super::generate::is_made,
+        (
+            || super::handles::files().map_or(0, |files| files.kept_for_later() + files.memory().1),
+            |bytes| {
+                if let Some(files) = super::handles::files() {
+                    files.want_free(bytes);
+                }
+            },
+        ),
+    );
     let free = raw.map(|[used, room]| super::limit::of(super::guard::given(room)).saturating_sub(used));
     IS_SHORT.store(free.is_some_and(|free| super::guard::is_short(free, SHORT, short())), Relaxed);
 }
@@ -213,13 +229,13 @@ pub(super) fn is_done_with(since: Instant) -> bool {
 ///
 /// (The highest number there is, `MAXIMUM`, is not for every program, as Microsoft says; a heap that is refused it would count as the textures of the
 /// files do. The end of the pictures' own range is above all of them, and for everybody.)
-pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
+pub(super) fn stays<T: Interface>(device: &ID3D12Device, heap: &T, above: bool) {
     let how = match above {
         true if ranks() => D3D12_RESIDENCY_PRIORITY(D3D12_RESIDENCY_PRIORITY_HIGH.0 | 0xFFFF),
         true => D3D12_RESIDENCY_PRIORITY_MAXIMUM,
         false => D3D12_RESIDENCY_PRIORITY_HIGH,
     };
-    // SAFETY: a live heap; both lists live for the call. (If it fails the heap counts as others do.)
+    // SAFETY: a live heap, or something else with memory of its own; both lists live for the call. (If it fails it counts as others do.)
     let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &how)) };
 }
 
@@ -486,7 +502,12 @@ pub(super) fn make() -> Result<(), String> {
             refused.push(format!("{name} does not have {}", lacks.join(", ")));
             continue;
         }
-        if !can.in_place && !crawl::by_copies() {
+        if !can.in_place && !crawl::by_copies() && xiaohu_native_core::cards::never_has_resizable_bar(&name) {
+            tracing::info!(
+                "PC renderer: {name} is of a kind without Resizable BAR: what the processor writes goes there by copies, and small things are read over the \
+                 bus. There is nothing to change"
+            );
+        } else if !can.in_place && !crawl::by_copies() {
             tracing::warn!(
                 "PC renderer: the processor cannot write {name}'s memory in place (is Resizable BAR on in the computer's firmware?): what it writes goes there \
                  by copies, and small things are read over the bus, which is slower{}",
@@ -495,6 +516,7 @@ pub(super) fn make() -> Result<(), String> {
         }
         hear(&device);
         // (What the game's heaps are made of is opened from here on, before the game has it.)
+        crate::system::pieces::may_stay(Radeon::of(said.VendorId, said.DeviceId).is_some());
         crate::system::pieces::open_with(&device)?;
         // (Before anything else is made with the device.)
         let samplers = sampler_places::take(&device)?;
@@ -517,6 +539,7 @@ pub(super) fn make() -> Result<(), String> {
             }
         };
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}", said.DedicatedVideoMemory >> 20);
+        super::arch::card_is(&device);
         renewed::drawn_with(said.VendorId, crate::panels::on_wine());
         let _ = NUMBERS.set([said.VendorId, said.DeviceId]);
         let _ = RX_9000.set(is_rx_9000(said.VendorId, said.DeviceId));

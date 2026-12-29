@@ -31,6 +31,8 @@ pub(super) struct Even {
     /// How many of them the card was not through with when they were handed over.
     late: usize,
     said: Instant,
+    /// How many of them there are to each frame.
+    each: u32,
 }
 
 /// A picture whose list is on its way.
@@ -84,6 +86,7 @@ impl Even {
                 gaps: Vec::new(),
                 late: 0,
                 said: Instant::now(),
+                each: 0,
             };
             even.compares()?;
             Ok(even)
@@ -147,16 +150,30 @@ impl Even {
             }
         }
         if self.said.elapsed() >= EVERY {
-            self.said = Instant::now();
-            if let Some(line) = said(&mut self.gaps) {
-                tracing::info!("frame generation: {line}; the card was not through with {} when their time came", self.late);
+            self.says();
+        }
+    }
+
+    fn says(&mut self) {
+        self.said = Instant::now();
+        if let Some(line) = said(&mut self.gaps) {
+            tracing::info!("frame generation: {line}; the card was not through with {} when their time came ({}x)", self.late, self.each + 1);
+        }
+        self.gaps.clear();
+        self.late = 0;
+        // (The clocks drift. If this fails the old moment stays.)
+        if self.compares().is_ok() {
+            self.last = None;
+        }
+    }
+
+    /// There are so many to each frame from here on. (Pictures of 2x and of 6x in one line would say nothing of either.)
+    pub(super) fn to_each(&mut self, each: u32) {
+        if self.each != each {
+            if self.each > 0 {
+                self.says();
             }
-            self.gaps.clear();
-            self.late = 0;
-            // (The clocks drift. If this fails the old moment stays.)
-            if self.compares().is_ok() {
-                self.last = None;
-            }
+            self.each = each;
         }
     }
 

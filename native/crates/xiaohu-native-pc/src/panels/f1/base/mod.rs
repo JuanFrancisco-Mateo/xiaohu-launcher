@@ -38,7 +38,7 @@ pub(crate) mod gpu {
     use std::sync::atomic::Ordering::*;
 
     pub(crate) fn build_name() -> &'static str {
-        option_env!("XIAOHU_NATIVE_BUILD_ID").unwrap_or("dev")
+        crate::session::build_name()
     }
 
     /// The card traces no rays for this program, whatever the row says.

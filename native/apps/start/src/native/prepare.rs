@@ -36,8 +36,9 @@ const LOCK: &str = "preparing.lock";
 const STOP: &str = "preparing.stop";
 /// The pipelines this driver's compiler crashes on, in the cache: a line that says for which card and driver, and one for each.
 const BROKEN: &str = "pipelines/pc/broken.txt";
-/// With one of them that is to be tried again before the next play (`native/`'s `render/broken.rs`).
-const FOR_NOW: &str = " for now: ";
+/// One of them that is not to be tried again. All others are, before the next play: also those of 4.0.0, which wrote nothing there (`native/`'s
+/// `render/broken.rs`).
+const FOR_GOOD: &str = " for good: ";
 /// The lists of the engine's pipelines in the cache: what the native program saw it create, and Xiaohu Native.
 const LISTS: [&str; 2] = ["pipelines/pc/created.bin", "pipelines/created-pipelines.bin"];
 /// What they grow by in a session that met something new here and there; the program itself sees to that much (some 600 bytes a pipeline).
@@ -61,12 +62,15 @@ const IDLE_PRIORITY_CLASS: u32 = 0x40;
 
 /// The switches that choose the forms of an NVIDIA card's programs (`native/`'s `render/nvidia.rs`), and the one for the pipelines runs usually draw with
 /// (its `render/usual.rs`).
-const FORMS: [&str; 6] = [
+const FORMS: [&str; 9] = [
     "XIAOHU_NATIVE_GROUND_PLANTS",
     "XIAOHU_NATIVE_BONED_THINGS",
     "XIAOHU_NATIVE_LEAVES",
+    "XIAOHU_NATIVE_LIGHT_FORMS",
     "XIAOHU_NATIVE_WIDE_LOADS",
+    "XIAOHU_NATIVE_WIDE_PAIRS",
     "XIAOHU_NATIVE_PAIR_PACK",
+    "XIAOHU_NATIVE_MESH_TRIM",
     "XIAOHU_NATIVE_USUAL_LIST",
 ];
 
@@ -97,8 +101,8 @@ fn name(card: &str, folder: &Path) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Job {
     pub(super) program: PathBuf,
-    /// 1: all of the processor's threads but two.
-    pub(super) threads: usize,
+    /// How many, in the words of the program that compiles (`super::threads`).
+    pub(super) threads: String,
     pub(super) log: Option<PathBuf>,
     /// The card and its driver ([`super::card`]).
     pub(super) card: String,
@@ -113,7 +117,7 @@ impl Job {
     /// `xiaohu-native <what>` with this job. The other half is [`Self::read`].
     pub(super) fn command(&self, what: &str) -> Result<Command> {
         let mut other = Command::new(std::env::current_exe()?);
-        other.arg(what).arg(&self.program).arg(self.threads.to_string()).arg(self.log.as_deref().unwrap_or(Path::new("-"))).arg(&self.card).arg(&self.cache);
+        other.arg(what).arg(&self.program).arg(&self.threads).arg(self.log.as_deref().unwrap_or(Path::new("-"))).arg(&self.card).arg(&self.cache);
         Ok(other)
     }
 
@@ -121,7 +125,7 @@ impl Job {
         let [program, threads, log, card, cache] = given else { bail!("not such a job: {given:?}") };
         Ok(Job {
             program: program.clone(),
-            threads: threads.to_string_lossy().parse().context("the number of threads")?,
+            threads: threads.to_str().filter(|n| *n == "one" || n.parse::<usize>().is_ok()).context("the number of threads")?.to_owned(),
             log: (log != Path::new("-")).then(|| log.clone()),
             card: card.to_string_lossy().into_owned(),
             cache: cache.clone(),
@@ -143,7 +147,7 @@ impl Job {
         let note = std::fs::read_to_string(self.folder().join(DONE)).unwrap_or_default();
         let said: Vec<&str> = note.split_whitespace().collect();
         let [of, lists, then @ ..] = &said[..] else { return false };
-        let tries = std::fs::read_to_string(self.cache.join(BROKEN)).is_ok_and(|list| list.lines().skip(1).any(|line| line.contains(FOR_NOW)));
+        let tries = std::fs::read_to_string(self.cache.join(BROKEN)).is_ok_and(|list| list.lines().skip(1).any(|line| !line.contains(FOR_GOOD)));
         // (They only grow. Shorter ones, or none: a scanner took one, or the PC went off before all was on the disk. Notes from before do not say how long
         // they were.)
         let (now, then) = (self.kept(), then.iter().map(|bytes| bytes.parse::<u64>().unwrap_or(u64::MAX)).chain([0; KEPT.len()]));
@@ -237,7 +241,7 @@ impl Job {
     /// Has everything compiled that is missing; whether nothing is, afterwards, which is written down then.
     fn compile(&self, priority: u32, look: &dyn Fn(Far) -> bool) -> Result<bool> {
         let mut other = Command::new(&self.program);
-        other.current_dir(self.folder()).env("XIAOHU_NATIVE_PC_RENDER_COMPILE", self.threads.to_string());
+        other.current_dir(self.folder()).env("XIAOHU_NATIVE_PC_RENDER_COMPILE", &self.threads);
         if let Some(log) = &self.log {
             other.env("XIAOHU_NATIVE_LOG_FILE", log);
         }
@@ -443,8 +447,8 @@ struct Runs {
 }
 
 impl Runs {
-    /// With more crashes than this it is the driver or the PC, and not some pipelines.
-    const MOST: u32 = 30;
+    /// With more crashes than this it is the driver or the PC, and not some pipelines. (`native/` has the same number.)
+    const MOST: u32 = 45;
     const IDLE: u32 = 3;
 
     /// How far all of them are, when this one is so far. `over`: it has ended, and not because somebody wanted that.
@@ -489,7 +493,7 @@ fn run(mut other: Command, look: &dyn Fn(Far) -> bool, runs: &mut Runs) -> Resul
         return Err(std::io::Error::last_os_error()).context("a handle of this process");
     }
     other.env(SHARED, format!("{},{}", shared.memory.0 as usize, own.0 as usize));
-    let mut start = move || other.spawn().context("starting the program that makes the pipelines");
+    let mut start = move || other.spawn().with_context(|| format!("starting {}, which makes the pipelines", super::PROGRAM));
     let mut other = start()?;
     let (mut last, mut heard, mut stopped, mut hung) = (None, Instant::now(), None::<Instant>, false);
     let mut looked = Instant::now();
@@ -547,7 +551,7 @@ mod tests {
     use std::cell::RefCell;
 
     fn job(at: &Path) -> Job {
-        Job { program: at.join("native").join(super::super::PROGRAM), threads: 9, log: None, card: "card one".into(), cache: at.join("cache") }
+        Job { program: at.join("native").join(super::super::PROGRAM), threads: "9".into(), log: None, card: "card one".into(), cache: at.join("cache") }
     }
 
     #[test]
@@ -600,8 +604,11 @@ mod tests {
         assert!(!job.is_done());
         job.is_all_made(&name("card one", &folder), 17).unwrap();
         // One the PC's memory ran out over in play is tried again before the next.
-        std::fs::write(at.0.join("cache").join(BROKEN), "for a card\n05 compute 5\n").unwrap();
+        std::fs::write(at.0.join("cache").join(BROKEN), "for a card\n05 for good: compute 5\n").unwrap();
         assert!(job.is_done());
+        // So is one that 4.0.0 left out for good.
+        std::fs::write(at.0.join("cache").join(BROKEN), "for a card\n05 for good: compute 5\n06 compute 6\n").unwrap();
+        assert!(!job.is_done());
         std::fs::write(at.0.join("cache").join(BROKEN), "for a card\n05 for now: compute 5\n").unwrap();
         assert!(!job.is_done());
         std::fs::remove_file(at.0.join("cache").join(BROKEN)).unwrap();
@@ -740,9 +747,9 @@ mod tests {
         assert_eq!([made(5), made(0), made(0), made(0)].map(|far| runs.again(far, 0)), [true, true, true, false]);
         // One pipeline after another is found, or something is made each time: longer, but not for ever.
         let mut runs = Runs::default();
-        assert_eq!((1..100).take_while(|n| runs.again(made(0), n / 2)).count(), 29);
+        assert_eq!((1..100).take_while(|n| runs.again(made(0), n / 2)).count(), Runs::MOST as usize - 1);
         let mut runs = Runs::default();
-        assert_eq!((1..100).take_while(|_| runs.again(made(1), 0)).count(), 29);
+        assert_eq!((1..100).take_while(|_| runs.again(made(1), 0)).count(), Runs::MOST as usize - 1);
     }
 
     #[test]

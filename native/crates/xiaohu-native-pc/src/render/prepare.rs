@@ -184,6 +184,15 @@ fn gone_from(folder: &Path, all: bool) -> std::io::Result<usize> {
     Ok(n)
 }
 
+/// The next start looks whether everything is there, as if the player had asked for it in the menu ([`ANEW`]). What was compiled stays.
+pub(super) fn looks_again(folder: &Path) -> std::io::Result<usize> {
+    // (xiaohu-native.exe's note beside this program, as in [`begins_again`].)
+    if let Some(note) = std::env::current_exe().ok().and_then(|own| Some(own.parent()?.join(DONE))) {
+        let _ = std::fs::remove_file(note);
+    }
+    gone_from(folder, false)
+}
+
 /// How many threads compile before play; nought: all but two.
 static THREADS: AtomicU32 = AtomicU32::new(0);
 
@@ -329,6 +338,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     let Some(folder) = folder(places) else { return };
     // (Why there is no card to name is said where what is kept is opened.)
     let Ok(head) = compiled::card(device) else { return };
+    super::finished::game_in(&folder, &head);
     let asked = std::env::var(LOOKS).unwrap_or_default();
     if asked.trim() == "0" {
         tracing::info!("PC renderer: whether pipelines are missing is not looked at before play ({LOOKS}=0)");
@@ -439,8 +449,8 @@ struct Runs {
 }
 
 impl Runs {
-    /// With more crashes than this it is the driver or the PC, and not some pipelines.
-    const MOST: u32 = 30;
+    /// With more crashes than this it is the driver or the PC, and not some pipelines. (One pipeline takes up to three: among others, and twice alone.)
+    const MOST: u32 = 45;
     const IDLE: u32 = 3;
 
     /// How far all of them are, when this one is so far. `over`: it has ended, and not because somebody wanted that.
@@ -644,7 +654,10 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
         tracing::info!("PC renderer: Windows keeps nothing for this driver");
         return None;
     };
-    let opened = compiled::card(device).and_then(|head| Finished::open(folder, &head, &place).map_err(|e| e.to_string()));
+    let opened = compiled::card(device).and_then(|head| {
+        super::finished::settles(folder, &head, &place);
+        Finished::open(folder, &head, &place).map_err(|e| e.to_string())
+    });
     opened.inspect_err(|why| tracing::warn!(why, "PC renderer: what is finished cannot be written down")).ok()
 }
 
@@ -667,7 +680,8 @@ fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>
     Ok((whole, files))
 }
 
-/// What the process before this one left when it crashed: the pipeline it crashed on alone goes on the list, those it had in hand are to be made alone.
+/// What the process before this one left when it crashed: the pipeline it crashed on alone goes on the list, first for now, and for good when it does so
+/// once more; those it had in hand are to be made alone.
 fn after_a_crash(pipelines: &Pipelines, sheet: &Sheet) -> HashMap<Name, usize> {
     // (A compiler that finds no memory crashes within milliseconds, before anybody looked: if there is none now either, that was why. And who is left
     // aside is found out as well: the processes that compile get on.)
@@ -683,9 +697,14 @@ fn after_a_crash(pipelines: &Pipelines, sheet: &Sheet) -> HashMap<Name, usize> {
         sheet.listed.fetch_add(1, Release);
     }
     let mut suspects = sheet.hand.left(&mut |name, of| {
-        tracing::warn!("PC renderer: the driver's compiler crashed on this pipeline again, or took too much memory, when it was made alone, so it is left out from now on: {name:032x} {of}");
-        if let Some(broken) = pipelines.broken() {
-            broken.add(name, of);
+        // (A compiler that found no memory gave all of it back when it crashed: that there is enough now says little of then.)
+        if filling::is_fair() && pipelines.broken().is_some_and(|broken| !broken.crashed_alone(name, of)) {
+            tracing::warn!("PC renderer: the driver's compiler crashed on this pipeline, or took too much memory, when it was made alone; it is made alone once more: {name:032x} {of}");
+        } else {
+            tracing::warn!("PC renderer: the driver's compiler crashed on this pipeline again, or took too much memory, when it was made alone, so it is left out from now on: {name:032x} {of}");
+            if let Some(broken) = pipelines.broken().filter(|_| !filling::is_fair()) {
+                broken.add(name, of);
+            }
         }
         sheet.listed.fetch_add(1, Release);
     });
@@ -697,13 +716,13 @@ fn after_a_crash(pipelines: &Pipelines, sheet: &Sheet) -> HashMap<Name, usize> {
     if !aside.is_empty() {
         tracing::warn!("PC renderer: {} pipelines are not made now: the PC had no memory left when each was made alone. The next start tries them again", aside.len());
     }
-    // (Those the PC's memory ran out over in play.)
+    // (Those the PC's memory ran out over in play, those that crashed once alone, and those of a list from before.)
     for (name, of) in pipelines.broken().map(Broken::for_now).unwrap_or_default() {
         if !suspects.contains_key(&name)
             && !aside.contains(&name)
             && let Some(at) = sheet.hand.begins(name, &of)
         {
-            tracing::info!("PC renderer: the PC's memory ran out over this pipeline in play; it is made alone now: {name:032x} {of}");
+            tracing::info!("PC renderer: this pipeline was left out for now, and may not have been to blame; it is made alone now: {name:032x} {of}");
             suspects.insert(name, at);
         }
     }
@@ -812,17 +831,18 @@ fn all(
         let mut place = suspect;
         let called = std::cell::Cell::new(None);
         let mut begins = |name, of: &dyn std::fmt::Display| {
-            called.set(Some(name));
+            // (More than once where the driver refuses a form and another is behind it. A suspect has its place already, under the name of its first.)
+            let is_another = called.replace(Some(name)).is_some_and(|before| before != name);
             if suspect.is_some() {
                 filling::begins_alone();
             }
             if let Some(hand) = hand {
-                match suspect {
-                    Some(at) => {
-                        hand.alone(at);
-                        hand.blames(!filling::has_it_no_chance());
-                    }
-                    None => place = hand.begins(name, of),
+                if suspect.is_none() || is_another {
+                    place = hand.goes_on(place, name, of);
+                }
+                if let Some(at) = place.filter(|_| suspect.is_some()) {
+                    hand.alone(at);
+                    hand.blames(!filling::has_it_no_chance());
                 }
             }
         };

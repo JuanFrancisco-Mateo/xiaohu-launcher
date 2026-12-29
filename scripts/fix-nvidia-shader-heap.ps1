@@ -127,10 +127,10 @@ if (-not (Test-IsAdministrator)) {
     if ($AllowExistingProfile) { $elevArgs += '-AllowExistingProfile' }
     if ($NoPause) { $elevArgs += '-NoPause' }
     if ($Native) { $elevArgs += '-Native' }
-    if ($DxCacheDir) { $elevArgs += @('-DxCacheDir', "`"$DxCacheDir`"") }
+    if ($DxCacheDir) { $elevArgs += @('-DxCacheDir', "`"$($DxCacheDir -replace '\\$', '\\')`"") }
     try {
         $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList $elevArgs
-        $rc = if ($null -ne $proc) { [int]$proc.ExitCode } else { 1 }
+        $rc = if ($null -ne $proc -and $null -ne $proc.ExitCode) { [int]$proc.ExitCode } else { 1 }
         if ($rc -eq 0) {
             Write-Host "NVIDIA shader heap fix finished (target: $MB MiB)." -ForegroundColor Green
         } elseif ($rc -eq 3) {
@@ -160,10 +160,15 @@ if ($dxArgs.Count) { Write-Host "NVIDIA shader cache (DXCache) from victory-sett
 $nvApplyArgs = @('nv-profile', '--mb', "$MB") + @($dxArgs)
 $nativeHere = Test-Path -LiteralPath (Join-Path $repo 'target\native\xiaohu-native.exe') -PathType Leaf
 
+# The names one call writes for (exe_names in nvprofile.rs): Classic's two, that of the program itself where it was renamed, and Native's.
+function Get-HeapNames([string]$Program, [bool]$WithNative) {
+    $own = ("$Program" -split '[\\/]')[-1]
+    return @(@('victory.exe', 'xiaohu.exe') + @(if ($own -match '(?i)\.exe$' -and $own -notin 'victory.exe', 'xiaohu.exe', 'nxiaohu.exe') { $own }) + @(if ($WithNative) { 'nxiaohu.exe' }))
+}
 # Whose NVIDIA entry each of our programs' names is in: Exe, Profile ('' for none), App (the name the entry has it by). Only reads.
 # Empty where the driver did not tell of every name.
 function Get-HeapEntries {
-    $names = @('victory.exe', 'xiaohu.exe') + @(if ($nativeHere) { 'nxiaohu.exe' })
+    $names = @(Get-HeapNames $victory $nativeHere)
     $was = $null
     # (The program writes UTF-8.)
     try { $was = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { }
@@ -210,7 +215,7 @@ Write-Host ''
 # The second engine's program (nxiaohu.exe). Where the driver finds its name under another program's, that entry is changed only with
 # -AllowExistingProfile or a Yes to the question; else nothing is changed, and it is said how to do it by hand.
 # $true: it has its room; $false: it has not.
-function Set-NativeHeap([int]$ClassicRc = 0) {
+function Set-NativeHeap([int]$ClassicRc = 0, [bool]$Tried = $false) {
     $byHand = { param($of) Write-Host ('Native: NOT changed{0}. To do it by hand: set the shader heap to {1} MiB for nxiaohu.exe in NVIDIA Profile Inspector.' -f $of, $MB) -ForegroundColor Yellow }
     if (-not (Get-Command Test-IsOwnNvidiaProfile -ErrorAction SilentlyContinue)) { return $false }
     # (The program writes UTF-8.)
@@ -222,7 +227,8 @@ function Set-NativeHeap([int]$ClassicRc = 0) {
         $heap = & $ask
         if ($heap.Checked -and $heap.HeapMB -ge $MB) { Write-Host "Native: confirmed at $($heap.HeapMB) MiB." -ForegroundColor Green; return $true }
         # (One call is for all our programs' names: where Classic's was refused, this one would be too.)
-        if ($ClassicRc -ne 0) { & $byHand ''; return $false }
+        # (And where the one call had this name in it already, the driver does not keep it: a second one would end the same.)
+        if ($ClassicRc -ne 0 -or $Tried) { & $byHand ''; return $false }
         if (-not $heap.Checked) { & $byHand ' (the driver did not say whose entry it is in)'; return $false }
         $may = @(if ($AllowExistingProfile) { '--allow-existing-profile' })
         if (-not $heap.Ours -and -not $AllowExistingProfile) {
@@ -240,7 +246,7 @@ function Set-NativeHeap([int]$ClassicRc = 0) {
     return $false
 }
 # (Not where nothing could be set at all, as without an NVIDIA card: that is said below, once.)
-$nativeHas = if ($applyRc -in 0, 3 -and $nativeHere) { Set-NativeHeap $applyRc } else { $null }
+$nativeHas = if ($applyRc -in 0, 3 -and $nativeHere) { Set-NativeHeap $applyRc ($nvApplyArgs -contains 'nxiaohu.exe') } else { $null }
 if ($null -ne $nativeHas) { Write-Host '' }
 
 if ($applyRc -eq 3) {

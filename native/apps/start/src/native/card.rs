@@ -141,6 +141,7 @@ pub(super) fn say_where_it_crashes() {
 pub(super) fn without_resizable_bar(card: &str, asked: bool) -> Option<&'static str> {
     card.contains(&format!("{BY_COPIES}{KIND}")).then(|| match (card.contains("NVIDIA"), asked) {
         (false, _) => "is it on in the BIOS?",
+        _ if xiaohu_native_core::cards::never_has_resizable_bar(card) => "NVIDIA has it for the RTX 30 and later cards only, so there is nothing to change",
         (_, false) => "is it on in the BIOS? If it is, F1 > Memory > NVAPI CPU-Visible VRAM gets it from NVIDIA's driver",
         (_, true) => "is it on in the BIOS? NVIDIA's driver gives none of it here either: if it is on, only Windows 11 24H2 or later has it for this PC",
     })
@@ -435,6 +436,11 @@ mod tests {
         for asked in [false, true] {
             assert_eq!(without_resizable_bar(&of(amd, BY_COPIES), asked), Some("is it on in the BIOS?"));
             assert_eq!([nvidia, amd].map(|name| without_resizable_bar(&of(name, ""), asked)), [None; 2]);
+        }
+        // A card that cannot have it: nobody is sent to the BIOS.
+        for asked in [false, true] {
+            let said = without_resizable_bar(&of("NVIDIA GeForce RTX 2070", BY_COPIES), asked).unwrap();
+            assert!(!said.contains("BIOS") && !said.contains("F1"), "{said}");
         }
         assert_eq!(kind(&of(amd, BY_COPIES)), "other-32");
     }

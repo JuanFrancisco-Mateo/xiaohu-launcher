@@ -307,7 +307,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         filling::watch(move |now| now.own > before + 6 * TAKEN as u64);
         let pack = Arc::new(Pack::open(&pack).unwrap());
         let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(open(&kept))).unwrap();
-        let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept))).without(known_broken(&gpu.device, Some(&kept)));
+        let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept))).without(known_broken(&gpu.device, Some(&kept)).map(|broken| broken.trying()));
         let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed().as_ref());
         gone(if ended.is_ok() { 0 } else { 5 });
     }
@@ -346,10 +346,10 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     println!("{came:?}, {far:?}, {count} starts");
     assert_eq!(came, Ok(true));
     assert!(forward && far.made == far.missing && far.done == far.work, "{far:?}");
-    assert_eq!(named(), ["compute 0000000000000003", "compute 0000000000000008"]);
+    assert_eq!(named(), ["for good: compute 0000000000000003", "for good: compute 0000000000000008"]);
     assert_eq!(open(&kept).len() as u64, ALL - 2);
-    // Each of the two crashed twice, among others or alone; the third once at the most by itself.
-    assert!((4..=6).contains(&count), "{count} starts");
+    // Each of the two crashed twice alone, and once among others, maybe together; the third once at the most by itself.
+    assert!((6..=8).contains(&count), "{count} starts");
     // The next start leaves them alone and has nothing left to do.
     let (came, far, count, _) = start(CRASHING);
     assert_eq!((came, far.looked as u64, far.missing, count), (Ok(true), ALL, 0, 1));
@@ -370,6 +370,12 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     let (came, _, count, _) = start("the start");
     assert!(came.is_err_and(|why| why.contains("ended with")) && count == Runs::IDLE as usize, "{count} starts");
     assert_eq!(named().len(), 2);
+    // The list as 4.0.0 wrote it, and one of the two had only lacked memory then: that one is made, the other crashes once more and stays out.
+    let list = std::fs::read_to_string(kept.join(broken::FILE)).unwrap();
+    std::fs::write(kept.join(broken::FILE), list.replace("for good: ", "")).unwrap();
+    let (came, _, count, _) = start("0000000000000008!");
+    assert_eq!((came, count, named()), (Ok(true), 2, vec!["for good: compute 0000000000000008".to_owned()]));
+    assert_eq!(open(&kept).len() as u64, ALL - 1);
     let _ = std::fs::remove_file(&program);
     let _ = std::fs::remove_dir_all(&folder);
 }

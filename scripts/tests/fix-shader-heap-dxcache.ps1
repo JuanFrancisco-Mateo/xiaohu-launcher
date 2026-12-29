@@ -139,7 +139,7 @@ foreach ($n in @('victory.exe') + $extra) {
     # A card of 6 GB, and a driver that takes nothing: refused outright, or taken and not kept.
     foreach ($s in @($dead), @()) { $r = Get-Real $s @{ NoPause = $true; Native = $true } '' $true '' 1024; Check ($r.Said -ceq '0 1024/1024/1024 0' -and $r.Text -match 'Native: confirmed at 1024 MiB' -and $r.Text -match 'SUCCESS.* 1024 MiB') "1024 on a card of 6 GB ($($r.Said))" }
     foreach ($s in @($dead, 'refuses=1'), @('refuses=1')) { $r = Get-Real $s @{ NoPause = $true; Native = $true }; Check ($r.Said -ceq '1 512/512/512 0' -and $r.Text -match '(?m)^FAILED: ' -and $r.Text -notmatch 'confirmed|SUCCESS') "the driver refuses: told ($($r.Said))" }
-    foreach ($s in @($dead, 'deaf=1'), @('deaf=1')) { $r = Get-Real $s @{ NoPause = $true; Native = $true }; Check ($r.Said -ceq '1 512/512/512 0' -and $r.Text -match 'Native: NOT changed' -and $r.Text -match 'did not confirm 2048 MiB' -and $r.Text -notmatch 'SUCCESS') "the driver keeps nothing: told ($($r.Said))" }
+    foreach ($s in @($dead, 'deaf=1'), @('deaf=1')) { $r = Get-Real $s @{ NoPause = $true; Native = $true }; Check ($r.Said -ceq '1 512/512/512 0' -and $r.Text -match 'Native: NOT changed' -and $r.Text -match 'did not confirm 2048 MiB' -and $r.Text -notmatch 'SUCCESS|refusing') "the driver keeps nothing: told ($($r.Said))" }
 }
 finally {
     foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $before[$n]) }

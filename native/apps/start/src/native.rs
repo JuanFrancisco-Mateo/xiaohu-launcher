@@ -318,13 +318,17 @@ fn pipelines(place: &Place, made_for: &str, job: &prepare::Job, course: &mut Cou
     Ok(Some(skipped))
 }
 
-/// The preload's workers as the program that compiles takes them, for which 1 is all of the processor's threads but two.
-fn threads(asked: Option<&str>) -> usize {
-    match asked.and_then(|n| n.trim().parse::<usize>().ok()) {
-        None | Some(0) => 1,
-        Some(n) => n.max(2),
+/// The preload's workers as the program that compiles takes them (`XIAOHU_NATIVE_PC_RENDER_COMPILE`): for it `1` is all of the processor's threads but two,
+/// and a single one has a word. (More than [`MOST_THREADS`], or no number: as if nobody had said anything.)
+fn threads(asked: Option<&str>) -> String {
+    match asked.and_then(|n| n.trim().parse::<usize>().ok()).filter(|n| *n <= MOST_THREADS) {
+        None | Some(0) => "1".to_owned(),
+        Some(1) => "one".to_owned(),
+        Some(n) => n.to_string(),
     }
 }
+
+const MOST_THREADS: usize = 64;
 
 /// A switch as the native program reads it: the environment, then what is kept; off if neither says anything.
 fn is_on(asked: Option<&str>, kept: Option<&str>) -> bool {
@@ -431,11 +435,26 @@ fn make(game: &Path, folder: &Path, build: &str, course: &Course) -> Result<bool
     Ok(true)
 }
 
-/// Whether the native program will take the raw forms of the programs behind the reflections: Ray Reconstruction and raw reflections are both on, by the
-/// environment or in the settings. (Its menu keeps them there.)
+/// Whether ray tracing is on for this run: on by default, off if `XIAOHU_NATIVE_PC_RENDER_RAYS=0`, or if `XIAOHU_NATIVE_RAY_TRACING` (else `ray_tracing` in
+/// settings) turns it off.
+fn rays_on(asked: &impl Fn(&str) -> Option<String>, kept: impl Fn(&str) -> Option<String>) -> bool {
+    if asked("XIAOHU_NATIVE_PC_RENDER_RAYS").is_some_and(|v| v.trim() == "0") {
+        return false;
+    }
+    let is_off = |text: Option<&str>| match text?.trim().to_ascii_lowercase().as_str() {
+        "off" | "0" | "false" | "no" => Some(true),
+        "" | "default" => None,
+        _ => Some(false),
+    };
+    !is_off(asked("XIAOHU_NATIVE_RAY_TRACING").as_deref()).or_else(|| is_off(kept("ray_tracing").as_deref())).unwrap_or(false)
+}
+
+/// Whether the native program will take the raw forms of the programs behind the reflections: ray tracing is on, and Ray Reconstruction and raw reflections
+/// are both on, by the environment or in the settings. (Its menu keeps them there.)
 fn wants_raw(settings: &Path, asked: impl Fn(&str) -> Option<String>) -> bool {
     let kept = |key: &str| crate::host::setting(settings, key);
-    [("ray_reconstruction", "XIAOHU_NATIVE_RR"), ("rr_raw", "XIAOHU_NATIVE_RR_RAW")].iter().all(|(key, var)| is_on(asked(var).as_deref(), kept(key).as_deref()))
+    rays_on(&asked, kept)
+        && [("ray_reconstruction", "XIAOHU_NATIVE_RR"), ("rr_raw", "XIAOHU_NATIVE_RR_RAW")].iter().all(|(key, var)| is_on(asked(var).as_deref(), kept(key).as_deref()))
 }
 
 /// How the native program has the raw forms made if it finds them missing (`render/rr/made.rs` there): this program, the game's and what they are made
@@ -670,12 +689,17 @@ mod tests {
         assert!(!wants("ray_reconstruction = on\nrr_raw = off\n", &[]) && !wants("ray_reconstruction = off\nrr_raw = on\n", &[]));
         assert!(!wants("ray_reconstruction = default\nrr_raw = on\n", &[]) && !wants("rr_raw = on\n", &[]));
         assert!(wants("rr_raw = on\n", &[("XIAOHU_NATIVE_RR", "1")]) && !wants("ray_reconstruction = on\nrr_raw = on\n", &[("XIAOHU_NATIVE_RR_RAW", "0")]));
+        assert!(!wants("ray_tracing = off\nray_reconstruction = on\nrr_raw = on\n", &[]));
+        assert!(wants("ray_tracing = default\nray_reconstruction = on\nrr_raw = on\n", &[]));
+        assert!(wants("ray_tracing = off\nray_reconstruction = on\nrr_raw = on\n", &[("XIAOHU_NATIVE_RAY_TRACING", "hardware")]));
+        assert!(!wants("ray_tracing = hardware\nray_reconstruction = on\nrr_raw = on\n", &[("XIAOHU_NATIVE_RAY_TRACING", "off")]));
+        assert!(!wants("ray_reconstruction = on\nrr_raw = on\n", &[("XIAOHU_NATIVE_PC_RENDER_RAYS", "0")]));
         assert!(!wants("", &[]));
     }
 
     #[test]
     fn one_worker_is_not_taken_for_all_of_them() {
-        assert_eq!([None, Some(""), Some("0"), Some("1"), Some("8")].map(threads), [1, 1, 1, 2, 8]);
+        assert_eq!([None, Some(""), Some("auto"), Some("0"), Some("1"), Some(" 2 "), Some("8"), Some("64"), Some("65"), Some("-1")].map(threads), ["1", "1", "1", "1", "one", "2", "8", "64", "1", "1"]);
     }
 
     #[test]

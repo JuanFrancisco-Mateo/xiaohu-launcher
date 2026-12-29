@@ -60,7 +60,7 @@ const KNOWN_ENDS: [(usize, &str); 4] = [
     (0x4DA_6315, "a game file could not be unpacked and may be damaged; restore the original game files and try again"),
 ];
 
-/// What the log says of an end at `at`: why, if that is known, and where. (What was in the registers is in `crashes.log`.)
+/// What the log says of an end at `at`: why, if that is known, and where.
 fn ends_here(at: usize, base: usize) -> String {
     let place = at.wrapping_sub(base);
     match KNOWN_ENDS.iter().find(|stop| stop.0 == place) {
@@ -104,10 +104,22 @@ fn crashed(at: usize) {
     if STOOD_STILL.contains(&at.wrapping_sub(super::base())) {
         within(Duration::from_secs(4), stood_still);
     } else {
-        within(Duration::from_secs(4), move || tracing::error!("{}", ends_here(at, super::base())));
+        within(Duration::from_secs(4), move || {
+            tracing::error!("{}", ends_here(at, super::base()));
+            // (Whole, for a player may send this log alone, or an empty `crashes.log` with it.)
+            if let Some(report) = xiaohu_native_loader::last_report() {
+                if let Some(why) = &report.unwritten {
+                    tracing::error!("crashes.log could not be written: {why}");
+                }
+                tracing::error!("what was reported of it:\n{}", report.text.trim_end());
+            }
+        });
     }
-    within(Duration::from_secs(4), xiaohu_native_core::logging::written);
+    // (And what is said from here on is written at once.)
+    within(Duration::from_secs(4), xiaohu_native_core::logging::write_at_once);
     seen_to(&saves::LINE, cleans_up);
+    // (Unless another thread was at it for longer than one waits.)
+    within(Duration::from_secs(4), xiaohu_native_core::logging::written);
 }
 
 /// Who waits for whom, and whether it is the card.
@@ -296,6 +308,8 @@ fn cleans_up() {
     if let Some(stop) = STOPS.get() {
         stop();
     }
+    // (What the next start makes first. Written behind the threads that draw, and the process lets go of nothing.)
+    crate::render::drawn_is_written(Duration::from_millis(1500), false);
 }
 
 /// The process ends at once. (In good order the drivers in it would clean up first: that takes seconds, is of no use to anybody, and may fail.)
@@ -308,6 +322,8 @@ pub(crate) fn gone(code: u32) -> ! {
 /// The process ends, whatever is being written.
 fn over(code: u32) -> ! {
     super::access_keys::ends();
+    // (The game may have drawn on while its saves were waited for.)
+    crate::render::drawn_is_written(Duration::from_millis(800), true);
     xiaohu_native_core::logging::written();
     // SAFETY: this process; nothing runs on after it.
     unsafe { TerminateProcess(GetCurrentProcess(), code) };
@@ -350,7 +366,9 @@ pub(crate) fn broken(why: &str) -> ! {
 
 /// What is to be done before the C library ends the process.
 pub(crate) fn before_an_abort() {
+    within(Duration::from_secs(4), xiaohu_native_core::logging::write_at_once);
     seen_to(&saves::LINE, cleans_up);
+    within(Duration::from_secs(4), xiaohu_native_core::logging::written);
 }
 
 /// What an end that is not in good order does first: the saves handed in are written, as long as that takes on a slow drive, and nobody comes to them any
@@ -373,6 +391,7 @@ fn ends_with(code: u32) -> ! {
             std::thread::park();
         }
     }
+    within(Duration::from_secs(4), xiaohu_native_core::logging::write_at_once);
     seen_to(&saves::LINE, cleans_up);
     gone(code)
 }

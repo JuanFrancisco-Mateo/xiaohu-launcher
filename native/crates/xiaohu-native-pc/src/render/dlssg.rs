@@ -47,7 +47,7 @@ pub(super) fn able(can: Map) -> Result<u32, String> {
 /// and a player with a whole one looked for what was broken.)
 fn none(without: bool, why: Option<u32>) -> String {
     if without {
-        return "it needs an RTX 40 or 50, and nothing is missing here. FSR's frame generation runs on this card".into();
+        return "it needs an RTX 40 or 50, and nothing is missing here".into();
     }
     format!(
         "this card, driver or Windows has none ({why:x?}). It needs an RTX 40 or 50, NVIDIA's nvngx_dlssg.dll (`Get-NVIDIA-DLSS.cmd` fetches it) and, in Windows' \
@@ -219,7 +219,7 @@ fn only_a_want_of_it_on_the_card_holds_for_every_picture() {
 #[test]
 fn a_card_without_it_is_told_so_and_not_of_a_missing_file() {
     let older = none(true, Some(0xbad0_0001));
-    assert!(older.contains("RTX 40") && older.contains("FSR") && !older.contains("dll"), "{older}");
+    assert!(older.contains("RTX 40") && !older.contains("dll"), "{older}");
     let other = none(false, Some(0xbad0_0001));
     assert!(other.contains("nvngx_dlssg.dll") && other.contains("bad00001") && other.contains("GPU scheduling"), "{other}");
 }
