@@ -43,7 +43,12 @@ fn watch(luid: LUID) {
         if counter.is_none() {
             counter = Counter::of(luid);
         }
+        let before = card::memory();
         let Some((shared, [_, _, beside])) = counter.as_ref().and_then(Counter::read).zip(card::memory()) else { continue };
+        // (Rows for textures come and go by some hundred MiB: an answer from the middle of that says nothing.)
+        if before.is_none_or(|[_, _, was]| was.abs_diff(beside) >= 16 << 20) {
+            continue;
+        }
         BYTES.store(outside(shared, beside, &mut usual), Relaxed);
     }
 }

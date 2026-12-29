@@ -654,8 +654,8 @@ pub(super) struct Card {
     short: AtomicBool,
     /// Wine/vkd3d-proton: keep empty texture heaps allocated for stretch reuse and skip heap compaction moves.
     keep_heaps: AtomicBool,
-    /// What Windows moved out comes back, and how much of it did not the last time.
-    back: Mutex<(Back, u64)>,
+    /// What Windows moved out comes back, and when.
+    back: Mutex<(Back, super::unseen::Moves)>,
     /// What is left until textures go beside the card ([`limit::left`]), less what was made since that was looked at.
     left: AtomicI64,
     room: Mutex<Room>,
@@ -882,19 +882,22 @@ impl Card {
             return;
         }
         let mut back = lock(&self.back);
-        let wanted = |stayed: u64| outside >= stayed + OUTSIDE && used + ROOM <= room;
-        let (now, stayed) = *back;
-        *back = match now {
-            Back::No if wanted(stayed) => (Back::Wanted(Instant::now()), stayed),
-            Back::No => (Back::No, stayed.min(outside)),
-            Back::Wanted(_) if !wanted(stayed) => (Back::No, stayed),
+        let (is, moves) = &mut *back;
+        let (now, free, says) = (super::unseen::now(), room.saturating_sub(used), super::unseen::says());
+        let wanted = matches!(is, Back::No | Back::Wanted(_)) && moves.wanted(now, outside, free, [OUTSIDE, ROOM], says);
+        *is = match *is {
+            Back::No if wanted => Back::Wanted(Instant::now()),
+            Back::Wanted(_) if !wanted => Back::No,
             Back::Wanted(since) if since.elapsed() >= STEADY => {
                 tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", outside >> 20);
-                (Back::Moving(Instant::now(), outside), stayed)
+                Back::Moving(Instant::now(), outside)
             }
             Back::Over(at, before) if at.elapsed() >= STEADY => {
                 tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, outside >> 20);
-                (Back::No, outside)
+                if moves.ended(now, before, outside, free, says) {
+                    super::unseen::stayed(outside);
+                }
+                Back::No
             }
             _ => return,
         };
@@ -944,7 +947,7 @@ impl Card {
         // SAFETY: a plain query into our own structure.
         unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
         let (room, used) = (limit::of(guard::given(info.Budget)), info.CurrentUsage);
-        self.short.store(guard::is_short(room.saturating_sub(used), SHORT, self.short.load(Relaxed)), Relaxed);
+        self.short.store(guard::is_short(room.saturating_sub(used), SHORT, self.short.load(Relaxed)) || super::unseen::is_in_the_way(), Relaxed);
         self.left.store(limit::left([used, room]), Relaxed);
         Some((room, used))
     }

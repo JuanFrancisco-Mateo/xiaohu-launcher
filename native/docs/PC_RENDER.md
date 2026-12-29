@@ -437,7 +437,7 @@ again. The card reads it there over the bus. `QueryVideoMemoryInfo` goes on coun
 Task Manager shows, grows by it (`strayed.rs`). In a player's session of two and a half hours (12 GB card, 1920x1080 with DLAA) nothing was outside for the
 first 45 minutes. Later up to 860 MiB were, with about 2 GB free on the card, and the surfaces of the same place took 12 ms of the card instead of 3.
 
-Windows does not say what it took. So when 192 MiB or more are outside, and 384 MiB of the budget have been free for ten seconds, all textures of the
+Windows does not say what it took. So when 192 MiB or more are outside, and 384 MiB of the budget (1,280 as long as textures nobody shows can make the room) have been free for ten seconds, all textures of the
 files move into new heaps, one heap of each kind at a time (`Card::fetch_back`). What is outside after that is something else, and only more than that
 starts it again. The log says when it begins and what is left; the line of the files' textures and those
 about the card's memory say how much is outside now, and the F3 panel shows it as MOVED OUT from 64 MiB on. Not under Wine, which has no
@@ -464,6 +464,12 @@ When there is more on the card than Windows gives us, Windows moves some of it i
 game gives some back before that (`guard.rs`; `XIAOHU_NATIVE_CARD_GUARD=0` turns off what is new in it), in this order:
 
 1. What is only kept for later: the files' textures nobody shows, empty heaps. (Short of memory is a card with less than 768 MiB free; it is so until 832 are.)
+   These textures also give way when Windows has had 64 MiB more outside for four seconds than while the card had room, whatever it says is free
+   (`unseen.rs`). From then on they leave 512 MiB and what went out free beyond what they always do, 256 MiB more every ten seconds while it is still out (every
+   thirty once that much is free), and 3 GiB or a quarter of the card at the most. As long as some are left to go, textures move into new heaps to bring
+   back what went only with 1,280 MiB free, else with 384 as ever; and while something is out for them they do so from 64 MiB outside on. What is still out after
+   that is something else, and does not count any more; but where nothing came back and more can give way they move once more, with 512 MiB more free. Then they
+   rest for three minutes, unless 192 MiB more go out. `XIAOHU_NATIVE_KEPT_GIVE_WAY=0`: neither.
 2. Detail of textures. A card with less than 10 GiB begins with less and gets more while it has room (`system/aim.rs`). One with more has all the console has, and
    gives some back, down to five eighths, only after three seconds with less than 256 MiB free, an eighth of the way each second. Once
    there has been room for ten seconds it comes back, half as fast.
@@ -1148,7 +1154,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `XIAOHU_NATIVE_PC_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
 | `XIAOHU_NATIVE_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `XIAOHU_NATIVE_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
-| `XIAOHU_NATIVE_CARD_GUARD=0`, `XIAOHU_NATIVE_RESIDENCY_RANK=0`, `XIAOHU_NATIVE_NGX_PRIORITY=1`, `XIAOHU_NATIVE_LATE_TWINS=0` or `=1`, `XIAOHU_NATIVE_FREE_OLD_TARGETS=0` | "A full card" |
+| `XIAOHU_NATIVE_CARD_GUARD=0`, `XIAOHU_NATIVE_KEPT_GIVE_WAY=0`, `XIAOHU_NATIVE_RESIDENCY_RANK=0`, `XIAOHU_NATIVE_NGX_PRIORITY=1`, `XIAOHU_NATIVE_LATE_TWINS=0` or `=1`, `XIAOHU_NATIVE_FREE_OLD_TARGETS=0` | "A full card" |
 | `XIAOHU_NATIVE_MEMORY_WORKERS=0`, `XIAOHU_NATIVE_MEMORY_BLAME=0` | "Pipelines before play" |
 | `XIAOHU_NATIVE_MEMORY_AGAIN=0`, `XIAOHU_NATIVE_SMALL_PC=0`, `XIAOHU_NATIVE_PRETEND_RAM_MB=<n>` | "A PC with little memory" |
 | `XIAOHU_NATIVE_RRB=1` | textures of the files that the card has no room for lie in the PC's memory |

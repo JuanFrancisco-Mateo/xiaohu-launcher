@@ -1759,7 +1759,11 @@ impl Files {
         if let Some((room, used)) = budget {
             self.card.fetch_back(super::strayed::bytes(), used, room);
         }
-        let (_, spare) = self.card.memory();
+        let (heaps, spare) = self.card.memory();
+        let eased = budget.map_or(0, |(room, used)| {
+            let card = super::unseen::Card { room, free: room.saturating_sub(used), usual: reserve(room), kept: self.kept_for_later() };
+            super::unseen::left_free(card, heaps, spare)
+        });
         // (While some lie beside the card, those nobody shows go first.)
         let (beside, _) = self.card.memory_beside();
         self.card.snapshot_trim();
@@ -1789,17 +1793,21 @@ impl Files {
         let pressure = budget.is_some_and(|(room, used)| under_pressure(room, used));
         let most = budget.map_or(UNTOLD, |(budget, used)| {
             let others = used.saturating_sub(spare + kept);
-            budget.saturating_sub(reserve(budget)).saturating_sub(others).saturating_sub(beside)
+            budget.saturating_sub(reserve(budget) + eased).saturating_sub(others).saturating_sub(beside)
         });
         // Leave room only for captures that actually still hold VRAM while waiting for their copy to finish.
         let headroom = self.counts.capture_bytes.load(Relaxed).min(CAPTURE_HEADROOM);
         let most = most.min(promise::may_stay(kept, spare)).saturating_sub(headroom);
         let evicted = books.store.trim(most);
         self.counts.trimmed.fetch_add(evicted.len() as u64, Relaxed);
+        let gave = kept - books.store.kept_bytes;
         let captures = self.take_evicted(&mut books, evicted, allowed, pressure, &mut released);
         books.store.host.publish();
         drop(books);
         drop(released);
+        if eased > 0 && gave >= 64 << 20 {
+            tracing::info!("PC renderer: {} of {} MiB of textures nobody shows gave way", gave >> 20, kept >> 20);
+        }
         self.card.snapshot_trim();
         for capture in captures {
             self.card.send_capture(capture);
