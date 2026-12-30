@@ -130,7 +130,7 @@ Your graphics driver has to compile thousands of shaders for your card once and 
 - On an empty cache, this takes several minutes (about **7 minutes** in full empty-cache runs on an 8-core CPU and RTX 4070). Later starts reuse the cache and load much faster.
 - On NVIDIA cards, Xiaohu skips unused compute shaders on a cold start by default and shows progress and an estimated time left at the top of the screen.
 - On Intel Arc cards, pipelines compile one at a time on purpose for driver stability, so the first build takes longer.
-- To do this wait ahead of time without opening the game, run **`PREPARE-SHADERS.cmd`** (or click **Prepare shaders** in `Xiaohu-Launcher.cmd`). You can cancel anytime with **Ctrl+C** or **Cancel (keep progress)**; shaders already built stay saved on disk. They are built for the start the launcher makes (the mode chosen there, else by this PC's memory), and the window says which; for another one add its number, such as **`PLAY_FRAMEGEN.cmd prepare 8`** for the 16 GB RAM profile.
+- To do this wait ahead of time without opening the game, run **`PREPARE-SHADERS.cmd`** (or click **Prepare shaders** in `Xiaohu-Launcher.cmd`). You can cancel anytime with **Ctrl+C** or **Cancel (keep progress)**; shaders already built stay saved on disk. They are built for the start the launcher makes (the mode chosen there, else by this PC's memory), and the window says which; for another one add its number, such as **`PLAY_FRAMEGEN.cmd prepare 8`** (or `16`) for the 16 GB RAM profile.
 - Do not delete `%LOCALAPPDATA%\victory\cache` during a cold start. If the game closes before finishing, start it again and it picks up where it left off.
 
 ---

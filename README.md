@@ -72,7 +72,7 @@ Every action in the GUI also works directly from the `.cmd` entrypoints:
 | Script | What It Does |
 | --- | --- |
 | **`Xiaohu-Launcher.cmd`** | Opens the **Xiaohu Launcher** GUI (`Xiaohu-Launcher.cmd selftest` runs headless verification). |
-| **`PLAY_FRAMEGEN.cmd`** | Interactive console launcher (`1`..`8`, `8` = 16 GB RAM profile, default `3` Recommended, `check`, `preload`, `report`). |
+| **`PLAY_FRAMEGEN.cmd`** | Interactive console launcher (`1`..`8`, `8` or `16` = 16 GB RAM profile, default `3` Recommended, `check`, `preload`, `report`). |
 | **`PLAY_16GB.cmd`** | 16 GB RAM profile (Series S, frame generation off, lower `--stream-budget` / worker caps; ignores stale `VICTORY_MENU_FRAMEGEN`). |
 | **`PLAY-FASTER.cmd`** | Experimental: opens the launcher with switches for faster and more even frames with frame generation 2x. Measured on one RTX 4070 only; the controls answer about 3 ms later. For that start only: it saves nothing, and what you have set yourself stays (`PLAY-FASTER.cmd check` only says what it would set). |
 | **`Get-NVIDIA-DLSS.cmd`** | Fetches NVIDIA Streamline + DLSS / DLSS-G DLLs (~70 MB) directly from NVIDIA's GitHub into `nvidia-sdk\Streamline\bin\x64`. |
