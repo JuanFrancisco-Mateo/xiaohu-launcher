@@ -54,7 +54,12 @@ impl Read {
     fn piece(&self) -> Option<(&'static File, u64, u64)> {
         let Source::File(file, at) = self.from else { return None };
         let fits = !matches!(self.packing, Packing::Blocks(_)) && self.stored > 0 && self.bytes > 0 && self.to != 0 && !file.each_by_itself();
-        fits.then(|| (file, at, at + u64::from(self.stored)))
+        (fits && !self.through_others()).then(|| (file, at, at + u64::from(self.stored)))
+    }
+
+    /// Whether a mod is asked for these bytes ([`super::storage`]): it knows what it has added by the read as the engine asks for it, and adds nothing packed.
+    fn through_others(&self) -> bool {
+        self.packing == Packing::None && matches!(self.from, Source::File(file, _) if file.others)
     }
 }
 
@@ -160,6 +165,11 @@ impl Lanes {
         self.waiting.iter().map(VecDeque::len).sum()
     }
 
+    /// How long the one has waited that waits the longest. (The first of each line has waited longer than those behind it.)
+    fn longest(&self) -> Duration {
+        self.waiting.iter().filter_map(VecDeque::front).map(|one| one.since.elapsed()).max().unwrap_or_default()
+    }
+
     /// Those that go with `first`, whose turn it is: the next ones in its line for as long as they lie right behind each other in its file.
     ///
     /// The engine asks for most things in pieces of 64 KB unpacked, one behind the other. A drive that is behind gives so many answers a second,
@@ -256,7 +266,7 @@ fn no_starve_for(asked: bool, usable: usize) -> bool {
 fn no_starve() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = xiaohu_native_core::switch::on("XIAOHU_NATIVE_READS_NO_STARVE");
+        let asked = xiaohu_native_core::switch::on("XIAOHU_NATIVE_READS_NO_STARVE") || xiaohu_native_core::few::eight_as_four();
         if !asked {
             return false;
         }
@@ -326,6 +336,12 @@ const READS_AT: THREAD_PRIORITY = THREAD_PRIORITY_ABOVE_NORMAL;
 fn stand(at: THREAD_PRIORITY) {
     // SAFETY: this thread's own priority.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), at) };
+}
+
+/// [`unpacked_at_with`] where what brings textures stands beside the engine's workers ([`xiaohu_native_core::few::eight_as_four`]): what has waited is unpacked there, not
+/// under them, or it would wait on while it is unpacked. Not by the helpers: many reads would take the processor from the frame.
+fn beside_the_workers(helps: bool, waited: Duration, else_at: THREAD_PRIORITY) -> THREAD_PRIORITY {
+    if helps || waited < LATE_FEW { else_at } else { READS_AT }
 }
 
 impl Room {
@@ -426,7 +442,8 @@ impl Reads {
             self.counts.waited.fetch_max(waited.as_micros() as u64, Relaxed);
             self.counts.late.fetch_add(if waited < LATE { 0 } else { 1 + behind.len() as u64 }, Relaxed);
             self.counts.helped.fetch_add(if helps { 1 + behind.len() as u64 } else { 0 }, Relaxed);
-            room.unpacks_at = Some(unpacked_at_with(helps, lane, waited, no_starve()));
+            let at = unpacked_at_with(helps, lane, waited, no_starve());
+            room.unpacks_at = Some(if xiaohu_native_core::few::eight_as_four() { beside_the_workers(helps, waited, at) } else { at });
             if behind.is_empty() {
                 self.finish(next, None, &mut room);
             } else {
@@ -541,7 +558,7 @@ impl Reads {
     /// not know of such a read.
     fn from_drive(&self, read: &Read, out: &mut [u8], room: &mut Room) -> Option<Result<usize, Wrong>> {
         let Source::File(file, at) = read.from else { return None };
-        if file.each_by_itself() {
+        if file.each_by_itself() || read.through_others() {
             return None;
         }
         Some(match file.from_drive(at, read.stored as usize) {
@@ -560,7 +577,7 @@ impl Reads {
         }
         let Room { packed, other, unpacker, unpacks_at, .. } = room;
         let key = match (read.packing, read.from, &self.store) {
-            (Packing::Blocks(format), Source::File(file, at), Some(store)) => {
+            (Packing::Blocks(format), Source::File(file, at), Some(store)) if !file.each_by_itself() => {
                 let key = Key::new(file, at, read.stored, read.bytes, format);
                 let began = Instant::now();
                 let n = store.get(&key, &file.name, out, other);
@@ -614,7 +631,8 @@ impl Reads {
         match read.from {
             Source::File(file, at) => {
                 let began = Instant::now();
-                file.read(at, out).map_err(|e| match e.kind() {
+                let done = if read.through_others() { super::storage::read(file, at, out) } else { file.read(at, out) };
+                done.map_err(|e| match e.kind() {
                     ErrorKind::UnexpectedEof => Wrong::Damaged(format!("the file ends before that: {e}")),
                     _ => Wrong::Gone(e.to_string()),
                 })?;
@@ -694,6 +712,11 @@ pub(super) fn into(at: usize, bytes: usize) -> bool {
 #[cfg(test)]
 pub(super) fn together() -> u64 {
     reads().counts.together.load(Relaxed)
+}
+
+/// How long the read has waited for its turn that waits the longest now.
+pub(super) fn longest_now() -> Duration {
+    READS.get().map_or(Duration::ZERO, |reads| lock(&reads.lanes).longest())
 }
 
 /// How it goes, for the log.

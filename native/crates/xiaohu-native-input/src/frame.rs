@@ -160,6 +160,8 @@ struct Reader {
     keys: Kept,
     /// Something of ours had the input in the frame before.
     out: bool,
+    /// Keys held in the previous frame, for detecting fresh edges on menus and the map.
+    previous_keys: Keys,
     /// The next frame shows every press since this one, not only the last.
     every_press: bool,
     /// An entry of ours in the game's menu was confirmed with a key: that menu is left with one, too.
@@ -191,6 +193,7 @@ impl Reader {
             buttons: Kept::default(),
             keys: Kept::default(),
             out: false,
+            previous_keys: Keys::default(),
             every_press: false,
             by_key: false,
         }
@@ -338,6 +341,10 @@ pub(crate) fn next() -> Keys {
         strength::frame();
     }
     let held = keys::frame(passed, if reader.every_press { keys::ALL } else { keys::LAST });
+    let previous = std::mem::replace(&mut reader.previous_keys, held);
+    if !out && crate::mapmark::on() {
+        menumouse::on_keys(held, previous, crate::mouselook::ui_mode, mnk::only_button);
+    }
     let typed = mnk::sample(window.filter(|_| !out), keys::was_unfocused(), held, passed.buttons());
     reader.every_press = typed.as_ref().is_some_and(|typed| typed.retain_taps);
     let mut keyboard = held.without(keys::MOUSE);
@@ -372,7 +379,8 @@ pub(crate) fn next() -> Keys {
             pad.buttons |= MENU;
         }
     }
-    match by_hand(used.is_some(), keyboard, typed.pressed()) {
+    let mouse = if look == Look::Ours { Keys::default() } else { held.and(keys::MOUSE) };
+    match by_hand(used.is_some(), keyboard.or(mouse), typed.pressed()) {
         Some(Hand::Key) => note_input(LastInput::KeyboardMouse),
         Some(Hand::Mouse) => note_mouse(),
         None => {}
@@ -524,6 +532,31 @@ mod tests {
         assert_eq!(hand(worn, &[1], false), Some(Hand::Mouse));
         assert_eq!(hand(worn, b"", true), Some(Hand::Mouse));
         assert_eq!(hand(PRESSED, b"W", true), None, "the pad is in use");
+    }
+
+    #[test]
+    fn gamepad_vks_never_switch_prompts_to_kbm_after_pad_release() {
+        let mut reader = Reader::new(None);
+        reader.pads[0] = Some(PRESSED);
+        let active = reader.pads(Mode::Auto, true, 0, |_| {});
+        assert_eq!(active.used, Some(LastInput::Pad));
+        reader.pads[0] = Some(PadState::REST);
+        let released = reader.pads(Mode::Auto, true, 16_667, |_| {});
+        assert_eq!(released.used, None);
+
+        // Windows reporting VK_GAMEPAD_* or VK_NAVIGATION_* down must not trigger KeyboardMouse.
+        let down: Keys = (0x88..=0x8F)
+            .chain(0xC3..=0xDA)
+            .filter(|&vk| keys::GAME_KEYS.has(vk))
+            .collect();
+        assert_eq!(by_hand(released.used.is_some(), down, false), None);
+
+        // Once the pad is idle, a real key switches to Key and a mouse button switches to Mouse.
+        let w_key: Keys = [b'W'].into_iter().collect();
+        let lmb: Keys = [0x01].into_iter().collect();
+        assert_eq!(by_hand(active.used.is_some(), w_key, false), None);
+        assert_eq!(by_hand(released.used.is_some(), w_key, false), Some(Hand::Key));
+        assert_eq!(by_hand(released.used.is_some(), lmb, false), Some(Hand::Mouse));
     }
 
     #[test]

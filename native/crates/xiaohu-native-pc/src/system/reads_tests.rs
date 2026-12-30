@@ -59,6 +59,25 @@ fn helpers_come_when_many_wait() {
     assert!(lanes.next_for_help(12).is_none() && lanes.waiting() == 11);
 }
 
+/// The first of each line counts, whichever line that is.
+#[test]
+fn it_knows_how_long_the_first_ones_have_waited() {
+    let mut lanes = Lanes::default();
+    assert_eq!(lanes.longest(), Duration::ZERO);
+    let mut there = [0; 64];
+    let read = read_from(Source::Memory(1), 64, Packing::None, &mut there);
+    let left = Arc::new(Left::default());
+    let since = |ago: u64| {
+        let one = Underway::new(read, left.clone());
+        Underway { since: one.since.checked_sub(Duration::from_millis(ago)).unwrap_or(one.since), ..one }
+    };
+    lanes.add(URGENT, [since(100), since(0)].into_iter());
+    lanes.add(SOMETIME, [since(700)].into_iter());
+    assert!((700..5_000).contains(&lanes.longest().as_millis()), "{:?}", lanes.longest());
+    lanes.waiting[SOMETIME].clear();
+    assert!((100..5_000).contains(&lanes.longest().as_millis()));
+}
+
 #[test]
 fn a_small_processor_has_helpers_enough_for_its_drive() {
     assert_eq!([2, 3, 4, 6].map(helpers), [4, 4, 4, 6]);
@@ -79,6 +98,14 @@ fn anti_starvation_promotes_helpers_at_50ms_on_four_threads_only() {
     assert_eq!([SOON, SOMETIME].map(|lane| unpacked_at_with(true, lane, past, false)), [THREAD_PRIORITY_BELOW_NORMAL; 2]);
     assert!(no_starve_for(true, 4) && no_starve_for(true, 2));
     assert!(!no_starve_for(false, 4) && !no_starve_for(true, 5) && !no_starve_for(true, 6) && !no_starve_for(true, 8));
+}
+
+#[test]
+fn what_has_waited_is_unpacked_beside_the_workers_but_not_by_helpers() {
+    let (fresh, past) = (LATE_FEW - Duration::from_millis(1), LATE_FEW);
+    let at = |helps, waited| beside_the_workers(helps, waited, THREAD_PRIORITY_NORMAL);
+    assert_eq!([at(false, fresh), at(true, fresh), at(true, past), at(true, LATE)], [THREAD_PRIORITY_NORMAL; 4]);
+    assert_eq!([at(false, past), at(false, LATE)], [THREAD_PRIORITY_ABOVE_NORMAL; 2]);
 }
 
 #[test]

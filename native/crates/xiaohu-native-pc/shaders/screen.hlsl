@@ -10,6 +10,10 @@
 //   dxc -T ps_6_6 -E piece_texel -D MOVED=1 -Fo screen_piece_texel.dxil screen.hlsl
 // and with SHARP, which sharpens the picture (src/render/sharpen_last.rs), by the same script:
 //   dxc -T ps_6_6 -E texel -D SHARP=1 -Fo screen_sharp_texel.dxil screen.hlsl
+// and those three once more with KEEPS_BLACK, where the lift of dark parts leaves black black (`keeps_black` in src/render/screen.rs), by the same script:
+//   dxc -T ps_6_6 -E texel -D KEEPS_BLACK=1 -Fo screen_texel_black.dxil screen.hlsl
+//   dxc -T ps_6_6 -E texel -D MOVED=1 -D KEEPS_BLACK=1 -Fo screen_moved_texel_black.dxil screen.hlsl
+//   dxc -T ps_6_6 -E texel -D SHARP=1 -D KEEPS_BLACK=1 -Fo screen_sharp_texel_black.dxil screen.hlsl
 //
 // The interface has a size of its own, and its colours are multiplied by how much they cover. On a screen in HDR the engine makes its picture for
 // that (PQ, BT.2020), but not its interface: that is brought there, its white as bright as `white` says (nits).
@@ -28,7 +32,8 @@ cbuffer C : register(b0) {
     float by;
     // How much of the height is black, from above and from below, beside the interface.
     float beside;
-    // How much lighter its dark parts get: additive on an ordinary screen, multiplicative below 40 nits in HDR (`lifted`).
+    // How much lighter its dark parts get: additive on an ordinary screen (with KEEPS_BLACK multiplicative, `raised`), multiplicative below 40 nits in HDR
+    // (`lifted`).
     float lift;
 #ifdef SHARP
     // What RCAS has of its most, 0 to 1.
@@ -42,6 +47,11 @@ cbuffer C : register(b0) {
     // How much of the way from the interface's own picture back to the one before, and the interface's size in texels.
     float way_back;
     float2 texels;
+#endif
+#ifdef GRADE
+    // Live picture grading (src/render/laid.rs, XIAOHU_NATIVE_PICTURE_GRADE=1): 1.0 each is identity.
+    // (Whose idea it is stands in native/NOTICE.md.)
+    float contrast, saturation, highlights, shadows;
 #endif
 };
 SamplerState stretch : register(s0);
@@ -165,6 +175,21 @@ float3 lifted(float3 c) {
     return y > 0.0 && y < LIT ? pq(nits * (1.0 + 10.0 * lift * (1.0 - smoothstep(-1.0, log2(LIT), log2(y))))) : c;
 }
 
+#ifdef KEEPS_BLACK
+// The same for an ordinary screen: black stays black and a colour its hue, and what is as light as `LIT_PLAIN` (of white, as light) or lighter stays as it
+// is to the bit. At the most (0.3) the darkest parts get two stops. What is lighter before is lighter after.
+static const float LIT_PLAIN = 0.2, DARKEST = 0.004;
+
+float3 raised(float3 c) {
+    float3 l = pow(max(c, 0.0), 2.2);
+    float y = dot(l, float3(0.2126, 0.7152, 0.0722));
+    if (y <= 0.0 || y >= LIT_PLAIN)
+        return c;
+    float more = 1.0 + 10.0 * lift * (1.0 - smoothstep(log2(DARKEST), log2(LIT_PLAIN), log2(y)));
+    return pow(saturate(l * more), 1.0 / 2.2);
+}
+#endif
+
 #ifdef SHARP
 // AMD's RCAS, as in rcas.hlsl (its notice is there), of the finished picture: its numbers are from 0 to 1 and even to the eye, as RCAS wants them.
 float luma2(float3 c) {
@@ -192,6 +217,32 @@ float3 sharpened(Texture2D<float4> picture, int2 at) {
 }
 #endif
 
+#ifdef GRADE
+// Perceptual mid-gray contrast, highlight/shadow shaping, and luminance-preserving saturation.
+// Works identically in SDR (linear BT.709) and HDR (diffuse-white-relative linear BT.2020); 1.0 each is bit-for-bit identity.
+static const float GRADE_MID = 0.18;
+static const float GRADE_WHITE_NITS = 203.0;
+
+float3 graded(float3 c, bool bright) {
+    if (contrast == 1.0 && saturation == 1.0 && highlights == 1.0 && shadows == 1.0)
+        return c;
+    float3 w = bright ? float3(0.2627, 0.6780, 0.0593) : float3(0.2126, 0.7152, 0.0722);
+    float3 l = bright ? (nits_of(c) / GRADE_WHITE_NITS) : pow(max(c, 0.0), 2.2);
+    float y = dot(l, w);
+    if (y <= 1e-6)
+        return c;
+    float y_out = (contrast == 1.0) ? y : GRADE_MID * pow(y / GRADE_MID, contrast);
+    if (y_out > GRADE_MID && highlights != 1.0)
+        y_out = GRADE_MID * pow(y_out / GRADE_MID, highlights);
+    else if (y_out < GRADE_MID && shadows != 1.0)
+        y_out = GRADE_MID * pow(y_out / GRADE_MID, 1.0 / max(shadows, 0.05));
+    l *= y_out / y;
+    if (saturation != 1.0)
+        l = max(lerp(y_out.xxx, l, saturation), 0.0);
+    return bright ? pq(l * GRADE_WHITE_NITS) : pow(saturate(l), 1.0 / 2.2);
+}
+#endif
+
 float4 texel(float4 pixel : SV_Position) : SV_Target {
     float2 at = pixel.xy - origin;
     if (any(at < 0.0) || any(at >= size))
@@ -211,9 +262,16 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
     if (lift > 0.0 && white > 0.0) {
         c.rgb = lifted(c.rgb);
     } else if (lift > 0.0) {
+#ifdef KEEPS_BLACK
+        c.rgb = raised(c.rgb);
+#else
         float dark = saturate(1.0 - 2.0 * max(c.r, max(c.g, c.b)));
         c.rgb += lift * dark * dark;
+#endif
     }
+#ifdef GRADE
+    c.rgb = graded(c.rgb, white > 0.0);
+#endif
     if (what & COVERED) {
         Texture2D<float4> laid = ResourceDescriptorHeap[over];
         // (Two pixels of the black are under the interface's edge.)

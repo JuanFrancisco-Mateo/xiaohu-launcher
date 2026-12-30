@@ -1199,6 +1199,12 @@ void eval_skin_matrix(
 #define FOLIAGE_VOTE
 #include "foliage_group_vote.hlsli"
 #endif
+#ifdef XIAOHU_FAR_LEAVES
+#if !defined(XIAOHU_GROUP_VOTE) && !defined(XIAOHU_SHORT_CHAIN)
+#error "XIAOHU_FAR_LEAVES: with the vote, or in the shorter chain"
+#endif
+#include "foliage_leaves.hlsli"
+#endif
 
 // ---- Output Vertex Signature (11 elements, 10 vectors, 0 primitive outputs) ----
 
@@ -1403,7 +1409,22 @@ void main(
     // Bits 0 to 3: this vertex is certain to end up past the left, right, lower, upper side of the
     // picture. A lane without a vertex, or with one the title hides, says yes to all.
     uint past = (waveValid && (waveVerts == totalVerts) && (wavePrims == totalPrims)) ? 15u : 0u;
-    if (works)
+#ifdef XIAOHU_FAR_LEAVES
+    // One of the mesh groups a far plant goes without (`foliage_leaves.hlsli`) says yes to all as well.
+    Leaves leaves = leaves_whole();
+    [branch]
+    if (works && XIAOHU_VOTE_SHARE(ud[4].y) != 0u)
+    {
+        RawView packs = make_raw(table_entry(t1Base, T1_INST_PACK));
+        leaves = leaves_at(XIAOHU_VOTE_SHARE(ud[4].y), meshletBuf, make_raw(table_entry(t1Base, T1_CURR_MATS)),
+                           make_raw(table_entry(t1Base, T1_PASS_CB)), make_cbv(table_entry(t1Base, T1_VIEW_CB)),
+                           meshletCount, meshletIdx, raw_u1(packs, instEntryIdx * 4u) & 0xffffu);
+    }
+    const bool stands = works && leaves.stays > 0.0f;
+#else
+    const bool stands = works;
+#endif
+    if (stands)
     {
         uint viByte = vIdxByteOff + (localVIdx << 1u);
         uint viWord = raw_u1(meshletBuf, viByte & 0x7ffffffcu);
@@ -1566,7 +1587,11 @@ void main(
     uint stalePrimWord = 0u;
 #endif
 
+#ifdef FOLIAGE_VOTE
+    if (stands)
+#else
     if (waveValid && (gtid < totalVerts) && ((gtid < waveVerts) || ((gtid < wavePrims) && (gtid >= totalPrims))))
+#endif
     {
 #ifndef FOLIAGE_VOTE
         uint viByte = vIdxByteOff + (localVIdx << 1u);
@@ -2002,11 +2027,18 @@ void main(
             vout.side = bitanSign;
             vout.tc2  = worldT;
             vout.plant = (instColorPacked & 0x00ffffffu) | (((instPack >> 16u) & 0xffu) << 24u);
+#ifdef XIAOHU_FAR_LEAVES
+            vout.tc0.z = leaves_fade(instFade, raw_f1(globalBuf, 0x0260u), leaves);
+#endif
             vout.tc4  = currWorld;
             vout.col1 = lmul(vertColor.w, instAlphaScale);
 #else
             vout.tc1  = worldN;
+#ifdef XIAOHU_FAR_LEAVES
+            vout.col3 = leaves_fade(instFade, raw_f1(globalBuf, 0x0260u), leaves);
+#else
             vout.col3 = instFade;
+#endif
             vout.tc11 = viewPos;
             vout.tc2  = worldT;
             vout.tc3  = worldB;
@@ -2026,6 +2058,13 @@ void main(
     else if (gtid < emitVerts)
     {
         VertexOut zout = (VertexOut)0;
+#ifdef XIAOHU_FAR_LEAVES
+        if (works)
+        {
+            // Left out in a group that holds other meshlets as well: all its corners in one place.
+            zout.pos = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+#endif
         if (waveValid && (gtid < waveVerts))
         {
             zout.tc0 = float4(

@@ -84,6 +84,12 @@ unsafe extern "system" fn begins(at: *mut c_void) -> u32 {
     routine.map_or(0, |routine| unsafe { routine(own) })
 }
 
+/// Whether a new thread's start block is read before `CreateThread` runs (`XIAOHU_NATIVE_THREADS_READ_BEFORE=0` reverts).
+fn read_before_start() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("XIAOHU_NATIVE_THREADS_READ_BEFORE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
 unsafe extern "system" fn create(
     security: *const SECURITY_ATTRIBUTES,
     stack: usize,
@@ -97,27 +103,46 @@ unsafe extern "system" fn create(
     let is_for = keeps_kinds().then(|| unsafe { is_for(super::base(), routine.map_or(0, |r| r as usize), own as usize) });
     let at = Box::into_raw(Box::new(Begins { routine, own }));
     // SAFETY: as the engine asked, with ours in front.
-    unsafe {
-        let thread = CreateThread(security, stack, Some(begins), at.cast(), flags, number);
-        if let Some(is_for) = is_for.filter(|_| !thread.is_null()) {
-            lock(&KINDS).get_or_insert_default().insert(GetThreadId(thread), is_for);
-        }
-        if thread.is_null() {
-            drop(Box::from_raw(at));
-        } else if HOLDS.load(Relaxed) {
-            // (A number that was another thread's before is no longer that one's.)
-            let (which, draws) = (GetThreadId(thread), super::base() != 0 && draws(super::base(), routine.map_or(0, |r| r as usize), own as usize));
-            let mut held = lock(&HELD);
-            let held = held.get_or_insert_default();
-            if draws && held.insert(which) {
-                SetThreadPriority(thread, at_most(THREAD_PRIORITY_HIGHEST, processors()));
-                tracing::info!("threads: one that draws ({which}) stands as high as the game's other workers");
-            } else if !draws {
-                held.remove(&which);
-            }
-        }
-        thread
+    let start = || unsafe { CreateThread(security, stack, Some(begins), at.cast(), flags, number) };
+    // SAFETY: `own` is what the engine gives the thread, which is not made yet.
+    let thread = unsafe { started(super::base(), routine.map_or(0, |r| r as usize), own as usize, read_before_start(), start) };
+    if let Some(is_for) = is_for.filter(|_| !thread.is_null()) {
+        // SAFETY: the thread just made.
+        lock(&KINDS).get_or_insert_default().insert(unsafe { GetThreadId(thread) }, is_for);
     }
+    if thread.is_null() {
+        // SAFETY: no thread was made to have it.
+        drop(unsafe { Box::from_raw(at) });
+    }
+    thread
+}
+
+/// `start`s a thread and notes whether it is one that draws. When `read_before` is true, its block is read before: once it runs, the thread may change or free it.
+///
+/// # Safety
+/// As [`draws`]; `start` gives a thread's handle, or null.
+unsafe fn started(base: usize, routine: usize, own: usize, read_before: bool, start: impl FnOnce() -> HANDLE) -> HANDLE {
+    let holds = HOLDS.load(Relaxed);
+    // SAFETY: by contract.
+    let draws_before = read_before && holds && base != 0 && unsafe { draws(base, routine, own) };
+    let thread = start();
+    if holds && !thread.is_null() {
+        // SAFETY: by contract (`read_before=false` keeps the legacy post-start read).
+        let is_draw = if read_before { draws_before } else { base != 0 && unsafe { draws(base, routine, own) } };
+        // SAFETY: the thread just made.
+        let which = unsafe { GetThreadId(thread) };
+        let mut held = lock(&HELD);
+        let held = held.get_or_insert_default();
+        // (A number that was another thread's before is no longer that one's.)
+        if is_draw && held.insert(which) {
+            // SAFETY: the thread just made.
+            unsafe { SetThreadPriority(thread, at_most(THREAD_PRIORITY_HIGHEST, processors())) };
+            tracing::info!("threads: one that draws ({which}) stands as high as the game's other workers");
+        } else if !is_draw {
+            held.remove(&which);
+        }
+    }
+    thread
 }
 
 /// What one of the engine's threads is for.
@@ -200,6 +225,33 @@ fn at_most(wish: i32, processors: usize) -> i32 {
     }
 }
 
+/// Opt-in ceiling on title thread priorities (`XIAOHU_NATIVE_TITLE_PRIORITY_MAX`, `-1..=2`, unset = off).
+/// Holds the title's spinning `HIGHEST` job threads at most at this level while keeping `TIME_CRITICAL`
+/// (audio) and passing `THREAD_MODE_BACKGROUND_BEGIN`/`_END` (`0x10000`/`0x20000`) through untouched
+/// (from upstream PR #1177, davetheshrew, GPL-3.0-or-later).
+fn parse_priority_max(value: Option<&std::ffi::OsStr>) -> Option<i32> {
+    value?.to_str()?.trim().parse::<i32>().ok().map(|n| n.clamp(-1, 2))
+}
+
+fn priority_max() -> Option<i32> {
+    static MAX: OnceLock<Option<i32>> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = parse_priority_max(std::env::var_os("XIAOHU_NATIVE_TITLE_PRIORITY_MAX").as_deref());
+        if let Some(n) = max {
+            tracing::info!(max = n, "threads: title thread priorities capped at most (XIAOHU_NATIVE_TITLE_PRIORITY_MAX, time critical kept)");
+        }
+        max
+    })
+}
+
+fn at_most_with(wish: i32, processors: usize, max: Option<i32>) -> i32 {
+    let base = at_most(wish, processors);
+    match max {
+        Some(cap) if base <= THREAD_PRIORITY_HIGHEST => base.min(cap),
+        _ => base,
+    }
+}
+
 /// How low a thread may stand: the engine's "idle" and "lowest" ones, the one that loads the streamed world among them, are "below normal". On the
 /// console they have what the rest of the game leaves of its processors. On a PC other programs and the driver's compiler stand there as well, and
 /// with all processors busy such a thread stood ready for seconds and did not run. Below normal is still under every thread that works on a frame.
@@ -255,7 +307,7 @@ extern "system" fn priority(thread: HANDLE, wish: i32) -> i32 {
     unsafe {
         let held = HOLDS.load(Relaxed) && lock(&HELD).as_ref().is_some_and(|held| held.contains(&GetThreadId(thread)));
         let wish = if held { THREAD_PRIORITY_HIGHEST } else if lifts() { at_least_with(wish, lifts_to_normal()) } else { wish };
-        SetThreadPriority(thread, at_most(wish, processors()))
+        SetThreadPriority(thread, at_most_with(wish, processors(), priority_max()))
     }
 }
 
@@ -331,6 +383,21 @@ mod tests {
     }
 
     #[test]
+    fn priority_max_caps_title_threads_and_keeps_time_critical_and_background_modes() {
+        let all = [-15, -2, -1, 0, 1, 2, 15, 0x10000, 0x20000];
+        assert_eq!(all.map(|wish| at_most_with(wish, 16, None)), all);
+        assert_eq!(all.map(|wish| at_most_with(wish, 16, Some(0))), [-15, -2, -1, 0, 0, 0, 15, 0x10000, 0x20000]);
+        assert_eq!(all.map(|wish| at_most_with(wish, 16, Some(1))), [-15, -2, -1, 0, 1, 1, 15, 0x10000, 0x20000]);
+        assert_eq!(all.map(|wish| at_most_with(wish, 16, Some(-1))), [-15, -2, -1, -1, -1, -1, 15, 0x10000, 0x20000]);
+        assert_eq!(parse_priority_max(None), None);
+        assert_eq!(parse_priority_max(Some(std::ffi::OsStr::new("0"))), Some(0));
+        assert_eq!(parse_priority_max(Some(std::ffi::OsStr::new(" 2 "))), Some(2));
+        assert_eq!(parse_priority_max(Some(std::ffi::OsStr::new("9"))), Some(2));
+        assert_eq!(parse_priority_max(Some(std::ffi::OsStr::new("-9"))), Some(-1));
+        assert_eq!(parse_priority_max(Some(std::ffi::OsStr::new("x"))), None);
+    }
+
+    #[test]
     fn a_thread_that_asks_for_idle_stands_below_normal() {
         assert_eq!([-15, -2, -1, 0, 1, 2, 15].map(at_least), [-1, -1, -1, 0, 1, 2, 15]);
         // What Windows is told, on a thread of the test's.
@@ -391,5 +458,38 @@ mod tests {
         let said = unsafe { GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw mut state).cast(), bytes) };
         assert!(said != 0 && state.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0);
         assert_eq!(state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0);
+    }
+
+    #[test]
+    fn a_thread_is_judged_before_it_starts_and_an_old_number_is_forgotten() {
+        use std::os::windows::io::AsRawHandle;
+        const BASE: usize = 0x1000_0000;
+        if std::env::var_os("XIAOHU_NATIVE_THREADS_READ_BEFORE").is_none() {
+            assert!(read_before_start());
+        }
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || wait.recv());
+        let handle: HANDLE = thread.as_raw_handle().cast();
+        // SAFETY: a live thread.
+        let which = unsafe { GetThreadId(handle) };
+        let held = || lock(&HELD).as_ref().is_some_and(|held| held.contains(&which));
+        let mut word = BASE + 0x23C_EFB0;
+        let own = &raw mut word;
+        let before = HOLDS.swap(true, Relaxed);
+        // The thread changed its block before anyone here went on.
+        let start = || {
+            // SAFETY: `word` outlives the test's calls.
+            unsafe { own.write(0) };
+            handle
+        };
+        // SAFETY: the block is the word above, the handle a live thread's.
+        unsafe { started(BASE, BASE + 0x221_5EA0, own as usize, true, start) };
+        assert!(held());
+        // SAFETY: as above; the number is now that of a thread which does not draw.
+        unsafe { started(BASE, BASE + 0x221_5EA0, own as usize, true, || handle) };
+        assert!(!held());
+        HOLDS.store(before, Relaxed);
+        done.send(()).unwrap();
+        thread.join().unwrap().unwrap();
     }
 }

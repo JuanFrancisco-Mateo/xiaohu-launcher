@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use xiaohu_native_game::settings::Light;
 
 use super::desc::Pipeline;
-use crate::engine::parts::HITS_REST;
+use crate::engine::parts::{GLASS_SEES, HITS_REST};
 
 /// The light in the water's volume, in tiles.
 const WATER: u8 = 1;
@@ -20,7 +20,9 @@ const DISTANT: u8 = 2;
 const PASSES: u8 = 4;
 /// The depth made as large as the output (`CS_DepthUpscale`), which no reader was seen of yet. (16 is spoken for.)
 const ENLARGED: u8 = 32;
-/// What the frames before had of the layer one sees through: without rays glasses glow indoors with it.
+/// What the frames before had of the layer one sees through: without rays glasses glowed indoors with it. It writes the picture windows take all their
+/// reflections from, so without it they show none, not even of what is on the screen. The glow is likely to have been the sky, which rays without a hit
+/// left there; those reflect nothing now (`Role::Misses` in `estimate.rs`), so it may stay ([`GLASS_SEES`]).
 const GLASS: u8 = 8;
 /// What shades the hits of rays. The engine sorts them by the kind of surface and has a program run over each kind: 1,000 of its programs of compute, some
 /// hundreds of dispatches a frame. Without rays there are no hits, and each of them runs over nothing ([`HITS_REST`]). What misses need has other names.
@@ -99,7 +101,12 @@ fn part(programs: [Option<u64>; 4]) -> u8 {
 
 /// Whether it is not recorded now.
 pub(super) fn left_out(part: u8) -> bool {
-    part != 0 && (part & WITHOUT.load(Relaxed) != 0 || rests(part, rays, || HITS_REST.on()))
+    part != 0 && (part & WITHOUT.load(Relaxed) != 0 && !sees(part, || GLASS_SEES.on()) || rests(part, rays, || HITS_REST.on()))
+}
+
+/// Whether it is the reflections of windows, and they are wanted without rays too. (Asked only where they would be left out.)
+fn sees(part: u8, wanted: impl Fn() -> bool) -> bool {
+    part == GLASS && wanted()
 }
 
 /// Whether it is for hits, and there are none. (Whether that is wanted is asked last: with ray tracing on nobody hears of it.)
@@ -123,6 +130,17 @@ mod tests {
         assert!(!rests(HITS, || false, || false), "nobody asked for it");
         assert!(!rests(HITS, || true, || unreachable!("with rays it is not even asked")));
         assert!(!rests(WATER | GLASS, || false, || true));
+    }
+
+    #[test]
+    fn windows_reflect_without_rays_only_if_it_is_asked_for() {
+        let glass = part([Some(0x3499_2f2b_65a7_89a5), None, None, None]);
+        assert_eq!(glass, GLASS);
+        assert!(sees(glass, || true) && !sees(glass, || false));
+        // The others stay as the player has them, and are not asked about it.
+        for other in [WATER, DISTANT, PASSES, ENLARGED, HITS] {
+            assert!(!sees(other, || unreachable!("{other} is no window")));
+        }
     }
 
     #[test]

@@ -185,8 +185,12 @@ pub(super) enum Item {
     Mod(usize),
     /// Copies a mod chosen in a dialog into its folder.
     ModAdd,
+    /// Copies an unpacked mod folder chosen in a dialog as one entry.
+    ModAddFolder,
     /// Shows the folder of the mods in File Explorer.
     ModOpen,
+    /// How many of the game's textures are a mod's (`super::mods::textures`). To be read only.
+    ModTextures,
     /// What our calls into the loaded mods take (`super::bench_mods`). To be read only.
     ModCost,
     /// Starts the comparison with and without mods; wants a second press.
@@ -225,12 +229,12 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.mine.title", &["*my_profiles"]),
             (
                 "look.section.output",
-                &["resolution", "*console", "+aspect_ratio", "+ultrawide", "+ultrawide_scale", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "+reflex_own_lead", "frame_warp", "frame_warp_reach", "+adapter"],
+                &["resolution", "*console", "+aspect_ratio", "+ultrawide", "+ultrawide_scale", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "+reflex_own_lead", "+second_queue", "frame_warp", "frame_warp_reach", "+adapter"],
             ),
             ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
             ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance", "car_detail_distance"]),
             ("look.section.world", &["crowd_density", "traffic_density"]),
-            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+rr_preset", "+rr_raw", "+water_filter", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
+            ("look.section.ray_tracing", &["+ray_tracing", "+rt_faster", "+ray_reconstruction", "+rr_preset", "+rr_raw", "+water_filter", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
         ],
     ),
     (
@@ -252,6 +256,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "+shadow_lift",
                 "exposure",
                 "color_temperature",
+                "+picture_grade",
+                "+picture_contrast",
+                "+picture_saturation",
+                "+picture_highlights",
+                "+picture_shadows",
                 "gamma",
                 "+neutral_probe",
                 "+reflection_estimate",
@@ -269,7 +278,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.memory",
         &[
-            ("look.section.memory", &["+card_budget", "+stream_budget", "+texture_store", "+rebar", "+rrb", "nvapi_cvv"]),
+            ("look.section.memory", &["+eight_gb", "+card_budget", "+stream_budget", "+texture_store", "+rebar", "+rrb", "nvapi_cvv"]),
             // Xiaohu Native's Memory rows: its texture quality is the base's texture
             // detail (one row); the rest from `extra::STARTS`.
             ("look.section.copies", &["+wc_no_back", "+inplace_view", "+soft_views", "+texture_no_wait"]),
@@ -280,7 +289,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_keep_full", "+fg_room", "stay_under_screen", "quicker_controls", "neural_forecast", "+fg_backend", "+fsr4_int8", "+cutscene_gate", "+movie_gate"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_keep_full", "+fg_room", "+fg_few_real_warn", "stay_under_screen", "quicker_controls", "neural_forecast", "+fg_backend", "+fsr4_int8", "+cutscene_gate", "+movie_gate"]),
         ],
     ),
     (
@@ -295,7 +304,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.power", &["+keep_awake", "+background_fps", "+pause_idle", "+record_side", "+cores"]),
             ("look.section.achievements", &["+achievements", "+pause_entries"]),
             ("look.section.screenshots", &["+screenshot_folder", "+phone_photos"]),
-            ("look.section.sound", &["+dsp_gain"]),
+            ("look.section.sound", &["+quiet_behind", "+dsp_gain"]),
         ],
     ),
     (
@@ -371,7 +380,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.dualsense",
                 &[
                     "+ds_haptics", "+ds_haptics_boost", "+ds_triggers", "+ds_speed_limiter", "+ds_trigger_strength", "+ds_aim_trigger", "+ds_shoot_trigger",
-                    "+ds_brake_trigger", "+ds_gas_trigger", "+ds_stiffness", "+ds_speaker", "+ds_speaker_volume", "+ds_phone", "+ds_police_radio",
+                    "+ds_brake_trigger", "+ds_gas_trigger", "+ds_stiffness", "+ds_gyro", "+ds_speaker", "+ds_speaker_volume", "+ds_phone", "+ds_police_radio",
                     "+ds_mute_button", "+ds_lightbar", "+ds_lightbar_first", "+ds_lightbar_second", "+ds_police_lights", "+ds_wanted_stars",
                 ],
             ),
@@ -394,6 +403,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+vibration_damage",
                     "+vibration_crashes",
                     "+vibration_landings",
+                    "+vibration_gunfire",
                 ],
             ),
             (PAD_BINDINGS, &[]),
@@ -882,13 +892,13 @@ fn tabs(s: &State) -> Vec<Tab> {
     // MODS: the two switches; once one is on, how to add one and what there is.
     let mut switches = vec![Item::Mods(super::mods::Which::Plain), Item::Mods(super::mods::Which::Vise)];
     if super::mods::any_on(s) {
-        switches.extend([Item::ModAdd, Item::ModOpen]);
+        switches.extend([Item::ModAdd, Item::ModAddFolder, Item::ModOpen]);
     }
     tabs.push(Tab {
         name: "look.tab.mods",
         sections: vec![
             Section { title: "look.section.mods", items: switches },
-            Section { title: "look.section.mods_installed", items: (0..super::mods::entries(s).len()).map(Item::Mod).collect() },
+            Section { title: "look.section.mods_installed", items: super::mods::textures().map(|_| Item::ModTextures).into_iter().chain((0..super::mods::entries(s).len()).map(Item::Mod)).collect() },
             Section { title: "look.section.mods_cost", items: if xiaohu_native_loader::loaded_mods().is_some() { vec![Item::ModCost, Item::ModCompare] } else { Vec::new() } },
         ],
     });
@@ -930,8 +940,8 @@ fn tabs(s: &State) -> Vec<Tab> {
                 section.items.retain(|i|match *i {
                     Item::Opt(o)=>simple(s.opts[o].def.key)&&!unused(s,&s.opts[o]),
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
-                        "picture_preset"|"fps60"|"optimised"|"reflex_own_lead"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"shadow_lift"
-                        |"fg_keep_full"|"fg_room"
+                        "picture_preset"|"fps60"|"optimised"|"reflex_own_lead"|"second_queue"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"rt_faster"|"ray_reconstruction"|"sharpener"|"shadow_lift"
+                        |"fg_keep_full"|"fg_room"|"eight_gb"
                         // The menu's own layout: never only in Expert, or a column with its
                         // switch out of reach leaves no way back (anth_iv, 12-17).
                         |"menu_key"|"menu_layout"|"menu_graphs"),
@@ -1098,6 +1108,7 @@ fn label_of(s: &State, item: Item) -> String {
         Item::PadMap => t("look.padmap.label").to_owned(),
         Item::PadBind(i) => pad_button_name(i),
         Item::Mods(which) => which.label().to_owned(),
+        Item::ModTextures => t("look.mods.textures.label").to_owned(),
         Item::ModCost => t("look.mods.cost.label").to_owned(),
         Item::Mod(i) => super::mods::entries(s).get(i).map(super::mods::name).unwrap_or_default(),
         item => action_key(item).map(|key| t(&format!("{key}.label")).to_owned()).unwrap_or_default(),
@@ -1276,6 +1287,7 @@ fn tools_action(item: Item) -> Option<&'static str> {
         Item::SaveQuit => "look.save_quit",
         Item::SaveNow => "look.save_now",
         Item::ModAdd => "look.mods.add",
+        Item::ModAddFolder => "look.mods.add_folder",
         Item::ModOpen => "look.mods.open",
         Item::ModCompare => "look.mods.compare",
         _ => return None,
@@ -1571,6 +1583,7 @@ fn run_action(s: &mut State, item: Item, armed: bool) {
         Item::SaveQuit => super::tools::save_and_quit(s),
         Item::SaveNow => super::tools::save_now(s),
         Item::ModAdd => super::mods::start_add(s),
+        Item::ModAddFolder => super::mods::start_add_folder(s),
         Item::ModOpen => super::mods::open_folder(s),
         Item::ModCompare if !armed => s.menu.note = Some(t("look.mods.compare.again").to_owned()),
         Item::ModCompare => {
@@ -1748,6 +1761,34 @@ fn opt_index(opt: &super::Opt, picks: &[super::Pick]) -> usize {
     }
 }
 
+/// Which choice the default of `opt` is, if it is one of them.
+fn usual_choice(opt: &super::Opt) -> Option<usize> {
+    if opt.def.key == "upscaler" && opt.classic.is_none() {
+        // (The best there is.)
+        let best = if crate::render::dlss::there() { "dlss" } else { "fsr" };
+        return opt.def.choices.iter().position(|c| c.text == best);
+    }
+    if let Some(classic) = opt.classic.as_deref() {
+        return super::parse(opt.def, classic).flatten();
+    }
+    let usual = opt.by_screen().map(f64::from).or(opt.title)?;
+    opt.def.choices.iter().position(|c| (c.value - usual).abs() < 1e-4)
+}
+
+/// The place in `picks` one step from `now`. The default stands first in the list, but a step from it goes to a neighbour of the choice it is (`usual`): a click
+/// on "Default (0.2)" of the sharpening gives 0.3, and not the "off" that stands behind it in the list.
+fn stepped(picks: &[super::Pick], now: usize, usual: Option<usize>, back: bool) -> usize {
+    let n = picks.len();
+    let is = usual.filter(|_| now == 0 && n > 2 && picks[0].is_none()).and_then(|usual| picks.iter().position(|&pick| pick == Some(usual)));
+    match (is, back) {
+        // (Round the choices alone: one stands on the default already.)
+        (Some(at), true) => if at == 1 { n - 1 } else { at - 1 },
+        (Some(at), false) => if at + 1 == n { 1 } else { at + 1 },
+        (None, true) => (now + n - 1) % n,
+        (None, false) => (now + 1) % n,
+    }
+}
+
 /// Plain-words note shown on `frame_generator` when XeSS is unavailable and `running` does not already say why.
 pub(super) fn xess_missing_note(key: &str, offered: Result<(), String>, running: &str) -> Option<String> {
     if key != "frame_generator" {
@@ -1843,7 +1884,9 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         | Item::Bind(_)
         | Item::Mod(_)
         | Item::ModAdd
+        | Item::ModAddFolder
         | Item::ModOpen
+        | Item::ModTextures
         | Item::ModCost
         | Item::ModCompare
         | Item::ResetControls => {}
@@ -2233,6 +2276,11 @@ fn left_button_down() -> bool {
     our_window().is_some() && unsafe { GetAsyncKeyState(0x01) } < 0
 }
 
+/// Whether the game is silent while another window is in front.
+pub(super) fn quiet_behind(on: bool) {
+    xiaohu_native_sound::quiet_behind(on, || our_window().is_some(), xiaohu_native_core::config::home().map(|home| home.join("quiet-outputs.txt")));
+}
+
 /// One of our windows in front, if one is.
 fn our_window() -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -2445,9 +2493,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         match list.get(at) {
             // The menu's actions are on the bar, not in a tab's rows; one put there would act
             // as on the bar.
-            Some(&item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModOpen | Item::ModCompare)) => {
+            Some(&item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModAddFolder | Item::ModOpen | Item::ModCompare)) => {
                 // (A click on a row comes as Right.)
-                if act & CONFIRM != 0 || act & RIGHT != 0 && matches!(item, Item::ModAdd | Item::ModOpen) {
+                if act & CONFIRM != 0 || act & RIGHT != 0 && matches!(item, Item::ModAdd | Item::ModAddFolder | Item::ModOpen) {
                     run_action(s, item, armed);
                 }
             }
@@ -2587,7 +2635,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 let on = act & RESET == 0 && !super::mods::switch(s, which).on;
                 super::mods::set(s, which, on);
             }
-            Some(Item::ModCost) => {}
+            Some(Item::ModTextures | Item::ModCost) => {}
             Some(&Item::Mod(i)) => {
                 if act & (CONFIRM | RIGHT) != 0 {
                     super::mods::open(s, i);
@@ -2600,9 +2648,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 None if super::render_scale::is(s.opts[o].def) => super::render_scale::key(s, o, !back, std::time::Instant::now()),
                 None => {
                     let picks = opt_picks(&s.opts[o], crate::render::generate::xess_offered().is_ok());
-                    let count = picks.len();
-                    let now = opt_index(&s.opts[o], &picks);
-                    let next = if back { (now + count - 1) % count } else { (now + 1) % count };
+                    let next = stepped(&picks, opt_index(&s.opts[o], &picks), usual_choice(&s.opts[o]), back);
                     menu::change(s, o, picks[next]);
                 }
             },
@@ -2772,7 +2818,7 @@ fn view(s: &State) -> View {
             n += 1;
             line_items.push((lines.len(), *item));
             let line = match *item {
-                item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModOpen | Item::ModCompare) => {
+                item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModAddFolder | Item::ModOpen | Item::ModCompare) => {
                     let key = action_key(item).unwrap_or_default();
                     Line::Row {
                         label: t(&format!("{key}.label")).to_owned(),
@@ -2892,6 +2938,10 @@ fn view(s: &State) -> View {
                         dim: now.fixed.is_some(),
                         pending,
                     }
+                }
+                Item::ModTextures => {
+                    let value = super::mods::textures().unwrap_or_default();
+                    Line::Row { label: label_of(s, *item), values: vec![value.clone()], value, control: Control::Choice, dim: false, pending: false }
                 }
                 Item::ModCost => {
                     let value = super::bench_mods::cost_value();
@@ -3052,7 +3102,7 @@ fn view(s: &State) -> View {
             Vec::new(),
             Vec::new(),
         ),
-        Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModOpen)) => {
+        Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModAddFolder | Item::ModOpen)) => {
             let key = tools_action(item).unwrap_or_default();
             (t(&format!("{key}.label")).to_owned(), t(&format!("{key}.about")).to_owned(), Vec::new(), Vec::new())
         }
@@ -3136,6 +3186,7 @@ fn view(s: &State) -> View {
                 super::mods::notes(s, which),
             )
         }
+        Some(&item @ Item::ModTextures) => (label_of(s, item), t("look.mods.textures.about").to_owned(), Vec::new(), Vec::new()),
         Some(&item @ Item::ModCost) => (label_of(s, item), super::bench_mods::cost_about(), Vec::new(), Vec::new()),
         Some(&item @ Item::ModCompare) => (label_of(s, item), t("look.mods.compare.about").to_owned(), Vec::new(), super::bench_mods::compare_notes()),
         Some(&Item::Mod(i)) => {
@@ -3285,6 +3336,14 @@ fn view(s: &State) -> View {
             let mut notes = Vec::new();
             if opt.def.key == "upscaler" {
                 notes.push("Select DLSS and use the DLSS 5 tab for optional neural rendering.".to_owned());
+                if let Some(ver) = crate::render::fsr::active_version() {
+                    notes.push(format!("\tActive FSR: {ver}"));
+                }
+            }
+            if matches!(opt.def.key, "frame_generation" | "frame_generator")
+                && let Some(ver) = crate::render::fsr::active_fg_version()
+            {
+                notes.push(format!("\tActive FSR FG: {ver}"));
             }
             let scale = super::render_scale::is(opt.def);
             if scale {
@@ -3304,7 +3363,8 @@ fn view(s: &State) -> View {
                 let (w, h) = output_size(s);
                 notes.push(crate::panels::f1::base::core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
             }
-            if unused(s, opt) {
+            // (What sharpens, or that nothing does, is said below.)
+            if unused(s, opt) && opt.def.key != "upscaler_sharpening" {
                 notes.push(t(if scale { "look.res.needs_upscaler" } else { "look.res.unused_upscaler" }).to_owned());
             }
             match (&opt.env, opt.def.env) {
@@ -3446,7 +3506,7 @@ fn view(s: &State) -> View {
             Item::Mnk | Item::Profile | Item::Bind(_) | Item::KeyboardDriving => MenuIcon::Keyboard,
             Item::See | Item::Text => MenuIcon::Layers,
             Item::MyProfiles => MenuIcon::StarGear,
-            Item::Mods(_) | Item::Mod(_) => MenuIcon::Cube,
+            Item::Mods(_) | Item::Mod(_) | Item::ModTextures => MenuIcon::Cube,
             Item::ModCost | Item::ModCompare => MenuIcon::Gauge,
             item => action_key(item).map_or(MenuIcon::StarGear, icons::of),
         };
@@ -3694,7 +3754,7 @@ pub(super) fn simple(key: &str) -> bool {
 fn unused(s: &State, opt: &super::Opt) -> bool {
     match opt.def.key {
         "scaling_mode" => upscaler_on(s),
-        "upscaler_mode" => !upscaler_on(s),
+        "upscaler_mode" | "upscaler_sharpening" => !upscaler_on(s),
         _ => false,
     }
 }
@@ -3901,6 +3961,30 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         mouse::clear_menu_clicks();
     }
     Some(picture)
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::{menu, stepped};
+
+    #[test]
+    fn a_step_from_the_default_goes_to_its_neighbours() {
+        let choices = |key: &str| crate::panels::f1::base::game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap().choices;
+        let sharpening = choices("upscaler_sharpening");
+        let picks: Vec<_> = (0..=sharpening.len()).map(menu::pick).collect();
+        let place = |text: &str| sharpening.iter().position(|c| c.text == text).unwrap();
+        let step = |now: usize, back| picks[stepped(&picks, now, Some(place("0.2")), back)].map(|i| sharpening[i].text);
+        assert_eq!([false, true].map(|back| step(0, back)), [Some("0.3"), Some("0.1")]);
+        // From a choice of the player's it goes as the list stands, and past its ends lies the default.
+        assert_eq!([false, true].map(|back| step(menu::index(Some(place("off"))), back)), [Some("0.1"), None]);
+        assert_eq!([false, true].map(|back| step(menu::index(Some(place("1"))), back)), [None, Some("0.9")]);
+        // A default that is no choice there is stands before the first; one at an end goes round the others.
+        let four = [None, Some(0), Some(1), Some(2)];
+        assert_eq!([(None, false), (None, true), (Some(2), false), (Some(0), true)].map(|(usual, back)| stepped(&four, 0, usual, back)), [1, 3, 1, 3]);
+        // Off and on, off by itself: one step turns it on.
+        assert_eq!([false, true].map(|back| stepped(&[None, Some(0), Some(1)], 0, Some(0), back)), [2, 2]);
+        assert_eq!(stepped(&[None, Some(0)], 0, Some(0), false), 1);
+    }
 }
 
 #[cfg(test)]

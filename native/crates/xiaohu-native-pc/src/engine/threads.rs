@@ -47,7 +47,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use xiaohu_native_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -178,18 +178,70 @@ thread_local! {
 /// title clears a record it allocates, and so are they then.
 static TRACK: [Shard<usize, &'static TrackCells>; SHARDS] = [const { Shard::EMPTY }; SHARDS];
 
+/// Lock-free open-addressed cache of state-record cells (`XIAOHU_NATIVE_PC_DRAW_FAST=1`):
+/// a recording thread visits more records per frame than `TRACK_CACHE` holds, and even an
+/// `RwLock::read` writes to a shared cache line contended by all recording threads.
+struct Found {
+    entry: AtomicUsize,
+    cells: AtomicPtr<TrackCells>,
+}
+
+const FOUND: usize = 1 << 14;
+/// Probe length before falling back to `TRACK`.
+const FOUND_TRIES: usize = 8;
+
+static TRACK_FOUND: [Found; FOUND] =
+    [const { Found { entry: AtomicUsize::new(0), cells: AtomicPtr::new(std::ptr::null_mut()) } }; FOUND];
+
+fn found_places(entry: usize) -> impl Iterator<Item = &'static Found> {
+    let first = cache_slot((entry >> 4) as u64, FOUND);
+    (0..FOUND_TRIES).map(move |k| &TRACK_FOUND[(first + k) % FOUND])
+}
+
+fn found(entry: usize) -> Option<&'static TrackCells> {
+    for place in found_places(entry) {
+        match place.entry.load(Ordering::Acquire) {
+            0 => return None,
+            // SAFETY: null (concurrent insert) or leaked `'static` cells.
+            e if e == entry => return unsafe { place.cells.load(Ordering::Acquire).as_ref() },
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_again(entry: usize, cells: &'static TrackCells) {
+    for place in found_places(entry) {
+        match place.entry.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return place.cells.store(std::ptr::from_ref(cells).cast_mut(), Ordering::Release),
+            Err(e) if e == entry => return,
+            Err(_) => {}
+        }
+    }
+}
+
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
+    let fast = crate::render::fast::draw_fast();
     let cells = TRACK_CACHE.with(|cache| {
         let cached = &cache[cache_slot((entry >> 4) as u64, TRACK_CACHE_LEN)];
         let (key, cells) = cached.get();
         if key == entry && let Some(cells) = cells {
             return cells;
         }
-        let cells = TRACK[(entry >> 6) & (SHARDS - 1)]
-            .get_or_make(entry, || Box::leak(Box::new([const { AtomicU64::new(0) }; 6])));
+        let cells = if fast {
+            found(entry).unwrap_or_else(|| {
+                let cells: &'static TrackCells = TRACK[(entry >> 6) & (SHARDS - 1)]
+                    .get_or_make(entry, || Box::leak(Box::new([const { AtomicU64::new(0) }; 6])));
+                find_again(entry, cells);
+                cells
+            })
+        } else {
+            TRACK[(entry >> 6) & (SHARDS - 1)]
+                .get_or_make(entry, || Box::leak(Box::new([const { AtomicU64::new(0) }; 6])))
+        };
         cached.set((entry, Some(cells)));
         cells
     });
@@ -198,7 +250,8 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const Atomi
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK[(entry >> 6) & (SHARDS - 1)].get(entry) {
+    let hit = if crate::render::fast::draw_fast() { found(entry) } else { None };
+    if let Some(cells) = hit.or_else(|| TRACK[(entry >> 6) & (SHARDS - 1)].get(entry)) {
         for cell in cells {
             cell.store(0, Ordering::Relaxed);
         }
@@ -247,6 +300,34 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lockless_found_table_serves_every_record_across_threads() {
+        let entry = |n: usize| 0x7_0000_0000 + n * 0x40;
+        let lookup = move || {
+            (0..FOUND + 5000)
+                .map(|n| {
+                    let e = entry(n);
+                    let cells = found(e).unwrap_or_else(|| {
+                        let cells: &'static TrackCells = TRACK[(e >> 6) & (SHARDS - 1)]
+                            .get_or_make(e, || Box::leak(Box::new([const { AtomicU64::new(0) }; 6])));
+                        find_again(e, cells);
+                        cells
+                    });
+                    std::ptr::from_ref(cells) as usize
+                })
+                .collect::<Vec<_>>()
+        };
+        let all: Vec<Vec<usize>> = (0..4)
+            .map(|_| std::thread::spawn(lookup))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        assert!(all.windows(2).all(|w| w[0] == w[1]));
+        assert_eq!(all[0].iter().collect::<std::collections::HashSet<_>>().len(), FOUND + 5000);
+        assert_eq!(lookup(), all[0]);
+    }
 
     #[test]
     fn clearing_reused_record_preserves_cached_cells() {

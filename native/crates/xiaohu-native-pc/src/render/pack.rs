@@ -54,6 +54,8 @@ pub(super) const OWN: u8 = 5;
 pub(super) const OWN_PAIR: u8 = 6;
 pub(super) const WIDE: u8 = 7;
 pub(super) const OWN_PAIR_WIDE: u8 = 8;
+/// So much more for the four of ours in the builds that ask us for something (9 to 12).
+pub(super) const ASKS: u8 = 4;
 
 /// The end of the name of the file beside a pack that came to harm (`apps/start`'s `making.rs` looks for it).
 const DAMAGED: &str = "damaged";
@@ -437,7 +439,7 @@ fn index(file: &[u8]) -> Result<Vec<Entry>, String> {
         let Some(&stage) = STAGES.get(usize::from(stage)) else {
             return Err(format!("program {hash:016x} of stage number {stage}"));
         };
-        if [USUAL, JOINED, PLAIN, PACKED, OWN, OWN_PAIR, WIDE, OWN_PAIR_WIDE].contains(&form) {
+        if [USUAL, JOINED, PLAIN].contains(&form) || (PACKED..=OWN_PAIR_WIDE + ASKS).contains(&form) {
             let mark = *file[e + 24..].first_chunk().expect("inside a row");
             out.push(Entry { hash, stage, form, at: at as usize, bindings, code, mark, read: OnceLock::new() });
         }

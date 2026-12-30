@@ -25,7 +25,7 @@ const HALF: Function = Function { rva: 0x328_2450, entry: &[0x56, 0x57, 0x48, 0x
 const LEVEL: usize = 0x184;
 const MARKS: usize = 0x1A4;
 /// With one of these the function is not asked.
-const ALWAYS_ONE: [&str; 2] = ["XIAOHU_NATIVE_FULL_SUN_SHADOWS", "XIAOHU_NATIVE_HALF_SUN_SHADOWS"];
+const ALWAYS_ONE: [&str; 3] = ["XIAOHU_NATIVE_FULL_SUN_SHADOWS", "XIAOHU_NATIVE_HALF_SUN_SHADOWS", "XIAOHU_NATIVE_SHARP_SHADOWS"];
 
 /// So long (microseconds) the half maps are asked for before they come.
 const ASKED_FOR: u64 = 5_000_000;

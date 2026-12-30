@@ -18,6 +18,8 @@ pub enum Source {
     /// takes a raw view's byte shift from bits 28 and 29 of the table's word (its binding data's flag bit 0) and not from t253; a program
     /// without the flag needs the word without them, so the two read copies of the table of their own when a view has a shift.
     Table { slot: u8, packed: bool },
+    /// Whether the probes' light is worked out for every other point alone (`half_gather.rs`).
+    Halves,
     Zero,
     /// The quad mask of the draw as the program wants it.
     QuadMask,
@@ -26,6 +28,14 @@ pub enum Source {
     /// The first group in x of the dispatch.
     FirstGroupX,
     Frames,
+    /// Which of the programs that choose mesh groups ask once more whether one is hidden ([`super::nvidia::closer`]).
+    Closer,
+    /// How far the ground's plants are drawn, and nought in the upper half ([`super::nvidia::plants_near`]).
+    PlantsNear,
+    /// Whether the groups of a mesh program vote if they can come into the picture ([`super::nvidia::votes`]).
+    Vote,
+    /// How wide strands of hair are to be ([`super::hair::strands`]).
+    Strands,
     /// Half of the address of the structure for rays at entry `entry` of the table at the title's root parameter `slot`, bits 32 and up
     /// where `high`. The programs tell by it which structure a hit is in; they read nothing there.
     Address { slot: u8, entry: u32, high: bool },

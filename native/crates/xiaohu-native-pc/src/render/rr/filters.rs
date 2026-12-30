@@ -10,6 +10,9 @@
 //! that fills the picture gives only some of its points a ray, by the engine's own bound; the points left out are taken care of as those it leaves out
 //! already. Small mirrors keep all. Off by itself.
 //!
+//! That finer grid stays when the filters come back, and the engine's resolve for water with them on is made for the coarse grid alone: water would keep the
+//! light it had. With `XIAOHU_NATIVE_RR_WATER_RESOLVE` it takes the one it has for either grid ([`water_goes_on`]). Off by itself.
+//!
 //! With `XIAOHU_NATIVE_RR_KEEP_FILTERS` nothing of all this is done, as if it had been switched on during play: the filters spread a lone bright ray.
 //!
 //! The change is made where the engine ended a frame ([`frame`]). (Classic never puts any of it back.)
@@ -151,6 +154,19 @@ unsafe fn thin(base: usize, shares: &[usize], part: f32) -> Result<(), String> {
     Ok(())
 }
 
+/// The switch for [`water_goes_on`]. Off if not set.
+const WATER: &str = "XIAOHU_NATIVE_RR_WATER_RESOLVE";
+
+/// Has water take its resolve for either grid, whether the filters are on or off. It stays, as the finer grid does; while Ray Reconstruction makes the
+/// pictures it changes nothing, for the filters are off then.
+///
+/// # Safety
+/// The program of this build is mapped at `base` and nothing of it runs yet.
+unsafe fn water_goes_on(base: usize, p: &CodePatch) -> Result<(), String> {
+    // SAFETY: by contract; the bytes are compared.
+    unsafe { xiaohu_native_loader::patch(base.wrapping_add(p.rva), p.expect, p.write) }.map_err(|e| format!("+{:#x}: {e}", p.rva))
+}
+
 /// Gets it all ready and off, before the engine runs.
 ///
 /// # Safety
@@ -167,6 +183,13 @@ pub(in crate::render) unsafe fn off(base: usize) {
         placed.values.iter().for_each(|v| v.set(true));
         NOW.store(OFF, Relaxed);
         if placed.all {
+            if xiaohu_native_core::switch::on(WATER) {
+                // SAFETY: by contract.
+                match unsafe { water_goes_on(base, &build.water_resolve) } {
+                    Ok(()) => tracing::info!("Ray Reconstruction: water goes on mirroring when it is switched off during play ({WATER}=1)"),
+                    Err(e) => tracing::warn!("Ray Reconstruction: water may keep old mirrored light when it is switched off during play: the engine's code is another ({e})"),
+                }
+            }
             tracing::info!("Ray Reconstruction: the engine's reflections: no filters, a ray for each pixel as far as its budget goes, none of screen space, nothing of earlier frames");
             if let Some((word, part)) = xiaohu_native_core::switch::word("XIAOHU_NATIVE_RR_RAYS", &["off", "half", "quarter"]).and_then(|w| Some((w, part(w)?))) {
                 // SAFETY: by contract.
@@ -370,6 +393,29 @@ mod tests {
             at(*shares.last().unwrap()).write([1.0; 3]);
             thin(base, shares, 0.55).unwrap();
             assert!(shares.iter().all(|&rva| at(rva).read() == [0.55; 3]));
+        }
+    }
+
+    /// The jump is the other one afterwards, or nothing is touched.
+    #[test]
+    fn water_takes_the_resolve_for_either_grid() {
+        use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        let p = &xiaohu_native_game::identify(crate::title::BUILD).unwrap().water_resolve;
+        // SAFETY: a page of our own, which stays; `base` is only counted from, and nothing of it runs.
+        unsafe {
+            let page = VirtualAlloc(None, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            let base = (page as usize).wrapping_sub(p.rva);
+            let code = || std::slice::from_raw_parts(page, p.expect.len()).to_vec();
+            std::ptr::copy_nonoverlapping(p.expect.as_ptr(), page, p.expect.len());
+            // Another place for the resolve: left alone.
+            page.add(8).write(0x11);
+            let was = code();
+            assert!(water_goes_on(base, p).is_err());
+            assert_eq!(code(), was);
+            page.add(8).write(p.expect[8]);
+            water_goes_on(base, p).unwrap();
+            assert_eq!(code(), p.write);
         }
     }
 

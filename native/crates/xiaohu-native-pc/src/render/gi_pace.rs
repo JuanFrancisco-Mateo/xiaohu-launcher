@@ -93,9 +93,10 @@ fn rate_said(var: Option<String>, console: impl Fn() -> bool) -> Option<String> 
     var.filter(|said| !said.trim().is_empty()).or_else(|| console().then(|| CONSOLE_HZ.to_owned()))
 }
 
-/// Whether the title's own pace holds now. (Asked only where a rate is set.)
+/// Whether the title's own pace holds now, or that of `XIAOHU_NATIVE_PC_PROBE_REST`, which leaves whole frames out: cells taken away from the runs that are
+/// left would make both slower than the console. (Asked only where a rate is set.)
 fn stands_down() -> bool {
-    crate::script_watch::cutscene_plays()
+    crate::script_watch::cutscene_plays() || crate::engine::probe_rest::paces()
 }
 
 fn check_hz() -> Option<u32> {

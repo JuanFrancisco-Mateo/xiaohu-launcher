@@ -38,10 +38,11 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
-| Presets | menu `picture_preset` | nat-menu |
-| 60 fps | menu `fps60` | next start (`base/begin.rs`; by the card and the picture with `XIAOHU_NATIVE_FPS60_CLEVER=1`: `base/sixty.rs`) |
+| Presets | menu `picture_preset` | nat-menu; "Like a PS5 Pro" also raises `global_illumination_quality` and `reflection_quality` to high where it turns rays on, and `bvh_quality` to ultra on the cards that draw the most (`picture.rs`); another preset takes these back |
+| 60 fps | menu `fps60` | next start (`base/begin.rs`; by the card and the picture, on every RTX: `base/sixty.rs`; `XIAOHU_NATIVE_FPS60_CLEVER=0`: not) |
 | Simpler far things | menu `optimised` | next start |
 | Our own lead (Reflex) | menu `reflex_own_lead` | next start |
+| Light beside drawing (second queue) | menu `second_queue` | next start |
 
 ### Output
 
@@ -96,6 +97,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Ray tracing | menu `ray_tracing` | works |
+| More fps with ray tracing (beta) | menu `rt_faster` | next start (`XIAOHU_NATIVE_RT_FASTER`, `engine/parts.rs`); off by itself |
 | Ray Reconstruction (DLSS) | menu `ray_reconstruction` | works; says what it does now, or why nothing |
 | Ray Reconstruction preset | menu `rr_preset` | works |
 | Raw reflections (Beer RR) | menu `rr_raw` | works, from the next start, with Ray Reconstruction on; says what becomes of it now. The start before it, or a start that finds it missing (`render/rr/made.rs`), makes `render.raw.pack` (the raw forms of the programs behind the reflections and the light), beside `render.pack`, which stays as it is |
@@ -192,6 +194,11 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Gray shadow lift | menu `shadow_lift` | works |
 | Exposure | `exposure` | works |
 | Color temperature | `color_temperature` | works; not in Classic |
+| Picture grading (SDR/HDR) | menu `picture_grade` | works from the next start (`XIAOHU_NATIVE_PICTURE_GRADE=1`, off by default): enables live Contrast, Saturation, Highlights and Shadows in `screen.hlsl` (`render/laid.rs`) |
+| Picture contrast | menu `picture_contrast` | works, at once (`XIAOHU_NATIVE_CONTRAST`, 100% neutral) when `picture_grade` is on |
+| Picture saturation | menu `picture_saturation` | works, at once (`XIAOHU_NATIVE_SATURATION`, 100% neutral) when `picture_grade` is on |
+| Picture highlights | menu `picture_highlights` | works, at once (`XIAOHU_NATIVE_HIGHLIGHTS`, 100% neutral) when `picture_grade` is on |
+| Picture shadows | menu `picture_shadows` | works, at once (`XIAOHU_NATIVE_SHADOWS`, 100% neutral) when `picture_grade` is on |
 | Gamma | `gamma` | works |
 | Neutral probe light | menu `neutral_probe` | works |
 | Reflection estimate | menu `reflection_estimate` | works |
@@ -252,6 +259,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
+| 8 GB mode (beta) | menu `eight_gb` | next start (`XIAOHU_NATIVE_EIGHT_GB_MODE`, `render/limit.rs`); off by itself, and not in shared settings |
 | Video memory limit | menu `card_budget` | works (`rows::set`, at once): `XIAOHU_NATIVE_CARD_BUDGET_MB`, `render/limit.rs`. Without a value: what Windows gives |
 | Unpacked textures on disk | menu `texture_store` | works from the next start on: `XIAOHU_NATIVE_DSTORAGE_CACHE_GB`, off by itself |
 | Streaming budget | menu `stream_budget` | nat-menu (the native program reads `XIAOHU_NATIVE_STREAM_BUDGET_MB` at its start; the row has to hand it over) |

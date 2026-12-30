@@ -4,7 +4,7 @@ Everything here is on by itself for AMD's cards and does nothing for any other: 
 programs are byte for byte what they are without this file. (To see it again: `crates/xiaohu-native-pack/tests/forms.rs`, once before and once after.)
 
 ## Groups, each with a switch
-`0`, `off`, `false` or `no` turns one off, `1` and the like on. All but `TEST`, `NO_BOXES` and `KILLS_GO_ON` are on: they are what Radeons run with in our classic engine. What is
+`0`, `off`, `false` or `no` turns one off, `1` and the like on. All but `TEST`, `NO_BOXES`, `PEOPLE` and `KILLS_GO_ON` are on: they are what Radeons run with in our classic engine. What is
 otherwise stands in the word for the kind of card (`amd-64-later-other4`), so the pack is made again with it.
 
 | Switch `XIAOHU_NATIVE_RADEON_...` | What | Where |
@@ -19,6 +19,7 @@ otherwise stands in the word for the kind of card (`amd-64-later-other4`), so th
 | `LONGER` | The converter's where the program by hand is longer in a Radeon's code | `pack/src/radeon.rs` |
 | `TEST` (off) | What no Radeon has run: four more programs with rays by the converter, and the light of the frames before by hand | `pack/src/radeon.rs` |
 | `NO_BOXES` (off) | The rays of the programs by hand are told that there are only triangles (`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`), as the converter's always are: 53 of the 64 looked for boxes, too. Needs `CURES`; `TEST` goes before it for its four | `pack/build_radeon.rs`, `boxless` |
+| `PEOPLE` (off) | RX 7000 and 9000: in `dd24ff46af3ae6ee` (how people's bodies moved, with rays) a test made twice is made once. AMD's compiler for the RX 7000 is reported to take the wrong side of the second | `emit/bitcode/opt/people.rs` |
 | `KILLS_GO_ON` (on with an RX 9000, off with an RX 7000) | Killed lanes of a pixel program go on to its end, but for the seven programs cards were lost over. Off, they leave at the kill as on an RX 6000. An RX 9060 XT ran 36,000 frames with it on | `emit/radeon.rs`, `kills_go_on` |
 
 ## The cures
@@ -47,14 +48,17 @@ none has been seen on a card with this renderer yet.
 
 | Switch `XIAOHU_NATIVE_RADEON_...` | What | Where |
 |---|---|---|
+| `NEIGHBOURS` | With rays: a structure built where one given back began stays in the list of places when a piece is dealt out over the old one's end. Without it the thing is missing from reflections until it is built again. (`1` turns it on for another maker's card, too.) | `render/rays.rs`, `piece` |
 | `KEEPS_HEAPS` | Under Windows: heaps with nothing in them stay, and what showed them goes on showing them until their places are dealt out again. Only as many go back as bring 896 MiB of the card's memory free (short of memory is one below 768), or all but 48 MiB when Windows refused somebody memory lately | `render/space.rs`, `heaps_go` |
 | `CABLES` | RX 7000 under Windows: the cables' mesh pipeline without conservative rasterization. Lines far away get a little thinner | `render/pipelines.rs`, `not_conservative` |
 | `PLANTS` | RX 7000 under Windows: each draw of the plants a car throws up in the fields waits for those before it | `render/recorder.rs`, `in_turn` |
 | `COMPILER_GUARD` | Under Windows: a crash in AMD's compiler in play costs the pipeline and a thread, not the game. The pipeline is left out from then on and tried once more, alone, before the next play. After five such crashes, or when another thread is at one pipeline for two minutes after one, the saves are written, a message says why, and the game ends; what was in hand then is tried alone, too. The driver gets pipelines from the threads for them alone in play, so it is not woken by a program of ours either | `render/parked.rs` |
+| `UNBOUND` (off) | What stands for bytes nobody bound has memory as far as 32 bits reach, one tile of noughts over and over, and another for what is written there. It goes before `RX9000_NOTHING`. No Radeon has run it | `render/unbound.rs` |
 | `BROKEN_POINTS` | With rays: corners that are no numbers yet, because their file is still loading, lie at one point and not nowhere | `shaders/rays.hlsl`, `corners` |
 | `UNBUILT` | Under Windows, with rays: a pass that names a structure the engine has not had built yet is left out, and does not run over the one with nothing in it. A few while a world loads | `render/structures.rs`, `asks_too_early` |
 | `GATHERS` | Under Windows, with rays: the two programs that gather light along rays wait for all that was written before them, and what follows waits for them | `render/recorder.rs`, `gathers` |
 | `KEPT` | Under Windows, in the first setup: a process of its own has the driver make its files for finished code, and when all is compiled another one has it make all once more, which finds what the driver has not kept (`driver-kept.txt` beside the pipelines; the exit code 0x80000b5e is no crash) | `render/prepare.rs`, `Proof` |
+| `BUILDS` (`<n>`, off) | With rays: at most so many structures are built beside each other, on any Radeon. An RX 6000 has 4 by itself, later cards no limit | `render/rays.rs`, `builds_at_once` |
 
 Without a switch: the pass for glass (`cad3ecfdcdcf2a7d`) is left out on every Radeon under Windows (`left_out`), and a program that asks for a ray
 structure in a table nobody set gets one with nothing in it, not address nought (`Rays::of_no_table`).

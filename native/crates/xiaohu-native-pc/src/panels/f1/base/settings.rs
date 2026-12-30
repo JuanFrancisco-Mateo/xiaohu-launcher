@@ -470,7 +470,7 @@ const XIAOHU_NATIVES: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. The title's own sharpening never runs with an upscaler.",
+        about: "Sharpens the picture DLSS or FSR makes, at once. 0.2 is the usual value. Off looks softer and saves only about 0.1 ms a frame. The same number sharpens more with FSR than with DLSS. It does nothing with the game's own upscaler.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -805,7 +805,7 @@ const XIAOHU_NATIVES: &[Setting] = &[
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
     untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
-    untested("reflection_quality", "Reflection quality", "Quality of reflections. With Ray Reconstruction: full-grid per-pixel adaptive rays (low 1/16-1/4, medium 1/8-1/2 with 1/4 glass, high 1/4-1, ultra all).", 0x4c4, Kind::I32, QUALITY, When::Reset),
+    untested("reflection_quality", "Reflection quality", "Quality of reflections. With Ray Reconstruction: full-grid per-pixel adaptive rays (low 1/16-1/4, medium 1/8-1/2 with 1/4 glass, high 1/4-1, ultra all).", 0x4c4, Kind::I32, QUALITY, When::Start("a crash was reported after changing reflections during play")),
     untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
@@ -813,7 +813,7 @@ const XIAOHU_NATIVES: &[Setting] = &[
     untested("water_quality", "Water quality", "Water as a whole. The game leaves this one unused and goes by \"Water lighting quality\" and \"Water simulation quality\": change those.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
+    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Start("the title takes the room for them once, at start")),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_texture_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
@@ -849,10 +849,10 @@ const XIAOHU_NATIVES: &[Setting] = &[
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
-    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Start("the title makes the textures for these shadows once, at start")),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
-    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Start("the title makes the textures for these shadows once, at start")),
+    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Start("the title makes the textures for these shadows once, at start")),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
@@ -943,6 +943,17 @@ mod unsaid {
                 let pick = crate::settings::named(key, c.text).unwrap().unwrap_or_else(|| panic!("{key} = {}", c.text));
                 assert_eq!(program.choices[pick].value, c.value, "{key} = {}", c.text);
             }
+        }
+    }
+
+    /// (F1 named these four as counting at once, and they wait: `settings::start_rows_wait`.)
+    #[test]
+    fn what_waits_for_the_next_start_among_the_engine_s_own_does_so_in_f1() {
+        use xiaohu_native_game::settings::When;
+        for key in ["reflection_quality", "rt_local_shadows", "bvh_quality", "shadow_alpha_tinted_shadows", "shadow_long_shadows", "shadow_particle_shadows"] {
+            let row = super::SETTINGS.iter().find(|s| s.key == key).unwrap();
+            let program = xiaohu_native_game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert!(matches!(program.when, When::Start(_)) && matches!(row.when, super::When::Start(_)), "{key}");
         }
     }
 

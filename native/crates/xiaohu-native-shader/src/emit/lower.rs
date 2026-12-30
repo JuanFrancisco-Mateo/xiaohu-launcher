@@ -45,6 +45,9 @@ mod glass_smudge;
 pub(super) mod raw_rays;
 #[path = "lower/raw_light.rs"]
 mod raw_light;
+/// The programs that light every other point alone where the host says so.
+#[path = "lower/half_light.rs"]
+mod half_light;
 
 mod radeon;
 #[cfg(test)]
@@ -837,6 +840,8 @@ struct Lower<'a> {
     glass_smudge: Option<glass_smudge::Plan>,
     /// What of the program gets its raw form ([`raw_rays`]).
     raw: raw_rays::Raw,
+    /// Whether it is one that lights every other point where the host says so ([`half_light`]).
+    half_points: half_light::Halves,
     /// While it is there, what is written to registers goes here instead ([`raw_rays`]).
     taken: Option<Vec<V>>,
     /// The console lane (0..63) of this thread, made in the entry block.
@@ -903,6 +908,12 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Compute loops with a limit, by their headers ([`super::leave`]); empty when disabled or non-compute.
+    loops: BTreeMap<usize, super::leave::Loop>,
+    /// Counts of loops left by their own end at the limit, by header, as their branches made them.
+    counted: HashMap<usize, V>,
+    /// The count of a loop (its header) at the end of a block, where a loop inside it may have put it at the limit.
+    raised: BTreeMap<(usize, usize), V>,
     /// For a Radeon ([`radeon`]): a latch whose one way in has counted the iteration, with the count; and the thread's word that a limit stopped it.
     counted_ahead: HashMap<usize, V>,
     stuck: Option<V>,
@@ -2879,6 +2890,8 @@ thread_local! {
     static AGREED_BRANCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_first_bits_of_nothing`].
     static FIRST_BITS_OF_NOTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_told`].
+    static TOLD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// See [`with_idle_lds_reads`].
     static IDLE_LDS_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
@@ -2989,6 +3002,20 @@ pub fn with_first_bits_of_nothing<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let r = f();
     FIRST_BITS_OF_NOTHING.set(was);
     r
+}
+
+/// Runs `f` with the whole number made at `place` of a program (a `v_cvt_u32_f32` of ours) replaced by the renderer's word
+/// [`USER_STRANDS`](super::USER_STRANDS) unless that is nought (`strands.rs`).
+pub(super) fn with_told<R>(place: Option<usize>, f: impl FnOnce() -> R) -> R {
+    /// (Also when `f` panics: the converter goes on with the next program on this thread.)
+    struct Before(Option<usize>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            TOLD.set(self.0);
+        }
+    }
+    let _before = Before(TOLD.replace(place));
+    f()
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -3778,6 +3805,9 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            loops: BTreeMap::new(),
+            counted: HashMap::new(),
+            raised: BTreeMap::new(),
             counted_ahead: HashMap::new(),
             stuck: None,
             rules: super::by_hash::current(),
@@ -3806,6 +3836,7 @@ impl<'a> Lower<'a> {
             ray_numbers: None,
             glass_smudge: None,
             raw: raw_rays::Raw::of_now(),
+            half_points: half_light::Halves::of_now(),
             taken: None,
             gone_slot,
             gone_own: None,
@@ -4424,6 +4455,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.find_loops(&order);
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
             // (every region lies behind its branch, `ir::unfit`)
@@ -4502,6 +4534,7 @@ impl<'a> Lower<'a> {
                 self.light_before(b, i)?;
                 self.inst(b, i)?;
                 self.light_after(b, i)?;
+                self.halves_after(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
@@ -4544,6 +4577,7 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
         self.raw.whole()?;
+        self.half_points.whole()?;
         if AGREED_BRANCHES.get()
             && !self.local
             && let Some((_, false, all)) = &self.exchange
@@ -12433,7 +12467,14 @@ impl<'a> Lower<'a> {
                 } else {
                     Cast::FpToSi
                 };
-                let r = self.s.m.cast(c, op, a, self.s.t.i32);
+                let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
+                if op == Cast::FpToUi && TOLD.get() == Some(inst.machine.offset) {
+                    let told = self.host_word(RootType::Other(super::shader::USER_STRANDS), 0, 0);
+                    // (1.0 written out: WARP takes the conversion of a number that is known for none.)
+                    let [nought, whole] = [0, 1f32.to_bits()].map(|x| self.s.m.i32(x));
+                    let asked = self.s.m.cmp(c, pred::NE, told, nought);
+                    r = self.s.m.select(c, asked, told, whole);
+                }
                 int(self, r)
             }
             "v_permlane16_b32" | "v_permlanex16_b32" => {
@@ -16836,6 +16877,12 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t) if self.loops.get(&t).and_then(|l| l.latch).is_some_and(|l| l.block == b) => {
+                // (Counted, and kept to its limit, by the branch that led here.)
+                let next = self.counted[&t];
+                self.counters.get_mut(&t).expect("header").1.push((next, self.cur));
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counted_ahead.contains_key(&b) => {
                 // (The branch before it counted, and sent the lanes at the limit out: [`radeon`].)
                 let next = self.counted_ahead[&b];
@@ -16944,7 +16991,14 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if let Some(cond) = self.counted_out(b, cond, taken, not_taken) {
+                let ends = self.ends_here(b);
+                let cond = if let Some((h, latch)) = ends {
+                    // The block that jumps back is all there is on that side: a lane at the limit takes the other, out of the loop.
+                    let p = if latch == taken { pred::IULT } else { pred::IUGE };
+                    let (next, over) = self.count_round(h, p, Some((cond, latch == taken)));
+                    self.counted.insert(h, next);
+                    self.s.m.bin(self.cur, if latch == taken { Bin::And } else { Bin::Or }, cond, over)
+                } else if let Some(cond) = self.counted_out(b, cond, taken, not_taken) {
                     cond
                 } else if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
@@ -17004,21 +17058,23 @@ impl<'a> Lower<'a> {
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let (next, over) = self.count_round(to, p, None);
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, self.cur));
+        over
+    }
+
+    /// One more round of the loop at `to`: its count, and that compared with the limit by `p`. For
+    /// the loop report, `goes`: the condition of the branch this is for, and whether the lane goes
+    /// round where it holds (`None`: every lane here goes round).
+    fn count_round(&mut self, to: usize, p: u8, goes: Option<(V, bool)>) -> (V, V) {
         let c = self.cur;
-        let (phi, _) = self.counters[&to];
+        let at = self.count_at(to, self.cur_ir);
         let one = self.s.m.i32(1);
-        let next = self.s.m.bin(c, Bin::Add, phi, one);
-        // Per stage unless the switch names one: a loop that never meets its
-        // exit (a count read from a buffer the host has not got yet, say)
-        // runs to the limit in every lane. A million iterations a pixel
-        // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
-        // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
-        // 14-25 frames in, in a minimap or shadow mesh draw; with every
-        // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
+        let next = self.s.m.bin(c, Bin::Add, at, one);
         let limit = self.iteration_limit();
         let over = self.s.m.cmp(c, p, next, limit);
         if super::loop_report() {
@@ -17026,17 +17082,95 @@ impl<'a> Lower<'a> {
             // program and loop, in a block only they run. The back edge
             // then leaves from the block after it (`self.cur`).
             let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
+            let no = self.s.m.bool(false);
+            let stop = match goes {
+                Some((cond, true)) => self.s.m.select(c, cond, stop, no),
+                Some((cond, false)) => self.s.m.select(c, cond, no, stop),
+                None => stop,
+            };
             let at = self.begin_guarded(Some(stop));
             let offset = self.x.p.blocks[to].offset as u32;
             self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
             self.end_guarded(at, &[]);
         }
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, self.cur));
-        over
+        (next, over)
+    }
+
+    /// A compute program's loops with a limit, and the joins of the counts that loops inside them may put at the limit.
+    fn find_loops(&mut self, order: &[usize]) {
+        if !super::leave::enabled() || self.s.pixel || self.s.mesh.is_some() || self.s.threads.is_none() || self.counters.is_empty() {
+            return;
+        }
+        let headers: Vec<usize> = order.iter().copied().filter(|b| self.counters.contains_key(b)).collect();
+        let preds: Vec<Vec<usize>> = (0..self.x.p.blocks.len()).map(|b| self.reached_before(b)).collect();
+        self.loops = super::leave::loops(&headers, &preds, &self.x.st.exits, &self.rpo);
+        for &h in &headers {
+            if !self.loops.values().any(|l| l.around == Some(h) && l.stops) {
+                continue;
+            }
+            for &b in order.iter().filter(|&&b| b != h && self.loops[&h].inside[b]) {
+                let at = match preds[b][..] {
+                    [q] if self.left_in(h, q, b).is_none() => self.count_at(h, q),
+                    _ => self.s.m.phi(self.block[b].expect("reachable"), self.s.t.i32),
+                };
+                self.raised.insert((h, b), at);
+            }
+        }
+    }
+
+    fn reached_before(&self, b: usize) -> Vec<usize> {
+        self.x.p.blocks[b].preds.iter().copied().filter(|&q| self.block[q].is_some()).collect()
+    }
+
+    /// The count of the loop at `h` at the end of block `b`: its header's, or what loops inside it made of that.
+    fn count_at(&self, h: usize, b: usize) -> V {
+        self.raised.get(&(h, b)).copied().unwrap_or(self.counters[&h].0)
+    }
+
+    /// The loop right inside the one at `h` that the edge leaves, if lanes at the limit leave it by its own end.
+    fn left_in(&self, h: usize, from: usize, to: usize) -> Option<usize> {
+        self.loops.iter().find(|(_, l)| l.around == Some(h) && l.stops && l.left_by(from, to)).map(|(&k, _)| k)
+    }
+
+    /// The loop whose rounds block `b` counts for the block behind it that jumps back, and that block.
+    fn ends_here(&self, b: usize) -> Option<(usize, usize)> {
+        self.loops.iter().find_map(|(&h, l)| l.latch.filter(|l| l.from == b).map(|l| (h, l.block)))
+    }
+
+    /// The count of the loop at `h` as the edge takes it along: at the limit, if the edge leaves a loop inside it that is.
+    fn count_over(&mut self, h: usize, from: usize, to: usize) -> V {
+        let at = self.count_at(h, from);
+        let Some(k) = self.left_in(h, from, to) else { return at };
+        let inner = if self.loops[&k].latch.is_some_and(|l| l.from == from) {
+            self.counted[&k]
+        } else {
+            self.count_over(k, from, to)
+        };
+        if inner == self.counters[&k].0 {
+            return at;
+        }
+        let c = self.tail[from].expect("lowered");
+        let limit = self.iteration_limit();
+        let over = self.s.m.cmp(c, pred::IUGE, inner, limit);
+        self.s.m.select(c, over, limit, at)
+    }
+
+    /// The joins of [`Self::find_loops`] get their edges.
+    fn fill_counts(&mut self) {
+        for (&(h, b), at) in &self.raised.clone() {
+            let preds = self.reached_before(b);
+            if matches!(preds[..], [q] if self.left_in(h, q, b).is_none()) {
+                continue;
+            }
+            let incoming = preds
+                .into_iter()
+                .map(|q| {
+                    let count = self.count_over(h, q, b);
+                    (count, self.edges.get(&(q, b)).copied().or(self.tail[q]).expect("lowered"))
+                })
+                .collect();
+            self.s.m.set_phi(*at, incoming);
+        }
     }
 
     /// The limit of a loop in this stage ([`Self::count_iteration`]).
@@ -17139,6 +17273,8 @@ impl<'a> Lower<'a> {
                     && self.rpo[not_taken] > self.rpo[q]
                     && !st.wide.contains(&q)
                     && !way
+                    // (left at the iteration limit too, whatever its condition says)
+                    && self.ends_here(q).is_none()
                 {
                     k.clone_from(&known);
                     k.push((when, taken == b));
@@ -17183,6 +17319,7 @@ impl<'a> Lower<'a> {
                 return Err(Stop::Retry(v, why));
             }
         }
+        self.fill_counts();
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }

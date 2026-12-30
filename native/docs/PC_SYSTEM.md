@@ -89,13 +89,17 @@ for. The log names those that are set and that this program has nothing for yet.
 **While the game runs** the player changes them in the menu (F1 or F10, `src/panels/`). Ours change by themselves. For the engine's own, the function its
 keeper of settings is asked by once a frame, whether there is anything to do (+0x4F6C90), gets a step before it: a copy of what is current with the
 new values in it goes to the keeper's own function for that, the way the console's menus would do it, and it makes them current when it is time. It is
-given one change at a time: while a former one still waits, the next one does too.
+given one change at a time: while a former one still waits, the next one does too. A row that counts from the next start on (reflection quality, shadows of
+lamps by rays) keeps what it began with until then, whatever else is changed meanwhile (`XIAOHU_NATIVE_PC_START_ROWS_WAIT=0`: it goes along with the next change, as before).
 
 **Sharper textures** (`sharper_textures`, `engine/finer.rs`, off unless the player turns it on). The engine loads the levels of a texture by how large the
 thing is in the picture as it draws it, which under an upscaler is smaller than the screen, while its samplers read finer levels then: those are not
 there. It has a scale for that and takes 1 for it at every quality of its streaming. On, that 1 is how much wider the screen is than what is drawn, at most 2
 (one level). And from 28 m/s on the engine holds back every texture that would get finer; on, that comparison reads a speed nobody reaches. Both are one
 instruction each that reads a number of ours. It has not been measured in the game yet: what it costs in memory and reads is to be seen there.
+The rule for speed holds in cars and on motorbikes only, so never on the bench, which moves a person on foot. A texture that would get finer gets the second finest
+level at the most where it stands in the middle of the picture, and falls back to what came with it anywhere else. The log says after each fast drive how long
+that was so. `XIAOHU_NATIVE_FINER_AT_SPEED=1` (off by itself) lifts that rule alone, on cards of 10 GiB and more, while the card has 384 MiB left (768 to begin), the budget for textures 64 (192), and no read has waited longer than 400 ms (150).
 
 **The effects** (`engine/effects.rs`) are left out at their source, so that no work is done for them and no program of the game's is another one:
 
@@ -151,7 +155,7 @@ None changes what happens while the game's code goes well.
 | `XIAOHU_NATIVE_FULL_POOL_GUARD` | a copy of a thing finds no room (`+0xC32642`); it is left out |
 | `XIAOHU_NATIVE_BARE_VEHICLE_GUARD` | a script asks for a vehicle near a place and one there is not finished (`+0x4BEBB60`, `+0x4D4F66`); it is passed over |
 | `XIAOHU_NATIVE_ENTRY_TYPE_GUARD` | an entry of a game file has no type (`+0x56EDAB`; in the loader, by the exception) |
-| `XIAOHU_NATIVE_STREAM_STOP_GUARD` | the game stops over a full pool of streamed memory (`+0x2279DAA`; in the loader): it gets 128 MiB more at a time, up to 512, then ten seconds |
+| `XIAOHU_NATIVE_STREAM_STOP_GUARD` | the game stops over a full pool of streamed memory (`+0x2279DAA`; in the loader): it gets 128 MiB more at a time, up to 512, and goes on all the same when there is no more; the log says so once a minute |
 
 ### Its mistakes that end nothing
 
@@ -183,6 +187,14 @@ as long as the version is the same (`lost-pieces.txt` beside `settings.ini`); `X
 
 ### Less work for the processor
 
+`XIAOHU_NATIVE_RT_FASTER=1` (off by itself; F1's row "More fps with ray tracing (beta)", from the next start on) turns on `probe_rest`, `gather_rest` and
+`mirror_rest` together. What a switch of their own says goes first; beside `XIAOHU_NATIVE_CALM_REFLECTIONS=1` the reflections stay as they are, and with Ray
+Reconstruction only `probe_rest` does anything.
+
+`XIAOHU_NATIVE_LESS_WORK=1` (off by itself) turns on, on every PC, seven parts together that give a frame less to do and change nothing that is seen or heard:
+`PC_WORLD_JOBS`, `PC_HOT_LOOPS`, `PC_USED_COUNTS`, `PC_FRAME_HEAP_FAST`, `PC_DRAW_FAST`, `PC_RECORDER_V2` and `RENDER_APART` (`xiaohu-native-core`, `switch.rs`).
+A part's own switch goes first, so `XIAOHU_NATIVE_PC_HOT_LOOPS=0` beside it leaves that one out.
+
 `XIAOHU_NATIVE_FEW_CORES=1` turns on what is marked "for few cores", on a PC with twelve fast processors or fewer
 (`xiaohu-native-core`, `few.rs`; the log's line `processors:` says which kind of PC it is). With more it does nothing. (`few_look`'s own switch works there too, for trying.)
 
@@ -199,6 +211,13 @@ Slow cores beside fast ones do not count for that, but they do for how many thre
 | `hits_rest` | `XIAOHU_NATIVE_PC_HITS_REST` | off until a run has shown the same pictures | without ray tracing the programs that shade what a ray hit (`CS_RaytracingResolve`, some hundreds of dispatches a frame over nothing) are not recorded; the log counts them as left out |
 | `estimate_shared` | `XIAOHU_NATIVE_ESTIMATE_SHARED` | off until the pictures were compared | without ray tracing our own light around is worked out once for four pixels at one depth, not for each (`shaders/estimate.hlsl`, `raise_shared`) |
 | `reflect_room` | `XIAOHU_NATIVE_REFLECT_ROOM` | off until the pictures were compared | without ray tracing opaque surfaces reflect the light around where the screen has nothing for them, not black (`render/estimate.rs`, `over_misses`) |
+| `reflect_sky` | `XIAOHU_NATIVE_REFLECT_SKY` | off until the pictures were compared | without ray tracing the sky is reflected where it reaches and the light around in rooms, where the screen has nothing; else black (`render/estimate.rs`, `tells_the_sky`; brings `sky_light` with it, needs four programs compiled) |
+| `glass_sees` | `XIAOHU_NATIVE_GLASS_SEES` | off until the pictures were compared | without ray tracing windows reflect what the screen shows, not nothing (`render/light.rs`, `GLASS`) |
+| `light_behind` | `XIAOHU_NATIVE_LIGHT_BEHIND` | off until the pictures were compared | without ray tracing people and things with the light behind them are not as dark on the side one sees (`render/estimate.rs`, `makes_up_behind`; needs the same four programs as `reflect_sky`) |
+| `room_contrast` | `XIAOHU_NATIVE_ROOM_CONTRAST` | off until the pictures were compared | without ray tracing the light around goes more by what is near a surface and less by the whole picture, without a shade of ours in creases (`render/estimate.rs`, `contrasts`) |
+| `sky_light` | `XIAOHU_NATIVE_SKY_LIGHT` | off until the pictures were compared | without ray tracing shade under the open sky keeps the sky's light, and rooms are lit by what is near (`render/estimate.rs`, `keeps_the_sky`; needs four programs compiled) |
+| `room_shine` | `XIAOHU_NATIVE_ROOM_SHINE` | on | without ray tracing doors and people in rooms do not reflect a sky that is not there (`render/estimate.rs`, `hold_shine`) |
+| `air_lamps` | `XIAOHU_NATIVE_AIR_LAMPS` | off until the pictures were compared | without ray tracing the light in the air is held to the light around before the lamps' light is added, not after (`render/estimate.rs`, `hold_air`) |
 | `ray_ahead` | `XIAOHU_NATIVE_PC_RAY_AHEAD` | off | with it, what the engine goes through for the rays is fetched into the cache before |
 | `wakes` | `XIAOHU_NATIVE_PC_WAKES` | no | a worker on its way to sleep is woken without a call into the system, and looks into both pools before it sleeps |
 | `few_look` | `XIAOHU_NATIVE_PC_FEW_LOOK` | on with four threads or fewer, else off, for few cores | one worker for each four fast processors, not all thirteen, looks on for a job before it sleeps, and for 15 us, not 30 (the log's lines "jobs:" have both) |
@@ -206,14 +225,23 @@ Slow cores beside fast ones do not count for that, but they do for how many thre
 | `world_jobs` | `XIAOHU_NATIVE_PC_WORLD_JOBS` | off | the world's own jobs (things, people, cars, what is to be loaded) take fewer steps to the same result (`engine/fast_sim/simulation`); nothing moves less often, for which `XIAOHU_NATIVE_FAST_SIM=1` is |
 | `keep_yield` | `XIAOHU_NATIVE_PC_KEEP_YIELD` | off | two threads the frame waits for do not give their processor away in the middle of it |
 | `queue_turn` | `XIAOHU_NATIVE_PC_QUEUE_TURN` | off | who waits for his turn in one of the engine's queues lets the thread run that he waits for |
-| `scribe` | `XIAOHU_NATIVE_PC_SCRIBE` | off | a second thread makes the driver's calls of long recording jobs (`render/scribe.rs`) |
+| `scribe` | `XIAOHU_NATIVE_PC_SCRIBE` | off | a second thread makes the driver's calls of long recording jobs (`render/scribe.rs`). `XIAOHU_NATIVE_PC_SCRIBE_LIGHT=1` (off): one of them is kept for the lighting, and without `XIAOHU_NATIVE_PC_SCRIBE=1` there is that one alone |
 | `porter` | `XIAOHU_NATIVE_PC_PORTER` | off | buffers of 256 KiB and more go to the card beside the engine's threads (`render/porter.rs`) |
+| `changed_bytes` | `XIAOHU_NATIVE_PC_CHANGED_BYTES` | off | of a buffer that is filled again and again only the bytes that changed go to the card (`render/changed.rs`) |
 | `body_detail` | `XIAOHU_NATIVE_BODY_DETAIL` | off | **is seen**: people a few steps away have fewer joints and a simpler look, `XIAOHU_NATIVE_BODY_DETAIL_SHARE` percent of the engine's own distances and numbers (60) |
 | `body_by_screen` | `XIAOHU_NATIVE_BODY_BY_SCREEN` | off | people change to fewer joints and a simpler look where they are as many lines high as on a console with 2160: with 1440 lines at two thirds of the engine's distances, with 1080 at half, with 2160 or more nothing is changed; how many may have each level stays (`engine/body_detail.rs`) |
 | `body_joints`, `body_looks`, `body_counts` | `XIAOHU_NATIVE_BODY_JOINTS`, `XIAOHU_NATIVE_BODY_LOOKS`, `XIAOHU_NATIVE_BODY_COUNTS` | off | for measuring: each third of `body_detail` alone, with its share |
 | `fight_cars` | `XIAOHU_NATIVE_FIGHT_CARS` | off | **is seen**, on wrecks: while a frame has 8,000 draws or more (`XIAOHU_NATIVE_FIGHT_CARS_DRAWS`), cars keep their full detail half as far; a chosen car detail distance stays (`engine/car_detail.rs`) |
 | `water_rest` | `XIAOHU_NATIVE_PC_WATER_REST` | off | for the card: while no water is in the picture the title works it out 30 times a second, not in every frame; not in cutscenes (`engine/water_rest.rs`; the log's line "the water:" has how many frames showed some and how many were left out) |
+| `wave_rest` | `XIAOHU_NATIVE_PC_WAVE_REST` | off | for the card, near water one sees: the waves of the shallow water around the camera are worked out once for each of the title's own steps of a thirtieth of a second, not anew in every frame between; a grid waits up to 3 m behind the camera for its next step (`engine/wave_rest.rs`; the log's line "the shallow water:") |
+| `probe_rest` | `XIAOHU_NATIVE_PC_PROBE_REST` | off | for the card, with ray tracing: the two caches of bounced light are made anew 30 times a second, not in every frame, whole and not in part as with `XIAOHU_NATIVE_GI_CONSOLE_PACE` (which rests beside it); not under 40 frames a second, in cutscenes, for two seconds after a cut, a load or another room, or when a lamp near by comes or goes (`engine/probe_rest.rs`; the log's line "the light caches:" says how often and why) |
+| `gather_rest` | `XIAOHU_NATIVE_PC_GATHER_REST` | off | for the card, with ray tracing: the rays of the light around are traced 30 times a second; in the frames between, the last light is shown where it is now, with a program of ours. Not under 40 frames a second, in cutscenes, for two seconds after a cut or a load, with Ray Reconstruction, nor while the view turns and 16 frames after (`engine/gather_rest.rs`, `render/gather_rest.rs`; the log's line "the light the rays gather:" says how often and why) |
+| `mirror_rest` | `XIAOHU_NATIVE_PC_MIRROR_REST` | off | the same for the reflections on solid things, not on water and glass (`engine/mirror_rest.rs`, `render/mirror_rest.rs`; the log's line "the reflections:") |
+| `fog_rest` | `XIAOHU_NATIVE_PC_FOG_REST` | off | for the card, with ray tracing: the fog, the smoke and the light in the air are made 30 times a second, and carried over to where everything is in the frames between, also while the view turns. Not under 40 frames a second, in cutscenes, or for two seconds after a cut or a load (`engine/fog_rest.rs`, `render/fog_rest.rs`; the log's line "the fog:") |
 | `steady_sun_shadows` | `XIAOHU_NATIVE_PC_STEADY_SUN_SHADOWS` | off | against shadows that jump: the title asks in every frame anew whether the sun's maps are half as wide; the whole ones come at once, the half ones after five seconds (`engine/sun_form.rs`; the log's line "the sun's shadows:" has how often the title changed its mind and how often the picture did) |
+| `shadow_sharpness` | `XIAOHU_NATIVE_SHADOW_SHARPNESS` | off | **is seen**: the sun's shadows near the eye have sharper edges, for nothing (`engine/shadow_sharpness.rs`; `5` to `50` for how much) |
+| `fine_hair` | `XIAOHU_NATIVE_FINE_HAIR` | off | **is seen**, NVIDIA with DLSS alone: strands of hair one drawn pixel wide, as dense as before, and no blur over them close by (`render/hair.rs`) |
+| `calm_reflections` | `XIAOHU_NATIVE_CALM_REFLECTIONS` | off | **is seen**, with ray tracing alone: what surfaces and windows mirror does not crawl or sparkle (`render/smooth/mirrored.rs`) |
 | (does not turn) | `XIAOHU_NATIVE_AIM_RANGE` | off | **is seen**, far away: a weapon aimed over the shoulder does not widen what the title loads and draws; a scope does as before. `swap` leaves every second pull of the trigger as the title has it, and after each tenth the log's line "aim range:" compares the two (`engine/aim_range.rs`) |
 | (does not turn) | `XIAOHU_NATIVE_PC_LOCK_LOOP` | off | who waits for a lock looks before it reaches |
 | (does not turn) | `XIAOHU_NATIVE_PC_CONSOLE_ONLY` | on | what a processor does not know of the console's gets other code instead of an exception; nothing on AMD's |
@@ -380,6 +408,9 @@ files with programs leaves the game's working set, 4 MiB at a time. `XIAOHU_NATI
 well, and also when the game has two fifths of the PC's memory, 6 to 20 GB), `whole` (everything at once, at most every 30 s), `off`. Nothing goes while a
 pipeline is wanted or the driver's threads work, nor for 60 s after that (10 s for other files when memory is short). The log says "memory went back".
 
+For 5.1 the engine asks Windows for loudspeakers at the sides. Where the set's rear pair is at the back (channel mask 0x3F) Windows spreads them over the front
+as well; `XIAOHU_NATIVE_SOUND_51_BEHIND=1` (off by itself, not heard on such a set yet) hands them over as the back (`xiaohu-native-sound/src/backs.rs`).
+
 `XIAOHU_NATIVE_AUDIO_HEAP_LOCK=1` holds the block with the sounds' waves in memory (`xiaohu-native-sound/src/memory.rs`).
 
 ## Files
@@ -418,6 +449,30 @@ never asked for.
   nought. Whoever waits goes on. If they make no sense or the file ends before them, and it is one of the game's archives, the player is told once which
   file is damaged (40 seconds over the picture): the engine may wait for what was in it for good, and only show black.
 - **A read into a texture** goes to the renderer's memory for it (`render::landing`), which hears when it is there (`render::landed`).
+
+### Mods that change textures
+
+`system/storage.rs`, only where mods are switched on. The game's program still asks for the console's storage service by the name `DStorageGetFactory`,
+though nothing calls it, and mods for textures go by that. So with mods that name leads to a small one of ours: a factory that opens files and makes
+queues, and queues that take requests, with their functions where the mods look for them. At the first `.ttpf` file the game opens we ask for the factory
+as the game would have, and see whether somebody has put functions before ours. (VISE begins on a thread of its own: if its plugin and `.dgtex` files are
+there, that first file waits for it, 15 s at the most.) If so, `.ttpf` files are opened through them, and what lies in such a file unpacked is read through
+them, each read as the engine asks for it: that is the index of the textures, and all that a mod has added behind the file's end. What is packed is read as
+always, and nothing of any other file goes that way. The mod lengthens the table of the file's object (`GameFile`), which it finds by the file at its
+beginning, going through all of the process's memory; so these objects lie as low as there is room.
+
+A mod can change the reads themselves instead, by `NtReadFile` or by the addresses of `CreateFileW` and `ReadFile` in our own library
+(`system/file_reads.rs`). That is looked for when mods are in and once more before the first `.ttpf` file; then each read is done by itself and unpacked textures
+are neither kept nor used. `storage::taken` says whether either of the two is so: then nothing of ours may change the same files.
+
+**Native's own way** (`system/mod_textures.rs`) comes first and needs no mod: `.dgtex` files that replace a texture, from the folders of mods. Before any mod is
+loaded, the first 512 bytes of each file and the lists of the pools they name are read and compared. A pool (`.ttpf`) is a packed file whose first block is
+the list of its textures: a record of 16 bytes for each (size and format, and the page of the whole at which it begins), then the keys in order. In the
+game's 46 pools the 352,000 textures lie one behind the other without a gap, and all of one size and format (there are 807) have the same number of bytes:
+so a picture fits if the pool has a texture of its size and format, and that one is as long. When the game opens such a pool, its object gets a longer table,
+with blocks behind the file's own end, and `File::read` gives the records that are others now and, from the end on, the bytes of the mods' files. Nobody else
+has to know: the threads read such a texture like any other, and the store below keeps packed blocks only, which are the pool's own. If something was
+replaced, `mods_are_in` hears it (`ours`), and no plugin gets a way in.
 
 ### Textures kept unpacked
 
@@ -564,9 +619,14 @@ mouse`.
 threads at the mixer's importance: its waves (XMA2), its streams (Opus), its reverb. The mixer never waits for a decoder; when a voice is about to fall
 silent it decodes a frame itself. Every ten seconds the log says how many voices began, and how often something was late.
 
+Is Windows' usual output a DualSense on a cable, its grips shake with the game's sound; the log says so, and `XIAOHU_NATIVE_SOUND_NOT_ON_PAD=1` (off by itself)
+takes another output in its place.
 The engine plays on the output Windows names, if that has spatial sound (`endpoint.rs`). If it has none, or another program has it for itself, the others
 are tried, each also in plain stereo. The engine looks again only when Windows reports another output, so somebody here tells it to, every two seconds
 while there is no sound at all, and when the right output can be had again.
+`XIAOHU_NATIVE_SOUND_BACK=1` (off by itself, not heard with a wireless headset yet) does that also for an output that was left because it had no spatial sound
+for a moment, and compares once, two seconds after each beginning, whether Windows still names the same output: the engine passes over such a report while it
+is beginning one.
 How many loudspeakers there are the engine asks Windows itself, and picks its layout by that. The log says both ("Windows mixes for … channels").
 On headphones it takes two channels or eight, so an output that says it is headphones and is set to 5.1 (some sound cards) counts as loudspeakers.
 

@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::apart::Apart;
 use super::cvv;
 use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
@@ -625,9 +626,17 @@ fn named(object: usize) -> Name {
 /// What a slot's view shows, alive as long as the slot says so.
 #[derive(Clone)]
 enum Keep {
-    /// (The second only where such ones may go at all.)
-    Ours(Arc<Tex>, Option<Box<Asked>>),
+    /// (The second only where such ones may go at all; the third how the slot shows it.)
+    Ours(Arc<Tex>, Option<Box<Asked>>, How),
     File(FileTexture),
+}
+
+/// How a slot shows a texture of ours: the view's words as the card takes them, and which plane they are of.
+#[derive(Clone, Copy)]
+struct How {
+    words: [u32; 10],
+    plane: u32,
+    unordered: bool,
 }
 
 /// How long work that is done only once waits for a texture whose bytes are on their way ([`Views::bring`]).
@@ -667,11 +676,11 @@ struct Shown {
 
 #[derive(Default)]
 pub(crate) struct Counts {
-    pub(crate) records: AtomicU64,
-    buffers: AtomicU64,
-    constants: AtomicU64,
-    ours: AtomicU64,
-    files: AtomicU64,
+    pub(crate) records: Apart,
+    buffers: Apart,
+    constants: Apart,
+    ours: Apart,
+    files: Apart,
     files_shown: AtomicU64,
     /// Views of textures of the files that have no memory yet. (The engine writes them anew when they do.)
     empty: AtomicU64,
@@ -680,24 +689,24 @@ pub(crate) struct Counts {
     without: AtomicU64,
     bringing: AtomicU64,
     bringing_most: AtomicU64,
-    samplers: AtomicU64,
+    samplers: Apart,
     /// Records past the title's slots, and the highest number seen.
     beyond: AtomicU64,
     highest: AtomicU64,
     /// Typed views that begin between two texels of the buffer they lie in.
     between: AtomicU64,
     /// Views of one draw, and those of memory nobody had said a buffer lies in.
-    transient: AtomicU64,
+    transient: Apart,
     loose: AtomicU64,
     /// Views written again because their buffer got other memory ([`Views::moved`]).
     moved: AtomicU64,
     /// Constants without a short address: programs that take them for raw bytes read nothing.
     long: AtomicU64,
     /// Constants that begin between two multiples of 256 bytes.
-    off: AtomicU64,
+    off: Apart,
     /// Places of ready tables the engine wrote, and those of them that hold a copy of another place's record.
-    entries: AtomicU64,
-    same: AtomicU64,
+    entries: Apart,
+    same: Apart,
     /// Places that borrowed a view and got their own because the other place was written anew.
     given: AtomicU64,
     /// Textures of ours nobody held any more but a place that was given back, and their bytes.
@@ -945,6 +954,32 @@ impl Views {
         }
     }
 
+    /// Returns the internal `Tex::id` behind a descriptor slot, if it points to one of the engine's textures.
+    pub(crate) fn tex_id(&self, slot: u32) -> Option<u32> {
+        let guard = self.keeps[slot as usize % self.keeps.len()].lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(&slot)? {
+            Keep::Ours(t, _, _) => Some(t.id),
+            Keep::File(_) => None,
+        }
+    }
+
+    /// Creates a plain 2D texture SRV in `slot` (both plain and shader-visible heaps) for internal passes.
+    pub(crate) fn srv_texture(&self, slot: u32, tex: &ID3D12Resource, format: DXGI_FORMAT) {
+        self.says(slot, 0, 0, 0, 0);
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+            },
+        };
+        for h in [&self.plain, &self.seen] {
+            // SAFETY: live 2D texture in our own descriptor heap.
+            unsafe { self.device.CreateShaderResourceView(tex, Some(&desc), h.at(slot)) };
+        }
+    }
+
     fn raw(&self, slot: u32, buffer: &ID3D12Resource, first: u64, dwords: u32) {
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1034,6 +1069,13 @@ impl Views {
     #[inline]
     pub(crate) fn va(&self, slot: u32) -> u64 {
         self.va_of[slot as usize].load(Relaxed)
+    }
+
+    /// Whether `slot` still points at the live card address of `v`.
+    #[inline]
+    pub(crate) fn same_buffer(&self, slot: u32, v: &BufferView) -> bool {
+        let va = self.space.va(v.address);
+        va != 0 && self.va(slot) == va + u64::from(v.shift)
     }
     /// Where the words of a ready table of the engine's that begins at a persistent record lie in the tables' buffer, in bytes.
     #[inline]
@@ -1351,7 +1393,7 @@ impl Views {
             // (Constants keep a second address from going to others for as long as they are shown.)
             None if !self.is_short(place) || !SECONDS_BACK.on() => return,
             None => {}
-            Some(Keep::Ours(t, _)) if Arc::strong_count(t) == 1 => {
+            Some(Keep::Ours(t, ..)) if Arc::strong_count(t) == 1 => {
                 self.counts.ended.fetch_add(1, Relaxed);
                 self.counts.ended_bytes.fetch_add(t.bytes, Relaxed);
             }
@@ -1370,7 +1412,7 @@ impl Views {
     pub(crate) fn let_go_of(&self, these: &HashSet<u32>) {
         // Copies of views that were made for a draw may show them too.
         self.went.fetch_add(1, Release);
-        let is = |k: &Keep| matches!(k, Keep::Ours(t, _) if these.contains(&t.id));
+        let is = |k: &Keep| matches!(k, Keep::Ours(t, ..) if these.contains(&t.id));
         let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let slots: Vec<u32> = (0..SHARDS as u32).flat_map(|n| shard(n).iter().filter(|(_, k)| is(k)).map(|(&slot, _)| slot).collect::<Vec<_>>()).collect();
         for slot in slots {
@@ -1391,12 +1433,37 @@ impl Views {
         drop(gone);
     }
 
+    /// These textures of ours (by their numbers) have others in their places, which are like them: what showed one shows the other from now on.
+    /// (Lists that still run may read the old one: it goes with the frames.)
+    pub(crate) fn took_places(&self, these: &HashMap<u32, Arc<Tex>>) {
+        if these.is_empty() {
+            return;
+        }
+        // Copies of views that were made for a draw show the old ones.
+        self.went.fetch_add(1, Release);
+        let new = |k: &Keep| match k {
+            Keep::Ours(t, asked, how) => these.get(&t.id).map(|new| (new.clone(), asked.clone(), *how)),
+            Keep::File(_) => None,
+        };
+        let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let slots: Vec<u32> = (0..SHARDS as u32).flat_map(|n| shard(n).iter().filter(|(_, k)| new(k).is_some()).map(|(&slot, _)| slot).collect::<Vec<_>>()).collect();
+        for slot in slots {
+            let _making = self.places.making(slot);
+            // (Somebody may have written another view there meanwhile.)
+            let shows = shard(slot).get(&slot).and_then(new);
+            if let Some((tex, asked, how)) = shows {
+                self.turn(slot, Some(Keep::Ours(tex.clone(), asked, how)));
+                self.texture(slot, tex.viewed(how.unordered, how.plane), Some(&how.words), how.unordered);
+            }
+        }
+    }
+
     /// These textures of ours (by their numbers) go though their objects stay ([`Textures::dead_go`]): the slots that show one show nothing, and wait for the
     /// next one of the object as if there had been none yet. Lists that are under way may still read what a slot showed, so nothing goes here.
     pub(crate) fn wait_again(&self, these: &HashSet<u32>) {
         let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let asked = |k: &Keep| match k {
-            Keep::Ours(t, Some(asked)) if these.contains(&t.id) => Some(**asked),
+            Keep::Ours(t, Some(asked), _) if these.contains(&t.id) => Some(**asked),
             _ => None,
         };
         let slots: Vec<u32> =
@@ -1414,6 +1481,28 @@ impl Views {
             self.tell_borrowers(slot);
         }
         // (Behind the last of them: whoever copies views and does not know of this yet has a list that was begun before.)
+        self.went.fetch_add(1, Release);
+    }
+
+    /// `object` now aliases another texture in place of `old_id` ([`Textures::share`]): re-bind every slot still showing `old_id`.
+    pub(crate) fn shares(&self, object: usize, old_id: u32) {
+        let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let asked = |k: &Keep| match k {
+            Keep::Ours(t, Some(asked), _) if t.id == old_id && asked.object.object == object => Some(**asked),
+            _ => None,
+        };
+        let slots: Vec<u32> =
+            (0..SHARDS as u32).flat_map(|n| shard(n).iter().filter(|(_, k)| asked(k).is_some()).map(|(&slot, _)| slot).collect::<Vec<_>>()).collect();
+        for slot in slots {
+            {
+                let _making = self.places.making(slot);
+                let its = shard(slot).get(&slot).and_then(asked);
+                let Some(a) = its else { continue };
+                self.own(slot, object, &a.shape, a.words.as_ref(), a.unordered);
+            }
+            self.tell_borrowers(slot);
+        }
+        self.born(object);
         self.went.fetch_add(1, Release);
     }
 
@@ -1636,21 +1725,36 @@ impl Views {
         }
     }
 
-    /// A texture of the files' kind is ours from now on: the slots that show it are written anew. How many there were.
+    /// Whether `became_ours` re-checks that a slot still holds the same turn before rewriting it (`XIAOHU_NATIVE_VIEWS_RACE_FIX=1`, off by default).
+    fn race_fix() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| Self::race_fix_for(std::env::var("XIAOHU_NATIVE_VIEWS_RACE_FIX").ok().as_deref()))
+    }
+
+    fn race_fix_for(said: Option<&str>) -> bool {
+        said.is_some_and(|v| v.trim() == "1")
+    }
+
+    /// A texture of the files' kind is ours from now on: the slots that show it are written anew. How many were.
     pub(crate) fn became_ours(&self, object: usize, address: u64) -> usize {
+        let guard = Self::race_fix();
         let mut n = 0;
         for shard in &self.shows {
-            let slots: Vec<(u32, Says)> = {
+            let slots: Vec<(u32, u32, Says)> = {
                 let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
                 // (Slots that show something else by now are forgotten on the way.)
                 shard.retain(|&slot, s| s.turn.wrapping_sub(self.turns[slot as usize].load(Relaxed)) < 1 << 31);
-                shard.iter().filter(|(_, s)| s.what != 0 && (s.what == object as u64 || s.what == address)).map(|(&slot, s)| (slot, s.says.clone())).collect()
+                shard.iter().filter(|(_, s)| s.what != 0 && (s.what == object as u64 || s.what == address)).map(|(&slot, s)| (slot, s.turn, s.says.clone())).collect()
             };
-            n += slots.len();
-            for (slot, r) in &slots {
+            for (slot, turn, r) in &slots {
                 {
                     let _making = self.places.making(*slot);
+                    // (The engine may have written another view there meanwhile: that one stays.)
+                    if guard && !self.there(*slot, *turn) {
+                        continue;
+                    }
                     self.describe(*slot, r);
+                    n += 1;
                 }
                 self.tell_borrowers(*slot);
             }
@@ -1804,7 +1908,7 @@ impl Views {
         }
         let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         shard.get(&slot).map(|k| match k {
-            Keep::Ours(t, _) => format!("tex{}", t.id),
+            Keep::Ours(t, ..) => format!("tex{}", t.id),
             Keep::File(t) => super::listing::file(t),
         })
     }
@@ -1953,7 +2057,7 @@ impl Views {
                 let tex = tex.expect("it has a view");
                 let lasts = !Self::of_ring(slot) && textures::dead_may_go();
                 let asked = lasts.then(|| Box::new(Asked { object: named(object), shape: *shape, words: words.copied(), unordered }));
-                self.turn(slot, Some(Keep::Ours(tex.clone(), asked)));
+                self.turn(slot, Some(Keep::Ours(tex.clone(), asked, How { words: view, plane: part.plane, unordered })));
                 // (It has gone since it was found above. Either this is seen here, or [`Self::wait_again`] finds the slot: that looks through the shard behind
                 // saying so, and the slot was written into it just now under the same lock.)
                 if lasts && tex.is_dead() {
@@ -2280,7 +2384,9 @@ impl Views {
     fn seconds_go(&self, now: u64) {
         /// So often it is looked at, in frames: much longer than a list reads what a view showed that is written over.
         const OFTEN: u64 = 128;
-        if now % OFTEN != 0 || !SECONDS_BACK.on() {
+        /// The same where they are nearly out ([`Space::seconds_scarce`]).
+        const SOON: u64 = 32;
+        if now % SOON != 0 || !SECONDS_BACK.on() || now % OFTEN != 0 && !self.space.seconds_scarce() {
             return;
         }
         let mut before = self.named_before.lock().unwrap_or_else(|e| e.into_inner());
@@ -2619,9 +2725,9 @@ mod tests {
                 v.structures(&rays);
             }
         };
-        let is = Built { flags: 0, sum: 0, small: false };
+        let is = Built { flags: 0, sum: 0, small: false, update_scratch: 0 };
         TEST_LAMPS.set(true);
-        rays.built(a, is, 0, true);
+        rays.built(a, is, 0, Some(u64::MAX - 3));
         v.describe(60, &view(a));
         v.describe(61, &view(b));
         frames(FRAMES);
@@ -2629,14 +2735,14 @@ mod tests {
         frames(1);
         assert_eq!((mark(60), mark(61), v.shift(60), v.word(60, true)), (0x80, 0, 0, 60), "nothing is built at the other");
         // One of geometry is nothing a ray may begin in.
-        rays.built(b, is, 0, false);
+        rays.built(b, is, 0, None);
         frames(2 * FRAMES);
         assert_eq!(mark(61), 0);
         // The same view once more changes nothing; another structure has to wait for the view and then for the mark.
         v.describe(60, &view(a));
         frames(1);
         assert_eq!(mark(60), 0x80);
-        rays.built(b, is, 0, true);
+        rays.built(b, is, 0, Some(u64::MAX - 4));
         v.describe(60, &view(b));
         assert_eq!(mark(60), 0);
         frames(2 * FRAMES - 1);
@@ -3521,5 +3627,160 @@ mod tests {
                 assert_eq!((desc.Filter, desc.MaxAnisotropy, desc.MaxLOD), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1, f32::MAX));
             }
         }
+    }
+}
+
+/// `XIAOHU_NATIVE_PC_VIEWS_V2=1` (off by default): per-list 4-way 1-cache-line buffer SRV cache
+/// (64 buckets x 4 ways = 4 KiB per recorder) with shift-aware range-length hashing.
+pub(super) fn views_v2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_VIEWS_V2"))
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ReadKey {
+    address: u64,
+    count: u32,
+    stride: u32,
+    shift: u32,
+    format: u32,
+}
+
+impl ReadKey {
+    #[inline]
+    fn of(v: &BufferView) -> Option<Self> {
+        if v.unordered || v.address >= super::space::SPAN {
+            return None;
+        }
+        match v.form {
+            Form::Raw if v.address & 15 == 0 && v.shift < 16 && v.stride <= u32::from(u16::MAX) => {
+                Some(Self { address: v.address, count: v.count, stride: v.stride, shift: v.shift, format: 0 })
+            }
+            Form::Typed { format, texel } if texel != 12 && format != 0 && format <= u32::from(u16::MAX) => {
+                Some(Self { address: v.address, count: v.count, stride: 0, shift: 0, format })
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        let start = self.address | u64::from(self.shift);
+        let base = (start.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+        base ^ (self.count.wrapping_mul(0x9e37_79b9) >> 26) as usize
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ReadSlot {
+    start: u64,
+    count: u32,
+    slot: u32,
+}
+
+impl ReadSlot {
+    #[inline]
+    fn start(key: ReadKey) -> u64 {
+        const TYPED: u64 = super::space::SPAN;
+        const _: () = assert!(TYPED == 1 << 47);
+        if key.format == 0 {
+            key.address | u64::from(key.shift) | u64::from(key.stride) << 48
+        } else {
+            key.address | TYPED | u64::from(key.format) << 48
+        }
+    }
+}
+
+#[repr(align(64))]
+#[derive(Clone, Copy, Default)]
+struct FourReads([ReadSlot; 4]);
+const _: () = assert!(size_of::<FourReads>() == 64);
+
+/// Per-recorder 4-way cache of read-only buffer SRVs within one list.
+pub(super) struct ReadCache {
+    valid: u64,
+    sets: Box<[FourReads; 64]>,
+}
+
+impl ReadCache {
+    pub(super) fn new() -> Self {
+        Self { valid: 0, sets: Box::new([FourReads::default(); 64]) }
+    }
+
+    #[inline]
+    pub(super) fn begin(&mut self) {
+        self.valid = 0;
+    }
+
+    #[inline]
+    pub(super) fn find(&self, v: &BufferView) -> Option<u32> {
+        let key = ReadKey::of(v)?;
+        let index = key.index();
+        if self.valid & (1u64 << index) == 0 {
+            return None;
+        }
+        let start = ReadSlot::start(key);
+        self.sets[index].0.iter().find(|p| p.start == start && p.count == key.count).map(|p| p.slot)
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, v: &BufferView, slot: u32) {
+        let Some(key) = ReadKey::of(v) else { return };
+        let index = key.index();
+        let bit = 1u64 << index;
+        let bucket = &mut self.sets[index].0;
+        if self.valid & bit != 0 {
+            bucket.copy_within(..3, 1);
+        } else {
+            bucket[1..].fill(ReadSlot::default());
+            self.valid |= bit;
+        }
+        bucket[0] = ReadSlot { start: ReadSlot::start(key), count: key.count, slot };
+    }
+}
+
+#[cfg(test)]
+mod views_v2_tests {
+    use super::*;
+
+    #[test]
+    fn views_v2_is_off_by_default_and_packs_four_strides_per_cache_line() {
+        if std::env::var_os("XIAOHU_NATIVE_PC_VIEWS_V2").is_none() {
+            assert!(!views_v2());
+        }
+        let mut cache = ReadCache::new();
+        let views = [1u32, 4, 16, 65535].map(|stride| BufferView {
+            unordered: false,
+            form: Form::Raw,
+            address: super::super::space::SPAN - 128,
+            count: 32,
+            shift: 0,
+            stride,
+        });
+        for (i, v) in views.iter().enumerate() {
+            cache.insert(v, RING + i as u32);
+        }
+        for (i, v) in views.iter().enumerate() {
+            assert_eq!(cache.find(v), Some(RING + i as u32));
+        }
+        let uav = BufferView { unordered: true, ..views[0] };
+        assert_eq!(cache.find(&uav), None);
+        let twelve = BufferView { form: Form::Typed { format: 6, texel: 12 }, shift: 0, stride: 0, ..views[0] };
+        assert_eq!(cache.find(&twelve), None);
+        cache.begin();
+        for v in &views {
+            assert_eq!(cache.find(v), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod race_fix_tests {
+    use super::Views;
+
+    #[test]
+    fn views_race_fix_switch_is_off_by_default() {
+        assert!(!Views::race_fix_for(None) && !Views::race_fix_for(Some("0")) && !Views::race_fix_for(Some("")));
+        assert!(Views::race_fix_for(Some("1")) && Views::race_fix_for(Some(" 1 ")));
     }
 }

@@ -15,6 +15,15 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// As good as endless: the first draw of a list waits too, for nobody knows what the list before it left under way.
 pub(super) const UNKNOWN: u32 = u32::MAX;
 
+/// Overhead cables and their lamp-shadow mesh programs, drained behind every eighth draw on RX 7000 when `XIAOHU_NATIVE_RADEON_CABLES_DRAIN=1`.
+const CABLES_ALL: [u64; 2] = [0x38ad_582f_523f_d7cf, 0x32c5_e0e6_2380_b489];
+const CABLES_EVERY: u32 = 8;
+
+/// Built-in RX 7000 power-line drain when `XIAOHU_NATIVE_RADEON_CABLES_DRAIN=1` (off by default) and `XIAOHU_NATIVE_PC_RENDER_DRAIN` is unset.
+fn default_cables(card: Option<super::card::Radeon>, wine: bool, asked: bool) -> Option<Asked> {
+    (asked && !wine && card == Some(super::card::Radeon::Rdna3)).then(|| Asked { programs: CABLES_ALL.to_vec(), most: CABLES_EVERY })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Asked {
     /// Empty: all.
@@ -35,14 +44,20 @@ fn asked(value: &str) -> Option<Asked> {
 }
 
 static ASKED: LazyLock<Option<Asked>> = LazyLock::new(|| {
-    let value = std::env::var("XIAOHU_NATIVE_PC_RENDER_DRAIN").ok().filter(|v| !matches!(v.trim(), "" | "0"))?;
-    let asked = asked(&value);
-    match &asked {
-        Some(a) if a.programs.is_empty() => tracing::info!("PC renderer: at most {} mesh draws of a program under way at once (XIAOHU_NATIVE_PC_RENDER_DRAIN)", a.most),
-        Some(a) => tracing::info!("PC renderer: at most {} mesh draws under way at once of {:016x?} (XIAOHU_NATIVE_PC_RENDER_DRAIN)", a.most, a.programs),
-        None => tracing::warn!("PC renderer: XIAOHU_NATIVE_PC_RENDER_DRAIN={value} is not understood and does nothing: programs of 16 digits with commas between them, or all; behind a colon how many at once"),
+    if let Some(value) = std::env::var("XIAOHU_NATIVE_PC_RENDER_DRAIN").ok().filter(|v| !matches!(v.trim(), "" | "0")) {
+        let asked = asked(&value);
+        match &asked {
+            Some(a) if a.programs.is_empty() => tracing::info!("PC renderer: at most {} mesh draws of a program under way at once (XIAOHU_NATIVE_PC_RENDER_DRAIN)", a.most),
+            Some(a) => tracing::info!("PC renderer: at most {} mesh draws under way at once of {:016x?} (XIAOHU_NATIVE_PC_RENDER_DRAIN)", a.most, a.programs),
+            None => tracing::warn!("PC renderer: XIAOHU_NATIVE_PC_RENDER_DRAIN={value} is not understood and does nothing: programs of 16 digits with commas between them, or all; behind a colon how many at once"),
+        }
+        return asked;
     }
-    asked
+    let cables = default_cables(super::card::radeon(), crate::panels::on_wine(), xiaohu_native_core::switch::on("XIAOHU_NATIVE_RADEON_CABLES_DRAIN"));
+    if let Some(a) = &cables {
+        tracing::info!("PC renderer: at most {} mesh draws under way at once of {:016x?} (XIAOHU_NATIVE_RADEON_CABLES_DRAIN)", a.most, a.programs);
+    }
+    cables
 });
 
 static WAITS: AtomicU64 = AtomicU64::new(0);
@@ -116,6 +131,18 @@ mod tests {
         };
         assert_eq!(waits(1), [1; 7]);
         assert_eq!(waits(3), [1, 0, 0, 1, 0, 0, 1]);
+    }
+
+    #[test]
+    fn rx_7000_cables_drain_applies_only_when_asked_on_rdna3() {
+        use super::super::card::Radeon;
+        let expected = Some(Asked { programs: CABLES_ALL.to_vec(), most: CABLES_EVERY });
+        assert_eq!(default_cables(Some(Radeon::Rdna3), false, true), expected);
+        assert_eq!(default_cables(Some(Radeon::Rdna3), false, false), None);
+        assert_eq!(default_cables(Some(Radeon::Rdna3), true, true), None);
+        assert_eq!(default_cables(Some(Radeon::Rdna2), false, true), None);
+        assert_eq!(default_cables(Some(Radeon::Later), false, true), None);
+        assert_eq!(default_cables(None, false, true), None);
     }
 
     #[test]

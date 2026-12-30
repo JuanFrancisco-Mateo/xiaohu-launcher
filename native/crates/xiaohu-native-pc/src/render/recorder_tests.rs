@@ -62,11 +62,14 @@ impl Lists for AtOnce {
     fn send(&self, open: Open, token: usize) {
         let allocator = self.open.lock().unwrap().remove(&open.number);
         listing::ran(open.name, 0);
+        super::super::rays::ran(open.name);
+        super::super::handed::over(open.name);
         self.gpu.execute(&open.list);
         drop(allocator);
         self.ran.lock().unwrap().tokens.push(token);
     }
     fn waste(&self, open: Open) {
+        super::super::handed::lost(open.name);
         self.open.lock().unwrap().remove(&open.number);
         self.ran.lock().unwrap().wasted += 1;
     }
@@ -555,9 +558,13 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
         d.rec.dispatch([0; 3], Some(HIGH + 0x200c));
         want[0] = 79;
         assert_eq!(d.results(want.len()), want);
+        // What rests is written down as well, though its copy has just ended the list. (30 Dec 2026: a panic, in the one frame a scene asked a sheet of.)
+        d.rec.end();
+        d.rec.write_down(Pipe::Compute, "LEFT OUT (a test rests)", None, None, None);
     }
     // (And both are in the list of the frame, with the numbers the card used.)
     let list = listing::end().unwrap().text().unwrap();
+    assert!(list.contains("LEFT OUT (a test rests)"), "{list}");
     let mut lines: Vec<&str> = list.lines().collect();
     // (First the lists in the order they ran in: each dispatch had one to itself.)
     let ran = lines.remove(0).strip_prefix("RAN ").unwrap();
@@ -1354,6 +1361,88 @@ fn what_is_given_back_waits_for_lists_that_are_older() {
 }
 
 /// The engine copies into a texture that came with a file: what it does not copy into stays. One it only copies out of stays the file's.
+/// The card is full: a picture nobody wrote for long lies in the PC's own memory from a frame's end on, with what is in it, and every view shows it
+/// there. Once it is written again it is back on the card at that frame's end, and stays there for longer.
+#[test]
+fn a_picture_nobody_writes_lies_beside_a_full_card_until_it_is_written() {
+    use super::super::stale::OLD;
+    let Some(mut d) = Desk::new("beside", &[], &[]) else { return };
+    let (picture, api, shape) = d.texture(28, TARGET | UNORDERED, 1, false, 0x9_0000_0000);
+    let (_, depth, deep) = d.texture(20, DEPTH | UNORDERED, 1, false, 0x9_1000_0000);
+    let onto = d.onto(picture, api, false, None);
+    d.set(at::TARGETS, [onto, 0]);
+    d.set(at::TARGET_COUNT, 1u32);
+    let tracker = d.m.take(0x200);
+    let trackers = d.m.of([tracker]);
+    put(d.r.engine.trackers, trackers);
+    let clear = |d: &mut Desk, colour: [f32; 4]| {
+        put(tracker + 0x84, colour);
+        // SAFETY: the context's thread, as below.
+        unsafe { d.rec.clear(1, false, false) };
+        d.rec.end();
+    };
+    let ends = |d: &mut Desk, full: Option<u32>| {
+        // SAFETY: as above.
+        unsafe { d.rec.move_pictures(full) };
+        d.rec.end();
+        d.r.textures.frame();
+        d.r.views.frame();
+    };
+    // Where it lies, and its texels.
+    let looks = |d: &Desk| {
+        let t = d.r.textures.get(api).expect("the picture");
+        let mut heap = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: a plain question about a live texture.
+        unsafe { t.resource.GetHeapProperties(Some(&mut heap), None) }.expect("its heap");
+        let to = super::super::testgpu::committed(&d.gpu.device, D3D12_HEAP_TYPE_DEFAULT, 8 * 256, D3D12_RESOURCE_FLAG_NONE);
+        d.gpu.copy_rows(&t.resource, &to, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, [8, 8], 256, false);
+        let bytes = d.gpu.read_buffer(&to, 0, 8 * 256);
+        let texels: Vec<u32> = (0..64).map(|i| u32::from_le_bytes(bytes[i / 8 * 256 + i % 8 * 4..][..4].try_into().unwrap())).collect();
+        assert!(texels.iter().all(|&w| w == texels[0]), "{texels:x?}");
+        assert_eq!((t.lies_beside, d.r.views.shown(101), d.r.views.shown(102)), (heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0, Some(format!("tex{}", t.id)), Some(format!("tex{}", t.id))));
+        (t.lies_beside, texels[0])
+    };
+    clear(&mut d, [0.0, 1.0, 0.0, 1.0]);
+    d.r.views.own(101, api, &shape, None, false);
+    d.r.views.own(102, api, &shape, None, true);
+    d.r.textures.of(depth, &deep).expect("a depth texture");
+    let now = 40 * OLD;
+    let ago = |d: &Desk, frames: u32| [api, depth].map(|o| d.r.textures.get(o).expect("there").used.was(now - frames));
+    // With room on the card nothing goes, and nothing that was written lately.
+    ago(&d, OLD);
+    ends(&mut d, None);
+    assert_eq!(looks(&d), (false, 0xff00_ff00));
+    ago(&d, OLD - 1);
+    ends(&mut d, Some(now));
+    assert_eq!(looks(&d), (false, 0xff00_ff00));
+    // Both go, and what they were on the card is gone when the frames are.
+    ago(&d, OLD);
+    let before = [api, depth].map(|o| Arc::downgrade(&d.r.textures.get(o).expect("there")));
+    ends(&mut d, Some(now));
+    assert_eq!(looks(&d), (true, 0xff00_ff00), "{}", d.r.textures.line());
+    assert!(d.r.textures.get(depth).is_some_and(|t| t.lies_beside));
+    assert!(d.r.textures.line().contains("; 2 with ") && d.r.textures.line().contains(" lie beside the card (2 went there, 0 came back"), "{}", d.r.textures.line());
+    (0..8).for_each(|_| ends(&mut d, Some(now)));
+    // (A recorder keeps the textures of a segment until its next one.)
+    d.rec.segment();
+    assert!(before.iter().all(|t| t.strong_count() == 0));
+    assert!(looks(&d).0, "it stays there");
+    // Written again: back at that frame's end, with what was written.
+    clear(&mut d, [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(looks(&d), (true, 0xff00_00ff));
+    ends(&mut d, None);
+    assert_eq!(looks(&d), (false, 0xff00_00ff));
+    assert!(d.r.textures.get(depth).is_some_and(|t| t.lies_beside));
+    // It stays for twice as long now.
+    ago(&d, OLD);
+    ends(&mut d, Some(now));
+    assert!(!looks(&d).0);
+    ago(&d, 2 * OLD);
+    ends(&mut d, Some(now));
+    assert_eq!(looks(&d), (true, 0xff00_00ff));
+    d.quiet();
+}
+
 #[test]
 fn a_texture_of_the_files_keeps_what_is_not_copied_over() {
     use super::super::handles::Loaded;
@@ -1612,4 +1701,26 @@ fn what_shades_hits_waits_by_the_sixteen() {
 fn the_gathers_wait_on_amds_driver_alone() {
     assert_eq!(GATHERS.map(|p| [gathers(Some(p), true), gathers(Some(p), false)]), [[true, false]; 2]);
     assert!(!gathers(None, true) && !gathers(Some(GATHERS[0] + 1), true));
+}
+
+#[test]
+fn recorder_v2_is_off_by_default_and_checks_table_and_transient_records() {
+    if std::env::var_os("XIAOHU_NATIVE_PC_RECORDER_V2").is_none() {
+        assert!(!recorder_v2());
+    }
+    let base = 0x2_0000_0000u64;
+    assert!(!is_non_persistent_view_record(0, base));
+    assert!(!is_non_persistent_view_record(base, base));
+    assert!(!is_non_persistent_view_record(base + 32 * u64::from(TITLE - 1) + 31, base));
+    assert!(is_non_persistent_view_record(base + 32 * u64::from(TITLE), base));
+    assert!(is_non_persistent_view_record(base.wrapping_sub(32), base));
+
+    let mut t = Table::default();
+    assert!(!t.current(0x100, 0x200));
+    (t.layout, t.ready, t.stamp, t.dirty) = (0x100, 0x200, 1, false);
+    assert!(t.current(0x100, 0x200));
+    assert!(!t.current(0x104, 0x200));
+    assert!(!t.current(0x100, 0x204));
+    t.dirty = true;
+    assert!(!t.current(0x100, 0x200));
 }

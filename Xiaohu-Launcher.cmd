@@ -13,61 +13,41 @@ if not exist "%PS1%" (
   echo.
   echo If you started this from inside the zip: close this window and extract the WHOLE zip first.
   echo Right-click the zip, choose Extract All, then start Xiaohu-Launcher.cmd from the extracted folder.
-  pause
+  if not defined XIAOHU_NO_PAUSE pause
   exit /b 1
 )
-if /i "%~1"=="selftest" (
-  %PSH% -NoProfile -ExecutionPolicy Bypass -STA -File "%PS1%" -SelfTest
-  pause
-  exit /b
+if /i "%~1"=="selftest" goto :selftest
+rem An update starts this file in the hidden window of its helper (.xiaohu-update\...\apply-update.cmd). Nobody would read a word of it there, and
+rem "pause" would wait for ever: so it goes on in a window of its own. (By a name without its folder: cmd would read the folder's name once more.)
+set "ANEW="
+setlocal enabledelayedexpansion
+set "HOW=!cmdcmdline!"
+if not "!HOW:\.xiaohu-update\=!"=="!HOW!" (endlocal & set "ANEW=1") else endlocal
+if defined ANEW if not "%~d0"=="\\" (
+  start "Xiaohu Launcher" /D "%~dp0." "%ComSpec%" /d /c .\Xiaohu-Launcher.cmd
+  exit /b 0
 )
-rem Windows can be told to run no scripts at all, over the Bypass below. The hidden window would end without a word.
-set "RULE=SOFTWARE\Policies\Microsoft\Windows\PowerShell"
-set "CORE=SOFTWARE\Policies\Microsoft\PowerShellCore"
-if "%PSH%"=="pwsh" set "RULE=%CORE%"
-rem PowerShell 7 can be told to take the rule of Windows PowerShell.
-if "%PSH%"=="pwsh" for %%R in (HKLM HKCU) do (
-  reg query "%%R\%CORE%" /v UseWindowsPowerShellPolicySetting 2>nul | findstr /r /i /c:"REG_DWORD *0x1$" >nul && set "RULE=SOFTWARE\Policies\Microsoft\Windows\PowerShell"
-)
-set "BLOCKED="
-set "REMOTE="
-rem The PC's rule counts before the user's: one of the PC that allows scripts is not overruled.
-set "SEEN="
-for %%R in (HKLM HKCU) do if not defined SEEN (
-  reg query "%%R\%RULE%" /v EnableScripts >nul 2>nul && set "SEEN=1"
-  reg query "%%R\%RULE%" /v ExecutionPolicy 2>nul | findstr /r /i /c:"REG_SZ *AllSigned" /c:"REG_SZ *Restricted" >nul && set "BLOCKED=1"
-  reg query "%%R\%RULE%" /v ExecutionPolicy 2>nul | findstr /r /i /c:"REG_SZ *RemoteSigned" >nul && set "REMOTE=1"
-  reg query "%%R\%RULE%" /v EnableScripts 2>nul | findstr /r /i /c:"REG_DWORD *0x0" >nul && set "BLOCKED=1"
-)
-if defined BLOCKED (
-  echo A rule on this PC stops all PowerShell scripts, so the launcher cannot start.
-  echo The rule is called "Turn on Script Execution" ^(ExecutionPolicy^).
-  echo On a work or school PC, please ask the person who looks after it.
-  pause
+rem (The game has a black window too, and closing that one ends the game: so this one says whose it is.)
+title Xiaohu Launcher
+rem One parenthesized block ending in exit /b: cmd parses it into memory before running PowerShell, so replacing
+rem Xiaohu-Launcher.cmd on disk during an in-app update never makes this running cmd read the new file mid-stream.
+(
+  echo Starting Xiaohu Launcher...
+  echo Keep this window open ^(or minimize it^) while the launcher is running.
+  %PSH% -NoProfile -ExecutionPolicy Bypass -STA -File "%PS1%" && exit /b 0
+  echo.
+  echo Xiaohu Launcher exited with an error.
+  echo If it failed to open:
+  echo   - Downloaded zip: right-click the zip, Properties, tick Unblock, click OK, then Extract All again.
+  echo   - PC script rule ^(ExecutionPolicy^): check the message above ^(on a work or school PC, ask its admin^).
+  echo   - Smart App Control ^(Windows 11^): it can block unsigned launchers and games with a Windows Security popup
+  echo     or silent exit; check Windows Security, App and browser control, Smart App Control settings.
+  if not defined XIAOHU_NO_PAUSE pause
   exit /b 1
 )
-rem RemoteSigned stops the scripts that carry the mark of a download, which Windows puts on every file out of a downloaded zip.
-if defined REMOTE (
-  (findstr /r /c:"ZoneId=[34]" < "%PS1%:Zone.Identifier") >nul 2>nul && set "BLOCKED=1"
-)
-if defined BLOCKED (
-  echo A rule on this PC stops PowerShell scripts that came from the internet, so the launcher cannot start.
-  echo The rule is called "Turn on Script Execution" ^(ExecutionPolicy RemoteSigned^).
-  echo Right-click the zip you downloaded, choose Properties, tick Unblock and click OK.
-  echo Then extract it again ^(Extract All^) and start Xiaohu-Launcher.cmd from the new folder.
-  echo On a work or school PC, please ask the person who looks after it.
-  pause
-  exit /b 1
-)
-rem Smart App Control (Windows 11) refuses programs without a signature Windows knows, and the hidden window would end
-rem without a word: said first, then tried all the same.
-reg query "HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy" /v VerifiedAndReputablePolicyState 2>nul | findstr /r /i /c:"REG_DWORD *0x1$" >nul && (
-  echo Smart App Control is on. It can stop this launcher and the game, because they have no signature Windows knows.
-  echo You find it in Windows Security, App and browser control, Smart App Control settings.
-  echo If nothing opens after this, that is the reason.
-  pause
-)
-rem Its own hidden PowerShell (minimized until it hides itself): this window closes at once, and a terminal it was
-rem typed in is never hidden.
-start "Xiaohu Launcher" /min %PSH% -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File "%PS1%"
-exit /b 0
+
+:selftest
+%PSH% -NoProfile -ExecutionPolicy Bypass -STA -File "%PS1%" -SelfTest
+set "RC=%errorlevel%"
+if not defined XIAOHU_NO_PAUSE pause
+exit /b %RC%

@@ -46,6 +46,8 @@ struct Opt {
     alone: bool,
     /// The engine's own value, as its first settings have it.
     own: Option<f64>,
+    /// What the engine got at its first settings, for a row that waits for the next start ([`start_rows_wait`]); none: its own stayed.
+    begun: Option<f64>,
 }
 
 impl Opt {
@@ -224,7 +226,7 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     let of_classic = xiaohu_native_core::classic::carried();
     let here = classic::Here { cards: &crate::render::card_names, saves: &|| classic::a_save_is_there(path) };
     let from_classic = |def: &Setting| of_classic.setting(def.key).and_then(|word| classic::value(def, word, &here));
-    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: environment(def), classic: from_classic(def), by_mode: of_classic.is_by_mode(def.key), alone: false, own: None }).collect();
+    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: environment(def), classic: from_classic(def), by_mode: of_classic.is_by_mode(def.key), alone: false, own: None, begun: None }).collect();
     for line in file.strays() {
         tracing::warn!("settings: {} line {line}: no `key = value`", path.display());
     }
@@ -301,13 +303,17 @@ fn less_of_what_is_drawn_over(opts: &mut [Opt]) {
     tracing::info!("settings: without rays the light of the engine's probes is written over by ours: {PROBES} is low, as nobody chose it ({LESS_PROBES}=0: not)");
 }
 
-/// `XIAOHU_NATIVE_LAMPS_NOT_BY_CLASSIC=1`: shadows of lamps by rays that were chosen in Classic alone are not raised here ([`lamps_nobody_shows`]).
+/// `XIAOHU_NATIVE_LAMPS_NOT_BY_CLASSIC=0` reverts to inheriting Classic's raised `rt_local_shadows` (ON by default: Native cannot show per-lamp ray structures yet).
 const LAMPS_NOT_BY_CLASSIC: &str = "XIAOHU_NATIVE_LAMPS_NOT_BY_CLASSIC";
 const LAMPS: &str = "rt_local_shadows";
 
+fn lamps_not_by_classic_of(raw: Option<&str>) -> bool {
+    !matches!(raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
 /// Above `low` the engine builds a structure for rays for each of up to 32 lamps in every frame, and its programs take them out of the heap of views by
 /// their numbers. No view of a structure is written there without `XIAOHU_NATIVE_LAMP_STRUCTURES=1` (`render/views.rs` shows nothing in its place), so
-/// those rays hit nothing: the player pays for them, and such a lamp shines through walls. Classic shows them. With `not_by_classic` what was chosen there alone is `low` here, where lamps have
+/// those rays hit nothing: the player pays for them, and such a lamp shines through walls. Classic shows them. With `not_by_classic` (default ON) what was chosen there alone is `low` here, where lamps have
 /// drawn shadows; what is chosen in Native's own settings stays. Whether it is lower now.
 fn lamps_nobody_shows(opts: &mut [Opt], not_by_classic: bool) -> bool {
     if opts.iter().find(|o| o.def.key == RAYS).and_then(Opt::value) == Some(0.0) {
@@ -321,11 +327,11 @@ fn lamps_nobody_shows(opts: &mut [Opt], not_by_classic: bool) -> bool {
         tracing::info!(
             "settings: {LAMPS} = {}: structures for rays are built for up to 32 lamps a frame, and Native cannot show them to the programs yet; low is faster and has their drawn shadows{}",
             o.text(raised),
-            if here { "" } else { " (it comes from Classic; XIAOHU_NATIVE_LAMPS_NOT_BY_CLASSIC=1: low here)" }
+            if here { "" } else { " (kept from Classic because XIAOHU_NATIVE_LAMPS_NOT_BY_CLASSIC=0)" }
         );
         return false;
     }
-    tracing::info!("settings: {LAMPS} = {} was chosen in Classic, which can show the lamps' structures for rays; here it is low until it is chosen here ({LAMPS_NOT_BY_CLASSIC})", o.text(raised));
+    tracing::info!("settings: {LAMPS} = {} was chosen in Classic, which can show the lamps' structures for rays; here it is low until it is chosen here ({LAMPS_NOT_BY_CLASSIC}=0: keep Classic's)", o.text(raised));
     (o.classic, o.by_mode) = (Some(low), true);
     true
 }
@@ -463,7 +469,7 @@ pub fn load(path: PathBuf) {
         less_of_what_is_drawn_over(&mut opts);
     }
     if !crate::render::views::shows_lamp_structures() {
-        lamps_nobody_shows(&mut opts, xiaohu_native_core::switch::on(LAMPS_NOT_BY_CLASSIC));
+        lamps_nobody_shows(&mut opts, lamps_not_by_classic_of(std::env::var(LAMPS_NOT_BY_CLASSIC).ok().as_deref()));
     }
     crate::render::crawl::beside(&path);
     // (Under Wine the record has nothing in it, and each draw takes four times as long.)
@@ -1180,6 +1186,17 @@ fn draw_scale(opts: &[Opt], opt_on: bool) -> Option<(f64, bool)> {
     optimised::draw_scale_with(opt_on).map(|v| (v, true))
 }
 
+/// `=0`: a row that counts from the next start on goes to the engine with the next change of another row, as it did before.
+const START_ROWS_WAIT: &str = "XIAOHU_NATIVE_PC_START_ROWS_WAIT";
+
+/// Whether a row that waits for the next start keeps what it began with. Every block the engine makes current goes through [`applying`], also the one with
+/// another row's change, and all that is chosen by then went in: a player chose shadows of lamps by rays (at the next start, the menu said), and they came
+/// with the next change of another row (29 Dec 2026). The game ended for players whose reflections changed while it ran.
+fn start_rows_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(START_ROWS_WAIT).is_none_or(|v| v.is_empty()) || xiaohu_native_core::switch::on(START_ROWS_WAIT))
+}
+
 /// # Safety
 /// As for [`applying`].
 unsafe fn applying_with(s: &mut State, block: Block, opt_on: bool) -> Option<String> {
@@ -1217,6 +1234,15 @@ unsafe fn applying_with(s: &mut State, block: Block, opt_on: bool) -> Option<Str
                         at_distance(o.def.key, own, scale)
                     })
                     .or_else(|| optimised::held_with(o.def.key, o.value(), o.alone, own, opt_on))
+            };
+            let now = match o.def.when {
+                When::Start(_) if first => {
+                    o.begun = now;
+                    now
+                }
+                // (The block is a copy of what is current: what the engine began with is in it, or stands here.)
+                When::Start(_) if start_rows_wait() => o.begun,
+                _ => now,
             };
             if now.is_none() && o.value().is_some() {
                 ours.push(format!("{} stays {} ({} is only for the engine's own upscaler)", o.def.key, o.text(was), o.text(o.value().unwrap_or_default())));
@@ -1542,6 +1568,7 @@ unsafe fn changing_with(s: &mut State, block: Block, opt_on: bool) -> String {
 /// would change it: a copy of what is current with the new values in it, given to its function for that. It makes them current when it is time.
 extern "system" fn asked(manager: usize) -> u64 {
     engine::finer::frame();
+    engine::at_speed::frame();
     crate::system::frame();
     if CHECK_DRAW.swap(false, AcqRel) {
         let at = WORLD_LOD.load(Acquire);
@@ -1685,7 +1712,7 @@ mod tests {
 
     #[test]
     fn a_radeon_has_rays_and_generated_pictures_off_until_they_are_chosen_here() {
-        let mut all: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: None, classic: None, by_mode: false, alone: false, own: None }).collect();
+        let mut all: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: None, classic: None, by_mode: false, alone: false, own: None, begun: None }).collect();
         let place = |key: &str| SETTINGS.iter().position(|def| def.key == key).unwrap();
         let [rays, pictures, upscaler, mode] = ["ray_tracing", "frame_generation", "upscaler", "upscaler_mode"].map(place);
         for (at, word) in [(rays, "hardware"), (pictures, "2x"), (upscaler, "dlss"), (mode, "native")] {
@@ -1781,6 +1808,35 @@ mod tests {
         SETTINGS.iter().find(|s| s.key == key).unwrap()
     }
 
+    /// Shadows of lamps by rays, chosen while the game ran, came with the next change of another row (a player's log, 29 Dec 2026).
+    #[test]
+    fn what_waits_for_the_next_start_does_not_come_with_another_rows_change() {
+        const ROWS: [&str; 3] = ["reflection_quality", "rt_local_shadows", "global_illumination_quality"];
+        let mut memory = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = Block(memory.as_mut_ptr().cast());
+        let with = |text: &str| State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(text), output: None, changed: Vec::new(), applied_lod: None };
+        // SAFETY: a block of our own, as large as the engine's.
+        let has = || ROWS.map(|key| unsafe { block.has(setting(key).target) }.unwrap());
+        assert!(ROWS.map(|key| matches!(setting(key).when, When::Start(_))) == [true, true, false]);
+        let mut s = with("rt_local_shadows = medium\n");
+        // SAFETY: as above.
+        unsafe {
+            applying_with(&mut s, block, false);
+            assert_eq!(has(), [0.0, 1.0, 0.0]);
+            for key in ROWS {
+                opt(&mut s.opts, key).pick = choice(setting(key), "high").flatten();
+            }
+            // As the menu does it: the row that may change goes into a copy, and the engine makes that current.
+            s.changed.push("global_illumination_quality");
+            changing_with(&mut s, block, false);
+            applying_with(&mut s, block, false);
+            assert_eq!(has(), [0.0, 1.0, 2.0]);
+            // The next start has all of it.
+            let mut next = with("reflection_quality = high\nrt_local_shadows = high\nglobal_illumination_quality = high\n");
+            applying_with(&mut next, block, false);
+            assert_eq!(has(), [2.0; 3]);
+        }
+    }
     #[test]
     fn what_somebody_else_changed_is_named() {
         let mut memory = vec![0u128; BLOCK_SIZE.div_ceil(16)];
@@ -2296,8 +2352,10 @@ mod tests {
             (opt(&mut all, LAMPS).value(), lowered)
         };
         let high = Some(2.0);
+        assert!(lamps_not_by_classic_of(None) && lamps_not_by_classic_of(Some("")) && lamps_not_by_classic_of(Some("1")));
+        assert!(!lamps_not_by_classic_of(Some("0")) && !lamps_not_by_classic_of(Some("off")) && !lamps_not_by_classic_of(Some(" false ")));
         assert_eq!(of("", high, true), (Some(0.0), true));
-        assert_eq!(of("", high, false), (high, false), "off: as ever");
+        assert_eq!(of("", high, false), (high, false), "opt-out (=0): as ever");
         // What is chosen here stays, and the engine's own with `own`.
         assert_eq!(of("rt_local_shadows = high\n", high, true), (high, false));
         assert_eq!(of("rt_local_shadows = medium\n", Some(0.0), true), (Some(1.0), false));

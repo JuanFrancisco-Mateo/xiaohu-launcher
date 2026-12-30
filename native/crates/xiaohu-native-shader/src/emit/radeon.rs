@@ -35,9 +35,12 @@ pub const KILLS: u32 = 1 << 9;
 /// The rays of our own programs are told that there are no boxes to look for, only triangles (`xiaohu-native-pack/build_radeon.rs`, `boxless`), as the
 /// converter's always are. Over [`CURES`], whose programs they are. Off unless asked for: no Radeon has run it.
 pub const NO_BOXES: u32 = 1 << 10;
+/// On the cards after the RX 6000: the moving bodies of people without the test an RX 7000's compiler is reported to take the wrong side of ([`folds_search`]).
+/// Off unless asked for: no Radeon has run it here.
+pub const PEOPLE: u32 = 1 << 11;
 
 /// Each with its switch's name.
-pub const GROUPS: [(u32, &str); 11] = [
+pub const GROUPS: [(u32, &str); 12] = [
     (CURES, "XIAOHU_NATIVE_RADEON_CURES"),
     (JOINS, "XIAOHU_NATIVE_RADEON_JOINS"),
     (TAILS, "XIAOHU_NATIVE_RADEON_TAILS"),
@@ -49,10 +52,11 @@ pub const GROUPS: [(u32, &str); 11] = [
     (TEST, "XIAOHU_NATIVE_RADEON_TEST"),
     (KILLS, "XIAOHU_NATIVE_RADEON_KILLS_GO_ON"),
     (NO_BOXES, "XIAOHU_NATIVE_RADEON_NO_BOXES"),
+    (PEOPLE, "XIAOHU_NATIVE_RADEON_PEOPLE"),
 ];
 pub const ALL: u32 = (1 << GROUPS.len()) - 1;
 /// Those that are on where nothing is asked, but on an RX 9000 ([`usual`]).
-pub const USUAL: u32 = ALL & !(TEST | WAVES | KILLS | NO_BOXES);
+pub const USUAL: u32 = ALL & !(TEST | WAVES | KILLS | NO_BOXES | PEOPLE);
 
 /// Those that are on where nothing is asked: each kind of card has the form that has run on it, and an RX 7000 the RX 6000's.
 pub const fn usual(rx_9000: bool) -> u32 {
@@ -152,6 +156,15 @@ pub(crate) fn holds_scalar_reads() -> bool {
     rx_9000_has(CURES)
 }
 
+/// How far the bodies of people moved since the frame before, for what rays hit. It looks for a record, asks whether it found one, and then asks once more
+/// whether there were any to look through.
+const MOVING_PEOPLE: u64 = 0xdd24_ff46_af3a_e6ee;
+
+/// Whether that second question is taken out of the program being made (`bitcode/opt/people.rs`).
+pub(crate) fn folds_search() -> bool {
+    has(PEOPLE) && radeon() == Some(Radeon::Later) && by_hash::current_hash() == MOVING_PEOPLE
+}
+
 /// `CS_ScreenProbes_ActivateRays`.
 pub(crate) const ACTIVATE_RAYS: u64 = 0x39f0_e9ae_b156_a61c;
 
@@ -203,7 +216,7 @@ mod tests {
         }
         assert!(![Some(Radeon::Rdna2), None].into_iter().any(|card| with(card, ALL, false, || kills_go_on(some))));
         assert_eq!((usual(false) & (WAVES | KILLS | TEST), usual(true) & (WAVES | KILLS | TEST)), (0, WAVES | KILLS));
-        assert_eq!([false, true].map(|rx_9000| usual(rx_9000) & NO_BOXES), [0; 2], "only when it is asked for");
+        assert_eq!([false, true].map(|rx_9000| usual(rx_9000) & (NO_BOXES | PEOPLE)), [0; 2], "only when it is asked for");
     }
 
     #[test]

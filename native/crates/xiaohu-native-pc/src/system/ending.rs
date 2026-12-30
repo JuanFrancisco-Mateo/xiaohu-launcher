@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessId, TerminateProcess, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetProcessId, TerminateProcess, WaitForSingleObject};
 
 use super::imports::Ours;
 use super::tasks::lock;
@@ -73,6 +73,7 @@ fn ends_here(at: usize, base: usize) -> String {
 pub(super) fn install() {
     #[cfg(xiaohu_native_profile_train)]
     super::training::begin();
+    xiaohu_native_loader::at_once_in_a_crash(looks_beside);
     xiaohu_native_loader::before_a_crash_ends_it(crashed);
     xiaohu_native_core::broken::ends_by(broken);
     // SAFETY: a function of ours that is there for good.
@@ -101,6 +102,47 @@ fn is_the_last(message: &str) -> bool {
     message.starts_with("panic in a function that cannot unwind") || message.starts_with("panic in a destructor during cleanup")
 }
 
+/// Whether `place` ([`xiaohu_native_loader::locate`]) is in the card's driver or in Direct3D.
+fn is_the_cards(place: &str) -> bool {
+    const THEIRS: [&str; 8] = ["nvwgf2um", "nvgpucomp", "nvrtum", "amdx", "atidx", "igd12", "igc", "d3d12"];
+    let place = place.to_ascii_lowercase();
+    THEIRS.iter().any(|name| place.starts_with(name))
+}
+
+/// Where other threads were in the card's driver and in Direct3D as the game crashed there.
+static BESIDE: Mutex<Option<String>> = Mutex::new(None);
+
+/// What breaks inside the card's driver may be another thread's doing, which takes away what this one is about to use, and is somewhere else a moment
+/// later. So that is looked at before the crash is written down. (By another thread, and not waited for long: whoever crashed may hold any lock.)
+fn looks_beside(at: usize) {
+    if is_the_cards(&xiaohu_native_loader::locate(at)) {
+        // SAFETY: a plain query.
+        let who = unsafe { GetCurrentThreadId() };
+        within(Duration::from_millis(500), move || *lock(&BESIDE) = beside(who));
+    }
+}
+
+/// The threads that are there now, but for `who`: a line for each.
+fn beside(who: u32) -> Option<String> {
+    const LINES: usize = 24;
+    const PLACES: usize = 16;
+    let threads: Vec<_> = xiaohu_native_loader::Thread::others().into_iter().filter(|thread| thread.id() != who).collect();
+    // (All stacks first: to find the names of the places takes longer than anybody stays there.)
+    let mut stacks = vec![Vec::new(); threads.len()];
+    threads.iter().zip(&mut stacks).for_each(|(thread, stack)| thread.stack(stack));
+    let line = |(thread, stack): (&xiaohu_native_loader::Thread, &Vec<u64>)| {
+        let places: Vec<String> = stack.iter().take(PLACES).map(|&at| xiaohu_native_loader::locate(at as usize)).collect();
+        told_of(&thread.name(), thread.id(), &places)
+    };
+    let lines: Vec<String> = threads.iter().zip(&stacks).filter_map(line).take(LINES).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// A thread's line, if it is there: where it is, and who called, the innermost first.
+fn told_of(name: &str, id: u32, places: &[String]) -> Option<String> {
+    places.iter().any(|place| is_the_cards(place)).then(|| format!("  {name} ({id}): {}", places.join(" < ")))
+}
+
 /// The process is about to end, for the code at `at` crashed. What was handed in to be saved still goes to disk, and nothing goes on shaking.
 fn crashed(at: usize) {
     // (Before all else, and the saves alone: what is said of the crash takes locks and time, and may crash itself. So may the rest that is to be done at the
@@ -118,6 +160,9 @@ fn crashed(at: usize) {
                     tracing::error!("crashes.log could not be written: {why}");
                 }
                 tracing::error!("what was reported of it:\n{}", report.text.trim_end());
+            }
+            if let Some(beside) = lock(&BESIDE).take() {
+                tracing::error!("where other threads were in the card's driver and in Direct3D at that moment:\n{beside}");
             }
             match KNOWN_ENDS.iter().find(|stop| stop.0 == at.wrapping_sub(super::base())) {
                 Some((_, why)) => crate::render::record_ends_here(why),
@@ -612,6 +657,23 @@ pub fn after_the_one_before() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a thread that is in the card's driver or in Direct3D is told of.
+    #[test]
+    fn who_else_was_in_the_driver_is_told() {
+        for place in ["nvwgf2umx.dll+0x460b97", "D3D12Core.dll+0x10", "amdxc64.dll+0x2", "igd12umd64.dll+0x3"] {
+            assert!(is_the_cards(place), "{place}");
+        }
+        for place in ["xiaohu_native.dll+0x10", "ntdll.dll+0x20", "0x1234", ""] {
+            assert!(!is_the_cards(place), "{place}");
+        }
+        let places = ["ntdll.dll+0x20", "nvwgf2umx.dll+0x4f5cec", "xiaohu_native.dll+0x10"].map(str::to_owned);
+        let line = "  pc-pipelines (7): ntdll.dll+0x20 < nvwgf2umx.dll+0x4f5cec < xiaohu_native.dll+0x10";
+        assert_eq!(told_of("pc-pipelines", 7, &places).as_deref(), Some(line));
+        assert_eq!(told_of("pc-pipelines", 7, &places[..1]), None);
+        // (To look at the threads of this program comes to an end, whatever they are at.)
+        let _ = beside(0);
+    }
 
     /// A made-up drive that takes its time: half of a save, a pause, the rest, and then its name.
     fn slow_save(folder: &std::path::Path, name: &str, pause: Duration) {

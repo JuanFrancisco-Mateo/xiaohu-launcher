@@ -7,11 +7,16 @@ use super::super::world_icons::MOVES;
 use super::*;
 
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_moved_texel.dxil");
+/// The same made with `KEEPS_BLACK` ([`super::keeps_black`]); empty until somebody compiles it.
+pub(super) const TEXEL_BLACK: &[u8] = include_bytes!("../../shaders/screen_moved_texel_black.dxil");
+/// The same made with `GRADE=1` ([`super::grades_picture`]); empty until compiled by `build.ps1`.
+pub(super) const TEXEL_GRADE: &[u8] = include_bytes!("../../shaders/screen_moved_texel_grade.dxil");
 const PIECE_CORNER: &[u8] = include_bytes!("../../shaders/screen_piece_corner.dxil");
 const PIECE_TEXEL: &[u8] = include_bytes!("../../shaders/screen_piece_texel.dxil");
 
 /// The numbers of the ordinary draw, the way back, and the size of the interface.
 const NUMBERS: usize = 22;
+const NUMBERS_GRADED: usize = 26;
 
 /// The pieces of an interface that moved, for a picture between two.
 #[derive(Clone, Copy)]
@@ -30,15 +35,18 @@ pub(super) struct MovedPass {
 }
 
 impl MovedPass {
-    pub(super) fn new(device: &ID3D12Device) -> Result<MovedPass, String> {
-        Ok(MovedPass { signature: signature(device, NUMBERS as u32, D3D12_SHADER_VISIBILITY_ALL)?, made: Vec::new() })
+    pub(super) fn new(device: &ID3D12Device, grade: bool) -> Result<MovedPass, String> {
+        let count = if grade { NUMBERS_GRADED } else { NUMBERS } as u32;
+        Ok(MovedPass { signature: signature(device, count, D3D12_SHADER_VISIBILITY_ALL)?, made: Vec::new() })
     }
 
-    pub(super) fn pipelines(&mut self, device: &ID3D12Device, format: DXGI_FORMAT) -> Result<[ID3D12PipelineState; 2], String> {
+    /// `black` / `grade`: as [`Pass`], always the same for one of these.
+    pub(super) fn pipelines(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, black: bool, grade: bool) -> Result<[ID3D12PipelineState; 2], String> {
         if let Some((_, made)) = self.made.iter().find(|(of, _)| *of == format) {
             return Ok(made.clone());
         }
-        let picture = pipeline(device, &self.signature, format, CORNER, TEXEL, false)?;
+        let texel = if grade { TEXEL_GRADE } else if black { TEXEL_BLACK } else { TEXEL };
+        let picture = pipeline(device, &self.signature, format, CORNER, texel, false)?;
         let pieces = pipeline(device, &self.signature, format, PIECE_CORNER, PIECE_TEXEL, true)?;
         let made = [picture, pieces];
         self.made.push((format, made.clone()));
@@ -54,17 +62,24 @@ impl MovedPass {
         list: &ID3D12GraphicsCommandList7,
         [picture, pieces]: &[ID3D12PipelineState; 2],
         numbers: &[u32; 19],
+        grade: Option<[u32; 4]>,
         own: [u32; 2],
         canvas: Canvas,
         moved: Moved,
     ) {
-        let mut all = [0; NUMBERS];
+        let mut all = [0u32; NUMBERS_GRADED];
         all[..19].copy_from_slice(numbers);
-        all[19..].copy_from_slice(&[moved.way_back, own[0] as f32, own[1] as f32].map(f32::to_bits));
+        all[19..22].copy_from_slice(&[moved.way_back, own[0] as f32, own[1] as f32].map(f32::to_bits));
+        let count = if let Some(g) = grade {
+            all[22..26].copy_from_slice(&g);
+            NUMBERS_GRADED as u32
+        } else {
+            NUMBERS as u32
+        };
         // SAFETY: the caller's.
         unsafe {
             list.SetGraphicsRootSignature(&self.signature);
-            list.SetGraphicsRoot32BitConstants(0, NUMBERS as u32, all.as_ptr().cast(), 0);
+            list.SetGraphicsRoot32BitConstants(0, count, all.as_ptr().cast(), 0);
             list.SetGraphicsRootShaderResourceView(1, moved.moves.GetGPUVirtualAddress());
             list.SetPipelineState(picture);
             list.DrawInstanced(3, 1, 0, 0);

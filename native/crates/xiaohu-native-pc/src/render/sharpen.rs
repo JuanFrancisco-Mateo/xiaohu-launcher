@@ -52,8 +52,31 @@ pub(super) fn strength() -> f32 {
 
 /// How strong AMD's library is to sharpen its own picture; 0 as well where the window's last draw does ([`last`]).
 pub(super) fn of_fsr() -> f32 {
+    if super::present_hook::hold_back_sharpen() {
+        return 0.0;
+    }
     let strength = strength();
     if last::leaves(last::of_amds(strength)) { 0.0 } else { strength }
+}
+
+/// For the menu: what sharpens the picture now, and how strongly.
+pub(crate) fn status() -> String {
+    use xiaohu_native_core::i18n::{format, text};
+    let strength = strength();
+    let key = says(super::upscaler::will_be_own(), super::upscaler::is_dlss(), strength, Kind::now());
+    if key.ends_with("_mode") { format(key, &[&strength]) } else { text(key).to_owned() }
+}
+
+/// The name of the text for that.
+fn says(own: bool, dlss: bool, strength: f32, kind: Kind) -> &'static str {
+    match kind {
+        _ if own => "status.sharpen_title_unsupported",
+        _ if strength <= 0.0 => "status.sharpen_off",
+        _ if !dlss => "status.sharpen_fsr",
+        Kind::Rcas => "status.sharpen_rcas_mode",
+        Kind::Cas => "status.sharpen_cas_mode",
+        Kind::Nis => "status.sharpen_nis_mode",
+    }
 }
 
 /// RCAS, CAS, NIS; each for a picture of numbers from 0 to 1 and for one of light.
@@ -152,7 +175,7 @@ pub(super) fn between(device: &ID3D12Device, out: &Tex, size: [u32; 2]) -> Optio
     }
     // (Or the window's last draw does it, with RCAS.)
     let left = last::leaves(if Kind::now() == Kind::Rcas { strength() } else { 0.0 });
-    let wanted = strength() > 0.0 && !all.broken && !left;
+    let wanted = strength() > 0.0 && !all.broken && !left && !super::present_hook::hold_back_sharpen();
     let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32));
     if all.between.as_ref().is_some_and(|b| !wanted || b.size != size || b.format != format.0) {
         all.left.extend(all.between.take().map(|b| (Instant::now(), b.texture)));

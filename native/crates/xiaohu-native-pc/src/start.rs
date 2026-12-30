@@ -192,6 +192,10 @@ fn set_up() -> Result<Option<usize>, String> {
     panels::before_settings(&at.data.join("settings.ini"));
     settings::load(at.data.join("settings.ini"));
     crate::safe_start::settings_are_read();
+    // (Before the menu or anybody else asks whose the keyboard is: the first answer stays.)
+    if crate::mods::will_bring_controls(&at.program, &at.data) {
+        xiaohu_native_input::yield_controls_to_mod();
+    }
     rows::begins(base, image.info().size_of_image as usize);
     xiaohu_native_core::i18n::initialize(None);
     panels::load(at.data.join("settings.ini"));
@@ -240,9 +244,36 @@ fn set_up() -> Result<Option<usize>, String> {
     let entry = unsafe { image.enter(libraries, || {}) }.map_err(said)?;
     // (Off by itself: docs/MODS.md, docs/VISE.md. Behind everything of ours, and before the game's first instruction. Whatever fails there, the game starts.)
     crate::mods::start(&at.program, &at.data, &at.game, base, image.info());
+    render::present_hook::look_after_mods();
     // (One line of what they cost, for a player's report; nothing without mods.)
     xiaohu_native_loader::mod_cost::say();
     Ok(Some(entry))
+}
+
+/// Known plain null-read faults of the game's own code, answered with its own result for "there is none".
+fn title_faults(base: usize) {
+    if variable("XIAOHU_NATIVE_FAULT_GUARD").is_some_and(|on| matches!(on.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
+        return tracing::info!("the game's own known faults are left to crash (XIAOHU_NATIVE_FAULT_GUARD)");
+    }
+    let skip = variable("XIAOHU_NATIVE_FAULT_GUARD_SKIP").unwrap_or_else(|| xiaohu_native_loader::LEFT_ALONE.to_owned());
+    let (on, unknown) = xiaohu_native_loader::enable_title_faults(title::BUILD, base, &skip);
+    if !unknown.is_empty() {
+        tracing::warn!("XIAOHU_NATIVE_FAULT_GUARD_SKIP: no guard has the name {}", unknown.join(", "));
+    }
+    if !on {
+        return tracing::warn!("the game's own known faults are left to crash: another program");
+    }
+    tracing::info!("the game's own known faults are answered, but for {skip} (XIAOHU_NATIVE_FAULT_GUARD=0: none is)");
+    // (The handler only counts; this thread logs one line per place.)
+    let say = || loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        for text in xiaohu_native_loader::title_fault_notices() {
+            tracing::warn!("{text}");
+        }
+    };
+    if let Err(why) = std::thread::Builder::new().name("xiaohu guards".into()).spawn(say) {
+        tracing::warn!("what the guards do is not said: {why}");
+    }
 }
 
 /// What a crash leaves behind for whoever looks for its cause.
@@ -260,6 +291,9 @@ fn crashes(at: &Folders, base: usize) {
     // (A mission's script that lets go of what it never had, and a search that finds no model.)
     let on = xiaohu_native_loader::guard_scripts(base);
     tracing::info!("a script's clean-up and a search without their data are {}", if on { "answered (XIAOHU_NATIVE_SCRIPT_NULL=0: not)" } else { "left to crash" });
+    // (A draw whose pass has no pipeline.)
+    let on = xiaohu_native_loader::leave_out_empty_draws(base);
+    tracing::info!("a draw without a pipeline is {}", if on { "left out (XIAOHU_NATIVE_EMPTY_DRAWS=0: not)" } else { "left to crash" });
     // (A frame so long that its jobs find the ones before still at work.)
     if !xiaohu_native_loader::wait_for_contexts(base) {
         tracing::warn!("jobs that find no context free are left to crash: another program");
@@ -273,7 +307,8 @@ fn crashes(at: &Folders, base: usize) {
     tracing::info!("an entry of the game's files without a type is {}", if on { "passed over (XIAOHU_NATIVE_ENTRY_TYPE_GUARD=0: not)" } else { "left to crash" });
     // (The engine's own stop over streamed memory it takes for stuck.)
     let on = xiaohu_native_loader::go_on_with_a_full_pool(base, system::more_streamed_memory);
-    tracing::info!("the game's stop over a full pool of streamed memory is {}", if on { "stepped over for a while (XIAOHU_NATIVE_STREAM_STOP_GUARD=0: not)" } else { "left to crash" });
+    tracing::info!("the game's stop over a full pool of streamed memory is {}", if on { "stepped over (XIAOHU_NATIVE_STREAM_STOP_GUARD=0: not)" } else { "left to crash" });
+    title_faults(base);
     // An end the C library brings about (a library's own check that failed, an exception nobody took) passes every handler of crashes by.
     extern "C" fn aborted(_: i32) {
         let mut callers = [std::ptr::null_mut(); 40];

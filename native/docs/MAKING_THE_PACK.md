@@ -215,15 +215,16 @@ refuses the first (PC_RENDER.md, "When the driver's compiler crashes").
 
 ## Forms for NVIDIA's cards (version 7 there)
 
-Beside the usual forms, which stay as they are, an NVIDIA card's pack has four more. No other card's pack has them, and none is changed by them.
+Beside the usual forms, which stay as they are, an NVIDIA card's pack has these. No other card's pack has them, and none is changed by them.
 
 | form | what | binding data |
 |---|---|---|
 | 4 | a mesh or a pixel program that hands its 16-bit values on two in a number (`emit/pair_pack.rs`) | stands with form 0; here eight bytes, see below |
-| 5 | one of ours in the place of the translation (`shaders/nvidia`: the ground's plants, things on bones, leaves, the jobs of the rays, the march through fog) | its own |
+| 5 | one of ours in the place of the translation (`shaders/nvidia`: the ground's plants, things on bones, leaves, the jobs of the rays, the march through fog, the choice of the groups of triangles) | its own |
 | 6 | its build for a pair, before or behind a program of form 4 or another of ours | stands with form 5; here the same eight bytes, none for a leaf |
 | 7 | a wide build of one of ours: raw views out of a table over the whole heap, and reads that name their alignment | its own, with bit 8 of the flags |
 | 8 | the wide build of a form 6 | stands with form 7; here what form 6 has |
+| 9 to 12 | forms 5 to 8 of a build that asks the renderer for something (`near`, `vote` and `fewer` in `programs.txt`); taken by who wants that alone | as 5 to 8 |
 
 * `shaders/nvidia/programs.txt` lists the hand-written ones and what is built of each. They are compiled with the pack maker (`build_nvidia.rs`), as the others.
 * **Form 4** goes by the title's signature alone: which elements are 16-bit reals of two columns or more. So both programs of any pair the title compiled
@@ -234,6 +235,11 @@ Beside the usual forms, which stay as they are, an NVIDIA card's pack has four m
 * **Forms 5 to 7** stand in the translation with its views in the heap, as `shaders/replace` does. One is left out, with the reason in the list of what is missing,
   where the translation has the host's nought in another word than the source reads, binds less than it, or hands other values on.
 * The table over the heap is `t0, space4` without an end: one word of the root signature, only for programs that ask for it.
+
+**Version 9 there.** `a6a6702e5c2a8ba9`, `df4b2c7798c14c90`, `89a622617919c92a` and `fe660f2d6d57de76` have forms 9 to 12, which take a word of the
+renderer's in the place of the host's nought (their forms 5 to 8 are as they were), and so has `adc5c689b0552cc2`, for the share of a far plant's leaves, with its pixel programs; `3b471c122be79b3e` and `4fb416369fc50b6e` have a form 5; `2dc364df5d3278b8`, `940c2635dc1312f4` and
+`34fb51b8a0312e82` (the usual form) have a word more. Each word is 0 while its switch is off (`src/bindings.rs`, `render/plan.rs`), and then all of them do what
+they did. Every other usual form is taken from the file before.
 
 ## What was measured (2026-12-23, for `nvidia-32`)
 

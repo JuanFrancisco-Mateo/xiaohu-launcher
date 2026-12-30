@@ -319,6 +319,7 @@ static REQUEST: AtomicUsize = AtomicUsize::new(0);
 /// The engine's thread for drawing begins a frame. (Called by [`super::reflex`], which takes the place of the function for that.)
 pub(crate) fn frame_begins() {
     static SINCE: Mutex<Option<(Choice, Instant)>> = Mutex::new(None);
+    super::dlss::sweep_fsr();
     let request = REQUEST.load(Relaxed);
     let Some(taken) = *held(&TAKEN) else { return };
     let (wish, mut since) = (asked(), held(&SINCE));

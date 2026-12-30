@@ -27,7 +27,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use xiaohu_native_input::{Asked, mnk, pad};
+use xiaohu_native_input::{Asked, OwnKey, mnk, own_keys, pad};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -225,14 +225,52 @@ fn closes(message: u32, wparam: usize, lparam: isize) -> bool {
     message == WM_SYSKEYDOWN && wparam == F4 && lparam & ALT != 0
 }
 
+/// `XIAOHU_NATIVE_REBIND_PANEL_KEYS=1` reads `show_menu`/`show_limits`/`show_stats`/`show_fps`/`show_panels` from `controls.ini` (OFF by default).
+/// Panel hotkey rebinding (sher1y, GPL-3.0).
+fn rebind_panel_keys() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_REBIND_PANEL_KEYS"))
+}
+
+fn active_own_keys(which: OwnKey) -> Vec<u8> {
+    if rebind_panel_keys() { own_keys(which) } else { which.usual().to_vec() }
+}
+
+/// The keys that open the menu now: those of `controls.ini`, or F10 when no key at all is set (so the menu cannot be lost).
+fn menu_keys() -> Vec<u8> {
+    menu_keys_for(active_own_keys(OwnKey::Menu))
+}
+
+fn menu_keys_for(mut keys: Vec<u8>) -> Vec<u8> {
+    if keys.is_empty() {
+        keys.push(0x79);
+    }
+    keys
+}
+
+/// Which of the panel hotkeys besides the menu `key` is, with the bindings the caller gives.
+fn own_key(key: usize, keys: impl Fn(OwnKey) -> Vec<u8>) -> Option<OwnKey> {
+    [OwnKey::Limits, OwnKey::Stats, OwnKey::Fps, OwnKey::Panels]
+        .into_iter()
+        .find(|&which| keys(which).iter().any(|&vk| usize::from(vk) == key))
+}
+
+/// Whether `vk` is a key that types in a text box: space, letters, digits, the number pad's and punctuation keys.
+fn typing_key(vk: u8) -> bool {
+    matches!(vk, 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+}
+
+fn own_key_for(key: usize, keys: impl Fn(OwnKey) -> Vec<u8>, typing: bool) -> Option<OwnKey> {
+    if typing && u8::try_from(key).is_ok_and(typing_key) { None } else { own_key(key, keys) }
+}
+
+fn keys_for_menu(keys: &[u8], typing: bool) -> Vec<u8> {
+    if !typing { return keys.to_vec(); }
+    keys.iter().copied().filter(|&vk| !typing_key(vk)).collect()
+}
+
 /// A message for the game's window. True: it was for a panel, and Windows has nothing more to do with it.
 pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
-    const F1: usize = 0x70;
-    const F2: usize = 0x71;
-    const F3: usize = 0x72;
-    const F4: usize = 0x73;
-    const F9: usize = 0x78;
-    const F10: usize = 0x79;
     const STILL_DOWN: isize = 1 << 30;
     const IN_THE_MAKING: usize = 0xE5;
     if THREAD.get().is_none() || closes(message, wparam, lparam) {
@@ -246,27 +284,33 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     let key = |down| tell(Event::Key { vk: which(wparam, lparam), down });
     // (While the menu waits for a key, any may be it.)
     let ours = !mnk::capturing_rebind();
+    let key_message = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP);
+    // (Not asked without the switch: this is the game's window's thread, and whoever paints the menu holds what the answer lies behind.)
+    let typing = key_message && rebind_panel_keys() && open() && f1::takes_text();
+    let menu = if key_message { menu_keys() } else { Vec::new() };
+    let is_menu = |k: usize| menu.iter().any(|&vk| usize::from(vk) == k) || is_menu_key(k);
+    let own = if key_message { own_key_for(wparam, active_own_keys, typing) } else { None };
     match message {
-        WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F2 => {
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && own == Some(OwnKey::Limits) => {
             if !again {
                 rows::turn_limits();
             }
             true
         }
         // (With Alt it closes the window, which is Windows' affair.)
-        WM_KEYDOWN if ours && wparam == F4 => {
+        WM_KEYDOWN if ours && own == Some(OwnKey::Fps) => {
             if !again {
                 rows::turn_fps_line();
             }
             true
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F9 => {
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && own == Some(OwnKey::Panels) => {
             if !again {
                 more_figures();
             }
             true
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F3 => {
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && own == Some(OwnKey::Stats) => {
             if !again {
                 FIGURES.store(overlay::shown_or_not(FIGURES.load(Relaxed)), Relaxed);
                 tell(Event::Changed);
@@ -279,17 +323,17 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN if open() || matches!(wparam, F1 | F10) || is_menu_key(wparam) => {
+        WM_KEYDOWN | WM_SYSKEYDOWN if open() || is_menu(wparam) => {
             if !again {
                 key(true);
             }
             true
         }
-        WM_KEYUP if wparam == F4 => {
+        WM_KEYUP if own == Some(OwnKey::Fps) => {
             key(false);
             true
         }
-        WM_KEYUP | WM_SYSKEYUP if open() || matches!(wparam, F1 | F2 | F3 | F9 | F10) || is_menu_key(wparam) => {
+        WM_KEYUP | WM_SYSKEYUP if open() || is_menu(wparam) || matches!(own, Some(OwnKey::Limits | OwnKey::Stats | OwnKey::Panels)) => {
             key(false);
             true
         }
@@ -356,8 +400,12 @@ fn which(wparam: usize, lparam: isize) -> u8 {
 
 /// What the menu is asked by the keys that are held, as Xiaohu Native has them.
 fn wanted(keys: &[u8]) -> u32 {
+    wanted_with(&menu_keys(), keys)
+}
+
+fn wanted_with(menu: &[u8], keys: &[u8]) -> u32 {
     let of = |&vk: &u8| match vk {
-        0x70 | 0x79 => f1::TOGGLE,
+        vk if menu.contains(&vk) => f1::TOGGLE,
         key if is_menu_key(key.into()) => f1::TOGGLE,
         0x26 => f1::UP,
         0x28 => f1::DOWN,
@@ -607,14 +655,15 @@ impl Panels {
     /// Nothing of ours is open: from here on [`message`] says of these keys alone when they go up. (The Esc that closed the achievements' page counted as
     /// held for good: the next one did not close the menu, and a key to be bound was waited for in vain.)
     fn let_go(&mut self) {
-        self.keys.retain(|&vk| matches!(vk, 0x70..=0x73 | 0x78 | 0x79) || is_menu_key(vk.into()));
+        let menu = menu_keys();
+        self.keys.retain(|&vk| menu.contains(&vk) || own_key(vk.into(), active_own_keys).is_some() || is_menu_key(vk.into()));
     }
 
     /// The menu gets what is held, and does what comes of it.
     fn ask_menu(&mut self, by_pad: bool) {
         let pads = xiaohu_native_input::pads_now();
         // (The combination of buttons for it never comes here: `xiaohu_native_input` hears it, and keeps it from everyone else.)
-        let held = wanted(&self.keys) | wanted_of_pad(&pads) | if by_pad { f1::TOGGLE } else { 0 };
+        let held = wanted(&keys_for_menu(&self.keys, rebind_panel_keys() && f1::takes_text())) | wanted_of_pad(&pads) | if by_pad { f1::TOGGLE } else { 0 };
         let new = pads.buttons & !self.pad;
         self.pad = pads.buttons;
         if !self.keys.is_empty() || new != 0 || by_pad {
@@ -704,6 +753,29 @@ mod tests {
         let mut done = false;
         assert!(survives(|| done = true) && done);
         assert!(!survives(|| panic!("the test's own: a panel broke")));
+    }
+
+    #[test]
+    fn chosen_panel_keys_work_and_text_boxes_keep_letters() {
+        let said = |which| match which {
+            OwnKey::Limits => vec![0x78],
+            OwnKey::Stats => vec![0x75],
+            OwnKey::Fps => vec![0x76],
+            OwnKey::Panels => vec![0x77],
+            OwnKey::Menu => vec![0x70],
+        };
+        assert_eq!(
+            [0x78, 0x75, 0x76, 0x77, 0x70].map(|key| own_key(key, said)),
+            [Some(OwnKey::Limits), Some(OwnKey::Stats), Some(OwnKey::Fps), Some(OwnKey::Panels), None]
+        );
+        assert_eq!(menu_keys_for(vec![]), vec![0x79], "no key at all: F10 stays the way in");
+        assert_eq!(wanted_with(&[0x78], &[0x78]), f1::TOGGLE);
+        assert_eq!(wanted_with(&[0x78], &[0x70]), 0);
+        let letter = |which| if which == OwnKey::Fps { vec![b'P'] } else { Vec::new() };
+        assert_eq!(own_key_for(b'P' as usize, letter, true), None);
+        assert_eq!(own_key_for(0x71, |_| vec![0x71], true), Some(OwnKey::Limits));
+        assert_eq!(wanted_with(&[b'P'], &keys_for_menu(&[b'P'], true)), 0);
+        assert_eq!(wanted_with(&[b'P'], &keys_for_menu(&[b'P'], false)), f1::TOGGLE);
     }
 
     #[test]

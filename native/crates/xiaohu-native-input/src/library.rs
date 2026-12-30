@@ -301,6 +301,13 @@ pub(crate) unsafe fn look_for_controls(base: usize) {
     }
 }
 
+/// Yields keyboard, mouse, and button prompt ownership to a mod that will load from `mods/`.
+pub(crate) fn yield_to_mod() {
+    if !CONTROLS.swap(true, Relaxed) {
+        tracing::info!("input: a controls mod in mods/ is enabled: TrueKeys and Xiaohu Native's own controls stay off");
+    }
+}
+
 /// Whether the keyboard, the mouse and the button pictures are a mod's.
 pub(crate) fn controls_are_a_mods() -> bool {
     CONTROLS.load(Relaxed) || somebody_elses()

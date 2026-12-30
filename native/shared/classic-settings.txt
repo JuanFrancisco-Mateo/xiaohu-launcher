@@ -170,6 +170,7 @@ fg_by_load | classic | fg_by_load XIAOHU_FG_AUTO VICTORY_FG_AUTO | | |
 fg_room | mapped | fg_room XIAOHU_FG_ROOM VICTORY_FG_ROOM | menu fg_room | @01 |
 # (Only in Native: Classic does not read it.)
 fps60 | mapped | fps60 XIAOHU_FPS60 VICTORY_FPS60 | menu fps60 | @01 |
+display_monitor | mapped | display_monitor XIAOHU_NATIVE_DISPLAY XIAOHU_DISPLAY | menu monitor | auto,0=default;1=#1;2=#2;3=#3;4=#4 |
 adaptive_frame | mapped | adaptive_frame XIAOHU_BRAIN VICTORY_BRAIN | set quicker_controls | @switch |
 # (Native has it too, `neural_forecast`, but nobody's Classic turns it on there before it was measured.)
 neural_forecast | classic | neural_forecast XIAOHU_BRAIN_NEURAL VICTORY_BRAIN_NEURAL | | |

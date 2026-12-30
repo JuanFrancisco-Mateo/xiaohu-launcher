@@ -13,7 +13,7 @@ use super::memory::PAGE;
 pub(super) const KINDS: usize = 10;
 /// Textures. The engine takes 200 MiB off their budget before it compares, and makes them no larger while less than 50 are left.
 pub(super) const TEXTURES: usize = 0;
-const TEXTURES_LEFT: u64 = 250 << 20;
+pub(super) const TEXTURES_LEFT: u64 = 250 << 20;
 /// From this kind's budget the engine also works out the size of something else: it stays what it was at the start.
 const FIXED: usize = 2;
 /// So many steps lead from the least to the most.
@@ -46,7 +46,41 @@ const RECOVER_CALM: u32 = 120;
 
 /// A budget of the engine's for one kind, when it is to aim for `target` instead of the `pool` it has.
 pub(super) fn lowered(share: u64, target: u64, pool: u64) -> u64 {
+    lowered_with(share, target, pool, false)
+}
+
+/// Small streaming categories (<= 16 MiB: UI/Scaleform/phone/menu/script assets) stay unshrunk when
+/// `XIAOHU_NATIVE_KEEP_SMALL_STREAMS=1` and the target budget is at least [`SMALL_KEEP_MIN_TARGET`]
+/// (from upstream PR #1022, beTheOne, GPL-3.0-or-later).
+const SMALL_CATEGORY: u64 = 16 << 20;
+const SMALL_KEEP_MIN_TARGET: u64 = 1024 << 20;
+
+fn keep_small_streams_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_KEEP_SMALL_STREAMS");
+        if on {
+            tracing::info!("streamed memory: keeping <=16 MiB UI/menu categories unshrunk (XIAOHU_NATIVE_KEEP_SMALL_STREAMS=1)");
+        }
+        on
+    })
+}
+
+pub(super) fn lowered_with(share: u64, target: u64, pool: u64, keep_small: bool) -> u64 {
+    if share == 0 || pool == 0 {
+        return 0;
+    }
+    if keep_small && share <= SMALL_CATEGORY && target >= SMALL_KEEP_MIN_TARGET {
+        return share & !(PAGE as u64 - 1);
+    }
     ((u128::from(share) * u128::from(target) / u128::from(pool)) as u64) & !(PAGE as u64 - 1)
+}
+
+fn lowered_fraction(share: u64, num: u64, den: u64, keep_small: bool) -> u64 {
+    if keep_small && share <= SMALL_CATEGORY {
+        return share & !(PAGE as u64 - 1);
+    }
+    lowered(share, num, den)
 }
 
 fn emergency_floor_on() -> bool {
@@ -102,9 +136,10 @@ pub(super) struct Aim {
 impl Aim {
     /// `most`: the engine's own; `small_card`: whether the physical card has less than 10 GiB.
     pub(super) fn new(most: [u64; KINDS], target: u64, pool: u64, small_card: bool) -> Aim {
-        let least = most.map(|share| lowered(share, target.min(pool), pool));
+        let keep_small = keep_small_streams_on();
+        let least = most.map(|share| lowered_with(share, target.min(pool), pool, keep_small));
         let tight = ((u128::from(target) * 55 / 100) as u64).max(EMERGENCY_MIN_TARGET).min(target).min(pool);
-        let mut emergency = most.map(|share| lowered(share, tight, pool));
+        let mut emergency = most.map(|share| lowered_with(share, tight, pool, keep_small));
         emergency[TEXTURES] = emergency[TEXTURES].max(TEXTURES_EMERGENCY_MIN.min(least[TEXTURES]));
         emergency[FIXED] = least[FIXED];
         Aim {
@@ -127,8 +162,9 @@ impl Aim {
 
     /// Of a card with room for all of them: they begin at the most.
     pub(super) fn falling(most: [u64; KINDS]) -> Aim {
-        let least = most.map(|share| lowered(share, LEAST, 8));
-        let mut deep_least = most.map(|share| lowered(share, DEEP_LEAST, 8));
+        let keep_small = keep_small_streams_on();
+        let least = most.map(|share| lowered_fraction(share, LEAST, 8, keep_small));
+        let mut deep_least = most.map(|share| lowered_fraction(share, DEEP_LEAST, 8, keep_small));
         deep_least[TEXTURES] = deep_least[TEXTURES].max(TEXTURES_FLOOR.min(least[TEXTURES]));
         let deep = crate::render::soft_headroom();
         Aim {
@@ -581,5 +617,28 @@ mod tests {
             assert!(!card8.step([0; KINDS], Some(RECOVER_ROOM), Some(RECOVER_ROOM), Some(RECOVER_ROOM), true, true));
         }
         assert_eq!(card8.now, begin);
+    }
+
+    #[test]
+    fn keep_small_streams_preserves_ui_categories_above_one_gib_target() {
+        let own_pool = 3991 * MIB;
+        let series_s = [1249, 250, 144, 520, 16, 8, 16, 1, 0, 80];
+        // Off: small categories shrink proportionally as before.
+        assert!(lowered_with(16 * MIB, 2048 * MIB, own_pool, false) < 16 * MIB);
+        assert!(lowered_with(1 * MIB, 2048 * MIB, own_pool, false) < 1 * MIB);
+        // On at 2048 MiB: large categories scale down while <= 16 MiB UI/menu categories stay unshrunk.
+        let scaled: Vec<u64> = series_s
+            .iter()
+            .map(|&m| lowered_with(m * MIB, 2048 * MIB, own_pool, true))
+            .collect();
+        assert!(scaled[0] < 1249 * MIB && scaled[0] > 600 * MIB);
+        assert!(scaled[9] < 80 * MIB && scaled[9] > 40 * MIB);
+        assert_eq!((scaled[4], scaled[5], scaled[6], scaled[7], scaled[8]), (16 * MIB, 8 * MIB, 16 * MIB, 1 * MIB, 0));
+        // Below 1024 MiB target, even small categories scale down.
+        assert!(lowered_with(16 * MIB, 768 * MIB, own_pool, true) < 16 * MIB);
+        assert_eq!(lowered_with(16 * MIB, 2048 * MIB, 0, true), 0);
+        // Fractional scaling (`Aim::falling`) preserves <= 16 MiB categories when enabled.
+        assert_eq!(lowered_fraction(16 * MIB, DEEP_LEAST, 8, true), 16 * MIB);
+        assert!(lowered_fraction(16 * MIB, DEEP_LEAST, 8, false) < 16 * MIB);
     }
 }

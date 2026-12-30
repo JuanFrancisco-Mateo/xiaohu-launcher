@@ -46,6 +46,24 @@ const UNSENT: Duration = Duration::from_millis(20);
 /// How long [`Submission::make_ready`] leaves the driver alone that refused it a list.
 const REFUSED: Duration = Duration::from_millis(100);
 
+#[cfg(test)]
+thread_local! {
+    /// [`spares_waits`] on this thread.
+    static TEST_SPARES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `XIAOHU_NATIVE_PC_WAITS_SPARED=1` (off until it is measured): a queue is not told to wait for a word whose value it is behind already, because the word says it by
+/// now, or because the same queue wrote it or waited for it before. Each such wait costs a call and cuts the lists around it apart.
+/// (Whose idea it is: CREDITS.md. Of its four cases these are the three that need no reckoning of what other queues are behind.)
+fn spares_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if TEST_SPARES.get() {
+        return true;
+    }
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_WAITS_SPARED"))
+}
+
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -60,6 +78,8 @@ pub(crate) enum Order {
     Write { address: u64, value: u64 },
     /// The same for a word nobody waits for: it may be late.
     Note { address: u64, value: u32 },
+    /// The list of ours with this number went on over this place, where the engine closed its own. It runs later.
+    Over(u64),
 }
 
 /// The most a thread sleeps on a word before it looks again by itself (milliseconds): should nobody wake it, that costs a moment and not the game.
@@ -174,6 +194,8 @@ struct Going {
     ran: Vec<(usize, Vec<u64>, Vec<u32>)>,
     notes: Vec<(u64, u32)>,
     signalled: u64,
+    /// The list that went on over a place of the engine's and has not run yet ([`Order::Over`]).
+    over: Option<u64>,
 }
 
 /// What happens when a queue has come to signal `n`.
@@ -213,6 +235,10 @@ pub(crate) struct Counts {
     /// Lists that were begun anew when somebody wanted one, not ahead of that, and the microseconds that took.
     unready: AtomicU64,
     waited: AtomicU64,
+    /// Places a list of ours went on over; words between the queues or ends of a batch, and lists of others, that stood between such a place and the one where it ran.
+    over: AtomicU64,
+    between: AtomicU64,
+    others: AtomicU64,
 }
 
 /// See the module.
@@ -314,7 +340,16 @@ impl Submission {
                     };
                     match open.list.cast::<ID3D12CommandList>() {
                         Ok(list) if kind == card.kind => {
+                            let over = g.over;
+                            if over == Some(open.name) {
+                                g.over = None;
+                            } else if over.is_some() {
+                                self.counts.others.fetch_add(1, Relaxed);
+                                super::hooks::lists_part_again();
+                            }
                             super::listing::ran(open.name, which);
+                            super::rays::ran(open.name);
+                            super::handed::over(open.name);
                             super::neural::ran(open.name);
                             super::generate::ran(open.name);
                             labels::went("run", which, open.name, 0);
@@ -329,17 +364,44 @@ impl Submission {
                     }
                 }
                 Order::Wait { address, value } => {
+                    // (Asked in front of the flush: without a wait the lists on both sides of it go out in one call.)
+                    if spares_waits() && self.signals.is_behind(which, address, value) {
+                        labels::went("is behind", which, address, value);
+                        continue;
+                    }
+                    self.stands_between(&mut g);
                     self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
                     self.signals.wait(&card.queue, address, value);
+                    self.signals.comes_behind(which, address, value);
                 }
                 Order::Write { address, value } => {
+                    self.stands_between(&mut g);
                     self.flush(which, &mut g);
                     labels::went("writes", which, address, value);
                     self.signals.write(&card.queue, address, value);
+                    self.signals.comes_behind(which, address, value);
                 }
                 Order::Note { address, value } => g.notes.push((address, value)),
+                Order::Over(name) => {
+                    self.counts.over.fetch_add(1, Relaxed);
+                    // (Another's place before the first one ran: that is somebody else's list between, too.)
+                    if g.over.replace(name).is_some_and(|before| before != name) {
+                        self.counts.others.fetch_add(1, Relaxed);
+                        super::hooks::lists_part_again();
+                    }
+                }
             }
+        }
+    }
+
+    /// A word between the queues is next, or the end of a batch, which the processor goes by. If a list of ours went on over a place in front of it and has not run
+    /// yet, what it had in it by then comes too late for whoever waits for that: the next ones end there again. (By the engine's own code none stands there:
+    /// `hooks.rs`, `lists_go_on`.)
+    fn stands_between(&self, g: &mut Going) {
+        if g.over.take().is_some() {
+            self.counts.between.fetch_add(1, Relaxed);
+            super::hooks::lists_part_again();
         }
     }
 
@@ -376,6 +438,7 @@ impl Submission {
     pub(crate) fn signal(&self, which: usize, word: &Arc<Word>, value: u64) {
         let card = &self.cards[which];
         let mut g = lock(&card.going);
+        self.stands_between(&mut g);
         self.flush(which, &mut g);
         g.signalled += 1;
         let n = g.signalled;
@@ -596,8 +659,7 @@ impl Submission {
     /// A list of ours that will not run.
     fn lost(&self, open: Open, how: &AtomicU64) {
         how.fetch_add(1, Relaxed);
-        super::rings::wasted(open.number);
-        self.give_back(open.number);
+        self.waste(open);
     }
 
     /// What the engine's list had in it when it began anew.
@@ -614,7 +676,7 @@ impl Submission {
         let n = |v: &AtomicU64| v.load(Relaxed);
         let all = |v: &[AtomicU64]| v.iter().map(|v| n(v).to_string()).collect::<Vec<_>>().join("+");
         let (open, oldest) = lock(&self.pairs).iter().filter(|p| p.begun).fold((0, Duration::ZERO), |(n, o), p| (n + 1, o.max(p.since.elapsed())));
-        format!(
+        let said = format!(
             "lists: {} run in {} calls, on the graphics queue and the four compute queues; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
@@ -635,6 +697,15 @@ impl Submission {
             self.signals.line(),
             all(&WAITS),
             n(&SLEPT) as f64 / 1000.0,
+        );
+        if n(&c.over) == 0 {
+            return said;
+        }
+        format!(
+            "{said}; ours went on over {} places where the engine closed its own, and there stood {} words or ends of a batch and {} lists of others (0 and 0 are right)",
+            n(&c.over),
+            n(&c.between),
+            n(&c.others),
         )
     }
 }
@@ -687,7 +758,15 @@ impl Lists for Submission {
         }
     }
 
+    fn over(&self, token: usize, name: u64) {
+        // SAFETY: the list a context of the engine's has open.
+        if let Some(list) = unsafe { objects::List::at(token) } {
+            list.put(Order::Over(name));
+        }
+    }
+
     fn waste(&self, open: Open) {
+        super::handed::lost(open.name);
         super::rings::wasted(open.number);
         self.give_back(open.number);
     }
@@ -735,6 +814,16 @@ struct Signal {
     /// Whether somebody signals the fence as the word is written: a queue, or [`Signals::told`].
     followed: bool,
     last: u64,
+    /// The highest value each queue is surely behind: it wrote it or waited for it.
+    behind: [u64; QUEUES],
+    /// Less was written than was there. Its values say nothing about what came first any more.
+    fell: bool,
+}
+
+impl Signal {
+    fn new(fence: ID3D12Fence) -> Signal {
+        Signal { fence, followed: false, last: 0, behind: [0; QUEUES], fell: false }
+    }
 }
 
 /// A word and its fence that do not say the same yet.
@@ -756,6 +845,8 @@ struct Signals {
     waits: AtomicU64,
     writes: AtomicU64,
     told: AtomicU64,
+    /// Waits that were left out ([`spares_waits`]).
+    spared: AtomicU64,
     /// Waits for words nobody was seen to write; writes of less than was there; words whose memory was gone.
     strange: AtomicU64,
     fell: AtomicU64,
@@ -775,6 +866,7 @@ impl Signals {
             waits: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             told: AtomicU64::new(0),
+            spared: AtomicU64::new(0),
             strange: AtomicU64::new(0),
             fell: AtomicU64::new(0),
             gone: AtomicU64::new(0),
@@ -797,6 +889,7 @@ impl Signals {
                 }
                 if value < s.last {
                     self.fell.fetch_add(1, Relaxed);
+                    s.fell = true;
                 }
                 s.last = value;
                 if !std::mem::replace(&mut s.followed, true) {
@@ -812,7 +905,7 @@ impl Signals {
             std::collections::hash_map::Entry::Vacant(e) => {
                 // SAFETY: a plain creation. (If it fails the device is gone, and the next call says it.)
                 match unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
-                    Ok(fence) => return update(e.insert(Signal { fence, followed: false, last: 0 }), false),
+                    Ok(fence) => return update(e.insert(Signal::new(fence)), false),
                     Err(_) if !Self::retries_fence() => return None,
                     Err(why) if why.code() != windows::Win32::Foundation::E_OUTOFMEMORY => {
                         tracing::error!("PC renderer: no fence for word {address:#x}: {why}");
@@ -832,7 +925,7 @@ impl Signals {
             }
         };
         let mut all = lock(&self.all);
-        let s = all.entry(address).or_insert(Signal { fence: made, followed: false, last: 0 });
+        let s = all.entry(address).or_insert_with(|| Signal::new(made));
         update(s, true)
     }
 
@@ -856,6 +949,26 @@ impl Signals {
         if !followed && !there {
             self.strange.fetch_add(1, Relaxed);
             self.is_late(Late { address, value, fence, by_card: false });
+        }
+    }
+
+    /// Whether what queue `which` is given from here on runs behind `value` of the word without a wait, too.
+    fn is_behind(&self, which: usize, address: u64, value: u64) -> bool {
+        let all = lock(&self.all);
+        let Some(s) = all.get(&address).filter(|s| !s.fell) else { return false };
+        // SAFETY: a plain query. (Of a device that is gone it says all ones.)
+        let there = || matches!(unsafe { s.fence.GetCompletedValue() }, now if now >= value && now != u64::MAX);
+        let is = s.behind[which] >= value || there();
+        self.spared.fetch_add(is.into(), Relaxed);
+        is
+    }
+
+    /// Queue `which` wrote the word or was told to wait for it.
+    fn comes_behind(&self, which: usize, address: u64, value: u64) {
+        if spares_waits()
+            && let Some(s) = lock(&self.all).get_mut(&address)
+        {
+            s.behind[which] = s.behind[which].max(value);
         }
     }
 
@@ -916,7 +1029,7 @@ impl Signals {
         let n = |v: &AtomicU64| v.load(Relaxed);
         format!(
             "{} words between the queues: {} waits, {} writes of the card's, {} of the processor's; {} waits for one nobody was seen to write, {} \
-             writes of less than was there, {} words whose memory was gone",
+             writes of less than was there, {} words whose memory was gone{}",
             lock(&self.all).len(),
             n(&self.waits),
             n(&self.writes),
@@ -924,6 +1037,7 @@ impl Signals {
             n(&self.strange),
             n(&self.fell),
             n(&self.gone),
+            if spares_waits() { format!("; {} waits spared", n(&self.spared)) } else { String::new() },
         )
     }
 }

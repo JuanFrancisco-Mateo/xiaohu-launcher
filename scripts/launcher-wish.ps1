@@ -91,7 +91,7 @@ $WishEnglish = @{
     p_weak          = 'simpler things at a distance'
     picture         = 'Better picture'
     pro             = 'Like a PS5 Pro'
-    pro_said        = 'Chosen for Native: Series X with ray tracing, and up to as many pixels as a PS5 Pro draws, as far as your card can.'
+    pro_said        = 'Chosen for Native: Series X with ray tracing, finer light and reflections, and up to as many pixels as a PS5 Pro draws, as far as your card can.'
     pro_why         = 'Not quite the same: the ray-traced sun shadows of that console stay off. What you have set in Settings or in the F1 menu stays.'
     skip            = 'Skip'
     slow            = 'Too slow'
@@ -334,7 +334,15 @@ function Get-ProPlan([string]$Name, [int64]$CardMB, [int]$W = 0, [int]$H = 0) {
     if ($W -gt 0 -and $H -gt 0) { if ($W * 9 -gt $H * 16) { $wide = $high * $W / $H } else { $high = $wide * $H / $W } }
     $scale = 'performance'
     foreach ($s in @('native', 1.0), @('ultra quality', 0.77), @('quality', (2.0 / 3.0)), @('balanced', 0.58)) { if ($wide * $high * $s[1] * $s[1] -le $most) { $scale = $s[0]; break } }
-    return @{ Size = $(if ($four) { '3840x2160' } else { '2560x1440' }); Scale = $scale }
+    # What it raises above Series X's own, which has light at medium, reflections at low and the rays' structures at high (its shadows of the sun and of lamps
+    # are at high by themselves). The structures take 200 MB more of the card's memory: only for the cards that draw the most. (picture.rs: FINER, STRUCTURES.)
+    $finer = 'global_illumination_quality=high;reflection_quality=high' + $(if ($most -ge 2.8e6) { ';bvh_quality=ultra' })
+    return @{ Size = $(if ($four) { '3840x2160' } else { '2560x1440' }); Scale = $scale; Finer = $finer }
+}
+# The Play page's line with these rows behind it, where rays are on. (What the player chose in either menu goes before all of the line.)
+function Add-ProRows([string]$Line, $Plan) {
+    if ($Plan -and $Plan.Finer -and ";$Line;" -like '*;ray_tracing=on;*') { return "$Line;$($Plan.Finer)" }
+    return $Line
 }
 # Its mode: Series X at 1440p, with generated frames where the card has the memory for them and the screen the refreshes.
 function Get-ProMode($Pc) { if ($Pc.CardMB -ge 15360 -and $Pc.Fg -and -not $Pc.FgHeld -and -not $Pc.SlowScreen) { '1' } else { '2' } }

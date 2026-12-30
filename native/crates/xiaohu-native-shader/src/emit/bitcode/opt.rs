@@ -150,6 +150,7 @@ mod guards;
 mod lean;
 mod more;
 mod nests;
+mod people;
 mod place;
 mod tails;
 

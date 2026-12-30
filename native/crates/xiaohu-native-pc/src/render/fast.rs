@@ -1,6 +1,20 @@
 //! Maps by numbers of our own or addresses, looked at for every draw: nobody picks such keys to make them collide, so they need no more than
 //! a multiplication. (The standard library's way took 3 % of the recording threads.)
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
+
+/// `XIAOHU_NATIVE_PC_DRAW_FAST=1` (off by default): enables lock-free state-record lookup,
+/// branchless root-table slot lookup, and 4-word folded view-row hashing across recording threads.
+pub(crate) fn draw_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_DRAW_FAST");
+        if on {
+            tracing::info!("PC renderer: draw-prep CPU fast path is ON (XIAOHU_NATIVE_PC_DRAW_FAST=1)");
+        }
+        on
+    })
+}
 
 pub(crate) type Map<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Sum>>;
 
@@ -81,13 +95,57 @@ impl Rows {
         self.all.extend_from_slice(row);
     }
 
+    #[inline]
     fn sum(row: &[u32]) -> u64 {
+        if draw_fast() {
+            return Self::folded_sum(row);
+        }
         let mut sum = Sum::default();
         sum.add(row.len() as u64);
         let (pairs, last) = row.as_chunks::<2>();
         pairs.iter().for_each(|&[a, b]| sum.add(u64::from(a) | u64::from(b) << 32));
         last.iter().for_each(|&a| sum.add(a.into()));
         sum.finish()
+    }
+
+    /// Four numbers with one 128-bit multiplication: a row of 15 views is looked up for every other draw.
+    #[inline]
+    fn folded_sum(row: &[u32]) -> u64 {
+        const OTHER: u64 = 0x1319_8a2e_0370_7345;
+        let two = |a: u32, b: u32| u64::from(a) | u64::from(b) << 32;
+        let folded = |a: u64, b: u64| {
+            let product = u128::from(a) * u128::from(b);
+            product as u64 ^ (product >> 64) as u64
+        };
+        let mut sum = Sum::default().0 ^ row.len() as u64;
+        let (fours, rest) = row.as_chunks::<4>();
+        for &[a, b, c, d] in fours {
+            sum = folded(sum ^ two(a, b), OTHER ^ two(c, d));
+        }
+        let mut last = [0; 4];
+        last[..rest.len()].copy_from_slice(rest);
+        // (Once more, for the places are taken from its low bits.)
+        folded(folded(sum ^ two(last[0], last[1]), OTHER ^ two(last[2], last[3])), 0x9e37_79b9_7f4a_7c15)
+    }
+}
+
+#[cfg(test)]
+mod draw_fast_tests {
+    use super::*;
+
+    #[test]
+    fn draw_fast_is_off_by_default_and_folded_sum_distinguishes_rows() {
+        if std::env::var_os("XIAOHU_NATIVE_PC_DRAW_FAST").is_none() {
+            assert!(!draw_fast());
+        }
+        let a = Rows::folded_sum(&[1, 2, 3, 4, 5]);
+        let b = Rows::folded_sum(&[1, 2, 3, 4, 6]);
+        let c = Rows::folded_sum(&[1, 2, 3, 4]);
+        let d = Rows::folded_sum(&[]);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(c, d);
+        assert_eq!(a, Rows::folded_sum(&[1, 2, 3, 4, 5]));
     }
 }
 

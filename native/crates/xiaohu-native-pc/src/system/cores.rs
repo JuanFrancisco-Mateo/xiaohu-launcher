@@ -107,6 +107,28 @@ fn pieces() -> Option<&'static Pieces> {
     PIECES.get_or_init(|| if crate::panels::on_wine() { None } else { best(&processors(), &caches()) }).as_ref()
 }
 
+/// No processor.
+pub(crate) const NOBODY: u8 = u8::MAX;
+
+/// Of each of the first 64 processors the other one of its core; [`NOBODY`] where a core has one thread, or more than two, or Windows does not say.
+pub(crate) fn beside() -> [u8; 64] {
+    if crate::panels::on_wine() { [NOBODY; 64] } else { beside_of(&processors()) }
+}
+
+fn beside_of(all: &[One]) -> [u8; 64] {
+    let mut beside = [NOBODY; 64];
+    let mut cores: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
+    for one in all.iter().filter(|one| one.group == 0 && one.number < 64) {
+        cores.entry(one.core).or_default().push(one.number);
+    }
+    for of in cores.values() {
+        if let &[one, other] = &of[..] {
+            (beside[usize::from(one)], beside[usize::from(other)]) = (other, one);
+        }
+    }
+    beside
+}
+
 /// Whether this processor has pieces to choose from.
 pub(crate) fn there() -> bool {
     pieces().is_some()
@@ -243,6 +265,17 @@ mod tests {
         assert_eq!(numbers(8, 2, &[32, 96]), Some((16, 16)));
         assert_eq!(numbers(6, 2, &[32, 32]), Some((0, 12)));
         assert_eq!(numbers(8, 1, &[32, 32]), Some((0, 8)));
+    }
+
+    #[test]
+    fn each_processor_of_a_core_of_two_stands_beside_the_other() {
+        let (mut all, _) = made(4, 2, &[32]);
+        // Two slow cores of one thread each behind them.
+        all.extend((8..10).map(|n| One { id: 256 + n, group: 0, number: n as u8, core: n as u8, cache: 0 }));
+        let there = beside_of(&all);
+        assert_eq!(there[..10], [1, 0, 3, 2, 5, 4, 7, 6, NOBODY, NOBODY]);
+        assert!(there[10..].iter().all(|&at| at == NOBODY));
+        assert_eq!(beside_of(&[]), [NOBODY; 64]);
     }
 
     #[test]

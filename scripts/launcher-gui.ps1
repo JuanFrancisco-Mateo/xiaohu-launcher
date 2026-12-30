@@ -560,6 +560,11 @@ function Save-GameIniChoices($Choices) {
         try { if ((Clear-NativeSixtyKept (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo)) -eq 'plays') { $sixty = ' (Native is running: what its F1 menu says of 60 fps still counts there.)' } }
         catch { $sixty = " (What Native's F1 menu says of 60 fps could not be changed: $($_.Exception.Message))" }
     }
+    # The other rows as well, while Native is the engine: what its F1 menu kept of a row comes first there, and a change here would be saved and do nothing.
+    if ($script:Engine -eq 'native' -and -not $sixty -and $Choices.Count -and $script:NativeScriptReady -and -not ($SelfTest -or $Snapshot -or $script:ReadOnlyMode)) {
+        try { if ((Clear-NativeKeptRows (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo) $repo $Choices ([bool]($script:Readings -and $script:Readings.NativeRadeon))) -eq 'plays') { $sixty = ' (Native is running: what its F1 menu says of this still counts there. Close it and choose again.)' } }
+        catch { $sixty = " (What Native's F1 menu says of this could not be changed: $($_.Exception.Message))" }
+    }
     try { $null = Set-GameIniChoices (Get-WindowGameIni) $Choices; return $sixty }
     catch { return "$sixty (The game's settings.ini could not be changed: $($_.Exception.Message))" }
 }
@@ -600,11 +605,19 @@ function Read-LauncherIni([string]$Dir) {
         if (Test-Path -LiteralPath $p) {
             foreach ($l in [IO.File]::ReadAllLines($p)) { if ($l -match '^\s*([A-Za-z0-9_]+)\s*=(.*)$') { $h[$Matches[1].ToLowerInvariant()] = $Matches[2].Trim() } }
         }
-    } catch { }
+    } catch { $h['?unread'] = '1' }   # (no name a line can have; for Write-LauncherIni)
     return $h
 }
 function Write-LauncherIni([string]$Dir, [hashtable]$H) {
     if ($script:ReadOnlyMode) { throw 'refusing to write launcher.ini in read-only snapshot mode' }
+    # Another program held the file while it was read, and the table came back empty: written like that, every other choice in it would be
+    # gone. It is read again, for as long as the write itself waits, and what changed is laid over it.
+    if ($H.ContainsKey('?unread')) {
+        foreach ($ms in 0, 2, 4, 8, 16, 32) { Start-Sleep -Milliseconds $ms; $whole = Read-LauncherIni $Dir; if (-not $whole.ContainsKey('?unread')) { break } }
+        if ($whole.ContainsKey('?unread')) { [void][IO.File]::ReadAllLines((Join-Path $Dir $IniName)); throw "$IniName could not be read and was left as it is." }   # (Windows' own reason first)
+        foreach ($k in @($H.Keys)) { if ($k -ne '?unread') { $whole[$k] = $H[$k] } }
+        $H = $whole
+    }
     $lines = @("# Xiaohu-Launcher.cmd's own choices. The game does not read this file; victory-settings.txt is the game's.")
     foreach ($k in ($H.Keys | Sort-Object)) { $lines += "$k=$($H[$k])" }
     Write-AtomicUtf8File (Join-Path $Dir $IniName) (($lines -join "`r`n") + "`r`n")
@@ -727,6 +740,36 @@ function Set-SavedAccent([string]$Dir, [string]$Choice) {
     $h[$AccentIniKey] = Resolve-Accent $Choice
     Write-LauncherIni $Dir $h
     return $h
+}
+
+# A shortcut "Xiaohu Launcher" with our icon in $Folder, for a click on the page Help and never by itself. One that is there already is made
+# anew. It leads to Xiaohu-Launcher.cmd: what that looks at before the launcher opens is looked at here too.
+# (Not by WScript.Shell, which takes no path with letters of another language. An empty shortcut, 80 bytes, is filled by Windows itself.)
+function New-LauncherShortcut([string]$Folder, [string]$Repo) {
+    if (-not $Folder -or -not [IO.Directory]::Exists($Folder)) { throw 'Windows does not say where that place is.' }
+    $target = Join-Path $Repo 'Xiaohu-Launcher.cmd'
+    if (-not [IO.File]::Exists($target)) { throw 'Xiaohu-Launcher.cmd is not in this folder.' }
+    $box = Join-Path ([IO.Path]::GetTempPath()) "xiaohu-shortcut-$([Guid]::NewGuid().ToString('N'))"
+    [void][IO.Directory]::CreateDirectory($box)
+    try {
+        $made = Join-Path $box 'new.lnk'
+        $bytes = New-Object byte[] 80
+        $bytes[0] = 0x4C
+        ([Guid]'00021401-0000-0000-C000-000000000046').ToByteArray().CopyTo($bytes, 4)
+        [IO.File]::WriteAllBytes($made, $bytes)
+        $link = (New-Object -ComObject Shell.Application).NameSpace($box).ParseName('new.lnk').GetLink
+        $link.Path = $target
+        $link.WorkingDirectory = $Repo
+        $link.Description = 'Xiaohu Launcher'
+        $icon = Join-Path $Repo 'assets\xiaohu.ico'
+        if ([IO.File]::Exists($icon)) { $link.SetIconLocation($icon, 0) }
+        $link.Save()
+        # (Read again before it is handed over.)
+        if ((New-Object -ComObject Shell.Application).NameSpace($box).ParseName('new.lnk').GetLink.Path -ine $target) { throw 'Windows did not take the path.' }
+        $at = Join-Path $Folder 'Xiaohu Launcher.lnk'
+        [IO.File]::Copy($made, $at, $true)
+        return $at
+    } finally { try { [IO.Directory]::Delete($box, $true) } catch { } }
 }
 
 # Loads a WPF ImageSource for Window.Icon from a .ico file without holding a file lock; returns $null silently if missing or unreadable.
@@ -2252,9 +2295,10 @@ function Get-ScaleDrawnSize([int]$Width, [int]$Height, [double]$Part, [bool]$Nat
 
 # Where the render scale ends, and the key of the text that says why: Series S has no room for more in Classic, "60 fps" holds it in Native,
 # and past 4096 pixels a side the game draws nothing.
-function Get-ScaleEnd([int]$Width, [int]$Height, [bool]$Native, [bool]$SeriesS, [bool]$Sixty) {
+# $SixtyEnd: the most "60 fps" has drawn on this card (Get-SixtyPercent).
+function Get-ScaleEnd([int]$Width, [int]$Height, [bool]$Native, [bool]$SeriesS, [bool]$Sixty, [int]$SixtyEnd = 58) {
     $lit = [int][Math]::Min(100, [Math]::Floor(409600 / [Math]::Max(1, [Math]::Max($Width, $Height))))
-    if ($Native -and $Sixty -and $lit -ge 58) { return @{ End = 58; Why = 'launcher.scale.fps60' } }
+    if ($Native -and $Sixty -and $lit -ge $SixtyEnd) { return @{ End = $SixtyEnd; Why = 'launcher.scale.fps60' } }
     if (-not $Native -and $SeriesS -and $lit -ge 77) { return @{ End = 77; Why = 'menu.scale.series_s' } }
     if ($lit -lt 100) { return @{ End = $lit; Why = 'menu.scale.wide' } }
     return @{ End = 100; Why = '' }
@@ -2265,7 +2309,8 @@ function Get-ScaleNote($Item, [string]$Id) {
     $w = $Item.Scale
     $n = Get-ScalePercent $Item.Slider $Id
     # (Series S starts with Quality where all of it is asked for, and with Ultra Quality where more than that is. What "60 fps" holds is held at a start.)
-    $part = if ($n -eq 100 -and $w.Why -eq 'menu.scale.series_s') { 2.0 / 3 } elseif ($n -gt 77 -and $w.Why -eq 'menu.scale.series_s') { 0.77 } elseif ($w.Why -eq 'launcher.scale.fps60') { [Math]::Min($n, 58) / 100.0 } elseif ($n -eq 67) { 2.0 / 3 } elseif ($n -eq 33) { 1.0 / 3 } else { $n / 100.0 }
+    if ($w.Why -eq 'launcher.scale.fps60') { $n = [Math]::Min($n, [int]$w.End) }
+    $part = if ($n -eq 100 -and $w.Why -eq 'menu.scale.series_s') { 2.0 / 3 } elseif ($n -gt 77 -and $w.Why -eq 'menu.scale.series_s') { 0.77 } elseif ($n -eq 67) { 2.0 / 3 } elseif ($n -eq 33) { 1.0 / 3 } else { $n / 100.0 }
     $drawn = Get-ScaleDrawnSize $w.Width $w.Height $part $w.Native
     $text = $w.Size.Replace('{0}', [string]$drawn[0]).Replace('{1}', [string]$drawn[1]).Replace('{2}', [string]$w.Width).Replace('{3}', [string]$w.Height)
     if ($w.WhyText) { $text = "$text $($w.WhyText)" }
@@ -2503,7 +2548,7 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
             $sid = [string]$s.id
             if ($notNvidia -and $sid -in @('reflex', 'dlss_preset', 'mfg_unlocker')) { continue }
             if ($isIntelGpu -and $sid -eq 'antilag2') { continue }
-            # (Measured on no other card so far. The program itself looks at the card too.)
+            # (For an RTX. The program itself looks at the card too.)
             if ($sid -eq 'fps60' -and $GpuName -and -not (Test-NativeSixtyCard $GpuName)) { continue }
             if (-not $isAmdGpu -and $sid -in @('radeon_fast', 'radeon_test')) { continue }
             if ($isGtx16 -and $sid -in @('dlss_preset', 'mfg_unlocker', 'ray_tracing', 'dlss_rr_shadows', 'steady_shadows', 'indoor_light', 'reflection_rays')) { continue }
@@ -2551,6 +2596,8 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
                 -not "$(if ($script:GameIniRows) { $script:GameIniRows[$sid] })".Trim()) { $curInfo.ValueId = 'on' }
             # (What F1 kept of it goes before the line here, so the row says what the next start does.)
             if ($isNativeEngine -and $sid -eq 'fps60' -and (Get-Command Get-SixtyKept -ErrorAction SilentlyContinue) -and (Get-SixtyKept)) { $curInfo.ValueId = if (Get-SixtyOn) { 'on' } else { 'off' } }
+            # (So does all else F1 kept in Native's own files.)
+            if ($isNativeEngine -and $sid -ne 'fps60' -and -not $curInfo.FromLegacyIni -and $script:NativeOwnWords -and $script:NativeOwnWords.ContainsKey($sid)) { $ownId = Find-MatchingChoiceId $s $script:NativeOwnWords[$sid]; if ($null -ne $ownId) { $curInfo.ValueId = $ownId } }
             # (Native lets the mode decide there.)
             if ($sid -eq 'frame_generation' -and -not $isNativeEngine -and [string]$curInfo.ValueId -eq 'default' -and $keyMap.ContainsKey('VICTORY_MENU_FRAMEGEN')) { $curInfo.ValueId = 'off' }
             $choices = New-Object System.Collections.ArrayList
@@ -2744,12 +2791,12 @@ function Set-ScaleItem($ItemsById, $Messages, [bool]$Native, [int64]$CardMB, [bo
     $size = @((& $id 'resolution'), $(if ($pro) { $pro.Size }), [string]$mode.Resolution, '1920x1080' | Where-Object { $_ -match '^\d+x\d+$' })[0] -split 'x'
     $console = & $id 'console'
     if ($console -notin 'series-s', 'series-x') { $console = [string]$mode.Console }
-    $end = Get-ScaleEnd ([int]$size[0]) ([int]$size[1]) $Native ($console -eq 'series-s') ((& $id 'fps60') -eq 'on')
+    $end = Get-ScaleEnd ([int]$size[0]) ([int]$size[1]) $Native ($console -eq 'series-s') ((& $id 'fps60') -eq 'on') $(if ($Native -and (& $id 'fps60') -eq 'on') { Get-SixtyPercent ([int]$size[0]) ([int]$size[1]) } else { 58 })
     $item.Slider = Get-F1Slider $item.Spec 0 (Get-PlayScalePercent $Native $CardMB $Radeon) $end.End
     $say = { param([string]$Key, [string]$English) Resolve-LocaleText $Messages $Key $English }
     $why = if ($end.Why) { (& $say $end.Why 'The slider ends at {0}%.').Replace('{0}', [string]$end.End) } else { '' }
     $item.Scale = @{
-        Native = $Native; Width = [int]$size[0]; Height = [int]$size[1]; Why = $end.Why; WhyText = $why; Upscaler = (& $id 'upscaler')
+        Native = $Native; Width = [int]$size[0]; Height = [int]$size[1]; End = $end.End; Why = $end.Why; WhyText = $why; Upscaler = (& $id 'upscaler')
         Value = (& $say 'menu.scale.value' '{0} {1}%'); Size = (& $say 'menu.scale.size' 'Draws {0} x {1} of {2} x {3}.'); NativeAa = (& $say 'menu.scale.native_aa' 'Native AA')
         Custom = (Format-TitleCaseChoice (& $say 'menu.choice.custom' 'custom')); Default = (Format-TitleCaseChoice (& $say 'menu.value.default' 'default'))
     }
@@ -5916,6 +5963,10 @@ function Test-WishParts([scriptblock]$check) {
         $proLine = Get-NativePlayLine '2' 'medium' 16303 32500 -Size '3840x2160' -StartScale 'balanced' -AllowSizeOnMode1 -Rays
         & $check ($wrong.Count -eq 0 -and (Test-ProOffered $proPc) -and -not (Test-ProOffered $proSlow) -and (Get-ProMode $proPc) -eq '1' -and (Get-ProMode $proSlow) -eq '2' -and
             $proLine -ceq 'console=series-x;resolution=3840x2160;upscaler_mode=balanced;frame_generation=off;ray_tracing=on') "like a PS5 Pro: by the card and the screen, for Native alone ($($wrong -join '; ') $proLine)"
+        $proFiner = @(foreach ($p in @('NVIDIA GeForce RTX 5080', 16303), @('NVIDIA GeForce RTX 5060 Ti', 16311), @('NVIDIA GeForce RTX 4070', 12010)) { (Add-ProRows $proLine (Get-ProPlan $p[0] $p[1] 2560 1440)).Substring($proLine.Length) })
+        $proNoRays = $proLine -replace 'ray_tracing=on$', 'ray_tracing=off'
+        & $check (($proFiner -join ' ') -ceq ';global_illumination_quality=high;reflection_quality=high;bvh_quality=ultra ;global_illumination_quality=high;reflection_quality=high ;global_illumination_quality=high;reflection_quality=high' -and
+            (Add-ProRows $proNoRays (Get-ProPlan 'NVIDIA GeForce RTX 5080' 16303)) -ceq $proNoRays -and (Add-ProRows $proLine $null) -ceq $proLine) "like a PS5 Pro: finer light and reflections with rays alone, the structures where the card has room ($($proFiner -join ' '))"
         Write-LauncherIni $wDir @{ mode = '6'; mode_chosen = '1' }
         $proWas = [IO.File]::ReadAllText($wIni)
         Save-WishChanges $wPath $wDir (Get-ProChanges $proPc (New-WishState @() (Read-LauncherIni $wDir))) 'pro' 'wish'
@@ -7093,6 +7144,13 @@ function Invoke-SelfTestHeadless {
         $afterLock = Read-LauncherIni $atomicDir
         $leftoverTmp = @(Get-ChildItem -LiteralPath $atomicDir -Filter '*.tmp' -ErrorAction SilentlyContinue).Count
         & $check ($lockThrew -and $afterLock['mode'] -eq '7' -and $afterLock['render_scale'] -eq 'high' -and $leftoverTmp -eq 0) 'Write-LauncherIni preserves existing file and cleans temp when locked'
+        # (Held only while it is read, and written a moment later.)
+        $lockStream = [IO.File]::Open($lockedIni, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        try { $heldIni = Read-LauncherIni $atomicDir } finally { $lockStream.Dispose() }
+        $heldIni['render_scale'] = 'medium'
+        Write-LauncherIni $atomicDir $heldIni
+        $afterHeld = Read-LauncherIni $atomicDir
+        & $check ($afterHeld['mode'] -eq '7' -and $afterHeld['render_scale'] -eq 'medium' -and $afterHeld.Count -eq 2) 'a launcher.ini that another program held while it was read keeps its other choices at the next write'
         [IO.File]::WriteAllBytes($lockedIni, [byte[]]@())
         & $check ((Read-LauncherIni $atomicDir).Count -eq 0 -and (Get-SavedRenderScale $atomicDir) -eq 'medium') 'empty launcher.ini falls back cleanly to defaults'
 
@@ -7957,6 +8015,17 @@ function Invoke-SelfTestHeadless {
             $icoCorruptNull = ($null -eq (Get-LauncherIconSource $corruptIcoPath))
         } catch { $icoOk = $false }
         & $check ($icoOk -and $icoMissingNull -and $icoCorruptNull) 'Get-LauncherIconSource loads assets\xiaohu.ico and falls back silently on missing or corrupt files'
+        # The shortcut a player asks for, from a folder with letters of other languages; twice, and to a place that is not there.
+        $lkFrom = Join-Path $tmp "shortcut $([char]0x4E2D)$([char]0x0416) & (1)"; $lkTo = Join-Path $tmp 'shortcut to'
+        foreach ($d in $lkFrom, $lkTo) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+        [IO.File]::WriteAllText((Join-Path $lkFrom 'Xiaohu-Launcher.cmd'), '@exit')
+        $lkSaw = try {
+            $lkAt = New-LauncherShortcut $lkTo $lkFrom; $lkAt = New-LauncherShortcut $lkTo $lkFrom
+            $lkIs = (New-Object -ComObject Shell.Application).NameSpace($lkTo).ParseName('Xiaohu Launcher.lnk').GetLink
+            "$($lkIs.Path -ieq (Join-Path $lkFrom 'Xiaohu-Launcher.cmd'))/$($lkIs.WorkingDirectory -ieq $lkFrom)/$(@(Get-ChildItem -LiteralPath $lkTo).Count)"
+        } catch { $_.Exception.Message }
+        $lkSaw += try { [void](New-LauncherShortcut (Join-Path $tmp 'not there') $lkFrom); '/made' } catch { '/refused' }
+        & $check ($lkSaw -ceq 'True/True/1/refused') "the shortcut leads to this folder's Xiaohu-Launcher.cmd, whatever its letters ($lkSaw)"
 
         $cwpDir = Join-Path $tmp 'cwp-ini'
         New-Item -ItemType Directory -Force -Path $cwpDir | Out-Null
@@ -9668,6 +9737,8 @@ $ReadPc = {
             $o.CacheSsd = Get-CacheDriveSsdStatus $pipeCacheDir
         } catch { }
     }
+    # (What asks Windows for the screen is compiled once in a process: here, not later on the window's own thread.)
+    if ($o.Checks) { try { [void](Get-ScreenHz) } catch { } }
     return $o
 }
 
@@ -11453,7 +11524,7 @@ $Xaml = @'
                  </WrapPanel>
                  <TextBlock x:Name="PlayAbout" Style="{StaticResource Muted}" FontSize="13" Foreground="#BCBDC3" VerticalAlignment="Center" Margin="0,0,12,0" Text="Pick a mode and launch. Hardware details and rarely used options live in This PC and Settings."/>
                </StackPanel>
-               <!-- Which engine PLAY starts. Not shown where target\native\xiaohu-native.exe is missing (Update-EngineUi). -->
+               <!-- Which engine PLAY starts. Where files of Native are missing it is greyed, and says so (Show-EngineMissing). -->
                <Border x:Name="EngineBox" VerticalAlignment="Center" Background="Transparent" BorderBrush="#2C303B" BorderThickness="0" CornerRadius="0" Padding="0" Grid.Column="1" Margin="0" Visibility="Collapsed">
                  <Grid>
                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -11464,6 +11535,7 @@ $Xaml = @'
                      <RadioButton x:Name="EngineClassic" GroupName="Engine" Style="{StaticResource ScaleChoice}" Tag="classic"><TextBlock x:Name="EngineClassicText" FontStyle="Normal" Margin="4,0" Text="" FontSize="14" FontWeight="Bold" VerticalAlignment="Center"/></RadioButton>
                   </UniformGrid></Border>
                   <Button x:Name="EngineSavesBtn" Style="{StaticResource GhostBtn}" Content="" Padding="11,6" VerticalAlignment="Center" Visibility="Collapsed"/>
+                  <Button x:Name="EngineFolderBtn" Style="{StaticResource GhostBtn}" Content="Open folder" Padding="11,6" VerticalAlignment="Center" Visibility="Collapsed"/>
                    </WrapPanel>
                    <TextBlock x:Name="EngineAbout" Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Center" Style="{StaticResource Muted}" FontSize="12.5" LineHeight="17" Foreground="#AEB0B9" Margin="3,1,0,0" TextWrapping="Wrap"/>
                  </Grid>
@@ -11548,9 +11620,9 @@ $Xaml = @'
                     </Border>
                     <TextBlock x:Name="SixtyTitle" Text="60 fps" Style="{StaticResource H2}" FontSize="24" VerticalAlignment="Center"/>
                   </DockPanel>
-                  <TextBlock x:Name="SixtyAbout" Text="Aims for 60 real fps in the city by day on an RTX 4070 at 1440p, without frame generation. The picture is a little softer, and the controls answer slightly later. Smaller cards and heavy places can stay below." Style="{StaticResource Muted}" FontSize="13" LineHeight="18" Margin="0,3,0,0"/>
+                  <TextBlock x:Name="SixtyAbout" Text="Aims for 60 real fps in the city by day, without frame generation. That is an aim and no promise: smaller cards and heavy places stay below. The game draws a smaller picture and simpler far things, and the controls answer slightly later." Style="{StaticResource Muted}" FontSize="13" LineHeight="18" Margin="0,3,0,0"/>
                   </StackPanel>
-                  <TextBlock x:Name="SixtyFor" Text="For GeForce RTX 40 and 50. Counts from the next start." FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource AccentLightFFCF68}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                  <TextBlock x:Name="SixtyFor" Text="For GeForce RTX 20, 30, 40 and 50. Counts from the next start." FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource AccentLightFFCF68}" TextWrapping="Wrap" Margin="0,4,0,0"/>
                   <Button x:Name="SixtyFgOffBtn" Style="{StaticResource GhostBtn}" Content="Turn frame generation off" Padding="11,5" Margin="-8,4,0,-4" HorizontalAlignment="Left" Visibility="Collapsed"/>
                 </StackPanel>
               </Border>
@@ -12413,6 +12485,26 @@ $Xaml = @'
                     <Path Grid.Column="1" Grid.RowSpan="2" HorizontalAlignment="Right" VerticalAlignment="Center" Width="14" Height="14" Stroke="#D0D0D0" StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" IsHitTestVisible="False" Data="M3 11 L11 3 M3 3 H11 V11"/>
                   </Grid>
                 </Button>
+                <Button x:Name="TileDesktop" Style="{StaticResource TileBtn}" Padding="12,12" MinHeight="72" Width="Auto" Margin="8,0,8,10" Background="Transparent" BorderBrush="Transparent">
+                  <Grid VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="42"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <TextBlock Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" FontSize="24" Foreground="{StaticResource AccentPrimaryFFBE22}" Grid.RowSpan="2" VerticalAlignment="Center" HorizontalAlignment="Left" FontWeight="Normal"/>
+                    <TextBlock Text="Shortcut on the desktop" FontWeight="Bold" FontSize="17" Margin="0,0,20,0" Grid.Column="1" Foreground="#FAFAFA" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI"/>
+                    <TextBlock Text="Opens this launcher. If you move this folder, click here again." Style="{StaticResource Muted}" FontSize="13.5" Grid.Row="1" Grid.Column="1" Foreground="#BCBCBE" Margin="0,4,20,0" TextWrapping="Wrap" FontWeight="Normal"/>
+                    <Path Grid.Column="1" Grid.RowSpan="2" HorizontalAlignment="Right" VerticalAlignment="Center" Width="14" Height="14" Stroke="#D0D0D0" StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" IsHitTestVisible="False" Data="M3 11 L11 3 M3 3 H11 V11"/>
+                  </Grid>
+                </Button>
+                <Button x:Name="TileStart" Style="{StaticResource TileBtn}" Padding="12,12" MinHeight="72" Width="Auto" Margin="8,0,8,10" Background="Transparent" BorderBrush="Transparent">
+                  <Grid VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="42"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <TextBlock Text="&#xE718;" FontFamily="Segoe MDL2 Assets" FontSize="24" Foreground="{StaticResource AccentPrimaryFFBE22}" Grid.RowSpan="2" VerticalAlignment="Center" HorizontalAlignment="Left" FontWeight="Normal"/>
+                    <TextBlock Text="Shortcut in the Start menu" FontWeight="Bold" FontSize="17" Margin="0,0,20,0" Grid.Column="1" Foreground="#FAFAFA" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI"/>
+                    <TextBlock Text="Opens this launcher. If you move this folder, click here again." Style="{StaticResource Muted}" FontSize="13.5" Grid.Row="1" Grid.Column="1" Foreground="#BCBCBE" Margin="0,4,20,0" TextWrapping="Wrap" FontWeight="Normal"/>
+                    <Path Grid.Column="1" Grid.RowSpan="2" HorizontalAlignment="Right" VerticalAlignment="Center" Width="14" Height="14" Stroke="#D0D0D0" StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" IsHitTestVisible="False" Data="M3 11 L11 3 M3 3 H11 V11"/>
+                  </Grid>
+                </Button>
               </UniformGrid>
               <Border Style="{StaticResource Card}" Margin="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,1,0,0" CornerRadius="0" Padding="0,19">
                 <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="31*"/><ColumnDefinition Width="69*"/></Grid.ColumnDefinitions>
@@ -12670,6 +12762,15 @@ function Open-Logs {
     if ($logs -and (Test-Path -LiteralPath $logs)) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$logs`"" | Out-Null }
 }
 
+function Add-LauncherShortcut([string]$Place) {
+    if ($script:ReadOnlyMode -or $SelfTest) { return }
+    $folder = [Environment]::GetFolderPath($Place)
+    try {
+        [void](New-LauncherShortcut $folder $repo)
+        Set-Status $(if ($Place -eq 'Programs') { 'The Start menu has a shortcut to this launcher now.' } else { 'The desktop has a shortcut to this launcher now.' })
+    } catch { Set-Status (Get-SaveFailureText $_ 'The shortcut was not made: ' $(if ($folder) { $folder } else { $repo })) }
+}
+
 # ---- "Did you know?" on the Play page ----------------------------------------------------------------------------
 
 # Things players ask for that are there already, in English as everything in the window; the same words stand in locales\en.json
@@ -12680,7 +12781,7 @@ $LauncherTips = @(
     @{ Id = 'profiles'; Page = ''; Title = 'Keep your settings under a name'
         Text = 'Native keeps up to 10 sets of picture settings, for example one for playing and one for screenshots. In the game: F1, Picture, My profiles.' }
     @{ Id = 'fps60'; Page = ''; Title = '60 fps with one switch (Native)'
-        Text = 'For RTX 40 and 50 cards. On our RTX 4070, at 1440p in the city by day and without frame generation, the game drew 63 frames a second instead of 50. The picture gets a little softer. Choose Native and turn on "60 fps" on this page; it counts from the next start.' }
+        Text = 'For GeForce RTX cards. On our RTX 4070, at 1440p in the city by day and without frame generation, the game drew 63 frames a second instead of 50. The picture gets a little softer. Cards with 8 GB and most RTX 20 and 30 play without ray tracing then, and can stay below 60. Choose Native and turn on "60 fps" on this page; it counts from the next start.' }
     @{ Id = 'hz60'; Page = ''; Title = '60 Hz screen? Try it without frame generation'
         Text = 'With frame generation 2x on a 60 Hz screen, only 30 of the frames are real. It looks smooth, but the controls answer late. You can turn it off in the game under F1, Frame generation.' }
     @{ Id = 'mvfg'; Page = ''; Title = 'Frame generation on any card'
@@ -12717,7 +12818,7 @@ function Show-Page([string]$Name) {
     }
     if ($Name -eq 'Play') { if (Get-WindowGameIni) { Update-GameIniRows }; Update-ModeConflictUi; try { Show-SixtyCard } catch { } }
     elseif ($Name -eq 'System' -and $null -ne $script:AmdnrState) { Show-Amdnr }
-    elseif ($Name -eq 'Settings') { Update-SettingsUi -IfChanged }
+    elseif ($Name -eq 'Settings') { Update-SettingsUi -IfChanged; Show-F1Rows }
     elseif ($Name -eq 'Controller') { Update-SettingsUi -IfChanged; Show-PadPage }
     elseif ($Name -eq 'Saves') { Update-SavesUi }
     elseif ($Name -eq 'Mods') { Update-ModsUi }
@@ -14004,7 +14105,7 @@ $script:KeptScale = $null
 function Get-ModeInfo([string]$Id) { $Modes | Where-Object { $_.Id -eq $Id } | Select-Object -First 1 }
 
 # What Native draws at its next start, in percent of the width: its own menu goes before the settings, and those before the two buttons of the
-# Play page. Held: "60 fps" makes less of it than was chosen (sixty.rs and begin.rs: Balanced at the most), the percent is what is left then.
+# Play page. Held: "60 fps" makes less of it than was chosen (sixty.rs: by the card and the size, End at the most), the percent is what is left then.
 function Get-NativeScaleShown {
     $menu = Read-VictorySettingsMap (Get-SettingsPath)
     $place = Get-NativePlace $menu $repo
@@ -14013,8 +14114,23 @@ function Get-NativeScaleShown {
     $word = $said.Trim().ToLowerInvariant() -replace '[ _-]', ''
     $known = @{ native = 100; dlaa = 100; ultraquality = 77; quality = 67; balanced = 58; performance = 50; ultraperformance = 33 }
     $percent = if (-not $word) { Get-PlayScalePercent $true (Get-NativeCardMB) ([bool]($script:Readings -and $script:Readings.NativeRadeon)) } elseif ($known.ContainsKey($word)) { $known[$word] } else { ConvertTo-ScalePercent $said }
-    $held = $percent -gt 58 -and (Test-SixtyPlays)
-    return @{ Percent = [int]$(if ($held) { 58 } else { $percent }); Held = $held }
+    $end = 100
+    if ($percent -gt 50 -and (Test-SixtyPlays)) {
+        $size = switch -Regex ("$(Get-NativeKeptSize $menu $place)".Trim()) { '^\d+x\d+$' { $_; break } '^(?:4k|2160p?)$' { '3840x2160'; break } '^1440p?$' { '2560x1440'; break } '^1080p?$' { '1920x1080'; break } default { '' } }
+        if (-not $size) { $pro = Get-ProStart (Get-NativeCardMB); $size = if ($pro -and "$($pro.Size)" -match '^\d+x\d+$') { "$($pro.Size)" } else { [string](Get-ModeExpectedValues "$($script:Mode)" 'native' (Get-NativeCardMB)).Resolution } }
+        $w, $h = $size -split 'x'
+        $end = Get-SixtyPercent ([int]$w) ([int]$h)
+    }
+    $held = $percent -gt $end
+    return @{ Percent = [int]$(if ($held) { $end } else { $percent }); Held = $held; End = $end }
+}
+# The most of the width that "60 fps" has drawn at the next start for a picture of this size, in percent.
+function Get-SixtyPercent([int]$Width, [int]$Height) {
+    try {
+        $menu = Read-VictorySettingsMap (Get-SettingsPath); $place = Get-NativePlace $menu $repo; $mb = Get-NativeCardMB
+        $card = if ($script:Readings) { "$($script:Readings.GpuName)" } else { '' }
+        return (Get-NativeSixtyPercent $card $mb $Width $Height (Test-NativeMakesFrames "$($script:Mode)" $mb $menu $place) (Test-NativeRebuildsRays $card "$($script:Mode)" $mb $menu $place))
+    } catch { return 58 }
 }
 
 function Update-ModeVisuals {
@@ -14042,7 +14158,7 @@ function Update-ModeVisuals {
         } catch { }
     }
     if ($ui.ScaleHeld) {
-        $ui.ScaleHeld.Text = if ($held) { Get-LauncherText 'launcher.scale.fps60' '"60 fps" is on and holds this at {0}% or less, so that the card can reach 60. Turn it off to choose more.' @(58) (Get-AskLanguage) } else { '' }
+        $ui.ScaleHeld.Text = if ($held) { Get-LauncherText 'launcher.scale.fps60' '"60 fps" is on and holds this at {0}% or less, so that the card can reach 60. Turn it off to choose more.' @($shown.End) (Get-AskLanguage) } else { '' }
         $ui.ScaleHeld.Visibility = if ($held) { 'Visible' } else { 'Collapsed' }
     }
     # (4x by itself is Classic's: Native starts with 2x, and with none on a card of 8 GB.)
@@ -14060,9 +14176,11 @@ function Update-ModeVisuals {
         if (Test-NativeModeCut $script:Mode (Get-NativeCardMB)) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText 'mode_cut' @([int][Math]::Round((Get-NativeCardMB) / 1024.0)) (Get-AskLanguage))" }
         if (Test-NativeFgCut $script:Mode (Get-NativeCardMB) (Test-AmdCard "$($script:Readings.GpuName)")) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText 'fg_cut' @([int][Math]::Round((Get-NativeCardMB) / 1024.0)) (Get-AskLanguage))" }
         # (Said, and who counts stays as it is: what the player chose by name goes before the page.)
+        # (The screen is asked for only where the answer can count. The first time a compiler has to run for it, a quarter to half a second,
+        # and before this PC was read, so before the window stood, that was for nothing.)
         try {
             $menu = Read-VictorySettingsMap (Get-SettingsPath)
-            $note = Get-NativeSizeNote $script:Mode ([bool]($script:ModeFromUser -or $script:ModeSaved)) (Get-NativeKeptSize $menu (Get-NativePlace $menu $repo)) $(if ($script:Readings) { "$($script:Readings.GpuName)" } else { '' }) (Get-NativeCardMB) (Get-NativeScreen)
+            $note = Get-NativeSizeNote $script:Mode ([bool]($script:ModeFromUser -or $script:ModeSaved)) (Get-NativeKeptSize $menu (Get-NativePlace $menu $repo)) $(if ($script:Readings) { "$($script:Readings.GpuName)" } else { '' }) (Get-NativeCardMB) $(if ((Get-NativeCardMB) -ge $NativeCardSmallMB) { Get-NativeScreen } else { @{ W = 0; H = 0 } })
             if (-not $note -and $script:StartVisualPlan -and $script:StartVisualPlan.NativeSize -eq '3840x2160' -and $script:Mode -eq '1') {
                 $lIniVis = Read-LauncherIni $script:SettingsDir
                 if (($script:IsFreshVisualStart -or "$($lIniVis[$NativeStartVisKey])" -in '1', 'offer') -and -not (Get-NativeKeptSize $menu (Get-NativePlace $menu $repo))) {
@@ -14254,7 +14372,8 @@ function Invoke-ModeClicked([string]$Id) {
     if ($script:StartVisualPlan -and $Id -ne $script:StartVisualPlan.Mode) { Save-StartVisMark '' }
     $script:ModeChangedInSession = $true
     $script:Ram16ChangedInSettings = $false
-    Select-Mode $Id -FromUser
+    # (What goes with it is shown once, at the end.)
+    Select-Mode $Id -FromUser -ShownLater
     Save-Mode
     if (-not $script:ReadOnlyMode -and -not $Snapshot) {
         try {
@@ -14328,13 +14447,13 @@ function Invoke-ModeUndoValues {
     } catch { Set-Status (Get-SaveFailureText $_ 'Could not put back: ') }
 }
 
-function Select-Mode([string]$Id, [switch]$FromUser) {
+function Select-Mode([string]$Id, [switch]$FromUser, [switch]$ShownLater) {
     if ($ModeIds -notcontains $Id) { return }
     $script:Mode = $Id
     $script:ModeFromUser = [bool]$FromUser
     $rb = $ui["Mode$Id"]
     if (-not $rb.IsChecked) { $script:Selecting = $true; $rb.IsChecked = $true; $script:Selecting = $false }
-    Update-ModeVisuals
+    if (-not $ShownLater) { Update-ModeVisuals }
 }
 
 function Select-RenderScale([string]$Choice) {
@@ -15001,6 +15120,9 @@ $script:F1Controls = @{}
 $script:PadControls = @{}
 # Whether the Controller tab shows the model there is now. Its many lists are made when it is opened.
 $script:PadBuilt = $false
+# So the rows of the Settings page (Show-F1Rows): made at the start, behind the page Play, they held the window for half a second.
+$script:F1Built = $false
+$script:F1Fresh = $false   # the model has just been made from the file as it is
 $script:F1Syncing = $false
 $script:F1LocaleTag = ''
 $script:F1Engine = ''
@@ -15009,9 +15131,24 @@ $script:F1RtMode = ''
 
 # The rows of the game's settings.ini for what the window shows (Get-F1SettingCurrentValue).
 $script:GameIniRows = @{}
+# And, while Native is the engine, what its own F1 menu kept, in the same words: that comes first there (New-F1SettingsModel).
+$script:NativeOwnWords = @{}
 function Update-GameIniRows {
     $script:GameIniRows = @{}
     if (Get-WindowGameIni) { $script:GameIniRows = Read-GameIniRows (Read-VictorySettingsMap (Get-SettingsPath)) $repo }
+    $script:NativeOwnWords = @{}
+    if ($script:Engine -eq 'native' -and $script:NativeScriptReady -and -not ($SelfTest -or $Snapshot)) {
+        try {
+            if ($null -eq $script:EngineTable) { $script:EngineTable = Read-NativeTable $repo }
+            $script:NativeOwnWords = Get-NativeKeptWords (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo) $script:EngineTable
+        } catch { }
+    }
+}
+# Whether that has changed since: the player may have been in F1 while this window was behind the game.
+function Get-NativeOwnStamp {
+    if ($script:Engine -ne 'native') { return '' }
+    try { $at = (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo).Title; if ($at) { return "$(Get-FileStamp (Join-Path $at 'settings.ini'))/$(Get-FileStamp (Join-Path $at 'menu_style.ini'))" } } catch { }
+    return ''
 }
 function Get-SettingsPath {
     if ($script:SettingsFileOverride) { return $script:SettingsFileOverride }
@@ -15445,6 +15582,18 @@ function Build-F1SettingsUi($Entries) {
     $ui.F1MirrorPanel.Visibility = 'Visible'
     $ui.AdvancedExpander.Visibility = 'Visible'
 
+    $script:F1Built = $false
+    $script:F1Controls = @{}
+    if ($SelfTest -or $Snapshot -or $ui.PageSettings.Visibility -eq 'Visible') { Show-F1Rows }
+    $script:PadBuilt = $false
+    if ($ui.PageController.Visibility -eq 'Visible') { Show-PadPage }
+    $script:F1Fresh = $true
+}
+
+# The tabs and the rows of the Settings page, made anew when the model, the language or the engine is another.
+function Show-F1Rows {
+    if ($script:F1Built -or -not $script:F1Model) { return }
+    $model = $script:F1Model
     $ui.F1TabBar.Children.Clear()
     $script:F1Syncing = $true
     try {
@@ -15467,8 +15616,7 @@ function Build-F1SettingsUi($Entries) {
         $script:F1Syncing = $false
     }
     Show-F1SubPage $script:F1ActivePage
-    $script:PadBuilt = $false
-    if ($ui.PageController.Visibility -eq 'Visible') { Show-PadPage }
+    $script:F1Built = $true
 }
 
 function Sync-F1ControlsFromEntries($Entries) {
@@ -15556,9 +15704,14 @@ function Invoke-F1SettingChange($Item, [string]$ChoiceId) {
         $fgHint = if ($script:F1Model -and $Item.Id -in @('upscaler', 'frame_generation')) { [string]$script:F1Model.FgNeedsUpscalerHint } else { '' }
         $ui.SetStatus.Text = if ($fgHint) { "$($Item.Label) -> $ChoiceId saved to $path. $fgHint" } else { "$($Item.Label) -> $ChoiceId saved to $path." }
         $ui.SetStatus.Text += $iniNote
+        if ($iniNote) { Set-Status "$($Item.Label):$iniNote" }
         Start-ShaderStatusRefresh
     } catch {
         $ui.SetStatus.Text = Get-SaveFailureText $_ 'Not saved: '
+        # (That line stands at the end of a long page, out of sight of most rows: said at the bottom of the window too, and the row goes back to what counts.)
+        Set-Status $ui.SetStatus.Text
+        $script:SetStamp = ''
+        try { Update-SettingsUi } catch { }
     }
     $ui.PadStatus.Text = $ui.SetStatus.Text
 }
@@ -15582,7 +15735,7 @@ function Start-F1SchemaLoad {
             $entries = Read-SettingsFile (Get-SettingsPath)
             Build-F1SettingsUi $entries
             $script:SetStamp = ''
-            Update-SettingsUi
+            Update-SettingsUi -JustBuilt
             # (With the rows came the rate of the screen.)
             Show-NeuralNote
         } catch {
@@ -15591,10 +15744,11 @@ function Start-F1SchemaLoad {
     }
 }
 
-function Update-SettingsUi([switch]$IfChanged) {
+# -JustBuilt: the rows were made a moment ago from this same file, and are not gone through again.
+function Update-SettingsUi([switch]$IfChanged, [switch]$JustBuilt) {
     $path = Get-SettingsPath
     $stamp = Get-FileStamp $path
-    if ($script:NativeScriptReady) { $stamp = "$stamp|$(Get-SixtyKept)" }   # (F1 can have changed it while the game ran.)
+    if ($script:NativeScriptReady) { $stamp = "$stamp|$(Get-SixtyKept)|$(Get-NativeOwnStamp)" }   # (F1 can have changed them while the game ran.)
     if ($IfChanged -and $stamp -eq $script:SetStamp -and "$($script:Mode)" -eq $script:F1RtMode) { return }
     $script:F1RtMode = "$($script:Mode)"
     $info = @{}
@@ -15607,7 +15761,8 @@ function Update-SettingsUi([switch]$IfChanged) {
     Update-EngineUi $entries
     try { Show-SixtyCard } catch { $ui.SixtyCard.Visibility = 'Collapsed' }
     if ($script:NativeScriptReady) { try { Update-ShaderFolderUi } catch { $ui.ShaderFolderBox.Visibility = 'Collapsed' } }
-    if ($script:F1Schema) { Sync-F1ControlsFromEntries $entries }
+    if ($script:F1Schema -and -not ($JustBuilt -and $script:F1Fresh -and "$($script:Engine)" -ieq $script:F1Engine)) { Sync-F1ControlsFromEntries $entries }
+    $script:F1Fresh = $false
     Show-KeptScale
     $t = New-Object Data.DataTable
     foreach ($c in 'Raw', 'Name', 'Shown', 'Kind', 'Note') { [void]$t.Columns.Add($c) }
@@ -16390,7 +16545,13 @@ function Close-VramBeforePlay([scriptblock]$Work = $VramWork) {
         if ($run.IsCompleted) {
             $got = $ps.EndInvoke($run)
             if ($got -and $got.Count) { $o.Said = Get-VramSaid $got[0] $lang }
-        } else { $ps.Stop() }
+        } else {
+            # (Stop() and Dispose() wait until whatever hangs there gives up, and the window with them. Asked to end, and left to the list of all work.)
+            [void]$ps.BeginStop($null, $null)
+            [void]$script:Jobs.Add(@{ Ps = $ps; Rs = $rs; Handle = $run; Done = { }; Start = $null })
+            if ($script:JobTimer -and -not $script:JobTimer.IsEnabled) { $script:JobTimer.Start() }
+            $ps = $null; $rs = $null
+        }
     } catch { }   # the game starts without it
     finally {
         if ($ps) { $ps.Dispose() }
@@ -16441,7 +16602,7 @@ function Set-LaunchButtonsEnabled([bool]$Enabled) {
     $ui.PreloadBtn.IsEnabled = $classic
     $ui.SetPreloadBtn.IsEnabled = $classic
     if (-not $Enabled -or -not $script:EngineBusy) { foreach ($n in 'EngineClassic', 'EngineNative', 'EngineSavesBtn', 'SavesToNativeBtn') { $ui[$n].IsEnabled = $Enabled } }
-    if ($script:Readings -and $script:Readings.NativeClosed) { $ui.EngineNative.IsEnabled = $false }
+    if (($script:Readings -and $script:Readings.NativeClosed) -or $script:EngineMissing) { $ui.EngineNative.IsEnabled = $false }
     $script:LaunchEnabled = $Enabled
     Show-EngineHeld
 }
@@ -16539,6 +16700,7 @@ function Hide-PrebuildOverlay {
     if ($ui.PrebuildPreparePanel) { $ui.PrebuildPreparePanel.Visibility = 'Collapsed' }
     $ui.PrebuildProgressPanel.Visibility = 'Collapsed'
     $ui.PrebuildNativePanel.Visibility = 'Collapsed'
+    [Windows.Controls.Grid]::SetRow($ui.PrebuildOverlay, 0); [Windows.Controls.Grid]::SetRowSpan($ui.PrebuildOverlay, 3)
 }
 
 function Show-PrepareShadersDialog {
@@ -17537,7 +17699,9 @@ function Show-SixtyCard {
     $ui.SixtyBody.Opacity = if ($fits) { 1.0 } else { 0.45 }
     # (What it does is no news on a card it is not for, nor in a small window to who has it on.)
     $ui.SixtyAbout.Visibility = if ($fits -and -not ($on -and $script:CompactPlayBar)) { 'Visible' } else { 'Collapsed' }
-    $ui.SixtyFor.Text = if (-not $fits) { 'Not for this card: only for GeForce RTX 40 and 50 so far.' } elseif ($native) { 'For GeForce RTX 40 and 50. Counts from the next start.' } else { '60 fps belongs to Native: choose Native above to have it.' }
+    # (A card with 8 GB and most of the older ones pay for it with ray tracing as well.)
+    $row = if ($fits -and $card) { Get-NativeSixtyRow $card (Get-NativeCardMB) } else { $null }
+    $ui.SixtyFor.Text = if (-not $fits) { 'Not for this card: only for GeForce RTX so far.' } elseif (-not $native) { '60 fps belongs to Native: choose Native above to have it.' } elseif ($row -and $row.NoRays) { 'On this card it also turns ray tracing off, and 60 is not reached everywhere. Counts from the next start.' } else { 'For GeForce RTX 20, 30, 40 and 50. Counts from the next start.' }
     # (Whatever the card can do: with a limit under 60 the switch cannot keep its word, and only this page knows of both.)
     $ui.SixtyFgOffBtn.Visibility = 'Collapsed'
     if ($on) {
@@ -17572,13 +17736,50 @@ function Set-SixtyChoice([bool]$On) {
     Show-SixtyCard
 }
 
+# What of Native is not here, so that it cannot be chosen; nothing where it can. Its script may be there and damaged: then it says of nothing
+# else. A source tree in which it was never built is no player's folder: nothing is missing there.
+$script:EngineMissing = @()
+function Get-EngineMissing {
+    if ([IO.File]::Exists((Join-Path $repo 'Cargo.toml')) -and -not ((Get-Command Test-ReleaseFolder -ErrorAction SilentlyContinue) -and (Test-ReleaseFolder $repo))) { return }
+    if ($script:NativeScriptReady) { if (-not (Get-NativeExe $repo)) { Get-NativeMissingFiles $repo }; return }
+    'launcher-native.ps1'
+    if (-not [IO.File]::Exists((Join-Path $repo 'target\native\xiaohu-native.exe'))) { 'xiaohu-native.exe' }
+}
+# The choice stays where it always is, with Native greyed, and says what is missing and what to do. (It was gone without a word, and PLAY
+# started Classic.) Its words do not come from launcher-native.ps1: that can be the very file that is missing.
+function Show-EngineMissing {
+    $ui.EngineSavesBtn.Visibility = 'Collapsed'
+    $box = if ($script:EngineMissing) { 'Visible' } else { 'Collapsed' }
+    $ui.EngineBox.Visibility = $box; $ui.EngineFolderBtn.Visibility = $box
+    if (-not $script:EngineMissing) { return }
+    $lang = Get-AskLanguage
+    $say = { param([string]$Key, [string]$English, [object[]]$With = @()) if (Get-Command Get-LauncherText -ErrorAction SilentlyContinue) { Get-LauncherText $Key $English $With $lang } else { $English.Replace('{0}', "$($With -join '')") } }
+    $title = & $say 'launcher.native.title' 'Engine'; $native = & $say 'launcher.native.native' 'Native (beta)'; $classic = & $say 'launcher.native.classic' 'Classic'
+    $ui.EngineTitle.Text = $title.ToUpper(); $ui.EngineNativeText.Text = $native; $ui.EngineClassicText.Text = $classic
+    [Windows.Automation.AutomationProperties]::SetName($ui.EngineNative, "${title}: $native")
+    [Windows.Automation.AutomationProperties]::SetName($ui.EngineClassic, "${title}: $classic")
+    $script:EngineSyncing = $true
+    try { $ui.EngineNative.IsChecked = $false; $ui.EngineClassic.IsChecked = $true } finally { $script:EngineSyncing = $false }
+    $why = & $say 'launcher.engine.missing' 'Native cannot start: files are missing or damaged ({0}). Most often a virus scanner has put them away: look in Windows Security, Protection history. Or unpack the zip from our GitHub page again over this folder.' @($script:EngineMissing -join ', ')
+    # (Who chose Native by name is stopped by PLAY and asked, Start-Game.)
+    if (-not $script:NativeScriptReady -or ($script:EngineForced -ne 'native' -and (Get-EngineChoice (Read-VictorySettingsMap (Get-SettingsPath))) -ne 'native')) { $why = "$why $(& $say 'launcher.engine.classic_now' 'Until then PLAY starts Classic.')" }
+    $ui.EngineAbout.Text = $why
+    $ui.EngineNative.IsEnabled = $false; $ui.EngineNative.Opacity = 0.45; $ui.EngineClassic.Opacity = 1.0
+    $ui.EngineNative.ToolTip = $why
+    [Windows.Controls.ToolTipService]::SetShowOnDisabled($ui.EngineNative, $true)
+    Show-EngineHeld
+}
+
 function Update-EngineUi($Entries = $null) {
-    if (-not $script:NativeScriptReady) { return }
+    $script:EngineMissing = @(Get-EngineMissing)
+    # (Only words: whatever goes wrong with them, the window opens and Classic plays.)
+    if (-not $script:NativeScriptReady) { try { Show-EngineMissing } catch { }; return }
     $exe = Get-NativeExe $repo
     $was = $script:Engine
     $script:Engine = Get-ChosenEngine
-    $ui.EngineBox.Visibility = if ($exe) { 'Visible' } else { 'Collapsed' }
+    if (-not $exe) { Show-EngineMissing }
     if ($exe) {
+        $ui.EngineBox.Visibility = 'Visible'; $ui.EngineFolderBtn.Visibility = 'Collapsed'
         $lang = Get-AskLanguage
         $NativeLanguage = $lang
         $t = { param($k, $w = @()) Get-NativeText $k $w $lang }
@@ -17645,7 +17846,7 @@ function Update-EngineUi($Entries = $null) {
 # stands beside them, with what the line at the bottom says. (They looked as ever, and a click did nothing.) The launcher's own short
 # work, an import or an update, only greys them.
 function Show-EngineHeld {
-    if (-not $script:NativeScriptReady -or -not $ui.EngineAbout) { return }
+    if ((-not $script:NativeScriptReady -and -not $script:EngineMissing) -or -not $ui.EngineAbout) { return }
     $held = -not $ui.EngineClassic.IsEnabled
     if (-not $held) { if ($script:EngineHeld) { $script:EngineHeld = $false; Update-EngineUi }; return }
     $script:EngineHeld = $true
@@ -17980,6 +18181,8 @@ function Show-NativePanel([string]$lang) {
     $ui.NatHow.Text = ''
     foreach ($p in 'PrebuildChoicePanel', 'PrebuildPreparePanel', 'PrebuildProgressPanel') { $ui[$p].Visibility = 'Collapsed' }
     $ui.PrebuildNativePanel.Visibility = 'Visible'
+    # (Below the title bar: this takes many minutes, and over it the window's own buttons, Minimize too, were dead. Close asks first.)
+    [Windows.Controls.Grid]::SetRow($ui.PrebuildOverlay, 1); [Windows.Controls.Grid]::SetRowSpan($ui.PrebuildOverlay, 2)
     $ui.PrebuildOverlay.Visibility = 'Visible'
 }
 function Show-NativeProgress([hashtable]$State, [string]$Lang) {
@@ -18063,6 +18266,7 @@ function Start-NativeGame([switch]$SkipPrepare) {
         # ("High" here can be what Classic began with, and would go before the scale that fits the size.)
         if ($natPro) { $natSize = $natPro.Size; $natScale = $natPro.Scale }
         $script:Nat.Play = @{ XIAOHU_NATIVE_CLASSIC_PLAY = (Get-NativePlayLine $script:Mode $(if ($natPro -and $natPro.Scale) { 'medium' } else { $script:RenderScale }) $r.CardMB $r.RamMB $r.Card $r.Model -Radeon $script:Nat.Radeon -Size $natSize -StartScale $natScale -Sharpen $natSharp -AllowSizeOnMode1:($useStartVis -or $natPro) -Rays:([bool]$natPro) -NoRays:($useStartVis -and (Test-StartNoRays $r.CardMB))) }
+        if ($natPro) { $script:Nat.Play['XIAOHU_NATIVE_CLASSIC_PLAY'] = Add-ProRows $script:Nat.Play['XIAOHU_NATIVE_CLASSIC_PLAY'] $natPro }
         # What Native's program has to be told on a Radeon, for its setup and for the game. (Not rays and generated frames: it keeps both off
         # by itself there, and a word from here would lock their rows in its menu.)
         if ($r.RadeonBeta) {
@@ -18223,6 +18427,7 @@ function Start-NativeProgram([string]$What) {
         $script:Minimized = $true
         $window.WindowState = 'Minimized'
     }
+    $NativeTimer.Interval = [TimeSpan]::FromMilliseconds(400)
     $NativeTimer.Start()
 }
 
@@ -18276,6 +18481,9 @@ $NativeTimer.Add_Tick({
                 -Idle $(if ($n.IdleSince) { ($now - $n.IdleSince).TotalSeconds } else { 0 }) -CloseWhilePlaying $n.Close -Reason $reason.Why
             if ($step.Stable -and -not $n.Stable) { Set-NativeStartMark $false }
             $n.Seen = $step.Seen; $n.Stable = $step.Stable
+            # (While it plays it is asked every two seconds: each look costs some 10 ms, and the game wants the processor.)
+            $every = if ($step.Action -eq 'running' -and $n.Stable) { 2000 } else { 400 }
+            if ($NativeTimer.Interval.TotalMilliseconds -ne $every) { $NativeTimer.Interval = [TimeSpan]::FromMilliseconds($every) }
             $lang = Get-AskLanguage
             if ($step.Action -in 'failed', 'ended') {
                 # What hangs without a window would keep every later start away ("the game is still running"), and nobody could close it.
@@ -18390,6 +18598,8 @@ Show-Tip
 $ui.LinkGuide.Add_Click({ Open-Guide }); $ui.TileGuide.Add_Click({ Open-Guide })
 $ui.LinkKbm.Add_Click({ Open-Kbm }); $ui.TileKbm.Add_Click({ Open-Kbm })
 $ui.TileFolder.Add_Click({ Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$repo`"" | Out-Null })
+$ui.TileDesktop.Add_Click({ Add-LauncherShortcut 'Desktop' })
+$ui.TileStart.Add_Click({ Add-LauncherShortcut 'Programs' })
 if (-not (Test-Path -LiteralPath (Join-Path $repo 'HOW-TO-RUN.md'))) {
     $ui.TileGuideSub.Text = if (Test-Path -LiteralPath (Join-Path $repo 'docs\setup-and-quickstart.md')) { 'docs\setup-and-quickstart.md' } else { 'README.md' }
 }
@@ -18502,6 +18712,7 @@ $ui.PlayBtn.Add_Click({ Start-Game })
 $ui.EngineClassic.Add_Checked({ if (-not $script:EngineSyncing) { Set-Engine 'classic' } })
 $ui.EngineNative.Add_Checked({ if (-not $script:EngineSyncing) { Set-Engine 'native' } })
 $ui.EngineSavesBtn.Add_Click({ Start-NativeSavesAgain })
+$ui.EngineFolderBtn.Add_Click({ if (-not $SelfTest) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$repo`"" | Out-Null } })
 $ui.SavesToNativeBtn.Add_Click({ Start-NativeSavesAgain })
 $ui.NatStopBtn.Add_Click({ Stop-NativePreparing })
 # (After a lost Radeon Classic is chosen for this window already, and nothing is written down.)
@@ -19317,8 +19528,14 @@ function Initialize-Window {
     }
     Update-SettingsUi
     if (-not $script:ReadOnlyMode -and -not $SelfTest) { Show-LastNativeStart }
-    Update-SavesUi
-    Update-ModsUi
+    # The window first. What fills it goes on behind it, and needs the same processor: begun before the first picture, it held that up.
+    # (Saves and Mods are read when their page is opened, by Show-Page.)
+    if ($SelfTest -or $Snapshot) { Update-SavesUi; Update-ModsUi; Start-WindowWork; return }
+    [void]$window.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Background, [Action] { Start-WindowWork })
+}
+
+# What the launcher reads and asks at its start, all of it in the background.
+function Start-WindowWork {
     Start-F1SchemaLoad
     Start-Readings
     if (-not $script:ReadOnlyMode -and -not $Snapshot -and -not $SelfTest -and $CloseAfter -le 0) {
@@ -19356,7 +19573,28 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
         New-Item -ItemType Directory -Force (Join-Path $Dir 'app\scripts') | Out-Null
         [IO.File]::WriteAllText((Join-Path $Dir 'app\scripts\classic-settings.txt'), "# made up`nupscaler | part | upscaler | set upscaler | off,0;dlss,1;fsr,2;xess,3=- |`nconsole_pace | classic | | | |`n")
         $script:SetStamp = ''; Update-SettingsUi
-        & $check ($ui.EngineBox.Visibility -eq 'Collapsed' -and $script:Engine -eq 'classic') 'without the second engine''s program there is no choice, and PLAY starts Classic'
+        # Its program is gone, or its script: the choice stays, greyed, with what is missing and what to do. What PLAY does then is said as it is.
+        $gone = { "$($ui.EngineBox.Visibility)/$($ui.EngineNative.IsEnabled)/$($ui.EngineNative.Opacity)/$($ui.EngineNative.IsChecked)/$($ui.EngineClassic.IsEnabled)/$($ui.EngineClassic.IsChecked)/$($ui.EngineFolderBtn.Visibility)/$($script:Engine)" }
+        $goneLike = 'Visible/False/0.45/False/True/True/Visible/classic'
+        $a = & $gone; $b = $ui.EngineAbout.Text
+        Set-LaunchButtonsEnabled $true; $a2 = & $gone
+        & $check ($a -ceq $goneLike -and $a2 -ceq $goneLike -and $b -like '*xiaohu-native.exe*Protection history*GitHub*' -and $b -notlike '*PLAY starts Classic*') "without the second engine's program Native is greyed and says what is missing ($a; $a2; $b)"
+        $goneFile = [IO.File]::ReadAllText((Get-SettingsPath))
+        try {
+            [IO.File]::WriteAllText((Get-SettingsPath), "# mine`r`n"); Update-EngineUi; $a = & $gone; $b = $ui.EngineAbout.Text
+            & $check ($a -ceq $goneLike -and $b -like '*xiaohu-native.exe*PLAY starts Classic.') "who has chosen neither is told that PLAY starts Classic until then ($a; $b)"
+            [IO.File]::WriteAllText((Get-SettingsPath), "XIAOHU_LANGUAGE=de`r`n"); Update-EngineUi; $b = $ui.EngineAbout.Text
+            & $check ($b -like '*xiaohu-native.exe*' -and $b -notlike '*Protection history*') "and in the player's language ($b)"
+            [IO.File]::WriteAllText((Get-SettingsPath), $goneFile)
+            $script:NativeScriptReady = $false; Update-EngineUi; $a = & $gone; $b = $ui.EngineAbout.Text
+            & $check ($a -ceq $goneLike -and $b -like '*launcher-native.ps1, xiaohu-native.exe*Protection history*PLAY starts Classic.') "the same where its script cannot be read ($a; $b)"
+            $script:NativeScriptReady = $true
+            [IO.File]::WriteAllText((Join-Path $script:repo 'Cargo.toml'), ''); Update-EngineUi
+            & $check ($ui.EngineBox.Visibility -eq 'Collapsed' -and $script:Engine -eq 'classic') 'a source tree without it says nothing'
+        } finally {
+            $script:NativeScriptReady = $true
+            [IO.File]::Delete((Join-Path $script:repo 'Cargo.toml')); [IO.File]::WriteAllText((Get-SettingsPath), $goneFile)
+        }
         $exe = Join-Path $script:repo $NativeProgram
         New-Item -ItemType Directory -Force (Split-Path $exe -Parent) | Out-Null
         $src = Join-Path $Dir 'standin.cs'
@@ -19367,25 +19605,25 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
         & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "Add-Type -TypeDefinition ([IO.File]::ReadAllText('$src')) -OutputAssembly '$exe' -OutputType ConsoleApplication" 2>&1 | Out-Null
         $ErrorActionPreference = $old
         $script:SetStamp = ''; Update-SettingsUi
-        & $check ($ui.EngineBox.Visibility -eq 'Visible' -and $script:Engine -eq 'native' -and $ui.EngineNative.IsChecked -and -not $ui.PlayPrepareBtn.IsEnabled -and $ui.EngineAbout.Text -like '*many minutes*') "with it the row is there and says what the first start takes ($($ui.EngineAbout.Text))"
+        & $check ($ui.EngineBox.Visibility -eq 'Visible' -and $ui.EngineNative.IsEnabled -and $ui.EngineNative.Opacity -eq 1 -and $ui.EngineFolderBtn.Visibility -eq 'Collapsed' -and $script:Engine -eq 'native' -and $ui.EngineNative.IsChecked -and -not $ui.PlayPrepareBtn.IsEnabled -and $ui.EngineAbout.Text -like '*many minutes*') "with it the row is there and says what the first start takes ($($ui.EngineAbout.Text))"
         # "60 fps" as a card: a click writes the switch of Settings and takes away what F1 kept of it; another card and Classic have only the words.
         $sixtyWas = [IO.File]::ReadAllText((Get-SettingsPath)); $sixtyLine = { "$((Read-VictorySettingsMap (Get-SettingsPath))['XIAOHU_FPS60'])/$($ui.SixtyOn.IsChecked)/$($ui.SixtyBody.Visibility)/$($ui.SixtyBody.IsEnabled)" }
         $sixty = @(& $sixtyLine)
         $ui.SixtyOn.IsChecked = $true; $sixty += & $sixtyLine
         $ui.EngineClassic.IsChecked = $true; $sixty += & $sixtyLine
         $ui.EngineNative.IsChecked = $true; $sixty += & $sixtyLine
-        $script:Readings.GpuName = 'NVIDIA GeForce RTX 3080'; Show-SixtyCard; $sixty += & $sixtyLine
+        $script:Readings.GpuName = 'NVIDIA GeForce GTX 1080'; Show-SixtyCard; $sixty += & $sixtyLine
         $script:Readings.GpuName = ''; Show-SixtyCard; $ui.SixtyOff.IsChecked = $true; $sixty += & $sixtyLine
         [IO.File]::WriteAllText((Get-SettingsPath), $sixtyWas); $script:SetStamp = ''; Update-SettingsUi
-        & $check (($sixty -join ' ') -ceq '/False/Visible/True 1/True/Visible/True 1/False/Collapsed/True 1/True/Visible/True 1/False/Visible/False 0/False/Visible/True') "60 fps on the Play page: off by itself, a click is one on its row in Settings, only for RTX 40 and 50 and with Native ($($sixty -join ' '))"
+        & $check (($sixty -join ' ') -ceq '/False/Visible/True 1/True/Visible/True 1/False/Collapsed/True 1/True/Visible/True 1/False/Visible/False 0/False/Visible/True') "60 fps on the Play page: off by itself, a click is one on its row in Settings, only for an RTX and with Native ($($sixty -join ' '))"
         # F1's word goes before the launcher's line, and a card it is not for is never sent to Native for it.
         $sixtyAt = (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $script:repo).Title
         if ("$sixtyAt".StartsWith($Dir, [StringComparison]::OrdinalIgnoreCase)) {
             $sixtyNew = -not [IO.Directory]::Exists($sixtyAt); [void][IO.Directory]::CreateDirectory($sixtyAt)
             $sixtyF1 = @(foreach ($said in '1', '0') { [IO.File]::WriteAllText((Join-Path $sixtyAt 'menu_style.ini'), "fps60 = $said`r`n"); Show-SixtyCard; "$($ui.SixtyOn.IsChecked)" })
             if ($sixtyNew) { [IO.Directory]::Delete($sixtyAt, $true) } else { [IO.File]::Delete((Join-Path $sixtyAt 'menu_style.ini')) }
-            $sixtyEngine = $script:Engine; $script:Engine = 'classic'; $script:Readings.GpuName = 'NVIDIA GeForce RTX 3080'; Show-SixtyCard; $sixtyF1 += $ui.SixtyFor.Text
-            $script:Engine = $sixtyEngine; $script:Readings.GpuName = ''; Show-SixtyCard
+            $sixtyEngine = $script:Engine; $script:Engine = 'classic'; $script:Readings.GpuName = 'NVIDIA GeForce GTX 1080'; Show-SixtyCard; $sixtyF1 += $ui.SixtyFor.Text
+            $script:Engine = $sixtyEngine; $sixtyFor = @(foreach ($card in 'NVIDIA GeForce RTX 3060', 'NVIDIA GeForce RTX 4070') { $script:Readings.GpuName = $card; Show-SixtyCard; $ui.SixtyFor.Text }); $script:Readings.GpuName = ''; Show-SixtyCard
             # Beside it the page never promises more pixels than are drawn, and on a slow screen it says what holds the frames.
             $heldWas = $script:RenderScale, $script:Mode, $script:KeptScale, $script:OwnScale; $script:KeptScale = $null; $script:OwnScale = $null; $script:RenderScale = 'high'; $script:Mode = '3'
             $heldSaw = @(foreach ($said in 'XIAOHU_FPS60=0', 'XIAOHU_FPS60=1', "XIAOHU_FPS60=1`r`nVICTORY_MENU_FPS=30", "XIAOHU_FPS60=1`r`nVICTORY_MENU_FRAMEGEN=0") {
@@ -19395,7 +19633,8 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
                 })
             $script:RenderScale, $script:Mode, $script:KeptScale, $script:OwnScale = $heldWas
             [IO.File]::WriteAllText((Get-SettingsPath), $sixtyWas); $script:SetStamp = ''; Update-SettingsUi
-            & $check (($heldSaw -join ' ') -ceq '(0.75)/Collapsed/Collapsed/40,50 (0.58)/Visible/Collapsed/60,30,60 (0.58)/Visible/Collapsed/30 (0.58)/Visible/Collapsed/40,50') "60 fps on the Play page: High is said to be held at 58 %, and a limit under 60 is named ($($heldSaw -join ' '))"
+            & $check (($heldSaw -join ' ') -ceq '(0.75)/Collapsed/Collapsed/20,30,40,50 (0.58)/Visible/Collapsed/60,30,60 (0.58)/Visible/Collapsed/30 (0.58)/Visible/Collapsed/20,30,40,50') "60 fps on the Play page: High is said to be held at 58 %, and a limit under 60 is named ($($heldSaw -join ' '))"
+            & $check ($sixtyFor[0] -clike 'On this card it also turns ray tracing off*' -and $sixtyFor[1] -clike 'For GeForce RTX 20, 30, 40 and 50.*') "60 fps on the Play page: an older card hears that ray tracing goes off ($($sixtyFor -join ' '))"
             & $check (($sixtyF1 -join ' ') -clike 'True False Not for this card*') "60 fps on the Play page: what F1 kept is shown, and Classic promises it to no other card ($($sixtyF1 -join ' '))"
         } else { & $check $false "60 fps on the Play page: Native's folder of the test is outside of it ($sixtyAt)" }
         $ui.EngineClassic.IsChecked = $true
@@ -19626,7 +19865,7 @@ function Invoke-SelfTest {
     & $check ($ptOff -and (Test-PlaythroughReady) -and $null -eq $script:Playthroughs -and $ui.PlaythroughBox.Visibility -eq 'Collapsed') 'switched off, or with an older program, there is no row and the saves are those of always'
     $ptArgs = foreach ($t in '--name=a b', 'a"b\', 'a\\"b', '\', '') { ConvertTo-ProgramArgument $t }
     & $check (($ptArgs -join '|') -ceq '"--name=a b"|"a\"b\\"|"a\\\\\"b"|"\\"|""') "a name reaches the program as it was typed ($($ptArgs -join '|'))"
-    $need = @('EngineBox', 'EngineTitle', 'EngineClassic', 'EngineNative', 'EngineAbout', 'EngineSavesBtn', 'EngineFailCard', 'EngineFailTitle', 'EngineFailText', 'EngineFailClassicBtn', 'EngineFailAgainBtn', 'EngineFailLogBtn', 'EngineFailCloseBtn',
+    $need = @('EngineBox', 'EngineTitle', 'EngineClassic', 'EngineNative', 'EngineAbout', 'EngineSavesBtn', 'EngineFolderBtn', 'EngineFailCard', 'EngineFailTitle', 'EngineFailText', 'EngineFailClassicBtn', 'EngineFailAgainBtn', 'EngineFailLogBtn', 'EngineFailCloseBtn',
         'EngineFailPlayBtn', 'PrebuildNativePanel', 'NatTitle', 'NatAbout', 'NatStep', 'NatBar', 'NatHow', 'NatStopBtn', 'NeuralNote', 'BetterPicBar', 'BetterPicText', 'BetterPicUseBtn', 'BetterPicCloseBtn', 'ModeConflictBar', 'ModeConflictText', 'ModeConflictUseBtn', 'ModeConflictUndoBtn', 'RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavController', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayPrepareBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
         'PrebuildPreparePanel', 'PrepEstTime', 'PrepDiskSpace', 'PrepRamCap', 'PrepSkipBtn', 'PrepStartBtn',
         'UpdateCheckBtn', 'UpdateBanner', 'UpdateBannerTitle', 'UpdateBannerSub', 'UpdateProgressBar', 'UpdateNowBtn', 'UpdateNotesBtn', 'UpdateLaterBtn',
@@ -20458,6 +20697,14 @@ function Invoke-SelfTest {
             $script:F1Schema = ConvertFrom-F1SchemaJson (Get-SelfTestSchemaFixture)
             Build-F1SettingsUi (Read-SettingsFile (Get-SettingsPath))
             & $check (@($ui.F1TabBar.Children | Where-Object { [string]$_.Tag -eq 'controller' }).Count -eq 0) 'the Settings tab leaves the controller page to its own tab'
+            # As for a player: behind another page the rows wait until they are shown, and are the same then.
+            $rowsWere = "$($script:F1Controls.Count)/$($ui.F1TabBar.Children.Count)/$($ui.F1SearchCount.Text)"
+            $rowsSaw = & {
+                $SelfTest = $false
+                Build-F1SettingsUi (Read-SettingsFile (Get-SettingsPath)); "$($script:F1Built)/$($script:F1Controls.Count)"
+                Show-F1Rows; "$($script:F1Built)"; "$($script:F1Controls.Count)/$($ui.F1TabBar.Children.Count)/$($ui.F1SearchCount.Text)"
+            }
+            & $check ($script:F1Controls.Count -gt 0 -and ($rowsSaw -join ' ') -ceq "False/0 True $rowsWere") "the rows of Settings are made when the page is opened ($($rowsSaw -join ' '))"
             # The slider of the frame-rate cap: said at once, saved once it rests, and kept current with the file.
             $capRow = $script:F1Controls['frame_rate'][0]
             $capBar = $capRow.Control

@@ -233,6 +233,65 @@ pub(super) fn amds_are_written() {
     }
 }
 
+/// How long process disk writes must stay quiet before a pipeline pre-compile process exits.
+const IO_CALM_WINDOW: Duration = Duration::from_secs(4);
+/// Any sample writing at most this many bytes counts as quiet (background log or bookkeeping traffic).
+const IO_CALM_BYTES: u64 = 64 * 1024;
+/// Sampling cadence for [`io_settle`].
+const IO_POLL_STEP: Duration = Duration::from_millis(250);
+
+/// Tracks cumulative write bytes of a process until disk I/O stays quiet for [`IO_CALM_WINDOW`].
+#[derive(Default)]
+struct IoCalm {
+    last_written: Option<u64>,
+    calm_since: Option<Instant>,
+}
+
+impl IoCalm {
+    fn observe(&mut self, written: u64, now: Instant) -> bool {
+        let Some(prev) = self.last_written.replace(written) else {
+            self.calm_since = Some(now);
+            return false;
+        };
+        if written.saturating_sub(prev) > IO_CALM_BYTES {
+            self.calm_since = Some(now);
+            return false;
+        }
+        self.calm_since.is_some_and(|since| now.saturating_duration_since(since) >= IO_CALM_WINDOW)
+    }
+}
+
+/// Cumulative write bytes issued by this process (`GetProcessIoCounters`).
+fn process_write_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS};
+    // SAFETY: zero-initialized plain C struct queried for the current process handle.
+    unsafe {
+        let mut counters: IO_COUNTERS = std::mem::zeroed();
+        (GetProcessIoCounters(GetCurrentProcess(), &mut counters) != 0).then_some(counters.WriteTransferCount)
+    }
+}
+
+/// Waits for Windows' `D3DSCache` SQLite WAL and driver cache threads to finish flushing to disk before the prepare
+/// process exits. Returns `(bytes_written_while_waiting, elapsed)`.
+pub(super) fn io_settle(max_wait: Duration) -> (u64, Duration) {
+    let Some(start_bytes) = process_write_bytes() else {
+        return (0, Duration::ZERO);
+    };
+    let began = Instant::now();
+    let mut calm = IoCalm::default();
+    let mut latest = start_bytes;
+    let _ = calm.observe(start_bytes, began);
+    while began.elapsed() < max_wait {
+        std::thread::sleep(IO_POLL_STEP);
+        let Some(now_bytes) = process_write_bytes() else { break };
+        latest = now_bytes;
+        if calm.observe(now_bytes, Instant::now()) {
+            break;
+        }
+    }
+    (latest.saturating_sub(start_bytes), began.elapsed())
+}
+
 const WINDOWS: &str = r"D3DSCache\";
 
 fn number(n: &str) -> bool {
@@ -315,6 +374,52 @@ pub(super) fn look(last: &mut Option<(Instant, Duration)>) {
         LATELY.store((now.1.saturating_sub(was).as_secs_f64() / (now.0 - when).as_secs_f64().max(0.001) * 1e6) as u64, Relaxed);
     }
     aside();
+    efficiency_aside();
+}
+
+fn efficiency_wanted(said: Option<&str>) -> bool {
+    said.is_some_and(|v| v.trim() == "1")
+}
+
+/// Puts Direct3D background shader-compile threads into Windows efficiency mode (`ThreadPowerThrottling`) without lowering thread priority
+/// (`XIAOHU_NATIVE_DRIVER_EFFICIENCY=1`, off by default). Reduces >50 ms hitches on hybrid/power-limited CPUs.
+fn efficiency_aside() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static KNOWN: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+    if !*ON.get_or_init(|| efficiency_wanted(std::env::var("XIAOHU_NATIVE_DRIVER_EFFICIENCY").ok().as_deref())) {
+        return;
+    }
+    let all = xiaohu_native_loader::Thread::others();
+    let now: BTreeSet<u32> = all.iter().filter(|t| t.name().starts_with("D3D Background")).map(|t| t.id()).collect();
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let new = now.iter().filter(|id| !known.contains(*id)).filter(|id| set_efficiency(**id)).count();
+    if new > 0 {
+        tracing::info!("PC renderer: {new} background driver threads placed in Windows efficiency mode (XIAOHU_NATIVE_DRIVER_EFFICIENCY=1)");
+    }
+    *known = now;
+}
+
+fn set_efficiency(id: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, THREAD_SET_INFORMATION, ThreadPowerThrottling,
+    };
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    // SAFETY: plain handle opened for `SetThreadInformation` and closed immediately; `state` outlives the call.
+    unsafe {
+        let thread = OpenThread(THREAD_SET_INFORMATION, 0, id);
+        if thread.is_null() {
+            return false;
+        }
+        let ok = SetThreadInformation(thread, ThreadPowerThrottling, (&raw const state).cast(), size_of_val(&state) as u32) != 0;
+        CloseHandle(thread);
+        ok
+    }
 }
 
 /// What `XIAOHU_NATIVE_DRIVER_THREADS` says: nothing (Windows chooses), or the processors of [`crate::system::cores::aside`], perhaps with their number.
@@ -403,6 +508,13 @@ fn forget_in(local: &Path, names: &[String]) -> u64 {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn driver_efficiency_switch_is_off_by_default() {
+        assert!(!efficiency_wanted(None) && !efficiency_wanted(Some("0")) && !efficiency_wanted(Some("")));
+        assert!(efficiency_wanted(Some("1")) && efficiency_wanted(Some(" 1 ")));
+        assert!(!set_efficiency(0));
+    }
 
     #[test]
     fn what_the_driver_kept_for_one_program_goes_and_nothing_else() {
@@ -536,5 +648,19 @@ mod tests {
         assert!([None, Some(""), Some(" 0 "), Some("off"), Some("-3"), Some("x")].map(places).iter().all(Option::is_none));
         assert_eq!([Some("1"), Some(" on ")].map(places), [Some(None); 2]);
         assert_eq!(places(Some("4")), Some(Some(4)));
+    }
+
+    #[test]
+    fn io_calm_waits_for_four_quiet_seconds_and_resets_on_burst() {
+        let t0 = Instant::now();
+        let mut calm = IoCalm::default();
+        assert!(!calm.observe(1_000_000, t0));
+        // Small trickle (<= 64 KiB) keeps the calm window advancing.
+        assert!(!calm.observe(1_000_000 + IO_CALM_BYTES, t0 + Duration::from_secs(3)));
+        // A write burst > 64 KiB resets the quiet clock.
+        assert!(!calm.observe(1_000_000 + IO_CALM_BYTES * 3, t0 + Duration::from_secs(4)));
+        assert!(!calm.observe(1_000_000 + IO_CALM_BYTES * 3, t0 + Duration::from_secs(7)));
+        assert!(calm.observe(1_000_000 + IO_CALM_BYTES * 3, t0 + Duration::from_secs(8)));
+        assert!(process_write_bytes().is_some());
     }
 }

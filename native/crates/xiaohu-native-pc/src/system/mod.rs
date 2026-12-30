@@ -16,6 +16,7 @@ mod icon;
 mod imports;
 mod layouts;
 pub(crate) mod memory;
+pub(crate) mod mod_textures;
 mod movies;
 mod network;
 pub(crate) mod pieces;
@@ -26,6 +27,7 @@ mod saves;
 pub(crate) mod screens;
 mod services;
 mod skip;
+mod storage;
 mod store;
 mod streamed;
 mod streams;
@@ -257,6 +259,37 @@ pub(crate) fn more_streamed_memory() -> bool {
 /// Whether the detail of textures hangs on the room there is on the card, as on one with little memory.
 pub(crate) fn budgets_follow() -> bool {
     streamed::budgets_follow()
+}
+
+/// How many bytes of textures the engine may have more before it makes none finer; nothing before there is a pool.
+pub(crate) fn textures_left() -> Option<u64> {
+    streamed::textures_left()
+}
+
+/// Mods are wanted at this start, and none of them is there yet.
+pub(crate) fn mods_come() {
+    file_reads::before_mods();
+    storage::come();
+}
+
+/// They are in, and nothing of the game has run. `textures`: one of them brings some, and may need a moment more. `ours`: so does Native itself, from a
+/// place that one does not know. Then Native brings all of them, for two that change the same file would undo each other's work: the mod finds no way to
+/// the game's files. Does nothing without [`mods_come`].
+pub(crate) fn mods_are_in(textures: bool, ours: bool) {
+    file_reads::look_again();
+    if !ours {
+        storage::are_in(base(), textures);
+    }
+}
+
+/// Whether a mod has its hand in the game's texture files (known once the game has opened the first of them).
+pub(crate) fn textures_are_a_mods() -> bool {
+    storage::taken()
+}
+
+/// How long the read has waited for its turn that waits the longest now.
+pub(crate) fn reads_wait() -> std::time::Duration {
+    reads::longest_now()
 }
 
 /// How the game's memory stands, for the log; nothing if it is not ours.

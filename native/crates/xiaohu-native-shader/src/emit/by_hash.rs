@@ -58,12 +58,28 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
+/// Code identity `(len, fnv)` of the light-probe placement compute shader (`39f0e9aeb156a61c`).
+const LIGHT_PROBES_KEY: (usize, u64) = (333_760, 0x8631_d364_a1b0_2e46);
+
+/// Whether `XIAOHU_NATIVE_LIGHT_PROBES_LOOP` opts in to replacing the unrolled 8-cell grid check
+/// in the light-probe placement shader with a compact loop (off by default).
+pub fn light_probes_loop_enabled_for(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
+fn light_probes_loop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| light_probes_loop_enabled_for(std::env::var("XIAOHU_NATIVE_LIGHT_PROBES_LOOP").ok().as_deref()))
+}
+
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
+    let allow_probes = light_probes_loop();
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
+        .filter(move |r| allow_probes || (r.len, r.fnv) != LIGHT_PROBES_KEY)
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 

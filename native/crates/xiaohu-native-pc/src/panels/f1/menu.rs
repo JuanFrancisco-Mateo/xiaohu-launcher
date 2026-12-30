@@ -115,7 +115,7 @@ struct Rebind {
 
 #[derive(Default)]
 pub(super) struct Menu {
-    open: bool,
+    pub(super) open: bool,
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default on settings pages).
     edit: Option<usize>,
@@ -489,6 +489,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         mouse::clear_menu_clicks();
         return true;
     }
+    super::mods::tick(s);
     // The file dialog (the settings' import, a mod to add) ran on a thread of its own: take its
     // result, and give the title and the menu nothing while it is open.
     // Each return below that gives the menu nothing also drops the clicks
@@ -496,7 +497,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     if let Some((wants, result)) = share::take_picked() {
         let note = match wants {
             share::Wants::Settings => share::finish_pick(s, result),
-            share::Wants::Mod => super::mods::finish_pick(s, result),
+            share::Wants::Mod | share::Wants::ModFolder => super::mods::finish_pick(s, result),
         };
         s.menu.note = Some(note);
         s.menu.held = held;

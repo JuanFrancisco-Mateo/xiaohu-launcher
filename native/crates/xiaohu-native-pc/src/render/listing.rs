@@ -74,7 +74,8 @@ unsafe impl Send for Listing {}
 
 static ON: AtomicBool = AtomicBool::new(false);
 static NOW: Mutex<Option<Listing>> = Mutex::new(None);
-static LISTS: AtomicU64 = AtomicU64::new(0);
+// (From 1 on: a list without a number has 0.)
+static LISTS: AtomicU64 = AtomicU64::new(1);
 /// The lists in the order they went to the card's queues since a frame was begun, with the queue. (They go there while the frame is
 /// recorded and after that.)
 static RAN: Mutex<Option<Vec<(u64, usize)>>> = Mutex::new(None);

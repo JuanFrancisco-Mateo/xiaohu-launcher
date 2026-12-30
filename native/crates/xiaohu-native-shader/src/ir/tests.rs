@@ -575,3 +575,60 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
     // (53 even codes named, and each web's six sites alone)
     assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
 }
+
+/// With `XIAOHU_NATIVE_LANE_STEER_SKIP=1`, a lane read in a skipped region keeps the wave64 skip
+/// only where its value steers a branch (directly, through joins, or stored and loaded back).
+/// With the switch off (default), any lane read in a looping region still keeps the skip.
+#[test]
+fn a_lane_read_keeps_the_skip_only_where_its_value_steers_a_branch() {
+    const READ: u32 = 0x7E0E_0500; // v_readfirstlane_b32 s7, v0
+    const COUNT: [u32; 3] = [
+        0xBE86_0380, // s_mov_b32 s6, 0
+        0x8106_8106, // s_add_i32 s6, s6, 1
+        0xBF03_0006, // s_cmp_ge_i32 s6, s0
+    ];
+    const AGAIN: u32 = 0xBF84_FFFD; // s_cbranch_scc0 to the increment
+    let skip_body = |body: &[u32]| -> Program {
+        let mut words = vec![
+            0x7D88_0000,                       // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A,                       // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0000 | (body.len() as u32), // s_cbranch_execz past body
+        ];
+        words.extend_from_slice(body);
+        words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+        built(&words)
+    };
+    // Read for the lanes only (v_mov_b32 v1, s7).
+    let beside = skip_body(&[&[READ, 0x7E02_0207][..], &COUNT, &[AGAIN]].concat());
+    // Used as the loop's bound (s_cmp_ge_i32 s6, s7).
+    let bound = skip_body(&[READ, COUNT[0], COUNT[1], 0xBF03_0706, AGAIN]);
+    // Stored and loaded back as the bound (s_store_dword s7, s[2:3], 0; s_load_dword s9, s[2:3], 0;
+    // s_waitcnt lgkmcnt(0); s_cmp_ge_i32 s6, s9).
+    let stored = skip_body(&[
+        READ,
+        0xF440_01C1,
+        0xFA00_0000,
+        0xF400_0241,
+        0xFA00_0000,
+        0xBF8C_C07F,
+        COUNT[0],
+        COUNT[1],
+        0xBF03_0906,
+        AGAIN,
+    ]);
+    for deep in [false, true] {
+        // Off by default: cautious guard keeps the skip even when the lane read steers nothing.
+        with_lane_steer_skip(false, || {
+            assert!(without_skips(&beside, deep).is_none());
+            assert!(without_skips(&bound, deep).is_none());
+            assert!(without_skips(&stored, deep).is_none());
+        });
+        // On: drops the skip for `beside` while keeping it for `bound` and `stored`.
+        with_lane_steer_skip(true, || {
+            let stripped = without_skips(&beside, deep).expect("the lane steers nothing");
+            assert_eq!(branches_named(&stripped, "s_cbranch_execz"), 0);
+            assert!(without_skips(&bound, deep).is_none());
+            assert!(without_skips(&stored, deep).is_none());
+        });
+    }
+}

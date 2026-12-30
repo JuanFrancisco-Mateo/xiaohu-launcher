@@ -9,7 +9,10 @@
 //! Our classic engine has the same (`XIAOHU_SECOND_QUEUE`, by itself on NVIDIA cards from 10 GB on): 1.24 ms less of a frame of 22 on an RTX 4070, turning on the
 //! spot, 27 Dec 2026. An older form of it, with waits between the two queues that were that engine's own, had cost the even pace (10 Dec: the
 //! slowest hundredth of the frames 28 to 30 ms instead of 24 to 26). Those waits were never here: the queues wait for each other where the title says so.
-//! **In this engine nobody has run it yet, so it is off by itself on every card until one run has shown both ways** ([`BY_ITSELF`]).
+//! **In this engine it wins nothing, so it is off by itself on every card** ([`BY_ITSELF`]). 30 Dec 2026, RTX 4070, 1440p with rays, 300 s: 49.5 frames a second with it,
+//! 49.4 to 49.7 without. Beware of turns: in one run in which it goes on and off, frames are 1.0 to 1.4 ms shorter with it, but there the frames without
+//! it are slower than where it was never put in place. Only whole runs tell.
+//! F1 > Picture has a row for who wants to try it.
 //!
 //! `XIAOHU_NATIVE_PC_PARTS=second_queue` has it take turns in one run ([`taken_over`]).
 //!
@@ -35,7 +38,7 @@ use super::parts::SECOND_QUEUE;
 
 const SWITCH: &str = "XIAOHU_NATIVE_SECOND_QUEUE";
 
-/// Whether it is on by itself on the cards the classic engine was measured with ([`LEAST_MB`]). No until one run of this engine has shown both ways.
+/// Whether it is on by itself on the cards the classic engine was measured with ([`LEAST_MB`]). No: whole runs show no gain.
 const BY_ITSELF: bool = false;
 
 /// A card of 10 GB says some 10,050 MB, one of 8 GB at most 8,200: the least it was measured with.
@@ -724,9 +727,21 @@ impl Without {
     }
 }
 
+/// These stay beside the draws (`XIAOHU_NATIVE_SECOND_QUEUE_FEWER=0`: they go, too): another engine from the same root found that the others alone make
+/// frames shorter, and only so was it tried here at length (30 Dec 2026).
+/// (0x5c43 of 0xde4f. Who found that out: CREDITS.md.)
+const NOT_SHORTER: u32 = 0xde4f & !0x5c43;
+
+/// `said`: which passes stay, in words; `fewer`: those of [`NOT_SHORTER`], where nothing is said.
+fn stays(said: Option<&str>, fewer: bool) -> Option<Without> {
+    said.map_or_else(|| fewer.then(|| Without { bits: vec![NOT_SHORTER], frames: 600 }), Without::of)
+}
+
 fn without() -> Option<&'static Without> {
     static WITHOUT: OnceLock<Option<Without>> = OnceLock::new();
-    WITHOUT.get_or_init(|| std::env::var("XIAOHU_NATIVE_SECOND_QUEUE_WITHOUT").ok().and_then(|text| Without::of(&text))).as_ref()
+    WITHOUT
+        .get_or_init(|| stays(std::env::var("XIAOHU_NATIVE_SECOND_QUEUE_WITHOUT").ok().as_deref(), !std::env::var("XIAOHU_NATIVE_SECOND_QUEUE_FEWER").is_ok_and(|v| v.trim() == "0")))
+        .as_ref()
 }
 
 /// What may go there next, of what may now and what was held back.
@@ -834,6 +849,9 @@ mod tests {
         assert_eq!([0, 9, 10, 19, 20].map(|n| two.now(n, 7)), [1, 1, 2, 2, 1]);
         let each = Without::of(" each:10").unwrap();
         assert_eq!([0, 10, 20, 30, 40, 50].map(|n| each.now(n, 0b101_0010)), [0, 0b101_0010, 0b10, 0b1_0000, 0b100_0000, 0]);
+        // Those that win nothing, only where nobody says others.
+        assert_eq!((stays(None, false), stays(Some("20"), true), stays(Some("x"), true)), (None, Without::of("20"), None));
+        assert_eq!(0xde4f & !stays(None, true).unwrap().now(0, 0xde4f), 0x5c43);
         // What stayed back may go again.
         let back = AtomicU32::new(0);
         back.fetch_or(0b110 & 0b10, Ordering::Relaxed);

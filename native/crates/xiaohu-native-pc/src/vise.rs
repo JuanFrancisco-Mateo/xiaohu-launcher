@@ -13,6 +13,7 @@ use std::ffi::c_void;
 use std::ops::Range;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::OnceLock;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
@@ -38,6 +39,11 @@ const THEIR_GAME: &str = "VISE_GAME_DIR";
 pub(crate) const CORE: &str = "vise_core.dll";
 /// VISE's way into Classic. Here it would start VISE a second time.
 const PROXY: &str = "xinput1_4.dll";
+/// The plugin of VISE's own that brings textures, and where it looks for them in VISE's folder.
+const TEXTURES: &str = "vise-textures.asi";
+const TEXTURES_LIE: [&str; 2] = [r"mods\textures", "packages"];
+/// It has this function from VISE 1.0 on. Those before took only a program exactly as large as the console's, and ours is larger.
+const EARLY: &std::ffi::CStr = c"vise_plugin_start_early";
 /// Profiles made here are called so, and never read as somebody's own.
 const MADE: &str = "xiaohu-native-";
 const SCHEMA: &str = "vise.profile.v1";
@@ -289,6 +295,56 @@ fn is_vise(file: &Path) -> bool {
     info.is_some_and(|info| info.is_dll() && has(&info, SET_IMAGE) && has(&info, BOOTSTRAP))
 }
 
+/// Whether there is a file with a texture in this folder or `deeper` ones. (No links are followed, and a folder with a dot before its name is switched off.)
+fn has_a_texture(folder: &Path, deeper: usize) -> bool {
+    let Ok(files) = std::fs::read_dir(folder) else { return false };
+    files.flatten().any(|file| {
+        let Ok(kind) = file.file_type() else { return false };
+        let name = file.file_name().to_string_lossy().to_ascii_lowercase();
+        if kind.is_dir() { deeper > 0 && !name.starts_with('.') && has_a_texture(&file.path(), deeper - 1) } else { kind.is_file() && name.ends_with(".dgtex") }
+    })
+}
+
+/// What VISE's plugin for textures will do with this program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Textures {
+    /// It is not there, or has nothing to bring.
+    None,
+    /// It is too old for a program of this size.
+    Old,
+    Come,
+}
+
+fn textures(root: &Path) -> Textures {
+    let plugin = root.join("plugins").join(TEXTURES);
+    if !is_a_file(&plugin) || !TEXTURES_LIE.iter().any(|folder| has_a_texture(&root.join(folder), 8)) {
+        return Textures::None;
+    }
+    let info = std::fs::read(&plugin).ok().and_then(|bytes| ImageInfo::parse(&bytes).ok());
+    let new = info.is_some_and(|info| info.exports.iter().any(|export| export.name.as_deref().map(str::as_bytes) == Some(EARLY.to_bytes())));
+    if new { Textures::Come } else { Textures::Old }
+}
+
+static TEXTURES_ARE: OnceLock<Textures> = OnceLock::new();
+
+/// What VISE's plugin for textures does at this start ([`brings_textures`]).
+pub(crate) fn textures_are() -> Textures {
+    TEXTURES_ARE.get().copied().unwrap_or(Textures::None)
+}
+
+/// Whether VISE runs and brings textures, so that the game's first texture file waits for it. (It begins on a thread of its own.)
+pub(crate) fn brings_textures() -> bool {
+    if !crate::mods::vise_runs() {
+        return false;
+    }
+    let textures = folder().map_or(Textures::None, |root| textures(&root));
+    if textures == Textures::Old {
+        tracing::warn!("mods: {TEXTURES} is older than VISE 1.0 and does nothing in this version of the game, which is larger than the console's: VISE 1.2.1 or newer brings one that does");
+    }
+    _ = TEXTURES_ARE.set(textures);
+    textures == Textures::Come
+}
+
 /// Loads VISE and has it begin. What it brings itself (`plugins`, `scripts`) is VISE's own doing.
 fn bootstrap(root: &Path, base: usize, size: u32) -> Result<(), String> {
     if !is_vise(&root.join(CORE)) {
@@ -516,6 +572,24 @@ mod tests {
         for broken in ["", "[]", "{", "{\"a\"", "{\"a\":", "{\"a\":\"", "{\"a\\", "{\"a\":[1,{\"b\":2}", "nothing"] {
             assert_eq!(member(broken, "z"), None, "{broken}");
         }
+    }
+
+    #[test]
+    fn textures_are_waited_for_only_where_there_are_some() {
+        let folder = Folder::new("textures");
+        let root = folder.vise();
+        let deep = root.join(r"mods\textures\ground");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+        std::fs::copy(r"C:\Windows\System32\version.dll", root.join("plugins").join(TEXTURES)).unwrap();
+        assert_eq!(textures(&root), Textures::None, "the plugin alone");
+        std::fs::create_dir_all(root.join(r"mods\textures\.disabled")).unwrap();
+        std::fs::write(root.join(r"mods\textures\.disabled\a.dgtex"), b"x").unwrap();
+        assert_eq!(textures(&root), Textures::None, "one that is switched off");
+        std::fs::write(deep.join("A.DGTEX"), b"x").unwrap();
+        assert_eq!(textures(&root), Textures::Old, "a library without the function the newer ones have");
+        std::fs::remove_file(root.join("plugins").join(TEXTURES)).unwrap();
+        assert_eq!(textures(&root), Textures::None, "textures alone");
     }
 
     #[test]

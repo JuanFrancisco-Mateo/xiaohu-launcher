@@ -6,10 +6,29 @@ use xiaohu_native_game::settings::ScreenEffect;
 
 /// So many levels coarser than the engine asks for are the textures of the files.
 static COARSER: AtomicU32 = AtomicU32::new(0);
+/// Additional automatic mip step-down while VRAM stays over budget (`render::limit`).
+static AUTO_COARSER: AtomicU32 = AtomicU32::new(0);
 
 /// The finest `levels` levels of every texture stay in the files, near and far.
 pub fn leave_out_levels(levels: u32) {
     COARSER.store(levels.min(3), Relaxed);
+}
+
+/// Sets the automatic VRAM-pressure mip step-down without overwriting the player's setting.
+pub(crate) fn set_auto_coarser(levels: u32) {
+    AUTO_COARSER.store(levels.min(3), Relaxed);
+}
+
+fn effective_coarser(manual: u32, auto: u32) -> u32 {
+    manual.saturating_add(auto).min(3)
+}
+
+/// So many levels coarser a texture is that the engine wants as fine as `band` (3: the nearest). With `XIAOHU_NATIVE_ROAD_SHARP_TIGHT=1` what is far is one level
+/// coarser on a full card (`thins`, [`super::at_speed::thins_far`]), and the nearest is left out of the automatic step (`keeps`,
+/// [`super::at_speed::keeps_road`]), but only as long as nothing in use lies outside the card: where everything is near nothing else could give room.
+fn band_drop(band: u32, manual: u32, auto: u32, thins: bool, keeps: bool) -> u32 {
+    let auto = if band >= 3 && keeps { 0 } else { auto.max(u32::from(thins && band <= 1)) };
+    effective_coarser(manual, auto)
 }
 
 /// In place of the engine's choice of how fine a texture is wanted: 3 (the finest) to 0, one less with every threshold that its distance (squared)
@@ -24,7 +43,9 @@ extern "system" fn level(distance: f32, thresholds: *const f32, count: u32, scal
     };
     // (What cannot be compared counts as reached, as in the engine's.)
     let passed = thresholds.iter().position(|&t| t > distance).unwrap_or(thresholds.len());
-    3u32.saturating_sub(passed as u32).saturating_sub(COARSER.load(Relaxed))
+    let band = 3u32.saturating_sub(passed as u32);
+    let drop = band_drop(band, COARSER.load(Relaxed), AUTO_COARSER.load(Relaxed), super::at_speed::thins_far(), super::at_speed::keeps_road());
+    band.saturating_sub(drop)
 }
 
 /// How far each of three kinds of reflected light reaches, for each quality of it: four numbers a kind, of which the engine divides by the difference
@@ -477,5 +498,27 @@ mod tests {
         assert!(unsafe { apply_sites(other.as_mut_ptr() as usize, &packed, 0x13, &HALF_CALL_YES) });
         assert_eq!(&other[0x13..0x18], [0xB8, 1, 0, 0, 0]);
         assert!(other[..0x13] == before[..0x13] && other[0x18..] == before[0x18..]);
+    }
+
+    #[test]
+    fn auto_coarser_composes_with_manual_without_overflow() {
+        assert_eq!(effective_coarser(0, 0), 0);
+        assert_eq!(effective_coarser(0, 1), 1);
+        assert_eq!(effective_coarser(1, 1), 2);
+        assert_eq!(effective_coarser(2, 2), 3);
+    }
+
+    #[test]
+    fn road_sharp_protects_nearest_band_and_thins_far_bands_when_tight() {
+        // Off: uniform automatic drop across all bands, including nearest band 3. So it is where something in use lies outside the card.
+        assert_eq!([0, 1, 2, 3].map(|b| band_drop(b, 0, 1, false, false)), [1, 1, 1, 1]);
+        assert_eq!([0, 1, 2, 3].map(|b| band_drop(b, 0, 1, true, false)), [1, 1, 1, 1]);
+        assert_eq!([0, 1, 2, 3].map(|b| band_drop(b, 0, 0, false, false)), [0; 4]);
+        // On + auto step: nearest band 3 keeps 0 automatic drop; far/mid bands 0..=2 drop 1.
+        assert_eq!([0, 1, 2, 3].map(|b| band_drop(b, 0, 1, false, true)), [1, 1, 1, 0]);
+        // On + tight VRAM (even with auto=0): far bands 0..=1 drop 1 to pay for sharp near roads.
+        assert_eq!([0, 1, 2, 3].map(|b| band_drop(b, 0, 0, true, true)), [1, 1, 0, 0]);
+        // Manual player texture reduction still applies to every band.
+        assert_eq!([0, 1, 2, 3].map(|b| band_drop(b, 1, 1, true, true)), [2, 2, 2, 1]);
     }
 }

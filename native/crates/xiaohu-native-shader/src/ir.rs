@@ -1137,6 +1137,29 @@ thread_local! {
     static STALL_GUARD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`note_still_wide`].
     static STILL_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static TEST_LANE_STEER_SKIP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Opt-in `XIAOHU_NATIVE_LANE_STEER_SKIP=1` (default off): keeps a wave64 skip around a loop
+/// that reads a lane into scalars (`v_readfirstlane`/`v_readlane`) only when a value derived
+/// from that lane read actually steers a branch or indirect jump in the skipped region
+/// (from upstream PR #802, cafe, GPL-3.0-or-later).
+fn lane_steer_skip() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LANE_STEER_SKIP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("XIAOHU_NATIVE_LANE_STEER_SKIP").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+pub(crate) fn with_lane_steer_skip<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = TEST_LANE_STEER_SKIP.replace(Some(on));
+    let r = f();
+    TEST_LANE_STEER_SKIP.set(before);
+    r
 }
 
 /// Whether [`without_skips`] leaves out the cautious half of its stall guard (the skips kept
@@ -1661,18 +1684,66 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
             false
         };
-        let reads_lanes = (0..n).filter(|&x| inside[x]).any(|x| {
-            p.blocks[x]
-                .insts
-                .iter()
-                .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
-        });
+        let lane_read = |i: &Inst| {
+            i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane")
+        };
+        let lane_guard = if lane_steer_skip() {
+            // The values a lane read of the region reaches: through any instruction or join that
+            // reads one, and, once a scalar or memory store takes one, through every scalar load
+            // of the region (the store may be read back).
+            let mut steered: std::collections::HashSet<Value> = std::collections::HashSet::new();
+            let mut loads_too = false;
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for x in (0..n).filter(|&x| inside[x]) {
+                    let block = &p.blocks[x];
+                    for phi in &block.phis {
+                        if phi.args.iter().any(|a| steered.contains(a)) {
+                            changed |= steered.insert(phi.value);
+                        }
+                    }
+                    for inst in &block.insts {
+                        let name = inst.name();
+                        let reached = lane_read(inst)
+                            || inst.reads.iter().any(|r| steered.contains(&r.1))
+                            || loads_too
+                                && (name.starts_with("s_load")
+                                    || name.starts_with("s_buffer_load"));
+                        if !reached {
+                            continue;
+                        }
+                        if inst.writes.is_empty() && !matches!(inst.fields, Fields::Sopp { .. }) {
+                            changed |= !loads_too;
+                            loads_too = true;
+                        }
+                        for w in &inst.writes {
+                            changed |= steered.insert(w.1);
+                        }
+                    }
+                }
+            }
+            // Whether such a value decides a way through the region: a branch (or a jump to a
+            // register) that reads one.
+            (0..n).filter(|&x| inside[x]).any(|x| {
+                matches!(p.blocks[x].exit, Exit::Branch { .. } | Exit::Indirect)
+                    && p.blocks[x]
+                        .insts
+                        .last()
+                        .is_some_and(|last| last.reads.iter().any(|r| steered.contains(&r.1)))
+            })
+        } else {
+            (0..n)
+                .filter(|&x| inside[x])
+                .any(|x| p.blocks[x].insts.iter().any(lane_read))
+        };
         let start: State = (first, b, facts);
         // A loop that provably never ends for a wave with no lane is always guarded. The
         // second test (a region that reads lanes and has any loop at all) is a cautious one
         // that also holds for loops bounded by scalar counters, which end on any wave; it is
-        // left out under `stall_guard_off`.
-        decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
+        // left out under `stall_guard_off` and narrowed to branch-steering reads under
+        // `XIAOHU_NATIVE_LANE_STEER_SKIP=1`.
+        decided_cycle(start.clone()) || !stall_guard_off() && lane_guard && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {

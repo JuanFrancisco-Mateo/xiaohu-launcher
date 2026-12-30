@@ -8,30 +8,54 @@ use std::sync::atomic::AtomicUsize;
 use xiaohu_native_game::hooks::{Function, Hooks};
 
 mod aim_range;
+pub(crate) mod at_speed;
 mod bare_vehicle;
 mod bedside;
 mod body_detail;
 pub mod budget;
 pub mod car_detail;
 mod console_only;
+mod corner_room;
+mod coronas_batch;
+mod cpu_hotspots;
 pub mod crowds;
 pub mod cutscene_bars;
 pub(crate) mod cutscene_question;
+mod early_flush;
+mod fast_shared_pages;
 pub mod finer;
+pub(crate) mod gather_rest;
 pub mod effects;
+pub(crate) mod exit_game;
+mod extra_guards;
 mod fast_sim;
 pub mod first_person;
+pub(crate) mod fog_rest;
+pub(crate) mod frame_heap;
 mod full_pool;
+pub(crate) mod gap;
+mod hot_loops;
+mod in_place;
+mod instance_batch;
 mod instance_list;
 pub(crate) mod jobs;
+pub(crate) mod light_parts;
+mod light_grids;
+mod lists_of_returns;
 mod lock_loop;
+mod many_doors;
 pub mod map_cursor;
 mod mends;
+pub(crate) mod mirror_rest;
+mod mpmc_pause;
 pub(crate) mod object_room;
 mod one_shot;
 pub(crate) mod order;
+mod own_core;
 pub(crate) mod parts;
+mod parts_guard;
 mod photos;
+pub(crate) mod probe_rest;
 mod queue_turn;
 pub mod rain;
 mod rain_range;
@@ -40,12 +64,16 @@ pub(crate) mod ray_ahead;
 mod ray_scene;
 mod record_guard;
 mod record_room;
+mod recording_blocks;
 mod reflection_tiles;
 mod requests;
 pub mod shapes;
 mod save_wait;
+mod shadow_sharpness;
+mod sharp_shadows;
 mod shared_shader;
 mod small;
+mod sound_effects;
 mod stale_job;
 pub(crate) mod sun_form;
 mod tables;
@@ -53,16 +81,22 @@ mod textures;
 pub mod threads;
 pub(crate) mod threads_async;
 pub(crate) mod title_ends;
+mod vehicle_pools;
 mod uploads;
 pub mod view_angle;
 mod wait_events;
+mod warm_wakes;
+mod water_clock;
 pub(crate) mod water_rest;
+pub(crate) mod wave_rest;
 mod weather;
 mod weathers;
 pub mod wide_interface;
+mod world_fade;
 
 pub(crate) use mends::{over_60, scripts_asked};
 pub use small::leave_out_levels;
+pub(crate) use small::set_auto_coarser;
 
 /// Where the engine has its functions and data.
 pub fn places() -> Result<&'static Hooks, String> {
@@ -132,8 +166,11 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         tables::install(base, hooks)?;
         textures::install(base)?;
         small::install(base, hooks)?;
+        corner_room::install(base);
+        in_place::install(base);
         jobs::install(base)?;
         order::install(base, hooks)?;
+        light_parts::install(base);
         effects::install(base)?;
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
@@ -158,8 +195,28 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         console_only::install(base);
         body_detail::install(base);
         water_rest::install(base);
+        probe_rest::install(base);
+        gather_rest::install(base);
+        mirror_rest::install(base);
+        wave_rest::install(base);
+        fog_rest::install(base);
         sun_form::install(base);
+        shadow_sharpness::install(base);
+        sharp_shadows::install(base);
         aim_range::install(base);
+        early_flush::install(base);
+        gap::install(base);
+        fast_shared_pages::install(base);
+        water_clock::install(base);
+        world_fade::install(base);
+        cpu_hotspots::install(base);
+        hot_loops::install(base);
+        frame_heap::install(base);
+        recording_blocks::install(base);
+        instance_batch::install(base);
+        mpmc_pause::install(base);
+        coronas_batch::install(base);
+        light_grids::install(base);
     }
     cutscene_bars::install(base);
     // SAFETY: by contract.
@@ -173,13 +230,22 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     record_room::install(crate::title::BUILD, base);
     instance_list::install(crate::title::BUILD, base);
     // SAFETY: by contract.
+    unsafe { at_speed::install(base) };
+    // SAFETY: by contract.
     unsafe {
         wait_events::install(base);
         title_ends::install(base);
+        extra_guards::install(base);
+        many_doors::install(base);
+        lists_of_returns::install(base);
+        sound_effects::install(base);
+        vehicle_pools::install(base);
         stale_job::install(base);
         full_pool::install(base);
         bare_vehicle::install(base);
+        parts_guard::install(base);
         save_wait::install(base);
+        exit_game::install(base);
         mends::install(base);
     }
     // SAFETY: all engine sites are still idle. Abort startup on a partial installation.

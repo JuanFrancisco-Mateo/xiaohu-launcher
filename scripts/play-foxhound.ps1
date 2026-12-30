@@ -1686,9 +1686,9 @@ if (-not $victory -or -not (Test-Path -LiteralPath $victory -PathType Leaf)) {
         Write-Host 'Or the zip was not unpacked whole: unpack it again (right-click it, Extract All), then start again.'
         exit 1
     }
-    # Not built yet: build here once (prefers crate `victory` if present, else Xiaohu's `xiaohu`).
+    # Not built yet: build here once. (The package is called victory, and so is its program; its folder is apps\xiaohu. Both engines: Build-From-Source.cmd.)
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No target\$Build\victory.exe, and no cargo to build it with: install Rust (README), then start this again."; exit 1 }
-    $pkg = if (Test-Path -LiteralPath (Join-Path $repo 'apps\victory') -PathType Container) { 'victory' } else { 'xiaohu' }
+    $pkg = 'victory'
     Write-Host "Building $xiaohuBrand ($pkg, a few minutes the first time) ..."
     Push-Location -LiteralPath $repo
     try {

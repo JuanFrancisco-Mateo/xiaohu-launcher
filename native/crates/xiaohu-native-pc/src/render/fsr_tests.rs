@@ -354,3 +354,13 @@ fn a_picture_fsr_refuses_is_stretched() {
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
+
+#[test]
+fn radeon_fsr31_default_selects_3_1_on_rdna2_and_rdna3_only() {
+    let cards = [None, Some(Radeon::Rdna2), Some(Radeon::Rdna3), Some(Radeon::Later)];
+    assert_eq!(cards.map(|c| wants_three_with(None, c, false)), [false; 4]);
+    assert_eq!(cards.map(|c| wants_three_with(None, c, true)), [false, true, true, false]);
+    // Explicit override still wins when the default switch is on.
+    assert_eq!(cards.map(|c| wants_three_with(Some("auto"), c, true)), [false; 4]);
+    assert_eq!(cards.map(|c| wants_three_with(Some("3.1"), c, true)), [true; 4]);
+}

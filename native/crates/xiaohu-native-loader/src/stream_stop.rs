@@ -5,8 +5,10 @@
 //! with nothing left to give back, while the player waits for what is loaded. Its own code goes on behind it: the next instruction jumps to the
 //! function's end, and the next frame looks again. It is a developer's check, not a state the game cannot leave.
 //!
-//! So the pool is asked for more room, and the thread goes on behind the `int3`. Where there is no more room it goes on all the same for ten
-//! seconds, for what is on its way may still come back; then the stop is left to the crash report.
+//! So the pool is asked for more room, and the thread goes on behind the `int3`, for as long as the game comes by here: once a frame, so its frames are
+//! made. Nothing is left half done by that: with the pool just as full and nobody waiting for a load the game takes the same way to the end by itself
+//! (the test before the `int3`). What is on its way may still come back; if it never does, the player sees a load that does not end, and can leave by the
+//! menu. The log has a line when it begins and one a minute ([`EVERY`]).
 //!
 //! Players met it on two 6 GB cards. From our own engine for the emulated console (`crates/xiaohu-loader/src/stream_stop.rs`), which goes on only
 //! where it could give room.
@@ -29,8 +31,8 @@ const TESTS_CODE: [u8; 26] = [
 ];
 const STOP: usize = 0x227_9daa;
 
-/// So long it goes on with no more room to give, counted from the last time there was some.
-const MOST: Duration = Duration::from_secs(10);
+/// How often it is said, while it goes on.
+const EVERY: Duration = Duration::from_secs(60);
 /// A stop so long after the last one is another matter.
 const APART: Duration = Duration::from_secs(2);
 
@@ -39,11 +41,13 @@ static GIVE_ROOM: OnceLock<fn() -> bool> = OnceLock::new();
 static STOPS: Mutex<Option<Stops>> = Mutex::new(None);
 static COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Stops in a row: since when without more room, and the last one.
+/// Stops in a row: since when without more room, the last one and whether there was some then, and when it was last said.
 #[derive(Clone, Copy)]
 struct Stops {
     since: Instant,
     last: Instant,
+    given: bool,
+    said: Instant,
 }
 
 /// Has it answered in the program mapped at `base`, if its code is the known one; whether it does. `give_room` lets the pool have more in use, and
@@ -56,14 +60,17 @@ pub fn go_on_with_a_full_pool(base: usize, give_room: fn() -> bool) -> bool {
     on
 }
 
-/// Whether the game goes on from a stop at `now`; `given`: the pool has more room now.
-fn goes_on(stops: &mut Option<Stops>, now: Instant, given: bool) -> bool {
-    let since = match *stops {
+/// The game stopped at `now`; `given`: the pool has more room now. If that is to be said: for how long there has been none to give.
+fn stopped(stops: &mut Option<Stops>, now: Instant, given: bool) -> Option<Duration> {
+    let before = *stops;
+    let since = match before {
         Some(stops) if !given && now.saturating_duration_since(stops.last) < APART => stops.since,
         _ => now,
     };
-    *stops = Some(Stops { since, last: now });
-    now.saturating_duration_since(since) < MOST
+    let says = before.is_none_or(|stops| stops.given != given || now.saturating_duration_since(stops.said) >= EVERY);
+    let said = before.filter(|_| !says).map_or(now, |stops| stops.said);
+    *stops = Some(Stops { since, last: now, given, said });
+    says.then(|| now.saturating_duration_since(since))
 }
 
 /// Whether it is that `int3`. (Windows says the byte itself or the one behind it.)
@@ -81,24 +88,23 @@ pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     // SAFETY: this thread's last error, which the game's code may ask for next.
     let last = unsafe { GetLastError() };
     let given = GIVE_ROOM.get().is_some_and(|give| give());
-    let on = goes_on(&mut STOPS.lock().unwrap_or_else(PoisonError::into_inner), Instant::now(), given);
-    let times = COUNT.fetch_add(1, Relaxed) + 1;
-    if times.is_power_of_two() || !on {
-        tracing::warn!(
-            "the game stopped over its full pool of streamed memory ({times} times): {}",
-            match (on, given) {
-                (true, true) => "the pool got more room, it goes on",
-                (true, false) => "there is no more room to give, it goes on for a while",
-                _ => "nothing came back for too long, left to crash",
-            }
-        );
+    let says = stopped(&mut STOPS.lock().unwrap_or_else(PoisonError::into_inner), Instant::now(), given);
+    let times = COUNT.fetch_add(1, Relaxed).wrapping_add(1);
+    if let Some(without) = says {
+        if given {
+            tracing::warn!("the game stopped over its full pool of streamed memory ({times} times): the pool got more room, it goes on");
+        } else {
+            tracing::warn!(
+                "the game stopped over its full pool of streamed memory ({times} times): there has been no more room to give for {} s; it goes on, and what \
+                 it loads waits until something comes back",
+                without.as_secs()
+            );
+        }
     }
-    if on {
-        ctx.Rip = (base + STOP + 1) as u64;
-    }
+    ctx.Rip = (base + STOP + 1) as u64;
     // SAFETY: as above.
     unsafe { SetLastError(last) };
-    on
+    true
 }
 
 #[cfg(test)]
@@ -118,22 +124,41 @@ mod tests {
     }
 
     #[test]
-    fn it_goes_on_while_there_is_room_and_ten_seconds_without() {
+    fn it_is_said_when_it_begins_and_once_a_minute() {
         let begin = Instant::now();
-        let at = |s: f32| begin + Duration::from_secs_f32(s);
+        let at = |s: u64| begin + Duration::from_secs(s);
+        let some = |s: u64| Some(Duration::from_secs(s));
         let mut stops = None;
-        assert!(goes_on(&mut stops, at(0.0), true));
-        assert!(goes_on(&mut stops, at(1.0), false));
-        // (It counts from the last room given.)
-        for n in 2..10 {
-            assert!(goes_on(&mut stops, at(n as f32), false), "{n}");
-        }
-        assert!(!goes_on(&mut stops, at(10.5), false));
-        assert!(goes_on(&mut stops, at(11.0), true), "room came after all");
-        assert!(goes_on(&mut stops, at(12.0), false));
+        assert_eq!(stopped(&mut stops, at(0), true), some(0));
+        // No more room from here on: that is another word, and it counts from the last room given.
+        assert_eq!(stopped(&mut stops, at(1), false), some(1));
+        let said: Vec<u64> = (2..=300).filter(|&s| stopped(&mut stops, at(s), false).is_some()).collect();
+        assert_eq!(said, [61, 121, 181, 241]);
+        assert_eq!(stopped(&mut stops, at(301), false), some(301));
+        // Room after all, and none again.
+        assert_eq!(stopped(&mut stops, at(302), true), some(0));
+        assert_eq!(stopped(&mut stops, at(303), false), some(1));
         // Much later: another matter, with a time of its own.
-        assert!(goes_on(&mut stops, at(100.0), false));
-        assert!(goes_on(&mut stops, at(101.0), false));
+        assert_eq!(stopped(&mut stops, at(900), false), some(0));
+        // One now and then does not fill the log.
+        assert!((1..20).all(|n| stopped(&mut stops, at(900 + 3 * n), false).is_none()));
+        assert_eq!(stopped(&mut stops, at(960), false), some(0));
+    }
+
+    #[test]
+    fn the_game_goes_on_from_that_stop_however_often_it_comes() {
+        const BASE: usize = 0x1_4000_0000;
+        GUARDED_BASE.store(BASE, Relaxed);
+        for _ in 0..1000 {
+            // SAFETY: plain data.
+            let (mut ctx, mut fault): (CONTEXT, EXCEPTION_RECORD) = unsafe { std::mem::zeroed() };
+            fault.ExceptionCode = EXCEPTION_BREAKPOINT;
+            fault.ExceptionAddress = (BASE + STOP) as *mut _;
+            ctx.Rip = (BASE + STOP) as u64;
+            assert!(recover(&fault, &mut ctx));
+            assert_eq!(ctx.Rip, (BASE + STOP + 1) as u64);
+        }
+        GUARDED_BASE.store(0, Relaxed);
     }
 
     #[test]

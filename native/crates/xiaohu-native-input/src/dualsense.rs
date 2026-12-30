@@ -48,6 +48,7 @@ const ROWS: &[Row] = &[
     row("ds_swipe_right_hold", None, O::SwipeHoldRight, button),
     row("sc_haptics", None, O::GripHaptics, switch),
     row("sc_gyro", None, O::GyroAim, percent),
+    row("ds_gyro", None, O::SonyGyroAim, percent),
 ];
 
 fn is_one_of(word: &str, words: &[&str]) -> bool {
@@ -246,6 +247,7 @@ mod tests {
         assert_eq!(["5", "10", "0", "11"].map(|w| of("ds_touch_speed", w)), [Some(Some(1.0)), Some(Some(3.0)), None, None]);
         assert_eq!(["default", "off", "cross", "touchpad"].map(|w| of("ds_swipe_up", w)), [Some(None), Some(Some(0.0)), Some(Some(1.0)), Some(Some(16.0))]);
         assert_eq!(["off", "50", "300", "301", "x"].map(|w| of("sc_gyro", w)), [Some(Some(0.0)), Some(Some(0.5)), Some(Some(3.0)), None, None]);
+        assert_eq!(["off", "25", "100", "300", "301"].map(|w| of("ds_gyro", w)), [Some(Some(0.0)), Some(Some(0.25)), Some(Some(1.0)), Some(Some(3.0)), None]);
     }
 
     #[test]

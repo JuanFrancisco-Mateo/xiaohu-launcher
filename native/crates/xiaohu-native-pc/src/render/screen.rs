@@ -53,6 +53,55 @@ const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
 /// As [`TEXEL`], and it sharpens the picture ([`sharpen::last`]).
 const SHARP: &[u8] = include_bytes!("../../shaders/screen_sharp_texel.dxil");
+/// [`TEXEL`] and [`SHARP`] made with `KEEPS_BLACK` ([`keeps_black`]); empty until somebody compiles them.
+const TEXEL_BLACK: &[u8] = include_bytes!("../../shaders/screen_texel_black.dxil");
+const SHARP_BLACK: &[u8] = include_bytes!("../../shaders/screen_sharp_texel_black.dxil");
+/// [`TEXEL`] and [`SHARP`] made with `GRADE=1` ([`grades_picture`]); empty until compiled by `build.ps1`.
+const TEXEL_GRADE: &[u8] = include_bytes!("../../shaders/screen_texel_grade.dxil");
+const SHARP_GRADE: &[u8] = include_bytes!("../../shaders/screen_sharp_texel_grade.dxil");
+
+/// Whether all three programs for that are there: a generated picture and a sharpened one have to look as every other.
+fn has_black() -> bool {
+    [TEXEL_BLACK, SHARP_BLACK, moved::TEXEL_BLACK].iter().all(|code| !code.is_empty())
+}
+
+fn has_grade() -> bool {
+    [TEXEL_GRADE, SHARP_GRADE, moved::TEXEL_GRADE].iter().all(|code| !code.is_empty())
+}
+
+/// Whether live SDR/HDR picture grading is active ([`super::laid::PICTURE_GRADE`], off by default).
+fn grades_picture() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = super::laid::PICTURE_GRADE;
+        if !xiaohu_native_core::switch::on(name) {
+            return false;
+        }
+        if !has_grade() {
+            tracing::warn!("the present: {name} does nothing: not all of shaders/screen_*texel_grade.dxil were compiled");
+            return false;
+        }
+        tracing::info!("the present: live SDR/HDR picture grading active ({name})");
+        true
+    })
+}
+
+/// Whether the lift of dark parts leaves black black ([`super::laid::LIFT_KEEPS_BLACK`]).
+fn keeps_black() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = super::laid::LIFT_KEEPS_BLACK;
+        if !xiaohu_native_core::switch::on(name) {
+            return false;
+        }
+        if !has_black() {
+            tracing::warn!("the present: {name} does nothing: not all of shaders/screen_*texel_black.dxil were compiled");
+            return false;
+        }
+        tracing::info!("the present: the shadow lift leaves black black ({name})");
+        true
+    })
+}
 
 /// One of the pictures of a present, as the engine describes it. (Each covers the whole screen: it asks for nothing else.)
 #[repr(C)]
@@ -140,6 +189,10 @@ struct State {
     covered: u64,
     microseconds: u64,
     whys: BTreeMap<String, u64>,
+    /// The engine's objects the window showed last: the picture, and what lies over it.
+    last: [usize; 2],
+    /// Those the engine draws into in turn alias one texture (`XIAOHU_NATIVE_SHOWN_IN_ONE=1`, off by default).
+    shares: bool,
 }
 
 impl Screen {
@@ -176,6 +229,8 @@ impl Screen {
             covered: 0,
             microseconds: 0,
             whys: BTreeMap::new(),
+            last: [0; 2],
+            shares: !cfg!(test) && shown_in_one(),
         }))))
     }
 
@@ -215,6 +270,8 @@ impl Screen {
         // SAFETY: the caller's.
         let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) }, began, &mut noted);
         s.has_pacer(&self.0);
+        // SAFETY: as above.
+        s.last_shown(unsafe { std::slice::from_raw_parts(first, count as usize) }, done.is_ok());
         s.microseconds += began.elapsed().as_micros() as u64;
         if !noted {
             slow::spent(On::Screen, began.elapsed());
@@ -277,11 +334,57 @@ fn shown_as(format: u32) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// `XIAOHU_NATIVE_SHOWN_IN_ONE=1` (off by default): alias the double-buffered presentation and interface targets
+/// onto one GPU texture each to save ~46 MiB VRAM at 1440p (~100 MiB at 4K) on 8-12 GB cards.
+fn shown_in_one() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_SHOWN_IN_ONE");
+        if on {
+            tracing::info!("PC renderer: double-buffered window and interface targets share one texture each (XIAOHU_NATIVE_SHOWN_IN_ONE=1)");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+mod shown_in_one_tests {
+    use super::shown_in_one;
+
+    #[test]
+    fn shown_in_one_is_off_by_default() {
+        if std::env::var_os("XIAOHU_NATIVE_SHOWN_IN_ONE").is_none() {
+            assert!(!shown_in_one());
+        }
+    }
+}
+
+/// Which plane is the main picture: the bright-screen plane if present, else the first.
+fn under(planes: &[Plane]) -> usize {
+    planes.iter().position(|p| p.colours == BRIGHT).unwrap_or(0)
+}
+
 impl State {
+    /// Records the last shown picture and overlay objects and aliases matching pairs onto one texture when enabled.
+    fn last_shown(&mut self, planes: &[Plane], done: bool) {
+        if !self.shares || planes.is_empty() {
+            return;
+        }
+        let under = under(planes);
+        // SAFETY: the engine passes an array of `p.count` resources.
+        let object = |p: &Plane| if p.count == 0 || p.resources.is_null() { 0 } else { unsafe { get::<usize>(p.resources as usize) } };
+        let over = planes.iter().enumerate().find(|&(i, _)| i != under).map_or(0, |(_, p)| object(p));
+        let now = [object(&planes[under]), over];
+        for (before, now) in std::mem::replace(&mut self.last, now).into_iter().zip(now) {
+            if done && before != 0 && now != 0 && before != now {
+                self.textures.share(before, now);
+            }
+        }
+    }
+
     fn show(&mut self, planes: &[Plane], began: Instant, noted: &mut bool) -> Result<(), String> {
         let frame = frames::so_far() + 1;
-        // The picture is the one for a bright screen, if there is one (it comes second then); else the first.
-        let under = planes.iter().position(|p| p.colours == BRIGHT).unwrap_or(0);
+        let under = under(planes);
         let texture = |p: &Plane| -> Result<(Arc<Tex>, DXGI_FORMAT), String> {
             if p.count == 0 || p.resources.is_null() {
                 return Err("a present without a picture".into());
@@ -295,6 +398,11 @@ impl State {
         let (picture, format) = texture(&planes[under])?;
         // (More than one over the picture never comes.)
         let over = planes.iter().enumerate().find(|&(i, _)| i != under).map(|(_, p)| texture(p).map(|(t, f)| (t, f, p.colours == BRIGHT))).transpose()?;
+        if super::hudless::wanted() {
+            let planes_info: Vec<(u32, u32, u32, u32)> =
+                planes.iter().filter_map(|p| texture(p).ok().map(|(t, f)| (p.colours, f.0 as u32, t.title.width as u32, t.title.height))).collect();
+            super::hudless::note_present(&picture.resource, &planes_info, under, over.is_some());
+        }
         let size = [picture.title.width as u32, picture.title.height];
         super::figures::shows(size);
         let shown = hdr::buffers(format);
@@ -304,12 +412,19 @@ impl State {
         let canvas = Canvas::of(canvas::on_screen(meant, window::screens_size()), self.inside);
         let picture_is = size;
         let size = canvas.size;
+        if let Some(chain) = &self.chain {
+            if super::present_hook::should_snapshot(frame) {
+                super::present_hook::note_swapchain(&chain.swap);
+            }
+            super::present_hook::apply_pending_care(chain.through, chain.intel.is_some());
+        }
         if self.chain.as_ref().is_some_and(|c| c.through) && let Some(who) = generate::another_chosen() {
             streamline::retire(format!("{who} is to make the pictures now (DLSS's come without Streamline from here on)"));
         }
         if self.chain.as_ref().is_some_and(|c| c.through) && streamline::is_over() {
             // (A window has one set of buffers at a time: these go first.)
             self.settle()?;
+            streamline::gives_back();
             self.let_go();
             self.plain = None;
         }
@@ -325,7 +440,9 @@ impl State {
             None => {
                 let window = (self.window)(meant).ok_or("there is no window")?;
                 window::shows(meant);
-                self.chain = Some(Chain::new(&self.device, self.front.as_ref().map_or(&self.queue, |f| &f.queue), window, size, shown, self.intels())?);
+                let chain = Chain::new(&self.device, self.front.as_ref().map_or(&self.queue, |f| &f.queue), window, size, shown, self.intels())?;
+                super::present_hook::note_swapchain(&chain.swap);
+                self.chain = Some(chain);
                 window
             }
         };
@@ -553,6 +670,12 @@ impl State {
         if through {
             let plain = plain.as_ref().map(|p| &p.0);
             streamline::before_present(&streamline::Shows { frame: marked, size, inputs: inputs.as_ref(), plain, field: field.as_ref(), canvas });
+            // SAFETY: a plain fence query.
+            let card = match &self.front {
+                Some(front) => [front.air.n, unsafe { front.air.fence.GetCompletedValue() }],
+                None => [self.air.n, unsafe { self.air.fence.GetCompletedValue() }],
+            };
+            streamline::rested(card);
         }
         // (Who sees to the times of generated pictures wants no wait here.)
         if let Some(intel) = &chain.intel {
@@ -636,6 +759,9 @@ impl State {
 
     /// Whether the window's buffers are to be Intel's, which makes the pictures between then ([`xess`]).
     fn intels(&self) -> bool {
+        if super::present_hook::avoid_proxy_fg() {
+            return false;
+        }
         let has = self.chain.as_ref().is_some_and(|c| c.intel.is_some());
         let (asked, who, wanted) = generate::stands();
         // (Not for every film without generated pictures.)
@@ -650,7 +776,7 @@ impl State {
         let intels = self.intels();
         // (Nor for every time the card's memory is full: that would have the card drained and the buffers made anew twice, for no memory at all.)
         let aside = super::guard::stands_aside() && generate::is_made();
-        let wanted = !through && !intels && needs_front(self.front.is_some(), &generate::stands(), aside);
+        let wanted = !through && !intels && !super::present_hook::hold_back_fg() && needs_front(self.front.is_some(), &generate::stands(), aside);
         if wanted == self.front.is_some() && self.chain.as_ref().is_none_or(|c| c.intel.is_some() == intels) {
             return Ok(());
         }
@@ -1135,6 +1261,9 @@ impl Chain {
     fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, intels: bool) -> Result<Chain, String> {
         // SAFETY: a plain creation.
         let factory: IDXGIFactory5 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.map_err(err("a window's buffers"))?;
+        if let Ok(base) = factory.cast::<IDXGIFactory2>() {
+            super::present_hook::note_factory(&base);
+        }
         let by_streamline = |rests| streamline::makes_buffers(&factory, rests).map(|by| by.and_then(|(front, queue)| Chain::made(device, &factory, (&front, &queue, streamline::BUFFERS), window, size, format)));
         match by_streamline(false) {
             Some(Ok(chain)) => {
@@ -1374,6 +1503,11 @@ fn interval(paced: bool, can_wait: bool, asked: u32, no_tears: bool) -> u32 {
     }
 }
 
+/// Whether the finished frames, those between with them, wait for the screen's refresh now.
+pub(super) fn pictures_wait() -> bool {
+    interval(true, streamline::can_wait(), refresh::interval(), no_tears()) > 0
+}
+
 fn described(size: [u32; 2], format: DXGI_FORMAT, buffers: u32, tears: bool) -> DXGI_SWAP_CHAIN_DESC1 {
     DXGI_SWAP_CHAIN_DESC1 {
         Width: size[0],
@@ -1428,6 +1562,10 @@ struct Pass {
     sharp: f32,
     /// The pipelines for that, by the window's format.
     sharper: Vec<(DXGI_FORMAT, ID3D12PipelineState)>,
+    /// See [`keeps_black`]. (Before the first draw: the pipelines are made by it.)
+    black: bool,
+    /// See [`grades_picture`]. (Before the first draw: adds 4 live grading root constants.)
+    grade: bool,
 }
 
 /// `numbers` at `b0`, a buffer at `t0`, and the views of the heap; `seen`: by which programs.
@@ -1516,14 +1654,17 @@ impl Pass {
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             };
+            let grade = grades_picture();
             Ok(Pass {
-                signature: signature(device, 19, D3D12_SHADER_VISIBILITY_PIXEL)?,
+                signature: signature(device, if grade { 23 } else { 19 }, D3D12_SHADER_VISIBILITY_PIXEL)?,
                 views: device.CreateDescriptorHeap(&heap).map_err(err("views for the present"))?,
                 made: Vec::new(),
                 moved: None,
                 wanted: Wanted::now,
                 sharp: 0.0,
                 sharper: Vec::new(),
+                black: !grade && keeps_black(),
+                grade,
             })
         }
     }
@@ -1532,7 +1673,8 @@ impl Pass {
         if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, pane)) {
             return Ok(p.clone());
         }
-        let made = pipeline(device, &self.signature, format, CORNER, if pane { PANE } else { TEXEL }, pane)?;
+        let texel = if self.grade { TEXEL_GRADE } else if self.black { TEXEL_BLACK } else { TEXEL };
+        let made = pipeline(device, &self.signature, format, CORNER, if pane { PANE } else { texel }, pane)?;
         self.made.push(((format, pane), made.clone()));
         Ok(made)
     }
@@ -1542,7 +1684,8 @@ impl Pass {
         if let Some((_, p)) = self.sharper.iter().find(|(of, _)| *of == format) {
             return Ok(p.clone());
         }
-        let made = pipeline(device, &self.signature, format, CORNER, SHARP, false)?;
+        let sharp_ps = if self.grade { SHARP_GRADE } else if self.black { SHARP_BLACK } else { SHARP };
+        let made = pipeline(device, &self.signature, format, CORNER, sharp_ps, false)?;
         self.sharper.push((format, made.clone()));
         Ok(made)
     }
@@ -1612,9 +1755,10 @@ impl Pass {
             None => None,
             Some(_) => {
                 if self.moved.is_none() {
-                    self.moved = Some(MovedPass::new(device)?);
+                    self.moved = Some(MovedPass::new(device, self.grade)?);
                 }
-                self.moved.as_mut().map(|pass| pass.pipelines(device, format)).transpose()?
+                let (black, grade) = (self.black, self.grade);
+                self.moved.as_mut().map(|pass| pass.pipelines(device, format, black, grade)).transpose()?
             }
         };
         let slot = 2 * (n % IN_THE_AIR as u32);
@@ -1664,15 +1808,21 @@ impl Pass {
             let by = picture[0] as f32 / size[0] as f32;
             let [width, height] = size.map(|n| (n as f32).to_bits());
             let [red, green, blue] = wanted.tint(bright).map(f32::to_bits);
+            // (What the engine made for a screen in HDR, on one that is not any more. All else is as bright as `white` already.)
+            let times = wanted.times() * if bright && laid.under.bright { hdr::times() } else { 1.0 };
             let lift = if laid.white > 0.0 && !super::laid::lift_in_hdr() { 0.0f32 } else { wanted.lift }.to_bits();
+            let grade_words = super::laid::grade().map(f32::to_bits);
             #[rustfmt::skip]
             let constants = [
                 slot, slot + 1, what, laid.white.to_bits(),
-                width, height, wanted.times().to_bits(), fit,
+                width, height, times.to_bits(), fit,
                 radar, edge, left, top,
                 by.to_bits(), beside.to_bits(), lift, sharp.to_bits(),
                 red, green, blue,
             ];
+            let mut graded_constants = [0u32; 23];
+            graded_constants[..19].copy_from_slice(&constants);
+            graded_constants[19..].copy_from_slice(&grade_words);
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             let whole = D3D12_VIEWPORT { Width: canvas.size[0] as f32, Height: canvas.size[1] as f32, MaxDepth: 1.0, ..Default::default() };
@@ -1680,12 +1830,16 @@ impl Pass {
             list.RSSetScissorRects(&[RECT { right: canvas.size[0] as i32, bottom: canvas.size[1] as i32, ..Default::default() }]);
             list.OMSetRenderTargets(1, Some(&target), false, None);
             if let (Some((pass, both)), Some(moved)) = (self.moved.as_ref().zip(moved), laid.moved) {
-                pass.draw(list, &both, &constants, own, canvas, moved);
+                pass.draw(list, &both, &constants, self.grade.then_some(grade_words), own, canvas, moved);
                 // (Panels are placed by the whole buffer.)
                 list.RSSetViewports(&[whole]);
             }
             list.SetGraphicsRootSignature(&self.signature);
-            list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            if self.grade {
+                list.SetGraphicsRoot32BitConstants(0, graded_constants.len() as u32, graded_constants.as_ptr().cast(), 0);
+            } else {
+                list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            }
             if laid.moved.is_none() {
                 list.SetPipelineState(&pipeline);
                 list.DrawInstanced(3, 1, 0, 0);

@@ -135,13 +135,14 @@ fn watch(luid: LUID) {
             counter = Counter::of(luid);
         }
         let before = card::memory();
-        let Some((shared, [_, _, beside])) = counter.as_ref().and_then(Counter::read).zip(card::memory()) else { continue };
+        let Some((shared, [used, room, beside])) = counter.as_ref().and_then(Counter::read).zip(card::memory()) else { continue };
         // (Rows for textures come and go by some hundred MiB: an answer from the middle of that says nothing.)
         if before.is_none_or(|[_, _, was]| was.abs_diff(beside) >= 16 << 20) {
             continue;
         }
         let now = outside(shared, beside, &mut usual);
         BYTES.store(now, Relaxed);
+        super::line::look(now, [used, room]);
         if is_news(now, said) {
             said = now;
             let [unseen, seen] = super::handles::files().map_or([0; 2], |files| files.by_rank()).map(|bytes| bytes >> 20);
@@ -225,7 +226,16 @@ pub(super) enum Back {
 /// and `=always` restores the previous always-on behaviour for testing.
 pub(super) fn comes_back() -> Back {
     static WANTED: std::sync::OnceLock<Back> = std::sync::OnceLock::new();
-    *WANTED.get_or_init(|| wanted(std::env::var("XIAOHU_NATIVE_FETCH_BACK").ok().as_deref()))
+    *WANTED.get_or_init(|| {
+        let said = std::env::var("XIAOHU_NATIVE_FETCH_BACK").ok();
+        of_itself(said.as_deref(), super::line::on(), super::leave::on() || super::limit::mode())
+    })
+}
+
+/// What keeps clear of the line (`line`) has what lies outside brought back, where nobody says otherwise. But not where they `stay`: with the mode for cards that run
+/// full, for the move left more outside than before in the run it was seen in; and where textures leave by our own hand, for it would bring those back.
+fn of_itself(said: Option<&str>, line: bool, stay: bool) -> Back {
+    if said.is_none() && line && !stay { Back::Seldom } else { wanted(said) }
 }
 
 fn wanted(said: Option<&str>) -> Back {
@@ -249,6 +259,13 @@ mod tests {
 
     use super::super::testgpu::Gpu;
     use super::*;
+
+    #[test]
+    fn with_the_mode_for_full_cards_textures_do_not_move_back_unless_asked() {
+        assert_eq!([(true, false), (true, true), (false, false), (false, true)].map(|(line, stay)| of_itself(None, line, stay)), [Back::Seldom, Back::No, Back::No, Back::No]);
+        // A word of its own goes first, either way.
+        assert_eq!([of_itself(Some("1"), true, true), of_itself(Some("always"), false, true), of_itself(Some("0"), true, false)], [Back::Seldom, Back::Always, Back::No]);
+    }
 
     #[test]
     fn what_is_always_there_does_not_count() {

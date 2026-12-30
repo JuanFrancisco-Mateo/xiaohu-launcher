@@ -1123,7 +1123,7 @@ fn a_wait_for_the_books_is_told_of() {
     std::thread::scope(|s| {
         let waits = s.spawn(|| {
             let before = told();
-            drop(super::lock_timed(&books));
+            drop(super::lock_watched(&books, || ()));
             told() - before
         });
         std::thread::sleep(std::time::Duration::from_millis(60));
@@ -1131,6 +1131,306 @@ fn a_wait_for_the_books_is_told_of() {
         // (The thread may have begun late: half of it is enough.)
         assert!(waits.join().unwrap() >= 30_000_000);
     });
+}
+
+/// A whole texture's bytes come in one piece: what the storage queue does, for tests with several threads.
+fn bring(p: &Files, handle: u64, bytes: &[u8]) {
+    let at = p.read_into(handle, 0, bytes.len() as u64) as usize;
+    let Landing::Texture(memory, 0) = p.landing(at, bytes.len()) else { panic!("the bytes have no place") };
+    // SAFETY: memory of the read, whose request this is.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+    p.bytes_landed(&memory, 0, bytes.len(), true);
+}
+
+/// Many threads hand out, fill, look at and give up the same few textures while another one sends them to the card and a last one writes one in the title's
+/// memory: each has what it asked for, every byte of it, and nothing is left over in the books.
+#[test]
+fn many_threads_at_the_books_have_what_they_asked_for() {
+    const THREADS: u32 = 6;
+    const ROUNDS: u32 = 24;
+    let Some(b) = Bench::new() else { return };
+    let p = &b.port;
+    let files: Vec<File> = (0..3).map(|n| File::new(described(3, 256, 256, 1, 9, 98), 60 + n)).collect();
+    let own = File::new(described(3, 64, 64, 1, 7, 28), 70);
+    let address = own.tiled.as_ptr() as u64;
+    let there = |handle: u64| p.wait(Duration::from_secs(10), &For::Handle(handle), || p.books().get(handle).is_some_and(|r| r.shown.is_some() && r.flying == 0));
+    let stop = AtomicBool::new(false);
+    let last: Vec<(u64, usize)> = std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut worker = Worker::default();
+            while !stop.load(Relaxed) {
+                worker.turn(&p.card, &mut |d| p.done(d));
+                worker.wait(&p.card);
+            }
+        });
+        s.spawn(|| {
+            // (As [`Files::work_loads`] does, but to an end.)
+            while !stop.load(Relaxed) {
+                let next = lock(&p.loads.0).pop_front();
+                match next {
+                    Some(l) => p.lay(&l),
+                    None => std::thread::sleep(Duration::from_micros(100)),
+                }
+            }
+        });
+        let writes = s.spawn(|| {
+            let handle = p.plain(address, &own.key).expect("a handle");
+            (0..ROUNDS).for_each(|_| p.memory_written(address));
+            assert!(there(handle), "what the title wrote is there");
+        });
+        let (files, there) = (&files, &there);
+        let all: Vec<_> = (0..THREADS)
+            .map(|t| {
+                s.spawn(move || {
+                    let mut last = (0, 0);
+                    for round in 0..ROUNDS {
+                        let n = ((t + round) % files.len() as u32) as usize;
+                        let handle = p.hand_out(&files[n].range(Kind::Whole, 0, Some(n as u32)));
+                        if p.wants_reads(handle) && p.books().get(handle).is_some_and(|r| r.changes.back().is_some_and(|c| !c.found && c.host.is_none())) {
+                            bring(p, handle, &files[n].tiled);
+                        }
+                        p.issued(handle);
+                        p.view(handle, 100 + t, round, None);
+                        assert!(there(handle), "thread {t}, round {round}");
+                        if round + 1 < ROUNDS {
+                            p.release(handle);
+                        } else {
+                            last = (handle, n);
+                        }
+                    }
+                    last
+                })
+            })
+            .collect();
+        let last = all.into_iter().map(|t| t.join()).collect::<Vec<_>>();
+        let written = writes.join();
+        // (Before anybody complains: those who work would go on for ever.)
+        stop.store(true, Relaxed);
+        p.card.wake();
+        written.expect("the title's own");
+        last.into_iter().map(|t| t.expect("a texture")).collect()
+    });
+    p.settle();
+    for (handle, n) in last {
+        b.holds(handle, &files[n], 0);
+        p.release(handle);
+    }
+    {
+        let books = p.books();
+        assert!(books.all.iter().filter_map(|(_, r)| r.as_ref()).all(|r| r.own.is_some()), "only the title's own is left");
+        assert!(books.store.named.values().all(|s| s.users == 0) && books.store.kept.len() == books.store.named.len());
+    }
+    b.quiet();
+}
+
+/// A thousand textures nobody shows go in portions while others ask for the books and take some of them back: each goes once, and what was taken back stays.
+#[test]
+fn what_nobody_shows_goes_in_portions_and_others_have_the_books_between() {
+    const ALL: u32 = 1000;
+    let Some(b) = Bench::new() else { return };
+    let p = &b.port;
+    let key = described(3, 64, 64, 1, 7, 28);
+    let layout = tiles::layout(&key).expect("a layout");
+    let name = |index: u32| Name { path: 9, index, first: 0 };
+    {
+        // (As if each had 64 KiB on the card.)
+        let mut books = p.books();
+        for n in 0..ALL {
+            let store = &mut books.store;
+            let tex = Tex::new(&p.card, &key, &layout, 0);
+            store.times += 1;
+            store.kept.insert(store.times, name(n));
+            store.named.insert(name(n), Stored { tex, key, users: 0, since: store.times, bytes: 64 << 10 });
+            store.kept_bytes += 64 << 10;
+        }
+    }
+    let (gone, back) = std::thread::scope(|s| {
+        let wanted = s.spawn(|| (0..50).filter_map(|n| p.books().store.find(name(ALL - 1 - n), &key).map(|_| n)).count());
+        let mut gone = 0;
+        loop {
+            let some = p.books().store.trim_some(0, 64).len();
+            gone += some;
+            if some < 64 {
+                break;
+            }
+            p.lets_in();
+        }
+        (gone, wanted.join().expect("he asked"))
+    });
+    let mut books = p.books();
+    // (Whoever asked too late found nothing.)
+    assert_eq!((gone + back, books.store.named.len(), books.store.kept.len(), books.store.kept_bytes), (ALL as usize, back, 0, 0));
+    assert!(books.store.named.values().all(|s| s.users == 1));
+    assert!(books.store.trim(0).is_empty());
+    drop(books);
+    assert_eq!(p.standing.load(Relaxed), 0);
+    if std::env::var_os("XIAOHU_NATIVE_BOOKS_PORTIONS").is_none() {
+        assert!(!in_portions());
+    }
+    b.quiet();
+}
+
+/// What the log says of all records is said a part at a time: each is seen once, while other threads give some out and take them back.
+#[test]
+fn all_records_are_seen_a_part_at_a_time() {
+    let Some(b) = Bench::new() else { return };
+    let p = &b.port;
+    let key = described(3, 64, 64, 1, 7, 28);
+    let new = |slot: u32| {
+        let mut r = Record::new(key, None, Kind::Whole);
+        r.slots.insert(slot, (1, None));
+        r
+    };
+    let stay: Vec<u64> = (0..5000).map(|slot| p.books().insert(new(slot)).expect("a handle")).collect();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for t in 0..3 {
+            let (new, stop) = (&new, &stop);
+            s.spawn(move || {
+                while !stop.load(Relaxed) {
+                    let handle = p.books().insert(new(1_000_000 + t)).expect("a handle");
+                    let gone = p.books().remove(handle, 0);
+                    assert!(gone.is_some());
+                }
+            });
+        }
+        let looked: Vec<Vec<u32>> = (0..5)
+            .map(|_| {
+                let mut seen = Vec::new();
+                p.each(512, |r| seen.extend(r.slots.keys().copied().filter(|&slot| slot < 1_000_000)));
+                seen.sort_unstable();
+                seen
+            })
+            .collect();
+        stop.store(true, Relaxed);
+        assert!(looked.iter().all(|seen| seen.iter().copied().eq(0..5000)), "each once");
+    });
+    assert!(p.said_of(4321).starts_with("turn 1, ") && p.said_of(9999) == "of nobody's");
+    assert!(p.line().starts_with("files: 5000 handles in 5000 slots "), "{}", p.line());
+    assert_eq!(stay.len(), 5000);
+    b.quiet();
+}
+
+/// Forty thousand names go in and out, most of them more than once: each is found with its own texture, those that are kept go in their order, and the
+/// longest that one of them took is said.
+#[test]
+fn names_come_and_go_by_the_ten_thousand() {
+    const ALL: u32 = 40_000;
+    let Some(b) = Bench::new() else { return };
+    let p = &b.port;
+    let key = described(3, 64, 64, 1, 7, 28);
+    let layout = tiles::layout(&key).expect("a layout");
+    let name = |n: u32| Name { path: n % 97, index: n, first: n % 3 };
+    let some: Vec<Arc<Tex>> = (0..7).map(|_| Tex::new(&p.card, &key, &layout, 0)).collect();
+    let mut store = Store::default();
+    let mut longest = Duration::ZERO;
+    for n in 0..ALL {
+        let began = Instant::now();
+        assert!(store.enter(name(n), key, &some[n as usize % 7]));
+        longest = longest.max(began.elapsed());
+    }
+    println!("the longest of {ALL} took {:.3} ms", longest.as_secs_f64() * 1000.0);
+    assert!(!store.enter(name(5), key, &some[0]), "somebody has that one");
+    for n in 0..ALL {
+        let tex = store.find(name(n), &key).expect("it has a name");
+        assert!(Arc::ptr_eq(&tex, &some[n as usize % 7]));
+        // (Nothing of it is on the card: with the last one who has it the name goes.)
+        store.leave(name(n), &tex);
+        store.leave(name(n), &tex);
+    }
+    assert!(store.named.is_empty() && store.kept.is_empty() && store.kept_bytes == 0);
+    b.quiet();
+}
+
+/// Slots that several threads write while the texture is on its way all come to show it: whoever was too early to see it is told.
+#[test]
+fn a_view_written_while_its_texture_comes_is_never_forgotten() {
+    const EACH: u32 = 200;
+    let Some(b) = Bench::new() else { return };
+    let p = &b.port;
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 90);
+    let handle = p.hand_out(&file.range(Kind::Whole, 0, None));
+    let seen = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let seen = &seen;
+            s.spawn(move || {
+                for n in 0..EACH {
+                    let slot = 1000 * (t + 1) + n;
+                    if let Seen::Here { what: Some(_), coming: false } = p.view(handle, slot, 1, None) {
+                        lock(seen).push(slot);
+                    }
+                }
+            });
+        }
+        bring(p, handle, &file.tiled);
+        p.issued(handle);
+        p.settle();
+    });
+    p.settle();
+    let mut all = std::mem::take(&mut *lock(&seen));
+    all.extend(b.said().into_iter().filter(|said| said.2.is_some()).map(|said| said.0));
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len() as u32, 4 * EACH);
+    b.holds(handle, &file, 0);
+    b.quiet();
+}
+
+/// Who has the books puts jobs into the queue and wakes nobody; that comes behind them, once for all of them.
+#[test]
+fn nobody_is_woken_with_the_books_held() {
+    let Some(b) = Bench::new() else { return };
+    let p = &b.port;
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 71);
+    let handle = p.hand_out(&file.range(Kind::Whole, 0, None));
+    bring(p, handle, &file.tiled);
+    let mut behind = Behind::default();
+    {
+        let mut books = p.books();
+        books.get(handle).expect("it is there").changes.back_mut().expect("a change").issued = true;
+        p.advance(&mut books, handle, &mut behind);
+        assert!(behind.sent && behind.odd.is_empty(), "its job waits for whoever sends it");
+        // One that never got a byte is told of, but not yet.
+        let mut r = Record::new(file.key, p.layout(&file.key), Kind::Whole);
+        p.open(&mut books.store, &mut r, 0, (0, file.layout.desc.mips));
+        let nothing = books.insert(r).expect("a handle");
+        books.get(nothing).expect("it is there").changes.back_mut().expect("a change").issued = true;
+        p.advance(&mut books, nothing, &mut behind);
+        assert_eq!(behind.odd.len(), 1);
+        assert!(lock(&p.odd).is_empty());
+    }
+    p.behind(behind);
+    assert_eq!(lock(&p.odd).values().sum::<u64>(), 1);
+    p.settle();
+    b.holds(handle, &file, 0);
+    b.quiet();
+}
+
+/// Whoever waits for the books knows where the one who has them took them, however many there are.
+#[test]
+fn whoever_waits_for_the_books_knows_who_has_them() {
+    let Some(b) = Bench::new() else { return };
+    let p = &b.port;
+    let (books, here) = (p.books(), line!());
+    assert_eq!(p.holder.load(Relaxed), here);
+    std::thread::scope(|s| {
+        let all: Vec<_> = (0..4)
+            .map(|_| {
+                s.spawn(|| {
+                    let (books, waited) = lock_watched(&p.books, || p.holder.load(Relaxed));
+                    drop(books);
+                    waited.map(|w| w.0)
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(30));
+        drop(books);
+        // (One that began late did not wait.)
+        let said: Vec<Option<u32>> = all.into_iter().map(|t| t.join().expect("he had them")).collect();
+        assert!(said.iter().flatten().count() > 0 && said.iter().flatten().all(|&line| line == here), "{said:?}, not {here}");
+    });
+    b.quiet();
 }
 
 #[test]

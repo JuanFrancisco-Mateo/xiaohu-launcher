@@ -1,5 +1,6 @@
-//! What light does under skin. The engine lays its scattering over the lit picture in draws of their own; Ray Reconstruction takes by how much the
-//! picture's brightness changed there, and keeps the detail of skin that it would smooth away otherwise.
+//! What light does under skin. The engine lays its scattering over the lit picture in draws of their own; Ray Reconstruction can take by how much the
+//! picture's brightness changed there. It gets that only if asked for (`XIAOHU_NATIVE_RR_SSS_GUIDE=1`): with it the library takes the detail of skin for
+//! such light and smooths it away, and beards, pores and tattoos are gone.
 //!
 //! Right before the first of those draws `shaders/rr_skin.hlsl` writes how bright the picture is, and before the next thing the recorder does what
 //! was added. From Xiaohu Native's `dlss/rr/color_guides.rs` (GPL-3.0-or-later).
@@ -13,16 +14,24 @@ const WORDS: usize = 4;
 const LEAST: f32 = 1e-6;
 pub(super) const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 
-/// The guide, and the frame that recorded both runs last.
+/// How long lists on their way may still use a guide.
+const GONE: Duration = Duration::from_secs(5);
+
+/// The guide of one picture, when it was last written, and the frame that recorded both runs last.
+/// Per-picture guide tracking (Zenka, GPL-3.0).
 struct Skin {
+    picture: u32,
     size: [u32; 2],
     guide: ID3D12Resource,
+    used: Instant,
     whole: Option<u64>,
 }
 
 struct Kept {
     pass: Option<Pass>,
-    skin: Option<Skin>,
+    /// One for each picture: with a mirror in view, light under skin is laid over its picture as well as the frame's own, in every frame. They may be of
+    /// one size.
+    skins: Vec<Skin>,
     /// Those that lists on their way may still use.
     left: Vec<(Instant, ID3D12Resource)>,
 }
@@ -30,17 +39,32 @@ struct Kept {
 // SAFETY: D3D12's objects are free-threaded.
 unsafe impl Send for Kept {}
 
-static KEPT: Mutex<Kept> = Mutex::new(Kept { pass: None, skin: None, left: Vec::new() });
+static KEPT: Mutex<Kept> = Mutex::new(Kept { pass: None, skins: Vec::new(), left: Vec::new() });
 
 /// All there are ([`super::takes`]).
 pub(super) fn takes() -> Vec<ID3D12Resource> {
-    super::super::reset::at_once(&KEPT, |kept| kept.skin.take().map(|s| s.guide).into_iter().chain(kept.left.drain(..).map(|(_, old)| old)).collect()).unwrap_or_default()
+    super::super::reset::at_once(&KEPT, |kept| kept.skins.drain(..).map(|s| s.guide).chain(kept.left.drain(..).map(|(_, old)| old)).collect()).unwrap_or_default()
 }
 
-/// `XIAOHU_NATIVE_RR_SSS_GUIDE=0` turns it off, as in Classic.
+/// `XIAOHU_NATIVE_RR_SKIN_PER_PICTURE=0` reverts to one shared guide (proven-fault fix, ON by default).
+fn per_picture() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| per_picture_of(std::env::var("XIAOHU_NATIVE_RR_SKIN_PER_PICTURE").ok().as_deref()))
+}
+
+pub(super) fn per_picture_of(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].contains(&v.trim().to_ascii_lowercase().as_str()))
+}
+
+/// `XIAOHU_NATIVE_RR_SSS_GUIDE=1` turns it on. Without that nothing is measured, and the library gets no guide.
 fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("XIAOHU_NATIVE_RR_SSS_GUIDE").is_ok_and(|v| ["0", "off", "false", "no"].contains(&v.trim().to_ascii_lowercase().as_str())))
+    *ON.get_or_init(|| wanted_by(std::env::var("XIAOHU_NATIVE_RR_SSS_GUIDE").ok().as_deref()))
+}
+
+/// [`wanted`] with the switch saying `asked`.
+pub(super) fn wanted_by(asked: Option<&str>) -> bool {
+    asked.is_some_and(|v| ["1", "on", "true", "yes"].contains(&v.trim().to_ascii_lowercase().as_str()))
 }
 
 /// Whether a draw with this program for its pixels is one of them.
@@ -48,45 +72,79 @@ pub(super) fn scatters(pixel: Option<u64>) -> bool {
     pixel.is_some_and(|p| SCATTERS.contains(&p))
 }
 
-/// Records one of the two runs; the picture and the guide are at home, before and after.
-pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, picture: &Tex, behind: bool) -> Result<ID3D12Resource, String> {
+/// Records one of the two runs in frame `now`; the picture and the guide are at home, before and after.
+pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, picture: &Tex, behind: bool, now: u64) -> Result<ID3D12Resource, String> {
     let size = size(picture);
     let format = picture.view_format(0, false, 0).map(|f| plain(DXGI_FORMAT(f as i32))).ok_or("the picture cannot be read")?;
+    let by_picture = per_picture();
     let mut kept = held(&KEPT);
     let kept = &mut *kept;
-    kept.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
-    if kept.skin.as_ref().is_some_and(|s| s.size != size) {
-        if behind {
-            return Err("the picture changed its size".into());
+    kept.left.retain(|(since, _)| since.elapsed() < GONE);
+    if by_picture {
+        let unused = kept.skins.extract_if(.., |s| if s.picture == picture.id { s.size != size } else { s.used.elapsed() >= GONE });
+        kept.left.extend(unused.map(|s| (Instant::now(), s.guide)));
+        if !kept.skins.iter().any(|s| s.picture == picture.id) {
+            if behind {
+                return Err("there is nothing from before".into());
+            }
+            kept.skins.push(Skin { picture: picture.id, size, guide: texture(device, size, FORMAT)?, used: Instant::now(), whole: None });
         }
-        kept.left.extend(kept.skin.take().map(|s| (Instant::now(), s.guide)));
-    }
-    if kept.skin.is_none() {
-        if behind {
-            return Err("there is nothing from before".into());
+    } else {
+        if kept.skins.first().is_some_and(|s| s.size != size) {
+            if behind {
+                return Err("the picture changed its size".into());
+            }
+            kept.left.extend(kept.skins.drain(..).map(|s| (Instant::now(), s.guide)));
         }
-        kept.skin = Some(Skin { size, guide: texture(device, size, FORMAT)?, whole: None });
+        if kept.skins.is_empty() {
+            if behind {
+                return Err("there is nothing from before".into());
+            }
+            kept.skins.push(Skin { picture: picture.id, size, guide: texture(device, size, FORMAT)?, used: Instant::now(), whole: None });
+        }
     }
     if kept.pass.is_none() {
         kept.pass = Some(Pass::new(device, PROGRAM, WORDS as u32, 1, 1)?);
     }
-    let (Some(pass), Some(skin)) = (&mut kept.pass, &mut kept.skin) else { return Err("no guide".into()) };
+    let skin = if by_picture { kept.skins.iter_mut().find(|s| s.picture == picture.id) } else { kept.skins.first_mut() };
+    let (Some(pass), Some(skin)) = (&mut kept.pass, skin) else { return Err("no guide".into()) };
+    skin.used = Instant::now();
     let words = [size[0], size[1], LEAST.to_bits(), u32::from(behind)];
     clock::part("skin");
     turn(list, &skin.guide, Is::Home, Is::Written);
     pass.run(device, list, &words, &[Some((&picture.resource, format))], &[(&skin.guide, FORMAT)], size.map(|s| s.div_ceil(8)));
     turn(list, &skin.guide, Is::Written, Is::Home);
+    if behind {
+        skin.whole = Some(now);
+    }
     Ok(skin.guide.clone())
 }
 
-/// The guide for a picture of this size at frame `now`, if the engine drew skin for it.
-pub(in crate::render) fn guide(render: [u32; 2], now: u64) -> Option<ID3D12Resource> {
+/// The guide for this picture, of size `render`, at frame `now`, if the engine drew skin for it.
+pub(in crate::render) fn guide(picture: &Tex, render: [u32; 2], now: u64) -> Option<ID3D12Resource> {
     let kept = held(&KEPT);
-    let skin = kept.skin.as_ref().filter(|s| s.size == render)?;
+    // (The upscaler is given the very picture the light was laid over. Should it be given another one, the last of its size counts.)
+    let skin = kept.skins.iter().filter(|s| s.size == render).max_by_key(|s| (s.picture == picture.id, s.used))?;
     // (Lists of a frame are recorded beside each other: this one's may not have been told of yet, and still run before the picture is made.)
     skin.whole.filter(|frame| now.abs_diff(*frame) <= 1)?;
     has("skin");
     Some(skin.guide.clone())
+}
+
+/// As if so much more time had passed since each guide was written, and since each was left.
+#[cfg(test)]
+pub(super) fn rest(long: Duration) {
+    let kept = &mut *held(&KEPT);
+    for time in kept.skins.iter_mut().map(|s| &mut s.used).chain(kept.left.iter_mut().map(|l| &mut l.0)) {
+        *time = time.checked_sub(long).expect("the PC runs longer");
+    }
+}
+
+/// How many guides there are, and how many more that lists may still use.
+#[cfg(test)]
+pub(super) fn count() -> (usize, usize) {
+    let kept = held(&KEPT);
+    (kept.skins.len(), kept.left.len())
 }
 
 impl Recorder {
@@ -138,18 +196,10 @@ impl Recorder {
         let r = self.shared();
         let mut done = Err("there is no list".to_owned());
         // SAFETY: the caller's.
-        unsafe { self.aside(std::slice::from_ref(picture), |list| done = record(&r.device, list, picture, behind)) };
-        match done {
-            Ok(_) if behind => {
-                if let Some(skin) = &mut held(&KEPT).skin {
-                    skin.whole = Some(r.space.frames());
-                }
-            }
-            Ok(_) => {}
-            Err(why) => {
-                self.skin = None;
-                lacks::<()>("skin", &why);
-            }
+        unsafe { self.aside(std::slice::from_ref(picture), |list| done = record(&r.device, list, picture, behind, r.space.frames())) };
+        if let Err(why) = done {
+            self.skin = None;
+            lacks::<()>("skin", &why);
         }
     }
 }

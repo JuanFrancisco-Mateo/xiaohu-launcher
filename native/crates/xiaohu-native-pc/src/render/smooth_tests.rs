@@ -92,6 +92,122 @@ fn a_pattern_of_four_points_in_fog_is_evened_out_and_edges_stay() {
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
 
+// ---- What surfaces mirror -----------------------------------------------------------------------------------------------------------------
+
+/// Light that jumps by half of itself from pixel to pixel and frame to frame, on a still floor: it stands after some frames, a change comes through in a
+/// few, and the engine gets its own picture back to the bit.
+#[test]
+fn what_a_floor_mirrors_stands_and_a_change_of_it_comes_through() {
+    use super::mirrored::{Mirrored, Of, Step};
+    assert_eq!(mirrored::after(0x6fad_2980_c277_4c90), Some(Step::Finished(Of::Surfaces)));
+    assert_eq!([0x7188_3e40_620a_567a, 0x06bb_6e72_8c7c_99bf, 1].map(mirrored::after), [Some(Step::Rough), Some(Step::Misses), None]);
+    if !mirrored::compiled() {
+        eprintln!("shaders/mirrored_calm*.dxil were never compiled: not tested");
+        return;
+    }
+    let _one = held(&ONE);
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    const SIZE: [u32; 2] = [72, 40];
+    let [lit, depth, moved, rough] = [(0x100, 42), (0x200, 41), (0x300, 34), (0x400, 28)].map(|(o, f)| made(&all, o, SIZE, f));
+    // On the right there is nothing.
+    let there = |x: u32| x < 64;
+    fill(&gpu, &depth, |x, _| if there(x) { 0.02f32 } else { 0.0 }.to_bits());
+    fill(&gpu, &moved, |_, _| 0);
+    fill(&gpu, &rough, |_, _| 0xFF00_0000);
+    let given = |frame: u64, x: u32, y: u32, mean: f32| {
+        let n = (x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77) ^ (frame as u32).wrapping_mul(0xC2B2_AE3D)).wrapping_mul(0x27D4_EB2F);
+        light(mean * (0.5 + ((n ^ n >> 15).wrapping_mul(0x1656_67B1) >> 16) as f32 / 65535.0))
+    };
+    // The mean of what stands there, and how far a pixel is off it.
+    let says = |rows: &[Vec<u32>]| {
+        let v: Vec<f32> = rows.iter().flat_map(|row| row[..64].iter().map(|w| red(*w))).collect();
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        (mean, (v.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / v.len() as f32).sqrt())
+    };
+    mirrored::forget();
+    let frame = |n: u64, mean: f32| {
+        fill(&gpu, &lit, |x, y| given(n, x, y, mean));
+        let its = texels(&gpu, &lit);
+        let m = Mirrored { of: Of::Surfaces, image: &lit, depth: &depth, moved: &moved, rough: Some(&rough), frame: n };
+        m.fits().unwrap();
+        gpu.run(|list| mirrored::record(&gpu.device, list, &m).unwrap());
+        let ours = texels(&gpu, &lit);
+        gpu.run(|list| mirrored::put_back(&gpu.device, list, Of::Surfaces, &lit).unwrap());
+        assert_eq!(texels(&gpu, &lit), its, "the engine's own is back");
+        assert!(ours.iter().zip(&its).all(|(a, b)| a[64..] == b[64..]), "where nothing is, nothing changes");
+        (says(&its), says(&ours))
+    };
+    let first = frame(1, 1.0);
+    assert_eq!(first.0, first.1, "there is no history yet");
+    let mut last = first;
+    for n in 2..=50 {
+        last = frame(n, 1.0);
+    }
+    let ((mean, off), (ours, ours_off)) = last;
+    assert!((ours / mean - 1.0).abs() < 0.12, "as bright as before: {ours}, not {mean}");
+    assert!(ours_off < 0.35 * off, "{ours_off} of {off}");
+    // Four times as bright at once: nearly there in four frames.
+    for n in 51..=54 {
+        last = frame(n, 4.0);
+    }
+    assert!(last.1.0 > 3.0, "{}", last.1.0);
+    mirrored::forget();
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+/// Bands four points wide have a period of eight: the first round leaves them at +-0.375 around their mean, a second at +-0.219.
+#[test]
+fn a_second_round_smooths_the_blocks_the_first_leaves() {
+    let _one = held(&ONE);
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    const SIZE: [u32; 2] = [64, 16];
+    let [lit, clear, depth] = [(0x500, 42), (0x600, 24), (0x700, 41)].map(|(o, f)| made(&all, o, SIZE, f));
+    fill(&gpu, &lit, |x, _| light(if (x / 4) % 2 == 0 { 1.0 } else { 2.0 }));
+    fill(&gpu, &clear, |_, _| 1023);
+    fill(&gpu, &depth, |_, _| 50.0f32.to_bits());
+    gpu.run(|list| fog::record_mode(&gpu.device, list, &lit, &clear, &depth, true).unwrap());
+    let after = texels(&gpu, &lit);
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for y in 4..12 {
+        for x in 12..(SIZE[0] as usize - 12) {
+            let v = red(after[y][x]);
+            (lo, hi) = (lo.min(v), hi.max(v));
+        }
+    }
+    assert!(hi - 1.5 < 0.30 && 1.5 - lo < 0.30, "left at {lo} .. {hi}: one round only leaves +-0.375");
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+/// A light beam eight hundredths of the depth behind a person is not theirs: the tight tolerance keeps it on its own side of the step.
+#[test]
+fn a_beam_behind_a_surface_of_another_depth_stays_behind_it() {
+    let _one = held(&ONE);
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    const SIZE: [u32; 2] = [64, 16];
+    const EDGE: u32 = 32;
+    let [lit, clear, depth] = [(0x800, 42), (0x900, 24), (0xa00, 41)].map(|(o, f)| made(&all, o, SIZE, f));
+    // Left: bright beam at 5.4 m. Right: a surface at 5.0 m, 8% nearer: inside the old tenth, outside the new fiftieth.
+    fill(&gpu, &lit, |x, _| light(if x < EDGE { 4.0 } else { 0.01 }));
+    fill(&gpu, &clear, |_, _| 1023);
+    fill(&gpu, &depth, |x, _| if x < EDGE { 5.4f32 } else { 5.0 }.to_bits());
+    gpu.run(|list| fog::record_mode(&gpu.device, list, &lit, &clear, &depth, true).unwrap());
+    let after = texels(&gpu, &lit);
+    for y in 4..12 {
+        for x in 0..64usize {
+            let v = red(after[y][x]);
+            if x < EDGE as usize {
+                assert!(v > 3.8, "{x} {y}: beam lost {v}");
+            } else {
+                assert!(v < 0.05, "{x} {y}: beam leaked onto the nearer surface: {v}");
+            }
+        }
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
 // ---- Water --------------------------------------------------------------------------------------------------------------------------------
 
 type Axis = [f32; 3];

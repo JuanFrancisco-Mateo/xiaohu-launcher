@@ -7,6 +7,16 @@ use super::*;
 const SIZE: [u32; 2] = [32, 16];
 const PITCH: u32 = 256;
 
+#[test]
+fn the_menu_says_what_sharpens() {
+    let of = |own, dlss, strength| says(own, dlss, strength, Kind::Rcas);
+    // With the engine's own upscaler nothing does, however strong it is to be.
+    assert_eq!([of(true, false, 0.2), of(false, true, 0.0), of(false, false, 0.2)], ["status.sharpen_title_unsupported", "status.sharpen_off", "status.sharpen_fsr"]);
+    let names = [Kind::Rcas, Kind::Cas, Kind::Nis].map(|kind| says(false, true, 0.2, kind));
+    assert_eq!(names, ["status.sharpen_rcas_mode", "status.sharpen_cas_mode", "status.sharpen_nis_mode"]);
+    assert!(names.iter().all(|key| xiaohu_native_core::i18n::lookup(key).is_some_and(|text| text.contains("{0}"))));
+}
+
 /// What a program makes of a picture of halves, `[red, green, blue, alpha]` by the place.
 fn made(gpu: &Gpu, code: &[u8], constants: &[u32], picture: impl Fn(u32, u32) -> [u16; 4]) -> impl Fn(u32, u32) -> u16 {
     let places = (0..SIZE[1]).flat_map(|y| (0..PITCH / 8).map(move |x| [x, y]));

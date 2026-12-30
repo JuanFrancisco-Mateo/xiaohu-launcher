@@ -60,6 +60,12 @@ const RESOLVE_SOURCE: u32 = D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32;
 const RATE: u32 = D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32;
 const NO_ACCESS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
 
+// (Of our own commands, which the engine never says.)
+const CLEARS: u32 = D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32;
+const BUILDS: u32 = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32 | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+const BUILT: u32 = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
+const TRACED: u32 = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32;
+
 /// The stages and accesses there is a rule for here. (Rays are traced by shaders of the usual kinds, so the engine has no word for a stage of theirs.)
 const STAGES: u32 = ALL | INDEX_INPUT | VERTEX | PIXEL | TESTS | TARGETS | COMPUTE | COPY | RESOLVE | INDIRECT | SHADING;
 const ACCESSES: u32 = VERTICES
@@ -117,6 +123,22 @@ fn valid(sync: u32, access: u32) -> bool {
 impl Wait {
     /// Everything before, for everything behind.
     pub(crate) const FULL: Wait = Wait { sync: [ALL; 2], access: [COMMON; 2] };
+
+    /// Everything but the stages that draw into targets and test depth: whatever is written there is seen by nobody before a barrier of the texture's own has
+    /// changed its layout, and that one waits for them. What programs, copies, clears and builds wrote is seen by all that can read it, and those who only
+    /// read wait too, for whoever writes next. `rays`: the card builds structures.
+    /// (In the place of a wait for everything with `XIAOHU_NATIVE_PC_WAITS_BUT_TARGETS=1`, [`super::layouts`].)
+    pub(super) const fn but_targets(rays: bool) -> Wait {
+        let (builds, built, traced) = if rays { (BUILDS, BUILT, TRACED) } else { (0, 0, 0) };
+        let stages = SHADING | COPY | CLEARS | INDEX_INPUT | INDIRECT | builds;
+        Wait {
+            sync: [stages; 2],
+            access: [
+                WRITTEN | COPY_DEST | INDICES | NUMBERS | built,
+                WRITTEN | READ | COPY_DEST | COPY_SOURCE | CONSTANTS | VERTICES | INDICES | NUMBERS | built | traced,
+            ],
+        }
+    }
 
     /// Behind a copy, for whatever comes. (The copy read and wrote; what comes may do either.)
     pub(crate) const COPIED: Wait = Wait { sync: [COPY, ALL], access: [COPY_DEST | COPY_SOURCE, COMMON] };
@@ -269,6 +291,24 @@ impl Waits {
         self.1.clear();
     }
 
+    /// Of waits as [`Self::write`] gives them, those for everything leave the targets out ([`Wait::but_targets`]).
+    pub(super) fn leave_targets_out(all: &mut [D3D12_GLOBAL_BARRIER], rays: bool) {
+        let full = Wait::FULL.api();
+        for one in all.iter_mut().filter(|b| b.SyncBefore == full.SyncBefore && b.SyncAfter == full.SyncAfter && b.AccessBefore == full.AccessBefore && b.AccessAfter == full.AccessAfter) {
+            *one = Wait::but_targets(rays).api();
+        }
+    }
+
+    /// For [`super::layouts`]: writes into caller-provided stack storage when all waits fit.
+    pub(super) fn write_into(&self, to: &mut [D3D12_GLOBAL_BARRIER]) -> Option<usize> {
+        let mut n = 0;
+        for w in self.for_card(if super::card::is_nvidias() { Maker::Nvidia } else { Maker::Other }) {
+            *to.get_mut(n)? = w.api();
+            n += 1;
+        }
+        Some(n)
+    }
+
     /// For [`super::layouts`]: as Direct3D takes them, and as this card's driver heeds them.
     pub(super) fn write(&self, to: &mut Vec<D3D12_GLOBAL_BARRIER>) {
         to.clear();
@@ -319,6 +359,25 @@ mod tests {
         // An order without anything to see can hide one as well.
         assert_eq!(said(COMPUTE, PIXEL, NO_ACCESS, NO_ACCESS), Some(Wait::FULL));
         assert_eq!(said(ALL | COMPUTE, PIXEL, WRITTEN, READ).unwrap().sync, [ALL, PIXEL]);
+    }
+
+    #[test]
+    fn a_wait_without_the_targets_names_all_else() {
+        for rays in [false, true] {
+            let w = Wait::but_targets(rays);
+            assert_eq!((w.sync[0] & (TARGETS | TESTS | ALL), (w.access[0] | w.access[1]) & (TARGET | DEPTH_WRITE | DEPTH_READ)), (0, 0));
+            // Every stage does something of it on each side, and every access is one of a stage's.
+            for i in 0..2 {
+                assert!(each_does_one(w.sync[i], w.access[i]) && w.access[i] & (WRITTEN | COPY_DEST) == WRITTEN | COPY_DEST);
+                assert!(valid(w.sync[i] & STAGES, w.access[i] & ACCESSES));
+                assert_eq!((w.sync[i] & BUILDS != 0, w.access[i] & BUILT != 0), (rays, rays));
+            }
+        }
+        // Only those for everything change.
+        let one = Wait { sync: [COMPUTE, PIXEL], access: [WRITTEN, READ] };
+        let mut all = [Wait::FULL.api(), one.api()];
+        Waits::leave_targets_out(&mut all, true);
+        assert_eq!(all.map(|b| b.SyncBefore.0 as u32), [Wait::but_targets(true).sync[0], COMPUTE]);
     }
 
     #[test]

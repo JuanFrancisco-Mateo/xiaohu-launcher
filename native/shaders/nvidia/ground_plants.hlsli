@@ -12,6 +12,9 @@
 // With XIAOHU_PACKED_HALVES (`pair-pack/`, README "Pairs that send halves") the normal, the tangent and what goes with them
 // are sent two in a number, in the place of TEXCOORD1; TEXCOORD2 stays declared and is not written.
 #include "table_words.hlsli"
+#ifdef XIAOHU_PLANTS_NEAR
+#include "plants_near.hlsli"
+#endif
 
 SamplerState nearest : register(s0, space0);
 
@@ -185,7 +188,12 @@ struct Asked { float4 box; float turb; float3 over, mid, wide, push; float4 grou
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
     // ---- What needs nothing: the tables' words, the vertex buffer's head, the wind's numbers.
     // (The host's zero on every row that is read: a driver can give an older draw's constants for a row it knows.)
+#ifdef XIAOHU_PLANTS_NEAR
+    const uint hostZero = XIAOHU_NEAR_ZERO(ud[4].y);
+    const uint quarters = XIAOHU_NEAR_FAR(ud[4u + hostZero].y);
+#else
     const uint hostZero = XIAOHU_HOST_ZERO(ud[4].y);
+#endif
     const uint4 ud2 = ud[2u + hostZero];
     const uint a0 = (ud2.x >> 5) << 2, a1 = (ud2.y >> 5) << 2, a2 = (ud2.z >> 5) << 2;
     const uint cmd = ud[3u + hostZero].y;
@@ -245,6 +253,43 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     const uint vWord = mesh.L(vAt & 2147483644u), vtx = (vAt & 2) != 0 ? vWord >> 16 : vWord & 65535u;
     const uint tri = mesh.L(((p_ + pList) << 2) + idxHead);
 
+#ifdef XIAOHU_PLANTS_NEAR
+    // ---- What is left of the plant this lane has a vertex of, and of the one it has a triangle of: in a group of several they may be two.
+    // (Divided out here: the driver of the RTX 4070 gets a division wrong for some waves when it stands in the branch, see foliage_mesh_common.hlsli.)
+    const uint instP = (first + subP) / pieces;
+    float leftV = 1, leftP = 1;
+    [branch] if (quarters != 0) {
+        const uint4 plantP = insts.L4((meta.L(instP << 2) & 65535u) << 4);
+        const float3 e0 = asfloat(world.L3(0)), e1 = asfloat(world.L3(16)), e2 = asfloat(world.L3(32)), e3 = asfloat(world.L3(48));
+        const float3 c0_ = asfloat(cam.L3(0)), c1_ = asfloat(cam.L3(16)), c2_ = asfloat(cam.L3(32)), c3_ = asfloat(cam.L3(48));
+        float2 left = 0; const uint4 of[2] = {plant, plantP};
+        [unroll] for (uint n = 0; n < 2; n++) {
+            const float3 stand = 1.52590219e-05 * float3((float)(of[n].x & 65535u), (float)(of[n].x >> 16), (float)(of[n].y & 65535u)) * size + least;
+            const float3 w = mad(e2, stand.z, mad(e1, stand.y, mad(e0, stand.x, e3)));
+            left[n] = left_of(of[n], length(mad(c0_, w.x, mad(c1_, w.y, mad(c2_, w.z, c3_)))), quarters);
+        }
+        leftV = left.x; leftP = left.y;
+    }
+    const bool goneV = !(leftV > 0), goneP = !(leftP > 0);
+    // (Without a branch: the compiler would put the counts below into both of its ways.)
+    // A group of one plant is empty with it: every lane has worked out the same. In a group of several the plants that are gone lose their triangles.
+    const bool empty = WaveReadLaneFirst(select(and(pack == 0, goneP), 1u, 0u)) != 0;
+    const uint sentV = select(empty, 0u, none ? 1 : outV), sentP = select(empty, 0u, none ? 1 : outP);
+    SetMeshOutputCounts(sentV, sentP);
+    if (tid < sentP) {
+        uint3 t = uint3(tri & 127, bits(tri, 7, 7), bits(tri, 14, 7)) + baseV;
+        const bool there = and(and(!none, !goneP), and(tid < allP, all(t < outV)));
+        tris[tid] = select(bool3(there, there, there), t, uint3(0, 0, 0));
+    }
+    const bool idle = WaveActiveAllTrue(or(tid >= outV, goneV));
+    if (none || empty) return;
+    if (idle) {
+        // No triangle names these corners.
+        if (tid < outV) { verts[tid].clip = -1; verts[tid].pos = 0; }
+        return;
+    }
+#define LEFT(fade) (leftV * (fade))
+#else
     SetMeshOutputCounts(none ? 1 : outV, none ? 1 : outP);
     if (tid < (none ? 1 : outP)) {
         uint3 t = uint3(tri & 127, bits(tri, 7, 7), bits(tri, 14, 7)) + baseV;
@@ -252,6 +297,8 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     }
     // (Every lane of a wave stays to its end, also those without a vertex: the rows below are shared among them.)
     if (none || WaveActiveAllTrue(tid >= outV)) return;
+#define LEFT(fade) (fade)
+#endif
     const uint lane = WaveGetLaneIndex(); const bool wide = WaveGetLaneCount() >= 32;
 
     // ---- The vertex, and how the plant is turned.
@@ -648,7 +695,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     Out o;
     o.clip = -5000 > now.z ? -1 : 0;
     o.pos = clipNow;
-    const uint4 tint = half_bits(float4(mad(mad(tr, tr, -1), tw, 1), mad(mad(tg, tg, -1), tw, 1), mad(mad(tb, tb, -1), tw, 1), 0.00392156886 * (float)bits(metaWord, 16, 8)));
+    const uint4 tint = half_bits(float4(mad(mad(tr, tr, -1), tw, 1), mad(mad(tg, tg, -1), tw, 1), mad(mad(tb, tb, -1), tw, 1), LEFT(0.00392156886 * (float)bits(metaWord, 16, 8))));
     const uint2 oct = half_bits(float4(ox, oy, 0, 0)).xy;
     o.t0 = uint4(tint.y << 16 | tint.x, tint.w << 16 | tint.z, oct.y << 16 | oct.x, (nrm & 1073741824u) != 0 ? 0xbc000000u : 0x3c000000u);
     const float4 n4 = float4(on, ((k160.w * g204.w) * saturate(mul0(len[0] - g204.x, 1 / (g204.y - g204.x)))) * SHINES), t4_ = float4(ot, k160.y * (-0.5 + gn.z));

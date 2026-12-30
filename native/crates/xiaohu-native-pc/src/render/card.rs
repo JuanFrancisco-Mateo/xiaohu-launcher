@@ -202,6 +202,10 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
 /// The card has no memory apart from the PC's.
 static SHARES: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn shares() -> bool {
+    SHARES.load(Relaxed)
+}
+
 /// What this process has of the card's memory and what Windows gives it, before any limit. (Where the card's and the PC's are one, whichever of the two
 /// Windows gives it as, but no more than the card counts as: the rest is the PC's to live on.)
 pub(super) fn raw() -> Option<[u64; 2]> {
@@ -222,6 +226,7 @@ static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
+    reserve_vram_once();
     let raw = raw();
     super::guard::frame(
         raw,
@@ -310,18 +315,59 @@ pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
     format!("{} of {} MiB on the card, {} beside it{moved}", used >> 20, room >> 20, beside >> 20)
 }
 
-/// What this process has of one kind of memory, and what Windows gives it.
-fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
+/// Returns the DXGI adapter handle for the active D3D12 device.
+fn adapter() -> Option<&'static IDXGIAdapter3> {
     static ADAPTER: OnceLock<Option<IDXGIAdapter3>> = OnceLock::new();
     let device = &get()?.device;
-    // SAFETY: plain creations and questions.
-    let adapter = ADAPTER.get_or_init(|| unsafe {
-        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-        factory.EnumAdapterByLuid(device.GetAdapterLuid()).ok()
+    // SAFETY: plain creations and queries on the live D3D12 device.
+    ADAPTER
+        .get_or_init(|| unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            factory.EnumAdapterByLuid(device.GetAdapterLuid()).ok()
+        })
+        .as_ref()
+}
+
+/// Computes the DXGI video memory reservation in bytes for cards whose local budget is between
+/// 2 GiB and 12.5 GiB (3 to 12 GB cards). Returns 0 for larger cards or when nothing is offered.
+fn reserve_bytes(budget: u64, available: u64, cap: u64) -> u64 {
+    if (2 << 30..=25 << 29).contains(&budget) { available.min(cap) } else { 0 }
+}
+
+/// Asks Windows once to reserve local video memory for the game on 3 to 12 GB cards so WDDM
+/// evicts background applications first under contention.
+/// Whom it is from stands in `native/NOTICE.md`.
+/// Gated on `XIAOHU_NATIVE_VRAM_RESERVE=1` (OFF by default), or the set for small cards ([`super::limit::in_set`]).
+fn reserve_vram_once() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        if !super::limit::in_set("XIAOHU_NATIVE_VRAM_RESERVE") {
+            return;
+        }
+        let Some(adapter) = adapter() else { return };
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: plain DXGI local memory query and reservation on the live adapter.
+        let outcome = unsafe {
+            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).and_then(|()| {
+                let bytes = reserve_bytes(info.Budget, info.AvailableForReservation, super::limit::of(info.Budget));
+                (bytes != 0)
+                    .then(|| adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes).map(|()| bytes))
+                    .transpose()
+            })
+        };
+        match outcome {
+            Ok(None) => {}
+            Ok(Some(bytes)) => tracing::info!("PC renderer: reserved {} MiB of local video memory with Windows (XIAOHU_NATIVE_VRAM_RESERVE=1)", bytes >> 20),
+            Err(why) => tracing::info!("PC renderer: Windows did not reserve video memory: {why}"),
+        }
     });
+}
+
+/// What this process has of one kind of memory, and what Windows gives it.
+fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-    // SAFETY: as above.
-    unsafe { adapter.as_ref()?.QueryVideoMemoryInfo(0, kind, &mut said) }.ok()?;
+    // SAFETY: plain query on the live DXGI adapter.
+    unsafe { adapter()?.QueryVideoMemoryInfo(0, kind, &mut said) }.ok()?;
     Some([said.CurrentUsage, said.Budget])
 }
 
@@ -533,19 +579,50 @@ fn device_of(card: &IDXGIAdapter1) -> Result<ID3D12Device, String> {
     device.ok_or_else(|| "no Direct3D 12 device".into())
 }
 
-/// Makes the device of the first card that can do all it takes. An error says what each card lacks. Call once.
+/// How often NVIDIA's card is asked for its device, and how long after the time before: right after an update of its driver, or of a card that was lost a
+/// moment ago, the first answer has failed where the next one came. (`xiaohu-native.exe` asks more than once for that, too.)
+const TRIES: u32 = 4;
+const BETWEEN: Duration = Duration::from_millis(750);
+
+/// Asks again for as long as it fails, `tries` times in all. The last reason counts.
+fn patiently<T>(tries: u32, between: Duration, mut ask: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    for _ in 1..tries {
+        match ask() {
+            Err(why) => tracing::warn!("PC renderer: {why}; it is asked once more"),
+            said => return said,
+        }
+        std::thread::sleep(between);
+    }
+    ask()
+}
+
+/// Whether a card of this maker's may draw, behind those that could not. Not another maker's in the place of NVIDIA's (`ours_refused`): `render.pack` and
+/// the kept pipelines are for the card `xiaohu-native.exe` asked, and that does not go past NVIDIA's either. The one in a processor can do all that is asked
+/// for, so the game would draw there with programs for another card, and what is kept of pipelines would begin anew for it, gigabytes and many minutes.
+/// `any`: every maker's cards are let in.
+fn may_draw(any: bool, ours_refused: bool, maker: u32) -> bool {
+    any || !ours_refused || maker == driver_profile::NVIDIA
+}
+
+/// Makes the device of the first card that can do all it takes ([`may_draw`]). An error says what each card lacks. Call once.
 pub(super) fn make() -> Result<(), String> {
     watched();
     cvv::ask_windows();
     let mut refused = Vec::new();
+    let (any, mut ours_refused) = (xiaohu_native_core::cards::any(), false);
     for (card, said) in in_turn()? {
+        if !may_draw(any, ours_refused, said.VendorId) {
+            continue;
+        }
         let name = name_of(&said);
-        if said.VendorId == driver_profile::NVIDIA {
+        let is_ours = said.VendorId == driver_profile::NVIDIA;
+        ours_refused |= is_ours;
+        if is_ours {
             driver_profile::look_at_room();
         }
         // (It has to be there before the device.)
         streamline::before_device(&said, &name);
-        let device = match device_of(&card) {
+        let device = match patiently(if is_ours { TRIES } else { 1 }, BETWEEN, || device_of(&card)) {
             Ok(device) => device,
             Err(why) => {
                 refused.push(format!("{name}: {why}"));
@@ -555,7 +632,7 @@ pub(super) fn make() -> Result<(), String> {
         // SAFETY: a plain query.
         let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0) as u64;
         let version = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect::<Vec<_>>().join(".");
-        crawl::before(&name, &version);
+        crawl::before(&name, &version, said.VendorId == driver_profile::NVIDIA);
         let can = Can::of(&device, said.VendorId);
         crawl::chosen(can.in_place);
         let lacks = can.lacks();
@@ -603,7 +680,7 @@ pub(super) fn make() -> Result<(), String> {
         };
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}", said.DedicatedVideoMemory >> 20);
         super::arch::card_is(&device);
-        renewed::drawn_with(said.VendorId, crate::panels::on_wine());
+        renewed::drawn_with(said.VendorId, &name, driver, crate::panels::on_wine());
         let _ = NUMBERS.set([said.VendorId, said.DeviceId]);
         let _ = RX_9000.set(is_rx_9000(said.VendorId, said.DeviceId));
         super::nvidia::drawn_with(said.VendorId, crate::panels::on_wine());
@@ -642,6 +719,31 @@ mod tests {
         assert!(Can { barycentrics: false, ..enough }.lacks().is_empty(), "programs are made without");
         assert!(Can { in_place: false, ..enough }.lacks().is_empty(), "what the processor writes goes by copies there");
         assert!(SHADER_MODEL_6_4 == 0x64 && enough.model >= SHADER_MODEL_6_4);
+    }
+
+    #[test]
+    fn no_other_makers_card_stands_in_for_nvidias() {
+        const AMD: u32 = 0x1002;
+        const INTEL: u32 = 0x8086;
+        assert!(may_draw(false, true, driver_profile::NVIDIA), "the next one of NVIDIA's may");
+        assert!([AMD, INTEL].iter().all(|&maker| !may_draw(false, true, maker)));
+        // Without one of NVIDIA's, and for those who try others: in their order, as ever.
+        assert!([AMD, INTEL].iter().all(|&maker| may_draw(false, false, maker) && may_draw(true, true, maker)));
+    }
+
+    #[test]
+    fn a_driver_that_fails_at_first_is_asked_again() {
+        let asked = std::cell::Cell::new(0);
+        let fails = |times: u32| {
+            asked.set(0);
+            patiently(4, Duration::ZERO, || {
+                asked.set(asked.get() + 1);
+                if asked.get() <= times { Err(format!("no, {}", asked.get())) } else { Ok(asked.get()) }
+            })
+        };
+        assert_eq!((fails(0), fails(1), fails(3)), (Ok(1), Ok(2), Ok(4)));
+        assert_eq!((fails(9), asked.get()), (Err("no, 4".to_owned()), 4));
+        assert_eq!(patiently(1, Duration::ZERO, || Err::<(), _>("no".to_owned())), Err("no".to_owned()));
     }
 
     #[test]
@@ -684,6 +786,15 @@ mod tests {
         let said = |object, slot| kind(&format!("ID3D12Device::CreateView: Resource (0x{object:016X}:'window {object:#x}') in slot {slot} is no 2D texture"));
         assert_eq!(said(0x255_B8B8_5D10_u64, 7), said(0x9, 341_573));
         assert_ne!(said(9, 7), kind("ID3D12Device::CreateView: Resource (0x9:'window 0x9') in slot 7 is no 3D texture"));
+    }
+
+    #[test]
+    fn vram_reservation_targets_3_to_12_gb_cards() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(reserve_bytes(7 * GIB, 3500 << 20, 7 * GIB), 3500 << 20);
+        assert_eq!(reserve_bytes(11 * GIB, 6 * GIB, 5 * GIB), 5 * GIB);
+        assert_eq!(reserve_bytes(16 * GIB, 8 * GIB, 16 * GIB), 0);
+        assert_eq!(reserve_bytes(1 * GIB, 512 << 20, 1 * GIB), 0);
     }
 
     #[test]

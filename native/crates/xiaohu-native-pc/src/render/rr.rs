@@ -93,14 +93,31 @@ fn own_numbers() -> bool {
     *ASKED.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RR_OWN_NUMBERS"))
 }
 
+/// Material-mask compute shader whose raw form replaced per-frame dithering with a hard `>= 1.0` cutoff.
+const MATERIAL_MASK: u64 = 0xf0c9_1b4d_2578_f5bf;
+
+/// `XIAOHU_NATIVE_RR_RAW_SOFT_MASK=1` (off by default): keep the dithered material-mask shader when
+/// raw reflections are active so worn wood, leather and metal do not break into hard-edged flakes.
+fn soft_mask() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RR_RAW_SOFT_MASK"))
+}
+
 /// Whether program `hash` is to run in its raw form, if all of them are wanted (`raw`), or those alone that draw numbers.
 fn wants_form(hash: Option<u64>, raw: bool, numbers: bool) -> bool {
+    wants_form_with(hash, raw, numbers, false)
+}
+
+fn wants_form_with(hash: Option<u64>, raw: bool, numbers: bool, keep_soft_mask: bool) -> bool {
+    if keep_soft_mask && hash == Some(MATERIAL_MASK) {
+        return false;
+    }
     raw || (numbers && hash.is_some_and(|hash| DRAWS_NUMBERS.contains(&hash)))
 }
 
 /// Whether a dispatch of program `hash`, which has a raw form, takes it now.
 pub(super) fn takes_raw(hash: Option<u64>) -> bool {
-    filters::raw() && wants_form(hash, RAW.load(Relaxed), own_numbers())
+    filters::raw() && wants_form_with(hash, RAW.load(Relaxed), own_numbers(), soft_mask())
 }
 
 /// The player wants raw reflections, or not.
@@ -835,3 +852,16 @@ fn moves(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &Found
 #[cfg(test)]
 #[path = "rr_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod soft_mask_tests {
+    use super::*;
+
+    #[test]
+    fn soft_mask_keeps_material_mask_dithered_while_other_raw_programs_stay_raw() {
+        assert!(wants_form_with(Some(MATERIAL_MASK), true, false, false));
+        assert!(!wants_form_with(Some(MATERIAL_MASK), true, false, true));
+        assert!(wants_form_with(Some(DRAWS_NUMBERS[0]), true, false, true));
+        assert!(!wants_form_with(Some(MATERIAL_MASK), false, true, true));
+    }
+}

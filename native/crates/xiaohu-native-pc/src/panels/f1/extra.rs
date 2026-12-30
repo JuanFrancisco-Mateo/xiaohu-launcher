@@ -32,6 +32,12 @@ pub(super) struct Start {
 }
 
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
+/// Contrast, saturation, highlights and shadows of the picture: 100% changes nothing and stands first, and a step from it goes to a neighbour. (Below half and
+/// above half as much again no picture is one to play with: no contrast at all is a grey screen.)
+const GRADE_PCT: &[(&str, &str)] = &[
+    ("100", "100%"), ("110", "110%"), ("120", "120%"), ("130", "130%"), ("140", "140%"), ("150", "150%"),
+    ("50", "50%"), ("60", "60%"), ("70", "70%"), ("80", "80%"), ("90", "90%"),
+];
 /// The two sets of `settings/optimised.rs`.
 const OPTIMISED: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.optimised_all"), ("2", "menu.choice.optimised_small")];
 
@@ -66,6 +72,12 @@ const OWN_TRIGGER_STRENGTHS: &[(&str, &str)] = &[
 /// How far the camera turns, of what the controller does.
 const GYRO_AIMS: &[(&str, &str)] = &[
     ("100", "100%"), ("off", "menu.choice.off"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("125", "125%"), ("150", "150%"), ("200", "200%"), ("250", "250%"),
+    ("300", "300%"),
+];
+
+/// The same for a PlayStation pad, where nobody had it before: off.
+const SONY_GYRO_AIMS: &[(&str, &str)] = &[
+    ("off", "menu.choice.off"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%"), ("125", "125%"), ("150", "150%"), ("200", "200%"), ("250", "250%"),
     ("300", "300%"),
 ];
 
@@ -285,6 +297,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "vibration_damage", store: Store::Controls, values: ON_OFF, first: None },
     Start { key: "vibration_crashes", store: Store::Controls, values: ON_OFF, first: None },
     Start { key: "vibration_landings", store: Store::Controls, values: ON_OFF, first: None },
+    Start { key: "vibration_gunfire", store: Store::Controls, values: OFF_ON, first: None },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("XIAOHU_NATIVE_WHEEL_SCROLL_INVERT") },
     // No stick acceleration for mouse (live): `crate::mousehook::linearlook`.
     Start { key: "mouse_linear_look", store: Store::Controls, values: ON_OFF, first: Some("XIAOHU_NATIVE_MOUSE_LINEAR_LOOK") },
@@ -411,6 +424,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "ds_swipe_right_hold", store: Store::Menu, values: &swipes("off"), first: None },
     Start { key: "sc_haptics", store: Store::Menu, values: ON_OFF, first: None },
     Start { key: "sc_gyro", store: Store::Menu, values: GYRO_AIMS, first: None },
+    Start { key: "ds_gyro", store: Store::Menu, values: SONY_GYRO_AIMS, first: None },
     // Automatic (nothing kept): Xiaohu Native's own path; Streamline only by name (`crate::render::streamline`). Xiaohu Native's path is kept as `xiaohu-native`, not as the
     // variable's `ngx`: older builds showed and exported `ngx` as the row's default while the
     // automatic pick ran (`super::share`).
@@ -624,6 +638,12 @@ pub(super) const STARTS: &[Start] = &[
     // Xiaohu Native's F1 Lighting rows and its ray tracing rows (`super::lighting`).
     Start { key: "light_estimate", store: Store::Menu, values: super::lighting::LIGHT_ESTIMATE, first: Some("XIAOHU_NATIVE_AMBIENT") },
     Start { key: "shadow_lift", store: Store::Menu, values: super::lighting::SHADOW_LIFT, first: Some("XIAOHU_NATIVE_SHADOW_LIFT") },
+    // Live SDR & HDR picture grading in screen.hlsl (off by default: XIAOHU_NATIVE_PICTURE_GRADE=1).
+    Start { key: "picture_grade", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_PICTURE_GRADE") },
+    Start { key: "picture_contrast", store: Store::Menu, values: GRADE_PCT, first: Some("XIAOHU_NATIVE_CONTRAST") },
+    Start { key: "picture_saturation", store: Store::Menu, values: GRADE_PCT, first: Some("XIAOHU_NATIVE_SATURATION") },
+    Start { key: "picture_highlights", store: Store::Menu, values: GRADE_PCT, first: Some("XIAOHU_NATIVE_HIGHLIGHTS") },
+    Start { key: "picture_shadows", store: Store::Menu, values: GRADE_PCT, first: Some("XIAOHU_NATIVE_SHADOWS") },
     Start { key: "neutral_probe", store: Store::Menu, values: super::lighting::NEUTRAL_PROBE, first: Some("XIAOHU_NATIVE_PROBE_NEUTRAL") },
     Start { key: "reflection_estimate", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_AMBIENT_SPECULAR") },
     Start { key: "fog_cap", store: Store::Menu, values: super::lighting::FOG_CAP, first: Some("XIAOHU_NATIVE_AMBIENT_AIR") },
@@ -644,11 +664,14 @@ pub(super) const STARTS: &[Start] = &[
     // The words over the picture when the view changes (`crate::settings::change_first_person`).
     Start { key: "view_notice", store: Store::Menu, values: SHOWN_HIDDEN, first: None },
     Start { key: "view_key", store: Store::Menu, values: ON_OFF, first: None },
+    // The game is silent while another window is in front (`xiaohu_native_sound::quiet_behind`).
+    Start { key: "quiet_behind", store: Store::Menu, values: OFF_ON, first: None },
     // The small window while the picture waits for shaders (`crate::panels::building`).
     Start { key: "building_notice", store: Store::Menu, values: SHOWN_HIDDEN, first: None },
     Start { key: "cutscene_gate", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_CUTSCENE_GATE") },
     Start { key: "fg_keep_full", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FG_KEEP_FULL") },
     Start { key: "fg_room", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FG_ROOM") },
+    Start { key: "fg_few_real_warn", store: Store::Menu, values: OFF_ON, first: None },
     Start { key: "what_limits_fps", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_ADVISOR") },
     Start { key: "fps_line", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_FPS_LINE") },
     // Xiaohu Native's Stats rows: what the panel (F3) shows, at once (`XIAOHU_NATIVE_PANEL_*`).
@@ -747,6 +770,8 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "fps60", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FPS60") },
     Start { key: "optimised", store: Store::Menu, values: OPTIMISED, first: Some("XIAOHU_NATIVE_OPTIMISED") },
     Start { key: "reflex_own_lead", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_REFLEX_OWN_LEAD") },
+    // Some of the light beside the draws (`crate::engine::threads_async`): no more frames on our card, for others to try.
+    Start { key: "second_queue", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_SECOND_QUEUE") },
     Start {
         key: "aspect_ratio",
         store: Store::Menu,
@@ -840,6 +865,10 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "fog_filter", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FOG_FILTER") },
     // DLSS Ray Reconstruction (`XIAOHU_NATIVE_RR=1`): off by default, at the next start.
     Start { key: "ray_reconstruction", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_RR") },
+    // The light around and the reflections in fewer frames (`crate::engine::parts`, `RT_FASTER`): three parts together, for players to try.
+    Start { key: "rt_faster", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_RT_FASTER") },
+    // For cards whose memory runs full (`crate::render::limit`, `MODE`): two switches together, for players to try.
+    Start { key: "eight_gb", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_EIGHT_GB_MODE") },
     // Its model (`XIAOHU_NATIVE_RR_PRESET`): NGX's own pick by default, shown as F (what it picks on a
     // current driver; E on one older than 580), or the transformer presets D and E.
     Start {
@@ -1196,8 +1225,10 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "cutscene_gate",
     "fg_keep_full",
     "fg_room",
+    "fg_few_real_warn",
     "view_notice",
     "view_key",
+    "quiet_behind",
     "building_notice",
     "pace",
     "screenshot_folder",
@@ -1484,6 +1515,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         crate::settings::let_f7(value == "1");
         return;
     }
+    if o.key == "quiet_behind" {
+        super::look::quiet_behind(value == "1");
+        return;
+    }
     if o.key == "cutscene_gate" {
         crate::render::generate::rest_in_cutscenes(value == "1");
         return;
@@ -1494,6 +1529,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     }
     if o.key == "fg_room" {
         crate::render::generate::keep_room(value == "1");
+        return;
+    }
+    if o.key == "fg_few_real_warn" {
+        crate::render::frames::set_few_real_warn(value == "1");
         return;
     }
     if o.key == "fg_backend" && value == "streamline" {

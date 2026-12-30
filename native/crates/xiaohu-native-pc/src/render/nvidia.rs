@@ -8,11 +8,15 @@
 //! | `XIAOHU_NATIVE_LEAVES` | trees and bushes: [`LEAVES`] | -0.21 ms in the city |
 //! | `XIAOHU_NATIVE_WIDE_LOADS` | the wide builds: `1` where the engine runs one of ours anyway, `all` also where it runs a translation | -0.35 to -0.5 ms for sixty |
 //! | `XIAOHU_NATIVE_LIGHT_FORMS` | off by itself: compute programs of the light written anew, the same bits on made-up data: [`LIGHT`] | not measured |
-//! | `XIAOHU_NATIVE_FOG_MARCH` | off by itself: the march through fog, air and clouds with a step's reads asked for together: [`FOG`] | 28 to 41 % less time for the two against the older texts, outside the game |
+//! | `XIAOHU_NATIVE_FOG_MARCH` | off by itself: the march through fog, air and clouds with a step's reads asked for together: [`FOG`] | 28 to 41 % less time for the two of a clear day against the older texts, outside the game; the others: not measured |
 //! | `XIAOHU_NATIVE_RAY_JOBS` | off by itself: the lists of rays and of places to light made by a whole group, not by a thread or two: [`RAY_JOBS`] | not measured |
+//! | `XIAOHU_NATIVE_SKIP_HIDDEN`, `XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS` | off by itself: groups of triangles that this frame's own depth hides are left out by a closer test: [`HIDDEN`] | -0.1 to -0.2 ms, both -0.3 to -0.4 while turning |
 //! | `XIAOHU_NATIVE_MESH_TRIM` | off by itself: mesh programs without what their pixel program does not read ([`super::meshtrim`]) | not measured |
 //! | `XIAOHU_NATIVE_WIDE_PAIRS` | off by itself: the wide builds of ours for a pair too (leaves; with the next the ground and things on bones) | never compared |
 //! | `XIAOHU_NATIVE_PAIR_PACK` | off by itself: 16-bit values two in a number between a mesh and a pixel program | -0.15 ms in the city |
+//! | `XIAOHU_NATIVE_GRASS_NEAR` | off by itself, and seen: the ground's plants thin out and end at a distance ([`plants_near`]) | not measured |
+//! | `XIAOHU_NATIVE_GROUP_VOTE` | off by itself: groups of plants on bones that lie past one side of the picture, however the wind blows, are not drawn ([`votes`]) | too little to be seen in the city; two of five groups go |
+//! | `XIAOHU_NATIVE_FAR_LEAVES` | off by itself, and seen: from 20 to 60 m on trees and bushes lose a share of their leaves, and the others grow ([`far_leaves`]) | not measured |
 //!
 //! All others are on by themselves with an NVIDIA card (`0` turns one off) and nothing with another: neither has such a card's pack the forms, nor is one looked for.
 //! Which form a pipeline has is part of the name it is kept under, so a switch costs its own pipelines alone.
@@ -68,9 +72,30 @@ const LIGHT: [u64; 3] = [0x2f03_a2df_1050_3cef, 0x5c62_24a6_bc3a_4066, 0x731a_39
 /// engine, on made-up data; of the sorted list the same places in the same ranges, whose order within a range the card makes with either.
 const RAY_JOBS: [u64; 3] = [0x2809_db6c_31de_483d, 0x9d1d_228b_02e5_6a96, 0xb131_7a69_b110_72be];
 
-/// The march through fog, air and clouds (`CS_Gather_Classified_2` and `_3`: without and with the scene's fog volumes). The title reads a texture, waits, and
-/// reads the next; ours asks for all of a step together. Each value is that of the title's program but for its last digits (sums are fused elsewhere).
-const FOG: [u64; 2] = [0x8bbc_bda6_008e_aa37, 0x915e_d81e_a580_a276];
+/// The march through fog, air and clouds. The title reads a texture, waits, and reads the next; ours asks for all of a step together. Each value is that of
+/// the title's program but for its last digits (sums are fused elsewhere).
+///
+/// The title has 32 programs of it (`CS_Gather_Classified_<n>`), and which run is up to the weather: 1 in the number is the scene's fog volumes, 2 the
+/// clouds, 4 the closed sheet of a dull or rainy sky, 8 haze by height, 16 nothing but another list of tiles. These are the sixteen with clouds, by their
+/// number: 2, 3 (a clear day), 6, 7, 10, 11, 14, 15, 18, 19, 22, 23 (rain), 26, 27, 30, 31.
+const FOG: [u64; 16] = [
+    0x8bbc_bda6_008e_aa37, 0x915e_d81e_a580_a276, 0xdf3a_ef23_e6df_0b24, 0x90f6_6a7c_e8cd_6085, 0xce30_cb33_0ef3_4306, 0x919b_afe0_17d5_9512,
+    0xb307_7d23_eaff_71b8, 0x037b_a4fa_5aec_bf89, 0x776d_835d_a5ff_a646, 0x87df_9971_1607_dd60, 0x481d_8caa_494c_661c, 0xa764_02b7_1586_13cf,
+    0xe500_8781_a83e_9e6d, 0x5d31_643f_fcd8_4085, 0xede5_9e0c_382b_d4d9, 0x0a4e_ca09_cad1_51c0,
+];
+
+/// The title's programs that choose the mesh groups to draw, with a closer test behind the title's own: those of single objects (props, houses, cars), and
+/// those of what is drawn in batches (trees, plants, the distant city). Neither keeps a group the title leaves out, and both ask the depth this very frame
+/// has drawn first. A leaf the wind takes out of its group's sphere is what the cube of the title's test forgives and this one does not: so the second has a
+/// switch of its own.
+const HIDDEN: [u64; 2] = [0x3b47_1c12_2be7_9b3e, 0x4fb4_1636_9fc5_0b6e];
+
+/// The mesh programs whose builds that ask have their groups vote ([`votes`]).
+const VOTING: [u64; 2] = [0x89a6_2261_7919_c92a, 0xfe66_0f2d_6d57_de76];
+
+/// The mesh programs whose builds that ask leave out a share of a far plant's leaves ([`far_leaves`]), and the pixel programs they are pairs with. Those have
+/// such builds as well: a pair hands the plant's fade on as a byte, which cannot say that the other leaves grow, so these two send it as a number of its own.
+const FEWER: [u64; 5] = [0xadc5_c689_b055_2cc2, 0x64ea_0f34_28db_6a24, WITH_ITS_PAIR, 0x89a6_2261_7919_c92a, 0x6539_386a_badf_88c7];
 
 /// Which wide builds are taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +184,14 @@ pub(super) struct Asked {
     leaves: bool,
     light: bool,
     rays: bool,
+    /// Ours in the place of [`HIDDEN`]. Whether they ask once more says [`closer`].
+    hidden: [bool; 2],
+    /// The builds of [`GROUND`] that ask how far to draw ([`plants_near`]), and those of [`VOTING`] that ask whether to vote ([`votes`]). Without these
+    /// two the builds that ask nothing run, so a player who wants neither pays for neither.
+    near: bool,
+    votes: bool,
+    /// The same of [`FEWER`].
+    fewer: bool,
     fog: bool,
     wide: Wide,
     wide_pairs: bool,
@@ -167,7 +200,7 @@ pub(super) struct Asked {
 }
 
 /// Nothing of it.
-const NONE: Asked = Asked { ground: false, boned: false, leaves: false, light: false, rays: false, fog: false, wide: Wide::No, wide_pairs: false, pairs: Pairs::No, trim: false };
+const NONE: Asked = Asked { ground: false, boned: false, leaves: false, light: false, rays: false, hidden: [false; 2], near: false, votes: false, fewer: false, fog: false, wide: Wide::No, wide_pairs: false, pairs: Pairs::No, trim: false };
 
 impl Asked {
     /// By what the environment `says`. `wine`: the wide builds were not measured there, and are taken if they are asked for alone.
@@ -179,6 +212,9 @@ impl Asked {
         let on = |name: &str| !matches!(&*word(name), "0" | "off" | "false" | "no");
         // (Only if it is asked for, until a run has shown the same pictures with it.)
         let asked = |name: &str| matches!(&*word(name), "1" | "on" | "true" | "yes");
+        // (Those that take turns in this run have to be there as well: `engine/parts.rs`.)
+        let turns = word("XIAOHU_NATIVE_PC_PARTS");
+        let part = |name: &str, part: &str| asked(name) || says(name).is_none() && turns.split([',', ':']).any(|p| p.trim() == part);
         Asked {
             ground: on("XIAOHU_NATIVE_GROUND_PLANTS"),
             boned: on("XIAOHU_NATIVE_BONED_THINGS"),
@@ -186,6 +222,10 @@ impl Asked {
             light: asked("XIAOHU_NATIVE_LIGHT_FORMS"),
             fog: asked("XIAOHU_NATIVE_FOG_MARCH"),
             rays: asked("XIAOHU_NATIVE_RAY_JOBS"),
+            hidden: [part("XIAOHU_NATIVE_SKIP_HIDDEN", "closer_things"), part("XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS", "closer_plants")],
+            near: part("XIAOHU_NATIVE_GRASS_NEAR", "grass_near"),
+            votes: part("XIAOHU_NATIVE_GROUP_VOTE", "group_vote"),
+            fewer: part("XIAOHU_NATIVE_FAR_LEAVES", "far_leaves"),
             wide: match &*word("XIAOHU_NATIVE_WIDE_LOADS") {
                 "0" | "off" | "false" | "no" => Wide::No,
                 "all" => Wide::All,
@@ -213,9 +253,16 @@ impl Asked {
             Some(self.light)
         } else if RAY_JOBS.contains(&hash) {
             Some(self.rays)
+        } else if let Some(i) = HIDDEN.iter().position(|h| *h == hash) {
+            Some(self.hidden[i])
         } else {
             leaves.then_some(self.leaves)
         }
+    }
+
+    /// Whether the builds of program `hash` that ask are wanted.
+    fn asks(&self, hash: u64) -> bool {
+        self.near && GROUND.contains(&hash) || self.votes && VOTING.contains(&hash) || self.fewer && FEWER.contains(&hash)
     }
 
     /// The forms to look for in the place of the usual one, the best first. `behind`: the mesh program in front of a pixel program.
@@ -229,6 +276,9 @@ impl Asked {
             Some(false) => &[],
             // (Without the mesh program it was made for there is no pair.)
             Some(true) if hash == WITH_ITS_PAIR && behind.is_none_or(|mesh| !is_pair(mesh, hash)) => &[],
+            // (A pack that has none that asks has the others.)
+            Some(true) if self.asks(hash) && self.wide == Wide::No => &[super::pack::OWN + super::pack::ASKS, super::pack::OWN],
+            Some(true) if self.asks(hash) => &[super::pack::WIDE + super::pack::ASKS, super::pack::OWN + super::pack::ASKS, super::pack::WIDE, super::pack::OWN],
             Some(true) if self.wide == Wide::No => &[super::pack::OWN],
             Some(true) => &[super::pack::WIDE, super::pack::OWN],
             None if self.wide.takes(hash) => &[super::pack::WIDE],
@@ -275,6 +325,62 @@ fn asked() -> Asked {
     ASKED.get().copied().unwrap_or(NONE)
 }
 
+/// The metres at which the ground's plants end without a word of the player's, and the least and the most that can be said.
+const NEAR: (f32, f32, f32) = (60.0, 10.0, 1000.0);
+
+/// The word the ground's mesh programs ask for (`shaders/nvidia/plants_near.hlsli`): quarters of a metre, 0: as the title has it. It is asked with each
+/// draw's data and the pipelines are the same in every turn of a run ([`crate::engine::parts::GRASS_NEAR`]). The programs that ask are builds of their
+/// own, taken only if the switch is on or takes turns ([`Asked::asks`]); where none runs, the line below never comes.
+pub(super) fn plants_near() -> u32 {
+    static QUARTERS: OnceLock<u32> = OnceLock::new();
+    if !crate::engine::parts::GRASS_NEAR.on() {
+        return 0;
+    }
+    *QUARTERS.get_or_init(|| {
+        let quarters = quarters(std::env::var("XIAOHU_NATIVE_GRASS_NEAR_METRES").ok().as_deref());
+        let metres = quarters as f32 / 4.0;
+        tracing::info!("PC renderer: grass thins out from {} m on and ends at {metres} m (XIAOHU_NATIVE_GRASS_NEAR, XIAOHU_NATIVE_GRASS_NEAR_METRES)", metres / 2.0);
+        quarters
+    })
+}
+
+/// What is `said` as the programs want it. Never more than half a word: the other half is what they add to a row.
+fn quarters(said: Option<&str>) -> u32 {
+    let metres = said.and_then(|s| s.trim().parse::<f32>().ok()).filter(|m| m.is_finite()).unwrap_or(NEAR.0);
+    (metres.clamp(NEAR.1, NEAR.2) * 4.0) as u32
+}
+
+/// The word two of the leaves' mesh programs ask for (`shaders/nvidia/group_vote.hlsli`): 1 if their groups shall vote whether they can come into the
+/// picture, 0 if all of them are drawn as before. The vote knows the picture's sides and how far the wind can move a plant, and nothing of the depth or of
+/// a frame before. The pipelines are the same in every turn of a run ([`crate::engine::parts::GROUP_VOTE`]). They are builds of their own as those of
+/// [`plants_near`] are: one that votes reads all it needs ahead of its barrier, also while the word is 0, and nobody has measured what that costs.
+/// Bits 1 to 7 are the share of [`far_leaves`].
+pub(super) fn votes() -> u32 {
+    u32::from(crate::engine::parts::GROUP_VOTE.on()) | far_leaves() << 1
+}
+
+/// The hundredths of its leaves a plant 60 m away goes without if the player says no number, and the least and the most that can be said.
+const SHARE: (u32, u32, u32) = (50, 5, 75);
+
+/// The share of a far plant's leaves that is left out, in hundredths; 0: none (`shaders/nvidia/foliage_leaves.hlsli`). The others grow by the plant's fade.
+/// Not in a cutscene, whose pictures are cut and look far with a long lens. It takes turns in a run as the vote does.
+fn far_leaves() -> u32 {
+    static HUNDREDTHS: OnceLock<u32> = OnceLock::new();
+    if !crate::engine::parts::FAR_LEAVES.on() || crate::script_watch::cutscene_plays() {
+        return 0;
+    }
+    *HUNDREDTHS.get_or_init(|| {
+        let share = share(std::env::var("XIAOHU_NATIVE_FAR_LEAVES_SHARE").ok().as_deref());
+        tracing::info!("PC renderer: trees and bushes lose leaves from 20 m on, and {share} of 100 from 60 m on (XIAOHU_NATIVE_FAR_LEAVES, XIAOHU_NATIVE_FAR_LEAVES_SHARE)");
+        share
+    })
+}
+
+/// What is `said` as the programs want it. Never more than its seven bits: what is above them is what they add to a row.
+fn share(said: Option<&str>) -> u32 {
+    said.and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(SHARE.0).clamp(SHARE.1, SHARE.2)
+}
+
 /// Whether mesh program `hash` goes without what nothing reads.
 pub(super) fn trims(hash: u64) -> bool {
     trims_of(asked(), hash)
@@ -282,6 +388,13 @@ pub(super) fn trims(hash: u64) -> bool {
 
 fn trims_of(asked: Asked, hash: u64) -> bool {
     asked.trim || asked.pairs.names(hash)
+}
+
+/// The word the programs in the place of [`HIDDEN`] ask for (`shaders/nvidia/hidden_groups.hlsli`): bit 0 for single objects, bit 1 for what is drawn in
+/// batches. Without its bit a program makes the title's tests alone, so each can take turns in a run.
+pub(super) fn closer() -> u32 {
+    use crate::engine::parts::{CLOSER_PLANTS, CLOSER_THINGS};
+    u32::from(CLOSER_THINGS.on()) | u32::from(CLOSER_PLANTS.on()) << 1
 }
 
 /// How many pipelines had something of it so far; none: nothing is asked for.
@@ -311,7 +424,7 @@ pub(super) fn look_for(pack: &Pack) {
 }
 
 fn lacking(asked: Asked, pack: &Pack) -> Vec<String> {
-    use super::pack::{OWN, OWN_PAIR, OWN_PAIR_WIDE, PACKED, WIDE};
+    use super::pack::{ASKS, OWN, OWN_PAIR, OWN_PAIR_WIDE, PACKED, WIDE};
     let named = if let Pairs::Of(some) = asked.pairs { Some(some) } else { None };
     let there = |hash: u64, stage, form| pack.layout(hash, stage, form).is_some();
     let any = |of: &[u64], stage, form| of.iter().any(|&hash| there(hash, stage, form));
@@ -321,8 +434,14 @@ fn lacking(asked: Asked, pack: &Pack) -> Vec<String> {
         (asked.boned, "XIAOHU_NATIVE_BONED_THINGS", any(&BONED, Stage::Mesh, OWN)),
         (asked.leaves, "XIAOHU_NATIVE_LEAVES", any(&leaves, Stage::Mesh, OWN)),
         (asked.light, "XIAOHU_NATIVE_LIGHT_FORMS", any(&LIGHT, Stage::Compute, OWN)),
-        (asked.fog, "XIAOHU_NATIVE_FOG_MARCH", any(&FOG, Stage::Compute, OWN)),
+        // (All of them: a pack of a version with the two of a clear day alone would leave the rain as it is, and nobody would know.)
+        (asked.fog, "XIAOHU_NATIVE_FOG_MARCH", FOG.iter().all(|&hash| there(hash, Stage::Compute, OWN))),
         (asked.rays, "XIAOHU_NATIVE_RAY_JOBS", any(&RAY_JOBS, Stage::Compute, OWN)),
+        (asked.hidden[0], "XIAOHU_NATIVE_SKIP_HIDDEN", there(HIDDEN[0], Stage::Compute, OWN)),
+        (asked.hidden[1], "XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS", there(HIDDEN[1], Stage::Compute, OWN)),
+        (asked.near && asked.ground, "XIAOHU_NATIVE_GRASS_NEAR", any(&GROUND, Stage::Mesh, OWN + ASKS)),
+        (asked.votes && asked.leaves, "XIAOHU_NATIVE_GROUP_VOTE", any(&VOTING, Stage::Mesh, OWN + ASKS)),
+        (asked.fewer && asked.leaves, "XIAOHU_NATIVE_FAR_LEAVES", any(&FEWER, Stage::Mesh, OWN + ASKS) && any(&FEWER, Stage::Pixel, OWN_PAIR + ASKS)),
         (asked.wide != Wide::No, "XIAOHU_NATIVE_WIDE_LOADS", any(&BASE, Stage::Compute, WIDE)),
         (asked.wide_pairs, "XIAOHU_NATIVE_WIDE_PAIRS", any(&leaves, Stage::Mesh, OWN_PAIR_WIDE)),
         (asked.pairs == Pairs::All, "XIAOHU_NATIVE_PAIR_PACK", any(&GROUND, Stage::Mesh, OWN_PAIR)),
@@ -371,16 +490,21 @@ pub(super) fn pair(pack: &Pack, mesh: u64, pixel: u64) -> Option<Pair> {
 }
 
 fn pair_of(asked: Asked, pack: &Pack, mesh: u64, pixel: u64) -> Option<Pair> {
-    use super::pack::{OWN, OWN_PAIR, OWN_PAIR_WIDE, PACKED, WIDE};
+    use super::pack::{ASKS, OWN, OWN_PAIR, OWN_PAIR_WIDE, PACKED, WIDE};
+    // The builds that ask, if they are wanted and the pack has them: that half of the pair is then one of those, and so is what stands for it.
+    let further = [(mesh, Stage::Mesh), (pixel, Stage::Pixel)].map(|(hash, stage)| {
+        let there = asked.asks(hash) && [OWN, OWN_PAIR].iter().all(|form| pack.layout(hash, stage, form + ASKS).is_some());
+        if there { ASKS } else { 0 }
+    });
     // (A program of a group that is off is the translation.)
-    let own = |hash: u64, stage| pack.beside(hash, stage, OWN).filter(|_| asked.stands(hash) == Some(true)).and_then(Result::ok);
-    let stands = [own(mesh, Stage::Mesh), own(pixel, Stage::Pixel)];
+    let own = |hash: u64, stage, form| pack.beside(hash, stage, form).filter(|_| asked.stands(hash) == Some(true)).and_then(Result::ok);
+    let stands = [own(mesh, Stage::Mesh, OWN + further[0]), own(pixel, Stage::Pixel, OWN + further[1])];
     let (forms, words) = match (stands[0].is_some(), stands[1].is_some()) {
         // Two of the leaves' go by their own switch.
-        (true, true) if is_pair(mesh, pixel) => ([OWN_PAIR, OWN_PAIR], false),
+        (true, true) if is_pair(mesh, pixel) => ([OWN_PAIR + further[0], OWN_PAIR + further[1]], false),
         _ if !asked.pairs.takes(mesh) => return None,
         // (The leaves' pair builds are of another form than the words of a translation.)
-        (true, false) if GROUND.contains(&mesh) || BONED.contains(&mesh) => ([OWN_PAIR, PACKED], true),
+        (true, false) if GROUND.contains(&mesh) || BONED.contains(&mesh) => ([OWN_PAIR + further[0], PACKED], true),
         (false, false) => ([PACKED, PACKED], true),
         _ => return None,
     };
@@ -395,9 +519,9 @@ fn pair_of(asked: Asked, pack: &Pack, mesh: u64, pixel: u64) -> Option<Pair> {
     let mut stands = stands;
     // (A program that is named had its wide build before, and shall not lose it for the pair.)
     if (asked.wide_pairs || words && asked.pairs.names(mesh)) && asked.wide != Wide::No {
-        for (i, (hash, stage)) in [(mesh, Stage::Mesh), (pixel, Stage::Pixel)].into_iter().enumerate().filter(|(i, _)| forms[*i] == OWN_PAIR) {
+        for (i, (hash, stage, further)) in [(mesh, Stage::Mesh, further[0]), (pixel, Stage::Pixel, further[1])].into_iter().enumerate().filter(|(i, half)| forms[*i] == OWN_PAIR + half.2) {
             // (It binds what the wide build that stands alone does. The other half stays as it is if it has none.)
-            if let (Some(code), Some(Ok(alone))) = (pack.code_beside(hash, stage, OWN_PAIR_WIDE), pack.beside(hash, stage, WIDE)) {
+            if let (Some(code), Some(Ok(alone))) = (pack.code_beside(hash, stage, OWN_PAIR_WIDE + further), pack.beside(hash, stage, WIDE + further)) {
                 (codes[i], stands[i]) = (code, Some(alone));
             }
         }
@@ -410,7 +534,7 @@ fn pair_of(asked: Asked, pack: &Pack, mesh: u64, pixel: u64) -> Option<Pair> {
 pub(super) mod tests {
     use super::super::bindings::tests::{Data, MESH, PIXEL};
     use super::super::pack::tests::pack;
-    use super::super::pack::{OWN, OWN_PAIR, OWN_PAIR_WIDE, PACKED, WIDE};
+    use super::super::pack::{ASKS as FURTHER, OWN, OWN_PAIR, OWN_PAIR_WIDE, PACKED, WIDE};
     use super::super::values::tests::{container, value};
     use super::*;
 
@@ -476,6 +600,16 @@ pub(super) mod tests {
         assert_eq!(says(&[]).forms(WITH_ITS_PAIR, Stage::Pixel, Some(tree)), [WIDE, OWN]);
     }
 
+    /// What is left of the word is the host's nought, by which the programs find their tables.
+    #[test]
+    fn the_distance_of_the_grass_stays_in_its_half_of_the_word() {
+        assert_eq!([None, Some("40"), Some(" 12.5 "), Some("0"), Some("-3"), Some("1e9"), Some("NaN"), Some("far")].map(quarters), [240, 160, 50, 40, 40, 4000, 240, 240]);
+        assert_eq!(plants_near() >> 16, 0);
+        // Of the vote's word the first eight bits are its own and the leaves', whatever is said.
+        assert_eq!([None, Some("30"), Some(" 70 "), Some("0"), Some("100"), Some("4000000000"), Some("-5"), Some("half")].map(share), [50, 30, 70, 5, 75, 75, 50, 50]);
+        assert_eq!((votes() >> 8, SHARE.2 >> 7), (0, 0));
+    }
+
     /// The programs written anew are taken if they are asked for, and none of them is of another group.
     #[test]
     fn the_programs_written_anew_have_to_be_asked_for() {
@@ -518,6 +652,8 @@ pub(super) mod tests {
         // It is of no other group: those are asked first, or a switch would have two meanings.
         assert!(FOG.into_iter().all(|h| says(&[("XIAOHU_NATIVE_FOG_MARCH", "1")]).stands(h).is_none()));
         assert_eq!(lacking(says(&[("XIAOHU_NATIVE_FOG_MARCH", "1")]), &pack("nvidia", &[])).iter().filter(|l| *l == "XIAOHU_NATIVE_FOG_MARCH").count(), 1);
+        // One program, one place on the list.
+        assert_eq!(FOG.into_iter().collect::<std::collections::HashSet<_>>().len(), FOG.len());
     }
 
     #[test]
@@ -548,6 +684,81 @@ pub(super) mod tests {
         // No program is of both kinds, or one word would mean another's.
         assert!(CARS.into_iter().all(|h| !PEOPLE.contains(&h)));
         assert_eq!(lacking(cars, &pack("nvidia-named", &[])).iter().filter(|l| *l == "XIAOHU_NATIVE_PAIR_PACK").count(), 1);
+    }
+
+    /// The closer test is there if it is asked for or takes turns, that of trees and plants by a word of its own.
+    #[test]
+    fn hidden_groups_are_left_out_if_that_is_asked_for() {
+        let there = |said: &'static [(&str, &str)]| HIDDEN.map(|h| says(said).forms(h, Stage::Compute, None).contains(&OWN));
+        assert_eq!(there(&[]), [false; 2]);
+        assert_eq!(there(&[("XIAOHU_NATIVE_SKIP_HIDDEN", "1")]), [true, false]);
+        assert_eq!(there(&[("XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS", "on")]), [false, true]);
+        assert_eq!(there(&[("XIAOHU_NATIVE_PC_PARTS", "exact_waits, closer_things,nothing:30")]), [true, false]);
+        assert_eq!(there(&[("XIAOHU_NATIVE_PC_PARTS", "closer_things,closer_plants")]), [true; 2]);
+        // (Who says no means it, as with every part.)
+        assert_eq!(there(&[("XIAOHU_NATIVE_PC_PARTS", "closer_things"), ("XIAOHU_NATIVE_SKIP_HIDDEN", "0")]), [false; 2]);
+        assert_eq!(Asked::of(0x1002, false, |_| Some("1".to_owned())).hidden, [false; 2]);
+        assert_ne!(key_of(says(&[])), key_of(says(&[("XIAOHU_NATIVE_SKIP_HIDDEN", "1")])));
+        // The word has no other bits.
+        assert_eq!(closer() >> 2, 0);
+    }
+
+    /// Who asks for nothing gets the builds without a question, as before there were others: those that ask are for their switch, or for taking turns.
+    #[test]
+    fn only_who_wants_it_runs_a_program_that_asks() {
+        let programs = [GROUND[0], GROUND[1], VOTING[0], VOTING[1], LEAVES[0].0, BONED[0]];
+        let asks = |said: &'static [(&str, &str)]| programs.map(|h| says(said).forms(h, Stage::Mesh, None).iter().any(|form| *form > OWN_PAIR_WIDE));
+        let (none, grass, votes) = ([false; 6], [true, true, false, false, false, false], [false, false, true, true, false, false]);
+        assert_eq!(asks(&[]), none);
+        assert_eq!(asks(&[("XIAOHU_NATIVE_GRASS_NEAR", "0"), ("XIAOHU_NATIVE_GROUP_VOTE", "0")]), none);
+        assert_eq!(asks(&[("XIAOHU_NATIVE_GRASS_NEAR", "1")]), grass);
+        assert_eq!(asks(&[("XIAOHU_NATIVE_GROUP_VOTE", "1")]), votes);
+        assert_eq!(asks(&[("XIAOHU_NATIVE_PC_PARTS", "grass_near,nothing:40")]), grass);
+        assert_eq!(asks(&[("XIAOHU_NATIVE_PC_PARTS", "group_vote,nothing:40"), ("XIAOHU_NATIVE_LEAVES", "0")]), none);
+        assert_eq!(says(&[("XIAOHU_NATIVE_GRASS_NEAR", "1"), ("XIAOHU_NATIVE_WIDE_LOADS", "0")]).forms(GROUND[0], Stage::Mesh, None), [OWN + FURTHER, OWN]);
+        assert!(VOTING.iter().all(|hash| LEAVES.iter().any(|(mesh, _)| mesh == hash)));
+        // Their pipelines are others, and with another maker's card there are none.
+        assert_ne!(key_of(says(&[])), key_of(says(&[("XIAOHU_NATIVE_GROUP_VOTE", "1")])));
+        assert!(!NONE.asks(GROUND[0]) && !NONE.asks(VOTING[0]) && !NONE.asks(FEWER[0]));
+        // Trees and bushes with fewer leaves: both halves of each pair, or the leaves that stay would not grow.
+        let fewer = says(&[("XIAOHU_NATIVE_FAR_LEAVES", "1")]);
+        for (mesh, pixels) in LEAVES {
+            assert!(pixels.iter().all(|pixel| fewer.asks(*pixel) == fewer.asks(mesh)) && !says(&[]).asks(mesh), "{mesh:016x}");
+        }
+        assert_eq!(LEAVES.iter().filter(|(mesh, _)| fewer.asks(*mesh)).count(), 2);
+
+        // Of a pair the code that asks and what stands for it go together. An older pack has neither, and that is said.
+        let (mesh, pixel) = (Data::of(MESH).written(), Data::of(PIXEL).written());
+        let (bush, leaf) = (LEAVES[1].0, LEAVES[1].1[0]);
+        let words = |part, end: &[u8]| [container(part, &[value("halves", 0, 1, 0xf)]), end.to_vec()].concat();
+        let mut programs = vec![
+            (bush, 4, 0, mesh.clone(), b"title's".to_vec()),
+            (bush, 4, OWN, mesh.clone(), b"ours".to_vec()),
+            (bush, 4, OWN_PAIR, vec![], words(b"OSG1", b"plain")),
+            (leaf, 2, 0, pixel.clone(), b"title's".to_vec()),
+            (leaf, 2, OWN, pixel, b"ours".to_vec()),
+            (leaf, 2, OWN_PAIR, vec![], words(b"ISG1", b"")),
+        ];
+        let older = pack("nvidia", &programs);
+        programs.push((bush, 4, OWN + FURTHER, mesh, b"ours, asks".to_vec()));
+        programs.push((bush, 4, OWN_PAIR + FURTHER, vec![], words(b"OSG1", b"asks")));
+        let newer = pack("nvidia", &programs);
+        let wants = says(&[("XIAOHU_NATIVE_GROUP_VOTE", "1")]);
+        let of = |asked: Asked, pack: &Pack| {
+            let pair = pair_of(asked, pack, bush, leaf).unwrap();
+            let alone = program_of(asked, pack, bush, Stage::Mesh, None).unwrap();
+            (pair.codes[0].ends_with(b"asks"), pair.stands[0].as_ref().unwrap().code.to_vec(), alone.code.to_vec())
+        };
+        assert_eq!(of(says(&[]), &newer), (false, b"ours".to_vec(), b"ours".to_vec()));
+        assert_eq!(of(wants, &newer), (true, b"ours, asks".to_vec(), b"ours, asks".to_vec()));
+        assert_eq!(of(wants, &older), (false, b"ours".to_vec(), b"ours".to_vec()));
+        let named = |pack: &Pack| lacking(wants, pack).iter().any(|l| l == "XIAOHU_NATIVE_GROUP_VOTE");
+        assert!(named(&older) && !named(&newer));
+        // With fewer leaves the pixel program's half is another one as well.
+        programs.push((leaf, 2, OWN + FURTHER, Data::of(PIXEL).written(), b"ours, asks".to_vec()));
+        programs.push((leaf, 2, OWN_PAIR + FURTHER, vec![], words(b"ISG1", b"asks")));
+        let both = pair_of(says(&[("XIAOHU_NATIVE_FAR_LEAVES", "1")]), &pack("nvidia", &programs), bush, leaf).unwrap();
+        assert!(both.codes.iter().all(|c| c.ends_with(b"asks")) && both.stands.iter().all(|p| p.as_ref().unwrap().code.ends_with(b"asks")));
     }
 
     #[test]

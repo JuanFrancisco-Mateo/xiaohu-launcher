@@ -15,6 +15,7 @@ use super::processors;
 const ALL: &str = "XIAOHU_NATIVE_FEW_CORES";
 const SET: &str = "XIAOHU_NATIVE_FEW_CORES_SET";
 const SIX: &str = "XIAOHU_NATIVE_SIX_AS_FOUR";
+const EIGHT: &str = "XIAOHU_NATIVE_EIGHT_AS_FOUR";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
@@ -55,7 +56,7 @@ pub const fn is_four_threads(usable: usize) -> bool {
     usable <= 4
 }
 
-/// The same of what this process may use, and with `XIAOHU_NATIVE_SIX_AS_FOUR=1` of five and six ([`six_as_four`]).
+/// The same of what this process may use, and with `XIAOHU_NATIVE_SIX_AS_FOUR=1` of five and six ([`six_as_four`]), with [`eight_as_four`] up to eight.
 pub fn four_threads() -> bool {
     is_four_threads(processors::usable()) || six_as_four()
 }
@@ -70,12 +71,32 @@ pub fn six_as_four() -> bool {
         if on {
             tracing::info!("processors: {usable} threads do what four do ({SIX}=1)");
         }
-        on
+        on || eight_as_four()
     })
 }
 
 const fn six_with(asked: bool, usable: usize) -> bool {
     asked && matches!(usable, 5..=6)
+}
+
+/// With `XIAOHU_NATIVE_EIGHT_AS_FOUR=1` a PC with five to eight does what [`six_as_four`] says, and more: up to twelve fast processors the engine's workers stand
+/// above normal, and what brings textures stood under them. With this the thread that sends textures to the card stands beside them (`render/lend.rs`),
+/// and so does the unpacking of what has waited for 50 ms, on the threads that read all the time and not on their helpers (`system/reads.rs`). For a
+/// player with eight threads of a rented server whose textures did not come when he drove fast. Off until a run held to eight has shown it.
+pub fn eight_as_four() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let usable = processors::usable();
+        let on = eight_with(super::switch::on(EIGHT), usable);
+        if on {
+            tracing::info!("processors: {usable} threads do what four do, and what brings textures stands beside the engine's workers ({EIGHT}=1)");
+        }
+        on
+    })
+}
+
+const fn eight_with(asked: bool, usable: usize) -> bool {
+    asked && matches!(usable, 5..=8)
 }
 
 /// Whether the part with this switch is on. `by_itself`: also without a word of the player's. (Not before runs with six and with four cores have shown it.)
@@ -133,6 +154,15 @@ mod tests {
     fn five_and_six_do_as_four_only_where_somebody_asks() {
         assert_eq!([4, 5, 6, 7, 8, 12, 16].map(|usable| six_with(true, usable)), [false, true, true, false, false, false, false]);
         assert_eq!([4, 5, 6, 7, 8, 12, 16].map(|usable| six_with(false, usable)), [false; 7]);
+    }
+
+    #[test]
+    fn five_to_eight_do_as_four_only_where_somebody_asks() {
+        assert_eq!([4, 5, 6, 7, 8, 9, 12, 16].map(|usable| eight_with(true, usable)), [false, true, true, true, true, false, false, false]);
+        assert_eq!([4, 5, 6, 7, 8, 9, 12, 16].map(|usable| eight_with(false, usable)), [false; 8]);
+        if [SIX, EIGHT].iter().all(|name| std::env::var_os(name).is_none()) {
+            assert!(!six_as_four() && !eight_as_four(), "nobody asked for it");
+        }
     }
 
     #[test]

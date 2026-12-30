@@ -80,6 +80,7 @@ Every action in the GUI also works directly from the `.cmd` entrypoints:
 | **`Get-NVIDIA-VFG.cmd`** | Optional NVIDIA Video Effects (VFG, `nvidia-vfx` 0.2.0.0, ~210 MB) runtime into `nvidia-sdk\vfg`. |
 | **`Get-D3D12.cmd`** | Fetches Microsoft's signed **Direct3D 12 Agility SDK `1.620.2`** (`D3D12Core.dll`, SDK 620, ~25 MB) from `nuget.org` into `target\release\D3D12` (required on Windows 10 and Windows 11 for `ID3D12Device15`). |
 | **`Get-FFmpeg.cmd`** | Fetches FFmpeg 9.1 (~105 MB) from its publisher's GitHub into `camera-suite\ReplayEditor\ffmpeg`, for the camera suite only (the launcher runs it when you switch the suite on). A download that broke off goes on where it stopped. |
+| **`Build-From-Source.cmd`** | Only for the source code: builds both engines, Classic and Native ([Building from Source](#building-from-source)). The release zip has them ready. |
 | **`REPORT.cmd`** | Generates a privacy-safe diagnostic summary of the latest run. |
 | **`TEST-FOR-US.cmd`** | Helps us test on cards, processors and monitors we do not have: starts the game twice, asks three short questions after each start, and makes one zip for you to send. |
 
@@ -198,19 +199,47 @@ offline, and if something breaks, switch mods off first and try again.
 
 ## Building from Source
 
-Requirements: Windows 10/11 x64 (AVX2 / x86-64-v3 CPU), Rust (`stable`), Visual
-Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
+There are two engines, and each is a workspace of its own: **Classic** in this
+folder and **Native** in `native\`. If you build only the first, the launcher
+cannot offer Native.
+
+Requirements: Windows 10/11 x64 (AVX2 / x86-64-v3 CPU), Rust from
+[rustup.rs](https://rustup.rs), Visual Studio 2022 C++ Build Tools ("Desktop
+development with C++"), and the Windows 10/11 SDK (`dxc.exe`). The version of
+Rust is `1.98.1`: `rust-toolchain.toml` names it, and rustup fetches it by itself.
+
+**The simple way:** start **`Build-From-Source.cmd`**. It says what is missing and
+where to get it, builds both engines, puts them where the launcher looks, and
+fetches Microsoft's Direct3D 12 runtime. If a build fails, it stops there and
+leaves cargo's own words on the screen.
+
+The same by hand, in PowerShell. (If `CARGO_TARGET_DIR` is set in your window,
+clear it first with `$env:CARGO_TARGET_DIR = $null`: these lines and the launcher
+look in this folder.)
 
 ```powershell
-cargo build --release --locked -p xiaohu
-# Fetch Microsoft D3D12 Agility SDK 1.620.2 beside target\release\victory.exe:
+# Classic -> target\release\victory.exe
+cargo build --release --locked -p victory
+
+# Native -> native\target\release, then to where the launcher looks
+cd native
+cargo build --release --locked -p xiaohu-native -p xiaohu-native-maker
+cd ..
+mkdir -Force target\native\native
+copy native\target\release\xiaohu-native.exe, native\LICENSE, native\PROGRAM-LICENSE.txt target\native
+copy native\target\release\xiaohu_native.dll, native\target\release\xiaohu-native-maker.exe target\native\native
+
+# Microsoft's D3D12 Agility SDK 1.620.2 -> target\release\D3D12 (both engines use it)
 .\Get-D3D12.cmd
-# Launch the GUI:
 .\Xiaohu-Launcher.cmd
 ```
 
-The launcher locates `target\release\victory.exe` first (if renamed) and falls
-back automatically to `target\release\victory.exe`.
+The launcher takes Classic from `target\release\victory.exe` (or `bin\victory.exe`)
+and Native from `target\native\xiaohu-native.exe`.
+
+One thing is only in the release zip: the folder `native\lists` (62 MB), the list
+of what Native prepares before you play. Without it the game stutters more at
+first. Copy it from the zip into `native\`.
 
 ---
 

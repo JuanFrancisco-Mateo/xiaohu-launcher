@@ -308,10 +308,23 @@ impl Facts {
             rows.push(line(i18n::text("perf.window"), across(self.size), Tone::Dim));
         }
         let (rays, missing) = reconstruction(&self.made.reconstruction);
-        let name = self.made.upscaler.map_or(i18n::text("perf.upscaler.own"), |(name, _)| name);
-        rows.push(line(i18n::text("perf.upscaler"), format!("{name}{rays}"), if missing { Tone::Warn } else { on(self.made.upscaler.is_some()) }));
-        let reflex = [i18n::text("perf.off"), i18n::text("perf.on"), i18n::text("perf.reflex.boost"), "rests (XeSS)"][usize::from(self.made.reflex.min(render::reflex::RESTING))];
-        rows.push(line(i18n::text("perf.reflex"), reflex, on(self.made.reflex > 0)));
+        let upscaler_text = match (self.made.upscaler, &self.made.fsr_version) {
+            (Some((name, _)), Some(ver)) if name.eq_ignore_ascii_case("fsr") => format!("FSR {ver}{rays}"),
+            (Some((name, _)), _) => format!("{name}{rays}"),
+            (None, _) => format!("{}{rays}", i18n::text("perf.upscaler.own")),
+        };
+        rows.push(line(i18n::text("perf.upscaler"), upscaler_text, if missing { Tone::Warn } else { on(self.made.upscaler.is_some()) }));
+        if let Some(ver) = &self.made.fg_version {
+            rows.push(line("Frame Gen", format!("FSR {ver}"), Tone::Value));
+        }
+        if self.made.reflex == 0
+            && let Some(state) = self.made.antilag2
+        {
+            rows.push(line("Anti-Lag 2", state, on(state == "ON")));
+        } else {
+            let reflex = [i18n::text("perf.off"), i18n::text("perf.on"), i18n::text("perf.reflex.boost"), "rests (XeSS)"][usize::from(self.made.reflex.min(render::reflex::RESTING))];
+            rows.push(line(i18n::text("perf.reflex"), reflex, on(self.made.reflex > 0)));
+        }
         let rays = i18n::text(if self.made.rays { "perf.ray_tracing.hardware" } else { "perf.off" });
         rows.push(line(i18n::text("perf.ray_tracing"), rays, on(self.made.rays)));
         rows

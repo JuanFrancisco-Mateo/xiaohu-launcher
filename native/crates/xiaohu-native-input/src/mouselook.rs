@@ -1400,6 +1400,11 @@ pub fn map_active() -> bool {
     }
 }
 
+/// The live map camera captured by the map hook, or 0 when the map is closed.
+pub(crate) fn live_map_camera() -> usize {
+    LIVE_MAP_CAM.load(Ordering::Acquire)
+}
+
 fn forget_map() {
     LIVE_MAP_HANDLER.store(0, Ordering::Release);
     LIVE_MAP_CAM.store(0, Ordering::Release);

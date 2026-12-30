@@ -44,6 +44,11 @@ pub(super) fn places() -> Vec<Place> {
     all
 }
 
+/// All folders where AMD's FSR and Intel's XeSS libraries may lie.
+pub(in super::super) fn sdk_folders() -> Vec<PathBuf> {
+    places().into_iter().chain(places_of_intels()).filter_map(|place| place.folder).collect()
+}
+
 const FETCHED: &str = "from Get-AMD-FSR.cmd";
 
 fn all(named: Option<PathBuf>, program: Option<&Path>) -> Vec<Place> {

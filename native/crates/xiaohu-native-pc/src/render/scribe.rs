@@ -19,6 +19,10 @@
 //! What a call names (states, buffers, textures) has to stay until the card is through with the list, with a scribe or without one. What the API reads
 //! during the call alone is copied into the ring. The descriptors of targets are read during the call too: their maker has the desk done before it writes
 //! over one ([`super::targets`]). While the card's time is taken, or the calls are looked at, no list has a scribe.
+//!
+//! `XIAOHU_NATIVE_PC_SCRIBE_LIGHT=1` (off until it is measured): the lighting's lists always find a scribe, for one of them is kept for that job. Without
+//! `XIAOHU_NATIVE_PC_SCRIBE=1` beside it there is that one alone. A scribe is a thread more; where the processor is full already, that is the cheapest form: on a
+//! Ryzen 7 5700X with ray tracing the lighting takes 18 ms, and in the lighter half of the city every frame waits for it.
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*, fence};
@@ -32,7 +36,7 @@ use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, Wai
 use windows::core::{BOOL, Interface};
 
 use super::{clock, crash, listing};
-use crate::engine::order;
+use crate::engine::{light_parts, order};
 use crate::engine::parts::SCRIBE;
 
 type Api = ID3D12GraphicsCommandList7;
@@ -51,6 +55,16 @@ const TELLS: u64 = 192;
 const AT_ONCE: usize = 64;
 /// A scribe looks so often for more before it goes to sleep: some twenty microseconds.
 const LOOKS: u32 = 500;
+
+/// One scribe is kept for the lighting (`XIAOHU_NATIVE_PC_SCRIBE_LIGHT=1`), and whether there are others beside it.
+fn keeps_one() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_SCRIBE_LIGHT"))
+}
+fn others_too() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !keeps_one() || xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_SCRIBE"))
+}
 
 /// Something in lines of the processor's cache of its own.
 #[repr(align(128))]
@@ -86,6 +100,8 @@ unsafe impl Sync for Desk {}
 
 static DESKS: OnceLock<Vec<&'static Desk>> = OnceLock::new();
 static IDLE: Mutex<Vec<&'static Desk>> = Mutex::new(Vec::new());
+/// The one the lighting's lists alone get, if there is such a one.
+static KEPT: OnceLock<&'static Desk> = OnceLock::new();
 
 /// Since the start: lists with a scribe, long jobs' lists that found no desk, calls by the scribes and by the recorders, functions that were not written
 /// down, and microseconds the recorders stood with nothing to do.
@@ -114,9 +130,18 @@ fn scribes(processors: usize) -> usize {
 
 /// The scribes are there from now on, if they are wanted.
 pub(super) fn start() -> std::io::Result<()> {
-    if SCRIBE.wanted() {
-        begin(scribes(xiaohu_native_core::processors::usable()))?;
-        SCRIBE.is_there("a second thread makes the driver's calls of its long recording jobs");
+    if SCRIBE.wanted() || keeps_one() {
+        begin(if others_too() { scribes(xiaohu_native_core::processors::usable()) } else { 1 })?;
+        if keeps_one()
+            && let Some(&first) = DESKS.get().and_then(|desks| desks.first())
+        {
+            let _ = KEPT.set(first);
+        }
+        SCRIBE.is_there(match (keeps_one(), others_too()) {
+            (true, false) => "a second thread makes the driver's calls of the lighting's recording job",
+            (true, true) => "a second thread makes the driver's calls of its long recording jobs, and one is kept for the lighting's",
+            _ => "a second thread makes the driver's calls of its long recording jobs",
+        });
     }
     Ok(())
 }
@@ -160,15 +185,45 @@ pub(super) fn line() -> String {
 
 /// A desk for a list that begins, if the job this thread records is a long one and a scribe is free. It is this recorder's until [`Desk::done`].
 pub(super) fn take(list: &Api) -> Option<&'static Desk> {
+    if light_parts::by_driver() && !(clock::running().is_some() || crash::by_windows() || listing::on()) {
+        return timed(list);
+    }
     DESKS.get()?;
-    if order::takes() < LONG || !SCRIBE.works() || clock::running().is_some() || crash::by_windows() || listing::on() {
+    let light = keeps_one() && order::lights();
+    let asked = light || others_too() && order::takes() >= LONG;
+    if !asked || !SCRIBE.works() || clock::running().is_some() || crash::by_windows() || listing::on() {
         return None;
     }
-    some(list)
+    some(list, light)
 }
 
-fn some(list: &Api) -> Option<&'static Desk> {
-    let Some(desk) = idle().pop() else {
+static TIMED: OnceLock<&'static Desk> = OnceLock::new();
+static TIMED_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// The one without a scribe, for [`light_parts`]: whoever records the lighting makes the driver's calls itself, but all of them in one place ([`Desk::until`]), where
+/// they are timed. `None`: a list has it already.
+fn timed(list: &Api) -> Option<&'static Desk> {
+    let desk = *TIMED.get_or_init(|| &*Box::leak(Box::new(Desk::new())));
+    (!TIMED_TAKEN.swap(true, Acquire)).then(|| {
+        desk.list.store(list.as_raw(), Release);
+        desk
+    })
+}
+
+/// Which of the desks nobody has goes to a list of the lighting (`light`) or of another job: the one that is `kept` to the lighting alone, and any other to that
+/// one too, should it be out.
+fn which(idle: &[&'static Desk], kept: Option<&'static Desk>, light: bool) -> Option<usize> {
+    let is_kept = |desk: &&'static Desk| kept.is_some_and(|kept| std::ptr::eq(kept, *desk));
+    let another = || idle.iter().rposition(|desk| !is_kept(desk));
+    if light { idle.iter().position(is_kept).or_else(another) } else { another() }
+}
+
+fn some(list: &Api, light: bool) -> Option<&'static Desk> {
+    let free = {
+        let mut idle = idle();
+        which(&idle, KEPT.get().copied(), light).map(|n| idle.swap_remove(n))
+    };
+    let Some(desk) = free else {
         COUNTS.none.fetch_add(1, Relaxed);
         return None;
     };
@@ -279,6 +334,7 @@ impl Desk {
 
     /// Until everything before `until` is done, which has been told: the recorder makes the calls itself whenever nobody else does.
     fn until(&self, until: u64) {
+        let driver = light_parts::driver_begins();
         let (mut turns, mut since) = (0u32, None);
         while self.done.0.load(Acquire) < until {
             if self.some(1) {
@@ -293,6 +349,7 @@ impl Desk {
         if let Some(since) = since {
             COUNTS.stood.fetch_add(since.elapsed().as_micros() as u64, Relaxed);
         }
+        light_parts::driver_is_over(driver);
     }
 
     /// Everything that was written is in the list when this is over.
@@ -311,7 +368,11 @@ impl Desk {
     /// The recorder goes on with the list itself: all is in it, and the desk is free for another. (Nobody uses the stand-in after this.)
     pub(super) fn done(&'static self) {
         self.settle();
-        idle().push(self);
+        if TIMED.get().is_some_and(|timed| std::ptr::eq(*timed, self)) {
+            TIMED_TAKEN.store(false, Release);
+        } else {
+            idle().push(self);
+        }
     }
 
     /// For what reads something the recorder is about to change ([`super::targets`]).

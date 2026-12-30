@@ -18,6 +18,9 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("phone_photos", "XIAOHU_NATIVE_PHONE_PHOTOS", &[]),
     ("record_guard", "XIAOHU_NATIVE_RECORD_GUARD", &[]),
     ("recording_threads", "XIAOHU_NATIVE_SUBRENDER_WORKERS", &[("title", "5")]),
+    ("second_queue", "XIAOHU_NATIVE_SECOND_QUEUE", &[]),
+    ("rt_faster", "XIAOHU_NATIVE_RT_FASTER", &[]),
+    ("eight_gb", "XIAOHU_NATIVE_EIGHT_GB_MODE", &[]),
     ("stream_budget", "XIAOHU_NATIVE_STREAM_BUDGET_MB", &[]),
     ("texture_store", "XIAOHU_NATIVE_DSTORAGE_CACHE_GB", &[]),
     ("prompts", "XIAOHU_NATIVE_PROMPTS", &[]),
@@ -26,12 +29,13 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("ds_triggers", "XIAOHU_NATIVE_DS_TRIGGERS", &[]),
     ("ds_haptics", "XIAOHU_NATIVE_DS_HAPTICS", &[]),
     ("map_key_speed", "XIAOHU_NATIVE_KEY_STICK_MENU", &[]),
+    ("picture_grade", "XIAOHU_NATIVE_PICTURE_GRADE", &[]),
     ("fg_backend", "XIAOHU_NATIVE_FG_BACKEND", &[("auto", ""), ("ngx", ""), ("xiaohu-native", "ngx")]),
 ];
 
-/// The choice "60 fps" (`XIAOHU_NATIVE_FPS60`, the row `fps60`; off by itself): what it says for one start. Nothing of it is written into the player's files,
-/// so without it every row is again as it was. Ray tracing, the window's size, frame generation and Reflex itself stay as they are. What costs less already
-/// stays too ([`costs_less`]).
+/// The choice "60 fps" (`XIAOHU_NATIVE_FPS60`, the row `fps60`; off by itself): what it says for one start on an RTX 4070 at 2560x1440; by itself it goes by
+/// the card and the picture ([`super::sixty`]). Nothing of it is written into the player's files, so without it every row is again as it was. The window's
+/// size, frame generation and Reflex itself stay as they are, and here ray tracing too. What costs less already stays too ([`costs_less`]).
 pub(super) const SIXTY: &[(&str, &str)] = &[(MODEL, "k"), (SCALE, "balanced"), ("XIAOHU_NATIVE_OPTIMISED", SIXTY_SET), ("XIAOHU_NATIVE_REFLEX_OWN_LEAD", "1")];
 pub(super) const MODEL: &str = "XIAOHU_NATIVE_DLSS_PRESET";
 pub(super) const SCALE: &str = "XIAOHU_NATIVE_UPSCALER_SCALE";
@@ -60,7 +64,7 @@ fn is_quality_or_less(scale: Option<f64>) -> bool {
 
 /// The most of the width it lets the render scale have, in percent.
 pub(in crate::panels::f1) fn sixty_ends_at() -> u32 {
-    if SHARP.load(Relaxed) { 67 } else { 58 }
+    super::sixty::ends_at().unwrap_or(if SHARP.load(Relaxed) { 67 } else { 58 })
 }
 
 /// Where Ray Reconstruction makes the pictures there is no DLSS model beside it, so the K of "60 fps" does nothing: an RTX 5070 took 3.8 ms a frame for it at
@@ -100,15 +104,15 @@ pub(super) fn costs_less(variable: &str, scale: Option<f64>, model: Option<f64>)
     }
 }
 
-/// Whether "60 fps" is for the card that draws: so far for an RTX 40 or 50 alone, for it was measured on no other. ([`super::sixty`] has more.)
+/// Whether "60 fps" is for the card that draws: every RTX has a row in the table of [`super::sixty`]; without that (`clever`) an RTX 40 or 50 alone.
 static FITS: OnceLock<bool> = OnceLock::new();
 
-fn fits(card: Option<&str>) -> bool {
-    card.is_some_and(if super::sixty::is_clever() { super::sixty::is_for } else { crate::render::is_rtx_40_or_50 })
+fn fits(card: Option<&str>, clever: bool) -> bool {
+    card.is_some_and(if clever { super::sixty::is_for } else { crate::render::is_rtx_40_or_50 })
 }
 
 pub(crate) fn sixty_fits() -> bool {
-    *FITS.get_or_init(|| fits(crate::render::card_to_be().map(|(_, name, _)| name).as_deref()))
+    *FITS.get_or_init(|| fits(crate::render::card_to_be().map(|(_, name, _)| name).as_deref(), super::sixty::is_clever()))
 }
 
 /// Rows of the menu's own file whose switch is asked for while the settings are read, so before [`rows`].
@@ -152,8 +156,8 @@ pub(crate) fn before_settings(settings: &Path) {
         }
     } else if sixty {
         let chosen = crate::settings::before_load(settings, |_| false);
-        if !*FITS.get_or_init(|| fits(chosen.card.as_deref())) {
-            tracing::info!("menu: the choice \"60 fps\" is for an RTX 40 or 50 so far, and {} draws: everything stays as chosen", chosen.card.as_deref().unwrap_or("no card known"));
+        if !*FITS.get_or_init(|| fits(chosen.card.as_deref(), false)) {
+            tracing::info!("menu: the choice \"60 fps\" is for an RTX 40 or 50 alone (XIAOHU_NATIVE_FPS60_CLEVER=0), and {} draws: everything stays as chosen", chosen.card.as_deref().unwrap_or("no card known"));
             sixty = false;
         } else {
             tracing::info!("menu: the choice \"60 fps\" is on: DLSS model K, Balanced, simpler far things (set {SIXTY_SET}), our own lead with Reflex (F1 > Picture > 60 fps, or XIAOHU_NATIVE_FPS60=0: off)");
@@ -305,6 +309,7 @@ pub(crate) fn rows(settings: &Path) {
     crate::settings::say_the_view(kept.get("view_notice").is_none_or(|v| v != "0"));
     crate::panels::building::tell(kept.get("building_notice").is_none_or(|v| v != "0"));
     crate::settings::let_f7(kept.get("view_key").is_none_or(|v| v != "0"));
+    super::super::look::quiet_behind(kept.get("quiet_behind").is_some_and(|v| v == "1"));
     crate::render::generate::rest_in_cutscenes(kept.get("cutscene_gate").is_some_and(|v| v == "1"));
     let keep_fg = match std::env::var("XIAOHU_NATIVE_FG_KEEP_FULL").ok().filter(|v| !v.trim().is_empty()) {
         Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"),
@@ -316,6 +321,7 @@ pub(crate) fn rows(settings: &Path) {
         None => kept.get("fg_room").is_some_and(|v| v == "1"),
     };
     crate::render::generate::keep_room(fg_room);
+    crate::render::frames::set_few_real_warn(kept.get("fg_few_real_warn").is_some_and(|v| v == "1"));
 }
 
 #[cfg(test)]
@@ -402,14 +408,19 @@ mod tests {
     }
 
     #[test]
-    fn sixty_is_for_an_rtx_40_or_50_alone() {
+    fn sixty_is_for_every_rtx_and_without_the_table_for_an_rtx_40_or_50_alone() {
         for card in ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA GeForce RTX 5080"] {
-            assert!(fits(Some(card)), "{card}");
+            assert_eq!([true, false].map(|clever| fits(Some(card), clever)), [true, true], "{card}");
         }
-        for card in ["NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 2060", "Quadro RTX 4000", "Quadro RTX 5000", "NVIDIA GeForce GTX 1660 Ti", "AMD Radeon RX 7800 XT", "Intel(R) Arc(TM) B580 Graphics"] {
-            assert!(!fits(Some(card)), "{card}");
+        for card in ["NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 2060", "Quadro RTX 4000", "Quadro RTX 5000"] {
+            assert_eq!([true, false].map(|clever| fits(Some(card), clever)), [true, false], "{card}");
         }
-        assert!(!fits(None));
+        for card in ["NVIDIA GeForce GTX 1660 Ti", "Intel(R) Arc(TM) B580 Graphics"] {
+            assert_eq!([true, false].map(|clever| fits(Some(card), clever)), [false, false], "{card}");
+        }
+        // (With the table a Radeon has it where it is asked for: `super::super::sixty`.)
+        assert!(!fits(Some("AMD Radeon RX 7800 XT"), false));
+        assert_eq!([true, false].map(|clever| fits(None, clever)), [false, false]);
     }
 
     #[test]

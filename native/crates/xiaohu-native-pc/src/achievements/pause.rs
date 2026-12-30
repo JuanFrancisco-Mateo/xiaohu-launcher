@@ -594,9 +594,9 @@ unsafe fn inspect_page(host: usize) {
             return;
         }
     };
-    // (Without achievements the other two.)
-    let wanted: &[u32] = if super::kept() { &[ACH_LABEL, MENU_LABEL, QUIT_LABEL] } else { &[MENU_LABEL, QUIT_LABEL] };
-    for &label in wanted {
+    // (Without achievements the other two; when the title's own Exit Game row is active, omit the duplicate sidebar Quit.)
+    let wanted = wanted_rows(super::kept(), crate::engine::exit_game::installed());
+    for label in wanted {
         if scene.rows.iter().any(|r| r.label == label) || CLONE_DISABLED.load(O) {
             continue;
         }
@@ -1175,6 +1175,19 @@ fn entries_on(value: Option<&str>) -> bool {
     !matches!(value.map(str::trim), Some("0" | "off" | "false"))
 }
 
+/// The rows of ours beside the menu, first to last.
+fn wanted_rows(achievements: bool, native_exit: bool) -> Vec<u32> {
+    let mut rows = Vec::with_capacity(3);
+    if achievements {
+        rows.push(ACH_LABEL);
+    }
+    rows.push(MENU_LABEL);
+    if !native_exit {
+        rows.push(QUIT_LABEL);
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,4 +1235,11 @@ mod tests {
         assert_eq!(next.unwrap().step(false, true, at(520)), (Look::Games, None));
     }
 
+    #[test]
+    fn omits_sidebar_quit_when_native_exit_game_is_installed() {
+        assert_eq!(wanted_rows(true, false), [ACH_LABEL, MENU_LABEL, QUIT_LABEL]);
+        assert_eq!(wanted_rows(false, false), [MENU_LABEL, QUIT_LABEL]);
+        assert_eq!(wanted_rows(true, true), [ACH_LABEL, MENU_LABEL]);
+        assert_eq!(wanted_rows(false, true), [MENU_LABEL]);
+    }
 }

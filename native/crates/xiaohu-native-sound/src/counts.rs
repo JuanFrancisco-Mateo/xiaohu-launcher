@@ -1,10 +1,17 @@
 //! What happened since the last line in the log.
 use std::fmt::Write;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// A mixer's step: 256 samples at 48 kHz. A reverb block is asked for one step after it was given.
 pub const STEP: Duration = Duration::from_nanos(5_333_333);
+
+/// The engine has four steps of mixed sound in hand at the most, 21 ms, and Windows takes nearly two at a time. When its mixer comes later than this after its
+/// last step the output has most likely run out: that is heard as a crack, whatever our threads did.
+const RUN_OUT: Duration = Duration::from_millis(20);
+/// And after so long it had been told to rest.
+const RESTED: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub struct Counts {
@@ -29,6 +36,10 @@ pub struct Counts {
     pub longest: AtomicU64,
     /// The longest a packet took from when it was given to its end. (It has some tens of milliseconds.)
     pub longest_packet: AtomicU64,
+    /// When the engine's mixer last began a step, how often it came too late for the output, and the longest it was away.
+    mixed: Mutex<Option<Instant>>,
+    pub run_out: AtomicU64,
+    pub longest_away: AtomicU64,
 }
 
 pub fn add(count: &AtomicU64, more: u64) {
@@ -42,6 +53,15 @@ pub fn time(count: &AtomicU64, time: &AtomicU64, begun: Instant) {
 }
 
 impl Counts {
+    /// The engine's mixer begins a step.
+    pub fn mixes(&self, now: Instant) {
+        let last = crate::lock(&self.mixed).replace(now);
+        if let Some(away) = last.map(|last| now.saturating_duration_since(last)).filter(|&away| away < RESTED) {
+            add(&self.run_out, (away > RUN_OUT) as u64);
+            self.longest_away.fetch_max(away.as_nanos() as u64, Relaxed);
+        }
+    }
+
     pub fn line(&self) -> String {
         let of = |count: &AtomicU64| count.swap(0, Relaxed);
         let ms = |time: &AtomicU64| of(time) as f64 / 1e6;
@@ -70,6 +90,13 @@ impl Counts {
             ms(&self.longest),
             ms(&self.longest_packet),
         );
+        let _ = write!(
+            line,
+            "; the engine's mixer {} times over {} ms after its last step, the longest {:.1} ms",
+            of(&self.run_out),
+            RUN_OUT.as_millis(),
+            ms(&self.longest_away),
+        );
         line
     }
 }
@@ -88,5 +115,17 @@ mod tests {
         assert!(line.contains("3 voices begun, 2 now") && line.contains("1 late"), "{line}");
         let line = counts.line();
         assert!(line.contains("0 voices begun, 2 now") && line.contains("0 late"), "{line}");
+    }
+
+    #[test]
+    fn a_mixer_that_comes_too_late_is_counted_and_one_that_rested_is_not() {
+        let (counts, begun) = (Counts::default(), Instant::now());
+        // (Steps in time, one 25 ms after the last, and one after the sound had been off for a minute.)
+        for at in [0, 5, 11, 16, 41, 46, 60_046, 60_051] {
+            counts.mixes(begun + Duration::from_millis(at));
+        }
+        let line = counts.line();
+        assert!(line.ends_with("the engine's mixer 1 times over 20 ms after its last step, the longest 25.0 ms"), "{line}");
+        assert!(counts.line().ends_with("mixer 0 times over 20 ms after its last step, the longest 0.0 ms"));
     }
 }

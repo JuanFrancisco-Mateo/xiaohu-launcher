@@ -41,6 +41,8 @@ const LIGHT: usize = 19;
 /// Of what is written: the light, and kind and frames.
 const SAYS_LIGHT: usize = 8;
 const SAYS_META: usize = 4;
+/// And what is mirrored (the one that is always written).
+const SAYS_MIRRORED: usize = 6;
 
 const OTHER: u32 = 0;
 const LEAVES: u32 = 3;
@@ -78,13 +80,15 @@ const BEFORE: Before = Before { away: 10.0, kind: OTHER, light: 1.0, frames: 7, 
 
 struct Scene {
     size: [u32; 2],
+    /// Every other point has no light of this frame.
+    halves: bool,
     read: Vec<Vec<u32>>,
 }
 
 impl Scene {
     fn of(size: [u32; 2], now: impl Fn(u32, u32) -> Now, before: impl Fn(u32, u32) -> Before) -> Scene {
         let count = (size[0] * size[1]) as usize;
-        let mut s = Scene { size, read: READ.iter().map(|&f| vec![0; count * words(f)]).collect() };
+        let mut s = Scene { size, halves: false, read: READ.iter().map(|&f| vec![0; count * words(f)]).collect() };
         for i in 0..count {
             let (x, y) = (i as u32 % size[0], i as u32 / size[0]);
             let (n, b) = (now(x, y), before(x, y));
@@ -147,7 +151,7 @@ impl Scene {
             })
             .collect();
         let written: Vec<ID3D12Resource> = WRITTEN.iter().map(|&f| texture(&gpu.device, f, self.size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)).collect();
-        let took = launch(gpu, code, &constants, &raw, &read, &written, [self.size[0].div_ceil(8), self.size[1].div_ceil(4)], times);
+        let took = launch(gpu, code, &constants, &raw, &read, &written, [self.size[0].div_ceil(8), self.size[1].div_ceil(4)], self.halves, times);
         let said = WRITTEN.iter().zip(&written).map(|(&f, t)| {
             let bytes = u64::from(self.size[0] * self.size[1]) * words(f) as u64 * 4;
             let b = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_NONE);
@@ -174,6 +178,7 @@ fn launch(
     read: &[ID3D12Resource],
     written: &[ID3D12Resource],
     groups: [u32; 2],
+    halves: bool,
     times: u32,
 ) -> f32 {
     // SAFETY: plain creations and a list that runs to its end before what it uses goes; the descriptions outlive the calls.
@@ -239,7 +244,7 @@ fn launch(
             l.SetDescriptorHeaps(&[Some(heap.clone())]);
             l.SetComputeRootSignature(&signature);
             l.SetPipelineState(&pipeline);
-            l.SetComputeRoot32BitConstants(0, 8, [0u32; 8].as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, 8, [0, 0, 0, 0, 0, 0, 0, u32::from(halves)].as_ptr().cast(), 0);
             constants.iter().zip(1..).for_each(|(b, i)| l.SetComputeRootConstantBufferView(i, b.GetGPUVirtualAddress()));
             raw.iter().zip(5..).for_each(|(b, i)| l.SetComputeRootShaderResourceView(i, b.GetGPUVirtualAddress()));
             l.SetComputeRootDescriptorTable(9, heap.GetGPUDescriptorHandleForHeapStart());
@@ -343,6 +348,94 @@ fn where_none_is_near_this_frames_light_is_evened_out() {
     let said = s.run(&gpu, &code, 1).0;
     about(s.says(&said, [20, 8]), 0.0, 1, "leaves");
     about(s.says(&said, [22, 8]), 16.0, 1, "what is among them");
+}
+
+/// A scene whose points with an odd sum hold what lay in the memory before: very bright.
+fn left_out(now: impl Fn(u32, u32) -> Now, before: impl Fn(u32, u32) -> Before) -> Scene {
+    let mut s = Scene::of(SIZE, |x, y| Now { light: if (x + y) % 2 == 1 { 5000.0 } else { now(x, y).light }, ..now(x, y) }, before);
+    s.halves = true;
+    let odd = |i: u32| (i % SIZE[0] + i / SIZE[0]) % 2 == 1;
+    for i in (0..SIZE[0] * SIZE[1]).filter(|&i| odd(i)) {
+        s.put(STEADY, i as usize, &[0]);
+        s.put(MIRRORED, i as usize, &[5000f32.to_bits(); 3]);
+        s.put(THROUGH, i as usize, &[5000f32.to_bits(); 3]);
+    }
+    s
+}
+
+#[test]
+fn a_point_left_out_has_the_light_of_the_four_beside_it() {
+    let (Some(gpu), Some(code)) = (Gpu::get(), ours()) else { return };
+    // To the left something near and dark, to the right something far and bright.
+    let now = |x: u32, _: u32| if x < 30 { Now { away: 10.0, light: 4.0, ..NOW } } else { Now { away: 40.0, light: 100.0, ..NOW } };
+    let s = left_out(now, |_, _| Before { away: 100.0, ..BEFORE });
+    let said = s.run(&gpu, &code, 1).0;
+    // (Without a light before, a point takes the mean round it; there too nothing may come out of the points left out.)
+    for y in 0..SIZE[1] {
+        for x in 0..SIZE[0] {
+            let (light, want) = (s.says(&said, [x, y]).0, now(x, y).light);
+            assert!((light - want).abs() < 0.04 * want, "{x} {y}: {light}, not {want}");
+        }
+    }
+}
+
+#[test]
+fn a_point_left_out_keeps_its_light_as_long_as_those_beside_it() {
+    let (Some(gpu), Some(code)) = (Gpu::get(), ours()) else { return };
+    for (steady, frames) in [(15, 8), (3, 3), (0, 1)] {
+        let s = left_out(|_, _| Now { steady, ..NOW }, |_, _| BEFORE);
+        let said = s.run(&gpu, &code, 1).0;
+        for at in [[20, 10], [21, 10], [20, 11], [0, 1], [62, 29], [62, 1], [1, 30]] {
+            about(s.says(&said, at), mixed(frames as f32), frames, &format!("steady {steady} at {at:?}"));
+        }
+        // (In the last column and row the title finds no frame before: this frame's light, without what lay in the points left out.)
+        for at in [[63, 30], [63, 0], [0, 31]] {
+            about(s.says(&said, at), 9.0, 1, &format!("steady {steady} at the edge {at:?}"));
+        }
+    }
+}
+
+#[test]
+fn one_that_mirrors_and_was_left_out_takes_nothing_that_was_never_written() {
+    let (Some(gpu), Some(code)) = (Gpu::get(), ours()) else { return };
+    let mut s = left_out(|_, _| Now { mirrors: true, ..NOW }, |_, _| Before { away: 100.0, ..BEFORE });
+    for i in (0..SIZE[0] * SIZE[1]).filter(|i| (i % SIZE[0] + i / SIZE[0]) % 2 == 0) {
+        s.put(MIRRORED, i as usize, &[2f32.to_bits(); 3]);
+    }
+    let said = s.run(&gpu, &code, 1).0;
+    let i = |[x, y]: [u32; 2]| (y * SIZE[0] + x) as usize * 4;
+    for at in [[20, 10], [21, 10], [20, 11], [0, 1]] {
+        let light = f32::from_bits(said[SAYS_MIRRORED][i(at)]);
+        assert!((light - 2.0).abs() < 0.02, "{at:?}: {light}");
+    }
+}
+
+#[test]
+fn a_lone_point_before_the_sky_goes_on_without_light() {
+    let (Some(gpu), Some(code)) = (Gpu::get(), ours()) else { return };
+    let mut s = left_out(|_, _| NOW, |_, _| BEFORE);
+    for [x, y] in [[20, 10], [22, 10], [21, 9], [21, 11]] {
+        s.put(DEPTH, (y * SIZE[0] + x) as usize, &[0]);
+    }
+    let light = s.says(&s.run(&gpu, &code, 1).0, [21, 10]).0;
+    assert!(light.is_finite() && light < 1.01, "{light}");
+}
+
+/// What the filling costs, at the size of the picture DLSS makes 2560x1440 of.
+#[test]
+#[ignore = "a measurement"]
+fn what_the_filling_costs() {
+    let (Some(gpu), Some(code)) = (Gpu::get(), ours()) else { return };
+    let slope = |x: u32, y: u32| 10.0 + (x + y) as f32 * 0.01;
+    let mut s = Scene::of([1704, 960], |x, y| Now { away: slope(x, y), ..NOW }, |x, y| Before { away: slope(x, y), ..BEFORE });
+    s.run(&gpu, &code, 400);
+    for _ in 0..3 {
+        let [all, half] = [false, true].map(|halves| {
+            s.halves = halves;
+            s.run(&gpu, &code, 400).1
+        });
+        println!("{all:.3} ms with all points, {half:.3} ms with every other one filled");
+    }
 }
 
 /// Where there are no leaves, all the program writes is what the title's own does, also behind what moved away and at the edges; and what both take

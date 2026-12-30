@@ -64,13 +64,18 @@ const IDLE_PRIORITY_CLASS: u32 = 0x40;
 
 /// The switches that choose the forms of an NVIDIA card's programs (`native/`'s `render/nvidia.rs`), and the one for the pipelines runs usually draw with
 /// (its `render/usual.rs`).
-const FORMS: [&str; 11] = [
+const FORMS: [&str; 16] = [
     "XIAOHU_NATIVE_GROUND_PLANTS",
     "XIAOHU_NATIVE_BONED_THINGS",
     "XIAOHU_NATIVE_LEAVES",
     "XIAOHU_NATIVE_LIGHT_FORMS",
     "XIAOHU_NATIVE_FOG_MARCH",
     "XIAOHU_NATIVE_RAY_JOBS",
+    "XIAOHU_NATIVE_SKIP_HIDDEN",
+    "XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS",
+    "XIAOHU_NATIVE_GRASS_NEAR",
+    "XIAOHU_NATIVE_GROUP_VOTE",
+    "XIAOHU_NATIVE_FAR_LEAVES",
     "XIAOHU_NATIVE_WIDE_LOADS",
     "XIAOHU_NATIVE_WIDE_PAIRS",
     "XIAOHU_NATIVE_PAIR_PACK",

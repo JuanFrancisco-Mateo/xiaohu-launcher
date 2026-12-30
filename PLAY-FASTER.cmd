@@ -36,5 +36,6 @@ if exist "%FASTER%" (
 echo.
 echo  Press a key to open the launcher, then click PLAY.
 pause >nul
-call "%~dp0Xiaohu-Launcher.cmd"
-exit /b
+rem One line: the launcher runs until its window closes, and an update may have put another PLAY-FASTER.cmd here by then. cmd reads a file line by line,
+rem and would go on in the middle of the new one.
+call "%~dp0Xiaohu-Launcher.cmd" & exit /b

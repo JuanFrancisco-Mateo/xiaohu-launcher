@@ -400,6 +400,22 @@ fn sweep(ngx: &Ngx) {
     });
 }
 
+/// What was left so long ago that the card is through with it.
+fn gone<T>(left: &mut Vec<(Instant, T)>, now: Instant) -> Vec<T> {
+    left.extract_if(.., |(since, _)| now.saturating_duration_since(*since) >= GONE).map(|(_, old)| old).collect()
+}
+
+/// AMD's contexts left long ago go. (Once a frame: [`create`] only looks when the engine begins with FSR again, and [`super::reset`] at the beginning of a change.
+/// One that was left after that would lie on the card until the next change.)
+pub(super) fn sweep_fsr() {
+    let old = gone(&mut held(&LEFT_FSR), Instant::now());
+    if !old.is_empty() {
+        // (Nobody begins with the library or has a picture of it meanwhile.)
+        let _books = held(&CONTEXTS);
+        drop(old);
+    }
+}
+
 /// Features and contexts of the size there was, for [`super::reset`].
 #[derive(Default)]
 pub(super) struct Old {
@@ -682,9 +698,13 @@ enum DefaultRule {
     Legacy,
     SdkPreset,
     /// As [`DefaultRule::Legacy`], but K on an RTX 40 at Quality and Balanced: 1.1 ms cheaper than M, and on films as sharp where nothing moves. While driving
-    /// it is about 7 % softer, so it is not so by itself (`XIAOHU_NATIVE_DLSS_MODEL_BY_CARD=1`).
+    /// it is about 7 % softer (`XIAOHU_NATIVE_DLSS_MODEL_BY_CARD=1`; now a part of what is so by itself).
     Measured,
     ByCard,
+    /// By itself: an RTX 20 or 30 has the model the launcher gives it (E, or K on the faster ones), also where the game was started without the launcher, for M costs it
+    /// 2.5 ms and more. An RTX 40 has K at Quality and Balanced, as by [`DefaultRule::Measured`]: whole starts of 150 s gave 52.7 frames a second for 49.6 (RTX 4070,
+    /// 2560x1440, Quality, 30 Dec 2026). All others as by [`DefaultRule::Legacy`]: on an RTX 50 nobody has compared them.
+    Older,
 }
 
 fn parse_card_switch(raw: Option<&OsStr>) -> Option<DefaultRule> {
@@ -706,7 +726,7 @@ fn resolve_default_rule(card_raw: Option<&OsStr>, sdk_preset: bool) -> DefaultRu
     match parse_card_switch(card_raw) {
         Some(rule) => rule,
         None if sdk_preset => DefaultRule::SdkPreset,
-        None => DefaultRule::Legacy,
+        None => DefaultRule::Older,
     }
 }
 
@@ -729,8 +749,10 @@ pub(crate) fn card_defaults_on() -> bool {
 /// `part` is NGX `PerfQualityValue`: 5=DLAA, 2=Quality, 1=Balanced, 0=Performance, 3=UltraPerformance.
 fn default_preset_for_quality(part: i32, tier: DlssTier, rule: DefaultRule) -> u32 {
     match rule {
-        DefaultRule::Measured if tier == DlssTier::Ada && matches!(part, 1 | 2) => PRESET_K,
-        DefaultRule::Legacy | DefaultRule::Measured => if part == 5 { PRESET_K } else { PRESET_M },
+        DefaultRule::Measured | DefaultRule::Older if tier == DlssTier::Ada && matches!(part, 1 | 2) => PRESET_K,
+        DefaultRule::Older if matches!(tier, DlssTier::Turing | DlssTier::AmpereLight) => PRESET_E,
+        DefaultRule::Older if tier == DlssTier::AmpereDesktop => PRESET_K,
+        DefaultRule::Legacy | DefaultRule::Measured | DefaultRule::Older => if part == 5 { PRESET_K } else { PRESET_M },
         DefaultRule::SdkPreset => match part {
             0 => PRESET_M,
             3 => PRESET_L,
@@ -757,6 +779,7 @@ fn wished_of(chosen: u32, step: i32, tier: DlssTier, rule: DefaultRule) -> u32 {
     match rule {
         _ if chosen != OURS => chosen,
         DefaultRule::Legacy => OURS,
+        DefaultRule::Older if matches!(tier, DlssTier::Blackwell | DlssTier::Other) => OURS,
         rule => default_preset_for_quality(step, tier, rule),
     }
 }
@@ -973,6 +996,19 @@ extern "system" fn dispatch(context: *mut usize, desc: *const u8) -> u32 {
     }
 }
 
+/// `XIAOHU_NATIVE_RR_RAW_NO_SPARK_MASK=1` (off by default): with raw reflections on, drop the
+/// synthetic bright-pixel bias mask when the engine supplied no reactive mask of its own, so
+/// single reflection rays hitting night lamps are denoised instead of sparkling.
+fn rr_raw_no_spark_mask() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RR_RAW_NO_SPARK_MASK"))
+}
+
+/// Whether `DLSS.Input.Bias.Current.Color.Mask` should receive the light-clean pass's mask output.
+fn rr_bias_mask_wanted(has_engine_mask: bool, suppress_spark_mask: bool) -> bool {
+    has_engine_mask || !suppress_spark_mask
+}
+
 /// # Safety
 /// The recorder's context is this thread's, and `desc` is the engine's description of a picture.
 unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(), String> {
@@ -1015,13 +1051,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
     // (By the largest picture the engine asks for, which it is made for: where the size wanders it is not made anew with each step that crosses, and a small first
     // picture does not make another step of it.)
-    let part = quality(asked.most[0].max(render[0]) as f32 / output[0].max(1) as f32);
+    // (A larger one than it said counts from then on, too: with sizes that come and go over a step the model would change with each.)
+    asked.most = [asked.most[0].max(render[0]), asked.most[1].max(render[1])];
+    let part = quality(asked.most[0] as f32 / output[0].max(1) as f32);
     let raw_model = MODEL.load(Relaxed);
     let defaulted = raw_model == OURS;
     let rule = default_rule();
     let wished = wished_of(raw_model, part, dlss_tier(), rule);
     let fits = |f: &Feature, model: u32| f.model == model && f.output == output && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure);
-    if !asked.feature.as_ref().is_some_and(|f| fits(f, wished) && (f.part == part || !defaulted || matches!(rule, DefaultRule::Legacy | DefaultRule::Measured))) {
+    if !asked.feature.as_ref().is_some_and(|f| fits(f, wished) && (f.part == part || !defaulted || matches!(rule, DefaultRule::Legacy | DefaultRule::Measured | DefaultRule::Older))) {
         leave(asked.feature.take());
         asked.last = asked.last.filter(|rays| *rays);
     }
@@ -1178,14 +1216,16 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     if motion.is_some() {
                         map.resource(c"DLSSD.SpecularHitDistance", std::ptr::null_mut());
                     }
-                    // (Nothing in a picture without people: the one before must not stay.)
-                    let skin = rr::skin(render, renderer.space.frames());
+                    // (Nothing unless asked for: with it the library smooths the detail of skin away, see `rr/skin.rs`. Nothing in a picture without
+                    // people either: the one before must not stay.)
+                    let skin = rr::skin(&color, render, renderer.space.frames());
                     map.resource(c"DLSSD.ScreenSpaceSubsurfaceScatteringGuide", skin.as_ref().map_or(std::ptr::null_mut(), |s| s.as_raw()));
                     let (of_world, projection) = (found.view.of_world(), found.view.projection);
                     map.pointer(c"WorldToViewMatrix", of_world.as_ptr().cast());
                     map.pointer(c"ViewToClipMatrix", projection.as_ptr().cast());
                     let clean = if hdr && rr::raw() { rr::light(&renderer.device, list, &color, masks[0].as_deref(), render) } else { None };
-                    map.resource(c"DLSS.Input.Bias.Current.Color.Mask", clean.as_ref().map_or(std::ptr::null_mut(), |c| c[1].as_raw()));
+                    let bind_mask = rr_bias_mask_wanted(masks[0].is_some(), rr_raw_no_spark_mask());
+                    map.resource(c"DLSS.Input.Bias.Current.Color.Mask", clean.as_ref().filter(|_| bind_mask).map_or(std::ptr::null_mut(), |c| c[1].as_raw()));
                     make(f, asked.last != Some(true), clean.as_ref().map_or(&color.resource, |c| &c[0]), true)
                 })();
                 match made {
@@ -1432,6 +1472,15 @@ mod tests {
     }
 
     #[test]
+    fn what_was_left_goes_once_the_card_is_through_with_it() {
+        let start = Instant::now();
+        let mut left = vec![(start, 1), (start + GONE / 2, 2)];
+        assert_eq!((gone(&mut left, start + GONE / 2), left.len()), (vec![], 2));
+        assert_eq!((gone(&mut left, start + GONE), gone(&mut left, start + GONE)), (vec![1], vec![]));
+        assert_eq!((gone(&mut left, start + GONE * 2), left.len()), (vec![2], 0));
+    }
+
+    #[test]
     fn places_within_a_pixel_are_as_many_as_the_guide_says() {
         assert_eq!([2560, 1280, 1707].map(|render| phases(render, 2560, false)), [8, 32, 18]);
         assert_eq!([2560, 1280, 1707, 853].map(|render| phases(render, 2560, true)), [32, 32, 32, 73], "Ray Reconstruction wants no fewer than 32");
@@ -1473,7 +1522,7 @@ mod tests {
         assert_eq!(parts.map(|q| default_preset_for_quality(q, DlssTier::AmpereDesktop, DefaultRule::ByCard)), [PRESET_K; 5]);
         assert_eq!(parts.map(|q| default_preset_for_quality(q, DlssTier::AmpereLight, DefaultRule::ByCard)), [PRESET_E; 5]);
         assert_eq!(parts.map(|q| default_preset_for_quality(q, DlssTier::Turing, DefaultRule::ByCard)), [PRESET_E; 5]);
-        assert_eq!(resolve_default_rule(None, false), DefaultRule::Legacy);
+        assert_eq!(resolve_default_rule(None, false), DefaultRule::Older);
         assert_eq!(resolve_default_rule(None, true), DefaultRule::SdkPreset);
         assert_eq!(resolve_default_rule(Some(OsStr::new("1")), false), DefaultRule::Measured);
         assert_eq!(resolve_default_rule(Some(OsStr::new("all")), false), DefaultRule::ByCard);
@@ -1495,6 +1544,14 @@ mod tests {
             assert_eq!(parts.map(|step| wished_of(chosen, step, DlssTier::Ada, DefaultRule::Legacy)), [chosen; 5]);
             assert_eq!(parts.map(|step| hint(chosen, step)), [chosen; 5]);
         }
+        // By itself an RTX 20 or 30 has one model at every step, the launcher's, and everything else is as ever.
+        for (tier, model) in [(DlssTier::Turing, PRESET_E), (DlssTier::AmpereLight, PRESET_E), (DlssTier::AmpereDesktop, PRESET_K), (DlssTier::Blackwell, OURS), (DlssTier::Other, OURS)] {
+            assert_eq!(parts.map(|step| wished_of(OURS, step, tier, DefaultRule::Older)), [model; 5]);
+            assert_eq!(wished_of(PRESET_M, 2, tier, DefaultRule::Older), PRESET_M, "the player's own stays");
+        }
+        // An RTX 40 has K at full size, Quality and Balanced, and M below; what its player chose stays.
+        assert_eq!(parts.map(|step| wished_of(OURS, step, DlssTier::Ada, DefaultRule::Older)), [PRESET_K, PRESET_K, PRESET_K, PRESET_M, PRESET_M]);
+        assert_eq!(wished_of(PRESET_M, 2, DlssTier::Ada, DefaultRule::Older), PRESET_M);
         // The other rules are as they were.
         assert_eq!(parts.map(|step| wished_of(OURS, step, DlssTier::Ada, DefaultRule::Measured)), [PRESET_K, PRESET_K, PRESET_K, PRESET_M, PRESET_M]);
     }
@@ -1538,5 +1595,13 @@ mod tests {
         assert!(!history_gap_reset(None, t0));
         assert!(!history_gap_reset(Some(t0), t0 + Duration::from_millis(500)));
         assert!(history_gap_reset(Some(t0), t0 + Duration::from_millis(1001)));
+    }
+
+    #[test]
+    fn raw_rr_spark_mask_is_suppressed_only_without_engine_mask_and_when_asked() {
+        assert!(rr_bias_mask_wanted(false, false));
+        assert!(rr_bias_mask_wanted(true, false));
+        assert!(rr_bias_mask_wanted(true, true));
+        assert!(!rr_bias_mask_wanted(false, true));
     }
 }

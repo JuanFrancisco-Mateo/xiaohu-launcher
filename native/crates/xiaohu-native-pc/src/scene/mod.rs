@@ -85,6 +85,8 @@ enum Step {
     Key(u8, u32),
     /// One of the player's settings gets another value; their file does not hear of it.
     Set(String, String),
+    /// One of the engine's parts that this run has in place rests, or goes on ([`crate::engine::parts`]).
+    Part(String, bool),
 }
 
 /// The keys a scene can press, by name.
@@ -275,7 +277,12 @@ fn step(words: &[&str]) -> Result<Step, String> {
             [key, value @ ..] if !value.is_empty() => Ok(Step::Set((*key).into(), value.join(" "))),
             _ => Err("`set` takes KEY VALUE, as in settings.ini".into()),
         },
-        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, ready, shot, measure, camera, freeze, empty, player, key or set")),
+        "part" => match rest {
+            [word, "on"] => Ok(Step::Part((*word).into(), true)),
+            [word, "off"] => Ok(Step::Part((*word).into(), false)),
+            _ => Err("`part` takes WORD on or off, as in XIAOHU_NATIVE_PC_PARTS".into()),
+        },
+        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, ready, shot, measure, camera, freeze, empty, player, key, set or part")),
     }
 }
 
@@ -468,6 +475,12 @@ impl Scene {
                             if let Err(why) = crate::settings::try_out(&key, &value) {
                                 return Some(End::Lost(format!("set {key} {value}: {why}")));
                             }
+                        }
+                        Step::Part(word, on) => {
+                            if let Err(why) = crate::engine::parts::hold(&word, on) {
+                                return Some(End::Lost(format!("part {word}: {why}")));
+                            }
+                            tracing::info!("scene: the part {word} {}, {}", if on { "goes on" } else { "rests" }, stamp(frame));
                         }
                         Step::Clock(h, m) => {
                             world.set_clock(h, m);
@@ -1042,6 +1055,16 @@ mod tests {
         // A setting that is none loses the run: the picture after it would show something else than it says. (Without a window keys go nowhere.)
         let (end, _, shots) = run("key f9\nset no_such_thing 1\nshot a", 1, false);
         assert!(matches!(&end, End::Lost(why) if why.contains("no_such_thing")), "{end:?}");
+        assert!(shots.is_empty());
+    }
+
+    #[test]
+    fn a_scene_lets_a_part_rest() {
+        assert_eq!(parse("part glass_sees off\npart glass_sees on").unwrap(), [Step::Part("glass_sees".into(), false), Step::Part("glass_sees".into(), true)]);
+        assert!(parse("part glass_sees").is_err() && parse("part on").is_err() && parse("part glass_sees 0").is_err());
+        // One that is none loses the run: both pictures would show the same.
+        let (end, _, shots) = run("part no_such_part off\nshot a", 1, false);
+        assert!(matches!(&end, End::Lost(why) if why.contains("no_such_part")), "{end:?}");
         assert!(shots.is_empty());
     }
 

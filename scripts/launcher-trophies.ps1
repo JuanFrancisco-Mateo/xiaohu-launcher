@@ -133,18 +133,9 @@ function Get-TrophyList([hashtable]$Words, $Read, [int[]]$Shown = @(), [string]$
 
 # ---- Drawing ----------------------------------------------------------------------------------------------------
 
-# The cup, by the outline crates\xiaohu-gpu\src\overlay\trophy.rs draws: from -1 to 1 each way, here from 0 to 2.
-$TrophyCupBody = & {
-    $i = [Globalization.CultureInfo]::InvariantCulture
-    $right = New-Object System.Collections.Generic.List[string]; $left = New-Object System.Collections.Generic.List[string]
-    foreach ($s in 0..20) {
-        $d = $s / 20.0
-        $half = [Math]::Max(0.09, 0.56 * [Math]::Sqrt([Math]::Max(0.0, 1 - $d * $d * $d)))
-        $y = (1 - 0.78 + 1.02 * $d).ToString('0.###', $i)
-        $right.Add("$((1 + $half).ToString('0.###', $i)),$y"); $left.Insert(0, "$((1 - $half).ToString('0.###', $i)),$y")
-    }
-    "F1 M0.36,0.08 H1.64 V0.23 H0.36 Z M$($right -join ' L') L$($left -join ' L') Z M0.91,1.1 H1.09 V1.6 H0.91 Z M0.7,1.52 H1.3 V1.7 H0.7 Z M0.52,1.68 H1.48 V1.9 H0.52 Z"
-}
+# The cup, by the outline crates\xiaohu-gpu\src\overlay\trophy.rs draws: from -1 to 1 each way, here from 0 to 2. (Its two sides are 21 points
+# each, d from 0 to 1: 1 +- max(0.09, 0.56 * sqrt(1 - d^3)) across and 0.22 + 1.02 * d down. Worked out once: at each start it took 0.07 s.)
+$TrophyCupBody = 'F1 M0.36,0.08 H1.64 V0.23 H0.36 Z M1.56,0.22 L1.56,0.271 L1.56,0.322 L1.559,0.373 L1.558,0.424 L1.556,0.475 L1.552,0.526 L1.548,0.577 L1.542,0.628 L1.534,0.679 L1.524,0.73 L1.511,0.781 L1.496,0.832 L1.477,0.883 L1.454,0.934 L1.426,0.985 L1.391,1.036 L1.348,1.087 L1.292,1.138 L1.211,1.189 L1.09,1.24 L0.91,1.24 L0.789,1.189 L0.708,1.138 L0.652,1.087 L0.609,1.036 L0.574,0.985 L0.546,0.934 L0.523,0.883 L0.504,0.832 L0.489,0.781 L0.476,0.73 L0.466,0.679 L0.458,0.628 L0.452,0.577 L0.448,0.526 L0.444,0.475 L0.442,0.424 L0.441,0.373 L0.44,0.322 L0.44,0.271 L0.44,0.22 Z M0.91,1.1 H1.09 V1.6 H0.91 Z M0.7,1.52 H1.3 V1.7 H0.7 Z M0.52,1.68 H1.48 V1.9 H0.52 Z'
 $TrophyCupHandles = 'M0.155,0.62 a0.265,0.265 0 1 1 0.53,0 a0.265,0.265 0 1 1 -0.53,0 M1.315,0.62 a0.265,0.265 0 1 1 0.53,0 a0.265,0.265 0 1 1 -0.53,0'
 $TrophyColours = @{ bronze = '#E8A268', '#96562C', '#FFD6B0'; silver = '#E8EEF7', '#8895AD', '#FFFFFF'; gold = '#FFD65C', '#DE8E12', '#FFF4C4'; open = '#4A4B50', '#2F3034', '#4A4B50' }
 

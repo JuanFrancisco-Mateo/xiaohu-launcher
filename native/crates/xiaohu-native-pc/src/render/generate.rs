@@ -95,6 +95,16 @@ fn is_asked() -> bool {
     ASKED.load(Relaxed) > 0
 }
 
+/// Whether frame generation is currently asked for (1+ generated frames per real frame).
+pub(super) fn is_on() -> bool {
+    is_asked()
+}
+
+/// Whether FSR is the currently selected frame generator and enabled.
+pub(super) fn fsr_on() -> bool {
+    is_asked() && stands().1 == Generator::Fsr
+}
+
 /// Whether there are any, or would be but for the card's memory ([`super::guard`]). (Also while they rest for a cutscene.)
 pub(super) fn is_made() -> bool {
     is_asked() && (stands_with_room().2.is_ok() || super::streamline::live() && !super::upscaler::is_own())
@@ -122,6 +132,7 @@ impl Can {
         let known = OFFERED.iter().any(|o| o.get().is_some());
         // (Before that whoever is named may be there: Streamline, which is loaded before anybody is asked, is not to come in his place.)
         let [fsr, xess] = [fsr, xess].map(|most| if known { most } else { Some(MOST) });
+        let xess = if super::present_hook::avoid_proxy_fg() { None } else { xess };
         let dlss = match () {
             () if GAVE_UP[0].get().is_some() => None,
             // (It says what it makes here once it has begun, and need not make what the library alone does.)
@@ -198,6 +209,9 @@ fn answers() -> [Result<u32, String>; 4] {
         Some(why) => Err(why.clone()),
         // (It needs no library, and no card that has one.)
         None if i == Generator::Mvfg.place() => Ok(MOST),
+        None if i == Generator::Xess.place() && super::present_hook::avoid_proxy_fg() => {
+            Err("another library hooks Present or CreateSwapChain; frame generation uses Xiaohu Native's own path".into())
+        }
         None => {
             let offered = OFFERED[i].get().cloned().unwrap_or_else(|| Err(UNHEARD[i].into()));
             match i {

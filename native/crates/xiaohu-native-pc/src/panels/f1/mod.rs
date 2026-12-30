@@ -287,7 +287,14 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::UnderScreen => crate::render::frames::screen_status(),
         Target::Upscaler => crate::render::upscaler::status(),
-        Target::FrameGeneration | Target::FrameGenerator => crate::render::generate::status(),
+        Target::Sharpening => crate::render::sharpen::status(),
+        Target::FrameGeneration | Target::FrameGenerator => {
+            let state = crate::render::generate::status();
+            match crate::render::frames::few_real_now() {
+                Some([hertz, times, few]) => format!("{state} · {}", i18n::format("look.fg_state.few_real", &[&hertz, &times, &few])),
+                None => state,
+            }
+        }
         _ => String::new(),
     }
 }

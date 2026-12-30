@@ -11,14 +11,19 @@
 //!
 //! Its thread begins to ask when Windows reports a change of outputs or when a stream breaks off, and there is neither if none was ever begun, or if
 //! another program had the right output for itself and gives it back. So somebody here tells the engine then ([`watch`]).
+//!
+//! `XIAOHU_NATIVE_SOUND_BACK=1` (off by itself) closes two more gaps of that kind. An output that has no spatial sound for a moment, or refuses the engine
+//! although it is nobody's, was left for another one and never taken again: it is looked at too, and taken once it can be. And the engine passes over what
+//! Windows reports while it is beginning an output, so it may play on one that is not the usual one any more: two seconds after each beginning that is
+//! compared, once.
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IDeviceTopology, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient, MMDeviceEnumerator, eRender,
+    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IDeviceTopology, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient, MMDeviceEnumerator, eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
@@ -26,7 +31,7 @@ use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
 use windows::core::{GUID, HSTRING, Interface};
 
 use crate::watched::Watched;
-use crate::{guard, lock, program};
+use crate::{backs, guard, lock, program};
 
 /// The engine's function: its object, the output, whether that is worn on the head, whether it is another than before, its settings; whether it
 /// worked ([`yes`]).
@@ -66,6 +71,10 @@ pub unsafe extern "system" fn begin(this: *mut c_void, output: *mut c_void, worn
 /// The engine's function and arguments.
 unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, worn: u32, changed: u32, settings: *const c_void) -> u32 {
     let begin = move |output: *mut c_void, worn| {
+        // (Sets of six with two at the back, if the player asks for it. The engine keeps nothing of the output itself, only what it gets from it.)
+        // SAFETY: the output is the engine's, or one of ours that outlives this.
+        let turned = guard(None, || unsafe { IMMDevice::from_raw_borrowed(&output) }.and_then(backs::turned));
+        let output = turned.as_ref().map_or(output, Interface::as_raw);
         // (Nothing, unless the player asks for it: then the engine gets Windows' own output.)
         // SAFETY: the output is the engine's, or one of ours that outlives this. The engine takes a hold on what it keeps.
         let watched = guard(None, || unsafe {
@@ -78,21 +87,31 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
     let named = unsafe { IMMDevice::from_raw_borrowed(&output) };
     guard((), || rich_again(named));
     let there = guard(None, || named.and_then(speakers));
+    if let Some(answer) = guard(None, || off_the_pad(named, worn, &begin)) {
+        return answer;
+    }
     let worn = heard(worn, there);
     let mut answer = begin(output, worn);
     if yes(answer) {
-        tracing::info!("sound: plays on the output Windows names (worn on the head: {}, another than before: {})", yes(worn), yes(changed));
-        if let Some(named) = named {
+        let often = lock(&OFTEN).begins(Instant::now());
+        if often == Often::MANY {
+            tracing::warn!(
+                "sound: the output Windows names takes no sound (asleep, switched off, or a program's?): the engine has begun it {often} times in a row and goes on trying, which is not said any more"
+            );
+        } else if often < Often::MANY {
+            tracing::info!("sound: plays on the output Windows names (worn on the head: {}, another than before: {})", yes(worn), yes(changed));
+        }
+        if let Some(named) = named.filter(|_| often < Often::MANY) {
             guard((), || {
                 let (output, _) = look_at(named);
                 tracing::info!("sound: {} (form {:?}, {} spatial formats): {}", output.name(), output.form, output.formats, layout(there, program::layout()));
             });
         }
-        became(this, Now::Plays);
+        became(this, Now::Plays, named);
     } else if let (true, say) = others_too(FAILED.fetch_add(1, Relaxed)) {
         answer = guard(0, || {
             let (answer, now) = elsewhere(named, worn, program::stereo_switch(), &begin, say);
-            became(this, now);
+            became(this, now, named);
             answer
         });
     }
@@ -100,6 +119,26 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
         FAILED.store(0, Relaxed);
     }
     answer
+}
+
+/// How often in a row an output was begun, each time soon after the last. The engine waits a tenth of a second for an output to ask for sound; one that does not
+/// (a headset that is asleep) it begins anew, for as long as that lasts.
+struct Often {
+    last: Option<Instant>,
+    times: u32,
+}
+
+static OFTEN: Mutex<Often> = Mutex::new(Often { last: None, times: 0 });
+
+impl Often {
+    /// So many are no change of outputs any more.
+    const MANY: u32 = 8;
+
+    fn begins(&mut self, now: Instant) -> u32 {
+        let soon = self.last.replace(now).is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(2));
+        self.times = if soon { self.times.saturating_add(1) } else { 1 };
+        self.times
+    }
 }
 
 // ---- Who tells the engine that it could begin again --------------------------------------------------------------------------------------
@@ -110,19 +149,41 @@ enum Now {
     Plays,
     /// No output would.
     Silent,
-    /// It plays on another one, for somebody has the one Windows names for himself: this one.
+    /// It plays on another one, for somebody has the one Windows names for himself: this one. (Or, with [`goes_back`], for that one had no spatial sound.)
     Elsewhere(String),
+    /// The same, but this one was nobody's and has spatial sound, and refused all the same. (Only with [`goes_back`].)
+    Refused(String),
+}
+
+/// After so many looks one that refused is tried again: each try in vain is a second without sound.
+const REFUSED_FOR: u32 = 15;
+
+/// `XIAOHU_NATIVE_SOUND_BACK`
+fn goes_back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_SOUND_BACK"))
 }
 
 struct Watch {
     /// The engine's object of the last try.
     object: usize,
     now: Now,
+    /// The output Windows named at that try, until it was compared with the one it names a little later; `None` without [`goes_back`].
+    named: Option<String>,
+    /// How many tries there were.
+    tries: u64,
     /// There is somebody who watches.
     watched: bool,
 }
 
-static WATCH: Mutex<Watch> = Mutex::new(Watch { object: 0, now: Now::Plays, watched: false });
+impl Watch {
+    /// All is as it should be, and there is nothing to compare.
+    fn rests(&self) -> bool {
+        self.now == Now::Plays && self.named.is_none()
+    }
+}
+
+static WATCH: Mutex<Watch> = Mutex::new(Watch { object: 0, now: Now::Plays, named: None, tries: 0, watched: false });
 static BECAME: Condvar = Condvar::new();
 /// The outputs are looked at so often while something is not as it should be.
 const LOOKS: Duration = Duration::from_secs(2);
@@ -148,10 +209,23 @@ impl Back {
     }
 }
 
-fn became(this: *mut c_void, now: Now) {
+/// Whether an output that could not be had is looked at again, at the `looks`th look since. One that had no spatial sound may never have any (`slower`):
+/// after a minute it is asked four times a minute.
+fn due(looks: u32, slower: bool) -> bool {
+    !slower || looks <= 30 || looks.is_multiple_of(8)
+}
+
+/// Whether Windows names another output now than the one it named when the engine began. (None at all is no reason to begin anew.)
+fn moved(begun: &str, now: Option<&str>) -> bool {
+    now.is_some_and(|now| !now.eq_ignore_ascii_case(begun))
+}
+
+fn became(this: *mut c_void, now: Now, named: Option<&IMMDevice>) {
+    let named = named.filter(|_| goes_back()).and_then(id_of);
     let mut watch = lock(&WATCH);
-    (watch.object, watch.now) = (this as usize, now);
-    if watch.now != Now::Plays && !watch.watched {
+    (watch.object, watch.now, watch.named) = (this as usize, now, named);
+    watch.tries += 1;
+    if !watch.rests() && !watch.watched {
         watch.watched = std::thread::Builder::new().name("sound: outputs".into()).spawn(|| guard((), self::watch)).is_ok();
     }
     drop(watch);
@@ -163,25 +237,43 @@ fn watch() {
     // SAFETY: this thread has not used COM yet.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let mut back = Back::default();
+    let (mut seen, mut looks) = (0, 0u32);
     loop {
-        let (object, now) = {
+        let (object, now, named, tries) = {
             let mut watch = lock(&WATCH);
-            while watch.now == Now::Plays {
+            while watch.rests() {
                 watch = BECAME.wait(watch).unwrap_or_else(|e| e.into_inner());
             }
-            (watch.object, watch.now.clone())
+            (watch.object, watch.now.clone(), watch.named.clone(), watch.tries)
         };
+        if tries != seen {
+            (seen, looks) = (tries, 0);
+        }
         std::thread::sleep(LOOKS);
-        let tells = match &now {
-            Now::Plays => false,
-            Now::Silent => true,
-            Now::Elsewhere(id) => by_id(id).is_some_and(|output| lets_others(&output)) && back.may(Instant::now()),
-        };
+        looks = looks.saturating_add(1);
+        let another = named.as_deref().is_some_and(|named| moved(named, usual().as_deref()));
+        let tells = another
+            || match &now {
+                Now::Plays => false,
+                Now::Silent => true,
+                Now::Elsewhere(id) | Now::Refused(id) => {
+                    let due = if matches!(now, Now::Refused(_)) { looks == REFUSED_FOR } else { due(looks, goes_back()) };
+                    due && by_id(id).is_some_and(|output| has_formats(&output) && lets_others(&output)) && back.may(Instant::now())
+                }
+            };
         let mut watch = lock(&WATCH);
-        if !tells || watch.now != now {
+        if watch.now != now || (goes_back() && watch.tries != tries) {
             continue;
         }
-        if matches!(now, Now::Elsewhere(_)) {
+        // (That is compared once.)
+        watch.named = None;
+        if !tells {
+            continue;
+        }
+        if another {
+            watch.now = Now::Plays;
+            tracing::info!("sound: Windows names another output than when the engine began: it begins anew there");
+        } else if matches!(now, Now::Elsewhere(_) | Now::Refused(_)) {
             back.last = Some(Instant::now());
             // (What the engine begins next says how it is then.)
             watch.now = Now::Plays;
@@ -230,6 +322,20 @@ fn by_id(id: &str) -> Option<IMMDevice> {
     }
 }
 
+/// The output Windows names now, as the engine asks for it.
+fn usual() -> Option<String> {
+    // SAFETY: Windows' interface for it, on a thread that has begun COM.
+    unsafe {
+        let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        id_of(&all.GetDefaultAudioEndpoint(eRender, eConsole).ok()?)
+    }
+}
+
+/// Whether an output has spatial sound, where that is asked at all ([`goes_back`]).
+fn has_formats(output: &IMMDevice) -> bool {
+    !goes_back() || look_at(output).0.formats > 0
+}
+
 /// Whether an output plays what several programs give it. It does not while one of them has it for itself, nor while it is not quite there yet.
 fn lets_others(output: &IMMDevice) -> bool {
     // SAFETY: Windows' interfaces; the format is Windows' own and is freed. Nothing is played: the stream goes before it began.
@@ -256,6 +362,27 @@ fn rich_again(named: Option<&IMMDevice>) {
 
 fn stereo_for(output: &Output) {
     *lock(&STEREO) = Some(output.id.clone());
+}
+
+/// A DualSense on a cable is a sound output with four channels, two of which are the motors in its grips, and Windows may make it the usual one when it is
+/// plugged in: then the game is heard by the hands. That is said once. `XIAOHU_NATIVE_SOUND_NOT_ON_PAD=1` (off by itself, for somebody may have headphones in the
+/// controller's jack) begins on another output in its place; `None` if it is no controller, or there is no other.
+fn off_the_pad(named: Option<&IMMDevice>, worn: u32, begin: &dyn Fn(*mut c_void, u32) -> u32) -> Option<u32> {
+    named.filter(|named| is_pad(behind(named).as_deref(), look_at(named).0.name()))?;
+    once!(
+        warn,
+        "sound: Windows' usual output is a DualSense, so its grips shake with the game's sound and the loudspeakers are silent: choose another output in Windows' sound settings, unless headphones are plugged into the controller"
+    );
+    if !xiaohu_native_core::switch::on("XIAOHU_NATIVE_SOUND_NOT_ON_PAD") {
+        return None;
+    }
+    let (answer, _) = elsewhere(None, worn, program::stereo_switch(), begin, false);
+    yes(answer).then(|| {
+        FAILED.store(0, Relaxed);
+        // (It is where it is to be, until Windows reports another.)
+        lock(&WATCH).now = Now::Plays;
+        answer
+    })
 }
 
 /// What an output says of itself.
@@ -324,9 +451,10 @@ unsafe fn in_stereo(switch: *mut u8, begin: impl FnOnce() -> u32) -> u32 {
 }
 
 fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn Fn(*mut c_void, u32) -> u32, say: bool) -> (u32, Now) {
-    let mut failed = None;
+    let (mut failed, mut bare) = (None, false);
     if let Some(named) = named {
         let (output, why) = look_at(named);
+        bare = goes_back() && output.formats == 0;
         if say {
             let why = why.map_or("although it has formats for it".into(), |e| format!("({e})"));
             tracing::warn!("sound: no spatial sound on the output Windows names, {} (form {:?}) {why}", output.name(), output.form);
@@ -370,8 +498,12 @@ fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn 
         if yes(answer) {
             tracing::info!("sound: plays on {} instead (form {:?}, worn on the head: {})", output.name(), output.form, yes(worn));
             // (Only what is in the way of the right one can go.)
-            let right = failed.filter(|_| named.is_some_and(|named| !lets_others(named)));
-            return (answer, right.map_or(Now::Plays, Now::Elsewhere));
+            let now = match failed {
+                Some(right) if bare || named.is_some_and(|named| !lets_others(named)) => Now::Elsewhere(right),
+                Some(right) if goes_back() => Now::Refused(right),
+                _ => Now::Plays,
+            };
+            return (answer, now);
         }
     }
     if say {
@@ -390,7 +522,7 @@ fn outputs() -> windows::core::Result<Vec<IMMDevice>> {
     }
 }
 
-fn id_of(output: &IMMDevice) -> Option<String> {
+pub(crate) fn id_of(output: &IMMDevice) -> Option<String> {
     // SAFETY: Windows' interface; what it allocated is freed.
     unsafe {
         let id = output.GetId().ok()?;
@@ -501,6 +633,11 @@ mod tests {
     }
 
     #[test]
+    fn what_is_no_controller_is_left_where_it_is() {
+        assert_eq!(off_the_pad(None, 0, &|_, _| panic!("nothing is begun")), None);
+    }
+
+    #[test]
     fn an_output_that_only_seems_to_be_free_is_not_gone_back_to_for_ever() {
         let (mut back, began) = (Back::default(), Instant::now());
         let mut may = |after: u64| {
@@ -516,6 +653,30 @@ mod tests {
         assert_eq!([20_000, 20_005, 20_010, 20_015, 20_020, 30_000].map(may), [true, true, true, false, false, false]);
     }
 
+    #[test]
+    fn nobody_watches_what_plays_unless_there_is_something_to_compare() {
+        let watch = |now, named: Option<&str>| Watch { object: 1, now, named: named.map(Into::into), tries: 1, watched: false };
+        assert!(watch(Now::Plays, None).rests());
+        assert!(!watch(Now::Plays, Some("ears")).rests());
+        for now in [Now::Silent, Now::Elsewhere("ears".into()), Now::Refused("ears".into())] {
+            assert!(!watch(now, None).rests());
+        }
+        assert!(!goes_back(), "off by itself");
+    }
+
+    #[test]
+    fn the_engine_begins_anew_only_if_windows_names_another_output_by_now() {
+        assert!(moved("{ears}", Some("{loud}")));
+        assert!(!moved("{ears}", Some("{EARS}")) && !moved("{ears}", None));
+    }
+
+    #[test]
+    fn an_output_without_spatial_sound_is_asked_less_often_after_a_minute() {
+        let of = |slower| (1..=60).filter(|&looks| due(looks, slower)).count();
+        assert_eq!((of(false), of(true)), (60, 30 + 4));
+        assert!(due(1, true) && due(30, true) && !due(31, true) && due(32, true));
+    }
+
     /// (Nothing is heard of it.)
     #[test]
     #[ignore = "asks this PC's outputs"]
@@ -528,6 +689,17 @@ mod tests {
             assert_eq!(by_id(output.id.as_deref().unwrap()).and_then(|same| id_of(&same)), output.id);
         }
         assert!(by_id("{no such output}").is_none());
+    }
+
+    #[test]
+    fn an_output_that_is_begun_again_and_again_is_told_from_one_that_changes() {
+        let (mut often, begun) = (Often { last: None, times: 0 }, Instant::now());
+        let mut at = |ms: u64| often.begins(begun + Duration::from_millis(ms));
+        // At the start, when the layout is known, and when a headset is plugged in.
+        assert_eq!([0, 6_000, 60_000, 60_400].map(&mut at), [1, 1, 1, 2]);
+        // Asleep: every third of a second.
+        assert_eq!((0..20).map(|n| at(100_000 + n * 300)).filter(|&times| times == Often::MANY).count(), 1);
+        assert_eq!(at(200_000), 1);
     }
 
     #[test]

@@ -167,7 +167,7 @@ impl ImageInfo {
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
         let exports = parse_exports(&file)?;
-        let tls = parse_tls(&file, data, opt.image_base())?;
+        let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image(), strict_bounds())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -355,10 +355,27 @@ fn parse_exports(file: &PeFile64<'_>) -> Result<Vec<ExportInfo>, PeError> {
         .collect())
 }
 
+/// Opt-in `XIAOHU_NATIVE_PE_STRICT_BOUNDS=1` (default off): refuses TLS callback RVAs that point
+/// past `SizeOfImage` (from upstream PR #370, qnjk, GPL-3.0-or-later).
+fn strict_bounds() -> bool {
+    std::env::var_os("XIAOHU_NATIVE_PE_STRICT_BOUNDS").is_some_and(|v| v == "1")
+}
+
+fn check_tls_callback_rva(rva: u32, size_of_image: u32, strict: bool) -> Result<u32, PeError> {
+    if strict && rva.checked_add(1).is_none_or(|end| end > size_of_image) {
+        return Err(PeError::Malformed(format!(
+            "TLS callback at {rva:#x} runs outside the image"
+        )));
+    }
+    Ok(rva)
+}
+
 fn parse_tls(
     file: &PeFile64<'_>,
     data: &[u8],
     image_base: u64,
+    size_of_image: u32,
+    strict: bool,
 ) -> Result<Option<TlsInfo>, PeError> {
     let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_TLS) else {
         return Ok(None);
@@ -385,7 +402,8 @@ fn parse_tls(
             if va == 0 {
                 break;
             }
-            callback_rvas.push(va_to_rva(va, image_base)?);
+            let rva = va_to_rva(va, image_base)?;
+            callback_rvas.push(check_tls_callback_rva(rva, size_of_image, strict)?);
         }
     }
     Ok(Some(TlsInfo {
@@ -399,4 +417,19 @@ fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
     va.checked_sub(image_base)
         .and_then(|rva| u32::try_from(rva).ok())
         .ok_or_else(|| PeError::Malformed(format!("VA 0x{va:x} is outside the image")))
+}
+
+#[cfg(test)]
+mod tls_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn strict_bounds_refuses_tls_callback_past_size_of_image() {
+        assert_eq!(check_tls_callback_rva(0x1000, 0x4000, true).unwrap(), 0x1000);
+        assert_eq!(check_tls_callback_rva(0x3fff, 0x4000, true).unwrap(), 0x3fff);
+        assert!(check_tls_callback_rva(0x4000, 0x4000, true).is_err());
+        assert!(check_tls_callback_rva(u32::MAX, 0x4000, true).is_err());
+        // Off by default: preserves prior behaviour.
+        assert_eq!(check_tls_callback_rva(0x4000, 0x4000, false).unwrap(), 0x4000);
+    }
 }

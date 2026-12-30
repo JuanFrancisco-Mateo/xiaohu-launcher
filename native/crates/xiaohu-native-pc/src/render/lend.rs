@@ -4,10 +4,19 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenThread, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION,
+    GetCurrentThreadId, OpenThread, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION,
 };
 
 use crate::engine::order::above_the_rest;
+
+/// Where they stand while nobody waits: where Windows puts them, or beside the engine's workers ([`xiaohu_native_core::few::eight_as_four`]).
+fn usual() -> THREAD_PRIORITY {
+    usual_with(xiaohu_native_core::few::eight_as_four())
+}
+
+fn usual_with(beside: bool) -> THREAD_PRIORITY {
+    if beside { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL }
+}
 
 /// Threads that work for whoever stands still.
 #[derive(Default)]
@@ -43,6 +52,8 @@ impl Ranks {
         all.threads.push(me.0 as usize);
         if all.waiting > 0 {
             all.stand(above_the_rest());
+        } else if usual() != THREAD_PRIORITY_NORMAL {
+            all.stand(usual());
         }
     }
 
@@ -64,7 +75,20 @@ impl Drop for Lent<'_> {
         let mut all = self.0.all();
         all.waiting -= 1;
         if all.waiting == 0 {
-            all.stand(THREAD_PRIORITY_NORMAL);
+            all.stand(usual());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn they_stand_where_windows_puts_them_unless_somebody_asks() {
+        assert_eq!([usual_with(false), usual_with(true)], [THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_ABOVE_NORMAL]);
+        if std::env::var_os("XIAOHU_NATIVE_EIGHT_AS_FOUR").is_none() {
+            assert_eq!(usual(), THREAD_PRIORITY_NORMAL);
         }
     }
 }

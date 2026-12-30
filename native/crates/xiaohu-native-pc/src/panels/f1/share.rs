@@ -72,7 +72,7 @@ const CONTROLLER_SECTION: &str = bindings::SECTION;
 /// Keys that are never exported and never imported besides the layer's own
 /// (`LAYER_KEYS`: folders): the memory budgets, which depend on the machine's
 /// card and memory.
-const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "host_cache", "texture_store"];
+const EXCLUDED: &[&str] = &["eight_gb", "stream_budget", "card_budget", "host_cache", "texture_store"];
 
 /// Whether `key` is machine-specific: by name, or by looking like a folder,
 /// a path, a library or a device.
@@ -673,8 +673,10 @@ fn show_in_explorer(_file: &Path) {}
 pub(super) enum Wants {
     /// A settings' file to import.
     Settings,
-    /// A library to add on the page Mods (`super::mods`).
+    /// A mod file or zip to add on the page Mods (`super::mods`).
     Mod,
+    /// An unpacked mod folder to add on the page Mods (`super::mods`).
+    ModFolder,
 }
 
 /// The open-file dialog's state: it runs on a thread of its own, so that the
@@ -770,7 +772,7 @@ fn pick_file(owner: isize, start: Option<&Path>, wants: Wants) -> Result<Option<
     };
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
-        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FileOpenDialog, IFileOpenDialog, IShellItem,
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
         SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
     };
     use windows::core::{HRESULT, PCWSTR, w};
@@ -786,7 +788,11 @@ fn pick_file(owner: isize, start: Option<&Path>, wants: Wants) -> Result<Option<
         let result = (|| -> windows::core::Result<Option<PathBuf>> {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             let options = dialog.GetOptions()?;
-            dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR)?;
+            let extra = match wants {
+                Wants::ModFolder => FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_PICKFOLDERS | FOS_NOCHANGEDIR,
+                Wants::Settings | Wants::Mod => FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR,
+            };
+            dialog.SetOptions(options | extra)?;
             match wants {
                 Wants::Settings => {
                     dialog.SetTitle(w!("Import F10 settings (.ini)"))?;
@@ -799,7 +805,11 @@ fn pick_file(owner: isize, start: Option<&Path>, wants: Wants) -> Result<Option<
                 Wants::Mod => {
                     let title: Vec<u16> = crate::panels::f1::base::core::i18n::text("look.mods.add.dialog").encode_utf16().chain([0]).collect();
                     dialog.SetTitle(PCWSTR(title.as_ptr()))?;
-                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("*.dll, *.asi"), pszSpec: w!("*.dll;*.asi") }])?;
+                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("*.zip, *.dll, *.asi, *.luau"), pszSpec: w!("*.zip;*.dll;*.asi;*.luau") }])?;
+                }
+                Wants::ModFolder => {
+                    let title: Vec<u16> = crate::panels::f1::base::core::i18n::text("look.mods.add_folder.dialog").encode_utf16().chain([0]).collect();
+                    dialog.SetTitle(PCWSTR(title.as_ptr()))?;
                 }
             }
             if let Some(start) = start {

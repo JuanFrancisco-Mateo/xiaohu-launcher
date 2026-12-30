@@ -711,6 +711,12 @@ public static class XiaohuCloudTest {
     foreach ($f in [IO.Directory]::GetFiles($to, 'record-rays-on-20281230*')) { [IO.File]::Delete($f) }
     Test-That (($got -join ' ') -ceq 'record-rays-off-20281229-090000.txt record-rays-on-20281228-235959.txt record-setup-20281228-080000.txt' -and @([IO.Directory]::GetFiles($to)).Count -eq 3) "the newest record of each kind goes with the report ($got)"
     Test-That ($text.Split("`n").Count -eq 3003 -and -not $text.Contains($env:USERPROFILE) -and $text.Contains('of <profile>')) 'a record is whole, and no profile stands in it'
+    # A Radeon was lost and Native started again since: the newest record of a loss goes along. Not another maker's, and none beside a newest that tells of one.
+    $amd = "0.5  card      AMD Radeon RX 9070 XT; 1002:7550, board 1`n"; $other = "0.5  card      NVIDIA GeForce RTX 4070; 10de:2786, board 1`n"; $lost = "27.4  LOST      after 897 frames`n"
+    foreach ($f in @('rays-on-20281230-100000', "$amd$lost"), @('rays-on-20281230-110000', "$amd$lost"), @('rays-on-20281230-120000', $amd), @('rays-off-20281230-100000', "$other$lost"),
+        @('rays-off-20281230-110000', $other), @('setup-20281230-100000', "$amd$lost"), @('setup-20281230-110000', "$amd$lost")) { Put "$($place.Logs)\record-$($f[0]).txt" $f[1] }
+    $got = @(Copy-NativeRecords $place $to)
+    Test-That (($got -join ' ') -ceq 'record-rays-off-20281230-110000.txt record-rays-on-20281230-120000.txt record-rays-on-20281230-110000.txt record-setup-20281230-110000.txt') "the record of a lost Radeon goes with the report though Native was started again ($got)"
     foreach ($f in [IO.Directory]::GetFiles($place.Logs)) { [IO.File]::Delete($f) }
 
     $two = @((& $card 'AMD Radeon(TM) 780M Graphics' 16000), (& $card 'NVIDIA GeForce RTX 4060 Laptop GPU' 8188))
@@ -1079,7 +1085,24 @@ public static class XiaohuCloudTest {
     Test-That ((@($sixtyRow[0].values | ForEach-Object { "$($_.id):$($_.writes[0].key)=$($_.writes[0].value)" }) -join ' ') -ceq 'off:XIAOHU_FPS60=0 on:XIAOHU_FPS60=1') '60 fps writes its own line and no other'
     $sixtyCards = @('NVIDIA GeForce RTX 4070', 'NVIDIA GeForce RTX 4060 Laptop GPU', 'NVIDIA GeForce RTX 4070 Ti SUPER', 'NVIDIA GeForce RTX 5080', 'NVIDIA GeForce RTX 3080', 'NVIDIA GeForce RTX 2060',
         'Quadro RTX 4000', 'Quadro RTX 5000', 'NVIDIA GeForce GTX 1660 Ti', 'AMD Radeon RX 7800 XT', 'Intel(R) Arc(TM) B580 Graphics' | ForEach-Object { [int](Test-NativeSixtyCard $_) }) -join ''
-    Test-That ($sixtyCards -ceq '11110000000') "60 fps is offered on an RTX 40 or 50 alone ($sixtyCards)"
+    Test-That ($sixtyCards -ceq '11111111000') "60 fps is offered on every RTX and on no other card ($sixtyCards)"
+    # The table of sixty.rs (its test has the same lines, but for the rays of an RTX 40 or 50 with 8 GB, which stay where they were chosen): how much of the width is drawn at 1080p, 1440p, 3440x1440 and 4K, and r where ray tracing goes off.
+    $sixtyOff = @(foreach ($line in 'NVIDIA GeForce RTX 4070|12282|67 58 50 50', 'NVIDIA GeForce RTX 5070 Ti|16303|67 58 50 50', 'NVIDIA GeForce RTX 5080|16303|67 58 58 58', 'NVIDIA GeForce RTX 5060 Ti|16311|58 58 50 50',
+            'NVIDIA GeForce RTX 4080 Laptop GPU|12282|58 58 50 50', 'NVIDIA GeForce RTX 5060 Ti|8151|58 50 50 50', 'NVIDIA GeForce RTX 4060|8188|58 50 50 50', 'NVIDIA GeForce RTX 3080|10240|67 58 50 50',
+            'NVIDIA GeForce RTX 3080 Laptop GPU|16384|58 50 50 50 r', 'NVIDIA GeForce RTX 3060|12288|58 50 50 50 r', 'NVIDIA GeForce RTX 3070|8192|58 50 50 50 r', 'NVIDIA GeForce RTX 2080 Ti|11264|58 50 50 50 r', 'Quadro RTX 5000|16384|58 50 50 50 r') {
+            $card, $mb, $want = $line -split '\|'
+            $is = (@(foreach ($s in @(1920, 1080), @(2560, 1440), @(3440, 1440), @(3840, 2160)) { Get-NativeSixtyPercent $card $mb $s[0] $s[1] }) -join ' ') + $(if ((Get-NativeSixtyRow $card $mb).NoRays) { ' r' })
+            if ($is -cne $want) { "$card $is" }
+        })
+    Test-That (-not $sixtyOff.Count) "60 fps: the launcher and the game have one table$(if ($sixtyOff) { ": not $($sixtyOff -join ', ')" })"
+    $said = @((Get-NativeSixtyPercent 'NVIDIA GeForce RTX 4070' 12282 1920 1080 $true), (Get-NativeSixtyPercent 'NVIDIA GeForce RTX 4070' 12282 1920 1080 $false $true), (Get-NativeSixtyPercent 'NVIDIA GeForce RTX 4070' 12282 2560 1440 $false $true),
+        (Get-NativeSixtyPercent 'NVIDIA GeForce RTX 5080' 16303 3840 2160 $false $true), (Get-NativeSixtyPercent '' 0 1920 1080), (Get-NativeSixtyPercent 'AMD Radeon RX 9070 XT' 16304 1920 1080)) -join ' '
+    Test-That ($said -ceq '58 58 58 50 58 58') "60 fps: generated frames and Ray Reconstruction take their share ($said)"
+    $sp = @{ Title = (Join-Path $root 'sixty\title'); ClassicIni = (Join-Path $root 'sixty\classic.ini') }; $rtx = 'NVIDIA GeForce RTX 4070'
+    $said = @((Test-NativeMakesFrames '3' 12282 @{} $sp), (Test-NativeMakesFrames '2' 12282 @{} $sp), (Test-NativeMakesFrames '3' 8151 @{} $sp), (Test-NativeMakesFrames '3' 8151 @{ XIAOHU_FRAME_GENERATION = '2x' } $sp), (Test-NativeMakesFrames '3' 12282 @{ XIAOHU_FRAME_GENERATION = 'off' } $sp),
+        (Test-NativeRebuildsRays $rtx '3' 12282 @{} $sp), (Test-NativeRebuildsRays $rtx '3' 12282 @{ XIAOHU_DLSS_RR_SHADOWS = '1' } $sp), (Test-NativeRebuildsRays $rtx '3' 12282 @{ XIAOHU_DLSS_RR_SHADOWS = '1'; XIAOHU_HW_RT = '1' } $sp),
+        (Test-NativeRebuildsRays 'NVIDIA GeForce RTX 5070' '3' 12227 @{ XIAOHU_DLSS_RR_SHADOWS = '1' } $sp) | ForEach-Object { [int]$_ }) -join ''
+    Test-That ($said -ceq '100100011') "60 fps: what the next start generates and rebuilds is known ($said)"
     $sixtyText = ([IO.File]::ReadAllText((Join-Path $tree 'locales\en.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
     Test-That ($sixtyText.'setting.fps60.label' -ceq $NativeSixtyLabel -and $sixtyText.'setting.fps60.about' -ceq $NativeSixtyAbout) '60 fps says the same with and without the language files'
     $sixtyNone = Add-NativeOnlyRows ('{"pages":[1],"settings":[{"id":"x"}]}' | ConvertFrom-Json)
@@ -1181,6 +1204,33 @@ public static class XiaohuCloudTest {
     $sixtySaid += (Clear-NativeSixtyKept $nc.Place), (Clear-NativeSixtyKept $nc.Place), (Clear-NativeSixtyKept $null)
     Test-That (($sixtySaid -join ' ') -ceq 'plays gone none none' -and $sixtyLeft -and [IO.File]::ReadAllText($nMenu) -ceq "console = series-s`r`noptimised = 1`r`n") "60 fps clicked in the launcher takes F1's older word for it away, and nothing else ($($sixtySaid -join ' '))"
     [IO.File]::Delete("$($nc.Title)\playing"); Put $nMenu $seedNMenu
+
+    # Every other row of the settings page: the same. Where it stands in Native's files says the table; what Native has no word for leaves F1's choice.
+    $rowsAt = Join-Path $nc.Dir 'with-table'
+    Put "$rowsAt\scripts\classic-settings.txt" ("upscaler | part | a | set upscaler | off,0;dlss,1;fsr,2;xess,3=- |`nupscaler_mode | same | a | set upscaler_mode | native;quality;0.33..1 |`nvsync | mapped | a | menu tearing | off=1;on=0 |`n" +
+        "frame_generation | same | a | set frame_generation | off,0;2x,2;3x,3 |`nadaptive_frame | mapped | a | set quicker_controls | @switch |`nconsole_pace | classic | a | | |`nbind_a | part | a | pad bind_a | pad:* |`n")
+    $rowsIni = "[picture]`r`nupscaler = off`r`nupscaler_mode = quality ; mine`r`nframe_generation = 3x`r`nquicker_controls = on`r`ngamma = 3`r`n[controller]`r`nbind_a = pad:b`r`n"
+    $rowsMenu = "tearing = 1`r`nconsole = series-s`r`n"
+    $rowsGot = foreach ($c in @(@{ upscaler_mode = @{ Value = '0.71' } }, $false), @(@{ upscaler_mode = @{ Value = 'default' } }, $false), @(@{ upscaler = @{ Value = 'xess' } }, $false), @(@{ frame_generation = @{ Value = '2x' } }, $false), @(@{ frame_generation = @{ Value = '2x' } }, $true),
+            @(@{ vsync = @{ Value = 'on' }; adaptive_frame = @{ Value = 'off' } }, $false), @(@{ console_pace = @{ Value = 'on' }; bind_a = @{ Value = 'pad:x' }; nobodys = @{ Value = '1' } }, $false)) {
+        Put $nIni $rowsIni; Put $nMenu $rowsMenu
+        $is = Clear-NativeKeptRows $nc.Place $rowsAt $c[0] $c[1]
+        $left = Read-NativeKeptRows $nc.Place
+        "$is $(@(@($left.Ini.Keys) + @($left.Menu.Keys) | Where-Object { $_ -in 'upscaler', 'upscaler_mode', 'frame_generation', 'quicker_controls', 'tearing' } | Sort-Object) -join ',')$(if ($left.Ini['gamma'] -ne '3' -or $left.Ini['bind_a'] -ne 'pad:b' -or $left.Menu['console'] -ne 'series-s') { ' MORE CHANGED' })"
+    }
+    $rowsAll = 'frame_generation,quicker_controls,tearing,upscaler,upscaler_mode'
+    Test-That (($rowsGot -join '|') -ceq "gone frame_generation,quicker_controls,tearing|gone frame_generation,quicker_controls,tearing,upscaler|none $rowsAll|gone quicker_controls,tearing,upscaler,upscaler_mode|none $rowsAll|gone frame_generation,upscaler,upscaler_mode|none $rowsAll") "a row changed in the launcher takes F1's older word for it away, and nothing else ($($rowsGot -join '|'))"
+    Put $nIni $rowsIni; Put "$($nc.Title)\playing" ''
+    $holds = New-Object IO.FileStream("$($nc.Title)\playing", [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try { $rowsPlays = Clear-NativeKeptRows $nc.Place $rowsAt @{ upscaler_mode = @{ Value = '0.71' } } } finally { $holds.Dispose() }
+    Test-That ($rowsPlays -ceq 'plays' -and [IO.File]::ReadAllText($nIni) -ceq $rowsIni -and (Clear-NativeKeptRows $null $rowsAt @{}) -ceq 'none' -and [IO.File]::ReadAllText("$($nc.Real)\settings.ini") -like '*1920x1080*') 'while Native plays nothing of it is changed, and Classic''s file never is'
+    [IO.File]::Delete("$($nc.Title)\playing")
+    # What F1 kept, in the words of the settings page.
+    Put "$rowsAt\scripts\classic-settings.txt" ([IO.File]::ReadAllText("$rowsAt\scripts\classic-settings.txt") + "hdr | same | a | set hdr | @switch |`nfg_room | mapped | a | menu fg_room | @01 |`nlighting_quality | same | a | set lighting_quality | @quality |`nweather | mapped | a | set weather + var X | game=0 + game=1 |`n")
+    Put $nIni "[picture]`r`nupscaler_mode = 0.71`r`nframe_generation = 3x`r`nquicker_controls = sometimes`r`nhdr = off`r`nlighting_quality = ultra`r`nweather = 0`r`nupscaler = default`r`n"; Put $nMenu "tearing = 1`r`nfg_room = 1`r`n"
+    $wordsGot = Get-NativeKeptWords $nc.Place (Read-NativeTable $rowsAt); $wordsGot = @($wordsGot.Keys | Sort-Object | ForEach-Object { "$_=$($wordsGot[$_])" }) -join ' '
+    Test-That ($wordsGot -ceq 'fg_room=on frame_generation=3x hdr=off lighting_quality=ultra upscaler_mode=0.71 vsync=off') "what F1 kept is told in the words of the settings page ($wordsGot)"
+    Put $nIni $seedNIni; Put $nMenu $seedNMenu
 
     # ---- Words ----
     $used = @([regex]::Matches($text + [IO.File]::ReadAllText((Join-Path $scripts 'launcher-gui.ps1')), "Get-NativeText '([a-z_]+)'") | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)

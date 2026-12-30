@@ -149,7 +149,11 @@ PSOut main(PairIn sent) {
     PSIn inp = (PSIn)0;
     inp.pos   = sent.pos;
     inp.tc0   = sent.tc0;
+#ifdef XIAOHU_FAR_LEAVES
+    inp.col3  = sent.tc0.z; // (`foliage_leaves.hlsli`: a byte cannot be above 1)
+#else
     inp.col3  = pair_fade(sent.plant >> 24u);
+#endif
     inp.tc4   = sent.tc4;
     inp.front = sent.front;
     inp.col1  = float4(pair_tint(sent.plant), sent.col1);

@@ -24,6 +24,7 @@
 pub mod callhook;
 mod console_insn;
 mod crash;
+mod empty_draws;
 mod parachute_guard;
 mod entry_type;
 mod frame_contexts;
@@ -43,16 +44,18 @@ mod stacks;
 mod stream_stop;
 mod threads;
 mod thunks;
+mod title_faults;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
 mod windows;
 
 pub use crash::{
-    before_a_crash_ends_it, step_over_checks, locate, log_crash, last_report, loaded_mods, log_crashes_to, note_loaded_mods, note_title_output, report_crashes,
+    at_once_in_a_crash, before_a_crash_ends_it, step_over_checks, locate, log_crash, last_report, loaded_mods, log_crashes_to, note_loaded_mods, note_title_output, report_crashes,
     report_unhandled, report_unhandled_crashes, take_back_the_reports, tell_about_memory,
 };
 pub use parachute_guard::enable_parachute_guard;
+pub use empty_draws::leave_out_empty_draws;
 pub use entry_type::answer_entries_without_a_type;
 pub use frame_contexts::wait_for_contexts;
 pub use frame_pools::wait_for_pools;
@@ -69,6 +72,7 @@ pub use stream_stop::go_on_with_a_full_pool;
 pub use stacks::{Thread, dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
+pub use title_faults::{LEFT_ALONE, enable_title_faults, title_fault_notices};
 pub use tls::title_tls_index;
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};

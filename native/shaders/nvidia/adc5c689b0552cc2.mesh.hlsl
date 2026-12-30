@@ -5,5 +5,6 @@
 // And with XIAOHU_PAIR_HALVES into pair-halves/ and XIAOHU_SHORT_PAIR (both) into short-pair/ (README, "Foliage pairs with fewer numbers a vertex").
 #include "view_heap_layout.hlsli"
 #include "host_forms.hlsli"
+#include "group_vote.hlsli"
 #define FOLIAGE_SKINNED 0
 #include "foliage_mesh_common.hlsli"

@@ -264,6 +264,23 @@ fn the_table_is_the_apis() {
     assert_eq!(first.Close as usize, forward::<9> as *const () as usize);
 }
 
+/// One of them is there for the lighting whatever the others are busy with, and nobody else gets it.
+#[test]
+fn one_desk_is_kept_for_the_lighting() {
+    let [a, b, c] = std::array::from_fn(|_| -> &'static Desk { &*Box::leak(Box::new(Desk::new())) });
+    // Nobody asked for that: the last one put back is the first to go, for the lighting too.
+    assert_eq!([true, false].map(|light| which(&[a, b, c], None, light)), [Some(2); 2]);
+    for all in [[a, b, c], [b, a, c], [c, b, a]] {
+        let n = which(&all, Some(a), true).unwrap();
+        assert!(std::ptr::eq(all[n], a));
+        let n = which(&all, Some(a), false).unwrap();
+        assert!(!std::ptr::eq(all[n], a));
+    }
+    // The lighting has it already (a list of its own behind another's): then any, if there is one. The others never get it.
+    assert_eq!((which(&[b, c], Some(a), true), which(&[a], Some(a), false)), (Some(1), None));
+    assert_eq!([true, false].map(|light| which(&[], Some(a), light)), [None; 2]);
+}
+
 /// The driver's own list, filled by way of a desk.
 #[test]
 fn the_card_does_what_was_written_down() {
@@ -296,7 +313,7 @@ fn the_card_does_what_was_written_down() {
     words(&from).iter_mut().enumerate().for_each(|(n, word)| *word = n as u32 * 3);
     begin(1).unwrap();
     gpu.run(|real| {
-        let desk = some(real).expect("one that is free");
+        let desk = some(real, false).expect("one that is free");
         let l = desk.list();
         // The words the other way round.
         for n in 0..16384u64 {

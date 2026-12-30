@@ -381,6 +381,7 @@ impl Recorder {
         let (mut to, mut from, mut len) = (r.space.title_address(to), r.space.title_address(from), len);
         self.reach("a copy", to, len);
         self.reach("a copy", from, len);
+        crate::render::changed::by_card(to, len);
         let list = self.list();
         self.tracker.emit_said(&list);
         while len != 0 {
@@ -445,6 +446,47 @@ impl Recorder {
         }
         self.tracker.memory();
         self.worked = true;
+    }
+
+    /// Pictures nobody writes lie beside a full card, and on the card again once somebody does.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(crate) unsafe fn move_pictures(&mut self, full: Option<u32>) {
+        let these = self.r.textures.moves(full);
+        // SAFETY: the caller's.
+        if these.is_empty() || !unsafe { self.begin() } {
+            return;
+        }
+        // SAFETY: as above.
+        unsafe { self.barriers() };
+        self.mark(clock::COPIES, || "pictures that lie elsewhere from now on".into());
+        let r = self.shared();
+        let mut moved = HashMap::new();
+        for (object, old) in these {
+            let new = match r.textures.elsewhere(&old) {
+                Ok(new) => new,
+                Err(why) => {
+                    r.why_of("a picture that could not lie elsewhere", || why);
+                    continue;
+                }
+            };
+            let whole = Range::whole(&old);
+            self.tracker.visit(&old, whole);
+            let list = self.list();
+            self.tracker.emit(&list);
+            for (to, from) in new.memory().into_iter().zip(old.memory()) {
+                // SAFETY: two textures of one description, both at home; the old one stays for the frames that read it.
+                unsafe { list.CopyResource(to, from) };
+            }
+            self.tracker.after_visit(&old, whole);
+            self.tracker.memory();
+            self.worked = true;
+            if r.textures.takes_place(object, &old, &new) {
+                moved.insert(old.id, new);
+            }
+        }
+        r.views.took_places(&moved);
     }
 
     /// One of those, in a list that has it at home.
@@ -592,6 +634,7 @@ impl Recorder {
             let (m, mut at) = r.uploads.take(len, 16)?;
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
             self.reach("an update", address, len);
+            crate::render::changed::by_card(r.space.title_address(address), len);
             let list = self.list();
             self.tracker.emit_said(&list);
             while len != 0 {
@@ -641,7 +684,7 @@ impl Recorder {
             let from_spot = Spot { resource: m.resource.clone(), rows: Some(rows), part: 0 };
             let part = parts(n, to_side.shape()).map(|[first, _]| [first, 1]);
             self.fits(&to_side, part[2][0], &from_spot)?;
-            let to_spot = self.spot(&to_side, part.map(|p| p[0]))?;
+            let to_spot = self.spot(&to_side, part.map(|p| p[0]), true)?;
             let list = self.visit(&[(&to_side, part)]);
             list.CopyTextureRegion(&to_spot.api(), left, top, front, &from_spot.api(), None);
             self.wrote(&to_side);
@@ -683,8 +726,8 @@ impl Recorder {
             for p in 0..counts[2] {
                 for s in 0..counts[1] {
                     for m in 0..counts[0] {
-                        let a = self.spot(&to_side, [into[0][0] + m, into[1][0] + s, into[2][0] + p])?;
-                        let b = self.spot(&from_side, [of[0][0] + m, of[1][0] + s, of[2][0] + p])?;
+                        let a = self.spot(&to_side, [into[0][0] + m, into[1][0] + s, into[2][0] + p], true)?;
+                        let b = self.spot(&from_side, [of[0][0] + m, of[1][0] + s, of[2][0] + p], false)?;
                         self.fits(&to_side, into[2][0] + p, &b)?;
                         self.fits(&from_side, of[2][0] + p, &a)?;
                         if let (Some(x), Some(y)) = (to_side.texel(into[2][0] + p), from_side.texel(of[2][0] + p))
@@ -789,8 +832,8 @@ impl Recorder {
         }
     }
 
-    /// A level, slice and plane of a side.
-    unsafe fn spot(&self, side: &Side, [mip, slice, plane]: [u32; 3]) -> Result<Spot, String> {
+    /// A level, slice and plane of a side. `written`: the card copies into it, which is said where it is a buffer's memory.
+    unsafe fn spot(&self, side: &Side, [mip, slice, plane]: [u32; 3], written: bool) -> Result<Spot, String> {
         let [mips, slices, _] = side.shape();
         let Side::Rows(object, address, _) = side else {
             let resource = side.resource().expect("a texture").clone();
@@ -808,7 +851,11 @@ impl Recorder {
         let block = if compressed(format) { 4 } else { 1 };
         let [width, height, depth, pitch] = [half(7).max(1).next_multiple_of(block), half(8).max(1).next_multiple_of(block), half(9).max(1), half(10)];
         let at = address + said[2];
-        self.reach("rows of a texture", at, u64::from(pitch) * u64::from(height / block) * u64::from(depth));
+        let bytes = u64::from(pitch) * u64::from(height / block) * u64::from(depth);
+        self.reach("rows of a texture", at, bytes);
+        if written {
+            crate::render::changed::by_card(self.r.space.title_address(at), bytes);
+        }
         let (buffer, offset) = self.r.space.place_of_any(at).ok_or("rows outside the title's space")?;
         Ok(Spot {
             resource: buffer.clone(),
@@ -972,6 +1019,7 @@ impl Recorder {
                 let list = self.list();
                 self.tracker.emit(&list);
                 self.reach("a clock's result", to, 8);
+                crate::render::changed::by_card(r.space.title_address(to), 8);
                 match (r.queries.clock(&r.device), r.space.place_of_any(to)) {
                     (Ok((heap, n)), Some((buffer, at))) => {
                         list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n);
@@ -1041,6 +1089,7 @@ impl Recorder {
             for (from, count) in runs {
                 let to = address + 8 * u64::from(from);
                 self.reach("a query's result", to, 8 * u64::from(count));
+                crate::render::changed::by_card(r.space.title_address(to), 8 * u64::from(count));
                 match r.space.place_of_any(to) {
                     Some((buffer, at)) => list.ResolveQueryData(&heap, kind, from, count, buffer, at),
                     None => r.why("answers to queries outside the space"),

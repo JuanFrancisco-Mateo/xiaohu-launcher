@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use xiaohu_native_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS};
 use xiaohu_native_shader::emit::{
-    self, EVERY_ENTRY, HostShader, ROOT_CBV_SPACE, ROOTED_CBV, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_GROUP_BASE, USER_RAW_SHIFTS, UserData,
+    self, EVERY_ENTRY, HostShader, ROOT_CBV_SPACE, ROOTED_CBV, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_GROUP_BASE, USER_HALVES, USER_RAW_SHIFTS, UserData,
 };
 use xiaohu_native_shader::{Container, FourCC, HwStage, NativeProgram, ResourceType, RootType};
 
@@ -287,6 +287,16 @@ impl Ours {
                                 _ => false,
                             }
                     })
+                }
+                // (A word the translation has no use for: the renderer fills it for ours.)
+                "asks" => {
+                    let index = n(1)?;
+                    let free = line.get(2) == Some(&"halves") && host.user_data.iter().all(|u| u.index != index);
+                    if free {
+                        host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_HALVES), dword: 0 });
+                        host.user_data.sort_by_key(|u| u.index);
+                    }
+                    free
                 }
                 "constants" => host.rooted.get(usize::from(b(1)?).wrapping_sub(usize::from(ROOTED_CBV))) == Some(&(b(2)?, n(3)?)),
                 "raw" => {

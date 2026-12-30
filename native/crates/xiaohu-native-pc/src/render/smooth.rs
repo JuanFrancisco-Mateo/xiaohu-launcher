@@ -1,8 +1,9 @@
-//! Filters of our own behind steps of the engine's, for pictures it makes of a few rays a frame: its fog and smoke ([`fog`]), and what water
-//! mirrors ([`water`]). After NOTICE#08's `external/{fog,water}` (GPL-3.0-or-later).
+//! Filters of our own behind steps of the engine's, for pictures it makes of a few rays a frame: its fog and smoke ([`fog`]), what water
+//! mirrors ([`water`]), and what surfaces and windows do ([`mirrored`]). After NOTICE#08's `external/{fog,water}` (GPL-3.0-or-later).
 //!
 //! The engine's own step runs as ever and ours goes over what it wrote. Where something is not as it has to be, its picture stays, and the log
-//! says once why. Both are off until the player asks (F1, `crate::rows`), and count from the next frame on.
+//! says once why. The first two are off until the player asks (F1, `crate::rows`), and count from the next frame on; the third is a part
+//! (`XIAOHU_NATIVE_CALM_REFLECTIONS=1`, [`CALM_REFLECTIONS`]).
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 
@@ -10,13 +11,15 @@ use super::engine::Pipe;
 use super::recorder::Recorder;
 use super::rr;
 use super::textures::Tex;
+use crate::engine::parts::CALM_REFLECTIONS;
 
 mod fog;
+mod mirrored;
 mod water;
 
 /// All pictures of ours here, for [`super::reset`]: the next frame has them made anew.
 pub(super) fn takes() -> Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    [fog::takes(), water::takes()].concat()
+    [fog::takes(), water::takes(), mirrored::takes()].concat()
 }
 
 static FOG: AtomicBool = AtomicBool::new(false);
@@ -55,19 +58,28 @@ impl Recorder {
     /// # Safety
     /// As [`Recorder::dispatch`], right behind it, with nothing more to come into its list: that ends here.
     pub(super) unsafe fn smooth(&mut self, pipe: Pipe) {
-        static SAID: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
+        static SAID: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
         let [fog, water] = [&FOG, &WATER].map(|on| on.load(Relaxed));
-        if !(fog || water) {
+        let calm = CALM_REFLECTIONS.on() && mirrored::may();
+        let early_dots = fog::early_dots();
+        if !(fog || water || calm || early_dots) {
             return;
         }
         let Some(hash) = self.hashes()[0] else { return };
         // SAFETY: the caller's.
         unsafe {
-            if fog && let Some(moved) = fog::after(hash) {
+            if early_dots && fog::traced(hash) {
+                said(&SAID[3], "dots in fog", self.undot_fog(pipe));
+            } else if fog && let Some(moved) = fog::after(hash) {
                 said(&SAID[0], "fog and smoke", self.even_fog(pipe, moved));
             } else if water && water::after(hash) && !rr::makes() {
                 // (Ray Reconstruction wants the rays as they are, and does this itself.)
                 said(&SAID[1], "what water mirrors", self.gather_water(pipe));
+            } else if calm && let Some(step) = mirrored::after(hash) && !rr::makes() {
+                // (Ray Reconstruction has the rays before any of this.)
+                if let Some(done) = self.hold_mirrored(pipe, step) {
+                    said(&SAID[2], "what surfaces mirror", done);
+                }
             }
         }
     }

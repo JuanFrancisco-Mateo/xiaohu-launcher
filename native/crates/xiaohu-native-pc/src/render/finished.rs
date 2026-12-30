@@ -10,7 +10,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use super::compiled::{HEAD, Name};
+use super::compiled::{self, HEAD, Name};
 use super::driver::Place;
 
 const TAG: &[u8; 8] = b"HPCDONE2";
@@ -73,6 +73,31 @@ impl Finished {
             let _ = known.0.write_all(&name.to_le_bytes());
         }
     }
+}
+
+/// The list where Windows' folder is not among the files of this process. Its name is none of Windows' (those are numbers alone), but made of the program's
+/// path, for there is one such folder for each. Nothing stands in it at first, as in one for an empty folder: so all is made before play, once, and is then
+/// known by this name, also where the folder is never seen. (Before, all of which we had the first half counted as finished: behind a new version in a new
+/// folder that was all there is, and a player's game stood still for 22 of them in seven minutes, 50 to 200 ms each.)
+fn unseen_for(program: &Path) -> Place {
+    let of = compiled::name(compiled::NAMELESS, program.to_string_lossy().to_lowercase().as_bytes());
+    Place { name: format!("own-{:016x}", of as u64), made: 0, bytes: u64::MAX }
+}
+
+/// The same for this program.
+fn unseen() -> Place {
+    unseen_for(&std::env::current_exe().unwrap_or_default())
+}
+
+/// What is finished, for the process that compiles. `seen`: Windows' folder, where it is among this process' files.
+pub(super) fn known(folder: &Path, head: &[u8; HEAD], seen: Option<Place>) -> std::io::Result<Finished> {
+    let place = seen.unwrap_or_else(|| {
+        let own = unseen();
+        tracing::warn!("PC renderer: Windows' folder of finished code is not seen in this process: only what stands in finished-{}.bin counts as finished", own.name);
+        own
+    });
+    settles(folder, head, &place);
+    Finished::open(folder, head, &place)
 }
 
 // ---- What Windows lost again -------------------------------------------------------------------------------------------------------------
@@ -140,9 +165,22 @@ impl Mark {
     }
 }
 
+/// The mark for this place, and the one a game left that did not see Windows' folder (`own`), though this process may: then the names of `place` promised
+/// too much. (That mark goes first here, too. So whatever fails then, no start does it again and again.)
+fn settles_both(folder: &Path, head: &[u8; HEAD], place: &Place, own: &Place) -> std::io::Result<bool> {
+    let lost = Mark::new(folder, head, place).settles()?;
+    if place == own || !Mark::new(folder, head, own).settles()? {
+        return Ok(lost);
+    }
+    match std::fs::remove_file(Finished::file(folder, place)) {
+        Err(why) if why.kind() != std::io::ErrorKind::NotFound => Err(why),
+        _ => Ok(true),
+    }
+}
+
 /// For the process that compiles, before it opens the names.
-pub(super) fn settles(folder: &Path, head: &[u8; HEAD], place: &Place) {
-    match if is_on() { Mark::new(folder, head, place).settles() } else { Ok(false) } {
+fn settles(folder: &Path, head: &[u8; HEAD], place: &Place) {
+    match if is_on() { settles_both(folder, head, place, &unseen()) } else { Ok(false) } {
         Ok(true) => tracing::info!("PC renderer: Windows had lost some of what was finished: every pipeline is asked for once more, and only what is gone is made"),
         Ok(false) => {}
         Err(why) => tracing::warn!("PC renderer: Windows had lost some of what was finished, and the names of it stay: {why}"),
@@ -158,7 +196,11 @@ pub(super) fn loaded(work: std::time::Duration) {
     if work < SLOW || SLOW_ONES.fetch_add(1, Relaxed) + 1 != MANY {
         return;
     }
-    let Some(place) = Place::among(&super::driver::files()) else { return };
+    let seen = Place::among(&super::driver::files());
+    if seen.is_none() {
+        tracing::warn!("PC renderer: Windows' folder of finished code is not seen in this process, though pipelines from disk take the driver long");
+    }
+    let place = seen.unwrap_or_else(unseen);
     let what = "pipelines that were finished took the driver 50 ms and more each: Windows' shader cache lost some";
     let left = Mark::new(folder, head, &place).leaves().and_then(|new| if new { super::prepare::looks_again(folder).map(|_| true) } else { Ok(false) });
     match left {
@@ -254,6 +296,54 @@ mod tests {
         // It did not help. (Another file of Windows' may be mended once, too.)
         assert!(!mark(1, &here).leaves().unwrap() && !mark(1, &here).settles().unwrap());
         assert!(mark(1, &place("5b2c", 101)).leaves().unwrap());
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn where_windows_folder_is_not_seen_nothing_is_finished_until_it_was_made_once() {
+        let at = folder("finished-unseen");
+        std::fs::create_dir_all(&at).unwrap();
+        let list = |head: u8, seen: Option<Place>| known(&at, &[head; HEAD], seen).unwrap();
+        let first = list(1, None);
+        assert!(!first.has(7), "nobody made it here yet, whatever is kept of it");
+        first.add(7);
+        drop(first);
+        // Broken off, or the next start: what was made stays known, though the folder is never seen.
+        let next = list(1, None);
+        assert!(next.has(7) && !next.has(8));
+        next.add(8);
+        drop(next);
+        assert!(list(1, None).has(7) && list(1, None).has(8));
+        // Now the folder is there: what stands in its own list counts, and that is a file of its own.
+        let here = Place { name: "5b2c".into(), made: 100, bytes: 0 };
+        assert!(!list(1, Some(here.clone())).has(7));
+        assert!(Finished::file(&at, &here).is_file() && Finished::file(&at, &unseen()).is_file());
+        // One name for each path, however it is written, and never one of Windows'.
+        let of = |path: &str| unseen_for(Path::new(path)).name;
+        assert_eq!(of(r"D:\Games\VI\nxiaohu.exe"), of(r"d:\games\vi\NXiaohu.exe"));
+        assert!(of(r"D:\Games\VI\nxiaohu.exe") != of(r"D:\Games\New\nxiaohu.exe") && of("").contains('-'));
+        // Another driver makes everything anew.
+        assert!(!list(2, None).has(7));
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn a_game_that_does_not_see_the_folder_has_all_asked_for_once_more_and_not_twice() {
+        let at = folder("finished-unseen-lost");
+        std::fs::create_dir_all(&at).unwrap();
+        let (here, own) = (Place { name: "5b2c".into(), made: 100, bytes: 0 }, unseen_for(Path::new("a program")));
+        let open = |place: &Place| Finished::open(&at, &[1; HEAD], place).unwrap();
+        let mark = || Mark::new(&at, &[1; HEAD], &own);
+        let settles = |place: &Place| settles_both(&at, &[1; HEAD], place, &own).unwrap();
+        [&here, &own].into_iter().for_each(|place| open(place).add(7));
+        assert!(!settles(&here) && !settles(&own) && open(&here).has(7) && open(&own).has(7), "nothing was lost");
+        // The process that compiles sees the folder, and the game did not.
+        assert!(mark().leaves().unwrap() && settles(&here));
+        assert!(!open(&here).has(7) && !open(&own).has(7));
+        open(&here).add(7);
+        assert!(!settles(&here) && open(&here).has(7));
+        // It did not help: no start does it again.
+        assert!(!mark().leaves().unwrap() && !settles(&here) && !settles(&own) && open(&here).has(7));
         let _ = std::fs::remove_dir_all(&at);
     }
 }

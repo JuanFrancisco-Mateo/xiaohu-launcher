@@ -47,6 +47,8 @@ uint4 cbPrevVP_d(uint i) { return cbPrevVP_d_rows[i]; }
 ByteAddressBuffer camBuf : register(t128, space1);
 ByteAddressBuffer prevExpBuf : register(t129, space1);
 ByteAddressBuffer expBuf : register(t130, space1);
+// Whether the points whose x and y make an odd sum have no light of this frame (`XIAOHU_NATIVE_GI_HALF_GATHER`).
+#define HALVES (ud[1].w != 0u)
 uint begins_early(uint k) { return ((ud[1].z >> (2u * k)) & 3u) << 2u; }
 #define camBuf_shift begins_early(0u)
 #define prevExpBuf_shift begins_early(1u)
@@ -92,6 +94,7 @@ RWTexture2D<float4> listed(uint b)
 #define uavTab1_832 listed(832u)
 void open_views() {}
 #else
+#define HALVES false
 
 static ByteAddressBuffer cbMain_d_view; static uint cbMain_d_at;
 uint4 cbMain_d(uint i) { return cbMain_d_view.Load4(cbMain_d_at + (i << 4u)); }
@@ -290,11 +293,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
     // 2. Depth == 0 or optional 16x16 tile skip mask -> unified early clear.
     float depth = depthTex.Load(int3(pix, 0)).x;
     bool doClear = (depth == 0.0f);
+    bool someTilesOut = false;
     if (!doClear)
     {
         uint2 tileEnable = cbTile_d(157).zw; // +2512 .zw
         if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
         {
+            someTilesOut = true;
             doClear = (tileMaskTex.Load(int3(pix >> 4u, 0)).x != 0u);
         }
     }
@@ -331,9 +336,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float2 expCur = asfloat(expBuf.Load2(srv_bias(1u)));
 
     float3 normRGB   = gbufNormTex.Load(int3(pix, 0)).xyz;
-    uint   roughWord = gbufRoughTex.Load(int3(pix, 0)).x;
     uint   matFlags  = gbufMatTex.Load(int3(pix, 0)).y;
-    float3 curDiff   = curDiffTex.Load(int3(pix, 0)).xyz * expCur.x;
     float2 mv        = mvTex.SampleLevel(s0, uv, 0.0f).xy;
 
     float4 cam8    = asfloat(camBuf.Load4(camBias + 8u));
@@ -346,6 +349,37 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint n24 = n8.x | (n8.y << 8u) | (n8.z << 16u);
     float2 octRaw = mad(0.000488400517f, float2(n24 & 4095u, (n24 >> 12u) & 4095u), -1.0f);
     float3 N = decode_oct(octRaw);
+
+    // Reconstruct linear depth and view/world-relative position.
+    float2 ndc = float2(mad(uv.x, 2.0f, -1.0f), mad(uv.y, -2.0f, 1.0f));
+    float linearZ = cam8.x / ((cam8.y + 1.0f) - depth);
+    float3 rayDir = float3(
+        mad(cam8.z,  ndc.x, mad(cam8.w,  ndc.y, cam24.x)),
+        mad(cam24.y, ndc.x, mad(cam24.z, ndc.y, cam24.w)),
+        mad(cam40.x, ndc.x, mad(cam40.y, ndc.y, cam40.z)));
+    float3 pos = rayDir * linearZ;
+
+    // This frame's light of the point, and what its gathering says of it: its own, or that of the four beside it.
+    const bool leftOut = HALVES && ((pix.x + pix.y) & 1u) != 0u;
+    float4 besideW = 0.0f;
+    uint   roughWord;
+    float3 curDiff;
+    [branch]
+    if (leftOut)
+    {
+        besideW   = beside_weights(int2(pix), int2(maxCoord), linearZ, cam8.xy);
+        if (someTilesOut)
+        {
+            besideW = select(beside_tile_out(int2(pix)), float4(0.0f, 0.0f, 0.0f, 0.0f), besideW);
+        }
+        roughWord = beside_word(int2(pix), besideW);
+        curDiff   = beside_light(int2(pix), besideW, expCur.x);
+    }
+    else
+    {
+        roughWord = gbufRoughTex.Load(int3(pix, 0)).x;
+        curDiff   = curDiffTex.Load(int3(pix, 0)).xyz * expCur.x;
+    }
 
     // Decode roughness and material surface class (branchless).
     uint roughBits3 = (roughWord >> 4u) & 7u;
@@ -362,15 +396,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint surfaceClass = select(isMat1, 1u,
         select(isMat2, 2u,
         select((matId3 == 3u) | ((matFlags & 64u) != 0u), 3u, 0u)));
-
-    // Reconstruct linear depth and view/world-relative position.
-    float2 ndc = float2(mad(uv.x, 2.0f, -1.0f), mad(uv.y, -2.0f, 1.0f));
-    float linearZ = cam8.x / ((cam8.y + 1.0f) - depth);
-    float3 rayDir = float3(
-        mad(cam8.z,  ndc.x, mad(cam8.w,  ndc.y, cam24.x)),
-        mad(cam24.y, ndc.x, mad(cam24.z, ndc.y, cam24.w)),
-        mad(cam40.x, ndc.x, mad(cam40.y, ndc.y, cam40.z)));
-    float3 pos = rayDir * linearZ;
 
     // Reprojected UV and gather coordinates.
     float2 prevUV = mad(mvScale, mv, uv);
@@ -568,7 +593,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
     if ((enableReproj != 0u) & !lightFound)
     {
-        diffOut = light_released(light_round(int2(pix), int2(maxCoord), surfaceClass, linearZ, cam8.xy, light_pressed(curDiff), expCur.x));
+        diffOut = light_released(light_round(int2(pix), leftOut ? int2(1, 0) : int2(0, 0), int2(maxCoord), surfaceClass, linearZ, cam8.xy, light_pressed(curDiff), expCur.x));
     }
 
     // 6. Store diffuse GI, signed linear depth, octahedral normal, and packed history metadata.
@@ -631,7 +656,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     // 7. Specular GI temporal accumulation.
     if (hasSpec)
     {
-        float3 curSpec = curSpecTex.Load(int3(pix, 0)).xyz * expCur.x;
+        float3 curSpec = leftOut ? beside_mirrored(curSpecTex, 4u, int2(pix), besideW, expCur.x, curDiff) : curSpecTex.Load(int3(pix, 0)).xyz * expCur.x;
         float3 tmSpec  = tonemap_fwd(curSpec, tonemapScale);
 
         if (blendFactor > 0.0f)
@@ -672,7 +697,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 transFinal = 0.0f;
     if (hasTrans)
     {
-        float3 transVal = curTransTex.Load(int3(pix, 0)).xyz * expCur.x;
+        float3 transVal = leftOut ? beside_mirrored(curTransTex, 8u, int2(pix), besideW, expCur.x, curDiff) : curTransTex.Load(int3(pix, 0)).xyz * expCur.x;
 
         if (blendFactor > 0.0f)
         {

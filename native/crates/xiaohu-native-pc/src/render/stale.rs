@@ -27,6 +27,20 @@ const LATELY: u32 = 600;
 const PICTURES: usize = 8;
 const WIDE: u64 = 640;
 
+/// Whether the card is full is looked at after so many frames, and it is when less than so much is left of what Windows gives us: what is made then
+/// lies outside, and Windows leaves it there (after relaymlg, GPL-3.0-or-later).
+const LOOK: u32 = 30;
+const LEFT: u64 = 256 << 20;
+/// So many bytes go beside the card at a time, and so many textures.
+const AT_A_TIME: u64 = 32 << 20;
+const FEW: usize = 16;
+
+/// `XIAOHU_NATIVE_IDLE_TARGETS_BESIDE=1` (off by default): copy idle targets into host RAM when the card is full, and bring them back on write.
+pub(super) fn idle_targets_beside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_IDLE_TARGETS_BESIDE"))
+}
+
 /// Frames since the start.
 static NOW: AtomicU32 = AtomicU32::new(0);
 
@@ -34,6 +48,22 @@ static NOW: AtomicU32 = AtomicU32::new(0);
 pub(super) fn frame() -> Option<u32> {
     let now = NOW.fetch_add(1, Relaxed) + 1;
     now.is_multiple_of(EVERY).then_some(now)
+}
+
+/// The frame's number, when it is time to look whether the card is full, and it is (gated by `XIAOHU_NATIVE_IDLE_TARGETS_BESIDE=1`).
+pub(super) fn full() -> Option<u32> {
+    if !idle_targets_beside() {
+        return None;
+    }
+    let now = NOW.load(Relaxed);
+    (now.is_multiple_of(LOOK) && super::card::memory_used().is_some_and(|card| is_full(card, super::strayed::bytes()))).then_some(now)
+}
+
+/// Whether a card with `used` of `room` bytes is full: by what Windows says is left, or because it has moved `outside` bytes out all the same. On a card of
+/// 8 GB it does so with 640 to 850 MiB left by its own word (an RTX 5060 Ti, 30 Dec 2026), and there textures lose detail from 694 on, so less than [`LEFT`]
+/// is never seen. (What counts as outside while a game starts, with much of the card free, is something else.)
+fn is_full([used, room]: [u64; 2], outside: u64) -> bool {
+    used + LEFT > room || outside >= super::strayed::WORTH_A_WORD && used > room / 4 * 3
 }
 
 /// Those that counted least and are used again, and their bytes. Windows may have put them away meanwhile, and then the card draws in ordinary memory until
@@ -72,6 +102,11 @@ pub(super) struct Used {
 impl Used {
     pub(super) fn now() -> Used {
         Used { last: AtomicU32::new(NOW.load(Relaxed)), least: AtomicBool::new(false) }
+    }
+
+    /// The same for one that takes its place, beside the card or on it again. (Beside it, it counts least until something is done with it.)
+    pub(super) fn of_another(last: u32, beside: bool) -> Used {
+        Used { last: AtomicU32::new(last), least: AtomicBool::new(beside) }
     }
 
     /// Something is written into it, or copied out of it. `true`: it counted least until now.
@@ -159,6 +194,28 @@ pub(super) fn buried(all: &[Lies], since: u32, pages: impl Fn(&Lies) -> Option<B
     }
     let gone = |l: &Lies, pages: &[u64]| !pages.is_empty() && pages.iter().all(|&page| last[page as usize] > l.last.max(since));
     all.iter().zip(&behind).map(|(l, pages)| pages.as_ref().is_some_and(|pages| gone(l, pages))).collect()
+}
+
+/// One of those that may go beside the card: its bytes, when it was last written, and how often it came back from there.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Idle {
+    pub(super) bytes: u64,
+    pub(super) last: u32,
+    pub(super) back: u32,
+}
+
+/// Which of these go beside the card now: those nobody wrote for [`OLD`], the largest first. One that came back stays twice as long each time.
+pub(super) fn go_beside(all: &[Idle], now: u32) -> Vec<usize> {
+    let mut old: Vec<usize> = (0..all.len()).filter(|&i| now.saturating_sub(all[i].last) >= OLD << all[i].back.min(8)).collect();
+    old.sort_by_key(|&i| std::cmp::Reverse(all[i].bytes));
+    let mut bytes = 0;
+    old.retain(|&i| {
+        let goes = bytes == 0 || bytes + all[i].bytes <= AT_A_TIME;
+        bytes += if goes { all[i].bytes } else { 0 };
+        goes
+    });
+    old.truncate(FEW);
+    old
 }
 
 /// These count least when the card has not enough for everybody, or as much as others that are drawn into.
@@ -297,6 +354,28 @@ mod tests {
         // The world is drawn: nobody waits.
         let mut found = [true; 4];
         assert!(leave_waiting(&mut found, &all, None).is_empty() && found == [true; 4]);
+    }
+
+    #[test]
+    fn a_card_is_full_when_windows_moves_things_out_of_it_too() {
+        const MIB: u64 = 1 << 20;
+        let full = |used: u64, room: u64, outside: u64| is_full([used * MIB, room * MIB], outside * MIB);
+        // What a player's card had before frame generation came on, and with it; one that says so itself; one at the start of the game.
+        assert_eq!([full(6_058, 6_927, 0), full(6_298, 6_937, 160), full(6_700, 6_937, 0), full(1_581, 7_123, 656)], [false, true, true, false]);
+    }
+
+    /// The card is full: the largest nobody wrote for long go beside it, no more at a time than a frame has room for, and one that came back stays longer.
+    #[test]
+    fn the_largest_old_ones_go_beside_the_card_a_few_at_a_time() {
+        const MIB: u64 = 1 << 20;
+        const NOW_IS: u32 = 40 * OLD;
+        let idle = |mib: u64, ago: u32, back: u32| Idle { bytes: mib * MIB, last: NOW_IS - ago, back };
+        let all = [idle(8, OLD, 0), idle(60, OLD - 1, 0), idle(16, 2 * OLD, 0), idle(12, OLD, 0), idle(20, OLD, 1), idle(1, 9 * OLD, 0)];
+        assert_eq!(go_beside(&all, NOW_IS), [2, 3, 5], "32 MiB at a time, and what is written or came back lately stays");
+        assert_eq!(go_beside(&[idle(20, 2 * OLD, 1), idle(20, 2 * OLD, 2), idle(20, 4 * OLD, 2)], NOW_IS), [0]);
+        assert_eq!(go_beside(&[idle(127, OLD, 0), idle(1, OLD, 0)], NOW_IS), [0], "one goes however large it is");
+        assert_eq!(go_beside(&[idle(1, OLD, 0); 40], NOW_IS).len(), 16);
+        assert!(go_beside(&all[1..2], NOW_IS).is_empty());
     }
 
     #[test]

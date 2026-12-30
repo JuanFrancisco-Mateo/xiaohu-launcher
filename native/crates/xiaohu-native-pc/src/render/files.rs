@@ -15,9 +15,20 @@
 //!
 //! The few textures the title fills itself lie in memory of its own, at an address. Their handles are ours alone ([`Files::plain`]); every time the
 //! title says that it wrote one, what lies there becomes a new texture, which takes the place of the one before ([`Plain`]).
+//!
+//! **Locks, in this order.** Every thread that writes a view needs the books, so nobody who has them does anything that may take long.
+//! 1. a slot's `Places::making` (`views.rs`), [`Files::done`], [`Files::round`]: their holders may take the books, and nobody who has the books takes them;
+//! 2. the books ([`Files::books`]);
+//! 3. what is held for some instructions, and by nobody who then takes another: [`Files::loads`], the card's jobs, `Tex::by`, the card's graves (where a
+//!    texture goes that is let go of) and the snapshots' state.
+//!
+//! Not with the books: `Tex::made` and the card's heaps and rooms (their holders are with the driver, up to a tenth of a second on a full card), calls into
+//! Windows, lines for the log, and to free what is large. What that is of is decided with the books, and done [`Behind`] them. (One exception is left: rows of
+//! nothing for levels that never came, [`Card::blank`]. No log has seen them yet.)
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::panic::Location;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
@@ -32,6 +43,7 @@ use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::handles::{self, Content, CpuImage, HANDLE, Kind, Loaded, Range};
 use super::host_cache;
 use super::lend::Ranks;
+use super::pipelines::AtWork;
 use super::promise;
 use super::slow::{self, On};
 use super::strayed::Back;
@@ -72,16 +84,53 @@ const ASIDE_MANY: usize = 64;
 /// How many bytes of textures leaving VRAM may wait in VRAM for their snapshot copy at the same time.
 const CAPTURE_PENDING_MAX: u64 = 256 << 20;
 
-/// As [`lock`]; a wait for who has it is one a long frame's line tells of.
-fn lock_timed<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+/// As [`lock`]; a wait for who has it is one a long frame's line tells of. What `stands` says before a wait comes back with how long that was.
+fn lock_watched<T, S>(m: &Mutex<T>, stands: impl FnOnce() -> S) -> (MutexGuard<'_, T>, Option<(S, Duration)>) {
     match m.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Ok(guard) => (guard, None),
+        Err(TryLockError::Poisoned(e)) => (e.into_inner(), None),
         Err(TryLockError::WouldBlock) => {
             let began = Instant::now();
+            let stands = stands();
             let guard = lock(m);
-            slow::spent(On::Books, began.elapsed());
-            guard
+            let took = began.elapsed();
+            slow::spent(On::Books, took);
+            (guard, Some((stands, took)))
+        }
+    }
+}
+
+/// Who has the books so long is told of.
+const LONG_HOLD: Duration = Duration::from_millis(1);
+
+/// The books in somebody's hands.
+struct Held<'a> {
+    books: MutexGuard<'a, Books>,
+    /// Where he took them, and since when he runs. (The latter only where long frames' lines say more: it is a call into Windows each time.)
+    line: u32,
+    since: Option<(Instant, AtWork)>,
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Books;
+    fn deref(&self) -> &Books {
+        &self.books
+    }
+}
+
+impl std::ops::DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Books {
+        &mut self.books
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if let Some((since, ran)) = &self.since
+            && let took = since.elapsed()
+            && took >= LONG_HOLD
+        {
+            slow::books_were_with(self.line, took, Some(ran.share().clamp(0.0, 100.0) as u8));
         }
     }
 }
@@ -94,6 +143,27 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(super) fn heap_mend() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_FILES_HEAP_MEND"))
+}
+
+/// Whether nobody who has the books waits for a texture that is being made, nor for the card's heaps, which are held while Windows makes a new one (up to a
+/// tenth of a second on a full card). On by itself; `XIAOHU_NATIVE_BOOKS_APART=0`: as before.
+pub(super) fn books_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("XIAOHU_NATIVE_BOOKS_APART").is_none() || xiaohu_native_core::switch::on("XIAOHU_NATIVE_BOOKS_APART"))
+}
+
+/// So many textures nobody shows are let go of at a time with [`in_portions`]: some tenths of a millisecond.
+const PORTION: usize = 256;
+/// So many records are looked at for the log with the books held once.
+const LOOKED_AT: usize = 8192;
+/// Whoever lets others at the books stands back for so long at the most.
+const STANDS_BACK: Duration = Duration::from_micros(200);
+
+/// `XIAOHU_NATIVE_BOOKS_PORTIONS=1` (off by default): where many textures nobody shows have to go at once, they go [`PORTION`] by [`PORTION`], and whoever waits
+/// for the books has them in between. (When the road is new and the card full, more than ten thousand went with the books held once.)
+fn in_portions() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_BOOKS_PORTIONS"))
 }
 
 /// `XIAOHU_NATIVE_KEPT_TIGHT=1` (off by default): cap cold unshown textures at 256 MiB on tight card budgets (< 9 GiB, covering 8 GB cards
@@ -298,7 +368,7 @@ impl Landed {
 }
 
 /// What a texture is called in the game's files, and its first level: the same name is the same picture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Name {
     pub(super) path: u32,
     pub(super) index: u32,
@@ -347,7 +417,8 @@ fn host_ttl_secs() -> u64 {
 
 /// Whole textures evicted from the card and kept in GPU-visible system memory, so a later request comes back by a copy queue read.
 struct HostCache {
-    entries: HashMap<(Name, Key), HostEntry>,
+    /// (A tree, as [`Store::named`].)
+    entries: BTreeMap<(Name, Key), HostEntry>,
     /// Ordered by the time of eviction (or last refresh) and then insertion order: the order in which entries expire.
     lru: BTreeMap<(u64, u64), (Name, Key)>,
     since: u64,
@@ -366,7 +437,7 @@ struct HostCache {
     expired: u64,
     expired_bytes: u64,
     expired_asked: u64,
-    expired_keys: HashSet<(Name, Key)>,
+    expired_keys: BTreeSet<(Name, Key)>,
     skipped: u64,
     skipped_no_pressure: u64,
     failed: u64,
@@ -390,7 +461,7 @@ struct HostEntry {
 impl Default for HostCache {
     fn default() -> HostCache {
         HostCache {
-            entries: HashMap::new(),
+            entries: BTreeMap::new(),
             lru: BTreeMap::new(),
             since: 0,
             bytes: 0,
@@ -404,7 +475,7 @@ impl Default for HostCache {
             expired: 0,
             expired_bytes: 0,
             expired_asked: 0,
-            expired_keys: HashSet::new(),
+            expired_keys: BTreeSet::new(),
             skipped: 0,
             skipped_no_pressure: 0,
             failed: 0,
@@ -668,7 +739,9 @@ impl HostCache {
 /// Every whole texture of a name.
 #[derive(Default)]
 struct Store {
-    named: HashMap<Name, Stored>,
+    /// (A tree: a hash map with tens of thousands of these, a hundred bytes each, is now and then made anew as a whole, twice as large or to get rid of what
+    /// was taken out, and whoever puts the one in that is too many does it with the books held. Here nobody ever does more than another.)
+    named: BTreeMap<Name, Stored>,
     /// Those nobody has, the one that was let go first in front.
     kept: BTreeMap<u64, Name>,
     kept_bytes: u64,
@@ -748,8 +821,14 @@ impl Store {
 
     /// Lets go of those nobody has, but for so many bytes. The textures that left VRAM.
     fn trim(&mut self, bytes: u64) -> Vec<(Name, Key, Arc<Tex>)> {
+        self.trim_some(bytes, usize::MAX)
+    }
+
+    /// The same for `most` of them. (With fewer than that there are no more to go.)
+    fn trim_some(&mut self, bytes: u64, most: usize) -> Vec<(Name, Key, Arc<Tex>)> {
         let mut gone = Vec::new();
         while self.kept_bytes > bytes
+            && gone.len() < most
             && let Some((_, name)) = self.kept.pop_first()
         {
             if let Some(s) = self.named.remove(&name) {
@@ -904,6 +983,15 @@ impl Record {
         self.flying > 0 && (self.own.is_some() || finer(words, tex))
     }
 
+    /// What there is to show just now with these words: the texture and whether what the view is meant for is still on its way.
+    fn now(&self, words: Option<&[u32; 10]>) -> Result<(Arc<Tex>, bool), Seen> {
+        match &self.shown {
+            Some(t) => Ok((t.clone(), self.coming(words, t))),
+            None if self.flying > 0 => Err(Seen::Coming),
+            None => Err(Seen::Nothing),
+        }
+    }
+
     fn mips(&self) -> u32 {
         self.layout.as_ref().map_or(0, |l| l.desc.mips)
     }
@@ -990,6 +1078,22 @@ impl Books {
     }
 }
 
+/// What follows from what was decided with the books, for when they are free again ([`Files::behind`]).
+#[derive(Default)]
+struct Behind {
+    /// Jobs were put into the card's queue: who sends them is woken. (To wake somebody is a call into Windows, which may let him run at once in the place of
+    /// the one who wakes him: with the books, everybody stood then.)
+    sent: bool,
+    /// So many textures wait for a thread to lay them out.
+    loads: usize,
+    /// For [`Files::odd`].
+    odd: Vec<(&'static str, String)>,
+    /// What is let go of.
+    textures: Vec<Arc<Tex>>,
+    rows: Vec<Upload>,
+    snapshots: Vec<Arc<HostSnapshot>>,
+}
+
 /// A texture that waits for a thread to lay it out.
 struct Load {
     handle: u64,
@@ -1054,6 +1158,10 @@ struct Counts {
 pub(crate) struct Files {
     card: Arc<Card>,
     books: Mutex<Books>,
+    /// The line where whoever has the books, or had them last, took them.
+    holder: AtomicU32,
+    /// How many wait for them.
+    standing: AtomicU32,
     /// Reads whose bytes are not all there, by the address of their memory; how many.
     buffers: RwLock<BTreeMap<usize, Arc<Buffer>>>,
     reading: AtomicUsize,
@@ -1072,6 +1180,8 @@ pub(crate) struct Files {
     round: Mutex<(Instant, usize)>,
     frame: AtomicU64,
     host_limit: AtomicU64,
+    /// When the eased RAM texture cache limit last stepped down ([`host_cache::eased`]).
+    host_fell: Mutex<Instant>,
     /// Free bytes wanted while generated pictures wait to come back (0: usual reserve).
     want_free: AtomicU64,
     counts: Counts,
@@ -1190,6 +1300,8 @@ impl Files {
         Ok(Arc::new(Files {
             card,
             books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store, leaving: VecDeque::new() }),
+            holder: AtomicU32::new(0),
+            standing: AtomicU32::new(0),
             buffers: RwLock::default(),
             reading: AtomicUsize::new(0),
             blocks: Arc::default(),
@@ -1203,6 +1315,7 @@ impl Files {
             round: Mutex::new((Instant::now(), 0)),
             frame: AtomicU64::new(0),
             host_limit: AtomicU64::new(host_limit),
+            host_fell: Mutex::new(Instant::now()),
             want_free: AtomicU64::new(0),
             counts: Counts::default(),
             odd: Mutex::default(),
@@ -1215,13 +1328,13 @@ impl Files {
         self.counts.capturing.fetch_sub(1, Relaxed);
         self.counts.capture_bytes.fetch_sub(held, Relaxed);
         if let Some(snap) = done.snap {
-            let mut released = Vec::new();
+            let (mut released, mut late) = (Vec::new(), None);
             let mut books = self.books();
             let tick = books.store.host.tick();
             if tick.saturating_sub(done.tick) >= host_ttl_secs() {
                 books.store.host.skip();
                 books.store.host.publish();
-                drop(snap);
+                late = Some(snap);
             } else {
                 books.store.host.insert(done.name, done.key, snap, done.tick, &mut released);
                 if books.store.named.get(&done.name).is_some_and(|s| s.key == done.key) {
@@ -1229,7 +1342,7 @@ impl Files {
                 }
             }
             drop(books);
-            drop(released);
+            drop((released, late));
         } else {
             self.counts.host_errors.fetch_add(1, Relaxed);
             host_cache::failed();
@@ -1247,8 +1360,57 @@ impl Files {
         let _ = self.tell.set(who);
     }
 
-    fn books(&self) -> MutexGuard<'_, Books> {
-        lock_timed(&self.books)
+    /// The books. (Whoever waits for them blames who has them as he begins to: if they go through several hands meanwhile, the first of those.)
+    #[track_caller]
+    fn books(&self) -> Held<'_> {
+        let line = Location::caller().line();
+        let (books, waited) = lock_watched(&self.books, || {
+            self.standing.fetch_add(1, Relaxed);
+            self.holder.load(Relaxed)
+        });
+        self.holder.store(line, Relaxed);
+        if let Some((with, took)) = waited {
+            self.standing.fetch_sub(1, Relaxed);
+            if took >= LONG_HOLD {
+                slow::books_were_with(with, took, None);
+            }
+        }
+        Held { books, line, since: slow::more().then(|| (Instant::now(), AtWork::now())) }
+    }
+
+    /// Whoever waits for the books has them before the calling thread asks again. (Windows gives a lock to whoever comes first, and that is mostly the one who
+    /// had it a moment ago: those who wait have to wake up.)
+    fn lets_in(&self) {
+        let began = Instant::now();
+        while self.standing.load(Relaxed) > 0 && began.elapsed() < STANDS_BACK {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Shows every record there is to `look`, for the log: `part` of them at a time, and whoever waits for the books has them in between. (There are thirty to
+    /// forty thousand, each in a place of its own: to look at all of them at once held everybody up for milliseconds. The one who looks draws, too: with
+    /// [`LOOKED_AT`] he stands back five times or so, a millisecond in all at the most.)
+    fn each(&self, part: usize, mut look: impl FnMut(&Record)) {
+        let mut from = 0;
+        loop {
+            let books = self.books();
+            books.all.iter().skip(from).take(part).filter_map(|(_, r)| r.as_deref()).for_each(&mut look);
+            from += part;
+            if from >= books.all.len() {
+                return;
+            }
+            drop(books);
+            self.lets_in();
+        }
+    }
+
+    /// Does what was left for when the books are free. (They are: this is never called with them.)
+    fn behind(&self, b: Behind) {
+        if b.sent {
+            self.card.wake();
+        }
+        (0..b.loads).for_each(|_| self.loads.1.notify_one());
+        b.odd.into_iter().for_each(|(what, whole)| self.odd(what, || whole));
     }
 
     /// Counts something that should not be, and says the first of its kind whole.
@@ -1323,16 +1485,16 @@ impl Files {
     }
 
     /// Completes what is complete, in the order it was asked for.
-    fn advance(&self, books: &mut Books, handle: u64) {
+    fn advance(&self, books: &mut Books, handle: u64, behind: &mut Behind) {
         let Books { all, store, .. } = books;
         let Some(r) = record(all, handle) else { return };
         while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
             let c = r.changes.pop_front().expect("just seen");
-            self.complete(store, handle, r, c);
+            self.complete(store, handle, r, c, behind);
         }
     }
 
-    fn complete(&self, store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+    fn complete(&self, store: &mut Store, handle: u64, r: &mut Record, c: Change, behind: &mut Behind) {
         let (Some(l), Some(tex)) = (r.layout.clone(), c.tex) else { return };
         let since = c.since.unwrap_or_else(Instant::now);
         let host = c.host;
@@ -1343,11 +1505,8 @@ impl Files {
                 Err(why) => {
                     self.counts.host_errors.fetch_add(1, Relaxed);
                     host_cache::failed();
-                    self.odd("a kept texture that could not be filled again", || why);
-                    if let Some(n) = c.name {
-                        let gone = store.host.remove((n, r.key));
-                        drop(gone);
-                    }
+                    behind.odd.push(("a kept texture that could not be filled again", why));
+                    behind.snapshots.extend(c.name.and_then(|n| store.host.remove((n, r.key))));
                     let slices = tiles::slices(&l);
                     let missing: Vec<(u32, u32)> = (c.first..l.desc.mips).flat_map(|level| (0..slices).map(move |s| (level, s))).collect();
                     let rows = self.card.blank(&tex, &l, &missing);
@@ -1367,16 +1526,20 @@ impl Files {
                     store.host.found(n, &r.key, host_bytes);
                 }
             }
+            behind.snapshots.push(host);
             r.flying += 1;
-            self.card.send(Job { handle, into: tex.clone(), uploads, kept: None, since });
+            self.card.queue(Job { handle, into: tex.clone(), uploads, kept: None, since });
+            behind.sent = true;
             if tex.failed() && r.loaded.is_none() {
                 // (It only tells those that wait. No levels are put together from it later: what was there before stays the latest. A loaded one has no other.)
                 self.counts.refused.fetch_add(1, Relaxed);
                 return;
             }
-            if let (Some(n), Some(old)) = (r.name.take(), r.latest.take()) {
-                store.leave(n, &old);
+            let old = r.latest.take();
+            if let (Some(n), Some(old)) = (r.name.take(), &old) {
+                store.leave(n, old);
             }
+            behind.textures.extend(old);
             (r.latest, r.name, r.whole) = (Some(tex), name, restored);
             return;
         }
@@ -1397,11 +1560,12 @@ impl Files {
             let lacks = c.new.1 < mips && before.is_none_or(|first| first > c.new.1);
             let nothing = !shrinks && !c.done.iter().any(|&(level, _)| (c.new.0..c.new.1).contains(&level));
             if shrinks && before == Some(c.first) {
-                return;
+                return behind.rows.append(&mut uploads);
             }
             if lacks || nothing || c.first >= mips {
                 self.counts.refused.fetch_add(1, Relaxed);
-                return self.odd("levels that came to nothing", || format!("{handle:#x} from {} on, new {:?}, it has {before:?} of {mips}", c.first, c.new));
+                behind.rows.append(&mut uploads);
+                return behind.odd.push(("levels that came to nothing", format!("{handle:#x} from {} on, new {:?}, it has {before:?} of {mips}", c.first, c.new)));
             }
             let pieces = |levels: &mut dyn Iterator<Item = u32>| -> Vec<(u32, u32)> { levels.flat_map(|level| (0..slices).map(move |s| (level, s))).collect() };
             let is_new = |level: &u32| (c.new.0..c.new.1).contains(level);
@@ -1426,11 +1590,14 @@ impl Files {
                 // (What is whole is not given up for something that is not.)
                 if volume || r.whole {
                     self.counts.refused.fetch_add(1, Relaxed);
-                    return self.odd("levels with pieces missing", || format!("{handle:#x} from {} on, new {:?}: {:?}", c.first, c.new, &missing[..missing.len().min(4)]));
+                    behind.rows.append(&mut uploads);
+                    let what = format!("{handle:#x} from {} on, new {:?}: {:?}", c.first, c.new, &missing[..missing.len().min(4)]);
+                    return behind.odd.push(("levels with pieces missing", what));
                 }
                 let Some(rows) = self.card.blank(&tex, &l, &missing) else {
                     self.counts.refused.fetch_add(1, Relaxed);
-                    return self.odd("no room for what stands for levels that are missing", || format!("{handle:#x} from {} on", c.first));
+                    behind.rows.append(&mut uploads);
+                    return behind.odd.push(("no room for what stands for levels that are missing", format!("{handle:#x} from {} on", c.first)));
                 };
                 self.counts.patched.fetch_add(1, Relaxed);
                 uploads.push(rows);
@@ -1438,10 +1605,13 @@ impl Files {
             name = name.filter(|&n| whole && store.enter(n, r.key, &tex));
         }
         r.flying += 1;
-        self.card.send(Job { handle, into: tex.clone(), uploads, kept, since });
-        if let (Some(n), Some(old)) = (r.name.take(), r.latest.take()) {
-            store.leave(n, &old);
+        self.card.queue(Job { handle, into: tex.clone(), uploads, kept, since });
+        behind.sent = true;
+        let old = r.latest.take();
+        if let (Some(n), Some(old)) = (r.name.take(), &old) {
+            store.leave(n, old);
         }
+        behind.textures.extend(old);
         (r.latest, r.name, r.whole) = (Some(tex), name, whole);
     }
 
@@ -1503,7 +1673,10 @@ impl Files {
                 _ => {
                     // (There is nothing to lay out: the change goes on without it.)
                     c.open -= 1;
-                    return self.advance(&mut books, b.handle);
+                    let mut behind = Behind::default();
+                    self.advance(&mut books, b.handle, &mut behind);
+                    drop(books);
+                    return self.behind(behind);
                 }
             }
         };
@@ -1530,9 +1703,15 @@ impl Files {
         let Some(r) = books.get(b.handle) else { return };
         r.plain.extend(slices);
         if plain && r.image.is_none() && r.plain.len() as u32 >= tiles::slices(&layout) {
-            let bytes: Vec<u8> = std::mem::take(&mut r.plain).into_values().flatten().collect();
-            r.image = Some(picture(&layout, 0, bytes));
+            // (Megabytes, put together while nobody waits for them: the change stays open until they are there, so nobody asks for them yet.)
+            let all: Vec<Vec<u8>> = std::mem::take(&mut r.plain).into_values().collect();
+            drop(books);
+            let image = picture(&layout, 0, all.concat());
+            books = self.books();
+            let Some(r) = books.get(b.handle) else { return };
+            r.image = Some(image);
         }
+        let Some(r) = books.get(b.handle) else { return };
         let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
         if let Some((upload, done)) = laid {
             c.uploads.push(upload);
@@ -1542,7 +1721,10 @@ impl Files {
             c.new = new;
         }
         c.open -= 1;
-        self.advance(&mut books, b.handle);
+        let mut behind = Behind::default();
+        self.advance(&mut books, b.handle, &mut behind);
+        drop(books);
+        self.behind(behind);
     }
 
     /// Lays a loaded texture out and sends it to the card.
@@ -1580,6 +1762,7 @@ impl Files {
     pub(crate) fn plain(&self, address: u64, desc: &[u32; 14]) -> Option<u64> {
         let key = tiles::key(desc);
         let layout = self.layout(&key).filter(|_| address != 0)?;
+        let mut behind = Behind::default();
         let mut books = self.books();
         let handle = match books.plain.get(&(address, key)) {
             Some(&handle) => handle,
@@ -1595,8 +1778,10 @@ impl Files {
         let p = r.own.as_mut()?;
         p.alone = None;
         if std::mem::take(&mut p.left) {
-            self.read_again(handle, r);
+            self.read_again(handle, r, &mut behind);
         }
+        drop(books);
+        self.behind(behind);
         Some(handle)
     }
 
@@ -1607,7 +1792,7 @@ impl Files {
 
     /// What lies in the title's memory now is on its way to the card: at once, or behind the one that is. (One nobody has begun to read yet takes
     /// it along: whoever waits for the last write waits for one less then.)
-    fn read_again(&self, handle: u64, r: &mut Record) {
+    fn read_again(&self, handle: u64, r: &mut Record, behind: &mut Behind) {
         let (Some(p), Some(layout)) = (&mut r.own, &r.layout) else { return };
         p.again = r.flying > 0 && p.begun;
         if r.flying > 0 {
@@ -1616,7 +1801,7 @@ impl Files {
         (r.flying, p.begun) = (1, false);
         let load = Load { handle, tex: Tex::new(&self.card, &r.key, layout, 0), layout: layout.clone(), bytes: Bytes::At(p.address) };
         lock(&self.loads.0).push_back(load);
-        self.loads.1.notify_one();
+        behind.loads += 1;
     }
 
     /// Lays out what lies in the title's memory, if it is not what is shown already.
@@ -1656,6 +1841,8 @@ impl Files {
         let who = self.tell.get().and_then(Weak::upgrade);
         let now = self.frame.load(Relaxed);
         let mut looks = Vec::new();
+        // (Let go of behind the books.)
+        let mut gone = Vec::new();
         {
             let mut round = lock(&self.round);
             let mut books = self.books();
@@ -1671,7 +1858,7 @@ impl Files {
                 if r.slots.is_empty() {
                     if now >= *p.alone.get_or_insert(now) + ALONE && r.flying == 0 {
                         self.counts.alone.fetch_add(1, Relaxed);
-                        books.remove(handle, now);
+                        gone.extend(books.remove(handle, now));
                     }
                     continue;
                 }
@@ -1684,6 +1871,7 @@ impl Files {
             }
             round.0 = Instant::now();
         }
+        drop(gone);
         for (handle, address, bytes) in looks {
             let Some(sum) = with_copy(address, bytes, |copy| copy.map(|c| c.0)) else { continue };
             let mut books = self.books();
@@ -1694,8 +1882,10 @@ impl Files {
             } else if p.seen.replace(sum) == Some(sum) {
                 self.counts.unsaid.fetch_add(1, Relaxed);
                 let what = format!("{address:#x}: {:?}", r.layout.as_ref().map(|l| l.desc));
-                self.read_again(handle, r);
+                let mut behind = Behind::default();
+                self.read_again(handle, r, &mut behind);
                 drop(books);
+                self.behind(behind);
                 self.odd("a texture in memory the title wrote without a word", || what);
             }
         }
@@ -1780,6 +1970,7 @@ impl Files {
 
     /// What was on its way to a handle is there, or came to nothing.
     fn arrive(&self, handle: u64, tex: Option<&Arc<Tex>>) {
+        let mut behind = Behind::default();
         let told = {
             let mut books = self.books();
             if let Some(tex) = tex {
@@ -1796,15 +1987,16 @@ impl Files {
                 r.flying -= 1;
                 r.came = r.came.wrapping_add(1);
                 if tex.is_some() {
-                    r.shown = tex.cloned();
+                    behind.textures.extend(std::mem::replace(&mut r.shown, tex.cloned()));
                 }
                 if r.own.as_ref().is_some_and(|p| p.again) {
-                    self.read_again(handle, r);
+                    self.read_again(handle, r, &mut behind);
                 }
                 // (A slot whose handle never had anything keeps what it showed before.)
                 if r.shown.is_some() || r.own.is_some() { r.asks() } else { Vec::new() }
             })
         };
+        self.behind(behind);
         self.tell(handle, told);
         *lock(&self.done.0) += 1;
         self.done.1.notify_all();
@@ -1930,6 +2122,24 @@ impl Files {
         let (beside, _) = self.card.memory_beside();
         let pool_used = self.card.snapshot_stats().0;
         let allowed = HostCache::allowed_bytes(pool_used);
+        // (Where Windows hardly promises any more memory, all of it goes at once: the next one who asks would get none, and the game ends.)
+        let allowed = if host_cache::eased_on() && !host_cache::off() && !super::promise::is_in_doubt() {
+            const HOST_EASE_EVERY: Duration = Duration::from_millis(25);
+            let mut fell = lock(&self.host_fell);
+            // (Nobody comes here every 25 ms, but some four times a second: as many steps as there was time for, a second's at the most.)
+            let steps = (fell.elapsed().as_millis() / HOST_EASE_EVERY.as_millis()).min(40);
+            let before = self.host_limit.load(Relaxed);
+            let (mut next, _) = host_cache::eased(before, allowed, pool_used, false);
+            for _ in 0..steps {
+                next = host_cache::eased(next, allowed, pool_used, true).0;
+            }
+            if steps > 0 {
+                *fell = Instant::now();
+            }
+            next
+        } else {
+            allowed
+        };
         self.host_limit.store(allowed, Relaxed);
         self.card.snapshot_set_limit(allowed);
         let mut released = Vec::new();
@@ -1962,10 +2172,26 @@ impl Files {
         } else {
             (most, pressure)
         };
-        let evicted = books.store.trim(most);
-        self.counts.trimmed.fetch_add(evicted.len() as u64, Relaxed);
-        let gave = kept - books.store.kept_bytes;
-        let asides = self.take_evicted(&mut books, evicted, allowed, pressure, &mut released);
+        let portion = if in_portions() { PORTION } else { usize::MAX };
+        // (No more than there were: others may let go of some meanwhile, and those are the next round's.)
+        let mut left = books.store.kept.len();
+        let (mut gave, mut asides) = (0, Vec::new());
+        loop {
+            let before = books.store.kept_bytes;
+            let evicted = books.store.trim_some(most, portion);
+            let many = evicted.len();
+            self.counts.trimmed.fetch_add(many as u64, Relaxed);
+            gave += before - books.store.kept_bytes;
+            asides.append(&mut self.take_evicted(&mut books, evicted, allowed, pressure, &mut released));
+            left = left.saturating_sub(many);
+            if many < portion || left == 0 {
+                break;
+            }
+            drop(books);
+            released.clear();
+            self.lets_in();
+            books = self.books();
+        }
         books.store.host.publish();
         drop(books);
         drop(released);
@@ -2063,6 +2289,7 @@ impl Files {
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_micros(200)),
             }
         };
+        self.holder.store(line!(), Relaxed);
         let kept = books.store.kept_bytes;
         let gone = books.store.trim(0);
         gone.iter().for_each(|(name, key, _)| books.store.host.clear_resident(*name, key));
@@ -2117,9 +2344,10 @@ impl Files {
 
     // ---- Views.
 
-    /// The view of a handle is written into a slot in this turn: what there is to show, and it is told of everything that comes.
+    /// The view of a handle is written into a slot in this turn: what there is to show, and it is told of everything that comes. (With the books taken once: a
+    /// cut writes thousands of views.)
     pub(crate) fn view(&self, handle: u64, slot: u32, turn: u32, words: Option<&[u32; 10]>) -> Seen {
-        {
+        let now = {
             let mut books = self.books();
             let Some(r) = books.get(handle) else {
                 drop(books);
@@ -2133,38 +2361,32 @@ impl Files {
                 r.look_at = (2 * r.slots.len()).max(64);
             }
             r.slots.insert(slot, (turn, words.copied()));
-        }
-        self.seen(handle, words)
+            r.now(words)
+        };
+        Self::says(now, words)
     }
 
     /// What there is to show of a handle just now with these words.
     fn seen(&self, handle: u64, words: Option<&[u32; 10]>) -> Seen {
-        let (tex, coming) = {
-            let mut books = self.books();
-            match books.get(handle) {
-                Some(r) => match &r.shown {
-                    Some(t) => (t.clone(), r.coming(words, t)),
-                    None if r.flying > 0 => return Seen::Coming,
-                    None => return Seen::Nothing,
-                },
-                None => return Seen::Nothing,
-            }
-        };
-        Seen::Here { what: shown(&tex, words), coming }
+        let now = self.books().get(handle).map_or(Err(Seen::Nothing), |r| r.now(words));
+        Self::says(now, words)
+    }
+
+    /// The same as whoever asked wants it. (Without the books: the texture is asked where it lies, and may be being made.)
+    fn says(now: Result<(Arc<Tex>, bool), Seen>, words: Option<&[u32; 10]>) -> Seen {
+        now.map_or_else(|seen| seen, |(tex, coming)| Seen::Here { what: shown(&tex, words), coming })
     }
 
     /// What the books say of the textures a slot shows, for the log.
     pub(crate) fn said_of(&self, slot: u32) -> String {
-        let books = self.books();
-        let of = books.all.iter().filter_map(|(_, r)| r.as_deref()).filter_map(|r| r.slots.get(&slot).map(|s| (r, s.0)));
-        let all: Vec<String> = of
-            .map(|(r, turn)| {
-                let own = r.own.as_ref().map(|p| format!(", the title's own at {:#x} (again: {}, left: {})", p.address, p.again, p.left));
-                let shown = r.shown.as_ref().map(|t| t.held);
-                let (what, open) = (&r.key[2..10], r.changes.iter().map(|c| (c.first, c.open, c.issued)).collect::<Vec<_>>());
-                format!("turn {turn}, {what:?} shown from {shown:?}, {} on their way, {} came, changes {open:?}{}", r.flying, r.came, own.unwrap_or_default())
-            })
-            .collect();
+        let mut all: Vec<String> = Vec::new();
+        self.each(LOOKED_AT, |r| {
+            let Some(&(turn, _)) = r.slots.get(&slot) else { return };
+            let own = r.own.as_ref().map(|p| format!(", the title's own at {:#x} (again: {}, left: {})", p.address, p.again, p.left));
+            let shown = r.shown.as_ref().map(|t| t.held);
+            let (what, open) = (&r.key[2..10], r.changes.iter().map(|c| (c.first, c.open, c.issued)).collect::<Vec<_>>());
+            all.push(format!("turn {turn}, {what:?} shown from {shown:?}, {} on their way, {} came, changes {open:?}{}", r.flying, r.came, own.unwrap_or_default()));
+        });
         if all.is_empty() { "of nobody's".into() } else { all.join("; ") }
     }
 
@@ -2245,13 +2467,15 @@ impl Files {
         }
     }
 
-    /// A loaded texture nothing of the title's names any more goes.
-    fn unnamed(&self, books: &mut Books, handle: u64) {
+    /// A loaded texture nothing of the title's names any more goes. (Whoever asks lets go of what comes back behind the books.)
+    #[must_use]
+    fn unnamed(&self, books: &mut Books, handle: u64) -> Option<Box<Record>> {
         let over = books.get(handle).and_then(|r| r.loaded.as_ref()).is_some_and(|l| l.told && !l.named && l.objects == 0);
-        if over {
-            self.counts.released.fetch_add(1, Relaxed);
-            books.remove(handle, self.frame.load(Relaxed));
+        if !over {
+            return None;
         }
+        self.counts.released.fetch_add(1, Relaxed);
+        books.remove(handle, self.frame.load(Relaxed))
     }
 
     /// See [`Card::heap_there`].
@@ -2262,11 +2486,11 @@ impl Files {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let (there, slots, flying, open, kept, kept_bytes, plain, host) = {
+        let (mut there, mut slots, mut flying, mut open) = (0, 0, 0, 0);
+        self.each(LOOKED_AT, |r| (there, slots, flying, open) = (there + 1, slots + r.slots.len(), flying + r.flying, open + r.changes.len()));
+        let (kept, kept_bytes, plain, host) = {
             let b = self.books();
-            let all = b.all.iter().filter_map(|(_, r)| r.as_ref());
-            let (there, slots, flying, open) = all.fold((0, 0, 0, 0), |(t, s, f, o), r| (t + 1, s + r.slots.len(), f + r.flying, o + r.changes.len()));
-            (there, slots, flying, open, b.store.kept.len(), b.store.kept_bytes, b.plain.len(), b.store.host.line())
+            (b.store.kept.len(), b.store.kept_bytes, b.plain.len(), b.store.host.line())
         };
         let host_restores = n(&c.host_restores);
         let host_errors = n(&c.host_errors);
@@ -2395,7 +2619,10 @@ impl Files {
                 return self.stale("the end of its reads", handle);
             }
         }
-        self.advance(&mut books, handle);
+        let mut behind = Behind::default();
+        self.advance(&mut books, handle, &mut behind);
+        drop(books);
+        self.behind(behind);
     }
 
     pub(super) fn reads_pending(&self, handle: u64) -> bool {
@@ -2457,7 +2684,9 @@ impl Files {
         let mut books = self.books();
         if let Some(l) = books.get(handle).and_then(|r| r.loaded.as_mut()) {
             (l.named, l.told) = (names, true);
-            self.unnamed(&mut books, handle);
+            let gone = self.unnamed(&mut books, handle);
+            drop(books);
+            drop(gone);
         }
     }
 
@@ -2497,7 +2726,9 @@ impl Files {
         // (Whatever is in its gaps says nothing. How it lies in memory is left out where the title's own function made the description.)
         let same = (0..desc.len()).all(|i| matches!(i, 1 | 13) || desc[i] == r.key[i] || i == 11 && desc[i] == 0);
         if r.latest.is_none() || !same {
-            self.odd("an object that is not like its texture", || format!("{handle:#x}: {desc:x?}, not {:x?}", r.key));
+            let key = r.key;
+            drop(books);
+            self.odd("an object that is not like its texture", || format!("{handle:#x}: {desc:x?}, not {key:x?}"));
             return Asked::Refused;
         }
         l.objects += 1;
@@ -2510,13 +2741,15 @@ impl Files {
         let mut books = self.books();
         if let Some(l) = books.get(handle).and_then(|r| r.loaded.as_mut()) {
             l.objects = l.objects.saturating_sub(1);
-            self.unnamed(&mut books, handle);
+            let gone = self.unnamed(&mut books, handle);
+            drop(books);
+            drop(gone);
         }
     }
 
     /// The title made one whose memory of its own begins at `address`, or has written all it wanted into the textures there.
     pub(super) fn memory_written(&self, address: u64) {
-        let mut told = Vec::new();
+        let (mut told, mut behind) = (Vec::new(), Behind::default());
         {
             let mut books = self.books();
             let all: Vec<u64> = books.plain.range((address, [0; 14])..=(address, [u32::MAX; 14])).map(|(_, &h)| h).collect();
@@ -2525,10 +2758,11 @@ impl Files {
                 let Some(p) = r.own.as_mut() else { continue };
                 self.counts.written.fetch_add(1, Relaxed);
                 p.left = false;
-                self.read_again(handle, r);
+                self.read_again(handle, r, &mut behind);
                 told.extend(r.slots.iter().map(|(&slot, &(turn, _))| (handle, slot, turn)));
             }
         }
+        self.behind(behind);
         if let Some(who) = self.tell.get().and_then(Weak::upgrade) {
             for (handle, slot, turn) in told {
                 who.awaited(slot, turn, &|| self.books().get(handle).is_some_and(|r| r.flying > 0));

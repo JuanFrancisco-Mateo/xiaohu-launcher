@@ -25,8 +25,14 @@ impl Line {
     fn read(text: &str) -> Self {
         let words: Vec<&str> = text.split_whitespace().collect();
         let [group, name, zero, built @ ..] = &words[..] else { panic!("programs.txt: `{text}`") };
-        assert!(["ground", "boned", "leaves", "rays", "fog", "light", "surface", "rest", "base", "same"].contains(group), "programs.txt: `{text}`");
-        assert!(built.iter().all(|b| ["chain", "halves", "words", "wide"].contains(b)), "programs.txt: `{text}`");
+        assert!(["ground", "boned", "leaves", "rays", "hidden", "fog", "light", "surface", "rest", "base", "same"].contains(group), "programs.txt: `{text}`");
+        assert!(built.iter().all(|b| ["chain", "halves", "words", "near", "vote", "fewer", "wide"].contains(b)), "programs.txt: `{text}`");
+        // (What one of these asks for stands in the place of the host's nought, of which there is one. The vote and the leaves share a word, and the leaves'
+        // shorter chain knows of the leaves alone.)
+        let has = |what: &str| built.contains(&what);
+        assert!(!(has("near") || has("vote") || has("fewer")) || zero.parse::<u32>().is_ok(), "programs.txt: `{text}`");
+        assert!(!(has("near") && (has("vote") || has("fewer"))), "programs.txt: `{text}`");
+        assert!(!(has("chain") && (has("near") || has("vote"))), "programs.txt: `{text}`");
         let like = zero.strip_prefix('=').map(str::to_owned);
         assert_eq!(like.is_some(), ["light", "surface"].contains(group), "programs.txt: `{text}`");
         assert!(like.as_ref().is_none_or(|l| l.len() == 16 && built.is_empty()), "programs.txt: `{text}`");
@@ -37,6 +43,23 @@ impl Line {
         self.built.iter().any(|b| b == what)
     }
 
+    /// The words that have the source ask for something in the place of the host's nought. (A pixel program asks for nothing itself: it takes what a mesh
+    /// program that does hands it.)
+    fn asks(&self) -> Vec<&'static str> {
+        let all = [("near", "XIAOHU_PLANTS_NEAR"), ("vote", "XIAOHU_GROUP_VOTE"), ("fewer", "XIAOHU_FAR_LEAVES")];
+        all.into_iter().filter(|(what, _)| self.has(what)).map(|(_, define)| define).collect()
+    }
+
+    /// How often all of it is built, with what the source then asks for and with what stands behind the names of the files: once, and a program that can
+    /// ask for something once more, for those who want that. So everybody else runs the one that does not ask.
+    fn builds(&self) -> Vec<(Vec<&'static str>, &'static str)> {
+        let mut builds = vec![(Vec::new(), "")];
+        if !self.asks().is_empty() {
+            builds.push((self.asks(), ".asks"));
+        }
+        builds
+    }
+
     /// Whether its source is of `shaders/nvidia`.
     fn is_ours(&self) -> bool {
         !["base", "same"].contains(&&*self.group)
@@ -44,7 +67,7 @@ impl Line {
 
     /// Whether it stands in the place of the translation as it is.
     fn stands(&self) -> bool {
-        ["ground", "boned", "leaves", "rays", "fog", "light", "surface"].contains(&&*self.group)
+        ["ground", "boned", "leaves", "rays", "hidden", "fog", "light", "surface"].contains(&&*self.group)
     }
 }
 
@@ -106,11 +129,13 @@ pub fn make(dxc: &Path, base: &Path) {
                     Err(why) => return failed.lock().unwrap().push(why),
                 };
                 while let Some(line) = lines.get(next.fetch_add(1, Relaxed)) {
-                    let one = || -> Result<(), String> {
+                    let one = |(asks, beside): (Vec<&'static str>, &'static str)| -> Result<(), String> {
                         let mut usual = base.join(format!("{}.dxil", line.name));
+                        let at = |form: &str| at(line, &format!("{beside}{form}"));
                         if line.is_ours() {
-                            usual = at(line, "");
-                            compile(dxc, &folder, &line.name, if line.has("chain") { &["XIAOHU_SHORT_CHAIN"] } else { &[] }, &usual)?;
+                            usual = at("");
+                            let chain: &[&str] = if line.has("chain") { &["XIAOHU_SHORT_CHAIN"] } else { &[] };
+                            compile(dxc, &folder, &line.name, &[chain, &asks[..]].concat(), &usual)?;
                         }
                         let pair = match (line.has("halves"), line.has("words")) {
                             (true, _) if line.has("chain") => Some("XIAOHU_SHORT_PAIR"),
@@ -119,17 +144,17 @@ pub fn make(dxc: &Path, base: &Path) {
                             _ => None,
                         };
                         if let Some(define) = pair {
-                            compile(dxc, &folder, &line.name, &[define], &at(line, ".pair"))?;
+                            compile(dxc, &folder, &line.name, &[&[define][..], &asks[..]].concat(), &at(".pair"))?;
                         }
                         if line.has("wide") {
-                            widen(dxc, &tools, &usual, &at(line, ".wide"))?;
+                            widen(dxc, &tools, &usual, &at(".wide"))?;
                             if pair.is_some() {
-                                widen(dxc, &tools, &at(line, ".pair"), &at(line, ".pair-wide"))?;
+                                widen(dxc, &tools, &at(".pair"), &at(".pair-wide"))?;
                             }
                         }
                         Ok(())
                     };
-                    if let Err(why) = one() {
+                    if let Err(why) = line.builds().into_iter().try_for_each(one) {
                         failed.lock().unwrap().push(format!("{}: {why}", line.name));
                     }
                 }
@@ -144,17 +169,21 @@ pub fn make(dxc: &Path, base: &Path) {
         let (hash, stage) = line.name.split_once('.').expect("two parts");
         // (A program with two sources: `<hash>-<word>` is the second.)
         let hash = hash.split('-').next().expect("a hash");
-        let mut put = |there: bool, form: &str| {
-            if !there {
-                return "None".to_owned();
-            }
-            let code = std::fs::read(at(line, form)).expect("a compiled program");
-            all.extend(&code);
-            format!("Some(&all[{}..{}])", all.len() - code.len(), all.len())
-        };
-        let pairs = line.has("halves") || line.has("words");
-        let (code, pair, wide, pair_wide) = (put(line.stands(), ""), put(pairs, ".pair"), put(line.has("wide"), ".wide"), put(pairs && line.has("wide"), ".pair-wide"));
-        out += &format!("        Own {{ hash: 0x{hash}, stage: {stage:?}, words: {}, zero: {:?}, like: {:?}, code: {code}, pair: {pair}, wide: {wide}, pair_wide: {pair_wide} }},\n", line.has("words"), line.zero, line.like);
+        for (asks, beside) in line.builds() {
+            let mut put = |there: bool, form: &str| {
+                if !there {
+                    return "None".to_owned();
+                }
+                let code = std::fs::read(at(line, &format!("{beside}{form}"))).expect("a compiled program");
+                all.extend(&code);
+                format!("Some(&all[{}..{}])", all.len() - code.len(), all.len())
+            };
+            let pairs = line.has("halves") || line.has("words");
+            let (code, pair, wide, pair_wide) = (put(line.stands(), ""), put(pairs, ".pair"), put(line.has("wide"), ".wide"), put(pairs && line.has("wide"), ".pair-wide"));
+            let has = |what: &str| !asks.is_empty() && line.has(what);
+            let votes = stage == "mesh" && (has("vote") || has("fewer"));
+            out += &format!("        Own {{ hash: 0x{hash}, stage: {stage:?}, words: {}, asks: {}, near: {}, votes: {}, zero: {:?}, like: {:?}, code: {code}, pair: {pair}, wide: {wide}, pair_wide: {pair_wide} }},\n", line.has("words"), !asks.is_empty(), has("near"), votes, line.zero, line.like);
+        }
     }
     out += "    ]\n}\n";
     std::fs::write(base.join("nvidia.bin"), &all).expect("our programs for NVIDIA's cards");

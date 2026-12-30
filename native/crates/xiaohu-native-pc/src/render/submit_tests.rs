@@ -163,6 +163,86 @@ fn queues_wait_for_each_others_words_whichever_comes_first() {
     b.quiet();
 }
 
+/// A list of ours that went on over the end of one of the engine's: a word between that place and where it runs is seen, one behind it is no matter.
+#[test]
+fn a_word_where_a_list_went_on_is_seen() {
+    let Some(b) = Bench::new() else { return };
+    let word = AtomicU64::new(0);
+    let address = word.as_ptr() as u64;
+    let done: Arc<Word> = Arc::default();
+    let said = || [&b.s.counts.over, &b.s.counts.between, &b.s.counts.others].map(|c| c.load(Relaxed));
+    // (Numbers no other test's lists have.)
+    let [first, second, third] = [1, 2, 3].map(|n| u64::MAX - n);
+    let named = |name: u64| match b.copy(false, 0, 1) {
+        Order::Run(mut open) => {
+            open.name = name;
+            Order::Run(open)
+        }
+        other => other,
+    };
+    b.put(&[3, 0]);
+    assert!(!b.s.line().contains("went on over"));
+    b.s.go(0, vec![Order::Over(first)]);
+    b.s.go(0, vec![Order::Over(first), named(first), Order::Write { address, value: 1 }]);
+    assert_eq!(said(), [2, 0, 0]);
+    // One of somebody else's between them, and a word.
+    b.s.go(0, vec![Order::Over(second), named(third), Order::Write { address, value: 2 }, named(second)]);
+    assert_eq!(said(), [3, 1, 1]);
+    // The end of a batch is one, too; and another's place in front of where the first one runs is somebody else's list.
+    b.s.go(0, vec![Order::Over(first)]);
+    b.s.signal(0, &done, 1);
+    b.s.go(0, vec![named(first), Order::Over(second), Order::Over(third), named(third), named(second)]);
+    assert_eq!(said(), [6, 2, 2]);
+    assert!(b.s.line().contains("over 6 places where the engine closed its own, and there stood 2 words or ends of a batch and 2 lists"), "{}", b.s.line());
+    b.s.signal(0, &done, 2);
+    b.until("the batches", || done.now() == 2);
+    assert_eq!((b.has(2), said()), (vec![3, 3], [6, 2, 2]));
+    b.quiet();
+}
+
+#[test]
+fn a_queue_does_not_wait_for_what_it_is_behind_already() {
+    let Some(b) = Bench::new() else { return };
+    TEST_SPARES.set(true);
+    let words = [AtomicU64::new(0), AtomicU64::new(0)];
+    let at = words.each_ref().map(|w| w.as_ptr() as u64);
+    let done: [Arc<Word>; 3] = Default::default();
+    let calls = |which: usize| b.s.counts.calls[which].load(Relaxed);
+    let waits = || [&b.s.signals.waits, &b.s.signals.spared].map(|c| c.load(Relaxed));
+    b.put(&[7, 0, 0, 0, 0, 0]);
+    // Its own word: what comes behind the wait goes out with what is in front of it.
+    b.s.go(0, vec![b.copy(false, 0, 1), Order::Write { address: at[0], value: 3 }, b.copy(false, 1, 2), Order::Wait { address: at[0], value: 3 }, b.copy(false, 2, 3)]);
+    b.s.signal(0, &done[0], 1);
+    b.until("the first batch", || done[0].now() == 1);
+    assert_eq!((calls(0), waits()), (2, [0, 1]));
+    // Another's: waited for once, and it does wait.
+    b.s.go(1, vec![Order::Wait { address: at[1], value: 5 }, b.copy(true, 3, 4), Order::Wait { address: at[1], value: 5 }, b.copy(true, 4, 5)]);
+    b.s.signal(1, &done[1], 1);
+    std::thread::sleep(Duration::from_millis(20));
+    b.s.land();
+    assert_eq!((done[1].now(), calls(1), waits()), (0, 1, [1, 2]));
+    // A later value is another wait.
+    b.s.go(1, vec![Order::Wait { address: at[1], value: 6 }, b.copy(true, 5, 0)]);
+    b.s.signal(1, &done[1], 2);
+    b.s.told(at[1], 5);
+    b.until("the second batch", || done[1].now() == 1);
+    b.s.told(at[1], 6);
+    b.until("the third batch", || done[1].now() == 2);
+    assert_eq!((b.has(6), waits()), (vec![7; 6], [2, 2]));
+    // What a word says by now nobody has to wait for.
+    b.s.go(2, vec![Order::Wait { address: at[1], value: 6 }, b.copy(true, 0, 1)]);
+    b.s.signal(2, &done[2], 1);
+    b.until("the other queue", || done[2].now() == 1);
+    assert_eq!(waits(), [2, 3]);
+    // A word that fell is waited for as ever.
+    b.s.go(0, vec![Order::Write { address: at[0], value: 1 }, Order::Wait { address: at[0], value: 1 }, b.copy(false, 0, 1)]);
+    b.s.signal(0, &done[0], 2);
+    b.until("behind the word that fell", || done[0].now() == 2);
+    assert_eq!(waits(), [3, 3]);
+    TEST_SPARES.set(false);
+    b.quiet();
+}
+
 #[test]
 fn a_queue_waits_for_what_the_processor_writes() {
     for which in [0, 3] {

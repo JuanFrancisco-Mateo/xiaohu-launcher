@@ -1,16 +1,34 @@
 //! What a program reads, written as the renderer reads it (`NOTICE#03-pc`, `render/bindings.rs`: tag `VSH5`).
 use xiaohu_native_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS, USER_RTAS};
-use xiaohu_native_shader::emit::{EVERY_ENTRY, HostShader, ROOTED_CBV, SLOT_FAULTS, USER_FRAMES, USER_GROUP_BASE, USER_QUAD_MASK, USER_RAW_SHIFTS, USER_VIEW_ADDRESS, WHOLE_LIST};
+use xiaohu_native_shader::emit::{EVERY_ENTRY, HostShader, ROOTED_CBV, SLOT_FAULTS, USER_FRAMES, USER_GROUP_BASE, USER_HALVES, USER_QUAD_MASK, USER_RAW_SHIFTS, USER_STRANDS, USER_VIEW_ADDRESS, WHOLE_LIST};
 use xiaohu_native_shader::{HwStage, NativeProgram, ResourceType, RootType};
 
 /// Words of a view's record in a table.
 const RECORD: u32 = 8;
 const FROM_US: u32 = 6;
+/// Whether the probes' light is worked out for every other point alone.
+const HALVES: u32 = FROM_US + 0x111;
 /// The renderer's word of nought.
 const ZERO: u32 = FROM_US + 0x10a;
 /// The renderer's word of how early the raw views begin that a program's own registers show.
 const RAW_SHIFTS: u32 = FROM_US + 0x10b;
 const FRAMES: u32 = FROM_US + 0x10c;
+/// The renderer's word of which programs ask once more whether a group is hidden. (0x10d to 0x10f are other branches'.)
+const CLOSER: u32 = FROM_US + 0x110;
+/// The kind of that word in a program's list: known here alone, no translation has it.
+pub(crate) const USER_CLOSER: u32 = 0x1002;
+/// Whether the groups of a mesh program vote if they can come into the picture (bit 0), and the share of a far plant's leaves left out (bits 1 to 7); the
+/// host's nought is the rest of it. (0x10d is another branch's. 0x10e was this word with nought from bit 1 on: programs in a pack made then would take the
+/// share for a row of their tables, so the renderer no longer knows that number and gives them 0.)
+const VOTE: u32 = FROM_US + 0x120;
+/// The kind of that word in a program's list: known here alone, as the next one is.
+pub(crate) const USER_VOTE: u32 = 0x1000;
+/// How far the ground's plants are drawn, with the host's nought in its upper half.
+const NEAR: u32 = FROM_US + 0x10f;
+/// The kind of that word in a program's list: known here alone, no translation has it.
+pub(crate) const USER_NEAR: u32 = 0x1001;
+/// How wide strands of hair are to be.
+const STRANDS: u32 = FROM_US + 0x10d;
 
 /// A structure for rays a program traces: `t<248 + k>`, at an entry of a table. `places`: it looks up the triangles it hits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +91,7 @@ pub fn written(s: &HostShader, native: &NativeProgram, structures: &[Structure])
     let mut user = Vec::with_capacity(s.user_data.len());
     for u in &s.user_data {
         let (from, dword) = match u.root {
+            RootType::Other(USER_HALVES) => (HALVES, 0),
             RootType::Constants => (0, u.dword),
             RootType::Table => (2, u.dword),
             RootType::Other(n) if (USER_RTAS..USER_RTAS + u32::from(RTAS_VIEWS)).contains(&n) => {
@@ -84,6 +103,10 @@ pub fn written(s: &HostShader, native: &NativeProgram, structures: &[Structure])
             }
             RootType::Other(USER_RAW_SHIFTS) => (RAW_SHIFTS, 0),
             RootType::Other(USER_FRAMES) => (FRAMES, 0),
+            RootType::Other(USER_CLOSER) => (CLOSER, 0),
+            RootType::Other(USER_NEAR) => (NEAR, 0),
+            RootType::Other(USER_VOTE) => (VOTE, 0),
+            RootType::Other(USER_STRANDS) => (STRANDS, 0),
             RootType::Other(n @ (USER_GROUP_BASE | USER_QUAD_MASK)) => (FROM_US + n, 0),
             RootType::Other(n) if n == USER_VIEW_ADDRESS || n == USER_VIEW_ADDRESS + 1 => (FROM_US + n, u.dword),
             // How far a root view begins early: nought, the renderer binds the very address. Xiaohu Native's reflections, glass and screen effects:

@@ -12,10 +12,13 @@
 //!   built from that.
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours, or its
 //!   normal alone ([`wants_normals`]).
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hasher;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Arc, Mutex, MutexGuard, Weak, PoisonError, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -25,15 +28,19 @@ use windows::core::{Interface, w};
 
 use super::card::Radeon;
 use super::careful::{self, Part};
-use super::fast::Sum;
+use super::fast::{Map, Sum};
 use super::field::{ALIGN, Field};
+use super::handed::{self, Handed};
 use super::mapper::Mapper;
+use super::space::buffer_desc;
 use super::views::Mapped;
 use crate::d3d::err;
 use crate::title::get;
 
 /// Addresses for structures; and for what is kept beside them, which programs reach by 32 bits.
 const SPAN: u64 = 2 << 30;
+// (`rays.hlsl` computes `low + 256 * offset` in 32 bits with single-carry high increment.)
+const _: () = assert!(SPAN <= 1u64 << 32);
 const POOL: u64 = 4 << 30;
 /// "Nowhere", where a program looks for the triangles it hit.
 pub(super) const NOWHERE: u32 = u32::MAX;
@@ -47,6 +54,47 @@ pub(super) const ALLOW_UPDATE: u32 = 1;
 pub(super) const ALLOW_COMPACTION: u32 = 2;
 
 const SMALL_BENCH: &str = "XIAOHU_NATIVE_RAY_BENCH_SMALL";
+const REFIT_CACHE: &str = "XIAOHU_NATIVE_BLAS_REFIT_CACHE";
+const REFIT_SUBMITTED: &str = "XIAOHU_NATIVE_RAY_REFIT_SUBMITTED";
+
+#[cfg(test)]
+thread_local! {
+    /// [`refit_cache_wanted`] on this thread.
+    pub(super) static TEST_REFIT_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`refit_submitted_wanted`] on this thread.
+    pub(super) static TEST_REFIT_SUBMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `XIAOHU_NATIVE_BLAS_REFIT_CACHE=1` (off by default): cache dynamic BLAS `update_scratch`
+/// prebuild sizes and persistent unpacked 16-bit index buffers across `PERFORM_UPDATE` refits.
+/// Allocates no `ib_cache` virtual memory when off.
+pub(super) fn refit_cache_wanted() -> bool {
+    #[cfg(test)]
+    if TEST_REFIT_CACHE.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on(REFIT_CACHE))
+}
+
+/// `XIAOHU_NATIVE_RAY_REFIT_SUBMITTED=1` (off by default): a bottom-level `PERFORM_UPDATE` refit
+/// only reuses a source BLAS whose build command list has already been handed over to a GPU queue
+/// (or is the same recording list), preventing cross-thread refits from reading unbuilt BVH memory
+/// (from upstream PR #446, duckey-dev, GPL-3.0-or-later).
+pub(super) fn refit_submitted_wanted() -> bool {
+    #[cfg(test)]
+    if TEST_REFIT_SUBMITTED.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on(REFIT_SUBMITTED);
+        if on {
+            tracing::info!("PC renderer: BLAS refits require a submitted build source ({REFIT_SUBMITTED}=1)");
+        }
+        on
+    })
+}
 
 /// Whether the buffers builds work in begin small (`XIAOHU_NATIVE_RAY_BENCH_SMALL=0`: as large as they were). Each recorder that has built has one for good, 256 MiB with
 /// eight of them.
@@ -76,6 +124,26 @@ fn short_list() -> bool {
 /// The bytes of the list of places: a word for every [`ALIGN`] bytes of the structures' memory, if anybody (`on`) looks into it.
 fn list_of(on: bool, short: bool) -> u64 {
     if on || !short { SPAN / ALIGN * 4 } else { SHORT_LIST }
+}
+
+/// So many answers of the builder are kept ([`Rays::sizes`]). With more all of them go: that many different ones are a sign that few come again.
+const ANSWERS: usize = 1 << 16;
+#[cfg(test)]
+thread_local! {
+    /// [`keeps_sizes`] on this thread.
+    pub(super) static TEST_SIZES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `XIAOHU_NATIVE_RAY_SIZES_KEPT=1` (off until it is measured): what the card's builder said of a structure's size is not asked again for one of the same shape.
+/// The engine asks 40 to 150 times a frame, nearly always for shapes it asked for before.
+/// (Whose idea it is: CREDITS.md. Written anew here.)
+fn keeps_sizes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if TEST_SIZES.get() {
+        return true;
+    }
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RAY_SIZES_KEPT"))
 }
 
 const NORMALS: &str = "XIAOHU_NATIVE_RAY_NORMALS";
@@ -254,6 +322,15 @@ impl Inputs {
         if self.kind == TOP { Tops::wanted().flags(flags) } else { flags }
     }
 
+    /// The same for a structure that can be made smaller. (Not one that is brought up to date: on some cards it must not be both.)
+    fn to_go_small(self) -> Inputs {
+        if self.flags & ALLOW_UPDATE != 0 { self } else { Inputs { flags: self.flags | ALLOW_COMPACTION, ..self } }
+    }
+
+    fn goes_small(&self) -> bool {
+        self.kind == BOTTOM && self.flags & (ALLOW_UPDATE | ALLOW_COMPACTION) == ALLOW_COMPACTION
+    }
+
     /// The geometries of a structure (none of one of instances).
     ///
     /// # Safety
@@ -266,6 +343,17 @@ impl Inputs {
         (0..self.count as usize)
             .map(|i| unsafe { Geometry(if self.layout == 0 { get(self.at as usize + 56 * i) } else { get(get::<usize>(self.at as usize + 8 * i)) }) })
             .collect()
+    }
+
+    /// All that the builder goes by when it says how much a structure takes: no address, but whether there is one.
+    fn shape(&self, geometries: &[Geometry], to: &mut Vec<u64>) {
+        to.clear();
+        to.push(u64::from(self.kind) << 32 | u64::from(self.wanted()));
+        to.push(if self.kind == TOP { self.count.into() } else { geometries.len() as u64 });
+        for g in geometries {
+            let (formats, counts) = if g.of_triangles() { (g.0[2], g.0[3]) } else { (0, g.0[1]) };
+            to.extend([g.0[0], u64::from(g.transform() != 0), formats, counts, g.stride()]);
+        }
     }
 
     /// A number for all that must be the same for a structure to be brought up to date and not built anew.
@@ -407,19 +495,245 @@ pub(super) struct Built {
     pub(super) sum: u64,
     /// Made smaller since.
     pub(super) small: bool,
+    /// Cached `UpdateScratchDataSizeInBytes` from the build's prebuild query.
+    pub(super) update_scratch: u64,
+}
+
+/// Cached unpacked 16-bit index buffer for an updatable BLAS sub-geometry.
+#[derive(Clone, Debug)]
+struct CachedIb {
+    key: (u64, u32, u32, bool),
+    off: u64,
+    bytes: u64,
+    /// Recording list (`listing::number()`) that scheduled `Step::Triangles` into `off`.
+    list: u64,
+    /// Flipped to `true` once `list` is handed over to a GPU queue ([`ran`]).
+    /// Entries whose list has not been handed over only hit on `list` itself, so an unsubmitted
+    /// list never leaves another list reading an unfilled buffer.
+    ready: Arc<AtomicBool>,
+}
+
+static PENDING_IBS: Mutex<Vec<(u64, Weak<AtomicBool>)>> = Mutex::new(Vec::new());
+static HAS_PENDING_IB: AtomicBool = AtomicBool::new(false);
+
+fn pending_ib_ready(list: u64) -> Arc<AtomicBool> {
+    let mut pending = PENDING_IBS.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|(_, w)| w.strong_count() > 0);
+    if let Some((_, w)) = pending.iter().find(|(n, _)| *n == list)
+        && let Some(ready) = w.upgrade()
+    {
+        return ready;
+    }
+    let ready = Arc::new(AtomicBool::new(false));
+    pending.push((list, Arc::downgrade(&ready)));
+    HAS_PENDING_IB.store(true, Release);
+    ready
+}
+
+/// List `list` has been handed over to a GPU queue: any unpacked index buffers recorded in it
+/// now count as filled for subsequent `PERFORM_UPDATE` refits.
+pub(super) fn ran(list: u64) {
+    if !HAS_PENDING_IB.load(Acquire) {
+        return;
+    }
+    let mut pending = PENDING_IBS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = pending.iter().position(|(n, _)| *n == list) {
+        let (_, w) = pending.swap_remove(i);
+        if let Some(ready) = w.upgrade() {
+            ready.store(true, Release);
+        }
+    }
+    pending.retain(|(_, w)| w.strong_count() > 0);
+    if pending.is_empty() {
+        HAS_PENDING_IB.store(false, Release);
+    }
+}
+
+/// The first of the structures' addresses have no memory: they are names of [`NAME`] bytes for structures of files, which lie elsewhere, and somewhere
+/// else later. The list of places says where, in the entry behind the name's own.
+/// Static file BLAS compaction via handle indirection (Avngr001, GPL-3.0).
+const NAMES: u64 = 16 << 20;
+const NAME: u64 = 2 * ALIGN;
+
+struct Names {
+    free: Vec<u64>,
+    /// Given back in which frame.
+    leaving: VecDeque<(u64, u64)>,
+}
+
+/// The one in front, if it is its turn.
+fn next_if<T>(all: &mut VecDeque<T>, turn: impl Fn(&T) -> bool) -> Option<T> {
+    if all.front().is_some_and(turn) { all.pop_front() } else { None }
+}
+
+/// Where a structure lies that goes by a name.
+#[derive(Clone, Copy, Debug)]
+struct Lies {
+    at: u64,
+    bytes: u64,
+    /// No other has this number, whatever name it goes by.
+    id: u64,
+    /// The card was asked how small it can be.
+    asked: bool,
+}
+
+/// A name, and whose it was then.
+type Which = (u64, u64);
+
+fn lies_of(taken: &HashMap<u64, Taken>, (at, id): Which) -> Option<Lies> {
+    taken.get(&at)?.lies.filter(|l| l.id == id)
+}
+
+/// Something the card does in a list, which some lists are through with before others that began earlier.
+struct PendingList {
+    list: Handed,
+    /// The frame it was first seen to be handed over in.
+    since: Option<u64>,
+}
+
+impl PendingList {
+    fn new(list: u64) -> PendingList {
+        PendingList { list: handed::of(list), since: None }
+    }
+
+    /// Nothing more comes of it: the card is through with it, or it never runs.
+    fn is_over(&mut self, now: u64) -> bool {
+        if self.since.is_none() && self.list.is_over() {
+            self.since = Some(now);
+        }
+        self.list.is_lost() || self.since.is_some_and(|since| since + super::field::FRAMES <= now)
+    }
+}
+
+/// The card was asked for the size of a structure, and writes it under a number.
+struct Asked {
+    list: PendingList,
+    number: u64,
+    which: Which,
+}
+
+/// A structure is copied to where it stays.
+struct Moving {
+    list: PendingList,
+    which: Which,
+    to: u64,
+    bytes: u64,
+}
+
+/// Structures of files on their way from where they were built to where they stay. The oldest are in front.
+struct Small {
+    /// The card writes smaller sizes here, for the processor: numbers of 8 bytes.
+    buffer: ID3D12Resource,
+    cpu: usize,
+    /// Numbers nobody writes.
+    free: Vec<u64>,
+    asked: Vec<Asked>,
+    known: VecDeque<(Which, u64)>,
+    /// There was no room for a copy: none is tried before this frame.
+    later: u64,
+    moving: Vec<Moving>,
+    /// Where those lay that have moved: since which frame, where, and how many bytes.
+    old: VecDeque<(u64, u64, u64)>,
+}
+
+/// When a structure of instances was built.
+#[derive(Default)]
+struct TopBuilt {
+    /// The frame of the last list that built it and was handed over.
+    sure: Option<u64>,
+    /// The same of one that is not yet.
+    next: Option<(u64, Handed)>,
+}
+
+impl TopBuilt {
+    fn look(&mut self) {
+        match &self.next {
+            Some((frame, list)) if list.is_over() => (self.sure, self.next) = (Some(*frame), None),
+            Some((_, list)) if list.is_lost() => self.next = None,
+            _ => {}
+        }
+    }
+
+    /// For the lists that ran.
+    fn oldest(&self) -> Option<u64> {
+        self.sure.or(self.next.as_ref().map(|n| n.0))
+    }
+
+    /// For the one that is recorded.
+    fn newest(&self) -> Option<u64> {
+        self.next.as_ref().filter(|n| !n.1.is_lost()).map(|n| n.0).or(self.sure)
+    }
+}
+
+/// Structures of instances, by their places.
+#[derive(Default)]
+struct TopHistory {
+    built: HashMap<u64, TopBuilt>,
+    /// What was built up to this frame may name places that are somebody else's by now.
+    lost: Option<u64>,
+}
+
+/// Frames a place is kept after its structure has moved while there is a structure of instances from before.
+const OLD: u64 = 600;
+/// So many sizes can be asked for at once.
+const SMALL_ASKED: u64 = 8192;
+/// So many structures are copied at once.
+const MOVES: usize = 256;
+/// Frames until a copy is tried again that there was no room for.
+const LATER: u64 = 60;
+
+/// `XIAOHU_NATIVE_RT_SMALL_FILES=1` compacts static file BLASes into the back of the field (OFF by default; requires `rays_instances*.dxil` rebuild).
+fn files_go_small(said: Option<&str>) -> bool {
+    said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+impl Small {
+    fn new(device: &ID3D12Device) -> Result<Small, String> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = buffer_desc(8 * SMALL_ASKED, D3D12_RESOURCE_FLAG_NONE);
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut cpu = std::ptr::null_mut();
+        // SAFETY: a plain creation, mapped for good.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+                .map_err(err("the smaller sizes of structures"))?;
+            let buffer = buffer.ok_or("no buffer for the smaller sizes of structures")?;
+            buffer.Map(0, None, Some(&mut cpu)).map_err(err("the smaller sizes' mapping"))?;
+            let free = (0..SMALL_ASKED).rev().map(|n| 8 * n).collect();
+            Ok(Small { buffer, cpu: cpu as usize, free, asked: Vec::new(), known: VecDeque::new(), later: 0, moving: Vec::new(), old: VecDeque::new() })
+        }
+    }
+
+    fn number(&self, at: u64) -> *mut u64 {
+        (self.cpu + at as usize) as *mut u64
+    }
 }
 
 /// Memory of one structure.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Taken {
     len: u64,
+    /// It lies somewhere else than its address says, which is a name.
+    lies: Option<Lies>,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
     built: Option<Built>,
+    /// Recording list that built this BLAS and its queue-handover status (`XIAOHU_NATIVE_RAY_REFIT_SUBMITTED=1`).
+    built_on: Option<(u64, Handed)>,
     /// What was built is one of instances.
     top: bool,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
+    /// Per-geometry cached unpacked 16-bit index buffers in [`Rays::ib_cache`].
+    unpacked_ibs: Vec<Option<CachedIb>>,
+}
+
+impl Taken {
+    /// How many addresses are its own.
+    fn span(&self) -> u64 {
+        if self.lies.is_some() { NAME } else { self.len }
+    }
 }
 
 /// Programs of ours that run for builds.
@@ -451,11 +765,25 @@ fn broken_points() -> bool {
     crate::system::ram::on("XIAOHU_NATIVE_RADEON_BROKEN_POINTS")
 }
 
+/// Whether a structure stays in the list of places that was built where one given back lately began, when a piece further on is dealt out over the old one's
+/// end. (The list then lost the new one, and what it belongs to was missing from all rays until it was built again.) Off by itself until a
+/// run on a Radeon has shown it; `XIAOHU_NATIVE_RADEON_NEIGHBOURS=1` turns it on, on every card.
+fn neighbours_stay() -> bool {
+    xiaohu_native_core::switch::on("XIAOHU_NATIVE_RADEON_NEIGHBOURS")
+}
+
 /// `XIAOHU_NATIVE_RADEON_UNBUILT=0`: on a Radeon, too, a pass over a structure nobody built yet runs, over the one with nothing in it. (AMD's own driver, under
 /// Windows.)
 fn unbuilt_is_left_out() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !crate::panels::on_wine() && crate::system::ram::on("XIAOHU_NATIVE_RADEON_UNBUILT"))
+}
+
+/// [`Rays::at_once`]. `asked`: `XIAOHU_NATIVE_RADEON_BUILDS=<n>`, so many on any Radeon (off by itself: an RX 6000 has 4, a later one no limit). For who looks for
+/// the reason a later card is lost with rays: these alone build without an end beside each other and beside our own programs.
+fn builds_at_once(radeon: Option<Radeon>, asked: Option<usize>) -> Option<usize> {
+    let usual = (radeon? == Radeon::Rdna2).then_some(4);
+    asked.filter(|&n| n != 0).or(usual)
 }
 
 /// Since the start.
@@ -469,6 +797,11 @@ pub(crate) struct Counts {
     pub(super) of_instances: AtomicU64,
     pub(super) instances: AtomicU64,
     pub(super) made_small: AtomicU64,
+    /// Structures of files that were copied to where they stay, and how many bytes less they take there.
+    files_small: AtomicU64,
+    files_less: AtomicU64,
+    /// Times there was no room for such a copy.
+    no_room: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
     /// The buffers builds work in, one of each recorder that has built, and their bytes. They stay.
@@ -479,7 +812,9 @@ pub(crate) struct Counts {
     pub(super) bench_full: AtomicU64,
     pub(super) bench_grew: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
-    asked: AtomicU64,
+    pub(super) asked: AtomicU64,
+    /// Of the sizes, those the builder was not asked for again.
+    known: AtomicU64,
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
@@ -490,6 +825,9 @@ pub(crate) struct Counts {
     /// The most bytes the engine counted in a frame for its own structures, and how many it allows.
     counted: AtomicU64,
     allowed: AtomicU64,
+    /// How often a new one of a file had to wait for room ([`turns`]), and the most in one frame.
+    waited: AtomicU64,
+    waited_most: AtomicU64,
     /// Programs that were given one that has memory, but was never built: they get the one with nothing in it.
     pub(super) early: AtomicU64,
 }
@@ -502,14 +840,25 @@ pub(crate) struct Rays {
     _numbers: Option<Numbers>,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
     pool: Field,
+    /// Persistent unpacked 16-bit index buffers for updatable bottom-level structures (`XIAOHU_NATIVE_BLAS_REFIT_CACHE=1`).
+    ib_cache: Option<Field>,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Mapped,
     /// By their places. Each belongs to whoever took it, until it is given back.
     taken: Mutex<HashMap<u64, Taken>>,
+    /// Structures of files are made smaller ([`files_go_small`]).
+    pub(super) files_small: AtomicBool,
+    /// (Locked before `taken`.)
+    small: Mutex<Small>,
+    names: Mutex<Names>,
+    /// (Locked behind `taken`.)
+    tops: Mutex<TopHistory>,
     /// Given back, but still a structure for the card: since which frame, where, and its bytes. (Locked after `taken`, never before it.)
     fading: Mutex<Vec<(u64, u64, u64)>>,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
+    /// Which new ones of files the engine takes into a frame.
+    turns: Turns,
     pub(super) signature: ID3D12RootSignature,
     programs: [ID3D12PipelineState; 5],
     /// Normals are kept beside structures and not corners ([`wants_normals`]).
@@ -529,11 +878,15 @@ pub(crate) struct Rays {
     pub(super) waits: Waits,
     /// The card writes the list of places itself where a structure is built ([`Self::noted`], [`Part::Places`]).
     by_card: bool,
+    /// [`neighbours_stay`].
+    neighbours: bool,
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
     pub(super) counts: Counts,
+    /// What the builder said, by [`Inputs::shape`] ([`keeps_sizes`]).
+    answers: RwLock<Map<Box<[u64]>, [u64; 3]>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is atomics and mutexes.
@@ -707,6 +1060,12 @@ impl Rays {
         };
         let (structures, numbers) = apart(|| Field::new(device, mapper, SPAN, builds))?;
         let pool = Field::new(device, mapper, POOL, false)?;
+        let ib_cache = if refit_cache_wanted() {
+            tracing::info!("PC renderer: caching dynamic BLAS refit scratch and unpacked index buffers ({REFIT_CACHE}=1)");
+            Some(Field::new(device, mapper, 128 << 20, false)?)
+        } else {
+            None
+        };
         let on = tier >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays();
         let places = Mapped::new(device, list_of(on, short_list()))?;
         if places.bytes == SHORT_LIST {
@@ -715,8 +1074,16 @@ impl Rays {
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
         let least = if builds { ask(&own, &inputs(BOTTOM, FAST_TRACE, 0, 0, &[]))[0] } else { NOBODY };
+        let names = structures.take_bare(NAMES);
+        if names != Some(0) {
+            return Err("the names of structures are not the first addresses".into());
+        }
+        let files_small = files_go_small(std::env::var("XIAOHU_NATIVE_RT_SMALL_FILES").ok().as_deref());
+        if files_small {
+            tracing::info!("PC renderer: structures of the game's files are compacted after build (XIAOHU_NATIVE_RT_SMALL_FILES=1)");
+        }
         // (Without builds an address with memory behind it, which no program looks at.)
-        let nothing = if builds { empty(device, &own, &queue, &structures, mapper)? } else { structures.va + structures.take(NOBODY)? };
+        let nothing = if builds { empty(device, &own, &queue, &structures, mapper, far::far(radeon))? } else { structures.va + structures.take(NOBODY)? };
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
         for (va, bytes, what) in [(structures.va, SPAN, careful::STRUCTURES), (pool.va, POOL, careful::BESIDE), (places.va, places.bytes, careful::PLACES)] {
@@ -732,13 +1099,20 @@ impl Rays {
             radeon,
             waits: waits(radeon),
             by_card: careful::on(Part::Places),
+            neighbours: neighbours_stay(),
             structures,
             _numbers: numbers,
             pool,
+            ib_cache,
             places,
             taken: Mutex::default(),
+            files_small: AtomicBool::new(files_small),
+            small: Mutex::new(Small::new(device)?),
+            names: Mutex::new(Names { free: (0..NAMES / NAME).rev().map(|n| n * NAME).collect(), leaving: VecDeque::new() }),
+            tops: Mutex::default(),
             fading: Mutex::default(),
             dealt: Mutex::default(),
+            turns: Turns::new(new_ones_wait()),
             signature,
             programs,
             normals: normals_are_kept(),
@@ -746,12 +1120,18 @@ impl Rays {
             old: Mutex::default(),
             past: Mutex::default(),
             counts: Counts::default(),
+            answers: RwLock::default(),
         })
     }
 
     /// Structures are built.
     pub(super) fn on(&self) -> bool {
         self.on
+    }
+
+    /// Whether dynamic BLAS refit scratch and unpacked IB caching is active (`XIAOHU_NATIVE_BLAS_REFIT_CACHE=1`).
+    pub(super) fn refit_cache(&self) -> bool {
+        self.ib_cache.is_some()
     }
 
     /// Whether a structure built with the flags `was` may be brought up to date with `now`, by its card. On AMD's a structure of instances is built
@@ -764,7 +1144,8 @@ impl Rays {
     /// So many builds run beside each other at the most, if there is a limit. RX 6000 cards are lost in long rows of them; there nothing of ours runs
     /// beside them either. (NOTICE#04's, too.)
     pub(super) fn at_once(&self) -> Option<usize> {
-        (self.radeon == Some(Radeon::Rdna2)).then_some(4)
+        static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        builds_at_once(self.radeon, *ASKED.get_or_init(|| std::env::var("XIAOHU_NATIVE_RADEON_BUILDS").ok()?.trim().parse().ok()))
     }
 
     /// The flags a structure built with `flags` is brought up to date with.
@@ -793,8 +1174,9 @@ impl Rays {
     pub(super) fn pool(&self) -> u64 {
         self.pool.va
     }
-    pub(super) fn places(&self) -> (u64, [u32; 3]) {
-        (self.places.va, [self.structures.va as u32, (self.structures.va >> 32) as u32, (self.places.bytes / 4) as u32])
+    pub(super) fn places(&self) -> (u64, [u32; 4]) {
+        let names = if self.files_small.load(Relaxed) { (NAMES / ALIGN) as u32 } else { 0 };
+        (self.places.va, [self.structures.va as u32, (self.structures.va >> 32) as u32, (self.places.bytes / 4) as u32, names])
     }
 
     /// Writes down what an instance finds of the structure that begins at `at`. (A short list has room for the first ones alone, and no reader.)
@@ -820,6 +1202,30 @@ impl Rays {
         if !self.builds {
             return [NOBODY; 3];
         }
+        if !keeps_sizes() {
+            return self.asks(of, geometries);
+        }
+        thread_local! {
+            static SHAPE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        SHAPE.with_borrow_mut(|shape| {
+            of.shape(geometries, shape);
+            if let Some(&said) = self.answers.read().unwrap_or_else(PoisonError::into_inner).get(&shape[..]) {
+                self.counts.known.fetch_add(1, Relaxed);
+                return said;
+            }
+            let said = self.asks(of, geometries);
+            let mut answers = self.answers.write().unwrap_or_else(PoisonError::into_inner);
+            if answers.len() >= ANSWERS {
+                answers.clear();
+            }
+            answers.insert(shape[..].into(), said);
+            said
+        })
+    }
+
+    /// The same from the builder.
+    fn asks(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
         // (The builder looks whether an address is there, not where it is.)
         let there = |address: u64| if address != 0 { ALIGN } else { 0 };
         let all: Vec<_> = geometries.iter().map(|g| g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])).collect();
@@ -840,6 +1246,171 @@ impl Rays {
             }
             self.sizes(&of, &of.geometries())
         }
+    }
+
+    /// What a structure of one of the game's files is built from.
+    pub(super) fn of_file(&self, of: Inputs) -> Inputs {
+        if self.files_small.load(Relaxed) { of.to_go_small() } else { of }
+    }
+
+    /// Memory for a structure of one of the game's files, by the description in its record: the address it goes by.
+    ///
+    /// # Safety
+    /// As [`Self::sizes_of`].
+    pub(crate) unsafe fn take_of_file(&self, description: usize) -> Option<u64> {
+        // SAFETY: the caller's.
+        let (of, geometries) = unsafe {
+            let of = self.of_file(get(description));
+            (of, of.geometries())
+        };
+        let [bytes, ..] = self.sizes(&of, &geometries);
+        let name = if self.files_small.load(Relaxed) && of.goes_small() { self.names().free.pop() } else { None };
+        // (Without a name to spare it lies where its address says, as big as it is.)
+        let Some(name) = name else { return self.take(bytes) };
+        match self.structures.take(bytes) {
+            Ok(place) => {
+                let id = self.counts.taken.fetch_add(1, Relaxed) + 1;
+                self.notes("taken", name, bytes);
+                self.place_is(name + ALIGN, (place / ALIGN) as u32);
+                self.taken().insert(name, Taken { len: bytes, lies: Some(Lies { at: place, bytes, id, asked: false }), ..Default::default() });
+                Some(self.structures.va + name)
+            }
+            Err(_) => {
+                self.names().free.push(name);
+                self.counts.refused.fetch_add(1, Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Where a structure lies that goes by an address, and how much memory it has there.
+    pub(super) fn lies(&self, address: u64) -> Option<(u64, u64)> {
+        self.taken().get(&address.wrapping_sub(self.structures.va)).map(|t| t.lies.map_or((address, t.len), |l| (self.structures.va + l.at, l.bytes)))
+    }
+
+    /// It has been built at its full size and is on its way to a smaller place, or there.
+    /// (Not if the list that built it never ran: then there is nothing yet.)
+    pub(super) fn gets_small(&self, address: u64) -> bool {
+        let at = address.wrapping_sub(self.structures.va);
+        let s = self.small();
+        let lies = self.taken().get(&at).and_then(|t| t.lies);
+        lies.is_some_and(|l| l.asked && !s.asked.iter().any(|a| a.which == (at, l.id) && a.list.list.is_lost()))
+    }
+
+    /// The open list `list` builds a file's structure and writes how small it can be: where to. `None`: nobody wants to know.
+    pub(super) fn asks_small(&self, address: u64, list: u64) -> Option<(ID3D12Resource, u64)> {
+        let at = address.wrapping_sub(self.structures.va);
+        let mut s = self.small();
+        let mut taken = self.taken();
+        let lies = taken.get_mut(&at)?.lies.as_mut()?;
+        let which = (at, lies.id);
+        // (Whoever asked before did so in a list that never runs.)
+        if let Some(n) = s.asked.iter().position(|a| a.which == which) {
+            let before = s.asked.remove(n);
+            s.free.push(before.number);
+        }
+        let number = s.free.pop();
+        lies.asked = number.is_some();
+        let number = number?;
+        // SAFETY: a number of the mapping, which no list on its way writes.
+        unsafe { s.number(number).write_volatile(0) };
+        s.asked.push(Asked { list: PendingList::new(list), number, which });
+        Some((s.buffer.clone(), number))
+    }
+
+    /// Structures of files whose smaller size is known: from where to where the open list `list` has to copy them.
+    pub(super) fn moves(&self, list: u64) -> Vec<(u64, u64)> {
+        let mut s = self.small();
+        let now = self.frame.load(Relaxed);
+        let mut all = Vec::new();
+        if s.known.is_empty() || now < s.later {
+            return all;
+        }
+        let taken = self.taken();
+        while all.len() < MOVES
+            && let Some((which, bytes)) = s.known.pop_front()
+        {
+            // (One that was given back needs none.)
+            let Some(lies) = lies_of(&taken, which) else { continue };
+            let Ok(to) = self.structures.take_behind(bytes) else {
+                // It stays where it is, and rays hit it there. There may be room when others have gone.
+                s.known.push_front((which, bytes));
+                s.later = now + LATER;
+                self.counts.no_room.fetch_add(1, Relaxed);
+                break;
+            };
+            s.moving.push(Moving { list: PendingList::new(list), which, to, bytes });
+            all.push((self.structures.va + lies.at, self.structures.va + to));
+        }
+        all
+    }
+
+    /// What lists of some frames ago did for structures of files: their smaller size is there, or they are where they stay.
+    fn settle(&self, now: u64) {
+        let mut s = self.small();
+        let mut taken = self.taken();
+        let asked: Vec<_> = s.asked.extract_if(.., |a| a.list.is_over(now)).collect();
+        for Asked { list, number, which } in asked {
+            // SAFETY: a number of the mapping, and the list that writes it is through or never runs.
+            let bytes = unsafe { s.number(number).read_volatile() }.next_multiple_of(ALIGN);
+            s.free.push(number);
+            let Some(lies) = lies_of(&taken, which) else { continue };
+            if list.list.is_lost() {
+                // (It was not built either: the engine may have that done again.)
+                if let Some(l) = taken.get_mut(&which.0).and_then(|t| t.lies.as_mut()) {
+                    l.asked = false;
+                }
+            } else if bytes != 0 && bytes < lies.bytes {
+                s.known.push_back((which, bytes));
+            }
+        }
+        let moved: Vec<_> = s.moving.extract_if(.., |m| m.list.is_over(now)).collect();
+        for Moving { list, which, to, bytes } in moved {
+            if list.list.is_lost() {
+                s.known.push_back((which, bytes));
+            }
+            if list.list.is_lost() || lies_of(&taken, which).is_none() {
+                self.structures.leave(to, bytes, now);
+                continue;
+            }
+            let Some(t) = taken.get_mut(&which.0) else { continue };
+            let Some(l) = &mut t.lies else { continue };
+            // Lists of instances built from here on name the new place. Those on their way may name either.
+            self.place_is(which.0 + ALIGN, (to / ALIGN) as u32);
+            s.old.push_back((now, l.at, l.bytes));
+            self.counts.files_small.fetch_add(1, Relaxed);
+            self.counts.files_less.fetch_add(l.bytes - bytes, Relaxed);
+            (l.at, l.bytes) = (to, bytes);
+            t.built = t.built.map(|b| Built { small: true, ..b });
+        }
+        drop(taken);
+        let mut tops = self.tops();
+        tops.built.values_mut().for_each(TopBuilt::look);
+        let oldest = tops.built.values().filter_map(TopBuilt::oldest).min().unwrap_or(u64::MAX);
+        while let Some((since, at, bytes)) = next_if(&mut s.old, |o| o.0 < oldest || o.0 + OLD <= now) {
+            if since >= oldest {
+                tops.lost = Some(since);
+            }
+            self.structures.leave(at, bytes, now);
+        }
+    }
+
+    /// A structure of instances was built so long ago that what it names may not be there any more.
+    pub(super) fn is_too_old(&self, address: u64) -> bool {
+        let tops = self.tops();
+        tops.lost.is_some_and(|lost| tops.built.get(&address.wrapping_sub(self.structures.va)).and_then(TopBuilt::newest).is_some_and(|built| built <= lost))
+    }
+
+    fn tops(&self) -> MutexGuard<'_, TopHistory> {
+        self.tops.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn names(&self) -> MutexGuard<'_, Names> {
+        self.names.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn small(&self) -> MutexGuard<'_, Small> {
+        self.small.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Memory for a structure: its address.
@@ -878,14 +1449,20 @@ impl Rays {
         self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
         // (What lay there and began elsewhere is overwritten soon. One that begins at the same place gets a new entry when it is built.)
-        self.fading().retain(|&(_, from, len)| {
-            let over = from != at && from < at + bytes && at < from + len;
-            if over {
-                self.place_is(from, NOWHERE);
-            }
-            !over
-        });
-        let before = self.taken().insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
+        let before = {
+            let mut taken = self.taken();
+            self.fading().retain(|&(_, from, len)| {
+                let over = from != at && from < at + bytes && at < from + len;
+                // (Where one was built anew at its beginning, the entry is that one's.)
+                let is_anothers = self.neighbours && taken.get(&from).is_some_and(|t| t.built.is_some());
+                if over && !is_anothers {
+                    self.place_is(from, NOWHERE);
+                }
+                // (Where the card notes them, a list from before may do that after this: see [`Self::overlaid`].)
+                !over || self.by_card
+            });
+            taken.insert(at, Taken { len: bytes, dealt: true, ..Default::default() })
+        };
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
             self.leaves(at, &t, self.frame.load(Relaxed));
@@ -936,17 +1513,26 @@ impl Rays {
 
     fn leaves(&self, at: u64, t: &Taken, now: u64) {
         self.counts.given_back.fetch_add(1, Relaxed);
+        self.tops().built.remove(&at);
         // The list of places keeps it until its memory goes ([`Rays::frame`]): the card reads that list when it builds, and may be two frames behind.
         // The engine gives a structure back a frame or two after its last use. (Until 12-24 it was struck out at once, and what it belonged to was
         // missing from reflections for a frame.)
         let mut fading = self.fading();
         fading.retain(|f| f.1 != at);
-        fading.push((now, at, t.len));
+        fading.push((now, at, t.span()));
         drop(fading);
         if let Some((place, bytes)) = t.beside {
             self.pool.leave(place, bytes, now);
         }
-        if t.dealt {
+        if let Some(ib_cache) = &self.ib_cache {
+            for entry in t.unpacked_ibs.iter().flatten() {
+                ib_cache.leave(entry.off, entry.bytes, now);
+            }
+        }
+        if let Some(l) = t.lies {
+            self.structures.leave(l.at, l.bytes, now);
+            self.names().leaving.push_back((now, at));
+        } else if t.dealt {
             self.structures.leave_memory(at, t.len, now);
         } else {
             self.structures.leave(at, t.len, now);
@@ -965,6 +1551,93 @@ impl Rays {
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
+    /// Records which recording list built the structure at `address` so cross-list refits can
+    /// verify that list has been handed over to a GPU queue.
+    pub(super) fn built_on(&self, address: u64, list: u64) {
+        if !refit_submitted_wanted() || !self.holds(address) {
+            return;
+        }
+        let at = address - self.structures.va;
+        let mut taken = self.taken();
+        if let Some(t) = taken.get_mut(&at) {
+            t.built_on = Some((list, handed::of(list)));
+        }
+    }
+
+    /// Whether the structure at `address` has a build usable as a `PERFORM_UPDATE` source on
+    /// recording list `list`: always true when `XIAOHU_NATIVE_RAY_REFIT_SUBMITTED` is off, or when
+    /// the build was recorded on `list` itself or on a list already handed over to a GPU queue.
+    pub(super) fn source_submitted(&self, address: u64, list: u64) -> bool {
+        if !refit_submitted_wanted() || !self.holds(address) {
+            return true;
+        }
+        let at = address - self.structures.va;
+        let ready = self.taken().get(&at).is_none_or(|t| {
+            t.built_on.as_ref().is_none_or(|(built_list, h)| *built_list == list || h.is_over())
+        });
+        if !ready {
+            static UNBUILT: AtomicU64 = AtomicU64::new(0);
+            let n = UNBUILT.fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(
+                    refits = n,
+                    address = format_args!("{address:#x}"),
+                    list,
+                    "PC renderer: refit source build not handed over yet, building anew ({REFIT_SUBMITTED}=1)"
+                );
+            }
+        }
+        ready
+    }
+
+    /// Returns `(gpu_va, hit)` for an unpacked 16-bit index buffer belonging to `address` sub-geometry
+    /// `geom_idx`. When `allow_hit` is true, `key` matches, and the recording list has been handed over
+    /// to a queue ([`ran`]) — or is `list` itself — returns `(va, true)` so `Step::Triangles` can be skipped.
+    pub(super) fn cached_ib(&self, address: u64, geom_idx: usize, key: (u64, u32, u32, bool), bytes: u64, allow_hit: bool, list: u64) -> Option<(u64, bool)> {
+        let ib_cache = self.ib_cache.as_ref()?;
+        if !self.holds(address) || bytes == 0 {
+            return None;
+        }
+        let at = address - self.structures.va;
+        let now = self.frame.load(Relaxed);
+        let mut taken = self.taken();
+        let t = taken.get_mut(&at)?;
+        if t.unpacked_ibs.len() <= geom_idx {
+            t.unpacked_ibs.resize(geom_idx + 1, None);
+        }
+        if allow_hit
+            && let Some(entry) = &t.unpacked_ibs[geom_idx]
+            && entry.key == key
+            && entry.bytes >= bytes
+            && (entry.ready.load(Acquire) || entry.list == list)
+        {
+            return Some((ib_cache.va + entry.off, true));
+        }
+        if let Some(old) = t.unpacked_ibs[geom_idx].take() {
+            ib_cache.leave(old.off, old.bytes, now);
+        }
+        let off = ib_cache.take(bytes).ok()?;
+        let ready = pending_ib_ready(list);
+        t.unpacked_ibs[geom_idx] = Some(CachedIb { key, off, bytes, list, ready });
+        Some((ib_cache.va + off, false))
+    }
+
+    /// Releases any previously cached unpacked index buffers for `address`.
+    pub(super) fn clear_cached_ibs(&self, address: u64) {
+        let Some(ib_cache) = &self.ib_cache else { return };
+        if !self.holds(address) {
+            return;
+        }
+        let at = address - self.structures.va;
+        let now = self.frame.load(Relaxed);
+        let mut taken = self.taken();
+        if let Some(t) = taken.get_mut(&at) {
+            for entry in t.unpacked_ibs.drain(..).flatten() {
+                ib_cache.leave(entry.off, entry.bytes, now);
+            }
+        }
+    }
+
     /// Whether a structure of instances was built at an address and is there still: one a ray may begin in.
     pub(super) fn stands(&self, address: u64) -> bool {
         self.holds(address) && self.taken().get(&(address - self.structures.va)).is_some_and(|t| t.top && t.built.is_some())
@@ -976,7 +1649,7 @@ impl Rays {
             return format!("{address:#x}, not among the structures");
         }
         let at = address - self.structures.va;
-        if let Some((from, len)) = self.taken().iter().map(|(from, t)| (*from, t.len)).find(|&(from, len)| (from..from + len).contains(&at)) {
+        if let Some((from, len)) = self.taken().iter().map(|(from, t)| (*from, t.span())).find(|&(from, len)| (from..from + len).contains(&at)) {
             return format!("{address:#x}, {} bytes into one of {len}", at - from);
         }
         let now = self.frame.load(Relaxed);
@@ -992,7 +1665,7 @@ impl Rays {
     ///
     /// The list of places does not name one of instances. It is what instances are looked up in, and one that still names a structure long given back
     /// may find that of instances at the same address, which no instance can be of: what the builder makes of it nobody knows.
-    pub(super) fn built(&self, address: u64, built: Built, beside: u64, top: bool) -> u32 {
+    pub(super) fn built(&self, address: u64, built: Built, beside: u64, top: Option<u64>) -> u32 {
         let at = address.wrapping_sub(self.structures.va);
         let now = self.frame.load(Relaxed);
         self.notes("built", at, built.flags.into());
@@ -1004,14 +1677,22 @@ impl Rays {
             t.beside = None;
         }
         if t.beside.is_none() && beside != 0 {
-            let bytes = if top { beside + beside / 4 } else { beside };
+            let bytes = if top.is_some() { beside + beside / 4 } else { beside };
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
         t.built = Some(built);
-        t.top = top;
+        t.top = top.is_some();
+        if let Some(list) = top {
+            let mut tops = self.tops();
+            let top = tops.built.entry(at).or_default();
+            top.look();
+            top.next = Some((now, handed::of(list)));
+        } else {
+            self.tops().built.remove(&at);
+        }
         let place = t.beside.map(|(place, _)| place as u32);
         if !self.by_card {
-            self.place_is(at, if top { NOWHERE } else { place.unwrap_or(UNKEPT) });
+            self.place_is(at, if top.is_some() { NOWHERE } else { place.unwrap_or(UNKEPT) });
         }
         place.unwrap_or(NOWHERE)
     }
@@ -1021,18 +1702,25 @@ impl Rays {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
         self.notes("made smaller at", from, self.structures.va + to);
         let mut taken = self.taken();
-        let Some(&source) = taken.get(&from) else { return };
+        let Some(source) = taken.get(&from).cloned() else { return };
         if !taken.contains_key(&to) {
             return;
         }
         if let Some(t) = taken.get_mut(&from) {
             t.beside = None;
+            t.unpacked_ibs.clear();
         }
         if let Some(t) = taken.get_mut(&to) {
+            let now = self.frame.load(Relaxed);
             if let Some((place, bytes)) = t.beside.take() {
-                self.pool.leave(place, bytes, self.frame.load(Relaxed));
+                self.pool.leave(place, bytes, now);
             }
-            (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
+            if let Some(ib_cache) = &self.ib_cache {
+                for entry in t.unpacked_ibs.drain(..).flatten() {
+                    ib_cache.leave(entry.off, entry.bytes, now);
+                }
+            }
+            (t.built, t.built_on, t.beside, t.unpacked_ibs) = (source.built.map(|b| Built { small: true, ..b }), source.built_on, source.beside, source.unpacked_ibs);
             t.top = source.top;
         }
         if !self.by_card {
@@ -1055,6 +1743,23 @@ impl Rays {
         let t = taken.get(&(entry * ALIGN)).filter(|t| t.built.is_some())?;
         let word = if top { NOWHERE } else { t.beside.map_or(UNKEPT, |(place, _)| place as u32) };
         Some((self.places.va + 4 * entry, word))
+    }
+
+    /// With [`Part::Places`]: the entries of structures given back lately over whose memory the one at `address` lies, which the list being recorded builds.
+    /// [`Self::piece`] has struck them out, but a list from before that built one of them may note it after that, and then it would stand there for good: the
+    /// builder would go into the middle of another structure. So the card strikes them out itself, where their memory is written over ([`note`]).
+    pub(super) fn overlaid(&self, address: u64) -> Vec<(u64, u32)> {
+        if !self.by_card {
+            return Vec::new();
+        }
+        let at = address.wrapping_sub(self.structures.va);
+        let taken = self.taken();
+        let Some(end) = taken.get(&at).map(|t| at + t.span()) else { return Vec::new() };
+        let fading = self.fading();
+        let over = fading.iter().filter(|(_, from, len)| {
+            *from != at && *from < end && at < from + len && from / ALIGN < self.places.bytes / 4 && taken.get(from).is_none_or(|t| t.built.is_none())
+        });
+        over.map(|(_, from, _)| (self.places.va + 4 * (from / ALIGN), NOWHERE)).collect()
     }
 
     /// What a program gets that asks for a structure in a table nobody set. (On a Radeon it can stop the card for good to begin a ray in what lies at
@@ -1087,7 +1792,18 @@ impl Rays {
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
     }
 
-    /// How full the engine's own lists for rays were in a frame ([`Counts`]).
+    /// Whether a new structure of a file the engine is about to take into the frame waits for a later one ([`turns`]). `most`: the bytes there is room
+    /// for in the engine's books.
+    pub(super) fn waits(&self, most: u64) -> bool {
+        self.on && self.turns.waits(most, super::card::short())
+    }
+
+    /// One that did not wait was counted with so many bytes.
+    pub(super) fn came(&self, bytes: u64) {
+        self.turns.came(bytes);
+    }
+
+    /// How full the engine's own lists for rays were in a frame ([`Counts`]), now that it is over.
     pub(super) fn full(&self, materials: u64, files: [u64; 2], bytes: [u64; 2]) {
         let c = &self.counts;
         c.materials.fetch_max(materials, Relaxed);
@@ -1095,6 +1811,9 @@ impl Rays {
         c.files_full.fetch_add(u64::from(files[0] != 0 && files[0] >= files[1]), Relaxed);
         c.counted.fetch_max(bytes[0], Relaxed);
         c.allowed.store(bytes[1], Relaxed);
+        let waited = self.turns.ended(bytes[0], bytes[1], super::card::short());
+        c.waited.fetch_add(waited, Relaxed);
+        c.waited_most.fetch_max(waited, Relaxed);
     }
 
     pub(super) fn frame(&self) {
@@ -1110,8 +1829,18 @@ impl Rays {
                 stays
             });
         }
+        self.settle(now);
+        {
+            let mut names = self.names();
+            while let Some((_, name)) = next_if(&mut names.leaving, |n| n.0 + super::field::FRAMES <= now) {
+                names.free.push(name);
+            }
+        }
         self.structures.frame(now);
         self.pool.frame(now);
+        if let Some(ib_cache) = &self.ib_cache {
+            ib_cache.frame(now);
+        }
         self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);
     }
 
@@ -1122,13 +1851,14 @@ impl Rays {
 
     /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.
     pub(super) fn text(&self) -> String {
-        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, &t)| (at, t)).collect();
+        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, t)| (at, t.clone())).collect();
         lines.sort_unstable_by_key(|(at, _)| *at);
         let mut text = format!("from {:#x}\n", self.structures.va);
         for (at, t) in lines {
             let built = t.built.map_or("not built".into(), |b| format!("flags {:#x}{}", b.flags, if b.small { " made smaller" } else { "" }));
             let beside = t.beside.map_or("nothing beside".into(), |(place, bytes)| format!("beside {place:#x}+{bytes:#x}"));
-            text.push_str(&format!("{:#x} {:#x} {built} {beside}\n", self.structures.va + at, t.len));
+            let (lies, bytes) = t.lies.map_or((at, t.len), |l| (l.at, l.bytes));
+            text.push_str(&format!("{:#x} {bytes:#x} {built} {beside} at {:#x}\n", self.structures.va + at, self.structures.va + lies));
         }
         text
     }
@@ -1153,8 +1883,9 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; at most in a frame since the last line: \
+             {} sizes asked{}, {} taken, {} given back, {} without memory; {} of files copied to where they stay, {} MiB less, {} times there was no room for that; {} times one was named before it was built; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
+             {} times a new one of files waited for room, at most {} in a frame; \
              the builds work in {} buffers of {} MiB{small}{}",
             n(&c.built),
             n(&c.of_files),
@@ -1172,15 +1903,21 @@ impl Rays {
             kept >> 20,
             pool >> 20,
             n(&c.asked),
+            if keeps_sizes() { format!(" ({} of them known)", n(&c.known)) } else { String::new() },
             n(&c.taken),
             n(&c.given_back),
             n(&c.refused),
+            n(&c.files_small),
+            n(&c.files_less) >> 20,
+            n(&c.no_room),
             n(&c.early),
             c.materials.swap(0, Relaxed),
             c.files_new.swap(0, Relaxed),
             n(&c.files_full),
             c.counted.swap(0, Relaxed) >> 20,
             n(&c.allowed) >> 20,
+            n(&c.waited),
+            c.waited_most.swap(0, Relaxed),
             n(&c.benches),
             n(&c.bench_bytes) >> 20,
             if self.normals { "; beside them are normals alone" } else { "" }
@@ -1241,9 +1978,10 @@ fn of_nvidia(device: &ID3D12Device) -> bool {
 /// What a structure takes on a card that builds none: the engine keeps memory for it, and nobody ever fills or reads it.
 const NOBODY: u64 = 1024;
 
-/// Builds a structure without instances, and waits for it: its address.
-fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue, structures: &Field, mapper: &Mapper) -> Result<u64, String> {
-    let of = inputs(TOP, FAST_TRACE, 0, 0, &[]);
+/// Builds a structure without instances, or with one distant triangle no ray reaches (`far`), and waits for it: its address.
+fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue, structures: &Field, mapper: &Mapper, far: bool) -> Result<u64, String> {
+    let far = if far { Some(Far::new(device, own, structures)?) } else { None };
+    let of = far.as_ref().map_or_else(|| inputs(TOP, FAST_TRACE, 0, 0, &[]), Far::top);
     let [bytes, notes, _] = ask(own, &of);
     let at = structures.va + structures.take(bytes)?;
     let scratch = own_buffer(device, notes)?;
@@ -1257,6 +1995,10 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
+        if let Some(far) = &far {
+            tracing::info!("PC renderer: rays without a scene walk a structure with one distant triangle (XIAOHU_NATIVE_RT_EMPTY_FAR)");
+            far.build(&list);
+        }
         list.BuildRaytracingAccelerationStructure(&desc, None);
         list.Close().map_err(err("the empty structure's list"))?;
         mapper.before(queue)?;
@@ -1268,6 +2010,19 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
     }
     Ok(at)
 }
+
+/// Whether new structures of files wait while the engine's room is full and the card is short of memory (`XIAOHU_NATIVE_RAYS_WAIT=1`, off by default).
+pub(super) fn new_ones_wait() -> bool {
+    xiaohu_native_core::switch::on("XIAOHU_NATIVE_RAYS_WAIT")
+}
+
+#[path = "rays_far.rs"]
+mod far;
+use far::Far;
+
+#[path = "rays_turns.rs"]
+mod turns;
+use turns::Turns;
 
 #[cfg(test)]
 #[path = "rays_tests.rs"]

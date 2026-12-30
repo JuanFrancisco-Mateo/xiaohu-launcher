@@ -26,7 +26,15 @@ fn of_the_rows(row: &str) -> bool {
 }
 
 pub(crate) fn is(row: &str) -> bool {
-    of_the_rows(row) || of_the_panel(row) || of_the_mouse(row) || ways::is(row) || dualsense::is(row) || matches!(row, "generic_pads" | "hid_pads" | "hdr_paper_white")
+    of_the_rows(row)
+        || of_the_panel(row)
+        || of_the_mouse(row)
+        || ways::is(row)
+        || dualsense::is(row)
+        || matches!(
+            row,
+            "generic_pads" | "hid_pads" | "hdr_paper_white" | "picture_contrast" | "picture_saturation" | "picture_highlights" | "picture_shadows"
+        )
 }
 
 /// Why such a row cannot be changed.
@@ -59,6 +67,10 @@ pub(crate) fn set(row: &str, value: &str) -> bool {
         "generic_pads" => pads::set_generic(value != "0"),
         "hid_pads" => pads::set_stadia(value != "0"),
         "hdr_paper_white" => crate::render::hdr::set_white(value),
+        "picture_contrast" => crate::render::laid::set_contrast(value),
+        "picture_saturation" => crate::render::laid::set_saturation(value),
+        "picture_highlights" => crate::render::laid::set_highlights(value),
+        "picture_shadows" => crate::render::laid::set_shadows(value),
         _ if of_the_mouse(row) => {
             let on = value != "0";
             if let Err(why) = if row == "native_mouse" { mnk::set_native_aim(on) } else { mnk::set_menu_mouse(on) } {

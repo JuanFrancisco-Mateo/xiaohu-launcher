@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicU32;
 use xiaohu_native_game::settings::Light;
 
 use super::*;
-use crate::engine::parts::{ESTIMATE_SHARED, REFLECT_ROOM};
+use crate::engine::parts::{AIR_LAMPS, ESTIMATE_SHARED, LIGHT_BEHIND, REFLECT_ROOM, REFLECT_SKY, ROOM_CONTRAST, ROOM_SHINE, SKY_LIGHT};
 use crate::render::desc::Pipeline;
 use crate::render::decode::pc_format;
 use crate::render::rays::own_buffer;
@@ -21,6 +21,8 @@ use crate::render::rays::own_buffer;
 /// What a program of the engine's does that something of ours follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
+    /// Gives each surface the light of the probes, and what it reflects of that where no ray is sent for it.
+    Gathers,
     /// Has the light of surfaces that comes from others ready.
     Resolves,
     /// Keeps the light the visible surfaces send out.
@@ -40,7 +42,9 @@ pub(crate) enum Role {
 }
 
 /// By the sums of their programs ([`crate::render::created::hash`]).
-pub(super) const ROLES: [(u64, Role); 14] = [
+pub(super) const ROLES: [(u64, Role); 15] = [
+    // (It has two forms for two kinds of tiles of the same pictures, 2dc364df5d3278b8 and this one, which comes right behind the other in every frame.)
+    (0x940c_2635_dc13_12f4, Role::Gathers),
     (0x2fc5_d11e_ce80_c884, Role::Resolves),
     (0x34fb_51b8_a031_2e82, Role::Resolves),
     (0x5053_352a_c437_0ca1, Role::Resolves),
@@ -74,6 +78,9 @@ fn written(role: Role) -> Place {
         _ => 13,
     })
 }
+/// What the program of [`Role::Gathers`] writes: the light of the probes, and what is reflected of it, the second for what has two kinds of shine.
+const PROBES: Place = (1, 15);
+const SHINES: [Place; 2] = [(1, 12), (1, 13)];
 /// The picture's depth, for the program of [`Role::Misses`].
 const DEPTH_OF_MISSES: Place = (0, 125);
 /// What the first root constant of that program says its rays are from; from 2 on it is water, which keeps its sky.
@@ -134,6 +141,8 @@ impl Wanted {
     fn follows(&self, role: Role) -> bool {
         match role {
             Role::Resolves | Role::Transparent | Role::Measures => self.share > 0.0,
+            // (With one light everywhere nobody gathers points.)
+            Role::Gathers => self.share > 0.0 && self.neutral == 0.0,
             Role::Keeps => self.share > 0.0 || self.reflections > 0.0,
             Role::Air => self.share > 0.0 && self.air > 0.0,
             Role::Misses => self.reflections > 0.0,
@@ -145,19 +154,37 @@ impl Wanted {
 /// How much of the sky a reflection keeps with [`REFLECT_ROOM`]; it is made no brighter than the light around first.
 const SKY_KEPT: f32 = 0.5;
 
-/// What goes over what the engine's program of [`Role::Misses`] leaves for the surfaces of `layer`: the shares of the light around and of the sky, and
-/// whether the points are gathered for it. None: that program is left out, or the sky stays as it is. With `room` ([`REFLECT_ROOM`]) the points are those of
-/// the last resolve, a frame old at most; what one sees through stays without, for its image has places nothing is in.
-fn over_misses(wanted: &Wanted, layer: u32, room: bool) -> Option<([f32; 2], bool)> {
+/// The share of the light around that is reflected in a room with [`REFLECT_SKY`], as Classic has it.
+const ROOM_REFLECTED: f32 = 0.75;
+
+/// How much of the light from behind the eye, which the picture does not show, is made up for with [`LIGHT_BEHIND`].
+const BEHIND: f32 = 0.6;
+
+/// What goes over what the engine's program of [`Role::Misses`] leaves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Over {
+    /// The light around: its share and that of the sky, and whether the points are gathered for it.
+    Light([f32; 2], bool),
+    /// The sky where it reaches the place, the light around in rooms (`shaders/estimate_open.hlsl`), with the bits `reflect_open` takes.
+    Sky(u32),
+}
+
+/// That for the surfaces of `layer`. None: that program is left out, or the sky stays as it is. With `room` ([`REFLECT_ROOM`]) and `sky` ([`REFLECT_SKY`],
+/// whose programs are there) the points are those of the last resolve, a frame old at most. What one sees through has the second alone, which leaves the
+/// places of its image empty that nothing is in.
+fn over_misses(wanted: &Wanted, layer: u32, room: bool, sky: bool) -> Option<Over> {
+    let estimated = wanted.share > 0.0 && wanted.neutral == 0.0;
     match layer {
-        OPAQUE | SEEN_THROUGH if wanted.reflections > 0.0 => Some(([wanted.reflections, 0.0], true)),
-        OPAQUE if room && wanted.share > 0.0 && wanted.neutral == 0.0 => Some(([wanted.share, SKY_KEPT], false)),
+        OPAQUE | SEEN_THROUGH if wanted.reflections > 0.0 => Some(Over::Light([wanted.reflections, 0.0], true)),
+        OPAQUE if sky && estimated => Some(Over::Sky(if room { 2 } else { 0 })),
+        SEEN_THROUGH if sky && estimated => Some(Over::Sky(1)),
+        OPAQUE if room && estimated => Some(Over::Light([wanted.share, SKY_KEPT], false)),
         _ => None,
     }
 }
 
 /// Ours, in the order of [`CODE`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
     Keep,
     Mean,
@@ -172,6 +199,12 @@ enum Part {
     Nothing,
     Measured,
     RaiseShared,
+    OpenSky,
+    SkyMeter,
+    ReflectOpen,
+    RaiseOpen,
+    TellRooms,
+    HoldShine,
 }
 const CODE: [&[u8]; 12] = [
     include_bytes!("../../shaders/estimate_keep.dxil"),
@@ -189,14 +222,49 @@ const CODE: [&[u8]; 12] = [
 ];
 /// Compiled from `raise_shared` in `shaders/estimate.hlsl`; empty until somebody compiles it.
 const CODE_SHARED: &[u8] = include_bytes!("../../shaders/estimate_raise_shared.dxil");
+/// Compiled from `shaders/estimate_open.hlsl`, in the order of [`OPEN`]; empty until somebody compiles them.
+const CODE_OPEN: [&[u8]; 4] = [
+    include_bytes!("../../shaders/estimate_open_sky.dxil"),
+    include_bytes!("../../shaders/estimate_sky_meter.dxil"),
+    include_bytes!("../../shaders/estimate_reflect_open.dxil"),
+    include_bytes!("../../shaders/estimate_raise_open.dxil"),
+];
+const OPEN: [Part; 4] = [Part::OpenSky, Part::SkyMeter, Part::ReflectOpen, Part::RaiseOpen];
+/// Compiled from `shaders/estimate_shine.hlsl`, in the order of [`SHINE`].
+const CODE_SHINE: [&[u8]; 2] = [include_bytes!("../../shaders/estimate_tell_rooms.dxil"), include_bytes!("../../shaders/estimate_hold_shine.dxil")];
+const SHINE: [Part; 2] = [Part::TellRooms, Part::HoldShine];
 const CORNER: &[u8] = include_bytes!("../../shaders/estimate_corner.dxil");
 const MIRROR: &[u8] = include_bytes!("../../shaders/estimate_mirror.dxil");
 
+const GATHERED: [(Part, [u32; 2], u32); 3] = [(Part::Place, [8, 9], 1), (Part::Gather, [5, 90], 1), (Part::GatherMore, [450, 1], 1)];
+
+const SKIP_GATHER_MORE: &str = "XIAOHU_NATIVE_ESTIMATE_SKIP_GATHER_MORE";
+
+/// `XIAOHU_NATIVE_ESTIMATE_SKIP_GATHER_MORE=1` (off by default): omit `Part::GatherMore` when
+/// gathering points for [`Part::Reflect`], which only reads the base points written by `Place` and
+/// `Gather` and never reads the extra-depth slots populated by `GatherMore` (`OTHERS` in
+/// `shaders/estimate.hlsl`).
+fn skip_gather_more() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on(SKIP_GATHER_MORE))
+}
+
+/// Passes to run behind [`Role::Misses`] when the reflection depth buffer is known.
+fn reflection_parts(groups: [u32; 2], gathers: bool, skip_gather_more: bool) -> ([(Part, [u32; 2], u32); 4], usize) {
+    let reflect = (Part::Reflect, groups, 1);
+    match (gathers, skip_gather_more) {
+        (false, _) => ([reflect, reflect, reflect, reflect], 1),
+        (true, true) => ([GATHERED[0], GATHERED[1], reflect, reflect], 3),
+        (true, false) => ([GATHERED[0], GATHERED[1], GATHERED[2], reflect], 4),
+    }
+}
+
 /// What each part is called where the card's time goes by names ([`clock`]): without one it counted as the engine's program in front of it.
-const NAMES: [&str; 13] = [
+const NAMES: [&str; 19] = [
     "light estimate: keep", "light estimate: mean", "light estimate: place", "light estimate: gather", "light estimate: gather more", "light estimate: raise",
     "light estimate: air", "light estimate: reflect", "light estimate: bound", "light estimate: neutral", "light estimate: nothing", "light estimate: measured",
-    "light estimate: raise, shared",
+    "light estimate: raise, shared", "light estimate: open sky", "light estimate: sky meter", "light estimate: reflect, open sky",
+    "light estimate: raise, open sky", "light estimate: tell rooms", "light estimate: hold shine",
 ];
 
 /// Whether the light of each pixel may be worked out once for four at one depth (`raise_shared` in `shaders/estimate.hlsl`, [`ESTIMATE_SHARED`]): only without
@@ -213,6 +281,90 @@ fn shares(rays: bool) -> bool {
     true
 }
 
+/// Whether rooms are lit by what is near each surface more than by the mean of the whole picture, without a shade of ours in creases ([`ROOM_CONTRAST`]): that
+/// is `raise_shared` with its second number above 0, so it needs that program too.
+fn contrasts(rays: bool) -> bool {
+    if rays || !ROOM_CONTRAST.wanted() {
+        return false;
+    }
+    if !has_shared() {
+        ROOM_CONTRAST.is_not("shaders/estimate_raise_shared.dxil was never compiled");
+        return false;
+    }
+    ROOM_CONTRAST.is_there("the light around goes by what is near a surface, a fifth of it by the whole picture and not half, and creases have no shade of ours");
+    true
+}
+
+/// Whether the sky is reflected where it reaches and the light around in rooms ([`REFLECT_SKY`]): only without rays, and only with programs of its own.
+fn tells_the_sky(rays: bool) -> bool {
+    if rays || !REFLECT_SKY.wanted() {
+        return false;
+    }
+    if !has_open() {
+        REFLECT_SKY.is_not("shaders/estimate_open_sky.dxil and those that go with it were never compiled");
+        return false;
+    }
+    REFLECT_SKY.is_there("paint, floors and windows reflect the sky where it reaches them, and the light around in rooms");
+    true
+}
+
+/// Whether the engine's own light stays where it is brighter than ours, which is under the open sky ([`SKY_LIGHT`]): as [`tells_the_sky`].
+fn keeps_the_sky(rays: bool) -> bool {
+    if rays || !SKY_LIGHT.wanted() {
+        return false;
+    }
+    if !has_open() {
+        SKY_LIGHT.is_not("shaders/estimate_raise_open.dxil and the three that go with it were never compiled");
+        return false;
+    }
+    SKY_LIGHT.is_there("shade under the open sky keeps the sky's light, and rooms are lit by what is near");
+    true
+}
+
+/// Whether what faces the eye gets some of the light from behind it ([`LIGHT_BEHIND`]): `raise_open` does it, so rooms are lit as with [`ROOM_CONTRAST`] then.
+fn makes_up_behind(rays: bool) -> bool {
+    if rays || !LIGHT_BEHIND.wanted() {
+        return false;
+    }
+    if !has_open() {
+        LIGHT_BEHIND.is_not("shaders/estimate_raise_open.dxil and the three that go with it were never compiled");
+        return false;
+    }
+    LIGHT_BEHIND.is_there("what faces the eye gets some of the light from behind it, which the picture does not show, and rooms are lit by what is near");
+    true
+}
+
+/// Whether what things reflect of the probes' light is held to the light around in rooms ([`ROOM_SHINE`]): only without rays, for with them the probes see the
+/// walls, and only with programs of its own.
+fn holds_shine(rays: bool) -> bool {
+    if rays || !ROOM_SHINE.wanted() {
+        return false;
+    }
+    if !has_shine() {
+        ROOM_SHINE.is_not("shaders/estimate_tell_rooms.dxil and estimate_hold_shine.dxil were never compiled");
+        return false;
+    }
+    ROOM_SHINE.is_there("doors and people in a room do not reflect a sky that is not there");
+    true
+}
+
+pub(super) fn has_shine() -> bool {
+    CODE_SHINE.iter().all(|code| !code.is_empty())
+}
+
+pub(super) fn has_open() -> bool {
+    CODE_OPEN.iter().all(|code| !code.is_empty())
+}
+
+/// Whether the lamps' light in the air stays whole ([`AIR_LAMPS`], [`Recorder::hold_air`]): only without rays, for with them nothing of ours follows.
+fn keeps_lamps(rays: bool) -> bool {
+    if rays || !AIR_LAMPS.wanted() {
+        return false;
+    }
+    AIR_LAMPS.is_there("what is in the air is held to the light around before the lamps' light is added to it, not after");
+    true
+}
+
 pub(super) fn has_shared() -> bool {
     !CODE_SHARED.is_empty()
 }
@@ -220,13 +372,17 @@ pub(super) fn has_shared() -> bool {
 /// The bytes of what is kept from frame to frame, as `shaders/estimate.hlsl` has it: the cells and the points.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (79 * CELLS + 2) * 16;
-const POINT_BYTES: u64 = (160 * 90 * 16 + 2) * 16;
+/// (Behind the points one place for each cell and one more are those of `shaders/estimate_open.hlsl`, and the last, one for each point, those of
+/// `shaders/estimate_shine.hlsl`.)
+const POINT_BYTES: u64 = (160 * 90 * 16 + 2 + CELLS + 1 + 160 * 90) * 16;
 
 struct Passes {
     signature: ID3D12RootSignature,
     parts: Vec<ID3D12PipelineState>,
     /// Created on first use when `ESTIMATE_SHARED` is active; failure here never breaks the other passes.
     raise_shared: OnceLock<Option<ID3D12PipelineState>>,
+    /// The same for [`OPEN`] and, behind them, [`SHINE`].
+    open: [OnceLock<Option<ID3D12PipelineState>>; 6],
     /// For a mirror's view, by the format of what is drawn into.
     mirror: Mutex<Vec<(u32, Option<ID3D12PipelineState>)>>,
     cells: ID3D12Resource,
@@ -249,6 +405,18 @@ pub(super) struct Estimate {
     pub(super) without_rays: AtomicBool,
     /// See [`shares`].
     pub(super) shared: AtomicBool,
+    /// See [`contrasts`].
+    pub(super) contrast: AtomicBool,
+    /// See [`tells_the_sky`].
+    pub(super) open: AtomicBool,
+    /// See [`keeps_the_sky`].
+    pub(super) sky: AtomicBool,
+    /// See [`makes_up_behind`].
+    pub(super) behind: AtomicBool,
+    /// See [`holds_shine`].
+    pub(super) shine: AtomicBool,
+    /// See [`keeps_lamps`].
+    pub(super) lamps_whole: AtomicBool,
     passes: OnceLock<Option<Passes>>,
     colours: Mutex<Option<Colours>>,
     /// The roles somebody followed already (for the log).
@@ -258,7 +426,18 @@ pub(super) struct Estimate {
 impl Default for Estimate {
     fn default() -> Estimate {
         let rays = crate::render::light::rays();
-        Estimate { without_rays: AtomicBool::new(!rays), shared: AtomicBool::new(shares(rays)), passes: OnceLock::new(), colours: Mutex::default(), said: AtomicU32::new(0) }
+        Estimate {
+            without_rays: AtomicBool::new(!rays),
+            shared: AtomicBool::new(shares(rays)), lamps_whole: AtomicBool::new(keeps_lamps(rays)),
+            contrast: AtomicBool::new(contrasts(rays)),
+            open: AtomicBool::new(tells_the_sky(rays)),
+            sky: AtomicBool::new(keeps_the_sky(rays)),
+            behind: AtomicBool::new(makes_up_behind(rays)),
+            shine: AtomicBool::new(holds_shine(rays)),
+            passes: OnceLock::new(),
+            colours: Mutex::default(),
+            said: AtomicU32::new(0),
+        }
     }
 }
 
@@ -288,7 +467,7 @@ impl Passes {
         let signature: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, CODE[0]) }.map_err(err("the light estimate's root signature"))?;
         let parts = CODE.iter().map(|bytes| compute_pso(device, &signature, bytes)).collect::<Result<Vec<_>, _>>()?;
         // (New memory of the card's is nought: nothing is kept yet, which the programs ask first.)
-        Ok(Passes { signature, parts, raise_shared: OnceLock::new(), mirror: Mutex::default(), cells: own_buffer(device, CELL_BYTES)?, points: own_buffer(device, POINT_BYTES)? })
+        Ok(Passes { signature, parts, raise_shared: OnceLock::new(), open: Default::default(), mirror: Mutex::default(), cells: own_buffer(device, CELL_BYTES)?, points: own_buffer(device, POINT_BYTES)? })
     }
 
     /// The shared-quad `raise` pipeline, built once on first use; `None` if uncompiled or refused by the driver.
@@ -301,6 +480,20 @@ impl Passes {
                 compute_pso(device, &self.signature, CODE_SHARED)
                     .inspect_err(|e| tracing::warn!("light estimate: raise_shared unavailable, falling back to raise: {e}"))
                     .ok()
+            })
+            .as_ref()
+    }
+
+    /// One of [`OPEN`] or [`SHINE`], built once on first use; `None` if it was never compiled or the driver refuses it.
+    fn open(&self, device: &ID3D12Device, part: Part) -> Option<&ID3D12PipelineState> {
+        let n = OPEN.iter().chain(&SHINE).position(|&one| one as usize == part as usize)?;
+        let code = if n < OPEN.len() { CODE_OPEN[n] } else { CODE_SHINE[n - OPEN.len()] };
+        self.open[n]
+            .get_or_init(|| {
+                if code.is_empty() {
+                    return None;
+                }
+                compute_pso(device, &self.signature, code).inspect_err(|e| tracing::warn!("{} is not to be had, the sky is not told from a room: {e}", NAMES[part as usize])).ok()
             })
             .as_ref()
     }
@@ -452,7 +645,33 @@ impl Recorder {
     /// nothing for it: [`REFLECT_ROOM`] is for that.)
     pub(super) fn misses_nothing(&self, pipe: Pipe) -> bool {
         let layer = ctx!(self, pipe.values().1, u32);
-        layer <= SEEN_THROUGH && over_misses(&Wanted::now(), layer, REFLECT_ROOM.on()).is_none()
+        layer <= SEEN_THROUGH && over_misses(&Wanted::now(), layer, REFLECT_ROOM.on(), self.tells_the_sky()).is_none()
+    }
+
+    /// What the first constant of the program of [`Role::Misses`] says its rays are from: [`OPAQUE`], [`SEEN_THROUGH`], or water.
+    pub(in crate::render) fn whose_misses(&self, pipe: Pipe) -> u32 {
+        ctx!(self, pipe.values().1, u32)
+    }
+
+    /// Whether the sky is told from rooms just now. (All of its programs or none: with one of them missing the sky's light would stay in rooms.)
+    fn tells_the_sky(&self) -> bool {
+        self.r.estimate.open.load(Relaxed) && REFLECT_SKY.works() && self.has(&OPEN)
+    }
+
+    /// Whether the engine's own light stays where it is brighter, just now. What tells the sky from rooms brings it with it: the engine blends its light into what we
+    /// wrote the frame before, so with ours over all of it there would be no sky left to tell.
+    fn keeps_the_sky(&self) -> bool {
+        self.tells_the_sky() || self.r.estimate.sky.load(Relaxed) && SKY_LIGHT.works() && self.has(&[Part::RaiseOpen])
+    }
+
+    /// Whether what faces the eye gets some of the light from behind it, just now.
+    fn makes_up_behind(&self) -> bool {
+        self.r.estimate.behind.load(Relaxed) && LIGHT_BEHIND.works()
+    }
+
+    /// Whether these of [`OPEN`] or [`SHINE`] can run.
+    fn has(&self, parts: &[Part]) -> bool {
+        self.passes().is_some_and(|p| parts.iter().all(|&part| p.open(&self.r.device, part).is_some()))
     }
 
     /// In place of that program: what its rays reflect is nothing.
@@ -475,7 +694,9 @@ impl Recorder {
     unsafe fn run_passes(&mut self, list: &ID3D12GraphicsCommandList7, image: &Seen, depth: u32, [level, other]: [f32; 2], size: [u32; 2], parts: &[(Part, [u32; 2], u32)]) {
         let Some(p) = self.passes() else { return };
         let views = self.r.views.clone();
-        let words = [level.to_bits(), other.to_bits(), size[0], size[1], 0, 0];
+        // (The last is for `raise_open` alone.)
+        let behind = if self.makes_up_behind() { BEHIND } else { 0.0 };
+        let words = [level.to_bits(), other.to_bits(), size[0], size[1], 0, behind.to_bits()];
         // SAFETY: a list with the views' heap; the engine's program has just used what the two slots show, in the layouts they need; buffers and
         // programs that live as long as the renderer.
         unsafe {
@@ -491,6 +712,10 @@ impl Recorder {
                 self.timed(1 << 61 | part as u64, || format!("our own: {}", NAMES[part as usize]));
                 let pso = match part {
                     Part::RaiseShared => match p.raise_shared(&self.r.device) {
+                        Some(pso) => pso,
+                        None => continue,
+                    },
+                    Part::OpenSky | Part::SkyMeter | Part::ReflectOpen | Part::RaiseOpen | Part::TellRooms | Part::HoldShine => match p.open(&self.r.device, part) {
                         Some(pso) => pso,
                         None => continue,
                     },
@@ -523,9 +748,9 @@ impl Recorder {
     /// # Safety
     /// The dispatch was recorded just now, with [`Recorder::arguments`]; the context's thread.
     pub(super) unsafe fn follow(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, plan: &Plan, role: Role) {
-        const GATHERED: [(Part, [u32; 2], u32); 3] = [(Part::Place, [8, 9], 1), (Part::Gather, [5, 90], 1), (Part::GatherMore, [450, 1], 1)];
         let wanted = Wanted::now();
-        let over = if role == Role::Misses { over_misses(&wanted, ctx!(self, pipe.values().1, u32), REFLECT_ROOM.on()) } else { None };
+        let layer = ctx!(self, pipe.values().1, u32);
+        let over = if role == Role::Misses { over_misses(&wanted, layer, REFLECT_ROOM.on(), self.tells_the_sky()) } else { None };
         if over.is_none() && (role == Role::Misses || !wanted.follows(role)) {
             return;
         }
@@ -534,6 +759,9 @@ impl Recorder {
             let Some(roots) = pipe.roots(self.ctx) else { return };
             if role == Role::Measures {
                 return self.light_measured(list, pipe, &roots, wanted.share);
+            }
+            if role == Role::Gathers {
+                return self.hold_shine(list, &roots, plan, wanted.share);
             }
             let volume = matches!(role, Role::Air | Role::Transparent);
             let format = if role == Role::Resolves { 42 } else { 26 };
@@ -551,41 +779,122 @@ impl Recorder {
                     let Some(depth) = self.read_by(1, &roots, plan, |s| s.shows_depth(false) && s.size() == size) else {
                         return self.r.why("light estimate: no depth of the picture's size where the engine resolves its light");
                     };
-                    let use_shared = self.r.estimate.shared.load(Relaxed)
-                        && ESTIMATE_SHARED.works()
+                    let contrast = self.r.estimate.contrast.load(Relaxed) && ROOM_CONTRAST.works();
+                    let use_shared = (contrast || self.r.estimate.shared.load(Relaxed) && ESTIMATE_SHARED.works())
                         && self.passes().is_some_and(|p| p.raise_shared(&self.r.device).is_some());
-                    let raise = match use_shared {
-                        true => (Part::RaiseShared, size.map(|s| s.div_ceil(16)), 1),
-                        false => (Part::Raise, groups, 1),
+                    // (With the contrast of rooms, too, where it is there: it holds a room's light as its lamp leaves the view, which `raise_shared` does not.)
+                    let sky = self.keeps_the_sky();
+                    let (raise, second) = if sky || (contrast || self.makes_up_behind()) && self.has(&[Part::RaiseOpen]) {
+                        ((Part::RaiseOpen, groups, 1), sky)
+                    } else if use_shared {
+                        ((Part::RaiseShared, size.map(|s| s.div_ceil(16)), 1), contrast)
+                    } else {
+                        ((Part::Raise, groups, 1), false)
                     };
-                    let parts = [GATHERED[0], GATHERED[1], GATHERED[2], raise];
-                    self.run_passes(list, &image, depth.slot, [wanted.share, 0.0], size, &parts);
+                    // (The engine's own light tells where the sky is seen from; `raise` writes over it.)
+                    let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::OpenSky, [8, 9], 1), raise];
+                    let without = [parts[0], parts[1], parts[2], parts[4]];
+                    let parts: &[(Part, [u32; 2], u32)] = if self.tells_the_sky() { &parts } else { &without };
+                    // (The second number: see `raise_shared` and `raise_open`. `raise` and what gathers do not read it.)
+                    self.run_passes(list, &image, depth.slot, [wanted.share, if second { 1.0 } else { 0.0 }], size, parts);
                 }
                 Role::Keeps => self.run_passes(list, &image, image.slot, [wanted.share, 0.0], size, &[(Part::Keep, [64, 36], 1), (Part::Mean, [1, 1], 1)]),
                 Role::Air | Role::Transparent => {
                     let most = if role == Role::Air { wanted.air } else { 1.0 };
-                    let deep = image.tex.title.depth.div_ceil(2);
-                    self.run_passes(list, &image, image.slot, [wanted.share, most], size, &[(Part::Air, groups, deep)]);
+                    self.hold_down(list, &image, wanted.share, most);
                 }
                 _ => {
-                    let Some((shares, gathers)) = over else { return };
+                    let Some(over) = over else { return };
                     // (Its picture is half the scene's.)
                     let twice = |s: &Seen| s.shows_depth(true) && (0..2).all(|i| s.size()[i].abs_diff(2 * size[i]) <= 1);
                     let depth = match self.seen(1, &roots, DEPTH_OF_MISSES).filter(&twice) {
                         None => self.read_by(1, &roots, plan, twice),
                         there => there,
                     };
-                    match depth {
-                        Some(depth) => {
-                            let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Reflect, groups, 1)];
-                            self.run_passes(list, &image, depth.slot, shares, depth.size(), &parts[if gathers { 0 } else { 3 }..]);
+                    match (over, depth) {
+                        (Over::Sky(how), Some(depth)) => {
+                            // (How bright the sky is that comes in is asked of the first layer alone, which is the opaque one.)
+                            let parts = [(Part::SkyMeter, [1, 1], 1), (Part::ReflectOpen, groups, 1)];
+                            self.run_passes(list, &image, depth.slot, [ROOM_REFLECTED, how as f32], depth.size(), &parts[usize::from(layer != OPAQUE)..]);
                         }
-                        None => self.run_passes(list, &image, image.slot, shares, size, &[(Part::Bound, groups, 1)]),
+                        // Without it nobody can say what the sky reaches: nothing, as without all this.
+                        (Over::Sky(_), None) => {
+                            self.r.why("reflections without rays: no depth of twice their size, so nothing in place of the sky");
+                            self.run_passes(list, &image, image.slot, [0.0; 2], size, &[(Part::Nothing, groups, 1)]);
+                        }
+                        (Over::Light(shares, gathers), Some(depth)) => {
+                            let (parts, len) = reflection_parts(groups, gathers, skip_gather_more());
+                            self.run_passes(list, &image, depth.slot, shares, depth.size(), &parts[..len]);
+                        }
+                        (Over::Light(shares, _), None) => self.run_passes(list, &image, image.slot, shares, size, &[(Part::Bound, groups, 1)]),
                     }
                 }
             }
             self.say_once(role, size, wanted.share);
         }
+    }
+
+    /// With [`ROOM_SHINE`], behind the last form of the program of [`Role::Gathers`]: in a room, what things reflect of the probes' light is the light around where it
+    /// is a sky's (`shaders/estimate_shine.hlsl`). The points are those of the last resolve, a frame old.
+    ///
+    /// # Safety
+    /// As [`Self::follow`].
+    unsafe fn hold_shine(&mut self, list: &ID3D12GraphicsCommandList7, roots: &Roots, plan: &Plan, share: f32) {
+        if !self.r.estimate.shine.load(Relaxed) || !ROOM_SHINE.works() || !self.has(&SHINE) {
+            return;
+        }
+        // SAFETY: the caller's.
+        unsafe {
+            // (All of them first: behind a pass of ours the program's tables are no longer there.)
+            let probes = self.seen(1, roots, PROBES).filter(|i| pc_format(i.tex.title.format) == 42 && !i.tex.title.volume());
+            let shines = SHINES.map(|place| self.seen(1, roots, place).filter(|i| pc_format(i.tex.title.format) == 26 && !i.tex.title.volume()));
+            let Some(probes) = probes else {
+                return self.r.why("light estimate: no light of the probes where the engine gathers it");
+            };
+            let size = probes.size();
+            let Some(depth) = self.read_by(1, roots, plan, |s| s.shows_depth(false) && s.size() == size) else {
+                return self.r.why("light estimate: no depth of the picture's size where the engine gathers the probes' light");
+            };
+            self.run_passes(list, &probes, depth.slot, [share, 0.0], size, &[(Part::TellRooms, [20, 12], 1)]);
+            for shine in shines.iter().flatten().filter(|i| i.size() == size) {
+                self.run_passes(list, shine, depth.slot, [share, 0.0], size, &[(Part::HoldShine, size.map(|s| s.div_ceil(8)), 1)]);
+            }
+            self.say_once(Role::Gathers, size, share);
+        }
+    }
+
+    /// The light in a volume is no more than `most` times the light around.
+    ///
+    /// # Safety
+    /// As [`Self::follow`].
+    unsafe fn hold_down(&mut self, list: &ID3D12GraphicsCommandList7, image: &Seen, share: f32, most: f32) {
+        let size = image.size();
+        let deep = image.tex.title.depth.div_ceil(2);
+        // SAFETY: the caller's.
+        unsafe { self.run_passes(list, image, image.slot, [share, most], size, &[(Part::Air, size.map(|s| s.div_ceil(8)), deep)]) };
+    }
+
+    /// With [`AIR_LAMPS`], right before the engine's program of [`Role::Air`]. By then the volume has the light of the sun, the sky and clouds along each line
+    /// of sight, which is too much in a room without rays; that is held down here, and the lamps' light is added whole behind it. (Held down behind that
+    /// program, as without the switch, the haze round a lamp at night is no brighter than the mean of a dark picture.) Whether something was recorded: the
+    /// engine's pipeline and arguments have to be set again, and [`Self::follow`] has nothing left to do. If the volume is not as it should be, that says so.
+    ///
+    /// # Safety
+    /// Behind [`Recorder::arguments`] for that dispatch and the barriers in front of it; the context's thread.
+    pub(super) unsafe fn hold_air(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe) -> bool {
+        let wanted = Wanted::now();
+        if !self.r.estimate.lamps_whole.load(Relaxed) || !AIR_LAMPS.works() || !wanted.follows(Role::Air) {
+            return false;
+        }
+        // SAFETY: the caller's.
+        unsafe {
+            let Some(roots) = pipe.roots(self.ctx) else { return false };
+            let image = self.seen(1, &roots, written(Role::Air));
+            let Some(image) = image.filter(|i| pc_format(i.tex.title.format) == 26 && i.tex.title.volume()) else { return false };
+            self.hold_down(list, &image, wanted.share, wanted.air);
+            self.say_once(Role::Air, image.size(), wanted.share);
+        }
+        true
     }
 
     /// The light the engine measured is no less than the light around.
@@ -703,22 +1012,47 @@ impl Recorder {
 mod over {
     use super::*;
 
+    /// (Written the other way round it would not have compiled, and an empty program only makes its switch do nothing: nobody would have seen why.)
+    #[test]
+    fn the_program_for_the_sky_has_its_bits_before_it_asks_for_them() {
+        let text = include_str!("../../shaders/estimate_open.hlsl");
+        assert_eq!(text.matches("uint how =").count(), 1);
+        assert!(text.find("uint how =").unwrap() < text.find("(how &").unwrap());
+    }
+
     #[test]
     fn what_rays_without_a_hit_reflect() {
         let usual = Wanted { share: 0.8, neutral: 0.0, reflections: 0.0, air: 1.0, mirror: 1.0 };
         // Without the switch and the setting: nothing, for whatever surface.
-        assert!((0..4).all(|layer| over_misses(&usual, layer, false).is_none()));
+        assert!((0..4).all(|layer| over_misses(&usual, layer, false, false).is_none()));
         // With the switch the light around on what is opaque alone, from points that are there already.
-        assert_eq!(over_misses(&usual, OPAQUE, true), Some(([0.8, SKY_KEPT], false)));
-        assert!((1..4).all(|layer| over_misses(&usual, layer, true).is_none()));
-        // Nobody gathers points then.
-        assert_eq!(over_misses(&Wanted { share: 0.0, ..usual }, OPAQUE, true), None);
-        assert_eq!(over_misses(&Wanted { neutral: 0.3, ..usual }, OPAQUE, true), None);
-        // The player's setting goes first, and is what it was. Water keeps its sky.
-        let set = Wanted { reflections: 1.0, ..usual };
-        for room in [false, true] {
-            assert!([OPAQUE, SEEN_THROUGH].iter().all(|&layer| over_misses(&set, layer, room) == Some(([1.0, 0.0], true))));
-            assert_eq!(over_misses(&set, 2, room), None);
+        assert_eq!(over_misses(&usual, OPAQUE, true, false), Some(Over::Light([0.8, SKY_KEPT], false)));
+        assert!((1..4).all(|layer| over_misses(&usual, layer, true, false).is_none()));
+        // With the sky told from rooms: windows too, and both switches together on what is opaque.
+        assert_eq!([false, true].map(|room| over_misses(&usual, OPAQUE, room, true)), [Some(Over::Sky(0)), Some(Over::Sky(2))]);
+        assert_eq!([false, true].map(|room| over_misses(&usual, SEEN_THROUGH, room, true)), [Some(Over::Sky(1)); 2]);
+        assert!((2..4).all(|layer| over_misses(&usual, layer, true, true).is_none()));
+        for (room, sky) in [(false, false), (false, true), (true, false), (true, true)] {
+            // Nobody gathers points then.
+            assert_eq!(over_misses(&Wanted { share: 0.0, ..usual }, OPAQUE, room, sky), None);
+            assert_eq!(over_misses(&Wanted { neutral: 0.3, ..usual }, OPAQUE, room, sky), None);
+            // The player's setting goes first, and is what it was. Water keeps its sky.
+            let set = Wanted { reflections: 1.0, ..usual };
+            assert!([OPAQUE, SEEN_THROUGH].iter().all(|&layer| over_misses(&set, layer, room, sky) == Some(Over::Light([1.0, 0.0], true))));
+            assert_eq!(over_misses(&set, 2, room, sky), None);
         }
+    }
+
+    #[test]
+    fn reflection_passes_skip_gather_more_only_when_switched_on() {
+        let groups = [20, 11];
+        let of = |gathers, skip| {
+            let (parts, len) = reflection_parts(groups, gathers, skip);
+            parts[..len].iter().map(|p| p.0).collect::<Vec<_>>()
+        };
+        assert_eq!(of(true, false), [Part::Place, Part::Gather, Part::GatherMore, Part::Reflect]);
+        assert_eq!(of(true, true), [Part::Place, Part::Gather, Part::Reflect]);
+        assert_eq!(of(false, false), [Part::Reflect]);
+        assert_eq!(of(false, true), [Part::Reflect]);
     }
 }

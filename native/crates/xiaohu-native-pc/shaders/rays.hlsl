@@ -213,8 +213,8 @@ static const uint NOBODY = 0xffffffff, UNKEPT = 0xfffffffe;
 cbuffer Finding : register(b0) {
     // How many instances, where their descriptions begin in `from`, where in the pool the answers go (all ones: nobody asks).
     uint many, descriptions, answers;
-    // Where the structures' memory begins, and how many entries `others` has.
-    uint low, high, entries;
+    // Where the structures' memory begins, how many entries `others` has, and how many of them, the first, belong to names.
+    uint low, high, entries, names;
 };
 
 [RootSignature(ROOT)]
@@ -247,6 +247,10 @@ void instances(uint3 id : SV_DispatchThreadID) {
     d[3].y &= 0x0fffffff;
 #endif
     if (none) d[3].zw = 0;
+    else if (n < names) {
+        uint there = low + 256 * others.Load(4 * n + 4);
+        d[3].zw = uint2(there, high + (there < low ? 1 : 0));
+    }
     for (uint j = 0; j < 4; ++j) beside.Store4(64 * id.x + 16 * j, d[j]);
     if (answers != NOBODY) to.Store(answers + 4 * id.x, place == UNKEPT ? NOBODY : place);
 }

@@ -1,9 +1,9 @@
-//! "60 fps" by the card and the picture (`XIAOHU_NATIVE_FPS60_CLEVER=1`, off by itself): one table of what it says on which card, in the place of the one set
-//! for an RTX 40 or 50 in [`super::begin`]. Without the switch nothing here is asked.
+//! "60 fps" by the card and the picture (on by itself for every RTX; `XIAOHU_NATIVE_FPS60_CLEVER=0`: as before, one set for an RTX 40 or 50 alone, in
+//! [`super::begin`]): one table of what it says on which card. It counts only where the player has turned "60 fps" on.
 //!
 //! Only one thing is measured: an RTX 4070 at 2560x1440 with Balanced drew 63 frames a second in the city by day (29 Dec 2026). The rest is reckoned from
-//! that, from players' records and from what the cards do in other games, so an RTX 40 or 50 of more than 8 GB has at 2560x1440 what it has without the
-//! switch.
+//! that, from players' records and from what the cards do in other games, so an RTX 40 or 50 of more than 8 GB has at 2560x1440 what it had before this
+//! table. A Radeon has rows here too, but gets them only with `=1`: none of them was ever run on one.
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -21,6 +21,9 @@ const ALL: [&str; 6] = [MODEL, SCALE, FAR, LEAD, RAYS, RECONSTRUCTION];
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Said {
     Off,
+    /// Nothing is said: for an RTX.
+    ByItself,
+    /// `1`: for a Radeon RX 6000, 7000 or 9000 as well.
     On,
     /// `small`, for a test on a larger card: as if the card had 8 GB.
     Small,
@@ -30,13 +33,18 @@ fn meant(text: Option<&str>) -> Said {
     match text.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" => Said::On,
         "small" => Said::Small,
-        _ => Said::Off,
+        "0" | "off" | "false" | "no" => Said::Off,
+        _ => Said::ByItself,
     }
 }
 
 fn said() -> Said {
     static SAID: OnceLock<Said> = OnceLock::new();
-    *SAID.get_or_init(|| meant(std::env::var(SWITCH).ok().as_deref()))
+    *SAID.get_or_init(|| match meant(std::env::var(SWITCH).ok().as_deref()) {
+        // (`XIAOHU_NATIVE_FPS60_SHARP=1` is made for the one set, and goes on doing what it did.)
+        Said::ByItself if xiaohu_native_core::switch::on("XIAOHU_NATIVE_FPS60_SHARP") => Said::Off,
+        said => said,
+    })
 }
 
 pub(crate) fn is_clever() -> bool {
@@ -116,6 +124,11 @@ fn row_of(card: &str, memory: u64) -> Option<Row> {
     })
 }
 
+/// Whether "60 fps" can be chosen on the card of this name.
+fn offers(card: &str, said: Said) -> bool {
+    row_of(card, 0).is_some() && (rig::radeon_pace(card).is_none() || matches!(said, Said::On | Said::Small))
+}
+
 /// What is chosen, and where.
 #[derive(Clone, Debug)]
 struct Here<'a> {
@@ -136,6 +149,13 @@ struct Here<'a> {
     fixed: Vec<&'static str>,
 }
 
+/// What stays whatever the table says, besides what is said outside. An RTX 40 or 50 had the button before there was a table, and its text said that ray tracing
+/// stays as the player has it; Ray Reconstruction went on, too. (With 8 GB the launcher has no rays by itself: who has them there chose them.)
+fn as_promised(card: &str, rays: bool, reconstruction: bool, rests: bool) -> Vec<&'static str> {
+    let before = crate::render::is_rtx_40_or_50(card);
+    [(RAYS, before && rays), (RECONSTRUCTION, before && reconstruction && !rests)].into_iter().filter(|&(_, stays)| stays).map(|(name, _)| name).collect()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Plan {
     card: String,
@@ -143,9 +163,13 @@ pub(super) struct Plan {
     /// The variables and what they get. What costs no more already stays, and so does what is said outside.
     pub(super) rows: Vec<(&'static str, &'static str)>,
     hope: Hope,
+    /// The most of the width that is drawn. What a player chose stays up to there.
+    step: f64,
+    /// Ray Reconstruction goes on and makes the pictures.
+    beside: bool,
 }
 
-/// How much of the width it may have drawn, the finest first. Finer ones stay where a player chose them and they fit, and less is the player's own choice.
+/// How much of the width it may have drawn, the finest first. Less is the player's own choice, and stays.
 const STEPS: [(&str, f64); 3] = [("quality", 2.0 / 3.0), ("balanced", BALANCED), ("performance", PERFORMANCE)];
 const BALANCED: f64 = 0.58;
 const PERFORMANCE: f64 = 0.5;
@@ -154,6 +178,8 @@ const PERFORMANCE: f64 = 0.5;
 fn plan(here: &Here) -> Option<Plan> {
     /// A picture twice as wide as high or wider shows more of the world, so there is more to draw besides the pixels [reckoned].
     const WIDE: f64 = 1.2;
+    /// More of the width than Balanced only where the card has some time left with it: the button aims at 60 and not at the finest picture.
+    const TO_SPARE: f64 = 0.9;
     /// Model E: on older cards K takes much longer than that one, so it stays.
     const E: f64 = 5.0;
     let row = row_of(here.card, here.memory)?;
@@ -161,18 +187,20 @@ fn plan(here: &Here) -> Option<Plan> {
     let (w, h) = here.picture;
     let pixels = f64::from(w) * f64::from(h) * if w >= 2 * h { WIDE } else { 1.0 };
 
+    // (There it has all that it had before this table, Ray Reconstruction with it.)
+    let before = row.as_before && here.picture == (2560, 1440);
     let rays = here.rays && !(row.no_rays && free(RAYS));
     // (It goes on where the card has time for it at Performance. Where the player has no rays it makes no picture, and stays as it is.)
     let has_time = rays && pixels * PERFORMANCE * PERFORMANCE <= row.beside;
-    let goes_on = here.reconstruction && (!free(RECONSTRUCTION) || (!here.rests && (has_time || !here.rays)));
+    let goes_on = here.reconstruction && (!free(RECONSTRUCTION) || (!here.rests && (before || has_time || !here.rays)));
     let beside = goes_on && rays;
-    let room = if beside { row.beside } else { row.pixels };
+    // (Where it stays without the time for it there is no telling what is left: the picture is as without it, and 60 are not promised.)
+    let room = if beside && has_time { row.beside } else { row.pixels };
 
-    let before = row.as_before && here.picture == (2560, 1440);
     let most = if here.generates || before { BALANCED } else { 1.0 };
-    let fits = |part: f64| part <= most && (pixels * part * part <= room || (before && !beside));
+    let fits = |part: f64| part <= most && (before || pixels * part * part <= if part > BALANCED { room * TO_SPARE } else { room });
     let (word, step) = STEPS.into_iter().find(|&(_, part)| fits(part)).unwrap_or(STEPS[STEPS.len() - 1]);
-    let kept = here.scale.filter(|&part| !free(SCALE) || part <= step || fits(part));
+    let kept = here.scale.filter(|&part| !free(SCALE) || part <= step);
 
     let mut rows = Vec::new();
     let mut say = |variable: &'static str, value: &'static str| {
@@ -201,12 +229,13 @@ fn plan(here: &Here) -> Option<Plan> {
     let drawn = kept.unwrap_or(step);
     let full = pixels * drawn * drawn / room;
     let by_size = match full {
+        _ if beside && !has_time => Below,
         _ if here.generates => if full <= 0.5 { Near } else { Below },
         _ if full <= 0.9 => Sixty,
         _ if full <= 1.1 => Near,
         _ => Below,
     };
-    Some(Plan { card: here.card.to_owned(), picture: here.picture, rows, hope: row.hope[usize::from(rays)].max(by_size) })
+    Some(Plan { card: here.card.to_owned(), picture: here.picture, rows, hope: row.hope[usize::from(rays)].max(by_size), step, beside })
 }
 
 static PLAN: OnceLock<Option<Plan>> = OnceLock::new();
@@ -217,8 +246,11 @@ pub(super) fn find(settings: &Path) -> Option<&'static Plan> {
         let word = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
         let console = |memory| word("XIAOHU_NATIVE_CONSOLE").or_else(|| super::super::console_of(super::super::menu_value(settings, "console"), memory));
         let chosen = crate::settings::before_load(settings, |memory| console(memory).is_some_and(|which| which.trim().eq_ignore_ascii_case("series-s")));
+        let card = chosen.card.as_deref().filter(|card| offers(card, said()))?;
+        let rests = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FPS60_RR_RESTS");
+        let outside = ALL.into_iter().filter(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()) && !super::super::by_menu(name));
         let here = Here {
-            card: chosen.card.as_deref()?,
+            card,
             memory: if said() == Said::Small { 8 << 30 } else { chosen.memory },
             // (Neither a size nor a screen is known: as at the size that was measured.)
             picture: chosen.output.unwrap_or((2560, 1440)),
@@ -226,9 +258,9 @@ pub(super) fn find(settings: &Path) -> Option<&'static Plan> {
             model: chosen.model,
             rays: chosen.rays,
             reconstruction: chosen.reconstruction,
-            rests: xiaohu_native_core::switch::on("XIAOHU_NATIVE_FPS60_RR_RESTS"),
+            rests,
             generates: chosen.generates,
-            fixed: ALL.into_iter().filter(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()) && !super::super::by_menu(name)).collect(),
+            fixed: outside.chain(as_promised(card, chosen.rays, chosen.reconstruction, rests)).collect(),
         };
         let plan = plan(&here);
         tracing::info!("menu: \"60 fps\" by the card and the picture ({SWITCH}): {here:?}: {plan:?}");
@@ -237,9 +269,14 @@ pub(super) fn find(settings: &Path) -> Option<&'static Plan> {
     found.as_ref()
 }
 
-/// Whether there is a row for the card of this name.
+/// Whether "60 fps" can be chosen on the card of this name.
 pub(super) fn is_for(card: &str) -> bool {
-    row_of(card, 0).is_some()
+    offers(card, said())
+}
+
+/// The most of the width it lets the render scale have, in percent. None: nothing was found for this PC.
+pub(super) fn ends_at() -> Option<u32> {
+    found().map(|plan| (plan.step * 100.0).round() as u32)
 }
 
 fn found() -> Option<&'static Plan> {
@@ -272,7 +309,9 @@ pub(in crate::panels::f1) fn note() -> Option<String> {
         Below => "look.sixty.hope_no",
     });
     let (w, h) = plan.picture;
-    Some(i18n::format("look.sixty.note", &[&plan.card, &format!("{w}x{h}"), &does, &hope]))
+    let note = i18n::format("look.sixty.note", &[&plan.card, &format!("{w}x{h}"), &does, &hope]);
+    // (What the player can do about it: it was chosen, and goes on.)
+    Some(if plan.beside && plan.hope != Sixty { format!("{note} {}", i18n::text("look.sixty.reconstruction_costs")) } else { note })
 }
 
 #[cfg(test)]
@@ -300,7 +339,7 @@ mod tests {
         let table: [Line; 14] = [
             ("NVIDIA GeForce RTX 4070", 12, Some("k"), false, [(q, Sixty), (b, Sixty), (p, Near), (p, Below)]),
             ("NVIDIA GeForce RTX 5070 Ti", 16, Some("k"), false, [(q, Sixty), (b, Sixty), (p, Near), (p, Below)]),
-            ("NVIDIA GeForce RTX 5080", 16, Some("k"), false, [(q, Sixty), (b, Sixty), (q, Near), (b, Near)]),
+            ("NVIDIA GeForce RTX 5080", 16, Some("k"), false, [(q, Sixty), (b, Sixty), (b, Sixty), (b, Near)]),
             ("NVIDIA GeForce RTX 5060 Ti", 16, Some("k"), false, [(b, Below), (b, Below), (p, Below), (p, Below)]),
             ("NVIDIA GeForce RTX 4080 Laptop GPU", 12, Some("k"), false, [(b, Below), (b, Below), (p, Below), (p, Below)]),
             ("NVIDIA GeForce RTX 5060 Ti", 8, Some("k"), true, [(b, Near), (p, Below), (p, Below), (p, Below)]),
@@ -309,7 +348,7 @@ mod tests {
             ("NVIDIA GeForce RTX 3070", 8, Some("k"), true, [(b, Near), (p, Below), (p, Below), (p, Below)]),
             ("NVIDIA GeForce RTX 2080 Ti", 11, Some("e"), true, [(b, Near), (p, Below), (p, Below), (p, Below)]),
             ("NVIDIA GeForce RTX 2060", 6, Some("e"), true, [(b, Below), (p, Below), (p, Below), (p, Below)]),
-            ("AMD Radeon RX 9070 XT", 16, None, false, [(q, Near), (q, Near), (p, Near), (p, Below)]),
+            ("AMD Radeon RX 9070 XT", 16, None, false, [(q, Near), (b, Near), (p, Near), (p, Below)]),
             ("AMD Radeon RX 6950 XT", 16, None, true, [(q, Near), (p, Near), (p, Below), (p, Below)]),
             ("AMD Radeon RX 7600", 8, None, true, [(b, Below), (p, Below), (p, Below), (p, Below)]),
         ];
@@ -326,7 +365,11 @@ mod tests {
             }
         }
         for card in ["NVIDIA GeForce GTX 1660 Ti", "NVIDIA GeForce GTX 1080", "AMD Radeon RX 5700 XT", "AMD Radeon(TM) Graphics", "Intel(R) Arc(TM) B580 Graphics", ""] {
-            assert!(plan(&here(card, 8, SIZES[0])).is_none() && !is_for(card), "{card}");
+            assert!(plan(&here(card, 8, SIZES[0])).is_none() && !offers(card, Said::On), "{card}");
+        }
+        // By itself for every RTX, and for a Radeon only where it is asked for.
+        for (card, by_itself) in [("NVIDIA GeForce RTX 5060", true), ("NVIDIA GeForce RTX 4070", true), ("NVIDIA GeForce RTX 3060", true), ("NVIDIA GeForce RTX 2070 SUPER", true), ("AMD Radeon RX 9070 XT", false), ("AMD Radeon RX 6600", false)] {
+            assert_eq!([Said::ByItself, Said::On, Said::Small].map(|said| offers(card, said)), [by_itself, true, true], "{card}");
         }
 
         // An RTX 40 or 50 of more than 8 GB at 2560x1440 gets what it gets without the switch, whatever is chosen.
@@ -337,6 +380,9 @@ mod tests {
                         let plan = plan(&Here { scale, model, rays, generates, ..here(card, 16, SIZES[1]) }).unwrap();
                         let before: Vec<_> = SIXTY.iter().copied().filter(|(variable, _)| !costs_less(variable, scale, model)).collect();
                         assert_eq!(plan.rows, before, "{card}, {scale:?}, {model:?}, rays {rays}, generated {generates}");
+                        // So it is with Ray Reconstruction, which goes on as it did.
+                        let beside = super::plan(&Here { scale, model, rays, generates, reconstruction: true, ..here(card, 16, SIZES[1]) }).unwrap();
+                        assert_eq!((beside.rows, beside.step, beside.beside), (before, BALANCED, rays), "{card}");
                     }
                 }
             }
@@ -347,7 +393,8 @@ mod tests {
             let plan = plan(&Here { reconstruction: true, rests, ..here(card, gb, size) }).unwrap();
             (value(&plan, SCALE).unwrap(), value(&plan, RECONSTRUCTION), plan.hope)
         };
-        assert_eq!(with("NVIDIA GeForce RTX 4070", 12, SIZES[1], false), (p, None, Near));
+        assert_eq!(with("NVIDIA GeForce RTX 4070", 12, SIZES[1], false), (b, None, Below));
+        assert_eq!(with("NVIDIA GeForce RTX 4070", 12, SIZES[0], false), (b, None, Sixty));
         assert_eq!(with("NVIDIA GeForce RTX 4070", 12, SIZES[1], true), (b, Some("0"), Sixty));
         assert_eq!(with("NVIDIA GeForce RTX 4070", 12, SIZES[2], false), (p, Some("0"), Near));
         assert_eq!(with("NVIDIA GeForce RTX 5080", 16, SIZES[1], false), (b, None, Sixty));
@@ -356,19 +403,39 @@ mod tests {
         // Without rays it makes no picture, and stays as it is.
         assert_eq!(plan(&Here { reconstruction: true, rays: false, ..here("NVIDIA GeForce RTX 4070", 12, SIZES[1]) }).unwrap().rows, SIXTY);
 
-        // What was chosen stays where it fits, and there is no more than Balanced beside generated pictures.
+        // Who had the button before the table keeps the rays and the Ray Reconstruction he chose; an older card's owner never had it.
+        assert_eq!(["NVIDIA GeForce RTX 4060", "NVIDIA GeForce RTX 5070", "NVIDIA GeForce RTX 3070"].map(|card| as_promised(card, true, true, false)), [vec![RAYS, RECONSTRUCTION], vec![RAYS, RECONSTRUCTION], vec![]]);
+        assert_eq!((as_promised("NVIDIA GeForce RTX 4060", false, true, true), as_promised("NVIDIA GeForce RTX 4060", true, true, true)), (vec![], vec![RAYS]));
+        for (card, gb, size) in [("NVIDIA GeForce RTX 5060 Ti", 8, SIZES[1]), ("NVIDIA GeForce RTX 4070", 12, SIZES[2])] {
+            let plan = plan(&Here { reconstruction: true, fixed: as_promised(card, true, true, false), ..here(card, gb, size) }).unwrap();
+            assert_eq!((value(&plan, RAYS), value(&plan, RECONSTRUCTION), value(&plan, SCALE), plan.beside, plan.hope), (None, None, Some(p), true, Below), "{card}");
+        }
+
+        // It never draws more of the width than was chosen, and no more than Balanced beside generated pictures.
         let chosen = |scale, generates| value(&plan(&Here { scale: Some(scale), generates, ..here("NVIDIA GeForce RTX 4070", 12, SIZES[0]) }).unwrap(), SCALE);
-        assert_eq!([chosen(0.77, false), chosen(1.0, false), chosen(0.77, true)], [None, Some(q), Some(b)]);
+        assert_eq!([chosen(0.58, false), chosen(2.0 / 3.0, false), chosen(0.77, false), chosen(1.0, false), chosen(0.77, true)], [None, None, Some(q), Some(q), Some(b)]);
+        for (card, gb, model, ..) in table {
+            for size in SIZES {
+                for part in [1.0, 0.77, 2.0 / 3.0, 0.62, 0.58, 0.55, 0.5, 0.4, 1.0 / 3.0] {
+                    let plan = plan(&Here { scale: Some(part), reconstruction: true, ..here(card, gb, size) }).unwrap();
+                    let drawn = value(&plan, SCALE).map_or(part, |word| STEPS.iter().find(|s| s.0 == word).unwrap().1);
+                    assert!(drawn <= part && drawn <= plan.step, "{card}, {size:?}: {part} is {drawn}");
+                    // Model E is never made dearer.
+                    let with_e = super::plan(&Here { model: Some(5.0), ..here(card, gb, size) }).unwrap();
+                    assert_eq!(value(&with_e, MODEL), None, "{card}, whose own is {model:?}");
+                }
+            }
+        }
         assert_eq!(plan(&Here { generates: true, ..here("NVIDIA GeForce RTX 4070", 12, SIZES[0]) }).unwrap().hope, Near);
         assert_eq!(plan(&Here { rays: false, ..here("AMD Radeon RX 9070 XT", 16, SIZES[0]) }).unwrap().hope, Sixty);
 
-        // It is off by itself, and says words that the settings have.
-        assert_eq!([None, Some(""), Some("0"), Some("off"), Some("1"), Some(" Small ")].map(meant), [Said::Off, Said::Off, Said::Off, Said::Off, Said::On, Said::Small]);
+        // It counts by itself, and says words that the settings have.
+        assert_eq!([None, Some(""), Some("0"), Some("off"), Some("1"), Some(" Small ")].map(meant), [Said::ByItself, Said::ByItself, Said::Off, Said::Off, Said::On, Said::Small]);
         for (variable, word, number) in [(RAYS, "off", 0.0), (MODEL, "k", 11.0), (MODEL, "e", 5.0), (SCALE, STEPS[0].0, STEPS[0].1), (SCALE, STEPS[1].0, STEPS[1].1), (SCALE, STEPS[2].0, STEPS[2].1)] {
             let setting = xiaohu_native_game::settings::SETTINGS.iter().find(|s| s.env == Some(variable)).unwrap();
             assert_eq!(setting.choices.iter().find(|c| c.text == word).map(|c| c.value), Some(number), "{variable}");
         }
-        let texts = ["note", "model", "size", "far", "lead", "rays", "reconstruction", "hope_yes", "hope_near", "hope_no"].map(|end| format!("look.sixty.{end}"));
+        let texts = ["note", "model", "size", "far", "lead", "rays", "reconstruction", "reconstruction_costs", "hope_yes", "hope_near", "hope_no"].map(|end| format!("look.sixty.{end}"));
         for key in texts.iter().map(String::as_str).chain(["look.start.fps60_clever.about", "advice.fps60.card_clever"]) {
             assert!(i18n::lookup(key).is_some(), "{key}");
         }

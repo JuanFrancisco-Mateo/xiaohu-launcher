@@ -738,6 +738,54 @@ fn dark_parts_of_the_picture_are_lifted() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// The other way on an ordinary screen (`XIAOHU_NATIVE_SHADOW_LIFT_KEEPS_BLACK`): black and bright parts stay to the bit, and what is between them gets
+/// lighter without passing what was lighter before. Without a lift, and in HDR, all is as the usual program draws it.
+#[test]
+fn dark_parts_can_be_lifted_with_black_left_black() {
+    if !has_black() {
+        return eprintln!("not all of shaders/screen_*texel_black.dxil were compiled: not tested");
+    }
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [128, 4];
+    let textures = Textures::new(&gpu.device).unwrap();
+    let under = texture(&gpu, &textures, 0x100, SIZE, 28, |x: u32, _: u32| 0xff00_0000 | (x * 2) * 0x01_0101);
+    let eight_bits = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.black = true;
+    pass.wanted = || Wanted { lift: 0.3, ..PLAIN };
+    let shot = drawn(&gpu, &mut pass, SIZE, eight_bits, 0.0, &under, false, None);
+    let grey = |x: u32| at(&shot, x, 2) & 0xff;
+    assert_eq!(grey(0), 0, "black");
+    for x in 1..SIZE[0] {
+        assert!(grey(x) >= grey(x - 1), "{x}: {} after {}", grey(x), grey(x - 1));
+        // (124 of 255 is just over a fifth of white, as light.)
+        assert!(if x >= 62 { grey(x) == x * 2 } else { grey(x) >= x * 2 }, "{x}: {}", grey(x));
+    }
+    // Two stops at the dark end: 20 of 255 becomes 20 * 4^(1/2.2).
+    assert!(grey(10).abs_diff(38) <= 1, "{}", grey(10));
+    let mut usual = Pass::new(&gpu.device).unwrap();
+    usual.black = false;
+    for (wanted, format, white) in [((|| PLAIN) as fn() -> Wanted, eight_bits, 0.0), (|| Wanted { lift: 0.3, ..PLAIN }, DXGI_FORMAT_R10G10B10A2_UNORM, 100.0)] {
+        for sharp in [0.0, 0.5] {
+            // (Nothing is sharpened in HDR.)
+            if white > 0.0 && sharp > 0.0 {
+                continue;
+            }
+            let [own, want] = [&mut pass, &mut usual].map(|p| {
+                (p.wanted, p.sharp) = (wanted, sharp);
+                drawn(&gpu, p, SIZE, format, white, &under, false, None)
+            });
+            let as_shown = if white > 0.0 { ten } else { eight };
+            for x in 0..SIZE[0] {
+                // (Of two programs that reckon alike the compiler may round one otherwise: a step at the most.)
+                assert!(near(as_shown(at(&own, x, 2)), as_shown(at(&want, x, 2)), 1), "{x}, {white} nits, sharpened {sharp}: {:x} for {:x}", at(&own, x, 2), at(&want, x, 2));
+            }
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 /// On a screen in HDR: the engine's picture is made for it, the interface is not.
 #[test]
 fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {

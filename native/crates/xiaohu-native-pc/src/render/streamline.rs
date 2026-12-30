@@ -114,7 +114,7 @@ fn files(folders: &[PathBuf], signed: impl Fn(&Path) -> bool) -> Result<PathBuf,
 }
 
 /// The folders Streamline may be in, and those with DLSS's libraries: the first is the one that counts.
-fn folders() -> Vec<PathBuf> {
+pub(super) fn folders() -> Vec<PathBuf> {
     let named = std::env::var_os("XIAOHU_NATIVE_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let beside = nvidia_files::starts_folder().map(|f| f.join("streamline"));
     let first = named.or(beside).filter(|f| f.is_dir());
@@ -936,6 +936,9 @@ struct State {
     can_wait: bool,
     /// It has memory of the card's.
     retained: bool,
+    /// So many presents it has been off and unwanted with that memory, and what the queue was given before the first of them.
+    rests: u32,
+    behind: u64,
     /// The frame before, if it was generated from.
     earlier: Option<(View, Sizes)>,
     /// The last frame that was tagged.
@@ -966,6 +969,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     most: Most { number: 0, wanted: 0 },
     can_wait: false,
     retained: false,
+    rests: 0,
+    behind: 0,
     earlier: None,
     had: Had { plain: false, field: None, bars: false },
     kept: Vec::new(),
@@ -1221,8 +1226,9 @@ impl State {
         }
         self.asked = count;
         let count = count.min(self.most.number);
-        let retain = generate::asked_of_streamline() > 0;
-        let lets_go = count == 0 && !retain && self.retained;
+        let delayed = delayed_release();
+        let retain = delayed || generate::asked_of_streamline() > 0;
+        let lets_go = !delayed && count == 0 && !retain && self.retained;
         if count == self.generated && !lets_go {
             return Ok(());
         }
@@ -1249,6 +1255,75 @@ impl State {
         super::guard::set_fg_live(self.on || self.retained);
         Ok(())
     }
+
+    /// At every present: nobody wants its pictures, so its memory goes, [`RESTS`] presents after it went off and once the card is through with what came
+    /// before. (Off and rid of its memory in one call, the card can be lost under its last pictures.) Nobody waits here, and wanted again it keeps it.
+    /// `sent`, `done`: the last number our queue was given, and the one the card has come to.
+    fn rested(&mut self, f: &Functions, wanted: bool, [sent, done]: [u64; 2]) {
+        if self.on || wanted || !self.retained {
+            self.rests = 0;
+            return;
+        }
+        if self.rests == 0 {
+            self.behind = sent;
+        }
+        self.rests = self.rests.saturating_add(1);
+        // (A card that is gone says `u64::MAX`: nothing is asked of it any more.)
+        if self.rests > RESTS && (self.behind..u64::MAX).contains(&done) {
+            self.gives_back(f);
+        }
+    }
+
+    /// The card is through with all it made: release Streamline's retained memory and tagged frames.
+    fn gives_back(&mut self, f: &Functions) {
+        if self.on || !self.retained {
+            return;
+        }
+        // (Asked once, whatever it says.)
+        let code = self.set(f, 0, false, [0; 2]);
+        tracing::info!("Streamline: frame generation gives its memory back ({})", abi::result_name(code));
+        (self.retained, self.rests) = (false, 0);
+        self.kept.clear();
+        super::guard::set_fg_live(false);
+    }
+
+    fn goes_off(&mut self, f: &Functions, delayed: bool) {
+        if delayed {
+            if self.on {
+                let code = self.set(f, 0, true, [0; 2]);
+                tracing::info!("Streamline: frame generation off, the window's buffers change ({})", abi::result_name(code));
+            }
+            (self.on, self.generated, self.rests, self.earlier) = (false, 0, 0, None);
+            if !self.retained {
+                self.kept.clear();
+                super::guard::set_fg_live(false);
+            }
+            return;
+        }
+        if self.on || self.retained {
+            let code = self.set(f, 0, false, [0; 2]);
+            tracing::info!("Streamline: frame generation off, the window's buffers change ({})", abi::result_name(code));
+        }
+        (self.on, self.generated, self.retained, self.rests, self.earlier) = (false, 0, false, 0, None);
+        self.kept.clear();
+        super::guard::set_fg_live(false);
+    }
+}
+
+/// Nobody wants its pictures any more: it stays off for so many presents before its memory goes.
+const RESTS: u32 = 8;
+
+/// `XIAOHU_NATIVE_SLFG_DELAYED_RELEASE=1` (off by default): turning DLSS frame generation off or changing window buffers keeps Streamline's memory
+/// until [`RESTS`] presents later once the GPU fence passes, or full swap-chain teardown after settle.
+fn delayed_release() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_SLFG_DELAYED_RELEASE");
+        if on {
+            tracing::info!("Streamline: frame generation memory release is deferred until the card finishes (XIAOHU_NATIVE_SLFG_DELAYED_RELEASE=1)");
+        }
+        on
+    })
 }
 
 /// Of `asked` pictures to a frame it is told to make `told`, and by its own count makes `makes` (none: it does not say).
@@ -1339,14 +1414,26 @@ pub(super) fn after_present() -> u32 {
 /// The window's buffers are about to be made anew or to go.
 pub(super) fn off() {
     if let Some(f) = FUNCTIONS.get().filter(|_| live()) {
-        let mut state = held(&STATE);
-        if state.on || state.retained {
-            let code = state.set(f, 0, false, [0; 2]);
-            tracing::info!("Streamline: frame generation off, the window's buffers change ({})", abi::result_name(code));
-        }
-        (state.on, state.generated, state.retained, state.earlier) = (false, 0, false, None);
-        state.kept.clear();
-        super::guard::set_fg_live(false);
+        held(&STATE).goes_off(f, delayed_release());
+    }
+}
+
+/// [`State::rested`], at every present through Streamline while deferred release is enabled.
+pub(super) fn rested(card: [u64; 2]) {
+    if delayed_release()
+        && let Some(f) = FUNCTIONS.get()
+    {
+        let wanted = wants() > 0;
+        held(&STATE).rested(f, wanted, card);
+    }
+}
+
+/// Its buffers go for good after the queue has settled: release retained memory immediately.
+pub(super) fn gives_back() {
+    if delayed_release()
+        && let Some(f) = FUNCTIONS.get()
+    {
+        held(&STATE).gives_back(f);
     }
 }
 

@@ -66,8 +66,11 @@ pub(super) const STEPS: [Step; 1] = [
     // programs once more, all of them. 11 on the others, 10 left out: AMD's programs that trace rays end a walk
     // along a ray after so many hits, and take no ray that begins at infinity. 12: nor one whose direction is made of numbers too small for the card. 13: on
     // an RX 7000 killed lanes leave at the kill as on an RX 6000. Without a number of their own on NVIDIA's: compute programs of the light written anew and the
-    // wide builds of pairs. They run for nobody who does not ask, and a file made before has none of them: there the two switches do nothing.)
-    Step { file: "render.pack", tag: b"XNATIVE2", version: 13, nvidia: 8, label: "native.step.programs", room: 2 << 30, make: Some(super::programs::make) },
+    // wide builds of pairs. They run for nobody who does not ask, and a file made before has none of them: there the two switches do nothing.
+    // 9 on NVIDIA's: the ground's plants and two of the leaves' programs ask the renderer for a word, the two that choose the groups of triangles are there
+    // in a form of ours, the three of the probes' light can leave out every other point; and with them come the jobs of the rays and the march through fog,
+    // which a file of 8 made before them has not. Every other is taken from the file before. The others' cards have nothing of it and stay at 13.)
+    Step { file: "render.pack", tag: b"XNATIVE2", version: 13, nvidia: 9, label: "native.step.programs", room: 2 << 30, make: Some(super::programs::make) },
 ];
 
 /// The raw forms of the programs behind the reflections, for players who want those (`rr_raw`): the program does without. The other pack stays as it
@@ -129,7 +132,8 @@ pub(super) fn list(folder: &Path, game: &Path, from: &[PathBuf]) -> Result<Optio
     let Some(made) = crate::pipeline_list::make(from, Some(game), &to)? else { return Ok(None) };
     super::put(&note, bytes.to_string().as_bytes())?;
     let without = made.without_shadows.map_or(String::new(), |why| format!("; none for other shadow map sizes: {why}"));
-    Ok(Some(format!("{} pipelines, {} of them for shadow maps of sizes no run used, {} entries unreadable{without}", made.pipelines, made.shadows, made.refused)))
+    let unread = if made.unread.is_empty() { String::new() } else { format!("; left out: {}", made.unread.join("; ")) };
+    Ok(Some(format!("{} pipelines, {} of them for shadow maps of sizes no run used, {} entries unreadable{without}{unread}", made.pipelines, made.shadows, made.refused)))
 }
 
 /// So much of the disk is left alone.

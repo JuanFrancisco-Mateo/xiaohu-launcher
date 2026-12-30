@@ -16,10 +16,25 @@ const RESOLVES: &str = "RWTexture2D<uint> o : register(u0, space2); Texture2D<fl
 /// The same as a program of ours has it that takes the depth from the heap by its number: nothing of it is at a register.
 const RESOLVES_BY_NUMBER: &str = "RWTexture2D<uint> o : register(u0, space2);
     [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = 0x12345678; }";
+/// Under the open sky: 6 from everywhere, five times what the surfaces send out. As the engine does it, a tenth of that comes to what its picture had, and that
+/// is what we wrote there.
+const RESOLVES_OPEN: &str = "RWTexture2D<uint> o : register(u0, space2); Texture2D<float> depth : register(t0, space2);
+    [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) {
+        uint was = depth[p] < 0 ? 1 : o[p];
+        uint m = uint(min(0.9 * float(was & 511) * exp2(float(was >> 27) - 24.0) + 0.6, 7.9) * 64.0 + 0.5);
+        o[p] = (18u << 27) | (m << 18) | (m << 9) | m; }";
 const MISSES: &str = "RWTexture2D<float3> o : register(u0, space2);
     [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = 1; }";
 const AIR: &str = "RWTexture3D<float3> o : register(u0, space2);
     [numthreads(8, 8, 8)] void main(uint3 p : SV_DispatchThreadID) { o[p] = 100; }";
+/// The same as the engine has it: what is there already stays, and light is added.
+const ADDS_LAMPS: &str = "RWTexture3D<float3> o : register(u0, space2);
+    [numthreads(8, 8, 8)] void main(uint3 p : SV_DispatchThreadID) { o[p] = o[p] + 8; }";
+/// The light of the probes is a sky's, 40 from everywhere, where WHERE says so, else nought; what is reflected of it is SHINE.
+const GATHERS: &str = "RWTexture2D<uint> probes : register(u0, space2); RWTexture2D<float3> shine : register(u1, space2); Texture2D<float> depth : register(t0, space2);
+    [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) {
+        probes[p] = depth[p] < 0 ? 1 : (WHERE) ? (22u << 27) | (160u << 18) | (160u << 9) | 160u : 0;
+        shine[p] = SHINE; }";
 const NOTHING: &str = "[numthreads(1, 1, 1)] void main() {}";
 /// Draws nothing, but has the picture it reads.
 const DRAWS_NOTHING: &str = "Texture2D<float4> colours : register(t0, space2);
@@ -40,6 +55,8 @@ struct Room {
     programs: Vec<usize>,
     /// Of the light's bits, the light, the reflections, the air, the depth: the objects.
     pictures: [usize; 5],
+    /// The texel [`Room::shows`] looks at, down and across.
+    middle: usize,
 }
 const LIGHT_BITS: usize = 0;
 const KEPT: usize = 1;
@@ -49,10 +66,28 @@ const FAR: usize = 4;
 
 impl Room {
     fn new(by_number: bool) -> Option<Room> {
-        let resolves = if by_number { RESOLVES_BY_NUMBER } else { RESOLVES };
-        let sources = [KEEPS, resolves, MISSES, AIR, NOTHING, SHOWS].map(|s| ("cs_6_0", s)).into_iter().chain([("vs_6_0", PLACES), ("ps_6_0", DRAWS_NOTHING)]);
+        Room::lit(by_number, AIR)
+    }
+
+    /// `air`: the program that lights the air.
+    fn lit(by_number: bool, air: &'static str) -> Option<Room> {
+        Room::of(if by_number { RESOLVES_BY_NUMBER } else { RESOLVES }, by_number, false, air, NOTHING)
+    }
+
+    fn with(resolves: &str, by_number: bool, half: bool) -> Option<Room> {
+        Room::of(resolves, by_number, half, AIR, NOTHING)
+    }
+
+    /// Where the probes have a sky's light, and how much is reflected of it.
+    fn shining(place: &str, shine: &str) -> Option<Room> {
+        Room::of(RESOLVES, false, false, AIR, &GATHERS.replace("WHERE", place).replace("SHINE", shine))
+    }
+
+    /// With `half` the picture of the reflections is half as large as the others, as the engine's is.
+    fn of(resolves: &str, by_number: bool, half: bool, air: &str, gathers: &str) -> Option<Room> {
+        let sources = [KEEPS, resolves, MISSES, air, NOTHING, SHOWS, gathers].map(|s| ("cs_6_0", s)).into_iter().chain([("vs_6_0", PLACES), ("ps_6_0", DRAWS_NOTHING)]);
         let code: Vec<_> = sources.map_while(|(profile, s)| compiled(profile, s)).collect();
-        let Ok([keeps, resolves, misses, air, nothing, shows, places, draws]) = <[Vec<u8>; 8]>::try_from(code) else { return None };
+        let Ok([keeps, resolves, misses, air, nothing, shows, gathers, places, draws]) = <[Vec<u8>; 9]>::try_from(code) else { return None };
         let (scene, written) = (u32::from(SCENE), u32::from(WRITTEN));
         let of = |srvs, uavs| Data { srvs, uavs, ..Data::of(COMPUTE) };
         // (Beside the depth such a program names what it writes, and an entry that comes first and shows no depth.)
@@ -68,6 +103,7 @@ impl Room {
             (sums(Role::Air), of(vec![], vec![[0, written, 4, 4]]), air),
             (sums(Role::Measures), of(vec![], vec![]), nothing),
             (0x60, Data { roots: [vec![], vec![], vec![4]], ..of(vec![[0, scene, 0, 2], [1, scene, 1, 2], [2, scene, 2, 4]], vec![]) }, shows),
+            (sums(Role::Gathers), of(vec![[0, scene, 80, 2]], vec![[0, written, 15, 2], [1, written, 12, 2]]), gathers),
         ];
         let mut objects: Vec<Object> = all.iter().map(|p| Object { programs: vec![(5, p.0)], parts: vec![] }).collect();
         let count = objects.len();
@@ -82,7 +118,10 @@ impl Room {
         let mut d = Desk::new("estimate", &all, &objects)?;
         d.r.estimate.without_rays.store(true, Relaxed);
 
-        let shapes = [shape(42, UNORDERED, 1), shape(26, UNORDERED, 1), shape(26, UNORDERED, 1), shape(26, UNORDERED, 8), shape(40, DEPTH, 1)];
+        let mut shapes = [shape(42, UNORDERED, 1), shape(26, UNORDERED, 1), shape(26, UNORDERED, 1), shape(26, UNORDERED, 8), shape(40, DEPTH, 1)];
+        if half {
+            [4, 6].iter().for_each(|&side| shapes[REFLECTED][side] = SIZE / 2);
+        }
         let mut pictures = shapes.map(|s| api::plain(s, 0));
         // (What clears look at is the engine's object.)
         let (far, api, _) = d.texture(40, DEPTH, 1, false, 0);
@@ -111,7 +150,7 @@ impl Room {
         unsafe { d.r.views.record(60, d.record(60) as u64) };
 
         let scene = d.layout(127, &[(4, 80), (4, 125), (6, 0), (8, 1), (10, 2)], &[], &[]);
-        let written = d.layout(23, &[], &[(2, 22), (4, 2), (6, 13), (8, 4), (10, 3)], &[]);
+        let written = d.layout(23, &[], &[(2, 22), (2, 15), (4, 2), (6, 12), (6, 13), (8, 4), (10, 3)], &[]);
         let programs = (1..=count)
             .map(|object| {
                 let p = d.m.take(0x130);
@@ -139,7 +178,7 @@ impl Room {
         // SAFETY: the context's thread.
         unsafe { d.rec.clear(0, true, false) };
         d.rec.texture_barrier([4, 6], pictures[FAR], [u32::MAX, 0, 0, 0, 0, 0]);
-        Some(Room { d, programs, pictures })
+        Some(Room { d, programs, pictures, middle: if half { 2 } else { 4 } })
     }
 
     fn run(&mut self, program: usize, first: u32) {
@@ -161,7 +200,7 @@ impl Room {
         for p in &self.pictures[..FAR] {
             self.d.rec.texture_barrier([6, 3], *p, [u32::MAX, 0, 0, 0, 0, 0]);
         }
-        let at = &all[16 * (4 * 8 + 4)..];
+        let at = &all[16 * (self.middle * 8 + self.middle)..];
         let three = |i: usize| std::array::from_fn(|c| f32::from_bits(at[i + c]));
         (at[0], three(4), three(8))
     }
@@ -219,7 +258,7 @@ fn mirrored(room: &mut Room, colour: u32) -> Vec<u32> {
     d.set(at::VERTEX, buffers);
     d.set(at::VERTEX_COUNT, 2u32);
     d.set(at::VERTEX_PLACE, [8u64, 16]);
-    for object in [7usize, 8] {
+    for object in [8usize, 9] {
         let p = d.m.take(0x40);
         put(p + 0x1d, 0x80u8);
         put(p + 0x38, object);
@@ -246,6 +285,12 @@ const USUAL: Wanted = Wanted { share: 0.8, neutral: 0.0, reflections: 0.0, air: 
 fn choose(w: Wanted) {
     let of = [(Light::Estimate, w.share), (Light::Neutral, w.neutral), (Light::Reflections, w.reflections), (Light::Air, w.air), (Light::Mirror, w.mirror)];
     of.into_iter().for_each(|(l, v)| set(l, Some(v.into())));
+}
+
+/// This one is there by itself, so its programs have to be: an empty file would only make the fault come back, and nobody would have seen why.
+#[test]
+fn the_programs_for_shine_in_rooms_were_compiled() {
+    assert!(super::super::estimate::has_shine(), "make estimate_tell_rooms.dxil and estimate_hold_shine.dxil first: see the head of shaders/estimate_shine.hlsl");
 }
 
 /// (All in one test: the choices are the program's, not a renderer's.)
@@ -333,6 +378,25 @@ fn what_rays_would_find_is_estimated() {
     assert!(by_number.iter().zip(light).all(|(a, b)| (a - b).abs() < 0.02), "{by_number:?} for {light:?}: {}", room.d.r.line());
     room.d.quiet();
 
+    // Lamps' light in the air: held down with the rest behind the program that adds it, and whole where the rest is held down before that program.
+    for (whole, least, most) in [(false, 0.5, 1.5), (true, 8.25, 9.75)] {
+        let Some(mut room) = Room::lit(false, ADDS_LAMPS) else { return };
+        room.d.r.estimate.lamps_whole.store(whole, Relaxed);
+        for _ in 0..4 {
+            (0..4).for_each(|p| room.run(p, 0));
+            room.d.r.frame();
+        }
+        let air = room.shows(KEPT).2;
+        assert!(air.iter().all(|a| (least..most).contains(a)), "lamps whole: {whole}: {air:?}, {}", room.d.r.line());
+        // Without a cap both leave the air as the engine has it.
+        choose(Wanted { air: 0.0, ..USUAL });
+        room.run(3, 0);
+        let more = room.shows(KEPT).2;
+        assert!((more[0] - air[0] - 8.0).abs() < 0.3, "{more:?} after {air:?}");
+        choose(USUAL);
+        room.d.quiet();
+    }
+
     // The same light where four pixels at one depth share the dear part of it.
     if !super::super::estimate::has_shared() {
         // (Whoever builds makes it first: see the head of `shaders/estimate.hlsl`, entry `raise_shared`.)
@@ -346,5 +410,101 @@ fn what_rays_would_find_is_estimated() {
     }
     let shared = unpacked(room.shows(KEPT).0);
     assert!(shared.iter().zip(light).all(|(a, b)| (a - b).abs() < 0.02), "{shared:?} for {light:?}: {}", room.d.r.line());
+    room.d.quiet();
+    drop(room);
+
+    // With the contrast of rooms: this wall is lit the same everywhere and has no creases, so its mean is the light near it, and nothing changes.
+    let Some(mut room) = Room::new(false) else { return };
+    room.d.r.estimate.contrast.store(true, Relaxed);
+    for _ in 0..3 {
+        (0..2).for_each(|p| room.run(p, 0));
+        room.d.r.frame();
+    }
+    let even = unpacked(room.shows(KEPT).0);
+    assert!(even.iter().zip(light).all(|(a, b)| (a - b).abs() < 0.02), "{even:?} for {light:?}: {}", room.d.r.line());
+    room.d.quiet();
+    drop(room);
+
+    // What things reflect of the probes' light, 1.18 bright all around. A picture whose surfaces have next to nothing from the probes is a room: a place in it that has
+    // the sky's light all the same reflects what is around. Under the open sky, which lights all there is, it stays, unless it is far too bright for that.
+    if super::super::estimate::has_shine() {
+        let places = [("all(p / 2 == 2)", "20", true, [2.0f32, 1.0, 0.5]), ("all(p / 2 == 2)", "20", false, [20.0; 3]), ("true", "20", true, [20.0; 3]), ("true", "120", true, [2.0, 1.0, 0.5])];
+        for (place, shine, held, want) in places {
+            let Some(mut room) = Room::shining(place, shine) else { return };
+            room.d.r.estimate.shine.store(held, Relaxed);
+            // Before there are any points: as the engine has it.
+            room.run(6, 0);
+            let first = room.shows(REFLECTED).1;
+            assert!(first.iter().all(|v| (v / shine.parse::<f32>().unwrap() - 1.0).abs() < 0.02), "{first:?}");
+            for _ in 0..3 {
+                (0..2).for_each(|p| room.run(p, 0));
+                room.d.r.frame();
+            }
+            room.run(6, 0);
+            let seen = room.shows(REFLECTED).1;
+            assert!(seen.iter().zip(want).all(|(a, b)| (a / b - 1.0).abs() < 0.1), "{seen:?}, not {want:?}, for {place} with {shine}: {}", room.d.r.line());
+            room.d.quiet();
+        }
+        // A lamp on the screen is narrow: it is reflected, but gives next to no light. That stays in a room too.
+        let Some(mut room) = Room::shining("false", "20") else { return };
+        room.d.r.estimate.shine.store(true, Relaxed);
+        for _ in 0..3 {
+            (0..2).for_each(|p| room.run(p, 0));
+            room.d.r.frame();
+        }
+        room.run(6, 0);
+        let seen = room.shows(REFLECTED).1;
+        assert!(seen.iter().all(|v| (v / 20.0 - 1.0).abs() < 0.02), "{seen:?}: {}", room.d.r.line());
+        room.d.quiet();
+    }
+
+    // Where the sky is told from a room, rays without a hit bring its light (1, 1, 1) to what is under it. In a room, where the engine's own light has none of
+    // the sky, they bring three quarters of the light around (2, 1, 0.5), on paint as on windows. Water keeps its sky.
+    if !super::super::estimate::has_open() {
+        return eprintln!("shaders/estimate_open_sky.dxil and those that go with it were never compiled: not tested");
+    }
+    for (resolves, want) in [(RESOLVES, [1.5f32, 0.75, 0.375]), (RESOLVES_OPEN, [1.0; 3])] {
+        let Some(mut room) = Room::with(resolves, false, true) else { return };
+        room.d.r.estimate.open.store(true, Relaxed);
+        // Before anything is known of the place: nothing, as without it.
+        room.run(2, 0);
+        assert_eq!(room.shows(REFLECTED).1, [0.0; 3], "{}", room.d.r.line());
+        for _ in 0..40 {
+            (0..2).for_each(|p| room.run(p, 0));
+            room.d.r.frame();
+        }
+        for layer in [0, 1] {
+            room.run(2, layer);
+            let seen = room.shows(REFLECTED).1;
+            assert!(seen.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.05), "{seen:?}, not {want:?}, layer {layer}: {}", room.d.r.line());
+        }
+        room.run(2, 2);
+        assert_eq!(room.shows(REFLECTED).1, [1.0; 3]);
+        room.d.quiet();
+    }
+
+    // The light itself: in a room it is that of before. Under the open sky the engine's own stays, 6 from everywhere, but no more than four times the light around,
+    // which is 0.944 bright.
+    for (resolves, want) in [(RESOLVES, [1.6f32, 0.8, 0.4]), (RESOLVES_OPEN, [3.777; 3])] {
+        let Some(mut room) = Room::with(resolves, false, false) else { return };
+        room.d.r.estimate.sky.store(true, Relaxed);
+        for _ in 0..40 {
+            (0..2).for_each(|p| room.run(p, 0));
+            room.d.r.frame();
+        }
+        let seen = unpacked(room.shows(KEPT).0);
+        assert!(seen.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.05), "{seen:?}, not {want:?}: {}", room.d.r.line());
+        room.d.quiet();
+    }
+
+    // With what is behind the eye made up for: this wall faces it, so it has no less light than before, and never more than what is around.
+    let Some(mut room) = Room::new(false) else { return };
+    room.d.r.estimate.behind.store(true, Relaxed);
+    for _ in 0..3 {
+        (0..2).for_each(|p| room.run(p, 0));
+        room.d.r.frame();
+    }
+    let seen = unpacked(room.shows(KEPT).0);
+    assert!(seen.iter().zip(light).all(|(a, b)| *a > b - 0.02 && *a <= 2.0), "{seen:?} for {light:?}: {}", room.d.r.line());
     room.d.quiet();
 }

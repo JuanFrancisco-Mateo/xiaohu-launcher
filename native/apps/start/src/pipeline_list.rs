@@ -242,20 +242,29 @@ pub(crate) struct Made {
     pub(crate) without_shadows: Option<String>,
     /// Entries of the lists that could not be read.
     pub(crate) refused: usize,
+    /// Lists that could not be read at all, each with its reason.
+    pub(crate) unread: Vec<String>,
 }
 
 /// Makes `out` from the lists `from` (those that are there), and the player's copy of the game. `None`: there is no
 /// list at all, and nothing is written: the game has to have been started once, into its world.
 pub(crate) fn make(from: &[PathBuf], game: Option<&Path>, out: &Path) -> Result<Option<Made>> {
-    let (mut all, mut have, mut refused) = (Vec::new(), HashSet::new(), 0);
-    let lists = from.iter().filter(|list| list.is_file()).map(|list| read(list));
-    for list in lists {
-        let (some, not) = list?;
-        refused += not;
-        all.extend(some.into_iter().filter(|record| have.insert(record.clone())));
+    let (mut all, mut have, mut refused, mut unread) = (Vec::new(), HashSet::new(), 0, Vec::new());
+    for list in from.iter().filter(|list| list.is_file()) {
+        // (One that came to harm, as a full disk leaves one without a byte, takes nothing from the others: a first start had no list at all then.)
+        match read(list) {
+            Ok((some, not)) => {
+                refused += not;
+                all.extend(some.into_iter().filter(|record| have.insert(record.clone())));
+            }
+            Err(why) => unread.push(format!("{why:#}")),
+        }
     }
     drop(have);
     if all.is_empty() {
+        if !unread.is_empty() {
+            bail!("{}", unread.join("; "));
+        }
         return Ok(None);
     }
     let biases = game.context("the game's program was not found").and_then(Biases::read);
@@ -266,7 +275,7 @@ pub(crate) fn make(from: &[PathBuf], game: Option<&Path>, out: &Path) -> Result<
     let shadows = new.len();
     all.extend(new);
     write(&all, out)?;
-    Ok(Some(Made { pipelines: all.len(), shadows, without_shadows, refused }))
+    Ok(Some(Made { pipelines: all.len(), shadows, without_shadows, refused, unread }))
 }
 
 /// Makes the list for a `xiaohu-native.exe` to carry (`XIAOHU_NATIVE_LIST`): each pipeline of `from` once, in the one form and in the order of its bytes. Shadow
@@ -464,8 +473,13 @@ mod tests {
         assert!(made.without_shadows.is_some());
         let ready: Vec<_> = [words(1, [0, 0], 0, 0), words(3, [1, 1], 0, 0), words(4, [0, 0], 0, 0)].iter().map(|w| Record::read(w).unwrap()).collect();
         assert_eq!(compare(&read(&out).unwrap().0, &ready), Compared { matching: 1, differing: 1, missing: 1, more: 1 });
+        // One without a byte beside a good one, and none but bad ones.
+        let harmed = folder.join("harmed.bin");
+        std::fs::write(&harmed, b"").unwrap();
+        let made = make(&[harmed.clone(), a.clone()], None, &out).unwrap().unwrap();
+        assert_eq!((made.pipelines, made.unread.len()), (1, 1));
         std::fs::write(&a, b"something else").unwrap();
-        assert!(make(&[a], None, &out).is_err());
+        assert!(make(&[a, harmed], None, &out).is_err());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

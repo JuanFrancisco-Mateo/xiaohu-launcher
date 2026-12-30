@@ -46,6 +46,23 @@ fn the_drive_gives_the_same_bytes() {
     }
 }
 
+/// Whatever Windows is told of how a file is read, its bytes are the same.
+#[test]
+fn a_file_read_here_and_there_is_the_same() {
+    let folder = Folder::new("random");
+    let all = bytes(300_000, 5);
+    let path = folder.0.join("a.bin");
+    std::fs::write(&path, &all).unwrap();
+    let wide = path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let mut file = File::open(&wide, "g:\\a.bin").unwrap();
+    file.free = Mutex::new(vec![File::opened(&wide, FILE_FLAG_RANDOM_ACCESS).unwrap()]);
+    for (at, n) in [(200_000, 100_000), (0, 1), (299_999, 1), (4095, 70_000), (0, 300_000)] {
+        let mut out = vec![0; n];
+        file.read(at, &mut out).unwrap();
+        assert!(out == all[at as usize..][..n], "{at} {n}");
+    }
+}
+
 /// Somebody has a file for himself for a moment: it is not one that is not there. One that is not there is not waited for.
 #[test]
 fn a_file_somebody_holds_is_waited_for() {
@@ -71,6 +88,12 @@ pub(in crate::system) fn open_at(path: &Path) -> &'static GameFile {
     let there: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let name = format!("g:\\{}", path.file_name().unwrap().to_string_lossy());
     Box::leak(Box::new(GameFile::new(File::open(&there, &name).unwrap()).unwrap()))
+}
+
+/// The same of a pool of textures with something of mods laid over it.
+pub(in crate::system) fn open_over(path: &Path, laid: &'static Laid) -> &'static GameFile {
+    let there: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    Box::leak(Box::new(GameFile::new(File::open(&there, "g:\\pool.ttpf").unwrap().under(Some(laid))).unwrap()))
 }
 
 /// The threads that read, for all tests.
@@ -205,6 +228,25 @@ fn a_plain_file_is_read_anywhere() {
     assert_eq!(file.reads(0, 0, 70_000).unwrap().len(), 1);
     assert!(file.reads(1, 0, 70_000).is_none());
     assert!(file.reads(70_000, 0, 0).unwrap().is_empty());
+}
+
+#[test]
+fn a_read_past_the_end_fills_out_with_noughts() {
+    threads();
+    let folder = Folder::new("past-end");
+    let file = folder.file("short.dat", &bytes(64, 3));
+    let mut out = vec![0xCCu8; 16];
+    read(file, 64, out.as_mut_ptr(), 16);
+    assert!(out.iter().all(|&b| b == 0), "expected zeroes, got {out:?}");
+}
+
+#[test]
+fn zero_past_eof_switch_defaults_on() {
+    assert!(zero_past_eof_of(None));
+    assert!(zero_past_eof_of(Some("1")));
+    for off in ["0", "off", "false", "no"] {
+        assert!(!zero_past_eof_of(Some(off)), "{off:?}");
+    }
 }
 
 /// Of a packed one, the bytes asked for come out of its blocks.
@@ -421,4 +463,160 @@ fn a_read_ends_before_windows_answers() {
     assert_eq!(file.read(all.len() as u64 - 4, &mut [0; 8]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     // As many handles as there were reads at once, and all of them are free again.
     assert!((1..=8).contains(&file.free.lock().unwrap().len()));
+}
+
+/// A mod for textures, as the game's program meets one: it waits for the first call for the storage service and puts functions of its own before those that
+/// open a file, make a queue and take a request.
+mod a_mod {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    /// The program's own word for the service, behind another one.
+    pub(super) static WORDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+    /// Ours that it calls on to: open, make, take.
+    static OURS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+    pub(super) static FILE: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static NAME: Mutex<String> = Mutex::new(String::new());
+    /// What it adds, and from which byte of the file on.
+    pub(super) static ADDED: OnceLock<(u64, Vec<u8>)> = OnceLock::new();
+    pub(super) static SEEN: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static SWALLOWS: AtomicBool = AtomicBool::new(false);
+
+    type Get = extern "system" fn(usize, *mut usize) -> i32;
+    type Open = extern "system" fn(usize, *const u16, usize, *mut usize) -> i32;
+    type Make = extern "system" fn(usize, usize, usize, *mut usize) -> i32;
+    type Take = extern "system" fn(usize, *const [u64; 9]);
+
+    /// Function `which` of an object is its own from now on, once.
+    unsafe fn before(object: usize, which: usize, own: usize, ours: &AtomicUsize) {
+        // SAFETY: an object, which begins with where its functions are.
+        let function = unsafe { &*(*(object as *const *const AtomicUsize)).add(which) };
+        if function.load(SeqCst) != own {
+            ours.store(function.swap(own, SeqCst), SeqCst);
+        }
+    }
+
+    pub(super) fn arms() {
+        WORDS[1].store(first as *const () as usize, SeqCst);
+    }
+
+    extern "system" fn first(which: usize, out: *mut usize) -> i32 {
+        let ours = storage::get_factory as *const () as usize;
+        // SAFETY: the service's function, and the caller's place.
+        unsafe {
+            let answer = std::mem::transmute::<usize, Get>(ours)(which, out);
+            assert_eq!(answer, 0);
+            before(*out, 10, make as *const () as usize, &OURS[1]);
+            before(*out, 4, open as *const () as usize, &OURS[0]);
+        }
+        WORDS[1].store(ours, SeqCst);
+        0
+    }
+
+    extern "system" fn open(factory: usize, path: *const u16, which: usize, out: *mut usize) -> i32 {
+        // SAFETY: ours, called as it was to be.
+        unsafe {
+            let answer = std::mem::transmute::<usize, Open>(OURS[0].load(SeqCst))(factory, path, which, out);
+            *NAME.lock().unwrap() = wide(path);
+            FILE.store(*out, SeqCst);
+            answer
+        }
+    }
+
+    extern "system" fn make(factory: usize, about: usize, which: usize, out: *mut usize) -> i32 {
+        // SAFETY: ours, called as it was to be.
+        unsafe {
+            let answer = std::mem::transmute::<usize, Make>(OURS[1].load(SeqCst))(factory, about, which, out);
+            before(*out, 3, take as *const () as usize, &OURS[2]);
+            answer
+        }
+    }
+
+    extern "system" fn take(queue: usize, request: *const [u64; 9]) {
+        SEEN.fetch_add(1, SeqCst);
+        if SWALLOWS.load(SeqCst) {
+            return;
+        }
+        // SAFETY: a request of nine words, and ours, which takes one.
+        unsafe {
+            let mut request = *request;
+            let (from, at) = (request[4], request[5]);
+            let (first, added) = ADDED.get().unwrap();
+            if from == FILE.load(SeqCst) as u64 && at >= *first {
+                request[0] |= 1 << 22;
+                request[4] = added[(at - first) as usize..].as_ptr() as u64;
+                request[5] = 0;
+            }
+            std::mem::transmute::<usize, Take>(OURS[2].load(SeqCst))(queue, &request);
+        }
+    }
+}
+
+/// A mod that comes a little late still shows the game a longer file; what is packed goes past it; and what it swallows is nought.
+#[test]
+fn a_mod_adds_to_a_file_of_textures() {
+    use std::sync::atomic::Ordering::SeqCst;
+    threads();
+    let folder = Folder::new("a-mods-textures");
+    let parts = [(0, bytes(8192, 11)), (8, bytes(12_288, 12)), (0, bytes(4096, 13))];
+    let says: Vec<u8> = parts.iter().flat_map(|(_, says)| says.clone()).collect();
+    let file = packed(&parts);
+    let (stored, added) = (file.len() as u64, bytes(8192, 14));
+    let path = folder.0.join("some.ttpf");
+    std::fs::write(&path, &file).unwrap();
+    a_mod::ADDED.set((stored, added.clone())).unwrap();
+
+    // The word of the program's stands behind another, as if that were where it is mapped.
+    a_mod::WORDS[1].store(storage::get_factory as *const () as usize, SeqCst);
+    let mut out = 0usize;
+    // SAFETY: the service's function, and a place.
+    let ask = |out: &mut usize| unsafe { std::mem::transmute::<usize, extern "system" fn(usize, *mut usize) -> i32>(storage::get_factory as *const () as usize)(0, out) };
+    assert!(ask(&mut out) < 0 && out == 0, "without mods there is no such service");
+    storage::come();
+    storage::slot_is(8);
+    storage::are_in(a_mod::WORDS.as_ptr() as usize, true);
+    assert!(!storage::wanted("g:\\some.rpf") && !storage::taken());
+    let late = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(60));
+        a_mod::arms();
+    });
+    let name = path.to_str().unwrap().replace("some.ttpf", r".\some.ttpf");
+    let there = opened(std::ffi::CString::new(name).unwrap().as_ptr());
+    late.join().unwrap();
+    assert!(storage::taken());
+    assert_eq!(a_mod::NAME.lock().unwrap().as_str(), path.to_str().unwrap(), "without the step that leads nowhere");
+
+    // The object as mods know it: the file, how many bytes, the table and how many words.
+    let words = there as *mut u64;
+    // SAFETY: the engine's object, which is there for good.
+    let (is, long, table, count) = unsafe { (*words, *words.add(1), *words.add(4) as usize as *const u64, *words.add(5) as u32 as usize) };
+    assert_eq!((is as usize, long, count), (a_mod::FILE.load(SeqCst), says.len() as u64, 4));
+    let word = |place: u64, first: u64| place / STEP | (first / PART) << 30;
+    let end = long + added.len() as u64;
+    // SAFETY: as many words as it says.
+    let mut longer = unsafe { std::slice::from_raw_parts(table, count - 1) }.to_vec();
+    longer.extend([word(stored, long), word(stored + added.len() as u64, end)]);
+    let longer: &'static [u64] = longer.leak();
+    // SAFETY: as a mod does it: the table, how many, how many bytes.
+    unsafe {
+        words.add(4).write_volatile(longer.as_ptr() as u64);
+        words.add(5).cast::<u32>().write_volatile(longer.len() as u32);
+        words.add(1).write_volatile(end);
+    }
+
+    let get = |at: u64, n: usize| {
+        let mut out = vec![0xCC; n];
+        read(there, at, out.as_mut_ptr(), n as u32);
+        out
+    };
+    let seen = a_mod::SEEN.load(SeqCst);
+    assert_eq!(get(8192, 12_288), says[8192..20_480]);
+    assert_eq!(a_mod::SEEN.load(SeqCst), seen, "what is packed goes past it");
+    assert_eq!(get(long, 8192), added);
+    assert_eq!(get(long + 4096, 100), added[4096..4196]);
+    assert_eq!(get(0, end as usize), [says.clone(), added].concat());
+    a_mod::SWALLOWS.store(true, SeqCst);
+    assert_eq!(get(0, 4096), [0; 4096]);
+    a_mod::SWALLOWS.store(false, SeqCst);
+    assert_eq!(get(0, 4096), says[..4096]);
 }

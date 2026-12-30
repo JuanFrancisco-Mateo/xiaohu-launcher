@@ -20,6 +20,7 @@ mod frame;
 mod generic;
 mod endpoint;
 mod haptics;
+mod sony_gyro;
 mod speaker;
 pub mod hotkeys;
 pub mod impulse;
@@ -29,6 +30,7 @@ mod keys;
 pub mod layouts;
 mod library;
 mod linearlook;
+mod mapmark;
 mod menumouse;
 pub mod mnk;
 mod mouselook;
@@ -66,7 +68,10 @@ use xiaohu_native_loader::LoadedImage;
 
 use feedback::{Feedback, Motors};
 // For a panel that shows and changes the settings in `bindings.ini`, as the rest of [`mnk`]'s public half is.
-pub use controls_ini::{keep as keep_in_controls_ini, kept as kept_in_controls_ini, path as controls_ini_path, screenshot_keys, screenshot_keys_changed, take_over};
+pub use controls_ini::{
+    OwnKey, keep as keep_in_controls_ini, kept as kept_in_controls_ini, own_keys, own_keys_changed, path as controls_ini_path, screenshot_keys,
+    screenshot_keys_changed, take_over,
+};
 pub use keys::keep_back as keep_key_back;
 pub use vehicle::{AutoCenterMode, auto_center_hook_active, player_in_vehicle};
 
@@ -224,6 +229,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
         playstation::install_hook(base, image.info().size_of_image as usize);
         haptics::install(base, image.info().size_of_image as usize);
         mouselook::install_asked(base);
+        mapmark::install(base);
         if ours {
             linearlook::install(base, image.info().size_of_image as usize);
         }
@@ -322,6 +328,11 @@ pub fn stirs() -> bool {
 pub unsafe fn look_for_others(base: usize) {
     // SAFETY: the caller's promise.
     unsafe { library::look_for_controls(base) };
+}
+
+/// Yields keyboard and mouse hooks to a controls mod enabled in `mods/` before [`install`] runs.
+pub fn yield_controls_to_mod() {
+    library::yield_to_mod();
 }
 
 /// The console's controller library, by the name the program has for it.

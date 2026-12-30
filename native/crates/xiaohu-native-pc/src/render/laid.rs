@@ -62,7 +62,8 @@ fn is_radar(width: u32, height: u32, format: u32) -> bool {
 /// How much lighter the dark parts of it get, the bits of it.
 static LIFT: AtomicU32 = AtomicU32::new(0);
 
-/// 0 (not at all) to 0.3: of the screen's white on an ordinary display, or a tenth of the dark-shadow multiplier on HDR (`screen.hlsl`).
+/// 0 (not at all) to 0.3: of the screen's white on an ordinary display, or a tenth of the dark-shadow multiplier on HDR and with [`LIFT_KEEPS_BLACK`]
+/// (`screen.hlsl`).
 pub(crate) fn set_lift(lift: f32) {
     LIFT.store(if lift.is_finite() { lift.clamp(0.0, 0.3) } else { 0.0 }.to_bits(), Relaxed);
 }
@@ -71,6 +72,75 @@ pub(crate) fn set_lift(lift: f32) {
 pub(super) fn lift_in_hdr() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cfg!(test) || xiaohu_native_core::switch::on("XIAOHU_NATIVE_HDR_SHADOW_LIFT"))
+}
+
+/// Set to 1, the lift multiplies the light of the dark parts on an ordinary screen as it does in HDR, and lays no grey over them: black stays black (off by
+/// itself until a run has shown it).
+pub(super) const LIFT_KEEPS_BLACK: &str = "XIAOHU_NATIVE_SHADOW_LIFT_KEEPS_BLACK";
+
+/// Set to 1 (off by default): enables live SDR and HDR picture grading (contrast, saturation,
+/// highlights, shadows) in the present shader (`screen.hlsl` with `GRADE=1`).
+pub(super) const PICTURE_GRADE: &str = "XIAOHU_NATIVE_PICTURE_GRADE";
+
+const GRADE_UNSET: u32 = f32::NAN.to_bits();
+static GRADE_CONTRAST: AtomicU32 = AtomicU32::new(GRADE_UNSET);
+static GRADE_SATURATION: AtomicU32 = AtomicU32::new(GRADE_UNSET);
+static GRADE_HIGHLIGHTS: AtomicU32 = AtomicU32::new(GRADE_UNSET);
+static GRADE_SHADOWS: AtomicU32 = AtomicU32::new(GRADE_UNSET);
+
+/// Parses a grading control (`"100"` / `"100%"` -> `1.0`, or a direct multiplier `"0.0"`..`"2.0"`), clamped to `0.0..=2.0`.
+fn parse_grade(text: &str) -> Option<f32> {
+    let text = text.trim();
+    let v = match text.strip_suffix('%') {
+        Some(pct) => pct.trim().parse::<f32>().ok()? / 100.0,
+        None => {
+            let n = text.parse::<f32>().ok()?;
+            if n > 2.0 { n / 100.0 } else { n }
+        }
+    };
+    v.is_finite().then(|| v.clamp(0.0, 2.0))
+}
+
+fn store_grade(slot: &AtomicU32, text: &str) {
+    if let Some(v) = parse_grade(text) {
+        slot.store(v.to_bits(), Relaxed);
+    }
+}
+
+pub(crate) fn set_contrast(value: &str) {
+    store_grade(&GRADE_CONTRAST, value);
+}
+
+pub(crate) fn set_saturation(value: &str) {
+    store_grade(&GRADE_SATURATION, value);
+}
+
+pub(crate) fn set_highlights(value: &str) {
+    store_grade(&GRADE_HIGHLIGHTS, value);
+}
+
+pub(crate) fn set_shadows(value: &str) {
+    store_grade(&GRADE_SHADOWS, value);
+}
+
+fn env_grade(var: &str) -> f32 {
+    std::env::var(var).ok().as_deref().and_then(parse_grade).unwrap_or(1.0)
+}
+
+/// Live `[contrast, saturation, highlights, shadows]` multipliers (`1.0` each is neutral).
+pub(super) fn grade() -> [f32; 4] {
+    static INIT: OnceLock<[f32; 4]> = OnceLock::new();
+    let defaults = *INIT.get_or_init(|| [
+        env_grade("XIAOHU_NATIVE_CONTRAST"),
+        env_grade("XIAOHU_NATIVE_SATURATION"),
+        env_grade("XIAOHU_NATIVE_HIGHLIGHTS"),
+        env_grade("XIAOHU_NATIVE_SHADOWS"),
+    ]);
+    let slots = [&GRADE_CONTRAST, &GRADE_SATURATION, &GRADE_HIGHLIGHTS, &GRADE_SHADOWS];
+    std::array::from_fn(|i| {
+        let v = f32::from_bits(slots[i].load(Relaxed));
+        if v.is_finite() { v } else { defaults[i] }
+    })
 }
 
 /// All of it, as it is for one present.
@@ -166,5 +236,16 @@ mod tests {
         // An interface laid out for the wide picture covers all of it.
         assert_eq!(w(1.0, false, true).places(ultra, [5160, 2160])[0], 1.0);
         assert!(is_radar(994, 624, 87) && !is_radar(994, 624, 28) && !is_radar(3840, 2160, 87));
+    }
+
+    #[test]
+    fn picture_grade_parses_clamps_and_defaults_to_identity() {
+        assert_eq!(grade(), [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(parse_grade("100%"), Some(1.0));
+        assert_eq!(parse_grade("120"), Some(1.2));
+        assert_eq!(parse_grade("0.85"), Some(0.85));
+        assert_eq!(parse_grade("250%"), Some(2.0));
+        assert_eq!(parse_grade("-10%"), Some(0.0));
+        assert_eq!(parse_grade("abc"), None);
     }
 }

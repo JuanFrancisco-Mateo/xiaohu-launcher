@@ -47,6 +47,27 @@ const PRESETS: &[(&str, Preset)] = &[
 /// them are the first that go back after a lost card (`render::crash`). The frame rate, generated pictures and Ray Reconstruction stay as they are.
 const PRO: &str = "pro";
 
+/// What [`PRO`] raises above Series X's own, where rays are on: that console has its light at medium and its reflections at low. (Not at ultra: nobody has
+/// measured that, and light at ultra is said to turn fog outside white.)
+const FINER: [(&str, &str); 2] = [("global_illumination_quality", "high"), ("reflection_quality", "high")];
+/// The structures for rays, which Series X has at high: 700 MiB of the card's in place of 500, so only where the card has room and time.
+const STRUCTURES: (&str, &str) = ("bvh_quality", "ultra");
+/// At high by themselves on Series X. They go back to that if they were lowered, and are not named as raised: after a lost card the next start would put the
+/// blame on them (`render::crash`).
+const SHADOWS: [&str; 3] = ["directional_shadow_quality", "local_shadow_quality", "shadow_soft_shadows"];
+
+/// The rows of light for [`PRO`], behind all that takes rays away. `most`: as for [`like_a_pro`].
+fn finer_than_series_x(sets: &mut Vec<Set>, most: f64) {
+    let rays = sets.contains(&Set::Start("XIAOHU_NATIVE_MENU_RT", "hardware"));
+    sets.extend(SHADOWS.map(|key| Set::Opt(key, "default")));
+    if rays {
+        sets.extend(FINER.map(|(key, text)| Set::Opt(key, text)));
+    }
+    if rays && rig::is_near_a_pro(most) {
+        sets.push(Set::Opt(STRUCTURES.0, STRUCTURES.1));
+    }
+}
+
 /// The picture's size and how much of it is drawn, for [`PRO`]. `most`: `rig::pixels_like_a_pro`.
 fn like_a_pro(sets: &mut [Set], screen: Option<(u32, u32)>, small_card: bool, most: f64) {
     const STEPS: [(&str, f64); 5] = [("native", 1.0), ("ultra quality", 0.77), ("quality", 2.0 / 3.0), ("balanced", 0.58), ("performance", 0.5)];
@@ -166,8 +187,9 @@ impl Preset {
         let memory = crate::render::card_memory();
         let memory = if memory > 0 { memory } else { crate::render::card_memory_to_be() };
         let mut sets = self.sets_for(screen, small_card, below_16gb(memory));
-        if name == PRO {
-            like_a_pro(&mut sets, screen, small_card, rig::pixels_like_a_pro(&crate::render::card_name().unwrap_or_default(), memory));
+        let most = (name == PRO).then(|| rig::pixels_like_a_pro(&crate::render::card_name().unwrap_or_default(), memory));
+        if let Some(most) = most {
+            like_a_pro(&mut sets, screen, small_card, most);
         }
         four_k_by_memory(&mut sets, memory);
         whole_textures_by_memory(&mut sets, memory);
@@ -180,6 +202,9 @@ impl Preset {
         }
         if crate::render::is_a_radeon() || too_small_for_rays(memory) {
             sets.retain(leaves_rays_alone);
+        }
+        if let Some(most) = most {
+            finer_than_series_x(&mut sets, most);
         }
         sets
     }
@@ -356,10 +381,19 @@ pub(super) fn step_preset(s: &mut State, i: usize, back: bool) {
 pub(super) fn apply_preset(s: &mut State, i: usize, at: usize) {
     set_pending(None);
     let Some(&(name, _)) = STARTS[i].values.get(at) else { return };
+    let was = STARTS[i].values.get(extra::current(s, i)).map_or("", |(v, _)| *v);
     extra::set(s, i, at);
     let Some((_, preset)) = PRESETS.iter().find(|(n, _)| *n == name) else {
         return;
     };
+    if was == PRO && name != PRO {
+        // (No other preset names these. One the player has changed since stays.)
+        for (key, text) in FINER.into_iter().chain([STRUCTURES]) {
+            if holds(s, &Set::Opt(key, text)) == Some(true) {
+                apply(s, &Set::Opt(key, "default"));
+            }
+        }
+    }
     for set in preset.sets(name) {
         apply(s, &set);
     }
@@ -558,6 +592,38 @@ mod tests {
         for key in ["look.start.picture_preset.pro", "look.start.picture_preset.pro_ask"] {
             assert!(crate::panels::f1::base::core::i18n::lookup(key).is_some(), "{key}");
         }
+    }
+
+    #[test]
+    fn like_a_ps5_pro_raises_light_with_rays_alone_and_the_structures_where_there_is_room() {
+        let of = |card: &str, mib: u64, radeon: bool| {
+            let memory = mib << 20;
+            let mut sets = PRESETS.iter().find(|(n, _)| *n == PRO).unwrap().1.sets_for(None, false, below_16gb(memory));
+            if radeon || too_small_for_rays(memory) {
+                sets.retain(leaves_rays_alone);
+            }
+            finer_than_series_x(&mut sets, rig::pixels_like_a_pro(card, memory));
+            assert!(SHADOWS.into_iter().all(|key| sets.contains(&Set::Opt(key, "default"))), "{card}");
+            let raised = |(key, text)| sets.contains(&Set::Opt(key, text));
+            (FINER.into_iter().all(raised), FINER.into_iter().any(raised), raised(STRUCTURES))
+        };
+        for (card, mib) in [("NVIDIA GeForce RTX 4090", 24_564), ("NVIDIA GeForce RTX 5080", 16_303), ("NVIDIA GeForce RTX 4070 Ti SUPER", 16_376)] {
+            assert_eq!(of(card, mib, false), (true, true, true), "{card}");
+        }
+        for (card, mib) in [("NVIDIA GeForce RTX 4070", 12_282), ("NVIDIA GeForce RTX 5070", 12_227), ("NVIDIA GeForce RTX 5060 Ti", 16_311)] {
+            assert_eq!(of(card, mib, false), (true, true, false), "{card}");
+        }
+        for (card, mib, radeon) in [("NVIDIA GeForce RTX 3080", 10_240, false), ("NVIDIA GeForce RTX 4060", 8_188, false), ("AMD Radeon RX 9070 XT", 16_304, true)] {
+            assert_eq!(of(card, mib, radeon), (false, false, false), "{card}");
+        }
+        // The rows and their steps are there. Shadows by rays, sharpening, the frame rate, generated pictures and Ray Reconstruction are the player's.
+        let rows = &super::super::base::settings::SETTINGS;
+        for (key, text) in FINER.into_iter().chain([STRUCTURES]) {
+            assert!(rows.iter().any(|row| row.key == key && row.choices.iter().any(|c| c.text == text)), "{key} = {text}");
+        }
+        assert!(SHADOWS.into_iter().all(|key| rows.iter().any(|row| row.key == key)));
+        let theirs = ["rt_directional_shadows", "rt_local_shadows", "upscaler_sharpening", "frame_rate", "frame_generation"];
+        assert!(!FINER.iter().map(|(key, _)| *key).chain(SHADOWS).any(|key| theirs.contains(&key)));
     }
 
     #[test]

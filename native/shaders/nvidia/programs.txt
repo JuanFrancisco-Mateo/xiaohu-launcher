@@ -1,7 +1,7 @@
 # The programs an NVIDIA card's pack has beside its others (`crates/xiaohu-native-pack/src/nvidia.rs`), a line each:
 #   <group> <hash>.<stage> <word> <what is built of it> ..
-# group: ground, boned, leaves, rays: a source of this folder that stands in the place of the translation while the group's switch is on.
-#        fog: the same, for programs with an older source here too (`rest`): the source is <hash>-march.<stage>.hlsl.
+# group: ground, boned, leaves, rays, hidden: a source of this folder that stands in the place of the translation while the group's switch is on.
+#        fog: the same, for programs of which two have an older source here too (`rest`): the source is <hash>-march.<stage>.hlsl.
 #        rest: a source of this folder, for its wide build alone, where the engine runs the translation.
 #        base: a source of ../replace the engine runs by itself. same: one of ../replace of which it runs the translation.
 #        light, surface: written anew, a source of this folder that binds what the translation does and stands in its place while the group's
@@ -11,20 +11,29 @@
 # built: chain    with XIAOHU_SHORT_CHAIN (and its pair with XIAOHU_SHORT_PAIR)
 #        halves   once more with XIAOHU_PAIR_HALVES, for a pipeline of two such programs
 #        words    once more with XIAOHU_PACKED_HALVES, in front of a translated pixel program with its 16-bit values two in a number
+#        near     all of its builds once more with XIAOHU_PLANTS_NEAR, for who wants that alone: they ask how far plants are drawn. That word stands in the place of the host's nought, which
+#                 these builds take from its upper half (`plants_near.hlsli`)
+#        vote     all of its builds once more with XIAOHU_GROUP_VOTE, for who wants that alone: groups that cannot come into the picture send nothing while the word of the vote says so. That
+#                 word stands in the place of the host's nought, which these builds take from the rest of it (`group_vote.hlsli`)
+#        fewer    all of its builds once more with XIAOHU_FAR_LEAVES, for who wants that alone: far plants go without a share of their leaves. The share is part
+#                 of the vote's word, and the host's nought is the rest of it (`group_vote.hlsli`, `foliage_leaves.hlsli`). Of a pixel program: its pair takes
+#                 the plant's fade as a number, not as a byte
 #        wide     once more by `build_support/wide_loads.rs`: only programs that were proved the same on data in both builds
-ground a6a6702e5c2a8ba9.mesh 17 words wide
-ground df4b2c7798c14c90.mesh 17 words
+ground a6a6702e5c2a8ba9.mesh 17 words near wide
+ground df4b2c7798c14c90.mesh 17 words near
 boned 0a2ea81ca59d6510.mesh 17 words wide
 boned 29f7805ffefc2e63.mesh 17 words wide
-leaves adc5c689b0552cc2.mesh 17 chain halves
-leaves 89a622617919c92a.mesh 17 halves wide
+leaves adc5c689b0552cc2.mesh 17 chain halves fewer
+leaves 89a622617919c92a.mesh 17 halves vote fewer wide
 leaves 903776ba469c8bac.mesh 17 halves wide
-leaves fe660f2d6d57de76.mesh 17 halves
-leaves 64ea0f3428db6a24.pixel 17 halves wide
-leaves d3bf7d8dc468a3d7.pixel 17 halves
-leaves 6539386abadf88c7.pixel 17 halves wide
+leaves fe660f2d6d57de76.mesh 17 halves vote
+leaves 64ea0f3428db6a24.pixel 17 halves fewer wide
+leaves d3bf7d8dc468a3d7.pixel 17 halves fewer
+leaves 6539386abadf88c7.pixel 17 halves fewer wide
 leaves 47ec43235084505f.pixel 17 halves wide
 leaves b0e293b1b8fa5a77.pixel 17 halves wide
+hidden 3b471c122be79b3e.compute -
+hidden 4fb416369fc50b6e.compute -
 rest 18bbb989c875c8fb.mesh 17 wide
 rest 19acd330dacc8f32.pixel 17 wide
 rest 2af15279e972b948.pixel 17 wide
@@ -68,3 +77,17 @@ rays 9d1d228b02e56a96.compute -
 rays b1317a69b11072be.compute -
 fog 8bbcbda6008eaa37-march.compute -
 fog 915ed81ea580a276-march.compute -
+fog df3aef23e6df0b24-march.compute -
+fog 90f66a7ce8cd6085-march.compute -
+fog ce30cb330ef34306-march.compute -
+fog 919bafe017d59512-march.compute -
+fog b3077d23eaff71b8-march.compute -
+fog 037ba4fa5aecbf89-march.compute -
+fog 776d835da5ffa646-march.compute -
+fog 87df99711607dd60-march.compute -
+fog 481d8caa494c661c-march.compute -
+fog a76402b7158613cf-march.compute -
+fog e5008781a83e9e6d-march.compute -
+fog 5d31643ffcd84085-march.compute -
+fog ede59e0c382bd4d9-march.compute -
+fog 0a4eca09cad151c0-march.compute -

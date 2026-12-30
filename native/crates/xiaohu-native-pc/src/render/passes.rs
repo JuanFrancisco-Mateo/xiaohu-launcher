@@ -230,6 +230,12 @@ impl Pass {
     /// The same with the card's addresses of its buffers, those it reads first. (0: one it does not touch this time.)
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_with(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, constants: &[u32], reads: &[Option<Seen>], writes: &[Seen], buffers: &[u64], groups: [u32; 2]) {
+        self.run_deep(device, list, constants, reads, writes, buffers, [groups[0], groups[1], 1]);
+    }
+
+    /// The same with groups in depth too. What it writes may be a volume, which it then sees whole.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_deep(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, constants: &[u32], reads: &[Option<Seen>], writes: &[Seen], buffers: &[u64], groups: [u32; 3]) {
         assert!(reads.len() == self.reads as usize && writes.len() == self.writes as usize && buffers.len() as u32 == self.buffers.iter().sum::<u32>());
         let first = self.next * (self.reads + self.writes);
         self.next = (self.next + 1) % RUNS;
@@ -247,7 +253,16 @@ impl Pass {
                 device.CreateShaderResourceView(read.map(|r| r.0), Some(&desc), at(n));
             }
             for (n, write) in writes.iter().enumerate() {
-                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: write.1, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() };
+                let volume = write.0.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+                let desc = if volume {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: write.1,
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: u32::MAX } },
+                    }
+                } else {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: write.1, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() }
+                };
                 device.CreateUnorderedAccessView(write.0, None::<&ID3D12Resource>, Some(&desc), at(reads.len() + n));
             }
             if self.heap.is_some() {
@@ -268,7 +283,7 @@ impl Pass {
                     list.SetComputeRootUnorderedAccessView(parameter, at);
                 }
             }
-            list.Dispatch(groups[0], groups[1], 1);
+            list.Dispatch(groups[0], groups[1], groups[2]);
         }
     }
 }

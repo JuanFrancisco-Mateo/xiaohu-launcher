@@ -110,8 +110,9 @@ struct Ready {
 }
 
 impl Ready {
-    /// (2 did not know which pipelines fade in a first start, 4 not all of them: [`super::ahead::in_order`]. 3 was also said where Windows kept nothing: [`super::finished`].)
-    const TAG: &[u8; 8] = b"HPCDONE5";
+    /// (2 did not know which pipelines fade in a first start, 4 not all of them: [`super::ahead::in_order`]. 3 was also said where Windows kept nothing: [`super::finished`].
+    /// 5 was also said where Windows' folder was not seen, without a look at what is finished: [`super::finished::known`].)
+    const TAG: &[u8; 8] = b"HPCDONE6";
 
     /// `head`: names the card and what belongs to it ([`compiled::card`]). `files`: a file that is another one has another length or time.
     fn new(folder: &Path, program: &Path, head: &[u8], files: &[PathBuf]) -> Ready {
@@ -814,14 +815,8 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
     let folder = folder?;
     // (It is opened when something is compiled.)
     driver::wake(device).inspect_err(|why| tracing::warn!(why, "PC renderer: the driver's compiler")).ok()?;
-    let Some(place) = Place::among(&driver::files()) else {
-        tracing::info!("PC renderer: Windows keeps nothing for this driver");
-        return None;
-    };
-    let opened = compiled::card(device).and_then(|head| {
-        super::finished::settles(folder, &head, &place);
-        Finished::open(folder, &head, &place).map_err(|e| e.to_string())
-    });
+    let seen = Place::among(&driver::files());
+    let opened = compiled::card(device).and_then(|head| super::finished::known(folder, &head, seen).map_err(|e| e.to_string()));
     opened.inspect_err(|why| tracing::warn!(why, "PC renderer: what is finished cannot be written down")).ok()
 }
 
@@ -840,9 +835,13 @@ fn work(
     // (Without somebody who starts the next process nothing would come of an end.)
     let watched = game.filter(|_| filling::amds_compiler() && !in_the_background()).map(|g| (g, Mutex::new(AtWork::default())));
     let begun = std::cell::Cell::new(false);
+    let compiled_any = std::cell::Cell::new(false);
     let look = |far: Far| {
-        if let Some(proof) = proof.filter(|_| far.missing > 0 && !begun.replace(true)) {
-            proof.begins(far.missing);
+        if far.missing > 0 {
+            compiled_any.set(true);
+            if let Some(proof) = proof.filter(|_| !begun.replace(true)) {
+                proof.begins(far.missing);
+            }
         }
         if let Some((game, at_work)) = &watched {
             ends_over_an_endless_one(pipelines.broken(), &game.sheet, &mut lock(at_work));
@@ -856,6 +855,17 @@ fn work(
     drop(pipelines);
     if proof.is_some() && begun.get() {
         driver::amds_are_written();
+    }
+    // Optional process I/O settle (`XIAOHU_NATIVE_CACHE_SETTLE=1`, off by default): lets Windows' D3DSCache
+    // SQLite WAL and driver cache threads flush before this helper process terminates.
+    if compiled_any.get() && xiaohu_native_core::switch::on("XIAOHU_NATIVE_CACHE_SETTLE") {
+        let cap = if whole { Duration::from_secs(180) } else { Duration::from_secs(7) };
+        let (flushed, took) = driver::io_settle(cap);
+        tracing::info!(
+            "PC renderer: waited {:.1} s for driver cache I/O to settle ({} KiB written; XIAOHU_NATIVE_CACHE_SETTLE=1)",
+            took.as_secs_f64(),
+            flushed >> 10
+        );
     }
     let another = whole
         && proof.is_some_and(|proof| {

@@ -8,10 +8,13 @@
 // `group-vote/` (README, "Builds with a vote of the group"); `XIAOHU_GROUP_VOTE=1` loads it. Without
 // the define nothing changes.
 //
-// The host's zero (`ud[4].y`) carries the vote's live switch there: bit 0 the vote, the rest the zero.
-#ifdef XIAOHU_GROUP_VOTE
+// The host's zero (`ud[4].y`) carries the vote's live switch there: bit 0 the vote, bits 1 to 7 the
+// share of the leaves left out far away, in hundredths (`foliage_leaves.hlsli`, built with
+// XIAOHU_FAR_LEAVES), the rest the zero.
+#if defined(XIAOHU_GROUP_VOTE) || defined(XIAOHU_FAR_LEAVES)
 #define XIAOHU_VOTE_ON(word) (((word) & 1u) != 0u)
-#define XIAOHU_VOTE_ZERO(word) ((word) >> 1u)
+#define XIAOHU_VOTE_SHARE(word) (((word) >> 1u) & 127u)
+#define XIAOHU_VOTE_ZERO(word) ((word) >> 8u)
 #endif
 
 #endif

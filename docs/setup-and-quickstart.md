@@ -106,7 +106,7 @@ Xiaohu does not require an external launcher, but if you want to build and launc
        { "name": "Rust (rustup)", "wingetId": "Rustlang.Rustup", "check": "command:rustup" }
      ],
      "buildCommands": [
-       "cargo build --release -p xiaohu"
+       "cargo build --release --locked -p victory"
      ],
      "exe": "target\\release\\victory.exe",
      "launchArgs": "run \"{gameExe}\" --execute --direct",

@@ -405,6 +405,32 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
         menu::change(state().as_mut().unwrap(), scale, None);
         look::studio::remember(state().as_mut().unwrap());
     }
+    // Undo takes back all that "Like a PS5 Pro" set, and another preset what only that one raises.
+    {
+        let row = extra::start(picture::PRESET).unwrap();
+        let place = |name: &str| extra::STARTS[row].values.iter().position(|(value, _)| *value == name).unwrap();
+        let all = || {
+            let guard = state();
+            let s = guard.as_ref().unwrap();
+            (s.opts.iter().map(|o| o.wanted).collect::<Vec<_>>(), extra::current(s, row), menu::series_s(s))
+        };
+        let light = ["global_illumination_quality", "reflection_quality", "bvh_quality"].map(option);
+        let raised = || light.map(|o| state().as_ref().unwrap().opts[o].wanted);
+        look::studio::remember(state().as_mut().unwrap());
+        let before = all();
+        picture::apply_preset(state().as_mut().unwrap(), row, place("pro"));
+        look::studio::remember(state().as_mut().unwrap());
+        assert!(all() != before);
+        look::studio::undo(state().as_mut().unwrap());
+        assert_eq!(all(), before);
+        assert_eq!(raised(), [None; 3]);
+        picture::apply_preset(state().as_mut().unwrap(), row, place("pro"));
+        picture::apply_preset(state().as_mut().unwrap(), row, place("high"));
+        assert_eq!(raised(), [None; 3]);
+        look::studio::remember(state().as_mut().unwrap());
+        look::studio::undo(state().as_mut().unwrap());
+        assert_eq!(all(), before);
+    }
     let row = extra::start("vignette").unwrap();
     let before = extra::current(state().as_ref().unwrap(), row);
     extra::set(state().as_mut().unwrap(), row, 1 - before);
@@ -572,13 +598,13 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
             assert_eq!((menus(), kept()), before, "{key}");
         }
     }
-    for key in ["fps60", "optimised", "reflex_own_lead", "aniso", "recording_threads", "stream_budget", "texture_store", "mip_bias", "ray_tracing", "hdr", "rr_raw", "weather", "fg_backend", "ultrawide"] {
+    for key in ["fps60", "optimised", "reflex_own_lead", "second_queue", "rt_faster", "eight_gb", "aniso", "recording_threads", "stream_budget", "texture_store", "mip_bias", "ray_tracing", "hdr", "rr_raw", "weather", "fg_backend", "ultrawide"] {
         assert!(extra::start(key).is_some() && extra::from_next_start(key), "{key} is read once, at the start");
     }
     for key in ["vignette", "lens_flare", "ray_reconstruction", "rr_preset", "water_light", "dlss_preset", "stretch", "sensitivity", "vibration_strength", "stats_fps"] {
         assert!(extra::start(key).is_some() && !extra::from_next_start(key), "{key} counts at once");
     }
-    for key in ["look.start.fps60.label", "look.start.fps60.about", "look.start.optimised.about", "look.start.reflex_own_lead.about", "advice.fps60.card", "menu.choice.optimised_all", "menu.choice.optimised_small"] {
+    for key in ["look.start.eight_gb.label", "look.start.eight_gb.about", "look.start.rt_faster.label", "look.start.rt_faster.about", "look.start.fps60.label", "look.start.fps60.about", "look.start.optimised.about", "look.start.reflex_own_lead.about", "advice.fps60.card", "menu.choice.optimised_all", "menu.choice.optimised_small"] {
         assert!(i18n::lookup(key).is_some(), "{key}");
     }
     for key in ["advice.fg_memory.head", "advice.fg_memory.rests", "look.start.fg_keep_full.label", "look.start.fg_keep_full.about", "look.start.fg_room.label", "look.start.fg_room.about"] {

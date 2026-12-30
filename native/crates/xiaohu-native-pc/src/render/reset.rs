@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use super::{card, dlss, generate, handles, rr, sharpen, smooth};
+use super::{card, dlss, generate, handles, hudless, rr, sharpen, smooth};
 
 /// A reset that has not come to its pictures after so long is over, or was none.
 const LONGEST: Duration = Duration::from_secs(20);
@@ -82,7 +82,7 @@ pub(super) struct Old {
 pub(super) fn takes() -> Old {
     // (Without the upscalers' own books nothing is taken: they would name pictures that are gone.)
     let Some(upscalers) = dlss::takes() else { return Old::default() };
-    let pictures = [rr::takes(), sharpen::takes(), smooth::takes()].concat();
+    let pictures = [rr::takes(), sharpen::takes(), smooth::takes(), hudless::takes()].concat();
     Old { upscalers, pictures, copies: generate::takes() }
 }
 

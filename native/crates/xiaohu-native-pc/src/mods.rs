@@ -6,14 +6,15 @@
 //! folder is not looked at. (One look is left: for the file `enabled` that switched VISE on in 4.1.2. Until the player has said yes or no to VISE here,
 //! the start asks about it.)
 //!
-//! They come behind all of ours, before the game's first instruction, one after the other by name. One that cannot be loaded is said in the log and left
-//! out; the game starts all the same. What is loaded is noted for the reports of crashes, and in a file that a good end takes away: where it is still
+//! They come behind all of ours, before the game's first instruction, one after the other, `.dll` before `.asi`, each by name.
+//! One that cannot be loaded is said in the log and left out; the game starts all the same. What is loaded is noted for the reports of crashes, and in a file that a good end takes away: where it is still
 //! there, the next start asks whether to go without mods.
 //!
 //! No library is taken out again while the game runs: what it hooked would lead nowhere. Off, and gone, count from the next start.
 //!
 //! The list, adding, switching and removing are by Neo664evr (pull request 16), joined here with our own work.
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -27,8 +28,21 @@ use xiaohu_native_pe::ImageInfo;
 
 use crate::vise::{self, NO_MODS, is_a_file, is_on};
 
+mod pack;
+pub(crate) use pack::is_valid_dgtex_header;
+pub(crate) use pack::Progress as PackProgress;
+
 /// `1`: plain mods are wanted, all else: they are not. It goes before the menu's switch.
 pub(crate) const PLAIN: &str = "XIAOHU_NATIVE_MODS";
+/// On by itself where plain mods are on (`0`: as before, all by name): `.dll` files are loaded before `.asi` files, for these often lean on one of them,
+/// and "Add mod..." brings the folder of the mod's name along.
+const SMART_ORDER: &str = "XIAOHU_NATIVE_MODS_SMART_ORDER";
+/// `1` (off by itself): where `native_input.dll` is among the mods that are on, our own keyboard and mouse stay off from the start. If it then does not work,
+/// there is neither: so it stays off until somebody has played with it.
+const CONTROLS: &str = "XIAOHU_NATIVE_MODS_CONTROLS";
+/// Limits for copying a mod's companion data folder on `Add mod...`.
+const MAX_COMPANION_FILES: usize = 512;
+const MAX_COMPANION_BYTES: u64 = 64 << 20;
 /// The two switches in the menu's own file.
 pub(crate) const PLAIN_ROW: &str = "mods";
 pub(crate) const VISE_ROW: &str = "vise";
@@ -43,6 +57,8 @@ const VISES: [&str; 2] = ["xinput1_4.dll", "vise_core.dll"];
 const COMPANIONS: [&str; 6] = ["ini", "json", "toml", "cfg", "xml", "txt"];
 /// A larger one is not searched for what it offers.
 const LARGEST: u64 = 256 << 20;
+/// Maximum size of a `.luau` script accepted (matches VISE's 1 MiB ceiling).
+const MAX_SCRIPT_BYTES: u64 = 1 << 20;
 
 fn variable(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|text| !text.trim().is_empty())
@@ -96,6 +112,10 @@ pub(crate) enum Kind {
     Plain,
     /// VISE loads it, at the start alone.
     Plugin,
+    /// A VISE Luau script (`VISE\scripts\*.luau`).
+    Script,
+    /// A multi-part mod pack (scripts, plugins, textures), managed as one entry.
+    Pack,
 }
 
 /// A mod in its folder.
@@ -121,11 +141,23 @@ impl Entry {
 /// Why something with a mod did not go.
 #[derive(Debug)]
 pub(crate) enum Why {
-    /// Neither `.dll` nor `.asi`, or a name without anything before that.
+    /// Unsupported file type or bad name.
     Name,
     /// Nothing is there, or a link to somewhere else.
     Gone,
     NoLibrary,
+    /// Empty, oversized, binary, or non-UTF-8 `.luau` script.
+    BadScript,
+    /// `.cmd` and `.bat` files are never run.
+    Batch,
+    /// No supported mod files were found in a folder or zip.
+    EmptyPack,
+    /// Zip archive is damaged, encrypted, zip64, or unsafe.
+    BadZip,
+    /// Not enough free disk space (needs pack size plus 2 GiB free).
+    NoSpace,
+    /// Background pack operation stopped before finishing; rolled back cleanly.
+    Cancelled,
     /// It is VISE's, and only VISE's folder is the place for it.
     Vises,
     ViseOff,
@@ -142,6 +174,12 @@ impl Why {
             Why::Name => "look.mods.why.name",
             Why::Gone => "look.mods.why.gone",
             Why::NoLibrary => "look.mods.why.no_library",
+            Why::BadScript => "look.mods.why.bad_script",
+            Why::Batch => "look.mods.why.batch",
+            Why::EmptyPack => "look.mods.why.empty_pack",
+            Why::BadZip => "look.mods.why.bad_zip",
+            Why::NoSpace => "look.mods.why.no_space",
+            Why::Cancelled => "look.mods.why.cancelled",
             Why::Vises => "look.mods.why.vises",
             Why::ViseOff => "look.mods.why.vise_off",
             Why::PlainOff => "look.mods.why.plain_off",
@@ -159,7 +197,12 @@ impl Why {
 
 impl From<std::io::Error> for Why {
     fn from(why: std::io::Error) -> Why {
-        Why::Windows(why)
+        // ERROR_HANDLE_DISK_FULL (39) and ERROR_DISK_FULL (112) on Windows.
+        if matches!(why.raw_os_error(), Some(39 | 112)) {
+            Why::NoSpace
+        } else {
+            Why::Windows(why)
+        }
     }
 }
 
@@ -173,6 +216,11 @@ pub(crate) fn plugins() -> Option<PathBuf> {
     Some(vise::folder().ok()?.join("plugins"))
 }
 
+/// Where VISE has its Luau scripts.
+pub(crate) fn scripts() -> Option<PathBuf> {
+    Some(vise::folder().ok()?.join("scripts"))
+}
+
 /// A folder itself, and no link to one elsewhere.
 fn is_a_folder(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|about| about.file_type().is_dir())
@@ -180,35 +228,46 @@ fn is_a_folder(path: &Path) -> bool {
 
 /// A file's name as a mod's, and whether that is on. Nothing for any other file.
 fn named(name: &str) -> Option<(&str, bool)> {
-    let is_library = |name: &str| {
+    let is_mod = |name: &str| {
         let name = name.to_ascii_lowercase();
-        [".dll", ".asi"].iter().any(|end| name.len() > end.len() && name.ends_with(end))
+        [".dll", ".asi", ".luau"].iter().any(|end| name.len() > end.len() && name.ends_with(end))
     };
-    if is_library(name) {
+    if is_mod(name) {
         return Some((name, true));
     }
     let end = name.len().checked_sub(OFF.len())?;
     let (id, off) = (name.get(..end)?, name.get(end..)?);
-    (off.eq_ignore_ascii_case(OFF) && is_library(id)).then_some((id, false))
+    (off.eq_ignore_ascii_case(OFF) && is_mod(id)).then_some((id, false))
 }
 
 /// What is in a folder of mods, by name. Only that folder's own files: neither what lies deeper nor what a link leads to.
 pub(crate) fn list(folder: &Path, kind: Kind) -> Vec<Entry> {
-    if !is_a_folder(folder) {
+    if kind == Kind::Pack || !is_a_folder(folder) {
         return Vec::new();
     }
     let Ok(files) = std::fs::read_dir(folder) else { return Vec::new() };
     let loaded = here().plain.clone();
+    let luau_loaded = kind == Kind::Script && vise_runs() && plugins().is_some_and(|p| is_loaded(&p.join("vise-luau.asi")));
     let mut all: Vec<Entry> = files
         .flatten()
         .filter_map(|file| {
             let name = file.file_name().into_string().ok()?;
-            // (VISE takes no other ending: a `.dll` among its plugins is a library one of them asks for.)
-            let (id, on) = named(&name).filter(|(id, _)| kind == Kind::Plain || id.to_ascii_lowercase().ends_with(".asi"))?;
+            // (VISE plugins take `.asi`; VISE scripts take `.luau`; plain mods take `.dll`/`.asi`.)
+            let (id, on) = named(&name).filter(|(id, _)| {
+                let lower = id.to_ascii_lowercase();
+                match kind {
+                    Kind::Plain => lower.ends_with(".dll") || lower.ends_with(".asi"),
+                    Kind::Plugin => lower.ends_with(".asi"),
+                    Kind::Script => lower.ends_with(".luau"),
+                    Kind::Pack => false,
+                }
+            })?;
             let path = folder.join(&name);
             let loaded = match kind {
                 Kind::Plain => loaded.iter().any(|there| there.eq_ignore_ascii_case(id)),
                 Kind::Plugin => is_loaded(&folder.join(id)),
+                Kind::Script => luau_loaded && on,
+                Kind::Pack => false,
             };
             is_a_file(&path).then(|| Entry { id: id.to_owned(), path, kind, on, loaded })
         })
@@ -216,6 +275,25 @@ pub(crate) fn list(folder: &Path, kind: Kind) -> Vec<Entry> {
     all.sort_by_cached_key(|entry| (entry.id.to_lowercase(), !entry.on));
     // (Of one that is there both on and off, the one that is on counts.)
     all.dedup_by(|later, first| later.id.to_lowercase() == first.id.to_lowercase());
+    all
+}
+
+/// Lists all installed packs and loose mods for the active switches, hiding loose files that
+/// belong to a pack so each multi-part mod appears as ONE entry.
+pub(crate) fn list_all(plain: Option<&Path>, vise: Option<&Path>) -> Vec<Entry> {
+    pack::cleanup_unfinished_once(plain, vise);
+    let (mut all, owned) = pack::list(plain, vise);
+    let keep_loose = |entry: &Entry| {
+        let key = entry.path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        !owned.contains(&key)
+    };
+    if let Some(plain_dir) = plain {
+        all.extend(list(plain_dir, Kind::Plain).into_iter().filter(keep_loose));
+    }
+    if let Some(vise_dir) = vise {
+        all.extend(list(&vise_dir.join("plugins"), Kind::Plugin).into_iter().filter(keep_loose));
+        all.extend(list(&vise_dir.join("scripts"), Kind::Script).into_iter().filter(keep_loose));
+    }
     all
 }
 
@@ -245,14 +323,9 @@ pub(crate) fn shown(name: &str) -> String {
     out
 }
 
-/// The name a file gets in our folders: letters, digits and a few signs, and none that Windows keeps for a device.
-fn clean(name: &str) -> Option<String> {
+/// Clean stem for a mod file or pack name: letters, digits and a few signs, and none that Windows keeps for a device.
+fn clean_stem(stem: &str) -> Option<String> {
     const LONGEST: usize = 64;
-    let (stem, end) = name.rsplit_once('.')?;
-    let end = end.to_ascii_lowercase();
-    if !["dll", "asi"].contains(&&*end) {
-        return None;
-    }
     let stem: String = stem.chars().map(|c| if c.is_alphanumeric() || " .-_()+".contains(c) { c } else { '_' }).take(LONGEST).collect();
     let stem = stem.trim_matches([' ', '.']);
     if stem.is_empty() {
@@ -261,7 +334,42 @@ fn clean(name: &str) -> Option<String> {
     let first = stem.split('.').next().unwrap_or(stem).trim().to_ascii_uppercase();
     let numbered = |of: &str| first.strip_prefix(of).is_some_and(|rest| rest.chars().count() == 1 && rest.chars().all(char::is_numeric));
     let device = ["CON", "PRN", "AUX", "NUL"].contains(&&*first) || numbered("COM") || numbered("LPT");
-    Some(format!("{}{stem}.{end}", if device { "_" } else { "" }))
+    Some(format!("{}{stem}", if device { "_" } else { "" }))
+}
+
+/// The name a file gets in our folders: letters, digits and a few signs, and none that Windows keeps for a device.
+fn clean(name: &str) -> Option<String> {
+    let (stem, end) = name.rsplit_once('.')?;
+    let end = end.to_ascii_lowercase();
+    if !["dll", "asi", "luau"].contains(&&*end) {
+        return None;
+    }
+    Some(format!("{}.{end}", clean_stem(stem)?))
+}
+
+fn is_batch_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
+fn is_valid_script_bytes(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.len() as u64 <= MAX_SCRIPT_BYTES && std::str::from_utf8(bytes).is_ok() && !begins_like_a_library(bytes)
+}
+
+fn classify_library_bytes(lower_name: &str, bytes: &[u8]) -> Result<Kind, Why> {
+    if VISES.iter().any(|own| lower_name.starts_with(own)) {
+        return Err(Why::Vises);
+    }
+    if !begins_like_a_library(bytes) {
+        return Err(Why::NoLibrary);
+    }
+    // (What a packer has made unreadable for us may still be one for Windows, which looks at it anew.)
+    let info = ImageInfo::parse(bytes).unwrap_or_default();
+    let offers = |begin: &str| info.exports.iter().filter_map(|export| export.name.as_deref()).any(|name| name.starts_with(begin));
+    if offers("vise_core_") {
+        return Err(Why::Vises);
+    }
+    Ok(if offers("vise_plugin_init") { Kind::Plugin } else { Kind::Plain })
 }
 
 // ---- What a file is ----------------------------------------------------------------------------------------------------------------------
@@ -279,30 +387,34 @@ fn begins_like_a_library(bytes: &[u8]) -> bool {
     whole().unwrap_or(false)
 }
 
-/// Whose a library is, by its name and what it offers. The file is read as data: nothing of it runs.
+/// Whose a library or script is, by its name and what it offers. The file is read as data: nothing of it runs.
 fn whose(path: &Path) -> Result<Kind, Why> {
-    let about = std::fs::metadata(path)?;
-    if !about.is_file() {
+    let about = std::fs::symlink_metadata(path)?;
+    if !about.file_type().is_file() {
         return Err(Why::Gone);
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    if is_batch_name(&name) {
+        return Err(Why::Batch);
+    }
     if VISES.iter().any(|own| name.starts_with(own)) {
         return Err(Why::Vises);
+    }
+    if name.ends_with(".luau") {
+        if about.len() == 0 || about.len() > MAX_SCRIPT_BYTES {
+            return Err(Why::BadScript);
+        }
+        let bytes = std::fs::read(path)?;
+        if !is_valid_script_bytes(&bytes) {
+            return Err(Why::BadScript);
+        }
+        return Ok(Kind::Script);
     }
     if about.len() > LARGEST {
         return Ok(Kind::Plain);
     }
     let bytes = std::fs::read(path)?;
-    if !begins_like_a_library(&bytes) {
-        return Err(Why::NoLibrary);
-    }
-    // (What a packer has made unreadable for us may still be one for Windows, which looks at it anew.)
-    let info = ImageInfo::parse(&bytes).unwrap_or_default();
-    let offers = |begin: &str| info.exports.iter().filter_map(|export| export.name.as_deref()).any(|name| name.starts_with(begin));
-    if offers("vise_core_") {
-        return Err(Why::Vises);
-    }
-    Ok(if offers("vise_plugin_init") { Kind::Plugin } else { Kind::Plain })
+    classify_library_bytes(&name, &bytes)
 }
 
 // ---- Loading -----------------------------------------------------------------------------------------------------------------------------
@@ -315,6 +427,8 @@ struct Here {
     /// What the player has answered at this start about VISE's switch of 4.1.2.
     before: Option<bool>,
     plain: Vec<String>,
+    /// So many textures of the game's are a mod's (`crate::system::mod_textures`).
+    textures: usize,
     /// The one that is just being loaded.
     beginning: Option<String>,
     /// They ran, and Windows took them out again because they failed.
@@ -323,7 +437,19 @@ struct Here {
     mark: Option<PathBuf>,
 }
 
-static HERE: Mutex<Here> = Mutex::new(Here { began: Kept { plain: false, vise: false }, vise: None, before: None, plain: Vec::new(), beginning: None, failed: Vec::new(), mark: None });
+static HERE: Mutex<Here> = Mutex::new(Here { began: Kept { plain: false, vise: false }, vise: None, before: None, plain: Vec::new(), textures: 0, beginning: None, failed: Vec::new(), mark: None });
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static LOADED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Whether plain mods or VISE are active in this start (switched on at start, or a mod was loaded live).
+pub(crate) fn any_active() -> bool {
+    ACTIVE.load(Relaxed)
+}
+
+/// Full paths of plain mods loaded by [`load`] in this process.
+pub(crate) fn loaded_paths() -> Vec<PathBuf> {
+    LOADED_PATHS.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
 
 fn here() -> MutexGuard<'static, Here> {
     HERE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -333,7 +459,8 @@ impl Here {
     fn names(&self) -> Option<String> {
         let beginning = self.beginning.as_ref().map(|name| format!("{} (it was just beginning)", shown(name)));
         let failed = self.failed.iter().map(|name| format!("{} (it failed while it was loaded)", shown(name)));
-        let all: Vec<String> = self.vise.map(str::to_owned).into_iter().chain(self.plain.iter().map(|name| shown(name))).chain(failed).chain(beginning).collect();
+        let textures = (self.textures != 0).then(|| format!("textures ({})", self.textures));
+        let all: Vec<String> = self.vise.map(str::to_owned).into_iter().chain(self.plain.iter().map(|name| shown(name))).chain(textures).chain(failed).chain(beginning).collect();
         (!all.is_empty()).then(|| all.join(", "))
     }
 
@@ -432,13 +559,49 @@ pub(crate) fn load(entry: &Entry) -> Result<(), Why> {
     let mut here = here();
     here.beginning = None;
     match &loaded {
-        Ok(_) => here.plain.push(entry.id.clone()),
+        Ok(_) => {
+            ACTIVE.store(true, Relaxed);
+            LOADED_PATHS.lock().unwrap_or_else(PoisonError::into_inner).push(entry.path.clone());
+            here.plain.push(entry.id.clone());
+        }
         Err(why) if has_run(why) => here.failed.push(entry.id.clone()),
         Err(_) => {}
     }
     here.tell();
     loaded?;
     Ok(())
+}
+
+fn smart_order_on() -> bool {
+    variable(SMART_ORDER).is_none_or(|text| is_on(&text))
+}
+
+/// The order they are loaded in: `.dll` before `.asi`, each by name. (A library that loads `.asi` files itself gets those that are here already: Windows has
+/// each file once, and begins it once. So none is left out, and none is lost where that library fails or looks in another folder.)
+fn order_for_load(mut all: Vec<Entry>) -> Vec<Entry> {
+    all.sort_by_cached_key(|entry| {
+        let name = entry.id.to_lowercase();
+        (name.ends_with(".asi"), name)
+    });
+    all
+}
+
+/// Whether a plain keyboard/mouse replacement mod (`native_input.dll`) is enabled in `mods/` and will load
+/// cleanly (no pending bad-end prompt), so built-in input hooks should stay off before `mods::start`.
+pub(crate) fn will_bring_controls(program: &Path, data: &Path) -> bool {
+    if variable(CONTROLS).is_none_or(|text| !is_on(&text)) || data.join(RUNNING).exists() {
+        return false;
+    }
+    let kept = crate::panels::mods_kept(&data.join("settings.ini"));
+    if !plain_switch(kept).on {
+        return false;
+    }
+    if std::env::var("NATIVE_INPUT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off")) {
+        return false;
+    }
+    list(&program.join("mods"), Kind::Plain)
+        .iter()
+        .any(|entry| entry.on && entry.id.eq_ignore_ascii_case("native_input.dll") && matches!(whose(&entry.path), Ok(Kind::Plain)))
 }
 
 /// Loads those that are on, in their order. One that fails keeps none of the others.
@@ -481,6 +644,8 @@ pub(crate) fn start(program: &Path, data: &Path, game: &Path, base: usize, image
     if std::panic::catch_unwind(|| begin(program, data, game, base, image)).is_err() {
         tracing::warn!("mods: something of ours failed (it stands above). The game goes on with what is loaded by now");
     }
+    // (Who changes what the game reads is asked for from here on. Nothing without mods. The second: whether Native brings textures itself; then no mod does.)
+    crate::system::mods_are_in(vise::brings_textures(), crate::system::mod_textures::come());
 }
 
 /// VISE, then the plain mods.
@@ -508,9 +673,21 @@ fn begin(program: &Path, data: &Path, game: &Path, base: usize, image: &ImageInf
         let mut here = here();
         here.mark = Some(data.join(RUNNING));
         here.began = Kept { plain: plain.on, vise: vise.on };
+        ACTIVE.store(plain.on || vise.on, Relaxed);
     }
+    if plain.on || vise.on {
+        let plain_dir = plain.on.then(|| program.join("mods"));
+        let vise_dir = vise.on.then(|| vise::folder().ok()).flatten();
+        pack::cleanup_unfinished_once(plain_dir.as_deref(), vise_dir.as_deref());
+    }
+    // (Behind that: what is left of a broken install is no texture of a mod's.)
+    textures(program, game, plain.on, vise.on);
     // (Also where it is off: it says so where somebody has asked for it and something else forbids it.)
     let began = Instant::now();
+    // (Before anything of others is there, to see afterwards what they have changed.)
+    if plain.on || vise.on {
+        crate::system::mods_come();
+    }
     vise::start(program, game, base, image, kept.vise);
     if vise_runs() {
         mod_cost::loading(began.elapsed());
@@ -521,15 +698,28 @@ fn begin(program: &Path, data: &Path, game: &Path, base: usize, image: &ImageInf
         }
         return;
     }
-    let (there, not) = load_each(&list(&program.join("mods"), Kind::Plain), load);
+    let listed = list(&program.join("mods"), Kind::Plain);
+    let (there, not) = load_each(&if smart_order_on() { order_for_load(listed) } else { listed }, load);
     for (name, why) in &not {
         tracing::warn!("mods: {name} did not load: {why}. The game goes on without it");
     }
     tracing::info!("mods: plain mods loaded: {}{}", there.len(), if there.is_empty() { String::new() } else { format!(" ({})", there.join(", ")) });
 }
 
+/// Has the textures of mods stand in place of the game's: from `mods` and the folders in it while plain mods are on, from `mods\textures` in VISE's folder
+/// while VISE is. Before any mod is loaded: VISE has a plugin for the same files, and whoever lets that in has to know whether it is done already.
+fn textures(program: &Path, game: &Path, plain: bool, vise: bool) {
+    let of_vise = vise.then(|| vise::folder().ok()).flatten().map(|folder| folder.join("mods").join("textures"));
+    let folders: Vec<PathBuf> = of_vise.into_iter().chain(plain.then(|| program.join("mods"))).collect();
+    let Ok(textures @ 1..) = std::panic::catch_unwind(|| crate::system::mod_textures::begin(&folders, game)) else { return };
+    let mut here = here();
+    here.textures = textures;
+    here.tell();
+}
+
 /// The process ends with this code. After a good end the next start asks nothing.
 pub(crate) fn ended(code: u32) {
+    pack::cancel_background_jobs();
     const BY_THE_CONSOLE: u32 = 0xC000_013A;
     if ![0, BY_THE_CONSOLE].contains(&code) {
         return;
@@ -564,11 +754,97 @@ pub(crate) struct Added {
     pub(crate) kind: Kind,
     /// A settings' file of that name was there already and has stayed as it was.
     pub(crate) kept: bool,
+    /// Whether this mod requires VISE (plugins, scripts, or a pack containing them).
+    pub(crate) needs_vise: bool,
+    /// Number of `.cmd` / `.bat` files left out (never run).
+    pub(crate) skipped_batch: usize,
 }
 
-/// Copies a library the player has chosen into the folder of its kind, with the settings' files beside it. Nothing that is there is written over.
-pub(crate) fn add(source: &Path, plain: Option<&Path>, plugins: Option<&Path>) -> Result<Added, Why> {
-    let mut name = clean(source.file_name().and_then(|name| name.to_str()).ok_or(Why::Name)?).ok_or(Why::Name)?;
+/// Whether a folder and all in it is small enough to be copied: counted before anything is, so none arrives in half.
+fn is_small(folder: &Path, files: &mut usize, bytes: &mut u64) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|all| {
+        all.flatten().all(|item| {
+            let Ok(about) = std::fs::symlink_metadata(item.path()) else { return true };
+            *files += 1;
+            *bytes = bytes.saturating_add(if about.is_file() { about.len() } else { 0 });
+            *files <= MAX_COMPANION_FILES && *bytes <= MAX_COMPANION_BYTES && (!about.file_type().is_dir() || is_small(&item.path(), files, bytes))
+        })
+    })
+}
+
+/// Copies a companion data folder (`from`) into `to` without overwriting existing files, skipping symlinks
+/// and enforcing file-count and total-byte bounds. Returns whether any existing file was preserved.
+fn copy_companion_dir(from: &Path, to: &Path, files: &mut usize, bytes: &mut u64) -> Result<bool, Why> {
+    if !is_a_folder(from) {
+        return Ok(false);
+    }
+    made(to)?;
+    let mut kept = false;
+    for item in std::fs::read_dir(from)?.flatten() {
+        let src = item.path();
+        let Ok(meta) = std::fs::symlink_metadata(&src) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let dst = to.join(item.file_name());
+        if meta.file_type().is_dir() {
+            kept |= copy_companion_dir(&src, &dst, files, bytes)?;
+        } else if meta.file_type().is_file() {
+            if is_batch_name(&item.file_name().to_string_lossy()) {
+                continue;
+            }
+            if *files >= MAX_COMPANION_FILES || bytes.saturating_add(meta.len()) > MAX_COMPANION_BYTES {
+                break;
+            }
+            *files += 1;
+            *bytes = bytes.saturating_add(meta.len());
+            match std::fs::symlink_metadata(&dst) {
+                Ok(_) => kept = true,
+                Err(_) => whole(&src, &dst)?,
+            }
+        }
+    }
+    Ok(kept)
+}
+
+pub(crate) fn set_pack_job_in_flight(active: bool) {
+    pack::set_job_in_flight(active);
+}
+
+pub(crate) fn take_cleaned_pack_note() -> Option<String> {
+    pack::take_cleaned_note()
+}
+
+/// Copies a library, VISE script, `.zip` archive, or unpacked mod folder the player has chosen into the folder(s) for its kind.
+/// Nothing that is already there is written over, and `.cmd`/`.bat` files are never run or copied.
+pub(crate) fn add(source: &Path, plain: Option<&Path>, plugins: Option<&Path>, scripts: Option<&Path>) -> Result<Added, Why> {
+    add_with_progress(source, plain, plugins, scripts, None)
+}
+
+/// Same as [`add`], reporting file-by-file progress and respecting cancellation for mod packs.
+pub(crate) fn add_with_progress(
+    source: &Path,
+    plain: Option<&Path>,
+    plugins: Option<&Path>,
+    scripts: Option<&Path>,
+    progress: Option<&PackProgress>,
+) -> Result<Added, Why> {
+    let meta = std::fs::symlink_metadata(source)?;
+    if meta.file_type().is_symlink() {
+        return Err(Why::Gone);
+    }
+    let vise_root = plugins.and_then(Path::parent).or_else(|| scripts.and_then(Path::parent));
+    if meta.file_type().is_dir() {
+        return pack::add_dir(source, plain, vise_root, progress);
+    }
+    let raw_name = source.file_name().and_then(|name| name.to_str()).ok_or(Why::Name)?;
+    if is_batch_name(raw_name) {
+        return Err(Why::Batch);
+    }
+    if raw_name.to_ascii_lowercase().ends_with(".zip") {
+        return pack::add_zip(source, plain, vise_root, progress);
+    }
+    let mut name = clean(raw_name).ok_or(Why::Name)?;
     let kind = whose(source)?;
     // (VISE takes no other ending.)
     if kind == Kind::Plugin
@@ -579,6 +855,8 @@ pub(crate) fn add(source: &Path, plain: Option<&Path>, plugins: Option<&Path>) -
     let folder = match kind {
         Kind::Plain => plain.ok_or(Why::PlainOff)?,
         Kind::Plugin => plugins.ok_or(Why::ViseOff)?,
+        Kind::Script => scripts.ok_or(Why::ViseOff)?,
+        Kind::Pack => return Err(Why::Name),
     };
     made(folder)?;
     let to = folder.join(&name);
@@ -593,9 +871,36 @@ pub(crate) fn add(source: &Path, plain: Option<&Path>, plugins: Option<&Path>) -
             Err(_) => whole(&from, &to)?,
         }
     }
+    if smart_order_on()
+        && let (Some(src_dir), Some(src_stem), Some(dst_stem)) = (
+            source.parent(),
+            source.file_stem().and_then(|s| s.to_str()),
+            Path::new(&name).file_stem().and_then(|s| s.to_str()),
+        )
+    {
+        let companion_dir = src_dir.join(src_stem);
+        // (Not a folder that has ours in it: a copy into itself has no end.)
+        let has_ours = || match (std::fs::canonicalize(&companion_dir), std::fs::canonicalize(folder)) {
+            (Ok(theirs), Ok(ours)) => ours.starts_with(theirs),
+            _ => true,
+        };
+        if is_a_folder(&companion_dir) && !has_ours() {
+            if is_small(&companion_dir, &mut 0, &mut 0) {
+                kept |= copy_companion_dir(&companion_dir, &folder.join(dst_stem), &mut 0, &mut 0)?;
+            } else {
+                tracing::warn!("mods: the folder beside {} is too large to be copied (over {MAX_COMPANION_FILES} files or {} MiB): put it into the folder of mods by hand", shown(&name), MAX_COMPANION_BYTES >> 20);
+            }
+        }
+    }
     whole(source, &to)?;
-    tracing::info!("mods: added {} ({})", shown(&name), if kind == Kind::Plugin { "a plugin of VISE's" } else { "a plain mod" });
-    Ok(Added { name, kind, kept })
+    let label = match kind {
+        Kind::Plain => "a plain mod",
+        Kind::Plugin => "a plugin of VISE's",
+        Kind::Script => "a script of VISE's",
+        Kind::Pack => "a mod pack",
+    };
+    tracing::info!("mods: added {} ({label})", shown(&name));
+    Ok(Added { name, kind, kept, needs_vise: matches!(kind, Kind::Plugin | Kind::Script), skipped_batch: 0 })
 }
 
 /// Copies a file whole or not at all.
@@ -612,6 +917,14 @@ fn whole(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Switches a mod on or off for the next start, by its name and in its own folder.
 pub(crate) fn set_on(entry: &Entry, on: bool) -> Result<(), Why> {
+    set_on_with_progress(entry, on, None)
+}
+
+/// Same as [`set_on`], reporting per-file progress and respecting cancellation for mod packs.
+pub(crate) fn set_on_with_progress(entry: &Entry, on: bool, progress: Option<&PackProgress>) -> Result<(), Why> {
+    if entry.kind == Kind::Pack {
+        return pack::set_on(entry, on, folder().as_deref(), vise::folder().ok().as_deref(), progress);
+    }
     if entry.on == on {
         return Ok(());
     }
@@ -629,6 +942,14 @@ pub(crate) fn set_on(entry: &Entry, on: bool) -> Result<(), Why> {
 
 /// Moves a mod and its settings' files into `removed-<date>` in its folder. Nothing is deleted. The name of that folder.
 pub(crate) fn remove(entry: &Entry, date: &str) -> Result<String, Why> {
+    remove_with_progress(entry, date, None)
+}
+
+/// Same as [`remove`], reporting per-file progress and respecting cancellation for mod packs.
+pub(crate) fn remove_with_progress(entry: &Entry, date: &str, progress: Option<&PackProgress>) -> Result<String, Why> {
+    if entry.kind == Kind::Pack {
+        return pack::remove(entry, date, folder().as_deref(), vise::folder().ok().as_deref(), progress);
+    }
     let from = entry.path.parent().ok_or(Why::Gone)?;
     if !is_a_file(&entry.path) {
         return Err(Why::Gone);
@@ -832,23 +1153,23 @@ mod tests {
         }
         let date = "2026-12-29";
         // Its kind is switched off: nothing is even made.
-        assert!(matches!(add(&source, None, Some(&plugins)), Err(Why::PlainOff)) && !mods.exists() && !plugins.exists());
+        assert!(matches!(add(&source, None, Some(&plugins), None), Err(Why::PlainOff)) && !mods.exists() && !plugins.exists());
         // The player's own settings from before stay.
         folder.put("mods/Car_Pack.ini", b"mine");
-        let added = add(&source, Some(&mods), Some(&plugins)).unwrap();
-        assert_eq!(added, Added { name: "Car_Pack.dll".into(), kind: Kind::Plain, kept: true });
+        let added = add(&source, Some(&mods), Some(&plugins), None).unwrap();
+        assert_eq!(added, Added { name: "Car_Pack.dll".into(), kind: Kind::Plain, kept: true, needs_vise: false, skipped_batch: 0 });
         assert!(folder.has("mods/Car_Pack.dll") && !folder.has("mods/Car_Pack.exe") && !folder.has("mods/other.ini"));
         assert_eq!(std::fs::read(mods.join("Car_Pack.ini")).unwrap(), b"mine");
-        assert!(matches!(add(&source, Some(&mods), None), Err(Why::Taken)));
+        assert!(matches!(add(&source, Some(&mods), None, None), Err(Why::Taken)));
         // Off and on, in its own folder.
         let only = || list(&mods, Kind::Plain).remove(0);
         set_on(&only(), false).unwrap();
         assert!(folder.has("mods/Car_Pack.dll.off") && !only().on && only().id == "Car_Pack.dll");
-        assert!(matches!(add(&source, Some(&mods), None), Err(Why::Taken)), "also where it is off");
+        assert!(matches!(add(&source, Some(&mods), None, None), Err(Why::Taken)), "also where it is off");
         // Removed while it is off, twice on one day: all of it is still there.
         assert_eq!(remove(&only(), date).unwrap(), "removed-2026-12-29");
         assert!(list(&mods, Kind::Plain).is_empty() && !folder.has("mods/Car_Pack.ini"));
-        assert!(!add(&source, Some(&mods), None).unwrap().kept);
+        assert!(!add(&source, Some(&mods), None, None).unwrap().kept);
         remove(&only(), date).unwrap();
         for name in ["Car_Pack.dll", "Car_Pack.ini", "Car_Pack (2).dll", "Car_Pack (2).ini"] {
             assert!(folder.has(&format!("mods/removed-2026-12-29/{name}")), "{name}");
@@ -875,6 +1196,31 @@ mod tests {
     }
 
     #[test]
+    fn luau_scripts_install_list_toggle_and_remove_in_vise_scripts() {
+        let folder = Folder::new("vise_scripts");
+        let scripts = folder.0.join("VISE").join("scripts");
+        let source = folder.put("download/DriveHUD.luau", b"-- drive hud script\nreturn true\n");
+        folder.put("download/DriveHUD.ini", b"[hud]\nscale=1\n");
+        assert!(matches!(add(&source, None, None, None), Err(Why::ViseOff)));
+        let added = add(&source, None, None, Some(&scripts)).unwrap();
+        assert_eq!(added, Added { name: "DriveHUD.luau".into(), kind: Kind::Script, kept: false, needs_vise: true, skipped_batch: 0 });
+        let all = list(&scripts, Kind::Script);
+        assert_eq!(ids(&all), [("DriveHUD.luau", true)]);
+        set_on(&all[0], false).unwrap();
+        assert!(folder.has("VISE/scripts/DriveHUD.luau.off"));
+        assert_eq!(ids(&list(&scripts, Kind::Script)), [("DriveHUD.luau", false)]);
+        remove(&list(&scripts, Kind::Script)[0], "2026-12-30").unwrap();
+        assert!(list(&scripts, Kind::Script).is_empty());
+        assert!(folder.has("VISE/scripts/removed-2026-12-30/DriveHUD.luau"));
+        assert!(folder.has("VISE/scripts/removed-2026-12-30/DriveHUD.ini"));
+        // Batch files and bad scripts are refused clearly.
+        let batch = folder.put("download/Link textures.cmd", b"@echo off\n");
+        assert!(matches!(add(&batch, Some(&folder.0.join("mods")), None, Some(&scripts)), Err(Why::Batch)));
+        let empty = folder.put("download/Empty.luau", b"");
+        assert!(matches!(add(&empty, None, None, Some(&scripts)), Err(Why::BadScript)));
+    }
+
+    #[test]
     fn a_bad_end_is_asked_about_once() {
         let folder = Folder::new("mark");
         assert_eq!(ended_badly_with(&folder.0), None);
@@ -884,12 +1230,41 @@ mod tests {
         folder.put(RUNNING, b"");
         assert_eq!(ended_badly_with(&folder.0), None);
         // What a report and the question say of all that is loaded.
-        let of = |vise, plain: &[&str], beginning: Option<&str>| Here { began: Kept::default(), vise, before: None, plain: plain.iter().map(|name| name.to_string()).collect(), beginning: beginning.map(str::to_owned), failed: Vec::new(), mark: None }.names();
+        let of = |vise, plain: &[&str], beginning: Option<&str>| Here { began: Kept::default(), vise, before: None, plain: plain.iter().map(|name| name.to_string()).collect(), textures: 0, beginning: beginning.map(str::to_owned), failed: Vec::new(), mark: None }.names();
         assert_eq!(of(None, &[], None), None);
         assert_eq!(of(Some("VISE"), &["a.dll"], Some("b.asi")).as_deref(), Some("VISE, a.dll, b.asi (it was just beginning)"));
         // One that ran and failed stays named; one that never ran does not.
-        let failed = Here { began: Kept::default(), vise: None, before: None, plain: Vec::new(), beginning: None, failed: vec!["c.dll".into()], mark: None };
+        let failed = Here { began: Kept::default(), vise: None, before: None, plain: Vec::new(), textures: 0, beginning: None, failed: vec!["c.dll".into()], mark: None };
         assert_eq!(failed.names().as_deref(), Some("c.dll (it failed while it was loaded)"));
+        // Textures alone are named, too: they may be why it ended.
+        assert_eq!(Here { textures: 12, failed: Vec::new(), ..failed }.names().as_deref(), Some("textures (12)"));
         assert_eq!([998, 1114, 126, 193].map(|code| has_run(&std::io::Error::from_raw_os_error(code))), [true, true, false, false]);
+    }
+
+    #[test]
+    fn libraries_come_before_what_leans_on_them_and_none_is_left_out() {
+        let folder = Folder::new("smart-order");
+        for name in ["alpha.asi", "beta.dll", "gamma.asi", "omega.dll", "off.dll.off"] {
+            folder.put(name, b"x");
+        }
+        let all = order_for_load(list(&folder.0, Kind::Plain));
+        assert_eq!(ids(&all), [("beta.dll", true), ("off.dll", false), ("omega.dll", true), ("alpha.asi", true), ("gamma.asi", true)]);
+    }
+
+    #[test]
+    fn companion_folder_copies_without_overwriting_existing_files() {
+        let folder = Folder::new("companion-dir");
+        folder.put("src/Menu/settings.ini", b"default");
+        folder.put("src/Menu/sub/data.txt", b"payload");
+        folder.put("dst/Menu/settings.ini", b"player");
+        let (mut files, mut bytes) = (0usize, 0u64);
+        let kept = copy_companion_dir(&folder.0.join("src/Menu"), &folder.0.join("dst/Menu"), &mut files, &mut bytes).unwrap();
+        assert!(kept);
+        assert_eq!(files, 2);
+        assert_eq!(std::fs::read(folder.0.join("dst/Menu/settings.ini")).unwrap(), b"player");
+        assert_eq!(std::fs::read(folder.0.join("dst/Menu/sub/data.txt")).unwrap(), b"payload");
+        let small = |files: usize| is_small(&folder.0.join("src/Menu"), &mut { files }, &mut 0);
+        // (Two files and a folder.)
+        assert_eq!([0, MAX_COMPANION_FILES - 3, MAX_COMPANION_FILES - 2].map(small), [true, true, false]);
     }
 }

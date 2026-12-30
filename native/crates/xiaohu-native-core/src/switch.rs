@@ -8,13 +8,48 @@
 //! which cmd keeps: `set XIAOHU_NATIVE_X=0 && ...` stores `"0 "`.
 
 use std::ffi::OsStr;
+use std::sync::OnceLock;
+
+/// `XIAOHU_NATIVE_LESS_WORK=1` (off until whole starts have shown what it is worth): one word for all of [`LESS`], what gives a frame less to do on the processor and
+/// changes nothing that is seen or heard. What only hands a processor from one thread to another is not among them: on a full one the engine's tick and the
+/// recording take equally long, and what one of them gains the other loses.
+const LESS_WORK: &str = "XIAOHU_NATIVE_LESS_WORK";
+/// The tick's jobs in fewer steps; then room, look-ups, what has not changed, and counting for those who record. (Not among them: `PC_WARM_WAKES`, which changes how the
+/// engine's workers sleep, and `PC_BARRIERS_IN_PLACE` and `PC_VIEWS_V2`, which spare little. Each of these waits for runs of its own.)
+const LESS: [&str; 7] = [
+    "XIAOHU_NATIVE_PC_WORLD_JOBS",
+    "XIAOHU_NATIVE_PC_HOT_LOOPS",
+    "XIAOHU_NATIVE_PC_USED_COUNTS",
+    "XIAOHU_NATIVE_PC_FRAME_HEAP_FAST",
+    "XIAOHU_NATIVE_PC_DRAW_FAST",
+    "XIAOHU_NATIVE_PC_RECORDER_V2",
+    "XIAOHU_NATIVE_RENDER_APART",
+];
+
+/// Whether the switch `name` is one of [`LESS`] and all of them are asked for. (Who asks has looked for a word of its own: that goes first.)
+pub fn less_work(name: &str) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    LESS.contains(&name)
+        && *ON.get_or_init(|| {
+            let on = value_on(LESS_WORK, std::env::var_os(LESS_WORK).as_deref());
+            if on {
+                tracing::info!("processors: a frame has less to do, {} parts together ({LESS_WORK}=1; each has a switch of its own that goes first)", LESS.len());
+            }
+            on
+        })
+}
 
 /// Read the switch `name` from the environment: off when unset or an off
 /// word, on for an on word, and on with a warning for any other value. Each
 /// call reads the variable again and warns again, so a caller that needs a
-/// fixed answer caches it.
+/// fixed answer caches it. (One of [`LESS`] without a word of its own is on
+/// if all of them are.)
 pub fn on(name: &str) -> bool {
-    value_on(name, std::env::var_os(name).as_deref())
+    let value = std::env::var_os(name);
+    if value.is_none() {
+        return less_work(name);
+    }
+    value_on(name, value.as_deref())
 }
 
 /// Read a switch from a value already read, as [`on`] does; `name` is only
@@ -83,6 +118,18 @@ mod tests {
 
     fn said_str(value: &str) -> Said<'_> {
         said(Some(OsStr::new(value)))
+    }
+
+    #[test]
+    fn what_is_asked_for_together_is_off_until_somebody_does() {
+        use super::{LESS, LESS_WORK, less_work, on};
+        assert!(LESS.iter().enumerate().all(|(n, name)| name.contains("_NATIVE_") && !LESS[..n].contains(name)));
+        assert!(!less_work("XIAOHU_NATIVE_PC_OWN_CORE") && !less_work(LESS_WORK), "none of them");
+        for name in LESS {
+            if [LESS_WORK, name].iter().all(|n| std::env::var_os(n).is_none()) {
+                assert!(!on(name), "{name}");
+            }
+        }
     }
 
     #[test]

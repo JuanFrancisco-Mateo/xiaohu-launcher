@@ -76,25 +76,25 @@ pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, co
 #[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let Some((_gpu, r)) = rays() else { return };
-    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, update_scratch: 0 };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     // SAFETY: the mapping of the test's own.
     let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
     assert_eq!((place(a), r.beside(a)), (NOWHERE, None));
-    let first = r.built(a, is, 5000, false);
+    let first = r.built(a, is, 5000, None);
     assert!(first != 0 && first != NOWHERE);
     assert_eq!((place(a), r.beside(a)), (first, Some(first.into())));
-    assert_eq!(r.built(a, is, 4900, false), first, "the same place as long as it serves");
-    let more = r.built(a, is, 6000, false);
+    assert_eq!(r.built(a, is, 4900, None), first, "the same place as long as it serves");
+    let more = r.built(a, is, 6000, None);
     assert_ne!(more, first);
     r.made_small(a, b);
     assert_eq!((place(b), r.beside(b), r.beside(a), r.at(b)), (more, Some(more.into()), None, Some((4096, Some(Built { small: true, ..is })))));
     // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none.
     // One of instances has something beside it too, but no instance finds it.
-    let of_instances = r.built(b, is, 100, true);
+    let of_instances = r.built(b, is, 100, Some(u64::MAX - 2));
     assert_ne!(of_instances, NOWHERE);
     assert_eq!((place(b), r.beside(b)), (NOWHERE, Some(of_instances.into())));
-    assert_eq!((r.built(b, is, 0, false), place(b)), (NOWHERE, UNKEPT));
+    assert_eq!((r.built(b, is, 0, None), place(b)), (NOWHERE, UNKEPT));
     // (Not before the card is through with the frames that name it.)
     r.given_back(b, "");
     for _ in 1..super::super::field::FRAMES {
@@ -107,35 +107,43 @@ fn what_is_kept_beside_a_structure_follows_it() {
     // ends it at once.
     let stretch = r.take_stretch(1 << 20).unwrap();
     assert!(r.piece(stretch, 1024));
-    r.built(stretch, is, 0, false);
+    r.built(stretch, is, 0, None);
     r.given_back(stretch, "");
     assert!(r.piece(stretch, 1024));
     assert_eq!(place(stretch), UNKEPT);
-    r.built(stretch, is, 0, false);
+    r.built(stretch, is, 0, None);
     (0..=super::super::field::FRAMES).for_each(|_| r.frame());
     assert_eq!(place(stretch), UNKEPT, "the new one's");
     r.piece(stretch + 1024, 1024);
-    r.built(stretch + 1024, is, 0, false);
+    r.built(stretch + 1024, is, 0, None);
     r.given_back(stretch + 1024, "");
     assert!(r.piece(stretch + 1536, 1024));
     assert_eq!((place(stretch), place(stretch + 1024)), (UNKEPT, NOWHERE));
-    assert_eq!(r.built(0x1230_0000, is, 100, false), NOWHERE, "memory of somebody else");
+    assert_eq!(r.built(0x1230_0000, is, 100, None), NOWHERE, "memory of somebody else");
+}
+
+#[test]
+fn so_many_are_built_at_once_as_the_kind_of_radeon_or_the_player_says() {
+    let kinds = [None, Some(Radeon::Rdna2), Some(Radeon::Rdna3), Some(Radeon::Later)];
+    assert_eq!(kinds.map(|kind| builds_at_once(kind, None)), [None, Some(4), None, None]);
+    assert_eq!(kinds.map(|kind| builds_at_once(kind, Some(0))), [None, Some(4), None, None]);
+    assert_eq!(kinds.map(|kind| builds_at_once(kind, Some(2))), [None, Some(2), Some(2), Some(2)], "no other maker's card has a limit");
 }
 
 /// Where the card notes them, a list finds what those before it have built, and nothing sooner; and else the processor writes as ever.
 #[test]
 fn a_structure_is_noted_where_the_card_builds_it() {
     let Some((gpu, mut r)) = rays() else { return };
-    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, update_scratch: 0 };
     let (a, b, c) = (r.take(4096).unwrap(), r.take(4096).unwrap(), r.take(4096).unwrap());
     let at = |r: &Rays, of: u64| (of - r.structures.va) / ALIGN * 4;
     // SAFETY: the mapping of the test's own.
     let place = |r: &Rays, of: u64| unsafe { ((r.places.cpu + at(r, of) as usize) as *const u32).read_volatile() };
     assert!(!r.by_card, "no card was seen: nothing is otherwise");
-    let first = r.built(a, is, 5000, false);
+    let first = r.built(a, is, 5000, None);
     assert_eq!((place(&r, a), r.noted(a, false)), (first, None));
     r.by_card = true;
-    let second = r.built(b, is, 5000, false);
+    let second = r.built(b, is, 5000, None);
     assert_eq!((place(&r, b), r.noted(b, false)), (NOWHERE, Some((r.places.va + at(&r, b), second))));
     // Nothing is said of what nobody built, or of what is not ours.
     assert_eq!([c, c + 256, 0x1230_0000].map(|of| r.noted(of, false)), [None; 3]);
@@ -144,6 +152,59 @@ fn a_structure_is_noted_where_the_card_builds_it() {
     // Made smaller, the smaller one is noted; and one of instances is there for no instance.
     r.made_small(b, c);
     assert_eq!((place(&r, c), r.noted(c, false).map(|n| n.1), r.noted(c, true).map(|n| n.1)), (NOWHERE, Some(second), Some(NOWHERE)));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// One built where another began that was given back is found for as long as it is there, whatever is dealt out over the old one's end.
+#[test]
+fn a_new_structure_stays_when_its_neighbour_lies_over_the_old_one() {
+    let Some((_gpu, mut r)) = rays() else { return };
+    let is = Built { flags: 0, sum: 7, small: false, update_scratch: 0 };
+    let stretch = r.take_stretch(1 << 20).unwrap();
+    let entry = (stretch - r.structures.va) / ALIGN * 4;
+    for (neighbours, want) in [(false, NOWHERE), (true, UNKEPT)] {
+        r.neighbours = neighbours;
+        assert!(r.piece(stretch, 1024));
+        r.built(stretch, is, 0, None);
+        r.given_back(stretch, "");
+        assert!(r.piece(stretch, 512));
+        r.built(stretch, is, 0, None);
+        assert!(r.piece(stretch + 512, 512));
+        // SAFETY: the mapping of the test's own.
+        assert_eq!(unsafe { ((r.places.cpu + entry as usize) as *const u32).read_volatile() }, want, "{neighbours}");
+        r.given_back(stretch + 512, "");
+        r.given_back(stretch, "");
+        (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    }
+}
+
+/// A list on its way notes a structure after the processor struck it out. Whoever builds over its memory strikes it out in the card's own order.
+#[test]
+fn what_a_late_list_notes_is_struck_out_where_its_memory_is_built_over() {
+    let Some((gpu, mut r)) = rays() else { return };
+    r.by_card = true;
+    let is = Built { flags: 0, sum: 7, small: false, update_scratch: 0 };
+    let stretch = r.take_stretch(1 << 20).unwrap();
+    let entry = (stretch - r.structures.va) / ALIGN * 4;
+    // SAFETY: the mapping of the test's own.
+    let place = |r: &Rays| unsafe { ((r.places.cpu + entry as usize) as *const u32).read_volatile() };
+    assert!(r.piece(stretch, 1024));
+    r.built(stretch, is, 0, None);
+    let late = r.noted(stretch, false).unwrap();
+    r.given_back(stretch, "");
+    assert!(r.piece(stretch + 512, 1024));
+    gpu.run(|l| note(l, &[late]));
+    assert_eq!(place(&r), UNKEPT, "the late list has the last word so far");
+    r.built(stretch + 512, is, 0, None);
+    let over = r.overlaid(stretch + 512);
+    assert_eq!(over, [(r.places.va + entry, NOWHERE)]);
+    gpu.run(|l| note(l, &over));
+    assert_eq!(place(&r), NOWHERE);
+    // Nothing of it without the part, and nothing for one that lies over nobody.
+    assert!(r.overlaid(stretch).is_empty() && r.overlaid(0x1230_0000).is_empty());
+    r.by_card = false;
+    assert!(r.overlaid(stretch + 512).is_empty());
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
@@ -181,6 +242,48 @@ fn a_structure_is_as_big_as_what_the_card_takes_for_it() {
     assert!(sum(plain, 1) != sum(moved, 1) && sum(plain, 1) != sum(plain, 5));
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn a_size_is_asked_for_once_and_stays_what_the_card_said() {
+    let Some((_gpu, r)) = rays() else { return };
+    let plain = triangles([NUMBERS_16, FLOATS_3], [300, 200], 0x10, 0x20, 12);
+    let own = triangles([PACKED, SMALL], [300, 200], 0x10, 0x20, 0x8008);
+    let with = |word: usize, value: u64| {
+        let mut g = plain;
+        g.0[word] = value;
+        g
+    };
+    // Others by one thing each: moved, more corners, wider apart, see-through, another format, and two of them.
+    let shapes: Vec<Vec<Geometry>> = vec![
+        vec![plain],
+        vec![own],
+        vec![with(1, 0x100)],
+        vec![with(3, 600 | 400 << 32)],
+        vec![with(6, 24)],
+        vec![with(0, 0)],
+        vec![with(2, u64::from(NUMBERS_32) | u64::from(FLOATS_3) << 32)],
+        vec![plain, plain],
+    ];
+    let ask = |r: &Rays| {
+        let mut all = Vec::new();
+        for flags in [FAST_TRACE, FAST_BUILD, FAST_TRACE | ALLOW_UPDATE] {
+            all.extend(shapes.iter().map(|g| r.sizes(&Inputs::new(BOTTOM, flags, g.len() as u32, 0), g)));
+        }
+        all.extend([1, 500, 5000].map(|count| r.sizes(&Inputs::new(TOP, FAST_TRACE, count, 0x1000), &[])));
+        all
+    };
+    let said = ask(&r);
+    TEST_SIZES.set(true);
+    let (first, again) = (ask(&r), ask(&r));
+    // The same at other addresses is no other shape.
+    let mut elsewhere = plain;
+    (elsewhere.0[4], elsewhere.0[5]) = (0x5000, 0x9000);
+    assert_eq!(r.sizes(&Inputs::new(BOTTOM, FAST_TRACE, 1, 0), &[elsewhere]), said[0]);
+    TEST_SIZES.set(false);
+    assert_eq!((&first, &again), (&said, &said));
+    let all = said.len() as u64;
+    assert_eq!((r.counts.known.load(Relaxed), r.answers.read().unwrap().len() as u64), (all + 1, all));
 }
 
 /// Numbers that look like chance and are the same every time.
@@ -327,11 +430,11 @@ fn a_short_list_of_places_has_nothing_written_behind_it() {
     TEST_SHORT_LIST.set(false);
     assert_eq!((without.places.bytes, without.places().1[2]), (SHORT_LIST, 16_384));
     assert_eq!(with.places.bytes, list_of(with.on(), true));
-    let is = Built { flags: 0, sum: 1, small: false };
+    let is = Built { flags: 0, sum: 1, small: false, update_scratch: 0 };
     let stretch = without.take_stretch(16 << 20).unwrap();
     for at in [0, 8 << 20, (16 << 20) - 1024] {
         assert!(without.piece(stretch + at, 1024));
-        without.built(stretch + at, is, 0, false);
+        without.built(stretch + at, is, 0, None);
         without.given_back(stretch + at, "");
     }
     (0..=super::super::field::FRAMES).for_each(|_| without.frame());
@@ -398,6 +501,17 @@ fn a_triangle_keeps_which_way_it_looks_in_four_bytes() {
     assert_eq!(run(&gpu, &r, Program::Normals, &bytes, &first, 1, 5), [0, 1, 0, 1, 0x8000_8000], "all of it lies in one point");
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn files_go_small_switch_defaults_off() {
+    assert!(!files_go_small(None));
+    for off in ["", "0", "off", "false", "no"] {
+        assert!(!files_go_small(Some(off)), "{off:?}");
+    }
+    for on in ["1", "on", "ON", "true", "yes", " 1 "] {
+        assert!(files_go_small(Some(on)), "{on:?}");
+    }
 }
 
 #[test]
@@ -477,6 +591,77 @@ fn a_card_without_rays_has_room_for_what_nobody_builds() {
         assert!(sizes[0] > 0 && (tier != 0 || sizes == [NOBODY; 3]), "tier {tier}: {sizes:?}");
         assert!(r.given_back(at, ""));
     }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn cached_unpacked_ibs_reuse_and_follow_compaction() {
+    let Some((gpu, off)) = rays() else { return };
+    assert!(off.ib_cache.is_none(), "off by default: no ib_cache memory");
+    let a_off = off.take(4096).unwrap();
+    assert_eq!(off.cached_ib(a_off, 0, (0x1000, 300, 200, false), 1024, true, 1), None);
+    assert!(off.given_back(a_off, ""));
+
+    TEST_REFIT_CACHE.set(true);
+    let r = Rays::new(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap()).expect("structures for rays");
+    TEST_REFIT_CACHE.set(false);
+    assert!(r.ib_cache.is_some());
+
+    let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+    let key = (0x1000u64, 300u32, 200u32, false);
+    let (va1, hit1) = r.cached_ib(a, 0, key, 1024, false, 10).unwrap();
+    assert!(!hit1 && va1 != 0);
+    // Same recording list may reuse immediately; another list may not until the first list is handed over.
+    assert_eq!(r.cached_ib(a, 0, key, 1024, true, 10), Some((va1, true)));
+    let (va2, hit2) = r.cached_ib(a, 0, key, 1024, true, 11).unwrap();
+    assert!(!hit2 && va2 != 0);
+    ran(11);
+    assert_eq!(r.cached_ib(a, 0, key, 1024, true, 12), Some((va2, true)));
+
+    let is = Built { flags: ALLOW_UPDATE | ALLOW_COMPACTION, sum: 7, small: false, update_scratch: 2048 };
+    r.built(a, is, 0, None);
+    r.made_small(a, b);
+    assert_eq!(r.at(b), Some((4096, Some(Built { small: true, ..is }))));
+    assert_eq!(r.cached_ib(b, 0, key, 1024, true, 13), Some((va2, true)));
+
+    r.clear_cached_ibs(b);
+    let (_, hit3) = r.cached_ib(b, 0, key, 1024, true, 13).unwrap();
+    assert!(!hit3);
+
+    assert!(r.given_back(a, "") && r.given_back(b, ""));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn refit_source_requires_submitted_build_list_when_enabled() {
+    let Some((gpu, r)) = rays() else { return };
+    let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+    let is = Built { flags: ALLOW_UPDATE | ALLOW_COMPACTION, sum: 9, small: false, update_scratch: 0 };
+    r.built(a, is, 0, None);
+
+    // Off by default: cross-list refit is allowed without queue handover.
+    r.built_on(a, 501);
+    assert!(r.source_submitted(a, 502));
+
+    TEST_REFIT_SUBMITTED.set(true);
+    r.built_on(a, 503);
+    // Same recording list may refit immediately; another list must wait until list 503 is handed over.
+    assert!(r.source_submitted(a, 503));
+    assert!(!r.source_submitted(a, 504));
+    // Compaction carries the build-list handover handle to the compacted destination.
+    r.made_small(a, b);
+    assert!(!r.source_submitted(b, 504));
+    handed::over(503);
+    assert!(r.source_submitted(b, 504));
+    // A discarded build list never becomes a valid refit source for another list.
+    r.built_on(b, 505);
+    handed::lost(505);
+    assert!(!r.source_submitted(b, 506));
+    TEST_REFIT_SUBMITTED.set(false);
+
+    assert!(r.given_back(a, "") && r.given_back(b, ""));
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }

@@ -13,7 +13,7 @@
 //!
 //! The rest (`clwb`, `clzero`) is the loader's as before. On AMD's processors nothing is changed. After our other engine's `clwb_patch.rs`, which finds the places
 //! by itself; here they are written down, and compared.
-use std::arch::x86_64::__cpuid;
+use std::arch::x86_64::{__cpuid, __cpuid_count};
 
 use super::parts::CONSOLE_ONLY;
 
@@ -55,6 +55,65 @@ const INSERTS: [Insert; 19] = [
 
 const MONITORX: ([usize; 2], [u8; 3], [u8; 3]) = ([0x4FB_0BD7, 0x4FB_0D21], [0x0F, 0x01, 0xFA], [0x0F, 0x1F, 0x00]);
 const MWAITX: ([usize; 2], [u8; 3], [u8; 3]) = ([0x4FB_0C00, 0x4FB_0D52], [0x0F, 0x01, 0xFB], [0xF3, 0x90, 0x90]);
+
+/// Longest `tpause` wait in place of a timed `mwaitx`, in TSC cycles (~10 us at 3-4 GHz).
+const TPAUSE_MOST: u32 = 32 << 10;
+
+/// Whether the host processor advertises WAITPKG (`tpause`, CPUID leaf 7 ECX bit 5).
+fn has_waitpkg() -> bool {
+    __cpuid(0).eax >= 7 && (__cpuid_count(7, 0).ecx & (1 << 5)) != 0
+}
+
+fn parse_wait_tpause(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// `XIAOHU_NATIVE_WAIT_TPAUSE=1` (off by default): on WAITPKG processors, replace timed
+/// `mwaitx` sites (`mov ecx, imm32; xor eax, eax; mwaitx`) with a bounded C0.1 `tpause`
+/// stub instead of `pause`, cutting spin-wait CPU burn in the title's fence waits.
+fn wait_tpause_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| has_waitpkg() && parse_wait_tpause(std::env::var("XIAOHU_NATIVE_WAIT_TPAUSE").ok().as_deref()))
+}
+
+/// Call-stub body for `mov ecx, imm32; xor eax, eax; mwaitx`: executes `tpause` (C0.1)
+/// until the shorter of the title's timer in EBX (when `imm & 2 != 0`) and [`TPAUSE_MOST`]
+/// TSC cycles, restores `rdx`, leaves `ecx = imm`, `eax = 0`, and returns.
+fn tpause_stub(imm: u32) -> Vec<u8> {
+    let most = TPAUSE_MOST.to_le_bytes();
+    let mut code = vec![0x52, 0x0F, 0x31]; // push rdx; rdtsc
+    if imm & 2 != 0 {
+        code.extend([0x89, 0xD9, 0x81, 0xF9]); // mov ecx, ebx; cmp ecx, most
+        code.extend(most);
+        code.extend([0x76, 0x05]); // jbe +5 (skip mov ecx, most)
+    }
+    code.push(0xB9); // mov ecx, most
+    code.extend(most);
+    code.extend([0x01, 0xC8, 0x83, 0xD2, 0x00]); // add eax, ecx; adc edx, 0
+    code.extend([0xB9, 1, 0, 0, 0]); // mov ecx, 1 (C0.1)
+    code.extend([0x66, 0x0F, 0xAE, 0xF1]); // tpause ecx
+    code.push(0x5A); // pop rdx
+    code.push(0xB9); // mov ecx, imm
+    code.extend(imm.to_le_bytes());
+    code.extend([0x31, 0xC0, 0xC3]); // xor eax, eax; ret
+    code
+}
+
+/// Attempts to replace `mov ecx, imm32; xor eax, eax; mwaitx` ending at `at + 3` with a
+/// call to [`tpause_stub`]. Returns `Ok(true)` if patched, `Ok(false)` if the preceding
+/// 7 bytes do not match the expected timed-wait sequence.
+unsafe fn try_patch_mwaitx_tpause(at: usize) -> Result<bool, xiaohu_native_loader::DetourError> {
+    let Some(start) = at.checked_sub(7) else { return Ok(false) };
+    let mut seq = [0u8; 10];
+    // SAFETY: `at` is inside the mapped title code and `start` is 7 bytes earlier in the same function.
+    unsafe { std::ptr::copy_nonoverlapping(start as *const u8, seq.as_mut_ptr(), 10) };
+    let [0xB9, a, b, c, d, 0x31 | 0x33, 0xC0, 0x0F, 0x01, 0xFB] = seq else { return Ok(false) };
+    let imm = u32::from_le_bytes([a, b, c, d]);
+    // SAFETY: bytes verified above; stub preserves rdx/rbx and leaves ecx=imm, eax=0.
+    unsafe { xiaohu_native_loader::call_stub(start, &seq, &tpause_stub(imm)) }?;
+    tracing::info!(at = format_args!("{at:#x}"), "console_only: timed mwaitx uses tpause (XIAOHU_NATIVE_WAIT_TPAUSE=1)");
+    Ok(true)
+}
 
 impl Insert {
     /// The instruction itself.
@@ -126,9 +185,23 @@ pub(super) unsafe fn install(base: usize) {
         for one in INSERTS.into_iter().filter(|_| fields) {
             placed(xiaohu_native_loader::call_stub(base + one.rva, &one.code(), &insert(one)));
         }
-        for (places, is, to_be) in [MONITORX, MWAITX].into_iter().filter(|_| standing) {
-            for at in places {
-                placed(xiaohu_native_loader::patch(base + at, &is, &to_be));
+        if standing {
+            for at in MONITORX.0 {
+                placed(xiaohu_native_loader::patch(base + at, &MONITORX.1, &MONITORX.2));
+            }
+            let use_tpause = wait_tpause_enabled();
+            for at in MWAITX.0 {
+                if use_tpause {
+                    match try_patch_mwaitx_tpause(base + at) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => {
+                            placed(Err(e));
+                            continue;
+                        }
+                    }
+                }
+                placed(xiaohu_native_loader::patch(base + at, &MWAITX.1, &MWAITX.2));
             }
         }
     }
@@ -212,6 +285,38 @@ mod tests {
             wanted[one.to as usize] = before[one.to as usize] & !mask | (before[one.from as usize] << one.at) & mask;
             assert_eq!(after, wanted, "{one:?}");
             assert_eq!((kept, flags_before), (0x1234_5678_9ABC_DEF0, flags_after), "{one:?}");
+        }
+    }
+
+    #[test]
+    fn tpause_stub_defaults_off_and_encodes_bounded_wait() {
+        assert!(!parse_wait_tpause(None));
+        assert!(!parse_wait_tpause(Some("0")));
+        assert!(parse_wait_tpause(Some("1")));
+        let timed = tpause_stub(2);
+        let untimed = tpause_stub(0);
+        assert!(timed.len() > untimed.len(), "timed stub checks EBX timer against TPAUSE_MOST");
+        assert!(timed.windows(4).any(|w| w == [0x66, 0x0F, 0xAE, 0xF1]), "contains tpause ecx");
+        assert_eq!(*timed.last().unwrap(), 0xC3, "ends with ret");
+        if has_waitpkg() {
+            // SAFETY: executable page owned by the test; stub waits <= 10 us and returns ecx=2, eax=0.
+            unsafe {
+                let page = VirtualAlloc(None, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                assert!(!page.is_null());
+                std::ptr::copy_nonoverlapping(timed.as_ptr(), page.cast(), timed.len());
+                let (out_eax, out_ecx, out_rdx): (u32, u32, u64);
+                asm!(
+                    "push rbx",
+                    "mov ebx, 64",
+                    "call {run}",
+                    "pop rbx",
+                    run = in(reg) page as usize,
+                    inout("rdx") 0xCAFE_BABE_1234_5678u64 => out_rdx,
+                    lateout("eax") out_eax,
+                    lateout("ecx") out_ecx,
+                );
+                assert_eq!((out_eax, out_ecx, out_rdx), (0, 2, 0xCAFE_BABE_1234_5678));
+            }
         }
     }
 }

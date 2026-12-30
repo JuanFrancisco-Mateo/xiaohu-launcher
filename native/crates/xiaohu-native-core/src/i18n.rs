@@ -316,6 +316,45 @@ mod tests {
         set
     }
 
+    /// The row that lets rays rest says in every language what it is, what becomes of it beside Ray Reconstruction, and promises no number.
+    #[test]
+    fn more_fps_with_ray_tracing_is_said_in_every_language() {
+        const RECONSTRUCTION: [&str; 3] = ["Ray Reconstruction", "光线重建", "光線重建"];
+        const BETA: [&str; 5] = ["beta", "bêta", "бета", "测试版", "測試版"];
+        let english = &CATALOGS[ENGLISH];
+        for locale in CATALOGS {
+            let of = |what: &str| {
+                let key = format!("look.start.rt_faster.{what}");
+                let text = locale.message(&key).unwrap_or_else(|| panic!("{}: no {key}", locale.tag));
+                assert!(locale.tag == english.tag || english.message(&key) != Some(text), "{}: {key} is the English one", locale.tag);
+                assert!(!text.contains(|c: char| c.is_ascii_digit()), "{}: {key} has a number", locale.tag);
+                text
+            };
+            let (label, about) = (of("label").to_lowercase(), of("about"));
+            assert!(BETA.iter().any(|word| label.contains(word)), "{}: {label}", locale.tag);
+            assert!(RECONSTRUCTION.iter().any(|name| about.contains(name)), "{}: {about}", locale.tag);
+        }
+    }
+
+    /// The row for cards that run full says in every language for which cards it is, that it is a trial, and promises no number.
+    #[test]
+    fn the_mode_for_full_cards_is_said_in_every_language() {
+        const BETA: [&str; 5] = ["beta", "bêta", "бета", "测试版", "測試版"];
+        let english = &CATALOGS[ENGLISH];
+        for locale in CATALOGS {
+            let of = |what: &str| {
+                let key = format!("look.start.eight_gb.{what}");
+                let text = locale.message(&key).unwrap_or_else(|| panic!("{}: no {key}", locale.tag));
+                assert!(locale.tag == english.tag || english.message(&key) != Some(text), "{}: {key} is the English one", locale.tag);
+                text
+            };
+            let numbers = |text: &str| text.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+            let (label, about) = (of("label").to_lowercase(), of("about"));
+            assert!(BETA.iter().any(|word| label.contains(word)) && numbers(&label) == ["8"], "{}: {label}", locale.tag);
+            assert!(numbers(about) == ["8", "12"] && !about.contains('%') && !about.to_lowercase().contains("fps"), "{}: {about}", locale.tag);
+        }
+    }
+
     #[test]
     fn every_catalog_is_sorted_unique_complete_and_keeps_english_placeholders() {
         let english = &CATALOGS[ENGLISH];

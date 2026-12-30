@@ -33,6 +33,11 @@ pub(crate) fn most() -> Option<u32> {
     fewest([asked, for_screen(), unseen(), behind()])
 }
 
+/// Active frame-rate cap period (`Duration::ZERO` when uncapped).
+pub(super) fn cap_period() -> Duration {
+    most().filter(|&c| c > 0).map_or(Duration::ZERO, |c| Duration::from_secs(1) / c)
+}
+
 fn fewest(limits: [Option<u32>; 4]) -> Option<u32> {
     limits.into_iter().flatten().min()
 }
@@ -93,6 +98,7 @@ fn rate_unseen(said: Option<&str>) -> Option<u32> {
 /// How many pictures the window's screen shows a second; nought: not known.
 static SCREEN: AtomicU32 = AtomicU32::new(0);
 static UNDER_SCREEN: AtomicBool = AtomicBool::new(false);
+static FEW_REAL_WARN: AtomicBool = AtomicBool::new(false);
 
 /// The window is on a screen that shows so many a second. (Windows says 0 or 1 where it does not know.)
 pub(crate) fn screen_shows(hertz: u32) {
@@ -138,6 +144,26 @@ pub(crate) fn screen_status() -> String {
         0 => format!("This screen shows {hertz} a second: at most {few} frames"),
         _ => format!("This screen shows {hertz} a second: at most {few} real frames, {all} with frame generation{too_many}"),
     }
+}
+
+/// Whether F1 warns when VSync with frame generation leaves fewer than 30 real frames a second (`fg_few_real_warn`). Off by default.
+pub(crate) fn set_few_real_warn(on: bool) {
+    FEW_REAL_WARN.store(on, Relaxed);
+}
+
+/// What a screen of `hertz` has room for: so many of the engine's own frames a second with `made` more to each, where that is fewer than 30. (Windows
+/// says 59 of a screen with 59.94.)
+fn few_real(hertz: u32, made: u32) -> Option<u32> {
+    (hertz > 0 && made > 0 && (hertz + 1) / (made + 1) < 30).then_some(hertz / (made + 1))
+}
+
+/// For the menu, where the finished frames wait for the screen's refresh: its rate, how many times the frames there are, and the few real ones.
+pub(crate) fn few_real_now() -> Option<[u32; 3]> {
+    if !FEW_REAL_WARN.load(Relaxed) || !super::screen::pictures_wait() {
+        return None;
+    }
+    let (hertz, made) = (SCREEN.load(Relaxed), super::generate::to_a_frame());
+    few_real(hertz, made).map(|few| [hertz, made + 1, few])
 }
 
 /// All draws since the start, up to the frame that ended last.
@@ -488,6 +514,14 @@ mod tests {
         let said: Vec<_> = [5140, 5200, 5310].into_iter().chain((7..=100).map(|i| 5010 + i * 50)).filter_map(|ms| one(&mut rate, at(ms))).collect();
         assert_eq!(said, [("19.6 fps, 51.1 ms a frame, the longest 110.0 ms, 1 long".to_owned(), 98, 490)]);
         assert_eq!(one(&mut rate, at(17000)), Some(("0.1 fps, 6990.0 ms a frame, the longest 6990.0 ms, 1 long".to_owned(), 1, 5)));
+    }
+
+    #[test]
+    fn too_many_pictures_for_the_screen_leave_few_real_frames() {
+        assert!(!FEW_REAL_WARN.load(Relaxed));
+        assert_eq!([(75, 2), (60, 2), (60, 3), (144, 5), (165, 5)].map(|(hertz, made)| few_real(hertz, made)), [Some(25), Some(20), Some(15), Some(24), Some(27)]);
+        // Thirty are enough, one of 59.94 Hz has them at 2x, and nothing is said without generated ones or of a screen nobody knows.
+        assert_eq!([(60, 1), (59, 1), (119, 3), (144, 3), (240, 5), (24, 0), (0, 3)].map(|(hertz, made)| few_real(hertz, made)), [None; 7]);
     }
 
     #[test]

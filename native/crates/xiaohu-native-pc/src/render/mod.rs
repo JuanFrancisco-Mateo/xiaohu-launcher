@@ -22,6 +22,7 @@
 mod ahead;
 mod alike;
 mod antilag;
+mod apart;
 mod asked;
 mod awake;
 mod arch;
@@ -30,6 +31,7 @@ mod broken;
 pub(crate) mod buffers;
 mod cached;
 mod carry;
+mod changed;
 pub(crate) mod canvas;
 pub(crate) mod careful;
 mod card;
@@ -64,25 +66,33 @@ pub(crate) mod decode;
 mod ends;
 mod even;
 pub(crate) mod engine;
-mod fast;
+pub(crate) mod fast;
 mod fg_times;
 mod field;
 pub(crate) mod figures;
 mod filling;
 mod finished;
+pub(crate) mod fog_rest;
+pub(crate) mod gather_rest;
 pub mod generate;
 mod given_back;
 mod gi_pace;
 mod guard;
+mod hair;
+mod half_gather;
 pub(crate) mod files;
 pub(crate) mod host_cache;
 mod files_card;
+mod files_heat;
+mod leave;
 mod files_tiles;
 pub mod frames;
 pub(crate) mod fsr;
+mod handed;
 pub(crate) mod handles;
 pub(crate) mod hdr;
 mod hooks;
+mod hudless;
 pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod laid;
@@ -93,11 +103,14 @@ pub(crate) mod light;
 mod layouts;
 pub(crate) mod libraries;
 pub(crate) mod limit;
+mod line;
 pub(crate) mod mapper;
 mod meanwhile;
 mod meshtrim;
 mod met;
+pub(crate) mod mirror_rest;
 mod ngx_memory;
+mod noise_cycle;
 mod nvidia;
 mod objects;
 mod on256;
@@ -110,6 +123,7 @@ mod passes;
 pub mod pictures;
 mod porter;
 mod present;
+pub(crate) mod present_hook;
 mod purpose;
 mod reactive_mask;
 mod listing;
@@ -144,6 +158,7 @@ pub(crate) mod smooth;
 pub(crate) mod space;
 pub(crate) mod stages;
 mod stale;
+mod stand_in;
 mod start;
 mod stock;
 mod strangers;
@@ -151,6 +166,7 @@ pub(crate) mod strayed;
 pub(crate) mod streamline;
 mod stretch;
 mod thread_times;
+mod unbound;
 mod unseen;
 pub(crate) mod submit;
 pub(crate) mod targets;
@@ -175,6 +191,7 @@ pub(crate) mod warp;
 pub(crate) mod xess;
 mod waits;
 mod work;
+mod written;
 pub(crate) mod hold;
 mod world_icons;
 #[cfg(test)]
@@ -300,6 +317,16 @@ pub(crate) fn card_memory() -> u64 {
     card::get().map_or(0, |card| card.memory)
 }
 
+/// Whether that is the PC's own memory.
+pub(crate) fn card_shares() -> bool {
+    card::shares()
+}
+
+/// How many bytes of it the game may have, by the player's own limit.
+pub(crate) fn card_memory_capped() -> u64 {
+    limit::of(card_memory())
+}
+
 /// The same before the renderer has its card: of the one it will take.
 pub(crate) fn card_memory_to_be() -> u64 {
     card::memory_of_the_first()
@@ -346,7 +373,8 @@ pub(crate) fn card_memory_left() -> Option<(i64, bool)> {
     let [used, room] = card::memory_used()?;
     let room = room.saturating_sub(guard::fg_room_unallocated().min(room / 2));
     let later = handles::files().map_or(0, |files| files.kept_for_later());
-    Some((limit::left([used.saturating_sub(later), room]), limit::ordinary_has(0)))
+    let card = [used.saturating_sub(later), room];
+    Some((line::held(limit::left(card), card), limit::ordinary_has(0)))
 }
 
 /// Like [`card_memory_left`], also returning the headroom with reclaimable file-heap holes counted (omitted on Wine, where empty heaps stay
@@ -357,7 +385,8 @@ pub(crate) fn card_memory_left_with_emergency() -> Option<(i64, i64, bool)> {
     let (kept, holes) = handles::files().map_or((0, 0), |files| {
         (files.kept_for_later(), if crate::panels::on_wine() { 0 } else { files.memory().1 })
     });
-    let left = limit::left([used.saturating_sub(kept), room]);
+    let card = [used.saturating_sub(kept), room];
+    let left = line::held(limit::left(card), card);
     let severe_left = limit::left([used.saturating_sub(kept.saturating_add(holes)), room]);
     Some((left, severe_left, limit::ordinary_has(0)))
 }

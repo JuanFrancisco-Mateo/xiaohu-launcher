@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::nvidia_files::signed;
 
@@ -23,12 +23,20 @@ pub(super) fn watch() {
             let windows = of("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
             let own = std::env::current_exe().unwrap_or_default();
             let mut seen = HashSet::new();
-            while seen.len() < MOST {
-                let new = strangers(loaded(), &windows, &own, &mut seen, signed);
-                if !new.is_empty() {
-                    tracing::info!("files of others in the game: {}", new.join("; "));
+            let mut last_strangers: Option<Instant> = None;
+            loop {
+                if seen.len() < MOST && last_strangers.is_none_or(|at| at.elapsed() >= AGAIN) {
+                    let new = strangers(loaded(), &windows, &own, &mut seen, signed);
+                    if !new.is_empty() {
+                        tracing::info!("files of others in the game: {}", new.join("; "));
+                    }
+                    last_strangers = Some(Instant::now());
                 }
-                std::thread::sleep(AGAIN);
+                super::present_hook::poll_off_frame();
+                if seen.len() >= MOST && !crate::mods::any_active() {
+                    break;
+                }
+                super::present_hook::wait_next(AGAIN);
             }
         };
         if let Err(e) = std::thread::Builder::new().name("others-files".into()).spawn(watching) {

@@ -331,3 +331,80 @@ fn without_it_nothing_is_wanted_of_it_and_nothing_changes() {
     retire("a test");
     assert!(!is_over());
 }
+
+#[test]
+fn delayed_release_is_off_by_default_and_waits_for_presents_and_fence() {
+    if std::env::var_os("XIAOHU_NATIVE_SLFG_DELAYED_RELEASE").is_none() {
+        assert!(!delayed_release());
+    }
+    static CALLS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    unsafe extern "C" fn record_options(_: *const abi::ViewportHandle, opts: *const abi::DlssgOptions) -> i32 {
+        // SAFETY: test passes a valid pointer.
+        let o = unsafe { &*opts };
+        CALLS.lock().unwrap().push((o.mode, o.flags));
+        abi::RESULT_OK
+    }
+    unsafe extern "C" fn stub_get_state(_: *const abi::ViewportHandle, _: *mut abi::DlssgState, _: *const abi::DlssgOptions) -> i32 { -1 }
+    unsafe extern "C" fn stub_reflex(_: *const abi::ReflexOptions) -> i32 { -1 }
+    unsafe extern "C" fn stub_sleep(_: *const abi::FrameToken) -> i32 { -1 }
+    unsafe extern "C" fn stub_mark(_: u32, _: *const abi::FrameToken) -> i32 { -1 }
+    let f = Functions {
+        set_options: record_options,
+        get_state: stub_get_state,
+        reflex_set_options: stub_reflex,
+        reflex_sleep: stub_sleep,
+        set_marker: stub_mark,
+    };
+    let mut s = State {
+        focus: Focus { held: false, returns: false },
+        silent: Silent { none: None, behind: None },
+        pictures: Pictures { begun: None, of: None },
+        calm: Calm { first: None, last: None, since: None, over: false },
+        on: true,
+        generated: 1,
+        most: Most { number: 1, wanted: 1 },
+        can_wait: false,
+        retained: true,
+        rests: 0,
+        behind: 0,
+        earlier: None,
+        had: Had { plain: false, field: None, bars: false },
+        kept: Vec::new(),
+        troubles: 0,
+        presents: 0,
+        with: 0,
+        shown: 0,
+        over: 0,
+        status: 0,
+        full: false,
+        fewer: Fewer { told: 0, row: 0, makes: 0 },
+        asked: 1,
+    };
+    CALLS.lock().unwrap().clear();
+    // Delayed off keeps retained memory.
+    s.goes_off(&f, true);
+    assert!(!s.on && s.retained);
+    assert_eq!(CALLS.lock().unwrap().as_slice(), &[(abi::DLSSG_OFF, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF)]);
+    // First RESTS presents do not release; lost card (u64::MAX) does not release; GPU behind fence does not release.
+    for i in 0..RESTS {
+        s.rested(&f, false, [10 + u64::from(i), 20]);
+    }
+    assert!(s.retained, "must wait more than RESTS presents");
+    s.rested(&f, false, [30, 9]);
+    assert!(s.retained, "must wait until GPU fence reaches behind");
+    s.rested(&f, false, [30, u64::MAX]);
+    assert!(s.retained, "must not call into a lost card");
+    // Wanted again resets the rest counter.
+    s.rested(&f, true, [30, 30]);
+    assert!(s.retained && s.rests == 0);
+    // Once RESTS + 1 presents pass and fence completes, retained memory is released with flags = 0.
+    for i in 0..=RESTS {
+        s.rested(&f, false, [40 + u64::from(i), 50]);
+    }
+    assert!(!s.retained);
+    assert_eq!(CALLS.lock().unwrap().last().copied(), Some((abi::DLSSG_OFF, 0)));
+    // Direct gives_back releases immediately after settle.
+    s.retained = true;
+    s.gives_back(&f);
+    assert!(!s.retained);
+}

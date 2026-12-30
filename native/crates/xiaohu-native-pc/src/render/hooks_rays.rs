@@ -24,6 +24,15 @@ pub(super) mod place {
     pub(crate) const MATERIALS_FIT: usize = 0x4EE_01C7;
     pub(crate) const MATERIALS_FIT_SMALL: [u8; 5] = [0xB8, 0x00, 0x20, 0x00, 0x00];
     pub(crate) const MATERIALS_FIT_LARGE: [u8; 5] = [0xB8, 0x00, 0x40, 0x00, 0x00];
+    /// How much memory structures may take, the files' counted as large as they are there: 250 MiB with the least of ray tracing and for the smaller
+    /// console, 500 for the larger one. The engine takes a stretch of that size and leaves out of a frame what goes past it. (The first is
+    /// `mov qword ptr [..], imm32`, the other `mov eax, imm32`.)
+    pub(crate) const ROOM_LEAST: usize = 0x325_E763;
+    pub(crate) const ROOM_LEAST_SMALL: [u8; 11] = [0x48, 0xC7, 0x05, 0x72, 0x20, 0x1C, 0x05, 0x00, 0x00, 0xA0, 0x0F];
+    pub(crate) const ROOM_LEAST_LARGE: [u8; 11] = [0x48, 0xC7, 0x05, 0x72, 0x20, 0x1C, 0x05, 0x00, 0x00, 0x40, 0x1F];
+    pub(crate) const ROOM: usize = 0x325_E7E1;
+    pub(crate) const ROOM_SMALL: [u8; 5] = [0xB8, 0x00, 0x00, 0xA0, 0x0F];
+    pub(crate) const ROOM_LARGE: [u8; 5] = [0xB8, 0x00, 0x00, 0x40, 0x1F];
     /// Of this frame: how many there are (16 bits), how many structures of files are new and how many may be, and the bytes of the engine's own.
     pub(crate) const MATERIALS_USED: usize = 0x840_D918;
     pub(crate) const FILES_NEW: usize = 0x840_D8E8;
@@ -32,6 +41,11 @@ pub(super) mod place {
     /// The most of those bytes, and how many of them wait to be given back.
     pub(crate) const BYTES_MOST: usize = 0x842_07F0;
     pub(crate) const BYTES_GOING: usize = 0x842_0800;
+    /// Where the engine asks of a structure of a file that is new in the frame whether its geometry comes with it; it is counted among the new ones then, if
+    /// there may be one more. (What the engine makes itself is counted there too, but goes past this call.) And the function that answers.
+    pub(crate) const COMES_WITH: usize = 0x29_301D;
+    pub(crate) const COMES_WITH_CALL: [u8; 5] = [0xE8, 0xCE, 0x5E, 0x07, 0x00];
+    pub(crate) const HAS_GEOMETRY: usize = 0x30_8EF0;
 }
 
 slots! { O_MEMORY O_MEMORY_BACK O_FILE O_GONE O_STRETCH }
@@ -39,6 +53,16 @@ slots! { O_MEMORY O_MEMORY_BACK O_FILE O_GONE O_STRETCH }
 thread_local! {
     /// The engine takes the stretch it deals out by itself.
     static STRETCH: Cell<bool> = const { Cell::new(false) };
+    /// What became of the new structure of a file the engine is at ([`comes_with`]).
+    static TURN: Cell<Option<Turn>> = const { Cell::new(None) };
+}
+
+/// Whether a new structure of a file comes into the frame.
+#[derive(Clone, Copy)]
+enum Turn {
+    Comes,
+    /// It does not. So many new ones may be in a frame, which the engine is not to know until it is done with this one.
+    Waits(u32),
 }
 
 fn put<T>(at: usize, value: T) {
@@ -111,14 +135,34 @@ pub(in crate::render) extern "system" fn sizes(_: usize, description: usize, _: 
 extern "system" fn of_file(
     a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64, k: u64, l: u64, m: u64, n: u64, o: u64, p: u64, q: u64, r: u64, s: u64, t: u64, u: u64,
 ) -> usize {
+    // SAFETY: the engine's variables, on the thread that fills them.
+    let before = STATE.get().map(|s| unsafe { s.used() });
     let entry = original!(
         O_FILE,
         fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> usize,
         a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u
     );
+    if let Some((s, before)) = STATE.get().zip(before) {
+        // SAFETY: as above.
+        unsafe { s.turned(before) };
+    }
     // SAFETY: an entry of the engine's, which this thread has just written.
     listening("a file's structure", |s| unsafe { s.of_file(entry) });
     entry
+}
+
+/// Whether a file's structure that is new in the frame comes with its geometry. One that is to wait for a later frame finds that there may be no new ones in
+/// this one: the engine leaves it out as it does with those above its own limit, before it has written anything down of it.
+extern "system" fn comes_with(file: usize) -> u8 {
+    let Some(s) = STATE.get() else { return 0 };
+    // SAFETY: the engine's own function, with what the engine asks it; its variables, on the thread that fills them.
+    unsafe {
+        let with = std::mem::transmute::<usize, extern "system" fn(usize) -> u8>(s.base + place::HAS_GEOMETRY)(file);
+        if with != 0 {
+            s.takes_turns();
+        }
+        with
+    }
 }
 
 /// Structures nobody uses any more are given back, list by list.
@@ -173,10 +217,62 @@ impl State {
             if record == 0 {
                 self.r.why("a structure of a file without its geometry");
             }
-            let at = if record == 0 || !rays.on() { None } else { rays.take(rays.sizes_of(record + 0x28)[0]) };
+            let at = if record == 0 || !rays.on() { None } else { rays.take_of_file(record + 0x28) };
             put(entry + 0x20, at.unwrap_or(0));
             if at.is_none() {
                 put(entry + 0x18, 0u64);
+            }
+        }
+    }
+
+    /// The bytes of structures there is room for in a frame.
+    ///
+    /// # Safety
+    /// The engine's variables.
+    unsafe fn most(&self) -> u64 {
+        // SAFETY: the caller's.
+        unsafe { get::<u64>(self.base + place::BYTES_MOST).saturating_sub(get(self.base + place::BYTES_GOING)) }
+    }
+
+    /// How many materials and how many bytes the frame has so far.
+    ///
+    /// # Safety
+    /// The engine's variables.
+    unsafe fn used(&self) -> (u16, u64) {
+        // SAFETY: the caller's.
+        unsafe { (get(self.base + place::MATERIALS_USED), get(self.base + place::BYTES_COUNTED)) }
+    }
+
+    /// The engine is about to look whether one more new structure of a file may come into the frame.
+    ///
+    /// # Safety
+    /// The engine's variables, on the thread that fills them.
+    unsafe fn takes_turns(&self) {
+        // SAFETY: the caller's.
+        unsafe {
+            if !self.r.rays.waits(self.most()) {
+                TURN.set(Some(Turn::Comes));
+                return;
+            }
+            let new_most = self.base + place::FILES_NEW_MOST;
+            TURN.set(Some(Turn::Waits(get(new_most))));
+            put(new_most, 0u32);
+        }
+    }
+
+    /// The engine is done with one of the frame's structures; `before`: what was [`used`](State::used) until then. One that waits has left its materials in
+    /// the engine's list by now, which nobody names: the next one's go there instead. (Else hundreds that wait would fill that list with every frame.)
+    ///
+    /// # Safety
+    /// As [`State::takes_turns`].
+    unsafe fn turned(&self, before: (u16, u64)) {
+        match TURN.take() {
+            None => {}
+            // SAFETY: the caller's.
+            Some(Turn::Comes) => self.r.rays.came(unsafe { self.used() }.1.saturating_sub(before.1)),
+            Some(Turn::Waits(new_most)) => {
+                put(self.base + place::FILES_NEW_MOST, new_most);
+                put(self.base + place::MATERIALS_USED, before.0);
             }
         }
     }
@@ -190,11 +286,10 @@ impl State {
         // SAFETY: the caller's.
         unsafe {
             let at = |place: usize| self.base + place;
-            let most = get::<u64>(at(place::BYTES_MOST)).saturating_sub(get(at(place::BYTES_GOING)));
             self.r.rays.full(
                 u64::from(get::<u16>(at(place::MATERIALS_USED))),
                 [get::<u32>(at(place::FILES_NEW)), get::<u32>(at(place::FILES_NEW_MOST))].map(u64::from),
-                [get::<u64>(at(place::BYTES_COUNTED)), most],
+                [get::<u64>(at(place::BYTES_COUNTED)), self.most()],
             );
         }
     }
@@ -276,6 +371,25 @@ pub(super) fn hooks() -> Vec<Hook> {
     }
 }
 
+/// `XIAOHU_NATIVE_RT_BUDGET_500MB=1` raises the engine's 250 MiB ray-structure limit (Series S / lowest RT) to 500 MiB (OFF by default).
+/// Series S 500 MiB ray-structure budget (Avngr001, GPL-3.0).
+fn budget_500mb() -> bool {
+    xiaohu_native_core::switch::on("XIAOHU_NATIVE_RT_BUDGET_500MB")
+}
+
+/// Patches the two 250 MiB immediates to 500 MiB after verifying the expected machine code.
+///
+/// # Safety
+/// `least_at` and `small_at` must point to writable/patchable code buffers of at least 11 and 5 bytes.
+unsafe fn patch_room_at(least_at: usize, small_at: usize) -> Result<(), String> {
+    // SAFETY: the caller's.
+    unsafe {
+        xiaohu_native_loader::patch(least_at, &place::ROOM_LEAST_SMALL, &place::ROOM_LEAST_LARGE)
+            .and_then(|()| xiaohu_native_loader::patch(small_at, &place::ROOM_SMALL, &place::ROOM_LARGE))
+            .map_err(|e| format!("how much memory structures may take: {e}"))
+    }
+}
+
 /// What is changed besides whole functions: the import, the one copy, and the one request for memory.
 ///
 /// # Safety
@@ -289,6 +403,16 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
             .map_err(|e| format!("the memory the engine insists on: {e}"))?;
         xiaohu_native_loader::patch(base + place::MATERIALS_FIT, &place::MATERIALS_FIT_SMALL, &place::MATERIALS_FIT_LARGE)
             .map_err(|e| format!("how many materials rays may hit: {e}"))?;
+        if budget_500mb() {
+            patch_room_at(base + place::ROOM_LEAST, base + place::ROOM)?;
+            tracing::info!("PC renderer: ray-structure budget raised from 250 to 500 MiB (XIAOHU_NATIVE_RT_BUDGET_500MB=1)");
+        }
+        if super::super::rays::new_ones_wait() {
+            match xiaohu_native_loader::call_site(base + place::COMES_WITH, &place::COMES_WITH_CALL, comes_with as *const () as usize) {
+                Ok(()) => tracing::info!("PC renderer: new structures of files wait for room on a full card (XIAOHU_NATIVE_RAYS_WAIT=1)"),
+                Err(why) => tracing::warn!("PC renderer: new structures of files do not wait for room: {why}"),
+            }
+        }
         xiaohu_native_loader::call_site(base + place::BYTES_COPIED, &place::BYTES_COPIED_CALL, bytes_copied as *const () as usize)
             .map_err(|e| format!("the copy of a file's structure: {e}"))
     }
@@ -304,5 +428,21 @@ mod tests {
         assert_eq!(super::at_least(0, false, 512), 512);
         assert_eq!(super::at_least(0x1000, false, 512), 0x1000);
         assert_eq!([0, 0x1000].map(|bytes| super::at_least(bytes, true, 512)), [0, 0x1000]);
+    }
+
+    #[test]
+    fn ray_structure_budget_patches_both_immediates_to_500_mib() {
+        let mut least = Box::new(super::place::ROOM_LEAST_SMALL);
+        let mut small = Box::new(super::place::ROOM_SMALL);
+        let read = |a: &[u8; 11], b: &[u8; 5]| {
+            [u32::from_le_bytes(a[7..11].try_into().unwrap()) >> 20, u32::from_le_bytes(b[1..5].try_into().unwrap()) >> 20]
+        };
+        assert_eq!(read(&least, &small), [250, 250]);
+        // SAFETY: heap-allocated mutable byte arrays of exact required sizes.
+        unsafe { super::patch_room_at(least.as_mut_ptr() as usize, small.as_mut_ptr() as usize) }.unwrap();
+        assert_eq!(read(&least, &small), [500, 500]);
+        // Second call must reject mismatched bytes.
+        let err = unsafe { super::patch_room_at(least.as_mut_ptr() as usize, small.as_mut_ptr() as usize) }.unwrap_err();
+        assert!(err.contains("how much memory structures may take"), "{err}");
     }
 }

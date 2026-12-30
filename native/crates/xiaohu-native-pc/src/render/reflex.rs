@@ -26,6 +26,7 @@ use super::driver_profile::{Driver, NVIDIA};
 use super::{antilag, hold, lead};
 use super::streamline;
 use super::xess::Latency;
+use crate::engine::gap::{self, At};
 
 const SET_SLEEP_MODE: u32 = 0xac1c_a9e0;
 const SLEEP: u32 = 0x852c_d1d2;
@@ -185,6 +186,7 @@ fn alike(before: u8, now: u8) -> bool {
 
 /// Whether we make pictures between the engine's from here on.
 pub(super) fn generates(ours: bool) {
+    antilag::generates(ours);
     // (Where the rule of [`own_lead`] is let go of or taken up again, what the other one knows is of another time.)
     if GENERATES.swap(ours, Relaxed) != ours && super::lead_depth::rests_beside_pictures() {
         tracing::info!("lead: {} (XIAOHU_NATIVE_REFLEX_OWN_LEAD)", if ours { "our own lead rests while we make pictures" } else { "our own lead holds the ticks again" });
@@ -202,9 +204,28 @@ pub(super) fn ours_generates() -> bool {
     GENERATES.load(Relaxed) && !RESTS.load(Relaxed)
 }
 
+/// `XIAOHU_NATIVE_STREAMLINE_OWN_LEAD=1` (off by default): while Streamline holds Reflex, tell the driver behind it to hold nobody so Streamline's
+/// sleep returns immediately and `lead.rs` paces ticks instead.
+fn streamline_own_lead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_STREAMLINE_OWN_LEAD"))
+}
+
+/// The driver behind Streamline was told to hold nobody, and does.
+static HOLDS_NOBODY: AtomicBool = AtomicBool::new(false);
+
 /// Whether ticks wait by our own reckoning.
 pub(super) fn ours() -> bool {
-    ACTIVE.load(Relaxed) && !BY_STREAMLINE.load(Relaxed) && GIVEN.load(Relaxed) & OURS != 0
+    ACTIVE.load(Relaxed) && leads(GIVEN.load(Relaxed), BY_STREAMLINE.load(Relaxed), HOLDS_NOBODY.load(Relaxed))
+}
+
+/// The same, for a mode that is on. Behind Streamline only once the driver there holds nobody: else a tick would wait twice.
+fn leads(given: u8, by_streamline: bool, holds_nobody: bool) -> bool {
+    if by_streamline {
+        given & !OURS != OFF && holds_nobody
+    } else {
+        given & OURS != 0
+    }
 }
 
 fn mode(value: Option<f64>) -> u8 {
@@ -245,9 +266,22 @@ pub(super) fn lead_waits(hold_on: bool, generates: bool) -> bool {
     !(hold_on && generates)
 }
 
-/// A mode that is on, and who sees to the wait.
-fn waited(mode: u8, generates: bool, own_lead: bool) -> u8 {
-    if mode != OFF && (generates || own_lead) { mode | OURS } else { mode }
+/// `XIAOHU_NATIVE_REFLEX_LEAD=1` (off by default): use `lead.rs` (with pipeline-aware `FLOOR` and frame-cap awareness) for Reflex `On` without
+/// generated pictures, while leaving Reflex `On + Boost` on the driver's wait so clock boost is preserved.
+pub(super) fn lead_always() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_REFLEX_LEAD"))
+}
+
+/// A mode that is on, and who sees to the wait. While generating frames (or with `own_lead`), both `On` and `On + Boost` use our wait; with
+/// `XIAOHU_NATIVE_REFLEX_LEAD=1` without frame generation, only `On` uses our wait so `On + Boost` keeps the driver's clock boost.
+fn waited(mode: u8, generates: bool, own_lead: bool, lead_on: bool) -> u8 {
+    let ours = match mode {
+        ON => generates || own_lead || lead_on,
+        BOOST => generates || own_lead,
+        _ => false,
+    };
+    if ours { mode | OURS } else { mode }
 }
 
 /// Whether the driver is asked for the card's highest clock. Not beside our own wait: asked for it with the low latency mode off, it held pictures back
@@ -259,8 +293,9 @@ fn boosted(mode: u8, ours: bool) -> bool {
 fn api() -> Option<Way> {
     let generates = GENERATES.load(Relaxed);
     let own = own_active(own_lead(), generates || streamline::needs_reflex(), super::refresh::interval());
-    let asked = || lifted(meant(WANTED.load(Relaxed), streamline::needs_reflex()), LIGHT.load(Relaxed), ACTIVE.load(Relaxed), generates || own);
-    let wanted = if RESTS.load(Relaxed) { OFF } else { waited(asked(), generates, own) };
+    let lead_on = lead_always();
+    let asked = || lifted(meant(WANTED.load(Relaxed), streamline::needs_reflex()), LIGHT.load(Relaxed), ACTIVE.load(Relaxed), generates || own || lead_on);
+    let wanted = if RESTS.load(Relaxed) { OFF } else { waited(asked(), generates, own, lead_on) };
     if GIVEN.load(Acquire) != wanted {
         give(wanted);
     }
@@ -295,16 +330,23 @@ fn give(wanted: u8) {
             let answer = streamline::reflex_set(wanted.into());
             let raised = if on && WANTED.load(Relaxed) == OFF { " (its generated pictures need it, so it is on although the setting says off)" } else { "" };
             tracing::info!("Reflex by Streamline: low latency mode {}{raised}, answer {answer}", ["off", "on", "on, with boost"][usize::from(wanted.min(BOOST))]);
-            on && answer == 0
+            let on = on && answer == 0;
+            HOLDS_NOBODY.store(on && streamline_own_lead() && holds_nobody(wanted == BOOST), Relaxed);
+            on
         }
-        None => false,
+        None => {
+            HOLDS_NOBODY.store(false, Relaxed);
+            false
+        }
         Some(Err(why)) => {
+            HOLDS_NOBODY.store(false, Relaxed);
             if on {
                 tracing::info!("Reflex: not there: {why}");
             }
             false
         }
         Some(Ok(api)) => {
+            HOLDS_NOBODY.store(false, Relaxed);
             let boost = boosted(wanted, ours);
             let mut mode = SleepMode {
                 version: version::<SleepMode>(),
@@ -342,6 +384,22 @@ fn give(wanted: u8) {
     }
     ACTIVE.store(active, Relaxed);
     GIVEN.store(given, Release);
+}
+
+/// Streamline has the mode on, without which it generates nothing; the driver behind it is told to hold nobody, since we do. Its sleep then ends at once.
+/// (`boost` rests as long, see [`boosted`].) `false`: it does not, and Streamline's sleep stays the one that waits.
+#[cold]
+fn holds_nobody(boost: bool) -> bool {
+    let Ok(api) = API.get_or_init(load).as_ref().inspect_err(|why| tracing::warn!("Reflex: the wait stays Streamline's: {why}")) else { return false };
+    let mut mode = SleepMode { version: version::<SleepMode>(), low_latency: 0, boost: 0, least_us: 0, markers: 1, least_queue_time: 0, rest: [0; 30] };
+    // SAFETY: the renderer's device, and a structure of the version it names.
+    let answer = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+    if answer == 0 {
+        tracing::info!("Reflex: the wait is ours, and the driver holds nobody behind Streamline{}", if boost { "; boost rests as long" } else { "" });
+    } else {
+        tracing::warn!("Reflex: the wait stays Streamline's: the driver refuses to hold nobody: {answer}");
+    }
+    answer == 0
 }
 
 fn load() -> Result<Api, String> {
@@ -516,6 +574,9 @@ fn tick_begins() {
         // (Its sleep is told which frame it is for.)
         Way::Streamline => {
             let frame = number();
+            if ours() {
+                lead::waits(frame);
+            }
             (streamline::reflex_sleep(frame), frame)
         }
         Way::Driver(_) if ours() => {
@@ -598,6 +659,7 @@ pub(super) fn next_present() -> u64 {
 
 /// Right before the window's present: the frame's number for [`present_end`] (0: the mode is off).
 pub(super) fn present_begin() -> u64 {
+    antilag::end_of_frame();
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().present();
     FRAME.store(frame, Relaxed);
@@ -636,6 +698,7 @@ extern "system" fn ticking(state: usize) -> usize {
     // SAFETY: what the detour left there: the engine's function, with this signature.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(TICKING.load(Acquire)) };
     tick_begins();
+    gap::ticks();
     let done = super::tick::timed(|| original(state));
     tick_ends();
     done
@@ -646,6 +709,7 @@ extern "system" fn ticking(state: usize) -> usize {
 extern "system" fn posting(token: u64) -> u64 {
     // SAFETY: as above.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POSTING.load(Acquire)) };
+    gap::pass(At::Posting);
     super::upscaler::frame_begins();
     let built = BUILT.swap(0, Relaxed);
     hold::frame_posted(token);
@@ -653,6 +717,7 @@ extern "system" fn posting(token: u64) -> u64 {
         lead::drawn(built);
         submitting().post(built);
     }
+    gap::pass(At::Posted);
     original(token)
 }
 
@@ -706,13 +771,28 @@ mod tests {
 
     #[test]
     fn the_wait_is_ours_while_we_make_pictures_and_the_mode_is_on() {
-        assert_eq!([OFF, ON, BOOST].map(|m| waited(m, false, false)), [OFF, ON, BOOST]);
-        assert_eq!([OFF, ON, BOOST].map(|m| waited(m, true, false)), [OFF, ON | OURS, BOOST | OURS]);
-        assert_eq!([OFF, ON, BOOST].map(|m| waited(m, false, true)), [OFF, ON | OURS, BOOST | OURS]);
+        assert_eq!([OFF, ON, BOOST].map(|m| waited(m, false, false, false)), [OFF, ON, BOOST]);
+        assert_eq!([OFF, ON, BOOST].map(|m| waited(m, true, false, false)), [OFF, ON | OURS, BOOST | OURS]);
+        assert_eq!([OFF, ON, BOOST].map(|m| waited(m, false, true, false)), [OFF, ON | OURS, BOOST | OURS]);
+        assert_eq!([OFF, ON, BOOST].map(|m| waited(m, false, false, true)), [OFF, ON | OURS, BOOST]);
+        assert_eq!([OFF, ON, BOOST].map(|m| waited(m, true, false, true)), [OFF, ON | OURS, BOOST | OURS]);
         assert_eq!([OFF, ON, BOOST].map(|m| boosted(m, false)), [false, false, true]);
         assert_eq!([OFF, ON, BOOST].map(|m| boosted(m, true)), [false; 3]);
         assert_eq!([(false, false), (true, false), (false, true), (true, true)].map(|(h, g)| lead_waits(h, g)), [true, true, true, false]);
         assert_eq!([(false, false, 0), (true, false, 0), (true, false, 1), (true, true, 0)].map(|(o, g, r)| own_active(o, g, r)), [false, true, false, false]);
+    }
+
+    #[test]
+    fn behind_streamline_the_wait_is_ours_only_once_the_driver_holds_nobody() {
+        // Without Streamline: follows OURS bit alone.
+        assert!(leads(ON | OURS, false, false) && leads(ON | OURS, false, true));
+        assert!(!leads(ON, false, true) && !leads(BOOST, false, true) && !leads(OFF, false, true));
+        // Behind Streamline: only when active (ON or BOOST) and driver holds nobody.
+        assert!(!leads(ON, true, false) && leads(ON, true, true));
+        assert!(!leads(BOOST, true, false) && leads(BOOST, true, true));
+        assert!(!leads(OFF, true, true) && !leads(OFF | OURS, true, true));
+        // Setting OFF lifted to ON by Streamline's need still uses our wait once driver holds nobody.
+        assert!(leads(meant(OFF, true), true, true));
     }
 
     #[test]

@@ -61,7 +61,8 @@ impl Part {
             When::Never => false,
         };
         let said = std::env::var_os(self.switch).is_some().then(|| xiaohu_native_core::switch::on(self.switch));
-        said.unwrap_or_else(|| takes_turns(self.word) || by_itself())
+        let named = rt_faster(self.switch) || xiaohu_native_core::switch::less_work(self.switch);
+        said.unwrap_or_else(|| takes_turns(self.word) || named || by_itself())
     }
 
     /// It is in place, and says so.
@@ -115,6 +116,25 @@ pub(crate) static ESTIMATE_SHARED: Part = Part::new("estimate_shared", "XIAOHU_N
 /// Without it, what the screen does not show is reflected as the light around, where it else is black (`render/estimate.rs`, `over_misses`). Not by itself
 /// until somebody has compared the pictures.
 pub(crate) static REFLECT_ROOM: Part = Part::new("reflect_room", "XIAOHU_NATIVE_REFLECT_ROOM", When::Never);
+/// Without it and without ray tracing, windows reflect nothing at all, for the program that writes their reflections is not recorded (`render/light.rs`,
+/// `GLASS`). Not by itself until somebody has compared the pictures.
+pub(crate) static GLASS_SEES: Part = Part::new("glass_sees", "XIAOHU_NATIVE_GLASS_SEES", When::Never);
+/// With it and without ray tracing, the light around a surface goes by what is near it, less by the mean of the whole picture, and creases have no shade of ours
+/// (`render/estimate.rs`, `contrasts`). Not by itself until somebody has compared the pictures.
+pub(crate) static ROOM_CONTRAST: Part = Part::new("room_contrast", "XIAOHU_NATIVE_ROOM_CONTRAST", When::Never);
+/// With it and without ray tracing, paint, floors and windows reflect the sky where it reaches them and the light around in rooms, where they else reflect
+/// nothing (`render/estimate.rs`, `tells_the_sky`); it brings [`SKY_LIGHT`] with it. With [`REFLECT_ROOM`] beside it no opaque surface reflects less than half of the light
+/// around where the sky does not reach. Not by itself until somebody has compared the pictures.
+pub(crate) static REFLECT_SKY: Part = Part::new("reflect_sky", "XIAOHU_NATIVE_REFLECT_SKY", When::Never);
+/// With it and without ray tracing, shade under the open sky keeps the sky's light, which our own light around does not know, and rooms are lit as with
+/// [`ROOM_CONTRAST`] (`render/estimate.rs`, `keeps_the_sky`). Not by itself until somebody has compared the pictures.
+pub(crate) static SKY_LIGHT: Part = Part::new("sky_light", "XIAOHU_NATIVE_SKY_LIGHT", When::Never);
+/// Without ray tracing, doors and people in rooms do not reflect a sky that is not there (`render/estimate.rs`, `hold_shine`): the engine's probes have its light
+/// at some places in a house, and those glowed. By itself, for it mends a fault; under the open sky it changes nothing.
+pub(crate) static ROOM_SHINE: Part = Part::new("room_shine", "XIAOHU_NATIVE_ROOM_SHINE", When::Always);
+/// Without it, what the air scatters is held to the light around before the lamps' light is added, so that light stays whole (`render/estimate.rs`,
+/// `hold_air`). Not by itself until somebody has compared the pictures.
+pub(crate) static AIR_LAMPS: Part = Part::new("air_lamps", "XIAOHU_NATIVE_AIR_LAMPS", When::Never);
 /// With it, what rays can hit is fetched before the engine goes through it ([`super::ray_ahead`]).
 pub(crate) static RAY_AHEAD: Part = Part::new("ray_ahead", "XIAOHU_NATIVE_PC_RAY_AHEAD", When::InTheSet);
 /// A worker that is not asleep yet is woken without the system ([`super::bedside`]). Meant for few processors; not by itself until a run has shown it.
@@ -122,9 +142,14 @@ pub(crate) static WAKES: Part = Part::new("wakes", "XIAOHU_NATIVE_PC_WAKES", Whe
 /// Fewer workers look on for a job before they sleep, by how many fast processors there are ([`super::jobs`]). Meant for few processors; by itself with four
 /// threads or fewer, where all thirteen that look on kept the engine's own loader of the world waiting.
 pub(crate) static FEW_LOOK: Part = Part::new("few_look", "XIAOHU_NATIVE_PC_FEW_LOOK", When::FewCoresAsked);
+/// A worker that looks for a job rests between two looks and leaves its core to the other thread on it ([`super::jobs`]). Not by itself until a run has shown it.
+pub(crate) static LOOK_RESTS: Part = Part::new("look_rests", "XIAOHU_NATIVE_PC_LOOK_RESTS", When::Never);
 /// Beside slow cores, whoever records a long job does so on a fast one ([`super::order`], `system/cores.rs`). Not by itself until a run on such a processor
 /// has shown it.
 pub(crate) static FAST_CORES: Part = Part::new("fast_cores", "XIAOHU_NATIVE_PC_FAST_CORES", When::Never);
+/// Whoever records the lighting has a core for itself where that is a frame's last job ([`super::own_core`]). Not by itself until a run on a full processor has
+/// shown it.
+pub(crate) static OWN_CORE: Part = Part::new("own_core", "XIAOHU_NATIVE_PC_OWN_CORE", When::Never);
 /// The world's own jobs (things, people, cars and what is to be loaded for them) come to the same end in fewer steps ([`super::fast_sim`], without what makes
 /// anything move less often). Not by itself until a run with few processors has shown it. How such work is cut into pieces stays ours while it is held off.
 pub(crate) static WORLD_JOBS: Part = Part::new("world_jobs", "XIAOHU_NATIVE_PC_WORLD_JOBS", When::InTheSet);
@@ -156,6 +181,8 @@ pub(crate) static SECOND_QUEUE: Part = Part::new("second_queue", "XIAOHU_NATIVE_
 pub(crate) static SCRIBE: Part = Part::new("scribe", "XIAOHU_NATIVE_PC_SCRIBE", When::Never);
 /// Big buffers go to the card beside the engine's threads (`render/porter.rs`).
 pub(crate) static PORTER: Part = Part::new("porter", "XIAOHU_NATIVE_PC_PORTER", When::Never);
+/// Of a buffer that the engine fills again and again only the bytes that changed go to the card (`render/changed.rs`).
+pub(crate) static CHANGED_BYTES: Part = Part::new("changed_bytes", "XIAOHU_NATIVE_PC_CHANGED_BYTES", When::Never);
 /// For measuring alone: held off, the library makes no pictures between and what was in them before is shown (`render/screen_generated.rs`); and pictures are
 /// made and none is shown. So one run says what each costs a frame, with all it does to the engine's own work.
 pub(crate) static FG_PASS: Part = Part::new("fg_pass", "XIAOHU_NATIVE_FG_PASS", When::Always);
@@ -175,6 +202,31 @@ pub(crate) static BODY_COUNTS: Part = Part::new("body_counts", "XIAOHU_NATIVE_BO
 /// While no water is in the picture the title works it out 30 times a second, not in every frame ([`super::water_rest`]). Not by itself until a run has shown
 /// what it is worth, and that nothing floats otherwise.
 pub(crate) static WATER_REST: Part = Part::new("water_rest", "XIAOHU_NATIVE_PC_WATER_REST", When::Never);
+/// The sun's shadows near the eye have sharper edges ([`super::shadow_sharpness`]). It is seen, so never by itself.
+pub(crate) static SHADOW_SHARPNESS: Part = Part::new("shadow_sharpness", "XIAOHU_NATIVE_SHADOW_SHARPNESS", When::Never);
+/// Strands of hair are one drawn pixel wide with DLSS, and not blurred close by (`render/hair.rs`; NVIDIA alone). Not by itself until somebody has compared
+/// the pictures.
+pub(crate) static FINE_HAIR: Part = Part::new("fine_hair", "XIAOHU_NATIVE_FINE_HAIR", When::Never);
+/// With ray tracing, what floors, paint and windows mirror goes into a longer history of ours, so that it does not crawl and sparkle (`render/smooth/mirrored.rs`).
+/// Not by itself until somebody has compared the pictures.
+pub(crate) static CALM_REFLECTIONS: Part = Part::new("calm_reflections", "XIAOHU_NATIVE_CALM_REFLECTIONS", When::Never);
+/// Without ray tracing, what faces the eye gets some of the light from behind it, which the picture does not show: a face with a lamp behind it is not as dark
+/// (`render/estimate.rs`, `makes_up_behind`). Rooms are lit as with [`ROOM_CONTRAST`] then. Not by itself until somebody has compared the pictures.
+pub(crate) static LIGHT_BEHIND: Part = Part::new("light_behind", "XIAOHU_NATIVE_LIGHT_BEHIND", When::Never);
+/// With ray tracing the two caches of bounced light are made anew 30 times a second, not in every frame ([`super::probe_rest`]). Not by itself until a run has
+/// shown what it is worth and that lamps, doors and headlights look the same.
+pub(crate) static PROBE_REST: Part = Part::new("probe_rest", "XIAOHU_NATIVE_PC_PROBE_REST", When::Never);
+/// With ray tracing the rays of the light around are traced 30 times a second, not in every frame, while the view does not turn ([`super::gather_rest`]). Not by
+/// itself until a run has shown what it is worth, and films that nothing trails.
+pub(crate) static GATHER_REST: Part = Part::new("gather_rest", "XIAOHU_NATIVE_PC_GATHER_REST", When::Never);
+/// The same for the reflections on solid things ([`super::mirror_rest`]).
+pub(crate) static MIRROR_REST: Part = Part::new("mirror_rest", "XIAOHU_NATIVE_PC_MIRROR_REST", When::Never);
+/// The waves of the shallow water are worked out once for each of their own steps, not in every frame ([`super::wave_rest`]). Not by itself until a run at the
+/// shore has shown what it is worth, and that nothing in the water jumps.
+pub(crate) static WAVE_REST: Part = Part::new("wave_rest", "XIAOHU_NATIVE_PC_WAVE_REST", When::Never);
+/// With ray tracing the fog is made 30 times a second and carried over in the frames between ([`super::fog_rest`]). Not by itself until a run has shown what
+/// it is worth, and films that smoke and light cones move evenly.
+pub(crate) static FOG_REST: Part = Part::new("fog_rest", "XIAOHU_NATIVE_PC_FOG_REST", When::Never);
 static NOTHING: Part = Part::new("nothing", "XIAOHU_NATIVE_PC_NOTHING", When::Never);
 
 /// Who waits for a lock looks before it reaches ([`super::lock_loop`]). (Bytes that a thread may stand in cannot change while the game runs.) Not by itself,
@@ -188,12 +240,29 @@ pub(crate) static SAME_VIEWS: Part = Part::new("same_views", "XIAOHU_NATIVE_PC_S
 /// In a fight cars keep their full detail less far ([`super::car_detail`]). Not by itself: one can see it.
 pub(crate) static FIGHT_CARS: Part = Part::new("fight_cars", "XIAOHU_NATIVE_FIGHT_CARS", When::Never);
 
+/// Groups of plants on bones that cannot come into the picture, however the wind blows, are not drawn (`render/nvidia.rs`, `votes`; NVIDIA alone). Not by
+/// itself until a run among many plants has shown what it saves.
+pub(crate) static GROUP_VOTE: Part = Part::new("group_vote", "XIAOHU_NATIVE_GROUP_VOTE", When::Never);
+
+/// The ground's plants thin out and end at a distance (`render/nvidia.rs`, `plants_near`; NVIDIA alone). It is seen, so never by itself.
+pub(crate) static GRASS_NEAR: Part = Part::new("grass_near", "XIAOHU_NATIVE_GRASS_NEAR", When::Never);
+
+/// Far trees and bushes go without a share of their leaves, and the others grow (`render/nvidia.rs`, `far_leaves`; NVIDIA alone). It is seen, so never by
+/// itself.
+pub(crate) static FAR_LEAVES: Part = Part::new("far_leaves", "XIAOHU_NATIVE_FAR_LEAVES", When::Never);
+
 /// Leaves, fences and nets throw no sun shadow far away (`render/purpose.rs`, `is_far_cutout`; every card). It is seen, so never by itself.
 pub(crate) static CUTOUT_SHADOWS_NEAR: Part = Part::new("cutout_shadows_near", "XIAOHU_NATIVE_CUTOUT_SHADOWS_NEAR", When::Never);
 
 /// The sun's shadows go to maps of half the width only when the title has asked for them for five seconds ([`super::sun_form`]). Not by itself until a run
 /// has shown that they jump without it.
 pub(crate) static STEADY_SUN_SHADOWS: Part = Part::new("steady_sun_shadows", "XIAOHU_NATIVE_PC_STEADY_SUN_SHADOWS", When::Never);
+
+/// Groups of triangles that this frame's own first depth hides are left out by a closer test behind the title's (`render/nvidia.rs`, `closer`; NVIDIA alone):
+/// those of single objects, cars among them, and those of trees, plants and the distant city. Neither by itself until a run has shown what it saves; the second
+/// can also miss a leaf the wind takes out of its group's sphere.
+pub(crate) static CLOSER_THINGS: Part = Part::new("closer_things", "XIAOHU_NATIVE_SKIP_HIDDEN", When::Never);
+pub(crate) static CLOSER_PLANTS: Part = Part::new("closer_plants", "XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS", When::Never);
 
 /// The bounds of the particles' emitters lie in the card's memory and come back (`render/rings.rs`). (Chosen when a buffer is made.)
 pub(crate) static RINGS: Part = Part::new("rings", "XIAOHU_NATIVE_PC_RINGS", When::Never);
@@ -208,9 +277,9 @@ pub(crate) static SECONDS_BACK: Part = Part::new("seconds_back", "XIAOHU_NATIVE_
 pub(crate) static CONSOLE_ONLY: Part = Part::new("console_only", "XIAOHU_NATIVE_PC_CONSOLE_ONLY", When::Always);
 
 /// Those that can take turns.
-static PARTS: [&Part; 35] = [
-    &RAY_REST, &HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &RAY_AHEAD, &WAKES, &FEW_LOOK, &FAST_CORES, &WORLD_JOBS, &KEEP_YIELD, &QUEUE_TURN, &SCRIBE, &PORTER, &EXACT_WAITS, &ONE_WAIT, &FEWER_CHANGES, &DISCARDS, &ROWS_ASKED,
-    &SECOND_QUEUE, &FG_PASS, &FG_SHOW, &FG_SLEEPS, &FG_OWN_WAITS, &SAME_VIEWS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &FIGHT_CARS, &WATER_REST, &CUTOUT_SHADOWS_NEAR, &STEADY_SUN_SHADOWS, &TEXTURE_WAITS, &NOTHING,
+static PARTS: [&Part; 58] = [
+    &RAY_REST, &HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &ROOM_SHINE, &AIR_LAMPS, &RAY_AHEAD, &WAKES, &FEW_LOOK, &LOOK_RESTS, &FAST_CORES, &OWN_CORE, &WORLD_JOBS, &KEEP_YIELD, &QUEUE_TURN, &SCRIBE, &PORTER, &CHANGED_BYTES, &EXACT_WAITS, &ONE_WAIT, &FEWER_CHANGES, &DISCARDS, &ROWS_ASKED,
+    &SECOND_QUEUE, &FG_PASS, &FG_SHOW, &FG_SLEEPS, &FG_OWN_WAITS, &SAME_VIEWS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &FIGHT_CARS, &WATER_REST, &CLOSER_THINGS, &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &PROBE_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &CUTOUT_SHADOWS_NEAR, &STEADY_SUN_SHADOWS, &SHADOW_SHARPNESS, &FINE_HAIR, &CALM_REFLECTIONS, &LIGHT_BEHIND, &TEXTURE_WAITS, &NOTHING,
 ];
 
 // ---------------------------------------------------------------------------
@@ -266,8 +335,51 @@ fn those() -> &'static (Vec<&'static Part>, u32) {
     })
 }
 
+/// `XIAOHU_NATIVE_RT_FASTER=1`, the row "More fps with ray tracing" of F1 (off by itself): [`PROBE_REST`], [`GATHER_REST`] and [`MIRROR_REST`] together, from the
+/// next start on. What a switch of their own says goes first. With Ray Reconstruction, which wants the rays of every frame, only the first does anything.
+const RT_FASTER: &str = "XIAOHU_NATIVE_RT_FASTER";
+
+/// Whether the part with this switch is one of the three and can be there. `steps`: the programs of the light around are the ones written by hand; `calm`: what
+/// is mirrored is held in a longer history of ours. Either runs a program of its own where one of the three needs the pack's, so that one stays away.
+fn is_rt_faster(switch: &str, steps: bool, calm: bool) -> bool {
+    [(PROBE_REST.switch, true), (GATHER_REST.switch, !steps), (MIRROR_REST.switch, !calm)].contains(&(switch, true))
+}
+
+/// Whether that one word asks for the part with this switch. (Nothing is kept of it: other parts ask before the menu's file has said the word.)
+fn rt_faster(switch: &str) -> bool {
+    use xiaohu_native_core::switch::on;
+    if !is_rt_faster(switch, false, false) || !on(RT_FASTER) {
+        return false;
+    }
+    // (In two pieces: that switch comes into the tree with its programs, and into the list of all switches with them.)
+    let steps = on(concat!("XIAOHU_NATIVE_", "STEPS_BY_HAND"));
+    let calm = on(CALM_REFLECTIONS.switch) || takes_turns(CALM_REFLECTIONS.word);
+    let there = is_rt_faster(switch, steps, calm);
+    tracing::info!("the engine: {switch} is {} ({RT_FASTER}=1)", if there { "asked for" } else { "left out, for another program of ours runs in its place" });
+    there
+}
+
 fn takes_turns(word: &str) -> bool {
     those().0.iter().any(|part| part.word == word)
+}
+
+/// A scene holds a part off, or lets it go on: two pictures of one moment then differ by that part alone. Only for one that this run has in place (its switch
+/// says 1), and where none take turns, for these would not leave it so.
+pub(crate) fn hold(word: &str, on: bool) -> Result<(), String> {
+    let part = PARTS.into_iter().find(|part| part.word == word).ok_or_else(|| format!("no part is called `{word}`"))?;
+    if !those().0.is_empty() {
+        return Err("parts take turns in this run (XIAOHU_NATIVE_PC_PARTS)".into());
+    }
+    hold_this(part, on)
+}
+
+fn hold_this(part: &Part, on: bool) -> Result<(), String> {
+    if !part.is_in_place() {
+        return Err(format!("it is not in place in this run ({}=1?)", part.switch));
+    }
+    part.held.store(!on, Relaxed);
+    super::shadow_sharpness::follow();
+    Ok(())
 }
 
 /// How many frames took so many tenths of a millisecond, with a part and without it.
@@ -387,6 +499,7 @@ pub(crate) fn frame(took: Duration) {
     for (n, part) in parts.iter().enumerate() {
         part.held.store(!turns.on(n, *frames), Relaxed);
     }
+    super::shadow_sharpness::follow();
 }
 
 /// What each is worth so far, for the log.
@@ -439,13 +552,42 @@ mod tests {
     }
 
     #[test]
+    fn one_word_asks_for_the_three_that_let_rays_rest() {
+        let three = [&PROBE_REST, &GATHER_REST, &MIRROR_REST];
+        let of = |steps: bool, calm: bool| three.map(|part| is_rt_faster(part.switch, steps, calm));
+        assert_eq!(of(false, false), [true; 3]);
+        // Where another program runs in the place of the pack's, the part that needs that one stays away.
+        assert_eq!([of(true, false), of(false, true), of(true, true)], [[true, false, true], [true, true, false], [true, false, false]]);
+        // It asks for nothing else.
+        for part in PARTS.iter().filter(|part| three.iter().all(|one| one.switch != part.switch)) {
+            assert!(!is_rt_faster(part.switch, false, false) && !rt_faster(part.switch), "{}", part.word);
+        }
+        // Without a word nobody has it.
+        let words = [RT_FASTER, "XIAOHU_NATIVE_PC_PARTS", PROBE_REST.switch, GATHER_REST.switch, MIRROR_REST.switch];
+        if words.iter().all(|name| std::env::var_os(name).is_none()) {
+            assert!(three.iter().all(|part| !part.wanted()));
+        }
+    }
+
+    #[test]
+    fn a_scene_holds_only_what_is_there() {
+        assert!(hold("no_such_part", false).is_err());
+        // (One of its own: other tests look whether those of the list work.)
+        let part = Part::new("a_tests", "XIAOHU_NATIVE_TEST_PART", When::Never);
+        assert!(hold_this(&part, false).is_err() && part.works(), "not in place");
+        part.there.store(true, Relaxed);
+        assert!(hold_this(&part, false).is_ok() && !part.works());
+        assert!(hold_this(&part, true).is_ok() && part.works());
+    }
+
+    #[test]
     fn what_no_run_has_shown_is_not_there_by_itself() {
         // (With few cores this one can be asked for together with others. Without a word it is there with four threads or fewer alone.)
         assert!(matches!(FEW_LOOK.when, When::FewCoresAsked));
         if ["XIAOHU_NATIVE_PC_FEW_LOOK", "XIAOHU_NATIVE_FEW_CORES", "XIAOHU_NATIVE_FEW_CORES_SET", "XIAOHU_NATIVE_PC_PARTS"].iter().all(|n| std::env::var_os(n).is_none()) {
             assert_eq!(FEW_LOOK.wanted(), xiaohu_native_core::few::four_threads());
         }
-        for part in [&HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &FAST_CORES, &WAKES, &SAME_VIEWS, &EXACT_WAITS, &DISCARDS, &ROWS_ASKED, &RINGS, &FG_SLEEPS, &FG_OWN_WAITS, &FIGHT_CARS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &WATER_REST, &CUTOUT_SHADOWS_NEAR, &STEADY_SUN_SHADOWS, &TEXTURE_WAITS] {
+        for part in [&HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &AIR_LAMPS, &FAST_CORES, &WAKES, &SAME_VIEWS, &EXACT_WAITS, &DISCARDS, &ROWS_ASKED, &RINGS, &CHANGED_BYTES, &FG_SLEEPS, &FG_OWN_WAITS, &FIGHT_CARS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &WATER_REST, &CLOSER_THINGS, &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &PROBE_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &CUTOUT_SHADOWS_NEAR, &STEADY_SUN_SHADOWS, &SHADOW_SHARPNESS, &FINE_HAIR, &CALM_REFLECTIONS, &LIGHT_BEHIND, &TEXTURE_WAITS] {
             assert!(matches!(part.when, When::Never), "{}", part.word);
         }
         // (These come together, and only when they are asked for.)

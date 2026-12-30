@@ -254,10 +254,21 @@ struct Library {
 }
 
 static FSR: OnceLock<Library> = OnceLock::new();
+static ACTIVE_VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Whether FSR is to be had.
 pub(super) fn there() -> bool {
     FSR.get().is_some()
+}
+
+/// The active FSR upscaler version string reported by the library when the context was created.
+pub(crate) fn active_version() -> Option<String> {
+    ACTIVE_VERSION.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The active FSR frame generation version string reported by the library when the context was created.
+pub(crate) fn active_fg_version() -> Option<String> {
+    generated::active_version()
 }
 
 /// Loads the library of `folder`: what it can be called by, and its file.
@@ -313,12 +324,25 @@ fn named(versions: &[(u64, String)]) -> String {
     versions.iter().map(|v| v.1.as_str()).collect::<Vec<_>>().join(", ")
 }
 
+/// `XIAOHU_NATIVE_RADEON_FSR31_DEFAULT=1` (off by default): when no explicit FSR version switch is set, prefer FSR 3.1
+/// on RX 6000 and RX 7000 cards (upscaler and frame generation) while keeping the library default (FSR 4) on RX 9000.
+pub(super) fn fsr31_default() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RADEON_FSR31_DEFAULT"))
+}
+
 /// Whether FSR 3.1 is to answer though the library has a newer one, as `XIAOHU_NATIVE_FSR_VERSION` says: `3.1`, or `card`: on an RX 6000 or 7000. Those have
 /// no units of their own for FSR 4's network and work it out like any other program. Not set, or anything else: the library chooses.
 fn wants_three(said: Option<&str>, card: Option<Radeon>) -> bool {
+    wants_three_with(said, card, false)
+}
+
+/// As [`wants_three`], defaulting unset `said` to `card` when `default_card` (`XIAOHU_NATIVE_RADEON_FSR31_DEFAULT`) is on.
+fn wants_three_with(said: Option<&str>, card: Option<Radeon>, default_card: bool) -> bool {
     match said.map(str::trim) {
         Some("3" | "3.1") => true,
         Some(word) if word.eq_ignore_ascii_case("card") => matches!(card, Some(Radeon::Rdna2 | Radeon::Rdna3)),
+        None if default_card => matches!(card, Some(Radeon::Rdna2 | Radeon::Rdna3)),
         _ => false,
     }
 }
@@ -425,7 +449,8 @@ impl Context {
     pub(super) unsafe fn new(device: &ID3D12Device, desc: *const u8) -> Result<Context, String> {
         let library = FSR.get().ok_or("it is not there")?;
         let said = std::env::var("XIAOHU_NATIVE_FSR_VERSION").ok();
-        if wants_three(said.as_deref(), card::radeon()) {
+        let default_card = fsr31_default();
+        if wants_three_with(said.as_deref(), card::radeon(), default_card) {
             let all = versions(library, device, CREATE);
             match newest_three(&all) {
                 // SAFETY: by contract.
@@ -441,7 +466,7 @@ impl Context {
             Ok(context) => return Ok(context),
             Err(why) => why,
         };
-        if !tries_three_next(said.as_deref()) {
+        if !tries_three_next(said.as_deref()) && !(said.is_none() && default_card) {
             return Err(why);
         }
         let all = versions(library, device, CREATE);
@@ -480,7 +505,11 @@ impl Context {
         let mut provider = Provider { header: alone(PROVIDER), id: 0, name: std::ptr::null() };
         // SAFETY: the context just made, and a place for the answer.
         let named = unsafe { (library.query)(&mut context.made, &mut provider.header) } == 0;
-        tracing::info!("FSR: made for at most {:?} to {:?}, marks {:#x}: {}", engine.most, engine.output, engine.flags, text(if named { provider.name } else { std::ptr::null() }));
+        let provider_name = text(if named { provider.name } else { std::ptr::null() });
+        if named && provider_name != "?" {
+            *ACTIVE_VERSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(provider_name.clone());
+        }
+        tracing::info!("FSR: made for at most {:?} to {:?}, marks {:#x}: {}", engine.most, engine.output, engine.flags, provider_name);
         Ok(context)
     }
 

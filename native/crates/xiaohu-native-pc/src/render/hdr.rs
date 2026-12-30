@@ -6,6 +6,7 @@
 //! the present's shader. From Xiaohu Native's `hdr.rs` (GPL-3.0-or-later).
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -35,6 +36,9 @@ pub(crate) fn asked() -> Option<[f32; 3]> {
             Ok(all) => {
                 let [least, most, whole] = all;
                 tracing::info!("HDR: on; the screen goes from {least} to {most} nits, {whole} all over");
+                if let Err(e) = std::thread::Builder::new().name("pc-hdr".into()).spawn(watches) {
+                    tracing::warn!("HDR: nobody looks whether the screen stays in HDR: {e}");
+                }
                 Some(all)
             }
             Err(why) => {
@@ -87,8 +91,64 @@ pub(crate) fn display_changed() {
     CHANGED.store(true, Relaxed);
 }
 
+/// The engine makes its picture for a screen in HDR, and the one the window is on is not in HDR now.
+static GONE: AtomicBool = AtomicBool::new(false);
+
+/// Looks once a second whether the window's screen is in HDR still: the player turns that off in Windows, or moves the window. (Windows need not send a
+/// message for the first. A list of its screens says that it is an old one.)
+fn watches() {
+    const EVERY: Duration = Duration::from_secs(1);
+    let mut known: Option<(IDXGIFactory1, usize)> = None;
+    loop {
+        std::thread::sleep(EVERY);
+        // (A window that is put away lies on no screen: what it is on is asked when it comes back.)
+        if window::handle().is_none() || window::put_away(Duration::ZERO) {
+            continue;
+        }
+        let on = super::outputrate::place().0;
+        // SAFETY: a plain question.
+        if known.as_ref().is_some_and(|(list, at)| *at == on && unsafe { list.IsCurrent() }.as_bool()) {
+            continue;
+        }
+        // (The list first: a change while the screen is looked at makes that an old one.)
+        // SAFETY: a plain creation.
+        let list = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+        // (While screens are switched over there may be none: it is asked again.)
+        let Ok(screen) = its_screen() else { continue };
+        known = list.map(|list| (list, on));
+        let gone = screen.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        if GONE.swap(gone, Relaxed) == gone {
+            continue;
+        }
+        if gone {
+            let then = if follows() { ": it is made darker for it" } else { "" };
+            tracing::warn!("HDR: the screen the window is on is not in HDR any more, and the picture is made for one that is{then}");
+        } else {
+            tracing::info!("HDR: the screen the window is on is in HDR again");
+        }
+    }
+}
+
+/// `XIAOHU_NATIVE_HDR_FOLLOWS=1`: the picture is made to fit a screen that is not in HDR any more.
+fn follows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_HDR_FOLLOWS"))
+}
+
+/// How bright the interface's white is, and what the light of the engine's own picture is multiplied by. `gone`: the screen is not in HDR any more.
+/// Windows shows 80 nits there as the screen's white and cuts off all above: what is as bright as the interface's white is to be that then.
+fn on_screen(gone: bool, wish: f32) -> (f32, f32) {
+    const WHITE_THERE: f32 = 80.0;
+    if gone { (WHITE_THERE, WHITE_THERE / wish) } else { (wish, 1.0) }
+}
+
+/// What the light of a picture the engine made for a screen in HDR is multiplied by. Exactly 1: it stays as it is.
+pub(super) fn times() -> f32 {
+    on_screen(GONE.load(Relaxed) && follows(), wished()).1
+}
+
 /// What [`dress`] says, where Windows did not take the colours before (`white`: what it said then) and the screens have changed since. Else nothing:
-/// buffers keep theirs over such changes, and Windows makes of them what a screen that is not in HDR any more can show.
+/// buffers keep theirs over such changes, and on a screen that is not in HDR any more Windows cuts off what is brighter than its white ([`on_screen`]).
 pub(super) fn again(swap: &IDXGISwapChain3, white: f32) -> Option<f32> {
     let due = CHANGED.load(Relaxed) && CHANGED.swap(false, Relaxed) && refused(told().is_some(), white);
     due.then(|| dress(swap))
@@ -100,11 +160,13 @@ fn refused(told: bool, white: f32) -> bool {
 
 /// For the menu's row: that HDR is wanted and is not there. (The engine asks once, as it starts.)
 pub(crate) fn status() -> String {
-    said(WANTED.load(Relaxed), TOLD.get().map(Option::is_some)).into()
+    said(WANTED.load(Relaxed), TOLD.get().map(Option::is_some), GONE.load(Relaxed)).into()
 }
 
-fn said(wanted: bool, on: Option<bool>) -> &'static str {
+/// `gone`: as [`GONE`].
+fn said(wanted: bool, on: Option<bool>, gone: bool) -> &'static str {
     match (wanted, on) {
+        (true, Some(true)) if gone => "The screen the game is on is not in HDR now, and the picture is made for HDR: bright parts may look burnt out. Turn HDR on in Windows for this screen (Windows + Alt + B), or turn it off here and start the game again.",
         (true, Some(false)) => "HDR is not in use now. It begins with the next start if HDR is on in Windows for the screen the game is on (Windows + Alt + B turns it on).",
         (false, Some(true)) => "The picture stays in HDR until the next start.",
         _ => "",
@@ -140,8 +202,13 @@ fn as_white(value: &str) -> Option<f32> {
     nits(Some(value), 80.0, 500.0)
 }
 
-/// `XIAOHU_NATIVE_HDR_PAPER_WHITE`: how bright the interface's white is, 80 to 500 nits.
+/// How bright the interface's white is now.
 pub(super) fn white() -> f32 {
+    on_screen(GONE.load(Relaxed) && follows(), wished()).0
+}
+
+/// `XIAOHU_NATIVE_HDR_PAPER_WHITE`: how bright the interface's white is to be, 80 to 500 nits.
+fn wished() -> f32 {
     static AT_FIRST: OnceLock<f32> = OnceLock::new();
     match WHITE.load(Relaxed) {
         0 => *AT_FIRST.get_or_init(|| std::env::var("XIAOHU_NATIVE_HDR_PAPER_WHITE").ok().as_deref().and_then(as_white).unwrap_or(150.0)),
@@ -228,8 +295,21 @@ mod tests {
     #[test]
     fn colours_that_were_refused_are_named_again_and_the_menu_says_what_waits_for_a_start() {
         assert!(refused(true, 0.0) && !refused(true, 150.0) && !refused(false, 0.0));
-        assert!(said(true, Some(false)).contains("next start") && said(false, Some(true)).contains("next start"));
-        assert_eq!([(true, None), (true, Some(true)), (false, None), (false, Some(false))].map(|(wanted, on)| said(wanted, on)), [""; 4]);
+        assert!(said(true, Some(false), false).contains("next start") && said(false, Some(true), false).contains("next start"));
+        assert_eq!([(true, None), (true, Some(true)), (false, None), (false, Some(false))].map(|(wanted, on)| said(wanted, on, false)), [""; 4]);
+        assert!(said(true, Some(true), true).contains("not in HDR now"));
+        // What waits for a start is said first.
+        assert!(said(false, Some(true), true).contains("next start") && said(true, Some(false), true).contains("next start"));
+    }
+
+    #[test]
+    fn a_screen_that_left_hdr_shows_the_interfaces_white_as_its_own() {
+        assert_eq!(on_screen(false, 150.0), (150.0, 1.0));
+        let (white, times) = on_screen(true, 200.0);
+        // What was as bright as the interface's white still is.
+        assert!(white == 80.0 && (200.0 * times - white).abs() < 1e-3);
+        assert_eq!(on_screen(true, 80.0), (80.0, 1.0));
+        assert_eq!(super::times(), 1.0, "nobody left HDR here");
     }
 
     #[test]

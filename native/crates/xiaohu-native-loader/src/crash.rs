@@ -169,6 +169,17 @@ pub fn before_a_crash_ends_it(last: fn(usize)) {
     let _ = LAST.set(last);
 }
 
+/// What is looked at before a crash that ends the process is written down:
+/// that takes milliseconds, and what other threads were at is over by then.
+static FIRST: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+/// `first` runs when the process ends in a crash, before anything else, with
+/// the address of the code that crashed. The first one counts. It has to come
+/// back by itself: whoever crashed may hold any lock.
+pub fn at_once_in_a_crash(first: fn(usize)) {
+    let _ = FIRST.set(first);
+}
+
 /// Install only the final crash reporter for tools that run the GPU driver
 /// without loading the title. Do not intercept handled exceptions or emulate
 /// any title instructions during offline shader compilation.
@@ -179,7 +190,11 @@ pub fn report_unhandled_crashes() {
 }
 
 unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
-    // SAFETY: the system passes the exception being dispatched.
+    if let Some(first) = FIRST.get() {
+        // SAFETY: the system passes the exception being dispatched.
+        first(unsafe { (*(*info).ContextRecord).Rip } as usize);
+    }
+    // SAFETY: as above.
     unsafe { report_unhandled(info) };
     if let Some(last) = LAST.get() {
         // SAFETY: as above.
@@ -547,7 +562,7 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     let fault = unsafe { &*(*info).ExceptionRecord };
     if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
         // SAFETY: the faulting thread's context for this exception.
-        && unsafe { crate::parachute_guard::recover(fault, &mut *(*info).ContextRecord) || crate::script_null::recover(fault, &mut *(*info).ContextRecord) || crate::script_guard::recover(fault, &mut *(*info).ContextRecord) || crate::entry_type::recover(fault, &mut *(*info).ContextRecord) }
+        && unsafe { crate::parachute_guard::recover(fault, &mut *(*info).ContextRecord) || crate::script_null::recover(fault, &mut *(*info).ContextRecord) || crate::script_guard::recover(fault, &mut *(*info).ContextRecord) || crate::entry_type::recover(fault, &mut *(*info).ContextRecord) || crate::empty_draws::recover(fault, &mut *(*info).ContextRecord) }
     {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
@@ -568,6 +583,13 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     if fault.ExceptionCode == EXCEPTION_BREAKPOINT
         // SAFETY: as above.
         && steps_over(fault.ExceptionAddress as usize, unsafe { &mut *(*info).ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // (After the guards that know more of their place.)
+    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        // SAFETY: the faulting thread's context for this exception.
+        && crate::title_faults::recover(fault, unsafe { &mut *(*info).ContextRecord })
     {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
@@ -889,6 +911,9 @@ unsafe fn report_in(what: &str, info: *const EXCEPTION_POINTERS, file: Option<&s
     if all {
         for l in memory_around(context) {
             line(l);
+        }
+        for text in crate::title_faults::for_the_report() {
+            line(text);
         }
         let said = title_output();
         text.push_str(&said);

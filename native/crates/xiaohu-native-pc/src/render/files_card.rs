@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -22,8 +22,10 @@ use windows::core::Interface;
 
 use super::decode::{self, family, members, pc_format, typeless};
 use super::files::Name;
+use super::files_heat as heat;
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::guard;
+use super::leave;
 use super::limit;
 use super::orderly::Lists;
 use super::promise;
@@ -49,6 +51,8 @@ const TRIES: usize = 4;
 /// Windows moved so much out of the card, and there is so much room for so long: the textures are laid into new heaps ([`Card::fetch_back`]). What that
 /// came to is looked at so long after it.
 const OUTSIDE: u64 = 192 << 20;
+/// The same where [`super::line`] knows from where on Windows does so.
+const OUTSIDE_LINE: u64 = 96 << 20;
 const ROOM: u64 = 384 << 20;
 const STEADY: Duration = Duration::from_secs(10);
 /// Where they move seldom ([`Card::fetch_back_seldom`]), not again sooner than that after they began to. (Without it a player's session of 47 minutes had eight times.)
@@ -222,10 +226,10 @@ impl Stretches {
 
 /// Whether a heap of `heap` bytes is to become empty for want of room: one on the card (`Some(false)`), or one beside it, for there is room again
 /// (`Some(true)`). `left`: see [`Card::left`].
-fn turns(wanted: bool, left: i64, heap: u64) -> Option<bool> {
+fn turns(wanted: bool, left: i64, comfort: i64, heap: u64) -> Option<bool> {
     if left == i64::MAX {
         None
-    } else if left >= COMFORT + heap as i64 {
+    } else if left >= comfort + heap as i64 {
         Some(true)
     } else {
         (wanted && left < 0).then_some(false)
@@ -306,6 +310,9 @@ struct Heap {
     heap: ID3D12Heap,
     /// [`rank`], as Windows was told last.
     counts: D3D12_RESIDENCY_PRIORITY,
+    /// About how much the card reads of what is in it ([`heat::reads`]), and which third it belongs to ([`heat::step`]; -1: not looked at yet).
+    reads: AtomicU64,
+    step: AtomicI32,
     bytes: u64,
     used: u64,
     stretches: Stretches,
@@ -349,6 +356,11 @@ impl Heap {
     /// It is not to become empty any more, and is left alone for a while.
     fn reopen(&mut self) {
         (self.closing, self.rests) = (None, Some(Instant::now()));
+    }
+
+    /// Its third, if it was looked at ([`heat::step`]).
+    fn third(&self) -> Option<i32> {
+        Some(self.step.load(Relaxed)).filter(|&s| s >= 0)
     }
 
     /// New textures may go into it, and it is on the card.
@@ -446,8 +458,12 @@ pub(super) struct Tex {
     pub(super) held: u32,
     pub(super) levels: u32,
     made: Mutex<Stand>,
+    /// Bytes of its memory since it has some: for those who have the files' books and may not wait for [`Self::made`], which is held while it is made.
+    lies: AtomicU64,
     /// An upload into it failed: it must not be shown, copied into, or kept as a snapshot source.
     failed: AtomicBool,
+    /// The copy queue has been told what to fill it with.
+    filled: AtomicBool,
     /// Nobody shows it: it is only kept for the next who wants it.
     kept: AtomicBool,
     /// Handles that have shown it. (Some do not any more.)
@@ -488,7 +504,9 @@ impl Tex {
             held,
             levels: l.mips - base,
             made: Mutex::new(Stand::New),
+            lies: AtomicU64::new(0),
             failed: AtomicBool::new(false),
+            filled: AtomicBool::new(false),
             kept: AtomicBool::new(false),
             by: Mutex::default(),
         })
@@ -502,10 +520,34 @@ impl Tex {
         self.failed.store(true, Relaxed);
     }
 
+    pub(super) fn is_filled(&self) -> bool {
+        self.filled.load(Relaxed)
+    }
+
+    pub(super) fn mark_filled(&self) {
+        self.filled.store(true, Relaxed);
+    }
+
+    /// See [`heat::cold`]. (A volume is read at each step of each ray through it.)
+    fn cold(&self) -> u32 {
+        if self.kept.load(Relaxed) {
+            heat::NOBODYS
+        } else if self.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            0
+        } else {
+            heat::cold(self.held, self.finest)
+        }
+    }
+
     /// Nobody shows it from now on, or somebody does. (Its heap counts by that: [`Card::ranks`]; one at `MINIMUM` comes back to `NORMAL` at once.)
     pub(super) fn is_kept(&self, is: bool) {
         let was = self.kept.swap(is, Relaxed);
         if was && !is && self.card.ranked_any.load(Relaxed) {
+            if super::files::books_apart() {
+                // (Whoever says so has the books. The worker is woken for its job in a moment.)
+                lock(&self.card.seen_again).push(self.me.clone());
+                return;
+            }
             let place = if let Stand::There(m) = &*lock(&self.made) { Some(m.place) } else { None };
             if let Some(place) = place {
                 self.card.promote_if_minimum(place);
@@ -533,6 +575,9 @@ impl Tex {
         if self.failed() {
             return 0;
         }
+        if super::files::books_apart() {
+            return self.lies.load(Relaxed);
+        }
         if let Stand::There(m) = &*lock(&self.made) { m.place.bytes } else { 0 }
     }
 
@@ -544,6 +589,8 @@ impl Tex {
         c.making.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Making, began.elapsed());
         if let Some(m) = &made {
+            // (Wherever it moves later it is as long.)
+            self.lies.store(m.place.bytes, Relaxed);
             c.made.fetch_add(1, Relaxed);
             c.alive.fetch_add(1, Relaxed);
             c.alive_bytes.fetch_add(m.place.bytes, Relaxed);
@@ -866,6 +913,8 @@ pub(super) struct Card {
     /// Serializes `CreateHeap` misses when `heap_mend()` releases `heaps` across heap creation.
     grow: Mutex<()>,
     graves: Mutex<Vec<(ID3D12Resource, Place)>>,
+    /// Textures that were only kept and are wanted again: their heaps count as others do from now on ([`Self::promotes`]).
+    seen_again: Mutex<Vec<Weak<Tex>>>,
     /// Ordinary memory on its way back to Windows, and how much each is.
     going: Mutex<VecDeque<(u64, Goes)>>,
     /// Textures that are to lie elsewhere.
@@ -876,6 +925,8 @@ pub(super) struct Card {
     ranked_any: AtomicBool,
     /// Less than [`early_rank_floor`] is free ([`early_rank_on`]).
     rank_early: AtomicBool,
+    /// Heaps in view count by how much the card reads of them ([`heat`]).
+    by_heat: AtomicBool,
     /// Wine/vkd3d-proton: keep empty texture heaps allocated for stretch reuse and skip heap compaction moves.
     keep_heaps: AtomicBool,
     /// What Windows moved out comes back, and when.
@@ -930,11 +981,13 @@ impl Card {
                 heaps: Mutex::default(),
                 grow: Mutex::default(),
                 graves: Mutex::default(),
+                seen_again: Mutex::default(),
                 going: Mutex::default(),
                 moves: Mutex::default(),
                 short: AtomicBool::new(false),
                 ranked_any: AtomicBool::new(false),
                 rank_early: AtomicBool::new(false),
+                by_heat: AtomicBool::new(heat::on()),
                 keep_heaps: AtomicBool::new(crate::panels::on_wine()),
                 back: Mutex::default(),
                 left: AtomicI64::new(i64::MAX),
@@ -981,18 +1034,25 @@ impl Card {
         let size = HEAP[kind].max(bytes);
         let since = if let Some(Moves::Away(since)) = moves { since } else { None };
         let release_lock = super::files::heap_mend();
+        // (While the heaps have ranks: to its like, if there is a place. Else to any, before another heap is made.)
+        let cold = self.by_heat.load(Relaxed).then(|| of.upgrade().map_or(0, |t| t.cold()));
+        let like = cold.filter(|_| self.ranked_any.load(Relaxed));
+        // (Not for one that has to leave its heap: a card with nothing but hot ones would never be done.)
+        let lent = cold.filter(|&c| moves.is_none() && heat::is_hot(c)).map_or(0, |_| leave::lent());
         let mut growing = None;
         let (held, full) = loop {
             let mut heaps = lock(&self.heaps);
             // (What is free on the card costs nothing more. What is beside it is for when no more is to be had there.)
-            let full = since.is_none() && limit::beside() && self.left.load(Relaxed) < size as i64;
+            let full = since.is_none() && limit::beside() && self.left.load(Relaxed).saturating_add(lent) < size as i64;
             // (An empty heap goes. What only moves together does not need it, and what leaves the card would never leave it: from one heap into the empty one, and
             // back when that one is the empty one.)
             let not_the_empty = |beside: bool| moves == Some(Moves::Together) || full && !beside && moves == Some(Moves::Away(None));
-            for beside in [false, true].into_iter().take(1 + usize::from(full)) {
+            let places = [(false, like), (false, None), (true, None)];
+            for (beside, like) in places.into_iter().skip(usize::from(like.is_none())).filter(|p| full || !p.0) {
                 for (n, h) in heaps[kind].iter_mut().enumerate() {
                     if let Some(h) = h
                         && h.beside == beside
+                        && like.is_none_or(|cold| heat::suits(cold, h.third()))
                         && h.closing.is_none()
                         && (h.used > 0 || !not_the_empty(beside))
                         && since.is_none_or(|s| h.born >= s)
@@ -1000,6 +1060,7 @@ impl Card {
                     {
                         h.empty = None;
                         h.used += bytes;
+                        h.reads.fetch_add(cold.map_or(0, |c| heat::reads(c, bytes)), Relaxed);
                         h.of.insert(at, (bytes, of.clone()));
                         return Ok(Some((h.heap.clone(), Place { kind, heap: n, at, bytes })));
                     }
@@ -1030,7 +1091,7 @@ impl Card {
             // SAFETY: a plain creation.
             unsafe { self.device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
         };
-        let ordinary = (full && limit::ordinary_has(size)).then(|| make(limit::ordinary()).ok().flatten()).flatten();
+        let ordinary = (full && limit::ordinary_has(size) && leave::takes(size)).then(|| make(limit::ordinary()).ok().flatten()).flatten();
         let beside = ordinary.is_some();
         let heap = match ordinary {
             Some(heap) => Some(heap),
@@ -1049,7 +1110,9 @@ impl Card {
         let mut stretches = Stretches::of(size);
         let at = stretches.take(bytes).ok_or("a heap too short")?;
         let of = BTreeMap::from([(at, (bytes, of.clone()))]);
-        let new = Some(Heap { heap: heap.clone(), counts: D3D12_RESIDENCY_PRIORITY_NORMAL, bytes: size, used: bytes, stretches, of, empty: None, closing: None, rests: None, no_room: None, beside, born: Instant::now() });
+        let (counts, step) = like.filter(|_| !beside).map_or((D3D12_RESIDENCY_PRIORITY_NORMAL, -1), |cold| self.counts_at_once(&heap, heat::first_step(cold)));
+        let (reads, step) = (AtomicU64::new(cold.map_or(0, |c| heat::reads(c, bytes))), AtomicI32::new(step));
+        let new = Some(Heap { heap: heap.clone(), counts, reads, step, bytes: size, used: bytes, stretches, of, empty: None, closing: None, rests: None, no_room: None, beside, born: Instant::now() });
         let mut heaps = held.unwrap_or_else(|| lock(&self.heaps));
         let n = match heaps[kind].iter().position(Option::is_none) {
             Some(n) => {
@@ -1062,6 +1125,16 @@ impl Card {
             }
         };
         Ok(Some((heap, Place { kind, heap: n, at, bytes })))
+    }
+
+    /// A new heap among others that have ranks gets its own before anything lies in it. (It would be the first to go until [`Self::ranks`] comes by, with what has
+    /// just come into view in it.) What Windows was told, and its third.
+    fn counts_at_once(&self, heap: &ID3D12Heap, step: i32) -> (D3D12_RESIDENCY_PRIORITY, i32) {
+        let how = heat::rank(step);
+        let pageable: Option<ID3D12Pageable> = heap.cast().ok();
+        // SAFETY: a live heap; both pointers live for the call.
+        let told = unsafe { self.device.SetResidencyPriority(1, &pageable, &how) }.is_ok();
+        if told { (how, step) } else { (D3D12_RESIDENCY_PRIORITY_NORMAL, -1) }
     }
 
     /// For the report of a lost card that could not read `va`: the heap Windows means by `object`, and what lies in it. Nobody says where the card has a
@@ -1183,9 +1256,9 @@ impl Card {
                 continue;
             }
             if closing == 0
-                && let Some(from) = turns(limit::beside(), self.left.load(Relaxed), HEAP[kind])
+                && let Some(from) = turns(limit::beside(), self.left.load(Relaxed), leave::comfort(COMFORT), HEAP[kind])
                 && (from || limit::ordinary_has(HEAP[kind]))
-                && let Some(h) = heaps.iter_mut().flatten().filter(|h| h.beside == from && rested(h) && h.bytes == HEAP[kind]).min_by_key(|h| h.used)
+                && let Some(h) = heaps.iter_mut().flatten().filter(|h| h.beside == from && rested(h) && h.bytes == HEAP[kind] && (!from || !leave::on() || h.born.elapsed() >= leave::STAYS)).min_by_key(|h| heat::turn(self.by_heat.load(Relaxed), from, h.used, h.reads.load(Relaxed)))
             {
                 moves.extend(h.close().into_iter().map(|t| (t, Moves::Away(None))));
                 continue;
@@ -1219,6 +1292,20 @@ impl Card {
         }
     }
 
+    /// The heaps of what is wanted again come back to `NORMAL`. (By the worker: it waits for the heaps and for Windows, and nobody waits for it meanwhile.)
+    fn promotes(&self) {
+        let some = std::mem::take(&mut *lock(&self.seen_again));
+        for t in some.into_iter().filter_map(|t| t.upgrade()) {
+            if t.kept.load(Relaxed) {
+                continue;
+            }
+            let place = if let Stand::There(m) = &*lock(&t.made) { Some(m.place) } else { None };
+            if let Some(place) = place {
+                self.promote_if_minimum(place);
+            }
+        }
+    }
+
     /// Promotes a heap back from `MINIMUM` to `NORMAL` as soon as a texture in it comes back into view.
     fn promote_if_minimum(&self, place: Place) {
         let heap = {
@@ -1246,7 +1333,10 @@ impl Card {
     /// Every [`PARTS`]th heap from the one numbered `part` on while the card is short of memory: whether it counts as much as it should, and Windows is
     /// told if not ([`rank`]). On a card with room nothing is done at all (any ranks set earlier are restored to `NORMAL` once).
     fn ranks(&self, part: usize) {
-        let (short, stay) = (self.short.load(Relaxed) || self.rank_early.load(Relaxed), volumes_stay());
+        // (By heat they keep their ranks as long as something is outside, however much is free by Windows' word: it takes more all the same.)
+        let by_heat = self.by_heat.load(Relaxed);
+        let out = by_heat && (leave::active() || super::strayed::bytes() >= super::strayed::WORTH_A_WORD);
+        let (short, stay) = (out || self.short.load(Relaxed) || self.rank_early.load(Relaxed), volumes_stay());
         if !short && !stay {
             if !self.ranked_any.load(Relaxed) {
                 return;
@@ -1274,6 +1364,10 @@ impl Card {
             let mut n = 0usize;
             let heaps = lock(&self.heaps);
             let is_firm = |h: &Heap| h.counts == super::card::as_a_picture(0);
+            let thirds = (short && by_heat).then(|| {
+                let on = heaps.iter().flatten().flatten().filter(|h| !h.beside && h.used > 0);
+                heat::thirds(on.map(|h| (heat::density(h.reads.load(Relaxed), h.bytes), h.bytes)).collect())
+            });
             let mut firm: u64 = if stay { heaps.iter().flatten().flatten().filter(|h| is_firm(h)).map(|h| h.bytes).sum() } else { 0 };
             for (kind, list) in heaps.iter().enumerate() {
                 for (idx, h) in list.iter().enumerate() {
@@ -1282,22 +1376,34 @@ impl Card {
                     if !take {
                         continue;
                     }
-                    let Some(h) = h.as_ref().filter(|h| !h.beside && h.used > 0) else { continue };
-                    let (mut shown, mut volume) = (0u64, false);
+                    let Some(h) = h.as_ref().filter(|h| (!h.beside || by_heat) && h.used > 0) else { continue };
+                    let (mut shown, mut volume, mut reads) = (0u64, false, 0u64);
                     for &(bytes, ref tex) in h.of.values() {
                         if let Some(t) = tex.upgrade() {
                             if !t.kept.load(Relaxed) {
                                 shown += bytes;
+                                reads += if by_heat { heat::reads(t.cold(), bytes) } else { 0 };
                                 volume |= stay && t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
                             }
                             seen.push(t);
                         }
                     }
+                    h.reads.store(reads, Relaxed);
+                    if h.beside {
+                        continue;
+                    }
                     volume = volume && firm_fits(firm, h.bytes, is_firm(h));
                     if volume && !is_firm(h) {
                         firm += h.bytes;
                     }
-                    let counts = rank_with(volume, short, shown, h.used);
+                    let counts = match thirds {
+                        Some(edges) if shown > 0 && !volume => {
+                            let step = heat::step(heat::density(reads, h.bytes), edges, h.third());
+                            h.step.store(step, Relaxed);
+                            heat::rank(step)
+                        }
+                        _ => rank_with(volume, short, shown, h.used),
+                    };
                     if counts != h.counts {
                         these.push((kind, idx, h.heap.clone(), counts));
                     }
@@ -1305,6 +1411,9 @@ impl Card {
             }
         }
         drop(seen);
+        if short && by_heat {
+            self.say_heat();
+        }
         if these.is_empty() {
             return;
         }
@@ -1312,6 +1421,36 @@ impl Card {
         if stay {
             self.say_firm();
         }
+    }
+
+    /// Once a minute while the heaps have an order: what of them is cold and hot, how much of the reading each third has (the less the coldest, the less it costs
+    /// when Windows takes that), and how often one changed.
+    fn say_heat(&self) {
+        const EVERY: Duration = Duration::from_secs(60);
+        static SAID: Mutex<Option<Instant>> = Mutex::new(None);
+        static TOLD: AtomicU64 = AtomicU64::new(0);
+        {
+            let mut said = lock(&SAID);
+            if said.is_some_and(|s| s.elapsed() < EVERY) {
+                return;
+            }
+            *said = Some(Instant::now());
+        }
+        let mut all = [[0u64; 2]; 3];
+        for h in lock(&self.heaps).iter().flatten().flatten().filter(|h| !h.beside && h.used > 0) {
+            let third = &mut all[h.third().unwrap_or(0).clamp(0, heat::HOTTEST) as usize];
+            *third = [third[0] + h.bytes, third[1] + h.reads.load(Relaxed)];
+        }
+        let reads = all.iter().map(|t| t[1]).sum::<u64>().max(1);
+        let [[a, ar], [b, br], [c, cr]] = all.map(|[bytes, its]| [bytes >> 20, (its as f64 / reads as f64 * 100.0).round() as u64]);
+        let told = self.counts.ranked.load(Relaxed);
+        tracing::info!(
+            "PC renderer: the files' textures on the card by what it reads of them, coldest first: {a} / {b} / {c} MiB of heaps with {ar} / {br} / {cr} % of the reading; \
+             {} times one was told anew since the last such line; {} MiB are outside ({}=1)",
+            told.saturating_sub(TOLD.swap(told, Relaxed)),
+            super::strayed::bytes() >> 20,
+            heat::SWITCH
+        );
     }
 
     /// How much counts as pictures for the volumes in it, whenever that is 32 MiB more or less than was said last.
@@ -1372,7 +1511,7 @@ impl Card {
     /// (While a player's game started, 400 to 656 MiB counted as outside with a quarter of the card in use, three times of three, and hardly any of it came
     /// back: that was something else.)
     pub(super) fn fetch_back_seldom(&self, outside: u64, used: u64, room: u64) {
-        if used + ROOM > room {
+        if used + ROOM > room || super::line::free() > 0 && outside >= OUTSIDE_LINE {
             self.was_full.store(true, Relaxed);
         }
         let may = self.was_full.load(Relaxed) && lock(&self.moved).is_none_or(|m| m.elapsed() >= APART);
@@ -1386,7 +1525,10 @@ impl Card {
         let mut back = lock(&self.back);
         let (is, moves) = &mut *back;
         let (now, free, says) = (super::unseen::now(), room.saturating_sub(used), super::unseen::says());
-        let wanted = matches!(is, Back::No | Back::Wanted(_)) && moves.wanted(now, outside, free, [OUTSIDE, ROOM], says) && may;
+        // (Where it is known when Windows begins, less is worth it, and there has to be room by that.)
+        let line = super::line::free();
+        let usual = if line > 0 { [OUTSIDE_LINE, line.max(ROOM)] } else { [OUTSIDE, ROOM] };
+        let wanted = matches!(is, Back::No | Back::Wanted(_)) && moves.wanted(now, outside, free, usual, says) && may;
         *is = match *is {
             Back::No if wanted => Back::Wanted(Instant::now()),
             Back::Wanted(_) if !wanted => Back::No,
@@ -1479,7 +1621,9 @@ impl Card {
             room > 0 && early_rank_on() && guard::is_short(free, early_rank_floor(room), self.rank_early.load(Relaxed)),
             Relaxed,
         );
-        self.left.store(limit::left([used, room]), Relaxed);
+        limit::observe([used, room]);
+        let left = if leave::on() && !limit::is_asked_for() { leave::look([used, room], self.memory_beside().0) } else { limit::left([used, room]) };
+        self.left.store(left, Relaxed);
         Some((room, used))
     }
 
@@ -1765,8 +1909,13 @@ impl Card {
 
     /// Asks for a texture to be filled. Those of one handle are done in the order they were asked for.
     pub(super) fn send(&self, job: Job) {
-        lock(&self.jobs).rest.push_back(job);
+        self.queue(job);
         self.wake();
+    }
+
+    /// The same without waking who does it, for one who has the files' books: he does that behind them ([`Self::wake`]).
+    pub(super) fn queue(&self, job: Job) {
+        lock(&self.jobs).rest.push_back(job);
     }
 
     /// Asks for a texture that left the card to be copied into its RAM snapshot.
@@ -2089,6 +2238,16 @@ fn fill_captures(card: &Card, lists: &mut Lists, captures: &[(Capture, Arc<Made>
     }
 }
 
+/// `XIAOHU_NATIVE_SKIP_UNFILLED_MOVE=1` (off by default): skip compacting/moving a texture before its fill copy has been submitted.
+fn skip_unfilled_move() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_SKIP_UNFILLED_MOVE"))
+}
+
+fn may_move(filled: bool, skip_unfilled: bool) -> bool {
+    !skip_unfilled || filled
+}
+
 /// The thread that sends textures to the card and says when they are there.
 #[derive(Default)]
 pub(super) struct Worker {
@@ -2105,6 +2264,7 @@ impl Worker {
         // (What the card is through with makes room for more. A card that is gone says it is through with everything.)
         // SAFETY: a plain query.
         self.land(card, unsafe { card.fence.GetCompletedValue() }, done);
+        card.promotes();
         while self.flights.len() < FLYING + usize::from(!lock(&card.jobs).first.is_empty()) {
             // (Snapshots of evicted textures go ahead of the rest, so their VRAM comes back soon.)
             let first_jobs = !lock(&card.jobs).first.is_empty();
@@ -2159,7 +2319,12 @@ impl Worker {
             // (What cannot be sent is over as well: its handle must not wait for it.)
             let mut held = Vec::new();
             match self.record(card, |lists| fill(card, lists, &jobs, &mut held)) {
-                Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs, moves: Vec::new(), captures: Vec::new(), recorded, _held: held }),
+                Ok((value, recorded)) => {
+                    for j in &jobs {
+                        j.into.mark_filled();
+                    }
+                    self.flights.push_back(Flight { value, jobs, moves: Vec::new(), captures: Vec::new(), recorded, _held: held });
+                }
                 Err(failure) => {
                     let (why, recorded) = failure.into_parts();
                     let submitted = recorded.is_some();
@@ -2222,8 +2387,15 @@ impl Worker {
         }
         // (Copies of whole textures nobody writes. What was in their places before is of no interest.)
         let (mut moves, mut held) = (Vec::with_capacity(some.len()), Vec::with_capacity(some.len()));
+        let skip_unfilled = skip_unfilled_move();
         for (t, why) in some {
             let Some(old) = t.there() else { continue };
+            if !may_move(t.is_filled(), skip_unfilled) {
+                if why == Moves::Together {
+                    card.stays(old.place);
+                }
+                continue;
+            }
             // (Its heap was given up meanwhile: then there is no reason to move.)
             if why == Moves::Together && !card.closes(old.place) {
                 continue;
@@ -2423,6 +2595,54 @@ mod tests {
         assert_eq!([of(4, 4), of(2, 4), of(1, 4)], [n2, n1, n]);
         // (Windows reads them without a sign.)
         assert!((n2.0 as u32) < D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32);
+    }
+
+    /// A full heap of far textures and one with a few near ones: Windows is to take the first one first, and what comes goes to its like.
+    #[test]
+    fn a_heap_of_far_textures_goes_before_one_of_near_ones() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        // 512x512 both: one that is near, and the third level of a file's four times as wide.
+        let (near, far) = (described(3, 512, 512, 1, 10, 98), described(3, 2048, 2048, 1, 12, 98));
+        let one = |k: &Key, first: u32| {
+            let t = Tex::new(&card, k, &tiles::layout(k).expect("a layout"), first);
+            assert!(t.there().is_some());
+            t
+        };
+        let told = || lock(&card.heaps)[1].iter().flatten().map(|h| h.counts.0 - D3D12_RESIDENCY_PRIORITY_NORMAL.0).collect::<Vec<_>>();
+        let look = || (0..2 * PARTS).for_each(|part| card.ranks(part));
+        let mut all = vec![one(&far, 2)];
+        while card.memory().1 >= all[0].bytes() {
+            all.push(one(&far, 2));
+        }
+        (0..20).for_each(|_| all.push(one(&near, 0)));
+        assert_eq!((card.memory().0, told()), (2 * HEAP[1], vec![0, 0]), "{}", card.line());
+        // As it was: all of either is in view, so both count as much.
+        card.by_heat.store(false, Relaxed);
+        card.short.store(true, Relaxed);
+        look();
+        assert_eq!(told(), [2, 2]);
+        card.by_heat.store(true, Relaxed);
+        look();
+        assert_eq!(told(), [1, 2]);
+        look();
+        assert_eq!(told(), [1, 2], "and it stays so");
+        // Where one of the far ones went a near one does not go, but where there is no other place any one does, before a heap is made.
+        all.remove(0);
+        card.buries();
+        lock(&card.heaps)[1][0].as_ref().expect("the first heap").step.store(0, Relaxed);
+        let heap_of = |t: &Arc<Tex>| t.there().expect("a texture").place.heap;
+        all.push(one(&near, 0));
+        assert_eq!(heap_of(all.last().expect("one")), 1);
+        all.push(one(&far, 2));
+        assert_eq!(heap_of(all.last().expect("one")), 0);
+        all.push(one(&far, 2));
+        assert_eq!((heap_of(all.last().expect("one")), card.memory().0), (1, 2 * HEAP[1]));
+        // Room again: all are alike.
+        card.short.store(false, Relaxed);
+        look();
+        assert_eq!(told(), [0, 0]);
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
     }
 
     #[test]
@@ -3217,5 +3437,65 @@ mod tests {
         assert_eq!(early_rank_floor(10_936 * MIB), 10_936 * MIB / 6);
         assert_eq!(early_rank_floor(14_913 * MIB), 14_913 * MIB / 6);
         assert_eq!(early_rank_floor(22_300 * MIB), 22_300 * MIB / 6);
+    }
+
+    /// While a texture is being made, and while the heaps are held for a new one, whoever has the files' books learns how large it is and says that it is
+    /// wanted again, from several threads, without waiting; its heap counts again as soon as the worker comes by.
+    #[test]
+    fn who_has_the_books_waits_for_no_texture_and_no_heap() {
+        if !super::super::files::books_apart() {
+            return;
+        }
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        let k = described(3, 256, 256, 1, 9, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        let t = Tex::new(&card, &k, &l, 0);
+        assert_eq!(t.bytes(), 0, "it has no memory yet");
+        let place = t.there().expect("a place").place;
+        assert_eq!(t.bytes(), place.bytes);
+        t.is_kept(true);
+        card.ranked_any.store(true, Relaxed);
+        lock(&card.heaps)[place.kind][place.heap].as_mut().expect("its heap").counts = D3D12_RESIDENCY_PRIORITY_MINIMUM;
+        let through = std::thread::scope(|s| {
+            let held = (lock(&t.made), lock(&card.heaps));
+            let all: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        let bytes = t.bytes();
+                        t.is_kept(false);
+                        bytes
+                    })
+                })
+                .collect();
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_secs(2) && !all.iter().all(|a| a.is_finished()) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let through = all.iter().all(|a| a.is_finished());
+            // (Before anybody complains: they would wait for ever.)
+            drop(held);
+            assert!(all.into_iter().all(|a| a.join().expect("he asked") == place.bytes));
+            through
+        });
+        assert!(through, "somebody waited");
+        let counts = || lock(&card.heaps)[place.kind][place.heap].as_ref().map(|h| h.counts);
+        assert_eq!(counts(), Some(D3D12_RESIDENCY_PRIORITY_MINIMUM), "not by those who asked");
+        card.promotes();
+        assert_eq!(counts(), Some(D3D12_RESIDENCY_PRIORITY_NORMAL));
+        t.mark_failed();
+        assert_eq!(t.bytes(), 0);
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn unfilled_texture_move_is_skipped_only_with_the_switch() {
+        if std::env::var_os("XIAOHU_NATIVE_SKIP_UNFILLED_MOVE").is_none() {
+            assert!(!skip_unfilled_move());
+        }
+        assert!(may_move(false, false));
+        assert!(may_move(true, false));
+        assert!(!may_move(false, true));
+        assert!(may_move(true, true));
     }
 }

@@ -4,6 +4,9 @@
 //! * **Ours** (`shaders/nvidia`, from the translating engine, GPL-3.0-or-later): the ground's plants, things on bones and the leaves. They were
 //!   measured on an RTX 4070 there. They take their views from the heap by the numbers in the tables, as the older ones in `shaders/replace` do, so each
 //!   has binding data of its own.
+//! * **Hidden groups** (the group `hidden` of the same folder, from the same engine): the title's two programs that choose which mesh groups are drawn, with a
+//!   closer test behind the title's own against the depth of the same frame. They write what the card draws, so each names where all its words stand
+//!   ([`WORDS`]) and is left out if the translation has one elsewhere.
 //! * **Written anew** (the groups `light` and `surface` of the same folder, GPL-3.0-or-later): programs that take their views from the registers the
 //!   translation has them in, and so run with its binding data. Each names the digest of the data it was compared with; beside another it is left out.
 //! * **Wide builds** (`build_support/wide_loads.rs`): the same program with its raw views out of a table over the whole heap and with reads that name
@@ -14,21 +17,28 @@
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
-use xiaohu_native_shader::emit::{self, HostShader, USER_ZERO, handed, pair_pack};
+use xiaohu_native_shader::emit::{self, HostShader, USER_GROUP_BASE, USER_ZERO, UserData, handed, pair_pack};
 use xiaohu_native_shader::{Container, FourCC, HwStage, NativeProgram, RootType};
 
-use super::{Made, Missing, OWN, OWN_PAIR, OWN_PAIR_WIDE, PACKED, Stage, USUAL, WIDE, bindings, bound, by_program, each, guarded, native, ours, too_much};
+use super::{ASKS, Made, Missing, OWN, OWN_PAIR, OWN_PAIR_WIDE, PACKED, Stage, USUAL, WIDE, bindings, bound, by_program, each, guarded, native, ours, too_much};
 
 include!(concat!(env!("OUT_DIR"), "/nvidia.rs"));
 
 static PROGRAMS: LazyLock<Vec<Own>> = LazyLock::new(|| programs(include_bytes!(concat!(env!("OUT_DIR"), "/nvidia.bin"))));
 
-/// A line of `shaders/nvidia/programs.txt`, compiled.
+/// A line of `shaders/nvidia/programs.txt`, compiled. A program that can ask for something stands here twice: as it is, and in the builds that ask.
 struct Own {
     hash: u64,
     stage: &'static str,
     /// Its pair build hands on what a translated pixel program with halves two in a number takes; else what another one of ours does.
     words: bool,
+    /// It is one of the builds that ask, which lie under forms of their own ([`ASKS`]). Of a pixel program: the one that takes what such a mesh program hands on.
+    asks: bool,
+    /// It asks how far the ground's plants are drawn, in the place of the host's nought ([`instead_of_nought`]).
+    near: bool,
+    /// The word in the place of the host's nought says whether its groups vote if they can come into the picture, what share of a far plant's leaves is
+    /// left out, or both.
+    votes: bool,
     /// The dword of `b0, space0` it takes the host's nought from. With something else there it would read other tables than its own.
     zero: Option<u32>,
     /// It binds what the usual form does, whose binding data has this digest.
@@ -38,6 +48,27 @@ struct Own {
     wide: Option<&'static [u8]>,
     /// The wide build of `pair`.
     pair_wide: Option<&'static [u8]>,
+}
+
+/// Where the programs of the group `hidden` read their user data: index, what fills it, the title's root parameter and the dword there. All of it: the list
+/// of the tables, two of the root's constants, and the first group of the dispatch, which the engine's two dispatches of a kind differ in.
+static WORDS: [(u64, [(u32, RootType, u8, u32); 4]); 2] = [
+    (0x3b47_1c12_2be7_9b3e, [(4, RootType::Table, 0, 0), (5, RootType::Constants, 1, 0), (6, RootType::Constants, 1, 1), (8, RootType::Other(USER_GROUP_BASE), 0, 0)]),
+    (0x4fb4_1636_9fc5_0b6e, [(4, RootType::Table, 0, 0), (5, RootType::Constants, 1, 0), (6, RootType::Constants, 1, 1), (9, RootType::Other(USER_GROUP_BASE), 0, 0)]),
+];
+
+/// Has a program of the group `hidden` ask in dword 0, which the title's leaves alone, whether the closer test is wanted. An error if a word it was written
+/// for is not at its place in `user`. Any other program stays as it is.
+fn ask_for_closer(hash: u64, user: &mut Vec<UserData>) -> Result<(), String> {
+    let Some((_, words)) = WORDS.iter().find(|w| w.0 == hash) else { return Ok(()) };
+    if let Some((index, root, slot, dword)) = words.iter().find(|w| !user.iter().any(|u| (u.index, u.root, u.slot, u.dword) == **w)) {
+        return Err(format!("it takes word {index} from {root:?} {slot} at {dword}, which the translation does not have there"));
+    }
+    if user.iter().any(|u| u.index == 0) {
+        return Err("the title has something in the word that asks for the closer test".to_owned());
+    }
+    user.push(UserData { index: 0, slot: 0, root: RootType::Other(bindings::USER_CLOSER), dword: 0 });
+    Ok(())
 }
 
 /// What has to be known of all programs of the game before the first is made.
@@ -82,12 +113,12 @@ impl<'a> Around<'a> {
         let mut out = Vec::new();
 
         let packed = self.packed(hash, container, first, behind).map(|one| one.map(|(code, layout)| made(code, layout, PACKED)));
-        // (One may have two lines: a wide build of the older text, and another text that stands in the place.)
+        // (One may have two lines: a wide build of the older text, and another text that stands in the place. Or builds that ask, under forms of their own.)
         for own in PROGRAMS.iter().filter(|o| o.hash == hash && o.stage == name(stage)) {
             let host = || guarded(|| by_program(hash, || emit::with_unknown_rows(behind, || bound(false, || emit::translate(container)))).map_err(|e| e.to_string()));
             for (code, form) in [(own.code, OWN), (own.wide, WIDE)] {
                 if let Some(code) = code {
-                    let one = guarded(|| native(container)).and_then(|native| own.in_place(code, &native, stage, first, host, form == WIDE)).map(|(code, bindings)| made(code, bindings, form));
+                    let one = guarded(|| native(container)).and_then(|native| own.in_place(code, &native, stage, first, host, form == WIDE)).map(|(code, bindings)| made(code, bindings, form + own.further()));
                     // (The wide build of one that traces is nothing for a card that does not.)
                     out.extend(one.map(Some).or_else(|why| if why.is_empty() { Ok(None) } else { Err(missing(if form == WIDE { "the wide build" } else { "ours" }, why)) }).transpose());
                 }
@@ -95,7 +126,7 @@ impl<'a> Around<'a> {
             for (pair, alone, form) in [(own.pair, own.code, OWN_PAIR), (own.pair_wide, own.wide, OWN_PAIR_WIDE)] {
                 if let Some(pair) = pair {
                     let translated = packed.as_ref().and_then(|p| p.as_ref().ok());
-                    out.push(own.half(pair, alone, translated, stage).map(|layout| made(pair.to_vec(), layout, form)).map_err(|why| missing("ours for a pair", why)));
+                    out.push(own.half(pair, alone, translated, stage).map(|layout| made(pair.to_vec(), layout, form + own.further())).map_err(|why| missing("ours for a pair", why)));
                 }
             }
         }
@@ -162,6 +193,11 @@ fn values(code: &[u8], outputs: bool) -> Result<Vec<handed::Value>, String> {
 }
 
 impl Own {
+    /// How much further the numbers of its forms lie: those of the builds that ask are others.
+    fn further(&self) -> u8 {
+        if self.asks { ASKS } else { 0 }
+    }
+
     /// `code` with what it binds, by the translation `host` makes. An error of no words: it is nothing for this card.
     fn in_place(
         &self,
@@ -198,6 +234,13 @@ impl Own {
         {
             return Err(format!("it takes the host's nought from word {at}, which the translation does not have there"));
         }
+        if self.near && !instead_of_nought(&mut host.user_data, self.zero, bindings::USER_NEAR) {
+            return Err("it asks how far plants are drawn, and the translation has no single word of nought to say so in".to_owned());
+        }
+        if self.votes && !instead_of_nought(&mut host.user_data, self.zero, bindings::USER_VOTE) {
+            return Err("its groups vote, and the translation has no single word of nought to say whether they shall".to_owned());
+        }
+        ask_for_closer(self.hash, &mut host.user_data)?;
         Self::hands_the_same(code, stage, usual)?;
         let mut bindings = bindings::written(&host, native, &structures)?;
         if wide {
@@ -242,6 +285,19 @@ impl Own {
     }
 }
 
+/// Gives the word of the host's nought at `at` to what a program of ours asks for (`what`), which leaves a part of it nought. False: it is not there once.
+fn instead_of_nought(user: &mut [UserData], at: Option<u32>, what: u32) -> bool {
+    let mut given = 0;
+    for word in user.iter_mut().filter(|u| u.root == RootType::Other(USER_ZERO)) {
+        if Some(word.index) != at {
+            return false;
+        }
+        word.root = RootType::Other(what);
+        given += 1;
+    }
+    given == 1
+}
+
 fn name(stage: Stage) -> &'static str {
     match stage {
         Stage::Mesh => "mesh",
@@ -261,7 +317,7 @@ mod tests {
         for o in PROGRAMS.iter() {
             // (No form twice: beside one that stands in a place there may be a wide build of another text.)
             for (form, there) in [(OWN, o.code.is_some()), (WIDE, o.wide.is_some())] {
-                assert!(!there || seen.insert((o.hash, o.stage, form)), "{:016x} twice", o.hash);
+                assert!(!there || seen.insert((o.hash, o.stage, form + o.further())), "{:016x} twice", o.hash);
             }
             // One that stands in a place has its own code; the others are there for their wide builds.
             assert!(o.code.is_some() || o.wide.is_some() && o.pair.is_none(), "{:016x}", o.hash);
@@ -270,7 +326,7 @@ mod tests {
                 assert!(code.starts_with(b"DXBC"));
             }
         }
-        assert_eq!(PROGRAMS.iter().filter(|o| o.code.is_some() && o.like.is_none()).count(), 18);
+        assert_eq!(PROGRAMS.iter().filter(|o| o.code.is_some() && o.like.is_none()).count(), 42);
         assert!(PROGRAMS.iter().filter(|o| o.like.is_some()).all(|o| o.code.is_some() && o.pair.is_none() && o.wide.is_none()));
     }
 
@@ -286,8 +342,66 @@ mod tests {
                 assert_eq!(ours::binds_within(pair, o.wide.unwrap()), Ok(()), "{:016x}", o.hash);
             }
         }
-        let [a, b] = [PROGRAMS.iter().find(|o| o.stage == "mesh").unwrap(), PROGRAMS.iter().find(|o| o.stage == "compute").unwrap()];
+        let [a, b] = [PROGRAMS.iter().find(|o| o.stage == "mesh").unwrap(), PROGRAMS.iter().find(|o| o.stage == "compute" && o.wide.is_some()).unwrap()];
         assert!(ours::binds_within(a.code.unwrap(), b.wide.unwrap()).is_err());
+    }
+
+    #[test]
+    fn what_is_asked_for_takes_the_noughts_word_and_no_other() {
+        let word = |root, index| UserData { index, slot: 0, root, dword: 0 };
+        let (zero, near) = (RootType::Other(USER_ZERO), RootType::Other(bindings::USER_NEAR));
+        let give = |all: &mut [UserData]| instead_of_nought(all, Some(17), bindings::USER_NEAR);
+        let mut all = [word(RootType::Table, 8), word(zero, 17), word(RootType::Constants, 13)];
+        assert!(give(&mut all));
+        assert!([(RootType::Table, 8), (near, 17), (RootType::Constants, 13)].into_iter().zip(&all).all(|(a, b)| a == (b.root, b.index)));
+        // At another place, not there, or there twice: another program than the one it was written for.
+        assert!(!give(&mut [word(zero, 16)]) && !give(&mut [word(RootType::Table, 17)]) && !give(&mut [word(zero, 17), word(zero, 18)]));
+        let near: Vec<u64> = PROGRAMS.iter().filter(|o| o.near).map(|o| o.hash).collect();
+        assert_eq!(near, [0xa6a6_702e_5c2a_8ba9, 0xdf4b_2c77_98c1_4c90]);
+        let voting: Vec<u64> = PROGRAMS.iter().filter(|o| o.votes).map(|o| o.hash).collect();
+        assert_eq!(voting, [0xadc5_c689_b055_2cc2, 0x89a6_2261_7919_c92a, 0xfe66_0f2d_6d57_de76]);
+    }
+
+    /// Who asks for nothing runs a build that has no question in it: each that asks has another beside it, with the same builds of it and other code.
+    #[test]
+    fn beside_each_that_asks_there_is_one_that_does_not() {
+        let asking: Vec<&Own> = PROGRAMS.iter().filter(|o| o.further() != 0).collect();
+        assert_eq!(asking.len(), 8);
+        for a in asking {
+            let plain = PROGRAMS.iter().find(|o| o.hash == a.hash && o.stage == a.stage && o.further() == 0 && o.code.is_some()).expect("one that does not ask");
+            for (asks, not) in [(a.code, plain.code), (a.pair, plain.pair), (a.wide, plain.wide), (a.pair_wide, plain.pair_wide)] {
+                assert_eq!(asks.is_some(), not.is_some(), "{:016x}", a.hash);
+                // (A pixel program that stands alone takes the plant's fade as a number in either build: of it the pair's build alone is another.)
+                assert!(asks.is_none() || asks != not || a.stage == "pixel", "{:016x}", a.hash);
+            }
+            assert_ne!(a.pair, plain.pair, "{:016x}", a.hash);
+            assert!(a.stage == "mesh" || !(a.near || a.votes), "{:016x}", a.hash);
+            assert_eq!((a.words, a.zero), (plain.words, plain.zero));
+        }
+        assert!([OWN, OWN_PAIR, WIDE, OWN_PAIR_WIDE].iter().all(|form| form + ASKS > OWN_PAIR_WIDE));
+    }
+
+    /// A program that says what the card draws runs only where all it reads is where it was written for, and has a word of its own beside.
+    #[test]
+    fn the_programs_of_hidden_groups_want_their_words() {
+        for (hash, words) in WORDS.iter().copied() {
+            assert!(PROGRAMS.iter().any(|o| o.hash == hash && o.stage == "compute" && o.code.is_some() && o.wide.is_none()), "{hash:016x}");
+            let all = words.map(|(index, root, slot, dword)| UserData { index, slot, root, dword }).to_vec();
+            let mut right = all.clone();
+            assert_eq!(ask_for_closer(hash, &mut right), Ok(()));
+            assert!(right.len() == 5 && right[4].index == 0 && right[4].root == RootType::Other(bindings::USER_CLOSER));
+            // (With something in that word already it is somebody else's.)
+            assert!(ask_for_closer(hash, &mut right).is_err() && right.len() == 5);
+            for i in 0..all.len() {
+                let (mut moved, mut without) = (all.clone(), all.clone());
+                moved[i].index += 20;
+                without.remove(i);
+                assert!(ask_for_closer(hash, &mut moved).is_err() && ask_for_closer(hash, &mut without).is_err());
+                assert_eq!((moved.len(), without.len()), (4, 3));
+            }
+        }
+        let mut none = Vec::new();
+        assert!(ask_for_closer(7, &mut none).is_ok() && none.is_empty());
     }
 
     /// Any difference between two lists of values is another layout.

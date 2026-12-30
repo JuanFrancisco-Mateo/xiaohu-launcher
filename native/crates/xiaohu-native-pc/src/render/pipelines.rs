@@ -929,7 +929,7 @@ impl Shared {
         let mut graphics = of.graphics.as_ref().map(|g| self.state_of(g, quad));
         if let Some(g) = &mut graphics
             && g.rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
-            && not_conservative(of.mesh, card::radeon(), crate::panels::on_wine(), crate::system::ram::on("XIAOHU_NATIVE_RADEON_CABLES"))
+            && not_conservative_with(of.mesh, card::radeon(), crate::panels::on_wine(), crate::system::ram::on("XIAOHU_NATIVE_RADEON_CABLES"), cables_all())
         {
             g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
             // (Another pipeline than the one with it, which may be kept already.)
@@ -1096,13 +1096,13 @@ pub(super) fn for_want_of_memory(why: &str) -> bool {
 }
 
 /// How much of a time a thread has been running, by the processor's own count.
-struct AtWork {
+pub(super) struct AtWork {
     thread: u64,
     clock: u64,
 }
 
 impl AtWork {
-    fn now() -> AtWork {
+    pub(super) fn now() -> AtWork {
         let mut thread = 0;
         // SAFETY: this thread's own count, and a counter every x64 processor has.
         unsafe {
@@ -1112,7 +1112,7 @@ impl AtWork {
     }
 
     /// Of a hundred.
-    fn share(&self) -> f64 {
+    pub(super) fn share(&self) -> f64 {
         let now = AtWork::now();
         100.0 * now.thread.wrapping_sub(self.thread) as f64 / now.clock.wrapping_sub(self.clock).max(1) as f64
     }
@@ -1138,12 +1138,29 @@ pub(super) struct Trial {
     pub state: Option<ID3D12PipelineState>,
 }
 
-/// What the driver has to keep of a pipeline, as it is now.
+/// Whether `GetCachedBlob` results are checked for null pointer / zero size and missing blobs are counted (`XIAOHU_NATIVE_PIPELINE_BLOB_GUARD=0` reverts).
+fn blob_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("XIAOHU_NATIVE_PIPELINE_BLOB_GUARD").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
+/// Copies `len` bytes from `at` when both are non-empty; returns `None` for a null pointer or zero length.
+///
+/// # Safety
+/// When `!at.is_null() && len > 0`, `at` must be valid for reads of `len` bytes.
+unsafe fn blob_bytes(at: *const u8, len: usize) -> Option<Vec<u8>> {
+    // SAFETY: caller's contract once non-null and non-empty.
+    (!at.is_null() && len > 0).then(|| unsafe { std::slice::from_raw_parts(at, len) }.to_vec())
+}
+
+/// What the driver has to keep of a pipeline, as it is now. None if it hands out no blob; of one without a place or without a size there are no bytes, and that
+/// counts as not kept, as before ([`Compiled::put`]).
 pub(super) fn blob(state: &ID3D12PipelineState) -> Option<Vec<u8>> {
-    // SAFETY: a plain question; the bytes are copied while the blob lives.
+    // SAFETY: plain questions; the bytes are copied while the blob lives.
     unsafe {
         let blob = state.GetCachedBlob().ok()?;
-        Some(std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec())
+        let (at, len) = (blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        if blob_guard() { Some(blob_bytes(at, len).unwrap_or_default()) } else { Some(std::slice::from_raw_parts(at, len).to_vec()) }
     }
 }
 
@@ -1175,27 +1192,83 @@ struct Programs {
 /// on RX 6000 and 9000. Our classic engine leaves it out on RX 7000 too. Car windows may look darker without. (From NOTICE#04, GPL-3.0-or-later: VGLALALA.)
 const GLASS: u64 = 0xcad3_ecfd_cdcf_2a7d;
 
+/// A pixel program drawn when glass breaks. An RTX 50 can stop for good at it (0x887a0006), when a car crashes or a window is shot: another project's
+/// finding on two RTX 5080 (`native/NOTICE.md`), not seen by us. In five players' records it comes in the same frame as two more programs for sprites with
+/// the same vertex program; those are still drawn, so it is probably a part of the spray that is missing without it.
+const BREAKING_GLASS: u64 = 0xaad4_4729_dfb5_ab59;
+
+/// `XIAOHU_NATIVE_RTX50_SKIP_BROKEN_GLASS=0`: an RTX 50 draws it, too.
+fn goes_without_breaking_glass() -> bool {
+    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS.get_or_init(|| {
+        let asked = crate::system::ram::on("XIAOHU_NATIVE_RTX50_SKIP_BROKEN_GLASS");
+        let is = leaves_glass_out(super::arch::arch(), crate::panels::on_wine(), asked);
+        if is {
+            tracing::info!("PC renderer: an RTX 50: one of the programs for breaking glass is left out, for it can stop such a card (XIAOHU_NATIVE_RTX50_SKIP_BROKEN_GLASS=0: not)");
+        }
+        is
+    })
+}
+
+fn leaves_glass_out(arch: super::arch::Arch, wine: bool, asked: bool) -> bool {
+    asked && !wine && arch == super::arch::Arch::Blackwell
+}
+
 /// The same pass for the glass of car lamps. With it the lamps sparkle on Radeons; the glass itself is drawn by other programs and stays.
 const LAMP_GLASS: u64 = 0x3f1c_61d9_54b4_6f31;
 /// A mesh program over which RX 9000 cards were lost. (These two as in our classic engine.)
 const LOSES_RX_9000: u64 = 0x06a8_af4c_9121_76a2;
 
-/// The mesh program of cables. The engine asks for conservative rasterization in one of its pipelines, and RX 7000 cards are lost in its draws.
+/// The mesh program of cables. The engine asks for conservative rasterization in one of its pipelines, and RX 6000 and RX 7000 cards are lost in its draws.
 const CABLES: u64 = 0x38ad_582f_523f_d7cf;
+/// The same cables in the shadows of lamps, drawn with conservative rasterization as well.
+const CABLES_SHADOW: u64 = 0x32c5_e0e6_2380_b489;
+/// The pixel program of stadium seats and small nearby props that can freeze RX 7000 cards in the stadium mission.
+const STADIUM_SEATS: u64 = 0xb564_0b10_7548_3a54;
+
+/// `XIAOHU_NATIVE_RADEON_CABLES_ALL=1` (off by default): also strip conservative rasterization from cable lamp shadows and on RX 6000 cards.
+fn cables_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RADEON_CABLES_ALL"))
+}
+
+/// `XIAOHU_NATIVE_RADEON_SKIP_SEATS=1` (off by default): leave out the stadium seats pixel program on RX 7000 under Windows.
+fn skip_seats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RADEON_SKIP_SEATS"))
+}
 
 /// Whether the pipelines of mesh program `mesh` are made without the conservative rasterization the engine asks for. Cables far away get a little thinner.
 /// (As in our classic engine; AMD's own driver, under Windows. `asked`: `XIAOHU_NATIVE_RADEON_CABLES`, `0`: as the engine asks.)
 fn not_conservative(mesh: Option<u64>, card: Option<Radeon>, wine: bool, asked: bool) -> bool {
-    asked && !wine && card == Some(Radeon::Rdna3) && mesh == Some(CABLES)
+    not_conservative_with(mesh, card, wine, asked, false)
+}
+
+/// As [`not_conservative`], with `all` (`XIAOHU_NATIVE_RADEON_CABLES_ALL`) covering cable lamp shadows and RX 6000 cards as well.
+fn not_conservative_with(mesh: Option<u64>, card: Option<Radeon>, wine: bool, asked: bool, all: bool) -> bool {
+    if !asked || wine {
+        return false;
+    }
+    if all {
+        matches!(card, Some(Radeon::Rdna2 | Radeon::Rdna3)) && matches!(mesh, Some(CABLES | CABLES_SHADOW))
+    } else {
+        card == Some(Radeon::Rdna3) && mesh == Some(CABLES)
+    }
 }
 
 /// Whether the renderer's card goes without the program `hash`. `rx_9000`: it is one of those for sure. (Under Windows AMD's own driver has trouble with
 /// all three; under Wine there is another, and there the glass alone, which RX 7000 cards draw.)
 fn left_out(hash: u64, card: Option<Radeon>, rx_9000: bool, wine: bool) -> bool {
+    left_out_with(hash, card, rx_9000, wine, false)
+}
+
+/// As [`left_out`], with `seats` (`XIAOHU_NATIVE_RADEON_SKIP_SEATS`) leaving out [`STADIUM_SEATS`] on RX 7000 under Windows.
+fn left_out_with(hash: u64, card: Option<Radeon>, rx_9000: bool, wine: bool, seats: bool) -> bool {
     match hash {
         GLASS => card.is_some() && (!wine || card != Some(Radeon::Rdna3)),
         LAMP_GLASS => card.is_some() && !wine,
         LOSES_RX_9000 => rx_9000 && !wine,
+        STADIUM_SEATS => seats && card == Some(Radeon::Rdna3) && !wine,
         _ => false,
     }
 }
@@ -1383,7 +1456,7 @@ impl Recipe {
         let tried = Cell::new(None);
         let make = || {
             if self.is_left_out() {
-                return Err("AMD's driver does not come back from it on this card, so it is left out".into());
+                return Err("the driver does not come back from it on this card, so it is left out".into());
             }
             let (first, pixel, name, _) = self.code(pack, broken)?;
             tried.set(Some(name));
@@ -1492,7 +1565,9 @@ impl Recipe {
 
     /// See [`left_out`].
     fn is_left_out(&self) -> bool {
-        let goes_without = |hash| left_out(hash, card::radeon(), card::rx_9000(), crate::panels::on_wine());
+        let goes_without = |hash| {
+            left_out_with(hash, card::radeon(), card::rx_9000(), crate::panels::on_wine(), skip_seats()) || hash == BREAKING_GLASS && goes_without_breaking_glass()
+        };
         goes_without(self.programs.first.hash) || matches!(&self.programs.pixel, Pixel::Of(p) if goes_without(p.hash))
     }
 
@@ -1563,6 +1638,7 @@ impl Recipe {
                 broken.add(name, &self.programs.to_string());
             }
         })?;
+        // (Where the driver hands out no blob at all nothing is counted, as before: then its own files are what the preparation is for.)
         if let Some(blob) = blob(&state) {
             compiled.put(name, blob);
         }
@@ -1895,6 +1971,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_rtx_50_alone_goes_without_the_program_for_breaking_glass() {
+        use crate::render::arch::Arch;
+        assert_eq!([Arch::Blackwell, Arch::Ada, Arch::AmpereTuring, Arch::Other].map(|arch| leaves_glass_out(arch, false, true)), [true, false, false, false]);
+        assert!(!leaves_glass_out(Arch::Blackwell, true, true) && !leaves_glass_out(Arch::Blackwell, false, false));
+    }
+
+    #[test]
     fn some_of_amds_cards_go_without_the_pass_for_glass() {
         let of = |hash| [Some(Radeon::Rdna2), Some(Radeon::Later), Some(Radeon::Rdna3), None].map(|card| left_out(hash, card, false, false));
         assert_eq!((of(GLASS), of(LAMP_GLASS), of(GLASS + 1)), ([true, true, true, false], [true, true, true, false], [false; 4]));
@@ -1909,6 +1992,19 @@ pub(crate) mod tests {
         assert_eq!(cards.map(|card| not_conservative(Some(CABLES), card, false, true)), [false, true, false, false]);
         let rx_7000 = |mesh, wine, asked| not_conservative(mesh, Some(Radeon::Rdna3), wine, asked);
         assert!(!rx_7000(Some(CABLES + 1), false, true) && !rx_7000(None, false, true) && !rx_7000(Some(CABLES), true, true) && !rx_7000(Some(CABLES), false, false));
+    }
+
+    #[test]
+    fn cables_all_and_stadium_seats_switches_are_scoped_to_their_cards() {
+        let cards = [Some(Radeon::Rdna2), Some(Radeon::Rdna3), Some(Radeon::Later), None];
+        assert_eq!(cards.map(|c| not_conservative_with(Some(CABLES), c, false, true, true)), [true, true, false, false]);
+        assert_eq!(cards.map(|c| not_conservative_with(Some(CABLES_SHADOW), c, false, true, true)), [true, true, false, false]);
+        assert_eq!(cards.map(|c| not_conservative_with(Some(CABLES_SHADOW), c, false, true, false)), [false; 4]);
+        assert!(!not_conservative_with(Some(CABLES_SHADOW), Some(Radeon::Rdna2), true, true, true));
+        assert!(!not_conservative_with(Some(CABLES_SHADOW), Some(Radeon::Rdna3), false, false, true));
+        assert_eq!(cards.map(|c| left_out_with(STADIUM_SEATS, c, false, false, true)), [false, true, false, false]);
+        assert!(!left_out_with(STADIUM_SEATS, Some(Radeon::Rdna3), false, false, false));
+        assert!(!left_out_with(STADIUM_SEATS, Some(Radeon::Rdna3), false, true, true));
     }
 
     #[test]
@@ -3499,5 +3595,29 @@ pub(crate) mod tests {
             make(&device, &pack, some, &mut went);
         }
         went.print(began);
+    }
+
+    #[test]
+    fn pipeline_blob_guard_defaults_on_and_rejects_null_or_empty_blobs() {
+        const MADE: &[u8] = b"what the driver made of it";
+        if std::env::var_os("XIAOHU_NATIVE_PIPELINE_BLOB_GUARD").is_none() {
+            assert!(blob_guard());
+        }
+        // SAFETY: non-null slice is valid; null/zero cases do not dereference.
+        unsafe {
+            assert_eq!(blob_bytes(MADE.as_ptr(), MADE.len()).as_deref(), Some(MADE));
+            assert_eq!(blob_bytes(std::ptr::null(), 0), None);
+            assert_eq!(blob_bytes(std::ptr::null(), MADE.len()), None);
+            assert_eq!(blob_bytes(MADE.as_ptr(), 0), None);
+        }
+        let at = compiled::tests::folder("handed-out-guard");
+        let kept = Compiled::open(&at, [7; compiled::HEAD]).expect("the files");
+        kept.put(1, MADE.to_vec());
+        assert_eq!(kept.not_written(), 0);
+        kept.put(2, Vec::new());
+        assert_eq!((kept.not_written(), kept.has(2)), (1, false));
+        drop(kept);
+        let kept = Compiled::open(&at, [7; compiled::HEAD]).expect("the files");
+        assert_eq!((kept.len(), kept.get(1).as_deref()), (1, Some(MADE)));
     }
 }

@@ -74,12 +74,35 @@ fn pick(screens: &[Screen], chosen: usize) -> Option<(usize, bool)> {
 /// Where the window will open if the player chose screen `chosen` (none: the main one). For who asks before [`choose`]: it says nothing.
 pub(crate) fn opens_on(chosen: Option<usize>) -> Option<Screen> {
     let screens = all();
-    pick(&screens, chosen.unwrap_or(0)).map(|(i, _)| screens[i])
+    pick(&screens, chosen_or_told(chosen.unwrap_or(0))).map(|(i, _)| screens[i])
+}
+
+/// Parses a 1-based screen number from an environment variable; 0 means automatic (main screen).
+fn parse_choice(value: &str) -> usize {
+    value.trim().parse::<usize>().ok().filter(|&n| n > 0).unwrap_or(0)
+}
+
+fn env_choice() -> usize {
+    for name in ["XIAOHU_NATIVE_DISPLAY", "XIAOHU_DISPLAY"] {
+        if let Ok(value) = std::env::var(name) {
+            let n = parse_choice(&value);
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    0
+}
+
+/// The player's choice, and where there is none what the launcher says.
+fn chosen_or_told(chosen: usize) -> usize {
+    if chosen == 0 { env_choice() } else { chosen }
 }
 
 /// Where the window opens. None: Windows names no screen.
 pub(crate) fn first() -> Option<Screen> {
-    let (screens, chosen) = (all(), CHOSEN.load(Acquire));
+    let chosen = chosen_or_told(CHOSEN.load(Acquire));
+    let screens = all();
     let (i, asked) = pick(&screens, chosen)?;
     if !asked {
         tracing::warn!("window: screen {chosen} was chosen and is not there ({} are): it opens on the main one", screens.len());
@@ -111,6 +134,17 @@ mod tests {
     fn windows_names_are_counted() {
         let of = |name: &str| number(&name.encode_utf16().chain([0, 0]).collect::<Vec<_>>());
         assert_eq!([of(r"\\.\DISPLAY1"), of(r"\\.\DISPLAY12"), of("WinDisc")], [1, 12, u32::MAX]);
+    }
+
+    #[test]
+    fn env_display_number_parses_positive_indices_only() {
+        assert_eq!(parse_choice(""), 0);
+        assert_eq!(parse_choice("0"), 0);
+        assert_eq!(parse_choice("auto"), 0);
+        assert_eq!(parse_choice("default"), 0);
+        assert_eq!(parse_choice("1"), 1);
+        assert_eq!(parse_choice(" 2 "), 2);
+        assert_eq!(parse_choice("4"), 4);
     }
 
     #[test]

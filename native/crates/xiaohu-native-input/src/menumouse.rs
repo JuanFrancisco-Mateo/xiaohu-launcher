@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+use crate::keys::{Keys, MOUSE};
 use crate::pad::{A, B, DOWN, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, UP, X};
 
 /// What the mouse is for now.
@@ -175,6 +176,25 @@ pub(super) fn on_pad_activity() {
     let mode = ui.mode;
     *ui = Ui { mode, ..Default::default() };
     *lock(&DRAG) = None;
+}
+
+/// A newly pressed key takes navigation back from the mouse. Check the UI
+/// only on a keyboard edge, never for a held key or a mouse button.
+/// On the map a key that is only a `button` leaves the cursor to the mouse:
+/// the title would centre it first, and set or remove a saved point there.
+pub(super) fn on_keys(keys: Keys, previous: Keys, mode: impl FnOnce() -> UiMode, button: impl Fn(u8) -> bool) {
+    let pressed = keys.without(previous).without(MOUSE);
+    if pressed.is_empty() {
+        return;
+    }
+    let yields = match mode() {
+        UiMode::None => false,
+        UiMode::Menu => true,
+        UiMode::Map => pressed.iter().any(|vk| !button(vk)),
+    };
+    if yields {
+        on_pad_activity();
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -618,8 +638,12 @@ mod tests {
         assert_eq!(after(&mut ui, 5000), 0);
     }
 
+    /// Whose the map's cursor is, is one flag for all threads: one of these tests at a time.
+    static ONE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn stationary_mouse_does_not_steal_map_cursor_and_pad_yields_it_back() {
+        let _one = lock(&ONE);
         let mut ui = Ui::default();
         assert!(!ui.note_move_xy(500, 300));
         assert!(!ui.note_move_xy(500, 300));
@@ -631,5 +655,24 @@ mod tests {
         on_pad_activity();
         assert!(!map_cursor_active());
         assert_eq!(ZOOM_WHEEL.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn map_button_key_leaves_cursor_to_mouse_while_nav_key_yields() {
+        let _one = lock(&ONE);
+        let space: Keys = [0x20u8].into_iter().collect();
+        let w: Keys = [b'W'].into_iter().collect();
+        let is_button = |vk: u8| vk == 0x20;
+
+        set_map_cursor_active(true);
+        on_keys(space, Keys::default(), || UiMode::Map, is_button);
+        assert!(map_cursor_active(), "button key on map keeps mouse cursor active");
+
+        on_keys(w, Keys::default(), || UiMode::Map, is_button);
+        assert!(!map_cursor_active(), "navigation key on map yields cursor");
+
+        set_map_cursor_active(true);
+        on_keys(space, Keys::default(), || UiMode::Menu, is_button);
+        assert!(!map_cursor_active(), "keys in regular menus yield cursor");
     }
 }

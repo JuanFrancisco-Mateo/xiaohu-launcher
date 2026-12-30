@@ -28,6 +28,9 @@ const AWAKE: Duration = Duration::from_micros(1200);
 
 /// Ours for a frame, at home between lists.
 struct Pictures {
+    /// The last frame that took them, as [`Spare`] counts, and their bytes on the card.
+    taken: AtomicU64,
+    bytes: u64,
     real: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
     over: Option<ID3D12Resource>,
@@ -36,6 +39,47 @@ struct Pictures {
     /// The signal of the window's queue behind the last list that reads them (nought: none).
     until: AtomicU64,
     of: ([u32; 2], DXGI_FORMAT, u32, Option<([u32; 2], DXGI_FORMAT)>),
+}
+
+/// So many frames in a row have to do without a set of pictures before it is one too many.
+const SPARE_FOR: u64 = 600;
+/// One that is wanted again so soon after it went came back too soon: the next has to lie idle four times as long, up to so many times.
+const SOON_AGAIN: u64 = 3_600;
+const LONGER: u32 = 2;
+
+/// Which sets of pictures ([`Pictures`]) nobody takes any more. After a hitch three frames wait at once and the next needs a fourth set; that one stayed for as
+/// long as pictures were generated, though the first that is free is always taken and the last ones lie there idle.
+#[derive(Default)]
+struct Spare {
+    /// Frames that took pictures, counted.
+    frame: u64,
+    /// When the last one went, until one is made again; and how often in a row that was soon.
+    went: Option<u64>,
+    soon: u32,
+    said: bool,
+}
+
+impl Spare {
+    fn idle(&self, taken: u64) -> bool {
+        self.frame.saturating_sub(taken) > SPARE_FOR << (2 * self.soon)
+    }
+
+    fn goes(&mut self) {
+        self.went = Some(self.frame);
+    }
+
+    /// Another set had to be made.
+    fn made(&mut self) {
+        if let Some(went) = self.went.take() {
+            self.soon = if self.frame - went < SOON_AGAIN { (self.soon + 1).min(LONGER) } else { 0 };
+        }
+    }
+}
+
+/// `XIAOHU_NATIVE_FG_SPARE_BACK=1`: sets of pictures nobody takes any more give their memory back. Off until a run has shown it; the log says once what it would give.
+fn spare_goes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::super::limit::in_set("XIAOHU_NATIVE_FG_SPARE_BACK"))
 }
 
 /// What a generator is made for: who it is, and marks of FSR's own and of ours.
@@ -95,6 +139,7 @@ pub(super) struct Generated {
     told: Option<(u32, Generator, Result<u32, String>)>,
     /// Those of the frames that wait, and those free for the next.
     pictures: Vec<Arc<Pictures>>,
+    spare: Spare,
     feature: Option<Arc<Feature>>,
     refused: Option<Made>,
     failures: u32,
@@ -145,6 +190,21 @@ impl Generated {
             super::super::guard::set_fg_live(false);
         }
         was
+    }
+
+    /// `who` makes them from here on. Whether that was another before, or nobody.
+    fn is_by(&mut self, who: Generator) -> bool {
+        if self.by.replace(who) == Some(who) {
+            return false;
+        }
+        // (Lists that still use the other's have it.)
+        (self.feature, self.refused, self.earlier, self.failures) = (None, None, None, 0);
+        if who == Generator::Xess {
+            // (Intel's has pictures of its own: ours would only lie on the card, some 110 MiB and more at 2560x1440, as long as it makes them. Frames that wait
+            // have theirs. And made anew after it, they are told to the guard again.)
+            self.pictures.clear();
+        }
+        true
     }
 
     /// The engine's thread handed a frame over: it stood so long at the screen's lock, and took so long in all.
@@ -298,12 +358,10 @@ impl State {
             }
             g.told = Some(now);
         }
-        let mut changed = false;
-        if g.by.replace(who) != Some(who) {
-            // (Lists that still use the other's have it.)
-            (g.feature, g.refused, g.earlier, g.failures) = (None, None, None, 0);
+        let another = g.is_by(who);
+        let mut changed = another;
+        if another {
             generate::refused(false);
-            changed = true;
         }
         if each != g.each {
             g.each = each;
@@ -318,6 +376,10 @@ impl State {
             } else {
                 g.pictures.retain(|p| p.of.2 == each);
             }
+        }
+        // (The pictures may be the same ones as before, and what makes them takes more or less memory.)
+        if let Some(like) = self.like.filter(|_| another) {
+            self.note_like(super::super::guard::Like { dlss: who == Generator::Dlss, ..like });
         }
         if changed {
             self.lets_go_lists();
@@ -363,6 +425,9 @@ impl State {
 
     /// Makes the pictures between the last frame and this one, and begins to show them. `false`: the frame is shown as it is. `plain`: it has to be.
     pub(super) fn generates(&mut self, of: &Engines, plain: bool) -> Result<bool, String> {
+        if super::super::present_hook::hold_back_fg() {
+            return Ok(false);
+        }
         let each = self.each();
         if each == 0 || self.front.is_none() {
             return Ok(false);
@@ -481,6 +546,7 @@ impl State {
                 Feature::new(&self.device, &list, made_for).map(Arc::new)
             }
         };
+        let mut hudless_tex = None;
         let done = feature.as_ref().map_err(String::clone).and_then(|feature| {
             if !parts::FG_PASS.on() {
                 return Ok(());
@@ -503,8 +569,9 @@ impl State {
                         done
                     }
                     Library::Fsr(feature) => {
+                        hudless_tex = super::super::hudless::take_ready(of.picture.resource.as_raw() as usize);
                         let swap_chain = self.chain.as_ref().map_or(std::ptr::null_mut(), |c| c.swap.as_raw());
-                        feature.record(&list, &fsrg::Work { swap_chain, picture, into, inputs, view, earlier: before, milliseconds, reset, bright })
+                        feature.record(&list, &fsrg::Work { swap_chain, picture, hudless: hudless_tex.as_ref(), into, inputs, view, earlier: before, milliseconds, reset, bright })
                     }
                     Library::Mvfg(context) => context.record(&list, &mvfg::Work { picture, into, inputs, reset }),
                 }
@@ -515,7 +582,7 @@ impl State {
         }
         let flight = &mut self.air.all[n];
         flight.pictures.extend(std::iter::once(of.picture).chain(of.over.map(|o| &o.0)).cloned());
-        flight.keeps.push(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone().ok())));
+        flight.keeps.push(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone().ok(), hudless_tex)));
         flight.keeps.append(&mut keeps);
         if let Some(front) = &self.front {
             // (The pictures it writes may be those of a frame that is on its way to the window.)
@@ -622,9 +689,22 @@ impl State {
         let key = (of.size, of.format, each, over);
         let g = &mut self.generated;
         g.pictures.retain(|p| p.of == key);
+        g.spare.frame += 1;
+        // (Only the last can be idle: the first that is free is taken. One a frame, and none that waits: that was taken a moment ago. No list has it any more either.)
+        if let Some(last) = g.pictures.last().filter(|p| g.spare.idle(p.taken.load(Relaxed))) {
+            let (all, mib) = (g.pictures.len(), last.bytes >> 20);
+            if spare_goes() {
+                g.pictures.pop();
+                g.spare.goes();
+                tracing::info!("frame generation: one of {all} frames' pictures lay idle and went, {mib} MiB");
+            } else if !std::mem::replace(&mut g.spare.said, true) {
+                tracing::info!("frame generation: one of {all} frames' pictures lies idle with {mib} MiB (XIAOHU_NATIVE_FG_SPARE_BACK=1 gives them back)");
+            }
+        }
         // (Of the frames that wait each has its own. What the card still has of one that waits no more is over before it writes there: [`Self::generates`].)
         let waits = |p: &Arc<Pictures>| g.pace.waiting().any(|frame| Arc::ptr_eq(&frame.pictures, p));
         if let Some(pictures) = g.pictures.iter().find(|p| !waits(p)) {
+            pictures.taken.store(g.spare.frame, Relaxed);
             return Ok(pictures.clone());
         }
         let texture = |size, format, flags| generate::texture(&self.device, &generate::plain(size, format, flags));
@@ -635,6 +715,8 @@ impl State {
         self.like = Some(like);
         super::super::guard::they_are(like);
         let made = Arc::new(Pictures {
+            taken: AtomicU64::new(self.generated.spare.frame),
+            bytes: like.pixels * like.texel * (1 + u64::from(each)) + over_bytes,
             real: texture(of.size, of.format, D3D12_RESOURCE_FLAG_NONE)?,
             generated: (0..each).map(|_| texture(of.size, of.format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)).collect::<Result<_, _>>()?,
             over: over.map(|(size, format)| texture(size, format, D3D12_RESOURCE_FLAG_NONE)).transpose()?,
@@ -643,6 +725,7 @@ impl State {
             of: key,
         });
         self.generated.pictures.push(made.clone());
+        self.generated.spare.made();
         super::super::guard::set_fg_live(true);
         Ok(made)
     }
@@ -743,6 +826,26 @@ impl State {
 
 #[cfg(test)]
 #[test]
+fn our_pictures_go_when_intels_takes_over_and_with_no_other() {
+    let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
+    let (size, format) = ([64, 32], DXGI_FORMAT_R8G8B8A8_UNORM);
+    let texture = || generate::texture(&gpu.device, &generate::plain(size, format, D3D12_RESOURCE_FLAG_NONE)).unwrap();
+    let pictures = || Arc::new(Pictures { taken: AtomicU64::new(0), bytes: 0, real: texture(), generated: vec![texture()], over: None, moves: OnceLock::new(), until: AtomicU64::new(0), of: (size, format, 1, None) });
+    let mut g = Generated::default();
+    assert!(g.is_by(Generator::Dlss) && !g.is_by(Generator::Dlss));
+    let waits = pictures();
+    g.pictures = vec![waits.clone(), pictures()];
+    g.failures = 3;
+    // Of the same size and number: the next one makes its own in them.
+    assert!(g.is_by(Generator::Fsr) && g.is_by(Generator::Mvfg));
+    assert_eq!((g.pictures.len(), g.failures), (2, 0));
+    assert!(g.is_by(Generator::Xess) && g.pictures.is_empty());
+    assert_eq!(Arc::strong_count(&waits), 1, "a frame that waits has its own");
+    assert!(!g.is_by(Generator::Xess) && g.is_by(Generator::Dlss));
+}
+
+#[cfg(test)]
+#[test]
 fn the_engines_queue_waits_for_no_more_than_the_pictures_it_writes() {
     // As ever: for all the window's queue was given, or nothing where it was given nothing.
     assert_eq!([awaited(false, 3, 9, 9), awaited(false, 0, 0, 0)], [9, 0]);
@@ -750,4 +853,35 @@ fn the_engines_queue_waits_for_no_more_than_the_pictures_it_writes() {
     assert_eq!([awaited(true, 7, 9, 6), awaited(true, 7, 9, 7), awaited(true, 0, 9, 2)], [7, 0, 0]);
     // Never for a signal nobody gave yet.
     assert_eq!(awaited(true, 12, 9, 6), 9);
+}
+
+#[cfg(test)]
+#[test]
+fn pictures_nobody_takes_go_and_stay_longer_once_they_were_missed() {
+    let mut spare = Spare { frame: SPARE_FOR, ..Spare::default() };
+    assert!(!spare.idle(0) && !spare.idle(SPARE_FOR));
+    spare.frame += 1;
+    assert!(spare.idle(0) && !spare.idle(1));
+    // The first sets are no comeback.
+    spare.made();
+    assert_eq!(spare.soon, 0);
+    // Missed soon after: four times as long, then sixteen, and no more than that.
+    for (times, long) in [(1, 4), (2, 16), (2, 16)] {
+        spare.goes();
+        spare.frame += SOON_AGAIN - 1;
+        spare.made();
+        assert_eq!(spare.soon, times);
+        let now = spare.frame;
+        spare.frame += SPARE_FOR * long;
+        assert!(!spare.idle(now));
+        spare.frame += 1;
+        assert!(spare.idle(now));
+    }
+    // Several made in a row are one comeback; and a late one begins anew.
+    spare.made();
+    assert_eq!(spare.soon, 2);
+    spare.goes();
+    spare.frame += SOON_AGAIN;
+    spare.made();
+    assert_eq!(spare.soon, 0);
 }

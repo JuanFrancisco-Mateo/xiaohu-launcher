@@ -77,6 +77,28 @@ thread_local! {
     static INSIDE: RefCell<Vec<*const Queue>> = const { RefCell::new(Vec::new()) };
 }
 
+/// `XIAOHU_NATIVE_TASKS_END_LOCK=0` reverts to checking `ended` before locking the port (proven-fault fix, ON by default).
+/// Queue-end race fix (Me, GPL-3.0).
+fn end_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| end_lock_of(std::env::var("XIAOHU_NATIVE_TASKS_END_LOCK").ok().as_deref()))
+}
+
+fn end_lock_of(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].contains(&v.trim().to_ascii_lowercase().as_str()))
+}
+
+/// `XIAOHU_NATIVE_TASKS_END_WAKE=0` reverts to notifying ports after draining callbacks and skipping the done port when `wait` is false
+/// (proven-fault fix, ON by default).
+fn end_wake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| end_wake_of(std::env::var("XIAOHU_NATIVE_TASKS_END_WAKE").ok().as_deref()))
+}
+
+fn end_wake_of(value: Option<&str>) -> bool {
+    end_lock_of(value)
+}
+
 impl Queue {
     fn new(modes: [Mode; 2]) -> Arc<Queue> {
         let ports = modes.map(|mode| Port { mode, waiting: Mutex::default(), came: Condvar::new() });
@@ -100,9 +122,17 @@ impl Queue {
             Mode::Pool => on_the_pool(Box::new(move || queue.run(job))),
             Mode::AtOnce => self.run(job),
             // Nobody has to ask an ended queue any more.
-            Mode::Asked if ended => self.run(job),
+            Mode::Asked if !end_lock() && ended => self.run(job),
             Mode::Asked => {
-                lock(&port.waiting).jobs.push_back(job);
+                let mut waiting = lock(&port.waiting);
+                // (Looked at with the port held: [`end_queue`] says that it has ended before it takes out what waits, so what is put in here is
+                // still found.)
+                if end_lock() && self.ended() {
+                    drop(waiting);
+                    return self.run(job);
+                }
+                waiting.jobs.push_back(job);
+                drop(waiting);
                 port.came.notify_one();
             }
             Mode::InOrder => {
@@ -206,12 +236,26 @@ pub(super) extern "system" fn end_queue(
 ) -> HRESULT {
     let queue = named(queue);
     lock(&queue.life).ended = true;
-    for port in &queue.ports[..if wait { 2 } else { 1 }] {
-        while port.mode == Mode::Asked {
-            let Some(job) = lock(&port.waiting).jobs.pop_front() else { break };
-            queue.run(job);
+    if end_wake() {
+        for port in &queue.ports {
+            // Wake every waiter under the port lock before draining callbacks that might wait on them.
+            let _waiting = lock(&port.waiting);
+            port.came.notify_all();
         }
-        port.came.notify_all();
+        for (which, port) in queue.ports.iter().enumerate() {
+            while port.mode == Mode::Asked && (wait || which == WORK) {
+                let Some(job) = lock(&port.waiting).jobs.pop_front() else { break };
+                queue.run(job);
+            }
+        }
+    } else {
+        for port in &queue.ports[..if wait { 2 } else { 1 }] {
+            while port.mode == Mode::Asked {
+                let Some(job) = lock(&port.waiting).jobs.pop_front() else { break };
+                queue.run(job);
+            }
+            port.came.notify_all();
+        }
     }
     if wait {
         // (Those this thread is in cannot return before it does.)
@@ -602,5 +646,90 @@ pub(super) mod tests {
         until(|| ENDED.load(SeqCst) == 1);
         assert_eq!(end_queue(queue, true, std::ptr::null_mut(), None), S_OK);
         close_queue(queue);
+    }
+
+    #[test]
+    fn tasks_end_lock_switch_defaults_on() {
+        assert!(end_lock_of(None));
+        assert!(end_lock_of(Some("1")));
+        for off in ["0", "off", "false", "no"] {
+            assert!(!end_lock_of(Some(off)), "{off:?}");
+        }
+    }
+
+    /// Again and again a job comes while its queue ends: it is run all the same, or whoever ends the queue would wait for good.
+    #[test]
+    fn a_job_that_comes_while_its_queue_ends_is_run() {
+        const TIMES: usize = 20_000;
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (tell, told) = std::sync::mpsc::channel();
+        let count = ran.clone();
+        std::thread::spawn(move || {
+            let (give, given) = std::sync::mpsc::channel::<Arc<Queue>>();
+            let hands_in = std::thread::spawn(move || {
+                for queue in given {
+                    let count = count.clone();
+                    queue.hand_in(WORK, Box::new(move |_| _ = count.fetch_add(1, SeqCst)));
+                }
+            });
+            for _ in 0..TIMES {
+                let queue = Queue::new([Mode::Asked, Mode::Asked]);
+                give.send(queue.clone()).unwrap();
+                while lock(&queue.life).open == 0 && Arc::strong_count(&queue) > 1 {
+                    std::hint::spin_loop();
+                }
+                let queue = Arc::into_raw(queue);
+                assert_eq!(end_queue(queue, true, std::ptr::null_mut(), None), S_OK);
+                close_queue(queue);
+            }
+            drop(give);
+            hands_in.join().unwrap();
+            tell.send(()).unwrap();
+        });
+        told.recv_timeout(Duration::from_secs(60)).expect("a queue waits for a job that nobody runs");
+        assert_eq!(ran.load(SeqCst), TIMES);
+    }
+
+    #[test]
+    fn tasks_end_wake_switch_defaults_on() {
+        assert!(end_wake_of(None));
+        assert!(end_wake_of(Some("1")));
+        for off in ["0", "off", "false", "no"] {
+            assert!(!end_wake_of(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn end_queue_wakes_waiters_before_draining_and_on_done_port_without_wait() {
+        let queue = Queue::new([Mode::Asked, Mode::Asked]);
+        let raw = Arc::into_raw(queue.clone());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+        let raw_addr = raw as usize;
+        // Waiter blocks on DONE port with INFINITE timeout; must wake even when end_queue(wait=false) runs.
+        let waiter = std::thread::spawn(move || {
+            let q = raw_addr as *const Queue;
+            entered_tx.send(()).unwrap();
+            let got = next_of_queue(q, DONE as u32, INFINITE);
+            woke_tx.send(got).unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        // Queued WORK callback waits for the DONE waiter to wake; would deadlock if end_queue drained before notify_all.
+        let woke_rx = Arc::new(Mutex::new(woke_rx));
+        let waiter_woke = Arc::new(AtomicUsize::new(0));
+        let flag = waiter_woke.clone();
+        queue.hand_in(
+            WORK,
+            Box::new(move |_| {
+                if let Ok(false) = woke_rx.lock().unwrap().recv_timeout(Duration::from_secs(5)) {
+                    flag.store(1, SeqCst);
+                }
+            }),
+        );
+        assert_eq!(end_queue(raw, false, std::ptr::null_mut(), None), S_OK);
+        waiter.join().unwrap();
+        assert_eq!(waiter_woke.load(SeqCst), 1, "DONE waiter must wake before WORK callback drains");
+        close_queue(raw);
     }
 }

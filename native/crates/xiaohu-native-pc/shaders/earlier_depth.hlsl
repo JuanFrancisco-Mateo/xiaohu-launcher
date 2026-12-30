@@ -4,6 +4,9 @@
 // A shadow under a car lies on the road and has the road's movement, but goes with the car: by that movement it is drawn once more behind it. So where
 // the picture before does not fit by the road's movement, and does by that of what drives above the place, the place gets the latter.
 // Compiled: dxc -T cs_6_0 -E main -Fo earlier_depth.dxil earlier_depth.hlsl
+// By night road and shadow are some 15 and 5 of 255: less apart than what counts as not fitting by day. With NIGHT that is measured against how bright
+// the place is, down to a quarter, as mvfg.hlsl does with F_DARK (`night_shadows` in src/render/fsr_generated.rs; by native/tools/frame-shaders/build.ps1):
+//   dxc -T cs_6_0 -E main -D NIGHT=1 -Fo earlier_depth_night.dxil earlier_depth.hlsl
 cbuffer Frame : register(b0) {
     row_major float4x4 to_earlier;
     // What was drawn, the part of the movements' texture that is used, and what makes pixels of that of a movement.
@@ -69,7 +72,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (!still || shown.x == 0 || length(moved) < 2)
         return;
     float road = differs(uv, moved);
+#ifdef NIGHT
+    if (road < 0.05 * clamp(4 * max(light(picture, uv), light(before, uv + moved / float2(size))), 0.25, 1))
+#else
     if (road < 0.05)
+#endif
         return;
     // What drives is above its shadow: up to a fifth of the picture.
     for (int i = 1; i <= 20; i++) {

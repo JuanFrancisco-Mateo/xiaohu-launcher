@@ -32,10 +32,16 @@ const FROM_US: u32 = 6;
 const ADDRESS: u32 = FROM_US + 0x101;
 const ADDRESS_HIGH: u32 = ADDRESS + 1;
 const FIRST_GROUP_X: u32 = FROM_US + 0x104;
+const HALVES: u32 = FROM_US + 0x111;
 const QUAD_MASK: u32 = FROM_US + 0x109;
 const ZERO: u32 = FROM_US + 0x10a;
 const RAW_SHIFTS: u32 = FROM_US + 0x10b;
 const FRAMES: u32 = FROM_US + 0x10c;
+const CLOSER: u32 = FROM_US + 0x110;
+/// (Not 0x10e: `xiaohu-native-pack`, `bindings.rs`, says why.)
+const VOTE: u32 = FROM_US + 0x120;
+const PLANTS_NEAR: u32 = FROM_US + 0x10f;
+const STRANDS: u32 = FROM_US + 0x10d;
 /// The flag of a program with a table over the whole view heap ([`Bindings::heap_views`]).
 const HEAP_VIEWS: u32 = 0x100;
 /// Stands for "every entry of the table" where the data names an entry whose word is taken as a place in the view heap.
@@ -255,10 +261,15 @@ fn words(rows: &[[u32; 4]], packed: bool) -> Result<Vec<(u32, Source)>, String> 
         let source = match from {
             FROM_CONSTANTS => Source::Constant { slot: byte(slot, "a root parameter")?, dword },
             FROM_TABLE if dword == 0 => Source::Table { slot: byte(slot, "a table")?, packed },
+            HALVES => Source::Halves,
             ZERO => Source::Zero,
             QUAD_MASK => Source::QuadMask,
             RAW_SHIFTS => Source::RawShifts,
             FRAMES => Source::Frames,
+            CLOSER => Source::Closer,
+            PLANTS_NEAR => Source::PlantsNear,
+            VOTE => Source::Vote,
+            STRANDS => Source::Strands,
             FIRST_GROUP_X => Source::FirstGroupX,
             // (Counted in words of the table, a record has eight.)
             ADDRESS | ADDRESS_HIGH if dword % 8 == 0 => Source::Address { slot: byte(slot, "a table")?, entry: dword / 8, high: from == ADDRESS_HIGH },
@@ -441,7 +452,7 @@ pub(crate) mod tests {
     pub(crate) fn full() -> Data {
         Data {
             stage: PIXEL,
-            words: vec![[0, 1, 0, 5], [3, 2, TABLE, 0], [4, 0, ZERO, 0], [5, 0, QUAD_MASK, 0], [6, 0, RAW_SHIFTS, 0], [9, 0, FIRST_GROUP_X, 0], [10, 0, FROM_US + 0x77, 0], [11, 0, FRAMES, 0]],
+            words: vec![[0, 1, 0, 5], [3, 2, TABLE, 0], [4, 0, ZERO, 0], [5, 0, QUAD_MASK, 0], [6, 0, RAW_SHIFTS, 0], [7, 0, PLANTS_NEAR, 0], [8, 0, VOTE, 0], [9, 0, FIRST_GROUP_X, 0], [10, 0, FROM_US + 0x77, 0], [11, 0, FRAMES, 0], [1, 0, CLOSER, 0], [12, 0, STRANDS, 0]],
             static_samplers: vec![[0x15, 1, 2, 3, 0.5f32.to_bits(), 1, 1, 0, 0, 16f32.to_bits()]],
             roots: [vec![128, 129, 6], vec![255, 129, 3, 128, 252], vec![7]],
             halves: vec![[2, 24], [1, 8], [2, 24]],
@@ -459,6 +470,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_word_for_every_other_point_is_read() {
+        let mut data = full();
+        data.words.push([14, 0, HALVES, 0]);
+        let words = data.read().unwrap().words;
+        assert_eq!(words.last(), Some(&(14, Source::Halves)));
+    }
+
+    #[test]
     fn a_program_with_everything_is_read_in_the_plans_terms() {
         let b = full().read().unwrap();
         assert_eq!(b.stage, Stage::Pixel);
@@ -470,12 +489,16 @@ pub(crate) mod tests {
                 (4, Source::Zero),
                 (5, Source::QuadMask),
                 (6, Source::RawShifts),
+                (7, Source::PlantsNear),
+                (8, Source::Vote),
                 (9, Source::FirstGroupX),
                 (10, Source::Other(0x77)),
                 (11, Source::Frames),
+                (1, Source::Closer),
+                (12, Source::Strands),
             ]
         );
-        assert_eq!(b.word_count(), 12);
+        assert_eq!(b.word_count(), 16);
         assert_eq!((b.static_samplers[0].filter, b.static_samplers[0].address, b.static_samplers[0].lod_bias, b.static_samplers[0].max_lod), (0x15, [1, 2, 3], 0.5, 16.0));
         // The title's own root views stay, what came out of a table and the shared views do not stand among them.
         assert_eq!((&b.root_cbvs[..], &b.root_srvs[..], &b.root_uavs[..], b.system), (&[6u8][..], &[3u8][..], &[7u8][..], true));

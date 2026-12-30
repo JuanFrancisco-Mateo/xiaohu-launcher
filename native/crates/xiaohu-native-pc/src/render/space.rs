@@ -76,10 +76,50 @@ const HEAP: u64 = 1 << 20;
 const HEAP_ELSEWHERE: u64 = 4 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
+/// Pacing interval between freeing empty GPU heaps (`XIAOHU_NATIVE_SPACE_PACED_FREE=1`, off by default):
+/// Windows takes ~0.25 ms/MiB to release heaps and blocks card-memory operations meanwhile; freeing one at a time
+/// with a short pause avoids long hitches after fast driving when dozens of heaps empty at once.
+const PACED_FREE_BETWEEN: std::time::Duration = std::time::Duration::from_millis(4);
+
+fn paced_free() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_SPACE_PACED_FREE");
+        if on {
+            tracing::info!("PC renderer: empty GPU heaps are released one at a time (XIAOHU_NATIVE_SPACE_PACED_FREE=1)");
+        }
+        on
+    })
+}
+
+fn past_limit(paced: bool) -> usize {
+    if paced { 1 } else { usize::MAX }
+}
+
+#[cfg(test)]
+mod paced_free_tests {
+    use super::{paced_free, past_limit};
+
+    #[test]
+    fn paced_free_is_off_by_default_and_caps_drain_to_one() {
+        if std::env::var_os("XIAOHU_NATIVE_SPACE_PACED_FREE").is_none() {
+            assert!(!paced_free());
+        }
+        assert_eq!(past_limit(false), usize::MAX);
+        assert_eq!(past_limit(true), 1);
+    }
+}
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
 /// ... and up to 48 MiB of empty heaps stay for reuse.
 const SPARE: u64 = 48 << 20;
+/// With [`LARGER`] both are so many times as large.
+const TIMES: usize = 3;
+/// From so much free memory of the card's on they may be, and until there is so much less.
+const PLENTY: u64 = 2 << 30;
+const LESS: u64 = 512 << 20;
+/// The reserve is larger just now ([`look_at_reserve`]).
+static LARGER: AtomicBool = AtomicBool::new(false);
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
@@ -96,6 +136,8 @@ const BLOCK: u16 = NAMED - 1;
 pub(crate) const SHORT: u64 = 0x7fff_0000;
 /// `MEM_TOP_DOWN`: from the highest free addresses on (low ones are what the title gets for its own 32-bit requests).
 const MEM_TOP_DOWN: u32 = 0x10_0000;
+/// `MEM_WRITE_WATCH`: asks Windows to track 4 KiB pages written by the processor.
+const WRITE_WATCH: VIRTUAL_ALLOCATION_TYPE = VIRTUAL_ALLOCATION_TYPE(0x0020_0000);
 /// We leave alone what lies below this.
 const LOWEST: u64 = 256 << 20;
 /// How much of them we ask for, the first that is to be had.
@@ -109,6 +151,16 @@ const AT_ONCE: usize = 512;
 /// Frames after which a second address nobody asks for goes to others ([`Space::seconds_go`]). Whoever has one from a list or a table asks again long
 /// before that.
 const UNASKED: u32 = 600;
+/// The same where they are nearly out ([`Space::seconds_scarce`]). Of these frames no more than four or so go by while a list is open or on its way.
+const UNASKED_SOON: u32 = 200;
+
+/// `XIAOHU_NATIVE_PC_SECONDS_HURRY=1` (off by itself until a run has shown it): with less than an eighth of the second addresses left they are looked at four
+/// times as often, and go after [`UNASKED_SOON`] frames. By frames alone a slow PC is worst off: a drive at 20 frames a second asked for 12,212 in a minute,
+/// and 600 frames are half of that minute.
+fn hurries() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_SECONDS_HURRY"))
+}
 
 /// With fewer second addresses left than this they are taken back; none: a quarter of them. (For a run that has to show it: with a million it is at once.)
 fn few_seconds() -> Option<u64> {
@@ -157,10 +209,39 @@ struct Heap {
     cpu: usize,
 }
 
-/// How large the heaps are whose granules are dealt out: `XIAOHU_NATIVE_PC_RENDER_BUFFER_HEAP=1` or `4` (MiB), or what fits the system. `maker` is the
+/// `XIAOHU_NATIVE_FULLEST_HEAP_FIRST=1` (off by default): pack new buffer granules into the fullest partially-used heap
+/// so emptier heaps drain and can be returned on tight-VRAM cards.
+fn fullest_heap_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_FULLEST_HEAP_FIRST"))
+}
+
+/// Pure selection helper for testing [`Backing::take_tile`] without D3D12 heaps.
+#[cfg(test)]
+fn pick_tile_from(used_and_cap: &[(u32, usize)], free: &mut BTreeSet<(u32, u32)>, fullest: bool) -> Option<(u32, u32)> {
+    if fullest {
+        let best = used_and_cap
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(used, cap))| cap > 0 && (used as usize) < cap)
+            .max_by_key(|&(n, &(used, _))| (used, std::cmp::Reverse(n)))
+            .map(|(n, _)| n as u32);
+        if let Some(n) = best
+            && let Some(&tile) = free.range((n, 0)..(n + 1, 0)).next()
+        {
+            free.remove(&tile);
+            return Some(tile);
+        }
+    }
+    free.pop_first()
+}
+
+/// How large the heaps are whose granules are dealt out: `XIAOHU_NATIVE_PC_RENDER_BUFFER_HEAP=0.5` (a trial), `1` or `4` (MiB), or what fits the system. `maker` is the
 /// card's, if it is known.
 fn dealt_from(maker: Option<u32>, said: Option<&str>) -> u64 {
     match said.map(str::trim) {
+        // (Twice as many heaps for Windows to look after, and fewer holes: [`empty_halves`] says how many before anybody tries.)
+        Some("0.5") => 512 << 10,
         Some("1") => 1 << 20,
         Some("4") => 4 << 20,
         _ if maker.is_some_and(|m| m != super::driver_profile::NVIDIA) => HEAP_ELSEWHERE,
@@ -168,9 +249,53 @@ fn dealt_from(maker: Option<u32>, said: Option<&str>) -> u64 {
     }
 }
 
+/// Bytes of the halves with nothing in them, of heaps of `each` bytes that something lies in: heaps half as large would not take them. `free`: the tiles
+/// nobody has, by heap and number.
+fn empty_halves(free: &BTreeSet<(u32, u32)>, each: u64) -> u64 {
+    let half = (each / GRANULE / 2) as u32;
+    let free: Vec<(u32, u32)> = free.iter().copied().collect();
+    let of_a_heap = |tiles: &[(u32, u32)]| [0, 1].into_iter().filter(|&n| tiles.iter().filter(|t| t.1 / half == n).count() == half as usize).count() as u64;
+    let halves: u64 = free.chunk_by(|a, b| a.0 == b.0).filter(|tiles| tiles.len() < 2 * half as usize).map(of_a_heap).sum();
+    halves * u64::from(half) * GRANULE
+}
+
+/// `XIAOHU_NATIVE_PC_LARGE_RESERVE=1` (off until it is measured): where the card has much memory free, more heaps are made ahead of need and more empty ones stay.
+/// In five players' logs 400 to 1,100 heaps were made at once in a session, by whoever loaded or drew and with the books locked, up to a millisecond or two each.
+/// (Whose idea it is: CREDITS.md. There it goes by the size of the card, here by what is free.)
+fn wants_large_reserve() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_LARGE_RESERVE"))
+}
+
+/// Whether it may be larger. `was`: it is; `memory`: what we have of the card's and what we may have.
+fn may_be_larger(was: bool, memory: Option<[u64; 2]>) -> bool {
+    memory.is_some_and(|[used, room]| room.saturating_sub(used) >= if was { PLENTY - LESS } else { PLENTY })
+}
+
+/// Looks once in a while whether it may. (Where the rooms are to be small nothing is larger: what is made ahead would go back at once.)
+fn look_at_reserve(frame: u64) {
+    if frame.is_multiple_of(64) && wants_large_reserve() {
+        let was = LARGER.load(Relaxed);
+        let is = !small_rooms() && !card::short() && may_be_larger(was, card::memory_used());
+        if is != was {
+            LARGER.store(is, Relaxed);
+            tracing::debug!("space: the reserve of heaps for buffers is {}", if is { "larger" } else { "as large as ever" });
+        }
+    }
+}
+
+/// [`LOW`] and [`SPARE`] as they are just now.
+fn reserve(larger: bool) -> (usize, u64) {
+    if larger { (LOW * TIMES, SPARE * TIMES as u64) } else { (LOW, SPARE) }
+}
+
+fn low() -> usize {
+    reserve(LARGER.load(Relaxed)).0
+}
+
 /// Empty heaps of `each` bytes above the reserve, regardless of their age.
 fn excess_heaps(empty: usize, each: u64) -> usize {
-    empty.saturating_sub((SPARE / each) as usize)
+    empty.saturating_sub((reserve(LARGER.load(Relaxed)).1 / each) as usize)
 }
 
 /// Empty heaps that stay in any case where what is free in the others counts, too.
@@ -555,6 +680,9 @@ pub(crate) struct Counts {
     /// Granules with a second address now, and constants that got none.
     pub(crate) second: AtomicU64,
     pub(crate) no_second: AtomicU64,
+    /// The longest row of granules that got none, and how many were free at the last such time, in rows too short for it: with many free it was their order.
+    pub(crate) second_refused: AtomicU64,
+    pub(crate) second_free_then: AtomicU64,
     /// Those that went to others because nobody asked for them any more.
     pub(crate) second_back: AtomicU64,
     /// The longest that taking them back held up the end of a frame (microseconds).
@@ -684,6 +812,27 @@ impl Backing {
         *all = (all.0.min(from), all.1.max(to));
     }
 
+    /// Takes a free tile: when `fullest` (`XIAOHU_NATIVE_FULLEST_HEAP_FIRST=1`), from the fullest partially-used heap
+    /// (lowest index on tie) so emptier heaps drain and return to the card; otherwise the first free tile as before.
+    fn take_tile(&mut self, fullest: bool) -> Option<(u32, u32)> {
+        if fullest {
+            let best = self
+                .heaps
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| !t.shows.is_empty() && (t.used as usize) < t.shows.len() && t.heap.is_some())
+                .max_by_key(|&(n, t)| (t.used, std::cmp::Reverse(n)))
+                .map(|(n, _)| n as u32);
+            if let Some(n) = best
+                && let Some(&tile) = self.free.range((n, 0)..(n + 1, 0)).next()
+            {
+                self.free.remove(&tile);
+                return Some(tile);
+            }
+        }
+        self.free.pop_first()
+    }
+
     /// One holder less in `frame`.
     fn let_go(&mut self, g: u64, frame: u64) {
         let Some(held) = self.held.get_mut(&g) else { return };
@@ -782,7 +931,7 @@ impl Space {
         let maker = if cfg!(test) { None } else { card::maker() };
         let dealt = dealt_from(maker, std::env::var("XIAOHU_NATIVE_PC_RENDER_BUFFER_HEAP").ok().as_deref());
         if dealt != HEAP {
-            tracing::info!("PC renderer: the buffers' memory comes in heaps of {} MiB", dealt >> 20);
+            tracing::info!("PC renderer: the buffers' memory comes in heaps of {} KiB", dealt >> 10);
         }
         Ok(Space {
             second_from: second.as_ref().map_or(0, |s| s.from),
@@ -1634,6 +1783,7 @@ impl Space {
     /// A frame ended: memory nobody has held for [`FRAMES`] of them is free for others.
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        look_at_reserve(now);
         let mut b = self.lock();
         while let Some(g) = b.over(now) {
             self.set_copied(&mut b, g, false);
@@ -1660,13 +1810,13 @@ impl Space {
         }
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let to_do = b.free.len() < low() || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
                 self.called.notify_one();
             }
         } else {
-            let gone = self.past(&mut b);
+            let gone = self.past(&mut b, usize::MAX);
             drop(b);
             self.let_heaps_go(gone);
         }
@@ -1687,10 +1837,11 @@ impl Space {
 
     /// One round of that; `wait`: until there is something to do. Whether there was.
     fn round(&self, wait: bool) -> Result<bool, String> {
+        let paced = paced_free();
         let (gone, more) = {
             let mut b = self.lock();
             loop {
-                let (gone, more) = (self.past(&mut b), b.free.len() < LOW);
+                let (gone, more) = (self.past(&mut b, past_limit(paced)), b.free.len() < low());
                 if more || !gone.is_empty() {
                     break (gone, more);
                 }
@@ -1700,7 +1851,11 @@ impl Space {
                 b = self.called.wait(b).unwrap_or_else(|e| e.into_inner());
             }
         };
+        let rests = paced && wait && !more && !gone.is_empty();
         self.let_heaps_go(gone);
+        if rests {
+            std::thread::sleep(PACED_FREE_BETWEEN);
+        }
         if more {
             let heap = promise::again_in_words(|| self.heap_to_deal(), || ())?;
             self.counts.ahead.fetch_add(1, Relaxed);
@@ -1709,13 +1864,13 @@ impl Space {
         Ok(true)
     }
 
-    /// Heaps nothing leads to any more, out of the books.
-    fn past(&self, b: &mut Backing) -> Vec<Heap> {
+    /// Heaps nothing leads to any more, out of the books: at most `most` of them.
+    fn past(&self, b: &mut Backing, most: usize) -> Vec<Heap> {
         if b.gone.is_empty() {
             return Vec::new();
         }
         let done = self.mapper.done();
-        let count = b.gone.iter().take_while(|(sent, _)| *sent <= done).count();
+        let count = b.gone.iter().take(most).take_while(|(sent, _)| *sent <= done).count();
         b.gone.drain(..count).map(|(_, h)| h).collect()
     }
 
@@ -1847,8 +2002,8 @@ impl Space {
             if self.granule(g) == 0 {
                 // (A mapping that failed half way left a place without a window: it is used now.)
                 if !b.places.contains_key(&g) {
-                    // (The first ones first: the heaps behind them run empty.)
-                    let tile = b.free.pop_first().ok_or("no tile")?;
+                    // (With `XIAOHU_NATIVE_FULLEST_HEAP_FIRST=1`: fullest heap first so emptier heaps drain.)
+                    let tile = b.take_tile(fullest_heap_first()).ok_or("no tile")?;
                     b.heaps[tile.0 as usize].used += 1;
                     b.places.insert(g, tile);
                 }
@@ -1870,7 +2025,7 @@ impl Space {
             }
         }
         self.map(b, runs.0)?;
-        if b.free.len() < LOW && self.worker.load(Acquire) {
+        if b.free.len() < low() && self.worker.load(Acquire) {
             self.called.notify_one();
         }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);
@@ -1957,13 +2112,44 @@ impl Space {
         // (The tile both kinds share is of the second.)
         let card = (read / GRANULE).min(tiles);
         let own = tiles - card;
-        let (heaps, on_card) = self.in_a_row(card * GRANULE, own * GRANULE)?;
+        let watch_off: Option<&'static str> = if !super::cached::lasting_watch_on() {
+            Some("off by default (XIAOHU_NATIVE_CACHED_LASTING_WATCH=1 turns it on)")
+        } else if crate::panels::on_wine() {
+            Some("off under Wine")
+        } else if super::cached::checked() {
+            Some("off with XIAOHU_NATIVE_PC_RENDER_CACHED_CHECK=1")
+        } else if super::cached::lasting_diff_mode() != 0 {
+            Some("off with XIAOHU_NATIVE_CACHED_LASTING_DIFF")
+        } else if card == 0 {
+            Some("whole arena in ordinary memory")
+        } else {
+            None
+        };
+        let (heaps, on_card, watched_why) = self.in_a_row(card * GRANULE, own * GRANULE, watch_off.is_none())?;
         let cpu = heaps[0].1.cpu;
         // (All of it the card's: nothing is left that would need a copy there.)
         let (card, own) = if on_card == tiles * GRANULE { (tiles, 0) } else { (card, own) };
         let copy = (own != 0).then(|| self.heap(own * GRANULE)).transpose()?;
-        // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
-        let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
+        // (A new heap is to be nought, but now and then the driver gives one with what lay in another of this process's before. The copy goes to the card
+        // in whole lines, with what the engine said nothing of.)
+        if zero_copy_heap_on()
+            && let Some(c) = &copy
+        {
+            // SAFETY: the new heap's mapping, which is as long as that; nobody else knows it yet.
+            unsafe { zero_copy_heap(c.cpu, (own * GRANULE) as usize) };
+        }
+        let want_watch = watch_off.is_none() && watched_why.is_none();
+        // SAFETY: two mappings that stay (below), on 64 KiB each; the copy is nought, and the engine's own is what it is from the start.
+        let cached = copy.as_ref().map(|c| unsafe { Cached::new_with_watch(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize, want_watch) });
+        if let Some(c) = &cached {
+            let mib = (own * GRANULE) >> 20;
+            if c.write_watch_active() {
+                tracing::info!("PC renderer: lasting data uses MEM_WRITE_WATCH ({mib} MiB; XIAOHU_NATIVE_CACHED_LASTING_WATCH=1)");
+            } else {
+                let why = watch_off.or(watched_why).unwrap_or("ResetWriteWatch failed");
+                tracing::info!("PC renderer: lasting data copied whole ({mib} MiB; {why})");
+            }
+        }
         let first = b.heaps.len() as u32;
         b.heaps.extend(heaps.into_iter().map(|(_, h)| Tiles::whole(h)));
         let second = b.heaps.len() as u32;
@@ -2101,6 +2287,14 @@ impl Space {
         all - taken < few_seconds().unwrap_or(all / 4)
     }
 
+    /// They are nearly out, and somebody wants that looked after ([`hurries`]).
+    pub(crate) fn seconds_scarce(&self) -> bool {
+        hurries() && {
+            let (taken, all) = self.seconds();
+            all - taken < all / 8
+        }
+    }
+
     /// In which frame the second address of these granules in a row was asked for last. (Of a granule alone its own word knows better than the books, which
     /// have `asked`.)
     fn asked_last(&self, (g, count): (u64, u32), asked: u32) -> u32 {
@@ -2122,6 +2316,10 @@ impl Space {
     /// Second addresses nobody has asked for in [`UNASKED`] frames go to others, [`AT_ONCE`] rows at the most, and first those left alone for longest. (A granule keeps its own as long as it has memory, and a long drive names
     /// far more granules than a frame needs.) `named`: those that views show at the moment, by [`Self::second_at`], which nobody asks for again. How many went.
     pub(crate) fn seconds_go(&self, named: &[bool]) -> u64 {
+        self.seconds_go_after(named, if self.seconds_scarce() { UNASKED_SOON } else { UNASKED })
+    }
+
+    fn seconds_go_after(&self, named: &[bool], unasked: u32) -> u64 {
         let now = self.frame.load(Relaxed) as u32;
         let alone_for = |asked: u32| (now.wrapping_sub(asked) as i32).max(0) as u32;
         let mut b = self.lock();
@@ -2130,7 +2328,7 @@ impl Space {
         let mut rows: Vec<(u32, (u64, u32))> = Vec::new();
         for (&row, &(n, asked)) in &second.of {
             let long = alone_for(self.asked_last(row, asked));
-            if long >= UNASKED as u32 && !shows(n, row.1) && !second.lasting.contains(&row) {
+            if long >= unasked && !shows(n, row.1) && !second.lasting.contains(&row) {
                 rows.push((long, row));
             }
         }
@@ -2146,7 +2344,7 @@ impl Space {
                 let a = &p.second[(g % PER) as usize];
                 let has = a.load(Acquire);
                 let asked = (has >> 32) as u32;
-                if has != 0 && alone_for(asked) < UNASKED as u32 {
+                if has != 0 && alone_for(asked) < unasked {
                     // (So that it is not looked at again the next time.)
                     if let Some(row) = second.of.get_mut(&(g, count)) {
                         row.1 = asked;
@@ -2220,7 +2418,12 @@ impl Space {
         }
         self.window(window).ok()?;
         // (Below the granules there are.)
-        let n = second.free.take(count.into())? as u32;
+        let Some(n) = second.free.take(count.into()) else {
+            self.counts.second_refused.fetch_max(count.into(), Relaxed);
+            self.counts.second_free_then.store(second.free.left(), Relaxed);
+            return None;
+        };
+        let n = n as u32;
         let (mut runs, mut stale) = (Vec::new(), Vec::new());
         for (k, g) in (first..first + u64::from(count)).enumerate() {
             second.at.entry(g).or_default().push((n + k as u32, (first, count)));
@@ -2253,10 +2456,10 @@ impl Space {
     /// versions no pair of thirteen lay so: 2 to 4 frames a second less, all the while the game ran.) (Windows gives them rising addresses, and Linux falling ones: there it is the next try's memory of the card
     /// that lies before this one's other.) Else ordinary memory for all of it: slower for the card, and right. Where it is not right
     /// ([`super::alike::ordinary_is_wrong`]), the card's for all of it: much slower for the processor. And how much from its beginning on is the card's.
-    fn in_a_row(&self, card: u64, own: u64) -> Result<(Vec<(u64, Heap)>, u64), String> {
+    fn in_a_row(&self, card: u64, own: u64, want_watch: bool) -> Result<(Vec<(u64, Heap)>, u64, Option<&'static str>), String> {
         let ordinary = cvv::ORDINARY;
         if own == 0 {
-            return Ok((vec![(card, self.heap(card)?)], if self.copies { 0 } else { card }));
+            return Ok((vec![(card, self.heap(card)?)], if self.copies { 0 } else { card }, None));
         }
         if card != 0 && !self.copies {
             // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
@@ -2271,17 +2474,33 @@ impl Space {
             let most = card::radeon().and_then(|_| card::memory_used()).map_or(TRIED, |[_, room]| TRIED.min(room / 4).max(card + own));
             while cards.len() < 64 && (cards.len() as u64 + 1) * (card + own) <= most {
                 let free = Holes::new();
+                // (`XIAOHU_NATIVE_ARENA_PLACEHOLDER=1`: keep addresses for both halves so nothing lands between them.)
+                let kept = if arena_placeholder() { Kept::new(card as usize, own as usize) } else { None };
                 let first = self.heap(card)?;
-                let fits = ordinary_at(first.cpu + card as usize, own as usize);
+                let fits = match kept.map(|k| k.taken(first.cpu, want_watch)).unwrap_or(OrdinaryAt::Busy) {
+                    OrdinaryAt::Busy => ordinary_at(first.cpu + card as usize, own as usize, want_watch),
+                    got => got,
+                };
                 (holes, filled) = (holes + free.0.len(), filled + free.filled());
                 drop(free);
-                if fits {
-                    says(cards.len() + 1, holes, filled);
-                    // (It counts with the heaps, as the block that is one does.)
-                    let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
-                    self.counts.heaps_most.fetch_max(now, Relaxed);
-                    given_back(cards.len());
-                    return Ok((vec![(card, first)], card));
+                match fits {
+                    OrdinaryAt::Watched => {
+                        says(cards.len() + 1, holes, filled);
+                        // (It counts with the heaps, as the block that is one does.)
+                        let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
+                        self.counts.heaps_most.fetch_max(now, Relaxed);
+                        given_back(cards.len());
+                        return Ok((vec![(card, first)], card, None));
+                    }
+                    OrdinaryAt::Plain => {
+                        says(cards.len() + 1, holes, filled);
+                        // (It counts with the heaps, as the block that is one does.)
+                        let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
+                        self.counts.heaps_most.fetch_max(now, Relaxed);
+                        given_back(cards.len());
+                        return Ok((vec![(card, first)], card, want_watch.then_some("MEM_WRITE_WATCH unavailable")));
+                    }
+                    OrdinaryAt::Busy => {}
                 }
                 cards.push(first);
                 others.push(self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
@@ -2289,7 +2508,7 @@ impl Space {
                 if let Some((a, b)) = one_after_the_other(&at(&cards), &at(&others), card as usize) {
                     says(cards.len(), holes, filled);
                     given_back(cards.len() - 1);
-                    return Ok((vec![(card, cards.swap_remove(a)), (own, others.swap_remove(b))], card));
+                    return Ok((vec![(card, cards.swap_remove(a)), (own, others.swap_remove(b))], card, Some("ordinary memory came from a heap")));
                 }
             }
             says(cards.len(), holes, filled);
@@ -2298,27 +2517,28 @@ impl Space {
             given_back(cards.len());
             drop((cards, others));
             if super::alike::ordinary_is_wrong(&self.device) {
-                return Ok((vec![(card + own, self.heap(card + own)?)], card + own));
+                return Ok((vec![(card + own, self.heap(card + own)?)], card + own, None));
             }
         }
         if card != 0
             && self.window
-            && let Some(first) = self.in_window(card, own)
+            && let Some((first, watched)) = self.in_window(card, own, want_watch)
         {
-            return Ok((vec![(card, first)], card));
+            let why = (!watched).then_some("MEM_WRITE_WATCH unavailable");
+            return Ok((vec![(card, first)], card, why));
         }
-        Ok((vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)], 0))
+        Ok((vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)], 0, Some("ordinary memory came from a heap")))
     }
 
     /// Without Resizable BAR: memory of the card's in the little that NVIDIA's driver shows the processor, with ordinary memory behind it. `None`: there is no
     /// room, or no such place, and all of it is ordinary memory as before.
-    fn in_window(&self, card: u64, own: u64) -> Option<Heap> {
+    fn in_window(&self, card: u64, own: u64, want_watch: bool) -> Option<(Heap, bool)> {
         const TRIES: usize = 8;
         let (all, before) = cvv::window(&self.device, card)
             .inspect_err(|why| tracing::info!("PC renderer: the frames' data: none of it in what the driver shows of the card's memory: {why}"))
             .ok()?;
         // (There is room for one at a time. So each goes before the next is made, and something small keeps its place, or the next would come there again.)
-        let (mut kept, mut found, mut last) = (Vec::new(), None, 0);
+        let (mut kept, mut found, mut watched, mut last) = (Vec::new(), None, false, 0);
         for _ in 0..TRIES {
             let free = Holes::new();
             let first = match self.heap_of(card, UPLOAD, D3D12_HEAP_FLAG_NONE) {
@@ -2328,12 +2548,13 @@ impl Space {
                     break;
                 }
             };
-            let fits = ordinary_at(first.cpu + card as usize, own as usize);
+            let fits = ordinary_at(first.cpu + card as usize, own as usize, want_watch);
             drop(free);
-            if fits {
+            if fits != OrdinaryAt::Busy {
                 // (It counts with the heaps, as the block that is one does.)
                 let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
                 self.counts.heaps_most.fetch_max(now, Relaxed);
+                watched = fits == OrdinaryAt::Watched;
                 found = Some(first);
                 break;
             }
@@ -2380,7 +2601,7 @@ impl Space {
             // (The card now reads what the processor wrote in place, so the crawling guard watches it too.)
             super::crawl::chosen(true);
         }
-        found
+        found.map(|first| (first, watched))
     }
 
     /// Memory the processor writes in place: the card's, or where that cannot be, ordinary memory that the card reads over the bus.
@@ -2544,15 +2765,16 @@ impl Space {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let mib = |v: &AtomicU64| v.load(Relaxed) >> 20;
-        let (for_good, (dealt, empty, half)) = {
+        let (for_good, (dealt, empty, half), halves) = {
             let b = self.lock();
             let of = b.heaps.iter().filter(|t| t.heap.is_some() && !t.shows.is_empty());
             let heaps = of.fold((0, 0, 0), |(n, empty, half), t| {
                 let used = u64::from(t.used) * GRANULE;
-                (n + (self.dealt >> 20), empty + u64::from(used == 0), half + u64::from(used != 0 && used < self.dealt / 2))
+                (n + self.dealt, empty + u64::from(used == 0), half + u64::from(used != 0 && used < self.dealt / 2))
             });
-            (b.meant.values().filter(|m| m.named.is_some()).count(), heaps)
+            (b.meant.values().filter(|m| m.named.is_some()).count(), heaps, empty_halves(&b.free, self.dealt) >> 20)
         };
+        let dealt = dealt >> 20;
         format!(
             "space: {} MiB behind addresses, {} MiB in heaps ({dealt} of them dealt out in pieces: {empty} heaps empty, {half} not half full; {} made ahead, {} \
              when needed at once; at most {}; {} went back; {} mappings, {} ms, {} granules over a seam), {} writes with {} MiB, {} outside; title memory shown in place: {} blocks, {} MiB, {} opened by their address, {} refused; {} granules of it got the card's instead, {} are named by addresses alone, {} buffers of the card's lay there with others",
@@ -2576,7 +2798,7 @@ impl Space {
             for_good,
             c.with_others.load(Relaxed)
         ) + &format!(
-            "; {} granules with a second address, {} constants without one, {} granules in windows for texels of 12 bytes",
+            "; {halves} MiB of the holes are halves of heaps with nothing in them; {} granules with a second address, {} constants without one, {} granules in windows for texels of 12 bytes",
             c.second.load(Relaxed),
             c.no_second.load(Relaxed),
             c.earlier.load(Relaxed)
@@ -2597,15 +2819,106 @@ fn landed_in_window(before: u64, after: u64, card: u64) -> bool {
     before.saturating_sub(after) >= card / 2
 }
 
-/// Ordinary memory of nought at this very address, for good. `false`: something lies there.
-fn ordinary_at(at: usize, bytes: usize) -> bool {
-    // SAFETY: new memory where there is none, or nothing happens. What came elsewhere (the address was rounded) goes back at once.
-    unsafe {
-        let got = VirtualAlloc(Some(at as *const _), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if !got.is_null() && got as usize != at {
-            let _ = VirtualFree(got, 0, MEM_RELEASE);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OrdinaryAt {
+    /// Something already occupies the requested address.
+    Busy,
+    /// Mapped at the requested address without `MEM_WRITE_WATCH`.
+    Plain,
+    /// Mapped at the requested address with `MEM_WRITE_WATCH`.
+    Watched,
+}
+
+/// `XIAOHU_NATIVE_ARENA_PLACEHOLDER=1` (off by default): reserves adjacent placeholder addresses
+/// before creating the frame arena's card heap so nothing can land between the card heap and its
+/// ordinary-memory tail (found by others: native/NOTICE.md).
+fn arena_placeholder_for(said: Option<&str>) -> bool {
+    said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn arena_placeholder() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = arena_placeholder_for(std::env::var("XIAOHU_NATIVE_ARENA_PLACEHOLDER").ok().as_deref());
+        if on {
+            tracing::info!("PC renderer: frame arena uses placeholder VA reservation (XIAOHU_NATIVE_ARENA_PLACEHOLDER=1)");
         }
-        got as usize == at
+        on
+    })
+}
+
+/// Addresses for memory of the card's and ordinary memory right after it. The first are free, for
+/// the driver to find; nobody gets the second.
+struct Kept {
+    at: usize,
+    first: usize,
+    second: usize,
+}
+
+impl Kept {
+    /// `None`: Windows has no such addresses, or cannot keep any in two pieces.
+    fn new(first: usize, second: usize) -> Option<Self> {
+        // SAFETY: a new placeholder reservation, split in two; the first piece is released.
+        unsafe {
+            let at = VirtualAlloc2(None, None, first + second, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None);
+            if at.is_null() {
+                return None;
+            }
+            if VirtualFree(at, first, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0)).is_err() {
+                let _ = VirtualFree(at, 0, MEM_RELEASE);
+                return None;
+            }
+            let kept = Self { at: at as usize, first, second };
+            VirtualFree(at, 0, MEM_RELEASE).is_ok().then_some(kept)
+        }
+    }
+
+    /// Commits ordinary memory in the kept second half if the driver mapped the card heap at `self.at`.
+    fn taken(self, by: usize, watch: bool) -> OrdinaryAt {
+        if by != self.at {
+            return OrdinaryAt::Busy;
+        }
+        let at = (self.at + self.first) as *const _;
+        // SAFETY: replaces our own placeholder reservation with committed read-write memory.
+        if watch && !unsafe { VirtualAlloc2(None, Some(at), self.second, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | WRITE_WATCH, PAGE_READWRITE.0, None) }.is_null() {
+            std::mem::forget(self);
+            return OrdinaryAt::Watched;
+        }
+        if !unsafe { VirtualAlloc2(None, Some(at), self.second, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None) }.is_null() {
+            std::mem::forget(self);
+            return OrdinaryAt::Plain;
+        }
+        OrdinaryAt::Busy
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        // SAFETY: our own placeholder reservation, with nothing committed in it.
+        let _ = unsafe { VirtualFree((self.at + self.first) as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+/// Ordinary memory of nought at this very address, for good.
+/// When `watch` is true, asks for `MEM_WRITE_WATCH` first and falls back to plain memory if the flag is refused while the address is free.
+fn ordinary_at(at: usize, bytes: usize, watch: bool) -> OrdinaryAt {
+    let take = |flags| {
+        // SAFETY: new memory where there is none, or nothing happens. What came elsewhere (the address was rounded) goes back at once.
+        unsafe {
+            let got = VirtualAlloc(Some(at as *const _), bytes, flags, PAGE_READWRITE);
+            if !got.is_null() && got as usize != at {
+                let _ = VirtualFree(got, 0, MEM_RELEASE);
+            }
+            got as usize == at
+        }
+    };
+    if watch && take(MEM_RESERVE | MEM_COMMIT | WRITE_WATCH) {
+        return OrdinaryAt::Watched;
+    }
+    if take(MEM_RESERVE | MEM_COMMIT) {
+        OrdinaryAt::Plain
+    } else {
+        OrdinaryAt::Busy
     }
 }
 
@@ -2689,7 +3002,7 @@ mod tests {
         let one = *holes.0.iter().find(|at| free_at(**at) == Holes::EACH).expect("a free one, no longer than it is to be");
         // Ordinary memory goes there like anywhere, and is seen.
         let before = holes.filled();
-        assert!(ordinary_at(one, 0xfd_0000));
+        assert_ne!(ordinary_at(one, 0xfd_0000, false), OrdinaryAt::Busy);
         assert!(holes.filled() > before);
         drop(holes);
         // SAFETY: what was taken above.
@@ -2794,6 +3107,41 @@ mod tests {
         assert_eq!((space.seconds_go(&[]), space.seconds().0), (0, 4));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// Where they are nearly out they go sooner, and what a view shows or a frame asked for stays all the same.
+    #[test]
+    fn a_second_address_goes_sooner_where_they_are_nearly_out() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let at = |g: u64| (6u64 << 30) + g * GRANULE;
+        space.hold(at(0), 3 * GRANULE).expect("held");
+        let short = [0, 1, 2].map(|g| space.short(at(g), 64).expect("a short address"));
+        let mut named = vec![false; 1 << 15];
+        named[space.second_at(short[1]).expect("one of ours")] = true;
+        for n in 0..UNASKED_SOON {
+            assert_eq!(space.seconds_go_after(&named, UNASKED_SOON), 0, "not yet, after {n}");
+            space.frame();
+            assert_eq!(space.short(at(0), 64), Some(short[0]));
+        }
+        assert_eq!(space.seconds_go_after(&named, UNASKED), 0, "too soon for a PC that has enough");
+        assert_eq!((space.seconds_go_after(&named, UNASKED_SOON), space.counts.second.load(Relaxed)), (1, 2));
+        assert_eq!([0, 1].map(|g| space.short(at(g), 64)), [Some(short[0]), Some(short[1])]);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// The log says whether there were none, or none in a row.
+    #[test]
+    fn it_is_said_how_many_were_free_when_a_row_got_none() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let at = 6u64 << 30;
+        space.hold(at, 3 * GRANULE).expect("held");
+        space.lock().second.as_mut().expect("low addresses").free = Stretches::of(1);
+        let said = || (space.counts.no_second.load(Relaxed), space.counts.second_refused.load(Relaxed), space.counts.second_free_then.load(Relaxed));
+        assert_eq!((space.short(at, 2 * GRANULE), said()), (None, (1, 2, 1)), "one is free, and two are wanted");
+        assert!(space.short(at, 64).is_some());
+        assert_eq!((space.short(at + GRANULE, 64), said()), (None, (2, 2, 0)), "none is");
     }
 
     /// The engine's frames are named by one address for all the time, reckoned with and never asked for again. (It went to others after 600 frames: the
@@ -3182,6 +3530,19 @@ mod tests {
         assert_eq!([None, Some(0x10de), Some(0x1002), Some(0x8086)].map(|maker| dealt_from(maker, None)), [small, small, large, large]);
         assert_eq!([("1", 0x1002), ("4", 0x10de), ("x", 0x10de)].map(|(said, maker)| dealt_from(Some(maker), Some(said))), [small, large, small]);
         assert_eq!([small, large].map(|each| excess_heaps(50, each)), [2, 38]);
+        // A trial, for those who ask.
+        assert_eq!((dealt_from(None, Some(" 0.5 ")), excess_heaps(100, 512 << 10)), (512 << 10, 4));
+    }
+
+    #[test]
+    fn halves_of_heaps_with_nothing_in_them_are_counted() {
+        // Of heaps of 16 tiles: one is empty, one has a tile in its first half, one a tile in each, one is full, and of one both halves lack a tile alone.
+        let of = |heap: u32, used: &[u32]| (0..16).filter(|t| !used.contains(t)).map(|t| (heap, t)).collect::<Vec<_>>();
+        let free: BTreeSet<(u32, u32)> = [of(0, &[]), of(1, &[3]), of(2, &[0, 15]), vec![(5, 1), (5, 9)]].concat().into_iter().collect();
+        assert_eq!(empty_halves(&free, HEAP), HEAP / 2);
+        assert_eq!(empty_halves(&BTreeSet::new(), HEAP), 0);
+        // The same for heaps of eight tiles.
+        assert_eq!(empty_halves(&[(1, 0), (1, 1), (1, 2), (1, 3), (1, 5)].into(), 512 << 10), 4 * GRANULE);
     }
 
     /// Heaps of 4 MiB go back and come as those of 1 MiB do, and the books know how large they are.
@@ -3233,6 +3594,19 @@ mod tests {
         assert_eq!(excess_heaps(empty - returned + 1, HEAP), 1);
         assert_eq!(returned as u64 * HEAP, 48 << 20);
         assert_eq!((empty - returned) as u64 * HEAP, 48 << 20);
+    }
+
+    #[test]
+    fn the_reserve_is_larger_only_where_much_is_free() {
+        let gib = |n: u64| n << 30;
+        assert!(may_be_larger(false, Some([gib(8), gib(10)])) && !may_be_larger(false, Some([gib(8) + 1, gib(10)])));
+        // It does not go to and fro at the border.
+        assert!(may_be_larger(true, Some([gib(8) + LESS, gib(10)])) && !may_be_larger(true, Some([gib(8) + LESS + 1, gib(10)])));
+        assert!(!may_be_larger(true, None) && !may_be_larger(true, Some([gib(11), gib(10)])));
+        assert_eq!(reserve(false), (LOW, SPARE));
+        // What is made ahead stays, or it would be made again and again.
+        let (low, spare) = reserve(true);
+        assert!(low == TIMES * LOW && spare > low as u64 * GRANULE);
     }
 
     #[test]
@@ -4150,5 +4524,109 @@ mod tests {
         assert!(began.elapsed().as_millis() < 500, "{:?}", began.elapsed());
         (1..28_000).step_by(2).for_each(|n| s.give(n, 1));
         assert_eq!(s.all(), [(0, 28_000)]);
+    }
+
+    #[test]
+    fn ordinary_at_falls_back_when_address_is_busy() {
+        // SAFETY: plain test reservation, released below.
+        let taken = unsafe { VirtualAlloc(None, 2 * GRANULE as usize, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(taken, 0);
+        assert_eq!(ordinary_at(taken, GRANULE as usize, true), OrdinaryAt::Busy);
+        assert_eq!(ordinary_at(taken, GRANULE as usize, false), OrdinaryAt::Busy);
+        // SAFETY: releasing the test reservation above.
+        unsafe { VirtualFree(taken as *mut _, 0, MEM_RELEASE) }.expect("freed");
+        let got = ordinary_at(taken, GRANULE as usize, true);
+        assert!(matches!(got, OrdinaryAt::Watched | OrdinaryAt::Plain), "{got:?}");
+        if got == OrdinaryAt::Watched {
+            // SAFETY: valid `MEM_WRITE_WATCH` allocation from `ordinary_at`.
+            assert_eq!(unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(taken as *const _, GRANULE as usize) }, 0);
+        }
+        // SAFETY: freeing the test allocation placed at `taken`.
+        unsafe { VirtualFree(taken as *mut _, 0, MEM_RELEASE) }.expect("freed");
+    }
+
+    #[test]
+    fn fullest_heap_first_packs_into_fullest_partially_used_heap() {
+        if std::env::var_os("XIAOHU_NATIVE_FULLEST_HEAP_FIRST").is_none() {
+            assert!(!fullest_heap_first());
+        }
+        // Heap 0: 1/4 used, Heap 1: 3/4 used (fullest with room), Heap 2: 4/4 full, Heap 3: 3/4 used (tie -> lower index 1 wins).
+        let caps = [(1u32, 4usize), (3, 4), (4, 4), (3, 4)];
+        let mut free: BTreeSet<(u32, u32)> = [(0, 1), (0, 2), (1, 3), (3, 3)].into();
+        assert_eq!(pick_tile_from(&caps, &mut free, true), Some((1, 3)));
+        // With fullest=false (default), pops lowest heap/tile first.
+        let mut free2: BTreeSet<(u32, u32)> = [(0, 1), (1, 3), (3, 3)].into();
+        assert_eq!(pick_tile_from(&caps, &mut free2, false), Some((0, 1)));
+    }
+
+    #[test]
+    fn arena_placeholder_switch_defaults_off() {
+        assert!(!arena_placeholder_for(None) && !arena_placeholder_for(Some("0")) && arena_placeholder_for(Some("1")));
+    }
+
+    #[test]
+    fn nothing_comes_between_the_two_whose_addresses_are_kept() {
+        const LONG: [usize; 2] = [88 << 20, 100 << 20];
+        let state = |at: usize| {
+            let mut m = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: plain query.
+            assert_ne!(unsafe { VirtualQuery(Some(at as *const _), &mut m, size_of_val(&m)) }, 0);
+            m.State
+        };
+        // SAFETY: memory of the test's, released below.
+        let taken = |at: usize| unsafe { VirtualAlloc(Some(at as *const _), LONG[0], MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        // (Another test's thread may take what is free: retry up to 64 times.)
+        let (at, kept) = (0..64)
+            .find_map(|_| {
+                let kept = Kept::new(LONG[0], LONG[1]).expect("addresses");
+                let (at, second) = (kept.at, kept.at + LONG[0]);
+                assert_eq!(state(second), MEM_RESERVE);
+                assert_eq!(ordinary_at(second, LONG[1], false), OrdinaryAt::Busy, "somebody else got what is kept");
+                (taken(at) == at).then_some((at, kept))
+            })
+            .expect("the first piece is free");
+        assert_eq!(kept.taken(at, false), OrdinaryAt::Plain);
+        let second = at + LONG[0];
+        assert_eq!(state(second), MEM_COMMIT);
+        // SAFETY: both pieces are committed and adjacent.
+        unsafe {
+            let over = std::slice::from_raw_parts_mut((second - 8) as *mut u8, 16);
+            assert!(over.iter().all(|b| *b == 0));
+            over.fill(7);
+            assert_eq!(*((second + LONG[1] - 1) as *const u8), 0);
+            VirtualFree(at as *mut _, 0, MEM_RELEASE).expect("freed");
+            VirtualFree(second as *mut _, 0, MEM_RELEASE).expect("freed");
+        }
+        // What came elsewhere is not taken for it.
+        assert_eq!(Kept::new(LONG[0], LONG[1]).expect("addresses").taken(8 << 16, false), OrdinaryAt::Busy);
+    }
+
+    #[test]
+    fn zero_copy_heap_defaults_on_and_clears_buffer() {
+        if std::env::var_os("XIAOHU_NATIVE_SPACE_ZERO_COPY").is_none() {
+            assert!(zero_copy_heap_on());
+        }
+        let mut buf = vec![0xA5u8; 4096];
+        // SAFETY: writable test buffer of exact length.
+        unsafe { zero_copy_heap(buf.as_mut_ptr() as usize, buf.len()) };
+        assert!(buf.iter().all(|&b| b == 0));
+    }
+}
+
+/// Whether a newly allocated lasting copy heap is explicitly zeroed before `Cached` tracks diffs (`XIAOHU_NATIVE_SPACE_ZERO_COPY=0` reverts).
+fn zero_copy_heap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("XIAOHU_NATIVE_SPACE_ZERO_COPY").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
+/// Zeroes `bytes` at `ptr` and orders the write-combined stores with `_mm_sfence`.
+///
+/// # Safety
+/// `ptr` must be valid for writes of `bytes` bytes with exclusive access.
+unsafe fn zero_copy_heap(ptr: usize, bytes: usize) {
+    // SAFETY: caller's contract.
+    unsafe {
+        std::ptr::write_bytes(ptr as *mut u8, 0, bytes);
+        std::arch::x86_64::_mm_sfence();
     }
 }

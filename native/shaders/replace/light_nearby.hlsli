@@ -84,14 +84,15 @@ float4 light_nearby(float2 from, float2 corner, float2 texel, float2 last, uint 
     return weights > 0.0f ? sum / weights : 0.0f;
 }
 
-/// The mean of this frame's light (pressed) round a point, of what is of its kind and at its depth; `own`: the point's.
-float3 light_round(int2 pix, int2 last, uint kind, float z, float2 toDepth, float3 own, float exposure)
+/// The mean of this frame's light (pressed) round a point, of what is of its kind and at its depth; `own`: the point's. `aside`: how far the places looked
+/// at lie beside those of a point that has light of its own (one that has none lies among such).
+float3 light_round(int2 pix, int2 aside, int2 last, uint kind, float z, float2 toDepth, float3 own, float exposure)
 {
     const float invZ = 1.0f / max(9.99999975e-06f, z);
     float4 sum = float4(own, 1.0f);
     for (uint i = 0u; i < 9u; ++i)
     {
-        const int2 at = pix + 2 * (int2(i % 3u, i / 3u) - 1);
+        const int2 at = pix + aside + 2 * (int2(i % 3u, i / 3u) - 1);
         if (i == 4u || any(at < 0) || any(at > last))
         {
             continue;
@@ -108,6 +109,73 @@ float3 light_round(int2 pix, int2 last, uint kind, float z, float2 toDepth, floa
         }
     }
     return sum.xyz / sum.w;
+}
+
+// Every other point without light of this frame (`XIAOHU_NATIVE_GI_HALF_GATHER`, `render/half_gather.rs`): those whose x and y make an odd sum. The four
+// beside such a one all have some.
+static const int2 BESIDE[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+
+/// How much each of the four counts, by its depth alone: on a slope two that lie across from each other count alike, and behind an edge next to nothing.
+/// 0 for the sky and for what is outside the picture.
+float4 beside_weights(int2 pix, int2 last, float z, float2 toDepth)
+{
+    const float4 depth = float4(
+        depthTex.Load(int3(pix + BESIDE[0], 0)).x,
+        depthTex.Load(int3(pix + BESIDE[1], 0)).x,
+        depthTex.Load(int3(pix + BESIDE[2], 0)).x,
+        depthTex.Load(int3(pix + BESIDE[3], 0)).x);
+    const bool4 there = and(depth != 0.0f, bool4(pix.x > 0, pix.x < last.x, pix.y > 0, pix.y < last.y));
+    const float4 off = abs(toDepth.x / ((toDepth.y + 1.0f) - depth) - z) / max(9.99999975e-06f, z);
+    return select(there, 1.0f / (0.002f + off), 0.0f);
+}
+
+/// Which of the four lie in a tile the title leaves out: the gathering writes them black, and says nothing of them.
+bool4 beside_tile_out(int2 pix)
+{
+    return uint4(
+        tileMaskTex.Load(int3((pix + BESIDE[0]) >> 4, 0)).x,
+        tileMaskTex.Load(int3((pix + BESIDE[1]) >> 4, 0)).x,
+        tileMaskTex.Load(int3((pix + BESIDE[2]) >> 4, 0)).x,
+        tileMaskTex.Load(int3((pix + BESIDE[3]) >> 4, 0)).x) != 0u;
+}
+
+/// What the gathering says of the nearest of the four: how sure its light is, and how open the place. With none of them there it keeps what the frames
+/// before had.
+uint beside_word(int2 pix, float4 w)
+{
+    const float most = max(max(w.x, w.y), max(w.z, w.w));
+    if (most <= 0.0f)
+    {
+        return 255u;
+    }
+    const uint which = w.x == most ? 0u : w.y == most ? 1u : w.z == most ? 2u : 3u;
+    return gbufRoughTex.Load(int3(pix + BESIDE[which], 0)).x;
+}
+
+/// Their light. (What is no number counts as dark, and does not spread.)
+float3 beside_light(int2 pix, float4 w, float exposure)
+{
+    float3 sum = 0.0f;
+    for (uint i = 0u; i < 4u; ++i)
+    {
+        sum += w[i] * light_pressed(max(curDiffTex.Load(int3(pix + BESIDE[i], 0)).xyz * exposure, 0.0f));
+    }
+    return light_released(sum / max(w.x + w.y + w.z + w.w, 1.0e-6f));
+}
+
+/// What those of them that mirror (`flag`) have in `from`; `none`, where none does.
+float3 beside_mirrored(Texture2D<float4> from, uint flag, int2 pix, float4 w, float exposure, float3 none)
+{
+    float4 sum = 0.0f;
+    for (uint i = 0u; i < 4u; ++i)
+    {
+        const int3 at = int3(pix + BESIDE[i], 0);
+        if (w[i] > 0.0f && (giFlagsTex.Load(at).y & flag) != 0u)
+        {
+            sum += w[i] * float4(light_pressed(max(from.Load(at).xyz * exposure, 0.0f)), 1.0f);
+        }
+    }
+    return sum.w > 0.0f ? light_released(sum.xyz / sum.w) : none;
 }
 
 #endif

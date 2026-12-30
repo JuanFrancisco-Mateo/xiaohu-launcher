@@ -666,6 +666,9 @@ struct Entry
     uint2 mHdr;
     uint  instEntryIdx;
     uint  instPack;
+#ifdef XIAOHU_FAR_LEAVES
+    uint  meshlet;
+#endif
 };
 
 struct Vtx
@@ -714,7 +717,11 @@ void main(
 {
     uint gid = gid3.x;
     uint tid = lane * 4u;
+#ifdef XIAOHU_FAR_LEAVES
+    uint udShift = XIAOHU_VOTE_ZERO(ud[4].y);
+#else
     uint udShift = XIAOHU_HOST_ZERO(ud[4].y);
+#endif
     uint4 ud2 = ud[2u + udShift];
     uint4 ud3 = ud[3u + udShift];
     uint t0Base = ud2.x;
@@ -825,6 +832,9 @@ void main(
         find_entry(gid, rootConst0, 0u, batchEntry, listSlotWord, meshletCount, one.instEntryIdx, instMeshlet);
         one.mHdr = raw_u2(meshletBuf, 12u + (instMeshlet << 4u));
         one.instPack = raw_u1(instPackBuf, one.instEntryIdx * 4u);
+#ifdef XIAOHU_FAR_LEAVES
+        one.meshlet = instMeshlet;
+#endif
         [unroll]
         for (uint k = 0u; k < 8u; ++k)
         {
@@ -845,6 +855,9 @@ void main(
         {
             e[k].mHdr = raw_u2(meshletBuf, 12u + (meshlet[k] << 4u));
             e[k].instPack = raw_u1(instPackBuf, e[k].instEntryIdx * 4u);
+#ifdef XIAOHU_FAR_LEAVES
+            e[k].meshlet = meshlet[k];
+#endif
         }
     }
     uint matWord = raw_u1(matTable, matRowIdx * 48u + 36u);
@@ -865,6 +878,53 @@ void main(
         emitVerts = max(emitVerts, quarter[q].x);
         emitPrims = max(emitPrims, quarter[q].y);
     }
+#ifdef XIAOHU_FAR_LEAVES
+    // Whether this is one of the mesh groups a far plant goes without (`foliage_leaves.hlsli`). A group of
+    // threads with one meshlet has the same answer in all of them. One with several sends nothing if all of
+    // them go; else those that go put their corners in one place, below.
+    Leaves leaves[4];
+    [unroll]
+    for (uint k = 0u; k < 4u; ++k)
+    {
+        leaves[k] = leaves_whole();
+    }
+    uint sent = 0xffffffffu;
+    [branch]
+    if (XIAOHU_VOTE_SHARE(ud[4].y) != 0u)
+    {
+        [branch]
+        if (batchShift == 0u)
+        {
+            Leaves same = leaves_at(XIAOHU_VOTE_SHARE(ud[4].y), meshletBuf, currMatBuf, passCb, viewCb, meshletCount, e[0].meshlet, e[0].instPack & 0xffffu);
+            [unroll]
+            for (uint k = 0u; k < 4u; ++k)
+            {
+                leaves[k] = same;
+            }
+            sent = select(same.stays > 0.0f, 0xffffffffu, 0u);
+        }
+        else
+        {
+            uint stand = 0u;
+            [unroll]
+            for (uint k = 0u; k < 4u; ++k)
+            {
+                // (A thread past the group's corners looks at no plant: what stands at its place in the list is not this draw's.)
+                if ((tid + k) < groupSpan * ((e[k].mHdr.x & 0x7fu) + 1u))
+                {
+                    leaves[k] = leaves_at(XIAOHU_VOTE_SHARE(ud[4].y), meshletBuf, currMatBuf, passCb, viewCb, meshletCount, e[k].meshlet, e[k].instPack & 0xffffu);
+                    stand |= select(leaves[k].stays > 0.0f, 0xffffffffu, 0u);
+                }
+            }
+            // (The 32 threads are one wave on every card this build is for. Were they not, all of it is sent.)
+            uint some = WaveActiveBitOr(stand);
+            sent = select(WaveGetLaneCount() >= 32u, some, 0xffffffffu);
+        }
+    }
+    // (No branch: the compiler would copy SetMeshOutputCounts into both ways.)
+    emitVerts &= sent;
+    emitPrims &= sent;
+#endif
     SetMeshOutputCounts(emitVerts, emitPrims);
     if (emitVerts == 0u || emitPrims == 0u)
     {
@@ -902,6 +962,9 @@ void main(
         uint vIdxByteOff = vIdxBaseByte + (vertStart[k] << 1u);
         totalPrims[k] = groupSpan * primsPerM;
         active[k] = waveValid && (g < groupSpan * vertsPerM) && (g < waveVerts);
+#ifdef XIAOHU_FAR_LEAVES
+        active[k] = active[k] && leaves[k].stays > 0.0f;
+#endif
         viByte[k] = vIdxByteOff + ((g - vertsPerM * vertSub[k]) << 1u);
         viWord[k] = raw_u1(meshletBuf, viByte[k] & 0x7ffffffcu);
         packedPrim[k] = raw_u1(meshletBuf, primBaseByte + ((primStart + (g - primsPerM * primSub[k])) << 2u));
@@ -1692,11 +1755,18 @@ void main(
                 vout.side = bitanSign;
                 vout.tc2  = worldT;
                 vout.plant = (colorWord & 0x00ffffffu) | (((e[k].instPack >> 16u) & 0xffu) << 24u);
+#ifdef XIAOHU_FAR_LEAVES
+                vout.tc0.z = leaves_fade(instFade, raw_f1(globalBuf, 0x0260u), leaves[k]);
+#endif
                 vout.tc4  = currWorld;
                 vout.col1 = lmul(vertColor.w, instAlphaScale);
 #else
                 vout.tc1  = worldN;
+#ifdef XIAOHU_FAR_LEAVES
+                vout.col3 = leaves_fade(instFade, raw_f1(globalBuf, 0x0260u), leaves[k]);
+#else
                 vout.col3 = instFade;
+#endif
                 vout.tc11 = viewPos;
                 vout.tc2  = worldT;
                 vout.tc3  = worldB;
@@ -1716,6 +1786,12 @@ void main(
                     asfloat((batchShift != 0u) ? (primsPerM * primSub[k]) : (vertsPerM - 1u)),
                     asfloat(primsPerM - 1u)
                 );
+#ifdef XIAOHU_FAR_LEAVES
+                if (!(leaves[k].stays > 0.0f))
+                {
+                    vout.pos = float4(0.0f, 0.0f, 0.0f, 1.0f);
+                }
+#endif
             }
             verts[g] = vout;
         }

@@ -58,6 +58,9 @@ const CASTS: [(u32, u32); 1] = [(42, 67)];
 /// Formats some cards do not both render to and let shaders write, and what stands in.
 const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
 
+/// How often something was done with one whose place another had taken already: what was written then is lost.
+static LATE: AtomicU64 = AtomicU64::new(0);
+
 /// The value a texture of ours (its format, the others it shows as, its flags) is made for being cleared to, out of what the engine says of its own: the
 /// format is one the texture is drawn into by. `None`: it is no target, or what is said does not go with it.
 ///
@@ -262,6 +265,14 @@ pub(crate) struct Tex {
     dead: AtomicBool,
     /// It was made in the place of such a one: it has to lie idle for much longer to be taken for one.
     came_back: AtomicBool,
+    /// It lies in the PC's own memory ([`Textures::moves`]).
+    pub(crate) lies_beside: bool,
+    /// How often it came back from there.
+    back: u32,
+    /// Another one has its place.
+    left: AtomicBool,
+    /// More than one object aliases this texture ([`Textures::share`]).
+    shared: AtomicBool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -352,7 +363,7 @@ fn pages_mode() -> Pages {
     static MODE: OnceLock<Pages> = OnceLock::new();
     *MODE.get_or_init(|| {
         let word = pages_of_word(std::env::var(BY_PAGES).ok().as_deref());
-        word.unwrap_or_else(|| if xiaohu_native_core::switch::on(BY_PAGES) { Pages::Short } else { Pages::Off })
+        word.unwrap_or_else(|| if super::limit::in_set(BY_PAGES) { Pages::Short } else { Pages::Off })
     })
 }
 
@@ -431,6 +442,9 @@ impl Tex {
     #[inline]
     pub(super) fn touch(&self) {
         if self.used.again() {
+            if self.left.load(Relaxed) {
+                LATE.fetch_add(1, Relaxed);
+            }
             stale::count(&self.memory(), false);
             stale::used_again(self.all_bytes());
         }
@@ -454,7 +468,7 @@ impl Tex {
     }
 
     /// All that has memory of its own.
-    fn memory(&self) -> Vec<&ID3D12Resource> {
+    pub(super) fn memory(&self) -> Vec<&ID3D12Resource> {
         std::iter::once(&self.resource).chain(self.twins().into_iter().flatten()).collect()
     }
 
@@ -791,6 +805,8 @@ pub(crate) struct Textures {
     frame: AtomicU64,
     /// Is told the objects of textures just made.
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
+    /// Is told the object that took another's texture and its replaced texture id ([`Textures::share`]).
+    sharing: OnceLock<Box<dyn Fn(usize, u32) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
     /// The dead ones that may go, the largest first: object, number, and after how many idle frames.
@@ -804,6 +820,8 @@ pub(crate) struct Textures {
     went_dead: Mutex<HashSet<usize>>,
     /// With `XIAOHU_NATIVE_DEAD_BY_PAGES=watch`: the objects whose texture would go, its number, and when it was last written.
     watched: Mutex<HashMap<usize, (u32, u32)>>,
+    /// Some may lie beside the card ([`Self::moves`]).
+    lies_beside: AtomicBool,
 }
 
 #[derive(Default)]
@@ -827,6 +845,9 @@ pub(crate) struct Counts {
     pub(crate) row_bytes: AtomicU64,
     /// Copies put off to the next frame's end, because the card had memory of its own there.
     pub(crate) rows_later: AtomicU64,
+    /// Textures that came back to the card, and that went beside it; the bytes of both.
+    moved: [AtomicU64; 2],
+    moved_bytes: AtomicU64,
     /// Copies left out because nobody has the address, and their bytes.
     rows_left: AtomicU64,
     left_bytes: AtomicU64,
@@ -840,6 +861,9 @@ pub(crate) struct Counts {
     buried: [AtomicU64; 3],
     /// Bytes made and given up until the frame before.
     before: [AtomicU64; 2],
+    /// Objects that took another's texture ([`Textures::share`]), and the bytes freed.
+    pub(crate) shares: AtomicU64,
+    pub(crate) share_bytes: AtomicU64,
 }
 
 impl Textures {
@@ -870,18 +894,25 @@ impl Textures {
             in_vain: Mutex::default(),
             frame: AtomicU64::new(0),
             born: OnceLock::new(),
+            sharing: OnceLock::new(),
             left: OnceLock::new(),
             dead: Mutex::default(),
             going: AtomicU64::new(0),
             leaving: Mutex::default(),
             went_dead: Mutex::default(),
             watched: Mutex::default(),
+            lies_beside: AtomicBool::new(false),
         })
     }
 
     /// Who is told the object of each texture that is made, on the thread that needed it. (Once.)
     pub(crate) fn on_birth(&self, tell: Box<dyn Fn(usize) + Send + Sync>) {
         let _ = self.born.set(tell);
+    }
+
+    /// Who is told the object and previous texture id when an object aliases another's texture. (Once.)
+    pub(crate) fn on_sharing(&self, tell: Box<dyn Fn(usize, u32) + Send + Sync>) {
+        let _ = self.sharing.set(tell);
     }
 
     /// Who is told of memory that was shown for a texture and needs to be no longer. (Once.)
@@ -969,7 +1000,7 @@ impl Textures {
             };
             let made = super::promise::again(|| {
                 let mut r: Option<ID3D12Resource> = None;
-                let place = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let place = if t.lies_beside { super::limit::ordinary() } else { D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() } };
                 // SAFETY: a plain creation; the description lives for the call.
                 unsafe { self.cards.device.CreateCommittedResource3(&place, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, None, &mut r) }.map(|()| r)
             });
@@ -1049,6 +1080,11 @@ impl Textures {
 
     /// The same without what shaders write in its place ([`Tex::lacks_twins`]), for one the engine clears to `clear` ([`resources::cleared_to`]).
     fn make_for(&self, title: Shape, clear: Option<[u32; 5]>) -> Result<Tex, String> {
+        self.make_there(title, clear, false)
+    }
+
+    /// The same in the card's memory, or `beside` it in the PC's own.
+    fn make_there(&self, title: Shape, clear: Option<[u32; 5]>, beside: bool) -> Result<Tex, String> {
         let (format, mut casts, flags) = self.plan(&title);
         let near = self.cards.near.of(flags);
         let home = near.home();
@@ -1067,10 +1103,11 @@ impl Textures {
         let create_with = |format: u32, flags: u32, casts: &[u32], clear: Option<&D3D12_CLEAR_VALUE>| -> windows::core::Result<Option<ID3D12Resource>> {
             let list: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
             let mut r: Option<ID3D12Resource> = None;
+            let place = if beside { super::limit::ordinary() } else { D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() } };
             // SAFETY: a plain creation; the descriptions and the list live for the call.
             unsafe {
                 self.cards.device.CreateCommittedResource3(
-                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    &place,
                     D3D12_HEAP_FLAG_NONE,
                     &desc(format, flags),
                     home,
@@ -1125,7 +1162,83 @@ impl Textures {
             // SAFETY: a texture just made; the name is copied.
             let _ = unsafe { resource.SetName(&name) };
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, near, twins_shown: AtomicBool::new(twins.get().is_some()), twins_refused: AtomicU64::new(0), twins, bytes: all, beside: AtomicU64::new(0), in_place: None, laid: 0, used: stale::Used::now(), dead: AtomicBool::new(false), came_back: AtomicBool::new(false) })
+        Ok(Tex {
+            resource,
+            id,
+            title: Shape { mips, ..title },
+            format: used,
+            casts,
+            flags,
+            planes,
+            near,
+            twins_shown: AtomicBool::new(twins.get().is_some()),
+            twins_refused: AtomicU64::new(0),
+            twins,
+            bytes: all,
+            beside: AtomicU64::new(0),
+            in_place: None,
+            laid: 0,
+            used: stale::Used::now(),
+            dead: AtomicBool::new(false),
+            came_back: AtomicBool::new(false),
+            lies_beside: beside,
+            back: 0,
+            left: AtomicBool::new(false),
+            shared: AtomicBool::new(false),
+        })
+    }
+
+    /// Which are to lie elsewhere from this frame's end on, and their objects: those beside the card that something was done with since they lie there,
+    /// and if the card is `full` (in that frame) some of those on it that nobody wrote for long ([`stale::go_beside`]).
+    pub(super) fn moves(&self, full: Option<u32>) -> Vec<(usize, Arc<Tex>)> {
+        let mut these = Vec::new();
+        if self.lies_beside.load(Relaxed) {
+            let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
+            self.lies_beside.store(all.values().any(|t| t.lies_beside), Relaxed);
+            these.extend(all.iter().filter(|(_, t)| t.lies_beside && !t.used.is_least()).map(|(&o, t)| (o, t.clone())));
+        }
+        if let Some(now) = full {
+            // (What the title's processor reads in place is written for it; one with samples or shared is no picture that waits for anybody.)
+            let all: Vec<_> = self.all().into_iter().filter(|(_, t)| !t.lies_beside && !t.is_dead() && t.in_place.is_none() && !t.shared.load(Relaxed) && t.title.samples == 1).collect();
+            let idle: Vec<_> = all.iter().map(|(_, t)| stale::Idle { bytes: t.all_bytes(), last: t.used.last(), back: t.back }).collect();
+            let go = stale::go_beside(&idle, now);
+            if super::limit::ordinary_has(go.iter().map(|&i| idle[i].bytes).sum()) {
+                these.extend(go.into_iter().map(|i| all[i].clone()));
+            }
+        }
+        these
+    }
+
+    /// One like `t` for its place, beside the card if that lies on it, and on the card if not. (Nothing is in it yet.)
+    pub(super) fn elsewhere(&self, t: &Tex) -> Result<Arc<Tex>, String> {
+        let beside = !t.lies_beside;
+        let new = self.make_there(t.title, None, beside)?;
+        if t.twins().iter().any(Option::is_some) {
+            self.put_twins(&new)?;
+            new.twins_shown.store(true, Relaxed);
+        }
+        Ok(Arc::new(Tex { laid: t.laid, used: stale::Used::of_another(t.used.last(), beside), back: t.back + u32::from(t.lies_beside), ..new }))
+    }
+
+    /// `new` has everything that is in `old`, the texture of `object`, when the open list has run: it takes its place. `false`: the object has
+    /// another one by now, or none. (Whichever goes, goes with the frames.)
+    pub(super) fn takes_place(&self, object: usize, old: &Arc<Tex>, new: &Arc<Tex>) -> bool {
+        let took = match self.by_object.write().unwrap_or_else(|e| e.into_inner()).get_mut(&object) {
+            Some(t) if t.id == old.id => {
+                *t = new.clone();
+                true
+            }
+            _ => false,
+        };
+        if took {
+            self.lies_beside.fetch_or(new.lies_beside, Relaxed);
+            old.left.store(true, Relaxed);
+            old.used.goes_first();
+            self.counts.moved[usize::from(new.lies_beside)].fetch_add(1, Relaxed);
+            self.counts.moved_bytes.fetch_add(new.all_bytes(), Relaxed);
+        }
+        self.retire(if took { old } else { new }.clone());
+        took
     }
 
     /// The title has one queue: these textures get that queue's own layouts ([`Tex::near`]).
@@ -1204,7 +1317,8 @@ impl Textures {
                         self.counts.given_up.fetch_add(t.all_bytes(), Relaxed);
                         return Some(first);
                     }
-                    all.insert(object, t.clone())
+                    // (What another object still aliases does not retire yet.)
+                    all.insert(object, t.clone()).filter(|t| !Self::is_anothers(&all, t))
                 };
                 self.counts.made.fetch_add(1, Relaxed);
                 self.counts.in_place.fetch_add(t.in_place.is_some().into(), Relaxed);
@@ -1274,10 +1388,56 @@ impl Textures {
         if all.get(&object).is_some_and(|t| t.id == id)
             && let Some(t) = all.remove(&object)
         {
+            let another = Self::is_anothers(&all, &t);
             drop(all);
             self.counts.released.fetch_add(1, Relaxed);
-            self.retire(t);
+            if !another {
+                self.retire(t);
+            }
         }
+    }
+
+    /// Whether another object in `all` still aliases `t`.
+    fn is_anothers(all: &Map<usize, Arc<Tex>>, t: &Arc<Tex>) -> bool {
+        t.shared.load(Relaxed) && all.values().any(|o| Arc::ptr_eq(o, t))
+    }
+
+    /// The window shows `now` and showed `before` the previous frame. The engine draws into two in turn for
+    /// console scanout; on PC the present completes on the same queue before the next frame draws, so matching
+    /// targets can share one GPU texture and free the duplicate.
+    pub(crate) fn share(&self, before: usize, now: usize) -> bool {
+        let plain = |t: &Tex| !t.depth() && !t.lacks_twins() && t.twins()[0].is_none() && t.in_place.is_none() && !t.dead.load(Relaxed) && !t.lies_beside;
+        let alike = |a: &Tex, b: &Tex| (a.title, a.format, a.flags, a.laid) == (b.title, b.format, b.flags, b.laid) && a.casts == b.casts;
+        let [had, has] = [before, now].map(|o| self.get(o));
+        let (Some(had), Some(has)) = (had, has) else { return false };
+        if had.id == has.id || !plain(&had) || !plain(&has) || !alike(&had, &has) {
+            return false;
+        }
+        let had_id = had.id;
+        let goes = {
+            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+            if [(before, &had), (now, &has)].iter().any(|(o, t)| all.get(o).is_none_or(|its| its.id != t.id)) {
+                return false;
+            }
+            has.shared.store(true, Relaxed);
+            all.insert(before, has);
+            !Self::is_anothers(&all, &had)
+        };
+        self.counts.shares.fetch_add(1, Relaxed);
+        if goes {
+            self.counts.share_bytes.fetch_add(had.all_bytes(), Relaxed);
+            self.retire(had);
+        }
+        if let Some(tell) = self.sharing.get() {
+            tell(before, had_id);
+        }
+        true
+    }
+
+    /// Each distinct texture once (de-duplicating shared aliases).
+    fn each(&self) -> Vec<Arc<Tex>> {
+        let mut seen = HashSet::new();
+        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().filter(|t| !t.shared.load(Relaxed) || seen.insert(t.id)).cloned().collect()
     }
 
     /// A list wrote these, which the title's processor reads in place.
@@ -1529,6 +1689,13 @@ impl Textures {
         self.get(object).map(|_| object)
     }
 
+    /// The texture a view shows that names memory by its address and no object, as the views themselves find it ([`super::views::Views::describe`]): what the
+    /// engine last made there for the card to write, else what something was copied into.
+    pub(crate) fn shown_at(&self, address: u64) -> Option<Arc<Tex>> {
+        let object = self.target_at(address).or_else(|| self.copied_at(address))?;
+        self.get(object)
+    }
+
     /// A frame ended: what was released [`FRAMES`] ago is used by no list.
     #[cfg(test)]
     pub(crate) fn frame(&self) {
@@ -1566,8 +1733,8 @@ impl Textures {
 
     /// Notes which dead ones may go when the card is short. `lies`: where each of `all` lies; `over`: what [`stale::over_with`] says of it.
     fn note_dead(&self, which: Dead, all: &[(usize, Arc<Tex>)], lies: &[stale::Lies], over: &[bool], now: u32) {
-        // (What the processor reads in place, and what was a texture of the files', is somebody's still.)
-        let theirs = |n: usize| all[n].0 >= 0x1_0000 && all[n].1.title.drawn() && all[n].1.in_place.is_none();
+        // (What the processor reads in place, what is shared, and what was a texture of the files', is somebody's still.)
+        let theirs = |n: usize| all[n].0 >= 0x1_0000 && all[n].1.title.drawn() && all[n].1.in_place.is_none() && !all[n].1.shared.load(Relaxed);
         let old = |n: usize| all[n].1.idle_for(now, dead_after()) && (which == Dead::All && over[n] || which != Dead::Buried && stale::written_over(&lies[n], lies));
         let buried = if by_pages() { self.buried(all, lies, now, |n| theirs(n) && all[n].1.idle_for(now, buried_after())) } else { Vec::new() };
         // (After how many frames: whoever lets them go looks at that once more.)
@@ -1842,10 +2009,14 @@ impl Textures {
         let lies = lies(&all);
         let over_with = stale::over_with(&lies, now);
         let mut kinds: Vec<([u64; 4], u64, u64)> = Vec::new();
-        let (mut old, mut over, mut written, mut least) = ([0; 2], [0; 2], [0; 2], 0);
+        let (mut old, mut over, mut written, mut least, mut beside) = ([0; 2], [0; 2], [0; 2], 0, [0; 2]);
         // (Of the old ones: square depth textures, which are maps of shadows; what lies in the engine's pool; the world's, while it stands still.)
         let (stop, mut parts) = (Self::stood_still(&all, now), [0u64; 3]);
         for (((_, t), over_with), l) in all.iter().zip(over_with).zip(&lies) {
+            if t.lies_beside {
+                beside = [beside[0] + 1, beside[1] + t.all_bytes()];
+                continue;
+            }
             if over_with {
                 over = [over[0] + 1, over[1] + t.all_bytes()];
                 if stale::written_over(l, &lies) {
@@ -1869,8 +2040,10 @@ impl Textures {
         }
         kinds.sort_by_key(|&(_, _, bytes)| std::cmp::Reverse(bytes));
         let most: Vec<String> = kinds.iter().take(8).map(|([w, h, d, f], n, bytes)| format!("{n}x {w}x{h}x{d} f{f} {}", bytes >> 20)).collect();
+        let moved = [&self.counts.moved[1], &self.counts.moved[0], &self.counts.moved_bytes, &LATE].map(|n| n.load(Relaxed));
         format!("; {} with {} MiB nobody wrote for {} frames ({}); {} with {} MiB are surely over with, {} MiB go first when the card is full, {} MiB went; of those over with {} with {} MiB were written over", old[0], old[1] >> 20, stale::OLD, most.join(", "), over[0], over[1] >> 20, least >> 20, self.counts.old.load(Relaxed) >> 20, written[0], written[1] >> 20)
             + &format!("; of the old ones {} MiB are maps of shadows, {} MiB lie in the engine's pool, {} MiB wait for the world to go on", parts[0] >> 20, parts[1] >> 20, parts[2] >> 20)
+            + &format!("; {} with {} MiB lie beside the card ({} went there, {} came back, {} MiB in all, {} written too late)", beside[0], beside[1] >> 20, moved[0], moved[1], moved[2] >> 20, moved[3])
             + &stale::again_line()
     }
 
@@ -1894,7 +2067,7 @@ impl Textures {
 
     /// The bytes of those that are there.
     pub(super) fn bytes_there(&self) -> u64 {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.all_bytes()).sum()
+        self.each().iter().map(|t| t.all_bytes()).sum()
     }
 
     /// How many depth textures have what shaders write beside them, how many wait for that, and how often there was no memory for it.
@@ -1912,7 +2085,9 @@ impl Textures {
 
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
-        let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.all_bytes()));
+        let (there, bytes) = self.each().iter().fold((0, 0), |(n, all), t| (n + 1, all + t.all_bytes()));
+        let [shares, share_bytes] = [&c.shares, &c.share_bytes].map(|n| n.load(Relaxed));
+        let shared = if shares > 0 { format!("; {shares} shown in turn share one texture ({} MiB saved)", share_bytes >> 20) } else { String::new() };
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} of {} drawn into made for the value they are cleared to, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
              may read, for which {} copies carried {} MiB ({} put off by a frame, {} with {} MiB left out as nobody has the address){}",
@@ -1932,7 +2107,7 @@ impl Textures {
             c.rows_later.load(Relaxed),
             c.rows_left.load(Relaxed),
             c.left_bytes.load(Relaxed) >> 20,
-            self.old_ones() + &self.twins_line() + &self.dead_line() + &went() + &self.pool_line()
+            self.old_ones() + &self.twins_line() + &self.dead_line() + &went() + &self.pool_line() + &shared
         )
     }
 }
@@ -2030,6 +2205,25 @@ mod tests {
             textures.left_out(&t, GRAPHICS);
             assert_eq!((textures.counts.rows_left.load(Relaxed), p.said.load(Relaxed)), (before, false));
         }
+    }
+
+    /// A view may name memory by its address and no object of the engine's, as the one does through which a filter reads what it wrote a frame ago.
+    #[test]
+    fn what_a_view_names_by_its_address_is_found() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let (light, copied) = (0x5000, 0x6000);
+        let (at, other) = (0x1_71c8_0000u64, 0x2_0000_0000u64);
+        // (The light of the probes: 32 bits a point.)
+        let kept = textures.of(light, &words(3, 2048, 208, 1, 4, 42, 1, UNORDERED)).expect("a texture");
+        let file = textures.of(copied, &words(3, 64, 64, 1, 1, 28, 1, 0)).expect("a texture");
+        textures.made_at(at, light);
+        textures.copied(other, copied);
+        let shown = |address: u64| textures.shown_at(address).map(|t| t.id);
+        assert_eq!([at, other, 0x3_0000_0000].map(shown), [Some(kept.id), Some(file.id), None]);
+        // What the engine gave up is not.
+        textures.let_go(light, at);
+        assert_eq!(shown(at), None);
     }
 
     /// Without a list or a view that has it, a texture can go and come again; else it stays.
@@ -2422,5 +2616,32 @@ mod tests {
         if std::env::var_os("XIAOHU_NATIVE_STALE_RESCUE").is_none() {
             assert!(rescues_demoted());
         }
+    }
+
+    #[test]
+    fn what_the_window_shows_in_turn_is_one_texture() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let hears = told.clone();
+        all.on_sharing(Box::new(move |object, old_id| hears.lock().unwrap().push((object, old_id))));
+        let shown = words(3, 512, 512, 1, 1, 28, 1, TARGET | UNORDERED);
+        let ids = || [1usize, 2, 3].map(|o| all.get(o).map_or(0, |t| t.id));
+        assert!(!all.share(1, 2), "neither is there");
+        let [first, second] = [1, 2].map(|o| all.of(o, &shown).unwrap());
+        let one = first.all_bytes();
+        assert_eq!(all.bytes_there(), 2 * one);
+        assert!(all.share(1, 2) && !all.share(1, 2) && !all.share(2, 1));
+        assert_eq!((ids(), all.bytes_there(), told.lock().unwrap().clone()), ([second.id, second.id, 0], one, vec![(1, first.id)]));
+        assert!([1, 2].iter().all(|&o| all.of(o, &shown).is_some_and(|t| t.id == second.id)));
+        all.let_go(1, 0);
+        assert_eq!(ids(), [0, second.id, 0]);
+        assert_eq!(all.bytes_there(), one);
+        let small = all.of(3, &words(3, 256, 256, 1, 1, 28, 1, TARGET | UNORDERED)).unwrap();
+        assert!(!all.share(2, 3));
+        assert_ne!(small.id, second.id);
+        let depths = [4, 5].map(|o| all.of(o, &words(3, 512, 512, 1, 1, 20, 1, DEPTH)).unwrap().id);
+        assert!(!all.share(4, 5) && depths[0] != depths[1]);
+        assert!(all.line().contains("1 shown in turn share one texture"), "{}", all.line());
     }
 }

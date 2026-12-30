@@ -56,12 +56,12 @@ fn on() -> bool {
 
 /// Whether the picture that is recorded now is left to the screen as it is. `share`: what RCAS is to have of its most; 0: it is not to be sharpened by it.
 pub(crate) fn leaves(share: f32) -> bool {
-    on() && TURN.leaves(share, frames::so_far())
+    on() && !crate::render::present_hook::hold_back_sharpen() && TURN.leaves(share, frames::so_far())
 }
 
 /// The screen at a present: whether it `can`. Gives what RCAS has of its most in this draw; 0: nothing is sharpened.
 pub(crate) fn takes(can: bool) -> f32 {
-    if !on() {
+    if !on() || crate::render::present_hook::hold_back_sharpen() {
         return 0.0;
     }
     let share = TURN.takes(can, frames::so_far());

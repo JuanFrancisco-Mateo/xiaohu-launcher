@@ -1370,6 +1370,22 @@ pub fn trouble() -> Vec<String> {
     store().map_or_else(Vec::new, |live| live.wrong.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
+/// Whether a key moves nothing on the map, by a stick, a trigger or the
+/// d-pad: a button acts where the mouse points (`menumouse::on_keys`), and
+/// one that is bound to nothing there (Shift, a key for pictures) does nothing.
+pub(super) fn only_button(vk: u8) -> bool {
+    load_bindings().is_some_and(|b| b.only_button(vk))
+}
+
+impl Bindings {
+    fn only_button(&self, vk: u8) -> bool {
+        let bound = |key: u8| key_sides(key).contains(&vk);
+        let presses = |bits: u32| self.buttons.iter().any(|&(key, bit)| bit & bits != 0 && bound(key));
+        // `AXES` up to LookUp: the two triggers and the two sticks.
+        !presses(UP | DOWN | LEFT | RIGHT) && !self.axes[..10].iter().flatten().any(|&key| bound(key))
+    }
+}
+
 /// Thread-local cached bindings snapshot (never locks `store()` for a frame
 /// unless the file or in-game controls changed).
 fn load_bindings() -> Option<Arc<Bindings>> {

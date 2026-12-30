@@ -494,7 +494,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
     if ((enableReproj != 0u) & !lightFound)
     {
-        diffOut = light_released(light_round(int2(pix), int2(maxCoord), surfaceClass, linearZ, cam8.xy, light_pressed(curDiff), expCur.x));
+        diffOut = light_released(light_round(int2(pix), int2(0, 0), int2(maxCoord), surfaceClass, linearZ, cam8.xy, light_pressed(curDiff), expCur.x));
     }
 
     // 6. Store diffuse GI, signed linear depth, octahedral normal, and packed history metadata.

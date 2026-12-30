@@ -136,6 +136,11 @@ impl Beat {
         }
     }
 
+    /// The clock alone, for a screen of `hertz`.
+    fn by_clock(hertz: f64) -> Option<Beat> {
+        (hertz.is_finite() && hertz > 1.5).then(|| Beat { refresh: Duration::from_secs_f64(1.0 / hertz), long: 0, clock: true })
+    }
+
     fn is_long(took: Duration, refresh: Duration) -> bool {
         took > refresh * 3 / 2 + Duration::from_millis(1)
     }
@@ -200,13 +205,26 @@ fn measured(screen: &IDXGIOutput) -> Option<Duration> {
     shortest
 }
 
+/// `XIAOHU_NATIVE_PACE_HOLDS=1`: the clock goes on where the screen's refreshes cannot be waited for.
+fn holds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PACE_HOLDS"))
+}
+
+/// Whether that is the screen the window is on. (Buffers made before the screens changed still name one of those.)
+fn is_here(screen: &IDXGIOutput) -> bool {
+    // SAFETY: a plain question.
+    unsafe { screen.GetDesc() }.is_ok_and(|said| said.Monitor.0 as usize == super::outputrate::place().0)
+}
+
 const BY_CLOCK: &str = "pace: the screen's refreshes do not come evenly (a variable rate?): the clock says when a frame is due";
 
 impl Paced {
     fn new(chain: &IDXGISwapChain3, wish: i32) -> Paced {
         // SAFETY: a plain question.
-        let screen = unsafe { chain.GetContainingOutput() }.ok();
+        let screen = unsafe { chain.GetContainingOutput() }.ok().filter(|screen| !holds() || is_here(screen));
         let beat = screen.as_ref().and_then(|screen| Some(Beat::from(measured(screen)?, by_mode(screen))));
+        let beat = beat.or_else(|| super::outputrate::here().filter(|_| holds()).and_then(Beat::by_clock));
         let refresh = beat.map(|beat| beat.refresh);
         let refreshes = match (refresh, wish) {
             (Some(refresh), ..0) => (1.0 / 30.0 / refresh.as_secs_f64()).round().max(1.0) as u32,
@@ -225,7 +243,9 @@ impl Paced {
 
     /// Waits until the frame is due. Whether it is paced at all.
     fn wait(&mut self, world: bool) -> bool {
-        let Some(screen) = &self.screen else { return false };
+        if self.screen.is_none() && !self.beat.clock {
+            return false;
+        }
         let (Some(shown), true) = (self.shown, world) else {
             // (Menus and the pictures while the game loads go at once.)
             self.shown = world.then(Instant::now);
@@ -242,9 +262,14 @@ impl Paced {
                 break;
             }
             // SAFETY: a wait on a live object.
-            if unsafe { screen.WaitForVBlank() }.is_err() {
+            if self.screen.as_ref().is_none_or(|screen| unsafe { screen.WaitForVBlank() }.is_err()) {
                 self.screen = None;
-                return false;
+                if !holds() {
+                    return false;
+                }
+                tracing::info!("pace: the screen's refreshes cannot be waited for any more: the clock says when a frame is due");
+                self.beat.clock = true;
+                continue;
             }
             if self.beat.waited(before.elapsed()) {
                 tracing::info!("{BY_CLOCK}");
@@ -379,6 +404,22 @@ mod tests {
         assert_eq!(Beat::from(ms(20.57), Some(ms(5.0))), Beat { refresh: ms(5.0), long: 0, clock: true });
         // Nobody knows its mode: as measured.
         assert_eq!(Beat::from(ms(20.57), None), Beat { refresh: ms(20.57), long: 0, clock: false });
+    }
+
+    #[test]
+    fn a_screen_whose_refreshes_nobody_can_wait_for_is_paced_by_the_clock() {
+        let beat = Beat::by_clock(59.94).unwrap();
+        assert!(beat.clock && (beat.refresh.as_secs_f64() * 59.94 - 1.0).abs() < 1e-6);
+        assert_eq!([0.0, 1.0, f64::NAN].map(Beat::by_clock), [None; 3]);
+        // As after a wait that failed: there is no screen, and a frame still stays for two refreshes of 10 ms.
+        let beat = Beat::by_clock(100.0).unwrap();
+        let mut p = Paced { chain: 0, wish: 2, screen: None, beat, shown: None, count: Count::from(2) };
+        assert!(p.wait(true));
+        let first = p.shown.unwrap();
+        assert!(p.wait(true) && first.elapsed() >= Duration::from_millis(20));
+        // Without the clock it ends, as ever.
+        p.beat.clock = false;
+        assert!(!p.wait(true));
     }
 
     #[test]

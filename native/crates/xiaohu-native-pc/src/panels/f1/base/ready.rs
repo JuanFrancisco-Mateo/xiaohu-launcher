@@ -31,7 +31,7 @@ pub(in crate::panels::f1) fn left_out(item: Item) -> bool {
 
 /// Rows of the menu's own file that do what they say here: the menu's own, the figures of F9, and the mouse's.
 const WORKS: &[&str] =
-    &["perf_overlay", "panel_shown", "menu_layout", "menu_graphs", "picture_preset", "sensitivity", "invert_y", "vehicle_auto_center", "gas_rise", "cutscene_gate", "fg_keep_full", "fg_room", "cutscene_bars", "view_notice", "view_key", "building_notice", "lt_strength", "rt_strength",
+    &["perf_overlay", "panel_shown", "menu_layout", "menu_graphs", "picture_preset", "sensitivity", "invert_y", "vehicle_auto_center", "gas_rise", "cutscene_gate", "fg_keep_full", "fg_room", "fg_few_real_warn", "cutscene_bars", "view_notice", "view_key", "quiet_behind", "building_notice", "lt_strength", "rt_strength",
       "strength_step", "trigger_vibration_strength", "preload_workers", "ultrawide", "ultrawide_scale"];
 
 /// Rows whose question this program does not have: what it always does.
@@ -86,7 +86,7 @@ pub(in crate::panels::f1) fn not_ready(s: &State, item: Item) -> Option<&'static
         Item::AutoDetect => true,
         Item::MyProfiles => true,
         Item::Close | Item::SaveQuit | Item::SaveNow => true,
-        Item::Mods(_) | Item::Mod(_) | Item::ModAdd | Item::ModOpen | Item::ModCost | Item::ModCompare => true,
+        Item::Mods(_) | Item::Mod(_) | Item::ModAdd | Item::ModAddFolder | Item::ModOpen | Item::ModTextures | Item::ModCost | Item::ModCompare => true,
     };
     (!ready).then_some(LATER)
 }
@@ -99,6 +99,14 @@ pub(in crate::panels::f1) fn start(row: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gunfire_feedback_row_is_ready_and_defaults_off() {
+        let row = extra::STARTS.iter().find(|s| s.key == "vibration_gunfire").expect("vibration_gunfire row");
+        assert_eq!(row.values[0].0, "0");
+        assert!(start("vibration_gunfire"));
+        assert_eq!(xiaohu_native_input::vibration::source_of("vibration_gunfire"), Some(xiaohu_native_input::vibration::Source::Gunfire));
+    }
 
     #[test]
     fn the_buttons_pictures_can_be_chosen_with_truekeys_too() {

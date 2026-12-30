@@ -9,19 +9,21 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, SetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstFileW, GetFileAttributesW,
-    GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReadFile, WIN32_FIND_DATAW,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_FLAG_RANDOM_ACCESS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstFileW, GetFileAttributesW,
+    GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReOpenFile, ReadFile, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Threading::SetEvent;
 
 use super::imports::Ours;
+use super::mod_textures::Laid;
 use super::reads::{self, Packing, Read, Source};
+use super::storage;
 
 /// What the engine calls a drive, and the folder in its place.
 pub(super) struct Drive {
@@ -37,6 +39,14 @@ impl Drive {
         }
         Drive { letter, folder }
     }
+}
+
+/// How the game's files are opened. With `XIAOHU_NATIVE_PC_FILES_RANDOM=1` (off until it is measured) Windows is told that they are read here and there, and reads nothing
+/// ahead of what is asked for: the next piece of a packed file of some gigabytes is seldom the one behind, and [`super::reads`] puts those together that are.
+/// (Whose idea it is: CREDITS.md.)
+fn here_and_there() -> u32 {
+    static HOW: OnceLock<u32> = OnceLock::new();
+    *HOW.get_or_init(|| if xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_FILES_RANDOM") { FILE_FLAG_RANDOM_ACCESS } else { 0 })
 }
 
 /// The game's own (`g`), and the one for what it needs only for a while (`t`).
@@ -88,12 +98,19 @@ fn drives() -> &'static [Drive] {
 }
 
 /// A file that is open for reading at any place, by any number of threads at once.
+#[repr(C)]
 pub(super) struct File {
+    /// (Mods know a file as an object of the console's: [`storage`].)
+    _object: storage::Object,
+    /// It was opened through a mod, and what is not packed in it is read through that.
+    pub(super) others: bool,
     /// Handles nobody reads with just now. They are not for overlapped reads, so that the reading thread itself waits for the drive: with an
     /// overlapped one Windows leaves that to threads of its own if it has not got the bytes in memory, and on a busy processor such a read took five
     /// times as long. A library that changes what is read ([`super::file_reads`]) needs reads that have ended when Windows answers, too.
     /// (With one such handle Windows makes one read wait for the other, so there are as many as there were reads at once.)
     free: Mutex<Vec<Handle>>,
+    /// The file itself for as long as the game runs, wherever it is put meanwhile ([`Self::open_for_good`]). Nobody reads with this one.
+    kept: Option<Handle>,
     /// Where it is, for Windows; it ends with a nought.
     path: Box<[u16]>,
     /// As the engine spells it, in small letters.
@@ -101,12 +118,15 @@ pub(super) struct File {
     pub(super) bytes: u64,
     /// When it was last written.
     pub(super) time: u64,
+    /// What mods have laid over it, if it is a pool of textures.
+    laid: Option<&'static Laid>,
 }
 
 /// A handle of our own.
 struct Handle(HANDLE);
-// SAFETY: Windows' handle, which any thread may use.
+// SAFETY: Windows' handle, which any thread may use, and several at once.
 unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: its own.
@@ -117,7 +137,19 @@ impl Drop for Handle {
 impl File {
     /// `path` ends with a nought.
     pub(super) fn open(path: &[u16], name: &str) -> io::Result<File> {
-        let handle = Self::opened(path, 0)?;
+        Self::of(Self::opened(path, here_and_there())?, path, name)
+    }
+
+    /// The same of a file that nobody can write to from now on, and nobody is writing just now. It may be put elsewhere or taken away, and another one may
+    /// come in its place: whoever reads it, and however many at once, reads this one.
+    pub(super) fn open_for_good(path: &[u16], name: &str) -> io::Result<File> {
+        let kept = Self::opened_beside(path, 0, FILE_SHARE_READ | FILE_SHARE_DELETE)?;
+        let mut file = Self::of(Self::same(&kept)?, path, name)?;
+        file.kept = Some(kept);
+        Ok(file)
+    }
+
+    fn of(handle: Handle, path: &[u16], name: &str) -> io::Result<File> {
         // SAFETY: a structure of numbers.
         let mut about: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: the file's handle, and room for the answer.
@@ -126,17 +158,45 @@ impl File {
         }
         let long = |high: u32, low: u32| u64::from(high) << 32 | u64::from(low);
         Ok(File {
+            _object: storage::Object::of_a_file(),
+            others: false,
             free: Mutex::new(vec![handle]),
+            kept: None,
             path: path.into(),
             name: name.to_lowercase().into(),
             bytes: long(about.nFileSizeHigh, about.nFileSizeLow),
             time: long(about.ftLastWriteTime.dwHighDateTime, about.ftLastWriteTime.dwLowDateTime),
+            laid: None,
         })
     }
 
+    /// For [`storage`]: the file the engine calls `path`, for as long as the game runs.
+    pub(super) fn for_others(path: &str) -> io::Result<&'static File> {
+        let there: Vec<u16> = real(drives(), kept(), path).into_iter().chain([0]).collect();
+        let mut file = open_patiently(&there, path)?;
+        file.others = true;
+        Ok(Box::leak(Box::new(file)))
+    }
+
+    /// The same file as the game is to see it, with this laid over it.
+    pub(super) fn under(self, laid: Option<&'static Laid>) -> File {
+        File { laid, ..self }
+    }
+
+    /// One more handle of the file another one is of, by that and not by where it is.
+    fn same(kept: &Handle) -> io::Result<Handle> {
+        // SAFETY: a handle that is open.
+        let handle = unsafe { ReOpenFile(kept.0, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0) };
+        if handle == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(Handle(handle)) }
+    }
+
     fn opened(path: &[u16], how: u32) -> io::Result<Handle> {
+        Self::opened_beside(path, how, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+    }
+
+    /// `share`: what others may do with the file meanwhile.
+    fn opened_beside(path: &[u16], how: u32, share: u32) -> io::Result<Handle> {
         assert_eq!(path.last(), Some(&0));
-        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         // SAFETY: a path with its end.
         let handle = unsafe {
             CreateFileW(path.as_ptr(), GENERIC_READ, share, std::ptr::null(), OPEN_EXISTING, how, std::ptr::null_mut())
@@ -147,6 +207,10 @@ impl File {
     /// Opens it once more. A handle for a drive that went stays dead, though the drive is back and has the same letter. (Others may be reading with the
     /// old one just now: it stays open. That is seldom.)
     fn anew(&self) {
+        // (One that is kept is opened by that, and never by its place: another file may be there.)
+        if self.kept.is_some() {
+            return;
+        }
         match File::open(&self.path, &self.name) {
             Ok(same) if (same.bytes, same.time) == (self.bytes, self.time) => {
                 *self.free.lock().unwrap_or_else(|e| e.into_inner()) = same.free.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -162,8 +226,17 @@ impl File {
         super::file_reads::changed()
     }
 
-    /// All of `out`, from the file's byte `at` on. What cannot be read now is tried again for some seconds ([`PAUSES`]).
-    pub(super) fn read(&self, mut at: u64, mut out: &mut [u8]) -> io::Result<()> {
+    /// All of `out`, from the file's byte `at` on, with what mods have laid over it. (Whoever wants bytes of a file comes by here, so there is no other place
+    /// where they are to be thought of.)
+    pub(super) fn read(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
+        match self.laid {
+            Some(laid) => laid.read(at, out, |at, out| self.own(at, out)),
+            None => self.own(at, out),
+        }
+    }
+
+    /// All of `out`, from the file's own byte `at` on. What cannot be read now is tried again for some seconds ([`PAUSES`]).
+    fn own(&self, mut at: u64, mut out: &mut [u8]) -> io::Result<()> {
         let mut pauses = PAUSES.into_iter();
         while !out.is_empty() {
             match self.some(at, out) {
@@ -210,7 +283,11 @@ impl File {
         }
         // SAFETY: the sectors, which are bytes.
         let all = unsafe { std::slice::from_raw_parts(sectors.as_ptr().cast::<u8>(), n as usize) };
-        all.get(before..before + bytes).map(<[u8]>::to_vec).ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+        let mut found = all.get(before..before + bytes).map(<[u8]>::to_vec).ok_or(io::ErrorKind::UnexpectedEof)?;
+        if let Some(laid) = self.laid {
+            laid.change(at, &mut found);
+        }
+        Ok(found)
     }
 
     fn some(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
@@ -218,7 +295,7 @@ impl File {
         const MOST: usize = 1 << 30;
         let free = || self.free.lock().unwrap_or_else(|e| e.into_inner());
         let one = free().pop();
-        let one = one.map_or_else(|| Self::opened(&self.path, 0), Ok)?;
+        let one = one.map_or_else(|| self.kept.as_ref().map_or_else(|| Self::opened(&self.path, 0), Self::same), Ok)?;
         // SAFETY: a structure of numbers and nothing.
         let mut place: OVERLAPPED = unsafe { std::mem::zeroed() };
         place.Anonymous.Anonymous.Offset = at as u32;
@@ -365,18 +442,45 @@ impl GameFile {
             let words: Box<[u64]> = head[BEFORE..table].chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap_or_default())).collect();
             made.bytes = word(8) & 0xFF_FFFF_FFFF;
             made.entries = entries;
-            made.table = Box::leak(words).as_ptr();
+            made.table = match file.laid {
+                // (Longer, and there for good as well.)
+                Some(laid) => {
+                    (made.bytes, made.entries) = (laid.all, laid.words.len() as u32);
+                    laid.words.as_ptr()
+                }
+                None => Box::leak(words).as_ptr(),
+            };
             made.mark = sixteen(&head[table..]);
         }
         Ok(made)
     }
 
     fn table(&self) -> &[u64] {
-        if self.table.is_null() {
+        // (A mod may put a longer one there while the game runs: first the table, then how many words. So they are read the other way round, and there are
+        // never fewer words than it says.)
+        // SAFETY: two fields of this object, each of which is written at once.
+        let (entries, table) = unsafe {
+            let entries = AtomicU32::from_ptr((&raw const self.entries).cast_mut()).load(Acquire);
+            (entries, AtomicPtr::from_ptr((&raw const self.table).cast_mut().cast::<*mut u64>()).load(Acquire))
+        };
+        if table.is_null() {
             return &[];
         }
         // SAFETY: made with so many words, for good.
-        unsafe { std::slice::from_raw_parts(self.table, self.entries as usize) }
+        unsafe { std::slice::from_raw_parts(table, entries as usize) }
+    }
+
+    /// Makes it the engine's for good, with the file as a mod gives it, if it does ([`storage`]).
+    fn through_others(self, path: &str) -> *const GameFile {
+        let Some(theirs) = storage::open(path) else { return Box::leak(Box::new(self)) };
+        let place = storage::low(size_of::<GameFile>()).cast::<GameFile>();
+        // SAFETY: room for one, for good. (A mod finds this object by the file at its beginning. So that file is put in last, in its place: what is left
+        // of the object elsewhere, where it was made, has another one.)
+        unsafe {
+            place.write(self);
+            (&raw mut (*place).file).write_volatile(theirs);
+        }
+        place
     }
 
     /// What has to be read for the bytes of it from `at` on, to go to `to`. Nothing if the file does not have them, or not in that way: what is
@@ -504,7 +608,7 @@ fn there(name: &str) -> Vec<u16> {
 
 /// # Safety
 /// Nothing, or a text with an end.
-unsafe fn wide(text: *const u16) -> String {
+pub(super) unsafe fn wide(text: *const u16) -> String {
     if text.is_null() {
         return String::new();
     }
@@ -573,6 +677,8 @@ fn opened(path: *const c_char) -> *const GameFile {
     // SAFETY: the engine's text.
     let Some(path) = (unsafe { path_of(path) }) else { return std::ptr::null() };
     let there: Vec<u16> = real(drives(), kept(), &path).into_iter().chain([0]).collect();
+    // (Before it is opened: a mod may have to be waited for.)
+    let through_others = storage::wanted(&path);
     let file = match open_patiently(&there, &path) {
         Ok(file) => file,
         Err(why) if is_held(&why) => {
@@ -586,7 +692,10 @@ fn opened(path: *const c_char) -> *const GameFile {
         }
     };
     listed(format_args!("{path} has {} bytes", file.bytes));
-    match GameFile::new(file) {
+    // (Never both: who has a hand in it already keeps it.)
+    let laid = if storage::taken() { None } else { super::mod_textures::over(&file) };
+    match GameFile::new(file.under(laid)) {
+        Ok(file) if through_others => file.through_others(&path),
         Ok(file) => Box::leak(Box::new(file)),
         Err(why) => {
             said(format_args!("{path} cannot be read: {why}"));
@@ -635,6 +744,17 @@ extern "system" fn open_many(many: *const Many) -> u8 {
     1
 }
 
+/// `XIAOHU_NATIVE_FILES_ZERO_PAST_EOF=0` reverts to leaving the output buffer untouched on reads past EOF (proven-fault fix, ON by default).
+/// Read-past-EOF zero-fill fix (Me, GPL-3.0).
+fn zero_past_eof() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| zero_past_eof_of(std::env::var("XIAOHU_NATIVE_FILES_ZERO_PAST_EOF").ok().as_deref()))
+}
+
+fn zero_past_eof_of(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].contains(&v.trim().to_ascii_lowercase().as_str()))
+}
+
 /// The engine reads a part of a file, and waits for it.
 extern "system" fn read(file: *const GameFile, at: u64, out: *mut u8, bytes: u32) {
     // SAFETY: the engine's object, which is there for good.
@@ -642,7 +762,13 @@ extern "system" fn read(file: *const GameFile, at: u64, out: *mut u8, bytes: u32
     match file.reads(at, out as usize, u64::from(bytes)) {
         // (What did not work is said there, and noughts.)
         Some(reads) => _ = reads::now(reads),
-        None => said(format_args!("{}: {bytes} bytes from {at:#x} on cannot be read", file.file.name)),
+        None => {
+            said(format_args!("{}: {bytes} bytes from {at:#x} on cannot be read", file.file.name));
+            if zero_past_eof() && !out.is_null() && bytes != 0 {
+                // SAFETY: `out` is the caller's `bytes`-byte output buffer.
+                unsafe { out.write_bytes(0, bytes as usize) };
+            }
+        }
     }
 }
 

@@ -354,3 +354,130 @@ fn a_hit_finds_the_normal_of_its_triangle() {
     s.d.rec.segment();
     s.d.quiet();
 }
+
+/// An updatable bottom-level structure with packed triangles reuses its unpacked index buffer and
+/// cached update scratch across `PERFORM_UPDATE` refits (including after compaction), while a full
+/// rebuild or unsubmitted list re-unpacks cleanly (`XIAOHU_NATIVE_BLAS_REFIT_CACHE=1`).
+#[test]
+fn dynamic_packed_blas_reuses_unpacked_indices_and_update_scratch() {
+    use super::super::super::rays::TEST_REFIT_CACHE;
+    let was = TEST_REFIT_CACHE.replace(true);
+    let scene = Scene::new();
+    TEST_REFIT_CACHE.set(was);
+    let Some(mut s) = scene else { return };
+    let floats = |c: &[[f32; 3]]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+    let verts = HIGH + 0x100;
+    s.d.write(verts, &floats(&[corners(0.0, 5.0), corners(2.0, 6.0)].concat()));
+    let packed = HIGH + 0x504;
+    let blocks = [2, 2, 0, 0, 0, 0, 0, 0, 3, 0, 0, 1 << 7 | 2 << 14, 1 << 21 | 1 << 7 | 2 << 14];
+    s.d.write(packed, &blocks);
+    s.d.write(packed + 52, &[1 << 16, 2 | 3 << 16, 4 | 5 << 16]);
+    let geom = s.geometry([53, 6], [6, 6], 0, packed, verts, 12);
+    let size = s.size_object(SIZES);
+    s.d.write(SIZES, &[0, 0]);
+    let (rec, at) = s.record(ALLOW_UPDATE | ALLOW_COMPACTION | 4, &[geom], size);
+
+    // SAFETY: record of the test's.
+    unsafe { s.d.rec.build(&[rec], &[at], &[0]) };
+    let unpacked_after_build = s.d.r.rays.counts.unpacked.load(Relaxed);
+    let asked_after_build = s.d.r.rays.counts.asked.load(Relaxed);
+    assert_eq!(unpacked_after_build, 1);
+
+    s.top(&[(0.0, 1, at)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (hit(10000, 5.0, 2, 0.0), hit(10001, 6.0, 2, 2.0)));
+
+    s.d.write(verts, &floats(&[corners(0.0, 7.5), corners(2.0, 8.5)].concat()));
+    let asked_before_refit = s.d.r.rays.counts.asked.load(Relaxed);
+    // SAFETY: record of the test's.
+    unsafe { s.d.rec.build(&[rec], &[at], &[1]) };
+    assert_eq!(s.d.r.rays.counts.unpacked.load(Relaxed), unpacked_after_build);
+    assert_eq!(s.d.r.rays.counts.asked.load(Relaxed), asked_before_refit);
+
+    s.top(&[(0.0, 2, at)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (hit(20000, 7.5, 2, 0.0), hit(20001, 8.5, 2, 2.0)));
+
+    let unpacked_before_rebuild = s.d.r.rays.counts.unpacked.load(Relaxed);
+    let asked_before_rebuild = s.d.r.rays.counts.asked.load(Relaxed);
+    // SAFETY: record of the test's.
+    unsafe { s.d.rec.build(&[rec], &[at], &[0]) };
+    let unpacked_after_rebuild = s.d.r.rays.counts.unpacked.load(Relaxed);
+    assert_eq!(unpacked_after_rebuild, unpacked_before_rebuild + 1);
+    assert_eq!(s.d.r.rays.counts.asked.load(Relaxed), asked_before_rebuild + 1);
+    s.d.rec.segment();
+
+    let compact_size = s.d.memory(SIZES, 2)[0];
+    assert!(compact_size > 0x40);
+    let small = s.d.r.rays.take(compact_size.into()).unwrap();
+    // SAFETY: addresses of the test's.
+    unsafe { s.d.rec.make_small(&[at], &[small]) };
+    assert!(s.d.r.rays.given_back(at, ""));
+    (0..8).for_each(|_| s.d.r.frame());
+
+    s.d.write(verts, &floats(&[corners(0.0, 3.0), corners(2.0, 4.0)].concat()));
+    let asked_before_compact_refit = s.d.r.rays.counts.asked.load(Relaxed);
+    // SAFETY: record of the test's.
+    unsafe { s.d.rec.build(&[rec], &[small], &[1]) };
+    assert_eq!(s.d.r.rays.counts.unpacked.load(Relaxed), unpacked_after_rebuild);
+    assert_eq!(s.d.r.rays.counts.asked.load(Relaxed), asked_before_compact_refit);
+
+    s.top(&[(0.0, 3, small)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (hit(30000, 3.0, 2, 0.0), hit(30001, 4.0, 2, 2.0)));
+    assert!(s.d.r.rays.counts.asked.load(Relaxed) > asked_after_build);
+
+    // Wasted (unsubmitted) rebuild list must not poison a subsequent refit.
+    let (rec2, at2) = s.record(ALLOW_UPDATE | 4, &[geom], 0);
+    // SAFETY: record of the test's.
+    unsafe { s.d.rec.build(&[rec2], &[at2], &[0]) };
+    s.d.rec.segment();
+    let unpacked_before_wasted = s.d.r.rays.counts.unpacked.load(Relaxed);
+    // SAFETY: record of the test's.
+    unsafe { s.d.rec.build(&[rec2], &[at2], &[0]) };
+    assert_eq!(s.d.r.rays.counts.unpacked.load(Relaxed), unpacked_before_wasted + 1);
+    if let Some(open) = s.d.rec.open.take() {
+        // SAFETY: test-owned list closed before wasting.
+        let _ = unsafe { open.list.Close() };
+        s.d.r.lists.waste(open);
+    }
+    s.d.rec.worked = false;
+    s.d.write(verts, &floats(&[corners(0.0, 9.0), corners(2.0, 10.0)].concat()));
+    // SAFETY: record of the test's.
+    unsafe { s.d.rec.build(&[rec2], &[at2], &[1]) };
+    assert_eq!(s.d.r.rays.counts.unpacked.load(Relaxed), unpacked_before_wasted + 2);
+    s.top(&[(0.0, 4, at2)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (hit(40000, 9.0, 2, 0.0), hit(40001, 10.0, 2, 2.0)));
+
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+/// With `XIAOHU_NATIVE_RT_SMALL_FILES` unset (default OFF), structures of files lie where their address says, at their full size.
+#[test]
+fn structures_of_files_stay_as_they_are_built_by_default() {
+    let Some(mut s) = Scene::new() else { return };
+    let plain = HIGH + 0x1000;
+    let many: Vec<u32> = (0..64).flat_map(|i| corners(0.0, 5.0 + i as f32)).flatten().map(f32::to_bits).collect();
+    s.d.write(plain, &many);
+    let own = s.geometry([0, 6], [0, 192], 0, 0, plain, 12);
+    let (record, unused) = s.record(4, &[own], 0);
+    s.d.r.rays.given_back(unused, "");
+    // SAFETY: a record of the test's.
+    let at = unsafe { s.d.r.rays.take_of_file(record + 0x28) }.expect("memory for a structure");
+    // SAFETY: as above.
+    unsafe { s.d.rec.unpack(&[at], &[record]) };
+    let before = s.d.r.rays.lies(at).expect("a structure");
+    for n in 0..24 {
+        let top = s.top(&[(0.0, 1, at)]);
+        assert_eq!(s.hits()[0], hit(10000, 5.0, 64, 0.0), "frame {n}");
+        assert!(s.d.r.rays.given_back(top, ""));
+        s.d.r.frame();
+    }
+    assert_eq!((before.0, s.d.r.rays.lies(at).unwrap()), (at, before));
+    assert!(s.d.r.rays.at(at).unwrap().1.unwrap().flags & ALLOW_COMPACTION == 0);
+    s.d.rec.segment();
+    assert!(s.d.r.rays.given_back(at, ""));
+    s.d.quiet();
+}

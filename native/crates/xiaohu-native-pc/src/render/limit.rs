@@ -4,8 +4,9 @@
 //! Windows says what it gives us of the card. The player may want the game to stay under less ([`set_most`]). And with [`set_beside`] the textures of the
 //! files go into ordinary memory where the card would come nearer than a tenth to that: the card reads them there over the bus, which is slow, but
 //! what it draws into and its structures for rays keep their places. (Without it Windows chooses what goes, and brings it back late.)
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0};
 
@@ -16,6 +17,127 @@ static BESIDE: AtomicBool = AtomicBool::new(false);
 const FREE: u64 = 512 << 20;
 /// So much of the PC's memory, and of what Windows can promise of it, is left to others.
 const OTHERS: u64 = 2 << 30;
+/// Smaller system-RAM reserve when the automatic VRAM guard spills textures on 16 GB PCs.
+const OTHERS_GUARDED: u64 = 768 << 20;
+
+/// Opt-in automatic VRAM spill guard (`XIAOHU_NATIVE_VRAM_GUARD=1`, OFF by default).
+const GUARD_SWITCH: &str = "XIAOHU_NATIVE_VRAM_GUARD";
+/// Opt-in automatic 1-level texture step-down when VRAM stays over budget (`XIAOHU_NATIVE_AUTO_TEXTURE_STEP=1`, OFF by default).
+const STEP_SWITCH: &str = "XIAOHU_NATIVE_AUTO_TEXTURE_STEP";
+
+static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STEP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+const GUARD_NEAR_FULL: u64 = 96 << 20;
+const GUARD_TARGET_FREE: u64 = 256 << 20;
+const GUARD_RELEASE_FREE: i64 = 576 << 20;
+const GUARD_HOLD: Duration = Duration::from_secs(2);
+
+const STEP_OVER_BY: u64 = 64 << 20;
+const STEP_OVER_HOLD: Duration = Duration::from_secs(5);
+const STEP_RECOVER_FREE: u64 = 1200 << 20;
+const STEP_RECOVER_HOLD: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct SpillGuard {
+    near_since: Option<Instant>,
+    active: bool,
+}
+
+impl SpillGuard {
+    fn update(&mut self, [used, room]: [u64; 2], now: Instant) -> bool {
+        if room == 0 {
+            return self.active;
+        }
+        if self.active {
+            self.active = left_for(false, [used, room]) < GUARD_RELEASE_FREE;
+            self.near_since = None;
+        } else if used.saturating_add(GUARD_NEAR_FULL) >= room {
+            let since = *self.near_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= GUARD_HOLD {
+                self.active = true;
+                self.near_since = None;
+            }
+        } else {
+            self.near_since = None;
+        }
+        self.active
+    }
+}
+
+#[derive(Default)]
+struct MipStepGuard {
+    since: Option<Instant>,
+    stepped: bool,
+}
+
+impl MipStepGuard {
+    fn update(&mut self, [used, room]: [u64; 2], now: Instant) -> bool {
+        if room == 0 {
+            return self.stepped;
+        }
+        let (should_flip, hold) = if self.stepped {
+            (used.saturating_add(STEP_RECOVER_FREE) < room, STEP_RECOVER_HOLD)
+        } else {
+            (used > room.saturating_add(STEP_OVER_BY), STEP_OVER_HOLD)
+        };
+        if !should_flip {
+            self.since = None;
+        } else {
+            let since = *self.since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= hold {
+                self.stepped = !self.stepped;
+                self.since = None;
+            }
+        }
+        self.stepped
+    }
+}
+
+fn guard_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on(GUARD_SWITCH))
+}
+
+fn step_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on(STEP_SWITCH))
+}
+
+/// Samples current local VRAM `[used, room]` for the automatic spill guard and mip step-down.
+pub(super) fn observe(usage: [u64; 2]) {
+    let now = Instant::now();
+    if guard_enabled() && !BESIDE.load(Relaxed) {
+        static STATE: Mutex<SpillGuard> = Mutex::new(SpillGuard { near_since: None, active: false });
+        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let active = state.update(usage, now);
+        if GUARD_ACTIVE.swap(active, Relaxed) != active {
+            tracing::info!(
+                "PC renderer: automatic VRAM spill guard {} ({} of {} MiB; {GUARD_SWITCH}=1)",
+                if active { "engaged" } else { "released" },
+                usage[0] >> 20,
+                usage[1] >> 20
+            );
+        }
+    } else if GUARD_ACTIVE.swap(false, Relaxed) {
+        tracing::info!("PC renderer: automatic VRAM spill guard yielded to manual setting");
+    }
+
+    if step_enabled() {
+        static STATE: Mutex<MipStepGuard> = Mutex::new(MipStepGuard { since: None, stepped: false });
+        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let stepped = state.update(usage, now);
+        if STEP_ACTIVE.swap(stepped, Relaxed) != stepped {
+            crate::engine::set_auto_coarser(u32::from(stepped));
+            tracing::info!(
+                "PC renderer: automatic texture step {} ({} of {} MiB; {STEP_SWITCH}=1)",
+                if stepped { "dropped 1 mip level" } else { "restored full requested detail" },
+                usage[0] >> 20,
+                usage[1] >> 20
+            );
+        }
+    }
+}
 
 /// The game is to stay under so many MiB of the card's memory; none: under what Windows gives it. Counts at once.
 pub(crate) fn set_most(mib: Option<u64>) {
@@ -33,7 +155,12 @@ pub(crate) fn set_beside(on: bool) {
 }
 
 pub(crate) fn beside() -> bool {
-    BESIDE.load(Relaxed)
+    BESIDE.load(Relaxed) || GUARD_ACTIVE.load(Relaxed) || super::leave::active()
+}
+
+/// The player wants them there, or the older guard does: then those say how much has to go, and not [`super::leave`].
+pub(super) fn is_asked_for() -> bool {
+    BESIDE.load(Relaxed) || GUARD_ACTIVE.load(Relaxed)
 }
 
 /// Whether the player set an explicit video memory limit (`card_budget` / `XIAOHU_NATIVE_CARD_BUDGET_MB`).
@@ -53,9 +180,123 @@ const SET: &str = "XIAOHU_NATIVE_CARD8_SET";
 /// The set is for a card, or a limit of the player's, with less than this.
 const SET_BELOW: u64 = 9 << 30;
 
-/// Whether the part with this switch is on: as its own switch says; without a word of its own, where the set for small cards is on.
+/// What [`SET`] turns on.
+const FOUR: &[&str] = &["XIAOHU_NATIVE_FREE_DEAD_TARGETS", "XIAOHU_NATIVE_FIXED_ROOM_SMALL", "XIAOHU_NATIVE_RAY_NORMALS", "XIAOHU_NATIVE_RAY_LIST_SHORT"];
+
+const ALL: &str = "XIAOHU_NATIVE_CARD_SET";
+/// Cards sold with 10 and 12 GB show less than this, one of 16 more.
+const ALL_BELOW: u64 = 25 << 29;
+/// What [`ALL`] turns on with less than 9 GiB. None of it but the last is seen: the first three take less from the start, the next two let old targets go before a
+/// texture loses detail, and Windows is asked to take from other programs first.
+const EIGHT: &[&str] = &[
+    "XIAOHU_NATIVE_FIXED_ROOM_SMALL",
+    "XIAOHU_NATIVE_RAY_NORMALS",
+    "XIAOHU_NATIVE_RAY_LIST_SHORT",
+    "XIAOHU_NATIVE_FREE_DEAD_TARGETS",
+    "XIAOHU_NATIVE_DEAD_BY_PAGES",
+    "XIAOHU_NATIVE_FG_SPARE_BACK",
+    "XIAOHU_NATIVE_VRAM_RESERVE",
+    // (The one that can be seen, and it acts last: only once Windows has moved something out, far textures can be a step coarser.)
+    "XIAOHU_NATIVE_CARD_LINE",
+];
+/// The same from 9 GiB on, up to a card of 12 GB. (Such a card has all the textures of the console, and there it is old targets and corners that are many.)
+const TWELVE: &[&str] = &[
+    "XIAOHU_NATIVE_RAY_NORMALS",
+    "XIAOHU_NATIVE_RAY_LIST_SHORT",
+    "XIAOHU_NATIVE_FREE_DEAD_TARGETS",
+    "XIAOHU_NATIVE_DEAD_BY_PAGES",
+    "XIAOHU_NATIVE_FG_SPARE_BACK",
+    "XIAOHU_NATIVE_VRAM_RESERVE",
+];
+
+/// Whether the part with this switch is on: as its own switch says; without a word of its own, where a set it belongs to is on.
 pub(super) fn in_set(switch: &str) -> bool {
-    decided(std::env::var_os(switch).is_some().then(|| xiaohu_native_core::switch::on(switch)), set)
+    decided(std::env::var_os(switch).is_some().then(|| xiaohu_native_core::switch::on(switch)), || all().contains(&switch) || FOUR.contains(&switch) && set())
+}
+
+const MODE: &str = "XIAOHU_NATIVE_EIGHT_GB_MODE";
+/// What [`MODE`] asks for: the set by the size of the card, on every maker's, and that Windows is told which textures matter least. The textures do not move into new
+/// memory by themselves then ([`super::strayed`], `comes_back`). (Not that textures leave by our own hand, [`super::leave`], nor that new structures for rays
+/// wait, `XIAOHU_NATIVE_RAYS_WAIT`: neither has done anything in a run yet.)
+const MODE_PARTS: [&str; 2] = [ALL, super::files_heat::SWITCH];
+
+/// `XIAOHU_NATIVE_EIGHT_GB_MODE=1`, the row "8 GB mode" of F1 (off by itself, from the next start on): [`MODE_PARTS`] together. Nobody has measured yet what it
+/// brings. (Nothing is kept of the answer: somebody may ask before the menu's file has said the word.)
+pub(super) fn mode() -> bool {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let on = xiaohu_native_core::switch::on(MODE);
+    if on {
+        SAID.call_once(|| tracing::info!("PC renderer: the mode for cards that run full asks for {} ({MODE}=1; a word of their own goes before it)", MODE_PARTS.map(|name| name.trim_start_matches("XIAOHU_NATIVE_")).join(", ")));
+    }
+    on
+}
+
+/// What the switch itself says, if it says anything.
+fn own_word(switch: &str) -> Option<bool> {
+    std::env::var_os(switch).is_some_and(|v| !v.is_empty()).then(|| xiaohu_native_core::switch::on(switch))
+}
+
+fn asked(own: Option<bool>, switch: &str, mode: bool) -> bool {
+    decided(own, || mode && MODE_PARTS.contains(&switch))
+}
+
+/// Whether the part with this switch is on: as its own switch says; without a word of its own, where [`MODE`] asks for it.
+pub(super) fn by_mode(switch: &str) -> bool {
+    asked(own_word(switch), switch, mode())
+}
+
+/// The parts for a card, or a limit, of so many bytes (0: nobody knows).
+fn parts_for(bytes: u64) -> &'static [&'static str] {
+    match bytes {
+        0 => &[],
+        _ if is_for(bytes) => EIGHT,
+        _ if bytes < ALL_BELOW => TWELVE,
+        _ => &[],
+    }
+}
+
+/// `XIAOHU_NATIVE_CARD_SET=1`: one word for all that gives memory of a card of 6 to 12 GB back and is meant not to be seen,
+/// by the size of the card or of the player's limit. By itself on an NVIDIA card with less than 9 GiB where the
+/// start asks for generated pictures ([`by_itself`]; `=0`: nowhere). The own switch of each part goes before it, so one can be left out (`docs/PC_RENDER.md`, "A full card").
+fn all() -> &'static [&'static str] {
+    static PARTS: OnceLock<&'static [&'static str]> = OnceLock::new();
+    *PARTS.get_or_init(|| {
+        let bytes = there_is();
+        let said = own_word(ALL);
+        let by_mode = said.is_none() && by_mode(ALL);
+        let generates = super::generate::is_on();
+        if !said.unwrap_or_else(|| by_mode || by_itself(super::first_card().map(|(maker, _)| maker), bytes, generates)) {
+            if said.is_none() && is_for(bytes) {
+                tracing::info!("PC renderer: {ALL} is off by itself on {} MiB: it is for NVIDIA's cards, and where frame generation is asked for at the start (asked for: {generates})", bytes >> 20);
+            }
+            return &[];
+        }
+        let parts = parts_for(bytes);
+        let names: Vec<&str> = parts.iter().map(|name| name.trim_start_matches("XIAOHU_NATIVE_")).collect();
+        let what = if names.is_empty() { "nothing, it is for cards of 6 to 12 GB".into() } else { names.join(", ") };
+        let why = match (said.is_some(), by_mode) {
+            (true, _) => "=1",
+            (_, true) => ", which the mode for cards that run full asks for (=0: not),",
+            _ => " by itself, as frame generation is asked for (=0: not),",
+        };
+        tracing::info!("PC renderer: {ALL}{why} on {} MiB turns on: {what}", bytes >> 20);
+        parts
+    })
+}
+
+/// Whether the set is on without a word of the player's: held to 8 GB, an RTX 4070 with DLSS 2x lost its made pictures for half of ten minutes without it,
+/// because the card was full, and never with it: 63 shown frames a second against 80, though 44 real ones against 40 (30 Dec 2026). So without
+/// generated pictures it stays off. Nobody has tried it on other makers' cards, nor what it brings a card of 10 or 12 GB.
+fn by_itself(maker: Option<u32>, bytes: u64, generates: bool) -> bool {
+    maker == Some(0x10de) && is_for(bytes) && generates
+}
+
+/// The bytes of the card, or of the player's limit. (The first parts are asked for before the renderer has its card.)
+fn there_is() -> u64 {
+    of(match super::card_memory() {
+        0 => super::card_memory_to_be(),
+        bytes => bytes,
+    })
 }
 
 fn decided(own: Option<bool>, set: impl FnOnce() -> bool) -> bool {
@@ -71,11 +312,7 @@ fn set() -> bool {
         if !xiaohu_native_core::switch::on(SET) {
             return false;
         }
-        // (The first parts are asked for before the renderer has its card.)
-        let bytes = of(match super::card_memory() {
-            0 => super::card_memory_to_be(),
-            bytes => bytes,
-        });
+        let bytes = there_is();
         let on = is_for(bytes);
         let why = if on { "" } else { ": it is for less than 9 GiB" };
         tracing::info!("PC renderer: the set for small cards is {} ({SET}, {} MiB){why}", if on { "on" } else { "off" }, bytes >> 20);
@@ -87,10 +324,18 @@ fn is_for(bytes: u64) -> bool {
     bytes != 0 && bytes < SET_BELOW
 }
 
+fn left_for(manual: bool, [used, room]: [u64; 2]) -> i64 {
+    let line = if manual {
+        room.saturating_sub((room / 10).max(FREE))
+    } else {
+        room.saturating_sub(GUARD_TARGET_FREE)
+    };
+    line as i64 - used as i64
+}
+
 /// What is left until textures go beside the card (below nought: what is over), with `used` bytes of a limit of `room`.
 pub(super) fn left([used, room]: [u64; 2]) -> i64 {
-    let line = room.saturating_sub((room / 10).max(FREE));
-    line as i64 - used as i64
+    left_for(BESIDE.load(Relaxed) || !GUARD_ACTIVE.load(Relaxed), [used, room])
 }
 
 /// Memory of the PC's own that only the card uses.
@@ -105,12 +350,47 @@ pub(super) fn ordinary() -> D3D12_HEAP_PROPERTIES {
 
 /// Whether the PC has so many bytes of its memory for the card, with enough left for everybody else.
 pub(super) fn ordinary_has(bytes: u64) -> bool {
-    crate::system::ram::now().is_some_and(|ram| ram.free.min(ram.promise) >= bytes + OTHERS)
+    // (What leaves the card by our own hand, [`super::leave`], leaves others as much as what the player sends there.)
+    let reserve = if BESIDE.load(Relaxed) || !GUARD_ACTIVE.load(Relaxed) { OTHERS } else { OTHERS_GUARDED };
+    crate::system::ram::now().is_some_and(|ram| stays_free([ram.free, ram.promise], bytes, reserve))
+}
+
+/// Whether `reserve` bytes are still there for others, free and to be promised, when `bytes` are taken.
+fn stays_free([free, promise]: [u64; 2], bytes: u64, reserve: u64) -> bool {
+    free.min(promise) >= bytes.saturating_add(reserve)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mode_asks_for_two_and_a_word_of_their_own_goes_before_it() {
+        assert_eq!(MODE_PARTS, ["XIAOHU_NATIVE_CARD_SET", "XIAOHU_NATIVE_TEXTURE_HEAT"]);
+        for part in MODE_PARTS {
+            assert!(asked(None, part, true) && !asked(None, part, false), "{part}");
+            assert!(!asked(Some(false), part, true) && asked(Some(true), part, false), "{part}: its own word goes first");
+        }
+        // For nothing else: not for what has not run yet, nor for the textures' move into new memory.
+        for other in ["XIAOHU_NATIVE_TEXTURES_LEAVE", "XIAOHU_NATIVE_RAYS_WAIT", "XIAOHU_NATIVE_FETCH_BACK", "XIAOHU_NATIVE_VRAM_GUARD", "XIAOHU_NATIVE_AUTO_TEXTURE_STEP", MODE] {
+            assert!(!asked(None, other, true), "{other}");
+        }
+        // The set goes by the size of the card, so cards of 8, 10 and 12 GB have one, and one of 16 has none.
+        assert_eq!([7_891, 10_053, 12_086, 16_376].map(|mib: u64| parts_for(mib << 20).is_empty()), [false, false, false, true]);
+        if [MODE, "XIAOHU_NATIVE_TEXTURE_HEAT"].iter().all(|name| std::env::var_os(name).is_none()) {
+            assert!(!mode() && !by_mode("XIAOHU_NATIVE_TEXTURE_HEAT"), "nobody asked for it");
+        }
+    }
+
+    #[test]
+    fn two_gigabytes_of_the_pcs_memory_stay_free() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(OTHERS, 2_048 * MIB);
+        let one = |free: u64, promise: u64| stays_free([free * MIB, promise * MIB], 32 * MIB, OTHERS);
+        assert!(one(2_080, 40_000) && !one(2_079, 40_000) && !one(1_200, 40_000));
+        // Free alone is not enough where Windows can promise no more.
+        assert!(!one(8_000, 2_000) && !one(0, 0));
+    }
 
     #[test]
     fn a_tenth_stays_free_and_half_a_gigabyte_at_the_least() {
@@ -128,5 +408,40 @@ mod tests {
         if std::env::var_os(SET).is_none() {
             assert!(!set() && !in_set("XIAOHU_NATIVE_TEST_NOBODY_SETS_THIS"), "nobody asked for it");
         }
+    }
+
+    #[test]
+    fn one_word_picks_the_parts_by_the_size_of_the_card() {
+        // Cards of 6, 8, 10 and 12 GB (an RTX 4070, an RTX 3080 Ti), the limits of 8 and 12 GB on a larger one; one of 16, and nobody knows.
+        let sizes = [6_141, 7_891, 10_053, 11_995, 12_086, 8_192, 12_288, 16_376, 0];
+        let many = sizes.map(|mib: u64| parts_for(mib << 20).len());
+        assert_eq!(many, [EIGHT.len(), EIGHT.len(), TWELVE.len(), TWELVE.len(), TWELVE.len(), EIGHT.len(), TWELVE.len(), 0, 0]);
+        // The larger card's are all among the smaller one's, and so is the older set.
+        assert!(TWELVE.iter().chain(FOUR).all(|part| EIGHT.contains(part)));
+        // By itself on small ones of NVIDIA's alone.
+        assert_eq!([(Some(0x10de), 7_891), (Some(0x10de), 6_141), (Some(0x10de), 10_053), (Some(0x1002), 8_176), (None, 7_891), (Some(0x10de), 0)].map(|(maker, mib): (Option<u32>, u64)| by_itself(maker, mib << 20, true)), [true, true, false, false, false, false]);
+        assert!(!by_itself(Some(0x10de), 7_891 << 20, false), "without generated pictures it only costs");
+    }
+
+    #[test]
+    fn vram_guard_and_mip_step_apply_hysteresis() {
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let room = 7200 * MIB;
+
+        let mut spill = SpillGuard::default();
+        assert!(!spill.update([7150 * MIB, room], t0));
+        assert!(!spill.update([7150 * MIB, room], t0 + Duration::from_secs(1)));
+        assert!(spill.update([7150 * MIB, room], t0 + Duration::from_secs(2)));
+        assert!(spill.update([6800 * MIB, room], t0 + Duration::from_secs(3)));
+        assert!(!spill.update([6300 * MIB, room], t0 + Duration::from_secs(4)));
+
+        let mut mip = MipStepGuard::default();
+        assert!(!mip.update([7300 * MIB, room], t0));
+        assert!(!mip.update([7300 * MIB, room], t0 + Duration::from_secs(4)));
+        assert!(mip.update([7300 * MIB, room], t0 + Duration::from_secs(5)));
+        assert!(mip.update([5900 * MIB, room], t0 + Duration::from_secs(10)));
+        assert!(mip.update([5900 * MIB, room], t0 + Duration::from_secs(39)));
+        assert!(!mip.update([5900 * MIB, room], t0 + Duration::from_secs(40)));
     }
 }

@@ -25,8 +25,9 @@
 //! LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 //! IN THE SOFTWARE.
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Instant;
 
 use windows::core::{GUID, Interface};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -52,6 +53,19 @@ struct Mode {
     most: u32,
 }
 const _: () = assert!(size_of::<Mode>() == 32 && std::mem::offset_of!(Mode, text) == 16 && std::mem::offset_of!(Mode, most) == 28);
+
+/// `APIData_v2`: frame generation signals (`SIGNAL_END_OF_FRAME`).
+#[repr(C)]
+struct Signal {
+    size: u32,
+    version: u32,
+    flags: u32,
+    frame_index: u64,
+    reserved: [u64; 19],
+}
+const _: () = assert!(size_of::<Signal>() == 176 && std::mem::offset_of!(Signal, frame_index) == 16);
+
+const SIGNAL_END_OF_FRAME: u32 = 1 << 5;
 
 type Update = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
 
@@ -113,6 +127,13 @@ impl Api {
         // SAFETY: as above; without a structure it is the wait.
         unsafe { (self.update)(self.object as *mut c_void, std::ptr::null_mut()) }
     }
+
+    /// Signals frame-generation events (`APIData_v2`), e.g. `SIGNAL_END_OF_FRAME`.
+    fn signal(&self, flags: u32) -> i32 {
+        let mut data = Signal { size: size_of::<Signal>() as u32, version: 2, flags, frame_index: 0, reserved: [0; 19] };
+        // SAFETY: the driver's object, and the `APIData_v2` structure.
+        unsafe { (self.update)(self.object as *mut c_void, (&raw mut data).cast()) }
+    }
 }
 
 /// Whether it was told that it is on. And how often it would not.
@@ -158,7 +179,74 @@ fn wanted() -> bool {
     *WANTED.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_ANTILAG2"))
 }
 
+/// Opt-in pairing with frame generation (`XIAOHU_NATIVE_ANTILAG2_FG=1`, off by default so
+/// late-2026 drivers that stall under non-proxy FG stay paused until opted in).
+fn pairing_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_ANTILAG2_FG"))
+}
+
+fn should_run(wanted: bool, generating: bool, paired: bool) -> bool {
+    wanted && (!generating || paired)
+}
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static GENERATES: AtomicBool = AtomicBool::new(false);
+static TICKS: AtomicU64 = AtomicU64::new(0);
+static TOTAL_US: AtomicU64 = AtomicU64::new(0);
+static MAX_US: AtomicU64 = AtomicU64::new(0);
+static ENDS: AtomicU64 = AtomicU64::new(0);
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Called when frame generation turns on or off.
+pub(super) fn generates(on: bool) {
+    GENERATES.store(on, Relaxed);
+}
+
+/// Short state label for the F9 overlay (`None` when not requested or not on AMD).
+pub(super) fn overlay_state() -> Option<&'static str> {
+    if !super::card::is_amds() || !wanted() {
+        return None;
+    }
+    if matches!(API.get(), Some(None)) {
+        return Some("UNAVAILABLE");
+    }
+    if GENERATES.load(Relaxed) && !pairing_wanted() {
+        return Some("PAUSED (FG)");
+    }
+    if ACTIVE.load(Relaxed) { Some("ON") } else { Some("WAITING") }
+}
+
+/// Periodic telemetry line for the renderer log.
+pub(super) fn line() -> Option<String> {
+    if !ACTIVE.load(Relaxed) {
+        return None;
+    }
+    let [ticks, total_us, max_us, ends, refused] = [&TICKS, &TOTAL_US, &MAX_US, &ENDS, &REFUSED].map(|c| c.swap(0, Relaxed));
+    if ticks == 0 && ends == 0 && refused == 0 {
+        return None;
+    }
+    let avg_ms = total_us as f64 / ticks.max(1) as f64 / 1000.0;
+    let max_ms = max_us as f64 / 1000.0;
+    Some(format!("Anti-Lag 2: {ticks} ticks, {avg_ms:.2} ms avg delay, {max_ms:.2} ms max; {ends} frame ends; {refused} refused"))
+}
+
+/// Signals end-of-frame rendering right before present when paired with FG (`XIAOHU_NATIVE_ANTILAG2_FG=1`).
+pub(super) fn end_of_frame() {
+    if !pairing_wanted() || !GENERATES.load(Relaxed) || !ACTIVE.load(Relaxed) {
+        return;
+    }
+    if let Some(Some(api)) = API.get() {
+        let said = api.signal(SIGNAL_END_OF_FRAME);
+        if said == DONE || said == NOTHING {
+            ENDS.fetch_add(1, Relaxed);
+        } else {
+            REFUSED.fetch_add(1, Relaxed);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("Anti-Lag 2: driver refused end-of-frame signal ({:#010x})", said as u32));
+        }
+    }
+}
 
 /// Looked for at the first tick.
 static API: OnceLock<Option<Api>> = OnceLock::new();
@@ -194,6 +282,10 @@ pub(super) fn tick() {
     if !wanted() {
         return;
     }
+    if !should_run(true, GENERATES.load(Relaxed), pairing_wanted()) {
+        rests();
+        return;
+    }
     let api = API.get_or_init(|| {
         let api = open().inspect_err(|why| tracing::info!("Anti-Lag 2: not there: {why}")).ok()?;
         tracing::info!("Anti-Lag 2: on (XIAOHU_NATIVE_ANTILAG2)");
@@ -204,7 +296,14 @@ pub(super) fn tick() {
     let (Some(api), Some(state)) = (api, told.as_mut()) else { return };
     // (Before it waits: whoever asks meanwhile holds nothing.)
     ACTIVE.store(true, Relaxed);
-    if let Err(why) = state.tick(api) {
+    let began = Instant::now();
+    let res = state.tick(api);
+    let waited_us = began.elapsed().as_micros() as u64;
+    TICKS.fetch_add(1, Relaxed);
+    TOTAL_US.fetch_add(waited_us, Relaxed);
+    MAX_US.fetch_max(waited_us, Relaxed);
+    if let Err(why) = res {
+        REFUSED.fetch_add(1, Relaxed);
         tracing::warn!("Anti-Lag 2: not again in this run: {why}");
         state.off(api);
         ACTIVE.store(false, Relaxed);
@@ -311,5 +410,32 @@ mod tests {
             assert_eq!(told.tick(&api), Ok(true));
             assert!(told.tick(&api).is_err());
         });
+    }
+
+    #[test]
+    fn pairing_defaults_off_and_pauses_while_generating() {
+        assert!(!pairing_wanted());
+        assert!(should_run(true, false, false));
+        assert!(!should_run(true, true, false));
+        assert!(should_run(true, true, true));
+        assert!(!should_run(false, false, true));
+        assert_eq!(size_of::<Signal>(), 176);
+        assert_eq!(std::mem::offset_of!(Signal, frame_index), 16);
+    }
+
+    #[test]
+    fn signal_v2_passes_end_of_frame_flag() {
+        thread_local! {
+            static LAST_SIGNAL: std::cell::Cell<(u32, u32, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
+        }
+        unsafe extern "system" fn update_v2(_: *mut c_void, data: *mut c_void) -> i32 {
+            if let Some(sig) = unsafe { data.cast::<Signal>().as_ref() } {
+                LAST_SIGNAL.set((sig.size, sig.version, sig.flags));
+            }
+            DONE
+        }
+        let api = Api { object: 8, update: update_v2 };
+        assert_eq!(api.signal(SIGNAL_END_OF_FRAME), DONE);
+        assert_eq!(LAST_SIGNAL.get(), (176, 2, SIGNAL_END_OF_FRAME));
     }
 }

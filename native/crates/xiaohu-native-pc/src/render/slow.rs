@@ -77,6 +77,25 @@ static SPENT: [[AtomicU64; 2]; NAMES.len()] = [const { [const { AtomicU64::new(0
 
 /// The longest of each kind (nanoseconds) since the last frame.
 static LONGEST: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+/// The longest one thread had the books of the files' textures since the last frame, as far as others stood for them: microseconds, how much of that it ran
+/// (of a hundred, or [`UNTOLD`]), and the line of `files.rs` where it took them. (One number, so that the three belong together.)
+static BOOKS_WITH: AtomicU64 = AtomicU64::new(0);
+/// Nobody looked how much it ran.
+const UNTOLD: u8 = 255;
+
+/// Somebody had the books so long. `ran`: of a hundred.
+pub(super) fn books_were_with(line: u32, time: Duration, ran: Option<u8>) {
+    let line = u64::from(line.min(u32::from(u16::MAX)));
+    BOOKS_WITH.fetch_max(((time.as_micros() as u64) << 24) | (u64::from(ran.unwrap_or(UNTOLD)) << 16) | line, Relaxed);
+}
+
+/// The same in words, if it is worth any.
+fn says_with(all: u64) -> Option<String> {
+    let (micros, ran, line) = (all >> 24, (all >> 16) as u8, all as u16);
+    let ran = if ran == UNTOLD { String::new() } else { format!(", at work for {ran} % of it") };
+    (micros >= 1000).then(|| format!("the books were with files.rs:{line} for {:.1} ms{ran}", micros as f64 / 1000.0))
+}
+
 /// A frame of the world that takes longer than this has a line of its own.
 const FELT: Duration = Duration::from_millis(50);
 
@@ -195,6 +214,8 @@ struct Long {
     /// When it was over, by the clock the log goes by.
     over: SystemTime,
     of: Sums,
+    /// [`BOOKS_WITH`].
+    with: u64,
 }
 
 /// The long frames of some seconds.
@@ -227,6 +248,7 @@ impl Slow {
             *new -= old;
         }
         self.before = now;
+        let with = BOOKS_WITH.swap(0, Relaxed);
         let more = more();
         let (extra_longest, extra_of) = if more {
             let el = EXTRA_LONGEST.each_ref().map(|n| Duration::from_nanos(n.swap(0, Relaxed)));
@@ -243,13 +265,20 @@ impl Slow {
         // (Whoever does not ask for it has what there always was.)
         let small = took <= FELT && all() && self.stuck_out < ALL_MOST && sticks_out(took, usual);
         self.stuck_out += u64::from(small);
-        let line = || went_to(number, took, usual, &longest, &of, &extra_longest, &extra_of, more);
+        let line = || {
+            let mut line = went_to(number, took, usual, &longest, &of, &extra_longest, &extra_of, more);
+            if let Some(with) = says_with(with) {
+                let at = line.rfind(" unexplained").unwrap_or(line.len());
+                line.insert_str(at, &format!(" {with},"));
+            }
+            line
+        };
         if !is_long(took, usual) {
             return small.then(line);
         }
         let at = self.longest.partition_point(|l| l.took >= took);
         if at < TOLD {
-            self.longest.insert(at, Long { number, took, over: SystemTime::now(), of });
+            self.longest.insert(at, Long { number, took, over: SystemTime::now(), of, with });
             self.longest.truncate(TOLD);
         }
         (took > FELT || small).then(line)
@@ -319,7 +348,8 @@ impl std::fmt::Display for Long {
         for (time, n, name) in held {
             let _ = write!(all, ", {name} {:.1} ms ({n})", ms(time));
         }
-        write!(f, "; meanwhile, all threads together: {}", &all[2..])
+        write!(f, "; meanwhile, all threads together: {}", &all[2..])?;
+        says_with(self.with).map_or(Ok(()), |with| write!(f, "; {with}"))
     }
 }
 
@@ -385,6 +415,17 @@ mod tests {
         let told = slow.told();
         assert_eq!(told.len(), TOLD);
         assert!(told[0].starts_with("frame 18 ") && told[TOLD - 1].starts_with("frame 15 "));
+    }
+
+    #[test]
+    fn who_had_the_books_is_said_in_words() {
+        let all = |line: u64, micros: u64, ran: u8| micros << 24 | u64::from(ran) << 16 | line;
+        assert_eq!(says_with(0), None);
+        assert_eq!(says_with(all(2077, 999, 10)), None, "too little for a word");
+        assert_eq!(says_with(all(2077, 78_100, UNTOLD)).as_deref(), Some("the books were with files.rs:2077 for 78.1 ms"));
+        assert_eq!(says_with(all(1538, 31_200, 3)).as_deref(), Some("the books were with files.rs:1538 for 31.2 ms, at work for 3 % of it"));
+        // The longest stays, whatever else there is of it.
+        assert!(all(1, 2_000, 0) > all(u64::from(u16::MAX), 1_999, UNTOLD));
     }
 
     #[test]

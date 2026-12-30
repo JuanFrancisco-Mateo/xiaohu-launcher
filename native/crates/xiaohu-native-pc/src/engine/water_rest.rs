@@ -67,13 +67,13 @@ const EARLY_US: u64 = 1_500;
 
 /// When the phase is due next.
 #[derive(Debug)]
-struct Turn {
-    due_us: u64,
+pub(super) struct Turn {
+    pub(super) due_us: u64,
 }
 
 impl Turn {
     /// Whether it runs at `now_us`: always if it `must`, else 30 times a second on average.
-    fn runs(&mut self, must: bool, now_us: u64) -> bool {
+    pub(super) fn runs(&mut self, must: bool, now_us: u64) -> bool {
         if must {
             self.due_us = now_us + PERIOD_US;
             return true;

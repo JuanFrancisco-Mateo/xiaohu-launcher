@@ -12,6 +12,8 @@ The idea to build Darner with profile-guided optimization (PGO) came from StayPR
 
 How NVIDIA's Frame Warp runtime is called was learned from chasmlol's open-source work (named in NOTICE.md).
 
+How textures of mods take the place of the game's was learned from VISE by letilav0 (named in NOTICE.md).
+
 The graphics-heap twin, the 256-byte constant buffers and the conditional flag stores come from a contributor's performance fork (2026-12-02).
 
 The name Darner was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/user/Virtual_Spare_3037/).

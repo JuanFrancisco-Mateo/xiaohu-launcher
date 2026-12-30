@@ -169,7 +169,7 @@ fn a_frame_is_three_calls_of_one_number_and_a_refusal_says_which() {
     let inputs = Inputs { copies: copies.clone(), said: said(), view: Some(view), consumed: Default::default() };
     let mut answers = Vec::new();
     for reset in [true, false, false] {
-        let work = Work { swap_chain: 0x99 as *mut c_void, picture: &picture, into: &into, inputs: &inputs, view: &view, earlier: None, milliseconds: 20.0, reset, bright: false };
+        let work = Work { swap_chain: 0x99 as *mut c_void, picture: &picture, hudless: None, into: &into, inputs: &inputs, view: &view, earlier: None, milliseconds: 20.0, reset, bright: false };
         // SAFETY: an open list; the library of ours records nothing.
         gpu.run(|list| answers.push(unsafe { made.record(list, &work) }));
     }
@@ -221,7 +221,7 @@ fn the_library_makes_the_picture_between_two() {
         filled(&copies.vectors, DXGI_FORMAT_R16G16_FLOAT, &|x, y| if inside(x, y, left) { 0xD000 } else { 0 });
         filled(&picture, format, &|x, y| if inside(x, y, left) { 900 | 900 << 10 | 900 << 20 | 3 << 30 } else { 100 | 100 << 10 | 100 << 20 | 3 << 30 });
         let inputs = Inputs { copies: copies.clone(), said, view: Some(view), consumed: Default::default() };
-        let work = Work { swap_chain: std::ptr::null_mut(), picture: &picture, into: &into, inputs: &inputs, view: &view, earlier: None, milliseconds: 20.0, reset: n == 0, bright: false };
+        let work = Work { swap_chain: std::ptr::null_mut(), picture: &picture, hudless: None, into: &into, inputs: &inputs, view: &view, earlier: None, milliseconds: 20.0, reset: n == 0, bright: false };
         let mut done = Ok(());
         // SAFETY: an open list; everything lives until it has run.
         gpu.run(|list| done = unsafe { made.record(list, &work) });
@@ -361,6 +361,51 @@ fn a_depth_is_what_the_camera_before_saw_of_what_stands_still() {
     assert!(complaints.is_empty(), "{}", complaints.join(" | "));
 }
 
+/// A dark car on a dark road, 15 of 255, with a shadow of 5: only with the program for the night does the shadow get the car's movement, which is none here.
+#[test]
+fn a_shadow_by_night_goes_with_its_car_if_that_is_asked_for() {
+    if EARLIER_DEPTH_NIGHT.is_empty() {
+        return eprintln!("shaders/earlier_depth_night.dxil was never compiled: not tested");
+    }
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [320, 180];
+    let format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    let copies = copies(&gpu, SIZE);
+    let picture = generate::texture(&gpu.device, &plain(SIZE, format, D3D12_RESOURCE_FLAG_NONE)).unwrap();
+    let road = Road::frame(3);
+    let [depth, moved, _] = road.gives(SIZE);
+    fill(&gpu, &copies.depth, DXGI_FORMAT_R32_FLOAT, SIZE, &depth);
+    fill(&gpu, &copies.vectors, DXGI_FORMAT_R16G16_FLOAT, SIZE, &moved);
+    // The car stays where it is on the picture, and so does its shadow: the two pictures are the same.
+    let shadow = |i: u32| {
+        let (x, y) = (((i % SIZE[0]) as f32 + 0.5) / SIZE[0] as f32, ((i / SIZE[0]) as f32 + 0.5) / SIZE[1] as f32);
+        let right = (x * 2.0 - 1.0) * (DEGREES.to_radians() / 2.0).tan() * ASPECT;
+        let (_, far, on) = road.sees(x, y);
+        on && (4.9..6.7).contains(&far) && (right * far).abs() < 1.1
+    };
+    let all = SIZE[0] * SIZE[1];
+    let grey = |i: u32| (if shadow(i) { 20 } else { 60 }) * 0x10_0401 | 3 << 30;
+    fill(&gpu, &picture, format, SIZE, &(0..all).map(grey).collect::<Vec<_>>());
+    let said = Said { render: SIZE, vectors_size: SIZE, ..generate::tests::SAID_LARGE };
+    let words_of = distance_words(&said, &road.view(0), &road.view(1)).unwrap();
+    // How many places have the car's movement: in the shadow, and above the car.
+    let given_the_cars = |by_night: bool| {
+        let mut distances = Distances { by_night, ..Distances::default() };
+        let mut made = Err(String::new());
+        gpu.run(|list| distances.keep(list, &picture).unwrap());
+        gpu.run(|list| made = distances.record(list, &copies, &picture, &words_of, SIZE));
+        let got = words(&gpu, &made.unwrap()[1], DXGI_FORMAT_R16G16_FLOAT, SIZE);
+        let new = |i: &u32| got[*i as usize] != moved[*i as usize];
+        ((0..all).filter(|i| shadow(*i)).filter(new).count(), (0..100 * SIZE[0]).filter(new).count())
+    };
+    let (by_day, by_night) = (given_the_cars(false), given_the_cars(true));
+    println!("places of the shadow with the car's movement: {by_day:?}, by night {by_night:?}");
+    assert_eq!(by_day, (0, 0));
+    assert!(by_night.0 > 300 && by_night.1 == 0, "{by_night:?}");
+    let complaints = gpu.complaints();
+    assert!(complaints.is_empty(), "{}", complaints.join(" | "));
+}
+
 /// The road that has just come out from under the car does not get the car's back. Only where `XIAOHU_NATIVE_FSR_PATH` names AMD's folder.
 #[test]
 fn the_library_draws_no_second_car_on_the_road() {
@@ -385,7 +430,7 @@ fn the_library_draws_no_second_car_on_the_road() {
             let (view, last) = (road.view(0), road.view(1));
             let inputs = Inputs { copies: copies.clone(), said, view: Some(view), consumed: Default::default() };
             let earlier = Some(&last).filter(|_| with);
-            let work = Work { swap_chain: std::ptr::null_mut(), picture: &picture, into: &into, inputs: &inputs, view: &view, earlier, milliseconds: 25.0, reset: n == 0, bright: false };
+            let work = Work { swap_chain: std::ptr::null_mut(), picture: &picture, hudless: None, into: &into, inputs: &inputs, view: &view, earlier, milliseconds: 25.0, reset: n == 0, bright: false };
             let mut done = Ok(());
             // SAFETY: an open list; everything lives until it has run.
             gpu.run(|list| done = unsafe { made.record(list, &work) });
@@ -432,7 +477,7 @@ fn the_library_leaves_a_cars_shadow_under_it() {
             let (view, last) = (road.view(0), road.view(1));
             let inputs = Inputs { copies: copies.clone(), said, view: Some(view), consumed: Default::default() };
             let earlier = Some(&last).filter(|_| with);
-            let work = Work { swap_chain: std::ptr::null_mut(), picture: &picture, into: &into, inputs: &inputs, view: &view, earlier, milliseconds: 25.0, reset: n == 0, bright: false };
+            let work = Work { swap_chain: std::ptr::null_mut(), picture: &picture, hudless: None, into: &into, inputs: &inputs, view: &view, earlier, milliseconds: 25.0, reset: n == 0, bright: false };
             let mut done = Ok(());
             // SAFETY: an open list; everything lives until it has run.
             gpu.run(|list| done = unsafe { made.record(list, &work) });
@@ -467,4 +512,18 @@ fn an_older_version_is_tried_only_where_it_is_asked_for() {
     for said in ["3.1", "auto"] {
         assert_eq!([order(Some(said), flat, &none), order(Some(said), bright, &[])], [vec![None], vec![None]], "{said}: a library without 3.1");
     }
+}
+
+#[test]
+fn radeon_fsr31_default_prefers_3_1_fg_on_rdna2_and_rdna3() {
+    let all = |names: &[&str]| names.iter().zip(1..).map(|(name, id)| (id, (*name).to_owned())).collect::<Vec<(u64, String)>>();
+    let (later, older) = (all(&["4.0.2", "3.1.6"]), all(&["3.1.6"]));
+    let flat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    assert_eq!(order_with(None, flat, &later, Some(Radeon::Rdna2), true), vec![Some(2), None]);
+    assert_eq!(order_with(None, flat, &later, Some(Radeon::Rdna3), true), vec![Some(2), None]);
+    assert_eq!(order_with(None, flat, &older, Some(Radeon::Rdna3), true), vec![None]);
+    assert_eq!(order_with(None, flat, &later, Some(Radeon::Later), true), vec![None]);
+    assert_eq!(order_with(None, flat, &later, None, true), vec![None]);
+    assert_eq!(order_with(None, flat, &later, Some(Radeon::Rdna3), false), vec![None]);
+    assert_eq!(order_with(Some("auto"), flat, &later, Some(Radeon::Rdna3), true), vec![None, Some(2)]);
 }

@@ -185,6 +185,11 @@ const TRANSIENT_HALF: usize = 0x75A_4824;
 /// A function with the copy of a file's structure in it: `sub rsp, 40`, the call, `add rsp, 40`, `ret`.
 const COPIES: usize = 0x4EE_17BD - 4;
 const COPIES_CODE: &[u8] = &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0x9E, 0xED, 0x05, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3];
+/// A function with the question whether a new structure of a file comes with its geometry (as above), and the one that answers it: it does.
+const COMES_WITH: usize = 0x29_301D - 4;
+const COMES_WITH_CODE: &[u8] = &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0xCE, 0x5E, 0x07, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3];
+const HAS_GEOMETRY: usize = 0x30_8EF0;
+const HAS_GEOMETRY_CODE: &[u8] = &[0xB0, 0x01, 0xC3];
 /// The engine's own function for memory it cannot do without, which stops it (`int3`) when there is none.
 const INSISTS: usize = 0x56A_BF90;
 const INSISTS_CODE: &[u8] =
@@ -288,7 +293,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     assert_eq!(functions.len(), 85);
     // (The engine's allocator is only called: it goes on to the test's.)
     let there = [&[0x48, 0xB8][..], &(memory as *const () as usize).to_le_bytes(), &[0xFF, 0xE0]].concat();
-    let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (INSISTS, INSISTS_CODE, false), (FIT, FIT_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
+    let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (COMES_WITH, COMES_WITH_CODE, false), (HAS_GEOMETRY, HAS_GEOMETRY_CODE, false), (INSISTS, INSISTS_CODE, false), (FIT, FIT_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
     let all = [all, on256::places().into_iter().map(|(place, was)| (place, was, false)).collect()].concat();
     let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, MATERIALS_USED, BYTES_MOST]);
     BASE.store(base, Relaxed);
@@ -692,6 +697,11 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
     let full = "9000 materials (16384 fit), 256 new of files; 1 frames with as many new ones as may be; 60 of the engine's 200 MiB counted";
     let line = rays.line();
     assert!(line.contains(full), "{line}");
+    // A new one of a file comes in where there is room, and the engine's own limit stands.
+    assert_eq!(at_place!(COMES_WITH, fn(usize) -> u8)(0x7777), 1);
+    // SAFETY: as above.
+    assert_eq!(unsafe { get::<u32>(base + 0x840_D908) }, 256);
+    assert!(line.contains("; 0 times a new one of files waited for room, at most 0 in a frame; "), "{line}");
     put(base + 0x840_D8E8, 0u32);
     // SAFETY: as above.
     assert_eq!(unsafe { (get::<u64>(gone + 0x10), get::<u64>(gone + 0x40)) }, (0, 0x3333));
@@ -757,4 +767,15 @@ fn a_list_parts_where_the_engine_closes_its_own() {
     assert_eq!([(u32::MAX, 0x12), (0x12, 0x12), (0x12, 0x13), (0x13, u32::MAX)].map(|(now, kind)| hooks::is_another(now, kind)), [false, false, true, true]);
     // With the title's compute off nothing is asked of the context.
     assert!(!crate::engine::threads_async::kept() && !hooks::parts_for_good(0, 0x12));
+}
+
+/// With the title's compute on queues of its own ours end at both places, unless they are to go on; at no other place is it asked.
+#[test]
+fn a_list_goes_on_where_the_engine_only_sorts_its_own() {
+    let ends = |goes_on: u8| [(2, true), (2, false), (4, false), (3, true)].map(|(which, parts)| hooks::ends_there(which, true, goes_on, parts));
+    assert_eq!(ends(0), [true, false, true, false]);
+    assert_eq!(ends(1), [false, false, true, false]);
+    assert_eq!(ends(2), [false; 4]);
+    // Without such queues nothing changes.
+    assert!(!hooks::ends_there(2, false, 0, false) && !hooks::ends_there(4, false, 0, false));
 }

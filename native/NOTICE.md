@@ -31,6 +31,14 @@
 >
 > Added here, not in the base: `engine/small.rs` (`full_sun_shadows`, `XIAOHU_NATIVE_FULL_SUN_SHADOWS`, keeps sun shadows at full resolution): call site and bytes from our own Classic `apps/xiaohu/src/sharp_shadows.rs`, after **Peacerabbit/lmb-sun-shadow-fix** (v0.8.1-shadowfix-3) and **Tequila** (`recompdev/tequila`, v0.8.2, commit `d54775e7` `no_halfres`, GPL-3.0-or-later); written anew here.
 >
+> Added here, not in the base: `engine/shadow_sharpness.rs` (`XIAOHU_NATIVE_SHADOW_SHARPNESS`, a narrower sun for the edges of near shadows): the places from our own Classic `apps/xiaohu/src/sunshadow.rs` and `crates/xiaohu-hle/src/sunreach.rs` (GPL-3.0-or-later); written anew here.
+>
+> Added here, not in the base: `engine/sharp_shadows.rs` (`XIAOHU_NATIVE_SHARP_SHADOWS`, finer shadow maps of the sun and of lamps): ported from our own Classic `apps/xiaohu/src/sharp_shadows.rs` (GPL-3.0-or-later), whose finds are named in `CREDITS.md`.
+>
+> Added here, not in the base: `render/hair.rs` and the converter's `emit/strands.rs` (`XIAOHU_NATIVE_FINE_HAIR`, finer hair with DLSS): found out and measured by **MochaMishu** (LarpSandwich Native), made by **Darner** (9b25fa7a, GPL-3.0-or-later); taken over, for NVIDIA's pack alone.
+>
+> Added here, not in the base: `render/smooth/mirrored.rs` and `shaders/mirrored_calm.hlsl` (`XIAOHU_NATIVE_CALM_REFLECTIONS`, a steadier history for what rays mirror): from our own Classic `crates/xiaohu-gpu/src/refl_calm.rs` and `refl_calm.hlsl` (GPL-3.0-or-later), whose finds are named in `CREDITS.md`.
+>
 > Added here, not in the base: `render/xess.rs` (pause/reset on live multiplier change, smoothed non-Intel frame time, and last-present status checks): fixes adapted from **Tequila** (`recompdev/tequila`, v0.8.2, commit `ef01cace` / #152 by Marc Mas, and its `Took` smoother, GPL-3.0-or-later); written anew here.
 >
 > **The licence of the finished programs** (`xiaohu-native.exe`, `xiaohu_native.dll`, `xiaohu-native-maker.exe`, and the program they make of the
@@ -48,9 +56,13 @@
 
 > Added here, not in the base: `render/files.rs` (`XIAOHU_NATIVE_KEPT_TIGHT`: under a small limit fewer textures nobody shows are kept): the idea from **Tequila** (`recompdev/tequila`, commit `f0890fd`) and **Suspect** 3.1.1 (`DKSus17/Suspect`, patch 64), both GPL-3.0-or-later; written anew here.
 
+> Added here, not in the base: the preset "Like a PS5 Pro" (`panels/f1/picture.rs`, `scripts/launcher-wish.ps1`): that it raises global illumination, reflections and the ray-tracing structures, and to which step, was compared with the presets for that console in **Tequila** (`recompdev/tequila`, v0.8.2, which names larp-more-better v0.7.0 as its source) and **Suspect** 3.1.1 (`DKSus17/Suspect`), both GPL-3.0-or-later; no code was taken over.
+
 > Added here, not in the base: targets and depth textures at rest in the direct queue's own layout while the game has one queue (`render/textures.rs`, `render/layouts.rs`, `render/start.rs`, `engine/threads.rs`, `XIAOHU_NATIVE_PC_RENDER_NEAR`): after **Darner** (`tyr0nsur/Darner`, commits `ef80b712` and `e2862ff6`, GPL-3.0-or-later); joined here with our second queue, neural rendering and frame warp.
 
-> Added here, not in the base: **The march through fog, air and clouds** that asks for a step's textures together (`shaders/nvidia/fog_march.hlsli`, off by itself): its arithmetic is taken over from **Coroq** (InternalEXE/coroq), copyright (C) 2026 the Coroq contributors, GPL-3.0-or-later, and was changed on 24 and 29 December 2026.
+> Added here, not in the base: **The march through fog, air and clouds** that asks for a step's textures together (`shaders/nvidia/fog_march.hlsli`, off by itself): its arithmetic is taken over from **Coroq** (InternalEXE/coroq), copyright (C) 2026 the Coroq contributors, GPL-3.0-or-later, and was changed on 24 and 29 December 2026. The closed sheet of cloud and the haze by height in it, what the numbers of the title's 32 programs mean, and reading the clouds' shadow only inside its map (dark blocks in the sky on an RTX 50, found there by jorjanion) are from **Tequila** v0.8.2 (`recompdev/tequila`, `shaders/replace/gather_classified.hlsli`, GPL-3.0-or-later), fitted in on 29 December 2026.
+
+> Added here, not in the base: **The light caches at the console's pace** (`engine/probe_rest.rs`, off by itself): the places in the game, what must go on in a frame that rests and how a change of the light is seen are taken over from **Coroq** 1.6.0 (InternalEXE/coroq, `hooks/console_pace` with `probes.rs`, `light.rs` and `title.rs`), copyright (C) 2026 the Coroq contributors, GPL-3.0-or-later, and were changed on 30 December 2026: another clock, our own checks before anything is put in place, no larger budgets. From the same place, and changed too: **The light the rays gather at the console's pace** (`engine/gather_rest.rs`, `render/gather_rest.rs`, `shaders/programs/34fb51b8a0312e82.rested.compute.hlsl`, off by itself): which passes rest and what they keep, the look at a view that turns, and the program for a frame at rest (`diffuse.rs`, `view.rs`, `raytracing/rested.rs`, `shaders/by-hand/34fb51b8a0312e82.compute.hlsl`); and the same for **the reflections** (`engine/mirror_rest.rs`, `render/mirror_rest.rs`, `shaders/programs/71883e40620a567a.rested.compute.hlsl`; `reflections.rs` and `shaders/by-hand/71883e40620a567a.compute.hlsl` there); and **the shallow water's waves between two of their steps** (`engine/wave_rest.rs`; `water.rs` there); and **the fog carried over into a frame at rest** (`engine/fog_rest.rs`, `render/fog_rest.rs`, `shaders/fog_rest.hlsl`; `host/middle/fog.rs`, `fog/rests.rs`, `fog_common.hlsl` and `fog.hlsl` there).
 
 Darner is free software under the **GNU General Public License, version 3 or later** ([LICENSE](LICENSE)). This notice records upstream projects, authorship, and license terms for code and other material used by Darner. Project and product names may also appear in source code and documentation when needed to identify a compatibility target, dependency, protocol, or upstream project. Those names remain the property of their respective owners. Where the code and docs say "the original base", "an earlier fork" or "an earlier project", this file names the project they mean.
 
@@ -255,9 +267,124 @@ Darner is free software under the **GNU General Public License, version 3 or lat
 - **Shadows and glows beside a car in our own generated pictures** (`xiaohu-native-pc` `shaders/mvfg.hlsl`, `render/mvfg.rs`, `light`; off by itself): by **babushka02t**, pull request 17 (GPL-3.0-or-later); the two programs are compiled by us from the text, and `light` is asked for by its name alone.
 - **A weapon aimed over the shoulder keeps the world's range** (`xiaohu-native-pc` `engine/aim_range.rs`; off by itself): the finding, the places and the two rules (35 degrees, 0.4 s) are
   from **Hurricane** by Kham-Dev (`github.com/Kham-Dev/Hurricane`, `crates/hurricane-dx12/src/engine/aim.rs`, GPL-3.0-or-later). Read again in the title; the code is our own.
+- **5.1 with loudspeakers at the back** (`xiaohu-native-sound` `backs.rs`; off by itself): from **Darner**, commit `73847149` (GPL-3.0-or-later), with its tests; that the title's side channels are to be
+  handed over as back channels, and where, is the Coroq contributors', from VIctory-Bogdy's NVIDIA engine (commit `a23ad57`, GPL-3.0-or-later). Changed here: a switch of its own.
 - **VISE where the player has it** (`xiaohu-native-pc` `vise.rs`, `xiaohu-native-input` `vise_input.rs`, `docs/VISE.md`; off by itself): by **AryanPatelx**, pull request 15 (GPL-3.0-or-later): VISE begun without its stand-in for the controller library, the profile made for our larger program, and the input kept from the game while its menu is open; changed and joined here with our own work. **VISE** (VI Script Extender) is by letilav0 (<https://github.com/letilav0/VISE>, MIT): only the names and forms of three of its functions, of its menu's table and of its profile are used here, and nothing of it is given out with the program.
 
+- **Far plants with fewer, larger leaves** (`shaders/nvidia/foliage_leaves.hlsli`, off by itself): after Robert L. Cook, John Halstead, Maxwell Planck and David Ryu, "Stochastic Simplification of Aggregate Detail" (SIGGRAPH 2007), and Ignacio Castaño, "Computing Alpha Mipmaps" (2010). The code is our own, from our Classic engine.
+
 Darner's own contributors are in the git history.
+- **Avngr001** (pull request 1346 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): a loop in the place of two unrolled ones in the program of the light probes (`xiaohu-native-shader` `emit/by_hash`).
+- **dude-VIctory-lmao** (pull request 1388 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): the lead that goes by the frame limit (`render/lead.rs`, `render/reflex.rs`).
+- **Me** (pull request 1351 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): our own pace beside Streamline's frame generation (`render/reflex.rs`).
+- **Avngr001** (pull request 1354 to Darner (TrustNo1/Darner, GPL-3.0-or-later), with earlier work of ggwp, cool_fox and ambrosia-works): how a program's loop is left (`xiaohu-native-shader` `emit/leave.rs`).
+- **paales** (pull request 1364 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): what is kept of moving ray structures from one frame to the next (`render/structures.rs`).
+- **Avngr001** (pull request 1350 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): a step of the reflection estimate that nobody reads (`render/estimate.rs`).
+- **Zenka** (pull request 1378 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): one skin guide a picture for Ray Reconstruction (`render/rr/skin.rs`).
+- **Me** (pull request 1377 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): the order of the kept streamed memory (`system/streamed.rs`).
+- **Me** (pull request 1383 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): the end of a task queue (`system/tasks.rs`).
+- **Me** (pull request 1384 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): reads behind a file's end (`system/files.rs`).
+- **Me** (pull request 1372 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): how a broken save version is put aside (`system/saves.rs`).
+- **Avngr001** (pull request 1392 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): the larger budget for ray structures (`render/hooks_rays.rs`).
+- **Avngr001** (pull request 1391 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): ray structures of files made smaller behind the picture (`render/structures.rs`, `shaders/rays.hlsl`).
+- **sher1y** (pull request 1356 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): other keys for the panels (`xiaohu-native-input` `controls_ini.rs`).
+- **Nerr** (Nerr/larp-nerr 7.0 to 7.2 and its main branch of 28 Dec 2026, GPL-3.0-or-later), by beefsugar, Magnus Carlsen, Dratius0705 and the Nerr team, itself from **Hustler** d137 by CoinTosser: that only the changed parts of a buffer go to the card (`render/changed.rs`); written anew here.
+- **Beer** by Beer-XOF (GPL-3.0-or-later), by way of Nerr 7.2: the memory for the sizes of ray structures (`render/rays.rs`); written anew here.
+- **Nerr** (Nerr/larp-nerr 7.0 to 7.2 and its main branch of 28 Dec 2026, GPL-3.0-or-later), by beefsugar, Magnus Carlsen, Dratius0705 and the Nerr team, itself from **Hustler** d137 by CoinTosser: a larger reserve of heaps (`render/space.rs`); written anew here.
+- **Nerr** (Nerr/larp-nerr 7.0 to 7.2 and its main branch of 28 Dec 2026, GPL-3.0-or-later), by beefsugar, Magnus Carlsen, Dratius0705 and the Nerr team, itself from **Hustler** d137 by CoinTosser: waits between queues that are not needed (`render/submit.rs`); written anew here.
+- **Nerr** (Nerr/larp-nerr 7.0 to 7.2 and its main branch of 28 Dec 2026, GPL-3.0-or-later), by beefsugar, Magnus Carlsen, Dratius0705 and the Nerr team, itself from **Hustler** d137 by CoinTosser: waits that leave out the drawing stages (`render/waits.rs`, `render/layouts.rs`); written anew here.
+- **LarpSandwich Native** 0.2.0 by MochaMishu (GPL-3.0-or-later): lists that go to the card before a late job (`engine/early_flush.rs`).
+- **larp-more-better** (pull request 740), **clancy-larp** and **Suspect** 3.0.1 (GPL-3.0-or-later): asking Windows to keep room on the card (`render/card.rs`).
+- **LarpSandwich Native** 0.2.0 by MochaMishu (GPL-3.0-or-later): the quick look for shared pages (`engine/fast_shared_pages.rs`).
+- **LarpSandwich Native** 0.2.0 by MochaMishu (GPL-3.0-or-later): the clock of shallow water (`engine/water_clock.rs`).
+- **LarpSandwich Native** 0.2.0 by MochaMishu (GPL-3.0-or-later): the longer noise (`render/noise_cycle.rs`).
+- **LarpSandwich Native** 0.2.0 by MochaMishu (GPL-3.0-or-later): how the world fades in and the guard for parts (`engine/world_fade.rs`, `engine/parts_guard.rs`).
+- **bandaid** 0.0.3 by dasidk, by way of **larp-more-better** 0.6.3 and **Tequila** 0.8.0 (GPL-3.0-or-later): two busy places of the game's (`engine/cpu_hotspots.rs`).
+- **Nerr** (Nerr/larp-nerr 7.0 to 7.2 and its main branch of 28 Dec 2026, GPL-3.0-or-later), by beefsugar, Magnus Carlsen, Dratius0705 and the Nerr team, itself from **Hustler** d137 by CoinTosser: more threads ahead of their turn (`engine/order.rs`); written anew here.
+- **Nerr** (Nerr/larp-nerr 7.0 to 7.2 and its main branch of 28 Dec 2026, GPL-3.0-or-later), by beefsugar, Magnus Carlsen, Dratius0705 and the Nerr team, itself from **Hustler** d137 by CoinTosser: files opened for reading here and there (`system/files.rs`); written anew here.
+- **Hustler** d137 by CoinTosser (GPL-3.0-or-later): which kinds of the title's passes are worth a compute queue (`engine/threads_async.rs`).
+- **Me** (pull request 1385 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): the window whose screen is gone (`system/window.rs`).
+- **Coroq** 1.6.0 (InternalEXE/coroq, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors: the engine's busiest loops, eight at a time, with their tests, taken over into `engine/hot_loops.rs` and `engine/hot_loops/` and changed on 30 December 2026.
+- **Coroq** 1.6.0 (InternalEXE/coroq, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors: a processor core for the lighting alone, taken over into `engine/own_core.rs` and changed on 30 December 2026.
+- **dude-VIctory-lmao** (pull request 1292 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): only pages somebody wrote to go to the card (`render/cached.rs`).
+- **relaymlg** (pull request 1331 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): targets nobody uses go beside a full card (`render/textures.rs`).
+- **relaymlg** (pull request 1283 to Darner (TrustNo1/Darner, GPL-3.0-or-later)), the program from **Tequila** 0.7.2 by recompdev: the sun's shadows through leaves (`shaders/programs`).
+- **sher1y** (pull request 1301 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): two rounds of the filter of the fog (`render/smooth`).
+- **ywyw2811** (pull request 1281 to Darner (TrustNo1/Darner, GPL-3.0-or-later)), with XboxRumble-gun-triggers by yisallu, LMB-Xbox-trigger-vibration by SkullboyNL and Fidelity 1.7.2 by 808squigg (GPL-3.0): guns in the triggers of Xbox pads.
+- **Ghost** (pull request 1269 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): the picture without the interface for FSR's frame generation (`render/hudless.rs`).
+- **Ghost** (pull request 1267 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): leaving first person by the camera button (`engine/first_person.rs`).
+- **MesoPlz** (pull request 457 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): waits that rest on newer Intel processors (`engine/console_only.rs`).
+- **VGLALALA** (vodka-rdna, the hurricane tree), LeagueRaINi and hodenbaer (GPL-3.0-or-later): moving bodies of people with rays on an RX 7000 (`xiaohu-native-shader` `emit/bitcode/opt`).
+- **hustler-amd** by Macko and grumpyOrange (GPL-3.0), with Victory Bogdy, Triv89, Lgrme, BoogieWoogie23 and xSimple-Jack: cables and seats that make a Radeon stop (`render/pipelines.rs`, `render/drain.rs`).
+- **hustler-amd** by Macko and grumpyOrange (GPL-3.0), with LFreitag: the game's memory in reach of every Radeon (`system/pieces.rs`).
+- **hustler-amd** by Macko and grumpyOrange, and **vodka-rdna** 1.4.2 by VGLALALA (GPL-3.0): FSR 3.1 as the usual one on Radeons (`render/fsr.rs`).
+- **hustler-amd** by Macko and grumpyOrange (GPL-3.0): no texture is moved before it is filled (`render/files_card.rs`).
+- **Shiraz** by 2archiver (GPL-3.0): new buffers go into the fullest heap first (`render/space.rs`).
+- **WingVIn / PengVIn** (wingvindev/WingVIn 0.3.3, GPL-3.0-or-later), by wingvindev and the PengVIn contributors, with mends from larp-more-better: room for a frame's data without waiting (`engine/frame_heap.rs`).
+- **WingVIn / PengVIn** (wingvindev/WingVIn 0.3.3, GPL-3.0-or-later): more blocks for recording (`engine/recording_blocks.rs`).
+- **WingVIn / PengVIn** (wingvindev/WingVIn 0.3.3, GPL-3.0-or-later): numbers of things in sixteens (`engine/instance_batch.rs`).
+- **WingVIn / PengVIn** (wingvindev/WingVIn 0.3.3, GPL-3.0-or-later): a pause in the job queue (`engine/mpmc_pause.rs`).
+- **WingVIn / PengVIn** (wingvindev/WingVIn 0.3.3, GPL-3.0-or-later): the glow of lamps in sixteens (`engine/coronas_batch.rs`).
+- **Vilocity** (Voidopcode/Vilocity 1.1.0, GPL-3.0-or-later), by Voidopcode with KettyDev: the grids of light stay at a change of size (`engine/light_grids.rs`).
+- **Beer** by Beer-XOF, **Beer-FPS-Fixes** by Skalle-Per and **LarpSandwich Native** (GPL-3.0-or-later): the game's sound decoded faster (`xiaohu-native-formats` `xma.rs`).
+- **Beer** 0.15.4 by Beer-XOF (GPL-3.0-or-later): raw reflections without a mask of our own for sparks (`render/dlss.rs`).
+- **Beer** by Beer-XOF, and the contributors of Darner (GPL-3.0-or-later): raw reflections with the usual masks of materials (`render/rr.rs`).
+- **Beer** 0.15.5 by Beer-XOF (GPL-3.0-or-later): rough things follow their surface with Ray Reconstruction (`render/rr/motion.rs`).
+- **Ghost** (pull request 1269 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): Anti-Lag 2 beside frame generation (`render/antilag.rs`).
+- **Suspect** 3.2.0 by DKSuspect (DKSus17/Suspect, GPL-3.0-or-later) and **clancy-larp** by ka1qux: the pass of breaking glass is left out on an RTX 50 (`render/pipelines.rs`).
+- **Mandy** by OreoFR (Mandy/Mandy, GPL-3.0-or-later), after Anachronic 1.0.4: the memory of DLSS frame generation goes back behind its last pictures (`render/streamline.rs`).
+- **Mandy** by OreoFR (Mandy/Mandy, GPL-3.0-or-later), after TrinityForever15's larp-amd-rdna2 by way of Palmline: a triangle far away in an empty structure (`render/rays_far.rs`).
+- **Mandy** by OreoFR (Mandy/Mandy, GPL-3.0-or-later): quicker look-ups for each draw (`engine/threads.rs`, `render/engine.rs`, `render/fast.rs`).
+- **Mandy** by OreoFR (Mandy/Mandy, GPL-3.0-or-later): pictures shown in turn are one (`render/textures.rs`, `render/views.rs`).
+- **Mandy** by OreoFR (Mandy/Mandy, GPL-3.0-or-later), after Cointoss: workers sleep at once on few threads (`engine/jobs.rs`).
+- **Mandy** by OreoFR (Mandy/Mandy, GPL-3.0-or-later): the cache in memory falls slowly, and heaps go back one by one (`render/host_cache.rs`, `render/space.rs`).
+- **davetheshrew** (pull request 1177 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): a highest rank for the game's threads.
+- **cafe** (pull request 802 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): which skips around loops are needed (`xiaohu-native-shader`).
+- **beTheOne** (pull request 1022 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): small kinds of textures keep their budget.
+- **duckey-dev** (pull request 446 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): ray structures brought up to date only from one that was handed over (`render/structures.rs`).
+- **qnjk** (pull requests 370 and 407 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): stricter checks of program files.
+- **Suspect** 3.2.0 by DKSuspect (DKSus17/Suspect, GPL-3.0-or-later) and **clancy-larp** by ka1qux: dots in the fog of an RX 9000 (`shaders/fog_dots.hlsl`, `render/smooth/fog.rs`).
+- **Suspect** 3.2.0 by DKSuspect (DKSus17/Suspect, GPL-3.0-or-later) and **Mandy** by OreoFR: a view written meanwhile stays (`render/views.rs`).
+- **clancy-larp** by ka1qux, **Tequila** by recompdev after Ememas07, and Suspect 3.2.0 by DKSuspect (GPL-3.0-or-later): more room for moving things with rays Low (`engine/corner_room.rs`).
+- **Mandy** by OreoFR (Mandy/Mandy, GPL-3.0-or-later) and Suspect 3.2.0 by DKSuspect: the driver's own threads in efficiency mode (`render/driver.rs`).
+- **FasterMP** (sld/FasterMP, GPL-3.0), by sld and contributors: seven faults of the game's own in single player are caught (`engine/extra_guards.rs`; nothing of its online code).
+- **Kerosene** (ACDevkit/Kerosene, MIT), **ViceHook** (0x000NULL/vicehook, MIT) and **JF PC Native Controls** (TheBETTERLordAnimity/jf-pc-native-controls, GPL-3.0): what their mods need of the order of loading and of the folder beside them (`mods.rs`).
+- **FasterMP** (sld/FasterMP, GPL-3.0), by sld and contributors, among them TideOPL: more room for cars and their parts (`engine/vehicle_pools.rs`).
+- **Suspect** 3.2.0 by DKSuspect (GPL-3.0-or-later), from Darner's contributors: the game is silent behind other windows (`xiaohu-native-sound` `quiet.rs`).
+- **Suspect** 3.2.0 by DKSuspect (GPL-3.0-or-later), from Darner's contributors and SMT: aiming by turning a PlayStation pad (`xiaohu-native-input` `sony_gyro.rs`).
+- **Suspect** 3.2.0 by DKSuspect (GPL-3.0-or-later), with yisallu, SkullboyNL, 808squigg and ywyw2811: the row for the triggers' feel of gunfire.
+- **Suspect** 3.2.0 by DKSuspect (GPL-3.0-or-later): a word when fewer than 30 real frames are drawn (`render/frames.rs`).
+- **RenoDX** by clshortfuse (Carlos Lopez Jr., MIT) and **PhotopicDRT** by Musa Haji (MIT): the idea of contrast, saturation, highlights and shadows round the middle grey, for SDR and HDR alike; written anew here (`shaders/screen.hlsl`, `render/laid.rs`).
+- **schema-naps**, by way of **Tequila** 1.0.0 by recompdev (recompdev/tequila, GPL-3.0-or-later): Steam's virtual pad stays in use (`xiaohu-native-input` `sdl.rs`).
+- **VK** by skuzadev and **Kole**, by way of **Tequila** 1.0.0 by recompdev (recompdev/tequila, GPL-3.0-or-later): marks on the map under the cursor (`xiaohu-native-input` `mapmark.rs`, `menumouse.rs`).
+- **Tequila** 1.0.0 by recompdev and Marc Mas (recompdev/tequila, GPL-3.0-or-later): the choice of a monitor in the launcher (`system/screens.rs`, `scripts/launcher-native.ps1`).
+- **VISE** by letilav0 (MIT), **Kole** and **Tequila** 1.0.0 by recompdev (recompdev/tequila, GPL-3.0-or-later): scripts for VISE in F1 > Mods (`mods.rs`, `panels/f1/mods.rs`, `panels/f1/share.rs`).
+- **larp-more-better** 0.9.1 and **albiiced**, by way of **Tequila** 1.0.0 by recompdev (recompdev/tequila, GPL-3.0-or-later): the row of the pause menu that leaves the game (`engine/exit_game.rs`).
+- **EngineHook** 3.3 by SavageCore (GPL-3.0-or-later): how a zip's list is read and what in one is refused (`mods/pack.rs`); the list in F1 > Mods that this goes on from is by Neo664evr.
+- **Mandy** (GPL-3.0-or-later), by Tweek: an arena's room of addresses is kept as a placeholder until it is filled (`render/space.rs`).
+- **VISE** by letilav0 (github.com/letilav0/VISE, MIT): the form of a texture file (its `docs/custom-textures.md`), its folders for scripts and libraries, and the way its plugin for textures reaches the game's files (`mods/pack.rs`, `system/storage.rs`); how a pool of textures is made longer (its `planner.cpp` and `pool_file_view.hpp`, written anew in `system/mod_textures.rs`; MIT License, Copyright (c) 2026 letilav0). Nothing of VISE is given out with the program.
+- **Mandy** by OreoFR and MoonEyes (GPL-3.0-or-later), by way of **clancy-larp** by ka1qux (github.com/ka1qux/clancy-larp, GPL-3.0-or-later): threads that wait are woken before the last jobs run (`system/tasks.rs`).
+- **VIctory Bogdy** V3.4 (GPL-3.0-or-later), by way of **clancy-larp** by ka1qux (GPL-3.0-or-later): two places where the game reads a pipeline that is not there (`xiaohu-native-loader` `empty_draws.rs`).
+- **Mandy** by MoonEyes (GPL-3.0-or-later), by way of **clancy-larp** by ka1qux (GPL-3.0-or-later): a thread's block is read before it runs (`system/threads.rs`).
+- **Mandy** by OreoFR, Tweek and underlight3d (GPL-3.0-or-later), by way of **clancy-larp** by ka1qux (GPL-3.0-or-later): empty pipelines of a driver's (`render/pipelines.rs`).
+- **clancy-larp** by ka1qux (GPL-3.0-or-later): new heaps for copies are emptied (`render/space.rs`).
+- **Darner** by TrustNo1 (GPL-3.0-or-later), by way of **clancy-larp** by ka1qux (GPL-3.0-or-later): when a card counts as slow (`render/crawl.rs`).
+- **clancy-larp** 3.1.11 by ka1qux (GPL-3.0-or-later): how cold a texture is and how much the card reads of it (`render/files_heat.rs`).
+- **clancy-larp** by ka1qux (GPL-3.0-or-later): structures for rays wait on a full card (`render/rays_turns.rs`).
+- **clancy-larp** by ka1qux (GPL-3.0-or-later): the room for building structures shrinks (`render/structures.rs`).
+- **Tequila** 1.0.0 by recompdev, Marc Mas and thefrizzynero (recompdev/tequila, GPL-3.0-or-later), after **LarpSandwich Native** by MochaMishu (GPL-3.0-or-later) and **VK** by skuzadev (GPL-3.0-or-later): the detail of textures in a fast car (`engine/at_speed.rs`).
+- **Mandy** (GPL-3.0-or-later), after **Coroq** 1.6.0 by the Coroq contributors (GPL-3.0-or-later), and **Champagne/Water** by tobias77jo-pixel (GPL-3.0): doors, lists of returns and sound effects past what the game has room for (`engine/many_doors.rs`, `engine/lists_of_returns.rs`, `engine/sound_effects.rs`).
+- **Tequila** 1.0.0 by recompdev, Marc Mas and thefrizzynero (recompdev/tequila, GPL-3.0-or-later), after **larp-more-better** 0.6.3 (GPL-3.0-or-later): which worker is woken (`engine/warm_wakes.rs`).
+- **Tequila** 1.0.0 by recompdev, Marc Mas and contributors (recompdev/tequila, GPL-3.0-or-later), with **LarpSandwich Native** by MochaMishu (GPL-3.0-or-later): barriers and layouts without memory of their own (`render/layouts.rs`, `render/waits.rs`).
+- **Tequila** 1.0.0 by recompdev, Marc Mas and contributors (recompdev/tequila, GPL-3.0-or-later): the recorder's quicker ways (`render/recorder.rs`).
+- **Tequila** 1.0.0 by recompdev, Marc Mas and contributors (recompdev/tequila, GPL-3.0-or-later), after **VK** 0.9.2 by skuzadev (GPL-3.0-or-later) and **LarpSandwich Native** by MochaMishu (GPL-3.0-or-later): a small store of views for each list (`render/views.rs`).
+- **Mandy** by OreoFR, Tweek and underlight3d (GPL-3.0-or-later, commit `6ef00b432`), via **clancy-larp** (`github.com/ka1qux/clancy-larp`, commit `ba6297e4` by ka1qux, GPL-3.0-or-later): partial buffer unlock copies for six hot game buffer-unlock callers (`render/written.rs`, `buffers.rs`, `hooks.rs`).
+- **VIctory Bogdy** V3.4 (GPL-3.0-or-later, commit `545b6df`), via **clancy-larp** (`github.com/ka1qux/clancy-larp`, commit `67ef1b11` by ka1qux, GPL-3.0-or-later): 64-byte-aligned per-thread counters for hot view and ready-table recording atomics (`render/apart.rs`, `views.rs`, `recorder.rs`, `hooks.rs`).
+- **Mandy** by OreoFR (GPL-3.0-or-later, commit `4b99db2d`): four of the game's own steps done in place, with fewer turns through memory (`engine/in_place.rs`).
+- **clancy-larp** 3.1.11 by ka1qux (GPL-3.0-or-later, commit `4dd41feb`): textures leave a full card by how much is read of them, and 64 MiB stay free there (`render/leave.rs`; when it begins, ends and gives up is our own).
+- **Mandy** by OreoFR (GPL-3.0-or-later, `crates/leonida-loader/src/title_faults.rs` at `aced9d161`, with `nameless` after Darner via LarpSandwich Native / MochaMishu and Tequila, and `collector`/`helper` after larpcity/larp 1.4.1 and WingVIn, all GPL-3.0-or-later), via **clancy-larp** (`github.com/ka1qux/clancy-larp`, commit `4dd41feb` by ka1qux, GPL-3.0-or-later): VEH guard table for 16 plain null-read title faults verified by exact FNV-1a-64 code hashes (`xiaohu-native-loader/src/title_faults.rs`, `crash.rs`, `hooks.rs`, `lib.rs`, `start.rs`).
+- **Mandy** by OreoFR (GPL-3.0-or-later, commit `f1b5f57ca`), via **clancy-larp** (`github.com/ka1qux/clancy-larp`, commit `4dd41feb` by ka1qux, GPL-3.0-or-later): default DLSS Ray Reconstruction subsurface-scattering skin guide (`XIAOHU_NATIVE_RR_SSS_GUIDE`) to OFF so tattoos, beards, and pores are not smoothed away (`render/rr/skin.rs`, `dlss.rs`, `rr_tests.rs`).
+- **clancy-larp** (`github.com/ka1qux/clancy-larp`, commit `4dd41feb` by ka1qux, GPL-3.0-or-later): keep Shift/Ctrl for motorbike leaning beside car-only nitrous/duck (`vehicle.rs`, `actions.rs`) and exclude Win32 `VK_GAMEPAD_*`/`VK_NAVIGATION_*`/`VK_PACKET` virtual keys from `GAME_KEYS` so controllers never flip prompts to keyboard (`keys.rs`, `frame.rs`).
 
 ## Third-party files not in this repository
 

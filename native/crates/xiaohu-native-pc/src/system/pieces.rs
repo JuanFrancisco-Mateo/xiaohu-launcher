@@ -84,6 +84,21 @@ fn stay_for(radeon: bool, asked: Option<&str>) -> u64 {
 
 /// From so much memory of the PC's on all pieces stay by themselves on an RX 9000 with rays ([`Part::Pieces`]).
 const PLENTY: u64 = 23 << 30;
+/// Cap in bytes when `XIAOHU_NATIVE_RADEON_PIECES_ALL=1` keeps pieces resident across all Radeon families.
+const RADEON_ALL_CAP: u64 = 3072 << 20;
+
+/// When `XIAOHU_NATIVE_RADEON_PIECES_ALL=1` (off by default), keep up to 3 GiB (or a quarter of system RAM below 16 GiB)
+/// of game memory pieces resident on any Radeon under Windows, including RX 6000/7000 and runs with ray tracing off.
+fn stay_on_all_radeons(wanted: bool, radeon: bool, wine: bool, ram: impl FnOnce() -> u64) -> u64 {
+    if !wanted || !radeon || wine {
+        return 0;
+    }
+    match ram() {
+        0 => RADEON_ALL_CAP,
+        ram if ram >= 16 << 30 => RADEON_ALL_CAP,
+        ram => (ram / 4).min(RADEON_ALL_CAP),
+    }
+}
 
 /// The same where nobody asked, on such a card: all of them, some 1.8 GB, or a quarter of the PC's memory where that is less than [`PLENTY`] (with 16 GB
 /// 4 GB, so all as well; an eighth was so near to what there is that the last pieces could have been put away). It is memory the game has anyway, which
@@ -124,7 +139,12 @@ pub(crate) fn may_be_why(amds: bool) -> bool {
 pub(crate) fn may_stay(radeon: bool) {
     let asked = std::env::var("XIAOHU_NATIVE_PC_PIECES_STAY").ok();
     let lost = || radeon && stay_after_loss() && crate::settings::was_lost_with_pieces_away();
-    let by_themselves = || stay_by_themselves(careful::on(Part::Pieces) || lost(), || super::ram::now().map_or(0, |ram| ram.all));
+    let by_themselves = || {
+        let ram = || super::ram::now().map_or(0, |ram| ram.all);
+        let careful_bytes = stay_by_themselves(careful::on(Part::Pieces) || lost(), ram);
+        let all_bytes = stay_on_all_radeons(xiaohu_native_core::switch::on("XIAOHU_NATIVE_RADEON_PIECES_ALL"), radeon, crate::panels::on_wine(), ram);
+        careful_bytes.max(all_bytes)
+    };
     let most = if asked.is_some() { stay_for(radeon, asked.as_deref()) } else { by_themselves() };
     if most != 0 {
         tracing::info!("memory: {} of the game's stay in reach of the card from when they are new (XIAOHU_NATIVE_PC_PIECES_STAY)", if most == u64::MAX { "all pieces".to_owned() } else { format!("up to {} MiB", most >> 20) });
@@ -163,6 +183,15 @@ mod tests {
         let kept = AtomicU64::new(0);
         assert_eq!([60, 50, 40, 1].map(|bytes| stays(&kept, 100, bytes)), [true, false, true, false]);
         assert!(!stays(&AtomicU64::new(0), 0, 0) && stays(&kept, u64::MAX, 1 << 40));
+    }
+
+    #[test]
+    fn all_radeons_keep_pieces_only_with_the_switch_and_within_ram() {
+        assert_eq!(stay_on_all_radeons(false, true, false, || unreachable!("off by default")), 0);
+        assert_eq!(stay_on_all_radeons(true, false, false, || unreachable!("non-radeon")), 0);
+        assert_eq!(stay_on_all_radeons(true, true, true, || unreachable!("wine")), 0);
+        assert_eq!([8u64, 12, 16, 32].map(|gib| stay_on_all_radeons(true, true, false, || gib << 30)), [2 << 30, 3 << 30, 3 << 30, 3 << 30]);
+        assert_eq!(stay_on_all_radeons(true, true, false, || 0), 3 << 30);
     }
 
     #[test]

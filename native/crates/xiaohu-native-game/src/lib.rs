@@ -39,6 +39,8 @@ pub struct KnownBuild {
     pub full_reflections: &'static [CodePatch],
     /// In the same presets: which part of their points opaque surfaces, glass and water may give a ray where they fill the picture. Three numbers each, all 1.
     pub reflection_shares: &'static [usize],
+    /// Water with a ray for each pixel once the spatial filter is on again: its resolve for either grid, for good.
+    pub water_resolve: CodePatch,
 }
 
 /// A value of the title's that we decide, with all its places that write it, and those that read it for that. Its frames only read it.
@@ -140,6 +142,16 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         CodePatch { name: "reflections: a ray for each pixel (third)", rva: 0x6b4_d980, expect: HALF_GRID, write: FULL_GRID },
     ],
     reflection_shares: &[0x6b4_d810, 0x6b4_d910, 0x6b4_da10],
+    // cmp byte [spatial filter], 0; mov eax, 16h; je (the resolves that take either grid). With the filter on the title goes on to one for the coarse
+    // grid alone (place 11h, `9a33a94e28209a2f`), and starts it by the count of that grid's tiles (+0x4d79fa), which is 0 on the fine one: what
+    // water mirrors is then never written again. Here it always goes the way it goes with the filter off: place 16h, `441c0b3940ddfa2d`.
+    water_resolve: CodePatch {
+        name: "reflections: the water's resolve for either grid",
+        rva: 0x4d_75d3,
+        expect: &[0x80, 0x3d, 0x7e, 0x69, 0x67, 0x06, 0x00, 0xb8, 0x16, 0x00, 0x00, 0x00, 0x0f, 0x84, 0x6d, 0x01, 0x00, 0x00],
+        // nop; jmp, to the same place
+        write: &[0x80, 0x3d, 0x7e, 0x69, 0x67, 0x06, 0x00, 0xb8, 0x16, 0x00, 0x00, 0x00, 0x90, 0xe9, 0x6d, 0x01, 0x00, 0x00],
+    },
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
@@ -160,6 +172,23 @@ mod tests {
                 assert!(!patch.write.is_empty(), "{}", patch.name);
                 assert_eq!(patch.expect.len(), patch.write.len(), "{}", patch.name);
             }
+        }
+    }
+
+    /// The water's jump asks for the filter's own value, and goes to the same place without asking.
+    #[test]
+    fn water_goes_where_it_goes_with_the_filter_off() {
+        for build in KNOWN_BUILDS {
+            let (p, filter) = (&build.water_resolve, &build.denoiser_filters[0]);
+            let way = |bytes: &[u8]| i32::from_le_bytes(bytes.try_into().unwrap()) as isize;
+            assert_eq!(filter.name, "reflections: spatial filter");
+            assert_eq!((p.rva + 7).wrapping_add_signed(way(&p.expect[2..6])), filter.rva);
+            assert_eq!(p.expect.len(), p.write.len());
+            assert_eq!(p.expect[..12], p.write[..12]);
+            assert_eq!((&p.expect[12..14], &p.write[12..14]), (&[0x0f, 0x84][..], &[0x90, 0xe9][..]));
+            // (Both jumps end at the same byte, so the way is the same.)
+            assert_eq!(p.expect[14..], p.write[14..]);
+            assert_eq!((p.rva + p.write.len()).wrapping_add_signed(way(&p.write[14..])), 0x4d_7752);
         }
     }
 

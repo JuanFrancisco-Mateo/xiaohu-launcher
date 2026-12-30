@@ -144,6 +144,9 @@ pub const OWN_PAIR: u8 = 6;
 pub const WIDE: u8 = 7;
 /// The wide build of ours for a pair, the code alone: what it binds stands with [`WIDE`].
 pub const OWN_PAIR_WIDE: u8 = 8;
+/// So much more for the same four of a build that asks the renderer for something ([`nvidia`]): 9 to 12. Who does not want that runs the ones above, which
+/// have nothing of it.
+pub const ASKS: u8 = 4;
 
 /// The 32 forms of the pass that gathers the light of lamps. Some older drivers of NVIDIA's refuse all of them on RTX 30 and 40 cards, at every start
 /// (0x8007000E after a fifth of a second; Windows' word for it is memory, of which there is enough). The same drivers take them from Xiaohu Native's classic
@@ -312,7 +315,7 @@ const GLASS: [u64; 3] = [0xb375_6505_5f2f_7d3b, 0x35df_f737_5942_8365, 0x1af4_a5
 
 /// Whether the converter makes program `hash` otherwise than for the pack of the version before.
 fn anew(hash: u64) -> bool {
-    GLASS.contains(&hash) || ours::PROVED_ON_NVIDIA.contains(&hash) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || hash == GRID
+    GLASS.contains(&hash) || ours::PROVED_ON_NVIDIA.contains(&hash) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || hash == GRID || emit::has_told_strands(hash)
 }
 
 /// Runs `f` with the rules for program `hash` alone.
@@ -759,7 +762,7 @@ impl State<'_> {
         self.went.made[m.stage as usize] += usize::from(m.form == USUAL);
         self.went.joined += usize::from(m.form == JOINED);
         self.went.plain += usize::from(m.form == PLAIN);
-        self.went.nvidia += usize::from((PACKED..=OWN_PAIR_WIDE).contains(&m.form));
+        self.went.nvidia += usize::from((PACKED..=OWN_PAIR_WIDE + ASKS).contains(&m.form));
         self.went.ours += usize::from(m.ours);
         self.went.kept += usize::from(is_kept);
     }

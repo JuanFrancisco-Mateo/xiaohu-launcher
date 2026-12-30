@@ -189,7 +189,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::RayReconstruction | Target::Fsr4Int8 => Some("off"),
-            Target::DlssPreset => Some("m, k at native"),
+            Target::DlssPreset => Some("auto"),
             Target::RrPreset => Some("auto"),
             Target::RrRaw => Some("off"),
             Target::NeuralRendering => Some("off"),
@@ -943,7 +943,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "dlss_preset",
         page: Page::Picture,
         label: "DLSS model",
-        about: "The model DLSS works with (E, K, J, M or L). Default chooses automatically (M, K at native size, or E/K on older cards via the launcher).",
+        about: "The model DLSS works with (E, K, J, M or L). Default chooses automatically (M, K at native size; on an RTX 40 K at Quality and Balanced too, on an RTX 20 or 30 E or K).",
         target: Target::DlssPreset,
         choices: &[c("k", 11.0), c("j", 10.0), c("m", 13.0), c("l", 12.0), c("e", 5.0)],
         when: When::Now,
@@ -1627,7 +1627,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_quality", "Water quality", "Water as a whole. The game leaves this one unused and goes by \"Water lighting quality\" and \"Water simulation quality\": change those.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
+    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Start("the title takes the room for them once, at start")),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_texture_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
@@ -2031,7 +2031,7 @@ mod tests {
     /// A change of either while the game runs ended it for players.
     #[test]
     fn what_the_game_makes_once_waits_for_the_next_start() {
-        for key in ["reflection_quality", "rt_local_shadows"] {
+        for key in ["reflection_quality", "rt_local_shadows", "bvh_quality"] {
             let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
             assert!(matches!(s.when, When::Start(_)), "{key}");
         }

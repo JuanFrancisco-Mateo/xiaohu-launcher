@@ -3,6 +3,7 @@ mod transforms;
 mod updates;
 
 use crate::engine::fast_sim::{Call, Plan, same};
+use crate::engine::gap::{self, Did};
 use crate::engine::parts::WORLD_JOBS;
 use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 use std::sync::OnceLock;
@@ -84,6 +85,7 @@ unsafe extern "win64" fn launch(dispatch: *const Dispatch) -> u8 {
             || capture.add(8).cast::<usize>().read() != title.base + 0x4200
             || (invoke.read() != title.base + 0x512_9810 && invoke.read() != run)
         {
+            gap::did(Did::World, 0, jobs.max(0) as u64);
             return (title.launch)(dispatch);
         }
         let objects = ((title.base + 0x898_2144) as *const i32).read().max(1) as u32;
@@ -94,6 +96,7 @@ unsafe extern "win64" fn launch(dispatch: *const Dispatch) -> u8 {
             .min(objects);
         let populated = objects.div_ceil(128).min(8);
         let active = (workers * 2).max(populated).min(pieces);
+        gap::did(Did::World, (jobs as u32).saturating_sub(active).into(), jobs as u64);
         capture.cast::<Ranges>().write(Ranges {
             next: AtomicU32::new(active),
             pieces,

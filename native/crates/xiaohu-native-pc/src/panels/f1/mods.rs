@@ -4,14 +4,15 @@
 //! While both are off, no folder is looked at. By Neo664evr (pull request 16), joined here with our own work.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::State;
 use super::menu::{self, BACK, CONFIRM, DOWN, UP};
 use super::share::{self, Wants};
 use super::tools::{self, ListView};
-use crate::mods::{self as backend, Entry, Kept, Kind, Switch, Why};
+use crate::mods::{self as backend, Entry, Kept, Kind, PackProgress, Switch, Why};
 use crate::panels::f1::base::gpu::overlay::dmenu;
 
 fn t(key: &str) -> &str {
@@ -99,8 +100,19 @@ pub(super) fn notes(s: &State, which: Which) -> Vec<String> {
     if which == Which::Vise && backend::began().vise && !backend::vise_runs() {
         notes.insert(0, t("look.mods.vise.not_loaded").to_owned());
     }
+    if which == Which::Vise && backend::vise_runs() {
+        match crate::vise::textures_are() {
+            // (Where Native has brought them itself, nobody misses the plugin.)
+            crate::vise::Textures::Old if !crate::system::mod_textures::come() => notes.insert(0, t("look.mods.vise.textures_old").to_owned()),
+            crate::vise::Textures::Come if crate::system::textures_are_a_mods() => notes.insert(0, t("look.mods.vise.textures").to_owned()),
+            _ => {}
+        }
+    }
     if let Some(yes) = backend::before().filter(|_| which == Which::Vise) {
         notes.insert(0, t(if yes { "look.mods.vise.before_yes" } else { "look.mods.vise.before_no" }).to_owned());
+    }
+    if let Some(module) = crate::render::present_hook::module_name() {
+        notes.insert(0, f("look.mods.present_hook", &[&module]));
     }
     notes
 }
@@ -124,9 +136,9 @@ pub(super) fn set(s: &mut State, which: Which, on: bool) {
     put(s, which, on);
 }
 
-/// Whether VISE itself lies in its folder.
+/// Whether VISE itself lies in its folder (a regular file, never a link).
 fn vise_is_there() -> bool {
-    crate::vise::folder().is_ok_and(|folder| folder.join(crate::vise::CORE).is_file())
+    crate::vise::folder().is_ok_and(|folder| crate::vise::is_a_file(&folder.join(crate::vise::CORE)))
 }
 
 fn put(s: &mut State, which: Which, on: bool) {
@@ -139,6 +151,9 @@ fn put(s: &mut State, which: Which, on: bool) {
     tracing::info!("settings       menu: {} -> {}", which.row(), if on { "on" } else { "off" });
     // (Where the file cannot be written now, that is what the menu says.)
     menu::set_value(s, which.row(), if on { Some("1") } else { which.off() });
+    if on {
+        crate::render::present_hook::on_mod_changed();
+    }
     look_again();
 }
 
@@ -166,7 +181,7 @@ fn look_again() {
     *seen() = None;
 }
 
-/// What is installed for the switches that are on: the plain mods by name, then VISE's plugins by name.
+/// What is installed for the switches that are on: packs, then plain mods, VISE plugins, and VISE scripts.
 pub(super) fn entries(s: &State) -> Vec<Entry> {
     let [plain, vise] = [Which::Plain, Which::Vise].map(|which| switch(s, which).on);
     if !plain && !vise {
@@ -178,11 +193,16 @@ pub(super) fn entries(s: &State) -> Vec<Entry> {
     {
         return all.clone();
     }
-    let of = |on: bool, folder: fn() -> Option<PathBuf>, kind| folder().filter(|_| on).map(|folder| backend::list(&folder, kind)).unwrap_or_default();
-    let mut all = of(plain, backend::folder, Kind::Plain);
-    all.extend(of(vise, backend::plugins, Kind::Plugin));
+    let plain_dir = plain.then(backend::folder).flatten();
+    let vise_dir = vise.then(|| crate::vise::folder().ok()).flatten();
+    let all = backend::list_all(plain_dir.as_deref(), vise_dir.as_deref());
     *seen = Some((Instant::now(), all.clone()));
     all
+}
+
+/// What stands in the row for textures of mods: how many of the game's are replaced, and how many files do not fit. Nothing: there are none, and no row.
+pub(super) fn textures() -> Option<String> {
+    crate::system::mod_textures::found().map(|found| f("look.mods.textures.value", &[&found.replaced, &found.not]))
 }
 
 fn find(s: &State, id: &str, kind: Kind) -> Option<Entry> {
@@ -191,7 +211,10 @@ fn find(s: &State, id: &str, kind: Kind) -> Option<Entry> {
 
 pub(super) fn name(entry: &Entry) -> String {
     let name = backend::shown(&entry.id);
-    if entry.kind == Kind::Plugin { format!("{name} (VISE)") } else { name }
+    match entry.kind {
+        Kind::Plain | Kind::Pack => name,
+        Kind::Plugin | Kind::Script => format!("{name} (VISE)"),
+    }
 }
 
 pub(super) fn state(entry: &Entry) -> &'static str {
@@ -208,6 +231,8 @@ pub(super) fn about(entry: &Entry) -> &'static str {
         _ if entry.is_vises_own() => "look.mods.vises_own.about",
         Kind::Plain => "look.mods.file.about",
         Kind::Plugin => "look.mods.plugin.about",
+        Kind::Script => "look.mods.script.about",
+        Kind::Pack => "look.mods.pack.about",
     })
 }
 
@@ -344,10 +369,38 @@ pub(super) fn act(s: &mut State, page: &mut Page, act: u32) -> bool {
                     }
                     Action::Load => load(s, entry),
                     action => {
+                        if job_running() {
+                            say(s, t("look.mods.job.busy"));
+                            return true;
+                        }
+                        if entry.kind == Kind::Pack {
+                            let label = name(&entry);
+                            let kind = match action {
+                                Action::Remove => JobKind::Remove,
+                                Action::On => JobKind::SwitchOn,
+                                _ => JobKind::SwitchOff,
+                            };
+                            let date = crate::player::save_share::stamp()[..10].to_owned();
+                            let note = start_pack_job(kind, label.clone(), move |progress| {
+                                let done = match action {
+                                    Action::Remove => backend::remove_with_progress(&entry, &date, Some(&progress))
+                                        .map(|to| f("look.mods.removed", &[&label, &to])),
+                                    _ => backend::set_on_with_progress(&entry, action == Action::On, Some(&progress))
+                                        .map(|()| t(if action == Action::On { "look.mods.on_note" } else { "look.mods.off_note" }).to_owned()),
+                                };
+                                let changed = action == Action::On && done.is_ok();
+                                (done.unwrap_or_else(|why| failed(&why)), changed)
+                            });
+                            say(s, note);
+                            return false;
+                        }
                         let done = match action {
                             Action::Remove => backend::remove(&entry, &crate::player::save_share::stamp()[..10]).map(|to| f("look.mods.removed", &[&name(&entry), &to])),
                             _ => backend::set_on(&entry, action == Action::On).map(|()| t(if action == Action::On { "look.mods.on_note" } else { "look.mods.off_note" }).to_owned()),
                         };
+                        if action == Action::On && done.is_ok() {
+                            crate::render::present_hook::on_mod_changed();
+                        }
                         look_again();
                         let closes = done.is_ok() && action == Action::Remove;
                         say(s, done.unwrap_or_else(|why| failed(&why)));
@@ -368,6 +421,7 @@ fn load(s: &mut State, entry: Entry) {
         let note = match done {
             Ok(Ok(())) => {
                 tracing::info!("mods: {} loaded while the game runs", backend::shown(&entry.id));
+                crate::render::present_hook::on_mod_changed();
                 xiaohu_native_loader::mod_cost::say();
                 f("look.mods.load.done", &[&name(&entry)])
             }
@@ -390,30 +444,221 @@ fn load(s: &mut State, entry: Entry) {
     }
 }
 
+// ---------------------------------------------------------------- background pack jobs (one at a time)
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JobKind {
+    Add,
+    SwitchOn,
+    SwitchOff,
+    Remove,
+}
+
+struct ActiveJob {
+    kind: JobKind,
+    name: String,
+    progress: Arc<PackProgress>,
+    last_shown: (usize, usize),
+    last_paint: Instant,
+    finished: Option<(String, bool)>,
+}
+
+/// Fast-path atomic so `tick()` costs one relaxed load when no background pack job is running.
+static JOB_ACTIVE: AtomicBool = AtomicBool::new(false);
+static JOB: Mutex<Option<ActiveJob>> = Mutex::new(None);
+
+fn job_running() -> bool {
+    JOB_ACTIVE.load(Ordering::Acquire)
+}
+
+fn job_note(kind: JobKind, name: &str, done: usize, total: usize) -> String {
+    if total == 0 {
+        return f("look.mods.job.checking", &[&name]);
+    }
+    let key = match kind {
+        JobKind::Add => "look.mods.job.adding",
+        JobKind::SwitchOn => "look.mods.job.enabling",
+        JobKind::SwitchOff => "look.mods.job.disabling",
+        JobKind::Remove => "look.mods.job.removing",
+    };
+    f(key, &[&name, &done, &total])
+}
+
+struct InFlightGuard;
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        backend::set_pack_job_in_flight(false);
+    }
+}
+
+fn start_pack_job(
+    kind: JobKind,
+    name: String,
+    work: impl FnOnce(Arc<PackProgress>) -> (String, bool) + Send + 'static,
+) -> String {
+    let progress = Arc::new(PackProgress::new());
+    {
+        let mut slot = JOB.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return t("look.mods.job.busy").to_owned();
+        }
+        *slot = Some(ActiveJob {
+            kind,
+            name: name.clone(),
+            progress: Arc::clone(&progress),
+            last_shown: (0, 0),
+            last_paint: Instant::now(),
+            finished: None,
+        });
+        JOB_ACTIVE.store(true, Ordering::Release);
+        backend::set_pack_job_in_flight(true);
+    }
+    let initial = job_note(kind, &name, 0, 0);
+    let spawned = std::thread::Builder::new().name("xiaohu-native-pack".into()).spawn(move || {
+        let _guard = InFlightGuard;
+        let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(progress))) {
+            Ok(res) => res,
+            Err(_) => (failed(&Why::Cancelled), false),
+        };
+        let mut slot = JOB.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = slot.as_mut() {
+            job.finished = Some(outcome);
+        }
+    });
+    if let Err(why) = spawned {
+        let mut slot = JOB.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+        JOB_ACTIVE.store(false, Ordering::Release);
+        backend::set_pack_job_in_flight(false);
+        return failed(&Why::Windows(why));
+    }
+    initial
+}
+
+/// Polled from the F1 menu loop: updates live progress for a running background pack job and
+/// surfaces its completion note or any cleaned-up unfinished pack from an earlier crash.
+pub(super) fn tick(s: &mut State) {
+    if s.menu.open
+        && !job_running()
+        && any_on(s)
+        && let Some(cleaned) = backend::take_cleaned_pack_note()
+    {
+        say(s, f("look.mods.pack.cleaned", &[&cleaned]));
+        super::look::show(s);
+    }
+    if !JOB_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut progress_note: Option<String> = None;
+    let mut done_event: Option<(String, bool)> = None;
+    {
+        let mut slot = JOB.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = slot.as_mut() {
+            if let Some(finished) = job.finished.take() {
+                done_event = Some(finished);
+                *slot = None;
+                JOB_ACTIVE.store(false, Ordering::Release);
+            } else {
+                let snap = job.progress.snapshot();
+                let due = snap != job.last_shown
+                    && (job.last_paint.elapsed() >= Duration::from_millis(100) || (snap.1 > 0 && snap.0 >= snap.1));
+                if due {
+                    job.last_shown = snap;
+                    job.last_paint = Instant::now();
+                    progress_note = Some(job_note(job.kind, &job.name, snap.0, snap.1));
+                }
+            }
+        } else {
+            JOB_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+    if let Some((note, mod_changed)) = done_event {
+        if mod_changed {
+            crate::render::present_hook::on_mod_changed();
+        }
+        look_again();
+        say(s, note);
+        if s.menu.open {
+            super::look::show(s);
+        }
+    } else if let Some(note) = progress_note {
+        say(s, note);
+        if s.menu.open {
+            super::look::show(s);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- adding, and the folder
 
-/// ADD MOD: Windows' own dialog, on a thread of its own (`super::share`).
+/// ADD MOD: Windows' own dialog for `.zip`, `.dll`, `.asi`, or `.luau`, on a thread of its own (`super::share`).
 pub(super) fn start_add(s: &mut State) {
+    if job_running() {
+        say(s, t("look.mods.job.busy"));
+        return;
+    }
     let begun = share::start_picker(None, Wants::Mod);
     say(s, t(if begun { "look.mods.add.choose" } else { "share.dialog_busy" }));
 }
 
-/// What the dialog gave: added, or why not.
+/// ADD MOD FOLDER: Windows' own folder picker for an unpacked mod folder (`super::share`).
+pub(super) fn start_add_folder(s: &mut State) {
+    if job_running() {
+        say(s, t("look.mods.job.busy"));
+        return;
+    }
+    let begun = share::start_picker(None, Wants::ModFolder);
+    say(s, t(if begun { "look.mods.add_folder.choose" } else { "share.dialog_busy" }));
+}
+
+/// What the dialog gave: starts adding on a background thread so large packs never freeze the game.
 pub(super) fn finish_pick(s: &State, result: Result<Option<PathBuf>, String>) -> String {
     let source = match result {
         Ok(Some(source)) => source,
         Ok(None) => return t("look.mods.add.cancelled").to_owned(),
         Err(why) => return f("share.dialog_failed", &[&why]),
     };
-    let of = |which, folder: fn() -> Option<PathBuf>| folder().filter(|_| switch(s, which).on);
-    let added = backend::add(&source, of(Which::Plain, backend::folder).as_deref(), of(Which::Vise, backend::plugins).as_deref());
-    look_again();
-    match added {
-        // (Without VISE nothing loads its plugin.)
-        Ok(added) if added.kind == Kind::Plugin && !vise_is_there() => format!("{}: {}", backend::shown(&added.name), t("look.mods.vise.missing")),
-        Ok(added) => f(if added.kept { "look.mods.add.kept" } else { "look.mods.add.done" }, &[&backend::shown(&added.name)]),
-        Err(why) => failed(&why),
+    if job_running() {
+        return t("look.mods.job.busy").to_owned();
     }
+    let of = |which, folder: fn() -> Option<PathBuf>| folder().filter(|_| switch(s, which).on);
+    let plain = of(Which::Plain, backend::folder);
+    let plugins = of(Which::Vise, backend::plugins);
+    let scripts = of(Which::Vise, backend::scripts);
+    let label = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(backend::shown)
+        .unwrap_or_else(|| "mod".to_owned());
+    start_pack_job(JobKind::Add, label, move |progress| {
+        let added = backend::add_with_progress(
+            &source,
+            plain.as_deref(),
+            plugins.as_deref(),
+            scripts.as_deref(),
+            Some(&progress),
+        );
+        let note = match added {
+            Ok(added) => {
+                let shown_name = backend::shown(&added.name);
+                let mut note = if added.needs_vise && !vise_is_there() {
+                    f("look.mods.add.vise_missing", &[&shown_name])
+                } else if added.kept {
+                    f("look.mods.add.kept", &[&shown_name])
+                } else {
+                    f("look.mods.add.done", &[&shown_name])
+                };
+                if added.skipped_batch > 0 {
+                    note.push(' ');
+                    note.push_str(&f("look.mods.add.batch_note", &[&added.skipped_batch]));
+                }
+                note
+            }
+            Err(why) => failed(&why),
+        };
+        (note, false)
+    })
 }
 
 /// OPEN MODS FOLDER: that of the plain mods, else that of VISE's plugins.
@@ -455,6 +700,9 @@ mod tests {
         assert_eq!(of("a.dll", Kind::Plain, true, true), [Off, Remove, Back]);
         assert_eq!(of("a.dll", Kind::Plain, false, false), [On, Remove, Back]);
         assert_eq!(of("a.asi", Kind::Plugin, true, false), [Off, Remove, Back]);
+        assert_eq!(of("demo.luau", Kind::Script, true, false), [Off, Remove, Back]);
+        assert_eq!(of("SamplePack", Kind::Pack, true, false), [Off, Remove, Back]);
+        assert_eq!(of("SamplePack", Kind::Pack, false, false), [On, Remove, Back]);
         assert_eq!(of("vise-menu.asi", Kind::Plugin, true, true), [Off, Back]);
         assert_eq!(actions(None), [Back]);
         assert!(explorer().is_file());
@@ -477,5 +725,15 @@ mod tests {
         assert_eq!(of("mods = 1\n"), Kept { plain: true, vise: false });
         assert_eq!(of("vise = 1\n"), Kept { plain: false, vise: true });
         assert_eq!(of("vise = 0\n"), Kept::default());
+    }
+
+    #[test]
+    fn pack_progress_notes_include_name_and_counts() {
+        let checking = job_note(JobKind::Add, "CityPack", 0, 0);
+        assert!(checking.contains("CityPack"));
+        let adding = job_note(JobKind::Add, "CityPack", 12, 390);
+        assert!(adding.contains("CityPack") && adding.contains("12") && adding.contains("390"));
+        let off = job_note(JobKind::SwitchOff, "CityPack", 5, 10);
+        assert!(off.contains("CityPack") && off.contains("5") && off.contains("10"));
     }
 }

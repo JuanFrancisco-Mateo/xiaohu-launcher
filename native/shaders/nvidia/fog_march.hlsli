@@ -1,5 +1,8 @@
 // The march through fog, air and clouds of CS_Gather_Classified_2 (8bbcbda6008eaa37, LOCAL_FOG 0) and
 // CS_Gather_Classified_3 (915ed81ea580a276, LOCAL_FOG 1: the same and the fog volumes of the scene).
+// The title makes 32 programs of one source; the number says what is in one: 1 the fog volumes, 2 the cloud layers, 4 the closed
+// sheet of cloud of a dull or rainy sky (CLOUD_SHEET), 8 two layers of haze by height (HEIGHT_HAZE), 16 nothing more, only a list of
+// tiles of its own. TILE_LIST is that number. Here are the sixteen with the cloud layers.
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The arithmetic of the march is taken over from another project under the same licence (NOTICE.md names it and its copyright)
@@ -11,9 +14,10 @@
 // the other, a step's eight shadow comparisons are asked for together, the next fog volume is read while the
 // present one is worked on, and the light of mist and clouds is worked out only where there is any.
 //
-// The same text as the translating engine's (shaders/replace-candidates), but that the number of the first group is not read:
-// it is always 0 here (`Source::FirstGroupX`). There it took 28 to 41 % less time than the older texts of the same names, on an
-// RTX 4070 in 14 made-up scenes. Not bit for bit: sums are fused elsewhere. Six reads (sky, clouds, mist, step length) are held
+// For 2 and 3 the same text as the translating engine's (shaders/replace-candidates), but that the number of the first group is
+// not read (it is always 0 here, `Source::FirstGroupX`) and that the clouds' shadow is read only inside its map. There it took
+// 28 to 41 % less time than the older texts of the same names, on an RTX 4070 in 14 made-up scenes; the others are not measured.
+// The sheet and the haze (4 and 8) were compared with another project's texts of them on the processor (NOTICE.md). Not bit for bit: sums are fused elsewhere. Six reads (sky, clouds, mist, step length) are held
 // to 65,504 here and not in the title's. Where two pixels of a 3 x 3 cell have the same depth both write the cell's slices, in
 // either program: which one stays is chance.
 
@@ -97,6 +101,10 @@ static RWTexture2D<float4> motionOut;
 #if LOCAL_FOG
 static Buffer<float4> volumeBuf;
 static Texture2D<float4> sliceTex;
+#endif
+#if CLOUD_SHEET
+static Texture2D<float4> sheetTex;
+static Texture2D<float4> sheetTopTex;
 #endif
 
 SamplerState clampSamp : register(s0, space0);
@@ -208,6 +216,10 @@ void BindViews(uint table0, uint table1)
 #if LOCAL_FOG
     volumeBuf = ResourceDescriptorHeap[ViewSlot(table0, 0xa0u)];
     sliceTex = ResourceDescriptorHeap[ViewSlot(table0, 0x6c0u)];
+#endif
+#if CLOUD_SHEET
+    sheetTex = ResourceDescriptorHeap[ViewSlot(table0, 0x400u)];
+    sheetTopTex = ResourceDescriptorHeap[ViewSlot(table0, 0xb40u)];
 #endif
 }
 
@@ -402,6 +414,19 @@ bool Next(inout Walk w, inout uint n)
 }
 #endif
 
+#if CLOUD_SHEET || HEIGHT_HAZE
+// One more kind of haze at a point: what it lights up, what it dims, and its weights by how much there is of it.
+void AddBody(float3 body, float3 dims, float3 toLobe, float2 toBand, inout float3 mist, inout float3 ext, inout float3 phase, inout float2 band, inout float mistMax)
+{
+    float most = Max3(body);
+    mist = mist + body;
+    ext = ext + dims;
+    phase = float3(mad(toLobe.x, most, phase.x), mad(toLobe.y, most, phase.y), mad(toLobe.z, most, phase.z));
+    band = float2(mad(most, toBand.x, band.x), mad(most, toBand.y, band.y));
+    mistMax = mistMax + most;
+}
+#endif
+
 [numthreads(8, 4, 1)]
 #if LOCAL_FOG
 [WaveSize(32)]
@@ -412,11 +437,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     uint table1 = ud[1].y;
     CopyBlocks(table0, table1, tid.y * 8u + tid.x);
     BindViews(table0, table1);
-#if LOCAL_FOG
-    uint first = asuint(FOG(0x970)) * asuint(FOG(0x974)) * 3;
-#else
-    uint first = asuint(FOG(0x970)) * asuint(FOG(0x974)) * 2;
-#endif
+    uint first = asuint(FOG(0x970)) * asuint(FOG(0x974)) * TILE_LIST;
     uint tile = asuint(tileBuf.Load(first + group.x).x);
     uint2 pixel = uint2(((tile << 3) & 0x7f8) + tid.x, (((tile >> 8) & 255) << 2) + tid.y);
     uint2 cell = pixel / 3;
@@ -601,6 +622,10 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
             countBase = mad(an, more, 2.0f);
         }
         float3 dim = float3(float(asuint(FOG(0x9b0))), float(asuint(FOG(0x9b4))), float(asuint(FOG(0x9b8))));
+#if CLOUD_SHEET
+        float4 sheetMap = float4(FRAME(0x94), FRAME(0x98), FRAME(0xa0), FRAME(0xa4));
+        float sheetBase = rcp(FOG(0x3e0));
+#endif
         int2 strideAt = int2(int(min(dim.x - 1.0f, floor(Mul(dim.x, u)))), int(min(dim.y - 1.0f, floor(Mul(dim.y, v)))));
 
         float t = start;
@@ -638,7 +663,13 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
             float2 warpM = noiseTex.SampleLevel(warpSamp, float3(mad(FOG(0xa58), pos.x, FOG(0x7f0)), mad(FOG(0xa58), pos.y, FOG(0x7f4)), mad(FOG(0xa58), pos.z, FOG(0x7f8))), 0).xy;
             float2 warpC = noiseTex.SampleLevel(warpSamp, float3(mad(FOG(0xa48), pos.x, FOG(0x7e0)), mad(FOG(0xa48), pos.y, FOG(0x7e4)), mad(FOG(0xa48), pos.z, FOG(0x7e8))), 0).xy;
             float4 cloudMap = cloudTex.SampleLevel(layerSamp, spot, 0);
-            float3 cloudDepth = cloudShadowTex.SampleLevel(clampSamp, float2(cloudU, cloudV), 1.0f).xyz;
+            // (Asked for only inside its map, as the title does: another engine saw dark blocks in the sky on an RTX 50 when it was read
+            // everywhere and thrown away outside.)
+            bool mapped = !(abs(mad(cloudU, 2.0f, -1.0f)) > 1.0f || abs(mad(cloudV, 2.0f, -1.0f)) > 1.0f);
+            float3 cloudDepth = 0.0f;
+            [branch]
+            if (mapped)
+                cloudDepth = cloudShadowTex.SampleLevel(clampSamp, float2(cloudU, cloudV), 1.0f).xyz;
             float3 skyAbove = ambientHighTex.SampleLevel(clampSamp, float3(m, 0), 0).xyz;
             float3 skyBelow = ambientLowTex.SampleLevel(clampSamp, float3(m, 0), 0).xyz;
             float3 sun = sunTex.SampleLevel(clampSamp, exp2(Mul(0.25f, log2(Mul(0.000125f, pos.z)))), 0).xyz;
@@ -646,6 +677,22 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
             float3 groundMap = groundTex.SampleLevel(groundSamp, float2(mad(FOG(0x8b8), pos.x, FOG(0x8b0)), mad(FOG(0x8bc), pos.y, FOG(0x8b4))), max(0.0f, FOG(0x94c) + (1.0f + log2(Mul(pos.z, inverse.y))))).xyz;
             float skip = skipTex.SampleLevel(clampSamp, float3(uv, strideZ), 0).x;
             float stride = strideTex.Load(int4(strideAt, strideSlice, 0)).x;
+#if CLOUD_SHEET
+            float2 sheetAt = float2(mad(pos.x, sheetMap.x, sheetMap.z), mad(pos.y, sheetMap.y, sheetMap.w));
+            float sheetRing = saturate(Mul(-4.0f, max(abs(sheetAt.x - 0.5f), abs(sheetAt.y - 0.5f)) - 0.5f));
+            float sheetHere = 0.0f, sheetNoise = 0.0f, sheetTop = 3.4028235e38f;
+            [branch]
+            if (FOG(0xa9c) != 0.0f)
+            {
+                float blow = saturate(1.0f - MulZero(dist - FOG(0x918), sheetBase));
+                float2 blown = float2(mad(FOG(0x848), blow, pos.x), mad(FOG(0x84c), blow, pos.y));
+                sheetHere = sheetTex.SampleLevel(warpSamp, float2(mad(blown.x, FOG(0x3f0), 0.5f), mad(blown.y, FOG(0x3f0), 0.5f)), 0).x;
+                sheetNoise = detailTex.SampleLevel(noiseSamp, float3(Mul(0.002f, FOG(0x850) + blown.x), Mul(0.002f, FOG(0x854) + blown.y), Mul(0.001f, FOG(0x858) + pos.z)), 0).x;
+                [branch]
+                if (0.0f < FOG(0xab0) && 0.0f < sheetRing)
+                    sheetTop = sheetTopTex.SampleLevel(pointSamp, sheetAt, 0).x;
+            }
+#endif
 #if LOCAL_FOG
             float slice = saturate(Mul(stepIn - gridStart, gridInv));
             uint layer = uint(Mul(32.0f, slice)) * 6u;
@@ -792,7 +839,6 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
             {
                 float side = SHD(0x23c) + mad(SHD(0x238), rel.z, mad(SHD(0x234), rel.y, Mul(SHD(0x230), rel.x)));
                 float ku = abs(mad(cloudU, 2.0f, -1.0f)), kv = abs(mad(cloudV, 2.0f, -1.0f));
-                bool mapped = !(ku > 1.0f || kv > 1.0f);
                 float keep = mapped ? saturate(Mul(10.0f, -0.9f + max(ku, kv))) : 1.0f;
                 float3 depth = mapped ? BoundedBoth(cloudDepth) : 0.0f;
                 float trans = exp2(Mul(-1.442695f, min(depth.z, max(0.0f, mad(depth.y, side, -depth.x)))));
@@ -927,6 +973,36 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
                     band = float2(Mul(FOG(0x2d0), mistMax), Mul(FOG(0x2d4), mistMax));
                 }
             }
+#if HEIGHT_HAZE
+            {
+                float above = dist - FOG(0x918);
+                float low = saturate(mad(FOG(0x420) - above, FOG(0x424), 1.0f)), high = saturate(mad(FOG(0x430) - above, FOG(0x434), 1.0f));
+                float amount = mad(FOG(0x438), Mul(Mul(high, high), high), Mul(FOG(0x428), Mul(Mul(low, low), low)));
+                if (amount != 0.0f)
+                    AddBody(Mul(FogRow(0x32).xyz, amount), Mul(FogRow(0x38).xyz, amount), FogRow(0x26).xyz, float2(FOG(0x2c0), FOG(0x2c4)), mist, ext, phase, band, mistMax);
+            }
+#endif
+#if CLOUD_SHEET
+            {
+                float2 sheetBand = float2(FOG(0x2e0), FOG(0x2e4));
+                float part = Mul(saturate(mad(-20.0f, h - (-0.05f + FOG(0x83c)), 1.0f)), sheetHere);
+                float amount = max(0.0f, mad(part, FOG(0xa9c), -saturate(Mul(4.0f, -0.75f + sheetNoise))));
+                float over = pos.z - sheetTop;
+                part = Mul(FOG(0xa9c), part);
+                if (0.0f < part && 0.0f < over)
+                {
+                    float rise = saturate(Mul(rcp(-FOG(0xab0)), over - FOG(0xab0)));
+                    amount = mad(FOG(0xab4), Mul(Mul(sheetRing, part), rise), amount);
+                    sheetBand = Mul(sheetBand.xyy, mad(Mul(-0.25f, sheetRing), rise, 1.25f)).xy;
+                }
+                if (0.0f < amount)
+                {
+                    float3 body = Mul(FogRow(0x34).xyz, amount);
+                    float3 toLobe = float3(Mul(saturate(mad(stepIn, FOG(0xa4c), FOG(0xa50))), FOG(0x280)), FOG(0x284), FOG(0x288));
+                    AddBody(body, Mul(FogRow(0x3a).xyz, amount), toLobe, sheetBand, mist, ext, phase, band, mistMax);
+                }
+            }
+#endif
 
             float total = mistMax + strength;
             float share = 1.0f;

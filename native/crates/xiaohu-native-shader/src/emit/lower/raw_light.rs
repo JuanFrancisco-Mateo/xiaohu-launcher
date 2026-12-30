@@ -135,7 +135,7 @@ pub(super) fn edits(hash: u64) -> &'static [(usize, Edit)] {
     PROGRAMS.iter().find(|program| program.hash == hash).map_or(&[], |program| program.edits)
 }
 
-enum With<W> {
+pub(super) enum With<W> {
     Word(W),
     Number(u32),
 }
@@ -363,7 +363,7 @@ impl Lower<'_> {
         values.iter().map(|&value| self.float_of(value)).collect()
     }
 
-    fn light_op(&mut self, op: Bin, a: V, b: With<V>) -> V {
+    pub(super) fn light_op(&mut self, op: Bin, a: V, b: With<V>) -> V {
         let b = match b {
             With::Word(word) => word,
             With::Number(number) => self.s.m.i32(number),
@@ -377,7 +377,7 @@ impl Lower<'_> {
         self.floats.insert(value, x);
     }
 
-    fn light_put(&mut self, value: Value, bits: V) {
+    pub(super) fn light_put(&mut self, value: Value, bits: V) {
         self.vals.insert(value, Val::I32(bits));
         self.floats.remove(&value);
         self.lane_bits.remove(&value);

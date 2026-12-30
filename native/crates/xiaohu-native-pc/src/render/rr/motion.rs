@@ -11,6 +11,18 @@ const WORDS: usize = 44;
 pub(super) const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32_FLOAT;
 /// From this roughness on a surface's own movement takes over, up to the second, where it is all.
 const ROUGH: [f32; 2] = [0.45, 0.65];
+/// Tighter transition under `XIAOHU_NATIVE_RR_ROUGH_NEAR=1`: rough cloth and walls follow surface
+/// motion instead of noisy single-ray reflection distance while the camera moves.
+const ROUGH_NEAR: [f32; 2] = [0.30, 0.50];
+
+fn rough_near_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RR_ROUGH_NEAR"))
+}
+
+fn rough_range_for(near: bool) -> [f32; 2] {
+    if near { ROUGH_NEAR } else { ROUGH }
+}
 
 static PASS: Mutex<Option<Pass>> = Mutex::new(None);
 
@@ -39,7 +51,7 @@ fn words(render: [u32; 2], now: &View, before: &View, scale: [f32; 2], step: [f3
     }
     let mut w = [0; WORDS];
     w[..2].copy_from_slice(&render);
-    let numbers = scale.into_iter().chain(now.jitter).chain([p[2][2], p[3][2], p[0][0], p[1][1]]).chain(ROUGH);
+    let numbers = scale.into_iter().chain(now.jitter).chain([p[2][2], p[3][2], p[0][0], p[1][1]]).chain(rough_range_for(rough_near_enabled()));
     let numbers = numbers.chain(moved.into_iter().flatten()).chain(now.turned[..3].iter().flatten().copied()).chain(step);
     w[2..43].iter_mut().zip(numbers).for_each(|(w, n)| *w = n.to_bits());
     w[43] = texels;
@@ -74,4 +86,15 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     let buffers = [if hits == 0 { pairs.at } else { hits }, pairs.at];
     pass.as_mut().ok_or("no program")?.run_with(device, list, &words, &reads, &[(to, FORMAT)], &buffers, render.map(|s| s.div_ceil(8)));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rough_near_lowers_specular_motion_transition_only_when_enabled() {
+        assert_eq!(rough_range_for(false), [0.45, 0.65]);
+        assert_eq!(rough_range_for(true), [0.30, 0.50]);
+    }
 }

@@ -8,7 +8,7 @@
 //! * **Listened to** ([`listened`]): what becomes of its lists, buffers, views, the arena and the frame.
 //!
 //! Nothing here may unwind into the engine: a panic is counted and the call returns.
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
@@ -34,6 +34,8 @@ use super::submit::Submission;
 use super::tokens::{Kept, Left};
 use super::turns::{Card, Turns};
 use super::views::TITLE;
+use super::written;
+use crate::engine::gap::{self, At};
 use crate::title::get;
 
 /// What we keep for a context of the engine's, for good.
@@ -174,6 +176,7 @@ fn with(ctx: usize, compute: bool, what: &'static str, f: impl FnOnce(&mut Recor
         s.r.why(&format!("{what} inside another command of its context"));
         return;
     }
+    let came = crate::engine::light_parts::comes();
     let done = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: this thread has the context, and nothing else has the cell as long as it is marked busy.
         let cell = unsafe { &mut *c.recorder.get() };
@@ -185,9 +188,13 @@ fn with(ctx: usize, compute: bool, what: &'static str, f: impl FnOnce(&mut Recor
         }
         if let Some(r) = cell {
             f(r);
+            if crate::engine::light_parts::by_driver() {
+                r.written();
+            }
         }
     }));
     c.busy.set(false);
+    crate::engine::light_parts::leaves(came);
     if done.is_err() {
         s.panicked(what);
     }
@@ -324,6 +331,21 @@ fn barriers(b: usize, back: usize) {
     if unsafe { get::<u32>(b + block::GROUP_COUNT) } == 0 {
         return;
     }
+    if super::layouts::barriers_in_place() {
+        thread_local! {
+            static SAID: RefCell<Vec<Said>> = const { RefCell::new(Vec::new()) };
+        }
+        SAID.with_borrow_mut(|said| {
+            said.clear();
+            // SAFETY: as above.
+            unsafe { waiting(b, said) };
+            if let Some(c) = STATE.get().and_then(|s| s.context(b - back)) {
+                c.inbox.put(said.drain(..));
+            }
+            said.clear();
+        });
+        return;
+    }
     let mut said = Vec::new();
     // SAFETY: as above.
     unsafe { waiting(b, &mut said) };
@@ -392,8 +414,9 @@ extern "system" fn before(first: usize, which: u32, second: usize, third: u64) {
         // (2 and 4: the engine's list is closed for another one in the same segment, to sort its work by what it is for, or gets a word written that says
         // how far the card came. Nobody waits for either, and an end of ours costs a barrier for everything, twice. With the title's compute on queues of its
         // own somebody does wait for the first: [`parts_for_good`].)
-        // (With those queues the word may be what one of them goes on with: our work has to stand in front of it.)
-        let waited_for = if which == 4 { crate::engine::threads_async::kept() } else { which == 2 && parts_for_good(first, second as u32) };
+        // (With those queues the word may be what one of them goes on with: our work has to stand in front of it. By the engine's own code neither is so:
+        // [`lists_go_on`].)
+        let waited_for = ends_there(which, crate::engine::threads_async::kept(), lists_go_on(), which == 2 && parts_for_good(first, second as u32));
         if matches!(which, 2 | 4) && !waited_for {
             // SAFETY: a call of the engine's with a context this thread has.
             unsafe { r.goes_on(which == 2) };
@@ -432,6 +455,52 @@ pub(super) fn parts_for_good(ctx: usize, kind: u32) -> bool {
 /// As the engine has it: a list whose kind nobody has said yet goes on as one of the first that is said.
 pub(super) fn is_another(now: u32, kind: u32) -> bool {
     now != u32::MAX && now != kind
+}
+
+/// Whether our list ends where the engine closes its own for one of another kind (`which` 2; `parts`: [`parts_for_good`]), or has a word written for the processor
+/// (4) with queues of the card's `beside` the draws. `goes_on`: [`lists_go_on`].
+pub(super) fn ends_there(which: u32, beside: bool, goes_on: u8, parts: bool) -> bool {
+    match which {
+        2 => parts && goes_on < 1,
+        4 => beside && goes_on < 2,
+        _ => false,
+    }
+}
+
+/// `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON=1` (off until whole runs have shown it): with the title's compute on queues of its own, too, our lists go on where the
+/// engine closes its own only to sort its work; `2`: also over a word for the processor. Every end there is a wait for everything and a way home and back for each
+/// texture in use: 69 lists and 2,100 changes of layout a frame more than without those queues, 0.5 to 0.8 ms on an RTX 4070 (30 Dec 2026), also in frames in which
+/// nothing goes to them.
+///
+/// Nobody waits there. The title has one function with which the graphics queue waits for another (`+0x4E39E60`) and one that writes a word behind its work that
+/// another queue waits for (`+0x5378BF0`). Both put it into the open list of the context they are given, and there ours ends in front of it ([`PASSED`], 3 and 5). The 17
+/// and 18 places that ask for them give the context of the thread they run on, as it records; the one table of methods that names them (`+0x61ED4F8`) gives the one
+/// its object holds. What a list is for is compared (`+0x50403A0`) and noted (`+0x369A50`), but not handed on by what closes it (`+0x7270`). If a word, the end of a
+/// batch or a list of somebody else's stands between all the same, [`super::submit`] sees it as the lists go out: [`lists_part_again`].
+fn lists_go_on() -> u8 {
+    static ASKED: OnceLock<u8> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let asked = match std::env::var("XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if asked != 0 && crate::engine::threads_async::kept() {
+            tracing::info!("PC renderer: beside the title's compute our lists go on where the engine only sorts its own ({asked})");
+        }
+        asked
+    });
+    if PART_AGAIN.load(Relaxed) { 0 } else { asked }
+}
+
+/// Something stood between a place a list of ours had gone on over and the one where it ran.
+static PART_AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// From here on our lists end again wherever somebody might wait, for the rest of the run.
+pub(super) fn lists_part_again() {
+    if !PART_AGAIN.swap(true, Relaxed) {
+        tracing::warn!("PC renderer: a word, a batch's end or another's list stood where one of ours went on: from here on they end there again");
+    }
 }
 
 /// For [`labels`]: a wait, or a write behind the work.
@@ -679,7 +748,7 @@ extern "system" fn table_constants(records: usize, entry: u32, object: usize) ->
 impl State {
     /// Bits 16 to 25 of what a layout says of an entry are its place among the table's records.
     fn entry(&self, records: usize, entry: u32) {
-        self.r.counts.ready_written.fetch_add(1, Relaxed);
+        self.r.ready_written.fetch_add(1, Relaxed);
         let record = records + 32 * (entry as usize >> 16 & 0x3ff);
         if let Some(slot) = self.place(record) {
             // SAFETY: a record of the engine's persistent heap it has just written.
@@ -785,6 +854,7 @@ extern "system" fn page(ctx: usize, pointer: usize, bytes: usize) -> u64 {
 /// In place of the engine's call that has the frame heaps begin anew.
 extern "system" fn heaps_turn() {
     let Some(s) = STATE.get() else { return };
+    gap::pass(At::Turns);
     super::reflex::frame_built();
     listening("the frame heaps' turn", |s| {
         // SAFETY: the engine's image.
@@ -801,10 +871,14 @@ extern "system" fn heaps_turn() {
     unsafe {
         s.stock.heaps();
         s.turns.turning();
+        // (Before it, too: who asks for a little of a heap at this very moment must not get it out of what was his in the frame before.)
+        crate::engine::frame_heap::turned();
         std::mem::transmute::<usize, extern "system" fn()>(s.base + place::HEAPS_TURN)();
+        crate::engine::frame_heap::turned();
     }
     // SAFETY: as above.
     listening("the data of a frame", |s| unsafe { s.turns.turned(s) });
+    gap::pass(At::Turned);
 }
 
 /// The memory of the frames' own data is set up: the processor writes right into the card's.
@@ -934,9 +1008,15 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
     result
 }
 
+/// The engine's unlock takes the lock alone. Ours is told as well where it was called from, and what its caller has in rbx (`written.rs`).
+#[unsafe(naked)]
 extern "system" fn unlocked(lock: usize) -> u64 {
-    // SAFETY: the engine's lock, still open.
-    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock) });
+    core::arch::naked_asm!("mov rdx, [rsp]", "mov r8, rbx", "jmp {to}", to = sym unlocked_from)
+}
+
+extern "system" fn unlocked_from(lock: usize, back: usize, rbx: usize) -> u64 {
+    // SAFETY: the engine's lock, still open; the title lies where it is.
+    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock, written::bytes(s.base, back, rbx)) });
     original!(O_UNLOCK, fn(usize) -> u64, lock)
 }
 
@@ -1029,11 +1109,13 @@ extern "system" fn query_ends(ctx: usize, q: usize, i: u32) {
 
 /// The frame is over: the engine has it shown.
 extern "system" fn frame_ends() -> u64 {
+    gap::pass(At::Books);
     listening("the frame's end", |s| {
         let ctx = s.frame_end.context();
         // SAFETY: the engine's thread at the end of its frame, with the context it goes on to use itself.
         with(ctx, false, "the frame's end", |r| unsafe {
             r.rows_in_place();
+            r.move_pictures(super::stale::full());
             if super::listing::on() {
                 super::listing::lay("-buffers.txt".into(), s.buffers.all().into_bytes());
                 if labels::on() {
@@ -1042,6 +1124,7 @@ extern "system" fn frame_ends() -> u64 {
             }
             s.sheets.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
+        gap::booked("what the card wrote for the processor");
         // (Where that waits for room, the wait counts as this thread's for who says when a tick begins, below: a frame that is built meanwhile lies there until
         // this thread has it, and its tick could have begun later by as much. Told before it, the wait would be part of a tick's way, and ticks came sooner.)
         s.r.frame();
@@ -1049,6 +1132,7 @@ extern "system" fn frame_ends() -> u64 {
         super::many::OURS.frame(s.r.counts.dispatches.load(Relaxed));
         super::record::frame();
         super::lead::ended();
+        gap::booked("the frame's numbers");
         s.r.views.settle();
         // SAFETY: the engine's image, with its pool, and records it gave back.
         unsafe {
@@ -1058,6 +1142,7 @@ extern "system" fn frame_ends() -> u64 {
                 }
             });
         }
+        gap::booked("views given back");
         // SAFETY: the engine's image, which is past the end of a frame.
         unsafe { s.left.look() };
         clock::frame().into_iter().flatten().for_each(|line| tracing::info!("PC renderer: {line}"));
@@ -1072,8 +1157,12 @@ extern "system" fn frame_ends() -> u64 {
             s.say();
             super::slow::spent(super::slow::On::Report, began.elapsed());
         }
+        gap::booked("the card's clock and the log");
     });
-    original!(O_FRAME_END, fn() -> u64,)
+    gap::pass(At::BooksDone);
+    let answer = original!(O_FRAME_END, fn() -> u64,);
+    gap::pass(At::Ended);
+    answer
 }
 
 impl State {
@@ -1229,7 +1318,7 @@ fn stood_for(of: &str, took: Duration) {
 }
 
 fn others_lines() {
-    let one: [(&str, fn() -> Option<String>); 15] = [
+    let one: [(&str, fn() -> Option<String>); 21] = [
         ("the screen", || STATE.get().map(|s| format!("PC renderer: {}", s.screen.line()))),
         ("the files' textures", || STATE.get().map(|s| format!("PC renderer: {}", s.r.views.files.line()))),
         ("memory and files", crate::system::line),
@@ -1237,16 +1326,22 @@ fn others_lines() {
         ("recording", crate::engine::order::line),
         ("rays ahead", crate::engine::ray_ahead::line),
         ("the water", crate::engine::water_rest::line),
+        ("the shallow water", crate::engine::wave_rest::line),
+        ("the light caches", crate::engine::probe_rest::line),
+        ("the light around", crate::engine::gather_rest::line),
+        ("the reflections", crate::engine::mirror_rest::line),
+        ("the fog", crate::engine::fog_rest::line),
         ("the sun's shadows", crate::engine::sun_form::line),
         ("the world's objects", crate::engine::object_room::line),
         ("Reflex", super::reflex::line),
+        ("Anti-Lag 2", super::antilag::line),
         ("the lead", super::lead::line),
         ("the hold", super::hold::line),
         ("the engine's thread", super::tick::line),
         ("Frame Warp", super::warp::line),
         ("Streamline", super::streamline::line),
     ];
-    let several: [(&str, fn() -> Vec<String>); 2] = [("jobs", crate::engine::jobs::lines), ("parts", crate::engine::parts::lines)];
+    let several: [(&str, fn() -> Vec<String>); 3] = [("the gap", gap::lines), ("jobs", crate::engine::jobs::lines), ("parts", crate::engine::parts::lines)];
     let says = |of: &str, lines: &dyn Fn() -> Vec<String>| {
         let began = std::time::Instant::now();
         let lines = lines();

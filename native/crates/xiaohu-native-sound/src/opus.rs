@@ -327,8 +327,11 @@ pub unsafe extern "system" fn decode(request: *const Request) {
 }
 
 pub extern "system" fn results() {
-    // SAFETY: the engine calls it on its mixer's thread.
-    guard((), || unsafe { sound().results(&program::streams()) });
+    guard((), || {
+        sound().counts.mixes(Instant::now());
+        // SAFETY: the engine calls it on its mixer's thread.
+        unsafe { sound().results(&program::streams()) }
+    });
 }
 
 const _: () = {

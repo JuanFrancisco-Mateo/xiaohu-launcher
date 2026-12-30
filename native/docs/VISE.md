@@ -38,6 +38,18 @@ The page Mods lists VISE's plugins too. Switching one off or on, or removing it,
 | `XIAOHU_NATIVE_VISE_DIR` | another folder for VISE, as a whole path on a drive of this PC (`E:\mods\VISE`) |
 | `XIAOHU_NATIVE_VISE_INPUT` | `0`: the game keeps hearing pad, keys and mouse while VISE's menu is open |
 
+## Textures
+
+Textures that take the place of one of the game's need no plugin: Native brings them itself, also from `VISE\mods\textures` ([MODS.md](MODS.md),
+"Textures"). What stands here is for those that add one, and for `XIAOHU_NATIVE_MOD_TEXTURES=0`. Never both: where Native has replaced a texture, the
+plugin finds no way in.
+
+VISE's own plugin for textures (`plugins\vise-textures.asi`) finds here what it looks for in the game, so it needs no change: take **VISE 1.2.1 or newer**.
+The `.dgtex` files belong in `VISE\mods\textures`. The plugins of VISE 0.9 only take a game exactly as large as the console's and do nothing here: the log
+and F1 > Mods say so. F1 > Mods > Load VISE also says when the plugin is connected; `vise.log` says which textures it brings. All of them stay in the PC's
+memory while the game runs, and the game waits at its start until they are read. This is new: it was built after VISE's open source and tested with a
+stand-in of our own, not yet with the plugin itself.
+
 ## Turn it off
 
 Switch **Load VISE** off in F1 > Mods (and delete the line `XIAOHU_NATIVE_VISE=1`, if you wrote one), or switch **Load mods** off in the launcher. To remove

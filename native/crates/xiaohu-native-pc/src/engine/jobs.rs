@@ -8,6 +8,10 @@
 //! So a worker looks on for a moment ([`Look`]) before it sleeps. It counts as awake meanwhile, so nobody wakes another one for what it will find.
 //! What follows is the engine's own again: it says that it sleeps, looks once more, and sleeps. How it sleeps and is woken may be ours too ([`super::bedside`]).
 //!
+//! `XIAOHU_NATIVE_PC_LOOK_RESTS=1` (off until it is measured): between two looks a worker rests at the queue it takes from first ([`Rest`]), until somebody
+//! puts something in or [`REST_US`] are over, where it else says `pause` again and again. A thread that rests leaves the whole core to the other one on it,
+//! which on a full processor is one that records. Only where the processor knows such a rest: AMD's since the first Ryzen, Intel's since the twelfth generation.
+//!
 //! `XIAOHU_NATIVE_PC_JOB_LOOK=<microseconds>[x<workers>]` says for how long, and how many of them at the same time; `0` leaves it as the engine has it. Several
 //! of these with commas between them take turns of [`TURN`] each, so that one run tells them apart. The log says what each of them did.
 //!
@@ -20,7 +24,8 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::bedside;
-use super::parts::{FEW_LOOK, WAKES};
+use super::own_core::Rest;
+use super::parts::{FEW_LOOK, LOOK_RESTS, WAKES};
 
 /// A call in the engine's code, and the function it is to.
 struct Call {
@@ -110,8 +115,42 @@ struct Look {
 
 const USUAL: Look = Look { micros: 30, at_once: ALL };
 const ALL: u32 = 64;
+
+/// `XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL=1` (off by default): on processors with 12 threads or fewer,
+/// the 13 job workers sleep at once (`micros: 0`) instead of spinning 30 us and contending with recording threads.
+fn sleep_on_few_threads() -> bool {
+    let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL");
+    if on {
+        tracing::info!("the engine: workers sleep at once on processors with 12 threads or fewer (XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL=1)");
+    }
+    on
+}
+
+fn default_look(threads: usize, sleep_small: bool) -> Look {
+    if sleep_small && threads <= 12 { Look { micros: 0, at_once: ALL } } else { USUAL }
+}
 /// Short quiet stretch before extra workers sleep and leave one tail looker per pool (`XIAOHU_NATIVE_PC_JOB_TAIL=1`).
 const SHORT_US: u32 = 15;
+/// A rest between two looks is no longer than this: so much later at the most a job in another queue than the first is seen.
+const REST_US: u64 = 2;
+
+/// How a worker rests between two looks; none where it does not.
+fn rests() -> Option<Rest> {
+    static REST: OnceLock<Option<Rest>> = OnceLock::new();
+    let there = *REST.get_or_init(|| {
+        if !LOOK_RESTS.wanted() {
+            return None;
+        }
+        let rest = Rest::of_this_processor();
+        if rest == Rest::Pause {
+            LOOK_RESTS.is_not("this processor has no rest that a write ends");
+            return None;
+        }
+        LOOK_RESTS.is_there("its workers rest between two looks for a job");
+        Some(rest)
+    });
+    there.filter(|_| LOOK_RESTS.works())
+}
 
 /// Where the game has so many fast processors: one worker for each two cores looks on, for less than such a job takes. (How many and how long is reckoned,
 /// not measured: `XIAOHU_NATIVE_PC_JOB_LOOK=30,15x3,10x2,10x1` measures it.)
@@ -420,7 +459,10 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         let mut has_tail = false;
         let mut quiet_pos = if check_tail { (pool.quiet_position(), second.map_or(0, Pool::quiet_position)) } else { (0, 0) };
         let mut quiet_since = begun;
+        let rest = rests().zip(pool.queues().last());
         let gone = loop {
+            // (Read before the look: what is put in behind it ends the rest at once.)
+            let first = rest.map(|(rest, queue)| (rest, &queue.put, queue.put.load(Acquire)));
             for from in [Some(pool), second].into_iter().flatten() {
                 if from.has_some() {
                     // SAFETY: by contract. (Somebody else may have been quicker.)
@@ -447,6 +489,10 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
                         break gone;
                     }
                 }
+            }
+            if let Some((rest, put, seen)) = first {
+                rest.while_it_is(put, seen, u32::try_from(REST_US * state.ticks).unwrap_or(u32::MAX));
+                continue;
             }
             for _ in 0..PAUSES {
                 _mm_pause();
@@ -478,6 +524,12 @@ fn count(all: impl IntoIterator<Item = (What, u64)>) {
     }
 }
 
+/// A worker is awake again, so long after it was called.
+fn slept(late: u64) {
+    count([(What::Slept, 1), (What::Late, late)]);
+    super::gap::woken(late, STATE.get().map_or(1, |s| s.ticks));
+}
+
 /// The engine's own, and what it took.
 unsafe extern "system" fn sleep(event: usize) -> u32 {
     // (Nought: it was woken.)
@@ -485,8 +537,22 @@ unsafe extern "system" fn sleep(event: usize) -> u32 {
     // SAFETY: the function this stands in for, with its argument.
     bedside::sleep(event, || answer = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(SLEEP.load(Relaxed))(event) });
     let (now, called) = (ticks(), woken(event).swap(0, Relaxed));
-    count([(What::Slept, 1), (What::Late, if called == 0 { 0 } else { now.saturating_sub(called) })]);
+    slept(if called == 0 { 0 } else { now.saturating_sub(called) });
     answer
+}
+
+/// Records a wake syscall and its timestamp for [`super::warm_wakes`].
+pub(super) fn note_wake(key: usize, wake: impl FnOnce()) {
+    let begun = ticks();
+    woken(key).store(begun, Relaxed);
+    wake();
+    count([(What::Woke, 1), (What::Waking, ticks().saturating_sub(begun))]);
+}
+
+/// Records a completed worker sleep and wake delay for [`super::warm_wakes`].
+pub(super) fn note_slept(key: usize) {
+    let (now, called) = (ticks(), woken(key).swap(0, Relaxed));
+    slept(if called == 0 { 0 } else { now.saturating_sub(called) });
 }
 
 /// The engine's own, and what it took.
@@ -515,7 +581,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         if let Some(asked) = &asked {
             tracing::warn!("the engine: XIAOHU_NATIVE_PC_JOB_LOOK={asked} says nothing: microseconds[xworkers], up to {MOST} of them");
         }
-        vec![USUAL]
+        vec![default_look(std::thread::available_parallelism().map_or(16, |n| n.get()), sleep_on_few_threads())]
     });
     if by_part {
         looks.push(fewer(xiaohu_native_core::processors::fast()));
@@ -535,16 +601,26 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     }
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
     let _ = STATE.set(State { by_part, tail_only, ..State::new(base, looks) });
-    for (call, ours, engines) in [(&ASKS, next as *const () as usize, &TAKE), (&SLEEPS, sleep as *const () as usize, &SLEEP), (&WOKEN_AT, wake as *const () as usize, &WAKE)] {
-        engines.store(base + call.to, Release);
-        // SAFETY: by contract; the bytes are compared, and ours take and give what the engine's do.
-        unsafe { xiaohu_native_loader::call_site(base + call.at, &call.is, ours) }.map_err(|e| format!("the engine: its workers at +{:#x}: {e}", call.at))?;
-    }
-    if WAKES.wanted() {
-        // SAFETY: as above.
-        match unsafe { xiaohu_native_loader::call_site(base + bedside::LOOKS_LAST.0, &bedside::LOOKS_LAST.1, last_look as *const () as usize) } {
-            Ok(()) => WAKES.is_there("a worker that is not asleep yet is woken without the system"),
-            Err(e) => WAKES.is_not(&e.to_string()),
+    TAKE.store(base + ASKS.to, Release);
+    // SAFETY: by contract; the bytes are compared, and ours take and give what the engine's do.
+    unsafe { xiaohu_native_loader::call_site(base + ASKS.at, &ASKS.is, next as *const () as usize) }.map_err(|e| format!("the engine: its workers at +{:#x}: {e}", ASKS.at))?;
+    // SAFETY: by contract; warm_wakes replaces the wake and wait sites together when opted in.
+    if unsafe { super::warm_wakes::install(base)? } {
+        if WAKES.wanted() {
+            WAKES.is_not("XIAOHU_NATIVE_PC_WARM_WAKES is active");
+        }
+    } else {
+        for (call, ours, engines) in [(&SLEEPS, sleep as *const () as usize, &SLEEP), (&WOKEN_AT, wake as *const () as usize, &WAKE)] {
+            engines.store(base + call.to, Release);
+            // SAFETY: by contract; the bytes are compared, and ours take and give what the engine's do.
+            unsafe { xiaohu_native_loader::call_site(base + call.at, &call.is, ours) }.map_err(|e| format!("the engine: its workers at +{:#x}: {e}", call.at))?;
+        }
+        if WAKES.wanted() {
+            // SAFETY: as above.
+            match unsafe { xiaohu_native_loader::call_site(base + bedside::LOOKS_LAST.0, &bedside::LOOKS_LAST.1, last_look as *const () as usize) } {
+                Ok(()) => WAKES.is_there("a worker that is not asleep yet is woken without the system"),
+                Err(e) => WAKES.is_not(&e.to_string()),
+            }
         }
     }
     Ok(())
@@ -563,6 +639,22 @@ mod tests {
     }
 
     #[test]
+    fn a_rest_between_two_looks_is_short_whether_somebody_writes_or_not() {
+        let rest = Rest::of_this_processor();
+        let put = AtomicU32::new(7);
+        let begun = Instant::now();
+        // Nobody writes: each is over by its time. Somebody has written before: it does not begin.
+        (0..1_000).for_each(|_| rest.while_it_is(&put, 7, 6_000));
+        (0..1_000).for_each(|_| rest.while_it_is(&put, 6, 6_000));
+        // (Some 2 ms where this test has a processor; it may lose it now and then.)
+        assert!(begun.elapsed() < Duration::from_secs(1), "{:?}", begun.elapsed());
+        // By itself nobody rests.
+        if std::env::var_os("XIAOHU_NATIVE_PC_LOOK_RESTS").is_none() && std::env::var_os("XIAOHU_NATIVE_PC_PARTS").is_none() {
+            assert_eq!(rests(), None);
+        }
+    }
+
+    #[test]
     fn how_long_and_how_many() {
         let look = |micros, at_once| Look { micros, at_once };
         assert_eq!(looks("30"), Some(vec![look(30, ALL)]));
@@ -570,6 +662,16 @@ mod tests {
         for not in ["", "x4", "30x", "a", "30,", "1001", "1,2,3,4,5"] {
             assert_eq!(looks(not), None, "{not}");
         }
+    }
+
+    #[test]
+    fn workers_sleep_at_once_with_twelve_threads_or_fewer() {
+        if std::env::var_os("XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL").is_none() {
+            assert!(!sleep_on_few_threads());
+        }
+        assert!([4, 8, 12].iter().all(|&n| default_look(n, true).micros == 0));
+        assert_eq!([16, 24].map(|n| default_look(n, true)), [USUAL; 2]);
+        assert_eq!([4, 8, 12, 16].map(|n| default_look(n, false)), [USUAL; 4]);
     }
 
     #[test]

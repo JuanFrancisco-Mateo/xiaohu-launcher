@@ -18,7 +18,7 @@ The first switch you turn on asks about this, and `No` is picked at first.
 
 | Switch | What it loads, at every start | Where that lies |
 | --- | --- | --- |
-| Load mods | every `.dll` and `.asi` file, by name | `mods` beside `nxiaohu.exe` (`target\native\native\mods` in your Xiaohu folder) |
+| Load mods | every `.dll` file, then every `.asi` file, by name | `mods` beside `nxiaohu.exe` (`target\native\native\mods` in your Xiaohu folder) |
 | Load VISE | the script extender with its plugins and scripts | `VISE` beside `nxiaohu.exe`; you install it yourself ([VISE.md](VISE.md)) |
 
 Both come behind everything of Xiaohu's and before the game's first instruction, VISE first. A mod that cannot be loaded is named in the log and left out;
@@ -28,6 +28,7 @@ the game starts all the same.
 | --- | --- |
 | `XIAOHU_NATIVE_MODS` | `1`: "Load mods" is on; anything else: off. The menu's switch does not count then |
 | `XIAOHU_NATIVE_VISE` | the same for "Load VISE" |
+| `XIAOHU_NATIVE_MOD_TEXTURES` | `0`: Native does not bring the textures of mods (see "Textures"). On by itself while one of the two switches is |
 
 ## The page Mods
 
@@ -40,6 +41,22 @@ the game starts all the same.
 
 Files in deeper folders and links to files elsewhere are not loaded. What a mod asks for itself is looked for beside it and in Windows' own folder only.
 VISE's own files are refused as plain mods: there is one way for VISE, and that is its switch.
+
+## Textures
+
+Pictures that stand in place of the game's own (`.dgtex` files) need no program and no VISE. Put them into `mods\textures` beside `nxiaohu.exe`, or into any
+folder in there, and switch "Load mods" on. A pack that you add in F1 puts them there itself; where only VISE is on, into `VISE\mods\textures`, and there
+they count while "Load VISE" is on. New files count from the next start on.
+
+- The page has a row for them, **Textures of mods**: how many of the game's textures are replaced, and how many files do not fit. The log names each of those
+  and says why. If the row is not there, no such file was found.
+- A file fits if it is for a texture that the game has, and has the size and format of that one or of another one in the same pool of the game's. Files that
+  **add** a texture are left out so far.
+- Of two files for the same texture the one in `mods` counts, and there the later one by name. A folder whose name begins with a point or ends with `.off`
+  is left alone.
+- The game's files are not touched, and the pictures are not kept in the PC's memory: each is read from its file when the game wants it. They are not packed,
+  so a fast drive is the better place for them.
+- Where Native brings textures, VISE's own plugin for them (`vise-textures.asi`) finds nothing to do. `XIAOHU_NATIVE_MOD_TEXTURES=0` leaves them to that.
 
 ## What mods cost
 

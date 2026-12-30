@@ -21,6 +21,7 @@ macro_rules! once {
     }};
 }
 
+mod backs;
 mod counts;
 mod crew;
 mod endpoint;
@@ -28,6 +29,7 @@ mod imports;
 mod memory;
 mod opus;
 mod program;
+mod quiet;
 mod record;
 mod reverb;
 mod watched;
@@ -35,6 +37,7 @@ mod xma;
 
 pub use imports::imports;
 pub use memory::stays;
+pub use quiet::quiet_behind;
 
 pub use reverb::set_echo;
 

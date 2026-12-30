@@ -191,6 +191,39 @@ fn allowed_for(choice: u64, avail_phys: u64, avail_page: u64, total_phys: u64, u
     }
 }
 
+/// The limit falls by so much at a time (`XIAOHU_NATIVE_HOST_CACHE_EASED=1`).
+const STEP: u64 = 16 * MIB;
+/// And by so much when the target drops to zero.
+const LARGE_STEP: u64 = 4 * STEP;
+
+/// `XIAOHU_NATIVE_HOST_CACHE_EASED=1` (off by default): steps down the RAM texture cache limit gradually
+/// (16 MiB every 25 ms, or 64 MiB when targeting 0) so Windows' delayed commit accounting cannot collapse
+/// the cache by gigabytes in a single second and force mass texture reloads.
+pub(super) fn eased_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_HOST_CACHE_EASED");
+        if on {
+            tracing::info!("PC renderer: RAM texture cache limit eases down step by step (XIAOHU_NATIVE_HOST_CACHE_EASED=1)");
+        }
+        on
+    })
+}
+
+/// Next limit and whether it stepped down: previous limit `before`, desired `target`, currently `held`,
+/// and `may_fall` (enough time elapsed since the last step). Rises immediately, drops immediately to `held`,
+/// then eases down by [`STEP`] (or [`LARGE_STEP`] toward 0).
+pub(super) fn eased(before: u64, target: u64, held: u64, may_fall: bool) -> (u64, bool) {
+    let from = before.min(held);
+    if target >= from {
+        return (target, false);
+    }
+    if !may_fall {
+        return (from, false);
+    }
+    (from.saturating_sub(if target == 0 { LARGE_STEP } else { STEP }).max(target), true)
+}
+
 /// Whether the player turned the cache off.
 pub(crate) fn off() -> bool {
     CHOICE.load(Relaxed) == OFF
@@ -254,5 +287,43 @@ mod tests {
         assert_eq!(allowed_for(AUTO, 5 * GIB, 9 * GIB, 8 * GIB, 0), 2 * GIB);
         // A size the player chose is theirs.
         assert_eq!(allowed_for(8 * GIB, 11 * GIB, 20 * GIB, sixteen, 0), 8 * GIB);
+    }
+
+    #[test]
+    fn host_cache_eased_is_off_by_default_and_steps_down_gradually() {
+        if std::env::var_os("XIAOHU_NATIVE_HOST_CACHE_EASED").is_none() {
+            assert!(!eased_on());
+        }
+        assert_eq!(eased(4 * GIB, 6 * GIB, 3 * GIB, false), (6 * GIB, false));
+        assert_eq!(eased(4 * GIB, 3 * GIB, 2 * GIB, false), (3 * GIB, false), "nothing has to go");
+        assert_eq!(eased(4 * GIB, 2 * GIB, 3 * GIB, false), (3 * GIB, false), "nothing more comes");
+        assert_eq!(eased(4 * GIB, 2 * GIB, 3 * GIB, true), (3 * GIB - STEP, true));
+        assert_eq!(eased(4 * GIB, 0, 3 * GIB, true), (3 * GIB - LARGE_STEP, true));
+        assert_eq!(eased(MIB, 0, MIB, true), (0, true));
+        let (mut limit, mut steps) = (4 * GIB, 0);
+        while limit > 2 * GIB {
+            limit = eased(limit, 2 * GIB, limit.min(3 * GIB), true).0;
+            steps += 1;
+        }
+        assert_eq!((limit, steps), (2 * GIB, 64));
+    }
+
+    #[test]
+    fn delayed_windows_free_accounting_does_not_collapse_host_cache() {
+        let mut given = std::collections::VecDeque::new();
+        let (mut held, mut limit, mut free) = (3 * GIB, 4 * GIB, GIB);
+        for turn in 0..400 {
+            if given.front().is_some_and(|&(at, _)| turn - at >= 40) {
+                free += given.pop_front().map_or(0, |(_, bytes)| bytes);
+            }
+            let ours = held + given.iter().map(|&(_, bytes)| bytes).sum::<u64>();
+            limit = eased(limit, allowed_for(AUTO, free, 20 * GIB, 40 * GIB, ours), held, true).0;
+            let goes = held.saturating_sub(limit);
+            if goes > 0 {
+                given.push_back((turn, goes));
+                held -= goes;
+            }
+        }
+        assert_eq!((held, limit), (2 * GIB, 2 * GIB), "1 GiB free and 3 held leave room for 2, not zero");
     }
 }

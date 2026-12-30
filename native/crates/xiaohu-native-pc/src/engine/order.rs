@@ -32,7 +32,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::parts::FAST_CORES;
+use super::own_core;
+use super::parts::{FAST_CORES, OWN_CORE};
 use crate::system::cores;
 use xiaohu_native_game::hooks::{Hooks, PhaseRing};
 use windows::Win32::System::Threading::{
@@ -137,6 +138,8 @@ struct State {
     /// Where there are slow cores, of the lighting since the last line: how often it was on a fast one at both ends and what that took (microseconds), and the
     /// same of the other times.
     lit_on: [[AtomicU64; 2]; 2],
+    /// Whether the lighting is to have a core for itself ([`own_core`]).
+    pays: own_core::Pays,
     /// How many threads are in a job they took ahead of its turn.
     ahead: AtomicU32,
     tally: Mutex<Tally>,
@@ -152,6 +155,18 @@ static MADE: AtomicUsize = AtomicUsize::new(0);
 struct Waits {
     takes: u32,
     ready: bool,
+}
+
+/// So many of `threads` recording threads may be in a job they took ahead of its turn at once: half of them, or with `XIAOHU_NATIVE_PC_JOBS_AHEAD=1` (off until it is
+/// measured) all but three where that is more. The three keep the order, so that the first job of the ring always finds one.
+/// (Whose idea it is: CREDITS.md.)
+fn may_go_ahead(threads: u32, more: bool) -> u32 {
+    if more { threads.saturating_sub(3).max(threads / 2) } else { threads / 2 }
+}
+
+fn more_go_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_JOBS_AHEAD"))
 }
 
 /// Which of the jobs that wait (the oldest first) one of `threads` threads is to record now: the oldest, unless there is one that can begin and takes at
@@ -218,6 +233,16 @@ pub(crate) fn takes() -> u32 {
     TAKES.get()
 }
 
+/// Whether the job that this thread records is the lighting.
+pub(crate) fn lights() -> bool {
+    STATE.get().is_some_and(|s| is_this(s.lighting, PHASE.get()))
+}
+
+/// Whether a thread that records `phase` records the kind `lighting`. (Neither of the two is known: no.)
+fn is_this(lighting: Option<usize>, phase: Option<u32>) -> bool {
+    lighting.is_some() && phase.map(|id| id as usize) == lighting
+}
+
 /// The rank of a thread that goes before the engine's. (Where there are few processors the driver's own threads need one too, and the engine's stand lower.)
 pub(crate) fn above_the_rest() -> THREAD_PRIORITY {
     static RANK: OnceLock<THREAD_PRIORITY> = OnceLock::new();
@@ -276,6 +301,7 @@ impl State {
             others: AtomicU32::new(0),
             work: AtomicU32::new(0),
             lit_on: Default::default(),
+            pays: own_core::Pays::new(),
             ahead: AtomicU32::new(0),
             tally: Mutex::new(Tally::NONE),
         }
@@ -299,6 +325,9 @@ impl State {
         // (Not what lies between two worlds.)
         if done == 0 || now - before > 1_000_000 {
             return;
+        }
+        if lit[1] != 0 {
+            self.pays.frame(lit[1].saturating_sub(others));
         }
         let mut t = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
         t.frames += 1;
@@ -351,7 +380,7 @@ impl State {
             let threads = (self.threads as *const u32).read_volatile();
             // (With the title's compute beside its draws none from far back: it would stand and wait for its turn.)
             let near = if super::threads_async::kept() { n.min(super::threads_async::NEAR) } else { n };
-            let chosen = if self.on && self.ahead.load(Relaxed) < threads / 2 { choice(&waits[..near], threads) } else { 0 };
+            let chosen = if self.on && self.ahead.load(Relaxed) < may_go_ahead(threads, more_go_ahead()) { choice(&waits[..near], threads) } else { 0 };
             if chosen > 0 {
                 put_first(slots, r.len, read, chosen);
                 self.ahead.fetch_add(1, Relaxed);
@@ -379,12 +408,20 @@ impl State {
         let there = if long && FAST_CORES.is_in_place() && FAST_CORES.works() { cores::on_fast() } else { None };
         let lighting = self.lighting == Some(took.kind);
         let slow = if lighting { crate::render::on_slow_core() } else { None };
+        let alone = if lighting && self.on && OWN_CORE.is_in_place() && OWN_CORE.works() && self.pays.now() { own_core::hold() } else { None };
         TAKES.set(kind.takes.load(Relaxed));
         let stretch = crate::render::stages::on().then(crate::render::Stretch::begins);
+        if lighting {
+            super::light_parts::begins();
+        }
         let answer = f();
+        if lighting {
+            super::light_parts::is_over();
+        }
         let ran = stretch.map(|s| s.ran());
         TAKES.set(0);
         let slow = slow.map(|began| began || crate::render::on_slow_core() == Some(true));
+        drop(alone);
         drop(there);
         if let Some(own) = own {
             // SAFETY: the calling thread's own.
@@ -398,6 +435,7 @@ impl State {
         // (Two threads with jobs of the same kind may lose one of two readings: it is an average of many.)
         kind.takes.store(average(kind.takes.load(Relaxed), ended.saturating_sub(began).max(1)), Relaxed);
         self.last.fetch_max(ended.min(u32::MAX / 256) * 256 + took.kind as u32, Relaxed);
+        super::gap::recorded();
         self.work.fetch_add(ended.saturating_sub(began), Relaxed);
         if let Some(slow) = slow {
             let [n, all] = &self.lit_on[usize::from(slow)];
@@ -472,13 +510,14 @@ impl State {
                 each(t.sooner),
                 f64::from(t.much) * 100.0 / f64::from(t.lit)
             )
-        } + &self.lit_where())
+        } + &self.lit_where() + &own_core::said())
     }
 }
 
 /// How the recording of the frames since the last time went, for the log.
 pub(crate) fn line() -> Option<String> {
-    STATE.get()?.line()
+    let parts = super::light_parts::line();
+    STATE.get()?.line().map(|line| parts.map_or_else(|| line.clone(), |parts| format!("{line}; {parts}")))
 }
 
 /// The recording of the frame whose first job was queued last, as far as it is done (none: nothing is).
@@ -526,6 +565,7 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
     if let Some(s) = STATE.get() {
         if index == 0 {
             super::object_room::look();
+            super::gap::first_job();
             s.begins();
         }
         s.jobs.fetch_add(1, Relaxed);
@@ -556,7 +596,7 @@ extern "system" fn record(what: usize) -> u64 {
     // (The render thread has some of its own, which never were in the ring.)
     match (STATE.get(), TOOK.take()) {
         (Some(s), Some(took)) => s.record(took, engines),
-        _ => engines(),
+        _ => super::gap::phase(PHASE.get(), engines),
     }
 }
 
@@ -584,6 +624,13 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
             FAST_CORES.is_there("the longest recording jobs are done on fast cores");
         }
     }
+    if on && OWN_CORE.wanted() {
+        if own_core::is_possible() {
+            OWN_CORE.is_there("the lighting is recorded on a core of its own where it is the last job of a frame");
+        } else {
+            OWN_CORE.is_not("this processor's cores have one thread each");
+        }
+    }
     tracing::info!("the engine: {}", if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" });
     Ok(())
 }
@@ -595,6 +642,19 @@ mod tests {
     #[test]
     fn with_few_fast_processors_nobody_stands_above_the_drivers_threads() {
         assert_eq!([8, 12, 13, 16].map(rank_with), [THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL, THREAD_PRIORITY_TIME_CRITICAL]);
+    }
+
+    #[test]
+    fn only_the_lighting_is_the_lighting() {
+        assert!(is_this(Some(1), Some(1)));
+        assert_eq!([(Some(1), Some(11)), (Some(1), None), (None, Some(1)), (None, None)].map(|(kind, phase)| is_this(kind, phase)), [false; 4]);
+    }
+
+    #[test]
+    fn some_threads_always_keep_the_order() {
+        assert_eq!([1, 2, 5, 6, 8, 11].map(|n| may_go_ahead(n, false)), [0, 1, 2, 3, 4, 5]);
+        assert_eq!([1, 2, 5, 6, 8, 11].map(|n| may_go_ahead(n, true)), [0, 1, 2, 3, 5, 8]);
+        assert!((1..=16).all(|n| may_go_ahead(n, true) < n));
     }
 
     fn ready(takes: &[u32]) -> Vec<Waits> {

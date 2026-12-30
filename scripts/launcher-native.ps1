@@ -297,8 +297,8 @@ function Get-LinkTarget([string]$Path) {
     return $to
 }
 function Test-LinkFolder([string]$Path) { return [bool](Get-LinkTarget $Path) }
-# A path with every link in it followed, as far as it is there.
-function Resolve-RealPath([string]$Path) {
+# A path with every link in it followed, as far as it is there. $Seen: for one look at several paths, which share most of their folders.
+function Resolve-RealPath([string]$Path, [hashtable]$Seen = @{}) {
     $p = ConvertTo-PlainPath $Path
     for ($n = 0; $p -and $n -lt 40; $n++) {
         $root = if ($p -match '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { $Matches[0] } else { [IO.Path]::GetPathRoot($p) }
@@ -306,7 +306,8 @@ function Resolve-RealPath([string]$Path) {
         $parts = @($p.Substring($root.Length) -split '\\' | Where-Object { $_ })
         for ($i = 0; $i -lt $parts.Count; $i++) {
             $up = $at; $at = [IO.Path]::Combine($at, $parts[$i])
-            $to = Get-LinkTarget $at
+            if (-not $Seen.ContainsKey($at)) { $Seen[$at] = Get-LinkTarget $at }
+            $to = $Seen[$at]
             if (-not $to) { continue }
             $to = $to -replace '^\\\?\?\\', ''
             if (-not [IO.Path]::IsPathRooted($to)) { $to = [IO.Path]::Combine($up, $to) }
@@ -342,8 +343,9 @@ function Get-NativePlace($Menu, [string]$Repo) {
     # Neither in one another's, both ways and by whatever links: a folder may well lie on another drive by one.
     $o.Title = Join-Path $o.Data $NativeTitle
     try {
-        $own = @($o.Data, $o.Cache | ForEach-Object { Resolve-RealPath $_ })
-        $classic = @($o.ClassicData, $o.ClassicCache, (Join-Path $o.Home 'data'), (Join-Path $o.Home 'cache'), (Join-Path $o.Home 'logs') | Where-Object { $_ } | ForEach-Object { Resolve-RealPath $_ })
+        $seen = @{}
+        $own = @($o.Data, $o.Cache | ForEach-Object { Resolve-RealPath $_ $seen })
+        $classic = @($o.ClassicData, $o.ClassicCache, (Join-Path $o.Home 'data'), (Join-Path $o.Home 'cache'), (Join-Path $o.Home 'logs') | Where-Object { $_ } | ForEach-Object { Resolve-RealPath $_ $seen })
         # Shaders or saves, as it is, and the way out. (Saves last: they matter more.)
         $shaders = { param($c) Get-NativeText 'folder_shaders' @($own[1], $c, (Get-NativeText 'shader_folder'), (Get-NativeText 'shader_usual')) }
         foreach ($c in @($classic) + $own[0]) { if ((Test-PathWithin $own[1] $c) -or (Test-PathWithin $c $own[1])) { $o.Trouble = & $shaders $c; break } }
@@ -897,9 +899,9 @@ function Copy-ClassicSaves($Place, [string]$GameDir = '', [switch]$Again, [int64
 # Native reads Classic's two files itself at every start (victory-settings.txt and settings.ini, only read) and is told here
 # where they are. What becomes of each row stands in one table for the program and this window: classic-settings.txt, six
 # fields between |: row, how, names, places, values, unset. Nothing is written into Native's own settings.ini: a line there is
-# the player's choice in Native's menu, and goes before everything chosen here.
+# the player's choice in Native's menu, and goes before everything chosen here. (But a row changed here later is the later choice: Clear-NativeKeptRows.)
 
-# The table: row -> How, Values. Empty where it is not in this folder: then nothing is said of any row.
+# The table: row -> How, Places, Values. Empty where it is not in this folder: then nothing is said of any row.
 function Read-NativeTable([string]$Repo) {
     $rows = @{}
     foreach ($rel in 'scripts\classic-settings.txt', 'native\shared\classic-settings.txt') {
@@ -909,7 +911,7 @@ function Read-NativeTable([string]$Repo) {
             foreach ($l in [IO.File]::ReadAllLines($file, [Text.Encoding]::UTF8)) {
                 if ($l -match '^\s*(?:#|$)') { continue }
                 $f = @($l -split '\|' | ForEach-Object { $_.Trim() })
-                if ($f.Count -ge 5 -and $f[0]) { $rows[$f[0]] = @{ How = $f[1]; Values = $f[4] } }
+                if ($f.Count -ge 5 -and $f[0]) { $rows[$f[0]] = @{ How = $f[1]; Places = $f[3]; Values = $f[4] } }
             }
         } catch { $rows = @{} }
         break
@@ -919,11 +921,54 @@ function Read-NativeTable([string]$Repo) {
 
 # The settings page has its rows from Classic's program. One of Native's own is put beside them: "60 fps", a switch the F1 menu has too (row fps60).
 # Off, or its line taken out, and everything is as it was: it changes no other line. $Schema: ConvertFrom-F1SchemaJson's; what it is given it gives back.
-# Only an RTX 40 or 50 is offered it.
-function Test-NativeSixtyCard([string]$Name) { return ($Name -match '\bRTX\s*[45]0[5-9]0\b' -and $Name -notmatch 'Quadro') }
+# Every GeForce RTX is offered it, and one of the same make for work (offers in panels\f1\base\sixty.rs).
+function Test-NativeSixtyCard([string]$Name) { return ($Name -match '\bRTX(?![a-z])') }
+# The same table as in sixty.rs, as far as this window speaks of it: how many pixels of the world the card draws in time (Pixels; Beside: with Ray
+# Reconstruction, 0 where that rests), whether ray tracing goes off (NoRays), and whether 2560x1440 is drawn at Balanced whatever they are (AsBefore).
+# $CardMB: 0 where it is not known. $null: "60 fps" is not for this card.
+function Get-NativeSixtyRow([string]$Name, [int64]$CardMB = 0) {
+    if (-not (Test-NativeSixtyCard $Name)) { return $null }
+    $laptop = $Name -match 'Laptop|Mobile|Max-Q'
+    $number = if ($laptop -or $Name -notmatch '\bRTX\s*(?:\((?:TM|R)\)\s*)?(\d{4})\b') { 0 } else { [int]$Matches[1] }
+    if ($Name -match '\bAda\b|Blackwell' -or ($Name -match 'RTX\s*(?:\((?:TM|R)\)\s*)?[45]0\d\d' -and $Name -notmatch 'Quadro')) {
+        # (Without rays by itself with 8 GB; who chose them there keeps them: as_promised in sixty.rs.)
+        if ($CardMB -gt 0 -and $CardMB -le 8704) { return @{ Pixels = 0.8e6; Beside = 0.0; NoRays = $false; AsBefore = $false } }
+        if ($number -in 4080..4099 -or $number -in 5080..5099) { return @{ Pixels = 2.8e6; Beside = 2.1e6; NoRays = $false; AsBefore = $true } }
+        if ($number -in 4070..4079 -or $number -in 5070..5079) { return @{ Pixels = 1.4e6; Beside = 0.95e6; NoRays = $false; AsBefore = $true } }
+        return @{ Pixels = 0.8e6; Beside = 0.0; NoRays = $false; AsBefore = $true }
+    }
+    if (-not $laptop -and $Name -match 'RTX\s*(?:\((?:TM|R)\)\s*)?30[89]0') { return @{ Pixels = 1.35e6; Beside = 0.0; NoRays = $false; AsBefore = $false } }
+    return @{ Pixels = 0.8e6; Beside = 0.0; NoRays = $true; AsBefore = $false }
+}
+# The most of the width "60 fps" has drawn there, in percent: 67, 58 or 50. $Makes: frames are generated. $Beside: Ray Reconstruction and rays are both on.
+function Get-NativeSixtyPercent([string]$Name, [int64]$CardMB, [int]$Width, [int]$Height, [bool]$Makes = $false, [bool]$Beside = $false) {
+    $row = Get-NativeSixtyRow $Name $CardMB
+    if (-not $row -or $Width -le 0 -or $Height -le 0 -or ($row.AsBefore -and $Width -eq 2560 -and $Height -eq 1440)) { return 58 }
+    $pixels = [double]$Width * $Height * $(if ($Width -ge 2 * $Height) { 1.2 } else { 1.0 })
+    $room = if ($Beside -and -not $row.NoRays -and $pixels * 0.25 -le $row.Beside) { $row.Beside } else { $row.Pixels }
+    if (-not $Makes -and $pixels * 4 / 9 -le $room * 0.9) { return 67 }
+    if ($pixels * 0.58 * 0.58 -le $room) { return 58 }
+    return 50
+}
+# Whether frames are generated at the next start (as Native asks it before it starts), and whether Ray Reconstruction makes the pictures then.
+function Test-NativeMakesFrames([string]$Mode, [int64]$CardMB, $Menu, $Place) {
+    if (Test-NativeFgOff $Menu $Place) { return $false }
+    if (Get-NativeKept 'frame_generation' @('XIAOHU_FRAME_GENERATION', 'VICTORY_MENU_FRAMEGEN', 'VICTORY_FRAME_GENERATION') $Menu $Place) { return $true }
+    return $Mode -notin '2', '16' -and -not (Test-NativeFgCut $Mode $CardMB)
+}
+function Test-NativeRebuildsRays([string]$Name, [string]$Mode, [int64]$CardMB, $Menu, $Place) {
+    $own = Get-NativeKept 'ray_reconstruction' @('XIAOHU_DLSS_RR_SHADOWS', 'VICTORY_DLSS_RR_SHADOWS') $Menu $Place
+    if (-not $own) { $own = Get-NativeKept 'dlss_rr_shadows' @() $Menu $Place }
+    if ($own -notin '1', 'on', 'true', 'yes') { return $false }
+    $rays = Get-NativeKept 'ray_tracing' @('XIAOHU_HW_RT', 'VICTORY_HW_RT') $Menu $Place
+    if ($rays) { return $rays -notin '0', 'off', 'false', 'no' }
+    # (Nobody chose: an RTX 50 with enough memory has them on.)
+    return $Mode -ne '16' -and $CardMB -ge $NativeCardRaysMB -and $Name -match 'RTX\s*50\d\d'
+}
 $NativeSixtyLabel = '60 fps (Native)'
-$NativeSixtyAbout = 'Only in the Native engine, for cards of the RTX 40 and 50 series so far. Aims at 60 drawn frames a second in the city by day on cards like the RTX 4070; heavy places stay below. The picture gets a little softer, far things simpler, and the controls answer slightly later. Ray tracing and frame generation stay as you have them. Off puts everything back. From the next start.'
+$NativeSixtyAbout = 'Only in the Native engine, for GeForce RTX cards. Aims at 60 drawn frames a second in the city by day, as far as your card can. That is an aim and no promise; heavy places stay below. The game draws a smaller picture, so it gets a little softer, far things are simpler, and the controls answer slightly later. On cards with 8 GB and most RTX 20 and 30 it also turns ray tracing off. F1 says what it sets on this PC. Frame generation stays as you have it. Off puts everything back. From the next start.'
 function Add-NativeOnlyRows($Schema) {
+    $Schema = Add-NativeMonitorRow $Schema
     $all = @($Schema.settings)
     if ($all | Where-Object { $_.id -eq 'fps60' }) { return $Schema }
     $at = -1
@@ -946,6 +991,32 @@ function Add-NativeOnlyRows($Schema) {
     if ($Schema.PSObject.Properties['managed_keys']) { $Schema.managed_keys = @($Schema.managed_keys) + 'XIAOHU_FPS60' }
     return $Schema
 }
+# The other one: which monitor the game opens on (row monitor of the F1 menu, which goes before it). Beside the photos of the phone; without that row, nothing.
+$NativeMonitorLabel = 'Monitor (Native)'
+$NativeMonitorAbout = 'Only in the Native engine. Which monitor the game opens on (Display 1 to 4, as Windows numbers them). Automatic opens it on your main monitor. From the next start.'
+function Add-NativeMonitorRow($Schema) {
+    $all = @($Schema.settings)
+    if ($all | Where-Object { $_.id -eq 'display_monitor' }) { return $Schema }
+    $at = -1
+    for ($i = 0; $i -lt $all.Count; $i++) { if ($all[$i].id -eq 'phone_photos') { $at = $i; break } }
+    if ($at -lt 0) { return $Schema }
+    $by = $all[$at]
+    $value = {
+        param([string]$Id, [string]$Is, [string]$Key, [string]$Name, [string[]]$Also)
+        [pscustomobject]@{ id = $Id; value = $Is; label_key = "menu.choice.$Key"; label_detail_key = $null; label_detail_fallback = $null; label_fallback = $Name; aliases = $Also
+            writes = @([pscustomobject]@{ key = 'XIAOHU_NATIVE_DISPLAY'; value = $Is }) }
+    }
+    $row = [pscustomobject]@{
+        id = 'display_monitor'; page = $by.page; section = $by.section; section_label_key = $by.section_label_key; section_label_fallback = $by.section_label_fallback
+        label_key = 'setting.display_monitor.label'; label_fallback = $NativeMonitorLabel; about_key = 'setting.display_monitor.about'; about_fallback = $NativeMonitorAbout
+        key = 'XIAOHU_NATIVE_DISPLAY'; read_keys = @('XIAOHU_NATIVE_DISPLAY', 'XIAOHU_DISPLAY'); kind = 'choice'; default = 'auto'; restart_needed = $true
+        values = @((& $value 'auto' '' 'auto' 'Automatic' @('', '0', 'auto', 'default', 'primary', 'main'))) + @(foreach ($n in 1..4) { & $value "$n" "$n" "display_$n" "Display $n" @("$n") })
+    }
+    $before = if ($at) { @($all[0..($at - 1)]) } else { @() }
+    $Schema.settings = @($before) + $row + @($all[$at..($all.Count - 1)])
+    if ($Schema.PSObject.Properties['managed_keys']) { $Schema.managed_keys = @($Schema.managed_keys) + 'XIAOHU_NATIVE_DISPLAY' }
+    return $Schema
+}
 # "60 fps" clicked in the launcher is the later choice of the two, so what F1 kept of it in Native's menu_style.ini goes: that
 # comes first there, and "Off" here would leave it on. No other line changes. 'gone', 'none' (F1 kept nothing), or 'plays': Native
 # runs, has the file in its hands, and nothing is changed.
@@ -953,6 +1024,33 @@ function Clear-NativeSixtyKept($Place) {
     if (-not $Place -or $Place.Trouble -or -not $Place.Title -or -not (Read-NativeKeptRows $Place).Menu.ContainsKey('fps60')) { return 'none' }
     if (Test-NativePlaying $Place) { return 'plays' }
     return $(if (Remove-NativeMenuKeys (Join-Path $Place.Title 'menu_style.ini') @('fps60') $Place) { 'gone' } else { 'none' })
+}
+# The same for every other row chosen in the launcher while Native is the engine: what F1 kept of it in Native's own files comes first there, and
+# the change was saved and did nothing. So the row's line in settings.ini says "default" again, and the one in menu_style.ini is taken out; where a
+# row stands says the table. $Chosen: row -> @{ Value }, in Classic's words. F1's choice stays where Native has no word for the new one, and on a
+# Radeon for ray tracing and frame generation, which Native takes from its own menu alone there. 'gone', 'none' (F1 kept nothing of them) or 'plays'.
+function Clear-NativeKeptRows($Place, [string]$Repo, $Chosen, [bool]$Radeon = $false) {
+    if (-not $Place -or $Place.Trouble -or -not $Place.Title) { return 'none' }
+    $kept = Read-NativeKeptRows $Place
+    if (-not $kept.Ini.Count -and -not $kept.Menu.Count) { return 'none' }
+    $table = Read-NativeTable $Repo
+    $ini = @(); $menu = @()
+    foreach ($row in @($Chosen.Keys)) {
+        $r = $table[[string]$row]; $to = "$($Chosen[$row].Value)"
+        if (-not $r -or -not (Test-NativeWord $r.Values $to) -or ($Radeon -and $row -in 'ray_tracing', 'frame_generation')) { continue }
+        foreach ($at in ("$($r.Places)" -split ' \+ ')) {
+            $kind, $name = $at.Trim() -split '\s+', 2
+            if ($kind -eq 'set' -and $kept.Ini.ContainsKey($name)) { $ini += $name } elseif ($kind -eq 'menu' -and $kept.Menu.ContainsKey($name)) { $menu += $name }
+        }
+        # (A size chosen after "off" turns the upscaler on again, as in both menus.)
+        if ($row -eq 'upscaler_mode' -and $to -notin '', 'default' -and "$($kept.Ini['upscaler'])" -in 'off', '0') { $ini += 'upscaler' }
+    }
+    if (-not $ini.Count -and -not $menu.Count) { return 'none' }
+    if (Test-NativePlaying $Place) { return 'plays' }
+    $gone = $false
+    if ($ini.Count -and (Set-NativeIniKeysDefault $kept.IniPath $ini $Place)) { $gone = $true }
+    if ($menu.Count -and (Remove-NativeMenuKeys $kept.MenuPath $menu $Place)) { $gone = $true }
+    return $(if ($gone) { 'gone' } else { 'none' })
 }
 
 # Whether Native has a word for a choice of ours. $Values: that field of the table, "words=its word; ..." with - for none.
@@ -973,6 +1071,31 @@ function Test-NativeWord([string]$Values, [string]$Choice) {
         }
     }
     return $false
+}
+
+# What F1 kept in Native's own files, in Classic's words: row -> word, for the settings page, which then shows what the next start takes. Only of a
+# row with one place in settings.ini or menu_style.ini, and only a word the table knows.
+function Get-NativeKeptWords($Place, [hashtable]$Table) {
+    $o = @{}
+    if (-not $Place -or $Place.Trouble -or -not $Place.Title) { return $o }
+    $kept = Read-NativeKeptRows $Place
+    if (-not $kept.Ini.Count -and -not $kept.Menu.Count) { return $o }
+    foreach ($row in @($Table.Keys)) {
+        if ($row -match '^(?:bind|pad|env|launcher)_') { continue }
+        $kind, $name = "$($Table[$row].Places)".Trim() -split '\s+', 2
+        $is = if (-not $name -or $name.Contains(' + ')) { '' } elseif ($kind -eq 'set') { "$($kept.Ini[$name])" } elseif ($kind -eq 'menu') { "$($kept.Menu[$name])" } else { '' }
+        if (-not $is) { continue }
+        $values = switch ("$($Table[$row].Values)") { '@switch' { 'off;on' } '@01' { 'off=0;on=1' } '@quality' { 'low;medium;high;ultra' } default { $_ } }
+        foreach ($group in ($values -split ';')) {
+            $words, $to = $group.Trim() -split '=', 2
+            $first = @($words -split ',')[0].Trim(); $to = "$to".Trim()
+            if ($to -eq '-') { continue }
+            if ($is -ieq $(if ($to) { $to } else { $first })) { $o[$row] = $first; break }
+            $n = 0.0
+            if (-not $to -and $words -match '^(-?[\d.]+)\.\.(-?[\d.]+)$' -and [double]::TryParse($is, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { $o[$row] = $is; break }
+        }
+    }
+    return $o
 }
 
 # What to say under a row of the settings page while Native is chosen: Dim, and why. $Choice: what is chosen there now.
@@ -1232,7 +1355,14 @@ function Get-NativeKeptSize($Menu, $Place) {
 function Get-NativeKept([string]$Key, [string[]]$Lines, $Menu, $Place) {
     $of = {
         param([string]$File)
-        try { foreach ($l in @([IO.File]::ReadAllLines((ConvertTo-LongPath $File)))[-1..-4000]) { if ($l -match "^\s*$Key\s*=\s*([^;#]*)") { return $Matches[1].Trim() } } } catch { }
+        # (The last 4000 lines, from the end. Not as the slice [-1..-4000]: that looks up 4000 places in a file of ten lines, 25 ms each
+        # time, and the page Play asks several times for each click.)
+        try {
+            $long = ConvertTo-LongPath $File
+            if (-not [IO.File]::Exists($long)) { return '' }
+            $all = @([IO.File]::ReadAllLines($long))
+            for ($i = $all.Count - 1; $i -ge [Math]::Max(0, $all.Count - 4000); $i--) { if ($all[$i] -match "^\s*$Key\s*=\s*([^;#]*)") { return $Matches[1].Trim() } }
+        } catch { }
         return ''
     }
     $own = if ($Place.Title) { & $of (Join-Path $Place.Title 'settings.ini') } else { '' }
@@ -1480,8 +1610,10 @@ function New-NativeStart([string]$Exe, [string]$Arguments, $Place, [string]$Game
     $of = $psi.EnvironmentVariables
     # ("Load mods" off is a switch of Classic's; Native has it under a name of its own, for a player who has turned mods or VISE on there.)
     $noMods = @(foreach ($k in 'XIAOHU_NO_MODS', 'VICTORY_NO_MODS') { if ($Menu) { "$($Menu[$k])" }; "$($of[$k])" }) | Where-Object { $_.Trim() -eq '1' }
+    $displayPick = @(foreach ($k in 'XIAOHU_NATIVE_DISPLAY', 'XIAOHU_DISPLAY') { if ($Menu) { "$($Menu[$k])" }; "$($of[$k])" }) | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[1-9]\d*$' } | Select-Object -First 1
     foreach ($k in @($of.Keys)) { if ($k -match '^(?:XIAOHU|VICTORY|GTA6)_' -and $k -notmatch '^XIAOHU_NATIVE_') { $of.Remove($k) } }
     if ($Menu) { foreach ($k in @($Menu.Keys)) { if ($k -match '^XIAOHU_NATIVE_' -and "$($Menu[$k])") { $of[$k] = "$($Menu[$k])" } } }
+    if ($displayPick -and -not "$($of['XIAOHU_NATIVE_DISPLAY'])".Trim()) { $of['XIAOHU_NATIVE_DISPLAY'] = $displayPick }
     foreach ($k in $More.Keys) { $of[$k] = "$($More[$k])" }
     $of['XIAOHU_NATIVE_DATA_DIR'] = $Place.Data
     $of['XIAOHU_NATIVE_CACHE_DIR'] = $Place.Cache
@@ -2288,8 +2420,15 @@ function Test-NativeCardLost($Place) {
     return $false
 }
 
+# Whether a record is one of a Radeon (maker 1002) that was lost.
+function Test-NativeRadeonLoss([string]$Path) {
+    try { $text = [IO.File]::ReadAllText((ConvertTo-LongPath $Path)) } catch { return $false }
+    return ($text -cmatch '(?m)^\s*[\d.]+\s+card\s[^\n]*\b1002:[0-9a-f]{4}\b' -and $text -cmatch '(?m)^\s*[\d.]+\s+LOST\s')
+}
+
 # Puts the newest record of each kind of test run (record-<word>-<yyyymmdd-hhmmss>.txt, which Native writes beside its logs) into $To,
 # whole. The names of the copies. Native writes no name and no path into them; should one stand there all the same, it goes.
+# With a Radeon the newest that tells of a lost card goes along: once Native was started again it is not the newest any more.
 function Copy-NativeRecords($Place, [string]$To) {
     $out = @()
     if ($Place.Trouble -or -not $Place.Logs) { return $out }
@@ -2303,14 +2442,20 @@ function Copy-NativeRecords($Place, [string]$To) {
         else { [void]$names.Add(@("(?i)(?<=[\\/])$as(?!\w)", $n[1])); if ($is.Length -ge 5 -and $is -match '[\d\s_-]') { [void]$names.Add(@("(?i)(?<!\w)$as(?!\w)", $n[1])) } }
     }
     foreach ($kind in @($all | Group-Object { $_ -replace '-?\d{8}-\d{6}\.txt$', '' } | Sort-Object Name)) {
-        $name = @($kind.Group | Sort-Object { $_.Substring($_.Length - 19) } -Descending)[0]
-        try {
-            $f = New-Object IO.FileStream((ConvertTo-LongPath (Join-Path $Place.Logs $name)), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
-            try { $rd = New-Object IO.StreamReader($f, [Text.Encoding]::UTF8); $text = $rd.ReadToEnd() } finally { $f.Dispose() }
-            foreach ($n in $names) { $text = [regex]::Replace($text, $n[0], $n[1]) }
-            [IO.File]::WriteAllText((ConvertTo-LongPath (Join-Path $To $name)), $text, (New-Object Text.UTF8Encoding($false)))
-            $out += $name
-        } catch { }
+        $newest = @($kind.Group | Sort-Object { $_.Substring($_.Length - 19) } -Descending)
+        $picked = @($newest[0])
+        if (-not (Test-NativeRadeonLoss (Join-Path $Place.Logs $newest[0]))) {
+            foreach ($older in @($newest | Select-Object -Skip 1)) { if (Test-NativeRadeonLoss (Join-Path $Place.Logs $older)) { $picked += $older; break } }
+        }
+        foreach ($name in $picked) {
+            try {
+                $f = New-Object IO.FileStream((ConvertTo-LongPath (Join-Path $Place.Logs $name)), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+                try { $rd = New-Object IO.StreamReader($f, [Text.Encoding]::UTF8); $text = $rd.ReadToEnd() } finally { $f.Dispose() }
+                foreach ($n in $names) { $text = [regex]::Replace($text, $n[0], $n[1]) }
+                [IO.File]::WriteAllText((ConvertTo-LongPath (Join-Path $To $name)), $text, (New-Object Text.UTF8Encoding($false)))
+                $out += $name
+            } catch { }
+        }
     }
     return $out
 }

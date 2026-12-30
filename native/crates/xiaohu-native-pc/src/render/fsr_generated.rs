@@ -10,6 +10,13 @@
 //! (GPL-3.0-or-later).
 use std::sync::{LazyLock, Mutex};
 
+static ACTIVE_VERSION: Mutex<Option<String>> = Mutex::new(None);
+
+/// The active FSR frame generation version string reported by the library when the context was created.
+pub(super) fn active_version() -> Option<String> {
+    ACTIVE_VERSION.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 use super::super::dlssg::For;
 use super::super::generate::{self, Copies, Inputs, Said, View};
 use super::super::passes::{self, Is, Pass};
@@ -114,8 +121,16 @@ const _: () = assert!(size_of::<Create>() == 40 && size_of::<Configure>() == 144
 /// alone; `auto`: the library's own choice and 3.1 behind it, but 3.1 alone for a picture of half floats, for which Classic never takes FSR 4 either.
 /// Not set, or anything else, or a library without 3.1: the library chooses.
 fn order(said: Option<&str>, format: DXGI_FORMAT, all: &[(u64, String)]) -> Vec<Option<u64>> {
-    let said = said.map(str::trim).unwrap_or_default();
+    order_with(said, format, all, None, false)
+}
+
+/// As [`order`], preferring FSR 3.1 on RX 6000 and RX 7000 when `said` is unset and `default_card` (`XIAOHU_NATIVE_RADEON_FSR31_DEFAULT`) is on.
+fn order_with(said: Option<&str>, format: DXGI_FORMAT, all: &[(u64, String)], card: Option<Radeon>, default_card: bool) -> Vec<Option<u64>> {
     let Some(three) = newest_three(all).map(|v| v.0) else { return vec![None] };
+    if said.is_none() && default_card && matches!(card, Some(Radeon::Rdna2 | Radeon::Rdna3)) {
+        return if all.first().is_some_and(|v| v.0 == three) { vec![None] } else { vec![Some(three), None] };
+    }
+    let said = said.map(str::trim).unwrap_or_default();
     if matches!(said, "3" | "3.1") {
         return vec![Some(three)];
     }
@@ -207,6 +222,8 @@ struct Distances {
     broken: bool,
     /// There was no memory for them: it is not tried again before that.
     again: Option<std::time::Instant>,
+    /// See [`night_shadows`]: made with [`EARLIER_DEPTH_NIGHT`].
+    by_night: bool,
 }
 
 /// Whether FSR frame generation hands over plain (non-UAV) earlier-depth copies and skips earlier-depth on output-sized vectors.
@@ -224,11 +241,31 @@ fn no_earlier_depth() -> bool {
     *OFF.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_FSR_NO_EARLIER_DEPTH"))
 }
 
+/// `XIAOHU_NATIVE_FSR_NIGHT_SHADOWS=1`: a car's shadow is kept under it on a dark road, too, where the step from road to shadow is less than what counts by
+/// day. Off by itself until it was seen in play.
+fn night_shadows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        const NAME: &str = "XIAOHU_NATIVE_FSR_NIGHT_SHADOWS";
+        if !xiaohu_native_core::switch::on(NAME) {
+            return false;
+        }
+        if EARLIER_DEPTH_NIGHT.is_empty() {
+            tracing::warn!("frame generation: {NAME} does nothing: shaders/earlier_depth_night.dxil was never compiled");
+            return false;
+        }
+        tracing::info!("frame generation: FSR's keeps the shadows of cars on dark roads, too ({NAME})");
+        true
+    })
+}
+
 fn distances_wanted(said: &Said, safe: bool, no_earlier: bool) -> bool {
     !no_earlier && (!safe || said.vectors_size == said.render)
 }
 
 const EARLIER_DEPTH: &[u8] = include_bytes!("../../shaders/earlier_depth.dxil");
+/// The same made with `NIGHT` ([`night_shadows`]); empty until somebody compiles it.
+const EARLIER_DEPTH_NIGHT: &[u8] = include_bytes!("../../shaders/earlier_depth_night.dxil");
 const EARLIER_DEPTH_WORDS: usize = 24;
 
 /// What the program is told of the way from `view` to the camera before it; none: that is nowhere to be reckoned with.
@@ -274,7 +311,8 @@ impl Distances {
         let device = device.ok_or("a texture without a card")?;
         let size = [descs[0].Width as u32, descs[0].Height];
         if self.pass.is_none() {
-            self.pass = Some(Pass::new(&device, EARLIER_DEPTH, EARLIER_DEPTH_WORDS as u32, 4, 2)?);
+            let code = if self.by_night { EARLIER_DEPTH_NIGHT } else { EARLIER_DEPTH };
+            self.pass = Some(Pass::new(&device, code, EARLIER_DEPTH_WORDS as u32, 4, 2)?);
         }
         let make_given = || -> Result<[ID3D12Resource; 2], String> {
             Ok([
@@ -419,8 +457,9 @@ fn rows(between: Option<[Edge; 2]>, [wide, high]: [u32; 2]) -> [i32; 4] {
 /// What one frame's picture is made of.
 pub(in super::super) struct Work<'a> {
     pub(in super::super) swap_chain: *mut c_void,
-    /// The engine's picture without the interface, and where the generated ones go.
+    /// The engine's picture (may include baked UI), optional pre-UI HUD-less copy, and where the generated ones go.
     pub(in super::super) picture: &'a ID3D12Resource,
+    pub(in super::super) hudless: Option<&'a ID3D12Resource>,
     pub(in super::super) into: &'a [ID3D12Resource],
     pub(in super::super) inputs: &'a Inputs,
     pub(in super::super) view: &'a View,
@@ -440,9 +479,10 @@ impl Generation {
 
     pub(super) fn of(library: &'static Library, device: &ID3D12Device, of: For, marks: u32) -> Result<Generation, String> {
         let said = std::env::var("XIAOHU_NATIVE_FSR_FG_VERSION").ok();
-        let all = if said.is_some() { versions(library, device, CREATE) } else { Vec::new() };
+        let default_card = fsr31_default();
+        let all = if said.is_some() || default_card { versions(library, device, CREATE) } else { Vec::new() };
         let mut refused = String::new();
-        for id in order(said.as_deref(), of.format, &all) {
+        for id in order_with(said.as_deref(), of.format, &all, card::radeon(), default_card) {
             match Generation::by(library, device, of, marks, id) {
                 Ok(made) => return Ok(made),
                 Err(why) => refused = why,
@@ -469,7 +509,8 @@ impl Generation {
         if said != 0 || context.is_null() {
             return Err(format!("FSR refuses {of:?}, marks {marks:#x} ({said})"));
         }
-        let made = Generation { library, context: context as usize, format: of.format, size: of.size, next: AtomicU64::new(0), distances: Mutex::default() };
+        let distances = Mutex::new(Distances { by_night: night_shadows(), ..Distances::default() });
+        let made = Generation { library, context: context as usize, format: of.format, size: of.size, next: AtomicU64::new(0), distances };
         let (mut provider, mut bytes) = (Provider { header: alone(PROVIDER), id: 0, name: std::ptr::null() }, [0u64; 2]);
         let mut memory = Memory { header: alone(MEMORY), bytes: &mut bytes };
         // SAFETY: the context just made, and places for the answers.
@@ -478,6 +519,9 @@ impl Generation {
             (library.query)(&mut context, &mut provider.header) == 0
         };
         let name = text(if named { provider.name } else { std::ptr::null() });
+        if named && name != "?" {
+            *ACTIVE_VERSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
+        }
         tracing::info!("frame generation: FSR's is made for {of:?}, marks {marks:#x}: {name}, {} MB of the card's memory", bytes[0] >> 20);
         Ok(made)
     }
@@ -491,13 +535,40 @@ impl Generation {
         let copies = &work.inputs.copies;
         let [depth, vectors] = earlier.as_ref().map_or([&copies.depth, &copies.vectors], |[depth, vectors]| [depth, vectors]);
         let (home, read, written) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        let reads = [work.picture, depth, vectors];
+        let mut reads = vec![work.picture, depth, vectors];
+        let hudless = work.hudless.filter(|tex| {
+            // SAFETY: plain query about a live committed texture.
+            let desc = unsafe { tex.GetDesc() };
+            let ok = desc.Format == self.format && desc.Width as u32 == self.size[0] && desc.Height == self.size[1];
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                if ok {
+                    tracing::info!(
+                        format = desc.Format.0,
+                        size = ?[desc.Width as u32, desc.Height],
+                        "frame generation: passing pre-UI HUD-less texture to FSR FG Configure::without_interface"
+                    );
+                } else {
+                    tracing::info!(
+                        hudless_format = desc.Format.0,
+                        hudless_size = ?[desc.Width as u32, desc.Height],
+                        fg_format = self.format.0,
+                        fg_size = ?self.size,
+                        "frame generation: HUD-less texture format/size differs from FG backbuffer; skipping"
+                    );
+                }
+            });
+            ok
+        });
+        if let Some(h) = hudless {
+            reads.push(h);
+        }
         let writes: Vec<_> = work.into.iter().collect();
         // SAFETY: the caller's.
         unsafe {
             old(list, &reads, home, read);
             old(list, &writes, home, written);
-            let done = self.calls(list, work, depth, vectors);
+            let done = self.calls(list, work, depth, vectors, hudless);
             old(list, &writes, written, home);
             old(list, &reads, read, home);
             done
@@ -535,7 +606,7 @@ impl Generation {
     ///
     /// # Safety
     /// As [`Self::record`], but what the library reads is there for compute programs to read, and what it writes for them to write.
-    unsafe fn calls(&self, list: &ID3D12GraphicsCommandList7, work: &Work, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<(), String> {
+    unsafe fn calls(&self, list: &ID3D12GraphicsCommandList7, work: &Work, depth: &ID3D12Resource, vectors: &ID3D12Resource, hudless: Option<&ID3D12Resource>) -> Result<(), String> {
         let said = &work.inputs.said;
         let frame = self.next.fetch_add(1, Relaxed);
         let part = part(self.size);
@@ -547,8 +618,7 @@ impl Generation {
             calls: [std::ptr::null_mut(); 4],
             enabled: true,
             aside: false,
-            // (The picture has no interface in it: that is laid over it afterwards.)
-            without_interface: NONE,
+            without_interface: hudless.map_or(NONE, |tex| describe(tex, READ)),
             flags: NO_SWAP_CHAIN,
             only_generated: false,
             part,

@@ -168,15 +168,23 @@ impl TableLayout {
 }
 
 /// What the programs of a pipe take, by the root parameters of the title's signature.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Roots {
     /// The layout and the root parameter of each table (0: none).
     pub(crate) tables: [(usize, u8); 4],
+    /// The parameters again, a byte each, `0xff` where there is no table ([`Self::table_at_swar`]).
+    slots: u32,
     /// Root constants: their parameter and number.
     pub(crate) constants: (u8, u8),
     /// Root views: the first parameter and their number.
     pub(crate) shader: (u8, u8),
     pub(crate) unordered: (u8, u8),
+}
+
+impl Default for Roots {
+    fn default() -> Roots {
+        Roots { tables: [(0, 0); 4], slots: u32::MAX, constants: (0, 0), shader: (0, 0), unordered: (0, 0) }
+    }
 }
 
 impl Pipe {
@@ -209,11 +217,13 @@ impl Pipe {
                 return None;
             }
             let pair = |at: usize| (get::<u8>(r + at), get::<u8>(r + at + 1));
+            let tables: [(usize, u8); 4] = std::array::from_fn(|i| {
+                let slot = get::<u8>(r + slots + i);
+                (if slot == 0xff { 0 } else { get::<usize>(r + layouts + 8 * i) }, slot)
+            });
             Some(Roots {
-                tables: std::array::from_fn(|i| {
-                    let slot = get::<u8>(r + slots + i);
-                    (if slot == 0xff { 0 } else { get::<usize>(r + layouts + 8 * i) }, slot)
-                }),
+                tables,
+                slots: u32::from_le_bytes(tables.map(|(layout, slot)| if layout == 0 { 0xff } else { slot })),
                 constants: pair(constants),
                 shader: pair(shader),
                 unordered: pair(unordered),
@@ -226,9 +236,22 @@ impl Roots {
     pub(crate) fn layout(&self, i: usize) -> Option<TableLayout> {
         (self.tables[i].0 != 0).then_some(TableLayout(self.tables[i].0))
     }
+    /// Branchless SWAR lookup for [`Self::table_at`].
+    #[inline]
+    fn table_at_swar(&self, slot: u8) -> Option<usize> {
+        const ONES: u32 = 0x0101_0101;
+        let others = self.slots ^ u32::from(slot) * ONES;
+        // The lowest byte that is zero is the first table of that parameter.
+        let found = others.wrapping_sub(ONES) & !others & (ONES << 7);
+        (found != 0 && slot != 0xff).then_some(found.trailing_zeros() as usize / 8)
+    }
+
     /// Which table a root parameter is.
     #[inline]
     pub(crate) fn table_at(&self, slot: u8) -> Option<usize> {
+        if super::fast::draw_fast() {
+            return self.table_at_swar(slot);
+        }
         let [a, b, c, d] = self.tables;
         if a.0 != 0 && a.1 == slot {
             Some(0)
@@ -553,6 +576,24 @@ pub(crate) fn scissor(pass: [i32; 4], viewport: [f32; 4]) -> [i32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_is_found_by_its_parameter_without_branches() {
+        assert_eq!(Roots::default().table_at_swar(0), None);
+        for tables in [
+            [(1, 0), (2, 1), (3, 2), (4, 3)],
+            [(0, 0xff), (0, 0xff), (7, 4), (0, 4)],
+            [(5, 1), (5, 1), (0, 0xff), (6, 0)],
+            [(0, 0xff); 4],
+            [(1, 0x80), (1, 0x7f), (1, 0x81), (1, 0)],
+        ] {
+            let slots = u32::from_le_bytes(tables.map(|(layout, slot): (usize, u8)| if layout == 0 { 0xff } else { slot }));
+            let roots = Roots { tables, slots, ..Default::default() };
+            for slot in 0..=0xff {
+                assert_eq!(roots.table_at_swar(slot), tables.iter().position(|t| t.0 != 0 && t.1 == slot), "{slot} of {tables:?}");
+            }
+        }
+    }
 
     #[test]
     fn the_frames_block_moves_as_one_piece() {

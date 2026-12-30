@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use xiaohu_native_pe::ImageInfo;
 
-use super::imports;
+use super::{imports, storage};
 
 /// Libraries of which nothing is needed.
 const LIBRARIES: [&str; 2] = ["libHttpClient.GDK.dll", "amd_fidelityfx_loader_xbox.dll"];
 /// Single functions: what files, structures for rays and memory did with those is done in the engine's place.
 const FUNCTIONS: [(&str, &str); 4] = [
-    ("XCRDAPI.dll", "DStorageGetFactory"),
+    ("XCRDAPI.dll", storage::NAME),
     ("XboxBvhBuilder.dll", "?BuildRaytracingAccelerationStructureBatched2X@"),
     ("XboxBvhBuilder.dll", "?CopyRaytracingAccelerationStructure@"),
     ("XboxBvhBuilder.dll", "?RehydrateRaytracingAccelerationStructureBatched2X@"),
@@ -40,6 +40,12 @@ pub(super) fn places(info: &ImageInfo) -> Result<Vec<(u32, usize)>, String> {
             // (AMD's upscaler of the console: DLSS answers for it where it is to be had.)
             if let Some(ours) = crate::render::dlss::function(&symbol.to_string()) {
                 answered.push((slot, ours));
+                continue;
+            }
+            // (There for mods alone; the game hears from it what it hears from the others.)
+            if symbol.to_string().starts_with(storage::NAME) {
+                storage::slot_is(slot);
+                answered.push((slot, storage::get_factory as *const () as usize));
                 continue;
             }
             slots.push(slot);
