@@ -91,6 +91,18 @@ fn the_help_names_only_what_makes_pictures_here() {
     }
 }
 
+/// Options of another program that used to be listed here: choosing one wrote a value the readers take as "not ours" and leaves the default.
+#[test]
+fn the_lists_do_not_offer_the_other_programs_choices() {
+    let gone: [(&str, &[&str]); 2] = [("upscaler", &["dittosr", "xess"]), ("frame_generator", &["ditto"])];
+    for (key, gone) in gone {
+        let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
+        for text in gone {
+            assert!(!def.choices.iter().any(|c| c.text.eq_ignore_ascii_case(text)), "{key}: {text}");
+        }
+    }
+}
+
 #[test]
 fn the_frame_generator_by_itself_is_named() {
     i18n::initialize(Some("en"));
