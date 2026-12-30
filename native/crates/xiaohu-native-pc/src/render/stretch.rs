@@ -2,7 +2,7 @@
 //!
 //! With Ray Reconstruction on, the engine now and then draws a picture that lacks something it needs. DLSS alone can make such a picture, but
 //! has to be made first, which takes up to half a gigabyte at 3840x2160. On a card that was nearly full, one such picture took a second. So the
-//! first few in a row are made like this. So is every one that DLSS refuses: else the screen would keep the picture before.
+//! first few in a row are made like this. So is every one that DLSS or FSR refuses: else the screen would keep the picture before.
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -32,7 +32,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, c
     let mut pass = PASS.lock().unwrap_or_else(|e| e.into_inner());
     if pass.is_none() {
         *pass = Some(Pass::new(device, PROGRAM, 7, 1, 1)?);
-        tracing::info!("upscaler: a picture is only stretched: DLSS refused it, or Ray Reconstruction lacks something for it (up to {FEW} of those in a row, without a DLSS of their own)");
+        tracing::info!("upscaler: a picture is only stretched: DLSS or FSR refused it, or Ray Reconstruction lacks something for it (up to {FEW} of those in a row, without a DLSS of their own)");
     }
     let pass = pass.as_mut().ok_or("no program for it")?;
     turn(list, color.0, Is::Home, Is::Read);

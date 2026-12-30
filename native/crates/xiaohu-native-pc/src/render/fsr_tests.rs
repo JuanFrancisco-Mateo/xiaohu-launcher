@@ -138,6 +138,10 @@ fn the_library_makes_a_picture_larger() {
     let Some(folder) = std::env::var_os("XIAOHU_NATIVE_FSR_PATH").map(PathBuf::from).filter(|f| [LIBRARY, UPSCALER].iter().all(|n| f.join(n).is_file())) else { return };
     let Some(gpu) = Gpu::get() else { return };
     let library: &'static Library = Box::leak(Box::new(load(&folder).unwrap().0));
+    // (`XIAOHU_NATIVE_FSR_VERSION=3.1` has the older one do it.)
+    let all = versions(library, &gpu.device, CREATE);
+    let three = if wants_three(std::env::var("XIAOHU_NATIVE_FSR_VERSION").ok().as_deref(), None) { newest_three(&all) } else { None };
+    println!("versions: {}; asked for: {three:?}", named(&all));
     const SMALL: [u32; 2] = [640, 360];
     const LARGE: [u32; 2] = [1280, 720];
     let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -173,7 +177,7 @@ fn the_library_makes_a_picture_larger() {
     // (Bright pictures, and depth that is greatest near by.)
     let desc = Create { header: Header { kind: CREATE, next: &mut version.header }, flags: 1 | 1 << 3, most: SMALL, output: LARGE, message: None };
     // SAFETY: a description as the engine's.
-    let mut context = unsafe { Context::of(library, &gpu.device, (&raw const desc).cast()) }.unwrap();
+    let mut context = unsafe { Context::of(library, &gpu.device, (&raw const desc).cast(), three.map(|v| v.0)) }.unwrap();
     // SAFETY: a structure of plain numbers.
     let mut picture: Picture = unsafe { std::mem::zeroed() };
     (picture.header.kind, picture.render, picture.output) = (0x1_0001, SMALL, LARGE);
@@ -209,6 +213,33 @@ fn the_library_makes_a_picture_larger() {
 }
 
 #[test]
+fn fsr_3_1_answers_only_where_it_is_asked_for() {
+    let cards = [None, Some(Radeon::Rdna2), Some(Radeon::Rdna3), Some(Radeon::Later)];
+    let on = |said| cards.map(|card| wants_three(said, card));
+    for said in [None, Some(""), Some("auto"), Some("4"), Some("4.1"), Some("cards")] {
+        assert_eq!(on(said), [false; 4], "{said:?}");
+    }
+    for said in ["3", "3.1", " 3.1 "] {
+        assert_eq!(on(Some(said)), [true; 4], "{said:?}");
+    }
+    assert_eq!([on(Some("card")), on(Some(" Card"))], [[false, true, true, false]; 2]);
+    let all = |names: &[&str]| names.iter().zip(1..).map(|(name, id)| (id, (*name).to_owned())).collect::<Vec<(u64, String)>>();
+    let of = |names: &[&str]| newest_three(&all(names)).map(|v| v.0);
+    assert_eq!(of(&["4.1.2", "3.1.6", "3.1.10", "2.3.4"]), Some(3));
+    assert_eq!(of(&["FSR 3.1.6", "4.0.2"]), Some(1));
+    assert_eq!(of(&["4.1.2", "3.0.9", "2.3.4", "?", ""]), None);
+    assert_eq!(newest_three(&[(0, "3.1.6".to_owned())]), None, "a version without a number cannot be asked for");
+}
+
+#[test]
+fn fsr_3_1_is_tried_after_a_refusal_only_by_auto() {
+    for said in [None, Some(""), Some("3.1"), Some("card"), Some("4")] {
+        assert!(!tries_three_next(said), "{said:?}");
+    }
+    assert!(tries_three_next(Some("auto")) && tries_three_next(Some(" Auto ")));
+}
+
+#[test]
 fn sanitize_picture_guards_bad_scalars_and_applies_forced_reset() {
     // SAFETY: plain numeric struct.
     let mut pic: Picture = unsafe { std::mem::zeroed() };
@@ -229,4 +260,97 @@ fn sanitize_picture_guards_bad_scalars_and_applies_forced_reset() {
     pic.milliseconds = 8.33;
     sanitize_picture(&mut pic, false);
     assert_eq!((pic.vectors, pic.pre_exposure, pic.milliseconds, pic.reset), ([-1.0, -1.0], 2.0, 8.33, 0));
+}
+
+unsafe extern "C" fn begins_with_nothing(_: *mut *mut c_void, _: *mut Header, _: *const c_void) -> u32 {
+    3
+}
+
+unsafe extern "C" fn goes(_: *mut *mut c_void, _: *const c_void) -> u32 {
+    0
+}
+
+/// Refuses each picture, and says in its answer whether that was to count nothing before it.
+unsafe extern "C" fn refuses(_: *mut *mut c_void, desc: *const Header) -> u32 {
+    // SAFETY: the picture under test.
+    10 + u32::from(unsafe { &*desc.cast::<Picture>() }.reset)
+}
+
+#[test]
+fn what_the_engine_wants_of_fsr_is_kept_for_another_try() {
+    let mut version = Version { header: alone(VERSION), version: 0x40_1000 };
+    let mut console = Backend { header: Header { kind: 0x99, next: &mut version.header }, device: std::ptr::null_mut() };
+    let desc = Create { header: Header { kind: CREATE, next: &mut console.header }, flags: 9, most: [64, 32], output: [128, 64], message: None };
+    // SAFETY: a description as the engine's.
+    let kept = unsafe { Described::of((&raw const desc).cast()) };
+    assert_eq!(kept, Described { flags: 9, most: [64, 32], output: [128, 64], version: Some(0x40_1000) });
+    // The library gets the same again, and nothing of the console's.
+    // SAFETY: as above.
+    assert_eq!(kept.with(|desc| unsafe { Described::of(desc) }), kept);
+    let without = Described { version: None, ..kept };
+    // SAFETY: as above.
+    assert_eq!(without.with(|desc| unsafe { Described::of(desc) }), without);
+}
+
+/// AMD's library refuses to begin, and refuses a picture: the player sees the engine's own, stretched, and neither the one before nor black.
+#[test]
+fn a_picture_fsr_refuses_is_stretched() {
+    const FROM: [u32; 2] = [16, 8];
+    const TO: [u32; 2] = [32, 16];
+    const PITCH: u32 = 512;
+    let format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    let Some(gpu) = Gpu::get() else { return };
+    let library: &'static Library = Box::leak(Box::new(Library { create: begins_with_nothing, destroy: goes, query, dispatch: refuses, configure }));
+    let kept = Described { flags: 1, most: FROM, output: TO, version: None };
+    // SAFETY: a description as the engine's.
+    let why = kept.with(|desc| unsafe { Context::of(library, &gpu.device, desc, None) }).err().unwrap();
+    assert!(why.contains("is refused (3)"), "{why}");
+
+    let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(PITCH * TO[1]), D3D12_RESOURCE_FLAG_NONE);
+    let [color, out] = [FROM, TO].map(|size| texture(&gpu.device, size, format).unwrap());
+    let filled = |into: &ID3D12Resource, size: [u32; 2], value: f32| {
+        gpu.write_buffer(&buffer, 0, &value.to_le_bytes().repeat((PITCH * TO[1] / 4) as usize));
+        gpu.copy_rows(into, &buffer, format, size, PITCH, true);
+        // (That copy leaves it where a copy writes.)
+        // SAFETY: an open list, a texture that is there.
+        gpu.run(|list| unsafe { old(list, &[into], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON) });
+    };
+    filled(&color, FROM, 3.5);
+    // (The picture before.)
+    filled(&out, TO, 1.0);
+    let mut context = Context { library, made: 0x99 as *mut c_void };
+    // SAFETY: a structure of plain numbers.
+    let mut picture: Picture = unsafe { std::mem::zeroed() };
+    (picture.header.kind, picture.render, picture.output) = (0x1_0001, FROM, TO);
+    let mut missed = 0;
+    gpu.run(|list| {
+        // (As `dlss.rs` does it around the engine's call.)
+        turn(list, &out, Is::Home, Is::Written);
+        turn(list, &color, Is::Home, Is::Read);
+        // SAFETY: a description as the engine's, an open list; the textures live until it has run.
+        let mut asks = |force_reset| unsafe { context.record_clean(list, (&raw const picture).cast(), [Some(&color), None, None, None, None, None, Some(&out)], 0.0, false, force_reset) }.unwrap_err();
+        let why = asks(false);
+        assert!(why.contains("(10)"), "{why}");
+        // The first one after it counts nothing before it, whether or not the numbers are cleaned.
+        assert!(asks(true).contains("(11)"));
+        turn(list, &color, Is::Read, Is::Home);
+        super::super::dlss::without_fsr(why, &mut missed, || super::super::stretch::record(&gpu.device, list, (&color, format), FROM, (&out, format), TO, [0.0; 2])).unwrap();
+        turn(list, &out, Is::Written, Is::Home);
+    });
+    assert_eq!(missed, 1);
+    let (why, by_dlss) = super::super::dlss::fsr_makes_none().unwrap();
+    assert!(why.contains("refuses a picture (10)") && !by_dlss, "{why}");
+    gpu.copy_rows(&out, &buffer, format, TO, PITCH, false);
+    let got = gpu.read_buffer(&buffer, 0, u64::from(PITCH * TO[1]));
+    for (y, row) in got.chunks_exact(PITCH as usize).enumerate() {
+        for (x, texel) in row[..16 * TO[0] as usize].chunks_exact(16).enumerate() {
+            let red = f32::from_le_bytes(texel[..4].try_into().unwrap());
+            assert!((red - 3.5).abs() < 1e-4, "{x} {y}: {red}");
+        }
+    }
+    // Where that fails too the engine is told so.
+    assert_eq!(super::super::dlss::without_fsr("no".into(), &mut missed, || Err("no program".into())), Err("no program".to_owned()));
+    assert_eq!(missed, 2);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
 }

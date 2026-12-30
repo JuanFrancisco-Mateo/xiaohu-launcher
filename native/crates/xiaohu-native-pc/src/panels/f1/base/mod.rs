@@ -9,6 +9,7 @@ pub(crate) mod begin;
 pub(crate) mod optimise;
 pub(crate) mod ready;
 pub(crate) mod rig;
+pub(crate) mod sixty;
 pub(crate) use crate::player::{profiles, save_share};
 
 pub(crate) mod bindings;

@@ -19,9 +19,11 @@ if (-not $Dxc) { Write-Output 'no dxc.exe in the Windows kits; name one with -Dx
 $all = @()
 foreach ($pass in 0, 1, 2, 3, 4, 5, 6, 8, 9) { $all += , @("mvfg_$pass", 'mvfg.hlsl', 'cs_6_0', 'main', @("PASS=$pass")) }
 foreach ($pass in 0, 2, 3, 6, 9) { $all += , @("mvfg_${pass}_fine", 'mvfg.hlsl', 'cs_6_0', 'main', @("PASS=$pass", 'MVFG_FINE=1')) }
+foreach ($pass in 6, 9) { $all += , @("mvfg_${pass}_light", 'mvfg.hlsl', 'cs_6_0', 'main', @("PASS=$pass", 'MVFG_FINE=1', 'MVFG_LIGHT=1')) }
 $all += , @('mvfg_depth', 'mvfg_depth.hlsl', 'cs_6_0', 'main', @())
 foreach ($pass in 0, 1, 2) { $all += , @("world_icons_$pass", 'world_icons.hlsl', 'cs_6_0', 'main', @("PASS=$pass")) }
 $all += , @('screen_moved_texel', 'screen.hlsl', 'ps_6_6', 'texel', @('MOVED=1'))
+$all += , @('screen_sharp_texel', 'screen.hlsl', 'ps_6_6', 'texel', @('SHARP=1'))
 $all += , @('screen_piece_corner', 'screen.hlsl', 'vs_6_6', 'piece_corner', @('MOVED=1'))
 $all += , @('screen_piece_texel', 'screen.hlsl', 'ps_6_6', 'piece_texel', @('MOVED=1'))
 

@@ -473,11 +473,13 @@ fn rays_on(asked: &impl Fn(&str) -> Option<String>, kept: impl Fn(&str) -> Optio
 }
 
 /// Whether the native program will take the raw forms of the programs behind the reflections: ray tracing is on, and Ray Reconstruction and raw reflections
-/// are both on, by the environment or in the settings. (Its menu keeps them there.)
+/// are both on, by the environment or in the settings. (Its menu keeps them there.) Or the environment asks for random numbers of their own alone.
 fn wants_raw(settings: &Path, asked: impl Fn(&str) -> Option<String>) -> bool {
     let kept = |key: &str| crate::host::setting(settings, key);
+    let on = |key: &str, var: &str| is_on(asked(var).as_deref(), kept(key).as_deref());
     rays_on(&asked, kept)
-        && [("ray_reconstruction", "XIAOHU_NATIVE_RR"), ("rr_raw", "XIAOHU_NATIVE_RR_RAW")].iter().all(|(key, var)| is_on(asked(var).as_deref(), kept(key).as_deref()))
+        && on("ray_reconstruction", "XIAOHU_NATIVE_RR")
+        && (on("rr_raw", "XIAOHU_NATIVE_RR_RAW") || is_on(asked("XIAOHU_NATIVE_RR_OWN_NUMBERS").as_deref(), None))
 }
 
 /// How the native program has the raw forms made if it finds them missing (`render/rr/made.rs` there): this program, the game's and what they are made
@@ -718,6 +720,9 @@ mod tests {
         assert!(!wants("ray_tracing = hardware\nray_reconstruction = on\nrr_raw = on\n", &[("XIAOHU_NATIVE_RAY_TRACING", "off")]));
         assert!(!wants("ray_reconstruction = on\nrr_raw = on\n", &[("XIAOHU_NATIVE_PC_RENDER_RAYS", "0")]));
         assert!(!wants("", &[]));
+        // Their random numbers alone.
+        assert!(wants("ray_reconstruction = on\nrr_raw = off\n", &[("XIAOHU_NATIVE_RR_OWN_NUMBERS", "1")]));
+        assert!(!wants("ray_reconstruction = off\n", &[("XIAOHU_NATIVE_RR_OWN_NUMBERS", "1")]) && !wants("ray_reconstruction = on\n", &[("XIAOHU_NATIVE_RR_OWN_NUMBERS", "0")]));
     }
 
     #[test]

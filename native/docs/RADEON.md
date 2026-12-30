@@ -61,17 +61,20 @@ structure in a table nobody set gets one with nothing in it, not address nought 
 
 ### An RX 9000 with rays
 Three of three RX 9000 cards were lost with ray tracing on (29 Dec 2026: two RX 9070 XT runs, one RX 9060 XT), none without. Twice the card could not read an
-address where only a heap was. The cause is not proven. What follows is on by itself with such a card (device 0x7500 to 0x75ff) under Windows while ray tracing is
-on, and does nothing for any other or without rays (`render/careful.rs`, with a test over all numbers of cards). No other pack is needed.
+address where only a heap was. The cause is not proven. What follows is for such a card alone (device 0x7500 to 0x75ff), under Windows and while ray tracing is
+on (`render/careful.rs`, with a test over all numbers of cards). No other pack is needed.
 
-| Switch `XIAOHU_NATIVE_RX9000_...`, `0` off | What | Where |
+**By themselves only `PIECES` and `RECORD` are on; `1` turns another on.** In 4.1.2 `NOTHING`, `PLACES`, `INPUTS` and `HITS` were on as well, and an RX 9070 XT hung 26 s
+after the start, as the world appeared. With those four off it went on (30 Dec 2026). One run of each: which of them it was, or whether it was one, is not known.
+
+| Switch `XIAOHU_NATIVE_RX9000_...`, `0` off, `1` on | What | Where |
 |---|---|---|
 | `PIECES` | The game's memory stays in reach of the card from when it is new. Else each piece is opened as a heap and put away until it is shown; Classic opens none. **It hides a read that strays there and does not mend it.** All of it, some 1.8 GB, from 24 GB of the PC's memory on; below that a quarter of it, which is all as well with 16 GB. Windows cannot put that on the disk. `XIAOHU_NATIVE_PC_PIECES_STAY` goes first | `system/pieces.rs`, `stay_by_themselves` |
 | `NOTHING` | What stands for bytes nobody bound has 4 GiB of addresses and no memory, so it reads as noughts wherever a program looks. It had 1 MiB, and the converter sends an offset out of all bounds to 64 bytes less than 2 GiB behind the beginning | `render/recorder.rs`, `nothing_without_end` |
 | `PLACES` | A structure is noted in the list of places by the card, in the list of commands that builds it, and not by the processor when that is recorded. So no list takes a structure for built that a later one builds. Classic gives each list a table of its own | `render/rays.rs`, `noted` |
 | `INPUTS` | What a structure is built of counts as missing where it goes over the end of the piece of the game's memory that the card is shown; the builder read on behind it | `render/structures.rs`, `lies_whole` |
 | `RECORD` | A lost card's report says what of ours lies at the address, before it and behind it (the game's memory shown or not, windows, heaps, structures, what builds work in, textures), what a read out of all bounds began in, and names all pieces begun, not 38 | `render/careful.rs`, `render/crash.rs`, `around_it` |
-| `UNBUILT` | **Off by itself, `1` turns it on.** Of the passes before a first build only `3592426e3e9142d8` is left out, as in Classic; the others write that nothing was hit. Radeons were reported to stop there, and no loss of an RX 9000 on record came while a world was loading | `render/structures.rs`, `runs_unbuilt` |
+| `UNBUILT` | Of the passes before a first build only `3592426e3e9142d8` is left out, as in Classic; the others write that nothing was hit. Radeons were reported to stop there, and no loss of an RX 9000 on record came while a world was loading | `render/structures.rs`, `runs_unbuilt` |
 | `HITS` | The programs that shade hits wait for what is before them, sixteen at a time, and what is computed behind waits for them | `render/recorder.rs`, `turn_of_hits` |
 
 F1 says beside Ray tracing on every RX 9000 that it is experimental there, with rays or without: that is the one thing such a card has otherwise without them.

@@ -139,7 +139,7 @@ THE SOFTWARE.
 
 ## AMD FidelityFX RCAS (MIT)
 
-A sharpener: `crates/xiaohu-native-pc/shaders/rcas.hlsl`.
+A sharpener: `crates/xiaohu-native-pc/shaders/rcas.hlsl`, and `sharpened` in `screen.hlsl` beside it.
 
 ````text
 Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.

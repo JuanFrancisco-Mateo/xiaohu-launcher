@@ -15,7 +15,7 @@
 //! `Saves` as it is (as the first test build exported them).
 
 use super::zip;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -28,6 +28,8 @@ pub const PARTS: [&str; 2] = ["saves", "storage"];
 const NEEDED: &str = "saves";
 /// Where an import waits for the next start, in `<data>\<title id>`.
 const PENDING: &str = "import-pending";
+/// How the folder begins in which one is put in place.
+const APPLY_WORK: &str = "import-apply-";
 /// Backups go here when the game folder cannot be written.
 const BACKUPS: &str = "save-backups";
 /// The game keeps its own settings (picture, controls, sound) in a save container of this name
@@ -257,8 +259,9 @@ pub fn export(data: &Path, share: &Path, name: &str) -> io::Result<PathBuf> {
     std::fs::create_dir_all(share)?;
     // Written whole under another name first: a zip is never seen half written.
     let part = share.join(format!("{name}.zip.part"));
-    std::fs::write(&part, bytes)?;
-    std::fs::rename(&part, &to).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
+    // (On the disk before it counts: the save it is a copy of may go next.)
+    let written = std::fs::File::create(&part).and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()));
+    written.and_then(|()| std::fs::rename(&part, &to)).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
     Ok(to)
 }
 
@@ -299,6 +302,19 @@ fn copy_dir(from: &Path, to: &Path, settings: bool) -> io::Result<()> {
             copy_dir(&entry.path(), &target, settings)?;
         } else {
             std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// What was copied into a folder goes to the disk now, and not some seconds later. (A file that cannot be opened for writing is left to Windows.)
+fn flush(dir: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            flush(&entry.path())?;
+        } else if let Ok(file) = std::fs::OpenOptions::new().write(true).open(entry.path()) {
+            file.sync_all()?;
         }
     }
     Ok(())
@@ -503,9 +519,68 @@ fn has_file(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|e| e.file_type().is_ok_and(|t| if t.is_dir() { has_file(&e.path()) } else { true })))
 }
 
+/// The same where a wrong no would cost a save: a folder that cannot be read is an error.
+fn holds_file(dir: &Path) -> io::Result<bool> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || holds_file(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether an import waits for the next start. (Empty folders of one that was put in place are none.)
 pub fn staged(data: &Path) -> bool {
     has_file(&data.join(PENDING).join(NEEDED))
+}
+
+/// Before anybody looks at the saves: an import that was cut off (the power, a process that was ended) has the player's own in its folder, and they go
+/// back to their place. The import still waits, and is put in place anew, with the game's settings of the save it replaces.
+pub(super) fn take_back(data: &Path) -> io::Result<()> {
+    let ours = |folder: &PathBuf| folder.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(APPLY_WORK));
+    // (A profile that has not played yet has no folder.)
+    let all = match folders(data) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        all => all?,
+    };
+    let mut works: Vec<_> = all.into_iter().filter(ours).collect();
+    // (The last one first.)
+    works.sort_by_key(|work| std::cmp::Reverse(std::fs::metadata(work).and_then(|meta| meta.modified()).ok()));
+    for work in works {
+        let previous = work.join("previous");
+        // (The wish itself goes last: it was all in place, and only the cleaning up is left.)
+        let done = holds_file(&work.join("queued"))? && !holds_file(&data.join(PENDING).join(NEEDED))?;
+        for part in PARTS.into_iter().filter(|_| !done) {
+            let (from, to) = (previous.join(part), data.join(part));
+            if !holds_file(&from)? {
+                continue;
+            }
+            if holds_file(&to)? {
+                // (Some of it went, or the new one is there: only what no import has is taken from it, and the folder stays.)
+                if part == NEEDED && staged(data) {
+                    keep_settings(&from, &to)?;
+                }
+                continue;
+            }
+            let mut moves = Moves::default();
+            if let Err(e) = moves.put(&from, &to) {
+                let _ = moves.undo();
+                return Err(e);
+            }
+            moves.finish();
+            tracing::warn!("save import: the last one was cut off; the {part} it was to replace are back in their place");
+        }
+        if done || !holds_file(&previous)? {
+            let _ = std::fs::remove_dir_all(&work);
+        }
+    }
+    Ok(())
 }
 
 /// Puts a staged import in place: the save there now is zipped first (into
@@ -522,7 +597,7 @@ pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBu
         .into_iter()
         .filter(|&part| part == NEEDED || pending.join(part).is_dir())
         .collect();
-    let work = Scratch::new_in(data, "import-apply-")?;
+    let work = Scratch::new_in(data, APPLY_WORK)?;
     let prepared = work.path().join("prepared");
     let previous = work.path().join("previous");
     std::fs::create_dir(&previous)?;
@@ -541,6 +616,8 @@ pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBu
             Err(error) => return Err(error),
         }
     }
+    // (The old one is deleted at the end: by then the new one has to be more than Windows' word for it.)
+    flush(&prepared)?;
 
     let name = format!("backup before import {stamp}");
     let backup = if data.join(NEEDED).is_dir() {
@@ -651,6 +728,40 @@ mod tests {
         apply(data.path(), share.path(), "retry").unwrap().unwrap();
         assert_eq!(read(&data.path().join(SLOT)), "second progress");
         assert!(!data.path().join("storage/cache").exists());
+    }
+
+    /// The power goes after the old save left its place and before the new one is there.
+    #[test]
+    fn an_import_that_was_cut_off_gives_the_old_save_back() {
+        let data = Scratch::new_in(&std::env::temp_dir(), "xiaohu-native-save-share-t").unwrap();
+        let share = Scratch::new_in(&std::env::temp_dir(), "xiaohu-native-save-share-t").unwrap();
+        let settings = format!("saves/{USER}/{SCID}/{SETTINGS}~0123456789abcdef/v1/0");
+        put(&data.path().join(SLOT), "current progress");
+        put(&data.path().join(&settings), "current settings");
+        put(&share.path().join("replacement").join(SLOT), "replacement progress");
+        stage(data.path(), share.path(), "replacement").unwrap();
+        let work = data.path().join("import-apply-1-0");
+        put(&work.join("prepared").join(SLOT), "replacement progress");
+        std::fs::create_dir_all(work.join("previous")).unwrap();
+        std::fs::rename(data.path().join("saves"), work.join("previous/saves")).unwrap();
+
+        take_back(data.path()).unwrap();
+        assert_eq!(read(&data.path().join(SLOT)), "current progress");
+        assert!(!work.exists() && staged(data.path()));
+        apply(data.path(), share.path(), "anew").unwrap().unwrap();
+        assert_eq!(read(&data.path().join(SLOT)), "replacement progress");
+        assert_eq!(read(&data.path().join(&settings)), "current settings");
+
+        // One that is in place is not written over, and what cannot be told apart stays.
+        put(&work.join("previous").join(SLOT), "older progress");
+        take_back(data.path()).unwrap();
+        assert_eq!(read(&data.path().join(SLOT)), "replacement progress");
+        assert_eq!(read(&work.join("previous").join(SLOT)), "older progress");
+        // It was all done but for the cleaning up.
+        put(&work.join("queued").join(SLOT), "replacement progress");
+        take_back(data.path()).unwrap();
+        assert!(!work.exists());
+        assert_eq!(read(&data.path().join(SLOT)), "replacement progress");
     }
 
     #[test]

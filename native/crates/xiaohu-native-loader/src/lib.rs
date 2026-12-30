@@ -32,6 +32,7 @@ mod script_guard;
 mod script_null;
 mod detour;
 pub mod vehicle_notch;
+pub mod mod_cost;
 mod hooks;
 pub mod prepare;
 mod after;
@@ -48,7 +49,7 @@ mod tls_watch;
 mod windows;
 
 pub use crash::{
-    before_a_crash_ends_it, step_over_checks, locate, log_crash, last_report, log_crashes_to, note_loaded_mods, note_title_output, report_crashes,
+    before_a_crash_ends_it, step_over_checks, locate, log_crash, last_report, loaded_mods, log_crashes_to, note_loaded_mods, note_title_output, report_crashes,
     report_unhandled, report_unhandled_crashes, take_back_the_reports, tell_about_memory,
 };
 pub use parachute_guard::enable_parachute_guard;

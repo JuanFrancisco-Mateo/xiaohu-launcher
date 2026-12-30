@@ -175,9 +175,24 @@ pub(crate) fn status() -> String {
         return format!("DLSS is not in use: it made no picture ({why}). A newer driver or fewer things in the card's memory may help. Another model or upscaler chosen here tries it again.");
     }
     let said = not_there(which, Who::there, lack(super::dlss::is_file_missing(), super::dlss::is_driver_old()));
+    if said.is_empty()
+        && (*held(&TAKEN)).is_some_and(|taken| taken.who == Who::Fsr)
+        && let Some((why, by_dlss)) = super::dlss::fsr_makes_none()
+    {
+        return without_fsr(&why, by_dlss);
+    }
     match super::dlss::makes_none().filter(|_| said.is_empty() && is_dlss()) {
         Some(why) => format!("DLSS makes no picture of this size with this model, so it is only stretched: {why}. Another model or size may work."),
         None => said,
+    }
+}
+
+/// FSR is chosen and to be had, and makes no picture.
+fn without_fsr(why: &str, by_dlss: bool) -> String {
+    if by_dlss {
+        format!("FSR does not begin with a picture of this size, so DLSS makes it: {why}.")
+    } else {
+        format!("FSR makes no picture now, so it is only stretched: {why}. Another size, or fewer things in the card's memory, may help.")
     }
 }
 
@@ -244,6 +259,11 @@ pub(crate) fn drawn_part() -> f32 {
     (*held(&TAKEN)).map_or(1.0, |taken| f32::from_bits(taken.part))
 }
 
+/// The same, but nothing before the engine has asked.
+pub(super) fn taken_part() -> Option<f32> {
+    (*held(&TAKEN)).map(|taken| f32::from_bits(taken.part))
+}
+
 /// Who does it now.
 pub(crate) fn who() -> Who {
     taken().who
@@ -282,10 +302,10 @@ const SETTLES: Duration = Duration::from_millis(1200);
 /// With so much given up for want of room the engine does not make everything anew.
 const MOST_GIVEN_UP: u64 = 512 << 20;
 
-/// Whether `wish` has stood long enough; `since`: what stood, and from when.
-fn settled(since: &mut Option<(Choice, Instant)>, wish: Choice, now: Instant) -> bool {
+/// Whether `wish` has stood for `stands`; `since`: what stood, and from when.
+fn settled(since: &mut Option<(Choice, Instant)>, wish: Choice, now: Instant, stands: Duration) -> bool {
     match *since {
-        Some((was, at)) if was == wish => now.saturating_duration_since(at) >= SETTLES,
+        Some((was, at)) if was == wish => now.saturating_duration_since(at) >= stands,
         _ => {
             *since = Some((wish, now));
             false
@@ -307,7 +327,9 @@ pub(crate) fn frame_begins() {
         return;
     }
     // (Before the world is there the engine has not made all that a reset calls.)
-    if settled(&mut since, wish, Instant::now()) && super::frames::world_drawn() && super::pictures_given_up() < MOST_GIVEN_UP {
+    let stood = settled(&mut since, wish, Instant::now(), crate::settings::stands_for(SETTLES));
+    // (Where the engine makes everything anew soon for another choice, this one goes with it: [`resetting`] takes what is wished then.)
+    if stood && !crate::settings::others_come() && super::frames::world_drawn() && super::pictures_given_up() < MOST_GIVEN_UP {
         // SAFETY: a byte of the engine's, which its own code sets to 1 for this.
         unsafe { (request as *mut u8).write_volatile(1) };
     }
@@ -359,6 +381,17 @@ fn drawn_size(of_width: i32, of_height: i32, part: f32) -> (i32, i32) {
         steps.min(output / GRID).min(MAX_LIT / GRID).max(1) * GRID
     };
     (side(of_width), side(of_height))
+}
+
+/// The size that is drawn for a picture so large at this part, for the menu.
+pub(crate) fn size_of_part([width, height]: [u32; 2], part: f64) -> [u32; 2] {
+    let (w, h) = drawn_size(width as i32, height as i32, part as f32);
+    [w as u32, h as u32]
+}
+
+/// The last percent of so large a picture that is more than the one before it: past [`MAX_LIT`] pixels a side nothing is drawn.
+pub(crate) fn last_percent([width, height]: [u32; 2]) -> u32 {
+    (100 * MAX_LIT as u32 / width.max(height).max(1)).min(100)
 }
 
 extern "system" fn size(fsr: usize, width: *mut i32, height: *mut i32, of_width: i32, of_height: i32) -> i32 {
@@ -430,7 +463,9 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
     }
     tracing::info!("upscaler: {}", asked());
     // (Not without rays: it makes no picture then, and the engine would keep a ray for each pixel for nothing until the game ends.)
-    if asked().who == Who::Dlss && super::rr::on() {
+    let with_rays = asked().who == Who::Dlss && super::rr::on();
+    super::rr::begins(with_rays);
+    if with_rays {
         // SAFETY: by contract.
         unsafe { super::rr::filters_off(base) };
     }
@@ -461,6 +496,25 @@ mod tests {
         assert_eq!(drawn_size(1920, 1080, 1.0), (1920, 1080));
     }
 
+    /// Every percent of the menu's bar is a size the engine takes: in steps of 8, never more than the picture or the lighting has, and none smaller than the
+    /// percent before it.
+    #[test]
+    fn every_percent_is_a_size_the_engine_takes() {
+        for output in [[1280, 720], [1920, 1080], [1920, 1200], [2560, 1440], [3440, 1440], [3840, 2160], [5120, 1440], [5120, 2160]] {
+            let mut before = [0, 0];
+            for n in 33..=100 {
+                let size = size_of_part(output, f64::from(n) / 100.0);
+                for side in 0..2 {
+                    assert_eq!(size[side] % GRID as u32, 0, "{output:?} at {n}: {size:?}");
+                    assert!(size[side] <= output[side].min(MAX_LIT as u32) && size[side] >= before[side], "{output:?} at {n}: {size:?}");
+                }
+                before = size;
+            }
+        }
+        assert_eq!([[2560, 1440], [3840, 2160], [5120, 1440], [7680, 2160]].map(last_percent), [100, 100, 80, 53]);
+        assert_eq!((size_of_part([2560, 1440], 0.71), size_of_part([2560, 1440], 2.0 / 3.0)), ([1816, 1024], [1704, 960]));
+    }
+
     #[test]
     fn the_menu_says_when_the_one_chosen_is_not_to_be_had() {
         let says = |which, has: &[Who], file: bool| not_there(which, |who| has.contains(&who), lack(file, false));
@@ -481,6 +535,13 @@ mod tests {
         assert_eq!((says(0, &[], true), says(2, &[Who::Fsr], true)), (String::new(), String::new()));
         // Nothing chosen on a card that has none, or off, asks for none of them.
         assert_eq!((says(NOTHING, &[], false), says(0, &[], false)), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn the_menu_says_who_makes_the_picture_where_fsr_does_not() {
+        let [stretched, by_dlss] = [false, true].map(|by_dlss| without_fsr("no room", by_dlss));
+        assert!(stretched.contains("only stretched: no room") && !stretched.contains("DLSS"), "{stretched}");
+        assert!(by_dlss.contains("DLSS makes it: no room") && !by_dlss.contains("stretched"), "{by_dlss}");
     }
 
     #[test]
@@ -517,6 +578,6 @@ mod tests {
         let (mut since, start) = (None, Instant::now());
         let at = |ms| start + Duration::from_millis(ms);
         let steps = [(one, 0), (one, 1199), (other, 1200), (other, 2300), (other, 2400), (one, 2500)];
-        assert_eq!(steps.map(|(wish, ms)| settled(&mut since, wish, at(ms))), [false, false, false, false, true, false]);
+        assert_eq!(steps.map(|(wish, ms)| settled(&mut since, wish, at(ms), SETTLES)), [false, false, false, false, true, false]);
     }
 }

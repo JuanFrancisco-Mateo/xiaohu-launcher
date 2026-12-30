@@ -9,7 +9,7 @@
 //!
 //! The finer form of the passes makes the pictures; `XIAOHU_NATIVE_MVFG_FINE=0`: the plain one, as Classic has it. `XIAOHU_NATIVE_MVFG_FEWER_PASSES=1`: a picture in 6 passes in the place of 16, the same
 //! picture. `XIAOHU_NATIVE_MVFG_OFF`: rules left out for comparing ([`rules`]). `XIAOHU_NATIVE_MVFG_MENDS=1`: what is mended and not yet proven in play
-//! ([`mends`]). `XIAOHU_NATIVE_MVFG_SHOTS=<n>`: what it makes, as files ([`shots`]).
+//! ([`mends`]). `XIAOHU_NATIVE_MVFG_SHOTS=<n>`: what it makes, as files ([`shots`]); with `XIAOHU_NATIVE_MVFG_SHOTS_TWIN=1` with and without the mends.
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -59,6 +59,8 @@ static PLAIN: [&[u8]; 7] = [code!("mvfg_0"), code!("mvfg_1"), code!("mvfg_2"), c
 static FINE: [(usize, &[u8]); 4] = [(CLEAR, code!("mvfg_0_fine")), (KEYS, code!("mvfg_2_fine")), (SCATTER, code!("mvfg_3_fine")), (RESOLVE, code!("mvfg_6_fine"))];
 static FEWER: [(usize, &[u8]); 2] = [(DOWN3, code!("mvfg_8")), (RESOLVE_FILL, code!("mvfg_9"))];
 const FILL_FINE: &[u8] = code!("mvfg_9_fine");
+/// The last pass of the finer form with [`LIGHT`]. (That one is a quarter of its code, so whoever goes without it has a program without it.)
+static LIT: [(usize, &[u8]); 2] = [(RESOLVE, code!("mvfg_6_light")), (RESOLVE_FILL, code!("mvfg_9_light"))];
 const DEPTH: &[u8] = code!("mvfg_depth");
 
 // The program's flags.
@@ -118,18 +120,21 @@ fn rules(list: &str) -> u32 {
 /// The mends of the last pass, off: `1` for all, or names with commas between. band: no strip of moved road before the line where the newer frame ends.
 /// chance: no single unmoved pixels. smear: no dark dashes of a running thing's blur beside it. tried: no bites in its outline. dark: a shadow stays under
 /// its car by night. (The last three in the finer form alone.)
-/// And one that costs a pass and memory, by its name alone (`1,arm`), in the finer form: [`ARM`].
+/// And two by their names alone (`1,arm,light`), in the finer form: [`ARM`], which costs a pass and memory, and [`LIGHT`].
 fn mends(said: &str) -> u32 {
     const ALL: [(&str, u32); 5] = [("band", 2048), ("chance", 4096), ("smear", 8192), ("tried", 16384), ("dark", 32768)];
     let said = said.trim().to_ascii_lowercase();
     let has = |name: &str| said.split(',').any(|one| one.trim() == name);
     let every = ["1", "on", "true", "yes"].into_iter().any(has);
-    let arm = if has("arm") { ARM } else { 0 };
-    ALL.iter().filter(|(name, _)| every || has(name)).fold(arm, |all, (_, one)| all | one)
+    let named = [("arm", ARM), ("light", LIGHT)].into_iter().filter(|(name, _)| has(name)).fold(0, |all, (_, one)| all | one);
+    ALL.iter().filter(|(name, _)| every || has(name)).fold(named, |all, (_, one)| all | one)
 }
 
 /// A limb that the newer frame hides in part is carried on whole, not cut along the newer frame's outline.
 const ARM: u32 = 65536;
+/// The shadow and the glow beside a car stay whole at speed; best with band and dark. (Up to some 340 more reads a pixel where the picture moves by more than 24
+/// pixels a frame, and beside a person the camera turns round it has not been seen: so not a part of `1`.)
+const LIGHT: u32 = 131072;
 
 /// The numbers in `keys`: one to a texel, the counters, and for [`ARM`] one more to a texel: the newer frame's depth where the texel was before.
 fn numbers(grid: [u32; 2], mends: u32) -> u32 {
@@ -253,6 +258,10 @@ pub(super) fn never(device: &ID3D12Device) -> bool {
 
 impl Programs {
     fn new(device: &ID3D12Device, fine: bool, fewer: bool) -> Result<Programs, String> {
+        Programs::with(device, fine, fewer, std::env::var("XIAOHU_NATIVE_MVFG_MENDS").map_or(0, |list| mends(&list)))
+    }
+
+    fn with(device: &ID3D12Device, fine: bool, fewer: bool, mends: u32) -> Result<Programs, String> {
         let mut can = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         // SAFETY: a plain question with the structure it is for.
         unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut can).cast(), size_of_val(&can) as u32) }.map_err(err("what the card can"))?;
@@ -264,10 +273,15 @@ impl Programs {
         let plain = PLAIN.iter().map(|code| make(code)).collect::<Result<_, _>>()?;
         let mut own = Vec::new();
         for (pass, code) in FINE.iter().filter(|_| fine).chain(FEWER.iter().filter(|_| fewer)) {
-            own.push((*pass, make(if fine && *pass == RESOLVE_FILL { FILL_FINE } else { *code })?));
+            let lit = LIT.iter().find(|(of, _)| fine && mends & LIGHT != 0 && of == pass);
+            let code = match lit {
+                Some((_, code)) => *code,
+                None if fine && *pass == RESOLVE_FILL => FILL_FINE,
+                None => *code,
+            };
+            own.push((*pass, make(code)?));
         }
         let off = std::env::var("XIAOHU_NATIVE_MVFG_OFF").map_or(0, |list| rules(&list));
-        let mends = std::env::var("XIAOHU_NATIVE_MVFG_MENDS").map_or(0, |list| mends(&list));
         Ok(Programs { device: device.clone(), signature, plain, own, fine, fewer, off, mends })
     }
 
@@ -373,6 +387,8 @@ pub(super) struct Context {
     format: DXGI_FORMAT,
     /// The movements' size.
     grid: [u32; 2],
+    /// How many [`numbers`] there are.
+    room: u32,
     widened: ID3D12Resource,
     keys: ID3D12Resource,
     levels: Vec<ID3D12Resource>,
@@ -418,7 +434,9 @@ impl Context {
         }
         let written = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let moves = |size| generate::texture(device, &generate::plain(size, MOVES, written));
-        let bytes = u64::from(numbers(grid, programs.mends)) * 4;
+        // (The other form of the pictures that are written down may need more.)
+        let room = numbers(grid, programs.mends | if shots::twins() || cfg!(test) { ARM } else { 0 });
+        let bytes = u64::from(room) * 4;
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: bytes,
@@ -470,6 +488,7 @@ impl Context {
             size: of.size,
             format: of.format,
             grid,
+            room,
         };
         tracing::info!("frame generation: MVFG is made for {of:?}, movements of {grid:?}");
         Ok(context)
@@ -543,11 +562,20 @@ impl Context {
             // SAFETY: the caller's; ours are at home and live as long as this.
             unsafe {
                 generate::turn(list, &reads, Lie::Home, Lie::Read);
+                let mut shots = before.shots.as_mut().filter(|_| wanted && there);
+                if let Some((shots, mends)) = shots.as_deref_mut().and_then(|shots| shots.other(self.programs.mends).map(|mends| (shots, mends))) {
+                    // (First, for what is made last is what is shown.)
+                    let other = Constants { flags: (base.flags & !self.programs.mends) | mends, ..base };
+                    generate::turn(list, &writes, Lie::Home, Lie::Written);
+                    self.passes(list, run, into.len(), &other, there)?;
+                    generate::turn(list, &writes, Lie::Written, Lie::Home);
+                    shots.take_twin(device, list, &into.iter().collect::<Vec<_>>(), mends != 0, RUNS);
+                }
                 generate::turn(list, &writes, Lie::Home, Lie::Written);
                 self.passes(list, run, into.len(), &base, there)?;
                 generate::turn(list, &writes, Lie::Written, Lie::Home);
                 generate::turn(list, &reads, Lie::Read, Lie::Home);
-                if let Some(shots) = before.shots.as_mut().filter(|_| wanted && there) {
+                if let Some(shots) = shots {
                     let all: Vec<_> = std::iter::once(&before.picture).chain(into).chain([work.picture]).collect();
                     shots.take(device, list, &all, RUNS);
                 }
@@ -595,7 +623,7 @@ impl Context {
         let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_UINT,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: numbers(self.grid, self.programs.mends), ..Default::default() } },
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: self.room, ..Default::default() } },
         };
         // SAFETY: as above.
         unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), at(READS + 1)) };
@@ -622,7 +650,7 @@ impl Context {
             };
             if there {
                 run(PREP, 0, base, self.grid)?;
-                if self.programs.mends & ARM != 0 {
+                if base.flags & ARM != 0 {
                     // (Its second half, told by the level.)
                     run(PREP, 0, &Constants { level: 1, ..*base }, self.grid)?;
                 }

@@ -5,6 +5,9 @@
 //!
 //! From the left: a notch for the default (the title's own value), the
 //! numbers, a notch for the last choice (no number: "Unlimited").
+//!
+//! A bar in percent (the render scale) has no notches: its default is one of
+//! its numbers, and stands there.
 
 use std::time::{Duration, Instant};
 
@@ -66,6 +69,7 @@ pub(super) fn held_step(repeats: u32) -> u32 {
 #[derive(Debug, Clone)]
 pub(super) struct Bar {
     def: &'static Setting,
+    spec: &'static Slider,
     least: u32,
     most: u32,
     big_step: u32,
@@ -76,8 +80,9 @@ pub(super) struct Bar {
 impl Bar {
     /// The bar of `def` on a screen of `hz` (0: not known), if it is a row with one.
     pub(super) fn of(def: &'static Setting, hz: u32) -> Option<Bar> {
-        let &Slider { least, most, by_screen, stops, big_step, .. } = def.slider()?;
-        let highest = def.choices.iter().filter_map(|c| c.text.parse().ok()).next_back()?;
+        let spec = def.slider()?;
+        let &Slider { least, most, by_screen, stops, big_step, .. } = spec;
+        let highest = def.choices.iter().filter_map(|c| spec.number(c.text)).max()?;
         let hz = if by_screen { hz } else { 0 };
         let most = most.max(hz).min(highest);
         let mut stops: Vec<u32> = stops
@@ -88,7 +93,43 @@ impl Bar {
             .collect();
         stops.sort_unstable();
         stops.dedup();
-        Some(Bar { def, least, most, big_step, stops })
+        Some(Bar { def, spec, least, most, big_step, stops })
+    }
+
+    /// The same bar, which ends at `most`. What is chosen past that stays chosen.
+    pub(super) fn ending_at(mut self, most: u32) -> Bar {
+        self.most = most.clamp(self.least, self.most);
+        self.stops.retain(|&n| n <= most);
+        self
+    }
+
+    /// Whether it is the render scale's, in percent.
+    pub(super) fn in_percent(&self) -> bool {
+        self.spec.usual.is_some()
+    }
+
+    /// The name of a number that has one.
+    pub(super) fn name(&self, n: u32) -> Option<&'static str> {
+        self.spec.name(n)
+    }
+
+    /// The text of the choice at `i`.
+    pub(super) fn choice(&self, i: usize) -> &'static str {
+        self.def.choices[i].text
+    }
+
+    /// The number at `at`; the default's own on a bar in percent.
+    pub(super) fn number(&self, at: At) -> Option<u32> {
+        match at {
+            At::Number(n) => Some(n),
+            At::Default => self.spec.usual,
+            At::End => None,
+        }
+    }
+
+    /// How wide the notch at each end is.
+    fn notch(&self) -> f32 {
+        if self.in_percent() { 0.0 } else { NOTCH }
     }
 
     pub(super) fn big_step(&self) -> u32 {
@@ -103,7 +144,7 @@ impl Bar {
     pub(super) fn at(&self, pick: Pick) -> At {
         match pick.and_then(|i| self.def.choices.get(i)) {
             None => At::Default,
-            Some(choice) => choice.text.parse().map_or(At::End, At::Number),
+            Some(choice) => self.spec.number(choice.text).map_or(At::End, At::Number),
         }
     }
 
@@ -111,7 +152,7 @@ impl Bar {
     pub(super) fn pick(&self, at: At) -> Pick {
         match at {
             At::Default => None,
-            At::Number(n) => self.def.choices.iter().position(|c| c.text.parse() == Ok(n)),
+            At::Number(n) => self.def.choices.iter().position(|c| self.spec.number(c.text) == Some(n)),
             At::End => self.def.choices.len().checked_sub(1),
         }
     }
@@ -120,6 +161,14 @@ impl Bar {
     /// goes to whole fives and tens in steps of them, and passes no stop.
     pub(super) fn step(&self, at: At, right: bool, by: u32) -> At {
         let by = by.max(1);
+        // (In percent there is nothing beside the numbers to go to.)
+        let at = self.number(at).filter(|_| self.in_percent()).map_or(at, At::Number);
+        if let At::Number(n) = at
+            && self.in_percent()
+            && (if right { n >= self.most } else { n <= self.least })
+        {
+            return at;
+        }
         match (at, right) {
             (At::Default, true) => At::Number(self.least),
             (At::Default, false) => At::Default,
@@ -144,11 +193,12 @@ impl Bar {
     /// end of the numbers stands at that end.
     pub(super) fn part(&self, at: At) -> f32 {
         match at {
+            At::Default if let Some(usual) = self.spec.usual => self.part(At::Number(usual)),
             At::Default => 0.0,
             At::End => 1.0,
             At::Number(n) => {
                 let along = (n.clamp(self.least, self.most) - self.least) as f32;
-                NOTCH + along / self.span() * (1.0 - 2.0 * NOTCH)
+                self.notch() + along / self.span() * (1.0 - 2.0 * self.notch())
             }
         }
     }
@@ -160,13 +210,14 @@ impl Bar {
 
     /// What lies under the part `part` of the bar, caught by a stop close by.
     pub(super) fn under(&self, part: f32) -> At {
-        if part < NOTCH * 0.5 {
+        let notch = self.notch();
+        if notch > 0.0 && part < notch * 0.5 {
             return At::Default;
         }
-        if part > 1.0 - NOTCH * 0.5 {
+        if notch > 0.0 && part > 1.0 - notch * 0.5 {
             return At::End;
         }
-        let along = ((part - NOTCH) / (1.0 - 2.0 * NOTCH)).clamp(0.0, 1.0) * self.span();
+        let along = ((part - notch) / (1.0 - 2.0 * notch)).clamp(0.0, 1.0) * self.span();
         let n = self.least + along.round() as u32;
         let near = ((self.span() * CATCH).round() as u32).max(1);
         let caught = self
@@ -194,7 +245,87 @@ mod tests {
 
     #[test]
     fn only_a_row_of_numbers_has_a_bar() {
-        assert_eq!(SETTINGS.iter().filter(|s| Bar::of(s, 60).is_some()).count(), 1);
+        let keys: Vec<_> = SETTINGS.iter().filter(|s| Bar::of(s, 60).is_some()).map(|s| s.key).collect();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&"frame_rate") && keys.contains(&"upscaler_mode"));
+    }
+
+    fn scale() -> Bar {
+        Bar::of(SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap(), 144).unwrap()
+    }
+
+    #[test]
+    fn every_percent_is_a_choice_and_comes_back() {
+        let bar = scale();
+        assert!(bar.in_percent() && !self::bar(60).in_percent());
+        assert_eq!((bar.least, bar.most), (33, 100));
+        assert_eq!(bar.stops, [33, 50, 58, 67, 77, 100]);
+        for n in 33..=100 {
+            let pick = bar.pick(At::Number(n));
+            assert!(pick.is_some(), "{n}");
+            assert_eq!(bar.at(pick), At::Number(n));
+        }
+        let text = |n| bar.def.choices[bar.pick(At::Number(n)).unwrap()].text;
+        assert_eq!(
+            [100, 77, 71, 67, 58, 50, 34, 33].map(text),
+            [
+                "native",
+                "ultra quality",
+                "0.71",
+                "quality",
+                "balanced",
+                "performance",
+                "0.34",
+                "ultra performance",
+            ]
+        );
+        // The default is no place beside the numbers: it stands at what it draws.
+        assert_eq!((bar.pick(At::Default), bar.number(At::Default)), (None, Some(50)));
+        assert_eq!(bar.part(At::Default), bar.part(At::Number(50)));
+        assert_eq!((bar.part(At::Number(33)), bar.part(At::Number(100))), (0.0, 1.0));
+    }
+
+    #[test]
+    fn keys_reach_every_percent_and_stop_at_both_ends() {
+        let bar = scale();
+        assert_eq!(bar.step(At::Default, true, 1), At::Number(51));
+        assert_eq!(bar.step(At::Default, false, 1), At::Number(49));
+        let mut at = At::Number(33);
+        assert_eq!(bar.step(at, false, 10), at);
+        for n in 34..=100 {
+            at = bar.step(at, true, 1);
+            assert_eq!(at, At::Number(n));
+        }
+        assert_eq!(bar.step(at, true, 1), at);
+        for n in (33..100).rev() {
+            at = bar.step(at, false, 1);
+            assert_eq!(at, At::Number(n));
+        }
+    }
+
+    #[test]
+    fn a_drag_is_caught_by_a_name_and_ends_at_the_numbers() {
+        let bar = scale();
+        for n in 33..=100u32 {
+            let near = [33u32, 50, 58, 67, 77, 100].into_iter().find(|s| s.abs_diff(n) <= 1);
+            assert_eq!(bar.under(bar.part(At::Number(n))), At::Number(near.unwrap_or(n)), "{n}");
+        }
+        assert_eq!((bar.under(-2.0), bar.under(3.0)), (At::Number(33), At::Number(100)));
+    }
+
+    /// Series S ends at Ultra Quality, a wide picture at 4096 pixels.
+    #[test]
+    fn a_shorter_bar_keeps_what_was_chosen_past_its_end() {
+        let bar = scale().ending_at(77);
+        assert_eq!((bar.most, bar.stops.last()), (77, Some(&77)));
+        assert_eq!(bar.under(1.0), At::Number(77));
+        let native = bar.pick(At::Number(100));
+        assert_eq!(bar.at(native), At::Number(100));
+        assert_eq!(bar.part(bar.at(native)), 1.0);
+        assert_eq!(bar.step(At::Number(100), true, 1), At::Number(100));
+        assert_eq!(bar.step(At::Number(100), false, 1), At::Number(77));
+        assert_eq!(bar.step(At::Number(77), true, 1), At::Number(77));
+        assert_eq!(scale().ending_at(5).most, 33);
     }
 
     #[test]

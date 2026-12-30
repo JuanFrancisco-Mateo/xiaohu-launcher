@@ -18,7 +18,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $scripts 'l
 Say (-not $errors.Count) 'launcher-gui.ps1 parses'
 $script:XiaohuVersion = '9.8.7'; $script:XiaohuBrand = 'Xiaohu v9.8.7'; $script:LauncherTitle = 'Xiaohu v9.8.7 Launcher'
 $functions = 'ConvertTo-XmlText', 'New-ModeCardXaml', 'New-SysRowXaml', 'Resolve-LocaleTag', 'Read-LocaleCatalog'
-$values = '$SupportedLocales', '$ResetEnglish', '$Modes', '$SysRows', '$Presets', '$presetXaml', '$Xaml'
+$values = '$SupportedLocales', '$ResetEnglish', '$Modes', '$SysRows', '$Presets', '$presetXaml', '$Xaml', '$LauncherTips'
 foreach ($s in $ast.EndBlock.Statements) {
     if (($s -is [Management.Automation.Language.FunctionDefinitionAst] -and $s.Name -in $functions) -or ($s -is [Management.Automation.Language.AssignmentStatementAst] -and $s.Left.Extent.Text -in $values)) { . ([scriptblock]::Create($s.Extent.Text)) }
 }
@@ -42,6 +42,9 @@ $plain = '^(?:Xiaohu v9\.8\.7|Ctrl\+(?:\d|Enter)|D3D12 AGILITY SDK|%LOCALAPPDATA
 $texts = @($x.SelectNodes('//@Text|//@Content|//@Header|//@ToolTip|//@AutomationProperties.Name') | ForEach-Object { $_.Value } | Where-Object { $_ -cmatch '[A-Za-z]{2}' -and $_ -notmatch '^\{' } | Sort-Object -Unique -CaseSensitive)
 $none = @($texts | Where-Object { $_ -cnotmatch $plain -and -not (Find-UiText $table $_) })
 Say ($texts.Count -gt 280 -and -not $none.Count) "every text of the window has a key in locales\en.json ($($texts.Count) texts)$(if ($none.Count) { ": none for '$($none -join "', '")'" })"
+# (The tips of "Did you know?" are put into the window by the script.)
+$off = @($LauncherTips | Where-Object { $en["launcher.ui.tip_$($_.Id)_title"] -cne $_.Title -or $en["launcher.ui.tip_$($_.Id)_text"] -cne $_.Text } | ForEach-Object { $_.Id })
+Say (@($LauncherTips).Count -eq 10 -and -not $off.Count) "the ten tips say the same in launcher-gui.ps1 and in locales\en.json$(if ($off.Count) { ": not $($off -join ', ')" })"
 $twice = @($en.Keys | Where-Object { $_ -like 'launcher.ui.*' } | Group-Object { $en[$_] } -CaseSensitive | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Group -join ' = ' })
 Say (-not $twice.Count) "no English text of the window has two keys$(if ($twice.Count) { ": $($twice -join ', ')" })"
 

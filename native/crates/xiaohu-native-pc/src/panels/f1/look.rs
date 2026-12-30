@@ -65,6 +65,8 @@ pub(super) struct Place {
     finding: Option<(bool, std::time::Instant)>,
     /// MAP CONTROLLER BUTTONS is asking for a generic pad's buttons one by one ([`map_poll`]).
     mapping: Option<Mapping>,
+    /// The render scale's bar was moved, and its value is not given yet.
+    pub(super) moved: Option<super::render_scale::Moved>,
 }
 
 /// MAP CONTROLLER BUTTONS under way: the step (an index into [`MAP_STEPS`]), the
@@ -149,6 +151,8 @@ pub(super) enum Item {
     ZipLogs,
     /// Opens the settings advisor (`super::studio`), where the benchmark is.
     Benchmark,
+    /// The page of the player's own picture settings under names (`super::mine`).
+    MyProfiles,
     /// Player profiles (`crate::panels::f1::base::profiles`): add one, and restart to choose who plays.
     AddPlayer,
     SwitchPlayer,
@@ -175,6 +179,18 @@ pub(super) enum Item {
     /// A pad button's binding (`bindings::BUTTONS`' index): what it does, one of
     /// `bindings::ACTIONS`, kept in `settings.ini`'s `[controller]`.
     PadBind(usize),
+    /// Whether mods of a kind are loaded at the start (`super::mods`).
+    Mods(super::mods::Which),
+    /// A mod: its place in `super::mods::entries`. Enter lists what can be done with it.
+    Mod(usize),
+    /// Copies a mod chosen in a dialog into its folder.
+    ModAdd,
+    /// Shows the folder of the mods in File Explorer.
+    ModOpen,
+    /// What our calls into the loaded mods take (`super::bench_mods`). To be read only.
+    ModCost,
+    /// Starts the comparison with and without mods; wants a second press.
+    ModCompare,
 }
 
 struct Section {
@@ -206,6 +222,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         // nearest them.
         &[
             ("look.section.presets", &["+picture_preset", "+fps60", "+optimised"]),
+            ("look.mine.title", &["*my_profiles"]),
             (
                 "look.section.output",
                 &["resolution", "*console", "+aspect_ratio", "+ultrawide", "+ultrawide_scale", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "+reflex_own_lead", "frame_warp", "frame_warp_reach", "+adapter"],
@@ -862,6 +879,19 @@ fn tabs(s: &State) -> Vec<Tab> {
             None => tabs.push(Tab { name: title, sections: vec![Section { title, items }] }),
         }
     }
+    // MODS: the two switches; once one is on, how to add one and what there is.
+    let mut switches = vec![Item::Mods(super::mods::Which::Plain), Item::Mods(super::mods::Which::Vise)];
+    if super::mods::any_on(s) {
+        switches.extend([Item::ModAdd, Item::ModOpen]);
+    }
+    tabs.push(Tab {
+        name: "look.tab.mods",
+        sections: vec![
+            Section { title: "look.section.mods", items: switches },
+            Section { title: "look.section.mods_installed", items: (0..super::mods::entries(s).len()).map(Item::Mod).collect() },
+            Section { title: "look.section.mods_cost", items: if xiaohu_native_loader::loaded_mods().is_some() { vec![Item::ModCost, Item::ModCompare] } else { Vec::new() } },
+        ],
+    });
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
     }
@@ -883,7 +913,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                 pages.push(Tab { name, sections: page.sections });
             }
         }
-        let order = [QUICK, "look.tab.picture", "DLSS 5", "look.tab.controls", "look.tab.display", "look.tab.advanced"];
+        let order = [QUICK, "look.tab.picture", "DLSS 5", "look.tab.controls", "look.tab.display", "look.tab.advanced", "look.tab.mods"];
         pages.sort_by_key(|p| order.iter().position(|&k| k == p.name).unwrap_or(order.len()));
         tabs = pages;
     }
@@ -1034,6 +1064,12 @@ pub(super) fn found(s: &State) -> Vec<String> {
     results.iter().flat_map(|tab| &tab.sections).flat_map(|section| &section.items).map(|&item| label_of(s, item)).collect()
 }
 
+/// The rows that the menu says wait for a start.
+#[cfg(test)]
+pub(super) fn waiting_now(s: &State) -> Vec<String> {
+    waiting_card(s, &tabs(s), false).map(|card| card.rows).unwrap_or_default()
+}
+
 /// Every row that does nothing here: its page, its name and why.
 #[cfg(test)]
 pub(super) fn dim_rows(s: &State) -> Vec<(String, String, &'static str)> {
@@ -1061,6 +1097,9 @@ fn label_of(s: &State, item: Item) -> String {
         Item::PadFind => t("look.padbind.find.label").to_owned(),
         Item::PadMap => t("look.padmap.label").to_owned(),
         Item::PadBind(i) => pad_button_name(i),
+        Item::Mods(which) => which.label().to_owned(),
+        Item::ModCost => t("look.mods.cost.label").to_owned(),
+        Item::Mod(i) => super::mods::entries(s).get(i).map(super::mods::name).unwrap_or_default(),
         item => action_key(item).map(|key| t(&format!("{key}.label")).to_owned()).unwrap_or_default(),
     }
 }
@@ -1144,6 +1183,9 @@ fn search_for(s: &mut State, words: String) {
 /// Words the player's input method (Chinese, Japanese, Korean) has finished: they go into
 /// the search box. Whether the menu is to be painted again.
 pub(super) fn typed(s: &mut State, text: &str) -> bool {
+    if studio::types(s) {
+        return studio::typed(s, text);
+    }
     if s.menu.look.choosing.is_some() || s.menu.look.ask_reset || super::tools::list_open() {
         return false;
     }
@@ -1210,6 +1252,7 @@ fn tools_item(key: &str) -> Option<Item> {
         "*zip_logs" => Item::ZipLogs,
         // (Else only behind T, Tools, where nobody looks for it and the search does not go.)
         "*benchmark" => Item::Benchmark,
+        "*my_profiles" => Item::MyProfiles,
         _ => return None,
     })
 }
@@ -1226,11 +1269,15 @@ fn tools_action(item: Item) -> Option<&'static str> {
         Item::AutoDetect => "look.auto",
         Item::ZipLogs => "look.zip_logs",
         Item::Benchmark => "look.benchmark",
+        Item::MyProfiles => "look.mine",
         Item::AddPlayer => "look.add_player",
         Item::SwitchPlayer => "look.switch_player",
         Item::Close => "look.close",
         Item::SaveQuit => "look.save_quit",
         Item::SaveNow => "look.save_now",
+        Item::ModAdd => "look.mods.add",
+        Item::ModOpen => "look.mods.open",
+        Item::ModCompare => "look.mods.compare",
         _ => return None,
     })
 }
@@ -1512,11 +1559,25 @@ fn run_action(s: &mut State, item: Item, armed: bool) {
             }
             studio::launch(s, true);
         }
+        Item::MyProfiles => {
+            if s.menu.look.search.take().is_some() {
+                s.menu.look.tab = s.menu.look.search_from;
+            }
+            studio::my_profiles(s);
+        }
         Item::AddPlayer => super::tools::add_player(s),
         Item::SwitchPlayer => super::tools::switch_player(s, None),
         Item::Close => menu::close(s),
         Item::SaveQuit => super::tools::save_and_quit(s),
         Item::SaveNow => super::tools::save_now(s),
+        Item::ModAdd => super::mods::start_add(s),
+        Item::ModOpen => super::mods::open_folder(s),
+        Item::ModCompare if !armed => s.menu.note = Some(t("look.mods.compare.again").to_owned()),
+        Item::ModCompare => {
+            if let Err(why) = super::bench_mods::begin(s) {
+                s.menu.note = Some(why);
+            }
+        }
         _ => {}
     }
     if super::tools::list_open() {
@@ -1661,6 +1722,7 @@ fn t(key: &str) -> &str {
 /// Picks offered for an option row (default `None` first, then selectable choice indices).
 /// XeSS as frame generator is offered only when its files are present and the card has Shader Model 6.4,
 /// unless already saved so the player can see and change it.
+/// Of the render scale's percents the modes, and the one it stands at: the others are on its bar.
 pub(super) fn opt_picks(opt: &super::Opt, xess_ready: bool) -> Vec<super::Pick> {
     (0..=opt.def.choices.len())
         .map(menu::pick)
@@ -1670,6 +1732,9 @@ pub(super) fn opt_picks(opt: &super::Opt, xess_ready: bool) -> Vec<super::Pick> 
                     && opt.def.choices[i].text == "xess"
                     && !xess_ready
                     && opt.wanted != Some(i)
+                    || super::render_scale::is(opt.def)
+                        && !super::render_scale::is_mode(opt.def.choices[i].text)
+                        && opt.wanted != Some(i)
             })
         })
         .collect()
@@ -1717,6 +1782,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Mnk if mnk_fixed().is_none() => Some((2, usize::from(mouse::live_enabled()))),
         Item::Profile => Some((mouse::Profile::ALL.len(), profile_index())),
         Item::PadBind(i) => Some((bindings::ACTIONS.len(), pad_action_index(i))),
+        Item::Mods(which) => Some(super::mods::switch(s, which)).filter(|now| now.fixed.is_none()).map(|now| (2, usize::from(now.on))),
         _ => None,
     }
 }
@@ -1753,6 +1819,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::Mnk => set_mnk(s, to != 0),
         Item::Profile => set_profile(s, to),
         Item::PadBind(i) => set_pad_binding(s, i, to),
+        Item::Mods(which) => super::mods::set(s, which, to != 0),
         Item::PadFind
         | Item::PadMap
         | Item::Restart(_)
@@ -1767,12 +1834,18 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         | Item::AutoDetect
         | Item::ZipLogs
         | Item::Benchmark
+        | Item::MyProfiles
         | Item::AddPlayer
         | Item::SwitchPlayer
         | Item::Close
         | Item::SaveQuit
         | Item::SaveNow
         | Item::Bind(_)
+        | Item::Mod(_)
+        | Item::ModAdd
+        | Item::ModOpen
+        | Item::ModCost
+        | Item::ModCompare
         | Item::ResetControls => {}
     }
 }
@@ -1821,7 +1894,8 @@ pub(super) fn mouse(s: &mut State) -> bool {
         changed = true;
     }
     let point = cursor_on_output();
-    if hover(s, point) {
+    let holds = |s: &State| s.menu.look.moved.is_some_and(|moved| moved.held);
+    if !holds(s) && hover(s, point) {
         changed = true;
     }
     let hit_of = |(at, size): mouse::MenuClick| dmenu::painted_output().and_then(|output| client_to_output(at, size, output)).and_then(dmenu::hit_at);
@@ -1829,8 +1903,45 @@ pub(super) fn mouse(s: &mut State) -> bool {
         click(s, hit);
         changed = true;
     }
+    // The render scale's bar goes with the mouse that holds it, and gives its value when that lets go.
+    if let Some(moved) = s.menu.look.moved.filter(|moved| moved.held) {
+        if !left_button_down() {
+            super::render_scale::give(s);
+            changed = true;
+        } else if let Some(at) = point.and_then(|(x, _)| dmenu::slide_under(x)) {
+            changed |= super::render_scale::drag(s, moved.opt, place_of(at), std::time::Instant::now());
+        }
+    }
     settle_top(s);
     changed
+}
+
+/// A place on a bar from 0 to 1.
+fn place_of(at: u16) -> f32 {
+    f32::from(at) / f32::from(u16::MAX)
+}
+
+/// The render scale's option, if its row is the one picked.
+fn scale_row(s: &State) -> Option<usize> {
+    if s.menu.look.bar.is_some() || super::tools::list_open() {
+        return None;
+    }
+    let tabs = tabs(s);
+    let tab = s.menu.look.tab.min(tabs.len() - 1);
+    let at = s.menu.look.row.get(tab).copied().unwrap_or(0);
+    match rows(&tabs[tab]).get(at) {
+        Some(&Item::Opt(o)) if super::render_scale::is(s.opts[o].def) => Some(o),
+        _ => None,
+    }
+}
+
+/// Why the render scale cannot be changed here: "60 fps" holds it, or a variable of the player's.
+fn scale_held(var: &str) -> String {
+    if crate::panels::f1::base::begin::of_sixty(var) {
+        crate::panels::f1::base::core::i18n::format("look.scale.fps60", &[&crate::panels::f1::base::begin::sixty_ends_at()])
+    } else {
+        crate::panels::f1::base::core::i18n::format("menu.note.fixed_by_env", &[&var])
+    }
 }
 
 /// The one click a menu frame takes: the first of its clicks that lands on something. The
@@ -1855,6 +1966,10 @@ fn row_item(s: &State, row: usize) -> usize {
 fn hover(s: &mut State, point: Option<(u32, u32)>) -> bool {
     if studio::active(s) {return false}
     let hit = point.and_then(dmenu::hit_at);
+    let hit = match hit {
+        Some(dmenu::Hit::Slide { row, .. }) => Some(dmenu::Hit::Row { row, back: false, tag: false }),
+        hit => hit,
+    };
     let tab = match hit {
         Some(dmenu::Hit::Tab(tab)) => Some(tab),
         _ => None,
@@ -1935,7 +2050,13 @@ pub(super) fn settle_top(s: &mut State) -> (usize, usize, usize, usize) {
 
 // Conservative heuristics for a preview, never an automatic change to the user's settings.
 fn suggested_tier(height: u32, budget: u64) -> &'static str {
+    suggested_tier_with(height, budget, super::base::rig::small_picks())
+}
+
+/// `small_picks`: a card of 6 GB (5.1 to 5.4 GB are to be had) is suggested Performance, as the launcher starts it. "medium" is Balanced here.
+fn suggested_tier_with(height: u32, budget: u64, small_picks: bool) -> &'static str {
     match budget >> 30 {
+        5 if small_picks => "low",
         0..=4 => "low",
         5..=7 => "medium",
         12.. if height >= 1440 => "veryhigh",
@@ -1959,6 +2080,9 @@ pub(super) fn click(s: &mut State, hit: dmenu::Hit) {
 fn click_inner(s: &mut State, hit: dmenu::Hit) {
     s.menu.look.shortcut = None;
     if studio::active(s){studio::click(s,hit);return}
+    if !matches!(hit, dmenu::Hit::Slide { .. }) {
+        super::render_scale::give(s);
+    }
     if matches!(hit,dmenu::Hit::More|dmenu::Hit::Optimize) && (super::tools::list_open() || searching(s)) {return}
     if super::tools::list_open() && matches!(hit, dmenu::Hit::Expert | dmenu::Hit::Search | dmenu::Hit::Preset(_) | dmenu::Hit::Optimize) {
         return;
@@ -2032,7 +2156,31 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
             s.menu.look.row[tab] = item;
             s.menu.look.bar = None;
             s.menu.look.choosing = None;
-            act_on(s, if back { LEFT } else { RIGHT });
+            // (Beside its bar a click only picks the render scale's row.)
+            if scale_row(s).is_none() {
+                act_on(s, if back { LEFT } else { RIGHT });
+            }
+        }
+        dmenu::Hit::Slide { row, at } => {
+            let item = row_item(s, row);
+            let tab = s.menu.look.tab;
+            if s.menu.look.row.len() <= tab {
+                s.menu.look.row.resize(tab + 1, 0);
+            }
+            s.menu.look.row[tab] = item;
+            s.menu.look.bar = None;
+            s.menu.look.choosing = None;
+            s.menu.look.ask_reset = false;
+            s.menu.note = None;
+            let Some(o) = scale_row(s) else { return };
+            if let Some(why) = not_ready(s, Item::Opt(o)) {
+                s.menu.note = Some(why.to_owned());
+            } else if let Some(var) = s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+                s.menu.note = Some(scale_held(var));
+            } else {
+                note_recent(Item::Opt(o));
+                super::render_scale::drag(s, o, place_of(at), std::time::Instant::now());
+            }
         }
         // A trigger opens its menu and closes it again; another place acts at once.
         dmenu::Hit::Bar(spot) => {
@@ -2134,6 +2282,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         studio::launch(s,false);
         return
     }
+    // Whatever does not move the render scale's bar finds its value given; its reset takes the place of it.
+    if s.menu.look.moved.is_some() {
+        match scale_row(s) {
+            Some(_) if act & RESET != 0 => s.menu.look.moved = None,
+            Some(_) if act & !(LEFT | RIGHT) == 0 && s.menu.look.choosing.is_none() => {}
+            _ => super::render_scale::give(s),
+        }
+    }
     // A key (or a click) moves the selection: the list follows it again.
     if let Some((.., free)) = s.menu.look.top.as_mut() {
         *free = false;
@@ -2163,6 +2319,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let armed = match subject {
         Some(Item::Restart(key)) => s.menu.note.as_deref() == Some(t(&format!("{key}.again"))),
         Some(Item::ResetControls) => s.menu.note.as_deref() == Some(t("look.reset_controls.again")),
+        Some(Item::ModCompare) => s.menu.note.as_deref() == Some(t("look.mods.compare.again")),
         _ => false,
     };
     s.menu.note = super::tools::take_zip_note().map(str::to_owned);
@@ -2288,9 +2445,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         match list.get(at) {
             // The menu's actions are on the bar, not in a tab's rows; one put there would act
             // as on the bar.
-            Some(&item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
-                if act & CONFIRM != 0 {
+            Some(&item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModOpen | Item::ModCompare)) => {
+                // (A click on a row comes as Right.)
+                if act & CONFIRM != 0 || act & RIGHT != 0 && matches!(item, Item::ModAdd | Item::ModOpen) {
                     run_action(s, item, armed);
+                }
+            }
+            Some(&Item::MyProfiles) => {
+                // (A click on a row comes as Right.)
+                if act & (CONFIRM | RIGHT) != 0 {
+                    run_action(s, Item::MyProfiles, armed);
                 }
             }
             Some(Item::Text) => {
@@ -2323,6 +2487,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = waiting(s, i).map(|n| t(n).to_owned());
             }
             Some(&Item::Start(i)) => {
+                if act & RESET != 0 && super::extra::clear(s, i) {
+                    return;
+                }
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
                 let default = if super::extra::STARTS[i].key == "vehicle_auto_center"
@@ -2416,9 +2583,21 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
+            Some(&Item::Mods(which)) => {
+                let on = act & RESET == 0 && !super::mods::switch(s, which).on;
+                super::mods::set(s, which, on);
+            }
+            Some(Item::ModCost) => {}
+            Some(&Item::Mod(i)) => {
+                if act & (CONFIRM | RIGHT) != 0 {
+                    super::mods::open(s, i);
+                }
+            }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+                Some(var) if super::render_scale::is(s.opts[o].def) => s.menu.note = Some(scale_held(var)),
                 Some(var) => s.menu.note = Some(crate::panels::f1::base::core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
+                None if super::render_scale::is(s.opts[o].def) => super::render_scale::key(s, o, !back, std::time::Instant::now()),
                 None => {
                     let picks = opt_picks(&s.opts[o], crate::render::generate::xess_offered().is_ok());
                     let count = picks.len();
@@ -2441,6 +2620,8 @@ enum Control {
     Switch(bool),
     /// One of a list: the value, its place ("2 / 5") and both arrows.
     Choice,
+    /// A place on a bar.
+    Slider(dmenu::Knob),
 }
 
 /// A line of the list as it is laid out.
@@ -2591,7 +2772,7 @@ fn view(s: &State) -> View {
             n += 1;
             line_items.push((lines.len(), *item));
             let line = match *item {
-                item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow) => {
+                item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModOpen | Item::ModCompare) => {
                     let key = action_key(item).unwrap_or_default();
                     Line::Row {
                         label: t(&format!("{key}.label")).to_owned(),
@@ -2602,6 +2783,14 @@ fn view(s: &State) -> View {
                         pending: false,
                     }
                 }
+                Item::MyProfiles => Line::Row {
+                    label: t("look.mine.label").to_owned(),
+                    value: t("look.keybinds.value").to_owned(),
+                    values: vec![t("look.keybinds.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     let pending = on != crate::panels::f1::base::vehicle::keyboard_driving();
@@ -2691,6 +2880,36 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Mods(which) => {
+                    let now = super::mods::switch(s, which);
+                    let pending = super::mods::waits(s, which);
+                    pending_any |= pending;
+                    Line::Row {
+                        label: which.label().to_owned(),
+                        value: t(if now.on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(now.on),
+                        dim: now.fixed.is_some(),
+                        pending,
+                    }
+                }
+                Item::ModCost => {
+                    let value = super::bench_mods::cost_value();
+                    Line::Row { label: label_of(s, *item), values: vec![value.clone()], value, control: Control::Choice, dim: false, pending: false }
+                }
+                Item::Mod(i) => {
+                    let entries = super::mods::entries(s);
+                    let entry = entries.get(i);
+                    let value = entry.map(super::mods::state).unwrap_or_default().to_owned();
+                    Line::Row {
+                        label: entry.map(super::mods::name).unwrap_or_default(),
+                        values: vec![value.clone()],
+                        value,
+                        control: Control::Choice,
+                        dim: entry.is_none_or(|entry| !entry.on),
+                        pending: false,
+                    }
+                }
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -2713,13 +2932,15 @@ fn view(s: &State) -> View {
                     let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::picture::value_name(o.key, v.0, v.1)).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
+                    let pending = super::extra::waits(s, i);
+                    pending_any |= pending;
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
                         value: if o.key == "sensitivity" { format!("{:.2}", mouse::look_sensitivity()) } else { values[at].clone() },
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed || waiting(s, i).is_some(),
-                        pending: false,
+                        pending,
                     }
                 }
                 Item::See => Line::Row {
@@ -2744,9 +2965,28 @@ fn view(s: &State) -> View {
                         pending,
                     }
                 }
+                Item::Opt(o) if super::render_scale::is(s.opts[o].def) => {
+                    use super::render_scale as scale;
+                    let opt = &s.opts[o];
+                    let part = scale::shown_part(s, o);
+                    let mut value = scale::words(part, scale::by_dlss(s));
+                    if opt.wanted.is_none() && opt.env.is_none() && s.menu.look.moved.is_none() {
+                        value = format!("{} ({value})", t("menu.value.default"));
+                    }
+                    let [w, h] = scale_size(s, part);
+                    let value = format!("{value} · {w} × {h}");
+                    Line::Row {
+                        label: menu::setting_label(opt.def).to_owned(),
+                        values: vec![value.clone()],
+                        value,
+                        control: Control::Slider(scale::knob(part, scale::end_now(s).0)),
+                        dim: opt.env.is_some() || unused(s, opt),
+                        pending: false,
+                    }
+                }
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
-                    let label = if !s.menu.look.expert && opt.def.key=="upscaler_mode" {"Upscaling quality".into()} else {menu::setting_label(opt.def).to_owned()};
+                    let label = menu::setting_label(opt.def).to_owned();
                     match &opt.env {
                         Some((text, _)) => Line::Row {
                             label,
@@ -2812,10 +3052,11 @@ fn view(s: &State) -> View {
             Vec::new(),
             Vec::new(),
         ),
-        Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
+        Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModOpen)) => {
             let key = tools_action(item).unwrap_or_default();
             (t(&format!("{key}.label")).to_owned(), t(&format!("{key}.about")).to_owned(), Vec::new(), Vec::new())
         }
+        Some(Item::MyProfiles) => (t("look.mine.title").to_owned(), t("look.mine.about").to_owned(), Vec::new(), Vec::new()),
         Some(Item::KeyboardDriving) => (
             t("controls.keyboard_driving.label").to_owned(),
             t("controls.about.keyboard_driving").to_owned(),
@@ -2886,6 +3127,22 @@ fn view(s: &State) -> View {
                 notes,
             )
         }
+        Some(&Item::Mods(which)) => {
+            let on = super::mods::switch(s, which).on;
+            (
+                which.label().to_owned(),
+                which.about().to_owned(),
+                vec![(t("menu.choice.off").to_owned(), !on), (t("menu.choice.on").to_owned(), on)],
+                super::mods::notes(s, which),
+            )
+        }
+        Some(&item @ Item::ModCost) => (label_of(s, item), super::bench_mods::cost_about(), Vec::new(), Vec::new()),
+        Some(&item @ Item::ModCompare) => (label_of(s, item), t("look.mods.compare.about").to_owned(), Vec::new(), super::bench_mods::compare_notes()),
+        Some(&Item::Mod(i)) => {
+            let entries = super::mods::entries(s);
+            let entry = entries.get(i);
+            (entry.map(super::mods::name).unwrap_or_default(), entry.map(super::mods::about).unwrap_or_default().to_owned(), Vec::new(), Vec::new())
+        }
         Some(&Item::Bind(i)) => {
             let mut notes = vec![t("look.bind.saved").to_owned()];
             if let Some(other) = mouse::shares_with(mouse::CONTROLS[i].key) {
@@ -2915,29 +3172,14 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::shown(s, i);
-            let mut notes = if super::picture::live(o.key) || matches!(
-                o.key,
-                "display_mode"
-                    | "fps_line"
-                    | "what_limits_fps"
-                    | "map_key_speed"
-                    | "perf_overlay"
-                    | "lt_strength" | "rt_strength" | "strength_step"
-                    | "sensitivity" | "invert_y" | "vehicle_auto_center" | "gas_rise" | "wheel_invert" | "lmb_melee"
-                    | "mouse_linear_look"
-            ) || o.key.starts_with("panel_")
-                || o.key.starts_with("stats_")
-                || o.key.starts_with("vibration_")
-                || o.key == "trigger_vibration_strength"
-                || super::lighting::live(o.key)
-                || super::lighting::locked(o.key)
-                || (o.key == "ds_haptics" && crate::panels::f1::base::modules::gameinput::dualsense_haptics_live())
-                || super::extra::live_row(o.key)
-                || xiaohu_native_input::dualsense::is(o.key)
-            {
-                Vec::new()
-            } else {
-                vec![t("look.console.next").to_owned()]
+            let mut notes = match super::extra::this_run(s, i) {
+                Some(was) => {
+                    let (value, name) = o.values[was];
+                    let now = crate::panels::f1::base::core::i18n::format("menu.status.this_run", &[&super::picture::value_name(o.key, value, name)]);
+                    vec![format!("{}\t{now}", t("look.console.next"))]
+                }
+                None if super::extra::from_next_start(o.key) => vec![t("look.console.next").to_owned()],
+                None => Vec::new(),
             };
             if super::extra::follows_controller(i) {
                 notes.push(t("look.start.follows_controller").to_owned());
@@ -2981,6 +3223,9 @@ fn view(s: &State) -> View {
             }
             if let Some(note) = waiting(s, i) {
                 notes = vec![t(note).to_owned()];
+            }
+            if o.key == "fps60" {
+                notes.extend(super::base::sixty::note());
             }
             if o.key == "ray_tracing" && crate::render::rays_are_on_trial() {
                 notes.push(t("look.start.ray_tracing.experimental").to_owned());
@@ -3041,14 +3286,30 @@ fn view(s: &State) -> View {
             if opt.def.key == "upscaler" {
                 notes.push("Select DLSS and use the DLSS 5 tab for optional neural rendering.".to_owned());
             }
-            if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
+            let scale = super::render_scale::is(opt.def);
+            if scale {
+                // The size that is drawn, and why the bar ends where it does.
+                let part = super::render_scale::shown_part(s, o);
+                let ((w, h), [a, b]) = (output_size(s), scale_size(s, part));
+                notes.push(crate::panels::f1::base::core::i18n::format("look.scale.size", &[&a, &b, &w, &h]));
+                if let (end, Some(why)) = super::render_scale::end_now(s)
+                    && (opt.env.is_none() || super::render_scale::percent(part) <= end)
+                {
+                    notes.push(crate::panels::f1::base::core::i18n::format(why, &[&end]));
+                }
+                if opt.env.is_none() {
+                    notes.push(format!("\t{}", t("look.scale.hint")));
+                }
+            } else if opt.def.key == "scaling_mode" {
                 let (w, h) = output_size(s);
                 notes.push(crate::panels::f1::base::core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
-                if unused(s, opt) {
-                    notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
-                }
+            }
+            if unused(s, opt) {
+                notes.push(t(if scale { "look.res.needs_upscaler" } else { "look.res.unused_upscaler" }).to_owned());
             }
             match (&opt.env, opt.def.env) {
+                // (Said above, with its why.)
+                (Some(_), Some(var)) if scale && crate::panels::f1::base::begin::of_sixty(var) => {}
                 (Some((text, _)), Some(var)) => notes.push(crate::panels::f1::base::core::i18n::format("menu.effect.env", &[&var, text])),
                 _ => {
                     let when = opt.when(s.live);
@@ -3184,6 +3445,9 @@ fn view(s: &State) -> View {
             Item::Console | Item::PadMap | Item::PadFind | Item::PadBind(_) => MenuIcon::Gamepad,
             Item::Mnk | Item::Profile | Item::Bind(_) | Item::KeyboardDriving => MenuIcon::Keyboard,
             Item::See | Item::Text => MenuIcon::Layers,
+            Item::MyProfiles => MenuIcon::StarGear,
+            Item::Mods(_) | Item::Mod(_) => MenuIcon::Cube,
+            Item::ModCost | Item::ModCompare => MenuIcon::Gauge,
             item => action_key(item).map_or(MenuIcon::StarGear, icons::of),
         };
     }
@@ -3371,6 +3635,9 @@ fn waiting_card(s: &State, tabs: &[Tab], chinese: bool) -> Option<dmenu::Waiting
             Item::Console => {
                 !menu::console_fixed() && menu::series_s(s) != (crate::panels::f1::base::console::current() == crate::panels::f1::base::console::Console::SeriesS)
             }
+            Item::Start(i) => super::extra::waits(s, i),
+            Item::KeyboardDriving => mouse::keyboard_driving_wanted() != crate::panels::f1::base::vehicle::keyboard_driving(),
+            Item::Mods(which) => super::mods::waits(s, which),
             _ => false,
         };
         if pending {
@@ -3400,7 +3667,7 @@ fn value_of(opt: &super::Opt) -> Option<f64> {
 }
 
 /// The output size chosen (at the next start), else the one that fills the screen, else the console's default.
-fn output_size(s: &State) -> (u32, u32) {
+pub(super) fn output_size(s: &State) -> (u32, u32) {
     match (opt_of(s, "resolution").and_then(value_of), crate::settings::output()) {
         (Some(v), _) => crate::panels::f1::base::game::settings::size_of(v),
         (None, Some(fills)) => fills,
@@ -3432,6 +3699,12 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
     }
 }
 
+/// The size the engine draws at this part of the width.
+fn scale_size(s: &State, part: f64) -> [u32; 2] {
+    let (w, h) = output_size(s);
+    crate::render::upscaler::size_of_part([w, h], part)
+}
+
 /// The render size of a value of the render scale or of the upscaler's mode,
 /// after its name: "2/3 · 1280 × 720".
 fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> String {
@@ -3449,12 +3722,8 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
             })
         }
         "upscaler_mode" => {
-            let r = match &opt.env {
-                Some((_, v)) => *v,
-                None => pick.map_or(crate::render::upscaler::part_unsaid(), |i| opt.def.choices[i].value),
-            };
-            let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
-            Some((side(w), side(h)))
+            let [a, b] = scale_size(s, super::render_scale::part(opt, pick));
+            Some((a, b))
         }
         _ => None,
     };
@@ -3523,7 +3792,7 @@ fn xiaohu_native_view(v: &View) -> dmenu::MenuView {
             Line::Row { label, value, values, control, dim, pending } => {
                 let toggle = match control {
                     Control::Switch(on) => Some(*on),
-                    Control::Choice => None,
+                    Control::Choice | Control::Slider(_) => None,
                 };
                 let tone = match toggle {
                     Some(true) => dmenu::Tone::On,
@@ -3537,7 +3806,10 @@ fn xiaohu_native_view(v: &View) -> dmenu::MenuView {
                     .flatten();
                 let (label, value) = (label.clone(), value.clone());
                 let tags = v.tags.get(n).cloned().unwrap_or_default();
-                let kind = v.kinds.get(n).copied().unwrap_or_default();
+                let kind = match control {
+                    Control::Slider(knob) => dmenu::RowKind::Slider(*knob),
+                    _ => v.kinds.get(n).copied().unwrap_or_default(),
+                };
                 let icon = v.icons.get(n).copied().unwrap_or(MenuIcon::StarGear);
                 dmenu::MenuRow::Setting { label, value, tone, toggle, place, pending: *pending, dim: *dim, tags, kind, icon }
             }
@@ -3633,7 +3905,17 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
 #[cfg(test)]
 mod memory_tests {
-    use super::memory_full;
+    use super::{memory_full, suggested_tier_with};
+
+    #[test]
+    fn a_card_of_6_gb_is_suggested_what_it_starts_with() {
+        let of = |mib: u64, small_picks: bool| suggested_tier_with(1080, mib << 20, small_picks);
+        assert_eq!([5_230, 5_380].map(|mib| of(mib, true)), ["low"; 2]);
+        assert_eq!([5_230, 5_380].map(|mib| of(mib, false)), ["medium"; 2]);
+        for mib in [3_300, 6_760, 7_075, 7_250, 11_000, 15_000] {
+            assert_eq!(of(mib, true), of(mib, false), "{mib}");
+        }
+    }
 
     #[test]
     fn what_stays_for_later_does_not_fill_the_card() {

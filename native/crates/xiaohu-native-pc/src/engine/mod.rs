@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 
 use xiaohu_native_game::hooks::{Function, Hooks};
 
+mod aim_range;
 mod bare_vehicle;
 mod bedside;
 mod body_detail;
@@ -46,6 +47,7 @@ mod save_wait;
 mod shared_shader;
 mod small;
 mod stale_job;
+pub(crate) mod sun_form;
 mod tables;
 mod textures;
 pub mod threads;
@@ -54,6 +56,7 @@ pub(crate) mod title_ends;
 mod uploads;
 pub mod view_angle;
 mod wait_events;
+pub(crate) mod water_rest;
 mod weather;
 mod weathers;
 pub mod wide_interface;
@@ -154,6 +157,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         one_shot::install(base);
         console_only::install(base);
         body_detail::install(base);
+        water_rest::install(base);
+        sun_form::install(base);
+        aim_range::install(base);
     }
     cutscene_bars::install(base);
     // SAFETY: by contract.

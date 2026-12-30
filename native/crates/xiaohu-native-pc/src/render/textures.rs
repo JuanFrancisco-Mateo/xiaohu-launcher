@@ -6,7 +6,7 @@
 //! that; until then the views of it show nothing (`views.rs`). Between lists every one of them lies in the layout COMMON: shaders read it and copies take it
 //! there without a barrier, on any queue (`barriers.rs` moves it out and home within a list).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
@@ -21,6 +21,7 @@ use windows::core::{HSTRING, Interface};
 
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
+use super::layouts::Near;
 use super::resources::{self, Name, What};
 use super::{sizes, stale};
 use super::space::{Space, Wants};
@@ -40,6 +41,9 @@ const MANY: u64 = 64;
 const WAITING: u64 = 256 << 20;
 /// With less than this free the card is short ([`super::card::short`] says the same), and dead ones give their memory back ([`frees_dead`]).
 const ENOUGH: u64 = 768 << 20;
+/// Where the budgets of what is streamed follow the room on the card ([`crate::system::budgets_follow`]): with less than this before it is near its limit
+/// the dead go. The budgets grow no more with less than 128 MiB there, and are cut below nought: so the dead go before that costs detail of textures.
+const BEFORE_DETAIL: i64 = 192 << 20;
 /// So many of them go at once at the most, and so much once this has come together; then these frames nothing more goes. (All slots there are have to be looked
 /// through for their views each time.)
 const DEAD_AT_ONCE: usize = 16;
@@ -237,8 +241,8 @@ pub(crate) struct Tex {
     /// Its flags on the card.
     pub(crate) flags: u32,
     pub(crate) planes: u32,
-    /// Targets and depth textures rest in `DIRECT_QUEUE_COMMON` when on one queue.
-    pub(crate) near: bool,
+    /// Whether it has the direct queue's own layouts.
+    pub(crate) near: Near,
     /// The card has no depth texture that shaders write. They write these of the same texels, one for each plane, which lie at home as well;
     /// the copies there and back are made where the engine says who comes next (`layouts.rs`).
     /// They are made with it, or where the engine first says that shaders write it ([`Textures::twin`]). Set and none: it has none, or they were refused.
@@ -300,6 +304,8 @@ enum Dead {
     None,
     /// Those another was written over in the engine's memory ([`stale::written_over`]): on the console nothing of them is left.
     WrittenOver,
+    /// Those of which no page is left ([`stale::buried`]), and nothing else.
+    Buried,
     /// Whatever [`stale::over_with`] says. A picture of the frame's size may still be read by somebody who has not written it (and a whole set of them comes back
     /// at once, some hundred MiB in one frame): this is for measuring, and not for players.
     All,
@@ -316,12 +322,62 @@ fn frees_dead() -> Dead {
     static WHICH: OnceLock<Dead> = OnceLock::new();
     *WHICH.get_or_init(|| {
         let said = std::env::var(FREE_DEAD).ok();
-        let which = dead_of(said.as_deref()).unwrap_or_else(|| if xiaohu_native_core::switch::on(FREE_DEAD) { Dead::WrittenOver } else { Dead::None });
+        let which = dead_of(said.as_deref()).unwrap_or_else(|| match super::limit::in_set(FREE_DEAD) {
+            true => Dead::WrittenOver,
+            false if by_pages() => Dead::Buried,
+            false => Dead::None,
+        });
         if which != Dead::None {
-            tracing::info!("PC renderer: dead targets give their memory back when the card is short: {which:?}, after {} idle frames", dead_after());
+            let pages = if by_pages() { format!("; those none of whose pages is left after {} ({BY_PAGES}: {:?})", buried_after(), pages_mode()) } else { String::new() };
+            tracing::info!("PC renderer: dead targets give their memory back when the card is short: {which:?}, after {} idle frames{pages}", dead_after());
         }
         which
     })
+}
+
+const BY_PAGES: &str = "XIAOHU_NATIVE_DEAD_BY_PAGES";
+
+/// `XIAOHU_NATIVE_DEAD_BY_PAGES=1` (off by itself until a run has shown it): the pages of the engine's pool say who else is dead, beside what
+/// `XIAOHU_NATIVE_FREE_DEAD_TARGETS` says, or alone. `=always`: the dead ones go on a card with room as well. `=watch`: none of these goes. The log says which
+/// would, and whether anybody reads one after that ([`Textures::read_late`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pages {
+    Off,
+    Watch,
+    Short,
+    Always,
+}
+
+fn pages_mode() -> Pages {
+    static MODE: OnceLock<Pages> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let word = pages_of_word(std::env::var(BY_PAGES).ok().as_deref());
+        word.unwrap_or_else(|| if xiaohu_native_core::switch::on(BY_PAGES) { Pages::Short } else { Pages::Off })
+    })
+}
+
+/// The two words that are more than on or off.
+fn pages_of_word(said: Option<&str>) -> Option<Pages> {
+    let said = said?.trim();
+    [("watch", Pages::Watch), ("always", Pages::Always)].into_iter().find(|(word, _)| said.eq_ignore_ascii_case(word)).map(|(_, mode)| mode)
+}
+
+pub(super) fn by_pages() -> bool {
+    pages_mode() != Pages::Off
+}
+
+fn always() -> bool {
+    pages_mode() == Pages::Always
+}
+
+fn watches() -> bool {
+    pages_mode() == Pages::Watch
+}
+
+/// For so many frames nobody wrote one none of whose pages is left. (Nothing can be read out of it any more: this is only so that nothing comes and goes all the time.)
+fn buried_after() -> u32 {
+    const LEAST: u32 = 600;
+    if dead_after() == stale::OLD { LEAST } else { dead_after() }
 }
 
 /// Whether any may go. (Tests let them go themselves.)
@@ -349,6 +405,15 @@ fn wants_dead(memory: Option<[u64; 2]>, strayed: u64, going: u64, short: bool, l
     }
 }
 
+/// Whether dead ones are to go before textures lose detail. `left`: what the card has until it is near its limit ([`super::card_memory_left`]); nothing where
+/// no budget hangs on it. `going`: as in [`wants_dead`].
+///
+/// (That limit is a tenth of the card, more than [`ENOUGH`] from 7,680 MiB on. A card of 10 GB would cut its textures first, and as that keeps the room free,
+/// the dead would never go.)
+fn before_detail(left: Option<i64>, going: u64) -> bool {
+    left.is_some_and(|left| left.saturating_add(i64::try_from(going).unwrap_or(i64::MAX)) < BEFORE_DETAIL)
+}
+
 /// What shaders write in place of each plane of a depth texture, and the memory of the card's behind that.
 type Twins = ([Option<ID3D12Resource>; 2], u64);
 
@@ -367,6 +432,7 @@ impl Tex {
     pub(super) fn touch(&self) {
         if self.used.again() {
             stale::count(&self.memory(), false);
+            stale::used_again(self.all_bytes());
         }
     }
 
@@ -376,8 +442,14 @@ impl Tex {
     }
 
     /// Nobody wrote it for so long that it may be a dead one.
+    #[cfg(test)]
     fn idle(&self, now: u32) -> bool {
-        let after = if self.came_back.load(Relaxed) { dead_after().saturating_mul(4) } else { dead_after() };
+        self.idle_for(now, dead_after())
+    }
+
+    /// Nobody wrote it for `after` frames, or, if it came back once, for four times as many.
+    fn idle_for(&self, now: u32, after: u32) -> bool {
+        let after = if self.came_back.load(Relaxed) { after.saturating_mul(4) } else { after };
         now.saturating_sub(self.used.last()) >= after
     }
 
@@ -632,7 +704,8 @@ struct Cards {
     /// Of [`STAND_INS`]: whether the other one is needed.
     stand_in: [bool; 3],
     device: ID3D12Device10,
-    one_queue: bool,
+    /// Which textures get the direct queue's own layouts.
+    near: Near,
 }
 
 /// A texture that was given up: in which frame, and whether it was to go before that has passed, but somebody had it.
@@ -720,8 +793,8 @@ pub(crate) struct Textures {
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
-    /// The dead ones that may go, the largest first: object and number.
-    dead: Mutex<VecDeque<(usize, u32)>>,
+    /// The dead ones that may go, the largest first: object, number, and after how many idle frames.
+    dead: Mutex<VecDeque<(usize, u32, u32)>>,
     /// Bytes of those that went and still wait for lists.
     going: AtomicU64,
     /// Held while dead ones are taken out of the books and their views away, and while a new one is entered: so whoever makes one anew and tells its slots
@@ -729,6 +802,8 @@ pub(crate) struct Textures {
     leaving: Mutex<()>,
     /// Objects whose texture went as a dead one.
     went_dead: Mutex<HashSet<usize>>,
+    /// With `XIAOHU_NATIVE_DEAD_BY_PAGES=watch`: the objects whose texture would go, its number, and when it was last written.
+    watched: Mutex<HashMap<usize, (u32, u32)>>,
 }
 
 #[derive(Default)]
@@ -761,6 +836,8 @@ pub(crate) struct Counts {
     /// Dead ones ([`Textures::dead_go`]): how many could go when that was last looked at, and their bytes; how many went, their bytes, at how many times, and the
     /// longest that took; how many were made anew, their bytes, and the longest that took (microseconds).
     dead: [AtomicU64; 9],
+    /// Those none of whose pages was left when that was last looked at, and their bytes; how often one was read after that ([`Textures::read_late`]).
+    buried: [AtomicU64; 3],
     /// Bytes made and given up until the frame before.
     before: [AtomicU64; 2],
 }
@@ -775,7 +852,7 @@ impl Textures {
             r.is_err() || s.Support1.0 & both != both
         });
         Ok(Textures {
-            cards: Cards { stand_in, device: device.cast().map_err(err("the device is no ID3D12Device10"))?, one_queue: false },
+            cards: Cards { stand_in, device: device.cast().map_err(err("the device is no ID3D12Device10"))?, near: Near::No },
             by_object: RwLock::default(),
             targets: RwLock::default(),
             copied: RwLock::default(),
@@ -798,6 +875,7 @@ impl Textures {
             going: AtomicU64::new(0),
             leaving: Mutex::default(),
             went_dead: Mutex::default(),
+            watched: Mutex::default(),
         })
     }
 
@@ -972,8 +1050,8 @@ impl Textures {
     /// The same without what shaders write in its place ([`Tex::lacks_twins`]), for one the engine clears to `clear` ([`resources::cleared_to`]).
     fn make_for(&self, title: Shape, clear: Option<[u32; 5]>) -> Result<Tex, String> {
         let (format, mut casts, flags) = self.plan(&title);
-        let near = self.cards.one_queue && flags & (TARGET | DEPTH) != 0;
-        let home = if near { D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON } else { D3D12_BARRIER_LAYOUT_COMMON };
+        let near = self.cards.near.of(flags);
+        let home = near.home();
         let desc = |format: u32, flags: u32| D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION(title.dimension as i32),
             Width: title.width,
@@ -1050,9 +1128,9 @@ impl Textures {
         Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, near, twins_shown: AtomicBool::new(twins.get().is_some()), twins_refused: AtomicU64::new(0), twins, bytes: all, beside: AtomicU64::new(0), in_place: None, laid: 0, used: stale::Used::now(), dead: AtomicBool::new(false), came_back: AtomicBool::new(false) })
     }
 
-    /// Targets and depth textures rest in `DIRECT_QUEUE_COMMON` (`Tex::near`) when on one queue.
-    pub(super) fn on_one_queue(mut self, on: bool) -> Self {
-        self.cards.one_queue = on;
+    /// The title has one queue: these textures get that queue's own layouts ([`Tex::near`]).
+    pub(super) fn on_one_queue(mut self, near: Near) -> Self {
+        self.cards.near = near;
         self
     }
 
@@ -1434,6 +1512,7 @@ impl Textures {
         };
         if counted_least {
             stale::count(&t.memory(), false);
+            stale::used_again(t.all_bytes());
         }
         Some(t)
     }
@@ -1487,24 +1566,110 @@ impl Textures {
 
     /// Notes which dead ones may go when the card is short. `lies`: where each of `all` lies; `over`: what [`stale::over_with`] says of it.
     fn note_dead(&self, which: Dead, all: &[(usize, Arc<Tex>)], lies: &[stale::Lies], over: &[bool], now: u32) {
-        let may = |n: usize| {
-            let (object, t) = &all[n];
-            // (What the processor reads in place, and what was a texture of the files', is somebody's still.)
-            *object >= 0x1_0000 && t.title.drawn() && t.in_place.is_none() && t.idle(now) && (which == Dead::All && over[n] || stale::written_over(&lies[n], lies))
+        // (What the processor reads in place, and what was a texture of the files', is somebody's still.)
+        let theirs = |n: usize| all[n].0 >= 0x1_0000 && all[n].1.title.drawn() && all[n].1.in_place.is_none();
+        let old = |n: usize| all[n].1.idle_for(now, dead_after()) && (which == Dead::All && over[n] || which != Dead::Buried && stale::written_over(&lies[n], lies));
+        let buried = if by_pages() { self.buried(all, lies, now, |n| theirs(n) && all[n].1.idle_for(now, buried_after())) } else { Vec::new() };
+        // (After how many frames: whoever lets them go looks at that once more.)
+        let after = |n: usize| {
+            if !theirs(n) {
+                None
+            } else if buried.get(n) == Some(&true) {
+                Some(buried_after())
+            } else {
+                old(n).then(dead_after)
+            }
         };
-        let mut these: Vec<(u64, usize, u32)> = (0..all.len()).filter(|&n| may(n)).map(|n| (all[n].1.all_bytes(), all[n].0, all[n].1.id)).collect();
+        let mut these: Vec<(u64, usize, u32, u32)> = (0..all.len()).filter_map(|n| Some((all[n].1.all_bytes(), all[n].0, all[n].1.id, after(n)?))).collect();
         these.sort_unstable_by_key(|&(bytes, ..)| std::cmp::Reverse(bytes));
         self.counts.dead[0].store(these.len() as u64, Relaxed);
         self.counts.dead[1].store(these.iter().map(|t| t.0).sum(), Relaxed);
-        *self.dead.lock().unwrap_or_else(|e| e.into_inner()) = these.into_iter().map(|(_, object, id)| (object, id)).collect();
+        *self.dead.lock().unwrap_or_else(|e| e.into_inner()) = these.into_iter().map(|(_, object, id, after)| (object, id, after)).collect();
+    }
+
+    /// Which of `all` have no page left ([`stale::buried`]) and `may` go. (The pages of all targets are looked up for it: so only while memory is wanted and there is some to win.)
+    /// While a menu stands before the world the world's are none of them, though the menu was written over them: neither do they go, nor does `=watch` name them.
+    fn buried(&self, all: &[(usize, Arc<Tex>)], lies: &[stale::Lies], now: u32, may: impl Fn(usize) -> bool) -> Vec<bool> {
+        const WORTH: u64 = 1 << 20;
+        /// It is said again when it is so much more or less, and so many times at the most.
+        const NEWS: u64 = 16 << 20;
+        const TIMES: u32 = 60;
+        let could: Vec<bool> = (0..all.len()).map(|n| all[n].1.all_bytes() >= WORTH && may(n)).collect();
+        if !could.contains(&true) || !(watches() || self.wants_dead_now()) {
+            return Vec::new();
+        }
+        let began = Instant::now();
+        let mut found = stale::buried(lies, crate::system::memory::pool_moved_in(), |l| crate::system::memory::pool_pages_of(l.at, l.bytes));
+        found.iter_mut().zip(&could).for_each(|(found, could)| *found &= could);
+        let wait = stale::leave_waiting(&mut found, lies, Self::stood_still(all, now));
+        let these = || all.iter().zip(&found).filter(|(_, found)| **found).map(|((object, t), _)| (*object, t));
+        self.counts.buried[0].store(these().count() as u64, Relaxed);
+        self.counts.buried[1].store(these().map(|(_, t)| t.all_bytes()).sum(), Relaxed);
+        if watches() {
+            *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = these().map(|(object, t)| (object, (t.id, t.used.last()))).collect();
+        }
+        static SAID: Mutex<([u64; 2], u32)> = Mutex::new(([0; 2], 0));
+        let bytes = [these().map(|(_, t)| t.all_bytes()).sum::<u64>(), wait.iter().map(|&n| all[n].1.all_bytes()).sum()];
+        let news = {
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            let is = said.1 < TIMES && (bytes[0].abs_diff(said.0[0]) >= NEWS || bytes[1].abs_diff(said.0[1]) >= NEWS);
+            if is {
+                *said = (bytes, said.1 + 1);
+            }
+            is
+        };
+        if news {
+            let them: Vec<&Arc<Tex>> = these().map(|(_, t)| t).collect();
+            let named = |t: &&Arc<Tex>| format!("{}x{}x{} f{} {}", t.title.width, t.title.height, t.title.depth, t.title.format, t.all_bytes() >> 20);
+            tracing::info!(
+                "PC renderer: of {} old targets with {} MiB no page is left in the engine's pool ({}); {} more with {} MiB wait for the world to go on; frame {now}, looked for in {} us",
+                them.len(),
+                bytes[0] >> 20,
+                them.iter().take(12).map(named).collect::<Vec<_>>().join(", "),
+                wait.len(),
+                bytes[1] >> 20,
+                began.elapsed().as_micros()
+            );
+        }
+        // (Whoever only watches has none go.)
+        if watches() { Vec::new() } else { found }
+    }
+
+    /// Somebody is about to read the texture of `object`: a copy out of it, or shaders, as the engine says with a barrier. If it went as a dead one, or would have
+    /// gone, and nobody wrote it since, the rule was wrong about it: the console has something there. (What reads through the large table without a word of the
+    /// engine's is not seen here.)
+    pub(super) fn read_late(&self, object: usize, how: &str) {
+        if !by_pages() {
+            return;
+        }
+        let noted = if watches() { self.watched.lock().unwrap_or_else(|e| e.into_inner()).get(&object).copied() } else { None };
+        let still = noted.is_some_and(|(id, last)| self.get(object).is_some_and(|t| t.id == id && t.used.last() == last));
+        if !still && !self.went_dead.lock().unwrap_or_else(|e| e.into_inner()).contains(&object) {
+            return;
+        }
+        if self.counts.buried[2].fetch_add(1, Relaxed) < 24 {
+            let what = match resources::what(object) {
+                Some(What::Texture { desc, .. }) => format!("{:?}", Shape::of(&desc)),
+                _ => "of no shape".into(),
+            };
+            tracing::warn!("PC renderer: a dead target is read by {how}, and nobody wrote it since: {what} ({BY_PAGES})");
+        }
+    }
+
+    fn wants_dead_now(&self) -> bool {
+        if always() {
+            return true;
+        }
+        let going = self.going.load(Relaxed);
+        wants_dead(super::card::memory_used(), super::strayed::bytes(), going, super::card::short(), super::promise::is_low())
+            || crate::system::budgets_follow() && before_detail(super::card_memory_left().map(|(left, _)| left), going)
     }
 
     fn dead_go_if_wanted(&self, unseen: impl FnOnce(&HashSet<u32>)) {
         if self.dead.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             return;
         }
-        let going = self.going.load(Relaxed);
-        if wants_dead(super::card::memory_used(), super::strayed::bytes(), going, super::card::short(), super::promise::is_low()) {
+        if self.wants_dead_now() {
             self.dead_go(stale::now(), unseen);
         }
     }
@@ -1525,8 +1690,8 @@ impl Textures {
             let mut dead = self.dead.lock().unwrap_or_else(|e| e.into_inner());
             let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
             while these.len() < DEAD_AT_ONCE && bytes < DEAD_BYTES {
-                let Some((object, id)) = dead.pop_front() else { break };
-                if all.get(&object).is_some_and(|t| t.id == id && t.idle(now))
+                let Some((object, id, after)) = dead.pop_front() else { break };
+                if all.get(&object).is_some_and(|t| t.id == id && t.idle_for(now, after))
                     && let Some(t) = all.remove(&object)
                 {
                     t.dead.store(true, Release);
@@ -1559,7 +1724,7 @@ impl Textures {
     #[cfg(test)]
     pub(super) fn dead_goes_now(&self, object: usize, unseen: impl FnOnce(&HashSet<u32>)) -> bool {
         let Some(t) = self.get(object) else { return false };
-        *self.dead.lock().unwrap() = VecDeque::from([(object, t.id)]);
+        *self.dead.lock().unwrap() = VecDeque::from([(object, t.id, dead_after())]);
         self.dead_go(t.used.last() + dead_after(), unseen).0 == 1
     }
 
@@ -1575,7 +1740,15 @@ impl Textures {
             longest as f64 / 1000.0,
             again >> 20,
             making as f64 / 1000.0,
-        )
+        ) + &self.buried_line()
+    }
+
+    fn buried_line(&self) -> String {
+        if !by_pages() {
+            return String::new();
+        }
+        let [n, bytes, read] = self.counts.buried.each_ref().map(|n| n.load(Relaxed));
+        format!("; by their pages {n} with {} MiB had nothing left when that was last looked at, and {read} times a dead one was read", bytes >> 20)
     }
 
     /// What is no part of the picture any more counts least when the card is full ([`stale`]).
@@ -1598,6 +1771,7 @@ impl Textures {
         });
         if frees_dead() != Dead::None {
             self.note_dead(frees_dead(), &all, &lies, &over, now);
+            self.leave_the_worlds(&all, now);
         }
         if !frees_the_old() || !(super::card::short() || super::promise::is_low()) {
             return;
@@ -1613,6 +1787,28 @@ impl Textures {
         if bytes > 0 {
             self.counts.old.fetch_add(bytes, Relaxed);
             tracing::info!("PC renderer: {} MiB of textures nobody wrote for long and nobody shows went, for there is little memory left", bytes >> 20);
+        }
+    }
+
+    /// Since which frame the world stands still ([`stale::stood_still`]), if it does.
+    fn stood_still(all: &[(usize, Arc<Tex>)], now: u32) -> Option<u32> {
+        stale::stood_still(all.iter().filter(|(_, t)| t.title.drawn()).map(|(_, t)| t.used.last()).collect(), now)
+    }
+
+    /// While a menu stands before the world, none of the world's pictures goes as a dead one ([`Self::note_dead`]), though the menu was written over them: all of
+    /// them would have to be made anew in the frame in which it closes.
+    fn leave_the_worlds(&self, all: &[(usize, Arc<Tex>)], now: u32) {
+        let Some(stop) = Self::stood_still(all, now) else { return };
+        let its: HashSet<u32> = all.iter().filter(|(_, t)| stale::waits(t.used.last(), stop)).map(|(_, t)| t.id).collect();
+        let (before, after) = {
+            let mut dead = self.dead.lock().unwrap_or_else(|e| e.into_inner());
+            let before = dead.len();
+            dead.retain(|one| !its.contains(&one.1));
+            (before, dead.len())
+        };
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if before > after && SAID.fetch_add(1, Relaxed) < 12 {
+            tracing::info!("PC renderer: the world stands still since frame {stop} (now {now}): {} of {before} dead targets are its pictures and stay", before - after);
         }
     }
 
@@ -1647,6 +1843,8 @@ impl Textures {
         let over_with = stale::over_with(&lies, now);
         let mut kinds: Vec<([u64; 4], u64, u64)> = Vec::new();
         let (mut old, mut over, mut written, mut least) = ([0; 2], [0; 2], [0; 2], 0);
+        // (Of the old ones: square depth textures, which are maps of shadows; what lies in the engine's pool; the world's, while it stands still.)
+        let (stop, mut parts) = (Self::stood_still(&all, now), [0u64; 3]);
         for (((_, t), over_with), l) in all.iter().zip(over_with).zip(&lies) {
             if over_with {
                 over = [over[0] + 1, over[1] + t.all_bytes()];
@@ -1661,6 +1859,8 @@ impl Textures {
                 continue;
             }
             old = [old[0] + 1, old[1] + t.all_bytes()];
+            let is = [t.depth() && t.title.width == u64::from(t.title.height), crate::system::memory::in_pool(l.at), stop.is_some_and(|stop| stale::waits(t.used.last(), stop))];
+            parts.iter_mut().zip(is).filter(|(_, is)| *is).for_each(|(bytes, _)| *bytes += t.all_bytes());
             let kind = [t.title.width, t.title.height.into(), t.title.depth.into(), t.title.format.into()];
             match kinds.iter_mut().find(|(k, ..)| *k == kind) {
                 Some((_, n, bytes)) => (*n, *bytes) = (*n + 1, *bytes + t.all_bytes()),
@@ -1670,6 +1870,8 @@ impl Textures {
         kinds.sort_by_key(|&(_, _, bytes)| std::cmp::Reverse(bytes));
         let most: Vec<String> = kinds.iter().take(8).map(|([w, h, d, f], n, bytes)| format!("{n}x {w}x{h}x{d} f{f} {}", bytes >> 20)).collect();
         format!("; {} with {} MiB nobody wrote for {} frames ({}); {} with {} MiB are surely over with, {} MiB go first when the card is full, {} MiB went; of those over with {} with {} MiB were written over", old[0], old[1] >> 20, stale::OLD, most.join(", "), over[0], over[1] >> 20, least >> 20, self.counts.old.load(Relaxed) >> 20, written[0], written[1] >> 20)
+            + &format!("; of the old ones {} MiB are maps of shadows, {} MiB lie in the engine's pool, {} MiB wait for the world to go on", parts[0] >> 20, parts[1] >> 20, parts[2] >> 20)
+            + &stale::again_line()
     }
 
     /// The log hears of a frame in which the game made its pictures anew (after some of its settings changed): both the old and the new ones take
@@ -1852,12 +2054,23 @@ mod tests {
             assert_eq!(frees_dead(), Dead::None);
         }
         assert_eq!([Some("all"), Some(" All "), Some("1"), Some(""), None].map(dead_of), [Some(Dead::All), Some(Dead::All), None, None, None]);
+        assert_eq!([Some(" Always"), Some("WATCH"), Some("1"), Some("0"), None].map(pages_of_word), [Some(Pages::Always), Some(Pages::Watch), None, None, None]);
+        if std::env::var_os(BY_PAGES).is_none() {
+            assert!(!by_pages() && !always() && !watches() && buried_after() >= 600);
+        }
         let mib = |used: u64, room: u64| Some([used << 20, room << 20]);
         let wants = |memory, strayed: u64, going: u64| wants_dead(memory, strayed << 20, going << 20, false, false);
         assert!(!wants(mib(9_000, 10_936), 0, 0) && wants(mib(10_369, 10_936), 0, 0));
         // What Windows moved out is wanted as well, and what is on its way back is as good as there.
         assert!(wants(mib(10_100, 10_936), 576, 0) && !wants(mib(10_369, 10_936), 0, 300));
         assert!(wants(mib(11_294, 10_936), 960, 384));
+        // Where textures hang on the room: before they are cut (below nought), and before they stop growing (128 MiB). What is on its way back counts.
+        let left = |mib: i64| Some(mib << 20);
+        assert!(before_detail(left(-1), 0) && before_detail(left(127), 0) && before_detail(left(191), 0) && !before_detail(left(192), 0));
+        assert!(!before_detail(left(127), 65 << 20) && !before_detail(None, 0));
+        // On a card with 9,100 MiB for the game that is with 1,102 free, on one with 7,075 with 899: with 768 both would have cut them or held them back.
+        let free = |room: u64| (BEFORE_DETAIL - super::super::limit::left([room << 20, room << 20])) >> 20;
+        assert_eq!([9_100, 7_075].map(free), [1_102, 899]);
         // Nobody knows the card's memory; Windows has no more to promise.
         assert!(wants_dead(None, 0, 0, true, false) && !wants_dead(None, 0, 0, false, false) && wants_dead(mib(1, 9_000), 0, 0, false, true));
     }

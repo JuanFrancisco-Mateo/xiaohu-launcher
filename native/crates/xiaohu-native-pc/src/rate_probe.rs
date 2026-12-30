@@ -7,10 +7,12 @@
 //! * a line for each turn of 40 degrees or more: how far, how long, and how fast at its fastest. The same stick at a limit of 30 and of 120 must give
 //!   the same;
 //! * every five seconds the frames, the game's time against the wall's, the timer's whole milliseconds against its total, and what scripts were told
-//!   the rate is against what it was: a wait counted in frames takes that many times as long as it should.
+//!   the rate is against what it was: a wait counted in frames takes that many times as long as it should. In free play no script asks (none did in 60
+//!   runs of the bench), so this asks once before each line, by the very command the scripts have.
 //!
 //! All rates of turning are of steps of 60 ms or a little more, which are whole frames at 30, 60 and 120, so that short frames do not look quicker.
 use std::f32::consts::{PI, TAU};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -23,6 +25,8 @@ const PLAYER_PED_ID: Native = Native { rva: 0x450_4480, hash: 0x6471_f11f_f69d_8
 /// `(entity) -> radians`
 const GET_ENTITY_HEADING: Native = Native { rva: 0x3c0_9ed0, hash: 0x91d0_aaf8_3dcf_226a };
 const GET_ENTITY_SPEED: Native = Native { rva: 0x3c0_a900, hash: 0x5acc_207e_0494_5aef };
+/// `() -> frames a second`: the command whose call `engine/mends/script_rate.rs` changes.
+const FRAME_RATE: Native = Native { rva: 0x3e8_7e50, hash: 0x0bb2_0f74_b5a2_5613 };
 
 /// The game's timer: its total in milliseconds, its frames at 4, and its last step in whole milliseconds at 0x10. And whether the game is paused.
 const TIMER: usize = 0xABB_EF40;
@@ -44,13 +48,16 @@ pub(crate) fn install() {
     let base = scripthook::base();
     // SAFETY: code of the mapped program of this build: there is a base only then.
     let reads = base != 0 && READS.iter().all(|&(at, code)| unsafe { std::slice::from_raw_parts((base + at) as *const u8, code.len()) } == code);
-    if !reads || !scripthook::check(&[PLAYER_PED_ID, GET_ENTITY_HEADING, GET_ENTITY_SPEED]) {
+    if !reads || !scripthook::check(&[PLAYER_PED_ID, GET_ENTITY_HEADING, GET_ENTITY_SPEED, FRAME_RATE]) {
         tracing::warn!("rate probe: the title is not as it is known here, so nothing is measured ({SWITCH})");
         return;
     }
     scripthook::each_update(turn);
     tracing::info!("rate probe: turns and the game's time are measured ({SWITCH}=1)");
 }
+
+/// How often this asked for the rate itself.
+static OURS: AtomicU32 = AtomicU32::new(0);
 
 /// After each script update, of which there are several a frame.
 fn turn() {
@@ -74,7 +81,15 @@ fn turn() {
             tracing::info!("rate probe: {turned}");
         }
     }
-    if let Some(line) = probe.one(now, ms, frame, step, paused != 0, crate::engine::scripts_asked()) {
+    if probe.due(now) {
+        // (Nothing is counted where scripts have the title's own answer.)
+        let before = crate::engine::scripts_asked().0;
+        // SAFETY: on the script thread after its update; the function was checked in `install`, and it takes nothing.
+        let _ = unsafe { scripthook::call(FRAME_RATE, &[]) };
+        OURS.fetch_add(crate::engine::scripts_asked().0.wrapping_sub(before), Relaxed);
+    }
+    let (asked, told) = crate::engine::scripts_asked();
+    if let Some(line) = probe.one(now, ms, frame, step, paused != 0, (asked.wrapping_sub(OURS.load(Relaxed)), told)) {
         tracing::info!("rate probe: {line}");
     }
 }
@@ -171,6 +186,11 @@ impl Probe {
         Probe { since: now, ms, frame, asked: 0, frames: 0, game: 0, total: 0, steps: 0, paused: false, turning: Turning::default(), turns: 0, fastest: 0.0 }
     }
 
+    /// Whether the next [`Probe::one`] is to say something.
+    fn due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= SAID
+    }
+
     /// Another frame; what the last seconds were like, if it is time to say so. `scripts`: how often they asked for the rate, and what they heard last.
     fn one(&mut self, now: Instant, ms: u32, frame: u32, step: u32, paused: bool, scripts: (u32, i32)) -> Option<String> {
         let (went, many) = (ms.wrapping_sub(self.ms), frame.wrapping_sub(self.frame));
@@ -182,11 +202,10 @@ impl Probe {
             self.total = self.total.wrapping_add(went);
             self.steps = self.steps.wrapping_add(step);
         }
-        let gone = now.saturating_duration_since(self.since);
-        if gone < SAID {
+        if !self.due(now) {
             return None;
         }
-        let gone = gone.as_secs_f32();
+        let gone = now.saturating_duration_since(self.since).as_secs_f32();
         let fps = self.frames as f32 / gone;
         let line = (!self.paused).then(|| {
             let (asked, told) = (scripts.0.wrapping_sub(self.asked), scripts.1);
@@ -247,6 +266,7 @@ mod tests {
         let lines: Vec<String> = (1..=300u32)
             .filter_map(|n| {
                 let seconds = f64::from(n) / 60.0;
+                assert_eq!(probe.due(at(seconds)), n == 300);
                 probe.one(at(seconds), 1000 + (seconds * 1000.0) as u32, 7 + n, 16, false, (n, 120))
             })
             .collect();

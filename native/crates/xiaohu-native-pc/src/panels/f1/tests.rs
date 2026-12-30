@@ -195,6 +195,27 @@ fn the_search_leads_to_the_benchmark(panels: &mut crate::panels::Panels) {
     assert!(!advisor() && menu_open());
 }
 
+/// (Part of the test below: the menu is open.) A click on a row comes as Right: it opens the page of the player's own profiles, as Enter does.
+fn a_click_opens_my_profiles(panels: &mut crate::panels::Panels) {
+    use crate::panels::Event;
+    let mut press = |vk| {
+        for down in [true, false] {
+            panels.turn(Some(Event::Key { vk, down }), std::time::Instant::now());
+        }
+    };
+    let page = || look::tools_open(state().as_ref().unwrap());
+    press(0xBF);
+    for letter in *b"RENAME" {
+        press(letter);
+    }
+    assert_eq!(look::found(state().as_ref().unwrap()), [i18n::text("look.mine.label").to_owned()]);
+    assert!(!page());
+    look::act_on(state().as_mut().unwrap(), RIGHT);
+    assert!(page() && look::searched(state().as_ref().unwrap()).is_none());
+    press(0x1B);
+    assert!(!page() && menu_open());
+}
+
 /// (Part of the test below: the menu is open.) In the middle and at a side.
 fn the_logs_zip_is_in_the_simple_footer(output: [u32; 2], pictures: Option<&Path>) {
     use overlay::dmenu::{BarSpot, Hit, hit_at};
@@ -254,6 +275,50 @@ fn the_mouse_reaches_the_lines_of_a_list(output: [u32; 2]) {
     assert_eq!(picked(), None);
 }
 
+/// (Part of the test below: the menu is open.) The first switch for mods asks, and only a clear yes is one.
+fn mods_are_asked_about_first(folder: &Path) {
+    use super::mods::{Which, any_on, set};
+    let set_outside = ["XIAOHU_NATIVE_MODS", "XIAOHU_NATIVE_VISE", "XIAOHU_NATIVE_NO_MODS", "XIAOHU_NO_MODS", "VICTORY_NO_MODS"];
+    if set_outside.iter().any(|name| std::env::var_os(name).is_some()) {
+        return;
+    }
+    let kept = || std::fs::read_to_string(folder.join("menu_style.ini")).unwrap();
+    let has = |line: &str| kept().lines().any(|there| there == line);
+    let wants = |which, on| set(state().as_mut().unwrap(), which, on);
+    let press = |what| look::act_on(state().as_mut().unwrap(), what);
+    let question = || tools::list_view(state().as_ref().unwrap()).map(|list| (list.title, list.picked));
+    let asked = Some((i18n::text("look.mods.ask.title").to_owned(), 0));
+    assert!(!any_on(state().as_ref().unwrap()));
+    // No is picked at first: Enter at once, or Back, changes nothing.
+    for answer in [CONFIRM, BACK] {
+        wants(Which::Plain, true);
+        assert_eq!(question(), asked);
+        press(answer);
+        assert!(question().is_none() && !has("mods = 1") && !any_on(state().as_ref().unwrap()));
+    }
+    wants(Which::Plain, true);
+    press(DOWN);
+    press(CONFIRM);
+    assert!(question().is_none() && has("mods = 1") && !has("vise = 1"), "{}", kept());
+    assert_eq!(mods_kept(&folder.join("settings.ini")), crate::mods::Kept { plain: true, vise: false });
+    // Whoever has said yes is not asked for the other.
+    wants(Which::Vise, true);
+    assert!(question().is_none() && has("vise = 1"), "{}", kept());
+    // Off needs no question, and after that a yes is wanted again.
+    wants(Which::Vise, false);
+    wants(Which::Plain, false);
+    assert!(!kept().contains("mods") && has("vise = 0"), "{}", kept());
+    wants(Which::Vise, true);
+    assert_eq!(question(), asked);
+    press(BACK);
+    // Every setting back to its default is off, too.
+    wants(Which::Plain, true);
+    press(DOWN);
+    press(CONFIRM);
+    super::mods::reset(state().as_mut().unwrap());
+    assert!(!any_on(state().as_ref().unwrap()) && !kept().contains("mods"), "{}", kept());
+}
+
 /// (The menu and its settings are there once in a program, so all of it is one test.)
 #[test]
 fn the_menu_opens_changes_what_it_shows_and_closes() {
@@ -290,7 +355,9 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     let mut panels = crate::panels::Panels::default();
     words_of_an_input_method_reach_the_search(&mut panels);
     the_search_leads_to_the_benchmark(&mut panels);
+    a_click_opens_my_profiles(&mut panels);
     the_mouse_reaches_the_lines_of_a_list(output);
+    mods_are_asked_about_first(&folder);
     let mut key = |vk, down| panels.turn(Some(crate::panels::Event::Key { vk, down }), std::time::Instant::now());
     let page = || look::page_now(state().as_ref().unwrap());
     let before = page();
@@ -308,10 +375,53 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     menu::change(state().as_mut().unwrap(), crowd, Some(0));
     let word = SETTINGS[crowd].choices[0].text;
     assert!(kept().contains(&format!("crowd_density = {word}")), "{}", kept());
+    // The render scale's bar: nothing is written while it moves, one value when it is let go, and a mode by its name.
+    let scale = option("upscaler_mode");
+    if state().as_ref().unwrap().opts[scale].env.is_none() {
+        let line = |text: String| text.lines().find(|l| l.starts_with("upscaler_mode")).unwrap_or_default().to_owned();
+        for (right, word) in [(true, "0.71"), (false, "quality")] {
+            let before = line(kept());
+            for _ in 0..4 {
+                render_scale::key(state().as_mut().unwrap(), scale, right, std::time::Instant::now());
+            }
+            assert_eq!(line(kept()), before);
+            render_scale::give(state().as_mut().unwrap());
+            assert_eq!(line(kept()), format!("upscaler_mode = {word}"));
+        }
+        // Moved and brought back, it is no choice.
+        menu::change(state().as_mut().unwrap(), scale, None);
+        for right in [true, false] {
+            render_scale::key(state().as_mut().unwrap(), scale, right, std::time::Instant::now());
+        }
+        render_scale::give(state().as_mut().unwrap());
+        assert_eq!(line(kept()), "upscaler_mode = default");
+        // Undo brings back a percent that is no mode, too.
+        for percent in [71, 50] {
+            menu::change(state().as_mut().unwrap(), scale, render_scale::pick(&SETTINGS[scale], percent));
+            look::studio::remember(state().as_mut().unwrap());
+        }
+        look::studio::undo(state().as_mut().unwrap());
+        assert_eq!(line(kept()), "upscaler_mode = 0.71");
+        menu::change(state().as_mut().unwrap(), scale, None);
+        look::studio::remember(state().as_mut().unwrap());
+    }
     let row = extra::start("vignette").unwrap();
     let before = extra::current(state().as_ref().unwrap(), row);
     extra::set(state().as_mut().unwrap(), row, 1 - before);
     assert_eq!(extra::current(state().as_ref().unwrap(), row), 1 - before);
+    // Taken back, a row that is one of the settings is what that is by itself, and not the row's first value.
+    for (key, usual) in [("vignette", "1"), ("depth_of_field", "1"), ("sharpener", "rcas")] {
+        let row = extra::start(key).unwrap();
+        if extra::fixed(row) {
+            continue;
+        }
+        extra::set(state().as_mut().unwrap(), row, 0);
+        assert_eq!(extra::current(state().as_ref().unwrap(), row), 0, "{key}");
+        assert!(extra::clear(state().as_mut().unwrap(), row));
+        let now = extra::current(state().as_ref().unwrap(), row);
+        assert_eq!(extra::STARTS[row].values[now].0, usual, "{key}");
+    }
+    assert!(!extra::clear(state().as_mut().unwrap(), extra::start("view_notice").unwrap()), "the menu's own file keeps that one");
     // Alt+Enter is the window's row: the row says what is on the screen, and the file has it for the next start.
     let row = extra::start("display_mode").unwrap();
     for (whole, shown, line) in [(false, 0, "display_mode = windowed"), (true, 1, "display_mode = borderless")] {
@@ -453,9 +563,20 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
             extra::set(state().as_mut().unwrap(), row, 1);
             assert!(menus().contains(&format!("{key} = 1")) && kept() == before.1, "{}", menus());
             assert_eq!(extra::current(state().as_ref().unwrap(), row), 1, "{key}");
+            // The menu says that it waits for the next start, and what this run has, until it is as it was.
+            let label = extra::words(key, "label").to_owned();
+            assert_eq!(extra::this_run(state().as_ref().unwrap(), row), Some(0), "{key}");
+            assert_eq!(look::waiting_now(state().as_ref().unwrap()).contains(&label), works, "{key}");
             extra::set(state().as_mut().unwrap(), row, 0);
+            assert!(!extra::waits(state().as_ref().unwrap(), row) && !look::waiting_now(state().as_ref().unwrap()).contains(&label), "{key}");
             assert_eq!((menus(), kept()), before, "{key}");
         }
+    }
+    for key in ["fps60", "optimised", "reflex_own_lead", "aniso", "recording_threads", "stream_budget", "texture_store", "mip_bias", "ray_tracing", "hdr", "rr_raw", "weather", "fg_backend", "ultrawide"] {
+        assert!(extra::start(key).is_some() && extra::from_next_start(key), "{key} is read once, at the start");
+    }
+    for key in ["vignette", "lens_flare", "ray_reconstruction", "rr_preset", "water_light", "dlss_preset", "stretch", "sensitivity", "vibration_strength", "stats_fps"] {
+        assert!(extra::start(key).is_some() && !extra::from_next_start(key), "{key} counts at once");
     }
     for key in ["look.start.fps60.label", "look.start.fps60.about", "look.start.optimised.about", "look.start.reflex_own_lead.about", "advice.fps60.card", "menu.choice.optimised_all", "menu.choice.optimised_small"] {
         assert!(i18n::lookup(key).is_some(), "{key}");
@@ -463,6 +584,7 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     for key in ["advice.fg_memory.head", "advice.fg_memory.rests", "look.start.fg_keep_full.label", "look.start.fg_keep_full.about", "look.start.fg_room.label", "look.start.fg_room.about"] {
         assert!(i18n::lookup(key).is_some(), "{key}");
     }
+    mine::checks(crowd);
     // The language of its texts is chosen in it, and kept.
     let language = option("language");
     let german = SETTINGS[language].choices.iter().position(|c| c.text == "de");

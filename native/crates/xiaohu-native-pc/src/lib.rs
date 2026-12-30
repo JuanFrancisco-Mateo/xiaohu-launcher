@@ -22,12 +22,16 @@ pub mod engine;
 #[cfg(test)]
 mod kept_out;
 mod impulse;
+// (Only what the player switches on: docs/MODS.md.)
+mod mods;
 pub mod panels;
 mod phone_photos;
 pub mod player;
 mod rate_probe;
 pub mod render;
 pub mod rows;
+// (Only with `XIAOHU_NATIVE_SAFE_START`.)
+mod safe_start;
 pub mod scale;
 pub mod scene;
 mod screenshot;

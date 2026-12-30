@@ -520,6 +520,52 @@ const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
+/// The digits of each part from "0.00" to "0.99".
+const PART_DIGITS: &[[u8; 4]; 100] = &{
+    let mut all = [*b"0.00"; 100];
+    let mut n = 0;
+    while n < 100 {
+        all[n][2] = b'0' + (n / 10) as u8;
+        all[n][3] = b'0' + (n % 10) as u8;
+        n += 1;
+    }
+    all
+};
+
+/// The render scale while DLSS or FSR upscales: the six known by name, in the order they always had, and after them every other whole percent
+/// between the last and the first of those ("0.71"). Classic has the same.
+pub const RENDER_SCALES: &[Choice] = &{
+    let mut all = [c("native", 1.0); 68];
+    all[1] = c("ultra quality", 0.77);
+    all[2] = c("quality", 2.0 / 3.0);
+    all[3] = c("balanced", 0.58);
+    all[4] = c("performance", 0.5);
+    all[5] = c("ultra performance", 1.0 / 3.0);
+    let (mut at, mut n) = (6, 34);
+    while n < 100 {
+        if !matches!(n, 50 | 58 | 67 | 77) {
+            all[at] = match std::str::from_utf8(&PART_DIGITS[n]) {
+                Ok(text) => c(text, n as f64 / 100.0),
+                Err(_) => panic!("digits are text"),
+            };
+            at += 1;
+        }
+        n += 1;
+    }
+    assert!(at == all.len());
+    all
+};
+
+/// The choice nearest to a render scale written by hand ("0.712", "71%"); none where it is no part from 0.33 to 1.
+pub fn nearest_render_scale(text: &str) -> Option<usize> {
+    let part = match text.trim().strip_suffix('%') {
+        Some(percent) => percent.trim().parse::<f64>().ok()? / 100.0,
+        None => text.trim().parse().ok()?,
+    };
+    let percent = |part: f64| (part * 100.0).round() as u32;
+    (0.33..=1.0).contains(&part).then(|| RENDER_SCALES.iter().position(|c| percent(c.value) == percent(part)))?
+}
+
 // Keep the INI text and the slider's numeric steps identical.
 macro_rules! degrees {
     ($($angle:literal),+ $(,)?) => {
@@ -827,14 +873,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "Upscaler mode",
         about: "Native uses DLAA with DLSS. Series S supports up to 2560x1440 (experimental). At 1920x1080, Quality renders at 1280x720.",
         target: Target::UpscalerScale,
-        choices: &[
-            c("native", 1.0),
-            c("ultra quality", 0.77),
-            c("quality", 2.0 / 3.0),
-            c("balanced", 0.58),
-            c("performance", 0.5),
-            c("ultra performance", 1.0 / 3.0),
-        ],
+        choices: RENDER_SCALES,
         when: When::Reset,
         env: Some("XIAOHU_NATIVE_UPSCALER_SCALE"),
     },
@@ -1913,6 +1952,34 @@ mod tests {
         }
         assert!(mode.choices.iter().any(|c| c.text == "native" && c.value == 1.0));
         assert!(mode.choices.iter().any(|c| c.text == "quality" && c.value == 2.0 / 3.0));
+    }
+
+    #[test]
+    fn the_render_scale_takes_every_percent_and_keeps_its_names_first() {
+        use super::{RENDER_SCALES, nearest_render_scale};
+        assert_eq!(RENDER_SCALES[..6].iter().map(|c| c.text).collect::<Vec<_>>(), ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"]);
+        for n in 33..=100u32 {
+            assert_eq!(RENDER_SCALES.iter().filter(|c| (c.value * 100.0).round() as u32 == n).count(), 1, "{n}");
+        }
+        let text = |written| nearest_render_scale(written).map(|i| RENDER_SCALES[i].text);
+        assert_eq!(["0.71", "0.712", "71%", "0.667", "0.67", "0.333", "1"].map(text), [Some("0.71"), Some("0.71"), Some("0.71"), Some("quality"), Some("quality"), Some("ultra performance"), Some("native")]);
+        assert_eq!(["0.2", "71", "turbo", ""].map(text), [None; 4]);
+    }
+
+    /// A value means the same in both engines: Classic's list is made by the same lines. (Where its sources are not beside these there is nothing to see.)
+    #[test]
+    fn the_render_scale_has_the_same_choices_in_classic() {
+        let read = |path: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).ok();
+        let Some(classic) = read("../../../crates/xiaohu-game/src/settings.rs") else { return };
+        let ours = read("src/settings.rs").unwrap();
+        fn made(text: &str, name: &str) -> Vec<String> {
+            let (_, after) = text.split_once(name).unwrap_or_else(|| panic!("no {name}"));
+            // (To the end of the list: it has a `};` of its own within, further in.)
+            after.lines().take_while(|line| *line != "};").map(|line| line.trim().to_owned()).collect()
+        }
+        let classic = made(&classic, "const RENDER_SCALE_CHOICES: &[Choice] = &{");
+        assert!(classic.len() > 15);
+        assert_eq!(classic, made(&ours, "pub const RENDER_SCALES: &[Choice] = &{"));
     }
 
     #[test]

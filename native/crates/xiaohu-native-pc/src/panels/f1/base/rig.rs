@@ -111,7 +111,7 @@ fn letters_and_digits(name: &str) -> String {
 
 /// The model number of a GeForce RTX card in its name: the four digits after "RTX" (4080 in
 /// "NVIDIA GeForce RTX 4080 SUPER"); `None` for another name.
-fn rtx_model(name: &str) -> Option<u32> {
+pub(super) fn rtx_model(name: &str) -> Option<u32> {
     let name = letters_and_digits(name);
     let at = name.find("RTX")?;
     let mut rest = name[at + 3..].trim_start();
@@ -131,7 +131,7 @@ fn rtx_model(name: &str) -> Option<u32> {
 /// RX 6950 XT 17.4 ms (144 looks) at 1280x720, and an RX 9060 XT 29.9 ms (102 looks) at 2560x1440, with 21.5 ms of its card in the one look at 1704x960.
 /// The other cards are reckoned from these three by what they do in other games: no RX 7000 and no Arc has sent a record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pace {
+pub(super) enum Pace {
     /// 2560x1440 with Quality (1704x960 drawn): about 17 ms on an RX 9070 XT.
     Fast,
     /// 2560x1440 with Balanced (1485x835): about 19 to 22 ms.
@@ -151,6 +151,47 @@ fn pace(name: &str) -> Pace {
         "6800" if words.contains(&"XT") => Pace::Middle,
         _ => Pace::Slow,
     }
+}
+
+/// The same for "60 fps". None: no RX 6000, 7000 or 9000.
+pub(super) fn radeon_pace(name: &str) -> Option<Pace> {
+    let letters = letters_and_digits(name);
+    let model = letters.split_whitespace().skip_while(|w| *w != "RX").nth(1)?.trim_end_matches(['M', 'S']);
+    let of_these = model.len() == 4 && model.bytes().all(|b| b.is_ascii_digit()) && model.starts_with(['6', '7', '9']);
+    of_these.then(|| pace(name))
+}
+
+/// How many pixels of the world a PS5 Pro draws: 2560x1440, enlarged to 3840x2160 (reports of Digital Foundry's analysis, November 2026; not measured by
+/// us). A little more, for the rounding of 4K with Quality.
+const OF_A_PRO: f64 = 3.7e6;
+/// 4K with Balanced is 2.79 million.
+const NEAR_A_PRO: f64 = 2.8e6;
+/// 2560x1440 with Quality is 1.64 million.
+const FAR_FROM_A_PRO: f64 = 1.7e6;
+
+/// For the preset "Like a PS5 Pro": the most pixels of the world a card is to draw, so that more than 30 frames a second are left and its memory is not
+/// full. An RTX 5080 took 29 ms for 3.7 million with Ray Reconstruction, and its 16 GB were full (28 Dec 2026): so many are for the two largest cards. An
+/// RTX 5070 took 20 to 24 ms for 1.6 million, and its 12 GB were nearly full. The rest is reckoned: the preset itself has been measured on no card.
+pub(in crate::panels::f1) fn pixels_like_a_pro(card: &str, memory: u64) -> f64 {
+    // (Cards of 20 and 16 GB show a little less.)
+    const CARD_16_GB: u64 = 15 << 30;
+    const CARD_20_GB: u64 = 19 << 30;
+    let large = memory >= CARD_16_GB;
+    if radeon_pace(card) == Some(Pace::Fast) {
+        return if large { NEAR_A_PRO } else { FAR_FROM_A_PRO };
+    }
+    let laptop = letters_and_digits(card).contains("LAPTOP");
+    match rtx_model(card) {
+        Some(4090 | 5090) if memory >= CARD_20_GB && !laptop => OF_A_PRO,
+        Some(4080..=4099 | 5080..=5099) if large => NEAR_A_PRO,
+        Some(3090 | 4070..=4079 | 5070..=5079) if large && !laptop => NEAR_A_PRO,
+        _ => FAR_FROM_A_PRO,
+    }
+}
+
+/// Whether so many are enough for a picture of 3840x2160.
+pub(in crate::panels::f1) fn is_near_a_pro(pixels: f64) -> bool {
+    pixels >= NEAR_A_PRO
 }
 
 /// A laptop's Radeon, by its number: the name has no word for it ("RX 7600M XT", "RX 6800S").
@@ -481,8 +522,19 @@ fn gb(mb: u64) -> String {
     format!("{:.1} GB", mb as f64 / 1024.0)
 }
 
+/// Whether the picks, the presets and the suggestion for a card of 8 GB are what the launcher starts it with (`XIAOHU_NATIVE_CARD8_PICKS=1`; off by
+/// itself: no card of 8 GB has run with them yet).
+pub(in crate::panels::f1) fn small_picks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_CARD8_PICKS"))
+}
+
 /// The settings for `hw`, with the reason for each.
 pub fn recommend(hw: &Hardware) -> Recommendation {
+    recommend_with(hw, small_picks())
+}
+
+fn recommend_with(hw: &Hardware, small_picks: bool) -> Recommendation {
     let mut reasons = Vec::new();
     let mut notes = Vec::new();
     let (budget_mb, budget_known) = hw.gpu.as_ref().map_or((0, false), Gpu::budget_or_estimate);
@@ -717,9 +769,24 @@ pub fn recommend(hw: &Hardware) -> Recommendation {
                 Some(g) => format!("an {} card", g.vendor()),
                 None => "no card found".to_owned(),
             };
+            // (A Radeon or an Arc of 8 GB: as the launcher starts it. An RX 6600 is slower than the RTX 4060, which has Balanced here.)
+            let as_started = small_picks && tier == Tier::T1 && !by_memory && gpu.is_some_and(|g| matches!(g.vendor_id, AMD | INTEL));
+            if as_started {
+                set(&mut rows, S_RES, "626");
+                set(&mut rows, DLSS, "balanced");
+                if hw.ram_mb == 0 || hw.ram_mb > RAM_16_GB_MB {
+                    set(&mut rows, "XIAOHU_NATIVE_TEXTURE_QUALITY", "");
+                }
+            }
             reasons.push(format!(
                 "{what}: no DLSS, so Series S at {} with a 1920x1080 picture (FSR)",
-                if least { "960x540" } else { "1280x720" }
+                if least {
+                    "960x540"
+                } else if as_started {
+                    "1120x624"
+                } else {
+                    "1280x720"
+                }
             ));
             if gpu.is_some_and(|g| matches!(g.vendor_id, AMD | INTEL)) {
                 reasons.push(format!(
@@ -1337,6 +1404,31 @@ mod tests {
         ROWS.map(|row| all.iter().find(|(key, _)| *key == row).unwrap().1)
     }
 
+    #[test]
+    fn a_small_radeon_is_picked_what_the_launcher_starts_it_with() {
+        let of = |name: &str, vendor_id: u32, gb: u64, ram_gb: u64, small_picks: bool| {
+            let gpu = Gpu { name: name.into(), vendor_id, dedicated_mb: gb * 1024, ..Gpu::default() };
+            let hw = Hardware { gpu: Some(gpu), ram_mb: ram_gb * 1024, ..Hardware::default() };
+            let all = base_picks(&recommend_with(&hw, small_picks));
+            ROWS.map(|row| all.iter().find(|(key, _)| *key == row).unwrap().1)
+        };
+        for name in ["AMD Radeon RX 6600", "AMD Radeon RX 7600"] {
+            assert_eq!(of(name, AMD, 8, 32, true), ["series-s", "1920x1080", "balanced", "off", "full"], "{name}");
+            assert_eq!(of(name, AMD, 8, 16, true), ["series-s", "1920x1080", "balanced", "off", "1 level down"], "{name}, 16 GB");
+            assert_eq!(of(name, AMD, 8, 32, false), ["series-s", "1920x1080", "quality", "off", "1 level down"], "{name}, off");
+        }
+        // Every other card is what it was: also a large one that the PC's memory holds.
+        for (name, vendor, gb, ram) in [
+            ("AMD Radeon RX 9070 XT", AMD, 16, 16),
+            ("AMD Radeon RX 6700 XT", AMD, 12, 32),
+            ("NVIDIA GeForce RTX 3060 Ti", NVIDIA, 8, 32),
+            ("NVIDIA GeForce RTX 4060", NVIDIA, 8, 16),
+            ("NVIDIA GeForce GTX 1080", NVIDIA, 8, 32),
+        ] {
+            assert_eq!(of(name, vendor, gb, ram, true), of(name, vendor, gb, ram, false), "{name}");
+        }
+    }
+
     /// Series X at 2560x1440 is for cards about as fast as an RTX 4070 or faster.
     #[test]
     fn cards_of_10_to_12_gb_go_by_their_speed_and_the_screen() {
@@ -1400,6 +1492,26 @@ mod tests {
         let gpu = Gpu { name: "NVIDIA GeForce RTX 5080".into(), vendor_id: NVIDIA, dedicated_mb: 16_303, ..Gpu::default() };
         let wide = Hardware { gpu: Some(gpu), ram_mb: 32 << 10, monitor: Some(Monitor { width: 5120, height: 2160, refresh_hz: 165 }), ..Hardware::default() };
         assert!(base_picks(&recommend(&wide)).contains(&(RESOLUTION_ROW, "3440x1440")));
+    }
+
+    #[test]
+    fn sixty_knows_the_newer_radeons_alone() {
+        for (name, pace) in [
+            ("AMD Radeon RX 9070 XT", Pace::Fast),
+            ("AMD Radeon RX 7900 XTX", Pace::Fast),
+            ("AMD Radeon RX 7800 XT", Pace::Middle),
+            ("AMD Radeon RX 6950 XT", Pace::Middle),
+            ("AMD Radeon RX 6800 XT", Pace::Middle),
+            ("AMD Radeon RX 9060 XT", Pace::Slow),
+            ("AMD Radeon RX 7600M XT", Pace::Slow),
+            ("AMD Radeon RX 6800M", Pace::Slow),
+            ("AMD Radeon RX 6600", Pace::Slow),
+        ] {
+            assert_eq!(radeon_pace(name), Some(pace), "{name}");
+        }
+        for name in ["AMD Radeon RX 5700 XT", "AMD Radeon RX 580", "AMD Radeon(TM) Graphics", "AMD Radeon 780M Graphics", "AMD Radeon PRO W7900", "AMD Radeon RX", "NVIDIA GeForce RTX 4070", ""] {
+            assert_eq!(radeon_pace(name), None, "{name}");
+        }
     }
 
     /// Radeon and Arc cards with 10 GB or more go by how fast they are and by the screen. Generated frames are off on all of them.

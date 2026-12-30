@@ -160,6 +160,20 @@ fn what_is_wanted_most_goes_first_and_the_same_programs_not_at_once() {
     assert_eq!(in_turn(&wanted, &some, &work), [(6, 60), (5, 11), (7, AGAIN)]);
 }
 
+/// `XIAOHU_NATIVE_PLAY_WHEN_USUAL`: what something was drawn with, and nothing behind it; without the switch all, as ever.
+#[test]
+fn whoever_asks_for_it_waits_only_for_what_runs_usually_draw_with() {
+    let of = |mesh: u64| Pipeline { compute: None, mesh: Some(mesh), vertex: None, pixel: None, graphics: None };
+    let wanted = [(0, (of(1), false)), (0, (of(2), false)), (1, (of(3), false)), (4, (of(1), true))];
+    let made = |turn: &[(usize, u32)], first: &[usize], usual_only| before_this_play(turn, &wanted, &|i| first.contains(&i), usual_only);
+    let turn = [(1, 9), (0, 3), (2, 50), (3, 1)];
+    assert_eq!([made(&turn, &[], false), made(&turn, &[], true)], [4, 2]);
+    // What a crash left is tried first and alone, whatever it is.
+    assert_eq!(made(&[(3, 1), (1, 9), (0, 3), (2, 50)], &[3], true), 3);
+    // The start after that has nothing of it to do, and does not begin with the rest.
+    assert_eq!([made(&turn[2..], &[], true), made(&[], &[], true)], [0, 0]);
+}
+
 /// A first start: nobody has a list. What a program alone makes is compiled, under the name it has when the engine creates it, and nobody is told that
 /// nothing is missing.
 #[test]

@@ -32,15 +32,64 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
 /// The choice "60 fps" (`XIAOHU_NATIVE_FPS60`, the row `fps60`; off by itself): what it says for one start. Nothing of it is written into the player's files,
 /// so without it every row is again as it was. Ray tracing, the window's size, frame generation and Reflex itself stay as they are. What costs less already
 /// stays too ([`costs_less`]).
-const SIXTY: &[(&str, &str)] = &[(MODEL, "k"), (SCALE, "balanced"), ("XIAOHU_NATIVE_OPTIMISED", SIXTY_SET), ("XIAOHU_NATIVE_REFLEX_OWN_LEAD", "1")];
-const MODEL: &str = "XIAOHU_NATIVE_DLSS_PRESET";
-const SCALE: &str = "XIAOHU_NATIVE_UPSCALER_SCALE";
+pub(super) const SIXTY: &[(&str, &str)] = &[(MODEL, "k"), (SCALE, "balanced"), ("XIAOHU_NATIVE_OPTIMISED", SIXTY_SET), ("XIAOHU_NATIVE_REFLEX_OWN_LEAD", "1")];
+pub(super) const MODEL: &str = "XIAOHU_NATIVE_DLSS_PRESET";
+pub(super) const SCALE: &str = "XIAOHU_NATIVE_UPSCALER_SCALE";
 /// Which set of "Simpler far things" it takes: `1` (trees and fog too) or `2` (those stay, small things go sooner).
-const SIXTY_SET: &str = "1";
+pub(super) const SIXTY_SET: &str = "1";
+
+/// `XIAOHU_NATIVE_FPS60_SHARP=1`, off by itself: where a DLSS model makes the pictures, and not Ray Reconstruction, "60 fps" draws them at Quality and takes
+/// the set that leaves trees and fog alone. Model K takes about 1.1 ms for either size at 2560x1440, the world 1.4 ms more (RTX 4070); low trees
+/// and fog had given 0.03 ms in the city.
+static SHARP: AtomicBool = AtomicBool::new(false);
+const FAR: &str = "XIAOHU_NATIVE_OPTIMISED";
+
+/// What the variable gets then, in the place of `value`.
+fn sharper(variable: &str, value: &'static str) -> &'static str {
+    match variable {
+        SCALE => "quality",
+        FAR => "2",
+        _ => value,
+    }
+}
+
+/// Whether so large a part of the width is no more than that.
+fn is_quality_or_less(scale: Option<f64>) -> bool {
+    scale.is_some_and(|part| part <= 0.671)
+}
+
+/// The most of the width it lets the render scale have, in percent.
+pub(in crate::panels::f1) fn sixty_ends_at() -> u32 {
+    if SHARP.load(Relaxed) { 67 } else { 58 }
+}
+
+/// Where Ray Reconstruction makes the pictures there is no DLSS model beside it, so the K of "60 fps" does nothing: an RTX 5070 took 3.8 ms a frame for it at
+/// 2560x1440 (Quality), and 1.1 for K. With `XIAOHU_NATIVE_FPS60_RR_RESTS=1` it rests while "60 fps" is on; off by itself, and the log says what it costs.
+pub(super) const RECONSTRUCTION: &str = "XIAOHU_NATIVE_RR";
+static RESTS: AtomicBool = AtomicBool::new(false);
+
+/// What becomes of Ray Reconstruction beside "60 fps".
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Beside {
+    /// The player does not have it on.
+    NotThere,
+    /// It goes on, and costs what K would have saved.
+    GoesOn,
+    Rests,
+}
+
+/// `outside`: what a variable of the player's or the launcher's says of it, which goes before all of this.
+fn beside_sixty(wanted: bool, rests: bool, outside: bool) -> Beside {
+    match (wanted, rests && !outside) {
+        (false, _) => Beside::NotThere,
+        (true, false) => Beside::GoesOn,
+        (true, true) => Beside::Rests,
+    }
+}
 
 /// Whether what the player or the launcher chose costs the card no more than what "60 fps" would put in its place. `scale`: the part of the width that is
 /// drawn. `model`: DLSS's, by its number.
-fn costs_less(variable: &str, scale: Option<f64>, model: Option<f64>) -> bool {
+pub(super) fn costs_less(variable: &str, scale: Option<f64>, model: Option<f64>) -> bool {
     /// Balanced, and model E: on older cards K takes much longer than that one.
     const BALANCED: f64 = 0.58;
     const E: f64 = 5.0;
@@ -51,11 +100,11 @@ fn costs_less(variable: &str, scale: Option<f64>, model: Option<f64>) -> bool {
     }
 }
 
-/// Whether "60 fps" is for the card that draws: so far for an RTX 40 or 50 alone, for it was measured on no other.
+/// Whether "60 fps" is for the card that draws: so far for an RTX 40 or 50 alone, for it was measured on no other. ([`super::sixty`] has more.)
 static FITS: OnceLock<bool> = OnceLock::new();
 
 fn fits(card: Option<&str>) -> bool {
-    card.is_some_and(crate::render::is_rtx_40_or_50)
+    card.is_some_and(if super::sixty::is_clever() { super::sixty::is_for } else { crate::render::is_rtx_40_or_50 })
 }
 
 pub(crate) fn sixty_fits() -> bool {
@@ -70,7 +119,10 @@ static SIXTY_ON: AtomicBool = AtomicBool::new(false);
 
 /// Whether "60 fps" says what this variable is: the menu shows its row, and does not change it.
 pub(crate) fn of_sixty(variable: &str) -> bool {
-    SIXTY_ON.load(Relaxed) && SIXTY.iter().any(|(of, _)| *of == variable)
+    if super::sixty::is_clever() {
+        return SIXTY_ON.load(Relaxed) && super::sixty::says(variable);
+    }
+    SIXTY_ON.load(Relaxed) && (SIXTY.iter().any(|(of, _)| *of == variable) || (variable == RECONSTRUCTION && RESTS.load(Relaxed)))
 }
 
 /// Whether "60 fps" counts in this run, whatever was clicked since it began.
@@ -88,20 +140,45 @@ fn is_sixty(outside: Option<&str>, kept: Option<&str>) -> bool {
 pub(crate) fn before_settings(settings: &Path) {
     let kept = |row: &str| super::super::menu_value(settings, row);
     let mut sixty = is_sixty(std::env::var("XIAOHU_NATIVE_FPS60").ok().as_deref(), kept("fps60").as_deref());
-    if sixty {
-        let chosen = crate::settings::before_load(settings);
+    if super::sixty::is_clever() {
+        let plan = super::sixty::find(settings);
+        let _ = FITS.set(plan.is_some());
+        if sixty && plan.is_none() {
+            tracing::info!("menu: the choice \"60 fps\" is not for the card that draws: everything stays as chosen");
+        }
+        sixty &= plan.is_some();
+        for &(variable, value) in plan.filter(|_| sixty).map_or(&[][..], |plan| plan.rows.as_slice()) {
+            give(variable, value, "60 fps");
+        }
+    } else if sixty {
+        let chosen = crate::settings::before_load(settings, |_| false);
         if !*FITS.get_or_init(|| fits(chosen.card.as_deref())) {
             tracing::info!("menu: the choice \"60 fps\" is for an RTX 40 or 50 so far, and {} draws: everything stays as chosen", chosen.card.as_deref().unwrap_or("no card known"));
             sixty = false;
         } else {
             tracing::info!("menu: the choice \"60 fps\" is on: DLSS model K, Balanced, simpler far things (set {SIXTY_SET}), our own lead with Reflex (F1 > Picture > 60 fps, or XIAOHU_NATIVE_FPS60=0: off)");
+            let outside = std::env::var_os(RECONSTRUCTION).is_some_and(|v| !v.is_empty()) && !super::super::by_menu(RECONSTRUCTION);
+            let beside = beside_sixty(chosen.reconstruction, xiaohu_native_core::switch::on("XIAOHU_NATIVE_FPS60_RR_RESTS"), outside);
+            let sharp = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FPS60_SHARP") && !(beside == Beside::GoesOn && chosen.rays);
+            if sharp {
+                tracing::info!("menu: 60 fps: sharper, Quality in the place of Balanced and trees and fog as they are (XIAOHU_NATIVE_FPS60_SHARP=1)");
+            }
+            SHARP.store(sharp, Relaxed);
             for &(variable, value) in SIXTY {
-                if costs_less(variable, chosen.scale, chosen.model) {
+                if costs_less(variable, chosen.scale, chosen.model) || (sharp && variable == SCALE && is_quality_or_less(chosen.scale)) {
                     tracing::info!("menu: 60 fps: {variable} stays as chosen, which costs no more");
                 } else {
-                    give(variable, value, "60 fps");
+                    give(variable, if sharp { sharper(variable, value) } else { value }, "60 fps");
                 }
             }
+            match beside {
+                Beside::NotThere => {}
+                Beside::GoesOn => tracing::info!(
+                    "menu: 60 fps: Ray Reconstruction is on. With ray tracing it makes the pictures in place of DLSS model K and takes about 1 to 3 ms of each frame more at 2560x1440 on an RTX 4070 or 5070 and faster ones, more on smaller ones (F1 > Picture > Ray Reconstruction, or XIAOHU_NATIVE_FPS60_RR_RESTS=1: it rests)"
+                ),
+                Beside::Rests => give(RECONSTRUCTION, "0", "60 fps, and Ray Reconstruction rests"),
+            }
+            RESTS.store(beside == Beside::Rests, Relaxed);
         }
     }
     SIXTY_ON.store(sixty, Relaxed);
@@ -296,6 +373,32 @@ mod tests {
         let choices = |env: &str| xiaohu_native_game::settings::SETTINGS.iter().find(|s| s.env == Some(env)).unwrap().choices;
         let value = |env: &str, text: &str| choices(env).iter().find(|c| c.text == text).map(|c| c.value);
         assert_eq!([value(SCALE, "balanced"), value(MODEL, "e")], [Some(0.58), Some(5.0)]);
+    }
+
+    #[test]
+    fn ray_reconstruction_rests_beside_sixty_only_if_asked() {
+        // Off by itself: it goes on, and the log says so.
+        assert_eq!([(true, false), (false, false)].map(|(wanted, rests)| beside_sixty(wanted, rests, false)), [Beside::GoesOn, Beside::NotThere]);
+        assert_eq!([(true, true), (false, true)].map(|(wanted, rests)| beside_sixty(wanted, rests, false)), [Beside::Rests, Beside::NotThere]);
+        // What somebody says outside stays.
+        assert_eq!(beside_sixty(true, true, true), Beside::GoesOn);
+        // The variable is the setting's, and "0" is its "off".
+        let setting = xiaohu_native_game::settings::SETTINGS.iter().find(|s| s.env == Some(RECONSTRUCTION)).unwrap();
+        assert_eq!((setting.key, setting.choices[0].text, setting.choices[0].value), ("ray_reconstruction", "off", 0.0));
+        // The other four stay what they are, whatever it does.
+        assert!(SIXTY.iter().all(|(variable, _)| *variable != RECONSTRUCTION));
+    }
+
+    #[test]
+    fn sixty_can_be_sharper_if_asked() {
+        // Off by itself: the slider ends at Balanced.
+        assert_eq!(sixty_ends_at(), 58);
+        // Two of the four are others then, and both are choices there are.
+        assert_eq!(SIXTY.iter().map(|&(variable, value)| sharper(variable, value)).collect::<Vec<_>>(), ["k", "quality", "2", "1"]);
+        let quality = xiaohu_native_game::settings::SETTINGS.iter().find(|s| s.env == Some(SCALE)).unwrap().choices.iter().find(|c| c.text == "quality").unwrap().value;
+        assert_eq!(early("optimised", sharper(FAR, SIXTY_SET)), Some("2"));
+        // What is chosen and no larger stays.
+        assert!(is_quality_or_less(Some(quality)) && is_quality_or_less(Some(0.62)) && !is_quality_or_less(Some(0.77)) && !is_quality_or_less(None));
     }
 
     #[test]

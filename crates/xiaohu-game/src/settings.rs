@@ -309,7 +309,89 @@ pub struct Slider {
     pub big_step: u32,
     /// The numbers named one by one for a launcher that knows no bar.
     pub listed: &'static [u32],
+    /// The bar is a part of the whole in percent: the numbers that have a name,
+    /// rising. Such a bar has no place for the default beside its numbers and none
+    /// for "no number"; its other choices say their part as text ("0.71").
+    pub named: &'static [(u32, &'static str)],
+    /// Where the default of such a bar stands.
+    pub usual: Option<u32>,
 }
+
+impl Slider {
+    /// The number a choice's text stands for.
+    pub fn number(&self, text: &str) -> Option<u32> {
+        if self.usual.is_none() {
+            return text.parse().ok();
+        }
+        let by_name = self.named.iter().find(|(_, name)| *name == text).map(|&(n, _)| n);
+        by_name.or_else(|| percent_of(text.parse().ok()?))
+    }
+
+    /// The text of the choice of `n`, on a bar in percent.
+    pub fn name(&self, n: u32) -> Option<&'static str> {
+        self.named.iter().find(|&&(of, _)| of == n).map(|&(_, name)| name)
+    }
+}
+
+/// The percent nearest to a part of the render scale, if it can be one.
+pub fn percent_of(part: f64) -> Option<u32> {
+    (0.33..=1.0).contains(&part).then(|| (part * 100.0).round() as u32)
+}
+
+/// The bar of the render scale while DLSS, FSR or XeSS upscales.
+const RENDER_SCALE_BAR: Slider = Slider {
+    least: 33,
+    most: 100,
+    by_screen: false,
+    stops: &[33, 50, 58, 67, 77, 100],
+    big_step: 10,
+    listed: &[],
+    named: &[
+        (33, "ultra performance"),
+        (50, "performance"),
+        (58, "balanced"),
+        (67, "quality"),
+        (77, "ultra quality"),
+        (100, "native"),
+    ],
+    usual: Some(50),
+};
+
+/// The digits of each part from "0.00" to "0.99".
+const PART_DIGITS: &[[u8; 4]; 100] = &{
+    let mut all = [*b"0.00"; 100];
+    let mut n = 0;
+    while n < 100 {
+        all[n][2] = b'0' + (n / 10) as u8;
+        all[n][3] = b'0' + (n % 10) as u8;
+        n += 1;
+    }
+    all
+};
+
+/// The render scale: the six known by name, in the order they always had, and
+/// after them every other whole percent between the first and the last of those.
+const RENDER_SCALE_CHOICES: &[Choice] = &{
+    let mut all = [c("native", 1.0); 68];
+    all[1] = c("ultra quality", 0.77);
+    all[2] = c("quality", 2.0 / 3.0);
+    all[3] = c("balanced", 0.58);
+    all[4] = c("performance", 0.5);
+    all[5] = c("ultra performance", 1.0 / 3.0);
+    let (mut at, mut n) = (6, 34);
+    while n < 100 {
+        if !matches!(n, 50 | 58 | 67 | 77) {
+            all[at] = match std::str::from_utf8(&PART_DIGITS[n]) {
+                Ok(text) => c(text, n as f64 / 100.0),
+                Err(_) => panic!("digits are text"),
+            };
+            at += 1;
+        }
+        n += 1;
+    }
+    assert!(at == all.len());
+    all
+};
 
 /// The bar of the frame-rate cap.
 const FRAME_RATE_BAR: Slider = Slider {
@@ -319,6 +401,8 @@ const FRAME_RATE_BAR: Slider = Slider {
     stops: &[30, 60, 120],
     big_step: 10,
     listed: &[15, 20, 25, 30, 40, 60, 90, 120],
+    named: &[],
+    usual: None,
 };
 
 /// The least and the most frames a second that are a cap: under 10 a slip of the
@@ -360,7 +444,11 @@ const FRAME_RATE_CHOICES: &[Choice] = &{
 impl Setting {
     /// How the row is shown as a bar, if it is one.
     pub fn slider(&self) -> Option<&'static Slider> {
-        (self.key == "frame_rate").then_some(&FRAME_RATE_BAR)
+        match self.key {
+            "frame_rate" => Some(&FRAME_RATE_BAR),
+            "upscaler_mode" => Some(&RENDER_SCALE_BAR),
+            _ => None,
+        }
     }
 
     /// Text of a value this setting's field can carry in the title's own
@@ -660,16 +748,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR or XeSS upscales, each side as a part of the output's: native 1.0 (DLAA, the output size; Series X only), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, these to the nearest multiple of 16 pixels.",
+        about: "Render scale: how much of the width and height the game draws before DLSS, FSR or XeSS makes the picture full size. Less is faster, more is sharper. The marks are the upscaler's modes, from Ultra Performance (33%) to Native (100%, anti-aliasing only).",
         target: Target::UpscalerScale,
-        choices: &[
-            c("native", 1.0),
-            c("ultra quality", 0.77),
-            c("quality", 2.0 / 3.0),
-            c("balanced", 0.58),
-            c("performance", 0.5),
-            c("ultra performance", 1.0 / 3.0),
-        ],
+        choices: RENDER_SCALE_CHOICES,
         when: When::Reset,
         env: Some("XIAOHU_UPSCALER_SCALE"),
     },
@@ -1182,7 +1263,39 @@ mod renamed_tests {
             assert!(super::FRAME_RATES.contains(n), "{n}");
         }
         assert_eq!(bar.listed, [15, 20, 25, 30, 40, 60, 90, 120]);
-        assert_eq!(SETTINGS.iter().filter(|s| s.slider().is_some()).count(), 1);
+        let bars: Vec<_> = SETTINGS.iter().filter(|s| s.slider().is_some()).map(|s| s.key).collect();
+        assert_eq!(bars.len(), 2);
+        assert!(bars.contains(&"frame_rate") && bars.contains(&"upscaler_mode"));
+    }
+
+    #[test]
+    fn the_render_scale_takes_every_percent_and_keeps_its_names_first() {
+        let setting = SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap();
+        let bar = setting.slider().unwrap();
+        // The six stand where they always stood, with the values they always had.
+        let six: Vec<_> = setting.choices[..6].iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(
+            six,
+            [
+                ("native", 1.0),
+                ("ultra quality", 0.77),
+                ("quality", 2.0 / 3.0),
+                ("balanced", 0.58),
+                ("performance", 0.5),
+                ("ultra performance", 1.0 / 3.0),
+            ]
+        );
+        // Each percent is one choice and no more, and every choice is a percent of the bar.
+        for n in 33..=100 {
+            let of_n: Vec<_> = setting.choices.iter().filter(|c| bar.number(c.text) == Some(n)).collect();
+            assert_eq!(of_n.len(), 1, "{n}");
+            assert!((of_n[0].value * 100.0 - f64::from(n)).abs() < 0.34, "{n}: {}", of_n[0].value);
+            assert_eq!(bar.name(n), of_n[0].text.parse::<f64>().is_err().then_some(of_n[0].text), "{n}");
+        }
+        assert_eq!(setting.choices.len(), 68);
+        assert_eq!(bar.named.iter().map(|&(n, _)| n).collect::<Vec<_>>(), bar.stops);
+        assert_eq!(bar.usual.and_then(|n| bar.name(n)), setting.target.layer_default());
+        assert_eq!([0.32, 1.01, 0.33, 0.7123, 1.0].map(super::percent_of), [None, None, Some(33), Some(71), Some(100)]);
     }
 
     #[test]

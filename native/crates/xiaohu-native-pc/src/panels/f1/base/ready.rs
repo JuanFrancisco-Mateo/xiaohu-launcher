@@ -61,7 +61,7 @@ fn of_option(key: &str) -> &'static str {
 /// Why a row of the menu's own file cannot be changed.
 fn why(row: &str) -> &'static str {
     if row == "fps60" {
-        return extra::name("advice.fps60.card");
+        return extra::name(if super::sixty::is_clever() { "advice.fps60.card_clever" } else { "advice.fps60.card" });
     }
     let always = ALWAYS.iter().find(|(of, _)| *of == row).map(|(_, why)| *why);
     always.or_else(|| super::at_once::why(row)).or_else(|| lighting::locked(row).then(|| lighting::locked_note(row).map(extra::name)).flatten()).unwrap_or(LATER)
@@ -84,7 +84,9 @@ pub(in crate::panels::f1) fn not_ready(s: &State, item: Item) -> Option<&'static
         Item::Restart(_) | Item::ExportSave | Item::ImportSave | Item::AddPlayer | Item::SwitchPlayer | Item::ZipLogs | Item::Benchmark => true,
         Item::See | Item::Text | Item::Console | Item::KeyboardDriving | Item::Profile | Item::ResetControls | Item::ResetAll => true,
         Item::AutoDetect => true,
+        Item::MyProfiles => true,
         Item::Close | Item::SaveQuit | Item::SaveNow => true,
+        Item::Mods(_) | Item::Mod(_) | Item::ModAdd | Item::ModOpen | Item::ModCost | Item::ModCompare => true,
     };
     (!ready).then_some(LATER)
 }

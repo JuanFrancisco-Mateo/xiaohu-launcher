@@ -57,7 +57,7 @@ pub(crate) use xiaohu_native_core::patience::Patience;
 pub(crate) use saves::{free_on_disk, roomy, settle as saves_settle};
 pub(crate) use skip::skip_films;
 pub(crate) use title::by_a_name_that_fits;
-pub(crate) use threads::{hold_render_threads, somebody_waits};
+pub(crate) use threads::{ThreadIsFor, hold_render_threads, somebody_waits, thread_is_for};
 pub use window::Messages;
 
 /// The game as the system knows it.
@@ -222,7 +222,26 @@ fn reading_threads() -> usize {
 
 /// How much of the world the game should aim for at first with a card of so many bytes: for one with less than 10 GiB, a third of them.
 fn small_card(bytes: u64) -> Option<u64> {
-    (bytes != 0 && bytes < 10 << 30).then_some(bytes / 3)
+    static LINE: OnceLock<u64> = OnceLock::new();
+    let line = *LINE.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_CARD10_WHOLE");
+        if on {
+            tracing::info!("streamed memory: a card sold with 10 GB counts as one with room for the console's budgets (XIAOHU_NATIVE_CARD10_WHOLE=1)");
+        }
+        small_below(on)
+    });
+    third_of_a_small(bytes, line)
+}
+
+/// A card with less than this is a small one. A card sold with 10 GB shows a little less than 10 GiB (an RTX 3080 has 10,053 MiB), so by the plain
+/// number it is one, too: its textures begin at a third and give way with a tenth of the card still free. `whole` (`XIAOHU_NATIVE_CARD10_WHOLE=1`, off by
+/// itself) draws the line where F1's presets have it (`panels/f1/picture.rs`).
+fn small_below(whole: bool) -> u64 {
+    if whole { 19 << 29 } else { 10 << 30 }
+}
+
+fn third_of_a_small(bytes: u64, line: u64) -> Option<u64> {
+    (bytes != 0 && bytes < line).then_some(bytes / 3)
 }
 
 /// The engine begins a frame: once a second what it aims to have follows the room on the card, if that has little memory.
@@ -233,6 +252,11 @@ pub(crate) fn frame() {
 /// More memory for what is streamed, where the engine would stop itself for want of it: whether there is some.
 pub(crate) fn more_streamed_memory() -> bool {
     streamed::more_room()
+}
+
+/// Whether the detail of textures hangs on the room there is on the card, as on one with little memory.
+pub(crate) fn budgets_follow() -> bool {
+    streamed::budgets_follow()
 }
 
 /// How the game's memory stands, for the log; nothing if it is not ours.
@@ -285,4 +309,18 @@ fn text(at: *const c_char) -> Option<String> {
 fn registration() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Relaxed)
+}
+
+#[cfg(test)]
+mod small_card_tests {
+    use super::{small_below, third_of_a_small};
+
+    #[test]
+    fn a_card_sold_with_10_gb_is_no_small_one_where_that_is_wanted() {
+        // Nobody knows; cards of 6, 8, 10 and 12 GB as Windows shows them.
+        let small = |whole| [0u64, 5_991, 7_891, 10_053, 11_943].map(|mib| third_of_a_small(mib << 20, small_below(whole)).is_some());
+        assert_eq!(small(false), [false, true, true, true, false], "as it was");
+        assert_eq!(small(true), [false, true, true, false, false]);
+        assert_eq!(third_of_a_small(7_890 << 20, small_below(true)), Some(2_630 << 20));
+    }
 }

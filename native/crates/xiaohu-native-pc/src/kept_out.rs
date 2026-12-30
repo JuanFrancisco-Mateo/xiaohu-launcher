@@ -1,6 +1,9 @@
 //! What this program does not do, and must not come to do again when later work is taken in: the network, the driver's settings, ways round the checks of
 //! others, add-ons that were not bought.
 //!
+//! One thing that stood here has changed by the owner's wish (29 December 2026): libraries of others come in where the player has switched them on, and by
+//! one way, `mods.rs`. Classic's loader, which takes whatever lies in its folders until somebody says no, stays out.
+//!
 //! Two looks: at what this very program asks Windows for (its imports), and at the words of its sources.
 use std::path::{Path, PathBuf};
 
@@ -102,7 +105,7 @@ fn its_sources_have_none_of_what_was_cut() {
         ("bench_", "remote"),
         ("bench-", "remote"),
         ("REMOTE_", "PATCH"),
-        // Libraries of others out of a folder, and another name for the program meanwhile.
+        // Classic's loader of libraries of others, which is on by itself (what `mods.rs` loads is not), and another name for the program meanwhile.
         ("load_", "mods"),
         ("HOST_", "NAME"),
         // The trainer: options that change how the game plays.
@@ -129,6 +132,18 @@ fn its_sources_have_none_of_what_was_cut() {
         found.extend(cut.iter().filter(|word| text.contains(&***word) && !may(file, word)).map(|word| format!("{}: {word}", file.display())));
     }
     assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Libraries of others are loaded in one place, by one call, which only takes whole paths and searches nowhere but beside them and in Windows' folder.
+#[test]
+fn mods_come_in_by_one_way() {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let of = |name: &str| std::fs::read_to_string(here.join(name)).unwrap();
+    let call = ["LoadLibrary", "ExW("].concat();
+    assert_eq!([of("mods.rs").matches(&call).count(), of("vise.rs").matches(&call).count()], [1, 0]);
+    assert!(!of("mods.rs").contains(&["SEARCH_", "APPLICATION_DIR"].concat()));
+    // (What a library has hooked would lead nowhere.)
+    assert!(!of("mods.rs").contains(&["Free", "Library"].concat()));
 }
 
 /// The licence of the sources asks for it: what is given out compiled has its source here.

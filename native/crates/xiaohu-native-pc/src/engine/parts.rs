@@ -22,6 +22,8 @@ pub(crate) enum When {
     /// Where there are few cores and `XIAOHU_NATIVE_FEW_CORES=1` asks for all that is for them (`xiaohu-native-core`, `few.rs`), and by itself where the game
     /// has no more than four threads.
     FewCoresAsked,
+    /// With `XIAOHU_NATIVE_FEW_CORES_SET=1` where there are few cores, all of one kind (`few::set`), else nowhere.
+    InTheSet,
     Never,
 }
 
@@ -54,7 +56,8 @@ impl Part {
         let by_itself = || match self.when {
             When::Always => true,
             When::WithFew => few(),
-            When::FewCoresAsked => xiaohu_native_core::few::on(self.switch, xiaohu_native_core::few::four_threads()),
+            When::FewCoresAsked => xiaohu_native_core::few::on(self.switch, xiaohu_native_core::few::four_threads() || xiaohu_native_core::few::set()),
+            When::InTheSet => xiaohu_native_core::few::set(),
             When::Never => false,
         };
         let said = std::env::var_os(self.switch).is_some().then(|| xiaohu_native_core::switch::on(self.switch));
@@ -109,8 +112,11 @@ pub(crate) static HITS_REST: Part = Part::new("hits_rest", "XIAOHU_NATIVE_PC_HIT
 /// Without it, our own light around is worked out once for four pixels at one depth (`render/estimate.rs`). Not by itself until somebody has compared the
 /// pictures.
 pub(crate) static ESTIMATE_SHARED: Part = Part::new("estimate_shared", "XIAOHU_NATIVE_ESTIMATE_SHARED", When::Never);
+/// Without it, what the screen does not show is reflected as the light around, where it else is black (`render/estimate.rs`, `over_misses`). Not by itself
+/// until somebody has compared the pictures.
+pub(crate) static REFLECT_ROOM: Part = Part::new("reflect_room", "XIAOHU_NATIVE_REFLECT_ROOM", When::Never);
 /// With it, what rays can hit is fetched before the engine goes through it ([`super::ray_ahead`]).
-pub(crate) static RAY_AHEAD: Part = Part::new("ray_ahead", "XIAOHU_NATIVE_PC_RAY_AHEAD", When::Never);
+pub(crate) static RAY_AHEAD: Part = Part::new("ray_ahead", "XIAOHU_NATIVE_PC_RAY_AHEAD", When::InTheSet);
 /// A worker that is not asleep yet is woken without the system ([`super::bedside`]). Meant for few processors; not by itself until a run has shown it.
 pub(crate) static WAKES: Part = Part::new("wakes", "XIAOHU_NATIVE_PC_WAKES", When::Never);
 /// Fewer workers look on for a job before they sleep, by how many fast processors there are ([`super::jobs`]). Meant for few processors; by itself with four
@@ -121,12 +127,17 @@ pub(crate) static FEW_LOOK: Part = Part::new("few_look", "XIAOHU_NATIVE_PC_FEW_L
 pub(crate) static FAST_CORES: Part = Part::new("fast_cores", "XIAOHU_NATIVE_PC_FAST_CORES", When::Never);
 /// The world's own jobs (things, people, cars and what is to be loaded for them) come to the same end in fewer steps ([`super::fast_sim`], without what makes
 /// anything move less often). Not by itself until a run with few processors has shown it. How such work is cut into pieces stays ours while it is held off.
-pub(crate) static WORLD_JOBS: Part = Part::new("world_jobs", "XIAOHU_NATIVE_PC_WORLD_JOBS", When::Never);
+pub(crate) static WORLD_JOBS: Part = Part::new("world_jobs", "XIAOHU_NATIVE_PC_WORLD_JOBS", When::InTheSet);
 /// Two threads the frame waits for keep their processor ([`super::one_shot`]). Meant for few processors; not by itself until a run has shown it.
-pub(crate) static KEEP_YIELD: Part = Part::new("keep_yield", "XIAOHU_NATIVE_PC_KEEP_YIELD", When::Never);
+pub(crate) static KEEP_YIELD: Part = Part::new("keep_yield", "XIAOHU_NATIVE_PC_KEEP_YIELD", When::InTheSet);
 /// Who waits for his turn in a queue lets the others run ([`super::queue_turn`]). Not by itself: measured 28 Dec 2026 together with [`LOCK_LOOP`] on 16
 /// threads, the two cost 10 of 71 frames a second in the city, and brought frames over 40 ms.
 pub(crate) static QUEUE_TURN: Part = Part::new("queue_turn", "XIAOHU_NATIVE_PC_QUEUE_TURN", When::Never);
+
+/// A barrier of the engine's for a texture that no change of layout of ours waits for is waited for as well, by everything, where [`EXACT_WAITS`] is off
+/// (`render/recorder.rs`, `at_the_same_place`): what is copied into while an earlier program may still read it, and targets and depth that stay ones.
+/// Without it such a program can read half of the old and half of the new. Not by itself until a run has shown what it costs.
+pub(crate) static TEXTURE_WAITS: Part = Part::new("texture_waits", "XIAOHU_NATIVE_PC_TEXTURE_WAITS", When::Never);
 /// Between two commands of the engine's it is waited for what the engine says, not for everything (`render/waits.rs`). Not by itself until a run on each
 /// kind of card has shown the same pictures: the engine is known to forget waits, and one for everything hides whatever else it forgets.
 pub(crate) static EXACT_WAITS: Part = Part::new("exact_waits", "XIAOHU_NATIVE_PC_EXACT_WAITS", When::Never);
@@ -156,6 +167,14 @@ pub(crate) static FG_SLEEPS: Part = Part::new("fg_sleeps", "XIAOHU_NATIVE_FG_SLE
 pub(crate) static FG_OWN_WAITS: Part = Part::new("fg_own_waits", "XIAOHU_NATIVE_FG_OWN_WAITS", When::Never);
 /// People a few steps away have fewer joints and a simpler look ([`super::body_detail`]). It is seen, so never by itself.
 pub(crate) static BODY_DETAIL: Part = Part::new("body_detail", "XIAOHU_NATIVE_BODY_DETAIL", When::Never);
+/// The same by the screen's lines, only the distances; and each third of it alone, to measure. Not by themselves until a run has shown what they are worth.
+pub(crate) static BODY_BY_SCREEN: Part = Part::new("body_by_screen", "XIAOHU_NATIVE_BODY_BY_SCREEN", When::Never);
+pub(crate) static BODY_JOINTS: Part = Part::new("body_joints", "XIAOHU_NATIVE_BODY_JOINTS", When::Never);
+pub(crate) static BODY_LOOKS: Part = Part::new("body_looks", "XIAOHU_NATIVE_BODY_LOOKS", When::Never);
+pub(crate) static BODY_COUNTS: Part = Part::new("body_counts", "XIAOHU_NATIVE_BODY_COUNTS", When::Never);
+/// While no water is in the picture the title works it out 30 times a second, not in every frame ([`super::water_rest`]). Not by itself until a run has shown
+/// what it is worth, and that nothing floats otherwise.
+pub(crate) static WATER_REST: Part = Part::new("water_rest", "XIAOHU_NATIVE_PC_WATER_REST", When::Never);
 static NOTHING: Part = Part::new("nothing", "XIAOHU_NATIVE_PC_NOTHING", When::Never);
 
 /// Who waits for a lock looks before it reaches ([`super::lock_loop`]). (Bytes that a thread may stand in cannot change while the game runs.) Not by itself,
@@ -165,6 +184,16 @@ pub(crate) static LOCK_LOOP: Part = Part::new("lock_loop", "XIAOHU_NATIVE_PC_LOC
 /// Draws of a frame that are shown the same buffer share one slot of the views' ring (`render/recorder.rs`, `slot_of_cell`). Not by itself until a run has
 /// shown the same pictures.
 pub(crate) static SAME_VIEWS: Part = Part::new("same_views", "XIAOHU_NATIVE_PC_SAME_VIEWS", When::Never);
+
+/// In a fight cars keep their full detail less far ([`super::car_detail`]). Not by itself: one can see it.
+pub(crate) static FIGHT_CARS: Part = Part::new("fight_cars", "XIAOHU_NATIVE_FIGHT_CARS", When::Never);
+
+/// Leaves, fences and nets throw no sun shadow far away (`render/purpose.rs`, `is_far_cutout`; every card). It is seen, so never by itself.
+pub(crate) static CUTOUT_SHADOWS_NEAR: Part = Part::new("cutout_shadows_near", "XIAOHU_NATIVE_CUTOUT_SHADOWS_NEAR", When::Never);
+
+/// The sun's shadows go to maps of half the width only when the title has asked for them for five seconds ([`super::sun_form`]). Not by itself until a run
+/// has shown that they jump without it.
+pub(crate) static STEADY_SUN_SHADOWS: Part = Part::new("steady_sun_shadows", "XIAOHU_NATIVE_PC_STEADY_SUN_SHADOWS", When::Never);
 
 /// The bounds of the particles' emitters lie in the card's memory and come back (`render/rings.rs`). (Chosen when a buffer is made.)
 pub(crate) static RINGS: Part = Part::new("rings", "XIAOHU_NATIVE_PC_RINGS", When::Never);
@@ -179,9 +208,9 @@ pub(crate) static SECONDS_BACK: Part = Part::new("seconds_back", "XIAOHU_NATIVE_
 pub(crate) static CONSOLE_ONLY: Part = Part::new("console_only", "XIAOHU_NATIVE_PC_CONSOLE_ONLY", When::Always);
 
 /// Those that can take turns.
-static PARTS: [&Part; 25] = [
-    &RAY_REST, &HITS_REST, &ESTIMATE_SHARED, &RAY_AHEAD, &WAKES, &FEW_LOOK, &FAST_CORES, &WORLD_JOBS, &KEEP_YIELD, &QUEUE_TURN, &SCRIBE, &PORTER, &EXACT_WAITS, &ONE_WAIT, &FEWER_CHANGES, &DISCARDS, &ROWS_ASKED,
-    &SECOND_QUEUE, &FG_PASS, &FG_SHOW, &FG_SLEEPS, &FG_OWN_WAITS, &SAME_VIEWS, &BODY_DETAIL, &NOTHING,
+static PARTS: [&Part; 35] = [
+    &RAY_REST, &HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &RAY_AHEAD, &WAKES, &FEW_LOOK, &FAST_CORES, &WORLD_JOBS, &KEEP_YIELD, &QUEUE_TURN, &SCRIBE, &PORTER, &EXACT_WAITS, &ONE_WAIT, &FEWER_CHANGES, &DISCARDS, &ROWS_ASKED,
+    &SECOND_QUEUE, &FG_PASS, &FG_SHOW, &FG_SLEEPS, &FG_OWN_WAITS, &SAME_VIEWS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &FIGHT_CARS, &WATER_REST, &CUTOUT_SHADOWS_NEAR, &STEADY_SUN_SHADOWS, &TEXTURE_WAITS, &NOTHING,
 ];
 
 // ---------------------------------------------------------------------------
@@ -413,11 +442,18 @@ mod tests {
     fn what_no_run_has_shown_is_not_there_by_itself() {
         // (With few cores this one can be asked for together with others. Without a word it is there with four threads or fewer alone.)
         assert!(matches!(FEW_LOOK.when, When::FewCoresAsked));
-        if ["XIAOHU_NATIVE_PC_FEW_LOOK", "XIAOHU_NATIVE_FEW_CORES", "XIAOHU_NATIVE_PC_PARTS"].iter().all(|n| std::env::var_os(n).is_none()) {
+        if ["XIAOHU_NATIVE_PC_FEW_LOOK", "XIAOHU_NATIVE_FEW_CORES", "XIAOHU_NATIVE_FEW_CORES_SET", "XIAOHU_NATIVE_PC_PARTS"].iter().all(|n| std::env::var_os(n).is_none()) {
             assert_eq!(FEW_LOOK.wanted(), xiaohu_native_core::few::four_threads());
         }
-        for part in [&HITS_REST, &ESTIMATE_SHARED, &FAST_CORES, &WORLD_JOBS, &WAKES, &SAME_VIEWS, &KEEP_YIELD, &EXACT_WAITS, &DISCARDS, &ROWS_ASKED, &RINGS, &FG_SLEEPS, &FG_OWN_WAITS] {
+        for part in [&HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &FAST_CORES, &WAKES, &SAME_VIEWS, &EXACT_WAITS, &DISCARDS, &ROWS_ASKED, &RINGS, &FG_SLEEPS, &FG_OWN_WAITS, &FIGHT_CARS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &WATER_REST, &CUTOUT_SHADOWS_NEAR, &STEADY_SUN_SHADOWS, &TEXTURE_WAITS] {
             assert!(matches!(part.when, When::Never), "{}", part.word);
+        }
+        // (These come together, and only when they are asked for.)
+        for part in [&RAY_AHEAD, &WORLD_JOBS, &KEEP_YIELD] {
+            assert!(matches!(part.when, When::InTheSet), "{}", part.word);
+            if [part.switch, "XIAOHU_NATIVE_FEW_CORES_SET", "XIAOHU_NATIVE_PC_PARTS"].iter().all(|n| std::env::var_os(n).is_none()) {
+                assert!(!part.wanted(), "{}", part.word);
+            }
         }
     }
 

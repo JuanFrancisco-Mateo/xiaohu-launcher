@@ -27,7 +27,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Resolution | `resolution` | works |
 | Frame rate cap | `frame_rate` | works |
 | Upscaler | `upscaler` | works |
-| DLSS/FSR4 | `upscaler_mode` | works |
+| Render scale (DLSS/FSR) | `upscaler_mode` | works; a bar from 33 to 100 percent of the width (`render_scale.rs`), the modes are marks on it, given when it is let go |
 | Frame generation | `frame_generation` | works |
 | Ray tracing | menu `ray_tracing` | works |
 | NVIDIA Reflex | `reflex` | works |
@@ -39,7 +39,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Presets | menu `picture_preset` | nat-menu |
-| 60 fps | menu `fps60` | next start (`base/begin.rs`) |
+| 60 fps | menu `fps60` | next start (`base/begin.rs`; by the card and the picture with `XIAOHU_NATIVE_FPS60_CLEVER=1`: `base/sixty.rs`) |
 | Simpler far things | menu `optimised` | next start |
 | Our own lead (Reflex) | menu `reflex_own_lead` | next start |
 
@@ -57,7 +57,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Bars beside the pause menu and map | menu `pause_bars` | works |
 | Black bars in cutscenes | menu `cutscene_bars` | works |
 | Upscaler | `upscaler` | works; says so when the one chosen is not to be had (DLSS on a card without it) |
-| DLSS/FSR4 | `upscaler_mode` | works |
+| Render scale (DLSS/FSR) | `upscaler_mode` | works; a bar from 33 to 100 percent of the width (`render_scale.rs`), the modes are marks on it, given when it is let go |
 | Render scale (title's) | `scaling_mode` | works, from the next start (`scale.rs`); only under the game's own upscaler. Not chosen, the game draws two thirds of the output, and the row says so: every pixel is "1/1" chosen by hand |
 | Frame rate cap | `frame_rate` | works |
 | NVIDIA Reflex | `reflex` | works |
@@ -630,7 +630,7 @@ Needs `xiaohu-native-coop`, `xiaohu-native-mp` in the native program. Settings: 
 | Settings: import, export | `share.rs` | nat-menu |
 | Settings: import and export controls | `share.rs` | nat-menu |
 | Settings: auto-detect run again, with its list and UNDO | `rig` | nat-menu (needs the card and processor facts of `rig`) |
-| Settings: reset all to play defaults | all rows | nat-menu |
+| Settings: reset all to play defaults | all rows | works: every row goes back to what it is by itself (DLSS or FSR at Quality, sharpening 0.2 by RCAS, rays by the card); the frame rate cap and `nvapi_cvv` stay |
 | Save data: import a save (list), export the save | data folder | works (`src/player/`) |
 | Shaders: preload and restart | `look.preload` | works: looks for what is missing at the next start |
 | Shaders: clear and restart | `look.clear_shaders` | works: compiled pipelines only |
@@ -647,7 +647,7 @@ Needs `xiaohu-native-coop`, `xiaohu-native-mp` in the native program. Settings: 
 | Hold V: the menu hidden; hold B: compare with the last edit |  | nat-menu |
 | Settings advisor: 7 goals, apply now |  | nat-menu |
 | Settings advisor: 7 goals, run benchmark; plan page; results page | `optimise`, `route`, `bench_run.rs` | the run works (`scene::bench::ready` and `results`): measured at three places instead of along a flight, the winner is not saved as a slot. The menu's pages: nat-menu |
-| Profiles: 6 slots (save, load, rename, duplicate, restore session, before a test, earlier session, import, export) | `GraphicsProfiles\profile-N.ini` | nat-menu |
+| My profiles (also F1 > Picture > My profiles): up to 10 of the picture and performance rows (save as new, load, undo, overwrite, rename, delete), the benchmark's results in the first 6; restore session, before a test, earlier session, import, export | `GraphicsProfiles\profile-N.ini`, the name: `profile_name_N` in `menu_style.ini` | works (`f1/mine.rs`) |
 | Changed settings: each with its opening value |  | nat-menu |
 | About |  | nat-menu |
 

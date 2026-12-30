@@ -5,7 +5,7 @@
 //! `controls.ini` (read by `crate::panels::f1::base::modules::gameinput`).
 
 use crate::panels::f1::base::ours;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use super::State;
 use super::menu;
@@ -140,6 +140,7 @@ pub(super) fn words(row: &str, what: &str) -> &'static str {
         ("ds_aim_trigger" | "ds_shoot_trigger" | "ds_brake_trigger" | "ds_gas_trigger", "about") => "ds_own_trigger",
         ("ds_lightbar_first" | "ds_lightbar_second", "about") => "ds_lightbar_own",
         ("ds_swipe_up" | "ds_swipe_down" | "ds_swipe_left" | "ds_swipe_right", "about") => "ds_swipe",
+        ("fps60", "about") if super::base::sixty::is_clever() => "fps60_clever",
         ("ds_swipe_up_hold" | "ds_swipe_down_hold" | "ds_swipe_left_hold" | "ds_swipe_right_hold", "about") => "ds_swipe_hold",
         _ => row,
     };
@@ -205,7 +206,7 @@ const VIBRATION_STRENGTHS: &[(&str, &str)] = &[
 const STRENGTH_STEPS: &[(&str, &str)] = &[("5", "5%"), ("1", "1%"), ("2", "2%"), ("10", "10%"), ("20", "20%"), ("25", "25%")];
 
 /// Xiaohu Native's PRESETS row (`super::picture`): CUSTOM, then from the most
-/// frames to the best picture.
+/// frames to the best picture, and after those the one that aims at a PS5 Pro.
 const PICTURE_PRESETS: &[(&str, &str)] = &[
     ("custom", "look.start.picture_preset.custom"),
     ("ultra", "look.start.picture_preset.ultra"),
@@ -214,6 +215,7 @@ const PICTURE_PRESETS: &[(&str, &str)] = &[
     ("high", "look.start.picture_preset.high"),
     ("veryhigh", "look.start.picture_preset.veryhigh"),
     ("max", "look.start.picture_preset.max"),
+    ("pro", "look.start.picture_preset.pro"),
 ];
 
 /// Xiaohu Native's TEXTURE LOD BIAS values (`crate::panels::f1::base::gpu::mip_bias`): off (the
@@ -1217,6 +1219,54 @@ pub(super) fn live_row(key: &str) -> bool {
     LIVE_ROWS.contains(&key)
 }
 
+/// Whether a change of row `key` counts from the next start on: a click on it does nothing to this run. (Who switched "60 fps" off and on in play saw no
+/// difference, and nothing said that it waits.)
+pub(super) fn from_next_start(key: &str) -> bool {
+    // (One that cannot be changed says so itself.)
+    if super::lighting::locked(key) {
+        return false;
+    }
+    // (A setting of this program knows when it counts.)
+    if let Some(waits) = ours::waits(key) {
+        return waits;
+    }
+    let at_once = super::picture::live(key)
+        || super::lighting::live(key)
+        || live_row(key)
+        || xiaohu_native_input::dualsense::is(key)
+        || matches!(
+            key,
+            "display_mode" | "fps_line" | "what_limits_fps" | "map_key_speed" | "perf_overlay" | "lt_strength" | "rt_strength" | "strength_step" | "sensitivity"
+                | "invert_y" | "vehicle_auto_center" | "gas_rise" | "wheel_invert" | "lmb_melee" | "mouse_linear_look" | "trigger_vibration_strength"
+        )
+        || ["panel_", "stats_", "vibration_"].iter().any(|of| key.starts_with(of))
+        || (key == "ds_haptics" && crate::panels::f1::base::modules::gameinput::dualsense_haptics_live());
+    !at_once
+}
+
+/// What each row that counts from the next start on was before the first change in this run.
+static BEGAN: OnceLock<Vec<Option<usize>>> = OnceLock::new();
+
+/// Before a change: what this run began with. (The menu's file is read once for all rows, and not for each.)
+fn began(s: &mut State) {
+    if BEGAN.get().is_none() {
+        menu::read_values(s);
+        let all = (0..STARTS.len()).map(|i| from_next_start(STARTS[i].key).then(|| current(s, i))).collect();
+        let _ = BEGAN.set(all);
+    }
+}
+
+/// The value this run has of row `i`, where that was changed since and counts from the next start on.
+pub(super) fn this_run(s: &State, i: usize) -> Option<usize> {
+    let was = BEGAN.get()?.get(i).copied().flatten()?;
+    (was != current(s, i) && !fixed(i) && from_next_start(STARTS[i].key)).then_some(was)
+}
+
+/// Whether row `i` was changed in this run and counts from the next start on.
+pub(super) fn waits(s: &State, i: usize) -> bool {
+    this_run(s, i).is_some()
+}
+
 /// The variable's value for row `o` at its value `to`, as `xiaohu-native run` sets it
 /// at the start: none for the row's default (the feature's own default).
 fn live_value(o: &Start, to: usize) -> Option<&'static str> {
@@ -1300,8 +1350,23 @@ pub(super) fn pick(s: &mut State, i: usize, to: usize) {
     }
 }
 
+/// A row that is a setting of this program goes back to what that is by itself. Its first value need not be that: the window covers the screen, the screen's
+/// effects are on, RCAS sharpens, and rays go by the card. False: the menu's own file keeps the row, whose first value it is.
+pub(super) fn clear(s: &mut State, i: usize) -> bool {
+    let _ = began(s);
+    let key = STARTS[i].key;
+    let Some(went) = ours::clear(key) else { return false };
+    if let Err(why) = went {
+        tracing::warn!("menu: {key}: {why}");
+        s.menu.note = Some(why);
+    }
+    true
+}
+
 /// A start option set to its value `to` and kept.
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
+    // (Before the first change: what this run began with.)
+    began(s);
     let o = &STARTS[i];
     let value = o.values[to].0;
     if o.key == "panel_shown" {

@@ -149,8 +149,16 @@ mod tests {
         let (go_on, waits) = std::sync::mpsc::channel::<()>();
         let one = std::thread::Builder::new().name("stands still".into()).spawn(move || waits.recv().is_err()).unwrap();
         let mut looks = Looks::default();
-        looks.list();
-        let id = looks.threads.iter().find(|t| t.name() == "stands still").expect("it is among them").id();
+        // (A thread gives itself its name when it begins to run, which can be a while after it was made.)
+        let id = (0..400).find_map(|_| {
+            looks.list();
+            let found = looks.threads.iter().find(|t| t.name() == "stands still").map(Thread::id);
+            if found.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            found
+        });
+        let id = id.expect("it is among them");
         let mut number = || looks.look().into_iter().find(|l| l.0 == id).map(|l| l.1);
         // (Until it has got into its wait.)
         let mut last = number();

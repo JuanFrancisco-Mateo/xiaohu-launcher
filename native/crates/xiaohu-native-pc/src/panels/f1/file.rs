@@ -143,6 +143,10 @@ impl File {
 
 /// The values an option takes, for its comment and for a warning.
 pub(super) fn values(setting: &Setting) -> String {
+    if super::render_scale::is(setting) {
+        let modes: Vec<_> = setting.choices.iter().map(|c| c.text).filter(|text| super::render_scale::is_mode(text)).collect();
+        return format!("default, {}, or a part of the width from 0.33 to 1", modes.join(", "));
+    }
     let numbers: Vec<Option<i64>> = setting
         .choices
         .iter()

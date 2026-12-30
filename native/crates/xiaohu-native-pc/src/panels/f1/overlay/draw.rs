@@ -3,7 +3,7 @@
 //! menu has beyond Classic's is drawn in the same way: the search, the switch for all settings, the buttons over the foot with their menus.
 //!
 //! Sizes are Classic's units: 1120 x 826 for the box, one a texel at 1080 lines.
-use super::dmenu::{ActionBar, BarLine, BarMenu, BarSpot, EntryLook, Hit, Hits, Mark, MenuRow, MenuView, RowKind, Tone, WARNS};
+use super::dmenu::{ActionBar, BarLine, BarMenu, BarSpot, EntryLook, Hit, Hits, Knob, Mark, MenuRow, MenuView, RowKind, Tone, WARNS};
 use crate::panels::brand::canvas::*;
 use crate::panels::brand::font::{Weight, measure_proportional};
 use crate::panels::brand::pen::{Ink, NONE, Pen, Rgb, solid};
@@ -427,6 +427,12 @@ fn setting(p: &mut Pen, v: &MenuView, g: &Geo, i: usize, [y0, y]: [f32; 2], hits
     let well = [from, y - 10.5, to, y + 10.5];
     let mut back = None;
     let shown = |on: Rgb| if dim { ink::DIM } else { on };
+    if let RowKind::Slider(knob) = kind {
+        slider(p, i, [from, to], [y0, y], value, knob, picked, dim, hits);
+        let tag = tagged.map(|[a, b]| (p.at(a) as u32, p.at(b) as u32));
+        hits.rows.push((i, p.place([left, y0, right, y0 + ROW_H]), None, tag));
+        return;
+    }
     match toggle {
         Some(on) => {
             let (x, middle, k) = (p.at(from), p.at(y), p.k);
@@ -459,6 +465,31 @@ fn setting(p: &mut Pen, v: &MenuView, g: &Geo, i: usize, [y0, y]: [f32; 2], hits
     }
     let tag = tagged.map(|[a, b]| (p.at(a) as u32, p.at(b) as u32));
     hits.rows.push((i, p.place([left, y0, right, y0 + ROW_H]), back.map(|[a, b]| (a, b)), tag));
+}
+
+/// A value over the bar it is a place on: filled up to the knob, with a line at each mark.
+#[allow(clippy::too_many_arguments)]
+fn slider(p: &mut Pen, i: usize, [from, to]: [f32; 2], [y0, y]: [f32; 2], value: &str, knob: &Knob, picked: bool, dim: bool, hits: &mut Hits) {
+    let well = [from, y - 13.0, to, y + 13.0];
+    p.round(well, 4.5, if picked { ink::WELL } else { ink::WELL_QUIET }, if picked { 1.1 } else { 1.0 }, if picked { ink::PICKED_WELL } else { ink::EDGE_WELL });
+    let ink = if dim { ink::DIM } else if picked { ink::CHOICE_PICKED } else { ink::CHOICE };
+    let weight = if picked { Weight::SemiBold } else { Weight::Regular };
+    let wide = p.wide(value, 13.0, weight);
+    p.words(((from + to - wide) / 2.0).max(from + 8.0), y - 3.5, value, 13.0, weight, ink, to - 8.0);
+    let (left, right, line) = (from + 10.0, to - 10.0, y + 8.0);
+    let at = |of: u16| left + (right - left) * f32::from(of) / f32::from(u16::MAX);
+    p.round([left, line - 1.5, right, line + 1.5], 1.5, ink::TRACK, 0.0, NONE);
+    let on = if dim { ink::THUMB } else { ink::AMBER };
+    if knob.at > 0 {
+        p.round([left, line - 1.5, at(knob.at), line + 1.5], 1.5, on, 0.0, NONE);
+    }
+    for x in knob.marks.map(at) {
+        p.round([x - 0.8, line - 3.5, x + 0.8, line + 3.5], 0.5, ink::THUMB, 0.0, NONE);
+    }
+    let x = at(knob.at);
+    p.round([x - 4.0, line - 4.0, x + 4.0, line + 4.0], 4.0, on, 0.0, NONE);
+    let bar = [p.at(left) as u32, p.at(right) as u32];
+    hits.slides.push((i, p.place([from, y0, to, y0 + ROW_H]), bar));
 }
 
 /// The values one of which is being chosen, below the row's box or above it.
@@ -569,8 +600,13 @@ fn foot(p: &mut Pen, v: &MenuView, g: &Geo, hits: &mut Hits) {
     }
     if let Some(waiting) = &v.waiting {
         let says = format!("* {} ({}): {}. {}", waiting.title, waiting.rows.len(), waiting.rows.join(", "), waiting.how);
-        let wide = p.wide(&says, 11.5, Weight::Regular).min(g.w - 32.0);
-        p.words((g.w - wide) / 2.0, y + 26.0, &says, 11.5, Weight::Regular, ink::COUNTER, g.w - 14.0);
+        let wide = p.wide(&says, 11.5, Weight::SemiBold).min(g.w - 32.0);
+        let x = (g.w - wide) / 2.0;
+        p.words(x, y + 26.0, &says, 11.5, Weight::SemiBold, mark(Mark::Warn), g.w - 14.0);
+        // (A click on it opens the menu beside "Save", where "Save and restart now" is the first.)
+        if v.bar.is_some() {
+            hits.bar.push((BarSpot::SaveMore, p.place([x - 6.0, y + 16.0, (x + wide + 6.0).min(g.w - 12.0), y + 36.0])));
+        }
     }
     p.text = text;
 }

@@ -1018,8 +1018,13 @@ unsafe fn apply_play_cli_overrides(
                 set_var("XIAOHU_UPSCALER", "dlss");
                 set_var("XIAOHU_UPSCALER_SCALE", "1.0");
             }
+            // A part of the width, as the render scale's slider writes it.
+            part if part.parse::<f64>().is_ok_and(|part| (0.33..1.0).contains(&part)) => {
+                set_var("XIAOHU_UPSCALER", "dlss");
+                set_var("XIAOHU_UPSCALER_SCALE", part);
+            }
             other => anyhow::bail!(
-                "unknown --dlss mode {other:?} (expected dlaa, ultraquality, quality, balanced, performance, ultraperformance, fsr, or off)"
+                "unknown --dlss mode {other:?} (expected dlaa, ultraquality, quality, balanced, performance, ultraperformance, a part of the width from 0.33 to 0.99, fsr, or off)"
             ),
         }
     }

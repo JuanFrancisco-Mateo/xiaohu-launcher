@@ -5,7 +5,10 @@
 //!
 //! `XIAOHU_NATIVE_BENCHMARK=<goal>` runs it instead of a scene, and only with a data folder that is a copy: [`ready`] makes that and says how the game has to be
 //! started. The settings are tried out, none is written. What came of it is in `benchmark.txt` there, as lines for `settings.ini` ([`results`]).
+//!
+//! `mods 0` to `mods 3` in the place of a goal is one start of the comparison with and without mods ([`ROUNDS`]).
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -35,6 +38,25 @@ const CHECKS: u128 = 20_000;
 /// What a value takes beside that, and a place: until every pipeline is there, and until the world is.
 const BETWEEN: u128 = 2_000;
 const TRAVELS: u128 = 10_000;
+
+/// The starts of the comparison with and without mods. What a mod has put into the game cannot be taken out while it runs, and what it does there goes
+/// by none of our calls: so each needs a start of its own. With, without, without, with: what changes slowly on the PC meanwhile falls on both alike.
+pub(crate) const ROUNDS: usize = 4;
+/// How long each is measured, at the first of [`STOPS`].
+const ROUND: u128 = 20_000;
+/// What they measured, a line each, in the copy.
+const ROUNDS_FILE: &str = "benchmark-mods.txt";
+/// The launcher's "Load mods" is off.
+const NO_MODS: &str = "XIAOHU_NATIVE_NO_MODS";
+
+fn has_mods(round: usize) -> bool {
+    matches!(round, 0 | 3)
+}
+
+/// Which start of the comparison is asked for, if it is one.
+fn round(asked: &str) -> Option<usize> {
+    asked.trim().strip_prefix("mods ")?.parse().ok().filter(|&round| round < ROUNDS)
+}
 
 type Value = &'static [(&'static str, &'static str)];
 
@@ -76,6 +98,8 @@ pub(crate) struct Told {
     pub(crate) tries: Vec<(&'static str, &'static str)>,
     /// What was picked is checked.
     pub(crate) checks: bool,
+    /// Mods are compared: whether they are there now.
+    pub(crate) mods: Option<bool>,
     /// How long all of it still takes, about.
     pub(crate) left_ms: u128,
 }
@@ -124,6 +148,8 @@ pub(super) struct Bench {
     checks: Vec<f32>,
     picks: Option<Vec<usize>>,
     file: PathBuf,
+    /// One start of the comparison with and without mods, and nothing is tuned.
+    round: Option<usize>,
 }
 
 impl Bench {
@@ -144,7 +170,12 @@ impl Bench {
         fixed.retain(|(key, _)| can(key));
         let others = tuned.iter().enumerate().flat_map(|(i, t)| (1..t.values.len()).map(move |v| (i, v)));
         let times = std::iter::once((0, 0)).chain(others).map(|which| (which, Vec::new())).collect();
-        Bench { goal, tuned, fixed, times, checks: Vec::new(), picks: None, file }
+        Bench { goal, tuned, fixed, times, checks: Vec::new(), picks: None, file, round: None }
+    }
+
+    /// With the frames as fast as they come, and none of them generated.
+    fn of_mods(round: usize, file: PathBuf, can: impl Fn(&str) -> bool) -> Bench {
+        Bench { tuned: Vec::new(), times: vec![((0, 0), Vec::new())], round: Some(round), ..Bench::new(MOST_FPS, file, can) }
     }
 
     /// All first values but for one.
@@ -176,13 +207,18 @@ impl Bench {
         let places = if which.is_some() { stops - 1 - done / self.times.len() } else { 0 };
         let left_ms = (values.saturating_sub(done)) as u128 * each + places as u128 * TRAVELS + (values + stops - done.max(values)) as u128 * check;
         let tries = which.filter(|&which| which != (0, 0)).map_or(Vec::new(), |(i, v)| self.tuned[i].values[v].to_vec());
-        Step::Tell(Told { nth: done + 1, of: values + stops, tries, checks: which.is_none(), left_ms })
+        Step::Tell(Told { nth: done + 1, of: values + stops, tries, checks: which.is_none(), mods: None, left_ms })
     }
 
     /// The steps up to where it is decided.
     pub(super) fn steps(&self) -> Vec<Step> {
         let mut steps = vec![Step::Clock(12, 0), Step::Weather("am_sunny".into())];
         steps.extend(self.fixed.iter().map(|&(key, value)| Step::Set(key.into(), value.into())));
+        if let Some(round) = self.round {
+            let told = Told { nth: round + 1, of: ROUNDS, tries: Vec::new(), checks: false, mods: Some(has_mods(round)), left_ms: SETTLES + ROUND };
+            steps.extend([Self::go(0), Step::Tell(told), Step::Ready(120_000), Step::Wait(SETTLES), Step::Measure("0".into(), ROUND), Step::Decide]);
+            return steps;
+        }
         for at in 0..STOPS.len() {
             steps.extend([Self::go(at), Step::Ready(120_000)]);
             for (i, &(which, _)) in self.times.iter().enumerate() {
@@ -268,6 +304,9 @@ impl Bench {
 
     /// Everything was measured: what is to be checked, or, once it was, what came of it. An error: too little was measured.
     pub(super) fn decide(&mut self) -> Result<Vec<Step>, String> {
+        if let Some(round) = self.round {
+            return self.write_round(round, xiaohu_native_loader::loaded_mods()).map(|()| Vec::new());
+        }
         if self.picks.is_some() {
             return self.write().map(|()| Vec::new());
         }
@@ -283,6 +322,23 @@ impl Bench {
         steps.push(Step::Decide);
         self.picks = Some(picks);
         Ok(steps)
+    }
+
+    /// `loaded`: the mods that are in this process. A start that has not what it is to measure would tell of nothing.
+    fn write_round(&self, round: usize, loaded: Option<&str>) -> Result<(), String> {
+        let which = match (has_mods(round), loaded) {
+            (true, Some(_)) => "with",
+            (false, None) => "without",
+            (true, None) => return Err("no mod was loaded in a start that was to have them".into()),
+            (false, Some(names)) => return Err(format!("mods were loaded in a start that was to have none: {names}")),
+        };
+        let m = self.measured((0, 0)).ok_or("the comparison has too few frames")?;
+        let nth = round + 1;
+        tracing::info!("benchmark: {which} mods, start {nth} of {ROUNDS}: {:.1} fps, 99 of 100 frames within {:.1} ms, the longest {:.1} ms", m.fps, m.p99, m.worst);
+        let file = self.file.with_file_name(ROUNDS_FILE);
+        let line = format!("{which} {:.3} {:.3} {:.3}\n", m.fps, m.p99, m.worst);
+        let written = std::fs::OpenOptions::new().create(true).append(true).open(&file).and_then(|mut to| to.write_all(line.as_bytes()));
+        written.map_err(|e| format!("{}: {e}", file.display()))
     }
 
     fn write(&self) -> Result<(), String> {
@@ -316,13 +372,21 @@ pub(super) fn asked(data: &Path) -> Option<Result<Bench, String>> {
     let _ = DATA.set(data.to_owned());
     let goal = std::env::var("XIAOHU_NATIVE_BENCHMARK").ok().filter(|text| !text.trim().is_empty())?;
     Some((|| {
-        let goal = goal.trim().parse::<usize>().ok().filter(|&goal| goal < GOALS.len()).ok_or_else(|| format!("XIAOHU_NATIVE_BENCHMARK={goal}: want 0 to {}", GOALS.len() - 1))?;
+        let round = round(&goal);
+        let goal = match round {
+            Some(_) => MOST_FPS,
+            None => goal.trim().parse::<usize>().ok().filter(|&goal| goal < GOALS.len()).ok_or_else(|| format!("XIAOHU_NATIVE_BENCHMARK={goal}: want 0 to {}", GOALS.len() - 1))?,
+        };
         // (The player is put elsewhere, and the title may save.)
         if !data.join(COPY).is_file() {
             return Err(format!("{} is no copy made for the benchmark", data.display()));
         }
         let there = crate::settings::shown();
-        Ok(Bench::new(goal, data.join(RESULTS), |key| there.iter().any(|o| o.def.key == key && o.fixed.is_none())))
+        let can = |key: &str| there.iter().any(|o| o.def.key == key && o.fixed.is_none());
+        Ok(match round {
+            Some(round) => Bench::of_mods(round, data.join(RESULTS), can),
+            None => Bench::new(goal, data.join(RESULTS), can),
+        })
     })())
 }
 
@@ -356,7 +420,10 @@ fn copy(own: &Path, data: &Path) -> Result<PathBuf, String> {
     for old in [to.join("saves"), to.join("temp")].iter().filter(|old| old.is_dir()) {
         std::fs::remove_dir_all(old).map_err(said)?;
     }
-    let _ = std::fs::remove_file(to.join(RESULTS));
+    // (Nor does a note of mods in a run that was cut off ask the player anything in this one.)
+    for old in [RESULTS, ROUNDS_FILE, crate::mods::RUNNING] {
+        let _ = std::fs::remove_file(to.join(old));
+    }
     copy_folder(&own.join("saves"), &to.join("saves")).map_err(said)?;
     if data.join("settings.ini").is_file() {
         std::fs::copy(data.join("settings.ini"), to.join("settings.ini")).map_err(said)?;
@@ -370,11 +437,20 @@ pub fn ready(goal: usize) -> Result<Vec<(&'static str, String)>, String> {
     if goal >= GOALS.len() {
         return Err("there is no such goal".into());
     }
+    ready_to(goal.to_string())
+}
+
+/// The same for the comparison with and without mods: its first start.
+pub(crate) fn ready_for_mods() -> Result<Vec<(&'static str, String)>, String> {
+    ready_to("mods 0".into())
+}
+
+fn ready_to(run: String) -> Result<Vec<(&'static str, String)>, String> {
     let own = DATA.get().ok_or("the game has no data folder yet")?;
     let root = copy(own, &shared().ok_or("the game has no data folder yet")?)?;
     let text = |path: OsString| path.into_string().map_err(|path| format!("{} has letters that cannot be handed on", path.display()));
     let back = text(std::env::var_os("XIAOHU_NATIVE_DATA_DIR").unwrap_or_default())?;
-    Ok(vec![("XIAOHU_NATIVE_DATA_DIR", text(root.into())?), (BACK, back), (RUN, goal.to_string()), ("XIAOHU_NATIVE_SCENE_END", "quit".into())])
+    Ok(vec![("XIAOHU_NATIVE_DATA_DIR", text(root.into())?), (BACK, back), (RUN, run), ("XIAOHU_NATIVE_SCENE_END", "quit".into())])
 }
 
 const RUN: &str = "XIAOHU_NATIVE_BENCHMARK";
@@ -486,10 +562,35 @@ pub(crate) fn runs() -> bool {
     *RUNS.get_or_init(|| std::env::var_os(RUN).is_some_and(|goal| !goal.is_empty()) && std::env::var_os(BACK).is_some())
 }
 
+/// The start of the comparison that this one is.
+fn this_round() -> Option<usize> {
+    round(&std::env::var(RUN).ok()?)
+}
+
+/// What the start after this one gets and does not get, if the comparison goes on.
+fn next_round(this: Option<usize>) -> Option<(Vec<(&'static str, String)>, Vec<String>)> {
+    let next = this.map(|this| this + 1).filter(|&next| next < ROUNDS)?;
+    let run = (RUN, format!("mods {next}"));
+    Some(if has_mods(next) { (vec![run], vec![NO_MODS.into()]) } else { (vec![run, (NO_MODS, "1".into())], Vec::new()) })
+}
+
+/// This start has measured what it was for: the comparison's next, or the player's game.
+pub(super) fn goes_on() {
+    match next_round(this_round()) {
+        Some((with, without)) => crate::system::again(with, without),
+        None => goes_back(),
+    }
+}
+
 /// The run is over: the player's game begins again.
-pub(super) fn goes_back() {
+fn goes_back() {
     let back = std::env::var(BACK).ok().filter(|root| !root.is_empty()).map(|root| ("XIAOHU_NATIVE_DATA_DIR", root));
-    crate::system::again(back.into_iter().collect(), ["XIAOHU_NATIVE_DATA_DIR", BACK, RUN, "XIAOHU_NATIVE_SCENE_END"].map(String::from).to_vec());
+    let mut without = ["XIAOHU_NATIVE_DATA_DIR", BACK, RUN, "XIAOHU_NATIVE_SCENE_END"].map(String::from).to_vec();
+    if this_round().is_some() {
+        // (Ours: with one of the player's own there would have been no mods to compare.)
+        without.push(NO_MODS.into());
+    }
+    crate::system::again(back.into_iter().collect(), without);
 }
 
 /// The player ends the run.
@@ -502,9 +603,59 @@ pub fn results() -> Option<String> {
     std::fs::read_to_string(place(&shared()?)?.join(RESULTS)).ok()
 }
 
+/// What the starts of the last comparison with and without mods measured: `with` or `without`, frames a second, and in milliseconds the slowest
+/// hundredth's fastest and the slowest.
+pub(crate) fn rounds() -> Option<String> {
+    std::fs::read_to_string(place(&shared()?)?.join(ROUNDS_FILE)).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mods_are_compared_by_starts_with_and_without_them() {
+        assert_eq!(["mods 0", " mods 3 ", "mods 4", "mods", "1", "mods -1"].map(round), [Some(0), Some(3), None, None, None, None]);
+        assert_eq!((0..ROUNDS).filter(|&round| has_mods(round)).count() * 2, ROUNDS, "each as often");
+        // From one to the next, and the switch is never left over.
+        let mut switched_off = false;
+        for this in 0..ROUNDS - 1 {
+            let (with, without) = next_round(Some(this)).unwrap();
+            assert_eq!(with[0], (RUN, format!("mods {}", this + 1)));
+            switched_off = (switched_off && !without.contains(&NO_MODS.to_owned())) || with.contains(&(NO_MODS, "1".into()));
+            assert_eq!(switched_off, !has_mods(this + 1), "{this}");
+        }
+        assert_eq!(next_round(Some(ROUNDS - 1)), None);
+        assert_eq!(next_round(None), None, "the benchmark has one start");
+    }
+
+    #[test]
+    fn a_start_of_the_comparison_measures_one_place() {
+        let bench = Bench::of_mods(1, PathBuf::new(), |_| true);
+        let steps = bench.steps();
+        assert_eq!(steps.iter().filter(|step| matches!(step, Step::Go(_))).count(), 1);
+        assert_eq!(steps.iter().filter(|step| matches!(step, Step::Measure(name, ROUND) if name == "0")).count(), 1);
+        assert!(steps.contains(&Step::Set("frame_rate".into(), "unlimited".into())) && steps.contains(&Step::Set("frame_generation".into(), "off".into())));
+        assert!(steps.iter().any(|step| matches!(step, Step::Tell(Told { nth: 2, of: ROUNDS, mods: Some(false), .. }))));
+        assert_eq!(steps.last(), Some(&Step::Decide));
+    }
+
+    #[test]
+    fn a_start_that_has_not_the_mods_it_should_measures_nothing() {
+        let folder = std::env::temp_dir().join(format!("xiaohu-native-bench-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let round = |round, loaded, frames| {
+            let mut bench = Bench::of_mods(round, folder.join(RESULTS), |_| true);
+            bench.takes("0", vec![20.0; frames]);
+            bench.write_round(round, loaded)
+        };
+        assert!(round(0, None, 200).is_err() && round(1, Some("VISE"), 200).is_err() && round(1, None, 20).is_err());
+        assert!(!folder.join(ROUNDS_FILE).exists(), "nothing of these is kept");
+        assert!(round(0, Some("VISE"), 200).is_ok() && round(1, None, 200).is_ok());
+        assert_eq!(std::fs::read_to_string(folder.join(ROUNDS_FILE)).unwrap(), "with 50.000 20.000 20.000\nwithout 50.000 20.000 20.000\n");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     /// Two hundred frames for each value: `ms(which)`.
     fn bench(goal: usize, ms: impl Fn((usize, usize)) -> f32) -> Bench {

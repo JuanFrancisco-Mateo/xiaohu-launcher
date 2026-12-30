@@ -3,7 +3,7 @@
 //! The engine lays its threads out for the console: each on one of fourteen processors, some of them far above the rest. Windows knows better
 //! where they run on a PC, so its wishes for places are not passed on. What its arithmetic counts on is kept: numbers next to nothing are nothing.
 use std::ffi::c_void;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -92,10 +92,16 @@ unsafe extern "system" fn create(
     flags: u32,
     number: *mut u32,
 ) -> HANDLE {
+    // (Before it begins: what it is given may be gone as soon as it runs.)
+    // SAFETY: the program of the build this is for, and what the engine gives the thread.
+    let is_for = keeps_kinds().then(|| unsafe { is_for(super::base(), routine.map_or(0, |r| r as usize), own as usize) });
     let at = Box::into_raw(Box::new(Begins { routine, own }));
     // SAFETY: as the engine asked, with ours in front.
     unsafe {
         let thread = CreateThread(security, stack, Some(begins), at.cast(), flags, number);
+        if let Some(is_for) = is_for.filter(|_| !thread.is_null()) {
+            lock(&KINDS).get_or_insert_default().insert(GetThreadId(thread), is_for);
+        }
         if thread.is_null() {
             drop(Box::from_raw(at));
         } else if HOLDS.load(Relaxed) {
@@ -114,6 +120,51 @@ unsafe extern "system" fn create(
     }
 }
 
+/// What one of the engine's threads is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ThreadIsFor {
+    /// A worker that takes jobs out of a pool's queues (`engine/jobs.rs`).
+    Jobs,
+    Records,
+    Draws,
+    /// The function it runs, from the beginning of the program.
+    Other(usize),
+}
+
+/// By the thread's number, if somebody wants to know (`XIAOHU_NATIVE_PC_THREAD_TIMES=1`, `render/thread_times.rs`). A number Windows gives again is the new
+/// one's.
+static KINDS: Mutex<Option<HashMap<u32, ThreadIsFor>>> = Mutex::new(None);
+
+fn keeps_kinds() -> bool {
+    static KEEPS: OnceLock<bool> = OnceLock::new();
+    *KEEPS.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_THREAD_TIMES"))
+}
+
+/// What a thread of the engine's is for; none for ours, the driver's and Windows'.
+pub(crate) fn thread_is_for(thread: u32) -> Option<ThreadIsFor> {
+    lock(&KINDS).as_ref()?.get(&thread).copied()
+}
+
+/// # Safety
+/// As [`draws`].
+unsafe fn is_for(base: usize, routine: usize, own: usize) -> ThreadIsFor {
+    // SAFETY: by contract; what begins there reads the same word.
+    let what = if routine == base + BEGINS && own != 0 { unsafe { (own as *const usize).read_unaligned() } } else { routine };
+    match what.wrapping_sub(base) {
+        WORKS => ThreadIsFor::Jobs,
+        RECORDS => ThreadIsFor::Records,
+        DRAWS => ThreadIsFor::Draws,
+        at => ThreadIsFor::Other(at),
+    }
+}
+
+/// The engine begins all of its threads here, with a block whose first word is what the thread is for: one of the others.
+const BEGINS: usize = 0x221_5EA0;
+const DRAWS: usize = 0x23C_EFB0;
+const RECORDS: usize = 0x43C_4140;
+/// (The workers' loop: the calls in `engine/jobs.rs` lie in it.)
+const WORKS: usize = 0x221_C1F0;
+
 /// The engine's threads that draw and record are to stand as high as its workers, which spin while they wait.
 static HOLDS: AtomicBool = AtomicBool::new(false);
 static HELD: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
@@ -129,9 +180,6 @@ pub(crate) fn hold_render_threads(on: bool) {
 /// # Safety
 /// `base`: the program of the build this is for; `own`: what it gives the thread.
 unsafe fn draws(base: usize, routine: usize, own: usize) -> bool {
-    const BEGINS: usize = 0x221_5EA0;
-    const DRAWS: usize = 0x23C_EFB0;
-    const RECORDS: usize = 0x43C_4140;
     // SAFETY: by contract; what begins there reads the same word.
     routine == base + BEGINS && own != 0 && [DRAWS, RECORDS].contains(&unsafe { (own as *const usize).read_unaligned() }.wrapping_sub(base))
 }
@@ -185,7 +233,7 @@ fn lifts_to_normal() -> bool {
             return false;
         }
         let usable = xiaohu_native_core::processors::usable();
-        let on = lifts_to_normal_for(asked, usable);
+        let on = lifts_to_normal_for(asked, usable) || xiaohu_native_core::few::six_as_four();
         if on {
             tracing::info!("threads: lifting idle/lowest/below-normal title threads to normal on {usable} threads (XIAOHU_NATIVE_STREAM_THREAD_NORMAL=0: not)");
         }
@@ -262,6 +310,17 @@ mod tests {
         };
         assert!(of(0x221_5EA0, 0x23C_EFB0) && of(0x221_5EA0, 0x43C_4140));
         assert!(!of(0x221_5EA0, 0x221_C1F0) && !of(0x1234, 0x23C_EFB0));
+        // The same for the log. One that begins elsewhere goes by where it begins, and its block is not read.
+        let is = |begins: usize, what: usize| {
+            let own = [BASE + what, 0];
+            // SAFETY: a block of the test's.
+            unsafe { is_for(BASE, BASE + begins, own.as_ptr() as usize) }
+        };
+        use ThreadIsFor::*;
+        assert_eq!([WORKS, RECORDS, DRAWS, 0x5678].map(|what| is(BEGINS, what)), [Jobs, Records, Draws, Other(0x5678)]);
+        assert_eq!(is(0x1234, RECORDS), Other(0x1234));
+        // SAFETY: nothing is read of a block that is not there.
+        assert_eq!(unsafe { is_for(BASE, BASE + BEGINS, 0) }, Other(BEGINS));
     }
 
     #[test]

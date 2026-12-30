@@ -58,10 +58,11 @@ fn a_mend_is_there_when_it_is_asked_for() {
     assert_eq!(["", "0", "off", "what"].map(mends), [0; 4]);
     assert_eq!((mends(" 1 "), mends("On"), mends("band, dark")), (0xf800, 0xf800, 2048 | 32768));
     assert_eq!((mends("arm"), mends("1, arm")), (ARM, 0xf800 | ARM));
-    assert_eq!([0, 0xf800, ARM].map(|of| numbers([3, 2], of)), [8, 8, 14]);
+    assert_eq!((mends("light"), mends("band,dark,light"), mends("1, arm, light")), (LIGHT, 2048 | 32768 | LIGHT, 0xf800 | ARM | LIGHT));
+    assert_eq!([0, 0x2f800, ARM].map(|of| numbers([3, 2], of)), [8, 8, 14]);
     // Bits of its own: 512 is the picture without its interface.
     let others = DEPTH_INVERTED | LINEAR | SHOW_B | 512 | rules("nogap,noedge,noshade,nocore,noboth,mvflip,nofringe");
-    assert_eq!(mends("1,arm") & others, 0);
+    assert_eq!(mends("1,arm,light") & others, 0);
 }
 
 /// What a scene shows at a place: no two places a few pixels apart are alike.
@@ -126,9 +127,8 @@ fn pictures_between_two_show_the_scene_on_its_way() {
         let inputs = Inputs { copies: Arc::new(Copies::for_tests(depth.clone(), vectors)), said, view: None, consumed: Default::default() };
         // (The last with all that is mended: here it changes nothing.)
         let old = [(false, false, "0"), (false, true, "0"), (true, false, "0"), (true, true, "0")];
-        for (fine, fewer, mended) in old.into_iter().chain([(false, false, "1"), (true, true, "1"), (true, false, "1,arm")]) {
-            let mut programs = Programs::new(&gpu.device, fine, fewer).unwrap();
-            programs.mends = mends(mended);
+        for (fine, fewer, mended) in old.into_iter().chain([(false, false, "1"), (true, true, "1"), (true, false, "1,arm"), (false, false, "1,light"), (true, true, "1,arm,light")]) {
+            let programs = Programs::with(&gpu.device, fine, fewer, mends(mended)).unwrap();
             let programs = Arc::new(programs);
             let of = For { size: SIZE, format: FORMAT, render: said.render };
             for each in [1u32, 3] {
@@ -181,8 +181,7 @@ fn no_strip_lies_across_the_road_where_the_newer_frame_ends() {
     let of = For { size: SIZE, format: FORMAT, render: RENDER };
     // By how much the worst pixel of the lower half's middle is off.
     let worst = |mended: &str, each: u32| {
-        let mut programs = Programs::new(&gpu.device, true, false).unwrap();
-        programs.mends = mends(mended);
+        let programs = Programs::with(&gpu.device, true, false, mends(mended)).unwrap();
         let into: Vec<_> = (0..each).map(|_| texture(SIZE, FORMAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)).collect();
         let context = Context::with(Arc::new(programs), of, marks(&said)).unwrap();
         for reset in [true, false] {
@@ -199,10 +198,69 @@ fn no_strip_lies_across_the_road_where_the_newer_frame_ends() {
     // (So that what is asked below says something.)
     assert!(worst("0", 1) >= 3, "there is no strip without the mend: {}", worst("0", 1));
     for each in [1, 2, 3] {
-        for mended in ["band", "1", "1,arm"] {
+        for mended in ["band", "1", "1,arm", "1,light"] {
             let off = worst(mended, each);
             assert!(off <= 2, "{each} to a frame, mends {mended}: off by {off}");
         }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// A car that stands on the screen in its own shadow, and patchy road that goes down under both fast. Of the road below the car the older frame shows
+/// nothing (the car was before it), and the newer one has it further down, out of the shadow: lit road stood in the shadow.
+#[test]
+fn a_shadow_behind_a_car_stays_whole() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [512, 768];
+    const RENDER: [u32; 2] = [256, 384];
+    const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const MOVES_AS: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
+    // By a frame the road goes this far down, in pixels of the output.
+    const FAR: u32 = 128;
+    let car = |x: u32, y: u32| (160..352).contains(&x) && (160..320).contains(&y);
+    let shadow = |x: u32, y: u32| (140..372).contains(&x) && (160..400).contains(&y);
+    let light = |x: u32, y: u32| if shadow(x, y) { 40 } else { 120 };
+    let road = |x: u32, y: u32, gone: u32| {
+        let grain = ((x / 16).wrapping_mul(0x9E37_79B1) ^ ((y + 4096 - gone) / 16).wrapping_mul(0x85EB_CA77)).wrapping_mul(0xC2B2_AE3D) >> 28;
+        light(x, y) * (16 + grain) / 31
+    };
+    let places = |size: [u32; 2]| (0..size[1]).flat_map(move |y| (0..size[0]).map(move |x| (x, y)));
+    let texture = |size, format, flags| generate::texture(&gpu.device, &generate::plain(size, format, flags)).unwrap();
+    let pictures = [0, FAR].map(|gone| {
+        let shown: Vec<u32> = places(SIZE).map(|(x, y)| 0xff00_0000 | if car(x, y) { 0xb0_4020 } else { road(x, y, gone) * 0x01_0101 }).collect();
+        let picture = texture(SIZE, FORMAT, D3D12_RESOURCE_FLAG_NONE);
+        fill(&gpu, &picture, FORMAT, SIZE, &shown);
+        picture
+    });
+    let depth = texture(RENDER, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    let near: Vec<u32> = places(RENDER).map(|(x, y)| if car(2 * x, 2 * y) { 0.08f32 } else { 0.05 }.to_bits()).collect();
+    fill(&gpu, &depth, DXGI_FORMAT_R32_FLOAT, RENDER, &near);
+    // 64 drawn pixels up to where it was (as a half, the second of the two numbers).
+    let vectors = texture(RENDER, MOVES_AS, D3D12_RESOURCE_FLAG_NONE);
+    let back: Vec<u32> = places(RENDER).map(|(x, y)| if car(2 * x, 2 * y) { 0 } else { 0xD400_0000 }).collect();
+    fill(&gpu, &vectors, MOVES_AS, RENDER, &back);
+    let said = Said { render: RENDER, vectors_size: RENDER, ..SAID };
+    let inputs = Inputs { copies: Arc::new(Copies::for_tests(depth, vectors)), said, view: None, consumed: Default::default() };
+    // How bright the brightest piece of 8x8 pixels in the shadow below the car is.
+    let brightest = |mended: &str, fewer: bool| {
+        let programs = Programs::with(&gpu.device, true, fewer, mends(mended)).unwrap();
+        let into = [texture(SIZE, FORMAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)];
+        let context = Context::with(Arc::new(programs), For { size: SIZE, format: FORMAT, render: RENDER }, marks(&said)).unwrap();
+        for (picture, reset) in [(&pictures[0], true), (&pictures[1], false)] {
+            // SAFETY: a list that has run before anything goes.
+            gpu.run(|list| unsafe { context.record(list, &Work { picture, into: &into, inputs: &inputs, reset }) }.unwrap());
+        }
+        let is = words(&gpu, &into[0], FORMAT, SIZE);
+        let piece = |x: u32, y: u32| places([8, 8]).map(|(i, j)| is[((y + j) * SIZE[0] + x + i) as usize] & 255).sum::<u32>() / 64;
+        (328..384).step_by(8).flat_map(|y| (176..336).step_by(8).map(move |x| (x, y))).map(|(x, y)| piece(x, y)).max().unwrap_or(0)
+    };
+    // (So that what is asked below says something.)
+    let torn = brightest("band,chance,smear,tried,dark", false);
+    assert!(torn >= 70, "the shadow is whole without the mend: {torn}");
+    for (mended, fewer) in [("light", false), ("1,light", false), ("1,light", true), ("1,arm,light", false)] {
+        let is = brightest(mended, fewer);
+        assert!(is <= 45, "mends {mended}, fewer {fewer}: road of {is} in a shadow of 40");
     }
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
@@ -244,8 +302,7 @@ fn a_limb_hidden_in_the_newer_frame_stays_whole() {
     let after = frame(&[(38..80, 8..28, BODY, 0.08, 0x4F80), (30..42, 36..56, LEG, 0.08, 0x4D00)]);
     // The first of two pictures between, a line of it.
     let line = |mended: &str, fewer: bool, y: u32| {
-        let mut programs = Programs::new(&gpu.device, true, fewer).unwrap();
-        programs.mends = mends(mended);
+        let programs = Programs::with(&gpu.device, true, fewer, mends(mended)).unwrap();
         let written = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let into = [(); 2].map(|()| generate::texture(&gpu.device, &generate::plain(SIZE, FORMAT, written)).unwrap());
         let of = For { size: SIZE, format: FORMAT, render: RENDER };
@@ -272,6 +329,39 @@ fn a_limb_hidden_in_the_newer_frame_stays_whole() {
     }
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// The other form of a set is made in the same list and into the same textures: what is shown afterwards is still the one that was asked for.
+#[test]
+fn a_set_in_both_forms_leaves_the_picture_that_is_shown() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [256, 128];
+    const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let texture = |size, format, flags| generate::texture(&gpu.device, &generate::plain(size, format, flags)).unwrap();
+    let depth = texture(SAID.render, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    fill(&gpu, &depth, DXGI_FORMAT_R32_FLOAT, SAID.render, &[0.1f32.to_bits(); 128 * 64]);
+    let vectors = texture(SAID.render, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    fill(&gpu, &vectors, DXGI_FORMAT_R16G16_FLOAT, SAID.render, &[0xC400; 128 * 64]);
+    let inputs = Inputs { copies: Arc::new(Copies::for_tests(depth, vectors)), said: SAID, view: None, consumed: Default::default() };
+    let pictures = [0.0, 8.0].map(|by| {
+        let t = texture(SIZE, FORMAT, D3D12_RESOURCE_FLAG_NONE);
+        fill(&gpu, &t, FORMAT, SIZE, &moved(SIZE, by));
+        t
+    });
+    for mended in ["0", "1,arm"] {
+        let shown = [false, true].map(|twin| {
+            let programs = Programs::with(&gpu.device, true, false, mends(mended)).unwrap();
+            let context = Context::with(Arc::new(programs), For { size: SIZE, format: FORMAT, render: SAID.render }, marks(&SAID)).unwrap();
+            context.before.lock().unwrap().shots = twin.then(shots::Shots::with_twins);
+            let into = [0, 1].map(|_| texture(SIZE, FORMAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+            for picture in &pictures {
+                // SAFETY: a list that has run before anything goes.
+                gpu.run(|list| unsafe { context.record(list, &Work { picture, into: &into, inputs: &inputs, reset: false }) }.unwrap());
+            }
+            into.map(|t| words(&gpu, &t, FORMAT, SIZE))
+        });
+        assert!(shown[0] == shown[1], "mends {mended}");
+    }
 }
 
 /// More lists than there are tables, one after the other: each has its own.

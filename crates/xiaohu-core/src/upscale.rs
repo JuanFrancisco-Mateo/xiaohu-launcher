@@ -99,6 +99,28 @@ mod tests {
         assert_eq!(render_size(3840, 2160, 0.77), (2960, 1664));
     }
 
+    /// Every percent of the slider is a size the title takes: on the grid (or the whole output), never more than the output or the lighting has, and none
+    /// smaller than the percent before it.
+    #[test]
+    fn every_percent_is_a_size_the_title_takes() {
+        for (width, height) in
+            [(1280, 720), (1920, 1080), (1920, 1200), (2560, 1440), (3440, 1440), (3840, 2160), (5120, 1440), (5120, 2160)]
+        {
+            let mut before = (0, 0);
+            for percent in 33..=100 {
+                let (w, h) = render_size(width, height, f64::from((f64::from(percent) / 100.0) as f32));
+                let whole = (w, h) == (width, height);
+                assert!(whole || (w % GRID == 0 && h % GRID == 0), "{width}x{height} at {percent}: {w}x{h}");
+                assert!(w <= width.min(MAX_TILES * GRID) && h <= height, "{width}x{height} at {percent}: {w}x{h}");
+                assert!(w >= before.0 && h >= before.1, "{width}x{height} at {percent}: {w}x{h}");
+                // Within one line of the grid of what was asked for.
+                let asked = f64::from(width) * lit_scale(width, height, f64::from(percent) / 100.0);
+                assert!((f64::from(w) - asked).abs() <= f64::from(GRID), "{width}x{height} at {percent}: {w} for {asked}");
+                before = (w, h);
+            }
+        }
+    }
+
     #[test]
     fn a_render_size_never_reads_past_the_output() {
         // 0.999 of a 1100-line output (1098.9) is nearest to the grid line

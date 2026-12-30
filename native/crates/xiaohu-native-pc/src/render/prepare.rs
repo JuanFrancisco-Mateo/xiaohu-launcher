@@ -996,6 +996,11 @@ fn all(
     let mut turn = in_turn(&wanted, &missing, &|of| pipelines.work(of));
     let first = first.into_inner().unwrap_or_else(PoisonError::into_inner);
     turn.sort_by_key(|(i, _)| !first.contains_key(i));
+    // (Behind this only what is made now counts, also for how far it is; the rest is as good as not looked at, and nobody hears that nothing is missing.)
+    let left = turn.split_off(before_this_play(&turn, &wanted, &|i| first.contains_key(&i), plays_when_usual())).len();
+    if left > 0 {
+        tracing::info!("PC renderer: {} pipelines are made now, and {left} that runs do not usually draw with when the game is closed ({WHEN_USUAL})", turn.len());
+    }
     if let Some(hand) = hand.filter(|_| looked) {
         // (Made after all, before the crash, or not wanted any more.)
         for (name, &at) in suspects.iter().filter(|(_, at)| !first.values().any(|a| a == *at)) {
@@ -1102,7 +1107,25 @@ fn all(
     if later > 0 {
         tracing::warn!("PC renderer: {later} pipelines were not made for want of memory; the next start makes them");
     }
-    Ok((said(at), whole && has_list && later == 0))
+    Ok((said(at), whole && has_list && later == 0 && left == 0))
+}
+
+/// Before play only what runs usually draw with ([`usual`]) and what this PC drew with is compiled, a third of the work; the rest behind the game
+/// (`xiaohu-native native-later`), as after "Play now". Off: everything before play. (`docs/PC_RENDER.md`)
+const WHEN_USUAL: &str = "XIAOHU_NATIVE_PLAY_WHEN_USUAL";
+
+/// (Behind the game nobody waits, so all of it is made there. With AMD's compiler one process proves what another has made, and that goes by all of it.)
+fn plays_when_usual() -> bool {
+    xiaohu_native_core::switch::on(WHEN_USUAL) && !usual::all().is_empty() && !in_the_background() && !filling::amds_compiler()
+}
+
+/// How many of `turn` ([`in_turn`]) are made before this play: all, or with `usual_only` those that something was drawn with, here or in other runs (the
+/// first number of [`in_order`]), and what an earlier process left to be tried alone, which goes first.
+fn before_this_play(turn: &[(usize, u32)], wanted: &[(u8, Wanted)], goes_first: &dyn Fn(usize) -> bool, usual_only: bool) -> usize {
+    if !usual_only {
+        return turn.len();
+    }
+    turn.iter().take_while(|(i, _)| goes_first(*i) || wanted[*i].0 == 0).count()
 }
 
 /// This process has what others leave of the processor (`xiaohu-native native-later`). An honest pipeline may take any time then, and nobody waits for it.

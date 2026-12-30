@@ -42,7 +42,7 @@ function Get-File([string]$Url, [string]$To) {
     $got = $false
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
         # (What curl says of an error must not end this script in Windows PowerShell: the other way is still to be tried.)
-        & { $ErrorActionPreference = 'Continue'; & curl.exe --location --fail --silent --show-error --progress-bar --output $part $Url }
+        & { $ErrorActionPreference = 'Continue'; & curl.exe --location --fail --connect-timeout 20 --speed-limit 1000 --speed-time 45 --silent --show-error --progress-bar --output $part $Url }
         $got = $LASTEXITCODE -eq 0
     }
     if (-not $got) {

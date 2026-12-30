@@ -1,6 +1,7 @@
 //! F1 tools. Everything except an explicitly started measurement sleeps outside the menu.
 use super::*;
 use crate::panels::f1::{extra, picture, share, tools};
+use crate::panels::f1::mine;
 use crate::panels::f1::base::gpu::overlay::{display, perf};
 use std::{fs, path::PathBuf, time::Instant};
 
@@ -27,6 +28,8 @@ enum PageId {
     Home,
     Advisor,
     Profiles,
+    /// One of them: load, overwrite, rename, delete.
+    Mine,
     Changes,
     About,
     Rename,
@@ -68,6 +71,8 @@ pub(super) struct Studio {
     /// The results page's rows and the slot the result was saved to.
     results: Vec<(String, String)>,
     results_slot: Option<usize>,
+    /// The profiles there are, by their slots, and their names.
+    mine: Vec<usize>,
     names: Vec<String>,
     typing: String,
     gpu: String,
@@ -140,7 +145,11 @@ fn assign(s: &mut State, dest: &Snapshot) {
     let now = snapshot(s);
     for &(i, v) in dest {
         if now.iter().any(|&(a, b)| a == i && v != b) {
-            set_to(s, i, v);
+            match i {
+                // (A place among all choices, while the row's list leaves some out: every percent of the render scale that is no mode.)
+                Item::Opt(o) => menu::change(s, o, menu::pick(v)),
+                _ => set_to(s, i, v),
+            }
         }
     }
     picture::set_pending(None);
@@ -183,6 +192,10 @@ fn history(s: &mut State, undo: bool) {
     } else {
         s.menu.note = Some("No further changes in this session".into());
     }
+}
+#[cfg(test)]
+pub(in crate::panels::f1) fn undo(s: &mut State) {
+    history(s, true);
 }
 fn dir(s: &State) -> PathBuf {
     s.path.with_file_name("GraphicsProfiles")
@@ -829,12 +842,9 @@ fn open(s: &mut State, page: PageId) {
         read_results(s, &rows);
     }
     if page == PageId::Profiles {
-        edit(s).names = (0..6)
-            .map(|i| {
-                menu::value(s, &format!("profile_name_{i}"))
-                    .unwrap_or_else(|| format!("Profile {}", i + 1))
-            })
-            .collect();
+        let slots = mine::there(s);
+        edit(s).names = slots.iter().map(|&n| mine::name(s, n)).collect();
+        edit(s).mine = slots;
     }
     s.menu.look.shortcut = None;
     s.menu.look.bar = None;
@@ -905,18 +915,22 @@ fn entries(s: &State, page: PageId) -> Vec<(String, String)> {
             list.push(row(tr("bench.plan.back"), ""));
             list
         }
-        PageId::Profiles => vec![
-            row("Active slot", &u.names[u.slot]),
-            row("Save current settings", "Save"),
-            row("Load this slot", "Load"),
-            row("Rename this slot", "Type name"),
-            row("Duplicate to next slot", &u.names[(u.slot + 1) % 6]),
-            row("Restore session backup", "Restore"),
-            row("Restore pre-test settings", "Restore"),
-            row("Import settings", "Choose file"),
-            row("Export settings", "Save file"),
-            row("Restore earlier session", "Restore"),
-        ],
+        PageId::Profiles => {
+            let mut list = vec![row(tr("look.mine.save_new"), "")];
+            list.extend(u.names.iter().map(|name| row(name, tr("look.keybinds.value"))));
+            list.extend([
+                row("Restore session backup", "Restore"),
+                row("Restore pre-test settings", "Restore"),
+                row("Restore earlier session", "Restore"),
+                row("Import settings", "Choose file"),
+                row("Export settings", "Save file"),
+            ]);
+            list
+        }
+        PageId::Mine => ["look.mine.load", "look.auto.undo", "look.mine.overwrite", "look.mine.rename", "look.keybinds.delete", "look.list.back"]
+            .iter()
+            .map(|key| row(tr(key), ""))
+            .collect(),
         PageId::Changes => {
             let mut list: Vec<_> = changes(s)
                 .into_iter()
@@ -932,7 +946,7 @@ fn entries(s: &State, page: PageId) -> Vec<(String, String)> {
             row("Made of the work of many", "native/NOTICE.md"),
             row("Back", ""),
         ],
-        PageId::Rename => vec![row("Profile name", &format!("{}|", u.typing))],
+        PageId::Rename => vec![row(tr("look.mine.rename"), &format!("{}|", u.typing))],
     }
 }
 fn pin(s: &mut State) {
@@ -992,65 +1006,123 @@ fn restore_file(s: &mut State, path: PathBuf) {
     }
     s.menu.note = Some(share::import_file(s, &path));
 }
-fn profile_action(s: &mut State, i: usize, back: bool) {
-    let n = ui(s).slot;
-    let path = slot(s, n);
-    match i {
-        0 => edit(s).slot = (n + if back { 5 } else { 1 }) % 6,
-        1 | 4 => {
-            let dest = if i == 1 {
-                path.clone()
-            } else {
-                slot(s, (n + 1) % 6)
-            };
-            if dest.exists() && !confirm(s, i) {
-                return;
+/// The page of all profiles: save as new, the profiles, and what was there before a change.
+fn profile_action(s: &mut State, i: usize) {
+    let slots = ui(s).mine.clone();
+    if i == 0 {
+        let saved = mine::save_new(s);
+        open(s, PageId::Profiles);
+        s.menu.note = Some(match saved {
+            Ok((n, rows)) => {
+                // (The cursor goes to it: Enter opens it.)
+                let at = ui(s).mine.iter().position(|&slot| slot == n);
+                edit(s).cursor = at.map_or(0, |at| at + 1);
+                fmt("look.mine.saved", &[&mine::name(s, n), &rows])
             }
-            let data = if i == 1 {
-                Ok(profile(s))
-            } else {
-                fs::read_to_string(path)
-            };
-            s.menu.note = Some(match data.and_then(|d| write(s, dest, &d)) {
-                Ok(()) => "Settings saved".into(),
-                Err(e) => e.to_string(),
-            });
+            Err(why) => why,
+        });
+    } else if let Some(&n) = slots.get(i - 1) {
+        edit(s).slot = n;
+        open(s, PageId::Mine);
+    } else {
+        match i - 1 - slots.len() {
+            at @ 0..=2 if confirm(s, i) => {
+                let file = dir(s).join(["previous.ini", "before-trial.ini", "earlier.ini"][at]);
+                restore_file(s, file);
+            }
+            at @ (3 | 4) => {
+                leave(s);
+                run_action(s, if at == 3 { Item::Import } else { Item::Export }, false);
+            }
+            _ => {}
         }
-        2 | 5 | 6 | 9 if confirm(s, i) => restore_file(
-            s,
-            match i {
-                2 => path,
-                5 => dir(s).join("previous.ini"),
-                9 => dir(s).join("earlier.ini"),
-                _ => dir(s).join("before-trial.ini"),
-            },
-        ),
+    }
+}
+/// The page of one profile.
+fn mine_action(s: &mut State, i: usize) {
+    let n = ui(s).slot;
+    let (name, file) = (mine::name(s, n), slot(s, n));
+    let said = match i {
+        0 => match mine::load(s, &file) {
+            Ok(done) => told(s, &name, &done),
+            Err(why) => fmt("look.mine.broken", &[&why]),
+        },
+        1 => return history(s, true),
+        2 | 4 if !confirm(s, i) => fmt(if i == 2 { "look.mine.overwrite_again" } else { "look.mine.delete_again" }, &[&name]),
+        2 => match mine::overwrite(s, n) {
+            Ok(rows) => fmt("look.mine.saved", &[&name, &rows]),
+            Err(why) => why,
+        },
         3 => {
             edit(s).typing = String::new();
-            open(s, PageId::Rename);
+            return open(s, PageId::Rename);
         }
-        7 | 8 => {
-            leave(s);
-            run_action(s, if i == 7 { Item::Import } else { Item::Export }, false);
+        4 => match mine::delete(s, n) {
+            Ok(()) => {
+                open(s, PageId::Profiles);
+                fmt("look.mine.deleted", &[&name])
+            }
+            Err(why) => why,
+        },
+        _ => return open(s, PageId::Profiles),
+    };
+    s.menu.note = Some(said);
+}
+/// What loading a profile did, with the rows' names.
+fn told(s: &State, name: &str, done: &mine::Loaded) -> String {
+    const NAMED: usize = 6;
+    let names = |items: &[Item]| {
+        let mut names: Vec<String> = items.iter().take(NAMED).map(|&item| label_of(s, item)).collect();
+        if items.len() > NAMED {
+            names.push(format!("+{}", items.len() - NAMED));
         }
-        _ => {}
+        names.join(", ")
+    };
+    let mut said = fmt("look.mine.loaded", &[&name, &done.changed]);
+    for (key, items) in [("look.mine.held", &done.held), ("look.mine.left", &done.left), ("look.mine.next", &done.next)] {
+        if !items.is_empty() {
+            said.push(' ');
+            said.push_str(&fmt(key, &[&names(items)]));
+        }
     }
+    said
+}
+/// Opens the page of all profiles.
+pub(in crate::panels::f1) fn my_profiles(s: &mut State) {
+    open(s, PageId::Profiles);
+}
+/// Whether a name is being typed.
+pub(in crate::panels::f1) fn types(s: &State) -> bool {
+    ui(s).page == Some(PageId::Rename)
+}
+/// Words the player's input method has finished, for the name.
+pub(super) fn typed(s: &mut State, text: &str) -> bool {
+    for c in text.chars().filter(|c| !c.is_control()) {
+        into_search(&mut edit(s).typing, c);
+    }
+    true
+}
+/// The letter a key puts in a name: the search's, but a large one stays large.
+fn name_letter(vk: u8) -> Option<char> {
+    let small = search_letter(vk)?;
+    let own = if matches!(vk, 0x41..=0x5A | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2) { letter_typed(vk) } else { None };
+    Some(own.filter(|c| c.is_alphanumeric()).unwrap_or(small))
 }
 pub(super) fn act(s: &mut State, a: u32) {
     let Some(page) = ui(s).page else { return };
     if a & BACK != 0 {
         match page {
-            PageId::Rename => open(s, PageId::Profiles),
+            PageId::Rename => open(s, PageId::Mine),
+            PageId::Mine => open(s, PageId::Profiles),
             PageId::Plan | PageId::Results => open(s, PageId::Advisor),
             _ => leave(s),
         }
         return;
     }
     if page == PageId::Rename {
-        if a & CONFIRM != 0 && !ui(s).typing.trim().is_empty() {
-            let name = ui(s).typing.trim().to_string();
-            menu::set_value(s, &format!("profile_name_{}", ui(s).slot), Some(&name));
-            open(s, PageId::Profiles);
+        let (n, name) = (ui(s).slot, ui(s).typing.clone());
+        if a & CONFIRM != 0 && mine::rename(s, n, &name) {
+            open(s, PageId::Mine);
         }
         return;
     }
@@ -1073,7 +1145,7 @@ pub(super) fn act(s: &mut State, a: u32) {
     }
     if a & CONFIRM == 0
         && !(a & (LEFT | RIGHT) != 0
-            && (page == PageId::Profiles && i == 0 || page == PageId::Home && i == 8))
+            && page == PageId::Home && i == 8)
     {
         return;
     }
@@ -1147,7 +1219,8 @@ pub(super) fn act(s: &mut State, a: u32) {
                 GOALS[i]
             ));
         }
-        PageId::Profiles => profile_action(s, i, a & LEFT != 0),
+        PageId::Profiles => profile_action(s, i),
+        PageId::Mine => mine_action(s, i),
         PageId::Changes => {
             if let Some(&x) = changes(s).get(i) {
                 assign(s, &vec![x]);
@@ -1220,6 +1293,7 @@ pub(super) fn decorate(s: &State, v: &mut View) {
         _ => PAGES.iter().position(|p| *p == page).unwrap_or(2),
     };
     v.tabs = TITLES.iter().map(|t| t.to_string()).collect();
+    v.tabs[2] = tr("look.mine.title").to_owned();
     v.tab = tab;
     v.help_title = data[at].0.clone();
     v.help_text=match page {
@@ -1240,9 +1314,10 @@ pub(super) fn decorate(s: &State, v: &mut View) {
         }),
         PageId::Plan=>plan_help(s, at),
         PageId::Results=>tr("bench.results.help").to_owned(),
-        PageId::Profiles=>"Six settings slots, separate from player saves. Loading imports shareable graphics and controls. Duplicate writes to the next slot. Existing slots require confirmation.".into(),
+        PageId::Profiles=>tr("look.mine.about").to_owned(),
+        PageId::Mine=>tr("look.mine.one_about").to_owned(),
         PageId::Changes=>"Opening values are shown. Select one to restore it without changing other settings.".into(),
-        PageId::Rename=>"Type letters, spaces or numbers. Enter saves. Esc cancels.".into(),
+        PageId::Rename=>tr("look.mine.rename_about").to_owned(),
         PageId::About=>format!("{}\nUse F1 to return to the game. F3 displays performance statistics.",u.result),
         PageId::Home if s.menu.look.pad => format!("{}\nHold L3 (left stick click) for fullscreen preview. Hold R3 (right stick click) to compare live graphics with the last edit. Undo and Redo are rows in this list. View goes back from these tools.",u.origin.map(|i|label_of(s,i)).unwrap_or_default()),
         PageId::Home=>format!("{}\nHold V for fullscreen preview. Hold B to compare live graphics with the last edit. Ctrl + Z / Y undoes or redoes graphics changes. T opens these tools.",u.origin.map(|i|label_of(s,i)).unwrap_or_default()),
@@ -1267,6 +1342,8 @@ pub(super) fn decorate(s: &State, v: &mut View) {
     let heading = match page {
         PageId::Plan => tr("bench.plan.title").to_owned(),
         PageId::Results => tr("bench.results.title").to_owned(),
+        PageId::Mine | PageId::Rename => mine::name(s, u.slot),
+        PageId::Profiles => tr("look.mine.title").to_owned(),
         _ => TITLES[tab].into(),
     };
     v.lines = vec![Line::Heading(heading)];
@@ -1322,8 +1399,11 @@ pub(in crate::panels::f1) fn shortcuts(s: &mut State, keys: &[u8], fresh: &[u8])
                 8 => {
                     edit(s).typing.pop();
                 }
-                32 | 48..=57 | 65..=90 if ui(s).typing.len() < 24 => edit(s).typing.push(k as char),
-                _ => {}
+                _ => {
+                    if let Some(c) = name_letter(k) {
+                        into_search(&mut edit(s).typing, c);
+                    }
+                }
             }
         }
         if !fresh.is_empty() {

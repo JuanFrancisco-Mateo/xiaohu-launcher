@@ -668,6 +668,15 @@ fn show_in_explorer(_file: &Path) {}
 
 // ------------------------------------------------------------------ dialog
 
+/// What the dialog is asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Wants {
+    /// A settings' file to import.
+    Settings,
+    /// A library to add on the page Mods (`super::mods`).
+    Mod,
+}
+
 /// The open-file dialog's state: it runs on a thread of its own, so that the
 /// title's and the renderer's threads never wait for it.
 #[derive(Default)]
@@ -675,8 +684,8 @@ enum Dialog {
     #[default]
     Idle,
     Running,
-    /// The file chosen, none if cancelled, or why not.
-    Done(Result<Option<PathBuf>, String>),
+    /// What was asked for, and the file chosen, none if cancelled, or why not.
+    Done(Wants, Result<Option<PathBuf>, String>),
 }
 
 static DIALOG: Mutex<Dialog> = Mutex::new(Dialog::Idle);
@@ -691,11 +700,11 @@ pub(super) fn picking() -> bool {
 }
 
 /// The dialog's result, once, if it has ended.
-pub(super) fn take_picked() -> Option<Result<Option<PathBuf>, String>> {
+pub(super) fn take_picked() -> Option<(Wants, Result<Option<PathBuf>, String>)> {
     let mut state = dialog();
-    if matches!(*state, Dialog::Done(_)) {
+    if matches!(*state, Dialog::Done(..)) {
         match std::mem::take(&mut *state) {
-            Dialog::Done(result) => Some(result),
+            Dialog::Done(wants, result) => Some((wants, result)),
             _ => None,
         }
     } else {
@@ -705,7 +714,7 @@ pub(super) fn take_picked() -> Option<Result<Option<PathBuf>, String>> {
 
 /// Opens the dialog (in `start`'s folder) on its own thread. False if a
 /// dialog is open already or the thread cannot start.
-pub(super) fn start_picker(start: Option<PathBuf>) -> bool {
+pub(super) fn start_picker(start: Option<PathBuf>, wants: Wants) -> bool {
     {
         let mut state = dialog();
         if !matches!(*state, Dialog::Idle) {
@@ -715,9 +724,9 @@ pub(super) fn start_picker(start: Option<PathBuf>) -> bool {
     }
     let owner = game_window();
     let spawned = std::thread::Builder::new().name("xiaohu-native-import-dialog".into()).spawn(move || {
-        let result = std::panic::catch_unwind(|| pick_file(owner, start.as_deref()))
+        let result = std::panic::catch_unwind(|| pick_file(owner, start.as_deref(), wants))
             .unwrap_or_else(|_| Err("the file dialog failed".to_owned()));
-        *dialog() = Dialog::Done(result);
+        *dialog() = Dialog::Done(wants, result);
     });
     if spawned.is_err() {
         *dialog() = Dialog::Idle;
@@ -749,10 +758,10 @@ fn game_window() -> isize {
     0
 }
 
-/// The native open-file dialog (`IFileOpenDialog`): the `.ini` chosen, none
+/// The native open-file dialog (`IFileOpenDialog`): the `.ini` or the library chosen, none
 /// if cancelled.
 #[cfg(windows)]
-fn pick_file(owner: isize, start: Option<&Path>) -> Result<Option<PathBuf>, String> {
+fn pick_file(owner: isize, start: Option<&Path>, wants: Wants) -> Result<Option<PathBuf>, String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows::Win32::Foundation::HWND;
@@ -778,12 +787,21 @@ fn pick_file(owner: isize, start: Option<&Path>) -> Result<Option<PathBuf>, Stri
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             let options = dialog.GetOptions()?;
             dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR)?;
-            dialog.SetTitle(w!("Import F10 settings (.ini)"))?;
-            let types = [
-                COMDLG_FILTERSPEC { pszName: w!("Settings (*.ini)"), pszSpec: w!("*.ini") },
-                COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
-            ];
-            dialog.SetFileTypes(&types)?;
+            match wants {
+                Wants::Settings => {
+                    dialog.SetTitle(w!("Import F10 settings (.ini)"))?;
+                    let types = [
+                        COMDLG_FILTERSPEC { pszName: w!("Settings (*.ini)"), pszSpec: w!("*.ini") },
+                        COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
+                    ];
+                    dialog.SetFileTypes(&types)?;
+                }
+                Wants::Mod => {
+                    let title: Vec<u16> = crate::panels::f1::base::core::i18n::text("look.mods.add.dialog").encode_utf16().chain([0]).collect();
+                    dialog.SetTitle(PCWSTR(title.as_ptr()))?;
+                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("*.dll, *.asi"), pszSpec: w!("*.dll;*.asi") }])?;
+                }
+            }
             if let Some(start) = start {
                 let wide: Vec<u16> = start.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
                 if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None) {
@@ -809,7 +827,7 @@ fn pick_file(owner: isize, start: Option<&Path>) -> Result<Option<PathBuf>, Stri
 }
 
 #[cfg(not(windows))]
-fn pick_file(_owner: isize, _start: Option<&Path>) -> Result<Option<PathBuf>, String> {
+fn pick_file(_owner: isize, _start: Option<&Path>, _wants: Wants) -> Result<Option<PathBuf>, String> {
     Err("no file dialog on this host".to_owned())
 }
 
@@ -839,7 +857,7 @@ fn open_import_dialog(s: &State) -> String {
     // The dialog's start folder must be absolute (`SHCreateItemFromParsingName`);
     // a bare `settings.ini` has the working folder.
     let start = Some(absolute_clean(s.path.parent().unwrap_or(Path::new(""))));
-    if start_picker(start) {
+    if start_picker(start, Wants::Settings) {
         crate::panels::f1::base::core::i18n::text("share.choose").to_owned()
     } else {
         crate::panels::f1::base::core::i18n::text("share.dialog_busy").to_owned()

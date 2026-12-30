@@ -83,6 +83,18 @@ pub enum RowKind {
     Plain,
     /// Done rather than set: its value is a button.
     Action,
+    /// A number on a bar under its value.
+    Slider(Knob),
+}
+
+/// How many marks a bar has.
+pub const MARKS: usize = 6;
+
+/// Where a bar's knob and its marks are, from 0 at its left end to `u16::MAX`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Knob {
+    pub at: u16,
+    pub marks: [u16; MARKS],
 }
 
 /// A place on the action bar under the list. The triggers on the left ([`ActionBar::menus`],
@@ -313,6 +325,8 @@ pub enum Hit {
     Tab(usize),
     /// A row: `back` on its left arrow, `tag` on the tags before its value.
     Row { row: usize, back: bool, tag: bool },
+    /// The bar of a row, and where on it (0 to `u16::MAX`).
+    Slide { row: usize, at: u16 },
     Answer(bool),
     Bar(BarSpot),
     Entry(usize),
@@ -331,6 +345,8 @@ pub(super) struct Hits {
     pub(super) tabs: Vec<(usize, [u32; 4])>,
     /// Each row: its rect, its left arrow's span and its tags' span (x, from the box's left).
     pub(super) rows: Vec<(usize, [u32; 4], Option<(u32, u32)>, Option<(u32, u32)>)>,
+    /// The rows with a bar: where a press takes it, and the bar itself from its left end to its right one (x, from the box's left).
+    pub(super) slides: Vec<(usize, [u32; 4], [u32; 2])>,
     pub(super) answers: Vec<(bool, [u32; 4])>,
     /// The list: its tab, first row, rows in all and rows shown ([`painted_list`]).
     pub(super) list: (usize, usize, usize, usize),
@@ -366,6 +382,19 @@ pub fn hit_at(point: (u32, u32)) -> Option<Hit> {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()?
         .hit(point)
+}
+
+/// Where a bar from `from` to `to` is under `x`.
+fn along(x: u32, [from, to]: [u32; 2]) -> u16 {
+    let part = (x as f32 - from as f32) / to.saturating_sub(from).max(1) as f32;
+    (part.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16
+}
+
+/// Where the list's bar (it has one) is under `x` of the output, for a mouse that holds it and may be above or below it.
+pub fn slide_under(x: u32) -> Option<u16> {
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let hits = last.as_ref()?;
+    hits.slides.first().map(|(.., bar)| along(x.saturating_sub(hits.at.0), *bar))
 }
 
 impl Hits {
@@ -405,6 +434,9 @@ impl Hits {
         }
         if let Some((tab, _)) = h.tabs.iter().find(|(_, r)| inside(*r, at)) {
             return Some(Hit::Tab(*tab));
+        }
+        if let Some((row, _, bar)) = h.slides.iter().find(|(_, r, _)| inside(*r, at)) {
+            return Some(Hit::Slide { row: *row, at: along(at.0, *bar) });
         }
         let (row, _, back, tag) = h.rows.iter().find(|(_, r, _, _)| inside(*r, at))?;
         Some(Hit::Row {
@@ -456,4 +488,24 @@ fn laid(v: &MenuView, width: u32, height: u32) -> Option<(f32, Geo)> {
     let g = Geo::boxed();
     let [across, down] = g.size();
     Some((usual.min(w / across).min(h / down), g))
+}
+
+#[cfg(test)]
+mod slide_tests {
+    use super::*;
+
+    #[test]
+    fn a_press_on_a_bar_says_where_and_beside_it_the_row() {
+        let hits = Hits {
+            at: (100, 50),
+            rows: vec![(4, [10, 20, 500, 50], None, None)],
+            slides: vec![(4, [300, 25, 490, 45], [310, 480])],
+            ..Hits::default()
+        };
+        assert_eq!(hits.hit((200, 80)), Some(Hit::Row { row: 4, back: false, tag: false }));
+        // (The box is 100 to the right: its left end, its middle, its right end and past it.)
+        let at = |x| hits.hit((x, 80));
+        assert_eq!([410, 580, 589].map(at), [0, u16::MAX, u16::MAX].map(|at| Some(Hit::Slide { row: 4, at })));
+        assert!(matches!(at(495), Some(Hit::Slide { at, .. }) if at.abs_diff(u16::MAX / 2) < 200));
+    }
 }

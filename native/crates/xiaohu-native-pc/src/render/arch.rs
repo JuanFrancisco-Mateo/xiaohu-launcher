@@ -144,6 +144,22 @@ pub(super) fn is_rtx_40_or_50(name: &str) -> bool {
     matches!(classify_dlss_tier(0, 0, name), DlssTier::Ada | DlssTier::Blackwell)
 }
 
+/// By its name alone, an RTX 20 or 30 or one of the same make for work: whether it is about as fast as an RTX 4070 (RTX 3080 and up, not a laptop's), and
+/// the DLSS model for it. K takes 0.8 to 1.6 ms more than E at 1920x1080 on the smaller ones and the RTX 20 (NVIDIA's own table).
+pub(super) fn older_rtx(name: &str) -> Option<(bool, &'static str)> {
+    let upper = name.to_ascii_uppercase();
+    // (Those for work with the chips of an RTX 3060 or 3050. By whole words: "A400" is in "A4000", too.)
+    let small = upper.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| matches!(word, "A2000" | "A1000" | "A500" | "A400"));
+    match classify_dlss_tier(0, 0, name) {
+        DlssTier::AmpereDesktop if small => Some((false, "e")),
+        DlssTier::AmpereDesktop => Some((["RTX 3080", "RTX 3090"].iter().any(|fast| upper.contains(fast)), "k")),
+        DlssTier::AmpereLight => Some((false, "e")),
+        // (A GTX 16 is of the same make, without DLSS and rays.)
+        DlssTier::Turing if upper.contains("RTX") => Some((false, "e")),
+        _ => None,
+    }
+}
+
 pub(super) fn classify_adapter_description(description: &str) -> Arch {
     let upper = description.to_ascii_uppercase();
     let has_ada = upper
@@ -213,6 +229,28 @@ mod tests {
         assert_eq!(classify_adapter_description("NVIDIA TITAN RTX"), Arch::AmpereTuring);
         assert_eq!(classify_adapter_description("AMD Radeon RX 7900 XTX"), Arch::Other);
         assert_eq!(classify_adapter_description("Microsoft Basic Display Adapter"), Arch::Other);
+    }
+
+    #[test]
+    fn an_older_rtx_is_known_by_its_name() {
+        for (name, is) in [
+            ("NVIDIA GeForce RTX 3080", (true, "k")),
+            ("NVIDIA GeForce RTX 3090 Ti", (true, "k")),
+            ("NVIDIA GeForce RTX 3070 Ti", (false, "k")),
+            ("NVIDIA RTX A4000", (false, "k")),
+            ("NVIDIA RTX A2000 12GB", (false, "e")),
+            ("NVIDIA RTX A400", (false, "e")),
+            ("NVIDIA GeForce RTX 3060 Ti", (false, "e")),
+            ("NVIDIA GeForce RTX 3080 Laptop GPU", (false, "e")),
+            ("NVIDIA GeForce RTX 2080 Ti", (false, "e")),
+            ("NVIDIA TITAN RTX", (false, "e")),
+            ("Quadro RTX 4000", (false, "e")),
+        ] {
+            assert_eq!(older_rtx(name), Some(is), "{name}");
+        }
+        for name in ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 5060 Ti", "NVIDIA GeForce GTX 1660 Ti", "NVIDIA GeForce GTX 1080 Ti", "AMD Radeon RX 6800 XT", "Intel(R) Arc(TM) B580 Graphics", ""] {
+            assert_eq!(older_rtx(name), None, "{name}");
+        }
     }
 
     #[test]

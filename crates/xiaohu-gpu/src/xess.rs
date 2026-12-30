@@ -858,7 +858,7 @@ const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 /// Balanced / Performance / Ultra Performance keep identical render resolutions
 /// and comparable GPU cost.
 pub(crate) fn quality_for_ratio(ratio: f32) -> XessQualitySetting {
-    if ratio >= 0.98 {
+    if ratio >= 0.995 {
         XessQualitySetting::Aa
     } else if ratio >= 0.74 {
         XessQualitySetting::UltraQuality
@@ -1701,7 +1701,7 @@ mod tests {
     #[test]
     fn quality_mapping_matches_xiaohu_scale_presets() {
         assert_eq!(quality_for_ratio(1.0), XessQualitySetting::Aa);
-        assert_eq!(quality_for_ratio(0.98), XessQualitySetting::Aa);
+        assert_eq!(quality_for_ratio(3808.0 / 3840.0), XessQualitySetting::UltraQuality);
         assert_eq!(quality_for_ratio(0.77), XessQualitySetting::UltraQuality);
         assert_eq!(quality_for_ratio(1968.0 / 2560.0), XessQualitySetting::UltraQuality);
         assert_eq!(quality_for_ratio(2.0 / 3.0), XessQualitySetting::Quality);

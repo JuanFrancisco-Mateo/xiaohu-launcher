@@ -2,8 +2,9 @@
 //!
 //! Three of three such cards were lost with rays (29 Dec 2026), none without. Twice the card could not read an address where a heap still was. Why is not
 //! known. So what our classic engine has otherwise there, and what needs no other program, is a part of its own here with a switch of its own
-//! (`XIAOHU_NATIVE_RX9000_...`, `0`: off; one of them, [`Part::Unbuilt`], is off by itself and `1` turns it on). What a lost card leaves behind says more there, too ([`super::crash`]): what of ours lies at the address, and
-//! before and behind it.
+//! (`XIAOHU_NATIVE_RX9000_...`, `0`: off, `1`: on). By themselves only [`Part::Pieces`] and [`Part::Record`] are on: with 4.1.2's others an RX 9070 XT hung as the
+//! world appeared, and with these two alone it went on (30 Dec 2026, one run of each: which of the others it was, or whether it was one, is not known).
+//! What a lost card leaves behind says more there, too ([`super::crash`]): what of ours lies at the address, and before and behind it.
 //!
 //! Whoever does something otherwise asks [`on`]. That says no until [`begins`] has seen the card, and on any other card for good.
 use std::collections::BTreeMap;
@@ -29,7 +30,7 @@ pub(crate) enum Part {
     Inputs,
     /// A lost card says what lies around the address it could not read, and names all it had begun.
     Record,
-    /// Before a first build only the pass that may not come back from an empty structure is left out, as in our classic engine. Not by itself: Radeons were
+    /// Before a first build only the pass that may not come back from an empty structure is left out, as in our classic engine. Radeons were
     /// reported to stop in the others too, and no loss of an RX 9000 on record came while a world was loading.
     Unbuilt,
     /// What shades the hits of rays waits for what was before it, sixteen at a time, and what is computed behind waits for it.
@@ -53,7 +54,7 @@ impl Part {
 
     /// Whether it is on where nobody says anything of it.
     fn by_itself(self) -> bool {
-        self != Part::Unbuilt
+        matches!(self, Part::Pieces | Part::Record)
     }
 
     /// Whether the player's PC has it, once it is known that the card is such a one.
@@ -236,7 +237,12 @@ mod tests {
             assert_eq!(but_one.iter().filter(|on| !**on).count(), 1);
             assert!(!but_one[n], "{part:?}");
         }
-        assert_eq!(ALL.into_iter().filter(|part| !part.by_itself()).collect::<Vec<_>>(), [Part::Unbuilt]);
+    }
+
+    /// What an RX 9070 XT played on with. The others are there for who sets them to 1.
+    #[test]
+    fn only_the_pieces_and_the_record_are_on_by_themselves() {
+        assert_eq!(ALL.into_iter().filter(|part| part.by_itself()).collect::<Vec<_>>(), [Part::Pieces, Part::Record]);
     }
 
     #[test]

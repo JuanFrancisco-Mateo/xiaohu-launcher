@@ -240,6 +240,10 @@ impl File {
 }
 
 pub(super) fn values(setting: &Setting) -> String {
+    if let Some(bar) = setting.slider().filter(|bar| bar.usual.is_some()) {
+        let names: Vec<_> = bar.named.iter().rev().map(|&(_, name)| name).collect();
+        return format!("default, {}, or a part from 0.33 to 1", names.join(", "));
+    }
     if setting.slider().is_some()
         && let [first, .., last, none] = setting.choices
     {

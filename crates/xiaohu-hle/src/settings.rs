@@ -2461,11 +2461,23 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     {
         return Some(Some(i));
     }
-    let n = value.parse::<f64>().ok()?;
-    s.choices
+    let n = match value.strip_suffix('%') {
+        Some(percent) if s.target == Target::UpscalerScale => percent.trim().parse::<f64>().ok()? / 100.0,
+        _ => value.parse::<f64>().ok()?,
+    };
+    let exact = s
+        .choices
         .iter()
-        .position(|c| (c.value - n).abs() < 1e-4)
-        .map(Some)
+        .position(|c| (c.value - n).abs() < 1e-4);
+    // (Of a render scale between two percents the nearest one: 0.667 is Quality.)
+    let nearest = || {
+        if s.target != Target::UpscalerScale {
+            return None;
+        }
+        let (bar, percent) = (s.slider()?, xiaohu_game::settings::percent_of(n)?);
+        s.choices.iter().position(|c| bar.number(c.text) == Some(percent))
+    };
+    exact.or_else(nearest).map(Some)
 }
 
 fn env_source_for_setting(s: &Setting) -> Source {
@@ -2721,8 +2733,10 @@ fn env_with(
 /// (numbers, ranges, shorthands).
 fn env_values(s: &Setting) -> String {
     let names = || {
+        let number = |c: &xiaohu_game::settings::Choice| c.text.parse::<f64>().is_ok();
         s.choices
             .iter()
+            .filter(|c| s.target != Target::UpscalerScale || !number(c))
             .map(|c| c.text)
             .collect::<Vec<_>>()
             .join(", ")
@@ -2771,11 +2785,28 @@ pub(super) fn is_series_s_native_clamped(scale: f64, series_s: bool) -> bool {
 /// DLAA) and stops at boot (+0x2219650), so native is clamped to quality
 /// (2/3) and logged with a note that Series X mode allows native.
 fn series_s_scale(scale: f64, series_s: bool) -> f64 {
+    let held = series_s_part(scale, series_s);
     if is_series_s_native_clamped(scale, series_s) {
         tracing::warn!(
             "upscaler: native/DLAA render size has no room under the Series S profile (+0x2219650); running as quality (2/3) instead — switch to Series X mode for native"
         );
+    } else if held < scale {
+        tracing::warn!(
+            "upscaler: a render scale of {scale} has no room under the Series S profile (+0x2219650); running at {held} instead - Series X mode takes it"
+        );
+    }
+    held
+}
+
+/// The part of the width that is drawn where `scale` is asked for. Series S has
+/// room for no more than Ultra Quality: what the slider was given as Series X
+/// (0.95) would stop the next start as Series S just as native does.
+pub(super) fn series_s_part(scale: f64, series_s: bool) -> f64 {
+    const ULTRA_QUALITY: f64 = 0.77;
+    if is_series_s_native_clamped(scale, series_s) {
         2.0 / 3.0
+    } else if series_s && scale > ULTRA_QUALITY + 0.002 {
+        ULTRA_QUALITY
     } else {
         scale
     }
@@ -2887,8 +2918,18 @@ pub(super) fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return xiaohu_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
+    if target == Target::UpscalerScale
+        && let Some(n) = text.parse().ok().and_then(xiaohu_game::settings::percent_of)
+    {
+        return percent_words(&title_case_choice(xiaohu_core::i18n::text("menu.choice.custom")), n);
+    }
     let raw = choice_label_key(text).map_or(text, xiaohu_core::i18n::text);
     title_case_choice(raw)
+}
+
+/// A render scale's name and its percent, as the language puts them.
+fn percent_words(name: &str, n: u32) -> String {
+    xiaohu_core::i18n::format("menu.scale.value", &[&name, &n])
 }
 
 fn ours_status(target: Target) -> String {
@@ -3763,14 +3804,7 @@ fn apply_live_upscaler_scale(scale: f64) -> Option<f64> {
     let def = opt.def;
     match opt.when(live) {
         When::Now | When::Reset if !def.target.in_block() => {
-            let applied = if is_series_s_native_clamped(
-                scale,
-                crate::console::current() == crate::console::Console::SeriesS,
-            ) {
-                2.0 / 3.0
-            } else {
-                scale
-            };
+            let applied = series_s_part(scale, crate::console::current() == crate::console::Console::SeriesS);
             if let Some(idx) = def
                 .choices
                 .iter()
@@ -8971,7 +9005,7 @@ mod tests {
                 let named = !matches!(
                     def.target,
                     Target::Field { .. } | Target::Sharpening | Target::ShadowSharpness | Target::Exposure
-                );
+                ) && !(def.target == Target::UpscalerScale && c.text.parse::<f64>().is_ok());
                 if named {
                     assert!(
                         listed.split(", ").any(|v| v == c.text),
@@ -10074,6 +10108,9 @@ mod hdr_settings_tests {
         assert_eq!(super::series_s_scale(0.995, true), 2.0 / 3.0);
         assert_eq!(super::series_s_scale(1.0, false), 1.0);
         assert_eq!(super::series_s_scale(0.77, true), 0.77);
+        // What the slider gives as Series X and Series S has no room for.
+        assert_eq!([0.78, 0.9, 0.99].map(|part| super::series_s_scale(part, true)), [0.77; 3]);
+        assert_eq!([0.78, 0.9, 0.99].map(|part| super::series_s_scale(part, false)), [0.78, 0.9, 0.99]);
         assert_eq!(super::series_s_scale(0.67, true), 0.67);
         assert_eq!(super::series_s_scale(0.58, true), 0.58);
     }
@@ -10083,8 +10120,18 @@ mod hdr_settings_tests {
         let def = super::SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap();
         let names: Vec<&str> = def.choices.iter().map(|c| c.text).collect();
         assert_eq!(
-            names,
+            names[..6],
             ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"]
+        );
+        // A number between the names is itself, one beside a name or between two percents the nearest.
+        for (text, is) in [("0.71", "0.71"), ("71%", "0.71"), ("0.712", "0.71"), ("0.6667", "quality"), ("0.67", "quality"), ("0.333", "ultra performance"), ("100%", "native")] {
+            let pick = super::parse(def, text).flatten().expect(text);
+            assert_eq!(def.choices[pick].text, is, "{text}");
+        }
+        assert_eq!(["0.2", "1.2", "71", "turbo"].map(|text| super::parse(def, text)), [None; 4]);
+        assert_eq!(
+            super::victory_writes_for_opt("upscaler_mode", Some("0.71")),
+            vec![("VICTORY_MENU_DLSS".to_owned(), "0.71".to_owned())]
         );
         for alias in ["native", "dlaa", "DLAA", "1.0"] {
             let pick = super::parse(def, alias).flatten().expect(alias);

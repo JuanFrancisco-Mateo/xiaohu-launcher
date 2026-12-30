@@ -1,7 +1,9 @@
 //! VISE, the script extender by letilav0, where the player has it and asks for it (docs/VISE.md). Nothing of it is in this program or its package,
 //! and nothing is fetched.
 //!
-//! It is off unless `XIAOHU_NATIVE_VISE=1` is set or a file `enabled` lies in its folder: without either, one look for that file is all that happens.
+//! It is off unless the player has switched it on in F1 > Mods or set `XIAOHU_NATIVE_VISE=1`. Nothing in its folder can switch it on: the file `enabled`,
+//! which did in 4.1.2, only has the start ask, once ([`has_the_old_mark`]). This is the only way VISE comes in; what else belongs to mods is in
+//! [`crate::mods`].
 //! VISE knows the game's program by its size in memory, and ours is larger by two sections ([`crate::system::program`]), so it gets a profile of its
 //! own beside the player's, which stay as they are. Then its library is loaded and told where the program is. That comes behind all of ours, on the
 //! first thread, outside Windows' loader, before the game's first instruction. Whatever fails is said in the log, and the game goes on without it.
@@ -11,27 +13,29 @@ use std::ffi::c_void;
 use std::ops::Range;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::FreeLibrary;
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-use xiaohu_native_loader::note_loaded_mods;
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use xiaohu_native_pe::ImageInfo;
 
+use crate::mods::vise_is;
+
 /// `1`: VISE is wanted, `0`: it is not, whatever lies in its folder.
-const WANTED: &str = "XIAOHU_NATIVE_VISE";
+pub(crate) const WANTED: &str = "XIAOHU_NATIVE_VISE";
 /// Its folder, whole and on a drive; else `VISE` beside the program.
 const FOLDER: &str = "XIAOHU_NATIVE_VISE_DIR";
 /// `0`: the game keeps its input while VISE's menu is open.
 const INPUT: &str = "XIAOHU_NATIVE_VISE_INPUT";
 /// The launcher's "Load mods" is off; the other two are Classic's names, for a start without the launcher.
-const NO_MODS: [&str; 3] = ["XIAOHU_NATIVE_NO_MODS", "XIAOHU_NO_MODS", "VICTORY_NO_MODS"];
+pub(crate) const NO_MODS: [&str; 3] = ["XIAOHU_NATIVE_NO_MODS", "XIAOHU_NO_MODS", "VICTORY_NO_MODS"];
 /// VISE's own switch.
 const THEIR_OFF: &str = "VISE_DISABLE_BOOTSTRAP";
 /// Where VISE looks for the game's archives.
 const THEIR_GAME: &str = "VISE_GAME_DIR";
 
-const MARK: &str = "enabled";
-const CORE: &str = "vise_core.dll";
+pub(crate) const CORE: &str = "vise_core.dll";
 /// VISE's way into Classic. Here it would start VISE a second time.
 const PROXY: &str = "xinput1_4.dll";
 /// Profiles made here are called so, and never read as somebody's own.
@@ -40,12 +44,15 @@ const SCHEMA: &str = "vise.profile.v1";
 /// No profile is as large as that.
 const LARGEST: u64 = 16 << 20;
 
+/// VISE begins on the thread the game needs. If that takes longer than this, the log says who holds the start.
+const LONG: Duration = Duration::from_secs(120);
+
 const SET_IMAGE: &std::ffi::CStr = c"vise_core_set_game_image";
 const BOOTSTRAP: &std::ffi::CStr = c"vise_core_bootstrap";
 type SetImage = unsafe extern "C" fn(*const c_void, u64);
 type Bootstrap = unsafe extern "C" fn(*const u16) -> i32;
 
-fn is_on(text: &str) -> bool {
+pub(crate) fn is_on(text: &str) -> bool {
     matches!(text.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
@@ -54,7 +61,7 @@ fn is_off(text: &str) -> bool {
 }
 
 /// A file itself, and no link to one elsewhere.
-fn is_a_file(path: &Path) -> bool {
+pub(crate) fn is_a_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|about| about.file_type().is_file())
 }
 
@@ -67,15 +74,36 @@ enum Asked {
     From(PathBuf),
 }
 
-/// `variable` tells what is set, nothing where it is empty.
-fn asked(program: &Path, variable: impl Fn(&str) -> Option<String>) -> Result<Asked, String> {
-    let named = variable(FOLDER).map(|text| PathBuf::from(text.trim()));
-    let folder = named.clone().unwrap_or_else(|| program.join("VISE"));
+/// Its folder: the one named, else that beside the program. (Never from wherever the program happens to be started, nor over the network.)
+fn root(program: &Path, variable: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    let on_a_drive = |path: &Path| {
+        path.is_absolute() && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    };
+    match variable(FOLDER).map(|text| PathBuf::from(text.trim())) {
+        Some(named) if on_a_drive(&named) => Ok(named),
+        Some(_) => Err(format!("{FOLDER} has to be a whole path on a drive of this PC")),
+        None => Ok(program.join("VISE")),
+    }
+}
+
+/// The same for this process.
+pub(crate) fn folder() -> Result<PathBuf, String> {
+    let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned())).ok_or("the program does not know where it is")?;
+    root(&program, |name| std::env::var(name).ok().filter(|text| !text.trim().is_empty()))
+}
+
+/// Whether the file is there that switched VISE on in 4.1.2.
+pub(crate) fn has_the_old_mark(program: &Path) -> bool {
+    root(program, |name| std::env::var(name).ok().filter(|text| !text.trim().is_empty())).is_ok_and(|root| is_a_file(&root.join("enabled")))
+}
+
+/// `variable` tells what is set, nothing where it is empty; `kept`: the menu's switch, which counts where no variable says anything.
+fn asked(program: &Path, kept: bool, variable: impl Fn(&str) -> Option<String>) -> Result<Asked, String> {
     let wanted = match variable(WANTED) {
         Some(text) if is_on(&text) => true,
         Some(text) if is_off(&text) => false,
         Some(_) => return Err(format!("{WANTED} is neither 1 nor 0")),
-        None => is_a_file(&folder.join(MARK)),
+        None => kept,
     };
     if !wanted {
         return Ok(Asked::Nothing);
@@ -83,14 +111,7 @@ fn asked(program: &Path, variable: impl Fn(&str) -> Option<String>) -> Result<As
     if NO_MODS.iter().any(|name| variable(name).is_some_and(|text| is_on(&text))) || variable(THEIR_OFF).is_some_and(|text| !is_off(&text)) {
         return Ok(Asked::NoMods);
     }
-    // (Never from wherever the program happens to be started, nor over the network.)
-    let on_a_drive = |path: &Path| {
-        path.is_absolute() && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-    };
-    if named.is_some_and(|named| !on_a_drive(&named)) {
-        return Err(format!("{FOLDER} has to be a whole path on a drive of this PC"));
-    }
-    Ok(Asked::From(folder))
+    root(program, variable).map(Asked::From)
 }
 
 /// Where VISE keeps its profiles: `profiles_dir` in its `vise.ini`, if that is a folder inside its own.
@@ -274,16 +295,18 @@ fn bootstrap(root: &Path, base: usize, size: u32) -> Result<(), String> {
         return Err(format!("{CORE} is not of a version known here"));
     }
     let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
-    // SAFETY: a whole path that ends in nought. What the library asks for is looked for in its own folder and Windows', nowhere else.
-    let module = unsafe { LoadLibraryExW(wide(&root.join(CORE)).as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
-    if module.is_null() {
-        return Err(format!("{CORE}: {}", std::io::Error::last_os_error()));
-    }
+    // (Before it is loaded: if it crashes in there, the report is to name it.)
+    vise_is(Some("VISE (it was just beginning)"));
+    let module = crate::mods::library(&root.join(CORE)).map_err(|why| {
+        vise_is(crate::mods::has_run(&why).then_some("VISE (it did not begin)"));
+        format!("{CORE}: {why}")
+    })?;
     // SAFETY: the library just loaded, and names that end in nought.
     let found = unsafe { (GetProcAddress(module, SET_IMAGE.as_ptr().cast()), GetProcAddress(module, BOOTSTRAP.as_ptr().cast())) };
     let (Some(set_image), Some(bootstrap)) = found else {
         // SAFETY: nothing of it was called or kept.
         unsafe { FreeLibrary(module) };
+        vise_is(None);
         return Err(format!("{CORE} has lost its functions while it was loaded"));
     };
     // SAFETY: the two functions as VISE's `core_runtime.h` declares them.
@@ -301,16 +324,35 @@ fn bootstrap(root: &Path, base: usize, size: u32) -> Result<(), String> {
     };
     if began != 1 {
         // (It stays loaded: nobody here knows what it has changed already.)
-        note_loaded_mods(Some("VISE (it did not begin)"));
+        vise_is(Some("VISE (it did not begin)"));
         return Err("it does not begin; its own log (vise.log) may say why".into());
     }
     Ok(())
 }
 
+/// Does `f`, and has another thread do `says` if that is not over after `long`.
+fn said_if_long<T>(long: Duration, says: impl FnOnce() + Send + 'static, f: impl FnOnce() -> T) -> T {
+    let (over, waits) = channel::<()>();
+    let (there, begun) = channel::<()>();
+    let other = std::thread::Builder::new().name("pc-mods".into()).spawn(move || {
+        let _ = there.send(());
+        if waits.recv_timeout(long) == Err(RecvTimeoutError::Timeout) {
+            says();
+        }
+    });
+    // (It has to be there first: no thread can begin while a library that hangs is being loaded.)
+    if other.is_ok() {
+        let _ = begun.recv_timeout(Duration::from_secs(1));
+    }
+    let came = f();
+    drop(over);
+    came
+}
+
 /// Whether VISE runs now.
-fn begins(at: &Path, game: &Path, base: usize, image: &ImageInfo) -> Result<bool, String> {
+fn begins(at: &Path, game: &Path, base: usize, image: &ImageInfo, kept: bool) -> Result<bool, String> {
     let variable = |name: &str| std::env::var(name).ok().filter(|text| !text.trim().is_empty());
-    let root = match asked(at, variable)? {
+    let root = match asked(at, kept, variable)? {
         Asked::Nothing => return Ok(false),
         Asked::NoMods => {
             tracing::info!("mods: off (VISE skipped)");
@@ -332,10 +374,10 @@ fn begins(at: &Path, game: &Path, base: usize, image: &ImageInfo) -> Result<bool
         // SAFETY: on Windows this is one call of the system's, which any thread may make.
         unsafe { std::env::set_var(THEIR_GAME, game) };
     }
-    // (Before it is loaded: if it crashes in there, the report is to name it.)
-    note_loaded_mods(Some("VISE (it was just beginning)"));
-    bootstrap(&root, base, now)?;
-    note_loaded_mods(Some("VISE"));
+    // (In the words the launcher looks for once it gives up such a start.)
+    let says = || tracing::error!("the game cannot start: VISE has not come back for {} s. Switch \"Load mods\" off in the launcher, then try again", LONG.as_secs());
+    said_if_long(LONG, says, || bootstrap(&root, base, now))?;
+    vise_is(Some("VISE"));
     // (Whoever finds the game deaf can take this away and keep the rest.)
     let holds = !variable(INPUT).is_some_and(|text| is_off(&text));
     xiaohu_native_input::set_vise_enabled(holds);
@@ -343,9 +385,9 @@ fn begins(at: &Path, game: &Path, base: usize, image: &ImageInfo) -> Result<bool
     Ok(true)
 }
 
-/// Loads the player's VISE if they ask for it. Everything of ours is in place, and nothing of the game has run.
-pub(crate) fn start(program: &Path, game: &Path, base: usize, image: &ImageInfo) {
-    let why = match std::panic::catch_unwind(|| begins(program, game, base, image)) {
+/// Loads the player's VISE if they ask for it ([`crate::mods::start`]). Everything of ours is in place, and nothing of the game has run.
+pub(crate) fn start(program: &Path, game: &Path, base: usize, image: &ImageInfo, kept: bool) {
+    let why = match std::panic::catch_unwind(|| begins(program, game, base, image, kept)) {
         Ok(Ok(_)) => return,
         Ok(Err(why)) => why,
         Err(_) => "something of ours failed (it stands above)".into(),
@@ -399,26 +441,24 @@ mod tests {
         let folder = Folder::new("asked");
         let (at, vise) = (&folder.0, folder.vise());
         std::fs::write(vise.join(CORE), b"x").unwrap();
-        assert_eq!(asked(at, with(&[])), Ok(Asked::Nothing), "VISE's files alone are no wish");
-        std::fs::create_dir(vise.join(MARK)).unwrap();
-        assert_eq!(asked(at, with(&[])), Ok(Asked::Nothing), "a folder of that name is none either");
-        std::fs::remove_dir(vise.join(MARK)).unwrap();
-        std::fs::write(vise.join(MARK), b"").unwrap();
-        assert_eq!(asked(at, with(&[])), Ok(Asked::From(vise.clone())));
+        assert_eq!(asked(at, false, with(&[])), Ok(Asked::Nothing), "VISE's files alone are no wish");
+        std::fs::write(vise.join("enabled"), b"").unwrap();
+        assert_eq!(asked(at, false, with(&[])), Ok(Asked::Nothing), "nor is any file that comes with them");
+        assert_eq!(asked(at, true, with(&[])), Ok(Asked::From(vise.clone())), "the player's own switch");
         for off in ["0", "off", " No "] {
-            assert_eq!(asked(at, with(&[(WANTED, off)])), Ok(Asked::Nothing), "{off}");
+            assert_eq!(asked(at, true, with(&[(WANTED, off)])), Ok(Asked::Nothing), "{off}");
         }
-        assert!(asked(at, with(&[(WANTED, "perhaps")])).is_err());
+        assert!(asked(at, true, with(&[(WANTED, "perhaps")])).is_err());
         for name in NO_MODS.into_iter().chain([THEIR_OFF]) {
-            assert_eq!(asked(at, with(&[(WANTED, "1"), (name, "1")])), Ok(Asked::NoMods), "{name}");
-            assert_eq!(asked(at, with(&[(WANTED, "1"), (name, "0")])), Ok(Asked::From(vise.clone())), "{name}");
+            assert_eq!(asked(at, false, with(&[(WANTED, "1"), (name, "1")])), Ok(Asked::NoMods), "{name}");
+            assert_eq!(asked(at, false, with(&[(WANTED, "1"), (name, "0")])), Ok(Asked::From(vise.clone())), "{name}");
         }
     }
 
     #[test]
     fn another_folder_is_a_whole_path_on_a_drive() {
         let at = Path::new(r"D:\Xiaohu\target\native\native");
-        let from = |folder| asked(at, with(&[(WANTED, "1"), (FOLDER, folder)]));
+        let from = |folder| asked(at, false, with(&[(WANTED, "1"), (FOLDER, folder)]));
         assert_eq!(from(r"E:\mods\VISE"), Ok(Asked::From(r"E:\mods\VISE".into())));
         for folder in ["VISE", r".\VISE", r"E:VISE", r"\VISE", r"\\server\share\VISE"] {
             assert!(from(folder).is_err(), "{folder}");
@@ -476,6 +516,16 @@ mod tests {
         for broken in ["", "[]", "{", "{\"a\"", "{\"a\":", "{\"a\":\"", "{\"a\\", "{\"a\":[1,{\"b\":2}", "nothing"] {
             assert_eq!(member(broken, "z"), None, "{broken}");
         }
+    }
+
+    #[test]
+    fn who_holds_the_start_is_named_and_nobody_else() {
+        let (tells, told) = channel();
+        let quick = tells.clone();
+        assert_eq!(said_if_long(Duration::from_secs(60), move || quick.send("quick").unwrap(), || 7), 7);
+        // (This one comes back once it has been named.)
+        let named = said_if_long(Duration::from_millis(20), move || tells.send("long").unwrap(), || told.recv_timeout(Duration::from_secs(20)));
+        assert_eq!(named, Ok("long"));
     }
 
     #[test]

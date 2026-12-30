@@ -19,6 +19,7 @@
 use std::sync::Mutex;
 
 use super::State;
+use super::base::rig;
 use super::extra::{self, STARTS};
 use super::menu;
 
@@ -37,7 +38,31 @@ const PRESETS: &[(&str, Preset)] = &[
     ("high", Preset { series_s: false, x_res: "1080to1440", s_res: "720", dlss: "quality", rt: "off", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "medium" }),
     ("veryhigh", Preset { series_s: false, x_res: "1440", s_res: "720", dlss: "dlaa", rt: "hardware", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "" }),
     ("max", Preset { series_s: false, x_res: "4k", s_res: "720", dlss: "dlaa", rt: "hardware", ambient: "0.8", specular: "1", air: "1", painted: "4", textures: "" }),
+    // (Its resolution and DLSS mode go by the card and the screen: `like_a_pro`.)
+    (PRO, Preset { series_s: false, x_res: "1440", s_res: "720", dlss: "quality", rt: "hardware", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "medium" }),
 ];
+
+/// The preset that aims at the picture of a PS5 Pro: Series X with rays, and as many pixels of the world as that console draws (2560x1440, enlarged to 4K)
+/// where the card has the time and the memory for them, fewer where it has not. That console's ray-traced shadows of the sun are left out: the rows for
+/// them are the first that go back after a lost card (`render::crash`). The frame rate, generated pictures and Ray Reconstruction stay as they are.
+const PRO: &str = "pro";
+
+/// The picture's size and how much of it is drawn, for [`PRO`]. `most`: `rig::pixels_like_a_pro`.
+fn like_a_pro(sets: &mut [Set], screen: Option<(u32, u32)>, small_card: bool, most: f64) {
+    const STEPS: [(&str, f64); 5] = [("native", 1.0), ("ultra quality", 0.77), ("quality", 2.0 / 3.0), ("balanced", 0.58), ("performance", 0.5)];
+    let four_k = rig::is_near_a_pro(most) && screen.is_some_and(|(_, h)| h >= 2160);
+    let base = if four_k { "3840x2160" } else { "2560x1440" };
+    let size = screen.map_or(base, |screen| crate::settings::filling(base, screen, small_card));
+    let pixels = size.split_once('x').and_then(|(w, h)| Some(w.parse::<f64>().ok()? * h.parse::<f64>().ok()?)).unwrap_or(f64::MAX);
+    let mode = STEPS.into_iter().find(|(_, part)| pixels * part * part <= most).map_or("performance", |(mode, _)| mode);
+    for set in sets {
+        match *set {
+            Set::Opt("resolution", _) => *set = Set::Opt("resolution", size),
+            Set::Opt("upscaler_mode", _) => *set = Set::Opt("upscaler_mode", mode),
+            _ => {}
+        }
+    }
+}
 
 /// Cards below 16 GB (15 GiB accounts for Windows reporting slightly under 16 GB) use DLSS Quality
 /// instead of native/DLAA on future clicks of "Very high" and "Max", and step "Max" down from 4K
@@ -91,6 +116,21 @@ fn whole_textures_by_memory(sets: &mut [Set], memory: u64) {
     }
 }
 
+/// Series S at 1280x720 with whole textures needs about 5.5 GB of the 7 a card of 8 GB has [reckoned], so from there on "Low" and "Medium" take no level
+/// away. A PC with 16 GB keeps the lighter ones.
+fn whole_textures_on_series_s(sets: &mut [Set], memory: u64, little_ram: bool) {
+    // (A card of 8 GB shows a little less.)
+    const CARD_8_GB: u64 = 15 << 29;
+    if memory < CARD_8_GB || little_ram || !sets.contains(&Set::Console(true)) {
+        return;
+    }
+    for set in sets {
+        if *set == Set::Opt("texture_detail", "1 level down") {
+            *set = Set::Opt("texture_detail", "default");
+        }
+    }
+}
+
 /// One of Xiaohu Native's presets, by its own values.
 #[derive(Clone, Copy, Debug)]
 struct Preset {
@@ -120,13 +160,20 @@ enum Set {
 }
 
 impl Preset {
-    fn sets(&self) -> Vec<Set> {
+    /// `name`: its own one in [`PRESETS`].
+    fn sets(&self, name: &str) -> Vec<Set> {
         let (screen, small_card) = crate::settings::screen_and_small();
         let memory = crate::render::card_memory();
         let memory = if memory > 0 { memory } else { crate::render::card_memory_to_be() };
         let mut sets = self.sets_for(screen, small_card, below_16gb(memory));
+        if name == PRO {
+            like_a_pro(&mut sets, screen, small_card, rig::pixels_like_a_pro(&crate::render::card_name().unwrap_or_default(), memory));
+        }
         four_k_by_memory(&mut sets, memory);
         whole_textures_by_memory(&mut sets, memory);
+        if super::base::rig::small_picks() {
+            whole_textures_on_series_s(&mut sets, memory, crate::system::ram::is_small());
+        }
         if crate::render::is_a_radeon() {
             // (An RX 9060 XT of 16 GB took 30 ms a frame with all of 2560x1440 drawn.)
             quality_for_native(&mut sets);
@@ -250,7 +297,7 @@ fn apply(s: &mut State, set: &Set) {
 pub(super) fn preview(s: &State, name: &str) -> super::fits::Preview {
     let mut new = super::fits::Preview::default();
     let Some((_, preset)) = PRESETS.iter().find(|(n, _)| *n == name) else { return new };
-    for set in preset.sets().into_iter().filter(|set| holds(s, set).is_some()) {
+    for set in preset.sets(name).into_iter().filter(|set| holds(s, set).is_some()) {
         match set {
             Set::Console(series_s) => new.series_s = Some(series_s),
             Set::Opt(key, text) => new.opts.extend(s.opts.iter().find(|o| o.def.key == key).and_then(|o| super::parse(o.def, text)).map(|pick| (key, pick))),
@@ -283,10 +330,10 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         return p;
     }
     let kept = extra::current(s, i);
-    let Some((_, preset)) = STARTS[i].values.get(kept).and_then(|(v, _)| PRESETS.iter().find(|(n, _)| n == v)) else {
+    let Some((name, preset)) = STARTS[i].values.get(kept).and_then(|(v, _)| PRESETS.iter().find(|(n, _)| n == v)) else {
         return 0;
     };
-    if preset.sets().iter().all(|set| holds(s, set) != Some(false)) { kept } else { 0 }
+    if preset.sets(name).iter().all(|set| holds(s, set) != Some(false)) { kept } else { 0 }
 }
 
 /// Whether start row `i` is PRESETS.
@@ -299,8 +346,10 @@ pub(super) fn is_preset(i: usize) -> bool {
 pub(super) fn step_preset(s: &mut State, i: usize, back: bool) {
     let n = STARTS[i].values.len();
     let now = current(s, i);
-    set_pending(Some(if back { (now + n - 1) % n } else { (now + 1) % n }));
-    s.menu.note = Some(crate::panels::f1::base::core::i18n::text("look.start.picture_preset.ask").to_owned());
+    let to = if back { (now + n - 1) % n } else { (now + 1) % n };
+    set_pending(Some(to));
+    let ask = if STARTS[i].values[to].0 == PRO { "look.start.picture_preset.pro_ask" } else { "look.start.picture_preset.ask" };
+    s.menu.note = Some(crate::panels::f1::base::core::i18n::text(ask).to_owned());
 }
 
 /// Enter on PRESETS: the preset shown is applied (CUSTOM: nothing changes).
@@ -311,7 +360,7 @@ pub(super) fn apply_preset(s: &mut State, i: usize, at: usize) {
     let Some((_, preset)) = PRESETS.iter().find(|(n, _)| *n == name) else {
         return;
     };
-    for set in preset.sets() {
+    for set in preset.sets(name) {
         apply(s, &set);
     }
     tracing::info!("settings       menu: preset {name} applied");
@@ -464,12 +513,60 @@ mod tests {
     }
 
     #[test]
+    fn small_presets_keep_whole_textures_on_a_card_of_8_gb() {
+        let detail = |name: &str, mib: u64, little_ram: bool| {
+            let mut sets = PRESETS.iter().find(|(n, _)| *n == name).unwrap().1.sets_for(None, false, below_16gb(mib << 20));
+            whole_textures_on_series_s(&mut sets, mib << 20, little_ram);
+            sets.iter().find_map(|set| match *set { Set::Opt("texture_detail", text) => Some(text), _ => None }).unwrap()
+        };
+        for name in ["low", "medium"] {
+            assert_eq!([8_151, 8_176, 12_282].map(|mib| detail(name, mib, false)), ["default"; 3], "{name}");
+            assert_eq!([0, 6_144].map(|mib| detail(name, mib, false)), ["1 level down"; 2], "{name}, too small or not known");
+            assert_eq!(detail(name, 8_151, true), "1 level down", "{name}, 16 GB of memory");
+        }
+        // The lightest one stays light, and Series X is not this one's to say.
+        assert_eq!(detail("ultra", 8_151, false), "2 levels down");
+        assert_eq!(detail("high", 8_151, false), "1 level down");
+    }
+
+    #[test]
+    fn like_a_ps5_pro_by_the_card_and_the_screen() {
+        let of = |card: &str, mib: u64, screen: Option<(u32, u32)>| {
+            let memory = mib << 20;
+            let mut sets = PRESETS.iter().find(|(n, _)| *n == PRO).unwrap().1.sets_for(screen, false, below_16gb(memory));
+            like_a_pro(&mut sets, screen, false, rig::pixels_like_a_pro(card, memory));
+            let before = sets.clone();
+            four_k_by_memory(&mut sets, memory);
+            assert_eq!(before, sets, "{card}: it already goes by the memory");
+            let row = |key: &str| sets.iter().find_map(|set| match *set { Set::Opt(k, text) if k == key => Some(text), _ => None }).unwrap();
+            (row("resolution"), row("upscaler_mode"))
+        };
+        let (full, wide, four_k) = (Some((2560, 1440)), Some((3440, 1440)), Some((3840, 2160)));
+        // As many pixels as a PS5 Pro: 4K with Quality draws 2560x1440.
+        for (card, mib) in [("NVIDIA GeForce RTX 4090", 24_564), ("NVIDIA GeForce RTX 5090", 32_607)] {
+            assert_eq!([full, None].map(|screen| of(card, mib, screen)), [("2560x1440", "native"); 2], "{card}");
+            assert_eq!([wide, four_k].map(|screen| of(card, mib, screen)), [("3440x1440", "ultra quality"), ("3840x2160", "quality")], "{card}");
+        }
+        for (card, mib) in [("NVIDIA GeForce RTX 5080", 16_303), ("NVIDIA GeForce RTX 4070 Ti SUPER", 16_376), ("NVIDIA GeForce RTX 3090", 24_576), ("NVIDIA GeForce RTX 5090 Laptop GPU", 24_463), ("AMD Radeon RX 9070 XT", 16_304)] {
+            let got = [full, wide, four_k].map(|screen| of(card, mib, screen));
+            assert_eq!(got, [("2560x1440", "ultra quality"), ("3440x1440", "quality"), ("3840x2160", "balanced")], "{card}");
+        }
+        // Too slow, too little memory or not known: 2560x1440 with Quality, as "High" has it.
+        for (card, mib) in [("NVIDIA GeForce RTX 5060 Ti", 16_311), ("NVIDIA GeForce RTX 4070", 12_282), ("NVIDIA GeForce RTX 3080", 10_240), ("NVIDIA GeForce RTX 4060", 8_188), ("AMD Radeon RX 9060 XT", 16_304), ("", 0)] {
+            assert_eq!([full, four_k].map(|screen| of(card, mib, screen)), [("2560x1440", "quality"); 2], "{card}");
+        }
+        for key in ["look.start.picture_preset.pro", "look.start.picture_preset.pro_ask"] {
+            assert!(crate::panels::f1::base::core::i18n::lookup(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
     fn no_preset_turns_rays_on_where_nobody_has_tried_them() {
         for (name, preset) in PRESETS {
             let mut sets = preset.sets_for(None, false, true);
             let all = sets.len();
             sets.retain(leaves_rays_alone);
-            assert_eq!(all - sets.len(), usize::from(["veryhigh", "max"].contains(name)), "{name}");
+            assert_eq!(all - sets.len(), usize::from(["veryhigh", "max", PRO].contains(name)), "{name}");
         }
     }
 

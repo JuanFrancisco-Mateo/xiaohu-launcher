@@ -1,7 +1,7 @@
 //! F1's benchmark: the plan page's run, and what came of it. `crate::scene::bench` measures, in a game begun anew with a copy of the player's saves
 //! and settings; that game begins the player's again, where the result goes into a settings slot and onto the results page. Xiaohu Native's job
 //! (`base/optimise.rs`) says how a result is judged, named and shown.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -36,9 +36,7 @@ pub(super) fn begin(s: &mut State, goal: usize, series_s: bool, c: &Choices, rep
     let with = bench::ready(goal)?;
     let copy = bench::copied().ok_or("the game has no data folder yet")?;
     // The copy's files get what every measure has; the player's stay as they are.
-    let said = |e: std::io::Error| format!("{}: {e}", copy.display());
-    let settings = copy.join("settings.ini");
-    let mut ini = file::File::parse(&super::read_text(&settings).unwrap_or_default());
+    let mut ini = file::File::parse(&super::read_text(&copy.join("settings.ini")).unwrap_or_default());
     let mut own = super::read_text(&super::menu_path(&s.path)).unwrap_or_default();
     for (key, value) in job.settings_for(&job.picks_of(&Trial::Base)) {
         if let Some(row) = key.strip_prefix('+') {
@@ -53,18 +51,23 @@ pub(super) fn begin(s: &mut State, goal: usize, series_s: bool, c: &Choices, rep
     if !menu::console_fixed() {
         own = optimise::with_menu_value(&own, "console", if series_s { "series-s" } else { "series-x" });
     }
-    own = with_sixty(&own, super::base::begin::sixty_runs());
-    super::save(&settings, &ini.text()).map_err(said)?;
-    super::save(&super::menu_path(&settings), &own).map_err(said)?;
-    match std::fs::copy(optimise::dlss5_file(&s.path.with_file_name("")), copy.join("dlss5.ini")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(said(e)),
-        _ => {}
-    }
+    super::save(&copy.join("settings.ini"), &ini.text()).map_err(|e| format!("{}: {e}", copy.display()))?;
+    hand_on(s, &copy, &own)?;
     super::save(&job_file(s), &job.render()).map_err(|e| e.to_string())?;
     tracing::info!("settings       menu: benchmark {}", job.name());
     s.menu.note = Some(tr("bench.run.restarting").to_owned());
     crate::system::again(with, Vec::new());
     Ok(())
+}
+
+/// Gives the copy the menu's own file (`own`) and that of DLSS 5.
+pub(super) fn hand_on(s: &State, copy: &Path, own: &str) -> Result<(), String> {
+    let said = |e: std::io::Error| format!("{}: {e}", copy.display());
+    super::save(&super::menu_path(&copy.join("settings.ini")), &with_sixty(own, super::base::begin::sixty_runs())).map_err(said)?;
+    match std::fs::copy(optimise::dlss5_file(&s.path.with_file_name("")), copy.join("dlss5.ini")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(said(e)),
+        _ => Ok(()),
+    }
 }
 
 /// The menu's file for the run, with "60 fps" as it is now: the steps are for that. A click on it that waits for the next start would count in the run, and
@@ -89,6 +92,7 @@ pub(super) fn tick(s: &mut State, fresh_keys: &[u8], fresh_actions: u32) -> bool
     }
     if first {
         take(s);
+        super::bench_mods::take(s);
     }
     false
 }
@@ -99,6 +103,9 @@ pub(crate) fn goes_on(told: &bench::Told) {
 }
 
 fn says(told: &bench::Told) -> String {
+    if let Some(with) = told.mods {
+        return fmt("mods.compare.progress", &[&told.nth, &told.of, &tr(if with { "mods.compare.with" } else { "mods.compare.without" })]);
+    }
     // (Crowd and traffic are one step, as on the plan.)
     let named = |&(key, value): &(&str, &str)| {
         let def = SETTINGS.iter().find(|def| def.key == key)?;
@@ -121,7 +128,7 @@ fn ends_it(keys: &[u8], actions: u32) -> bool {
 }
 
 /// What the player is told of a run that did not get to its end.
-fn told(cut: &bench::Cut) -> String {
+pub(super) fn told(cut: &bench::Cut) -> String {
     match cut {
         bench::Cut::Cancelled => tr("bench.run.cancelled").to_owned(),
         bench::Cut::NoWorld => tr("bench.run.no_world").to_owned(),
@@ -300,10 +307,12 @@ mod tests {
 
     #[test]
     fn the_player_reads_what_is_tried_and_how_long_it_takes() {
-        let told = |nth, tries: &[(&'static str, &'static str)], checks, left_ms| says(&bench::Told { nth, of: 33, tries: tries.to_vec(), checks, left_ms });
+        let told = |nth, tries: &[(&'static str, &'static str)], checks, left_ms| says(&bench::Told { nth, of: 33, tries: tries.to_vec(), checks, mods: None, left_ms });
         let crowd = [("crowd_density", "65%"), ("traffic_density", "65%")];
         assert!(told(3, &[("draw_distance", "80%")], false, 61_000).contains("80%"));
         assert!(told(12, &crowd, false, 60_000).contains(tr("bench.step.density")));
+        let mods = |with| says(&bench::Told { nth: 2, of: 4, tries: Vec::new(), checks: false, mods: Some(with), left_ms: 0 });
+        assert!(mods(true).contains(tr("mods.compare.with")) && mods(false).contains(tr("mods.compare.without")));
         assert_eq!(told(1, &[], false, 0), fmt("bench.run.progress", &[&1, &33, &tr("bench.trial.base"), &1]));
         assert_eq!(told(33, &[], true, 61_000), fmt("bench.run.progress", &[&33, &33, &tr("bench.trial.check"), &2]));
     }

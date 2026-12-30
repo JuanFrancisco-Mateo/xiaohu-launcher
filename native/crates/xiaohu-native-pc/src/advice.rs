@@ -77,6 +77,9 @@ pub(crate) fn begins() {
     if !crate::rows::advice() {
         return;
     }
+    if let Some((head, text)) = crate::safe_start::notice() {
+        crate::panels::notice(head, text);
+    }
     if let Some((head, text)) = small_card(&crate::settings::held(), crate::render::card_memory(), crate::settings::output()) {
         crate::panels::notice(head, text);
     }

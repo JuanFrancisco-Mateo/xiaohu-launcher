@@ -8,14 +8,14 @@
 //! | | the game drew | needed | reckoned |
 //! | --- | --- | --- | --- |
 //! | Series S, 1920x1080, rays | 1120x624 | 5.6 to 6.2 GiB | 5.9 |
-//! | the same, a picture generated to each | 1120x624 | 5.9 to 6.1 GiB | 6.1 |
+//! | the same, a picture generated to each | 1120x624 | 5.9 to 6.1 GiB | 6.3 |
 //! | Series S, 2560x1440, Quality, rays | 1704x960 | 6.7 to 7.2 GiB | 6.8 |
 //! | Series X, 2560x1440, Performance, rays | 1280x720 | 7.0 to 7.6 GiB | 7.2 |
 //! | Series X, 2560x1440, Quality, rays off | 1704x960 | 6.7 to 7.0 GiB | 7.0 |
 //! | Series X, 2560x1440, Quality, rays | 1704x960 | 7.6 to 8.0 GiB | 7.9 |
 //! | Series X, 3440x1440, native, rays (36 min) | 3440x1440 | 10.1 to 11.0 GiB | 11.0 |
-//! | Series X, 3840x2160, rays, Ray Reconstruction, sharper textures, generated pictures | 2560x1440 | 10.3 to 10.4 GiB | 10.7 |
-//! | the same | 3840x2160 | 13.4 to 15.4 GiB | 15.0 |
+//! | Series X, 3840x2160, rays, Ray Reconstruction, sharper textures, generated pictures | 2560x1440 | 10.3 to 10.4 GiB | 10.8 |
+//! | the same | 3840x2160 | 13.4 to 15.4 GiB | 15.1 |
 //!
 //! What was not measured alone is a guess, and marked as one below.
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -80,7 +80,9 @@ impl Wish {
             // (Each extra generated picture takes four buffered surfaces of W*H*bpp in `screen_generated::Pictures`.)
             let bpp = if self.hdr { 8.0 } else { 4.0 };
             let extra = 4.0 * out * 1e6 * bpp / (MIB as f64);
-            all += 120.0 + if self.hdr { 84.0 } else { 42.0 } * out + extra * f64::from(self.generated - 1);
+            // The first one, as `guard::room_for` reckons it for DLSS: 396 MiB at 1920x1080, 531 at 2560x1440. An RTX 5060 Ti of 8 GB had 550 to 580 MiB more in
+            // use with them and as much less without, five times (29 Dec 2026). Beyond 2560x1440 the runs above have the rest in the other parts.
+            all += 222.0 + 84.0 * out.min(3.7) + if self.hdr { 42.0 } else { 0.0 } * out + extra * f64::from(self.generated - 1);
         }
         // (Both guesses. They are small: what the engine streams has a budget of its own, which these do not raise.)
         if self.sharper {
@@ -112,6 +114,10 @@ impl Preview {
             }
             (Item::Console, Some(at)) => new.series_s = Some(at == 1),
             (Item::Start(i), Some(at)) => new.starts.push((i, at)),
+            // (Its list has not every choice, and its bar may be moved.)
+            (Item::Opt(o), Some(at)) if super::render_scale::is(s.opts[o].def) => {
+                new.opts.push((s.opts[o].def.key, super::look::opt_picks(&s.opts[o], true).get(at).copied().flatten()));
+            }
             // (The first of the list is the default.)
             (Item::Opt(o), Some(at)) => new.opts.push((s.opts[o].def.key, at.checked_sub(1))),
             _ => {}
@@ -540,6 +546,18 @@ mod tests {
         assert_eq!(best_tip(&Wish { upscaled: false, ..uw_dlaa.clone() }), Some(Tip::Resolution));
         // Turning rays off at 3440x1440 DLAA fits 10,936 MiB cleanly.
         assert_eq!(fit(Wish { rays: false, ..uw_dlaa }.needs(), 10_936), None);
+    }
+
+    /// An RTX 5060 Ti of 8 GB, 7,075 MiB for the game: 6,637 to 6,770 MiB in use for minutes without generated pictures (now and then 7,000 and more), and 7,300
+    /// to 7,750 with them, when Windows moved 250 to 600 MiB out.
+    #[test]
+    fn generated_pictures_do_not_fit_an_8_gb_card_at_1440p_with_rays() {
+        let of = Wish { out: (2560, 1440), part: 0.5813, series_s: true, rays: true, reconstruction: true, generated: 0, sharper: true, coarser: 0, farther: 0.0, hdr: false, upscaled: true };
+        let with = Wish { generated: 1, ..of.clone() };
+        assert!((6_637..=7_000).contains(&of.needs()) && (7_200..=7_750).contains(&with.needs()), "{} {}", of.needs(), with.needs());
+        assert_eq!([fit(of.needs(), 7_075), fit(with.needs(), 7_075)], [Some(Fit::Close), Some(Fit::Over)]);
+        // Without rays they do.
+        assert_ne!(fit(Wish { rays: false, reconstruction: false, ..with }.needs(), 7_075), Some(Fit::Over));
     }
 
     #[test]

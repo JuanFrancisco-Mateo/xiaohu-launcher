@@ -251,6 +251,38 @@ fn has_ranks() -> bool {
     *ON.get_or_init(|| ram::on("XIAOHU_NATIVE_TEXTURES_RANK"))
 }
 
+/// `XIAOHU_NATIVE_VOLUMES_STAY=1`: a heap with a volume in view counts as the smallest pictures do, above all other textures of the files, whether the card is
+/// short of memory or not. The march through clouds and fog may read them at each step of each ray: a player's RTX 5070 in a plane went from 39 to 63 ms from
+/// one frame to the next, and 27 of 70 ms were in those programs alone, while Windows had half a gigabyte of textures in view outside (29 Dec 2026; that it
+/// was the volumes the log does not say). Off by itself until a run has shown it.
+fn volumes_stay() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = has_ranks() && xiaohu_native_core::switch::on("XIAOHU_NATIVE_VOLUMES_STAY");
+        if on {
+            tracing::info!("PC renderer: the files' volumes count as pictures do when Windows takes memory (XIAOHU_NATIVE_VOLUMES_STAY=1)");
+        }
+        on
+    })
+}
+
+/// Heaps of so many bytes count so at the most: what is put first at the cost of all others has to stay little.
+const FIRM_MOST: u64 = 256 << 20;
+
+/// [`rank`], and what goes before it: `firm`, a heap that is to stay ([`volumes_stay`]); `short`: the card is short of memory (else all others are alike).
+fn rank_with(firm: bool, short: bool, shown: u64, used: u64) -> D3D12_RESIDENCY_PRIORITY {
+    match (firm && shown > 0, short) {
+        (true, _) => super::card::as_a_picture(0),
+        (false, true) => rank(shown, used),
+        (false, false) => D3D12_RESIDENCY_PRIORITY_NORMAL,
+    }
+}
+
+/// Whether a heap may count so: `firm` bytes do already, `is`: this one is among them.
+fn firm_fits(firm: u64, bytes: u64, is: bool) -> bool {
+    is || firm + bytes <= FIRM_MOST
+}
+
 /// Heaps of textures nobody shows get the lowest rank already where less than [`early_rank_floor`] is free, so that Windows takes those first when it takes
 /// something. Nothing is given back for it, and no picture changes. Only with `XIAOHU_NATIVE_EARLY_TEXTURE_RANK=1`: on a full card it was no help (one run each: 25 frames a
 /// second with it and 28 without). By itself they get it once the card is short.
@@ -1214,7 +1246,8 @@ impl Card {
     /// Every [`PARTS`]th heap from the one numbered `part` on while the card is short of memory: whether it counts as much as it should, and Windows is
     /// told if not ([`rank`]). On a card with room nothing is done at all (any ranks set earlier are restored to `NORMAL` once).
     fn ranks(&self, part: usize) {
-        if !self.short.load(Relaxed) && !self.rank_early.load(Relaxed) {
+        let (short, stay) = (self.short.load(Relaxed) || self.rank_early.load(Relaxed), volumes_stay());
+        if !short && !stay {
             if !self.ranked_any.load(Relaxed) {
                 return;
             }
@@ -1239,7 +1272,10 @@ impl Card {
         let (mut seen, mut these) = (Vec::new(), Vec::new());
         {
             let mut n = 0usize;
-            for (kind, list) in lock(&self.heaps).iter().enumerate() {
+            let heaps = lock(&self.heaps);
+            let is_firm = |h: &Heap| h.counts == super::card::as_a_picture(0);
+            let mut firm: u64 = if stay { heaps.iter().flatten().flatten().filter(|h| is_firm(h)).map(|h| h.bytes).sum() } else { 0 };
+            for (kind, list) in heaps.iter().enumerate() {
                 for (idx, h) in list.iter().enumerate() {
                     let take = n % PARTS == part % PARTS;
                     n += 1;
@@ -1247,16 +1283,21 @@ impl Card {
                         continue;
                     }
                     let Some(h) = h.as_ref().filter(|h| !h.beside && h.used > 0) else { continue };
-                    let mut shown = 0u64;
+                    let (mut shown, mut volume) = (0u64, false);
                     for &(bytes, ref tex) in h.of.values() {
                         if let Some(t) = tex.upgrade() {
                             if !t.kept.load(Relaxed) {
                                 shown += bytes;
+                                volume |= stay && t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
                             }
                             seen.push(t);
                         }
                     }
-                    let counts = rank(shown, h.used);
+                    volume = volume && firm_fits(firm, h.bytes, is_firm(h));
+                    if volume && !is_firm(h) {
+                        firm += h.bytes;
+                    }
+                    let counts = rank_with(volume, short, shown, h.used);
                     if counts != h.counts {
                         these.push((kind, idx, h.heap.clone(), counts));
                     }
@@ -1268,6 +1309,22 @@ impl Card {
             return;
         }
         self.apply_ranks(these);
+        if stay {
+            self.say_firm();
+        }
+    }
+
+    /// How much counts as pictures for the volumes in it, whenever that is 32 MiB more or less than was said last.
+    fn say_firm(&self) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let (mut heaps, mut bytes) = (0u32, 0u64);
+        for h in lock(&self.heaps).iter().flatten().flatten().filter(|h| h.counts == super::card::as_a_picture(0)) {
+            (heaps, bytes) = (heaps + 1, bytes + h.bytes);
+        }
+        if bytes.abs_diff(SAID.load(Relaxed)) >= 32 << 20 {
+            SAID.store(bytes, Relaxed);
+            tracing::info!("PC renderer: {heaps} heaps with {} MiB count as pictures do, for the files' volumes in view in them (at most {} MiB)", bytes >> 20, FIRM_MOST >> 20);
+        }
     }
 
     fn apply_ranks(&self, these: Vec<(usize, usize, ID3D12Heap, D3D12_RESIDENCY_PRIORITY)>) {
@@ -2366,6 +2423,27 @@ mod tests {
         assert_eq!([of(4, 4), of(2, 4), of(1, 4)], [n2, n1, n]);
         // (Windows reads them without a sign.)
         assert!((n2.0 as u32) < D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32);
+    }
+
+    #[test]
+    fn heaps_with_a_volume_in_view_stay_and_only_so_many() {
+        const MIB: u64 = 1 << 20;
+        let n = D3D12_RESIDENCY_PRIORITY_NORMAL;
+        // Without it all is as it was: the ranks of a short card, and none on a card with room.
+        for (shown, used) in [(0, 32), (1, 32), (16, 32), (32, 32)] {
+            assert_eq!(rank_with(false, true, shown * MIB, used * MIB), rank(shown * MIB, used * MIB));
+            assert_eq!(rank_with(false, false, shown * MIB, used * MIB), n);
+        }
+        // A volume in view: above every other texture of the files, not above a larger picture; with nothing in view it is like the others.
+        let firm = rank_with(true, false, MIB, 32 * MIB);
+        assert_eq!(firm, rank_with(true, true, MIB, 32 * MIB));
+        assert!(firm.0 as u32 > rank(32 * MIB, 32 * MIB).0 as u32 && firm.0 as u32 <= super::super::card::as_a_picture(64 * MIB).0 as u32);
+        assert_eq!([rank_with(true, true, 0, 32 * MIB), rank_with(true, false, 0, 32 * MIB)], [D3D12_RESIDENCY_PRIORITY_MINIMUM, n]);
+        // At most so many bytes; one that counts so already goes on.
+        assert!(firm_fits(224 * MIB, 32 * MIB, false) && !firm_fits(225 * MIB, 32 * MIB, false) && firm_fits(256 * MIB, 32 * MIB, true));
+        if std::env::var_os("XIAOHU_NATIVE_VOLUMES_STAY").is_none() {
+            assert!(!volumes_stay());
+        }
     }
 
     #[test]

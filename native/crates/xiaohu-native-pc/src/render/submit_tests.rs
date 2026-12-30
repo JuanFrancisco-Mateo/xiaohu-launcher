@@ -413,6 +413,28 @@ fn a_list_that_did_not_close_is_replaced() {
     }
 }
 
+/// Memory that is refused for a moment is no end of the device: the thread that readies lists goes on, and no list is lost.
+#[test]
+fn a_refusal_does_not_end_the_thread_that_readies_lists() {
+    let Some(b) = Bench::new() else { return };
+    let open = b.s.open(false).unwrap();
+    let number = open.number;
+    // SAFETY: a list of ours with nothing in it.
+    unsafe { open.list.Close() }.unwrap();
+    b.s.waste(open);
+    // Whoever records is refused: the list is there for the next one.
+    b.s.refuses.store(1, Relaxed);
+    assert!(b.s.open(false).is_err());
+    assert_eq!(*lock(&b.s.free[0]), [number]);
+    // The thread is, twice. (It ends with the process.)
+    b.s.refuses.store(2, Relaxed);
+    let s = b.s.clone();
+    std::thread::spawn(move || s.make_ready());
+    b.until("it is ready all the same", || *lock(&b.s.ready[0]) == [number]);
+    assert_eq!(b.s.refuses.load(Relaxed), 0);
+    b.quiet();
+}
+
 /// With the thread that follows them.
 #[test]
 fn a_thread_follows_the_queues() {

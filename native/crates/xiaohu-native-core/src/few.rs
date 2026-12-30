@@ -5,11 +5,16 @@
 //! switch says: nothing here changes anything for eight cores with two threads each.
 //!
 //! `XIAOHU_NATIVE_FEW_CORES=1`: all of it on such a PC; `0`: none. A part's own switch goes before that.
+//!
+//! `XIAOHU_NATIVE_FEW_CORES_SET=1` ([`set`]): what changes nothing that is seen or heard and spares the processor work, together, to be measured as one
+//! and to come on by itself as one. Off until runs with twelve and with eight processors have shown it.
 use std::sync::OnceLock;
 
 use super::processors;
 
 const ALL: &str = "XIAOHU_NATIVE_FEW_CORES";
+const SET: &str = "XIAOHU_NATIVE_FEW_CORES_SET";
+const SIX: &str = "XIAOHU_NATIVE_SIX_AS_FOUR";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
@@ -50,15 +55,56 @@ pub const fn is_four_threads(usable: usize) -> bool {
     usable <= 4
 }
 
-/// The same of what this process may use.
+/// The same of what this process may use, and with `XIAOHU_NATIVE_SIX_AS_FOUR=1` of five and six ([`six_as_four`]).
 pub fn four_threads() -> bool {
-    is_four_threads(processors::usable())
+    is_four_threads(processors::usable()) || six_as_four()
+}
+
+/// Whether a PC with five or six processors does what one with four does (`XIAOHU_NATIVE_SIX_AS_FOUR=1`): six cores with one thread each have thirteen workers
+/// that look for jobs as well, and a player's log of such a PC had reads that waited for seconds. Off until a run held to six processors has shown it.
+pub fn six_as_four() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let usable = processors::usable();
+        let on = six_with(super::switch::on(SIX), usable);
+        if on {
+            tracing::info!("processors: {usable} threads do what four do ({SIX}=1)");
+        }
+        on
+    })
+}
+
+const fn six_with(asked: bool, usable: usize) -> bool {
+    asked && matches!(usable, 5..=6)
 }
 
 /// Whether the part with this switch is on. `by_itself`: also without a word of the player's. (Not before runs with six and with four cores have shown it.)
 pub fn on(switch: &str, by_itself: bool) -> bool {
-    let said = |name: &str| std::env::var_os(name).is_some().then(|| super::switch::on(name));
     decided(class(), said(switch), said(ALL), by_itself)
+}
+
+fn said(switch: &str) -> Option<bool> {
+    std::env::var_os(switch).is_some().then(|| super::switch::on(switch))
+}
+
+/// Whether the parts of the set are on without a word of their own. Whoever asks looks at the part's own switch first.
+pub fn set() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !super::switch::on(SET) {
+            return false;
+        }
+        let on = in_set(class(), processors::usable() == processors::fast(), said(ALL));
+        let why = if on { "" } else { ": it is for twelve processors or fewer of one kind, and XIAOHU_NATIVE_FEW_CORES=0 goes before it" };
+        tracing::info!("processors: the set for few cores is {} ({SET}){why}", if on { "on" } else { "off" });
+        on
+    })
+}
+
+/// `alike`: there are no slow cores beside the fast ones. (Where there are some, the workers that look for jobs may do so there, in nobody's way: no run on such
+/// a processor has shown anything yet.)
+fn in_set(class: Class, alike: bool, all: Option<bool>) -> bool {
+    class != Class::Many && alike && all != Some(false)
 }
 
 fn decided(class: Class, own: Option<bool>, all: Option<bool>, by_itself: bool) -> bool {
@@ -81,6 +127,23 @@ mod tests {
     fn four_threads_are_no_more_than_four() {
         assert_eq!([1, 2, 3, 4].map(is_four_threads), [true; 4]);
         assert_eq!([5, 6, 8, 12, 16, 24, 32].map(is_four_threads), [false; 7]);
+    }
+
+    #[test]
+    fn five_and_six_do_as_four_only_where_somebody_asks() {
+        assert_eq!([4, 5, 6, 7, 8, 12, 16].map(|usable| six_with(true, usable)), [false, true, true, false, false, false, false]);
+        assert_eq!([4, 5, 6, 7, 8, 12, 16].map(|usable| six_with(false, usable)), [false; 7]);
+    }
+
+    #[test]
+    fn the_set_is_for_few_cores_of_one_kind() {
+        for all in [None, Some(true)] {
+            assert_eq!([Class::Four, Class::Six, Class::Many].map(|class| in_set(class, true, all)), [true, true, false]);
+        }
+        assert!(!in_set(Class::Six, false, None) && !in_set(Class::Six, true, Some(false)));
+        if std::env::var_os(SET).is_none() {
+            assert!(!set(), "nobody asked for it");
+        }
     }
 
     #[test]

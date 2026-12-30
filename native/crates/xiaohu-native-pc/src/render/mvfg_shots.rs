@@ -2,6 +2,9 @@
 //! into the folder `XIAOHU_NATIVE_CAPTURE` names: `mvfg-<frame>-0-real.png`, the generated ones in their order, and the engine's next. The other pictures
 //! of a run never show a generated one: a frame somebody wants a picture of is shown as it is.
 //!
+//! `XIAOHU_NATIVE_MVFG_SHOTS_TWIN=1` with it: each set has its generated pictures a second time, made of the very same two frames with all mends where the
+//! game goes without, and without where it has some (`mvfg-<frame>-1-made-of-2-with-mends.png`). What is shown stays as it was asked for.
+//!
 //! Without the interface, as the generator sees them. In HDR they are the stored numbers, which look pale. The frame a set is taken of takes longer.
 use std::path::{Path, PathBuf};
 
@@ -17,6 +20,7 @@ pub(super) struct Shots {
     every: u64,
     frames: u64,
     sets: u32,
+    twin: bool,
     /// Sets whose list may still be on its way: after so many more frames it is not.
     waits: Vec<(u32, Vec<One>)>,
 }
@@ -28,10 +32,21 @@ struct One {
     lies: D3D12_SUBRESOURCE_FOOTPRINT,
 }
 
+/// The other form of each set is wanted too.
+pub(super) fn twins() -> bool {
+    xiaohu_native_core::switch::on("XIAOHU_NATIVE_MVFG_SHOTS_TWIN") && std::env::var_os("XIAOHU_NATIVE_MVFG_SHOTS").is_some()
+}
+
 /// What a set's pictures are called.
 fn names(frame: u64, made: usize) -> Vec<String> {
     let middle = (1..=made).map(|k| format!("mvfg-{frame}-{k}-made-of-{made}.png"));
     std::iter::once(format!("mvfg-{frame}-0-real.png")).chain(middle).chain([format!("mvfg-{frame}-{}-real.png", made + 1)]).collect()
+}
+
+/// And the generated ones once more, in the other form.
+fn twin_names(frame: u64, made: usize, mended: bool) -> Vec<String> {
+    let how = if mended { "with" } else { "without" };
+    (1..=made).map(|k| format!("mvfg-{frame}-{k}-made-of-{made}-{how}-mends.png")).collect()
 }
 
 impl Shots {
@@ -43,12 +58,23 @@ impl Shots {
             tracing::warn!("MVFG: no pictures of what it makes: XIAOHU_NATIVE_CAPTURE names no folder");
             return None;
         };
-        tracing::info!("MVFG: what it makes is written down every {every} frames, {SETS} times");
-        Some(Shots::to(folder, every))
+        let twin = twins();
+        tracing::info!("MVFG: what it makes is written down every {every} frames, {SETS} times{}", if twin { ", each with and without the mends" } else { "" });
+        Some(Shots { twin, ..Shots::to(folder, every) })
     }
 
     fn to(folder: PathBuf, every: u64) -> Shots {
-        Shots { folder, every, frames: 0, sets: 0, waits: Vec::new() }
+        Shots { folder, every, frames: 0, sets: 0, twin: false, waits: Vec::new() }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_twins() -> Shots {
+        Shots { twin: true, ..Shots::to(PathBuf::new(), 1) }
+    }
+
+    /// The mends of the other form of a set, where the game has `mends`; none: nobody wants it.
+    pub(super) fn other(&self, mends: u32) -> Option<u32> {
+        self.twin.then(|| if mends == 0 { super::mends("1,arm") } else { 0 })
     }
 
     /// A frame is recorded. Whether its pictures are wanted. (Sets the card is through with are written by a thread of their own.)
@@ -70,6 +96,23 @@ impl Shots {
     pub(super) unsafe fn take(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, pictures: &[&ID3D12Resource], runs: u32) {
         self.sets += 1;
         let files = names(self.frames, pictures.len().saturating_sub(2));
+        // SAFETY: the caller's.
+        unsafe { self.copies(device, list, pictures, files, runs) }
+    }
+
+    /// The generated pictures of this frame in the other form, before [`Self::take`].
+    ///
+    /// # Safety
+    /// As [`Self::take`].
+    pub(super) unsafe fn take_twin(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, pictures: &[&ID3D12Resource], mended: bool, runs: u32) {
+        let files = twin_names(self.frames, pictures.len(), mended);
+        // SAFETY: the caller's.
+        unsafe { self.copies(device, list, pictures, files, runs) }
+    }
+
+    /// # Safety
+    /// As [`Self::take`].
+    unsafe fn copies(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, pictures: &[&ID3D12Resource], files: Vec<String>, runs: u32) {
         // SAFETY: the caller's.
         let set = pictures.iter().zip(files).map(|(picture, file)| unsafe { back(device, list, picture) }.map(|(memory, lies)| One { file: self.folder.join(file), memory, lies }));
         match set.collect() {
@@ -157,6 +200,15 @@ mod tests {
     #[test]
     fn a_set_is_called_in_the_order_it_is_shown() {
         assert_eq!(names(400, 2), ["mvfg-400-0-real.png", "mvfg-400-1-made-of-2.png", "mvfg-400-2-made-of-2.png", "mvfg-400-3-real.png"]);
+    }
+
+    #[test]
+    fn a_twin_is_the_form_the_game_does_not_have() {
+        assert_eq!(twin_names(400, 2, true), ["mvfg-400-1-made-of-2-with-mends.png", "mvfg-400-2-made-of-2-with-mends.png"]);
+        assert_eq!(twin_names(7, 1, false), ["mvfg-7-1-made-of-1-without-mends.png"]);
+        let shots = Shots::with_twins();
+        assert_eq!([0, 2048, 0xf800].map(|mends| shots.other(mends)), [Some(super::super::mends("1,arm")), Some(0), Some(0)]);
+        assert_eq!(Shots::to(PathBuf::new(), 1).other(0), None);
     }
 
     #[test]

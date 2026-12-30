@@ -177,6 +177,7 @@ pub(super) fn ends(draws: u64) {
         IN_THE_WORLD.store(true, Relaxed);
     }
     super::awake::frame(of_it);
+    crate::engine::car_detail::frame(of_it);
 }
 
 /// How many the window has shown.
@@ -302,7 +303,7 @@ fn steady(before: i32, usual: Duration) -> Option<i32> {
 pub(super) fn shown() {
     static RATE: Mutex<Option<Rate>> = Mutex::new(None);
     let (now, drawn) = (Instant::now(), DRAWN.load(Relaxed));
-    let (past, slow, felt) = {
+    let (past, slow, felt, stages) = {
         let mut rate = RATE.lock().unwrap_or_else(PoisonError::into_inner);
         let rate = rate.get_or_insert_with(|| Rate::from(now, Duration::ZERO, drawn));
         let (took, usual) = (now.saturating_duration_since(rate.last), SHOWN.usual());
@@ -324,9 +325,10 @@ pub(super) fn shown() {
             ];
             (line, parts.into_iter().flatten().map(|p| format!("; {p}")).collect::<String>())
         });
+        let stages = if world_drawn() { super::stages::shown(so_far(), now, took, usual) } else { Vec::new() };
         let past = rate.one(now, drawn);
         let slow = if past.is_some() { rate.slow.told() } else { Vec::new() };
-        (past, slow, felt)
+        (past, slow, felt, stages)
     };
     crate::test_drive::meter::shown(now, drawn);
     if FOLLOWED.load(Relaxed) {
@@ -336,11 +338,15 @@ pub(super) fn shown() {
         let memory = super::card::memory().map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory)));
         tracing::info!("{line}{memory}; the driver's own threads worked {:.1} ms a second lately{pc}", super::driver::lately());
     }
+    stages.iter().for_each(|line| tracing::info!("{line}"));
     if let Some(past) = past {
         let memory = super::card::memory();
         let all = with_generated().map_or(String::new(), |n| format!("; {n} fps with generated ones"));
         tracing::info!("{past}{all}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
         slow.iter().for_each(|long| tracing::info!("{long}"));
+        if let Some(sum) = super::stages::sum() {
+            tracing::info!("{sum}");
+        }
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
         crate::session::figures(&mut times, past.gone, past.draws, memory);
     }

@@ -2,13 +2,16 @@
 //! `cas.hlsl`, `nis.hlsl`). DLSS has no
 //! sharpening any more. It writes into a texture of ours then, and the program from that into the engine's. From Xiaohu Native (GPL-3.0-or-later).
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::passes::{Is, Pass, plain, texture, turn};
 use super::textures::Tex;
+
+#[path = "sharpen_last.rs"]
+pub(crate) mod last;
 
 /// How strong if nothing is said.
 pub(crate) const USUAL: f32 = 0.2;
@@ -45,6 +48,12 @@ pub(crate) fn ask_kind(kind: u32) {
 
 pub(super) fn strength() -> f32 {
     f32::from_bits(STRENGTH.load(Relaxed))
+}
+
+/// How strong AMD's library is to sharpen its own picture; 0 as well where the window's last draw does ([`last`]).
+pub(super) fn of_fsr() -> f32 {
+    let strength = strength();
+    if last::leaves(last::of_amds(strength)) { 0.0 } else { strength }
 }
 
 /// RCAS, CAS, NIS; each for a picture of numbers from 0 to 1 and for one of light.
@@ -135,7 +144,15 @@ pub(super) fn between(device: &ID3D12Device, out: &Tex, size: [u32; 2]) -> Optio
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
     all.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
-    let wanted = strength() > 0.0 && !all.broken;
+    // (Else a log has only the line of what Classic would have, which Native's own settings go before.)
+    static OFF: AtomicBool = AtomicBool::new(false);
+    let off = strength() <= 0.0;
+    if OFF.swap(off, Relaxed) != off {
+        tracing::info!("sharpening: {} (F1 > Picture > Sharpen amount)", if off { "off, as the settings say" } else { "on again" });
+    }
+    // (Or the window's last draw does it, with RCAS.)
+    let left = last::leaves(if Kind::now() == Kind::Rcas { strength() } else { 0.0 });
+    let wanted = strength() > 0.0 && !all.broken && !left;
     let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32));
     if all.between.as_ref().is_some_and(|b| !wanted || b.size != size || b.format != format.0) {
         all.left.extend(all.between.take().map(|b| (Instant::now(), b.texture)));

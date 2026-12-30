@@ -7,10 +7,11 @@ mod awards_glyphs;
 pub(crate) mod brand;
 pub(crate) mod building;
 mod f1;
-pub(crate) use f1::{benchmark_goes_on, fg_memory_tip, memory_notice, refresh_fg_memory_tip, set_by_menu, set_by_rows};
+pub(crate) use f1::{benchmark_goes_on, fg_memory_tip, keep_vise, memory_notice, mods_kept, refresh_fg_memory_tip, set_by_menu, set_by_rows, vise_is_said};
 #[cfg(test)]
 pub(crate) use f1::menu_has;
 pub(crate) use f1::base::rig::{on_wine, windows_build};
+pub(crate) use f1::menu_open;
 mod figures;
 mod limits;
 mod load;
@@ -187,6 +188,11 @@ pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
         tell(Event::Changed);
     }
     if ANY.load(Acquire) { lock(&PANES).clone() } else { Vec::new() }
+}
+
+/// Has our texts in the player's language, for a question that comes before the menu is there.
+pub(crate) fn speaks(settings: &std::path::Path) {
+    f1::speaks(settings);
 }
 
 /// Before the settings in this file are read: what the menu keeps that counts for them.
@@ -523,6 +529,9 @@ impl Panels {
         } else {
             self.ask_menu(asked);
         }
+        if !open() {
+            self.let_go();
+        }
         // (Its pictures come later than the page.)
         let awards = awards_page::shown();
         let awards_changed = awards != self.awards || (awards.is_some() && (another || of_page));
@@ -593,6 +602,12 @@ impl Panels {
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
         ANY.store(any, Release);
+    }
+
+    /// Nothing of ours is open: from here on [`message`] says of these keys alone when they go up. (The Esc that closed the achievements' page counted as
+    /// held for good: the next one did not close the menu, and a key to be bound was waited for in vain.)
+    fn let_go(&mut self) {
+        self.keys.retain(|&vk| matches!(vk, 0x70..=0x73 | 0x78 | 0x79) || is_menu_key(vk.into()));
     }
 
     /// The menu gets what is held, and does what comes of it.
@@ -689,6 +704,14 @@ mod tests {
         let mut done = false;
         assert!(survives(|| done = true) && done);
         assert!(!survives(|| panic!("the test's own: a panel broke")));
+    }
+
+    #[test]
+    fn a_key_that_goes_up_behind_closed_panels_is_not_held_for_good() {
+        const ESC: u8 = 0x1B;
+        let mut panels = Panels { keys: vec![ESC, 0x70, b'Q'], ..Default::default() };
+        panels.let_go();
+        assert_eq!(panels.keys, [0x70]);
     }
 
     #[test]

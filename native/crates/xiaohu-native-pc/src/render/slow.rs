@@ -129,7 +129,7 @@ fn all() -> bool {
 const ALL_MOST: u64 = 3000;
 
 /// Whether a frame took a quarter longer than usual, and 4 ms at the least. (Nobody knows, if nobody knows what is usual.)
-fn sticks_out(took: Duration, usual: Duration) -> bool {
+pub(super) fn sticks_out(took: Duration, usual: Duration) -> bool {
     !usual.is_zero() && took > (usual * 5 / 4).max(usual + Duration::from_millis(4))
 }
 

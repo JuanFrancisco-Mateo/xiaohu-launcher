@@ -37,6 +37,8 @@ pub struct KnownBuild {
     pub raw_reflections: &'static [CodePatch],
     /// And a ray for each pixel: numbers of its presets, for the whole run.
     pub full_reflections: &'static [CodePatch],
+    /// In the same presets: which part of their points opaque surfaces, glass and water may give a ray where they fill the picture. Three numbers each, all 1.
+    pub reflection_shares: &'static [usize],
 }
 
 /// A value of the title's that we decide, with all its places that write it, and those that read it for that. Its frames only read it.
@@ -137,6 +139,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         CodePatch { name: "reflections: a ray for each pixel (second)", rva: 0x6b4_d880, expect: HALF_GRID, write: FULL_GRID },
         CodePatch { name: "reflections: a ray for each pixel (third)", rva: 0x6b4_d980, expect: HALF_GRID, write: FULL_GRID },
     ],
+    reflection_shares: &[0x6b4_d810, 0x6b4_d910, 0x6b4_da10],
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.

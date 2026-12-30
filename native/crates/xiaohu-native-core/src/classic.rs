@@ -344,28 +344,31 @@ fn older(lines: &mut BTreeMap<String, String>) {
         };
         // What upscales, and how large the picture is before.
         let mode = |value: &str| {
-            Some(match value {
+            let mode = match value {
                 "dlaa" | "native" => "native",
                 "ultraquality" | "ultra_quality" | "ultra quality" | "ultra-quality" => "ultra quality",
                 "quality" => "quality",
                 "balanced" => "balanced",
                 "performance" => "performance",
                 "ultraperformance" | "ultra_performance" | "ultra performance" | "ultra-performance" => "ultra performance",
+                // A part of the width, from the slider of Classic's menu or the launcher's. (A "1" is no size there.)
+                part if part.parse::<f64>().is_ok_and(|part| (0.33..1.0).contains(&part)) => part,
                 _ => return None,
-            })
+            };
+            Some(mode.to_owned())
         };
         let (row, older_mode) = (get("VICTORY_MENU_DLSS"), get("VICTORY_DLSS_MODE"));
         if get("VICTORY_PC_FSR").is_some_and(|value| on(&value)) {
             put("XIAOHU_UPSCALER", "fsr");
             if let Some(mode) = row.as_deref().and_then(mode).or_else(|| older_mode.as_deref().and_then(mode)) {
-                put("XIAOHU_UPSCALER_SCALE", mode);
+                put("XIAOHU_UPSCALER_SCALE", &mode);
             }
         } else if let Some(row) = &row {
             if matches!(&**row, "off" | "0") {
                 put("XIAOHU_UPSCALER", "off");
             } else if let Some(mode) = mode(row) {
                 put("XIAOHU_UPSCALER", "dlss");
-                put("XIAOHU_UPSCALER_SCALE", mode);
+                put("XIAOHU_UPSCALER_SCALE", &mode);
             }
         } else if let Some(dlss) = get("VICTORY_DLSS") {
             if off(&dlss) {
@@ -373,7 +376,7 @@ fn older(lines: &mut BTreeMap<String, String>) {
             } else if on(&dlss) {
                 put("XIAOHU_UPSCALER", "dlss");
                 if let Some(mode) = older_mode.as_deref().and_then(mode) {
-                    put("XIAOHU_UPSCALER_SCALE", mode);
+                    put("XIAOHU_UPSCALER_SCALE", &mode);
                 }
             }
         }
@@ -751,6 +754,19 @@ mod tests {
             }
         }
         assert!(seen == 0 || seen > 150, "{seen}");
+    }
+
+    #[test]
+    fn the_render_scale_s_numbers_come_over_as_they_are() {
+        for percent in 34..=99 {
+            let part = format!("0.{percent}");
+            for more in ["", "XIAOHU_UPSCALER=fsr\n", "VICTORY_PC_FSR=1\n"] {
+                let out = translate("", "", &format!("{more}VICTORY_MENU_DLSS={part}\n"));
+                assert_eq!(out.setting("upscaler_mode"), Some(&*part), "{more}{part}");
+            }
+            assert_eq!(translate("", &format!("upscaler_mode = {part}\n"), "").setting("upscaler_mode"), Some(&*part));
+        }
+        assert_eq!(translate("", "", "VICTORY_MENU_DLSS=1\n").setting("upscaler_mode"), None);
     }
 
     #[test]

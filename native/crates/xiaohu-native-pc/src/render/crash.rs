@@ -489,6 +489,9 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
         if crate::engine::threads_async::kept() {
             crate::settings::lost_beside_draws();
         }
+        if crate::system::pieces::may_be_why(super::card::is_amds()) {
+            crate::settings::lost_with_pieces_away();
+        }
         let ours = if super::record::on() { known(device, false) } else { String::new() };
         let known = known(device, true);
         let options = to_blame(&known);

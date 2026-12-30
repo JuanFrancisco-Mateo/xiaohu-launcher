@@ -149,7 +149,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Field { .. } => text.parse::<u32>().ok().filter(|n| (1..=1000).contains(n)).map(f64::from),
         Target::DrawScale => part(text, 0.2, 1.5),
         // (Any size between the menu's, as Classic takes them.)
-        Target::UpscalerScale if text.parse::<f64>().is_ok() => part(text, 0.33, 1.0),
+        Target::UpscalerScale if text.trim_end_matches('%').trim().parse::<f64>().is_ok() => part(text, 0.33, 1.0),
         Target::Sharpening if text.parse::<f64>().is_ok() => part(text, 0.0, 1.0),
         Target::CrowdDensity | Target::TrafficDensity => part(text, 0.0, 1.5),
         Target::CarDetailDistance => part(text, f64::from(engine::car_detail::LEAST), f64::from(engine::car_detail::MOST)),
@@ -242,7 +242,9 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             (o.pick, o.alone) = (None, true);
             continue;
         }
-        match choice(o.def, value_today(e.key, e.value)) {
+        // (A render scale by hand between two percents is the nearest one.)
+        let by_hand = |value: &str| xiaohu_native_game::settings::nearest_render_scale(value).filter(|_| o.def.target == Target::UpscalerScale).map(Some);
+        match choice(o.def, value_today(e.key, e.value)).or_else(|| by_hand(e.value)) {
             Some(pick) => (o.pick, o.alone) = (pick, false),
             None if anothers_value(e.key, e.value) => {
                 o.pick = None;
@@ -297,6 +299,35 @@ fn less_of_what_is_drawn_over(opts: &mut [Opt]) {
     let Some(low) = choice(o.def, "low").flatten().map(|i| o.def.choices[i].value) else { return };
     (o.classic, o.by_mode) = (Some(low), true);
     tracing::info!("settings: without rays the light of the engine's probes is written over by ours: {PROBES} is low, as nobody chose it ({LESS_PROBES}=0: not)");
+}
+
+/// `XIAOHU_NATIVE_LAMPS_NOT_BY_CLASSIC=1`: shadows of lamps by rays that were chosen in Classic alone are not raised here ([`lamps_nobody_shows`]).
+const LAMPS_NOT_BY_CLASSIC: &str = "XIAOHU_NATIVE_LAMPS_NOT_BY_CLASSIC";
+const LAMPS: &str = "rt_local_shadows";
+
+/// Above `low` the engine builds a structure for rays for each of up to 32 lamps in every frame, and its programs take them out of the heap of views by
+/// their numbers. No view of a structure is written there without `XIAOHU_NATIVE_LAMP_STRUCTURES=1` (`render/views.rs` shows nothing in its place), so
+/// those rays hit nothing: the player pays for them, and such a lamp shines through walls. Classic shows them. With `not_by_classic` what was chosen there alone is `low` here, where lamps have
+/// drawn shadows; what is chosen in Native's own settings stays. Whether it is lower now.
+fn lamps_nobody_shows(opts: &mut [Opt], not_by_classic: bool) -> bool {
+    if opts.iter().find(|o| o.def.key == RAYS).and_then(Opt::value) == Some(0.0) {
+        return false;
+    }
+    let Some(o) = opts.iter_mut().find(|o| o.def.key == LAMPS) else { return false };
+    let Some(low) = choice(o.def, "low").flatten().map(|i| o.def.choices[i].value) else { return false };
+    let Some(raised) = o.value().filter(|&v| v > low) else { return false };
+    let here = o.env.is_some() || o.pick.is_some();
+    if here || !not_by_classic {
+        tracing::info!(
+            "settings: {LAMPS} = {}: structures for rays are built for up to 32 lamps a frame, and Native cannot show them to the programs yet; low is faster and has their drawn shadows{}",
+            o.text(raised),
+            if here { "" } else { " (it comes from Classic; XIAOHU_NATIVE_LAMPS_NOT_BY_CLASSIC=1: low here)" }
+        );
+        return false;
+    }
+    tracing::info!("settings: {LAMPS} = {} was chosen in Classic, which can show the lamps' structures for rays; here it is low until it is chosen here ({LAMPS_NOT_BY_CLASSIC})", o.text(raised));
+    (o.classic, o.by_mode) = (Some(low), true);
+    true
 }
 
 fn is_radeon(name: &str) -> bool {
@@ -427,9 +458,12 @@ pub fn load(path: PathBuf) {
     let of_classic = xiaohu_native_core::classic::carried().pads();
     xiaohu_native_input::pad_bindings::load(of_classic.chain(file.entries().map(|e| (e.key, e.value))));
     let mut opts = options(&path, &file);
-    let turned_off = without_what_lost_the_card(&path, &mut opts);
+    let turned_off = after_a_loss(&path, &mut opts, crate::safe_start::is_safe());
     if xiaohu_native_core::switch::on(LESS_PROBES) {
         less_of_what_is_drawn_over(&mut opts);
+    }
+    if !crate::render::views::shows_lamp_structures() {
+        lamps_nobody_shows(&mut opts, xiaohu_native_core::switch::on(LAMPS_NOT_BY_CLASSIC));
     }
     crate::render::crawl::beside(&path);
     // (Under Wine the record has nothing in it, and each draw takes four times as long.)
@@ -466,21 +500,42 @@ pub(crate) fn screen_and_small() -> (Option<(u32, u32)>, bool) {
 }
 
 /// What counts of the player's settings before [`load`] reads them: the card that will draw, the part of the width that is drawn, and DLSS's model by its
-/// number (none: nobody chose).
+/// number (none: nobody chose), and whether Ray Reconstruction is wanted. And the bytes that card has, the size of the picture, chosen or not (none:
+/// neither a size nor a screen is known), whether rays are wanted, and whether generated pictures are.
 #[derive(Debug, Default)]
 pub(crate) struct Before {
     pub(crate) card: Option<String>,
     pub(crate) scale: Option<f64>,
     pub(crate) model: Option<f64>,
+    pub(crate) reconstruction: bool,
+    pub(crate) memory: u64,
+    pub(crate) output: Option<(u32, u32)>,
+    pub(crate) rays: bool,
+    pub(crate) generates: bool,
 }
 
-/// Writes nothing and tells nobody.
-pub(crate) fn before_load(path: &Path) -> Before {
+/// Writes nothing and tells nobody. `smaller_console`: whether this start is the smaller console with a card of so many bytes, which nobody has said to
+/// the settings by then.
+pub(crate) fn before_load(path: &Path, smaller_console: impl Fn(u64) -> bool) -> Before {
     let text = read(path).ok().flatten().unwrap_or_default();
     let opts = options(path, &file::File::parse(&text));
     let of = |target: Target| opts.iter().find(|o| o.def.target == target).and_then(Opt::value);
-    let card = classic::drawing(of(Target::Ours(Ours::Adapter)), &crate::render::cards_to_choose()).map(|(name, _)| name.clone());
-    Before { card, scale: of(Target::UpscalerScale), model: of(Target::DlssPreset) }
+    let cards = crate::render::cards_to_choose();
+    let drawing = classic::drawing(of(Target::Ours(Ours::Adapter)), &cards);
+    let memory = drawing.map_or(0, |(_, memory)| *memory);
+    let screen = crate::system::screens::opens_on(of(Target::Ours(Ours::Monitor)).map(|n| n as usize)).map(|screen| screen.size().map(|side| side.max(0) as u32));
+    let around = Around { screen: screen.map(|[w, h]| (w, h)), small_card: classic::is_small(memory) };
+    Before {
+        card: drawing.map(|(name, _)| name.clone()),
+        scale: of(Target::UpscalerScale),
+        model: of(Target::DlssPreset),
+        reconstruction: of(Target::RayReconstruction) == Some(1.0),
+        memory,
+        output: chosen_on(&opts, around, smaller_console(memory)).map(|(shape, _)| shape.output),
+        // (Nobody chose: the engine has them.)
+        rays: of(Target::Light(Light::Rays)) != Some(0.0),
+        generates: of(Target::FrameGeneration).is_some_and(|more| more > 0.0),
+    }
 }
 
 /// For the process that only compiles, before it opens the card: tells of the one option without which the card may not do there though it does in the
@@ -565,9 +620,34 @@ pub(crate) fn was_lost_beside_draws() -> bool {
     state().as_ref().is_some_and(|s| lost_with(&beside_draws(&s.path), VERSION))
 }
 
+/// Beside the settings: the version with which a Radeon was lost while pieces of the game's memory were out of its reach (`system/pieces.rs`).
+fn pieces_away(path: &Path) -> PathBuf {
+    path.with_file_name("lost-pieces.txt")
+}
+
+/// The card's device is gone, and that may be why: they stay in its reach as long as the version is this one. (The program ends now.)
+pub(crate) fn lost_with_pieces_away() {
+    let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| pieces_away(&s.path))) else { return };
+    match std::fs::write(&path, VERSION.trim()) {
+        Ok(()) => tracing::warn!("settings: the card was lost while some of the game's memory was out of its reach: with this version all of it stays there from the next start on (XIAOHU_NATIVE_PC_PIECES_STAY=0: not)"),
+        Err(e) => tracing::warn!("settings: the next start does not know what the card was lost with: {e}"),
+    }
+}
+
+/// Whether that was so in an earlier run of this version.
+pub(crate) fn was_lost_with_pieces_away() -> bool {
+    state().as_ref().is_some_and(|s| lost_with(&pieces_away(&s.path), VERSION))
+}
+
 /// Whether the file names this version. (It stays until another version is lost with it: it counts for its own alone.)
 fn lost_with(file: &Path, version: &str) -> bool {
     std::fs::read_to_string(file).is_ok_and(|text| !text.trim().is_empty() && text.trim() == version.trim())
+}
+
+/// The same as [`without_what_lost_the_card`], but not in a safe start: its variables hold what the card may have been lost with, so nothing would be turned
+/// off and the note would be gone. It waits for the next start as ever.
+fn after_a_loss(path: &Path, opts: &mut [Opt], safe: bool) -> Option<(Vec<&'static str>, String)> {
+    if safe { None } else { without_what_lost_the_card(path, opts) }
 }
 
 /// Turns off what the last run lost the card with, in the file too: which, and what to say of it.
@@ -716,13 +796,18 @@ fn chosen(opts: &[Opt]) -> Option<(shape::Shape, Option<String>)> {
 /// has, or as the screen shows if there is none, and as wide as the screen's shape makes that ([`shape::filling`]). A shape the player chose goes before
 /// the screen's; "16:9" is one. Nothing: neither a size nor a screen is known, and the engine's own stays.
 fn chosen_at(opts: &[Opt], around: Around) -> Option<(shape::Shape, Option<String>)> {
+    let small = std::env::var("XIAOHU_NATIVE_CONSOLE").is_ok_and(|which| which.trim().eq_ignore_ascii_case("series-s"));
+    chosen_on(opts, around, small)
+}
+
+/// The same. `small`: it is the smaller console.
+fn chosen_on(opts: &[Opt], around: Around, small: bool) -> Option<(shape::Shape, Option<String>)> {
     /// What a small card fills a screen with: 2560x1080 and what is no larger.
     const MOST: u64 = 2560 * 1080;
     let of = |target| opts.iter().find(|o| o.def.target == target);
     let size = opts.iter().find(|o| o.def.at_launch())?;
     let aspect = of(Target::Ours(Ours::AspectRatio)).and_then(Opt::value);
     let larger = of(Target::Ours(Ours::Supersampling)).and_then(Opt::value).unwrap_or(0.0);
-    let small = std::env::var("XIAOHU_NATIVE_CONSOLE").is_ok_and(|which| which.trim().eq_ignore_ascii_case("series-s"));
     let base = match (size.value(), around.screen) {
         (Some(size), _) => size_of(size),
         // (The smaller console's own size, and enough for a small card.)
@@ -791,7 +876,7 @@ pub(crate) fn shown() -> Vec<Shown> {
         def: o.def,
         usual: match o.def.key {
             "draw_distance" if opt_scale && optimised::second() => format!("{:.0}%", optimised::DRAW_SCALE_2 * 100.0),
-            "small_cull_threshold" if opt_scale && optimised::second() => {
+            "small_cull_threshold" if opt_scale && (optimised::second() || optimised::farther()) => {
                 o.own.map(|own| o.text(optimised::small_things(o.def.key, o.alone, own).unwrap_or(own))).unwrap_or_default()
             }
             "scaling_mode" => crate::scale::unsaid(o.def.choices.iter().map(|c| c.text)).unwrap_or_default().to_owned(),
@@ -800,8 +885,8 @@ pub(crate) fn shown() -> Vec<Shown> {
             flare_floor::KEY => o.own.map(|own| o.text(flare_floor::expected(None, own, output, external).unwrap_or(own))).unwrap_or_default(),
             "dlss_preset" if crate::render::dlss::card_defaults_on() => "auto".to_owned(),
             by_screen::ROW if by_screen::number().is_some() => by_screen::number().unwrap_or_default().to_string(),
-            "draw_distance" if opt_scale => format!("{:.0}%", optimised::DRAW_SCALE * 100.0),
-            "car_detail_distance" if opt_on && !o.alone => o.text(optimised::CAR_DETAIL),
+            "draw_distance" if opt_scale => format!("{:.0}%", optimised::draw_scale_with(true).unwrap_or(1.0) * 100.0),
+            "car_detail_distance" if opt_on && !o.alone => o.text(optimised::car_detail_with(true).unwrap_or(1.0)),
             _ => o
                 .own
                 .and_then(|own| optimised::held_with(o.def.key, None, o.alone, own, opt_on))
@@ -878,9 +963,17 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting, Op
     if def.target.in_block() && !matches!(def.when, When::Start(_)) {
         s.changed.push(def.key);
         if matches!(def.when, When::Reset) {
+            GATHERED.fetch_add(1, Relaxed);
             *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
         CHANGED.store(true, Release);
+    }
+    // (The upscaler and its size go with the same new pictures: who is still at them is not done yet.)
+    if matches!(def.target, Target::Upscaler | Target::UpscalerScale)
+        && gathers()
+        && let Some(at) = PICKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        *at = Instant::now();
     }
     // (What the engine gets of its own anti-aliasing depends on who upscales.)
     if def.target == Target::Upscaler && s.opts.iter().any(|o| o.def.key == TAA && o.value() == Some(0.0)) {
@@ -1351,9 +1444,48 @@ const SETTLED: Duration = Duration::from_millis(400);
 /// So many frames of the engine's come between two such changes: those with the pictures of the first are through by then, and what it gave up is gone.
 const APART: u64 = 12;
 
-/// Whether the engine may hear of a choice made so long ago, when it heard of the one before so many frames ago.
-fn settled(picked: Option<Duration>, frames: u64) -> bool {
-    picked.is_none_or(|ago| ago >= SETTLED && frames >= APART)
+/// `XIAOHU_NATIVE_PC_RESET_GATHERS=1`: what is chosen in F1 one after the other goes to the engine together. Each change that has it make its pictures
+/// anew stops the game for 1 to 1.6 seconds (two in a player's logs, 29 Dec 2026). A row's value goes there after 0.4 seconds and the upscaler's after 1.2,
+/// so that each has a stop of its own.
+const GATHERS: &str = "XIAOHU_NATIVE_PC_RESET_GATHERS";
+/// With that, and the menu open: so long after the last choice. (Closed, it goes as soon as ever.)
+const GATHERED_FOR: Duration = Duration::from_millis(2500);
+/// A choice that has not gone to the engine after so long keeps nobody else waiting.
+const STUCK: Duration = Duration::from_secs(10);
+/// How many such choices were made since the engine last heard of any.
+static GATHERED: AtomicU64 = AtomicU64::new(0);
+
+fn gathers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on(GATHERS))
+}
+
+/// How long a choice stands before the engine makes its pictures anew for it, where that is `usual` else.
+pub(crate) fn stands_for(usual: Duration) -> Duration {
+    stands_with(usual, gathers() && crate::panels::menu_open())
+}
+
+fn stands_with(usual: Duration, together: bool) -> Duration {
+    if together { usual.max(GATHERED_FOR) } else { usual }
+}
+
+/// Whether the engine makes its pictures anew soon anyway, for something else that was chosen: the upscaler's own wish goes with that.
+pub(crate) fn others_come() -> bool {
+    if !gathers() {
+        return false;
+    }
+    let picked = PICKED.lock().unwrap_or_else(|e| e.into_inner()).map(|at| at.elapsed());
+    come(picked, crate::render::frames::now().saturating_sub(TAKEN.load(Relaxed)))
+}
+
+/// `picked`: how long ago something was chosen that still waits; `frames`: how many ago the engine last heard of such a choice.
+fn come(picked: Option<Duration>, frames: u64) -> bool {
+    picked.is_some_and(|ago| ago < STUCK) || frames < APART
+}
+
+/// Whether the engine may hear of a choice made so long ago, when it heard of the one before so many frames ago. `stands`: how long it has to stand.
+fn settled(picked: Option<Duration>, frames: u64, stands: Duration) -> bool {
+    picked.is_none_or(|ago| ago >= stands && frames >= APART)
 }
 /// What the option for how far things are drawn changes ([`at_distance`]).
 const BY_DISTANCE: [&str; 3] = ["object_detail_distance", "grass_lod", "small_cull_threshold"];
@@ -1435,6 +1567,7 @@ extern "system" fn asked(manager: usize) -> u64 {
         && settled(
             PICKED.lock().unwrap_or_else(|e| e.into_inner()).map(|at| at.elapsed()),
             crate::render::frames::now().saturating_sub(TAKEN.load(Relaxed)),
+            stands_for(SETTLED),
         )
         && let Some(m) = engine::places().ok().and_then(|places| places.settings.as_ref())
     {
@@ -1475,6 +1608,10 @@ unsafe fn hand_over(manager: usize, m: &SettingsManager) {
         CHANGED.store(false, Relaxed);
         if PICKED.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
             TAKEN.store(crate::render::frames::now(), Relaxed);
+            let together = GATHERED.swap(0, Relaxed);
+            if together > 1 && gathers() {
+                tracing::info!("settings: {together} choices go to the engine together: its pictures are made anew once for them");
+            }
         }
         // SAFETY: as many bytes on both sides; the copy is ours alone.
         unsafe {
@@ -1791,6 +1928,8 @@ mod tests {
             ("dsp_gain", "150%", Some(1.5)),
             ("skip_intro", "all", Some(2.0)),
             ("upscaler_mode", "0.75", Some(0.75)),
+            ("upscaler_mode", "0.7123", Some(0.7123)),
+            ("upscaler_mode", "71%", Some(0.71)),
             ("upscaler_mode", "balanced", Some(0.58)),
             ("upscaler_mode", "0.2", None),
             ("upscaler_sharpening", "0.25", Some(0.25)),
@@ -2088,11 +2227,25 @@ mod tests {
     fn the_engine_makes_its_pictures_anew_for_the_value_the_player_stops_at() {
         let ms = |n| Some(Duration::from_millis(n));
         // What needs no new pictures goes at once, whatever was before.
+        let settled = |picked, frames| settled(picked, frames, SETTLED);
         assert!(settled(None, 0));
         // The next value comes soon after; or the frames of the change before are still on their way.
         assert!(!settled(ms(100), 1000) && !settled(ms(5000), 3));
         assert!(settled(ms(400), APART));
         assert!(matches!(setting("global_illumination_quality").when, When::Reset));
+    }
+
+    #[test]
+    fn what_is_chosen_one_after_the_other_goes_together() {
+        let ms = Duration::from_millis;
+        // Without the switch, or with the menu closed, all is as it was.
+        assert_eq!((stands_with(SETTLED, false), stands_with(ms(1200), false)), (SETTLED, ms(1200)));
+        // With both the engine's own rows and the upscaler's stand equally long, and a row 2 s behind the one before is still in time.
+        assert_eq!((stands_with(SETTLED, true), stands_with(ms(1200), true)), (GATHERED_FOR, GATHERED_FOR));
+        assert!(!settled(Some(ms(2000)), 1000, stands_with(SETTLED, true)) && settled(Some(ms(2500)), 1000, stands_with(SETTLED, true)));
+        // The upscaler goes with a choice that waits, or is on its way; one that is stuck does not hold it for ever.
+        assert!(come(Some(ms(100)), 1000) && come(None, 3));
+        assert!(!come(None, APART) && !come(Some(STUCK), 1000));
     }
 
     #[test]
@@ -2130,6 +2283,33 @@ mod tests {
             less_of_what_is_drawn_over(&mut all);
             assert_eq!(opt(&mut all, PROBES).value(), want, "by_mode={by_mode}");
         }
+    }
+
+    #[test]
+    fn lamps_by_rays_out_of_classic_are_low_only_where_that_is_asked_for() {
+        // The file, what Classic has, the switch: what counts then, and whether something was lowered.
+        let of = |file: &str, classic: Option<f64>, not_by_classic: bool| {
+            let mut all = opts(file);
+            (opt(&mut all, RAYS).classic, opt(&mut all, RAYS).by_mode) = (None, false);
+            (opt(&mut all, LAMPS).classic, opt(&mut all, LAMPS).by_mode) = (classic, false);
+            let lowered = lamps_nobody_shows(&mut all, not_by_classic);
+            (opt(&mut all, LAMPS).value(), lowered)
+        };
+        let high = Some(2.0);
+        assert_eq!(of("", high, true), (Some(0.0), true));
+        assert_eq!(of("", high, false), (high, false), "off: as ever");
+        // What is chosen here stays, and the engine's own with `own`.
+        assert_eq!(of("rt_local_shadows = high\n", high, true), (high, false));
+        assert_eq!(of("rt_local_shadows = medium\n", Some(0.0), true), (Some(1.0), false));
+        assert_eq!(of("rt_local_shadows = own\n", high, true), (None, false));
+        // Nothing to lower, or no rays at all.
+        assert_eq!([None, Some(0.0)].map(|classic| of("", classic, true)), [(None, false), (Some(0.0), false)]);
+        assert_eq!(of("ray_tracing = off\n", high, true), (high, false));
+        // The sun's are another option.
+        let mut all = opts("");
+        opt(&mut all, "rt_directional_shadows").classic = high;
+        lamps_nobody_shows(&mut all, true);
+        assert_eq!(opt(&mut all, "rt_directional_shadows").value(), high);
     }
 
     #[test]
@@ -2193,6 +2373,22 @@ mod tests {
         assert!(!lost_with(&file, "4.1.1"));
         std::fs::write(&file, " ").unwrap();
         assert!(!lost_with(&file, ""));
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn a_safe_start_leaves_what_the_card_was_lost_with_to_the_next_one() {
+        let at = std::env::temp_dir().join(format!("xiaohu-native-lost-safe-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let path = at.join("settings.ini");
+        let text = "neural_rendering = on\n";
+        std::fs::write(&path, text).unwrap();
+        std::fs::write(loss(&path), "neural_rendering").unwrap();
+        let start = |safe| after_a_loss(&path, &mut options(&path, &file::File::parse(text)), safe).map(|(keys, _)| keys);
+        assert_eq!(start(true), None);
+        assert!(loss(&path).exists() && std::fs::read_to_string(&path).unwrap() == text, "nothing is written");
+        assert_eq!(start(false), Some(vec!["neural_rendering"]));
+        assert!(!loss(&path).exists());
         std::fs::remove_dir_all(&at).unwrap();
     }
 

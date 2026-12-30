@@ -129,6 +129,18 @@ pub(super) fn complete_at_start() -> bool {
     *ON
 }
 
+/// Whether a compute program of this name traces the sun's shadows. There are 20: by quality, by rays a point (whole, a half, a quarter, an eighth), in
+/// tiles or not, and for far things alone.
+fn of_ray_shadows(name: &str) -> bool {
+    name.contains("RTShadowTrace")
+}
+
+/// `XIAOHU_NATIVE_PC_RENDER_RAY_SHADOWS_AHEAD=1` ([`Programs::ray_shadows`]), off by itself.
+fn ray_shadows_ahead_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_RAY_SHADOWS_AHEAD"));
+    *ON
+}
+
 fn mirrors_ahead_on() -> bool {
     crate::system::ram::on("XIAOHU_NATIVE_PC_RENDER_MIRRORS_AHEAD")
 }
@@ -317,7 +329,36 @@ impl Programs {
         let room = self.pipelines.most().saturating_sub(s.made.saturating_sub(s.gone) as usize).min(super::usual::room(ram));
         let is_one = |of: &Pipeline| [of.compute, of.pixel, of.mesh, of.vertex].into_iter().any(|hash| of_a_mirror(super::purpose::title([hash])));
         let all = before.iter().chain(super::usual::all()).filter(|(of, _)| is_one(of));
-        all.filter(|(of, quad)| self.pipelines.prepare_kept(of, *quad)).take(room).count()
+        let count = all.clone().filter(|(of, quad)| self.pipelines.prepare_kept(of, *quad)).take(room).count();
+        // (Those of this PC's own list that a start had asked for already as well.)
+        if super::pipelines::ahead_stays() {
+            all.for_each(|(of, quad)| _ = self.pipelines.goes_late(of, *quad));
+        }
+        count
+    }
+
+    /// Makes the programs for the sun's traced shadows, as far as they are kept on disk and there is room
+    /// (`XIAOHU_NATIVE_PC_RENDER_RAY_SHADOWS_AHEAD=1`; `None` without it). How many that are.
+    ///
+    /// Each takes the driver 100 to 150 ms even from disk, and one thread records them behind each other: after 21 minutes of play a player's first frame with
+    /// the three for far things alone stood 368 ms for them (150, 97 and 121; 29 Dec 2026), though 8,661 pipelines had been made ahead. They are in no list
+    /// before they are first drawn with, but their names are known once the engine has made its pipelines ([`super::purpose::met`]).
+    pub(crate) fn ray_shadows(&self) -> Option<usize> {
+        if !ray_shadows_ahead_on() {
+            return None;
+        }
+        let s = self.pipelines.stats();
+        let room = self.pipelines.most().saturating_sub(s.made.saturating_sub(s.gone) as usize);
+        let all: Vec<Pipeline> = super::purpose::known(of_ray_shadows)
+            .into_iter()
+            .map(|hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None })
+            .collect();
+        let count = all.iter().filter(|of| self.pipelines.prepare_kept(of, false)).take(room).count();
+        // (Made last and drawn with by nobody yet, they would be the first to go.)
+        if super::pipelines::ahead_stays() {
+            all.iter().for_each(|of| _ = self.pipelines.goes_late(of, false));
+        }
+        Some(count)
     }
 
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
@@ -411,7 +452,7 @@ impl Programs {
             return None;
         }
         // (Until it is made, and if it never is, the usual one goes on.)
-        if let Some(raw) = p.raw.as_ref().filter(|_| super::rr::raw()) {
+        if let Some(raw) = p.raw.as_ref().filter(|_| super::rr::takes_raw(p.of.compute)) {
             if self.pipelines.want(raw) {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| tracing::info!("Ray Reconstruction: the programs behind the reflections run in their raw forms"));
@@ -629,7 +670,7 @@ impl Programs {
 
 #[cfg(test)]
 mod tests {
-    use super::{MIRROR_RESERVE, ahead_limit, at_start, at_start_of, of_a_mirror, usual_limit};
+    use super::{MIRROR_RESERVE, ahead_limit, at_start, at_start_of, of_a_mirror, of_ray_shadows, usual_limit};
     use crate::render::ahead::{
         Beside, name_of,
         tests::{compute, of},
@@ -640,6 +681,12 @@ mod tests {
     fn mirrors_are_known_by_name() {
         assert!(["PS_MirrorReflectionDeferredTextured", "VS_MirrorReflectionPedTransformSkinD", "PS_MIRROR_PBR_MATERIAL_SKIN", "CS_ResolveToMirrorGBuffer"].iter().all(|n| of_a_mirror(n)));
         assert!(!["", "PS_DeferredTextured", "CS_RaytracingResolve"].iter().any(|n| of_a_mirror(n)));
+    }
+
+    #[test]
+    fn the_suns_traced_shadows_are_known_by_name() {
+        assert!(["CS_RTShadowTrace32HQ", "CS_RTShadowTrace32TemporalHQ_OneOver8RPP_TiledFarOnly"].iter().all(|n| of_ray_shadows(n)));
+        assert!(!["", "CS_IrradianceCache_GenerateShadowTraceArgs", "CS_ShadowRenderTiledCascades"].iter().any(|n| of_ray_shadows(n)));
     }
 
     #[test]

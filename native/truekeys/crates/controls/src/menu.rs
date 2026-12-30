@@ -1288,3 +1288,74 @@ fn hud_visible(base: usize, hash: u32) -> bool {
 pub fn shop_open(base: usize) -> bool {
     hud_visible(base, HUD_SHOP)
 }
+
+fn contexts(base: usize) -> Vec<u32> {
+    crate::save_menu::contexts(base + crate::save_menu::CONTROLS, |at: usize, out: &mut [u8]| {
+        crate::peek::copy(at, out.len()).map(|bytes| out.copy_from_slice(&bytes)).is_some()
+    })
+}
+
+/// The widgets of the UI's screens that have the focus, by the name they carry at +0x134, and which kind each is.
+fn widget_ids(base: usize) -> Vec<(u32, usize)> {
+    let mut found = Vec::new();
+    for system in &SYSTEMS {
+        let ui = system.load(Ordering::Acquire);
+        if !ptr(ui) || r64(ui) != base + UI_VTABLE {
+            continue;
+        }
+        for (count, screens) in stack(ui) {
+            for s in 0..count {
+                let wrapper = r64(screens + 8 * s);
+                if !ptr(wrapper) || r8(wrapper + 8) > 1 {
+                    continue;
+                }
+                let node = r64(wrapper);
+                if !obj(base, node) || !focus_active(node) {
+                    continue;
+                }
+                let Some(root) = widget_of(r64(node + 0x30)) else { continue };
+                for widget in [root, top_root(root)] {
+                    let id = r32(widget + 0x134);
+                    if visible(base, widget) && id != 0 {
+                        found.push((id, r64(widget).wrapping_sub(base)));
+                    }
+                }
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// Whether one of these screens is up (save_menu.rs).
+pub fn one_open(base: usize, screens: &[crate::config::ScreenMarks]) -> bool {
+    if screens.is_empty() {
+        return false;
+    }
+    let contexts = if screens.iter().any(|s| s.context != 0) { contexts(base) } else { Vec::new() };
+    let widgets = if screens.iter().any(|s| s.widget != 0) { widget_ids(base) } else { Vec::new() };
+    crate::save_menu::open(screens, &contexts, &widgets, |hud| hud_visible(base, hud))
+}
+
+/// `log_reads`: every mark that shows now, written as `save_menu_screens` takes them.
+pub fn marks_line(base: usize) -> String {
+    use core::fmt::Write as _;
+    let mut line = String::new();
+    for context in contexts(base) {
+        let _ = write!(line, " ctx:{context:08x}");
+    }
+    let manager = r64(base + HUD_MANAGER);
+    if ptr(manager) {
+        let (entries, count) = (r64(manager + 0x20), usize::from(r16(manager + 0x28)));
+        if ptr(entries) && count <= 4096 {
+            for hash in (0..count).map(|i| r32(entries + i * 16)).filter(|&hash| hash != 0 && hud_visible(base, hash)) {
+                let _ = write!(line, " hud:{hash:08x}");
+            }
+        }
+    }
+    for (id, kind) in widget_ids(base) {
+        let _ = write!(line, " ui:{id:08x} (kind {kind:x})");
+    }
+    line
+}

@@ -14,7 +14,7 @@ $UiText = @{ Tag = 'en'; Table = $null; Items = $null; Named = @{}; Busy = $fals
 function New-UiTextTable([hashtable]$English, [hashtable]$Own) {
     $exact = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
     $forms = @()
-    foreach ($key in @($English.Keys | Where-Object { $_ -like 'launcher.ui.*' -or $_ -in 'launcher.reset.title', 'launcher.reset.about' } | Sort-Object)) {
+    foreach ($key in @($English.Keys | Where-Object { $_ -like 'launcher.ui.*' -or $_ -in 'launcher.reset.title', 'launcher.reset.about', 'launcher.trophies.title' } | Sort-Object)) {
         $en = [string]$English[$key]
         $to = [string]$Own[$key]
         if (-not $en) { continue }
@@ -123,6 +123,8 @@ function Get-UiElements($Root) {
         $e = $todo.Pop()
         if ($e -isnot [Windows.DependencyObject]) { continue }
         $e
+        # (A tooltip of several lines is a small tree of its own.)
+        if ($e -is [Windows.FrameworkElement] -and $e.ToolTip -is [Windows.DependencyObject]) { $todo.Push($e.ToolTip) }
         if ($e -is [Windows.Controls.TextBlock]) { continue }
         foreach ($c in [Windows.LogicalTreeHelper]::GetChildren($e)) { if ($c -is [Windows.DependencyObject]) { $todo.Push($c) } }
     }

@@ -8,6 +8,8 @@
 //   dxc -T ps_6_6 -E texel -D MOVED=1 -Fo screen_moved_texel.dxil screen.hlsl
 //   dxc -T vs_6_6 -E piece_corner -D MOVED=1 -Fo screen_piece_corner.dxil screen.hlsl
 //   dxc -T ps_6_6 -E piece_texel -D MOVED=1 -Fo screen_piece_texel.dxil screen.hlsl
+// and with SHARP, which sharpens the picture (src/render/sharpen_last.rs), by the same script:
+//   dxc -T ps_6_6 -E texel -D SHARP=1 -Fo screen_sharp_texel.dxil screen.hlsl
 //
 // The interface has a size of its own, and its colours are multiplied by how much they cover. On a screen in HDR the engine makes its picture for
 // that (PQ, BT.2020), but not its interface: that is brought there, its white as bright as `white` says (nits).
@@ -28,7 +30,12 @@ cbuffer C : register(b0) {
     float beside;
     // How much lighter its dark parts get: additive on an ordinary screen, multiplicative below 40 nits in HDR (`lifted`).
     float lift;
+#ifdef SHARP
+    // What RCAS has of its most, 0 to 1.
+    float sharp;
+#else
     float unused;
+#endif
     // What its red, green and blue are multiplied by besides, for how warm it is (`Wanted::tint`); 1 each: they stay as they are.
     float3 tint;
 #ifdef MOVED
@@ -158,12 +165,44 @@ float3 lifted(float3 c) {
     return y > 0.0 && y < LIT ? pq(nits * (1.0 + 10.0 * lift * (1.0 - smoothstep(-1.0, log2(LIT), log2(y))))) : c;
 }
 
+#ifdef SHARP
+// AMD's RCAS, as in rcas.hlsl (its notice is there), of the finished picture: its numbers are from 0 to 1 and even to the eye, as RCAS wants them.
+float luma2(float3 c) {
+    return c.b * 0.5 + (c.r * 0.5 + c.g);
+}
+
+float3 sharpened(Texture2D<float4> picture, int2 at) {
+    const int2 last = int2(size) - 1;
+    const float3 b = picture.Load(int3(at.x, max(at.y - 1, 0), 0)).rgb;
+    const float3 d = picture.Load(int3(max(at.x - 1, 0), at.y, 0)).rgb;
+    const float3 e = picture.Load(int3(at, 0)).rgb;
+    const float3 f = picture.Load(int3(min(at.x + 1, last.x), at.y, 0)).rgb;
+    const float3 h = picture.Load(int3(at.x, min(at.y + 1, last.y), 0)).rgb;
+    const float bL = luma2(b), dL = luma2(d), eL = luma2(e), fL = luma2(f), hL = luma2(h);
+    const float range = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);
+    const float lone = saturate(abs(0.25 * (bL + dL + fL + hL) - eL) / max(range, 1e-6));
+    const float3 mn4 = min(min(b, d), min(f, h));
+    const float3 mx4 = max(max(b, d), max(f, h));
+    const float3 hit_min = min(mn4, e) / max(4.0 * mx4, 1e-6);
+    const float3 hit_max = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, -1e-6);
+    const float3 lobe3 = max(-hit_min, hit_max);
+    const float most = 0.25 - 1.0 / 16.0;
+    const float lobe = max(-most, min(max(max(lobe3.r, lobe3.g), lobe3.b), 0.0)) * saturate(sharp) * (1.0 - 0.5 * lone);
+    return saturate((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0));
+}
+#endif
+
 float4 texel(float4 pixel : SV_Position) : SV_Target {
     float2 at = pixel.xy - origin;
     if (any(at < 0.0) || any(at >= size))
         return float4(0.0, 0.0, 0.0, 1.0);
     Texture2D<float4> picture = ResourceDescriptorHeap[under];
+#ifdef SHARP
+    // (The screen asks for this one only where a texel is a pixel.)
+    float4 c = float4(sharpened(picture, int2(at)), 1.0);
+#else
     float4 c = float4(by == 1.0 ? picture.Load(int3(at, 0)).rgb : mean(picture, at, white > 0.0 && !(what & UNDER_IS_PLAIN)), 1.0);
+#endif
     if (what & UNDER_IS_PLAIN)
         c = brought(c, white);
     float3 more = times * tint;

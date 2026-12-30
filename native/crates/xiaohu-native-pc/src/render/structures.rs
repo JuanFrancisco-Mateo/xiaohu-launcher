@@ -51,6 +51,43 @@ struct Batch {
     /// What reads the same as the builds.
     beside: Vec<Run>,
     builds: Vec<Build>,
+    /// With [`unpacks_once`]: which of `unpacking` reads from an address first.
+    unpacked: HashMap<u64, usize>,
+}
+
+/// `XIAOHU_NATIVE_RAY_UNPACK_ONCE=1` (off until it is measured): what builds beside each other read alike is unpacked once, and all triangles before all
+/// corners, so that the card changes our program once and not for every buffer. The builds get the same bytes.
+fn unpacks_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_RAY_UNPACK_ONCE");
+        if on {
+            tracing::info!("PC renderer: what structures for rays are built of is unpacked once for all that read it (XIAOHU_NATIVE_RAY_UNPACK_ONCE)");
+        }
+        on
+    })
+}
+
+impl Batch {
+    /// Where the same bytes are unpacked in the same way already, for a build of this batch. (What comes out depends on the program, its words and where it
+    /// reads, and on nothing else; the bench does not begin anew before the batch is through.)
+    fn unpacked_at(&self, step: Step, words: &[u32], from: u64) -> Option<u64> {
+        let run = &self.unpacking[*self.unpacked.get(&from)?];
+        (run.step == step && run.from == [from; 2] && run.words == words).then_some(run.to)
+    }
+
+    /// Has `run` unpack, and with `once` for others of this batch, too.
+    fn unpack(&mut self, run: Run, once: bool) {
+        if once {
+            self.unpacked.entry(run.from[0]).or_insert(self.unpacking.len());
+        }
+        self.unpacking.push(run);
+    }
+}
+
+/// Those of one program behind each other. (Each writes room of its own and none reads what another wrote: any order will do.)
+fn in_rows(runs: &mut [Run]) {
+    runs.sort_by_key(|run| run.step as u8);
 }
 
 struct Build {
@@ -386,26 +423,38 @@ impl Recorder {
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
         let place = all.built(job.to, is, kept, top);
 
+        let once = unpacks_once();
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
             let [numbers, corners] = g.unpacked();
             if numbers != 0 {
-                let to = self.bench(numbers);
                 let (from, at) = split(numbers_at);
                 let end = self.end_of(g.numbers_at(), at);
                 let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
-                batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
-                numbers_at = to;
+                numbers_at = match batch.unpacked_at(Step::Triangles, &words, from) {
+                    Some(there) => there,
+                    None => {
+                        let to = self.bench(numbers);
+                        let groups = g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD);
+                        batch.unpack(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups }, once);
+                        to
+                    }
+                };
             } else if g.turned() {
                 r.why("a geometry whose triangles are turned and not packed");
             }
             if corners != 0 {
-                let to = self.bench(corners);
                 let (from, at) = split(corners_at - SMALL_HEAD);
                 let end = self.end_of(g.corners_at() - SMALL_HEAD, at);
                 let words = vec![g.counts().1, at, end, g.stride() as u32, 0];
-                batch.unpacking.push(Run { step: Step::Corners, words, from: [from; 2], to, beside: 0, groups: g.counts().1.div_ceil(THREADS) });
-                corners_at = to;
+                corners_at = match batch.unpacked_at(Step::Corners, &words, from) {
+                    Some(there) => there,
+                    None => {
+                        let to = self.bench(corners);
+                        batch.unpack(Run { step: Step::Corners, words, from: [from; 2], to, beside: 0, groups: g.counts().1.div_ceil(THREADS) }, once);
+                        to
+                    }
+                };
             }
             // (Rows of four floats, in the record itself.)
             let rows = match g.transform() {
@@ -540,7 +589,10 @@ impl Recorder {
 
     /// Records everything of a batch.
     unsafe fn finish(&mut self, batch: &mut Batch) {
-        let batch = std::mem::take(batch);
+        let mut batch = std::mem::take(batch);
+        if unpacks_once() {
+            in_rows(&mut batch.unpacking);
+        }
         if let Some(b) = &mut self.bench {
             b.used = 0;
         }
@@ -687,6 +739,33 @@ fn every_pass_waits_for_a_first_build_unless_it_is_to_be_as_in_classic() {
         assert!(!runs_unbuilt(program, false));
         assert_eq!(runs_unbuilt(program, true), program != Some(0x3592_426e_3e91_42d8));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn what_is_read_alike_is_unpacked_once_and_program_by_program() {
+    let run = |step, words: &[u32], from: u64, to| Run { step, words: words.to_vec(), from: [from; 2], to, beside: 0, groups: 1 };
+    let mut batch = Batch::default();
+    batch.unpack(run(Step::Corners, &[3, 0], 0x100, 0x1000), true);
+    batch.unpack(run(Step::Triangles, &[1, 0], 0x200, 0x2000), true);
+    batch.unpack(run(Step::Corners, &[4, 0], 0x300, 0x3000), true);
+    assert_eq!(batch.unpacked_at(Step::Corners, &[3, 0], 0x100), Some(0x1000));
+    assert_eq!(batch.unpacked_at(Step::Triangles, &[1, 0], 0x200), Some(0x2000));
+    // Another program, other words or another place: not the same bytes.
+    assert_eq!(batch.unpacked_at(Step::Triangles, &[3, 0], 0x100), None);
+    assert_eq!(batch.unpacked_at(Step::Corners, &[3, 4], 0x100), None);
+    assert_eq!(batch.unpacked_at(Step::Corners, &[3, 0], 0x400), None);
+    // The first one stays the one that is found.
+    batch.unpack(run(Step::Corners, &[9, 0], 0x100, 0x4000), true);
+    assert_eq!(batch.unpacked_at(Step::Corners, &[3, 0], 0x100), Some(0x1000));
+    in_rows(&mut batch.unpacking);
+    assert_eq!(batch.unpacking.iter().map(|r| r.to).collect::<Vec<_>>(), [0x2000, 0x1000, 0x3000, 0x4000]);
+    // Without the switch none is found, and a batch that is recorded leaves nothing for the next.
+    let mut off = Batch::default();
+    off.unpack(run(Step::Corners, &[3, 0], 0x100, 0x1000), false);
+    assert_eq!(off.unpacked_at(Step::Corners, &[3, 0], 0x100), None);
+    assert_eq!(std::mem::take(&mut batch).unpacking.len(), 4);
+    assert!(batch.unpacked.is_empty() && batch.unpacked_at(Step::Corners, &[3, 0], 0x100).is_none());
 }
 
 /// How large a buffer is that is made for a build of `needs` bytes. (Twice as large each time, and it stays so: a recorder makes a few in a whole run.)

@@ -614,8 +614,8 @@ fn tick(frame: u32, ped_exists: bool, world: &dyn World) {
     };
     if may_end && QUIT.swap(false, Ordering::Relaxed) {
         if bench::runs() {
-            tracing::info!("scene: the benchmark is over, and the player's game begins again");
-            return bench::goes_back();
+            tracing::info!("scene: the benchmark is over in this start, and the game begins again");
+            return bench::goes_on();
         }
         tracing::info!("scene: the title ends (XIAOHU_NATIVE_SCENE_END=quit)");
         crate::system::end("the scene has ended");

@@ -110,6 +110,25 @@ struct Memory {
 
 const _: () = assert!(size_of::<Create>() == 40 && size_of::<Configure>() == 144 && size_of::<Prepare>() == 232 && size_of::<Generate>() == 312);
 
+/// Which versions are tried, one after the other, by their numbers (`None`: the library chooses), as `XIAOHU_NATIVE_FSR_FG_VERSION` says: `3.1`: that one
+/// alone; `auto`: the library's own choice and 3.1 behind it, but 3.1 alone for a picture of half floats, for which Classic never takes FSR 4 either.
+/// Not set, or anything else, or a library without 3.1: the library chooses.
+fn order(said: Option<&str>, format: DXGI_FORMAT, all: &[(u64, String)]) -> Vec<Option<u64>> {
+    let said = said.map(str::trim).unwrap_or_default();
+    let Some(three) = newest_three(all).map(|v| v.0) else { return vec![None] };
+    if matches!(said, "3" | "3.1") {
+        return vec![Some(three)];
+    }
+    if !said.eq_ignore_ascii_case("auto") {
+        return vec![None];
+    }
+    if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        return vec![Some(three)];
+    }
+    // (Where 3.1 is the newest, the library's choice was that already.)
+    if all.first().is_some_and(|v| v.0 == three) { vec![None] } else { vec![None, Some(three)] }
+}
+
 /// How the picture's colours are kept, and from how dark to how bright they go in nits. `bright`: it is made for a screen in HDR.
 fn colours(format: DXGI_FORMAT, bright: bool) -> (u32, [f32; 2]) {
     match format {
@@ -186,6 +205,8 @@ struct Distances {
     left: Option<usize>,
     /// None are to be had.
     broken: bool,
+    /// There was no memory for them: it is not tried again before that.
+    again: Option<std::time::Instant>,
 }
 
 /// Whether FSR frame generation hands over plain (non-UAV) earlier-depth copies and skips earlier-depth on output-sized vectors.
@@ -418,10 +439,30 @@ impl Generation {
     }
 
     pub(super) fn of(library: &'static Library, device: &ID3D12Device, of: For, marks: u32) -> Result<Generation, String> {
+        let said = std::env::var("XIAOHU_NATIVE_FSR_FG_VERSION").ok();
+        let all = if said.is_some() { versions(library, device, CREATE) } else { Vec::new() };
+        let mut refused = String::new();
+        for id in order(said.as_deref(), of.format, &all) {
+            match Generation::by(library, device, of, marks, id) {
+                Ok(made) => return Ok(made),
+                Err(why) => refused = why,
+            }
+            if said.is_some() {
+                let name = id.and_then(|id| all.iter().find(|v| v.0 == id)).map_or("the library's own choice", |v| v.1.as_str());
+                tracing::warn!("frame generation: {refused}, by {name} (XIAOHU_NATIVE_FSR_FG_VERSION)");
+            }
+        }
+        Err(refused)
+    }
+
+    /// `id`: the number of the version that is to make them; `None`: the library chooses.
+    fn by(library: &'static Library, device: &ID3D12Device, of: For, marks: u32, id: Option<u64>) -> Result<Generation, String> {
         let mut backend = Backend { header: alone(BACKEND), device: device.as_raw() };
         let mut version = Version { header: Header { kind: VERSION, next: &mut backend.header }, version: HEADERS };
-        let mut create =
-            Create { header: Header { kind: CREATE, next: &mut version.header }, flags: marks, display: of.size, render: of.render, format: number(of.format) };
+        let version = &raw mut version.header;
+        let mut pinned = Pinned { header: Header { kind: PINNED, next: version }, id: id.unwrap_or(0) };
+        let next = if id.is_some() { &raw mut pinned.header } else { version };
+        let mut create = Create { header: Header { kind: CREATE, next }, flags: marks, display: of.size, render: of.render, format: number(of.format) };
         let mut context = std::ptr::null_mut();
         // SAFETY: a chain of our descriptions, there for the call.
         let said = unsafe { (library.create)(&mut context, &mut create.header, std::ptr::null()) };
@@ -471,7 +512,7 @@ impl Generation {
             return None;
         }
         let mut distances = self.distances.lock().unwrap_or_else(|e| e.into_inner());
-        if distances.broken {
+        if distances.broken || distances.again.is_some_and(|at| std::time::Instant::now() < at) {
             return None;
         }
         let words = work.earlier.filter(|_| !work.reset).and_then(|earlier| distance_words(said, work.view, earlier));
@@ -480,8 +521,14 @@ impl Generation {
         }
         let made = words.map(|words| distances.record(list, copies, work.picture, &words, said.render)).transpose();
         let made = made.and_then(|made| distances.keep(list, work.picture).map(|()| made));
-        distances.broken = made.is_err();
-        made.inspect_err(|why| tracing::warn!("frame generation: FSR gets each frame's depth and movements as they are from now on: {why}")).ok().flatten()
+        if let Err(why) = &made {
+            // (A card is full for a time. What was kept is of a frame long gone by then.)
+            let for_memory = generate::is_for_memory(why);
+            (distances.broken, distances.left) = (!for_memory, None);
+            distances.again = for_memory.then(|| std::time::Instant::now() + std::time::Duration::from_secs(60));
+            tracing::warn!("frame generation: FSR gets each frame's depth and movements as they are {}: {why}", if for_memory { "for a minute" } else { "from now on" });
+        }
+        made.ok().flatten()
     }
 
     /// The three calls.

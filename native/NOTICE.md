@@ -24,6 +24,8 @@
 > From our own Classic engine: `engine/mends/first_move.rs` (that a first move is none was found by manupa14, larp-more-better's pull request 578),
 > `hair_sun.rs`, `far_corners.rs` (found by the PengVIn contributors), `water_glass.rs` (the find and the eight bytes are the **Coroq** contributors',
 > copyright (C) 2026) and `phone_light.rs` (found by larp-more-better).
+> `engine/mends/tree_fade.rs`: the place was found by **Tequila** (`recompdev/tequila`, v0.8.2, Marc Mas, GPL-3.0-or-later); read again in the title here, and what stands
+> there now is our own.
 >
 > Added here, not in the base: `settings/flare_floor.rs` (`XIAOHU_NATIVE_FLARE_FLOOR`, night lens-flare resolution floor <= 270 px, `div` 2..=3): from **Tequila** (`recompdev/tequila`, v0.8.2, commits `79831197` / #201 and `34b3c5cc` by Marc Mas, after Issue #129 by wbkepler, larp-more-better `ce391be`/`fb6174f`/`9fc9098`, and neon-flamingo `534a9de`/`55dab14`, GPL-3.0-or-later); written anew here.
 >
@@ -247,6 +249,12 @@ Darner is free software under the **GNU General Public License, version 3 or lat
   - From **Tequila** v0.8.2 by recompdev and contributors (`github.com/recompdev/tequila`, GPL-3.0): fewer workers that look on after a short quiet (`engine/jobs.rs`, commit `07b78c18`); the heaps of the files' textures are not held while one is made (`render/files_card.rs`, commit `05539adb` by recompdev); the card's, the tick's and the sleep's time apart in the line of a long frame (`render/slow.rs`, after commit `63255c78` by Marc Mas).
   - A picture of the window waited for beside the frames (`render/screen.rs`, `render/pictures.rs`) follows our Classic engine's `crates/xiaohu-gpu/src/capture.rs`.
 
+- **Lamps' own structures for rays shown to the programs** (`render/views.rs`, `XIAOHU_NATIVE_LAMP_STRUCTURES`; off by itself): after **Suspect** by DKSus17 (`github.com/DKSus17/Suspect`, `native/features.patch`, patches 91 and 92 of 92, GPL-3.0-or-later): the view written first, the mark six frames later, and only the mark taken away. Changed here: only structures of instances count, a view written twice stays, and one that is emptied or replaced keeps what lists under way may read.
+
+- **Mods the player switches on** (`xiaohu-native-pc` `mods.rs`, `panels/f1/mods.rs`, `docs/MODS.md`; off by itself): by **Neo664evr**, pull request 16 (GPL-3.0-or-later): the page Mods, the list of what is installed, adding, switching off by name, moving away instead of deleting, loading while the game runs, and telling a plugin of VISE's by what it offers; changed and joined here with our own work.
+- **Shadows and glows beside a car in our own generated pictures** (`xiaohu-native-pc` `shaders/mvfg.hlsl`, `render/mvfg.rs`, `light`; off by itself): by **babushka02t**, pull request 17 (GPL-3.0-or-later); the two programs are compiled by us from the text, and `light` is asked for by its name alone.
+- **A weapon aimed over the shoulder keeps the world's range** (`xiaohu-native-pc` `engine/aim_range.rs`; off by itself): the finding, the places and the two rules (35 degrees, 0.4 s) are
+  from **Hurricane** by Kham-Dev (`github.com/Kham-Dev/Hurricane`, `crates/hurricane-dx12/src/engine/aim.rs`, GPL-3.0-or-later). Read again in the title; the code is our own.
 - **VISE where the player has it** (`xiaohu-native-pc` `vise.rs`, `xiaohu-native-input` `vise_input.rs`, `docs/VISE.md`; off by itself): by **AryanPatelx**, pull request 15 (GPL-3.0-or-later): VISE begun without its stand-in for the controller library, the profile made for our larger program, and the input kept from the game while its menu is open; changed and joined here with our own work. **VISE** (VI Script Extender) is by letilav0 (<https://github.com/letilav0/VISE>, MIT): only the names and forms of three of its functions, of its menu's table and of its profile are used here, and nothing of it is given out with the program.
 
 Darner's own contributors are in the git history.

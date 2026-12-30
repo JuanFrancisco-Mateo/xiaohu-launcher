@@ -36,7 +36,7 @@ function Get-File([string]$Url, [string]$OutPath) {
     # curl does not know the proxy set in Windows, and some networks stop it: Windows' own way is tried after it.
     $got = $false
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-        & curl.exe --location --fail --silent --show-error --progress-bar --output $part $Url
+        & curl.exe --location --fail --connect-timeout 20 --speed-limit 1000 --speed-time 45 --silent --show-error --progress-bar --output $part $Url
         $got = $LASTEXITCODE -eq 0
     }
     if (-not $got) {

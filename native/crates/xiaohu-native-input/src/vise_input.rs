@@ -109,7 +109,10 @@ pub(crate) fn frame() {
     if !ENABLED.load(Relaxed) {
         return;
     }
-    let open = LOOKED.lock().unwrap_or_else(PoisonError::into_inner).look(Instant::now());
+    let began = Instant::now();
+    let open = LOOKED.lock().unwrap_or_else(PoisonError::into_inner).look(began);
+    // (The one call into a mod that a frame of ours makes.)
+    xiaohu_native_loader::mod_cost::called(began);
     if OPEN.swap(open, Relaxed) != open {
         tracing::debug!("input: VISE's menu is {}", if open { "open and has the input" } else { "closed" });
     }

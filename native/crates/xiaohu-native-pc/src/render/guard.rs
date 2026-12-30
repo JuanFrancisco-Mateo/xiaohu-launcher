@@ -306,6 +306,117 @@ impl Insist {
     }
 }
 
+/// `XIAOHU_NATIVE_FG_WORTH=1` (off until a run has shown it).
+fn asks_for_worth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_FG_WORTH"))
+}
+
+/// `XIAOHU_NATIVE_FG_TRY=1` (off until a run has shown it): what a player did by hand on a card of 8 GB (29 Dec 2026). When the generated pictures went to
+/// rest, 60 shown a second became 36 to 40; turned off and on again they brought 50 to 69 most of the time for three minutes, with up to 416 MiB outside. So once
+/// in a run they come back after their rest though there is not the room for them, up to [`hard_limit`], and [`Worth`] sends them away where that brings nothing.
+fn asks_to_try() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_FG_TRY"))
+}
+
+static TRIED: AtomicBool = AtomicBool::new(false);
+
+/// Whether pictures that rest and take `takes` are worth a try: there is not the room they wait for, they would stay below the last limit, and little of ours
+/// is outside without them.
+fn worth_a_try([used, room]: [u64; 2], takes: u64, outside: u64) -> bool {
+    room > 0
+        && room.saturating_sub(used) < takes
+        && used.saturating_add(takes) <= room.saturating_add(hard_limit(room))
+        && outside < Worth::OUTSIDE
+}
+
+/// Whether generated pictures that stay on a full card because the player turned them off and on again bring anything there. A player's card of 8 GB showed 38
+/// frames a second without them; with them it drew 24, then 19, then 15, and showed no more pictures than before (29 Dec 2026).
+#[derive(Debug, Default)]
+struct Worth {
+    /// The part under way: when it began and how many frames there were then.
+    since: u64,
+    had: u64,
+    /// When there were none last, and the frames a second then.
+    without: Option<(u64, u64)>,
+    /// When they came.
+    began: Option<u64>,
+    low: u32,
+    told: bool,
+}
+
+impl Worth {
+    /// So long is one part. The first seconds with them do not count: making them takes a third of one, and Windows moves things about.
+    const PART: u64 = 3_000;
+    const SETTLE: u64 = 3_000;
+    /// Only just after they came is the place still the same; so many parts in a row have to be bad.
+    const JUDGED: u64 = 20_000;
+    const PARTS: u32 = 2;
+    /// So much of ours is outside at the least.
+    const OUTSIDE: u64 = 256 * MIB;
+
+    /// The part under way begins anew: what was in it says nothing (a menu, a film or a load runs far faster than the world, or stands still).
+    fn anew(&mut self, now: u64, frames: u64) {
+        (self.since, self.had) = (now, frames);
+    }
+
+    /// Whether it is known how it is here without them: only then can be said what they bring. (And it is said once in a run.)
+    fn knows(&self, now: u64) -> bool {
+        !self.told && self.without.is_some_and(|(at, _)| now.saturating_sub(at) <= 2 * Self::PART)
+    }
+
+    /// `frames`: drawn since the start; `each`: pictures made to one now. `true`, once in a run: they show less than a quarter more than there was without them.
+    fn look(&mut self, now: u64, frames: u64, each: u64, outside: u64) -> bool {
+        if (each > 0) != self.began.is_some() {
+            (self.began, self.low) = ((each > 0).then_some(now), 0);
+            (self.since, self.had) = (now, frames);
+            return false;
+        }
+        if self.began.is_some_and(|began| now < began + Self::SETTLE) {
+            (self.since, self.had) = (now, frames);
+            return false;
+        }
+        let took = now.saturating_sub(self.since);
+        if took < Self::PART {
+            return false;
+        }
+        let a_second = frames.saturating_sub(self.had) * 1_000 / took;
+        (self.since, self.had) = (now, frames);
+        let Some(began) = self.began else {
+            self.without = Some((now, a_second));
+            return false;
+        };
+        let known = self.without.filter(|&(at, _)| began.saturating_sub(at) <= Self::JUDGED && now - began <= Self::JUDGED);
+        let bad = outside >= Self::OUTSIDE && known.is_some_and(|(_, without)| a_second * (1 + each) * 4 < without * 5);
+        self.low = if bad { self.low + 1 } else { 0 };
+        if self.low < Self::PARTS || self.told {
+            return false;
+        }
+        self.told = true;
+        true
+    }
+}
+
+static WORTH: Mutex<Worth> = Mutex::new(Worth { since: 0, had: 0, without: None, began: None, low: 0, told: false });
+static DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// The player's word by turning them off and on ([`Insist`]) no longer holds where that brings nothing: they rest as on any full card, and the notice says why.
+/// The setting that says it in words ([`KEEP_FULL`]) goes before this, and whoever insists once more has his way.
+fn look_at_worth(now: u64, making: bool) {
+    let frames = DRAWN.load(Relaxed);
+    if !INSISTED.load(Relaxed) && making || !super::frames::of_the_world() {
+        return WORTH.lock().unwrap_or_else(PoisonError::into_inner).anew(now, frames);
+    }
+    let each = if making { u64::from(super::generate::times_to_be().saturating_sub(1)) } else { 0 };
+    let bad = WORTH.lock().unwrap_or_else(PoisonError::into_inner).look(now, frames, each, super::strayed::bytes());
+    if bad && !KEEP_FULL.load(Relaxed) {
+        INSIST.lock().unwrap_or_else(PoisonError::into_inner).reset();
+        INSISTED.store(false, Relaxed);
+        tracing::info!("PC renderer: frame generation shows hardly more pictures here than there were without it: it rests again when memory is full (XIAOHU_NATIVE_FG_WORTH)");
+    }
+}
+
 /// Defers the in-game memory-rest notice while films, menus, cutscenes, or Photo Mode have the screen,
 /// drops it if frame generation returns before the screen clears, and rate-limits repeats.
 #[derive(Debug, Default)]
@@ -538,6 +649,7 @@ pub(super) fn frame(raw: Option<[u64; 2]>, generates: fn() -> bool, (kept, leave
         return;
     }
     let Some([used, room]) = raw else { return };
+    DRAWN.fetch_add(1, Relaxed);
     GIVEN.store(STEADY.lock().unwrap_or_else(PoisonError::into_inner).is(room), Relaxed);
     let now = clock();
     let last = LOOKED.load(Relaxed);
@@ -545,6 +657,9 @@ pub(super) fn frame(raw: Option<[u64; 2]>, generates: fn() -> bool, (kept, leave
         return;
     }
     let generates = generates();
+    if asks_for_worth() || asks_to_try() {
+        look_at_worth(now, generates && !AWAY.load(Relaxed));
+    }
     if !generates {
         let was_away = {
             let mut aside = ASIDE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -569,7 +684,7 @@ pub(super) fn frame(raw: Option<[u64; 2]>, generates: fn() -> bool, (kept, leave
     let [later, spare] = if need_kept { kept() } else { [0, 0] };
     let by_size = LIKE.lock().unwrap_or_else(PoisonError::into_inner).takes(super::generate::times_to_be() - 1);
     let outside = super::strayed::bytes();
-    let (away, went_away) = {
+    let (away, went_away, may_try) = {
         let mut aside = ASIDE.lock().unwrap_or_else(PoisonError::into_inner);
         let is = aside.get_or_insert_with(Aside::default);
         let was = is.away;
@@ -598,8 +713,21 @@ pub(super) fn frame(raw: Option<[u64; 2]>, generates: fn() -> bool, (kept, leave
                 tracing::info!("PC renderer: {used} of {room} MiB of the card are in use: there is room for frame generation again ({takes} MiB)");
             }
         }
-        (away, away && !was)
+        let may_try = away && was && !keep_full && !in_doubt && now >= is.until && worth_a_try([used, room], is.takes(by_size), outside);
+        (away, away && !was, may_try)
     };
+    if may_try
+        && asks_to_try()
+        && super::frames::world_drawn()
+        && super::frames::of_the_world()
+        && WORTH.lock().unwrap_or_else(PoisonError::into_inner).knows(now)
+        && !TRIED.swap(true, Relaxed)
+    {
+        INSISTED.store(true, Relaxed);
+        release_aside();
+        tracing::info!("PC renderer: frame generation is tried once on the full card ({} of {} MiB): it stays if it shows more pictures (XIAOHU_NATIVE_FG_TRY)", used >> 20, room >> 20);
+        return;
+    }
     let fire_notice = {
         let mut gate = NOTICE.lock().unwrap_or_else(PoisonError::into_inner);
         if went_away {
@@ -850,6 +978,71 @@ mod tests {
         let textures = rest_message_with(Some("look.fits.tip.textures"));
         assert!(!plain.is_empty() && quality.starts_with(&plain) && quality != plain && quality != textures);
         assert!(!quality.contains("advice.") && !textures.contains("look.fits."));
+    }
+
+    /// `parts`: frames a second drawn, for so many seconds, with so many pictures made to each and MiB outside. After how many seconds it was told.
+    fn worth(parts: &[[u64; 4]]) -> Option<u64> {
+        const BEGIN: u64 = 4_000;
+        let (mut worth, mut quarters, mut frames) = (Worth::default(), BEGIN, 0);
+        for &[a_second, seconds, each, outside] in parts {
+            for _ in 0..seconds * 4 {
+                quarters += 1;
+                frames += a_second;
+                if worth.look(quarters * 250, frames / 4, each, outside * MIB) {
+                    return Some((quarters - BEGIN) / 4);
+                }
+            }
+        }
+        None
+    }
+
+    /// The numbers of the log of an RTX 5060 Ti of 8 GB, 29 Dec 2026.
+    #[test]
+    fn generated_pictures_that_bring_nothing_are_told_of() {
+        // 19:57: 38 without; 24, 19 and 15 with them, 379 to 539 MiB outside. Within ten seconds or so.
+        let at = worth(&[[38, 30, 0, 32], [24, 3, 1, 379], [18, 3, 1, 443], [15, 9, 1, 539]]);
+        assert!(at.is_some_and(|at| (38..=41).contains(&at)), "{at:?}");
+        // 19:52: 39 without, 30 with them: 60 shown. 20:07: 32 without, 22 with them: 44 shown.
+        assert_eq!(worth(&[[39, 30, 0, 95], [30, 60, 1, 255]]), None);
+        assert_eq!(worth(&[[32, 30, 0, 320], [22, 60, 1, 613]]), None);
+        // With nothing outside it is a slow place; and long after they came it is another one.
+        assert_eq!(worth(&[[60, 30, 0, 0], [25, 60, 1, 0]]), None);
+        assert_eq!(worth(&[[60, 30, 0, 0], [50, 30, 1, 400], [20, 60, 1, 400]]), None);
+        // Nobody knows how it was without them.
+        assert_eq!(worth(&[[15, 60, 1, 600]]), None);
+        // Ten seconds in a menu at 118 are not what there was without them: the 38 before it still are.
+        let (mut menu, mut now, mut frames) = (Worth::default(), 0, 0);
+        for (a_second, quarters, world) in [(38, 40, true), (118, 40, false), (38, 8, true)] {
+            for _ in 0..quarters {
+                (now, frames) = (now + 250, frames + a_second);
+                if world {
+                    menu.look(now, frames / 4, 0, 0);
+                } else {
+                    menu.anew(now, frames / 4);
+                }
+            }
+        }
+        assert!(menu.without.is_some_and(|(_, a_second)| (37..=39).contains(&a_second)), "{menu:?}");
+        if std::env::var_os("XIAOHU_NATIVE_FG_WORTH").is_none() {
+            assert!(!asks_for_worth());
+        }
+    }
+
+    /// The numbers of the same log: 6,554 of 7,075 MiB in use without them, and 631 to be free.
+    #[test]
+    fn they_are_tried_once_where_the_room_is_nearly_there() {
+        let is = |used: u64, room: u64, outside: u64| worth_a_try([used * MIB, room * MIB], 631 * MIB, outside * MIB);
+        assert!(is(6_554, 7_075, 0));
+        assert!(!is(6_400, 7_075, 0), "there is room: they come back by themselves");
+        assert!(!is(7_392, 7_075, 0), "they would be beyond the last limit at once");
+        assert!(!is(6_554, 7_075, 256), "it is too full without them");
+        assert!(!is(0, 0, 0), "nobody knows");
+        // Only with a fresh number of how it was without them.
+        let worth = Worth { without: Some((10_000, 38)), ..Worth::default() };
+        assert!(worth.knows(16_000) && !worth.knows(16_001) && !Worth::default().knows(0) && !Worth { told: true, ..worth }.knows(16_000));
+        if std::env::var_os("XIAOHU_NATIVE_FG_TRY").is_none() {
+            assert!(!asks_to_try());
+        }
     }
 
     #[test]

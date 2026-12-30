@@ -102,10 +102,29 @@ fn stay_by_themselves(careful: bool, ram: impl FnOnce() -> u64) -> u64 {
 /// What [`stay_for`] said.
 static MOST: AtomicU64 = AtomicU64::new(0);
 
+/// `XIAOHU_NATIVE_PC_PIECES_AFTER_LOSS=1` (off by default): once a Radeon of any kind was lost while pieces were put away, they stay in its reach with
+/// this version, as they do on an RX 9000 with rays. An RX 6700 XT was lost at just that, an RX 9070 XT stopped in five runs of five without them and in none
+/// with them (29 Dec 2026). Read once: whether a lost card is written down hangs on it, too.
+fn stay_after_loss() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_PIECES_AFTER_LOSS"))
+}
+
+/// Whether the loss of this card says something of its pieces: a Radeon under Windows, and not all of them stayed.
+fn says_something(wanted: bool, amds: bool, wine: bool, most: u64) -> bool {
+    wanted && amds && !wine && most != u64::MAX
+}
+
+/// The card's device is gone: whether the next start is to have the pieces in its reach.
+pub(crate) fn may_be_why(amds: bool) -> bool {
+    says_something(stay_after_loss(), amds, crate::panels::on_wine(), MOST.load(Relaxed))
+}
+
 /// For the pieces from here on: whether the card is one of AMD's.
 pub(crate) fn may_stay(radeon: bool) {
     let asked = std::env::var("XIAOHU_NATIVE_PC_PIECES_STAY").ok();
-    let by_themselves = || stay_by_themselves(careful::on(Part::Pieces), || super::ram::now().map_or(0, |ram| ram.all));
+    let lost = || radeon && stay_after_loss() && crate::settings::was_lost_with_pieces_away();
+    let by_themselves = || stay_by_themselves(careful::on(Part::Pieces) || lost(), || super::ram::now().map_or(0, |ram| ram.all));
     let most = if asked.is_some() { stay_for(radeon, asked.as_deref()) } else { by_themselves() };
     if most != 0 {
         tracing::info!("memory: {} of the game's stay in reach of the card from when they are new (XIAOHU_NATIVE_PC_PIECES_STAY)", if most == u64::MAX { "all pieces".to_owned() } else { format!("up to {} MiB", most >> 20) });
@@ -151,6 +170,15 @@ mod tests {
         assert_eq!(stay_by_themselves(false, || unreachable!("nobody asks how much the PC has")), 0);
         assert_eq!([8u64, 16, 32].map(|gib| stay_by_themselves(true, || gib << 30)), [2 << 30, 4 << 30, u64::MAX]);
         assert_eq!(stay_by_themselves(true, || 0), 4 << 30);
+    }
+
+    #[test]
+    fn only_a_radeon_lost_with_pieces_away_has_them_in_reach_the_next_time() {
+        assert!(says_something(true, true, false, 0) && says_something(true, true, false, 4 << 30));
+        // Not without the switch, on no other card, not under Wine, and not where all of them were in reach.
+        assert!(![(false, true, false, 0), (true, false, false, 0), (true, true, true, 0), (true, true, false, u64::MAX)]
+            .into_iter()
+            .any(|(wanted, amds, wine, most)| says_something(wanted, amds, wine, most)));
     }
 
     #[test]

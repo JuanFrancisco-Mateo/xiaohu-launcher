@@ -32,6 +32,7 @@ pub fn begin() -> usize {
         Err(_) => "something of ours failed while starting".into(),
     };
     tracing::error!("the game cannot start: {why}");
+    crate::safe_start::never_began();
     // (Without what was to be compiled before play it starts all the same, and is waiting.)
     if render::only_compiles().is_none() {
         tell(&why);
@@ -180,14 +181,17 @@ fn set_up() -> Result<Option<usize>, String> {
     at.own = player::begins(&at.data, &at.game)?;
     render::begins_again(&places);
     render::streamline::remembers_in(&places.pipelines);
-    // (Libraries of others are not loaded, from no folder, but the player's VISE at the very end if they ask for it. What came with an overlay is looked for all the same.)
+    // (Libraries of others are not loaded, from no folder, but the mods a player has switched on themselves, at the very end: `mods`. What came with an overlay is looked for all the same.)
     system::file_reads::look();
     let image = xiaohu_native_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
     // SAFETY: the program of this build, and nothing of it has run.
     unsafe { xiaohu_native_input::look_for_others(base) };
+    // (Only with `XIAOHU_NATIVE_SAFE_START`. Before anybody reads what the player chose.)
+    crate::safe_start::begins(&at.data, || panels::speaks(&at.data.join("settings.ini")));
     panels::before_settings(&at.data.join("settings.ini"));
     settings::load(at.data.join("settings.ini"));
+    crate::safe_start::settings_are_read();
     rows::begins(base, image.info().size_of_image as usize);
     xiaohu_native_core::i18n::initialize(None);
     panels::load(at.data.join("settings.ini"));
@@ -234,8 +238,10 @@ fn set_up() -> Result<Option<usize>, String> {
     xiaohu_native_core::logging::write_behind();
     // SAFETY: all that the program and its libraries ask for is filled in.
     let entry = unsafe { image.enter(libraries, || {}) }.map_err(said)?;
-    // (Off by itself: docs/VISE.md. Behind everything of ours, and before the game's first instruction.)
-    crate::vise::start(&at.program, &at.game, base, image.info());
+    // (Off by itself: docs/MODS.md, docs/VISE.md. Behind everything of ours, and before the game's first instruction. Whatever fails there, the game starts.)
+    crate::mods::start(&at.program, &at.data, &at.game, base, image.info());
+    // (One line of what they cost, for a player's report; nothing without mods.)
+    xiaohu_native_loader::mod_cost::say();
     Ok(Some(entry))
 }
 

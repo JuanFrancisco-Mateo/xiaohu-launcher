@@ -202,6 +202,46 @@ impl Default for Mouse {
     }
 }
 
+/// A screen of the game by what shows while it is open: the input context on top of its stack, a component of the HUD, a widget (0: not asked for).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScreenMarks {
+    pub context: u32,
+    pub hud: u32,
+    pub widget: u32,
+}
+
+/// The list of saved games, for a file that names no `save_menu_screens`. Empty until a run has shown its marks (`log_reads = on`, SCREENID lines).
+pub const SAVE_SCREENS: &[ScreenMarks] = &[];
+
+/// Marks that show elsewhere too and tell nothing alone. Contexts: FrontendMenu, GameMenu. HUD: weapon wheel, pause menu, shop, the phone's two, its
+/// camera, the map.
+const EVERYDAY: [u32; 9] =
+    [0x4418_DF2D, 0x0F1B_373C, 0x2C79_0E9C, 0x01C4_6AD2, 0x4CE0_2008, 0xC44A_10D7, 0x515F_8E76, 0x85F4_84DE, 0x8646_B488];
+
+/// `ctx:1a2b3c4d+ui:5e6f7a8b hud:9c0d1e2f`: one screen a word, all of a word's marks at once.
+fn screen_marks(text: &str) -> Result<Vec<ScreenMarks>, String> {
+    let mut screens = Vec::new();
+    for word in text.split_whitespace() {
+        let bad = || alloc::format!("save_menu_screens: expected ctx:HEX, hud:HEX or ui:HEX, joined by +, got {word}");
+        let mut marks = ScreenMarks::default();
+        for part in word.split('+') {
+            let (place, value) = part.split_once(':').ok_or_else(bad)?;
+            let value = u32::from_str_radix(value.trim_start_matches("0x"), 16).ok().filter(|&v| v != 0).ok_or_else(bad)?;
+            match place {
+                "ctx" => marks.context = value,
+                "hud" => marks.hud = value,
+                "ui" => marks.widget = value,
+                _ => return Err(bad()),
+            }
+        }
+        if [marks.context, marks.hud, marks.widget].iter().all(|m| *m == 0 || EVERYDAY.contains(m)) {
+            return Err(alloc::format!("save_menu_screens: {word} shows on other screens too; add a mark of its own"));
+        }
+        screens.push(marks);
+    }
+    Ok(screens)
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub sections: Vec<Section>,
@@ -221,6 +261,9 @@ pub struct Config {
     /// `log_reads = on`: the run log says which actions the game starts / stops reading (finding
     /// what a new screen or minigame listens to).
     pub log_reads: bool,
+    /// `save_menu = on`: the arrows, the wheel and the mouse work in the list of saved games (save_menu.rs), which is one of `save_menu_screens`.
+    pub save_menu: bool,
+    pub save_menu_screens: Vec<ScreenMarks>,
     /// The trigger pressure meter's key: while held, the mouse's up / down sets the meter (and
     /// doesn't turn the camera). None: no meter (`*level` stays at full).
     pub pressure_key: Option<u16>,
@@ -276,7 +319,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, hold_ms: 220, wheel_ms: 120, wheel_gap_ms: 130, host_pad: HostPad::Auto, log: false, log_reads: false, pressure_key: Some(0xA4), pressure_counts: 500.0, pressure_note: true, vodka: false, pressure_actions: Vec::new(), map_pan_speed: 600.0, map_cursor_speed: 1.0, map_click_slop: 30, write_watch: false, map_drag_invert: false, map_wheel_invert: false, write_actions: alloc::vec!["VEH_MOVE_UD".into()], snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), by_place: false, kinds: Vec::new(), mouse: Mouse::default() }
+        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, hold_ms: 220, wheel_ms: 120, wheel_gap_ms: 130, host_pad: HostPad::Auto, log: false, log_reads: false, save_menu: false, save_menu_screens: SAVE_SCREENS.to_vec(), pressure_key: Some(0xA4), pressure_counts: 500.0, pressure_note: true, vodka: false, pressure_actions: Vec::new(), map_pan_speed: 600.0, map_cursor_speed: 1.0, map_click_slop: 30, write_watch: false, map_drag_invert: false, map_wheel_invert: false, write_actions: alloc::vec!["VEH_MOVE_UD".into()], snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), by_place: false, kinds: Vec::new(), mouse: Mouse::default() }
     }
 }
 
@@ -768,13 +811,18 @@ impl Config {
                 };
                 if key == "map_drag_invert" { self.map_drag_invert = on } else { self.map_wheel_invert = on }
             }
-            "log" | "log_reads" => {
+            "save_menu_screens" => self.save_menu_screens = screen_marks(value)?,
+            "log" | "log_reads" | "save_menu" => {
                 let on = match value.to_ascii_lowercase().as_str() {
                     "on" | "true" | "1" => true,
                     "off" | "false" | "0" => false,
                     _ => return Err(alloc::format!("{key}: expected on or off, not {value}")),
                 };
-                if key == "log" { self.log = on } else { self.log_reads = on }
+                match key {
+                    "log" => self.log = on,
+                    "log_reads" => self.log_reads = on,
+                    _ => self.save_menu = on,
+                }
             }
             "host_pad" => {
                 self.host_pad = match value.to_ascii_lowercase().as_str() {
@@ -1077,6 +1125,18 @@ impl Config {
             }
         }
         keys
+    }
+
+    /// The keys the list of saved games listens to on foot: up, down, take, back (W, S, Space and left Ctrl in the stock file).
+    pub fn save_menu_keys(&self) -> [Option<u16>; 4] {
+        let first = |action: &str| self.keybind.iter().find(|(a, _)| a == action).map(|&(_, key)| key);
+        let [up, down, _, _] = self.walk_keys();
+        [
+            up.or_else(|| first("GAME_MENU_STICK_UP")),
+            down.or_else(|| first("GAME_MENU_STICK_DOWN")),
+            first("FRONTEND_ACCEPT"),
+            first("FRONTEND_CANCEL"),
+        ]
     }
 
     /// Which ATM amount actions the controls move to [`Config::atm_amount_keys`] on the amount
@@ -1443,6 +1503,28 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         }
         let (c, notes) = Config::parse("[options]\nhost_pad = both\n");
         assert_eq!((c.host_pad, notes.len()), (HostPad::Auto, 1), "{notes:?}");
+    }
+
+    #[test]
+    fn the_save_list_is_off_and_known_only_by_marks_of_its_own() {
+        let (stock, notes) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        assert!(notes.is_empty() && !stock.save_menu && stock.save_menu_screens == SAVE_SCREENS);
+        let (c, notes) = Config::parse("[options]\nsave_menu = on\nsave_menu_screens = ctx:4418df2d+ui:0x12345678 hud:9c0d1e2f\n");
+        assert!(notes.is_empty() && c.save_menu, "{notes:?}");
+        assert_eq!(
+            c.save_menu_screens,
+            [ScreenMarks { context: 0x4418_DF2D, hud: 0, widget: 0x1234_5678 }, ScreenMarks { context: 0, hud: 0x9C0D_1E2F, widget: 0 }]
+        );
+        for wrong in ["ctx:4418df2d", "hud:01c46ad2+ctx:0f1b373c", "12345678", "ui:0", "page:12345678", "ui:save"] {
+            let (c, notes) = Config::parse(&alloc::format!("[options]\nsave_menu_screens = {wrong}\n"));
+            assert!(notes.len() == 1 && c.save_menu_screens == SAVE_SCREENS, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn the_save_list_takes_the_keys_that_work_there() {
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        assert_eq!(c.save_menu_keys(), [Some(0x57), Some(0x53), Some(0x20), Some(0xA2)]);
     }
 
     #[test]

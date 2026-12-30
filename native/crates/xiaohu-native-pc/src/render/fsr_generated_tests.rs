@@ -452,3 +452,19 @@ fn the_library_leaves_a_cars_shadow_under_it() {
     let complaints = gpu.complaints();
     assert!(complaints.is_empty(), "{}", complaints.join(" | "));
 }
+
+#[test]
+fn an_older_version_is_tried_only_where_it_is_asked_for() {
+    let all = |names: &[&str]| names.iter().zip(1..).map(|(name, id)| (id, (*name).to_owned())).collect::<Vec<(u64, String)>>();
+    let (later, older, none) = (all(&["4.0.1", "3.1.6"]), all(&["3.1.6", "3.1.5"]), all(&["4.0.1"]));
+    let (flat, bright) = (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    for said in [None, Some(""), Some("4"), Some("card")] {
+        assert_eq!([order(said, flat, &later), order(said, bright, &later)], [vec![None], vec![None]], "{said:?}");
+    }
+    assert_eq!([order(Some("3.1"), flat, &later), order(Some(" 3 "), bright, &later)], [vec![Some(2)], vec![Some(2)]]);
+    assert_eq!([order(Some("auto"), flat, &later), order(Some("Auto"), bright, &later)], [vec![None, Some(2)], vec![Some(2)]]);
+    assert_eq!([order(Some("auto"), flat, &older), order(Some("auto"), bright, &older)], [vec![None], vec![Some(1)]]);
+    for said in ["3.1", "auto"] {
+        assert_eq!([order(Some(said), flat, &none), order(Some(said), bright, &[])], [vec![None], vec![None]], "{said}: a library without 3.1");
+    }
+}

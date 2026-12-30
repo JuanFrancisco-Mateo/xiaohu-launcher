@@ -11,6 +11,10 @@
 //! about nothing there by day, and in the woods the trees were seen to turn flat), and what is small or far goes sooner instead: `draw_distance` 70 %,
 //! `small_cull_threshold` 2 (Series S has 1). Cars and `bvh_quality` are as in the first set.
 
+//!
+//! `XIAOHU_NATIVE_FARTHER=1` is the other way, for a card with room: things and cars keep their detail a quarter further, small things are drawn that
+//! both consoles leave out, and trees and their far pictures are at least on high. A card of less than 11 GiB, and a PC with either set above, stays as it is.
+
 use std::sync::OnceLock;
 
 /// Environment switch name (OFF by default).
@@ -24,6 +28,45 @@ pub(super) const CAR_DETAIL: f64 = 0.5;
 pub(super) const DRAW_SCALE_2: f64 = 0.7;
 const SMALL_THINGS_2: f64 = 2.0;
 
+/// Further than the console: asked for, and only where the card has the room.
+const FARTHER: &str = "XIAOHU_NATIVE_FARTHER";
+/// (A card sold with 12 GB has some 11.7 GiB.)
+const ROOM: u64 = 11 << 30;
+/// How far things and cars keep their detail then. (Not more: with four times as far the engine ran out of places, `engine/object_room.rs`.)
+const BY: f64 = 1.25;
+/// The size under which things are left out then (both consoles have 1), and the least quality of trees and their far pictures (high).
+const SMALL_THINGS_FARTHER: f64 = 0.5;
+const TREES_FARTHER: f64 = 2.0;
+
+/// Whether what is far keeps its detail longer than on the console.
+pub(super) fn farther() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !xiaohu_native_core::switch::on(FARTHER) {
+            return false;
+        }
+        let memory = crate::render::card_memory_to_be();
+        let on = goes_farther(memory, second() || xiaohu_native_core::switch::on(SWITCH));
+        let what = if on { "far things keep their detail a quarter further" } else { "not used: the card has less than 11 GiB, or an optimised set is on" };
+        tracing::info!("settings: {FARTHER}=1, a card of {} MiB: {what}; what the player chose stays", memory >> 20);
+        on
+    })
+}
+
+fn goes_farther(memory: u64, optimised: bool) -> bool {
+    memory >= ROOM && !optimised
+}
+
+/// What a field nobody chose is raised to; none: it has as much, or it is another field.
+fn raised(key: &str, chosen: Option<f64>, alone: bool, own: f64) -> Option<f64> {
+    let trees = matches!(key, "tree_quality" | "imposter_quality");
+    (trees && chosen.is_none() && !alone && own < TREES_FARTHER).then_some(TREES_FARTHER)
+}
+
+fn small_things_farther(key: &str, alone: bool, own: f64) -> Option<f64> {
+    (key == "small_cull_threshold" && !alone && own > SMALL_THINGS_FARTHER).then_some(SMALL_THINGS_FARTHER)
+}
+
 /// Whether it is the second set (`=2`).
 pub(super) fn second() -> bool {
     static SECOND: OnceLock<bool> = OnceLock::new();
@@ -32,18 +75,21 @@ pub(super) fn second() -> bool {
 
 /// The size under which things are left out in the second set; none: another field, the player wants the engine's own, or the engine leaves out as much.
 pub(super) fn small_things(key: &str, alone: bool, own: f64) -> Option<f64> {
-    small_things_in(second(), key, alone, own)
+    if farther() { small_things_farther(key, alone, own) } else { small_things_in(second(), key, alone, own) }
 }
 
 fn small_things_in(second: bool, key: &str, alone: bool, own: f64) -> Option<f64> {
     (second && key == "small_cull_threshold" && !alone && own < SMALL_THINGS_2).then_some(SMALL_THINGS_2)
 }
 
-/// Whether the optimised profile is enabled in this process (OFF unless explicitly set).
+/// Whether the optimised profile, or [`farther`], is enabled in this process (OFF unless explicitly set).
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = second() || xiaohu_native_core::switch::on(SWITCH);
+        if farther() {
+            return true;
+        }
         if second() {
             tracing::info!("settings: the second optimised set is on ({SWITCH}=2): small and far things go sooner, trees and fog stay; what the player chose stays");
         } else if on {
@@ -54,11 +100,15 @@ pub(super) fn enabled() -> bool {
 }
 
 pub(super) fn draw_scale_with(on: bool) -> Option<f64> {
-    on.then(|| if second() { DRAW_SCALE_2 } else { DRAW_SCALE })
+    on.then(|| match () {
+        () if farther() => BY,
+        () if second() => DRAW_SCALE_2,
+        () => DRAW_SCALE,
+    })
 }
 
 pub(super) fn car_detail_with(on: bool) -> Option<f64> {
-    on.then_some(CAR_DETAIL)
+    on.then(|| if farther() { BY } else { CAR_DETAIL })
 }
 
 pub(super) fn car_detail() -> Option<f64> {
@@ -83,6 +133,9 @@ fn cap_for(key: &str, second: bool) -> Option<f64> {
 /// console preset default `own`, and whether the optimised profile is active. Never overrides any
 /// player choice (including `key = own`) and never raises `own`.
 pub(super) fn held_with(key: &str, chosen: Option<f64>, alone: bool, own: f64, on: bool) -> Option<f64> {
+    if farther() {
+        return if on { raised(key, chosen, alone, own) } else { None };
+    }
     held_in(second(), key, chosen, alone, own, on)
 }
 
@@ -97,6 +150,22 @@ fn held_in(second: bool, key: &str, chosen: Option<f64>, alone: bool, own: f64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn farther_needs_a_card_with_room_and_leaves_what_was_chosen() {
+        assert!(goes_farther(11_900 << 20, false) && goes_farther(16 << 30, false));
+        assert!(!goes_farther(8 << 30, false) && !goes_farther(10 << 30, false) && !goes_farther(0, false), "no room, or not known");
+        assert!(!goes_farther(16 << 30, true), "an optimised set goes first");
+        for trees in ["tree_quality", "imposter_quality"] {
+            assert_eq!([0.0, 1.0, 2.0, 3.0].map(|own| raised(trees, None, false, own)), [Some(2.0), Some(2.0), None, None]);
+            assert_eq!([raised(trees, Some(0.0), false, 0.0), raised(trees, None, true, 0.0)], [None, None], "the player's");
+        }
+        assert_eq!(raised("bvh_quality", None, false, 0.0), None);
+        let small = "small_cull_threshold";
+        assert_eq!([0.0, 0.5, 1.0].map(|own| small_things_farther(small, false, own)), [None, None, Some(0.5)]);
+        assert_eq!([small_things_farther(small, true, 1.0), small_things_farther("grass_lod", false, 1.0)], [None, None]);
+        assert!(BY as f32 <= crate::engine::car_detail::MOST);
+    }
 
     #[test]
     fn off_changes_nothing_and_on_caps_only_higher_unchosen_fields() {

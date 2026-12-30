@@ -125,12 +125,17 @@ try {
     Test-That ($outEmpty -notmatch 'saves copied') 'missing date and count omits the saves-copied line'
 
     # Case 2: large seeded-from.txt (> 8 KB) -> header at top is read and formatted cleanly.
+    $say = '2026-12-28T12:15:{0}.000000Z  INFO xiaohu_native_loader::mod_cost: mods: cost: VISE, speedo.asi; loading took 812 ms; {1}; not compared with and without them'
+    Put $natLog ((@('2026-12-28T12:15:00.000000Z  INFO xiaohu_native_pc::render: card ready', ($say -f '01', 'no calls of ours into them counted yet'), ($say -f '40', 'our calls into them 0.004 ms a frame, the longest 0.210 ms in ten seconds')) -join "`r`n") + "`r`n")
     $many = (1..120 | ForEach-Object { ('a' * 64) + "  saves\0009000000000001\slot_$_\v1\blob" }) -join "`r`n"
     Put $seed ("# copied`r`ncopied=2026-12-28T12:00:00Z`r`nfrom=classic`r`nsaves=4`r`nleft_out=0`r`n" + $many + "`r`n")
     $ErrorActionPreference = 'Continue'
     $outFull = @(& $shell -NoProfile -ExecutionPolicy Bypass -File "$repo\scripts\report.ps1" -NoSave -Utf8 2>&1 | ForEach-Object { "$_" }) -join "`n"
     $ErrorActionPreference = 'Stop'
     Test-That ($outFull -match 'Native:\s+4 saves copied at 2026-12-28T12:00:00Z, 0 left out') 'report reads header from a > 8 KB seeded-from.txt'
+    $costs = @($outFull -split "`n" | Where-Object { $_ -match '^Native:\s+mods cost: ' })
+    Test-That ($costs.Count -eq 1 -and $costs[0] -match 'VISE, speedo\.asi; loading took 812 ms; our calls into them 0\.004 ms a frame') 'report has one line of what mods cost, the last one said'
+    Test-That ($outEmpty -notmatch 'mods cost') 'without mods the report has no such line'
     if ($All) { Write-Host $outFull }
 
     # ---- Missing NVIDIA files finding (Finding #1, right advice, no "turn frame generation on") ----

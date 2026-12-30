@@ -130,6 +130,50 @@ extern "system" fn flares(of: usize) {
     }
 }
 
+/// The noise the engine lays over the picture. (Classic's `film_grain`: `crates/xiaohu-hle/src/screenfx.rs`, which knows the places.) Once a frame the
+/// engine makes the settings of its last passes from a list of numbers; one of them is how much noise there is.
+mod grain {
+    /// The whole of a small function that hands its arguments on to [`BUILDER`]: room on the stack, the call, and back.
+    pub(super) const HANDS_ON: usize = 0x162_DDA0;
+    pub(super) const WHOLE: [u8; 14] = [0x48, 0x83, 0xEC, 0x28, 0xE8, 7, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3];
+    pub(super) const CALLED: usize = HANDS_ON + 4;
+    pub(super) const CALL: [u8; 5] = [0xE8, 7, 0, 0, 0];
+    pub(super) const BUILDER: usize = 0x162_DDB0;
+    /// How much noise (`postfx_noise`): number 0x28F of the frame's list.
+    pub(super) const HOW_MUCH: usize = 0xAB4_8D40 + 4 * 0x28F;
+}
+
+/// `f` finds nought at `much`; then what was there is there again, and it is what comes back beside `f`'s own. (As whole numbers: what the engine has
+/// in the registers for broken ones is not touched.)
+///
+/// # Safety
+/// `much` can be read and written, and nobody else is at it.
+unsafe fn with_nought<T>(much: *mut u32, f: impl FnOnce() -> T) -> (u32, T) {
+    // SAFETY: by contract.
+    unsafe {
+        let was = much.read();
+        much.write(0);
+        let got = f();
+        much.write(was);
+        (was, got)
+    }
+}
+
+/// In place of the engine's call, if the player wants no noise.
+extern "system" fn no_grain(a: usize, b: usize, c: usize, d: usize) -> usize {
+    let base = BASE.load(Relaxed);
+    // SAFETY: the engine's function, with its own arguments, and its own number, at the point where it reads that.
+    let (was, got) = unsafe {
+        let builder: extern "system" fn(usize, usize, usize, usize) -> usize = std::mem::transmute(base + grain::BUILDER);
+        with_nought((base + grain::HOW_MUCH) as *mut u32, || builder(a, b, c, d))
+    };
+    if was << 1 != 0 {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("Film grain: the engine asks for {} of it here, and gets none", f32::from_bits(was)));
+    }
+    got
+}
+
 /// Where darker corners lie, how they run out, their colour, and how much there is of them: at nought the engine's programs leave them out.
 type Corners = [f32; 16];
 const RED: usize = 4;
@@ -226,7 +270,18 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
                 return Err(format!("the engine: what changes the picture at +{rva:#x} is another"));
             }
         }
-        xiaohu_native_loader::call_site(base + flares::CALLED, &flares::CALL, flares as *const () as usize).map_err(|e| format!("the engine: the lens' flares: {e}"))
+        xiaohu_native_loader::call_site(base + flares::CALLED, &flares::CALL, flares as *const () as usize).map_err(|e| format!("the engine: the lens' flares: {e}"))?;
+        if xiaohu_native_core::switch::on("XIAOHU_NATIVE_NO_FILM_GRAIN") {
+            // (Not worth a start: where the engine is another, its noise stays.)
+            if std::slice::from_raw_parts((base + grain::HANDS_ON) as *const u8, grain::WHOLE.len()) != grain::WHOLE {
+                tracing::warn!("Film grain: it stays, as the engine's code at +{:#x} is another", grain::HANDS_ON);
+            } else if let Err(e) = xiaohu_native_loader::call_site(base + grain::CALLED, &grain::CALL, no_grain as *const () as usize) {
+                tracing::warn!("Film grain: it stays: {e}");
+            } else {
+                tracing::info!("Film grain: left out");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -317,6 +372,19 @@ mod tests {
         let (always, other) = without(ScreenEffect::Vignette, || (ask(ALWAYS), ask(ALWAYS + 0x110)));
         assert_eq!(always, std::array::from_fn(|i| if i == HOW_MUCH { 0.0 } else { 3.0 }));
         assert_eq!(other, [3.0; 16]);
+    }
+
+    #[test]
+    fn the_noise_is_nought_for_the_builder_alone() {
+        let mut much = 0.35f32.to_bits();
+        let at = &raw mut much;
+        // SAFETY: this test's own.
+        let (was, seen) = unsafe { with_nought(at, || at.read()) };
+        assert_eq!((f32::from_bits(was), seen, f32::from_bits(much)), (0.35, 0, 0.35));
+        // The call is in the middle of the small function, and goes to the builder.
+        assert_eq!(grain::WHOLE[4..9], grain::CALL);
+        assert_eq!(grain::CALLED + 5 + grain::CALL[1] as usize, grain::BUILDER);
+        assert_eq!(grain::HOW_MUCH, 0xAB4_977C);
     }
 
     #[test]

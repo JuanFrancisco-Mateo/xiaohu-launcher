@@ -30,7 +30,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::parts::FAST_CORES;
 use crate::system::cores;
@@ -56,6 +56,8 @@ struct Kind {
     ready: AtomicU32,
     /// When it begins, on average: for the log.
     begins: AtomicU32,
+    /// Of the last one: how long it took, what of that its thread ran, and how long one took on average before it. (Only for `render/stages.rs`.)
+    latest: [AtomicU32; 3],
 }
 
 /// A job a thread took out of the ring.
@@ -256,7 +258,15 @@ impl State {
             lock,
             threads,
             on,
-            kinds: [const { Kind { takes: AtomicU32::new(0), taken: AtomicU32::new(0), ready: AtomicU32::new(0), begins: AtomicU32::new(0) } }; KINDS],
+            kinds: [const {
+                Kind {
+                    takes: AtomicU32::new(0),
+                    taken: AtomicU32::new(0),
+                    ready: AtomicU32::new(0),
+                    begins: AtomicU32::new(0),
+                    latest: [const { AtomicU32::new(0) }; 3],
+                }
+            }; KINDS],
             since: Instant::now(),
             began: AtomicU64::new(0),
             jobs: AtomicU32::new(0),
@@ -370,7 +380,9 @@ impl State {
         let lighting = self.lighting == Some(took.kind);
         let slow = if lighting { crate::render::on_slow_core() } else { None };
         TAKES.set(kind.takes.load(Relaxed));
+        let stretch = crate::render::stages::on().then(crate::render::Stretch::begins);
         let answer = f();
+        let ran = stretch.map(|s| s.ran());
         TAKES.set(0);
         let slow = slow.map(|began| began || crate::render::on_slow_core() == Some(true));
         drop(there);
@@ -379,6 +391,10 @@ impl State {
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(own)) };
         }
         let ended = self.now();
+        if let Some(ran) = ran {
+            let now = [ended.saturating_sub(began), ran, kind.takes.load(Relaxed)];
+            kind.latest.iter().zip(now).for_each(|(to, now)| to.store(now, Relaxed));
+        }
         // (Two threads with jobs of the same kind may lose one of two readings: it is an average of many.)
         kind.takes.store(average(kind.takes.load(Relaxed), ended.saturating_sub(began).max(1)), Relaxed);
         self.last.fetch_max(ended.min(u32::MAX / 256) * 256 + took.kind as u32, Relaxed);
@@ -463,6 +479,22 @@ impl State {
 /// How the recording of the frames since the last time went, for the log.
 pub(crate) fn line() -> Option<String> {
     STATE.get()?.line()
+}
+
+/// The recording of the frame whose first job was queued last, as far as it is done (none: nothing is).
+pub(crate) fn recorded() -> Option<crate::render::stages::Recorded> {
+    let s = STATE.get()?;
+    let (began, last) = (s.began.load(Relaxed), s.last.load(Relaxed));
+    let kind = last as usize % 256;
+    let [took, ran, usual] = s.kinds.get(kind)?.latest.each_ref().map(|n| n.load(Relaxed));
+    (last / 256 > 0).then(|| crate::render::stages::Recorded {
+        began: s.since + Duration::from_micros(began),
+        done: Duration::from_micros(u64::from(last / 256)),
+        last: kind,
+        took,
+        ran,
+        usual,
+    })
 }
 
 /// The render phase this thread is recording right now (`None`: outside `RenderPhases::invoke`).

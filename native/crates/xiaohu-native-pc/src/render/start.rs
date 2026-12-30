@@ -17,6 +17,7 @@ use super::files::Files;
 use super::frames;
 use super::handles;
 use super::hooks;
+use super::layouts::Near;
 use super::met::Met;
 use super::objects::Objects;
 use super::pace::Pace;
@@ -30,6 +31,7 @@ use super::screen::{Asked, Screen};
 use super::space::Space;
 use super::submit::Submission;
 use super::textures::Textures;
+use super::thread_times;
 use super::views::{Views, Writer};
 use crate::panels::building;
 use crate::system::window;
@@ -172,11 +174,17 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let pipelines = Pipelines::with(&device, pack.clone(), super::filling::threads_in_play(threads), compiled)?.at_most(most).without(broken(&device, folder.as_deref()).map(|broken| if super::filling::amds_compiler() { broken.in_play() } else { broken })).guarded(without_it);
     let space = Arc::new(Space::new(&device)?);
     let asked_near = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_NEAR");
-    let near = rest_near(crate::engine::threads::one_queue(), asked_near);
-    if asked_near && !near {
+    let asked_written = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_NEAR_WRITTEN");
+    let near = rest_near(crate::engine::threads::one_queue(), asked_near, asked_written);
+    if asked_near && near == Near::No {
         tracing::warn!("PC renderer: XIAOHU_NATIVE_PC_RENDER_NEAR=1 ignored because more than one queue is active");
-    } else if near {
+    } else if near == Near::Written {
+        tracing::info!("PC renderer: targets, depth and what shaders write have the direct queue's own layouts (XIAOHU_NATIVE_PC_RENDER_NEAR_WRITTEN=1)");
+    } else if near == Near::Home {
         tracing::info!("PC renderer: targets and depth rest in DIRECT_QUEUE_COMMON (XIAOHU_NATIVE_PC_RENDER_NEAR=1)");
+    }
+    if asked_written && !asked_near {
+        tracing::warn!("PC renderer: XIAOHU_NATIVE_PC_RENDER_NEAR_WRITTEN=1 does nothing without XIAOHU_NATIVE_PC_RENDER_NEAR=1");
     }
     let textures = Arc::new(Textures::new(&device)?.on_one_queue(near));
     let tables = Arc::new(space.near(if super::space::small_rooms() { SMALL_TABLES } else { TABLES })?);
@@ -271,11 +279,14 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let (r, lists) = (r.clone(), lists.clone());
         let mut tell = std::env::var("XIAOHU_NATIVE_PC_RENDER_LEARN").is_ok_and(|v| v.trim() == "0").then(|| device.clone());
         let turns = move || {
-            let mut driver_last = None;
+            let (mut driver_last, mut threads) = (None, thread_times::asked());
             for turn in 0u64.. {
                 std::thread::sleep(TURN);
                 if turn.is_multiple_of(5) {
                     driver::look(&mut driver_last);
+                    if let Some(times) = &mut threads {
+                        times.look();
+                    }
                 }
                 if let Some(Err(why)) = tell.as_ref().map(driver::learnt_nothing) {
                     tracing::warn!(why, "PC renderer: the driver goes on learning");
@@ -341,6 +352,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             }
             mirrors += r.programs.mirrors(&before, crate::system::ram::now());
             tracing::info!("PC renderer: {mirrors} pipelines more are made ahead for the first mirror (XIAOHU_NATIVE_PC_RENDER_MIRRORS_AHEAD=0: none)");
+            if let Some(shadows) = r.programs.ray_shadows() {
+                tracing::info!("PC renderer: {shadows} pipelines more are made ahead for the sun's traced shadows (XIAOHU_NATIVE_PC_RENDER_RAY_SHADOWS_AHEAD=1)");
+            }
         };
         thread("pc-ahead".into(), Box::new(ahead))?;
     }
@@ -370,9 +384,14 @@ fn alive(beats: &AtomicU64, waiting: u64, since: Option<Instant>) -> Option<Inst
     since.or_else(|| Some(Instant::now()))
 }
 
-/// Whether targets and depth rest in `DIRECT_QUEUE_COMMON`: only when asked (`XIAOHU_NATIVE_PC_RENDER_NEAR=1`) and on one queue.
-fn rest_near(one_queue: bool, asked: bool) -> bool {
-    one_queue && asked
+/// Which textures have the direct queue's own layouts: none unless asked (`XIAOHU_NATIVE_PC_RENDER_NEAR=1`) and on one queue; what shaders write only when that
+/// is asked for besides (`XIAOHU_NATIVE_PC_RENDER_NEAR_WRITTEN=1`).
+fn rest_near(one_queue: bool, asked: bool, written: bool) -> Near {
+    match (one_queue && asked, written) {
+        (false, _) => Near::No,
+        (true, false) => Near::Home,
+        (true, true) => Near::Written,
+    }
 }
 
 #[cfg(test)]
@@ -381,10 +400,10 @@ mod tests {
 
     #[test]
     fn near_layout_needs_both_the_switch_and_one_queue() {
-        assert!(!rest_near(true, false));
-        assert!(!rest_near(false, false));
-        assert!(!rest_near(false, true));
-        assert!(rest_near(true, true));
+        for written in [false, true] {
+            assert_eq!([(true, false), (false, false), (false, true)].map(|(one_queue, asked)| rest_near(one_queue, asked, written)), [Near::No; 3]);
+        }
+        assert_eq!([false, true].map(|written| rest_near(true, true, written)), [Near::Home, Near::Written]);
     }
 
     #[test]

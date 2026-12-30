@@ -261,7 +261,7 @@ fn no_starve() -> bool {
             return false;
         }
         let usable = xiaohu_native_core::processors::usable();
-        let on = no_starve_for(asked, usable);
+        let on = no_starve_for(asked, usable) || xiaohu_native_core::few::six_as_four();
         if on {
             tracing::info!("files: anti-starvation helper priority active on {usable} threads (XIAOHU_NATIVE_READS_NO_STARVE=1)");
         }

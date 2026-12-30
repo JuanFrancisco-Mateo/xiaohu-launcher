@@ -1400,8 +1400,9 @@ pub fn resolve_settings_updates(
     }
 
     // 2. Upscaler & DLSS (`VICTORY_PC_FSR`, `VICTORY_DLSS`, `VICTORY_MENU_DLSS`, `VICTORY_DLSS_MODE`).
-    let dlss_scale_for = |raw: &str| -> Option<&'static str> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+    let dlss_scale_for = |raw: &str| -> Option<String> {
+        let text = raw.trim().to_ascii_lowercase();
+        let known = match text.as_str() {
             "ultraquality" | "ultra_quality" | "ultra quality" | "ultra-quality" => Some("0.77"),
             "quality" => Some("0.6667"),
             "balanced" => Some("0.58"),
@@ -1410,8 +1411,14 @@ pub fn resolve_settings_updates(
                 Some("0.3333")
             }
             "dlaa" | "native" => Some("1.0"),
-            _ => None,
-        }
+            // A part of the width, from the render scale's slider ("0.71"). A "1" stays no
+            // size: it could as well be meant as "on".
+            text => text
+                .parse::<f64>()
+                .is_ok_and(|part| (0.33..1.0).contains(&part))
+                .then_some(text),
+        };
+        known.map(str::to_owned)
     };
     let pc_fsr_on = effective
         .get("VICTORY_PC_FSR")
@@ -2099,6 +2106,22 @@ mod tests {
             let u_fsr_uq = resolve_settings_updates(&empty, &fsr_uq);
             assert_eq!(u_fsr_uq.get("XIAOHU_UPSCALER").map(String::as_str), Some("fsr"), "{alias}");
             assert_eq!(u_fsr_uq.get("XIAOHU_UPSCALER_SCALE").map(String::as_str), Some("0.77"), "{alias}");
+        }
+
+        // The slider's numbers go through as they stand; what is no part of the width sets nothing.
+        for percent in 34..=99 {
+            let part = format!("0.{percent}");
+            for (lines, upscaler) in [("", "dlss"), ("VICTORY_PC_FSR=1\n", "fsr")] {
+                let set = parse_settings_file(&format!("{lines}VICTORY_MENU_DLSS={part}\n"));
+                let out = resolve_settings_updates(&empty, &set);
+                assert_eq!(out.get("XIAOHU_UPSCALER_SCALE"), Some(&part), "{part}");
+                assert_eq!(out.get("XIAOHU_UPSCALER").map(String::as_str), Some(upscaler), "{part}");
+            }
+        }
+        for none in ["1", "0.2", "71", "1.5", "junk"] {
+            let set = parse_settings_file(&format!("VICTORY_MENU_DLSS={none}\n"));
+            let out = resolve_settings_updates(&empty, &set);
+            assert_eq!(out.get("XIAOHU_UPSCALER_SCALE"), None, "{none}");
         }
 
         for alias in ["dlaa", "native", "DLAA"] {

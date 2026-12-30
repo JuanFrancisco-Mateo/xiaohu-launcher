@@ -509,3 +509,114 @@ fn what_home_costs() {
     let said = gpu.complaints();
     println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
 }
+
+/// The same question for what shaders write: a program writes a texture from end to end, it goes to where it rests, another program reads it, and it goes
+/// back. The first line is what we have, the second with `XIAOHU_NATIVE_PC_RENDER_NEAR=1` (for a texture that is a target, too), the third with
+/// `XIAOHU_NATIVE_PC_RENDER_NEAR_WRITTEN=1`. The same waits in all three.
+#[test]
+#[ignore = "a measurement"]
+fn what_writing_costs() {
+    const TIMES: u32 = 40;
+    let Some(gpu) = Gpu::get() else { return };
+    let d = &gpu.device;
+    // (Pieces of one colour of 16x8 texels: neither one colour all over nor noise.)
+    let writes = "cbuffer C : register(b0) { uint n; }; [numthreads(8, 8, 1)] void main(uint3 i : SV_DispatchThreadID) { RWTexture2D<float4> t = ResourceDescriptorHeap[1]; uint v = (i.x / 16) * 367 + (i.y / 8) * 211 + n * 13; t[i.xy] = float4(v % 251, v % 241, v % 239, 251) / 251.0; }";
+    let reads = "RWStructuredBuffer<uint> o : register(u0); [numthreads(8, 8, 1)] void main(uint3 i : SV_DispatchThreadID) { Texture2D<float4> t = ResourceDescriptorHeap[0]; if (t.Load(int3(i.xy, 0)).x > 7.0) o[0] = i.x; }";
+    let (Some(writes), Some(reads)) = (compiled("cs_6_6", writes), compiled("cs_6_6", reads)) else { return };
+    let p = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 1 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: p.as_ptr(), Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, ..Default::default() };
+    // SAFETY: plain creations and lists of our own, run to their end; every barrier says what the texture is.
+    unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+        let blob = blob.unwrap();
+        let root: ID3D12RootSignature = d.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize())).unwrap();
+        let [writes, reads] = [&writes, &reads].map(|code| {
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = d.CreateComputePipelineState(&desc).unwrap();
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            pso
+        });
+        let buffer = committed(d, D3D12_HEAP_TYPE_DEFAULT, 65536, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        d.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut queries).unwrap();
+        let queries = queries.unwrap();
+        let times = committed(d, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+        let rate = gpu.queue.GetTimestampFrequency().unwrap() as f64;
+        let ways = [
+            ("COMMON, UNORDERED_ACCESS (ours)", D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            ("DIRECT_QUEUE_COMMON, UNORDERED_ACCESS", D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            ("DIRECT_QUEUE_COMMON, DIRECT_QUEUE_UNORDERED_ACCESS", D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS),
+        ];
+        let anyone: Way = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+        for (name, format) in [("8 bits", DXGI_FORMAT_R8G8B8A8_UNORM), ("11 and 10 bits", DXGI_FORMAT_R11G11B10_FLOAT), ("16 bits", DXGI_FORMAT_R16G16B16A16_FLOAT)] {
+            for target in [false, true] {
+                let also = if target { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET } else { D3D12_RESOURCE_FLAG_NONE };
+                let t = texture(d, format, D3D12_RESOURCE_FLAGS(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 | also.0));
+                let views: ID3D12DescriptorHeap = d
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .unwrap();
+                let first = views.GetCPUDescriptorHandleForHeapStart();
+                let step = d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                d.CreateShaderResourceView(&t, None, first);
+                d.CreateUnorderedAccessView(&t, None, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first.ptr + step });
+                println!("{name}, 2560x1440, {}: written, at rest, read, and back:", if target { "a target too" } else { "for shaders alone" });
+                let mut ours = 0.0;
+                for (way, rest, written) in ways {
+                    let writing: Way = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, written);
+                    let resting: Way = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, rest);
+                    let mut least = f64::MAX;
+                    for _ in 0..5 {
+                        gpu.run(|l| {
+                            all(l, anyone, writing, Some(&t), false);
+                            l.SetDescriptorHeaps(&[Some(views.clone())]);
+                            l.SetComputeRootSignature(&root);
+                            l.SetComputeRootUnorderedAccessView(0, buffer.GetGPUVirtualAddress());
+                            l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                            for n in 0..TIMES {
+                                l.SetComputeRoot32BitConstant(1, n, 0);
+                                l.SetPipelineState(&writes);
+                                l.Dispatch(2560 / 8, 1440 / 8, 1);
+                                all(l, writing, resting, Some(&t), false);
+                                l.SetPipelineState(&reads);
+                                l.Dispatch(2560 / 8, 1440 / 8, 1);
+                                all(l, resting, writing, Some(&t), false);
+                            }
+                            l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                            all(l, writing, anyone, Some(&t), false);
+                            l.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &times, 0);
+                        });
+                        let ticks: Vec<u64> = gpu.read_buffer(&times, 0, 16).chunks(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+                        least = least.min((ticks[1] - ticks[0]) as f64 / rate * 1e6 / f64::from(TIMES));
+                    }
+                    if ours == 0.0 {
+                        ours = least;
+                    }
+                    println!("  {least:8.1} us ({:+7.1})  {way}", least - ours);
+                }
+            }
+        }
+    }
+    let said = gpu.complaints();
+    println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
+}

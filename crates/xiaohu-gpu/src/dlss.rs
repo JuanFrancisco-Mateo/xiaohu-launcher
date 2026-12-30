@@ -3381,7 +3381,7 @@ fn once_failed(what: &str, result: u32) {
 /// of its mode's ratio.
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
-        r if r >= 0.98 => 5,  // DLAA
+        r if r >= 0.995 => 5, // DLAA: for the whole size alone, 99% is none
         r if r >= 0.74 => 4,  // UltraQuality (0.77)
         r if r >= 0.65 => 2,  // MaxQuality (0.667)
         r if r >= 0.57 => 1,  // Balanced (0.58)
@@ -5459,7 +5459,7 @@ mod tests {
     #[test]
     fn perf_quality_maps_every_upscaler_mode_including_ultra_quality_and_dlaa() {
         assert_eq!(perf_quality(1.0), 5); // DLAA
-        assert_eq!(perf_quality(0.98), 5); // DLAA
+        assert_eq!(perf_quality(3808.0 / 3840.0), 4); // 99% of 4K on the grid
         assert_eq!(perf_quality(0.77), 4); // UltraQuality
         assert_eq!(perf_quality(1472.0 / 1920.0), 4); // 1080p grid-rounded 0.77
         assert_eq!(perf_quality(1968.0 / 2560.0), 4); // 1440p grid-rounded 0.77

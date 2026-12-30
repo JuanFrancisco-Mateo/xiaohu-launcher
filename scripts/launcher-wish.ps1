@@ -90,6 +90,9 @@ $WishEnglish = @{
     p_scale_sharp   = 'a larger and sharper picture'
     p_weak          = 'simpler things at a distance'
     picture         = 'Better picture'
+    pro             = 'Like a PS5 Pro'
+    pro_said        = 'Chosen for Native: Series X with ray tracing, and up to as many pixels as a PS5 Pro draws, as far as your card can.'
+    pro_why         = 'Not quite the same: the ray-traced sun shadows of that console stay off. What you have set in Settings or in the F1 menu stays.'
     skip            = 'Skip'
     slow            = 'Too slow'
     stutter         = 'It stuttered'
@@ -312,6 +315,38 @@ function Get-WishSaid($Plan, [string]$Language = '') {
     $why = $why -replace '\s*\(\?\)', '' -replace '\(\?, ', '('
     if ($Plan.Kept.Count) { $why += ' ' + (Get-CpuText 'stays' @() $Language) }
     return @((Get-WishText 'chosen' @($parts -join ', ') $Language), $why)
+}
+
+# ---- "Like a PS5 Pro" (Native) -----------------------------------------------------------------------------------
+
+# A PS5 Pro draws 2560x1440 and enlarges it to 4K (reports of Digital Foundry's analysis, November 2026). $null: not offered on this card.
+# The same cards and sizes as the preset of that name in Native's F1 menu (panels\f1\base\rig.rs, pixels_like_a_pro); on a Radeon and with
+# less than 12 GB rays stay off, so there it is not offered here. No card has been measured with it.
+function Get-ProPlan([string]$Name, [int64]$CardMB, [int]$W = 0, [int]$H = 0) {
+    if ($CardMB -lt 11400 -or $Name -notmatch '\bRTX\b') { return $null }
+    $laptop = $Name -match '\b(?:Laptop|Mobile|Max-Q)\b'
+    $most = 1.7e6
+    if ($CardMB -ge 19456 -and -not $laptop -and $Name -match '\bRTX\s*[45]090\b') { $most = 3.7e6 }
+    elseif ($CardMB -ge 15360 -and ($Name -match '\bRTX\s*[45]0[89]\d\b' -or (-not $laptop -and $Name -match '\bRTX\s*(?:3090|[45]07\d)\b'))) { $most = 2.8e6 }
+    $four = $most -ge 2.8e6 -and $H -ge 2160
+    $wide = if ($four) { 3840.0 } else { 2560.0 }; $high = $wide * 9 / 16
+    # (Native makes the picture as wide or as high as the screen's shape.)
+    if ($W -gt 0 -and $H -gt 0) { if ($W * 9 -gt $H * 16) { $wide = $high * $W / $H } else { $high = $wide * $H / $W } }
+    $scale = 'performance'
+    foreach ($s in @('native', 1.0), @('ultra quality', 0.77), @('quality', (2.0 / 3.0)), @('balanced', 0.58)) { if ($wide * $high * $s[1] * $s[1] -le $most) { $scale = $s[0]; break } }
+    return @{ Size = $(if ($four) { '3840x2160' } else { '2560x1440' }); Scale = $scale }
+}
+# Its mode: Series X at 1440p, with generated frames where the card has the memory for them and the screen the refreshes.
+function Get-ProMode($Pc) { if ($Pc.CardMB -ge 15360 -and $Pc.Fg -and -not $Pc.FgHeld -and -not $Pc.SlowScreen) { '1' } else { '2' } }
+function Test-ProOffered($Pc) { return [bool]($Pc.Native -and -not $Pc.Ram16 -and (Get-ProPlan $Pc.Gpu $Pc.CardMB)) }
+# Whether it is what starts: chosen, and its mode still there as the launcher set it.
+function Test-ProChosen([hashtable]$Ini, [string]$Mode) { return ("$($Ini['wish'])" -eq 'pro' -and $Mode -in '1', '2' -and "$((Get-OwnMarks $Ini)['mode'])" -eq $Mode) }
+# What a click on it changes: the mode, also one chosen by hand (the click names all of it, and Undo brings that back), and what an earlier
+# answer had set goes. Its size, scale and rays are said to Native at the start and stand in no file: Classic is not told.
+function Get-ProChanges($Pc, $St) {
+    $c = Get-WishChanges @{} $St -Whole
+    $c['mode'] = Get-ProMode $Pc
+    return $c
 }
 
 # ---- "How did it run?" ------------------------------------------------------------------------------------------

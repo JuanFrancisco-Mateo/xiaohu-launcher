@@ -50,6 +50,23 @@ pub(super) static MEASURES: Mutex<()> = Mutex::new(());
 static ASKED: AtomicBool = AtomicBool::new(false);
 static THERE: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
+/// This run began without it, and it stays away until the next one ([`begins`]).
+static LATER: AtomicBool = AtomicBool::new(false);
+
+/// Whether a run that began `with` it or without it is to do without, by the switch.
+fn is_later(with: bool, switch: bool) -> bool {
+    switch && !with
+}
+
+/// The run begins, with it or without. (A player's card stopped two seconds after pictures were made anew with it switched on during play, on 29 Dec 2026;
+/// none did where it was on from the start.) `XIAOHU_NATIVE_RR_AT_START=1`: switched on during play it is kept, and begins with the next start. Off by itself.
+pub(super) fn begins(with: bool) {
+    let later = is_later(with, xiaohu_native_core::switch::on("XIAOHU_NATIVE_RR_AT_START"));
+    LATER.store(later, Relaxed);
+    if later {
+        tracing::info!("Ray Reconstruction: this run goes without; switched on now it begins with the next start (XIAOHU_NATIVE_RR_AT_START=1)");
+    }
+}
 
 /// The player wants it, or not any more.
 pub(crate) fn ask(on: bool) {
@@ -66,6 +83,26 @@ static RAW: AtomicBool = AtomicBool::new(false);
 /// The raw forms are there ([`super::pack::Pack::with_raw`]).
 static RAW_THERE: AtomicBool = AtomicBool::new(false);
 
+/// The passes that begin rays (opaque surfaces, water, water with rays of screen space): each takes its two random numbers from a table of 128 by 128
+/// points, in which a point meets the same few again and again. Their raw forms take them from a hash of the point and the frame.
+const DRAWS_NUMBERS: [u64; 3] = [TRACED[1], 0x0494_59e0_c78e_0d50, 0x1127_6d0c_8bbe_180a];
+
+/// `XIAOHU_NATIVE_RR_OWN_NUMBERS=1`: without raw reflections too these three run in their raw forms, and nothing else does. Off if not set.
+fn own_numbers() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RR_OWN_NUMBERS"))
+}
+
+/// Whether program `hash` is to run in its raw form, if all of them are wanted (`raw`), or those alone that draw numbers.
+fn wants_form(hash: Option<u64>, raw: bool, numbers: bool) -> bool {
+    raw || (numbers && hash.is_some_and(|hash| DRAWS_NUMBERS.contains(&hash)))
+}
+
+/// Whether a dispatch of program `hash`, which has a raw form, takes it now.
+pub(super) fn takes_raw(hash: Option<u64>) -> bool {
+    filters::raw() && wants_form(hash, RAW.load(Relaxed), own_numbers())
+}
+
 /// The player wants raw reflections, or not.
 pub(crate) fn ask_raw(on: bool) {
     if RAW.swap(on, Relaxed) != on {
@@ -73,14 +110,17 @@ pub(crate) fn ask_raw(on: bool) {
     }
 }
 
-/// Ray Reconstruction makes the pictures and the player wants its reflections raw.
+/// Ray Reconstruction makes the pictures and the player wants its reflections raw, or their random numbers alone: the raw forms have to be there.
 pub(super) fn raw_wanted() -> bool {
-    on() && RAW.load(Relaxed)
+    on() && (RAW.load(Relaxed) || own_numbers())
 }
 
 pub(super) fn raw_is_there(there: bool) {
     RAW_THERE.store(there, Relaxed);
-    if raw_wanted() {
+    if raw_wanted() && !RAW.load(Relaxed) {
+        let how = if there { "each point draws its own for every frame" } else { "the engine's table stays, the raw forms are not there" };
+        tracing::info!("Ray Reconstruction: random numbers of the rays: {how} (XIAOHU_NATIVE_RR_OWN_NUMBERS=1)");
+    } else if raw_wanted() {
         tracing::info!("Ray Reconstruction: the raw forms of the programs behind the reflections are {}", if there { "there" } else { "not there: only the picture is cleaned" });
     }
 }
@@ -146,7 +186,7 @@ pub(super) fn offered(there: Result<(), String>) {
 /// then. The player's choice stays. Rays are asked for last: that settles them for the run.)
 #[inline]
 pub(super) fn on() -> bool {
-    ASKED.load(Relaxed) && THERE.load(Relaxed) && !GIVEN_UP.load(Relaxed) && super::light::rays()
+    ASKED.load(Relaxed) && THERE.load(Relaxed) && !GIVEN_UP.load(Relaxed) && !LATER.load(Relaxed) && super::light::rays()
 }
 
 /// Another upscaler than DLSS makes the pictures. (A word of its own: it is asked at every draw.)
@@ -191,6 +231,8 @@ pub(crate) enum State {
 struct Known {
     asked: bool,
     given_up: bool,
+    /// It waits for the next start ([`begins`]).
+    later: bool,
     /// DLSS makes the engine's picture as large as the screen.
     dlss: bool,
     /// The library has it, or why not.
@@ -211,6 +253,10 @@ impl State {
         }
         if let Err(why) = k.there {
             return State::Not(why);
+        }
+        // (With rays off that is said below: the next start would not mend it.)
+        if k.later && k.rays {
+            return State::Not("it begins with the next start".into());
         }
         match k.last {
             Some(Err(why)) if k.given_up => State::Not(format!("given up until the next start: {why}")),
@@ -235,6 +281,7 @@ pub(crate) fn state() -> State {
     State::of(Known {
         asked: ASKED.load(Relaxed),
         given_up: GIVEN_UP.load(Relaxed),
+        later: LATER.load(Relaxed),
         dlss: super::upscaler::is_dlss(),
         there: there(),
         rays: super::hooks::rays(),

@@ -157,6 +157,10 @@ offline, and if something breaks, switch mods off first and try again.
   `.off` so the loader skips it) or toggle **Load mods** off to disable all mods
   (`XIAOHU_NO_MODS=1` in `victory-settings.txt`). **Remove** moves the file into
   `mods\removed-<date>\` rather than deleting it.
+- **Native engine:** It has a mods folder of its own and leaves mods off until you
+  switch them on in the game, under **F1 > Mods**
+  ([Mods in Native](native/docs/MODS.md)). **Load mods** switched off in the
+  launcher counts there too.
 
 ---
 
@@ -168,6 +172,7 @@ offline, and if something breaks, switch mods off first and try again.
 | **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Game folder layout, `nv-profile`, VRAM presets, laptop iGPU fix, migrating saves across VIctory / Darner / Xiaohu |
 | **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Fixes for `-2005270523`, `-1073741819`, `-1073740791`, `-2147483645`, and missing files |
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, `bindings.ini` / `controls.ini`, native DualSense HID & adaptive triggers, `mods\` loader |
+| **[Did you know?](FAQ.md)** | Ten things players ask for that are already there: render scale, 60 fps, frame generation on any card, saves in both engines |
 | **[Community FAQ](docs/faq.md)** | UMA memory behavior, shader precompilation, display modes, and common questions |
 | **[Linux and Steam Deck](docs/linux.md)** | What to install and set under Proton, step by step (not tested by us) |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Complete list of CLI subcommands and `XIAOHU_*` / `VICTORY_*` environment switches |

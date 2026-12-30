@@ -58,6 +58,8 @@ mod phone_call;
 #[cfg(not(test))]
 mod phone_hud;
 mod phone_navigation;
+#[cfg_attr(test, allow(dead_code))]
+mod save_menu;
 mod tap_hold;
 #[cfg_attr(test, allow(dead_code))]
 mod vodka;
@@ -603,6 +605,14 @@ mod game {
         /// `log_reads`: the actions read lately (by id), when they were last compared.
         reads_seen: Vec<bool>,
         reads_check_at: u64,
+        /// `log_reads`: the marks of what is on the screen, as last written, and whether the arrow that marks a line is down.
+        marks_seen: String,
+        marks_key: bool,
+        /// The list of saved games (save_menu.rs): it is up, when to look again, the keys that work in it, and those that wait to be let go.
+        save_open: bool,
+        save_scan_at: u64,
+        save_keys: crate::save_menu::Keys,
+        save_shut: crate::save_menu::Shut,
         native_warned: alloc::collections::BTreeSet<usize>,
         copied: BTreeMap<usize, (usize, [u32; 4])>,
         /// Rebound actions: id -> (address of the binding source, original value).
@@ -1022,6 +1032,9 @@ mod game {
             self.map_pan_keys = cfg.map_pan_keys();
             self.shop_prev_key = cfg.shop_prev_tab_key();
             self.atm_amount_keys = cfg.atm_amount_keys();
+            let [up, down, accept, back] = cfg.save_menu_keys();
+            self.save_keys = crate::save_menu::Keys { up, down, accept, back };
+            self.save_scan_at = 0;
             PRESSURE_ALT.store(matches!(cfg.pressure_key, Some(0x12 | 0xA4 | 0xA5)), Ordering::Relaxed);
             crate::confine::CONFINE.store(cfg.mouse.confine_cursor, Ordering::Relaxed);
             self.cfg = cfg;
@@ -1346,6 +1359,13 @@ mod game {
                 k.log.line(&l);
             }
             k.reads_seen = now_read;
+            // And what is on the screen, when that changes.
+            let marks = crate::menu::marks_line(host::hooks::game_base());
+            if marks != k.marks_seen {
+                let l = alloc::format!("SCREENID in {}:{marks}", k.state);
+                k.log.line(&l);
+                k.marks_seen = marks;
+            }
         }
         if now >= k.cfg_check_at {
             k.cfg_check_at = now + 1000;
@@ -2331,9 +2351,30 @@ mod game {
             k.pool_shot = pool_shot;
             k.log.line(if pool_shot { "POOL shot: the mouse doesn't turn the camera" } else { "POOL shot over: the mouse turns the camera" });
         }
+        // `log_reads`: the Down arrow marks the line of the screen it is pressed on.
+        let mark = k.cfg.log_reads && held.contains(&0x28);
+        if mark && !k.marks_key {
+            k.log.line(&alloc::format!("SCREENID marked in {state}:{}", crate::menu::marks_line(base)));
+        }
+        k.marks_key = mark;
+        // The list of saved games (save_menu.rs): [foot] has the keys there, and the other keys become the ones that work.
+        let save_was = k.save_open;
+        if !k.cfg.save_menu || state != "foot" || !world || focus.is_none() || pad_mode || minigame {
+            k.save_open = false;
+            k.save_scan_at = 0;
+        } else if now >= k.save_scan_at {
+            k.save_open = crate::menu::one_open(base, &k.cfg.save_menu_screens);
+            k.save_scan_at = now + 50;
+        }
+        let save_open = k.save_open;
+        if save_open != save_was {
+            k.wheel_queue = 0;
+            k.log.line(if save_open { "SAVELIST open: arrows, wheel and mouse work it" } else { "SAVELIST closed" });
+        }
+        k.save_shut.step(save_open != save_was, &mut held, &k.save_keys);
         // Menus (not the map): the pointer moves the focus (menu.rs). A left click only goes through
         // over something the pointer can focus (as the pointer last found it).
-        let menu_here = k.menu_ok && k.cfg.mouse.menu_hover && state == "menu" && !on_map && focus.is_some() && !pad_mode;
+        let menu_here = k.menu_ok && k.cfg.mouse.menu_hover && (state == "menu" || save_open) && !on_map && focus.is_some() && !pad_mode;
         crate::menu::set_button(menu_here && k.menu_on && held.contains(&0x01));
         // Settings `<` / `>`, slider bars and the scrollbar take the left button instead of accept.
         let on_control = menu_here && k.menu_on && crate::menu::on_control();
@@ -2353,9 +2394,10 @@ mod game {
             k.lr_next = now + LR_HOLD_MS + LR_GAP_MS;
             k.lr_queue -= k.lr_queue.signum();
         }
+        let save_press = if save_open { crate::save_menu::hand_over(&mut held, &k.save_keys) } else { Vec::new() };
         let phone_sensitivity = k.cfg.mouse.phone_navigation_sensitivity;
         let phone_was = k.phone_browsed;
-        if phone_sensitivity == 0.0 || focus.is_none() || !own_pad || minigame {
+        if phone_sensitivity == 0.0 || focus.is_none() || !own_pad || minigame || save_open {
             k.phone_on = false;
             k.phone_scan_at = 0;
         } else if now >= k.phone_scan_at {
@@ -2631,7 +2673,7 @@ mod game {
         let mut level_step = 0.0f32;
         let mut new_presses: Vec<(u16, Vec<Target>)> = Vec::new();
         // Keys the mod presses in the game's input queue this tick.
-        let mut virt: Vec<u16> = phone_nav_key.into_iter().collect();
+        let mut virt: Vec<u16> = phone_nav_key.into_iter().chain(save_press).collect();
         let mut weapon_ops: Vec<config::WeaponOp> = Vec::new();
         if shop_tabs && held.contains(&k.shop_prev_key) {
             virt.push(0x7C); // The native previous-tab slot (F13).
@@ -2949,8 +2991,8 @@ mod game {
 
         // The mouse (only for the game's own window, not in menus that took the pad).
         let wheel_now = wheel_held || k.ids.wheel.is_some_and(|id| values.contains_key(&id));
-        let live = focus.is_some() && state != "menu" && !phone_here && !pad_mode;
-        let play_cursor = focus.is_some() && state != "menu";
+        let live = focus.is_some() && state != "menu" && !phone_here && !pad_mode && !save_open;
+        let play_cursor = focus.is_some() && state != "menu" && !save_open;
         let menu_blocks_look = k.picker_open || shop_accept;
         let native = k.cfg.mouse.camera == CameraMode::Native && crate::LOOK_HOOKED.load(Ordering::Relaxed);
         camera::NATIVE_Y_FACTOR.store(k.cfg.mouse.vertical_sensitivity.to_bits(), Ordering::Relaxed);
@@ -4029,6 +4071,12 @@ mod game {
                 meter_ui: crate::ui::Meter::default(),
                 reads_seen: Vec::new(),
                 reads_check_at: 0,
+                marks_seen: String::new(),
+                marks_key: false,
+                save_open: false,
+                save_scan_at: 0,
+                save_keys: Default::default(),
+                save_shut: Default::default(),
                 stamp_delta: None,
                         learn_map_state: "",
                 taps: Vec::new(),

@@ -88,6 +88,16 @@ pub fn load(data: &Path) -> Vec<Profile> {
     parse(&std::fs::read_to_string(list_file(data)).unwrap_or_default())
 }
 
+/// The same for who writes the list anew: one that is there and cannot be read now (a virus scanner has it) is an error. Taken for empty, every other
+/// profile would go from the list, and the next one added would get the saves of one that has no name any more.
+fn load_to_change(data: &Path) -> std::io::Result<Vec<Profile>> {
+    let read = || std::fs::read_to_string(list_file(data));
+    match xiaohu_native_core::Patience::of(std::time::Duration::from_secs(1)).with(read) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(parse("")),
+        text => text.map(|text| parse(&text)),
+    }
+}
+
 /// Writes the list, whole or not at all.
 pub fn save(data: &Path, profiles: &[Profile]) -> std::io::Result<()> {
     std::fs::create_dir_all(data)?;
@@ -97,7 +107,7 @@ pub fn save(data: &Path, profiles: &[Profile]) -> std::io::Result<()> {
 /// A new profile after the others, named "Player N" with the next colour; `None` when there
 /// are [`MOST`] already. The list is written, the profile's folder is made at its first start.
 pub fn add(data: &Path) -> std::io::Result<Option<Profile>> {
-    let mut profiles = load(data);
+    let mut profiles = load_to_change(data)?;
     if profiles.len() >= MOST {
         return Ok(None);
     }
@@ -113,7 +123,7 @@ pub fn add(data: &Path) -> std::io::Result<Option<Profile>> {
 
 /// Gives profile `id` another name; `false` if there is no such profile or no name is left.
 pub fn rename(data: &Path, id: &str, name: &str) -> std::io::Result<bool> {
-    let mut profiles = load(data);
+    let mut profiles = load_to_change(data)?;
     let (Some(name), Some(profile)) = (clean_name(name), profiles.iter_mut().find(|p| p.id == id)) else {
         return Ok(false);
     };
@@ -130,7 +140,7 @@ pub fn rename(data: &Path, id: &str, name: &str) -> std::io::Result<bool> {
 /// a folder left behind would become the saves of the next profile added, which takes the
 /// freed id.
 pub fn remove(data: &Path, id: &str) -> std::io::Result<bool> {
-    let mut profiles = load(data);
+    let mut profiles = load_to_change(data)?;
     if id == MAIN || !profiles.iter().any(|p| p.id == id) {
         return Ok(false);
     }
@@ -230,6 +240,19 @@ mod tests {
         }
         assert_eq!(load(&data).len(), MOST);
         assert_eq!(add(&data).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A list somebody holds is no empty one: nobody writes over it.
+    #[test]
+    fn a_list_that_cannot_be_read_is_not_written_anew() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let data = folder_for("held");
+        add(&data).unwrap();
+        let held = std::fs::File::options().read(true).share_mode(0).open(list_file(&data)).unwrap();
+        assert!(add(&data).is_err() && rename(&data, MAIN, "Jason").is_err() && remove(&data, "p2").is_err());
+        drop(held);
+        assert_eq!(load(&data).iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), [MAIN, "p2"]);
         let _ = std::fs::remove_dir_all(&data);
     }
 

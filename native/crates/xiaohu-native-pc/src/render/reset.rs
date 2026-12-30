@@ -105,6 +105,7 @@ impl Old {
         drop((pictures, copies));
         let screen = SCREEN.get().is_some_and(|makes_room| makes_room());
         let kept = handles::files().map_or(0, |files| files.makes_room());
+        generate::tries_again();
         let after = card::memory_used();
         let mib = |all: Option<[u64; 2]>| all.map_or(0, |[used, _]| used >> 20);
         tracing::info!(

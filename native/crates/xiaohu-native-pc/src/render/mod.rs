@@ -111,6 +111,7 @@ pub mod pictures;
 mod porter;
 mod present;
 mod purpose;
+mod reactive_mask;
 mod listing;
 mod looks;
 mod room_left;
@@ -141,6 +142,7 @@ mod sizes;
 pub(crate) mod slow;
 pub(crate) mod smooth;
 pub(crate) mod space;
+pub(crate) mod stages;
 mod stale;
 mod start;
 mod stock;
@@ -148,16 +150,25 @@ mod strangers;
 pub(crate) mod strayed;
 pub(crate) mod streamline;
 mod stretch;
+mod thread_times;
 mod unseen;
 pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
+/// Whether anything of ours asks which pages of the engine's pool lie behind an address ([`crate::system::memory::pool_pages_of`]).
+pub(crate) fn wants_pool_pages() -> bool {
+    textures::by_pages()
+}
+/// The number of the frame that is under way.
+pub(crate) fn frame_now() -> u32 {
+    stale::now()
+}
 pub mod upscaler;
 mod tokens;
 mod trial;
 mod usual;
 mod tick;
-pub(crate) use tick::on_slow_core;
+pub(crate) use tick::{Stretch, on_slow_core};
 mod turns;
 pub(crate) mod views;
 pub(crate) mod warp;
@@ -312,6 +323,11 @@ pub(crate) fn card_to_be() -> Option<(windows::Win32::Graphics::Dxgi::IDXGIAdapt
 /// Whether the card of this name is an RTX 40 or 50.
 pub(crate) fn is_rtx_40_or_50(name: &str) -> bool {
     arch::is_rtx_40_or_50(name)
+}
+
+/// For an RTX 20 or 30 by its name: whether it is about as fast as an RTX 4070, and the DLSS model for it ([`arch::older_rtx`]).
+pub(crate) fn older_rtx(name: &str) -> Option<(bool, &'static str)> {
+    arch::older_rtx(name)
 }
 
 /// The graphics cards of this PC by name, the fastest first.

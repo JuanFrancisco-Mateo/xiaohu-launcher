@@ -43,6 +43,8 @@ const LOOK: u32 = 1;
 /// How long [`Submission::still`] waits for the card, and for lists that are not sent yet: another thread may be about to.
 const THROUGH: Duration = Duration::from_millis(500);
 const UNSENT: Duration = Duration::from_millis(20);
+/// How long [`Submission::make_ready`] leaves the driver alone that refused it a list.
+const REFUSED: Duration = Duration::from_millis(100);
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -227,6 +229,9 @@ pub(crate) struct Submission {
     cards: [Card; QUEUES],
     signals: Signals,
     pub(crate) counts: Counts,
+    /// So many times [`Self::anew`] is refused.
+    #[cfg(test)]
+    refuses: AtomicU32,
 }
 
 impl Submission {
@@ -285,6 +290,8 @@ impl Submission {
             more: Default::default(),
             signals: Signals::new(device)?,
             counts: Counts::default(),
+            #[cfg(test)]
+            refuses: AtomicU32::new(0),
         })
     }
 
@@ -353,6 +360,7 @@ impl Submission {
         let _ = self.mapper.before(queue);
         if which == 0 {
             super::lead::sent(g.signalled + 1);
+            super::stages::sent(g.signalled + 1);
             super::hold::lists_sent(g.signalled + 1, g.group.len());
         }
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
@@ -438,6 +446,7 @@ impl Submission {
                 }
                 if card.kind == 0 {
                     super::lead::done(l.n);
+                    super::stages::done(l.n);
                     super::hold::lists_done(l.n);
                 }
                 labels::went("through", card.kind, l.word.address(), l.value);
@@ -511,6 +520,12 @@ impl Submission {
 
     /// Begins a pair anew that nobody uses.
     fn anew(&self, number: usize) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            if self.refuses.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() {
+                return Err("refused, for a test".into());
+            }
+        }
         let (allocator, list, kind) = {
             let p = &lock(&self.pairs)[number];
             (p.allocator.clone(), p.list.clone(), p.kind)
@@ -537,7 +552,7 @@ impl Submission {
         }
     }
 
-    /// Begins those anew that are not, so far. `false`: the device is gone.
+    /// Begins those anew that are not, so far. `false`: one was refused (for want of memory, or the device is gone).
     pub(crate) fn all_ready(&self) -> bool {
         for (free, ready) in self.free.iter().zip(&self.ready) {
             loop {
@@ -553,11 +568,24 @@ impl Submission {
         true
     }
 
-    /// Begins lists anew as soon as the card is through with them, until the process ends.
+    /// Begins lists anew as soon as the card is through with them, until the process ends or the device is gone. (Memory that is refused for a moment is no
+    /// end: without this thread whoever records begins every list anew itself, for the rest of the game.)
     pub(crate) fn make_ready(&self) {
         // SAFETY: this thread's own.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-        while self.all_ready() {
+        let mut told = false;
+        loop {
+            if !self.all_ready() {
+                // SAFETY: a plain query.
+                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                    return;
+                }
+                if !std::mem::replace(&mut told, true) {
+                    tracing::warn!("PC renderer: a list could not be begun ahead, and the card is there: it is tried again");
+                }
+                std::thread::sleep(REFUSED);
+                continue;
+            }
             let mut more = lock(&self.more.0);
             while !std::mem::take(&mut *more) {
                 more = self.more.1.wait(more).unwrap_or_else(|e| e.into_inner());
@@ -629,7 +657,11 @@ impl Lists for Submission {
                 let number = lock(&self.free[kind]).pop();
                 if let Some(number) = number {
                     let began = Instant::now();
-                    self.anew(number)?;
+                    if let Err(why) = self.anew(number) {
+                        // (It is there for the next one.)
+                        lock(&self.free[kind]).push(number);
+                        return Err(why);
+                    }
                     self.counts.unready.fetch_add(1, Relaxed);
                     self.counts.waited.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
                 }

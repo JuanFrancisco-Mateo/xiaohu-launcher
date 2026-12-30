@@ -42,6 +42,18 @@ const LEAVES: [(u64, &[u64]); 4] = [
 ];
 /// The one of those pixel programs that does what the translation does, and is there for its pair alone.
 const WITH_ITS_PAIR: u64 = 0xd3bf_7d8d_c468_a3d7;
+/// The mesh programs of cars that stood in the g-buffer's times on an RTX 4070, near ones first: what is dearest there, and what grows most where the
+/// g-buffer does. By [`super::meshtrim`]'s rule the first two leave room for one group of 128 corners (53 numbers a corner), and for two with their halves
+/// two in a number (about 40). The two behind them come to three only if what nobody reads goes too (31 numbers): hence both for whoever is named.
+const CARS: [u64; 10] = [
+    0xfd08_d25a_8c75_5b78, 0x18bb_b989_c875_c8fb, BONED[0], BONED[1], 0xba98_65c7_1b8d_1947, 0xb683_7618_1e9c_8b2f, 0x867e_5203_05f7_03b2,
+    0xe59d_263e_a2af_2987, 0x5114_3b3b_48a0_06c2, 0x674e_860f_9713_b8ce,
+];
+/// Those of people, by the same times.
+const PEOPLE: [u64; 8] = [
+    0xef54_0905_3e14_aa82, 0xf841_ad74_ec6e_7367, 0x4ee6_e34d_8e00_8c63, 0x5bd9_5fde_c765_c0d6, 0x41b1_fbed_3ee9_b8ff, 0x093c_6454_6c55_554e,
+    0xa657_e35d_dede_6595, 0xf1b5_cf2c_a893_5bc7,
+];
 /// The compute programs of ours the pack's usual form is, that have a wide build.
 const BASE: [u64; 12] = [
     0x0273_7aba_304c_298a, 0x3adb_6fc8_6da1_1a5b, 0x3d12_1c93_c7f9_a057, 0x47c4_6db3_87f3_0d7e, 0x559d_9f01_84e1_5fe3, 0x5f13_c955_0dc4_ab39,
@@ -90,6 +102,56 @@ impl Wide {
     }
 }
 
+/// Which mesh programs hand their halves on two in a number, each with the pixel program behind it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pairs {
+    No,
+    /// These, by hash. They go without what their pixel program does not read as well ([`super::meshtrim`]), and with a wide build of the pair where they
+    /// would have one alone: the three together are what fits one group more, and only so few pipelines are compiled anew.
+    Of(&'static [u64]),
+    /// Every one that has such a form, and nothing else of that.
+    All,
+}
+
+/// (Part of [`key`]: none and all are the words they were before some could be named, or every player's pipelines would be looked through again.)
+impl std::fmt::Debug for Pairs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Pairs::No => f.write_str("false"),
+            Pairs::All => f.write_str("true"),
+            Pairs::Of(some) => write!(f, "{some:x?}"),
+        }
+    }
+}
+
+impl Pairs {
+    fn takes(self, mesh: u64) -> bool {
+        self == Pairs::All || self.names(mesh)
+    }
+
+    /// Whether `mesh` was asked for by itself or with its kind.
+    fn names(self, mesh: u64) -> bool {
+        matches!(self, Pairs::Of(some) if some.contains(&mesh))
+    }
+
+    /// `cars`, `people` and hashes of 16 digits, with commas between. Anything else is nothing: no half of a list.
+    fn named(word: &str) -> Pairs {
+        let mut all = Vec::new();
+        for one in word.split(',').map(str::trim) {
+            match one {
+                "cars" => all.extend(CARS),
+                "people" => all.extend(PEOPLE),
+                hash if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => all.extend(u64::from_str_radix(hash, 16)),
+                _ => return Pairs::No,
+            }
+        }
+        // (In one order, whatever they were said in: what is asked for is part of a name, [`key`].)
+        all.sort_unstable();
+        all.dedup();
+        Pairs::Of(all.leak())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Asked {
     ground: bool,
@@ -100,12 +162,12 @@ pub(super) struct Asked {
     fog: bool,
     wide: Wide,
     wide_pairs: bool,
-    pairs: bool,
+    pairs: Pairs,
     trim: bool,
 }
 
 /// Nothing of it.
-const NONE: Asked = Asked { ground: false, boned: false, leaves: false, light: false, rays: false, fog: false, wide: Wide::No, wide_pairs: false, pairs: false, trim: false };
+const NONE: Asked = Asked { ground: false, boned: false, leaves: false, light: false, rays: false, fog: false, wide: Wide::No, wide_pairs: false, pairs: Pairs::No, trim: false };
 
 impl Asked {
     /// By what the environment `says`. `wine`: the wide builds were not measured there, and are taken if they are asked for alone.
@@ -131,7 +193,11 @@ impl Asked {
                 word => Wide::named(word).unwrap_or(if wine { Wide::No } else { Wide::Ours }),
             },
             wide_pairs: asked("XIAOHU_NATIVE_WIDE_PAIRS"),
-            pairs: asked("XIAOHU_NATIVE_PAIR_PACK"),
+            pairs: match &*word("XIAOHU_NATIVE_PAIR_PACK") {
+                "" | "0" | "off" | "false" | "no" => Pairs::No,
+                "1" | "on" | "true" | "yes" => Pairs::All,
+                word => Pairs::named(word),
+            },
             trim: asked("XIAOHU_NATIVE_MESH_TRIM"),
         }
     }
@@ -186,6 +252,10 @@ pub(super) fn drawn_with(maker: u32, wine: bool) {
     if asked != NONE {
         tracing::info!("PC renderer: for NVIDIA's cards: {asked:?}");
     }
+    if let Pairs::Of(some) = asked.pairs {
+        let names: Vec<String> = some.iter().map(|hash| format!("{hash:016x}")).collect();
+        tracing::info!("PC renderer: halves two in a number, and nothing that nobody reads, behind {} mesh programs (XIAOHU_NATIVE_PAIR_PACK): {}", names.len(), names.join(" "));
+    }
 }
 
 /// What the pipelines depend on here, for who notes that all of them are there ([`super::prepare`]). Empty: nothing, as with every other card.
@@ -205,9 +275,13 @@ fn asked() -> Asked {
     ASKED.get().copied().unwrap_or(NONE)
 }
 
-/// Whether mesh programs go without what nothing reads.
-pub(super) fn trims() -> bool {
-    asked().trim
+/// Whether mesh program `hash` goes without what nothing reads.
+pub(super) fn trims(hash: u64) -> bool {
+    trims_of(asked(), hash)
+}
+
+fn trims_of(asked: Asked, hash: u64) -> bool {
+    asked.trim || asked.pairs.names(hash)
 }
 
 /// How many pipelines had something of it so far; none: nothing is asked for.
@@ -237,7 +311,8 @@ pub(super) fn look_for(pack: &Pack) {
 }
 
 fn lacking(asked: Asked, pack: &Pack) -> Vec<String> {
-    use super::pack::{OWN, OWN_PAIR, OWN_PAIR_WIDE, WIDE};
+    use super::pack::{OWN, OWN_PAIR, OWN_PAIR_WIDE, PACKED, WIDE};
+    let named = if let Pairs::Of(some) = asked.pairs { Some(some) } else { None };
     let there = |hash: u64, stage, form| pack.layout(hash, stage, form).is_some();
     let any = |of: &[u64], stage, form| of.iter().any(|&hash| there(hash, stage, form));
     let leaves = LEAVES.map(|(mesh, _)| mesh);
@@ -250,7 +325,8 @@ fn lacking(asked: Asked, pack: &Pack) -> Vec<String> {
         (asked.rays, "XIAOHU_NATIVE_RAY_JOBS", any(&RAY_JOBS, Stage::Compute, OWN)),
         (asked.wide != Wide::No, "XIAOHU_NATIVE_WIDE_LOADS", any(&BASE, Stage::Compute, WIDE)),
         (asked.wide_pairs, "XIAOHU_NATIVE_WIDE_PAIRS", any(&leaves, Stage::Mesh, OWN_PAIR_WIDE)),
-        (asked.pairs, "XIAOHU_NATIVE_PAIR_PACK", any(&GROUND, Stage::Mesh, OWN_PAIR)),
+        (asked.pairs == Pairs::All, "XIAOHU_NATIVE_PAIR_PACK", any(&GROUND, Stage::Mesh, OWN_PAIR)),
+        (named.is_some(), "XIAOHU_NATIVE_PAIR_PACK", named.is_some_and(|some| any(some, Stage::Mesh, PACKED) || any(some, Stage::Mesh, OWN_PAIR))),
     ];
     let mut lacks: Vec<String> = groups.into_iter().filter(|(on, _, there)| *on && !there).map(|(_, name, _)| name.to_owned()).collect();
     if let Wide::Also(others) = asked.wide {
@@ -302,7 +378,7 @@ fn pair_of(asked: Asked, pack: &Pack, mesh: u64, pixel: u64) -> Option<Pair> {
     let (forms, words) = match (stands[0].is_some(), stands[1].is_some()) {
         // Two of the leaves' go by their own switch.
         (true, true) if is_pair(mesh, pixel) => ([OWN_PAIR, OWN_PAIR], false),
-        _ if !asked.pairs => return None,
+        _ if !asked.pairs.takes(mesh) => return None,
         // (The leaves' pair builds are of another form than the words of a translation.)
         (true, false) if GROUND.contains(&mesh) || BONED.contains(&mesh) => ([OWN_PAIR, PACKED], true),
         (false, false) => ([PACKED, PACKED], true),
@@ -317,7 +393,8 @@ fn pair_of(asked: Asked, pack: &Pack, mesh: u64, pixel: u64) -> Option<Pair> {
     }
     let mut codes = [pack.code_beside(mesh, Stage::Mesh, forms[0])?, pack.code_beside(pixel, Stage::Pixel, forms[1])?];
     let mut stands = stands;
-    if asked.wide_pairs && asked.wide != Wide::No {
+    // (A program that is named had its wide build before, and shall not lose it for the pair.)
+    if (asked.wide_pairs || words && asked.pairs.names(mesh)) && asked.wide != Wide::No {
         for (i, (hash, stage)) in [(mesh, Stage::Mesh), (pixel, Stage::Pixel)].into_iter().enumerate().filter(|(i, _)| forms[*i] == OWN_PAIR) {
             // (It binds what the wide build that stands alone does. The other half stays as it is if it has none.)
             if let (Some(code), Some(Ok(alone))) = (pack.code_beside(hash, stage, OWN_PAIR_WIDE), pack.beside(hash, stage, WIDE)) {
@@ -445,10 +522,32 @@ pub(super) mod tests {
 
     #[test]
     fn mesh_programs_are_trimmed_if_that_is_asked_for() {
-        let trims = |said: &'static [(&str, &str)]| says(said).trim;
+        let trims = |said: &'static [(&str, &str)]| trims_of(says(said), 7);
         assert!(!trims(&[]) && !trims(&[("XIAOHU_NATIVE_MESH_TRIM", "0")]) && trims(&[("XIAOHU_NATIVE_MESH_TRIM", "1")]) && !NONE.trim);
         assert!(!Asked::of(0x1002, false, |_| Some("1".to_owned())).trim);
         assert_ne!(key_of(says(&[])), key_of(says(&[("XIAOHU_NATIVE_MESH_TRIM", "1")])));
+    }
+
+    /// By name only those that are named are made in the other form, and all of it for them.
+    #[test]
+    fn a_pair_can_be_asked_for_by_its_name() {
+        let pairs = |word: &'static str| Asked::of(NVIDIA, false, |name| (name == "XIAOHU_NATIVE_PAIR_PACK").then(|| word.to_owned()));
+        assert_eq!(["", "0", "off", "nonsense", "cars,nonsense", "fd08d25a"].map(|w| pairs(w).pairs), [Pairs::No; 6]);
+        assert_eq!(["1", " On "].map(|w| pairs(w).pairs), [Pairs::All; 2]);
+        let cars = pairs(" Cars ");
+        assert!(CARS.into_iter().all(|h| cars.pairs.takes(h) && trims_of(cars, h)) && PEOPLE.into_iter().all(|h| !cars.pairs.takes(h) && !trims_of(cars, h)));
+        assert!(!cars.trim && !cars.wide_pairs && !cars.pairs.takes(GROUND[0]));
+        let both = pairs("people,cars");
+        assert!(CARS.into_iter().chain(PEOPLE).all(|h| both.pairs.takes(h)) && both == pairs("cars, people,cars") && key_of(both) != key_of(cars));
+        assert_eq!(pairs("0000000000000007").pairs, Pairs::Of(&[7]));
+        // All of them is what it was: nothing is left out, and the wide builds of pairs have a switch of their own.
+        assert!(pairs("1").pairs.takes(7) && !trims_of(pairs("1"), 7) && !trims_of(NONE, CARS[0]));
+        assert_eq!(Asked::of(0x1002, false, |_| Some("cars".to_owned())), NONE);
+        // Who asks for none by name has the key of the versions before.
+        assert!(format!("{:?}", pairs("0")).contains(" pairs: false,") && format!("{:?}", pairs("1")).contains(" pairs: true,"));
+        // No program is of both kinds, or one word would mean another's.
+        assert!(CARS.into_iter().all(|h| !PEOPLE.contains(&h)));
+        assert_eq!(lacking(cars, &pack("nvidia-named", &[])).iter().filter(|l| *l == "XIAOHU_NATIVE_PAIR_PACK").count(), 1);
     }
 
     #[test]
@@ -505,6 +604,11 @@ pub(super) mod tests {
         assert_eq!(of(wide).stands.map(|p| p.unwrap().code.to_vec()), [b"ours, wide".to_vec(), b"ours".to_vec()]);
         assert_eq!([of(wide), of(all)].map(|p| p.codes.map(|c| c.ends_with(b"wide"))), [[true, false], [false, false]]);
         assert!(!of(Asked { wide: Wide::No, ..wide }).codes[0].ends_with(b"wide"));
+        // By name it is that one alone, with its wide build; the leaves keep to their own switch.
+        let named = Asked { pairs: Pairs::Of(&[GROUND[0]]), ..says(&[]) };
+        assert!(there(named, grass, 2) && !there(named, 1, 2) && there(named, tree, leaf));
+        let wides = |asked, mesh, pixel| pair_of(asked, &pack, mesh, pixel).unwrap().codes.map(|c| c.ends_with(b"wide"));
+        assert_eq!([wides(named, grass, 2), wides(named, tree, leaf), wides(Asked { wide: Wide::No, ..named }, grass, 2)], [[true, false], [false; 2], [false; 2]]);
         // A switch that is on while the pack has nothing for it is named.
         let lacks = |said| lacking(says(said), &pack);
         assert_eq!(lacks(&[]), ["XIAOHU_NATIVE_BONED_THINGS", "XIAOHU_NATIVE_WIDE_LOADS"]);

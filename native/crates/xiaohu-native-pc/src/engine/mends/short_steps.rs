@@ -7,9 +7,13 @@
 //! turn, change pace and follow the ground (up to twice as fast at 120 fps), and people in water
 //! (twice as fast at 60, four times at 120). The 18 instructions that read those five constants
 //! are aimed at five numbers of ours, which hold the title's own value, or this frame's real
-//! length where that is shorter. The frame's length is taken from the title's timer without slow
-//! motion (`+0x22268F2`), so slow motion keeps its console least steps and at 30 fps or below no
-//! value changes.
+//! length where that is shorter than a 60th of a second. The frame's length is taken from the title's
+//! timer without slow motion (`+0x22268F2`), so slow motion keeps its console least steps.
+//!
+//! **Up to 60 frames a second nothing changes at all**: a 60th is a console's shortest frame, and what
+//! the title does there is right by definition, also in water, where 60 are twice as fast as 30. Above
+//! 60 everything goes at the pace it has at 60 (the 30th for water shrinks with the frame: half of it
+//! at 120). So whoever plays at 60 or below cannot see this.
 
 use std::sync::atomic::{
     AtomicU32, AtomicUsize,
@@ -39,6 +43,9 @@ const STEP_SECONDS: usize = 0xC;
 /// The shortest frame followed. Some of the movements divide by their step.
 const SHORTEST: f32 = 1.0 / 1000.0;
 
+/// The shortest frame of a console. Longer ones have the title's own values.
+const CONSOLES: f32 = 1.0 / 60.0;
+
 /// One of the title's least steps: a time, and what the code multiplies it by.
 struct Least {
     seconds: f32,
@@ -46,10 +53,15 @@ struct Least {
 }
 
 impl Least {
-    /// The value to use in a frame of `step` seconds: the title's own unless
-    /// the frame is shorter (or its length is no length).
+    /// The value to use in a frame of `step` seconds: the title's own unless the frame is shorter than
+    /// a console's (or its length is no length); then what gives the pace the title has at 60.
     fn within(&self, step: f32) -> f32 {
-        let seconds = if step > 0.0 { self.seconds.min(step.max(SHORTEST)) } else { self.seconds };
+        let short = step.max(SHORTEST);
+        let seconds = match () {
+            () if !(step > 0.0 && step < CONSOLES) => self.seconds,
+            () if self.seconds > CONSOLES => self.seconds * (short / CONSOLES),
+            () => self.seconds.min(short),
+        };
         seconds * self.times
     }
 
@@ -272,13 +284,17 @@ mod tests {
     fn a_least_step_is_the_titles_own_until_a_frame_is_shorter() {
         for least in &LEASTS {
             let own = least.seconds * least.times;
-            for step in [f32::MAX, 1.0, 1.0 / 15.0, 1.0 / 30.0, least.seconds, 0.0, -1.0, f32::NAN] {
+            // (A 50th is shorter than the 30th for water, and changes nothing: up to 60 frames all is as it was.)
+            for step in [f32::MAX, 1.0, 1.0 / 15.0, 1.0 / 30.0, 1.0 / 50.0, 1.0 / 60.0, 0.0, -1.0, f32::NAN] {
                 assert_eq!(least.within(step).to_bits(), own.to_bits(), "{step}");
             }
-            for step in [least.seconds * 0.99, 1.0 / 144.0, 1.0 / 240.0] {
-                assert_eq!(least.within(step), step * least.times);
+            // Above that each goes so far in a second as at 60: as many steps more as they are shorter.
+            let at_60 = least.seconds.max(1.0 / 60.0) * 60.0;
+            for rate in [121.0f32, 144.0, 240.0] {
+                let a_second = least.within(1.0 / rate) / least.times * rate;
+                assert!((a_second - at_60).abs() < 1.0e-4, "{rate}: {a_second}, at 60 {at_60}");
             }
-            assert_eq!(least.within(1.0e-6), SHORTEST * least.times);
+            assert!((least.within(1.0e-6) - SHORTEST * at_60 * least.times).abs() < 1.0e-6);
         }
     }
 

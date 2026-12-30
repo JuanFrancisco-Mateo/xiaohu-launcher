@@ -9,6 +9,10 @@
 //! (`report_unhandled`, which the runtime calls ahead of the title's own)
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
+//!
+//! Some code tries an address and goes on where nothing is there, mods above
+//! all, maybe many times a frame. So a place in the code is reported as
+//! first-chance three times and then no more ([`Places`]).
 
 use std::ffi::c_void;
 use std::io::Write;
@@ -241,6 +245,64 @@ const FATAL: [i32; 6] = [
     EXCEPTION_STACK_OVERFLOW,
     EXCEPTION_BREAKPOINT,
 ];
+
+/// So often an access violation at one place in the code is reported as it
+/// happens. A report walks the stack and waits for the log's file, some
+/// milliseconds in which the thread stands, and the game's frame with it if
+/// that is one of the title's. What ends the program is reported by the
+/// filter however often it came before.
+const REPORTED: u32 = 3;
+
+/// Places in the code, and how often each had an access violation. (For a
+/// handler: no lock is taken and nothing is allocated.)
+struct Places<const N: usize>([(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicU32); N]);
+
+impl<const N: usize> Places<N> {
+    const fn new() -> Places<N> {
+        Places([const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU32::new(0)) }; N])
+    }
+
+    /// The how-manieth this one at `at` is; `u32::MAX` where there is no room
+    /// for another place.
+    fn times(&self, at: usize) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (Nought is a free place. A jump to nowhere has that address.)
+        let at = at.max(1);
+        for (place, times) in &self.0 {
+            let mut there = place.load(Relaxed);
+            if there == 0 {
+                there = match place.compare_exchange(0, at, Relaxed, Relaxed) {
+                    Ok(_) => at,
+                    Err(other) => other,
+                };
+            }
+            if there == at {
+                return times.fetch_add(1, Relaxed).saturating_add(1);
+            }
+        }
+        u32::MAX
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Said {
+    /// The report with its stack.
+    All,
+    /// One line with the number, in the log. (The reports are not there, only
+    /// in the launcher's window.)
+    Number,
+    Nothing,
+}
+
+/// What is said of the `times`th access violation at one place. (The higher
+/// numbers tell of a place that costs the game time in every frame.)
+fn said_of(times: u32) -> Said {
+    match times {
+        0..=REPORTED => Said::All,
+        4 | 1_000 | 100_000 | 10_000_000 => Said::Number,
+        _ => Said::Nothing,
+    }
+}
 
 /// Fallback for instructions left by `console_insn::emulate`. Leave `clzero`
 /// to that handler alone: it may have refused an unwritable cache line.
@@ -512,6 +574,19 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    static PLACES: Places<64> = Places::new();
+    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION {
+        let at = fault.ExceptionAddress as usize;
+        let times = PLACES.times(at);
+        match said_of(times) {
+            Said::All => {}
+            Said::Number => {
+                tracing::warn!("{times} access violations at {} by now, and the program went on after each: every one costs it time", locate(at));
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            Said::Nothing => return EXCEPTION_CONTINUE_SEARCH,
+        }
     }
     // (The thread that reports one: a fault in the middle of that is the
     // report's own, which would begin another, and that the next, until the
@@ -838,6 +913,11 @@ pub fn note_loaded_mods(which: Option<&'static str>) {
     *MODS.lock().unwrap_or_else(|e| e.into_inner()) = which;
 }
 
+/// The mods of others that are in this process, by name.
+pub fn loaded_mods() -> Option<&'static str> {
+    *MODS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn of_mods(which: Option<&str>) -> Option<String> {
     which.map(|which| format!("  mods loaded: {which} (the crash may be theirs: does it come without them?)"))
 }
@@ -1092,6 +1172,41 @@ fn memory_at(address: usize) -> String {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_place_that_is_tried_again_and_again_is_reported_three_times() {
+    let places = Places::<2>::new();
+    let said = |at| said_of(places.times(at));
+    assert_eq!([said(0x10), said(0x10), said(0x10), said(0x10), said(0x10)], [Said::All, Said::All, Said::All, Said::Number, Said::Nothing]);
+    // Another place has its own three, and one more than there is room for is left to the filter.
+    assert_eq!([said(0), said(0x30), said(0), said(0)], [Said::All, Said::Nothing, Said::All, Said::All]);
+    assert_eq!([places.times(0x10), places.times(0), places.times(0x30)], [6, 4, u32::MAX]);
+    assert_eq!([999, 1_000, 1_001, 100_000].map(said_of), [Said::Nothing, Said::Number, Said::Nothing, Said::Number]);
+}
+
+/// A thousand of them through the handler itself: each is left to whoever
+/// tried the address, as it was.
+#[cfg(test)]
+#[test]
+fn an_access_violation_that_is_survived_goes_on_to_whoever_tried() {
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+    // SAFETY: plain data, for which all zeros is a value.
+    let (mut record, mut context): (EXCEPTION_RECORD, Aligned16) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+    record.NumberParameters = 2;
+    // (An address of this test's own, in no title's code.)
+    let at = an_access_violation_that_is_survived_goes_on_to_whoever_tried as fn() as usize;
+    record.ExceptionAddress = at as *mut c_void;
+    record.ExceptionInformation[1] = 0x10;
+    context.0.Rip = at as u64;
+    let mut info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context.0 };
+    for _ in 0..1_000 {
+        // SAFETY: valid exception pointers; the empty stack pointer ends the walk at once.
+        assert_eq!(unsafe { handler(&mut info) }, EXCEPTION_CONTINUE_SEARCH);
+    }
+    assert_eq!(context.0.Rip, at as u64);
 }
 
 #[cfg(test)]

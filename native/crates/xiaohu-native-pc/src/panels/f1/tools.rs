@@ -27,6 +27,8 @@ pub(super) enum List {
     Auto(AutoDone),
     /// KEYBIND PRESETS (`super::keybinds`).
     Keybinds(super::keybinds::Page),
+    /// The question before mods, and what can be done with one (`super::mods`).
+    Mods(super::mods::Page),
 }
 
 /// What "AUTO-DETECT: RUN AGAIN" did: UNDO, one line per change (old -> new, and whether the
@@ -60,6 +62,7 @@ impl List {
             List::Import { names, at, armed } if row <= names.len().max(1) && !(names.is_empty() && row == 0) => (at, Some(armed)),
             List::Auto(done) if row < done.len() => (&mut done.at, None),
             List::Keybinds(page) => return page.point(row),
+            List::Mods(page) => return super::mods::point(page, row),
             _ => return None,
         };
         let other = std::mem::replace(at, row) != row;
@@ -145,6 +148,7 @@ pub(super) fn list_view(s: &State) -> Option<ListView> {
             })
         }
         List::Keybinds(page) => Some(super::keybinds::view(page)),
+        List::Mods(page) => Some(super::mods::view(s, page)),
     }
 }
 
@@ -169,12 +173,18 @@ pub(super) fn list_act(s: &mut State, act: u32) {
         }
         return;
     }
+    if let List::Mods(page) = open {
+        if !super::mods::act(s, page, act) {
+            *guard = None;
+        }
+        return;
+    }
     if act & BACK != 0 {
         *guard = None;
         return;
     }
     match open {
-        List::Keybinds(_) => {}
+        List::Keybinds(_) | List::Mods(_) => {}
         List::Import { names, at, armed } => {
             let n = names.len() + 1;
             if names.is_empty() {
@@ -224,16 +234,12 @@ pub(super) fn list_act(s: &mut State, act: u32) {
 /// Xiaohu Native's reset, which deletes its settings file).
 pub(super) fn reset_all(s: &mut State) {
     for o in 0..s.opts.len() {
-        if s.opts[o].env.is_none() {
-            let def = s.opts[o].def;
-            let texts: Vec<&str> = def.choices.iter().map(|c| c.text).collect();
-            if let Some(to) = reset_pick(def.key, &texts) {
-                menu::change(s, o, to);
-            }
+        if s.opts[o].env.is_none() && resets(s.opts[o].def.key) {
+            menu::change(s, o, None);
         }
     }
     for (i, start) in super::extra::STARTS.iter().enumerate() {
-        if start.key == "panel_shown" || super::extra::fixed(i) {
+        if start.key == "panel_shown" || super::extra::fixed(i) || super::extra::clear(s, i) {
             continue;
         }
         let default = if start.key == "panel_scale" { start.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 };
@@ -244,34 +250,23 @@ pub(super) fn reset_all(s: &mut State) {
     if !menu::console_fixed() {
         menu::set_value(s, "console", None);
     }
+    super::mods::reset(s);
     menu::set_value(s, rig::AUTO_KEY, None);
     menu::set_value(s, rig::OFFERED_KEY, None);
     tracing::info!("settings       menu: every setting reset to its default");
     say(s, t("look.reset_all.done"));
 }
 
-/// What RESET ALL makes option `key` (its choices' texts `choices`): `None` keeps the
-/// player's value, `Some(None)` is the file's default. The frame-rate cap is kept, and so is
-/// `nvapi_cvv`: without it this version cannot start on some PCs. The
-/// upscaler goes off at native size, not to the default's DLSS at performance size and the
-/// title's 30 cap.
-fn reset_pick(key: &str, choices: &[&str]) -> Option<Option<usize>> {
-    let named = |text: &str| Some(choices.iter().position(|c| *c == text));
-    match key {
-        "frame_rate" | "nvapi_cvv" => None,
-        "upscaler" => named("off"),
-        "upscaler_mode" => named("native"),
-        _ => Some(None),
-    }
+/// Whether RESET ALL takes option `key` back to its default. The frame-rate cap is kept, and so is `nvapi_cvv`: without it this version cannot start on some
+/// PCs. (The upscaler's default is DLSS or FSR at Quality here. Off, the game's own would make the picture, with nothing to sharpen it.)
+fn resets(key: &str) -> bool {
+    !matches!(key, "frame_rate" | "nvapi_cvv")
 }
 
 #[test]
 fn reset_all_keeps_the_cap_and_what_the_next_start_needs() {
-    assert_eq!(reset_pick("frame_rate", &["30", "60"]), None);
-    assert_eq!(reset_pick("nvapi_cvv", &["off", "on"]), None);
-    assert_eq!(reset_pick("upscaler", &["off", "dlss", "fsr"]), Some(Some(0)));
-    assert_eq!(reset_pick("upscaler_mode", &["quality", "native"]), Some(Some(1)));
-    assert_eq!(reset_pick("resolution", &["1920x1080"]), Some(None));
+    assert!(!resets("frame_rate") && !resets("nvapi_cvv"));
+    assert!(["upscaler", "upscaler_mode", "upscaler_sharpening", "resolution"].into_iter().all(resets));
 }
 
 /// The local time as a file name can hold it: `2026-11-27 23-45-10`.
@@ -327,6 +322,11 @@ pub(super) fn open_import_of(names: &[&str]) {
 /// KEYBIND PRESETS: the list of the presets in `<Xiaohu Native folder>\keybinds`.
 pub(super) fn open_keybinds() {
     *list() = Some(List::Keybinds(super::keybinds::Page::open()));
+}
+
+/// A list of the page Mods (`super::mods`).
+pub(super) fn open_mods(page: super::mods::Page) {
+    *list() = Some(List::Mods(page));
 }
 
 /// Stages the save `name` to be put in place at the next start, and starts the game again.
@@ -742,6 +742,7 @@ pub(super) fn list_clicks() {
         }
         List::Keybinds(Page::All { at, .. }) => (*at, false),
         List::Auto(done) => (done.at, false),
+        List::Mods(_) => unreachable!("no list of this test"),
     };
     let import = |names| List::Import {
         names,

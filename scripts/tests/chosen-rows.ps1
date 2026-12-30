@@ -107,7 +107,7 @@ function Get-Game($Out) {
     foreach ($k in $given.Keys) { $e[$k] = $given[$k] }
     # The last word: settings.ini, unless the file has an empty line for the row.
     $orIni = { param($Value, $Row, $Line) if ($Value) { return "$Value" }; if ($said.ContainsKey($Line) -and -not $said[$Line]) { return 'default' }; $v = "$($rows[$Row])"; if ($v) { $v } else { 'default' } }
-    $scales = @{ ultraquality = '0.77'; quality = '0.6667'; balanced = '0.58'; performance = '0.5'; ultraperformance = '0.3333'; dlaa = '1.0' }
+    $scales = @{ ultraquality = '0.77'; quality = '0.6667'; balanced = '0.58'; performance = '0.5'; ultraperformance = '0.3333'; dlaa = '1.0'; '0.71' = '0.71' }
     if ($said['VICTORY_MENU_FG_TYPE'] -eq 'auto') { $said['VICTORY_MENU_FG_TYPE'] = '' }   # the row's "default"
     $menu = "$($e.VICTORY_MENU_DLSS)"
     $up = "$($e.XIAOHU_UPSCALER)"; $scale = "$($e.XIAOHU_UPSCALER_SCALE)"
@@ -159,7 +159,7 @@ $pairs = @(
     @('upscaler = dlss', "VICTORY_UPSCALER=dlss`nVICTORY_PC_FSR="), @('upscaler = fsr', "VICTORY_UPSCALER=fsr`nVICTORY_PC_FSR=1"), @('upscaler = xess', "VICTORY_UPSCALER=xess`nVICTORY_PC_FSR=")
     @('upscaler = off', "VICTORY_UPSCALER=`nVICTORY_MENU_DLSS=off`nVICTORY_PC_FSR="), @("upscaler_mode = quality`nupscaler = off", "VICTORY_UPSCALER=`nVICTORY_MENU_DLSS=off`nVICTORY_PC_FSR=")
     @('upscaler_mode = native', 'VICTORY_MENU_DLSS=dlaa'), @('upscaler_mode = ultra quality ; mine', 'VICTORY_MENU_DLSS=ultraquality'), @('upscaler_mode = quality', 'VICTORY_MENU_DLSS=quality'), @('upscaler_mode = balanced', 'VICTORY_MENU_DLSS=balanced')
-    @('upscaler_mode = performance', 'VICTORY_MENU_DLSS=performance'), @('upscaler_mode = ultra performance', 'VICTORY_MENU_DLSS=ultraperformance'), @('upscaler_mode = 0.5', 'VICTORY_MENU_DLSS=performance')
+    @('upscaler_mode = performance', 'VICTORY_MENU_DLSS=performance'), @('upscaler_mode = ultra performance', 'VICTORY_MENU_DLSS=ultraperformance'), @('upscaler_mode = 0.5', 'VICTORY_MENU_DLSS=performance'), @('upscaler_mode = 0.71', 'VICTORY_MENU_DLSS=0.71')
     @('frame_generation = off', 'VICTORY_MENU_FRAMEGEN=0'), @('frame_generation = 2x', 'VICTORY_MENU_FRAMEGEN=2'), @('frame_generation = 3x', 'VICTORY_MENU_FRAMEGEN=3'), @('frame_generation = 1', 'VICTORY_MENU_FRAMEGEN=2')
     @('frame_generator = dlss', 'VICTORY_MENU_FG_TYPE=dlss'), @('frame_generator = fsr', 'VICTORY_MENU_FG_TYPE=fsr'), @('frame_generator = mvfg', 'VICTORY_MENU_FG_TYPE=mvfg')
     @('reflex = off', 'VICTORY_REFLEX=off'), @('reflex = on', 'VICTORY_REFLEX=on'), @('reflex = boost', 'VICTORY_REFLEX=boost')
@@ -182,6 +182,8 @@ $cases = @(
     @{ What = 'the file chosen later goes over settings.ini'; File = "VICTORY_MENU_DLSS=performance`nVICTORY_MENU_FRAMEGEN=0`nVICTORY_REFLEX=on"; Ini = "upscaler_mode = quality`nframe_generation = 3x`nreflex = off"; Want = @{ scale = '0.5'; fg = 'off'; reflex = 'on' } }
     @{ What = 'an empty line is "default", chosen last'; File = "VICTORY_MENU_DLSS=`nVICTORY_MENU_FRAMEGEN=`nVICTORY_REFLEX=`nVICTORY_MENU_FG_TYPE=auto"; Ini = "upscaler_mode = quality`nreflex = off`nframe_generator = mvfg"; Want = @{ }; Free = 'fg', 'reflex' }
     @{ What = 'a line for one row leaves the others'; File = $q; Ini = "reflex = off`nupscaler_mode = balanced"; Want = @{ scale = '0.6667'; reflex = 'off' } }
+    @{ What = 'a percent of the slider'; File = 'VICTORY_MENU_DLSS=0.71'; Ini = 'upscaler_mode = quality'; Want = @{ scale = '0.71' } }
+    @{ What = 'a percent of the slider, chosen in F1 of another folder'; Ini = 'upscaler_mode = 0.71'; Want = @{ scale = '0.71' } }
     @{ What = 'the mode chosen here after "off" there'; File = $q; Ini = 'upscaler = off'; Want = @{ scale = '0.6667' } }
     @{ What = 'the scale by its other names in the file'; File = 'VICTORY_UPSCALER_SCALE=0.7'; Ini = 'upscaler_mode = quality'; Want = @{ scale = '0.7' } }
     @{ What = 'the cap by its old names in the file'; File = 'VICTORY_FPS_CAP=50'; Want = @{ cap = '50' } }
@@ -244,7 +246,7 @@ try {
     $tokens = $null; $errors = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $scripts 'launcher-gui.ps1'), [ref]$tokens, [ref]$errors)
     foreach ($n in 'ConvertTo-SettingEntry', 'Read-SettingsFile', 'Write-SettingsFile', 'Set-SettingEntry', 'Remove-SettingEntry', 'Remove-SettingChoice', 'Write-AtomicUtf8File', 'Test-SettingsHeaderLine', 'Ensure-SettingsHeader', 'Get-EntriesKeyMap', 'Get-F1ChoiceSpec',
-        'Find-MatchingChoiceId', 'Get-F1SettingCurrentValue', 'Apply-F1SettingToEntries', 'ConvertFrom-F1SchemaJson', 'Get-SelfTestSchemaFixture', 'ConvertTo-ChosenGameIni', 'Get-ChosenRows', 'Set-GameIniChoices', 'Resolve-RenderScale', 'Get-RenderScaleInfo',
+        'Find-MatchingChoiceId', 'ConvertTo-ScalePercent', 'Get-ScaleId', 'Get-F1SettingCurrentValue', 'Apply-F1SettingToEntries', 'ConvertFrom-F1SchemaJson', 'Get-SelfTestSchemaFixture', 'ConvertTo-ChosenGameIni', 'Get-ChosenRows', 'Set-GameIniChoices', 'Resolve-RenderScale', 'Get-RenderScaleInfo',
         'Get-RenderScaleValue', 'Resolve-FlipCover', 'Resolve-PipelineLruCap', 'Get-PlayCommand', 'Read-LauncherIni', 'Test-Card6ProfileInMap', 'Resolve-LauncherPlayLaunch') {
         $f = @($ast.FindAll({ param($x) $x -is [Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $false))[0]
         if (-not $f) { throw "launcher-gui.ps1 has no function $n" }
@@ -340,7 +342,7 @@ try {
         }
     } } }
     # What the window shows of a row: the file's line, else what F1 left in settings.ini, else the default.
-    foreach ($s in @('', 'quality', 'quality'), @('VICTORY_MENU_DLSS=balanced', 'quality', 'balanced'), @('VICTORY_MENU_DLSS=', 'quality', 'default'), @('XIAOHU_HDR=1', 'default', 'default'), @('', 'sharp', 'default')) {
+    foreach ($s in @('', 'quality', 'quality'), @('VICTORY_MENU_DLSS=balanced', 'quality', 'balanced'), @('VICTORY_MENU_DLSS=', 'quality', 'default'), @('XIAOHU_HDR=1', 'default', 'default'), @('', 'sharp', 'default'), @('', '0.71', '0.71'), @('VICTORY_MENU_DLSS=0.71', 'quality', '0.71')) {
         & $put $file $s[0]
         Test-Same "the launcher's row: file '$($s[0])', settings.ini $($s[1])" "x=$((Get-F1SettingCurrentValue (& $spec upscaler_mode) (Get-EntriesKeyMap (Read-SettingsFile $file)) @{} @{ upscaler_mode = $s[1] }).ValueId)" "x=$($s[2])"
     }

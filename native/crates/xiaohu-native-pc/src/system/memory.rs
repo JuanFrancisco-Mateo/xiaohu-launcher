@@ -6,7 +6,7 @@
 //! texture on the card, and its address no more than a name.
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -288,15 +288,44 @@ pub(crate) extern "system" fn pool_range(bytes: usize) -> usize {
 pub(crate) fn in_pool(at: u64) -> bool {
     POOL_RANGES.read().unwrap_or_else(PoisonError::into_inner).iter().any(|[from, to]| (*from as u64..*to as u64).contains(&at))
 }
-/// The engine lays page `number` of the pool behind the 64 KiB at `at`. Ours have memory of their own, so this is only for the log ([`pool_pages`]).
+/// The engine lays page `number` of the pool behind the 64 KiB at `at`. Ours are textures by themselves: this is only to know which of them the console has in
+/// the same memory ([`pool_pages_of`], and [`pool_pages`] for the log).
 extern "system" fn pool_page(at: usize, number: u64) {
-    if pool_is_told() {
-        POOL_MAPPED.lock().unwrap_or_else(PoisonError::into_inner).insert(at / PAGE, number);
+    if pool_is_told() || crate::render::wants_pool_pages() {
+        let before = POOL_MAPPED.lock().unwrap_or_else(PoisonError::into_inner).insert(at / PAGE, number);
+        if before.is_some_and(|n| n != number) {
+            POOL_MOVED.fetch_add(1, Relaxed);
+            POOL_MOVED_IN.store(crate::render::frame_now(), Relaxed);
+        }
     }
 }
 
-/// Which page lies behind which 64 KiB of the pool's addresses, if somebody wants to know.
+/// Which page lies behind which 64 KiB of the pool's addresses, if somebody wants to know; how often another came there later, and in which frame at last.
 static POOL_MAPPED: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
+static POOL_MOVED: AtomicU64 = AtomicU64::new(0);
+static POOL_MOVED_IN: AtomicU32 = AtomicU32::new(0);
+
+/// The frame in which another page came behind an address of the pool's at last (0: never). What was written until then may lie on other pages than those known now.
+pub(crate) fn pool_moved_in() -> u32 {
+    POOL_MOVED_IN.load(Relaxed)
+}
+
+/// The numbers of the pages behind `bytes` at `at` in the pool, rising. `None`: nobody knows them all, or two are the same, or one is none of the table's
+/// ([`pool`]): then they are no pages' numbers.
+pub(crate) fn pool_pages_of(at: u64, bytes: u64) -> Option<Box<[u64]>> {
+    if bytes == 0 || !in_pool(at) {
+        return None;
+    }
+    pages_of(&POOL_MAPPED.lock().unwrap_or_else(PoisonError::into_inner), at, bytes)
+}
+
+fn pages_of(mapped: &BTreeMap<usize, u64>, at: u64, bytes: u64) -> Option<Box<[u64]>> {
+    let (first, last) = (at as usize / PAGE, at.checked_add(bytes - 1)? as usize / PAGE);
+    let mut pages: Vec<u64> = mapped.range(first..=last).map(|(_, &number)| number).collect();
+    pages.sort_unstable();
+    let known = pages.len() == last - first + 1 && pages.windows(2).all(|two| two[0] != two[1]) && pages.last().is_some_and(|&n| n <= POOL_PAGES as u64);
+    known.then(|| pages.into())
+}
 
 /// `XIAOHU_NATIVE_POOL_PAGES=1`: the log says how many pages the engine would have needed for what we give memory of its own.
 pub(crate) fn pool_is_told() -> bool {
@@ -312,12 +341,14 @@ pub(crate) fn pool_pages(what: &str, all: impl Iterator<Item = (u64, u64, u64)>)
     let whole = mapped.values().collect::<HashSet<_>>().len() as u64;
     let mib = |pages: u64| pages * PAGE as u64 >> 20;
     format!(
-        "; the engine's pool: {n} {what} with {} MiB on the card lie over {} MiB of addresses and {} MiB of pages ({} MiB without a page); {} MiB of pages in all",
+        "; the engine's pool: {n} {what} with {} MiB on the card lie over {} MiB of addresses and {} MiB of pages ({} MiB without a page); {} MiB of pages in all, {} times another came behind an address (frame {} the last)",
         card >> 20,
         mib(addresses),
         mib(pages),
         mib(bare),
-        mib(whole)
+        mib(whole),
+        POOL_MOVED.load(Relaxed),
+        pool_moved_in()
     )
 }
 
@@ -627,6 +658,21 @@ mod tests {
         POOL_TABLE.store(0, Relaxed);
         assert!(pages == table.len() && pages << 16 > 2406 << 20);
         assert!(table.iter().zip(1..).all(|(page, number)| *page == number));
+    }
+
+    #[test]
+    fn the_pages_behind_a_target_are_known_or_nothing_is() {
+        const P: u64 = PAGE as u64;
+        // (Not in their order, as the engine gives them.)
+        let mapped: BTreeMap<usize, u64> = [(10, 7), (11, 3), (12, 9), (14, 5), (15, 5), (16, 1), (18, POOL_PAGES as u64 + 1)].into();
+        let of = |at, bytes| pages_of(&mapped, at, bytes).map(Vec::from);
+        assert_eq!(of(10 * P, 3 * P), Some(vec![3, 7, 9]));
+        assert_eq!((of(11 * P, 1), of(11 * P + 256, P)), (Some(vec![3]), Some(vec![3, 9])));
+        // One without a page, one page twice, nothing at all, and a number the table does not have.
+        assert_eq!([of(12 * P, 2 * P), of(14 * P, 2 * P), of(20 * P, P), of(18 * P, P)], [None, None, None, None]);
+        // (What nobody knows the size of.)
+        assert_eq!(of(10 * P, u64::MAX), None);
+        assert!(pool_pages_of(10 * P, 3 * P).is_none(), "in no range of the pool's");
     }
 
     #[test]

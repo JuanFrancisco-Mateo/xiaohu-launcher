@@ -52,7 +52,7 @@ Before it, `xiaohu-native.exe` writes the monitor's size into the settings of a 
    (The process that only compiles pipelines goes no further than this: PC_RENDER.md, "Pipelines before play".)
 4. Nobody else plays with the same saves (`system/alone.rs`): two would write over each other's. A file in the player's folder is held open that nobody can
    open meanwhile. If another game has it, that one's window comes to the front and this one ends; if it is just about to end, it is waited for.
-5. Libraries of others are not loaded, from no folder, but the player's own VISE, behind all of this and only if they ask for it (VISE.md). Whether one that came all the same (an overlay) changes what is read from files is looked at.
+5. Libraries of others are not loaded, from no folder, but what the player has switched on: mods and their own VISE, behind all of this (`mods.rs`, MODS.md, VISE.md). Whether one that came all the same (an overlay) changes what is read from files is looked at.
 6. The settings, for the next steps ask for them.
 7. The engine's recording threads: that step aims the engine's instructions at larger arrays, so it comes before everything that copies instructions.
 8. The card and its device; the size the game draws in; the sound; the changes in the engine; the settings' hook; the renderer.
@@ -166,8 +166,9 @@ None changes what happens while the game's code goes well.
 | `XIAOHU_NATIVE_WATER_GLASS` | on | windows are black when they are seen from under water (`+0x205046`). Asked for in Classic |
 | `XIAOHU_NATIVE_FIRST_MOVE` | on | a thing just made counts as moved from the middle of the map, and its shadow with ray tracing is dots (`+0x8FBD8`). On in Classic |
 | `XIAOHU_NATIVE_PHONE_LIGHT` | off | the eye forgets the light it had got used to when the phone is opened or closed (`+0x3C23680`, `+0x3C35F40`). Asked for in Classic, too |
+| `XIAOHU_NATIVE_TREE_FADE` | off | trees go over from their flat picture to the real one within 5 m more, so they jump less beside a fast car (`+0x35A40CE`). Found by Tequila |
 | `XIAOHU_NATIVE_TIMER_CARRY` | off | whole-millisecond timer steps drop each frame's fraction and run 4 to 6 % slow at 120 fps; what is left counts in the next step (`+0x22260F7`). On in Classic |
-| `XIAOHU_NATIVE_SHORT_STEPS` | off | nine movements (turning on foot, pace, water) never step by less than a 30th to a 120th of a second and run too fast above 60 fps; they follow shorter frames now (`+0x22268F2`, 18 reads). Off in Classic, too |
+| `XIAOHU_NATIVE_SHORT_STEPS` | off | nine movements (turning on foot, pace, water) never step by less than a 30th to a 120th of a second and run too fast above 60 fps; above 60 they keep the pace they have at 60 now, and up to 60 nothing changes (`+0x22268F2`, 18 reads). Off in Classic, too |
 | `XIAOHU_NATIVE_REAL_GAME_TIME` | off | a frame that is shorter than the limit's own length, as after a late one, moves the game on by the whole length, so the game runs somewhat fast; it goes by the real length now (`+0x222605A`, `+0x2226854`). On in Classic |
 
 **More than 60 real frames a second** (`XIAOHU_NATIVE_OVER_60=1`, off by itself): asks for `TIMER_CARRY`, `SHORT_STEPS`, `REAL_GAME_TIME` and `SCRIPT_RATE_REAL` at once, and where nobody
@@ -177,11 +178,16 @@ log how fast the player turns on foot, how the game's time goes against the wall
 
 For AMD's cards there is `XIAOHU_NATIVE_PC_PIECES_STAY=<MiB>` (`1`: all; off by itself; `system/pieces.rs`): so much of the game's memory stays in reach of the card
 from when it is new, up to 1.8 GB of the PC's memory. For a Radeon that is lost while things are loaded.
+`XIAOHU_NATIVE_PC_PIECES_AFTER_LOSS=1` (off by itself) does that by itself on any Radeon that was lost while pieces were out of its reach, from the next start on and
+as long as the version is the same (`lost-pieces.txt` beside `settings.ini`); `XIAOHU_NATIVE_PC_PIECES_STAY=0` goes before it.
 
 ### Less work for the processor
 
 `XIAOHU_NATIVE_FEW_CORES=1` turns on what is marked "for few cores", on a PC with twelve fast processors or fewer
 (`xiaohu-native-core`, `few.rs`; the log's line `processors:` says which kind of PC it is). With more it does nothing. (`few_look`'s own switch works there too, for trying.)
+
+`XIAOHU_NATIVE_FEW_CORES_SET=1` (off by itself) turns on `few_look`, `world_jobs`, `keep_yield` and `ray_ahead` together, on a PC with twelve fast processors or fewer
+and no slow ones beside them. A part's own switch goes first, and `XIAOHU_NATIVE_FEW_CORES=0` before all. The log's line "the set for few cores is" says whether it is on.
 
 `parts.rs` has a list of parts, each with a switch of its own (`1`, `0`). None of them changes what the game works out. "Few" is twelve fast processors or fewer,
 counted by what the process may use, by its affinity and its processor sets (`xiaohu-native-core`, `processors.rs`: Rust's own count goes by the whole PC on Windows).
@@ -192,6 +198,7 @@ Slow cores beside fast ones do not count for that, but they do for how many thre
 | `ray_rest` | `XIAOHU_NATIVE_PC_RAY_REST` | on | without ray tracing the engine does not prepare its scene for the rays in every frame |
 | `hits_rest` | `XIAOHU_NATIVE_PC_HITS_REST` | off until a run has shown the same pictures | without ray tracing the programs that shade what a ray hit (`CS_RaytracingResolve`, some hundreds of dispatches a frame over nothing) are not recorded; the log counts them as left out |
 | `estimate_shared` | `XIAOHU_NATIVE_ESTIMATE_SHARED` | off until the pictures were compared | without ray tracing our own light around is worked out once for four pixels at one depth, not for each (`shaders/estimate.hlsl`, `raise_shared`) |
+| `reflect_room` | `XIAOHU_NATIVE_REFLECT_ROOM` | off until the pictures were compared | without ray tracing opaque surfaces reflect the light around where the screen has nothing for them, not black (`render/estimate.rs`, `over_misses`) |
 | `ray_ahead` | `XIAOHU_NATIVE_PC_RAY_AHEAD` | off | with it, what the engine goes through for the rays is fetched into the cache before |
 | `wakes` | `XIAOHU_NATIVE_PC_WAKES` | no | a worker on its way to sleep is woken without a call into the system, and looks into both pools before it sleeps |
 | `few_look` | `XIAOHU_NATIVE_PC_FEW_LOOK` | on with four threads or fewer, else off, for few cores | one worker for each four fast processors, not all thirteen, looks on for a job before it sleeps, and for 15 us, not 30 (the log's lines "jobs:" have both) |
@@ -202,6 +209,12 @@ Slow cores beside fast ones do not count for that, but they do for how many thre
 | `scribe` | `XIAOHU_NATIVE_PC_SCRIBE` | off | a second thread makes the driver's calls of long recording jobs (`render/scribe.rs`) |
 | `porter` | `XIAOHU_NATIVE_PC_PORTER` | off | buffers of 256 KiB and more go to the card beside the engine's threads (`render/porter.rs`) |
 | `body_detail` | `XIAOHU_NATIVE_BODY_DETAIL` | off | **is seen**: people a few steps away have fewer joints and a simpler look, `XIAOHU_NATIVE_BODY_DETAIL_SHARE` percent of the engine's own distances and numbers (60) |
+| `body_by_screen` | `XIAOHU_NATIVE_BODY_BY_SCREEN` | off | people change to fewer joints and a simpler look where they are as many lines high as on a console with 2160: with 1440 lines at two thirds of the engine's distances, with 1080 at half, with 2160 or more nothing is changed; how many may have each level stays (`engine/body_detail.rs`) |
+| `body_joints`, `body_looks`, `body_counts` | `XIAOHU_NATIVE_BODY_JOINTS`, `XIAOHU_NATIVE_BODY_LOOKS`, `XIAOHU_NATIVE_BODY_COUNTS` | off | for measuring: each third of `body_detail` alone, with its share |
+| `fight_cars` | `XIAOHU_NATIVE_FIGHT_CARS` | off | **is seen**, on wrecks: while a frame has 8,000 draws or more (`XIAOHU_NATIVE_FIGHT_CARS_DRAWS`), cars keep their full detail half as far; a chosen car detail distance stays (`engine/car_detail.rs`) |
+| `water_rest` | `XIAOHU_NATIVE_PC_WATER_REST` | off | for the card: while no water is in the picture the title works it out 30 times a second, not in every frame; not in cutscenes (`engine/water_rest.rs`; the log's line "the water:" has how many frames showed some and how many were left out) |
+| `steady_sun_shadows` | `XIAOHU_NATIVE_PC_STEADY_SUN_SHADOWS` | off | against shadows that jump: the title asks in every frame anew whether the sun's maps are half as wide; the whole ones come at once, the half ones after five seconds (`engine/sun_form.rs`; the log's line "the sun's shadows:" has how often the title changed its mind and how often the picture did) |
+| (does not turn) | `XIAOHU_NATIVE_AIM_RANGE` | off | **is seen**, far away: a weapon aimed over the shoulder does not widen what the title loads and draws; a scope does as before. `swap` leaves every second pull of the trigger as the title has it, and after each tenth the log's line "aim range:" compares the two (`engine/aim_range.rs`) |
 | (does not turn) | `XIAOHU_NATIVE_PC_LOCK_LOOP` | off | who waits for a lock looks before it reaches |
 | (does not turn) | `XIAOHU_NATIVE_PC_CONSOLE_ONLY` | on | what a processor does not know of the console's gets other code instead of an exception; nothing on AMD's |
 | (does not turn) | `XIAOHU_NATIVE_SOUND_APART` | off, for few cores | one thread decodes at the mixer's priority, those for Opus packets stand a step above the usual ("Sound") |
@@ -358,6 +371,7 @@ So a third of the card is only where it begins (`system/aim.rs`). Once a second,
 it, 512 MiB at the least; textures that only stay for later count as room) and the PC has 2 GiB of memory left, a category that is at its budget gets a
 sixteenth of the way to the console's. When the card is over that line all of them give back twice as much, down to where they began. A figure of the
 player's stays as it is. The log's line about streamed memory says what the textures have of their budget and how large the engine makes them.
+A card sold with 10 GB shows a little less than 10 GiB and is a small one here; with `XIAOHU_NATIVE_CARD10_WHOLE=1` it begins with the console's budgets.
 
 ## Memory goes back
 
@@ -441,6 +455,7 @@ first, nothing that is there is written over, and if a step fails everything is 
 file in it open, as a virus scanner has new ones for a moment: each step waits up to three seconds for that.) A notice over the picture says how it
 went. The game's own settings are in no such zip. **Logs**: the
 logs, `settings.ini`, `crashes.log` and `bindings.ini` in a new zip in Xiaohu Native's `logs`, without the player's name in paths.
+The last 24 logs stay. `XIAOHU_NATIVE_LOGS_MB=<n>` (off by itself; `apps/start/src/host.rs`): of the older ones no more than have so many MB together; the last four stay however large.
 
 **Trophies** (`achievements.rs`; off until `XIAOHU_NATIVE_TROPHIES=1` or the menu's row): `achievements.txt` in the player's folder, line for line and under
 the same lock as Classic's, so the launcher's page reads it and what Classic had counts on (`achievements/kept.rs`). Who is told of what is Classic's too
@@ -469,6 +484,16 @@ known of it. Another thread does all this and is waited for a few seconds each t
 start on, as a new thread comes to nothing while somebody has the lock of Windows' loader. When the game has made no progress for half a minute, a thread of the engine's ends it by a crash on purpose (it writes to address
 nought at `+0x23CF683`, or without that routine at `+0x2215C35` or `+0x2215DA9`). Of such a crash the log says how far the card has come with what each
 queue was given, and where every thread is, a line to each stack (`xiaohu_native_loader::dump_stacks`).
+
+### A safe start
+
+`XIAOHU_NATIVE_SAFE_START=1` (off by itself; `safe_start.rs`). `last-start.txt` beside `settings.ini` says that the game runs, and a good end takes it
+away. After two runs in a row of one version that did not end well the next start asks whether to go once without ray tracing, Ray Reconstruction, frame
+generation, Neural Rendering, mods, the second queue and the switches for memory that are off by themselves. Nothing of that is written into the player's
+files: the start after it, and a restart from the menu, are as before. What the card was lost with (`lost-with.txt`) is turned off at that next start, not in
+the safe one. F1 still shows Neural Rendering as the player has it, though it is off for this run. After "No", and after a safe start that ended badly
+too, the count begins anew.
+`now` in place of `1`: this start is a safe one, without a question. A start that says why it cannot begin does not count.
 
 ## Threads
 
@@ -517,6 +542,10 @@ the game can take them as they are (the camera, menus, the map, driving), it get
 What the player wrote into `bindings.ini` is theirs. A line that is not understood is left out by itself, and the panel (F1) says which. A file that
 cannot be read is played without, never written to, and counts as soon as it can be. Another text takes its place only as a whole and once it is on
 disk. "All as it was in the beginning" keeps what was there as `bindings.ini.old`.
+
+The library for Xbox pads is Windows' own. A wrapper such as x360ce 3 is an `xinput1_4.dll` beside `nxiaohu.exe`: where one lies there it is used in place
+of Windows', as up to 4.1.2, and `play.log` says so. It is a program of somebody else's that then runs in the game; `XIAOHU_NATIVE_XINPUT_BESIDE=0` leaves it
+alone. Only a 64 bit file of exactly this name counts. VISE's file of the same name is refused, and where the file cannot be used Windows' own is taken.
 
 ### External controls
 

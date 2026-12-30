@@ -95,6 +95,14 @@ pub(super) fn title(programs: impl IntoIterator<Item = Option<u64>>) -> &'static
     all.iter().find(|name| of_program(name) != OTHER).or(all.first()).copied().unwrap_or("")
 }
 
+/// Those of the programs [`met`] so far whose name is `one`, in the order of their hashes. (Whatever `one` does, it does it with the names' lock held.)
+pub(super) fn known(one: impl Fn(&str) -> bool) -> Vec<u64> {
+    let names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut all: Vec<u64> = names.iter().flatten().filter(|(_, name)| one(name)).map(|(&hash, _)| hash).collect();
+    all.sort_unstable();
+    all
+}
+
 /// What a program of this name is for.
 pub(super) fn of_program(name: &str) -> &'static str {
     let dispatched = name.starts_with(STAGES[0]);
@@ -209,6 +217,12 @@ pub(super) fn compute_pass(title: &str, phase: Option<u32>) -> &'static str {
     }
 }
 
+/// Whether a draw is of something with holes in its texture (leaves, fences, nets) into one of the two far maps of the sun's four.
+/// (The engine's phases 23 to 26 are the maps, the nearest first. Without the hook that says the phase there is none, and nothing is left out.)
+pub(super) fn is_far_cutout(title: &str, phase: Option<u32>) -> bool {
+    matches!(phase, Some(25 | 26)) && title.contains("CascadeShadows_") && title.ends_with("exture")
+}
+
 fn has_any(name: &str, words: &[&str]) -> bool {
     words.iter().any(|w| name.contains(w))
 }
@@ -257,6 +271,27 @@ fn of_subpass(sub: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn far_cutouts_are_those_with_a_texture_in_the_two_far_maps() {
+        for title in ["MSNC_VS_CascadeShadows_drawskinnedTexture", "MS_VS_CascadeShadows_drawTexture", "MST_DS_CascadeShadows_PNTriTexture", "PS_CascadeShadows_texture"] {
+            assert_eq!((21..=27).filter(|&phase| is_far_cutout(title, Some(phase))).collect::<Vec<_>>(), [25, 26], "{title}");
+            assert!(!is_far_cutout(title, None), "{title}");
+        }
+        for title in ["MS_VS_CascadeShadows_draw", "MSNC_VS_CascadeShadows_drawskinned", "PS_DeferredTexture", ""] {
+            assert!(!is_far_cutout(title, Some(26)), "{title}");
+        }
+    }
+
+    #[test]
+    fn programs_are_found_again_by_name() {
+        // (Hashes and a name of no program there is: the names are the whole process's.)
+        for (hash, text) in [(0x7e57_0002, "CS_NoSuchThing_B_Wrapped"), (0x7e57_0001, "CS_NoSuchThing_A_Wrapped"), (0x7e57_0003, "CS_OtherNoSuchThing_Wrapped")] {
+            met(hash, text.as_bytes());
+        }
+        assert_eq!(known(|name| name.starts_with("CS_NoSuchThing")), [0x7e57_0001, 0x7e57_0002]);
+        assert!(known(|name| name.starts_with("CS_NobodyMetThis")).is_empty());
+    }
 
     #[test]
     fn a_programs_name_is_found_in_its_code() {

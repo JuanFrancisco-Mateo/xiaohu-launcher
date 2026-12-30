@@ -56,8 +56,8 @@ fn texture(gpu: &Gpu, all: &Textures, object: usize, [width, height]: [u32; 2], 
 }
 
 fn fill(gpu: &Gpu, into: &ID3D12Resource, [width, height]: [u32; 2], format: u32, texel: impl Fn(u32, u32) -> u32) {
-    const PITCH: u32 = 256;
-    let from = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, u64::from(PITCH * height), D3D12_RESOURCE_FLAG_NONE);
+    let pitch = (4 * width).next_multiple_of(256);
+    let from = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, u64::from(pitch * height), D3D12_RESOURCE_FLAG_NONE);
     let place = |r: &ID3D12Resource, kind, what| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer nobody releases.
         pResource: unsafe { std::mem::transmute_copy(r) },
@@ -70,12 +70,12 @@ fn fill(gpu: &Gpu, into: &ID3D12Resource, [width, height]: [u32; 2], format: u32
         from.Map(0, None, Some(&mut p)).unwrap();
         for y in 0..height {
             for x in 0..width {
-                p.cast::<u8>().add((PITCH * y + 4 * x) as usize).cast::<u32>().write(texel(x, y));
+                p.cast::<u8>().add((pitch * y + 4 * x) as usize).cast::<u32>().write(texel(x, y));
             }
         }
         let rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
-            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(format as i32), Width: width, Height: height, Depth: 1, RowPitch: PITCH },
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(format as i32), Width: width, Height: height, Depth: 1, RowPitch: pitch },
         };
         let to = place(into, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 });
         let of = place(&from, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: rows });
@@ -559,6 +559,83 @@ fn a_larger_picture_is_brought_to_the_window_as_light() {
     assert!(near(eight(at(&part, 0, 0)), [light(1.0 / 2.25); 3], 1) && at(&part, 15, 7) == 0xff40_8020, "{:x}", at(&part, 0, 0));
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// A step in the picture gets steeper, what is even stays, and so does the interface; the next draw sharpens nothing again.
+#[test]
+fn the_last_draw_sharpens_the_picture_and_not_the_interface() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [16, 8];
+    let textures = Textures::new(&gpu.device).unwrap();
+    let step = |x: u32, _: u32| if x < 8 { 0xff40_4040u32 } else { 0xff80_8080 };
+    let under = texture(&gpu, &textures, 0x100, SIZE, 28, step);
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, y| match (y, x) {
+        (0, ..8) => 0xff20_2020,
+        (0, _) => 0xffe0_e0e0,
+        _ => 0,
+    });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    pass.sharp = 1.0;
+    let sharp = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under, false, Some(&over));
+    let plain = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under, false, Some(&over));
+    for y in 1..8 {
+        // (Reckoned by hand from RCAS's formula: about 51 and 140.)
+        let [dark, light] = [7, 8].map(|x| eight(at(&sharp, x, y))[0]);
+        assert!((48..56).contains(&dark) && (136..144).contains(&light), "{dark} {light}");
+        for x in (0..7).chain(9..16) {
+            assert!(near(eight(at(&sharp, x, y)), eight(step(x, y)), 1), "{x}, {y}: {:x}", at(&sharp, x, y));
+        }
+        (0..16).for_each(|x| assert_eq!(at(&plain, x, y), step(x, y)));
+    }
+    (0..16).for_each(|x| assert_eq!(at(&sharp, x, 0), at(&plain, x, 0), "the interface"));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// What sharpening costs in the last draw. (`sharpening_by_itself` in `sharpen_tests.rs` says what the pass takes that it saves.)
+#[test]
+#[ignore = "a measurement, for by hand"]
+fn the_last_draw_with_and_without_sharpening() {
+    let Some(gpu) = Gpu::get() else { return };
+    const TIMES: u32 = 400;
+    let format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    let textures = Textures::new(&gpu.device).unwrap();
+    for size in [[2560u32, 1440], [3840, 2160]] {
+        let under = texture(&gpu, &textures, 0x100, size, 24, |x, y| 0xc000_0000 | (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)) & 0x3fff_ffff);
+        let over = texture(&gpu, &textures, 0x200, size, 28, |_, _| 0);
+        let into = generate::texture(&gpu.device, &generate::plain(size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)).unwrap();
+        let mut pass = Pass::new(&gpu.device).unwrap();
+        pass.wanted = || PLAIN;
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() };
+        // SAFETY: a view of a live texture in a heap with room for it; the lists run before anything goes.
+        unsafe {
+            let views: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(&desc).unwrap();
+            let view = views.GetCPUDescriptorHandleForHeapStart();
+            gpu.device.CreateRenderTargetView(&into, None, view);
+            // (The first of each only warms up.)
+            for (round, sharp) in [0.0f32, 0.2, 0.0, 0.2, 0.0, 0.2].into_iter().enumerate() {
+                let began = Instant::now();
+                gpu.run(|l| {
+                    target(l, &into, true);
+                    for _ in 0..TIMES {
+                        let laid = Laid {
+                            under: Part { texture: &under.resource, format, bright: false },
+                            over: Some(Part { texture: &over.resource, format: DXGI_FORMAT_R8G8B8A8_UNORM, bright: false }),
+                            moved: None,
+                            white: 0.0,
+                        };
+                        pass.sharp = sharp;
+                        pass.draw(&gpu.device, l, 0, view, Canvas::of(size, None), size, format, &laid, true).unwrap();
+                    }
+                    target(l, &into, false);
+                });
+                if round > 1 {
+                    println!("{size:?}, sharpened {sharp}: {:.4} ms a draw", began.elapsed().as_secs_f64() * 1000.0 / f64::from(TIMES));
+                }
+            }
+        }
+    }
 }
 
 /// The picture gets brighter as light does, on either kind of screen, and what lies over it stays as it is.

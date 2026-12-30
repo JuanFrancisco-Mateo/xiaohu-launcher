@@ -48,7 +48,7 @@ fn a_camera_is_known_by_its_constants() {
 
 #[test]
 fn it_says_what_it_does_and_why_it_does_nothing() {
-    let good = || Known { asked: true, given_up: false, dlss: true, there: Ok(()), rays: true, filters: OFF, last: Some(Ok(())) };
+    let good = || Known { asked: true, given_up: false, later: false, dlss: true, there: Ok(()), rays: true, filters: OFF, last: Some(Ok(())) };
     let not = |why: &str| Some(Err(why.to_owned()));
     let gone = "the engine's camera is not found";
     let refused = [Some(0), Some(0), Some(0xbad0_0004)];
@@ -65,6 +65,11 @@ fn it_says_what_it_does_and_why_it_does_nothing() {
         // (Switched on during play; and where the engine's code was not what was expected.)
         (Known { filters: 0, ..good() }, "Ray Reconstruction: on, complete from the next start: until then the game's own filters run too"),
         (Known { filters: STAY, ..good() }, "Ray Reconstruction: on, but the game's own filters could not be turned off"),
+        // (Kept for the next start; what that would not mend is said first.)
+        (Known { later: true, last: None, ..good() }, "No Ray Reconstruction: it begins with the next start"),
+        (Known { later: true, dlss: false, ..good() }, "No Ray Reconstruction: DLSS is not the upscaler"),
+        (Known { later: true, rays: false, last: None, ..good() }, "No Ray Reconstruction: ray tracing is off"),
+        (Known { later: true, asked: false, ..good() }, "Ray Reconstruction is off"),
         (Known { dlss: false, ..good() }, "No Ray Reconstruction: DLSS is not the upscaler"),
         (Known { there: answer(refused, false), last: None, ..good() }, "No Ray Reconstruction: nvngx_dlssd.dll is missing: `Get-NVIDIA-DLSS.cmd` fetches it"),
         (Known { there: answer([Some(0), Some(1), None], false), last: None, ..good() }, "No Ray Reconstruction: it needs a newer driver"),
@@ -637,6 +642,25 @@ fn the_light_under_skin_is_what_its_draws_added() {
     assert!(skin::guide(SIZE, 5).is_none(), "nobody told of a frame");
     assert!(scatters(Some(0xe070_816c_3b88_9df0)) && !scatters(Some(1)) && !scatters(None));
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+/// With numbers of their own alone, the pass that leaves rays out and those of the light stay as the engine has them.
+#[test]
+fn numbers_of_their_own_change_only_what_draws_them() {
+    let others = [0x03e3_e267_83a5_799b, 0x1171_43a2_78e9_a631, 1];
+    for hash in DRAWS_NUMBERS {
+        assert!(wants_form(Some(hash), false, true) && wants_form(Some(hash), true, false) && !wants_form(Some(hash), false, false), "{hash:x}");
+    }
+    for hash in others {
+        assert!(!wants_form(Some(hash), false, true) && wants_form(Some(hash), true, false) && wants_form(Some(hash), true, true), "{hash:x}");
+    }
+    assert!(!wants_form(None, false, true));
+}
+
+/// Only a run that began without it does without, and only if that is asked for.
+#[test]
+fn it_waits_for_the_next_start_only_if_asked() {
+    assert_eq!([(false, true), (true, true), (false, false), (true, false)].map(|(with, switch)| is_later(with, switch)), [true, false, false, false]);
 }
 
 /// In a process of its own that has ray tracing off, which is settled once: it rests, though it is there and the player wants it.

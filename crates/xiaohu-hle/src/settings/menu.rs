@@ -1186,9 +1186,9 @@ fn press_slider(s: &mut State, at: [f32; 2], now: Instant) -> bool {
             step_slider(s, o, &bar, right);
         }
         SliderHit::Bar(part) => {
-            let stands = bar_pick(s, o);
-            let on_knob = (part - bar.part(bar.at(stands))).abs() <= slider::GRIP;
-            let to = if on_knob { stands } else { bar.pick(bar.under(part)) };
+            let stands = bar_at(s, o, &bar);
+            let on_knob = (part - bar.part(stands)).abs() <= slider::GRIP;
+            let to = bar.pick(if on_knob { stands } else { bar.under(part) });
             let due = Some(now + slider::REST);
             s.menu.slider = Some(Moved { opt: o, to, due, dragged: true, taken_at: Some(part) });
         }
@@ -1238,9 +1238,15 @@ fn times_shown() -> u32 {
 
 /// The bar of the row `o`, if it is a slider.
 fn bar_of(s: &State, o: usize) -> Option<Bar> {
+    bar_on(s, o, crate::console::current() == crate::console::Console::SeriesS)
+}
+
+/// [`bar_of`] under a console's profile, which a render scale's end goes by.
+fn bar_on(s: &State, o: usize, series_s: bool) -> Option<Bar> {
     let def = s.opts[o].def;
     def.slider()?;
-    Bar::of(def, screen_hz())
+    let bar = Bar::of(def, screen_hz())?;
+    Some(if bar.in_percent() { bar.ending_at(scale_end(series_s, output_of(s)).0) } else { bar })
 }
 
 /// The choice the slider `o` stands at: not given yet while it is moved.
@@ -1248,12 +1254,96 @@ fn bar_pick(s: &State, o: usize) -> Pick {
     s.menu.slider.filter(|moved| moved.opt == o).map_or(s.opts[o].wanted, |moved| moved.to)
 }
 
+/// Where the slider `o` stands. A render scale from the environment that is no
+/// choice of the row's (0.7123) is in force and shown until the row is moved.
+fn bar_at(s: &State, o: usize, bar: &Bar) -> At {
+    let moved = s.menu.slider.is_some_and(|moved| moved.opt == o);
+    match &s.opts[o].env {
+        Some((_, part)) if bar.in_percent() && !moved => {
+            xiaohu_game::settings::percent_of(*part).map_or(At::Default, At::Number)
+        }
+        _ => bar.at(bar_pick(s, o)),
+    }
+}
+
+/// The size of the picture that is shown: the one chosen, else the title's own.
+fn output_of(s: &State) -> Option<(u32, u32)> {
+    let row = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
+    row.written().or(row.title).map(super::size_of)
+}
+
+/// The last percent the render scale can go to, and the text that says why it is
+/// not 100. Series S has no room for native size and stops at boot with it
+/// (`series_s_scale`); Ultra Quality is the largest that is known to run there.
+fn scale_end(series_s: bool, output: Option<(u32, u32)>) -> (u32, Option<&'static str>) {
+    const SERIES_S: u32 = 77;
+    let lit = output.map_or(1.0, |(w, h)| xiaohu_core::upscale::lit_scale(w as i32, h as i32, 1.0));
+    let lit = (lit * 100.0 + 1e-6).floor() as u32;
+    if series_s && lit >= SERIES_S {
+        (SERIES_S, Some("menu.scale.series_s"))
+    } else if lit < 100 {
+        (lit, Some("menu.scale.wide"))
+    } else {
+        (100, None)
+    }
+}
+
+/// The render scale as the row shows it: "Quality 67%", "Custom 71%". All of the
+/// width is DLAA under DLSS and plain anti-aliasing under the others.
+fn scale_value(bar: &Bar, at: At, upscaler: Option<&str>) -> String {
+    let Some(n) = bar.number(at) else {
+        return String::new();
+    };
+    let text = bar.pick(At::Number(n)).map_or("", |i| bar.choice(i));
+    let value = match (n, upscaler) {
+        (100, Some("dlss")) => super::percent_words("DLAA", n),
+        (100, Some("fsr" | "xess")) => super::percent_words(xiaohu_core::i18n::text("menu.scale.native_aa"), n),
+        _ if bar.name(n).is_some() => super::percent_words(&super::display_choice(Target::UpscalerScale, text), n),
+        _ => super::display_choice(Target::UpscalerScale, text),
+    };
+    if at == At::Default {
+        format!("{} ({value})", super::title_case_choice(xiaohu_core::i18n::text("menu.value.default")))
+    } else {
+        value
+    }
+}
+
+/// Which upscaler the player named; none: the one that suits the card.
+fn upscaler_named(s: &State) -> Option<&'static str> {
+    let row = s.opts.iter().find(|o| o.def.target == Target::Upscaler)?;
+    let value = row.env.as_ref().map(|e| e.1).or_else(|| row.wanted.map(|i| row.def.choices[i].value))?;
+    row.def.choices.iter().find(|c| c.value == value).map(|c| c.text)
+}
+
+/// What a render scale comes to: the size that is really drawn, and why the bar
+/// ends before 100 where it does.
+fn scale_note(s: &State, o: usize, bar: &Bar, series_s: bool) -> String {
+    let at = bar_at(s, o, bar);
+    let output = output_of(s);
+    let exact = s.opts[o].env.as_ref().filter(|_| s.menu.slider.is_none()).map(|e| e.1);
+    let part = exact.or_else(|| {
+        let pick = bar.pick(At::Number(bar.number(at)?))?;
+        Some(s.opts[o].def.choices[pick].value)
+    });
+    let mut says = Vec::new();
+    if let (Some((w, h)), Some(part)) = (output, part) {
+        let part = super::series_s_part(part, series_s);
+        // (As the layer has it: `xiaohu_gpu::dlss` keeps the part in 32 bits.)
+        let drawn = xiaohu_core::upscale::render_size(w as i32, h as i32, f64::from(part as f32));
+        says.push(xiaohu_core::i18n::format("menu.scale.size", &[&drawn.0, &drawn.1, &w, &h]));
+    }
+    if let (end, Some(why)) = scale_end(series_s, output) {
+        says.push(xiaohu_core::i18n::format(why, &[&end]));
+    }
+    says.join(" ")
+}
+
 /// One step of a key, or of an arrow of the slider's: bigger while it is held or
 /// with Shift. A held key pauses at the stops.
 fn step_slider(s: &mut State, o: usize, bar: &Bar, right: bool) {
     let shift = s.menu.last_vks.iter().any(|vk| matches!(vk, 0x10 | 0xA0 | 0xA1));
     let by = slider::held_step(s.menu.repeats).max(if shift { bar.big_step() } else { 1 });
-    let at = bar.step(bar.at(bar_pick(s, o)), right, by);
+    let at = bar.step(bar_at(s, o, bar), right, by);
     let now = Instant::now();
     if s.menu.repeats > 0
         && bar.is_stop(at)
@@ -4298,14 +4388,24 @@ fn build_menu_view_for_console(s: &State, is_series_s: bool) -> MenuView {
                         amber_dot: pending_restart,
                         pending_tag,
                     }
-                } else if let Some(bar) = bar_of(s, o) {
+                } else if let Some(bar) = bar_on(s, o, is_series_s) {
                     let pick = bar_pick(s, o);
                     let place = |part: f32| (part * f32::from(u16::MAX)).round() as u16;
+                    let native_clamped = series_s_native_clamped_for_opt(opt, is_series_s);
+                    let value = match bar.in_percent() {
+                        true if native_clamped => format!(
+                            "{} -> {}",
+                            scale_value(&bar, bar_at(s, o, &bar), upscaler_named(s)),
+                            super::display_choice(Target::UpscalerScale, "quality")
+                        ),
+                        true => scale_value(&bar, bar_at(s, o, &bar), upscaler_named(s)),
+                        false => slider_value(opt, &bar, pick, times_shown()),
+                    };
                     RowControl::Slider {
-                        value: slider_value(opt, &bar, pick, times_shown()),
+                        value,
                         live,
-                        amber_dot: pending_restart || opt.env.is_some(),
-                        at: place(bar.part(bar.at(pick))),
+                        amber_dot: pending_restart || opt.env.is_some() || native_clamped,
+                        at: place(bar.part(bar_at(s, o, &bar))),
                         marks: bar.marks().into_iter().map(place).collect(),
                     }
                 } else {
@@ -4552,6 +4652,17 @@ fn build_menu_view_for_console(s: &State, is_series_s: bool) -> MenuView {
                 false,
             ),
         }
+    };
+    // Under the render scale the size it comes to stands first.
+    let info_text = match selected_entry {
+        Some(Entry::Opt(o)) if s.menu.note.is_none() => match bar_on(s, o, is_series_s) {
+            Some(bar) if bar.in_percent() => {
+                let note = scale_note(s, o, &bar, is_series_s);
+                if note.is_empty() { info_text } else { format!("{note} {info_text}") }
+            }
+            _ => info_text,
+        },
+        _ => info_text,
     };
 
     let prompt_style = current_prompt_style(s.menu.last_input);
@@ -6770,9 +6881,9 @@ mod swallow_tests {
         assert!(v_uq.rows.iter().any(|r| matches!(
             r,
             MenuRow::Item {
-                control: RowControl::Choice { value, amber_dot, .. },
+                control: RowControl::Slider { value, amber_dot, .. },
                 ..
-            } if value == "Ultra Quality" && !amber_dot
+            } if value == "Ultra Quality 77%" && !amber_dot
         )));
 
         // Native on Series S shows the clamp in both the row value and amber footer with Series X hint.
@@ -6788,7 +6899,7 @@ mod swallow_tests {
         assert!(v_ss.rows.iter().any(|r| matches!(
             r,
             MenuRow::Item {
-                control: RowControl::Choice { value, amber_dot, .. },
+                control: RowControl::Slider { value, amber_dot, .. },
                 ..
             } if value.contains("Native / DLAA") && value.contains("Quality") && *amber_dot
         )));
@@ -6810,10 +6921,159 @@ mod swallow_tests {
         assert!(v_sx.rows.iter().any(|r| matches!(
             r,
             MenuRow::Item {
-                control: RowControl::Choice { value, amber_dot, .. },
+                control: RowControl::Slider { value, amber_dot, .. },
                 ..
-            } if value == "Native / DLAA" && !amber_dot
+            } if value == "Native / DLAA 100%" && !amber_dot
         )));
+    }
+
+    /// The menu with the render scale selected and in view; the row, and the picture's size.
+    fn at_the_scale(size: (u32, u32)) -> (State, usize) {
+        let mut s = sample_state();
+        let o = find_opt(&s, "upscaler_mode").unwrap();
+        s.opts[o].env = None;
+        (s.opts[o].wanted, s.opts[o].running) = (None, None);
+        let res = find_opt(&s, "resolution").unwrap();
+        s.opts[res].env = None;
+        let text = format!("{}x{}", size.0, size.1);
+        s.opts[res].wanted = s.opts[res].def.choices.iter().position(|c| c.text == text);
+        s.opts[res].running = s.opts[res].wanted;
+        assert!(s.opts[res].running.is_some(), "{text}");
+        select(&mut s, o);
+        (s, o)
+    }
+
+    /// What the render scale's row shows, and the line under the list.
+    fn shown_scale(s: &State, o: usize, series_s: bool) -> (String, String) {
+        let label = setting_label(s.opts[o].def);
+        let view = build_menu_view_for_console(s, series_s);
+        let value = view.rows.into_iter().find_map(|row| match row {
+            MenuRow::Item { label: of, control: RowControl::Slider { value, .. }, .. } if of == label => Some(value),
+            _ => None,
+        });
+        (value.expect("the row is in view"), view.info_text)
+    }
+
+    #[test]
+    fn the_render_scale_says_its_name_its_percent_and_the_size_it_draws() {
+        let _guard = crate::settings::test_globals();
+        let _lang_guard = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let (mut s, o) = at_the_scale((2560, 1440));
+        let up = find_opt(&s, "upscaler").unwrap();
+        s.opts[up].env = None;
+        s.opts[up].wanted = None;
+        let pick = |s: &State, text: &str| s.opts[o].def.choices.iter().position(|c| c.text == text);
+
+        // Nobody chose: it stands at what is drawn then, and nothing is asked for.
+        let (value, info) = shown_scale(&s, o, false);
+        assert_eq!(value, "Default (Performance 50%)");
+        assert!(info.starts_with("Draws 1280 x 720 of 2560 x 1440."), "{info}");
+        assert_eq!(s.opts[o].wanted, None);
+
+        for (text, says, size) in [
+            ("quality", "Quality 67%", "1712 x 960"),
+            ("balanced", "Balanced 58%", "1488 x 832"),
+            ("0.71", "Custom 71%", "1824 x 1024"),
+            ("native", "Native / DLAA 100%", "2560 x 1440"),
+        ] {
+            s.opts[o].wanted = pick(&s, text);
+            assert!(s.opts[o].wanted.is_some(), "{text}");
+            let (value, info) = shown_scale(&s, o, false);
+            assert_eq!(value, says);
+            assert!(info.starts_with(&format!("Draws {size} of 2560 x 1440.")), "{text}: {info}");
+        }
+        for (upscaler, says) in [("dlss", "DLAA 100%"), ("fsr", "Native AA 100%"), ("xess", "Native AA 100%")] {
+            s.opts[up].wanted = s.opts[up].def.choices.iter().position(|c| c.text == upscaler);
+            assert_eq!(shown_scale(&s, o, false).0, says);
+        }
+        // A number of the environment's between two percents is in force, and shown as the nearest.
+        s.opts[o].env = Some(("0.7123".to_owned(), 0.7123));
+        assert_eq!(shown_scale(&s, o, false).0, "Custom 71%");
+        super::super::ours(Target::Upscaler, None);
+    }
+
+    #[test]
+    fn the_render_scale_ends_where_the_console_or_the_picture_does_and_says_why() {
+        let _guard = crate::settings::test_globals();
+        let _lang_guard = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        assert_eq!(scale_end(false, None), (100, None));
+        assert_eq!(scale_end(false, Some((3840, 2160))), (100, None));
+        assert_eq!(scale_end(false, Some((5120, 1440))), (80, Some("menu.scale.wide")));
+        assert_eq!(scale_end(true, Some((1920, 1080))), (77, Some("menu.scale.series_s")));
+        assert_eq!(scale_end(true, Some((7680, 2160))), (53, Some("menu.scale.wide")));
+        let (s, o) = at_the_scale((2560, 1440));
+        let end = |series_s| {
+            let bar = bar_on(&s, o, series_s).unwrap();
+            bar.number(bar.under(1.0))
+        };
+        assert_eq!((end(false), end(true)), (Some(100), Some(77)));
+        assert!(shown_scale(&s, o, true).1.contains("Series S ends at 77%"));
+        assert!(!shown_scale(&s, o, false).1.contains("ends at"));
+        // Chosen as Series X, it is held as Series S, and the size says so.
+        let (mut s, o) = at_the_scale((2560, 1440));
+        s.opts[o].wanted = s.opts[o].def.choices.iter().position(|c| c.text == "0.95");
+        let info = shown_scale(&s, o, true).1;
+        assert!(info.starts_with("Draws 1968 x 1104 of 2560 x 1440."), "{info}");
+    }
+
+    /// Every percent chosen in a Series X mode, then a start in a Series S one, then Series X again: no start as Series S is given more
+    /// than it has room for, and the choice is still there afterwards.
+    #[test]
+    fn a_change_of_mode_holds_the_render_scale_and_keeps_the_choice() {
+        let _guard = crate::settings::test_globals();
+        let _lang_guard = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let (mut s, o) = at_the_scale((1920, 1080));
+        let bar = bar_on(&s, o, false).unwrap();
+        for n in 33..=100 {
+            let pick = bar.pick(At::Number(n));
+            (s.opts[o].wanted, s.opts[o].running) = (pick, pick);
+            let asked = s.opts[o].written().expect("a percent");
+            let given = |series_s| super::super::series_s_scale(asked, series_s);
+            assert_eq!(given(false), asked, "{n}");
+            assert!(given(true) <= 0.77, "{n}: {}", given(true));
+            assert!(n > 77 || given(true) == asked, "{n}: {}", given(true));
+            // What the menu says is what is given.
+            for series_s in [false, true] {
+                let (w, h) = xiaohu_core::upscale::render_size(1920, 1080, f64::from(given(series_s) as f32));
+                let info = shown_scale(&s, o, series_s).1;
+                assert!(info.starts_with(&format!("Draws {w} x {h} of 1920 x 1080.")), "{n}: {info}");
+            }
+            assert_eq!(s.opts[o].wanted, pick, "{n}");
+        }
+    }
+
+    /// It is given once the keys are let go, and written as the launcher writes it.
+    #[test]
+    fn keys_move_the_render_scale_and_one_value_is_kept() {
+        let _guard = crate::settings::test_globals();
+        let _lang_guard = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let home = xiaohu_core::test_home::TestHome::new("menu-scale-keys");
+        let (mut s, o) = at_the_scale((2560, 1440));
+        s.path = home.path().join("settings.ini");
+        let text = |s: &State| s.opts[o].wanted.map(|i| s.opts[o].def.choices[i].text);
+        for _ in 0..3 {
+            act_on(&mut s, RIGHT);
+        }
+        assert_eq!(shown_scale(&s, o, false).0, "Custom 53%");
+        assert_eq!((text(&s), s.file.get("upscaler_mode")), (None, None));
+        let_slider_go(&mut s);
+        assert_eq!((text(&s), s.file.get("upscaler_mode")), (Some("0.53"), Some("0.53")));
+        let lines = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(lines.contains("VICTORY_MENU_DLSS=0.53"), "{lines:?}");
+        // Back on a name it is that name again.
+        for _ in 0..3 {
+            act_on(&mut s, LEFT);
+        }
+        let_slider_go(&mut s);
+        assert_eq!((text(&s), s.file.get("upscaler_mode")), (Some("performance"), Some("performance")));
+        let lines = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(lines.contains("VICTORY_MENU_DLSS=performance"), "{lines:?}");
+        give_rested(&mut s);
+        super::super::ours(Target::UpscalerScale, None);
     }
 
     #[test]
@@ -7309,8 +7569,13 @@ mod swallow_tests {
 
     /// The slider's row in the menu as it is shown.
     fn shown_slider(s: &State) -> (String, u16, Vec<u16>) {
+        let cap = &s.opts[find_opt(s, "frame_rate").unwrap()].def;
         let mut sliders = build_menu_view(s).rows.into_iter().filter_map(|row| match row {
-            MenuRow::Item { control: RowControl::Slider { value, at, marks, .. }, .. } => Some((value, at, marks)),
+            MenuRow::Item { label, control: RowControl::Slider { value, at, marks, .. }, .. }
+                if label == setting_label(cap) =>
+            {
+                Some((value, at, marks))
+            }
             _ => None,
         });
         let slider = sliders.next().expect("the slider's row is in view");

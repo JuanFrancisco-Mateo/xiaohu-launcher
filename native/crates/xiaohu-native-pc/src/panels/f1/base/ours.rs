@@ -90,9 +90,20 @@ pub(crate) fn set(row: &str, value: &str) -> Option<Result<(), String>> {
     })
 }
 
+/// The player's choice of the row is taken back, so that it is what it is by itself. Nothing: it is no setting of this program.
+pub(crate) fn clear(row: &str) -> Option<Result<(), String>> {
+    let o = shown(row)?;
+    Some(if o.pick.is_none() { Ok(()) } else { settings::choose(o.def.key, None) })
+}
+
 /// It is a setting of this program and does something.
 pub(crate) fn is(row: &str) -> bool {
     shown(row).is_some()
+}
+
+/// Whether a change of it counts from the next start on. Nothing: it is no setting of this program.
+pub(crate) fn waits(row: &str) -> Option<bool> {
+    shown(row).map(|o| matches!(o.def.when, xiaohu_native_game::settings::When::Start(_)))
 }
 
 /// An environment variable says what it is.

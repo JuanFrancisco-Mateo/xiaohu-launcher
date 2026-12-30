@@ -9,6 +9,7 @@
 #![allow(clippy::all, reason = "Xiaohu Native's sources as they are, so that what is changed there can be brought over")]
 mod advanced;
 pub(crate) mod base;
+mod bench_mods;
 mod bench_run;
 mod extra;
 mod file;
@@ -18,9 +19,12 @@ mod keybinds;
 mod lighting;
 mod look;
 mod menu;
+mod mine;
+mod mods;
 mod neural;
 pub(crate) mod overlay;
 mod picture;
+mod render_scale;
 mod share;
 mod tools;
 
@@ -156,6 +160,11 @@ pub(crate) fn before_settings(path: &Path) {
     base::begin::before_settings(path);
 }
 
+/// Our texts are in the language the player chose. (`path`: `settings.ini`.)
+pub(crate) fn speaks(path: &Path) {
+    i18n::initialize(menu_value(path, "language").as_deref());
+}
+
 /// The menu for the settings in `path` (`settings.ini`), once those are read.
 pub(crate) fn load(path: PathBuf) {
     i18n::initialize(menu_value(&path, "language").as_deref());
@@ -213,7 +222,9 @@ fn renew(s: &mut State) {
         }
         o.classic = is.classic.clone();
         o.title = o.def.choices.iter().find(|c| c.text == is.usual).map(|c| c.value).or_else(|| is.usual.parse().ok());
-        o.env = is.fixed.as_ref().map(|(value, _)| (value.clone(), parse(o.def, value).flatten().map_or(0.0, |i| o.def.choices[i].value)));
+        // (A render scale may be any number there, also one the bar has no place for.)
+        let number = |value: &str| value.parse().ok().filter(|_| render_scale::is(o.def)).unwrap_or(0.0);
+        o.env = is.fixed.as_ref().map(|(value, _)| (value.clone(), parse(o.def, value).flatten().map_or_else(|| number(value), |i| o.def.choices[i].value)));
     }
     fits::refresh_fg_tip(s);
 }
@@ -256,6 +267,12 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    if target == Target::UpscalerScale {
+        let mode = SETTINGS.iter().find(|s| s.target == target).and_then(|s| Some(s.choices[parse(s, text).flatten()?].value));
+        if let Some(part) = mode.or_else(|| text.parse().ok()) {
+            return render_scale::words(part, crate::render::dlss::there());
+        }
     }
     let key = match text {
         "off" | "on" | "unlimited" | "low" | "medium" | "high" | "ultra" | "native" | "quality" | "balanced" | "performance" | "boost" | "full" | "auto"
@@ -316,6 +333,29 @@ fn of_classic(key: &str) -> Option<String> {
     let value = classic.menu(key)?;
     let less = (key == "console" && classic.is_by_mode(key)).then(|| crate::settings::console_instead(value, *CARD.get_or_init(crate::render::card_memory_to_be)));
     Some(less.flatten().unwrap_or(value).to_owned())
+}
+
+/// The switches of the page Mods, as the menu's own file has them. (`settings`: `settings.ini`. Never what Classic has: mods are switched on for this game
+/// here, by the player, or not at all.)
+pub(crate) fn mods_kept(settings: &Path) -> crate::mods::Kept {
+    mods_of(&menu_values(settings))
+}
+
+/// Whether the player has said yes or no to VISE here before.
+pub(crate) fn vise_is_said(settings: &Path) -> bool {
+    menu_values(settings).contains_key(crate::mods::VISE_ROW)
+}
+
+/// Keeps what they say to it at the start, once the menu has been loaded.
+pub(crate) fn keep_vise(on: bool) {
+    if let Some(s) = state().as_mut() {
+        menu::set_value(s, crate::mods::VISE_ROW, Some(if on { "1" } else { "0" }));
+    }
+}
+
+fn mods_of(values: &std::collections::BTreeMap<String, String>) -> crate::mods::Kept {
+    let on = |row: &str| values.get(row).is_some_and(|value| value == "1");
+    crate::mods::Kept { plain: on(crate::mods::PLAIN_ROW), vise: on(crate::mods::VISE_ROW) }
 }
 
 /// Start-time notice when the active settings exceed the card's video memory budget.

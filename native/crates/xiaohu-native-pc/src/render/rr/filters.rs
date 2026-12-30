@@ -6,6 +6,12 @@
 //! * What it keeps of **earlier frames**, and rays of **screen space**: one instruction each, which lies in eight bytes that are written at once.
 //! * **A ray for each pixel**: numbers of its presets, which it reads when it likes. They stay until the game ends.
 //!
+//! That ray for each pixel is up to four times what the engine traces without it. With `XIAOHU_NATIVE_RR_RAYS=half` or `=quarter` ([`thin`]) a kind of surface
+//! that fills the picture gives only some of its points a ray, by the engine's own bound; the points left out are taken care of as those it leaves out
+//! already. Small mirrors keep all. Off by itself.
+//!
+//! With `XIAOHU_NATIVE_RR_KEEP_FILTERS` nothing of all this is done, as if it had been switched on during play: the filters spread a lone bright ray.
+//!
 //! The change is made where the engine ended a frame ([`frame`]). (Classic never puts any of it back.)
 use std::sync::OnceLock;
 
@@ -115,12 +121,46 @@ impl Value {
     }
 }
 
+/// Which part of its points a kind of surface may give a ray where it fills the picture. The engine takes `4 * part * part`, whole, of four steps: none is one
+/// point in four, one is every second.
+fn part(word: &str) -> Option<f32> {
+    match word {
+        "half" => Some(0.55),
+        "quarter" => Some(0.4),
+        _ => None,
+    }
+}
+
+/// Bounds the rays in all presets, or in none of them.
+///
+/// # Safety
+/// The program of this build is mapped at `base` and nothing of it runs yet.
+unsafe fn thin(base: usize, shares: &[usize], part: f32) -> Result<(), String> {
+    let three = |v: f32| [v; 3].map(f32::to_le_bytes).concat();
+    let (all, some) = (three(1.0), three(part));
+    for (i, &rva) in shares.iter().enumerate() {
+        // SAFETY: by contract; the bytes are compared.
+        if let Err(e) = unsafe { xiaohu_native_loader::patch(base + rva, &all, &some) } {
+            for &rva in &shares[..i] {
+                // SAFETY: as above.
+                let _ = unsafe { xiaohu_native_loader::patch(base + rva, &some, &all) };
+            }
+            return Err(format!("+{rva:#x}: {e}"));
+        }
+    }
+    Ok(())
+}
+
 /// Gets it all ready and off, before the engine runs.
 ///
 /// # Safety
 /// The program of this build is mapped at `base` and nothing of it runs yet.
 pub(in crate::render) unsafe fn off(base: usize) {
     NOW.store(STAY, Relaxed);
+    if xiaohu_native_core::switch::on("XIAOHU_NATIVE_RR_KEEP_FILTERS") {
+        tracing::info!("Ray Reconstruction: the engine's reflections stay as they are, with its filters (XIAOHU_NATIVE_RR_KEEP_FILTERS=1)");
+        return;
+    }
     let Some(build) = xiaohu_native_game::identify(crate::title::BUILD) else { return };
     // SAFETY: by contract.
     if let Some(placed) = unsafe { place(base, build) } {
@@ -128,6 +168,14 @@ pub(in crate::render) unsafe fn off(base: usize) {
         NOW.store(OFF, Relaxed);
         if placed.all {
             tracing::info!("Ray Reconstruction: the engine's reflections: no filters, a ray for each pixel as far as its budget goes, none of screen space, nothing of earlier frames");
+            if let Some((word, part)) = xiaohu_native_core::switch::word("XIAOHU_NATIVE_RR_RAYS", &["off", "half", "quarter"]).and_then(|w| Some((w, part(w)?))) {
+                // SAFETY: by contract.
+                match unsafe { thin(base, build.reflection_shares, part) } {
+                    Ok(()) if RAW.load(Relaxed) => tracing::info!("Ray Reconstruction: XIAOHU_NATIVE_RR_RAYS={word} does nothing beside raw reflections, whose programs keep every ray"),
+                    Ok(()) => tracing::info!("Ray Reconstruction: a {word} of the points gets a ray where one kind of mirror fills the picture, small ones keep all (XIAOHU_NATIVE_RR_RAYS={word})"),
+                    Err(e) => tracing::warn!("Ray Reconstruction: as many rays as ever, the engine's bound is another ({e})"),
+                }
+            }
         }
         _ = PLACED.set(placed);
     }
@@ -210,6 +258,26 @@ mod tests {
         assert_eq!(value.load(Relaxed), 0x0505_0501);
     }
 
+    /// In a process of its own that has the switch set: nothing of the program is touched. (There is none at 0.)
+    #[test]
+    fn the_filters_stay_if_asked() {
+        const KEEP: &str = "XIAOHU_NATIVE_RR_KEEP_FILTERS";
+        if std::env::var(KEEP).is_ok_and(|v| v == "1") {
+            // SAFETY: it comes back before it looks at the program.
+            unsafe { off(0) };
+            assert!(now() == STAY && !raw() && PLACED.get().is_none());
+            // (Nor does the end of a frame change that.)
+            frame();
+            assert!(now() == STAY && !raw());
+            return;
+        }
+        let test = concat!(module_path!(), "::the_filters_stay_if_asked");
+        let test = test.split_once("::").unwrap().1;
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test, "--nocapture"]).env(KEEP, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
+    }
+
     /// The engine's writes go elsewhere, and the instruction is otherwise the same.
     #[test]
     fn the_engines_writes_are_aimed_anew() {
@@ -276,6 +344,33 @@ mod tests {
             unsafe { xiaohu_native_loader::swap(*at, raw, engine) }.unwrap();
         }
         assert!(build.raw_reflections.iter().all(|p| read(p.rva, p.expect.len()) == p.expect));
+    }
+
+    /// All presets get the bound, or none where one is not as it should be; and the bounds are the engine's steps that the words say.
+    #[test]
+    fn the_rays_are_bounded_in_all_presets_or_in_none() {
+        use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc};
+        let step = |word: &str| part(word).map(|p| (4.0 * p * p) as u32);
+        assert_eq!([step("quarter"), step("half"), step("off")], [Some(0), Some(1), None]);
+        let shares = xiaohu_native_game::identify(crate::title::BUILD).unwrap().reflection_shares;
+        // SAFETY: a range of our own, which stays.
+        let base = unsafe { VirtualAlloc(None, 0x700_0000, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        for &rva in shares {
+            // SAFETY: within the range; committing it again keeps what is there.
+            assert!(!unsafe { VirtualAlloc(Some((base + rva) as _), 12, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        }
+        let at = |rva: usize| (base + rva) as *mut [f32; 3];
+        // SAFETY: within that memory, all the way down.
+        unsafe {
+            shares.iter().for_each(|&rva| at(rva).write([1.0; 3]));
+            at(*shares.last().unwrap()).write([1.0, 1.0, 0.9]);
+            assert!(thin(base, shares, 0.55).is_err());
+            assert!(shares[..shares.len() - 1].iter().all(|&rva| at(rva).read() == [1.0; 3]));
+            at(*shares.last().unwrap()).write([1.0; 3]);
+            thin(base, shares, 0.55).unwrap();
+            assert!(shares.iter().all(|&rva| at(rva).read() == [0.55; 3]));
+        }
     }
 
     #[test]

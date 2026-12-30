@@ -443,12 +443,13 @@ fn build_opt_spec(
     }
 
     let slider = def.slider().and_then(|bar| {
-        let numbers = || def.choices.iter().filter_map(|c| c.text.parse::<u32>().ok());
-        Some((bar, numbers().next()?, numbers().next_back()?))
+        let numbers = || def.choices.iter().filter_map(|c| bar.number(c.text));
+        Some((bar, numbers().min()?, numbers().max()?))
     });
-    // Of a bar's numbers the listed ones alone; what is no number always.
-    let named = |text: &str| match (slider, text.parse::<u32>()) {
-        (Some((bar, ..)), Ok(n)) => bar.listed.contains(&n),
+    // Of a bar's numbers the listed ones and those with a name alone; what is no
+    // number always.
+    let named = |text: &str| match slider.map(|(bar, ..)| (bar, bar.number(text))) {
+        Some((bar, Some(n))) => bar.listed.contains(&n) || bar.name(n).is_some(),
         _ => true,
     };
     for choice in def.choices.iter().filter(|c| named(c.text)) {
@@ -1157,9 +1158,18 @@ pub fn menu_schema_json() -> String {
         if let Some((bar, from, to)) = s.slider {
             let _ = write!(
                 out,
-                ",\n      \"slider\": {{\"least\": {}, \"most\": {}, \"by_screen\": {}, \"stops\": {:?}, \"big_step\": {}, \"from\": {from}, \"to\": {to}}}",
+                ",\n      \"slider\": {{\"least\": {}, \"most\": {}, \"by_screen\": {}, \"stops\": {:?}, \"big_step\": {}, \"from\": {from}, \"to\": {to}",
                 bar.least, bar.most, bar.by_screen, bar.stops, bar.big_step
             );
+            // A bar in percent: where its default stands, and the ids of the numbers with a name.
+            if let Some(usual) = bar.usual {
+                let _ = write!(out, ", \"usual\": {usual}, \"named\": {{");
+                for (i, (n, name)) in bar.named.iter().enumerate() {
+                    let _ = write!(out, "{}\"{n}\": \"{name}\"", if i > 0 { ", " } else { "" });
+                }
+                out.push('}');
+            }
+            out.push('}');
         }
         out.push_str(",\n      \"values\": [\n");
         for (vi, v) in s.values.iter().enumerate() {
@@ -1358,7 +1368,16 @@ mod tests {
         assert!(json.contains(
             "\"slider\": {\"least\": 30, \"most\": 240, \"by_screen\": true, \"stops\": [30, 60, 120], \"big_step\": 10, \"from\": 10, \"to\": 999}"
         ));
-        assert!(schema.settings.iter().all(|s| s.slider.is_some() == (s.id == "frame_rate")));
+        // The render scale is one in percent, and names its six alone.
+        assert!(json.contains(
+            "\"slider\": {\"least\": 33, \"most\": 100, \"by_screen\": false, \"stops\": [33, 50, 58, 67, 77, 100], \"big_step\": 10, \"from\": 33, \"to\": 100, \"usual\": 50, \"named\": {\"33\": \"ultra performance\", \"50\": \"performance\", \"58\": \"balanced\", \"67\": \"quality\", \"77\": \"ultra quality\", \"100\": \"native\"}}"
+        ));
+        assert!(
+            schema
+                .settings
+                .iter()
+                .all(|s| s.slider.is_some() == matches!(s.id, "frame_rate" | "upscaler_mode"))
+        );
 
         // V-Sync must export as a toggle (default off, restart_needed=true) with XIAOHU_TEARING=0 fallback match.
         let vsync = schema

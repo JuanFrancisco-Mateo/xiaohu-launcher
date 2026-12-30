@@ -13,6 +13,22 @@ pub(crate) fn home() -> Option<PathBuf> {
 /// The start of the names of the logs, and how many are kept. (A start writes up to two, and one more for each time the game starts itself again.)
 const PREFIX: &str = "native-";
 const KEEP: usize = 24;
+/// `XIAOHU_NATIVE_LOGS_MB=<n>`: and no more of them than have so many MB together. (Nobody says so: as many as there are. A log grows by about 65 bytes a frame,
+/// 14 MB in an hour at 60 fps, and has no end: 24 long evenings come to more than a gigabyte.)
+const LOGS_MB: &str = "XIAOHU_NATIVE_LOGS_MB";
+/// So many stay, however large: those of the last starts are what somebody asks for.
+const STAY: usize = 4;
+
+/// How many of the oldest logs go, of so many with these bytes (the oldest first).
+fn too_many(bytes: &[u64], most: Option<u64>) -> usize {
+    let mut goes = bytes.len().saturating_sub(KEEP - 2);
+    if let Some(most) = most {
+        while goes + STAY < bytes.len() && bytes[goes..].iter().sum::<u64>() > most {
+            goes += 1;
+        }
+    }
+    goes
+}
 
 /// The first part of the names of this start's logs, in a folder that is there. The oldest beyond [`KEEP`] go.
 pub(crate) fn logs(home: &Path) -> Option<PathBuf> {
@@ -21,7 +37,9 @@ pub(crate) fn logs(home: &Path) -> Option<PathBuf> {
     let is_log = |name: &str| name.starts_with(PREFIX) && name.ends_with(".log");
     let mut old: Vec<_> = std::fs::read_dir(&folder).ok()?.flatten().filter(|e| e.file_name().to_str().is_some_and(is_log)).map(|e| e.path()).collect();
     old.sort_by_key(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok());
-    for path in &old[..old.len().saturating_sub(KEEP - 2)] {
+    let most = std::env::var(LOGS_MB).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0).map(|mb| mb.saturating_mul(1_000_000));
+    let bytes: Vec<u64> = old.iter().map(|path| std::fs::metadata(path).map_or(0, |m| m.len())).collect();
+    for path in &old[..too_many(&bytes, most)] {
         let _ = std::fs::remove_file(path);
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -195,6 +213,17 @@ mod tests {
         let text = "\u{feff}# nvapi_cvv = off\n[picture]\r\nnvapi_cvv = off\r\nnvapi_cvv = on ; mine\r\nrr_raw =\n";
         assert_eq!(value_in(text, "nvapi_cvv").as_deref(), Some("on"));
         assert_eq!((value_in(text, "rr_raw"), value_in(text, "picture")), (None, None));
+    }
+
+    #[test]
+    fn the_oldest_logs_go_when_all_are_too_large() {
+        // Nobody said how large: by their number alone.
+        assert_eq!([0, 5, KEEP - 2, KEEP + 5].map(|n| too_many(&vec![1 << 40; n], None)), [0, 0, 0, 7]);
+        assert_eq!(too_many(&[50, 40, 30, 20, 10, 5], Some(1000)), 0);
+        assert_eq!(too_many(&[50, 40, 30, 20, 10, 5], Some(105)), 1);
+        // The last ones stay, however large they are, and with few there is nothing to do.
+        assert_eq!(too_many(&[50, 40, 30, 20, 10, 5], Some(1)), 2);
+        assert_eq!((too_many(&[50, 40, 30], Some(1)), too_many(&[], Some(1))), (0, 0));
     }
 
     #[test]

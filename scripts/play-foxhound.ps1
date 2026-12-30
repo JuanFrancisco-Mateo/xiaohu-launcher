@@ -258,6 +258,16 @@ function Resolve-MenuDlssMode([string]$Raw, [string]$Fallback) {
         default { return $Fallback }
     }
 }
+# The part of the width the render scale's slider wrote into VICTORY_MENU_DLSS ("0.71"), as text; '' for a mode by its name and for all else.
+function Resolve-MenuDlssPart([string]$Raw) {
+    $t = "$Raw".Trim()
+    $n = 0.0
+    # (By hand also "71%", as the menus show it.)
+    if ($t -match '^(\d{2})\s*%$') { $t = "0.$($Matches[1])" }
+    if ($t -notmatch '^0?\.\d+$' -or -not [double]::TryParse($t, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return '' }
+    if ($n -lt 0.33 -or $n -ge 1) { return '' }
+    return $n.ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
+}
 # Keeps the script's default VICTORY_REFLEX_BOOST=1 untouched when the player made no explicit
 # Reflex choice, but lets an explicit VICTORY_REFLEX / XIAOHU_REFLEX choice in victory-settings.txt
 # or -More win over the script's default boost (unless VICTORY_REFLEX_BOOST was also set explicitly).
@@ -697,6 +707,9 @@ if ($resByHand) {
     Write-Host "Picture size: $($sizeChosen.Size), as you chose ($($sizeChosen.At)). It stays whatever the mode says; F1, Resolution changes it."
 }
 if ($menu.Contains('VICTORY_MENU_DLSS')) { $Dlss = Resolve-MenuDlssMode $menu['VICTORY_MENU_DLSS'] $Dlss }
+# (A percent of the slider is no mode: the upscaler is on with it, and the game is given the part itself, below.)
+$dlssPart = Resolve-MenuDlssPart $menu['VICTORY_MENU_DLSS']
+if ($dlssPart -and $Dlss -eq 'off') { $Dlss = 'quality' }
 $explicitDlssOff = ($Dlss -eq 'off')
 $timesWanted = $FrameGenX
 # Explicit fresh PLAY_16GB (-Ram16) or 16 GB RAM profile row launch (not an F1 SAVE AND RESTART):
@@ -1639,6 +1652,7 @@ if ($byWindow.Count) { $settings.VICTORY_WINDOW_NAMES = $byWindow -join ' ' }
 $global:XiaohuOwnSize = @{}
 if ($sizeChosen.At -notin $sizeNames) { foreach ($n in $sizeNames) { if ($settings[$n]) { $global:XiaohuOwnSize[$n] = "$($settings[$n])".Trim() } } }
 $settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } elseif ($settings.VICTORY_PC_FSR -eq '1') { if ($Dlss -eq 'off') { $fsrWhenOff } else { $Dlss } } elseif ($gtx16Fsr) { $dlssAsked } else { 'off' }
+if ($dlssPart -and $settings.VICTORY_MENU_DLSS -ne 'off') { $settings.VICTORY_MENU_DLSS = $dlssPart }
 $settings.VICTORY_MENU_FRAMEGEN = if ($isMvfg) {
     if ($FrameGen) { [string]$timesWanted } else { '0' }
 } elseif ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -in '1', '4') {

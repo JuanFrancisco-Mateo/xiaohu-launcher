@@ -93,6 +93,31 @@ impl Short {
     }
 }
 
+/// What Windows counts of this process and nobody here does: its objects for windows and for drawing, of which there are 10,000 of each (then no window and no
+/// font is to be had any more), its handles, and the MiB that are its own and those that lie in the PC's memory. What climbs here from one hour to the next is
+/// lost somewhere, by us or by a driver or an overlay in the game. (Some microseconds.)
+pub(super) fn of_windows(all: &mut Vec<Limit>, counts: &mut Vec<(&'static str, u64)>) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetProcessHandleCount};
+    /// As Windows has it unless somebody changed it.
+    const OBJECTS: u64 = 10_000;
+    // SAFETY: plain questions about this process, with room for the answers; the memory's structure says how large it is.
+    unsafe {
+        let own = GetCurrentProcess();
+        all.push(Limit::new("windows_objects", GetGuiResources(own, GR_USEROBJECTS).into(), 0, OBJECTS));
+        all.push(Limit::new("drawing_objects", GetGuiResources(own, GR_GDIOBJECTS).into(), 0, OBJECTS));
+        let mut handles = 0;
+        if GetProcessHandleCount(own, &mut handles) != 0 {
+            counts.push(("handles", handles.into()));
+        }
+        let mut memory: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        memory.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if K32GetProcessMemoryInfo(own, &mut memory, memory.cb) != 0 {
+            counts.extend([("own_mib", memory.PagefileUsage as u64 >> 20), ("in_memory_mib", memory.WorkingSetSize as u64 >> 20)]);
+        }
+    }
+}
+
 /// Whether a minute has passed since it last said so (the first time: since it was first asked).
 pub(super) fn due(now: Instant) -> bool {
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
@@ -154,6 +179,24 @@ mod tests {
         let mut lately = Lately::default();
         assert!(!lately.frame(began, None) && !lately.frame(began + Duration::from_secs(11), FELT));
         assert!((0..300).all(|n| !lately.frame(began + Duration::from_millis(11_000 + 100 * n), Some(Duration::from_micros(200)))));
+    }
+
+    #[test]
+    fn windows_says_what_this_process_has() {
+        let said = || {
+            let (mut all, mut counts) = (Vec::new(), Vec::new());
+            of_windows(&mut all, &mut counts);
+            assert_eq!(all.iter().map(|l| (l.name, l.of)).collect::<Vec<_>>(), [("windows_objects", 10_000), ("drawing_objects", 10_000)]);
+            assert_eq!(counts.iter().map(|c| c.0).collect::<Vec<_>>(), ["handles", "own_mib", "in_memory_mib"]);
+            assert!(counts.iter().all(|c| c.1 > 0), "{counts:?}");
+            counts[0].1
+        };
+        // Many more than other tests open and close meanwhile.
+        let before = said();
+        let own = std::env::current_exe().unwrap();
+        let held: Vec<_> = (0..2000).map(|_| std::fs::File::open(&own).unwrap()).collect();
+        assert!(said() >= before + 1000);
+        drop(held);
     }
 
     #[test]

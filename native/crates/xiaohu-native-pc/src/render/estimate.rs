@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicU32;
 use xiaohu_native_game::settings::Light;
 
 use super::*;
-use crate::engine::parts::ESTIMATE_SHARED;
+use crate::engine::parts::{ESTIMATE_SHARED, REFLECT_ROOM};
 use crate::render::desc::Pipeline;
 use crate::render::decode::pc_format;
 use crate::render::rays::own_buffer;
@@ -139,6 +139,20 @@ impl Wanted {
             Role::Misses => self.reflections > 0.0,
             Role::MirrorColours | Role::MirrorSky => self.share > 0.0 && self.mirror > 0.0,
         }
+    }
+}
+
+/// How much of the sky a reflection keeps with [`REFLECT_ROOM`]; it is made no brighter than the light around first.
+const SKY_KEPT: f32 = 0.5;
+
+/// What goes over what the engine's program of [`Role::Misses`] leaves for the surfaces of `layer`: the shares of the light around and of the sky, and
+/// whether the points are gathered for it. None: that program is left out, or the sky stays as it is. With `room` ([`REFLECT_ROOM`]) the points are those of
+/// the last resolve, a frame old at most; what one sees through stays without, for its image has places nothing is in.
+fn over_misses(wanted: &Wanted, layer: u32, room: bool) -> Option<([f32; 2], bool)> {
+    match layer {
+        OPAQUE | SEEN_THROUGH if wanted.reflections > 0.0 => Some(([wanted.reflections, 0.0], true)),
+        OPAQUE if room && wanted.share > 0.0 && wanted.neutral == 0.0 => Some(([wanted.share, SKY_KEPT], false)),
+        _ => None,
     }
 }
 
@@ -435,12 +449,10 @@ impl Recorder {
 
     /// The program of [`Role::Misses`] is left out: nearly every ray comes to it, and floors seen at a slant would be white with the sky. With the
     /// estimate for reflections it runs, and the estimate goes over it. (Without, a road's far end that mirrors is black where the screen has
-    /// nothing for it.)
+    /// nothing for it: [`REFLECT_ROOM`] is for that.)
     pub(super) fn misses_nothing(&self, pipe: Pipe) -> bool {
-        match ctx!(self, pipe.values().1, u32) {
-            OPAQUE | SEEN_THROUGH => !Wanted::now().follows(Role::Misses),
-            _ => false,
-        }
+        let layer = ctx!(self, pipe.values().1, u32);
+        layer <= SEEN_THROUGH && over_misses(&Wanted::now(), layer, REFLECT_ROOM.on()).is_none()
     }
 
     /// In place of that program: what its rays reflect is nothing.
@@ -513,7 +525,8 @@ impl Recorder {
     pub(super) unsafe fn follow(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, plan: &Plan, role: Role) {
         const GATHERED: [(Part, [u32; 2], u32); 3] = [(Part::Place, [8, 9], 1), (Part::Gather, [5, 90], 1), (Part::GatherMore, [450, 1], 1)];
         let wanted = Wanted::now();
-        if !wanted.follows(role) || role == Role::Misses && ctx!(self, pipe.values().1, u32) > SEEN_THROUGH {
+        let over = if role == Role::Misses { over_misses(&wanted, ctx!(self, pipe.values().1, u32), REFLECT_ROOM.on()) } else { None };
+        if over.is_none() && (role == Role::Misses || !wanted.follows(role)) {
             return;
         }
         // SAFETY: the caller's.
@@ -555,6 +568,7 @@ impl Recorder {
                     self.run_passes(list, &image, image.slot, [wanted.share, most], size, &[(Part::Air, groups, deep)]);
                 }
                 _ => {
+                    let Some((shares, gathers)) = over else { return };
                     // (Its picture is half the scene's.)
                     let twice = |s: &Seen| s.shows_depth(true) && (0..2).all(|i| s.size()[i].abs_diff(2 * size[i]) <= 1);
                     let depth = match self.seen(1, &roots, DEPTH_OF_MISSES).filter(&twice) {
@@ -564,9 +578,9 @@ impl Recorder {
                     match depth {
                         Some(depth) => {
                             let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Reflect, groups, 1)];
-                            self.run_passes(list, &image, depth.slot, [wanted.reflections, 0.0], depth.size(), &parts);
+                            self.run_passes(list, &image, depth.slot, shares, depth.size(), &parts[if gathers { 0 } else { 3 }..]);
                         }
-                        None => self.run_passes(list, &image, image.slot, [wanted.reflections, 0.0], size, &[(Part::Bound, groups, 1)]),
+                        None => self.run_passes(list, &image, image.slot, shares, size, &[(Part::Bound, groups, 1)]),
                     }
                 }
             }
@@ -682,5 +696,29 @@ impl Recorder {
         self.forget_state(0);
         self.say_once(Role::MirrorSky, [to.title.width as u32, to.title.height], wanted.share * wanted.mirror);
         true
+    }
+}
+
+#[cfg(test)]
+mod over {
+    use super::*;
+
+    #[test]
+    fn what_rays_without_a_hit_reflect() {
+        let usual = Wanted { share: 0.8, neutral: 0.0, reflections: 0.0, air: 1.0, mirror: 1.0 };
+        // Without the switch and the setting: nothing, for whatever surface.
+        assert!((0..4).all(|layer| over_misses(&usual, layer, false).is_none()));
+        // With the switch the light around on what is opaque alone, from points that are there already.
+        assert_eq!(over_misses(&usual, OPAQUE, true), Some(([0.8, SKY_KEPT], false)));
+        assert!((1..4).all(|layer| over_misses(&usual, layer, true).is_none()));
+        // Nobody gathers points then.
+        assert_eq!(over_misses(&Wanted { share: 0.0, ..usual }, OPAQUE, true), None);
+        assert_eq!(over_misses(&Wanted { neutral: 0.3, ..usual }, OPAQUE, true), None);
+        // The player's setting goes first, and is what it was. Water keeps its sky.
+        let set = Wanted { reflections: 1.0, ..usual };
+        for room in [false, true] {
+            assert!([OPAQUE, SEEN_THROUGH].iter().all(|&layer| over_misses(&set, layer, room) == Some(([1.0, 0.0], true))));
+            assert_eq!(over_misses(&set, 2, room), None);
+        }
     }
 }

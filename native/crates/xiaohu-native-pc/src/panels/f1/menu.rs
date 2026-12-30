@@ -38,9 +38,9 @@ pub fn from_pad(pad: bool) {
     }
 }
 
-/// Whether a box in the menu takes text: the search.
+/// Whether a box in the menu takes text: the search, or the name of a profile.
 pub fn takes_text() -> bool {
-    state().as_ref().is_some_and(|s| s.menu.open && super::look::searching(s))
+    state().as_ref().is_some_and(|s| s.menu.open && (super::look::searching(s) || super::look::studio::types(s)))
 }
 
 /// Words the player's input method has finished, for that box.
@@ -138,11 +138,11 @@ pub(super) struct Menu {
     /// `expert_mode`).
     position_read: bool,
     /// Raw keyboard virtual keys from the current poll (for targeted close swallow).
-    last_vks: Vec<u8>,
+    pub(super) last_vks: Vec<u8>,
     /// The direction repeating and when it repeats next.
-    repeat: Option<(u32, Instant)>,
+    pub(super) repeat: Option<(u32, Instant)>,
     /// How many times the held direction has repeated (a long hold steps further).
-    repeats: u32,
+    pub(super) repeats: u32,
     /// Closed, and the title ignores everything held at close until released (bounded by `SWALLOW_MAX`).
     swallow: Option<Swallow>,
     /// A line for the next panel (a confirmation or refused change).
@@ -178,7 +178,7 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
 
 /// Reads the menu's own file, if that is not done. One that cannot be read just now is not written over: what is chosen meanwhile is put to what stands
 /// in it as soon as it can be.
-fn read_values(s: &mut State) {
+pub(super) fn read_values(s: &mut State) {
     if s.menu.values.is_some() && !s.menu.unread {
         return;
     }
@@ -489,12 +489,15 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         mouse::clear_menu_clicks();
         return true;
     }
-    // The settings import's file dialog ran on a thread of its own: take its
+    // The file dialog (the settings' import, a mod to add) ran on a thread of its own: take its
     // result, and give the title and the menu nothing while it is open.
     // Each return below that gives the menu nothing also drops the clicks
     // queued for it: kept, they would fire on their own once input is back.
-    if let Some(result) = share::take_picked() {
-        let note = share::finish_pick(s, result);
+    if let Some((wants, result)) = share::take_picked() {
+        let note = match wants {
+            share::Wants::Settings => share::finish_pick(s, result),
+            share::Wants::Mod => super::mods::finish_pick(s, result),
+        };
         s.menu.note = Some(note);
         s.menu.held = held;
         s.menu.dialog_release = Some((now, now + DIALOG_RELEASE));
@@ -746,6 +749,12 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         _ => {}
     }
+    // The render scale's bar gives its value once the keys that move it are let go.
+    if super::render_scale::rested(s, held & (LEFT | RIGHT) != 0, now) {
+        // (A step of its own for Undo, not one with the next change.)
+        super::look::studio::remember(s);
+        show(s);
+    }
     if act != 0 {
         // Up or down held long steps several rows a repeat, so a long list is crossed
         // in a few seconds whatever the frame rate (anth_iv, 12-17).
@@ -796,6 +805,8 @@ pub fn close_broken() {
 }
 
 pub(super) fn close(s: &mut State) {
+    // (What the render scale's bar was moved to is meant.)
+    super::render_scale::give(s);
     s.menu.open = false;
     s.menu.look.shortcut = None;
     s.menu.look.choosing = None;

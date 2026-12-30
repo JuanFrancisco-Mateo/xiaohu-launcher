@@ -350,6 +350,17 @@ impl State {
         done
     }
 
+    /// Whether it failed for want of memory ([`generate::no_memory`]). What there is for generated pictures goes until it is tried again: the card needs it.
+    /// (Lists on their way and frames that wait have theirs.)
+    fn no_memory(&mut self, why: &str) -> bool {
+        let is = generate::no_memory(why);
+        if is {
+            self.generated.lets_go();
+            self.lets_go_lists();
+        }
+        is
+    }
+
     /// Makes the pictures between the last frame and this one, and begins to show them. `false`: the frame is shown as it is. `plain`: it has to be.
     pub(super) fn generates(&mut self, of: &Engines, plain: bool) -> Result<bool, String> {
         let each = self.each();
@@ -364,7 +375,14 @@ impl State {
         if earlier.is_none() && let Some(Some(even)) = &mut self.generated.even {
             even.anew();
         }
-        let Some((inputs, view)) = generate::take().filter(|_| !plain).and_then(|i| i.view.map(|view| (i, view))) else { return Ok(false) };
+        let taken = generate::take();
+        if generate::waits_for_memory() {
+            if self.generated.lets_go() {
+                self.lets_go_lists();
+            }
+            return Ok(false);
+        }
+        let Some((inputs, view)) = taken.filter(|_| !plain).and_then(|i| i.view.map(|view| (i, view))) else { return Ok(false) };
         let by = self.generated.by.unwrap_or(Generator::Dlss);
         if by == Generator::Mvfg && !mvfg::ready(&self.device) {
             mvfg::waits();
@@ -387,7 +405,9 @@ impl State {
         let pictures = match self.pictures(of, each) {
             Ok(pictures) => pictures,
             Err(why) => {
-                generate::give_up(by, why);
+                if !self.no_memory(&why) {
+                    generate::give_up(by, why);
+                }
                 return Ok(false);
             }
         };
@@ -508,12 +528,19 @@ impl State {
         g.worked = worked;
         match feature {
             Ok(feature) => g.feature = Some(feature),
+            // (It is tried again: see below.)
+            Err(why) if generate::is_for_memory(&why) => {}
             Err(_) => g.refused = Some(made_for),
         }
         generate::refused(g.refused == Some(made_for));
         let frame = Arc::new(Frame { pictures, made: self.air.n, canvas: of.canvas, bright: of.bright, over_bright: of.over.is_some_and(|o| o.2), moved, panes: of.panes.to_vec() });
         if let Err(why) = done {
             ends_if_gone(&self.device, &format!("a generated frame: {why}"));
+            if self.no_memory(&why) {
+                self.turn(frame, 0);
+                return Ok(true);
+            }
+            let g = &mut self.generated;
             if field.is_some() {
                 // (It may be what DLSS does not take: the next goes without.)
                 self.warp.refuses(of.size);

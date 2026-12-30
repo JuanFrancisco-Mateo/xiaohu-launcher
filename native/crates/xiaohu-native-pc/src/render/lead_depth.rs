@@ -36,6 +36,14 @@ const HELD: f64 = 0.3;
 /// What is added where it stood goes by so much with each frame that is well, and is never more than this.
 const GOES: f64 = 0.015;
 const FLOOR: f64 = 8.0;
+/// `XIAOHU_NATIVE_LEAD_LEAN=1`: for so long the card may stand in a frame, on average. What lies in front of it goes up by a part of what it stood
+/// beyond that, of so much at the most (a hitch says little), and down by a part of what it stood less; as far below the pause between two frames'
+/// lists as this, and never below the last.
+const STANDS: f64 = 0.05;
+const FOLLOWS: f64 = 0.5;
+const STOOD_MOST: f64 = 3.0;
+const BELOW: f64 = -6.0;
+const LEAN_LEAST: f64 = 3.0;
 /// The lead goes to where it is to be by no more than this in a frame.
 const UP: f64 = 1.0;
 const DOWN: f64 = 0.25;
@@ -150,6 +158,8 @@ struct Depth {
     hitches: u32,
     /// A limit of the frame rate has the card stand: no tick waits on top of that, and nothing is added for it.
     limited: bool,
+    /// [`lean`], and no pictures of ours: the depth follows what the card was seen to stand.
+    lean: bool,
 }
 
 static DEPTH: Mutex<Depth> = Mutex::new(Depth::new());
@@ -188,6 +198,18 @@ fn chosen() -> (bool, bool) {
             );
         }
         (by_word, by_own)
+    })
+}
+
+/// `XIAOHU_NATIVE_LEAD_LEAN=1` (off by itself): no more in front of the card than it is seen to need, for less input delay.
+fn lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_LEAD_LEAN");
+        if on {
+            tracing::info!("lead: lean, the card may stand {STANDS} ms a frame for ticks that begin later (XIAOHU_NATIVE_LEAD_LEAN)");
+        }
+        on
     })
 }
 
@@ -250,6 +272,7 @@ impl Depth {
             unheld: 0,
             hitches: 0,
             limited: false,
+            lean: false,
         }
     }
 
@@ -404,16 +427,23 @@ impl Depth {
             nears(&mut self.span, ms(last.saturating_duration_since(first)).min(FARTHEST), 0.1);
         }
         self.uneven = if self.ways.n >= 8 { (self.ways.of_hundred(90) - self.ways.of_hundred(50)).clamp(0.0, 8.0) } else { 0.0 };
+        if !self.lean {
+            self.floor = self.floor.max(0.0);
+        }
         let mut more = None;
         if f.held < HELD {
             // (A tick that nobody held began as soon as it could: the processor is what is slow.)
             self.unheld = self.unheld.saturating_add(1);
             if self.unheld >= 60 {
-                self.floor = (self.floor - 0.1).max(0.0);
+                self.floor = (self.floor - 0.1).max(self.floor.min(0.0));
             }
         } else if self.seen >= FIRST && !self.limited {
             self.unheld = 0;
-            let new = self.changed.is_none_or(|at| f.began >= at);
+            if self.lean {
+                self.floor = (self.floor + FOLLOWS * (stood.min(STOOD_MOST) - STANDS)).clamp(BELOW, FLOOR);
+                COUNTS[6].fetch_add((stood > STANDS).into(), Relaxed);
+            }
+            let new = !self.lean && self.changed.is_none_or(|at| f.began >= at);
             if new && stood >= STOOD {
                 let again = self.stand.is_some_and(|before| f.n.saturating_sub(before) <= 16);
                 let by = if again { stood.clamp(0.8, 4.0) } else { (0.5 * stood).clamp(0.4, 2.0) };
@@ -421,13 +451,14 @@ impl Depth {
                 self.adds(by, now);
             } else if new && margin < NEARLY {
                 self.adds((0.25 * (NEARLY - margin)).clamp(0.05, 0.4), now);
-            } else if stood < STOOD && margin >= NEARLY {
+            } else if !self.lean && stood < STOOD && margin >= NEARLY {
                 self.floor = (self.floor - GOES).max(0.0);
             }
         }
         let pause = (self.period - self.span).max(0.0) + CUSHION + 0.5 * self.uneven;
         let tail = (SHARE * self.period + 0.6 * self.uneven + 0.5 * self.pictures).max(LEAST);
-        self.depth = (pause.max(tail) + self.floor).min(self.cap * self.period);
+        let deep = if self.lean { (pause + self.floor).max(LEAN_LEAST) } else { pause.max(tail) + self.floor };
+        self.depth = deep.min(self.cap * self.period);
         let to = (self.way + self.depth).min(FARTHEST);
         self.lead = match more {
             _ if self.seen < FIRST => to,
@@ -607,10 +638,12 @@ pub(super) fn ended() {
 pub(super) fn waits(frame: u64) {
     let began = Instant::now();
     // (Asked before the lock: those have locks of their own.)
-    let (frames, refresh) = (super::frames::most(), super::refresh::interval() > 0 && super::generate::to_a_frame() == 0);
+    let generated = super::generate::to_a_frame() > 0;
+    let (frames, refresh, lean) = (super::frames::most(), super::refresh::interval() > 0 && !generated, lean() && !generated);
     let most = {
         let mut d = depth();
         d.limited = refresh || binds(frames, d.period, d.limited);
+        d.lean = lean;
         d.most()
     };
     if most.is_zero() {
@@ -889,6 +922,70 @@ mod tests {
         }
         let each = (card - from) / 200.0;
         assert!(each < 19.3 && stood / 200.0 < 0.15 && d.pictures == 0.0 && d.lead < 45.0, "{each} ms a frame, stood {}, lead {}", stood / 200.0, d.lead);
+    }
+
+    /// 900 frames of 19 ms whose lists come late now and then: how long one takes, and from its tick to its end on the card.
+    fn uneven_frames(lean: bool) -> (f64, f64) {
+        let start = Instant::now();
+        let at = |ms: f64| start + time(ms);
+        let mut d = Depth { lean, ..Depth::new() };
+        let (mut tick, mut card, mut batch, mut from, mut age) = (0.0f64, 0.0f64, 0u64, 0.0, 0.0);
+        let mut coming: Vec<(f64, u8, u64)> = Vec::new();
+        for f in 1..=900u64 {
+            let came = tick;
+            let most = ms(d.most());
+            loop {
+                coming.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                let past = coming.partition_point(|e| e.0 <= tick);
+                for (t, what, n) in coming.drain(..past) {
+                    match what {
+                        0 => d.sent(What::Batch(n), at(t)),
+                        1 => _ = d.done(What::Batch(n), at(t)),
+                        _ => _ = d.whole(n),
+                    }
+                }
+                let left = ms(d.left(f, at(tick))).min((came + most - tick).max(0.0));
+                if left <= 0.1 {
+                    break;
+                }
+                tick += left.min(0.5);
+            }
+            d.frames.push_back(begun(f, at(tick), tick - came));
+            let late = if f % 25 == 0 { 6.0 } else if f % 10 == 0 { 3.0 } else { 0.0 };
+            for (after, takes) in [(5.0, 6.0), (9.0 + late * 0.5, 6.5), (13.0 + late, 6.5)] {
+                batch += 1;
+                let sent = tick + after;
+                card = card.max(sent) + takes;
+                coming.extend([(sent, 0, batch), (card, 1, batch)]);
+            }
+            coming.push((tick + 13.0 + late + 0.01, 2, f));
+            if f == 300 {
+                from = card;
+            } else if f > 300 {
+                age += card - tick;
+            }
+            tick += 12.0;
+        }
+        ((card - from) / 600.0, age / 600.0)
+    }
+
+    #[test]
+    fn a_lean_lead_sees_the_player_sooner_and_costs_hardly_anything() {
+        let ((frame, age), (lean_frame, lean_age)) = (uneven_frames(false), uneven_frames(true));
+        assert!(lean_frame < frame + 0.15 && lean_age < age - 0.5, "{frame} ms a frame and {age} from tick to end; lean {lean_frame} and {lean_age}");
+    }
+
+    /// What the lean rule took away below the pause is not kept by the other one, and a slow processor does not bring it back.
+    #[test]
+    fn a_floor_below_nought_is_the_lean_rules_alone() {
+        let now = Instant::now();
+        let f = begun(1, now, 0.0);
+        let mut d = Depth { lean: true, floor: -2.0, unheld: 100, seen: FIRST, period: 16.0, ..Depth::new() };
+        d.learns(&f, now, 0.0, 5.0);
+        assert_eq!(d.floor, -2.0);
+        d.lean = false;
+        d.learns(&f, now, 0.0, 5.0);
+        assert_eq!(d.floor, 0.0);
     }
 
     #[test]

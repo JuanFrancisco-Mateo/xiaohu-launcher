@@ -54,6 +54,30 @@ try {
     $said = @(foreach ($v in $null, '', 'classic', 'native', ' "Native" ', '1', 'nativ') { Get-EngineToStart @{ XIAOHU_ENGINE = $v } $repo }) -join ','
     Test-That ($said -eq 'classic,classic,classic,native,native,classic,classic' -and (Get-EngineToStart $null $repo) -eq 'classic') "Classic unless the line says native ($said)"
 
+    # ---- Nobody has chosen ----
+    $r4 = 'NVIDIA GeForce RTX 4070'
+    $by = @(foreach ($c in @($r4, $null, $false), @('NVIDIA GeForce RTX 2060', $null, $false), @($r4, @{ Key = 'pc_small_card' }, $false), @($r4, $null, $true), @('NVIDIA GeForce GTX 1660 Ti', $null, $false), @('NVIDIA GeForce GTX 1080', $null, $false),
+            @('Intel(R) Arc(TM) B580 Graphics', $null, $false), @('', $null, $false)) { Get-EngineByItself @c }) -join ','
+    Test-That ($by -eq 'native,native,classic,classic,classic,classic,classic,classic') "nobody chose: Native on an RTX card that can run it, Classic after a way back and on all else ($by)"
+    $rad = @(foreach ($on in $false, $true) { $NativeFirstOnRadeon = $on; foreach ($c in 'AMD Radeon RX 6700 XT', 'AMD Radeon RX 580') { Get-EngineByItself $c } }) -join ','
+    $NativeFirstOnRadeon = $false
+    Test-That ($rad -eq 'classic,classic,native,classic' -and [regex]::Matches($text, '(?m)^\$NativeFirstOnRadeon = \$false$').Count -eq 1) "a Radeon has Classic by itself, and one line changes that ($rad)"
+    $keeps = @(foreach ($v in $null, '', 'classic', 'native') { "$(Get-EngineNoted @{ XIAOHU_ENGINE = $v })/$(Get-EngineToStart @{ XIAOHU_ENGINE = $v } $repo 'native')/$(Get-EngineToStart @{ XIAOHU_ENGINE = $v } $repo)" }) -join ' '
+    Test-That ($keeps -eq '/native/classic /native/classic classic/classic/classic native/native/native') "a choice that is written down stays, and other starters have Classic without one ($keeps)"
+    Test-That ((Get-EngineToStart @{} (Join-Path $root 'no-native') 'native') -eq 'classic') 'without its program Classic starts there too'
+    # Classic's saves, and Native for the first time without having been chosen: asked once, and nothing of Classic's is touched.
+    $fp = Get-NativePlace @{} $repo
+    $saveAt = "$($fp.ClassicData)\7952987A\saves\u1\scid\slot1"
+    $none = Get-NativeFirstMeeting @{} $fp
+    Put "$saveAt\x"
+    $wasTree = Get-TreeText $fp.ClassicData
+    $meets = @((Get-NativeFirstMeeting @{} $fp), (Get-NativeFirstMeeting @{ XIAOHU_ENGINE = 'native' } $fp), (Get-NativeFirstMeeting @{ XIAOHU_ENGINE = 'classic' } $fp))
+    Put "$($fp.Title)\saves\u1\scid\slot1\x"
+    $meets += Get-NativeFirstMeeting @{} $fp
+    $same = $wasTree -ceq (Get-TreeText $fp.ClassicData)
+    [IO.Directory]::Delete((Join-Path $fp.Title 'saves'), $true); [IO.Directory]::Delete("$($fp.ClassicData)\7952987A", $true)
+    Test-That (-not $none -and ($meets -join ',') -eq 'copy,,,kept' -and $same) "with saves in Classic the first Native start by itself is asked for, also where Native has older ones ($none, $($meets -join ','))"
+
     # ---- Folders ----
     $place = Get-NativePlace @{} $repo
     Test-That (-not $place.Trouble -and $place.Data -eq "$appHome\data-native" -and $place.Cache -eq "$appHome\cache-native" -and $place.Logs -eq "$appHome\data-native\logs" -and $place.ClassicData -eq "$appHome\data") "its own folders beside Classic's ($($place.Data); $($place.Trouble))"
@@ -526,7 +550,12 @@ public static class XiaohuCloudTest {
     Test-That ($said -ceq '1/0/1024 1/0/1024 0/7168/5120') "made again, it is of the new driver ($said)"
     [void](& $ready $after); Put "$in\xiaohu_native.dll" 'another'
     $said = @((& $ready), (& $ready $after)) -join ' '; Put "$in\prepared.txt" 'cc 10 70 70'; $said += " $(& $ready) $(& $ready $after)"
-    Test-That ($said -ceq '0/7168/5120 0/7168/5120 1/0/1024 1/0/1024') "so with another build, for the page too ($said)"
+    Test-That ($said -ceq '0/0/1024 0/0/1024 1/0/1024 1/0/1024') "another build looks through what is there and asks for no more room than a start does, for the page too ($said)"
+    # Another build and another driver: the driver decides. And a cache somebody emptied is made again, whatever the build.
+    Put "$in\xiaohu_native.dll" 'a third'; $said = @((& $ready $after), (& $ready $before)) -join ' '
+    foreach ($f in 'list', 'bin') { Put "$($place.Cache)\pipelines\pc\pipelines.$f" ('x' * 64) }; $said += " $(& $ready $after)"
+    foreach ($f in 'list', 'bin') { Put "$($place.Cache)\pipelines\pc\pipelines.$f" ('x' * 65) }
+    Test-That ($said -ceq '0/0/1024 0/7168/5120 0/7168/5120') "with another driver, or without what was made, all the room is asked for ($said)"
     # The first setup of all, and the driver changed before the second start.
     [IO.File]::Delete("$in\prepared.seen"); [IO.File]::Delete("$in\prepared.txt")
     $said = "$(& $ready $before)"; Put "$in\prepared.txt" 'dd 10 70 70'; $said += " $(& $ready $after)"
@@ -535,6 +564,10 @@ public static class XiaohuCloudTest {
     $q = Get-NativeRoom $exe $place $pcNow @{ $d = 50000 } $root
     $pcNow.Cards[0].Driver = '32.0.16.3000'; $q2 = Get-NativeRoom $exe $place $pcNow @{ $d = 8000 } $root
     Test-That (-not $q.Short -and $q.Setup.Pipelines -and -not $q2.Setup.Pipelines -and $q2.Short.NeedMB -eq 12288) "the look before a start asks with the card's driver ($($q2.Short.NeedMB) MB)"
+    # An update of Xiaohu on a nearly full drive: who played until then still does.
+    $pcNow.Cards[0].Driver = '32.0.16.2147'; [void](Get-NativeRoom $exe $place $pcNow @{ $d = 8000 } $root); Put "$in\xiaohu_native.dll" 'the next one'
+    $q3 = Get-NativeRoom $exe $place $pcNow @{ $d = 2000 } $root
+    Test-That (-not $q3.Short -and $q3.Setup.Look -and -not $q3.Setup.Pipelines) 'after an update 2 GB are enough to start'
     Put "$in\prepared.seen" "junk"; $said = & $ready $before
     Test-That ($said -ceq '1/0/1024') "a broken look is no reason to make anything again ($said)"
     [IO.File]::Delete("$in\prepared.seen")
@@ -551,6 +584,9 @@ public static class XiaohuCloudTest {
 
     $said = @((& $see @{ GameAny = $true; SinceStart = 600; LogQuiet = 20 }), (& $see @{ GameAny = $true; SinceStart = 600; CpuQuiet = 5 }), (& $see @{ GameAny = $true; SinceStart = 1300; CpuQuiet = 5 }), (& $see @{ GameAny = $true; SinceStart = 600; LogQuiet = 130; CpuQuiet = 70 })) -join ' '
     Test-That ($said -ceq 'starting starting failed failed') "while it works it is waited for ($said)"
+    $said = @((& $see @{ StarterAlive = $true; SinceStart = 2000; StarterQuiet = 899 }), (& $see @{ StarterAlive = $true; SinceStart = 2000; StarterQuiet = 900 }), (& $see @{ Seen = $true; Idle = 30; GameLeft = $true }), (& $see @{ Seen = $true; Stable = $true; Idle = 179; GameLeft = $true }),
+        (& $see @{ Seen = $true; Idle = 180; GameLeft = $true }), (& $see @{ Seen = $true; Idle = 30; GameLeft = $true; Reason = 'the card is gone' })) -join ' '
+    Test-That ($said -ceq 'starting failed grace grace+ ended failed') "a starter that is silent for long has failed, and a question before the game is not its end ($said)"
     $t0 = [datetime]'2026-12-28T12:00:00'
     $a = Add-NativeAwake 10 $t0 $t0.AddSeconds(0.5); $b = Add-NativeAwake 10 $t0 $t0.AddHours(8); $c = Add-NativeAwake 10 $t0 $t0.AddHours(-1)
     Test-That ($a -eq 10.5 -and $b -eq 15 -and $c -eq 10) "a night asleep is no slow start ($a $b $c)"
@@ -720,6 +756,7 @@ public static class XiaohuCloudTest {
         Test-That ($lost.Count -eq 0) "every word of the line is a row of the table ($($lost -join ', '))"
     }
     Test-That ((Test-NativeModeCut '1' 8151) -and -not (Test-NativeModeCut '3' 8151) -and -not (Test-NativeModeCut '1' 12000) -and -not (Test-NativeModeCut '1' 0)) 'the player is told only where he gets less than he chose'
+    Test-That ((Test-NativeFgCut '3' 8151) -and (Test-NativeFgCut '7' 6144) -and (Test-NativeFgCut '1' 8151) -and -not (Test-NativeFgCut '2' 8151) -and -not (Test-NativeFgCut '16' 8151) -and -not (Test-NativeFgCut '3' 12282) -and -not (Test-NativeFgCut '3' 0) -and -not (Test-NativeFgCut '3' 8176 $true)) 'and that a small card starts without the generated frames the mode names'
 
     # Who has chosen the upscaler's quality before the page: Native's menu, the file of the lines, Classic's menu.
     $kp = @{ Title = (Join-Path $root 'kept\title'); ClassicIni = (Join-Path $root 'kept\classic.ini') }
@@ -729,6 +766,16 @@ public static class XiaohuCloudTest {
     Put "$($kp.Title)\settings.ini" "upscaler_mode = default`r`n"; $said += Get-NativeKeptScale @{} $kp
     Put $kp.ClassicIni "upscaler_mode = default`r`n"; $said += "[$(Get-NativeKeptScale @{} $kp)]"
     Test-That (($said -join ' ') -ceq '[] quality 0.6 quality balanced quality []') "what the player chose by name before the page is known ($($said -join ' '))"
+
+    # What holds the game's own frames under 60 at the next start, whatever the card can do: screen, frame generation, a limit of the player's.
+    $up = @{ Title = (Join-Path $root 'under\title'); ClassicIni = (Join-Path $root 'under\classic.ini') }
+    $under = { param($mode, $hz, $mb = 12282, $menu = @{}) $u = Get-NativeUnderSixty $mode $hz $mb $menu $up; if ($u) { "$($u.By):$($u.Hz)/$($u.Times)=$($u.Fps)" } else { '-' } }
+    $said = @((& $under '3' 60), (& $under '1' 59), (& $under '9' 75), (& $under '3' 100), (& $under '3' 119), (& $under '3' 144), (& $under '2' 60), (& $under '16' 60), (& $under '5' 60), (& $under '3' 0), (& $under '3' 60 8151)) -join ' '
+    Test-That ($said -ceq 'screen:60/2=30 screen:60/2=30 screen:75/2=37 screen:100/2=50 - - - - - - -') "frame generation 2x leaves half the screen's rate, and a mode or a card without it all ($said)"
+    $said = @((& $under '3' 144 12282 @{ VICTORY_MENU_FRAMEGEN = '4' }), (& $under '3' 60 8151 @{ XIAOHU_FRAME_GENERATION = '2x' }), (& $under '3' 60 12282 @{ VICTORY_MENU_FRAMEGEN = '0' }), (& $under '3' 60 12282 @{ XIAOHU_UPSCALER = 'off' }), (& $under '3' 60 12282 @{ VICTORY_FRAMEGEN = '1' }),
+        (& $under '2' 240 12282 @{ VICTORY_MENU_FPS = '30' }), (& $under '3' 60 12282 @{ VICTORY_MENU_FPS = '60' }), (& $under '3' 60 12282 @{ XIAOHU_FRAME_RATE = 'uncapped' })) -join ' '
+    Put "$($up.Title)\settings.ini" "frame_generation = off`r`n"; $said += " $(& $under '3' 60)"; Put "$($up.Title)\settings.ini" "frame_rate = 45`r`n"; $said += " $(& $under '3' 60 12282 @{ VICTORY_MENU_FPS = '60' })"
+    Test-That ($said -ceq 'screen:144/4=36 screen:60/2=30 - - - cap:240/0=30 - - - cap:60/0=45') "what the player chose goes before the mode, Native's own menu first ($said)"
 
     # So the size of the picture, by all its names.
     $kp = @{ Title = (Join-Path $root 'kept2\title'); ClassicIni = (Join-Path $root 'kept2\classic.ini') }
@@ -805,6 +852,9 @@ public static class XiaohuCloudTest {
     Put "$gd\data\far\one.rpf"; [IO.File]::SetAttributes("$gd\data\far\one.rpf", [IO.FileAttributes]::Offline); $c = Get-NativeGameFiles $gd
     $d2 = Get-NativeGameFiles (Join-Path $root 'nowhere')
     Test-That ("$($a.State) $($a.Name) $($b.State) $($c.State) $($c.Name) $($d2.State)" -ceq 'incomplete shaders.rpf ok cloud one.rpf missing') "files that are missing, or only in the cloud, are seen ($($a.State) $($b.State) $($c.State) $($d2.State))"
+    Put (Join-Path $root 'cpu\none.ps1') 'exit 3'; Put (Join-Path $root 'cpu\hangs.ps1') 'Start-Sleep -Seconds 60'
+    $clock = [Diagnostics.Stopwatch]::StartNew(); $said = "$(Get-NativeCpuAnswer (Join-Path $root 'cpu\none.ps1'))/$(Get-NativeCpuAnswer (Join-Path $root 'cpu\hangs.ps1') 2)"
+    Test-That ($said -ceq 'no/' -and $clock.Elapsed.TotalSeconds -lt 40) "a look at the processor that hangs is given up ($said, $([int]$clock.Elapsed.TotalSeconds) s)"
     # What stands for the whole of it here: it reads this PC without a fault.
     $read = Read-NativePc $repo $place $gd @{}
     Test-That ($read.Files.State -eq 'cloud' -and $read.Missing.Count -ge 2 -and $read.Build -gt 0 -and $read.Avx2 -in 'ok', 'no' -and $read.RamMB -gt 0) "this PC can be read ($($read.Avx2), build $($read.Build), $(@($read.Cards).Count) cards, $($read.RamMB) MB)"
@@ -927,7 +977,7 @@ public static class XiaohuCloudTest {
     $b2 = Test-NativeStartBad (& $mark -5) $place; $b3 = Test-NativeStartBad (& $mark -1) $place; $b4 = Test-NativeStartBad 'nonsense' $place
     [IO.File]::SetLastWriteTime($log, (Get-Date).AddHours(-1)); $b5 = Test-NativeStartBad (& $mark -5) $place
     Test-That ($b1.Bad -and $b1.Why -and -not $b2.Bad -and $b3.Bad -and -not $b4.Bad -and $b5.Bad) 'the next launcher knows of a start that froze the PC, and not of one that ran'
-    Test-That (@(Get-NativeReportLines @{} $repo)[0] -like 'Engine:*Classic is chosen*' -and @(Get-NativeReportLines @{} $repo -Now (Get-Date).AddDays(20)).Count -eq 0) 'Classic is chosen and it ran lately: it is in the report, later not'
+    Test-That (@(Get-NativeReportLines @{ XIAOHU_ENGINE = 'classic' } $repo)[0] -like 'Engine:*Classic is chosen*' -and @(Get-NativeReportLines @{} $repo)[0] -like 'Engine:*none is chosen*' -and @(Get-NativeReportLines @{} $repo -Now (Get-Date).AddDays(20)).Count -eq 0) 'Classic is chosen and it ran lately: it is in the report, later not'
     $form = "WARN xiaohu_native_pc::render::nvidia: PC renderer: FORM NOT TAKEN: the driver does not take mesh 00000000000000a{0} with pixel 00000000000000b0 in the form for NVIDIA's cards, so the usual one runs: the card refuses it`r`n"
     $early = "WARN xiaohu_native_pc::render::nvidia: PC renderer: THE PACK LACKS PROGRAMS for XIAOHU_NATIVE_LEAVES, XIAOHU_NATIVE_WIDE_LOADS: those switches do nothing until it is made anew (delete render.pack)`r`n" +
         "WARN xiaohu_native_pc::render::broken: PC renderer: not compiled: 0123456789abcdef0123456789abcdef compute 00000000000000c0, in the form for NVIDIA's cards: the usual one runs`r`n" +
@@ -1066,6 +1116,38 @@ public static class XiaohuCloudTest {
     $got += (Get-ImportOffer $c.Place $withExe 'classic'), (Get-ImportOffer $c.Place $withExe 'native')
     $r2 = Copy-ClassicSaves $c.Place $c.Game -Running { $false }; $r3 = Copy-ClassicSaves $c.Place $c.Game -Again -Running { $false }
     Test-That (($got -join ',') -ceq ',first,,ask,ask' -and $r1.State -eq 'copied' -and $r2.State -eq 'kept' -and $r3.State -eq 'copied' -and $r3.Aside -and [IO.Directory]::Exists($r3.Aside)) "Native would keep its own after an import: it is asked, and what it had is put aside ($($got -join ',') $($r1.State) $($r2.State) $($r3.State))"
+
+    # ---- The Saves page: which engine has which saves ----
+    $c = New-Case 'page'; $cs = "$($c.Real)\saves"; $in = "$($c.Real)\$user"; $when = New-Object DateTime(2026, 12, 5, 10, 30, 0)
+    $n0 = Get-SaveCount $cs; $p0 = Get-EngineSavesText $c.Place $cs 'classic' 'en'
+    foreach ($s in @('SARC0001', 1), @('SARC0001', 2), @('SARC0002', 1), @('SettingsProfileSettings', 1)) { Put-Save "$in\$(& $of $s[0])\v$($s[1])" $s[0] @("part $($s[1])") }
+    foreach ($m in [IO.Directory]::GetFiles($in, 'manifest', 'AllDirectories')) { [IO.File]::SetLastWriteTime($m, $when.AddDays(-1)) }
+    [IO.File]::SetLastWriteTime("$in\$(& $of 'SettingsProfileSettings')\v1\manifest", $when.AddDays(9)); [IO.File]::SetLastWriteTime("$in\$(& $of 'SARC0001')\v2\manifest", $when)
+    $n1 = Get-SaveCount $cs; $p1 = Get-EngineSavesText $c.Place $cs 'native' 'en'
+    $r = Copy-Case $c; Put-Save "$in\$(& $of 'SARC0003')\v1" 'SARC0003' @('by hand')
+    $p2 = @((Get-EngineSavesText $c.Place $cs 'native' 'en') -split "`n`n"); $p3 = @((Get-EngineSavesText $c.Place $cs 'classic' 'en') -split "`n`n")
+    Test-That ($n0.Saves -eq 0 -and $null -eq $n0.Last -and $n1.Saves -eq 2 -and $n1.Last -eq $when) "saves are counted without the settings, the last one by its newest version ($($n0.Saves) $($n1.Saves) $($n1.Last))"
+    Test-That ($p0.Contains('Saves in Native (beta): none yet.') -and -not $p0.Contains($NativeEnglish.page_first) -and $p1.Contains("Saves in Native (beta): none yet. $($NativeEnglish.page_first)") -and $p1.Contains("Saves in Classic: 2. Last written: $($when.ToString('g')).`n$cs")) 'the page says that Native has none yet, and that it takes over those of Classic where there are some'
+    Test-That ($r.State -eq 'copied' -and $p2.Count -eq 4 -and $p2[0] -ceq 'PLAY starts Native (beta) now and loads the saves of Native (beta) alone.' -and $p2[1] -like "Saves in Native (beta): 2. *$($c.Title)\saves" -and $p2[2] -like "Saves in Classic: 3. *$cs" -and $p2[3] -ceq $NativeEnglish.page_apart -and $p3[1] -ceq $p2[2] -and $p3[2] -ceq $p2[1]) "a save put into Classic by hand is counted there alone, and the engine PLAY starts stands first ($($p2[1]) $($p2[2]))"
+
+    # ---- Both have saves: whose last one is newer, and nothing is written by the look ----
+    $c = New-Case 'older'; $in = "$($c.Real)\$user\$(& $of 'SARC0001')"; $day = New-Object DateTime(2026, 12, 5, 10, 30, 0)
+    $at = { param($dir, $time) [IO.File]::SetLastWriteTime("$dir\manifest", $time) }
+    Put-Save "$in\v1" 'SARC0001' @('first'); & $at "$in\v1" $day
+    $b0 = Get-BothSaves $c.Place $c.Game
+    $r1 = Copy-Case $c; $b1 = Get-BothSaves $c.Place $c.Game
+    # (Played on in Classic since; Native's copy is from the day before.)
+    foreach ($m in [IO.Directory]::GetFiles("$($c.Title)\saves", 'manifest', 'AllDirectories')) { [IO.File]::SetLastWriteTime($m, $day.AddDays(-1)) }
+    Put-Save "$in\v2" 'SARC0001' @('played on'); & $at "$in\v2" $day.AddDays(2)
+    $looked = Get-TreeText $c.Dir; $b2 = Get-BothSaves $c.Place $c.Game; $looked = $looked -ceq (Get-TreeText $c.Dir)
+    $t2 = Get-BothSavesText $b2 'en'
+    # (Another profile of Native played later: its saves are no older copy.)
+    $p2At = "$($c.Title)\profiles\p2\$user\$(& $of 'SARC0001')\v1"; Put-Save $p2At 'SARC0001' @('second player'); & $at $p2At $day.AddDays(3)
+    $b3 = Get-BothSaves $c.Place $c.Game; $t3 = Get-BothSavesText $b3 'en'
+    $r4 = Copy-Case $c -Again; $b4 = Get-BothSaves $c.Place $c.Game
+    $b5 = Get-BothSaves @{ Trouble = 'x' } $c.Game
+    Test-That ($null -eq $b0 -and $r1.State -eq 'copied' -and -not $b1.Newer -and $b2.Newer -and $looked -and $b2.Mark -ceq "$($day.AddDays(2).ToUniversalTime().Ticks)" -and -not $b3.Newer -and $b3.Native.Saves -eq 2 -and $r4.State -eq 'copied' -and $r4.Same -and [IO.Directory]::Exists($r4.Aside) -and -not $b4.Newer -and $null -eq $b5) "Native's saves are older only where Classic's last one is newer than any of its own, and a new copy ends that ($($b1.Newer) $($b2.Newer) $($b3.Newer) $($b4.Newer) $($r4.State))"
+    Test-That ($t2 -ceq "Classic has newer saves than Native.`nSaves in Classic: 1. Last written: $($day.AddDays(2).ToString('g')).`nSaves in Native (beta): 1. Last written: $($day.AddDays(-1).ToString('g'))." -and $t3 -cnotlike "*$($NativeEnglish.saves_newer)*") "both are said with their dates ($($t2 -replace "`n", ' '))"
 
     # ---- Native settings read / selective reset / undo (guarded by Assert-NativeWrite) ----
     $nc = New-Case 'mode-reset'

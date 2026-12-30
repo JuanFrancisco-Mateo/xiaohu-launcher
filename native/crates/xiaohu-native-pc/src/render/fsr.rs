@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use super::card::{self, Radeon};
 use super::generate::{self, Generator};
 
 #[path = "fsr_files.rs"]
@@ -66,6 +67,7 @@ fn with_own(home: &Path, amd: &Path) -> Result<PathBuf, String> {
 }
 
 const VERSIONS: u64 = 4;
+const PINNED: u64 = 5;
 const PROVIDER: u64 = 6;
 const BACKEND: u64 = 2;
 const CREATE: u64 = 0x1_0000;
@@ -103,6 +105,13 @@ struct Versions {
     count: *mut u64,
     ids: *mut u64,
     names: *mut *const i8,
+}
+
+/// The version that is to answer, by its number of [`versions`].
+#[repr(C)]
+struct Pinned {
+    header: Header,
+    id: u64,
 }
 
 #[repr(C)]
@@ -167,7 +176,67 @@ struct Picture {
     flags: u32,
 }
 
+/// What the engine said of its upscaler as it began with it: kept, so that AMD's library can be asked for the same once more.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Described {
+    flags: u32,
+    most: [u32; 2],
+    output: [u32; 2],
+    version: Option<u32>,
+}
+
+impl Described {
+    /// # Safety
+    /// As for [`Context::new`].
+    pub(super) unsafe fn of(desc: *const u8) -> Described {
+        // SAFETY: by contract.
+        let (engine, version) = unsafe {
+            let engine = desc.cast::<Create>().read_unaligned();
+            (engine, version_in(engine.header.next))
+        };
+        Described { flags: engine.flags, most: engine.most, output: engine.output, version }
+    }
+
+    /// The same description again, for as long as `f` runs.
+    fn with<R>(&self, f: impl FnOnce(*const u8) -> R) -> R {
+        let mut version = self.version.map(|version| Version { header: alone(VERSION), version });
+        let next = version.as_mut().map_or(std::ptr::null_mut(), |version| &raw mut version.header);
+        let create = Create { header: Header { kind: CREATE, next }, flags: self.flags, most: self.most, output: self.output, message: None };
+        f((&raw const create).cast())
+    }
+
+    /// Asks the library once more.
+    pub(super) fn again(&self, device: &ID3D12Device) -> Result<Context, String> {
+        super::crash::here()?;
+        // SAFETY: a description as the engine's, there for the call.
+        self.with(|desc| unsafe { Context::new(device, desc) })
+    }
+}
+
+/// The version of the headers the engine's descriptions are from: in the chain, beside the console's device.
+///
+/// # Safety
+/// `next` is the chain of one of the engine's descriptions.
+unsafe fn version_in(mut next: *mut Header) -> Option<u32> {
+    let mut version = None;
+    for _ in 0..8 {
+        if next.is_null() {
+            break;
+        }
+        // SAFETY: by contract; the kind says what it is.
+        unsafe {
+            let header = next.read_unaligned();
+            if header.kind == VERSION {
+                version = Some(next.cast::<Version>().read_unaligned().version);
+            }
+            next = header.next;
+        }
+    }
+    version
+}
+
 const _: () = {
+    assert!(size_of::<Pinned>() == 0x18 && std::mem::offset_of!(Pinned, id) == 0x10);
     assert!(size_of::<Named>() == 0x30 && size_of::<Create>() == 0x30 && size_of::<Picture>() == 0x1B0);
     assert!(std::mem::offset_of!(Picture, jitter) == 0x168 && std::mem::offset_of!(Picture, sharpness) == 0x18C && std::mem::offset_of!(Picture, reset) == 0x198);
 };
@@ -229,7 +298,7 @@ fn prepare(device: &ID3D12Device, folder: &Path) -> Result<String, String> {
     let _ = FSR.set(fsr);
     let none = || format!("AMD's library has none for this card (is {} beside {LIBRARY}?)", generated::PART);
     generate::offered(Generator::Fsr, if generators.is_empty() { Err(none()) } else { Ok(generated::MOST) });
-    Ok(format!("{}; versions: {}; of frame generation: {}", path.display(), versions.join(", "), if generators.is_empty() { "none".into() } else { generators.join(", ") }))
+    Ok(format!("{}; versions: {}; of frame generation: {}", path.display(), named(&versions), if generators.is_empty() { "none".into() } else { named(&generators) }))
 }
 
 fn text(name: *const i8) -> String {
@@ -240,8 +309,38 @@ fn text(name: *const i8) -> String {
     unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
 }
 
-/// What it has for this card of the kind that `of` makes, the newest first.
-fn versions(fsr: &Library, device: &ID3D12Device, of: u64) -> Vec<String> {
+fn named(versions: &[(u64, String)]) -> String {
+    versions.iter().map(|v| v.1.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether FSR 3.1 is to answer though the library has a newer one, as `XIAOHU_NATIVE_FSR_VERSION` says: `3.1`, or `card`: on an RX 6000 or 7000. Those have
+/// no units of their own for FSR 4's network and work it out like any other program. Not set, or anything else: the library chooses.
+fn wants_three(said: Option<&str>, card: Option<Radeon>) -> bool {
+    match said.map(str::trim) {
+        Some("3" | "3.1") => true,
+        Some(word) if word.eq_ignore_ascii_case("card") => matches!(card, Some(Radeon::Rdna2 | Radeon::Rdna3)),
+        _ => false,
+    }
+}
+
+/// Whether FSR 3.1 is tried where the library refuses its own choice (`auto`).
+fn tries_three_next(said: Option<&str>) -> bool {
+    said.is_some_and(|word| word.trim().eq_ignore_ascii_case("auto"))
+}
+
+/// The newest FSR 3.1 of what the library has.
+fn newest_three(all: &[(u64, String)]) -> Option<&(u64, String)> {
+    let numbers = |name: &str| -> Option<[u32; 3]> {
+        let not = |c: char| !c.is_ascii_digit();
+        let mut parts = name.trim_start_matches(not).split('.').map(|part| part.trim_end_matches(not).parse::<u32>().ok());
+        Some([parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)])
+    };
+    let three = |v: &(u64, String)| numbers(&v.1).filter(|n| v.0 != 0 && n[0] == 3 && n[1] >= 1);
+    all.iter().filter(|v| three(v).is_some()).max_by_key(|v| three(v))
+}
+
+/// What it has for this card of the kind that `of` makes, by its number and its name, the newest first.
+fn versions(fsr: &Library, device: &ID3D12Device, of: u64) -> Vec<(u64, String)> {
     let mut count = 0u64;
     let mut ask = Versions { header: alone(VERSIONS), of, device: device.as_raw(), count: &mut count, ids: std::ptr::null_mut(), names: std::ptr::null_mut() };
     // SAFETY: a question without a context, and a place for the number.
@@ -254,7 +353,7 @@ fn versions(fsr: &Library, device: &ID3D12Device, of: u64) -> Vec<String> {
     if unsafe { (fsr.query)(std::ptr::null_mut(), &mut ask.header) } != 0 {
         return Vec::new();
     }
-    names.into_iter().map(text).collect()
+    ids.into_iter().zip(names.into_iter().map(text)).collect()
 }
 
 /// Gets FSR ready if there is a folder with it ([`files`]).
@@ -324,36 +423,53 @@ impl Context {
     /// # Safety
     /// `desc` is the engine's description of an upscaler, with its chain.
     pub(super) unsafe fn new(device: &ID3D12Device, desc: *const u8) -> Result<Context, String> {
-        // SAFETY: by contract.
-        unsafe { Context::of(FSR.get().ok_or("it is not there")?, device, desc) }
-    }
-
-    /// # Safety
-    /// As [`Self::new`].
-    unsafe fn of(library: &'static Library, device: &ID3D12Device, desc: *const u8) -> Result<Context, String> {
-        // SAFETY: by contract.
-        let engine = unsafe { desc.cast::<Create>().read_unaligned() };
-        // (The headers its descriptions are from: in the chain, beside the console's device.)
-        let (mut next, mut version) = (engine.header.next, None);
-        for _ in 0..8 {
-            if next.is_null() {
-                break;
-            }
-            // SAFETY: by contract; the kind says what it is.
-            unsafe {
-                let header = next.read_unaligned();
-                if header.kind == VERSION {
-                    version = Some(next.cast::<Version>().read_unaligned().version);
-                }
-                next = header.next;
+        let library = FSR.get().ok_or("it is not there")?;
+        let said = std::env::var("XIAOHU_NATIVE_FSR_VERSION").ok();
+        if wants_three(said.as_deref(), card::radeon()) {
+            let all = versions(library, device, CREATE);
+            match newest_three(&all) {
+                // SAFETY: by contract.
+                Some((id, name)) => match unsafe { Context::of(library, device, desc, Some(*id)) } {
+                    Ok(context) => return Ok(context),
+                    Err(why) => tracing::warn!("FSR: {name} was asked for (XIAOHU_NATIVE_FSR_VERSION), but {why}. The library chooses"),
+                },
+                None => tracing::warn!("FSR: 3.1 was asked for (XIAOHU_NATIVE_FSR_VERSION), but the library has only {}. It chooses", named(&all)),
             }
         }
+        // SAFETY: by contract.
+        let why = match unsafe { Context::of(library, device, desc, None) } {
+            Ok(context) => return Ok(context),
+            Err(why) => why,
+        };
+        if !tries_three_next(said.as_deref()) {
+            return Err(why);
+        }
+        let all = versions(library, device, CREATE);
+        let Some((id, name)) = newest_three(&all) else { return Err(why) };
+        tracing::warn!("FSR: {why} by the library's own choice; {name} is tried (XIAOHU_NATIVE_FSR_VERSION=auto)");
+        // SAFETY: by contract.
+        unsafe { Context::of(library, device, desc, Some(*id)) }
+    }
+
+    /// `id`: the number of the version that is to answer; `None`: the library chooses.
+    ///
+    /// # Safety
+    /// As [`Self::new`].
+    unsafe fn of(library: &'static Library, device: &ID3D12Device, desc: *const u8, id: Option<u64>) -> Result<Context, String> {
+        // SAFETY: by contract.
+        let (engine, version) = unsafe {
+            let engine = desc.cast::<Create>().read_unaligned();
+            (engine, version_in(engine.header.next))
+        };
         let mut version = version.map(|version| Version { header: alone(VERSION), version });
         let mut backend = Backend { header: alone(BACKEND), device: device.as_raw() };
         if let Some(version) = &mut version {
             backend.header.next = &mut version.header;
         }
-        let mut create = Create { header: Header { kind: CREATE, next: &mut backend.header }, message: Some(message), ..engine };
+        let backend = &raw mut backend.header;
+        let mut pinned = Pinned { header: Header { kind: PINNED, next: backend }, id: id.unwrap_or(0) };
+        let next = if id.is_some() { &raw mut pinned.header } else { backend };
+        let mut create = Create { header: Header { kind: CREATE, next }, message: Some(message), ..engine };
         let mut made = std::ptr::null_mut();
         // SAFETY: a chain of our descriptions, there for the call.
         let said = unsafe { (library.create)(&mut made, &mut create.header, std::ptr::null()) };
@@ -399,7 +515,7 @@ impl Context {
         unsafe { self.record_clean(list, desc, textures, sharpness, false, false) }
     }
 
-    /// As [`Self::record`], optionally sanitizing non-finite/non-positive scalars and forcing a history reset.
+    /// As [`Self::record`], optionally sanitizing non-finite/non-positive scalars (`clean`); `force_reset`: nothing before this picture counts.
     ///
     /// # Safety
     /// As [`Self::record`].
@@ -423,6 +539,8 @@ impl Context {
         (picture.sharpen, picture.sharpness) = (u8::from(sharpness > 0.0), sharpness);
         if clean {
             sanitize_picture(&mut picture, force_reset);
+        } else if force_reset {
+            picture.reset = 1;
         }
         // SAFETY: by contract.
         match unsafe { (self.library.dispatch)(&mut self.made, &picture.header) } {

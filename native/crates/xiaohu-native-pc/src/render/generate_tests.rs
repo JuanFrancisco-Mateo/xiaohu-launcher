@@ -6,8 +6,11 @@ fn ms(n: u64) -> Duration {
 
 /// Frames of `each` pictures that the card is through with every `every` ms, seen by one who asks at each time it is told and every tenth of a ms else.
 fn shown(each: u32, made: &[Duration]) -> Vec<(u64, One, f64)> {
+    shown_by(Pace::default(), each, made)
+}
+
+fn shown_by(mut pace: Pace<u64>, each: u32, made: &[Duration]) -> Vec<(u64, One, f64)> {
     let start = Instant::now();
-    let mut pace = Pace::default();
     let (mut all, mut planned) = (Vec::new(), 0);
     for tick in 0..20_000u32 {
         let now = start + Duration::from_micros(100) * tick;
@@ -52,6 +55,23 @@ fn frames_that_come_unevenly_are_shown_more_evenly_and_never_out_of_turn() {
     assert_eq!(all.iter().filter(|a| a.1 == One::Real).count(), 40, "each of the engine's own");
     let gaps: Vec<_> = all.windows(2).skip(12).map(|w| w[1].2 - w[0].2).collect();
     assert!(gaps.iter().all(|&gap| gap > 26.0 / 6.0), "{gaps:?}");
+}
+
+#[test]
+fn what_may_wait_longer_is_shown_more_evenly_and_later() {
+    // 60 frames a second, five milliseconds early and late in turn, one generated picture to each: more than half a step takes up. (With that one frame is left
+    // out at the beginning, before anybody knows how long one takes.)
+    let made: Vec<_> = (1..=60u64).map(|n| Duration::from_micros(16_667 * n + if n % 2 == 0 { 5_000 } else { 0 })).collect();
+    let [half, whole] = [0.5, 1.0].map(|waits| {
+        let all = shown_by(Pace { waits, ..Pace::default() }, 1, &made);
+        let real = all.iter().filter(|a| a.1 == One::Real).count();
+        assert!(if waits > 0.5 { real == 60 } else { real >= 58 }, "{waits}: {real}");
+        let gaps: Vec<_> = all.windows(2).skip(30).map(|w| w[1].2 - w[0].2).collect();
+        let uneven = gaps.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
+        let late: f64 = all.iter().skip(30).filter(|a| a.1 == One::Real).map(|a| a.2 - made[a.0 as usize].as_secs_f64() * 1000.0).sum();
+        (uneven, late)
+    });
+    assert!(whole.0 < half.0 && whole.1 >= half.1, "{half:?} {whole:?}");
 }
 
 #[test]
@@ -355,6 +375,46 @@ fn frames_with_nothing_made_before_them_are_counted_by_their_reason() {
     let line = resets.line(ms(10_000), true).unwrap();
     assert!(line.contains("1 where the game says so, 1 behind one") && line.ends_with("1 cuts it did not name and 1 gaps"), "{line}");
     assert_eq!(resets.line(ms(20_000), true), None, "there were none");
+}
+
+/// A full card is no reason to be without them until the next start.
+#[test]
+fn a_want_of_memory_passes_and_other_failures_are_none() {
+    let (mut short, start) = (Short::new(), Instant::now());
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let none = err("a texture of ours")(windows::Win32::Foundation::E_OUTOFMEMORY.into());
+    assert!(is_for_memory(&none), "{none}");
+    assert_eq!(short.one("a texture of ours: the parameter is incorrect. (0x80070057)", at(0)), None);
+    assert!(!short.rests(at(0)));
+    assert_eq!(short.one(&none, at(0)), Some(Duration::from_secs(2)));
+    assert!(short.rests(at(1)) && !short.rests(at(2)));
+    // Again and again: longer each time, five minutes at the most.
+    assert_eq!([2, 6, 14, 30, 62, 126, 254, 510, 810].map(|t| short.one(&none, at(t)).unwrap().as_secs()), [4, 8, 16, 32, 64, 128, 256, 300, 300]);
+    assert!(short.rests(at(1_109)) && !short.rests(at(1_110)));
+    // The player wants them now: it is tried at once, and if there is still none it goes on where it was.
+    short.ends(at(900));
+    assert!(!short.rests(at(900)));
+    assert_eq!(short.one(&none, at(901)), Some(Duration::from_secs(300)));
+    // Nothing is put off by that.
+    short.ends(at(2_000));
+    assert!(!short.rests(at(1_201)));
+    // It went well for a minute: from the beginning.
+    assert_eq!(short.one(&none, at(1_261)), Some(Duration::from_secs(2)));
+}
+
+/// The libraries have words of their own for a full card.
+#[test]
+fn the_libraries_want_of_memory_is_one_too() {
+    let both = |why: &str| [false, true].map(|short| says_no_memory(why, short));
+    assert_eq!(both("For { size: [2560, 1440] } is refused (0xbad0000d)"), [true; 2]);
+    assert_eq!(both("the library refuses a picture (0xbad0000d)"), [true; 2]);
+    // Whatever Direct3D refused them: on a full card alone.
+    assert_eq!(both("For { size: [2560, 1440] } is refused (0xbad00002)"), [false, true]);
+    assert_eq!(both("FSR refuses For { size: [2560, 1440] }, marks 0x8 (3)"), [false, true]);
+    // Anything else is not for memory.
+    for why in ["the library refuses a picture (0xbad00005)", "this card or its driver has none (0xbad00001)", "FSR refuses a picture (6)", "movements of [0, 3] (3)"] {
+        assert_eq!(both(why), [false; 2], "{why}");
+    }
 }
 
 /// Of 6x on a screen of 144 Hz: as many as it shows, and no to and fro where a frame takes about so long.

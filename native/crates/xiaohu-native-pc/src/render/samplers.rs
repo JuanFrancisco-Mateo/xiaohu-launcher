@@ -9,12 +9,14 @@ use xiaohu_native_game::settings::{MIP_AUTO, MIP_AUTO_SOFT, MIP_NONE};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::records::Numbers;
+use super::textures::as_desc;
 
 const TAG: u32 = u32::from_le_bytes(*b"smPC");
 /// Room for as many as differ. (The engine has 128 at a time.)
 const ROOM: usize = 4096;
 
-/// A sampler's record.
+/// A sampler's record: ours, the number of what it is, and, where that goes by the size that is drawn ([`follows`]), the number of what it is without
+/// what the engine adds for its upscaler, and one (0: it is the same at every size).
 pub(super) type Record = [u32; 4];
 /// `D3D12_SAMPLER_DESC` as words.
 pub(super) type Desc = [u32; 13];
@@ -25,29 +27,97 @@ pub(super) struct Samplers {
     finer: (u32, bool),
     /// What the player wants added to the level they read, in place of what the engine adds for its upscaler. `None`: the engine's own.
     bias: fn() -> Option<f32>,
+    /// Whether they can be made anew for another size that is drawn ([`Self::again`]).
+    follows: bool,
+    /// How many levels less fine than the engine wants the textures are read for its upscaler ([`calmer`]).
+    calm: fn() -> f32,
 }
 
 impl Samplers {
     pub(super) fn new() -> Samplers {
-        Samplers { numbers: Numbers::new(ROOM), finer: finer(), bias }
+        Samplers { numbers: Numbers::new(ROOM), finer: finer(), bias, follows: follows(), calm }
     }
 
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
     pub(super) fn record(&self, described: &[u32; 27]) -> Option<Record> {
         let d = sharpened(plain(described), self.finer);
-        let d = match (self.bias)() {
-            Some(bias) => moved(d, bias),
-            None => for_its_upscaler(d, f32::from_bits(described[12])),
+        let second = f32::from_bits(described[12]);
+        let (made, goes) = match (self.bias)() {
+            Some(bias) => (moved(d, bias), false),
+            None => (for_its_upscaler(d, calmer(second, (self.calm)())), self.follows && second.is_finite() && second != 0.0),
         };
-        // SAFETY: 52 bytes of numbers.
-        let words = unsafe { (&raw const d).cast::<Desc>().read() };
-        Some([TAG, self.numbers.number(&words)?.into(), 0, 0])
+        let made = self.numbers.number(&words(&made))?;
+        // (Without room for that one it stays as the engine made it.)
+        let without = if goes { self.numbers.number(&words(&d)).map_or(0, |n| u32::from(n) + 1) } else { 0 };
+        Some([TAG, made.into(), without, 0])
+    }
+
+    /// Whether any of them can be another when the size changes.
+    pub(super) fn follows(&self) -> bool {
+        self.follows
+    }
+
+    /// What a record's sampler is while `part` of the output's width is drawn. `None`: the same at every size.
+    pub(super) fn again(&self, r: &Record, part: f32) -> Option<Desc> {
+        let without = r[2].checked_sub(1).filter(|_| r[0] == TAG)?;
+        let d: D3D12_SAMPLER_DESC = as_desc(self.numbers.at(without as usize)?);
+        Some(words(&for_its_upscaler(d, calmer(second_at(part), (self.calm)()))))
     }
 
     /// What a record says.
     pub(super) fn read(&self, r: &Record) -> Option<&Desc> {
         (r[0] == TAG).then(|| self.numbers.at(r[1] as usize)).flatten()
     }
+}
+
+fn words(d: &D3D12_SAMPLER_DESC) -> Desc {
+    // SAFETY: 52 bytes of numbers.
+    unsafe { (&raw const *d).cast::<Desc>().read() }
+}
+
+/// `XIAOHU_NATIVE_LIVE_MIP_BIAS=1`: the textures' levels go with the size that is drawn when the player changes it. The engine makes its samplers once, as it
+/// starts; without this those for DLSS at two thirds stay at native size too, where they are a level and a half too fine and shimmer.
+fn follows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_LIVE_MIP_BIAS"))
+}
+
+/// The engine's second number ([`for_its_upscaler`]) as it would be after a start with `part` of the output's width drawn.
+fn second_at(part: f32) -> f32 {
+    if part > 0.0 && part < 0.999 { part.log2() - 1.0 } else { 0.0 }
+}
+
+/// `XIAOHU_NATIVE_CALM_TEXTURES=1` (half a level) or `=<0 to 1>`: with an upscaler the textures are read so much less fine than the engine wants it, against
+/// waves and glitter on asphalt, cloth, leaves and fences while the camera moves. NVIDIA's guide for DLSS (3.5) allows for it: from `log2(drawn / output) - 1`,
+/// which is the engine's, up to `log2(drawn / output)`. Not with rays: what lights that which a ray hits takes glass for solid where the level is too coarse
+/// ([`for_its_upscaler`]).
+fn calm() -> f32 {
+    static SAID: OnceLock<f32> = OnceLock::new();
+    *SAID.get_or_init(|| {
+        const NAME: &str = "XIAOHU_NATIVE_CALM_TEXTURES";
+        let wanted = std::env::var(NAME).map_or(0.0, |v| calm_of(&v));
+        if wanted == 0.0 {
+            return 0.0;
+        }
+        if super::light::wanted() {
+            tracing::info!("PC renderer: {NAME} is not used with ray tracing: windows would be solid to the rays");
+            return 0.0;
+        }
+        tracing::info!("PC renderer: textures are read {wanted:.2} of a level less fine than the engine wants it for an upscaler ({NAME})");
+        wanted
+    })
+}
+
+fn calm_of(said: &str) -> f32 {
+    match said.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => 0.5,
+        number => number.parse::<f32>().ok().filter(|n| n.is_finite()).map_or(0.0, |n| n.clamp(0.0, 1.0)),
+    }
+}
+
+/// The engine's second number, `calm` levels less fine, and never coarser than without an upscaler.
+fn calmer(second: f32, calm: f32) -> f32 {
+    if calm > 0.0 && second < 0.0 && second.is_finite() { (second + calm).min(0.0) } else { second }
 }
 
 /// `XIAOHU_NATIVE_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one). `XIAOHU_NATIVE_ANISO_ALL=0`: only for the samplers that ask for
@@ -162,7 +232,6 @@ fn sharpened(mut d: D3D12_SAMPLER_DESC, (texels, all): (u32, bool)) -> D3D12_SAM
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::textures::as_desc;
 
     fn described(filters: [u32; 3], makes: u32, compares: u32) -> [u32; 27] {
         let mut w = [0; 27];
@@ -226,7 +295,7 @@ mod tests {
     #[test]
     fn what_the_engine_adds_for_its_upscaler_is_kept_unless_the_player_chose() {
         let level = |second: f32, bias: fn() -> Option<f32>| {
-            let all = Samplers { numbers: Numbers::new(1), finer: (16, true), bias };
+            let all = Samplers { numbers: Numbers::new(1), finer: (16, true), bias, follows: false, calm: || 0.0 };
             let mut w = described([1, 1, 2], 0, 0);
             w[12] = second.to_bits();
             let d: D3D12_SAMPLER_DESC = as_desc(all.read(&all.record(&w).unwrap()).unwrap());
@@ -240,8 +309,63 @@ mod tests {
     }
 
     #[test]
+    fn samplers_go_with_the_size_that_is_drawn() {
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 2e-3, "{a} {b}");
+        let all = |follows, bias: fn() -> Option<f32>| Samplers { numbers: Numbers::new(8), finer: (16, true), bias, follows, calm: || 0.0 };
+        let of = |second: f32| {
+            let mut w = described([1, 1, 2], 0, 0);
+            w[12] = second.to_bits();
+            w
+        };
+        let level = |d: &Desc| as_desc::<D3D12_SAMPLER_DESC, 13>(d).MipLODBias;
+        let on = all(true, || None);
+        let quality = on.record(&of(-1.585)).unwrap();
+        near(level(on.read(&quality).unwrap()), -2.085);
+        // To native size, to half and to a third of it, and back: always as after a start in that size.
+        for (part, second) in [(1.0, 0.0), (0.5, -2.0), (1.0 / 3.0, -2.0), (0.58, -1.786), (2.0 / 3.0, -1.585), (0.0, 0.0), (f32::NAN, 0.0)] {
+            near(level(&on.again(&quality, part).unwrap()), -0.5 + second);
+        }
+        let d: D3D12_SAMPLER_DESC = as_desc(&on.again(&quality, 0.5).unwrap());
+        assert_eq!((d.Filter, d.MaxAnisotropy, d.MaxLOD), (D3D12_FILTER_ANISOTROPIC, 16, 8.0), "nothing else is another");
+        // What the engine adds nothing to, what the player chose, and without the switch: the same at every size, and the same record as ever.
+        assert!(on.again(&on.record(&of(0.0)).unwrap(), 0.5).is_none() && on.again(&on.record(&of(f32::NAN)).unwrap(), 0.5).is_none());
+        let chosen = all(true, || Some(-1.0));
+        assert!(chosen.again(&chosen.record(&of(-1.585)).unwrap(), 0.5).is_none());
+        let off = all(false, || None);
+        let r = off.record(&of(-1.585)).unwrap();
+        assert_eq!((r, off.again(&r, 0.5)), ([TAG, 0, 0, 0], None));
+        // No room for the second description: it stays as it was made.
+        let full = Samplers { numbers: Numbers::new(1), finer: (16, true), bias: || None, follows: true, calm: || 0.0 };
+        assert_eq!(full.record(&of(-1.585)).map(|r| r[2]), Some(0));
+        assert!(on.again(&[0, 0, 1, 0], 0.5).is_none(), "none of ours");
+    }
+
+    #[test]
+    fn textures_are_calmer_within_what_the_makers_allow() {
+        assert_eq!(["1", " On ", "0.25", "3", "-1", "0", "off", "", "nan", "much"].map(calm_of), [0.5, 0.5, 0.25, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        for part in [2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0] {
+            let (engine, most) = (second_at(part), part.log2());
+            assert_eq!(calmer(engine, 0.0), engine);
+            assert!(engine < calmer(engine, 0.5) && calmer(engine, 0.5) < most && calmer(engine, 1.0) <= most + 1e-6, "{part}");
+        }
+        assert_eq!([calmer(0.0, 1.0), calmer(0.5, 1.0), calmer(-0.25, 1.0), calmer(f32::NEG_INFINITY, 1.0)], [0.0, 0.5, 0.0, f32::NEG_INFINITY]);
+        assert!(calmer(f32::NAN, 1.0).is_nan());
+        let level = |second: f32, bias: fn() -> Option<f32>| {
+            let all = Samplers { numbers: Numbers::new(8), finer: (16, true), bias, follows: true, calm: || 0.5 };
+            let mut w = described([1, 1, 2], 0, 0);
+            w[12] = second.to_bits();
+            let r = all.record(&w).unwrap();
+            let of = |d: &Desc| as_desc::<D3D12_SAMPLER_DESC, 13>(d).MipLODBias;
+            (of(all.read(&r).unwrap()), all.again(&r, 0.5).map(|d| of(&d)))
+        };
+        assert_eq!(level(-1.75, || None), (-1.75, Some(-2.0)), "at half the width it is -2 + 0.5, on top of the first number");
+        assert_eq!(level(0.0, || None), (-0.5, None), "what is no material of the scene is left alone");
+        assert_eq!(level(-1.75, || Some(-1.0)), (-1.5, None), "the player's own choice counts");
+    }
+
+    #[test]
     fn a_record_says_which_sampler_it_is() {
-        let all = Samplers { numbers: Numbers::new(2), finer: (16, false), bias: || None };
+        let all = Samplers { numbers: Numbers::new(2), finer: (16, false), bias: || None, follows: false, calm: || 0.0 };
         let (a, b) = (described([1, 1, 2], 0, 0), described([0, 0, 1], 0, 0));
         let (first, second) = (all.record(&a).unwrap(), all.record(&b).unwrap());
         assert_ne!(first, second);

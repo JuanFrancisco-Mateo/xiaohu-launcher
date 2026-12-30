@@ -238,6 +238,80 @@ pub(super) fn give_up(who: Generator, why: String) {
     let _ = GAVE_UP[who.place()].set(why);
 }
 
+/// After Windows or the driver had no memory for generated pictures: none are made for a while, and then it is tried again. (A card is full for a time.
+/// Whoever makes them is not given up for that, or there would be none until the next start.)
+struct Short {
+    until: Option<Instant>,
+    times: u32,
+}
+
+impl Short {
+    const fn new() -> Short {
+        Short { until: None, times: 0 }
+    }
+
+    /// Something failed at `now`. If it was for want of memory: how long none are made. Two seconds, twice as long each time (each try may be a long frame: the
+    /// driver takes up to a third of a second to make DLSS's), five minutes at the most; from the beginning again once it went well for a minute.
+    fn one(&mut self, why: &str, now: Instant) -> Option<Duration> {
+        if !is_for_memory(why) {
+            return None;
+        }
+        if self.until.is_some_and(|until| now.saturating_duration_since(until) >= Duration::from_secs(60)) {
+            self.times = 0;
+        }
+        let rest = Duration::from_secs((2u64 << self.times.min(8)).min(300));
+        (self.until, self.times) = (Some(now + rest), self.times + 1);
+        Some(rest)
+    }
+
+    fn rests(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    /// It is tried at the next frame.
+    fn ends(&mut self, now: Instant) {
+        self.until = self.until.map(|until| until.min(now));
+    }
+}
+
+/// Whether `why` is a want of memory.
+pub(super) fn is_for_memory(why: &str) -> bool {
+    says_no_memory(why, super::card::short())
+}
+
+/// Windows' word for it, or that of NVIDIA's library (`NVSDK_NGX_Result_FAIL_OutOfGPUMemory`). Both libraries also have one for whatever Direct3D refused them
+/// (`FAIL_PlatformError`; `FFX_API_RETURN_ERROR_RUNTIME_ERROR`, AMD's only one for a texture that was not to be had): where the card is `short` of memory, that is why.
+fn says_no_memory(why: &str, short: bool) -> bool {
+    const ALWAYS: [&str; 2] = ["0x8007000E", "0xbad0000d"];
+    ALWAYS.iter().any(|word| why.contains(word)) || short && (why.contains("(0xbad00002)") || why.starts_with("FSR refuses") && why.ends_with(" (3)"))
+}
+
+static SHORT: Mutex<Short> = Mutex::new(Short::new());
+/// There was such a failure in this start: before that nobody asks for the lock.
+static WAS_SHORT: AtomicBool = AtomicBool::new(false);
+
+/// Whether what failed for `why` failed for want of memory: then none are made for a while ([`waits_for_memory`]), and nobody is to be given up for it.
+pub(super) fn no_memory(why: &str) -> bool {
+    let Some(rest) = held(&SHORT).one(why, Instant::now()) else { return false };
+    WAS_SHORT.store(true, Release);
+    // (What is only kept for later goes.)
+    super::promise::refused();
+    tracing::warn!("frame generation: no memory for its pictures: none are made for {} s, then it is tried again: {why}", rest.as_secs());
+    true
+}
+
+/// Whether none are made for now because there was no memory for them.
+pub(super) fn waits_for_memory() -> bool {
+    WAS_SHORT.load(Acquire) && held(&SHORT).rests(Instant::now())
+}
+
+/// The player asked for them anew, or everything is made in another size: that may have made room.
+pub(super) fn tries_again() {
+    if WAS_SHORT.load(Acquire) {
+        held(&SHORT).ends(Instant::now());
+    }
+}
+
 /// Whether the library refuses to begin with pictures like the ones there are now.
 pub(super) fn refused(is: bool) {
     REFUSED.store(is, Relaxed);
@@ -274,6 +348,9 @@ pub(crate) fn keeps_room() -> bool {
 
 /// Notes a confirmed player choice of `frame_generation` in F1 (`0`: off, `> 0`: 2x..6x).
 pub(crate) fn player_chose(count: u32) {
+    if count > 0 {
+        tries_again();
+    }
     super::guard::player_chose_fg(count);
 }
 
@@ -284,7 +361,7 @@ pub(crate) fn is_resting_for_memory() -> bool {
 
 /// What it does now, for the menu.
 pub(crate) fn status() -> String {
-    if is_resting_for_memory() {
+    if is_resting_for_memory() || is_asked() && waits_for_memory() {
         return super::guard::rest_message();
     }
     // (Without an upscaler it waits for good, and why is said below.)
@@ -318,7 +395,7 @@ fn with_aside(said: String, aside: Option<String>) -> String {
 
 /// The player asks for pictures and gets none ([`status`] says why).
 pub(crate) fn is_missing() -> bool {
-    if is_resting_for_memory() {
+    if is_resting_for_memory() || is_asked() && waits_for_memory() {
         return true;
     }
     // (What Streamline waits for passes.)
@@ -389,7 +466,11 @@ pub(super) fn wanted() -> Result<u32, String> {
 
 /// So many are made to each frame by now, whoever makes them.
 pub(super) fn to_a_frame() -> u32 {
-    if super::streamline::live() { super::streamline::generated() } else { wanted().unwrap_or(0) }
+    match () {
+        () if super::streamline::live() => super::streamline::generated(),
+        () if waits_for_memory() => 0,
+        () => wanted().unwrap_or(0),
+    }
 }
 
 /// Who makes pictures now, for the figures; none: nobody does.
@@ -398,7 +479,7 @@ pub(crate) fn by() -> Option<&'static str> {
         return (super::streamline::generated() > 0).then_some("Streamline");
     }
     let (_, who, wanted) = stands();
-    matches!(wanted, Ok(1..)).then(|| who.name())
+    (matches!(wanted, Ok(1..)) && !waits_for_memory()).then(|| who.name())
 }
 
 /// How many pictures there are to be to each frame, the engine's own with them, as frame generation is asked for: for a limit that goes by it. A menu,
@@ -441,7 +522,8 @@ pub(super) fn asked_of_streamline() -> u32 {
     let count = ASKED.load(Relaxed);
     let rests = count > 0 && NOT_IN_CUTSCENES.load(Relaxed) && crate::script_watch::cutscene_plays();
     let who = chosen(count, WHO.load(Relaxed), Can::of(&answers()), by_count());
-    if who != Generator::Dlss || rests || super::guard::stands_aside() || GAVE_UP[0].get().is_some() { 0 } else { count }
+    // (Without memory it is to let go of what it has too, as on a full card: only rested, it keeps that.)
+    if who != Generator::Dlss || rests || super::guard::stands_aside() || waits_for_memory() || GAVE_UP[0].get().is_some() { 0 } else { count }
 }
 
 /// `number`: whom the settings name.
@@ -733,10 +815,15 @@ pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &T
     if !matches!(wanted(), Ok(1..)) && super::streamline::wants() == 0 && !super::warp::wanted() {
         return None;
     }
+    if waits_for_memory() {
+        return None;
+    }
     let copies = match copy(list, depth, vectors) {
         Ok(copies) => copies,
         Err(why) => {
-            give_up(stands().1, why);
+            if !no_memory(&why) {
+                give_up(stands().1, why);
+            }
             return None;
         }
     };
@@ -1009,12 +1096,29 @@ pub(super) struct Pace<T> {
     /// Frames that were never shown and generated pictures that were not, since it was last said ([`Pace::left_out`]), and when that was.
     left: [u32; 2],
     said: Option<Instant>,
+    /// By how many steps a frame's pictures may begin behind the card, so that they follow the last frame's evenly ([`waits`]).
+    waits: f64,
 }
 
 impl<T> Default for Pace<T> {
     fn default() -> Self {
-        Pace { turns: VecDeque::new(), last: None, every: Duration::ZERO, free: None, left: [0; 2], said: None }
+        Pace { turns: VecDeque::new(), last: None, every: Duration::ZERO, free: None, left: [0; 2], said: None, waits: waits() }
     }
+}
+
+/// `XIAOHU_NATIVE_FG_EVEN=1`: a whole step in the place of half a one. Frames come unevenly by a few milliseconds even where the card is always busy; what half a
+/// step does not take up is seen as an uneven step. One more frame waits then, with pictures of its own in the card's memory. With more the pictures come more evenly, and all of them later. (On the frame times of 29 Dec 2026, RTX 4070,
+/// 62 frames a second and 2x: from one step to the next they differ by 0.6 ms in the place of 1.7 at the 90th of a hundred, and the engine's own is shown 2.2 ms
+/// later. Reckoned, not seen.) Off until somebody has felt both.
+fn waits() -> f64 {
+    static ON: OnceLock<f64> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !xiaohu_native_core::switch::on("XIAOHU_NATIVE_FG_EVEN") {
+            return 0.5;
+        }
+        tracing::info!("frame generation: pictures wait up to a whole step for an even one (XIAOHU_NATIVE_FG_EVEN)");
+        1.0
+    })
 }
 
 impl<T: Clone> Pace<T> {
@@ -1024,7 +1128,9 @@ impl<T: Clone> Pace<T> {
     /// A frame with `each` pictures and its own; the card has made them at signal `made`. Where too many wait, the oldest is left out.
     pub(super) fn plan(&mut self, of: T, each: u32, made: u64) {
         self.turns.push_back(Turn { of, each, made, ready: None, from: None, next: 0 });
-        while self.turns.len() > Self::MOST {
+        // (Where a frame's pictures may wait a whole step its own is shown as late as the next is made. Reckoned with frames that come unevenly by 2 ms: with three
+        // waiting 25 to 27 of 880 of the engine's own were left out, against 0 to 6 with half a step; with four none.)
+        while self.turns.len() > Self::MOST + usize::from(self.waits > 0.5) {
             self.turns.pop_front();
             self.left[0] += 1;
         }
@@ -1069,13 +1175,14 @@ impl<T: Clone> Pace<T> {
                 self.every = if self.every.is_zero() { took } else { (self.every * 3 + took) / 4 };
             }
         }
+        let waits = self.waits;
         let behind = self.turns.get(1).and_then(|turn| turn.ready);
         let Some(turn) = self.turns.front_mut() else { return Next::Nothing };
         let Some(ready) = turn.ready else { return Next::Card };
         let (from, step) = *turn.from.get_or_insert_with(|| {
             let step = self.every / (turn.each + 1);
             // (Where the last frame's steps end, if that is no more than half a step from now: frames do not come as evenly as they are shown.)
-            let from = self.free.map_or(ready, |free| free.clamp(ready, ready + step / 2));
+            let from = self.free.map_or(ready, |free| free.clamp(ready, ready + step.mul_f64(waits)));
             (from.max(now), step)
         });
         let at = from + step * turn.next;

@@ -24,6 +24,12 @@
 //!   (clamped to `LEAST = 96` so cells always renew well before the engine's 255-frame age cap).
 //! - `XIAOHU_NATIVE_GI_SURFACE_CELLS=<24..255>`: caps the primary-surface schedule budget
 //!   directly (its active cell list is small enough that rate scaling alone rarely binds it).
+//! - `XIAOHU_NATIVE_GI_CONSOLE_PACE=1`: `GI_CHECK_HZ` and `GI_CACHE_HZ` at the console's 30, wherever
+//!   the variable itself is unset (one that is set wins, `0` too). `GI_SURFACE_CELLS` stays unset:
+//!   24 cells are far below the console's pace.
+//!
+//! In a cutscene all of them stand down and the title's own pace holds: lamps are switched there with
+//! the camera's cuts.
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::Instant;
 
@@ -67,10 +73,35 @@ fn parse_surface_cells(raw: &str) -> Option<u32> {
     raw.trim().parse::<u32>().ok().filter(|cells| (LEAST_SURFACES..BUDGET).contains(cells))
 }
 
+/// Both rates at the console's frame rate, where nobody set one.
+const CONSOLE_PACE: &str = "XIAOHU_NATIVE_GI_CONSOLE_PACE";
+const CONSOLE_HZ: &str = "30";
+
+fn console_pace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on(CONSOLE_PACE);
+        if on {
+            tracing::info!("PC renderer: the two light caches run at the console's pace, {CONSOLE_HZ} Hz, except in cutscenes ({CONSOLE_PACE}=1)");
+        }
+        on
+    })
+}
+
+/// What a rate's variable says; the console's rate where it is unset and `console` is on.
+fn rate_said(var: Option<String>, console: impl Fn() -> bool) -> Option<String> {
+    var.filter(|said| !said.trim().is_empty()).or_else(|| console().then(|| CONSOLE_HZ.to_owned()))
+}
+
+/// Whether the title's own pace holds now. (Asked only where a rate is set.)
+fn stands_down() -> bool {
+    crate::script_watch::cutscene_plays()
+}
+
 fn check_hz() -> Option<u32> {
     static HZ: OnceLock<Option<u32>> = OnceLock::new();
     *HZ.get_or_init(|| {
-        let raw = std::env::var("XIAOHU_NATIVE_GI_CHECK_HZ").ok()?;
+        let raw = rate_said(std::env::var("XIAOHU_NATIVE_GI_CHECK_HZ").ok(), console_pace)?;
         let hz = parse_check_hz(&raw);
         if let Some(hz) = hz {
             tracing::info!(hz, "PC renderer: GI cache change checks capped at {hz} Hz (XIAOHU_NATIVE_GI_CHECK_HZ)");
@@ -84,7 +115,7 @@ fn check_hz() -> Option<u32> {
 fn cache_hz() -> Option<u32> {
     static HZ: OnceLock<Option<u32>> = OnceLock::new();
     *HZ.get_or_init(|| {
-        let raw = std::env::var("XIAOHU_NATIVE_GI_CACHE_HZ").ok()?;
+        let raw = rate_said(std::env::var("XIAOHU_NATIVE_GI_CACHE_HZ").ok(), console_pace)?;
         let hz = parse_cache_hz(&raw);
         if let Some(hz) = hz {
             tracing::info!(hz, "PC renderer: GI cache scheduled turnover paced to {hz} Hz (XIAOHU_NATIVE_GI_CACHE_HZ)");
@@ -176,12 +207,10 @@ impl Rate {
             self.last_ran = false;
             return false;
         }
-        let next = self.due_us.saturating_add(period_us);
-        self.due_us = if next <= now_us {
-            now_us.saturating_add(period_us)
-        } else {
-            next.min(now_us.saturating_add(period_us).saturating_add(EARLY_US))
-        };
+        // (Behind a pause, a cutscene or a long frame it goes on in its own beat: begun anew from now, the two caches would be left out in the same frames
+        // from then on, and their work would come in every other frame together.)
+        let over = now_us.saturating_sub(self.due_us) / period_us.max(1);
+        self.due_us = self.due_us.saturating_add((over + 1).saturating_mul(period_us));
         self.last_ran = true;
         true
     }
@@ -237,7 +266,7 @@ impl Pace {
 pub(super) fn skip_check(hash: u64, frame: u64) -> bool {
     let Some(cache) = check_cache(hash) else { return false };
     let Some(hz) = check_hz() else { return false };
-    if !super::light::rays() {
+    if !super::light::rays() || stands_down() {
         return false;
     }
     static START: OnceLock<Instant> = OnceLock::new();
@@ -267,7 +296,7 @@ pub(super) fn cells_for(hash: u64, frame: u64) -> Option<u32> {
     if hz.is_none() && limit.is_none() {
         return None;
     }
-    if !super::light::rays() {
+    if !super::light::rays() || stands_down() {
         return None;
     }
     static START: OnceLock<Instant> = OnceLock::new();
@@ -369,6 +398,41 @@ mod tests {
         for off in ["", "0", "off", "23", "256", "-24"] {
             assert_eq!(parse_surface_cells(off), None, "{off}");
         }
+    }
+
+    #[test]
+    fn the_consoles_pace_fills_in_only_what_is_unset() {
+        let said = |var: Option<&str>, console| rate_said(var.map(str::to_owned), || console);
+        assert_eq!(said(None, false), None);
+        assert_eq!(said(None, true).as_deref().and_then(parse_check_hz), Some(30));
+        assert_eq!(said(None, true).as_deref().and_then(parse_cache_hz), Some(30));
+        assert_eq!(said(Some("45"), true).as_deref().and_then(parse_check_hz), Some(45));
+        assert_eq!(said(Some("0"), true).as_deref().and_then(parse_check_hz), None, "switched off by hand");
+        assert_eq!(said(Some(" "), true).as_deref().and_then(parse_check_hz), Some(30), "said without a word");
+    }
+
+    #[test]
+    fn after_a_cutscene_the_pace_goes_on_without_a_burst() {
+        // (While one plays nobody asks, so the next frame asked about is many frames later.)
+        let mut rate = Rate::new();
+        let settle = u64::from(SETTLE) + 10;
+        for i in 0..settle {
+            let _ = rate.runs_now(i, i * 16_667, 33_333, 0);
+        }
+        let ran = (settle + 6_000..settle + 6_600).filter(|&i| rate.runs_now(i, i * 16_667, 33_333, 0)).count();
+        assert!((295..=310).contains(&ran), "{ran}");
+        // The two caches still take turns behind it.
+        let mut both = [Rate::new(), Rate::new()];
+        for i in (0..settle).chain(settle + 6_001..settle + 6_600) {
+            let [hits, surfaces] = [0, 1].map(|n| both[n].runs_now(i, i * 16_667, 33_333, 16_666 * n as u64));
+            assert!(hits || surfaces, "frame {i}");
+        }
+        let mut pace = Pace::new();
+        for i in 0..settle {
+            pace.budget(i, i * 16_667, 30);
+        }
+        let later = settle + 6_000;
+        assert!((96..=140).contains(&pace.budget(later, later * 16_667, 30)));
     }
 
     #[test]

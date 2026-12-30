@@ -21,6 +21,7 @@ use super::recorder::Recorder;
 use super::rr;
 use super::sharpen;
 use super::stretch;
+use super::textures::Tex;
 use super::upscaler::{self, Who};
 
 pub(super) type Params = c_void;
@@ -302,12 +303,56 @@ struct Asked {
     before: Option<rr::View>,
     /// AMD's, if that is who does it ([`super::fsr`]).
     fsr: Option<fsr::Context>,
+    /// AMD's was to do it and did not begin, and there is no DLSS for it.
+    wanting: Option<Wanting>,
     /// Sizes and model the library did not begin with, and when that was.
     refused: Option<(([u32; 2], [u32; 2], u32), Instant)>,
     /// Which made the picture before this one (that with the rays: `true`); none: there is nothing before the next.
     last: Option<bool>,
     /// Wall-clock time of the last successful upscaler dispatch (for pause-gap history reset).
     last_dispatch: Option<Instant>,
+}
+
+/// AMD's library did not begin with what the engine wants: it is asked for the same once more after a while, as what was in its way may have been the card's
+/// memory. (Each try may be a long frame: so ten seconds, twice as long each time, five minutes at the most.)
+struct Wanting {
+    of: fsr::Described,
+    last: Instant,
+    tries: u32,
+}
+
+impl Wanting {
+    fn new(of: fsr::Described, now: Instant) -> Wanting {
+        Wanting { of, last: now, tries: 1 }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        const LONGEST: Duration = Duration::from_secs(300);
+        now.saturating_duration_since(self.last) >= (AGAIN * (1u32 << (self.tries - 1).min(8))).min(LONGEST)
+    }
+
+    /// Once more in vain, at `now`.
+    fn refused(&mut self, now: Instant) {
+        (self.last, self.tries) = (now, self.tries.saturating_add(1));
+    }
+}
+
+/// Why AMD's library makes none of the pictures there are now, though it is to, and whether DLSS does it in its place.
+static FSR_MAKES_NONE: Mutex<Option<(String, bool)>> = Mutex::new(None);
+
+/// That, for the menu.
+pub(super) fn fsr_makes_none() -> Option<(String, bool)> {
+    held(&FSR_MAKES_NONE).clone()
+}
+
+/// AMD's library was to make this picture and did not, for `why`: the engine's own is `stretched`, as where DLSS refuses. (Without one the screen keeps the
+/// picture before, or shows none at all.) `missed`: so many in a row; its next one counts nothing before it.
+pub(super) fn without_fsr(why: String, missed: &mut u32, stretched: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    *missed = missed.saturating_add(1);
+    once(&why);
+    *held(&FSR_MAKES_NONE) = Some((why, false));
+    super::crash::here()?;
+    stretched()
 }
 
 static CONTEXTS: Mutex<Option<HashMap<usize, Asked>>> = Mutex::new(None);
@@ -422,12 +467,18 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         }
         let mut asked = Asked { flags: field(desc, 0x10), most: [field(desc, 0x14), field(desc, 0x18)], ..Asked::default() };
         // (The engine begins anew with every reset, which is when another upscaler counts.)
+        *held(&FSR_MAKES_NONE) = None;
         if upscaler::who() == Who::Fsr {
             held(&LEFT_FSR).retain(|(since, _)| since.elapsed() < GONE);
             let device = super::card::get().map(|card| card.device.clone());
             match device.ok_or("there is no card".to_owned()).and_then(|device| super::crash::here().and_then(|()| fsr::Context::new(&device, desc))) {
                 Ok(context) => asked.fsr = Some(context),
-                Err(why) => tracing::warn!("FSR: not made: {why}{}", if there() { "; DLSS does it" } else { "" }),
+                Err(why) => {
+                    tracing::warn!("FSR: not made: {why}; {}", if there() { "DLSS does it" } else { "the engine's picture is only stretched, and it is tried again after a while" });
+                    // (The same description, still there for this call.)
+                    asked.wanting = (!there()).then(|| Wanting::new(fsr::Described::of(desc), Instant::now()));
+                    *held(&FSR_MAKES_NONE) = Some((why, there()));
+                }
             }
         }
         tracing::info!("upscaler: the engine begins with it: at most {:?}, to {:?}, marks {:#x}", asked.most, [field::<u32>(desc, 0x1C), field::<u32>(desc, 0x20)], asked.flags);
@@ -606,7 +657,8 @@ extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
 /// What the library calls a part of the output's size.
 fn quality(part: f32) -> i32 {
     match part {
-        p if p >= 0.98 => 5,
+        // (DLAA is for the whole size alone: 99 in 100 is none.)
+        p if p >= 0.995 => 5,
         p if p >= 0.65 => 2,
         p if p >= 0.57 => 1,
         p if p >= 0.49 => 0,
@@ -880,6 +932,14 @@ fn rests(refused: Option<(([u32; 2], [u32; 2], u32), Instant)>, of: ([u32; 2], [
     refused.is_some_and(|(what, since)| what == of && now.saturating_duration_since(since) < AGAIN)
 }
 
+/// The first `render` pixels of the engine's picture are made as large as `output` by themselves, into `into`, which programs write and which is like `out`.
+#[allow(clippy::too_many_arguments)]
+fn stretched_into(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: &Tex, render: [u32; 2], into: &ID3D12Resource, out: &Tex, output: [u32; 2], jitter: [f32; 2]) -> Result<(), String> {
+    let format = |f: u32| plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32));
+    let from = (&color.resource, format(color.view_format(0, false, 0).unwrap_or(color.format)));
+    stretch::record(device, list, from, render, (into, format(out.format)), output, jitter)
+}
+
 fn once(why: &str) {
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = held(&SAID);
@@ -932,6 +992,21 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let reset = unsafe { field::<u8>(desc, 0x198) } != 0;
     let mut all = held(&CONTEXTS);
     let asked = all.as_mut().and_then(|all| all.get_mut(&name)).ok_or("the engine did not begin with it")?;
+    if asked.fsr.is_none()
+        && let Some(wanting) = asked.wanting.as_mut().filter(|wanting| wanting.is_due(Instant::now()))
+    {
+        match wanting.of.again(&renderer.device) {
+            Ok(context) => {
+                tracing::info!("FSR: made after all, it makes the pictures from here on");
+                (asked.fsr, asked.wanting) = (Some(context), None);
+                *held(&FSR_MAKES_NONE) = None;
+            }
+            Err(why) => {
+                once(&why);
+                wanting.refused(Instant::now());
+            }
+        }
+    }
     // (Nought where the engine has no such mask. Ray Reconstruction takes the first, for raw reflections.)
     let masks = if asked.fsr.is_some() || (rr::on() && rr::raw()) { [0xD8, 0x108].map(|offset| renderer.textures.get(at(offset))) } else { [None, None] };
     let clean_in = clean_inputs();
@@ -961,7 +1036,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     } else {
         None
     };
-    let used: Vec<_> = [&color, &depth, &vectors, &out].into_iter().chain(&exposure).chain(masks.iter().flatten()).chain(found.iter().flat_map(|f| f.textures())).cloned().collect();
+    let reactive = if asked.fsr.is_some() && masks[0].is_none() { super::reactive_mask::take(render, renderer.space.frames(), out.id) } else { None };
+    let used: Vec<_> = [&color, &depth, &vectors, &out].into_iter().chain(&exposure).chain(masks.iter().flatten()).chain(&reactive).chain(found.iter().flat_map(|f| f.textures())).cloned().collect();
     let mut done = Err("no list to be had".to_owned());
     let mut neural = None;
     let mut inputs = None;
@@ -979,16 +1055,23 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let record = |list: &ID3D12GraphicsCommandList7| {
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
-            let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()];
+            let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref().or(reactive.as_ref()), masks[1].as_ref()];
             let mut read: Vec<_> = textures.into_iter().flatten().collect();
             read.sort_by_key(|t| t.id);
             read.dedup_by_key(|t| t.id);
             read.iter().for_each(|t| turn(list, &t.resource, Is::Home, Is::Read));
             let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
-            let force_reset = clean_in && (gap_reset || asked.last != Some(false));
+            let force_reset = asked.missed > 0 || clean_in && (gap_reset || asked.last != Some(false));
             clock::part("FSR or XeSS");
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
-            done = unsafe { context.record_clean(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength(), clean_in, force_reset) };
+            done = unsafe { context.record_clean(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::of_fsr(), clean_in, force_reset) };
+            if reactive.is_some()
+                && let Err(why) = &done
+            {
+                super::reactive_mask::give_up(why);
+                // SAFETY: as above; once more, without the mask.
+                done = unsafe { context.record_clean(list, desc, [a, b, c, d, None, f, Some(&out.resource)], sharpen::of_fsr(), clean_in, force_reset) };
+            }
             if clean_in {
                 if done.is_ok() {
                     asked.last = Some(false);
@@ -998,6 +1081,14 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 }
             }
             read.iter().for_each(|t| turn(list, &t.resource, Is::Read, Is::Home));
+            match std::mem::replace(&mut done, Ok(())) {
+                Ok(()) if asked.missed == 0 => {}
+                Ok(()) => {
+                    asked.missed = 0;
+                    *held(&FSR_MAKES_NONE) = None;
+                }
+                Err(why) => done = without_fsr(why, &mut asked.missed, || stretched_into(&renderer.device, list, &color, render, &out.resource, &out, output, jitter)),
+            }
             turn(list, &out.resource, Is::Written, Is::Home);
             if done.is_ok() {
                 inputs = super::generate::copied(list, &depth, &vectors, said);
@@ -1006,8 +1097,12 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             return;
         }
         let Some(ngx) = NGX.get() else {
-            done = Err("neither FSR nor DLSS is there".into());
+            let why = fsr_makes_none().map_or_else(|| "neither FSR nor DLSS is there".into(), |none| none.0);
+            done = without_fsr(why, &mut asked.missed, || stretched_into(&renderer.device, list, &color, render, &out.resource, &out, output, jitter));
             turn(list, &out.resource, Is::Written, Is::Home);
+            if done.is_ok() {
+                inputs = super::generate::copied(list, &depth, &vectors, said);
+            }
             return;
         };
         let _one = held(&ONE);
@@ -1115,12 +1210,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             asked.steady = None;
             let missed = asked.missed;
             asked.missed = missed.saturating_add(1);
-            let stretched = || {
-                let format = |f: u32| plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32));
-                let from = (&color.resource, format(color.view_format(0, false, 0).unwrap_or(color.format)));
-                let into = (between.as_ref().unwrap_or(&out.resource), format(out.format));
-                stretch::record(&renderer.device, list, from, render, into, output, jitter)
-            };
+            let stretched = || stretched_into(&renderer.device, list, &color, render, between.as_ref().unwrap_or(&out.resource), &out, output, jitter);
             // (No DLSS is made for one picture or two: its memory is more than a full card has.)
             if rr::on() && asked.feature.is_none() && stretch::wanted(missed) {
                 match stretched() {
@@ -1315,6 +1405,21 @@ mod tests {
         assert!(!rests(refused, of, now + AGAIN) && !rests(None, of, now));
         assert!(!rests(refused, (of.0, of.1, PRESET_K), now), "another model");
         assert!(!rests(refused, ([960, 544], of.1, of.2), now), "another size");
+    }
+
+    /// Ten seconds after the first refusal, twice as long after each other one, and never not again.
+    #[test]
+    fn a_refused_fsr_is_asked_again_less_and_less_often() {
+        let (start, second) = (Instant::now(), Duration::from_secs(1));
+        // SAFETY: as long as a description, all of it nought, with nothing behind it in its chain.
+        let of = unsafe { fsr::Described::of([0u64; 6].as_ptr().cast()) };
+        let (mut wanting, mut now) = (Wanting::new(of, start), start);
+        for wait in [10u32, 20, 40, 80, 160, 300, 300, 300, 300, 300, 300] {
+            assert!(!wanting.is_due(now) && !wanting.is_due(now + second * (wait - 1)), "{wait}");
+            now += second * wait;
+            assert!(wanting.is_due(now), "{wait}");
+            wanting.refused(now);
+        }
     }
 
     #[test]

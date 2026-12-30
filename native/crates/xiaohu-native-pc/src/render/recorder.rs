@@ -53,7 +53,7 @@ use super::work;
 use super::decode::BufferView;
 use super::views::{asked_for, BLOCK, Blocks, Mapped, NULL, RawView, SYSTEM, TITLE, Views, WORDS, short_word};
 use crate::d3d::err;
-use crate::engine::parts::{DISCARDS, EXACT_WAITS, ONE_WAIT, SAME_VIEWS};
+use crate::engine::parts::{CUTOUT_SHADOWS_NEAR, DISCARDS, EXACT_WAITS, ONE_WAIT, SAME_VIEWS, TEXTURE_WAITS};
 use crate::title::get;
 
 /// A piece of the tables' buffer a recorder writes words and constants to.
@@ -349,9 +349,11 @@ impl Renderer {
         let (of, all) = (Arc::downgrade(&views), lists.clone());
         textures.on_want_of_room(Box::new(move |these| {
             let (due, mut old) = (super::reset::is_due(), None);
+            let (part, mut levels) = (super::upscaler::taken_part(), None);
             let still = all.still(&mut || {
                 if let Some(views) = of.upgrade() {
                     views.let_go_of(these);
+                    levels = part.and_then(|part| views.samplers_follow(part));
                 }
                 if due.is_some() {
                     old = Some(super::reset::takes());
@@ -361,6 +363,15 @@ impl Renderer {
                 (Some(old), _) => old.goes(),
                 (None, Some(began)) => super::reset::again(began),
                 (None, None) => {}
+            }
+            match (part, levels) {
+                (Some(part), Some([_, 0])) if part < 0.999 => {
+                    tracing::info!("PC renderer: the game began in native size, so its textures get the finer levels for {part:.3} of the width at the next start only");
+                }
+                (Some(part), Some([written, of])) if written != 0 => {
+                    tracing::info!("PC renderer: the levels of textures go with the size: {written} of {of} samplers anew for {part:.3} of the output's width");
+                }
+                _ => {}
             }
             still
         }));
@@ -521,6 +532,7 @@ impl Renderer {
         self.views.hangs.store(hangs, Relaxed);
         self.views.frame();
         self.rays.frame();
+        self.views.structures(&self.rays);
     }
 
     /// What there is only so much of ([`super::room_left`]), and what happened for want of it.
@@ -1366,7 +1378,8 @@ impl Recorder {
                         self.written_anew(object, sub);
                     }
                     // What a copy or shaders wrote, without a change of our layout to wait for it.
-                    let waits = if self.exact() { !known || at_the_same_place(layouts, access) } else { matches!(layouts[0], WRITTEN | 8 | 10) };
+                    // (Of the rest the usual form waits for nothing: [`TEXTURE_WAITS`].)
+                    let waits = if self.exact() || TEXTURE_WAITS.on() { !known || at_the_same_place(layouts, access) } else { matches!(layouts[0], WRITTEN | 8 | 10) };
                     if waits {
                         self.waits_as_said(sync, access);
                     }
@@ -1408,6 +1421,10 @@ impl Recorder {
     /// One texture barrier of the engine's: its layouts before and after, the texture, the part. Whether it is one of ours.
     pub(crate) fn texture_barrier(&mut self, layouts: [u32; 2], object: usize, sub: [u32; 6]) -> bool {
         let after = layouts[1];
+        // (For whoever reads: depth, shaders, a copy.)
+        if matches!(after, 5..=7) {
+            self.r.textures.read_late(object, "shaders or a copy, as a barrier says");
+        }
         let Some(tex) = self.r.texture(object, after == WRITTEN) else { return false };
         // (Targets become ones when they are bound.)
         let target = matches!(after, 2 | 4);
@@ -1461,6 +1478,11 @@ impl Recorder {
                 r.why(&why);
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (targets)", None, None, None);
+                return;
+            }
+            if CUTOUT_SHADOWS_NEAR.on() && super::purpose::is_far_cutout(self.program.as_ref().map_or("", |(_, p)| p.title), crate::engine::order::phase()) {
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(Pipe::Graphics, "LEFT OUT (a far cutout's shadow)", None, None, None);
                 return;
             }
             let (mut made, mut quad) = made;
@@ -2130,6 +2152,9 @@ impl Recorder {
             self.targets_of = Some((views, colours));
             if rr::makes() {
                 rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
+            }
+            if super::reactive_mask::enabled() {
+                super::reactive_mask::targets(&formats[..colours as usize], &self.bound, r.space.frames());
             }
         }
         self.tracker.bind(&self.bound);

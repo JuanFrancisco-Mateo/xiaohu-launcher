@@ -403,6 +403,8 @@ fn over(code: u32) -> ! {
     if code != ABORTED {
         crate::render::nothing_in_hand();
     }
+    crate::mods::ended(code);
+    crate::safe_start::ended(code);
     // (The game may have drawn on while its saves were waited for.)
     crate::render::drawn_is_written(Duration::from_millis(800), true);
     crate::render::record_flush();
@@ -583,6 +585,7 @@ fn begin_anew(why: &str, with: impl FnOnce(&mut std::process::Command) + Send + 
             let mut new = std::process::Command::new(exe);
             // (What the menu's rows set is read from its file again; left there, it would count as the player's own.)
             crate::panels::set_by_rows().into_iter().for_each(|name| _ = new.env_remove(name));
+            crate::safe_start::gives_back(&mut new);
             with(&mut new);
             waits_for_us(&mut new);
             new.spawn()

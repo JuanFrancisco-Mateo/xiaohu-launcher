@@ -34,6 +34,7 @@ use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
 use super::files::{self, FileTexture, Files, For, Seen, Shows};
 use super::places::Places;
+use super::rays::Rays;
 use super::records::{self, SHAPES, Says, Shapes, Words};
 use super::resources::{self, Hears, Name, What};
 use super::samplers::{self, Samplers};
@@ -103,6 +104,120 @@ fn unsigned_twin(format: u32) -> Option<u32> {
     }
 }
 
+/// Whether views of structures for rays in the heap are counted and the first ones named: `XIAOHU_NATIVE_SAY_LAMP_RAYS=1` (off by itself). The shadows of
+/// lamps by rays ("Ray-traced local shadows" above Low) take the structure of a light from the heap where its record names a slot, and trace only a slot
+/// with the mark [`xiaohu_native_shader::emit::SHIFT_STRUCTURE`]. Without [`shows_lamp_structures`] nothing here
+/// writes that mark, so such rays find nothing (what else shades those lamps stays).
+fn says_lamp_rays() -> bool {
+    static SAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SAYS.get_or_init(|| {
+        const SWITCH: &str = "XIAOHU_NATIVE_SAY_LAMP_RAYS";
+        let on = xiaohu_native_core::switch::on(SWITCH);
+        if on {
+            tracing::info!("PC renderer: structures for rays in the heap are counted ({SWITCH}=1)");
+        }
+        on
+    })
+}
+
+/// Whether views of structures for rays in the heap show them, with the mark: `XIAOHU_NATIVE_LAMP_STRUCTURES=1` (off by itself). Without it the lamps that
+/// "Ray-traced local shadows" above Low gives structures of their own shine through walls, and what is built for them is built for nothing.
+pub(crate) fn shows_lamp_structures() -> bool {
+    static SHOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if TEST_LAMPS.get() {
+        return true;
+    }
+    *SHOWS.get_or_init(|| {
+        const SWITCH: &str = "XIAOHU_NATIVE_LAMP_STRUCTURES";
+        let on = xiaohu_native_core::switch::on(SWITCH);
+        if on {
+            tracing::info!("PC renderer: the lamps' own structures for rays are shown to the programs that trace their shadows ({SWITCH}=1)");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`shows_lamp_structures`] on this thread.
+    static TEST_LAMPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What the list of shifts has for a slot that shows a structure for rays (`xiaohu_native_shader::emit::SHIFT_STRUCTURE`; `shows_structure` in
+/// `shaders/replace/trace_shadow_rays.hlsli`): rays begin in no other slot.
+const STRUCTURE_MARK: u32 = 0x80;
+
+/// The address of the structure for rays the record shows, if it shows one.
+fn structure_shown(says: &Says) -> Option<u64> {
+    match says {
+        Says::Shader { desc, .. } => structure_in(desc.as_ref()),
+        Says::Placed { unordered: false, desc, .. } => structure_in(desc.first_chunk::<10>()),
+        _ => None,
+    }
+}
+
+/// A persistent slot whose record shows a structure for rays.
+///
+/// A program reads the slot's mark, and where it is there it begins a ray in what the view shows. A ray that begins in a view of nothing, or in memory
+/// nothing was built in, can stop the card for good (AMD's RX 6000 do). So the view is written while there is no mark, and the mark comes when no list
+/// from before the build or the view can be under way; when the structure goes only the mark does, for its memory outlasts those lists.
+struct Traced {
+    turn: u32,
+    at: u64,
+    /// Not before this frame may the view be written: the slot had a mark, and lists under way may go by it still.
+    from: u64,
+    viewed: bool,
+    /// Since which frame both the view and a structure are there.
+    since: Option<u64>,
+    marked: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Nothing,
+    View,
+    Mark,
+    Unmark,
+}
+
+impl Traced {
+    /// What is to be done with the slot at the end of a frame. `stands`: a structure of instances is there; `hangs`: frames say nothing of what the card
+    /// is through with ([`Views::hangs`]).
+    fn step(&mut self, stands: bool, hangs: bool, now: u64) -> Step {
+        if !stands {
+            self.since = None;
+            return if std::mem::take(&mut self.marked) { Step::Unmark } else { Step::Nothing };
+        }
+        if self.marked {
+            return Step::Nothing;
+        }
+        if hangs {
+            (self.since, self.from) = (None, now + FRAMES);
+            return Step::Nothing;
+        }
+        if !self.viewed {
+            if now < self.from {
+                return Step::Nothing;
+            }
+            (self.viewed, self.since) = (true, Some(now));
+            return Step::View;
+        }
+        if *self.since.get_or_insert(now) + FRAMES > now {
+            return Step::Nothing;
+        }
+        self.marked = true;
+        Step::Mark
+    }
+}
+
+/// The address of the structure for rays a view's description shows, if it shows one.
+fn structure_in(desc: Option<&[u32; 10]>) -> Option<u64> {
+    let d = desc?;
+    let at = u64::from(d[4]) | u64::from(d[5]) << 32;
+    (d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32 && at != 0).then_some(at)
+}
+
 /// A buffer of ours the processor writes in place.
 pub(crate) struct Mapped {
     pub(crate) resource: ID3D12Resource,
@@ -152,6 +267,13 @@ impl Mapped {
             resource.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
             Ok(Mapped { va: resource.GetGPUVirtualAddress(), cpu: cpu as usize, resource, bytes, short: 0 })
         }
+    }
+
+    /// What is there. (Slow: the card's memory, read by the processor.)
+    fn word(&self, entry: u32) -> u32 {
+        debug_assert!(u64::from(entry) * 4 < self.bytes);
+        // SAFETY: as [`Self::put`].
+        unsafe { (self.cpu as *const u32).add(entry as usize).read_volatile() }
     }
 
     #[inline]
@@ -587,6 +709,10 @@ pub(crate) struct Counts {
     copied: AtomicU64,
     copied_bytes: AtomicU64,
     changed: AtomicU64,
+    /// Slots with the mark of a structure for rays now, the most there were, and how often one got it ([`Views::structures`]).
+    marked: AtomicU64,
+    marked_most: AtomicU64,
+    marks: AtomicU64,
 }
 
 /// The decoded outcome of [`Views::raw_view`]: a draw's own buffer view, or one the old path describes.
@@ -596,6 +722,15 @@ pub(crate) enum RawView {
     None,
     /// Needs the legacy translation in [`Views::raw_bytes`].
     Other,
+}
+
+/// See [`Views::samplers_follow`].
+#[derive(Default)]
+struct Following {
+    /// How much of the output's width they were last made for (`None`: they are as the engine made them).
+    part: Option<f32>,
+    /// By the slot: the engine's record, and what stands there.
+    slots: HashMap<u32, (samplers::Record, [u32; 13])>,
 }
 
 /// See the module.
@@ -621,6 +756,8 @@ pub(crate) struct Views {
     places: Places,
     shapes: Shapes,
     described: Samplers,
+    /// Those of the engine's samplers that go by the size that is drawn ([`Views::samplers_follow`]).
+    following: Mutex<Following>,
     /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
     shows: Box<[Mutex<HashMap<u32, Shown>>]>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
@@ -652,6 +789,8 @@ pub(crate) struct Views {
     any_bare: AtomicBool,
     /// Views of the title's own memory where that may be another soon ([`Space::may_go`]): the bytes, the slot, its turn, and what the record says.
     loose: Mutex<Vec<([u64; 2], u32, u32, Says)>>,
+    /// Slots that show structures for rays, or are to ([`Views::structures`]). (Whoever has [`Places::making`] of a slot may lock it, never the other way.)
+    traced: Mutex<HashMap<u32, Traced>>,
     pub(crate) counts: Counts,
     nulls: Mutex<HashMap<String, u64>>,
 }
@@ -685,6 +824,7 @@ impl Views {
             places: Places::new(TITLE),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
+            following: Mutex::default(),
             shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             unborn: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
@@ -711,6 +851,7 @@ impl Views {
             bare: Mutex::new(Vec::new()),
             any_bare: AtomicBool::new(false),
             loose: Mutex::new(Vec::new()),
+            traced: Mutex::default(),
             counts: Counts::default(),
             nulls: Mutex::new(HashMap::new()),
         });
@@ -1311,6 +1452,15 @@ impl Views {
     }
 
     fn describe_with(&self, slot: u32, r: &Says, last: bool) {
+        // (A draw's own is bound by its address: [`super::recorder`], `structure_of`.)
+        if shows_lamp_structures() && !Self::of_ring(slot) {
+            if let Some(at) = structure_shown(r) {
+                return self.structure(slot, at);
+            }
+            if matches!(r, Says::Constant { address: 0, .. } | Says::Constant { size: 0, .. }) && self.structure_ends(slot) {
+                return;
+            }
+        }
         match r {
             Says::Constant { address, size } => {
                 self.counts.constants.fetch_add(1, Relaxed);
@@ -1345,6 +1495,10 @@ impl Views {
                         // (Without an object it is one of the engine's views of nothing.)
                         if resource.object != 0 {
                             self.why_of("a view of an object that is gone", || format!("slot {slot}: {:#x} as {desc:?}", resource.object));
+                        } else if says_lamp_rays()
+                            && let Some(at) = structure_in(desc.as_ref())
+                        {
+                            self.why_of("a structure for rays in the heap: the rays of lamps that name it find nothing", || format!("slot {slot}: {at:#x}"));
                         }
                         self.null(slot, 4);
                     }
@@ -1377,6 +1531,99 @@ impl Views {
                     }
                 }
             }
+        }
+    }
+
+    fn traced(&self) -> MutexGuard<'_, HashMap<u32, Traced>> {
+        self.traced.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The persistent slot is to show the structure for rays at `at`: it does as soon as one stands there ([`Self::structures`]).
+    fn structure(&self, slot: u32, at: u64) {
+        let turn = self.turns[slot as usize].load(Relaxed);
+        let before = self.traced().get(&slot).filter(|t| t.turn == turn).map(|t| (t.at, t.marked, t.from));
+        // (The same once more: what is there stays.)
+        if before.is_some_and(|(was, ..)| was == at) {
+            return;
+        }
+        let turn = self.turn(slot, None);
+        let now = self.frame.load(Relaxed);
+        let mut from = 0;
+        match before {
+            // (What it shows stays until no list goes by the mark any more.)
+            Some((_, true, _)) => {
+                self.shifts.put(slot, 0);
+                from = now + FRAMES;
+            }
+            Some((_, false, until)) if until > now => from = until,
+            _ => self.null(slot, 4),
+        }
+        self.traced().insert(slot, Traced { turn, at, from, viewed: false, since: None, marked: false });
+    }
+
+    /// The engine empties the record of a slot. One with the mark of a structure loses that alone: lists under way may have read it, and are to find the view
+    /// it stands for. Whether it had one.
+    fn structure_ends(&self, slot: u32) -> bool {
+        let turn = self.turns[slot as usize].load(Relaxed);
+        if self.traced().get(&slot).is_none_or(|t| t.turn != turn || !t.marked) {
+            return false;
+        }
+        self.shifts.put(slot, 0);
+        self.turn(slot, None);
+        self.traced().remove(&slot);
+        true
+    }
+
+    /// Once a frame: what the slots of structures for rays show, and which have the mark ([`Traced`]).
+    pub(super) fn structures(&self, rays: &Rays) {
+        if !shows_lamp_structures() {
+            return;
+        }
+        let (now, hangs) = (self.frame.load(Relaxed), self.hangs.load(Relaxed));
+        let slots: Vec<u32> = self.traced().keys().copied().collect();
+        let mut marked = 0;
+        for slot in slots {
+            let _making = self.places.making(slot);
+            let mut all = self.traced();
+            let Some(t) = all.get_mut(&slot) else { continue };
+            // (It shows something else by now, and whoever wrote that took the mark away. Only a place that borrows from now on left its own slot as it was.)
+            if self.turns[slot as usize].load(Relaxed) != t.turn {
+                if t.marked && self.shifts.word(slot) == STRUCTURE_MARK {
+                    self.shifts.put(slot, 0);
+                }
+                all.remove(&slot);
+                continue;
+            }
+            match t.step(rays.stands(t.at), hangs, now) {
+                Step::Nothing => {}
+                Step::View => self.structure_view(slot, t.at),
+                // (Not [`Self::says`]: to every other program this is no view of bytes, and has no shift.)
+                Step::Mark => {
+                    self.shifts.put(slot, STRUCTURE_MARK);
+                    if self.counts.marks.fetch_add(1, Relaxed) == 0 {
+                        tracing::info!("PC renderer: the first structure for rays in the heap is shown to programs, at {:#x} in slot {slot}", t.at);
+                    }
+                }
+                Step::Unmark => self.shifts.put(slot, 0),
+            }
+            marked += u64::from(t.marked);
+        }
+        self.counts.marked.store(marked, Relaxed);
+        self.counts.marked_most.fetch_max(marked, Relaxed);
+    }
+
+    fn structure_view(&self, slot: u32, at: u64) {
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: at },
+            },
+        };
+        for h in [&self.plain, &self.seen] {
+            // SAFETY: a view of a structure that stands, by its address, in our own heap.
+            unsafe { self.device.CreateShaderResourceView(None, Some(&desc), h.at(slot)) };
         }
     }
 
@@ -1859,10 +2106,49 @@ impl Views {
     pub(crate) unsafe fn sampler_record(&self, slot: u32, record: u64) {
         self.counts.samplers.fetch_add(1, Relaxed);
         // SAFETY: the caller's.
-        match self.described.read(&unsafe { get::<samplers::Record>(record as usize) }) {
+        let record = unsafe { get::<samplers::Record>(record as usize) };
+        match self.described.read(&record) {
+            Some(words) if slot < SAMPLERS && self.described.follows() => {
+                let mut all = self.following.lock().unwrap_or_else(|e| e.into_inner());
+                // (A record of the start says what was right for the size of the start.)
+                let words = all.part.and_then(|part| self.described.again(&record, part)).unwrap_or(*words);
+                self.sampler(slot, &words);
+                if record[2] == 0 {
+                    all.slots.remove(&slot);
+                } else {
+                    all.slots.insert(slot, (record, words));
+                }
+            }
             Some(words) if slot < SAMPLERS => self.sampler(slot, words),
             _ => self.why("a sampler record that is none"),
         }
+    }
+
+    /// `part` of the output's width is drawn from here on: the engine's samplers become what they would be after a start in that size. How many were
+    /// written, and how many go by the size at all; nothing where they were seen to for it, or are not to follow (`XIAOHU_NATIVE_LIVE_MIP_BIAS`).
+    ///
+    /// Only while the card is through with every list there was, and none is begun ([`Lists::still`](super::submit)): lists read the heap itself.
+    pub(super) fn samplers_follow(&self, part: f32) -> Option<[usize; 2]> {
+        if !self.described.follows() {
+            return None;
+        }
+        // (Never waited for here. The next such moment will do.)
+        let mut all = self.following.try_lock().ok()?;
+        if all.part == Some(part) {
+            return None;
+        }
+        all.part = Some(part);
+        let mut written = 0;
+        for (&slot, (record, stands)) in &mut all.slots {
+            if let Some(words) = self.described.again(record, part)
+                && words != *stands
+            {
+                self.sampler(slot, &words);
+                *stands = words;
+                written += 1;
+            }
+        }
+        Some([written, all.slots.len()])
     }
 
     /// Copies views into a row of the ring that programs see.
@@ -2020,9 +2306,15 @@ impl Views {
         let mut n: Vec<(String, u64)> = self.nulls.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect();
         n.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         n.truncate(12);
+        let lamps = if shows_lamp_structures() {
+            let n = |v: &AtomicU64| v.load(Relaxed);
+            format!("; {} of {} slots of structures for rays have the mark, {} at the most, given {} times", n(&c.marked), self.traced().len(), n(&c.marked_most), n(&c.marks))
+        } else {
+            String::new()
+        };
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
         format!(
-            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones",
+            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{lamps}",
             c.ended.load(Relaxed),
             c.ended_bytes.load(Relaxed) >> 20,
             c.records.load(Relaxed),
@@ -2273,6 +2565,100 @@ mod tests {
     use crate::render::testgpu::Gpu;
 
     const NOTHING: Says = Says::Constant { address: 0, size: 0 };
+
+    #[test]
+    fn a_structure_for_rays_is_known_by_its_view() {
+        let mut desc = [0u32; 10];
+        (desc[1], desc[4], desc[5]) = (11, 0x4000_0100, 3);
+        assert_eq!(structure_in(Some(&desc)), Some(0x3_4000_0100));
+        assert_eq!(structure_in(Some(&[0, 11, 0, 0, 0, 0, 0, 0, 0, 0])), None, "a view of nothing");
+        desc[1] = 4;
+        assert_eq!(structure_in(Some(&desc)), None, "a texture");
+        assert_eq!(structure_in(None), None);
+    }
+
+    /// The mark comes when both the view and the structure have been there for as long as a list may be under way, and goes with the structure; the view
+    /// of a slot that had a mark is not written over sooner either.
+    #[test]
+    fn a_slot_has_the_mark_only_where_no_list_can_go_wrong_by_it() {
+        let new = |from| Traced { turn: 1, at: 0x100, from, viewed: false, since: None, marked: false };
+        let mut t = new(0);
+        assert_eq!((t.step(false, false, 10), t.step(true, false, 11)), (Step::Nothing, Step::View));
+        for now in 12..11 + FRAMES {
+            assert_eq!(t.step(true, false, now), Step::Nothing);
+        }
+        assert_eq!((t.step(true, false, 11 + FRAMES), t.step(true, false, 12 + FRAMES)), (Step::Mark, Step::Nothing));
+        // It goes, and another is built at its address: the view is the right one still, the mark has to wait.
+        assert_eq!((t.step(false, false, 40), t.step(false, false, 41), t.step(true, false, 42)), (Step::Unmark, Step::Nothing, Step::Nothing));
+        assert_eq!((t.step(true, false, 41 + FRAMES), t.step(true, false, 42 + FRAMES)), (Step::Nothing, Step::Mark));
+        // One that had a mark for another structure.
+        let mut t = new(20);
+        assert_eq!((t.step(true, false, 19), t.step(true, false, 20), t.step(true, false, 21)), (Step::Nothing, Step::View, Step::Nothing));
+        // A list does not end: frames say nothing then, and count from when it did.
+        assert_eq!((t.step(true, true, 25), t.step(true, false, 26), t.step(true, false, 25 + FRAMES)), (Step::Nothing, Step::Nothing, Step::Nothing));
+        assert_eq!(t.step(true, false, 26 + FRAMES), Step::Mark);
+        assert_eq!(t.step(true, true, 27 + FRAMES), Step::Nothing, "what has it keeps it");
+    }
+
+    #[test]
+    fn a_slot_shows_a_lamps_structure_while_one_stands() {
+        use crate::render::rays::Built;
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let rays = Rays::new(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap()).expect("structures for rays");
+        let (a, b) = (rays.take(4096).expect("memory"), rays.take(4096).expect("memory"));
+        let view = |at: u64| Says::Shader { resource: Name { object: 0, turn: 0 }, desc: Some([0, 11, 0x1688, 0, at as u32, (at >> 32) as u32, 0, 0, 0, 0]) };
+        let mark = |slot: u32| v.shifts.word(slot);
+        let frames = |n: u64| {
+            for _ in 0..n {
+                v.frame();
+                rays.frame();
+                v.structures(&rays);
+            }
+        };
+        let is = Built { flags: 0, sum: 0, small: false };
+        TEST_LAMPS.set(true);
+        rays.built(a, is, 0, true);
+        v.describe(60, &view(a));
+        v.describe(61, &view(b));
+        frames(FRAMES);
+        assert_eq!(mark(60), 0, "lists from before may be under way");
+        frames(1);
+        assert_eq!((mark(60), mark(61), v.shift(60), v.word(60, true)), (0x80, 0, 0, 60), "nothing is built at the other");
+        // One of geometry is nothing a ray may begin in.
+        rays.built(b, is, 0, false);
+        frames(2 * FRAMES);
+        assert_eq!(mark(61), 0);
+        // The same view once more changes nothing; another structure has to wait for the view and then for the mark.
+        v.describe(60, &view(a));
+        frames(1);
+        assert_eq!(mark(60), 0x80);
+        rays.built(b, is, 0, true);
+        v.describe(60, &view(b));
+        assert_eq!(mark(60), 0);
+        frames(2 * FRAMES - 1);
+        assert_eq!((mark(60), mark(61)), (0, 0x80));
+        frames(1);
+        assert_eq!(mark(60), 0x80);
+        // The one slot shows something else, and the other's structure goes.
+        v.describe(61, &NOTHING);
+        assert_eq!((mark(61), v.traced().len()), (0, 1), "emptied: the mark goes at once");
+        rays.given_back(b, "");
+        frames(1);
+        assert_eq!((mark(60), v.traced().len()), (0, 1));
+        // A place that borrows another's view from now on leaves its own slot as it was: not with the mark.
+        v.describe(62, &view(a));
+        frames(FRAMES + 1);
+        assert_eq!(mark(62), 0x80);
+        v.turn(62, None);
+        frames(1);
+        assert_eq!((mark(62), v.traced().len()), (0, 1));
+        TEST_LAMPS.set(false);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
 
     #[test]
     fn blocks_go_round_and_say_when_they_are_too_few() {

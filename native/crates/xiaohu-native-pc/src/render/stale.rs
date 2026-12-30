@@ -10,7 +10,7 @@
 //! When there is not enough of the card's memory for everybody, Windows puts away what counts least, and what was ever drawn into counts more than all the
 //! rest by itself: so the textures of the files went, which the picture is made of, and the forgotten ones stayed. What is surely over with counts least
 //! instead. Nothing of it is lost, and it counts as before from the moment something is done with it again.
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -34,6 +34,22 @@ static NOW: AtomicU32 = AtomicU32::new(0);
 pub(super) fn frame() -> Option<u32> {
     let now = NOW.fetch_add(1, Relaxed) + 1;
     now.is_multiple_of(EVERY).then_some(now)
+}
+
+/// Those that counted least and are used again, and their bytes. Windows may have put them away meanwhile, and then the card draws in ordinary memory until
+/// they are back. (An RTX 5070 drew some 60 frames of 58 to 133 ms, 29 Dec 2026, while all that was outside were 123 MiB of what counts least; 208 MiB of what
+/// counts least were used again in those ten seconds.)
+static AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(super) fn used_again(bytes: u64) {
+    AGAIN[0].fetch_add(1, Relaxed);
+    AGAIN[1].fetch_add(bytes, Relaxed);
+}
+
+/// How many that were since the start, and their MiB.
+pub(super) fn again_line() -> String {
+    let [n, bytes] = AGAIN.each_ref().map(|n| n.load(Relaxed));
+    format!("; {n} with {} MiB of those that went first were used again", bytes >> 20)
 }
 
 /// The number of the frame that is under way.
@@ -127,6 +143,24 @@ pub(super) fn written_over(l: &Lies, all: &[Lies]) -> bool {
     known(l) && all.iter().any(|o| known(o) && o.last > l.last && o.at < l.at.saturating_add(l.bytes) && l.at < o.at.saturating_add(o.bytes))
 }
 
+/// Of which of these nothing at all is left on the console: every page behind it was written by another since. `pages`: the numbers of the pages behind one, if
+/// they are all known ([`crate::system::memory::pool_pages_of`]: small ones, no more than the pool has). `since`: the frame up to which others may have lain
+/// on other pages than now; what was written until then says nothing.
+///
+/// [`written_over`] goes by addresses, and the engine lays the same page behind several of them.
+pub(super) fn buried(all: &[Lies], since: u32, pages: impl Fn(&Lies) -> Option<Box<[u64]>>) -> Vec<bool> {
+    let behind: Vec<Option<Box<[u64]>>> = all.iter().map(|l| if l.at != 0 && l.bytes != 0 { pages(l) } else { None }).collect();
+    // (In which frame each page was written at last, by its number.)
+    let mut last = vec![0u32; behind.iter().flatten().flat_map(|pages| pages.iter()).max().map_or(0, |&most| most as usize + 1)];
+    for (l, pages) in all.iter().zip(&behind) {
+        for &page in pages.iter().flat_map(|pages| pages.iter()) {
+            last[page as usize] = l.last.max(last[page as usize]);
+        }
+    }
+    let gone = |l: &Lies, pages: &[u64]| !pages.is_empty() && pages.iter().all(|&page| last[page as usize] > l.last.max(since));
+    all.iter().zip(&behind).map(|(l, pages)| pages.as_ref().is_some_and(|pages| gone(l, pages))).collect()
+}
+
 /// These count least when the card has not enough for everybody, or as much as others that are drawn into.
 pub(super) fn count(these: &[&ID3D12Resource], least: bool) {
     let Some(one) = these.first() else { return };
@@ -149,6 +183,43 @@ pub(super) fn count(these: &[&ID3D12Resource], least: bool) {
             let _ = device.SetResidencyPriority(all.len() as u32, all.as_ptr(), how.as_ptr());
         }
     }
+}
+
+/// The frame in which the world was drawn at last, if it stands still now: the pause menu, the map. `lasts`: when each texture that is drawn into was last
+/// written. More of them stopped together then than are written now. Whoever was written shortly before it is only waiting ([`waits`]): when the menu
+/// closes, all of them are written in one frame. (A player's log, 29 Dec 2026: 501 with 1104 MiB were old, and 2.4 s later, in the menu, 1031 with 2370.)
+///
+/// Frames in a menu are short, 124 to 731 a second there, so 600 of them are over after one to five seconds.
+pub(super) fn stood_still(mut lasts: Vec<u32>, now: u32) -> Option<u32> {
+    /// The frame's own are written within so many frames: some take turns.
+    const TOGETHER: u32 = 8;
+    /// Fewer are no frame.
+    const A_FRAME: usize = 40;
+    lasts.sort_unstable();
+    let idle = lasts.partition_point(|&last| now.saturating_sub(last) >= TOGETHER);
+    let (mut most, mut stop, mut first) = (0, 0, 0);
+    for (n, &last) in lasts[..idle].iter().enumerate() {
+        while last - lasts[first] >= TOGETHER {
+            first += 1;
+        }
+        if n + 1 - first >= most {
+            (most, stop) = (n + 1 - first, last);
+        }
+    }
+    (most >= A_FRAME && most > lasts.len() - idle).then_some(stop)
+}
+
+/// Whether one that was written at last in frame `last` was in use when the world stopped in frame `stop` ([`stood_still`]).
+pub(super) fn waits(last: u32, stop: u32) -> bool {
+    last <= stop && stop - last < LATELY
+}
+
+/// Takes those of `all` out of `found` that only wait for the world to go on ([`waits`]). `stop`: [`stood_still`]. Which ones that were.
+pub(super) fn leave_waiting(found: &mut [bool], all: &[Lies], stop: Option<u32>) -> Vec<usize> {
+    let Some(stop) = stop else { return Vec::new() };
+    let its: Vec<usize> = all.iter().zip(&*found).enumerate().filter(|(_, (l, found))| **found && waits(l.last, stop)).map(|(n, _)| n).collect();
+    its.iter().for_each(|&n| found[n] = false);
+    its
 }
 
 #[cfg(test)]
@@ -203,11 +274,44 @@ mod tests {
     }
 
     #[test]
+    fn the_worlds_pictures_wait_while_a_menu_is_open() {
+        // (The world's, written in frames 995 to 1000; two maps from long before; the menu's.)
+        let world = |n: u32| (0..n).map(|i| 1000 - i % 6);
+        let all = |world_s: u32, menu_s: usize, now: u32| -> Vec<u32> { world(world_s).chain([100, 100]).chain(vec![now; menu_s]).collect() };
+        assert_eq!(stood_still(all(200, 20, 1700), 1700), Some(1000));
+        assert_eq!(stood_still(all(200, 20, 1008), 1008), Some(1000), "in whatever order they come, and soon");
+        // The world is drawn: nobody waits. Nor for a few that stopped together, nor for as many as are drawn now.
+        assert_eq!(stood_still(all(200, 0, 1000), 1000), None);
+        assert_eq!((stood_still(all(39, 5, 1700), 1700), stood_still(all(100, 100, 1700), 1700), stood_still(Vec::new(), 1700)), (None, None, None));
+        // In use when it stopped, and not: written long before, or by the menu.
+        assert!(waits(1000, 1000) && waits(1000 - LATELY + 1, 1000) && !waits(1000 - LATELY, 1000) && !waits(1001, 1000));
+    }
+
+    #[test]
+    fn what_waits_for_the_world_is_not_among_the_dead() {
+        let at = |last: u32| Lies { at: 1, bytes: 4, size: [1024, 1024], last };
+        // (One of the world's, one from long before, one of the menu's; and one of the world's nobody found.)
+        let all = [at(998), at(100), at(1700), at(1000)];
+        let mut found = [true, true, false, false];
+        assert_eq!((leave_waiting(&mut found, &all, Some(1000)), found), (vec![0], [false, true, false, false]));
+        // The world is drawn: nobody waits.
+        let mut found = [true; 4];
+        assert!(leave_waiting(&mut found, &all, None).is_empty() && found == [true; 4]);
+    }
+
+    #[test]
     fn it_counts_as_before_once_something_is_done_with_it() {
         let used = Used::now();
         assert!(!used.again() && !used.is_least());
         assert!(used.goes_first() && !used.goes_first() && used.is_least());
         assert!(used.again() && !used.again() && !used.is_least());
+    }
+
+    #[test]
+    fn what_is_used_again_is_counted() {
+        let before = AGAIN[1].load(Relaxed);
+        used_again(5 << 20);
+        assert!(AGAIN[1].load(Relaxed) >= before + (5 << 20) && again_line().ends_with("were used again"), "{}", again_line());
     }
 
     #[test]
@@ -222,5 +326,33 @@ mod tests {
         // Nobody knows where the other lies, or how large either is.
         assert!(!written_over(&one, &[at(0, u64::MAX, 101), at(0x1000_0000, 0, 101)]));
         assert!(!written_over(&at(0x1000_8000, 0, 100), &[at(0x1000_0000, 4 << 20, 101)]));
+    }
+
+    #[test]
+    fn a_target_is_buried_when_others_were_written_on_all_of_its_pages() {
+        let at = |at: u64, last: u32| Lies { at, bytes: 4, size: [1024, 1024], last };
+        // (Each at an address of its own; the pages say who lies over whom.)
+        let pages = |l: &Lies| -> Option<Box<[u64]>> {
+            let these: &[u64] = match l.at {
+                1 => &[1, 2, 3, 4],
+                2 => &[1, 2],
+                3 => &[3, 4, 5],
+                4 => &[9],
+                _ => return None,
+            };
+            Some(these.into())
+        };
+        let of = |all: &[Lies]| buried(all, 0, pages);
+        assert_eq!(of(&[at(1, 100), at(2, 101), at(3, 101), at(4, 5)]), [true, false, false, false], "two together cover the first");
+        // One half is left, or the other was written before it, or in the same frame.
+        let first = |all: &[Lies]| of(all)[0];
+        assert!(!first(&[at(1, 100), at(2, 101)]) && !first(&[at(1, 100), at(2, 101), at(3, 99)]) && !first(&[at(1, 100), at(2, 101), at(3, 100)]));
+        // Whoever lies under a larger one, though that is old by now.
+        assert_eq!(of(&[at(2, 7), at(1, 8)]), [true, false]);
+        // The pages came to lie as they do in frame 101: what was written until then may have been elsewhere.
+        let two = [at(1, 100), at(2, 102), at(3, 102)];
+        assert_eq!((buried(&two, 101, pages)[0], buried(&two, 102, pages)[0]), (true, false));
+        // Nobody knows its pages, its address or its size.
+        assert_eq!(of(&[at(7, 1), at(0, 1), Lies { bytes: 0, ..at(1, 1) }, at(1, 9)]), [false; 4]);
     }
 }

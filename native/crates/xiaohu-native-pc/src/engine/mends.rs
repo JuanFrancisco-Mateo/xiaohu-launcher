@@ -8,6 +8,7 @@
 //! - `far_corners`: flowers and other small things near the player are gone for single frames, with the camera still too.
 //! - `water_glass`: windows are black when they are seen from under water.
 //! - `phone_light` (asked for): the eye forgets the dark or the light it had got used to when the phone is opened.
+//! - `tree_fade` (asked for): a tree goes over from its flat picture to the real one within a few metres, which is seen as a jump.
 //! - `timer_carry` (asked for): whole-millisecond timer steps drop each frame's fraction and run slow at high frame rates.
 //! - `short_steps` (asked for): nine movements never step by less than a 30th to 120th of a second and run too fast above 60 fps.
 //! - `real_time` (asked for): a frame shorter than the limit's length moves the game on by that whole length.
@@ -24,6 +25,7 @@ mod real_time;
 mod script_rate;
 mod short_steps;
 mod timer_carry;
+mod tree_fade;
 mod water_glass;
 
 use xiaohu_native_loader::DetourError;
@@ -53,6 +55,7 @@ const MENDS: &[Mend] = &[
     far_corners::MEND,
     water_glass::MEND,
     phone_light::MEND,
+    tree_fade::MEND,
     timer_carry::MEND,
     short_steps::MEND,
     real_time::MEND,

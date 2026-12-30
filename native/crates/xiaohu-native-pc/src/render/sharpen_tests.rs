@@ -109,3 +109,33 @@ fn a_strength_is_what_each_program_takes_for_it() {
     let nis = of_nis(0.5, SIZE, false);
     assert_eq!((f32::from_bits(nis[8]), &nis[18..]), (0.4, &[0, 0, 32, 16, 0, 0, 31, 15, 0, 0][..]));
 }
+
+/// What the pass takes by itself, with what stands before and behind it in a frame; the other half is `the_last_draw_with_and_without_sharpening` in
+/// `screen_tests.rs`.
+#[test]
+#[ignore = "a measurement, for by hand"]
+fn sharpening_by_itself() {
+    let Some(gpu) = Gpu::get() else { return };
+    const TIMES: u32 = 400;
+    const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    for size in [[2560u32, 1440], [3840, 2160]] {
+        let [from, to] = [(); 2].map(|_| texture(&gpu.device, size, FORMAT).unwrap());
+        let mut pass = Pass::new(&gpu.device, PROGRAMS[1], 3, 1, 1).unwrap();
+        let constants = constants(Kind::Rcas, 0.2, size, true);
+        for round in 0..3 {
+            let began = Instant::now();
+            gpu.run(|l| {
+                for _ in 0..TIMES {
+                    turn(l, &from, Is::Home, Is::Read);
+                    turn(l, &to, Is::Home, Is::Written);
+                    pass.run(&gpu.device, l, &constants, &[Some((&from, FORMAT))], &[(&to, FORMAT)], size.map(|s| s.div_ceil(8)));
+                    turn(l, &from, Is::Read, Is::Home);
+                    turn(l, &to, Is::Written, Is::Home);
+                }
+            });
+            if round > 0 {
+                println!("{size:?}: {:.4} ms a pass", began.elapsed().as_secs_f64() * 1000.0 / f64::from(TIMES));
+            }
+        }
+    }
+}

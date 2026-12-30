@@ -43,6 +43,20 @@ impl At {
     }
 }
 
+/// A stretch of the calling thread's time, from here on.
+pub(crate) struct Stretch(At);
+
+impl Stretch {
+    pub(crate) fn begins() -> Stretch {
+        Stretch(At::now())
+    }
+
+    /// The microseconds of it that the thread ran. (The same thread asks.)
+    pub(crate) fn ran(&self) -> u32 {
+        u32::try_from(At::now().since(&self.0).1).unwrap_or(u32::MAX)
+    }
+}
+
 /// Since the last line: how many, their microseconds, those of them the thread ran, the longest.
 #[derive(Default)]
 struct Sum([AtomicU64; 4]);

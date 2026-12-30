@@ -112,6 +112,8 @@ pub struct Made {
     name: Name,
     /// The last turn ([`Pipelines::turn`]) in which a draw wanted it. 0: none did.
     last: AtomicU32,
+    /// While no draw wanted it, it goes behind the others of those ([`Pipelines::goes_late`]).
+    late: AtomicBool,
     /// Since when a thread makes it, by [`clock`]. 0: none does.
     since: AtomicU64,
 }
@@ -216,6 +218,34 @@ fn is_fresh(ahead: bool, age: Duration) -> bool {
 /// the rest of those. (That the likeliest went first before is NOTICE#28's find.)
 fn goes((last, fresh, place): (u32, bool, usize)) -> (u32, bool, usize) {
     if last == 0 { (0, fresh, usize::MAX - place) } else { (last, false, place) }
+}
+
+/// What was made ahead goes a few at a time when there are too many, and what mirrors are drawn with goes behind the rest of what no draw wanted yet
+/// (`XIAOHU_NATIVE_PC_RENDER_AHEAD_STAYS=1`; off by itself, but for a start that fills all the room: [`super::programs::complete_at_start`]).
+///
+/// The first mirror's are made last, so they went first, nearly all at once: on a player's PC 264 had been made for mirrors, 256 went six minutes into the
+/// game, and five minutes later the first mirror was in a frame of 166 ms that waited for 30 pipelines.
+pub(super) fn ahead_stays() -> bool {
+    const NAME: &str = "XIAOHU_NATIVE_PC_RENDER_AHEAD_STAYS";
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = if std::env::var_os(NAME).is_some() { xiaohu_native_core::switch::on(NAME) } else { super::programs::complete_at_start() };
+        if on {
+            tracing::info!("PC renderer: pipelines made ahead go a few at a time, and those of mirrors last ({NAME}=1)");
+        }
+        on
+    })
+}
+
+/// How many states go when there are `count` of them and `most` may stay. `few`: hardly more than need be ([`ahead_stays`]).
+fn too_many(count: usize, most: usize, few: bool) -> usize {
+    /// So many at a time: this goes on beside the game.
+    const AT_A_TIME: usize = 256;
+    /// (To look through 4,096 of them once a second is little for a thread nobody waits for.)
+    const FEW: usize = 32;
+    // (Some more than need be, or every new one would bring the next look at all of them.)
+    let more = if few { FEW.min(most / 16) } else { most / 16 };
+    (count.saturating_sub(most) + more).min(AT_A_TIME)
 }
 
 impl Made {
@@ -376,6 +406,7 @@ impl Made {
             recipe,
             name,
             last: AtomicU32::new(0),
+            late: AtomicBool::new(false),
             since: AtomicU64::new(0),
         }
     }
@@ -550,6 +581,12 @@ impl Pipelines {
         self.most
     }
 
+    /// While no draw wanted this one, it goes behind the others of those from now on ([`goes`]), if it was ever asked for. Whether it was.
+    pub(super) fn goes_late(&self, of: &Pipeline, quad: bool) -> bool {
+        let known = lock(&self.shared.all).get(&key(of, quad && of.compute.is_none())).cloned();
+        known.inspect(|made| made.late.store(true, Ordering::Relaxed)).is_some()
+    }
+
     /// The pipeline of description `of`, for a draw or dispatch that wants it now. `quad`: the form that leaves out pixels of each four by
     /// the quad mask (of no account for compute). Keep what it returns: each search writes the whole description down as its key.
     pub fn get(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
@@ -704,8 +741,6 @@ impl Pipelines {
     /// # Safety
     /// Whoever wanted a state ([`Self::want`]) has it in a list, or is through with it, [`STAYS`] turns later.
     pub(crate) unsafe fn turn(&self, through: &dyn Fn(Instant) -> bool) -> u32 {
-        /// So many at a time: this goes on beside the game.
-        const AT_A_TIME: usize = 256;
         let s = &*self.shared;
         let now = s.turn.fetch_add(1, Ordering::SeqCst) + 1;
         let free: Vec<_> = {
@@ -718,14 +753,19 @@ impl Pipelines {
         if count <= self.most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
             return now;
         }
-        // (Some more than need be, or every new one would bring the next look at all of them.)
-        let over = (count - self.most + self.most / 16).min(AT_A_TIME);
+        let over = too_many(count, self.most, ahead_stays());
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
-        let of = |(i, m): (usize, &Arc<Made>)| (m.last.load(Ordering::Relaxed), m.there().is_some_and(|s| is_fresh(s.ahead, s.born.elapsed())), i);
+        let behind = |m: &Made| m.late.load(Ordering::Relaxed) || m.there().is_some_and(|s| is_fresh(s.ahead, s.born.elapsed()));
+        let of = |(i, m): (usize, &Arc<Made>)| (m.last.load(Ordering::Relaxed), behind(m), i);
         let mut idle: Vec<(u32, bool, usize)> = there.iter().enumerate().map(of).filter(|(last, ..)| *last <= until).collect();
         idle.sort_unstable_by_key(|&one| goes(one));
         let (mut went, states): (Vec<usize>, Vec<_>) = idle.iter().take(over).filter_map(|&(.., i)| Some((i, there[i].take(until)?))).unzip();
+        if ahead_stays() && !went.is_empty() {
+            let late = |i: usize| there[i].late.load(Ordering::Relaxed);
+            let [gone, all] = [went.iter().filter(|&&i| late(i)).count(), (0..there.len()).filter(|&i| late(i)).count()];
+            tracing::info!("PC renderer: {} pipelines went, {gone} of them of the {all} for mirrors", went.len());
+        }
         went.sort_unstable();
         went.iter().rev().for_each(|&i| drop(there.swap_remove(i)));
         lock(&s.there).append(&mut there);
@@ -1541,7 +1581,7 @@ impl Recipe {
 
     /// Whether the mesh program hands on so much that is not read that the card would hold more of its groups without ([`meshtrim`]).
     fn trims(&self, first: &[u8], pixel: Option<&[u8]>) -> bool {
-        self.programs.first.stage == Stage::Mesh && nvidia::trims() && !self.whole.load(Ordering::Relaxed) && pixel.is_some_and(|pixel| meshtrim::may(first, pixel))
+        self.programs.first.stage == Stage::Mesh && nvidia::trims(self.programs.first.hash) && !self.whole.load(Ordering::Relaxed) && pixel.is_some_and(|pixel| meshtrim::may(first, pixel))
     }
 
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
@@ -1805,6 +1845,37 @@ pub(crate) mod tests {
         // Preloaded states never count as fresh, so late preload waves go before earlier, likelier ones even within FRESH.
         assert!(!is_fresh(true, Duration::ZERO));
         assert!(is_fresh(false, Duration::ZERO) && !is_fresh(false, FRESH));
+    }
+
+    #[test]
+    fn hardly_more_go_than_need_be_where_that_is_asked_for() {
+        // As it is: with one too many 256 go. (Of a few that may stay, as in tests, only what is too many.)
+        assert_eq!([(4097, 4096), (4500, 4096), (6, 3)].map(|(count, most)| too_many(count, most, false)), [256, 256, 3]);
+        assert_eq!([(4097, 4096), (4160, 4096), (4500, 4096), (6, 3)].map(|(count, most)| too_many(count, most, true)), [33, 96, 256, 3]);
+        if std::env::var_os("XIAOHU_NATIVE_PC_RENDER_AHEAD_STAYS").is_none() {
+            assert_eq!(ahead_stays(), super::super::programs::complete_at_start(), "off by itself, but where a start fills all the room");
+        }
+    }
+
+    /// Those of mirrors are made last. When there are too many they stay all the same, and the others go from the end of the list.
+    #[test]
+    fn what_goes_late_stays_while_others_nobody_wanted_go() {
+        let (Some(device), Some(pack)) = (device(), small_pack("late")) else { return };
+        // (One thread makes them in their order.)
+        let pipelines = Pipelines::new(&device, pack, 1).unwrap().at_most(3);
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let long = Duration::from_secs(20);
+        let all: Vec<_> = (0..6).map(|n| pipelines.prepare(&with_mask(n), false)).collect();
+        assert!(all.iter().all(|m| m.wait(long).is_some()));
+        let began = Instant::now();
+        while lock(&pipelines.shared.there).len() < all.len() && began.elapsed() < long {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(pipelines.goes_late(&with_mask(5), false));
+        assert!(!pipelines.goes_late(&with_mask(7), false), "nobody asked for that one");
+        // SAFETY: nothing here has a state in a list.
+        (0..STAYS).for_each(|_| _ = unsafe { pipelines.turn(&|_| true) });
+        assert_eq!(all.iter().map(|m| u32::from(m.state().is_some())).collect::<Vec<_>>(), [1, 1, 0, 0, 0, 1]);
     }
 
     #[test]

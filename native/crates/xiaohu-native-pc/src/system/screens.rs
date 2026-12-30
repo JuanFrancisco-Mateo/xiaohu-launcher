@@ -71,6 +71,12 @@ fn pick(screens: &[Screen], chosen: usize) -> Option<(usize, bool)> {
     }
 }
 
+/// Where the window will open if the player chose screen `chosen` (none: the main one). For who asks before [`choose`]: it says nothing.
+pub(crate) fn opens_on(chosen: Option<usize>) -> Option<Screen> {
+    let screens = all();
+    pick(&screens, chosen.unwrap_or(0)).map(|(i, _)| screens[i])
+}
+
 /// Where the window opens. None: Windows names no screen.
 pub(crate) fn first() -> Option<Screen> {
     let (screens, chosen) = (all(), CHOSEN.load(Acquire));

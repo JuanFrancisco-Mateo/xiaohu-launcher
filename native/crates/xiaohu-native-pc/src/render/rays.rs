@@ -70,7 +70,7 @@ fn short_list() -> bool {
     if TEST_SHORT_LIST.get() {
         return true;
     }
-    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_RAY_LIST_SHORT"))
+    *ON.get_or_init(|| super::limit::in_set("XIAOHU_NATIVE_RAY_LIST_SHORT"))
 }
 
 /// The bytes of the list of places: a word for every [`ALIGN`] bytes of the structures' memory, if anybody (`on`) looks into it.
@@ -91,7 +91,7 @@ thread_local! {
 /// there make of them. They have to be newer ones than those of 4.1.1 ([`super::renewed`]); a pack for a Radeon has its own, and corners stay there.
 pub(super) fn wants_normals() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| xiaohu_native_core::switch::on(NORMALS))
+    *ON.get_or_init(|| super::limit::in_set(NORMALS))
 }
 
 /// Said before the first [`Rays`] is made: whether each of those programs, as the pack hands it out, finds normals. Else corners are kept as ever.
@@ -416,6 +416,8 @@ struct Taken {
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
     built: Option<Built>,
+    /// What was built is one of instances.
+    top: bool,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
 }
@@ -963,6 +965,11 @@ impl Rays {
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
+    /// Whether a structure of instances was built at an address and is there still: one a ray may begin in.
+    pub(super) fn stands(&self, address: u64) -> bool {
+        self.holds(address) && self.taken().get(&(address - self.structures.va)).is_some_and(|t| t.top && t.built.is_some())
+    }
+
     /// For people: what lies at an address where no structure's memory begins, and since when.
     pub(super) fn whereabouts(&self, address: u64) -> String {
         if !self.holds(address) {
@@ -1001,6 +1008,7 @@ impl Rays {
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
         t.built = Some(built);
+        t.top = top;
         let place = t.beside.map(|(place, _)| place as u32);
         if !self.by_card {
             self.place_is(at, if top { NOWHERE } else { place.unwrap_or(UNKEPT) });
@@ -1025,6 +1033,7 @@ impl Rays {
                 self.pool.leave(place, bytes, self.frame.load(Relaxed));
             }
             (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
+            t.top = source.top;
         }
         if !self.by_card {
             self.place_is(to, source.beside.map_or(UNKEPT, |(place, _)| place as u32));

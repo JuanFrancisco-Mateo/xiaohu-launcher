@@ -3090,6 +3090,8 @@ function Get-LinesOfIniChoice([string]$Key, [string]$Value) {
             elseif ($v -in 'dlss', 'fsr', 'xess') { $lines['VICTORY_UPSCALER'] = $v; $lines['VICTORY_PC_FSR'] = $(if ($v -eq 'fsr') { '1' } else { '' }) }
         }
         'upscaler_mode' {
+            # (By hand also "71%", as the menus show it.)
+            if ($v -match '^(\d{2,3})\s*%$') { $number = [int]$Matches[1] / 100.0; $isNumber = $true }
             if ($isNumber) {
                 foreach ($m in @(1.0, 'native'), @(0.77, 'ultra quality'), @((2.0 / 3), 'quality'), @(0.58, 'balanced'), @(0.5, 'performance'), @((1.0 / 3), 'ultra performance')) {
                     if ([math]::Abs($m[0] - $number) -lt 0.0001) { $v = $m[1] }
@@ -3098,6 +3100,8 @@ function Get-LinesOfIniChoice([string]$Key, [string]$Value) {
             $v = $v -replace '^ultra[_-]?(quality|performance)$', 'ultra $1'
             if ($v -in 'native', 'dlaa') { $lines['VICTORY_MENU_DLSS'] = 'dlaa' }
             elseif ($v -in 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance') { $lines['VICTORY_MENU_DLSS'] = $v.Replace(' ', '') }
+            # (A percent of the slider between the modes.)
+            elseif ($isNumber -and $number -ge 0.33 -and $number -lt 1) { $lines['VICTORY_MENU_DLSS'] = $number.ToString('0.####', [Globalization.CultureInfo]::InvariantCulture) }
         }
         'frame_generation' {
             if ($v -eq 'off') { $lines['VICTORY_MENU_FRAMEGEN'] = '0' }
@@ -4078,7 +4082,7 @@ function Format-ShortBytes([int64]$Bytes) {
 function Get-GameProcesses([switch]$IncludeBuilds) {
     if (-not (Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue)) { return @() }
     try {
-        $procs = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe' OR Name='xiaohu.exe'" -ErrorAction Stop)
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe' OR Name='xiaohu.exe'" -OperationTimeoutSec 5 -ErrorAction Stop)
     } catch {
         # Fallback when CIM/WMI is unavailable: mark CommandLineUnknown so callers
         # fail safe (never classify an unfiltered process such as a shader build

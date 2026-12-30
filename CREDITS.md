@@ -169,6 +169,12 @@ Xiaohu builds on other people's work. Thank you to:
 - **AryanPatelx** (pull request 15, GPL-3.0-or-later): VISE in the Native engine for players who have it and ask for it: begun without its
   controller library, with a profile for Native's program, and the game's input held back while its menu is open
   (`native/crates/xiaohu-native-pc/src/vise.rs`, `native/crates/xiaohu-native-input/src/vise_input.rs`; joined with our own work).
+- **Neo664evr** (pull request 16, GPL-3.0-or-later): the page Mods in the Native engine's F1 menu: the list of the installed mods, adding one in a dialog,
+  switching it off by its name, moving it away instead of deleting it, loading it while the game runs, and telling a plugin of VISE from a plain mod
+  (`native/crates/xiaohu-native-pc/src/mods.rs`, `native/crates/xiaohu-native-pc/src/panels/f1/mods.rs`; joined with our own work).
+- **babushka02t** (pull request 17, GPL-3.0-or-later): in the Native engine's own generated pictures, shadows and glows beside a car stay whole while the
+  road goes under them (`light`, off by itself; `native/crates/xiaohu-native-pc/shaders/mvfg.hlsl`, `src/render/mvfg.rs`), with its test.
+- **A community member**: the launcher's new look (`scripts/launcher-gui.ps1`; joined with our own work).
 - **VISE** (VI Script Extender) by letilav0 (letilav0/VISE, MIT): the script extender itself. It is not part of Xiaohu; players install it themselves.
 - NVIDIA DLSS, frame generation, Reflex and Streamline; AMD FSR; Intel XeSS: upscaling and frame generation.
 - Tracy and PresentMon: measuring frame times.

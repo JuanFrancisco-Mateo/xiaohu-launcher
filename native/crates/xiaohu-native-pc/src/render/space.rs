@@ -187,7 +187,7 @@ fn excess_beside(empty: usize, each: u64, holes: u64) -> usize {
 pub(super) fn small_rooms() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FIXED_ROOM_SMALL");
+        let on = super::limit::in_set("XIAOHU_NATIVE_FIXED_ROOM_SMALL");
         if on {
             tracing::info!("PC renderer: the rooms set aside for tables, copies of constants and materials are small (XIAOHU_NATIVE_FIXED_ROOM_SMALL=1)");
         }

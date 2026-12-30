@@ -27,7 +27,7 @@ use super::laid::Wanted;
 use super::slow::{self, On};
 use super::submit::lock;
 use super::textures::{Tex, Textures};
-use super::{frames, generate, hdr, pictures, reflex, refresh, streamline, warp, xess};
+use super::{frames, generate, hdr, pictures, reflex, refresh, sharpen, streamline, warp, xess};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -51,6 +51,8 @@ const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
+/// As [`TEXEL`], and it sharpens the picture ([`sharpen::last`]).
+const SHARP: &[u8] = include_bytes!("../../shaders/screen_sharp_texel.dxil");
 
 /// One of the pictures of a present, as the engine describes it. (Each covers the whole screen: it asks for nothing else.)
 #[repr(C)]
@@ -378,6 +380,8 @@ impl State {
         // (Intel's makes and shows them itself, at the present.)
         let each = if intels { self.each() } else { 0 };
         if !through && !intels && self.generates(&engines, self.shots.wants(frame))? {
+            // (Those are made of the picture: it is to be sharp before.)
+            sharpen::last::takes(false);
             self.shown += 1;
             self.covered += u64::from(over.is_some());
             if slow::more() {
@@ -404,8 +408,14 @@ impl State {
         let inputs = if gathers || each > 0 { generate::take() } else { None };
         // (Apart from it, if there is something apart. Intel's wants it in any case.)
         let apart = inputs.is_some() && (intels || over.is_some() || !panes.is_empty());
-        // (A frame is not to be lost for it.)
-        let plain = apart.then(|| self.plain(size, shown).map_err(|why| if intels { generate::give_up(generate::Generator::Xess, why) } else { streamline::retire(why) }).ok()).flatten();
+        // (A frame is not to be lost for it. Without memory for it nobody is given up: it is tried again later.)
+        let plain = apart.then(|| self.plain(size, shown).map_err(|why| match () {
+            () if generate::no_memory(&why) => {}
+            () if intels => generate::give_up(generate::Generator::Xess, why),
+            () => streamline::retire(why),
+        }).ok()).flatten();
+        // (Made of a picture with the interface in it they would be smeared.)
+        let inputs = inputs.filter(|_| !apart || plain.is_some());
         let chain = self.chain.as_ref().ok_or("there is no window")?;
         // (By the window's own queue, if there is one: behind what the engine drew until now, and before what it draws next, maybe into the same pictures.)
         if let Some(front) = &self.front {
@@ -468,6 +478,11 @@ impl State {
                 flight.keeps.push(Box::new(plain.clone()));
             }
             barrier(&list, buffer, Use::Shown, Use::Target);
+            let alone = !gathers && !intels && !self.generated.on() && !allow_neural && !allow_warp;
+            let texel_for_pixel = canvas.picture == picture_is
+                && matches!(format_of_it, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM);
+            // (Without a second picture the interface may be in this one: it is not to be sharpened.)
+            self.pass.sharp = sharpen::last::takes(alone && texel_for_pixel && !bright && chain.white <= 0.0 && over.is_some());
             let laid = Laid {
                 under: under(),
                 over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
@@ -1409,6 +1424,10 @@ struct Pass {
     moved: Option<MovedPass>,
     /// What the player wants of the picture.
     wanted: fn() -> Wanted,
+    /// How much of its most RCAS has in the next draw, and in that alone; 0: that one sharpens nothing.
+    sharp: f32,
+    /// The pipelines for that, by the window's format.
+    sharper: Vec<(DXGI_FORMAT, ID3D12PipelineState)>,
 }
 
 /// `numbers` at `b0`, a buffer at `t0`, and the views of the heap; `seen`: by which programs.
@@ -1503,6 +1522,8 @@ impl Pass {
                 made: Vec::new(),
                 moved: None,
                 wanted: Wanted::now,
+                sharp: 0.0,
+                sharper: Vec::new(),
             })
         }
     }
@@ -1513,6 +1534,16 @@ impl Pass {
         }
         let made = pipeline(device, &self.signature, format, CORNER, if pane { PANE } else { TEXEL }, pane)?;
         self.made.push(((format, pane), made.clone()));
+        Ok(made)
+    }
+
+    /// As [`Self::pipeline`] for the pictures, with [`SHARP`].
+    fn sharper(&mut self, device: &ID3D12Device, format: DXGI_FORMAT) -> Result<ID3D12PipelineState, String> {
+        if let Some((_, p)) = self.sharper.iter().find(|(of, _)| *of == format) {
+            return Ok(p.clone());
+        }
+        let made = pipeline(device, &self.signature, format, CORNER, SHARP, false)?;
+        self.sharper.push((format, made.clone()));
         Ok(made)
     }
 
@@ -1565,7 +1596,18 @@ impl Pass {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
-        let pipeline = self.pipeline(device, format, false)?;
+        let mut pipeline = self.pipeline(device, format, false)?;
+        let mut sharp = std::mem::take(&mut self.sharp);
+        if sharp > 0.0 {
+            match self.sharper(device, format) {
+                Ok(sharper) => pipeline = sharper,
+                Err(why) => {
+                    // (The frame is shown all the same.)
+                    sharpen::last::breaks(&why);
+                    sharp = 0.0;
+                }
+            }
+        }
         let moved = match laid.moved {
             None => None,
             Some(_) => {
@@ -1628,7 +1670,7 @@ impl Pass {
                 slot, slot + 1, what, laid.white.to_bits(),
                 width, height, wanted.times().to_bits(), fit,
                 radar, edge, left, top,
-                by.to_bits(), beside.to_bits(), lift, 0,
+                by.to_bits(), beside.to_bits(), lift, sharp.to_bits(),
                 red, green, blue,
             ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);

@@ -146,7 +146,7 @@ $TrophyCupBody = & {
     "F1 M0.36,0.08 H1.64 V0.23 H0.36 Z M$($right -join ' L') L$($left -join ' L') Z M0.91,1.1 H1.09 V1.6 H0.91 Z M0.7,1.52 H1.3 V1.7 H0.7 Z M0.52,1.68 H1.48 V1.9 H0.52 Z"
 }
 $TrophyCupHandles = 'M0.155,0.62 a0.265,0.265 0 1 1 0.53,0 a0.265,0.265 0 1 1 -0.53,0 M1.315,0.62 a0.265,0.265 0 1 1 0.53,0 a0.265,0.265 0 1 1 -0.53,0'
-$TrophyColours = @{ bronze = '#E8A268', '#96562C', '#FFD6B0'; silver = '#E8EEF7', '#8895AD', '#FFFFFF'; gold = '#FFD65C', '#DE8E12', '#FFF4C4'; open = '#3A4458', '#262E3E', '#3A4458' }
+$TrophyColours = @{ bronze = '#E8A268', '#96562C', '#FFD6B0'; silver = '#E8EEF7', '#8895AD', '#FFFFFF'; gold = '#FFD65C', '#DE8E12', '#FFF4C4'; open = '#4A4B50', '#2F3034', '#4A4B50' }
 
 function Get-TrophyCupXaml([string]$Metal, [double]$Size, [string]$More = '') {
     $c = $TrophyColours[$Metal]
@@ -162,11 +162,11 @@ function Get-TrophyCardXaml($T, [string]$ClickWord) {
     if ($won) { $foot = "<TextBlock Text=`"$(& $x $T.Foot)`" Foreground=`"#6EE7B7`" FontSize=`"12`" Margin=`"0,6,0,0`" TextWrapping=`"Wrap`"/>" }
     elseif ($T.Percent -gt 0) {
         $foot += "<Grid Margin=`"0,8,0,0`"><Grid.ColumnDefinitions><ColumnDefinition Width=`"*`"/><ColumnDefinition Width=`"46`"/></Grid.ColumnDefinitions>" +
-            "<Border Height=`"6`" CornerRadius=`"3`" Background=`"#1F2738`" VerticalAlignment=`"Center`"><Grid><Grid.ColumnDefinitions><ColumnDefinition Width=`"$($T.Percent)*`"/><ColumnDefinition Width=`"$(100 - $T.Percent)*`"/></Grid.ColumnDefinitions><Border CornerRadius=`"3`" Background=`"#F59E0B`"/></Grid></Border>" +
+            "<Border Height=`"6`" CornerRadius=`"3`" Background=`"#333437`" VerticalAlignment=`"Center`"><Grid><Grid.ColumnDefinitions><ColumnDefinition Width=`"$($T.Percent)*`"/><ColumnDefinition Width=`"$(100 - $T.Percent)*`"/></Grid.ColumnDefinitions><Border CornerRadius=`"3`" Background=`"#F59E0B`"/></Grid></Border>" +
             "<TextBlock Grid.Column=`"1`" Text=`"$($T.Percent) %`" Foreground=`"#C8D2E3`" FontSize=`"12`" HorizontalAlignment=`"Right`"/></Grid>"
     }
-    $about = if ($T.About) { "<TextBlock Text=`"$(& $x $T.About)`" Foreground=`"#93A0B6`" FontSize=`"12.5`" Margin=`"0,2,0,0`" TextWrapping=`"Wrap`"/>" } else { '' }
-    return "<Border Background=`"$(if ($won) { '#141A26' } else { '#0F141D' })`" BorderBrush=`"$(if ($won) { '#3A3120' } else { '#1A2232' })`" BorderThickness=`"1`" CornerRadius=`"14`" Padding=`"14,12`" Margin=`"0,0,12,12`">" +
+    $about = if ($T.About) { "<TextBlock Text=`"$(& $x $T.About)`" Foreground=`"#B6B7BE`" FontSize=`"12.5`" Margin=`"0,2,0,0`" TextWrapping=`"Wrap`"/>" } else { '' }
+    return "<Border Background=`"$(if ($won) { '#1D1D1F' } else { '#151517' })`" BorderBrush=`"$(if ($won) { '#3A3120' } else { '#2B2B2E' })`" BorderThickness=`"1`" CornerRadius=`"14`" Padding=`"14,12`" Margin=`"0,0,12,12`">" +
         "<Grid><Grid.ColumnDefinitions><ColumnDefinition Width=`"56`"/><ColumnDefinition Width=`"*`"/></Grid.ColumnDefinitions>" +
         (Get-TrophyCupXaml $(if ($won) { $T.Metal } else { 'open' }) 40 'HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,2,0,0"') +
         "<StackPanel Grid.Column=`"1`"><TextBlock Text=`"$(& $x $T.Name)`" Foreground=`"$(if ($won) { '#F8FAFC' } else { '#B9C4D8' })`" FontSize=`"14.5`" FontWeight=`"SemiBold`" TextWrapping=`"Wrap`"/>$about$foot</StackPanel></Grid></Border>"
@@ -204,7 +204,7 @@ function Save-TrophySetting([string]$TrophySettingName, [string]$TrophySettingVa
 $script:TrophiesProblem = ''
 
 function New-TrophyRow([string]$Label, [string]$About, $Control) {
-    $more = if ($About) { "<TextBlock Text=`"$(ConvertTo-XmlText $About)`" Foreground=`"#93A0B6`" FontSize=`"12`" Margin=`"0,2,0,0`" TextWrapping=`"Wrap`"/>" } else { '' }
+    $more = if ($About) { "<TextBlock Text=`"$(ConvertTo-XmlText $About)`" Foreground=`"#B6B7BE`" FontSize=`"12`" Margin=`"0,2,0,0`" TextWrapping=`"Wrap`"/>" } else { '' }
     $row = ConvertFrom-TrophyXaml "<Grid.ColumnDefinitions><ColumnDefinition Width=`"*`"/><ColumnDefinition Width=`"Auto`"/></Grid.ColumnDefinitions><StackPanel Margin=`"0,0,16,0`" VerticalAlignment=`"Center`"><TextBlock Text=`"$(ConvertTo-XmlText $Label)`" Foreground=`"#EEF2F8`" FontWeight=`"SemiBold`" FontSize=`"14`" TextWrapping=`"Wrap`"/>$more</StackPanel>" 'Grid' 'Margin="0,6,0,6"'
     [Windows.Controls.Grid]::SetColumn($Control, 1)
     $Control.VerticalAlignment = 'Center'
@@ -263,15 +263,15 @@ function Update-TrophiesUi {
     try {
         $page = $ui.TrophiesHost
         $page.Children.Clear()
-        [void]$page.Children.Add((ConvertFrom-TrophyXaml '' 'TextBlock' "Text=`"$(ConvertTo-XmlText (& $w 'title'))`" FontSize=`"24`" FontWeight=`"Bold`" Foreground=`"#F8FAFC`""))
-        [void]$page.Children.Add((ConvertFrom-TrophyXaml '' 'TextBlock' "Text=`"$(ConvertTo-XmlText (& $w 'about'))`" Foreground=`"#93A0B6`" TextWrapping=`"Wrap`" Margin=`"0,3,0,14`""))
+        [void]$page.Children.Add((ConvertFrom-TrophyXaml '' 'TextBlock' "Text=`"$(ConvertTo-XmlText (& $w 'title'))`" FontFamily=`"Segoe UI Variable Display, Segoe UI`" FontSize=`"46`" FontWeight=`"Bold`" Foreground=`"#FAFAFA`" Margin=`"-1,0,0,0`""))
+        [void]$page.Children.Add((ConvertFrom-TrophyXaml '' 'TextBlock' "Text=`"$(ConvertTo-XmlText (& $w 'about'))`" Foreground=`"#B6B7BE`" FontSize=`"14`" LineHeight=`"21`" TextWrapping=`"Wrap`" Margin=`"0,4,0,20`""))
 
         # How far: the cup, the number, the bar.
         $parts = '<ColumnDefinition/>' * $TrophyCount
         $bar = if ($won) { "<Border Grid.ColumnSpan=`"$won`" CornerRadius=`"4`" Background=`"#F59E0B`"/>" } else { '' }
         $head = ConvertFrom-TrophyXaml ("<Grid><Grid.ColumnDefinitions><ColumnDefinition Width=`"78`"/><ColumnDefinition Width=`"*`"/></Grid.ColumnDefinitions>" + (Get-TrophyCupXaml $(if ($won) { 'gold' } else { 'open' }) 56 'HorizontalAlignment="Left"') +
             "<StackPanel Grid.Column=`"1`" VerticalAlignment=`"Center`"><TextBlock Text=`"$(ConvertTo-XmlText ((& $w 'count') -f $won, $TrophyCount))`" Foreground=`"#F8FAFC`" FontSize=`"20`" FontWeight=`"SemiBold`"/>" +
-            "<Border Height=`"8`" CornerRadius=`"4`" Background=`"#1F2738`" Margin=`"0,9,0,0`"><Grid><Grid.ColumnDefinitions>$parts</Grid.ColumnDefinitions>$bar</Grid></Border></StackPanel></Grid>") 'Border' 'Margin="0,0,0,14"'
+            "<Border Height=`"8`" CornerRadius=`"4`" Background=`"#333437`" Margin=`"0,9,0,0`"><Grid><Grid.ColumnDefinitions>$parts</Grid.ColumnDefinitions>$bar</Grid></Border></StackPanel></Grid>") 'Border' 'Margin="0,0,0,14"'
         $head.Style = $ui.RootBorder.FindResource('Card')
         [void]$page.Children.Add($head)
 
@@ -333,7 +333,7 @@ function Update-TrophiesUi {
             [void]$page.Children.Add($grid)
             Set-TrophyColumns $page.ActualWidth
         } else {
-            [void]$page.Children.Add((ConvertFrom-TrophyXaml '' 'TextBlock' "Text=`"$(ConvertTo-XmlText (& $w 'empty'))`" Foreground=`"#93A0B6`" Margin=`"2,4,0,0`""))
+            [void]$page.Children.Add((ConvertFrom-TrophyXaml '' 'TextBlock' "Text=`"$(ConvertTo-XmlText (& $w 'empty'))`" Foreground=`"#B6B7BE`" Margin=`"2,4,0,0`""))
         }
         $script:TrophiesStamp = $stamp
     } finally { $script:TrophiesSyncing = $false }

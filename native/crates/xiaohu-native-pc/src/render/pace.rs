@@ -5,7 +5,7 @@
 //! stands for all of them. It ticks once in the length of a frame, counted from its start, so that being late once does not add up; and an event
 //! happens once a tick, so no two waits for the same one end on one tick.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// What a wait of the engine's is for: that one counts its frames.
@@ -18,6 +18,8 @@ const BEGINS_ANYWAY: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Windows wakes a thread somewhat late: the end of a wait is not slept.
 const AWAKE: Duration = Duration::from_micros(1500);
+/// The same where few processors have the next frame's lists to record meanwhile ([`awake`]): the sleep itself is by Windows' fine timer.
+const AWAKE_FEW: Duration = Duration::from_micros(500);
 /// While more than this is left of a wait, it is looked every so often whether the player is back ([`super::idle`]).
 const LONG: Duration = Duration::from_millis(40);
 const LOOK: Duration = Duration::from_millis(8);
@@ -142,6 +144,20 @@ impl Pace {
     }
 }
 
+/// How long before its end a wait is not slept any more but looked at again and again. With few processors and `XIAOHU_NATIVE_PC_PACE_SLEEPS=1` a third of
+/// what it is otherwise: a thread that only looks takes one of them from those that work. Off by itself until a run with a limit has shown it.
+fn awake() -> Duration {
+    const NAME: &str = "XIAOHU_NATIVE_PC_PACE_SLEEPS";
+    static AWAKE_HERE: OnceLock<Duration> = OnceLock::new();
+    *AWAKE_HERE.get_or_init(|| {
+        let few = xiaohu_native_core::few::on(NAME, false);
+        if few {
+            tracing::info!("PC renderer: pace: a wait is slept but for its last {AWAKE_FEW:?} ({NAME}=0: {AWAKE:?})");
+        }
+        if few { AWAKE_FEW } else { AWAKE }
+    })
+}
+
 fn sleep(time: Duration) {
     if time.is_zero() {
         return;
@@ -155,7 +171,7 @@ fn sleep(time: Duration) {
         }
     }
     let time = until.saturating_duration_since(Instant::now());
-    if let Some(most) = time.checked_sub(AWAKE) {
+    if let Some(most) = time.checked_sub(awake()) {
         std::thread::sleep(most);
     }
     while Instant::now() < until {
@@ -203,6 +219,18 @@ mod tests {
         c.set(20 * MS, start + 50 * MS);
         assert_eq!(c.next(2, ever, start + 55 * MS), (4, 15 * MS));
         assert_eq!(c.next(0, ever, start + 55 * MS), (3, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_wait_ends_no_sooner_than_it_should() {
+        if ["XIAOHU_NATIVE_PC_PACE_SLEEPS", "XIAOHU_NATIVE_FEW_CORES"].iter().all(|n| std::env::var_os(n).is_none()) {
+            assert_eq!(awake(), AWAKE);
+        }
+        for time in [MS / 4, MS, 5 * MS] {
+            let began = Instant::now();
+            sleep(time);
+            assert!(began.elapsed() >= time);
+        }
     }
 
     #[test]

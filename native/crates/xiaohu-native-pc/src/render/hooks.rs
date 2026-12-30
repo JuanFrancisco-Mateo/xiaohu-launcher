@@ -1093,6 +1093,7 @@ impl State {
             // (Textures that only stay for later fill it, and go when it is wanted.)
             all.push(Limit::new("card_mib", used >> 20, 0, room >> 20).may_be_full());
         }
+        room_left::of_windows(&mut all, &mut counts);
         let (line, near) = room_left::lines(&all, &counts);
         tracing::info!("PC renderer: {line}");
         if let Some(near) = near {
@@ -1228,13 +1229,15 @@ fn stood_for(of: &str, took: Duration) {
 }
 
 fn others_lines() {
-    let one: [(&str, fn() -> Option<String>); 13] = [
+    let one: [(&str, fn() -> Option<String>); 15] = [
         ("the screen", || STATE.get().map(|s| format!("PC renderer: {}", s.screen.line()))),
         ("the files' textures", || STATE.get().map(|s| format!("PC renderer: {}", s.r.views.files.line()))),
         ("memory and files", crate::system::line),
         ("sound", crate::system::others),
         ("recording", crate::engine::order::line),
         ("rays ahead", crate::engine::ray_ahead::line),
+        ("the water", crate::engine::water_rest::line),
+        ("the sun's shadows", crate::engine::sun_form::line),
         ("the world's objects", crate::engine::object_room::line),
         ("Reflex", super::reflex::line),
         ("the lead", super::lead::line),

@@ -47,6 +47,9 @@ pub(crate) fn begins(data: &Path, game: &Path) -> Result<PathBuf, String> {
     }
     // (Before anything is written there.)
     xiaohu_native_core::config::is_apart(&own).map_err(|e| e.to_string())?;
+    if let Err(e) = save_share::take_back(&own) {
+        tracing::warn!("saves: what an import that was cut off left could not be looked through: {e}");
+    }
     not_copied_yet(&plays, data);
     backup::before_play(&own);
     profiles::set_active(data, plays);

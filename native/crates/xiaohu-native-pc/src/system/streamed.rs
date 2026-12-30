@@ -563,6 +563,11 @@ pub struct Asked {
     pub awaited: fn(usize, usize) -> bool,
 }
 
+/// Whether the budgets begin low and follow the room on the card from there ([`super::aim`]).
+pub(super) fn budgets_follow() -> bool {
+    ASKED.get().is_some_and(|asked| asked.follows && asked.target.is_some())
+}
+
 fn pool() -> Option<MutexGuard<'static, Pool>> {
     Some(POOL.get()?.lock().unwrap_or_else(PoisonError::into_inner))
 }

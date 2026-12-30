@@ -711,6 +711,24 @@ function Set-SavedCloseWhilePlaying([string]$Dir, [bool]$Enabled) {
     return $h
 }
 
+$AccentIniKey = 'accent'
+$AccentChoices = 'amber', 'white', 'cyan', 'green', 'purple'
+function Resolve-Accent([string]$Raw) {
+    $t = "$Raw".Trim().ToLowerInvariant()
+    if ($t -in $AccentChoices) { return $t }
+    return 'amber'
+}
+function Get-SavedAccent([string]$Dir) {
+    $ini = Read-LauncherIni $Dir
+    return (Resolve-Accent ([string]$ini[$AccentIniKey]))
+}
+function Set-SavedAccent([string]$Dir, [string]$Choice) {
+    $h = Read-LauncherIni $Dir
+    $h[$AccentIniKey] = Resolve-Accent $Choice
+    Write-LauncherIni $Dir $h
+    return $h
+}
+
 # Loads a WPF ImageSource for Window.Icon from a .ico file without holding a file lock; returns $null silently if missing or unreadable.
 function Get-LauncherIconSource([string]$IconPath) {
     if (-not $IconPath) { return $null }
@@ -2106,27 +2124,63 @@ function Get-EntriesKeyMap($Entries) {
 
 # The bar of a row of whole numbers (the schema's "slider"), $null for every other row. $Hz: the screen's rate, 0 if unknown.
 # Its places: Min for the default, the numbers from Least to Most, Max for the last choice (no number: "Unlimited").
-function Get-F1Slider($SettingSpec, [int]$Hz = 0) {
+# The render scale's is in percent (the schema's "usual" and "named"): it has no such places at its ends, and its default stands at
+# $Usual, what a start draws where nobody chose. $End: where it ends before 100, 0 for nowhere.
+function Get-F1Slider($SettingSpec, [int]$Hz = 0, [int]$Usual = 0, [int]$End = 0) {
     if (-not $SettingSpec.PSObject.Properties['slider'] -or -not $SettingSpec.slider) { return $null }
     $s = $SettingSpec.slider
     if (-not $s.by_screen) { $Hz = 0 }
     $least = [int]$s.least
+    if ($s.PSObject.Properties['usual']) {
+        $named = @{}
+        foreach ($p in $s.named.PSObject.Properties) { $named[[int]$p.Name] = [string]$p.Value }
+        $most = if ($End -gt 0) { [Math]::Max($least + 1, [Math]::Min([int]$s.most, $End)) } else { [int]$s.most }
+        return [pscustomobject]@{
+            Least = $least; Most = $most; Min = $least; Max = $most; BigStep = [int]$s.big_step; EndId = ''
+            Stops = @(@($s.stops) | ForEach-Object { [int]$_ } | Where-Object { $_ -le $most })
+            Percent = $true; Named = $named; Usual = $(if ($Usual -gt 0) { $Usual } else { [int]$s.usual })
+        }
+    }
     $most = [Math]::Min([int]$s.to, [Math]::Max([int]$s.most, $Hz))
     $stops = @(@($s.stops) + $Hz + [int][Math]::Floor($Hz / 2) | ForEach-Object { [int]$_ } | Where-Object { $_ -ge $least -and $_ -le $most } | Sort-Object -Unique)
     $gap = [Math]::Max(2, [int](($most - $least) * 0.055))
     return [pscustomobject]@{
         Least = $least; Most = $most; Min = $least - $gap; Max = $most + $gap; Stops = $stops; BigStep = [int]$s.big_step
         EndId = [string]@($SettingSpec.values | Where-Object { [string]$_.id -notmatch '^\d+$' -and [string]$_.id -ne [string]$SettingSpec.default })[-1].id
+        Percent = $false
     }
 }
 
+# The percent of a part written as text ("0.71", "71%"), 0 where it is none from 0.33 to 1.
+function ConvertTo-ScalePercent([string]$Text) {
+    $n = 0.0
+    $t = "$Text".Trim()
+    if (-not [double]::TryParse($t.TrimEnd('%').Trim(), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return 0 }
+    if ($t.EndsWith('%')) { $n = $n / 100 }
+    if ($n -lt 0.33 -or $n -gt 1) { return 0 }
+    return [int][Math]::Floor($n * 100 + 0.5)
+}
+# The id of a percent: a mode by its name, any other as its part.
+function Get-ScaleId($Named, [int]$Percent) {
+    if ($Named.ContainsKey($Percent)) { return [string]$Named[$Percent] }
+    return '0.' + $Percent.ToString('00', [Globalization.CultureInfo]::InvariantCulture)
+}
+# The percent of a choice of a bar in percent.
+function Get-ScalePercent($Bar, [string]$Id) {
+    foreach ($n in $Bar.Named.Keys) { if ([string]$Bar.Named[$n] -ieq $Id) { return [int]$n } }
+    $n = ConvertTo-ScalePercent $Id
+    return $(if ($n) { $n } else { [int]$Bar.Usual })
+}
+
 function Get-F1SliderAt($Bar, [string]$Id) {
+    if ($Bar.Percent) { return [Math]::Max($Bar.Least, [Math]::Min($Bar.Most, (Get-ScalePercent $Bar $Id))) }
     if ($Id -match '^\d+$') { return [Math]::Max($Bar.Least, [Math]::Min($Bar.Most, [int]$Id)) }
     if ($Id -ieq $Bar.EndId) { return $Bar.Max }
     return $Bar.Min
 }
 
 function Get-F1SliderId($Bar, [double]$At, [string]$DefaultId = 'default') {
+    if ($Bar.Percent) { return (Get-ScaleId $Bar.Named ([int]$At)) }
     if ($At -lt $Bar.Least) { return $DefaultId }
     if ($At -gt $Bar.Most) { return $Bar.EndId }
     return [string][int]$At
@@ -2135,6 +2189,11 @@ function Get-F1SliderId($Bar, [double]$At, [string]$DefaultId = 'default') {
 # Where a slider that went from $Old to $New comes to stand. The mouse is caught by a stop close by; a key that leaves the
 # numbers goes to the end behind them.
 function Get-F1SliderPlace($Bar, [double]$New, [double]$Old, [bool]$ByMouse) {
+    if ($Bar.Percent) {
+        $n = [int][Math]::Floor([Math]::Max([double]$Bar.Least, [Math]::Min([double]$Bar.Most, $New)) + 0.5)
+        if ($ByMouse) { foreach ($stop in $Bar.Stops) { if ([Math]::Abs($stop - $n) -le 1) { return $stop } } }
+        return $n
+    }
     if ($New -le $Bar.Min) { return $Bar.Min }
     if ($New -ge $Bar.Max) { return $Bar.Max }
     if (-not $ByMouse) {
@@ -2157,6 +2216,7 @@ function Get-F1SliderPlace($Bar, [double]$New, [double]$Old, [bool]$ByMouse) {
 
 # What stands beside the slider: the number, and with frame generation what is then shown. $Times: pictures for each frame.
 function Get-F1SliderText($Item, [string]$Id, [int]$Times = 1) {
+    if ($Item.Slider -and $Item.Slider.Percent) { return (Get-ScaleText $Item $Id) }
     if ($Id -match '^\d+$') {
         if ($Times -le 1) { return $Id }
         return $Item.SliderShown.Replace('{0}', $Id).Replace('{1}', [string]([int]$Id * $Times)).Replace('{2}', [string]$Times)
@@ -2164,10 +2224,61 @@ function Get-F1SliderText($Item, [string]$Id, [int]$Times = 1) {
     return [string]@($Item.Choices | Where-Object { $_.Id -ieq $Id })[0].Label
 }
 
+# The render scale in words: "Quality 67%", "Custom 71%", "Default (Balanced 58%)". All of it is DLAA with DLSS, and anti-aliasing alone
+# with the others.
+function Get-ScaleText($Item, [string]$Id) {
+    $n = Get-ScalePercent $Item.Slider $Id
+    $w = $Item.Scale
+    $name = if ($n -eq 100 -and $w.Upscaler -eq 'dlss') { 'DLAA' }
+        elseif ($n -eq 100 -and $w.Upscaler -in 'fsr', 'xess') { $w.NativeAa }
+        elseif ($Item.Slider.Named.ContainsKey($n)) { [string]@($Item.Choices | Where-Object { $_.Id -ieq $Item.Slider.Named[$n] })[0].Label }
+        else { $w.Custom }
+    $text = $w.Value.Replace('{0}', $name).Replace('{1}', [string]$n)
+    if ($Id -ieq $Item.DefaultId) { return "$($w.Default) ($text)" }
+    return $text
+}
+
+# The size an engine really draws for a picture of $Width x $Height at a part of it: in steps of 16 pixels in Classic
+# (crates\xiaohu-core\src\upscale.rs) and of 8 in Native (render\upscaler.rs), and no more than 4096 a side.
+function Get-ScaleDrawnSize([int]$Width, [int]$Height, [double]$Part, [bool]$Native = $false) {
+    $scale = [Math]::Min([double][single]$Part, 4096.0 / [Math]::Max(1, [Math]::Max($Width, $Height)))
+    if ($scale -ge 1 -and -not $Native) { return @($Width, $Height) }
+    $grid = if ($Native) { 8 } else { 16 }
+    return @(foreach ($side in $Width, $Height) {
+            $steps = [int][Math]::Floor($side * $scale / $grid + 0.5)
+            [Math]::Max(1, [Math]::Min($steps, [int][Math]::Floor($side / $grid))) * $grid
+        })
+}
+
+# Where the render scale ends, and the key of the text that says why: Series S has no room for more in Classic, "60 fps" holds it in Native,
+# and past 4096 pixels a side the game draws nothing.
+function Get-ScaleEnd([int]$Width, [int]$Height, [bool]$Native, [bool]$SeriesS, [bool]$Sixty) {
+    $lit = [int][Math]::Min(100, [Math]::Floor(409600 / [Math]::Max(1, [Math]::Max($Width, $Height))))
+    if ($Native -and $Sixty -and $lit -ge 58) { return @{ End = 58; Why = 'launcher.scale.fps60' } }
+    if (-not $Native -and $SeriesS -and $lit -ge 77) { return @{ End = 77; Why = 'menu.scale.series_s' } }
+    if ($lit -lt 100) { return @{ End = $lit; Why = 'menu.scale.wide' } }
+    return @{ End = 100; Why = '' }
+}
+
+# What stands under the render scale's slider: the size that is really drawn, and why the slider ends before 100 where it does.
+function Get-ScaleNote($Item, [string]$Id) {
+    $w = $Item.Scale
+    $n = Get-ScalePercent $Item.Slider $Id
+    # (Series S starts with Quality where all of it is asked for, and with Ultra Quality where more than that is. What "60 fps" holds is held at a start.)
+    $part = if ($n -eq 100 -and $w.Why -eq 'menu.scale.series_s') { 2.0 / 3 } elseif ($n -gt 77 -and $w.Why -eq 'menu.scale.series_s') { 0.77 } elseif ($w.Why -eq 'launcher.scale.fps60') { [Math]::Min($n, 58) / 100.0 } elseif ($n -eq 67) { 2.0 / 3 } elseif ($n -eq 33) { 1.0 / 3 } else { $n / 100.0 }
+    $drawn = Get-ScaleDrawnSize $w.Width $w.Height $part $w.Native
+    $text = $w.Size.Replace('{0}', [string]$drawn[0]).Replace('{1}', [string]$drawn[1]).Replace('{2}', [string]$w.Width).Replace('{3}', [string]$w.Height)
+    if ($w.WhyText) { $text = "$text $($w.WhyText)" }
+    return $text
+}
+
 # The schema's entry of a choice. A slider's numbers are not all in it: another one is written as the listed ones are.
 function Get-F1ChoiceSpec($SettingSpec, [string]$ChoiceId) {
     foreach ($v in @($SettingSpec.values)) { if ([string]$v.id -ieq $ChoiceId) { return $v } }
     if ($null -eq (Find-MatchingChoiceId $SettingSpec $ChoiceId)) { return $null }
+    if ($SettingSpec.PSObject.Properties['slider'] -and $SettingSpec.slider -and $SettingSpec.slider.PSObject.Properties['usual']) {
+        return [pscustomobject]@{ id = $ChoiceId; value = $ChoiceId; writes = @([pscustomobject]@{ key = [string]$SettingSpec.key; value = $ChoiceId }) }
+    }
     $like = @($SettingSpec.values | Where-Object { [string]$_.id -match '^\d+$' })[0]
     if ($null -eq $like) { return $null }
     $writes = @($like.writes | ForEach-Object { [pscustomobject]@{ key = $_.key; value = $(if ([string]$_.value -eq [string]$like.id) { $ChoiceId } else { $_.value }) } })
@@ -2186,7 +2297,15 @@ function Find-MatchingChoiceId($SettingSpec, [string]$RawValue) {
             }
         }
     }
-    if ($t -match '^\d{1,6}$' -and $SettingSpec.PSObject.Properties['slider'] -and $SettingSpec.slider -and
+    $bar = if ($SettingSpec.PSObject.Properties['slider']) { $SettingSpec.slider } else { $null }
+    if ($bar -and $bar.PSObject.Properties['usual']) {
+        # (A part between two percents is shown as the nearest. The line keeps it.)
+        $n = ConvertTo-ScalePercent $t
+        if (-not $n) { return $null }
+        $p = $bar.named.PSObject.Properties[[string]$n]
+        return $(if ($p) { [string]$p.Value } else { Get-ScaleId @{} $n })
+    }
+    if ($t -match '^\d{1,6}$' -and $bar -and
         [int]$t -ge [int]$SettingSpec.slider.from -and [int]$t -le [int]$SettingSpec.slider.to) { return [string][int]$t }
     return $null
 }
@@ -2430,6 +2549,8 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
             $curInfo = Get-F1SettingCurrentValue $s $keyMap $LegacyIni $script:GameIniRows
             if ($isNativeEngine -and $sid -eq 'xbox_triggers' -and [string]$curInfo.ValueId -eq 'off' -and -not @(@($s.read_keys) + @([string]$s.key) | Where-Object { $keyMap.ContainsKey([string]$_) -and "$($keyMap[[string]$_])".Trim() }).Count -and
                 -not "$(if ($script:GameIniRows) { $script:GameIniRows[$sid] })".Trim()) { $curInfo.ValueId = 'on' }
+            # (What F1 kept of it goes before the line here, so the row says what the next start does.)
+            if ($isNativeEngine -and $sid -eq 'fps60' -and (Get-Command Get-SixtyKept -ErrorAction SilentlyContinue) -and (Get-SixtyKept)) { $curInfo.ValueId = if (Get-SixtyOn) { 'on' } else { 'off' } }
             # (Native lets the mode decide there.)
             if ($sid -eq 'frame_generation' -and -not $isNativeEngine -and [string]$curInfo.ValueId -eq 'default' -and $keyMap.ContainsKey('VICTORY_MENU_FRAMEGEN')) { $curInfo.ValueId = 'off' }
             $choices = New-Object System.Collections.ArrayList
@@ -2473,6 +2594,7 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
             $item = [pscustomobject]@{
                 Slider        = $bar
                 SliderShown   = if ($bar) { Resolve-LocaleText $msgs 'menu.slider.shown' '{0} ({1} shown with {2}x)' } else { '' }
+                Scale         = $null
                 Id            = [string]$s.id
                 Page          = $pageId
                 Section       = if ($s.section) { [string]$s.section } else { '' }
@@ -2523,6 +2645,7 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
             })
     }
 
+    if ($itemsById.ContainsKey('upscaler_mode')) { Set-ScaleItem $itemsById $msgs $isNativeEngine $CardMB $isAmdGpu }
     $upCurId = if ($itemsById.ContainsKey('upscaler')) { [string]$itemsById['upscaler'].CurrentId } else { '' }
     $fgCurId = if ($itemsById.ContainsKey('frame_generation')) { [string]$itemsById['frame_generation'].CurrentId } else { '' }
     $fgNeedsUpscalerHint = Get-FgNeedsUpscalerHint $upCurId $fgCurId
@@ -2578,6 +2701,60 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
         # The pictures shown for each frame of the game's, as frame generation is saved.
         TimesShown          = if (-not $fgNeedsUpscalerHint -and $fgCurId -match '^([2-6])x$') { [int]$Matches[1] } else { 1 }
     }
+}
+
+# The size and the scale of "Like a PS5 Pro" where Native starts with them now (Start-NativeGame does the same); $null otherwise.
+function Get-ProStart([int64]$CardMB = 0) {
+    if (-not $script:Readings -or $script:Readings.NativeRadeon -or -not (Get-Command Test-ProChosen -ErrorAction SilentlyContinue)) { return $null }
+    try {
+        $ini = Read-LauncherIni $script:SettingsDir
+        if (-not (Test-ProChosen $ini "$($script:Mode)")) { return $null }
+        if ($script:RenderScaleChangedInSession -or (Get-WishRowState 'scale' (New-WishState (Read-SettingsForChange (Get-SettingsPath)) $ini $script:GameIniRows)).Who -ne 'none') { return $null }
+        $screen = Get-NativeScreen
+        return (Get-ProPlan "$($script:Readings.GpuName)" $CardMB $screen.W $screen.H)
+    } catch { return $null }
+}
+# What a start draws where nobody chose a render scale in the settings, in percent: the Play page's (what Get-NativePlayLine says, for Native).
+function Get-PlayScalePercent([bool]$Native, [int64]$CardMB = 0, [bool]$Radeon = $false) {
+    $part = Get-RenderScaleValue "$($script:RenderScale)"
+    $pro = if ($Native -and -not $Radeon) { Get-ProStart $CardMB } else { $null }
+    if ($pro) { $part = $pro.Scale }
+    elseif ($Native -and $script:Mode -and (Get-Command Get-NativePlayLine -ErrorAction SilentlyContinue)) {
+        try {
+            $plan = $script:StartVisualPlan
+            $start = if ($plan -and $plan.CanUpgrade -and $script:Mode -eq $plan.Mode -and ($script:IsFreshVisualStart -or "$((Read-LauncherIni $script:SettingsDir)[$NativeStartVisKey])" -in '1', 'offer')) { [string]$plan.NativeScale } else { '' }
+            foreach ($p in (Get-NativePlayLine $script:Mode (Resolve-RenderScale "$($script:RenderScale)") $CardMB -Radeon $Radeon -StartScale $start) -split ';') {
+                if ($p -match '^upscaler_mode=(.+)$') { $part = $Matches[1] }
+            }
+        } catch { }
+    }
+    $known = @{ native = 100; 'ultra quality' = 77; quality = 67; balanced = 58; performance = 50; 'ultra performance' = 33 }
+    if ($known.ContainsKey($part)) { return $known[$part] }
+    return (ConvertTo-ScalePercent $part)
+}
+
+# Gives the row of the render scale what its slider needs beside the schema: where its default stands, where it ends, the size of the picture
+# and its words.
+function Set-ScaleItem($ItemsById, $Messages, [bool]$Native, [int64]$CardMB, [bool]$Radeon) {
+    $item = $ItemsById['upscaler_mode']
+    if (-not $item.Slider -or -not $item.Slider.Percent) { return }
+    $id = { param([string]$Row) if ($ItemsById.ContainsKey($Row)) { [string]$ItemsById[$Row].CurrentId } else { '' } }
+    $mode = Get-ModeExpectedValues "$($script:Mode)" $(if ($Native) { 'native' } else { 'classic' }) $CardMB $Radeon
+    $pro = if ($Native -and -not $Radeon) { Get-ProStart $CardMB } else { $null }
+    $size = @((& $id 'resolution'), $(if ($pro) { $pro.Size }), [string]$mode.Resolution, '1920x1080' | Where-Object { $_ -match '^\d+x\d+$' })[0] -split 'x'
+    $console = & $id 'console'
+    if ($console -notin 'series-s', 'series-x') { $console = [string]$mode.Console }
+    $end = Get-ScaleEnd ([int]$size[0]) ([int]$size[1]) $Native ($console -eq 'series-s') ((& $id 'fps60') -eq 'on')
+    $item.Slider = Get-F1Slider $item.Spec 0 (Get-PlayScalePercent $Native $CardMB $Radeon) $end.End
+    $say = { param([string]$Key, [string]$English) Resolve-LocaleText $Messages $Key $English }
+    $why = if ($end.Why) { (& $say $end.Why 'The slider ends at {0}%.').Replace('{0}', [string]$end.End) } else { '' }
+    $item.Scale = @{
+        Native = $Native; Width = [int]$size[0]; Height = [int]$size[1]; Why = $end.Why; WhyText = $why; Upscaler = (& $id 'upscaler')
+        Value = (& $say 'menu.scale.value' '{0} {1}%'); Size = (& $say 'menu.scale.size' 'Draws {0} x {1} of {2} x {3}.'); NativeAa = (& $say 'menu.scale.native_aa' 'Native AA')
+        Custom = (Format-TitleCaseChoice (& $say 'menu.choice.custom' 'custom')); Default = (Format-TitleCaseChoice (& $say 'menu.value.default' 'default'))
+    }
+    $choice = @($item.Choices | Where-Object { $_.Id -ieq $item.DefaultId })[0]
+    if ($choice) { $choice.Label = Get-ScaleText $item $item.DefaultId }
 }
 
 # Writes a setting choice into $Entries using the exact key(s) from the schema while keeping foreign lines & comments.
@@ -2698,6 +2875,7 @@ function Get-SelfTestSchemaFixture {
       "about_key": "setting.upscaler_mode.about", "about_fallback": "Render scale mode.",
       "key": "VICTORY_MENU_DLSS", "read_keys": ["VICTORY_MENU_DLSS", "XIAOHU_UPSCALER_SCALE", "VICTORY_UPSCALER_SCALE"],
       "kind": "choice", "default": "default", "restart_needed": false,
+      "slider": {"least": 33, "most": 100, "by_screen": false, "stops": [33, 50, 58, 67, 77, 100], "big_step": 10, "from": 33, "to": 100, "usual": 50, "named": {"33": "ultra performance", "50": "performance", "58": "balanced", "67": "quality", "77": "ultra quality", "100": "native"}},
       "values": [
         {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.choice.performance", "label_detail_fallback": "Performance", "label_fallback": "Default (Performance)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": ""}]},
         {"id": "native", "value": "dlaa", "label_key": "menu.choice.native", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Native / DLAA", "aliases": ["dlaa", "native", "1.0", "1"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": "dlaa"}]},
@@ -4062,6 +4240,15 @@ function Set-LastUpdateCheckUtc([string]$Dir, [DateTime]$Utc = ([DateTime]::UtcN
     return $h[$Key]
 }
 
+# The date to write down after a look for updates; $null: none. Only an answer "nothing newer" counts for a day. After a
+# look that failed (offline, GitHub said no) the next start looks again, and so it does while an update waits: "Later",
+# a download broken off or a window closed hides the offer for this session, not until tomorrow.
+function Get-UpdateCheckStamp($Res, [DateTime]$NowUtc = ([DateTime]::UtcNow)) {
+    if (-not $Res -or -not $Res.Ok) { return $null }
+    if ($Res.HasUpdate) { return $NowUtc.AddHours(-$UpdateCheckIntervalHours) }
+    return $NowUtc
+}
+
 function Select-ReleaseUpdateAssets($ReleaseObj) {
     if ($null -eq $ReleaseObj) { return @{ Ok = $false; Error = 'Empty release data.' } }
     $tag = if ($ReleaseObj.tag_name) { [string]$ReleaseObj.tag_name } else { '' }
@@ -4365,7 +4552,7 @@ function Test-Ed25519FileSignature {
         $errTask = $p.StandardError.ReadToEndAsync()
         if (-not $p.WaitForExit($TimeoutMs)) {
             # ssh-keygen too, not only the cmd around it: left alone it would keep the zip open.
-            try { foreach ($c in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" -ErrorAction Stop)) { if ($c.Name -like 'ssh-keygen*') { [Diagnostics.Process]::GetProcessById([int]$c.ProcessId).Kill() } } } catch { }
+            try { foreach ($c in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" -OperationTimeoutSec 5 -ErrorAction Stop)) { if ($c.Name -like 'ssh-keygen*') { [Diagnostics.Process]::GetProcessById([int]$c.ProcessId).Kill() } } } catch { }
             try { $p.Kill() } catch { }
             [void]$p.WaitForExit(5000)
             return @{ Ok = $false; Slow = $true; Output = ''; Error = 'Checking the signature took too long, so nothing was changed. This PC is very busy, or a virus scanner holds the file. Try again in a moment.' }
@@ -4458,6 +4645,7 @@ function Test-IsProtectedUserDataPath([string]$RelPath) {
         'saves',
         'save-backups',
         'data',
+        'data-native',
         'mods',
         'cache',
         'shader-cache',
@@ -4473,6 +4661,8 @@ function Test-IsProtectedUserDataPath([string]$RelPath) {
         '.xiaohu-update'
     )
     if ($protectedDirs -contains $firstSeg) { return $true }
+    # What a player put beside Native's program: mods, and VISE with its plugins. All else in that folder is ours.
+    if ($lower -match '^target\\native\\native\\(?:mods|vise)(?:\\|$)') { return $true }
     return $false
 }
 
@@ -5712,6 +5902,31 @@ function Test-WishParts([scriptblock]$check) {
         $slowKept = & $flat (Get-WishPlan 'fps' $slow (New-WishState @() @{} @{ frame_generation = '2x' })).Set
         & $check ($slowGot -ceq 'scale=performance fg=0 /  / scale=quality rt=1' -and $slowKept -ceq 'scale=performance cap=60') "more fps on a slow screen is without generated frames, unless they were chosen by hand ($slowGot; $slowKept)"
 
+        # "Like a PS5 Pro": the size and the scale by the card and the screen, as Native's F1 menu has them; and Undo.
+        $proWant = @(
+            , @('NVIDIA GeForce RTX 4090', 24142, '2560x1440 native', '2560x1440 ultra quality', '3840x2160 quality')
+            , @('NVIDIA GeForce RTX 5080', 16303, '2560x1440 ultra quality', '2560x1440 quality', '3840x2160 balanced')
+            , @('NVIDIA GeForce RTX 5090 Laptop GPU', 24463, '2560x1440 ultra quality', '2560x1440 quality', '3840x2160 balanced')
+            , @('NVIDIA GeForce RTX 4070', 12010, '2560x1440 quality', '2560x1440 balanced', '2560x1440 quality')
+            , @('NVIDIA GeForce RTX 3080', 10053, ' ', ' ', ' ')
+            , @('AMD Radeon RX 9070 XT', 16304, ' ', ' ', ' '))
+        $wrong = @(foreach ($p in $proWant) { $i = 2; foreach ($s in @(2560, 1440), @(3440, 1440), @(3840, 2160)) { $o = Get-ProPlan $p[0] $p[1] $s[0] $s[1]; if ("$($o.Size) $($o.Scale)" -cne $p[$i]) { "$($p[0]) $($s[0]): $($o.Size) $($o.Scale)" }; $i++ } })
+        $proPc = & $pc 'NVIDIA GeForce RTX 5080' 16303 32500 'AMD Ryzen 7 9800X3D' 16; $proPc.Native = $true
+        $proSlow = & $pc 'NVIDIA GeForce RTX 5080' 16303 32500 'AMD Ryzen 7 9800X3D' 16; $proSlow.SlowScreen = $true
+        $proLine = Get-NativePlayLine '2' 'medium' 16303 32500 -Size '3840x2160' -StartScale 'balanced' -AllowSizeOnMode1 -Rays
+        & $check ($wrong.Count -eq 0 -and (Test-ProOffered $proPc) -and -not (Test-ProOffered $proSlow) -and (Get-ProMode $proPc) -eq '1' -and (Get-ProMode $proSlow) -eq '2' -and
+            $proLine -ceq 'console=series-x;resolution=3840x2160;upscaler_mode=balanced;frame_generation=off;ray_tracing=on') "like a PS5 Pro: by the card and the screen, for Native alone ($($wrong -join '; ') $proLine)"
+        Write-LauncherIni $wDir @{ mode = '6'; mode_chosen = '1' }
+        $proWas = [IO.File]::ReadAllText($wIni)
+        Save-WishChanges $wPath $wDir (Get-ProChanges $proPc (New-WishState @() (Read-LauncherIni $wDir))) 'pro' 'wish'
+        $proIni = Read-LauncherIni $wDir; $proOn = (Test-ProChosen $proIni '1') -and -not (Test-ProChosen $proIni '6') -and $proIni['mode'] -eq '1' -and -not [IO.File]::Exists($wPath)
+        $null = Undo-WishChanges $wPath $wDir
+        & $check ($proOn -and [IO.File]::ReadAllText($wIni) -ceq $proWas) 'like a PS5 Pro stands over a mode chosen by hand, and Undo brings that back'
+        $proBig = Get-StartVisualPlan 65300 'NVIDIA GeForce RTX 4090' 24142 3840 2160
+        $proAsk = foreach ($i in @{}, @{ wish = 'pro' }) { [bool](Get-BetterPictureOffer '1' $proBig 'native' $false $i $null $null) }
+        & $check (($proAsk -join ' ') -ceq 'True False') "no better picture is offered beside like a PS5 Pro ($($proAsk -join ' '))"
+        Remove-Item -LiteralPath $wIni -Force
+
         # When it is asked.
         $e = { param([string[]]$Lines) $l = New-Object System.Collections.ArrayList; foreach ($x in $Lines) { [void]$l.Add((ConvertTo-SettingEntry $x)) }; return , $l }
         $due = @(
@@ -6322,7 +6537,71 @@ function Invoke-SelfTestHeadless {
         $capSpec = $model0.ItemsById['frame_rate'].Spec
         $bars = foreach ($hz in 0, 60, 144, 360, 5000) { $b = Get-F1Slider $capSpec $hz; "$($b.Least)-$($b.Most):$($b.Stops -join '/')" }
         & $check (($bars -join ' ') -ceq '30-240:30/60/120 30-240:30/60/120 30-240:30/60/72/120/144 30-360:30/60/120/180/360 30-999:30/60/120') "slider: 30 to 240 or the screen's rate, stops at it, half of it, 30, 60 and 120 ($($bars -join ' '))"
-        & $check (@($model0.AllItems | Where-Object { $_.Slider } | ForEach-Object { $_.Id } | Sort-Object -Unique) -join ',' -ceq 'frame_rate') 'slider: the frame-rate cap alone has one'
+        & $check (@($model0.AllItems | Where-Object { $_.Slider } | ForEach-Object { $_.Id } | Sort-Object -Unique) -join ',' -ceq 'frame_rate,upscaler_mode') 'slider: the frame-rate cap and the render scale have one'
+        # The render scale's: every percent there and back, the names, the ends, where a key and the mouse come to stand.
+        $scSpec = $model0.ItemsById['upscaler_mode'].Spec
+        $scBar = Get-F1Slider $scSpec 144 58
+        $scOff = @(foreach ($n in 33..100) {
+                $id = Get-F1SliderId $scBar $n
+                if ((Get-F1SliderAt $scBar $id) -ne $n -or (Find-MatchingChoiceId $scSpec $id) -cne $id -or $null -eq (Get-F1ChoiceSpec $scSpec $id)) { $n }
+            })
+        $scIds = foreach ($n in 33, 34, 50, 58, 67, 71, 77, 99, 100) { Get-F1SliderId $scBar $n }
+        & $check (-not $scOff.Count -and ($scIds -join ',') -ceq 'ultra performance,0.34,performance,balanced,quality,0.71,ultra quality,0.99,native') "render scale: every percent is a choice and comes back ($($scIds -join ','))$(if ($scOff) { ": not $($scOff -join ',')" })"
+        $scKeys = foreach ($m in @(34, 33), @(32, 33), @(68, 67), @(66, 67), @(101, 100)) { Get-F1SliderPlace $scBar $m[0] $m[1] $false }
+        $scDrags = foreach ($at in -5, 34, 35, 57.2, 60, 66.4, 71.4, 98, 99, 200) { Get-F1SliderPlace $scBar $at 50 $true }
+        & $check (($scKeys -join ',') -ceq '34,33,68,66,100' -and ($scDrags -join ',') -ceq '33,33,35,58,60,67,71,98,100,100') "render scale: keys go by one, the mouse is caught by a name beside it ($($scKeys -join ',') | $($scDrags -join ','))"
+        & $check ((Get-F1SliderAt $scBar 'default') -eq 58 -and (Get-F1SliderAt (Get-F1Slider $scSpec 0 75) 'default') -eq 75 -and (Get-F1SliderAt (Get-F1Slider $scSpec 0 58 77) 'native') -eq 77) 'render scale: the default stands at what a start draws, and what is past the end stands at the end'
+        $scEnds = foreach ($c in @(2560, 1440, $false, $false, $false), @(1920, 1080, $false, $true, $false), @(1920, 1080, $true, $true, $false), @(3840, 2160, $true, $false, $true), @(5120, 1440, $false, $false, $false), @(5120, 1440, $true, $false, $false)) { $e = Get-ScaleEnd @c; "$($e.End)$($e.Why -replace '^.*\.', ':')" }
+        & $check (($scEnds -join ' ') -ceq '100 77:series_s 100 58:fps60 80:wide 80:wide') "render scale: ends where more cannot be drawn, and says why ($($scEnds -join ' '))"
+        # The sizes both engines draw, side by side: never larger than the picture, never smaller than for the percent before, one step apart at most.
+        $scBad = @(foreach ($o in @(1280, 720), @(1920, 1080), @(2560, 1440), @(3440, 1440), @(3840, 2160), @(5120, 1440)) {
+                $was = @(0, 0, 0, 0)
+                foreach ($n in 33..100) {
+                    $c = Get-ScaleDrawnSize $o[0] $o[1] ($n / 100.0) $false; $v = Get-ScaleDrawnSize $o[0] $o[1] ($n / 100.0) $true
+                    $now = @($c) + @($v)
+                    $grid = ($n -eq 100 -and $o[0] -le 4096) -or ($c[0] % 16 -eq 0 -and $c[1] % 16 -eq 0)
+                    $grows = -not @(0..3 | Where-Object { $now[$_] -lt $was[$_] -or $now[$_] -gt [Math]::Min(4096, $o[$_ % 2]) }).Count
+                    if (-not $grid -or $v[0] % 8 -or $v[1] % 8 -or -not $grows -or [Math]::Abs($c[0] - $v[0]) -gt 16 -or [Math]::Abs($c[1] - $v[1]) -gt 16) { "$($o -join 'x') at $n" }
+                    $was = $now
+                }
+            })
+        $scSizes = foreach ($p in (2.0 / 3), 0.58, 0.71, 1.0) { (Get-ScaleDrawnSize 2560 1440 $p $false) -join 'x'; (Get-ScaleDrawnSize 2560 1440 $p $true) -join 'x' }
+        & $check (-not $scBad.Count -and ($scSizes -join ' ') -ceq '1712x960 1704x960 1488x832 1488x832 1824x1024 1816x1024 2560x1440 2560x1440') "render scale: every percent is a size of both engines ($($scSizes -join ' '))$(if ($scBad) { ": not $(@($scBad | Select-Object -First 5) -join ', ')" })"
+        # Old lines, and ones written by hand: shown as what they are, and left alone by looking.
+        $scSp = Join-Path (New-Item -ItemType Directory -Force -Path (Join-Path $tmp 'scale')).FullName 'victory-settings.txt'
+        $scReads = foreach ($c in @('VICTORY_MENU_DLSS=quality', 'quality'), @('VICTORY_MENU_DLSS=dlaa', 'native'), @('VICTORY_MENU_DLSS=0.71', '0.71'), @('XIAOHU_UPSCALER_SCALE=0.7123', '0.71'), @('XIAOHU_UPSCALER_SCALE=0.6667', 'quality'), @('VICTORY_MENU_DLSS=', 'default'), @('XIAOHU_HDR=1', 'default')) {
+            [IO.File]::WriteAllText($scSp, "$($c[0])`r`n", (New-Object Text.UTF8Encoding($false)))
+            $m = New-F1SettingsModel $schema (Read-SettingsFile $scSp) $locEn @{}
+            if ($m.ItemsById['upscaler_mode'].CurrentId -cne $c[1] -or [IO.File]::ReadAllText($scSp) -cne "$($c[0])`r`n") { "$($c[0]): $($m.ItemsById['upscaler_mode'].CurrentId)" }
+        }
+        & $check (-not @($scReads).Count) "render scale: old lines and numbers by hand are read as they are$(if ($scReads) { ": $($scReads -join '; ')" })"
+        [IO.File]::WriteAllText($scSp, "# mine`r`nXIAOHU_UPSCALER_SCALE=0.7123`r`n", (New-Object Text.UTF8Encoding($false)))
+        $scEntries = Read-SettingsFile $scSp
+        Apply-F1SettingToEntries $scSpec '0.71' $scEntries $model0.Header
+        Write-SettingsFile $scSp $scEntries
+        $scText = [IO.File]::ReadAllText($scSp)
+        & $check ($scText -like '*# mine*' -and $scText -like '*VICTORY_MENU_DLSS=0.71*' -and $scText -notlike '*0.7123*') 'render scale: a chosen percent is written as its part, and the older line gives way'
+        $scSay = New-F1SettingsModel $schema (Read-SettingsFile $scSp) $locEn @{}
+        $scItem = $scSay.ItemsById['upscaler_mode']
+        $scItem.Scale.Upscaler = 'fsr'
+        $scWords = foreach ($id in 'quality', '0.71', 'native', 'ultra performance') { Get-F1SliderText $scItem $id }
+        & $check (($scWords -join '|') -ceq 'Quality 67%|Custom 71%|Native AA 100%|Ultra Performance 33%' -and (Get-F1SliderText $scItem 'default') -clike 'Default (*%)' -and (Get-ScaleNote $scItem 'quality') -cmatch '^Draws \d+ x \d+ of \d+ x \d+\.') "render scale: its names and its size ($($scWords -join '|') $(Get-ScaleNote $scItem 'quality'))"
+        # Chosen as Series X and started as Series S: held, and the size says so.
+        $scItem.Scale.Native = $false; $scItem.Scale.Width = 1920; $scItem.Scale.Height = 1080; $scItem.Scale.Why = 'menu.scale.series_s'
+        $scHeld = foreach ($id in '0.95', 'ultra quality', 'native') { ((Get-ScaleNote $scItem $id) -split '\.')[0] }
+        & $check (($scHeld -join '|') -ceq 'Draws 1472 x 832 of 1920 x 1080|Draws 1472 x 832 of 1920 x 1080|Draws 1280 x 720 of 1920 x 1080') "render scale: Series S draws no more than it has room for ($($scHeld -join '|'))"
+        # 90 % chosen in a Series X mode, then a Series S mode, then the first again: the line in the file stays, the slider ends sooner in between.
+        [IO.File]::WriteAllText($scSp, "VICTORY_MENU_DLSS=0.90`r`n", (New-Object Text.UTF8Encoding($false)))
+        $scModeWas = $script:Mode
+        try {
+            $scModes = foreach ($m in '1', '3', '1') {
+                $script:Mode = $m
+                $row = (New-F1SettingsModel $schema (Read-SettingsFile $scSp) $locEn @{}).ItemsById['upscaler_mode']
+                "$($row.CurrentId) $($row.Slider.Most) $(((Get-ScaleNote $row $row.CurrentId) -split '\.')[0])"
+            }
+        } finally { $script:Mode = $scModeWas }
+        & $check (($scModes -join '|') -ceq '0.90 100 Draws 2304 x 1296 of 2560 x 1440|0.90 77 Draws 1472 x 832 of 1920 x 1080|0.90 100 Draws 2304 x 1296 of 2560 x 1440' -and
+            [IO.File]::ReadAllText($scSp) -ceq "VICTORY_MENU_DLSS=0.90`r`n") "render scale: a Series S mode holds 90 % and keeps the choice ($($scModes -join '|'))"
         $bar = Get-F1Slider $capSpec 144
         $ids = foreach ($id in 'default', '30', '47', '240', 'uncapped') { Get-F1SliderId $bar (Get-F1SliderAt $bar $id) }
         & $check (($ids -join ',') -ceq 'default,30,47,240,uncapped' -and (Get-F1SliderAt $bar '15') -eq 30 -and (Get-F1SliderAt $bar '500') -eq 240) "slider: every place is its choice ($($ids -join ','))"
@@ -7688,6 +7967,11 @@ function Invoke-SelfTestHeadless {
         & $check ((Get-SavedCloseWhilePlaying $cwpDir) -eq $false -and $cwpIniOff['mode'] -eq '3') 'Close the launcher while playing saves OFF to launcher.ini while preserving mode'
         $null = Set-SavedCloseWhilePlaying $cwpDir $true
         & $check ((Get-SavedCloseWhilePlaying $cwpDir) -eq $true) 'Close the launcher while playing saves ON to launcher.ini'
+        $acFirst = Get-SavedAccent $cwpDir
+        $null = Set-SavedAccent $cwpDir 'purple'
+        $acSaved = Get-SavedAccent $cwpDir; $acMode = (Read-LauncherIni $cwpDir)['mode']
+        $null = Set-SavedAccent $cwpDir 'no such colour'
+        & $check ($acFirst -ceq 'amber' -and $acSaved -ceq 'purple' -and $acMode -eq '3' -and (Get-SavedAccent $cwpDir) -ceq 'amber') 'the accent colour is kept in launcher.ini; an unknown one is amber'
 
         # Watch state machine: CloseWhilePlaying = ON vs OFF paths.
         $stStartOn = Resolve-GameWatchStep -CloseWhilePlaying $true -GameRunning $false -GameWindowReady $false -CmdAlive $true -GameSeen $false
@@ -7998,6 +8282,10 @@ function Invoke-SelfTestHeadless {
         $csGone = Remove-CameraSuiteFolder $csRepo
         $csLeft = @(Get-ChildItem -LiteralPath $csRepo -Force | ForEach-Object { $_.Name } | Sort-Object) -join ' '
         & $check (-not $csBusy.Ok -and $csBusy.Error -like '*close the game*' -and $csWhole -and $csGone.Ok -and $csLeft -ceq "include local $SettingsName" -and [IO.File]::Exists((Join-Path $csLocal 'ReplayEditor\clips\a.clip')) -and (Remove-CameraSuiteFolder $csRepo).Ok) "camera suite: taken out whole or not at all, the recordings stay ($($csBusy.Error) | $csLeft)"
+        & $check (Test-IsProtectedUserDataPath 'data-native\7952987A\GraphicsProfiles\profile-7.ini') "an update leaves Native's own profiles alone"
+        $nmKept = @('target\native\native\mods\car.dll', 'target/native/native/mods/car.ini', 'target\native\native\VISE\plugins\suit.asi' | Where-Object { -not (Test-IsProtectedUserDataPath $_) })
+        $nmOurs = @('target\native\native\nxiaohu.exe', 'target\native\native\xiaohu_native.dll', 'target\native\native\modsx.dll', 'target\native\xiaohu-native.exe' | Where-Object { Test-IsProtectedUserDataPath $_ })
+        & $check ($nmKept.Count -eq 0 -and $nmOurs.Count -eq 0) "Native's mods: an update leaves the folders mods and VISE alone, and replaces the program$(if ($nmKept.Count + $nmOurs.Count) { ": $(@($nmKept) + @($nmOurs) -join ', ')" })"
         & $check (-not (Test-IsProtectedUserDataPath 'camera-suite\ReplayEditor.dll')) 'camera suite: an update replaces it with the one that belongs to the new version'
         $csOld = Join-Path $tmp 'suite of before'
         foreach ($d in 'RELEASE', 'camera-suite\source', 'camera-suite\ReplayEditor\ffmpeg') { [void][IO.Directory]::CreateDirectory((Join-Path $csOld $d)) }
@@ -8225,6 +8513,11 @@ function Invoke-SelfTestHeadless {
         }
         $chkOff = Invoke-CheckReleaseUpdate -LocalVersion '9.1.7' -ApiUrl 'https://example.invalid/latest' -HttpGet $mockOffline
         & $check ((-not $chkOff.Ok) -and $chkOff.Offline -and (-not $chkOff.HasUpdate) -and $chkOff.Error -like '*Offline*') 'no-network/offline path returns clear offline error without crashing'
+        $null = Set-LastUpdateCheckUtc $updIniDir (Get-UpdateCheckStamp $chkSame $tNow)
+        $dueSame = Test-ShouldAutoCheckUpdate (Read-LauncherIni $updIniDir) $tNow.AddMinutes(5)
+        $null = Set-LastUpdateCheckUtc $updIniDir (Get-UpdateCheckStamp $chkNew $tNow)
+        $dueNew = Test-ShouldAutoCheckUpdate (Read-LauncherIni $updIniDir) $tNow.AddMinutes(5)
+        & $check ((-not $dueSame) -and $dueNew -and $null -eq (Get-UpdateCheckStamp $chkOff $tNow) -and $null -eq (Get-UpdateCheckStamp $null $tNow)) 'only "nothing newer" rests the update check for a day; a failed look and an update that waits are looked at again at the next start'
 
         # End-to-end signed release update test using an ephemeral Ed25519 key via ssh-keygen:
         # verifies manifest-based keep list, user-data preservation, deferred launcher swap helper,
@@ -9262,8 +9555,8 @@ $ReadPc = {
             $psi = New-Object Diagnostics.ProcessStartInfo($exe, "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Scripts 'cpu-check.ps1')`"")
             $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
             $p = [Diagnostics.Process]::Start($psi)
-            $null = $p.StandardOutput.ReadToEnd()
-            if ($p.WaitForExit(20000)) { $o.Avx2 = if ($p.ExitCode -eq 3) { 'no' } else { 'ok' } }
+            $null = $p.StandardOutput.ReadToEndAsync()   # (not to its end first: the limit below would never count)
+            if ($p.WaitForExit(20000)) { $o.Avx2 = if ($p.ExitCode -eq 3) { 'no' } else { 'ok' } } else { try { $p.Kill() } catch { } }
         }
     } catch { }
     # Whether the second engine could run here, for its choice on the Play page (only where it lies in this folder).
@@ -9442,8 +9735,18 @@ $RunReport = {
     if (-not $env:VICTORY_REPORT_DETAILS) { $psi.EnvironmentVariables['VICTORY_REPORT_DETAILS'] = '1' }
     $p = [Diagnostics.Process]::Start($psi)
     $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
-    if (-not $p.WaitForExit(240000)) { try { $p.Kill() } catch { }; return @{ Out = $out.Result; Err = 'The report took over 4 minutes and was stopped.'; Code = -1 } }
-    return @{ Out = $out.Result; Err = $err.Result; Code = $p.ExitCode }
+    # (Never without a limit: a program the report asked, and that hangs, holds the same pipe, and its end would not come.)
+    $read = { param($Task) if ($Task.Wait(5000)) { $Task.Result } else { '' } }
+    if (-not $p.WaitForExit(240000)) {
+        try {
+            $end = New-Object Diagnostics.ProcessStartInfo((Join-Path $env:SystemRoot 'System32\taskkill.exe'), "/PID $($p.Id) /T /F")
+            $end.UseShellExecute = $false; $end.CreateNoWindow = $true
+            [void][Diagnostics.Process]::Start($end).WaitForExit(5000)
+        } catch { }
+        try { $p.Kill() } catch { }
+        return @{ Out = (& $read $out); Err = 'The report took over 4 minutes and was stopped.'; Code = -1 }
+    }
+    return @{ Out = (& $read $out); Err = (& $read $err); Code = $p.ExitCode }
 }
 
 # Runs Fix-NVIDIA-ShaderHeap.cmd -MB <TargetMB> [-Exe <ExePath>] -NoPause in the background (triggers UAC once, applies --mb <TargetMB>, verifies).
@@ -9512,8 +9815,9 @@ $RunSdkCmd = {
 
 # Get-AMD-FSR.cmd in its own window for a start that waits for it: the window closes by itself when all is there, and stays with the
 # reason where something went wrong.
+# $Start: the start of Native that waits for it; when the player stops that, the window goes with what runs in it.
 $RunFsrFetch = {
-    param([string]$CmdPath, [string]$Repo)
+    param([string]$CmdPath, [string]$Repo, $Start = $null)
     try {
         $env:XIAOHU_FETCH_NO_PAUSE = '1'
         try {
@@ -9521,7 +9825,13 @@ $RunFsrFetch = {
             $psi.WorkingDirectory = $Repo; $psi.UseShellExecute = $true
             $p = [Diagnostics.Process]::Start($psi)
         } finally { Remove-Item Env:XIAOHU_FETCH_NO_PAUSE -ErrorAction SilentlyContinue }
-        $p.WaitForExit()
+        while (-not $p.WaitForExit(300)) {
+            if (-not $Start -or -not $Start.Stop) { continue }
+            $end = New-Object Diagnostics.ProcessStartInfo((Join-Path $env:SystemRoot 'System32\taskkill.exe'), "/PID $($p.Id) /T /F")
+            $end.UseShellExecute = $false; $end.CreateNoWindow = $true
+            [void][Diagnostics.Process]::Start($end).WaitForExit(5000)
+            return @{ Ok = $false }
+        }
         return @{ Ok = ($p.ExitCode -eq 0) }
     } catch { return @{ Ok = $false } }
 }
@@ -9634,7 +9944,8 @@ $RunUpdateApply = {
 }
 
 $script:Jobs = New-Object System.Collections.ArrayList
-function Start-Background([scriptblock]$Work, [object[]]$ArgList, [scriptblock]$Done, [string[]]$FunctionNames = @(), [hashtable]$Variables = $null) {
+# $Start: the start of Native ($script:Nat) this is a step of. Once that is over nobody wants the answer, and a step that fails ends it.
+function Start-Background([scriptblock]$Work, [object[]]$ArgList, [scriptblock]$Done, [string[]]$FunctionNames = @(), [hashtable]$Variables = $null, [hashtable]$Start = $null) {
     $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
     try { $iss.ExecutionPolicy = [Microsoft.PowerShell.ExecutionPolicy]::Bypass } catch { }
     foreach ($fn in @($FunctionNames)) {
@@ -9655,7 +9966,7 @@ function Start-Background([scriptblock]$Work, [object[]]$ArgList, [scriptblock]$
     $ps.Runspace = $rs
     [void]$ps.AddScript($Work.ToString())
     foreach ($a in $ArgList) { [void]$ps.AddArgument($a) }
-    [void]$script:Jobs.Add(@{ Ps = $ps; Rs = $rs; Handle = $ps.BeginInvoke(); Done = $Done })
+    [void]$script:Jobs.Add(@{ Ps = $ps; Rs = $rs; Handle = $ps.BeginInvoke(); Done = $Done; Start = $Start })
     if ($script:JobTimer -and -not $script:JobTimer.IsEnabled) { $script:JobTimer.Start() }
 }
 # Finished work handed to its Done block, on the window's thread.
@@ -9670,7 +9981,14 @@ function Invoke-JobPump {
             if ($out -and $out.Count) { $result = $out[0] }
         } catch { $err = $_.Exception.Message }
         try { $j.Ps.Dispose(); $j.Rs.Dispose() } catch { }
-        try { & $j.Done $result $err } catch { Set-Status "Something went wrong: $($_.Exception.Message)" }
+        if ($j.Start -and -not [object]::ReferenceEquals($j.Start, $script:Nat)) { continue }
+        try { & $j.Done $result $err }
+        catch {
+            $why = $_.Exception.Message
+            Set-Status "Something went wrong: $why"
+            # (Else "Preparing Native" would stand there for good, with PLAY shut and nothing behind it.)
+            if ($j.Start -and [object]::ReferenceEquals($j.Start, $script:Nat)) { try { if ($script:Nat.Proc) { $NativeTimer.Start() } else { Stop-NativeStart 'fail_start' $why } } catch { } }
+        }
     }
 }
 function Wait-Background([int]$Seconds) {
@@ -9689,18 +10007,20 @@ function New-ModeCardXaml($m) {
     $size = if ($m.Num.Length -gt 1) { '15' } else { '18' }
     @"
 <RadioButton x:Name="Mode$($m.Id)" Style="{StaticResource ModeCard}" Tag="$($m.Id)" AutomationProperties.Name="$(ConvertTo-XmlText "Mode $($m.Num): $($m.Title). $($m.Sub)")">
-  <Grid>
-    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-    <Border x:Name="Badge$($m.Id)" Width="44" Height="44" CornerRadius="12" Background="#1D2434" VerticalAlignment="Top">
-      <TextBlock x:Name="BadgeText$($m.Id)" Text="$($m.Num)" FontSize="$size" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#E9ECF2"/>
+  <Grid VerticalAlignment="Center" Margin="0,0,0,4">
+    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <Border x:Name="Badge$($m.Id)" Grid.Column="2" Width="26" Height="23" CornerRadius="6" Background="#242426" VerticalAlignment="Center" Margin="14,0,0,0">
+      <Viewbox Width="16" Height="18" StretchDirection="DownOnly">
+        <TextBlock x:Name="BadgeText$($m.Id)" Text="$($m.Num)" FontSize="$size" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#DFDFDF"/>
+      </Viewbox>
     </Border>
-    <StackPanel Grid.Column="1" Margin="16,1,0,0">
-      <TextBlock Text="$(ConvertTo-XmlText $m.Title)" FontSize="15.5" FontWeight="SemiBold" Foreground="#F4F7FC" TextWrapping="Wrap"/>
-      <TextBlock Text="$(ConvertTo-XmlText $m.Sub)" Foreground="#93A0B6" FontSize="13" TextWrapping="Wrap" Margin="0,4,0,0"/>
-      <WrapPanel>
-        $tag
-        <Border x:Name="ForPc$($m.Id)" Style="{StaticResource PillOk}" Margin="0,9,8,0" Visibility="Collapsed"><TextBlock Text="FOR THIS PC" Style="{StaticResource PillText}"/></Border>
-      </WrapPanel>
+    <StackPanel VerticalAlignment="Center" Margin="0,0,6,0">
+      <TextBlock Text="$(ConvertTo-XmlText $m.Title)" FontSize="18" FontWeight="Bold" Foreground="#F6F4EF" TextWrapping="Wrap"/>
+      <TextBlock Text="$(ConvertTo-XmlText $m.Sub)" Foreground="#BFBEB9" FontSize="13.5" TextWrapping="Wrap" Margin="0,5,0,0"/>
+    </StackPanel>
+    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,-9,0,0">
+      $tag
+      <Border x:Name="ForPc$($m.Id)" Style="{StaticResource PillOk}" Margin="0,9,8,0" Visibility="Collapsed"><TextBlock Text="FOR THIS PC" Style="{StaticResource PillText}"/></Border>
     </StackPanel>
   </Grid>
 </RadioButton>
@@ -9769,35 +10089,162 @@ $Xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="@@LAUNCHER_TITLE@@" Width="1200" Height="800" MinWidth="720" MinHeight="460"
-        WindowStartupLocation="CenterScreen" Background="#090C12" Foreground="#EEF2F8"
-        FontFamily="Segoe UI" FontSize="14" UseLayoutRounding="True" SnapsToDevicePixels="True" ResizeMode="CanResize">
+        WindowStartupLocation="CenterScreen" Background="#0E0E10" Foreground="#FAFAFB"
+        FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13.5" UseLayoutRounding="True" SnapsToDevicePixels="True" ResizeMode="CanResize">
   <WindowChrome.WindowChrome>
     <WindowChrome CaptionHeight="54" ResizeBorderThickness="6" CornerRadius="0" GlassFrameThickness="0,0,0,1" UseAeroCaptionButtons="False"/>
   </WindowChrome.WindowChrome>
-  <Border x:Name="RootBorder" Background="#090C12" BorderBrush="#1F2738" BorderThickness="1"
-          TextElement.Foreground="#EEF2F8" TextElement.FontFamily="Segoe UI" TextElement.FontSize="14">
+  <Border x:Name="RootBorder" Background="#0E0E10" BorderBrush="#272728" BorderThickness="1"
+          TextElement.Foreground="#FAFAFB" TextElement.FontFamily="Segoe UI Variable Text, Segoe UI" TextElement.FontSize="13.5">
     <Border.Resources>
+      <!-- A single palette source also reaches detached menus, adorners and template instances.
+           Each binding retains its original amber colour when no override is selected. -->
+      <Border x:Key="AccentPalette" IsHitTestVisible="False"/>
+      <SolidColorBrush x:Key="AccentRim" Color="{Binding Path=Tag[Rim], Source={StaticResource AccentPalette}, FallbackValue=#66502F}"/>
+      <SolidColorBrush x:Key="AccentHighlight" Color="{Binding Path=Tag[Highlight], Source={StaticResource AccentPalette}, FallbackValue=#4B3214}"/>
+      <SolidColorBrush x:Key="AccentLight" Color="{Binding Path=Tag[Light], Source={StaticResource AccentPalette}, FallbackValue=#FCD34D}"/>
+      <SolidColorBrush x:Key="AccentLightFFCF68" Color="{Binding Path=Tag[Light], Source={StaticResource AccentPalette}, FallbackValue=#FFCF68}"/>
+      <SolidColorBrush x:Key="AccentStrong" Color="{Binding Path=Tag[Strong], Source={StaticResource AccentPalette}, FallbackValue=#F59E0B}"/>
+      <SolidColorBrush x:Key="AccentFocus" Color="{Binding Path=Tag[Focus], Source={StaticResource AccentPalette}, FallbackValue=#FFDF86}"/>
+      <SolidColorBrush x:Key="AccentStrongF1B12A" Color="{Binding Path=Tag[Strong], Source={StaticResource AccentPalette}, FallbackValue=#F1B12A}"/>
+      <SolidColorBrush x:Key="AccentLightFFCE63" Color="{Binding Path=Tag[Light], Source={StaticResource AccentPalette}, FallbackValue=#FFCE63}"/>
+      <SolidColorBrush x:Key="AccentInset" Color="{Binding Path=Tag[Inset], Source={StaticResource AccentPalette}, FallbackValue=#2A2419}"/>
+      <SolidColorBrush x:Key="AccentEdge" Color="{Binding Path=Tag[Edge], Source={StaticResource AccentPalette}, FallbackValue=#D97706}"/>
+      <SolidColorBrush x:Key="AccentPrimary" Color="{Binding Path=Tag[Primary], Source={StaticResource AccentPalette}, FallbackValue=#FBBF24}"/>
+      <SolidColorBrush x:Key="AccentLightFFD372" Color="{Binding Path=Tag[Light], Source={StaticResource AccentPalette}, FallbackValue=#FFD372}"/>
+      <SolidColorBrush x:Key="AccentPrimaryFFB62A" Color="{Binding Path=Tag[Primary], Source={StaticResource AccentPalette}, FallbackValue=#FFB62A}"/>
+      <SolidColorBrush x:Key="AccentRim7E5925" Color="{Binding Path=Tag[Rim], Source={StaticResource AccentPalette}, FallbackValue=#7E5925}"/>
+      <SolidColorBrush x:Key="AccentGlint" Color="{Binding Path=Tag[Glint], Source={StaticResource AccentPalette}, FallbackValue=#FFF5DF}"/>
+      <SolidColorBrush x:Key="AccentFocusFFE59B" Color="{Binding Path=Tag[Focus], Source={StaticResource AccentPalette}, FallbackValue=#FFE59B}"/>
+      <SolidColorBrush x:Key="AccentFocusFFDB84" Color="{Binding Path=Tag[Focus], Source={StaticResource AccentPalette}, FallbackValue=#FFDB84}"/>
+      <SolidColorBrush x:Key="AccentInset261F12" Color="{Binding Path=Tag[Inset], Source={StaticResource AccentPalette}, FallbackValue=#261F12}"/>
+      <SolidColorBrush x:Key="AccentSelected" Color="{Binding Path=Tag[Selected], Source={StaticResource AccentPalette}, FallbackValue=#322A1D}"/>
+      <SolidColorBrush x:Key="AccentLightFFCF85" Color="{Binding Path=Tag[Light], Source={StaticResource AccentPalette}, FallbackValue=#FFCF85}"/>
+      <SolidColorBrush x:Key="AccentPrimaryFFBF32" Color="{Binding Path=Tag[Primary], Source={StaticResource AccentPalette}, FallbackValue=#FFBF32}"/>
+      <SolidColorBrush x:Key="AccentPrimaryFFC13A" Color="{Binding Path=Tag[Primary], Source={StaticResource AccentPalette}, FallbackValue=#FFC13A}"/>
+      <SolidColorBrush x:Key="AccentGlintFFF5D9" Color="{Binding Path=Tag[Glint], Source={StaticResource AccentPalette}, FallbackValue=#FFF5D9}"/>
+      <SolidColorBrush x:Key="AccentPrimaryFFCA47" Color="{Binding Path=Tag[Primary], Source={StaticResource AccentPalette}, FallbackValue=#FFCA47}"/>
+      <SolidColorBrush x:Key="AccentHighlight413623" Color="{Binding Path=Tag[Highlight], Source={StaticResource AccentPalette}, FallbackValue=#413623}"/>
+      <SolidColorBrush x:Key="AccentLightFFD574" Color="{Binding Path=Tag[Light], Source={StaticResource AccentPalette}, FallbackValue=#FFD574}"/>
+      <SolidColorBrush x:Key="AccentRim725C35" Color="{Binding Path=Tag[Rim], Source={StaticResource AccentPalette}, FallbackValue=#725C35}"/>
+      <SolidColorBrush x:Key="AccentPrimaryFFCC59" Color="{Binding Path=Tag[Primary], Source={StaticResource AccentPalette}, FallbackValue=#FFCC59}"/>
+      <SolidColorBrush x:Key="AccentHighlight4A3716" Color="{Binding Path=Tag[Highlight], Source={StaticResource AccentPalette}, FallbackValue=#4A3716}"/>
+      <SolidColorBrush x:Key="AccentSelected302619" Color="{Binding Path=Tag[Selected], Source={StaticResource AccentPalette}, FallbackValue=#302619}"/>
+      <SolidColorBrush x:Key="AccentLightF5C96B" Color="{Binding Path=Tag[Light], Source={StaticResource AccentPalette}, FallbackValue=#F5C96B}"/>
+      <SolidColorBrush x:Key="AccentPrimaryFFBE22" Color="{Binding Path=Tag[Primary], Source={StaticResource AccentPalette}, FallbackValue=#FFBE22}"/>
+      <SolidColorBrush x:Key="AccentRim68502A" Color="{Binding Path=Tag[Rim], Source={StaticResource AccentPalette}, FallbackValue=#68502A}"/>
+      <!-- Shared surface and selection brushes -->
+      <LinearGradientBrush x:Key="PageInk" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#0F0F11" Offset="0"/>
+        <GradientStop Color="#0C0D0E" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="PanelInk" StartPoint="0,0" EndPoint="0.83,1">
+        <GradientStop Color="#1D1D1F" Offset="0"/>
+        <GradientStop Color="#151517" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="WarmInk" StartPoint="0,0" EndPoint="1,0">
+        <GradientStop Color="{Binding Path=Tag[Selected], Source={StaticResource AccentPalette}, FallbackValue=#30291C}" Offset="0"/>
+        <GradientStop Color="{Binding Path=Tag[Inset], Source={StaticResource AccentPalette}, FallbackValue=#201E1C}" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="PlayGold" StartPoint="0,0" EndPoint="1,0" RelativeTransform="1,0,-0.027,1,0,0">
+        <GradientStop Color="{Binding Path=Tag[Primary00], Source={StaticResource AccentPalette}, FallbackValue=#00FFC436}" Offset="0"/>
+        <GradientStop Color="{Binding Path=Tag[Primary00], Source={StaticResource AccentPalette}, FallbackValue=#00FFC436}" Offset="0.027"/>
+        <GradientStop Color="{Binding Path=Tag[Focus], Source={StaticResource AccentPalette}, FallbackValue=#FFE988}" Offset="0.030"/>
+        <GradientStop Color="{Binding Path=Tag[Primary], Source={StaticResource AccentPalette}, FallbackValue=#FFC436}" Offset="0.034"/>
+        <GradientStop Color="{Binding Path=Tag[Primary], Source={StaticResource AccentPalette}, FallbackValue=#FFC028}" Offset="0.45"/>
+        <GradientStop Color="{Binding Path=Tag[Primary], Source={StaticResource AccentPalette}, FallbackValue=#FFBC24}" Offset="0.992"/>
+        <GradientStop Color="{Binding Path=Tag[Focus], Source={StaticResource AccentPalette}, FallbackValue=#FFE681}" Offset="0.996"/>
+        <GradientStop Color="{Binding Path=Tag[Primary00], Source={StaticResource AccentPalette}, FallbackValue=#00FFBC24}" Offset="0.999"/>
+        <GradientStop Color="{Binding Path=Tag[Primary00], Source={StaticResource AccentPalette}, FallbackValue=#00FFBC24}" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="RailInk" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#101012" Offset="0"/>
+        <GradientStop Color="#0D0D0F" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="CurrentNav" StartPoint="0,0" EndPoint="1,0">
+        <GradientStop Color="{Binding Path=Tag[Primary1C], Source={StaticResource AccentPalette}, FallbackValue=#1CFEB82E}" Offset="0"/>
+        <GradientStop Color="{Binding Path=Tag[Primary06], Source={StaticResource AccentPalette}, FallbackValue=#06FFB727}" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="RailShade" StartPoint="0,0" EndPoint="1,0">
+        <GradientStop Color="#58000000" Offset="0"/>
+        <GradientStop Color="#26000000" Offset="0.4"/>
+        <GradientStop Color="#00000000" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="ActionFace" StartPoint="0,0" EndPoint="1,0">
+        <GradientStop Color="#303033" Offset="0"/>
+        <GradientStop Color="#303033" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="ActionEdge" StartPoint="0,0" EndPoint="1,0">
+        <GradientStop Color="#00FFFFFF" Offset="0"/>
+        <GradientStop Color="#00FFFFFF" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="KeyEdge" StartPoint="0,0" EndPoint="1,0" RelativeTransform="1,0,-0.027,1,0,0">
+        <GradientStop Color="{Binding Path=Tag[Strong00], Source={StaticResource AccentPalette}, FallbackValue=#00F7B82C}" Offset="0"/>
+        <GradientStop Color="{Binding Path=Tag[Strong00], Source={StaticResource AccentPalette}, FallbackValue=#00F7B82C}" Offset="0.027"/>
+        <GradientStop Color="{Binding Path=Tag[Focus], Source={StaticResource AccentPalette}, FallbackValue=#FFE988}" Offset="0.030"/>
+        <GradientStop Color="{Binding Path=Tag[Strong], Source={StaticResource AccentPalette}, FallbackValue=#F7B82C}" Offset="0.034"/>
+        <GradientStop Color="{Binding Path=Tag[Strong], Source={StaticResource AccentPalette}, FallbackValue=#F6AE24}" Offset="0.45"/>
+        <GradientStop Color="{Binding Path=Tag[Strong], Source={StaticResource AccentPalette}, FallbackValue=#F49F15}" Offset="0.992"/>
+        <GradientStop Color="{Binding Path=Tag[Focus], Source={StaticResource AccentPalette}, FallbackValue=#FFE681}" Offset="0.996"/>
+        <GradientStop Color="{Binding Path=Tag[Strong00], Source={StaticResource AccentPalette}, FallbackValue=#00F49F15}" Offset="0.999"/>
+        <GradientStop Color="{Binding Path=Tag[Strong00], Source={StaticResource AccentPalette}, FallbackValue=#00F49F15}" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="ActionGold" StartPoint="0,0" EndPoint="1,0">
+        <GradientStop Color="{Binding Path=Tag[Primary], Source={StaticResource AccentPalette}, FallbackValue=#FFC83D}" Offset="0"/>
+        <GradientStop Color="{Binding Path=Tag[Strong], Source={StaticResource AccentPalette}, FallbackValue=#FFB025}" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="FieldEdge" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#424245" Offset="0"/>
+        <GradientStop Color="#2B2C2F" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="ModeEdge" StartPoint="0,0" EndPoint="1,0.85">
+        <GradientStop Color="{Binding Path=Tag[Edge], Source={StaticResource AccentPalette}, FallbackValue=#AF802F}" Offset="0"/>
+        <GradientStop Color="{Binding Path=Tag[Rim], Source={StaticResource AccentPalette}, FallbackValue=#765627}" Offset="0.55"/>
+        <GradientStop Color="{Binding Path=Tag[Edge], Source={StaticResource AccentPalette}, FallbackValue=#DF9D23}" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="ModeFace" StartPoint="0,0" EndPoint="0.98,0.45">
+        <GradientStop Color="{Binding Path=Tag[Selected], Source={StaticResource AccentPalette}, FallbackValue=#302B21}" Offset="0"/>
+        <GradientStop Color="{Binding Path=Tag[Inset], Source={StaticResource AccentPalette}, FallbackValue=#25231F}" Offset="0.48"/>
+        <GradientStop Color="{Binding Path=Tag[Inset], Source={StaticResource AccentPalette}, FallbackValue=#1F1E1C}" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="ModeIdle" StartPoint="0,0" EndPoint="1,0.2">
+        <GradientStop Color="#19191B" Offset="0"/>
+        <GradientStop Color="#141416" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="ModeSelected" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="{Binding Path=Tag[Selected], Source={StaticResource AccentPalette}, FallbackValue=#3A3225}" Offset="0"/>
+        <GradientStop Color="{Binding Path=Tag[Inset], Source={StaticResource AccentPalette}, FallbackValue=#2C2820}" Offset="1"/>
+      </LinearGradientBrush>
+      <LinearGradientBrush x:Key="HoverWash" StartPoint="0,0" EndPoint="1,0">
+        <GradientStop Color="#11FFFFFF" Offset="0"/>
+        <GradientStop Color="#11FFFFFF" Offset="1"/>
+      </LinearGradientBrush>
       <!-- Text -->
-      <Style x:Key="H1" TargetType="TextBlock"><Setter Property="FontSize" Value="24"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="Foreground" Value="#F8FAFC"/></Style>
-      <Style x:Key="H2" TargetType="TextBlock"><Setter Property="FontSize" Value="16.5"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#F4F7FC"/></Style>
-      <Style x:Key="Muted" TargetType="TextBlock"><Setter Property="Foreground" Value="#93A0B6"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
-      <Style x:Key="Caps" TargetType="TextBlock"><Setter Property="FontSize" Value="11"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="Foreground" Value="#738098"/></Style>
-      <Style x:Key="PillText" TargetType="TextBlock"><Setter Property="FontSize" Value="10.5"/><Setter Property="FontWeight" Value="Bold"/></Style>
+      <Style x:Key="H1" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Segoe UI Variable Display, Segoe UI"/><Setter Property="FontSize" Value="33"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="FontStyle" Value="Normal"/><Setter Property="Foreground" Value="#FAFAFB"/>
+      </Style>
+      <Style x:Key="H2" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/><Setter Property="FontSize" Value="21"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="Foreground" Value="#F7F7F8"/></Style>
+      <Style x:Key="Muted" TargetType="TextBlock"><Setter Property="Foreground" Value="#B6B7BE"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
+      <Style x:Key="Caps" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/><Setter Property="FontSize" Value="11.5"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="#B4B5BE"/></Style>
+      <Style x:Key="PillText" TargetType="TextBlock">
+        <Setter Property="Padding" Value="1,0,2,0"/><Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/><Setter Property="FontSize" Value="11"/><Setter Property="FontWeight" Value="SemiBold"/></Style>
       <!-- Surfaces -->
-      <Style x:Key="Card" TargetType="Border"><Setter Property="Background" Value="#121722"/><Setter Property="BorderBrush" Value="#1F2738"/><Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="16"/><Setter Property="Padding" Value="20,18"/></Style>
-      <Style x:Key="AccentCard" TargetType="Border" BasedOn="{StaticResource Card}"><Setter Property="Background" Value="#1A150D"/><Setter Property="BorderBrush" Value="#5C4114"/></Style>
-      <Style x:Key="WarnCard" TargetType="Border" BasedOn="{StaticResource Card}"><Setter Property="Background" Value="#211B11"/><Setter Property="BorderBrush" Value="#5A4520"/><Setter Property="Padding" Value="15,11"/></Style>
-      <Style x:Key="Pill" TargetType="Border"><Setter Property="CornerRadius" Value="6"/><Setter Property="Padding" Value="8,2.5"/><Setter Property="Background" Value="#1D2434"/><Setter Property="TextElement.Foreground" Value="#B9C4D8"/></Style>
-      <Style x:Key="PillAccent" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#33250C"/><Setter Property="TextElement.Foreground" Value="#FCD34D"/></Style>
+      <Style x:Key="Card" TargetType="Border"><Setter Property="Background" Value="{StaticResource PanelInk}"/><Setter Property="BorderBrush" Value="{StaticResource FieldEdge}"/><Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="11"/><Setter Property="Padding" Value="17,15"/></Style>
+      <Style x:Key="AccentCard" TargetType="Border" BasedOn="{StaticResource Card}"><Setter Property="Background" Value="{StaticResource WarmInk}"/><Setter Property="BorderBrush" Value="{StaticResource AccentRim}"/></Style>
+      <Style x:Key="WarnCard" TargetType="Border" BasedOn="{StaticResource Card}"><Setter Property="Background" Value="#251F16"/><Setter Property="BorderBrush" Value="#795A27"/><Setter Property="Padding" Value="15,11"/></Style>
+      <Style x:Key="Pill" TargetType="Border"><Setter Property="CornerRadius" Value="6"/><Setter Property="Padding" Value="6,3,5,3"/><Setter Property="Background" Value="Transparent"/><Setter Property="TextElement.Foreground" Value="#CACDD6"/></Style>
+      <Style x:Key="PillAccent" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="{StaticResource AccentHighlight}"/><Setter Property="TextElement.Foreground" Value="{StaticResource AccentLight}"/></Style>
       <Style x:Key="PillHot" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#332116"/><Setter Property="TextElement.Foreground" Value="#FDBA74"/></Style>
-      <Style x:Key="PillOk" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#112E22"/><Setter Property="TextElement.Foreground" Value="#6EE7B7"/></Style>
+      <Style x:Key="PillOk" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="Transparent"/><Setter Property="TextElement.Foreground" Value="{StaticResource AccentLightFFCF68}"/></Style>
       <Style x:Key="PillWarn" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#362811"/><Setter Property="TextElement.Foreground" Value="#FCD34D"/></Style>
       <!-- Scroll bars and viewers -->
       <Style x:Key="ScrollThumb" TargetType="Thumb">
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Thumb">
-          <Border x:Name="T" CornerRadius="4" Background="#32394A" Margin="2"/>
-          <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="T" Property="Background" Value="#49536B"/></Trigger>
-            <Trigger Property="IsDragging" Value="True"><Setter TargetName="T" Property="Background" Value="#F59E0B"/></Trigger></ControlTemplate.Triggers>
+          <Border x:Name="T" CornerRadius="4" Background="#383839" Margin="4.5,2"/>
+          <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="T" Property="Background" Value="#717683"/></Trigger>
+            <Trigger Property="IsDragging" Value="True"><Setter TargetName="T" Property="Background" Value="{StaticResource AccentStrong}"/></Trigger></ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style TargetType="ScrollBar">
@@ -9823,33 +10270,186 @@ $Xaml = @'
           </Grid>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
+      <Style x:Key="TabFocus" TargetType="Control">
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Control">
+          <Border IsHitTestVisible="False" BorderBrush="{StaticResource AccentFocus}" BorderThickness="2" CornerRadius="7" SnapsToDevicePixels="True"/>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
+      <Style x:Key="SliderTabFocus" TargetType="Control">
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Control">
+          <Border IsHitTestVisible="False" BorderBrush="{StaticResource AccentFocus}" BorderThickness="2" CornerRadius="7" Margin="0,1" SnapsToDevicePixels="True"/>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
+      <!-- Programmatic focus (including gamepad) gets a soft fill. Pressing fades it until focus leaves. -->
+      <Style x:Key="PressLight" TargetType="Border">
+        <Setter Property="IsHitTestVisible" Value="False"/>
+        <Setter Property="CornerRadius" Value="7"/>
+        <Setter Property="Opacity" Value="0"/>
+        <Setter Property="Background"><Setter.Value>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="{Binding Path=Tag[Glint4F], Source={StaticResource AccentPalette}, FallbackValue=#4FFFF8DB}" Offset="0"/>
+            <GradientStop Color="{Binding Path=Tag[Focus2B], Source={StaticResource AccentPalette}, FallbackValue=#2BFFE49B}" Offset="1"/>
+          </LinearGradientBrush>
+        </Setter.Value></Setter>
+        <Style.Triggers>
+          <DataTrigger Binding="{Binding IsKeyboardFocused, RelativeSource={RelativeSource TemplatedParent}}" Value="True">
+            <Setter Property="Opacity" Value="0.40"/>
+            <DataTrigger.EnterActions><RemoveStoryboard BeginStoryboardName="PressFade"/></DataTrigger.EnterActions>
+            <DataTrigger.ExitActions><RemoveStoryboard BeginStoryboardName="PressFade"/></DataTrigger.ExitActions>
+          </DataTrigger>
+          <DataTrigger Binding="{Binding IsPressed, RelativeSource={RelativeSource TemplatedParent}}" Value="True">
+            <DataTrigger.EnterActions><BeginStoryboard Name="PressFade"><Storyboard>
+              <DoubleAnimation Storyboard.TargetProperty="Opacity" From="1" To="0" Duration="0:0:0.28">
+                <DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+            </Storyboard></BeginStoryboard></DataTrigger.EnterActions>
+          </DataTrigger>
+        </Style.Triggers>
+      </Style>
       <!-- Buttons -->
+      <Style x:Key="AccentSwatch" TargetType="RadioButton">
+        <Setter Property="GroupName" Value="LauncherAccentSelection"/>
+        <Setter Property="ToolTip" Value="{Binding Content, RelativeSource={RelativeSource Self}}"/>
+        <Setter Property="AutomationProperties.Name" Value="{Binding Content, RelativeSource={RelativeSource Self}}"/>
+        <Setter Property="Width" Value="44"/>
+        <Setter Property="Height" Value="44"/>
+        <Setter Property="Margin" Value="4,0,0,0"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+          <Grid Background="Transparent">
+            <Border Style="{StaticResource PressLight}" Margin="2" CornerRadius="20"/>
+            <Ellipse x:Name="SwatchRing" Width="34" Height="34" Stroke="Transparent" StrokeThickness="1.5" IsHitTestVisible="False"/>
+            <Ellipse x:Name="SwatchDot" Width="25" Height="25" Fill="{TemplateBinding Background}" IsHitTestVisible="False" RenderTransformOrigin="0.5,0.5">
+              <Ellipse.RenderTransform><ScaleTransform/></Ellipse.RenderTransform>
+            </Ellipse>
+            <Path x:Name="SwatchCheck" Width="14" Height="12" Data="M1.8,6.1 L5.3,9.5 L12.2,2.4" Stroke="#101015" StrokeThickness="2.3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" IsHitTestVisible="False" Opacity="0"/>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="SwatchRing" Property="Stroke" Value="#88FFFFFF"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="SwatchDot" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1.10" Duration="0:0:0.14"/>
+                <DoubleAnimation Storyboard.TargetName="SwatchDot" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1.10" Duration="0:0:0.14"/>
+              </Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="SwatchDot" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.17"/>
+                <DoubleAnimation Storyboard.TargetName="SwatchDot" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1" Duration="0:0:0.17"/>
+              </Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="SwatchRing" Property="Stroke" Value="{Binding Background, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"/>
+              <Setter TargetName="SwatchCheck" Property="Opacity" Value="1"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="SwatchRing" Property="StrokeThickness" Value="2.5"/>
+            </Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="SwatchRing" Property="Stroke" Value="#FFFFFF"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
       <Style x:Key="Btn" TargetType="Button">
-        <Setter Property="Background" Value="#1E2432"/><Setter Property="BorderBrush" Value="#2E3648"/><Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="Padding" Value="14,7"/><Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/><Setter Property="HorizontalContentAlignment" Value="Center"/>
+        <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/>
+        <Setter Property="FontSize" Value="13"/><Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Background" Value="{StaticResource ActionFace}"/><Setter Property="BorderBrush" Value="{StaticResource ActionEdge}"/><Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Foreground" Value="#FAFAFB"/><Setter Property="Padding" Value="14,7"/><Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/><Setter Property="HorizontalContentAlignment" Value="Center"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-          <Border x:Name="Ring" CornerRadius="11" BorderThickness="2" BorderBrush="Transparent">
-            <Border x:Name="Bd" CornerRadius="9" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}">
-              <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center" RecognizesAccessKey="True"/>
-            </Border>
+          <Border x:Name="Ring" Background="Transparent" CornerRadius="9" BorderThickness="2" BorderBrush="Transparent">
+            <Grid x:Name="ActionBody" RenderTransformOrigin="0.5,0.5">
+              <Grid.RenderTransform><TranslateTransform/></Grid.RenderTransform>
+              <Border x:Name="Bd" CornerRadius="7" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}">
+                <Grid HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Path x:Name="ActionGlyph" Width="15" Height="15" Stretch="Uniform" Stroke="{TemplateBinding Foreground}" StrokeThickness="1.4" StrokeLineJoin="Round"
+                        StrokeStartLineCap="Round" StrokeEndLineCap="Round" VerticalAlignment="Center" IsHitTestVisible="False" Visibility="Collapsed" Margin="0,0,8,0"/>
+                  <ContentPresenter Grid.Column="1" Margin="2,0" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                </Grid>
+              </Border>
+              <Border Style="{StaticResource PressLight}" CornerRadius="6" Margin="1"/>
+              <Border x:Name="Sheen" IsHitTestVisible="False" Background="#14FFFAF1" Margin="1" CornerRadius="6" Opacity="0"/>
+            </Grid>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#FBBF24"/></Trigger>
+            <Trigger Property="Name" Value="SavesImportFolderBtn">
+              <Setter TargetName="ActionGlyph" Property="Data" Value="M2 5 Q2 3.5 3.5 3.5 H8 L10.5 6 H17.5 Q19 6 19 7.5 V16 Q19 17.5 17.5 17.5 H3.5 Q2 17.5 2 16 Z M2 8 H19"/>
+              <Setter TargetName="ActionGlyph" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="Name" Value="SavesImportZipBtn">
+              <Setter TargetName="ActionGlyph" Property="Data" Value="M4 2 H12 L17 7 V18 H4 Z M12 2 V7 H17 M8 2 v2 h2 v2 h-2 v2 h2 v2 H8 M8 12 H10 V15 H8 Z"/>
+              <Setter TargetName="ActionGlyph" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="Name" Value="ModsAddBtn">
+              <Setter TargetName="ActionGlyph" Property="Data" Value="M10 3 V17 M3 10 H17"/>
+              <Setter TargetName="ActionGlyph" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="Name" Value="RepMake">
+              <Setter TargetName="ActionGlyph" Property="Data" Value="M4 2 H12 L17 7 V18 H4 Z M12 2 V7 H17 M7 11 H14 M7 14 H12"/>
+              <Setter TargetName="ActionGlyph" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="Name" Value="RepCopy">
+              <Setter TargetName="ActionGlyph" Property="Data" Value="M7 6 H17 V18 H7 Z M4 14 H3 V2 H13 V3"/>
+              <Setter TargetName="ActionGlyph" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="Name" Value="ModsRefreshBtn">
+              <Setter TargetName="ActionGlyph" Property="Data" Value="M3 9 A7 7 0 0 1 16 6 L17 7 V3 M17 7 H13 M17 11 A7 7 0 0 1 4 14 L3 13 V17 M3 13 H7"/>
+              <Setter TargetName="ActionGlyph" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="Name" Value="SetReload">
+              <Setter TargetName="ActionGlyph" Property="Data" Value="M3 9 A7 7 0 0 1 16 6 L17 7 V3 M17 7 H13 M17 11 A7 7 0 0 1 4 14 L3 13 V17 M3 13 H7"/>
+              <Setter TargetName="ActionGlyph" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="Name" Value="SysRefreshBtn">
+              <Setter TargetName="ActionGlyph" Property="Data" Value="M3 9 A7 7 0 0 1 16 6 L17 7 V3 M17 7 H13 M17 11 A7 7 0 0 1 4 14 L3 13 V17 M3 13 H7"/>
+              <Setter TargetName="ActionGlyph" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="Name" Value="CheckBtn">
+              <Setter TargetName="ActionGlyph" Property="Data" Value="M4 2 H12 L17 7 V18 H4 Z M12 2 V7 H17 M7 12 L9 14 L14 9"/>
+              <Setter TargetName="ActionGlyph" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="Name" Value="SavesOpenBtn">
+              <Setter TargetName="ActionGlyph" Property="Data" Value="M2 5 Q2 3.5 3.5 3.5 H8 L10.5 6 H17.5 Q19 6 19 7.5 V16 Q19 17.5 17.5 17.5 H3.5 Q2 17.5 2 16 Z M2 8 H19"/>
+              <Setter TargetName="ActionGlyph" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="Name" Value="BackupsOpenBtn">
+              <Setter TargetName="ActionGlyph" Property="Data" Value="M2 5 Q2 3.5 3.5 3.5 H8 L10.5 6 H17.5 Q19 6 19 7.5 V16 Q19 17.5 17.5 17.5 H3.5 Q2 17.5 2 16 Z M2 8 H19"/>
+              <Setter TargetName="ActionGlyph" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="Name" Value="ModsOpenFolderBtn">
+              <Setter TargetName="ActionGlyph" Property="Data" Value="M2 5 Q2 3.5 3.5 3.5 H8 L10.5 6 H17.5 Q19 6 19 7.5 V16 Q19 17.5 17.5 17.5 H3.5 Q2 17.5 2 16 Z M2 8 H19"/>
+              <Setter TargetName="ActionGlyph" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="Name" Value="SetOpenFolder">
+              <Setter TargetName="ActionGlyph" Property="Data" Value="M2 5 Q2 3.5 3.5 3.5 H8 L10.5 6 H17.5 Q19 6 19 7.5 V16 Q19 17.5 17.5 17.5 H3.5 Q2 17.5 2 16 Z M2 8 H19"/>
+              <Setter TargetName="ActionGlyph" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="ActionBody" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)" To="1" Duration="0:0:0.09"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+              </Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="ActionBody" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)" To="0" Duration="0:0:0.17"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+              </Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="Sheen" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.17"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="Sheen" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.17"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
             <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
         <Style.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#272F42"/><Setter Property="BorderBrush" Value="#46516B"/></Trigger>
-          <Trigger Property="IsPressed" Value="True"><Setter Property="Background" Value="#181D29"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="{StaticResource ActionFace}"/><Setter Property="BorderBrush" Value="{StaticResource ActionEdge}"/></Trigger>
+          <Trigger Property="IsPressed" Value="True"><Setter Property="Background" Value="#1C1C1F"/></Trigger>
         </Style.Triggers>
       </Style>
       <Style TargetType="Button" BasedOn="{StaticResource Btn}"/>
       <Style x:Key="AccentBtn" TargetType="Button" BasedOn="{StaticResource Btn}">
-        <Setter Property="Background" Value="#F59E0B"/><Setter Property="BorderBrush" Value="#F59E0B"/><Setter Property="Foreground" Value="#0B0E14"/><Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Background" Value="{StaticResource ActionGold}"/><Setter Property="BorderBrush" Value="Transparent"/><Setter Property="Foreground" Value="#151209"/><Setter Property="FontWeight" Value="SemiBold"/>
         <Style.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#FBBF24"/><Setter Property="BorderBrush" Value="#FBBF24"/></Trigger>
-          <Trigger Property="IsPressed" Value="True"><Setter Property="Background" Value="#D97706"/><Setter Property="BorderBrush" Value="#D97706"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="{StaticResource ActionGold}"/><Setter Property="BorderBrush" Value="Transparent"/></Trigger>
+          <Trigger Property="IsPressed" Value="True"><Setter Property="Background" Value="{StaticResource AccentStrongF1B12A}"/><Setter Property="BorderBrush" Value="Transparent"/></Trigger>
         </Style.Triggers>
       </Style>
       <Style x:Key="DangerBtn" TargetType="Button" BasedOn="{StaticResource Btn}">
@@ -9857,164 +10457,451 @@ $Xaml = @'
         <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#2C1A20"/><Setter Property="BorderBrush" Value="#A04A58"/></Trigger></Style.Triggers>
       </Style>
       <Style x:Key="GhostBtn" TargetType="Button" BasedOn="{StaticResource Btn}">
-        <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/><Setter Property="Foreground" Value="#FBBF24"/>
-        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#261F12"/><Setter Property="BorderBrush" Value="#261F12"/></Trigger></Style.Triggers>
+        <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/><Setter Property="Foreground" Value="{StaticResource AccentLightFFCE63}"/>
+        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="{StaticResource AccentInset}"/><Setter Property="BorderBrush" Value="{StaticResource AccentInset}"/></Trigger></Style.Triggers>
       </Style>
       <Style x:Key="TileBtn" TargetType="Button" BasedOn="{StaticResource Btn}">
-        <Setter Property="Background" Value="#121722"/><Setter Property="BorderBrush" Value="#1F2738"/><Setter Property="Padding" Value="18,15"/>
+        <Setter Property="Background" Value="{StaticResource PanelInk}"/><Setter Property="BorderBrush" Value="#363943"/><Setter Property="Padding" Value="18,15"/>
         <Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="Width" Value="260"/><Setter Property="Margin" Value="0,0,14,14"/>
-        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#181F2E"/><Setter Property="BorderBrush" Value="#D97706"/></Trigger></Style.Triggers>
+        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#22242C"/><Setter Property="BorderBrush" Value="{StaticResource AccentEdge}"/></Trigger></Style.Triggers>
+      </Style>
+      <Style x:Key="StatusGlyph" TargetType="Path">
+        <Setter Property="Visibility" Value="Visible"/>
+        <Style.Triggers>
+          <DataTrigger Binding="{Binding Columns, RelativeSource={RelativeSource AncestorType=UniformGrid}}" Value="2">
+            <Setter Property="Visibility" Value="Collapsed"/>
+          </DataTrigger>
+        </Style.Triggers>
+      </Style>
+      <Style x:Key="StatusValue" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="16"/><Setter Property="Padding" Value="0,0,0,3"/><Setter Property="Margin" Value="0,2,0,0"/>
+        <Style.Triggers>
+          <DataTrigger Binding="{Binding Columns, RelativeSource={RelativeSource AncestorType=UniformGrid}}" Value="2">
+            <Setter Property="FontSize" Value="13.5"/><Setter Property="Padding" Value="0"/><Setter Property="Margin" Value="0"/>
+          </DataTrigger>
+        </Style.Triggers>
+      </Style>
+      <Style x:Key="StatusDetails" TargetType="TextBlock">
+        <Setter Property="Grid.Column" Value="2"/><Setter Property="FontSize" Value="12.5"/>
+        <Setter Property="Grid.Row" Value="0"/>
+        <Setter Property="TextAlignment" Value="Right"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="Margin" Value="3,0,16,0"/>
+        <Setter Property="MaxWidth" Value="146"/>
+        <Style.Triggers>
+          <DataTrigger Binding="{Binding Columns, RelativeSource={RelativeSource AncestorType=UniformGrid}}" Value="2">
+            <Setter Property="Grid.Column" Value="1"/><Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Grid.Row" Value="1"/>
+            <Setter Property="TextAlignment" Value="Left"/>
+            <Setter Property="Margin" Value="0"/>
+            <Setter Property="MaxWidth" Value="500"/>
+          </DataTrigger>
+        </Style.Triggers>
       </Style>
       <Style x:Key="GlanceCard" TargetType="Button">
-        <Setter Property="Background" Value="#121722"/><Setter Property="BorderBrush" Value="#1F2738"/><Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="Foreground" Value="#EEF2F8"/><Setter Property="Padding" Value="16,13"/><Setter Property="Margin" Value="0,0,12,0"/>
-        <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="#2E2F31"/><Setter Property="BorderThickness" Value="0,1,0,0"/>
+        <Setter Property="Foreground" Value="#EEF2F8"/><Setter Property="Padding" Value="5,3,5,3"/><Setter Property="Margin" Value="0,0,12,0"/>
+        <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/>
         <Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="VerticalContentAlignment" Value="Center"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-          <Border x:Name="Ring" CornerRadius="16" BorderThickness="2" BorderBrush="Transparent">
-            <Border x:Name="Bd" CornerRadius="14" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}">
-              <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
-            </Border>
+          <Border x:Name="Ring" CornerRadius="8" BorderThickness="2" BorderBrush="Transparent">
+            <Grid>
+              <Border BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Margin="6,0" IsHitTestVisible="False"/>
+              <Border x:Name="Bd" CornerRadius="7" Background="{TemplateBinding Background}" BorderBrush="Transparent" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}">
+                <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+              </Border>
+              <Border Style="{StaticResource PressLight}" CornerRadius="7"/>
+              <Border x:Name="Sheen" IsHitTestVisible="False" Background="#0AFFFFFF" CornerRadius="7" Opacity="0"/>
+            </Grid>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#171E2D"/><Setter TargetName="Bd" Property="BorderBrush" Value="#354360"/></Trigger>
-            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Background" Value="#101520"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#FBBF24"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#272729"/><Setter TargetName="Bd" Property="BorderBrush" Value="#272729"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="Sheen" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="Sheen" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1C1C1F"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
+      <Style.Triggers>
+          <DataTrigger Binding="{Binding Columns, RelativeSource={RelativeSource AncestorType=UniformGrid}}" Value="2">
+            <Setter Property="Padding" Value="1,0"/>
+            <Setter Property="BorderThickness" Value="0"/>
+          </DataTrigger>
+        </Style.Triggers>
       </Style>
       <Style x:Key="ChipBtn" TargetType="Button" BasedOn="{StaticResource Btn}">
-        <Setter Property="Background" Value="#121722"/><Setter Property="BorderBrush" Value="#252F44"/><Setter Property="Padding" Value="12,6"/>
-        <Setter Property="FontSize" Value="12.5"/><Setter Property="Foreground" Value="#CBD5E6"/>
-        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#181F2E"/><Setter Property="BorderBrush" Value="#465575"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger></Style.Triggers>
+        <Setter Property="Background" Value="#111318"/><Setter Property="BorderBrush" Value="#46464B"/><Setter Property="Padding" Value="12,6"/>
+        <Setter Property="FontSize" Value="13.5"/><Setter Property="Foreground" Value="#DFE7F5"/>
+        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#28282B"/><Setter Property="BorderBrush" Value="#5A5B60"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger></Style.Triggers>
       </Style>
       <Style x:Key="ChromeBtn" TargetType="Button">
-        <Setter Property="Width" Value="46"/><Setter Property="Height" Value="54"/><Setter Property="Foreground" Value="#9BA6BA"/><Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Width" Value="46"/><Setter Property="Height" Value="54"/><Setter Property="Foreground" Value="#C7CAD6"/><Setter Property="Background" Value="Transparent"/>
         <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/><Setter Property="FontSize" Value="10"/><Setter Property="Focusable" Value="False"/>
         <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-          <Border Background="{TemplateBinding Background}"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+          <Border Background="{TemplateBinding Background}"><Grid><Border Style="{StaticResource PressLight}" CornerRadius="0"/><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Grid></Border>
         </ControlTemplate></Setter.Value></Setter>
-        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#1A2130"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger></Style.Triggers>
+        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#28282B"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger></Style.Triggers>
       </Style>
       <Style x:Key="ChromeCloseBtn" TargetType="Button" BasedOn="{StaticResource ChromeBtn}">
         <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#C42B1C"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger></Style.Triggers>
       </Style>
       <Style x:Key="NavLink" TargetType="Button">
-        <Setter Property="Foreground" Value="#8E9AB0"/><Setter Property="FontSize" Value="13.5"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/><Setter Property="Margin" Value="0,1"/>
+        <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/>
+        <Setter Property="Foreground" Value="#BFC2CC"/><Setter Property="FontSize" Value="13.5"/><Setter Property="ToolTipService.Placement" Value="Right"/>
+        <Setter Property="ToolTipService.InitialShowDelay" Value="780"/>
+        <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/><Setter Property="Margin" Value="0"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-          <Border x:Name="Bd" CornerRadius="10" Background="Transparent" Padding="12,8" BorderThickness="1.5" BorderBrush="Transparent">
-            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-              <TextBlock Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" FontFamily="Segoe MDL2 Assets" FontSize="14" VerticalAlignment="Center"/>
-              <ContentPresenter Grid.Column="1" VerticalAlignment="Center" RecognizesAccessKey="True"/></Grid>
+          <Border x:Name="Bd" ClipToBounds="True" CornerRadius="9" Background="Transparent" Padding="0" BorderThickness="1" BorderBrush="Transparent">
+            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="51"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Border Style="{StaticResource PressLight}" Grid.ColumnSpan="2" CornerRadius="9" Margin="0"/>
+              <Border x:Name="NavSheen" IsHitTestVisible="False" Grid.ColumnSpan="2" Margin="0" Background="#0FFFFFFF" CornerRadius="9" Opacity="0"/>
+              <Path Tag="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" Width="18" Height="18" HorizontalAlignment="Center" VerticalAlignment="Center"
+                    Stroke="{TemplateBinding Foreground}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                    StrokeLineJoin="Round" IsHitTestVisible="False" SnapsToDevicePixels="False" RenderTransformOrigin="0.5,0.5">
+                <Path.RenderTransform><ScaleTransform ScaleX="1.08" ScaleY="1.08"/></Path.RenderTransform>
+                <Path.Style>
+                  <Style TargetType="Path">
+                    <Style.Triggers>
+                      <Trigger Property="Tag" Value="&#xE72C;"><Setter Property="Data" Value="M2.2 7.1 A7 7 0 0 1 14.7 5 L15.6 6.3 M15.6 2.7 V6.3 H12 M15.8 10.9 A7 7 0 0 1 3.3 13 L2.4 11.7 M2.4 15.3 V11.7 H6"/></Trigger>
+                      <Trigger Property="Tag" Value="&#xE838;"><Setter Property="Data" Value="M3 3 H7 L9.3 5.2 H15 Q16.5 5.2 16.5 6.7 V13.5 Q16.5 15 15 15 H3 Q1.5 15 1.5 13.5 V4.5 Q1.5 3 3 3 Z M5 9 H13 M5 11.8 H10"/></Trigger>
+                      <Trigger Property="Tag" Value="&#xE8B7;"><Setter Property="Data" Value="M1.5 5.2 L9 1.6 L16.5 5.2 L9 8.8 Z M1.5 9 L9 12.6 L16.5 9 M1.5 12.8 L9 16.4 L16.5 12.8"/></Trigger>
+                      <Trigger Property="Tag" Value="&#xE7C3;"><Setter Property="Data" Value="M9 4.2 Q6.5 2.2 1.7 3 V14 Q6.5 13.2 9 15.2 Q11.5 13.2 16.3 14 V3 Q11.5 2.2 9 4.2 Z M9 4.2 V15.2"/></Trigger>
+                      <Trigger Property="Tag" Value="&#xE765;"><Setter Property="Data" Value="M2.8 3.6 H15.2 Q16.7 3.6 16.7 5.1 V12.9 Q16.7 14.4 15.2 14.4 H2.8 Q1.3 14.4 1.3 12.9 V5.1 Q1.3 3.6 2.8 3.6 Z M4.5 6.5 h0.1 M7.5 6.5 h0.1 M10.5 6.5 h0.1 M13.5 6.5 h0.1 M4.5 9 h0.1 M7.5 9 h0.1 M10.5 9 h0.1 M13.5 9 h0.1 M6 11.7 H12"/></Trigger>
+                    </Style.Triggers>
+                  </Style>
+                </Path.Style>
+              </Path>
+              <Grid Grid.ColumnSpan="2" HorizontalAlignment="Left">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" SharedSizeGroup="RailCaption"/></Grid.ColumnDefinitions>
+              <ContentPresenter x:Name="RailLabel" Margin="53,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+              </Grid></Grid>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#151B28"/><Setter Property="Foreground" Value="#EEF2F8"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#FBBF24"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1C1F25"/><Setter Property="Foreground" Value="#EEF2F8"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="NavSheen" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="NavSheen" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
             <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style x:Key="Nav" TargetType="RadioButton">
-        <Setter Property="Foreground" Value="#A8B3C7"/><Setter Property="FontSize" Value="14.5"/><Setter Property="FontWeight" Value="Medium"/><Setter Property="Margin" Value="0,2"/>
-        <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/><Setter Property="GroupName" Value="Nav"/>
+        <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/>
+        <Setter Property="Foreground" Value="#C6C7CC"/><Setter Property="FontSize" Value="14.5"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Margin" Value="0,1"/>
+        <Setter Property="ToolTipService.Placement" Value="Right"/>
+        <Setter Property="ToolTipService.InitialShowDelay" Value="780"/>
+        <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/><Setter Property="GroupName" Value="Nav"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
-          <Border x:Name="Bd" CornerRadius="11" Background="Transparent" Padding="12,10" BorderThickness="1.5" BorderBrush="Transparent">
-            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-              <Border x:Name="Bar" Width="3" CornerRadius="2" Background="#F59E0B" HorizontalAlignment="Left" Margin="-13,2,0,2" Visibility="Hidden"/>
-              <TextBlock x:Name="Ico" Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" FontFamily="Segoe MDL2 Assets" FontSize="15.5" VerticalAlignment="Center"/>
-              <ContentPresenter Grid.Column="1" VerticalAlignment="Center" RecognizesAccessKey="True"/></Grid>
+          <Border x:Name="Bd" ClipToBounds="True" CornerRadius="9" Background="Transparent" Padding="0" BorderThickness="1" BorderBrush="Transparent">
+            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="51"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Border Style="{StaticResource PressLight}" Grid.ColumnSpan="2" CornerRadius="9" Margin="0"/>
+              <Border x:Name="NavSheen" IsHitTestVisible="False" Grid.ColumnSpan="2" Margin="0" Background="#0FFFFFFF" CornerRadius="9" Opacity="0"/>
+              <Border x:Name="Bar" Grid.ColumnSpan="2" Width="3" CornerRadius="1.5" Background="{StaticResource AccentPrimary}" HorizontalAlignment="Left" Height="18" VerticalAlignment="Center" Margin="2,0,0,0" Visibility="Hidden" IsHitTestVisible="False" RenderTransformOrigin="0.5,0.5">
+                  <Border.RenderTransform><ScaleTransform ScaleY="1"/></Border.RenderTransform>
+                </Border>
+              <Path x:Name="Ico" Tag="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" Width="18" Height="18" HorizontalAlignment="Center" VerticalAlignment="Center"
+                    Stroke="{TemplateBinding Foreground}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                    StrokeLineJoin="Round" IsHitTestVisible="False" SnapsToDevicePixels="False" RenderTransformOrigin="0.5,0.5">
+                <Path.RenderTransform><ScaleTransform ScaleX="1.08" ScaleY="1.08"/></Path.RenderTransform>
+                <Path.Style>
+                  <Style TargetType="Path">
+                    <Style.Triggers>
+                      <Trigger Property="Tag" Value="&#xE768;"><Setter Property="Data" Value="M4 3.2 Q4 1.5 5.5 2.4 L15 8.1 Q16.5 9 15 9.9 L5.5 15.6 Q4 16.5 4 14.8 Z"/></Trigger>
+                      <Trigger Property="Tag" Value="&#xE7F4;"><Setter Property="Data" Value="M3 2.6 H15 Q16.5 2.6 16.5 4.1 V11 Q16.5 12.5 15 12.5 H3 Q1.5 12.5 1.5 11 V4.1 Q1.5 2.6 3 2.6 Z M9 12.5 V15.5 M5.8 15.5 H12.2"/></Trigger>
+                      <Trigger Property="Tag" Value="&#xE74E;"><Setter Property="Data" Value="M3.3 2 H12.2 L16 5.8 V14.7 Q16 16 14.7 16 H3.3 Q2 16 2 14.7 V 3.3 Q2 2 3.3 2 Z M5.6 2 V6 H11 V2 M5.5 16 V10 H12.5 V16"/></Trigger>
+                      <Trigger Property="Tag" Value="&#xE7B8;"><Setter Property="Data" Value="M9 1.3 L16 5.2 V12.8 L9 16.7 L2 12.8 V5.2 Z M2 5.2 L9 9.2 L16 5.2 M9 9.2 V16.7 M5.5 3.3 L12.5 7.2"/></Trigger>
+                      <Trigger Property="Tag" Value="&#xE734;"><Setter Property="Data" Value="M4.6 2 H13.4 V6.5 C13.4 13 4.6 13 4.6 6.5 Z M4.6 3.6 H1.5 C1.5 7 2.6 8.4 5 8.4 M13.4 3.6 H16.5 C16.5 7 15.4 8.4 13 8.4 M9 11.4 V15.8 M5.5 15.8 H12.5"/></Trigger>
+                      <Trigger Property="Tag" Value="&#xE7FC;"><Setter Property="Data" Value="M5.2 4 H12.8 C15.3 4 16 6.8 16.7 12.1 C17 14.3 15.4 15.2 13.9 13.7 L11.8 11.5 H6.2 L4.1 13.7 C2.6 15.2 1 14.3 1.3 12.1 C2 6.8 2.7 4 5.2 4 Z M4.1 7.9 H7.1 M5.6 6.4 V9.4 M11.4 8.6 h0.1 M13.6 6.8 h0.1"/></Trigger>
+                      <Trigger Property="Tag" Value="&#xE713;"><Setter Property="Data" Value="M1.8 4 H4.2 M7.6 4 H16.2 M1.8 9 H10.4 M13.8 9 H16.2 M1.8 14 H5.4 M8.8 14 H16.2 M4.2 4 A1.7 1.7 0 1 0 7.6 4 A1.7 1.7 0 1 0 4.2 4 M10.4 9 A1.7 1.7 0 1 0 13.8 9 A1.7 1.7 0 1 0 10.4 9 M5.4 14 A1.7 1.7 0 1 0 8.8 14 A1.7 1.7 0 1 0 5.4 14"/></Trigger>
+                      <Trigger Property="Tag" Value="&#xE8A5;"><Setter Property="Data" Value="M4 1.5 H10.8 L15 5.7 V15 Q15 16.5 13.5 16.5 H4.5 Q3 16.5 3 15 V3 Q3 1.5 4 1.5 Z M10.5 1.7 V6 H14.8 M6.2 12.8 V11.6 M9 12.8 V8.7 M11.8 12.8 V10.4"/></Trigger>
+                      <Trigger Property="Tag" Value="&#xE897;"><Setter Property="Data" Value="M1.6 9 A7.4 7.4 0 1 0 16.4 9 A7.4 7.4 0 1 0 1.6 9 Z M6.8 6.8 C7 4 11.6 4.2 11.4 7 C11.3 8.6 9 8.6 9 10.4 M9 13 v0.1"/></Trigger>
+                    </Style.Triggers>
+                  </Style>
+                </Path.Style>
+              </Path>
+              <Grid Grid.ColumnSpan="2" HorizontalAlignment="Left">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" SharedSizeGroup="RailCaption"/></Grid.ColumnDefinitions>
+              <ContentPresenter x:Name="RailLabel" HorizontalAlignment="Left" VerticalAlignment="Center" RecognizesAccessKey="True">
+                <ContentPresenter.Style>
+                  <Style TargetType="ContentPresenter">
+                    <Setter Property="Margin" Value="53,0,0,0"/>
+                    <Style.Triggers>
+                      <DataTrigger Binding="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" Value="&#xE7F4;">
+                        <Setter Property="Margin" Value="0"/>
+                      </DataTrigger>
+                    </Style.Triggers>
+                  </Style>
+                </ContentPresenter.Style>
+              </ContentPresenter>
+              </Grid></Grid>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#151B28"/><Setter Property="Foreground" Value="#EEF2F8"/></Trigger>
-            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1D170E"/><Setter Property="Foreground" Value="#FFFFFF"/><Setter TargetName="Ico" Property="Foreground" Value="#FBBF24"/><Setter TargetName="Bar" Property="Visibility" Value="Visible"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#FBBF24"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1C1F25"/><Setter Property="Foreground" Value="#EEF2F8"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                  <DoubleAnimation Storyboard.TargetName="Ico" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1.24" Duration="0:0:0.18"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="Ico" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1.24" Duration="0:0:0.18"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="NavSheen" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                  <DoubleAnimation Storyboard.TargetName="Ico" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1.08" Duration="0:0:0.18"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="Ico" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1.08" Duration="0:0:0.18"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="NavSheen" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="{StaticResource CurrentNav}"/><Setter TargetName="Bd" Property="BorderBrush" Value="Transparent"/><Setter Property="Foreground" Value="{StaticResource AccentLightFFD372}"/><Setter TargetName="Bar" Property="Visibility" Value="Visible"/><Setter TargetName="Ico" Property="Stroke" Value="{StaticResource AccentPrimary}"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="Bar" Storyboard.TargetProperty="Opacity" From="0.85" To="1" FillBehavior="Stop" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="Bar" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" From="0.62" To="1" FillBehavior="Stop" Duration="0:0:0.21"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>
+            </Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style x:Key="ModeCard" TargetType="RadioButton">
-        <Setter Property="GroupName" Value="Mode"/><Setter Property="Margin" Value="0,0,14,11"/><Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="Foreground" Value="#EEF2F8"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/>
+        <Setter Property="GroupName" Value="Mode"/><Setter Property="Margin" Value="0,0,5,4"/><Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Foreground" Value="#EEF2F8"/><Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
-          <Border x:Name="Ring" CornerRadius="17" BorderThickness="2" BorderBrush="Transparent">
-            <Border x:Name="Bd" CornerRadius="15" Background="#121722" BorderBrush="#1F2738" BorderThickness="1.5" Padding="17,13">
-              <ContentPresenter/>
-            </Border>
+          <Border x:Name="Ring" CornerRadius="14" BorderThickness="2" BorderBrush="Transparent">
+            <Grid>
+                <Border x:Name="Bd" CornerRadius="12" Background="{StaticResource ModeIdle}" BorderBrush="#333437" BorderThickness="1" Padding="48,11,16,7">
+                <ContentPresenter/>
+              </Border>
+              <Viewbox Width="128" Height="56" Margin="0,0,1,1" Stretch="Fill" HorizontalAlignment="Right" VerticalAlignment="Bottom" IsHitTestVisible="False">
+                  <Canvas Width="152" Height="86" ClipToBounds="True">
+                    <Path StrokeThickness="1" Data="M0,87 C20,75 36,28 152,-7 M11,87 C31,75 46,28 152,-1 M22,87 C42,75 56,28 152,5 M33,87 C53,75 66,28 152,11 M44,87 C64,75 76,28 152,17 M55,87 C75,75 86,28 152,23 M66,87 C86,75 96,28 152,29 M77,87 C97,75 106,28 152,35">
+                      <Path.Stroke><LinearGradientBrush StartPoint="0,0" EndPoint="0.84,0.84">
+                        <GradientStop Color="#00FFAD31" Offset="0.37"/>
+                        <GradientStop Color="#15D3D0C9" Offset="0.84"/>
+                        <GradientStop Color="#0BD8D5D0" Offset="1"/>
+                      </LinearGradientBrush></Path.Stroke>
+                    </Path>
+                  </Canvas>
+                </Viewbox>
+                <Grid x:Name="OptionMark" RenderTransformOrigin="0.5,0.5" Width="18" Height="18" IsHitTestVisible="False" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="15,0,0,0">
+                <Grid.RenderTransform><ScaleTransform ScaleX="1" ScaleY="1"/></Grid.RenderTransform>
+                <Ellipse x:Name="OptionDot" Stroke="#DBD9D2" StrokeThickness="1.35"/>
+                <Path x:Name="OptionTick" Data="M4.6,9 L7.5,12 L13.5,5.7" Stroke="#22190D" StrokeThickness="2" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Visibility="Hidden"/>
+              </Grid>
+              <Border x:Name="ModeLight" Visibility="Hidden" IsHitTestVisible="False" RenderTransformOrigin="0.5,1" Opacity="1">
+                  <Border.RenderTransform><ScaleTransform ScaleX="1"/></Border.RenderTransform>
+                  <Grid>
+                    <Border VerticalAlignment="Bottom" Margin="8,0,8,-2" Height="28">
+                      <Border.Background><RadialGradientBrush Center="0.54,0.93" GradientOrigin="0.54,0.93" RadiusX="0.5" RadiusY="0.9">
+                        <GradientStop Color="{Binding Path=Tag[Strong69], Source={StaticResource AccentPalette}, FallbackValue=#69FFAB17}" Offset="0"/><GradientStop Color="{Binding Path=Tag[Strong1B], Source={StaticResource AccentPalette}, FallbackValue=#1BF99F20}" Offset="0.48"/><GradientStop Color="{Binding Path=Tag[Strong00], Source={StaticResource AccentPalette}, FallbackValue=#00FF8E10}" Offset="1"/>
+                      </RadialGradientBrush></Border.Background>
+                    </Border>
+                    <Border Height="2" VerticalAlignment="Bottom" Margin="20,0,20,0" CornerRadius="1">
+                      <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                        <GradientStop Color="{Binding Path=Tag[Strong00], Source={StaticResource AccentPalette}, FallbackValue=#00FF9E15}" Offset="0.07"/><GradientStop Color="{Binding Path=Tag[Primary], Source={StaticResource AccentPalette}, FallbackValue=#FFFFBA25}" Offset="0.4"/>
+                        <GradientStop Color="{Binding Path=Tag[Focus], Source={StaticResource AccentPalette}, FallbackValue=#FFFDE3A1}" Offset="0.54"/><GradientStop Color="{Binding Path=Tag[Primary], Source={StaticResource AccentPalette}, FallbackValue=#FFFFB821}" Offset="0.68"/><GradientStop Color="{Binding Path=Tag[Strong00], Source={StaticResource AccentPalette}, FallbackValue=#00FF911A}" Offset="0.95"/>
+                      </LinearGradientBrush></Border.Background>
+                    </Border>
+                  </Grid>
+                </Border>
+                <Border Style="{StaticResource PressLight}" CornerRadius="12"/>
+                <Border x:Name="Sheen" IsHitTestVisible="False" Background="{StaticResource HoverWash}" CornerRadius="12" Opacity="0"/>
+            </Grid>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#171E2D"/><Setter TargetName="Bd" Property="BorderBrush" Value="#374561"/></Trigger>
-            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1C170E"/><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#FBBF24"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1C1C1E"/><Setter TargetName="Bd" Property="BorderBrush" Value="#2B2B2E"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="Sheen" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="Sheen" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True"><Setter TargetName="OptionDot" Property="Fill" Value="{StaticResource AccentPrimary}"/><Setter TargetName="OptionDot" Property="Stroke" Value="{StaticResource AccentPrimary}"/><Setter TargetName="OptionTick" Property="Visibility" Value="Visible"/><Setter TargetName="ModeLight" Property="Visibility" Value="Visible"/><Setter TargetName="Bd" Property="Background" Value="{StaticResource ModeFace}"/><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource ModeEdge}"/>
+                <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                  <DoubleAnimation Storyboard.TargetName="ModeLight" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" From="0.60" To="1" FillBehavior="Stop" Duration="0:0:0.24"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="OptionMark" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" From="0.85" To="1" Duration="0:0:0.28" FillBehavior="Stop"><DoubleAnimation.EasingFunction><BackEase Amplitude="0.45" EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="OptionMark" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" From="0.85" To="1" Duration="0:0:0.28" FillBehavior="Stop"><DoubleAnimation.EasingFunction><BackEase Amplitude="0.45" EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="ModeLight" Storyboard.TargetProperty="Opacity" From="0.82" To="1" FillBehavior="Stop" Duration="0:0:0.32"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                </Storyboard></BeginStoryboard></Trigger.EnterActions>
+              </Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style x:Key="ScaleChoice" TargetType="RadioButton">
-        <Setter Property="GroupName" Value="RenderScale"/><Setter Property="Margin" Value="0,0,6,0"/><Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="Foreground" Value="#EEF2F8"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/>
+        <Setter Property="GroupName" Value="RenderScale"/><Setter Property="Margin" Value="0"/><Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Foreground" Value="#CACDD5"/><Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
-          <Border x:Name="Ring" CornerRadius="11" BorderThickness="1.5" BorderBrush="Transparent">
-            <Border x:Name="Bd" CornerRadius="9" Background="#0C1018" BorderBrush="#1F2738" BorderThickness="1" Padding="12,6">
-              <ContentPresenter VerticalAlignment="Center"/>
-            </Border>
+          <Border x:Name="Ring" CornerRadius="10" BorderThickness="1" BorderBrush="Transparent">
+            <Grid>
+              <Border x:Name="Bd" CornerRadius="9" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" Padding="6,8">
+                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Border>
+              <Border x:Name="ScaleLight" Visibility="Hidden" Background="{StaticResource AccentPrimaryFFB62A}" IsHitTestVisible="False" VerticalAlignment="Bottom" Margin="16,0,16,0" Height="3" CornerRadius="1.5" RenderTransformOrigin="0.5,0.5" Opacity="1">
+                    <Border.RenderTransform><ScaleTransform ScaleX="1"/></Border.RenderTransform>
+                  </Border>
+                  <Border Style="{StaticResource PressLight}" CornerRadius="9"/>
+                  <Border x:Name="Sheen" IsHitTestVisible="False" Background="#13FFFFFF" CornerRadius="9" Opacity="0"/>
+            </Grid>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#171E2D"/><Setter TargetName="Bd" Property="BorderBrush" Value="#374561"/></Trigger>
-            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="#241C0F"/><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#FBBF24"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#29292D"/><Setter TargetName="Bd" Property="BorderBrush" Value="Transparent"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="Sheen" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="Sheen" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True"><Setter TargetName="ScaleLight" Property="Visibility" Value="Visible"/><Setter TargetName="Bd" Property="Background" Value="{StaticResource ModeSelected}"/><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentRim7E5925}"/><Setter Property="Foreground" Value="{StaticResource AccentGlint}"/>
+                <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                  <DoubleAnimation Storyboard.TargetName="ScaleLight" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" From="0.25" To="1" FillBehavior="Stop" Duration="0:0:0.24"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="ScaleLight" Storyboard.TargetProperty="Opacity" From="0.82" To="1" FillBehavior="Stop" Duration="0:0:0.32"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                </Storyboard></BeginStoryboard></Trigger.EnterActions>
+              </Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style x:Key="PlayBtn" TargetType="Button">
-        <Setter Property="Foreground" Value="#090C12"/><Setter Property="Cursor" Value="Hand"/><Setter Property="MinWidth" Value="224"/><Setter Property="Height" Value="62"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/>
+        <Setter Property="Foreground" Value="#11100C"/><Setter Property="Cursor" Value="Hand"/><Setter Property="MinWidth" Value="192"/><Setter Property="MinHeight" Value="66"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-          <Border x:Name="Ring" CornerRadius="17" BorderThickness="2" BorderBrush="Transparent" Padding="2">
-            <Border x:Name="Bd" CornerRadius="14" Padding="32,0">
-              <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#FBBF24" Offset="0"/><GradientStop Color="#F59E0B" Offset="0.55"/><GradientStop Color="#D97706" Offset="1"/></LinearGradientBrush></Border.Background>
-              <Border.Effect><DropShadowEffect Color="#F59E0B" BlurRadius="22" ShadowDepth="0" Opacity="0.42"/></Border.Effect>
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
+          <Border x:Name="Ring" Background="Transparent" CornerRadius="9" BorderThickness="2" BorderBrush="Transparent" Padding="1">
+            <Grid x:Name="PlayBody" RenderTransformOrigin="0.5,0.5">
+              <Grid.RenderTransform><TranslateTransform/></Grid.RenderTransform>
+              <Border x:Name="Bd" CornerRadius="6" BorderThickness="0" BorderBrush="{StaticResource KeyEdge}" Padding="19,1" Background="{StaticResource PlayGold}">
+                <Grid>
+                  <Grid x:Name="PlayLight" IsHitTestVisible="False" Margin="-19,-1">
+                    <Border IsHitTestVisible="False" CornerRadius="6">
+                      <Border.OpacityMask>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0" RelativeTransform="1,0,-0.027,1,0,0">
+                          <GradientStop Color="#00FFFFFF" Offset="0.030"/>
+                          <GradientStop Color="#FFFFFFFF" Offset="0.033"/>
+                          <GradientStop Color="#FFFFFFFF" Offset="0.993"/>
+                          <GradientStop Color="#00FFFFFF" Offset="0.996"/>
+                        </LinearGradientBrush>
+                      </Border.OpacityMask>
+                      <Border.Background>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                          <GradientStop Color="{Binding Path=Tag[Focus], Source={StaticResource AccentPalette}, FallbackValue=#FFFFF4AC}" Offset="0"/>
+                          <GradientStop Color="{Binding Path=Tag[LightE3], Source={StaticResource AccentPalette}, FallbackValue=#E3FFE878}" Offset="0.018"/>
+                          <GradientStop Color="{Binding Path=Tag[PrimaryC0], Source={StaticResource AccentPalette}, FallbackValue=#C0FFDA41}" Offset="0.045"/>
+                          <GradientStop Color="{Binding Path=Tag[Primary9D], Source={StaticResource AccentPalette}, FallbackValue=#9DFFD737}" Offset="0.26"/>
+                          <GradientStop Color="{Binding Path=Tag[Strong80], Source={StaticResource AccentPalette}, FallbackValue=#80FFAC17}" Offset="0.78"/>
+                          <GradientStop Color="{Binding Path=Tag[StrongD2], Source={StaticResource AccentPalette}, FallbackValue=#D2FFA115}" Offset="0.96"/>
+                          <GradientStop Color="{Binding Path=Tag[Light], Source={StaticResource AccentPalette}, FallbackValue=#FFFEDF70}" Offset="1"/>
+                        </LinearGradientBrush>
+                      </Border.Background>
+                    </Border>
+                    <Border Height="32" VerticalAlignment="Top" Margin="14,-16,14,0" IsHitTestVisible="False">
+                      <Border.Background>
+                        <RadialGradientBrush>
+                          <GradientStop Color="{Binding Path=Tag[Primary4A], Source={StaticResource AccentPalette}, FallbackValue=#4AFFBC26}" Offset="0"/>
+                          <GradientStop Color="{Binding Path=Tag[Strong19], Source={StaticResource AccentPalette}, FallbackValue=#19FFAD17}" Offset="0.48"/>
+                          <GradientStop Color="{Binding Path=Tag[Strong00], Source={StaticResource AccentPalette}, FallbackValue=#00FFA20D}" Offset="1"/>
+                        </RadialGradientBrush>
+                      </Border.Background>
+                    </Border>
+                    <Border Height="32" VerticalAlignment="Bottom" Margin="14,0,14,-16" IsHitTestVisible="False">
+                      <Border.Background>
+                        <RadialGradientBrush>
+                          <GradientStop Color="{Binding Path=Tag[Strong7D], Source={StaticResource AccentPalette}, FallbackValue=#7DFFAF19}" Offset="0"/>
+                          <GradientStop Color="{Binding Path=Tag[Strong2A], Source={StaticResource AccentPalette}, FallbackValue=#2AFF9D0E}" Offset="0.48"/>
+                          <GradientStop Color="{Binding Path=Tag[Strong00], Source={StaticResource AccentPalette}, FallbackValue=#00FFA20D}" Offset="1"/>
+                        </RadialGradientBrush>
+                      </Border.Background>
+                    </Border>
+                    <Border Height="8" VerticalAlignment="Top" Margin="24,-4,24,0" IsHitTestVisible="False">
+                      <Border.Background>
+                        <RadialGradientBrush>
+                          <GradientStop Color="{Binding Path=Tag[GlintA5], Source={StaticResource AccentPalette}, FallbackValue=#A5FFF7BC}" Offset="0"/>
+                          <GradientStop Color="{Binding Path=Tag[Focus28], Source={StaticResource AccentPalette}, FallbackValue=#28FFF093}" Offset="0.48"/>
+                          <GradientStop Color="{Binding Path=Tag[Strong00], Source={StaticResource AccentPalette}, FallbackValue=#00FFA20D}" Offset="1"/>
+                        </RadialGradientBrush>
+                      </Border.Background>
+                    </Border>
+                    <Border Height="8" VerticalAlignment="Bottom" Margin="24,0,24,-4" IsHitTestVisible="False">
+                      <Border.Background>
+                        <RadialGradientBrush>
+                          <GradientStop Color="{Binding Path=Tag[Focus85], Source={StaticResource AccentPalette}, FallbackValue=#85FFF180}" Offset="0"/>
+                          <GradientStop Color="{Binding Path=Tag[Focus28], Source={StaticResource AccentPalette}, FallbackValue=#28FFE579}" Offset="0.48"/>
+                          <GradientStop Color="{Binding Path=Tag[Strong00], Source={StaticResource AccentPalette}, FallbackValue=#00FFA20D}" Offset="1"/>
+                        </RadialGradientBrush>
+                      </Border.Background>
+                    </Border>
+                  </Grid>
+                  <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Grid>
+              </Border>
+              <Grid ClipToBounds="True" IsHitTestVisible="False" Margin="20,4">
+                    <Border x:Name="Glint" HorizontalAlignment="Left" Width="234" IsHitTestVisible="False" Opacity="0">
+                      <Border.RenderTransform><TranslateTransform X="0"/></Border.RenderTransform>
+                      <Border.Background>
+                        <RadialGradientBrush>
+                          <GradientStop Color="{Binding Path=Tag[Glint33], Source={StaticResource AccentPalette}, FallbackValue=#33FFF5D4}" Offset="0"/>
+                          <GradientStop Color="{Binding Path=Tag[Glint18], Source={StaticResource AccentPalette}, FallbackValue=#18FFF6D6}" Offset="0.48"/>
+                          <GradientStop Color="{Binding Path=Tag[Glint00], Source={StaticResource AccentPalette}, FallbackValue=#00FFF6D6}" Offset="1"/>
+                        </RadialGradientBrush>
+                      </Border.Background>
+                    </Border>
+                  </Grid>
+                  <Border Style="{StaticResource PressLight}" Margin="20,0"/>
+                  <Border x:Name="Sheen" IsHitTestVisible="False" CornerRadius="6" Opacity="0">
+                    <Border.Background>
+                      <LinearGradientBrush StartPoint="0,0" EndPoint="1,0" RelativeTransform="1,0,-0.027,1,0,0">
+                        <GradientStop Color="{Binding Path=Tag[Glint00], Source={StaticResource AccentPalette}, FallbackValue=#00FFF7D0}" Offset="0.03"/>
+                        <GradientStop Color="{Binding Path=Tag[Glint26], Source={StaticResource AccentPalette}, FallbackValue=#26FFF7D0}" Offset="0.035"/>
+                        <GradientStop Color="{Binding Path=Tag[Glint26], Source={StaticResource AccentPalette}, FallbackValue=#26FFF7D0}" Offset="0.99"/>
+                        <GradientStop Color="{Binding Path=Tag[Glint00], Source={StaticResource AccentPalette}, FallbackValue=#00FFF7D0}" Offset="0.996"/>
+                      </LinearGradientBrush>
+                    </Border.Background>
+                  </Border>
+            </Grid>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#FCD34D"/>
-              <Setter TargetName="Bd" Property="Effect"><Setter.Value><DropShadowEffect Color="#FBBF24" BlurRadius="30" ShadowDepth="0" Opacity="0.7"/></Setter.Value></Setter></Trigger>
-            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Background" Value="#D97706"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#FDE68A"/></Trigger>
-            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Bd" Property="Background" Value="#212838"/><Setter TargetName="Bd" Property="Effect" Value="{x:Null}"/><Setter Property="Foreground" Value="#738098"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="{StaticResource PlayGold}"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="Sheen" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.17"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="Glint" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)" From="-236" To="512" FillBehavior="Stop" Duration="0:0:0.62"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="Glint" Storyboard.TargetProperty="Opacity" From="0.80" To="0" FillBehavior="Stop" Duration="0:0:0.62"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="Sheen" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.17"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="Bd" Property="Background" Value="{StaticResource KeyEdge}"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="PlayBody" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)" To="1" Duration="0:0:0.09"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+              </Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="PlayBody" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)" To="0" Duration="0:0:0.175"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+              </Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="PlayLight" Property="Opacity" Value="0"/><Setter TargetName="Bd" Property="Background" Value="#28282A"/><Setter TargetName="Bd" Property="BorderBrush" Value="#3E3D40"/><Setter TargetName="Bd" Property="Effect" Value="{x:Null}"/><Setter Property="Foreground" Value="#BCBBB9"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <!-- Inputs and lists -->
       <Style TargetType="TextBox">
-        <Setter Property="Background" Value="#0E121A"/><Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="BorderBrush" Value="#273042"/><Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="CaretBrush" Value="#FBBF24"/><Setter Property="SelectionBrush" Value="#D97706"/><Setter Property="Padding" Value="8,6"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Background" Value="#15171D"/><Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="BorderBrush" Value="#363943"/><Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CaretBrush" Value="{StaticResource AccentPrimary}"/><Setter Property="SelectionBrush" Value="{StaticResource AccentEdge}"/><Setter Property="Padding" Value="8,6"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TextBox">
           <Border x:Name="Bd" CornerRadius="8" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
             <ScrollViewer x:Name="PART_ContentHost" Padding="{TemplateBinding Padding}" Focusable="False"/>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#3C465E"/></Trigger>
-            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#646875"/></Trigger>
+            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentFocusFFE59B}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style TargetType="ListBoxItem">
-        <Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
-          <Border x:Name="Bd" CornerRadius="8" Padding="10,7" Margin="0,1,4,1" Background="Transparent" BorderThickness="1.5" BorderBrush="Transparent"><ContentPresenter/></Border>
+          <Border x:Name="Bd" CornerRadius="6" Padding="10,7" Margin="0,1,4,1" Background="Transparent" BorderThickness="1.5" BorderBrush="Transparent"><ContentPresenter/></Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#191F2C"/></Trigger>
-            <Trigger Property="IsSelected" Value="True"><Setter TargetName="Bd" Property="Background" Value="#261F12"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="Foreground" Value="{StaticResource AccentFocusFFDB84}"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#242427"/></Trigger>
+            <Trigger Property="IsSelected" Value="True"><Setter TargetName="Bd" Property="Background" Value="{StaticResource AccentInset261F12}"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
-      <Style TargetType="ToolTip"><Setter Property="Background" Value="#191F2C"/><Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="BorderBrush" Value="#364056"/><Setter Property="Padding" Value="8,5"/></Style>
+      <Style TargetType="ToolTip"><Setter Property="Background" Value="#242427"/><Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="BorderBrush" Value="#364056"/><Setter Property="Padding" Value="8,5"/></Style>
       <Style x:Key="WarnCheckBox" TargetType="CheckBox">
         <Setter Property="Foreground" Value="#DEC89E"/>
         <Setter Property="FontSize" Value="12.5"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
         <Setter Property="Template">
           <Setter.Value>
@@ -10022,7 +10909,7 @@ $Xaml = @'
               <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <Border x:Name="Ring" CornerRadius="6" BorderThickness="1.5" BorderBrush="Transparent" Padding="1" Margin="0,0,7,0" VerticalAlignment="Center">
                   <Border x:Name="Box" Width="16" Height="16" CornerRadius="4" Background="#16130D" BorderBrush="#8A6A32" BorderThickness="1.5">
-                    <Path x:Name="CheckMark" Data="M3,8 L6.5,11.5 L13,4.5" Stroke="#0B0E14" StrokeThickness="2.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Visibility="Collapsed"/>
+                    <Grid><Path x:Name="CheckMark" Data="M3,8 L6.5,11.5 L13,4.5" Stroke="#0B0E14" StrokeThickness="2.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Visibility="Collapsed"/><Border Style="{StaticResource PressLight}" CornerRadius="3"/></Grid>
                   </Border>
                 </Border>
                 <ContentPresenter VerticalAlignment="Center" RecognizesAccessKey="True"/>
@@ -10037,12 +10924,10 @@ $Xaml = @'
                   <Setter TargetName="Box" Property="BorderBrush" Value="#F59E0B"/>
                   <Setter TargetName="CheckMark" Property="Visibility" Value="Visible"/>
                 </Trigger>
-                <Trigger Property="IsKeyboardFocused" Value="True">
-                  <Setter TargetName="Ring" Property="BorderBrush" Value="#FBBF24"/>
-                </Trigger>
                 <Trigger Property="IsEnabled" Value="False">
                   <Setter Property="Opacity" Value="0.45"/>
                 </Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
               </ControlTemplate.Triggers>
             </ControlTemplate>
           </Setter.Value>
@@ -10050,39 +10935,70 @@ $Xaml = @'
       </Style>
       <!-- Mirrored F1 settings controls -->
       <Style x:Key="SubTab" TargetType="RadioButton">
-        <Setter Property="GroupName" Value="F1Page"/><Setter Property="Foreground" Value="#B9C0CE"/><Setter Property="FontSize" Value="13.5"/><Setter Property="FontWeight" Value="SemiBold"/>
-        <Setter Property="Margin" Value="0,0,8,0"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/>
+        <Setter Property="GroupName" Value="F1Page"/><Setter Property="Foreground" Value="#BCBCBE"/><Setter Property="FontSize" Value="13.5"/><Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Margin" Value="0,0,8,0"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
-          <Border x:Name="Bd" CornerRadius="9" Background="#131720" BorderBrush="#222938" BorderThickness="1" Padding="14,7">
-            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-          </Border>
+          <Grid>
+            <Border x:Name="Bd" CornerRadius="8" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" Padding="14,7">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <Border Style="{StaticResource PressLight}" CornerRadius="8"/>
+            <Border x:Name="Sheen" IsHitTestVisible="False" Background="#13FFFFFF" CornerRadius="8" Opacity="0"/>
+            <Border x:Name="TabLight" IsHitTestVisible="False" Height="2" VerticalAlignment="Bottom" Margin="15,0" CornerRadius="1" Background="{StaticResource AccentPrimary}" Visibility="Hidden" RenderTransformOrigin="0.5,0.5">
+                  <Border.RenderTransform><ScaleTransform ScaleX="1"/></Border.RenderTransform>
+                </Border>
+          </Grid>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1A202E"/><Setter TargetName="Bd" Property="BorderBrush" Value="#3C465E"/></Trigger>
-            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="#261F12"/><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/><Setter Property="Foreground" Value="#FCD34D"/></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#FBBF24"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#252831"/><Setter TargetName="Bd" Property="BorderBrush" Value="#525761"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="Sheen" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="Sheen" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="{StaticResource AccentSelected}"/><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentSelected}"/><Setter Property="Foreground" Value="{StaticResource AccentLightFFCF85}"/>
+              <Setter TargetName="TabLight" Property="Visibility" Value="Visible"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="TabLight" Storyboard.TargetProperty="Opacity" From="0.4" To="1" FillBehavior="Stop" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="TabLight" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" From="0.28" To="1" FillBehavior="Stop" Duration="0:0:0.21"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>
+            </Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style x:Key="F1Toggle" TargetType="ToggleButton">
         <Setter Property="MinWidth" Value="120"/><Setter Property="Height" Value="32"/><Setter Property="HorizontalAlignment" Value="Right"/>
-        <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
-        <Setter Property="Foreground" Value="#B9C0CE"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="13"/>
+        <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/>
+        <Setter Property="Foreground" Value="#C3C4C9"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="13"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToggleButton">
-          <Border x:Name="Bd" CornerRadius="16" Background="#1D2230" BorderBrush="#2E3648" BorderThickness="1" Padding="12,0">
+          <Border x:Name="Bd" CornerRadius="8" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" Padding="6,0">
             <Grid>
-              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-              <Ellipse x:Name="Knob" Width="12" Height="12" Fill="#6B7385" VerticalAlignment="Center" Margin="0,0,8,0"/>
-              <ContentPresenter Grid.Column="1" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <Border Style="{StaticResource PressLight}" Grid.ColumnSpan="2" CornerRadius="8" Margin="-5,-1"/>
+              <Border x:Name="ControlSheen" Grid.ColumnSpan="2" Background="#0FFFFFFF" CornerRadius="8" Margin="-5,-1" IsHitTestVisible="False" Opacity="0"/>
+              <Border x:Name="ToggleTrack" Grid.Column="1" Width="40" Height="22" CornerRadius="11" Background="#505158" Margin="10,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False">
+                <Ellipse x:Name="Knob" Width="16" Height="16" HorizontalAlignment="Left" Fill="#F7F6F1" VerticalAlignment="Center" Margin="3,0" RenderTransformOrigin="0.5,0.5">
+                  <Ellipse.RenderTransform><ScaleTransform/></Ellipse.RenderTransform>
+                </Ellipse>
+              </Border>
+              <ContentPresenter Grid.Column="0" HorizontalAlignment="Right" VerticalAlignment="Center"/>
             </Grid>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#46516B"/></Trigger>
-            <Trigger Property="IsChecked" Value="True">
-              <Setter TargetName="Bd" Property="Background" Value="#123326"/><Setter TargetName="Bd" Property="BorderBrush" Value="#3FCF8E"/>
-              <Setter TargetName="Knob" Property="Fill" Value="#3FCF8E"/><Setter Property="Foreground" Value="#6EE7B7"/>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="Transparent"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="ControlSheen" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="ControlSheen" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions>
             </Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#FBBF24"/></Trigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="Bd" Property="Background" Value="Transparent"/><Setter TargetName="Bd" Property="BorderBrush" Value="Transparent"/>
+              <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right"/><Setter TargetName="Knob" Property="Fill" Value="#1C180D"/><Setter Property="Foreground" Value="#F8F6F1"/>
+              <Setter TargetName="ToggleTrack" Property="Background" Value="{StaticResource AccentPrimaryFFBF32}"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="Knob" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.21" From="1.21" FillBehavior="Stop"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+              </Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="Knob" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.15" From="1.21" FillBehavior="Stop"><DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation>
+              </Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
             <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
@@ -10094,145 +11010,237 @@ $Xaml = @'
       </Style>
       <Style x:Key="F1Slider" TargetType="Slider">
         <Setter Property="Width" Value="248"/><Setter Property="Height" Value="28"/><Setter Property="HorizontalAlignment" Value="Right"/>
-        <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/><Setter Property="IsMoveToPointEnabled" Value="True"/>
+        <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{StaticResource SliderTabFocus}"/><Setter Property="IsMoveToPointEnabled" Value="True"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Slider">
           <Grid Background="Transparent">
-            <Border Height="4" CornerRadius="2" Background="#273042" VerticalAlignment="Center" Margin="7,0"/>
-            <TickBar Height="10" VerticalAlignment="Center" Placement="Top" Fill="#6B7385"/>
+            <Border Height="4" CornerRadius="2" Background="#44454B" VerticalAlignment="Center" Margin="7,0"/>
+            <TickBar Height="10" VerticalAlignment="Center" Placement="Top" Fill="#7C7E86"/>
             <Track x:Name="PART_Track">
-              <Track.DecreaseRepeatButton><RepeatButton Style="{StaticResource F1SliderSide}" Background="#F59E0B" Command="{x:Static Slider.DecreaseLarge}"/></Track.DecreaseRepeatButton>
+              <Track.DecreaseRepeatButton><RepeatButton Style="{StaticResource F1SliderSide}" Background="{StaticResource AccentPrimaryFFC13A}" Command="{x:Static Slider.DecreaseLarge}"/></Track.DecreaseRepeatButton>
               <Track.IncreaseRepeatButton><RepeatButton Style="{StaticResource F1SliderSide}" Command="{x:Static Slider.IncreaseLarge}"/></Track.IncreaseRepeatButton>
               <Track.Thumb><Thumb>
-                <Thumb.Template><ControlTemplate TargetType="Thumb"><Ellipse Width="16" Height="16" Fill="#FCD34D" Stroke="#1A150D" StrokeThickness="2"/></ControlTemplate></Thumb.Template>
+                <Thumb.Template><ControlTemplate TargetType="Thumb"><Ellipse Width="16" Height="16" Fill="{StaticResource AccentGlintFFF5D9}" Stroke="{StaticResource AccentPrimaryFFBF32}" StrokeThickness="2"/></ControlTemplate></Thumb.Template>
               </Thumb></Track.Thumb>
             </Track>
-            <Border x:Name="Focus" CornerRadius="8" BorderBrush="Transparent" BorderThickness="1" IsHitTestVisible="False"/>
+            <Border x:Name="Focus" CornerRadius="6" BorderBrush="Transparent" BorderThickness="1" IsHitTestVisible="False"/>
           </Grid>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Focus" Property="BorderBrush" Value="#FBBF24"/></Trigger>
+            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Focus" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
             <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style x:Key="F1ComboItem" TargetType="ComboBoxItem">
-        <Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="Background" Value="Transparent"/><Setter Property="Padding" Value="10,6"/><Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Foreground" Value="#E8E6E3"/><Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Padding" Value="8,8"/><Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBoxItem">
-          <Border x:Name="Bd" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}" CornerRadius="6" Margin="0,1">
-            <ContentPresenter VerticalAlignment="Center"/>
+          <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="5" BorderThickness="1.5" BorderBrush="Transparent" Margin="0,1">
+            <Grid>
+              <Border x:Name="ChoiceLight" Background="#13FFFAEE" CornerRadius="5" Opacity="0" IsHitTestVisible="False"/>
+              <Grid Margin="{TemplateBinding Padding}">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <ContentPresenter VerticalAlignment="Center" TextElement.FontFamily="Segoe UI Variable Text, Segoe UI" TextElement.FontSize="12.5"/>
+                <Path x:Name="ChoiceTick" Grid.Column="1" Margin="7,0,1,0" Data="M1,6 L4.5,9.5 L11.5,2.5"
+                      Stroke="{StaticResource AccentPrimaryFFCA47}" StrokeThickness="1.7" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                      RenderTransformOrigin="0.5,0.5" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Hidden" IsHitTestVisible="False">
+                  <Path.RenderTransform><ScaleTransform/></Path.RenderTransform>
+                </Path>
+              </Grid>
+            </Grid>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsSelected" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1E2536"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
-            <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Bd" Property="Background" Value="#261F12"/><Setter Property="Foreground" Value="#FCD34D"/></Trigger>
+            <Trigger Property="IsHighlighted" Value="True">
+              <Setter Property="Foreground" Value="#FAFAFB"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="ChoiceLight" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.11">
+                  <DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                </DoubleAnimation>
+              </Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="ChoiceLight" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"/>
+              </Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
+            <Trigger Property="IsSelected" Value="True">
+              <Setter TargetName="Bd" Property="Background" Value="{StaticResource AccentHighlight413623}"/>
+              <Setter Property="Foreground" Value="{StaticResource AccentLightFFD574}"/>
+              <Setter TargetName="ChoiceTick" Property="Visibility" Value="Visible"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="ChoiceTick" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" From="0.72" To="1" Duration="0:0:0.19" FillBehavior="Stop">
+                  <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                </DoubleAnimation>
+                <DoubleAnimation Storyboard.TargetName="ChoiceTick" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" From="0.72" To="1" Duration="0:0:0.19" FillBehavior="Stop">
+                  <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                </DoubleAnimation>
+              </Storyboard></BeginStoryboard></Trigger.EnterActions>
+            </Trigger>
             <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+            <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style x:Key="F1Combo" TargetType="ComboBox">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/>
         <Setter Property="Width" Value="248"/><Setter Property="Height" Value="34"/><Setter Property="HorizontalAlignment" Value="Right"/>
-        <Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="Background" Value="#0E121A"/>
-        <Setter Property="BorderBrush" Value="#273042"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="10,4"/><Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Foreground" Value="#FAFAFB"/><Setter Property="Background" Value="#272729"/>
+        <Setter Property="BorderBrush" Value="#2E2E30"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="10,4"/><Setter Property="Cursor" Value="Hand"/>
         <Setter Property="ItemContainerStyle" Value="{StaticResource F1ComboItem}"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBox">
           <Grid>
             <ToggleButton x:Name="ToggleBtn" Focusable="False" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" ClickMode="Press" Background="Transparent" BorderThickness="0">
               <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
-                <Border x:Name="Bd" CornerRadius="8" Background="#0E121A" BorderBrush="#273042" BorderThickness="1">
+                <Border x:Name="Bd" CornerRadius="6" Background="#272729" BorderBrush="#2E2E30" BorderThickness="1">
                   <Grid>
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="28"/></Grid.ColumnDefinitions>
-                    <Path Grid.Column="1" Data="M0,0 L5,5 L10,0" Stroke="#98A2B3" StrokeThickness="1.5" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="32"/></Grid.ColumnDefinitions>
+                    <Border Style="{StaticResource PressLight}" Grid.ColumnSpan="2" CornerRadius="5"/>
+                    <Border x:Name="ControlSheen" Grid.ColumnSpan="2" Background="#0BFFF8EA" CornerRadius="5" IsHitTestVisible="False" Opacity="0"/>
+                    <Path x:Name="ComboChevron" Grid.Column="1" Data="M1,3 L5.5,7.5 L10,3" Stroke="#CBC9C4" StrokeThickness="1.65" StrokeLineJoin="Round"
+                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" Stretch="Fill" Width="10" Height="6" HorizontalAlignment="Center" VerticalAlignment="Center"
+                          IsHitTestVisible="False" RenderTransformOrigin="0.5,0.5">
+                      <Path.RenderTransform><RotateTransform/></Path.RenderTransform>
+                    </Path>
                   </Grid>
                 </Border>
                 <ControlTemplate.Triggers>
-                  <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#46516B"/></Trigger>
-                  <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/></Trigger>
+                  <Trigger Property="IsMouseOver" Value="True">
+                    <Setter TargetName="Bd" Property="BorderBrush" Value="#48484A"/>
+                    <Setter TargetName="ComboChevron" Property="Stroke" Value="#FAFAFB"/>
+                    <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                      <DoubleAnimation Storyboard.TargetName="ControlSheen" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.16">
+                        <DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                      </DoubleAnimation>
+                    </Storyboard></BeginStoryboard></Trigger.EnterActions>
+                    <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                      <DoubleAnimation Storyboard.TargetName="ControlSheen" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.16">
+                        <DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                      </DoubleAnimation>
+                    </Storyboard></BeginStoryboard></Trigger.ExitActions>
+                  </Trigger>
+                  <Trigger Property="IsChecked" Value="True">
+                    <Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentRim725C35}"/>
+                    <Setter TargetName="Bd" Property="Background" Value="#262627"/>
+                    <Setter TargetName="ComboChevron" Property="Stroke" Value="{StaticResource AccentPrimaryFFCC59}"/>
+                    <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                      <DoubleAnimation Storyboard.TargetName="ComboChevron" Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" To="180" Duration="0:0:0.21">
+                        <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                      </DoubleAnimation>
+                    </Storyboard></BeginStoryboard></Trigger.EnterActions>
+                    <Trigger.ExitActions><BeginStoryboard><Storyboard>
+                      <DoubleAnimation Storyboard.TargetName="ComboChevron" Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" To="0" Duration="0:0:0.17">
+                        <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                      </DoubleAnimation>
+                    </Storyboard></BeginStoryboard></Trigger.ExitActions>
+                  </Trigger>
                 </ControlTemplate.Triggers>
               </ControlTemplate></ToggleButton.Template>
             </ToggleButton>
-            <ContentPresenter x:Name="ContentSite" IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}" Margin="10,4,30,4" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+            <ContentPresenter x:Name="ContentSite" TextElement.FontFamily="Segoe UI Variable Text, Segoe UI" TextElement.FontSize="13" IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}" Margin="10,4,30,4" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+            <Border x:Name="ComboFocus" IsHitTestVisible="False" BorderThickness="2" CornerRadius="6" BorderBrush="Transparent"/>
             <Popup x:Name="Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True" Focusable="False" PopupAnimation="Slide">
-              <Border x:Name="DropDownBorder" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="320" Background="#131720" BorderBrush="#364056" BorderThickness="1" CornerRadius="8" Padding="4" Margin="0,2,0,0">
+              <Border x:Name="DropDownBorder" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="320" Background="#242427" BorderBrush="#454549" BorderThickness="1" CornerRadius="7" Padding="4" Margin="0,5,0,0">
                 <ScrollViewer SnapsToDevicePixels="True"><StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained"/></ScrollViewer>
               </Border>
             </Popup>
           </Grid>
           <ControlTemplate.Triggers>
+            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="ComboFocus" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
             <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style x:Key="F1Expander" TargetType="Expander">
-        <Setter Property="Foreground" Value="#B9C0CE"/><Setter Property="Margin" Value="0,16,0,0"/>
+        <Setter Property="Foreground" Value="#BCBCBE"/><Setter Property="Margin" Value="0,16,0,0"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Expander">
           <StackPanel>
-            <ToggleButton x:Name="HeaderBtn" IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" Cursor="Hand" FocusVisualStyle="{x:Null}" HorizontalContentAlignment="Stretch">
+            <ToggleButton x:Name="HeaderBtn" IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" Cursor="Hand" FocusVisualStyle="{StaticResource TabFocus}" HorizontalContentAlignment="Stretch">
               <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
-                <Border x:Name="HdrBd" CornerRadius="10" Background="#131720" BorderBrush="#222938" BorderThickness="1" Padding="14,10">
+                <Border x:Name="HdrBd" CornerRadius="7" Background="#1D1D1F" BorderBrush="#3A3B3F" BorderThickness="1" Padding="14,10">
                   <Grid>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                    <Path x:Name="Arrow" Data="M0,0 L5,5 L0,10" Stroke="#98A2B3" StrokeThickness="1.75" VerticalAlignment="Center" Margin="0,0,10,0"/>
+              <Border Style="{StaticResource PressLight}" Grid.ColumnSpan="2" CornerRadius="5"/>
+              <Border x:Name="ControlSheen" Grid.ColumnSpan="2" Background="#10FFFFFF" CornerRadius="5" IsHitTestVisible="False" Opacity="0"/>
+                    <Path x:Name="Arrow" Data="M0,0 L5,5 L0,10" Stroke="#B6B7BE" StrokeThickness="1.75" VerticalAlignment="Center" Margin="0,0,10,0"/>
                     <ContentPresenter Grid.Column="1" Content="{Binding Header, RelativeSource={RelativeSource AncestorType=Expander}}" VerticalAlignment="Center" TextElement.Foreground="#D5DCE8" TextElement.FontWeight="SemiBold"/>
                   </Grid>
                 </Border>
                 <ControlTemplate.Triggers>
-                  <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="HdrBd" Property="Background" Value="#1A202E"/><Setter TargetName="HdrBd" Property="BorderBrush" Value="#3C465E"/></Trigger>
-                  <Trigger Property="IsChecked" Value="True"><Setter TargetName="Arrow" Property="Data" Value="M0,2 L5,7 L10,2"/><Setter TargetName="Arrow" Property="Stroke" Value="#F59E0B"/><Setter TargetName="HdrBd" Property="BorderBrush" Value="#4A3716"/></Trigger>
+                  <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="HdrBd" Property="Background" Value="#252528"/><Setter TargetName="HdrBd" Property="BorderBrush" Value="#6E6F75"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="ControlSheen" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="ControlSheen" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions>
+            </Trigger>
+                  <Trigger Property="IsChecked" Value="True"><Setter TargetName="Arrow" Property="Data" Value="M0,2 L5,7 L10,2"/><Setter TargetName="Arrow" Property="Stroke" Value="{StaticResource AccentStrong}"/><Setter TargetName="HdrBd" Property="BorderBrush" Value="{StaticResource AccentHighlight4A3716}"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="HdrBd" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
                 </ControlTemplate.Triggers>
               </ControlTemplate></ToggleButton.Template>
             </ToggleButton>
             <ContentPresenter x:Name="ExpandSite" Visibility="Collapsed"/>
           </StackPanel>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsExpanded" Value="True"><Setter TargetName="ExpandSite" Property="Visibility" Value="Visible"/></Trigger>
+            <Trigger Property="IsExpanded" Value="True"><Setter TargetName="ExpandSite" Property="Visibility" Value="Visible"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard>
+                <DoubleAnimation Storyboard.TargetName="ExpandSite" Storyboard.TargetProperty="Opacity" From="0.46" To="1" Duration="0:0:0.22" FillBehavior="Stop">
+                  <DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                </DoubleAnimation>
+              </Storyboard></BeginStoryboard></Trigger.EnterActions>
+            </Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style x:Key="PrebuildOption" TargetType="RadioButton">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/>
         <Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="Cursor" Value="Hand"/>
         <Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="Margin" Value="0,0,0,10"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
-          <Border x:Name="Bd" CornerRadius="12" Background="#0E121A" BorderBrush="#242C3D" BorderThickness="1.5" Padding="14,12">
+          <Border x:Name="Bd" CornerRadius="9" Background="#131315" BorderBrush="#36373B" BorderThickness="1.5" Padding="16,10">
             <Grid>
-              <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-              <Grid Width="18" Height="18" VerticalAlignment="Top" Margin="0,2,0,0">
-                <Ellipse x:Name="Outer" Width="18" Height="18" Stroke="#4B566E" StrokeThickness="1.8" Fill="#0B0E14"/>
-                <Ellipse x:Name="Inner" Width="8" Height="8" Fill="#F59E0B" Visibility="Collapsed"/>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="30"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Border Style="{StaticResource PressLight}" Grid.ColumnSpan="2" CornerRadius="5"/>
+              <Border x:Name="ControlSheen" Grid.ColumnSpan="2" Background="#10FFFFFF" CornerRadius="5" IsHitTestVisible="False" Opacity="0"/>
+              <Grid Width="18" Height="18" VerticalAlignment="Top" Margin="0,2,0,0" HorizontalAlignment="Left">
+                <Ellipse x:Name="Outer" Width="18" Height="18" Stroke="#77787E" StrokeThickness="1.8" Fill="#0B0E14"/>
+                <Ellipse x:Name="Inner" Width="8" Height="8" Fill="{StaticResource AccentStrong}" Visibility="Collapsed"/>
               </Grid>
               <ContentPresenter Grid.Column="1" VerticalAlignment="Center"/>
             </Grid>
           </Border>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#151A25"/><Setter TargetName="Bd" Property="BorderBrush" Value="#3E4962"/></Trigger>
-            <Trigger Property="IsChecked" Value="True">
-              <Setter TargetName="Bd" Property="Background" Value="#1E180D"/><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/>
-              <Setter TargetName="Outer" Property="Stroke" Value="#F59E0B"/><Setter TargetName="Inner" Property="Visibility" Value="Visible"/>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1F1F22"/><Setter TargetName="Bd" Property="BorderBrush" Value="#55565B"/>
+              <Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="ControlSheen" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions>
+              <Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="ControlSheen" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"><DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions>
             </Trigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="Bd" Property="Background" Value="{StaticResource AccentSelected302619}"/><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentStrong}"/>
+              <Setter TargetName="Outer" Property="Stroke" Value="{StaticResource AccentStrong}"/><Setter TargetName="Inner" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style x:Key="DarkCheck" TargetType="CheckBox">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/>
         <Setter Property="Foreground" Value="#CBD2E0"/><Setter Property="FontSize" Value="13"/><Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
           <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-            <Border x:Name="Box" Width="18" Height="18" CornerRadius="4" Background="#0E121A" BorderBrush="#46516B" BorderThickness="1.5" Margin="0,0,10,0" VerticalAlignment="Center">
-              <Path x:Name="Check" Data="M3,8 L7,12 L13,4" Stroke="#0B0E14" StrokeThickness="2.2" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            <Border x:Name="Box" Width="18" Height="18" CornerRadius="4" Background="#131315" BorderBrush="#85868C" BorderThickness="1.5" Margin="0,0,10,0" VerticalAlignment="Center">
+              <Grid><Path x:Name="Check" Data="M0,4 L4,8 L11,0" Stroke="#0B0E14" StrokeThickness="2" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center"/><Border Style="{StaticResource PressLight}" CornerRadius="3"/></Grid>
             </Border>
             <ContentPresenter VerticalAlignment="Center"/>
           </StackPanel>
           <ControlTemplate.Triggers>
-            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="#F59E0B"/></Trigger>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource AccentStrong}"/></Trigger>
             <Trigger Property="IsChecked" Value="True">
-              <Setter TargetName="Box" Property="Background" Value="#F59E0B"/><Setter TargetName="Box" Property="BorderBrush" Value="#F59E0B"/>
+              <Setter TargetName="Box" Property="Background" Value="{StaticResource AccentStrong}"/><Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource AccentStrong}"/>
               <Setter TargetName="Check" Property="Visibility" Value="Visible"/>
             </Trigger>
             <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style x:Key="PrebuildBar" TargetType="ProgressBar">
-        <Setter Property="Height" Value="14"/><Setter Property="Background" Value="#0E121A"/><Setter Property="Foreground" Value="#F59E0B"/>
+        <Setter Property="Height" Value="14"/><Setter Property="Background" Value="#131315"/><Setter Property="Foreground" Value="{StaticResource AccentStrong}"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ProgressBar">
           <Grid x:Name="TemplateRoot" SnapsToDevicePixels="True">
-            <Border x:Name="PART_Track" CornerRadius="7" Background="{TemplateBinding Background}" BorderBrush="#273042" BorderThickness="1"/>
+            <Border x:Name="PART_Track" CornerRadius="7" Background="{TemplateBinding Background}" BorderBrush="#44454B" BorderThickness="1"/>
             <Border x:Name="PART_Indicator" CornerRadius="7" Background="{TemplateBinding Foreground}" HorizontalAlignment="Left" Margin="1"/>
           </Grid>
         </ControlTemplate></Setter.Value></Setter>
@@ -10243,11 +11251,10 @@ $Xaml = @'
       <Grid.RowDefinitions><RowDefinition Height="54"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
 
       <!-- Title bar -->
-      <Grid Grid.Row="0" Background="#0D1119">
+      <Grid Grid.Row="0" Background="#0E0E10">
         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-        <Border Grid.ColumnSpan="3" Height="2" VerticalAlignment="Top" Background="#F59E0B"/>
-        <Border Grid.ColumnSpan="3" Height="1" VerticalAlignment="Bottom" Background="#1A2232"/>
-        <StackPanel Orientation="Horizontal" Margin="18,0,0,0" VerticalAlignment="Center">
+        <Border Grid.ColumnSpan="3" Height="1" Margin="0" VerticalAlignment="Bottom" Background="#2A2C32" IsHitTestVisible="False"/>
+        <StackPanel Orientation="Horizontal" Margin="20,0,0,0" VerticalAlignment="Center">
           <Grid Width="28" Height="28" VerticalAlignment="Center">
             <Image x:Name="HeaderAppIcon" Width="28" Height="28" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" Visibility="Collapsed"/>
             <Viewbox x:Name="HeaderFallbackIcon" Width="24" Height="24">
@@ -10258,12 +11265,13 @@ $Xaml = @'
               </Canvas>
             </Viewbox>
           </Grid>
-          <TextBlock x:Name="HeaderBrandText" Text="@@XIAOHU_BRAND@@" FontWeight="Bold" FontSize="16" Foreground="#F8FAFC" Margin="11,0,0,0" VerticalAlignment="Center"/>
-          <TextBlock Text=" Launcher" FontWeight="Medium" FontSize="15.5" Foreground="#8A96AD" VerticalAlignment="Center"/>
-          <Border Background="#151B28" BorderBrush="#252F44" BorderThickness="1" CornerRadius="8" Padding="9,2.5" Margin="12,0,0,0" VerticalAlignment="Center">
-            <TextBlock x:Name="VersionText" Text="reading version..." FontSize="11.5" Foreground="#C8D2E3"/>
+          <TextBlock x:Name="HeaderBrandText" Text="@@XIAOHU_BRAND@@" FontFamily="Segoe UI Variable Display, Segoe UI" FontStyle="Normal" FontWeight="Bold" FontSize="22" Foreground="#FAFAFB" Margin="42,0,0,0" VerticalAlignment="Center"/>
+          <TextBlock Text=" Launcher" Margin="7,0,0,0" FontWeight="Normal" FontSize="14" Foreground="#B7BBC5" VerticalAlignment="Center"/>
+          </StackPanel>
+          <Border Grid.Column="1" HorizontalAlignment="Right" Background="Transparent" BorderBrush="#38393E" BorderThickness="0,0,1,0" CornerRadius="0" Padding="10,3" Margin="0,0,12,0" VerticalAlignment="Center">
+            <TextBlock x:Name="VersionText" Text="reading version..." FontSize="13" Foreground="#C9C9CF"/>
           </Border>
-        </StackPanel>
+
         <StackPanel Grid.Column="2" Orientation="Horizontal">
           <Button x:Name="MinBtn" Style="{StaticResource ChromeBtn}" Content="&#xE921;" ToolTip="Minimize"/>
           <Button x:Name="MaxBtn" Style="{StaticResource ChromeBtn}" Content="&#xE922;" ToolTip="Maximize"/>
@@ -10271,89 +11279,240 @@ $Xaml = @'
         </StackPanel>
       </Grid>
 
-      <!-- Body: navigation and pages -->
-      <Grid Grid.Row="1">
-        <Grid.ColumnDefinitions><ColumnDefinition Width="220"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-        <Border Grid.Column="0" Background="#0D1119" BorderBrush="#1A2232" BorderThickness="0,0,1,0">
-          <DockPanel LastChildFill="False">
-            <StackPanel DockPanel.Dock="Top" Margin="12,14,12,0">
-              <RadioButton x:Name="NavPlay" Style="{StaticResource Nav}" Tag="&#xE768;" Content="_Play" IsChecked="True" ToolTip="Ctrl+1"/>
-              <RadioButton x:Name="NavSystem" Style="{StaticResource Nav}" Tag="&#xE7F4;" ToolTip="Ctrl+2 (Hardware, SDKs, shader cache, game folder)">
-                <Grid>
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <AccessText Text="This P_C" VerticalAlignment="Center"/>
-                  <Ellipse x:Name="NavSystemDot" Grid.Column="1" Width="8" Height="8" Fill="#F59E0B" VerticalAlignment="Center" Margin="6,0,2,0" Visibility="Collapsed"/>
-                </Grid>
-              </RadioButton>
-              <RadioButton x:Name="NavSaves" Style="{StaticResource Nav}" Tag="&#xE74E;" Content="Sa_ves" ToolTip="Ctrl+3"/>
-              <RadioButton x:Name="NavMods" Style="{StaticResource Nav}" Tag="&#xE7B8;" Content="_Mods" ToolTip="Ctrl+4"/>
-              <RadioButton x:Name="NavTrophies" Style="{StaticResource Nav}" Tag="&#xE734;" Content="_Trophies" ToolTip="Ctrl+9"/>
-              <RadioButton x:Name="NavController" Style="{StaticResource Nav}" Tag="&#xE7FC;" Content="C_ontroller" ToolTip="Ctrl+8"/>
-              <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE713;" Content="_Settings" ToolTip="Ctrl+5"/>
-              <RadioButton x:Name="NavReport" Style="{StaticResource Nav}" Tag="&#xE8A5;" Content="_Report" ToolTip="Ctrl+6"/>
-              <RadioButton x:Name="NavHelp" Style="{StaticResource Nav}" Tag="&#xE897;" Content="_Help" ToolTip="Ctrl+7"/>
-            </StackPanel>
-            <StackPanel DockPanel.Dock="Bottom" Margin="12,0,12,14">
-              <Border Height="1" Background="#1A2232" Margin="8,0,8,10"/>
-              <Button x:Name="UpdateCheckBtn" Style="{StaticResource NavLink}" Tag="&#xE72C;" Content="Check for updates"
-                      AutomationProperties.Name="Check for updates"
-                      ToolTip="Check GitHub Releases for a newer Xiaohu version"/>
-              <TextBlock x:Name="UpdateHintText" Foreground="#6F7B91" FontSize="11.5" Margin="38,0,8,8" TextWrapping="Wrap" Visibility="Collapsed"/>
-              <TextBlock Text="QUICK LINKS" Style="{StaticResource Caps}" Margin="12,6,0,6"/>
-              <Button x:Name="LinkLogs" Style="{StaticResource NavLink}" Tag="&#xE838;" Content="Logs folder"/>
-              <Button x:Name="LinkCache" Style="{StaticResource NavLink}" Tag="&#xE8B7;" Content="Shader cache"/>
-              <Button x:Name="LinkGuide" Style="{StaticResource NavLink}" Tag="&#xE7C3;" Content="How to run"/>
-              <Button x:Name="LinkKbm" Style="{StaticResource NavLink}" Tag="&#xE765;" Content="Keyboard and mouse"/>
-            </StackPanel>
-          </DockPanel>
+      <!-- Icon rail. Preserve the same content width used by Update-Layout. -->
+      <Grid Grid.Row="1" Background="{StaticResource PageInk}">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="68"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <Border Grid.Column="1" Panel.ZIndex="1" IsHitTestVisible="False">
+          <Border.Background>
+            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+              <GradientStop Color="#B008090C" Offset="0"/>
+              <GradientStop Color="#7608090C" Offset="0.35"/>
+              <GradientStop Color="#4208090C" Offset="1"/>
+            </LinearGradientBrush>
+          </Border.Background>
+          <Border.Style>
+            <Style TargetType="Border">
+              <Setter Property="Opacity" Value="0"/>
+              <Style.Triggers>
+                <DataTrigger Binding="{Binding IsMouseOver, ElementName=RailDrawer}" Value="True">
+                  <DataTrigger.EnterActions><BeginStoryboard><Storyboard>
+                    <DoubleAnimation Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.19"/>
+                  </Storyboard></BeginStoryboard></DataTrigger.EnterActions>
+                  <DataTrigger.ExitActions><BeginStoryboard><Storyboard>
+                    <DoubleAnimation Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.15"/>
+                  </Storyboard></BeginStoryboard></DataTrigger.ExitActions>
+                </DataTrigger>
+              </Style.Triggers>
+            </Style>
+          </Border.Style>
         </Border>
+        <Grid x:Name="RailDrawer" Grid.IsSharedSizeScope="True" Grid.ColumnSpan="2" Panel.ZIndex="2" HorizontalAlignment="Left" Background="Transparent">
+          <!-- Measure the actual captions once. Only this empty sizing element scales, never the buttons. -->
+          <Grid x:Name="RailSizer" HorizontalAlignment="Left" IsHitTestVisible="False">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="68"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <Grid Grid.Column="1">
+              <Grid.LayoutTransform><ScaleTransform ScaleX="0"/></Grid.LayoutTransform>
+              <Grid.Style>
+                <Style TargetType="Grid">
+                  <Style.Triggers>
+                    <DataTrigger Binding="{Binding Tag, ElementName=RailDrawer}" Value="open">
+                      <DataTrigger.EnterActions><BeginStoryboard><Storyboard>
+                        <DoubleAnimation Storyboard.TargetProperty="(FrameworkElement.LayoutTransform).(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.23">
+                          <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                        </DoubleAnimation>
+                      </Storyboard></BeginStoryboard></DataTrigger.EnterActions>
+                      <DataTrigger.ExitActions><BeginStoryboard><Storyboard>
+                        <DoubleAnimation Storyboard.TargetProperty="(FrameworkElement.LayoutTransform).(ScaleTransform.ScaleX)" To="0" Duration="0:0:0.17">
+                          <DoubleAnimation.EasingFunction><QuadraticEase EasingMode="EaseInOut"/></DoubleAnimation.EasingFunction>
+                        </DoubleAnimation>
+                      </Storyboard></BeginStoryboard></DataTrigger.ExitActions>
+                    </DataTrigger>
+                  </Style.Triggers>
+                </Style>
+              </Grid.Style>
+              <Grid Margin="-42,0,0,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" SharedSizeGroup="RailCaption"/></Grid.ColumnDefinitions>
+              </Grid>
+            </Grid>
+          </Grid>
+          <Border HorizontalAlignment="Right" Width="22" Margin="0,0,-22,0" Background="{StaticResource RailShade}" IsHitTestVisible="False">
+            <Border.Style>
+              <Style TargetType="Border">
+                <Setter Property="Opacity" Value="0"/>
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Tag, ElementName=RailDrawer}" Value="open">
+                    <DataTrigger.EnterActions><BeginStoryboard><Storyboard>
+                      <DoubleAnimation Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.21"/>
+                    </Storyboard></BeginStoryboard></DataTrigger.EnterActions>
+                    <DataTrigger.ExitActions><BeginStoryboard><Storyboard>
+                      <DoubleAnimation Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.15"/>
+                    </Storyboard></BeginStoryboard></DataTrigger.ExitActions>
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </Border.Style>
+          </Border>
+          <Border Width="{Binding ActualWidth, ElementName=RailSizer, Mode=OneWay, FallbackValue=68}" Background="{StaticResource RailInk}" BorderBrush="#303239" BorderThickness="0,0,1,0" Padding="7,6" ClipToBounds="True">
+            <Border.Resources>
+              <Style TargetType="ToolTip">
+                <Setter Property="Foreground" Value="#FAF8EF"/><Setter Property="Background" Value="#202025"/>
+                <Setter Property="BorderBrush" Value="#424246"/><Setter Property="Padding" Value="12,7"/>
+                <Setter Property="FontSize" Value="13"/>
+              </Style>
+            </Border.Resources>
+            <Grid>
+              <Grid.RowDefinitions><RowDefinition Height="9*"/><RowDefinition Height="1.2*"/><RowDefinition Height="Auto"/><RowDefinition Height="5*"/></Grid.RowDefinitions>
+              <UniformGrid Columns="1" UseLayoutRounding="False" MaxHeight="423" VerticalAlignment="Stretch">
+                <RadioButton x:Name="NavPlay" Style="{StaticResource Nav}" AutomationProperties.AcceleratorKey="Ctrl+1" Tag="&#xE768;" Content="_Play" IsChecked="True">
+                  <RadioButton.ToolTip><ToolTip><StackPanel><TextBlock Text="Play" FontWeight="SemiBold"/><TextBlock Text="Ctrl+1" Foreground="#C5C6CC" Margin="0,3,0,0"/></StackPanel></ToolTip></RadioButton.ToolTip>
+                </RadioButton>
+                <RadioButton x:Name="NavSystem" Style="{StaticResource Nav}" AutomationProperties.AcceleratorKey="Ctrl+2" Tag="&#xE7F4;">
+                  <RadioButton.ToolTip><ToolTip><StackPanel><TextBlock Text="This PC" FontWeight="SemiBold"/><TextBlock Text="Ctrl+2 (Hardware, SDKs, shader cache, game folder)" Foreground="#C5C6CC" Margin="0,3,0,0"/></StackPanel></ToolTip></RadioButton.ToolTip>
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="53"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <AccessText Grid.Column="1" Text="This P_C" VerticalAlignment="Center"/>
+                    <Ellipse x:Name="NavSystemDot" HorizontalAlignment="Right" Width="10" Height="10" Stroke="#161621" StrokeThickness="1.5" Fill="#F59E0B" VerticalAlignment="Center" Margin="0,0,5,8" Visibility="Collapsed"/>
+                  </Grid>
+                </RadioButton>
+                <RadioButton x:Name="NavSaves" Style="{StaticResource Nav}" AutomationProperties.AcceleratorKey="Ctrl+3" Tag="&#xE74E;" Content="Sa_ves">
+                  <RadioButton.ToolTip><ToolTip><StackPanel><TextBlock Text="Saves" FontWeight="SemiBold"/><TextBlock Text="Ctrl+3" Foreground="#C5C6CC" Margin="0,3,0,0"/></StackPanel></ToolTip></RadioButton.ToolTip>
+                </RadioButton>
+                <RadioButton x:Name="NavMods" Style="{StaticResource Nav}" AutomationProperties.AcceleratorKey="Ctrl+4" Tag="&#xE7B8;" Content="_Mods">
+                  <RadioButton.ToolTip><ToolTip><StackPanel><TextBlock Text="Mods" FontWeight="SemiBold"/><TextBlock Text="Ctrl+4" Foreground="#C5C6CC" Margin="0,3,0,0"/></StackPanel></ToolTip></RadioButton.ToolTip>
+                </RadioButton>
+                <RadioButton x:Name="NavTrophies" Style="{StaticResource Nav}" AutomationProperties.AcceleratorKey="Ctrl+9" Tag="&#xE734;" Content="_Trophies">
+                  <RadioButton.ToolTip><ToolTip><StackPanel><TextBlock Text="Trophies" FontWeight="SemiBold"/><TextBlock Text="Ctrl+9" Foreground="#C5C6CC" Margin="0,3,0,0"/></StackPanel></ToolTip></RadioButton.ToolTip>
+                </RadioButton>
+                <RadioButton x:Name="NavController" Style="{StaticResource Nav}" AutomationProperties.AcceleratorKey="Ctrl+8" Tag="&#xE7FC;" Content="C_ontroller">
+                  <RadioButton.ToolTip><ToolTip><StackPanel><TextBlock Text="Controller" FontWeight="SemiBold"/><TextBlock Text="Ctrl+8" Foreground="#C5C6CC" Margin="0,3,0,0"/></StackPanel></ToolTip></RadioButton.ToolTip>
+                </RadioButton>
+                <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" AutomationProperties.AcceleratorKey="Ctrl+5" Tag="&#xE713;" Content="_Settings">
+                  <RadioButton.ToolTip><ToolTip><StackPanel><TextBlock Text="Settings" FontWeight="SemiBold"/><TextBlock Text="Ctrl+5" Foreground="#C5C6CC" Margin="0,3,0,0"/></StackPanel></ToolTip></RadioButton.ToolTip>
+                </RadioButton>
+                <RadioButton x:Name="NavReport" Style="{StaticResource Nav}" AutomationProperties.AcceleratorKey="Ctrl+6" Tag="&#xE8A5;" Content="_Report">
+                  <RadioButton.ToolTip><ToolTip><StackPanel><TextBlock Text="Report" FontWeight="SemiBold"/><TextBlock Text="Ctrl+6" Foreground="#C5C6CC" Margin="0,3,0,0"/></StackPanel></ToolTip></RadioButton.ToolTip>
+                </RadioButton>
+                <RadioButton x:Name="NavHelp" Style="{StaticResource Nav}" AutomationProperties.AcceleratorKey="Ctrl+7" Tag="&#xE897;" Content="_Help">
+                  <RadioButton.ToolTip><ToolTip><StackPanel><TextBlock Text="Help" FontWeight="SemiBold"/><TextBlock Text="Ctrl+7" Foreground="#C5C6CC" Margin="0,3,0,0"/></StackPanel></ToolTip></RadioButton.ToolTip>
+                </RadioButton>
+              </UniformGrid>
+              <Grid Grid.Row="2" Height="18" ClipToBounds="True">
+                <Border Height="1" Margin="12,0" Background="#36383E" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                <TextBlock Text="QUICK LINKS" Style="{StaticResource Caps}" FontSize="10.5" Foreground="#A6AAB6" Background="#121318" HorizontalAlignment="Left" Margin="54,0,0,0" Padding="0,0,7,0" VerticalAlignment="Center"/>
+              </Grid>
+              <UniformGrid Grid.Row="3" UseLayoutRounding="False" Columns="1" MaxHeight="215">
+                <Button x:Name="UpdateCheckBtn" Style="{StaticResource NavLink}" Tag="&#xE72C;" Content="Check for updates"
+                        AutomationProperties.Name="Check for updates"
+                        ToolTip="Check GitHub Releases for a newer Xiaohu version"/>
+                <Button x:Name="LinkLogs" Style="{StaticResource NavLink}" ToolTip="{Binding Content, RelativeSource={RelativeSource Self}}" Tag="&#xE838;" Content="Logs folder"/>
+                <Button x:Name="LinkCache" Style="{StaticResource NavLink}" ToolTip="{Binding Content, RelativeSource={RelativeSource Self}}" Tag="&#xE8B7;" Content="Shader cache"/>
+                <Button x:Name="LinkGuide" Style="{StaticResource NavLink}" ToolTip="{Binding Content, RelativeSource={RelativeSource Self}}" Tag="&#xE7C3;" Content="How to run"/>
+                <Button x:Name="LinkKbm" Style="{StaticResource NavLink}" ToolTip="{Binding Content, RelativeSource={RelativeSource Self}}" Tag="&#xE765;" Content="Keyboard and mouse"/>
+              </UniformGrid>
+            </Grid>
+          </Border>
+        </Grid>
 
-        <Grid x:Name="Pages" Grid.Column="1" Background="#090C12">
+        <Grid x:Name="Pages" Grid.Column="1" Margin="76,0" Background="Transparent">
           <!-- PLAY -->
-          <Grid x:Name="PagePlay">
+          <Grid x:Name="PagePlay" Margin="-51,0">
+           <Grid.ColumnDefinitions><ColumnDefinition Width="60*"/><ColumnDefinition Width="40*" MinWidth="236"/></Grid.ColumnDefinitions>
            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-           <!-- Automatic update banner: shown when a newer release is available, during download/verify, or on error. -->
-           <Border x:Name="UpdateBanner" Grid.Row="0" Style="{StaticResource AccentCard}" Margin="28,16,28,0" Padding="18,13" Visibility="Collapsed">
+           <Viewbox Grid.Row="1" Grid.ColumnSpan="2" Height="79" Margin="0,0,120,0" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Top" IsHitTestVisible="False">
+                <Canvas Width="260" Height="96" ClipToBounds="True">
+                  <Path Data="M184,-6 H235 L143,101 H90 Z">
+                    <Path.Fill><LinearGradientBrush StartPoint="0,1" EndPoint="1,0">
+                      <GradientStop Color="{Binding Path=Tag[Light00], Source={StaticResource AccentPalette}, FallbackValue=#00FBBA58}" Offset="0"/>
+                      <GradientStop Color="{Binding Path=Tag[Focus0D], Source={StaticResource AccentPalette}, FallbackValue=#0DF7D695}" Offset="0.68"/>
+                      <GradientStop Color="{Binding Path=Tag[Primary07], Source={StaticResource AccentPalette}, FallbackValue=#07FFB442}" Offset="1"/>
+                    </LinearGradientBrush></Path.Fill>
+                  </Path>
+                  <Path Data="M185,-6 L95,96 M230,0 L139,102" StrokeThickness="1" Stroke="#1C998E80"/>
+                  <Path Data="M42,-6 H103 L194,102 H133 Z">
+                    <Path.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                      <GradientStop Color="{Binding Path=Tag[Glint08], Source={StaticResource AccentPalette}, FallbackValue=#08DDCCA1}" Offset="0"/><GradientStop Color="#FF171718" Offset="0.55"/><GradientStop Color="#0EDBB879" Offset="1"/>
+                    </LinearGradientBrush></Path.Fill>
+                  </Path>
+                  <Path Data="M42,-6 L133,102 M103,-6 L194,102" StrokeThickness="1.25">
+                    <Path.Stroke><LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                      <GradientStop Color="{Binding Path=Tag[Strong00], Source={StaticResource AccentPalette}, FallbackValue=#00FFAA18}" Offset="0"/><GradientStop Color="{Binding Path=Tag[Light56], Source={StaticResource AccentPalette}, FallbackValue=#56F8C16E}" Offset="0.19"/><GradientStop Color="{Binding Path=Tag[Primary05], Source={StaticResource AccentPalette}, FallbackValue=#05FFB83F}" Offset="0.47"/><GradientStop Color="{Binding Path=Tag[Strong21], Source={StaticResource AccentPalette}, FallbackValue=#21FFAD2C}" Offset="0.71"/><GradientStop Color="{Binding Path=Tag[Light50], Source={StaticResource AccentPalette}, FallbackValue=#50ECB864}" Offset="0.84"/><GradientStop Color="{Binding Path=Tag[Strong00], Source={StaticResource AccentPalette}, FallbackValue=#00FFAA25}" Offset="1"/>
+                    </LinearGradientBrush></Path.Stroke>
+                  </Path>
+                </Canvas>
+              </Viewbox>
+              <Border Grid.Row="1" Grid.ColumnSpan="2" Margin="0,6,0,10" Padding="3,0,0,7" BorderBrush="#2B2B2E" BorderThickness="0,0,0,1">
              <Grid>
-               <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-               <TextBlock x:Name="UpdateBannerIcon" Text="&#xE896;" FontFamily="Segoe MDL2 Assets" FontSize="18" Foreground="#FBBF24" VerticalAlignment="Top" Margin="0,2,12,0"/>
-               <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,16,0">
-                 <TextBlock x:Name="UpdateBannerTitle" Text="Xiaohu update available" FontSize="14.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
-                 <TextBlock x:Name="UpdateBannerSub" Text="" FontSize="12.5" Foreground="#D4C29E" TextWrapping="Wrap" Margin="0,2,0,0" Visibility="Collapsed"/>
-                 <ProgressBar x:Name="UpdateProgressBar" Style="{StaticResource PrebuildBar}" Height="8" Minimum="0" Maximum="100" Value="0" Margin="0,8,0,0" Visibility="Collapsed"/>
+               <Grid.ColumnDefinitions><ColumnDefinition Width="40*"/><ColumnDefinition Width="60*"/></Grid.ColumnDefinitions>
+               <StackPanel VerticalAlignment="Center">
+                 <WrapPanel VerticalAlignment="Center">
+                   <TextBlock Text="Play" Style="{StaticResource H1}" FontSize="36" FontStyle="Normal" FontFamily="Segoe UI Variable Display, Segoe UI" FontWeight="Bold" VerticalAlignment="Center" Foreground="#F9FAFC" Margin="0,0,16,0"/>
+                   <Button x:Name="AskAgainBtn" FontSize="13" Style="{StaticResource GhostBtn}" VerticalAlignment="Center" Content="" Padding="9,7" Foreground="{StaticResource AccentLightF5C96B}" Background="Transparent" BorderBrush="Transparent" Margin="0,0,2,0" Visibility="Collapsed"/>
+                                                   <Button x:Name="PlayRecPillBtn" Style="{StaticResource GhostBtn}" VerticalAlignment="Center" Content="Use recommended" Padding="11,6" Margin="0,0,8,0" Visibility="Collapsed"
+                                                           ToolTip="Select the launcher's recommended mode for this PC"/>
+
+                 </WrapPanel>
+                 <TextBlock x:Name="PlayAbout" Style="{StaticResource Muted}" FontSize="13" Foreground="#BCBDC3" VerticalAlignment="Center" Margin="0,0,12,0" Text="Pick a mode and launch. Hardware details and rarely used options live in This PC and Settings."/>
                </StackPanel>
-               <WrapPanel Grid.Column="2" VerticalAlignment="Center">
-                 <Button x:Name="UpdateNowBtn" Style="{StaticResource AccentBtn}" Content="Update now" Padding="14,6" Margin="0,0,8,0"
-                         AutomationProperties.Name="Update now"
-                         ToolTip="Download, verify the Ed25519 release signature, and update Xiaohu in place while keeping your settings, saves, mods, and caches"/>
-                 <Button x:Name="UpdateNotesBtn" Style="{StaticResource GhostBtn}" Content="Release notes" Padding="10,6" Margin="0,0,6,0"
-                         AutomationProperties.Name="Release notes"
-                         ToolTip="Open the release notes in your default browser"/>
-                 <Button x:Name="UpdateLaterBtn" Content="Later" Padding="12,6"
-                         AutomationProperties.Name="Later"
-                         ToolTip="Hide this banner for now"/>
-               </WrapPanel>
+               <!-- Which engine PLAY starts. Not shown where target\native\xiaohu-native.exe is missing (Update-EngineUi). -->
+               <Border x:Name="EngineBox" VerticalAlignment="Center" Background="Transparent" BorderBrush="#2C303B" BorderThickness="0" CornerRadius="0" Padding="0" Grid.Column="1" Margin="0" Visibility="Collapsed">
+                 <Grid>
+                   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                   <WrapPanel VerticalAlignment="Center" HorizontalAlignment="Right">
+                     <TextBlock x:Name="EngineTitle" FontSize="12" Text="" Style="{StaticResource Caps}" VerticalAlignment="Center" Margin="0,0,14,0"/>
+                     <Border CornerRadius="12" BorderBrush="#343438" Background="#1B1B1D" BorderThickness="1" Padding="0" VerticalAlignment="Center"><UniformGrid Columns="2">
+<RadioButton x:Name="EngineNative" GroupName="Engine" Style="{StaticResource ScaleChoice}" Tag="native"><TextBlock x:Name="EngineNativeText" FontStyle="Normal" Margin="4,0" Text="" FontSize="14" FontWeight="Bold" VerticalAlignment="Center"/></RadioButton>
+                     <RadioButton x:Name="EngineClassic" GroupName="Engine" Style="{StaticResource ScaleChoice}" Tag="classic"><TextBlock x:Name="EngineClassicText" FontStyle="Normal" Margin="4,0" Text="" FontSize="14" FontWeight="Bold" VerticalAlignment="Center"/></RadioButton>
+                  </UniformGrid></Border>
+                  <Button x:Name="EngineSavesBtn" Style="{StaticResource GhostBtn}" Content="" Padding="11,6" VerticalAlignment="Center" Visibility="Collapsed"/>
+                   </WrapPanel>
+                   <TextBlock x:Name="EngineAbout" Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Center" Style="{StaticResource Muted}" FontSize="12.5" LineHeight="17" Foreground="#AEB0B9" Margin="3,1,0,0" TextWrapping="Wrap"/>
+                 </Grid>
+               </Border>
              </Grid>
            </Border>
-           <!-- Last run result banner: shown when opening the launcher after a run, with one-click Report access. -->
-           <Border x:Name="LastRunCard" Grid.Row="1" Style="{StaticResource Card}" Margin="28,12,28,0" Padding="15,10" Visibility="Collapsed">
-             <Grid>
-               <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-               <Ellipse x:Name="LastRunDot" Width="10" Height="10" Fill="#3FCF8E" VerticalAlignment="Center" Margin="0,0,10,0"/>
-               <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
-                 <TextBlock x:Name="LastRunTitle" Text="" FontSize="14" FontWeight="SemiBold" Foreground="#F5F7FA" TextWrapping="Wrap"/>
-                 <TextBlock x:Name="LastRunDetail" Style="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="0,1,0,0" Visibility="Collapsed"/>
-                 <TextBlock x:Name="LastRunLimit" Text="" FontSize="12.5" Foreground="#D5DCE8" TextWrapping="Wrap" Margin="0,5,0,0" Visibility="Collapsed"/>
-               </StackPanel>
-               <Button x:Name="LastRunReportBtn" Grid.Column="2" Style="{StaticResource AccentBtn}" Content="Report of the last run" Padding="12,6" VerticalAlignment="Center"
-                       AutomationProperties.Name="Report of the last run"
-                       ToolTip="Open the Report page and build a report of the last run"/>
-             </Grid>
-           </Border>
-           <ScrollViewer x:Name="PlayScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="28,14,28,12" Focusable="False">
-            <StackPanel x:Name="ModeColumn">
+           <ScrollViewer x:Name="PlayScroll" Grid.Row="2" Margin="0,0,16,0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,0,8" Focusable="False">
+            <StackPanel x:Name="ModeColumn" Margin="24,0">
+              <!-- Automatic update banner: shown when a newer release is available, during download/verify, or on error. -->
+              <Border x:Name="UpdateBanner" Style="{StaticResource AccentCard}" Margin="-20,2,-20,9" Padding="10,8" Visibility="Collapsed">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                  <TextBlock x:Name="UpdateBannerIcon" Text="&#xE896;" FontFamily="Segoe MDL2 Assets" FontSize="18" Foreground="#FBBF24" VerticalAlignment="Top" Margin="0,2,12,0"/>
+                  <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,16,0">
+                    <TextBlock x:Name="UpdateBannerTitle" Text="Xiaohu update available" FontSize="14.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="UpdateBannerSub" Text="" FontSize="12.5" Foreground="#D4C29E" TextWrapping="Wrap" Margin="0,2,0,0" Visibility="Collapsed"/>
+                    <ProgressBar x:Name="UpdateProgressBar" Style="{StaticResource PrebuildBar}" Height="8" Minimum="0" Maximum="100" Value="0" Margin="0,8,0,0" Visibility="Collapsed"/>
+                  </StackPanel>
+                  <WrapPanel Grid.Row="1" Grid.ColumnSpan="2" Margin="0,6,0,0" VerticalAlignment="Center">
+                    <Button x:Name="UpdateNowBtn" MinWidth="108" Style="{StaticResource AccentBtn}" Content="Update now" Padding="14,6" Margin="0,0,8,0"
+                            AutomationProperties.Name="Update now"
+                            ToolTip="Download, verify the Ed25519 release signature, and update Xiaohu in place while keeping your settings, saves, mods, and caches"/>
+                    <Button x:Name="UpdateNotesBtn" Style="{StaticResource GhostBtn}" Content="Release notes" Padding="10,6" Margin="0,0,6,0"
+                            AutomationProperties.Name="Release notes"
+                            ToolTip="Open the release notes in your default browser"/>
+                    <Button x:Name="UpdateLaterBtn" Content="Later" Padding="12,6"
+                            AutomationProperties.Name="Later"
+                            ToolTip="Hide this banner for now"/>
+                  </WrapPanel>
+                </Grid>
+              </Border>
+              <!-- Last run result banner: shown when opening the launcher after a run, with one-click Report access. -->
+              <Border x:Name="LastRunCard" Style="{StaticResource Card}" Margin="-24,6,-24,0" Padding="14,8" Visibility="Collapsed">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Ellipse x:Name="LastRunDot" Width="10" Height="10" Fill="#3FCF8E" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                  <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                    <TextBlock x:Name="LastRunTitle" Text="" FontSize="14" FontWeight="SemiBold" Foreground="#F5F7FA" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="LastRunDetail" Style="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="0,1,0,0" Visibility="Collapsed"/>
+                    <TextBlock x:Name="LastRunLimit" Text="" FontSize="12.5" Foreground="#D5DCE8" TextWrapping="Wrap" Margin="0,5,0,0" Visibility="Collapsed"/>
+                  </StackPanel>
+                  <Button x:Name="LastRunReportBtn" Grid.Column="2" Style="{StaticResource AccentBtn}" Content="Report of the last run" Padding="12,6" VerticalAlignment="Center"
+                          AutomationProperties.Name="Report of the last run"
+                          ToolTip="Open the Report page and build a report of the last run"/>
+                </Grid>
+              </Border>
               <!-- Shown only when a second start opened because an earlier launcher window in this folder did not respond. -->
-              <Border x:Name="HungLauncherCard" Style="{StaticResource WarnCard}" Margin="0,0,0,12" Padding="15,10" Visibility="Collapsed">
+              <Border x:Name="HungLauncherCard" Style="{StaticResource WarnCard}" Margin="-20,2,-20,12" Padding="15,10" Visibility="Collapsed">
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <TextBlock Text="&#xE7BA;" FontFamily="Segoe MDL2 Assets" FontSize="17" Foreground="#F5B94A" VerticalAlignment="Top" Margin="0,2,0,0"/>
@@ -10361,31 +11520,11 @@ $Xaml = @'
                   <Button x:Name="HungLauncherCloseBtn" Grid.Column="2" Style="{StaticResource GhostBtn}" Content="OK" Padding="12,4" VerticalAlignment="Center" AutomationProperties.Name="Dismiss notice"/>
                 </Grid>
               </Border>
-              <!-- Play header row -->
-              <Grid Margin="0,0,0,12">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
-                  <TextBlock Text="Play" Style="{StaticResource H1}"/>
-                  <TextBlock Style="{StaticResource Muted}" FontSize="13" Margin="0,2,0,0" Text="Pick a mode and launch. Hardware details and rarely used options live in This PC and Settings."/>
-                </StackPanel>
-                <WrapPanel Grid.Column="1" VerticalAlignment="Center">
-                  <Button x:Name="AskAgainBtn" Style="{StaticResource GhostBtn}" Content="" Padding="11,6" Margin="0,0,8,0" Visibility="Collapsed"/>
-                  <Button x:Name="PlayRecPillBtn" Style="{StaticResource GhostBtn}" Content="Use recommended" Padding="11,6" Margin="0,0,8,0" Visibility="Collapsed"
-                          ToolTip="Select the launcher's recommended mode for this PC"/>
-                  <Button x:Name="PlayPcBadgeBtn" Style="{StaticResource ChipBtn}" Padding="12,6" ToolTip="Open This PC (hardware readiness, SDKs, game folder, shader cache)">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                      <Ellipse x:Name="PlayPcBadgeDot" Width="8" Height="8" Fill="#4A5266" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                      <TextBlock x:Name="PlayPcBadgeText" Text="Reading PC..." VerticalAlignment="Center"/>
-                    </StackPanel>
-                  </Button>
-                </WrapPanel>
-              </Grid>
-
               <!-- A start of the second engine that went wrong (Show-EngineFail): why, the log, and the way back. -->
-              <Border x:Name="EngineFailCard" Style="{StaticResource WarnCard}" Margin="0,0,0,12" Padding="18,14" Visibility="Collapsed">
+              <Border x:Name="EngineFailCard" Style="{StaticResource WarnCard}" Margin="-20,2,-20,12" Padding="18,14" Visibility="Collapsed">
                 <StackPanel>
                   <TextBlock x:Name="EngineFailTitle" Text="" FontSize="16.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
-                  <TextBlock x:Name="EngineFailText" Text="" FontSize="13" LineHeight="19" Foreground="#E5D9BF" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                  <TextBlock x:Name="EngineFailText" Text="" FontSize="14" LineHeight="19" Foreground="#E5D9BF" TextWrapping="Wrap" Margin="0,4,0,0"/>
                   <WrapPanel Margin="0,11,0,-6">
                     <Button x:Name="EngineFailClassicBtn" Style="{StaticResource AccentBtn}" Content="" Padding="16,8" Margin="0,0,8,6"/>
                     <Button x:Name="EngineFailAgainBtn" Content="" Padding="16,8" Margin="0,0,8,6"/>
@@ -10396,36 +11535,45 @@ $Xaml = @'
                 </StackPanel>
               </Border>
 
-              <!-- Which engine PLAY starts. Not shown where target\native\xiaohu-native.exe is missing (Update-EngineUi). -->
-              <Border x:Name="EngineBox" Background="#121722" BorderBrush="#1F2738" BorderThickness="1" CornerRadius="12" Padding="14,9" Margin="0,0,0,12" Visibility="Collapsed">
+              <!-- "60 fps" (Show-SixtyCard): a switch of Native, the same as in Settings and in F1. With Classic one line says whose it is. -->
+              <Border x:Name="SixtyCard" Style="{StaticResource Card}" Margin="-20,2,-20,9" Padding="16,11" Visibility="Collapsed">
                 <StackPanel>
-                  <WrapPanel VerticalAlignment="Center">
-                    <TextBlock x:Name="EngineTitle" Text="" Style="{StaticResource Caps}" VerticalAlignment="Center" Margin="2,0,12,0"/>
-                    <RadioButton x:Name="EngineClassic" GroupName="Engine" Style="{StaticResource ScaleChoice}" Tag="classic"><TextBlock x:Name="EngineClassicText" Text="" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/></RadioButton>
-                    <RadioButton x:Name="EngineNative" GroupName="Engine" Style="{StaticResource ScaleChoice}" Tag="native"><TextBlock x:Name="EngineNativeText" Text="" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/></RadioButton>
-                    <Button x:Name="EngineSavesBtn" Style="{StaticResource GhostBtn}" Content="" Padding="11,6" VerticalAlignment="Center" Visibility="Collapsed"/>
-                  </WrapPanel>
-                  <TextBlock x:Name="EngineAbout" Style="{StaticResource Muted}" FontSize="12.5" Margin="2,7,0,0" TextWrapping="Wrap"/>
+                  <StackPanel x:Name="SixtyBody">
+                  <DockPanel>
+                    <Border DockPanel.Dock="Right" CornerRadius="12" BorderBrush="#343438" Background="#1B1B1D" BorderThickness="1" VerticalAlignment="Center" Margin="14,0,0,0">
+                      <UniformGrid Columns="2" KeyboardNavigation.DirectionalNavigation="Contained">
+                        <RadioButton x:Name="SixtyOff" GroupName="Sixty" Style="{StaticResource ScaleChoice}" IsChecked="True"><TextBlock x:Name="SixtyOffText" Text="Off" Margin="10,1" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/></RadioButton>
+                        <RadioButton x:Name="SixtyOn" GroupName="Sixty" Style="{StaticResource ScaleChoice}"><TextBlock x:Name="SixtyOnText" Text="On" Margin="10,1" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/></RadioButton>
+                      </UniformGrid>
+                    </Border>
+                    <TextBlock x:Name="SixtyTitle" Text="60 fps" Style="{StaticResource H2}" FontSize="24" VerticalAlignment="Center"/>
+                  </DockPanel>
+                  <TextBlock x:Name="SixtyAbout" Text="Aims for 60 real fps in the city by day on an RTX 4070 at 1440p, without frame generation. The picture is a little softer, and the controls answer slightly later. Smaller cards and heavy places can stay below." Style="{StaticResource Muted}" FontSize="13" LineHeight="18" Margin="0,3,0,0"/>
+                  </StackPanel>
+                  <TextBlock x:Name="SixtyFor" Text="For GeForce RTX 40 and 50. Counts from the next start." FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource AccentLightFFCF68}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                  <Button x:Name="SixtyFgOffBtn" Style="{StaticResource GhostBtn}" Content="Turn frame generation off" Padding="11,5" Margin="-8,4,0,-4" HorizontalAlignment="Left" Visibility="Collapsed"/>
                 </StackPanel>
               </Border>
 
               <!-- The two questions (Update-Ask): what matters more, at a first start; how it ran, after playing. One card for both. -->
-              <Border x:Name="AskCard" Style="{StaticResource AccentCard}" Margin="0,0,0,12" Padding="18,14" Visibility="Collapsed">
-                <StackPanel>
-                  <TextBlock x:Name="AskTitle" Text="" FontSize="16.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
-                  <TextBlock x:Name="AskText" Text="" FontSize="13" LineHeight="19" Foreground="#E5D9BF" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                  <WrapPanel Margin="0,11,0,-6">
-                    <Button x:Name="AskBtn1" Content="" Padding="16,8" Margin="0,0,8,6"/>
-                    <Button x:Name="AskBtn2" Content="" Padding="16,8" Margin="0,0,8,6"/>
-                    <Button x:Name="AskBtn3" Content="" Padding="16,8" Margin="0,0,8,6"/>
-                    <Button x:Name="AskBtn4" Content="" Padding="16,8" Margin="0,0,8,6"/>
-                    <Button x:Name="AskQuietBtn" Style="{StaticResource GhostBtn}" Content="" Padding="12,8" Margin="0,0,0,6"/>
+              <Border x:Name="AskCard" Style="{StaticResource AccentCard}" Margin="-21,3,-21,6" Padding="0,0,0,0" BorderThickness="0" Background="Transparent" CornerRadius="0" BorderBrush="#353842" Visibility="Collapsed">
+                <Grid>
+
+                  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                  <TextBlock x:Name="AskTitle" Margin="0,0,12,0" VerticalAlignment="Center" Text="" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="19" FontWeight="Bold" Foreground="#F5F5F6" TextWrapping="Wrap"/>
+                  <TextBlock x:Name="AskText" Grid.Row="2" VerticalAlignment="Center" Text="" FontSize="13" LineHeight="19" Foreground="#B6B7BF" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                  <WrapPanel Margin="-2,6,0,-6" Grid.Row="1">
+                    <Button x:Name="AskBtn1" Content="" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13.5" FontWeight="SemiBold" Padding="13,8" Margin="0,0,2,6"/>
+                    <Button x:Name="AskBtn2" Content="" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13.5" FontWeight="SemiBold" Padding="13,8" Margin="0,0,2,6"/>
+                    <Button x:Name="AskBtn3" Content="" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13.5" FontWeight="SemiBold" Padding="13,8" Margin="0,0,2,6"/>
+                    <Button x:Name="AskBtn4" Content="" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13.5" FontWeight="SemiBold" Padding="13,8" Margin="0,0,2,6"/>
+                    <Button x:Name="AskQuietBtn" Style="{StaticResource GhostBtn}" Foreground="#C9CFDA" Content="" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13.5" FontWeight="SemiBold" Padding="13,8" Margin="0,0,0,6"/>
                   </WrapPanel>
-                </StackPanel>
+                </Grid>
               </Border>
 
               <!-- The preset "Weaker processor": offered where the processor is one, or held the last session back (Show-WeakCpu). -->
-              <Border x:Name="WeakCpuCard" Style="{StaticResource AccentCard}" Margin="0,0,0,12" Padding="16,12" Visibility="Collapsed">
+              <Border x:Name="WeakCpuCard" Style="{StaticResource AccentCard}" Margin="-20,2,-20,12" Padding="16,12" Visibility="Collapsed">
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
@@ -10440,7 +11588,7 @@ $Xaml = @'
               </Border>
 
               <!-- Playthroughs: groups of saves (victory.exe playthrough). Not shown until the program says they are on. -->
-              <Border x:Name="PlaythroughBox" Background="#121722" BorderBrush="#1F2738" BorderThickness="1" CornerRadius="12" Padding="14,9" Margin="0,0,0,12" Visibility="Collapsed"
+              <Border x:Name="PlaythroughBox" Background="#19191B" BorderBrush="#333437" BorderThickness="1" CornerRadius="12" Padding="14,9" Margin="-20,2,-20,12" Visibility="Collapsed"
                       ToolTip="Each playthrough has its own saves and its own autosave: a new game never writes over an old one. The game's settings are the same in all.">
                 <StackPanel>
                   <Grid>
@@ -10462,59 +11610,15 @@ $Xaml = @'
                 </StackPanel>
               </Border>
 
-              <!-- Status at a glance strip: Card + Driver, Shader Cache, RAM Mode, Last Run FPS -->
-              <UniformGrid x:Name="StatusStripGrid" Columns="4" Margin="0,0,-12,8">
-                <Button x:Name="GlanceGpuBtn" Style="{StaticResource GlanceCard}" Margin="0,0,12,10" ToolTip="Graphics card and driver version. Click to open This PC.">
-                  <StackPanel>
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-                      <Ellipse x:Name="GlanceGpuDot" Width="8" Height="8" Fill="#4A5266" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                      <TextBlock Text="CARD + DRIVER" Style="{StaticResource Caps}" VerticalAlignment="Center"/>
-                    </StackPanel>
-                    <TextBlock x:Name="GlanceGpuVal" Text="Reading..." FontSize="15" FontWeight="SemiBold" Foreground="#F4F7FC" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock x:Name="GlanceGpuSub" Text="Checking GPU..." FontSize="12" Foreground="#93A0B6" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
-                  </StackPanel>
-                </Button>
-                <Button x:Name="GlanceShaderBtn" Style="{StaticResource GlanceCard}" Margin="0,0,12,10" ToolTip="Shader cache readiness for current settings. Click to open This PC / Preload Shaders.">
-                  <StackPanel>
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-                      <Ellipse x:Name="GlanceShaderDot" Width="8" Height="8" Fill="#4A5266" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                      <TextBlock Text="SHADER CACHE" Style="{StaticResource Caps}" VerticalAlignment="Center"/>
-                    </StackPanel>
-                    <TextBlock x:Name="GlanceShaderVal" Text="Checking..." FontSize="15" FontWeight="SemiBold" Foreground="#F4F7FC" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock x:Name="GlanceShaderSub" Text="Checking pipeline cache..." FontSize="12" Foreground="#93A0B6" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
-                  </StackPanel>
-                </Button>
-                <Button x:Name="GlanceRamBtn" Style="{StaticResource GlanceCard}" Margin="0,0,12,10" ToolTip="Memory and active RAM profile. Click to open This PC.">
-                  <StackPanel>
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-                      <Ellipse x:Name="GlanceRamDot" Width="8" Height="8" Fill="#4A5266" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                      <TextBlock Text="RAM MODE" Style="{StaticResource Caps}" VerticalAlignment="Center"/>
-                    </StackPanel>
-                    <TextBlock x:Name="GlanceRamVal" Text="Reading..." FontSize="15" FontWeight="SemiBold" Foreground="#F4F7FC" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock x:Name="GlanceRamSub" Text="Checking memory..." FontSize="12" Foreground="#93A0B6" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
-                  </StackPanel>
-                </Button>
-                <Button x:Name="GlanceFpsBtn" Style="{StaticResource GlanceCard}" Margin="0,0,12,10" ToolTip="Median frame rate from the newest run log. Click to open Report.">
-                  <StackPanel>
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-                      <Ellipse x:Name="GlanceFpsDot" Width="8" Height="8" Fill="#4A5266" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                      <TextBlock Text="LAST RUN FPS" Style="{StaticResource Caps}" VerticalAlignment="Center"/>
-                    </StackPanel>
-                    <TextBlock x:Name="GlanceFpsVal" Text="No runs yet" FontSize="15" FontWeight="SemiBold" Foreground="#F4F7FC" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock x:Name="GlanceFpsSub" Text="Click to open Report" FontSize="12" Foreground="#93A0B6" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
-                  </StackPanel>
-                </Button>
-              </UniformGrid>
-
               <!-- Graphics memory (graphics-memory.ps1, Show-Vram): the words are set there, in the player's language. -->
-              <Border x:Name="VramBox" Background="#121722" BorderBrush="#1F2738" BorderThickness="1" CornerRadius="12" Padding="14,9" Margin="0,0,0,14" Visibility="Collapsed">
+              <Border x:Name="VramBox" Background="Transparent" BorderBrush="#2D2D30" BorderThickness="0" CornerRadius="10" Padding="0,3" Margin="-20,1,-20,7" Visibility="Collapsed">
                 <StackPanel>
                   <Grid>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                     <TextBlock x:Name="VramTitle" Text="" Style="{StaticResource Caps}" VerticalAlignment="Center" Margin="2,0,14,0"/>
                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                      <TextBlock x:Name="VramUse" Text="" FontSize="13.5" FontWeight="SemiBold" Foreground="#F4F7FC" TextWrapping="Wrap"/>
-                      <ProgressBar x:Name="VramBar" Style="{StaticResource PrebuildBar}" Height="6" Minimum="0" Maximum="100" Value="0" Margin="0,5,0,0"/>
+                      <TextBlock x:Name="VramUse" Text="" FontSize="13.5" FontWeight="SemiBold" Foreground="#F7F7F8" TextWrapping="Wrap"/>
+                      <ProgressBar x:Name="VramBar" Style="{StaticResource PrebuildBar}" Height="4" Minimum="0" Maximum="100" Value="0" Margin="0,5,0,0"/>
                     </StackPanel>
                     <Button x:Name="VramShowBtn" Grid.Column="2" Style="{StaticResource GhostBtn}" Content="" Padding="11,6" Margin="14,0,0,0" VerticalAlignment="Center"/>
                   </Grid>
@@ -10543,34 +11647,37 @@ $Xaml = @'
               </Border>
 
               <!-- Mode picker header + compact inline Render Scale selector -->
-              <Grid x:Name="ModeHeaderGrid" Margin="0,0,0,10">
+              <Grid x:Name="ModeHeaderGrid" Margin="-20,7,-20,11">
                 <Grid.ColumnDefinitions><ColumnDefinition x:Name="ModeHdrCol0" Width="*"/><ColumnDefinition x:Name="ModeHdrCol1" Width="Auto"/></Grid.ColumnDefinitions>
-                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                 <StackPanel Grid.Column="0" Grid.Row="0" VerticalAlignment="Center" Margin="0,0,16,0">
-                  <TextBlock Text="Choose a mode" Style="{StaticResource H2}"/>
-                  <TextBlock Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" Text="RTX 50 (12 GB+) uses 4x frame gen automatically; 8 GB cards cap at 2x. Your choice is remembered."/>
+                  <TextBlock x:Name="ModeHeaderTitle" Text="Choose a mode" FontSize="24" TextWrapping="Wrap" FontWeight="Bold" Style="{StaticResource H2}"/>
                 </StackPanel>
-                <Border x:Name="RenderScaleBox" Grid.Column="1" Grid.Row="0" Background="#121722" BorderBrush="#1F2738" BorderThickness="1" CornerRadius="12" Padding="12,8" VerticalAlignment="Center"
+                <TextBlock x:Name="ScaleHeld" Grid.Row="3" Grid.ColumnSpan="2" Text="" TextWrapping="Wrap" FontSize="13" LineHeight="18" Foreground="{StaticResource AccentLightFFCF68}" Margin="0,4,0,0" Visibility="Collapsed"/>
+                <TextBlock x:Name="ModeHint" Grid.Row="2" Grid.ColumnSpan="2" Style="{StaticResource Muted}" FontSize="13" Foreground="#B6B7BF" LineHeight="18" Margin="0,4,0,0" Text="RTX 50 (12 GB+) uses 4x frame gen automatically; 8 GB cards cap at 2x. Your choice is remembered."/>
+                <Border x:Name="RenderScaleBox" Grid.Column="1" Grid.Row="0" Background="Transparent" BorderBrush="#333437" BorderThickness="0" CornerRadius="0" Padding="0,4" VerticalAlignment="Center"
                         ToolTip="High looks sharper and costs about a fifth of the frame rate with ray tracing on.">
-                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                  <WrapPanel VerticalAlignment="Center">
                     <TextBlock Text="RENDER SCALE" Style="{StaticResource Caps}" VerticalAlignment="Center" Margin="2,0,10,0"/>
-                    <UniformGrid x:Name="ScaleGrid" Columns="2" Margin="0,0,-6,0" KeyboardNavigation.DirectionalNavigation="Contained">
+                    <Border CornerRadius="12" BorderBrush="#343438" Background="#1B1B1D" BorderThickness="1" Padding="0" VerticalAlignment="Center">
+                      <UniformGrid x:Name="ScaleGrid" Columns="2" Margin="0" KeyboardNavigation.DirectionalNavigation="Contained">
                       <RadioButton x:Name="ScaleMedium" Style="{StaticResource ScaleChoice}" Tag="medium" AutomationProperties.Name="Render scale: Medium (Recommended), 0.58">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                          <TextBlock Text="Medium 0.58" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                          <Border Style="{StaticResource PillAccent}" Margin="7,0,0,0" VerticalAlignment="Center"><TextBlock Text="REC" Style="{StaticResource PillText}"/></Border>
+                          <TextBlock Text="Medium 0.58" FontSize="13" FontWeight="Bold" VerticalAlignment="Center"/>
+                          <Border Style="{StaticResource PillAccent}" Margin="5,0,0,0" VerticalAlignment="Center"><TextBlock Text="REC" Style="{StaticResource PillText}"/></Border>
                         </StackPanel>
                       </RadioButton>
                       <RadioButton x:Name="ScaleHigh" Style="{StaticResource ScaleChoice}" Tag="high" AutomationProperties.Name="Render scale: High, 0.75">
-                        <TextBlock Text="High 0.75" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <TextBlock Text="High 0.75" FontSize="13" FontWeight="Bold" VerticalAlignment="Center"/>
                       </RadioButton>
-                    </UniformGrid>
-                  </StackPanel>
+                    </UniformGrid></Border>
+                    <TextBlock x:Name="ScaleKept" Text="" FontSize="13" FontWeight="Bold" Foreground="#E5D9BF" VerticalAlignment="Center" Margin="10,0,0,0" Visibility="Collapsed"/>
+                  </WrapPanel>
                 </Border>
               </Grid>
 
               <!-- One-click offer for existing players whose card and screen can do more than their current mode (Update-BetterPicUi). -->
-              <Border x:Name="BetterPicBar" Style="{StaticResource AccentCard}" Margin="0,0,0,12" Padding="14,9" Visibility="Collapsed">
+              <Border x:Name="BetterPicBar" Style="{StaticResource AccentCard}" Margin="-20,2,-20,12" Padding="14,9" Visibility="Collapsed">
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <TextBlock x:Name="BetterPicText" Text="" FontSize="13" Foreground="#E5D9BF" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0"/>
@@ -10582,7 +11689,7 @@ $Xaml = @'
               </Border>
 
               <!-- What the player has set counts before the mode just clicked (Update-ModeConflictUi). -->
-              <Border x:Name="ModeConflictBar" Style="{StaticResource WarnCard}" Margin="0,0,0,12" Padding="14,9" Visibility="Collapsed">
+              <Border x:Name="ModeConflictBar" Style="{StaticResource WarnCard}" Margin="-20,2,-20,12" Padding="14,9" Visibility="Collapsed">
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <TextBlock x:Name="ModeConflictText" Text="" FontSize="13" Foreground="#F5E3BE" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0"/>
@@ -10594,38 +11701,174 @@ $Xaml = @'
               </Border>
 
               <!-- Spacious Mode Cards -->
-              <UniformGrid x:Name="ModeGrid" Columns="2" Margin="0,0,-14,0" KeyboardNavigation.DirectionalNavigation="Contained">
+              <UniformGrid x:Name="ModeGrid" Columns="1" Margin="-23,0,-25,0" KeyboardNavigation.DirectionalNavigation="Contained">
 @@MODECARDS@@
               </UniformGrid>
+
+              <!-- "Did you know?" (Show-Tip): one of the things players ask for though they are there. Last in the column: it moves nothing. -->
+              <Border x:Name="TipCard" Style="{StaticResource Card}" Margin="-20,14,-20,4" Padding="14,11">
+                <StackPanel>
+                  <TextBlock Text="DID YOU KNOW?" Style="{StaticResource Caps}"/>
+                  <TextBlock x:Name="TipTitle" Text="" FontSize="15" FontWeight="SemiBold" Foreground="#F5F7FA" TextWrapping="Wrap" Margin="0,5,0,0"/>
+                  <TextBlock x:Name="TipText" Text="" Style="{StaticResource Muted}" FontSize="13" LineHeight="18" Margin="0,3,0,0"/>
+                  <WrapPanel Margin="0,8,0,-4">
+                    <Button x:Name="TipNextBtn" Style="{StaticResource GhostBtn}" Content="Next tip" Padding="12,5" Margin="0,0,8,4"/>
+                    <Button x:Name="TipShowBtn" Style="{StaticResource GhostBtn}" Content="Show me" Padding="12,5" Margin="0,0,0,4" Visibility="Collapsed"/>
+                  </WrapPanel>
+                </StackPanel>
+              </Border>
             </StackPanel>
            </ScrollViewer>
-           <!-- Pre-play notices above the PLAY bar, in the launcher's warning style (not pop-ups; PLAY stays enabled). -->
-           <StackPanel Grid.Row="3">
-             <Border x:Name="DlssNoticeCard" Style="{StaticResource WarnCard}" Margin="28,6,28,6" Padding="15,10" Visibility="Collapsed">
+           <!-- The right column has its own overflow area so the launch button stays reachable. -->
+           <Grid Grid.Row="2" Grid.Column="1" Margin="0,2,0,5">
+             <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+             <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+               <Grid Margin="0,0,2,0">
+                  <Grid.RowDefinitions>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                  </Grid.RowDefinitions>
+                 <Border CornerRadius="14" VerticalAlignment="Top" Background="{StaticResource PanelInk}" BorderBrush="{StaticResource FieldEdge}" BorderThickness="1" Padding="9,4,9,4" Margin="0,0,0,13">
+                   <Grid>
+                      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                     <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Button x:Name="PlayPcBadgeBtn" FontWeight="Bold" Style="{StaticResource ChipBtn}" HorizontalAlignment="Left" Padding="5,4" FontSize="18" Background="Transparent" BorderBrush="Transparent" ToolTip="Open This PC (hardware readiness, SDKs, game folder, shader cache)">
+                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                               <Ellipse x:Name="PlayPcBadgeDot" Width="9" Height="9" Fill="#7C7E86" VerticalAlignment="Center" Margin="0,0,11,0"/>
+                                               <TextBlock x:Name="PlayPcBadgeText" Text="Reading PC..." VerticalAlignment="Center" Margin="0,1,2,1"/>
+                                             </StackPanel>
+                                           </Button>
+                </Grid>
+                <UniformGrid x:Name="StatusStripGrid" Grid.Row="1" Columns="1" Background="Transparent">
+                                        <Button x:Name="GlanceGpuBtn" Style="{StaticResource GlanceCard}" Margin="1,0,1,0" BorderThickness="0" ToolTip="Graphics card and driver version. Click to open This PC.">
+                                          <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                                            <Path Style="{StaticResource StatusGlyph}" Margin="0,0,11,0" Data="M2,5 H22 V18 H2 Z M6,18 V21 H10 V18 M6,12 H16 M16,9 H17 M19,9 H20" Stroke="#E3E4E8" StrokeThickness="1.5" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="24" Height="24" VerticalAlignment="Center" HorizontalAlignment="Left" IsHitTestVisible="False"/>
+                                            <StackPanel Grid.Column="1" Margin="0,0,5,0">
+                                              <TextBlock Text="CARD + DRIVER" Style="{StaticResource Caps}" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                                              <TextBlock x:Name="GlanceGpuVal" Text="Reading..." FontFamily="Segoe UI Variable Text, Segoe UI" Style="{StaticResource StatusValue}" FontWeight="SemiBold" Foreground="#F7F7F8" TextWrapping="Wrap"/>
+                                              </StackPanel>
+                        <TextBlock x:Name="GlanceGpuSub" Style="{StaticResource StatusDetails}" Text="Checking GPU..." Foreground="#B5B7BF" TextWrapping="Wrap"/>
+                                            <Ellipse x:Name="GlanceGpuDot" Grid.ColumnSpan="2" Grid.Column="1" HorizontalAlignment="Right" Width="7" Height="7" Fill="#7C7E86" VerticalAlignment="Center" Margin="0"/>
+                       </Grid>
+                                        </Button>
+                                        <Button x:Name="GlanceShaderBtn" Style="{StaticResource GlanceCard}" Margin="1,0,1,0" ToolTip="Shader cache readiness for current settings. Click to open This PC / Preload Shaders.">
+                                          <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                                            <Path Style="{StaticResource StatusGlyph}" Margin="0,0,11,0" Data="M1,6 L12,1 L23,6 L12,11 Z M1,11 L12,16 L23,11 M1,16 L12,21 L23,16" Stroke="#E3E4E8" StrokeThickness="1.5" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="24" Height="24" VerticalAlignment="Center" HorizontalAlignment="Left" IsHitTestVisible="False"/>
+                                            <StackPanel Grid.Column="1" Margin="0,0,5,0">
+                                              <TextBlock Text="SHADER CACHE" Style="{StaticResource Caps}" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                                              <TextBlock x:Name="GlanceShaderVal" Text="Checking..." FontFamily="Segoe UI Variable Text, Segoe UI" Style="{StaticResource StatusValue}" FontWeight="SemiBold" Foreground="#F7F7F8" TextWrapping="Wrap"/>
+                                              </StackPanel>
+                        <TextBlock x:Name="GlanceShaderSub" Style="{StaticResource StatusDetails}" Text="Checking pipeline cache..." Foreground="#B5B7BF" TextWrapping="Wrap"/>
+                                            <Ellipse x:Name="GlanceShaderDot" Grid.ColumnSpan="2" Grid.Column="1" HorizontalAlignment="Right" Width="7" Height="7" Fill="#7C7E86" VerticalAlignment="Center" Margin="0"/>
+                       </Grid>
+                                        </Button>
+                                        <Button x:Name="GlanceRamBtn" Style="{StaticResource GlanceCard}" Margin="1,0,1,0" ToolTip="Memory and active RAM profile. Click to open This PC.">
+                                          <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                                            <Path Style="{StaticResource StatusGlyph}" Margin="0,0,11,0" Data="M2,6 H22 V17 H2 Z M5,17 V20 M9,17 V20 M15,17 V20 M19,17 V20 M6,10 V13 M10,10 V13 M14,10 V13 M18,10 V13" Stroke="#E3E4E8" StrokeThickness="1.5" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="24" Height="24" VerticalAlignment="Center" HorizontalAlignment="Left" IsHitTestVisible="False"/>
+                                            <StackPanel Grid.Column="1" Margin="0,0,5,0">
+                                              <TextBlock Text="RAM MODE" Style="{StaticResource Caps}" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                                              <TextBlock x:Name="GlanceRamVal" Text="Reading..." FontFamily="Segoe UI Variable Text, Segoe UI" Style="{StaticResource StatusValue}" FontWeight="SemiBold" Foreground="#F7F7F8" TextWrapping="Wrap"/>
+                                              </StackPanel>
+                        <TextBlock x:Name="GlanceRamSub" Style="{StaticResource StatusDetails}" Text="Checking memory..." Foreground="#B5B7BF" TextWrapping="Wrap"/>
+                                            <Ellipse x:Name="GlanceRamDot" Grid.ColumnSpan="2" Grid.Column="1" HorizontalAlignment="Right" Width="7" Height="7" Fill="#7C7E86" VerticalAlignment="Center" Margin="0"/>
+                       </Grid>
+                                        </Button>
+                                        <Button x:Name="GlanceFpsBtn" Style="{StaticResource GlanceCard}" Margin="1,0,1,0" ToolTip="Median frame rate from the newest run log. Click to open Report.">
+                                          <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                                            <Path Style="{StaticResource StatusGlyph}" Margin="0,0,11,0" Data="M3,20 V15 H5 V20 Z M11,20 V9 H13 V20 Z M19,20 V3 H21 V20 Z" Stroke="#E3E4E8" StrokeThickness="1.5" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="24" Height="24" VerticalAlignment="Center" HorizontalAlignment="Left" IsHitTestVisible="False"/>
+                                            <StackPanel Grid.Column="1" Margin="0,0,5,0">
+                                              <TextBlock Text="LAST RUN FPS" Style="{StaticResource Caps}" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                                              <TextBlock x:Name="GlanceFpsVal" Text="No runs yet" FontFamily="Segoe UI Variable Text, Segoe UI" Style="{StaticResource StatusValue}" FontWeight="SemiBold" Foreground="#F7F7F8" TextWrapping="Wrap"/>
+                                              </StackPanel>
+                        <TextBlock x:Name="GlanceFpsSub" Style="{StaticResource StatusDetails}" Text="Click to open Report" Foreground="#B5B7BF" TextWrapping="Wrap"/>
+                                            <Ellipse x:Name="GlanceFpsDot" Grid.ColumnSpan="2" Grid.Column="1" HorizontalAlignment="Right" Width="7" Height="7" Fill="#7C7E86" VerticalAlignment="Center" Margin="0"/>
+                       </Grid>
+                                        </Button>
+                                      </UniformGrid>
+                    </Grid>
+                  </Border>
+                 <TextBlock x:Name="PlaySummary" Grid.Row="1" VerticalAlignment="Center" FontSize="20" HorizontalAlignment="Left" MaxWidth="445" Margin="4,6,4,5" Text="Mode 3" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFB" TextWrapping="Wrap"/>
+                 <StackPanel Grid.Row="2" Margin="1,0,0,8" VerticalAlignment="Center">
+                                   <TextBlock x:Name="PlayNote" Style="{StaticResource Muted}" FontSize="13" LineHeight="18" Foreground="#B2B4BC" Margin="4,2,4,0" Text="Opens a console window with the game's messages: keep it open while playing. In the game: F1 settings menu, F9 stats panel."/>
+                                     <!-- Whether the next start has the neural network (Show-NeuralNote). -->
+                                   <TextBlock x:Name="NeuralNote" Style="{StaticResource Muted}" FontSize="13" LineHeight="18" Foreground="#B2B4BC" Margin="4,2,4,0" Text="" TextWrapping="Wrap" Visibility="Collapsed"/>
+                                 </StackPanel>
+                </Grid>
+              </ScrollViewer>
+             <StackPanel Grid.Row="1" Margin="0,6,0,0">
+               <Button x:Name="PlayBtn" Margin="0" Style="{StaticResource PlayBtn}" VerticalAlignment="Stretch" ToolTip="Ctrl+Enter" AutomationProperties.Name="Play">
+                                       <StackPanel Orientation="Horizontal">
+                                         <Path Data="M2,2 Q2,0 4,1 L20,10 Q22,11 20,12 L4,21 Q2,22 2,20 Z" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" VerticalAlignment="Center" Margin="0,0,13,0"/>
+                                         <TextBlock Text="PLAY" FontStyle="Italic" FontSize="25" FontWeight="Bold" VerticalAlignment="Center"/>
+                                       </StackPanel>
+                                     </Button>
+               <UniformGrid Rows="1" Margin="1,4,1,0">
+                 <Button x:Name="PlayPrepareBtn" MinWidth="142" Style="{StaticResource Btn}" Background="Transparent" BorderBrush="Transparent" Content="Prepare shaders" Foreground="#E9E9ED" FontSize="15" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Normal" Padding="6,9" Margin="0,0,4,0" VerticalAlignment="Stretch"
+                                               AutomationProperties.Name="Prepare shaders now (optional)"
+                                               ToolTip="Optional: prepare common shaders ahead of time without starting the game so your first session does not stutter. Skip anytime and click PLAY.">
+                                         <Button.ContentTemplate>
+                                           <DataTemplate>
+                                             <Grid VerticalAlignment="Center">
+                                               <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                               <Path Data="M1,6 L12,1 L23,6 L12,11 Z M1,11 L12,16 L23,11 M1,16 L12,21 L23,16" Stretch="Uniform" Width="18" Height="18" Stroke="#F2F1F4" StrokeThickness="1.25" VerticalAlignment="Center" Margin="0,0,6,0" IsHitTestVisible="False"/>
+                                               <TextBlock Grid.Column="1" Text="{Binding}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                             </Grid>
+                                           </DataTemplate>
+                                         </Button.ContentTemplate>
+                                       </Button>
+                 <Button x:Name="PlayReportQuickBtn" MinWidth="76" Content="Report" Background="Transparent" BorderBrush="Transparent" Foreground="#E9E9ED" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Normal" FontSize="15" Padding="6,9" Margin="0" VerticalAlignment="Stretch"
+                                               AutomationProperties.Name="Report"
+                                               ToolTip="Open the Report page to generate a diagnostic report">
+                                         <Button.ContentTemplate>
+                                           <DataTemplate>
+                                             <Grid VerticalAlignment="Center">
+                                               <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                               <Path Data="M5,2 H15 L20,7 V22 H5 Z M15,2 V7 H20 M8,11 H16 M8,15 H16" Stretch="Uniform" Width="18" Height="18" Stroke="#F2F1F4" StrokeThickness="1.25" VerticalAlignment="Center" Margin="0,0,10,0" IsHitTestVisible="False"/>
+                                               <TextBlock Grid.Column="1" Text="{Binding}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                             </Grid>
+                                           </DataTemplate>
+                                         </Button.ContentTemplate>
+                                       </Button>
+               </UniformGrid>
+             </StackPanel>
+           </Grid>
+           <!-- Fixed pre-play notices below the profiles, in the launcher's warning style (not pop-ups; PLAY stays enabled). -->
+           <StackPanel Grid.Row="3" Grid.ColumnSpan="2">
+             <Border x:Name="DlssNoticeCard" Style="{StaticResource WarnCard}" Margin="0,3,0,8" Padding="8,4" Visibility="Collapsed">
                <Grid>
                  <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                  <TextBlock Text="&#xE7BA;" FontFamily="Segoe MDL2 Assets" FontSize="17" Foreground="#F5B94A" VerticalAlignment="Center" Margin="0,1,0,0"/>
-                 <TextBlock x:Name="DlssNoticeText" Grid.Column="1" TextWrapping="Wrap" FontSize="13.5" FontWeight="SemiBold" Foreground="#F5E3BE" VerticalAlignment="Center" Margin="0,0,14,0"/>
-                 <Button x:Name="DlssNoticeGetBtn" Grid.Column="2" Style="{StaticResource AccentBtn}" Content="Get NVIDIA DLSS" Padding="14,6" VerticalAlignment="Center"
+                 <TextBlock x:Name="DlssNoticeText" Grid.Column="1" TextWrapping="Wrap" FontSize="13" LineHeight="16" FontWeight="SemiBold" Foreground="#F5E3BE" VerticalAlignment="Center" Margin="0,1,14,2"/>
+                 <Button x:Name="DlssNoticeGetBtn" MinWidth="124" Margin="0,1,0,2" Grid.Column="2" Style="{StaticResource AccentBtn}" Content="Get NVIDIA DLSS" Padding="8,6" VerticalAlignment="Center"
                          AutomationProperties.Name="Get NVIDIA DLSS"
                          ToolTip="Run Get-NVIDIA-DLSS.cmd to download NVIDIA Streamline and DLSS files (about 120 MB, once)"/>
                </Grid>
              </Border>
-             <!-- Windows 10 NVIDIA driver notice: above the PLAY bar, in the launcher's warning style (not a pop-up). -->
-             <Border x:Name="DriverNoticeCard" Style="{StaticResource WarnCard}" Margin="28,6,28,10" Padding="15,10,15,7" Visibility="Collapsed">
+             <!-- Windows 10 NVIDIA driver notice: below the profiles, in the launcher's warning style (not a pop-up). -->
+             <Border x:Name="DriverNoticeCard" Style="{StaticResource WarnCard}" Margin="0,3,0,8" Padding="8,4,8,1" Visibility="Collapsed">
                <Grid>
                  <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                  <TextBlock Text="&#xE7BA;" FontFamily="Segoe MDL2 Assets" FontSize="17" Foreground="#F5B94A" VerticalAlignment="Top" Margin="0,2,0,0"/>
                  <StackPanel Grid.Column="1">
-                   <TextBlock x:Name="DriverNoticeText" TextWrapping="Wrap" FontSize="13.5" FontWeight="SemiBold" Foreground="#F5E3BE"/>
+                   <TextBlock x:Name="DriverNoticeText" TextWrapping="Wrap" FontSize="13" LineHeight="16" FontWeight="SemiBold" Foreground="#F5E3BE"/>
                    <WrapPanel Margin="0,7,0,0" VerticalAlignment="Center">
-                     <Button x:Name="DriverDownloadBtn" Style="{StaticResource AccentBtn}" Content="Get the NVIDIA driver" Padding="12,4" Margin="0,0,10,3"
+                     <Button x:Name="DriverDownloadBtn" MinWidth="146" Style="{StaticResource AccentBtn}" Content="Get the NVIDIA driver" Padding="7,4" Margin="0,0,6,3"
                              AutomationProperties.Name="Get the NVIDIA driver"
                              ToolTip="Open NVIDIA's official driver download page in your default browser"/>
-                     <Button x:Name="DriverPlayAnywayBtn" Style="{StaticResource GhostBtn}" Content="Play anyway" Padding="10,4" Margin="0,0,14,3" FontSize="12.5"
+                     <Button x:Name="DriverPlayAnywayBtn" Style="{StaticResource GhostBtn}" Content="Play anyway" Padding="6,4" Margin="0,0,8,3" FontSize="13"
                              AutomationProperties.Name="Play anyway"
                              ToolTip="Start the game now without updating your driver"/>
-                     <CheckBox x:Name="DriverSuppressChk" Style="{StaticResource WarnCheckBox}" Content="Do not remind me for this driver version"
+                     <CheckBox x:Name="DriverSuppressChk" FontSize="12.5" Style="{StaticResource WarnCheckBox}" Content="Do not remind me for this driver version"
                                VerticalAlignment="Center" Margin="0,0,0,3"
                                AutomationProperties.Name="Do not remind me for this driver version"/>
                    </WrapPanel>
@@ -10633,87 +11876,64 @@ $Xaml = @'
                </Grid>
              </Border>
            </StackPanel>
-           <!-- The PLAY bar: always in view, below whatever scrolls. -->
-           <Border Grid.Row="4" Margin="28,4,28,18" CornerRadius="16" Background="#121722" BorderBrush="#4A3716" BorderThickness="1" Padding="22,15">
-             <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="24" ShadowDepth="0" Opacity="0.45"/></Border.Effect>
-             <Grid>
-               <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-               <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                 <TextBlock x:Name="PlaySummary" Text="Mode 3" FontSize="16.5" FontWeight="SemiBold" Foreground="#F8FAFC" TextWrapping="Wrap"/>
-                 <TextBlock x:Name="PlayNote" Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" Text="Opens a console window with the game's messages: keep it open while playing. In the game: F1 settings menu, F9 stats panel."/>
-                 <!-- Whether the next start has the neural network (Show-NeuralNote). -->
-                 <TextBlock x:Name="NeuralNote" Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" Text="" TextWrapping="Wrap" Visibility="Collapsed"/>
-               </StackPanel>
-               <Button x:Name="PlayPrepareBtn" Grid.Column="1" Style="{StaticResource GhostBtn}" Content="Prepare shaders" Padding="12,9" Margin="0,0,8,0" VerticalAlignment="Center"
-                       AutomationProperties.Name="Prepare shaders now (optional)"
-                       ToolTip="Optional: prepare common shaders ahead of time without starting the game so your first session does not stutter. Skip anytime and click PLAY."/>
-               <Button x:Name="PlayReportQuickBtn" Grid.Column="2" Content="Report" Padding="14,9" Margin="0,0,12,0" VerticalAlignment="Center"
-                       AutomationProperties.Name="Report"
-                       ToolTip="Open the Report page to generate a diagnostic report"/>
-               <Button x:Name="PlayBtn" Grid.Column="3" Style="{StaticResource PlayBtn}" VerticalAlignment="Center" ToolTip="Ctrl+Enter" AutomationProperties.Name="Play">
-                 <StackPanel Orientation="Horizontal">
-                   <Path Data="M0,0 L15,9 L0,18 Z" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" VerticalAlignment="Center" Margin="0,0,13,0"/>
-                   <TextBlock Text="PLAY" FontSize="23" FontWeight="Bold" VerticalAlignment="Center"/>
-                 </StackPanel>
-               </Button>
-             </Grid>
-           </Border>
           </Grid>
 
           <!-- THIS PC (secondary diagnostics, SDK downloads, game folder, shader preload, Check setup) -->
-          <ScrollViewer x:Name="PageSystem" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="28,20,28,26" Focusable="False">
+          <ScrollViewer x:Name="PageSystem" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="19,20,19,25" Focusable="False" Margin="-50,0">
             <StackPanel>
-              <Grid Margin="0,0,0,16">
+              <Border BorderBrush="#25FFFFFF" BorderThickness="0" Padding="0" Margin="0,0,0,26">
+                <Grid>
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                 <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
-                  <TextBlock Text="This PC" Style="{StaticResource H1}"/>
-                  <TextBlock Text="Hardware readiness, game folder, SDK downloads, and shader cache. Press F5 to read again." Style="{StaticResource Muted}" FontSize="13" Margin="0,3,0,0"/>
+                  <TextBlock Text="This PC" Style="{StaticResource H1}" FontSize="46" FontFamily="Segoe UI Variable Display, Segoe UI" FontStyle="Normal" FontWeight="Bold" Foreground="#FAFAFA" Margin="-1,0,0,0" TextWrapping="Wrap"/>
+                  <TextBlock Text="Hardware readiness, game folder, SDK downloads, and shader cache. Press F5 to read again." Style="{StaticResource Muted}" FontSize="14" Margin="0,4,0,0" LineHeight="21" Foreground="#BCBCBE" FontFamily="Segoe UI Variable Text, Segoe UI" MaxWidth="940" HorizontalAlignment="Left"/>
                 </StackPanel>
                 <WrapPanel Grid.Column="1" VerticalAlignment="Center">
-                  <Button x:Name="CheckBtn" Content="Check setup" Padding="14,7" Margin="0,0,8,0" ToolTip="PLAY_FRAMEGEN.cmd check: paths and what is ready, without starting the game"/>
-                  <Button x:Name="SysRefreshBtn" Content="Refresh (F5)" Padding="14,7" ToolTip="Re-scan hardware, game folder, SDK files, and shader cache"/>
+                  <Button x:Name="CheckBtn" Content="Check setup" Padding="15,9" Margin="0,0,8,0" ToolTip="PLAY_FRAMEGEN.cmd check: paths and what is ready, without starting the game"/>
+                  <Button x:Name="SysRefreshBtn" Content="Refresh (F5)" Padding="15,9" ToolTip="Re-scan hardware, game folder, SDK files, and shader cache"/>
                 </WrapPanel>
               </Grid>
+              </Border>
               <Grid x:Name="SysPageGrid">
                 <Grid.ColumnDefinitions><ColumnDefinition x:Name="SysPageCol0" Width="1.15*"/><ColumnDefinition x:Name="SysPageCol1" Width="*"/></Grid.ColumnDefinitions>
                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                 <StackPanel x:Name="SysColumn" Grid.Column="0" Margin="0,0,20,0">
-                  <Border Style="{StaticResource Card}" Padding="20,18,20,6">
+                  <Border Style="{StaticResource Card}" Padding="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0" CornerRadius="0">
                     <StackPanel>
 @@SYSROWS@@
                     </StackPanel>
                   </Border>
                 </StackPanel>
                 <StackPanel x:Name="SysSideColumn" Grid.Column="1">
-                  <Border x:Name="ShaderCard" Style="{StaticResource Card}" Margin="0,0,0,16" Padding="18,15">
+                  <Border x:Name="ShaderCard" Style="{StaticResource Card}" Margin="0,0,0,14" Padding="16,13" Background="#181A1F" BorderBrush="#25FFFFFF" BorderThickness="1" CornerRadius="3">
                     <Grid>
                       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                       <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
                         <WrapPanel VerticalAlignment="Center">
-                          <Ellipse x:Name="ShaderDot" Width="10" Height="10" Fill="#4A5266" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                          <Ellipse x:Name="ShaderDot" Width="10" Height="10" Fill="#7C7E86" VerticalAlignment="Center" Margin="0,0,8,0"/>
                           <TextBlock Text="SHADER CACHE" Style="{StaticResource Caps}" VerticalAlignment="Center"/>
-                          <Border x:Name="ShaderPill" Style="{StaticResource Pill}" Margin="10,0,0,0" VerticalAlignment="Center">
+                          <Border x:Name="ShaderPill" Style="{StaticResource Pill}" Margin="10,0,0,0" VerticalAlignment="Center" CornerRadius="3">
                             <TextBlock x:Name="ShaderPillText" Text="CHECKING" Style="{StaticResource PillText}"/>
                           </Border>
-                          <Border x:Name="ShaderHashPill" Style="{StaticResource Pill}" Margin="6,0,0,0" VerticalAlignment="Center" Visibility="Collapsed">
+                          <Border x:Name="ShaderHashPill" Style="{StaticResource Pill}" Margin="6,0,0,0" VerticalAlignment="Center" Visibility="Collapsed" CornerRadius="3">
                             <TextBlock x:Name="ShaderHashText" Text="" FontFamily="Consolas" FontSize="11" FontWeight="Bold"/>
                           </Border>
                         </WrapPanel>
-                        <TextBlock x:Name="ShaderTitle" Text="Checking shader cache..." FontSize="14.5" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,6,0,0"/>
-                        <TextBlock x:Name="ShaderDetail" Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,3,0,0" Visibility="Collapsed"/>
+                        <TextBlock x:Name="ShaderTitle" Text="Checking shader cache..." FontSize="17" FontWeight="Bold" TextWrapping="Wrap" Margin="0,9,0,0" Foreground="#FAFAFA"/>
+                        <TextBlock x:Name="ShaderDetail" Style="{StaticResource Muted}" FontSize="14" TextWrapping="Wrap" Margin="0,5,0,0" Visibility="Collapsed" Foreground="#BCBCBE"/>
                       </StackPanel>
-                      <Button x:Name="PreloadBtn" Grid.Column="1" Content="Prepare shaders now" Padding="14,8" VerticalAlignment="Center"
+                      <Button x:Name="PreloadBtn" Grid.Column="1" Content="Prepare shaders now" Padding="12,9" VerticalAlignment="Center"
                               AutomationProperties.Name="Prepare shaders now"
                               ToolTip="Optional: prepare common shaders ahead of time from your game files without starting the game (same as PREPARE-SHADERS.cmd)"/>
                     </Grid>
                   </Border>
-                  <Border x:Name="RecBox" Style="{StaticResource AccentCard}" Margin="0,0,0,14">
+                  <Border x:Name="RecBox" Style="{StaticResource AccentCard}" Margin="0,0,0,20" BorderThickness="0,0,0,1" BorderBrush="#25FFFFFF" CornerRadius="0" Padding="0,17,0,24" Background="Transparent">
                     <Grid>
                       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                       <StackPanel>
-                        <TextBlock Text="RECOMMENDED FOR THIS PC" Style="{StaticResource Caps}" Foreground="#FBBF24"/>
-                        <TextBlock x:Name="RecTitle" Text="Reading this PC..." FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                        <TextBlock x:Name="RecWhy" Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,0"/>
+                        <TextBlock Text="RECOMMENDED FOR THIS PC" Style="{StaticResource Caps}" Foreground="{StaticResource AccentPrimaryFFBF32}" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="RecTitle" Text="Reading this PC..." FontSize="21" FontWeight="Bold" TextWrapping="Wrap" Margin="0,7,0,0" Foreground="#FAFAFA" FontFamily="Segoe UI Variable Text, Segoe UI"/>
+                        <TextBlock x:Name="RecWhy" Style="{StaticResource Muted}" FontSize="14" Margin="0,6,0,0" LineHeight="21"/>
                       </StackPanel>
                       <Button x:Name="RecUse" Grid.Column="1" Style="{StaticResource AccentBtn}" Content="Use it" VerticalAlignment="Center" Margin="12,0,0,0" IsEnabled="False"/>
                     </Grid>
@@ -10721,7 +11941,7 @@ $Xaml = @'
                   <ItemsControl x:Name="CheckList" Margin="0,0,0,0">
                     <ItemsControl.ItemTemplate>
                       <DataTemplate>
-                        <Border Style="{StaticResource WarnCard}" Margin="0,0,0,8">
+                        <Border Style="{StaticResource WarnCard}" Margin="0,0,0,8" CornerRadius="3">
                           <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                             <TextBlock Text="&#xE7BA;" FontFamily="Segoe MDL2 Assets" Foreground="#F5B94A" Margin="0,2,0,0"/>
                             <TextBlock Grid.Column="1" Text="{Binding}" TextWrapping="Wrap" FontSize="13" Foreground="#F1DDB8"/></Grid>
@@ -10735,118 +11955,140 @@ $Xaml = @'
           </ScrollViewer>
 
           <!-- SAVES -->
-          <ScrollViewer x:Name="PageSaves" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,26" Focusable="False">
+          <ScrollViewer x:Name="PageSaves" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="19,20,19,25" Focusable="False" Margin="-50,0">
             <StackPanel>
-              <TextBlock Text="Saves" Style="{StaticResource H1}"/>
-              <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,16" Text="Import Xbox game saves from another install folder or an exported .zip archive. Existing saves are backed up automatically into save-backups before replacing, foreign XUID folders are remapped automatically, and your game settings (SettingsProfileSettings) are preserved."/>
-              <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+              <Border BorderBrush="#25FFFFFF" BorderThickness="0" Padding="0" Margin="0,0,0,26">
+                <Grid>
+                  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                  <TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Margin="-1,0,0,0" Text="Saves" Style="{StaticResource H1}" FontSize="46" FontFamily="Segoe UI Variable Display, Segoe UI" FontStyle="Normal" FontWeight="Bold" Foreground="#FAFAFA"/>
+                  <TextBlock VerticalAlignment="Center" LineHeight="21" FontSize="14" Style="{StaticResource Muted}" Text="Import Xbox game saves from another install folder or an exported .zip archive. Existing saves are backed up automatically into save-backups before replacing, foreign XUID folders are remapped automatically, and your game settings (SettingsProfileSettings) are preserved." Grid.Row="1" Foreground="#BCBCBE" Margin="0,4,0,0" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI" MaxWidth="940" HorizontalAlignment="Left"/>
+                </Grid>
+              </Border>
+              <Border Style="{StaticResource Card}" Margin="0,0,0,23" Padding="0" BorderThickness="0" Background="Transparent" CornerRadius="0" BorderBrush="#25FFFFFF">
                 <StackPanel>
-                  <TextBlock Text="Save locations" Style="{StaticResource H2}"/>
-                  <TextBlock Text="SAVE FOLDER" Style="{StaticResource Caps}" Margin="0,12,0,4"/>
-                  <Grid>
+                  <TextBlock Text="Save locations" Style="{StaticResource H2}" FontSize="22" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap"/>
+                  <Grid Margin="0,12,0,0">
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBox x:Name="SavesPathText" Tag="readonly" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center"/>
-                    <Button x:Name="SavesOpenBtn" Grid.Column="1" Content="Open Save Folder" Margin="10,0,0,0"/>
+                    <TextBlock Text="SAVE FOLDER" Style="{StaticResource Caps}" Margin="0" Foreground="#DADADB" FontSize="12" VerticalAlignment="Center" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold"/>
+                    <TextBox x:Name="SavesPathText" Tag="readonly" FontFamily="Consolas" FontSize="14" Padding="12,7" VerticalContentAlignment="Center" Grid.Row="1" Grid.ColumnSpan="2" Background="#111112" BorderBrush="#25FFFFFF" Margin="0,5,0,0"/>
+                    <Button x:Name="SavesOpenBtn" Grid.Column="1" Content="Open Save Folder" Margin="8,0,0,0" Padding="12,6" FontSize="13.5" MinWidth="178"/>
                   </Grid>
-                  <TextBlock Text="BACKUPS FOLDER" Style="{StaticResource Caps}" Margin="0,12,0,4"/>
-                  <Grid>
+                  <Grid Margin="0,12,0,0">
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBox x:Name="BackupsPathText" Tag="readonly" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center"/>
-                    <Button x:Name="BackupsOpenBtn" Grid.Column="1" Content="Open Backups Folder" Margin="10,0,0,0"/>
+                    <TextBlock Text="BACKUPS FOLDER" Style="{StaticResource Caps}" Margin="0" Foreground="#DADADB" FontSize="12" VerticalAlignment="Center" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold"/>
+                    <TextBox x:Name="BackupsPathText" Tag="readonly" FontFamily="Consolas" FontSize="14" Padding="12,7" VerticalContentAlignment="Center" Grid.Row="1" Grid.ColumnSpan="2" Background="#111112" BorderBrush="#25FFFFFF" Margin="0,5,0,0"/>
+                    <Button x:Name="BackupsOpenBtn" Grid.Column="1" Content="Open Backups Folder" Margin="8,0,0,0" Padding="12,6" FontSize="13.5" MinWidth="178"/>
                   </Grid>
-                  <TextBlock x:Name="SavesInfoText" Style="{StaticResource Muted}" FontSize="13" Margin="2,10,0,0" Text="Checking save folder..."/>
+                  <TextBlock x:Name="SavesInfoText" Style="{StaticResource Muted}" FontSize="14" Margin="0,12,0,0" Text="Checking save folder..." Foreground="#BCBCBE"/>
+                  <!-- Which engine has which saves (Update-EngineSavesUi). Not shown without the second engine. -->
+                  <Border x:Name="SavesEnginesBox" Visibility="Collapsed" Margin="0,16,0,0" Padding="16,13" CornerRadius="6" Background="#111112" BorderBrush="#292A2B" BorderThickness="1">
+                    <StackPanel>
+                      <TextBlock x:Name="SavesEnginesText" Style="{StaticResource Muted}" FontSize="14" LineHeight="20" Foreground="#CFD1D8" TextWrapping="Wrap"/>
+                      <Button x:Name="SavesToNativeBtn" Style="{StaticResource Btn}" Content="" Padding="14,8" Margin="0,12,0,0" HorizontalAlignment="Left" Visibility="Collapsed"/>
+                    </StackPanel>
+                  </Border>
                 </StackPanel>
               </Border>
-              <Border Style="{StaticResource Card}">
-                <StackPanel>
-                  <TextBlock Text="Import a save" Style="{StaticResource H2}"/>
-                  <TextBlock Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,12" Text="Pick an install folder (or its data, 7952987A, saves, XUID, SCID, or containers folder) or a .zip archive exported by the F1 menu. Close the game before importing."/>
-                  <WrapPanel Margin="0,0,0,10">
-                    <Button x:Name="SavesImportFolderBtn" Style="{StaticResource AccentBtn}" Content="Import Save Folder" Margin="0,0,10,6" AutomationProperties.Name="Import Save Folder" ToolTip="Select a save folder and run victory.exe import-save"/>
-                    <Button x:Name="SavesImportZipBtn" Style="{StaticResource AccentBtn}" Content="Import Save Zip" Margin="0,0,10,6" AutomationProperties.Name="Import Save Zip" ToolTip="Select a .zip save archive and run victory.exe import-save"/>
+              <Border Style="{StaticResource Card}" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,1,0,0" CornerRadius="0" Padding="0,20,0,0">
+                <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="46*"/><ColumnDefinition Width="54*"/></Grid.ColumnDefinitions><StackPanel Margin="0,0,24,0">
+                  <TextBlock Text="Import a save" Style="{StaticResource H2}" FontSize="22" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap"/>
+                  <TextBlock Style="{StaticResource Muted}" FontSize="14" Margin="0,7,0,18" Text="Pick an install folder (or its data, 7952987A, saves, XUID, SCID, or containers folder) or a .zip archive exported by the F1 menu. Close the game before importing." LineHeight="21" Foreground="#BCBCBE"/>
+                  <WrapPanel Margin="0">
+                    <Button x:Name="SavesImportFolderBtn" Style="{StaticResource AccentBtn}" Content="Import Save Folder" Margin="0,0,8,7" AutomationProperties.Name="Import Save Folder" ToolTip="Select a save folder and run victory.exe import-save" Padding="16,10" MinWidth="182"/>
+                    <Button x:Name="SavesImportZipBtn" Style="{StaticResource Btn}" Content="Import Save Zip" Margin="0,0,8,7" AutomationProperties.Name="Import Save Zip" ToolTip="Select a .zip save archive and run victory.exe import-save" Padding="16,10" MinWidth="182"/>
                   </WrapPanel>
-                  <TextBlock x:Name="SavesStatus" Style="{StaticResource Muted}" FontSize="13" Margin="2,2,0,8" Text="Ready to import."/>
-                  <TextBox x:Name="SavesOutput" Tag="readonly" FontFamily="Consolas" FontSize="12.5" TextWrapping="Wrap" AcceptsReturn="True" MinHeight="110" MaxHeight="260" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Padding="10,8" AutomationProperties.Name="Save import output"/>
-                </StackPanel>
+                  </StackPanel><StackPanel Grid.Column="1" Margin="4,7,0,0">
+                  <TextBlock x:Name="SavesStatus" Style="{StaticResource Muted}" FontSize="14" Margin="0,0,0,11" Text="Ready to import." Foreground="#CFD1D8"/>
+                  <TextBox x:Name="SavesOutput" Tag="readonly" FontFamily="Consolas" FontSize="13.5" TextWrapping="Wrap" AcceptsReturn="True" MinHeight="125" MaxHeight="260" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Padding="16,13" AutomationProperties.Name="Save import output" BorderBrush="#292A2B" Background="#111112"/>
+                </StackPanel></Grid>
               </Border>
             </StackPanel>
           </ScrollViewer>
 
           <!-- MODS -->
-          <ScrollViewer x:Name="PageMods" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,26" Focusable="False">
+          <ScrollViewer x:Name="PageMods" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="19,20,19,25" Focusable="False" Margin="-50,0">
             <StackPanel>
-              <TextBlock Text="Mods" Style="{StaticResource H1}"/>
-              <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,16" Text="Native .dll and .asi mods are supported. Mods are other people's programs that run inside the game, so install only what you trust and use them in story mode, offline. If something breaks or crashes, switch mods off first and try again."/>
-
-              <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+              <Border BorderBrush="#25FFFFFF" BorderThickness="0" Padding="0" Margin="0,0,0,26">
                 <Grid>
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
-                    <TextBlock Text="Load mods" Style="{StaticResource H2}"/>
-                    <TextBlock x:Name="ModsMasterSub" Style="{StaticResource Muted}" FontSize="13" Margin="0,3,0,0" Text="On by default. Switch off to start the game without loading any mods (sets XIAOHU_NO_MODS=1 in victory-settings.txt)."/>
-                  </StackPanel>
-                  <ToggleButton x:Name="ModsLoadToggle" Grid.Column="1" Style="{StaticResource F1Toggle}" Content="On" IsChecked="True" VerticalAlignment="Center" AutomationProperties.Name="Load mods"/>
+                  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                  <TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Margin="-1,0,0,0" Text="Mods" Style="{StaticResource H1}" FontSize="46" FontFamily="Segoe UI Variable Display, Segoe UI" FontStyle="Normal" FontWeight="Bold" Foreground="#FAFAFA"/>
+                  <TextBlock VerticalAlignment="Center" LineHeight="21" FontSize="14" Style="{StaticResource Muted}" Text="Native .dll and .asi mods are supported. Mods are other people's programs that run inside the game, so install only what you trust and use them in story mode, offline. If something breaks or crashes, switch mods off first and try again." Grid.Row="1" Foreground="#BCBCBE" Margin="0,4,0,0" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI" MaxWidth="940" HorizontalAlignment="Left"/>
                 </Grid>
               </Border>
 
-              <Border x:Name="ModsDisabledBanner" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,0,0,14">
-                <TextBlock TextWrapping="Wrap" Foreground="#F1DDB8" FontSize="13" Text="Mods are currently switched off (XIAOHU_NO_MODS=1). No mods will load when you start the game until you switch Load mods back on."/>
-              </Border>
-
-              <Border x:Name="CameraSuiteBox" Style="{StaticResource Card}" Margin="0,0,0,14">
-                <StackPanel>
+              <Border Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0" CornerRadius="0" Padding="0" Margin="0,0,0,23"><StackPanel>
+                <Border Style="{StaticResource Card}" Margin="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,0,0,1" CornerRadius="0" Padding="0,0,0,21">
                   <Grid>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                     <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
-                      <TextBlock Text="Camera suite (experimental)" Style="{StaticResource H2}"/>
-                      <TextBlock Style="{StaticResource Muted}" FontSize="13" Margin="0,3,0,0" Text="Films what you play as a real scene: play it back, fly a free camera through it, set camera moves, direct actors and save it as a video. In the game F2 opens it and F4 starts and stops a recording. Story mode only, game version 1.0.2.1."/>
+                      <TextBlock Text="Load mods" Style="{StaticResource H2}" FontSize="22" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap"/>
+                      <TextBlock x:Name="ModsMasterSub" Style="{StaticResource Muted}" FontSize="14" Margin="0,5,0,0" Text="On by default. Switch off to start the game without loading any mods (sets XIAOHU_NO_MODS=1 in victory-settings.txt)." LineHeight="21" Foreground="#BCBCBE" MaxWidth="820" HorizontalAlignment="Left"/>
                     </StackPanel>
-                    <ToggleButton x:Name="CameraSuiteToggle" Grid.Column="1" Style="{StaticResource F1Toggle}" Content="Off" IsChecked="False" VerticalAlignment="Center" AutomationProperties.Name="Camera suite"/>
+                    <ToggleButton x:Name="ModsLoadToggle" Grid.Column="1" Style="{StaticResource F1Toggle}" Content="On" IsChecked="True" VerticalAlignment="Center" AutomationProperties.Name="Load mods"/>
                   </Grid>
-                  <TextBlock x:Name="CameraSuiteState" Style="{StaticResource Muted}" FontSize="13" Margin="0,8,0,0" TextWrapping="Wrap"/>
-                  <TextBlock x:Name="CameraSuiteNews" Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
-                  <WrapPanel x:Name="CameraSuiteActions" Margin="0,10,0,0">
-                    <Button x:Name="CameraSuiteUpdate" Content="Update" Margin="0,0,10,6" Visibility="Collapsed" ToolTip="Fetches the signed package from the camera suite's own releases, checks it and puts it in place. FFmpeg, settings and recordings stay"/>
-                    <Button x:Name="CameraSuiteGet" Content="Get FFmpeg (105 MB)" Margin="0,0,10,6" ToolTip="Run Get-FFmpeg.cmd: fetches FFmpeg from its publisher (once). The camera suite records and saves video with it"/>
-                    <Button x:Name="CameraSuiteTakes" Content="Open recordings" Margin="0,0,10,6"/>
-                    <Button x:Name="CameraSuiteFilms" Content="Open my videos" Margin="0,0,10,6" ToolTip="The folder GTA VI in your Videos, where saved videos go"/>
-                    <Button x:Name="CameraSuiteRemove" Style="{StaticResource DangerBtn}" Content="Remove" Margin="0,0,10,6" AutomationProperties.Name="Remove the camera suite" ToolTip="Deletes the folder camera-suite with FFmpeg and takes its line out of victory-settings.txt. Your recordings stay"/>
-                  </WrapPanel>
-                </StackPanel>
-              </Border>
+                </Border>
 
-              <Border x:Name="ModsFailBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,0,0,14">
+                <Border x:Name="ModsDisabledBanner" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,8,0,8" CornerRadius="3">
+                  <TextBlock TextWrapping="Wrap" Foreground="#F1DDB8" FontSize="13" Text="Mods are currently switched off (XIAOHU_NO_MODS=1). No mods will load when you start the game until you switch Load mods back on."/>
+                </Border>
+
+                <Border x:Name="CameraSuiteBox" Style="{StaticResource Card}" Margin="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,0,0,1" CornerRadius="0" Padding="0,21,0,15">
+                  <StackPanel>
+                    <Grid>
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
+                        <TextBlock Text="Camera suite (experimental)" Style="{StaticResource H2}" FontSize="22" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap"/>
+                        <TextBlock Style="{StaticResource Muted}" FontSize="14" Margin="0,5,0,0" Text="Films what you play as a real scene: play it back, fly a free camera through it, set camera moves, direct actors and save it as a video. In the game F2 opens it and F4 starts and stops a recording. Story mode only, game version 1.0.2.1." LineHeight="21" Foreground="#BCBCBE" MaxWidth="820" HorizontalAlignment="Left"/>
+                      </StackPanel>
+                      <ToggleButton x:Name="CameraSuiteToggle" Grid.Column="1" Style="{StaticResource F1Toggle}" Content="Off" IsChecked="False" VerticalAlignment="Center" AutomationProperties.Name="Camera suite"/>
+                    </Grid>
+                    <TextBlock x:Name="CameraSuiteState" Style="{StaticResource Muted}" FontSize="14" Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#D9D9DA"/>
+                    <TextBlock x:Name="CameraSuiteNews" Style="{StaticResource Muted}" FontSize="14" Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
+                    <WrapPanel x:Name="CameraSuiteActions" Margin="0,13,0,0">
+                      <Button x:Name="CameraSuiteUpdate" Content="Update" Margin="0,0,10,6" Visibility="Collapsed" ToolTip="Fetches the signed package from the camera suite's own releases, checks it and puts it in place. FFmpeg, settings and recordings stay"/>
+                      <Button x:Name="CameraSuiteGet" Content="Get FFmpeg (105 MB)" Margin="0,0,10,6" ToolTip="Run Get-FFmpeg.cmd: fetches FFmpeg from its publisher (once). The camera suite records and saves video with it"/>
+                      <Button x:Name="CameraSuiteTakes" Content="Open recordings" Margin="0,0,10,6"/>
+                      <Button x:Name="CameraSuiteFilms" Content="Open my videos" Margin="0,0,10,6" ToolTip="The folder GTA VI in your Videos, where saved videos go"/>
+                      <Button x:Name="CameraSuiteRemove" Style="{StaticResource DangerBtn}" Content="Remove" Margin="0,0,10,6" AutomationProperties.Name="Remove the camera suite" ToolTip="Deletes the folder camera-suite with FFmpeg and takes its line out of victory-settings.txt. Your recordings stay"/>
+                    </WrapPanel>
+                  </StackPanel>
+                </Border>
+              </StackPanel></Border>
+
+              <Border x:Name="ModsFailBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,0,0,14" CornerRadius="3">
                 <StackPanel>
                   <TextBlock x:Name="ModsFailTitle" FontWeight="SemiBold" Foreground="#F5C96B" FontSize="14" Text="Last run: mod failed to load"/>
                   <StackPanel x:Name="ModsFailHost" Margin="0,6,0,0"/>
                 </StackPanel>
               </Border>
 
-              <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+              <Border Style="{StaticResource Card}" Margin="0,0,0,16" Background="Transparent" BorderThickness="0" CornerRadius="0" Padding="0">
                 <StackPanel>
-                  <TextBlock Text="MODS FOLDER" Style="{StaticResource Caps}" Margin="0,0,0,6"/>
+                  <TextBlock Text="MODS FOLDER" Style="{StaticResource Caps}" Margin="0,0,0,8" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#DADADB" FontSize="12.5"/>
                   <Grid>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBox x:Name="ModsPathText" Tag="readonly" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center" AutomationProperties.Name="Mods folder path"/>
-                    <Button x:Name="ModsOpenFolderBtn" Grid.Column="1" Content="Open mods folder" Margin="10,0,0,0"/>
+                    <TextBox x:Name="ModsPathText" Tag="readonly" FontFamily="Consolas" FontSize="14" Padding="12,8" VerticalContentAlignment="Center" AutomationProperties.Name="Mods folder path" Background="#111112" BorderBrush="#252526"/>
+                    <Button x:Name="ModsOpenFolderBtn" Grid.Column="1" Content="Open mods folder" Margin="10,0,0,0" Padding="14,9"/>
                   </Grid>
-                  <WrapPanel Margin="0,12,0,0">
-                    <Button x:Name="ModsAddBtn" Style="{StaticResource AccentBtn}" Content="Add a mod..." Margin="0,0,10,6" AutomationProperties.Name="Add a mod" ToolTip="Install a .dll, .asi, or .zip mod into the mods folder"/>
-                    <Button x:Name="ModsRefreshBtn" Content="Refresh" Margin="0,0,10,6"/>
+                  <WrapPanel Margin="0,14,0,0">
+                    <Button x:Name="ModsAddBtn" Style="{StaticResource AccentBtn}" Content="Add a mod..." Margin="0,0,10,6" AutomationProperties.Name="Add a mod" ToolTip="Install a .dll, .asi, or .zip mod into the mods folder" Padding="16,9"/>
+                    <Button x:Name="ModsRefreshBtn" Content="Refresh" Margin="0,0,10,6" Padding="16,9"/>
                   </WrapPanel>
                   <TextBlock x:Name="ModsActionStatus" Style="{StaticResource Muted}" FontSize="13" Margin="2,4,0,0" Visibility="Collapsed"/>
                 </StackPanel>
               </Border>
 
-              <Border Style="{StaticResource Card}">
+              <Border Style="{StaticResource Card}" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,1,0,0" CornerRadius="0" Padding="0,23,0,0">
                 <StackPanel>
                   <Grid Margin="0,0,0,8">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBlock Text="Installed mods" Style="{StaticResource H2}" VerticalAlignment="Center"/>
-                    <TextBlock x:Name="ModsCountText" Grid.Column="1" Style="{StaticResource Muted}" FontSize="13" VerticalAlignment="Center" Text="0 mods"/>
+                    <TextBlock Text="Installed mods" Style="{StaticResource H2}" VerticalAlignment="Center" FontSize="22" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="ModsCountText" Grid.Column="1" Style="{StaticResource Muted}" FontSize="15" VerticalAlignment="Center" Text="0 mods" Foreground="{StaticResource AccentPrimaryFFBE22}" FontWeight="SemiBold"/>
                   </Grid>
-                  <TextBlock Style="{StaticResource Muted}" FontSize="12.5" Margin="0,0,0,10" Text="Shows top-level .dll and .asi files found across all mod folders in load order. Switching a mod off renames it to .off; Remove moves the file to removed-(date)."/>
-                  <TextBlock x:Name="ModsEmptyText" Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,4" Text="No mods found yet. Click Add a mod... to install a .dll, .asi, or .zip file, or open the mods folder." Visibility="Collapsed"/>
+                  <TextBlock Style="{StaticResource Muted}" FontSize="14" Margin="0,0,0,10" Text="Shows top-level .dll and .asi files found across all mod folders in load order. Switching a mod off renames it to .off; Remove moves the file to removed-(date)." LineHeight="21" Foreground="#BCBCBE" MaxWidth="820" HorizontalAlignment="Left"/>
+                  <TextBlock x:Name="ModsEmptyText" Style="{StaticResource Muted}" FontSize="14" Margin="0,6,0,4" Text="No mods found yet. Click Add a mod... to install a .dll, .asi, or .zip file, or open the mods folder." Visibility="Collapsed" LineHeight="21" MaxWidth="820" HorizontalAlignment="Left"/>
                   <StackPanel x:Name="ModsListHost"/>
                 </StackPanel>
               </Border>
@@ -10854,111 +12096,140 @@ $Xaml = @'
           </ScrollViewer>
 
           <!-- TROPHIES: filled by launcher-trophies.ps1 -->
-          <ScrollViewer x:Name="PageTrophies" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,26" Focusable="False">
+          <ScrollViewer x:Name="PageTrophies" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="19,20,19,25" Focusable="False" Margin="-50,0">
             <StackPanel x:Name="TrophiesHost"/>
           </ScrollViewer>
 
           <!-- SETTINGS -->
           <!-- Filled from the Controller page of victory.exe's settings-schema (Show-PadPage). -->
-          <ScrollViewer x:Name="PageController" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,26" Focusable="False">
+          <ScrollViewer x:Name="PageController" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="19,20,19,25" Focusable="False" Margin="-50,0">
             <StackPanel>
-              <TextBlock x:Name="PadTitle" Text="Controller" Style="{StaticResource H1}"/>
-              <TextBlock x:Name="PadAbout" Style="{StaticResource Muted}" Margin="0,3,0,14" Text="Sticks, vibration, PlayStation controllers and what each button does."/>
-              <Border x:Name="PadUnavailableBox" Style="{StaticResource WarnCard}" Margin="0,0,0,14">
+              <Border BorderBrush="#25FFFFFF" BorderThickness="0" Padding="0" Margin="0,0,0,26">
+                <Grid>
+                  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                  <TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Margin="-1,0,0,0" x:Name="PadTitle" Text="Controller" Style="{StaticResource H1}" FontSize="46" FontFamily="Segoe UI Variable Display, Segoe UI" FontStyle="Normal" FontWeight="Bold" Foreground="#FAFAFA"/>
+                  <TextBlock VerticalAlignment="Center" LineHeight="21" FontSize="14" x:Name="PadAbout" Style="{StaticResource Muted}" Text="Sticks, vibration, PlayStation controllers and what each button does." Grid.Row="1" Foreground="#BCBCBE" Margin="0,4,0,0" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI" MaxWidth="940" HorizontalAlignment="Left"/>
+                </Grid>
+              </Border>
+              <Border x:Name="PadUnavailableBox" Style="{StaticResource WarnCard}" Margin="0,0,0,14" CornerRadius="3">
                 <TextBlock x:Name="PadUnavailableText" TextWrapping="Wrap" Foreground="#F1DDB8" FontSize="13" Text="The controller settings are read from victory.exe, which has not answered yet."/>
               </Border>
               <StackPanel x:Name="PadSectionsHost"/>
               <TextBlock x:Name="PadStatus" Style="{StaticResource Muted}" FontSize="12.5" Margin="4,2,0,0"/>
             </StackPanel>
           </ScrollViewer>
-          <ScrollViewer x:Name="PageSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,26" Focusable="False">
+          <ScrollViewer x:Name="PageSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="19,20,19,25" Focusable="False" Margin="-50,0">
             <StackPanel>
-              <TextBlock Text="Settings" Style="{StaticResource H1}"/>
-              <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,14" Text="Mirrors the in-game F1 settings menu (loaded from victory.exe). Reads and writes victory-settings.txt so changes in either place show in the other; custom switches and comments are kept."/>
-              <Border Style="{StaticResource Card}" Padding="14,12">
+              <Border BorderBrush="#25FFFFFF" BorderThickness="0" Padding="0" Margin="0,0,0,26">
                 <Grid>
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <TextBlock Text="FILE" Style="{StaticResource Caps}" VerticalAlignment="Center" Margin="2,0,12,0"/>
-                  <TextBox x:Name="SetPath" Grid.Column="1" Tag="readonly" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center"/>
-                  <Button x:Name="SetOpenFolder" Grid.Column="2" Content="Show in folder" Margin="10,0,0,0"/>
-                  <Button x:Name="SetReload" Grid.Column="3" Content="Reload" Margin="8,0,0,0"/>
+                  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                  <TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Margin="-1,0,0,0" Text="Settings" Style="{StaticResource H1}" FontSize="46" FontFamily="Segoe UI Variable Display, Segoe UI" FontStyle="Normal" FontWeight="Bold" Foreground="#FAFAFA"/>
+                  <TextBlock VerticalAlignment="Center" LineHeight="21" FontSize="14" Style="{StaticResource Muted}" Text="Mirrors the in-game F1 settings menu (loaded from victory.exe). Reads and writes victory-settings.txt so changes in either place show in the other; custom switches and comments are kept." Grid.Row="1" Foreground="#BCBCBE" Margin="0,4,0,0" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI" MaxWidth="940" HorizontalAlignment="Left"/>
                 </Grid>
               </Border>
-              <TextBlock x:Name="SetFileState" Style="{StaticResource Muted}" FontSize="13" Margin="4,8,0,0"/>
-              <Border x:Name="SetShaderBox" Style="{StaticResource Card}" Padding="14,10" Margin="0,10,0,0">
+              <Border BorderBrush="#25FFFFFF" BorderThickness="0,0,0,1" Padding="0,0,0,13" Margin="0,0,0,16">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                    <TextBlock Text="Accent colour" FontSize="17" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="AccentSaveHint" Text="Not saved: the colour stays only until the launcher closes." Style="{StaticResource Muted}" TextWrapping="Wrap" Visibility="Collapsed"/>
+                  </StackPanel>
+                  <TextBlock x:Name="AccentName" Grid.Column="1" Text="Amber" Margin="0,0,10,0" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="{StaticResource AccentLight}"/>
+                  <StackPanel x:Name="AccentChoices" Grid.Column="2" Orientation="Horizontal" KeyboardNavigation.TabNavigation="Once" KeyboardNavigation.DirectionalNavigation="Contained">
+                    <RadioButton Style="{StaticResource AccentSwatch}" Content="Amber" Tag="amber" Background="#FFBF28" IsChecked="True"/>
+                    <RadioButton Style="{StaticResource AccentSwatch}" Content="White" Tag="white" Background="#F4F5F7"/>
+                    <RadioButton Style="{StaticResource AccentSwatch}" Content="Turquoise" Tag="cyan" Background="#42D9F5"/>
+                    <RadioButton Style="{StaticResource AccentSwatch}" Content="Green" Tag="green" Background="#54E59C"/>
+                    <RadioButton Style="{StaticResource AccentSwatch}" Content="Purple" Tag="purple" Background="#C09BFF"/>
+                  </StackPanel>
+                </Grid>
+              </Border>
+              <Border Style="{StaticResource Card}" Padding="0" Background="Transparent" BorderThickness="0" CornerRadius="0">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock Text="FILE" Style="{StaticResource Caps}" VerticalAlignment="Center" Margin="0,0,14,0" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" FontSize="12.5" Foreground="#DADADB"/>
+                  <TextBox x:Name="SetPath" Grid.Column="1" Tag="readonly" FontFamily="Consolas" FontSize="14" Padding="12,8" VerticalContentAlignment="Center" Background="#111112" BorderBrush="#252526"/>
+                  <Button x:Name="SetOpenFolder" MinWidth="122" Grid.Column="2" Content="Show in folder" Margin="10,0,0,0" Padding="14,9"/>
+                  <Button x:Name="SetReload" Grid.Column="3" Content="Reload" Margin="10,0,0,0" Padding="14,9"/>
+                </Grid>
+              </Border>
+              <TextBlock x:Name="SetFileState" Style="{StaticResource Muted}" FontSize="14" Margin="0,9,0,0" Foreground="#BCBCBE"/>
+              <Border x:Name="SetShaderBox" Style="{StaticResource Card}" Padding="16,10" Margin="0,19,0,2" Background="#181A1F" BorderBrush="#25FFFFFF" BorderThickness="1" CornerRadius="3">
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <Ellipse x:Name="SetShaderDot" Width="10" Height="10" Fill="#4A5266" VerticalAlignment="Center" Margin="2,0,10,0"/>
-                  <TextBlock x:Name="SetShaderText" Grid.Column="1" Text="Checking shader cache status..." TextWrapping="Wrap" FontSize="13" VerticalAlignment="Center" Foreground="#B9C0CE"/>
-                  <Button x:Name="SetPreloadBtn" Grid.Column="2" Content="Prepare shaders now" Padding="12,6" Margin="12,0,0,0" VerticalAlignment="Center"
+                  <Ellipse x:Name="SetShaderDot" Width="10" Height="10" Fill="#7C7E86" VerticalAlignment="Center" Margin="2,0,10,0"/>
+                  <TextBlock x:Name="SetShaderText" Grid.Column="1" Text="Checking shader cache status..." TextWrapping="Wrap" FontSize="14" VerticalAlignment="Center" Foreground="#D4D5DB"/>
+                  <Button x:Name="SetPreloadBtn" MinWidth="170" Grid.Column="2" Content="Prepare shaders now" Padding="12,8" Margin="12,0,0,0" VerticalAlignment="Center"
                           AutomationProperties.Name="Prepare shaders now"
                           ToolTip="Optional: prepare common shaders ahead of time for your current victory-settings.txt without starting the game"/>
                 </Grid>
               </Border>
               <!-- Where the chosen engine keeps its shaders (Update-ShaderFolderUi). -->
-              <Border x:Name="ShaderFolderBox" Style="{StaticResource Card}" Padding="14,10" Margin="0,10,0,0" Visibility="Collapsed">
-                <Grid>
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
-                    <TextBlock x:Name="ShaderFolderTitle" FontSize="14" FontWeight="SemiBold" Foreground="#E9ECF2"/>
-                    <TextBlock x:Name="ShaderFolderText" Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,2,0,0"/>
+              <Border Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0" CornerRadius="0" Padding="0"><StackPanel>
+                <Border x:Name="ShaderFolderBox" Style="{StaticResource Card}" Padding="0,16" Margin="0" Visibility="Collapsed" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,0,0,1" CornerRadius="0">
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
+                      <TextBlock x:Name="ShaderFolderTitle" FontSize="17" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI"/>
+                      <TextBlock x:Name="ShaderFolderText" Style="{StaticResource Muted}" FontSize="14" LineHeight="21" TextWrapping="Wrap" Margin="0,5,0,0" Foreground="#BCBCBE"/>
+                    </StackPanel>
+                    <Button x:Name="ShaderFolderBtn" Grid.Column="1" Padding="14,8" VerticalAlignment="Center"/>
+                    <Button x:Name="ShaderFolderUsualBtn" Grid.Column="2" Style="{StaticResource GhostBtn}" Padding="14,8" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                  </Grid>
+                </Border>
+                <Border x:Name="PrebuildPrefBox" Style="{StaticResource Card}" Padding="0,16" Margin="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,0,0,1" CornerRadius="0">
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
+                      <TextBlock Text="Shader build on Play" FontSize="17" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI"/>
+                      <TextBlock Style="{StaticResource Muted}" FontSize="14" LineHeight="21" TextWrapping="Wrap" Margin="0,5,0,0" Text="What happens after you press Play when shaders are not fully built for this GPU, driver, or version (saved in launcher.ini)." Foreground="#BCBCBE"/>
+                    </StackPanel>
+                    <ComboBox x:Name="PrebuildPrefCombo" Grid.Column="1" Style="{StaticResource F1Combo}" VerticalAlignment="Center" AutomationProperties.Name="Shader build on Play">
+                      <ComboBoxItem Content="Ask every time" Tag="ask"/>
+                      <ComboBoxItem Content="Build all shaders first" Tag="all"/>
+                      <ComboBoxItem Content="Build the common ones" Tag="common"/>
+                      <ComboBoxItem Content="Play now" Tag="now"/>
+                    </ComboBox>
+                  </Grid>
+                </Border>
+                <Border x:Name="CloseOnPlayBox" Style="{StaticResource Card}" Padding="0,16" Margin="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,0,0,1" CornerRadius="0">
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
+                      <TextBlock Text="Close the launcher while playing" FontSize="17" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI"/>
+                      <TextBlock Style="{StaticResource Muted}" FontSize="14" LineHeight="21" TextWrapping="Wrap" Margin="0,5,0,0" Text="Exits the launcher once the game window opens so it stays out of the way. Open the launcher again anytime for the last run's result and Report (saved in launcher.ini)." Foreground="#BCBCBE"/>
+                    </StackPanel>
+                    <CheckBox x:Name="CloseOnPlayChk" Grid.Column="1" Style="{StaticResource DarkCheck}" IsChecked="True" VerticalAlignment="Center"
+                              Content="On" AutomationProperties.Name="Close the launcher while playing"/>
+                  </Grid>
+                </Border>
+                <Border x:Name="FlipCoverBox" Style="{StaticResource Card}" Padding="0,16" Margin="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0" CornerRadius="0">
+                  <StackPanel>
+                    <CheckBox x:Name="FlipCoverChk" Style="{StaticResource DarkCheck}" IsChecked="True" FontSize="16" FontWeight="Bold" Foreground="#FAFAFA"
+                              Content="Let the game fill the screen (recommended)"
+                              AutomationProperties.Name="Let the game fill the screen (recommended)"
+                              ToolTip="With Window mode on Automatic the game may fill the screen by itself, with black bars where the picture has another shape. Untick and it always opens in a window (XIAOHU_FLIP_COVER=0). Full screen chosen in Window mode is not affected."/>
+                    <TextBlock Style="{StaticResource Muted}" FontSize="14" LineHeight="21" Margin="28,5,0,0" Text="Smoother, above all with frame generation: Windows then shows every picture as it comes. There are black bars where the picture has another shape than the screen. Untick for a window at every start, or choose Window under Settings &gt; Window mode (saved in launcher.ini)." Foreground="#BCBCBE"/>
+                    <!-- 9 Dec 2026: the owner chose the RAM hybrid (16 GB profile) over the shader swap cap; the box is hidden and Play never passes the cap. -->
+                    <StackPanel Visibility="Collapsed">
+                      <CheckBox x:Name="PipeLruCapChk" Style="{StaticResource DarkCheck}" IsChecked="False" Margin="0,8,0,0"
+                                AutomationProperties.Name="Use less RAM for shaders (beta)"
+                                ToolTip="Keeps fewer compiled shaders in memory and reloads them from the SSD cache (XIAOHU_PIPELINE_LRU_CAP=2000). Helps 16 GB PCs; available on NVIDIA cards with the shader cache on an SSD.">
+                        <TextBlock TextWrapping="Wrap" Text="Use less RAM for shaders (beta) - keeps fewer compiled shaders in memory and reloads them from the SSD cache; helps 16 GB PCs"/>
+                      </CheckBox>
+                      <TextBlock x:Name="PipeLruCapReason" Style="{StaticResource Muted}" FontSize="12" Margin="28,2,0,0" Visibility="Collapsed"/>
+                    </StackPanel>
                   </StackPanel>
-                  <Button x:Name="ShaderFolderBtn" Grid.Column="1" Padding="12,6" VerticalAlignment="Center"/>
-                  <Button x:Name="ShaderFolderUsualBtn" Grid.Column="2" Style="{StaticResource GhostBtn}" Padding="12,6" Margin="8,0,0,0" VerticalAlignment="Center"/>
-                </Grid>
-              </Border>
-              <Border x:Name="PrebuildPrefBox" Style="{StaticResource Card}" Padding="14,10" Margin="0,10,0,0">
-                <Grid>
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
-                    <TextBlock Text="Shader build on Play" FontSize="14" FontWeight="SemiBold" Foreground="#E9ECF2"/>
-                    <TextBlock Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,2,0,0" Text="What happens after you press Play when shaders are not fully built for this GPU, driver, or version (saved in launcher.ini)."/>
-                  </StackPanel>
-                  <ComboBox x:Name="PrebuildPrefCombo" Grid.Column="1" Style="{StaticResource F1Combo}" VerticalAlignment="Center" AutomationProperties.Name="Shader build on Play">
-                    <ComboBoxItem Content="Ask every time" Tag="ask"/>
-                    <ComboBoxItem Content="Build all shaders first" Tag="all"/>
-                    <ComboBoxItem Content="Build the common ones" Tag="common"/>
-                    <ComboBoxItem Content="Play now" Tag="now"/>
-                  </ComboBox>
-                </Grid>
-              </Border>
-              <Border x:Name="CloseOnPlayBox" Style="{StaticResource Card}" Padding="16,12" Margin="0,10,0,0">
-                <Grid>
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
-                    <TextBlock Text="Close the launcher while playing" FontSize="14" FontWeight="SemiBold" Foreground="#EEF2F8"/>
-                    <TextBlock Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,2,0,0" Text="Exits the launcher once the game window opens so it stays out of the way. Open the launcher again anytime for the last run's result and Report (saved in launcher.ini)."/>
-                  </StackPanel>
-                  <CheckBox x:Name="CloseOnPlayChk" Grid.Column="1" Style="{StaticResource DarkCheck}" IsChecked="True" VerticalAlignment="Center"
-                            Content="On" AutomationProperties.Name="Close the launcher while playing"/>
-                </Grid>
-              </Border>
-              <Border x:Name="FlipCoverBox" Style="{StaticResource Card}" Padding="16,12" Margin="0,10,0,0">
-                <StackPanel>
-                  <CheckBox x:Name="FlipCoverChk" Style="{StaticResource DarkCheck}" IsChecked="True"
-                            Content="Let the game fill the screen (recommended)"
-                            AutomationProperties.Name="Let the game fill the screen (recommended)"
-                            ToolTip="With Window mode on Automatic the game may fill the screen by itself, with black bars where the picture has another shape. Untick and it always opens in a window (XIAOHU_FLIP_COVER=0). Full screen chosen in Window mode is not affected."/>
-                  <TextBlock Style="{StaticResource Muted}" FontSize="12.5" Margin="28,3,0,0" Text="Smoother, above all with frame generation: Windows then shows every picture as it comes. There are black bars where the picture has another shape than the screen. Untick for a window at every start, or choose Window under Settings &gt; Window mode (saved in launcher.ini)."/>
-                  <!-- 9 Dec 2026: the owner chose the RAM hybrid (16 GB profile) over the shader swap cap; the box is hidden and Play never passes the cap. -->
-                  <StackPanel Visibility="Collapsed">
-                    <CheckBox x:Name="PipeLruCapChk" Style="{StaticResource DarkCheck}" IsChecked="False" Margin="0,8,0,0"
-                              AutomationProperties.Name="Use less RAM for shaders (beta)"
-                              ToolTip="Keeps fewer compiled shaders in memory and reloads them from the SSD cache (XIAOHU_PIPELINE_LRU_CAP=2000). Helps 16 GB PCs; available on NVIDIA cards with the shader cache on an SSD.">
-                      <TextBlock TextWrapping="Wrap" Text="Use less RAM for shaders (beta) - keeps fewer compiled shaders in memory and reloads them from the SSD cache; helps 16 GB PCs"/>
-                    </CheckBox>
-                    <TextBlock x:Name="PipeLruCapReason" Style="{StaticResource Muted}" FontSize="12" Margin="28,2,0,0" Visibility="Collapsed"/>
-                  </StackPanel>
-                </StackPanel>
-              </Border>
-              <Border x:Name="StrayBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,10,0,0">
+                </Border>
+              </StackPanel></Border>
+              <Border x:Name="StrayBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,10,0,0" CornerRadius="3">
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <TextBlock x:Name="StrayText" TextWrapping="Wrap" Foreground="#F1DDB8" FontSize="13" VerticalAlignment="Center"/>
                   <Button x:Name="StrayMerge" Grid.Column="1" Content="Move its lines in" Margin="12,0,0,0" VerticalAlignment="Center"/>
                 </Grid>
               </Border>
-              <Border x:Name="F1UnavailableBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,14,0,0">
+              <Border x:Name="F1UnavailableBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,14,0,0" CornerRadius="3">
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <StackPanel Margin="0,0,12,0">
@@ -10968,23 +12239,24 @@ $Xaml = @'
                   <Button x:Name="F1RetryBtn" Grid.Column="1" Content="Retry" VerticalAlignment="Center"/>
                 </Grid>
               </Border>
-              <StackPanel x:Name="F1MirrorPanel" Margin="0,14,0,0" Visibility="Collapsed">
-                <Grid Margin="0,0,0,8">
+              <StackPanel x:Name="F1MirrorPanel" Margin="0,20,0,0" Visibility="Collapsed">
+                <Grid Margin="0,0,0,11">
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <WrapPanel x:Name="F1TabBar" VerticalAlignment="Center"/>
                   <Grid Grid.Column="1" MinWidth="240" MaxWidth="320" VerticalAlignment="Center" Margin="12,0,0,0">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                     <Grid>
-                      <TextBox x:Name="F1SearchBox" FontSize="13" Padding="10,6" VerticalContentAlignment="Center" AutomationProperties.Name="Filter settings"/>
-                      <TextBlock x:Name="F1SearchHint" Text="Filter settings..." Foreground="#6B7385" FontSize="13" Margin="12,0,10,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                      <TextBox x:Name="F1SearchBox" FontSize="13.5" Padding="34,8,11,8" VerticalContentAlignment="Center" AutomationProperties.Name="Filter settings"/>
+                      <TextBlock x:Name="F1SearchHint" Text="Filter settings..." Foreground="#A9ACB5" FontSize="13.5" Margin="35,0,10,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                      <Path Width="16" Height="16" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="11,0,0,0" IsHitTestVisible="False" Stroke="#A9ACB5" StrokeThickness="1.5" StrokeEndLineCap="Round" Data="M11.5 6.5 A5 5 0 1 1 1.5 6.5 A5 5 0 1 1 11.5 6.5 M10.1 10.1 L14.5 14.5"/>
                     </Grid>
                     <Button x:Name="F1SearchClear" Grid.Column="1" Style="{StaticResource GhostBtn}" Content="Clear" Padding="10,5" Margin="4,0,0,0" Visibility="Collapsed"/>
                   </Grid>
                 </Grid>
                 <Grid Margin="2,0,0,12">
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <TextBlock x:Name="F1PageAbout" Style="{StaticResource Muted}" FontSize="13"/>
-                  <TextBlock x:Name="F1SearchCount" Grid.Column="1" Style="{StaticResource Muted}" FontSize="12.5" Margin="12,0,2,0" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="F1PageAbout" Style="{StaticResource Muted}" FontSize="13.5" Foreground="#BCBCBE"/>
+                  <TextBlock x:Name="F1SearchCount" Grid.Column="1" Style="{StaticResource Muted}" FontSize="13" Margin="12,0,2,0" VerticalAlignment="Center" Foreground="#D0D1D7" FontWeight="SemiBold"/>
                 </Grid>
                 <Border x:Name="F1SearchEmpty" Style="{StaticResource Card}" Visibility="Collapsed" Margin="0,0,0,12">
                   <TextBlock Text="No settings on this page match your filter." Style="{StaticResource Muted}" FontSize="13"/>
@@ -10995,9 +12267,9 @@ $Xaml = @'
               <Grid x:Name="SetGrid" Margin="0,12,0,0">
                 <Grid.ColumnDefinitions><ColumnDefinition x:Name="SetCol0" Width="*"/><ColumnDefinition x:Name="SetCol1" Width="380"/></Grid.ColumnDefinitions>
                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                <Border x:Name="SetLeft" Style="{StaticResource Card}" Margin="0,0,16,0" VerticalAlignment="Top">
+                <Border x:Name="SetLeft" Style="{StaticResource Card}" Margin="0,0,16,0" VerticalAlignment="Top" Background="Transparent" BorderThickness="0" BorderBrush="#25FFFFFF" Padding="0,17,12,0" CornerRadius="0">
                   <DockPanel>
-                    <TextBlock DockPanel.Dock="Top" Text="Lines in the file" Style="{StaticResource H2}"/>
+                    <TextBlock DockPanel.Dock="Top" Text="Lines in the file" Style="{StaticResource H2}" FontSize="19" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap"/>
                     <TextBlock DockPanel.Dock="Top" x:Name="SetCount" Style="{StaticResource Muted}" FontSize="13" Margin="0,3,0,10"/>
                     <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Muted}" FontSize="12.5" Margin="0,10,0,0" Text="Select a line to change or remove it. NAME= with nothing after it puts that switch back to its default."/>
                     <Grid>
@@ -11008,12 +12280,12 @@ $Xaml = @'
                           <Grid>
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                             <StackPanel>
-                              <TextBlock FontFamily="Consolas" FontSize="13.5" TextWrapping="Wrap"><Run Text="{Binding Name, Mode=OneWay}" Foreground="#E9ECF2"/><Run Text=" = " Foreground="#6B7385"/><Run Text="{Binding Shown, Mode=OneWay}" Foreground="#FCD34D"/></TextBlock>
+                              <TextBlock FontFamily="Consolas" FontSize="13.5" TextWrapping="Wrap"><Run Text="{Binding Name, Mode=OneWay}" Foreground="#E9ECF2"/><Run Text=" = " Foreground="#8D8E94"/><Run Text="{Binding Shown, Mode=OneWay}" Foreground="#FCD34D"/></TextBlock>
                               <TextBlock Text="{Binding Note, Mode=OneWay}" FontSize="12" Foreground="#E0B060" TextWrapping="Wrap">
                                 <TextBlock.Style><Style TargetType="TextBlock"><Style.Triggers><DataTrigger Binding="{Binding Note}" Value=""><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></TextBlock.Style>
                               </TextBlock>
                             </StackPanel>
-                            <Border Grid.Column="1" CornerRadius="6" Background="#232838" Padding="7,1" VerticalAlignment="Top" Margin="10,1,0,0"><TextBlock Text="{Binding Kind, Mode=OneWay}" FontSize="11" FontWeight="Bold" Foreground="#B9C0CE"/></Border>
+                            <Border Grid.Column="1" CornerRadius="6" Background="#232838" Padding="7,1" VerticalAlignment="Top" Margin="10,1,0,0"><TextBlock Text="{Binding Kind, Mode=OneWay}" FontSize="11" FontWeight="Bold" Foreground="#BCBCBE"/></Border>
                           </Grid>
                         </DataTemplate>
                       </ListBox.ItemTemplate>
@@ -11022,9 +12294,9 @@ $Xaml = @'
                   </DockPanel>
                 </Border>
                 <StackPanel x:Name="SetRight" Grid.Column="1">
-                  <Border Style="{StaticResource Card}">
+                  <Border Style="{StaticResource Card}" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,0,0,1" CornerRadius="0" Padding="0,17" Margin="0">
                     <StackPanel>
-                      <TextBlock Text="Add or change a line" Style="{StaticResource H2}"/>
+                      <TextBlock Text="Add or change a line" Style="{StaticResource H2}" FontSize="19" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap"/>
                       <TextBlock Text="NAME" Style="{StaticResource Caps}" Margin="0,12,0,4"/>
                       <TextBox x:Name="SetName" FontFamily="Consolas" FontSize="13.5" CharacterCasing="Upper" AutomationProperties.Name="Setting name"/>
                       <TextBlock Text="VALUE (EMPTY: BACK TO THE DEFAULT)" Style="{StaticResource Caps}" Margin="0,10,0,4"/>
@@ -11036,30 +12308,30 @@ $Xaml = @'
                       </WrapPanel>
                     </StackPanel>
                   </Border>
-                  <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+                  <Border Style="{StaticResource Card}" Margin="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,0,0,1" CornerRadius="0" Padding="0,17">
                     <StackPanel>
-                      <TextBlock Text="Paste lines" Style="{StaticResource H2}"/>
+                      <TextBlock Text="Paste lines" Style="{StaticResource H2}" FontSize="19" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap"/>
                       <TextBlock Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,8" Text="One NAME=value a line, as you were sent them, e.g. XIAOHU_HDR=1. Lines starting with # are skipped. NAME= with no value: back to the default."/>
                       <TextBox x:Name="PasteBox" AcceptsReturn="True" TextWrapping="NoWrap" MinHeight="100" MaxHeight="220" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="13" AutomationProperties.Name="Lines to paste"/>
                       <WrapPanel Margin="0,10,0,0">
                         <Button x:Name="PasteCheck" Content="Check" Margin="0,0,8,6"/>
                         <Button x:Name="PasteAdd" Style="{StaticResource AccentBtn}" Content="Add these lines" Margin="0,0,0,6"/>
                       </WrapPanel>
-                      <TextBlock x:Name="PasteResult" TextWrapping="Wrap" FontSize="13" Foreground="#B9C0CE"/>
+                      <TextBlock x:Name="PasteResult" TextWrapping="Wrap" FontSize="13" Foreground="#BCBCBE"/>
                     </StackPanel>
                   </Border>
-                  <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+                  <Border Style="{StaticResource Card}" Margin="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0" CornerRadius="0" Padding="0,17">
                     <StackPanel>
-                      <TextBlock Text="Tester presets" Style="{StaticResource H2}"/>
+                      <TextBlock Text="Tester presets" Style="{StaticResource H2}" FontSize="19" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap"/>
                       <TextBlock Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,10" Text="None is on. A click adds its line to the file; remove it again in the list."/>
                       <WrapPanel x:Name="PresetPanel">
 @@PRESETS@@
                       </WrapPanel>
                     </StackPanel>
                   </Border>
-                  <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+                  <Border Style="{StaticResource Card}" Margin="0,5,0,0" Background="Transparent" BorderBrush="#583A3C" BorderThickness="0,1,0,0" CornerRadius="0" Padding="0,18,0,0">
                     <StackPanel>
-                      <TextBlock x:Name="SetResetTitle" Text="Reset to defaults" Style="{StaticResource H2}"/>
+                      <TextBlock x:Name="SetResetTitle" Text="Reset to defaults" Style="{StaticResource H2}" FontSize="19" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap"/>
                       <TextBlock x:Name="SetResetAbout" Text="@@RESETABOUT@@" Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,10"/>
                       <Button x:Name="SetReset" Style="{StaticResource DangerBtn}" Content="Reset to defaults" HorizontalAlignment="Left"/>
                     </StackPanel>
@@ -11072,57 +12344,98 @@ $Xaml = @'
           </ScrollViewer>
 
           <!-- REPORT -->
-          <Grid x:Name="PageReport" Visibility="Collapsed" Margin="26,20,26,26">
+          <Grid x:Name="PageReport" Visibility="Collapsed" Margin="-31,20,-31,25">
             <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-            <TextBlock Text="Report" Style="{StaticResource H1}"/>
-            <TextBlock Grid.Row="1" Style="{StaticResource Muted}" Margin="0,3,0,0" Text="A short report of the last run and this PC for whoever helps you: the same as REPORT.cmd. No user name, computer name or folder paths are in it. It is also saved as victory-report.txt and put on the clipboard."/>
-            <WrapPanel Grid.Row="2" Margin="0,14,0,12">
-              <Button x:Name="RepMake" Style="{StaticResource AccentBtn}" Content="Make the report" Margin="0,0,8,0"/>
-              <Button x:Name="RepCopy" Content="Copy" IsEnabled="False" Margin="0,0,12,0"/>
-              <TextBlock x:Name="RepStatus" Style="{StaticResource Muted}" VerticalAlignment="Center" FontSize="13"/>
+            <Border BorderBrush="#25FFFFFF" BorderThickness="0" Padding="0" Margin="0">
+                <Grid>
+                  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                  <TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Margin="-1,0,0,0" Text="Report" Style="{StaticResource H1}" FontSize="46" FontFamily="Segoe UI Variable Display, Segoe UI" FontStyle="Normal" FontWeight="Bold" Foreground="#FAFAFA"/>
+                  <TextBlock VerticalAlignment="Center" LineHeight="21" FontSize="14" Style="{StaticResource Muted}" Text="A short report of the last run and this PC for whoever helps you: the same as REPORT.cmd. No user name, computer name or folder paths are in it. It is also saved as victory-report.txt and put on the clipboard." Grid.Row="1" Foreground="#BCBCBE" Margin="0,4,0,0" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI" MaxWidth="940" HorizontalAlignment="Left"/>
+                </Grid>
+              </Border>
+            <WrapPanel Grid.Row="2" Margin="0,26,0,20">
+              <Button x:Name="RepMake" Style="{StaticResource AccentBtn}" Content="Make the report" Margin="0,0,10,0" Padding="16,10"/>
+              <Button x:Name="RepCopy" Content="Copy" IsEnabled="False" Margin="0,0,16,0" Padding="16,10"/>
+              <TextBlock x:Name="RepStatus" Style="{StaticResource Muted}" VerticalAlignment="Center" FontSize="13.5" Foreground="#BCBCBE"/>
             </WrapPanel>
-            <TextBox x:Name="RepText" Grid.Row="3" Tag="readonly" FontFamily="Consolas" FontSize="13" TextWrapping="NoWrap" AcceptsReturn="True"
-                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Padding="12,10" AutomationProperties.Name="Report text"/>
+            <TextBox x:Name="RepText" Grid.Row="3" Tag="readonly" FontFamily="Consolas" FontSize="14" TextWrapping="NoWrap" AcceptsReturn="True" Background="#111112" Foreground="#F0F0F0"
+                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Padding="19,17" AutomationProperties.Name="Report text" BorderBrush="#25FFFFFF" BorderThickness="1"/>
           </Grid>
 
           <!-- HELP -->
-          <ScrollViewer x:Name="PageHelp" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,26" Focusable="False">
+          <ScrollViewer x:Name="PageHelp" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="19,20,19,25" Focusable="False" Margin="-50,0">
             <StackPanel>
-              <TextBlock Text="Help" Style="{StaticResource H1}"/>
-              <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,16" Text="The guides that came with this folder, and where the game writes its logs."/>
-              <WrapPanel>
-                <Button x:Name="TileLogs" Style="{StaticResource TileBtn}">
-                  <StackPanel><TextBlock Text="&#xE838;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#F59E0B"/><TextBlock Text="Logs folder" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock Text="%LOCALAPPDATA%\victory\logs" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
-                </Button>
-                <Button x:Name="TileGuide" Style="{StaticResource TileBtn}">
-                  <StackPanel><TextBlock Text="&#xE7C3;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#F59E0B"/><TextBlock Text="How to run" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock x:Name="TileGuideSub" Text="HOW-TO-RUN.md" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
-                </Button>
-                <Button x:Name="TileKbm" Style="{StaticResource TileBtn}">
-                  <StackPanel><TextBlock Text="&#xE765;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#F59E0B"/><TextBlock Text="Keyboard and mouse" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock x:Name="TileKbmSub" Text="docs\controls-and-input.md" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
-                </Button>
-                <Button x:Name="TileFolder" Style="{StaticResource TileBtn}">
-                  <StackPanel><TextBlock Text="&#xE8B7;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#F59E0B"/><TextBlock Text="This folder" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock Text="Where Xiaohu-Launcher.cmd is" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
-                </Button>
-              </WrapPanel>
-              <Border Style="{StaticResource Card}" Margin="0,4,12,14">
-                <StackPanel>
-                  <TextBlock Text="In the game" Style="{StaticResource H2}"/>
-                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="F1: the settings menu (arrow keys pick and change, Enter does it). Its SAVE AND RESTART starts the game again by itself; the console window then closes, and the launcher comes back when the game has ended."/>
-                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="F9: the stats panel (frame rate, frame generation, memory)."/>
-                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="Keep the console window open while playing: it shows the game's messages, and closing it ends the game."/>
-                </StackPanel>
+              <Border BorderBrush="#25FFFFFF" BorderThickness="0" Padding="0" Margin="0,0,0,26">
+                <Grid>
+                  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                  <TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Margin="-1,0,0,0" Text="Help" Style="{StaticResource H1}" FontSize="46" FontFamily="Segoe UI Variable Display, Segoe UI" FontStyle="Normal" FontWeight="Bold" Foreground="#FAFAFA"/>
+                  <TextBlock VerticalAlignment="Center" LineHeight="21" FontSize="14" Style="{StaticResource Muted}" Text="The guides that came with this folder, and where the game writes its logs." Grid.Row="1" Foreground="#BCBCBE" Margin="0,4,0,0" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI" MaxWidth="940" HorizontalAlignment="Left"/>
+                </Grid>
               </Border>
-              <Border Style="{StaticResource Card}" Margin="0,0,12,14">
-                <StackPanel>
-                  <TextBlock Text="In this window" Style="{StaticResource H2}"/>
-                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="Ctrl+1 to Ctrl+8 (or Alt+P, Alt+C, Alt+V, Alt+M, Alt+O, Alt+S, Alt+R, Alt+H): the pages. Ctrl+Enter: PLAY. F5: read this PC again. Tab moves between controls, the arrow keys between the modes, Space or Enter presses."/>
-                </StackPanel>
+              <UniformGrid Columns="2" Margin="-8,0,-8,14">
+                <Button x:Name="TileLogs" Style="{StaticResource TileBtn}" Padding="12,12" MinHeight="72" Width="Auto" Margin="8,0,8,10" Background="Transparent" BorderBrush="Transparent">
+                  <Grid VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="42"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <TextBlock Text="&#xE838;" FontFamily="Segoe MDL2 Assets" FontSize="24" Foreground="{StaticResource AccentPrimaryFFBE22}" Grid.RowSpan="2" VerticalAlignment="Center" HorizontalAlignment="Left" FontWeight="Normal"/>
+                    <TextBlock Text="Logs folder" FontWeight="Bold" FontSize="17" Margin="0,0,20,0" Grid.Column="1" Foreground="#FAFAFA" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI"/>
+                    <TextBlock Text="%LOCALAPPDATA%\victory\logs" Style="{StaticResource Muted}" FontSize="13.5" Grid.Row="1" Grid.Column="1" Foreground="#BCBCBE" Margin="0,4,20,0" TextWrapping="Wrap" FontWeight="Normal"/>
+                    <Path Grid.Column="1" Grid.RowSpan="2" HorizontalAlignment="Right" VerticalAlignment="Center" Width="14" Height="14" Stroke="#D0D0D0" StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" IsHitTestVisible="False" Data="M3 11 L11 3 M3 3 H11 V11"/>
+                  </Grid>
+                </Button>
+                <Button x:Name="TileGuide" Style="{StaticResource TileBtn}" Padding="12,12" MinHeight="72" Width="Auto" Margin="8,0,8,10" Background="Transparent" BorderBrush="Transparent">
+                  <Grid VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="42"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <TextBlock Text="&#xE7C3;" FontFamily="Segoe MDL2 Assets" FontSize="24" Foreground="{StaticResource AccentPrimaryFFBE22}" Grid.RowSpan="2" VerticalAlignment="Center" HorizontalAlignment="Left" FontWeight="Normal"/>
+                    <TextBlock Text="How to run" FontWeight="Bold" FontSize="17" Margin="0,0,20,0" Grid.Column="1" Foreground="#FAFAFA" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI"/>
+                    <TextBlock x:Name="TileGuideSub" Text="HOW-TO-RUN.md" Style="{StaticResource Muted}" FontSize="13.5" Grid.Row="1" Grid.Column="1" Foreground="#BCBCBE" Margin="0,4,20,0" TextWrapping="Wrap" FontWeight="Normal"/>
+                    <Path Grid.Column="1" Grid.RowSpan="2" HorizontalAlignment="Right" VerticalAlignment="Center" Width="14" Height="14" Stroke="#D0D0D0" StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" IsHitTestVisible="False" Data="M3 11 L11 3 M3 3 H11 V11"/>
+                  </Grid>
+                </Button>
+                <Button x:Name="TileKbm" Style="{StaticResource TileBtn}" Padding="12,12" MinHeight="72" Width="Auto" Margin="8,0,8,10" Background="Transparent" BorderBrush="Transparent">
+                  <Grid VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="42"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <TextBlock Text="&#xE765;" FontFamily="Segoe MDL2 Assets" FontSize="24" Foreground="{StaticResource AccentPrimaryFFBE22}" Grid.RowSpan="2" VerticalAlignment="Center" HorizontalAlignment="Left" FontWeight="Normal"/>
+                    <TextBlock Text="Keyboard and mouse" FontWeight="Bold" FontSize="17" Margin="0,0,20,0" Grid.Column="1" Foreground="#FAFAFA" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI"/>
+                    <TextBlock x:Name="TileKbmSub" Text="docs\controls-and-input.md" Style="{StaticResource Muted}" FontSize="13.5" Grid.Row="1" Grid.Column="1" Foreground="#BCBCBE" Margin="0,4,20,0" TextWrapping="Wrap" FontWeight="Normal"/>
+                    <Path Grid.Column="1" Grid.RowSpan="2" HorizontalAlignment="Right" VerticalAlignment="Center" Width="14" Height="14" Stroke="#D0D0D0" StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" IsHitTestVisible="False" Data="M3 11 L11 3 M3 3 H11 V11"/>
+                  </Grid>
+                </Button>
+                <Button x:Name="TileFolder" Style="{StaticResource TileBtn}" Padding="12,12" MinHeight="72" Width="Auto" Margin="8,0,8,10" Background="Transparent" BorderBrush="Transparent">
+                  <Grid VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="42"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <TextBlock Text="&#xE8B7;" FontFamily="Segoe MDL2 Assets" FontSize="24" Foreground="{StaticResource AccentPrimaryFFBE22}" Grid.RowSpan="2" VerticalAlignment="Center" HorizontalAlignment="Left" FontWeight="Normal"/>
+                    <TextBlock Text="This folder" FontWeight="Bold" FontSize="17" Margin="0,0,20,0" Grid.Column="1" Foreground="#FAFAFA" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI"/>
+                    <TextBlock Text="Where Xiaohu-Launcher.cmd is" Style="{StaticResource Muted}" FontSize="13.5" Grid.Row="1" Grid.Column="1" Foreground="#BCBCBE" Margin="0,4,20,0" TextWrapping="Wrap" FontWeight="Normal"/>
+                    <Path Grid.Column="1" Grid.RowSpan="2" HorizontalAlignment="Right" VerticalAlignment="Center" Width="14" Height="14" Stroke="#D0D0D0" StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" IsHitTestVisible="False" Data="M3 11 L11 3 M3 3 H11 V11"/>
+                  </Grid>
+                </Button>
+              </UniformGrid>
+              <Border Style="{StaticResource Card}" Margin="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,1,0,0" CornerRadius="0" Padding="0,19">
+                <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="31*"/><ColumnDefinition Width="69*"/></Grid.ColumnDefinitions>
+                  <TextBlock Text="In the game" Style="{StaticResource H2}" Margin="0,0,26,0" TextWrapping="Wrap" FontSize="20" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA"/>
+                  <StackPanel Grid.Column="1">
+                  <TextBlock Style="{StaticResource Muted}" Margin="0,2,0,0" Text="F1: the settings menu (arrow keys pick and change, Enter does it). Its SAVE AND RESTART starts the game again by itself; the console window then closes, and the launcher comes back when the game has ended." Foreground="#BCBCBE" FontWeight="Normal" LineHeight="21" FontSize="14"/>
+                  <TextBlock Style="{StaticResource Muted}" Margin="0,7,0,0" Text="F9: the stats panel (frame rate, frame generation, memory)." Foreground="#BCBCBE" FontWeight="Normal" LineHeight="21" FontSize="14"/>
+                  <TextBlock Style="{StaticResource Muted}" Margin="0,7,0,0" Text="Keep the console window open while playing: it shows the game's messages, and closing it ends the game." Foreground="#FFDC90" FontWeight="SemiBold" LineHeight="21" FontSize="14"/>
+                </StackPanel></Grid>
               </Border>
-              <Border Style="{StaticResource Card}" Margin="0,0,12,0">
-                <StackPanel>
-                  <TextBlock Text="The console launchers still work" Style="{StaticResource H2}"/>
-                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="PLAY_FRAMEGEN.cmd (the same modes as a menu), PLAY_16GB.cmd (the 16 GB RAM profile) and REPORT.cmd (the report) do what @@LAUNCHER_TITLE@@ does. @@LAUNCHER_TITLE@@ starts them for you."/>
-                </StackPanel>
+              <Border Style="{StaticResource Card}" Margin="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,1,0,0" CornerRadius="0" Padding="0,19">
+                <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="31*"/><ColumnDefinition Width="69*"/></Grid.ColumnDefinitions>
+                  <TextBlock Text="In this window" Style="{StaticResource H2}" Margin="0,0,26,0" TextWrapping="Wrap" FontSize="20" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA"/>
+                  <StackPanel Grid.Column="1">
+                  <TextBlock Style="{StaticResource Muted}" Margin="0,2,0,0" Text="Ctrl+1 to Ctrl+8 (or Alt+P, Alt+C, Alt+V, Alt+M, Alt+O, Alt+S, Alt+R, Alt+H): the pages. Ctrl+Enter: PLAY. F5: read this PC again. Tab moves between controls, the arrow keys between the modes, Space or Enter presses." Foreground="#BCBCBE" FontWeight="Normal" LineHeight="21" FontSize="14"/>
+                </StackPanel></Grid>
+              </Border>
+              <Border Style="{StaticResource Card}" Margin="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,1,0,0" CornerRadius="0" Padding="0,19">
+                <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="31*"/><ColumnDefinition Width="69*"/></Grid.ColumnDefinitions>
+                  <TextBlock Text="The console launchers still work" Style="{StaticResource H2}" Margin="0,0,26,0" TextWrapping="Wrap" FontSize="20" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA"/>
+                  <StackPanel Grid.Column="1">
+                  <TextBlock Style="{StaticResource Muted}" Margin="0,2,0,0" Text="PLAY_FRAMEGEN.cmd (the same modes as a menu), PLAY_16GB.cmd (the 16 GB RAM profile) and REPORT.cmd (the report) do what @@LAUNCHER_TITLE@@ does. @@LAUNCHER_TITLE@@ starts them for you." Foreground="#BCBCBE" FontWeight="Normal" LineHeight="21" FontSize="14"/>
+                </StackPanel></Grid>
               </Border>
             </StackPanel>
           </ScrollViewer>
@@ -11130,13 +12443,14 @@ $Xaml = @'
       </Grid>
 
       <!-- Status bar -->
-      <Border Grid.Row="2" Background="#080A0F" BorderBrush="#1A202D" BorderThickness="0,1,0,0" Padding="18,7">
+      <Border Grid.Row="2" Background="#111214" BorderBrush="#232631" BorderThickness="0,1,0,0" Padding="22,6">
         <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-          <TextBlock x:Name="StatusText" Foreground="#98A2B3" FontSize="12.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Text="Ready."/>
+          <TextBlock x:Name="StatusText" Foreground="#B6B7BE" FontSize="12.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Text="Ready."/>
           <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="16,0,0,0">
-            <Ellipse x:Name="GameDot" Width="8" Height="8" Fill="#4A5266" VerticalAlignment="Center"/>
-            <TextBlock x:Name="GameState" Text="Game not running" Margin="8,0,0,0" FontSize="12.5" Foreground="#98A2B3" VerticalAlignment="Center"/>
+            <TextBlock x:Name="UpdateHintText" Foreground="#B6B7BE" FontSize="11.5" Margin="0,0,10,0" VerticalAlignment="Center" MaxWidth="220" TextWrapping="Wrap" Visibility="Collapsed"/>
+            <Ellipse x:Name="GameDot" Width="8" Height="8" Fill="#7C7E86" VerticalAlignment="Center"/>
+            <TextBlock x:Name="GameState" Text="Game not running" Margin="8,0,0,0" FontSize="12.5" Foreground="#B6B7BE" VerticalAlignment="Center"/>
           </StackPanel>
         </Grid>
       </Border>
@@ -11144,13 +12458,12 @@ $Xaml = @'
       <!-- Shader prebuild choice & live progress overlay (shown after pressing Play when shaders are not fully built) -->
       <Grid x:Name="PrebuildOverlay" Grid.RowSpan="3" Background="#CC07090E" Visibility="Collapsed" Panel.ZIndex="90">
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="24" Focusable="False">
-          <Border x:Name="PrebuildCard" Width="640" MaxWidth="660" CornerRadius="16" Background="#131720" BorderBrush="#4A3716" BorderThickness="1.5" Padding="24,22">
-            <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="32" ShadowDepth="0" Opacity="0.7"/></Border.Effect>
+          <Border x:Name="PrebuildCard" Width="640" MaxWidth="660" CornerRadius="12" Background="{StaticResource PanelInk}" BorderBrush="{StaticResource AccentRim68502A}" BorderThickness="1.5" Padding="24,16">
             <Grid>
               <!-- Choice Panel -->
               <StackPanel x:Name="PrebuildChoicePanel">
-                <TextBlock Text="SHADERS BEFORE PLAYING" Style="{StaticResource Caps}" Foreground="#FBBF24"/>
-                <TextBlock Text="Prepare shaders before playing?" FontSize="20" FontWeight="Bold" Foreground="#F8FAFC" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                <TextBlock Text="SHADERS BEFORE PLAYING" Style="{StaticResource Caps}" Foreground="{StaticResource AccentPrimary}"/>
+                <TextBlock Text="Prepare shaders before playing?" FontSize="20" FontWeight="Bold" Foreground="#FAFAFB" Margin="0,4,0,0" TextWrapping="Wrap"/>
                 <TextBlock x:Name="PbReason" Style="{StaticResource Muted}" FontSize="13" Margin="0,6,0,14" TextWrapping="Wrap" Text="Shaders are not fully built yet for this GPU, driver, and version."/>
                 <Border x:Name="PbDiskWarnBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,0,0,12">
                   <TextBlock x:Name="PbDiskWarnText" TextWrapping="Wrap" FontSize="12.5" Foreground="#F1DDB8"/>
@@ -11158,7 +12471,7 @@ $Xaml = @'
                 <RadioButton x:Name="PbOptCommon" Style="{StaticResource PrebuildOption}" GroupName="PrebuildChoice" Tag="common" IsChecked="True">
                   <StackPanel>
                     <WrapPanel VerticalAlignment="Center">
-                      <TextBlock x:Name="PbOptCommonTitle" Text="Build the common ones (enough for playing)" FontSize="15" FontWeight="SemiBold" Foreground="#F8FAFC" VerticalAlignment="Center"/>
+                      <TextBlock x:Name="PbOptCommonTitle" Text="Build the common ones (enough for playing)" FontSize="15" FontWeight="SemiBold" Foreground="#FAFAFB" VerticalAlignment="Center"/>
                       <Border Style="{StaticResource PillAccent}" Margin="10,0,0,0" VerticalAlignment="Center">
                         <TextBlock Text="RECOMMENDED" Style="{StaticResource PillText}"/>
                       </Border>
@@ -11168,13 +12481,13 @@ $Xaml = @'
                 </RadioButton>
                 <RadioButton x:Name="PbOptAll" Style="{StaticResource PrebuildOption}" GroupName="PrebuildChoice" Tag="all">
                   <StackPanel>
-                    <TextBlock x:Name="PbOptAllTitle" Text="Build every shader (not needed for playing)" FontSize="15" FontWeight="SemiBold" Foreground="#F8FAFC" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="PbOptAllTitle" Text="Build every shader (not needed for playing)" FontSize="15" FontWeight="SemiBold" Foreground="#FAFAFB" TextWrapping="Wrap"/>
                     <TextBlock x:Name="PbOptAllDesc" Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" TextWrapping="Wrap" Text=""/>
                   </StackPanel>
                 </RadioButton>
                 <RadioButton x:Name="PbOptNow" Style="{StaticResource PrebuildOption}" GroupName="PrebuildChoice" Tag="now">
                   <StackPanel>
-                    <TextBlock x:Name="PbOptNowTitle" Text="Play now" FontSize="15" FontWeight="SemiBold" Foreground="#F8FAFC" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="PbOptNowTitle" Text="Play now" FontSize="15" FontWeight="SemiBold" Foreground="#FAFAFB" TextWrapping="Wrap"/>
                     <TextBlock x:Name="PbOptNowDesc" Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" TextWrapping="Wrap" Text="Shortest wait; some things appear late the first time."/>
                   </StackPanel>
                 </RadioButton>
@@ -11189,16 +12502,16 @@ $Xaml = @'
 
               <!-- Optional Standalone Prepare Shaders Confirmation Panel (does not start the game) -->
               <StackPanel x:Name="PrebuildPreparePanel" Visibility="Collapsed">
-                <TextBlock Text="OPTIONAL: PREPARE SHADERS AHEAD OF TIME" Style="{StaticResource Caps}" Foreground="#FBBF24"/>
-                <TextBlock Text="Prepare shaders now?" FontSize="20" FontWeight="Bold" Foreground="#F8FAFC" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                <TextBlock Text="OPTIONAL: PREPARE SHADERS AHEAD OF TIME" Style="{StaticResource Caps}" Foreground="{StaticResource AccentPrimary}"/>
+                <TextBlock Text="Prepare shaders now?" FontSize="20" FontWeight="Bold" Foreground="#FAFAFB" Margin="0,4,0,0" TextWrapping="Wrap"/>
                 <TextBlock x:Name="PrepIntro" Style="{StaticResource Muted}" FontSize="13" Margin="0,6,0,14" TextWrapping="Wrap"
                            Text="Builds ~8,600 common shaders from your own game files (shaders.rpf) so your first session does not stutter. Does not start the game -- skip this anytime and just click PLAY."/>
-                <Border Background="#0E121A" BorderBrush="#222938" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,12">
+                <Border Background="#14161A" BorderBrush="#363943" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,12">
                   <StackPanel>
                     <TextBlock Text="ESTIMATED TIME" Style="{StaticResource Caps}"/>
                     <TextBlock x:Name="PrepEstTime" Text="Estimating..." FontSize="14.5" FontWeight="SemiBold" Foreground="#3FCF8E" Margin="0,3,0,10" TextWrapping="Wrap"/>
                     <TextBlock Text="DISK SPACE NEEDED (DRIVER + APP SHADER CACHE)" Style="{StaticResource Caps}"/>
-                    <TextBlock x:Name="PrepDiskSpace" Text="Checking drives..." FontSize="13.5" FontWeight="SemiBold" Foreground="#F8FAFC" Margin="0,3,0,10" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="PrepDiskSpace" Text="Checking drives..." FontSize="13.5" FontWeight="SemiBold" Foreground="#FAFAFB" Margin="0,3,0,10" TextWrapping="Wrap"/>
                     <TextBlock Text="MEMORY &amp; CPU LIMIT" Style="{StaticResource Caps}"/>
                     <TextBlock x:Name="PrepRamCap" Text="Capped to stay under ~half of physical RAM, below-normal priority." Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" TextWrapping="Wrap"/>
                   </StackPanel>
@@ -11216,9 +12529,9 @@ $Xaml = @'
 
               <!-- The second engine getting ready (Start-NativeGame); its words are set there, in the player's language. -->
               <StackPanel x:Name="PrebuildNativePanel" Visibility="Collapsed">
-                <TextBlock x:Name="NatTitle" Text="" FontSize="20" FontWeight="Bold" Foreground="#F8FAFC" TextWrapping="Wrap"/>
+                <TextBlock x:Name="NatTitle" Text="" FontSize="20" FontWeight="Bold" Foreground="#FAFAFB" TextWrapping="Wrap"/>
                 <TextBlock x:Name="NatAbout" Style="{StaticResource Muted}" FontSize="13" Margin="0,6,0,16" TextWrapping="Wrap"/>
-                <TextBlock x:Name="NatStep" Text="" FontSize="14.5" FontWeight="SemiBold" Foreground="#F8FAFC" Margin="0,0,0,8" TextWrapping="Wrap"/>
+                <TextBlock x:Name="NatStep" Text="" FontSize="14.5" FontWeight="SemiBold" Foreground="#FAFAFB" Margin="0,0,0,8" TextWrapping="Wrap"/>
                 <ProgressBar x:Name="NatBar" Style="{StaticResource PrebuildBar}" Minimum="0" Maximum="100" Value="0" Margin="0,0,0,8"/>
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -11229,20 +12542,20 @@ $Xaml = @'
 
               <!-- Progress Panel -->
               <StackPanel x:Name="PrebuildProgressPanel" Visibility="Collapsed">
-                <TextBlock Text="BUILDING SHADERS" Style="{StaticResource Caps}" Foreground="#FBBF24"/>
-                <TextBlock x:Name="PbProgTitle" Text="Building shaders..." FontSize="20" FontWeight="Bold" Foreground="#F8FAFC" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                <TextBlock Text="BUILDING SHADERS" Style="{StaticResource Caps}" Foreground="{StaticResource AccentPrimary}"/>
+                <TextBlock x:Name="PbProgTitle" Text="Building shaders..." FontSize="20" FontWeight="Bold" Foreground="#FAFAFB" Margin="0,4,0,0" TextWrapping="Wrap"/>
                 <TextBlock x:Name="PbProgSub" Style="{StaticResource Muted}" FontSize="13" Margin="0,6,0,16" TextWrapping="Wrap" Text="Running at below-normal priority so your PC stays responsive. The game starts by itself when done."/>
                 <ProgressBar x:Name="PbProgBar" Style="{StaticResource PrebuildBar}" Minimum="0" Maximum="100" Value="0" Margin="0,0,0,14"/>
-                <Border Background="#0E121A" BorderBrush="#222938" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,12">
+                <Border Background="#14161A" BorderBrush="#363943" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,12">
                   <Grid>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0" Margin="0,0,8,0">
                       <TextBlock Text="PROGRESS" Style="{StaticResource Caps}"/>
-                      <TextBlock x:Name="PbProgCount" Text="Starting..." FontSize="15" FontWeight="SemiBold" Foreground="#F8FAFC" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                      <TextBlock x:Name="PbProgCount" Text="Starting..." FontSize="15" FontWeight="SemiBold" Foreground="#FAFAFB" Margin="0,4,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Margin="8,0,8,0">
                       <TextBlock Text="RATE" Style="{StaticResource Caps}"/>
-                      <TextBlock x:Name="PbProgRate" Text="--" FontSize="15" FontWeight="SemiBold" Foreground="#FCD34D" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                      <TextBlock x:Name="PbProgRate" Text="--" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource AccentLight}" Margin="0,4,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
                     <StackPanel Grid.Column="2" Margin="8,0,0,0">
                       <TextBlock Text="TIME LEFT" Style="{StaticResource Caps}"/>
@@ -11284,7 +12597,7 @@ try {
     # Read-only text boxes are set here, not in the XAML: one player's Windows refused IsReadOnly in the XAML
     # ("Cannot set unknown member 'System.Windows.Controls.TextBox.IsReadOnly'") and the whole window failed to build.
     foreach ($roName in 'SavesPathText', 'BackupsPathText', 'SavesOutput', 'ModsPathText', 'SetPath', 'RepText') {
-        try { $roBox = $window.FindName($roName); if ($roBox) { $roBox.IsReadOnly = $true; $roBox.Background = [Windows.Media.BrushConverter]::new().ConvertFrom('#10141D') } } catch { }
+        try { $roBox = $window.FindName($roName); if ($roBox) { $roBox.IsReadOnly = $true; $roBox.Background = [Windows.Media.BrushConverter]::new().ConvertFrom('#111112') } } catch { }
     }
 } catch {
     if (Get-Command Exit-LauncherSingleInstance -ErrorAction SilentlyContinue) { Exit-LauncherSingleInstance $script:LauncherInstanceLease }
@@ -11315,12 +12628,12 @@ if ($null -ne $headerIcon -and $ui.HeaderAppIcon) {
 
 $BrushConv = New-Object Windows.Media.BrushConverter
 function New-Brush([string]$Hex) { $b = $BrushConv.ConvertFromString($Hex); $b.Freeze(); $b }
-$Brush = @{ ok = (New-Brush '#3FCF8E'); warn = (New-Brush '#F5B94A'); bad = (New-Brush '#FF6B6B'); none = (New-Brush '#4A5266'); accent = (New-Brush '#F59E0B')
-    badge = (New-Brush '#1D2434'); dark = (New-Brush '#090C12'); white = (New-Brush '#FFFFFF'); text = (New-Brush '#EEF2F8'); run = (New-Brush '#3FCF8E')
-    cardBg = (New-Brush '#121722'); cardBd = (New-Brush '#1F2738')
+$Brush = @{ ok = (New-Brush '#3FCF8E'); warn = (New-Brush '#F5B94A'); bad = (New-Brush '#FF6B6B'); none = (New-Brush '#7C7E86'); accent = (New-Brush '#F59E0B')
+    badge = (New-Brush '#242426'); dark = (New-Brush '#090C12'); white = (New-Brush '#FFFFFF'); text = (New-Brush '#EEF2F8'); run = (New-Brush '#3FCF8E')
+    cardBg = (New-Brush '#181A1F'); cardBd = (New-Brush '#333437')
     okBg = (New-Brush '#0E2119'); okBd = (New-Brush '#245842')
     warnBg = (New-Brush '#211B11'); warnBd = (New-Brush '#5A4520'); warnText = (New-Brush '#F1DDB8')
-    infoBg = (New-Brush '#1A150D'); infoBd = (New-Brush '#5C4114'); muted = (New-Brush '#93A0B6') }
+    infoBg = (New-Brush '#1A150D'); infoBd = (New-Brush '#5C4114'); muted = (New-Brush '#B6B7BE') }
 
 function Set-Status([string]$Text) { if ($ui.StatusText) { $ui.StatusText.Text = $Text } }
 
@@ -11357,13 +12670,52 @@ function Open-Logs {
     if ($logs -and (Test-Path -LiteralPath $logs)) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$logs`"" | Out-Null }
 }
 
+# ---- "Did you know?" on the Play page ----------------------------------------------------------------------------
+
+# Things players ask for that are there already, in English as everything in the window; the same words stand in locales\en.json
+# as launcher.ui.tip_<Id>_title and _text (scripts\tests\launcher-language.ps1 compares them). Page: where "Show me" goes.
+$LauncherTips = @(
+    @{ Id = 'scale'; Page = ''; Title = 'Faster or sharper: you choose'
+        Text = 'The render scale says how large the game draws each frame before DLSS or FSR makes it full size. Less is faster, more is sharper. It is on this page, and in the game under F1, Picture.' }
+    @{ Id = 'profiles'; Page = ''; Title = 'Keep your settings under a name'
+        Text = 'Native keeps up to 10 sets of picture settings, for example one for playing and one for screenshots. In the game: F1, Picture, My profiles.' }
+    @{ Id = 'fps60'; Page = ''; Title = '60 fps with one switch (Native)'
+        Text = 'For RTX 40 and 50 cards. On our RTX 4070, at 1440p in the city by day and without frame generation, the game drew 63 frames a second instead of 50. The picture gets a little softer. Choose Native and turn on "60 fps" on this page; it counts from the next start.' }
+    @{ Id = 'hz60'; Page = ''; Title = '60 Hz screen? Try it without frame generation'
+        Text = 'With frame generation 2x on a 60 Hz screen, only 30 of the frames are real. It looks smooth, but the controls answer late. You can turn it off in the game under F1, Frame generation.' }
+    @{ Id = 'mvfg'; Page = ''; Title = 'Frame generation on any card'
+        Text = 'Xiaohu has a frame generator of its own, MVFG: 2x to 6x, nothing to download. Choose it in the game under F1, Frame generation. It can still tear people who move fast; if you see that, choose another one there.' }
+    @{ Id = 'xess'; Page = ''; Title = 'Intel XeSS makes frames too'
+        Text = 'Not only on Intel cards, always 2x. Run Get-Intel-XeSS.cmd in the Xiaohu folder once, then choose XeSS in the game under F1, Frame generation.' }
+    @{ Id = 'saves'; Page = 'Saves'; Title = 'Bring your saves with you'
+        Text = 'The Saves page takes them from a folder or a zip. Classic and Native each have saves of their own: if Native still shows the old ones, choose Native on the Play page and press "Copy my Classic saves again".' }
+    @{ Id = 'small'; Page = ''; Title = 'A card with 8 GB? Save memory first'
+        Text = 'At 1440p, leave ray tracing and frame generation off: once the card''s memory is full, the game gets much slower. If that is not enough, lower the textures one step in F1, Picture.' }
+    @{ Id = 'rr'; Page = ''; Title = 'Ray Reconstruction costs frames'
+        Text = 'On an RTX 4070 at 1440p it takes about 3 to 9 of 60 frames a second. If you see dots twinkle in the reflections of lamps, turn it off once in F1 and restart the game: they should be gone.' }
+    @{ Id = 'heap'; Page = 'System'; Title = 'NVIDIA card, and a crash after the loading screen?'
+        Text = 'The driver sets aside only 512 MB for shaders. "Fix Shader Heap" on the page This PC gives them more room. Once is usually enough.' }
+)
+# Another one each day, the first in tests and pictures. Nothing is written down for it.
+$script:TipAt = if ($SelfTest -or $Snapshot) { 0 } else { (Get-Date).DayOfYear % $LauncherTips.Count }
+function Show-Tip {
+    $tip = $LauncherTips[$script:TipAt]
+    $ui.TipTitle.Text = $tip.Title
+    $ui.TipText.Text = $tip.Text
+    $ui.TipShowBtn.Visibility = if ($tip.Page) { 'Visible' } else { 'Collapsed' }
+}
+function Show-NextTip {
+    $script:TipAt = ($script:TipAt + 1) % $LauncherTips.Count
+    Show-Tip
+}
+
 # ---- Pages and layout -------------------------------------------------------------------------------------------
 
 function Show-Page([string]$Name) {
     foreach ($p in 'PagePlay', 'PageSystem', 'PageSaves', 'PageMods', 'PageTrophies', 'PageController', 'PageSettings', 'PageReport', 'PageHelp') {
         if ($ui[$p]) { $ui[$p].Visibility = if ($p -eq "Page$Name") { 'Visible' } else { 'Collapsed' } }
     }
-    if ($Name -eq 'Play') { if (Get-WindowGameIni) { Update-GameIniRows }; Update-ModeConflictUi }
+    if ($Name -eq 'Play') { if (Get-WindowGameIni) { Update-GameIniRows }; Update-ModeConflictUi; try { Show-SixtyCard } catch { } }
     elseif ($Name -eq 'System' -and $null -ne $script:AmdnrState) { Show-Amdnr }
     elseif ($Name -eq 'Settings') { Update-SettingsUi -IfChanged }
     elseif ($Name -eq 'Controller') { Update-SettingsUi -IfChanged; Show-PadPage }
@@ -11779,10 +13131,31 @@ function Resolve-VictoryBinary {
     return ''
 }
 
+# The two engines on the Saves page: a save that was put into Classic is not seen in Native, which has a copy of its own.
+function Update-EngineSavesUi($Paths) {
+    $ui.SavesEnginesBox.Visibility = 'Collapsed'
+    if (-not $script:NativeScriptReady -or $Paths.Trouble -or -not $Paths.SavesDir) { return }
+    try {
+        if (-not (Get-NativeExe $repo)) { return }
+        $place = Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo
+        if ($place.Trouble) { return }
+        $engine = if ($script:Engine -eq 'native') { 'native' } else { 'classic' }
+        $has = Test-NativeSaves $place
+        # (Of no use to a player whose PC cannot run it and who never did.)
+        if ($engine -eq 'classic' -and -not $has -and $script:Readings -and $script:Readings.NativeClosed) { return }
+        $lang = Get-AskLanguage
+        $ui.SavesEnginesText.Text = Get-EngineSavesText $place ([string]$Paths.SavesDir) $engine $lang
+        $ui.SavesToNativeBtn.Content = Get-NativeText 'saves_again' @() $lang
+        $ui.SavesToNativeBtn.Visibility = if ($has -and -not $script:ReadOnlyMode) { 'Visible' } else { 'Collapsed' }
+        $ui.SavesEnginesBox.Visibility = 'Visible'
+    } catch { }   # (a folder that cannot be read now: the page is as it was without it)
+}
+
 function Update-SavesUi {
     $p = Get-SavePaths
     $ui.SavesPathText.Text = if ($p.SavesDir) { $p.SavesDir } else { '(unavailable)' }
     $ui.BackupsPathText.Text = if ($p.BackupsDir) { $p.BackupsDir } else { '(unavailable)' }
+    Update-EngineSavesUi $p
     if ($p.Trouble) { $ui.SavesInfoText.Text = $p.Trouble; return }
     foreach ($n in 'SavesDir', 'BackupsDir') { $p[$n] = ConvertTo-LongPath $p[$n] }
     $containers = 0
@@ -12007,8 +13380,22 @@ function Start-SdkTool([string]$CmdFile, [string]$Label, [string]$ButtonName) {
     }
 }
 
+# Before an import, where PLAY starts Native and that has saves of its own: is it to get them too? 'both', 'classic', 'stop', or ''
+# where there is nothing to ask yet (Show-ImportDone looks again).
+function Read-ImportTarget {
+    if (-not $script:NativeScriptReady -or $script:ReadOnlyMode -or $script:Engine -ne 'native') { return '' }
+    $offer = try { Get-ImportOffer (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo) $repo 'native' } catch { '' }
+    if ($offer -ne 'ask') { return '' }
+    $script:EngineAsked = Get-NativeText 'import_for' @() (Get-AskLanguage)
+    $a = "$(if ($SelfTest) { $script:EngineAnswer } else { [System.Windows.MessageBox]::Show($window, $script:EngineAsked, $script:LauncherTitle, 'YesNoCancel', 'Question') })"
+    if ($a -in 'Yes', 'True') { return 'both' }
+    if ($a -in 'No', 'False') { return 'classic' }
+    return 'stop'
+}
+
 # The end of an import: which engine has the saves now, and at once the offer to copy them to Native where that has its own.
 function Show-ImportDone {
+    $for = $script:ImportFor; $script:ImportFor = ''
     $say = { param([string]$Text, $Color) $ui.SavesStatus.Text = $Text; $ui.SavesStatus.Foreground = $Color; Set-Status $Text }
     if (-not $script:NativeScriptReady) { & $say 'Save imported successfully. Existing saves were backed up and game settings were preserved.' $Brush.ok; return }
     $lang = Get-AskLanguage
@@ -12020,9 +13407,15 @@ function Show-ImportDone {
     if ($offer -ne 'ask' -or $script:ReadOnlyMode) { return }
     $later = "$done $(Get-NativeText 'import_later' @((Get-NativeText 'saves_again' @() $lang)) $lang)"
     if ($script:EngineBusy) { & $say $later $Brush.ok; return }   # (PLAY was clicked while the import ran)
-    $script:EngineAsked = Get-NativeText 'import_ask' @() $lang
-    $yes = if ($SelfTest) { $script:EngineAnswer } else { [System.Windows.MessageBox]::Show($window, $script:EngineAsked, $script:LauncherTitle, 'YesNo', 'Question') -eq 'Yes' }
-    if (-not $yes) { & $say $later $Brush.ok; return }
+    # (Answered before the import: not asked twice.)
+    if (-not $for) { $script:EngineAsked = Get-NativeText 'import_ask' @() $lang }
+    $yes = if ($for) { $for -eq 'both' } elseif ($SelfTest) { $script:EngineAnswer } else { [System.Windows.MessageBox]::Show($window, $script:EngineAsked, $script:LauncherTitle, 'YesNo', 'Question') -eq 'Yes' }
+    if (-not $yes) {
+        & $say $later $Brush.ok
+        # (That no is one to the same copy: a click on Native or PLAY does not ask for it again.)
+        if (-not $SelfTest) { Save-NativeOlderTold (Get-BothSaves (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo) (Get-NativeGameDir)) }
+        return
+    }
     $script:EngineBusy = $true
     Set-LaunchButtonsEnabled $false
     $ui.SavesImportFolderBtn.IsEnabled = $false; $ui.SavesImportZipBtn.IsEnabled = $false
@@ -12038,6 +13431,7 @@ function Show-ImportDone {
         $text = if ($ok) { "$(Get-NativeText 'import_both' @() $lang) $(Get-CopyText $r.Copy $lang)" }
             else { "$(Get-NativeText 'import_classic' @() $lang) $(Get-NativeText 'import_not' @($(if ($err) { $err } elseif ($r -and $r.Why) { $r.Why } else { Get-CopyText $r.Copy $lang })) $lang)" }
         $ui.SavesStatus.Text = $text; $ui.SavesStatus.Foreground = if ($ok) { $Brush.ok } else { $Brush.warn }; Set-Status $text
+        Update-SavesUi
     }
 }
 
@@ -12085,6 +13479,15 @@ function Start-SaveImport([string]$ChosenPath) {
         Set-Status $msg
         return
     }
+    $script:ImportFor = Read-ImportTarget
+    if ($script:ImportFor -eq 'stop') {
+        $script:ImportFor = ''
+        $msg = Get-NativeText 'import_stopped' @() (Get-AskLanguage)
+        $ui.SavesStatus.Text = $msg
+        $ui.SavesStatus.Foreground = $Brush.warn
+        Set-Status $msg
+        return
+    }
     $ui.SavesImportFolderBtn.IsEnabled = $false
     $ui.SavesImportZipBtn.IsEnabled = $false
     $ui.SavesStatus.Text = "Importing save from $ChosenPath..."
@@ -12102,6 +13505,7 @@ function Start-SaveImport([string]$ChosenPath) {
         if ($res -and $res.Ok) {
             Show-ImportDone
         } else {
+            $script:ImportFor = ''
             $why = if ($said.Why) { $said.Why } elseif ($err) { $err } else { 'Import failed' }
             $ui.SavesStatus.Text = "Save import failed: $why"
             $ui.SavesStatus.Foreground = $Brush.bad
@@ -12118,12 +13522,17 @@ function Update-Layout([double]$Width = 0) {
     $star = New-Object Windows.GridLength(1, [Windows.GridUnitType]::Star)
     $zero = New-Object Windows.GridLength(0)
     $auto = [Windows.GridLength]::Auto
-    # Play page: Status at a glance strip (4 cols -> 2 cols), inline Render Scale header, ModeGrid (2 cols -> 1 col).
+    # Play page: the four facts (one below the other, or two and two), the render scale beside or below its heading.
     if ($ui.StatusStripGrid) {
-        $ui.StatusStripGrid.Columns = if ($Width -lt 760) { 2 } else { 4 }
+        $ui.StatusStripGrid.Columns = if ($Width -lt 760) { 2 } else { 1 }
     }
+    if ($ui.PlayAbout) { $ui.PlayAbout.Visibility = if ($Width -lt 900) { 'Collapsed' } else { 'Visible' } }
     if ($ui.ModeHdrCol0 -and $ui.ModeHdrCol1 -and $ui.RenderScaleBox) {
-        if ($Width -lt 780) {
+        # (The left column is 60 % of the page, which is 102 wider than $Width; 50 are margins and the scroll bar.)
+        $any = New-Object Windows.Size([double]::PositiveInfinity, [double]::PositiveInfinity)
+        $needs = 50
+        foreach ($e in $ui.ModeHeaderTitle, $ui.RenderScaleBox) { $e.Measure($any); $needs += $e.DesiredSize.Width }
+        if (($Width + 102) * 0.6 -lt $needs) {
             $ui.ModeHdrCol0.Width = $star; $ui.ModeHdrCol1.Width = $zero
             [Windows.Controls.Grid]::SetColumn($ui.RenderScaleBox, 0); [Windows.Controls.Grid]::SetRow($ui.RenderScaleBox, 1)
             $ui.RenderScaleBox.Margin = New-Object Windows.Thickness(0, 10, 0, 0)
@@ -12135,10 +13544,12 @@ function Update-Layout([double]$Width = 0) {
             $ui.RenderScaleBox.HorizontalAlignment = 'Right'
         }
     }
-    $ui.ModeGrid.Columns = if ($Width -lt 640) { 1 } else { 2 }
     if ($ui.ScaleGrid) { $ui.ScaleGrid.Columns = 2 }
+    $compactWas = $script:CompactPlayBar
     $script:CompactPlayBar = $Width -lt 740
-    $ui.PlayNote.Visibility = if ($script:CompactPlayBar) { 'Collapsed' } else { 'Visible' }
+    if ($compactWas -ne $script:CompactPlayBar -and (Get-Command Show-SixtyCard -ErrorAction SilentlyContinue)) { try { Show-SixtyCard } catch { } }
+    $ui.PlaySummary.FontSize = if ($script:CompactPlayBar) { 14 } else { 20 }
+    $ui.PlayPcBadgeBtn.FontSize = if ($Width -lt 640) { 14.5 } else { 18 }
     if ($ui.PlayPrepareBtn) { $ui.PlayPrepareBtn.Visibility = if ($Width -lt 760) { 'Collapsed' } else { 'Visible' } }
     if ($ui.PlayReportQuickBtn) { $ui.PlayReportQuickBtn.Visibility = if ($Width -lt 600) { 'Collapsed' } else { 'Visible' } }
     if (Get-Command Update-ModeVisuals -ErrorAction SilentlyContinue) { Update-ModeVisuals }
@@ -12388,6 +13799,8 @@ function Show-UpdateBanner {
             $ui.UpdateLaterBtn.IsEnabled = $true
         }
     }
+    # (It stands above the modes and scrolls with them.)
+    if ($ui.UpdateBanner.Visibility -ne 'Visible') { $ui.PlayScroll.ScrollToTop() }
     $ui.UpdateBanner.Visibility = 'Visible'
 }
 
@@ -12428,7 +13841,8 @@ function Start-UpdateCheck([switch]$Manual) {
         $isManual = [bool]$script:UpdateCheckManual
         $script:UpdateBusy = $false
         if ($ui.UpdateCheckBtn) { $ui.UpdateCheckBtn.IsEnabled = $true }
-        try { $null = Set-LastUpdateCheckUtc $script:SettingsDir ([DateTime]::UtcNow) } catch { }
+        $stamp = if ($err) { $null } else { Get-UpdateCheckStamp $res }
+        if ($null -ne $stamp) { try { $null = Set-LastUpdateCheckUtc $script:SettingsDir $stamp } catch { } }
         if ($err -or -not $res) {
             $msg = if ($err) { "Offline or unable to reach GitHub ($err)." } else { 'Could not check for updates (offline or network unreachable).' }
             if ($isManual) {
@@ -12585,12 +13999,28 @@ $script:ModeFromUser = $false
 $script:Recommended = ''
 
 $script:OwnScale = $null
+# The render scale chosen in the settings, which goes before the two buttons of this page: Label and Scale, as the line under PLAY has them.
+$script:KeptScale = $null
 function Get-ModeInfo([string]$Id) { $Modes | Where-Object { $_.Id -eq $Id } | Select-Object -First 1 }
+
+# What Native draws at its next start, in percent of the width: its own menu goes before the settings, and those before the two buttons of the
+# Play page. Held: "60 fps" makes less of it than was chosen (sixty.rs and begin.rs: Balanced at the most), the percent is what is left then.
+function Get-NativeScaleShown {
+    $menu = Read-VictorySettingsMap (Get-SettingsPath)
+    $place = Get-NativePlace $menu $repo
+    $said = "$((Read-NativeKeptRows $place).Ini['upscaler_mode'])"
+    if (-not $said) { $said = if ($script:OwnScale) { "$($script:OwnScale.Scale)" } elseif ($script:KeptScale) { "$($script:KeptScale.Scale)" } else { Get-NativeKeptScale $menu $place } }
+    $word = $said.Trim().ToLowerInvariant() -replace '[ _-]', ''
+    $known = @{ native = 100; dlaa = 100; ultraquality = 77; quality = 67; balanced = 58; performance = 50; ultraperformance = 33 }
+    $percent = if (-not $word) { Get-PlayScalePercent $true (Get-NativeCardMB) ([bool]($script:Readings -and $script:Readings.NativeRadeon)) } elseif ($known.ContainsKey($word)) { $known[$word] } else { ConvertTo-ScalePercent $said }
+    $held = $percent -gt 58 -and (Test-SixtyPlays)
+    return @{ Percent = [int]$(if ($held) { 58 } else { $percent }); Held = $held }
+}
 
 function Update-ModeVisuals {
     foreach ($m in $Modes) {
         $on = $m.Id -eq $script:Mode
-        $ui["Badge$($m.Id)"].Background = if ($on) { $Brush.accent } else { $Brush.badge }
+        $ui["Badge$($m.Id)"].Background = if ($on) { $ui.RootBorder.Resources['AccentStrong'] } else { $Brush.badge }
         $ui["BadgeText$($m.Id)"].Foreground = if ($on) { $Brush.dark } else { $Brush.text }
         $ui["ForPc$($m.Id)"].Visibility = if ($m.Id -eq $script:Recommended) { 'Visible' } else { 'Collapsed' }
     }
@@ -12598,6 +14028,25 @@ function Update-ModeVisuals {
     $rsInfo = Get-RenderScaleInfo $script:RenderScale
     # (Set for the player as a line of victory-settings.txt, which goes before the choice above it.)
     if ($script:OwnScale) { $rsInfo = $script:OwnScale }
+    elseif ($script:KeptScale) { $rsInfo = $script:KeptScale }
+    # (Native draws something else than the two buttons say for a new player with a fast card, on a card of 6 GB and beside "60 fps".)
+    $held = $false
+    if ($script:Engine -eq 'native' -and $script:NativeScriptReady) {
+        try {
+            $shown = Get-NativeScaleShown
+            $held = $shown.Held
+            if ($shown.Percent -gt 0 -and $shown.Percent -ne (ConvertTo-ScalePercent "$($rsInfo.Scale)")) {
+                $name = @{ 100 = 'Native / DLAA'; 77 = 'Ultra Quality'; 75 = 'High'; 67 = 'Quality'; 58 = 'Medium'; 50 = 'Performance'; 33 = 'Ultra Performance' }[$shown.Percent]
+                $rsInfo = @{ Label = $(if ($name) { $name } else { "$($shown.Percent)%" }); Scale = ($shown.Percent / 100.0).ToString('0.##', [Globalization.CultureInfo]::InvariantCulture) }
+            }
+        } catch { }
+    }
+    if ($ui.ScaleHeld) {
+        $ui.ScaleHeld.Text = if ($held) { Get-LauncherText 'launcher.scale.fps60' '"60 fps" is on and holds this at {0}% or less, so that the card can reach 60. Turn it off to choose more.' @(58) (Get-AskLanguage) } else { '' }
+        $ui.ScaleHeld.Visibility = if ($held) { 'Visible' } else { 'Collapsed' }
+    }
+    # (4x by itself is Classic's: Native starts with 2x, and with none on a card of 8 GB.)
+    if ($ui.ModeHint) { $ui.ModeHint.Visibility = if ($script:Engine -eq 'native') { 'Collapsed' } else { 'Visible' } }
     $label = if ($script:Mode -eq '16') { '16 GB RAM profile' } else { "Mode $($script:Mode)" }
     if ($script:CompactPlayBar) {
         $ui.PlaySummary.Text = "${label}  |  Render scale: $($rsInfo.Label) ($($rsInfo.Scale))"
@@ -12609,6 +14058,7 @@ function Update-ModeVisuals {
     if ($script:Engine -eq 'native') {
         $ui.PlayNote.Text = Get-NativeText 'now_native' @() (Get-AskLanguage)
         if (Test-NativeModeCut $script:Mode (Get-NativeCardMB)) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText 'mode_cut' @([int][Math]::Round((Get-NativeCardMB) / 1024.0)) (Get-AskLanguage))" }
+        if (Test-NativeFgCut $script:Mode (Get-NativeCardMB) (Test-AmdCard "$($script:Readings.GpuName)")) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText 'fg_cut' @([int][Math]::Round((Get-NativeCardMB) / 1024.0)) (Get-AskLanguage))" }
         # (Said, and who counts stays as it is: what the player chose by name goes before the page.)
         try {
             $menu = Read-VictorySettingsMap (Get-SettingsPath)
@@ -12621,8 +14071,13 @@ function Update-ModeVisuals {
             }
             if ($note) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText $note.Key $note.With (Get-AskLanguage))" }
         } catch { }
-        try { $menu = Read-VictorySettingsMap (Get-SettingsPath); $kept = Get-NativeKeptScale $menu (Get-NativePlace $menu $repo); if ($kept) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText 'scale_kept' @($kept) (Get-AskLanguage))" } } catch { }
+        try { $menu = Read-VictorySettingsMap (Get-SettingsPath); $kept = Get-NativeKeptScale $menu (Get-NativePlace $menu $repo); if ($kept -and -not $held) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText 'scale_kept' @($kept) (Get-AskLanguage))" } } catch { }
     }
+    # A small window has no room for how the game starts. That Native starts with less than the page says (Series S, no generated frames, 1080
+    # lines, another render scale) is said there too.
+    $plain = if ($script:Engine -eq 'native') { Get-NativeText 'now_native' @() (Get-AskLanguage) } else { '' }
+    if ($script:CompactPlayBar -and $plain -and $ui.PlayNote.Text.StartsWith($plain)) { $ui.PlayNote.Text = $ui.PlayNote.Text.Substring($plain.Length).Trim() }
+    $ui.PlayNote.Visibility = if ($script:CompactPlayBar -and (-not $plain -or -not $ui.PlayNote.Text)) { 'Collapsed' } else { 'Visible' }
     if (Get-Command Show-NeuralNote -ErrorAction SilentlyContinue) { Show-NeuralNote }
     Update-BetterPicUi
     Update-ModeConflictUi
@@ -12815,6 +14270,7 @@ function Invoke-ModeClicked([string]$Id) {
     $ui.RecUse.IsEnabled = $script:Recommended -and $script:Mode -ne $script:Recommended
     Update-ModeVisuals
     if ($script:F1Model) { $script:SetStamp = ''; Update-SettingsUi }
+    try { Show-SixtyCard } catch { }
     Show-WeakCpu
     Start-ShaderStatusRefresh
 }
@@ -12884,9 +14340,52 @@ function Select-Mode([string]$Id, [switch]$FromUser) {
 function Select-RenderScale([string]$Choice) {
     $id = Resolve-RenderScale $Choice
     $script:RenderScale = $id
+    $script:KeptScale = $null
+    if ($ui.ScaleKept) { $ui.ScaleKept.Visibility = 'Collapsed' }
     $rb = if ($id -eq 'high') { $ui.ScaleHigh } else { $ui.ScaleMedium }
     if ($rb -and -not $rb.IsChecked) { $script:Selecting = $true; $rb.IsChecked = $true; $script:Selecting = $false }
     Update-ModeVisuals
+}
+
+# The two buttons and the slider of the settings are one setting: where the slider stands at a value of its own, none of the two is on, and
+# that value is said beside them.
+function Show-KeptScale {
+    if (-not $ui.ScaleKept) { return }
+    $item = if ($script:F1Model -and $script:F1Model.ItemsById.ContainsKey('upscaler_mode')) { $script:F1Model.ItemsById['upscaler_mode'] } else { $null }
+    $was = "$(if ($script:KeptScale) { $script:KeptScale.Label })"
+    $script:KeptScale = $null
+    if ($item -and $item.Scale -and $item.CurrentId -ine $item.DefaultId -and -not $script:RenderScaleChangedInSession) {
+        $part = ((Get-ScalePercent $item.Slider $item.CurrentId) / 100.0).ToString('0.##', [Globalization.CultureInfo]::InvariantCulture)
+        $script:KeptScale = @{ Label = (Get-ScaleText $item $item.CurrentId); Scale = $part }
+    }
+    $script:Selecting = $true
+    try {
+        if ($script:KeptScale) {
+            $ui.ScaleMedium.IsChecked = $false; $ui.ScaleHigh.IsChecked = $false
+            $ui.ScaleKept.Text = (Resolve-LocaleText (Read-LocaleCatalog $repo $script:F1Model.LocaleTag).Messages 'launcher.scale.kept' 'From the settings: {0}').Replace('{0}', $script:KeptScale.Label)
+        } else {
+            (& { if ($script:RenderScale -eq 'high') { $ui.ScaleHigh } else { $ui.ScaleMedium } }).IsChecked = $true
+        }
+    } finally { $script:Selecting = $false }
+    $ui.ScaleKept.Visibility = if ($script:KeptScale) { 'Visible' } else { 'Collapsed' }
+    # (The line beside the buttons needs room of its own.)
+    if ($was -cne "$(if ($script:KeptScale) { $script:KeptScale.Label })") { Update-ModeVisuals; Update-Layout }
+}
+
+# What a start is told of the two buttons: nothing (Medium that nobody clicked) while the settings' own value goes before them. High handed on
+# would go over a scale that only the game's settings.ini has, against what stands beside the buttons.
+function Get-StartRenderScale { if ($script:KeptScale) { 'medium' } else { $script:RenderScale } }
+
+# One of the two buttons was clicked: what the slider had gives way at once, and its default stands at the button's value.
+function Reset-KeptScale {
+    $item = if ($script:F1Model -and $script:F1Model.ItemsById.ContainsKey('upscaler_mode')) { $script:F1Model.ItemsById['upscaler_mode'] } else { $null }
+    if (-not $item -or -not $item.Scale -or $script:ReadOnlyMode) { return }
+    if ($item.CurrentId -ine $item.DefaultId) {
+        Invoke-F1SettingChange $item $item.DefaultId
+        $script:RenderScaleChangedInSession = $true
+    }
+    $script:SetStamp = ''
+    Update-SettingsUi
 }
 
 function Save-RenderScale {
@@ -13295,7 +14794,8 @@ function Start-Readings {
 function Show-Readings($r, $err) {
     if (-not $r) { Set-Status "This PC could not be read: $err"; foreach ($x in $SysRows) { Set-Row $x.Id 'none' 'not read' '' }; $ui.RebarActions.Visibility = 'Collapsed'; $ui.Card6Actions.Visibility = 'Collapsed'; $ui.Card6ApplyBtn.IsEnabled = $false; $ui.NvHeapActions.Visibility = 'Collapsed'; $ui.NvHeapFixBtn.IsEnabled = $false; return }
     $script:Readings = $r
-    if ($r.NativeClosed -or $r.NativeRadeon -or $ui.EngineNative.Opacity -lt 1) { Update-EngineUi }
+    if ($r.NativeClosed -or $r.NativeRadeon -or $ui.EngineNative.Opacity -lt 1 -or (Get-ChosenEngine) -ne $script:Engine) { Update-EngineUi }
+    try { Show-SixtyCard } catch { }
     $limit = [int64]$r.Card8BelowMB
     $card6Limit = if ($r.Card6BelowMB -gt 0) { [int64]$r.Card6BelowMB } else { [int64]7000 }
     # Card
@@ -13475,6 +14975,7 @@ function Show-Readings($r, $err) {
     $ui.RecUse.IsEnabled = $script:Mode -ne $script:Recommended
     if (-not $script:ModeFromUser -and -not $script:ModeSaved) { Select-Mode $script:Recommended }
     Update-ModeVisuals
+    try { Show-SixtyCard } catch { }
     $ui.RecUse.IsEnabled = $script:Mode -ne $script:Recommended
     Show-WeakCpu
     Update-Ask
@@ -13545,8 +15046,14 @@ function Save-F1Slider($Slider) {
     $row = $Slider.Tag
     if (-not $row.Rest.IsEnabled) { return }
     $row.Rest.Stop()
-    $id = Get-F1SliderId $row.Item.Slider $Slider.Value ([string]$row.Item.DefaultId)
     $saved = if ($script:F1Model -and $script:F1Model.ItemsById.ContainsKey($row.Item.Id)) { [string]$script:F1Model.ItemsById[$row.Item.Id].CurrentId } else { [string]$row.Item.CurrentId }
+    # (Moved away and back to where it stood: nothing was chosen.)
+    if ($row.Size -and [int]$Slider.Value -eq (Get-F1SliderAt $row.Item.Slider $saved)) {
+        $row.Text.Text = Get-F1SliderText $row.Item $saved
+        $row.Size.Text = Get-ScaleNote $row.Item $saved
+        return
+    }
+    $id = Get-F1SliderId $row.Item.Slider $Slider.Value ([string]$row.Item.DefaultId)
     if ($id -ine $saved) { Invoke-F1SettingChange $row.Item $id }
 }
 
@@ -13573,7 +15080,21 @@ function New-F1SliderControl($Item) {
     $rest.Interval = [TimeSpan]::FromMilliseconds(450)
     $rest.Tag = $sl
     $rest.Add_Tick({ param($s, $e) Save-F1Slider $s.Tag })
-    $sl.Tag = @{ Item = $Item; Text = $text; Rest = $rest }
+    # Under the render scale's: the size that is really drawn.
+    $size = $null
+    if ($Item.Scale) {
+        $size = New-Object Windows.Controls.TextBlock
+        $size.FontSize = 12
+        $size.Foreground = $Brush.muted
+        $size.TextWrapping = 'Wrap'
+        $size.TextAlignment = 'Right'
+        # (As wide as the slider: its column is as wide as what stands in it, so a long note never wrapped and pushed the row's name out of the page.)
+        $size.MaxWidth = 248
+        $size.HorizontalAlignment = 'Right'
+        $size.Margin = New-Object Windows.Thickness(0, 2, 0, 0)
+        $size.Text = Get-ScaleNote $Item $Item.CurrentId
+    }
+    $sl.Tag = @{ Item = $Item; Text = $text; Rest = $rest; Size = $size }
     $sl.Add_ValueChanged({
             param($s, $e)
             if ($script:F1Syncing) { return }
@@ -13581,7 +15102,9 @@ function New-F1SliderControl($Item) {
             $to = Get-F1SliderPlace $row.Item.Slider $e.NewValue $e.OldValue ([Windows.Input.Mouse]::LeftButton -eq 'Pressed')
             # (Comes here again with the place it goes to.)
             if ($to -ne $e.NewValue) { $s.Value = $to; return }
-            $row.Text.Text = Get-F1SliderText $(if ($script:F1Model) { $script:F1Model.ItemsById[$row.Item.Id] } else { $row.Item }) (Get-F1SliderId $row.Item.Slider $to ([string]$row.Item.DefaultId)) $(if ($script:F1Model) { $script:F1Model.TimesShown } else { 1 })
+            $id = Get-F1SliderId $row.Item.Slider $to ([string]$row.Item.DefaultId)
+            $row.Text.Text = Get-F1SliderText $(if ($script:F1Model) { $script:F1Model.ItemsById[$row.Item.Id] } else { $row.Item }) $id $(if ($script:F1Model) { $script:F1Model.TimesShown } else { 1 })
+            if ($row.Size) { $row.Size.Text = Get-ScaleNote $row.Item $id }
             $row.Rest.Stop()
             $row.Rest.Start()
         })
@@ -13601,6 +15124,7 @@ function New-F1SliderControl($Item) {
     $box.VerticalAlignment = 'Center'
     [void]$box.Children.Add($text)
     [void]$box.Children.Add($sl)
+    if ($size) { [void]$box.Children.Add($size) }
     return @{ Box = $box; Slider = $sl; Text = $text }
 }
 
@@ -13781,7 +15305,7 @@ function Add-F1SectionCards($Page, $HostPanel, [hashtable]$Controls) {
         if ($grp.Label) {
             $title = New-Object Windows.Controls.TextBlock
             $title.Style = $ui.RootBorder.FindResource('Caps')
-            $title.Foreground = $Brush.accent
+            $title.Foreground = $ui.RootBorder.Resources['AccentStrong']
             $title.Text = $grp.Label
             $title.Margin = New-Object Windows.Thickness(0, 0, 0, 8)
             [void]$sp.Children.Add($title)
@@ -13976,6 +15500,14 @@ function Sync-F1ControlsFromEntries($Entries) {
                 } elseif ($entry.Kind -eq 'slider') {
                     # (Not under a hand that moves it on: what it stands at is saved next.)
                     if ($entry.Control.Tag.Rest.IsEnabled) { continue }
+                    # (The end and the default of the render scale's go by other rows, the mode and the engine.)
+                    if ($item.Scale) {
+                        $entry.Control.Tag.Item = $item
+                        $entry.Control.Minimum = $item.Slider.Min
+                        $entry.Control.Maximum = $item.Slider.Max
+                        $entry.Control.Ticks = New-Object Windows.Media.DoubleCollection(, [double[]]@($item.Slider.Stops))
+                        $entry.Control.Tag.Size.Text = Get-ScaleNote $item $item.CurrentId
+                    }
                     $entry.Control.Value = Get-F1SliderAt $entry.Control.Tag.Item.Slider $item.CurrentId
                     $entry.Text.Text = Get-F1SliderText $item $item.CurrentId $script:F1Model.TimesShown
                 } else {
@@ -14062,16 +15594,21 @@ function Start-F1SchemaLoad {
 function Update-SettingsUi([switch]$IfChanged) {
     $path = Get-SettingsPath
     $stamp = Get-FileStamp $path
+    if ($script:NativeScriptReady) { $stamp = "$stamp|$(Get-SixtyKept)" }   # (F1 can have changed it while the game ran.)
     if ($IfChanged -and $stamp -eq $script:SetStamp -and "$($script:Mode)" -eq $script:F1RtMode) { return }
     $script:F1RtMode = "$($script:Mode)"
     $info = @{}
     $entries = Read-SettingsFile $path $info
     $script:SetStamp = $stamp
     $ui.SetPath.Text = $path
-    if (-not $SelfTest -and (Get-Command Set-UiLanguage -ErrorAction SilentlyContinue)) { try { Set-UiLanguage $window $repo (Resolve-LocaleTag (Get-DesiredLocaleTag $entries)) } catch { } }
+    if (-not $SelfTest -and (Get-Command Set-UiLanguage -ErrorAction SilentlyContinue)) {
+        try { $was = $UiText.Tag; Set-UiLanguage $window $repo (Resolve-LocaleTag (Get-DesiredLocaleTag $entries)); if ($UiText.Tag -cne $was) { Update-Layout } } catch { }
+    }
     Update-EngineUi $entries
+    try { Show-SixtyCard } catch { $ui.SixtyCard.Visibility = 'Collapsed' }
     if ($script:NativeScriptReady) { try { Update-ShaderFolderUi } catch { $ui.ShaderFolderBox.Visibility = 'Collapsed' } }
     if ($script:F1Schema) { Sync-F1ControlsFromEntries $entries }
+    Show-KeptScale
     $t = New-Object Data.DataTable
     foreach ($c in 'Raw', 'Name', 'Shown', 'Kind', 'Note') { [void]$t.Columns.Add($c) }
     $settings = @($entries | Where-Object { $_.Kind -eq 'setting' })
@@ -14186,6 +15723,49 @@ function Sync-CloseWhilePlayingChk {
     $ui.CloseOnPlayChk.IsChecked = [bool]$script:CloseWhilePlaying
     $ui.CloseOnPlayChk.Content = if ($script:CloseWhilePlaying) { 'On' } else { 'Off' }
     $script:CloseWhilePlayingSyncing = $false
+}
+
+# Only this detached palette source changes. The UI tree and existing handlers stay live.
+function Set-XiaohuAccent($Choice) {
+    $tones = switch ([string]$Choice.Tag) {
+        'white' { 'F4F5F7 D2D5DD FFFFFF FFFFFF FFFFFF A5A9B2 66686F 303034 242529 414246' }
+        'cyan' { '42D9F5 16BCE1 80E7FF ABF2FF E0FBFF 328BA2 305D6C 183037 19252A 1B3B44' }
+        'green' { '54E59C 2CC982 8EF5BC B3FFD9 E5FFF2 369964 336648 1D3229 1A2722 21402F' }
+        'purple' { 'C09BFF A67CFA D6BAFF E0CEFF F5EEFF 8F66C9 5E497D 2E263E 24202D 392F4A' }
+    }
+    $table = $null
+    if ($tones) {
+        $table = @{}
+        $rgb = $tones.Split(' ')
+        $roles = 'Primary','Strong','Light','Focus','Glint','Edge','Rim','Selected','Inset','Highlight'
+        for ($i = 0; $i -lt $roles.Count; $i++) {
+            $table[$roles[$i]] = [Windows.Media.ColorConverter]::ConvertFromString('#' + $rgb[$i])
+        }
+        # Preserve the opacity of each decorative stop in the original gradients.
+        $alpha = @{
+            Focus = '0D 28 2B 85'
+            Glint = '00 08 18 26 33 4F A5'
+            Light = '00 50 56 E3'
+            Primary = '00 05 06 07 1C 4A 9D C0'
+            Strong = '00 19 1B 21 2A 69 7D 80 D2'
+        }
+        foreach ($role in $alpha.Keys) {
+            $color = $table[$role]
+            foreach ($a in $alpha[$role].Split(' ')) {
+                $table[$role + $a] = [Windows.Media.Color]::FromArgb([Convert]::ToByte($a, 16), $color.R, $color.G, $color.B)
+            }
+        }
+    }
+    $ui.RootBorder.Resources['AccentPalette'].Tag = $table
+    # (In English: launcher-language.ps1 puts it into the player's language, now and when that changes.)
+    $ui.AccentName.Text = @{ amber = 'Amber'; white = 'White'; cyan = 'Turquoise'; green = 'Green'; purple = 'Purple' }[[string]$Choice.Tag]
+}
+
+function Sync-AccentChoice {
+    if (-not $ui.AccentChoices) { return }
+    $saved = Get-SavedAccent $script:SettingsDir
+    $script:AccentSyncing = $true
+    try { foreach ($choice in $ui.AccentChoices.Children) { if ($choice.Tag -eq $saved) { $choice.IsChecked = $true; Set-XiaohuAccent $choice } } } finally { $script:AccentSyncing = $false }
 }
 
 function Show-LastRunSummary($Summary) {
@@ -14319,7 +15899,7 @@ function Show-WeakCpu {
     if ($plan.Set.Count -and $script:Mode -in '1', '2', '4', '6', '9' -and -not $r.NoDlss -and -not $r.IsIntel) { $sets += & $say 'series_x' }
     $offer = if ($sets.Count) { Get-WeakCpuOffer $cpu.Name $cpu.Threads $script:PlayLimit $on ("$((Read-LauncherIni $script:SettingsDir)[$WeakCpuIniKey])" -eq 'no') } else { '' }
     # Not beside a question, and not by the threads alone where the player has said what matters: that answer took them into account.
-    if ($script:AskState -or ($offer -eq 'few' -and "$((Read-LauncherIni $script:SettingsDir)['wish'])" -in 'fps', 'balanced', 'picture')) { $offer = '' }
+    if ($script:AskState -or ($offer -eq 'few' -and "$((Read-LauncherIni $script:SettingsDir)['wish'])" -in 'fps', 'balanced', 'picture', 'pro')) { $offer = '' }
     $sets += & $say 'stays'
     # Native comes first: it spares the processor and takes nothing from the picture. (The preset is Classic's.)
     $advise = if (-not $script:NativeScriptReady -or $script:EngineForced -or $script:EngineBusy -or $script:AskState) { '' }
@@ -14411,7 +15991,9 @@ function Hide-AskCard {
 
 function Show-WishQuestion([string]$Lang) {
     $w = { param($k) Get-WishText $k @() $Lang }
-    Show-AskCard 'wish' (& $w 'title') @(& $w 'about') @(@{ Id = 'wish:fps'; Text = & $w 'fps' }, @{ Id = 'wish:balanced'; Text = & $w 'balanced' }, @{ Id = 'wish:picture'; Text = & $w 'picture' }) @{ Id = 'wish:skip'; Text = & $w 'skip' }
+    $answers = @(@{ Id = 'wish:fps'; Text = & $w 'fps' }, @{ Id = 'wish:balanced'; Text = & $w 'balanced' }, @{ Id = 'wish:picture'; Text = & $w 'picture' })
+    if ($script:Readings -and (Test-ProOffered (Get-AskPc))) { $answers += @{ Id = 'wish:pro'; Text = & $w 'pro' } }
+    Show-AskCard 'wish' (& $w 'title') @(& $w 'about') $answers @{ Id = 'wish:skip'; Text = & $w 'skip' }
 }
 function Show-HowQuestion([string]$Lang, [double]$Minutes) {
     $w = { param($k) Get-WishText $k @() $Lang }
@@ -14447,6 +16029,7 @@ function Get-AskPc {
 # The lines for what was set last, from what launcher.ini keeps for Undo.
 function Get-AskDoneLines([hashtable]$Ini, $St, [string]$Lang) {
     $next = Get-WishText 'from_next' @() $Lang
+    if ("$($Ini['undo_about'])" -eq 'wish' -and "$($Ini['wish'])" -eq 'pro') { return @((Get-WishText 'pro_said' @() $Lang), "$(Get-WishText 'pro_why' @() $Lang) $next") }
     if ("$($Ini['undo_about'])" -eq 'wish' -and "$($Ini['wish'])" -in 'fps', 'balanced', 'picture') {
         $said = Get-WishSaid (Get-WishPlan "$($Ini['wish'])" (Get-AskPc) $St) $Lang
         return @($said[0], "$($said[1]) $next")
@@ -14533,6 +16116,15 @@ function Invoke-Ask([string]$Id) {
                 $plan = Get-WishPlan $wish (Get-AskPc) $st
                 Save-WishChanges (Get-SettingsPath) $dir (Get-WishChanges $plan.Set $st -Whole) $wish 'wish'
                 if ($script:IsFreshVisualStart) { if ($wish -ne 'fps') { Save-StartVisMark '1' }; Show-Readings $script:Readings $null }
+                $script:AskAgain = $false; $script:AskClosed = $false; $script:HowAsked = $false
+                Update-AfterAsk
+                $script:AskState = ''
+                Update-Ask
+            }
+            '^wish:pro$' {
+                Save-WishChanges (Get-SettingsPath) $dir (Get-ProChanges (Get-AskPc) (Get-AskNow)) 'pro' 'wish'
+                $script:ModeFromUser = $false; $script:ModeChangedInSession = $true
+                if ($script:IsFreshVisualStart) { Show-Readings $script:Readings $null }
                 $script:AskAgain = $false; $script:AskClosed = $false; $script:HowAsked = $false
                 Update-AfterAsk
                 $script:AskState = ''
@@ -14848,7 +16440,7 @@ function Set-LaunchButtonsEnabled([bool]$Enabled) {
     if ($ui.PlayPrepareBtn) { $ui.PlayPrepareBtn.IsEnabled = $classic }
     $ui.PreloadBtn.IsEnabled = $classic
     $ui.SetPreloadBtn.IsEnabled = $classic
-    if (-not $Enabled -or -not $script:EngineBusy) { foreach ($n in 'EngineClassic', 'EngineNative', 'EngineSavesBtn') { $ui[$n].IsEnabled = $Enabled } }
+    if (-not $Enabled -or -not $script:EngineBusy) { foreach ($n in 'EngineClassic', 'EngineNative', 'EngineSavesBtn', 'SavesToNativeBtn') { $ui[$n].IsEnabled = $Enabled } }
     if ($script:Readings -and $script:Readings.NativeClosed) { $ui.EngineNative.IsEnabled = $false }
     $script:LaunchEnabled = $Enabled
     Show-EngineHeld
@@ -15409,7 +17001,7 @@ function Confirm-ClearLeftoverGameProcesses {
 function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     if (-not (Test-PlaythroughReady)) { return }
     $pipeElig = [bool]($script:PipelineLruCapEligibility -and $script:PipelineLruCapEligibility.Eligible)
-    $launch = Resolve-LauncherPlayLaunch -SettingsPath (Get-SettingsPath) -Mode $script:Mode -RenderScale $script:RenderScale -FlipCover $script:FlipCover `
+    $launch = Resolve-LauncherPlayLaunch -SettingsPath (Get-SettingsPath) -Mode $script:Mode -RenderScale (Get-StartRenderScale) -FlipCover $script:FlipCover `
         -PipelineLruCap 'off' -PipelineLruCapEligible $pipeElig `
         -ModeChangedInSession ([bool]$script:ModeChangedInSession -and -not [bool]$script:Ram16ChangedInSettings) `
         -RenderScaleChangedInSession ([bool]$script:RenderScaleChangedInSession) `
@@ -15774,6 +17366,7 @@ function Start-Game {
         if (($script:EngineForced -eq 'native' -or (-not $script:EngineForced -and (Get-EngineChoice (Read-VictorySettingsMap (Get-SettingsPath))) -eq 'native')) -and -not (Get-NativeExe $repo)) {
             Show-EngineFail 'fail_start' (Get-NativeText 'pc_files' @((Get-NativeMissingFiles $repo) -join ', ') (Get-AskLanguage)); return
         }
+        Find-EngineOfPc
         if ((Get-ChosenEngine) -eq 'native') { Start-NativeGame; return }
     }
     Save-Mode
@@ -15870,6 +17463,7 @@ $script:CardMBSeen = [int64]0
 $script:EngineLook = $null           # the self-test's, in place of $LookAtPc: what this PC is
 $script:NativeGiveUp = $false       # the window was closed while the game had not opened its own
 $script:EngineAsked = ''; $script:EngineAnswer = $true   # the self-test's: what was asked, and what it answers
+$script:ImportFor = ''               # what was answered before the import under way (Read-ImportTarget)
 $script:EngineTable = $null         # what the second engine makes of each row, read once
 $script:LaunchEnabled = $true
 $script:EngineHeld = $false         # both buttons are shut, and it is said (Show-EngineHeld)
@@ -15878,13 +17472,106 @@ $script:Nat = $null                 # the start under way: Exe, Place, Game, Pla
 $NativeTimer = New-Object Windows.Threading.DispatcherTimer
 $NativeTimer.Interval = [TimeSpan]::FromMilliseconds(400)
 
+$script:EnginePc = $null            # Card and Closed, read by PLAY itself where it was pressed before this PC was read
+
+# The engine where the player has chosen none, by the card. Classic as long as that is not known.
+function Get-EngineOfPc {
+    $pc = if ($script:Readings) { @{ Card = "$($script:Readings.GpuName)"; Closed = $script:Readings.NativeClosed } } else { $script:EnginePc }
+    if (-not $pc) { return 'classic' }
+    return (Get-EngineByItself $pc.Card $pc.Closed ("$((Read-LauncherIni $script:SettingsDir)[$NativeAdviceKey])" -eq 'no'))
+}
+
+# PLAY pressed before this PC was read: the card is looked up now, or it would start another engine than a second later.
+function Find-EngineOfPc {
+    if ($script:Readings -or $script:EnginePc -or $script:EngineForced -or $SelfTest -or -not (Get-NativeExe $repo)) { return }
+    try {
+        $menu = Read-VictorySettingsMap (Get-SettingsPath)
+        if (Get-EngineNoted $menu) { return }
+        $pc = Complete-NativePc @{ Avx2 = ''; Build = (Get-WindowsBuildNumber); Cards = @(Get-NativeCards); Named = (Get-NamedLine 'ADAPTER' $menu); AnyCard = (Test-NativeAnyCard $menu) }
+        $card = Select-NativeCard $pc
+        $script:EnginePc = @{ Card = $(if ($card) { "$($card.Name)" } else { '' }); Closed = (Get-NativeClosed $pc) }
+        Update-EngineUi
+    } catch { }
+}
+
 function Get-ChosenEngine {
     if (-not $script:NativeScriptReady) { return 'classic' }
     if ($script:EngineForced) { return $script:EngineForced }
-    return (Get-EngineToStart (Read-VictorySettingsMap (Get-SettingsPath)) $repo)
+    return (Get-EngineToStart (Read-VictorySettingsMap (Get-SettingsPath)) $repo (Get-EngineOfPc))
 }
 
 # The row ENGINE of the Play page, and what follows from it there. $Entries: the lines of victory-settings.txt.
+# "60 fps" as a card on the Play page. It is the switch XIAOHU_FPS60 of Settings; what Native's F1 menu keeps of it goes before that, as there.
+# What F1 kept of it in Native's menu_style.ini; '' where it kept nothing.
+function Get-SixtyKept {
+    try { $kept = (Read-NativeKeptRows (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo)).Menu; if ($kept.ContainsKey('fps60')) { return "$($kept['fps60'])".Trim() } } catch { }
+    return ''
+}
+function Get-SixtyOn {
+    $said = Get-SixtyKept
+    if (-not $said) {
+        $menu = Read-VictorySettingsMap (Get-SettingsPath)
+        $said = "$($menu['XIAOHU_FPS60'])".Trim()
+        if (-not $said) { $said = "$($menu['VICTORY_FPS60'])".Trim() }
+    }
+    return $said -in '1', 'on', 'true', 'yes'
+}
+# Whether "60 fps" counts at the next start: chosen, with Native, on a card it is for.
+function Test-SixtyPlays {
+    if ($script:Engine -ne 'native' -or -not $script:NativeScriptReady) { return $false }
+    $card = if ($script:Readings) { "$($script:Readings.GpuName)" } else { '' }
+    return [bool]((-not $card -or (Test-NativeSixtyCard $card)) -and (Get-SixtyOn))
+}
+function Show-SixtyCard {
+    if (-not $ui.SixtyCard) { return }
+    # (Nor where this PC cannot run Native: "choose Native" would send the player to a button that is shut.)
+    if (-not $script:NativeScriptReady -or -not (Get-NativeExe $repo) -or ($script:Readings -and $script:Readings.NativeClosed)) { $ui.SixtyCard.Visibility = 'Collapsed'; return }
+    $native = $script:Engine -eq 'native'
+    $card = if ($script:Readings) { "$($script:Readings.GpuName)" } else { '' }
+    $fits = -not $card -or (Test-NativeSixtyCard $card)
+    $on = $native -and $fits -and (Get-SixtyOn)
+    $script:SixtySyncing = $true
+    try { $ui.SixtyOn.IsChecked = $on; $ui.SixtyOff.IsChecked = -not $on } finally { $script:SixtySyncing = $false }
+    $ui.SixtyBody.Visibility = if ($native) { 'Visible' } else { 'Collapsed' }
+    $ui.SixtyBody.IsEnabled = $fits -and -not $script:ReadOnlyMode
+    $ui.SixtyBody.Opacity = if ($fits) { 1.0 } else { 0.45 }
+    # (What it does is no news on a card it is not for, nor in a small window to who has it on.)
+    $ui.SixtyAbout.Visibility = if ($fits -and -not ($on -and $script:CompactPlayBar)) { 'Visible' } else { 'Collapsed' }
+    $ui.SixtyFor.Text = if (-not $fits) { 'Not for this card: only for GeForce RTX 40 and 50 so far.' } elseif ($native) { 'For GeForce RTX 40 and 50. Counts from the next start.' } else { '60 fps belongs to Native: choose Native above to have it.' }
+    # (Whatever the card can do: with a limit under 60 the switch cannot keep its word, and only this page knows of both.)
+    $ui.SixtyFgOffBtn.Visibility = 'Collapsed'
+    if ($on) {
+        try {
+            $menu = Read-VictorySettingsMap (Get-SettingsPath)
+            $under = Get-NativeUnderSixty "$($script:Mode)" ([int](Get-ScreenHz)) (Get-NativeCardMB) $menu (Get-NativePlace $menu $repo)
+            if ($under) { $ui.SixtyFor.Text = if ($under.By -eq 'cap') { "Your own limit of $($under.Fps) frames a second counts here: the game draws no more than that." } else { "Your screen shows $($under.Hz) pictures a second. With frame generation on, the game itself draws only $($under.Fps): for 60, turn frame generation off." } }
+            # (Not where Native's own menu has frame generation: that goes before all this window can write.)
+            if ($under -and $under.By -eq 'screen' -and -not $script:ReadOnlyMode -and $script:F1Model -and $script:F1Model.ItemsById.ContainsKey('frame_generation') -and
+                -not "$((Read-NativeKeptRows (Get-NativePlace $menu $repo)).Ini['frame_generation'])") { $ui.SixtyFgOffBtn.Visibility = 'Visible' }
+        } catch { }
+    }
+    $ui.SixtyCard.BorderBrush = $ui.RootBorder.Resources[$(if ($on) { 'ModeEdge' } else { 'FieldEdge' })]
+    $ui.SixtyCard.Background = $ui.RootBorder.Resources[$(if ($on) { 'ModeFace' } else { 'PanelInk' })]
+    foreach ($n in 'Off', 'On') { [Windows.Automation.AutomationProperties]::SetName($ui["Sixty$n"], "$($ui.SixtyTitle.Text): $($ui["Sixty${n}Text"].Text)") }
+    $ui.SixtyCard.Visibility = 'Visible'
+    # (What it holds is said beside the render scale and under PLAY.)
+    if ($script:SixtyShown -ne $on) { $script:SixtyShown = $on; Update-ModeVisuals }
+}
+# A click on it is one on the row in Settings.
+function Set-SixtyChoice([bool]$On) {
+    if ($script:SixtySyncing -or $script:ReadOnlyMode) { return }
+    $item = if ($script:F1Model -and $script:F1Model.ItemsById.ContainsKey('fps60')) { $script:F1Model.ItemsById['fps60'] } else { $null }
+    if (-not $item) {
+        # (Before victory.exe has told of its rows.)
+        $by = [pscustomobject]@{ id = 'console'; page = ''; section = ''; section_label_key = ''; section_label_fallback = '' }
+        $spec = @((Add-NativeOnlyRows ([pscustomobject]@{ settings = @($by) })).settings | Where-Object { $_.id -eq 'fps60' })[0]
+        $item = @{ Id = 'fps60'; Key = $spec.key; Label = $spec.label_fallback; Spec = $spec }
+    }
+    Invoke-F1SettingChange $item $(if ($On) { 'on' } else { 'off' })
+    Set-Status $ui.SetStatus.Text
+    Show-SixtyCard
+}
+
 function Update-EngineUi($Entries = $null) {
     if (-not $script:NativeScriptReady) { return }
     $exe = Get-NativeExe $repo
@@ -15912,7 +17599,7 @@ function Update-EngineUi($Entries = $null) {
             if ($place.Trouble) { $about = $place.Trouble }
             else {
                 $setup = Get-NativeSetup $exe $place
-                if (-not $setup.Pack -or -not $setup.Pipelines) { $about = "$about $(& $t 'first' @((Format-NativeGB ($setup.NeedMB + $setup.DriverMB))))" }
+                if (-not $setup.Pack -or -not ($setup.Pipelines -or $setup.Look)) { $about = "$about $(& $t 'first' @((Format-NativeGB ($setup.NeedMB + $setup.DriverMB))))" }
                 if (Test-Path -LiteralPath $place.Title -PathType Container) { $ui.EngineSavesBtn.Content = & $t 'saves_again'; $ui.EngineSavesBtn.Visibility = 'Visible' }
             }
         }
@@ -16035,14 +17722,16 @@ function Set-Engine([string]$To) {
         # (A test's window writes no choice down.)
         $script:EngineForced = $To
         Update-EngineUi
+        try { Show-SixtyCard } catch { }
         if ($To -eq 'classic') { Hide-EngineFail }
         Set-Status (Get-NativeText "now_$To" @() $lang)
         return
     }
-    if ((Get-EngineChoice (Read-VictorySettingsMap (Get-SettingsPath))) -ne $To) {
+    if ((Get-EngineNoted (Read-VictorySettingsMap (Get-SettingsPath))) -ne $To) {
         Invoke-SettingsChange {
             param($e)
-            if ($To -eq 'native') { [void](Set-SettingEntry $e $NativeEngineKey 'native') } else { while (Remove-SettingEntry $e '' $NativeEngineKey) { } }
+            # (Classic by its name too: no line is no choice, and goes by the card.)
+            [void](Set-SettingEntry $e $NativeEngineKey $To)
             Get-NativeText "now_$To" @() $lang
         } @($NativeEngineKey)
         if (-not $script:SettingsSaved) {
@@ -16061,6 +17750,34 @@ function Set-Engine([string]$To) {
         try { $h = Read-LauncherIni $script:SettingsDir; if ("$($h[$NativeAdviceKey])" -ne 'no') { $h[$NativeAdviceKey] = 'no'; Write-LauncherIni $script:SettingsDir $h } } catch { }
     }
     Set-Status (Get-NativeText "now_$To" @() $lang)
+    if ($To -eq 'native') { Show-NativeOlder }
+}
+
+# Both engines have saves and the last one was written in Classic: both dates are said, and the copy is offered. 'yes', 'no', or '' where
+# nothing was asked: a no counts until Classic writes another save, so who plays both is not asked at each click. (Enter is no.)
+$NativeOlderKey = 'native_older'
+function Save-NativeOlderTold($Both) {
+    if (-not $Both -or -not $Both.Newer) { return }
+    try { $h = Read-LauncherIni $script:SettingsDir; $h[$NativeOlderKey] = $Both.Mark; Write-LauncherIni $script:SettingsDir $h } catch { }
+}
+function Confirm-NativeOlder($Both) {
+    if (-not $Both -or -not $Both.Newer) { return '' }
+    try { if ("$((Read-LauncherIni $script:SettingsDir)[$NativeOlderKey])" -ceq $Both.Mark) { return '' } } catch { }
+    $lang = Get-AskLanguage
+    $text = "$(Get-BothSavesText $Both $lang)`n`n$(Get-NativeText 'saves_again_ask' @() $lang)"
+    $script:EngineAsked = $text
+    $yes = if ($SelfTest) { $script:EngineAnswer } else { [System.Windows.MessageBox]::Show($window, $text, $script:LauncherTitle, 'YesNo', 'Question', 'No') -eq 'Yes' }
+    if ($yes) { return 'yes' }
+    Save-NativeOlderTold $Both
+    return 'no'
+}
+# After a click on Native: it goes on with the saves it has, which may be a copy from long ago, and that was said nowhere.
+function Show-NativeOlder {
+    $both = Get-BothSaves (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo) (Get-NativeGameDir)
+    $said = Confirm-NativeOlder $both
+    if ($said -eq 'yes') { Start-NativeSavesAgain -Asked; return }
+    $lang = Get-AskLanguage
+    if ($said) { Set-Status "$(Get-NativeText 'now_native' @() $lang) $(Get-NativeText 'import_later' @((Get-NativeText 'saves_again' @() $lang)) $lang)" }
 }
 
 function Hide-EngineFail { $ui.EngineFailCard.Visibility = 'Collapsed' }
@@ -16078,6 +17795,8 @@ function Show-EngineFail([string]$Title, [string]$Why = '', [string]$Log = '', [
         $ui[$b[0]].Content = Get-NativeText $b[1] @() $lang
         [Windows.Automation.AutomationProperties]::SetName($ui[$b[0]], [string]$ui[$b[0]].Content)
     }
+    # (Stopped by the player: nothing went wrong, and its title says all there is to say.)
+    if ($Title -eq 'stopped') { $ui.EngineFailText.Text = '' }
     $ui.EngineFailPlayBtn.Visibility = if ($CanPlayAnyway) { 'Visible' } else { 'Collapsed' }
     $ui.EngineFailLogBtn.Visibility = if ($Log) { 'Visible' } else { 'Collapsed' }
     $ui.EngineFailCard.Visibility = 'Visible'
@@ -16229,11 +17948,12 @@ function Get-NativeGameDir {
     return $game
 }
 
-function Start-NativeSavesAgain {
+# -Asked: the player has said yes to it already.
+function Start-NativeSavesAgain([switch]$Asked) {
     if ($script:EngineBusy -or $script:ReadOnlyMode -or $SelfTest) { return }
     $lang = Get-AskLanguage
     if (-not (Confirm-ClearLeftoverGameProcesses)) { return }
-    if ([System.Windows.MessageBox]::Show($window, (Get-NativeText 'saves_again_ask' @() $lang), $script:LauncherTitle, 'YesNo', 'Question') -ne 'Yes') { return }
+    if (-not $Asked -and [System.Windows.MessageBox]::Show($window, (Get-NativeText 'saves_again_ask' @() $lang), $script:LauncherTitle, 'YesNo', 'Question') -ne 'Yes') { return }
     $script:EngineBusy = $true
     Set-LaunchButtonsEnabled $false
     Set-Status (Get-NativeText 'step_check' @() $lang)
@@ -16242,7 +17962,11 @@ function Start-NativeSavesAgain {
         $script:EngineBusy = $false
         Set-LaunchButtonsEnabled $true
         Update-EngineUi
-        Set-Status $(if ($err) { $err } elseif ($r.Ok) { Get-CopyText $r.Copy (Get-AskLanguage) } else { $r.Why })
+        $said = "$(if ($err) { $err } elseif ($r.Ok) { Get-CopyText $r.Copy (Get-AskLanguage) } else { $r.Why })"
+        Set-Status $said
+        # (It is asked for on the Saves page too, and answered there.)
+        if ($ui.PageSaves.Visibility -eq 'Visible') { $ui.SavesStatus.Text = $said; $ui.SavesStatus.Foreground = if (-not $err -and $r.Ok) { $Brush.ok } else { $Brush.warn } }
+        Update-SavesUi
     }
 }
 
@@ -16263,6 +17987,25 @@ function Show-NativeProgress([hashtable]$State, [string]$Lang) {
     $ui.NatStep.Text = $t.What; $ui.NatHow.Text = $t.How; $ui.NatAbout.Text = "$(if ($script:Nat) { $script:Nat.CardSaid }) $($t.About)".Trim(); $ui.NatBar.Value = $State.Percent
 }
 
+# Native by itself, for the first time, and Classic has saves: what becomes of them is said before anything is made, and it starts on a yes.
+# Said too: which saves Native has of its own, how many and from when, and that the first start takes many minutes. (Where Classic's are newer,
+# Start-NativeGame offers the copy after the yes.)
+function Confirm-NativeFirst($Menu, $Place, [string]$GameDir, [string]$Exe = '') {
+    if ($script:EngineForced) { return $true }
+    $meets = Get-NativeFirstMeeting $Menu $Place $GameDir
+    if (-not $meets) { return $true }
+    $lang = Get-AskLanguage
+    $say = @(Get-NativeText 'about_native' @() $lang)
+    $both = if ($meets -eq 'kept') { Get-BothSaves $Place $GameDir } else { $null }
+    if ($both) { $say += Get-BothSavesText $both $lang }
+    if ($meets -eq 'kept' -and -not ($both -and $both.Newer)) { $say += Get-NativeText 'import_later' @((Get-NativeText 'saves_again' @() $lang)) $lang }
+    try { $setup = Get-NativeSetup $Exe $Place; if (-not $setup.Pack -or -not ($setup.Pipelines -or $setup.Look)) { $say += Get-NativeText 'first' @((Format-NativeGB ($setup.NeedMB + $setup.DriverMB))) $lang } } catch { }
+    $text = (@($say) + (Get-NativeText 'go_on' @() $lang)) -join "`n`n"
+    $script:EngineAsked = $text
+    if ($SelfTest) { return $script:EngineAnswer }
+    return [System.Windows.MessageBox]::Show($window, $text, $script:LauncherTitle, 'YesNo', 'Question') -eq 'Yes'
+}
+
 # PLAY with the second engine: what it needs is looked at first, then its folder, then its setup, then the game.
 function Start-NativeGame([switch]$SkipPrepare) {
     if ($script:EngineBusy) { return }
@@ -16275,19 +18018,28 @@ function Start-NativeGame([switch]$SkipPrepare) {
     if (-not (Test-GameDir $game)) { Set-Status (Get-NativeText 'no_game' @() $lang); return }
     $place = Get-NativePlace $menu $repo
     if ($place.Trouble) { Show-EngineFail 'fail_start' $place.Trouble; return }
+    # (No is Classic, by its name: else PLAY would do nothing but ask, again and again.)
+    if (-not (Confirm-NativeFirst $menu $place $game $exe)) { Set-Engine 'classic'; return }
+    # (Also where Native was chosen long ago, and after a yes to the copy that came to nothing: a file in use, a start that was stopped.)
+    $again = -not $script:EngineForced -and (Confirm-NativeOlder (Get-BothSaves $place $game)) -eq 'yes'
+    # From its first start on Native is this player's engine, by its name: their saves are there now. By the card alone, a card that could not
+    # be read, another one or a program a virus scanner took away would start Classic in silence, without what was played since.
+    if (-not $script:EngineForced -and -not (Get-EngineNoted $menu)) {
+        Invoke-SettingsChange { param($e) [void](Set-SettingEntry $e $NativeEngineKey 'native'); Get-NativeText 'now_native' @() (Get-AskLanguage) } @($NativeEngineKey)
+    }
     $vram = Close-VramBeforePlay
     if (-not $vram.Go) { return }
     Save-Mode
     Save-StartVisPlayed
     Save-RenderScale
-    $script:Nat = @{ Exe = $exe; Place = $place; Game = $game; Menu = $menu; Play = @{}; SkipPrepare = [bool]$SkipPrepare; Phase = 'look'; Proc = $null; Reads = $null; Lines = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]')
-        State = (New-NativeProgress); Stop = $false; Killed = $false; Said = ''; HeapSaid = ''; CardSaid = ''; HeapRun = $null; Gentle = 0; StopAt = $null; Awake = 0.0; Tick = $null; Started = $null; Seen = $false; Stable = $false; WindowSince = $null; IdleSince = $null; LogBytes = [int64]-1; LogAt = $null; Cpu = -1.0; CpuAt = $null; Close = (Get-SavedCloseWhilePlaying $script:SettingsDir) }
+    $script:Nat = @{ Exe = $exe; Place = $place; Game = $game; Menu = $menu; Play = @{}; Again = $again; SkipPrepare = [bool]$SkipPrepare; Phase = 'look'; Proc = $null; Reads = $null; Lines = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]')
+        State = (New-NativeProgress); Stop = $false; Killed = $false; Said = ''; HeapSaid = ''; CardSaid = ''; HeapRun = $null; Gentle = 0; StopAt = $null; Awake = 0.0; Tick = $null; Started = $null; LineAt = $null; Ids = @{}; Seen = $false; Stable = $false; WindowSince = $null; IdleSince = $null; LogBytes = [int64]-1; LogAt = $null; Cpu = -1.0; CpuAt = $null; Close = (Get-SavedCloseWhilePlaying $script:SettingsDir) }
     $script:EngineBusy = $true
     Set-LaunchButtonsEnabled $false
     Show-NativePanel $lang
     Set-GameState 'warn' $ui.NatTitle.Text
     Set-Status $ui.NatTitle.Text
-    Start-Background $(if ($SelfTest -and $script:EngineLook) { $script:EngineLook } else { $LookAtPc }) @($scripts, $repo, (Get-SettingsPath), $exe, $game, (Resolve-VictoryBinary), $lang) {
+    Start-Background $(if ($SelfTest -and $script:EngineLook) { $script:EngineLook } else { $LookAtPc }) @($scripts, $repo, (Get-SettingsPath), $exe, $game, (Resolve-VictoryBinary), $lang) -Start $script:Nat {
         param($r, $err)
         if (-not $script:Nat) { return }
         if ($err -or -not $r.Ok) { Stop-NativeStart 'fail_start' $(if ($err) { $err } else { $r.Why }); return }
@@ -16302,10 +18054,15 @@ function Start-NativeGame([switch]$SkipPrepare) {
         # ("Better picture" stays an offer that was taken: as '1' it would be a new player's, and "Undo" after a game would bring its mode back.)
         $tookOffer = "$($lIniNat[$NativeStartVisKey])" -eq 'offer'
         if ($useStartVis -and -not $tookOffer) { Save-StartVisMark '1' }
+        # "Like a PS5 Pro" (launcher-wish.ps1). A render scale of the player's own stays, and then the size of the mode with it.
+        $natPro = if ((Get-Command Test-ProChosen -ErrorAction SilentlyContinue) -and (Test-ProChosen $lIniNat $script:Mode)) { Get-ProPlan $r.CardName $r.CardMB ([int]$r.ScreenW) ([int]$r.ScreenH) } else { $null }
+        if ($natPro) { $useStartVis = $false; if ((Get-WishRowState 'scale' (Get-AskNow)).Who -ne 'none') { $natPro.Size = ''; $natPro.Scale = '' } }
         $natSize = if ($useStartVis) { $natPlan.NativeSize } elseif ($script:ModeFromUser -or $script:ModeSaved) { '' } else { "$($r.Size)" }
         $natScale = if ($useStartVis) { $natPlan.NativeScale } else { '' }
         $natSharp = if ($useStartVis) { $natPlan.NativeSharpen } else { '' }
-        $script:Nat.Play = @{ XIAOHU_NATIVE_CLASSIC_PLAY = (Get-NativePlayLine $script:Mode $script:RenderScale $r.CardMB $r.RamMB $r.Card $r.Model -Radeon $script:Nat.Radeon -Size $natSize -StartScale $natScale -Sharpen $natSharp -AllowSizeOnMode1:$useStartVis -NoRays:($useStartVis -and (Test-StartNoRays $r.CardMB))) }
+        # ("High" here can be what Classic began with, and would go before the scale that fits the size.)
+        if ($natPro) { $natSize = $natPro.Size; $natScale = $natPro.Scale }
+        $script:Nat.Play = @{ XIAOHU_NATIVE_CLASSIC_PLAY = (Get-NativePlayLine $script:Mode $(if ($natPro -and $natPro.Scale) { 'medium' } else { $script:RenderScale }) $r.CardMB $r.RamMB $r.Card $r.Model -Radeon $script:Nat.Radeon -Size $natSize -StartScale $natScale -Sharpen $natSharp -AllowSizeOnMode1:($useStartVis -or $natPro) -Rays:([bool]$natPro) -NoRays:($useStartVis -and (Test-StartNoRays $r.CardMB))) }
         # What Native's program has to be told on a Radeon, for its setup and for the game. (Not rays and generated frames: it keeps both off
         # by itself there, and a word from here would lock their rows in its menu.)
         if ($r.RadeonBeta) {
@@ -16322,7 +18079,7 @@ function Start-NativeGame([switch]$SkipPrepare) {
         # A Radeon without AMD's files: they are fetched first, as a start of Classic does. Where that fails it is said, and Native starts all the same.
         if ($script:Nat.Radeon -and -not $r.Fsr -and (Test-Path -LiteralPath (Join-Path $repo 'Get-AMD-FSR.cmd') -PathType Leaf)) {
             $ui.NatStep.Text = Get-NativeText 'fsr_fetch' @() (Get-AskLanguage)
-            Start-Background $RunFsrFetch @((Join-Path $repo 'Get-AMD-FSR.cmd'), $repo) {
+            Start-Background $RunFsrFetch @((Join-Path $repo 'Get-AMD-FSR.cmd'), $repo, $script:Nat) -Start $script:Nat {
                 param($f, $err)
                 if (-not $script:Nat) { return }
                 if (-not (Test-NativeFsr $repo $script:Nat.Menu)) {
@@ -16342,12 +18099,12 @@ function Start-NativeGame([switch]$SkipPrepare) {
         Save-NativeHeapKept $r.Heap $null
         $mb = Get-RecommendedNvidiaShaderHeapMB $r.CardMB
         if (-not (Confirm-NativeHeap $r.Heap $mb)) { Start-NativePrepare; return }
-        Start-Background $RunNvHeapFix @((Join-Path $repo 'Fix-NVIDIA-ShaderHeap.cmd'), $repo, $mb, (Resolve-VictoryBinary), $true) {
+        Start-Background $RunNvHeapFix @((Join-Path $repo 'Fix-NVIDIA-ShaderHeap.cmd'), $repo, $mb, (Resolve-VictoryBinary), $true) -Start $script:Nat {
             param($f, $err)
             if (-not $script:Nat) { return }
             $script:Nat.HeapRun = $(if ($f) { $f } else { @{ Code = -1; Output = "$err" } })
             # (The driver is asked again: what the tool says of itself is mostly about Classic's program.)
-            Start-Background $ReadNativeHeap @($scripts, (Resolve-VictoryBinary)) {
+            Start-Background $ReadNativeHeap @($scripts, (Resolve-VictoryBinary)) -Start $script:Nat {
                 param($heap, $err)
                 if (-not $script:Nat) { return }
                 # (Why, and not the same question again at the next start.)
@@ -16392,10 +18149,13 @@ function Confirm-NativeHeap($Heap, [int]$MB) {
 
 function Start-NativePrepare {
     if ($script:Nat.Stop) { Stop-NativeStart ''; return }
-    Start-Background $PrepareNative @($scripts, $repo, (Get-SettingsPath), $script:Nat.Exe, $script:Nat.Game, $false, (Get-AskLanguage)) {
+    $script:Nat.Copies = $true
+    Start-Background $PrepareNative @($scripts, $repo, (Get-SettingsPath), $script:Nat.Exe, $script:Nat.Game, [bool]$script:Nat.Again, (Get-AskLanguage)) -Start $script:Nat {
         param($r, $err)
         if (-not $script:Nat) { return }
         if ($err -or -not $r.Ok) { Stop-NativeStart 'fail_start' $(if ($err) { $err } else { $r.Why }); return }
+        # (Nothing to copy again: Native has what it had, and that is no new game.)
+        if ($script:Nat.Again -and $r.Copy.State -eq 'none') { $r.Copy.State = 'kept' }
         $script:Nat.Said = "$($script:Nat.CardSaid) $(Get-CopyText $r.Copy (Get-AskLanguage)) $($script:Nat.HeapSaid)".Trim()
         if ($script:Nat.Stop -or -not (Confirm-NativeCopy $r.Copy)) { Stop-NativeStart ''; return }
         if ($script:Nat.SkipPrepare) {
@@ -16427,7 +18187,13 @@ function Stop-NativePreparing {
     $script:Nat.Stop = $true
     $ui.NatStopBtn.IsEnabled = $false
     $ui.NatStopBtn.Content = Get-NativeText 'stopping' @() (Get-AskLanguage)
+    $NativeStopTimer.Stop(); $NativeStopTimer.Start()
 }
+# Before the setup only the step at work can end the start, and one that hangs (a drive or a driver that does not answer) never would: so
+# long it is waited for, and then the window is free again. Not while saves are copied: that ends by itself, and is not left half way.
+$NativeStopTimer = New-Object Windows.Threading.DispatcherTimer
+$NativeStopTimer.Interval = [TimeSpan]::FromSeconds(20)
+$NativeStopTimer.Add_Tick({ $NativeStopTimer.Stop(); if ($script:Nat -and $script:Nat.Stop -and $script:Nat.Phase -eq 'look' -and -not $script:Nat.Copies) { Stop-NativeStart '' } })
 
 # Starts its program for 'setup' or 'run'; the timer reads and watches it.
 function Start-NativeProgram([string]$What) {
@@ -16445,7 +18211,7 @@ function Start-NativeProgram([string]$What) {
         $n.Phase = $What
         $n.State = New-NativeProgress
         if ($What -eq 'run') { Set-NativeStartMark $true; Set-NativeRadeonMark ([bool]$n.Radeon); Set-NativeRunMark ([bool]$n.Radeon) }
-        $n.Started = Get-Date; $n.Tick = $n.Started; $n.Awake = 0.0
+        $n.Started = Get-Date; $n.Tick = $n.Started; $n.LineAt = $n.Started; $n.Awake = 0.0
         $n.Proc = [Diagnostics.Process]::Start($psi)
         $n.Reads = Start-ProcessLineReads $n.Proc
     } catch { $why = $_.Exception.GetBaseException().Message; Set-NativeRunMark $false; Stop-NativeStart $(if ($What -eq 'run') { 'fail_start' } else { 'fail_prepare' }) $why; return }
@@ -16471,7 +18237,7 @@ $NativeTimer.Add_Tick({
             [void](Read-ProcessLines $n.Proc $n.Reads $n.Lines -ToEnd:($over -and -not $n.Read))
             if ($over) { $n.Read = $true }
             $line = ''
-            while ($n.Lines.TryDequeue([ref]$line)) { Add-NativeLine $n.State $line $now }
+            while ($n.Lines.TryDequeue([ref]$line)) { $n.LineAt = $now; Add-NativeLine $n.State $line $now }
             if ($n.Phase -eq 'setup') {
                 Update-NativeProgressClock $n.State $now
                 Show-NativeProgress $n.State (Get-AskLanguage)
@@ -16488,24 +18254,35 @@ $NativeTimer.Add_Tick({
                 Set-NativeBuildMark $(if ($n.Gentle -and $end.Action -ne 'go') { 'gentle' } else { '' })
                 switch ($end.Action) {
                     'go' { Start-NativeProgram 'run' }
-                    'stopped' { Stop-NativeStart '' }
+                    # (Stopped while it compiles: the game can begin without the rest, which is made behind it. Before that there is nothing to start.)
+                    'stopped' { if (Test-NativeCanSkipPrepare $n.Exe $n.Place) { Stop-NativeStart 'stopped' -CanPlayAnyway } else { Stop-NativeStart '' } }
                     default { Stop-NativeStart 'fail_prepare' $end.Why (Get-NativeReason $n.Place $n.Started.AddSeconds(-5)).Log -CanPlayAnyway:(Test-NativeCanSkipPrepare $n.Exe $n.Place) }
                 }
                 return
             }
             $all = @(Get-NativeProcesses $n.Exe)
             $win = Test-NativeGameRunning $all
+            foreach ($one in $all) { if ($one.Window -and -not $one.Starter) { $n.Ids[[int]$one.Id] = $true } }
+            $bare = @($all | Where-Object { -not $_.Window -and -not $_.Starter })
             if ($win) { if (-not $n.WindowSince) { $n.WindowSince = $now }; $n.IdleSince = $null } elseif ($over -and -not $n.IdleSince) { $n.IdleSince = $now }
             # Whether it still works: its log grows, or it uses the processor.
             $bytes = Get-NativeLogBytes $n.Place $n.Started.AddSeconds(-5); if ($bytes -ne $n.LogBytes) { $n.LogBytes = $bytes; $n.LogAt = $now }
             $cpu = [double](@($all | Where-Object { -not $_.Starter } | ForEach-Object { $_.Cpu }) | Measure-Object -Sum).Sum; if ([Math]::Abs($cpu - $n.Cpu) -ge 0.5) { $n.Cpu = $cpu; $n.CpuAt = $now }
+            $logQuiet = ($now - $n.LogAt).TotalSeconds; $cpuQuiet = ($now - $n.CpuAt).TotalSeconds
             $reason = if (-not $win -and $over) { Get-NativeReason $n.Place $n.Started.AddSeconds(-5) } else { @{ Why = ''; Log = '' } }
             $step = Resolve-NativeWatchStep -StarterAlive (-not $over) -StarterCode $(if ($over) { $n.Proc.ExitCode } else { 0 }) -GameWindow $win -GameAny (@($all | Where-Object { -not $_.Starter }).Count -gt 0) `
-                -Seen $n.Seen -Stable $n.Stable -LogQuiet ($now - $n.LogAt).TotalSeconds -CpuQuiet ($now - $n.CpuAt).TotalSeconds -SinceStart ($now - $n.Started).TotalSeconds -WithWindow $(if ($n.WindowSince) { ($now - $n.WindowSince).TotalSeconds } else { 0 }) `
+                -StarterQuiet ([Math]::Min(($now - $n.LineAt).TotalSeconds, [Math]::Min($logQuiet, $cpuQuiet))) -GameLeft (@($bare | Where-Object { $n.Ids.ContainsKey([int]$_.Id) }).Count -gt 0) `
+                -Seen $n.Seen -Stable $n.Stable -LogQuiet $logQuiet -CpuQuiet $cpuQuiet -SinceStart ($now - $n.Started).TotalSeconds -WithWindow $(if ($n.WindowSince) { ($now - $n.WindowSince).TotalSeconds } else { 0 }) `
                 -Idle $(if ($n.IdleSince) { ($now - $n.IdleSince).TotalSeconds } else { 0 }) -CloseWhilePlaying $n.Close -Reason $reason.Why
             if ($step.Stable -and -not $n.Stable) { Set-NativeStartMark $false }
             $n.Seen = $step.Seen; $n.Stable = $step.Stable
             $lang = Get-AskLanguage
+            if ($step.Action -in 'failed', 'ended') {
+                # What hangs without a window would keep every later start away ("the game is still running"), and nobody could close it.
+                # One that still works is let alone: it may be writing a save, or compiling.
+                if (-not $over) { Stop-NativeTree $n.Proc }
+                if ($bare.Count -and $cpuQuiet -ge 60) { Stop-NativeLeft $n.Exe $n.Started }
+            }
             switch ($step.Action) {
                 'close' { $NativeTimer.Stop(); $script:Minimized = $false; $window.Close() }
                 'running' { Set-GameState 'run' (Get-NativeText 'running' @() $lang) }
@@ -16562,6 +18339,7 @@ $window.Add_Activated({
         elseif ($ui.PageMods.Visibility -eq 'Visible') { Update-ModsUi }
         elseif ($ui.PageTrophies.Visibility -eq 'Visible') { Update-TrophiesUi }
         elseif ($ui.PageSystem.Visibility -eq 'Visible' -and $null -ne $script:AmdnrState) { Show-Amdnr }
+        elseif ($ui.PagePlay.Visibility -eq 'Visible') { try { Show-SixtyCard } catch { } }   # (F1 has the same switch.)
     })
 $ui.Pages.Add_SizeChanged({ Update-Layout })
 
@@ -16606,6 +18384,9 @@ $ui.LinkCache.Add_Click({
         if (-not (Test-Path -LiteralPath $dir)) { try { New-Item -ItemType Directory -Force -Path $dir | Out-Null } catch { } }
         Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$dir`"" | Out-Null
     })
+$ui.TipNextBtn.Add_Click({ Show-NextTip })
+$ui.TipShowBtn.Add_Click({ $page = $LauncherTips[$script:TipAt].Page; if ($page) { $ui["Nav$page"].IsChecked = $true; Show-Page $page } })
+Show-Tip
 $ui.LinkGuide.Add_Click({ Open-Guide }); $ui.TileGuide.Add_Click({ Open-Guide })
 $ui.LinkKbm.Add_Click({ Open-Kbm }); $ui.TileKbm.Add_Click({ Open-Kbm })
 $ui.TileFolder.Add_Click({ Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$repo`"" | Out-Null })
@@ -16698,6 +18479,7 @@ foreach ($rsBtn in @($ui.ScaleMedium, $ui.ScaleHigh)) {
             Set-RenderScaleByHand
             # An upscaler mode chosen in F1 before is not the last choice any more.
             $null = Save-GameIniChoices ([ordered]@{ upscaler_mode = @{ Value = 'default'; Default = 'default' } })
+            Reset-KeptScale
         })
 }
 $ui.FlipCoverChk.Add_Click({
@@ -16720,6 +18502,7 @@ $ui.PlayBtn.Add_Click({ Start-Game })
 $ui.EngineClassic.Add_Checked({ if (-not $script:EngineSyncing) { Set-Engine 'classic' } })
 $ui.EngineNative.Add_Checked({ if (-not $script:EngineSyncing) { Set-Engine 'native' } })
 $ui.EngineSavesBtn.Add_Click({ Start-NativeSavesAgain })
+$ui.SavesToNativeBtn.Add_Click({ Start-NativeSavesAgain })
 $ui.NatStopBtn.Add_Click({ Stop-NativePreparing })
 # (After a lost Radeon Classic is chosen for this window already, and nothing is written down.)
 $ui.EngineFailClassicBtn.Add_Click({ Hide-EngineFail; if (-not $script:EngineLost) { Set-Engine 'classic' }; Start-Game })
@@ -16781,6 +18564,26 @@ $ui.CloseOnPlayChk.Add_Click({
             $ui.SetStatus.Text = Get-SaveFailureText $_ 'Could not save launcher.ini: '
         }
     })
+$ui.SixtyOn.Add_Checked({ Set-SixtyChoice $true })
+$ui.SixtyOff.Add_Checked({ Set-SixtyChoice $false })
+# As the row "Frame Generation" of Settings set to off.
+$ui.SixtyFgOffBtn.Add_Click({
+        if ($script:ReadOnlyMode -or -not $script:F1Model -or -not $script:F1Model.ItemsById.ContainsKey('frame_generation')) { return }
+        Invoke-F1SettingChange $script:F1Model.ItemsById['frame_generation'] 'off'
+        Set-Status $ui.SetStatus.Text
+        Update-ModeVisuals
+        Show-SixtyCard
+    })
+foreach ($choice in $ui.AccentChoices.Children) {
+    $choice.Add_Checked({
+            param($s, $e)
+            if ($script:AccentSyncing) { return }
+            Set-XiaohuAccent $s
+            $kept = $false
+            try { $null = Set-SavedAccent $script:SettingsDir ([string]$s.Tag); $kept = $true } catch { }
+            $ui.AccentSaveHint.Visibility = if ($kept) { 'Collapsed' } else { 'Visible' }
+        })
+}
 $ui.LastRunReportBtn.Add_Click({
         $ui.NavReport.IsChecked = $true
         Show-Page 'Report'
@@ -16831,7 +18634,7 @@ $ui.PbProgCancelBtn.Add_Click({
     })
 $ui.CheckBtn.Add_Click({
         $pipeElig = [bool]($script:PipelineLruCapEligibility -and $script:PipelineLruCapEligibility.Eligible)
-        $launch = Resolve-LauncherPlayLaunch -SettingsPath (Get-SettingsPath) -Mode $script:Mode -Check -RenderScale $script:RenderScale -FlipCover $script:FlipCover `
+        $launch = Resolve-LauncherPlayLaunch -SettingsPath (Get-SettingsPath) -Mode $script:Mode -Check -RenderScale (Get-StartRenderScale) -FlipCover $script:FlipCover `
             -PipelineLruCap 'off' -PipelineLruCapEligible $pipeElig `
             -ModeChangedInSession ([bool]$script:ModeChangedInSession -and -not [bool]$script:Ram16ChangedInSettings) `
             -RenderScaleChangedInSession ([bool]$script:RenderScaleChangedInSession) `
@@ -17002,24 +18805,136 @@ $ui.BackupsOpenBtn.Add_Click({
         }
     })
 $ui.ShaderFolderUsualBtn.Add_Click({ Set-ShaderFolder '' })
+# The folder dialog of Windows, for a PowerShell that has none of its own.
+function Initialize-XiaohuFolderPicker {
+    if ('Xiaohu.NativeFolderPicker' -as [type]) { return }
+    Add-Type -Language CSharp -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace Xiaohu {
+    public static class NativeFolderPicker {
+        const uint FOS_NOCHANGEDIR = 0x8, FOS_PICKFOLDERS = 0x20, FOS_FORCEFILESYSTEM = 0x40;
+        const uint FOS_PATHMUSTEXIST = 0x800, FOS_FILEMUSTEXIST = 0x1000, FOS_DONTADDTORECENT = 0x02000000;
+        const uint SIGDN_FILESYSPATH = 0x80058000;
+        const int Cancelled = unchecked((int)0x800704C7);
+
+        [ComImport, Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7")]
+        class FileOpenDialog { }
+
+        // IModalWindow and IFileDialog slots in native order through GetResult.
+        [ComImport, Guid("D57C7288-D4AD-4768-BE02-9D969532D960"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IFileOpenDialog {
+            [PreserveSig] int Show(IntPtr owner);
+            void SetFileTypes(uint count, IntPtr types);
+            void SetFileTypeIndex(uint index);
+            void GetFileTypeIndex(out uint index);
+            void Advise(IntPtr events, out uint cookie);
+            void Unadvise(uint cookie);
+            void SetOptions(uint options);
+            void GetOptions(out uint options);
+            void SetDefaultFolder(IShellItem item);
+            void SetFolder(IShellItem item);
+            void GetFolder(out IShellItem item);
+            void GetCurrentSelection(out IShellItem item);
+            void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string name);
+            void GetFileName(out IntPtr name);
+            void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
+            void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string label);
+            void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string label);
+            void GetResult(out IShellItem item);
+        }
+
+        [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellItem {
+            void BindToHandler(IntPtr context, ref Guid handler, ref Guid iid, out IntPtr result);
+            void GetParent(out IShellItem parent);
+            void GetDisplayName(uint kind, out IntPtr name);
+        }
+
+        static void Configure(IFileOpenDialog dialog, string title) {
+            uint options;
+            dialog.GetOptions(out options);
+            dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
+                FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT);
+            // Neither previous picker specified a start folder. Leave that choice to Windows.
+            dialog.SetTitle(title);
+        }
+
+        static bool Accepted(int hr) {
+            if (hr == Cancelled) return false;
+            Marshal.ThrowExceptionForHR(hr);
+            return hr == 0;
+        }
+
+        static string ReadPath(IShellItem item) {
+            IntPtr path = IntPtr.Zero;
+            try {
+                item.GetDisplayName(SIGDN_FILESYSPATH, out path);
+                return Marshal.PtrToStringUni(path);
+            } finally {
+                Marshal.FreeCoTaskMem(path);
+            }
+        }
+
+        public static string Show(IntPtr owner, string title) {
+            if (owner == IntPtr.Zero) throw new ArgumentException("owner");
+            if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA) throw new ThreadStateException();
+            IFileOpenDialog dialog = (IFileOpenDialog)new FileOpenDialog();
+            try {
+                Configure(dialog, title);
+                if (!Accepted(dialog.Show(owner))) return null;
+                IShellItem item;
+                dialog.GetResult(out item);
+                try { return ReadPath(item); }
+                finally { Marshal.ReleaseComObject(item); }
+            } finally {
+                Marshal.ReleaseComObject(dialog);
+            }
+        }
+    }
+}
+'@
+}
+
+# The folder the player chose, '' for none. A newer PowerShell (7.4) brings this dialog along; for Windows PowerShell it is
+# compiled at the first use, and where that is not allowed (a virus scanner, rules of a company) the old dialog comes.
+function Show-XiaohuFolderPicker([System.Windows.Window]$Owner, [string]$Title, [string]$Old = $Title, [bool]$NewFolder = $true) {
+    if ('Microsoft.Win32.OpenFolderDialog' -as [type]) {
+        $dlg = New-Object Microsoft.Win32.OpenFolderDialog
+        $dlg.Title = $Title
+        if ($dlg.ShowDialog($Owner) -eq $true) { return [string]$dlg.FolderName }
+        return ''
+    }
+    try {
+        Initialize-XiaohuFolderPicker
+        $handle = (New-Object System.Windows.Interop.WindowInteropHelper($Owner)).Handle
+        [System.Windows.Interop.ComponentDispatcher]::PushModal()
+        try { return [string][Xiaohu.NativeFolderPicker]::Show($handle, $Title) }
+        finally { [System.Windows.Interop.ComponentDispatcher]::PopModal() }
+    } catch { }
+    Add-Type -AssemblyName System.Windows.Forms
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    try {
+        $dlg.Description = $Old
+        $dlg.ShowNewFolderButton = $NewFolder
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return [string]$dlg.SelectedPath }
+    } finally { $dlg.Dispose() }
+    return ''
+}
+
 $ui.ShaderFolderBtn.Add_Click({
         try {
-            Add-Type -AssemblyName System.Windows.Forms
-            $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-            $dlg.Description = $ui.ShaderFolderText.Text
-            $dlg.ShowNewFolderButton = $true
-            if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) { Set-ShaderFolder $dlg.SelectedPath }
+            $folder = Show-XiaohuFolderPicker $window $ui.ShaderFolderTitle.Text $ui.ShaderFolderText.Text
+            if ($folder) { Set-ShaderFolder $folder }
         } catch { Set-Status "Could not open folder picker: $($_.Exception.Message)" }
     })
 $ui.SavesImportFolderBtn.Add_Click({
         try {
-            Add-Type -AssemblyName System.Windows.Forms
-            $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-            $dlg.Description = 'Select a save folder (install root, data, 7952987A, saves, XUID, SCID, or containers folder)'
-            $dlg.ShowNewFolderButton = $false
-            if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {
-                Start-SaveImport $dlg.SelectedPath
-            }
+            $ask = 'Select a save folder (install root, data, 7952987A, saves, XUID, SCID, or containers folder)'
+            $folder = Show-XiaohuFolderPicker $window $ask $ask $false
+            if ($folder) { Start-SaveImport $folder }
         } catch {
             $ui.SavesStatus.Text = "Could not open folder picker: $($_.Exception.Message)"
             $ui.SavesStatus.Foreground = $Brush.bad
@@ -17046,9 +18961,11 @@ $ui.Card6ApplyBtn.Add_Click({
         $script:ModeChangedInSession = $true
         Select-Mode '7' -FromUser
         Save-Mode
-        $script:RenderScaleChangedInSession = $true
+        # (Its Performance stands in the settings: a click on Medium would take that line out again at the start.)
+        $script:RenderScaleChangedInSession = $false
         Select-RenderScale 'medium'
         Save-RenderScale
+        Show-KeptScale
         Set-Status '6 GB VRAM profile applied to victory-settings.txt (Mode 7, no frame gen, render scale 0.5). Refreshing This PC...'
         Start-Readings
     })
@@ -17278,6 +19195,16 @@ $ui.RepCopy.Add_Click({
         $ui.RepStatus.Text = 'The clipboard was busy: try Copy again.'
     })
 
+# The sidebar shows its words under the mouse, and while the keys or a controller move in it. A click alone, or a page
+# turned with LB and RB, does not hold it open over the page.
+$script:RailKeys = $false
+function Update-Rail { $ui.RailDrawer.Tag = if ($ui.RailDrawer.IsMouseOver -or $script:RailKeys) { 'open' } else { $null } }
+$ui.RailDrawer.Add_MouseEnter({ Update-Rail })
+$ui.RailDrawer.Add_MouseLeave({ Update-Rail })
+# (No element before it: the window has come to the front again.)
+$ui.RailDrawer.Add_GotKeyboardFocus({ param($s, $e) if ($e.OldFocus) { $script:RailKeys = [Windows.Input.Mouse]::LeftButton -ne 'Pressed' -and -not ([Windows.Input.Keyboard]::Modifiers -band [Windows.Input.ModifierKeys]::Alt); Update-Rail } })
+$ui.RailDrawer.Add_LostKeyboardFocus({ param($s, $e) if (-not ($e.NewFocus -is [Windows.Media.Visual] -and $ui.RailDrawer.IsAncestorOf($e.NewFocus))) { $script:RailKeys = $false; Update-Rail } })
+
 # The controller (its parts are above Test-PadParts). The timer runs only while this window is in front.
 $script:Pad = @{ Api = $null; Slot = -1; Starting = $false; Asked = $false; State = @{ Held = -1; Repeat = ''; At = [datetime]::MinValue } }
 $PadTimer = New-Object Windows.Threading.DispatcherTimer
@@ -17297,8 +19224,8 @@ function Invoke-PadAction([string]$Press) {
     $at = [Math]::Max(0, [Array]::IndexOf($open, [string]@($open | Where-Object { $ui[$_].IsChecked })[0]))
     switch -Wildcard ($Press) {
         'Back' { [void]$ui[$open[$at]].Focus() }
-        'Prev' { $at = ($at + $open.Count - 1) % $open.Count; $ui[$open[$at]].IsChecked = $true; [void]$ui[$open[$at]].Focus() }
-        'Next' { $at = ($at + 1) % $open.Count; $ui[$open[$at]].IsChecked = $true; [void]$ui[$open[$at]].Focus() }
+        'Prev' { $at = ($at + $open.Count - 1) % $open.Count; $ui[$open[$at]].IsChecked = $true; [void]$ui[$open[$at]].Focus(); $script:RailKeys = $false; Update-Rail }
+        'Next' { $at = ($at + 1) % $open.Count; $ui[$open[$at]].IsChecked = $true; [void]$ui[$open[$at]].Focus(); $script:RailKeys = $false; Update-Rail }
         'Scroll*' {
             $page = $ui[$open[$at] -replace '^Nav', 'Page']
             if ($page -eq $ui.PagePlay) { $page = $ui.PlayScroll }
@@ -17382,6 +19309,7 @@ function Initialize-Window {
     Select-PipelineLruCap ([string]$ini[$PipeLruCapIniKey])
     Sync-PrebuildPrefCombo
     Sync-CloseWhilePlayingChk
+    Sync-AccentChoice
     Update-LastRunBanner
     if ($script:LauncherOpenedAfterHang -and $ui.HungLauncherCard -and $ui.HungLauncherText) {
         $ui.HungLauncherText.Text = Get-StartText 'launcher_hung'
@@ -17440,6 +19368,36 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
         $ErrorActionPreference = $old
         $script:SetStamp = ''; Update-SettingsUi
         & $check ($ui.EngineBox.Visibility -eq 'Visible' -and $script:Engine -eq 'native' -and $ui.EngineNative.IsChecked -and -not $ui.PlayPrepareBtn.IsEnabled -and $ui.EngineAbout.Text -like '*many minutes*') "with it the row is there and says what the first start takes ($($ui.EngineAbout.Text))"
+        # "60 fps" as a card: a click writes the switch of Settings and takes away what F1 kept of it; another card and Classic have only the words.
+        $sixtyWas = [IO.File]::ReadAllText((Get-SettingsPath)); $sixtyLine = { "$((Read-VictorySettingsMap (Get-SettingsPath))['XIAOHU_FPS60'])/$($ui.SixtyOn.IsChecked)/$($ui.SixtyBody.Visibility)/$($ui.SixtyBody.IsEnabled)" }
+        $sixty = @(& $sixtyLine)
+        $ui.SixtyOn.IsChecked = $true; $sixty += & $sixtyLine
+        $ui.EngineClassic.IsChecked = $true; $sixty += & $sixtyLine
+        $ui.EngineNative.IsChecked = $true; $sixty += & $sixtyLine
+        $script:Readings.GpuName = 'NVIDIA GeForce RTX 3080'; Show-SixtyCard; $sixty += & $sixtyLine
+        $script:Readings.GpuName = ''; Show-SixtyCard; $ui.SixtyOff.IsChecked = $true; $sixty += & $sixtyLine
+        [IO.File]::WriteAllText((Get-SettingsPath), $sixtyWas); $script:SetStamp = ''; Update-SettingsUi
+        & $check (($sixty -join ' ') -ceq '/False/Visible/True 1/True/Visible/True 1/False/Collapsed/True 1/True/Visible/True 1/False/Visible/False 0/False/Visible/True') "60 fps on the Play page: off by itself, a click is one on its row in Settings, only for RTX 40 and 50 and with Native ($($sixty -join ' '))"
+        # F1's word goes before the launcher's line, and a card it is not for is never sent to Native for it.
+        $sixtyAt = (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $script:repo).Title
+        if ("$sixtyAt".StartsWith($Dir, [StringComparison]::OrdinalIgnoreCase)) {
+            $sixtyNew = -not [IO.Directory]::Exists($sixtyAt); [void][IO.Directory]::CreateDirectory($sixtyAt)
+            $sixtyF1 = @(foreach ($said in '1', '0') { [IO.File]::WriteAllText((Join-Path $sixtyAt 'menu_style.ini'), "fps60 = $said`r`n"); Show-SixtyCard; "$($ui.SixtyOn.IsChecked)" })
+            if ($sixtyNew) { [IO.Directory]::Delete($sixtyAt, $true) } else { [IO.File]::Delete((Join-Path $sixtyAt 'menu_style.ini')) }
+            $sixtyEngine = $script:Engine; $script:Engine = 'classic'; $script:Readings.GpuName = 'NVIDIA GeForce RTX 3080'; Show-SixtyCard; $sixtyF1 += $ui.SixtyFor.Text
+            $script:Engine = $sixtyEngine; $script:Readings.GpuName = ''; Show-SixtyCard
+            # Beside it the page never promises more pixels than are drawn, and on a slow screen it says what holds the frames.
+            $heldWas = $script:RenderScale, $script:Mode, $script:KeptScale, $script:OwnScale; $script:KeptScale = $null; $script:OwnScale = $null; $script:RenderScale = 'high'; $script:Mode = '3'
+            $heldSaw = @(foreach ($said in 'XIAOHU_FPS60=0', 'XIAOHU_FPS60=1', "XIAOHU_FPS60=1`r`nVICTORY_MENU_FPS=30", "XIAOHU_FPS60=1`r`nVICTORY_MENU_FRAMEGEN=0") {
+                    [IO.File]::WriteAllText((Get-SettingsPath), "$sixtyWas`r`n$said`r`n")
+                    & { function Get-ScreenHz { 60 }; Show-SixtyCard; Update-ModeVisuals }
+                    "$([regex]::Match($ui.PlaySummary.Text, '\([\d.]+\)').Value)/$($ui.ScaleHeld.Visibility)/$($ui.ModeHint.Visibility)/$(@([regex]::Matches($ui.SixtyFor.Text, '\d+') | ForEach-Object { $_.Value }) -join ',')"
+                })
+            $script:RenderScale, $script:Mode, $script:KeptScale, $script:OwnScale = $heldWas
+            [IO.File]::WriteAllText((Get-SettingsPath), $sixtyWas); $script:SetStamp = ''; Update-SettingsUi
+            & $check (($heldSaw -join ' ') -ceq '(0.75)/Collapsed/Collapsed/40,50 (0.58)/Visible/Collapsed/60,30,60 (0.58)/Visible/Collapsed/30 (0.58)/Visible/Collapsed/40,50') "60 fps on the Play page: High is said to be held at 58 %, and a limit under 60 is named ($($heldSaw -join ' '))"
+            & $check (($sixtyF1 -join ' ') -clike 'True False Not for this card*') "60 fps on the Play page: what F1 kept is shown, and Classic promises it to no other card ($($sixtyF1 -join ' '))"
+        } else { & $check $false "60 fps on the Play page: Native's folder of the test is outside of it ($sixtyAt)" }
         $ui.EngineClassic.IsChecked = $true
         $a = "$(& $line)/$($script:Engine)/$($ui.PlayPrepareBtn.IsEnabled)"
         $w1 = @('PlayPrepareBtn', 'PreloadBtn', 'SetPreloadBtn' | ForEach-Object { "$($ui[$_].Content)|$($ui[$_].ToolTip)" }) -join ' / '
@@ -17448,7 +19406,7 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
         $ui.EngineClassic.IsChecked = $true; $w3 = @('PlayPrepareBtn', 'PreloadBtn', 'SetPreloadBtn' | ForEach-Object { "$($ui[$_].Content)|$($ui[$_].ToolTip)" }) -join ' / '; $ui.EngineNative.IsChecked = $true
         & $check ($w2 -ceq 'PLAY prepares Native|False|True' -and $w1 -ceq $w3 -and $w1 -notlike '*PLAY prepares Native*' -and @($w1 -split '\|\s*/').Count -eq 1) "with Native the greyed buttons say that PLAY prepares it, with Classic they are as before ($w2; $w3)"
         $b = "$(& $line)/$($script:Engine)"
-        & $check ($a -ceq '/classic/True' -and $b -ceq 'XIAOHU_ENGINE=native/native' -and [IO.File]::ReadAllText((Get-SettingsPath)) -like "# mine*VICTORY_KEEP=1*") "one click each way, and nothing else in the file changes ($a, $b)"
+        & $check ($a -ceq 'XIAOHU_ENGINE=classic/classic/True' -and $b -ceq 'XIAOHU_ENGINE=native/native' -and [IO.File]::ReadAllText((Get-SettingsPath)) -like "# mine*VICTORY_KEEP=1*") "one click each way, and nothing else in the file changes ($a, $b)"
         # The shader folder of each engine: its own line, and nothing else in the file.
         $lines = { @([IO.File]::ReadAllLines((Get-SettingsPath)) | Where-Object { $_ -match 'CACHE_DIR' }) -join '|' }
         $sf = @(); $a1 = Join-Path $Dir 'new\one'; $a2 = Join-Path $Dir 'new\two'
@@ -17484,6 +19442,52 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
         Set-GameState 'warn' 'Preparing shaders...'; $makes = $ui.EngineAbout.Text
         Set-LaunchButtonsEnabled $true; Set-GameState 'none' 'Game not running'
         & $check ($free -like 'True/1/True/1 *' -and $own -ceq $free.Replace('True/1/True/1', 'False/0.45/False/0.45') -and $held -ceq "False/0.45/False/0.45 $(Get-ModeConflictText 'close_game' @() (Get-AskLanguage)) (Game ended: the console window is still open)" -and $makes -ceq 'Preparing shaders...' -and "$(& $look) $($ui.EngineAbout.Text)" -ceq $free) "while a game or its console window holds the launcher the engine buttons are greyed and say why ($held)"
+        # Nobody has chosen: the card decides, a click is written down by its name, and PLAY says first what becomes of Classic's saves.
+        $nfWas = [IO.File]::ReadAllText((Get-SettingsPath)); $nfIni = Read-LauncherIni $script:SettingsDir
+        $nfGot = @(foreach ($c in @('NVIDIA GeForce RTX 4070', ''), @('NVIDIA GeForce RTX 4070', 'no'), @('NVIDIA GeForce GTX 1660 Ti', ''), @('AMD Radeon RX 6700 XT', '')) {
+                [IO.File]::WriteAllText((Get-SettingsPath), "VICTORY_KEEP=1`r`n"); Write-LauncherIni $script:SettingsDir @{ $NativeAdviceKey = $c[1] }
+                $script:Readings.GpuName = $c[0]; Update-EngineUi; $script:Engine
+            }) -join ','
+        Write-LauncherIni $script:SettingsDir @{}; $script:Readings.GpuName = 'NVIDIA GeForce RTX 4070'; Update-EngineUi
+        $nfSave = Join-Path (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $script:repo).ClassicData '7952987A\saves\u1\scid\slot1'
+        New-Item -ItemType Directory -Force $nfSave | Out-Null; [IO.File]::WriteAllText("$nfSave\x", 'x')
+        $script:EngineBusy = $false; $script:EngineAsked = ''; $script:EngineAnswer = $false
+        Start-NativeGame
+        $nfAsk = "$($script:EngineAsked -like '*copy of your saves*')/$($script:EngineBusy)/$([IO.File]::ReadAllText("$nfSave\x"))/$(& $line)"
+        # The same with saves in Native from before; and a yes is written down before anything else is done.
+        $nfTitle = (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $script:repo).Title; $nfHad = [IO.Directory]::Exists($nfTitle); $nfOld = Join-Path $nfTitle 'saves\u1\scid\slot1'
+        New-Item -ItemType Directory -Force $nfOld | Out-Null; [IO.File]::WriteAllText("$nfOld\x", 'old')
+        [IO.File]::WriteAllText((Get-SettingsPath), "VICTORY_KEEP=1`r`n"); Write-LauncherIni $script:SettingsDir @{}; Update-EngineUi
+        $script:EngineAsked = ''; $script:EngineAnswer = $true; $nfLook = $script:EngineLook
+        $script:EngineLook = { @{ Ok = $true; Stop = 'no such card'; Ask = @(); CardMB = [int64]0 } }
+        Start-NativeGame
+        $nfOver = & $run { -not $script:EngineBusy }
+        $script:EngineLook = $nfLook; Hide-EngineFail
+        $nfAsk += "/$nfOver/$($script:EngineAsked -like "*$($NativeEnglish.saves_again)*")/$(& $line)"
+        # Classic's last save is the newer one: a click on Native says both dates and offers the copy, a no counts until Classic saves again,
+        # and a yes that led to no copy is asked for again by PLAY. (No copy is made here: stand-ins take the order.)
+        $script:noCopies = 0; $noGame = Get-NativeGameDir
+        $noGot = @(& {
+                function Start-NativeSavesAgain([switch]$Asked) { if ($Asked) { $script:noCopies++ } }
+                foreach ($c in @(-2, $false), @(-2, $true), @(-1, $true)) {
+                    [IO.Directory]::SetLastWriteTime($nfOld, (Get-Date).Date.AddDays(-3)); [IO.Directory]::SetLastWriteTime($nfSave, (Get-Date).Date.AddDays($c[0]))
+                    $null = Set-Engine 'classic'; $script:EngineAsked = ''; $script:EngineAnswer = $c[1]
+                    $null = Set-Engine 'native'
+                    "$($script:EngineAsked -like "$($NativeEnglish.saves_newer)*$((Get-Date).Date.AddDays($c[0]).ToString('g'))*$((Get-Date).Date.AddDays(-3).ToString('g'))*$($NativeEnglish.saves_again_ask)")/$($script:noCopies)"
+                }
+                $noPlace = Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $script:repo
+                $script:EngineAnswer = $false; $script:EngineAsked = ''; "$(Confirm-NativeFirst @{} $noPlace $noGame)/$($script:EngineAsked -like "*$($NativeEnglish.saves_newer)*$($NativeEnglish.go_on)")"
+                $script:EngineAnswer = $true; function Start-Background($Work, $With, $Then) { }
+                $null = Start-NativeGame; "$($script:Nat.Again)"; $null = Stop-NativeStart ''
+            }) -join ' '
+        & $check ($noGot -ceq 'True/0 False/0 True/1 False/True True') "Native with older saves than Classic's says so with both dates and offers the copy, once for each last save of Classic, and PLAY does where it was not done ($noGot)"
+        Remove-Variable noCopies -Scope Script -ErrorAction SilentlyContinue
+        [IO.Directory]::Delete($(if ($nfHad) { Join-Path $nfTitle 'saves' } else { $nfTitle }), $true)
+        $script:EngineAsked = ''; $script:EngineAnswer = $true
+        [IO.Directory]::Delete((Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $script:repo).ClassicData, $true)   # (as it was: there was none)
+        $ui.EngineClassic.IsChecked = $true; $nfLine = "$(& $line)/$($script:Engine)"
+        & $check ($nfGot -ceq 'native,classic,classic,classic' -and $nfAsk -ceq 'True/False/x/XIAOHU_ENGINE=classic/True/True/XIAOHU_ENGINE=native' -and $nfLine -ceq 'XIAOHU_ENGINE=classic/classic') "who chose nothing has Native on an RTX card, and is asked before it plays a copy of Classic's saves ($nfGot, $nfAsk, $nfLine)"
+        $script:Readings.GpuName = ''; [IO.File]::WriteAllText((Get-SettingsPath), $nfWas); Write-LauncherIni $script:SettingsDir $nfIni; $script:SetStamp = ''; Update-SettingsUi
         $ui.EngineNative.IsChecked = $true
         # PLAY: folders, saves, setup, a start that fails.
         $script:EngineBusy = $false
@@ -17500,6 +19504,18 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
         $b = "$over/$($ui.EngineFailCard.Visibility)/$($script:EngineAsked -like 'on its battery*')/$([IO.File]::Exists((Join-Path (Split-Path $exe -Parent) 'asked.txt')))"
         $script:EngineLook = $was2
         & $check ($a -ceq 'True/Visible/no such card/False' -and $b -ceq 'True/Collapsed/True/False') "a PC that cannot run it is told so before anything is made ($a; $b)"
+        # A step that breaks, and one that never answers: neither leaves the window shut.
+        $script:EngineLook = { @{ Ok = $true; Stop = ''; Ask = @(); CardMB = 'no number' } }
+        Start-NativeGame
+        $over = & $run { -not $script:EngineBusy } 20
+        $a = "$over/$($ui.EngineFailCard.Visibility)/$($ui.PrebuildOverlay.Visibility)/$($ui.PlayBtn.IsEnabled)"
+        Hide-EngineFail
+        $script:EngineLook = { Start-Sleep -Seconds 30; @{ Ok = $true; Stop = 'too late'; Ask = @(); CardMB = [int64]0 } }
+        $wait = $NativeStopTimer.Interval; $NativeStopTimer.Interval = [TimeSpan]::FromSeconds(1)
+        try { Start-NativeGame; Stop-NativePreparing; $over = & $run { -not $script:EngineBusy } 15 } finally { $NativeStopTimer.Interval = $wait }
+        $b = "$over/$($ui.EngineFailCard.Visibility)/$($ui.PrebuildOverlay.Visibility)/$($ui.PlayBtn.IsEnabled)"
+        $script:EngineLook = $was2
+        & $check ($a -ceq 'True/Visible/Collapsed/True' -and $b -ceq 'True/Collapsed/Collapsed/True') "a step that breaks or hangs does not keep PLAY shut ($a; $b)"
         # No saves of Classic: asked first, and No starts nothing.
         $script:EngineAsked = ''; $script:EngineAnswer = $false
         Start-NativeGame
@@ -17615,22 +19631,29 @@ function Invoke-SelfTest {
         'PrebuildPreparePanel', 'PrepEstTime', 'PrepDiskSpace', 'PrepRamCap', 'PrepSkipBtn', 'PrepStartBtn',
         'UpdateCheckBtn', 'UpdateBanner', 'UpdateBannerTitle', 'UpdateBannerSub', 'UpdateProgressBar', 'UpdateNowBtn', 'UpdateNotesBtn', 'UpdateLaterBtn',
         'StatusStripGrid', 'GlanceGpuBtn', 'GlanceGpuVal', 'GlanceShaderBtn', 'GlanceShaderVal', 'GlanceRamBtn', 'GlanceRamVal', 'GlanceFpsBtn', 'GlanceFpsVal',
-        'RenderScaleBox', 'ScaleGrid', 'ScaleMedium', 'ScaleHigh', 'FlipCoverChk', 'PipeLruCapChk', 'PipeLruCapReason',
+        'RenderScaleBox', 'ScaleGrid', 'ScaleMedium', 'ScaleHigh', 'ScaleKept', 'ScaleHeld', 'ModeHint', 'FlipCoverChk', 'PipeLruCapChk', 'PipeLruCapReason',
         'PlaythroughBox', 'PlaythroughCombo', 'PlaythroughNameBtn', 'PlaythroughNewBtn', 'PlaythroughAsk', 'PlaythroughText', 'PlaythroughOkBtn', 'PlaythroughCancelBtn', 'PlaythroughNote',
         'PageSystem', 'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
-        'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
+        'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesEnginesBox', 'SavesEnginesText', 'SavesToNativeBtn', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
         'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
         'NavTrophies', 'PageTrophies', 'TrophiesHost', 'PageController', 'PadTitle', 'PadAbout', 'PadUnavailableBox', 'PadUnavailableText', 'PadSectionsHost', 'PadStatus',
         'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'Dlss5Actions', 'Dlss5Pick', 'Dlss5Open', 'LabAmdnr', 'AmdnrNote', 'AmdnrModsWarn', 'AmdnrModsWarnText', 'AmdnrModsOn', 'AmdnrActions', 'AmdnrUse', 'AmdnrPick', 'AmdnrRemove', 'AmdnrOpen', 'D3d12Actions', 'D3d12Get',
         'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn', 'ShaderFolderBox', 'ShaderFolderTitle', 'ShaderFolderText', 'ShaderFolderBtn', 'ShaderFolderUsualBtn', 'CloseOnPlayBox', 'CloseOnPlayChk',
         'VramBox', 'VramTitle', 'VramUse', 'VramBar', 'VramShowBtn', 'VramSaid', 'VramForceBtn', 'VramAsk', 'VramAskText', 'VramNoBtn', 'VramYesBtn', 'VramPanel', 'VramAbout', 'VramRows', 'VramRest', 'VramEachChk', 'VramCloseBtn', 'VramAgainBtn',
+        'TipCard', 'TipTitle', 'TipText', 'TipNextBtn', 'TipShowBtn',
         'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunLimit', 'LastRunReportBtn', 'AskCard', 'AskTitle', 'AskText', 'AskBtn1', 'AskBtn2', 'AskBtn3', 'AskBtn4', 'AskQuietBtn', 'AskAgainBtn', 'WeakCpuCard', 'WeakCpuTitle', 'WeakCpuText', 'WeakCpuUseBtn', 'WeakCpuLaterBtn', 'CpuNote', 'CpuActions', 'CpuPresetBtn', 'RebarActions', 'RebarHowBtn', 'RebarHow', 'RebarSteps', 'RebarLinkBtn',
         'F1UnavailableBox', 'F1UnavailableText', 'F1RetryBtn', 'F1MirrorPanel', 'F1TabBar', 'F1SearchBox', 'F1SearchHint', 'F1SearchClear', 'F1SearchCount', 'F1SearchEmpty', 'F1PageAbout', 'F1SectionsHost', 'AdvancedExpander',
         'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'SetResetTitle', 'SetResetAbout', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
-        'LinkLogs', 'LinkCache', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'Card6Actions', 'Card6ApplyBtn', 'NvHeapActions', 'NvHeapFixBtn', 'DlssNoticeCard', 'DlssNoticeText', 'DlssNoticeGetBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
+        'SixtyCard', 'SixtyBody', 'SixtyOn', 'SixtyOff', 'SixtyFor', 'SixtyFgOffBtn', 'RailDrawer', 'AccentChoices', 'AccentName', 'AccentSaveHint', 'PlayAbout', 'ModeHeaderTitle', 'LinkLogs', 'LinkCache', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'Card6Actions', 'Card6ApplyBtn', 'NvHeapActions', 'NvHeapFixBtn', 'DlssNoticeCard', 'DlssNoticeText', 'DlssNoticeGetBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
     $need += @($SysRows | ForEach-Object { "Val$($_.Id)" }) + @($Modes | ForEach-Object { "Mode$($_.Id)" }) + @($Presets | ForEach-Object { $_.Id })
     $missing = @($need | Where-Object { -not $ui.ContainsKey($_) })
     & $check ($missing.Count -eq 0) "all $($need.Count) named elements found$(if ($missing.Count) { ": missing $($missing -join ', ')" })"
+    $tipFirst = $ui.TipTitle.Text
+    $tipSaid = @(foreach ($tip in $LauncherTips) {
+            if ($ui.TipTitle.Text -ceq $tip.Title -and $ui.TipText.Text -ceq $tip.Text -and ($ui.TipShowBtn.Visibility -eq 'Visible') -eq [bool]$tip.Page -and (-not $tip.Page -or $ui.ContainsKey("Page$($tip.Page)"))) { $tip.Id }
+            Show-NextTip
+        })
+    & $check ($LauncherTips.Count -eq 10 -and $tipSaid.Count -eq 10 -and $ui.TipTitle.Text -ceq $tipFirst) "Did you know: ten tips, one after the other, then the first again ($($tipSaid -join ', '))"
     & $check (@($Modes).Count -eq 9 -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_FRAMEGEN.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_16GB.cmd'))) '9 mode cards; PLAY_FRAMEGEN.cmd and PLAY_16GB.cmd are here'
     & $check ((Test-Path -LiteralPath (Join-Path $repo 'Get-NVIDIA-DLSS.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'Get-AMD-FSR.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'Get-D3D12.cmd'))) 'Get-NVIDIA-DLSS.cmd, Get-AMD-FSR.cmd, and Get-D3D12.cmd present'
     & $check ((Test-Path -LiteralPath (Join-Path $repo 'Fix-NVIDIA-ShaderHeap.cmd')) -and (Test-Path -LiteralPath (Join-Path $scripts 'fix-nvidia-shader-heap.ps1'))) 'Fix-NVIDIA-ShaderHeap.cmd and scripts\fix-nvidia-shader-heap.ps1 present'
@@ -17649,6 +19672,14 @@ function Invoke-SelfTest {
     Invoke-PadAction 'Back'
     & $check ($stays -and $ui.PrebuildOverlay.Visibility -eq 'Collapsed') 'controller: over a question only B counts, and closes it'
     $ui[$wasNav].IsChecked = $true
+    # The sidebar: open while a key or a controller moves in it, shut without.
+    $railShut = [string]$ui.RailDrawer.Tag; $script:RailKeys = $true; Update-Rail; $railOpen = [string]$ui.RailDrawer.Tag; $script:RailKeys = $false; Update-Rail
+    & $check (-not $railShut -and $railOpen -ceq 'open' -and -not [string]$ui.RailDrawer.Tag) 'the sidebar shows its words while keys or a controller move in it, and is shut after a page turned with LB or RB'
+    # Another accent colour reaches the brushes that are in use; amber is the look as it was drawn.
+    $acOf = { [string]$ui.RootBorder.Resources['AccentPrimary'].Color }
+    $acWas = & $acOf; $acGot = @(foreach ($c in $ui.AccentChoices.Children) { Set-XiaohuAccent $c; "$(& $acOf) $($ui.AccentName.Text)" })
+    Set-XiaohuAccent $ui.AccentChoices.Children[0]
+    & $check ($acGot.Count -eq 5 -and @($acGot | Sort-Object -Unique).Count -eq 5 -and $acWas -ceq '#FFFBBF24' -and (& $acOf) -ceq $acWas -and $ui.AccentName.Text -ceq 'Amber' -and (@($ui.AccentChoices.Children | ForEach-Object { $_.Tag }) -join ' ') -ceq ($AccentChoices -join ' ')) "five accent colours, and amber again as before ($($acGot -join ', '))"
     $ascii = [IO.File]::ReadAllBytes($PSCommandPath) | Where-Object { $_ -gt 127 } | Select-Object -First 1
     & $check ($null -eq $ascii) 'this file is ASCII only'
 
@@ -17666,6 +19697,12 @@ function Invoke-SelfTest {
         & $check ($c16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_16GB.cmd')`"`"") "16 GB runs: cmd $($c16.Arguments)"
         & $check ($cc.Arguments -like '*PLAY_FRAMEGEN.cmd" check"') 'Check setup runs PLAY_FRAMEGEN.cmd check'
         & $check ($c3.ScaleValue -eq '0.58' -and $c3.Env['GTA6_RENDER_SCALE'] -eq '0.58' -and $c3High.ScaleValue -eq '0.75' -and $c3High.Env['GTA6_RENDER_SCALE'] -eq '0.75') 'Get-PlayCommand hands GTA6_RENDER_SCALE=0.58 for Medium and 0.75 for High'
+        $ksWas = $script:KeptScale, $script:RenderScale
+        $script:RenderScale = 'high'; $script:KeptScale = @{ Label = 'Quality 67%'; Scale = '0.67' }
+        $ksKept = Resolve-LauncherPlayLaunch -Mode '3' -RenderScale (Get-StartRenderScale); $script:KeptScale = $null
+        $ksPage = Resolve-LauncherPlayLaunch -Mode '3' -RenderScale (Get-StartRenderScale)
+        $script:KeptScale, $script:RenderScale = $ksWas
+        & $check (-not $ksKept.Env.ContainsKey('GTA6_RENDER_SCALE') -and $ksPage.Env['GTA6_RENDER_SCALE'] -eq '0.75') 'a render scale of the settings goes before High of the Play page at a start too'
         & $check ((-not $c3.Env.ContainsKey('XIAOHU_FLIP_COVER')) -and $c3FcOff.Env['XIAOHU_FLIP_COVER'] -eq '0') 'Get-PlayCommand leaves XIAOHU_FLIP_COVER unset when ticked and passes 0 when unticked'
         & $check ($cp3.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" preload 3`"") "Preload Shaders (mode 3) runs: cmd $($cp3.Arguments)"
         & $check ($cp16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" preload 16`"") "Preload Shaders (16 GB) runs: cmd $($cp16.Arguments)"
@@ -18021,7 +20058,7 @@ function Invoke-SelfTest {
                     }
                 }
                 & $check (($script:nbSaid -join ' ') -ceq '0/True 0/True 0/True 1/False') "no import of saves while Native plays or is made ready ($($script:nbSaid -join ' '))"
-            } finally { $script:EngineBusy, $ui.SavesStatus.Text = $nbWas; $ui.SavesImportFolderBtn.IsEnabled = $true; $ui.SavesImportZipBtn.IsEnabled = $true; Remove-Variable nbRan, nbPlays, nbRuns, nbSaid -Scope Script -ErrorAction SilentlyContinue }
+            } finally { $script:ImportFor = ''; $script:EngineBusy, $ui.SavesStatus.Text = $nbWas; $ui.SavesImportFolderBtn.IsEnabled = $true; $ui.SavesImportZipBtn.IsEnabled = $true; Remove-Variable nbRan, nbPlays, nbRuns, nbSaid -Scope Script -ErrorAction SilentlyContinue }
         }
         # After an import of saves: who has them now, and the offer to copy them to Native. (No copy is made: a stand-in takes the order.)
         if ($script:NativeScriptReady) {
@@ -18039,6 +20076,38 @@ function Invoke-SelfTest {
                 $want = $base, "$base $(& $w 'import_first')", "$base $(& $w 'import_later' @((& $w 'saves_again')))", "$(& $w 'import_both') $(& $w 'saves_copied' @(3)) $(& $w 'saves_aside' @('X:\aside'))", "$base $(& $w 'import_not' @('busy there'))"
                 & $check (($script:imTexts -join '|') -ceq ($want -join '|') -and $script:imSent.Count -eq 2 -and $script:imSent[0][5] -eq $true -and -not $script:EngineBusy -and $script:EngineAsked -ceq (& $w 'import_ask')) "an import says which engine has the saves, and offers the copy to Native ($($script:imTexts -join ' | '))"
             } finally { $script:EngineAnswer, $script:EngineAsked, $script:EngineBusy = $imWas[0..2]; $ui.SavesStatus.Text = $imWas[3]; Remove-Variable imTexts, imSent, imOffer, imAnswer -Scope Script -ErrorAction SilentlyContinue; Set-LaunchButtonsEnabled $true }
+        }
+
+        # Where PLAY starts Native, it is asked before the import, once, and "cancel" imports nothing. (Stand-ins again: nothing is imported or copied.)
+        if ($script:NativeScriptReady) {
+            $ifWas = $script:Engine, $script:EngineAnswer, $script:EngineAsked, $script:EngineBusy, $ui.SavesStatus.Text; $script:ifRan = 0; $script:ifGot = @()
+            try {
+                & {
+                    function Get-GameProcesses { @() }
+                    function Get-SavePaths { @{ DataDir = 'X:\none'; Trouble = '' } }
+                    function Resolve-VictoryBinary { 'X:\none\victory.exe' }
+                    function Test-NativePlaying($Place) { return $false }
+                    function Test-NativeGameRunning($Processes) { return $false }
+                    function Get-ImportOffer($Place, [string]$Repo, [string]$Engine) { return $script:ifOffer }
+                    function Start-Background($Work, $With, $Then) { $script:ifRan++ }
+                    $script:EngineBusy = $false
+                    foreach ($c in @('classic', 'ask', $true), @('native', 'first', $true), @('native', 'ask', $true), @('native', 'ask', $false), @('native', 'ask', 'Cancel')) {
+                        $script:Engine, $script:ifOffer, $script:EngineAnswer = $c; $script:EngineAsked = ''; $script:ifRan = 0
+                        Start-SaveImport 'X:\saves'; $script:ifGot += "$($script:ifRan)/$($script:ImportFor)/$([bool]$script:EngineAsked)"
+                    }
+                    $script:ifGot += "$($ui.SavesStatus.Text -ceq (Get-NativeText 'import_stopped' @() (Get-AskLanguage)))"
+                    # And after it: what was answered counts, not what a second question would get.
+                    $script:ifOffer = 'ask'
+                    foreach ($c in @('both', $false), @('classic', $true)) {
+                        $script:ImportFor, $script:EngineAnswer = $c; $script:EngineBusy = $false; $script:EngineAsked = ''; $script:ifRan = 0
+                        Show-ImportDone; $script:ifGot += "$($script:ifRan)/$($script:ImportFor)/$([bool]$script:EngineAsked)"
+                    }
+                }
+                & $check (($script:ifGot -join ' ') -ceq '1//False 1//False 1/both/True 1/classic/True 0//True True 1//False 0//False') "with Native chosen an import asks once, before it begins, whether Native gets it too ($($script:ifGot -join ' '))"
+            } finally {
+                $script:Engine, $script:EngineAnswer, $script:EngineAsked, $script:EngineBusy = $ifWas[0..3]; $ui.SavesStatus.Text = $ifWas[4]; $script:ImportFor = ''
+                Remove-Variable ifRan, ifGot, ifOffer -Scope Script -ErrorAction SilentlyContinue; $ui.SavesImportFolderBtn.IsEnabled = $true; $ui.SavesImportZipBtn.IsEnabled = $true; Set-LaunchButtonsEnabled $true
+            }
         }
 
         # Graphics memory, clicked through with made-up programs (what is read and closed: scripts\tests\graphics-memory.ps1).
@@ -18107,7 +20176,7 @@ function Invoke-SelfTest {
                 Select-Mode '3'
                 Update-Ask
                 & $akSee 'a first start' 'wish' '' "$(Get-WishText 'title')*"
-                if ($ui.AskBtn1.Content -cne (Get-WishText 'fps') -or $ui.AskBtn4.Visibility -ne 'Collapsed' -or $ui.WeakCpuCard.Visibility -ne 'Collapsed') { $akSaw.Add('the first question has other buttons') }
+                if ($ui.AskBtn1.Content -cne (Get-WishText 'fps') -or ($ui.AskBtn4.Visibility -eq 'Visible') -ne (Test-ProOffered (Get-AskPc)) -or $ui.WeakCpuCard.Visibility -ne 'Collapsed') { $akSaw.Add('the first question has other buttons') }
                 & $akClick 'AskBtn1'
                 & $akSee 'More fps' 'done' 'VICTORY_MENU_DLSS=performance VICTORY_MENU_FPS=60' "$(Get-WishText 'chosen_title')*"
                 if ($ui.PlaySummary.Text -notlike '*Performance (0.5)*' -or @($ui.SetList.ItemsSource | Where-Object { $_.Row['Note'] -eq 'set by the launcher for you' }).Count -ne 2) { $akSaw.Add('what was set does not show in the window') }
@@ -18407,6 +20476,12 @@ function Invoke-SelfTest {
             $capBar.Value = $capBar.Maximum
             Save-F1Slider $capBar
             & $check ($capRow.Text.Text -ceq 'Unlimited' -and [IO.File]::ReadAllText((Get-SettingsPath)) -like '*VICTORY_MENU_FPS=1000*') 'the right end of the frame-rate slider is no cap'
+            # A long note under the render scale's slider wraps at its width, or the row's name has no room left beside it.
+            $noteSize = $script:F1Controls['upscaler_mode'][0].Control.Tag.Size; $noteWas = $noteSize.Text
+            $noteSize.Text = 'a long note ' * 20
+            $noteSize.Measure((New-Object Windows.Size([double]::PositiveInfinity, [double]::PositiveInfinity)))
+            & $check ($noteSize.DesiredSize.Width -gt 100 -and $noteSize.DesiredSize.Width -le 248) "a long note under the render scale's slider wraps ($([int]$noteSize.DesiredSize.Width) of 248 wide)"
+            $noteSize.Text = $noteWas
             Show-Page 'Controller'
             & $check ($ui.PageController.Visibility -eq 'Visible' -and $ui.PadUnavailableBox.Visibility -eq 'Collapsed' -and $ui.PadSectionsHost.Children.Count -eq 3 -and $script:PadControls.Count -eq 5) "the Controller tab shows its rows ($($script:PadControls.Count) in $($ui.PadSectionsHost.Children.Count) cards)"
             $padCombo = $script:PadControls['bind_a'][0].Control
@@ -18574,6 +20649,8 @@ function Save-ScrollableSnapshot($Root, $ScrollViewer, [double]$W, [double]$H, [
         $fullH = [Math]::Ceiling($H + ($extH - $vpH) + 12.0)
         if (($fullH * $Scale) -le $MaxPxHeight) {
             Save-VisualToPng $Root $W $fullH $Scale $outMain
+            # (And as it stands in the window.)
+            Save-VisualToPng $Root $W $H $Scale (Join-Path $Dir "$BaseName-window.png")
         } else {
             # Very tall page: capture top viewport as main image, then paged scroll steps through exact ScrollableHeight.
             Save-VisualToPng $Root $W $H $Scale $outMain
@@ -18655,8 +20732,8 @@ function Save-ComboPopupSnapshot($Root, [double]$Scale, [string]$OutPath) {
     $popupBorder.Width = 260
     $popupBorder.HorizontalAlignment = 'Left'
     $popupBorder.MaxHeight = 320
-    $popupBorder.Background = New-Brush '#131720'
-    $popupBorder.BorderBrush = New-Brush '#364056'
+    $popupBorder.Background = New-Brush '#242427'
+    $popupBorder.BorderBrush = New-Brush '#454549'
     $popupBorder.BorderThickness = New-Object Windows.Thickness(1)
     $popupBorder.CornerRadius = New-Object Windows.CornerRadius(8)
     $popupBorder.Padding = New-Object Windows.Thickness(4)
@@ -18699,6 +20776,7 @@ function Invoke-Snapshot {
     Select-FlipCover ([string]$ini[$FlipCoverIniKey])
     Sync-PrebuildPrefCombo
     Sync-CloseWhilePlayingChk
+    Sync-AccentChoice
     Update-LastRunBanner
     Update-SettingsUi
     Update-SavesUi
@@ -18846,6 +20924,17 @@ function Invoke-Snapshot {
         Save-VisualToPng $root $w $h $scale (Join-Path $outDir 'dialog-prebuild-progress.png')
         Hide-PrebuildOverlay
 
+        # The sidebar as it stands under the pointer, and another accent colour.
+        $railWide = $ui.RailSizer.Children[0]; $railWas = $railWide.LayoutTransform
+        $railWide.LayoutTransform = New-Object Windows.Media.ScaleTransform(1, 1)
+        Save-VisualToPng $root $w $h $scale (Join-Path $outDir 'sidebar-open.png')
+        $railWide.LayoutTransform = $railWas
+        $accentWas = @($ui.AccentChoices.Children | Where-Object { $_.IsChecked })[0]
+        Set-XiaohuAccent $ui.AccentChoices.Children[2]
+        Save-VisualToPng $root $w $h $scale (Join-Path $outDir 'accent-turquoise.png')
+        Set-XiaohuAccent $accentWas
+        Set-Status 'Ready.'
+
         # 1c. This PC secondary page
         $ui.NavSystem.IsChecked = $true
         Show-Page 'System'
@@ -18970,11 +21059,19 @@ finally {
         Exit-LauncherSingleInstance $script:LauncherInstanceLease
     }
 }
-foreach ($j in @($script:Jobs)) { try { $j.Ps.Stop(); $j.Ps.Dispose(); $j.Rs.Dispose() } catch { } }
+# All asked to end, and waited for 5 seconds at the most: Stop() alone waits as long as such work waits for a program of its own (a fetch
+# whose window still says "Press any key"). This process then stayed on unseen, and an update that waits for its end was not put in place.
+$ends = @(foreach ($j in @($script:Jobs)) { try { @{ Job = $j; Run = $j.Ps.BeginStop($null, $null) } } catch { } })
+$endUntil = (Get-Date).AddSeconds(5)
+foreach ($e in $ends) {
+    while (-not $e.Run.IsCompleted -and (Get-Date) -lt $endUntil) { Start-Sleep -Milliseconds 50 }
+    if ($e.Run.IsCompleted) { try { $e.Job.Ps.Dispose(); $e.Job.Rs.Dispose() } catch { } }
+}
 if ($CloseAfter -gt 0) {
     Write-Host "status: $($ui.StatusText.Text)"
     foreach ($r in $SysRows) { Write-Host ("{0,-24} {1}" -f $r.Label, $ui["Val$($r.Id)"].Text) }
     Write-Host "mode: $($script:Mode); recommended: $($script:Recommended); version: $($ui.VersionText.Text)"
     if (-not $script:Readings) { exit 1 }
 }
+if (@($ends | Where-Object { -not $_.Run.IsCompleted }).Count) { [Environment]::Exit(0) }   # (whatever still hangs)
 exit 0

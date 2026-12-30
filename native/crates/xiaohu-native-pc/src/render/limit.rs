@@ -4,6 +4,7 @@
 //! Windows says what it gives us of the card. The player may want the game to stay under less ([`set_most`]). And with [`set_beside`] the textures of the
 //! files go into ordinary memory where the card would come nearer than a tenth to that: the card reads them there over the bus, which is slow, but
 //! what it draws into and its structures for rays keep their places. (Without it Windows chooses what goes, and brings it back late.)
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0};
@@ -48,6 +49,44 @@ pub(crate) fn of(bytes: u64) -> u64 {
     }
 }
 
+const SET: &str = "XIAOHU_NATIVE_CARD8_SET";
+/// The set is for a card, or a limit of the player's, with less than this.
+const SET_BELOW: u64 = 9 << 30;
+
+/// Whether the part with this switch is on: as its own switch says; without a word of its own, where the set for small cards is on.
+pub(super) fn in_set(switch: &str) -> bool {
+    decided(std::env::var_os(switch).is_some().then(|| xiaohu_native_core::switch::on(switch)), set)
+}
+
+fn decided(own: Option<bool>, set: impl FnOnce() -> bool) -> bool {
+    own.unwrap_or_else(set)
+}
+
+/// `XIAOHU_NATIVE_CARD8_SET=1` (off until runs have shown it): what gives memory of a card of 8 GB back and is meant to take nothing from the picture, all
+/// together. Old targets go ([`super::textures`]), the rooms set aside for good are small ([`super::space`]), and rays keep normals in place of corners and,
+/// where they are off, no long list ([`super::rays`]).
+fn set() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !xiaohu_native_core::switch::on(SET) {
+            return false;
+        }
+        // (The first parts are asked for before the renderer has its card.)
+        let bytes = of(match super::card_memory() {
+            0 => super::card_memory_to_be(),
+            bytes => bytes,
+        });
+        let on = is_for(bytes);
+        let why = if on { "" } else { ": it is for less than 9 GiB" };
+        tracing::info!("PC renderer: the set for small cards is {} ({SET}, {} MiB){why}", if on { "on" } else { "off" }, bytes >> 20);
+        on
+    })
+}
+
+fn is_for(bytes: u64) -> bool {
+    bytes != 0 && bytes < SET_BELOW
+}
+
 /// What is left until textures go beside the card (below nought: what is over), with `used` bytes of a limit of `room`.
 pub(super) fn left([used, room]: [u64; 2]) -> i64 {
     let line = room.saturating_sub((room / 10).max(FREE));
@@ -79,5 +118,15 @@ mod tests {
         assert_eq!(left([4 * GIB, 10 * GIB]), 5 * GIB as i64);
         assert_eq!(left([4 * GIB, 4 * GIB]), -(FREE as i64));
         assert_eq!(left([GIB, 0]), -(GIB as i64));
+    }
+
+    #[test]
+    fn the_set_is_for_small_cards_and_a_parts_own_switch_goes_before_it() {
+        // An RTX 5060 Ti of 8 GB, the limit of 8 GB on a larger card, a card of 6; one of 10, one of 12, and nobody knows.
+        assert_eq!([7_891, 8_192, 6_141, 10_053, 11_995, 0].map(|mib: u64| is_for(mib << 20)), [true, true, true, false, false, false]);
+        assert!(!decided(Some(false), || true) && decided(Some(true), || false) && decided(None, || true) && !decided(None, || false));
+        if std::env::var_os(SET).is_none() {
+            assert!(!set() && !in_set("XIAOHU_NATIVE_TEST_NOBODY_SETS_THIS"), "nobody asked for it");
+        }
     }
 }
