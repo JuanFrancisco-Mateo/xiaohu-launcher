@@ -1568,7 +1568,7 @@
         "setting.upscaler.about": "Womit das Bild hochskaliert wird: NVIDIA DLSS oder AMD FSR (FSR 4 auf den AMD-Karten, die es haben, sonst FSR 3.1). Aus: nichts skaliert hoch; auf Series X wird die Szene in voller Ausgabegröße bis 3840x2160 mit dem Anti-Aliasing des Spiels gezeichnet, auf Series S mit zwei Dritteln davon.",
         "setting.upscaler.about.native": "Womit das Bild hochskaliert wird: NVIDIA DLSS (RTX-Karten) oder AMD FSR (FSR 4, wo die Karte es hat, sonst FSR 3.1). Aus: der Upscaler des Spiels, nach der Renderskalierung.",
         "setting.upscaler.label": "Upscaler",
-        "setting.upscaler_mode.about": "Rendergröße bei DLSS/FSR relativ zur Ausgabe: Nativ 1 (nur Kantenglättung), Ultra-Qualität 0,77, Qualität 0,667, Ausgewogen 0,58, Leistung 0,5, Ultra-Leistung 0,333 (auf das nächste Vielfache von 16 Pixeln).",
+        "setting.upscaler_mode.about": "Rendergröße bei DLSS/FSR relativ zur Ausgabe: Nativ 1 (nur Kantenglättung), Ultra-Qualität 0,77, Qualität 0,667, Ausgewogen 0,58, Leistung 0,5, Ultra-Leistung 0,333 (auf das nächste Vielfache von 8 Pixeln).",
         "setting.upscaler_mode.about.native": "Wie viel der Breite und Höhe das Spiel rendert, bevor DLSS oder FSR das Bild auf volle Größe bringt. Weniger ist schneller, mehr ist schärfer. Die Marken sind die Modi: Ultra-Leistung 33 %, Leistung 50 %, Ausgewogen 58 %, Qualität 67 %, Ultra-Qualität 77 %, Nativ 100 % (nur Kantenglättung).",
         "setting.upscaler_mode.label": "Renderskala (DLSS/FSR)",
         "setting.upscaler_sharpening.about": "Schärfung des hochskalierten Bildes: bei FSR die eigene von FSR, bei DLSS die von NVIDIA Image Scaling, beim Upscaler des Spiels keine. Die eigene Schärfung des Spiels läuft nie zusammen mit einem Upscaler.",

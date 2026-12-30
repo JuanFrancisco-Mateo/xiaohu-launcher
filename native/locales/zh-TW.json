@@ -1567,7 +1567,7 @@
         "setting.upscaler.about": "畫面超解析技術：NVIDIA DLSS 或 AMD FSR（支援 FSR 4 的 AMD 顯示卡用 FSR 4，否則 FSR 3.1）。關閉：不使用超解析；Series X 以完整輸出尺寸（最高 3840x2160）繪製場景並使用遊戲內建反鋸齒，Series S 以遊戲原有的三分之二繪製。",
         "setting.upscaler.about.native": "畫面超解析度技術：NVIDIA DLSS（RTX 顯示卡）或 AMD FSR（顯示卡支援時用 FSR 4，否則 FSR 3.1）。關閉：使用遊戲內建超解析，依算繪比例。",
         "setting.upscaler.label": "超解析度",
-        "setting.upscaler_mode.about": "開啟 DLSS/FSR 時的算繪比例：原生 1（僅反鋸齒）、超級品質 0.77、品質 0.667、平衡 0.58、效能 0.5、超級效能 0.333（依 16 像素對齊）。",
+        "setting.upscaler_mode.about": "開啟 DLSS/FSR 時的算繪比例：原生 1（僅反鋸齒）、超級品質 0.77、品質 0.667、平衡 0.58、效能 0.5、超級效能 0.333（依 8 像素對齊）。",
         "setting.upscaler_mode.about.native": "在 DLSS 或 FSR 把畫面放大到完整尺寸之前，遊戲實際繪製的寬高比例。越低越快，越高越清晰。刻度是各個模式：超級效能 33%、效能 50%、平衡 58%、品質 67%、超高畫質 77%、原生 100%（僅反鋸齒）。",
         "setting.upscaler_mode.label": "算圖比例 (DLSS/FSR)",
         "setting.upscaler_sharpening.about": "超解析畫面的銳化：FSR 使用內建 RCAS，DLSS 使用 NVIDIA Image Scaling，遊戲內建超解析下不啟用。",

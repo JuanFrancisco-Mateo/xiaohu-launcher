@@ -1565,7 +1565,7 @@
         "setting.upscaler.about": "Görüntü ölçekleyici: oyunun kendi ölçekleyicisi yerine NVIDIA DLSS veya AMD FSR (destekleniyorsa FSR 4, yoksa FSR 3.1).",
         "setting.upscaler.about.native": "Görüntü ölçekleyici: NVIDIA DLSS (RTX kartlar) veya AMD FSR (kart destekliyorsa FSR 4, yoksa FSR 3.1). Kapalı: oyunun kendi ölçekleyicisi, render ölçeğine göre.",
         "setting.upscaler.label": "Ölçekleyici",
-        "setting.upscaler_mode.about": "DLSS/FSR açıkken işleme ölçeği: yerel 1 (yalnızca kenar yumuşatma), ultra kalite 0,77, kalite 0,667, dengeli 0,58, performans 0,5, ultra perf. 0,333 (en yakın 16 piksel katına).",
+        "setting.upscaler_mode.about": "DLSS/FSR açıkken işleme ölçeği: yerel 1 (yalnızca kenar yumuşatma), ultra kalite 0,77, kalite 0,667, dengeli 0,58, performans 0,5, ultra perf. 0,333 (en yakın 8 piksel katına).",
         "setting.upscaler_mode.about.native": "DLSS veya FSR görüntüyü tam boyuta getirmeden önce oyunun genişlik ve yüksekliğin ne kadarını çizdiği. Azı daha hızlı, çoğu daha nettir. İşaretler modlardır: ultra performans %33, performans %50, dengeli %58, kalite %67, ultra kalite %77, yerel %100 (yalnızca kenar yumuşatma).",
         "setting.upscaler_mode.label": "İşleme ölçeği (DLSS/FSR)",
         "setting.upscaler_sharpening.about": "Ölçeklenen görüntü keskinleştirme: FSR için RCAS, DLSS için NVIDIA Image Scaling, oyun ölçekleyicisinde kapalı.",
