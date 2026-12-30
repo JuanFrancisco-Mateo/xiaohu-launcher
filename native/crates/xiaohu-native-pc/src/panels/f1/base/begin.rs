@@ -130,6 +130,14 @@ pub(crate) fn sixty_runs() -> bool {
     SIXTY_ON.load(Relaxed)
 }
 
+/// The names the choice has outside: the row's own, then the ones the launcher and Classic's tables write.
+const SIXTY_NAMES: [&str; 3] = ["XIAOHU_NATIVE_FPS60", "XIAOHU_FPS60", "VICTORY_FPS60"];
+
+/// The first of [`SIXTY_NAMES`] that has a value outside, and that value.
+fn sixty_outside(look: impl Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
+    SIXTY_NAMES.into_iter().find_map(|name| Some((name, look(name).filter(|v| !v.trim().is_empty())?)))
+}
+
 /// Whether "60 fps" is chosen: the variable goes before the menu's file.
 fn is_sixty(outside: Option<&str>, kept: Option<&str>) -> bool {
     let said = outside.filter(|v| !v.trim().is_empty()).or(kept).unwrap_or_default();
@@ -139,7 +147,15 @@ fn is_sixty(outside: Option<&str>, kept: Option<&str>) -> bool {
 /// Before the settings are read: the rows that count from then on, and the choice "60 fps". What somebody has said outside stays.
 pub(crate) fn before_settings(settings: &Path) {
     let kept = |row: &str| super::super::menu_value(settings, row);
-    let mut sixty = is_sixty(std::env::var("XIAOHU_NATIVE_FPS60").ok().as_deref(), kept("fps60").as_deref());
+    // (`XIAOHU_FPS60` / `VICTORY_FPS60` are put under the row's own name, so the menu shows them as said outside.)
+    let said = sixty_outside(|name| std::env::var(name).ok());
+    if let Some((name, value)) = &said {
+        if name != &SIXTY_NAMES[0] {
+            // SAFETY: Windows has a lock of its own for these.
+            unsafe { std::env::set_var(SIXTY_NAMES[0], value) };
+        }
+    }
+    let mut sixty = is_sixty(said.as_ref().map(|(_, value)| value.as_str()), kept("fps60").as_deref());
     if super::sixty::is_clever() {
         let plan = super::sixty::find(settings);
         let _ = FITS.set(plan.is_some());
@@ -337,6 +353,18 @@ mod tests {
         assert_eq!([Some("0"), Some("off"), Some("1")].map(|t| tears(t, None)), [Some((shows, "1")), Some((shows, "1")), Some((shows, "0"))]);
         assert_eq!([Some("1"), Some("0")].map(|n| tears(None, n)), [Some((row, "0")), Some((row, "1"))]);
         assert_eq!([tears(None, None), tears(Some(" "), None), tears(Some("0"), Some("0"))], [None; 3]);
+    }
+
+    #[test]
+    fn the_choice_is_read_under_the_launchers_and_classics_names() {
+        let of = |said: &[(&str, &str)]| sixty_outside(|name| said.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_owned()));
+        assert_eq!(of(&[("XIAOHU_FPS60", "1")]), Some(("XIAOHU_FPS60", "1".to_owned())));
+        assert_eq!(of(&[("VICTORY_FPS60", "on")]), Some(("VICTORY_FPS60", "on".to_owned())));
+        // The row's own name goes first, and one set empty says nothing.
+        assert_eq!(of(&[("XIAOHU_NATIVE_FPS60", "0"), ("XIAOHU_FPS60", "1")]), Some(("XIAOHU_NATIVE_FPS60", "0".to_owned())));
+        assert_eq!(of(&[("XIAOHU_NATIVE_FPS60", "  "), ("VICTORY_FPS60", "1")]), Some(("VICTORY_FPS60", "1".to_owned())));
+        assert_eq!(of(&[]), None);
+        assert_eq!(SIXTY_NAMES[0], "XIAOHU_NATIVE_FPS60");
     }
 
     #[test]
