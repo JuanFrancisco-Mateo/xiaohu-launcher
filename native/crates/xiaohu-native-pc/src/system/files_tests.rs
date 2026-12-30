@@ -46,6 +46,33 @@ fn the_drive_gives_the_same_bytes() {
     }
 }
 
+/// Read past Windows' memory a file has the same bytes, wherever a read begins and ends, for many threads at once; and behind its end there is nothing.
+#[test]
+fn a_file_read_past_the_cache_is_the_same() {
+    let folder = Folder::new("past");
+    let all = bytes(300_001, 7);
+    let path = folder.0.join("a.bin");
+    std::fs::write(&path, &all).unwrap();
+    let wide = path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let file = File::open(&wide, "").unwrap().past_the_cache();
+    assert!(file.past, "the drive for temporary files can be read so");
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let (file, all) = (&file, &all);
+            s.spawn(move || {
+                for (at, n) in [(0, 1), (0, 300_001), (4096, 4096), (4095, 2), (64 * 77, 70_000), (300_000, 1), (8191, 4097), (5, 0)] {
+                    let mut out = vec![t; n];
+                    file.read_once(at, &mut out).unwrap();
+                    assert!(out == all[at as usize..][..n], "{at} {n}");
+                }
+            });
+        }
+    });
+    for (at, n) in [(300_000, 2), (300_001, 1), (400_000, 10), (299_000, 5000)] {
+        assert!(file.read_once(at, &mut vec![0; n]).is_err(), "{at} {n}");
+    }
+}
+
 /// Whatever Windows is told of how a file is read, its bytes are the same.
 #[test]
 fn a_file_read_here_and_there_is_the_same() {

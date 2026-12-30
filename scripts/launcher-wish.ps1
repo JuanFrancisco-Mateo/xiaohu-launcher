@@ -95,6 +95,13 @@ $WishEnglish = @{
     pro_why         = 'Not quite the same: the ray-traced sun shadows of that console stay off. What you have set in Settings or in the F1 menu stays.'
     skip            = 'Skip'
     slow            = 'Too slow'
+    stay_both       = 'Ray Reconstruction and frame generation stay on and cost real frames.'
+    stay_classic    = 'Taken over from Classic''s settings.'
+    stay_fg         = 'Frame generation stays on and costs real frames.'
+    stay_off_both   = 'Turn both off'
+    stay_off_fg     = 'Turn frame generation off'
+    stay_off_rr     = 'Turn Ray Reconstruction off'
+    stay_rr         = 'Ray Reconstruction stays on and costs real frames.'
     stutter         = 'It stuttered'
     thanks          = 'Good. Then everything stays as it is.'
     title           = 'What matters more to you?'
@@ -355,6 +362,65 @@ function Get-ProChanges($Pc, $St) {
     $c = Get-WishChanges @{} $St -Whole
     $c['mode'] = Get-ProMode $Pc
     return $c
+}
+# Whether Ray Reconstruction or frame generation stays on after a preset answer (pro, fps, balanced, picture).
+# Nothing is changed here. $NativeIni: Read-NativeKeptRows.Ini (empty when Classic or Native has not written settings.ini).
+function Get-WishStayOn([hashtable]$Ini, $St, [string]$Engine = 'native', [string]$Mode = '', [int64]$CardMB = 0, [bool]$Radeon = $false, [hashtable]$NativeIni = @{}) {
+    if (-not $Ini -or "$($Ini['undo_about'])" -ne 'wish' -or "$($Ini['wish'])" -notin 'pro', 'fps', 'balanced', 'picture') { return $null }
+    $wish = "$($Ini['wish'])"
+    $m = if ($Mode) { $Mode } elseif ("$($Ini['mode'])") { "$($Ini['mode'])" } else { '3' }
+    $nat = if ($NativeIni) { $NativeIni } else { @{} }
+    $map = if ($St -and $St.Map) { $St.Map } else { @{} }
+    $rows = if ($St -and $St.Rows) { $St.Rows } else { @{} }
+
+    # Ray Reconstruction (only on NVIDIA when ray tracing is not off).
+    $rr = $false; $rrFrom = ''
+    $rtOff = $Radeon -or $m -eq '16' -or ($Engine -eq 'native' -and "$($nat['ray_tracing'])".Trim().ToLowerInvariant() -in 'off', '0')
+    if (-not $rtOff -and $wish -ne 'pro') {
+        $rtSt = if ($St) { (Get-WishRowState 'rt' $St).Value } else { '' }
+        if ($rtSt -eq '0' -or (-not $rtSt -and $CardMB -gt 0 -and $CardMB -lt 11200)) { $rtOff = $true }
+    }
+    if (-not $rtOff) {
+        $natRr = if ($Engine -eq 'native') { "$($nat['ray_reconstruction'])".Trim().ToLowerInvariant() } else { '' }
+        if ($natRr -in 'on', '1') { $rr = $true; $rrFrom = 'native' }
+        elseif ($natRr -notin 'off', '0') {
+            $refl = ''
+            foreach ($k in 'XIAOHU_REFL_RAYS_HIGH', 'VICTORY_REFL_RAYS_HIGH') { if ($map.Contains($k) -and "$($map[$k])".Trim() -ne '') { $refl = "$($map[$k])".Trim().ToLowerInvariant(); break } }
+            if (-not $refl -and $rows.Contains('reflection_rays')) { $refl = "$($rows['reflection_rays'])".Trim().ToLowerInvariant() }
+            $rrSh = ''
+            foreach ($k in 'XIAOHU_DLSS_RR_SHADOWS', 'VICTORY_DLSS_RR_SHADOWS') { if ($map.Contains($k) -and "$($map[$k])".Trim() -ne '') { $rrSh = "$($map[$k])".Trim().ToLowerInvariant(); break } }
+            if (-not $rrSh -and $rows.Contains('dlss_rr_shadows')) { $rrSh = "$($rows['dlss_rr_shadows'])".Trim().ToLowerInvariant() }
+            if ($refl -in '3', 'reconstructed', 'rr' -or $rrSh -in '1', 'on', 'true', 'yes') { $rr = $true; $rrFrom = 'classic' }
+        }
+    }
+
+    # Frame generation (Native settings.ini > Classic victory-settings.txt / settings.ini > mode default).
+    $fg = $false; $fgFrom = ''
+    $natFg = if ($Engine -eq 'native') { "$($nat['frame_generation'])".Trim().ToLowerInvariant() } else { '' }
+    if ($natFg -in 'off', '0') { $fg = $false }
+    elseif ($natFg -match '^(?:[2-6]x?|1|on)$') { $fg = $true; $fgFrom = 'native' }
+    elseif (-not ($Engine -eq 'native' -and $Radeon)) {
+        $classicFg = ''
+        foreach ($k in 'VICTORY_MENU_FRAMEGEN', 'XIAOHU_FRAME_GENERATION', 'VICTORY_FRAME_GENERATION', 'XIAOHU_FRAMEGEN', 'XIAOHU_FRAMEGEN_X', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_FSR_FRAMEGEN', 'VICTORY_MVFG', 'GTA6_FRAMEGEN_X') {
+            if ($map.Contains($k) -and "$($map[$k])".Trim() -ne '') { $classicFg = "$($map[$k])".Trim().ToLowerInvariant(); break }
+        }
+        if (-not $classicFg -and $rows.Contains('frame_generation')) { $classicFg = "$($rows['frame_generation'])".Trim().ToLowerInvariant() }
+        if ($classicFg -in '0', 'off', 'false', 'no') { $fg = $false }
+        elseif ($classicFg -match '^(?:[1-6]x?|on|true|yes)$') { $fg = $true; $fgFrom = 'classic' }
+        # (What the mode of the other answers brings was chosen just now, and the line above says so: "about twice as many pictures by frame generation".)
+        elseif ($wish -eq 'pro' -and $m -notin '2', '16' -and -not $Radeon -and -not ($Engine -eq 'native' -and $CardMB -gt 0 -and $CardMB -le 8704)) { $fg = $true; $fgFrom = 'mode' }
+    }
+
+    if (-not $rr -and -not $fg) { return $null }
+    $action = if ($rr -and $fg) { 'both' } elseif ($rr) { 'rr' } else { 'fg' }
+    $fromClassic = ($Engine -eq 'native') -and (($rr -and $rrFrom -eq 'classic') -or ($fg -and $fgFrom -eq 'classic'))
+    return @{ Rr = $rr; Fg = $fg; RrFrom = $rrFrom; FgFrom = $fgFrom; FromClassic = $fromClassic; Action = $action }
+}
+function Get-WishStayLine($Stay, [string]$Language = '') {
+    if (-not $Stay -or -not $Stay.Action) { return '' }
+    $line = Get-WishText "stay_$($Stay.Action)" @() $Language
+    if ($Stay.FromClassic) { $line += ' ' + (Get-WishText 'stay_classic' @() $Language) }
+    return $line
 }
 
 # ---- "How did it run?" ------------------------------------------------------------------------------------------

@@ -7,6 +7,9 @@
 //!   missing, `failed: <why>` why it stopped. It may be ended at any moment; the next one goes on there.
 //! - `run <game exe> [--console series-s|series-x] [--execute]`: the same where something is missing, then the start. It ends with 0 once the game
 //!   has begun.
+//! - `textures-ahead <game exe> [--gb <1 to 1000> | --everything] [--world <1 to 250>] [--state | --check | --delete]`: unpacks the game's textures before anybody plays, those that are needed most
+//!   or all of them, and says how far it is, a JSON object a line. It may be ended at any moment, too. It ends with 0 when it is done, and with 3 if it can go on. With `--world` so many
+//!   GiB of what the game's archives have as well (models, the map, collision), those that are needed most.
 //! - `pipeline-list <out> [--from <list>]... [--game <exe>] [--against <list>] [--carry]`: for us (`pipeline_list`).
 //!
 //! What it is told by its environment: `XIAOHU_NATIVE_GAME_DIR`, `XIAOHU_NATIVE_DATA_DIR`, `XIAOHU_NATIVE_CACHE_DIR`, `XIAOHU_NATIVE_HOME` (the
@@ -21,6 +24,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
+use native::ahead::{Choice, What};
 
 /// The translation of a hundred thousand programs asks for memory from all threads at once.
 #[global_allocator]
@@ -57,15 +61,17 @@ enum Asked {
     Config,
     Setup { game: PathBuf },
     Run { game: PathBuf, console: Option<Console> },
+    Ahead { game: PathBuf, what: What, choice: Option<Choice>, world: Option<u64> },
     List { out: PathBuf, from: Vec<PathBuf>, game: Option<PathBuf>, against: Option<PathBuf>, carry: bool },
 }
 
-const USAGE: &str = "xiaohu-native config | setup <the game's exe> | run <the game's exe> [--console series-s|series-x] [--execute]";
+const USAGE: &str = "xiaohu-native config | setup <the game's exe> | run <the game's exe> [--console series-s|series-x] [--execute] | textures-ahead <the game's exe> [--gb <number> | --everything] [--world <number>] [--state | --check | --delete]";
 
 fn asked(given: Vec<std::ffi::OsString>) -> Result<Asked> {
     let mut given = given.into_iter();
     let what = given.next().context(USAGE)?;
     let (mut files, mut from, mut game, mut against, mut console, mut carry) = (Vec::new(), Vec::new(), None, None, None, false);
+    let (mut does, mut choice, mut world) = (What::Prepare, None, None);
     while let Some(one) = given.next() {
         let word = one.to_string_lossy().into_owned();
         let (word, mut value) = match word.split_once('=') {
@@ -88,6 +94,18 @@ fn asked(given: Vec<std::ffi::OsString>) -> Result<Asked> {
             "--game" => game = Some(value()?.into()),
             "--against" => against = Some(value()?.into()),
             "--carry" => carry = true,
+            "--gb" => {
+                let number = value()?.to_string_lossy().trim().parse::<u64>().ok().filter(|number| (1..=1000).contains(number));
+                choice = Some(Choice::Best(number.context("--gb wants a whole number from 1 to 1000")?));
+            }
+            "--everything" => choice = Some(Choice::Everything),
+            "--world" => {
+                let number = value()?.to_string_lossy().trim().parse::<u64>().ok().filter(|number| (1..=250).contains(number));
+                world = Some(number.context("--world wants a whole number from 1 to 250")?);
+            }
+            "--state" => does = What::State,
+            "--check" => does = What::Check,
+            "--delete" => does = What::Delete,
             word if word.starts_with("--") => bail!("unknown option {word}\n{USAGE}"),
             _ => files.push(PathBuf::from(one)),
         }
@@ -100,29 +118,47 @@ fn asked(given: Vec<std::ffi::OsString>) -> Result<Asked> {
         "config" => Asked::Config,
         "setup" => Asked::Setup { game: one(files)? },
         "run" => Asked::Run { game: one(files)?, console },
+        "textures-ahead" => {
+            if does == What::Prepare && choice.is_none() {
+                bail!("which textures? --gb <number> or --everything");
+            }
+            if world.is_some() && choice.is_none() && matches!(does, What::Prepare | What::State) {
+                bail!("--world goes with --gb <number> or --everything");
+            }
+            Asked::Ahead { game: one(files)?, what: does, choice, world }
+        }
         "pipeline-list" => Asked::List { out: one(files)?, from, game, against, carry },
         other => bail!("unknown command {other}\n{USAGE}"),
     })
 }
 
-fn does(asked: Asked) -> Result<()> {
+/// Does it. With what this process ends.
+fn does(asked: Asked) -> Result<ExitCode> {
     match asked {
+        Asked::Ahead { game, what, choice, world } => {
+            // (Whoever reads its lines hears from it alone, also why it could not begin.)
+            let code = native::textures_ahead(&game, what, choice, world).unwrap_or_else(|why| {
+                println!("{}", native::ahead::failed(&format!("{why:#}")));
+                1
+            });
+            return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
+        }
         Asked::Config => {
             let config = xiaohu_native_core::Config::load()?;
             println!("data_dir : {}", config.data_dir.display());
             println!("cache_dir : {}", config.cache_dir.display());
-            Ok(())
         }
-        Asked::List { out, from, game, against, carry } => pipeline_list::run(&out, from, game, against.as_deref(), carry),
+        Asked::List { out, from, game, against, carry } => pipeline_list::run(&out, from, game, against.as_deref(), carry)?,
         Asked::Setup { game } => {
             println!("xiaohu-native  {} {}", build_name(), commit());
-            native::setup(&game)
+            native::setup(&game)?;
         }
         Asked::Run { game, console } => {
             println!("xiaohu-native  {} {}", build_name(), commit());
-            native::run(&game, console)
+            native::run(&game, console)?;
         }
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
@@ -132,7 +168,7 @@ fn main() -> ExitCode {
     }
     xiaohu_native_core::logging::init();
     match asked(std::env::args_os().skip(1).collect()).and_then(does) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(why) => {
             println!("{}{}", steps::FAILED, format!("{why:#}").replace(['\r', '\n'], " "));
             ExitCode::FAILURE
@@ -155,6 +191,21 @@ mod tests {
         assert_eq!(of(&["setup", r"D:\Games\a game.exe"]).unwrap(), Asked::Setup { game: game.clone() });
         assert_eq!(of(&["run", r"D:\Games\a game.exe", "--console", "series-s", "--execute"]).unwrap(), Asked::Run { game: game.clone(), console: Some(Console::SeriesS) });
         assert_eq!(of(&["run", "--execute", "--console=series-x", r"D:\Games\a game.exe"]).unwrap(), Asked::Run { game, console: Some(Console::SeriesX) });
+        let ahead = |more: &[&str]| of(&[&["textures-ahead", r"D:\Games\a game.exe"][..], more].concat());
+        for (more, what, choice) in [
+            (&["--gb", "20"][..], What::Prepare, Some(Choice::Best(20))),
+            (&["--everything"][..], What::Prepare, Some(Choice::Everything)),
+            (&["--state"][..], What::State, None),
+            (&["--gb=10", "--state"][..], What::State, Some(Choice::Best(10))),
+            (&["--check"][..], What::Check, None),
+            (&["--delete"][..], What::Delete, None),
+        ] {
+            assert_eq!(ahead(more).unwrap(), Asked::Ahead { game: PathBuf::from(r"D:\Games\a game.exe"), what, choice, world: None }, "{more:?}");
+        }
+        let both = ahead(&["--gb", "20", "--world", "50"]).unwrap();
+        assert_eq!(both, Asked::Ahead { game: PathBuf::from(r"D:\Games\a game.exe"), what: What::Prepare, choice: Some(Choice::Best(20)), world: Some(50) });
+        assert!([&["--world", "50"][..], &["--world", "50", "--state"], &["--everything", "--world"], &["--everything", "--world", "0"], &["--everything", "--world", "251"]].iter().all(|more| ahead(more).is_err()));
+        assert!([&[][..], &["--gb"], &["--gb", "0"], &["--gb", "1.5"], &["--gb", "all"]].iter().all(|more| ahead(more).is_err()));
         for wrong in [&[][..], &["run"], &["setup", "a", "b"], &["run", "a", "--console"], &["run", "a", "--console", "ps5"], &["get-dlss"], &["run", "a", "--strict"]] {
             assert!(of(wrong).is_err(), "{wrong:?}");
         }

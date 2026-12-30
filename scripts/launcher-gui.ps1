@@ -71,6 +71,7 @@ try { . (Join-Path $scripts 'launcher-language.ps1') } catch { }
 # (Missing, taken away by a virus scanner or broken off while loading: then there is no second engine, and Classic goes on as ever.)
 $script:NativeScriptReady = $false
 try { . (Join-Path $scripts 'launcher-native.ps1') } catch { }
+try { . (Join-Path $scripts 'textures-ahead.ps1') } catch { }
 $script:XiaohuVersion = if (Get-Command Get-XiaohuVersion -ErrorAction SilentlyContinue) { Get-XiaohuVersion $repo } else { '' }
 $script:XiaohuBrand = if ($script:XiaohuVersion) { "Xiaohu v$($script:XiaohuVersion)" } else { 'Xiaohu' }
 $script:LauncherTitle = "$($script:XiaohuBrand) Launcher"
@@ -101,6 +102,7 @@ $DefaultSettingsHeader = "# Saved by $($script:XiaohuBrand) F1 settings menu; ap
 # Public release repository constants (single source for automatic update checks; generic User-Agent only).
 $UpdateLatestApiUrl = 'https://api.github.com/repos/larpxiaohu/xiaohu-launcher/releases/latest'
 $UpdateReleasesPageUrl = 'https://github.com/larpxiaohu/xiaohu-launcher/releases'
+$UpdateLatestPageUrl = 'https://github.com/larpxiaohu/xiaohu-launcher/releases/latest'
 $UpdateUserAgent = 'Xiaohu-Launcher'
 $UpdateCheckIniKey = 'update_last_check_utc'
 # The camera suite has releases of its own (scripts\camera-suite.ps1 picks the one this program can load).
@@ -4411,6 +4413,142 @@ function Get-UpdateDiskErrorText($Exception) {
     return ''
 }
 
+# Localized texts for post-4.2 update resilience (fallbacks match launcher.update.* in locales\en.json).
+function Get-UpdateMsg([string]$Key, [object[]]$With = @(), [string]$Language = '') {
+    $en = @{
+        open_page     = 'Open download page'
+        title_scanner = 'A virus scanner removed the update file'
+        scanner_took  = 'Your virus scanner or Windows Security likely removed or blocked {0} right after download. Check Windows Security Protection History, allow this folder, or click Open download page to download the update by hand.'
+        fallback_fail = 'Both download attempts failed ({0}). Click Try again, or click Open download page to download the update in your browser.'
+        via_redirect  = 'Found via the releases page (GitHub API limit reached). Signature is still checked before anything changes.'
+    }
+    $fallback = if ($en.ContainsKey($Key)) { [string]$en[$Key] } else { $Key }
+    if (Get-Command Get-LauncherText -ErrorAction SilentlyContinue) {
+        return (Get-LauncherText "launcher.update.$Key" $fallback $With $Language)
+    }
+    $t = $fallback
+    for ($i = 0; $i -lt $With.Count; $i++) { $t = $t.Replace("{$i}", [string]$With[$i]) }
+    return $t
+}
+
+# Resolves the newest release tag without GitHub's API by reading the HTTP redirect of /releases/latest.
+# Security stays unchanged: the downloaded zip and manifest still pass full Ed25519 + SHA-256 verification.
+function Resolve-LatestReleaseByRedirect {
+    param(
+        [string]$LatestPageUrl = $UpdateLatestPageUrl,
+        [string]$UserAgent = $UpdateUserAgent,
+        [int]$TimeoutMs = 15000,
+        [scriptblock]$HttpRedirect = $null
+    )
+    $loc = ''
+    if ($null -ne $HttpRedirect) {
+        try { $loc = [string](& $HttpRedirect $LatestPageUrl $UserAgent $TimeoutMs) }
+        catch { return @{ Ok = $false; Offline = $true; Error = "Offline or unable to reach GitHub ($($_.Exception.Message))." } }
+    } else {
+        try {
+            try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+            $req = [System.Net.HttpWebRequest]::Create($LatestPageUrl)
+            $req.Method = 'HEAD'
+            $req.UserAgent = $UserAgent
+            $req.Timeout = $TimeoutMs
+            $req.ReadWriteTimeout = $TimeoutMs
+            $req.AllowAutoRedirect = $false
+            try { if ($req.Proxy) { $req.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } } catch { }
+            try {
+                $resp = $req.GetResponse()
+                try { $loc = [string]$resp.Headers['Location'] } finally { $resp.Dispose() }
+            } catch [System.Net.WebException] {
+                if ($_.Exception.Response -is [System.Net.HttpWebResponse]) {
+                    $r = $_.Exception.Response
+                    try { $loc = [string]$r.Headers['Location'] } finally { $r.Dispose() }
+                } else {
+                    throw
+                }
+            }
+        } catch {
+            return @{ Ok = $false; Offline = $true; Error = "Offline or unable to reach GitHub ($($_.Exception.Message))." }
+        }
+    }
+    if ($loc -notmatch '/releases/tag/([^/?#]+)$') {
+        return @{ Ok = $false; Offline = $false; Error = 'Could not read the latest release tag from the releases page.' }
+    }
+    $tag = $Matches[1].Trim()
+    $sv = ConvertTo-UpdateSemVer $tag
+    if ($null -eq $sv) {
+        return @{ Ok = $false; Offline = $false; Error = "Unreadable release version tag '$tag'." }
+    }
+    $zipName = "Xiaohu-Victory-Nvidia-$tag.zip"
+    $sigName = "$zipName.sig"
+    $dlBase = ($LatestPageUrl -replace '/latest/?$', '') + "/download/$tag"
+    $notesUrl = ($LatestPageUrl -replace '/latest/?$', '') + "/tag/$tag"
+    return @{
+        Ok           = $true
+        Tag          = $tag
+        Version      = $sv.Text
+        BannerText   = "Xiaohu v$($sv.Text) is out"
+        NotesUrl     = $notesUrl
+        HasAssets    = $true
+        ZipName      = $zipName
+        ZipUrl       = "$dlBase/$zipName"
+        ZipSize      = [int64]0
+        SigName      = $sigName
+        SigUrl       = "$dlBase/$sigName"
+        MissingError = ''
+        ViaRedirect  = $true
+    }
+}
+
+# Second download attempt using curl.exe (built into Windows 10/11) or BITS when .NET HttpWebRequest drops.
+function Invoke-UpdateFallbackDownload {
+    param(
+        [Parameter(Mandatory)][string]$Url,
+        [Parameter(Mandatory)][string]$OutPath,
+        [string]$UserAgent = $UpdateUserAgent
+    )
+    try { if (Test-Path -LiteralPath $OutPath) { Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue } } catch { }
+    # (Windows' own, and no other: what lies somewhere on the PATH under that name is not started.)
+    $curl = Join-Path ([Environment]::SystemDirectory) 'curl.exe'
+    if (-not [IO.File]::Exists($curl)) { $curl = '' }
+    if ($curl) {
+        try {
+            $argList = @('-fLsS', '--retry', '2', '--connect-timeout', '20', '--speed-limit', '1000', '--speed-time', '60', '--max-time', '3600', '-A', $UserAgent, '-o', $OutPath, $Url)
+            $quoted = ($argList | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_.Replace('"', '\"')) + '"' } else { $_ } }) -join ' '
+            $psi = New-Object Diagnostics.ProcessStartInfo($curl, $quoted)
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardError = $true
+            $p = [Diagnostics.Process]::Start($psi)
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(3660000)) {
+                try { $p.Kill() } catch { }
+                return @{ Ok = $false; Bytes = 0; Error = 'curl.exe timed out' }
+            }
+            if ($p.ExitCode -eq 0 -and [IO.File]::Exists($OutPath)) {
+                $len = (New-Object IO.FileInfo $OutPath).Length
+                if ($len -gt 0) { return @{ Ok = $true; Bytes = $len; UsedFallback = $true; Error = '' } }
+            }
+            try { if ([IO.File]::Exists($OutPath)) { [IO.File]::Delete($OutPath) } } catch { }
+            $ce = if ($errTask.Wait(1000)) { $errTask.Result.Trim() } else { "exit $($p.ExitCode)" }
+            return @{ Ok = $false; Bytes = 0; Error = $ce }
+        } catch {
+            try { if ([IO.File]::Exists($OutPath)) { [IO.File]::Delete($OutPath) } } catch { }
+        }
+    }
+    if (Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue) {
+        try {
+            Start-BitsTransfer -Source $Url -Destination $OutPath -ErrorAction Stop
+            if ([IO.File]::Exists($OutPath)) {
+                $len = (New-Object IO.FileInfo $OutPath).Length
+                if ($len -gt 0) { return @{ Ok = $true; Bytes = $len; UsedFallback = $true; Error = '' } }
+            }
+        } catch {
+            try { if ([IO.File]::Exists($OutPath)) { [IO.File]::Delete($OutPath) } } catch { }
+            return @{ Ok = $false; Bytes = 0; Error = $_.Exception.Message }
+        }
+    }
+    return @{ Ok = $false; Bytes = 0; Error = 'no fallback downloader available' }
+}
+
 function Invoke-UpdateHttpDownloadFile {
     param(
         [Parameter(Mandatory)][string]$Url,
@@ -4418,18 +4556,42 @@ function Invoke-UpdateHttpDownloadFile {
         [string]$UserAgent = $UpdateUserAgent,
         [int]$TimeoutMs = 60000,
         [scriptblock]$OnProgress = $null,
-        [scriptblock]$HttpDownload = $null
+        [scriptblock]$HttpDownload = $null,
+        [scriptblock]$FallbackDownload = $null
     )
     $headers = @{ 'User-Agent' = $UserAgent; 'Accept' = 'application/octet-stream' }
     $parent = Split-Path -Parent $OutPath
+    $tryFallback = {
+        param([string]$FirstError)
+        if ($parent) { try { [void][IO.Directory]::CreateDirectory($parent) } catch { } }
+        $fb = if ($null -ne $FallbackDownload) {
+            try { & $FallbackDownload $Url $OutPath $headers }
+            catch { @{ Ok = $false; Bytes = 0; Error = $_.Exception.Message } }
+        } else {
+            Invoke-UpdateFallbackDownload -Url $Url -OutPath $OutPath -UserAgent $UserAgent
+        }
+        if ($fb -is [hashtable] -and $fb.Ok) {
+            $b = if ($fb.ContainsKey('Bytes')) { [int64]$fb.Bytes } elseif ([IO.File]::Exists($OutPath)) { (New-Object IO.FileInfo $OutPath).Length } else { [int64]0 }
+            if ($null -ne $OnProgress -and $b -gt 0) { try { & $OnProgress $b $b } catch { } }
+            return @{ Ok = $true; Bytes = $b; Offline = $false; UsedFallback = $true; Error = '' }
+        }
+        return @{ Ok = $false; Bytes = 0; Offline = $true; Error = (Get-UpdateMsg 'fallback_fail' @($FirstError)) }
+    }
     if ($null -ne $HttpDownload) {
         if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
         try {
             $res = & $HttpDownload $Url $OutPath $headers $OnProgress
-            if ($res -is [hashtable]) { return $res }
+            if ($res -is [hashtable]) {
+                if ($res.Ok) { return $res }
+                if ($res.Offline -and $null -ne $FallbackDownload) { return (& $tryFallback ([string]$res.Error)) }
+                return $res
+            }
             $ok = Test-Path -LiteralPath $OutPath -PathType Leaf
             return @{ Ok = $ok; Bytes = $(if ($ok) { (Get-Item -LiteralPath $OutPath).Length } else { 0 }); Offline = (-not $ok); Error = $(if ($ok) { '' } else { 'Download did not produce a file.' }) }
         } catch {
+            $whyDisk = Get-UpdateDiskErrorText $_.Exception
+            if ($whyDisk) { return @{ Ok = $false; Bytes = 0; Offline = $false; Error = $whyDisk } }
+            if ($null -ne $FallbackDownload) { return (& $tryFallback $_.Exception.Message) }
             return @{ Ok = $false; Bytes = 0; Offline = $true; Error = "Download failed (offline or connection dropped): $($_.Exception.Message)" }
         }
     }
@@ -4482,7 +4644,7 @@ function Invoke-UpdateHttpDownloadFile {
         try { if (Test-Path -LiteralPath $OutPath) { Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue } } catch { }
         $why = Get-UpdateDiskErrorText $_.Exception
         if ($why) { return @{ Ok = $false; Bytes = 0; Offline = $false; Error = $why } }
-        return @{ Ok = $false; Bytes = 0; Offline = $true; Error = "Download failed (offline or connection interrupted): $($_.Exception.Message)" }
+        return (& $tryFallback $_.Exception.Message)
     }
 }
 
@@ -4490,37 +4652,53 @@ function Invoke-CheckReleaseUpdate {
     param(
         [string]$LocalVersion,
         [string]$ApiUrl = $UpdateLatestApiUrl,
+        [string]$LatestPageUrl = $UpdateLatestPageUrl,
         [string]$UserAgent = $UpdateUserAgent,
-        [scriptblock]$HttpGet = $null
+        [scriptblock]$HttpGet = $null,
+        [scriptblock]$HttpRedirect = $null
     )
     $loc = ConvertTo-UpdateSemVer $LocalVersion
     if ($null -eq $loc) {
         return @{ Ok = $false; Offline = $false; HasUpdate = $false; UpToDate = $false; Error = "Local VERSION ('$LocalVersion') could not be read."; NotesUrl = $UpdateReleasesPageUrl }
     }
+    $sel = $null
+    $viaRedirect = $false
     $http = Invoke-UpdateHttpGetText -Url $ApiUrl -UserAgent $UserAgent -HttpGet $HttpGet
-    if (-not $http.Ok) {
-        return @{
-            Ok           = $false
-            Offline      = [bool]$http.Offline
-            HasUpdate    = $false
-            UpToDate     = $false
-            LocalVersion = $loc.Text
-            Error        = if ($http.Error) { [string]$http.Error } else { 'Could not check for updates.' }
-            NotesUrl     = $UpdateReleasesPageUrl
+    if ($http.Ok) {
+        $rel = $null
+        try {
+            $rel = ConvertFrom-Json -InputObject ([string]$http.Body) -ErrorAction Stop
+        } catch {
+            return @{ Ok = $false; Offline = $false; HasUpdate = $false; UpToDate = $false; LocalVersion = $loc.Text; Error = 'Update check returned unreadable release data.'; NotesUrl = $UpdateReleasesPageUrl }
         }
-    }
-    $rel = $null
-    try {
-        $rel = ConvertFrom-Json -InputObject ([string]$http.Body) -ErrorAction Stop
-    } catch {
-        return @{ Ok = $false; Offline = $false; HasUpdate = $false; UpToDate = $false; LocalVersion = $loc.Text; Error = 'Update check returned unreadable release data.'; NotesUrl = $UpdateReleasesPageUrl }
-    }
-    if ($rel.draft -or $rel.prerelease) {
-        return @{ Ok = $true; Offline = $false; HasUpdate = $false; UpToDate = $true; LocalVersion = $loc.Text; RemoteVersion = $loc.Text; Error = ''; NotesUrl = $UpdateReleasesPageUrl }
-    }
-    $sel = Select-ReleaseUpdateAssets $rel
-    if (-not $sel.Ok) {
-        return @{ Ok = $false; Offline = $false; HasUpdate = $false; UpToDate = $false; LocalVersion = $loc.Text; Error = $sel.Error; NotesUrl = $UpdateReleasesPageUrl }
+        if ($rel.draft -or $rel.prerelease) {
+            return @{ Ok = $true; Offline = $false; HasUpdate = $false; UpToDate = $true; LocalVersion = $loc.Text; RemoteVersion = $loc.Text; Error = ''; NotesUrl = $UpdateReleasesPageUrl }
+        }
+        $sel = Select-ReleaseUpdateAssets $rel
+        if (-not $sel.Ok) {
+            return @{ Ok = $false; Offline = $false; HasUpdate = $false; UpToDate = $false; LocalVersion = $loc.Text; Error = $sel.Error; NotesUrl = $UpdateReleasesPageUrl }
+        }
+    } else {
+        # Fallback without GitHub's API (e.g. 60/hr unauthenticated rate limit on VPN/CGNAT or 5xx):
+        # read the /releases/latest redirect tag instead.
+        if ($http.StatusCode -in 403, 429 -or $http.StatusCode -ge 500 -or $null -ne $HttpRedirect) {
+            $fb = Resolve-LatestReleaseByRedirect -LatestPageUrl $LatestPageUrl -UserAgent $UserAgent -HttpRedirect $HttpRedirect
+            if ($fb.Ok) {
+                $sel = $fb
+                $viaRedirect = $true
+            }
+        }
+        if ($null -eq $sel) {
+            return @{
+                Ok           = $false
+                Offline      = [bool]$http.Offline
+                HasUpdate    = $false
+                UpToDate     = $false
+                LocalVersion = $loc.Text
+                Error        = if ($http.Error) { [string]$http.Error } else { 'Could not check for updates.' }
+                NotesUrl     = $UpdateReleasesPageUrl
+            }
+        }
     }
     $cmp = Compare-UpdateVersion $loc.Text $sel.Tag
     if ($null -eq $cmp) {
@@ -4528,23 +4706,24 @@ function Invoke-CheckReleaseUpdate {
     }
     $newer = ($cmp -gt 0)
     return @{
-        Ok           = $true
-        Offline      = $false
-        HasUpdate    = $newer
-        UpToDate     = (-not $newer)
-        LocalVersion = $loc.Text
-        RemoteVersion= $sel.Version
-        RemoteTag    = $sel.Tag
-        BannerText   = $sel.BannerText
-        NotesUrl     = $sel.NotesUrl
-        HasAssets    = $sel.HasAssets
-        ZipName      = $sel.ZipName
-        ZipUrl       = $sel.ZipUrl
-        ZipSize      = $sel.ZipSize
-        SigName      = $sel.SigName
-        SigUrl       = $sel.SigUrl
-        MissingError = $sel.MissingError
-        Error        = ''
+        Ok            = $true
+        Offline       = $false
+        HasUpdate     = $newer
+        UpToDate      = (-not $newer)
+        ViaRedirect   = $viaRedirect
+        LocalVersion  = $loc.Text
+        RemoteVersion = $sel.Version
+        RemoteTag     = $sel.Tag
+        BannerText    = $sel.BannerText
+        NotesUrl      = $sel.NotesUrl
+        HasAssets     = $sel.HasAssets
+        ZipName       = $sel.ZipName
+        ZipUrl        = $sel.ZipUrl
+        ZipSize       = $sel.ZipSize
+        SigName       = $sel.SigName
+        SigUrl        = $sel.SigUrl
+        MissingError  = $sel.MissingError
+        Error         = ''
     }
 }
 
@@ -4567,8 +4746,14 @@ function Test-Ed25519FileSignature {
         # Seconds for a 70 MB zip on an idle PC, minutes on one that is busy with something else.
         [int]$TimeoutMs = 600000
     )
-    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return @{ Ok = $false; Output = ''; Error = "File to verify was not found: $FilePath" } }
-    if (-not (Test-Path -LiteralPath $SigPath -PathType Leaf)) { return @{ Ok = $false; Output = ''; Error = "Signature file was not found: $SigPath" } }
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        $fn = [IO.Path]::GetFileName($FilePath)
+        return @{ Ok = $false; ScannerRemoved = $true; Output = ''; Error = (Get-UpdateMsg 'scanner_took' @($fn)) }
+    }
+    if (-not (Test-Path -LiteralPath $SigPath -PathType Leaf)) {
+        $sn = [IO.Path]::GetFileName($SigPath)
+        return @{ Ok = $false; ScannerRemoved = $true; Output = ''; Error = (Get-UpdateMsg 'scanner_took' @($sn)) }
+    }
     if (-not (Test-Path -LiteralPath $PubKeyPath -PathType Leaf)) { return @{ Ok = $false; Output = ''; Error = 'Release public key (RELEASE\release-key.pub) was not found.' } }
     $kg = if ($KeygenPath) { $KeygenPath } else { Get-SshKeygenPath }
     $byHand = 'Open Release notes and download the new version by hand.'
@@ -5145,7 +5330,8 @@ function Invoke-PrepareAndApplyUpdate {
         # The zip and the unpacked files lie side by side (about four times the zip); the old files are only moved.
         $freeMB = [int64]-1
         try { $freeMB = [int64]([IO.DriveInfo]::new([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($stage))).AvailableFreeSpace / 1MB) } catch { }
-        $needMB = [int64]([int64]$UpdateInfo.ZipSize * 5 / 1MB)
+        $estBytes = if ([int64]$UpdateInfo.ZipSize -gt 0) { [int64]$UpdateInfo.ZipSize } else { [int64]200 * 1MB }
+        $needMB = [int64]($estBytes * 5 / 1MB)
         if ($freeMB -ge 0 -and $freeMB -lt $needMB) {
             & $cleanup
             return @{ Ok = $false; Stage = 'space'; Error = "The update needs about $needMB MB on the drive of this folder, and $freeMB MB are free. Free some space, then try again." }
@@ -5180,12 +5366,21 @@ function Invoke-PrepareAndApplyUpdate {
             & $cleanup
             return @{ Ok = $false; Offline = [bool]$dlSig.Offline; Stage = 'download'; Error = $dlSig.Error }
         }
+        # Honest message if a virus scanner removed or quarantined either downloaded file right after download.
+        if (-not (Test-Path -LiteralPath $zipLocal -PathType Leaf)) {
+            & $cleanup
+            return @{ Ok = $false; Refused = $false; ScannerRemoved = $true; Stage = 'verify-zip'; Error = (Get-UpdateMsg 'scanner_took' @($zipName)) }
+        }
+        if (-not (Test-Path -LiteralPath $sigLocal -PathType Leaf)) {
+            & $cleanup
+            return @{ Ok = $false; Refused = $false; ScannerRemoved = $true; Stage = 'verify-zip'; Error = (Get-UpdateMsg 'scanner_took' @($sigName)) }
+        }
 
         & $report 'verify' 74 'Verifying Ed25519 release signature...'
         $vZip = Test-Ed25519FileSignature -FilePath $zipLocal -SigPath $sigLocal -PubKeyPath $pubKey -TempDir $stage -KeygenPath $KeygenPath
         if (-not $vZip.Ok) {
             & $cleanup
-            return @{ Ok = $false; Refused = (-not $vZip.Slow); NoTool = [bool]$vZip.NoTool; Stage = 'verify-zip'; Error = $vZip.Error }
+            return @{ Ok = $false; Refused = (-not $vZip.Slow -and -not $vZip.ScannerRemoved); NoTool = [bool]$vZip.NoTool; ScannerRemoved = [bool]$vZip.ScannerRemoved; Stage = 'verify-zip'; Error = $vZip.Error }
         }
 
         & $report 'extract' 82 'Extracting verified release archive...'
@@ -5519,6 +5714,8 @@ function Test-WindowStart([string]$Root) {
     $wasStatus = $script:ShaderStatus
     try {
         function Confirm-ClearLeftoverGameProcesses { $true }
+        function Stop-TexturesAheadForGame { $told.StoppedTx = [int]$told.StoppedTx + 1 }
+        function Invoke-TxPlayAskCheck { $false }
         function Save-Mode { }
         function Save-StartVisPlayed { }
         function Save-RenderScale { }
@@ -5528,12 +5725,14 @@ function Test-WindowStart([string]$Root) {
         function Get-SavedPrebuildChoice { $told.Saved }
         function Start-PrebuildOverlay([string]$Choice) { $told.Got = "build $Choice" }
         function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode) { $told.Got = "start $PrebuildMode" }
+        $told.StoppedTx = 0
         foreach ($c in @('used', 'common', 'start common'), @('all', 'common', 'start all'), @('all', 'ask', 'start all'), @('used', 'all', 'build all'), @('none', 'now', 'start now')) {
             $script:ShaderStatus = @{ PrebuildScope = $c[0]; WarmCount = 8600; ListedTotal = 0; V3Listed = 0; DriverChanged = $false }
             $told.Saved = $c[1]; $told.Got = ''
             Start-Game
             & $row "Play with '$($c[0])' built and '$($c[1])' remembered: $($c[2])" $told.Got $c[2]
         }
+        & $check ($told.StoppedTx -eq 5) "Play stops any running texture preparation ($($told.StoppedTx))"
         # Playthroughs: PLAY starts the one that is shown, or nothing and says why.
         & {
             function Get-SavePaths { @{ DataDir = 'x' } }
@@ -11307,6 +11506,28 @@ $Xaml = @'
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
+      <Style x:Key="DarkCheckWrap" TargetType="CheckBox">
+        <Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/>
+        <Setter Property="Foreground" Value="#CBD2E0"/><Setter Property="FontSize" Value="13"/><Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
+          <Grid VerticalAlignment="Center">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Border x:Name="Box" Grid.Column="0" Width="18" Height="18" CornerRadius="4" Background="#131315" BorderBrush="#85868C" BorderThickness="1.5" Margin="0,0,10,0" VerticalAlignment="Center">
+              <Grid><Path x:Name="Check" Data="M0,4 L4,8 L11,0" Stroke="#0B0E14" StrokeThickness="2" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center"/><Border Style="{StaticResource PressLight}" CornerRadius="3"/></Grid>
+            </Border>
+            <ContentPresenter Grid.Column="1" VerticalAlignment="Center"/>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource AccentStrong}"/></Trigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="Box" Property="Background" Value="{StaticResource AccentStrong}"/><Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource AccentStrong}"/>
+              <Setter TargetName="Check" Property="Visibility" Value="Visible"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource AccentFocus}"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
       <Style x:Key="PrebuildBar" TargetType="ProgressBar">
         <Setter Property="Height" Value="14"/><Setter Property="Background" Value="#131315"/><Setter Property="Foreground" Value="{StaticResource AccentStrong}"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ProgressBar">
@@ -11627,6 +11848,26 @@ $Xaml = @'
                 </StackPanel>
               </Border>
 
+              <!-- "Full resolution" (Show-FullCard): all of the screen's pixels, for Native alone. It and "60 fps" shut each other out. -->
+              <Border x:Name="FullCard" Style="{StaticResource Card}" Margin="-20,2,-20,9" Padding="16,11" Visibility="Collapsed">
+                <StackPanel>
+                  <StackPanel x:Name="FullBody">
+                  <DockPanel>
+                    <Border DockPanel.Dock="Right" CornerRadius="12" BorderBrush="#343438" Background="#1B1B1D" BorderThickness="1" VerticalAlignment="Center" Margin="14,0,0,0">
+                      <UniformGrid Columns="2" KeyboardNavigation.DirectionalNavigation="Contained">
+                        <RadioButton x:Name="FullOff" GroupName="FullRes" Style="{StaticResource ScaleChoice}" IsChecked="True"><TextBlock x:Name="FullOffText" Text="Off" Margin="10,1" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/></RadioButton>
+                        <RadioButton x:Name="FullOn" GroupName="FullRes" Style="{StaticResource ScaleChoice}"><TextBlock x:Name="FullOnText" Text="On" Margin="10,1" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/></RadioButton>
+                      </UniformGrid>
+                    </Border>
+                    <TextBlock x:Name="FullTitle" Text="Full resolution" Style="{StaticResource H2}" FontSize="24" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                  </DockPanel>
+                  <TextBlock x:Name="FullAbout" Text="Draws every pixel of your screen: nothing is enlarged, and no frames are generated. That is two to three times as many pixels as DLSS Quality or Balanced draw, so it is meant for strong cards. Ray tracing, the console version and all else stay as you have them. One more click brings back the picture you had." Style="{StaticResource Muted}" FontSize="13" LineHeight="18" Margin="0,3,0,0"/>
+                  <CheckBox x:Name="FullDlaaChk" Style="{StaticResource DarkCheck}" Content="Smoother edges with NVIDIA DLAA (takes a few milliseconds more of each frame)" Margin="2,7,0,2" HorizontalAlignment="Left" Visibility="Collapsed"/>
+                  </StackPanel>
+                  <TextBlock x:Name="FullFor" Text="Counts from the next start." FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource AccentLightFFCF68}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                </StackPanel>
+              </Border>
+
               <!-- The two questions (Update-Ask): what matters more, at a first start; how it ran, after playing. One card for both. -->
               <Border x:Name="AskCard" Style="{StaticResource AccentCard}" Margin="-21,3,-21,6" Padding="0,0,0,0" BorderThickness="0" Background="Transparent" CornerRadius="0" BorderBrush="#353842" Visibility="Collapsed">
                 <Grid>
@@ -11884,6 +12125,18 @@ $Xaml = @'
                                          <TextBlock Text="PLAY" FontStyle="Italic" FontSize="25" FontWeight="Bold" VerticalAlignment="Center"/>
                                        </StackPanel>
                                      </Button>
+               <StackPanel x:Name="PlayTxBox" Margin="0,6,0,2" Visibility="Collapsed">
+                 <Button x:Name="PlayTxBtn" Style="{StaticResource Btn}" BorderBrush="{StaticResource AccentPrimary}" BorderThickness="1.5" Background="{StaticResource WarmInk}" Foreground="{StaticResource AccentLightFFCE63}" FontWeight="SemiBold" FontSize="14" Padding="12,7" Content="">
+                   <Button.ContentTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" TextAlignment="Center"/></DataTemplate></Button.ContentTemplate>
+                 </Button>
+                 <Grid x:Name="PlayTxRunRow" Visibility="Collapsed">
+                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                   <TextBlock x:Name="PlayTxRunText" Text="" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource AccentLightFFCF68}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="2,0,8,0"/>
+                   <Button x:Name="PlayTxPauseBtn" Grid.Column="1" Style="{StaticResource Btn}" Content="" Padding="10,5" VerticalAlignment="Center"/>
+                 </Grid>
+                 <TextBlock x:Name="PlayTxSub" Style="{StaticResource Muted}" FontSize="12" LineHeight="16" Foreground="#C8C9D0" Margin="2,4,2,0" Text="" TextWrapping="Wrap"/>
+                 <TextBlock x:Name="PlayTxReady" Text="" FontSize="12" FontWeight="SemiBold" Foreground="#3FCF8E" Margin="2,2,2,0" TextWrapping="Wrap" Visibility="Collapsed"/>
+               </StackPanel>
                <UniformGrid Rows="1" Margin="1,4,1,0">
                  <Button x:Name="PlayPrepareBtn" MinWidth="142" Style="{StaticResource Btn}" Background="Transparent" BorderBrush="Transparent" Content="Prepare shaders" Foreground="#E9E9ED" FontSize="15" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Normal" Padding="6,9" Margin="0,0,4,0" VerticalAlignment="Stretch"
                                                AutomationProperties.Name="Prepare shaders now (optional)"
@@ -11998,6 +12251,71 @@ $Xaml = @'
                               AutomationProperties.Name="Prepare shaders now"
                               ToolTip="Optional: prepare common shaders ahead of time from your game files without starting the game (same as PREPARE-SHADERS.cmd)"/>
                     </Grid>
+                  </Border>
+                  <Border x:Name="TexturesCard" Style="{StaticResource Card}" Margin="0,0,0,14" Padding="16,13" Background="#181A1F" BorderBrush="#25FFFFFF" BorderThickness="1" CornerRadius="3" Visibility="Collapsed">
+                    <StackPanel>
+                      <WrapPanel VerticalAlignment="Center">
+                        <Ellipse x:Name="TxDot" Width="10" Height="10" Fill="#7C7E86" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <TextBlock x:Name="TxCap" Text="" Style="{StaticResource Caps}" VerticalAlignment="Center"/>
+                        <Border x:Name="TxPill" Style="{StaticResource Pill}" Margin="10,0,0,0" VerticalAlignment="Center" CornerRadius="3">
+                          <TextBlock x:Name="TxPillText" Text="" Style="{StaticResource PillText}"/>
+                        </Border>
+                      </WrapPanel>
+                      <TextBlock x:Name="TxTitle" Text="" FontSize="17" FontWeight="Bold" TextWrapping="Wrap" Margin="0,9,0,0" Foreground="#FAFAFA"/>
+                      <TextBlock x:Name="TxAbout" Style="{StaticResource Muted}" FontSize="13" LineHeight="19" TextWrapping="Wrap" Margin="0,5,0,0" Foreground="#BCBCBE"/>
+                      <StackPanel x:Name="TxSliderBox" Margin="0,10,0,0">
+                        <Grid>
+                          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                          <TextBlock x:Name="TxSizeNow" Text="" FontSize="13.5" FontWeight="SemiBold" Foreground="#F5F7FA" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                          <Button x:Name="TxRecBtn" Grid.Column="1" Style="{StaticResource GhostBtn}" Content="" Padding="10,4" VerticalAlignment="Center" Visibility="Collapsed"><Button.ContentTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap"/></DataTemplate></Button.ContentTemplate></Button>
+                        </Grid>
+                        <Slider x:Name="TxSizeSlider" Style="{StaticResource F1Slider}" Width="Auto" HorizontalAlignment="Stretch" Minimum="0" Maximum="26" Value="4" SmallChange="1" LargeChange="2" TickFrequency="1" IsSnapToTickEnabled="True" IsMoveToPointEnabled="True" Margin="0,7,0,0"/>
+                        <Grid Margin="0,3,0,0">
+                          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                          <TextBlock x:Name="TxMinLbl" Grid.Column="0" Text="" Style="{StaticResource Muted}" FontSize="11.5" Foreground="#A5A8B2"/>
+                          <TextBlock x:Name="TxRecMark" Grid.Column="1" Text="" Style="{StaticResource Muted}" FontSize="11.5" Foreground="{StaticResource AccentPrimaryFFBF32}" HorizontalAlignment="Center" TextWrapping="Wrap" Margin="8,0"/>
+                          <TextBlock x:Name="TxMaxLbl" Grid.Column="2" Text="" Style="{StaticResource Muted}" FontSize="11.5" Foreground="#A5A8B2"/>
+                        </Grid>
+                        <TextBlock x:Name="TxCapHint" Text="" Style="{StaticResource Muted}" FontSize="12" LineHeight="17" TextWrapping="Wrap" Margin="0,4,0,0" Foreground="#D4B87A" Visibility="Collapsed"/>
+                      </StackPanel>
+                      <StackPanel x:Name="TxWorldBox" Margin="0,8,0,0" Visibility="Collapsed">
+                        <Grid>
+                          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                          <CheckBox x:Name="TxWorldChk" Style="{StaticResource DarkCheckWrap}" Content="" VerticalAlignment="Center" Margin="0,0,10,0">
+                            <CheckBox.ContentTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap"/></DataTemplate></CheckBox.ContentTemplate>
+                          </CheckBox>
+                          <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <ComboBox x:Name="TxWorldSizeCombo" Style="{StaticResource F1Combo}" MinWidth="82" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="TxWorldSizeNote" Text="" Style="{StaticResource Muted}" FontSize="12" Foreground="#D4B87A" VerticalAlignment="Center" Margin="6,0,0,0" Visibility="Collapsed"/>
+                          </StackPanel>
+                        </Grid>
+                        <TextBlock x:Name="TxWorldWarn" Text="" Style="{StaticResource Muted}" FontSize="12" LineHeight="17" TextWrapping="Wrap" Margin="28,3,0,0" Foreground="#D4B87A"/>
+                        <TextBlock x:Name="TxWorldListHint" Text="" Style="{StaticResource Muted}" FontSize="12" LineHeight="17" TextWrapping="Wrap" Margin="28,3,0,0" Foreground="{StaticResource AccentLightFFCF68}" Visibility="Collapsed"/>
+                      </StackPanel>
+                      <TextBlock x:Name="TxChoiceHint" Style="{StaticResource Muted}" FontSize="12.5" LineHeight="18" TextWrapping="Wrap" Margin="0,5,0,0" Foreground="#BCBCBE"/>
+                      <TextBlock x:Name="TxSpace" Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,5,0,0" Foreground="#CFD1D8"/>
+                      <Border x:Name="TxWarnBox" Style="{StaticResource WarnCard}" Margin="0,8,0,0" Padding="10,8" Visibility="Collapsed">
+                        <TextBlock x:Name="TxWarnText" Text="" TextWrapping="Wrap" FontSize="12.5" LineHeight="18" Foreground="#F1DDB8"/>
+                      </Border>
+                      <Border x:Name="TxConfirmBox" Style="{StaticResource WarnCard}" Margin="0,8,0,0" Padding="10,9" Visibility="Collapsed">
+                        <StackPanel>
+                          <TextBlock x:Name="TxConfirmText" Text="" TextWrapping="Wrap" FontSize="12.5" LineHeight="18" Foreground="#F1DDB8"/>
+                          <WrapPanel Margin="0,8,0,0">
+                            <Button x:Name="TxConfirmYesBtn" Style="{StaticResource AccentBtn}" Content="" Padding="11,5" Margin="0,0,8,4"><Button.ContentTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap"/></DataTemplate></Button.ContentTemplate></Button>
+                            <Button x:Name="TxConfirmNoBtn" Style="{StaticResource GhostBtn}" Content="" Padding="10,5" Margin="0,0,0,4"/>
+                          </WrapPanel>
+                        </StackPanel>
+                      </Border>
+                      <StackPanel x:Name="TxProgBox" Margin="0,10,0,0" Visibility="Collapsed">
+                        <ProgressBar x:Name="TxProgBar" Minimum="0" Maximum="100" Value="0" Height="6" Foreground="{StaticResource AccentPrimary}" Background="#25272C" BorderThickness="0"/>
+                        <TextBlock x:Name="TxProgText" Text="" Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,5,0,0" Foreground="#E5E6EC"/>
+                      </StackPanel>
+                      <WrapPanel Margin="0,10,0,0">
+                        <Button x:Name="TxStartBtn" Style="{StaticResource AccentBtn}" Content="" Padding="12,7" Margin="0,0,8,4"><Button.ContentTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap"/></DataTemplate></Button.ContentTemplate></Button>
+                        <Button x:Name="TxStopBtn" Style="{StaticResource Btn}" Content="" Padding="12,7" Margin="0,0,8,4" Visibility="Collapsed"/>
+                        <Button x:Name="TxDeleteBtn" Style="{StaticResource GhostBtn}" Content="" Padding="11,7" Margin="0,0,0,4" IsEnabled="False"><Button.ContentTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap"/></DataTemplate></Button.ContentTemplate></Button>
+                      </WrapPanel>
+                    </StackPanel>
                   </Border>
                   <Border x:Name="RecBox" Style="{StaticResource AccentCard}" Margin="0,0,0,20" BorderThickness="0,0,0,1" BorderBrush="#25FFFFFF" CornerRadius="0" Padding="0,17,0,24" Background="Transparent">
                     <Grid>
@@ -12632,6 +12950,22 @@ $Xaml = @'
                 </Grid>
               </StackPanel>
 
+              <!-- First-PLAY textures question (TX\15b): asked at most once per PC; closing = Play now. -->
+              <StackPanel x:Name="PrebuildTxAskPanel" Visibility="Collapsed">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock x:Name="TxAskCap" Text="" Style="{StaticResource Caps}" Foreground="{StaticResource AccentPrimary}" VerticalAlignment="Center"/>
+                  <Button x:Name="TxAskCloseBtn" Grid.Column="1" Style="{StaticResource GhostBtn}" Content="" Padding="8,2" Margin="8,-4,-6,0" VerticalAlignment="Center"/>
+                </Grid>
+                <TextBlock x:Name="TxAskTitle" Text="" FontSize="20" FontWeight="Bold" Foreground="#FAFAFB" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                <TextBlock x:Name="TxAskBody" Style="{StaticResource Muted}" FontSize="13.5" LineHeight="20" Margin="0,8,0,14" TextWrapping="Wrap" Text=""/>
+                <CheckBox x:Name="TxAskNoAgainChk" Style="{StaticResource DarkCheck}" Margin="2,0,0,16" Content=""/>
+                <WrapPanel HorizontalAlignment="Right">
+                  <Button x:Name="TxAskPlayBtn" Content="" Padding="18,9" Margin="0,0,10,4"/>
+                  <Button x:Name="TxAskPrepBtn" Style="{StaticResource AccentBtn}" Content="" Padding="20,9" Margin="0,0,0,4"/>
+                </WrapPanel>
+              </StackPanel>
+
               <!-- Progress Panel -->
               <StackPanel x:Name="PrebuildProgressPanel" Visibility="Collapsed">
                 <TextBlock Text="BUILDING SHADERS" Style="{StaticResource Caps}" Foreground="{StaticResource AccentPrimary}"/>
@@ -12816,8 +13150,11 @@ function Show-Page([string]$Name) {
     foreach ($p in 'PagePlay', 'PageSystem', 'PageSaves', 'PageMods', 'PageTrophies', 'PageController', 'PageSettings', 'PageReport', 'PageHelp') {
         if ($ui[$p]) { $ui[$p].Visibility = if ($p -eq "Page$Name") { 'Visible' } else { 'Collapsed' } }
     }
-    if ($Name -eq 'Play') { if (Get-WindowGameIni) { Update-GameIniRows }; Update-ModeConflictUi; try { Show-SixtyCard } catch { } }
-    elseif ($Name -eq 'System' -and $null -ne $script:AmdnrState) { Show-Amdnr }
+    if ($Name -eq 'Play') { if (Get-WindowGameIni) { Update-GameIniRows }; Update-ModeConflictUi; try { Show-SixtyCard } catch { }; try { Show-PlayTexturesAhead } catch { } }
+    elseif ($Name -eq 'System') {
+        if ($null -ne $script:AmdnrState) { Show-Amdnr }
+        Show-TexturesAhead
+    }
     elseif ($Name -eq 'Settings') { Update-SettingsUi -IfChanged; Show-F1Rows }
     elseif ($Name -eq 'Controller') { Update-SettingsUi -IfChanged; Show-PadPage }
     elseif ($Name -eq 'Saves') { Update-SavesUi }
@@ -13072,7 +13409,7 @@ function Start-CameraSuiteUpdate {
     Start-UpdateProgressTimer
     $fnList = @(
         'Get-UpdateDiskErrorText', 'Open-UpdateLock', 'Test-UpdateUnfinished', 'Clear-UpdateUnfinished', 'Restore-UnfinishedUpdate', 'Install-UpdateFiles', 'Get-UpdateStagingDir',
-        'Invoke-UpdateHttpDownloadFile', 'Get-SshKeygenPath', 'Test-Ed25519FileSignature', 'Read-ReleaseManifestEntries', 'Test-ExtractedManifestHashes', 'Expand-UpdateZipSafely',
+        'Get-UpdateMsg', 'Invoke-UpdateFallbackDownload', 'Invoke-UpdateHttpDownloadFile', 'Get-SshKeygenPath', 'Test-Ed25519FileSignature', 'Read-ReleaseManifestEntries', 'Test-ExtractedManifestHashes', 'Expand-UpdateZipSafely',
         'Get-HeaderFingerprint', 'Get-CameraSuiteApi', 'Read-CameraSuiteInfo', 'Get-StrayCameraSuiteSource', 'Install-CameraSuiteUpdate'
     )
     $vars = @{ UpdateUserAgent = $UpdateUserAgent; CameraSuiteFolder = $CameraSuiteFolder }
@@ -13873,6 +14210,7 @@ function Show-UpdateBanner {
             $ui.UpdateNowBtn.IsEnabled = $hasPackage
             $ui.UpdateNowBtn.Content = 'Update now'
             $ui.UpdateNotesBtn.Visibility = 'Visible'
+            $ui.UpdateNotesBtn.Content = 'Release notes'
             $ui.UpdateLaterBtn.Visibility = 'Visible'
             $ui.UpdateLaterBtn.Content = 'Later'
             $ui.UpdateLaterBtn.IsEnabled = $true
@@ -13895,6 +14233,7 @@ function Show-UpdateBanner {
             $ui.UpdateNowBtn.IsEnabled = $true
             $ui.UpdateNowBtn.Content = 'Try again'
             $ui.UpdateNotesBtn.Visibility = 'Visible'
+            $ui.UpdateNotesBtn.Content = Get-UpdateMsg 'open_page' @() (Get-AskLanguage)
             $ui.UpdateLaterBtn.Visibility = 'Visible'
             $ui.UpdateLaterBtn.Content = 'Dismiss'
             $ui.UpdateLaterBtn.IsEnabled = $true
@@ -13932,8 +14271,8 @@ function Start-UpdateCheck([switch]$Manual) {
         Set-Status 'Checking GitHub Releases for updates...'
         if ($ui.UpdateHintText) { $ui.UpdateHintText.Text = 'Checking...'; $ui.UpdateHintText.Visibility = 'Visible' }
     }
-    $fnList = @('ConvertTo-UpdateSemVer', 'Compare-UpdateVersion', 'Select-ReleaseUpdateAssets', 'Invoke-UpdateHttpGetText', 'Invoke-CheckReleaseUpdate')
-    $vars = @{ UpdateReleasesPageUrl = $UpdateReleasesPageUrl; UpdateUserAgent = $UpdateUserAgent; UpdateLatestApiUrl = $UpdateLatestApiUrl }
+    $fnList = @('ConvertTo-UpdateSemVer', 'Compare-UpdateVersion', 'Select-ReleaseUpdateAssets', 'Get-UpdateMsg', 'Resolve-LatestReleaseByRedirect', 'Invoke-UpdateHttpGetText', 'Invoke-CheckReleaseUpdate')
+    $vars = @{ UpdateReleasesPageUrl = $UpdateReleasesPageUrl; UpdateLatestPageUrl = $UpdateLatestPageUrl; UpdateUserAgent = $UpdateUserAgent; UpdateLatestApiUrl = $UpdateLatestApiUrl }
     # The Done block runs later from Invoke-JobPump (PowerShell scopes are dynamic, not closures): keep the flag
     # at script scope so 'up to date' and errors are shown for a manual check.
     $script:UpdateCheckManual = [bool]$Manual
@@ -13965,7 +14304,8 @@ function Start-UpdateCheck([switch]$Manual) {
         if ($res.HasUpdate) {
             $sub = if ($res.HasAssets) {
                 $mb = if ($res.ZipSize -gt 0) { " ($(($res.ZipSize / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)) MB)" } else { '' }
-                "Signed release package ready$mb. Updates program files in place and keeps your settings, saves, mods, and caches."
+                $via = if ($res.ViaRedirect) { " $(Get-UpdateMsg 'via_redirect' @() (Get-AskLanguage))" } else { '' }
+                "Signed release package ready$mb. Updates program files in place and keeps your settings, saves, mods, and caches.$via"
             } else {
                 "$($res.MissingError) Open Release notes to view the release."
             }
@@ -14018,6 +14358,8 @@ function Start-UpdateInstall {
         Set-Status $msg
         return
     }
+    # Stop any texture preparation first so xiaohu-native binaries are not held open during update swap.
+    Stop-TexturesAheadForGame -WaitMs 3000 -KillOnTimeout
     if (-not $script:UpdateState.HasAssets) {
         $msg = if ($script:UpdateState.MissingError) { [string]$script:UpdateState.MissingError } else { 'Signed zip asset is missing on this release.' }
         Show-UpdateBanner -Kind 'error' -Title 'Automatic update unavailable for this release' -Sub $msg
@@ -14041,8 +14383,8 @@ function Start-UpdateInstall {
     Start-UpdateProgressTimer
 
     $fnList = @(
-        'ConvertTo-UpdateSemVer', 'Get-UpdateDiskErrorText', 'Open-UpdateLock', 'Test-UpdateUnfinished', 'Clear-UpdateUnfinished', 'Restore-UnfinishedUpdate', 'Install-UpdateFiles', 'Get-DroppedShaderFiles', 'Get-StrayCameraSuiteSource',
-        'Invoke-UpdateHttpDownloadFile', 'Get-SshKeygenPath', 'Test-Ed25519FileSignature',
+        'ConvertTo-UpdateSemVer', 'Get-UpdateMsg', 'Get-UpdateDiskErrorText', 'Open-UpdateLock', 'Test-UpdateUnfinished', 'Clear-UpdateUnfinished', 'Restore-UnfinishedUpdate', 'Install-UpdateFiles', 'Get-DroppedShaderFiles', 'Get-StrayCameraSuiteSource',
+        'Invoke-UpdateFallbackDownload', 'Invoke-UpdateHttpDownloadFile', 'Get-SshKeygenPath', 'Test-Ed25519FileSignature',
         'Read-ReleaseManifestEntries', 'Test-ExtractedManifestHashes', 'Test-IsProtectedUserDataPath',
         'Test-IsDeferredUpdatePath', 'Get-UpdateApplyPlan', 'Expand-UpdateZipSafely',
         'Get-UpdateStagingDir', 'New-UpdateSwapHelperCmd', 'Invoke-PrepareAndApplyUpdate'
@@ -14057,7 +14399,7 @@ function Start-UpdateInstall {
         if ($err -or -not $res -or -not $res.Ok) {
             Set-LaunchButtonsEnabled $true
             $why = if ($err) { $err } elseif ($res -and $res.Error) { [string]$res.Error } else { 'Update failed.' }
-            $title = if ($res -and $res.NoTool) { 'The update cannot be checked on this PC' } elseif ($res -and $res.Refused) { 'Update refused: verification failed' } elseif ($res -and $res.Offline) { 'Update failed: offline' } else { 'Update failed' }
+            $title = if ($res -and $res.ScannerRemoved) { Get-UpdateMsg 'title_scanner' @() (Get-AskLanguage) } elseif ($res -and $res.NoTool) { 'The update cannot be checked on this PC' } elseif ($res -and $res.Refused) { 'Update refused: verification failed' } elseif ($res -and $res.Offline) { 'Update failed: offline' } else { 'Update failed' }
             Show-UpdateBanner -Kind 'error' -Title $title -Sub $why
             Set-Status "$title -- $why"
             return
@@ -14109,6 +14451,8 @@ function Get-ModeInfo([string]$Id) { $Modes | Where-Object { $_.Id -eq $Id } | S
 function Get-NativeScaleShown {
     $menu = Read-VictorySettingsMap (Get-SettingsPath)
     $place = Get-NativePlace $menu $repo
+    # ("Full resolution" goes before all of it.)
+    if (Get-FullPlays) { $all = Get-FullSize $menu $place; return @{ Percent = [int]$(if ($all) { 100 * $all.Part } else { 100 }); Held = $false; End = 100; Full = $true } }
     $said = "$((Read-NativeKeptRows $place).Ini['upscaler_mode'])"
     if (-not $said) { $said = if ($script:OwnScale) { "$($script:OwnScale.Scale)" } elseif ($script:KeptScale) { "$($script:KeptScale.Scale)" } else { Get-NativeKeptScale $menu $place } }
     $word = $said.Trim().ToLowerInvariant() -replace '[ _-]', ''
@@ -14146,20 +14490,21 @@ function Update-ModeVisuals {
     if ($script:OwnScale) { $rsInfo = $script:OwnScale }
     elseif ($script:KeptScale) { $rsInfo = $script:KeptScale }
     # (Native draws something else than the two buttons say for a new player with a fast card, on a card of 6 GB and beside "60 fps".)
-    $held = $false
+    $held = $false; $full = $false
     if ($script:Engine -eq 'native' -and $script:NativeScriptReady) {
         try {
             $shown = Get-NativeScaleShown
-            $held = $shown.Held
+            $held = $shown.Held; $full = [bool]$shown.Full
             if ($shown.Percent -gt 0 -and $shown.Percent -ne (ConvertTo-ScalePercent "$($rsInfo.Scale)")) {
                 $name = @{ 100 = 'Native / DLAA'; 77 = 'Ultra Quality'; 75 = 'High'; 67 = 'Quality'; 58 = 'Medium'; 50 = 'Performance'; 33 = 'Ultra Performance' }[$shown.Percent]
+                if ($full) { $name = 'Full resolution' }
                 $rsInfo = @{ Label = $(if ($name) { $name } else { "$($shown.Percent)%" }); Scale = ($shown.Percent / 100.0).ToString('0.##', [Globalization.CultureInfo]::InvariantCulture) }
             }
         } catch { }
     }
     if ($ui.ScaleHeld) {
-        $ui.ScaleHeld.Text = if ($held) { Get-LauncherText 'launcher.scale.fps60' '"60 fps" is on and holds this at {0}% or less, so that the card can reach 60. Turn it off to choose more.' @($shown.End) (Get-AskLanguage) } else { '' }
-        $ui.ScaleHeld.Visibility = if ($held) { 'Visible' } else { 'Collapsed' }
+        $ui.ScaleHeld.Text = if ($held) { Get-LauncherText 'launcher.scale.fps60' '"60 fps" is on and holds this at {0}% or less, so that the card can reach 60. Turn it off to choose more.' @($shown.End) (Get-AskLanguage) } elseif ($full) { Get-LauncherText 'launcher.scale.full' '"Full resolution" is on: the game draws all of your screen, whatever is chosen here. Turn it off to choose.' @() (Get-AskLanguage) } else { '' }
+        $ui.ScaleHeld.Visibility = if ($held -or $full) { 'Visible' } else { 'Collapsed' }
     }
     # (4x by itself is Classic's: Native starts with 2x, and with none on a card of 8 GB.)
     if ($ui.ModeHint) { $ui.ModeHint.Visibility = if ($script:Engine -eq 'native') { 'Collapsed' } else { 'Visible' } }
@@ -14187,9 +14532,9 @@ function Update-ModeVisuals {
                     $note = @{ Key = 'size_larger'; With = @('2160p') }
                 }
             }
-            if ($note) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText $note.Key $note.With (Get-AskLanguage))" }
+            if ($note -and -not $full) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText $note.Key $note.With (Get-AskLanguage))" }
         } catch { }
-        try { $menu = Read-VictorySettingsMap (Get-SettingsPath); $kept = Get-NativeKeptScale $menu (Get-NativePlace $menu $repo); if ($kept -and -not $held) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText 'scale_kept' @($kept) (Get-AskLanguage))" } } catch { }
+        try { $menu = Read-VictorySettingsMap (Get-SettingsPath); $kept = Get-NativeKeptScale $menu (Get-NativePlace $menu $repo); if ($kept -and -not $held -and -not $full) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText 'scale_kept' @($kept) (Get-AskLanguage))" } } catch { }
     }
     # A small window has no room for how the game starts. That Native starts with less than the page says (Series S, no generated frames, 1080
     # lines, another render scale) is said there too.
@@ -14910,6 +15255,903 @@ function Start-Readings {
     Start-Playthrough
 }
 
+# ---- Prepare textures (optional, Native store, scripts\textures-ahead.ps1) -------------------------------------
+
+$script:TxMode = 'recommended'
+$script:TxSizeGB = 20
+$script:TxWorldOn = $false
+$script:TxWorldReqGB = 25
+$script:TxWorldEffGB = 0
+$script:TxWorldSyncing = $false
+$script:TxPrefsLoaded = $false
+$script:TxUserPicked = $false
+$script:TxStateLine = $null
+$script:TxStateQuerying = $false
+$script:TxHold = [hashtable]::Synchronized(@{ Proc = $null })
+$script:TxStateFor = ''
+$script:TxStateMute = $false
+$script:TxConfirmKind = ''
+$script:TxSliderSyncing = $false
+$script:TxSliderDebounce = $null
+$script:TxJob = $null
+$script:TxTimer = $null
+$script:TxLastHelps = $null
+$script:TxLastWorld = $null
+$script:TxLastDone = $null
+$script:TxLastStopped = $null
+$script:TxLastFailed = ''
+$script:TxPlayAskedThisSession = $false
+
+function Get-TxActiveGameDir {
+    if ($script:Readings -and $script:Readings.GameDir) { return [string]$script:Readings.GameDir }
+    if (Get-Command Get-NativeGameDir -ErrorAction SilentlyContinue) {
+        try { $d = Get-NativeGameDir; if ($d) { return [string]$d } } catch { }
+    }
+    return ''
+}
+
+function Test-TxGameRunning {
+    if (@(Get-GameProcesses -IncludeBuilds).Count -gt 0) { return $true }
+    if ($script:EngineBusy) { return $true }
+    if ($script:NativeScriptReady) {
+        try { if (Test-NativeGameRunning (Get-NativeProcesses (Get-NativeExe $repo))) { return $true } } catch { }
+    }
+    return $false
+}
+
+function Get-TxNativeContext {
+    $menu = @{}
+    try { $menu = Read-VictorySettingsMap (Get-SettingsPath) } catch { }
+    $place = $null
+    if ($script:NativeScriptReady -and (Get-Command Get-NativePlace -ErrorAction SilentlyContinue)) {
+        try { $place = Get-NativePlace $menu $repo } catch { $place = $null }
+    }
+    $folder = if ($script:TxStateLine -and $script:TxStateLine.Folder) { [string]$script:TxStateLine.Folder } else { Get-TexturesAheadFolder $repo $place $menu }
+    return @{ Menu = $menu; Place = $place; Folder = $folder; Exe = (Get-TexturesAheadExe $repo); GameDir = (Get-TxActiveGameDir) }
+}
+
+function Save-TxChoice([bool]$SetOn = $false, [bool]$ClearOn = $false) {
+    if ($script:ReadOnlyMode) { return }
+    try {
+        $ini = Read-LauncherIni $script:SettingsDir
+        $ini[$script:TexturesAheadModeKey] = $script:TxMode
+        $ini[$script:TexturesAheadGbKey] = [string]$script:TxSizeGB
+        $wOn = ([bool]$script:TexturesAheadWorld -and [bool]$script:TxWorldOn)
+        if ($wOn) { $ini[$script:TexturesAheadWorldKey] = '1' } else { $ini.Remove($script:TexturesAheadWorldKey) }
+        # (K4 #4: do not add textures_ahead_world_gb for players who never ticked the world or changed the default 25 GB.)
+        $savedWGb = Resolve-TexturesAheadWorldChoiceGB $script:TxWorldReqGB $script:TexturesAheadWorldDefaultGB
+        if ($wOn -or $savedWGb -ne [int]$script:TexturesAheadWorldDefaultGB) { $ini[$script:TexturesAheadWorldGbKey] = [string]$savedWGb } else { $ini.Remove($script:TexturesAheadWorldGbKey) }
+        if ($SetOn) { $ini[$script:TexturesAheadOnKey] = '1' }
+        elseif ($ClearOn) { $ini.Remove($script:TexturesAheadOnKey) }
+        Write-LauncherIni $script:SettingsDir $ini
+    } catch { }
+}
+
+function Start-TxStateQuery {
+    if ($script:TxStateQuerying -or ($null -ne $script:TxJob -and -not $script:TxJob.Exited)) { return }
+    if ($script:ReadOnlyMode -or $Snapshot -or $SelfTest) { return }
+    $ctx = Get-TxNativeContext
+    if (-not $ctx.Exe -or -not $ctx.GameDir) { return }
+    $worldNow = [bool]($script:TexturesAheadWorld -and $script:TxWorldOn -and $script:TxWorldEffGB -gt 0)
+    $worldGbNow = if ($worldNow) { [int]$script:TxWorldEffGB } else { 0 }
+    if ($worldNow -and (Test-TxGameRunning)) { return }
+    $script:TxStateQuerying = $true
+    $modeNow = $script:TxMode
+    $sizeNow = $script:TxSizeGB
+    $script:TxStateFor = "$modeNow/$sizeNow/$worldNow/$worldGbNow"
+    $queryBlock = {
+        param([string]$Scripts, [string]$Exe, [string]$GameExe, [string]$Mode, [int]$SizeGB, [bool]$WorldOn, [int]$WorldGB, $Place, [string]$GameDir, [string]$RepoDir, $Menu, [hashtable]$Hold)
+        try {
+            . (Join-Path $Scripts 'launch-checks.ps1')
+            try { . (Join-Path $Scripts 'launcher-native.ps1') } catch { }
+            . (Join-Path $Scripts 'textures-ahead.ps1')
+            $timeout = if ($WorldOn) { 60000 } else { 10000 }
+            return (Invoke-TexturesAheadCommand -ExePath $Exe -GameExe $GameExe -Action 'state' -Mode $Mode -SizeGB $SizeGB -WithChoice -WorldOn:$WorldOn -WorldGB $WorldGB -Place $Place -GameDir $GameDir -RepoDir $RepoDir -Menu $Menu -TimeoutMs $timeout -Hold $Hold)
+        } catch {
+            return @{ Ok = $false; ExitCode = -1; Messages = @(); Last = $null; StdErr = $_.Exception.Message }
+        }
+    }
+    # (Only the long question with the world is ended by PLAY. Without the tick all is as it was: that one ends by itself, and the card has its answer.)
+    $holdNow = if ($worldNow) { $script:TxHold } else { $null }
+    Start-Background $queryBlock @($scripts, $ctx.Exe, (Get-TexturesAheadGameExe $ctx.GameDir), $modeNow, $sizeNow, $worldNow, $worldGbNow, $ctx.Place, $ctx.GameDir, $repo, $ctx.Menu, $holdNow) {
+        param($res, $err)
+        $script:TxStateQuerying = $false
+        # (PLAY ended it. That is no answer, and Show-TexturesAhead asks again when the game is over.)
+        if ($script:TxHold -and $script:TxHold['Ended']) { $script:TxHold['Ended'] = $false; return }
+        # (The slider or world tick moved on meanwhile: this answer is for another choice. Show-TexturesAhead asks anew.)
+        $wCur = [bool]($script:TexturesAheadWorld -and $script:TxWorldOn -and $script:TxWorldEffGB -gt 0)
+        $wGbCur = if ($wCur) { [int]$script:TxWorldEffGB } else { 0 }
+        if ($script:TxStateFor -cne "$($script:TxMode)/$($script:TxSizeGB)/$wCur/$wGbCur") { Show-TexturesAhead; return }
+        if (-not $err -and $res -and $res.Messages) {
+            $st = @($res.Messages | Where-Object { $_.Ahead -eq 'state' } | Select-Object -Last 1)
+            if ($st.Count -gt 0) { $script:TxStateLine = $st[0] }
+        }
+        # (No answer: Show-TexturesAhead is not to ask for it by itself again, or it would go on without an end.)
+        $script:TxStateMute = -not $script:TxStateLine
+        Show-TexturesAhead
+    }
+}
+
+function Stop-TexturesAheadForGame([int]$WaitMs = 0, [switch]$KillOnTimeout) {
+    # (K4 point e: PLAY ends the long --state query with the world under way, without waiting. That one only reads.)
+    try { if ($script:TxHold -and $script:TxHold['Proc']) { $script:TxHold['Ended'] = $true; $script:TxHold['Proc'].Kill() } } catch { }
+    if ($null -eq $script:TxJob -or $script:TxJob.Exited) { return }
+    [void](Request-TexturesAheadStop $script:TxJob)
+    if ($WaitMs -gt 0) {
+        $deadline = [DateTime]::UtcNow.AddMilliseconds($WaitMs)
+        while (-not $script:TxJob.Exited -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 50
+            [void](Step-TexturesAheadJob $script:TxJob)
+        }
+        if ($KillOnTimeout -and -not $script:TxJob.Exited) {
+            try { $script:TxJob.Proc.Kill() } catch { }
+            try { [void]$script:TxJob.Proc.WaitForExit(1000) } catch { }
+            [void](Step-TexturesAheadJob $script:TxJob)
+        }
+    }
+    $lang = Get-AskLanguage
+    Set-Status (Get-TxText 'auto_paused' @() $lang)
+    Show-TexturesAhead
+}
+
+function Show-TexturesAhead {
+    if (-not $ui.TexturesCard) { return }
+    if (-not (Get-Command Get-TexturesAheadLocalInfo -ErrorAction SilentlyContinue)) {
+        $ui.TexturesCard.Visibility = 'Collapsed'
+        if ($ui.PlayTxBox) { $ui.PlayTxBox.Visibility = 'Collapsed' }
+        return
+    }
+    if (-not $script:TxPrefsLoaded) {
+        $script:TxPrefsLoaded = $true
+        try {
+            $ini = Read-LauncherIni $script:SettingsDir
+            $ctxInit = Get-TxNativeContext
+            $ssdInit = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
+            $locInit = Get-TexturesAheadLocalInfo -Folder $ctxInit.Folder -CacheSsd $ssdInit
+            $saved = Resolve-TexturesAheadSavedChoice $ini $locInit.Free $locInit.Drive
+            $script:TxMode = $saved.Mode
+            $script:TxSizeGB = $saved.SizeGB
+            $script:TxUserPicked = [bool]$saved.FromSaved
+            $savedW = Resolve-TexturesAheadSavedWorld $ini
+            $script:TxWorldOn = [bool]$savedW.On
+            $script:TxWorldReqGB = [int]$savedW.SizeGB
+        } catch { }
+    }
+    $lang = Get-AskLanguage
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $running = ($null -ne $script:TxJob -and -not $script:TxJob.Exited)
+    $ctx = Get-TxNativeContext
+    $cacheSsd = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
+    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd
+    $st = $script:TxStateLine
+    $offered = [bool]$script:TexturesAheadOffered
+    $hasPreparedData = [bool]($local.HasData -or ($st -and ($st.Bytes -gt 0 -or $st.State -in @('part', 'ready', 'old'))))
+    $vis = Get-TexturesAheadTileVisibility -Offered $offered -HasData $hasPreparedData -IsRunning $running
+    if (-not $vis.ShowCard) {
+        $ui.TexturesCard.Visibility = 'Collapsed'
+        try { Show-PlayTexturesAhead } catch { }
+        return
+    }
+    if ($vis.DeleteOnly) {
+        $ui.TexturesCard.Visibility = 'Visible'
+        $ui.TxCap.Text = Get-TxText 'cap' @() $lang
+        $ui.TxTitle.Text = Get-TxText 'title' @() $lang
+        $ui.TxDot.Fill = $Brush.none
+        $ui.TxPill.Style = $ui.RootBorder.FindResource('Pill')
+        $ui.TxPillText.Text = Get-TxText 'pill_off' @() $lang
+        $ui.TxAbout.Visibility = 'Collapsed'
+        if ($ui.TxSliderBox) { $ui.TxSliderBox.Visibility = 'Collapsed' }
+        if ($ui.TxWorldBox) { $ui.TxWorldBox.Visibility = 'Collapsed' }
+        $ui.TxChoiceHint.Visibility = 'Collapsed'
+        $ui.TxConfirmBox.Visibility = 'Collapsed'
+        $ui.TxProgBox.Visibility = 'Collapsed'
+        $ui.TxStartBtn.Visibility = 'Collapsed'
+        $ui.TxStartBtn.IsEnabled = $false
+        $ui.TxStopBtn.Visibility = if ($running) { 'Visible' } else { 'Collapsed' }
+        $ui.TxStopBtn.Content = Get-TxText 'btn_stop' @() $lang
+        $ui.TxStopBtn.IsEnabled = $running
+        $usedDel = if ($st -and $st.Bytes -gt 0) { [int64]$st.Bytes } else { [int64]$local.Bytes }
+        $freeDel = if ($st -and $st.Free -ge 0) { [int64]$st.Free } else { [int64]$local.Free }
+        $drvDel = if ($local.DriveRoot) { $local.DriveRoot } else { '?' }
+        $ui.TxSpace.Text = if ($freeDel -ge 0) { Get-TxText 'space_line' @((Format-TxGB $usedDel), $drvDel, (Format-TxGB $freeDel)) $lang } else { Get-TxText 'space_unknown' @((Format-TxGB $usedDel)) $lang }
+        if ($script:TxLastFailed) {
+            $ui.TxWarnText.Text = $script:TxLastFailed
+            $ui.TxWarnBox.Visibility = 'Visible'
+        } else {
+            $ui.TxWarnText.Text = ''
+            $ui.TxWarnBox.Visibility = 'Collapsed'
+        }
+        $ui.TxDeleteBtn.Visibility = 'Visible'
+        $ui.TxDeleteBtn.Content = Get-TxText 'btn_delete' @() $lang
+        $ui.TxDeleteBtn.IsEnabled = (-not $script:ReadOnlyMode -and -not $running -and -not (Test-TxGameRunning))
+        try { Show-PlayTexturesAhead } catch { }
+        return
+    }
+    $ui.TxAbout.Visibility = 'Visible'
+    if ($ui.TxSliderBox) { $ui.TxSliderBox.Visibility = 'Visible' }
+    $ui.TxChoiceHint.Visibility = 'Visible'
+    $ui.TxDeleteBtn.Visibility = 'Visible'
+    $usedBytes = if ($running -and $script:TxJob.LastStep) { [int64]$script:TxJob.LastStep.Bytes } elseif ($st -and $st.Bytes -ge 0) { [int64]$st.Bytes } else { [int64]$local.Bytes }
+    $freeBytes = if ($running -and $script:TxJob.LastStep -and $script:TxJob.LastStep.Free -ge 0) { [int64]$script:TxJob.LastStep.Free } elseif ($st -and $st.Free -ge 0) { [int64]$st.Free } else { [int64]$local.Free }
+    $drvForDef = if ($st -and $st.Drive) { Resolve-TexturesAheadDriveKind ([string]$st.Drive) } else { Resolve-TexturesAheadDriveKind ([string]$local.Drive) }
+    # (K4 #1: with --world, planned holds textures AND world, and WorldBytes is the world's share; subtract it so textures never double-count the world.)
+    $allPlannedBytes = [int64]$script:TexturesAheadEverythingApproxGB * 1GB
+    if ($script:TxMode -eq 'everything' -and $st -and $st.Planned -gt 0) {
+        $texOnlyPlanned = [int64]$st.Planned - [int64]$st.WorldBytes
+        if ($texOnlyPlanned -ge 1GB) { $allPlannedBytes = $texOnlyPlanned }
+    }
+    $bounds = Get-TexturesAheadSliderBounds -FreeBytes $freeBytes -UsedBytes $usedBytes -EverythingBytes $allPlannedBytes -Drive $drvForDef
+    $defChoice = $bounds.Recommended
+    if (-not $script:TxUserPicked -and -not $running) {
+        $script:TxMode = $defChoice.Mode
+        $script:TxSizeGB = $defChoice.SizeGB
+    }
+    $stopIdx = Get-TexturesAheadStopForChoice -Mode $script:TxMode -SizeGB $script:TxSizeGB -MaxIndex $bounds.MaxIndex
+    $curStop = $bounds.Stops[$stopIdx]
+    if (-not $running -and $bounds.CappedBySpace -and ($script:TxMode -eq 'everything' -or $script:TxSizeGB -gt $bounds.MaxGB)) {
+        $script:TxMode = $curStop.Mode
+        $script:TxSizeGB = $curStop.SizeGB
+    }
+    $allPlannedGB = [int]$bounds.EverythingGB
+    $texTargetGB = if ($script:TxMode -eq 'everything') { $allPlannedGB } else { [int]$script:TxSizeGB }
+    $worldBounds = Resolve-TexturesAheadWorldBounds -RequestedGB $script:TxWorldReqGB -TexturesGB $texTargetGB -FreeBytes $freeBytes -UsedBytes $usedBytes
+    $worldActive = ([bool]$script:TexturesAheadWorld -and [bool]$script:TxWorldOn -and $worldBounds.Fits)
+    $script:TxWorldEffGB = if ($worldActive) { [int]$worldBounds.EffectiveGB } else { 0 }
+    $check = Test-TexturesAheadCanStart -Mode $script:TxMode -SizeGB $script:TxSizeGB -WorldOn:$worldActive -WorldGB $script:TxWorldEffGB -GameDir $ctx.GameDir -GameRunning (Test-TxGameRunning) -ExePath $ctx.Exe -StateLine $st -LocalInfo $local
+
+    # Query --state in the background when prepared data already exists, when the world tick is ON,
+    # or once for an unasked Native SSD install so PLAY can decide instantly without waiting on a subprocess.
+    $wantAskQuery = $false
+    if (-not $local.HasData -and $script:Engine -eq 'native' -and $offered -and -not $script:TxPlayAskedThisSession -and (Resolve-TexturesAheadDriveKind ([string]$local.Drive)) -ne 'disk') {
+        $recCfg = if ($script:TexturesAheadRecommend) { ([string]$script:TexturesAheadRecommend).Trim().ToLowerInvariant() } else { 'everything' }
+        $askCfg = if ($script:TexturesAheadAskFor) { ([string]$script:TexturesAheadAskFor).Trim().ToLowerInvariant() } else { 'all' }
+        if ($recCfg -ne 'none' -and $askCfg -ne 'none') {
+            $iniQ = $null
+            try { $iniQ = Read-LauncherIni $script:SettingsDir } catch { $iniQ = $null }
+            if (-not $iniQ -or ("$($iniQ[$script:TexturesAheadAskedKey])".Trim() -ne '1' -and "$($iniQ[$script:TexturesAheadOnKey])".Trim() -ne '1')) {
+                $wantAskQuery = $true
+            }
+        }
+    }
+    if (-not $running -and $null -eq $st -and -not $script:TxStateMute -and -not ($worldActive -and (Test-TxGameRunning)) -and ($local.HasData -or $worldActive -or $wantAskQuery) -and $ctx.Exe -and $ctx.GameDir -and -not ($script:TxSliderDebounce -and $script:TxSliderDebounce.IsEnabled)) {
+        Start-TxStateQuery
+    }
+
+    $isHdd = ((Resolve-TexturesAheadDriveKind $check.Drive) -eq 'disk')
+    $isUnknownDrive = ((Resolve-TexturesAheadDriveKind $drvForDef) -eq 'unknown')
+    $drv = if ($local.DriveRoot) { $local.DriveRoot } else { '?' }
+    $targetGB = [Math]::Min([int]$script:TexturesAheadTotalMaxGB, $texTargetGB + $script:TxWorldEffGB)
+    $targetBytes = [Math]::Min([int64]$script:TexturesAheadTotalMaxGB * 1GB, $(if ($script:TxMode -eq 'everything') { $allPlannedBytes } else { [int64]$script:TxSizeGB * 1GB }) + ([int64]$script:TxWorldEffGB * 1GB))
+    $hasRec = [bool]$defChoice.HasRecommendation
+    $isAtRec = ($hasRec -and ($script:TxMode -eq $defChoice.Mode) -and ($script:TxMode -eq 'everything' -or $script:TxSizeGB -eq $defChoice.SizeGB))
+    # (K4 point a: Everything asks Shrink only when plan.txt holds more world bytes than the new world target.)
+    $usedSure = if ($st -or $running) { $usedBytes } else { [int64]($usedBytes * 0.99) }
+    $allowShrink = ($script:TxMode -ne 'everything') -or ((Get-TexturesAheadPlannedWorld $ctx.Folder) -gt ([int64]$script:TxWorldEffGB * 1GB))
+    $isShrink = ($allowShrink -and (-not $st -or $st.State -ne 'old') -and (Test-TexturesAheadNeedsShrinkConfirm -UsedBytes $usedSure -TargetBytes $targetBytes))
+    # (Nor does anything go unasked where there is no less in all: textures for the world's room, or some of the world for textures.)
+    $swapped = if (-not $st -or $st.State -ne 'old') { Get-TexturesAheadSwapped $ctx.Folder $script:TxMode $usedSure ([int64]$script:TxSizeGB * 1GB) ([int64]$script:TxWorldEffGB * 1GB) } else { [int64]0 }
+    if ($swapped -gt 0) { $isShrink = $true }
+
+    $ui.TexturesCard.Visibility = 'Visible'
+    $ui.TxCap.Text = Get-TxText 'cap' @() $lang
+    $ui.TxTitle.Text = Get-TxText 'title' @() $lang
+    $ui.TxAbout.Text = Get-TxText 'about' @() $lang
+
+    $ui.TxSizeNow.Text = if ($script:TxMode -eq 'everything') {
+        Get-TxText $(if ($isAtRec) { 'slider_all_rec' } else { 'slider_all' }) @($allPlannedGB) $lang
+    } else {
+        Get-TxText $(if ($isAtRec) { 'slider_gb_rec' } else { 'slider_gb' }) @($script:TxSizeGB) $lang
+    }
+    $ui.TxRecBtn.Content = Get-TxText 'btn_use_rec' @() $lang
+    $ui.TxRecBtn.Visibility = if ($hasRec -and -not $isAtRec -and -not $isHdd -and $bounds.FitsAny) { 'Visible' } else { 'Collapsed' }
+    $ui.TxRecBtn.IsEnabled = (-not $running -and -not $script:ReadOnlyMode -and -not $isHdd)
+
+    $script:TxSliderSyncing = $true
+    try {
+        $ui.TxSizeSlider.Minimum = 0
+        $ui.TxSizeSlider.Maximum = [double]([Math]::Max(0, $bounds.MaxIndex))
+        $ui.TxSizeSlider.Value = [double]$stopIdx
+        $ui.TxSizeSlider.IsEnabled = (-not $running -and -not $script:ReadOnlyMode -and -not $isHdd -and $bounds.FitsAny -and $bounds.MaxIndex -gt 0)
+        [Windows.Automation.AutomationProperties]::SetName($ui.TxSizeSlider, "$(Get-TxText 'slider_name' @() $lang): $($ui.TxSizeNow.Text)")
+    } finally {
+        $script:TxSliderSyncing = $false
+    }
+
+    $recWord = if ($defChoice.EverythingRecommended) { Get-TxText 'slider_max_all' @($bounds.EverythingGB) $lang } else { Get-TxText 'size_gb' @($defChoice.SizeGB) $lang }
+    $ui.TxMinLbl.Text = Get-TxText 'slider_min' @() $lang
+    $ui.TxRecMark.Text = if ($hasRec -and -not $isHdd -and $bounds.FitsAny) { Get-TxText 'slider_rec_mark' @($recWord) $lang } else { '' }
+    $ui.TxMaxLbl.Text = if ($bounds.CappedBySpace) { Get-TxText 'slider_max_gb' @($bounds.MaxGB) $lang } else { Get-TxText 'slider_max_all' @($bounds.EverythingGB) $lang }
+    if ($bounds.CappedBySpace -and -not $isHdd -and $bounds.FitsAny) {
+        $ui.TxCapHint.Text = Get-TxText 'slider_cap_line' @($bounds.MaxGB, $drv) $lang
+        $ui.TxCapHint.Visibility = 'Visible'
+    } else {
+        $ui.TxCapHint.Text = ''
+        $ui.TxCapHint.Visibility = 'Collapsed'
+    }
+
+    if ($ui.TxWorldBox) {
+        if ($script:TexturesAheadWorld -and -not $isHdd) {
+            $ui.TxWorldBox.Visibility = 'Visible'
+            $script:TxWorldSyncing = $true
+            try {
+                $ui.TxWorldChk.Content = Get-TxText 'world_chk' @() $lang
+                $ui.TxWorldChk.IsChecked = [bool]$script:TxWorldOn
+                $ui.TxWorldChk.IsEnabled = (-not $running -and -not $script:ReadOnlyMode -and $bounds.FitsAny)
+                $selWIdx = 0
+                if ($ui.TxWorldSizeCombo.Items.Count -ne $script:TexturesAheadWorldChoices.Count) {
+                    $ui.TxWorldSizeCombo.Items.Clear()
+                    for ($wi = 0; $wi -lt $script:TexturesAheadWorldChoices.Count; $wi++) {
+                        $wGbOpt = [int]$script:TexturesAheadWorldChoices[$wi]
+                        $cbi = New-Object Windows.Controls.ComboBoxItem
+                        $cbi.Tag = $wGbOpt
+                        [void]$ui.TxWorldSizeCombo.Items.Add($cbi)
+                    }
+                }
+                for ($wi = 0; $wi -lt $script:TexturesAheadWorldChoices.Count; $wi++) {
+                    $wGbOpt = [int]$script:TexturesAheadWorldChoices[$wi]
+                    $lbl = Get-TxText 'size_gb' @($wGbOpt) $lang
+                    if ([string]$ui.TxWorldSizeCombo.Items[$wi].Content -cne $lbl) { $ui.TxWorldSizeCombo.Items[$wi].Content = $lbl }
+                    if ($wGbOpt -eq $script:TxWorldReqGB) { $selWIdx = $wi }
+                }
+                if ($ui.TxWorldSizeCombo.SelectedIndex -ne $selWIdx) { $ui.TxWorldSizeCombo.SelectedIndex = $selWIdx }
+                $ui.TxWorldSizeCombo.IsEnabled = (-not $running -and -not $script:ReadOnlyMode -and $bounds.FitsAny)
+                [Windows.Automation.AutomationProperties]::SetName($ui.TxWorldSizeCombo, (Get-TxText 'world_size_name' @() $lang))
+            } finally {
+                $script:TxWorldSyncing = $false
+            }
+            if ($worldBounds.Capped) {
+                $ui.TxWorldSizeNote.Text = Get-TxText 'slider_max_gb' @($worldBounds.EffectiveGB) $lang
+                $ui.TxWorldSizeNote.Visibility = 'Visible'
+            } else {
+                $ui.TxWorldSizeNote.Text = ''
+                $ui.TxWorldSizeNote.Visibility = 'Collapsed'
+            }
+            $ui.TxWorldWarn.Text = Get-TxText 'world_warn' @() $lang
+            $noLists = ($script:TxWorldOn -and (($st -and $st.Lists -eq 0) -or ($null -eq $st -and $script:TxLastWorld -and $script:TxLastWorld.Lists -eq 0)))
+            if ($noLists) {
+                $ui.TxWorldListHint.Text = Get-TxText 'world_no_lists' @() $lang
+                $ui.TxWorldListHint.Visibility = 'Visible'
+            } else {
+                $ui.TxWorldListHint.Text = ''
+                $ui.TxWorldListHint.Visibility = 'Collapsed'
+            }
+        } else {
+            $ui.TxWorldBox.Visibility = 'Collapsed'
+        }
+    }
+
+    $choiceLine = if ($script:TxMode -eq 'everything') { Get-TxText 'slider_all_line' @() $lang } else { Get-TxText 'slider_most_line' @() $lang }
+    if ($defChoice.RecommendMode -eq 'none' -and -not $isHdd -and $bounds.FitsAny) {
+        $choiceLine = "$choiceLine $(Get-TxText 'slider_try_pc' @() $lang)"
+    }
+    if ($isShrink -and -not $running) {
+        $choiceLine = "$choiceLine $(Get-TxText 'shrink_hint' @((Format-TxGB $usedBytes)) $lang)"
+    }
+    $ui.TxChoiceHint.Text = $choiceLine
+
+    if ($freeBytes -ge 0) {
+        $freeAfterBytes = [Math]::Max([int64]0, $freeBytes + $usedBytes - $targetBytes)
+        $roomLine = Get-TxText 'slider_room_line' @($targetGB, (Format-TxGB $freeAfterBytes), $drv) $lang
+        if (-not $running -and $usedBytes -gt 0 -and $st -and $st.Needs -gt 0) {
+            $ui.TxSpace.Text = "$(Get-TxText 'space_need' @((Format-TxGB $usedBytes), (Format-TxGB $st.Needs), $drv, (Format-TxGB $freeBytes)) $lang)`n$roomLine"
+        } elseif ($usedBytes -gt 0 -and -not $running) {
+            $ui.TxSpace.Text = "$(Get-TxText 'space_line' @((Format-TxGB $usedBytes), $drv, (Format-TxGB $freeBytes)) $lang)`n$roomLine"
+        } elseif ($usedBytes -gt 0) {
+            $ui.TxSpace.Text = Get-TxText 'space_line' @((Format-TxGB $usedBytes), $drv, (Format-TxGB $freeBytes)) $lang
+        } else {
+            $ui.TxSpace.Text = $roomLine
+        }
+    } else {
+        $ui.TxSpace.Text = Get-TxText 'space_unknown' @((Format-TxGB $usedBytes)) $lang
+    }
+
+    $warnLines = New-Object System.Collections.Generic.List[string]
+    if ($isHdd) {
+        $warnLines.Add((Get-TxText 'warn_hdd' @() $lang))
+    } else {
+        if ($isUnknownDrive) {
+            $warnLines.Add((Get-TxText 'warn_unknown_drive' @() $lang))
+        }
+        if (-not $running -and -not $check.Ok -and $check.Why -eq 'no_space') {
+            $warnLines.Add((Get-TxText 'warn_space' @($drv, (Format-TxGB $check.NeedBytes), (Format-TxGB $check.FreeBytes)) $lang))
+        }
+    }
+    if ($script:TxLastHelps -and -not $script:TxLastHelps.HelpsClearly) {
+        $warnLines.Add((Get-TxText 'warn_no_help' @($script:TxLastHelps.PreparedUs, $script:TxLastHelps.TodayUs) $lang))
+    }
+    if ($script:TxLastFailed) {
+        $warnLines.Add($script:TxLastFailed)
+    }
+    if ($warnLines.Count -gt 0) {
+        $ui.TxWarnText.Text = ($warnLines -join "`n")
+        $ui.TxWarnBox.Visibility = 'Visible'
+    } else {
+        $ui.TxWarnText.Text = ''
+        $ui.TxWarnBox.Visibility = 'Collapsed'
+    }
+
+    if ($script:TxConfirmKind -eq 'shrink' -and -not $running -and -not $isHdd -and $isShrink) {
+        $delBytes = [Math]::Max([int64]$swapped, [int64]($usedBytes - $targetBytes))
+        $ui.TxConfirmText.Text = Get-TxText 'shrink_confirm_ask' @((Format-TxGB $usedBytes), $targetGB, (Format-TxGB $delBytes)) $lang
+        $ui.TxConfirmYesBtn.Content = Get-TxText 'shrink_confirm_yes' @($targetGB) $lang
+        $ui.TxConfirmNoBtn.Content = Get-TxText 'all_confirm_no' @() $lang
+        $ui.TxConfirmBox.Visibility = 'Visible'
+    } elseif ($script:TxConfirmKind -eq 'over100' -and -not $running -and -not $isHdd) {
+        $ui.TxConfirmText.Text = Get-TxText 'all_confirm_ask' @($targetGB) $lang
+        $ui.TxConfirmYesBtn.Content = Get-TxText 'all_confirm_yes' @($targetGB) $lang
+        $ui.TxConfirmNoBtn.Content = Get-TxText 'all_confirm_no' @() $lang
+        $ui.TxConfirmBox.Visibility = 'Visible'
+    } else {
+        $ui.TxConfirmBox.Visibility = 'Collapsed'
+    }
+
+    if ($running) {
+        $step = $script:TxJob.LastStep
+        $look = $script:TxJob.LastLooking
+        $stopping = [bool]$script:TxJob.StopRequested
+        $ui.TxDot.Fill = $Brush.accent
+        $ui.TxPill.Style = $ui.RootBorder.FindResource('PillAccent')
+        $ui.TxPillText.Text = Get-TxText $(if ($stopping) { 'pill_stopping' } else { 'pill_running' }) @() $lang
+        $ui.TxProgBox.Visibility = 'Visible'
+        if ($step -and $step.Planned -gt 0) {
+            $ui.TxProgBar.Value = $step.Percent
+            $mbps = [Math]::Round([Math]::Max(0.0, [double]$step.Pace) / 1MB, 0).ToString('0', $inv)
+            $fStr = if ($step.Free -ge 0) { Format-TxGB $step.Free } else { '?' }
+            $ui.TxProgText.Text = Get-TxText 'prog_step' @((Format-TxGB $step.Bytes), (Format-TxGB $step.Planned), $step.Pieces.ToString('N0', $inv), $mbps, (Format-TxDuration $step.Seconds $lang), $fStr) $lang
+        } elseif ($look -and $look.Of -gt 0) {
+            $ui.TxProgBar.Value = $look.Percent
+            $ui.TxProgText.Text = Get-TxText 'prog_look' @($look.Done, $look.Of) $lang
+        } else {
+            $ui.TxProgBar.Value = 0
+            $ui.TxProgText.Text = Get-TxText 'prog_start' @() $lang
+        }
+        $ui.TxStartBtn.Visibility = 'Collapsed'
+        $ui.TxStopBtn.Visibility = 'Visible'
+        $ui.TxStopBtn.Content = Get-TxText $(if ($stopping) { 'btn_stopping' } else { 'btn_stop' }) @() $lang
+        $ui.TxStopBtn.IsEnabled = (-not $stopping)
+        $ui.TxDeleteBtn.Content = Get-TxText 'btn_delete' @() $lang
+        $ui.TxDeleteBtn.IsEnabled = $false
+        try { Show-PlayTexturesAhead } catch { }
+        return
+    }
+
+    $ui.TxStopBtn.Visibility = 'Collapsed'
+    $ui.TxStartBtn.Visibility = 'Visible'
+    $stateWord = if ($st) { [string]$st.State } elseif ($script:TxLastDone) { 'ready' } elseif ($script:TxLastStopped -or $local.HasData) { 'part' } else { 'none' }
+    if ($isHdd) {
+        $ui.TxDot.Fill = $Brush.warn
+        $ui.TxPill.Style = $ui.RootBorder.FindResource('PillWarn')
+        $ui.TxPillText.Text = Get-TxText 'pill_hdd' @() $lang
+    } elseif ($stateWord -eq 'old') {
+        $ui.TxDot.Fill = $Brush.warn
+        $ui.TxPill.Style = $ui.RootBorder.FindResource('PillWarn')
+        $ui.TxPillText.Text = Get-TxText 'pill_old' @() $lang
+    } elseif (-not $check.Ok -and $check.Why -eq 'no_space') {
+        $ui.TxDot.Fill = $Brush.warn
+        $ui.TxPill.Style = $ui.RootBorder.FindResource('PillWarn')
+        $ui.TxPillText.Text = Get-TxText 'pill_full' @() $lang
+    } elseif ($script:TxLastFailed) {
+        $ui.TxDot.Fill = $Brush.warn
+        $ui.TxPill.Style = $ui.RootBorder.FindResource('PillWarn')
+        $ui.TxPillText.Text = Get-TxText 'pill_error' @() $lang
+    } elseif ($stateWord -eq 'ready') {
+        $ui.TxDot.Fill = $Brush.ok
+        $ui.TxPill.Style = $ui.RootBorder.FindResource('PillOk')
+        $ui.TxPillText.Text = Get-TxText 'pill_ready' @() $lang
+    } elseif ($stateWord -eq 'part') {
+        $ui.TxDot.Fill = $Brush.accent
+        $ui.TxPill.Style = $ui.RootBorder.FindResource('PillAccent')
+        $ui.TxPillText.Text = Get-TxText 'pill_paused' @() $lang
+    } else {
+        $ui.TxDot.Fill = $Brush.none
+        $ui.TxPill.Style = $ui.RootBorder.FindResource('Pill')
+        $ui.TxPillText.Text = Get-TxText 'pill_off' @() $lang
+    }
+
+    $needsBytes = if ($st -and $st.Needs -gt 0) { [int64]$st.Needs } else { [int64]0 }
+    # (The size at the slider decides whether something would be deleted, here as in Start-TexturesAhead.)
+    $actionKind = if ($isShrink) { 'shrink' } else { Get-TexturesAheadActionKind -StateWord $stateWord -NeedsBytes $needsBytes }
+    # (K4 #7: after playing once with the tick on, textures are already there and only world is needed -> button says Prepare to match the hint.)
+    if ($actionKind -in @('continue', 'renew') -and $worldActive -and $st -and $st.WorldNeeds -gt 0 -and ($st.Needs - $st.WorldNeeds) -le 256MB) { $actionKind = 'start' }
+    if ($stateWord -eq 'old') {
+        $ui.TxProgBox.Visibility = 'Visible'
+        $ui.TxProgBar.Value = 0
+        $ui.TxProgText.Text = Get-TxText 'prog_old' @((Format-TxGB $usedBytes)) $lang
+    } elseif ($actionKind -eq 'renew') {
+        $ui.TxProgBox.Visibility = 'Visible'
+        $ui.TxProgBar.Value = 100
+        $ui.TxProgText.Text = Get-TxText 'prog_renew' @((Format-TxGB $usedBytes), (Format-TxGB $needsBytes)) $lang
+    } elseif ($stateWord -eq 'ready' -and ($script:TxLastDone -or $usedBytes -gt 0)) {
+        $ui.TxProgBox.Visibility = 'Visible'
+        $ui.TxProgBar.Value = 100
+        $pcs = if ($script:TxLastDone) { $script:TxLastDone.Pieces } elseif ($st) { $st.Pieces } else { 0 }
+        $sec = if ($script:TxLastDone) { $script:TxLastDone.Seconds } else { 0 }
+        $doneLine = Get-TxText 'prog_done' @((Format-TxGB $usedBytes), $pcs.ToString('N0', $inv), (Format-TxDuration $sec $lang)) $lang
+        if ($script:TxLastHelps -and $script:TxLastHelps.HelpsClearly) {
+            $doneLine += ' ' + (Get-TxText 'helps_good' @($script:TxLastHelps.PreparedUs, $script:TxLastHelps.TodayUs) $lang)
+        }
+        $ui.TxProgText.Text = $doneLine
+    } elseif ($stateWord -eq 'part' -and $usedBytes -gt 0) {
+        $ui.TxProgBox.Visibility = 'Visible'
+        $planBytes = if ($st -and $st.Planned -gt 0) { [int64]$st.Planned } else { $targetBytes }
+        $ui.TxProgBar.Value = if ($planBytes -gt 0) { [int][Math]::Min(100, [Math]::Floor(($usedBytes * 100.0) / $planBytes)) } else { 0 }
+        $ui.TxProgText.Text = Get-TxText 'prog_paused' @((Format-TxGB $usedBytes), (Format-TxGB $planBytes)) $lang
+    } else {
+        $ui.TxProgBox.Visibility = 'Collapsed'
+        $ui.TxProgBar.Value = 0
+        $ui.TxProgText.Text = ''
+    }
+
+    if ($actionKind -eq 'shrink') {
+        $ui.TxStartBtn.Content = Get-TxText 'btn_shrink' @($targetGB) $lang
+    } else {
+        $btnKey = switch ($actionKind) { 'renew' { 'btn_renew' } 'done' { 'btn_done' } 'continue' { 'btn_continue' } default { 'btn_start' } }
+        $ui.TxStartBtn.Content = Get-TxText $btnKey @() $lang
+    }
+    $ui.TxStartBtn.IsEnabled = (-not $script:ReadOnlyMode -and $check.Ok -and $actionKind -ne 'done')
+    $ui.TxDeleteBtn.Content = Get-TxText 'btn_delete' @() $lang
+    $ui.TxDeleteBtn.IsEnabled = (-not $script:ReadOnlyMode -and ($usedBytes -gt 0 -or $stateWord -in @('part', 'ready', 'old')) -and -not (Test-TxGameRunning))
+    try { Show-PlayTexturesAhead } catch { }
+}
+
+function Set-TexturesAheadChoice([string]$Mode, [int]$SizeGB = 0, [switch]$DeferQuery) {
+    if (-not $script:TexturesAheadOffered) { return }
+    if ($null -ne $script:TxJob -and -not $script:TxJob.Exited) { return }
+    $script:TxUserPicked = $true
+    $script:TxMode = Resolve-TexturesAheadMode $Mode
+    if ($SizeGB -gt 0) { $script:TxSizeGB = Resolve-TexturesAheadSizeGB $SizeGB $script:TxSizeGB }
+    $script:TxConfirmKind = ''
+    $script:TxLastFailed = ''
+    $script:TxLastDone = $null   # (That was for the size before.)
+    $script:TxStateLine = $null
+    if ($DeferQuery) {
+        if ($null -eq $script:TxSliderDebounce) {
+            $script:TxSliderDebounce = New-Object Windows.Threading.DispatcherTimer
+            $script:TxSliderDebounce.Interval = [TimeSpan]::FromMilliseconds(300)
+            $script:TxSliderDebounce.Add_Tick({
+                    $script:TxSliderDebounce.Stop()
+                    Save-TxChoice
+                    $ctxD = Get-TxNativeContext
+                    $locD = Get-TexturesAheadLocalInfo -Folder $ctxD.Folder
+                    if ($locD.HasData -or ($script:TexturesAheadWorld -and $script:TxWorldOn)) { Start-TxStateQuery }
+                })
+        }
+        $script:TxSliderDebounce.Stop()
+        $script:TxSliderDebounce.Start()
+        Show-TexturesAhead
+    } else {
+        Save-TxChoice
+        Show-TexturesAhead
+        $ctxN = Get-TxNativeContext
+        $locN = Get-TexturesAheadLocalInfo -Folder $ctxN.Folder
+        if ($locN.HasData -or ($script:TexturesAheadWorld -and $script:TxWorldOn)) { Start-TxStateQuery }
+    }
+}
+
+function Set-TexturesAheadRecommended {
+    if (-not $script:TexturesAheadOffered) { return }
+    if ($null -ne $script:TxJob -and -not $script:TxJob.Exited) { return }
+    $ctx = Get-TxNativeContext
+    $cacheSsd = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
+    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd
+    $free = if ($script:TxStateLine -and $script:TxStateLine.Free -ge 0) { [int64]$script:TxStateLine.Free } else { [int64]$local.Free }
+    $drv = if ($script:TxStateLine -and $script:TxStateLine.Drive) { Resolve-TexturesAheadDriveKind ([string]$script:TxStateLine.Drive) } else { Resolve-TexturesAheadDriveKind ([string]$local.Drive) }
+    $used = if ($script:TxStateLine -and $script:TxStateLine.Bytes -ge 0) { [int64]$script:TxStateLine.Bytes } else { [int64]$local.Bytes }
+    $rec = Resolve-TexturesAheadDefaultChoice -FreeBytes $(if ($free -lt 0) { $free } else { $free + $used }) -Drive $drv
+    if (-not $rec.HasRecommendation) { return }
+    Set-TexturesAheadChoice $rec.Mode $rec.SizeGB
+}
+
+function Set-TexturesAheadWorld([bool]$On, [int]$RequestedGB = 0) {
+    if (-not $script:TexturesAheadOffered -or -not $script:TexturesAheadWorld) { return }
+    if ($null -ne $script:TxJob -and -not $script:TxJob.Exited) { return }
+    $script:TxWorldOn = [bool]$On
+    if ($RequestedGB -gt 0) { $script:TxWorldReqGB = Resolve-TexturesAheadWorldChoiceGB $RequestedGB $script:TxWorldReqGB }
+    $script:TxConfirmKind = ''
+    $script:TxLastFailed = ''
+    $script:TxLastDone = $null
+    $script:TxStateLine = $null
+    $script:TxStateMute = $false
+    Save-TxChoice
+    Show-TexturesAhead
+}
+
+function Start-TexturesAhead([switch]$Confirmed) {
+    if ($script:ReadOnlyMode -or -not $script:TexturesAheadOffered) { return }
+    if ($null -ne $script:TxJob -and -not $script:TxJob.Exited) { return }
+    if ($script:TxSliderDebounce) { $script:TxSliderDebounce.Stop() }
+    $lang = Get-AskLanguage
+    $ctx = Get-TxNativeContext
+    $cacheSsd = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
+    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd
+    $freeForWorld = if ($script:TxStateLine -and $script:TxStateLine.Free -ge 0) { [int64]$script:TxStateLine.Free } else { [int64]$local.Free }
+    $usedForWorld = if ($script:TxStateLine -and $script:TxStateLine.Bytes -ge 0) { [int64]$script:TxStateLine.Bytes } else { [int64]$local.Bytes }
+    $texGBForWorld = if ($script:TxMode -eq 'everything') { [int]$script:TexturesAheadEverythingApproxGB } else { [int]$script:TxSizeGB }
+    $wBoundsStart = Resolve-TexturesAheadWorldBounds -RequestedGB $script:TxWorldReqGB -TexturesGB $texGBForWorld -FreeBytes $freeForWorld -UsedBytes $usedForWorld
+    $worldActiveStart = ([bool]$script:TexturesAheadWorld -and [bool]$script:TxWorldOn -and $wBoundsStart.Fits)
+    $worldGbStart = if ($worldActiveStart) { [int]$wBoundsStart.EffectiveGB } else { 0 }
+    $check = Test-TexturesAheadCanStart -Mode $script:TxMode -SizeGB $script:TxSizeGB -WorldOn:$worldActiveStart -WorldGB $worldGbStart -GameDir $ctx.GameDir -GameRunning (Test-TxGameRunning) -ExePath $ctx.Exe -StateLine $script:TxStateLine -LocalInfo $local
+    if (-not $check.Ok) {
+        $msg = switch ($check.Why) {
+            'game_running' { Get-TxText 'err_game_run' @() $lang }
+            'no_program'   { Get-TxText 'err_no_prog' @() $lang }
+            'game_missing' { Get-TxText 'err_no_game' @() $lang }
+            'hdd'          { Get-TxText 'warn_hdd' @() $lang }
+            'no_space'     { Get-TxText 'warn_space' @($(if ($local.DriveRoot) { $local.DriveRoot } else { '?' }), (Format-TxGB $check.NeedBytes), (Format-TxGB $check.FreeBytes)) $lang }
+            default        { Get-TxText 'err_failed' @($check.Why) $lang }
+        }
+        $script:TxLastFailed = $msg
+        Set-Status $msg
+        Show-TexturesAhead
+        return
+    }
+    # By the size at the slider (+ world if ticked), not by what the program said last: that can be of another size.
+    $texPlanBytes = [int64]$script:TexturesAheadEverythingApproxGB * 1GB
+    if ($script:TxMode -ne 'everything') {
+        $texPlanBytes = [int64]$script:TxSizeGB * 1GB
+    } elseif ($script:TxStateLine -and $script:TxStateLine.Planned -gt 0) {
+        $texOnlyStart = [int64]$script:TxStateLine.Planned - [int64]$script:TxStateLine.WorldBytes
+        if ($texOnlyStart -ge 1GB) { $texPlanBytes = $texOnlyStart }
+    }
+    $plannedForConfirm = [Math]::Min([int64]$script:TexturesAheadTotalMaxGB * 1GB, $texPlanBytes + ([int64]$worldGbStart * 1GB))
+    $usedForConfirm = if ($script:TxStateLine -and $script:TxStateLine.Bytes -ge 0) { [int64]$script:TxStateLine.Bytes } else { [int64]($local.Bytes * 0.99) }
+    $isOldStore = ($script:TxStateLine -and $script:TxStateLine.State -eq 'old')
+    $allowShrinkStart = ($script:TxMode -ne 'everything') -or ((Get-TexturesAheadPlannedWorld $ctx.Folder) -gt ([int64]$worldGbStart * 1GB))
+    if (-not $Confirmed) {
+        $swappedStart = if ($isOldStore) { [int64]0 } else { Get-TexturesAheadSwapped $ctx.Folder $script:TxMode $usedForConfirm ([int64]$script:TxSizeGB * 1GB) ([int64]$worldGbStart * 1GB) }
+        if ($swappedStart -gt 0 -or ($allowShrinkStart -and -not $isOldStore -and (Test-TexturesAheadNeedsShrinkConfirm -UsedBytes $usedForConfirm -TargetBytes $plannedForConfirm))) {
+            $script:TxConfirmKind = 'shrink'
+            Show-TexturesAhead
+            return
+        }
+        if (Test-TexturesAheadNeedsConfirm -Mode $script:TxMode -PlannedBytes $plannedForConfirm -SizeGB ([int][Math]::Ceiling($plannedForConfirm / 1GB))) {
+            $script:TxConfirmKind = 'over100'
+            Show-TexturesAhead
+            return
+        }
+    }
+    $script:TxConfirmKind = ''
+    $script:TxLastFailed = ''
+    $script:TxLastDone = $null
+    $script:TxLastStopped = $null
+    $script:TxLastHelps = $null
+    $script:TxLastWorld = $null
+    # (Now, and not when it ends: whoever closes this window in the middle has some of it, and the game is to use that. Whether there is any is asked at each start.)
+    # (And it stays the choice when it is done: the advice goes by the room that is left then.)
+    $script:TxUserPicked = $true
+    Save-TxChoice -SetOn $true
+    try {
+        $script:TxJob = Start-TexturesAheadJob -ExePath $ctx.Exe -GameExe (Get-TexturesAheadGameExe $ctx.GameDir) -Mode $script:TxMode -SizeGB $script:TxSizeGB -WorldOn:$worldActiveStart -WorldGB $worldGbStart -Folder $ctx.Folder -Place $ctx.Place -GameDir $ctx.GameDir -RepoDir $repo -Menu $ctx.Menu
+    } catch {
+        $script:TxJob = $null
+        $script:TxLastFailed = Format-TexturesAheadFailure $_.Exception.Message $lang
+        Set-Status $script:TxLastFailed
+        Show-TexturesAhead
+        return
+    }
+    if ($null -eq $script:TxTimer) {
+        $script:TxTimer = New-Object Windows.Threading.DispatcherTimer
+        $script:TxTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+        $script:TxTimer.Add_Tick({
+                if ($null -eq $script:TxJob) { $script:TxTimer.Stop(); return }
+                [void](Step-TexturesAheadJob $script:TxJob)
+                if ($script:TxJob.LastState) { $script:TxStateLine = $script:TxJob.LastState }
+                if ($script:TxJob.LastWorld) { $script:TxLastWorld = $script:TxJob.LastWorld }
+                if ($script:TxJob.LastHelps) { $script:TxLastHelps = $script:TxJob.LastHelps }
+                if ($script:TxJob.Exited) {
+                    $script:TxTimer.Stop()
+                    $langNow = Get-AskLanguage
+                    $jobDone = $script:TxJob
+                    $script:TxJob = $null
+                    $wroteAny = [bool]($jobDone.LastDone -or ($jobDone.LastStep -and $jobDone.LastStep.Bytes -gt 0) -or ($jobDone.LastState -and $jobDone.LastState.Bytes -gt 0))
+                    if ($jobDone.LastDone) {
+                        $script:TxLastDone = $jobDone.LastDone
+                        $script:TxLastFailed = ''
+                        Save-TxChoice -SetOn $true
+                    } elseif ($jobDone.LastStopped -or $jobDone.ExitCode -eq 3 -or $jobDone.StopRequested) {
+                        $why = if ($jobDone.LastStopped) { $jobDone.LastStopped.Why } else { 'asked' }
+                        $script:TxLastStopped = @{ Why = $why }
+                        $script:TxLastFailed = ''
+                        if ($wroteAny) { Save-TxChoice -SetOn $true }
+                        Set-Status (Format-TexturesAheadStopReason $why $langNow)
+                    } elseif ($jobDone.LastFailed) {
+                        $script:TxLastFailed = Format-TexturesAheadFailure $jobDone.LastFailed.Why $langNow
+                        if ($wroteAny) { Save-TxChoice -SetOn $true }
+                        Set-Status $script:TxLastFailed
+                    } elseif ($jobDone.ExitCode -ne 0) {
+                        $why = if ($jobDone.LastErrorLine) { $jobDone.LastErrorLine } else { "exit $($jobDone.ExitCode)" }
+                        $script:TxLastFailed = Format-TexturesAheadFailure $why $langNow
+                        if ($wroteAny) { Save-TxChoice -SetOn $true }
+                        Set-Status $script:TxLastFailed
+                    }
+                    $script:TxStateLine = $null
+                    $script:TxStateMute = $false
+                    Start-TxStateQuery
+                }
+                Show-TexturesAhead
+            })
+    }
+    $script:TxTimer.Start()
+    Show-TexturesAhead
+}
+
+function Stop-TexturesAhead {
+    if ($null -eq $script:TxJob -or $script:TxJob.Exited) { return }
+    [void](Request-TexturesAheadStop $script:TxJob)
+    Show-TexturesAhead
+}
+
+function Invoke-DeleteTexturesAhead {
+    if ($script:ReadOnlyMode) { return }
+    $lang = Get-AskLanguage
+    if ($null -ne $script:TxJob -and -not $script:TxJob.Exited) { Set-Status (Get-TxText 'del_busy' @() $lang); return }
+    if (Test-TxGameRunning) { Set-Status (Get-TxText 'err_game_run' @() $lang); return }
+    $ctx = Get-TxNativeContext
+    if (-not $ctx.Exe -or -not $ctx.GameDir) { Set-Status (Get-TxText 'del_none' @() $lang); return }
+    try {
+        $res = Invoke-TexturesAheadCommand -ExePath $ctx.Exe -GameExe (Get-TexturesAheadGameExe $ctx.GameDir) -Action 'delete' -Place $ctx.Place -GameDir $ctx.GameDir -RepoDir $repo -Menu $ctx.Menu -TimeoutMs 30000
+        if ($res.Ok) {
+            $script:TxStateLine = $null
+            $script:TxLastDone = $null
+            $script:TxLastStopped = $null
+            $script:TxLastHelps = $null
+            $script:TxLastWorld = $null
+            $script:TxLastFailed = ''
+            $script:TxConfirmKind = ''
+            Save-TxChoice -ClearOn $true
+            Set-Status (Get-TxText 'deleted' @() $lang)
+        } elseif ($res.ExitCode -eq 3 -or ($res.Last -and $res.Last.Ahead -eq 'stopped' -and $res.Last.Why -eq 'game')) {
+            $script:TxLastFailed = Get-TxText 'err_game_run' @() $lang
+            Set-Status $script:TxLastFailed
+        } else {
+            $why = if ($res.Last -and $res.Last.Why) { $res.Last.Why } elseif ($res.StdErr) { $res.StdErr } else { "exit $($res.ExitCode)" }
+            $script:TxLastFailed = Format-TexturesAheadFailure $why $lang
+            Set-Status $script:TxLastFailed
+        }
+    } catch {
+        $script:TxLastFailed = Format-TexturesAheadFailure $_.Exception.Message $lang
+        Set-Status $script:TxLastFailed
+    }
+    Show-TexturesAhead
+}
+
+function Show-PlayTexturesAhead {
+    if (-not $ui.PlayTxBox) { return }
+    if (-not (Get-Command Get-TexturesAheadPlayButtonState -ErrorAction SilentlyContinue) -or -not $script:NativeScriptReady -or -not (Get-NativeExe $repo)) {
+        $ui.PlayTxBox.Visibility = 'Collapsed'
+        return
+    }
+    $lang = Get-AskLanguage
+    $running = ($null -ne $script:TxJob -and -not $script:TxJob.Exited)
+    $ctx = Get-TxNativeContext
+    $cacheSsd = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
+    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd
+    $st = $script:TxStateLine
+    $usedBytes = if ($running -and $script:TxJob.LastStep) { [int64]$script:TxJob.LastStep.Bytes } elseif ($st -and $st.Bytes -ge 0) { [int64]$st.Bytes } else { [int64]$local.Bytes }
+    $freeBytes = if ($running -and $script:TxJob.LastStep -and $script:TxJob.LastStep.Free -ge 0) { [int64]$script:TxJob.LastStep.Free } elseif ($st -and $st.Free -ge 0) { [int64]$st.Free } else { [int64]$local.Free }
+    $drv = if ($st -and $st.Drive) { Resolve-TexturesAheadDriveKind ([string]$st.Drive) } else { Resolve-TexturesAheadDriveKind ([string]$local.Drive) }
+    $stateWord = if ($st) { [string]$st.State } elseif ($script:TxLastDone) { 'ready' } elseif ($script:TxLastStopped -or $local.HasData) { 'part' } else { 'none' }
+    $pct = 0
+    if ($running) {
+        if ($script:TxJob.LastStep -and $script:TxJob.LastStep.Planned -gt 0) { $pct = [int]$script:TxJob.LastStep.Percent }
+        elseif ($script:TxJob.LastLooking -and $script:TxJob.LastLooking.Of -gt 0) { $pct = [int]$script:TxJob.LastLooking.Percent }
+    }
+    $allBytes = [int64]0
+    if ($script:TxMode -eq 'everything' -and $st -and $st.Planned -gt 0) {
+        $texOnlyPlay = [int64]$st.Planned - [int64]$st.WorldBytes
+        if ($texOnlyPlay -ge 1GB) { $allBytes = $texOnlyPlay }
+    }
+    $ps = Get-TexturesAheadPlayButtonState -Engine $script:Engine -Offered ([bool]$script:TexturesAheadOffered) -Running $running -Percent $pct -StateWord $stateWord -Drive $drv -FreeBytes $freeBytes -UsedBytes $usedBytes -EverythingBytes $allBytes
+    if (-not $ps.Visible) { $ui.PlayTxBox.Visibility = 'Collapsed'; return }
+    $ui.PlayTxBox.Visibility = 'Visible'
+    if ($ps.Mode -eq 'running') {
+        $stopping = [bool]$script:TxJob.StopRequested
+        $ui.PlayTxBtn.Visibility = 'Collapsed'; $ui.PlayTxSub.Visibility = 'Collapsed'; $ui.PlayTxReady.Visibility = 'Collapsed'
+        $ui.PlayTxRunRow.Visibility = 'Visible'
+        $ui.PlayTxRunText.Text = Get-TxText 'play_running' @($ps.Percent) $lang
+        $ui.PlayTxPauseBtn.Content = Get-TxText $(if ($stopping) { 'btn_stopping' } else { 'btn_stop' }) @() $lang
+        $ui.PlayTxPauseBtn.IsEnabled = (-not $stopping)
+    } elseif ($ps.Mode -eq 'ready') {
+        $ui.PlayTxBtn.Visibility = 'Collapsed'; $ui.PlayTxSub.Visibility = 'Collapsed'; $ui.PlayTxRunRow.Visibility = 'Collapsed'
+        $ui.PlayTxReady.Visibility = 'Visible'
+        $ui.PlayTxReady.Text = Get-TxText 'play_ready' @() $lang
+    } else {
+        $ui.PlayTxRunRow.Visibility = 'Collapsed'; $ui.PlayTxReady.Visibility = 'Collapsed'
+        $ui.PlayTxBtn.Visibility = 'Visible'
+        $ui.PlayTxBtn.Content = Get-TxText 'btn_start' @() $lang
+        $ui.PlayTxBtn.IsEnabled = (-not $script:ReadOnlyMode)
+        # (Without a recommendation it is a quiet button like the others, not a gold one that says "do this first".)
+        if ("$script:TexturesAheadRecommend".Trim() -eq 'none') { foreach ($q in 'BorderBrush', 'Background', 'Foreground', 'FontWeight') { $ui.PlayTxBtn.ClearValue([Windows.Controls.Control]::"${q}Property") } }
+        [Windows.Automation.AutomationProperties]::SetName($ui.PlayTxBtn, [string]$ui.PlayTxBtn.Content)
+        $ui.PlayTxSub.Visibility = 'Visible'
+        $ui.PlayTxSub.Text = if ($ps.UseNoneLine) { Get-TxText 'play_sub_none' @() $lang } else { Get-TxText 'play_sub' @($ps.SizeGB) $lang }
+    }
+}
+
+function Open-TexturesAheadCard([switch]$StartAfter) {
+    if (-not $script:TexturesAheadOffered) { return }
+    $ctx = Get-TxNativeContext
+    $cacheSsd = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
+    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd
+    $free = if ($script:TxStateLine -and $script:TxStateLine.Free -ge 0) { [int64]$script:TxStateLine.Free } else { [int64]$local.Free }
+    $used = if ($script:TxStateLine -and $script:TxStateLine.Bytes -ge 0) { [int64]$script:TxStateLine.Bytes } else { [int64]$local.Bytes }
+    $drv = if ($script:TxStateLine -and $script:TxStateLine.Drive) { Resolve-TexturesAheadDriveKind ([string]$script:TxStateLine.Drive) } else { Resolve-TexturesAheadDriveKind ([string]$local.Drive) }
+    $rec = Resolve-TexturesAheadDefaultChoice -FreeBytes $(if ($free -lt 0) { $free } else { $free + $used }) -Drive $drv
+    # (Only for who has chosen nothing and has nothing there: else the card would offer to shrink what they have prepared.)
+    if ($rec.Offered -and -not $script:TxUserPicked -and $used -le 0) { $script:TxMode = $rec.Mode; $script:TxSizeGB = $rec.SizeGB; $script:TxConfirmKind = '' }
+    $ui.NavSystem.IsChecked = $true
+    Show-Page 'System'
+    Show-TexturesAhead
+    if ($ui.TexturesCard) { $ui.TexturesCard.BringIntoView() }
+    if ($StartAfter) {
+        Start-TexturesAhead
+        if ($ui.TexturesCard) { $ui.TexturesCard.BringIntoView() }
+        if ($script:TxConfirmKind -eq 'over100' -and $ui.TxConfirmText -and $ui.TxConfirmText.Text) { Set-Status $ui.TxConfirmText.Text }
+        elseif ($null -ne $script:TxJob -and -not $script:TxJob.Exited) { Set-Status (Get-TxText 'prog_start' @() (Get-AskLanguage)) }
+    }
+}
+
+function Save-TxPlayAsked {
+    $script:TxPlayAskedThisSession = $true
+    if ($script:ReadOnlyMode -or $SelfTest) { return }
+    try {
+        $ini = Read-LauncherIni $script:SettingsDir
+        if ("$($ini[$script:TexturesAheadAskedKey])".Trim() -ne '1') { $ini[$script:TexturesAheadAskedKey] = '1'; Write-LauncherIni $script:SettingsDir $ini }
+    } catch { }
+}
+
+function Show-TxPlayAsk {
+    # Mark asked the moment the question is shown so closing the launcher never asks twice.
+    Save-TxPlayAsked
+    $lang = Get-AskLanguage
+    $ui.TxAskCap.Text = Get-TxText 'cap' @() $lang
+    $ui.TxAskTitle.Text = Get-TxText 'ask_title' @() $lang
+    $ui.TxAskBody.Text = Get-TxText 'ask_body' @() $lang
+    $ui.TxAskNoAgainChk.Content = Get-TxText 'ask_no_again' @() $lang
+    $ui.TxAskNoAgainChk.IsChecked = $false
+    $ui.TxAskPlayBtn.Content = Get-TxText 'ask_play' @() $lang
+    $ui.TxAskPrepBtn.Content = Get-TxText 'ask_prep' @() $lang
+    $ui.TxAskCloseBtn.Content = [string][char]0x2715
+    [Windows.Automation.AutomationProperties]::SetName($ui.TxAskCloseBtn, (Get-TxText 'ask_close' @() $lang))
+    foreach ($p in 'PrebuildChoicePanel', 'PrebuildPreparePanel', 'PrebuildProgressPanel', 'PrebuildNativePanel') { if ($ui[$p]) { $ui[$p].Visibility = 'Collapsed' } }
+    $ui.PrebuildTxAskPanel.Visibility = 'Visible'
+    $ui.PrebuildOverlay.Visibility = 'Visible'
+    [void]$ui.TxAskPrepBtn.Focus()
+}
+
+function Complete-TxPlayAsk([string]$Choice) {
+    $dontAsk = [bool]($ui.TxAskNoAgainChk -and $ui.TxAskNoAgainChk.IsChecked)
+    try { Hide-PrebuildOverlay } catch { }
+    $res = Resolve-TexturesAheadPlayAskResult $Choice $dontAsk
+    if ($res.MarkAsked) { try { Save-TxPlayAsked } catch { } }
+    if ($res.Action -eq 'prepare') {
+        try { Open-TexturesAheadCard -StartAfter } catch { Start-NativeGame }
+        return
+    }
+    Start-NativeGame
+}
+
+# Zero-wait first-PLAY check: uses only $script:TxStateLine already read in the background; no state yet = play at once.
+function Invoke-TxPlayAskCheck {
+    if ($SelfTest -or $Snapshot -or $script:ReadOnlyMode -or $CloseAfter -gt 0) { return $false }
+    if ($ui -and $ui.PrebuildTxAskPanel -and $ui.PrebuildTxAskPanel.Visibility -eq 'Visible') { return $true }
+    if (-not (Get-Command Test-TexturesAheadShouldAskOnPlay -ErrorAction SilentlyContinue)) { return $false }
+    if ($script:TxPlayAskedThisSession -or -not $script:TexturesAheadOffered) { return $false }
+    if ($null -ne $script:TxJob -and -not $script:TxJob.Exited) { return $false }
+    $st = $script:TxStateLine
+    if ($null -eq $st) { return $false }
+    $ini = Read-LauncherIni $script:SettingsDir
+    $ctx = Get-TxNativeContext
+    $cacheSsd = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
+    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd
+    $cpuCores = if ($script:Readings -and $script:Readings.Cpu -and $script:Readings.Cpu.Cores) { [int]$script:Readings.Cpu.Cores } elseif ($script:Readings -and $script:Readings.PhysicalCores) { [int]$script:Readings.PhysicalCores } else { 0 }
+    $cpuThreads = if ($script:Readings -and $script:Readings.Cpu -and $script:Readings.Cpu.Threads) { [int]$script:Readings.Cpu.Threads } else { [int][Environment]::ProcessorCount }
+    $dec = Test-TexturesAheadShouldAskOnPlay -Engine 'native' -Offered ([bool]$script:TexturesAheadOffered) -CpuCores $cpuCores -CpuThreads $cpuThreads -Running $false -HasPreparedData ([bool]($local.HasData -or $st.Bytes -gt 0)) -HasState $true -StateWord ([string]$st.State) -Drive ([string]$st.Drive) -FreeBytes ([int64]$st.Free) -LauncherIni $ini -Interactive $true -HasProgram ([bool]$ctx.Exe) -HasGameDir ([bool]$ctx.GameDir) -AskedInSession ([bool]$script:TxPlayAskedThisSession)
+    if (-not $dec.Ask) { return $false }
+    Show-TxPlayAsk
+    return $true
+}
+
 function Show-Readings($r, $err) {
     if (-not $r) { Set-Status "This PC could not be read: $err"; foreach ($x in $SysRows) { Set-Row $x.Id 'none' 'not read' '' }; $ui.RebarActions.Visibility = 'Collapsed'; $ui.Card6Actions.Visibility = 'Collapsed'; $ui.Card6ApplyBtn.IsEnabled = $false; $ui.NvHeapActions.Visibility = 'Collapsed'; $ui.NvHeapFixBtn.IsEnabled = $false; return }
     $script:Readings = $r
@@ -15035,6 +16277,8 @@ function Show-Readings($r, $err) {
         $ui.Dlss5Actions.Visibility = 'Collapsed'
     }
     Show-Amdnr
+    $script:TxStateMute = $false
+    try { Show-TexturesAhead } catch { $ui.TexturesCard.Visibility = 'Collapsed' }
     # Direct3D 12 Agility SDK (D3D12Core.dll, SDK 620)
     $ui.D3d12Actions.Visibility = if ($r.D3d12) { 'Collapsed' } else { 'Visible' }
     if ($r.D3d12) {
@@ -15691,6 +16935,7 @@ function Invoke-F1SettingChange($Item, [string]$ChoiceId) {
         if ($Item.Id -eq 'upscaler_mode') { $script:RenderScaleChangedInSession = $false }   # the later choice of the two
         if ($Item.Id -eq 'ram_profile') { $script:Ram16ChangedInSettings = $true }           # the later choice of the two
         $iniNote = Save-GameIniChoices ([ordered]@{ ([string]$Item.Id) = @{ Value = $ChoiceId; Default = [string]$Item.Spec.default } })
+        $script:FullSaid = if ($Item.Id -eq 'fps60' -and $ChoiceId -eq 'on') { Stop-FullForSixty } else { '' }   # (The two shut each other out: the later choice counts.)
         # Clean up any legacy key copy in launcher.ini if one still exists.
         $ini = Read-LauncherIni $script:SettingsDir
         $iniDirty = $false
@@ -15704,6 +16949,7 @@ function Invoke-F1SettingChange($Item, [string]$ChoiceId) {
         $fgHint = if ($script:F1Model -and $Item.Id -in @('upscaler', 'frame_generation')) { [string]$script:F1Model.FgNeedsUpscalerHint } else { '' }
         $ui.SetStatus.Text = if ($fgHint) { "$($Item.Label) -> $ChoiceId saved to $path. $fgHint" } else { "$($Item.Label) -> $ChoiceId saved to $path." }
         $ui.SetStatus.Text += $iniNote
+        if ($script:FullSaid) { $ui.SetStatus.Text += " $($script:FullSaid)"; Set-Status $script:FullSaid }
         if ($iniNote) { Set-Status "$($Item.Label):$iniNote" }
         Start-ShaderStatusRefresh
     } catch {
@@ -15756,7 +17002,7 @@ function Update-SettingsUi([switch]$IfChanged, [switch]$JustBuilt) {
     $script:SetStamp = $stamp
     $ui.SetPath.Text = $path
     if (-not $SelfTest -and (Get-Command Set-UiLanguage -ErrorAction SilentlyContinue)) {
-        try { $was = $UiText.Tag; Set-UiLanguage $window $repo (Resolve-LocaleTag (Get-DesiredLocaleTag $entries)); if ($UiText.Tag -cne $was) { Update-Layout } } catch { }
+        try { $was = $UiText.Tag; Set-UiLanguage $window $repo (Resolve-LocaleTag (Get-DesiredLocaleTag $entries)); if ($UiText.Tag -cne $was) { Update-Layout; Show-TexturesAhead } } catch { }
     }
     Update-EngineUi $entries
     try { Show-SixtyCard } catch { $ui.SixtyCard.Visibility = 'Collapsed' }
@@ -16162,9 +17408,25 @@ function Show-HowOffer([string]$Lang, $Offer) {
         Show-AskCard 'offer' (Get-WishText 'how_title' @() $Lang) @($cause, (Get-HowText $Offer.Offer $Lang)) @(@{ Id = 'do'; Text = Get-WishText 'change' @() $Lang; Main = $true }) @{ Id = 'close'; Text = Get-CpuText 'later' @() $Lang }
     } else { Show-AskCard 'said' (Get-WishText 'how_title' @() $Lang) @($cause, (Get-HowText $Offer.End $Lang)) @(@{ Id = 'close'; Text = 'OK' }) }
 }
-# What the launcher has set, with Undo. $Lines: what was chosen and why.
-function Show-AskDone([string]$Lang, [string]$About, [string[]]$Lines) {
-    Show-AskCard 'done' (Get-WishText $(if ($About -eq 'wish') { 'chosen_title' } else { 'done_title' }) @() $Lang) $Lines @(@{ Id = 'keep'; Text = Get-WishText 'keep' @() $Lang; Main = $true }, @{ Id = 'undo'; Text = Get-WishText 'undo' @() $Lang })
+# What still stays on after a preset (Ray Reconstruction or frame generation), without changing anything.
+function Get-AskStayNow([hashtable]$Ini, $St) {
+    if (-not (Get-Command Get-WishStayOn -ErrorAction SilentlyContinue)) { return $null }
+    $natIni = @{}
+    if ($script:Engine -eq 'native' -and (Get-Command Read-NativeKeptRows -ErrorAction SilentlyContinue)) {
+        try { $natIni = (Read-NativeKeptRows (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo)).Ini } catch { }
+    }
+    $mb = if (Get-Command Get-NativeCardMB -ErrorAction SilentlyContinue) { [int64](Get-NativeCardMB) } else { [int64]$script:Readings.CardMB }
+    return (Get-WishStayOn $Ini $St $script:Engine $script:Mode $mb ([bool]($script:Readings -and $script:Readings.NativeRadeon)) $natIni)
+}
+# What the launcher has set, with Undo. $Lines: what was chosen and why. $Stay: optional Get-WishStayOn notice with one click to turn it off.
+function Show-AskDone([string]$Lang, [string]$About, [string[]]$Lines, $Stay = $null) {
+    $shown = @($Lines)
+    $btns = @(@{ Id = 'keep'; Text = Get-WishText 'keep' @() $Lang; Main = $true }, @{ Id = 'undo'; Text = Get-WishText 'undo' @() $Lang })
+    if ($Stay -and $Stay.Action) {
+        $shown += (Get-WishStayLine $Stay $Lang)
+        $btns += @{ Id = "stayoff:$($Stay.Action)"; Text = Get-WishText "stay_off_$($Stay.Action)" @() $Lang }
+    }
+    Show-AskCard 'done' (Get-WishText $(if ($About -eq 'wish') { 'chosen_title' } else { 'done_title' }) @() $Lang) $shown $btns
 }
 function Get-AskPc {
     $pc = ConvertTo-WishPc $script:Readings $(if ($script:Recommended) { $script:Recommended } else { '3' })
@@ -16236,7 +17498,7 @@ function Update-Ask {
             return
         } catch { }   # (Where that cannot be kept, it would be asked at every start: not at all, then.)
     }
-    if ($ini.ContainsKey('undo')) { Show-AskDone $lang "$($ini['undo_about'])" (Get-AskDoneLines $ini $st $lang); return }
+    if ($ini.ContainsKey('undo')) { Show-AskDone $lang "$($ini['undo_about'])" (Get-AskDoneLines $ini $st $lang) (Get-AskStayNow $ini $st); return }
     Hide-AskCard
 }
 
@@ -16275,6 +17537,7 @@ function Invoke-Ask([string]$Id) {
                 Update-AfterAsk
                 $script:AskState = ''
                 Update-Ask
+                if ($wish -ne 'picture') { Stop-FullForAsk }
             }
             '^wish:pro$' {
                 Save-WishChanges (Get-SettingsPath) $dir (Get-ProChanges (Get-AskPc) (Get-AskNow)) 'pro' 'wish'
@@ -16284,6 +17547,7 @@ function Invoke-Ask([string]$Id) {
                 Update-AfterAsk
                 $script:AskState = ''
                 Update-Ask
+                Stop-FullForAsk
             }
             '^how:good$' {
                 $ini = Read-LauncherIni $dir
@@ -16297,11 +17561,13 @@ function Invoke-Ask([string]$Id) {
             }
             '^do$' {
                 $st = Get-AskNow
+                $held = $script:AskOffer.Set.Contains('scale') -or $script:AskOffer.Set.Contains('fg')
                 Save-WishChanges (Get-SettingsPath) $dir (Get-WishChanges $script:AskOffer.Set $st) '' 'how'
                 $script:HowAsked = $false; $script:AskClosed = $false; $script:AskOffer = $null
                 Update-AfterAsk
                 $script:AskState = ''
                 Update-Ask
+                if ($held) { Stop-FullForAsk }
             }
             '^undo$' {
                 $undone = "$((Read-LauncherIni $dir)['undo'])"
@@ -16314,6 +17580,35 @@ function Invoke-Ask([string]$Id) {
                 $script:AskState = ''
                 Update-Ask
                 Set-Status (Get-WishText 'undone' @() $lang)
+            }
+            '^stayoff:(rr|fg|both)$' {
+                $offWhat = $Matches[1]
+                $natPlace = if ($script:Engine -eq 'native' -and (Get-Command Get-NativePlace -ErrorAction SilentlyContinue)) { Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo } else { $null }
+                $natKept = if ($natPlace -and (Get-Command Read-NativeKeptRows -ErrorAction SilentlyContinue)) { Read-NativeKeptRows $natPlace } else { $null }
+                $natSet = @{}
+                if ($offWhat -in 'fg', 'both') {
+                    if ($script:F1Model -and $script:F1Model.ItemsById.ContainsKey('frame_generation')) { Invoke-F1SettingChange $script:F1Model.ItemsById['frame_generation'] 'off' }
+                    if ($natKept -and $natKept.Ini.ContainsKey('frame_generation')) { $natSet['frame_generation'] = 'off' }
+                }
+                if ($offWhat -in 'rr', 'both') {
+                    $entries = Read-SettingsForChange (Get-SettingsPath)
+                    $map = (New-WishState $entries @{}).Map
+                    $changed = $false
+                    if ($map['XIAOHU_REFL_RAYS_HIGH'] -in '3', 'reconstructed', 'rr' -or $map['VICTORY_REFL_RAYS_HIGH'] -in '3', 'reconstructed', 'rr') { [void](Set-SettingEntry $entries 'XIAOHU_REFL_RAYS_HIGH' '0'); while (Remove-SettingEntry $entries '' 'VICTORY_REFL_RAYS_HIGH') { }; $changed = $true }
+                    if ($map['XIAOHU_DLSS_RR_SHADOWS'] -in '1', 'on', 'true', 'yes' -or $map['VICTORY_DLSS_RR_SHADOWS'] -in '1', 'on', 'true', 'yes') { [void](Set-SettingEntry $entries 'XIAOHU_DLSS_RR_SHADOWS' '0'); while (Remove-SettingEntry $entries '' 'VICTORY_DLSS_RR_SHADOWS') { }; $changed = $true }
+                    if ($changed) { Write-SettingsFile (Get-SettingsPath) $entries }
+                    # Chosen in the game's own menu it stands in the game's settings.ini as well, and would count from there again.
+                    $iniOff = [ordered]@{}
+                    if ("$($script:GameIniRows['reflection_rays'])".Trim() -in '3', 'reconstructed', 'rr') { $iniOff['reflection_rays'] = @{ Value = 'normal'; Default = 'normal' } }
+                    if ("$($script:GameIniRows['dlss_rr_shadows'])".Trim() -in '1', 'on', 'true', 'yes') { $iniOff['dlss_rr_shadows'] = @{ Value = 'off'; Default = 'off' } }
+                    if ($iniOff.Count) { $null = Save-GameIniChoices $iniOff }
+                    if ($natKept -and $natKept.IniPath -and ($natKept.Ini.ContainsKey('ray_reconstruction') -or $script:GameIniRows['reflection_rays'] -in '3', 'reconstructed', 'rr' -or $script:GameIniRows['dlss_rr_shadows'] -in '1', 'on', 'true', 'yes')) { $natSet['ray_reconstruction'] = 'off' }
+                }
+                if ($natSet.Count -and $natPlace -and $natKept.IniPath -and (Get-Command Set-NativeIniKeyValues -ErrorAction SilentlyContinue)) { [void](Set-NativeIniKeyValues $natKept.IniPath $natSet $natPlace) }
+                Update-AfterAsk
+                if (Get-Command Show-SixtyCard -ErrorAction SilentlyContinue) { Show-SixtyCard }
+                $script:AskState = ''
+                Update-Ask
             }
             '^keep$' {
                 $ini = Read-LauncherIni $dir
@@ -16700,6 +17995,7 @@ function Hide-PrebuildOverlay {
     if ($ui.PrebuildPreparePanel) { $ui.PrebuildPreparePanel.Visibility = 'Collapsed' }
     $ui.PrebuildProgressPanel.Visibility = 'Collapsed'
     $ui.PrebuildNativePanel.Visibility = 'Collapsed'
+    if ($ui.PrebuildTxAskPanel) { $ui.PrebuildTxAskPanel.Visibility = 'Collapsed' }
     [Windows.Controls.Grid]::SetRow($ui.PrebuildOverlay, 0); [Windows.Controls.Grid]::SetRowSpan($ui.PrebuildOverlay, 3)
 }
 
@@ -16762,6 +18058,7 @@ function Show-PrepareShadersDialog {
     $ui.PrebuildChoicePanel.Visibility = 'Collapsed'
     $ui.PrebuildProgressPanel.Visibility = 'Collapsed'
     $ui.PrebuildPreparePanel.Visibility = 'Visible'
+    if ($ui.PrebuildTxAskPanel) { $ui.PrebuildTxAskPanel.Visibility = 'Collapsed' }
     $ui.PrebuildOverlay.Visibility = 'Visible'
 }
 
@@ -16961,6 +18258,7 @@ function Show-PrebuildChoiceDialog($Decision, $StatusObj) {
     $ui.PbRememberChk.IsChecked = $false
     $ui.PrebuildChoicePanel.Visibility = 'Visible'
     $ui.PrebuildProgressPanel.Visibility = 'Collapsed'
+    if ($ui.PrebuildTxAskPanel) { $ui.PrebuildTxAskPanel.Visibility = 'Collapsed' }
     $ui.PrebuildOverlay.Visibility = 'Visible'
 }
 
@@ -17172,6 +18470,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     $c = $launch.Command
     if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
     if (-not (Confirm-ClearLeftoverGameProcesses)) { return }
+    Stop-TexturesAheadForGame -WaitMs 3000 -KillOnTimeout
     $vram = Close-VramBeforePlay
     if (-not $vram.Go) { return }
     Save-Mode
@@ -17522,6 +18821,8 @@ function Start-Game {
         }
     }
     if (-not (Confirm-ClearLeftoverGameProcesses)) { return }
+    $wasTxRunning = ($null -ne $script:TxJob -and -not $script:TxJob.Exited)
+    Stop-TexturesAheadForGame -WaitMs 3000 -KillOnTimeout
     if (Get-Command Skip-Wish -ErrorAction SilentlyContinue) { Skip-Wish }
     if ($script:NativeScriptReady -and (Get-Command Get-ChosenEngine -ErrorAction SilentlyContinue)) {
         # Chosen, and its program is gone: said, and not Classic in silence.
@@ -17529,7 +18830,12 @@ function Start-Game {
             Show-EngineFail 'fail_start' (Get-NativeText 'pc_files' @((Get-NativeMissingFiles $repo) -join ', ') (Get-AskLanguage)); return
         }
         Find-EngineOfPc
-        if ((Get-ChosenEngine) -eq 'native') { Start-NativeGame; return }
+        if ((Get-ChosenEngine) -eq 'native') {
+            $askTx = $false
+            if (-not $wasTxRunning) { try { $askTx = [bool](Invoke-TxPlayAskCheck) } catch { try { Hide-PrebuildOverlay } catch { }; $askTx = $false } }
+            if ($askTx) { return }
+            Start-NativeGame; return
+        }
     }
     Save-Mode
     Save-StartVisPlayed
@@ -17685,6 +18991,7 @@ function Test-SixtyPlays {
     return [bool]((-not $card -or (Test-NativeSixtyCard $card)) -and (Get-SixtyOn))
 }
 function Show-SixtyCard {
+    try { Show-FullCard } catch { if ($ui.FullCard) { $ui.FullCard.Visibility = 'Collapsed' } }
     if (-not $ui.SixtyCard) { return }
     # (Nor where this PC cannot run Native: "choose Native" would send the player to a button that is shut.)
     if (-not $script:NativeScriptReady -or -not (Get-NativeExe $repo) -or ($script:Readings -and $script:Readings.NativeClosed)) { $ui.SixtyCard.Visibility = 'Collapsed'; return }
@@ -17724,6 +19031,12 @@ function Show-SixtyCard {
 # A click on it is one on the row in Settings.
 function Set-SixtyChoice([bool]$On) {
     if ($script:SixtySyncing -or $script:ReadOnlyMode) { return }
+    Switch-Sixty $On
+    Set-Status $(if ($script:FullSaid) { $script:FullSaid } else { $ui.SetStatus.Text })
+    Show-SixtyCard
+}
+function Switch-Sixty([bool]$On) {
+    $script:FullSaid = ''
     $item = if ($script:F1Model -and $script:F1Model.ItemsById.ContainsKey('fps60')) { $script:F1Model.ItemsById['fps60'] } else { $null }
     if (-not $item) {
         # (Before victory.exe has told of its rows.)
@@ -17732,10 +19045,95 @@ function Set-SixtyChoice([bool]$On) {
         $item = @{ Id = 'fps60'; Key = $spec.key; Label = $spec.label_fallback; Spec = $spec }
     }
     Invoke-F1SettingChange $item $(if ($On) { 'on' } else { 'off' })
-    Set-Status $ui.SetStatus.Text
-    Show-SixtyCard
 }
 
+# "Full resolution" as a card under it (launcher-native.ps1, Get-NativeFullSize). It is a line of launcher.ini and nothing else: Native is told of it
+# at the start (Start-NativeGame), and what the player has chosen in Settings and in F1 stays where it is for when it is off again.
+function Get-FullKind { try { return (Get-NativeFullKind (Read-LauncherIni $script:SettingsDir)) } catch { return '' } }
+# What of it counts at the next start: '' (off, or Classic), '1' or 'dlaa', which only an RTX has.
+function Get-FullPlays {
+    if ($script:Engine -ne 'native' -or -not $script:NativeScriptReady) { return '' }
+    $kind = Get-FullKind
+    if ($kind -eq 'dlaa' -and $script:Readings -and "$($script:Readings.GpuName)" -and -not (Test-NativeSixtyCard "$($script:Readings.GpuName)")) { return '1' }
+    return $kind
+}
+# (The screen is asked for only once this PC was read: the first time a compiler has to run for it.)
+function Get-FullSize($Menu, $Place) {
+    if (-not $script:Readings) { return $null }
+    $screen = Get-NativeGameScreen $Menu $Place
+    return (Get-NativeFullSize ([int]$screen.W) ([int]$screen.H))
+}
+function Save-FullKind([string]$Kind, [bool]$Sixty) {
+    $ini = Read-LauncherIni $script:SettingsDir
+    foreach ($k in $NativeFullKey, $NativeFullSixtyKey) { $ini.Remove($k) }
+    if ($Kind) { $ini[$NativeFullKey] = $Kind; if ($Sixty) { $ini[$NativeFullSixtyKey] = '1' } }
+    Write-LauncherIni $script:SettingsDir $ini
+}
+# "60 fps" was switched on after it, here or in F1. Returns what to say of that, '' where it was not on.
+function Stop-FullForSixty {
+    if ($script:ReadOnlyMode -or -not $script:NativeScriptReady -or -not (Get-FullKind)) { return '' }
+    Save-FullKind '' $false
+    return '60 fps is on, so Full resolution is off now.'
+}
+# A smaller picture or generated frames were chosen at the question on the Play page: that is the later choice, and would do nothing beside this one.
+function Stop-FullForAsk {
+    if ($script:ReadOnlyMode -or -not (Get-FullPlays)) { return }
+    Save-FullKind '' $false
+    $script:SetStamp = ''
+    Update-SettingsUi
+    Show-SixtyCard
+    Set-Status 'Full resolution is off: the picture is as you had it before.'
+}
+function Show-FullCard {
+    if (-not $ui.FullCard) { return }
+    if (-not $script:NativeScriptReady -or -not (Get-NativeExe $repo) -or ($script:Readings -and $script:Readings.NativeClosed)) { $ui.FullCard.Visibility = 'Collapsed'; return }
+    $native = $script:Engine -eq 'native'
+    $kind = Get-FullPlays
+    if ($kind -and (Test-SixtyPlays)) { $kind = ''; $said = Stop-FullForSixty; if ($said) { Set-Status $said } }
+    $script:FullSyncing = $true
+    try { $ui.FullOn.IsChecked = [bool]$kind; $ui.FullOff.IsChecked = -not $kind; $ui.FullDlaaChk.IsChecked = $kind -eq 'dlaa' } finally { $script:FullSyncing = $false }
+    $ui.FullBody.Visibility = if ($native) { 'Visible' } else { 'Collapsed' }
+    $ui.FullBody.IsEnabled = -not $script:ReadOnlyMode
+    $ui.FullAbout.Visibility = if ($kind -and $script:CompactPlayBar) { 'Collapsed' } else { 'Visible' }
+    $ui.FullDlaaChk.Visibility = if ($kind -and $script:Readings -and (Test-NativeSixtyCard "$($script:Readings.GpuName)")) { 'Visible' } else { 'Collapsed' }
+    $ui.FullFor.Text = if ($native) {
+        $menu = Read-VictorySettingsMap (Get-SettingsPath)
+        Get-NativeFullSaid (Get-FullSize $menu (Get-NativePlace $menu $repo)) (Get-NativeCardMB)
+    } else { 'Full resolution belongs to Native: choose Native above to have it.' }
+    $ui.FullCard.BorderBrush = $ui.RootBorder.Resources[$(if ($kind) { 'ModeEdge' } else { 'FieldEdge' })]
+    $ui.FullCard.Background = $ui.RootBorder.Resources[$(if ($kind) { 'ModeFace' } else { 'PanelInk' })]
+    foreach ($n in 'Off', 'On') { [Windows.Automation.AutomationProperties]::SetName($ui["Full$n"], "$($ui.FullTitle.Text): $($ui["Full${n}Text"].Text)") }
+    $ui.FullCard.Visibility = 'Visible'
+    # (What it holds is said beside the render scale and under PLAY.)
+    if ("$($script:FullShown)" -ne $kind) { $script:FullShown = $kind; Update-ModeVisuals }
+}
+# A click on it: '' off, '1' on, 'dlaa' on with DLAA. "60 fps" goes off for it, and comes back with the rest if it was on before.
+function Set-FullChoice([string]$Kind) {
+    if ($script:FullSyncing -or $script:ReadOnlyMode) { return }
+    try {
+        $was = Get-FullKind
+        if ($was -eq $Kind) { return }
+        $sixty = "$((Read-LauncherIni $script:SettingsDir)[$NativeFullSixtyKey])" -eq '1'
+        if (-not $Kind) {
+            Save-FullKind '' $false
+            if ($sixty) { Switch-Sixty $true }
+            $said = if ($sixty) { 'Full resolution is off, and 60 fps is on again.' } else { 'Full resolution is off: the picture is as you had it before.' }
+        } else {
+            $said = 'Full resolution is on.'
+            if (-not $was -and (Test-SixtyPlays)) {
+                Switch-Sixty $false
+                # (Native runs and has the file in its hands: F1's word would go before this at the next start.)
+                if (Test-SixtyPlays) { Show-SixtyCard; Set-Status 'Native is running, and its F1 menu holds 60 fps. Close the game and choose again.'; return }
+                $sixty = $true; $said = 'Full resolution is on, so 60 fps is off now.'
+            }
+            Save-FullKind $Kind $sixty
+        }
+    } catch { $said = Get-SaveFailureText $_ 'Not saved: ' }
+    $script:SetStamp = ''
+    Update-SettingsUi
+    Show-SixtyCard
+    Set-Status $said
+}
 # What of Native is not here, so that it cannot be chosen; nothing where it can. Its script may be there and damaged: then it says of nothing
 # else. A source tree in which it was never built is no player's folder: nothing is missing there.
 $script:EngineMissing = @()
@@ -17840,6 +19238,7 @@ function Update-EngineUi($Entries = $null) {
         # (A new player's values go with the engine.)
         if ($script:IsFreshVisualStart -and $script:Readings) { Show-Readings $script:Readings $null }
     }
+    try { Show-PlayTexturesAhead } catch { }
 }
 
 # While a game, its console window or work on the shaders holds the launcher neither engine can be chosen: the buttons look so, and it
@@ -17906,7 +19305,9 @@ function Set-EngineRowNote($Rec, $Item) {
     $note = if ($script:Engine -eq 'native') {
         $label = "$(@($Item.Choices | Where-Object { $_.Id -ieq $Item.CurrentId } | ForEach-Object { $_.Label })[0])"
         if ($null -eq $script:EngineTable) { $script:EngineTable = Read-NativeTable $repo }
-        Get-NativeRowNote $script:EngineTable ([string]$Item.Id) ([string]$Item.CurrentId) $label (Get-AskLanguage)
+        if ($Item.Id -in 'resolution', 'upscaler', 'upscaler_mode', 'frame_generation' -and (Get-FullPlays)) {
+            @{ Dim = $true; Why = (Get-LauncherText 'launcher.scale.full_row' '"Full resolution" on the Play page holds this now. What is chosen here counts again once that is off.' @() (Get-AskLanguage)) }
+        } else { Get-NativeRowNote $script:EngineTable ([string]$Item.Id) ([string]$Item.CurrentId) $label (Get-AskLanguage) }
     } else { @{ Dim = $false; Why = '' } }
     $Rec.EngineNote.Text = $note.Why
     $Rec.EngineNote.Visibility = if ($note.Why) { 'Visible' } else { 'Collapsed' }
@@ -18154,6 +19555,7 @@ function Start-NativeSavesAgain([switch]$Asked) {
     if ($script:EngineBusy -or $script:ReadOnlyMode -or $SelfTest) { return }
     $lang = Get-AskLanguage
     if (-not (Confirm-ClearLeftoverGameProcesses)) { return }
+    Stop-TexturesAheadForGame -WaitMs 3000 -KillOnTimeout
     if (-not $Asked -and [System.Windows.MessageBox]::Show($window, (Get-NativeText 'saves_again_ask' @() $lang), $script:LauncherTitle, 'YesNo', 'Question') -ne 'Yes') { return }
     $script:EngineBusy = $true
     Set-LaunchButtonsEnabled $false
@@ -18179,7 +19581,7 @@ function Show-NativePanel([string]$lang) {
     $ui.NatBar.Value = 0
     $ui.NatStep.Text = Get-NativeText 'step_check' @() $lang
     $ui.NatHow.Text = ''
-    foreach ($p in 'PrebuildChoicePanel', 'PrebuildPreparePanel', 'PrebuildProgressPanel') { $ui[$p].Visibility = 'Collapsed' }
+    foreach ($p in 'PrebuildChoicePanel', 'PrebuildPreparePanel', 'PrebuildProgressPanel', 'PrebuildTxAskPanel') { if ($ui[$p]) { $ui[$p].Visibility = 'Collapsed' } }
     $ui.PrebuildNativePanel.Visibility = 'Visible'
     # (Below the title bar: this takes many minutes, and over it the window's own buttons, Minimize too, were dead. Close asks first.)
     [Windows.Controls.Grid]::SetRow($ui.PrebuildOverlay, 1); [Windows.Controls.Grid]::SetRowSpan($ui.PrebuildOverlay, 2)
@@ -18212,6 +19614,7 @@ function Confirm-NativeFirst($Menu, $Place, [string]$GameDir, [string]$Exe = '')
 # PLAY with the second engine: what it needs is looked at first, then its folder, then its setup, then the game.
 function Start-NativeGame([switch]$SkipPrepare) {
     if ($script:EngineBusy) { return }
+    Stop-TexturesAheadForGame
     $lang = Get-AskLanguage
     $NativeLanguage = $lang   # (for what is asked for its words further in)
     Hide-EngineFail
@@ -18267,6 +19670,14 @@ function Start-NativeGame([switch]$SkipPrepare) {
         if ($natPro) { $natSize = $natPro.Size; $natScale = $natPro.Scale }
         $script:Nat.Play = @{ XIAOHU_NATIVE_CLASSIC_PLAY = (Get-NativePlayLine $script:Mode $(if ($natPro -and $natPro.Scale) { 'medium' } else { $script:RenderScale }) $r.CardMB $r.RamMB $r.Card $r.Model -Radeon $script:Nat.Radeon -Size $natSize -StartScale $natScale -Sharpen $natSharp -AllowSizeOnMode1:($useStartVis -or $natPro) -Rays:([bool]$natPro) -NoRays:($useStartVis -and (Test-StartNoRays $r.CardMB))) }
         if ($natPro) { $script:Nat.Play['XIAOHU_NATIVE_CLASSIC_PLAY'] = Add-ProRows $script:Nat.Play['XIAOHU_NATIVE_CLASSIC_PLAY'] $natPro }
+        # "Full resolution" goes before the mode, the settings and F1, which stay as they are. ("60 fps" switched on in F1 since is the later choice.)
+        $natFull = if (Test-SixtyPlays) { '' } else { Get-FullPlays }
+        if ($natFull) {
+            if ($natFull -eq 'dlaa' -and -not (Test-NativeSixtyCard "$($r.CardName)")) { $natFull = '1' }
+            $natFullScreen = Get-NativeGameScreen $script:Nat.Menu $script:Nat.Place
+            $natFullRows = Get-NativeFullRows (Get-NativeFullSize ([int]$natFullScreen.W) ([int]$natFullScreen.H)) $natFull
+            foreach ($k in $natFullRows.Keys) { $script:Nat.Play[$k] = $natFullRows[$k] }
+        }
         # What Native's program has to be told on a Radeon, for its setup and for the game. (Not rays and generated frames: it keeps both off
         # by itself there, and a word from here would lock their rows in its menu.)
         if ($r.RadeonBeta) {
@@ -18410,6 +19821,25 @@ function Start-NativeProgram([string]$What) {
         Set-NativeBuildMark $(if ($n.Gentle) { 'gentle' } else { 'running' })
     }
     try {
+        if ($What -eq 'run') {
+            foreach ($txKey in 'XIAOHU_NATIVE_TEXTURES_AHEAD', 'XIAOHU_NATIVE_TEXTURES_AHEAD_RPF', 'XIAOHU_NATIVE_ARCHIVES_ASKED') { $n.Play.Remove($txKey) }
+            if (Get-Command Test-TexturesAheadRunEnabled -ErrorAction SilentlyContinue) {
+                try {
+                    if (Test-TexturesAheadRunEnabled -SettingsDir $script:SettingsDir -Exe $n.Exe -Place $n.Place -GameDir $n.Game -Repo $repo -Menu $n.Menu) {
+                        $n.Play['XIAOHU_NATIVE_TEXTURES_AHEAD'] = '1'
+                    }
+                    if (Get-Command Get-TexturesAheadRunEnv -ErrorAction SilentlyContinue) {
+                        $txExtra = Get-TexturesAheadRunEnv -SettingsDir $script:SettingsDir -StoreOn ($n.Play['XIAOHU_NATIVE_TEXTURES_AHEAD'] -eq '1')
+                        foreach ($k in $txExtra.Keys) { $n.Play[$k] = [string]$txExtra[$k] }
+                    }
+                    # (K4 #6: with world tick on, clear cached state so returning after play #1 picks up the newly recorded asked-rpf.bin.)
+                    if ($script:TexturesAheadWorld -and $script:TxWorldOn) { $script:TxStateLine = $null; $script:TxStateMute = $false }
+                } catch {
+                    $n.Play.Remove('XIAOHU_NATIVE_TEXTURES_AHEAD')
+                    foreach ($txKey in 'XIAOHU_NATIVE_TEXTURES_AHEAD_RPF', 'XIAOHU_NATIVE_ARCHIVES_ASKED') { $n.Play.Remove($txKey) }
+                }
+            }
+        }
         $psi = New-NativeStart $n.Exe (Get-NativeArguments $What (Join-Path $n.Game 'game_scarlett_master.exe')) $n.Place $n.Game $n.Play $repo $n.Menu
         if ($n.Proc) { $n.Proc.Dispose() }
         $n.Phase = $What
@@ -18516,6 +19946,7 @@ $NativeTimer.Add_Tick({
 # window it plays on by itself. Either way it was no start that went wrong.
 $window.Add_Closing({
         param($from, $e)
+        Stop-TexturesAheadForGame -WaitMs 2000 -KillOnTimeout
         if (-not $script:Nat -or $script:Nat.Phase -notin 'setup', 'run') { return }
         if (-not $script:Nat.Seen -and -not $SelfTest) {
             if ([System.Windows.MessageBox]::Show($window, (Get-NativeText 'close_ask' @() (Get-AskLanguage)), $script:LauncherTitle, 'YesNo', 'Question') -ne 'Yes') { $e.Cancel = $true; return }
@@ -18546,7 +19977,10 @@ $window.Add_Activated({
         if ($ui.PageSettings.Visibility -eq 'Visible' -or $ui.PageController.Visibility -eq 'Visible') { Update-SettingsUi -IfChanged }
         elseif ($ui.PageMods.Visibility -eq 'Visible') { Update-ModsUi }
         elseif ($ui.PageTrophies.Visibility -eq 'Visible') { Update-TrophiesUi }
-        elseif ($ui.PageSystem.Visibility -eq 'Visible' -and $null -ne $script:AmdnrState) { Show-Amdnr }
+        elseif ($ui.PageSystem.Visibility -eq 'Visible') {
+            if ($null -ne $script:AmdnrState) { Show-Amdnr }
+            Show-TexturesAhead
+        }
         elseif ($ui.PagePlay.Visibility -eq 'Visible') { try { Show-SixtyCard } catch { } }   # (F1 has the same switch.)
     })
 $ui.Pages.Add_SizeChanged({ Update-Layout })
@@ -18582,6 +20016,35 @@ $ui.PlayRecPillBtn.Add_Click({ if ($script:Recommended) { Invoke-ModeClicked $sc
 $ui.PlayPrepareBtn.Add_Click({ Show-PrepareShadersDialog })
 $ui.PlayReportQuickBtn.Add_Click({ $ui.NavReport.IsChecked = $true; Show-Page 'Report'; Start-Report })
 $ui.SysRefreshBtn.Add_Click({ Start-Readings })
+$ui.TxSizeSlider.Add_ValueChanged({
+        param($s, $e)
+        if ($script:TxSliderSyncing) { return }
+        $stop = Get-TexturesAheadStopByIndex ([int][Math]::Round($e.NewValue))
+        Set-TexturesAheadChoice $stop.Mode $stop.SizeGB -DeferQuery
+    })
+$ui.TxSizeSlider.Add_PreviewKeyDown({
+        param($s, $e)
+        if (-not $s.IsEnabled) { return }
+        if ($e.Key -eq [Windows.Input.Key]::Home) { $s.Value = $s.Minimum; $e.Handled = $true }
+        elseif ($e.Key -eq [Windows.Input.Key]::End) { $s.Value = $s.Maximum; $e.Handled = $true }
+    })
+$ui.TxRecBtn.Add_Click({ Set-TexturesAheadRecommended })
+$ui.TxWorldChk.Add_Click({ if (-not $script:TxWorldSyncing) { Set-TexturesAheadWorld ([bool]$ui.TxWorldChk.IsChecked) } })
+$ui.TxWorldSizeCombo.Add_SelectionChanged({
+        if ($script:TxWorldSyncing) { return }
+        $selW = $ui.TxWorldSizeCombo.SelectedItem
+        if ($selW -and $selW.Tag) { Set-TexturesAheadWorld ([bool]$script:TxWorldOn) ([int]$selW.Tag) }
+    })
+$ui.TxStartBtn.Add_Click({ Start-TexturesAhead })
+$ui.TxConfirmYesBtn.Add_Click({ Start-TexturesAhead -Confirmed })
+$ui.TxConfirmNoBtn.Add_Click({ $script:TxConfirmKind = ''; Show-TexturesAhead })
+$ui.TxStopBtn.Add_Click({ Stop-TexturesAhead })
+$ui.TxDeleteBtn.Add_Click({ Invoke-DeleteTexturesAhead })
+$ui.PlayTxBtn.Add_Click({ Open-TexturesAheadCard })
+$ui.PlayTxPauseBtn.Add_Click({ Stop-TexturesAhead })
+$ui.TxAskPrepBtn.Add_Click({ Complete-TxPlayAsk 'prepare' })
+$ui.TxAskPlayBtn.Add_Click({ Complete-TxPlayAsk 'play' })
+$ui.TxAskCloseBtn.Add_Click({ Complete-TxPlayAsk 'close' })
 $ui.LinkLogs.Add_Click({ Open-Logs }); $ui.TileLogs.Add_Click({ Open-Logs })
 # Opens the shader / pipeline cache folder (XIAOHU_PIPELINE_CACHE_DIR, else the cache root the game uses).
 $ui.LinkCache.Add_Click({
@@ -18777,6 +20240,9 @@ $ui.CloseOnPlayChk.Add_Click({
     })
 $ui.SixtyOn.Add_Checked({ Set-SixtyChoice $true })
 $ui.SixtyOff.Add_Checked({ Set-SixtyChoice $false })
+$ui.FullOn.Add_Checked({ Set-FullChoice '1' })
+$ui.FullOff.Add_Checked({ Set-FullChoice '' })
+$ui.FullDlaaChk.Add_Click({ Set-FullChoice $(if ($ui.FullDlaaChk.IsChecked) { 'dlaa' } else { '1' }) })
 # As the row "Frame Generation" of Settings set to off.
 $ui.SixtyFgOffBtn.Add_Click({
         if ($script:ReadOnlyMode -or -not $script:F1Model -or -not $script:F1Model.ItemsById.ContainsKey('frame_generation')) { return }
@@ -19291,6 +20757,7 @@ $ui.SetReset.Add_Click({
         if ($answer -ne 'Yes' -or (& $running)) { return }
         try {
             $b = Reset-SettingsFile $p $data (Get-OldSettingsFile)
+            if ($script:NativeScriptReady -and (Get-FullKind)) { Save-FullKind '' $false }
             Reset-Ask
             Update-SettingsUi
             $kept = @(@($b.Settings) + @($b.Ini) | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFileName($_) }) -join ' and '
@@ -19427,7 +20894,7 @@ function Invoke-PadAction([string]$Press) {
     if (Invoke-PadPress $Press $(if ($asked) { $ui.PrebuildOverlay } else { $ui.RootBorder })) { return }
     if ($asked) {
         # As the Esc key: not while shaders are being built.
-        if ($Press -eq 'Back' -and $ui.PrebuildProgressPanel.Visibility -ne 'Visible' -and $ui.PrebuildNativePanel.Visibility -ne 'Visible') { Hide-PrebuildOverlay; [void]$ui.PlayBtn.Focus() }
+        if ($Press -eq 'Back' -and $ui.PrebuildProgressPanel.Visibility -ne 'Visible' -and $ui.PrebuildNativePanel.Visibility -ne 'Visible') { if ($ui.PrebuildTxAskPanel -and $ui.PrebuildTxAskPanel.Visibility -eq 'Visible') { Complete-TxPlayAsk 'close' } else { Hide-PrebuildOverlay }; [void]$ui.PlayBtn.Focus() }
         return
     }
     $open = @($PadNav | Where-Object { $ui[$_].Visibility -eq 'Visible' -and $ui[$_].IsEnabled })
@@ -19484,6 +20951,10 @@ $window.Add_PreviewKeyDown({
             }
             if ($ui.PrebuildPreparePanel -and $ui.PrebuildPreparePanel.Visibility -eq 'Visible') {
                 if ($e.Key -eq $K::Escape) { Hide-PrebuildOverlay; $e.Handled = $true; return }
+            }
+            if ($ui.PrebuildTxAskPanel -and $ui.PrebuildTxAskPanel.Visibility -eq 'Visible') {
+                if ($e.Key -eq $K::Escape) { Complete-TxPlayAsk 'close'; $e.Handled = $true; return }
+                if ($e.Key -eq $K::Enter -and (([Windows.Input.Keyboard]::Modifiers -band [Windows.Input.ModifierKeys]::Control) -ne 0)) { Complete-TxPlayAsk 'play'; $e.Handled = $true; return }
             }
             return
         }
@@ -19637,6 +21108,24 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
             & $check ($sixtyFor[0] -clike 'On this card it also turns ray tracing off*' -and $sixtyFor[1] -clike 'For GeForce RTX 20, 30, 40 and 50.*') "60 fps on the Play page: an older card hears that ray tracing goes off ($($sixtyFor -join ' '))"
             & $check (($sixtyF1 -join ' ') -clike 'True False Not for this card*') "60 fps on the Play page: what F1 kept is shown, and Classic promises it to no other card ($($sixtyF1 -join ' '))"
         } else { & $check $false "60 fps on the Play page: Native's folder of the test is outside of it ($sixtyAt)" }
+        # "Full resolution": a line of launcher.ini and no other file; it and "60 fps" shut each other out, and off brings that back.
+        $fullFile = [IO.File]::ReadAllText((Get-SettingsPath)); $fullIni = Read-LauncherIni $script:SettingsDir
+        $fullLine = { $i = Read-LauncherIni $script:SettingsDir; "$($i[$NativeFullKey])/$($i[$NativeFullSixtyKey])/$($ui.FullOn.IsChecked)/$($ui.SixtyOn.IsChecked)/$($ui.FullDlaaChk.Visibility)" }
+        $script:Readings.GpuName = 'NVIDIA GeForce RTX 4070'; Show-SixtyCard
+        $full = @(& $fullLine)
+        $ui.FullOn.IsChecked = $true; $full += & $fullLine
+        $fullHeld = @($ui.ScaleHeld.Visibility, ($ui.ScaleHeld.Text -like '*Full resolution*'), ($ui.PlaySummary.Text -like '*Full resolution (*'), ([IO.File]::ReadAllText((Get-SettingsPath)) -ceq $fullFile)) -join '/'
+        Set-FullChoice 'dlaa'; $full += & $fullLine
+        $ui.SixtyOn.IsChecked = $true; $full += & $fullLine; $fullSaid = $ui.StatusText.Text
+        $ui.FullOn.IsChecked = $true; $full += & $fullLine; $fullSaid += "|$($ui.StatusText.Text)"
+        $ui.FullOff.IsChecked = $true; $full += & $fullLine; $fullSaid += "|$($ui.StatusText.Text)"
+        $ui.SixtyOff.IsChecked = $true; $ui.FullOn.IsChecked = $true
+        $ui.EngineClassic.IsChecked = $true; $full += & $fullLine; $fullHeld += "/$($ui.FullBody.Visibility)/$($ui.FullFor.Text -like '*belongs to Native*')"
+        $ui.EngineNative.IsChecked = $true; $ui.FullOff.IsChecked = $true; $full += & $fullLine; $fullHeld += "/$($ui.ScaleHeld.Visibility)"
+        [IO.File]::WriteAllText((Get-SettingsPath), $fullFile); Write-LauncherIni $script:SettingsDir $fullIni; $script:Readings.GpuName = ''; $script:SetStamp = ''; Update-SettingsUi
+        & $check (($full -join ' ') -ceq '//False/False/Collapsed 1//True/False/Visible dlaa//True/False/Visible //False/True/Collapsed 1/1/True/False/Visible //False/True/Collapsed 1//False/False/Collapsed //False/False/Collapsed') "full resolution on the Play page: one click on, one off, never beside 60 fps, which comes back ($($full -join ' '))"
+        & $check ($fullHeld -ceq 'Visible/True/True/True/Collapsed/True/Collapsed') "full resolution on the Play page: it is said beside the render scale and under PLAY, changes no settings, and belongs to Native ($fullHeld)"
+        & $check ($fullSaid -ceq '60 fps is on, so Full resolution is off now.|Full resolution is on, so 60 fps is off now.|Full resolution is off, and 60 fps is on again.') "full resolution on the Play page: what the click did to the other one is said ($fullSaid)"
         $ui.EngineClassic.IsChecked = $true
         $a = "$(& $line)/$($script:Engine)/$($ui.PlayPrepareBtn.IsEnabled)"
         $w1 = @('PlayPrepareBtn', 'PreloadBtn', 'SetPreloadBtn' | ForEach-Object { "$($ui[$_].Content)|$($ui[$_].ToolTip)" }) -join ' / '
@@ -19873,6 +21362,8 @@ function Invoke-SelfTest {
         'RenderScaleBox', 'ScaleGrid', 'ScaleMedium', 'ScaleHigh', 'ScaleKept', 'ScaleHeld', 'ModeHint', 'FlipCoverChk', 'PipeLruCapChk', 'PipeLruCapReason',
         'PlaythroughBox', 'PlaythroughCombo', 'PlaythroughNameBtn', 'PlaythroughNewBtn', 'PlaythroughAsk', 'PlaythroughText', 'PlaythroughOkBtn', 'PlaythroughCancelBtn', 'PlaythroughNote',
         'PageSystem', 'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
+        'TexturesCard', 'TxDot', 'TxCap', 'TxPill', 'TxPillText', 'TxTitle', 'TxAbout', 'TxSliderBox', 'TxSizeNow', 'TxRecBtn', 'TxSizeSlider', 'TxMinLbl', 'TxRecMark', 'TxMaxLbl', 'TxCapHint', 'TxWorldBox', 'TxWorldChk', 'TxWorldSizeCombo', 'TxWorldSizeNote', 'TxWorldWarn', 'TxWorldListHint', 'TxChoiceHint', 'TxSpace', 'TxWarnBox', 'TxWarnText', 'TxConfirmBox', 'TxConfirmText', 'TxConfirmYesBtn', 'TxConfirmNoBtn', 'TxProgBox', 'TxProgBar', 'TxProgText', 'TxStartBtn', 'TxStopBtn', 'TxDeleteBtn',
+        'PlayTxBox', 'PlayTxBtn', 'PlayTxRunRow', 'PlayTxRunText', 'PlayTxPauseBtn', 'PlayTxSub', 'PlayTxReady', 'PrebuildTxAskPanel', 'TxAskCap', 'TxAskCloseBtn', 'TxAskTitle', 'TxAskBody', 'TxAskNoAgainChk', 'TxAskPlayBtn', 'TxAskPrepBtn',
         'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesEnginesBox', 'SavesEnginesText', 'SavesToNativeBtn', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
         'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
         'NavTrophies', 'PageTrophies', 'TrophiesHost', 'PageController', 'PadTitle', 'PadAbout', 'PadUnavailableBox', 'PadUnavailableText', 'PadSectionsHost', 'PadStatus',
@@ -19883,7 +21374,7 @@ function Invoke-SelfTest {
         'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunLimit', 'LastRunReportBtn', 'AskCard', 'AskTitle', 'AskText', 'AskBtn1', 'AskBtn2', 'AskBtn3', 'AskBtn4', 'AskQuietBtn', 'AskAgainBtn', 'WeakCpuCard', 'WeakCpuTitle', 'WeakCpuText', 'WeakCpuUseBtn', 'WeakCpuLaterBtn', 'CpuNote', 'CpuActions', 'CpuPresetBtn', 'RebarActions', 'RebarHowBtn', 'RebarHow', 'RebarSteps', 'RebarLinkBtn',
         'F1UnavailableBox', 'F1UnavailableText', 'F1RetryBtn', 'F1MirrorPanel', 'F1TabBar', 'F1SearchBox', 'F1SearchHint', 'F1SearchClear', 'F1SearchCount', 'F1SearchEmpty', 'F1PageAbout', 'F1SectionsHost', 'AdvancedExpander',
         'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'SetResetTitle', 'SetResetAbout', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
-        'SixtyCard', 'SixtyBody', 'SixtyOn', 'SixtyOff', 'SixtyFor', 'SixtyFgOffBtn', 'RailDrawer', 'AccentChoices', 'AccentName', 'AccentSaveHint', 'PlayAbout', 'ModeHeaderTitle', 'LinkLogs', 'LinkCache', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'Card6Actions', 'Card6ApplyBtn', 'NvHeapActions', 'NvHeapFixBtn', 'DlssNoticeCard', 'DlssNoticeText', 'DlssNoticeGetBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
+        'SixtyCard', 'SixtyBody', 'SixtyOn', 'SixtyOff', 'SixtyFor', 'SixtyFgOffBtn', 'FullCard', 'FullBody', 'FullOn', 'FullOff', 'FullDlaaChk', 'FullFor', 'RailDrawer', 'AccentChoices', 'AccentName', 'AccentSaveHint', 'PlayAbout', 'ModeHeaderTitle', 'LinkLogs', 'LinkCache', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'Card6Actions', 'Card6ApplyBtn', 'NvHeapActions', 'NvHeapFixBtn', 'DlssNoticeCard', 'DlssNoticeText', 'DlssNoticeGetBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
     $need += @($SysRows | ForEach-Object { "Val$($_.Id)" }) + @($Modes | ForEach-Object { "Mode$($_.Id)" }) + @($Presets | ForEach-Object { $_.Id })
     $missing = @($need | Where-Object { -not $ui.ContainsKey($_) })
     & $check ($missing.Count -eq 0) "all $($need.Count) named elements found$(if ($missing.Count) { ": missing $($missing -join ', ')" })"

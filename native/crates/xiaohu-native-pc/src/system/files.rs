@@ -120,7 +120,16 @@ pub(super) struct File {
     pub(super) time: u64,
     /// What mods have laid over it, if it is a pool of textures.
     laid: Option<&'static Laid>,
+    /// What [`super::prepared`] knows it by, which writes this too, once.
+    pub(super) sum: OnceLock<[u8; 16]>,
+    /// It is read past Windows' memory for files ([`Self::past_the_cache`]).
+    past: bool,
 }
+
+/// A piece of memory that begins and ends as a sector of the drive does. (No drive has larger ones.)
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct Whole([u8; 4096]);
 
 /// A handle of our own.
 struct Handle(HANDLE);
@@ -167,6 +176,57 @@ impl File {
             bytes: long(about.nFileSizeHigh, about.nFileSizeLow),
             time: long(about.ftLastWriteTime.dwHighDateTime, about.ftLastWriteTime.dwLowDateTime),
             laid: None,
+            sum: OnceLock::new(),
+            past: false,
+        })
+    }
+
+    /// The same file, of which Windows keeps nothing in memory from now on. For what is read once and is large: it would push out what is needed again. Only
+    /// [`Self::read_once`] can read it then. (If the drive does not let it be read so, it stays as it is.)
+    pub(super) fn past_the_cache(self) -> File {
+        let mut first = [Whole([0; 4096])];
+        let can = Self::opened(&self.path, FILE_FLAG_NO_BUFFERING).and_then(|one| {
+            // SAFETY: a structure of numbers and nothing.
+            let mut place: OVERLAPPED = unsafe { std::mem::zeroed() };
+            let mut n = 0;
+            // SAFETY: our own handle and room for as many bytes; the read has ended when Windows answers.
+            let read = unsafe { ReadFile(one.0, first.as_mut_ptr().cast(), 4096, &mut n, &mut place) } != 0;
+            if read { Ok(one) } else { Err(io::Error::last_os_error()) }
+        });
+        match can {
+            Ok(one) => File { past: true, free: Mutex::new(vec![one]), ..self },
+            Err(why) => {
+                tracing::info!(%why, "files: a file cannot be read past Windows' memory for files, so it is read as others are");
+                self
+            }
+        }
+    }
+
+    /// [`Self::read_once`] of such a file: the sectors around the bytes, into memory of this thread's.
+    fn by_sectors(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
+        /// What only one read in many needs goes again.
+        const KEEPS: usize = (2 << 20) / 4096;
+        thread_local! {
+            static ROOM: std::cell::RefCell<Vec<Whole>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        let before = (at % 4096) as usize;
+        let sectors = (before + out.len()).div_ceil(4096);
+        ROOM.with_borrow_mut(|room| {
+            if room.len() < sectors {
+                room.resize(sectors, Whole([0; 4096]));
+            }
+            // SAFETY: the sectors just made sure of, which are bytes.
+            let all = unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().cast::<u8>(), sectors * 4096) };
+            let n = self.some(at - before as u64, all)?;
+            let there = all[..n.min(sectors * 4096)].get(before..before + out.len()).ok_or(io::ErrorKind::UnexpectedEof)?;
+            out.copy_from_slice(there);
+            if room.len() > KEEPS {
+                *room = Vec::new();
+            }
+            Ok(())
         })
     }
 
@@ -260,6 +320,22 @@ impl File {
         Ok(())
     }
 
+    /// All of `out`, from the file's own byte `at` on, tried once: for what can be had elsewhere, too.
+    pub(super) fn read_once(&self, mut at: u64, mut out: &mut [u8]) -> io::Result<()> {
+        if self.past {
+            return self.by_sectors(at, out);
+        }
+        while !out.is_empty() {
+            let n = self.some(at, out)?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            out = &mut out[n..];
+            at += n as u64;
+        }
+        Ok(())
+    }
+
     /// `bytes` of them from `at` on as the drive has them, past what Windows keeps of the file in memory: a copy there that went bad stays bad however
     /// often it is read.
     pub(super) fn from_drive(&self, at: u64, bytes: usize) -> io::Result<Vec<u8>> {
@@ -295,7 +371,7 @@ impl File {
         const MOST: usize = 1 << 30;
         let free = || self.free.lock().unwrap_or_else(|e| e.into_inner());
         let one = free().pop();
-        let one = one.map_or_else(|| self.kept.as_ref().map_or_else(|| Self::opened(&self.path, 0), Self::same), Ok)?;
+        let one = one.map_or_else(|| self.kept.as_ref().map_or_else(|| Self::opened(&self.path, if self.past { FILE_FLAG_NO_BUFFERING } else { 0 }), Self::same), Ok)?;
         // SAFETY: a structure of numbers and nothing.
         let mut place: OVERLAPPED = unsafe { std::mem::zeroed() };
         place.Anonymous.Anonymous.Offset = at as u32;
@@ -381,17 +457,17 @@ const PART: u64 = 4096;
 
 /// One block of a packed file: where it lies, how many bytes that are, and what they are once unpacked: from which byte of the whole on, how many.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Block {
-    place: u64,
-    stored: u64,
-    first: u64,
-    bytes: u64,
-    packing: Option<Packing>,
+pub(super) struct Block {
+    pub(super) place: u64,
+    pub(super) stored: u64,
+    pub(super) first: u64,
+    pub(super) bytes: u64,
+    pub(super) packing: Option<Packing>,
 }
 
 impl Block {
     /// The one between two words of the table.
-    fn between(word: u64, next: u64) -> Block {
+    pub(super) fn between(word: u64, next: u64) -> Block {
         let place = |word: u64| (word & 0x3FF_FFFF) * STEP;
         let first = |word: u64| (word >> 30 & 0x3F_FFFF) * PART;
         let packing = match word >> 26 & 0xF {
@@ -495,7 +571,7 @@ impl GameFile {
             }
             while at < end {
                 let n = (end - at).min(PIECE);
-                reads.push(Read { from: Source::File(self.file, at), stored: n as u32, packing: Packing::None, to: to + (at - from) as usize, bytes: n as u32 });
+                reads.push(Read { from: Source::File(self.file, at), stored: n as u32, packing: Packing::None, to: to + (at - from) as usize, bytes: n as u32, kept: None });
                 at += n;
             }
             return Some(reads);
@@ -518,6 +594,7 @@ impl GameFile {
                 packing,
                 to: to + (at - from) as usize,
                 bytes: u32::try_from(n).ok()?,
+                kept: None,
             });
             at += n;
             i += 1;

@@ -8,3 +8,5 @@ crates/xiaohu-gpu/src/reflex/*.bin binary
 native/crates/xiaohu-native-pc/src/render/hold/**/*.bin binary
 # Pipelines runs usually draw with: a list of numbers.
 native/crates/xiaohu-native-pc/src/render/usual.bin binary
+# What the launcher prepares of the world for a new player: a list of numbers.
+scripts/world-starter.bin binary

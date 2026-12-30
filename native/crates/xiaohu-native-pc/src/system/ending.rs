@@ -432,6 +432,10 @@ fn cleans_up() {
     // (What the next start makes first. Written behind the threads that draw, and the process lets go of nothing.)
     crate::render::note_drawn_lately();
     crate::render::drawn_is_written(Duration::from_millis(1500), false);
+    // (Last, for nobody misses it.)
+    super::reads::ends(Duration::from_millis(500));
+    super::asked_archives::ends(Duration::from_millis(500));
+    super::archives::ends(Duration::from_millis(500));
 }
 
 /// The process ends at once. (In good order the drivers in it would clean up first: that takes seconds, is of no use to anybody, and may fail.)

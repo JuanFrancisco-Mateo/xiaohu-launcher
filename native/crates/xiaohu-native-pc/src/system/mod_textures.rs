@@ -215,12 +215,12 @@ fn opened(paths: &[PathBuf]) -> Vec<(String, Result<Texture, String>)> {
 
 // ---- A pool of the game's ----------------------------------------------------------------------------------------------------------------
 
-/// What has to be known of a pool to lay something over it.
-struct Pool {
+/// What has to be known of a pool to lay something over it, or to unpack what is in it.
+pub(super) struct Pool {
     /// The file: how long, and when it was written.
     bytes: u64,
     time: u64,
-    words: Vec<u64>,
+    pub(super) words: Vec<u64>,
     /// How many bytes it has unpacked.
     all: u64,
     /// Where in the file the list of its textures is.
@@ -234,7 +234,7 @@ struct Pool {
 type Left = (String, String);
 
 impl Pool {
-    fn of(file: &File) -> Result<Pool, String> {
+    pub(super) fn of(file: &File) -> Result<Pool, String> {
         // (Any number in it may be wrong: what the file does not have is not asked for.)
         let read = |at: u64, bytes: u64| {
             if at.checked_add(bytes).is_none_or(|end| end > file.bytes) {
@@ -270,7 +270,7 @@ impl Pool {
     }
 
     /// Where its textures begin, in order, and where the last one ends.
-    fn pages(&self) -> Vec<u64> {
+    pub(super) fn pages(&self) -> Vec<u64> {
         let mut pages: Vec<u64> = self.records.iter().map(page).chain([self.all / PAGE]).collect();
         pages.sort_unstable();
         pages
@@ -532,4 +532,4 @@ impl Plan {
 
 #[cfg(test)]
 #[path = "mod_textures_tests.rs"]
-mod tests;
+pub(super) mod tests;

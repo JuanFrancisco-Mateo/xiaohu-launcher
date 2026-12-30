@@ -430,6 +430,23 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
         look::studio::remember(state().as_mut().unwrap());
         look::studio::undo(state().as_mut().unwrap());
         assert_eq!(all(), before);
+        // Preset leaves RR and FG unchanged, flags them via ask_stay, keeps them on BACK, and turns them off on CONFIRM.
+        let fg = option("frame_generation");
+        let rr = extra::start("ray_reconstruction").unwrap();
+        let fg_2x = state().as_ref().unwrap().opts[fg].def.choices.iter().position(|c| c.text == "2x").unwrap();
+        let rr_on = extra::STARTS[rr].values.iter().position(|(v, _)| *v == "1").unwrap();
+        menu::change(state().as_mut().unwrap(), fg, Some(fg_2x));
+        extra::set(state().as_mut().unwrap(), rr, rr_on);
+        picture::apply_preset(state().as_mut().unwrap(), row, place("pro"));
+        assert_eq!(state().as_ref().unwrap().menu.look.ask_stay, Some((true, true)));
+        look::act_on(state().as_mut().unwrap(), menu::BACK);
+        assert_eq!(state().as_ref().unwrap().menu.look.ask_stay, None);
+        assert_eq!(picture::stays_on(state().as_ref().unwrap()), Some((true, true)));
+        picture::apply_preset(state().as_mut().unwrap(), row, place("pro"));
+        look::act_on(state().as_mut().unwrap(), menu::CONFIRM);
+        assert_eq!(state().as_ref().unwrap().menu.look.ask_stay, None);
+        assert_eq!(picture::stays_on(state().as_ref().unwrap()), None);
+        look::studio::undo(state().as_mut().unwrap());
     }
     let row = extra::start("vignette").unwrap();
     let before = extra::current(state().as_ref().unwrap(), row);

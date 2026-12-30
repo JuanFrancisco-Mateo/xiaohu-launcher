@@ -553,9 +553,12 @@ pub(crate) fn load(entry: &Entry) -> Result<(), Why> {
         here.beginning = Some(entry.id.clone());
         here.tell();
     }
+    // (One may be loaded while the game runs, at a start without mods. Does nothing if it was done.)
+    crate::system::file_reads::before_mods();
     let began = Instant::now();
     let loaded = library(&entry.path);
     mod_cost::loading(began.elapsed());
+    crate::system::file_reads::look_again();
     let mut here = here();
     here.beginning = None;
     match &loaded {

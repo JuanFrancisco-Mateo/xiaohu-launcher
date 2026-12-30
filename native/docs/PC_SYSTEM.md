@@ -450,6 +450,9 @@ never asked for.
   file is damaged (40 seconds over the picture): the engine may wait for what was in it for good, and only show black.
 - **A read into a texture** goes to the renderer's memory for it (`render::landing`), which hears when it is there (`render::landed`).
 
+`XIAOHU_NATIVE_PC_UNPACK_COST=1` (off): the line of the files says of pools, archives and others how much was unpacked, how long that took by the clock, and how much of it the threads really ran
+(`system/unpack_cost.rs`). Only the latter can be won by preparing.
+
 ### Mods that change textures
 
 `system/storage.rs`, only where mods are switched on. The game's program still asks for the console's storage service by the name `DStorageGetFactory`,
@@ -474,6 +477,50 @@ with blocks behind the file's own end, and `File::read` gives the records that a
 has to know: the threads read such a texture like any other, and the store below keeps packed blocks only, which are the pool's own. If something was
 replaced, `mods_are_in` hears it (`ours`), and no plugin gets a way in.
 
+### Textures prepared in advance
+
+`<cache>/textures-ahead` (`system/prepared.rs`), with `XIAOHU_NATIVE_TEXTURES_AHEAD=1` alone: blocks of the pools as they are once unpacked, streams and the
+console's packing alike, laid in by a command before the game is played. Parts of a gigabyte: `part-000.bin` has the pieces, `part-000.idx` their Ids, places,
+lengths and sums, written whole and put in place when the data is there. The Id is a sum over the file's plain name, size and time, the place, both lengths and
+the packing. `system/reads.rs` looks for a piece when the engine asks, before reads that lie one behind the other are joined; what is not there, or not right, is
+read from the pool and unpacked as ever. The index has 24 bytes for a piece and is looked through beside the start. What the game asks for is counted in
+`asked.bin`. `XIAOHU_NATIVE_TEXTURES_AHEAD_FILL=<GB>`: the game lays in what it unpacks, too (with its own count in `filled.bin`, separate from what was prepared ahead). `XIAOHU_NATIVE_TEXTURES_AHEAD_RPF=1` (off by itself) also keeps and serves read-only `g:\*.rpf` streams, with their own timing and slow-drive cutoff so textures stay on. The log's line `files:` ends with how many pieces were there, and
+what one of them costs against one that is unpacked; if they are slower by a quarter than others as long, and take over half a millisecond, they are not used
+until the next start. (So that there is something to compare with where all was prepared, one in eight is unpacked for a while: the line does not say 100 % then.)
+20 GB of the drive stay free, whoever writes. At the end of the game what was asked for is written down and what was laid in is sealed.
+
+`XIAOHU_NATIVE_TEXTURES_AHEAD_WHY=1` (off): the same line says which pieces were asked for and not there, by size, whether they are in a pack's pool, and names the first ones from 16 KiB on.
+`XIAOHU_NATIVE_TEXTURES_AHEAD_WHOLE=1` (off, read by the command): blocks under 16 KiB go in, too (more than half of what the game asks of the pools, hardly any of its bytes), and "everything" is laid in in
+the order of the game's files, so that a texture's blocks can be had with one read again. A folder prepared without it stays good: the command adds what is missing.
+
+**The command** is `xiaohu-native textures-ahead <the game's exe> --gb <number>` or `--everything`; `xiaohu-native-maker` does it (`system/textures_ahead.rs`), for it has the
+code that reads the game's files. It opens the pools as the game does, reads their tables and chooses blocks from 16 KiB on: first those the player's game has asked for, by how
+often (`asked.bin`); then the other levels of the same textures but the finest; then by a table. There a block's worth is that of its pool (the map and the ground 1, things 0.9, cars and
+people 0.7, interiors 0.4 ..), times its level (a texture's largest block 0.15, the next one 0.85, the others 1), times how much longer its packing takes to unpack than a stream does here,
+which is measured once. Everything is the same list to its end: 1,014,000 blocks, 139 GiB. The best GiB is laid in first and each GiB in the order of the pools, so one that was stopped has
+the best of it and neighbours stay neighbours. All threads but one unpack, one lays in and seals every five seconds.
+
+It runs at idle rank for the processor and for memory, and ends within a second when the file `stop` is put beside the parts, when the game's program runs (`xiaohu-native run` puts
+that file there itself and waits), when whoever started it is gone, and when only 20 GB of the drive would stay free. The next one goes on there. `plan.txt` says for which files of the
+game's it was (`data\ttdb` and `pack\*\data\ttdb`): when pools are added or partly changed it keeps what still fits and prepares only what is new, as long as no more than a tenth of what lies there is of no use any more; else it begins anew. Everything is refused on a hard disk. `--state` says what is there and what is missing, `--check` unpacks some pieces of every pool once more
+and compares them, `--delete` takes all of it away. It says what it does in lines of JSON (`{"ahead":"step", ..}`), and at its end what a texture costs from this drive as it is and prepared.
+
+### The archives' pieces
+
+With everything of the pools prepared most of what is unpacked while playing is left: the packed pieces of the `.rpf` archives (models, collision, the map). An archive begins with a list
+of what is in it, which is locked on the drive. The game unlocks it when it opens the archive, and looks into it for as long as it runs. With `XIAOHU_NATIVE_ARCHIVES_LIST=1` (off by itself)
+`system/archives.rs` notes where in the game's memory the threads that read have put each list, copies it from there some seconds later at low rank (through Windows, so a list that is gone
+is an error and not the end of the game), and writes down where each packed piece lies in the file and how many bytes it has stored and unpacked: `<cache>/textures-ahead/archives/lists.bin`.
+Not the list itself, no names of what is in it, nothing of how it is locked. The numbers are made by the function that reads the engine's words when it asks for a piece (`system/streams.rs`), so
+they are the ones it asks with. If the game unlocks a list elsewhere, it is found round the words the game asks with. What does not add up (the pieces of a thing are together as long as the thing,
+and lie in the file) is left out, and if that is more than one entry in a hundred, all of the list. Each list is written once; a file with another size or time gets another one. (What the game asks for is
+counted beside it: `XIAOHU_NATIVE_ARCHIVES_ASKED=1`, `system/asked_archives.rs`.) The log's line `archives:` has how many pieces there are, and how large.
+**The command prepares them, too**, with `--world <GiB>` beside `--gb` or `--everything` (never by itself): so much of the archives behind the textures, in the same store, and with the textures 250 GiB at the
+most. It takes what the game asked for while it was played (`archives/asked-rpf.bin`: of each thing how often, where it lies, and its pieces as the engine describes them when it asks, so
+these numbers are right by themselves), then what the archives say of themselves, if that was written down; of archives that are still the files they were, and whole things, their small pieces included. What the player's game has asked for goes first, by how often
+(`XIAOHU_NATIVE_ARCHIVES_ASKED=1`); then things of the same kind out of the same archives; then by kind: pieces of the map, models, the rest, plain files. Among equals the smaller ones. `plan.txt` says how much of the
+world was part of the choice; the next one without `--world` takes it out again. A piece that does not unpack (the list was wrong, or the file is damaged) is left out. `--check` compares some of every archive
+to the byte. While playing they are used with `XIAOHU_NATIVE_TEXTURES_AHEAD_RPF=1` (off by itself).
 ### Textures kept unpacked
 
 Unpacking a texture takes longer than reading it. `<cache>/dstorage/data.bin` and `index.bin` keep them as they are once unpacked, by file (name, size,
@@ -481,6 +528,8 @@ time), place and format; both files begin with a sum over the unpacking code, an
 before, so their folders are still good. Data goes first and the entry behind it, each with a sum: a run that ends in the middle costs at most what it
 was writing. Off unless the player gives it room (F1 > Memory > Unpacked textures on disk, or `XIAOHU_NATIVE_DSTORAGE_CACHE_GB`); while it is off, what
 lies there from before is deleted at the start.
+
+**Prepared textures and memory:** `XIAOHU_NATIVE_TEXTURES_AHEAD_PAST=1` (off): the prepared pieces are read past Windows' memory for files (`File::past_the_cache`), so that they push nothing out of it where memory is short.
 
 ## The window
 

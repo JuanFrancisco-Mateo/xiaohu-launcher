@@ -33,6 +33,7 @@ fn windows_changed() -> bool {
 
 /// Looks for one, before anything is read.
 pub(crate) fn look() {
+    _ = FIRST.set(first_bytes());
     let changed = windows_changed();
     CHANGED.store(changed, Relaxed);
     if changed {
@@ -60,6 +61,56 @@ pub(crate) fn look_again() {
 /// Whether a mod has put itself before the functions this library opens and reads files with. It means the game's files then, and may show longer ones.
 pub(crate) fn is_in_ours() -> bool {
     OWN.get().is_some_and(|own| is_another(own))
+}
+
+/// Where `NtReadFile` and `ReadFile` begin. (Noughts: nobody found them.)
+fn begins() -> [usize; 2] {
+    static AT: OnceLock<[usize; 2]> = OnceLock::new();
+    *AT.get_or_init(|| {
+        // SAFETY: plain questions about two libraries of Windows' that stay loaded.
+        unsafe {
+            let inner = GetProcAddress(GetModuleHandleW(w!("ntdll.dll")), c"NtReadFile".as_ptr().cast());
+            let outer = GetProcAddress(GetModuleHandleW(w!("kernelbase.dll")), c"ReadFile".as_ptr().cast());
+            [inner.map_or(0, |at| at as usize), outer.map_or(0, |at| at as usize)]
+        }
+    })
+}
+
+/// Whether somebody has written a jump over the beginning of `NtReadFile` or `ReadFile`: then what is read may be changed, though no address is another one. (Cheap: it is asked for each
+/// piece of an archive, so one who comes late is seen as well. A scanner for viruses may do the same. Then archives are unpacked as ever, and nothing else is different.)
+pub(crate) fn is_written_over() -> bool {
+    // SAFETY: the code of two functions of Windows', which can be read and stays where it is.
+    let first = |at: usize| (at != 0).then(|| unsafe { (at as *const [u8; 4]).read_volatile() });
+    let [inner, outer] = begins();
+    !are_own(first(inner), first(outer)) || has_another_address() || FIRST.get().is_some_and(|was| *was != first_bytes())
+}
+
+/// How the two functions by the name of `ReadFile` began when Native did, before there was any mod. (Ours calls the one of `kernel32.dll`, which goes on to the other. And there are more
+/// ways to write a jump than [`are_own`] knows.)
+static FIRST: OnceLock<[[u8; 8]; 2]> = OnceLock::new();
+
+fn first_bytes() -> [[u8; 8]; 2] {
+    static CALLED: OnceLock<usize> = OnceLock::new();
+    // SAFETY: a plain question about a library of Windows' that stays loaded.
+    let called = *CALLED.get_or_init(|| unsafe { GetProcAddress(GetModuleHandleW(w!("kernel32.dll")), c"ReadFile".as_ptr().cast()) }.map_or(0, |at| at as usize));
+    // SAFETY: the code of two functions of Windows', which can be read and stays where it is.
+    [called, begins()[1]].map(|at| if at == 0 { [0; 8] } else { unsafe { (at as *const [u8; 8]).read_volatile() } })
+}
+
+/// Whether one of the addresses these functions are called by is somebody else's by now: one who came behind the last [`look_again`] has written no jump, and is seen only here.
+fn has_another_address() -> bool {
+    static SLOT: OnceLock<usize> = OnceLock::new();
+    let slot = *SLOT.get_or_init(|| slot().map_or(0, |slot| slot as usize));
+    let inner = begins()[0];
+    // SAFETY: a place in the import table of a library of Windows' that stays loaded.
+    let windows = slot != 0 && inner != 0 && unsafe { (slot as *const usize).read_volatile() } != inner;
+    windows || is_in_ours()
+}
+
+/// How the two begin where nobody has a hand in them: the one with the number of what it asks Windows for, the other not with a jump.
+fn are_own(inner: Option<[u8; 4]>, outer: Option<[u8; 4]>) -> bool {
+    let is_jump = |first: [u8; 4]| matches!(first, [0xE9 | 0xEB, ..] | [0xFF, 0x25, ..] | [0x48, 0xFF, 0x25, _]);
+    inner == Some([0x4C, 0x8B, 0xD1, 0xB8]) && outer.is_some_and(|first| !is_jump(first))
 }
 
 /// Whether one of these places has another address by now.
@@ -144,6 +195,18 @@ pub(crate) fn slot() -> Option<*mut usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jump_over_windows_own_reads_is_seen() {
+        let (inner, outer) = (Some([0x4C, 0x8B, 0xD1, 0xB8]), Some([0x48, 0x89, 0x5C, 0x24]));
+        assert!(are_own(inner, outer));
+        for jump in [[0xE9, 1, 2, 3], [0xEB, 5, 0x90, 0x90], [0xFF, 0x25, 0, 0], [0x48, 0xFF, 0x25, 0]] {
+            assert!(!are_own(inner, Some(jump)) && !are_own(Some(jump), outer), "{jump:x?}");
+        }
+        assert!(!are_own(None, outer) && !are_own(inner, None));
+        // (On a PC with such a scanner it says yes.)
+        println!("on this PC somebody has written over them: {}", is_written_over());
+    }
 
     #[test]
     fn a_mod_in_our_own_reads_is_seen() {

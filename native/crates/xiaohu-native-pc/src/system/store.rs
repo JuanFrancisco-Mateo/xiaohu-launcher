@@ -132,7 +132,7 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// How both files begin.
-fn start() -> [u8; START] {
+pub(super) fn start() -> [u8; START] {
     let mut sum = blake3::Hasher::new();
     sum.update(&LAYOUT.to_le_bytes());
     for part in bcpack::IDENTITY {
@@ -146,7 +146,7 @@ fn start() -> [u8; START] {
     start
 }
 
-fn write_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> io::Result<()> {
+pub(super) fn write_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> io::Result<()> {
     while !bytes.is_empty() {
         match file.seek_write(bytes, at)? {
             0 => return Err(io::ErrorKind::WriteZero.into()),

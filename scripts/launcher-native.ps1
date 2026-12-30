@@ -40,6 +40,8 @@ $NativeRadeonKey = 'native_radeon'  # in launcher.ini, while the last start of N
 $NativeRunKey = 'native_run'        # and since when it runs, until it has ended
 $NativeStartVisKey = 'start_vis'    # in launcher.ini: '1' for a player who began with the values of Get-StartVisualPlan, 'offer' for one who took them
 $NativeBetterPicDismissKey = 'better_pic_dismissed' # in launcher.ini, '1' once the offer of them was closed
+$NativeFullKey = 'full_res'         # in launcher.ini: "Full resolution", '1' with the game's own smoothing of edges, 'dlaa' with NVIDIA's
+$NativeFullSixtyKey = 'full_res_sixty' # and '1' where "60 fps" was on before it
 $NativeStableSeconds = 60           # so long with its window up, and the start counts as a good one
 $NativeRestartSeconds = 25          # so long after its end it may be starting itself again
 $NativeWindowGapSeconds = 180       # so long its program may run on without the window it had: a question before the game, or its end
@@ -1175,6 +1177,95 @@ function Get-NativeSizeNote([string]$Mode, [bool]$Chosen, [string]$Kept, [string
     return @{ Key = 'size_smaller'; With = @($Screen.W, $Screen.H) }
 }
 
+# ---- "Full resolution" ------------------------------------------------------------------------------------------
+
+# One click on the Play page: every pixel of the screen is drawn, nothing is enlarged and no frame is made between two. It stands in launcher.ini
+# alone ($NativeFullKey), and Native is told of it at its start, in the variables that go before all the player has chosen in either menu. So no
+# file with choices is touched, and switched off everything is as it was. While it is on, F1 says of these rows that they are fixed from outside,
+# as it does of those "60 fps" holds. (The one thing beside Get-NativePlayLine that is said so: that line comes last of all, and would do nothing
+# for whoever has ever chosen a size.)
+function Get-NativeFullKind([hashtable]$Ini) {
+    $is = if ($Ini) { "$($Ini[$NativeFullKey])".Trim().ToLowerInvariant() } else { '' }
+    return $(if ($is -in '1', 'dlaa') { $is } else { '' })
+}
+# The sizes Native's row "Resolution" has (xiaohu-native-game, settings.rs): another one is no picture to it.
+$NativeSizes = '5120x2160', '5120x1440', '3840x2400', '3840x2160', '3840x1600', '3840x1200', '3840x1080', '3440x1440', '2880x1920', '2880x1800', '2560x1600', '2560x1440',
+    '2560x1080', '2160x1440', '1920x1200', '1920x1080', '1680x1050', '1664x936', '1600x1200', '1600x900', '1440x1080', '1440x900', '1280x960', '1280x800', '1280x720'
+# The picture for a screen of $W x $H: its own size, else the largest of its shape that fits, else the largest that fits. $null: the screen is not
+# known. Part: how much of each side is drawn; more than 4096 pixels a side the engine cannot light (scale.rs). Whole: every pixel of the screen.
+function Get-NativeFullSize([int]$W, [int]$H) {
+    if ($W -lt 1280 -or $H -lt 720) { return $null }
+    $best = $null; $most = [int64]0; $like = $false
+    foreach ($size in $NativeSizes) {
+        $x, $y = @($size -split 'x' | ForEach-Object { [int64]$_ })
+        if ($x -gt $W -or $y -gt $H) { continue }
+        $a = $x * $H; $b = $y * $W
+        $alike = [Math]::Max($a, $b) * 100 -le [Math]::Min($a, $b) * 103
+        if (($alike -and -not $like) -or ($alike -eq $like -and $x * $y -gt $most)) { $best = @{ Size = $size; X = $x; Y = $y }; $most = $x * $y; $like = $alike }
+    }
+    $part = [Math]::Min(1.0, [Math]::Floor(409600 / [Math]::Max($best.X, $best.Y)) / 100)
+    return @{
+        Size = $best.Size; Part = $part; DrawW = [int][Math]::Round($best.X * $part); DrawH = [int][Math]::Round($best.Y * $part)
+        Whole = $part -eq 1.0 -and $best.X -eq $W -and $best.Y -eq $H
+    }
+}
+# What Native is told for it. $Full: Get-NativeFullSize's; $null leaves the size as it is. (Without an upscaler the engine draws two thirds of each
+# side by itself, so all of it is said by name; it smooths the edges itself then. DLAA is DLSS that enlarges nothing.)
+function Get-NativeFullRows($Full, [string]$Kind) {
+    $part = if ($Full) { ([double]$Full.Part).ToString('0.##', [Globalization.CultureInfo]::InvariantCulture) } else { '1' }
+    $rows = @{
+        XIAOHU_NATIVE_UPSCALER         = $(if ($Kind -eq 'dlaa') { 'dlss' } else { 'off' })
+        XIAOHU_NATIVE_UPSCALER_SCALE   = $(if ($part -eq '1') { 'native' } else { $part })
+        XIAOHU_NATIVE_PC_SCALE         = $part
+        XIAOHU_NATIVE_FRAME_GENERATION = 'off'
+        XIAOHU_NATIVE_SUPERSAMPLING    = '0'
+    }
+    if ($Full) { $rows['XIAOHU_NATIVE_RESOLUTION'] = $Full.Size }
+    return $rows
+}
+# What the card says of it: the size, and what it may cost here. $CardMB: 0 where it is not known.
+# Measured: an RTX 5080 took 29 ms for a frame of 3.7 million pixels with its 16 GB full (4K with DLSS Quality, see above); all of 4K is 8.3 million.
+# 12 GB ran full at 3440x1440 with rays after half an hour (fits.rs). The other steps are reckoned from these two, nobody has measured them.
+function Get-NativeFullSaid($Full, [int64]$CardMB = 0) {
+    $say = @()
+    if ($Full) {
+        $say += if ($Full.Whole) { "On your screen it draws $($Full.DrawW) x $($Full.DrawH) pixels." }
+            elseif ($Full.Part -lt 1) { "The game draws 4096 pixels across at the most, so here it draws $($Full.DrawW) x $($Full.DrawH) and enlarges that." }
+            else { "The game has no picture of exactly your screen's size, so it draws $($Full.DrawW) x $($Full.DrawH) pixels." }
+        $pixels = [int64]$Full.DrawW * $Full.DrawH
+        if ($pixels -ge 7000000) { $say += 'At this size even a fast card may stay under 30 to 40 frames a second with ray tracing.' }
+        $needs = if ($pixels -ge 7000000) { 20480 } elseif ($pixels -ge 4500000) { 14500 } elseif ($pixels -ge 3500000) { 11200 } elseif ($pixels -ge 2000000) { 7500 } else { 0 }
+        if ($CardMB -gt 0 -and $CardMB -lt $needs) { $say += "Your card has $([int][Math]::Round($CardMB / 1024.0)) GB of memory: it may be full with this, and then the game stutters." }
+    }
+    return ((@($say) + 'Counts from the next start.') -join ' ')
+}
+# The screen the game opens on, in real pixels: the one chosen in F1 (row monitor) or in Settings, else the main one. Windows' names of them are
+# counted as Native counts them (system\screens.rs).
+$NativeScreenSizes = @{}
+function Get-NativeGameScreen($Menu, $Place) {
+    $said = @("$((Read-NativeKeptRows $Place).Menu['monitor'])".Trim('#', ' ')) + @(foreach ($k in 'XIAOHU_NATIVE_DISPLAY', 'XIAOHU_DISPLAY') { "$(if ($Menu) { $Menu[$k] })".Trim() })
+    $n = [int](@($said | Where-Object { $_ -match '^[1-9]\d?$' }) + 0)[0]
+    if ($n) {
+        if (-not $NativeScreenSizes.ContainsKey($n)) { $NativeScreenSizes[$n] = Get-NativeScreenNumber $n }
+        if ($NativeScreenSizes[$n]) { return $NativeScreenSizes[$n] }
+    }
+    return (Get-NativeScreen)
+}
+function Get-NativeScreenNumber([int]$Number) {
+    try {
+        if (-not ('XiaohuDisplay.Modes' -as [type])) {
+            Add-Type -Namespace XiaohuDisplay -Name Modes -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool EnumDisplaySettingsW(string device, int mode, byte[] to);' -ErrorAction Stop
+        }
+        $there = @(foreach ($i in 1..16) {
+                # DEVMODEW: its own size at 68, the width at 172 and the height at 176. (-1: the mode it is in.)
+                $mode = New-Object byte[] 220; $mode[68] = 220
+                if ([XiaohuDisplay.Modes]::EnumDisplaySettingsW("\\.\DISPLAY$i", -1, $mode)) { $wide = [BitConverter]::ToInt32($mode, 172); if ($wide -gt 0) { @{ W = $wide; H = [BitConverter]::ToInt32($mode, 176) } } }
+            })
+        if ($Number -le $there.Count) { return $there[$Number - 1] }
+    } catch { }
+    return $null
+}
+
 # What a new player who has chosen nothing begins with, by the card and the screen. Native: the card holds it, so Mode, NativeSize ('' or
 # '3840x2160'), NativeScale and NativeSharpen say what the card can draw. Classic is held by the processor nearly everywhere, and Series X costs
 # it 6 to 9 ms a frame where more pixels cost it nothing: it keeps its mode, and draws more pixels (Get-StartClassicScale).
@@ -1322,6 +1413,7 @@ function Test-FreshVisualStart([hashtable]$LauncherIni, [string]$SettingsPath = 
 # session the processor held back ($Held: what did). $null where there is nothing to offer.
 function Get-BetterPictureOffer([string]$CurrentMode, $Plan, [string]$Engine, [bool]$IsFresh, [hashtable]$LauncherIni, [hashtable]$Menu, $Place, [string]$GpuName = '', [string]$Language = '', [string]$Held = '') {
     if ($Engine -ne 'native' -or $Held -eq 'cpu' -or ($LauncherIni -and "$($LauncherIni['wish'])" -in 'fps', 'pro')) { return $null }
+    if (Get-NativeFullKind $LauncherIni) { return $null }   # (No picture is larger.)
     if ($IsFresh -or -not $Plan -or -not $Plan.CanUpgrade) { return $null }
     $ini = if ($LauncherIni) { $LauncherIni } else { @{} }
     if ("$($ini[$NativeBetterPicDismissKey])" -eq '1' -or "$($ini[$NativeStartVisKey])") { return $null }

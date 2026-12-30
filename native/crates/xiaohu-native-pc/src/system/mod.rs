@@ -3,6 +3,8 @@ mod absent;
 mod access_keys;
 mod aim;
 mod alone;
+mod archives;
+mod asked_archives;
 pub mod census;
 mod classic;
 pub(crate) mod comfort;
@@ -20,6 +22,7 @@ pub(crate) mod mod_textures;
 mod movies;
 mod network;
 pub(crate) mod pieces;
+mod prepared;
 pub mod program;
 pub(crate) mod ram;
 mod reads;
@@ -32,11 +35,13 @@ mod store;
 mod streamed;
 mod streams;
 mod tasks;
+mod textures_ahead;
 mod threads;
 mod title;
 #[cfg(xiaohu_native_profile_train)]
 mod training;
 pub(crate) mod trim;
+mod unpack_cost;
 mod user;
 pub(crate) mod window;
 
@@ -58,6 +63,7 @@ pub use movies::libraries;
 pub(crate) use xiaohu_native_core::patience::Patience;
 pub(crate) use saves::{free_on_disk, roomy, settle as saves_settle};
 pub(crate) use skip::skip_films;
+pub use textures_ahead::run as textures_ahead;
 pub(crate) use title::by_a_name_that_fits;
 pub(crate) use threads::{ThreadIsFor, hold_render_threads, somebody_waits, thread_is_for};
 pub use window::Messages;
@@ -70,6 +76,12 @@ pub struct Game {
     pub temporary: PathBuf,
     /// Where textures are kept as they are once unpacked, and how many bytes of them; nothing: they are unpacked each time.
     pub unpacked: Option<(PathBuf, u64)>,
+    /// Where textures lie that were prepared in advance (`prepared.rs`), and up to how many bytes the game lays in there itself; nothing: they are not used.
+    pub prepared: Option<(PathBuf, u64)>,
+    /// The same folder, if the game is to write down there which packed pieces its archives have (`archives.rs`); nothing: it does not.
+    pub lists: Option<PathBuf>,
+    /// The same folder, if the game is to note which `.rpf` archive entries it asks for (`asked_archives.rs`, off by default).
+    pub asked_archives: Option<PathBuf>,
     /// The folders for its saves and for what else it keeps, and how much the latter may hold.
     pub saves: PathBuf,
     pub storage: PathBuf,
@@ -120,6 +132,9 @@ fn game() -> &'static Game {
             folder: folder.join("game"),
             temporary: folder.join("temporary"),
             unpacked: None,
+            prepared: None,
+            lists: None,
+            asked_archives: None,
             saves: folder.join("saves"),
             storage: folder.join("storage"),
             storage_bytes: 1000,
@@ -193,6 +208,15 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
         store.inspect_err(|why| tracing::warn!("files: textures are unpacked each time, for {} cannot be used: {why}", folder.display())).ok()
     });
     reads::install(reading_threads(), store)?;
+    if let Some((folder, fills)) = game.prepared.clone().filter(|_| !file_reads::changed()) {
+        reads::uses_prepared(folder, fills);
+    }
+    if let Some(folder) = game.lists.as_ref().filter(|_| !file_reads::changed()) {
+        archives::begins(folder);
+    }
+    if let Some(folder) = game.asked_archives.as_ref().filter(|_| !file_reads::changed()) {
+        asked_archives::begins(folder);
+    }
     let _ = SAYS.set(game.says);
     window::tell(game.messages);
     ending::stops(game.stop);

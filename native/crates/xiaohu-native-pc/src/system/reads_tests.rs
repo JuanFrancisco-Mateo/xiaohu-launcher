@@ -1,8 +1,12 @@
 use super::super::files::tests::{Folder, bytes, stream, threads, went_bad};
 use super::*;
+use std::fs::OpenOptions;
+
+#[path = "reads_more_tests.rs"]
+mod more;
 
 fn read_from(from: Source, stored: usize, packing: Packing, out: &mut [u8]) -> Read {
-    Read { from, stored: stored as u32, packing, to: out.as_mut_ptr() as usize, bytes: out.len() as u32 }
+    Read { from, stored: stored as u32, packing, to: out.as_mut_ptr() as usize, bytes: out.len() as u32, kept: None }
 }
 
 /// What is urgent goes first, and nothing waits for ever.
@@ -359,4 +363,102 @@ fn many_threads_ask_at_once() {
             });
         }
     });
+}
+
+/// What was prepared comes as unpacking gives it, to the byte: one by one, with one read for several, for many threads at once, where one has gone bad, and where the
+/// whole of it can no longer be read. The game's own file is there for all of that.
+#[test]
+fn what_was_prepared_is_what_unpacking_gives() {
+    use super::super::prepared::Writer;
+
+    let folder = Folder::new("prepared-reads");
+    let whole: Vec<Vec<u8>> = (0..8).map(|i| bytes(20_000 + i * 700, i as u32 + 40)).collect();
+    let (mut all, mut places) = (bytes(512, 3), Vec::new());
+    for says in &whole {
+        let packed = stream(says);
+        places.push((all.len() as u64, packed.len()));
+        all.extend(packed);
+        all.resize(all.len().next_multiple_of(256), 0);
+    }
+    let file = folder.file("a.ttpf", &all).file();
+    let kept = folder.0.join("kept");
+    // (Each has more room than its stream has bytes: the rest is nought, whoever brings it.)
+    let room = |i: usize| vec![1; whole[i].len() + 300];
+    let read = |i: usize, out: &mut [u8]| read_from(Source::File(file, places[i].0), places[i].1, Packing::Stream, out);
+    {
+        let mut to = Writer::open(&kept).unwrap();
+        for (i, says) in whole.iter().enumerate() {
+            let read = read(i, &mut room(i));
+            let id = super::super::prepared::id(file, places[i].0, read.stored, read.bytes, read.packing).unwrap();
+            assert!(to.lay(id, says).unwrap());
+        }
+        to.seal().unwrap();
+    }
+    let start = || {
+        let ours = Reads::new(1, None);
+        let prepared = Prepared::new(kept.clone(), 0);
+        drop(prepared.begin());
+        assert!(ours.prepared.set(prepared).is_ok());
+        ours
+    };
+    // Reads all of them, says how many came from what was prepared.
+    let run = |ours: &Reads, together: bool| {
+        let left = Arc::new(Left::default());
+        left.add(whole.len());
+        let mut out: Vec<Vec<u8>> = (0..whole.len()).map(room).collect();
+        let reads = out.iter_mut().enumerate().map(|(i, out)| {
+            let read = read(i, out);
+            Underway::new(Read { kept: ours.prepared.get().and_then(|prepared| prepared.look(&read)), ..read }, left.clone())
+        });
+        let reads: Vec<Underway> = reads.collect();
+        let kept = reads.iter().filter(|one| one.read.kept.is_some()).count();
+        if together {
+            // As the threads take them: all that lie one behind the other.
+            let mut lanes = Lanes::default();
+            lanes.add(SOON, reads.into_iter());
+            while let Some((lane, first)) = lanes.take() {
+                let behind = lanes.behind(lane, &first.read);
+                assert!(kept < whole.len() || behind.len() == whole.len() - 1, "{}", behind.len());
+                ours.finish_all(first, behind, &mut Room::default());
+            }
+        } else {
+            reads.into_iter().for_each(|one| ours.finish(one, None, &mut Room::default()));
+        }
+        assert!(left.none() && left.failed.load(SeqCst) == 0);
+        for (i, (out, says)) in out.iter().zip(&whole).enumerate() {
+            assert!(out[..says.len()] == says[..] && out[says.len()..].iter().all(|&byte| byte == 0), "{i}, {together}");
+        }
+        kept
+    };
+    let ours = start();
+    assert_eq!([run(&ours, false), run(&ours, true)], [8, 8]);
+    assert_eq!(ours.counts.kept.load(Relaxed), 16);
+    std::thread::scope(|s| {
+        for t in 0..6 {
+            let (ours, run) = (&ours, &run);
+            s.spawn(move || (0..40).for_each(|n| assert_eq!(run(ours, (n + t) % 2 == 0), 8)));
+        }
+    });
+    assert_eq!(ours.counts.kept.load(Relaxed), 16 + 6 * 40 * 8);
+    drop(ours);
+    // One that is not what it was is unpacked, whichever way it comes, and is not asked for again.
+    let data = kept.join("part-000.bin");
+    let good = std::fs::read(&data).unwrap();
+    let mut bad = good.clone();
+    bad[64 + whole[0].len().next_multiple_of(64) + 900] ^= 0x40;
+    std::fs::write(&data, &bad).unwrap();
+    for together in [true, false] {
+        let ours = start();
+        assert_eq!([run(&ours, together), run(&ours, true), run(&ours, false)], [8, 7, 7]);
+        assert_eq!(ours.counts.kept.load(Relaxed), 21);
+    }
+    // The data became shorter while the game runs: all is unpacked.
+    std::fs::write(&data, &good).unwrap();
+    for together in [true, false] {
+        let ours = start();
+        OpenOptions::new().write(true).open(&data).unwrap().set_len(64).unwrap();
+        run(&ours, together);
+        assert_eq!((run(&ours, together), ours.counts.kept.load(Relaxed)), (0, 0));
+        std::fs::write(&data, &good).unwrap();
+    }
 }

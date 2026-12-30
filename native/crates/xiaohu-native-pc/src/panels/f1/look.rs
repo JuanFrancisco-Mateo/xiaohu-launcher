@@ -37,6 +37,8 @@ pub(super) struct Place {
     row: Vec<usize>,
     /// Asking whether to reset the tab's options to their defaults.
     ask_reset: bool,
+    /// After a preset is applied: `(ray_reconstruction, frame_generation)` that stayed on, offering one click to turn off.
+    pub(super) ask_stay: Option<(bool, bool)>,
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     pub(super) choosing: Option<usize>,
@@ -1124,7 +1126,7 @@ pub(super) fn searching(s: &State) -> bool {
 /// it; while open, letters, digits and spaces type, Backspace takes one back and Esc
 /// closes it. Whether the menu is to be painted again.
 pub(super) fn search_input(s: &mut State, pressed: &[u8]) -> bool {
-    if s.menu.look.choosing.is_some() || s.menu.look.ask_reset || super::tools::list_open() {
+    if s.menu.look.choosing.is_some() || s.menu.look.ask_reset || s.menu.look.ask_stay.is_some() || super::tools::list_open() {
         return false;
     }
     let Some(mut words) = s.menu.look.search.clone() else {
@@ -1197,7 +1199,7 @@ pub(super) fn typed(s: &mut State, text: &str) -> bool {
     if studio::types(s) {
         return studio::typed(s, text);
     }
-    if s.menu.look.choosing.is_some() || s.menu.look.ask_reset || super::tools::list_open() {
+    if s.menu.look.choosing.is_some() || s.menu.look.ask_reset || s.menu.look.ask_stay.is_some() || super::tools::list_open() {
         return false;
     }
     let Some(mut words) = s.menu.look.search.clone() else { return false };
@@ -1921,7 +1923,7 @@ pub(super) fn mouse(s: &mut State) -> bool {
         return true;
     }
     if notches != 0 {
-        if s.menu.look.choosing.is_some() || s.menu.look.ask_reset {
+        if s.menu.look.choosing.is_some() || s.menu.look.ask_reset || s.menu.look.ask_stay.is_some() {
             // A value list or the question: the wheel steps through it.
             let act = if notches > 0 { UP } else { DOWN };
             for _ in 0..notches.unsigned_abs().min(8) {
@@ -2023,7 +2025,7 @@ fn hover(s: &mut State, point: Option<(u32, u32)>) -> bool {
         return changed;
     }
     s.menu.look.last_cursor = point;
-    if s.menu.look.choosing.is_some() || s.menu.look.ask_reset {
+    if s.menu.look.choosing.is_some() || s.menu.look.ask_reset || s.menu.look.ask_stay.is_some() {
         return changed;
     }
     // A restart's "press again" stands only where it was said: a new focus drops it.
@@ -2326,7 +2328,7 @@ fn client_to_output((cx, cy): (i32, i32), (cw, ch): (i32, i32), (width, height):
 pub(super) fn act_on(s: &mut State, act: u32) {
     if studio::active(s){studio::act(s,act);return}
     if act==RESET_ALL && s.menu.look.pad && s.menu.look.tab==0 && s.menu.look.bar.is_none() &&
-        !s.menu.look.ask_reset && !super::tools::list_open() && s.menu.look.choosing.is_none(){
+        !s.menu.look.ask_reset && s.menu.look.ask_stay.is_none() && !super::tools::list_open() && s.menu.look.choosing.is_none(){
         studio::launch(s,false);
         return
     }
@@ -2384,6 +2386,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             s.menu.look.ask_reset = false;
         } else if act & BACK != 0 {
             s.menu.look.ask_reset = false;
+        }
+        return;
+    }
+    // After a preset: Ray Reconstruction and/or frame generation stayed on. Nothing changes unless confirmed.
+    if let Some((rr, fg)) = s.menu.look.ask_stay {
+        if act & CONFIRM != 0 {
+            super::picture::turn_off_stay(s, rr, fg);
+            s.menu.look.ask_stay = None;
+        } else if act & BACK != 0 {
+            s.menu.look.ask_stay = None;
         }
         return;
     }
@@ -2709,6 +2721,7 @@ struct View {
     /// The pad is a PlayStation one: its buttons' names (Cross, Circle, L1...) are shown.
     playstation: bool,
     ask_reset: bool,
+    ask_stay: Option<(bool, bool)>,
     /// The tab under the mouse (lit).
     hover_tab: Option<usize>,
     /// The list's first row (`dmenu::MenuView::top`).
@@ -2741,6 +2754,12 @@ struct Words {
     reset_text: String,
     yes: String,
     no: String,
+    stay_title: String,
+    stay_rr: String,
+    stay_fg: String,
+    stay_both: String,
+    stay_off: String,
+    stay_keep: String,
 }
 
 /// The menu's layout: `middle`, `left` or `right` (the menu's file, else
@@ -3568,6 +3587,7 @@ fn view(s: &State) -> View {
         pad: s.menu.look.pad,
         playstation: s.menu.look.pad && crate::panels::f1::base::modules::gameinput::playstation_pad_present(),
         ask_reset: s.menu.look.ask_reset,
+        ask_stay: s.menu.look.ask_stay,
         see: menu::see(s),
         dock: matches!(menu_layout(s).as_str(), "left" | "right"),
         dock_right: menu_layout(s) == "right",
@@ -3584,6 +3604,12 @@ fn view(s: &State) -> View {
             reset_text: t("look.reset.text").to_owned(),
             yes: upper(t("look.reset.yes"), chinese),
             no: upper(t("look.reset.no"), chinese),
+            stay_title: upper(t("look.preset.stay.title"), chinese),
+            stay_rr: t("look.preset.stay.rr").to_owned(),
+            stay_fg: t("look.preset.stay.fg").to_owned(),
+            stay_both: t("look.preset.stay.both").to_owned(),
+            stay_off: upper(t("look.preset.stay.off"), chinese),
+            stay_keep: upper(t("look.preset.stay.keep"), chinese),
         },
     };
     // IMPORT SAVE's or AUTO-DETECT's list in place of the tab's rows (Xiaohu Native's lists).
@@ -3932,12 +3958,26 @@ fn xiaohu_native_view(v: &View) -> dmenu::MenuView {
         notes,
         note: v.foot_note.clone().unwrap_or_default(),
         build: crate::panels::f1::base::gpu::build_name().to_owned(),
-        question: v.ask_reset.then(|| dmenu::Question {
-            title: v.words.reset_title.clone(),
-            text: v.words.reset_text.clone(),
-            yes: format!("{}  {}", keys[3], v.words.yes),
-            no: format!("{}  {}", keys[4], v.words.no),
-        }),
+        question: if v.ask_reset {
+            Some(dmenu::Question {
+                title: v.words.reset_title.clone(),
+                text: v.words.reset_text.clone(),
+                yes: format!("{}  {}", keys[3], v.words.yes),
+                no: format!("{}  {}", keys[4], v.words.no),
+            })
+        } else {
+            v.ask_stay.map(|(rr, fg)| dmenu::Question {
+                title: v.words.stay_title.clone(),
+                text: match (rr, fg) {
+                    (true, true) => v.words.stay_both.clone(),
+                    (true, false) => v.words.stay_rr.clone(),
+                    (false, true) => v.words.stay_fg.clone(),
+                    (false, false) => String::new(),
+                },
+                yes: format!("{}  {}", keys[3], v.words.stay_off),
+                no: format!("{}  {}", keys[4], v.words.stay_keep),
+            })
+        },
         see: v.see,
         text: v.text,
         quick: v.quick,

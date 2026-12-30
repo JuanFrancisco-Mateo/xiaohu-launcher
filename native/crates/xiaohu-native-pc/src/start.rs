@@ -104,6 +104,13 @@ fn variable(name: &str) -> Option<String> {
 /// The folder for unpacked textures, in that for what can be made again.
 const UNPACKED: &str = "dstorage";
 
+/// The one for textures prepared in advance (`system::prepared`), and how many bytes of them the game lays in itself by what was said in GiB.
+const PREPARED: &str = "textures-ahead";
+
+fn fills(said: Option<&str>) -> u64 {
+    said.and_then(|text| text.trim().parse::<u64>().ok()).map_or(0, |gigabytes| gigabytes.min(256) << 30)
+}
+
 /// The files with unpacked textures go. (Only those two, by their names: `system::store`.)
 fn room_back(folder: &std::path::Path) {
     for file in ["data.bin", "index.bin"].map(|name| folder.join(name)) {
@@ -126,11 +133,24 @@ fn game(at: &Folders) -> Result<Game, String> {
     if gigabytes == 0 {
         room_back(&at.cache.cache_dir.join(UNPACKED));
     }
+    // (What was prepared is only used where somebody asks for it, and never deleted here: it took a while.)
+    let ahead = xiaohu_native_core::switch::on("XIAOHU_NATIVE_TEXTURES_AHEAD");
+    let ahead = if ahead { at.made(PREPARED).inspect_err(|why| tracing::warn!("files: no prepared textures are used: {why}")).ok() } else { None };
+    let ahead = ahead.map(|folder| (folder, fills(variable("XIAOHU_NATIVE_TEXTURES_AHEAD_FILL").as_deref())));
+    let asked_archives = xiaohu_native_core::switch::on("XIAOHU_NATIVE_ARCHIVES_ASKED")
+        .then(|| at.made(PREPARED).inspect_err(|why| tracing::warn!("archives asked: not recorded: {why}")).ok())
+        .flatten();
+    // (Which pieces the archives have, for the command that prepares them: the running game writes that down.)
+    let lists = xiaohu_native_core::switch::on("XIAOHU_NATIVE_ARCHIVES_LIST").then(|| at.made(PREPARED));
+    let lists = lists.and_then(|made| made.inspect_err(|why| tracing::warn!("archives: their pieces are not written down: {why}")).ok());
     Ok(Game {
         id: title::ID,
         folder: at.game.clone(),
         temporary: at.kept("temp")?,
         unpacked: if gigabytes == 0 { None } else { Some((at.made(UNPACKED)?, gigabytes.saturating_mul(1 << 30))) },
+        prepared: ahead,
+        lists,
+        asked_archives,
         saves: at.kept("saves")?,
         storage: system::by_a_name_that_fits(at.kept("storage")?),
         storage_bytes: title::STORAGE_BYTES,
@@ -342,6 +362,11 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(left, ["other.bin"]);
+    }
+
+    #[test]
+    fn the_game_lays_textures_in_only_where_a_number_says_so() {
+        assert_eq!([None, Some(""), Some("ten"), Some("-1"), Some("0"), Some(" 30 "), Some("99999")].map(fills), [0, 0, 0, 0, 0, 30 << 30, 256 << 30]);
     }
 
     #[test]

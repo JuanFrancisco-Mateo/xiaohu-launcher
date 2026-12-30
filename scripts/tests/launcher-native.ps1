@@ -1195,6 +1195,36 @@ public static class XiaohuCloudTest {
     $null = Restore-NativeBackupFile $nMenu ($utf8.GetBytes($seedNMenu)) $true $nc.Place
     Test-That (([IO.File]::ReadAllText($nIni) -ceq $seedNIni) -and ([IO.File]::ReadAllText($nMenu) -ceq $seedNMenu)) 'Restore-NativeBackupFile restores Native settings.ini and menu_style.ini byte for byte'
 
+    # ---- "Full resolution": all of the screen's pixels ----
+    $fullSizes = @(foreach ($s in @(3440, 1440), @(2560, 1440), @(3840, 2160), @(1920, 1080), @(5120, 1440), @(5120, 2880), @(3072, 1920), @(1366, 768), @(1024, 600), @(0, 0)) {
+            $f = Get-NativeFullSize $s[0] $s[1]; if ($f) { "$($f.Size):$($f.DrawW)x$($f.DrawH):$([int]$f.Whole)" } else { '-' } }) -join ' '
+    Test-That ($fullSizes -ceq '3440x1440:3440x1440:1 2560x1440:2560x1440:1 3840x2160:3840x2160:1 1920x1080:1920x1080:1 5120x1440:4096x1152:0 3840x2160:3840x2160:0 2880x1800:2880x1800:0 1280x720:1280x720:0 - -') "full resolution: the screen's own size, or the largest of its shape ($fullSizes)"
+    $settingsRs = Join-Path $tree 'native\crates\xiaohu-native-game\src\settings.rs'
+    if ([IO.File]::Exists($settingsRs)) {
+        $rsRow = [regex]::Match([IO.File]::ReadAllText($settingsRs), '(?s)key: "resolution",.*?choices: &\[(.*?)\n        \],').Groups[1].Value
+        $rsSizes = @([regex]::Matches($rsRow, 'c\("(\d+x\d+)"') | ForEach-Object { $_.Groups[1].Value }) -join ' '
+        Test-That ($rsSizes -and $rsSizes -ceq ($NativeSizes -join ' ')) "full resolution: the launcher knows every size of Native's row and no other ($rsSizes)"
+    }
+    $rowsOf = { param($Rows) (@($Rows.Keys | Sort-Object | ForEach-Object { "$($_.Substring(14))=$($Rows[$_])" }) -join ' ') }
+    $fullRows = @((& $rowsOf (Get-NativeFullRows (Get-NativeFullSize 3440 1440) '1')), (& $rowsOf (Get-NativeFullRows (Get-NativeFullSize 5120 1440) 'dlaa')), (& $rowsOf (Get-NativeFullRows $null '1')))
+    Test-That (($fullRows -join '|') -ceq ('FRAME_GENERATION=off PC_SCALE=1 RESOLUTION=3440x1440 SUPERSAMPLING=0 UPSCALER=off UPSCALER_SCALE=native|' +
+            'FRAME_GENERATION=off PC_SCALE=0.8 RESOLUTION=5120x1440 SUPERSAMPLING=0 UPSCALER=dlss UPSCALER_SCALE=0.8|FRAME_GENERATION=off PC_SCALE=1 SUPERSAMPLING=0 UPSCALER=off UPSCALER_SCALE=native')) "full resolution: what Native is told ($($fullRows -join '|'))"
+    $fullKinds = @(foreach ($v in '1', 'dlaa', ' DLAA ', '0', '', 'on') { "[$(Get-NativeFullKind @{ $NativeFullKey = $v })]" }) + "[$(Get-NativeFullKind $null)]" -join ''
+    Test-That ($fullKinds -ceq '[1][dlaa][dlaa][][][][]') "full resolution: only its two words switch it on ($fullKinds)"
+    $fullSaid = @(foreach ($p in @(3840, 2160, 16303), @(3840, 2160, 24142), @(3440, 1440, 12282), @(3440, 1440, 16303), @(2560, 1440, 8188), @(2560, 1440, 12282), @(1920, 1080, 8188), @(3840, 2160, 0)) {
+            $t = Get-NativeFullSaid (Get-NativeFullSize $p[0] $p[1]) $p[2]; "$([int]($t -like '*under 30 to 40 frames*'))$([int]($t -like '*GB of memory*'))" }) -join ' '
+    Test-That ($fullSaid -ceq '11 10 01 00 01 00 00 10') "full resolution: 4K and a small memory are warned of, nothing else ($fullSaid)"
+    Test-That ($null -eq (Get-BetterPictureOffer '3' @{ CanUpgrade = $true; Mode = '1'; NativeSize = '' } 'native' $false @{ $NativeFullKey = '1' } $null $null)) 'full resolution: no better picture is offered beside it'
+    # It is told to Native over what the player chose by name, and no file is needed for it.
+    $fullPsi = New-NativeStart $exe (Get-NativeArguments 'run' 'D:\My Game\game_scarlett_master.exe') (Get-NativePlace @{} $repo) 'D:\My Game' (Get-NativeFullRows (Get-NativeFullSize 2560 1440) '1') $repo @{ XIAOHU_NATIVE_RESOLUTION = '1920x1080'; XIAOHU_NATIVE_FRAME_GENERATION = '4x' }
+    Test-That ($fullPsi.EnvironmentVariables['XIAOHU_NATIVE_RESOLUTION'] -ceq '2560x1440' -and $fullPsi.EnvironmentVariables['XIAOHU_NATIVE_FRAME_GENERATION'] -ceq 'off') 'full resolution: it goes before the same names in victory-settings.txt'
+    # Every sentence of it has its words in every language.
+    $fullText = ([IO.File]::ReadAllText((Join-Path $tree 'locales\en.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
+    $fullForms = @($fullText.PSObject.Properties | Where-Object { $_.Name -like 'launcher.ui.full_res*' } | ForEach-Object { '\A' + ([regex]::Escape($_.Value) -replace '\\\{\d\}', '\d+') + '\z' })
+    $fullLost = @(foreach ($p in @(3840, 2160, 16303), @(5120, 1440, 16303), @(3072, 1920, 8188), @(0, 0, 0)) {
+            foreach ($t in ((Get-NativeFullSaid (Get-NativeFullSize $p[0] $p[1]) $p[2]) -csplit '(?<=[.!?)]) (?=[A-Z])')) { if (-not @($fullForms | Where-Object { $t -cmatch $_ }).Count) { $t } } })
+    Test-That (-not $fullLost.Count) "full resolution: every sentence has a key ($($fullLost -join ' / '))"
+
     # "60 fps": the later click counts, in the launcher or in F1.
     $sixtySeed = "console = series-s`r`nfps60 = 1`r`noptimised = 1`r`n"
     Put $nMenu $sixtySeed; Put "$($nc.Title)\playing" ''

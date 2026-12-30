@@ -276,3 +276,16 @@ fn the_games_own_pools_are_as_they_are_known() {
     println!("{pools} pools, {textures} textures of {} kinds", kinds.len());
     assert!(pools > 40 && textures > 300_000);
 }
+
+/// Makes a pool `pool.ttpf` with `textures` and lays `replaced` (key, kind, piece sizes, picture) over it as a mod.
+pub(in crate::system) fn over_pool(folder: &Folder, textures: &[(u64, u8, Vec<u8>)], replaced: &[(u64, u8, &[u32], &[u8])]) -> (PathBuf, &'static Laid) {
+    const NAME: &str = r"data\ttdb\props\pool.ttpf";
+    let path = put(folder, &format!(r"game\{NAME}"), &pool(textures));
+    for (i, &(key, kind, pieces, picture)) in replaced.iter().enumerate() {
+        put(folder, &format!(r"mods\mod_{i}.dgtex"), &dgtex(NAME, key, kind, pieces, picture));
+    }
+    let plan = plan_of(folder, false);
+    assert!(plan.left.is_empty(), "{:?}", plan.left);
+    let laid = plan.pools.into_values().next().unwrap();
+    (path, Box::leak(Box::new(laid)))
+}

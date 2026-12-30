@@ -12,10 +12,12 @@
 //!   play ([`prepare`]), and the rest once the first session is over;
 //! - `nxiaohu.exe` in that folder, the game's program, is made by the maker at every start that finds another version of it. It is the player's
 //!   own game file and is in no package;
-//! - what this card's driver makes of the pipelines goes into the cache folder before the first play ([`prepare`]).
+//! - what this card's driver makes of the pipelines goes into the cache folder before the first play ([`prepare`]);
+//! - textures unpacked before play go there too, only if the player wants that ([`ahead`]).
 //!
 //! Nothing of this can be put there while an earlier game has not ended. Where any of it cannot be, the game does not start, and the reason is said.
 
+pub(crate) mod ahead;
 mod card;
 mod files;
 mod label;
@@ -147,6 +149,11 @@ struct Ready {
     later: Option<String>,
 }
 
+/// Has textures prepared before anybody plays, and so many GiB of the world if that is wanted, or says how that stands ([`ahead`]). How it ended.
+pub(crate) fn textures_ahead(game: &Path, what: ahead::What, choice: Option<ahead::Choice>, world: Option<u64>) -> Result<i32> {
+    ahead::run(&Place::of(game)?, what, choice, world)
+}
+
 /// Makes what is missing and starts nothing.
 pub(crate) fn setup(game: &Path) -> Result<()> {
     let place = Place::of(game)?;
@@ -175,6 +182,7 @@ pub(crate) fn run(game: &Path, console: Option<Console>) -> Result<()> {
     let _alone = only_start(&place.folder, Duration::from_secs(5))?;
     // (What goes on behind the last game would take the card and the processor from this one.)
     prepare::stop_later(&place.folder);
+    ahead::make_way(&place.config.cache_dir);
     let ready = ready(&place)?;
     let mut run = Command::new(&place.program);
     place.around(&mut run, &ready.made_for)?;

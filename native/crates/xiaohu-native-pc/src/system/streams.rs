@@ -35,17 +35,17 @@ const _: () = {
 
 /// One of a file's pieces, as the engine describes it with a word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Piece {
+pub(super) struct Piece {
     /// How many bytes it has in the file, and how far behind it the next one begins.
-    stored: u32,
-    step: u32,
+    pub(super) stored: u32,
+    pub(super) step: u32,
     /// How many it has unpacked.
-    bytes: u32,
-    packed: bool,
+    pub(super) bytes: u32,
+    pub(super) packed: bool,
 }
 
 impl Piece {
-    fn of(word: u64, kind: u8) -> Piece {
+    pub(super) fn of(word: u64, kind: u8) -> Piece {
         let long = |shift: u32| (word >> shift) as u32 & 0xFFF_FFF0;
         let (step, unused, bytes, how) = match kind {
             2 => (long(28), word >> 58 & 0xF, (word as u32 & 0xFF_FFFF) << 4, word >> 62),
@@ -83,7 +83,18 @@ impl Stream {
             Source::File(unsafe { &*(from as *const GameFile) }.file(), at)
         };
         let (packing, bytes) = if piece.packed { (Packing::Stream, piece.bytes) } else { (Packing::None, piece.stored) };
-        self.add(Read { from, stored: piece.stored, packing, to, bytes });
+        self.add(Read { from, stored: piece.stored, packing, to, bytes, kept: None });
+    }
+
+    /// Notes which archive entries the game asks for (`super::asked_archives`, off by default).
+    fn asks(&self, from: usize, at: u64, words: &[u64], kind: u8) {
+        if self.memory == 0 {
+            // SAFETY: the engine's object of a file, which is there for good.
+            let file = unsafe { &*(from as *const GameFile) }.file();
+            super::asked_archives::asks(file, at, words, kind);
+            // (The words are a part of the archive's list: where they are the list is, too.)
+            super::archives::asks(file, at, words, kind);
+        }
     }
 
     fn reset(&mut self) {
@@ -125,7 +136,9 @@ extern "system" fn end(_device: usize, stream: *mut Stream) {
 /// One piece.
 extern "system" fn read(_device: usize, this: *mut Stream, from: usize, at: u64, to: usize, further: usize, word: u64, kind: u8) -> u64 {
     // SAFETY: the engine's stream.
-    unsafe { stream(this) }.add_piece(from, at, to + further, Piece::of(word, kind));
+    let stream = unsafe { stream(this) };
+    stream.asks(from, at, &[word], kind);
+    stream.add_piece(from, at, to + further, Piece::of(word, kind));
     1
 }
 
@@ -174,6 +187,7 @@ extern "system" fn read_many(
         }
         (stream(this), std::slice::from_raw_parts(words.first, words.count as usize), std::slice::from_raw_parts(ranges.first, ranges.count as usize))
     };
+    stream.asks(from, at, words, kind);
     let (mut at, mut range, mut within) = (at, 0, 0u64);
     for (i, &word) in words.iter().enumerate() {
         let piece = Piece::of(word, kind);

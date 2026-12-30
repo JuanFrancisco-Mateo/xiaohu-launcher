@@ -811,6 +811,8 @@ pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.shortcut = None;
     s.menu.look.choosing = None;
+    // (To close the menu is an answer: it stays on.)
+    s.menu.look.ask_stay = None;
     super::look::stop_finding(s);
     // A bar menu left open would open again with the settings.
     s.menu.look.open = None;

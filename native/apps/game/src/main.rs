@@ -1,5 +1,6 @@
 //! `xiaohu-native-maker pc-program <the game's exe> <the PC program> [<the version's name>]`: makes the game's program into one Windows starts
-//! (`xiaohu_native_pc::system::program`, docs/PC_SYSTEM.md). The new file belongs beside `xiaohu_native.dll`, in which it begins, and stays on this computer: it is the player's own game.
+//! (`xiaohu_native_pc::system::program`, docs/PC_SYSTEM.md). `xiaohu-native-maker textures-ahead ..` is for the starter alone: it unpacks the game's textures before anybody plays
+//! (`xiaohu_native_pc::system::textures_ahead`). The new file belongs beside `xiaohu_native.dll`, in which it begins, and stays on this computer: it is the player's own game.
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -8,6 +9,11 @@ use xiaohu_native_pc::title;
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [what, given @ ..] = &arguments[..]
+        && what == "textures-ahead"
+    {
+        return ExitCode::from(u8::try_from(xiaohu_native_pc::system::textures_ahead(given)).unwrap_or(1));
+    }
     let (what, exe, out, name) = match &arguments[..] {
         [what, exe, out] => (what, exe, out, String::new()),
         [what, exe, out, name] => (what, exe, out, name.to_string_lossy().into_owned()),

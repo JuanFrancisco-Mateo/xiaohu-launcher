@@ -399,6 +399,44 @@ pub(super) fn apply_preset(s: &mut State, i: usize, at: usize) {
     }
     tracing::info!("settings       menu: preset {name} applied");
     s.menu.note = Some(crate::panels::f1::base::core::i18n::text("look.start.picture_preset.done").to_owned());
+    s.menu.look.ask_stay = stays_on(s);
+}
+
+/// Whether Ray Reconstruction or frame generation stays on after a preset is applied (and can be turned off here).
+pub(super) fn stays_on(s: &State) -> Option<(bool, bool)> {
+    let opt_on = |key: &str| {
+        s.opts.iter().find(|o| o.def.key == key).is_some_and(|o| {
+            if o.env.is_some() {
+                return false;
+            }
+            let pick = o.wanted.or_else(|| o.def.choices.iter().position(|c| Some(c.text) == o.classic.as_deref()));
+            pick.and_then(|i| o.def.choices.get(i)).is_some_and(|c| c.value > 0.0)
+        })
+    };
+    let rays = extra::start("ray_tracing")
+        .is_none_or(|rt| extra::STARTS[rt].values.get(extra::shown(s, rt)).is_none_or(|(v, _)| *v != "off"));
+    let rr_start = extra::start("ray_reconstruction")
+        .is_some_and(|r| !extra::fixed(r) && extra::STARTS[r].values.get(extra::shown(s, r)).is_some_and(|(v, _)| *v == "1"));
+    let rr = rays && (rr_start || opt_on("ray_reconstruction"));
+    let fg = opt_on("frame_generation");
+    (rr || fg).then_some((rr, fg))
+}
+
+/// Turns off Ray Reconstruction and/or frame generation after the player clicks to do so (nothing changes without that click).
+pub(super) fn turn_off_stay(s: &mut State, rr: bool, fg: bool) {
+    if rr {
+        if let Some(r) = extra::start("ray_reconstruction")
+            && !extra::fixed(r)
+            && let Some(off) = extra::STARTS[r].values.iter().position(|(v, _)| *v != "1")
+        {
+            extra::set(s, r, off);
+        }
+        apply(s, &Set::Opt("ray_reconstruction", "off"));
+    }
+    if fg {
+        apply(s, &Set::Opt("frame_generation", "off"));
+    }
+    s.menu.note = Some(crate::panels::f1::base::core::i18n::text("look.start.picture_preset.stay_done").to_owned());
 }
 
 /// Space on PRESETS: the preset shown goes back to the one in use.

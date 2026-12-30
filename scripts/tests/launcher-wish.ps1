@@ -102,6 +102,25 @@ function Get-LaunchReadings { throw 'not read here' }
         $got = (& $diff $plain.S $with.S) -replace 'XIAOHU_UPSCALER_SCALE 0\.58>; ', ''
         Test-That (-not $with.Why -and $got -ceq $c[2]) "$($c[0]) to $($c[1]): '$got' for '$($c[2])' ($($with.Why))"
     }
+    # ---- Get-WishStayOn: Ray Reconstruction and frame generation left on after choosing a preset ----
+    $proIni = @{ wish = 'pro'; undo_about = 'wish'; mode = '2' }
+    $eBoth = @(@{ Kind = 'setting'; Name = 'XIAOHU_REFL_RAYS_HIGH'; Value = '3' }, @{ Kind = 'setting'; Name = 'VICTORY_MENU_FRAMEGEN'; Value = '2' })
+    $stBoth = Get-WishStayOn $proIni (New-WishState $eBoth @{}) 'native' '2' 12010 $false @{}
+    $lineBoth = Get-WishStayLine $stBoth 'en'
+    Test-That ($stBoth -and $stBoth.Action -ceq 'both' -and $stBoth.FromClassic -and $lineBoth -like '*Ray Reconstruction*' -and $lineBoth -like '*frame generation*' -and $lineBoth -like '*Classic*') "pro preset flags Classic RR and FG staying on ($lineBoth)"
+    $eSh = @(@{ Kind = 'setting'; Name = 'XIAOHU_DLSS_RR_SHADOWS'; Value = '1' })
+    $stSh = Get-WishStayOn $proIni (New-WishState $eSh @{}) 'native' '2' 12010 $false @{}
+    Test-That ($stSh -and $stSh.Action -ceq 'rr' -and $stSh.FromClassic) 'Classic dlss_rr_shadows=1 also flags RR in Native'
+    $stModeFg = Get-WishStayOn @{ wish = 'pro'; undo_about = 'wish'; mode = '1' } (New-WishState @() @{}) 'native' '1' 16303 $false @{}
+    Test-That ($stModeFg -and $stModeFg.Action -ceq 'fg' -and -not $stModeFg.FromClassic) 'Mode 1 on 16 GB flags mode FG without blaming Classic'
+    $iniBal = @{ wish = 'balanced'; undo_about = 'wish'; mode = '3' }
+    $stBal = Get-WishStayOn $iniBal (New-WishState @() @{}) 'native' '3' 12010 $false @{}
+    $stBalOwn = Get-WishStayOn $iniBal (New-WishState @() @{}) 'native' '3' 12010 $false @{ frame_generation = '2x' }
+    Test-That ($null -eq $stBal -and $stBalOwn -and $stBalOwn.Action -ceq 'fg') 'What the mode of another answer brings is not called left on, what the player chose is'
+    $stOff = Get-WishStayOn $proIni (New-WishState $eBoth @{}) 'native' '2' 12010 $false @{ ray_reconstruction = 'off'; frame_generation = 'off' }
+    $stRad = Get-WishStayOn $proIni (New-WishState $eBoth @{}) 'native' '2' 16304 $true @{}
+    $stNotWish = Get-WishStayOn @{ wish = 'pro'; undo_about = 'how'; mode = '2' } (New-WishState $eBoth @{}) 'native' '2' 12010 $false @{}
+    Test-That ($null -eq $stOff -and $null -eq $stRad -and $null -eq $stNotWish) 'Native off overrides, Radeon, and non-wish actions stay quiet'
 } finally {
     & $clear
     foreach ($k in $kept.Keys) { Set-Item "Env:$k" $kept[$k] }
