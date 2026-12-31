@@ -209,6 +209,131 @@ fn bmi2_and_plain_zlib_match_on_real_and_random_streams() {
     }
 }
 
+/// Stored blocks, fixed Huffman, 13..=15-bit dynamic Huffman subtables, full 32 KiB window boundary matches,
+/// trailing junk bytes, cross-TU `static_codes_loaded` reuse, and broken-stream error codes match byte for byte.
+#[test]
+fn bmi2_and_plain_match_on_every_block_kind_and_cross_reuse() {
+    const GUARD: usize = 64;
+    const FILL: u8 = 0x5A;
+
+    let ref_unpack = |packed: &[u8], len: usize| -> Vec<u8> {
+        let mut out = vec![0u8; len.max(1)];
+        let (got, rc) = zlib_rs::decompress_slice(&mut out, packed, zlib_rs::InflateConfig { window_bits: 15 });
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        got.to_vec()
+    };
+
+    // Skewed symbol frequencies force 14..=15-bit Huffman codewords (exercises litlen subtables > 12 bits).
+    let mut subtable_raw = Vec::with_capacity(64 << 10);
+    for b in 0u8..128 {
+        subtable_raw.push(b);
+    }
+    for b in 128u8..192 {
+        subtable_raw.extend_from_slice(&[b; 2]);
+    }
+    for b in 192u8..224 {
+        subtable_raw.extend_from_slice(&[b; 8]);
+    }
+    for b in 224u8..240 {
+        subtable_raw.extend_from_slice(&[b; 64]);
+    }
+    for b in 240u8..248 {
+        subtable_raw.extend_from_slice(&[b; 512]);
+    }
+    subtable_raw.resize(64 << 10, 0xFF);
+
+    // Full 32 KiB sliding-window boundary match (distance = 32,768).
+    let mut window_span = rand_bytes(32_768, 404);
+    let prefix = window_span[..16_384].to_vec();
+    window_span.extend_from_slice(&prefix);
+
+    let cases: [(&str, Vec<u8>, &[i32]); 5] = [
+        ("stored-empty", Vec::new(), &[0]),
+        ("stored-one", vec![0x7E], &[0]),
+        ("stored-multi-96k", rand_bytes(96 << 10, 505), &[0]),
+        ("subtable-15bit", subtable_raw, &[1, 6, 9]),
+        ("window-32k-span", window_span, &[6, 9]),
+    ];
+
+    let mut d = Decompressor::new().unwrap();
+    let assert_all_match = |d: &mut Decompressor, label: &str, packed: &[u8], expected: &[u8]| {
+        let mut with_tail = packed.to_vec();
+        with_tail.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let mut plain_out = vec![FILL; expected.len() + GUARD];
+        assert_eq!(d.zlib_plain(&with_tail, &mut plain_out[..expected.len()]), Ok(expected.len()), "{label} plain");
+        assert_eq!(&plain_out[..expected.len()], expected, "{label} plain bytes");
+        assert!(plain_out[expected.len()..].iter().all(|&b| b == FILL), "{label} plain overrun");
+
+        let mut def_out = vec![FILL; expected.len() + GUARD];
+        assert_eq!(d.zlib(&with_tail, &mut def_out[..expected.len()]), Ok(expected.len()), "{label} default");
+        assert_eq!(&def_out[..expected.len()], expected, "{label} default bytes");
+        assert!(def_out[expected.len()..].iter().all(|&b| b == FILL), "{label} default overrun");
+
+        if has_bmi2() {
+            let mut bmi2_out = vec![FILL; expected.len() + GUARD];
+            assert_eq!(d.zlib_bmi2(&with_tail, &mut bmi2_out[..expected.len()]).unwrap(), Ok(expected.len()), "{label} bmi2");
+            assert_eq!(&bmi2_out[..expected.len()], &plain_out[..expected.len()], "{label} bmi2 != plain");
+            assert!(bmi2_out[expected.len()..].iter().all(|&b| b == FILL), "{label} bmi2 overrun");
+        }
+    };
+
+    for (name, raw, levels) in &cases {
+        for &level in *levels {
+            let packed = zlib_pack(raw, level);
+            assert_eq!(ref_unpack(&packed, raw.len()), *raw, "ref {name} L{level}");
+            assert_all_match(&mut d, &format!("{name} L{level}"), &packed, raw);
+        }
+    }
+
+    // Hand-built fixed Huffman streams, alternated across TUs on one Decompressor (`static_codes_loaded` cross-TU reuse).
+    let fixed_empty: &[u8] = &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let fixed_hello: &[u8] = &[0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x06, 0x2c, 0x02, 0x15];
+    let dyn_raw = game_like_block(32 << 10, 808);
+    let dyn_packed = zlib_pack(&dyn_raw, 6);
+    for _ in 0..3 {
+        assert_all_match(&mut d, "fixed-empty", fixed_empty, b"");
+        assert_all_match(&mut d, "fixed-hello", fixed_hello, b"hello");
+        assert_all_match(&mut d, "dynamic-mid", &dyn_packed, &dyn_raw);
+    }
+
+    // Broken stream error-code parity: header, FDICT, invalid BTYPE=11, truncations, payload flip, every Adler-32 byte.
+    let mut bad_payload = dyn_packed.clone();
+    bad_payload[dyn_packed.len() / 2] ^= 0x55;
+    let mut broken: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![0x78],
+        vec![0x78, 0x9c],
+        vec![0x78, 0x9d, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        vec![0x78, 0xbb, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        vec![0x78, 0x9c, 0x06, 0x00, 0x00, 0x00, 0x01],
+        dyn_packed[..dyn_packed.len() / 3].to_vec(),
+        dyn_packed[..dyn_packed.len() - 4].to_vec(),
+        dyn_packed[..dyn_packed.len() - 1].to_vec(),
+        bad_payload,
+    ];
+    for back in 1..=4 {
+        let mut flipped = dyn_packed.clone();
+        let idx = flipped.len() - back;
+        flipped[idx] ^= 0x01;
+        broken.push(flipped);
+    }
+    let mut out = vec![FILL; dyn_raw.len() + GUARD];
+    for (i, bad) in broken.iter().enumerate() {
+        out.fill(FILL);
+        let p = d.zlib_plain(bad, &mut out[..dyn_raw.len()]);
+        assert!(p.is_err(), "plain accepted broken #{i}");
+        assert!(out[dyn_raw.len()..].iter().all(|&b| b == FILL), "plain overrun broken #{i}");
+        if has_bmi2() {
+            out.fill(FILL);
+            let b = d.zlib_bmi2(bad, &mut out[..dyn_raw.len()]).unwrap();
+            assert_eq!(b, p, "bmi2 broken #{i} error mismatch");
+            assert!(out[dyn_raw.len()..].iter().all(|&b| b == FILL), "bmi2 overrun broken #{i}");
+        }
+    }
+    assert_all_match(&mut d, "recover-after-broken", &dyn_packed, &dyn_raw);
+}
+
 /// Measures plain vs BMI2/AVX2 zlib decompression throughput (MiB/s) on 64 KiB game-like streams in a few seconds.
 #[test]
 #[ignore = "timing comparison for plain vs BMI2/AVX2 zlib; run with --release -- --ignored --nocapture"]

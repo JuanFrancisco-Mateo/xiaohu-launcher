@@ -13,6 +13,9 @@
 //! does not fit is left out and named in the log. What adds a texture instead of replacing one is left out, too: the engine never asks for the small levels
 //! of such a one by itself.
 //!
+//! The textures in packages of VISE ([`crate::vise::packages`]) come along where single files replace something already, for then VISE's own plugin finds no way
+//! in ([`super::mods_are_in`]), or where that plugin is not there. Else they are left to it: it can add textures, too. Single files win over packages, as in VISE.
+//!
 //! The format, and how a pool is made longer, are from VISE by letilav0 (`plugins/vise-textures`; MIT License, Copyright (c) 2026 letilav0), written anew here.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,6 +31,8 @@ use super::files::File;
 /// `0`: the game has its own textures, whatever lies there. It is on by itself, and says nothing while mods are off. (`every`, a test's: a picture stands for
 /// all textures of its pool that have its size and format, not only for its own.)
 const SWITCH: &str = "XIAOHU_NATIVE_MOD_TEXTURES";
+/// `1` (off by itself, until a run has shown such a texture in the game): a picture may also have a size and format that only other pools of the game have.
+const OTHER_POOLS: &str = "XIAOHU_NATIVE_MOD_TEXTURES_OTHER_POOLS";
 /// What a file says of its picture comes before it.
 const HEAD: usize = 512;
 /// So many files are taken, each of so many bytes, from folders so deep, and no more.
@@ -36,6 +41,8 @@ const LARGEST: u64 = 1 << 30;
 const DEEPEST: usize = 16;
 /// So many are opened by one thread. (Whoever looks for viruses may take some milliseconds for each.)
 const EACH: usize = 64;
+/// Why one is left out that a plugin of VISE's could bring.
+const ADDS: &str = "it adds a texture, and only one that replaces a texture of the game's can be used here";
 /// So many of those left out are named in the log.
 const NAMED: usize = 24;
 
@@ -104,7 +111,7 @@ struct Says {
     pool: String,
     key: u64,
     /// The size and format, as the first half of a record has them.
-    kind: [u8; 8],
+    kind: Kind,
     bytes: u64,
     /// The blocks it is cut into, one behind the other.
     pieces: Vec<u64>,
@@ -119,7 +126,7 @@ impl Says {
         }
         let number = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
         if number(8) != 1 {
-            return Err("it adds a texture, and only one that replaces a texture of the game's can be used here".into());
+            return Err(ADDS.into());
         }
         let (bytes, count, name) = (u64::from(number(40)), number(44) as usize, usize::from(u16::from_le_bytes([head[176], head[177]])));
         if file != HEAD as u64 + bytes {
@@ -141,6 +148,8 @@ struct Texture {
     path: PathBuf,
     /// As it may stand in the log.
     name: String,
+    /// It is of a package of VISE's, and no single file.
+    packed: bool,
     says: Says,
     file: File,
 }
@@ -155,7 +164,7 @@ impl Texture {
         }
         let mut head = [0; HEAD];
         file.read(0, &mut head).map_err(|why| why.to_string())?;
-        Ok(Texture { path: path.to_owned(), name: name.to_owned(), says: Says::of(&head, file.bytes)?, file })
+        Ok(Texture { path: path.to_owned(), name: name.to_owned(), packed: false, says: Says::of(&head, file.bytes)?, file })
     }
 }
 
@@ -182,22 +191,42 @@ fn find(folder: &Path, deep: usize, all: &mut Vec<PathBuf>) {
     }
 }
 
+/// A path as Windows takes it: one file has one of these.
+fn spelled(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
 /// All of them in these folders, one folder after the other, each by name: of two for the same texture the later one counts. (One of the folders may lie in
 /// another. Each file is there once.)
 fn files_in(folders: &[PathBuf]) -> Vec<PathBuf> {
-    let spelled = |path: &PathBuf| path.to_string_lossy().replace('/', "\\").to_lowercase();
     let (mut all, mut seen) = (Vec::new(), HashSet::new());
     for folder in folders.iter().filter(|folder| std::fs::symlink_metadata(folder).is_ok_and(|about| about.file_type().is_dir())) {
         let mut here = Vec::new();
         find(folder, 0, &mut here);
-        here.sort_by_cached_key(spelled);
+        here.sort_by_cached_key(|path| spelled(path));
         all.extend(here.into_iter().filter(|path| seen.insert(spelled(path))));
     }
     if all.len() > FILES {
-        tracing::warn!("mods: there are {} texture files, and only the first {FILES} of them count", all.len());
-        all.truncate(FILES);
+        tracing::warn!("mods: there are {} texture files, and only the last {FILES} of them count", all.len());
+        // (The later one counts, so those that go are the first.)
+        all.drain(..all.len() - FILES);
     }
     all
+}
+
+/// Those in these packages, and then the single `files`, which so win over them, and how many are of packages: no more than there is room for beside the others.
+fn with_packages(packages: &[PathBuf], files: &[PathBuf]) -> (Vec<PathBuf>, usize) {
+    let single: HashSet<String> = files.iter().map(|path| spelled(path)).collect();
+    let mut all = files_in(packages);
+    all.retain(|path| !single.contains(&spelled(path)));
+    let room = FILES.saturating_sub(files.len());
+    if all.len() > room {
+        tracing::warn!("mods: with the single files there are more than {FILES} texture files, and only the last {room} of VISE's packages count");
+        all.drain(..all.len() - room);
+    }
+    let of_packages = all.len();
+    all.extend_from_slice(files);
+    (all, of_packages)
 }
 
 /// Opens them, several at once. In the same order.
@@ -228,6 +257,17 @@ pub(super) struct Pool {
     records: Vec<[u8; RECORD]>,
     /// In their order.
     keys: Vec<u64>,
+    /// Sizes and formats that other pools of the game have and this one does not, and how many bytes a texture of each has ([`kinds_elsewhere`]).
+    elsewhere: HashMap<Kind, u64>,
+}
+
+/// A texture's size and format: the first half of its record.
+type Kind = [u8; 8];
+
+/// Whether all of a record but its place follows from its size and format. In the game's 352,461 records the rest is nought in every one of the 38,842 whose
+/// kind ends in nought; in others it says something of that one texture, which nobody can make up.
+fn is_plain(kind: &Kind) -> bool {
+    kind[7] == 0
 }
 
 /// A file's name with why something with it did not go.
@@ -266,7 +306,7 @@ impl Pool {
         if !keys.is_sorted_by(|one, next| one < next) {
             return Err("its textures are not in their order".into());
         }
-        Ok(Pool { bytes: file.bytes, time: file.time, words, all, list, records, keys })
+        Ok(Pool { bytes: file.bytes, time: file.time, words, all, list, records, keys, elsewhere: HashMap::new() })
     }
 
     /// Where its textures begin, in order, and where the last one ends.
@@ -276,6 +316,12 @@ impl Pool {
         pages
     }
 
+    /// How many bytes the texture of this record has.
+    fn bytes_of(record: &[u8; RECORD], pages: &[u64]) -> u64 {
+        let from = page(record);
+        pages.get(pages.partition_point(|&page| page <= from)).map_or(0, |next| (next - from) * PAGE)
+    }
+
     /// Which of its textures this is for, and the record of one with its size and format. `pages`: [`Self::pages`].
     ///
     /// (They lie one behind the other without a gap, and all of one size and format have the same number of bytes: so it is with the game's 352,000.)
@@ -283,13 +329,20 @@ impl Pool {
         let own = self.keys.binary_search(&says.key).map_err(|_| format!("{} has no texture {:016X}", says.pool, says.key))?;
         // (It may be another one's size: what the engine has to know of that it knows then. One that no texture here has would be new to it.)
         let is_like = |i: &usize| self.records[*i][..8] == says.kind;
-        let like = Some(own).filter(is_like).or_else(|| (0..self.records.len()).find(is_like)).ok_or("no texture of its pool has this size and format")?;
-        let from = page(&self.records[like]);
-        let bytes = pages.get(pages.partition_point(|&page| page <= from)).map_or(0, |next| (next - from) * PAGE);
+        let (record, bytes) = match Some(own).filter(is_like).or_else(|| (0..self.records.len()).find(is_like)) {
+            Some(like) => (self.records[like], Self::bytes_of(&self.records[like], pages)),
+            // (The game has it, only not in this pool. All that such a record says beside its place is known then.)
+            None => {
+                let bytes = *self.elsewhere.get(&says.kind).ok_or("no texture of its pool has this size and format")?;
+                let mut record = [0; RECORD];
+                record[..8].copy_from_slice(&says.kind);
+                (record, bytes)
+            }
+        };
         if bytes != says.bytes {
             return Err(format!("its picture has {} bytes, and one of this size and format has {bytes}", says.bytes));
         }
-        Ok((own, self.records[like]))
+        Ok((own, record))
     }
 
     /// With these over it, by their keys (nothing: with none), and those that do not fit. `every`: see [`SWITCH`].
@@ -300,7 +353,10 @@ impl Pool {
         words.pop();
         let (mut at, mut all) = (self.bytes, self.all);
         let (mut records, mut pictures, mut also) = (BTreeMap::new(), Vec::new(), Vec::new());
-        for Texture { path, name, says, file } in textures.into_values() {
+        // (Single files first: if the pool has no room for all, what stays out is of a package.)
+        let mut textures: Vec<Texture> = textures.into_values().collect();
+        textures.sort_by_key(|texture| texture.packed);
+        for Texture { path, name, says, file, .. } in textures {
             let (own, like) = match self.fits(&says, &pages) {
                 Ok(found) => found,
                 Err(why) => {
@@ -335,6 +391,24 @@ impl Pool {
         let records = records.into_iter().map(|(i, record)| (self.list + BEFORE + (i * RECORD) as u64, record)).collect();
         (Some(Laid { bytes: self.bytes, time: self.time, words: words.into(), all, records, pictures }), left)
     }
+}
+
+/// Of these sizes and formats those that some of the pools have, with the bytes of a texture of each.
+fn kinds_elsewhere<'a>(wanted: &HashSet<Kind>, pools: impl Iterator<Item = &'a Pool>) -> HashMap<Kind, u64> {
+    let mut there = HashMap::new();
+    for pool in pools {
+        if there.len() == wanted.len() {
+            break;
+        }
+        let pages = pool.pages();
+        for record in &pool.records {
+            let kind: Kind = std::array::from_fn(|i| record[i]);
+            if wanted.contains(&kind) {
+                there.entry(kind).or_insert_with(|| Pool::bytes_of(record, &pages));
+            }
+        }
+    }
+    there
 }
 
 /// A mod's picture behind the end of a pool's own file: from which byte on, and how many.
@@ -450,14 +524,33 @@ pub(super) fn over(file: &File) -> Option<&'static Laid> {
     Some(laid)
 }
 
+/// How many are left out for which reason, the most frequent first. (Numbers and paths in a reason are one file's own, and stand as `...`.)
+fn reasons(left: &[Left]) -> String {
+    let own = |word: &str| word.contains('\\') || word.len() > 1 && word.contains(|c: char| c.is_ascii_digit());
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, why) in left {
+        let kind: Vec<&str> = why.split_whitespace().map(|word| if own(word) { "..." } else { word }).collect();
+        *kinds.entry(kind.join(" ")).or_default() += 1;
+    }
+    let mut kinds: Vec<(String, usize)> = kinds.into_iter().collect();
+    kinds.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    kinds.iter().map(|(kind, n)| format!("{n} x {kind}")).collect::<Vec<_>>().join("; ")
+}
+
 /// Whether the variable's word is no.
 fn is_off(word: &str) -> bool {
     ["0", "off", "false", "no"].contains(&word.trim().to_ascii_lowercase().as_str())
 }
 
+/// Whether Native brings the textures of mods at all, by the variable. (A pack's are laid where somebody looks for them.)
+pub(crate) fn is_wanted() -> bool {
+    !is_off(&std::env::var(SWITCH).unwrap_or_default())
+}
+
 /// Looks for textures in these folders of mods and below them, and has those that fit stand in place of the game's from now on. The game opens a pool once and
-/// keeps what it saw, so this comes before its first instruction. How many textures are replaced.
-pub(crate) fn begin(folders: &[PathBuf], game: &Path) -> usize {
+/// keeps what it saw, so this comes before its first instruction. How many textures are replaced. `packages`: the folders with the textures of VISE's packages,
+/// and `theirs`: VISE's own plugin brings those, if it finds a way in.
+pub(crate) fn begin(folders: &[PathBuf], packages: &[PathBuf], theirs: bool, game: &Path) -> usize {
     let word = std::env::var(SWITCH).unwrap_or_default();
     if folders.is_empty() {
         return 0;
@@ -467,19 +560,14 @@ pub(crate) fn begin(folders: &[PathBuf], game: &Path) -> usize {
         return 0;
     }
     let began = Instant::now();
-    let files = files_in(folders);
-    if files.is_empty() {
-        return 0;
-    }
-    let Plan { pools, left, doubles } = Plan::of(&files, game, word.trim().eq_ignore_ascii_case("every"));
+    let Some(Plan { pools, left, doubles, files, packed }) = Plan::made(folders, packages, theirs, game, word.trim().eq_ignore_ascii_case("every")) else { return 0 };
     let pictures = || pools.values().flat_map(|laid| &laid.pictures);
     let replaced: usize = pools.values().map(|laid| laid.records.len()).sum();
     tracing::info!(
-        "mods: textures: {replaced} replaced in {} of the game's pools, {} files do not fit; {} files ({doubles} for a texture that a later one is for, too), {} MiB, \
+        "mods: textures: {replaced} replaced in {} of the game's pools, {} files do not fit; {files} files ({packed} in packages of VISE's, {doubles} for a texture that a later one is for, too), {} MiB, \
          read when they are wanted and not kept in memory ({} ms; {SWITCH}=0: none)",
         pools.len(),
         left.len(),
-        files.len(),
         pictures().map(|picture| picture.bytes).sum::<u64>() >> 20,
         began.elapsed().as_millis(),
     );
@@ -487,7 +575,10 @@ pub(crate) fn begin(folders: &[PathBuf], game: &Path) -> usize {
         tracing::warn!("mods: the texture {name} is left out: {why}");
     }
     if left.len() > NAMED {
-        tracing::warn!("mods: and {} more textures are left out", left.len() - NAMED);
+        tracing::warn!("mods: and {} more textures are left out. All {} by their reasons: {}", left.len() - NAMED, left.len(), reasons(&left));
+    }
+    if replaced != 0 && theirs && left.iter().any(|(_, why)| why == ADDS) {
+        tracing::warn!("mods: textures that are added come only by VISE's plugin, and that one finds no way in while Native replaces others ({SWITCH}=0 leaves all of them to it)");
     }
     let _ = USED.set(pictures().map(|picture| picture.path.clone()).collect());
     let _ = FOUND.set(Found { replaced, not: left.len() });
@@ -501,30 +592,61 @@ struct Plan {
     left: Vec<Left>,
     /// So many are for a texture that another file is for as well.
     doubles: usize,
+    /// So many files there were, and so many of them in packages of VISE's.
+    files: usize,
+    packed: usize,
 }
 
 impl Plan {
-    fn of(files: &[PathBuf], game: &Path, every: bool) -> Plan {
+    /// What comes of the files in these folders and, where it is Native that has to bring them, in these packages ([`begin`]). Nothing: there is no file.
+    ///
+    /// Where VISE's plugin can come and no single file replaces anything, the packages are its own: it does all with them that Native does, and more.
+    fn made(folders: &[PathBuf], packages: &[PathBuf], theirs: bool, game: &Path, every: bool) -> Option<Plan> {
+        let files = files_in(folders);
+        let plan = (!files.is_empty()).then(|| Plan::of(&files, 0, game, every));
+        let replaces = plan.as_ref().is_some_and(|plan| !plan.pools.is_empty());
+        if packages.is_empty() || (theirs && !replaces) {
+            return plan;
+        }
+        let (all, packed) = with_packages(packages, &files);
+        if packed == 0 { plan } else { Some(Plan::of(&all, packed, game, every)) }
+    }
+
+    /// The first `packed` of the files are of packages.
+    fn of(files: &[PathBuf], packed: usize, game: &Path, every: bool) -> Plan {
         let mut wanted: BTreeMap<String, BTreeMap<u64, Texture>> = BTreeMap::new();
-        let mut plan = Plan { pools: HashMap::new(), left: Vec::new(), doubles: 0 };
-        for (name, texture) in opened(files) {
+        let mut plan = Plan { pools: HashMap::new(), left: Vec::new(), doubles: 0, files: files.len(), packed };
+        for (i, (name, texture)) in opened(files).into_iter().enumerate() {
             match texture {
-                Ok(texture) => {
+                Ok(mut texture) => {
+                    texture.packed = i < packed;
                     let before = wanted.entry(texture.says.pool.clone()).or_default().insert(texture.says.key, texture);
                     plan.doubles += usize::from(before.is_some());
                 }
                 Err(why) => plan.left.push((name, why)),
             }
         }
+        let mut found = Vec::new();
         for (name, textures) in wanted {
             match File::open(&wide(&game.join(&name)), &name).map_err(|why| why.to_string()).and_then(|file| Pool::of(&file)) {
-                Ok(pool) => {
-                    let (laid, left) = pool.under(textures, every);
-                    plan.left.extend(left);
-                    plan.pools.extend(laid.map(|laid| (name, laid)));
-                }
+                Ok(pool) => found.push((name, pool, textures)),
                 Err(why) => plan.left.extend(textures.into_values().map(|texture| (texture.name, format!("{name}: {why}")))),
             }
+        }
+        if xiaohu_native_core::switch::on(OTHER_POOLS) {
+            let new = |pool: &Pool, kind: &Kind| is_plain(kind) && !pool.records.iter().any(|record| record[..8] == *kind);
+            let missing: HashSet<Kind> =
+                found.iter().flat_map(|(_, pool, textures)| textures.values().map(|texture| texture.says.kind).filter(move |kind| new(pool, kind))).collect();
+            if !missing.is_empty() {
+                // (Looked for in the pools that are open anyway: those the mods are for.)
+                let there = kinds_elsewhere(&missing, found.iter().map(|(_, pool, _)| pool));
+                found.iter_mut().for_each(|(_, pool, _)| pool.elsewhere.clone_from(&there));
+            }
+        }
+        for (name, pool, textures) in found {
+            let (laid, left) = pool.under(textures, every);
+            plan.left.extend(left);
+            plan.pools.extend(laid.map(|laid| (name, laid)));
         }
         plan
     }

@@ -144,6 +144,18 @@ pub(super) fn is_rtx_40_or_50(name: &str) -> bool {
     matches!(classify_dlss_tier(0, 0, name), DlssTier::Ada | DlssTier::Blackwell)
 }
 
+/// By its name alone: an RTX 40, or one of the same make for work.
+pub(super) fn is_rtx_40(name: &str) -> bool {
+    matches!(classify_dlss_tier(0, 0, name), DlssTier::Ada)
+}
+
+#[cfg(test)]
+#[test]
+fn an_rtx_40_is_known_by_its_name() {
+    assert!(["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 4090 Laptop GPU", "NVIDIA RTX 4000 SFF Ada Generation"].iter().all(|name| is_rtx_40(name)));
+    assert!(["NVIDIA GeForce RTX 5070", "NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 2070", "AMD Radeon RX 7900 XT"].iter().all(|name| !is_rtx_40(name)));
+}
+
 /// By its name alone, an RTX 20 or 30 or one of the same make for work: whether it is about as fast as an RTX 4070 (RTX 3080 and up, not a laptop's), and
 /// the DLSS model for it. K takes 0.8 to 1.6 ms more than E at 1920x1080 on the smaller ones and the RTX 20 (NVIDIA's own table).
 pub(super) fn older_rtx(name: &str) -> Option<(bool, &'static str)> {

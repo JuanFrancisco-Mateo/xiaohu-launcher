@@ -332,30 +332,39 @@ fn without_it_nothing_is_wanted_of_it_and_nothing_changes() {
     assert!(!is_over());
 }
 
-#[test]
-fn delayed_release_is_off_by_default_and_waits_for_presents_and_fence() {
-    if std::env::var_os("XIAOHU_NATIVE_SLFG_DELAYED_RELEASE").is_none() {
-        assert!(!delayed_release());
-    }
-    static CALLS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+thread_local! {
+    /// What Streamline was told on this thread: whether it is to generate, and with which flags.
+    static CALLS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn told() -> Vec<(u32, u32)> {
+    CALLS.with_borrow(Vec::clone)
+}
+
+/// Streamline's functions, which only write down what they are told.
+fn stubs() -> Functions {
     unsafe extern "C" fn record_options(_: *const abi::ViewportHandle, opts: *const abi::DlssgOptions) -> i32 {
         // SAFETY: test passes a valid pointer.
         let o = unsafe { &*opts };
-        CALLS.lock().unwrap().push((o.mode, o.flags));
+        CALLS.with_borrow_mut(|calls| calls.push((o.mode, o.flags)));
         abi::RESULT_OK
     }
     unsafe extern "C" fn stub_get_state(_: *const abi::ViewportHandle, _: *mut abi::DlssgState, _: *const abi::DlssgOptions) -> i32 { -1 }
     unsafe extern "C" fn stub_reflex(_: *const abi::ReflexOptions) -> i32 { -1 }
     unsafe extern "C" fn stub_sleep(_: *const abi::FrameToken) -> i32 { -1 }
     unsafe extern "C" fn stub_mark(_: u32, _: *const abi::FrameToken) -> i32 { -1 }
-    let f = Functions {
+    Functions {
         set_options: record_options,
         get_state: stub_get_state,
         reflex_set_options: stub_reflex,
         reflex_sleep: stub_sleep,
         set_marker: stub_mark,
-    };
-    let mut s = State {
+    }
+}
+
+/// It makes a picture to each frame.
+fn generating() -> State {
+    State {
         focus: Focus { held: false, returns: false },
         silent: Silent { none: None, behind: None },
         pictures: Pictures { begun: None, of: None },
@@ -367,6 +376,8 @@ fn delayed_release_is_off_by_default_and_waits_for_presents_and_fence() {
         retained: true,
         rests: 0,
         behind: 0,
+        later: false,
+        old: false,
         earlier: None,
         had: Had { plain: false, field: None, bars: false },
         kept: Vec::new(),
@@ -379,12 +390,19 @@ fn delayed_release_is_off_by_default_and_waits_for_presents_and_fence() {
         full: false,
         fewer: Fewer { told: 0, row: 0, makes: 0 },
         asked: 1,
-    };
-    CALLS.lock().unwrap().clear();
+    }
+}
+
+#[test]
+fn delayed_release_is_off_by_default_and_waits_for_presents_and_fence() {
+    if std::env::var_os("XIAOHU_NATIVE_SLFG_DELAYED_RELEASE").is_none() {
+        assert!(!delayed_release());
+    }
+    let (f, mut s) = (stubs(), generating());
     // Delayed off keeps retained memory.
     s.goes_off(&f, true);
     assert!(!s.on && s.retained);
-    assert_eq!(CALLS.lock().unwrap().as_slice(), &[(abi::DLSSG_OFF, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF)]);
+    assert_eq!(told().as_slice(), &[(abi::DLSSG_OFF, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF)]);
     // First RESTS presents do not release; lost card (u64::MAX) does not release; GPU behind fence does not release.
     for i in 0..RESTS {
         s.rested(&f, false, [10 + u64::from(i), 20]);
@@ -402,9 +420,127 @@ fn delayed_release_is_off_by_default_and_waits_for_presents_and_fence() {
         s.rested(&f, false, [40 + u64::from(i), 50]);
     }
     assert!(!s.retained);
-    assert_eq!(CALLS.lock().unwrap().last().copied(), Some((abi::DLSSG_OFF, 0)));
+    assert_eq!(told().last().copied(), Some((abi::DLSSG_OFF, 0)));
     // Direct gives_back releases immediately after settle.
     s.retained = true;
     s.gives_back(&f);
     assert!(!s.retained);
+    if std::env::var_os("XIAOHU_NATIVE_SLFG_DELAYED_RELEASE").is_some() {
+        return;
+    }
+    // Without the switch it goes off and gives its memory back in one call.
+    let last = || told().last().copied();
+    (s.on, s.generated, s.retained) = (true, 1, true);
+    s.switch(&f, 0, [0; 2], "a test").unwrap();
+    assert!(!s.on && !s.retained);
+    assert_eq!(last(), Some((abi::DLSSG_OFF, 0)));
+}
+
+const RETAINS: (u32, u32) = (abi::DLSSG_OFF, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF);
+const RELEASES: (u32, u32) = (abi::DLSSG_OFF, 0);
+
+/// One that made pictures until the card was full. (By [`State::switch`], and with a count of an earlier time left.)
+fn full(f: &Functions) -> State {
+    let mut s = generating();
+    s.rests = 5;
+    generate::TEST_LACKS.set(true);
+    s.switch(f, 0, [0; 2], "a test").unwrap();
+    generate::TEST_LACKS.set(false);
+    assert!(!s.on && s.retained && s.later && s.rests == 0);
+    assert_eq!(told(), [RETAINS]);
+    s
+}
+
+#[test]
+fn on_a_full_card_its_memory_goes_once_the_card_is_through() {
+    let f = stubs();
+    let mut s = full(&f);
+    for i in 0..=RESTS {
+        s.switch(&f, 0, [0; 2], "a test").unwrap();
+        s.rested(&f, false, [60 + u64::from(i), 59]);
+    }
+    assert!(s.retained && s.later);
+    assert_eq!(told(), [RETAINS], "the card is not through with the last pictures");
+    s.rested(&f, false, [70, 60]);
+    assert!(!s.retained && !s.later);
+    assert_eq!(told(), [RETAINS, RELEASES]);
+    // Wanted again before that it keeps its memory, and the next time counts by itself.
+    CALLS.take();
+    let mut s = full(&f);
+    s.rested(&f, true, [80, 80]);
+    assert!(s.retained && !s.later);
+    assert_eq!(told(), [RETAINS]);
+}
+
+#[test]
+fn on_a_full_card_nothing_goes_at_once_where_it_is_left_alone() {
+    let f = stubs();
+    let mut s = full(&f);
+    // (As `retire` says it. The card is through with it only when `screen.rs` has waited.)
+    let later = s.later;
+    s.goes_off(&f, later);
+    assert!(s.retained && s.later);
+    assert_eq!(told(), [RETAINS]);
+    s.gives_back(&f);
+    assert!(!s.retained && !s.later);
+    assert_eq!(told(), [RETAINS, RELEASES]);
+    // The same where the card was found full since the last present: it still generates then.
+    CALLS.take();
+    let mut s = generating();
+    generate::TEST_LACKS.set(true);
+    s.looks_at_memory(0);
+    generate::TEST_LACKS.set(false);
+    let later = s.later;
+    s.goes_off(&f, later);
+    assert!(!s.on && s.retained && s.later);
+    s.gives_back(&f);
+    assert_eq!(told(), [RETAINS, RELEASES]);
+    // With room on the card it is all as before: at once.
+    CALLS.take();
+    let mut s = generating();
+    s.looks_at_memory(0);
+    let later = s.later;
+    s.goes_off(&f, later);
+    assert!(!s.on && !s.retained);
+    assert_eq!(told(), [RELEASES]);
+}
+
+#[test]
+fn on_a_full_card_nothing_goes_at_once_where_the_pictures_are_made_anew() {
+    let f = stubs();
+    let mut s = full(&f);
+    s.rested(&f, false, [60, 59]);
+    s.begin_anew(&f, [1280, 720]);
+    assert!(s.retained && s.later && s.old);
+    // Smaller pictures may have made room, and it is wanted again: what it has is of the old size and goes all the same.
+    for i in 0..=RESTS {
+        s.rested(&f, true, [61 + u64::from(i), 59]);
+    }
+    assert_eq!(told(), [RETAINS], "the card is not through with the last pictures");
+    s.rested(&f, true, [80, 60]);
+    assert!(!s.retained && !s.later && !s.old);
+    assert_eq!(told(), [RETAINS, RELEASES]);
+    // The card is full and the size another in the same frame: it goes off with what it has.
+    CALLS.take();
+    let mut s = generating();
+    generate::TEST_LACKS.set(true);
+    s.begin_anew(&f, [1280, 720]);
+    generate::TEST_LACKS.set(false);
+    assert!(!s.on && s.retained && s.later && s.old);
+    assert_eq!(told(), [RETAINS]);
+    // With room on the card it is all as before: at once.
+    CALLS.take();
+    let mut s = generating();
+    s.begin_anew(&f, [1280, 720]);
+    assert!(!s.on && !s.retained && !s.later && !s.old);
+    assert_eq!(told(), [RELEASES]);
+}
+
+#[test]
+fn its_memory_goes_later_by_itself_only_where_the_card_lacks_some() {
+    assert!(goes_later(false, 0, true, true));
+    // The card has room again before it is gone: it still waits.
+    assert!(goes_later(true, 0, true, false));
+    // The player's word, a cutscene; pictures are made; nothing to give back.
+    assert!(!goes_later(false, 0, true, false) && !goes_later(true, 1, true, true) && !goes_later(true, 0, false, true));
 }

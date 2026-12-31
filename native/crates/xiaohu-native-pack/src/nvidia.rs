@@ -20,7 +20,7 @@ use std::sync::{LazyLock, Mutex};
 use xiaohu_native_shader::emit::{self, HostShader, USER_GROUP_BASE, USER_ZERO, UserData, handed, pair_pack};
 use xiaohu_native_shader::{Container, FourCC, HwStage, NativeProgram, RootType};
 
-use super::{ASKS, Made, Missing, OWN, OWN_PAIR, OWN_PAIR_WIDE, PACKED, Stage, USUAL, WIDE, bindings, bound, by_program, each, guarded, native, ours, too_much};
+use super::{ASKS, Made, Missing, OWN, OWN_PAIR, OWN_PAIR_WIDE, PACKED, Stage, USUAL, WIDE, bindings, bound, by_program, each_program, guarded, native, ours, too_much};
 
 include!(concat!(env!("OUT_DIR"), "/nvidia.rs"));
 
@@ -97,7 +97,7 @@ impl<'a> Around<'a> {
                 found.lock().unwrap_or_else(|e| e.into_inner())[usize::from(outputs)].insert(values);
             }
         };
-        each(containers.len(), threads, &look, &|_| ())?;
+        each_program(containers.len(), &|n| containers[n].0, threads, &look, &|_| ())?;
         let [taken, mut tight] = found.into_inner().unwrap_or_else(|e| e.into_inner());
         tight.retain(|values| taken.contains(values));
         Ok(Self { behind, tight })

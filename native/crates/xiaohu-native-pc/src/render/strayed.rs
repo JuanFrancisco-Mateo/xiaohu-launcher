@@ -238,6 +238,11 @@ fn of_itself(said: Option<&str>, line: bool, stay: bool) -> Back {
     if said.is_none() && line && !stay { Back::Seldom } else { wanted(said) }
 }
 
+/// What the player's own word says of it (none: [`Back::No`]).
+pub(super) fn asked() -> Back {
+    wanted(std::env::var("XIAOHU_NATIVE_FETCH_BACK").ok().as_deref())
+}
+
 fn wanted(said: Option<&str>) -> Back {
     match said.map(str::trim) {
         Some("1") => Back::Seldom,

@@ -83,7 +83,12 @@ static RADV: AtomicBool = AtomicBool::new(false);
 static SUN: AtomicBool = AtomicBool::new(false);
 
 fn sun_asked() -> bool {
-    xiaohu_native_core::switch::on("XIAOHU_NATIVE_FAST_SUN_ALPHA")
+    xiaohu_native_core::switch::on(super::faster_rays::SUN) || super::faster_rays::asks(super::faster_rays::SUN)
+}
+
+/// Whether [`SUN_ON_NVIDIA`] runs in this process, once the card is known. Pipelines depend on it ([`super::prepare`]).
+pub(super) fn sun_is_fast() -> bool {
+    SUN.load(Relaxed)
 }
 
 /// Says what the renderer draws with: the maker of its card, its name, its driver's version as Windows counts it, and whether this is Wine. Before the

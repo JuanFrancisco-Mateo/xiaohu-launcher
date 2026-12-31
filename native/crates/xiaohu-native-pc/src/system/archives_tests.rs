@@ -3,6 +3,9 @@ use std::os::windows::ffi::OsStrExt;
 use super::super::files::tests::{Folder, bytes, stream};
 use super::*;
 
+#[path = "archives_more_tests.rs"]
+mod more;
+
 /// What something in a made archive is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Is {
@@ -246,6 +249,96 @@ fn a_list_is_taken_from_where_the_game_read_it_to() {
     assert_eq!((hand.to.end, lock(&watch.seen).len()), (end, 0));
     drop(hand);
     assert_eq!(Hand::new(&kept).unwrap().to.known.len(), 1);
+}
+
+/// One read brings what is before an archive, its list and what is in it; and something with a list's letters is told of when it is none.
+#[test]
+fn a_list_within_a_read_is_seen_too() {
+    let folder = Folder::new("archives-within");
+    let made = made(8192);
+    let mut all = made.file.clone();
+    all[4096..4100].copy_from_slice(&LETTERS);
+    let file = folder.file("a.rpf", &all).file();
+    let watch = Watch::new();
+    watch.on.store(true, Relaxed);
+    watch.was_read(&plain_read(file, 0, &all), &all);
+    assert_eq!(lock(&watch.seen).values().map(|list| (list.base, list.parts.len())).collect::<Vec<_>>(), [(8192, 1)]);
+    let line = watch.notes.line();
+    assert!(line.contains("1 plain reads") && line.contains("1 lists began there, 1 of these not at a read's beginning; 1 began like one and are none: ") && line.contains(r"g:\a.rpf at 0x1000: "), "{line}");
+    at_once(&watch);
+    let mut hand = Hand::new(&folder.0.join(FOLDER)).unwrap();
+    hand.turn(&watch);
+    assert_eq!((hand.to.known.len(), lists(&folder.0).0[0].things.len()), (1, 3));
+}
+
+/// An archive in an archive whose list never came by: the outer list says where it lies, and the words of its own things where its list is.
+#[test]
+fn an_archive_in_an_archive_is_found_by_the_outer_list() {
+    let folder = Folder::new("archives-inner");
+    let within = made(0);
+    // (The outer one has nothing but the inner one, as a plain file without pieces. How long its list is does not go by the place.)
+    let outer = |place: usize| {
+        let (mut outer, _) = list(&[(Is::Plain, place as u64, Vec::new())]);
+        let row = (HEAD + 4 * KIND + 3).next_multiple_of(8) + 24;
+        outer[row + 8..row + 16].copy_from_slice(&(within.file.len().next_multiple_of(16) as u64 / 16).to_le_bytes());
+        outer
+    };
+    let place = outer(0).len().next_multiple_of(4096);
+    let outer = outer(place);
+    let mut all = outer.clone();
+    all.resize(place, 0);
+    all.extend_from_slice(&within.file);
+    // (On the drive it is locked.)
+    all[place + HEAD..place + within.list.len()].iter_mut().for_each(|byte| *byte ^= 0x5A);
+    all.resize(all.len().next_multiple_of(16), 0);
+    let file = folder.file("a.rpf", &all).file();
+    let watch = Watch::new();
+    watch.on.store(true, Relaxed);
+    watch.was_read(&plain_read(file, 0, &outer), &outer);
+    let mut hand = Hand::new(&folder.0.join(FOLDER)).unwrap();
+    at_once(&watch);
+    hand.turn(&watch);
+    assert_eq!(lock(&watch.seen).values().map(|list| (list.base, list.parts.len())).collect::<Vec<_>>(), [(place as u64, 0)]);
+    at_once(&watch);
+    hand.turn(&watch);
+    assert_eq!((hand.to.known.len(), lock(&watch.seen).len()), (1, 1), "there is no trace of it yet, and it is not given up");
+    let list = within.list.chunks_exact(8).map(|one| long(one, 0));
+    let elsewhere: Vec<u64> = std::iter::repeat_n(7, 900).chain(list).chain(std::iter::repeat_n(9, 900)).collect();
+    watch.asks(file, place as u64 + within.things[0][0].0, &elsewhere[900 + within.words / 8..][..4], 2);
+    at_once(&watch);
+    hand.turn(&watch);
+    let (all, _) = lists(&folder.0);
+    assert_eq!(all.iter().map(|list| list.things.len()).collect::<Vec<_>>(), [0, 3]);
+    assert_eq!(all[1].things[0].place, place as u64 + within.things[0][0].0);
+}
+
+/// Two archives in one file, both unlocked elsewhere: each is found by the words of its own things, whichever was asked for last.
+#[test]
+fn the_words_of_another_archive_do_not_count() {
+    let folder = Folder::new("archives-two");
+    let [one, two] = [0, 4096].map(made);
+    let far = one.file.len().next_multiple_of(16);
+    let mut all = one.file.clone();
+    all.resize(far, 0);
+    all.extend_from_slice(&two.file);
+    let file = folder.file("a.rpf", &all).file();
+    let locked = |made: &Made| made.list.iter().enumerate().map(|(i, byte)| if i < HEAD { *byte } else { byte ^ 0x5A }).collect::<Vec<u8>>();
+    let watch = Watch::new();
+    watch.on.store(true, Relaxed);
+    let both = [(0, locked(&one)), (far + 4096, locked(&two))];
+    both.iter().for_each(|(at, list)| watch.was_read(&plain_read(file, *at, list), list));
+    let elsewhere = [&one, &two].map(|made| -> Vec<u64> {
+        let list = made.list.chunks_exact(8).map(|one| long(one, 0));
+        std::iter::repeat_n(7, 900).chain(list).chain(std::iter::repeat_n(9, 900)).collect()
+    });
+    for (i, made) in [(0, &one), (1, &two)] {
+        watch.asks(file, [0, far as u64][i] + made.things[0][0].0, &elsewhere[i][900 + made.words / 8..][..4], 2);
+    }
+    let mut hand = Hand::new(&folder.0.join(FOLDER)).unwrap();
+    at_once(&watch);
+    hand.turn(&watch);
+    let (all, _) = lists(&folder.0);
+    assert_eq!(all.iter().map(|list| (list.things.len(), list.things[0].place)).collect::<Vec<_>>(), [(3, one.things[0][0].0), (3, far as u64 + two.things[0][0].0)]);
 }
 
 /// It unlocks a list elsewhere: there it is found round the words the game asks with.

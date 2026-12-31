@@ -746,6 +746,7 @@ impl State {
     /// One of a frame's pictures goes to the window.
     fn put(&mut self, frame: &Arc<Frame>, one: One) -> Result<(), String> {
         let until = self.lies_ready(frame, one)?;
+        self.speaks_last()?;
         self.chain.as_ref().ok_or("there is no window")?.present(true)?;
         self.went(until, one);
         Ok(())
@@ -757,6 +758,17 @@ impl State {
             Some((of, which, until)) if Arc::ptr_eq(&of, frame) && which == one => Ok(until),
             _ => self.draw(frame, one),
         }
+    }
+
+    /// The picture was drawn as soon as the one before was shown, and the engine's queue was given lists since. An empty one makes the window's queue the last
+    /// again, for who goes by that ([`super::super::present_hook::queue_last`]).
+    fn speaks_last(&mut self) -> Result<(), String> {
+        if !super::super::present_hook::queue_last() {
+            return Ok(());
+        }
+        let Some(front) = &mut self.front else { return Ok(()) };
+        let n = front.air.open(&self.device)?;
+        front.air.fly(n, &front.queue)
     }
 
     /// It went to the window.

@@ -153,6 +153,9 @@ pub(super) fn words(row: &str, what: &str) -> &'static str {
         ("ds_lightbar_first" | "ds_lightbar_second", "about") => "ds_lightbar_own",
         ("ds_swipe_up" | "ds_swipe_down" | "ds_swipe_left" | "ds_swipe_right", "about") => "ds_swipe",
         ("fps60", "about") if super::base::sixty::is_clever() => "fps60_clever",
+        ("second_queue", "about") if crate::engine::threads_async::by_itself() => "second_queue_here",
+        // (The last run with it did not end well.)
+        ("far_detail", "about") if crate::engine::threads_async::is_left_out(row) => "far_detail_left_out",
         ("ds_swipe_up_hold" | "ds_swipe_down_hold" | "ds_swipe_left_hold" | "ds_swipe_right_hold", "about") => "ds_swipe_hold",
         _ => row,
     };
@@ -635,6 +638,8 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("XIAOHU_NATIVE_PC_CONTROLS"),
     },
     Start { key: "preload_workers", store: Store::Menu, values: PRELOAD_WORKERS, first: Some("XIAOHU_NATIVE_PRELOAD_JOBS") },
+    // A start fills all the room there is for pipelines (`crate::render`'s `programs.rs`, `complete_at_start`). It rests on a PC with 16 GB or less.
+    Start { key: "more_shaders", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE") },
     // Xiaohu Native's F1 Lighting rows and its ray tracing rows (`super::lighting`).
     Start { key: "light_estimate", store: Store::Menu, values: super::lighting::LIGHT_ESTIMATE, first: Some("XIAOHU_NATIVE_AMBIENT") },
     Start { key: "shadow_lift", store: Store::Menu, values: super::lighting::SHADOW_LIFT, first: Some("XIAOHU_NATIVE_SHADOW_LIFT") },
@@ -770,8 +775,10 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "fps60", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FPS60") },
     Start { key: "optimised", store: Store::Menu, values: OPTIMISED, first: Some("XIAOHU_NATIVE_OPTIMISED") },
     Start { key: "reflex_own_lead", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_REFLEX_OWN_LEAD") },
-    // Some of the light beside the draws (`crate::engine::threads_async`): no more frames on our card, for others to try.
+    // Some of the light beside the draws (`crate::engine::threads_async`), with lists of ours that go on there (`crate::render::hooks`): a beta, for players to try.
     Start { key: "second_queue", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_SECOND_QUEUE") },
+    // A draw takes the other form of its pipeline while its own is not there (`crate::render`'s `relative.rs`). Not for a Radeon.
+    Start { key: "shorter_waits", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_PC_RENDER_RELATIVES") },
     Start {
         key: "aspect_ratio",
         store: Store::Menu,
@@ -867,8 +874,15 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "ray_reconstruction", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_RR") },
     // The light around and the reflections in fewer frames (`crate::engine::parts`, `RT_FASTER`): three parts together, for players to try.
     Start { key: "rt_faster", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_RT_FASTER") },
+    // Five things that make rays cheaper, together (`crate::render`'s `faster_rays.rs`). NVIDIA's cards alone.
+    Start { key: "faster_rays", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FASTER_RAYS") },
     // For cards whose memory runs full (`crate::render::limit`, `MODE`): two switches together, for players to try.
     Start { key: "eight_gb", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_EIGHT_GB_MODE") },
+    // Sharper roads/roadside textures above 100 km/h and smooth near/tree fade-in (`crate::engine::at_speed`, `BUNDLE`).
+    Start { key: "sharp_at_speed", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_SHARP_AT_SPEED") },
+    // Finer trees, things and people farther out, and softer changes between their models (`crate::engine::far_detail`, `BUNDLE`). It goes off after a bad end,
+    // as the second queue does.
+    Start { key: "far_detail", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FAR_DETAIL") },
     // Its model (`XIAOHU_NATIVE_RR_PRESET`): NGX's own pick by default, shown as F (what it picks on a
     // current driver; E on one older than 580), or the transformer presets D and E.
     Start {
@@ -1055,9 +1069,15 @@ fn nearest(o: &Start, now: f32) -> usize {
 }
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
-/// default (100 %) is in the middle so that smaller sizes come before it.
+/// default (100 %) is in the middle so that smaller sizes come before it, and for the second
+/// queue on a PC that has it by itself.
 fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+    let usual = match o.key {
+        "panel_scale" => "100",
+        "second_queue" if crate::engine::threads_async::by_itself() => "1",
+        _ => return 0,
+    };
+    o.values.iter().position(|(v, _)| *v == usual).unwrap_or(0)
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
@@ -1413,15 +1433,22 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         }
         return;
     }
+    // (An Off that was there before says nothing against it: every row that is put back leaves one, and an import does. Who does not want that part chooses
+    // Off behind this.)
+    if o.key == "faster_rays" && value == "1" && menu::values(s).get("rt_faster").is_some_and(|kept| kept == "0") {
+        menu::set_value(s, "rt_faster", None);
+    }
     match o.store {
         // Ray tracing keeps every pick, its first one too: where it keeps none the card's
         // default runs, which is off on AMD RX 6000 and on 8 GB cards, so "hardware"
         // picked there was lost at the next start. So does a row the player has in Classic:
-        // with nothing kept here Classic's value would be back.
+        // with nothing kept here Classic's value would be back. And so does the second queue: Off
+        // is something else than that nobody chose, for then it may be on by itself. And so does "More fps
+        // with ray tracing": who chose Off there does not get it by "Faster ray tracing on NVIDIA".
         Store::Menu => menu::set_value(
             s,
             o.key,
-            ((to != default_of(o) || o.key == "ray_tracing" || super::of_classic(o.key).is_some()) && !value.is_empty()).then_some(value),
+            ((to != default_of(o) || matches!(o.key, "ray_tracing" | "second_queue" | "rt_faster") || super::of_classic(o.key).is_some()) && !value.is_empty()).then_some(value),
         ),
         Store::Controls => {
             let saved = match o.key {

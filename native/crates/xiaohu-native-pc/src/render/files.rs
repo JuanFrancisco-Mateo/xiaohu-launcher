@@ -884,6 +884,8 @@ struct Change {
     /// Rows kept in GPU-visible system memory to fill this change without a read.
     host: Option<Arc<HostSnapshot>>,
     since: Option<Instant>,
+    /// When the engine asked for this change ([`Files::open`]).
+    asked: Instant,
 }
 
 /// What a loaded texture has beside the others: it came whole with its resource and never changes.
@@ -1134,6 +1136,10 @@ struct Counts {
     shown: AtomicU64,
     way: AtomicU64,
     way_most: AtomicU64,
+    /// File-read texture changes completed, microseconds from asked (`Change::asked`) until laid out and queued, when `ahead_measure` is on.
+    asked_ready: AtomicU64,
+    asked_way: AtomicU64,
+    asked_way_most: AtomicU64,
     /// Uses of handles there are not (any more).
     stale: AtomicU64,
     trimmed: AtomicU64,
@@ -1481,6 +1487,7 @@ impl Files {
             found: found.is_some(),
             host,
             since: None,
+            asked: Instant::now(),
         });
     }
 
@@ -1496,6 +1503,12 @@ impl Files {
 
     fn complete(&self, store: &mut Store, handle: u64, r: &mut Record, c: Change, behind: &mut Behind) {
         let (Some(l), Some(tex)) = (r.layout.clone(), c.tex) else { return };
+        if crate::system::ahead_measure() && c.since.is_some() {
+            let waited = c.asked.elapsed().as_micros() as u64;
+            self.counts.asked_ready.fetch_add(1, Relaxed);
+            self.counts.asked_way.fetch_add(waited, Relaxed);
+            self.counts.asked_way_most.fetch_max(waited, Relaxed);
+        }
         let since = c.since.unwrap_or_else(Instant::now);
         let host = c.host;
         if let Some(host) = host {
@@ -2486,8 +2499,19 @@ impl Files {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let (mut there, mut slots, mut flying, mut open) = (0, 0, 0, 0);
-        self.each(LOOKED_AT, |r| (there, slots, flying, open) = (there + 1, slots + r.slots.len(), flying + r.flying, open + r.changes.len()));
+        let measure = crate::system::ahead_measure();
+        let (mut there, mut slots, mut flying, mut open, mut not_full, mut below_target) = (0, 0, 0, 0, 0usize, 0usize);
+        self.each(LOOKED_AT, |r| {
+            (there, slots, flying, open) = (there + 1, slots + r.slots.len(), flying + r.flying, open + r.changes.len());
+            if measure && let Some(tex) = &r.shown {
+                if tex.held > 0 {
+                    not_full += 1;
+                }
+                if tex.held > r.target {
+                    below_target += 1;
+                }
+            }
+        });
         let (kept, kept_bytes, plain, host) = {
             let b = self.books();
             (b.store.kept.len(), b.store.kept_bytes, b.plain.len(), b.store.host.line())
@@ -2496,11 +2520,21 @@ impl Files {
         let host_errors = n(&c.host_errors);
         let odd: Vec<String> = lock(&self.odd).iter().map(|(k, n)| format!("{k} ({n})")).collect();
         let shown = n(&c.shown).max(1);
+        let measure_line = if measure {
+            let ready = n(&c.asked_ready);
+            format!(
+                "; measure: {ready} ready in {:.2} ms from asked ({:.0} max), {not_full} not at full size ({below_target} below target)",
+                n(&c.asked_way) as f64 / 1000.0 / ready.max(1) as f64,
+                n(&c.asked_way_most) as f64 / 1000.0,
+            )
+        } else {
+            String::new()
+        };
         format!(
             "files: {there} handles in {slots} slots ({} whole, {} that grow, {} loaded so far; {} given up), {} times finer, {} coarser, {open} changes open, {flying} on their way; \
              {} reads with {} MiB ({} failed), {} answered from the card ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
              {} came to nothing, {} patched; {kept} kept with {} MiB, {} let go; the processor looked into {}, took {} beginnings; {} objects; {} stale; in the title's own memory {plain}: written {} times, and {} without a word; {} read, {} the same as before, {} \
-             forgotten; {}{}; host {host}, restores {host_restores}, errors {host_errors}",
+             forgotten; {}{}; host {host}, restores {host_restores}, errors {host_errors}{measure_line}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),

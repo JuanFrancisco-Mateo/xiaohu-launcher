@@ -121,6 +121,11 @@ function Get-LaunchReadings { throw 'not read here' }
     $stRad = Get-WishStayOn $proIni (New-WishState $eBoth @{}) 'native' '2' 16304 $true @{}
     $stNotWish = Get-WishStayOn @{ wish = 'pro'; undo_about = 'how'; mode = '2' } (New-WishState $eBoth @{}) 'native' '2' 12010 $false @{}
     Test-That ($null -eq $stOff -and $null -eq $stRad -and $null -eq $stNotWish) 'Native off overrides, Radeon, and non-wish actions stay quiet'
+    $stFirstClassic = Get-WishStayOn $proIni (New-WishState $eBoth @{}) 'native' '2' 12010 $false @{} $true
+    $stFirstChosenFg = Get-WishStayOn @{ wish = 'pro'; undo_about = 'wish'; mode = '2'; native_chose_fg = '1' } (New-WishState $eBoth @{}) 'native' '2' 12010 $false @{} $true
+    $stFirstChosenRr = Get-WishStayOn @{ wish = 'pro'; undo_about = 'wish'; mode = '2'; native_chose_rr = '1' } (New-WishState $eBoth @{}) 'native' '2' 12010 $false @{} $true
+    $stFirstMode = Get-WishStayOn @{ wish = 'pro'; undo_about = 'wish'; mode = '1' } (New-WishState @() @{}) 'native' '1' 16303 $false @{} $true
+    Test-That ($null -eq $stFirstClassic -and $stFirstChosenFg -and $stFirstChosenFg.Action -ceq 'fg' -and $stFirstChosenRr -and $stFirstChosenRr.Action -ceq 'rr' -and $stFirstMode -and $stFirstMode.Action -ceq 'fg' -and -not $stFirstMode.FromClassic) 'Native first start skips old Classic RR/FG, keeps launcher-chosen RR/FG for Native, and still reports Mode 1 FG'
 } finally {
     & $clear
     foreach ($k in $kept.Keys) { Set-Item "Env:$k" $kept[$k] }

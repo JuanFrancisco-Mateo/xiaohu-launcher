@@ -7,10 +7,18 @@ mod more;
 #[path = "textures_ahead_archives_tests.rs"]
 mod archives_too;
 
+#[path = "textures_ahead_packed_tests.rs"]
+mod packed_too;
+
 const KIB: usize = 1 << 10;
 
 /// A pool with textures of these blocks: how many bytes each has. All of them are streams.
 fn pool(textures: &[&[usize]], seed: u32) -> Vec<u8> {
+    pool_of(textures, seed, bytes)
+}
+
+/// The same with other bytes in the blocks: `says` has so many, and another number for each block.
+fn pool_of(textures: &[&[usize]], seed: u32, says: fn(usize, u32) -> Vec<u8>) -> Vec<u8> {
     let list = (16 + textures.len() * 24).next_multiple_of(PAGE as usize);
     let (mut records, mut keys, mut page) = (Vec::new(), Vec::new(), list as u64 / PAGE);
     for (i, blocks) in textures.iter().enumerate() {
@@ -24,7 +32,7 @@ fn pool(textures: &[&[usize]], seed: u32) -> Vec<u8> {
     let mut first = [b"ETPF".as_slice(), &634u32.to_le_bytes(), &(textures.len() as u32).to_le_bytes(), &[0; 4], &records, &keys].concat();
     first.resize(list, 0);
     let mut blocks = vec![(0, first)];
-    blocks.extend(textures.iter().copied().flatten().enumerate().map(|(i, &n)| (8, bytes(n, seed + i as u32))));
+    blocks.extend(textures.iter().copied().flatten().enumerate().map(|(i, &n)| (8, says(n, seed + i as u32))));
     packed(&blocks)
 }
 
@@ -55,7 +63,7 @@ impl Game {
 
     fn job(&self, what: What, choice: Option<Choice>) -> Job {
         // (The game's own program may well run on a PC with these tests.)
-        Job { what, choice, world: None, game: self.at.0.join("game"), folder: self.at.0.join("ahead"), program: "no program has this name.exe".into(), waits: None }
+        Job { what, choice, world: None, form: Form::Raw, game: self.at.0.join("game"), folder: self.at.0.join("ahead"), program: "no program has this name.exe".into(), waits: None }
     }
 
     /// What it says of what there is, if there is to be all of it.
@@ -71,8 +79,13 @@ impl Game {
 
     /// Whether what is prepared of each piece is to the byte what the game's file says, and how many there are.
     fn right(&self) -> usize {
+        self.right_of(Form::Raw)
+    }
+
+    /// The same of one kind of store.
+    fn right_of(&self, form: Form) -> usize {
         let (open, pieces) = self.open();
-        let Ok(from) = Reader::open(&self.at.0.join("ahead")) else { return 0 };
+        let Ok(from) = Reader::open_as(&form.folder(&self.at.0.join("ahead")), form) else { return 0 };
         let tables = Tables::builtin().unwrap();
         let mut unpacker = Unpacker::new(&tables);
         let mut n = 0;
@@ -247,6 +260,38 @@ fn a_small_update_of_the_game_costs_little() {
     assert!(after.len() == before.len() + 32 * KIB && after[..before.len()] == before[..], "what was there is where it was");
 }
 
+/// The same with a size that is full: it ends, takes no more room than was chosen, and the card hears how much is still good. (Here all lies in one part. How much stays where there are many is
+/// [`beside`]'s doing, below.)
+#[test]
+fn a_small_update_costs_little_with_a_size_too() {
+    let game = Game::new("ahead-update-size");
+    let ui = |seed| game.put("ui/ttdb_ui.ttpf", &pool(&[&[32 * KIB]], seed));
+    ui(900);
+    let there = |job: &Job| store::state(&job.folder).bytes;
+    let everything = game.job(What::Prepare, Some(Choice::Everything));
+    assert_eq!(everything.does(), Ok(None));
+    // (Just as much as all of it: then there is no room for both files.)
+    let size = game.job(What::Prepare, Some(Choice::Room(there(&everything))));
+    assert_eq!((size.does(), game.right()), (Ok(None), 11));
+    let state = || game.job(What::State, size.choice).state().unwrap();
+    assert!(!state().contains("changed"), "{}", state());
+    let before = there(&size);
+    ui(950);
+    let path = game.at.0.join("game").join(POOLS).join("ui/ttdb_ui.ttpf");
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(60)).unwrap();
+    // (Nor is the beginning of the part a piece.)
+    let good = before - store::takes(32 << 10) - store::takes(1);
+    assert!(state().contains(&format!(r#""changed":true,"good":{good}"#)), "{}", state());
+    assert_eq!(size.does(), Ok(None));
+    assert!(there(&size) <= before && game.right() >= 10, "{} of {before}, {} right", there(&size), game.right());
+    assert!(!state().contains("changed"), "{}", state());
+}
+
+#[test]
+fn what_is_gone_takes_its_room_from_the_least() {
+    assert_eq!([beside(1000, 900, 0), beside(1000, 900, 90), beside(1000, 900, 91), beside(u64::MAX, 900, 90), beside(50, 900, 90)], [1000, 910, 1000, u64::MAX, 0]);
+}
+
 /// It ends when it is asked to, keeps what is done, and goes on there; and with more room later it only adds.
 #[test]
 fn it_ends_when_it_is_asked_to_and_goes_on() {
@@ -353,6 +398,17 @@ fn a_damaged_block_is_left_out() {
 fn a_drive_says_whether_it_turns() {
     println!("the drive for temporary files turns: {:?}", turns(&std::env::temp_dir()));
     assert_eq!(turns(Path::new(r"\\nobody\nothing")), None);
+    let desc = |removable: u8, bus: u32| {
+        let mut raw = [0u8; 40];
+        raw[10] = removable;
+        raw[28..32].copy_from_slice(&bus.to_le_bytes());
+        raw
+    };
+    assert!(!is_usb_or_removable(&desc(0, 17)), "NVMe");
+    assert!(!is_usb_or_removable(&desc(0, 11)), "SATA");
+    assert!(is_usb_or_removable(&desc(0, 7)), "USB");
+    assert!(is_usb_or_removable(&desc(1, 11)), "removable media");
+    assert!(!is_usb_or_removable(&[0u8; 31]), "short descriptor");
 }
 
 /// Neighbouring pieces within `READ_GAP` and `READ_MAX` are read together, while large skipped gaps split the read; a piece larger than `READ_MAX` stands alone.
@@ -499,6 +555,28 @@ fn stays_ignores_runtime_filled_bytes_when_pools_update() {
     assert!(stays_with(179 * gib, 40 * gib, 130 * gib, 100 * gib));
     assert!(!stays_with(179 * gib, 40 * gib, 109 * gib, 100 * gib));
     assert!(!stays_with(40 * gib, 40 * gib, 0, 100 * gib));
+}
+
+/// After an update, or with other times of writing alone, --state with a choice (the launcher's card) says old where most of it is of no use any more. Without one (PLAY, which waits for
+/// the answer) no pool is opened, and what still fits goes on being used.
+#[test]
+fn an_update_is_told_to_the_card_and_never_holds_up_play() {
+    let game = Game::new("ahead-state-none-update");
+    let ui = |seed| game.put("ui/ttdb_ui.ttpf", &pool(&[&[32 * KIB]], seed));
+    ui(900);
+    let everything = game.job(What::Prepare, Some(Choice::Everything));
+    assert_eq!(everything.does(), Ok(None));
+    let state_none = || game.job(What::State, None).state().unwrap();
+    assert!(state_none().contains(r#""state":"ready""#));
+    // Touch only the small pool's write time (<= 10% of the store): still usable (part).
+    let ui_path = game.at.0.join("game").join(POOLS).join("ui/ttdb_ui.ttpf");
+    std::fs::File::options().write(true).open(&ui_path).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(60)).unwrap();
+    assert!(state_none().contains(r#""state":"part""#));
+    // Touch the large map pool's write time alone (> 10% of the store): old for the card, and PLAY is not held up.
+    let map_path = game.at.0.join("game").join(POOLS).join("maps/ttdb_maps_0_7.ttpf");
+    std::fs::File::options().write(true).open(&map_path).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(60)).unwrap();
+    assert!(game.job(What::State, Some(Choice::Everything)).state().unwrap().contains(r#""state":"old""#));
+    assert!(state_none().contains(r#""state":"part""#));
 }
 
 /// Updating a small pack pool (`gone <= bytes / 10`) keeps the existing store in place and prepares only the changed pack; updating a large pool (`gone > bytes / 10`) rebuilds cleanly so dead pieces stay bounded.

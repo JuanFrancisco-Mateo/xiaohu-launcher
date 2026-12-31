@@ -200,6 +200,16 @@ pub fn before_settings(settings: &std::path::Path) {
     f1::before_settings(settings);
 }
 
+/// The same for the process that only compiles, which reads no more of them.
+pub(crate) fn before_compiling(settings: &std::path::Path) {
+    f1::before_compiling(settings);
+}
+
+/// Whether "60 fps" counts in this run.
+pub(crate) fn sixty_runs() -> bool {
+    f1::base::begin::sixty_runs()
+}
+
 /// The menu reads what the player chose in it. (`settings`: the file they are in, which has been read.)
 pub fn load(settings: std::path::PathBuf) {
     f1::load(settings);

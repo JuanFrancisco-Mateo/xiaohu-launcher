@@ -44,6 +44,7 @@ pub(crate) mod cvv;
 mod drain;
 mod driver;
 mod driver_profile;
+mod driver_threads;
 pub(crate) mod created;
 pub mod desc;
 pub(crate) mod dlss;
@@ -67,6 +68,7 @@ mod ends;
 mod even;
 pub(crate) mod engine;
 pub(crate) mod fast;
+pub(crate) mod faster_rays;
 mod fg_times;
 mod field;
 pub(crate) mod figures;
@@ -208,7 +210,9 @@ pub use start::{Places, install};
 
 /// Makes the device this renderer draws with. An error says what the PC's cards lack. Call once, before anything else asks for a device.
 pub fn card() -> Result<(), String> {
-    card::make().map_err(|e| format!("PC renderer: {e}"))
+    card::make().map_err(|e| format!("PC renderer: {e}"))?;
+    driver_threads::keep_aside();
+    Ok(())
 }
 
 /// The maker of the card that will draw and the megabytes it has, before it is made.
@@ -350,6 +354,16 @@ pub(crate) fn card_to_be() -> Option<(windows::Win32::Graphics::Dxgi::IDXGIAdapt
 /// Whether the card of this name is an RTX 40 or 50.
 pub(crate) fn is_rtx_40_or_50(name: &str) -> bool {
     arch::is_rtx_40_or_50(name)
+}
+
+/// Whether the card of this name is an RTX 40.
+pub(crate) fn is_rtx_40(name: &str) -> bool {
+    arch::is_rtx_40(name)
+}
+
+/// Whether the player's settings want rays, and pictures generated. (Known once they are read, before there is a card.)
+pub(crate) fn rays_and_pictures_wanted() -> [bool; 2] {
+    [light::wanted(), generate::is_on()]
 }
 
 /// For an RTX 20 or 30 by its name: whether it is about as fast as an RTX 4070, and the DLSS model for it ([`arch::older_rtx`]).

@@ -2,7 +2,7 @@
 rem One-click GTA VI on Xiaohu (DLSS + frame generation). ASCII only.
 rem Tip: double-click Xiaohu-Launcher.cmd for the Xiaohu Launcher window.
 rem   PLAY_FRAMEGEN.cmd          menu
-rem   PLAY_FRAMEGEN.cmd 1..8     start that mode directly (8 = 16 GB RAM profile)
+rem   PLAY_FRAMEGEN.cmd 1..8|16  start that mode directly (8 or 16 = 16 GB RAM profile)
 rem   PLAY_FRAMEGEN.cmd check    only show paths and what is ready
 rem   PLAY_FRAMEGEN.cmd preload  preload shaders for current settings without launching the game (preload 1..9: for that mode)
 rem   PLAY_FRAMEGEN.cmd prepare  optional: prepare common shaders ahead of time (same as PREPARE-SHADERS.cmd)
@@ -90,6 +90,7 @@ if "%PICK%"=="5" goto :run
 if "%PICK%"=="6" goto :run
 if "%PICK%"=="7" goto :run
 if "%PICK%"=="8" goto :ram16
+if "%PICK%"=="16" goto :ram16
 if "%PICK%"=="9" goto :run
 echo Invalid choice "%PICK%". Starting default Mode 3 (Recommended).
 set "PICK=3"

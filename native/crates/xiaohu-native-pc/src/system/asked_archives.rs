@@ -8,6 +8,9 @@
 //!
 //! **So this is a list of what is worth preparing** ([`lists`]): the engine says of each thing where its pieces lie and how large they are when it asks for it, and these are the numbers it is
 //! found by again. Nobody has to read the archives' own lists for it.
+//!
+//! **The list that comes with the program** may lie beside these notes ([`GIVEN_FILE`], laid there by the launcher): what the game asked for in drives of ours. The game neither reads nor
+//! writes it, so the notes stay the player's own; only [`lists`] joins the two.
 #![allow(dead_code, reason = "some helpers are for tests and offline tools")]
 
 use std::collections::{BTreeMap, HashMap};
@@ -30,6 +33,11 @@ use super::streams::Piece;
 /// Subfolder inside `<cache>\textures-ahead` shared with `archives.rs` (`TX\41`/`42`).
 pub(super) const FOLDER: &str = "archives";
 const STATE_FILE: &str = "asked-rpf.bin";
+/// Laid out like the other one. But this player's game asked for none of it: its Ids are made up ([`is_made_up`]), and where the others say how often there is a rank, 255 the best.
+const GIVEN_FILE: &str = "given-rpf.bin";
+/// Of what the given list has whole and the player's game asked for a part of, the rank is this and how often: so it is worth as much as all else that game asked for so often
+/// (`textures_ahead.rs` begins at 500 for the given list and at 1000 for the player's).
+const PART_ASKED: u16 = 500;
 const MAGIC: &[u8; 16] = b"xiaohu rpfask\x02\0\0";
 /// 16 magic + 4 archive count + 4 crc32.
 const HEAD: usize = 24;
@@ -38,19 +46,23 @@ const ENTRY: usize = 28;
 /// Same 16 KiB floor as `prepared` and `textures_ahead`.
 const LEAST: u32 = 16 << 10;
 /// Cap on distinct asked archive entries (~5.2 MiB in `asked.bin`, ~23 MiB in `asked-rpf.bin`, some 45 MiB in memory).
-const MOST: usize = 400_000;
+const MOST: usize = if cfg!(test) { 64 } else { 400_000 };
+/// So many may wait to be recorded, and so many words of theirs.
 const MOST_QUEUED: usize = 1 << 16;
+const MOST_WORDS: usize = 1 << 20;
+
+const PREFIXES: [&str; 6] = [r"\??\", r"\\?\", r"\?\", "/??/", "//?/", "/?/"];
 
 /// Fast zero-allocation filter for the streaming hot path.
 fn is_game_rpf(name: &str) -> bool {
-    let bare = [r"\??\", r"\\?\", r"\?\"].iter().find_map(|prefix| name.strip_prefix(prefix)).unwrap_or(name);
+    let bare = PREFIXES.iter().find_map(|prefix| name.strip_prefix(prefix)).unwrap_or(name);
     let on_game = bare.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("g:")) || bare.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("xg:"));
     on_game && name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".rpf")
 }
 
 /// Plain relative path for a read-only game `.rpf` archive (never `t:`, saves, or startup-only `shaders.rpf`).
 fn plain_rpf(name: &str) -> Option<String> {
-    let bare = [r"\??\", r"\\?\", r"\?\"].iter().find_map(|prefix| name.strip_prefix(prefix)).unwrap_or(name);
+    let bare = PREFIXES.iter().find_map(|prefix| name.strip_prefix(prefix)).unwrap_or(name);
     let rest = if bare.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("g:")) {
         &bare[2..]
     } else if bare.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("xg:")) {
@@ -91,10 +103,16 @@ struct Ask {
     kind: u8,
 }
 
+/// Those that wait. (Its list has room for all there may be from the beginning on, or for none: then nobody records.)
+struct Queue {
+    asks: Vec<Ask>,
+    words: usize,
+}
+
 struct Watch {
     on: AtomicBool,
     ending: AtomicBool,
-    queue: Mutex<Vec<Ask>>,
+    queue: Mutex<Queue>,
     wake: Condvar,
     ended: (Mutex<bool>, Condvar),
 }
@@ -102,7 +120,7 @@ struct Watch {
 static WATCH: Watch = Watch {
     on: AtomicBool::new(false),
     ending: AtomicBool::new(false),
-    queue: Mutex::new(Vec::new()),
+    queue: Mutex::new(Queue { asks: Vec::new(), words: 0 }),
     wake: Condvar::new(),
     ended: (Mutex::new(false), Condvar::new()),
 };
@@ -134,15 +152,24 @@ impl Ask {
 
 /// Called from `streams.rs` (`read` and `read_many`). Records each archive entry by its first packed piece: how often, its total packed bytes (`>= LEAST`), where it lies, and its pieces.
 pub(super) fn asks(file: &'static File, at: u64, words: &[u64], kind: u8) {
-    if !WATCH.on.load(Relaxed) || file.each_by_itself() || !is_game_rpf(&file.name) {
+    if !WATCH.on.load(Relaxed) || file.each_by_itself() || file.others || !is_game_rpf(&file.name) {
         return;
     }
-    let Some(ask) = Ask::of(file, at, words, kind) else { return };
-    if let Ok(mut queue) = WATCH.queue.try_lock()
-        && queue.len() < MOST_QUEUED
+    // (Nobody waits here, and nothing is made longer.)
+    let Ok(mut queue) = WATCH.queue.try_lock() else { return };
+    if queue.asks.len() < queue.asks.capacity()
+        && queue.words + words.len() <= MOST_WORDS
+        && let Some(ask) = Ask::of(file, at, words, kind)
     {
-        queue.push(ask);
+        queue.words += words.len();
+        queue.asks.push(ask);
     }
+}
+
+/// Whether it is an Id of the list that comes with the program: a number between noughts. (A sum looks like that once in 2^64 times.)
+fn is_made_up(id: Id) -> bool {
+    let id = id.to_bytes();
+    id[..4] == [0u8; 4] && id[8..] == [0u8; 4]
 }
 
 /// What is known of something that was asked for.
@@ -184,7 +211,7 @@ impl Hand {
     fn record(&mut self, ask: Ask) {
         let Some(name) = plain_rpf(&ask.file.name) else { return };
         let Some(id) = prepared::id(ask.file, ask.at, ask.stored, ask.bytes, Packing::Stream) else { return };
-        let archive = self.archives.entry(name).or_insert_with(|| Archive { bytes: ask.file.bytes, time: ask.file.time, entries: HashMap::new() });
+        let archive = self.archives.entry(name.clone()).or_insert_with(|| Archive { bytes: ask.file.bytes, time: ask.file.time, entries: HashMap::new() });
         if (archive.bytes, archive.time) != (ask.file.bytes, ask.file.time) {
             // (The archive changed on disk: drop its stale Ids so they never crowd out the cap.)
             self.total = self.total.saturating_sub(archive.entries.len());
@@ -195,6 +222,20 @@ impl Hand {
         if ask.words.len() > usize::from(u16::MAX) {
             return;
         }
+        if self.total >= MOST && !archive.entries.contains_key(&id) {
+            // (No more room: each counts half of what it did, and those asked for once go. So the list follows the player, and what is asked for often stays. What a list of ours
+            // has put among them goes at once, however high it stands there: the player's game asked for none of it by these numbers.)
+            self.total = 0;
+            for archive in self.archives.values_mut() {
+                archive.entries.retain(|&id, known| {
+                    known.count /= 2;
+                    known.count != 0 && !is_made_up(id)
+                });
+                self.total += archive.entries.len();
+            }
+            self.changed = true;
+        }
+        let Some(archive) = self.archives.get_mut(&name) else { return };
         if let Some(known) = archive.entries.get_mut(&id) {
             self.changed |= known.count < u8::MAX || ask.whole_bytes > known.bytes;
             known.count = known.count.saturating_add(1);
@@ -205,6 +246,7 @@ impl Hand {
                 self.changed = true;
             }
         } else if self.total < MOST {
+            // (More than that would not be read back. If none of them went, this one stays out, and the next time they count less.)
             archive.entries.insert(id, Known { count: 1, bytes: ask.whole_bytes, place: ask.place, words: ask.words, kind: ask.kind });
             self.total += 1;
             self.changed = true;
@@ -371,37 +413,67 @@ fn decode(raw: &[u8]) -> (BTreeMap<String, Archive>, usize) {
 }
 
 impl Archive {
-    /// As the command wants it: whole things, in the order of the file.
-    fn list(&self, name: String) -> List {
-        let mut all: Vec<&Known> = self.entries.values().collect();
-        all.sort_unstable_by_key(|known| (known.place, std::cmp::Reverse(known.words.len())));
-        let (mut things, mut pieces, mut end) = (Vec::with_capacity(all.len()), Vec::new(), 0);
-        for known in all {
+    /// As the command wants it: whole things, in the order of the file. `given`: some of it, or all, is of the list that comes with the program.
+    fn list(&self, name: String, given: bool) -> List {
+        let mut all: Vec<(Id, &Known)> = self.entries.iter().map(|(&id, known)| (id, known)).collect();
+        all.sort_unstable_by_key(|(_, known)| (known.place, std::cmp::Reverse(known.words.len())));
+        let (mut things, mut pieces, mut end): (Vec<Thing>, Vec<Short>, u64) = (Vec::with_capacity(all.len()), Vec::new(), 0);
+        for (id, known) in all {
+            let rank = if given && is_made_up(id) { u16::from(known.count) } else { 0 };
             let (first, mut at) = (pieces.len(), known.place);
             for &word in known.words.iter() {
                 let piece = Piece::of(word, known.kind);
-                at += u64::from(piece.step);
+                at = at.saturating_add(u64::from(piece.step));
                 pieces.push(Short::of(&piece));
             }
             // (Some are asked for by the piece as well as whole. And nothing lies behind the end of the file.)
             if at <= end || at > self.bytes {
                 pieces.truncate(first);
+                // (The player's game asked for a part of what the given list has whole: that part is the player's own, and does not stand behind for it.)
+                if rank == 0
+                    && at <= end
+                    && let Some(whole) = things.last_mut()
+                    && whole.given != 0
+                {
+                    whole.given = whole.given.max(PART_ASKED + u16::from(known.count));
+                }
                 continue;
             }
             end = at;
-            things.push(Thing { place: known.place, first: first as u32, count: known.words.len() as u32, objects: 0, kind: archives::NO_TYPE });
+            things.push(Thing { place: known.place, first: first as u32, count: known.words.len() as u32, objects: 0, kind: archives::NO_TYPE, given: rank });
         }
         List { name, bytes: self.bytes, time: self.time, things, pieces }
     }
 }
 
-/// What the player's game has asked for, one list for each archive, with the numbers it asked with. ([`archives::lists`] has the same of what archives say of themselves.) `folder`: that
-/// for what is prepared.
+/// What the player's game has asked for, one list for each archive, with the numbers it asked with; and the list that comes with the program, if it lies there. ([`archives::lists`] has the
+/// same of what archives say of themselves.) `folder`: that for what is prepared.
 pub(super) fn lists(folder: &Path) -> Vec<List> {
     /// (The game's scripts stay what they are.)
     const NOT_THESE: &str = "script.rpf";
-    let raw = std::fs::read(folder.join(FOLDER).join(STATE_FILE)).unwrap_or_default();
-    decode(&raw).0.into_iter().filter(|(name, _)| !name.ends_with(NOT_THESE)).map(|(name, archive)| archive.list(name)).collect()
+    let read = |file: &str| decode(&std::fs::read(folder.join(FOLDER).join(file)).unwrap_or_default()).0;
+    let mut all: Vec<(String, Archive, bool)> = read(STATE_FILE).into_iter().map(|(name, archive)| (name, archive, false)).collect();
+    for (name, mut list) in read(GIVEN_FILE) {
+        // (Only what is of our list: somebody's notes under that name never take the place of the player's.)
+        list.entries.retain(|&id, _| is_made_up(id));
+        if list.entries.is_empty() {
+            continue;
+        }
+        // (Notes of an archive as it was before an update stay by themselves.)
+        let own = all.iter_mut().find(|(one, archive, _)| *one == name && (archive.bytes, archive.time) == (list.bytes, list.time));
+        match own {
+            Some((_, archive, given)) => {
+                // (4.2.1 put its list among the notes of whoever had none yet. This one takes its place.)
+                archive.entries.retain(|&id, _| !is_made_up(id));
+                archive.entries.extend(list.entries);
+                *given = true;
+            }
+            None => all.push((name, list, true)),
+        }
+    }
+    // (A name leads to an archive in the game's folder, or it is none.)
+    let is_one = |name: &str| !name.ends_with(NOT_THESE) && plain_rpf(&format!(r"g:\{name}")).as_deref() == Some(name);
+    all.into_iter().filter(|(name, ..)| is_one(name)).map(|(name, archive, given)| archive.list(name, given)).collect()
 }
 
 /// Starts the low-overhead recorder thread (`XIAOHU_NATIVE_ARCHIVES_ASKED=1`, off by default).
@@ -417,15 +489,19 @@ pub(super) fn begins(folder: &Path) {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         let mut hand = Hand::open(folder);
         tracing::info!("archives asked: recording into {} ({} entries loaded; XIAOHU_NATIVE_ARCHIVES_ASKED=1)", hand.folder.display(), hand.total);
+        // (Two lists change places, each with all the room it may need: whoever asks never makes room.)
+        let mut batch = Queue { asks: Vec::with_capacity(MOST_QUEUED), words: 0 };
+        lock(&WATCH.queue).asks = Vec::with_capacity(MOST_QUEUED);
         while !WATCH.ending.load(Relaxed) {
-            let batch = {
+            {
                 let mut queue = lock(&WATCH.queue);
-                if queue.is_empty() && !WATCH.ending.load(Relaxed) {
+                if queue.asks.is_empty() && !WATCH.ending.load(Relaxed) {
                     queue = WATCH.wake.wait_timeout(queue, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
                 }
-                std::mem::take(&mut *queue)
-            };
-            for ask in batch {
+                std::mem::swap(&mut *queue, &mut batch);
+            }
+            batch.words = 0;
+            for ask in batch.asks.drain(..) {
                 hand.record(ask);
             }
             if hand.saved.elapsed() >= SAVES {
@@ -436,7 +512,7 @@ pub(super) fn begins(folder: &Path) {
                 tracing::info!("{}", hand.summary());
             }
         }
-        let rest = std::mem::take(&mut *lock(&WATCH.queue));
+        let rest = std::mem::take(&mut lock(&WATCH.queue).asks);
         for ask in rest {
             hand.record(ask);
         }
@@ -530,11 +606,98 @@ pub(super) mod tests {
         assert!(lists(&ahead).is_empty());
     }
 
+    /// The list that comes with the program stands behind what the player's game asked for, by its ranks; the notes stay as they are; and what an older version put among them goes.
+    #[test]
+    fn the_given_list_stands_beside_the_notes() {
+        let folder = Folder::new("asked-given");
+        let ahead = folder.0.join("ahead");
+        let file = folder.file("x64a.rpf", &bytes(1 << 20, 1)).file();
+        let word = |stored: u64, bytes: u64| bytes >> 4 | stored << 28 | 3 << 62;
+        let whole = vec![word(0x4000, 0x1_0000), word(0x2000, 0x1_0000)];
+        let made_up = |n: u64| {
+            let mut id = [0u8; 12];
+            id[4..].copy_from_slice(&n.to_le_bytes());
+            Id::from_bytes(id)
+        };
+        let known = |place: u64, count: u8| Known { count, bytes: 0x2_0000, place, words: whole.clone().into_boxed_slice(), kind: 2 };
+        // The player's: a piece of a thing, and a whole one. And one that 4.2.1 put among them.
+        written_down(&ahead, file, &[(0x8010, whole[1..].to_vec(), 2), (0x2_0000, whole.clone(), 3)]);
+        let mut hand = Hand::open(ahead.join(FOLDER));
+        hand.archives.get_mut("x64a.rpf").unwrap().entries.insert(made_up(7), known(0x5_0000, 1));
+        (hand.total, hand.changed) = (3, true);
+        hand.save();
+        let notes = std::fs::read(ahead.join(FOLDER).join(STATE_FILE)).unwrap();
+        let places = |list: &List| list.things.iter().map(|thing| thing.place).collect::<Vec<_>>();
+        // Without the given list nothing is as if there could be one.
+        let all = lists(&ahead);
+        assert_eq!((all.len(), places(&all[0])), (1, vec![0x8010, 0x2_0000, 0x5_0000]));
+        assert!(all[0].things.iter().all(|thing| thing.given == 0));
+
+        let entries = HashMap::from([(made_up(1), known(0x4010, 9)), (made_up(2), known(0x3_0000, 30)), (made_up(7), known(0x4_0000, 200))]);
+        let mut given = BTreeMap::from([("x64a.rpf".to_owned(), Archive { bytes: file.bytes, time: file.time, entries })]);
+        given.insert("x64b.rpf".to_owned(), Archive { bytes: 1 << 20, time: 5, entries: HashMap::from([(made_up(8), known(0x4010, 77))]) });
+        std::fs::write(ahead.join(FOLDER).join(GIVEN_FILE), encode(&given)).unwrap();
+        let all = lists(&ahead);
+        assert_eq!(all.iter().map(|list| list.name.as_str()).collect::<Vec<_>>(), ["x64a.rpf", "x64b.rpf"]);
+        // (What the player's game asked for a part of, twice, counts as asked for twice.)
+        assert_eq!(all[0].things.iter().map(|thing| (thing.place, thing.given)).collect::<Vec<_>>(), [(0x4010, 502), (0x2_0000, 0), (0x3_0000, 30), (0x4_0000, 200)]);
+        assert_eq!((all[1].things[0].given, all[1].time), (77, 5));
+        assert_eq!(std::fs::read(ahead.join(FOLDER).join(STATE_FILE)).unwrap(), notes);
+        // One that is damaged is as none.
+        std::fs::write(ahead.join(FOLDER).join(GIVEN_FILE), &encode(&given)[..40]).unwrap();
+        assert_eq!(places(&lists(&ahead)[0]), [0x8010, 0x2_0000, 0x5_0000]);
+        // So are somebody's notes under that name: here the player's own numbers with other places.
+        let mut other = Hand::open(ahead.join(FOLDER)).archives;
+        let entries = &mut other.get_mut("x64a.rpf").unwrap().entries;
+        entries.remove(&made_up(7));
+        entries.values_mut().for_each(|known| known.place += 0x8_0000);
+        std::fs::write(ahead.join(FOLDER).join(GIVEN_FILE), encode(&other)).unwrap();
+        assert_eq!(places(&lists(&ahead)[0]), [0x8010, 0x2_0000, 0x5_0000]);
+    }
+
+    /// When there is no more room, what was asked for least goes, and what is new comes in.
+    #[test]
+    fn the_seldom_ones_make_room() {
+        let folder = Folder::new("asked-full");
+        let file = folder.file("x64a.rpf", &bytes(1 << 20, 1)).file();
+        let word = 0x40u64 >> 4 | 0x40 << 28 | 3 << 62;
+        let thing = |i: usize, often: usize| (i as u64 * 0x40, vec![word], often);
+        let mut things: Vec<_> = (0..MOST).map(|i| thing(i, 1 + i % 2)).collect();
+        things.push(thing(MOST, 1));
+        let ahead = folder.0.join("ahead");
+        written_down(&ahead, file, &things);
+        let there: Vec<u64> = lists(&ahead)[0].things.iter().map(|thing| thing.place / 0x40).collect();
+        let wanted: Vec<u64> = (0..MOST as u64).filter(|i| i % 2 == 1).chain([MOST as u64]).collect();
+        assert_eq!(there, wanted);
+    }
+
+    /// What a list of ours put among the notes makes room for the player's own, however high it stands there.
+    #[test]
+    fn ours_make_room_first() {
+        let folder = Folder::new("asked-ours-go");
+        let file = folder.file("x64a.rpf", &bytes(1 << 20, 1)).file();
+        let word = 0x40u64 >> 4 | 0x40 << 28 | 3 << 62;
+        let ahead = folder.0.join("ahead");
+        written_down(&ahead, file, &[(0, vec![word], 2)]);
+        let mut hand = Hand::open(ahead.join(FOLDER));
+        let entries = &mut hand.archives.get_mut("x64a.rpf").unwrap().entries;
+        for n in 1..MOST as u64 {
+            let mut id = [0u8; 12];
+            id[4..].copy_from_slice(&n.to_le_bytes());
+            entries.insert(Id::from_bytes(id), Known { count: u8::MAX, bytes: 0x40, place: n * 0x40, words: vec![word].into_boxed_slice(), kind: 2 });
+        }
+        hand.total = MOST;
+        hand.record(Ask::of(file, MOST as u64 * 0x40, &[word], 2).unwrap());
+        assert_eq!(hand.total, 2);
+        assert!(hand.archives["x64a.rpf"].entries.keys().all(|&id| !is_made_up(id)));
+    }
+
     #[test]
     fn plain_rpf_accepts_game_archives_only() {
         assert_eq!(plain_rpf(r"g:\x64a.rpf").as_deref(), Some("x64a.rpf"));
         assert_eq!(plain_rpf("xg:/Data/./levels/Map.RPF").as_deref(), Some(r"data\levels\map.rpf"));
         assert_eq!(plain_rpf(r"\??\g:\pack\dlc\a.rpf").as_deref(), Some(r"pack\dlc\a.rpf"));
+        assert_eq!(plain_rpf("/??/XG:/Pack/DLC/A.RPF").as_deref(), Some(r"pack\dlc\a.rpf"));
         for no in [r"g:\shaders.rpf", r"g:\data\shaders.rpf", r"t:\temp.rpf", r"c:\saves\a.rpf", r"g:\data\ttdb\a.ttpf", ""] {
             assert_eq!(plain_rpf(no), None, "{no}");
         }
@@ -580,4 +743,7 @@ pub(super) mod tests {
         forget(&folder.0.join("ahead")).unwrap();
         assert!(!state.exists() && !dir.join("asked.bin").exists());
     }
+
+    #[path = "../../asked_archives_more_tests.rs"]
+    pub(in crate::system) mod more;
 }

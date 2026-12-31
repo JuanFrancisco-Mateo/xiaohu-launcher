@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-/// The store's folder, in that for what can be made again; the file in it that whoever writes there holds; and the one that asks for an end (`native/` has the same).
-const FOLDER: &str = "textures-ahead";
+/// The file in the store's folder that whoever writes there holds, and the one that asks for an end (`native/` has the same).
 const WRITING: &str = "writing";
 const STOP: &str = "stop";
 /// So long the start of the game waits for that end.
@@ -64,7 +63,7 @@ pub(super) fn run(place: &super::Place, what: What, choice: Option<Choice>, worl
         What::Delete => "delete",
     };
     let mut other = Command::new(&maker);
-    other.args(["textures-ahead", word]).arg(place.game.parent().context("the game's folder")?).arg(place.config.cache_dir.join(FOLDER));
+    other.args(["textures-ahead", word]).arg(place.game.parent().context("the game's folder")?).arg(place.config.prepared_dir()?);
     other.arg(words(choice, world)).arg(&place.program).arg(std::process::id().to_string());
     let ended = other.stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW).status().with_context(|| format!("starting {}", maker.display()))?;
     Ok(ended.code().unwrap_or(1))
@@ -84,9 +83,8 @@ pub(crate) fn failed(why: &str) -> String {
 }
 
 /// The game is about to begin: a preparation that is under way ends, and is waited for. (One that does not write yet sees by itself that the game runs.)
-pub(super) fn make_way(cache: &Path) {
-    let folder = cache.join(FOLDER);
-    if !is_written(&folder) {
+pub(super) fn make_way(folder: &Path) {
+    if !is_written(folder) {
         return;
     }
     println!("native         textures are being prepared: that stops now, and can go on another time");
@@ -95,7 +93,7 @@ pub(super) fn make_way(cache: &Path) {
         return;
     }
     let began = Instant::now();
-    while is_written(&folder) && began.elapsed() < PATIENCE {
+    while is_written(folder) && began.elapsed() < PATIENCE {
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = std::fs::remove_file(stop);
@@ -125,12 +123,12 @@ mod tests {
     fn a_preparation_makes_way_for_the_game() {
         use std::os::windows::fs::OpenOptionsExt;
         let at = Scratch::new("ahead");
-        let folder = at.0.join(FOLDER);
-        make_way(&at.0);
+        let folder = at.0.join("textures-ahead");
+        make_way(&folder);
         assert!(!folder.exists(), "there is none, and nothing is made");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join(WRITING), b"").unwrap();
-        make_way(&at.0);
+        make_way(&folder);
         let held = std::fs::OpenOptions::new().write(true).share_mode(0).open(folder.join(WRITING)).unwrap();
         let stop = folder.join(STOP);
         let ends = std::thread::spawn(move || {
@@ -143,7 +141,7 @@ mod tests {
             drop(held);
             said
         });
-        make_way(&at.0);
+        make_way(&folder);
         assert_eq!(ends.join().unwrap(), b"game");
         assert!(!is_written(&folder) && !folder.join(STOP).exists());
     }

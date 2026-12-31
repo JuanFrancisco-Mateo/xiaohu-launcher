@@ -35,6 +35,8 @@ static OUT: AtomicU64 = AtomicU64::new(0);
 /// Windows had no memory for somebody at that moment: what is only kept goes at once, as far as it has to. Whoever wanted it asks again, and as a rule gets it.
 pub(crate) fn refused() {
     DOUBTED.store(now() + DOUBT, Relaxed);
+    // (What archives gave is only kept, too. It goes by a thread of its own.)
+    crate::system::let_go_of_hot_rpf();
 }
 
 /// Somebody asked again for as long as anybody does, and got none.

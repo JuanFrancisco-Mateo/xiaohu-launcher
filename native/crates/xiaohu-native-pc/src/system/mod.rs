@@ -14,6 +14,7 @@ pub(crate) mod file_reads;
 mod files;
 mod heap_check;
 mod heap_watch;
+mod hot_rpf;
 mod icon;
 mod imports;
 mod layouts;
@@ -21,11 +22,13 @@ pub(crate) mod memory;
 pub(crate) mod mod_textures;
 mod movies;
 mod network;
+mod packed;
 pub(crate) mod pieces;
 mod prepared;
 pub mod program;
 pub(crate) mod ram;
 mod reads;
+mod reads_waits;
 mod saves;
 pub(crate) mod screens;
 mod services;
@@ -57,15 +60,18 @@ pub use alone::alone;
 pub(crate) use classic::keep_classic_out;
 pub use ending::{after_the_one_before, end};
 pub(crate) use ending::{again, before_an_abort, broken, end_here, gone, log_beside, lost};
+pub(crate) use hot_rpf::{drop_all as drop_hot_rpf, let_go as let_go_of_hot_rpf};
 pub(crate) use imports::Ours;
 pub(crate) use memory::{Allocate, Free, allocator};
 pub use movies::libraries;
+pub use prepared::Fill;
 pub(crate) use xiaohu_native_core::patience::Patience;
+pub(crate) use reads_waits::{frame as reads_frame, line as waits_at_reads};
 pub(crate) use saves::{free_on_disk, roomy, settle as saves_settle};
 pub(crate) use skip::skip_films;
 pub use textures_ahead::run as textures_ahead;
 pub(crate) use title::by_a_name_that_fits;
-pub(crate) use threads::{ThreadIsFor, hold_render_threads, somebody_waits, thread_is_for};
+pub(crate) use threads::{ThreadIsFor, hold_render_threads, on_battery, somebody_waits, thread_is_for};
 pub use window::Messages;
 
 /// The game as the system knows it.
@@ -76,8 +82,8 @@ pub struct Game {
     pub temporary: PathBuf,
     /// Where textures are kept as they are once unpacked, and how many bytes of them; nothing: they are unpacked each time.
     pub unpacked: Option<(PathBuf, u64)>,
-    /// Where textures lie that were prepared in advance (`prepared.rs`), and up to how many bytes the game lays in there itself; nothing: they are not used.
-    pub prepared: Option<(PathBuf, u64)>,
+    /// Where textures lie that were prepared in advance (`prepared.rs`), and how much the game lays in there itself; nothing: they are not used.
+    pub prepared: Option<(PathBuf, Fill)>,
     /// The same folder, if the game is to write down there which packed pieces its archives have (`archives.rs`); nothing: it does not.
     pub lists: Option<PathBuf>,
     /// The same folder, if the game is to note which `.rpf` archive entries it asks for (`asked_archives.rs`, off by default).
@@ -208,6 +214,9 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
         store.inspect_err(|why| tracing::warn!("files: textures are unpacked each time, for {} cannot be used: {why}", folder.display())).ok()
     });
     reads::install(reading_threads(), store)?;
+    if !file_reads::changed() {
+        hot_rpf::install();
+    }
     if let Some((folder, fills)) = game.prepared.clone().filter(|_| !file_reads::changed()) {
         reads::uses_prepared(folder, fills);
     }
@@ -314,6 +323,16 @@ pub(crate) fn textures_are_a_mods() -> bool {
 /// How long the read has waited for its turn that waits the longest now.
 pub(crate) fn reads_wait() -> std::time::Duration {
     reads::longest_now()
+}
+
+/// How many pieces of textures were asked for since the start, and how many of them were prepared; nothing: nothing prepared is used.
+pub(crate) fn prepared_so_far() -> Option<[u64; 2]> {
+    reads::prepared_so_far()
+}
+
+/// Whether `XIAOHU_NATIVE_PC_AHEAD_MEASURE=1` is on (off by default).
+pub(crate) fn ahead_measure() -> bool {
+    reads::ahead_measure()
 }
 
 /// How the game's memory stands, for the log; nothing if it is not ours.

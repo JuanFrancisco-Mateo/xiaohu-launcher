@@ -298,7 +298,9 @@ static TAKEN: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 /// The maker of the renderer's card is known.
 pub(super) fn drawn_with(maker: u32, wine: bool) {
-    let asked = *ASKED.get_or_init(|| Asked::of(maker, wine, |name| std::env::var(name).ok()));
+    // (What nobody says one word may ask for: [`super::faster_rays`].)
+    let says = |name: &str| std::env::var(name).ok().or_else(|| super::faster_rays::asks(name).then(|| "1".to_owned()));
+    let asked = *ASKED.get_or_init(|| Asked::of(maker, wine, says));
     if asked != NONE {
         tracing::info!("PC renderer: for NVIDIA's cards: {asked:?}");
     }
@@ -701,6 +703,15 @@ pub(super) mod tests {
         assert_ne!(key_of(says(&[])), key_of(says(&[("XIAOHU_NATIVE_SKIP_HIDDEN", "1")])));
         // The word has no other bits.
         assert_eq!(closer() >> 2, 0);
+    }
+
+    /// "Faster ray tracing on NVIDIA" asks for the programs of the light and the closer test of single things, and for nothing else here.
+    #[test]
+    fn one_word_asks_for_the_light_and_the_closer_test() {
+        let by_the_word = |maker| Asked::of(maker, false, |name| super::super::faster_rays::asks_for(name, None).then(|| "1".to_owned()));
+        assert_eq!(by_the_word(NVIDIA), Asked { light: true, hidden: [true, false], ..says(&[]) });
+        assert_eq!(by_the_word(0x1002), NONE);
+        assert_ne!(key_of(by_the_word(NVIDIA)), key_of(says(&[])));
     }
 
     /// Who asks for nothing gets the builds without a question, as before there were others: those that ask are for their switch, or for taking turns.

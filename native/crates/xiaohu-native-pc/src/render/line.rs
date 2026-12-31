@@ -10,13 +10,16 @@
 //! outside comes back ([`super::files_card`], `fetch_back_seldom`, unless `XIAOHU_NATIVE_FETCH_BACK=0`). When nothing was outside for two minutes the line
 //! goes back, little by little, for the other program may be gone.
 //!
+//! Where nothing brings it back, that may never be: Windows leaves outside what it took, also when there is room again, and the textures would stay coarser until
+//! the game ends. With the mode for cards that run full the textures do not move ([`super::strayed`], `comes_back`), so there is no line then ([`is_on`]).
+//!
 //! What it costs: on such a card textures far away can be a step coarser. Only cards with less than 10 GiB lose detail for it: on larger ones the budgets fall by
 //! three eighths at once and come back slowly, which is too much for a hundred MiB; there the textures nobody shows make the room. The generated pictures do
 //! not go by the line.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use super::strayed::WORTH_A_WORD;
+use super::strayed::{Back, WORTH_A_WORD};
 
 const MIB: u64 = 1 << 20;
 /// So much more than what was free and what went out.
@@ -28,15 +31,26 @@ const CALM: u64 = 120_000;
 const BACK: u64 = 64 * MIB;
 const BACK_EVERY: u64 = 30_000;
 
+const SWITCH: &str = "XIAOHU_NATIVE_CARD_LINE";
+
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = super::limit::in_set("XIAOHU_NATIVE_CARD_LINE");
+        let asked = super::limit::in_set(SWITCH);
+        let on = is_on(asked, std::env::var_os(SWITCH).is_some(), super::limit::mode(), super::strayed::asked());
         if on {
             tracing::info!("PC renderer: textures in view keep clear of where Windows begins to move things out of the card (XIAOHU_NATIVE_CARD_LINE=1)");
+        } else if asked {
+            tracing::info!("PC renderer: {SWITCH} is left out of the mode for cards that run full: nothing brings back what Windows moved out then, and far textures could stay coarser ({SWITCH}=1: not left out)");
         }
         on
     })
+}
+
+/// Whether there is a line: `asked` for by its own switch (`own`) or by the set. The set's is not for the `mode` for cards that run full, unless the player has what
+/// lies outside brought `back`.
+fn is_on(asked: bool, own: bool, mode: bool, back: Back) -> bool {
+    asked && (own || !mode || back != Back::No)
 }
 
 #[derive(Debug, Default)]
@@ -156,6 +170,23 @@ mod tests {
         (0..5).for_each(|n| line.look(n * 3_000, 656 * MIB, [5_000 * MIB, ROOM], false));
         assert_eq!(play(&mut line, 15_000, &[(656, 4_000), (640, 4_000), (640, 4_000)]), 0);
         assert_eq!(play(&mut line, 24_000, &[(740, 4_000), (740, 4_000)]), ROOM / 5 / MIB);
+    }
+
+    #[test]
+    fn the_line_never_goes_back_while_something_stays_outside() {
+        let mut line = Line::default();
+        assert_eq!(play(&mut line, 0, &[(64, 700), (64, 700)]), 892);
+        // An hour with room enough: Windows brings nothing back by itself.
+        assert_eq!(play(&mut line, 6_000, &[(64, 1_000); 1_200]), 892);
+    }
+
+    #[test]
+    fn with_the_mode_for_full_cards_there_is_a_line_only_where_something_comes_back() {
+        assert!(!is_on(true, false, true, Back::No));
+        assert!(is_on(true, false, true, Back::Seldom) && is_on(true, false, true, Back::Always));
+        // Its own word goes first, and without the mode all is as it was.
+        assert!(is_on(true, true, true, Back::No) && is_on(true, false, false, Back::No));
+        assert!(!is_on(false, true, true, Back::Seldom) && !is_on(false, false, false, Back::Seldom));
     }
 
     #[test]

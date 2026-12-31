@@ -72,6 +72,7 @@ try { . (Join-Path $scripts 'launcher-language.ps1') } catch { }
 $script:NativeScriptReady = $false
 try { . (Join-Path $scripts 'launcher-native.ps1') } catch { }
 try { . (Join-Path $scripts 'textures-ahead.ps1') } catch { }
+try { . (Join-Path $scripts 'get-ready.ps1') } catch { }
 $script:XiaohuVersion = if (Get-Command Get-XiaohuVersion -ErrorAction SilentlyContinue) { Get-XiaohuVersion $repo } else { '' }
 $script:XiaohuBrand = if ($script:XiaohuVersion) { "Xiaohu v$($script:XiaohuVersion)" } else { 'Xiaohu' }
 $script:LauncherTitle = "$($script:XiaohuBrand) Launcher"
@@ -104,6 +105,16 @@ $UpdateLatestApiUrl = 'https://api.github.com/repos/larpxiaohu/xiaohu-launcher/r
 $UpdateReleasesPageUrl = 'https://github.com/larpxiaohu/xiaohu-launcher/releases'
 $UpdateLatestPageUrl = 'https://github.com/larpxiaohu/xiaohu-launcher/releases/latest'
 $UpdateUserAgent = 'Xiaohu-Launcher'
+# Where updates are asked for, in this order; one line is one home. Kind 'github', or 'forgejo' for Forgejo and Gitea. Https only.
+# With GitHub alone nothing is asked but what was always asked. Every further line is asked once a day at the most, and a newer
+# version there is taken even when the first home answers. Its packages must be called Xiaohu-Victory-Nvidia-<tag>.zip and .zip.sig.
+# Wherever a package comes from, only our key in RELEASE\release-key.pub lets it in. The form of a second line:
+#   @{ Kind = 'forgejo'; Api = 'https://<host>/api/v1/repos/<owner>/<repo>/releases/latest'; Page = 'https://<host>/<owner>/<repo>/releases' }
+$UpdateSources = @(
+    @{ Kind = 'github'; Api = $UpdateLatestApiUrl; Page = $UpdateReleasesPageUrl }
+)
+# With more than one home: the longest one of them may take to answer, all its requests together.
+$UpdateSourceTimeoutMs = 6000
 $UpdateCheckIniKey = 'update_last_check_utc'
 # The camera suite has releases of its own (scripts\camera-suite.ps1 picks the one this program can load).
 $CameraSuiteReleasesApiUrl = 'https://api.github.com/repos/larpxiaohu/replay-editor/releases?per_page=30'
@@ -559,7 +570,7 @@ function Get-WindowGameIni {
 function Save-GameIniChoices($Choices) {
     $sixty = ''
     if ($Choices.Contains('fps60') -and $script:NativeScriptReady -and -not ($SelfTest -or $Snapshot -or $script:ReadOnlyMode)) {
-        try { if ((Clear-NativeSixtyKept (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo)) -eq 'plays') { $sixty = ' (Native is running: what its F1 menu says of 60 fps still counts there.)' } }
+        try { if ((Clear-NativeSixtyKept (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo) ("$($Choices['fps60'].Value)" -eq 'on')) -eq 'plays') { $sixty = ' (Native is running: what its F1 menu says of 60 fps still counts there.)' } }
         catch { $sixty = " (What Native's F1 menu says of 60 fps could not be changed: $($_.Exception.Message))" }
     }
     # The other rows as well, while Native is the engine: what its F1 menu kept of a row comes first there, and a change here would be saved and do nothing.
@@ -1350,6 +1361,8 @@ $ModeConflictEnglish = @{
     undone_part = 'Put back what had not been changed since.'
     close_game  = 'Close the game first, then choose again.'
     fg_default  = 'as the mode has it'
+    fg_off      = 'Frame generation was turned off, because {0} plays without it. You can turn it on again in F1 or in Settings.'
+    fg_off_next = 'The game is still running. Frame generation goes off at the next PLAY, because {0} plays without it.'
     n_console   = 'Console'
     n_ram16     = '16 GB RAM profile'
     n_card6     = '6 GB VRAM profile'
@@ -1465,7 +1478,8 @@ function Get-ModeConflicts {
         [string]$Engine = 'classic',
         [int64]$CardMB = 0,
         [hashtable]$OldFileMap = @{},
-        [bool]$Radeon = $false
+        [bool]$Radeon = $false,
+        [switch]$BothEngines
     )
     $want = Get-ModeExpectedValues $Mode $Engine $CardMB $Radeon
     $map = New-Object 'System.Collections.Specialized.OrderedDictionary' ([StringComparer]::OrdinalIgnoreCase)
@@ -1535,21 +1549,48 @@ function Get-ModeConflicts {
     }
 
     # 3. Frame Generation
-    $fgKeys = @('XIAOHU_FRAME_GENERATION', 'VICTORY_FRAMEGEN_X', 'VICTORY_MENU_FRAMEGEN', 'VICTORY_FRAME_GENERATION', 'XIAOHU_FRAMEGEN', 'XIAOHU_FRAMEGEN_X', 'VICTORY_FRAMEGEN', 'GTA6_FRAMEGEN_X')
+    $checkNative = $isNative -or $BothEngines
+    $fgKeys = @(if ($checkNative) { 'XIAOHU_NATIVE_FRAME_GENERATION', 'XIAOHU_SETTING_FRAME_GENERATION' }) + @('XIAOHU_FRAME_GENERATION', 'VICTORY_FRAMEGEN_X', 'VICTORY_MENU_FRAMEGEN', 'VICTORY_FRAME_GENERATION', 'XIAOHU_FRAMEGEN', 'XIAOHU_FRAMEGEN_X', 'VICTORY_FRAMEGEN', 'GTA6_FRAMEGEN_X')
+    $fgKindKeys = @('VICTORY_FSR_FRAMEGEN', 'VICTORY_MVFG', 'VICTORY_VFG_X')
+    $fgKindOn = @($fgKindKeys | Where-Object { $fileMap.Contains($_) -and "$($fileMap[$_])".Trim().ToLowerInvariant() -notin '', '0', 'off', 'false', 'no', 'default', 'auto' }).Count -gt 0
     $fgFile = & $fileLookup $fgKeys
     $fgFileNorm = if ($fgFile.Val) { ConvertTo-ModeFg $fgFile.Val } else { '' }
-    $fgGame = if (-not $fgFile.Cleared) { ConvertTo-ModeFg (& $iniVal $GameIni 'frame_generation') } else { '' }
-    $fgNat = if ($isNative) { ConvertTo-ModeFg (& $iniVal $NativeIni 'frame_generation') } else { '' }
-    $fgEff = if ($fgNat) { $fgNat } elseif ($fgFileNorm) { $fgFileNorm } elseif ($fgGame) { $fgGame } else { '' }
-    # (An empty line is off in this folder's file; in the older one the game passes over it.)
-    if (-not $isNative -and -not $useOld -and -not $fgFile.Val -and $fileMap.Contains('VICTORY_MENU_FRAMEGEN')) { $fgEff = 'off' }
-    if ($null -ne $want.FgOn -and $fgEff -and ($fgEff -ne 'off') -ne $want.FgOn) {
-        $fgOwn = & $isOwnOnly 'VICTORY_MENU_FRAMEGEN' $fgKeys ($fgGame -ne '') ($fgNat -ne '')
-        [void]$list.Add([pscustomobject]@{
-            Row = 'frame_generation'; Current = $fgEff; ModeWants = $(if ($want.FgOn) { 'on' } else { 'off' }); OwnOnly = $fgOwn
-            InFile = ($fgFileNorm -ne '' -or $fgFile.Keys.Count -gt 0); InGameIni = ((& $iniVal $GameIni 'frame_generation') -ne '')
-            InNativeIni = ($fgNat -ne ''); InNativeMenu = $false
-        })
+    $fgGame = if (-not $fgFile.Cleared -or $BothEngines) { ConvertTo-ModeFg (& $iniVal $GameIni 'frame_generation') } else { '' }
+    $fgNat = if ($checkNative) { ConvertTo-ModeFg (& $iniVal $NativeIni 'frame_generation') } else { '' }
+    if ($BothEngines -and $want.FgOn -eq $false) {
+        $fgFileAnyOn = $fgKindOn -or (@($fgKeys | Where-Object { $fileMap.Contains($_) -and (ConvertTo-ModeFg "$($fileMap[$_])") -notin '', 'off' }).Count -gt 0)
+        $fgGameOn = ($fgGame -notin '', 'off')
+        $fgNatOn = ($fgNat -notin '', 'off')
+        if ($fgFileAnyOn -or $fgGameOn -or $fgNatOn) {
+            # (Each place by itself, for a choice that is finished later: Native's own file, the lines that turn it on, Classic's settings.ini.)
+            $fgLines = @(foreach ($k in $fgKeys + $fgKindKeys) {
+                if (-not $fileMap.Contains($k)) { continue }
+                $v = "$($fileMap[$k])".Trim().ToLowerInvariant()
+                $lit = if ($fgKindKeys -contains $k) { $v -notin '', '0', 'off', 'false', 'no', 'default', 'auto' } else { (ConvertTo-ModeFg $v) -notin '', 'off' }
+                if ($lit) { $v -replace '[^a-z0-9.]' }
+            }) -join '+'
+            $fgEach = @($(if ($fgNatOn) { $fgNat } else { 'off' }), $(if ($fgLines) { $fgLines } else { 'off' }), $(if ($fgGameOn) { $fgGame } else { 'off' })) -join ','
+            $fgCurr = if ($fgNatOn) { $fgNat } elseif ($fgFileNorm -notin '', 'off') { $fgFileNorm } elseif ($fgGameOn) { $fgGame } else { 'on' }
+            [void]$list.Add([pscustomobject]@{
+                Row = 'frame_generation'; Current = $fgCurr; ModeWants = 'off'; OwnOnly = $false
+                InFile = $fgFileAnyOn; InGameIni = $fgGameOn; InNativeIni = $fgNatOn; InNativeMenu = $false; Each = $fgEach
+            })
+        }
+    } else {
+        $fgEff = if ($fgNat) { $fgNat } elseif ($fgFileNorm) { $fgFileNorm } elseif ($fgGame) { $fgGame } else { '' }
+        # (An empty line is off in this folder's file; in the older one the game passes over it.)
+        if (-not $isNative -and -not $useOld -and -not $fgFile.Val -and $fileMap.Contains('VICTORY_MENU_FRAMEGEN')) { $fgEff = 'off' }
+        # Legacy kind-specific switches (VICTORY_FSR_FRAMEGEN, VICTORY_MVFG, VICTORY_VFG_X): 0/off only means "not this kind"
+        # and values like 4 mean FSR 4 (not "4x"), so they only count as on when a mode asks for no frame generation.
+        if ($want.FgOn -eq $false -and $fgKindOn -and (-not $fgEff -or $fgEff -eq 'off')) { $fgEff = 'on' }
+        if ($null -ne $want.FgOn -and $fgEff -and ($fgEff -ne 'off') -ne $want.FgOn) {
+            $fgOwn = (-not $fgKindOn) -and (& $isOwnOnly 'VICTORY_MENU_FRAMEGEN' $fgKeys ($fgGame -ne '') ($fgNat -ne ''))
+            [void]$list.Add([pscustomobject]@{
+                Row = 'frame_generation'; Current = $fgEff; ModeWants = $(if ($want.FgOn) { 'on' } else { 'off' }); OwnOnly = $fgOwn
+                InFile = ($fgFileNorm -ne '' -or $fgFile.Keys.Count -gt 0 -or ($want.FgOn -eq $false -and $fgKindOn)); InGameIni = ((& $iniVal $GameIni 'frame_generation') -ne '')
+                InNativeIni = ($fgNat -ne ''); InNativeMenu = $false
+            })
+        }
     }
 
     # 4. Upscaler Off (only when the chosen mode expects frame generation, which needs an upscaler)
@@ -1679,16 +1720,19 @@ function Apply-ModeValues {
         [int64]$CardMB = 0,
         [hashtable]$GameIni = $null,
         [hashtable]$OldFileMap = @{},
-        [bool]$Radeon = $false
+        [bool]$Radeon = $false,
+        [string[]]$OnlyRows = @(),
+        [switch]$BothEngines
     )
     if ($script:ReadOnlyMode) { throw 'refusing to change settings in read-only mode' }
     $hadFile = [bool]($SettingsPath -and [IO.File]::Exists($SettingsPath))
     $curEntries = if ($hadFile) { Read-SettingsFile $SettingsPath } else { New-Object System.Collections.ArrayList }
     $lIni = Read-LauncherIni $LauncherDir
     $gIni = if ($null -ne $GameIni) { $GameIni } elseif ($GameIniPath -and [IO.File]::Exists($GameIniPath)) { Read-GameIniPathRows $GameIniPath } else { @{} }
-    $natRows = if ($Engine -eq 'native' -and $NativePlace -and (Get-Command Read-NativeKeptRows -ErrorAction SilentlyContinue)) { Read-NativeKeptRows $NativePlace } else { @{ Ini = @{}; Menu = @{}; IniPath = ''; MenuPath = '' } }
+    $natRows = if (($Engine -eq 'native' -or $BothEngines) -and $NativePlace -and (Get-Command Read-NativeKeptRows -ErrorAction SilentlyContinue)) { Read-NativeKeptRows $NativePlace } else { @{ Ini = @{}; Menu = @{}; IniPath = ''; MenuPath = '' } }
 
-    $conflicts = @(Get-ModeConflicts -Mode $Mode -Entries $curEntries -Ini $lIni -GameIni $gIni -NativeIni $natRows.Ini -NativeMenu $natRows.Menu -Engine $Engine -CardMB $CardMB -OldFileMap $OldFileMap -Radeon $Radeon)
+    $conflicts = @(Get-ModeConflicts -Mode $Mode -Entries $curEntries -Ini $lIni -GameIni $gIni -NativeIni $natRows.Ini -NativeMenu $natRows.Menu -Engine $Engine -CardMB $CardMB -OldFileMap $OldFileMap -Radeon $Radeon -BothEngines:$BothEngines)
+    if ($OnlyRows -and $OnlyRows.Count) { $conflicts = @($conflicts | Where-Object { $OnlyRows -contains $_.Row }) }
     if (-not $conflicts.Count) { return @{ Changed = $false; Rows = @() } }
 
     $rows = @($conflicts | ForEach-Object { $_.Row })
@@ -1755,8 +1799,19 @@ function Apply-ModeValues {
                     foreach ($k in 'VICTORY_MENU_RES', 'VICTORY_RESOLUTION') { & $recordAndClear $k ($shadowNeeded -or $beforeMap.ContainsKey($k)) }
                 }
                 'frame_generation' {
-                    foreach ($k in 'XIAOHU_FRAME_GENERATION', 'VICTORY_FRAME_GENERATION', 'XIAOHU_FRAMEGEN', 'XIAOHU_FRAMEGEN_X', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'GTA6_FRAMEGEN_X') { & $recordAndClear $k $false }
-                    & $recordAndClear 'VICTORY_MENU_FRAMEGEN' $false   # (out, not empty: empty is "off")
+                    $fgDropKeys = @('XIAOHU_FRAME_GENERATION', 'VICTORY_FRAME_GENERATION', 'XIAOHU_FRAMEGEN', 'XIAOHU_FRAMEGEN_X', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'GTA6_FRAMEGEN_X', 'VICTORY_MENU_FRAMEGEN')
+                    if ($Engine -eq 'native' -or $BothEngines) { $fgDropKeys = @('XIAOHU_NATIVE_FRAME_GENERATION', 'XIAOHU_SETTING_FRAME_GENERATION') + $fgDropKeys }
+                    foreach ($k in $fgDropKeys) {
+                        if ($c.ModeWants -eq 'off' -and $beforeMap.ContainsKey($k) -and (ConvertTo-ModeFg "$($beforeMap[$k])") -in '', 'off') { continue }
+                        & $recordAndClear $k $false   # (out, not empty: empty is "off")
+                    }
+                    if ($c.ModeWants -eq 'off') {
+                        foreach ($k in 'VICTORY_FSR_FRAMEGEN', 'VICTORY_MVFG', 'VICTORY_VFG_X') {
+                            if ($beforeMap.ContainsKey($k) -and "$($beforeMap[$k])".Trim().ToLowerInvariant() -notin '', '0', 'off', 'false', 'no', 'default', 'auto') {
+                                & $recordAndClear $k $false
+                            }
+                        }
+                    }
                 }
                 'upscaler' {
                     & $recordAndClear 'XIAOHU_UPSCALER' $false
@@ -1787,7 +1842,7 @@ function Apply-ModeValues {
 
     # 3. Update Native's own settings.ini and menu_style.ini when Native is chosen (guarded by Assert-NativeWrite).
     $natIniChanged = $false; $natMenuChanged = $false
-    if ($Engine -eq 'native' -and $NativePlace) {
+    if (($Engine -eq 'native' -or $BothEngines) -and $NativePlace) {
         $natIniKeys = @($conflicts | Where-Object { $_.InNativeIni -and $_.Row -in 'resolution', 'frame_generation', 'upscaler', 'frame_rate', 'ray_tracing' } | ForEach-Object { $_.Row })
         if ($natIniKeys.Count -and $natRows.IniPath -and [IO.File]::Exists($natRows.IniPath) -and (Get-Command Set-NativeIniKeysDefault -ErrorAction SilentlyContinue)) {
             & $keepCopy $natRows.IniPath $ModeBackupNatIni
@@ -1806,6 +1861,7 @@ function Apply-ModeValues {
         return @{ Changed = $false; Rows = @() }
     }
 
+    if (@($conflicts | Where-Object { $_.Row -eq 'frame_generation' }).Count -and $lIni.ContainsKey('native_chose_fg')) { [void]$undoKeys.Add("l:native_chose_fg:$($lIni['native_chose_fg'])"); $lIni.Remove('native_chose_fg') }
     # 4. What "Put back" needs to know, into launcher.ini.
     if ($fileChanged) {
         $lIni['mode_undo_file'] = "$(if ($hadFile) { 'had' } else { 'new' }):$(Get-ModeFileSha256 $SettingsPath)"
@@ -1826,6 +1882,9 @@ function Apply-ModeValues {
     if ($undoKeys.Count) { $lIni['mode_undo_keys'] = ($undoKeys -join '|') }
     if ($touchedOwnNames.Count -and (Get-Command Get-OwnMarks -ErrorAction SilentlyContinue)) {
         $ownNow = Get-OwnMarks $lIni
+        # (Whose a line was goes back with it: the launcher's own stays the launcher's.)
+        $ownWas = @($touchedOwnNames | Select-Object -Unique | Where-Object { $ownNow.Contains($_) } | ForEach-Object { "o:${_}:$($ownNow[$_])" })
+        if ($ownWas.Count) { $lIni['mode_undo_keys'] = (@("$($lIni['mode_undo_keys'])" | Where-Object { $_ }) + $ownWas) -join '|' }
         foreach ($tn in $touchedOwnNames) { $ownNow.Remove($tn) }
         Set-OwnMarks $lIni $ownNow
     }
@@ -1852,7 +1911,7 @@ function Undo-ModeValues {
     if (-not $lIni.ContainsKey('mode_undo_mode')) { return @{ Restored = $false; Partial = $false } }
     $wasMode = "$($lIni['mode_undo_mode'])"
     $partial = $false
-    $parsedKeys = @("$($lIni['mode_undo_keys'])" -split '\|' | Where-Object { $_ -match '^(f|i|ni|nm):([^:]+):(.*)$' } | ForEach-Object { @{ Kind = $Matches[1]; Key = $Matches[2]; Old = $Matches[3] } })
+    $parsedKeys = @("$($lIni['mode_undo_keys'])" -split '\|' | Where-Object { $_ -match '^(f|i|ni|nm|l|o):([^:]+):(.*)$' } | ForEach-Object { @{ Kind = $Matches[1]; Key = $Matches[2]; Old = $Matches[3] } })
 
     # 1. victory-settings.txt
     if ($lIni.ContainsKey('mode_undo_file') -and $SettingsPath) {
@@ -1944,6 +2003,15 @@ function Undo-ModeValues {
         }
     }
 
+    foreach ($pk in @($parsedKeys | Where-Object { $_.Kind -eq 'l' })) {
+        if (-not $lIni.ContainsKey($pk.Key)) { $lIni[$pk.Key] = $pk.Old }
+    }
+    $ownBack = @($parsedKeys | Where-Object { $_.Kind -eq 'o' })
+    if ($ownBack.Count -and (Get-Command Get-OwnMarks -ErrorAction SilentlyContinue)) {
+        $ownNow = Get-OwnMarks $lIni; $lineNow = Get-EntriesKeyMap (Read-SettingsFile $SettingsPath)
+        foreach ($pk in $ownBack) { if ($lineNow.ContainsKey($pk.Key) -and "$($lineNow[$pk.Key])" -ceq $pk.Old) { $ownNow[$pk.Key] = $pk.Old } }
+        Set-OwnMarks $lIni $ownNow
+    }
     Clear-ModeUndo $lIni $LauncherDir
     Write-LauncherIni $LauncherDir $lIni
     return @{ Restored = $true; Partial = $partial; Mode = $wasMode }
@@ -2507,7 +2575,7 @@ function Get-FgSmallCardHint([string]$FrameGenId, [int64]$CardMB, [int64]$Card6B
 }
 
 # Builds the structured settings model from the JSON schema, victory-settings.txt entries, locale catalog, and launcher.ini.
-function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}, [string]$GpuName = '', [int64]$CardMB = 0, [int64]$Card8BelowMB = 10000, [string]$XessRoot = '', [int]$ScreenHz = -1, [string]$Engine = 'classic', [string]$RtDefault = '') {
+function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}, [string]$GpuName = '', [int64]$CardMB = 0, [int64]$Card8BelowMB = 10000, [string]$XessRoot = '', [int]$ScreenHz = -1, [string]$Engine = 'classic', [string]$RtDefault = '', [string]$SixtyGpu = $GpuName) {
     $msgs = $LocaleInfo.Messages
     $keyMap = Get-EntriesKeyMap $Entries
     $managed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -2550,8 +2618,8 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
             $sid = [string]$s.id
             if ($notNvidia -and $sid -in @('reflex', 'dlss_preset', 'mfg_unlocker')) { continue }
             if ($isIntelGpu -and $sid -eq 'antilag2') { continue }
-            # (For an RTX. The program itself looks at the card too.)
-            if ($sid -eq 'fps60' -and $GpuName -and -not (Test-NativeSixtyCard $GpuName)) { continue }
+            # (For an RTX and the newer Radeons. The program itself looks at the card too. $SixtyGpu: the one Native draws with, Get-SixtyGpu.)
+            if ($sid -eq 'fps60' -and $SixtyGpu -and -not (Test-NativeSixtyCard $SixtyGpu)) { continue }
             if (-not $isAmdGpu -and $sid -in @('radeon_fast', 'radeon_test')) { continue }
             if ($isGtx16 -and $sid -in @('dlss_preset', 'mfg_unlocker', 'ray_tracing', 'dlss_rr_shadows', 'steady_shadows', 'indoor_light', 'reflection_rays')) { continue }
             # On by themselves on every maker's card but Intel's (victory.exe: brain::on_by_itself).
@@ -2771,7 +2839,7 @@ function Get-PlayScalePercent([bool]$Native, [int64]$CardMB = 0, [bool]$Radeon =
     elseif ($Native -and $script:Mode -and (Get-Command Get-NativePlayLine -ErrorAction SilentlyContinue)) {
         try {
             $plan = $script:StartVisualPlan
-            $start = if ($plan -and $plan.CanUpgrade -and $script:Mode -eq $plan.Mode -and ($script:IsFreshVisualStart -or "$((Read-LauncherIni $script:SettingsDir)[$NativeStartVisKey])" -in '1', 'offer')) { [string]$plan.NativeScale } else { '' }
+            $start = if ($plan -and $script:Mode -eq $plan.Mode -and ($script:IsFreshVisualStart -or "$((Read-LauncherIni $script:SettingsDir)[$NativeStartVisKey])" -in '1', 'offer')) { [string]$plan.NativeScale } else { '' }
             foreach ($p in (Get-NativePlayLine $script:Mode (Resolve-RenderScale "$($script:RenderScale)") $CardMB -Radeon $Radeon -StartScale $start) -split ';') {
                 if ($p -match '^upscaler_mode=(.+)$') { $part = $Matches[1] }
             }
@@ -4727,6 +4795,215 @@ function Invoke-CheckReleaseUpdate {
     }
 }
 
+# The homes of $UpdateSources that can be used: a known kind, and https addresses with nothing of a sign-in in them.
+function Get-UpdateSourceList([object[]]$Sources) {
+    foreach ($s in $Sources) {
+        if ($s -isnot [hashtable] -or "$($s.Kind)" -cnotin 'github', 'forgejo') { continue }
+        $api = "$($s.Api)" -as [Uri]; $page = "$($s.Page)".TrimEnd('/') -as [Uri]
+        if (@($api, $page | Where-Object { $_ -and $_.IsAbsoluteUri -and $_.Scheme -ceq 'https' -and $_.Host -and -not $_.UserInfo }).Count -ne 2) { continue }
+        if ($s.Kind -ceq 'forgejo' -and $api.Host -ine $page.Host) { continue }
+        @{ Kind = [string]$s.Kind; Api = [string]$s.Api; Page = "$($s.Page)".TrimEnd('/') }
+    }
+}
+
+# One request to a home of updates, over after $TimeoutMs whatever the host does: the time limits of .NET count neither the look-up
+# of the name nor a host that sends one letter a second. It follows no redirect and reads 2 MB at the most.
+function Invoke-UpdateSourceRequest {
+    param([Parameter(Mandatory)][string]$Url, [string]$Method = 'GET', [string]$Accept = 'application/json', [string]$UserAgent = $UpdateUserAgent, [int]$TimeoutMs = 6000, [int]$MaxBytes = 2MB)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $name = ([Uri]$Url).Host
+    $said = @{ Ok = $false; StatusCode = 0; Body = ''; Location = ''; Offline = $true; Error = "Offline or unable to reach $name. Check your internet connection and try again." }
+    $slow = "$name did not answer in time."
+    $req = $null; $resp = $null; $body = $null
+    try {
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Method = $Method
+        $req.UserAgent = $UserAgent
+        $req.Accept = $Accept
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.AllowAutoRedirect = $false
+        # A proxy that asks for the Windows sign-in gets it, as the browser gives it.
+        try { if ($req.Proxy) { $req.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } } catch { }
+        $task = $req.GetResponseAsync()
+        try {
+            if (-not $task.Wait($TimeoutMs)) { $said.Error = $slow; return $said }
+            $resp = $task.Result
+        } catch {
+            for ($e = $_.Exception; $null -ne $e -and $e -isnot [System.Net.WebException]; $e = $e.InnerException) { }
+            if ($null -eq $e -or $e.Response -isnot [System.Net.HttpWebResponse]) { return $said }
+            $resp = $e.Response
+        }
+        $said.Offline = $false
+        $said.StatusCode = [int]$resp.StatusCode
+        $said.Location = [string]$resp.Headers['Location']
+        $said.Error = "$name answered with HTTP $($said.StatusCode)."
+        if ($said.StatusCode -lt 200 -or $said.StatusCode -ge 300) { return $said }
+        $in = $resp.GetResponseStream()
+        $body = New-Object IO.MemoryStream
+        $buf = New-Object byte[] 65536
+        while ($true) {
+            $left = $TimeoutMs - [int]$clock.ElapsedMilliseconds
+            $task = if ($left -gt 0) { $in.ReadAsync($buf, 0, $buf.Length) } else { $null }
+            if ($null -eq $task -or -not $task.Wait($left)) { $said.Error = $slow; return $said }
+            if ($task.Result -le 0) { break }
+            $body.Write($buf, 0, $task.Result)
+            if ($body.Length -gt $MaxBytes) { $said.Error = "$name answered with far too much."; return $said }
+        }
+        $said.Body = [Text.Encoding]::UTF8.GetString($body.ToArray())
+        $said.Ok = $true; $said.Error = ''
+        return $said
+    } catch {
+        $said.Ok = $false
+        return $said
+    } finally {
+        # (Abort first: closing an answer that never ends would wait for its end.)
+        if ($null -ne $req) { try { $req.Abort() } catch { } }
+        if ($null -ne $resp) { try { $resp.Dispose() } catch { } }
+        if ($null -ne $body) { $body.Dispose() }
+    }
+}
+
+# The same, sent on by the host to another of its own https addresses (a project that was renamed), but never to another host.
+# For HEAD the answer is the address it is sent on to, not followed. $HttpAsk: made-up answers, for the tests.
+function Read-UpdateSource([string]$Url, [string]$Method, [string]$Accept, [string]$UserAgent, [int]$TimeoutMs, [scriptblock]$HttpAsk = $null) {
+    $hopClock = [Diagnostics.Stopwatch]::StartNew()
+    $at = [Uri]$Url
+    for ($hop = 0; $hop -lt 4; $hop++) {
+        $hopLeft = $TimeoutMs - [int]$hopClock.ElapsedMilliseconds
+        if ($hopLeft -le 0) { return @{ Ok = $false; StatusCode = 0; Body = ''; Location = ''; Offline = $true; Error = "$($at.Host) did not answer in time." } }
+        $r = if ($null -ne $HttpAsk) { & $HttpAsk $at.AbsoluteUri $Method $Accept $UserAgent $hopLeft } else { Invoke-UpdateSourceRequest -Url $at.AbsoluteUri -Method $Method -Accept $Accept -UserAgent $UserAgent -TimeoutMs $hopLeft }
+        if ($r.StatusCode -notin 301, 302, 303, 307, 308) { return $r }
+        $to = $null
+        try { $to = New-Object Uri($at, [string]$r.Location) } catch { }
+        if (-not $r.Location -or $null -eq $to -or $to.Scheme -cne 'https' -or $to.Host -ine $at.Host -or $to.Port -ne $at.Port -or $to.UserInfo) { break }
+        if ($Method -eq 'HEAD') { $r.Location = $to.AbsoluteUri; return $r }
+        $at = $to
+    }
+    return @{ Ok = $false; StatusCode = 0; Body = ''; Location = ''; Offline = $false; Error = "$($at.Host) sends the update check on to another address, which is not followed." }
+}
+
+# The offer of a version by its number alone, in the form Invoke-CheckReleaseUpdate gives it. The addresses are made from the page in
+# our own list, never taken from an answer.
+function New-UpdateSourceOffer([hashtable]$Source, [string]$LocalVersion, [string]$Tag) {
+    $sv = ConvertTo-UpdateSemVer $Tag
+    $newer = (Compare-UpdateVersion $LocalVersion $Tag) -eq 1
+    $zip = "Xiaohu-Victory-Nvidia-$Tag.zip"
+    return @{
+        Ok = $true; Offline = $false; HasUpdate = $newer; UpToDate = (-not $newer); ViaRedirect = $false
+        LocalVersion = (ConvertTo-UpdateSemVer $LocalVersion).Text; RemoteVersion = $sv.Text; RemoteTag = $Tag
+        BannerText = "Xiaohu v$($sv.Text) is out"; NotesUrl = "$($Source.Page)/tag/$Tag"
+        HasAssets = $true; ZipName = $zip; ZipUrl = "$($Source.Page)/download/$Tag/$zip"; ZipSize = [int64]0; SigName = "$zip.sig"; SigUrl = "$($Source.Page)/download/$Tag/$zip.sig"
+        MissingError = ''; Error = ''
+    }
+}
+
+# What one of several homes says, in the form of Invoke-CheckReleaseUpdate. Whatever is wrong with the answer: Ok = $false, never an error.
+function Get-UpdateSourceAnswer([hashtable]$Source, [string]$LocalVersion, [string]$UserAgent, [int]$TimeoutMs, [scriptblock]$HttpAsk = $null) {
+    $srcClock = [Diagnostics.Stopwatch]::StartNew()
+    $bad = @{ Ok = $false; Offline = $false; HasUpdate = $false; UpToDate = $false; LocalVersion = $LocalVersion; Error = 'Update check returned unreadable release data.'; NotesUrl = $Source.Page }
+    try {
+        if ($Source.Kind -ceq 'github') {
+            # (Two thirds of the time for GitHub's API, what is left for the way past it.)
+            $askApi = { param($u, $h, $t) Read-UpdateSource $u 'GET' $h['Accept'] $h['User-Agent'] ([int]($srcLimit * 2 / 3)) $srcAsk }
+            $askPage = { param($u, $ua, $t) "$((Read-UpdateSource $u 'HEAD' '*/*' $ua ($srcLimit - [int]$srcClock.ElapsedMilliseconds) $srcAsk).Location)" }
+            $srcLimit = $TimeoutMs; $srcAsk = $HttpAsk
+            $res = Invoke-CheckReleaseUpdate -LocalVersion $LocalVersion -ApiUrl $Source.Api -LatestPageUrl "$($Source.Page)/latest" -UserAgent $UserAgent -HttpGet $askApi -HttpRedirect $askPage
+        } else {
+            $r = Read-UpdateSource $Source.Api 'GET' 'application/json' $UserAgent $TimeoutMs $HttpAsk
+            if (-not $r.Ok) { $bad.Offline = [bool]$r.Offline; $bad.Error = [string]$r.Error; return $bad }
+            $rel = ConvertFrom-Json -InputObject ([string]$r.Body) -ErrorAction Stop
+            if ($null -eq $rel -or $rel -is [array] -or $rel.tag_name -isnot [string] -or $rel.draft -isnot [bool] -or $rel.prerelease -isnot [bool] -or $null -eq (ConvertTo-UpdateSemVer $rel.tag_name)) { return $bad }
+            $res = New-UpdateSourceOffer $Source $LocalVersion $rel.tag_name
+            $res.HasUpdate = $res.HasUpdate -and -not $rel.draft -and -not $rel.prerelease
+            $files = @($rel.assets | Where-Object { $_ })
+            $zip = @($files | Where-Object { "$($_.name)" -ceq $res.ZipName })
+            $sig = @($files | Where-Object { "$($_.name)" -ceq $res.SigName })
+            if (-not $zip.Count) { $res.HasAssets = $false; $res.MissingError = "This release has no package $($res.ZipName) attached." }
+            elseif (-not $sig.Count) { $res.HasAssets = $false; $res.MissingError = "This release is missing its signature file ($($res.SigName))." }
+            elseif ("$($zip[0].size)" -match '^[0-9]{1,15}$') { $res.ZipSize = [int64]$zip[0].size }
+        }
+        # A version with something behind its number is a try-out, whatever the home calls it.
+        if ($res.HasUpdate -and "$($res.RemoteTag)" -cnotmatch '^[vV]?[0-9]+\.[0-9]+\.[0-9]+$') { $res.HasUpdate = $false }
+        if ($res.Ok) { $res.UpToDate = -not $res.HasUpdate }
+        return $res
+    } catch { return $bad }
+}
+
+# What launcher.ini keeps of every home after the first, in update_source_<n>: when it was asked, what it had ('-': nothing newer) and which
+# address that was. By address: Due (a day has passed, or another home stands in that line now) and Tag.
+function Get-UpdateSourceKept([hashtable]$Ini, [object[]]$Sources, [DateTime]$NowUtc = ([DateTime]::UtcNow)) {
+    $kept = @{}
+    $list = @(Get-UpdateSourceList $Sources)
+    for ($i = 1; $i -lt $list.Count; $i++) {
+        $said = "$($Ini["update_source_$($i + 1)"])" -split ' '
+        $mine = $said.Count -eq 3 -and $said[2] -ceq $list[$i].Api
+        $kept[$list[$i].Api] = @{
+            Due = (-not $mine) -or (Test-ShouldAutoCheckUpdate @{ at = $said[0] } $NowUtc 'at')
+            Tag = $(if ($mine -and $said[1] -cmatch '^[vV]?[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$') { $said[1] } else { '' })
+        }
+    }
+    return $kept
+}
+function Set-UpdateSourceKept([string]$Dir, [hashtable]$Notes, [object[]]$Sources, [DateTime]$NowUtc = ([DateTime]::UtcNow)) {
+    if (-not $Notes -or -not $Notes.Count) { return }
+    $list = @(Get-UpdateSourceList $Sources)
+    $h = Read-LauncherIni $Dir
+    for ($i = 1; $i -lt $list.Count; $i++) {
+        if (-not $Notes.ContainsKey($list[$i].Api)) { continue }
+        $tag = "$($Notes[$list[$i].Api])"
+        $h["update_source_$($i + 1)"] = "$($NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)) $(if ($tag) { $tag } else { '-' }) $($list[$i].Api)"
+    }
+    Write-LauncherIni $Dir $h
+}
+
+# Looks for an update at every home of the list. GitHub alone: the check it always was, and nothing else. With more, the first is asked each
+# time and the others once a day (in between their last answer counts, so that an update which waits is offered at every start). Only a click on
+# "Check for updates" with no answer so far asks them sooner. The newest version that can be installed wins, the earlier line when two are the
+# same; the rest goes along in Others, for when that package turns out broken or false. SourceNotes: what Set-UpdateSourceKept is to keep.
+function Invoke-CheckUpdateSources {
+    param([string]$LocalVersion, [object[]]$Sources, [hashtable]$Kept = @{}, [bool]$Manual = $false, [string]$UserAgent = $UpdateUserAgent, [int]$TimeoutMs = $UpdateSourceTimeoutMs, [scriptblock]$HttpAsk = $null)
+    $list = @(Get-UpdateSourceList $Sources)
+    if ($list.Count -eq 1 -and $list[0].Kind -ceq 'github') {
+        return Invoke-CheckReleaseUpdate -LocalVersion $LocalVersion -ApiUrl $list[0].Api -LatestPageUrl "$($list[0].Page)/latest" -UserAgent $UserAgent
+    }
+    if (-not $list.Count -or $null -eq (ConvertTo-UpdateSemVer $LocalVersion)) {
+        return @{ Ok = $false; Offline = $false; HasUpdate = $false; UpToDate = $false; Error = $(if ($list.Count) { "Local VERSION ('$LocalVersion') could not be read." } else { 'No address for updates is set.' }); NotesUrl = $UpdateReleasesPageUrl }
+    }
+    $answered = $null; $failed = $null
+    $asked = @{}
+    $offers = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        $api = $list[$i].Api
+        $k = if ($i) { $Kept[$api] } else { $null }
+        if ($k -and -not $k.Due -and -not ($Manual -and $null -eq $answered)) {
+            if (-not $k.Tag) { continue }
+            $res = New-UpdateSourceOffer $list[$i] $LocalVersion $k.Tag
+        } else {
+            $res = Get-UpdateSourceAnswer $list[$i] $LocalVersion $UserAgent $TimeoutMs $HttpAsk
+            if ($i) { $asked[$api] = $(if ($res.HasUpdate -and $res.HasAssets -and $res.ZipName -ceq "Xiaohu-Victory-Nvidia-$($res.RemoteTag).zip") { [string]$res.RemoteTag } else { '' }) }
+            if (-not $res.Ok) { if ($null -eq $failed) { $failed = $res }; continue }
+            if ($null -eq $answered) { $answered = $res }
+        }
+        if (-not $res.HasUpdate) { continue }
+        # When the update of a later home fails, its own page is no place to send a player to: refused, or never sent at all.
+        if ($i) { $res['PageIfFailed'] = $list[0].Page }
+        $at = 0
+        while ($at -lt $offers.Count) {
+            $o = $offers[$at]
+            if ([bool]$o.HasAssets -ne [bool]$res.HasAssets) { if ($res.HasAssets) { break } } elseif ((Compare-UpdateVersion $o.RemoteTag $res.RemoteTag) -eq 1) { break }
+            $at++
+        }
+        $offers.Insert($at, $res)
+    }
+    $out = if ($offers.Count) { $offers[0] } elseif ($null -ne $answered) { $answered } else { $failed }
+    if ($offers.Count -gt 1) { $out['Others'] = @($offers[1..($offers.Count - 1)] | Where-Object { $_.HasAssets }) }
+    # (No answer from anywhere is no internet: then the day does not count, and the next start asks them all again.)
+    if ($null -ne $answered -and $asked.Count) { $out['SourceNotes'] = $asked }
+    return $out
+}
+
 function Get-SshKeygenPath {
     $win = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' }
     $kg = Join-Path $win 'System32\OpenSSH\ssh-keygen.exe'
@@ -5412,13 +5689,14 @@ function Invoke-PrepareAndApplyUpdate {
         }
 
         # The signature says who made the zip, not which version it is. An old release, rightly signed, offered under a
-        # new number would put known faults back: the version inside must be the one that was offered.
+        # new number would put known faults back: the version inside must be the one that was offered. So must a test build (4.3.0-amd1)
+        # offered as 4.3.0: it would go in, and take no update after that.
         $zipVer = $null
         if (@($man.Entries | Where-Object { $_.Path -ieq 'VERSION' }).Count) {
             $zipVer = ConvertTo-UpdateSemVer ("$(@([IO.File]::ReadAllLines((Join-Path $extRoot 'VERSION')) | Where-Object { $_.Trim() })[0])")
         }
         $wantVer = ConvertTo-UpdateSemVer ([string]$UpdateInfo.RemoteVersion)
-        if ($null -eq $zipVer -or $null -eq $wantVer -or $zipVer.Major -ne $wantVer.Major -or $zipVer.Minor -ne $wantVer.Minor -or $zipVer.Patch -ne $wantVer.Patch) {
+        if ($null -eq $zipVer -or $null -eq $wantVer -or $zipVer.Major -ne $wantVer.Major -or $zipVer.Minor -ne $wantVer.Minor -or $zipVer.Patch -ne $wantVer.Patch -or ($zipVer.Pre -and $zipVer.Pre -cne $wantVer.Pre)) {
             & $cleanup
             $has = if ($zipVer) { "version $($zipVer.Text)" } else { 'no version number' }
             return @{ Ok = $false; Refused = $true; Stage = 'verify-version'; Error = "The package offered as version $($UpdateInfo.RemoteVersion) has $has inside. Nothing was changed." }
@@ -5476,6 +5754,18 @@ function Invoke-PrepareAndApplyUpdate {
     } finally {
         if ($null -ne $lock -and -not $keepLock) { $lock.Dispose() }
     }
+}
+
+# The same for all that Invoke-CheckUpdateSources found: a package that does not come, is broken or not ours must not keep the player from the
+# one another home has. Every package goes through every check of its own.
+function Invoke-PrepareAndApplyUpdateOffers {
+    param([Parameter(Mandatory)][string]$InstallDir, [Parameter(Mandatory)][hashtable]$UpdateInfo, [hashtable]$With = @{})
+    foreach ($offer in @($UpdateInfo) + @($UpdateInfo.Others | Where-Object { $_ })) {
+        $res = Invoke-PrepareAndApplyUpdate -InstallDir $InstallDir -UpdateInfo $offer @With
+        # (What is wrong with this PC or this folder is wrong for the next package too.)
+        if ($res.Ok -or $res.NoTool -or $res.Stage -in 'guard', 'apply', 'error') { break }
+    }
+    return $res
 }
 
 # The table of the self test: under which names each way to prepare shaders makes them, and under which the game asks for
@@ -6176,6 +6466,20 @@ function Test-WishParts([scriptblock]$check) {
         $proAsk = foreach ($i in @{}, @{ wish = 'pro' }) { [bool](Get-BetterPictureOffer '1' $proBig 'native' $false $i $null $null) }
         & $check (($proAsk -join ' ') -ceq 'True False') "no better picture is offered beside like a PS5 Pro ($($proAsk -join ' '))"
         Remove-Item -LiteralPath $wIni -Force
+        Save-WishChanges $wPath $wDir ([ordered]@{ VICTORY_MENU_FRAMEGEN = '2' }) '' 'how' 'classic'
+        $ncClassic = "$((Read-LauncherIni $wDir)['native_chose_fg'])"
+        Save-WishChanges $wPath $wDir ([ordered]@{ VICTORY_MENU_FRAMEGEN = '2' }) '' 'how' 'native'
+        $ncNatFg = "$((Read-LauncherIni $wDir)['native_chose_fg'])"
+        $null = Undo-WishChanges $wPath $wDir
+        $ncUndone = "$((Read-LauncherIni $wDir)['native_chose_fg'])"
+        Save-WishChanges $wPath $wDir ([ordered]@{ mode = '2' }) 'pro' 'wish' 'native'
+        $ncPro2 = "$((Read-LauncherIni $wDir)['native_chose_fg'])"
+        Save-WishChanges $wPath $wDir ([ordered]@{ mode = '1' }) 'pro' 'wish' 'native'
+        $ncPro1 = "$((Read-LauncherIni $wDir)['native_chose_fg'])"
+        $null = Undo-WishChanges $wPath $wDir
+        $ncPro1Undo = "$((Read-LauncherIni $wDir)['native_chose_fg'])"
+        & $check ($ncClassic -ceq '' -and $ncNatFg -ceq '1' -and $ncUndone -ceq '' -and $ncPro2 -ceq '' -and $ncPro1 -ceq '1' -and $ncPro1Undo -ceq '') "Save-WishChanges marks FG for Native on generated frames and Mode 1 pro, not on Classic or Mode 2, and Undo restores it ($ncClassic/$ncNatFg/$ncUndone/$ncPro2/$ncPro1/$ncPro1Undo)"
+        foreach ($f in $wIni, $wPath) { if ([IO.File]::Exists($f)) { Remove-Item -LiteralPath $f -Force } }
 
         # When it is asked.
         $e = { param([string[]]$Lines) $l = New-Object System.Collections.ArrayList; foreach ($x in $Lines) { [void]$l.Add((ConvertTo-SettingEntry $x)) }; return , $l }
@@ -9676,7 +9980,7 @@ try {
 $ReadPc = {
     param([string]$Scripts, [string]$Repo, [string]$SettingsFile, [string]$ExplicitExe = '', [int]$OverrideWinBuild = 0, [string]$OverrideDriver = '', [string]$OverrideCard = '', [bool]$Ram16 = $false, [string]$Mode = '', [string]$RunLog = '')
     $ErrorActionPreference = 'Continue'
-    $o = @{ NativeClosed = $null; NativeRadeon = $false; Dlss5 = $null; AmdnrSaid = $null; Checks = $false; GpuName = ''; ScreenOn = ''; DriverVersion = ''; WindowsBuild = 0; DriverAdvice = $null; CardMB = [int64]0; Card6BelowMB = 7000; Card8BelowMB = 10000; Card6ProfileOn = $false; NoDlss = $false; IsGtx16 = $false; NeedsHags = $true; AmdFsr4 = $false; IsIntel = $false; HasXess = $false; RamMB = [int64]0; CommitMB = [int64]0
+    $o = @{ NativeClosed = $null; NativeRadeon = $false; NativeCard = $null; Dlss5 = $null; AmdnrSaid = $null; Checks = $false; GpuName = ''; ScreenOn = ''; DriverVersion = ''; WindowsBuild = 0; DriverAdvice = $null; CardMB = [int64]0; Card6BelowMB = 7000; Card8BelowMB = 10000; Card6ProfileOn = $false; NoDlss = $false; IsGtx16 = $false; NeedsHags = $true; AmdFsr4 = $false; IsIntel = $false; HasXess = $false; RamMB = [int64]0; CommitMB = [int64]0
         Hags = ''; Rebar = $null; Avx2 = ''; GameDir = ''; GameFrom = ''; GameTxtBad = ''; GameExeState = ''; GameExeBytes = [int64]0; TomlGame = ''; Dlss = $false; Fsr = $false; NeedsFsr = $false; D3d12 = $false
         NativeHeap = $null; Built = ''; BuiltPath = ''; BuiltFullPath = ''; Version = ''; CheckLines = @(); NvHeap = $null; Errors = @() }
     try { . (Join-Path $Scripts 'launch-checks.ps1'); $o.Checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) }
@@ -9835,6 +10139,7 @@ $ReadPc = {
                 $natMenu = Read-VictorySettingsMap $SettingsFile
                 $natPc = Complete-NativePc @{ Avx2 = $o.Avx2; Build = (Get-WindowsBuildNumber); Cards = @(Get-NativeCards); Named = (Get-NamedLine 'ADAPTER' $natMenu); AnyCard = (Test-NativeAnyCard $natMenu) }
                 $o.NativeRadeon = [bool]$natPc.Radeon
+                $o.NativeCard = Get-NativeOtherCard $natPc $o.GpuName
                 Get-NativeClosed $natPc
             }
         } catch { }
@@ -9922,6 +10227,9 @@ $ReadPc = {
         try { $o.ShaderStatus = Get-ShaderCacheStatus -Repo $Repo -SettingsFile $SettingsFile -CacheNamed $cacheNamed -Ram16:$Ram16 -GpuName $o.GpuName } catch { }
     }
     $o.CacheSsd = @{ IsSsd = $false; Reason = 'unknown drive' }
+    $o.CacheSsdRoot = ''
+    $o.NativeCacheSsd = $null
+    $o.NativeCacheRoot = ''
     if ($o.Checks -and (Get-Command Get-CacheDriveSsdStatus -ErrorAction SilentlyContinue)) {
         try {
             $pipeCacheDir = if ($env:XIAOHU_PIPELINE_CACHE_DIR -and "$($env:XIAOHU_PIPELINE_CACHE_DIR)".Trim()) {
@@ -9934,6 +10242,16 @@ $ReadPc = {
                 Join-Path (Get-CacheDir $cacheNamed $Repo $said) 'pipelines'
             }
             $o.CacheSsd = Get-CacheDriveSsdStatus $pipeCacheDir
+            try { $o.CacheSsdRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($pipeCacheDir)) } catch { }
+            $natCacheRaw = if ($said -and "$($said['XIAOHU_NATIVE_CACHE_DIR'])".Trim()) { "$($said['XIAOHU_NATIVE_CACHE_DIR'])".Trim().Trim('"').Trim() } elseif ($env:XIAOHU_NATIVE_CACHE_DIR) { "$($env:XIAOHU_NATIVE_CACHE_DIR)".Trim().Trim('"').Trim() } else { '' }
+            $natCacheDir = if ($natCacheRaw) { (Resolve-NamedFolder $natCacheRaw $Repo).Path } else { Join-Path (Resolve-AppHome $said $Repo).Path 'cache-native' }
+            if ($natCacheDir) {
+                $natRoot = ''
+                try { $natRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($natCacheDir)) } catch { }
+                $o.NativeCacheRoot = $natRoot
+                # (Asked by itself also under the same letter: a folder may lie on another drive by a link.)
+                $o.NativeCacheSsd = Get-CacheDriveSsdStatus $natCacheDir
+            }
         } catch { }
     }
     # (What asks Windows for the screen is compiled once in a process: here, not later on the window's own thread.)
@@ -10183,12 +10501,12 @@ $RunPlaythrough = {
     return $said
 }
 
-# Checks the latest GitHub release in the background (generic User-Agent only, never blocks UI).
+# Checks the latest release in the background (generic User-Agent only, never blocks UI).
 $RunUpdateCheck = {
-    param([string]$LocalVersion, [string]$ApiUrl, [string]$UserAgent)
+    param([string]$LocalVersion, [object[]]$Sources, [string]$UserAgent, [hashtable]$Kept, [bool]$Manual)
     $ErrorActionPreference = 'Continue'
     try {
-        return Invoke-CheckReleaseUpdate -LocalVersion $LocalVersion -ApiUrl $ApiUrl -UserAgent $UserAgent
+        return Invoke-CheckUpdateSources -LocalVersion $LocalVersion -Sources $Sources -UserAgent $UserAgent -Kept $Kept -Manual $Manual
     } catch {
         return @{ Ok = $false; Offline = $true; HasUpdate = $false; UpToDate = $false; Error = "Could not check for updates: $($_.Exception.Message)" }
     }
@@ -10207,7 +10525,7 @@ $RunUpdateApply = {
                 $SyncProgress['Text'] = $text
             }
         }
-        return Invoke-PrepareAndApplyUpdate -InstallDir $InstallDir -UpdateInfo $UpdateInfo -LauncherPid $LauncherPid -GameRunning $false -GameDir $GameDir -OnProgress $onProg
+        return Invoke-PrepareAndApplyUpdateOffers -InstallDir $InstallDir -UpdateInfo $UpdateInfo -With @{ LauncherPid = $LauncherPid; GameRunning = $false; GameDir = $GameDir; OnProgress = $onProg }
     } catch {
         return @{ Ok = $false; Refused = $false; Stage = 'error'; Error = "Update failed: $($_.Exception.Message)" }
     }
@@ -12230,6 +12548,32 @@ $Xaml = @'
                   </Border>
                 </StackPanel>
                 <StackPanel x:Name="SysSideColumn" Grid.Column="1">
+                  <!-- "Get ready": shaders, textures and world with one button (get-ready.ps1). The two cards below it are its single parts. -->
+                  <Border x:Name="ReadyCard" Style="{StaticResource Card}" Margin="0,0,0,14" Padding="16,13" Background="#181A1F" BorderBrush="#25FFFFFF" BorderThickness="1" CornerRadius="3" Visibility="Collapsed">
+                    <StackPanel>
+                      <WrapPanel VerticalAlignment="Center">
+                        <Ellipse x:Name="ReadyDot" Width="10" Height="10" Fill="#7C7E86" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <TextBlock x:Name="ReadyCap" Text="" Style="{StaticResource Caps}" VerticalAlignment="Center"/>
+                        <Border x:Name="ReadyPill" Style="{StaticResource Pill}" Margin="10,0,0,0" VerticalAlignment="Center" CornerRadius="3">
+                          <TextBlock x:Name="ReadyPillText" Text="" Style="{StaticResource PillText}"/>
+                        </Border>
+                      </WrapPanel>
+                      <TextBlock x:Name="ReadyTitle" Text="" FontSize="17" FontWeight="Bold" TextWrapping="Wrap" Margin="0,9,0,0" Foreground="#FAFAFA"/>
+                      <TextBlock x:Name="ReadyAbout" Style="{StaticResource Muted}" FontSize="13" LineHeight="19" TextWrapping="Wrap" Margin="0,5,0,0" Foreground="#BCBCBE"/>
+                      <TextBlock x:Name="ReadyWill" Text="" FontSize="13" LineHeight="19" TextWrapping="Wrap" Margin="0,8,0,0" Foreground="#E5E6EC"/>
+                      <TextBlock x:Name="ReadyNote" Text="" Style="{StaticResource Muted}" FontSize="12" LineHeight="17" TextWrapping="Wrap" Margin="0,4,0,0" Foreground="#D4B87A"/>
+                      <Border x:Name="ReadyWarnBox" Style="{StaticResource WarnCard}" Margin="0,8,0,0" Padding="10,8" Visibility="Collapsed">
+                        <TextBlock x:Name="ReadyWarnText" Text="" TextWrapping="Wrap" FontSize="12.5" LineHeight="18" Foreground="#F1DDB8"/>
+                      </Border>
+                      <ProgressBar x:Name="ReadyBar" Minimum="0" Maximum="100" Value="0" Height="6" Foreground="{StaticResource AccentPrimary}" Background="#25272C" BorderThickness="0" Margin="0,10,0,0" Visibility="Collapsed"/>
+                      <TextBlock x:Name="ReadySay" Text="" Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,5,0,0" Foreground="#E5E6EC"/>
+                      <WrapPanel Margin="0,10,0,0">
+                        <Button x:Name="ReadyStartBtn" Style="{StaticResource AccentBtn}" Content="" Padding="14,8" Margin="0,0,8,4"/>
+                        <Button x:Name="ReadyPauseBtn" Style="{StaticResource Btn}" Content="" Padding="14,8" Margin="0,0,8,4" Visibility="Collapsed"/>
+                        <Button x:Name="ReadyPartsBtn" Style="{StaticResource GhostBtn}" Content="" Padding="11,8" Margin="0,0,0,4"/>
+                      </WrapPanel>
+                    </StackPanel>
+                  </Border>
                   <Border x:Name="ShaderCard" Style="{StaticResource Card}" Margin="0,0,0,14" Padding="16,13" Background="#181A1F" BorderBrush="#25FFFFFF" BorderThickness="1" CornerRadius="3">
                     <Grid>
                       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -12278,6 +12622,13 @@ $Xaml = @'
                         </Grid>
                         <TextBlock x:Name="TxCapHint" Text="" Style="{StaticResource Muted}" FontSize="12" LineHeight="17" TextWrapping="Wrap" Margin="0,4,0,0" Foreground="#D4B87A" Visibility="Collapsed"/>
                       </StackPanel>
+                      <StackPanel x:Name="TxKindBox" Margin="0,8,0,0" Visibility="Collapsed">
+                        <WrapPanel>
+                          <TextBlock x:Name="TxKindLbl" Text="" FontSize="13" Foreground="#F5F7FA" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                          <ComboBox x:Name="TxKindCombo" Style="{StaticResource F1Combo}" MinWidth="150" VerticalAlignment="Center"/>
+                        </WrapPanel>
+                        <TextBlock x:Name="TxKindHint" Text="" Style="{StaticResource Muted}" FontSize="12" LineHeight="17" TextWrapping="Wrap" Margin="0,3,0,0" Foreground="#BCBCBE"/>
+                      </StackPanel>
                       <StackPanel x:Name="TxWorldBox" Margin="0,8,0,0" Visibility="Collapsed">
                         <Grid>
                           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -12291,6 +12642,13 @@ $Xaml = @'
                         </Grid>
                         <TextBlock x:Name="TxWorldWarn" Text="" Style="{StaticResource Muted}" FontSize="12" LineHeight="17" TextWrapping="Wrap" Margin="28,3,0,0" Foreground="#D4B87A"/>
                         <TextBlock x:Name="TxWorldListHint" Text="" Style="{StaticResource Muted}" FontSize="12" LineHeight="17" TextWrapping="Wrap" Margin="28,3,0,0" Foreground="{StaticResource AccentLightFFCF68}" Visibility="Collapsed"/>
+                      </StackPanel>
+                      <StackPanel x:Name="TxPlaceBox" Margin="0,8,0,0" Visibility="Collapsed">
+                        <WrapPanel VerticalAlignment="Center">
+                          <TextBlock x:Name="TxPlaceLabel" Text="" FontSize="12.5" Foreground="#CFD1D8" VerticalAlignment="Center" Margin="0,0,8,3"/>
+                          <ComboBox x:Name="TxPlaceCombo" Style="{StaticResource F1Combo}" MinWidth="170" VerticalAlignment="Center" Margin="0,0,0,3"/>
+                        </WrapPanel>
+                        <TextBlock x:Name="TxPlaceSay" Text="" Style="{StaticResource Muted}" FontSize="12" LineHeight="17" TextWrapping="Wrap" Margin="0,2,0,0" Foreground="#D4B87A" Visibility="Collapsed"/>
                       </StackPanel>
                       <TextBlock x:Name="TxChoiceHint" Style="{StaticResource Muted}" FontSize="12.5" LineHeight="18" TextWrapping="Wrap" Margin="0,5,0,0" Foreground="#BCBCBE"/>
                       <TextBlock x:Name="TxSpace" Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,5,0,0" Foreground="#CFD1D8"/>
@@ -12360,14 +12718,14 @@ $Xaml = @'
                   <Grid Margin="0,12,0,0">
                     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBlock Text="SAVE FOLDER" Style="{StaticResource Caps}" Margin="0" Foreground="#DADADB" FontSize="12" VerticalAlignment="Center" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold"/>
+                    <TextBlock x:Name="SavesFolderLabel" Text="SAVE FOLDER" Style="{StaticResource Caps}" Margin="0" Foreground="#DADADB" FontSize="12" VerticalAlignment="Center" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold"/>
                     <TextBox x:Name="SavesPathText" Tag="readonly" FontFamily="Consolas" FontSize="14" Padding="12,7" VerticalContentAlignment="Center" Grid.Row="1" Grid.ColumnSpan="2" Background="#111112" BorderBrush="#25FFFFFF" Margin="0,5,0,0"/>
                     <Button x:Name="SavesOpenBtn" Grid.Column="1" Content="Open Save Folder" Margin="8,0,0,0" Padding="12,6" FontSize="13.5" MinWidth="178"/>
                   </Grid>
                   <Grid Margin="0,12,0,0">
                     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBlock Text="BACKUPS FOLDER" Style="{StaticResource Caps}" Margin="0" Foreground="#DADADB" FontSize="12" VerticalAlignment="Center" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold"/>
+                    <TextBlock x:Name="BackupsFolderLabel" Text="BACKUPS FOLDER" Style="{StaticResource Caps}" Margin="0" Foreground="#DADADB" FontSize="12" VerticalAlignment="Center" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold"/>
                     <TextBox x:Name="BackupsPathText" Tag="readonly" FontFamily="Consolas" FontSize="14" Padding="12,7" VerticalContentAlignment="Center" Grid.Row="1" Grid.ColumnSpan="2" Background="#111112" BorderBrush="#25FFFFFF" Margin="0,5,0,0"/>
                     <Button x:Name="BackupsOpenBtn" Grid.Column="1" Content="Open Backups Folder" Margin="8,0,0,0" Padding="12,6" FontSize="13.5" MinWidth="178"/>
                   </Grid>
@@ -12400,6 +12758,77 @@ $Xaml = @'
           <!-- MODS -->
           <ScrollViewer x:Name="PageMods" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="19,20,19,25" Focusable="False" Margin="-50,0">
             <StackPanel>
+              <!-- While Native is chosen: whose mods are shown. Not there with Classic (Show-ModsOfEngine). -->
+              <WrapPanel x:Name="ModsWhichBar" Visibility="Collapsed" Margin="0,0,0,18">
+                <Border CornerRadius="12" BorderBrush="#343438" Background="#1B1B1D" BorderThickness="1" Padding="0" VerticalAlignment="Center" Margin="0,0,14,6"><UniformGrid Columns="2">
+                  <RadioButton x:Name="ModsShowNative" GroupName="ModsShow" Style="{StaticResource ScaleChoice}" Tag="native"><TextBlock x:Name="ModsShowNativeText" FontStyle="Normal" Margin="4,0" Text="" FontSize="14" FontWeight="Bold" VerticalAlignment="Center"/></RadioButton>
+                  <RadioButton x:Name="ModsShowClassic" GroupName="ModsShow" Style="{StaticResource ScaleChoice}" Tag="classic"><TextBlock x:Name="ModsShowClassicText" FontStyle="Normal" Margin="4,0" Text="" FontSize="14" FontWeight="Bold" VerticalAlignment="Center"/></RadioButton>
+                </UniformGrid></Border>
+                <TextBlock x:Name="ModsWhichText" Style="{StaticResource Muted}" FontSize="14" VerticalAlignment="Center" Margin="0,0,0,6" Text=""/>
+              </WrapPanel>
+
+              <!-- Native's own mods: a panel of its own, so that nothing of Classic's below changes. -->
+              <StackPanel x:Name="ModsNativePanel" Visibility="Collapsed">
+                <TextBlock Margin="-1,0,0,0" Text="Mods" Style="{StaticResource H1}" FontSize="46" FontFamily="Segoe UI Variable Display, Segoe UI" FontStyle="Normal" FontWeight="Bold" Foreground="#FAFAFA"/>
+                <TextBlock x:Name="ModsNatAbout" Style="{StaticResource Muted}" FontSize="14" LineHeight="21" Foreground="#BCBCBE" Margin="0,4,0,26" MaxWidth="940" HorizontalAlignment="Left" Text=""/>
+                <Border BorderBrush="#25FFFFFF" BorderThickness="0,0,0,1" Padding="0,0,0,21" Margin="0,0,0,23">
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
+                      <TextBlock Text="Load mods" Style="{StaticResource H2}" FontSize="22" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap"/>
+                      <TextBlock x:Name="ModsNatState" Style="{StaticResource Muted}" FontSize="14" LineHeight="21" Foreground="#BCBCBE" Margin="0,5,0,0" MaxWidth="820" HorizontalAlignment="Left" Text=""/>
+                      <Button x:Name="ModsNatPlainBtn" Style="{StaticResource Btn}" Content="" Padding="14,8" Margin="0,10,0,0" HorizontalAlignment="Left" Visibility="Collapsed"/>
+                      <TextBlock x:Name="ModsNatVise" Style="{StaticResource Muted}" FontSize="14" LineHeight="21" Foreground="#BCBCBE" Margin="0,8,0,0" MaxWidth="820" HorizontalAlignment="Left" Text="" Visibility="Collapsed"/>
+                    </StackPanel>
+                    <ToggleButton x:Name="ModsNatToggle" Grid.Column="1" Style="{StaticResource F1Toggle}" Content="Off" IsChecked="False" VerticalAlignment="Center" AutomationProperties.Name="Load mods"/>
+                  </Grid>
+                </Border>
+                <Border x:Name="ModsNatOffer" Style="{StaticResource Card}" Visibility="Collapsed" Margin="0,0,0,20">
+                  <StackPanel>
+                    <TextBlock x:Name="ModsNatOfferTitle" FontSize="17" FontWeight="SemiBold" Foreground="#FAFAFA" TextWrapping="Wrap" Text=""/>
+                    <TextBlock x:Name="ModsNatOfferText" Style="{StaticResource Muted}" FontSize="14" LineHeight="21" Foreground="#CFD1D8" Margin="0,7,0,0" Text=""/>
+                    <WrapPanel Margin="0,13,0,0">
+                      <Button x:Name="ModsNatOfferYes" Style="{StaticResource AccentBtn}" Content="" Margin="0,0,10,6" Padding="16,9"/>
+                      <Button x:Name="ModsNatOfferNo" Style="{StaticResource Btn}" Content="" Margin="0,0,10,6" Padding="16,9"/>
+                    </WrapPanel>
+                  </StackPanel>
+                </Border>
+                <TextBlock Text="MODS FOLDER" Style="{StaticResource Caps}" Margin="0,0,0,8" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#DADADB" FontSize="12.5"/>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBox x:Name="ModsNatPath" Tag="readonly" FontFamily="Consolas" FontSize="14" Padding="12,8" VerticalContentAlignment="Center" AutomationProperties.Name="Mods folder path" Background="#111112" BorderBrush="#252526"/>
+                  <Button x:Name="ModsNatOpenBtn" Grid.Column="1" Content="Open mods folder" Margin="10,0,0,0" Padding="14,9"/>
+                </Grid>
+                <WrapPanel Margin="0,14,0,0">
+                  <Button x:Name="ModsNatAddBtn" Style="{StaticResource AccentBtn}" Content="Add a mod..." Margin="0,0,10,6" AutomationProperties.Name="Add a mod" Padding="16,9"/>
+                  <Button x:Name="ModsNatFromBtn" Content="" Margin="0,0,10,6" Padding="16,9"/>
+                  <Button x:Name="ModsNatRefreshBtn" Content="Refresh" Margin="0,0,10,6" Padding="16,9"/>
+                </WrapPanel>
+                <TextBlock x:Name="ModsNatSaid" Style="{StaticResource Muted}" FontSize="13" Margin="2,4,0,0" Visibility="Collapsed"/>
+                <Border BorderBrush="#25FFFFFF" BorderThickness="0,1,0,0" Padding="0,23,0,0" Margin="0,16,0,0">
+                  <StackPanel>
+                    <Grid Margin="0,0,0,8">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <TextBlock Text="Installed mods" Style="{StaticResource H2}" VerticalAlignment="Center" FontSize="22" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap"/>
+                      <TextBlock x:Name="ModsNatCount" Grid.Column="1" Style="{StaticResource Muted}" FontSize="15" VerticalAlignment="Center" Text="0 mods" Foreground="{StaticResource AccentPrimaryFFBE22}" FontWeight="SemiBold"/>
+                    </Grid>
+                    <TextBlock x:Name="ModsNatListAbout" Style="{StaticResource Muted}" FontSize="14" LineHeight="21" Foreground="#BCBCBE" Margin="0,0,0,10" MaxWidth="820" HorizontalAlignment="Left" Text=""/>
+                    <TextBlock x:Name="ModsNatEmpty" Style="{StaticResource Muted}" FontSize="14" LineHeight="21" Margin="0,6,0,4" MaxWidth="820" HorizontalAlignment="Left" Text="" Visibility="Collapsed"/>
+                    <StackPanel x:Name="ModsNatList"/>
+                    <TextBlock x:Name="ModsNatTextures" Style="{StaticResource Muted}" FontSize="14" Margin="0,10,0,0" Text="" Visibility="Collapsed"/>
+                  </StackPanel>
+                </Border>
+                <!-- Mods of other people that we have tried ($NativeKnownMods in launcher-native.ps1). -->
+                <Border x:Name="ModsNatKnownBox" BorderBrush="#25FFFFFF" BorderThickness="0,1,0,0" Padding="0,23,0,0" Margin="0,20,0,0">
+                  <StackPanel>
+                    <TextBlock x:Name="ModsNatKnownTitle" Style="{StaticResource H2}" FontSize="22" FontFamily="Segoe UI Variable Text, Segoe UI" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap" Text=""/>
+                    <StackPanel x:Name="ModsNatKnown" Margin="0,6,0,0"/>
+                    <TextBlock x:Name="ModsNatKnownRules" Style="{StaticResource Muted}" FontSize="13" LineHeight="20" Margin="0,10,0,0" MaxWidth="820" HorizontalAlignment="Left" Text=""/>
+                  </StackPanel>
+                </Border>
+              </StackPanel>
+
+              <StackPanel x:Name="ModsClassicPanel">
               <Border BorderBrush="#25FFFFFF" BorderThickness="0" Padding="0" Margin="0,0,0,26">
                 <Grid>
                   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -12482,6 +12911,7 @@ $Xaml = @'
                   <StackPanel x:Name="ModsListHost"/>
                 </StackPanel>
               </Border>
+              </StackPanel>
             </StackPanel>
           </ScrollViewer>
 
@@ -13022,7 +13452,7 @@ try {
     $window = [Windows.Markup.XamlReader]::Parse($Xaml)
     # Read-only text boxes are set here, not in the XAML: one player's Windows refused IsReadOnly in the XAML
     # ("Cannot set unknown member 'System.Windows.Controls.TextBox.IsReadOnly'") and the whole window failed to build.
-    foreach ($roName in 'SavesPathText', 'BackupsPathText', 'SavesOutput', 'ModsPathText', 'SetPath', 'RepText') {
+    foreach ($roName in 'SavesPathText', 'BackupsPathText', 'SavesOutput', 'ModsPathText', 'ModsNatPath', 'SetPath', 'RepText') {
         try { $roBox = $window.FindName($roName); if ($roBox) { $roBox.IsReadOnly = $true; $roBox.Background = [Windows.Media.BrushConverter]::new().ConvertFrom('#111112') } } catch { }
     }
 } catch {
@@ -13115,7 +13545,7 @@ $LauncherTips = @(
     @{ Id = 'profiles'; Page = ''; Title = 'Keep your settings under a name'
         Text = 'Native keeps up to 10 sets of picture settings, for example one for playing and one for screenshots. In the game: F1, Picture, My profiles.' }
     @{ Id = 'fps60'; Page = ''; Title = '60 fps with one switch (Native)'
-        Text = 'For GeForce RTX cards. On our RTX 4070, at 1440p in the city by day and without frame generation, the game drew 63 frames a second instead of 50. The picture gets a little softer. Cards with 8 GB and most RTX 20 and 30 play without ray tracing then, and can stay below 60. Choose Native and turn on "60 fps" on this page; it counts from the next start.' }
+        Text = 'For GeForce RTX cards, and as a beta for Radeon RX 6000, 7000 and 9000. On our RTX 4070, at 1440p in the city by day and without frame generation, the game drew 63 frames a second instead of 50. The picture gets a little softer. Cards with 8 GB, most RTX 20 and 30 and every Radeon play without ray tracing then, and can stay below 60. Choose Native and turn on "60 fps" on this page; it counts from the next start.' }
     @{ Id = 'hz60'; Page = ''; Title = '60 Hz screen? Try it without frame generation'
         Text = 'With frame generation 2x on a 60 Hz screen, only 30 of the frames are real. It looks smooth, but the controls answer late. You can turn it off in the game under F1, Frame generation.' }
     @{ Id = 'mvfg'; Page = ''; Title = 'Frame generation on any card'
@@ -13154,6 +13584,7 @@ function Show-Page([string]$Name) {
     elseif ($Name -eq 'System') {
         if ($null -ne $script:AmdnrState) { Show-Amdnr }
         Show-TexturesAhead
+        Request-TxStateRefresh
     }
     elseif ($Name -eq 'Settings') { Update-SettingsUi -IfChanged; Show-F1Rows }
     elseif ($Name -eq 'Controller') { Update-SettingsUi -IfChanged; Show-PadPage }
@@ -13456,6 +13887,7 @@ function Start-CameraSuiteEncoder {
 }
 
 function Update-ModsUi {
+    if (Show-ModsOfEngine) { Update-NativeModsUi; return }
     Update-CameraSuiteUi
     $ctx = Get-ActiveModsContext
     $ui.ModsPathText.Text = $ctx.TargetModsDir
@@ -13528,6 +13960,350 @@ function Update-ModsUi {
     if (Get-Command Convert-UiRows -ErrorAction SilentlyContinue) { try { Convert-UiRows $ui.ModsListHost } catch { } }
 }
 
+# ---- Native's own mods, on the same page ------------------------------------------------------------------------
+# While Native is the engine the page shows Native's folder and Native's switch, in a panel of its own. Everything above belongs to Classic and stays
+# Classic's: its folder, its switch XIAOHU_NO_MODS, the camera suite and the row AMDNR on "This PC" never look here, and nothing here is
+# done by their functions. launcher-native.ps1 reads and changes the files; the words are launcher.mods.native_*.
+
+$script:ModsPageOfNative = $true   # $false: the page is Classic's with both engines, as up to 4.2.1
+$script:ModsLook = 'native'        # 'classic': the player looks at Classic's mods while Native is the engine
+$script:NativeModsSeen = @{}       # what was found out of Classic's files (Get-NativeModsOffer)
+$script:NativeModsOffer = $null    # what the open question offers
+$script:NativeModsAnswered = $false
+$script:NativeModsAsked = $false   # opened by the player's own click, also after an answer
+$NativeModsOfferKey = 'native_mods_offer'   # launcher.ini: the answer. The question is put once.
+
+function Test-ModsOfNative { return [bool]($script:ModsPageOfNative -and $script:Engine -eq 'native' -and $script:NativeScriptReady -and -not ($Snapshot -and $SnapshotModsRoot)) }
+
+# Shows the part of the page that counts; whether that is Native's. With Classic the page is as it always was.
+function Show-ModsOfEngine {
+    $may = Test-ModsOfNative
+    if (-not $may) { $script:ModsLook = 'native' }
+    $native = $may -and $script:ModsLook -ne 'classic'
+    $ui.ModsWhichBar.Visibility = if ($may) { 'Visible' } else { 'Collapsed' }
+    $ui.ModsNativePanel.Visibility = if ($native) { 'Visible' } else { 'Collapsed' }
+    $ui.ModsClassicPanel.Visibility = if ($native) { 'Collapsed' } else { 'Visible' }
+    if ($may) {
+        $lang = Get-AskLanguage
+        $ui.ModsShowNative.IsChecked = $native; $ui.ModsShowClassic.IsChecked = -not $native
+        foreach ($b in @('ModsShowNative', 'show_native'), @('ModsShowClassic', 'show_classic')) {
+            $w = Get-NativeModsText $b[1] @() $lang; $ui["$($b[0])Text"].Text = $w
+            [Windows.Automation.AutomationProperties]::SetName($ui[$b[0]], $w)
+        }
+        $ui.ModsWhichText.Text = if ($native) { '' } else { Get-NativeModsText 'classic_view' @() $lang }
+    }
+    return $native
+}
+
+function Set-NativeModsSaid([string]$Text, [string]$Tone = 'muted') {
+    $ui.ModsNatSaid.Text = $Text
+    $ui.ModsNatSaid.Foreground = if ($Brush.ContainsKey($Tone)) { $Brush[$Tone] } else { $Brush.muted }
+    $ui.ModsNatSaid.Visibility = if ($Text) { 'Visible' } else { 'Collapsed' }
+    if ($Text) { Set-Status $Text }
+}
+
+# Whether a game of either engine runs. Test-TxGameRunning looks for both programs; the file "playing" is held by Native also before it has a
+# window, and by one from another folder that plays with the same data. What cannot be told counts as running.
+function Test-ModsGameRunning($Place) {
+    if (Test-TxGameRunning) { return $true }
+    try { return [bool]($Place -and $Place.Title -and (Test-NativePlaying $Place)) } catch { return $true }
+}
+function Get-NativeModsNow {
+    $menu = Read-VictorySettingsMap (Get-SettingsPath)
+    $place = Get-NativePlace $menu $repo
+    return @{ Place = $place; State = (Get-NativeModsState $menu $place $repo) }
+}
+
+# Whether mods or VISE are switched on in Native and Classic's line alone keeps them out: they are back as soon as it goes.
+function Test-NativeModsWait {
+    if (-not $script:NativeScriptReady) { return $false }
+    try { $st = (Get-NativeModsNow).State; return [bool]($st.Both.Count -and -not $st.OwnOff -and ($st.Plain -or $st.ViseOn) -and (Get-NativeExe $repo)) } catch { return $false }
+}
+
+# The one door for every change to Native's mods and their switches: no file is written, moved or renamed by any other way. It looks for a running
+# game at that moment, behind every question and every dialog. $Change gets @{ Place; State } and says itself what came of it.
+function Invoke-NativeModsChange([scriptblock]$Change) {
+    if ($script:ReadOnlyMode) { return }
+    $lang = Get-AskLanguage
+    try {
+        $now = Get-NativeModsNow
+        if ($now.Place.Trouble) { Set-NativeModsSaid $now.Place.Trouble 'bad' }
+        elseif (Test-ModsGameRunning $now.Place) { Set-NativeModsSaid (Get-NativeModsText 'running' @() $lang) 'warn' }
+        else { & $Change $now }
+    } catch { Set-NativeModsSaid (Get-SaveFailureText $_ (Get-NativeModsText 'add_failed' @('') $lang)) 'bad' }
+    Update-ModsUi
+}
+
+function Confirm-NativeMods([string]$Text) {
+    $script:EngineAsked = $Text
+    if ($SelfTest) { return [bool]$script:EngineAnswer }
+    return [System.Windows.MessageBox]::Show($window, $Text, $script:LauncherTitle, 'YesNo', 'Question', 'No') -eq 'Yes'
+}
+
+# "Load mods" for Native. Off: one line of Native's own, and neither a mod nor VISE gets in, whatever F1 says. On: that line goes. Classic's line keeps
+# both engines out, so it goes only after a yes to a question that says so; and nobody lets the first mods in without a yes to the risk.
+# $Plain: the folder too, where VISE alone is on.
+function Invoke-SetNativeMods([bool]$WantOn, [switch]$Plain) {
+    if ($script:ReadOnlyMode) { Update-ModsUi; return }
+    $lang = Get-AskLanguage
+    $t = { param($k, $w = @()) Get-NativeModsText $k $w $lang }
+    if (-not $WantOn) {
+        Invoke-NativeModsChange {
+            param($now)
+            $path = Get-SettingsPath
+            $entries = Read-SettingsForChange $path
+            [void](Set-SettingEntry $entries $NativeModsOffKey '1')
+            Write-SettingsFile $path $entries
+            $script:SetStamp = ''
+            Set-NativeModsSaid (& $t 'now_off') 'warn'
+        }
+        return
+    }
+    # What is to be asked. Before it, whether a game runs: nobody answers a question for nothing.
+    $script:NativeModsYes = $null
+    Invoke-NativeModsChange {
+        param($now)
+        $st = $now.State
+        $row = -not $st.Plain -and ($Plain -or -not $st.ViseOn)
+        if ($row -and $st.PlainBy) { Set-NativeModsSaid (& $t 'fixed' @($st.PlainBy)) 'warn'; return }
+        $ask = @()
+        if ($st.Both.Count) { $ask += & $t 'ask_both' }
+        if ($row -and -not $st.ViseOn) { $ask += & $t 'ask_risk' }
+        if ($ask.Count -and -not (Confirm-NativeMods ((@($ask) + (& $t 'ask_go')) -join "`n`n"))) { return }
+        $script:NativeModsYes = @{ Row = $row; Both = $st.Both }
+    }
+    if (-not $script:NativeModsYes) { return }
+    # (The question may have stood there for an hour: the door is gone through anew.)
+    Invoke-NativeModsChange {
+        param($now)
+        $yes = $script:NativeModsYes
+        if ($yes.Row -and (Set-NativeModsRow $now.Place) -eq 'plays') { Set-NativeModsSaid (& $t 'running') 'warn'; return }
+        $path = Get-SettingsPath
+        $entries = Read-SettingsForChange $path
+        $gone = $false
+        foreach ($n in @($NativeModsOffKey) + @($yes.Both)) { while (Remove-SettingEntry $entries '' $n) { $gone = $true } }
+        if ($gone) { Write-SettingsFile $path $entries; $script:SetStamp = '' }
+        # (What the last start said of AMDNR was of the choice before, as on Classic's part of the page.)
+        if ($yes.Both.Count -and $script:Readings -and $script:Readings.AmdnrSaid -and "$($script:Readings.AmdnrSaid.Why)" -like '*XIAOHU_NO_MODS*') { $script:Readings.AmdnrSaid = $null }
+        $left = Get-NativeModsNow
+        if ($left.State.Off) { Set-NativeModsSaid (& $t 'still_off' @((@($left.State.Both) + @(if ($left.State.OwnOff) { $NativeModsOffKey })) -join ', ')) 'warn' }
+        else { Set-NativeModsSaid (& $t 'now_on') 'ok' }
+    }
+    if ($null -ne $script:AmdnrState) { Show-Amdnr }
+}
+
+# Files the player has picked, or said yes to. Each is looked at anew.
+function Add-NativeMods([string[]]$Paths, [switch]$FromClassic) {
+    Invoke-NativeModsChange {
+        param($now)
+        $lang = Get-AskLanguage
+        $good = @(); $bad = @(); $done = @()
+        foreach ($p in @($Paths | Where-Object { $_ })) {
+            try { $r = Add-NativeMod $p $now.State } catch { $bad += "$([IO.Path]::GetFileName($p)): $($_.Exception.GetBaseException().Message)"; continue }
+            if (-not $r.Ok) { $bad += Get-NativeModsText $r.Why @($r.Name) $lang; continue }
+            $done += $r.Name
+            if (-not $FromClassic) { $good += Get-NativeModsText $(if ($r.Plugin) { 'added_plugin' } else { 'added' }) @($r.Name) $lang }
+            if ($r.BigFolder) { $bad += Get-NativeModsText 'big_folder' @($r.Name) $lang }
+        }
+        if ($FromClassic) {
+            if ($done.Count) { $good += Get-NativeModsText 'offer_done' @(($done -join ', ')) $lang }
+            Save-NativeModsAnswer 'yes'
+        }
+        Set-NativeModsSaid ((@($good) + $bad) -join "`n") $(if ($bad.Count) { 'warn' } else { 'ok' })
+    }
+}
+
+# Classic's mods that are on, each once, as Classic itself finds them. Only read.
+function Get-ClassicModPaths { return @(Get-ModEntries (Get-ActiveModsContext).SearchFolders | Where-Object { $_.State -eq 'on' } | ForEach-Object { $_.FullPath }) }
+
+function Save-NativeModsAnswer([string]$Answer) {
+    $script:NativeModsAsked = $false; $script:NativeModsOffer = $null
+    $script:NativeModsAnswered = $true   # (where launcher.ini cannot be written, for this window)
+    try { $h = Read-LauncherIni $script:SettingsDir; $h[$NativeModsOfferKey] = $Answer; Write-LauncherIni $script:SettingsDir $h } catch { }
+}
+# The question whether Classic's mods are to be copied: once, on this page, where Classic has any; later only by the button for it. It names what fits
+# and what is not made for Native. Nothing is copied before the click on "Copy".
+function Show-NativeModsOffer($State) {
+    $ui.ModsNatOffer.Visibility = 'Collapsed'
+    $script:NativeModsOffer = $null
+    if ($script:ReadOnlyMode) { return }
+    if (-not $script:NativeModsAsked) {
+        if ($script:NativeModsAnswered -or $ui.PageMods.Visibility -ne 'Visible' -or "$((Read-LauncherIni $script:SettingsDir)[$NativeModsOfferKey])") { return }
+    }
+    $lang = Get-AskLanguage
+    $t = { param($k, $w = @()) Get-NativeModsText $k $w $lang }
+    $all = @(Get-ClassicModPaths)
+    if (-not $all.Count) {
+        if ($script:NativeModsAsked) { $script:NativeModsAsked = $false; Set-NativeModsSaid (& $t 'offer_zero') }
+        return
+    }
+    $offer = Get-NativeModsOffer $all $State $script:NativeModsSeen
+    $any = $offer.Fits.Count -gt 0
+    $lines = @()
+    if ($any) { $lines += & $t 'offer_text' @((@($offer.Fits | ForEach-Object { [IO.Path]::GetFileName($_) }) -join ', ')) }
+    if ($offer.Not.Count) { $lines += (@(& $t 'offer_not') + @($offer.Not | ForEach-Object { & $t $_.Why @($_.Name) })) -join "`n" }
+    $ui.ModsNatOfferTitle.Text = & $t $(if ($any) { 'offer_title' } else { 'offer_none' })
+    $ui.ModsNatOfferText.Text = $lines -join "`n`n"
+    $ui.ModsNatOfferYes.Content = & $t 'offer_copy'
+    $ui.ModsNatOfferYes.Visibility = if ($any) { 'Visible' } else { 'Collapsed' }
+    $ui.ModsNatOfferNo.Content = & $t $(if ($any) { 'offer_no' } else { 'offer_ok' })
+    $script:NativeModsOffer = $offer
+    $ui.ModsNatOffer.Visibility = 'Visible'
+}
+
+# What stands beside the switch, and the switch: on only where something gets in at the next start.
+function Show-NativeModsSwitch($State) {
+    $lang = Get-AskLanguage
+    $t = { param($k, $w = @()) Get-NativeModsText $k $w $lang }
+    $key = if ($State.Both.Count) { 'off_both' } elseif ($State.OwnOff) { 'off_own' } elseif ($State.Plain -and $State.ViseOn) { 'on_all' } elseif ($State.Plain) { 'on_plain' } elseif ($State.ViseOn) { 'on_vise' } else { 'off_new' }
+    $ui.ModsNatToggle.IsChecked = [bool]$State.Loads
+    $ui.ModsNatToggle.Content = if ($State.Loads) { 'On' } else { 'Off' }
+    $ui.ModsNatToggle.IsEnabled = -not $script:ReadOnlyMode
+    $ui.ModsNatState.Text = & $t $key
+    $ui.ModsNatPlainBtn.Content = & $t 'plain_btn'
+    $ui.ModsNatPlainBtn.Visibility = if ($key -eq 'on_vise') { 'Visible' } else { 'Collapsed' }
+    $vise = if ($State.Off) { '' } elseif ($State.ViseOn -and -not $State.ViseThere) { & $t 'vise_missing' @($State.Vise) } elseif ($State.ViseOn) { & $t 'vise_on' } elseif ($State.ViseThere) { & $t 'vise_off' } else { '' }
+    $ui.ModsNatVise.Text = $vise
+    $ui.ModsNatVise.Visibility = if ($vise) { 'Visible' } else { 'Collapsed' }
+}
+
+function New-NativeModRow($Entry) {
+    $lang = Get-AskLanguage
+    $text = {
+        param([string]$Said, [double]$Size, $Color)
+        $b = New-Object Windows.Controls.TextBlock
+        $b.Text = $Said; $b.FontSize = $Size; $b.Foreground = $Color; $b.TextWrapping = 'Wrap'; $b.Margin = New-Object Windows.Thickness(0, 2, 8, 0)
+        $b
+    }
+    $grid = New-Object Windows.Controls.Grid
+    $grid.Margin = New-Object Windows.Thickness(0, 7, 0, 7)
+    foreach ($wide in (New-Object Windows.GridLength(1, [Windows.GridUnitType]::Star)), [Windows.GridLength]::Auto) { $c = New-Object Windows.Controls.ColumnDefinition; $c.Width = $wide; [void]$grid.ColumnDefinitions.Add($c) }
+    $left = New-Object Windows.Controls.StackPanel
+    $left.VerticalAlignment = 'Center'
+    $name = & $text ([string]$Entry.Id) 14 $(if ($Entry.On) { $Brush.text } else { $Brush.muted })
+    $name.FontWeight = 'SemiBold'; $name.ToolTip = [string]$Entry.Path
+    [void]$left.Children.Add($name)
+    $kind = switch ($Entry.Kind) { 'plugin' { Get-NativeModsText 'kind_plugin' @() $lang } 'script' { Get-NativeModsText 'kind_script' @() $lang } 'pack' { Get-NativeModsText 'kind_pack' @() $lang } default { '' } }
+    # (On and Off are put into the player's language with the rows, piece by piece.)
+    $facts = @($(if ($Entry.On) { 'On' } else { 'Off' }), $kind, $(if (-not $Entry.Pack) { Format-ModSize $Entry.Size }), $Entry.Time.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) | Where-Object { $_ }
+    [void]$left.Children.Add((& $text ($facts -join '  |  ') 12.5 $Brush.muted))
+    $note = if ($Entry.Pack) { 'pack_note' } elseif ($Entry.Own) { 'own_note' } else { '' }
+    foreach ($n in @($(if ($Entry.Waits -and $Entry.On) { 'waits' }), $note)) { if ($n) { [void]$left.Children.Add((& $text (Get-NativeModsText $n @() $lang) 12 $(if ($n -eq 'waits') { $Brush.warn } else { $Brush.muted }))) } }
+    [void]$grid.Children.Add($left)
+    if ($Entry.Pack) { return $grid }
+    $does = New-Object Windows.Controls.StackPanel
+    $does.Orientation = 'Horizontal'; $does.VerticalAlignment = 'Center'
+    $one = New-Object Windows.Controls.Button
+    $one.Style = $ui.RootBorder.FindResource('Btn'); $one.Content = if ($Entry.On) { 'Switch off' } else { 'Switch on' }
+    $one.MinWidth = 94; $one.Padding = New-Object Windows.Thickness(12, 5, 12, 5); $one.Tag = $Entry; $one.IsEnabled = -not $script:ReadOnlyMode
+    $one.Add_Click({ param($s, $e) Switch-NativeMod $s.Tag })
+    [void]$does.Children.Add($one)
+    if (-not $Entry.Own) {
+        $two = New-Object Windows.Controls.Button
+        $two.Style = $ui.RootBorder.FindResource('DangerBtn'); $two.Content = 'Remove'
+        $two.Padding = New-Object Windows.Thickness(12, 5, 12, 5); $two.Margin = New-Object Windows.Thickness(8, 0, 0, 0); $two.Tag = $Entry; $two.IsEnabled = -not $script:ReadOnlyMode
+        $two.Add_Click({ param($s, $e) Move-NativeModAway $s.Tag })
+        [void]$does.Children.Add($two)
+    }
+    [Windows.Controls.Grid]::SetColumn($does, 1)
+    [void]$grid.Children.Add($does)
+    return $grid
+}
+function Switch-NativeMod($Entry) {
+    if (-not $Entry) { return }
+    Invoke-NativeModsChange {
+        param($now)
+        $why = Set-NativeModOn $Entry (-not $Entry.On)
+        if ($why) { Set-NativeModsSaid (Get-NativeModsText $why @($Entry.Id) (Get-AskLanguage)) 'bad' }
+        else { Set-NativeModsSaid $(if ($Entry.On) { "Switched off $($Entry.Id)." } else { "Switched on $($Entry.Id)." }) 'ok' }
+    }
+}
+function Move-NativeModAway($Entry) {
+    if (-not $Entry) { return }
+    Invoke-NativeModsChange {
+        param($now)
+        $r = Remove-NativeMod $Entry
+        if ($r.Why) { Set-NativeModsSaid (Get-NativeModsText $r.Why @($Entry.Id) (Get-AskLanguage)) 'bad' }
+        else { Set-NativeModsSaid "Moved $($Entry.Id) to $($r.Folder)\ (kept safely, not deleted)." 'ok' }
+    }
+}
+
+# Opens an address in the player's browser: only out of a launcher window that is on the screen. In the self-test, for pictures of the window and in every
+# test (which has no window) nothing is opened, whatever has gone wrong: the address is noted, and that is all.
+$script:WebAddressesNoted = @()
+function Open-WebAddress([string]$Address) {
+    if ($SelfTest -or $Snapshot -or $CloseAfter -or -not $window -or -not $window.IsVisible) { $script:WebAddressesNoted += $Address; return }
+    Start-Process -FilePath $Address | Out-Null
+}
+# "Mods that run in Native". The page of a mod is opened by its Id in our own table, on a click alone.
+function Open-NativeKnownMod([string]$Id) {
+    $page = Get-NativeKnownPage $Id
+    if (-not $page -or -not (Test-ModsOfNative)) { return }
+    # (Enter held down clicks a button again and again, and a double click does it twice: one page, not a row of them.)
+    if ($script:NativeKnownAt -and [Math]::Abs(([DateTime]::UtcNow - $script:NativeKnownAt).TotalSeconds) -lt 2) { return }
+    $script:NativeKnownAt = [DateTime]::UtcNow
+    try { Open-WebAddress $page; Set-Status "Opened $page" } catch { Set-Status $page }
+}
+function Show-NativeKnownMods {
+    $lang = Get-AskLanguage
+    $t = { param($k, $w = @()) Get-NativeModsText $k $w $lang }
+    $ui.ModsNatKnown.Children.Clear()
+    foreach ($m in $NativeKnownMods) {
+        $page = Get-NativeKnownPage $m.Id
+        if (-not $page) { continue }
+        $one = New-Object Windows.Controls.StackPanel
+        $one.Margin = New-Object Windows.Thickness(0, 6, 0, 8)
+        $name = & $t 'known_by' @($m.Name, $m.By)
+        $lines = @(, @($name, 15, $Brush.text)) + @(, @((& $t $m.About), 14, $Brush.muted)) + @(, @((& $t $m.Needs), 14, $Brush.muted)) + @(, @((& $t 'known_tried' @($m.Tried, $m.With, $m.Card)), 14, $Brush.muted))
+        foreach ($l in $lines) {
+            $b = New-Object Windows.Controls.TextBlock
+            $b.Text = $l[0]; $b.FontSize = $l[1]; $b.Foreground = $l[2]; $b.TextWrapping = 'Wrap'; $b.Margin = New-Object Windows.Thickness(0, 2, 0, 0)
+            if ($l[0] -ceq $name) { $b.FontWeight = 'SemiBold' }
+            [void]$one.Children.Add($b)
+        }
+        $open = New-Object Windows.Controls.Button
+        $open.Style = $ui.RootBorder.FindResource('Btn'); $open.Content = & $t 'known_open'; $open.HorizontalAlignment = 'Left'
+        $open.Padding = New-Object Windows.Thickness(14, 7, 14, 7); $open.Margin = New-Object Windows.Thickness(0, 9, 0, 0)
+        $open.Tag = [string]$m.Id; $open.ToolTip = $page
+        [Windows.Automation.AutomationProperties]::SetName($open, "$name. $($open.Content)")
+        $open.Add_Click({ param($s, $e) Open-NativeKnownMod ([string]$s.Tag) })
+        [void]$one.Children.Add($open)
+        [void]$ui.ModsNatKnown.Children.Add($one)
+    }
+    $ui.ModsNatKnownTitle.Text = & $t 'known_title'
+    $ui.ModsNatKnownRules.Text = & $t 'known_rules'
+    $ui.ModsNatKnownBox.Visibility = if ($ui.ModsNatKnown.Children.Count) { 'Visible' } else { 'Collapsed' }
+}
+
+function Update-NativeModsUi {
+    $lang = Get-AskLanguage
+    # (An extra at the foot of the page: whatever goes wrong with it, the switch and the list above are shown.)
+    try { Show-NativeKnownMods } catch { $ui.ModsNatKnownBox.Visibility = 'Collapsed' }
+    $now = Get-NativeModsNow
+    $st = $now.State
+    foreach ($w in @('ModsNatAbout', 'about'), @('ModsNatListAbout', 'list_about'), @('ModsNatEmpty', 'empty')) { $ui[$w[0]].Text = Get-NativeModsText $w[1] @() $lang }
+    $ui.ModsNatFromBtn.Content = Get-NativeModsText 'offer_btn' @() $lang
+    foreach ($b in 'ModsNatAddBtn', 'ModsNatFromBtn') { $ui[$b].IsEnabled = -not $script:ReadOnlyMode }
+    $ui.ModsNatPath.Text = $st.Folder
+    Show-NativeModsSwitch $st
+    if ($now.Place.Trouble) { $ui.ModsNatState.Text = $now.Place.Trouble; $ui.ModsNatToggle.IsEnabled = $false }
+    elseif (Test-NativeModLink $st.Folder) { $ui.ModsNatState.Text = Get-NativeModsText 'link' @() $lang }
+    $ui.ModsNatList.Children.Clear()
+    $all = @(Get-NativeMods $st)
+    $ui.ModsNatEmpty.Visibility = if ($all.Count) { 'Collapsed' } else { 'Visible' }
+    # (The words of Classic's list, which are in every language.)
+    $on = @($all | Where-Object { $_.On }).Count; $parts = @()
+    if ($on) { $parts += "$on on" }
+    if ($all.Count - $on) { $parts += "$($all.Count - $on) off" }
+    $ui.ModsNatCount.Text = "$($all.Count) mod$(if ($all.Count -ne 1) { 's' })$(if ($parts.Count) { " ($($parts -join ', '))" })"
+    foreach ($m in $all) { [void]$ui.ModsNatList.Children.Add((New-NativeModRow $m)) }
+    if (Get-Command Convert-UiRows -ErrorAction SilentlyContinue) { try { Convert-UiRows $ui.ModsNatList } catch { } }
+    $n = Get-NativeModTextures $st.Folder
+    $ui.ModsNatTextures.Text = if ($n) { Get-NativeModsText 'textures' @($(if ($n -ge 2000) { '2000+' } else { $n })) $lang } else { '' }
+    $ui.ModsNatTextures.Visibility = if ($n) { 'Visible' } else { 'Collapsed' }
+    Show-NativeModsOffer $st
+}
+
 function Get-SavePaths {
     # The folder a start hands to the game, the same the backup before a start copies (launch-checks.ps1).
     $dataDir = ''
@@ -13589,33 +14365,72 @@ function Update-EngineSavesUi($Paths) {
     } catch { }   # (a folder that cannot be read now: the page is as it was without it)
 }
 
+function Get-ActiveSavePaths {
+    $classic = Get-SavePaths
+    if ($script:NativeScriptReady) {
+        try {
+            $said = Read-VictorySettingsMap (Get-SettingsPath)
+            return (Get-EngineSavePaths $said $repo ([string]$script:Engine) $classic)
+        } catch { }
+    }
+    return @{
+        Engine     = 'classic'
+        ShowEngine = $false
+        DataDir    = [string]$classic.DataDir
+        TitleDir   = [string]$classic.TitleDir
+        SavesDir   = [string]$classic.SavesDir
+        BackupsDir = [string]$classic.BackupsDir
+        Trouble    = [string]$classic.Trouble
+        Classic    = $classic
+    }
+}
+
 function Update-SavesUi {
-    $p = Get-SavePaths
+    $p = Get-ActiveSavePaths
+    if ($p.ShowEngine -and $script:NativeScriptReady) {
+        $lang = Get-AskLanguage
+        $engName = Get-NativeText $p.Engine @() $lang
+        $ui.SavesFolderLabel.Text = Get-NativeText 'save_folder_for' @($engName) $lang
+        $ui.BackupsFolderLabel.Text = Get-NativeText 'backups_folder_for' @($engName) $lang
+    } else {
+        $ui.SavesFolderLabel.Text = 'SAVE FOLDER'
+        $ui.BackupsFolderLabel.Text = 'BACKUPS FOLDER'
+    }
     $ui.SavesPathText.Text = if ($p.SavesDir) { $p.SavesDir } else { '(unavailable)' }
     $ui.BackupsPathText.Text = if ($p.BackupsDir) { $p.BackupsDir } else { '(unavailable)' }
-    Update-EngineSavesUi $p
+    Update-EngineSavesUi $p.Classic
     if ($p.Trouble) { $ui.SavesInfoText.Text = $p.Trouble; return }
-    foreach ($n in 'SavesDir', 'BackupsDir') { $p[$n] = ConvertTo-LongPath $p[$n] }
     $containers = 0
-    if ($p.SavesDir -and (Test-Path -LiteralPath $p.SavesDir -PathType Container)) {
-        try {
-            $scidDir = "$($p.SavesDir)\0009000000000001\00000000-0000-0000-0000-00007952987a"
-            if (Test-Path -LiteralPath $scidDir -PathType Container) {
-                $containers = @(Get-ChildItem -LiteralPath $scidDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*~*' -and $_.Name -notlike 'SettingsProfileSettings*' }).Count
-            }
-        } catch { }
-    }
     $backups = 0
-    if ($p.BackupsDir -and (Test-Path -LiteralPath $p.BackupsDir -PathType Container)) {
-        try {
-            $zipBackups = @(Get-ChildItem -LiteralPath $p.BackupsDir -File -Filter '*.zip' -ErrorAction SilentlyContinue).Count
-            $autoBackups = @(Get-ChildItem -LiteralPath $p.BackupsDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(?:saves|zero-id-recovery)-\d{8}-\d{6}(-[1-9]\d*)?$' }).Count
-            $backups = $zipBackups + $autoBackups
-        } catch { }
+    $savesExists = $false
+    if ($script:NativeScriptReady) {
+        $sum = Get-EngineSaveSummary $p
+        $savesExists = $sum.SavesExists
+        $containers = $sum.Containers
+        $backups = $sum.Backups
+    } else {
+        $savesLong = if ($p.SavesDir) { ConvertTo-LongPath $p.SavesDir 300 } else { '' }
+        if ($savesLong -and [IO.Directory]::Exists($savesLong)) {
+            $savesExists = $true
+            try {
+                $scidDir = "$($savesLong.TrimEnd('\'))\0009000000000001\00000000-0000-0000-0000-00007952987a"
+                if ([IO.Directory]::Exists($scidDir)) {
+                    $containers = @([IO.Directory]::GetDirectories($scidDir) | Where-Object { $n = [IO.Path]::GetFileName($_); $n -like '*~*' -and $n -notlike 'SettingsProfileSettings*' }).Count
+                }
+            } catch { }
+        }
+        $bakLong = if ($p.BackupsDir) { ConvertTo-LongPath $p.BackupsDir 300 } else { '' }
+        if ($bakLong -and [IO.Directory]::Exists($bakLong)) {
+            try {
+                $zipBackups = @([IO.Directory]::GetFiles($bakLong, '*.zip')).Count
+                $autoBackups = @([IO.Directory]::GetDirectories($bakLong) | Where-Object { [IO.Path]::GetFileName($_) -match '^(?:saves|zero-id-recovery)-\d{8}-\d{6}(-[1-9]\d*)?$' }).Count
+                $backups = $zipBackups + $autoBackups
+            } catch { }
+        }
     }
-    $saveNote = if ($containers -gt 0) { "$containers save container(s) found" } elseif ($p.SavesDir -and (Test-Path -LiteralPath $p.SavesDir -PathType Container)) { 'Save folder exists (no containers yet)' } else { 'No saves yet (created at first launch or import)' }
+    $saveNote = if ($containers -gt 0) { "$containers save container(s) found" } elseif ($savesExists) { 'Save folder exists (no containers yet)' } else { 'No saves yet (created at first launch or import)' }
     $bakNote = if ($backups -gt 0) { "$backups backup(s) in save-backups" } else { 'no backups yet' }
-    $of = Get-PlaythroughName
+    $of = if ($p.Engine -eq 'classic') { Get-PlaythroughName } else { '' }
     $of = if ($of) { "Playthrough ""$of"": " } else { '' }
     $ui.SavesInfoText.Text = "$of$saveNote; $bakNote."
 }
@@ -13990,6 +14805,10 @@ function Update-Layout([double]$Width = 0) {
     $ui.PlayPcBadgeBtn.FontSize = if ($Width -lt 640) { 14.5 } else { 18 }
     if ($ui.PlayPrepareBtn) { $ui.PlayPrepareBtn.Visibility = if ($Width -lt 760) { 'Collapsed' } else { 'Visible' } }
     if ($ui.PlayReportQuickBtn) { $ui.PlayReportQuickBtn.Visibility = if ($Width -lt 600) { 'Collapsed' } else { 'Visible' } }
+    # (Only where the window gets short, or high enough again: it looks into files, and this here runs at every step while somebody draws the window larger.)
+    $shortWas = [bool]$script:PlayShortWindow
+    $script:PlayShortWindow = [bool]($window -and $window.ActualHeight -gt 0 -and $window.ActualHeight -lt 560)
+    if ($shortWas -ne $script:PlayShortWindow -and (Get-Command Show-PlayTexturesAhead -ErrorAction SilentlyContinue)) { try { Show-PlayTexturesAhead } catch { } }
     if (Get-Command Update-ModeVisuals -ErrorAction SilentlyContinue) { Update-ModeVisuals }
 
     # This PC secondary page: 2 columns when wide, stacked when narrow.
@@ -14268,19 +15087,22 @@ function Start-UpdateCheck([switch]$Manual) {
     $script:UpdateBusy = $true
     if ($ui.UpdateCheckBtn) { $ui.UpdateCheckBtn.IsEnabled = $false }
     if ($Manual) {
-        Set-Status 'Checking GitHub Releases for updates...'
+        Set-Status $(if ($UpdateSources.Count -eq 1 -and $UpdateSources[0].Kind -eq 'github') { 'Checking GitHub Releases for updates...' } else { 'Checking for updates...' })
         if ($ui.UpdateHintText) { $ui.UpdateHintText.Text = 'Checking...'; $ui.UpdateHintText.Visibility = 'Visible' }
     }
-    $fnList = @('ConvertTo-UpdateSemVer', 'Compare-UpdateVersion', 'Select-ReleaseUpdateAssets', 'Get-UpdateMsg', 'Resolve-LatestReleaseByRedirect', 'Invoke-UpdateHttpGetText', 'Invoke-CheckReleaseUpdate')
-    $vars = @{ UpdateReleasesPageUrl = $UpdateReleasesPageUrl; UpdateLatestPageUrl = $UpdateLatestPageUrl; UpdateUserAgent = $UpdateUserAgent; UpdateLatestApiUrl = $UpdateLatestApiUrl }
+    $fnList = @('ConvertTo-UpdateSemVer', 'Compare-UpdateVersion', 'Select-ReleaseUpdateAssets', 'Get-UpdateMsg', 'Resolve-LatestReleaseByRedirect', 'Invoke-UpdateHttpGetText', 'Invoke-CheckReleaseUpdate',
+        'Get-UpdateSourceList', 'Invoke-UpdateSourceRequest', 'Read-UpdateSource', 'New-UpdateSourceOffer', 'Get-UpdateSourceAnswer', 'Invoke-CheckUpdateSources')
+    $vars = @{ UpdateReleasesPageUrl = $UpdateReleasesPageUrl; UpdateLatestPageUrl = $UpdateLatestPageUrl; UpdateUserAgent = $UpdateUserAgent; UpdateLatestApiUrl = $UpdateLatestApiUrl; UpdateSourceTimeoutMs = $UpdateSourceTimeoutMs }
+    $kept = if ($UpdateSources.Count -gt 1) { Get-UpdateSourceKept (Read-LauncherIni $script:SettingsDir) $UpdateSources } else { @{} }
     # The Done block runs later from Invoke-JobPump (PowerShell scopes are dynamic, not closures): keep the flag
     # at script scope so 'up to date' and errors are shown for a manual check.
     $script:UpdateCheckManual = [bool]$Manual
-    Start-Background $RunUpdateCheck @($localVer, $UpdateLatestApiUrl, $UpdateUserAgent) {
+    Start-Background $RunUpdateCheck @($localVer, $UpdateSources, $UpdateUserAgent, $kept, [bool]$Manual) {
         param($res, $err)
         $isManual = [bool]$script:UpdateCheckManual
         $script:UpdateBusy = $false
         if ($ui.UpdateCheckBtn) { $ui.UpdateCheckBtn.IsEnabled = $true }
+        if (-not $err -and $res -and $res.SourceNotes) { try { Set-UpdateSourceKept $script:SettingsDir $res.SourceNotes $UpdateSources } catch { } }
         $stamp = if ($err) { $null } else { Get-UpdateCheckStamp $res }
         if ($null -ne $stamp) { try { $null = Set-LastUpdateCheckUtc $script:SettingsDir $stamp } catch { } }
         if ($err -or -not $res) {
@@ -14387,7 +15209,7 @@ function Start-UpdateInstall {
         'Invoke-UpdateFallbackDownload', 'Invoke-UpdateHttpDownloadFile', 'Get-SshKeygenPath', 'Test-Ed25519FileSignature',
         'Read-ReleaseManifestEntries', 'Test-ExtractedManifestHashes', 'Test-IsProtectedUserDataPath',
         'Test-IsDeferredUpdatePath', 'Get-UpdateApplyPlan', 'Expand-UpdateZipSafely',
-        'Get-UpdateStagingDir', 'New-UpdateSwapHelperCmd', 'Invoke-PrepareAndApplyUpdate'
+        'Get-UpdateStagingDir', 'New-UpdateSwapHelperCmd', 'Invoke-PrepareAndApplyUpdate', 'Invoke-PrepareAndApplyUpdateOffers'
     )
     $vars = @{ UpdateUserAgent = $UpdateUserAgent; CameraSuiteFolder = $CameraSuiteFolder }
     $gameDirNow = if ($script:Readings -and $script:Readings.GameDir) { [string]$script:Readings.GameDir } else { '' }
@@ -14399,6 +15221,7 @@ function Start-UpdateInstall {
         if ($err -or -not $res -or -not $res.Ok) {
             Set-LaunchButtonsEnabled $true
             $why = if ($err) { $err } elseif ($res -and $res.Error) { [string]$res.Error } else { 'Update failed.' }
+            if ($script:UpdateState.PageIfFailed) { $script:UpdateState.NotesUrl = $script:UpdateState.PageIfFailed }
             $title = if ($res -and $res.ScannerRemoved) { Get-UpdateMsg 'title_scanner' @() (Get-AskLanguage) } elseif ($res -and $res.NoTool) { 'The update cannot be checked on this PC' } elseif ($res -and $res.Refused) { 'Update refused: verification failed' } elseif ($res -and $res.Offline) { 'Update failed: offline' } else { 'Update failed' }
             Show-UpdateBanner -Kind 'error' -Title $title -Sub $why
             Set-Status "$title -- $why"
@@ -14468,12 +15291,23 @@ function Get-NativeScaleShown {
     $held = $percent -gt $end
     return @{ Percent = [int]$(if ($held) { $end } else { $percent }); Held = $held; End = $end }
 }
+# The mode as far as generated frames go: where a preset by card begins without them (NoFg, as Start-NativeGame has it) it is one of a mode that has none.
+# (What the player chose of them by hand goes before the mode, here as there.)
+function Get-SixtyMode {
+    $p = $script:StartVisualPlan
+    if ($script:Engine -ne 'native' -or -not $p -or -not $p.NoFg -or "$($script:Mode)" -ne "$($p.Mode)") { return "$($script:Mode)" }
+    $ini = Read-LauncherIni $script:SettingsDir
+    if ((-not $script:IsFreshVisualStart -and "$($ini[$NativeStartVisKey])" -notin '1', 'offer') -or "$($ini['fg_on_for'])" -replace ':wish$' -eq "$($script:Mode)") { return "$($script:Mode)" }
+    # ("Like a PS5 Pro" goes before the preset, and has them.)
+    if ((Get-Command Test-ProChosen -ErrorAction SilentlyContinue) -and (Test-ProChosen $ini "$($script:Mode)")) { return "$($script:Mode)" }
+    return '2'
+}
 # The most of the width that "60 fps" has drawn at the next start for a picture of this size, in percent.
 function Get-SixtyPercent([int]$Width, [int]$Height) {
     try {
-        $menu = Read-VictorySettingsMap (Get-SettingsPath); $place = Get-NativePlace $menu $repo; $mb = Get-NativeCardMB
-        $card = if ($script:Readings) { "$($script:Readings.GpuName)" } else { '' }
-        return (Get-NativeSixtyPercent $card $mb $Width $Height (Test-NativeMakesFrames "$($script:Mode)" $mb $menu $place) (Test-NativeRebuildsRays $card "$($script:Mode)" $mb $menu $place))
+        $menu = Read-VictorySettingsMap (Get-SettingsPath); $place = Get-NativePlace $menu $repo; $mb = Get-SixtyCardMB
+        $card = Get-SixtyGpu
+        return (Get-NativeSixtyPercent $card $mb $Width $Height (Test-NativeMakesFrames (Get-SixtyMode) $mb $menu $place ([bool](Get-NativeSixtyRadeon $card))) (Test-NativeRebuildsRays $card "$($script:Mode)" $mb $menu $place))
     } catch { return 58 }
 }
 
@@ -14535,6 +15369,24 @@ function Update-ModeVisuals {
             if ($note -and -not $full) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText $note.Key $note.With (Get-AskLanguage))" }
         } catch { }
         try { $menu = Read-VictorySettingsMap (Get-SettingsPath); $kept = Get-NativeKeptScale $menu (Get-NativePlace $menu $repo); if ($kept -and -not $held -and -not $full) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText 'scale_kept' @($kept) (Get-AskLanguage))" } } catch { }
+        try {
+            if (Get-Command Get-NativeClassicRrFgNotice -ErrorAction SilentlyContinue) {
+                $menu = Read-VictorySettingsMap (Get-SettingsPath)
+                $natPlace = Get-NativePlace $menu $repo
+                $lIniRrFg = Read-LauncherIni $script:SettingsDir
+                $rrFgLine = Get-NativeClassicRrFgNotice $script:Engine $natPlace $menu $script:GameIniRows $lIniRrFg $script:ClassicRrFgNoticeShown (Get-AskLanguage)
+                if ($rrFgLine) {
+                    $ui.PlayNote.Text = "$($ui.PlayNote.Text) $rrFgLine"
+                    if (-not $script:ClassicRrFgNoticeShown) {
+                        $script:ClassicRrFgNoticeShown = $true
+                        if (-not $script:ReadOnlyMode -and -not $Snapshot -and "$($lIniRrFg[$NativeClassicRrFgToldKey])" -ne '1') {
+                            $lIniRrFg[$NativeClassicRrFgToldKey] = '1'
+                            Write-LauncherIni $script:SettingsDir $lIniRrFg
+                        }
+                    }
+                }
+            }
+        } catch { }
     }
     # A small window has no room for how the game starts. That Native starts with less than the page says (Series S, no generated frames, 1080
     # lines, another render scale) is said there too.
@@ -14550,6 +15402,7 @@ function Update-ModeVisuals {
 $script:StartVisualPlan = $null
 $script:IsFreshVisualStart = $false
 $script:BetterPicOffer = $null
+$script:ClassicRrFgNoticeShown = $false
 
 function Save-StartVisMark([string]$Value = '1') {
     if ($script:ReadOnlyMode -or $Snapshot -or -not (Get-Variable NativeStartVisKey -ErrorAction SilentlyContinue)) { return }
@@ -14557,10 +15410,11 @@ function Save-StartVisMark([string]$Value = '1') {
         $h = Read-LauncherIni $script:SettingsDir
         if ($Value -eq '') {
             if (-not $h.ContainsKey($NativeStartVisKey)) { return }
-            $h.Remove($NativeStartVisKey)
+            $h.Remove($NativeStartVisKey); $h.Remove($NativeStartPlanKey)
         } else {
             if ("$($h[$NativeStartVisKey])" -eq $Value) { return }
             $h[$NativeStartVisKey] = $Value
+            if ($script:StartVisualPlan -and $script:StartVisualPlan.Began) { $h.Remove($NativeStartPlanKey) } else { $h[$NativeStartPlanKey] = '2' }
         }
         Write-LauncherIni $script:SettingsDir $h
     } catch { }
@@ -14568,11 +15422,17 @@ function Save-StartVisMark([string]$Value = '1') {
 
 # What a new player begins with, for the engine that is chosen: the mode, and Classic's render scale. What the player has clicked stays.
 function Update-StartVisuals {
-    if (-not $script:IsFreshVisualStart -or -not $script:StartVisualPlan -or -not $script:Readings -or $env:XIAOHU_AUTO_PROFILE -eq '1') { return }
+    if (-not $script:StartVisualPlan -or -not $script:Readings -or $env:XIAOHU_AUTO_PROFILE -eq '1') { return }
     $native = $script:Engine -eq 'native'; $r = $script:Readings
     $script:Recommended = if ($native) { $script:StartVisualPlan.Mode } else { Get-RecommendedMode $r.RamMB $r.GpuName $r.CardMB $r.PhysicalCores }
+    if (-not $script:IsFreshVisualStart) { return }
     if ($script:RenderScaleChangedInSession -or "$((Read-LauncherIni $script:SettingsDir)['render_scale_chosen'])" -eq '1') { return }
     Select-RenderScale $(if ($native) { 'medium' } else { Get-StartClassicScale $script:StartVisualPlan })
+}
+# The mode of a start where nobody clicked one. Native's preset by card is begun with by new players alone; the others have "Use recommended".
+function Get-UnchosenMode {
+    if ($script:Recommended -and ($script:Engine -ne 'native' -or $script:IsFreshVisualStart -or $script:Recommended -eq '16' -or $env:XIAOHU_AUTO_PROFILE -eq '1')) { return $script:Recommended }
+    return '3'
 }
 # Such a player keeps these values at the next start, when there are saves already.
 function Save-StartVisPlayed {
@@ -14675,6 +15535,10 @@ function Update-ModeConflictUi {
             $ui.ModeConflictBar.BorderBrush = $Brush.warnBd
             $ui.ModeConflictText.Foreground = $Brush.warnText
             $ui.ModeConflictText.Text = Get-ModeConflictText 'kept' @($parts, $mLabel) $lang
+            # (What the click has just turned off is said before what stays.)
+            if ($hasUndo -and (Test-ModeUndoIsFgOff $lIni) -and "$($lIni['mode_undo_mode'])" -eq $script:Mode -and -not @($conflicts | Where-Object { $_.Row -eq 'frame_generation' }).Count) {
+                $ui.ModeConflictText.Text = "$(Get-ModeConflictText 'fg_off' @($mLabel) $lang) $($ui.ModeConflictText.Text)"
+            }
             $useTxt = Get-ModeConflictText 'use' @($mLabel) $lang
             $ui.ModeConflictUseBtn.Content = $useTxt
             [Windows.Automation.AutomationProperties]::SetName($ui.ModeConflictUseBtn, $useTxt)
@@ -14694,7 +15558,7 @@ function Update-ModeConflictUi {
             $ui.ModeConflictBar.Background = $Brush.cardBg
             $ui.ModeConflictBar.BorderBrush = $Brush.cardBd
             $ui.ModeConflictText.Foreground = $Brush.text
-            $ui.ModeConflictText.Text = Get-ModeConflictText 'used' @($uMode, $uRows) $lang
+            $ui.ModeConflictText.Text = if (Test-ModeUndoIsFgOff $lIni) { Get-ModeConflictText 'fg_off' @($uMode) $lang } else { Get-ModeConflictText 'used' @($uMode, $uRows) $lang }
             $ui.ModeConflictUseBtn.Visibility = 'Collapsed'
             $undoTxt = Get-ModeConflictText 'undo' @() $lang
             $ui.ModeConflictUndoBtn.Content = $undoTxt
@@ -14712,19 +15576,107 @@ function Update-ModeConflictUi {
     }
 }
 
+# ---- A mode that says "no frame gen" (2 and 16) starts without it -------------------------------------------------
+# CHOOSING such a mode is the wish to have frame generation off: what was switched on before goes, in both engines, and can be put back. A start is no such
+# wish, nor is another click on the mode that is chosen already: what the player turns on after the choice, in F1 or in Settings, stays.
+# In launcher.ini: fg_off_for is the mode this was done for. (Whoever chose it in a version before this one has no such line, and clicks once more.)
+# fg_off_wait is "mode:native,lines,classic", chosen while a game ran, which has its files in its hands: done at the next PLAY, unless the player has
+# turned it on since in any of the three places.
+
+# Whether one of the places says something else than at the click, and is on: that is the later choice.
+function Test-ModeFgLater([string]$Was, [string]$Now) {
+    $w = @($Was -split ','); $n = @($Now -split ',')
+    for ($i = 0; $i -lt $n.Count; $i++) { if ($n[$i] -ne 'off' -and ($i -ge $w.Count -or $n[$i] -cne $w[$i])) { return $true } }
+    return $false
+}
+# 'off': something was turned off. 'wait': a game runs. '': nothing was on. Throws where a file cannot be written; then nothing has changed.
+function Invoke-ModeFgOff([switch]$AtPlay) {
+    $mode = "$($script:Mode)"
+    $ini = Read-LauncherIni $script:SettingsDir
+    $wait = @("$($ini['fg_off_wait'])" -split ':', 2)
+    if ($AtPlay) {
+        if ($wait.Count -ne 2) { return '' }
+        if ($wait[0] -ne $mode) { $ini.Remove('fg_off_wait'); Write-LauncherIni $script:SettingsDir $ini; return '' }
+    }
+    $cardMB = if ($script:Readings -and $script:Readings.CardMB) { [int64]$script:Readings.CardMB } else { [int64]0 }
+    $path = Get-SettingsPath
+    $oldMap = @{}
+    if (-not $SelfTest -and -not $Snapshot -and -not [IO.File]::Exists($path)) {
+        $oldPath = Get-OldSettingsFile
+        if ($oldPath -and [IO.File]::Exists($oldPath)) { $oldMap = Read-VictorySettingsMap $oldPath }
+    }
+    $gameIni = Get-WindowGameIni
+    $rows = if ($gameIni -and [IO.File]::Exists($gameIni)) { Read-GameIniPathRows $gameIni } else { $script:GameIniRows }
+    $place = if ($script:NativeScriptReady) { try { Get-NativePlace (Read-VictorySettingsMap $path) $repo } catch { $null } } else { $null }
+    $nat = if ($place -and -not $place.Trouble) { Read-NativeKeptRows $place } else { $place = $null; @{ Ini = @{}; Menu = @{} } }
+    # (On a Radeon too: no mode turns it on there, but this one was chosen to be without.)
+    # (The list as it comes: in @() it would be one thing with all lines in it, and none of them would be seen.)
+    $on = @(Get-ModeConflicts -Mode $mode -Entries (Read-SettingsFile $path) -Ini $ini -GameIni $rows -NativeIni $nat.Ini -NativeMenu $nat.Menu -Engine $script:Engine -CardMB $cardMB -OldFileMap $oldMap -Radeon $false -BothEngines | Where-Object { $_.Row -eq 'frame_generation' })
+    $did = ''
+    if ($on.Count -and -not ($AtPlay -and (Test-ModeFgLater $wait[1] $on[0].Each))) {
+        $runs = @(Get-GameProcesses).Count -gt 0 -or ($script:NativeScriptReady -and $(try { [bool](Test-NativeGameRunning (Get-NativeProcesses (Get-NativeExe $repo))) } catch { $false }))
+        if ($runs) { $did = 'wait' }
+        elseif ((Apply-ModeValues -Mode $mode -SettingsPath $path -LauncherDir $script:SettingsDir -GameIniPath $gameIni -NativePlace $place -Engine $script:Engine -CardMB $cardMB -GameIni $rows -OldFileMap $oldMap -Radeon $false -OnlyRows @('frame_generation') -BothEngines).Changed) {
+            $did = 'off'
+            Update-GameIniRows
+        }
+    }
+    $ini = Read-LauncherIni $script:SettingsDir
+    if ($did -eq 'wait') { $ini.Remove('fg_off_for'); $ini['fg_off_wait'] = "${mode}:$($on[0].Each)" }
+    else {
+        $ini['fg_off_for'] = $mode; $ini.Remove('fg_off_wait'); $ini.Remove('fg_on_for')
+        # (Turned on for Native in the launcher once, before this choice: its first start would still take it for a wish.)
+        if (-not $AtPlay) { $ini.Remove('native_chose_fg') }
+    }
+    Write-LauncherIni $script:SettingsDir $ini
+    return $did
+}
+# At PLAY, before anybody reads the settings. Whatever goes wrong here, the game starts.
+function Complete-ModeFgOff {
+    if ($script:ReadOnlyMode) { return }
+    try { if ((Invoke-ModeFgOff -AtPlay) -eq 'off') { $script:SetStamp = ''; Update-SettingsUi } } catch { }
+}
+# A mode with frame generation was chosen instead: nothing is to be turned off any more. With Native selected that choice is one for Native: its first start
+# does not leave out then what Classic has of it, and a preset by card that begins without (Start-NativeGame) does not count for this mode.
+# In launcher.ini: fg_on_for is that mode, with ":wish" where the click made native_chose_fg too. "Use recommended" takes back what a click made.
+function Clear-ModeFgWish([int64]$CardMB) {
+    $ini = Read-LauncherIni $script:SettingsDir
+    $had = $ini.ContainsKey('fg_off_for') -or $ini.ContainsKey('fg_off_wait') -or $ini.ContainsKey('fg_on_for')
+    $made = "$($ini['fg_on_for'])" -like '*:wish'; $ini.Remove('fg_on_for')
+    $ini.Remove('fg_off_for'); $ini.Remove('fg_off_wait')
+    $chose = $script:Engine -eq 'native' -and $script:NativeScriptReady -and -not (Test-NativeFgCut $script:Mode $CardMB) -and
+        (Get-ModeExpectedValues $script:Mode 'native' $CardMB ([bool]($script:Readings -and $script:Readings.NativeRadeon))).FgOn -eq $true
+    if ($chose) {
+        $ini['fg_on_for'] = "$($script:Mode)$(if ($made -or "$($ini['native_chose_fg'])" -ne '1') { ':wish' })"
+        $ini['native_chose_fg'] = '1'
+    } elseif ($made) { $ini.Remove('native_chose_fg') }
+    if ($had -or $chose) { Write-LauncherIni $script:SettingsDir $ini }
+}
+# Whether what "Put back" would bring back is just that.
+function Test-ModeUndoIsFgOff([hashtable]$Ini) { return ("$($Ini['mode_undo_rows'])" -ceq 'frame_generation' -and -not (Test-ModeFrameGen "$($Ini['mode_undo_mode'])")) }
+
 function Invoke-ModeClicked([string]$Id) {
     if ($ModeIds -notcontains $Id) { return }
+    $modeChanged = ("$($script:Mode)" -ne $Id)
     if ($script:StartVisualPlan -and $Id -ne $script:StartVisualPlan.Mode) { Save-StartVisMark '' }
     $script:ModeChangedInSession = $true
     $script:Ram16ChangedInSettings = $false
     # (What goes with it is shown once, at the end.)
     Select-Mode $Id -FromUser -ShownLater
     Save-Mode
+    $fgDone = ''
     if (-not $script:ReadOnlyMode -and -not $Snapshot) {
         try {
             $cardMB = if ($script:Readings -and $script:Readings.CardMB) { [int64]$script:Readings.CardMB } else { [int64]0 }
+            if (Test-ModeFrameGen $script:Mode) { if ($modeChanged) { Clear-ModeFgWish $cardMB } }
+            else {
+                # (Clicked once more before that choice is finished: what was turned on in between stays, as with any other later click.)
+                $fgIni = Read-LauncherIni $script:SettingsDir
+                if (-not $modeChanged -and "$($fgIni['fg_off_wait'])" -like "$($script:Mode):*") { $fgDone = Invoke-ModeFgOff -AtPlay }
+                elseif ($modeChanged -or "$($fgIni['fg_off_for'])" -ne $script:Mode) { $fgDone = Invoke-ModeFgOff }
+            }
             $clearedOwn = @(Clear-OwnModeConflicts -Mode $script:Mode -SettingsPath (Get-SettingsPath) -LauncherDir $script:SettingsDir -GameIni $script:GameIniRows -Engine $script:Engine -CardMB $cardMB -Radeon ([bool]($script:Readings -and $script:Readings.NativeRadeon)))
-            if ($clearedOwn.Count) {
+            if ($clearedOwn.Count -or $fgDone -eq 'off') {
                 $script:SetStamp = ''
                 Update-SettingsUi
                 if ($script:AskState -and $ui.AskCard) { Update-Ask }
@@ -14737,6 +15689,7 @@ function Invoke-ModeClicked([string]$Id) {
     try { Show-SixtyCard } catch { }
     Show-WeakCpu
     Start-ShaderStatusRefresh
+    if ($fgDone) { $lang = Get-AskLanguage; Set-Status (Get-ModeConflictText $(if ($fgDone -eq 'off') { 'fg_off' } else { 'fg_off_next' }) @(Get-ModeLabel $script:Mode $lang) $lang) }
 }
 
 function Invoke-ModeUseValues {
@@ -14772,7 +15725,7 @@ function Invoke-ModeUseValues {
 function Invoke-ModeUndoValues {
     if ($script:ReadOnlyMode) { return }
     if (@(Get-GameProcesses).Count -gt 0) { Set-Status (Get-ModeConflictText 'close_game' @() (Get-AskLanguage)); return }
-    if ($script:Engine -eq 'native' -and $script:NativeScriptReady) {
+    if ($script:NativeScriptReady -and ($script:Engine -eq 'native' -or (Read-LauncherIni $script:SettingsDir).ContainsKey('mode_undo_nini'))) {
         try { if (Test-NativeGameRunning (Get-NativeProcesses (Get-NativeExe $repo))) { Set-Status (Get-NativeText 'running_block' @() (Get-AskLanguage)); return } } catch { }
     }
     try {
@@ -15171,12 +16124,15 @@ function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true, [int64]$CardMB = 0, $
 function Invoke-SetLoadMods([bool]$WantOn) {
     if ($script:ReadOnlyMode) { return }
     try {
+        $waited = $WantOn -and (Test-NativeModsWait)
         Set-LoadModsEnabled (Get-SettingsPath) $WantOn
         $script:SetStamp = ''
         if ($WantOn -and $script:Readings -and $script:Readings.AmdnrSaid -and $script:Readings.AmdnrSaid.State -eq 'out' -and "$($script:Readings.AmdnrSaid.Why)" -like '*XIAOHU_NO_MODS*') {
             $script:Readings.AmdnrSaid = $null
         }
         $msg = if ($WantOn) { 'Load mods switched on (XIAOHU_NO_MODS cleared in victory-settings.txt).' } else { 'Load mods switched off (XIAOHU_NO_MODS=1 saved in victory-settings.txt).' }
+        # (That line kept Native's out as well: whoever takes it away hears what comes back there.)
+        if ($waited -and (Get-NativeModsNow).State.Loads) { $msg += " $(Get-NativeModsText 'now_on' @() (Get-AskLanguage))" }
         Set-ModsActionMessage $msg $(if ($WantOn) { 'ok' } else { 'warn' })
         Set-Status $msg
     } catch {
@@ -15260,9 +16216,12 @@ function Start-Readings {
 $script:TxMode = 'recommended'
 $script:TxSizeGB = 20
 $script:TxWorldOn = $false
+$script:TxWorldNo = $false            # the player has taken the tick away: "Get ready" does not set it again
 $script:TxWorldReqGB = 25
 $script:TxWorldEffGB = 0
 $script:TxWorldSyncing = $false
+$script:TxPacked = $false
+$script:TxKindSyncing = $false
 $script:TxPrefsLoaded = $false
 $script:TxUserPicked = $false
 $script:TxStateLine = $null
@@ -15270,6 +16229,7 @@ $script:TxStateQuerying = $false
 $script:TxHold = [hashtable]::Synchronized(@{ Proc = $null })
 $script:TxStateFor = ''
 $script:TxStateMute = $false
+$script:TxStateAt = [DateTime]::MinValue
 $script:TxConfirmKind = ''
 $script:TxSliderSyncing = $false
 $script:TxSliderDebounce = $null
@@ -15306,8 +16266,23 @@ function Get-TxNativeContext {
     if ($script:NativeScriptReady -and (Get-Command Get-NativePlace -ErrorAction SilentlyContinue)) {
         try { $place = Get-NativePlace $menu $repo } catch { $place = $null }
     }
+    # (Another drive that was chosen; what was known of the place before is of no use when it is another one now.)
+    if ((Get-Command Set-PreparedPlace -ErrorAction SilentlyContinue) -and (Set-PreparedPlace $place $script:SettingsDir)) { $script:TxStateLine = $null; $script:TxStateMute = $false }
     $folder = if ($script:TxStateLine -and $script:TxStateLine.Folder) { [string]$script:TxStateLine.Folder } else { Get-TexturesAheadFolder $repo $place $menu }
     return @{ Menu = $menu; Place = $place; Folder = $folder; Exe = (Get-TexturesAheadExe $repo); GameDir = (Get-TxActiveGameDir) }
+}
+
+# Only reuses a probed SSD/HDD answer when it belongs to the same drive as Native's cache folder.
+function Get-TxCacheSsd([string]$Folder) {
+    # (Only an SSD could be chosen there, and its mark was read just now.)
+    if ($Folder -and $script:PreparedPlaceOffered -and $script:PreparedNow -and $script:PreparedNow.At -and $Folder.StartsWith($script:PreparedNow.At, [StringComparison]::OrdinalIgnoreCase)) { return @{ IsSsd = $true; Reason = 'chosen' } }
+    if (-not $script:Readings) { return $null }
+    $root = ''
+    if ($Folder) { try { $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Folder)) } catch { } }
+    if ($script:Readings.NativeCacheSsd -and $root -and $script:Readings.NativeCacheRoot -and $root -ieq [string]$script:Readings.NativeCacheRoot) { return $script:Readings.NativeCacheSsd }
+    if ($script:Readings.CacheSsd -and $root -and $script:Readings.CacheSsdRoot -and $root -ieq [string]$script:Readings.CacheSsdRoot) { return $script:Readings.CacheSsd }
+    if ($script:Readings.CacheSsd -and (-not $script:Readings.CacheSsdRoot -or -not $root)) { return $script:Readings.CacheSsd }
+    return $null
 }
 
 function Save-TxChoice([bool]$SetOn = $false, [bool]$ClearOn = $false) {
@@ -15317,14 +16292,31 @@ function Save-TxChoice([bool]$SetOn = $false, [bool]$ClearOn = $false) {
         $ini[$script:TexturesAheadModeKey] = $script:TxMode
         $ini[$script:TexturesAheadGbKey] = [string]$script:TxSizeGB
         $wOn = ([bool]$script:TexturesAheadWorld -and [bool]$script:TxWorldOn)
-        if ($wOn) { $ini[$script:TexturesAheadWorldKey] = '1' } else { $ini.Remove($script:TexturesAheadWorldKey) }
+        if ($wOn) { $ini[$script:TexturesAheadWorldKey] = '1' } elseif ($script:TxWorldNo -and $script:GetReadyOffered) { $ini[$script:TexturesAheadWorldKey] = '0' } else { $ini.Remove($script:TexturesAheadWorldKey) }
         # (K4 #4: do not add textures_ahead_world_gb for players who never ticked the world or changed the default 25 GB.)
         $savedWGb = Resolve-TexturesAheadWorldChoiceGB $script:TxWorldReqGB $script:TexturesAheadWorldDefaultGB
         if ($wOn -or $savedWGb -ne [int]$script:TexturesAheadWorldDefaultGB) { $ini[$script:TexturesAheadWorldGbKey] = [string]$savedWGb } else { $ini.Remove($script:TexturesAheadWorldGbKey) }
+        # (Where the choice is not there, what stands in the file stays.)
+        if ([int]$script:TexturesAheadPackedAllGB -gt 0) { if ($script:TxPacked) { $ini[$script:TexturesAheadPackedKey] = '1' } else { $ini.Remove($script:TexturesAheadPackedKey) } }
         if ($SetOn) { $ini[$script:TexturesAheadOnKey] = '1' }
         elseif ($ClearOn) { $ini.Remove($script:TexturesAheadOnKey) }
         Write-LauncherIni $script:SettingsDir $ini
     } catch { }
+}
+
+function Request-TxStateRefresh([switch]$Force) {
+    if ($script:TxStateQuerying -or ($null -ne $script:TxJob -and -not $script:TxJob.Exited)) { return }
+    if ($script:ReadOnlyMode -or $Snapshot -or $SelfTest) { return }
+    if (-not $Force -and $null -eq $script:TxStateLine) { return }
+    # (With the world that question opens every list and may take a minute: not at each step back to this window. Behind a game it is asked anew all the same, for its start forgets the answer.)
+    $pause = if ($script:TexturesAheadWorld -and $script:TxWorldOn) { 600 } else { 2 }
+    if (-not $Force -and ([DateTime]::UtcNow - $script:TxStateAt).TotalSeconds -lt $pause) { return }
+    if ($Force) { $script:TxStateMute = $false }
+    # (It opens all pools of textures: not beside the game, nor while that starts.)
+    if (Test-TxGameRunning) { return }
+    # (From the question on, not from its answer: one that gets none is not asked again at once.)
+    $script:TxStateAt = [DateTime]::UtcNow
+    Start-TxStateQuery
 }
 
 function Start-TxStateQuery {
@@ -15338,33 +16330,36 @@ function Start-TxStateQuery {
     $script:TxStateQuerying = $true
     $modeNow = $script:TxMode
     $sizeNow = $script:TxSizeGB
-    $script:TxStateFor = "$modeNow/$sizeNow/$worldNow/$worldGbNow"
+    $packedNow = [bool]$script:TxPacked
+    $script:TxStateFor = "$modeNow/$sizeNow/$worldNow/$worldGbNow/$packedNow/$($ctx.Place.Prepared)"
+    if ($worldNow -and $script:TxHold) { $script:TxHold['Ended'] = $false; $script:TxHold['Asks'] = $true }
     $queryBlock = {
-        param([string]$Scripts, [string]$Exe, [string]$GameExe, [string]$Mode, [int]$SizeGB, [bool]$WorldOn, [int]$WorldGB, $Place, [string]$GameDir, [string]$RepoDir, $Menu, [hashtable]$Hold)
+        param([string]$Scripts, [string]$Exe, [string]$GameExe, [string]$Mode, [int]$SizeGB, [bool]$WorldOn, [int]$WorldGB, [bool]$Packed, $Place, [string]$GameDir, [string]$RepoDir, $Menu, [hashtable]$Hold)
         try {
             . (Join-Path $Scripts 'launch-checks.ps1')
             try { . (Join-Path $Scripts 'launcher-native.ps1') } catch { }
             . (Join-Path $Scripts 'textures-ahead.ps1')
             $timeout = if ($WorldOn) { 60000 } else { 10000 }
-            return (Invoke-TexturesAheadCommand -ExePath $Exe -GameExe $GameExe -Action 'state' -Mode $Mode -SizeGB $SizeGB -WithChoice -WorldOn:$WorldOn -WorldGB $WorldGB -Place $Place -GameDir $GameDir -RepoDir $RepoDir -Menu $Menu -TimeoutMs $timeout -Hold $Hold)
+            return (Invoke-TexturesAheadCommand -ExePath $Exe -GameExe $GameExe -Action 'state' -Mode $Mode -SizeGB $SizeGB -WithChoice -WorldOn:$WorldOn -WorldGB $WorldGB -Place $Place -GameDir $GameDir -RepoDir $RepoDir -Menu $Menu -TimeoutMs $timeout -Hold $Hold -Packed:$Packed)
         } catch {
             return @{ Ok = $false; ExitCode = -1; Messages = @(); Last = $null; StdErr = $_.Exception.Message }
         }
     }
     # (Only the long question with the world is ended by PLAY. Without the tick all is as it was: that one ends by itself, and the card has its answer.)
     $holdNow = if ($worldNow) { $script:TxHold } else { $null }
-    Start-Background $queryBlock @($scripts, $ctx.Exe, (Get-TexturesAheadGameExe $ctx.GameDir), $modeNow, $sizeNow, $worldNow, $worldGbNow, $ctx.Place, $ctx.GameDir, $repo, $ctx.Menu, $holdNow) {
+    Start-Background $queryBlock @($scripts, $ctx.Exe, (Get-TexturesAheadGameExe $ctx.GameDir), $modeNow, $sizeNow, $worldNow, $worldGbNow, $packedNow, $ctx.Place, $ctx.GameDir, $repo, $ctx.Menu, $holdNow) {
         param($res, $err)
         $script:TxStateQuerying = $false
-        # (PLAY ended it. That is no answer, and Show-TexturesAhead asks again when the game is over.)
-        if ($script:TxHold -and $script:TxHold['Ended']) { $script:TxHold['Ended'] = $false; return }
+        if ($script:TxHold) { $script:TxHold['Asks'] = $false }
+        # (PLAY ended it. That is no answer, and Show-TexturesAhead asks again when the game is over or its start came to nothing, also where the question before this one had no answer.)
+        if ($script:TxHold -and $script:TxHold['Ended']) { $script:TxStateMute = $false; $script:TxHold['Ended'] = $false; return }
         # (The slider or world tick moved on meanwhile: this answer is for another choice. Show-TexturesAhead asks anew.)
         $wCur = [bool]($script:TexturesAheadWorld -and $script:TxWorldOn -and $script:TxWorldEffGB -gt 0)
         $wGbCur = if ($wCur) { [int]$script:TxWorldEffGB } else { 0 }
-        if ($script:TxStateFor -cne "$($script:TxMode)/$($script:TxSizeGB)/$wCur/$wGbCur") { Show-TexturesAhead; return }
+        if ($script:TxStateFor -cne "$($script:TxMode)/$($script:TxSizeGB)/$wCur/$wGbCur/$([bool]$script:TxPacked)/$($script:PreparedNow.At)") { Show-TexturesAhead; return }
         if (-not $err -and $res -and $res.Messages) {
             $st = @($res.Messages | Where-Object { $_.Ahead -eq 'state' } | Select-Object -Last 1)
-            if ($st.Count -gt 0) { $script:TxStateLine = $st[0] }
+            if ($st.Count -gt 0) { $script:TxStateLine = $st[0]; $script:TxStateAt = [DateTime]::UtcNow }
         }
         # (No answer: Show-TexturesAhead is not to ask for it by itself again, or it would go on without an end.)
         $script:TxStateMute = -not $script:TxStateLine
@@ -15373,25 +16368,41 @@ function Start-TxStateQuery {
 }
 
 function Stop-TexturesAheadForGame([int]$WaitMs = 0, [switch]$KillOnTimeout) {
+    if (Get-Command Stop-ReadyForGame -ErrorAction SilentlyContinue) { Stop-ReadyForGame }
     # (K4 point e: PLAY ends the long --state query with the world under way, without waiting. That one only reads.)
+    # (Before its program runs the list for a new player is made. Then there is nothing to end yet, and with this word it does not begin.)
+    try { if ($script:TxHold -and $script:TxHold['Asks']) { $script:TxHold['Ended'] = $true } } catch { }
     try { if ($script:TxHold -and $script:TxHold['Proc']) { $script:TxHold['Ended'] = $true; $script:TxHold['Proc'].Kill() } } catch { }
     if ($null -eq $script:TxJob -or $script:TxJob.Exited) { return }
-    [void](Request-TexturesAheadStop $script:TxJob)
-    if ($WaitMs -gt 0) {
-        $deadline = [DateTime]::UtcNow.AddMilliseconds($WaitMs)
-        while (-not $script:TxJob.Exited -and [DateTime]::UtcNow -lt $deadline) {
-            Start-Sleep -Milliseconds 50
-            [void](Step-TexturesAheadJob $script:TxJob)
+    try {
+        [void](Request-TexturesAheadStop $script:TxJob)
+        if ($WaitMs -gt 0) {
+            $deadline = [DateTime]::UtcNow.AddMilliseconds($WaitMs)
+            while (-not $script:TxJob.Exited -and [DateTime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 50
+                [void](Step-TexturesAheadJob $script:TxJob)
+            }
+            if ($KillOnTimeout -and -not $script:TxJob.Exited) {
+                try { $script:TxJob.Proc.Kill() } catch { }
+                try { [void]$script:TxJob.Proc.WaitForExit(1000) } catch { }
+                [void](Step-TexturesAheadJob $script:TxJob)
+            }
         }
-        if ($KillOnTimeout -and -not $script:TxJob.Exited) {
-            try { $script:TxJob.Proc.Kill() } catch { }
-            try { [void]$script:TxJob.Proc.WaitForExit(1000) } catch { }
-            [void](Step-TexturesAheadJob $script:TxJob)
+        if ($script:TxJob -and $script:TxJob.Exited) {
+            if ($script:TxTimer) { try { $script:TxTimer.Stop() } catch { } }
+            # (It may have got done in that very moment.)
+            if ($script:TxJob.LastDone) { $script:TxLastDone = $script:TxJob.LastDone; $script:TxLastStopped = $null } else { $script:TxLastStopped = @{ Why = 'game' } }
+            $script:TxJob = $null
+            $script:TxStateLine = $null
+            # (Or Show-TexturesAhead below asks Native's program at once: while the game starts, an update changes that very file, or this window closes.)
+            $script:TxStateMute = $true
         }
-    }
-    $lang = Get-AskLanguage
-    Set-Status (Get-TxText 'auto_paused' @() $lang)
-    Show-TexturesAhead
+    } catch { }
+    try {
+        $lang = Get-AskLanguage
+        Set-Status (Get-TxText 'auto_paused' @() $lang)
+        Show-TexturesAhead
+    } catch { }
 }
 
 function Show-TexturesAhead {
@@ -15406,14 +16417,16 @@ function Show-TexturesAhead {
         try {
             $ini = Read-LauncherIni $script:SettingsDir
             $ctxInit = Get-TxNativeContext
-            $ssdInit = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
-            $locInit = Get-TexturesAheadLocalInfo -Folder $ctxInit.Folder -CacheSsd $ssdInit
+            $ssdInit = Get-TxCacheSsd $ctxInit.Folder
+            $script:TxPacked = [bool](Resolve-TexturesAheadSavedPacked $ini)
+            $locInit = Get-TexturesAheadLocalInfo -Folder $ctxInit.Folder -CacheSsd $ssdInit -Packed:$script:TxPacked
             $saved = Resolve-TexturesAheadSavedChoice $ini $locInit.Free $locInit.Drive
             $script:TxMode = $saved.Mode
             $script:TxSizeGB = $saved.SizeGB
             $script:TxUserPicked = [bool]$saved.FromSaved
             $savedW = Resolve-TexturesAheadSavedWorld $ini
             $script:TxWorldOn = [bool]$savedW.On
+            $script:TxWorldNo = "$($ini[$script:TexturesAheadWorldKey])".Trim() -eq '0'
             $script:TxWorldReqGB = [int]$savedW.SizeGB
         } catch { }
     }
@@ -15421,8 +16434,8 @@ function Show-TexturesAhead {
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $running = ($null -ne $script:TxJob -and -not $script:TxJob.Exited)
     $ctx = Get-TxNativeContext
-    $cacheSsd = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
-    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd
+    $cacheSsd = Get-TxCacheSsd $ctx.Folder
+    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd -Packed:$script:TxPacked
     $st = $script:TxStateLine
     $offered = [bool]$script:TexturesAheadOffered
     $hasPreparedData = [bool]($local.HasData -or ($st -and ($st.Bytes -gt 0 -or $st.State -in @('part', 'ready', 'old'))))
@@ -15433,6 +16446,7 @@ function Show-TexturesAhead {
         return
     }
     if ($vis.DeleteOnly) {
+        if ($ui.TxPlaceBox) { $ui.TxPlaceBox.Visibility = 'Collapsed' }
         $ui.TexturesCard.Visibility = 'Visible'
         $ui.TxCap.Text = Get-TxText 'cap' @() $lang
         $ui.TxTitle.Text = Get-TxText 'title' @() $lang
@@ -15442,6 +16456,7 @@ function Show-TexturesAhead {
         $ui.TxAbout.Visibility = 'Collapsed'
         if ($ui.TxSliderBox) { $ui.TxSliderBox.Visibility = 'Collapsed' }
         if ($ui.TxWorldBox) { $ui.TxWorldBox.Visibility = 'Collapsed' }
+        if ($ui.TxKindBox) { $ui.TxKindBox.Visibility = 'Collapsed' }
         $ui.TxChoiceHint.Visibility = 'Collapsed'
         $ui.TxConfirmBox.Visibility = 'Collapsed'
         $ui.TxProgBox.Visibility = 'Collapsed'
@@ -15475,12 +16490,15 @@ function Show-TexturesAhead {
     $freeBytes = if ($running -and $script:TxJob.LastStep -and $script:TxJob.LastStep.Free -ge 0) { [int64]$script:TxJob.LastStep.Free } elseif ($st -and $st.Free -ge 0) { [int64]$st.Free } else { [int64]$local.Free }
     $drvForDef = if ($st -and $st.Drive) { Resolve-TexturesAheadDriveKind ([string]$st.Drive) } else { Resolve-TexturesAheadDriveKind ([string]$local.Drive) }
     # (K4 #1: with --world, planned holds textures AND world, and WorldBytes is the world's share; subtract it so textures never double-count the world.)
-    $allPlannedBytes = [int64]$script:TexturesAheadEverythingApproxGB * 1GB
+    $allPlannedBytes = [int64](Get-TexturesAheadAllGB $script:TxPacked) * 1GB
     if ($script:TxMode -eq 'everything' -and $st -and $st.Planned -gt 0) {
         $texOnlyPlanned = [int64]$st.Planned - [int64]$st.WorldBytes
         if ($texOnlyPlanned -ge 1GB) { $allPlannedBytes = $texOnlyPlanned }
     }
-    $bounds = Get-TexturesAheadSliderBounds -FreeBytes $freeBytes -UsedBytes $usedBytes -EverythingBytes $allPlannedBytes -Drive $drvForDef
+    # (What is prepared the other way goes when this is through, so its room counts as well.)
+    $besideBytes = if ($st -and -not $running) { [int64]$st.Beside } else { [int64]$local.Beside }
+    $roomBytes = $usedBytes + $besideBytes
+    $bounds = Get-TexturesAheadSliderBounds -FreeBytes $freeBytes -UsedBytes $roomBytes -EverythingBytes $allPlannedBytes -Drive $drvForDef
     $defChoice = $bounds.Recommended
     if (-not $script:TxUserPicked -and -not $running) {
         $script:TxMode = $defChoice.Mode
@@ -15494,10 +16512,10 @@ function Show-TexturesAhead {
     }
     $allPlannedGB = [int]$bounds.EverythingGB
     $texTargetGB = if ($script:TxMode -eq 'everything') { $allPlannedGB } else { [int]$script:TxSizeGB }
-    $worldBounds = Resolve-TexturesAheadWorldBounds -RequestedGB $script:TxWorldReqGB -TexturesGB $texTargetGB -FreeBytes $freeBytes -UsedBytes $usedBytes
+    $worldBounds = Resolve-TexturesAheadWorldBounds -RequestedGB $script:TxWorldReqGB -TexturesGB $texTargetGB -FreeBytes $freeBytes -UsedBytes $roomBytes
     $worldActive = ([bool]$script:TexturesAheadWorld -and [bool]$script:TxWorldOn -and $worldBounds.Fits)
     $script:TxWorldEffGB = if ($worldActive) { [int]$worldBounds.EffectiveGB } else { 0 }
-    $check = Test-TexturesAheadCanStart -Mode $script:TxMode -SizeGB $script:TxSizeGB -WorldOn:$worldActive -WorldGB $script:TxWorldEffGB -GameDir $ctx.GameDir -GameRunning (Test-TxGameRunning) -ExePath $ctx.Exe -StateLine $st -LocalInfo $local
+    $check = Test-TexturesAheadCanStart -Mode $script:TxMode -SizeGB $script:TxSizeGB -WorldOn:$worldActive -WorldGB $script:TxWorldEffGB -GameDir $ctx.GameDir -GameRunning (Test-TxGameRunning) -ExePath $ctx.Exe -StateLine $st -LocalInfo $local -Packed:$script:TxPacked
 
     # Query --state in the background when prepared data already exists, when the world tick is ON,
     # or once for an unasked Native SSD install so PLAY can decide instantly without waiting on a subprocess.
@@ -15526,12 +16544,14 @@ function Show-TexturesAhead {
     $isAtRec = ($hasRec -and ($script:TxMode -eq $defChoice.Mode) -and ($script:TxMode -eq 'everything' -or $script:TxSizeGB -eq $defChoice.SizeGB))
     # (K4 point a: Everything asks Shrink only when plan.txt holds more world bytes than the new world target.)
     $usedSure = if ($st -or $running) { $usedBytes } else { [int64]($usedBytes * 0.99) }
-    $allowShrink = ($script:TxMode -ne 'everything') -or ((Get-TexturesAheadPlannedWorld $ctx.Folder) -gt ([int64]$script:TxWorldEffGB * 1GB))
+    $liesIn = Get-TexturesAheadKindFolder $ctx.Folder $script:TxPacked
+    $allowShrink = ($script:TxMode -ne 'everything') -or ((Get-TexturesAheadPlannedWorld $liesIn) -gt ([int64]$script:TxWorldEffGB * 1GB))
     $isShrink = ($allowShrink -and (-not $st -or $st.State -ne 'old') -and (Test-TexturesAheadNeedsShrinkConfirm -UsedBytes $usedSure -TargetBytes $targetBytes))
     # (Nor does anything go unasked where there is no less in all: textures for the world's room, or some of the world for textures.)
-    $swapped = if (-not $st -or $st.State -ne 'old') { Get-TexturesAheadSwapped $ctx.Folder $script:TxMode $usedSure ([int64]$script:TxSizeGB * 1GB) ([int64]$script:TxWorldEffGB * 1GB) } else { [int64]0 }
+    $swapped = if (-not $st -or $st.State -ne 'old') { Get-TexturesAheadSwapped $liesIn $script:TxMode $usedSure ([int64]$script:TxSizeGB * 1GB) ([int64]$script:TxWorldEffGB * 1GB) } else { [int64]0 }
     if ($swapped -gt 0) { $isShrink = $true }
 
+    $placeThere = if (Get-Command Show-PreparedPlace -ErrorAction SilentlyContinue) { Show-PreparedPlace $ctx $running $lang } else { $true }
     $ui.TexturesCard.Visibility = 'Visible'
     $ui.TxCap.Text = Get-TxText 'cap' @() $lang
     $ui.TxTitle.Text = Get-TxText 'title' @() $lang
@@ -15567,6 +16587,37 @@ function Show-TexturesAhead {
     } else {
         $ui.TxCapHint.Text = ''
         $ui.TxCapHint.Visibility = 'Collapsed'
+    }
+
+    if ($ui.TxKindBox) {
+        if ([int]$script:TexturesAheadPackedAllGB -gt 0 -and -not $isHdd) {
+            $ui.TxKindBox.Visibility = 'Visible'
+            $script:TxKindSyncing = $true
+            try {
+                $ui.TxKindLbl.Text = Get-TxText 'kind_label' @() $lang
+                if ($ui.TxKindCombo.Items.Count -ne 2) {
+                    $ui.TxKindCombo.Items.Clear()
+                    foreach ($kindTag in 'quick', 'room') {
+                        $kindItem = New-Object Windows.Controls.ComboBoxItem
+                        $kindItem.Tag = $kindTag
+                        [void]$ui.TxKindCombo.Items.Add($kindItem)
+                    }
+                }
+                foreach ($kindItem in $ui.TxKindCombo.Items) {
+                    $lbl = Get-TxText "kind_$($kindItem.Tag)" @() $lang
+                    if ([string]$kindItem.Content -cne $lbl) { $kindItem.Content = $lbl }
+                }
+                $selKind = if ($script:TxPacked) { 1 } else { 0 }
+                if ($ui.TxKindCombo.SelectedIndex -ne $selKind) { $ui.TxKindCombo.SelectedIndex = $selKind }
+                $ui.TxKindCombo.IsEnabled = (-not $running -and -not $script:ReadOnlyMode)
+                [Windows.Automation.AutomationProperties]::SetName($ui.TxKindCombo, $ui.TxKindLbl.Text)
+            } finally {
+                $script:TxKindSyncing = $false
+            }
+            $ui.TxKindHint.Text = Get-TxText $(if ($script:TxPacked) { 'kind_room_hint' } else { 'kind_quick_hint' }) @() $lang
+        } else {
+            $ui.TxKindBox.Visibility = 'Collapsed'
+        }
     }
 
     if ($ui.TxWorldBox) {
@@ -15630,7 +16681,7 @@ function Show-TexturesAhead {
     $ui.TxChoiceHint.Text = $choiceLine
 
     if ($freeBytes -ge 0) {
-        $freeAfterBytes = [Math]::Max([int64]0, $freeBytes + $usedBytes - $targetBytes)
+        $freeAfterBytes = [Math]::Max([int64]0, $freeBytes + $roomBytes - $targetBytes)
         $roomLine = Get-TxText 'slider_room_line' @($targetGB, (Format-TxGB $freeAfterBytes), $drv) $lang
         if (-not $running -and $usedBytes -gt 0 -and $st -and $st.Needs -gt 0) {
             $ui.TxSpace.Text = "$(Get-TxText 'space_need' @((Format-TxGB $usedBytes), (Format-TxGB $st.Needs), $drv, (Format-TxGB $freeBytes)) $lang)`n$roomLine"
@@ -15670,7 +16721,12 @@ function Show-TexturesAhead {
         $ui.TxWarnBox.Visibility = 'Collapsed'
     }
 
-    if ($script:TxConfirmKind -eq 'shrink' -and -not $running -and -not $isHdd -and $isShrink) {
+    if ($script:TxConfirmKind -eq 'kind' -and -not $running -and -not $isHdd -and $besideBytes -gt 0) {
+        $ui.TxConfirmText.Text = Get-TxText 'kind_ask' @((Format-TxGB $besideBytes)) $lang
+        $ui.TxConfirmYesBtn.Content = Get-TxText 'kind_yes' @() $lang
+        $ui.TxConfirmNoBtn.Content = Get-TxText 'all_confirm_no' @() $lang
+        $ui.TxConfirmBox.Visibility = 'Visible'
+    } elseif ($script:TxConfirmKind -eq 'shrink' -and -not $running -and -not $isHdd -and $isShrink) {
         $delBytes = [Math]::Max([int64]$swapped, [int64]($usedBytes - $targetBytes))
         $ui.TxConfirmText.Text = Get-TxText 'shrink_confirm_ask' @((Format-TxGB $usedBytes), $targetGB, (Format-TxGB $delBytes)) $lang
         $ui.TxConfirmYesBtn.Content = Get-TxText 'shrink_confirm_yes' @($targetGB) $lang
@@ -15718,6 +16774,7 @@ function Show-TexturesAhead {
     $ui.TxStopBtn.Visibility = 'Collapsed'
     $ui.TxStartBtn.Visibility = 'Visible'
     $stateWord = if ($st) { [string]$st.State } elseif ($script:TxLastDone) { 'ready' } elseif ($script:TxLastStopped -or $local.HasData) { 'part' } else { 'none' }
+    $planWord = Get-TexturesAheadPlanWord $liesIn
     if ($isHdd) {
         $ui.TxDot.Fill = $Brush.warn
         $ui.TxPill.Style = $ui.RootBorder.FindResource('PillWarn')
@@ -15741,7 +16798,7 @@ function Show-TexturesAhead {
     } elseif ($stateWord -eq 'part') {
         $ui.TxDot.Fill = $Brush.accent
         $ui.TxPill.Style = $ui.RootBorder.FindResource('PillAccent')
-        $ui.TxPillText.Text = Get-TxText 'pill_paused' @() $lang
+        $ui.TxPillText.Text = Get-TxText $(if ($planWord -eq 'done') { 'pill_ready' } else { 'pill_paused' }) @() $lang
     } else {
         $ui.TxDot.Fill = $Brush.none
         $ui.TxPill.Style = $ui.RootBorder.FindResource('Pill')
@@ -15752,8 +16809,18 @@ function Show-TexturesAhead {
     # (The size at the slider decides whether something would be deleted, here as in Start-TexturesAhead.)
     $actionKind = if ($isShrink) { 'shrink' } else { Get-TexturesAheadActionKind -StateWord $stateWord -NeedsBytes $needsBytes }
     # (K4 #7: after playing once with the tick on, textures are already there and only world is needed -> button says Prepare to match the hint.)
-    if ($actionKind -in @('continue', 'renew') -and $worldActive -and $st -and $st.WorldNeeds -gt 0 -and ($st.Needs - $st.WorldNeeds) -le 256MB) { $actionKind = 'start' }
-    if ($stateWord -eq 'old') {
+    # (But who paused in the middle of the world goes on. And who has finished and then chosen more has paused nothing.)
+    $onlyWorld = [bool]($worldActive -and $st -and $st.WorldNeeds -gt 0 -and ($st.Needs - $st.WorldNeeds) -le 256MB)
+    $pausedNow = Resolve-TexturesAheadPaused $stateWord $planWord $actionKind $onlyWorld
+    $actionKind = $pausedNow.ActionKind
+    # (After an update of the game: what is still good, and only the rest is made.)
+    $updated = if ($actionKind -eq 'shrink') { $null } else { Get-TexturesAheadUpdate $st $lang }
+    if ($updated) {
+        $actionKind = 'renew'
+        $ui.TxProgBox.Visibility = 'Visible'
+        $ui.TxProgBar.Value = $updated.Percent
+        $ui.TxProgText.Text = $updated.Text
+    } elseif ($stateWord -eq 'old') {
         $ui.TxProgBox.Visibility = 'Visible'
         $ui.TxProgBar.Value = 0
         $ui.TxProgText.Text = Get-TxText 'prog_old' @((Format-TxGB $usedBytes)) $lang
@@ -15771,11 +16838,11 @@ function Show-TexturesAhead {
             $doneLine += ' ' + (Get-TxText 'helps_good' @($script:TxLastHelps.PreparedUs, $script:TxLastHelps.TodayUs) $lang)
         }
         $ui.TxProgText.Text = $doneLine
-    } elseif ($stateWord -eq 'part' -and $usedBytes -gt 0) {
+    } elseif ($stateWord -eq 'part' -and $usedBytes -gt 0 -and ($pausedNow.Paused -or $needsBytes -gt 0)) {
         $ui.TxProgBox.Visibility = 'Visible'
         $planBytes = if ($st -and $st.Planned -gt 0) { [int64]$st.Planned } else { $targetBytes }
         $ui.TxProgBar.Value = if ($planBytes -gt 0) { [int][Math]::Min(100, [Math]::Floor(($usedBytes * 100.0) / $planBytes)) } else { 0 }
-        $ui.TxProgText.Text = Get-TxText 'prog_paused' @((Format-TxGB $usedBytes), (Format-TxGB $planBytes)) $lang
+        $ui.TxProgText.Text = if ($pausedNow.Paused) { Get-TxText 'prog_paused' @((Format-TxGB $usedBytes), (Format-TxGB $planBytes)) $lang } else { Get-TxText 'prog_more' @((Format-TxGB $usedBytes), (Format-TxGB $needsBytes)) $lang }
     } else {
         $ui.TxProgBox.Visibility = 'Collapsed'
         $ui.TxProgBar.Value = 0
@@ -15788,9 +16855,9 @@ function Show-TexturesAhead {
         $btnKey = switch ($actionKind) { 'renew' { 'btn_renew' } 'done' { 'btn_done' } 'continue' { 'btn_continue' } default { 'btn_start' } }
         $ui.TxStartBtn.Content = Get-TxText $btnKey @() $lang
     }
-    $ui.TxStartBtn.IsEnabled = (-not $script:ReadOnlyMode -and $check.Ok -and $actionKind -ne 'done')
+    $ui.TxStartBtn.IsEnabled = (-not $script:ReadOnlyMode -and $check.Ok -and $actionKind -ne 'done' -and $placeThere)
     $ui.TxDeleteBtn.Content = Get-TxText 'btn_delete' @() $lang
-    $ui.TxDeleteBtn.IsEnabled = (-not $script:ReadOnlyMode -and ($usedBytes -gt 0 -or $stateWord -in @('part', 'ready', 'old')) -and -not (Test-TxGameRunning))
+    $ui.TxDeleteBtn.IsEnabled = (-not $script:ReadOnlyMode -and ($roomBytes -gt 0 -or $stateWord -in @('part', 'ready', 'old')) -and -not (Test-TxGameRunning))
     try { Show-PlayTexturesAhead } catch { }
 }
 
@@ -15812,7 +16879,7 @@ function Set-TexturesAheadChoice([string]$Mode, [int]$SizeGB = 0, [switch]$Defer
                     $script:TxSliderDebounce.Stop()
                     Save-TxChoice
                     $ctxD = Get-TxNativeContext
-                    $locD = Get-TexturesAheadLocalInfo -Folder $ctxD.Folder
+                    $locD = Get-TexturesAheadLocalInfo -Folder $ctxD.Folder -Packed:$script:TxPacked
                     if ($locD.HasData -or ($script:TexturesAheadWorld -and $script:TxWorldOn)) { Start-TxStateQuery }
                 })
         }
@@ -15823,7 +16890,7 @@ function Set-TexturesAheadChoice([string]$Mode, [int]$SizeGB = 0, [switch]$Defer
         Save-TxChoice
         Show-TexturesAhead
         $ctxN = Get-TxNativeContext
-        $locN = Get-TexturesAheadLocalInfo -Folder $ctxN.Folder
+        $locN = Get-TexturesAheadLocalInfo -Folder $ctxN.Folder -Packed:$script:TxPacked
         if ($locN.HasData -or ($script:TexturesAheadWorld -and $script:TxWorldOn)) { Start-TxStateQuery }
     }
 }
@@ -15832,8 +16899,8 @@ function Set-TexturesAheadRecommended {
     if (-not $script:TexturesAheadOffered) { return }
     if ($null -ne $script:TxJob -and -not $script:TxJob.Exited) { return }
     $ctx = Get-TxNativeContext
-    $cacheSsd = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
-    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd
+    $cacheSsd = Get-TxCacheSsd $ctx.Folder
+    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd -Packed:$script:TxPacked
     $free = if ($script:TxStateLine -and $script:TxStateLine.Free -ge 0) { [int64]$script:TxStateLine.Free } else { [int64]$local.Free }
     $drv = if ($script:TxStateLine -and $script:TxStateLine.Drive) { Resolve-TexturesAheadDriveKind ([string]$script:TxStateLine.Drive) } else { Resolve-TexturesAheadDriveKind ([string]$local.Drive) }
     $used = if ($script:TxStateLine -and $script:TxStateLine.Bytes -ge 0) { [int64]$script:TxStateLine.Bytes } else { [int64]$local.Bytes }
@@ -15845,11 +16912,28 @@ function Set-TexturesAheadRecommended {
 function Set-TexturesAheadWorld([bool]$On, [int]$RequestedGB = 0) {
     if (-not $script:TexturesAheadOffered -or -not $script:TexturesAheadWorld) { return }
     if ($null -ne $script:TxJob -and -not $script:TxJob.Exited) { return }
+    if ($script:TxWorldOn -ne $On) { $script:TxWorldNo = -not $On }
     $script:TxWorldOn = [bool]$On
     if ($RequestedGB -gt 0) { $script:TxWorldReqGB = Resolve-TexturesAheadWorldChoiceGB $RequestedGB $script:TxWorldReqGB }
     $script:TxConfirmKind = ''
     $script:TxLastFailed = ''
     $script:TxLastDone = $null
+    $script:TxStateLine = $null
+    $script:TxStateMute = $false
+    Save-TxChoice
+    Show-TexturesAhead
+}
+
+# "Quickest" or "Less room". Nothing is made anew by that: the button does it, and asks first.
+function Set-TexturesAheadKind([bool]$Packed) {
+    if (-not $script:TexturesAheadOffered -or [int]$script:TexturesAheadPackedAllGB -le 0) { return }
+    if ($null -ne $script:TxJob -and -not $script:TxJob.Exited) { return }
+    if ($Packed -eq [bool]$script:TxPacked) { return }
+    $script:TxPacked = $Packed
+    $script:TxConfirmKind = ''
+    $script:TxLastFailed = ''
+    $script:TxLastDone = $null
+    $script:TxLastStopped = $null
     $script:TxStateLine = $null
     $script:TxStateMute = $false
     Save-TxChoice
@@ -15862,15 +16946,22 @@ function Start-TexturesAhead([switch]$Confirmed) {
     if ($script:TxSliderDebounce) { $script:TxSliderDebounce.Stop() }
     $lang = Get-AskLanguage
     $ctx = Get-TxNativeContext
-    $cacheSsd = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
-    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd
+    # (The chosen drive is not there: never on another one in its stead.)
+    if ($script:PreparedPlaceOffered -and $script:PreparedNow -and $script:PreparedNow.Gone) {
+        $script:TxLastFailed = Get-PlaceText 'gone' @($script:PreparedNow.Named) $lang
+        Set-Status $script:TxLastFailed; Show-TexturesAhead; return
+    }
+    $cacheSsd = if (Get-Command Get-TxCacheSsd -ErrorAction SilentlyContinue) { Get-TxCacheSsd $ctx.Folder } elseif ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
+    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd -Packed:$script:TxPacked
     $freeForWorld = if ($script:TxStateLine -and $script:TxStateLine.Free -ge 0) { [int64]$script:TxStateLine.Free } else { [int64]$local.Free }
     $usedForWorld = if ($script:TxStateLine -and $script:TxStateLine.Bytes -ge 0) { [int64]$script:TxStateLine.Bytes } else { [int64]$local.Bytes }
-    $texGBForWorld = if ($script:TxMode -eq 'everything') { [int]$script:TexturesAheadEverythingApproxGB } else { [int]$script:TxSizeGB }
+    $besideStart = if ($script:TxStateLine) { [int64]$script:TxStateLine.Beside } else { [int64]$local.Beside }
+    $usedForWorld += $besideStart
+    $texGBForWorld = if ($script:TxMode -eq 'everything') { Get-TexturesAheadAllGB $script:TxPacked } else { [int]$script:TxSizeGB }
     $wBoundsStart = Resolve-TexturesAheadWorldBounds -RequestedGB $script:TxWorldReqGB -TexturesGB $texGBForWorld -FreeBytes $freeForWorld -UsedBytes $usedForWorld
     $worldActiveStart = ([bool]$script:TexturesAheadWorld -and [bool]$script:TxWorldOn -and $wBoundsStart.Fits)
     $worldGbStart = if ($worldActiveStart) { [int]$wBoundsStart.EffectiveGB } else { 0 }
-    $check = Test-TexturesAheadCanStart -Mode $script:TxMode -SizeGB $script:TxSizeGB -WorldOn:$worldActiveStart -WorldGB $worldGbStart -GameDir $ctx.GameDir -GameRunning (Test-TxGameRunning) -ExePath $ctx.Exe -StateLine $script:TxStateLine -LocalInfo $local
+    $check = Test-TexturesAheadCanStart -Mode $script:TxMode -SizeGB $script:TxSizeGB -WorldOn:$worldActiveStart -WorldGB $worldGbStart -GameDir $ctx.GameDir -GameRunning (Test-TxGameRunning) -ExePath $ctx.Exe -StateLine $script:TxStateLine -LocalInfo $local -Packed:$script:TxPacked
     if (-not $check.Ok) {
         $msg = switch ($check.Why) {
             'game_running' { Get-TxText 'err_game_run' @() $lang }
@@ -15886,7 +16977,7 @@ function Start-TexturesAhead([switch]$Confirmed) {
         return
     }
     # By the size at the slider (+ world if ticked), not by what the program said last: that can be of another size.
-    $texPlanBytes = [int64]$script:TexturesAheadEverythingApproxGB * 1GB
+    $texPlanBytes = [int64](Get-TexturesAheadAllGB $script:TxPacked) * 1GB
     if ($script:TxMode -ne 'everything') {
         $texPlanBytes = [int64]$script:TxSizeGB * 1GB
     } elseif ($script:TxStateLine -and $script:TxStateLine.Planned -gt 0) {
@@ -15896,14 +16987,23 @@ function Start-TexturesAhead([switch]$Confirmed) {
     $plannedForConfirm = [Math]::Min([int64]$script:TexturesAheadTotalMaxGB * 1GB, $texPlanBytes + ([int64]$worldGbStart * 1GB))
     $usedForConfirm = if ($script:TxStateLine -and $script:TxStateLine.Bytes -ge 0) { [int64]$script:TxStateLine.Bytes } else { [int64]($local.Bytes * 0.99) }
     $isOldStore = ($script:TxStateLine -and $script:TxStateLine.State -eq 'old')
-    $allowShrinkStart = ($script:TxMode -ne 'everything') -or ((Get-TexturesAheadPlannedWorld $ctx.Folder) -gt ([int64]$worldGbStart * 1GB))
+    $liesInStart = Get-TexturesAheadKindFolder $ctx.Folder $script:TxPacked
+    $allowShrinkStart = ($script:TxMode -ne 'everything') -or ((Get-TexturesAheadPlannedWorld $liesInStart) -gt ([int64]$worldGbStart * 1GB))
     if (-not $Confirmed) {
-        $swappedStart = if ($isOldStore) { [int64]0 } else { Get-TexturesAheadSwapped $ctx.Folder $script:TxMode $usedForConfirm ([int64]$script:TxSizeGB * 1GB) ([int64]$worldGbStart * 1GB) }
+        # (All of it is made anew where the kind is another one: never without a question. The notes of what the game was asked for lie there too, and are no store.)
+        if ($besideStart -ge 256MB) {
+            $script:TxConfirmKind = 'kind'
+            Show-TexturesAhead
+            return
+        }
+        $swappedStart = if ($isOldStore) { [int64]0 } else { Get-TexturesAheadSwapped $liesInStart $script:TxMode $usedForConfirm ([int64]$script:TxSizeGB * 1GB) ([int64]$worldGbStart * 1GB) }
         if ($swappedStart -gt 0 -or ($allowShrinkStart -and -not $isOldStore -and (Test-TexturesAheadNeedsShrinkConfirm -UsedBytes $usedForConfirm -TargetBytes $plannedForConfirm))) {
             $script:TxConfirmKind = 'shrink'
             Show-TexturesAhead
             return
         }
+        # (Where only the rest of it is made after an update of the game, it is the rest that counts.)
+        if ($script:TxStateLine -and $script:TxStateLine.Changed -and -not $isOldStore) { $plannedForConfirm = [Math]::Max([int64]1, [int64]$script:TxStateLine.Needs) }
         if (Test-TexturesAheadNeedsConfirm -Mode $script:TxMode -PlannedBytes $plannedForConfirm -SizeGB ([int][Math]::Ceiling($plannedForConfirm / 1GB))) {
             $script:TxConfirmKind = 'over100'
             Show-TexturesAhead
@@ -15921,7 +17021,7 @@ function Start-TexturesAhead([switch]$Confirmed) {
     $script:TxUserPicked = $true
     Save-TxChoice -SetOn $true
     try {
-        $script:TxJob = Start-TexturesAheadJob -ExePath $ctx.Exe -GameExe (Get-TexturesAheadGameExe $ctx.GameDir) -Mode $script:TxMode -SizeGB $script:TxSizeGB -WorldOn:$worldActiveStart -WorldGB $worldGbStart -Folder $ctx.Folder -Place $ctx.Place -GameDir $ctx.GameDir -RepoDir $repo -Menu $ctx.Menu
+        $script:TxJob = Start-TexturesAheadJob -ExePath $ctx.Exe -GameExe (Get-TexturesAheadGameExe $ctx.GameDir) -Mode $script:TxMode -SizeGB $script:TxSizeGB -WorldOn:$worldActiveStart -WorldGB $worldGbStart -Folder $ctx.Folder -Place $ctx.Place -GameDir $ctx.GameDir -RepoDir $repo -Menu $ctx.Menu -Packed:$script:TxPacked
     } catch {
         $script:TxJob = $null
         $script:TxLastFailed = Format-TexturesAheadFailure $_.Exception.Message $lang
@@ -16021,11 +17121,12 @@ function Show-PlayTexturesAhead {
         $ui.PlayTxBox.Visibility = 'Collapsed'
         return
     }
+    if ((Get-Command Show-Ready -ErrorAction SilentlyContinue) -and (Show-Ready)) { return }
     $lang = Get-AskLanguage
     $running = ($null -ne $script:TxJob -and -not $script:TxJob.Exited)
     $ctx = Get-TxNativeContext
-    $cacheSsd = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
-    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd
+    $cacheSsd = Get-TxCacheSsd $ctx.Folder
+    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd -Packed:$script:TxPacked
     $st = $script:TxStateLine
     $usedBytes = if ($running -and $script:TxJob.LastStep) { [int64]$script:TxJob.LastStep.Bytes } elseif ($st -and $st.Bytes -ge 0) { [int64]$st.Bytes } else { [int64]$local.Bytes }
     $freeBytes = if ($running -and $script:TxJob.LastStep -and $script:TxJob.LastStep.Free -ge 0) { [int64]$script:TxJob.LastStep.Free } elseif ($st -and $st.Free -ge 0) { [int64]$st.Free } else { [int64]$local.Free }
@@ -16061,18 +17162,20 @@ function Show-PlayTexturesAhead {
         $ui.PlayTxBtn.Content = Get-TxText 'btn_start' @() $lang
         $ui.PlayTxBtn.IsEnabled = (-not $script:ReadOnlyMode)
         # (Without a recommendation it is a quiet button like the others, not a gold one that says "do this first".)
-        if ("$script:TexturesAheadRecommend".Trim() -eq 'none') { foreach ($q in 'BorderBrush', 'Background', 'Foreground', 'FontWeight') { $ui.PlayTxBtn.ClearValue([Windows.Controls.Control]::"${q}Property") } }
+        if ("$script:TexturesAheadRecommend".Trim() -eq 'none') { foreach ($q in 'BorderBrush', 'BorderThickness', 'Background', 'Foreground', 'FontWeight') { $ui.PlayTxBtn.ClearValue([Windows.Controls.Control]::"${q}Property") } }
         [Windows.Automation.AutomationProperties]::SetName($ui.PlayTxBtn, [string]$ui.PlayTxBtn.Content)
-        $ui.PlayTxSub.Visibility = 'Visible'
+        $shortWin = ($window -and $window.ActualHeight -gt 0 -and $window.ActualHeight -lt 560)
+        $ui.PlayTxSub.Visibility = if ($shortWin) { 'Collapsed' } else { 'Visible' }
         $ui.PlayTxSub.Text = if ($ps.UseNoneLine) { Get-TxText 'play_sub_none' @() $lang } else { Get-TxText 'play_sub' @($ps.SizeGB) $lang }
     }
 }
 
 function Open-TexturesAheadCard([switch]$StartAfter) {
     if (-not $script:TexturesAheadOffered) { return }
+    $script:ReadyParts = $true   # (It is one of the single parts where "Get ready" is on.)
     $ctx = Get-TxNativeContext
-    $cacheSsd = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
-    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd
+    $cacheSsd = if (Get-Command Get-TxCacheSsd -ErrorAction SilentlyContinue) { Get-TxCacheSsd $ctx.Folder } elseif ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
+    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd -Packed:$script:TxPacked
     $free = if ($script:TxStateLine -and $script:TxStateLine.Free -ge 0) { [int64]$script:TxStateLine.Free } else { [int64]$local.Free }
     $used = if ($script:TxStateLine -and $script:TxStateLine.Bytes -ge 0) { [int64]$script:TxStateLine.Bytes } else { [int64]$local.Bytes }
     $drv = if ($script:TxStateLine -and $script:TxStateLine.Drive) { Resolve-TexturesAheadDriveKind ([string]$script:TxStateLine.Drive) } else { Resolve-TexturesAheadDriveKind ([string]$local.Drive) }
@@ -16082,10 +17185,15 @@ function Open-TexturesAheadCard([switch]$StartAfter) {
     $ui.NavSystem.IsChecked = $true
     Show-Page 'System'
     Show-TexturesAhead
-    if ($ui.TexturesCard) { $ui.TexturesCard.BringIntoView() }
+    $scrollTx = {
+        if (-not $ui.TexturesCard) { return }
+        if ($ui.TexturesCard.Dispatcher) { [void]$ui.TexturesCard.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Loaded, [Action]{ try { $ui.TexturesCard.BringIntoView() } catch { } }) }
+        else { $ui.TexturesCard.BringIntoView() }
+    }
+    & $scrollTx
     if ($StartAfter) {
         Start-TexturesAhead
-        if ($ui.TexturesCard) { $ui.TexturesCard.BringIntoView() }
+        & $scrollTx
         if ($script:TxConfirmKind -eq 'over100' -and $ui.TxConfirmText -and $ui.TxConfirmText.Text) { Set-Status $ui.TxConfirmText.Text }
         elseif ($null -ne $script:TxJob -and -not $script:TxJob.Exited) { Set-Status (Get-TxText 'prog_start' @() (Get-AskLanguage)) }
     }
@@ -16142,8 +17250,8 @@ function Invoke-TxPlayAskCheck {
     if ($null -eq $st) { return $false }
     $ini = Read-LauncherIni $script:SettingsDir
     $ctx = Get-TxNativeContext
-    $cacheSsd = if ($script:Readings -and $script:Readings.CacheSsd) { $script:Readings.CacheSsd } else { $null }
-    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd
+    $cacheSsd = Get-TxCacheSsd $ctx.Folder
+    $local = Get-TexturesAheadLocalInfo -Folder $ctx.Folder -CacheSsd $cacheSsd -Packed:$script:TxPacked
     $cpuCores = if ($script:Readings -and $script:Readings.Cpu -and $script:Readings.Cpu.Cores) { [int]$script:Readings.Cpu.Cores } elseif ($script:Readings -and $script:Readings.PhysicalCores) { [int]$script:Readings.PhysicalCores } else { 0 }
     $cpuThreads = if ($script:Readings -and $script:Readings.Cpu -and $script:Readings.Cpu.Threads) { [int]$script:Readings.Cpu.Threads } else { [int][Environment]::ProcessorCount }
     $dec = Test-TexturesAheadShouldAskOnPlay -Engine 'native' -Offered ([bool]$script:TexturesAheadOffered) -CpuCores $cpuCores -CpuThreads $cpuThreads -Running $false -HasPreparedData ([bool]($local.HasData -or $st.Bytes -gt 0)) -HasState $true -StateWord ([string]$st.State) -Drive ([string]$st.Drive) -FreeBytes ([int64]$st.Free) -LauncherIni $ini -Interactive $true -HasProgram ([bool]$ctx.Exe) -HasGameDir ([bool]$ctx.GameDir) -AskedInSession ([bool]$script:TxPlayAskedThisSession)
@@ -16278,7 +17386,7 @@ function Show-Readings($r, $err) {
     }
     Show-Amdnr
     $script:TxStateMute = $false
-    try { Show-TexturesAhead } catch { $ui.TexturesCard.Visibility = 'Collapsed' }
+    try { Show-TexturesAhead; if ($script:TxStateLine) { Request-TxStateRefresh -Force } } catch { $ui.TexturesCard.Visibility = 'Collapsed' }
     # Direct3D 12 Agility SDK (D3D12Core.dll, SDK 620)
     $ui.D3d12Actions.Visibility = if ($r.D3d12) { 'Collapsed' } else { 'Visible' }
     if ($r.D3d12) {
@@ -16305,20 +17413,24 @@ function Show-Readings($r, $err) {
     $script:IsFreshVisualStart = $false
     if (Get-Command Get-StartVisualPlan -ErrorAction SilentlyContinue) {
         $scr = if (Get-Command Get-NativeScreen -ErrorAction SilentlyContinue) { Get-NativeScreen } else { @{ W = 0; H = 0 } }
-        $script:StartVisualPlan = Get-StartVisualPlan $r.RamMB $r.GpuName $r.CardMB $scr.W $scr.H ([bool]$r.NativeRadeon)
+        $hz = try { [int](Get-ScreenHz) } catch { 0 }
+        $script:StartVisualPlan = Get-StartVisualPlan $r.RamMB $r.GpuName $r.CardMB $scr.W $scr.H ([bool]$r.NativeRadeon) $hz
         $lIniNow = Read-LauncherIni $script:SettingsDir
+        $script:StartVisualPlan = ConvertTo-BeganPlan $script:StartVisualPlan ([int64]$r.CardMB) $lIniNow
         $natPlaceNow = if ($script:NativeScriptReady) { Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo } else { $null }
         $script:IsFreshVisualStart = Test-FreshVisualStart $lIniNow (Get-SettingsPath) $natPlaceNow $script:GameIniRows
         Update-StartVisuals
     }
+    $nativeNoFg = [bool]($script:Engine -eq 'native' -and $script:StartVisualPlan -and $script:StartVisualPlan.NoFg -and $script:Recommended -eq $script:StartVisualPlan.Mode)
     $title = if ($script:Recommended -eq '16') { '16 GB RAM profile (Recommended)' }
     elseif ($script:Recommended -eq '7') { 'Mode 7: LOW SPEC, Series S 1080p (Recommended)' }
-    elseif ($script:Recommended -eq '1') { 'Mode 1: Series X 1440p + frame gen (Recommended)' }
-    elseif ($script:Recommended -eq '9') { 'Mode 9: Series X 1080p + frame gen (Recommended)' }
+    elseif ($script:Recommended -eq '1') { if ($nativeNoFg) { 'Mode 1: Series X 1440p (Recommended)' } else { 'Mode 1: Series X 1440p + frame gen (Recommended)' } }
+    elseif ($script:Recommended -eq '9') { if ($nativeNoFg) { 'Mode 9: Series X 1080p (Recommended)' } else { 'Mode 9: Series X 1080p + frame gen (Recommended)' } }
     elseif ($r.IsIntel) {
         if ($r.HasXess) { 'Mode 3: Series S 1080p + Intel XeSS + frame gen (Recommended)' } else { 'Mode 3: Series S 1080p + AMD FSR 3.1 + frame gen (Recommended)' }
-    } else { 'Mode 3: Series S 1080p + frame gen (Recommended)' }
+    } else { if ($nativeNoFg) { 'Mode 3: Series S 1080p (Recommended)' } else { 'Mode 3: Series S 1080p + frame gen (Recommended)' } }
     $why = @(Get-RecommendedWhy $script:Recommended (Format-GB $r.RamMB))
+    if ($nativeNoFg -and $script:Recommended -ne '16') { $why[0] = $why[0].Replace(' with frame generation', ''); $why += 'The recommended start leaves frame generation off here.' }
     if ($r.CardMB -gt 0 -and $r.CardMB -lt $card6Limit) {
         $why += "This 6 GB card has $(Format-GB $r.CardMB) of VRAM: turn ray tracing off first, turn frame generation off, use Series S 1080p with Performance scale, step Texture Detail down 1 level if VRAM fills, and keep stream budget at 2500 MB. Use the opt-in 6 GB VRAM profile button on This PC or Settings."
     } elseif ($script:Recommended -ne '7' -and $r.CardMB -gt 0 -and $r.CardMB -lt $limit) {
@@ -16333,10 +17445,10 @@ function Show-Readings($r, $err) {
     if ($r.VfgAuto -and $r.Vfg) {
         $why += 'Optional NVIDIA VFG files are installed (selectable in F1 > Frame Gen Type).'
     }
-    if ($script:Recommended -ne '16' -and $r.NeedsHags -and $r.Hags -eq 'off') { $why += 'Turn GPU scheduling on first, or frame generation stays off.' }
+    if ($script:Recommended -ne '16' -and -not $nativeNoFg -and $r.NeedsHags -and $r.Hags -eq 'off') { $why += 'Turn GPU scheduling on first, or frame generation stays off.' }
     $ui.RecTitle.Text = $title; $ui.RecWhy.Text = ($why -join ' ')
     $ui.RecUse.IsEnabled = $script:Mode -ne $script:Recommended
-    if (-not $script:ModeFromUser -and -not $script:ModeSaved) { Select-Mode $script:Recommended }
+    if (-not $script:ModeFromUser -and -not $script:ModeSaved) { Select-Mode (Get-UnchosenMode) }
     Update-ModeVisuals
     try { Show-SixtyCard } catch { }
     $ui.RecUse.IsEnabled = $script:Mode -ne $script:Recommended
@@ -16778,7 +17890,7 @@ function Get-F1RtDefault($Entries, [hashtable]$Ini) {
         if (-not (Get-Command Get-RtDefault -ErrorAction SilentlyContinue) -or -not $script:Readings) { return '' }
         $mb = (Get-F1CardMB).CardMB
         $plan = $script:StartVisualPlan
-        $new = [bool](($script:IsFreshVisualStart -or "$($Ini[$NativeStartVisKey])" -in '1', 'offer') -and $plan -and $plan.CanUpgrade -and $script:Mode -eq $plan.Mode -and (Test-StartNoRays $mb))
+        $new = [bool](($script:IsFreshVisualStart -or "$($Ini[$NativeStartVisKey])" -in '1', 'offer') -and $plan -and $script:Mode -eq $plan.Mode -and (Test-StartNoRays $mb $plan))
         return (Get-RtDefault "$($script:Engine)" "$($script:Readings.GpuName)" $mb "$($script:Mode)" $new (Get-NamedLine 'HW_RT_DEFAULT' (Get-EntriesKeyMap $Entries) $null))
     } catch { return '' }
 }
@@ -16805,7 +17917,7 @@ function Build-F1SettingsUi($Entries) {
     $gpuNameForUi = if ($script:Readings -and $script:Readings.GpuName) { [string]$script:Readings.GpuName } else { '' }
     $cardMbForUi = Get-F1CardMB
     $script:F1RtDefault = Get-F1RtDefault $Entries $ini
-    $model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB -XessRoot $script:SettingsDir -Engine $engForUi -RtDefault $script:F1RtDefault
+    $model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB -XessRoot $script:SettingsDir -Engine $engForUi -RtDefault $script:F1RtDefault -SixtyGpu (Get-SixtyGpu)
 
     # One-time migration of any F1 setting previously stored in launcher.ini (never in read-only snapshot mode).
     if (-not $script:ReadOnlyMode -and $model.LegacyMigrations -and $model.LegacyMigrations.Count -gt 0) {
@@ -16813,7 +17925,7 @@ function Build-F1SettingsUi($Entries) {
             $moved = Invoke-LegacyIniMigration $script:SettingsDir $model $Entries
             if ($moved -gt 0) {
                 $Entries = Read-SettingsFile (Get-SettingsPath)
-                $model = New-F1SettingsModel $script:F1Schema $Entries $loc (Read-LauncherIni $script:SettingsDir) $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB -XessRoot $script:SettingsDir -Engine $engForUi -RtDefault $script:F1RtDefault
+                $model = New-F1SettingsModel $script:F1Schema $Entries $loc (Read-LauncherIni $script:SettingsDir) $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB -XessRoot $script:SettingsDir -Engine $engForUi -RtDefault $script:F1RtDefault -SixtyGpu (Get-SixtyGpu)
                 $ui.SetStatus.Text = "Moved $moved setting(s) from launcher.ini into victory-settings.txt."
             }
         } catch { }
@@ -16877,7 +17989,7 @@ function Sync-F1ControlsFromEntries($Entries) {
     $ini = Read-LauncherIni $script:SettingsDir
     $gpuNameForUi = if ($script:Readings -and $script:Readings.GpuName) { [string]$script:Readings.GpuName } else { '' }
     $cardMbForUi = Get-F1CardMB
-    $script:F1Model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB -XessRoot $script:SettingsDir -Engine $engForUi -RtDefault $script:F1RtDefault
+    $script:F1Model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB -XessRoot $script:SettingsDir -Engine $engForUi -RtDefault $script:F1RtDefault -SixtyGpu (Get-SixtyGpu)
     $script:F1Syncing = $true
     try {
         foreach ($shown in @(@($script:F1Controls, $script:PadControls) | ForEach-Object { $_.GetEnumerator() })) {
@@ -16943,6 +18055,7 @@ function Invoke-F1SettingChange($Item, [string]$ChoiceId) {
             $lk = "$ck".ToLowerInvariant()
             if ($lk -ne 'mode' -and $ini.ContainsKey($lk)) { $ini.Remove($lk); $iniDirty = $true }
         }
+        if (Get-Command Set-NativeChosenFromRow -ErrorAction SilentlyContinue) { if (Set-NativeChosenFromRow $ini $script:Engine ([string]$Item.Id) $ChoiceId $entries $script:GameIniRows) { $iniDirty = $true } }
         if ($iniDirty) { Write-LauncherIni $script:SettingsDir $ini }
         $script:SetStamp = ''
         Update-SettingsUi
@@ -17005,6 +18118,7 @@ function Update-SettingsUi([switch]$IfChanged, [switch]$JustBuilt) {
         try { $was = $UiText.Tag; Set-UiLanguage $window $repo (Resolve-LocaleTag (Get-DesiredLocaleTag $entries)); if ($UiText.Tag -cne $was) { Update-Layout; Show-TexturesAhead } } catch { }
     }
     Update-EngineUi $entries
+    if ($ui.PageSaves.Visibility -eq 'Visible') { try { Update-SavesUi } catch { } }   # (Every save is looked at for it: not at each change of a setting.)
     try { Show-SixtyCard } catch { $ui.SixtyCard.Visibility = 'Collapsed' }
     if ($script:NativeScriptReady) { try { Update-ShaderFolderUi } catch { $ui.ShaderFolderBox.Visibility = 'Collapsed' } }
     if ($script:F1Schema -and -not ($JustBuilt -and $script:F1Fresh -and "$($script:Engine)" -ieq $script:F1Engine)) { Sync-F1ControlsFromEntries $entries }
@@ -17064,6 +18178,10 @@ function Invoke-SettingsChange([scriptblock]$Change, [string[]]$Names = @()) {
         $iniNote = if ($Names.Count -and $script:F1Schema) { Save-GameIniChoices (Get-ChosenRows $script:F1Schema $entries $Names) } else { '' }
         Update-SettingsUi
         if (Get-WindowGameIni) { Update-GameIniRows }
+        if ($Names.Count -and -not $script:ReadOnlyMode -and (Get-Command Set-NativeChosenFromKeys -ErrorAction SilentlyContinue)) {
+            $iniRaw = Read-LauncherIni $script:SettingsDir
+            if (Set-NativeChosenFromKeys $iniRaw $script:Engine $Names $entries $script:GameIniRows) { Write-LauncherIni $script:SettingsDir $iniRaw }
+        }
         Update-ModeConflictUi
         $ui.SetStatus.Text = "$msg Saved to $path.$iniNote"
         Start-ShaderStatusRefresh
@@ -17411,12 +18529,16 @@ function Show-HowOffer([string]$Lang, $Offer) {
 # What still stays on after a preset (Ray Reconstruction or frame generation), without changing anything.
 function Get-AskStayNow([hashtable]$Ini, $St) {
     if (-not (Get-Command Get-WishStayOn -ErrorAction SilentlyContinue)) { return $null }
-    $natIni = @{}
-    if ($script:Engine -eq 'native' -and (Get-Command Read-NativeKeptRows -ErrorAction SilentlyContinue)) {
-        try { $natIni = (Read-NativeKeptRows (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo)).Ini } catch { }
+    $natIni = @{}; $natFirst = $false
+    if ($script:Engine -eq 'native' -and (Get-Command Get-NativePlace -ErrorAction SilentlyContinue)) {
+        try {
+            $natPlace = Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo
+            if (Get-Command Read-NativeKeptRows -ErrorAction SilentlyContinue) { $natIni = (Read-NativeKeptRows $natPlace).Ini }
+            if (Get-Command Test-NativeFirstStart -ErrorAction SilentlyContinue) { $natFirst = [bool](Test-NativeFirstStart $natPlace) }
+        } catch { }
     }
     $mb = if (Get-Command Get-NativeCardMB -ErrorAction SilentlyContinue) { [int64](Get-NativeCardMB) } else { [int64]$script:Readings.CardMB }
-    return (Get-WishStayOn $Ini $St $script:Engine $script:Mode $mb ([bool]($script:Readings -and $script:Readings.NativeRadeon)) $natIni)
+    return (Get-WishStayOn $Ini $St $script:Engine $script:Mode $mb ([bool]($script:Readings -and $script:Readings.NativeRadeon)) $natIni $natFirst)
 }
 # What the launcher has set, with Undo. $Lines: what was chosen and why. $Stay: optional Get-WishStayOn notice with one click to turn it off.
 function Show-AskDone([string]$Lang, [string]$About, [string[]]$Lines, $Stay = $null) {
@@ -17429,13 +18551,14 @@ function Show-AskDone([string]$Lang, [string]$About, [string[]]$Lines, $Stay = $
     Show-AskCard 'done' (Get-WishText $(if ($About -eq 'wish') { 'chosen_title' } else { 'done_title' }) @() $Lang) $shown $btns
 }
 function Get-AskPc {
-    $pc = ConvertTo-WishPc $script:Readings $(if ($script:Recommended) { $script:Recommended } else { '3' })
+    $pc = ConvertTo-WishPc $script:Readings (Get-UnchosenMode)
     # (With a Radeon Native has no generated frames until they are chosen in its own menu: none are promised or offered.)
     if ($script:Engine -eq 'native' -and $script:Readings.NativeRadeon) { $pc.Fg = $false }
     if ($script:Engine -eq 'native') { $hz = [int](Get-ScreenHz); $pc.SlowScreen = $hz -gt 1 -and $hz -lt 85 }
     if ($script:IsFreshVisualStart -and $script:StartVisualPlan) {
         $pc.StartHigh = $script:Engine -ne 'native' -and (Get-StartClassicScale $script:StartVisualPlan) -eq 'high'
-        $pc.NoRays = $script:Engine -eq 'native' -and $script:StartVisualPlan.CanUpgrade -and (Test-StartNoRays ([int64]$script:Readings.CardMB))
+        $pc.NoRays = $script:Engine -eq 'native' -and (Test-StartNoRays ([int64]$script:Readings.CardMB) $script:StartVisualPlan)
+        $pc.NoFg = $script:Engine -eq 'native' -and [bool]$script:StartVisualPlan.NoFg
     }
     $pc.Native = $script:Engine -eq 'native'
     # (The log is one of Classic's: it says nothing of Native, which needs less of the processor.)
@@ -17506,7 +18629,8 @@ function Update-Ask {
 function Update-AfterAsk {
     $ini = Read-LauncherIni $script:SettingsDir
     $script:ModeSaved = Test-SavedModeChoice $ini
-    if (-not $script:ModeFromUser -or $script:ModeSaved) { Select-Mode $(if ($script:ModeSaved) { $ini['mode'] } elseif ($script:Recommended) { $script:Recommended } else { '3' }) }
+    $fallbackMode = if ($script:ModeSaved) { $ini['mode'] } else { Get-UnchosenMode }
+    if (-not $script:ModeFromUser -or $script:ModeSaved) { Select-Mode $fallbackMode }
     $ui.RecUse.IsEnabled = $script:Recommended -and $script:Mode -ne $script:Recommended
     $script:SetStamp = ''
     Update-SettingsUi
@@ -17531,7 +18655,7 @@ function Invoke-Ask([string]$Id) {
                 $wish = $Matches[1]
                 $st = Get-AskNow
                 $plan = Get-WishPlan $wish (Get-AskPc) $st
-                Save-WishChanges (Get-SettingsPath) $dir (Get-WishChanges $plan.Set $st -Whole) $wish 'wish'
+                Save-WishChanges (Get-SettingsPath) $dir (Get-WishChanges $plan.Set $st -Whole) $wish 'wish' $script:Engine
                 if ($script:IsFreshVisualStart) { if ($wish -ne 'fps') { Save-StartVisMark '1' }; Show-Readings $script:Readings $null }
                 $script:AskAgain = $false; $script:AskClosed = $false; $script:HowAsked = $false
                 Update-AfterAsk
@@ -17540,7 +18664,7 @@ function Invoke-Ask([string]$Id) {
                 if ($wish -ne 'picture') { Stop-FullForAsk }
             }
             '^wish:pro$' {
-                Save-WishChanges (Get-SettingsPath) $dir (Get-ProChanges (Get-AskPc) (Get-AskNow)) 'pro' 'wish'
+                Save-WishChanges (Get-SettingsPath) $dir (Get-ProChanges (Get-AskPc) (Get-AskNow)) 'pro' 'wish' $script:Engine
                 $script:ModeFromUser = $false; $script:ModeChangedInSession = $true
                 if ($script:IsFreshVisualStart) { Show-Readings $script:Readings $null }
                 $script:AskAgain = $false; $script:AskClosed = $false; $script:HowAsked = $false
@@ -17562,7 +18686,7 @@ function Invoke-Ask([string]$Id) {
             '^do$' {
                 $st = Get-AskNow
                 $held = $script:AskOffer.Set.Contains('scale') -or $script:AskOffer.Set.Contains('fg')
-                Save-WishChanges (Get-SettingsPath) $dir (Get-WishChanges $script:AskOffer.Set $st) '' 'how'
+                Save-WishChanges (Get-SettingsPath) $dir (Get-WishChanges $script:AskOffer.Set $st) '' 'how' $script:Engine
                 $script:HowAsked = $false; $script:AskClosed = $false; $script:AskOffer = $null
                 Update-AfterAsk
                 $script:AskState = ''
@@ -17605,6 +18729,10 @@ function Invoke-Ask([string]$Id) {
                     if ($natKept -and $natKept.IniPath -and ($natKept.Ini.ContainsKey('ray_reconstruction') -or $script:GameIniRows['reflection_rays'] -in '3', 'reconstructed', 'rr' -or $script:GameIniRows['dlss_rr_shadows'] -in '1', 'on', 'true', 'yes')) { $natSet['ray_reconstruction'] = 'off' }
                 }
                 if ($natSet.Count -and $natPlace -and $natKept.IniPath -and (Get-Command Set-NativeIniKeyValues -ErrorAction SilentlyContinue)) { [void](Set-NativeIniKeyValues $natKept.IniPath $natSet $natPlace) }
+                $iniOff = Read-LauncherIni $dir; $iniOffDirty = $false
+                if ($offWhat -in 'rr', 'both' -and $iniOff.ContainsKey('native_chose_rr')) { $iniOff.Remove('native_chose_rr'); $iniOffDirty = $true }
+                if ($offWhat -in 'fg', 'both' -and $iniOff.ContainsKey('native_chose_fg')) { $iniOff.Remove('native_chose_fg'); $iniOffDirty = $true }
+                if ($iniOffDirty) { Write-LauncherIni $dir $iniOff }
                 Update-AfterAsk
                 if (Get-Command Show-SixtyCard -ErrorAction SilentlyContinue) { Show-SixtyCard }
                 $script:AskState = ''
@@ -17650,6 +18778,7 @@ function Reset-Ask {
     $own = Get-OwnMarks $ini
     foreach ($n in @($own.Keys)) { if ($n -ne 'mode') { $own.Remove($n) } }
     Set-OwnMarks $ini $own
+    $ini.Remove('native_chose_rr'); $ini.Remove('native_chose_fg'); $ini.Remove('native_chose_sun_rays')
     Clear-WishUndo $ini $script:SettingsDir
     Clear-ModeUndo $ini $script:SettingsDir
     Write-LauncherIni $script:SettingsDir $ini
@@ -18476,6 +19605,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     Save-Mode
     Save-StartVisPlayed
     Save-RenderScale
+    Complete-ModeFgOff
     # Written down now: a mode chosen in F1 from here on is the later choice.
     $script:RenderScaleChangedInSession = $false
     Save-FlipCover
@@ -18970,9 +20100,9 @@ function Get-ChosenEngine {
 
 # The row ENGINE of the Play page, and what follows from it there. $Entries: the lines of victory-settings.txt.
 # "60 fps" as a card on the Play page. It is the switch XIAOHU_FPS60 of Settings; what Native's F1 menu keeps of it goes before that, as there.
-# What F1 kept of it in Native's menu_style.ini; '' where it kept nothing.
+# What F1 kept of it in Native's menu_style.ini; '' where it kept nothing. Behind a Radeon that was lost with it on it is off: the next start writes that there.
 function Get-SixtyKept {
-    try { $kept = (Read-NativeKeptRows (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo)).Menu; if ($kept.ContainsKey('fps60')) { return "$($kept['fps60'])".Trim() } } catch { }
+    try { $place = Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo; if (Test-NativeSixtyLost $place) { return '0' }; $kept = (Read-NativeKeptRows $place).Menu; if ($kept.ContainsKey('fps60')) { return "$($kept['fps60'])".Trim() } } catch { }
     return ''
 }
 function Get-SixtyOn {
@@ -18984,10 +20114,20 @@ function Get-SixtyOn {
     }
     return $said -in '1', 'on', 'true', 'yes'
 }
+# The card all of it goes by, and its memory: the one Native will draw with. With a Radeon and a GeForce in the PC that need not be the one This PC shows.
+function Get-SixtyGpu {
+    if (-not $script:Readings) { return '' }
+    if ($script:Readings.NativeCard) { return "$($script:Readings.NativeCard.Name)" }
+    return "$($script:Readings.GpuName)"
+}
+function Get-SixtyCardMB {
+    if (-not $script:CardMBSeen -and $script:Readings -and $script:Readings.NativeCard) { return [int64]$script:Readings.NativeCard.MB }
+    return (Get-NativeCardMB)
+}
 # Whether "60 fps" counts at the next start: chosen, with Native, on a card it is for.
 function Test-SixtyPlays {
     if ($script:Engine -ne 'native' -or -not $script:NativeScriptReady) { return $false }
-    $card = if ($script:Readings) { "$($script:Readings.GpuName)" } else { '' }
+    $card = Get-SixtyGpu
     return [bool]((-not $card -or (Test-NativeSixtyCard $card)) -and (Get-SixtyOn))
 }
 function Show-SixtyCard {
@@ -18996,7 +20136,7 @@ function Show-SixtyCard {
     # (Nor where this PC cannot run Native: "choose Native" would send the player to a button that is shut.)
     if (-not $script:NativeScriptReady -or -not (Get-NativeExe $repo) -or ($script:Readings -and $script:Readings.NativeClosed)) { $ui.SixtyCard.Visibility = 'Collapsed'; return }
     $native = $script:Engine -eq 'native'
-    $card = if ($script:Readings) { "$($script:Readings.GpuName)" } else { '' }
+    $card = Get-SixtyGpu
     $fits = -not $card -or (Test-NativeSixtyCard $card)
     $on = $native -and $fits -and (Get-SixtyOn)
     $script:SixtySyncing = $true
@@ -19007,14 +20147,19 @@ function Show-SixtyCard {
     # (What it does is no news on a card it is not for, nor in a small window to who has it on.)
     $ui.SixtyAbout.Visibility = if ($fits -and -not ($on -and $script:CompactPlayBar)) { 'Visible' } else { 'Collapsed' }
     # (A card with 8 GB and most of the older ones pay for it with ray tracing as well.)
-    $row = if ($fits -and $card) { Get-NativeSixtyRow $card (Get-NativeCardMB) } else { $null }
-    $ui.SixtyFor.Text = if (-not $fits) { 'Not for this card: only for GeForce RTX so far.' } elseif (-not $native) { '60 fps belongs to Native: choose Native above to have it.' } elseif ($row -and $row.NoRays) { 'On this card it also turns ray tracing off, and 60 is not reached everywhere. Counts from the next start.' } else { 'For GeForce RTX 20, 30, 40 and 50. Counts from the next start.' }
+    $row = if ($fits -and $card) { Get-NativeSixtyRow $card (Get-SixtyCardMB) } else { $null }
+    $radeon = [bool](Get-NativeSixtyRadeon $card)
+    # (Not where a variable from outside holds the rays on: then they stay.)
+    $raysStay = $row -and $row.NoRays -and (Test-NativeRaysHeldOn (Read-VictorySettingsMap (Get-SettingsPath)) $script:EngineTry)
+    $ui.SixtyFor.Text = if (-not $fits) { 'Not for this card: only for GeForce RTX and Radeon RX 6000, 7000 and 9000 so far.' } elseif (-not $native) { '60 fps belongs to Native: choose Native above to have it.' } elseif ($radeon -and $raysStay) { 'Beta on Radeon RX 6000, 7000 and 9000: an aim, no promise, and hardly tried yet. Counts from the next start.' } elseif ($radeon) { 'Beta on Radeon RX 6000, 7000 and 9000: an aim, no promise, and hardly tried yet. It also turns ray tracing off. Counts from the next start.' } elseif ($row -and $row.NoRays -and -not $raysStay) { 'On this card it also turns ray tracing off, and 60 is not reached everywhere. Counts from the next start.' } else { 'For GeForce RTX 20, 30, 40 and 50. Counts from the next start.' }
     # (Whatever the card can do: with a limit under 60 the switch cannot keep its word, and only this page knows of both.)
     $ui.SixtyFgOffBtn.Visibility = 'Collapsed'
+    # (Behind the loss PLAY starts Classic in this window, and the player is to read here too why the switch is off.)
+    if (($native -or $script:EngineLost) -and $fits -and -not $on) { try { if (Test-NativeSixtyLost (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo)) { $ui.SixtyFor.Text = '60 fps is off: the graphics card stopped with it on in the last run. That need not be the reason; you can turn it on again.' } } catch { } }
     if ($on) {
         try {
             $menu = Read-VictorySettingsMap (Get-SettingsPath)
-            $under = Get-NativeUnderSixty "$($script:Mode)" ([int](Get-ScreenHz)) (Get-NativeCardMB) $menu (Get-NativePlace $menu $repo)
+            $under = Get-NativeUnderSixty (Get-SixtyMode) ([int](Get-ScreenHz)) (Get-SixtyCardMB) $menu (Get-NativePlace $menu $repo) $radeon
             if ($under) { $ui.SixtyFor.Text = if ($under.By -eq 'cap') { "Your own limit of $($under.Fps) frames a second counts here: the game draws no more than that." } else { "Your screen shows $($under.Hz) pictures a second. With frame generation on, the game itself draws only $($under.Fps): for 60, turn frame generation off." } }
             # (Not where Native's own menu has frame generation: that goes before all this window can write.)
             if ($under -and $under.By -eq 'screen' -and -not $script:ReadOnlyMode -and $script:F1Model -and $script:F1Model.ItemsById.ContainsKey('frame_generation') -and
@@ -19054,7 +20199,7 @@ function Get-FullKind { try { return (Get-NativeFullKind (Read-LauncherIni $scri
 function Get-FullPlays {
     if ($script:Engine -ne 'native' -or -not $script:NativeScriptReady) { return '' }
     $kind = Get-FullKind
-    if ($kind -eq 'dlaa' -and $script:Readings -and "$($script:Readings.GpuName)" -and -not (Test-NativeSixtyCard "$($script:Readings.GpuName)")) { return '1' }
+    if ($kind -eq 'dlaa' -and $script:Readings -and "$($script:Readings.GpuName)" -and -not (Test-NativeDlaaCard "$($script:Readings.GpuName)")) { return '1' }
     return $kind
 }
 # (The screen is asked for only once this PC was read: the first time a compiler has to run for it.)
@@ -19095,7 +20240,7 @@ function Show-FullCard {
     $ui.FullBody.Visibility = if ($native) { 'Visible' } else { 'Collapsed' }
     $ui.FullBody.IsEnabled = -not $script:ReadOnlyMode
     $ui.FullAbout.Visibility = if ($kind -and $script:CompactPlayBar) { 'Collapsed' } else { 'Visible' }
-    $ui.FullDlaaChk.Visibility = if ($kind -and $script:Readings -and (Test-NativeSixtyCard "$($script:Readings.GpuName)")) { 'Visible' } else { 'Collapsed' }
+    $ui.FullDlaaChk.Visibility = if ($kind -and $script:Readings -and (Test-NativeDlaaCard "$($script:Readings.GpuName)")) { 'Visible' } else { 'Collapsed' }
     $ui.FullFor.Text = if ($native) {
         $menu = Read-VictorySettingsMap (Get-SettingsPath)
         Get-NativeFullSaid (Get-FullSize $menu (Get-NativePlace $menu $repo)) (Get-NativeCardMB)
@@ -19214,6 +20359,7 @@ function Update-EngineUi($Entries = $null) {
         Show-EngineHeld
     }
     if ($was -ne $script:Engine) {
+        if ($ui.PageSaves.Visibility -eq 'Visible') { try { Update-SavesUi } catch { } }   # (Else at the next look at that page.)
         $only = if ($script:Engine -eq 'native') { Get-NativeText 'classic_only' @() (Get-AskLanguage) } else { '' }
         foreach ($n in 'PlayPrepareBtn', 'FlipCoverChk') {
             if (-not $ui[$n]) { continue }
@@ -19235,8 +20381,8 @@ function Update-EngineUi($Entries = $null) {
         Set-LaunchButtonsEnabled $script:LaunchEnabled
         Update-ModeVisuals
         Show-WeakCpu
-        # (A new player's values go with the engine.)
-        if ($script:IsFreshVisualStart -and $script:Readings) { Show-Readings $script:Readings $null }
+        # (The recommended preset and a new player's values go with the engine.)
+        if (($script:IsFreshVisualStart -or $script:StartVisualPlan) -and $script:Readings) { Show-Readings $script:Readings $null }
     }
     try { Show-PlayTexturesAhead } catch { }
 }
@@ -19288,7 +20434,14 @@ function Set-ShaderFolder([string]$Folder) {
         if ($may.Path) { [void](Set-SettingEntry $e $names[0] $may.Path) }
         ''
     } $names
-    if ($script:SettingsSaved) { $ui.SetStatus.Text = Get-NativeText 'shader_saved' @((Get-NativeText $script:Engine @() $lang), (Get-ShaderFolderNow), $was) $lang }
+    if ($script:SettingsSaved) {
+        $ui.SetStatus.Text = Get-NativeText 'shader_saved' @((Get-NativeText $script:Engine @() $lang), (Get-ShaderFolderNow), $was) $lang
+        if ($native) {
+            $script:TxStateLine = $null; $script:TxStateMute = $false; $script:TxLastDone = $null
+            $script:TxLastStopped = $null; $script:TxLastHelps = $null; $script:TxLastFailed = ''; $script:TxConfirmKind = ''
+            try { Show-TexturesAhead } catch { }
+        }
+    }
     Set-Status $ui.SetStatus.Text
 }
 
@@ -19390,6 +20543,9 @@ function Show-EngineFail([string]$Title, [string]$Why = '', [string]$Log = '', [
     $script:EngineFailLog = $Log
     $held = Get-NativeScannerHint $Why $repo $lang
     if ($held) { $Why = "$Why`n$held" }
+    # (The setup crashed again and again: what else of this PC can be the cause.)
+    $advice = Get-NativeCrashAdvice $Why $null $lang
+    if ($advice) { $Why = "$Why`n$advice" }
     $ui.EngineFailTitle.Text = Get-NativeText $Title @() $lang
     $ask = if ($CanPlayAnyway) { Get-NativeText 'fail_no_pipes' @() $lang } else { '' }
     $ui.EngineFailText.Text = (@($(if ($Why) { $Why } else { Get-NativeText 'fail_unknown' @() $lang }), $ask, $(if ($Log) { Get-NativeText 'fail_log' @($Log) $lang }) | Where-Object { $_ }) -join "`n").Trim()
@@ -19457,6 +20613,7 @@ function Show-NativeCardLost([string]$Why = '', [string]$Log = '', [switch]$Down
     $script:EngineForced = 'classic'
     $script:EngineLost = $true
     Update-EngineUi
+    try { Show-SixtyCard } catch { }
     if (-not $Log) { $Log = (Get-NativeReason $place).Log }
     Show-EngineFail 'fail_last' "$(Get-NativeText $(if ($Down) { 'pc_lost' } else { 'card_lost' }) @() (Get-AskLanguage))$(if ($Why) { "`n$Why" })" $Log
     return $true
@@ -19467,6 +20624,7 @@ function Reset-EngineLost {
     $script:EngineLost = $false
     $script:EngineForced = if ($script:EngineTry) { 'native' } else { '' }
     Update-EngineUi
+    try { Show-SixtyCard } catch { }
 }
 function Show-LastNativeStart {
     if (-not $script:NativeScriptReady) { return }
@@ -19530,6 +20688,7 @@ function Get-CopyText($Copy, [string]$Lang) {
     $said = @(switch ($Copy.State) { 'copied' { if ($Copy.Saves) { Get-NativeText 'saves_copied' @($Copy.Saves) $Lang } else { Get-NativeText 'saves_none' @() $Lang } } 'none' { Get-NativeText 'saves_none' @() $Lang } })
     if ($Copy.State -eq 'copied' -and $Copy.Left) { $said += Get-NativeText 'saves_left' @($Copy.Left) $Lang }
     if ($Copy.State -eq 'copied' -and $Copy.StorageLeft) { $said += Get-NativeText 'storage_left' @($Copy.StorageLeft) $Lang }
+    if ($Copy.SettingsKept) { $said += Get-NativeText 'settings_kept' @() $Lang }
     if ($Copy.Aside) { $said += Get-NativeText 'saves_aside' @($Copy.Aside) $Lang }
     return ($said -join ' ')
 }
@@ -19619,6 +20778,7 @@ function Start-NativeGame([switch]$SkipPrepare) {
     $NativeLanguage = $lang   # (for what is asked for its words further in)
     Hide-EngineFail
     $exe = Get-NativeExe $repo
+    Complete-ModeFgOff
     $menu = Read-VictorySettingsMap (Get-SettingsPath)
     $game = Get-NativeGameDir
     if (-not (Test-GameDir $game)) { Set-Status (Get-NativeText 'no_game' @() $lang); return }
@@ -19655,8 +20815,9 @@ function Start-NativeGame([switch]$SkipPrepare) {
         $script:CardMBSeen = [int64]$r.CardMB
         $script:Nat.Radeon = [bool]$r.Radeon
         $lIniNat = Read-LauncherIni $script:SettingsDir
-        $natPlan = if (Get-Command Get-StartVisualPlan -ErrorAction SilentlyContinue) { Get-StartVisualPlan $r.RamMB $r.CardName $r.CardMB ([int]$r.ScreenW) ([int]$r.ScreenH) $script:Nat.Radeon } else { $null }
-        $useStartVis = [bool](($script:IsFreshVisualStart -or "$($lIniNat[$NativeStartVisKey])" -in '1', 'offer') -and $natPlan -and $natPlan.CanUpgrade -and $script:Mode -eq $natPlan.Mode)
+        $natHz = try { [int](Get-ScreenHz) } catch { 0 }
+        $natPlan = if (Get-Command Get-StartVisualPlan -ErrorAction SilentlyContinue) { ConvertTo-BeganPlan (Get-StartVisualPlan $r.RamMB $r.CardName $r.CardMB ([int]$r.ScreenW) ([int]$r.ScreenH) $script:Nat.Radeon $natHz) $r.CardMB $lIniNat } else { $null }
+        $useStartVis = [bool](($script:IsFreshVisualStart -or "$($lIniNat[$NativeStartVisKey])" -in '1', 'offer') -and $natPlan -and $script:Mode -eq $natPlan.Mode)
         # ("Better picture" stays an offer that was taken: as '1' it would be a new player's, and "Undo" after a game would bring its mode back.)
         $tookOffer = "$($lIniNat[$NativeStartVisKey])" -eq 'offer'
         if ($useStartVis -and -not $tookOffer) { Save-StartVisMark '1' }
@@ -19668,12 +20829,13 @@ function Start-NativeGame([switch]$SkipPrepare) {
         $natSharp = if ($useStartVis) { $natPlan.NativeSharpen } else { '' }
         # ("High" here can be what Classic began with, and would go before the scale that fits the size.)
         if ($natPro) { $natSize = $natPro.Size; $natScale = $natPro.Scale }
-        $script:Nat.Play = @{ XIAOHU_NATIVE_CLASSIC_PLAY = (Get-NativePlayLine $script:Mode $(if ($natPro -and $natPro.Scale) { 'medium' } else { $script:RenderScale }) $r.CardMB $r.RamMB $r.Card $r.Model -Radeon $script:Nat.Radeon -Size $natSize -StartScale $natScale -Sharpen $natSharp -AllowSizeOnMode1:($useStartVis -or $natPro) -Rays:([bool]$natPro) -NoRays:($useStartVis -and (Test-StartNoRays $r.CardMB))) }
+        $script:Nat.Play = @{ XIAOHU_NATIVE_CLASSIC_PLAY = (Get-NativePlayLine $script:Mode $(if ($natPro -and $natPro.Scale) { 'medium' } else { $script:RenderScale }) $r.CardMB $r.RamMB $r.Card $r.Model -Radeon $script:Nat.Radeon -Size $natSize -StartScale $natScale -Sharpen $natSharp -AllowSizeOnMode1:($useStartVis -or $natPro) -Rays:([bool]$natPro) -NoRays:($useStartVis -and (Test-StartNoRays $r.CardMB $natPlan)) -NoFg:($useStartVis -and [bool]$natPlan.NoFg -and @("$($lIniNat['fg_on_for'])" -split ':')[0] -ne $script:Mode)) }
         if ($natPro) { $script:Nat.Play['XIAOHU_NATIVE_CLASSIC_PLAY'] = Add-ProRows $script:Nat.Play['XIAOHU_NATIVE_CLASSIC_PLAY'] $natPro }
+        if (Get-Command Get-NativeChosenForNative -ErrorAction SilentlyContinue) { $natChosen = Get-NativeChosenForNative $lIniNat; if ($natChosen) { $script:Nat.Play['XIAOHU_NATIVE_CHOSEN'] = $natChosen } }
         # "Full resolution" goes before the mode, the settings and F1, which stay as they are. ("60 fps" switched on in F1 since is the later choice.)
         $natFull = if (Test-SixtyPlays) { '' } else { Get-FullPlays }
         if ($natFull) {
-            if ($natFull -eq 'dlaa' -and -not (Test-NativeSixtyCard "$($r.CardName)")) { $natFull = '1' }
+            if ($natFull -eq 'dlaa' -and -not (Test-NativeDlaaCard "$($r.CardName)")) { $natFull = '1' }
             $natFullScreen = Get-NativeGameScreen $script:Nat.Menu $script:Nat.Place
             $natFullRows = Get-NativeFullRows (Get-NativeFullSize ([int]$natFullScreen.W) ([int]$natFullScreen.H)) $natFull
             foreach ($k in $natFullRows.Keys) { $script:Nat.Play[$k] = $natFullRows[$k] }
@@ -19822,21 +20984,29 @@ function Start-NativeProgram([string]$What) {
     }
     try {
         if ($What -eq 'run') {
-            foreach ($txKey in 'XIAOHU_NATIVE_TEXTURES_AHEAD', 'XIAOHU_NATIVE_TEXTURES_AHEAD_RPF', 'XIAOHU_NATIVE_ARCHIVES_ASKED') { $n.Play.Remove($txKey) }
+            # (Again: while PLAY's own questions stood there, the card may have begun to ask for the world anew.)
+            Stop-TexturesAheadForGame
+            foreach ($txKey in 'XIAOHU_NATIVE_TEXTURES_AHEAD', 'XIAOHU_NATIVE_TEXTURES_AHEAD_RPF', 'XIAOHU_NATIVE_TEXTURES_AHEAD_PACKED', 'XIAOHU_NATIVE_ARCHIVES_ASKED') { $n.Play.Remove($txKey) }
+            if (Get-Command Set-PreparedPlace -ErrorAction SilentlyContinue) {
+                try {
+                    if (Set-PreparedPlace $n.Place $script:SettingsDir -Again) { $script:TxStateLine = $null; $script:TxStateMute = $false }
+                    if ($n.Place.Prepared) { $n.Play['XIAOHU_NATIVE_TEXTURES_AHEAD_DIR'] = [string]$n.Place.Prepared } else { $n.Play.Remove('XIAOHU_NATIVE_TEXTURES_AHEAD_DIR') }
+                } catch { }
+            }
             if (Get-Command Test-TexturesAheadRunEnabled -ErrorAction SilentlyContinue) {
                 try {
                     if (Test-TexturesAheadRunEnabled -SettingsDir $script:SettingsDir -Exe $n.Exe -Place $n.Place -GameDir $n.Game -Repo $repo -Menu $n.Menu) {
                         $n.Play['XIAOHU_NATIVE_TEXTURES_AHEAD'] = '1'
                     }
                     if (Get-Command Get-TexturesAheadRunEnv -ErrorAction SilentlyContinue) {
-                        $txExtra = Get-TexturesAheadRunEnv -SettingsDir $script:SettingsDir -StoreOn ($n.Play['XIAOHU_NATIVE_TEXTURES_AHEAD'] -eq '1')
+                        $txExtra = Get-TexturesAheadRunEnv -SettingsDir $script:SettingsDir -StoreOn ($n.Play['XIAOHU_NATIVE_TEXTURES_AHEAD'] -eq '1') -Folder (Get-TexturesAheadFolder $repo $n.Place)
                         foreach ($k in $txExtra.Keys) { $n.Play[$k] = [string]$txExtra[$k] }
                     }
                     # (K4 #6: with world tick on, clear cached state so returning after play #1 picks up the newly recorded asked-rpf.bin.)
                     if ($script:TexturesAheadWorld -and $script:TxWorldOn) { $script:TxStateLine = $null; $script:TxStateMute = $false }
                 } catch {
                     $n.Play.Remove('XIAOHU_NATIVE_TEXTURES_AHEAD')
-                    foreach ($txKey in 'XIAOHU_NATIVE_TEXTURES_AHEAD_RPF', 'XIAOHU_NATIVE_ARCHIVES_ASKED') { $n.Play.Remove($txKey) }
+                    foreach ($txKey in 'XIAOHU_NATIVE_TEXTURES_AHEAD_RPF', 'XIAOHU_NATIVE_TEXTURES_AHEAD_PACKED', 'XIAOHU_NATIVE_ARCHIVES_ASKED') { $n.Play.Remove($txKey) }
                 }
             }
         }
@@ -19980,6 +21150,7 @@ $window.Add_Activated({
         elseif ($ui.PageSystem.Visibility -eq 'Visible') {
             if ($null -ne $script:AmdnrState) { Show-Amdnr }
             Show-TexturesAhead
+            Request-TxStateRefresh
         }
         elseif ($ui.PagePlay.Visibility -eq 'Visible') { try { Show-SixtyCard } catch { } }   # (F1 has the same switch.)
     })
@@ -20012,7 +21183,26 @@ $ui.GlanceShaderBtn.Add_Click({ $ui.NavSystem.IsChecked = $true; Show-Page 'Syst
 $ui.GlanceRamBtn.Add_Click({ $ui.NavSystem.IsChecked = $true; Show-Page 'System' })
 $ui.GlanceFpsBtn.Add_Click({ $ui.NavReport.IsChecked = $true; Show-Page 'Report' })
 $ui.PlayPcBadgeBtn.Add_Click({ $ui.NavSystem.IsChecked = $true; Show-Page 'System' })
-$ui.PlayRecPillBtn.Add_Click({ if ($script:Recommended) { Invoke-ModeClicked $script:Recommended } })
+function Invoke-UseRecommended {
+    if (-not $script:Recommended) { return }
+    Invoke-ModeClicked $script:Recommended
+    if ($script:Engine -eq 'native' -and $script:StartVisualPlan -and $script:Recommended -eq $script:StartVisualPlan.Mode) {
+        Save-StartVisMark 'offer'
+        # (Where the preset begins without generated frames the click is no wish for them, whatever the mode's name says.)
+        if ($script:StartVisualPlan.NoFg -and -not $script:ReadOnlyMode) {
+            try {
+                $ini = Read-LauncherIni $script:SettingsDir
+                if ($ini.ContainsKey('fg_on_for')) {
+                    if ("$($ini['fg_on_for'])" -like '*:wish') { $ini.Remove('native_chose_fg') }
+                    $ini.Remove('fg_on_for'); Write-LauncherIni $script:SettingsDir $ini
+                }
+            } catch { }
+        }
+        Update-ModeVisuals
+        if ($script:F1Model) { $script:SetStamp = ''; Update-SettingsUi }
+    }
+}
+$ui.PlayRecPillBtn.Add_Click({ Invoke-UseRecommended })
 $ui.PlayPrepareBtn.Add_Click({ Show-PrepareShadersDialog })
 $ui.PlayReportQuickBtn.Add_Click({ $ui.NavReport.IsChecked = $true; Show-Page 'Report'; Start-Report })
 $ui.SysRefreshBtn.Add_Click({ Start-Readings })
@@ -20029,19 +21219,32 @@ $ui.TxSizeSlider.Add_PreviewKeyDown({
         elseif ($e.Key -eq [Windows.Input.Key]::End) { $s.Value = $s.Maximum; $e.Handled = $true }
     })
 $ui.TxRecBtn.Add_Click({ Set-TexturesAheadRecommended })
+$ui.TxKindCombo.Add_SelectionChanged({
+        if ($script:TxKindSyncing) { return }
+        $selK = $ui.TxKindCombo.SelectedItem
+        if ($selK -and $selK.Tag) { Set-TexturesAheadKind ([string]$selK.Tag -eq 'room') }
+    })
 $ui.TxWorldChk.Add_Click({ if (-not $script:TxWorldSyncing) { Set-TexturesAheadWorld ([bool]$ui.TxWorldChk.IsChecked) } })
 $ui.TxWorldSizeCombo.Add_SelectionChanged({
         if ($script:TxWorldSyncing) { return }
         $selW = $ui.TxWorldSizeCombo.SelectedItem
         if ($selW -and $selW.Tag) { Set-TexturesAheadWorld ([bool]$script:TxWorldOn) ([int]$selW.Tag) }
     })
+$ui.TxPlaceCombo.Add_SelectionChanged({
+        if ($script:PreparedSyncing) { return }
+        $selP = $ui.TxPlaceCombo.SelectedItem
+        if ($selP) { Set-PreparedDrive ([string]$selP.Tag) }
+    })
 $ui.TxStartBtn.Add_Click({ Start-TexturesAhead })
 $ui.TxConfirmYesBtn.Add_Click({ Start-TexturesAhead -Confirmed })
 $ui.TxConfirmNoBtn.Add_Click({ $script:TxConfirmKind = ''; Show-TexturesAhead })
 $ui.TxStopBtn.Add_Click({ Stop-TexturesAhead })
 $ui.TxDeleteBtn.Add_Click({ Invoke-DeleteTexturesAhead })
-$ui.PlayTxBtn.Add_Click({ Open-TexturesAheadCard })
-$ui.PlayTxPauseBtn.Add_Click({ Stop-TexturesAhead })
+$ui.PlayTxBtn.Add_Click({ if ((Get-Command Test-ReadyOn -ErrorAction SilentlyContinue) -and (Test-ReadyOn)) { Open-ReadyCard } else { Open-TexturesAheadCard } })
+$ui.PlayTxPauseBtn.Add_Click({ if (Get-Command Stop-Ready -ErrorAction SilentlyContinue) { Stop-Ready } else { Stop-TexturesAhead } })
+$ui.ReadyStartBtn.Add_Click({ Start-Ready })
+$ui.ReadyPauseBtn.Add_Click({ Stop-Ready })
+$ui.ReadyPartsBtn.Add_Click({ Set-ReadyParts (-not $script:ReadyParts) })
 $ui.TxAskPrepBtn.Add_Click({ Complete-TxPlayAsk 'prepare' })
 $ui.TxAskPlayBtn.Add_Click({ Complete-TxPlayAsk 'play' })
 $ui.TxAskCloseBtn.Add_Click({ Complete-TxPlayAsk 'close' })
@@ -20170,7 +21373,7 @@ $ui.PipeLruCapChk.Add_Click({
         Select-PipelineLruCap $choice
         Save-PipelineLruCap
     })
-$ui.RecUse.Add_Click({ if ($script:Recommended) { Invoke-ModeClicked $script:Recommended } })
+$ui.RecUse.Add_Click({ Invoke-UseRecommended })
 $ui.PlayBtn.Add_Click({ Start-Game })
 $ui.EngineClassic.Add_Checked({ if (-not $script:EngineSyncing) { Set-Engine 'classic' } })
 $ui.EngineNative.Add_Checked({ if (-not $script:EngineSyncing) { Set-Engine 'native' } })
@@ -20457,25 +21660,35 @@ $ui.PlaythroughText.Add_KeyDown({
         if ($e.Key -eq [Windows.Input.Key]::Enter) { $e.Handled = $true; $ui.PlaythroughOkBtn.RaiseEvent((New-Object Windows.RoutedEventArgs([Windows.Controls.Primitives.ButtonBase]::ClickEvent))) }
     })
 $ui.SavesOpenBtn.Add_Click({
-        $p = Get-SavePaths
-        $target = if ($p.SavesDir -and (Test-Path -LiteralPath $p.SavesDir -PathType Container)) { $p.SavesDir }
-            elseif ($p.TitleDir -and (Test-Path -LiteralPath $p.TitleDir -PathType Container)) { $p.TitleDir }
-            elseif ($p.DataDir -and (Test-Path -LiteralPath $p.DataDir -PathType Container)) { $p.DataDir }
+        $p = Get-ActiveSavePaths
+        if ($p.Trouble) { Set-Status $p.Trouble; return }
+        $target = if ($script:NativeScriptReady) { Get-EngineSaveOpenTarget $p }
+            elseif ($p.SavesDir -and [IO.Directory]::Exists((ConvertTo-LongPath $p.SavesDir 300))) { $p.SavesDir }
+            elseif ($p.TitleDir -and [IO.Directory]::Exists((ConvertTo-LongPath $p.TitleDir 300))) { $p.TitleDir }
+            elseif ($p.DataDir -and [IO.Directory]::Exists((ConvertTo-LongPath $p.DataDir 300))) { $p.DataDir }
             else { '' }
         if ($target) {
-            Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$target`"" | Out-Null
+            $arg = if ($target -match '^[A-Za-z]:\\$') { $target } else { "`"$target`"" }
+            Start-Process -FilePath 'explorer.exe' -ArgumentList $arg | Out-Null
             Set-Status "Opened $target"
         } else {
             Set-Status "Save folder does not exist yet: $($p.SavesDir)"
         }
     })
 $ui.BackupsOpenBtn.Add_Click({
-        $p = Get-SavePaths
-        if ($p.BackupsDir -and (Test-Path -LiteralPath $p.BackupsDir -PathType Container)) {
-            Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$($p.BackupsDir)`"" | Out-Null
-            Set-Status "Opened $($p.BackupsDir)"
-        } elseif ($p.TitleDir -and (Test-Path -LiteralPath $p.TitleDir -PathType Container)) {
-            Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$($p.TitleDir)`"" | Out-Null
+        $p = Get-ActiveSavePaths
+        if ($p.Trouble) { Set-Status $p.Trouble; return }
+        $target = if ($script:NativeScriptReady) { Get-EngineSaveOpenTarget $p -Backups }
+            elseif ($p.BackupsDir -and [IO.Directory]::Exists((ConvertTo-LongPath $p.BackupsDir 300))) { $p.BackupsDir }
+            elseif ($p.TitleDir -and [IO.Directory]::Exists((ConvertTo-LongPath $p.TitleDir 300))) { $p.TitleDir }
+            else { '' }
+        if ($target -and $p.BackupsDir -and $target -ieq $p.BackupsDir) {
+            $arg = if ($target -match '^[A-Za-z]:\\$') { $target } else { "`"$target`"" }
+            Start-Process -FilePath 'explorer.exe' -ArgumentList $arg | Out-Null
+            Set-Status "Opened $target"
+        } elseif ($target) {
+            $arg = if ($target -match '^[A-Za-z]:\\$') { $target } else { "`"$target`"" }
+            Start-Process -FilePath 'explorer.exe' -ArgumentList $arg | Out-Null
             Set-Status 'No save backups yet (created automatically on save import). Opened title data folder.'
         } else {
             Set-Status "Backups folder does not exist yet: $($p.BackupsDir)"
@@ -20621,8 +21834,9 @@ $ui.SavesImportZipBtn.Add_Click({
         $dlg = New-Object Microsoft.Win32.OpenFileDialog
         $dlg.Title = 'Select a save .zip archive to import'
         $dlg.Filter = 'Save archives (*.zip)|*.zip|All files (*.*)|*.*'
+        # (An import goes to Classic whichever engine is shown, so it begins at Classic's backups: one picked in Native's folder would not go back there.)
         $p = Get-SavePaths
-        if ($p.BackupsDir -and (Test-Path -LiteralPath $p.BackupsDir -PathType Container)) { $dlg.InitialDirectory = $p.BackupsDir }
+        if (-not $p.Trouble -and $p.BackupsDir -and [IO.Directory]::Exists((ConvertTo-LongPath $p.BackupsDir 300))) { $dlg.InitialDirectory = $p.BackupsDir }
         if ($dlg.ShowDialog($window) -eq $true -and $dlg.FileName) {
             Start-SaveImport $dlg.FileName
         }
@@ -20783,7 +21997,7 @@ $ui.CameraSuiteToggle.Add_Click({
         try {
             Set-CameraSuiteSwitch (Get-SettingsPath) $(if ($wantOn) { '1' } else { '0' })
             # Load mods off would keep it out too. Put on again only where no mod of the player's own comes back with it.
-            if ($wantOn -and -not (Get-LoadModsEnabled (Get-SettingsPath)) -and -not @(Get-ModEntries (Get-ActiveModsContext).SearchFolders | Where-Object { $_.State -eq 'on' }).Count) {
+            if ($wantOn -and -not (Get-LoadModsEnabled (Get-SettingsPath)) -and -not @(Get-ModEntries (Get-ActiveModsContext).SearchFolders | Where-Object { $_.State -eq 'on' }).Count -and -not (Test-NativeModsWait)) {
                 Set-LoadModsEnabled (Get-SettingsPath) $true
             }
             $script:SetStamp = ''
@@ -20864,6 +22078,34 @@ $ui.ModsRefreshBtn.Add_Click({
         Set-ModsActionMessage 'Mod list refreshed.' 'muted'
         Set-Status 'Mod list refreshed.'
     })
+# Native's part of the page. Every change goes through Invoke-NativeModsChange.
+foreach ($b in 'ModsShowNative', 'ModsShowClassic') { $ui[$b].Add_Click({ param($s, $e) $script:ModsLook = [string]$s.Tag; Update-ModsUi }) }
+$ui.ModsNatToggle.Add_Click({ Invoke-SetNativeMods ([bool]$ui.ModsNatToggle.IsChecked) })
+$ui.ModsNatPlainBtn.Add_Click({ Invoke-SetNativeMods $true -Plain })
+$ui.ModsNatOpenBtn.Add_Click({
+        $dir = (Get-NativeModsNow).State.Folder
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { Invoke-NativeModsChange { param($now) [void][IO.Directory]::CreateDirectory($now.State.Folder) } }
+        if (Test-Path -LiteralPath $dir -PathType Container) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$dir`"" | Out-Null; Set-Status "Opened $dir" }
+    })
+$ui.ModsNatAddBtn.Add_Click({
+        if ($script:ReadOnlyMode) { return }
+        # (Said before the dialog; whether it still holds is asked again behind it.)
+        if (Test-ModsGameRunning (Get-NativeModsNow).Place) { Set-NativeModsSaid (Get-NativeModsText 'running' @() (Get-AskLanguage)) 'warn'; return }
+        $dlg = New-Object Microsoft.Win32.OpenFileDialog
+        $dlg.Title = [string]$ui.ModsNatAddBtn.Content
+        $dlg.Filter = '*.dll;*.asi|*.dll;*.asi'
+        $dlg.Multiselect = $true
+        if ($dlg.ShowDialog($window) -eq $true) { Add-NativeMods $dlg.FileNames }
+    })
+$ui.ModsNatFromBtn.Add_Click({ if (-not $script:ReadOnlyMode) { $script:NativeModsAsked = $true; Update-ModsUi } })
+$ui.ModsNatOfferYes.Add_Click({ if ($script:NativeModsOffer) { Add-NativeMods $script:NativeModsOffer.Fits -FromClassic } })
+$ui.ModsNatOfferNo.Add_Click({
+        $any = $script:NativeModsOffer -and $script:NativeModsOffer.Fits.Count
+        Save-NativeModsAnswer 'no'
+        if ($any) { Set-NativeModsSaid (Get-NativeModsText 'offer_later' @([string]$ui.ModsNatFromBtn.Content) (Get-AskLanguage)) }
+        Update-ModsUi
+    })
+$ui.ModsNatRefreshBtn.Add_Click({ Set-NativeModsSaid 'Mod list refreshed.'; Update-ModsUi })
 
 $ui.RepMake.Add_Click({ Start-Report })
 $ui.RepCopy.Add_Click({
@@ -21094,18 +22336,51 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
             $sixtyF1 = @(foreach ($said in '1', '0') { [IO.File]::WriteAllText((Join-Path $sixtyAt 'menu_style.ini'), "fps60 = $said`r`n"); Show-SixtyCard; "$($ui.SixtyOn.IsChecked)" })
             if ($sixtyNew) { [IO.Directory]::Delete($sixtyAt, $true) } else { [IO.File]::Delete((Join-Path $sixtyAt 'menu_style.ini')) }
             $sixtyEngine = $script:Engine; $script:Engine = 'classic'; $script:Readings.GpuName = 'NVIDIA GeForce GTX 1080'; Show-SixtyCard; $sixtyF1 += $ui.SixtyFor.Text
-            $script:Engine = $sixtyEngine; $sixtyFor = @(foreach ($card in 'NVIDIA GeForce RTX 3060', 'NVIDIA GeForce RTX 4070') { $script:Readings.GpuName = $card; Show-SixtyCard; $ui.SixtyFor.Text }); $script:Readings.GpuName = ''; Show-SixtyCard
+            $script:Engine = $sixtyEngine; $sixtyFor = @(foreach ($card in 'NVIDIA GeForce RTX 3060', 'NVIDIA GeForce RTX 4070', 'AMD Radeon RX 7800 XT') { $script:Readings.GpuName = $card; Show-SixtyCard; $ui.SixtyFor.Text });
+            # A Radeon has the button too, and no DLAA; behind a loss with it on it is off, and says so.
+            [IO.File]::WriteAllText((Get-SettingsPath), "$sixtyWas`r`nXIAOHU_FPS60=1`r`n"); $script:Readings.GpuName = 'AMD Radeon RX 7800 XT'; $sixtyLostNew = -not [IO.Directory]::Exists($sixtyAt); [void][IO.Directory]::CreateDirectory($sixtyAt)
+            $sixtyRadeon = @(foreach ($lost in $false, $true) {
+                    if ($lost) { [IO.File]::WriteAllText((Join-Path $sixtyAt $NativeSixtyLostFile), '0') }
+                    & { function Get-ScreenHz { 60 }; Show-SixtyCard }
+                    "$($ui.SixtyOn.IsChecked)/$($ui.SixtyBody.IsEnabled)/$($ui.SixtyFor.Text -clike $(if ($lost) { '60 fps is off:*' } else { 'Beta on Radeon*' }))"
+                })
+            # (So it does while Classic plays in its place because of that loss, and not where the player chose Classic.)
+            $sixtyEngine = $script:Engine, $script:EngineLost; $script:Engine = 'classic'
+            $sixtyRadeon += @(foreach ($lost in $true, $false) { $script:EngineLost = $lost; Show-SixtyCard; "$($ui.SixtyFor.Text -clike '60 fps is off:*')" })
+            $script:Engine, $script:EngineLost = $sixtyEngine
+            # (Two cards in the PC: the one Native draws with counts, on the page and for the row in Settings.)
+            $sixtyTwo = @(foreach ($two in @('AMD Radeon RX 5700 XT', @{ Name = 'NVIDIA GeForce RTX 4070'; MB = [int64]12282 }), @('NVIDIA GeForce RTX 4070', @{ Name = 'AMD Radeon RX 7800 XT'; MB = [int64]16368 }), @('AMD Radeon RX 5700 XT', $null)) {
+                    $script:Readings.GpuName = $two[0]; $script:Readings.NativeCard = $two[1]; Show-SixtyCard
+                    $sixtyRows = (New-F1SettingsModel (Add-NativeOnlyRows (ConvertFrom-F1SchemaJson (Get-SelfTestSchemaFixture))) @() (Read-LocaleCatalog $repo 'en') @{} $two[0] -Engine 'native' -SixtyGpu (Get-SixtyGpu)).ItemsById
+                    "$($ui.SixtyBody.IsEnabled)/$($ui.SixtyFor.Text -clike '60 fps is off:*')/$($sixtyRows.ContainsKey('fps60'))"
+                })
+            $script:Readings.NativeCard = $null
+            & $check (($sixtyTwo -join ' ') -ceq 'True/True/True True/True/True False/False/False') "60 fps goes by the card Native draws with, not by the one This PC shows ($($sixtyTwo -join ' '))"
+            if ($sixtyLostNew) { [IO.Directory]::Delete($sixtyAt, $true) } else { [IO.File]::Delete((Join-Path $sixtyAt $NativeSixtyLostFile)) }
+            # A line that holds the rays on: the page does not say that they go off.
+            [IO.File]::WriteAllText((Get-SettingsPath), "$sixtyWas`r`nXIAOHU_NATIVE_RAY_TRACING=hardware`r`n")
+            $sixtyRays = @(foreach ($card in 'AMD Radeon RX 7800 XT', 'NVIDIA GeForce RTX 3060') { $script:Readings.GpuName = $card; & { function Get-ScreenHz { 60 }; Show-SixtyCard }; $ui.SixtyFor.Text })
+            [IO.File]::WriteAllText((Get-SettingsPath), $sixtyWas)
+            & $check ($sixtyRays[0] -clike 'Beta on Radeon*' -and -not @($sixtyRays -match 'ray tracing').Count) "60 fps on the Play page: where a variable holds ray tracing on, nobody reads that it goes off ($($sixtyRays -join ' '))"
+            & $check (($sixtyRadeon -join ' ') -ceq 'True/True/True False/True/True True False' -and -not (Test-NativeDlaaCard 'AMD Radeon RX 7800 XT')) "60 fps on the Play page: a Radeon has it as a beta, and has it off behind a lost card ($($sixtyRadeon -join ' '))"
+            $script:Readings.GpuName = ''; Show-SixtyCard
             # Beside it the page never promises more pixels than are drawn, and on a slow screen it says what holds the frames.
+            $planWas = $script:StartVisualPlan, $script:IsFreshVisualStart; $script:StartVisualPlan = $null
             $heldWas = $script:RenderScale, $script:Mode, $script:KeptScale, $script:OwnScale; $script:KeptScale = $null; $script:OwnScale = $null; $script:RenderScale = 'high'; $script:Mode = '3'
             $heldSaw = @(foreach ($said in 'XIAOHU_FPS60=0', 'XIAOHU_FPS60=1', "XIAOHU_FPS60=1`r`nVICTORY_MENU_FPS=30", "XIAOHU_FPS60=1`r`nVICTORY_MENU_FRAMEGEN=0") {
                     [IO.File]::WriteAllText((Get-SettingsPath), "$sixtyWas`r`n$said`r`n")
                     & { function Get-ScreenHz { 60 }; Show-SixtyCard; Update-ModeVisuals }
                     "$([regex]::Match($ui.PlaySummary.Text, '\([\d.]+\)').Value)/$($ui.ScaleHeld.Visibility)/$($ui.ModeHint.Visibility)/$(@([regex]::Matches($ui.SixtyFor.Text, '\d+') | ForEach-Object { $_.Value }) -join ',')"
                 })
+            # (A new player's preset without generated frames: nobody is sent to turn off what is off.)
+            [IO.File]::WriteAllText((Get-SettingsPath), "$sixtyWas`r`nXIAOHU_FPS60=1`r`n"); $script:StartVisualPlan = @{ Mode = '3'; NoFg = $true }; $script:IsFreshVisualStart = $true
+            & { function Get-ScreenHz { 60 }; function Read-LauncherIni { @{} }; Show-SixtyCard }; $planSaid = $ui.SixtyFor.Text
+            $script:StartVisualPlan, $script:IsFreshVisualStart = $planWas
             $script:RenderScale, $script:Mode, $script:KeptScale, $script:OwnScale = $heldWas
             [IO.File]::WriteAllText((Get-SettingsPath), $sixtyWas); $script:SetStamp = ''; Update-SettingsUi
+            & $check ($planSaid -clike 'For GeForce RTX 20, 30, 40 and 50.*') "60 fps on the Play page: a start without generated frames is not told to turn them off ($planSaid)"
             & $check (($heldSaw -join ' ') -ceq '(0.75)/Collapsed/Collapsed/20,30,40,50 (0.58)/Visible/Collapsed/60,30,60 (0.58)/Visible/Collapsed/30 (0.58)/Visible/Collapsed/20,30,40,50') "60 fps on the Play page: High is said to be held at 58 %, and a limit under 60 is named ($($heldSaw -join ' '))"
-            & $check ($sixtyFor[0] -clike 'On this card it also turns ray tracing off*' -and $sixtyFor[1] -clike 'For GeForce RTX 20, 30, 40 and 50.*') "60 fps on the Play page: an older card hears that ray tracing goes off ($($sixtyFor -join ' '))"
+            & $check ($sixtyFor[0] -clike 'On this card it also turns ray tracing off*' -and $sixtyFor[1] -clike 'For GeForce RTX 20, 30, 40 and 50.*' -and $sixtyFor[2] -clike 'Beta on Radeon*') "60 fps on the Play page: an older card hears that ray tracing goes off ($($sixtyFor -join ' '))"
             & $check (($sixtyF1 -join ' ') -clike 'True False Not for this card*') "60 fps on the Play page: what F1 kept is shown, and Classic promises it to no other card ($($sixtyF1 -join ' '))"
         } else { & $check $false "60 fps on the Play page: Native's folder of the test is outside of it ($sixtyAt)" }
         # "Full resolution": a line of launcher.ini and no other file; it and "60 fps" shut each other out, and off brings that back.
@@ -21362,10 +22637,11 @@ function Invoke-SelfTest {
         'RenderScaleBox', 'ScaleGrid', 'ScaleMedium', 'ScaleHigh', 'ScaleKept', 'ScaleHeld', 'ModeHint', 'FlipCoverChk', 'PipeLruCapChk', 'PipeLruCapReason',
         'PlaythroughBox', 'PlaythroughCombo', 'PlaythroughNameBtn', 'PlaythroughNewBtn', 'PlaythroughAsk', 'PlaythroughText', 'PlaythroughOkBtn', 'PlaythroughCancelBtn', 'PlaythroughNote',
         'PageSystem', 'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
-        'TexturesCard', 'TxDot', 'TxCap', 'TxPill', 'TxPillText', 'TxTitle', 'TxAbout', 'TxSliderBox', 'TxSizeNow', 'TxRecBtn', 'TxSizeSlider', 'TxMinLbl', 'TxRecMark', 'TxMaxLbl', 'TxCapHint', 'TxWorldBox', 'TxWorldChk', 'TxWorldSizeCombo', 'TxWorldSizeNote', 'TxWorldWarn', 'TxWorldListHint', 'TxChoiceHint', 'TxSpace', 'TxWarnBox', 'TxWarnText', 'TxConfirmBox', 'TxConfirmText', 'TxConfirmYesBtn', 'TxConfirmNoBtn', 'TxProgBox', 'TxProgBar', 'TxProgText', 'TxStartBtn', 'TxStopBtn', 'TxDeleteBtn',
+        'TexturesCard', 'TxDot', 'TxCap', 'TxPill', 'TxPillText', 'TxTitle', 'TxAbout', 'TxSliderBox', 'TxSizeNow', 'TxRecBtn', 'TxSizeSlider', 'TxMinLbl', 'TxRecMark', 'TxMaxLbl', 'TxCapHint', 'TxKindBox', 'TxKindLbl', 'TxKindCombo', 'TxKindHint', 'TxWorldBox', 'TxWorldChk', 'TxWorldSizeCombo', 'TxWorldSizeNote', 'TxWorldWarn', 'TxWorldListHint', 'TxChoiceHint', 'TxSpace', 'TxWarnBox', 'TxWarnText', 'TxConfirmBox', 'TxConfirmText', 'TxConfirmYesBtn', 'TxConfirmNoBtn', 'TxProgBox', 'TxProgBar', 'TxProgText', 'TxStartBtn', 'TxStopBtn', 'TxDeleteBtn',
         'PlayTxBox', 'PlayTxBtn', 'PlayTxRunRow', 'PlayTxRunText', 'PlayTxPauseBtn', 'PlayTxSub', 'PlayTxReady', 'PrebuildTxAskPanel', 'TxAskCap', 'TxAskCloseBtn', 'TxAskTitle', 'TxAskBody', 'TxAskNoAgainChk', 'TxAskPlayBtn', 'TxAskPrepBtn',
-        'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesEnginesBox', 'SavesEnginesText', 'SavesToNativeBtn', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
+        'PageSaves', 'SavesFolderLabel', 'BackupsFolderLabel', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesEnginesBox', 'SavesEnginesText', 'SavesToNativeBtn', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
         'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
+        'ModsWhichBar', 'ModsShowNative', 'ModsShowNativeText', 'ModsShowClassic', 'ModsShowClassicText', 'ModsWhichText', 'ModsClassicPanel', 'ModsNativePanel', 'ModsNatAbout', 'ModsNatState', 'ModsNatToggle', 'ModsNatPlainBtn', 'ModsNatVise', 'ModsNatOffer', 'ModsNatOfferTitle', 'ModsNatOfferText', 'ModsNatOfferYes', 'ModsNatOfferNo', 'ModsNatPath', 'ModsNatOpenBtn', 'ModsNatAddBtn', 'ModsNatFromBtn', 'ModsNatRefreshBtn', 'ModsNatSaid', 'ModsNatCount', 'ModsNatListAbout', 'ModsNatEmpty', 'ModsNatList', 'ModsNatTextures', 'ModsNatKnownBox', 'ModsNatKnownTitle', 'ModsNatKnown', 'ModsNatKnownRules',
         'NavTrophies', 'PageTrophies', 'TrophiesHost', 'PageController', 'PadTitle', 'PadAbout', 'PadUnavailableBox', 'PadUnavailableText', 'PadSectionsHost', 'PadStatus',
         'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'Dlss5Actions', 'Dlss5Pick', 'Dlss5Open', 'LabAmdnr', 'AmdnrNote', 'AmdnrModsWarn', 'AmdnrModsWarnText', 'AmdnrModsOn', 'AmdnrActions', 'AmdnrUse', 'AmdnrPick', 'AmdnrRemove', 'AmdnrOpen', 'D3d12Actions', 'D3d12Get',
         'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn', 'ShaderFolderBox', 'ShaderFolderTitle', 'ShaderFolderText', 'ShaderFolderBtn', 'ShaderFolderUsualBtn', 'CloseOnPlayBox', 'CloseOnPlayChk',
@@ -22099,6 +23375,89 @@ function Invoke-SelfTest {
             $mcOwnCleared = @(Clear-OwnModeConflicts -Mode '2' -SettingsPath $mcSp -LauncherDir $mcDir -GameIni @{})
             $mcOwnText = [IO.File]::ReadAllText($mcSp)
             & $check (($mcOwnCleared -join ',') -eq 'VICTORY_MENU_FRAMEGEN' -and $mcOwnText -notlike '*VICTORY_MENU_FRAMEGEN*' -and $mcOwnText -like '*VICTORY_MENU_DLSS=performance*') 'Clear-OwnModeConflicts removes conflicting launcher-owned mark while keeping unrelated Wish lines'
+            # Legacy kind-specific FG switches: 0 never triggers a false "off" in modes with FG; FSR 4 is "on", not "4x".
+            $nfKindZero = @(Get-ModeConflicts -Mode '1' -Entries @(
+                [pscustomobject]@{ Kind = 'setting'; Name = 'VICTORY_FSR_FRAMEGEN'; Value = '0' },
+                [pscustomobject]@{ Kind = 'setting'; Name = 'VICTORY_MVFG'; Value = '0' },
+                [pscustomobject]@{ Kind = 'setting'; Name = 'VICTORY_VFG_X'; Value = '0' }
+            ) -Engine 'classic' | Where-Object { $_.Row -eq 'frame_generation' })
+            $nfFsr4 = @(Get-ModeConflicts -Mode '2' -Entries @([pscustomobject]@{ Kind = 'setting'; Name = 'VICTORY_FSR_FRAMEGEN'; Value = '4' }) -Engine 'classic' | Where-Object { $_.Row -eq 'frame_generation' })
+            & $check ($nfKindZero.Count -eq 0 -and $nfFsr4.Count -eq 1 -and $nfFsr4[0].Current -ceq 'on') 'legacy kind-specific FG switches never trigger false off in FG-on modes and show FSR 4 as on'
+            # Real click (Invoke-ModeClicked) on Mode 2 and Mode 16 in both Classic and Native: clears FG alone via Apply-ModeValues,
+            # offers reversible Undo (including native_chose_fg), leaves a second click on the same mode untouched, refuses while a game runs,
+            # rolls back cleanly on a read-only file, and never creates a missing Native settings.ini.
+            $nfWasEngine = $script:Engine; $nfWasNatReady = $script:NativeScriptReady
+            $nfNatTitle = Join-Path $mcDir 'data-native\7952987A'
+            [void][IO.Directory]::CreateDirectory($nfNatTitle)
+            $nfNatIni = Join-Path $nfNatTitle 'settings.ini'
+            $nfNatPlace = @{ Trouble = ''; Data = (Join-Path $mcDir 'data-native'); Cache = (Join-Path $mcDir 'cache-native'); Title = $nfNatTitle; ClassicData = (Join-Path $mcDir 'data') }
+            $nfSpSeed = "VICTORY_MENU_RES=1080`r`nVICTORY_MENU_FRAMEGEN=2`r`nVICTORY_FSR_FRAMEGEN=4`r`nVICTORY_MVFG=2`r`nXIAOHU_NATIVE_FRAME_GENERATION=2x`r`nXIAOHU_HDR=1`r`n"
+            $nfIniSeed = "[picture]`r`nresolution = 1920x1080`r`nframe_generation = 2x`r`nglobal_illumination_quality = high`r`n"
+            $nfNatSeed = "[picture]`nframe_generation = 2x`nhdr = on`n"
+            $script:nfClassicRun = @(); $script:nfNatRun = $false; $script:nfTestIni = $mcIni; $script:nfTestNatPlace = $nfNatPlace
+            try {
+                & {
+                    function Get-WindowGameIni { return $script:nfTestIni }
+                    function Read-GameIniRows($Menu, [string]$Repo) { return (Read-GameIniPathRows $script:nfTestIni) }
+                    function Get-NativePlace($Menu, [string]$Repo) { return $script:nfTestNatPlace }
+                    function Get-GameProcesses { return $script:nfClassicRun }
+                    function Get-NativeProcesses([string]$Exe) { return @() }
+                    function Test-NativeGameRunning($Processes) { return $script:nfNatRun }
+                    function Start-ShaderStatusRefresh { }
+                    foreach ($nfCase in @('classic', '2'), @('classic', '16'), @('native', '2'), @('native', '16')) {
+                        $nfEng = $nfCase[0]; $nfMode = $nfCase[1]
+                        if ($nfEng -eq 'native' -and -not $script:NativeScriptReady) { continue }
+                        $script:Engine = $nfEng
+                        [IO.File]::WriteAllText($mcSp, $nfSpSeed, (New-Object Text.UTF8Encoding($false)))
+                        [IO.File]::WriteAllText($mcIni, $nfIniSeed, (New-Object Text.UTF8Encoding($false)))
+                        [IO.File]::WriteAllText($nfNatIni, $nfNatSeed, (New-Object Text.UTF8Encoding($false)))
+                        Write-LauncherIni $mcDir @{ mode = '3'; native_chose_fg = '1' }
+                        $script:GameIniRows = Read-GameIniPathRows $mcIni
+                        Select-Mode '3'
+                        Invoke-ModeClicked $nfMode
+                        $nfSpAfter = [IO.File]::ReadAllText($mcSp); $nfIniAfter = [IO.File]::ReadAllText($mcIni); $nfNatAfter = [IO.File]::ReadAllText($nfNatIni)
+                        $nfLIniAfter = Read-LauncherIni $mcDir
+                        $nfNatOk = if ($script:NativeScriptReady) { $nfNatAfter -like '*frame_generation = default*' -and $nfNatAfter -like '*hdr = on*' } else { $true }
+                        & $check ($nfSpAfter -notlike '*FRAMEGEN*' -and $nfSpAfter -notlike '*MVFG*' -and $nfSpAfter -notlike '*FRAME_GENERATION*' -and $nfSpAfter -like '*VICTORY_MENU_RES=1080*' -and $nfSpAfter -like '*XIAOHU_HDR=1*' -and $nfIniAfter -like '*frame_generation = default*' -and $nfIniAfter -like '*resolution = 1920x1080*' -and $nfIniAfter -like '*global_illumination_quality = high*' -and $nfNatOk -and (-not $nfLIniAfter.ContainsKey('native_chose_fg')) -and $nfLIniAfter['mode_undo_rows'] -ceq 'frame_generation' -and $ui.ModeConflictUndoBtn.Visibility -eq 'Visible') "Invoke-ModeClicked $nfMode ($nfEng) clears FG via Apply-ModeValues and keeps other rows with Undo"
+                        Invoke-ModeUndoValues
+                        $nfNatRestored = if ($script:NativeScriptReady) { [IO.File]::ReadAllText($nfNatIni) -ceq $nfNatSeed } else { $true }
+                        & $check (([IO.File]::ReadAllText($mcSp) -ceq $nfSpSeed) -and ([IO.File]::ReadAllText($mcIni) -ceq $nfIniSeed) -and $nfNatRestored -and (Read-LauncherIni $mcDir)['native_chose_fg'] -ceq '1') "Invoke-ModeUndoValues after Mode $nfMode ($nfEng) restores files and native_chose_fg byte for byte"
+                        # Clicking the same mode again after turning FG back on in F1 leaves all files untouched.
+                        Invoke-ModeClicked $nfMode
+                        $nfNatKept = if ($script:NativeScriptReady) { [IO.File]::ReadAllText($nfNatIni) -ceq $nfNatSeed } else { $true }
+                        & $check (([IO.File]::ReadAllText($mcSp) -ceq $nfSpSeed) -and ([IO.File]::ReadAllText($mcIni) -ceq $nfIniSeed) -and $nfNatKept -and (Read-LauncherIni $mcDir)['native_chose_fg'] -ceq '1') "second Invoke-ModeClicked $nfMode ($nfEng) on the same mode leaves later F1 FG untouched"
+                    }
+                    # Running game: Invoke-ModeClicked refuses to clear FG rather than half-changing files.
+                    $script:Engine = 'classic'
+                    [IO.File]::WriteAllText($mcSp, $nfSpSeed, (New-Object Text.UTF8Encoding($false)))
+                    [IO.File]::WriteAllText($mcIni, $nfIniSeed, (New-Object Text.UTF8Encoding($false)))
+                    [IO.File]::WriteAllText($nfNatIni, $nfNatSeed, (New-Object Text.UTF8Encoding($false)))
+                    Write-LauncherIni $mcDir @{ mode = '3'; native_chose_fg = '1' }
+                    $script:GameIniRows = Read-GameIniPathRows $mcIni
+                    Select-Mode '3'; $script:nfClassicRun = @('fake')
+                    Invoke-ModeClicked '2'
+                    $script:nfClassicRun = @()
+                    & $check (([IO.File]::ReadAllText($mcSp) -ceq $nfSpSeed) -and ([IO.File]::ReadAllText($mcIni) -ceq $nfIniSeed) -and ([IO.File]::ReadAllText($nfNatIni) -ceq $nfNatSeed) -and (Read-LauncherIni $mcDir)['native_chose_fg'] -ceq '1') 'Invoke-ModeClicked leaves FG files untouched while Classic is running'
+                    if ($script:NativeScriptReady) {
+                        $script:Engine = 'native'; Select-Mode '3'; $script:nfNatRun = $true
+                        Invoke-ModeClicked '16'
+                        $script:nfNatRun = $false
+                        & $check (([IO.File]::ReadAllText($mcSp) -ceq $nfSpSeed) -and ([IO.File]::ReadAllText($mcIni) -ceq $nfIniSeed) -and ([IO.File]::ReadAllText($nfNatIni) -ceq $nfNatSeed) -and (Read-LauncherIni $mcDir)['native_chose_fg'] -ceq '1') 'Invoke-ModeClicked leaves FG files untouched while Native is running'
+                        # Read-only Native settings.ini: Apply-ModeValues rolls back earlier file changes cleanly.
+                        Select-Mode '3'
+                        [IO.File]::SetAttributes($nfNatIni, 'ReadOnly')
+                        try { Invoke-ModeClicked '2' } finally { [IO.File]::SetAttributes($nfNatIni, 'Normal') }
+                        & $check (([IO.File]::ReadAllText($mcSp) -ceq $nfSpSeed) -and ([IO.File]::ReadAllText($mcIni) -ceq $nfIniSeed) -and ([IO.File]::ReadAllText($nfNatIni) -ceq $nfNatSeed)) 'Invoke-ModeClicked rolls back all files when a target file is read-only'
+                        # Missing Native settings.ini is never created.
+                        [IO.File]::Delete($nfNatIni); Select-Mode '3'
+                        Invoke-ModeClicked '2'
+                        & $check (-not [IO.File]::Exists($nfNatIni)) 'Invoke-ModeClicked never creates a missing Native settings.ini'
+                    }
+                }
+            } finally {
+                $script:Engine = $nfWasEngine; $script:NativeScriptReady = $nfWasNatReady
+                Remove-Variable nfClassicRun, nfNatRun, nfTestIni, nfTestNatPlace -Scope Script -ErrorAction SilentlyContinue
+            }
         } finally {
             $script:SettingsDir = $mcWasDir; $script:GameIniRows = $mcWasIni; $script:ModeChangedInSession = $mcWasSession; Select-Mode $mcWasMode
             if (Test-Path -LiteralPath $mcDir) { Remove-Item -LiteralPath $mcDir -Recurse -Force -ErrorAction SilentlyContinue }
@@ -22248,7 +23607,7 @@ function Invoke-SelfTest {
         & $check ($v -and $v -ne 'reading...') ("{0,-24} {1}{2}" -f $r.Label, $v, $(if ($s) { "  ($s)" }))
     }
     & $check ($ui.VersionText.Text -and $ui.VersionText.Text -ne 'reading version...') "version: $($ui.VersionText.Text)"
-    $wantRec = if ($script:Engine -eq 'native' -and $script:IsFreshVisualStart -and $script:StartVisualPlan -and $env:XIAOHU_AUTO_PROFILE -ne '1') { $script:StartVisualPlan.Mode } else { Get-RecommendedMode $script:Readings.RamMB $script:Readings.GpuName $script:Readings.CardMB $script:Readings.PhysicalCores }
+    $wantRec = if ($script:Engine -eq 'native' -and $script:StartVisualPlan -and $env:XIAOHU_AUTO_PROFILE -ne '1') { $script:StartVisualPlan.Mode } else { Get-RecommendedMode $script:Readings.RamMB $script:Readings.GpuName $script:Readings.CardMB $script:Readings.PhysicalCores }
     & $check ($script:Recommended -eq $wantRec -and $ui.RecTitle.Text -ne 'Reading this PC...') "recommended: $($ui.RecTitle.Text) -- $($ui.RecWhy.Text)"
     & $check ($ModeIds -contains $script:Mode -and $ui["Mode$($script:Mode)"].IsChecked) "mode card selected: $($script:Mode)"
     & $check ($null -ne $script:ShaderStatus -and $ui.ShaderTitle.Text -ne 'Checking shader cache...') "shader cache status: $($ui.ShaderPillText.Text) -- $($ui.ShaderTitle.Text)"
@@ -22791,7 +24150,7 @@ finally {
     # is let in: it would meet the setup that is still ending.)
     try {
         if ($script:Nat -and $script:Nat.Phase -eq 'setup') { Stop-NativeSetup $script:Nat }
-        elseif ($script:Nat -and $script:NativeGiveUp) { Stop-NativeTree $script:Nat.Proc; Stop-NativeLeft $script:Nat.Exe $script:Nat.Started }
+        elseif ($script:Nat -and $script:NativeGiveUp) { Stop-NativeGivenUp $script:Nat }
     } catch { }
     if (Get-Command Exit-LauncherSingleInstance -ErrorAction SilentlyContinue) {
         Exit-LauncherSingleInstance $script:LauncherInstanceLease

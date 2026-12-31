@@ -105,7 +105,7 @@ pub fn rtx_generation(name: &str) -> Option<(u32, bool)> {
 }
 
 /// A card name's ASCII letters (upper case) and digits, anything else a space.
-fn letters_and_digits(name: &str) -> String {
+pub(super) fn letters_and_digits(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { ' ' }).collect()
 }
 

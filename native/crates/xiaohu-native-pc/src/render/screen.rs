@@ -776,8 +776,17 @@ impl State {
         let intels = self.intels();
         // (Nor for every time the card's memory is full: that would have the card drained and the buffers made anew twice, for no memory at all.)
         let aside = super::guard::stands_aside() && generate::is_made();
-        let wanted = !through && !intels && !super::present_hook::hold_back_fg() && needs_front(self.front.is_some(), &generate::stands(), aside);
+        let needs = !through && !intels && !super::present_hook::hold_back_fg() && needs_front(self.front.is_some(), &generate::stands(), aside);
+        // (A mod that draws into the window's buffers goes on with the queue it has found. On another it would write into one that is shown, and the card is lost.)
+        // (Whatever was shown before counts, too: Streamline's buffers and Intel's go first, and then there are none here for a moment.)
+        let has = self.front.is_some() || self.shown > 0 || self.chain.as_ref().is_some_and(|c| c.intel.is_none());
+        let stays = !through && !intels && has && super::present_hook::keeps_queue();
+        super::present_hook::stay_out(stays && self.front.is_none());
+        let wanted = if stays { self.front.is_some() } else { needs };
         if wanted == self.front.is_some() && self.chain.as_ref().is_none_or(|c| c.intel.is_some() == intels) {
+            if stays {
+                reflex::generates(needs && wanted);
+            }
             return Ok(());
         }
         self.catch_up()?;

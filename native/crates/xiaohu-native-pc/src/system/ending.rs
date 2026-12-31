@@ -154,6 +154,10 @@ fn crashed(at: usize) {
     } else {
         within(Duration::from_secs(4), move || {
             tracing::error!("{}", ends_here(at, super::base()));
+            // (A mod's own code, or an end the game itself gives a reason for: the title's compute beside its draws is not why, and stays as it was chosen.)
+            if KNOWN_ENDS.iter().any(|stop| stop.0 == at.wrapping_sub(super::base())) || crate::mods::is_in_one(&xiaohu_native_loader::locate(at)) {
+                crate::engine::threads_async::has_no_part_in_it();
+            }
             // (Whole, for a player may send this log alone, or an empty `crashes.log` with it.)
             if let Some(report) = xiaohu_native_loader::last_report() {
                 if let Some(why) = &report.unwritten {
@@ -433,7 +437,7 @@ fn cleans_up() {
     crate::render::note_drawn_lately();
     crate::render::drawn_is_written(Duration::from_millis(1500), false);
     // (Last, for nobody misses it.)
-    super::reads::ends(Duration::from_millis(500));
+    super::reads::ends(Duration::from_millis(1500));
     super::asked_archives::ends(Duration::from_millis(500));
     super::archives::ends(Duration::from_millis(500));
 }
@@ -454,6 +458,7 @@ fn over(code: u32) -> ! {
     }
     crate::mods::ended(code);
     crate::safe_start::ended(code);
+    crate::engine::threads_async::ended(code);
     // (The game may have drawn on while its saves were waited for.)
     crate::render::drawn_is_written(Duration::from_millis(800), true);
     crate::render::record_flush();

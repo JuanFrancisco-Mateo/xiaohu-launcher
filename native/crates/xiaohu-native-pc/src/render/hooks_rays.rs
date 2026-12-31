@@ -33,6 +33,13 @@ pub(super) mod place {
     pub(crate) const ROOM: usize = 0x325_E7E1;
     pub(crate) const ROOM_SMALL: [u8; 5] = [0xB8, 0x00, 0x00, 0xA0, 0x0F];
     pub(crate) const ROOM_LARGE: [u8; 5] = [0xB8, 0x00, 0x00, 0x40, 0x1F];
+    /// How many structures of files may be new in a frame: 256, and twice as many while a place loads (`shl eax, 8`, `add eax, 256`, with `eax` 0 or 1).
+    /// Each is built at its full size and made smaller some frames later, so what is new at once decides how much memory they take at the most.
+    pub(crate) const FILES_NEW_FIT: usize = 0x16E_F80F;
+    pub(crate) const FILES_NEW_FIT_MANY: [u8; 8] = [0xC1, 0xE0, 0x08, 0x05, 0x00, 0x01, 0x00, 0x00];
+    /// 32 with the smaller console's settings, 64 with the larger one's, and twice as many while a place loads.
+    pub(crate) const FILES_NEW_FIT_SMALL: [u8; 8] = [0xC1, 0xE0, 0x05, 0x05, 0x20, 0x00, 0x00, 0x00];
+    pub(crate) const FILES_NEW_FIT_LARGE: [u8; 8] = [0xC1, 0xE0, 0x06, 0x05, 0x40, 0x00, 0x00, 0x00];
     /// Of this frame: how many there are (16 bits), how many structures of files are new and how many may be, and the bytes of the engine's own.
     pub(crate) const MATERIALS_USED: usize = 0x840_D918;
     pub(crate) const FILES_NEW: usize = 0x840_D8E8;
@@ -390,6 +397,29 @@ unsafe fn patch_room_at(least_at: usize, small_at: usize) -> Result<(), String> 
     }
 }
 
+/// `XIAOHU_NATIVE_RAY_NEW_FILES_CAP=1` caps new file ray structures per frame to 32/64 (Series S) or 64/128 (Series X) instead of 256/512 (OFF by default).
+/// Per-frame cap on new file ray structures (Avngr001, GPL-3.0-or-later).
+fn cap_new_files() -> bool {
+    xiaohu_native_core::switch::on("XIAOHU_NATIVE_RAY_NEW_FILES_CAP")
+}
+
+/// Fewer structures of files may be new in a frame ([`place::FILES_NEW_FIT`]). Where a mod changed that already, its number stays.
+///
+/// # Safety
+/// `at`: eight bytes of code nobody runs meanwhile.
+unsafe fn fewer_new_files(at: usize, small: bool) -> bool {
+    let (code, most) = if small { (&place::FILES_NEW_FIT_SMALL, 32) } else { (&place::FILES_NEW_FIT_LARGE, 64) };
+    // SAFETY: the caller's.
+    match unsafe { xiaohu_native_loader::patch(at, &place::FILES_NEW_FIT_MANY, code) } {
+        Ok(()) => tracing::info!("PC renderer: at most {most} structures of files are new in a frame, {} while a place loads (XIAOHU_NATIVE_RAY_NEW_FILES_CAP=1)", 2 * most),
+        Err(e) => {
+            tracing::warn!("how many structures of files may be new in a frame: {e}: a mod changed it, and its number stays");
+            return false;
+        }
+    }
+    true
+}
+
 /// What is changed besides whole functions: the import, the one copy, and the one request for memory.
 ///
 /// # Safety
@@ -406,6 +436,10 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         if budget_500mb() {
             patch_room_at(base + place::ROOM_LEAST, base + place::ROOM)?;
             tracing::info!("PC renderer: ray-structure budget raised from 250 to 500 MiB (XIAOHU_NATIVE_RT_BUDGET_500MB=1)");
+        }
+        if cap_new_files() {
+            let small = std::env::var("XIAOHU_NATIVE_CONSOLE").is_ok_and(|which| which.trim().eq_ignore_ascii_case("series-s"));
+            fewer_new_files(base + place::FILES_NEW_FIT, small);
         }
         if super::super::rays::new_ones_wait() {
             match xiaohu_native_loader::call_site(base + place::COMES_WITH, &place::COMES_WITH_CALL, comes_with as *const () as usize) {
@@ -444,5 +478,34 @@ mod tests {
         // Second call must reject mismatched bytes.
         let err = unsafe { super::patch_room_at(least.as_mut_ptr() as usize, small.as_mut_ptr() as usize) }.unwrap_err();
         assert!(err.contains("how much memory structures may take"), "{err}");
+    }
+
+    fn new_files(mut code: [u8; 8], small: bool) -> (bool, [u8; 8]) {
+        // SAFETY: bytes of the test's own, which are no code to anybody.
+        let changed = unsafe { super::fewer_new_files(code.as_mut_ptr() as usize, small) };
+        (changed, code)
+    }
+
+    #[test]
+    fn ray_new_files_cap_defaults_off() {
+        if std::env::var_os("XIAOHU_NATIVE_RAY_NEW_FILES_CAP").is_none() {
+            assert!(!super::cap_new_files());
+        }
+    }
+
+    #[test]
+    fn each_console_has_its_number_of_new_structures_of_files() {
+        let fit = |small| {
+            let (changed, code) = new_files(super::place::FILES_NEW_FIT_MANY, small);
+            assert!(changed && code[..2] == [0xC1, 0xE0] && code[3] == 0x05);
+            [0u32, 1].map(|loads| (loads << code[2]) + u32::from_le_bytes(code[4..].try_into().unwrap()))
+        };
+        assert_eq!([true, false].map(fit), [[32, 64], [64, 128]]);
+    }
+
+    #[test]
+    fn a_number_of_new_structures_somebody_else_changed_stays() {
+        let theirs = [0xC1, 0xE0, 0x07, 0x05, 0x80, 0x00, 0x00, 0x00];
+        assert_eq!(new_files(theirs, true), (false, theirs));
     }
 }

@@ -19,7 +19,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -77,9 +77,20 @@ struct Head {
 
 impl Head {
     fn of(bytes: &[u8]) -> Option<Head> {
-        let begins = bytes.get(..HEAD)?;
-        if begins[..4] != LETTERS || begins[0x2D] & 1 == 0 || !matches!(begins[0x2C], 1 | 2 | 4) {
-            return None;
+        Self::read(bytes).ok()
+    }
+
+    /// `Err`: why it is none.
+    fn read(bytes: &[u8]) -> Result<Head, &'static str> {
+        let begins = bytes.get(..HEAD).ok_or("the read ends within its head")?;
+        if begins[..4] != LETTERS {
+            return Err("other letters");
+        }
+        if begins[0x2D] & 1 == 0 {
+            return Err("it has no table of kinds");
+        }
+        if !matches!(begins[0x2C], 1 | 2 | 4) {
+            return Err("its cells have another length");
         }
         let number = |at: usize| word(begins, at) as usize;
         let before = HEAD + (8 * half(begins, 0x1A)).next_multiple_of(16) + number(0x1C);
@@ -97,8 +108,16 @@ impl Head {
             && head.second <= head.kinds
             && head.table + head.kinds * KIND <= head.first
             && head.entries * head.cell <= head.bytes;
-        fits.then_some(head)
+        fits.then_some(head).ok_or("its numbers do not fit each other")
     }
+}
+
+/// The numbers of a head that say how the list is laid out. (They are never locked; and nothing of what is behind them is said.)
+fn in_words(begins: &[u8]) -> String {
+    let Some(begins) = begins.get(..HEAD) else { return "too short".into() };
+    let words: Vec<_> = [4, 8, 0x1C, 0x24].iter().map(|&at| format!("{:#x}={}", at, word(begins, at))).collect();
+    let halves: Vec<_> = [0x18, 0x1A, 0x20, 0x22, 0x28, 0x2A, 0x2E].iter().map(|&at| format!("{:#x}={}", at, half(begins, at))).collect();
+    format!("{} {} cell {} flags {:#04x}", words.join(" "), halves.join(" "), begins[0x2C], begins[0x2D])
 }
 
 /// The kinds of rows that are looked at, by the engine's own numbers for them, and how many bytes one has at the least: where a resource lies, where a file lies, the pieces of either,
@@ -108,6 +127,10 @@ const RESOURCE: usize = 0;
 const PLAIN: usize = 1;
 const PIECES: usize = 2;
 const LOCKED: usize = 3;
+
+/// A kind the engine asks for too when it wants to know how large something is (`engine/title_ends/unlisted_size.rs`), and what is in its rows besides that nobody knows. Not read
+/// yet: only told of.
+const THIRD: u64 = 0x4EAA_16DD_8299_95BC;
 
 /// What a plain file has in the place of a resource's type.
 pub(super) const NO_TYPE: u8 = 0xFF;
@@ -140,6 +163,8 @@ pub(super) struct Thing {
     pub(super) objects: u32,
     /// The engine's number for what it is ([`NO_TYPE`]: a plain file).
     pub(super) kind: u8,
+    /// Its rank in the list that comes with the program, 255 the best ([`super::asked_archives`]; 0: it does not stand there). More than that: the player's game asked for a part of it.
+    pub(super) given: u16,
 }
 
 impl<'a> Table<'a> {
@@ -163,9 +188,56 @@ impl<'a> Table<'a> {
         });
         // (While it is locked these numbers are not there.)
         if rows[RESOURCE].is_none() && rows[PLAIN].is_none() {
-            return Err("it is locked still");
+            let known = rows[PIECES].is_some() || (0..head.kinds).any(|i| long(bytes, head.table + i * KIND) == THIRD);
+            return Err(if known { "it is open, and has neither of the two kinds of rows that say where something lies" } else { "it is locked still" });
         }
         Ok(Table { bytes, head, rows })
+    }
+
+    /// All kinds of rows it has, by the engine's numbers: how many rows, and how long one is.
+    fn kinds(&self) -> String {
+        let one = |i| {
+            let at = self.head.table + i * KIND;
+            format!("{:#x} {} of {}", long(self.bytes, at), word(self.bytes, at + 8), half(self.bytes, at + 16))
+        };
+        (0..self.head.kinds.min(16)).map(one).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The numbers in the rows an entry has of kinds that are not read here.
+    fn others(&self, entry: usize) -> String {
+        let (head, own) = (&self.head, self.head.kinds - self.head.second);
+        let cells = (head.table + head.kinds * KIND).next_multiple_of(head.cell);
+        let first = (cells + head.cell * head.entries * own).next_multiple_of(8);
+        let one = |i: usize| {
+            let at = head.table + i * KIND;
+            let number = long(self.bytes, at);
+            if KINDS.iter().any(|(known, _)| *known == number) {
+                return None;
+            }
+            let cell = self.bytes.get(cells + head.cell * (entry * own + i)..)?.get(..head.cell)?;
+            if cell.iter().all(|&byte| byte == 0xFF) {
+                return None;
+            }
+            let (row, long) = (cell.iter().rev().fold(0usize, |number, &byte| number << 8 | usize::from(byte)), half(self.bytes, at + 16));
+            let says = self.bytes.get(first + word(self.bytes, at + 12) as usize + row * long..)?.get(..long.min(32))?;
+            Some(format!("{number:#x}: {:x?}", says.chunks_exact(4).map(|one| word(one, 0)).collect::<Vec<_>>()))
+        };
+        (0..own).filter_map(one).collect::<Vec<_>>().join("; ")
+    }
+
+    /// Where in the file something lies that may be another archive: a plain file without pieces that is long enough for a head.
+    fn inner(&self, base: u64, end: u64) -> Vec<u64> {
+        const UNIT: u64 = 16;
+        const BITS: u64 = (1 << 40) - 1;
+        let one = |entry| {
+            if self.row(PIECES, entry).ok()?.is_some() || self.row(LOCKED, entry).ok()?.is_some() {
+                return None;
+            }
+            let says = &self.bytes[self.row(PLAIN, entry).ok()??..];
+            let (place, stored) = ((long(says, 0) & BITS) * UNIT, (long(says, 8) & BITS) * UNIT);
+            (stored >= HEAD as u64).then(|| base.checked_add(place)).flatten().filter(|at| at.checked_add(stored).is_some_and(|ends| ends <= end))
+        };
+        (0..self.head.entries).filter_map(one).collect()
     }
 
     /// Where the row of this kind begins that an entry has, if it has one.
@@ -233,20 +305,26 @@ impl<'a> Table<'a> {
         if count == 0 {
             return Ok(None);
         }
-        Ok(Some(Thing { place: base + place + before, first: first as u32, count: count as u32, objects, kind }))
+        Ok(Some(Thing { place: base + place + before, first: first as u32, count: count as u32, objects, kind, given: 0 }))
     }
 
     /// All of them. What does not add up is left out; if that is more than one in a hundred, nothing of it is believed.
     fn things(&self, base: u64, end: u64) -> Result<(Vec<Thing>, Vec<Piece>), String> {
-        let (mut things, mut pieces, mut odd, mut why) = (Vec::new(), Vec::new(), 0, "");
+        let (mut things, mut pieces, mut odd) = (Vec::new(), Vec::new(), 0);
+        // By why: how many, and the first of them.
+        let mut whys: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
         for entry in 0..self.head.entries {
             match self.thing(entry, base, end, &mut pieces) {
                 Ok(thing) => things.extend(thing),
-                Err(wrong) => (odd, why) = (odd + 1, wrong),
+                Err(why) => {
+                    odd += 1;
+                    whys.entry(why).or_insert((0, entry)).0 += 1;
+                }
             }
         }
         if odd * 100 > self.head.entries {
-            return Err(format!("{odd} of its {} entries do not add up, the last one because {why}", self.head.entries));
+            let whys: Vec<_> = whys.iter().map(|(why, &(n, first))| format!("{n} because {why} (entry {first} has beside that: {})", self.others(first))).collect();
+            return Err(format!("{odd} of its {} entries do not add up: {}; its kinds of rows: {}", self.head.entries, whys.join("; "), self.kinds()));
         }
         Ok((things, pieces))
     }
@@ -309,6 +387,14 @@ fn copy(from: usize, out: &mut [u8]) -> bool {
     let mut n = 0;
     // SAFETY: Windows copies what can be read, and says how much that was; the room is ours.
     unsafe { ReadProcessMemory(GetCurrentProcess(), from as *const _, out.as_mut_ptr().cast(), out.len(), &mut n) != 0 && n == out.len() }
+}
+
+/// What a list says.
+struct Found {
+    things: Vec<Thing>,
+    pieces: Vec<Piece>,
+    /// Where other archives may lie in this one.
+    inner: Vec<u64>,
 }
 
 /// A list the game has read.
@@ -380,18 +466,24 @@ impl Seen {
         None
     }
 
-    /// What is in it. `words`: where the words lay in memory that the game asked with last, of this file.
-    fn things(&self, words: Option<usize>) -> Result<(Vec<Thing>, Vec<Piece>), String> {
+    /// What is in it. `words`: where words lay in memory that the game asked with for something behind the beginning of this archive, the nearest first.
+    fn things(&self, words: &[usize]) -> Result<Found, String> {
+        let of = |all: &[u8]| {
+            let table = Table::of(all, self.head)?;
+            let (things, pieces) = table.things(self.base, self.file.bytes)?;
+            Ok::<Found, String>(Found { things, pieces, inner: table.inner(self.base, self.file.bytes) })
+        };
         let there = self.there();
         let first = match &there {
-            Ok(all) => Table::of(all, self.head).map_err(str::to_owned).and_then(|table| table.things(self.base, self.file.bytes)),
+            Ok(all) => of(all),
             Err(why) => Err((*why).to_owned()),
         };
         first.or_else(|why| {
-            let Some(all) = words.and_then(|words| self.round(words)) else {
-                return Err(format!("{why}{}", if words.is_some() { ", nor is it round the pieces the game has asked for" } else { "" }));
+            let Some(all) = words.iter().find_map(|&words| self.round(words)) else {
+                let round = if words.is_empty() { ", and nothing was asked for behind its beginning".to_owned() } else { format!(", nor is it round the words of {} things asked for", words.len()) };
+                return Err(format!("{why}{round}"));
             };
-            Table::of(&all, self.head)?.things(self.base, self.file.bytes)
+            of(&all)
         })
     }
 }
@@ -405,6 +497,48 @@ struct Asked {
     bytes: u32,
 }
 
+/// What came by, so that the log can say why a list is not there.
+struct Notes {
+    /// Reads out of archives that are not packed, and their bytes.
+    plain: [AtomicU64; 2],
+    /// Lists that began in one of them; how many of these not at its beginning.
+    begun: AtomicU64,
+    within: AtomicU64,
+    /// What began with a list's letters and was none; and the first of them in words.
+    turned: AtomicU64,
+    first: Mutex<Vec<String>>,
+}
+
+impl Notes {
+    const fn new() -> Notes {
+        Notes { plain: [const { AtomicU64::new(0) }; 2], begun: AtomicU64::new(0), within: AtomicU64::new(0), turned: AtomicU64::new(0), first: Mutex::new(Vec::new()) }
+    }
+
+    fn turns(&self, file: &File, at: u64, begins: &[u8], why: &str) {
+        const TOLD: usize = 12;
+        self.turned.fetch_add(1, Relaxed);
+        let mut first = lock(&self.first);
+        if first.len() < TOLD {
+            first.push(format!("{} at {at:#x}: {why} ({})", file.name, in_words(begins)));
+        }
+    }
+
+    fn line(&self) -> String {
+        let n = |of: &AtomicU64| of.load(Relaxed);
+        let first = lock(&self.first);
+        format!(
+            "archives: {} plain reads out of them so far, {:.1} MiB; {} lists began there, {} of these not at a read's beginning; {} began like one and are none{}{}",
+            n(&self.plain[0]),
+            n(&self.plain[1]) as f64 / 1048576.0,
+            n(&self.begun),
+            n(&self.within),
+            n(&self.turned),
+            if first.is_empty() { "" } else { ": " },
+            first.join(" | ")
+        )
+    }
+}
+
 /// What the game's threads leave here.
 struct Watch {
     on: AtomicBool,
@@ -413,9 +547,10 @@ struct Watch {
     ended: (Mutex<bool>, Condvar),
     /// By their files (by where those are in memory) and where they begin there.
     seen: Mutex<BTreeMap<(usize, u64), Seen>>,
-    /// Of each file, where the words lay in memory that the game asked with last.
-    words: Mutex<BTreeMap<usize, usize>>,
+    /// Of each file and each place in it that was asked for, where the words lay in memory that the game asked with. (Archives lie in archives: the words of one say nothing of another.)
+    words: Mutex<BTreeMap<(usize, u64), usize>>,
     asked: Mutex<Vec<Asked>>,
+    notes: Notes,
 }
 
 static WATCH: Watch = Watch::new();
@@ -442,6 +577,7 @@ impl Watch {
             seen: Mutex::new(BTreeMap::new()),
             words: Mutex::new(BTreeMap::new()),
             asked: Mutex::new(Vec::new()),
+            notes: Notes::new(),
         }
     }
 
@@ -454,11 +590,29 @@ impl Watch {
             return;
         }
         let number = number_of(file);
+        self.notes.plain[0].fetch_add(1, Relaxed);
+        self.notes.plain[1].fetch_add(bytes.len() as u64, Relaxed);
+        // (One read may bring several archives that lie in another one, and whatever is before them. All of it is looked through before the lock is taken: other threads that read wait for that.)
+        let begin: Vec<usize> = memchr::memmem::find_iter(bytes, &LETTERS).collect();
         let mut seen = lock(&self.seen);
-        if let Some(head) = Head::of(bytes).filter(|head| at + head.bytes as u64 <= file.bytes) {
-            let mut begins = [0; HEAD];
-            begins.copy_from_slice(&bytes[..HEAD]);
-            seen.insert((number, at), Seen { file, base: at, head, begins, parts: Vec::new(), tries: 0, due: Instant::now() + WAITS[0] });
+        for from in begin {
+            let (base, begins) = (at + from as u64, &bytes[from..]);
+            if base % 16 != 0 {
+                continue;
+            }
+            let head = Head::read(begins).and_then(|head| if base + head.bytes as u64 <= file.bytes { Ok(head) } else { Err("it is longer than its file") });
+            let head = match head {
+                Ok(head) => head,
+                Err(why) => {
+                    self.notes.turns(file, base, begins, why);
+                    continue;
+                }
+            };
+            self.notes.begun.fetch_add(1, Relaxed);
+            self.notes.within.fetch_add(u64::from(from != 0), Relaxed);
+            let parts = if from == 0 { Vec::new() } else { vec![[0, begins.len().min(head.bytes), read.to + from]] };
+            let begins = std::array::from_fn(|i| begins[i]);
+            seen.insert((number, base), Seen { file, base, head, begins, parts, tries: 0, due: Instant::now() + WAITS[0] });
         }
         let Some((&(its, base), list)) = seen.range_mut(..=(number, at)).next_back() else { return };
         let from = (at - base.min(at)) as usize;
@@ -478,7 +632,10 @@ impl Watch {
         if words.len() > 1
             && let Ok(mut all) = self.words.try_lock()
         {
-            all.insert(number_of(file), words.as_ptr().addr());
+            let key = (number_of(file), at);
+            if all.len() < MOST || all.contains_key(&key) {
+                all.insert(key, words.as_ptr().addr());
+            }
         }
         for &one in words {
             let piece = Piece::of(one, kind);
@@ -511,6 +668,11 @@ impl Watch {
         lock(&self.seen).entry((number_of(list.file), list.base)).or_insert(list);
         true
     }
+}
+
+/// Whether anybody looks for the archives' lists in what is read (`XIAOHU_NATIVE_ARCHIVES_LIST=1`).
+pub(super) fn is_on() -> bool {
+    WATCH.on.load(Relaxed)
 }
 
 /// The threads that read have brought these bytes: perhaps a list, or a part of one.
@@ -624,7 +786,7 @@ fn list_of(record: &[u8]) -> Option<List> {
     }
     let things: Vec<Thing> = record[from..behind]
         .chunks_exact(THING)
-        .map(|one| Thing { place: long(one, 0), first: word(one, 8), count: word(one, 12), objects: word(one, 16), kind: word(one, 20) as u8 })
+        .map(|one| Thing { place: long(one, 0), first: word(one, 8), count: word(one, 12), objects: word(one, 16), kind: word(one, 20) as u8, given: 0 })
         .collect();
     let within = |thing: &Thing| thing.first as usize + thing.count as usize <= pieces;
     if !things.iter().all(within) {
@@ -782,6 +944,9 @@ struct Hand {
     /// By the engine's number for what it is: how often, and unpacked bytes.
     kinds: BTreeMap<u8, [u64; 2]>,
     said: Instant,
+    /// When the log heard last what came by, and how many lists it was told of that are not to be had yet.
+    noted: Instant,
+    waits: usize,
     /// Nothing was written down since the log was told.
     told: bool,
     vain: usize,
@@ -790,18 +955,26 @@ struct Hand {
 impl Hand {
     fn new(folder: &Path) -> io::Result<Hand> {
         let to = Lists::open(folder)?;
-        Ok(Hand { to, sums: Sums::default(), there: BTreeMap::new(), asked: [0; 3], kinds: BTreeMap::new(), said: Instant::now(), told: true, vain: 0 })
+        Ok(Hand { to, sums: Sums::default(), there: BTreeMap::new(), asked: [0; 3], kinds: BTreeMap::new(), said: Instant::now(), noted: Instant::now(), waits: 0, told: true, vain: 0 })
     }
 
     fn turn(&mut self, watch: &Watch) {
         /// So often the log hears what was asked for.
         const SAYS: Duration = Duration::from_secs(60);
+        /// And so often what came by.
+        const NOTES: Duration = Duration::from_secs(30);
         let before = self.asked;
         let new = std::mem::take(&mut *lock(&watch.asked));
         new.iter().for_each(|one| self.holds(one));
         if self.asked != before && self.said.elapsed() >= SAYS {
             self.said = Instant::now();
             tracing::info!("{}", self.line());
+        }
+        if self.noted.elapsed() >= NOTES {
+            self.noted = Instant::now();
+            // (The threads that read are not to wait for the log.)
+            let wait = lock(&watch.seen).len();
+            tracing::info!("{}; {wait} lists wait to be looked at again", watch.notes.line());
         }
         let due = watch.due();
         if due.is_empty() && !self.told {
@@ -862,13 +1035,49 @@ impl Hand {
         all.sort_by_key(|there| there.at);
     }
 
+    /// Archives lie in archives. The game may have brought their lists into memory in a way nobody here recognises; but where each of them lies stands in the outer one's list, and its
+    /// first bytes are never locked. So they are known at least, and are found by the words the game asks with ([`Seen::round`]).
+    fn looks_into(&mut self, watch: &Watch, file: &'static File, base: u64, inner: &[u64]) {
+        let mut n = 0;
+        for &at in inner {
+            if at == base || self.to.known.contains(&number(file, at)) || lock(&watch.seen).contains_key(&(number_of(file), at)) {
+                continue;
+            }
+            // (There may be thousands of them, and most are no archives. The game ends without waiting for the rest, and its own reads go first.)
+            if watch.ending.load(Relaxed) {
+                break;
+            }
+            if super::reads::longest_now() > Duration::ZERO {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut begins = [0; HEAD];
+            if file.read_once(at, &mut begins).is_err() {
+                continue;
+            }
+            if let Ok(head) = Head::read(&begins)
+                && at + head.bytes as u64 <= file.bytes
+            {
+                n += 1;
+                lock(&watch.seen).insert((number_of(file), at), Seen { file, base: at, head, begins, parts: Vec::new(), tries: 0, due: Instant::now() + WAITS[0] });
+            }
+        }
+        if n > 0 {
+            tracing::info!("archives: in {} at {base:#x} lie {n} archives whose lists did not come by", file.name);
+        }
+    }
+
     fn looks(&mut self, watch: &Watch, list: Seen) {
         /// (Hundreds may fail for one reason.)
         const SAYS: usize = 8;
+        /// So many are told of when they are looked at the second time in vain, with why.
+        const WAITS_TOLD: usize = 24;
+        /// So often one is looked for of which there is no trace yet.
+        const UNTRACED: Duration = Duration::from_secs(20);
+        /// The words of so many things are tried.
+        const NEAREST: usize = 4;
         // (With a mod between the game and its files the list may be the mod's, and not that of the file with this size and time.)
         super::file_reads::look_again();
-        if self.to.known.contains(&number(list.file, list.base))
-            || list.file.each_by_itself()
+        if list.file.each_by_itself()
             || list.file.others
             || (!cfg!(test) && super::file_reads::is_written_over())
         {
@@ -876,9 +1085,25 @@ impl Hand {
         }
         let began = Instant::now();
         let (file, base) = (list.file, list.base);
-        let words = lock(&watch.words).get(&number_of(file)).copied();
-        match list.things(words) {
-            Ok((things, pieces)) => {
+        let words: Vec<usize> = {
+            // (Not those of the next archive in the file, as far as that is known.)
+            let end = lock(&watch.seen).range((number_of(file), base + 1)..).next().map_or(u64::MAX, |(&(its, next), _)| if its == number_of(file) { next } else { u64::MAX });
+            lock(&watch.words).range((number_of(file), base)..(number_of(file), end)).take(NEAREST).map(|(_, &words)| words).collect()
+        };
+        // (Nobody read it past us and nobody has asked for anything in it: there is no trace of it yet.)
+        if list.parts.is_empty() && words.is_empty() {
+            let mut list = list;
+            list.due = Instant::now() + UNTRACED;
+            lock(&watch.seen).entry((number_of(file), base)).or_insert(list);
+            return;
+        }
+        match list.things(&words) {
+            Ok(Found { things, pieces, inner }) => {
+                self.looks_into(watch, file, base, &inner);
+                // (Written down at an earlier start. It was looked at for the others in it.)
+                if self.to.known.contains(&number(file, base)) {
+                    return;
+                }
                 if let Err(why) = self.to.add(file, base, &things, &pieces) {
                     self.vain += 1;
                     if self.vain <= SAYS {
@@ -892,6 +1117,11 @@ impl Hand {
                 tracing::debug!("archives: {} at {base:#x}: {} things, {} pieces, in {} ms", file.name, things.len(), pieces.len(), began.elapsed().as_millis());
             }
             Err(why) => {
+                if list.tries == 1 && self.waits < WAITS_TOLD {
+                    self.waits += 1;
+                    let n: usize = list.parts.iter().map(|part| part[1]).sum();
+                    tracing::info!("archives: the list of {} at {base:#x} cannot be read so far: {why}; {n} of its bytes came by in {} reads; {}", file.name, list.parts.len(), in_words(&list.begins));
+                }
                 if !watch.again(list) {
                     self.vain += 1;
                     if self.vain <= SAYS {

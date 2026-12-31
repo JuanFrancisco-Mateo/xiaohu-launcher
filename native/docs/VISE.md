@@ -15,6 +15,11 @@ Tried by its author with VISE 0.9.10 on game build 1.0.2.1. VISE 1.x has the sam
 
 ## Turn it on
 
+The short way: switch **F1 > Mods > Load VISE** on, choose **Add mod...** there and take VISE's own download (`VISE-Runner-Bundle-...-windows-x64.zip`,
+1.2.2 or newer). What VISE runs with goes into its folder, `xinput1_4.dll` stays out and `vise-mnk.asi` comes switched off. Then start the game again.
+VISE is one entry of that page then, together with its plugins. If a VISE, or a part of one, is there already, the new one is refused ("there is a file of that
+name already"): remove the old one first, on the page or by hand, whichever way it came in. By hand:
+
 1. Make a folder `VISE` beside `nxiaohu.exe` (`target\native\native\VISE` in your Xiaohu folder). Put VISE's own files there: `vise_core.dll` and what
    came with it, `vise.ini`, `profiles\`, `plugins\`, `scripts\`.
 2. **Leave out `xinput1_4.dll`.** That is VISE's way into Classic; here it would start VISE a second time. If it lies in that folder or beside
@@ -41,8 +46,8 @@ The page Mods lists VISE's plugins too. Switching one off or on, or removing it,
 ## Textures
 
 Textures that take the place of one of the game's need no plugin: Native brings them itself, also from `VISE\mods\textures` ([MODS.md](MODS.md),
-"Textures"). What stands here is for those that add one, and for `XIAOHU_NATIVE_MOD_TEXTURES=0`. Never both: where Native has replaced a texture, the
-plugin finds no way in.
+"Textures"). What stands here is for those that add one, for packages (`VISE\packages`) without single files beside them, and for
+`XIAOHU_NATIVE_MOD_TEXTURES=0`. Never both: where Native has replaced a texture, the plugin finds no way in, and Native brings the packages, too.
 
 VISE's own plugin for textures (`plugins\vise-textures.asi`) finds here what it looks for in the game, so it needs no change: take **VISE 1.2.1 or newer**.
 The `.dgtex` files belong in `VISE\mods\textures`. The plugins of VISE 0.9 only take a game exactly as large as the console's and do nothing here: the log

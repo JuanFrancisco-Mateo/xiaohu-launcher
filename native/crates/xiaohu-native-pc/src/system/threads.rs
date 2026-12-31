@@ -42,6 +42,20 @@ pub(crate) fn somebody_waits() -> bool {
     unsafe { GetPriorityClass(GetCurrentProcess()) != IDLE_PRIORITY_CLASS && never(PROCESS_POWER_THROTTLING_EXECUTION_SPEED) }
 }
 
+/// Whether the PC runs on a battery now.
+pub(crate) fn on_battery() -> Option<bool> {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    // SAFETY: a structure of numbers alone.
+    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: a plain question, with room for the answer.
+    let answered = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+    match status.ACLineStatus {
+        0 if answered => Some(true),
+        1 if answered => Some(false),
+        _ => None,
+    }
+}
+
 /// What the process asks of Windows for as long as the game runs. On its first thread, before there is a window.
 pub(super) fn process() {
     // SAFETY: plain settings of this process and this thread.
@@ -156,13 +170,13 @@ pub(crate) enum ThreadIsFor {
     Other(usize),
 }
 
-/// By the thread's number, if somebody wants to know (`XIAOHU_NATIVE_PC_THREAD_TIMES=1`, `render/thread_times.rs`). A number Windows gives again is the new
-/// one's.
+/// By the thread's number, if somebody wants to know (`XIAOHU_NATIVE_PC_THREAD_TIMES=1`, `render/thread_times.rs`; or [`super::reads_waits`]).
+/// A number Windows gives again is the new one's.
 static KINDS: Mutex<Option<HashMap<u32, ThreadIsFor>>> = Mutex::new(None);
 
 fn keeps_kinds() -> bool {
     static KEEPS: OnceLock<bool> = OnceLock::new();
-    *KEEPS.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_THREAD_TIMES"))
+    *KEEPS.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_THREAD_TIMES") || super::reads_waits::on())
 }
 
 /// What a thread of the engine's is for; none for ours, the driver's and Windows'.

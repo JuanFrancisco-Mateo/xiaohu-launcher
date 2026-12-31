@@ -6,7 +6,8 @@
 # Set XIAOHU_REPORT_DIAGNOSTICS=1 before running this report to include switch overrides,
 # startup topology (XIAOHU_DIAG_TOPOLOGY=1 during play) and hitch timing (XIAOHU_HITCH_EXPLAIN=1 during play).
 # The second engine, "Native (beta)", has logs of its own (data-native\logs): where it is chosen or ran in the last 14 days, up
-# to 45 lines of them stand in the report too, on top where its run is the newest one (scripts\launcher-native.ps1).
+# to 45 lines of them stand in the report too, on top where it is the chosen engine, or without a choice where its run is the newest
+# one (scripts\launcher-native.ps1, Get-ReportOrder).
 # What it reads: the newest run log (VICTORY_LOG_FILE / XIAOHU_LOG_FILE, else the newest *.log in
 # %LOCALAPPDATA%\victory\logs such as xiaohu-v3-*.log or victory-nvidia-*.log, VICTORY_HOME\logs, or
 # %LOCALAPPDATA%\xiaohu\logs / XIAOHU_HOME\logs fallback), this PC's readings (scripts\launch-checks.ps1's or
@@ -261,7 +262,7 @@ function Protect-Text([string]$Text, $Ctx) {
         }
         # Lines of Native's logs and of its crashes.log ($Ctx.Native, set while they are read), and why it ended: what stands
         # before the text stays, and so do places in our own source files, for a crash is found by them.
-        elseif ($Ctx.Native -and $t -match '^( {11}(?:\S+Z?\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+[\w:]+: |title said: )?|Native: +(?:ended|not started): )(.*)$') {
+        elseif ($Ctx.Native -and $t -match '^( {11}(?:(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d|\S+Z?)\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+[\w:]+: |title said: )?|Native: +(?:ended|not started): )(.*)$') {
             $lead = $Matches[1]; $said = $Matches[2]
             $source = '(?<![\w\\/.-])(?:(?:xiaohu|cargo|rustup|crates|apps|native|truekeys)|[\\/]rustc)[\\/][\w\\/.@+-]*\.rs(?::\d+){0,2}(?![\w\\/])'
             if (& $slashLeft ($said -replace $source, '')) { $t = $lead + '<path in message>' }
@@ -5366,6 +5367,22 @@ function Limit-ReportLines([string[]]$Lines, [int]$Most, [int]$End) {
     $Lines | Select-Object -Last $End
 }
 
+# Which engine's run stands first in the report ('native' or 'classic'), whether Classic is what ran last, and the line that says so.
+# $Noted: the player's choice, where that engine can start ('' for none). $NativeAt, $ClassicAt: when the newest log of each was last
+# written ($null for none). The chosen engine's run comes first, also where the other one ran after it; without a choice the newest does.
+function Get-ReportOrder([string]$Noted, $NativeAt, $ClassicAt) {
+    $classicRan = $ClassicAt -and (-not $NativeAt -or $ClassicAt -ge $NativeAt)
+    if (-not $NativeAt -or -not $ClassicAt) { return @{ First = $(if ($NativeAt) { 'native' } else { 'classic' }); ClassicRan = [bool]$classicRan; Says = '' } }
+    $names = @{ native = 'Native (beta)'; classic = 'Classic' }
+    $ran = if ($classicRan) { 'classic' } else { 'native' }
+    $first = if ($Noted -in 'native', 'classic') { $Noted } else { $ran }
+    $at = { param($t) ([datetime]$t).ToString('yyyy-MM-dd HH:mm', $inv) }
+    $both = if ($classicRan) { "Classic, $(& $at $ClassicAt) (Native (beta): $(& $at $NativeAt))" } else { "Native (beta), $(& $at $NativeAt) (Classic: $(& $at $ClassicAt))" }
+    $why = if ($Noted -eq $first) { 'the engine that is chosen' } else { 'what ran last' }
+    return @{ First = $first; ClassicRan = [bool]$classicRan; Says = "Last run:  $both. First below: $($names[$first]), $why." }
+}
+$ClassicPreparesLine = 'Preparing: preparing textures or the world does not help Classic. Only Native (beta) reads them. (Prepare shaders is something else: Classic uses that.)'
+
 function Invoke-Report {
     $games = @($GameDir, $env:VICTORY_GAME_DIR)
     try {
@@ -5406,11 +5423,17 @@ function Invoke-Report {
                     $p = Protect-Text $_ $ctx
                     if ($p -and $p.Length -gt 220) { $p.Substring(0, 217) + '...' } else { $p }
                 } | Where-Object { $_ })
+            $last = if ($native.Count) { @(Get-NativeLogs (Get-NativePlace $menu $repo))[0] } else { $null }
+            # (Native chosen, but not there: Classic starts then, and only what ran counts.)
+            $noted = Get-EngineNoted $menu
+            if ($noted -eq 'native' -and -not (Get-NativeExe $repo)) { $noted = '' }
+            $order = Get-ReportOrder $noted $(if ($last) { $last.LastWriteTime }) $(if ($path) { (Get-Item -LiteralPath $path -ErrorAction Stop).LastWriteTime })
+            # (Behind the line that says what this is.)
+            if ($order.ClassicRan) { $lines = @($lines | Select-Object -First 1) + $ClassicPreparesLine + @($lines | Select-Object -Skip 1) }
             if ($native.Count) {
-                $last = @(Get-NativeLogs (Get-NativePlace $menu $repo))[0]
-                $first = $last -and (-not $path -or $last.LastWriteTime -gt (Get-Item -LiteralPath $path -ErrorAction Stop).LastWriteTime)
-                $lines = if ($first) { @($native) + '' + @('Classic, its last run:') + $lines } else { $lines + '' + $native }
+                $lines = if ($order.First -eq 'native') { @($native) + '' + @('Classic, its last run:') + $lines } else { @($lines) + '' + $native }
             }
+            if ($order.Says) { $lines = @($order.Says) + $lines }
         }
     } catch { }
     $lines | ForEach-Object { Write-Host $_ }

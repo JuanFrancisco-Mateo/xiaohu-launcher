@@ -70,7 +70,10 @@ struct Of {
     memory: bool,
 }
 
+#[derive(Default)]
 struct Books {
+    /// The frame that was begun last ([`Field::frame`]).
+    now: u64,
     /// Addresses nobody has: where they begin and how many.
     free: BTreeMap<u64, u64>,
     /// Given back in which frame: where, how much, and what of it.
@@ -137,6 +140,11 @@ impl Books {
         }
         self.free.insert(at, len);
     }
+
+    /// Blocks that were given memory for a piece that then had none: they go like those whose last piece went, unless something comes to lie there before.
+    fn in_vain(&mut self, made: &[usize]) {
+        self.empty.extend(made.iter().map(|&n| (self.now, n as u32, Instant::now())));
+    }
 }
 
 impl Field {
@@ -153,6 +161,7 @@ impl Field {
             // (For whoever looks at a capture.)
             let _ = resource.SetName(if structures { w!("structures for rays") } else { w!("beside the structures") });
             let books = Books {
+                now: 0,
                 free: BTreeMap::from([(0, span - TILE)]),
                 leaving: VecDeque::new(),
                 blocks: (0..span.div_ceil(BLOCK)).map(|_| Block::default()).collect(),
@@ -180,21 +189,13 @@ impl Field {
 
     /// A piece with memory behind it.
     pub(super) fn take(&self, bytes: u64) -> Result<u64, String> {
-        self.with_memory(bytes, false)
+        // (The books are free while somebody else gives memory back: [`Self::frame`] needs them for that.)
+        promise::again_in_words(|| self.take_now(bytes), || ())
     }
 
-    fn with_memory(&self, bytes: u64, behind: bool) -> Result<u64, String> {
-        let bytes = Self::whole(bytes);
-        // (The books are free while somebody else gives memory back: [`Self::frame`] needs them for that.)
-        promise::again_in_words(
-            || {
-                let mut b = self.lock();
-                let at = b.addresses(bytes, behind).ok_or("a field has no piece that long")?;
-                self.put_memory(&mut b, at, bytes).inspect_err(|_| b.join(at, bytes))?;
-                Ok(at)
-            },
-            || (),
-        )
+    /// The same for whoever can do without, or holds locks others need: where there is no memory just now nobody waits for it.
+    pub(super) fn take_now(&self, bytes: u64) -> Result<u64, String> {
+        self.with_memory(bytes, false)
     }
 
     /// The same at the other end of the addresses, for pieces that stay long: they lie together there.
@@ -202,34 +203,56 @@ impl Field {
         self.with_memory(bytes, true)
     }
 
+    fn with_memory(&self, bytes: u64, behind: bool) -> Result<u64, String> {
+        let bytes = Self::whole(bytes);
+        let mut b = self.lock();
+        let at = b.addresses(bytes, behind).ok_or("a field has no piece that long")?;
+        self.put_memory(&mut b, at, bytes).inspect_err(|_| b.join(at, bytes))?;
+        Ok(at)
+    }
+
     /// Memory stands behind these bytes until it is given back ([`Self::leave_memory`], once for each time).
     pub(super) fn back(&self, at: u64, bytes: u64) -> Result<(), String> {
         promise::again_in_words(|| self.put_memory(&mut self.lock(), at, bytes), || ())
     }
 
+    /// Memory for a block.
+    fn heap(&self) -> Result<ID3D12Heap, String> {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            ..Default::default()
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: a plain creation.
+        unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a field's memory"))?;
+        let heap = heap.ok_or("no memory for a field")?;
+        card::stays(&self.device, &heap, true);
+        Ok(heap)
+    }
+
     fn put_memory(&self, b: &mut Books, at: u64, bytes: u64) -> Result<(), String> {
+        self.put_memory_of(b, at, bytes, || self.heap())
+    }
+
+    /// [`Self::put_memory`], with memory from `heap`.
+    fn put_memory_of(&self, b: &mut Books, at: u64, bytes: u64, mut heap: impl FnMut() -> Result<ID3D12Heap, String>) -> Result<(), String> {
         let blocks = blocks_of(at, bytes);
         if blocks.end > b.blocks.len() {
             return Err("past the end of a field".into());
         }
+        let mut made = Vec::new();
         for n in blocks.clone() {
             if b.blocks[n].heap.is_some() {
                 continue;
             }
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: BLOCK,
-                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
-                ..Default::default()
-            };
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: a plain creation.
-            unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a field's memory"))?;
-            let heap = heap.ok_or("no memory for a field")?;
-            card::stays(&self.device, &heap, true);
+            // (No piece lies in those before, so no piece that leaves would ever give them back.)
+            let heap = heap().inspect_err(|_| b.in_vain(&made))?;
             self.map(n, Some(&heap));
             b.blocks[n].heap = Some(heap);
             b.backed += 1;
+            made.push(n);
         }
         blocks.for_each(|n| b.blocks[n].pieces += 1);
         Ok(())
@@ -257,6 +280,7 @@ impl Field {
 
     pub(super) fn frame(&self, now: u64) {
         let mut b = self.lock();
+        b.now = now;
         while b.leaving.front().is_some_and(|(since, ..)| since + FRAMES <= now) {
             let (_, at, bytes, of) = b.leaving.pop_front().expect("just seen");
             if of.memory {
@@ -426,6 +450,50 @@ mod tests {
         f.frame(2500 + FRAMES);
         f.frame(2500 + FRAMES + KEPT);
         assert_eq!(f.bytes(), (BLOCK - 256 + 4096, 2 * BLOCK));
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn blocks_a_piece_got_in_vain_are_written_down_as_empty() {
+        let mut b = Books { now: 7, ..Default::default() };
+        b.empty.push_back((5, 9, Instant::now()));
+        b.in_vain(&[]);
+        assert_eq!(b.empty.len(), 1);
+        // Behind those that ran empty before, by the frame there is now.
+        b.in_vain(&[3, 4]);
+        assert_eq!(b.empty.iter().map(|&(since, n, _)| (since, n)).collect::<Vec<_>>(), [(5, 9), (7, 3), (7, 4)]);
+    }
+
+    #[test]
+    fn memory_that_does_not_suffice_for_a_piece_goes_again() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 64 << 20, false).expect("a field");
+        // (On AMD's cards all of it stays.)
+        f.keeps = false;
+        f.frame(100);
+        // The third of four blocks gets none.
+        let short = |f: &Field| {
+            let mut left = 2;
+            f.put_memory_of(&mut f.lock(), 0, 4 * BLOCK, || {
+                left -= 1;
+                if left < 0 { Err("0x8007000E".into()) } else { f.heap() }
+            })
+        };
+        assert!(short(&f).is_err());
+        assert_eq!((f.bytes().1, f.lock().empty.len()), (2 * BLOCK, 2));
+        // One of them is used before they go: that one stays.
+        let a = f.take(100).unwrap();
+        assert_eq!((a, f.bytes().1), (0, 2 * BLOCK));
+        f.frame(100 + KEPT);
+        assert_eq!(f.bytes().1, BLOCK);
+        f.frame(101 + KEPT);
+        assert!(f.lock().empty.is_empty());
+        // And it goes in its turn.
+        f.leave(a, 100, 500);
+        f.frame(500 + FRAMES);
+        f.frame(500 + FRAMES + KEPT);
+        assert_eq!(f.bytes(), (0, 0));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
     }

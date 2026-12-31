@@ -64,7 +64,7 @@ const IDLE_PRIORITY_CLASS: u32 = 0x40;
 
 /// The switches that choose the forms of an NVIDIA card's programs (`native/`'s `render/nvidia.rs`), and the one for the pipelines runs usually draw with
 /// (its `render/usual.rs`).
-const FORMS: [&str; 16] = [
+const FORMS: [&str; 17] = [
     "XIAOHU_NATIVE_GROUND_PLANTS",
     "XIAOHU_NATIVE_BONED_THINGS",
     "XIAOHU_NATIVE_LEAVES",
@@ -81,6 +81,8 @@ const FORMS: [&str; 16] = [
     "XIAOHU_NATIVE_PAIR_PACK",
     "XIAOHU_NATIVE_MESH_TRIM",
     "XIAOHU_NATIVE_USUAL_LIST",
+    // (No form, but another program in a pipeline all the same: `render/renewed.rs`.)
+    "XIAOHU_NATIVE_FAST_SUN_ALPHA",
 ];
 
 /// What the pipelines are made for.
@@ -116,7 +118,12 @@ pub(super) struct Job {
     /// The card and its driver ([`super::card`]).
     pub(super) card: String,
     pub(super) cache: PathBuf,
+    /// The game will draw with what "Faster ray tracing on NVIDIA" asks for (`super::faster_rays`). The program that compiles reads the same row itself.
+    pub(super) faster_rays: bool,
 }
+
+/// Says so in a job's command line; else there is a `-`.
+const FASTER_RAYS: &str = "faster-rays";
 
 impl Job {
     fn folder(&self) -> &Path {
@@ -127,17 +134,24 @@ impl Job {
     pub(super) fn command(&self, what: &str) -> Result<Command> {
         let mut other = Command::new(std::env::current_exe()?);
         other.arg(what).arg(&self.program).arg(&self.threads).arg(self.log.as_deref().unwrap_or(Path::new("-"))).arg(&self.card).arg(&self.cache);
+        other.arg(if self.faster_rays { FASTER_RAYS } else { "-" });
         Ok(other)
     }
 
+    /// What the pipelines are made for in this job. (The row is named only where it is on: nobody else has everything looked through again for it.)
+    fn made_for(&self) -> String {
+        if self.faster_rays { name(&format!("{}\n{FASTER_RAYS}", self.card), self.folder()) } else { name(&self.card, self.folder()) }
+    }
+
     pub(super) fn read(given: &[PathBuf]) -> Result<Job> {
-        let [program, threads, log, card, cache] = given else { bail!("not such a job: {given:?}") };
+        let [program, threads, log, card, cache, faster_rays] = given else { bail!("not such a job: {given:?}") };
         Ok(Job {
             program: program.clone(),
             threads: threads.to_str().filter(|n| *n == "one" || n.parse::<usize>().is_ok()).context("the number of threads")?.to_owned(),
             log: (log != Path::new("-")).then(|| log.clone()),
             card: card.to_string_lossy().into_owned(),
             cache: cache.clone(),
+            faster_rays: faster_rays == Path::new(FASTER_RAYS),
         })
     }
 
@@ -161,7 +175,7 @@ impl Job {
         // they were.)
         let (now, then) = (self.kept(), then.iter().map(|bytes| bytes.parse::<u64>().unwrap_or(u64::MAX)).chain([0; KEPT.len()]));
         !tries
-            && *of == name(&self.card, self.folder())
+            && *of == self.made_for()
             && lists.parse::<u64>().is_ok_and(|bytes| self.lists().sum::<u64>() <= bytes + LITTLE)
             && now.into_iter().zip(then).all(|(now, then)| now > HEAD && now >= then)
     }
@@ -185,7 +199,7 @@ impl Job {
     /// Writes down that this setup made what it could, and why that is not everything. (The launcher starts the game right behind it, and has no window for
     /// that any more: the same would be tried once more, for minutes, and nobody would see it.)
     pub(super) fn looked(&self, why: &str) {
-        let _ = super::put(&self.folder().join(LOOKED), format!("{}\n{why}", name(&self.card, self.folder())).as_bytes());
+        let _ = super::put(&self.folder().join(LOOKED), format!("{}\n{why}", self.made_for()).as_bytes());
     }
 
     /// Why the setup just before this start left some; once.
@@ -195,7 +209,7 @@ impl Job {
         let said = std::fs::read_to_string(&file).unwrap_or_default();
         forget_look(self.folder());
         let (of, why) = said.split_once('\n')?;
-        (age < RIGHT_BEHIND && of == name(&self.card, self.folder())).then(|| why.to_owned())
+        (age < RIGHT_BEHIND && of == self.made_for()).then(|| why.to_owned())
     }
 
     pub(super) fn no_room(&self) -> Option<String> {
@@ -261,7 +275,7 @@ impl Job {
             other.env("XIAOHU_NATIVE_LOG_FILE", log);
         }
         other.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW | priority);
-        let (of, lists) = (name(&self.card, self.folder()), self.lists().sum::<u64>());
+        let (of, lists) = (self.made_for(), self.lists().sum::<u64>());
         // (What an earlier one left there is not this one's.)
         let _ = std::fs::remove_file(self.folder().join(super::LOG_BESIDE));
         let (crashes, came) = with_sheet(other, super::card::kind(&self.card).starts_with("amd-"), look);
@@ -526,7 +540,7 @@ impl Runs {
 /// Whether a process that ended so crashed: Windows ended it for an error (0xc...). One that was ended from outside, or ended itself, has another code;
 /// a console that was closed and a session that ends have these three. (`amds`: with AMD's compiler what Windows calls a warning, 0x8..., counts too, and
 /// the 3 a library ends the process with that gives up. As `native/`'s `render/prepare.rs` has it.)
-fn crashed(ended: ExitStatus, amds: bool) -> bool {
+pub(super) fn crashed(ended: ExitStatus, amds: bool) -> bool {
     const FROM_OUTSIDE: [u32; 3] = [0xc000_013a, 0xc000_0142, 0xc000_026b];
     let is = |code: u32| code >> 30 == 3 || amds && (code >> 30 == 2 || code == 3);
     ended.code().is_some_and(|code| is(code as u32) && !FROM_OUTSIDE.contains(&(code as u32)))
@@ -662,13 +676,13 @@ mod tests {
     use std::cell::RefCell;
 
     fn job(at: &Path) -> Job {
-        Job { program: at.join("native").join(super::super::PROGRAM), threads: "9".into(), log: None, card: "card one".into(), cache: at.join("cache") }
+        Job { program: at.join("native").join(super::super::PROGRAM), threads: "9".into(), log: None, card: "card one".into(), cache: at.join("cache"), faster_rays: false }
     }
 
     #[test]
     fn a_job_comes_through_the_command_line() {
-        for log in [None, Some(PathBuf::from("C:/logs/a b.log"))] {
-            let job = Job { log, ..job(Path::new("C:/games")) };
+        for (log, faster_rays) in [(None, true), (Some(PathBuf::from("C:/logs/a b.log")), false)] {
+            let job = Job { log, faster_rays, ..job(Path::new("C:/games")) };
             let given: Vec<_> = job.command("native-later").unwrap().get_args().skip(1).map(PathBuf::from).collect();
             assert_eq!(Job::read(&given).unwrap(), job);
         }
@@ -729,6 +743,14 @@ mod tests {
         std::fs::write(at.0.join("cache").join(LISTS[0]), vec![0; 1 << 20]).unwrap();
         assert!(!job.is_done());
         std::fs::write(at.0.join("cache").join(LISTS[0]), b"VICPSOS1 and more").unwrap();
+        // With "Faster ray tracing on NVIDIA" other programs run, so it is looked again, once.
+        assert!(job.is_done());
+        let faster = Job { faster_rays: true, ..job.clone() };
+        assert!(!faster.is_done());
+        faster.is_all_made(&faster.made_for(), 17).unwrap();
+        assert!(faster.is_done() && !job.is_done());
+        job.is_all_made(&job.made_for(), 17).unwrap();
+        assert!(job.is_done());
         assert!(!Job { card: "card two".into(), ..job }.is_done());
         let before = name("card", &folder);
         assert_eq!(before, name("card", &folder));

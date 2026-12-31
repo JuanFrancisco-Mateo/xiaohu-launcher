@@ -177,6 +177,49 @@ pub(super) fn hold_back_sharpen() -> bool {
     decide(Origin::Mod, detected(), care()).hold_back_sharpen
 }
 
+/// Whether the window's queue is the last that was given a list before each present: by itself while mods are on, and never without. `=0` leaves it out.
+///
+/// DXGI does not tell a library that hooks `Present` which queue a window's buffers belong to. Some take the queue that was given a list last, once and for
+/// good, and send what they draw into the window's buffer there. While we make pictures the window has a queue of its own: taken for the window's, the
+/// engine's would write into a buffer that is shown already, and Windows takes the card away for that (0x887A002B). (Not only once such a library was seen here:
+/// that is looked for every [`SNAPSHOT_EVERY`] frames, and the queue may be taken before.)
+pub(super) fn queue_last() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    speaks_last(crate::mods::any_active(), || {
+        *ASKED.get_or_init(|| {
+            let on = parse_care(std::env::var(QUEUE_LAST).ok().as_deref()) != Care::Off;
+            tracing::info!("PC renderer: mods are on: the window's queue {} the last before each present ({QUEUE_LAST})", if on { "is" } else { "need not be" });
+            on
+        })
+    })
+}
+
+const QUEUE_LAST: &str = "XIAOHU_NATIVE_PRESENT_QUEUE_LAST";
+
+/// Whether the window keeps the queue it has: a mod that hooks its present has taken that one, and goes on with it if the window gets another.
+pub(super) fn keeps_queue() -> bool {
+    detected() && queue_last()
+}
+
+/// The window lies on the engine's queue and stays there: pictures of ours need one of its own.
+static STAYS_OUT: AtomicBool = AtomicBool::new(false);
+/// Why there are none then.
+pub(super) const WHY_OUT: &str = "a mod draws into the window and began before frame generation was on; it comes with the next start of the game";
+
+pub(super) fn stay_out(is: bool) {
+    if STAYS_OUT.swap(is, Relaxed) != is && is {
+        tracing::info!("PC renderer: a mod hooks the present: the window stays on the engine's queue until the next start ({QUEUE_LAST}=0: it does not)");
+    }
+}
+
+pub(super) fn stays_out() -> bool {
+    STAYS_OUT.load(Relaxed)
+}
+
+fn speaks_last(mods_on: bool, asked: impl FnOnce() -> bool) -> bool {
+    mods_on && asked()
+}
+
 /// Wakes the off-frame inspector (`strangers`' background thread) and optionally extends its short early-poll window.
 fn wake(extend_early: bool) {
     let mut state = WAKE_STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -751,6 +794,16 @@ mod tests {
         }
         assert_eq!(parse_care(Some("all")), Care::All);
         assert_eq!(parse_care(Some(" ALL ")), Care::All);
+    }
+
+    #[test]
+    fn the_windows_queue_speaks_last_with_mods_alone_and_unless_refused() {
+        assert!(speaks_last(true, || true));
+        assert!(!speaks_last(true, || false));
+        assert!(!speaks_last(false, || panic!("without mods nobody asks")));
+        // By itself, and off for each word that is a no.
+        assert!(parse_care(None) != Care::Off && parse_care(Some("1")) != Care::Off);
+        assert!(["0", "off", "no", "false"].iter().all(|no| parse_care(Some(no)) == Care::Off));
     }
 
     /// Scenario 1: Game-client overlay loaded while mods are off -> at most one log line; no care, no F1 > Mods sentence.

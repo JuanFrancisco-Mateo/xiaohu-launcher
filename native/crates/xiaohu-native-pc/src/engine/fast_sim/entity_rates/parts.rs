@@ -1,6 +1,7 @@
 use super::distant::FAR_AWAY;
 use super::{
-    TITLE, Title, distance_squared, periods, pool, rate_of, read, same, scaled, step, viewed, zoom,
+    ANY_VIEW, CARS, TITLE, Title, WAITED, count, distance_squared, periods, pool, rate_of, read,
+    same, scaled, step, viewed, whole, zoom,
 };
 use crate::engine::fast_sim::{Call, Plan};
 use std::sync::OnceLock;
@@ -47,6 +48,9 @@ static CALLS: OnceLock<Calls> = OnceLock::new();
 static FRAMES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 unsafe fn look(title: &Title) -> Option<Look> {
+    if whole::now() {
+        return None;
+    }
     unsafe {
         let step = step();
         let view = title.view();
@@ -67,8 +71,8 @@ unsafe fn look(title: &Title) -> Option<Look> {
     }
 }
 
-fn waits(look: &Look, turn: u32, waited: f32) -> bool {
-    !turn.is_multiple_of(look.every) && waited < (look.every as f32 + 1.25) * look.step
+fn waits(look: &Look, every: u32, turn: u32, waited: f32) -> bool {
+    !turn.is_multiple_of(every) && waited < (every as f32 + 1.25) * look.step
 }
 
 unsafe fn radius(entity: *const u8) -> f32 {
@@ -107,6 +111,7 @@ unsafe extern "win64" fn vehicles() {
     unsafe {
         (calls.vehicles)();
         let Some(look) = look(title) else { return };
+        let [mut cars, mut waited_now] = [0; 2];
         pool::each(title.base + VEHICLES, |slot, vehicle| {
             let entity = (read::<usize>(vehicle, 8) & !15) as *const u8;
             let director: *const u8 = read(vehicle, 0x30);
@@ -121,6 +126,7 @@ unsafe extern "win64" fn vehicles() {
             if forced || read::<u8>(rate, 0x116) != 0 || read::<u8>(rate, 0x11a) & 8 == 0 {
                 return;
             }
+            cars += 1;
             let waited = read::<f32>(rate, 0x10c);
             let near = NEAR_VEHICLE * look.zoom;
             let wait = if read::<u8>(rate, 0x114) > 1 {
@@ -129,7 +135,9 @@ unsafe extern "win64" fn vehicles() {
                     || waited < look.farther - look.step * 0.5
                         && distance_squared(entity, look.camera) > farther * farther
             } else {
-                waits(&look, frame.wrapping_add(slot), waited)
+                // (Two frames at the least where no view shows it: see `unseen`.)
+                let every = if viewed(title, entity, ANY_VIEW) { look.every } else { look.every.max(2) };
+                waits(&look, every, frame.wrapping_add(slot), waited)
                     && distance_squared(entity, look.camera) > near * near
             };
             if !wait {
@@ -140,7 +148,10 @@ unsafe extern "win64" fn vehicles() {
                 return;
             }
             rate.add(0x116).write(1);
+            waited_now += 1;
         });
+        count(CARS, cars);
+        count(WAITED, waited_now);
     }
 }
 
@@ -164,7 +175,7 @@ unsafe extern "win64" fn objects() {
             let wait = if read::<u8>(object, 0x1d8) > 1 {
                 waited < look.far - look.step * 0.5
             } else {
-                waits(&look, frame.wrapping_add(slot), waited) && small(&look, entity)
+                waits(&look, look.every, frame.wrapping_add(slot), waited) && small(&look, entity)
             };
             let wait = wait || waited < look.faint - look.step * 0.5 && faint(title, &look, entity);
             if !wait {

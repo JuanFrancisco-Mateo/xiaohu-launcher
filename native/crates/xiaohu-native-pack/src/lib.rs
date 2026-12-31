@@ -16,6 +16,7 @@ use xiaohu_native_shader::emit::{self, HostShader};
 use xiaohu_native_shader::{Container, FourCC, HwStage, NativeProgram};
 
 pub mod bindings;
+pub mod in_hand;
 mod nvidia;
 mod ours;
 mod radeon;
@@ -519,7 +520,7 @@ fn behind_meshes(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result
             _ => {}
         }
     };
-    each(containers.len(), threads, &look, &|_| ())?;
+    each_program(containers.len(), &|n| containers[n].0, threads, &look, &|_| ())?;
     let handed_on = handed_on.into_inner().unwrap_or_else(|e| e.into_inner());
     let takes = takes.into_inner().unwrap_or_else(|e| e.into_inner());
     Ok(takes.into_iter().filter(|(_, values)| values.as_ref().is_none_or(|v| handed_on.contains(v))).map(|(hash, _)| hash).collect())
@@ -794,6 +795,7 @@ fn each(count: usize, threads: usize, one: &(dyn Fn(usize) + Sync), tell: &dyn F
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
         let work = |thread: usize| {
+            in_hand::thread(thread);
             loop {
                 while !has_room(thread, FREE.get().and_then(|free| free())) && next.load(Relaxed) < count {
                     std::thread::sleep(Duration::from_millis(100));
@@ -805,6 +807,7 @@ fn each(count: usize, threads: usize, one: &(dyn Fn(usize) + Sync), tell: &dyn F
                 one(n);
                 done.fetch_add(1, Relaxed);
             }
+            in_hand::takes(0, false);
         };
         let mut all = Vec::new();
         for n in 0..threads.clamp(1, count.max(1)) {
@@ -821,6 +824,27 @@ fn each(count: usize, threads: usize, one: &(dyn Fn(usize) + Sync), tell: &dyn F
         }
         Ok(())
     })
+}
+
+/// [`each`] of what belongs to a program each, `hash` of a number says which: that is told before it begins ([`in_hand`]). Those a process before this one
+/// crashed at come first, one behind the other with nothing beside them.
+fn each_program(count: usize, hash: &(dyn Fn(usize) -> u64 + Sync), threads: usize, one: &(dyn Fn(usize) + Sync), tell: &dyn Fn(usize)) -> std::io::Result<()> {
+    let (first, rest): (Vec<usize>, Vec<usize>) = (0..count).partition(|&n| in_hand::is_alone(hash(n)));
+    let does = |n: usize, alone: bool| {
+        in_hand::takes(hash(n), alone);
+        one(n);
+    };
+    if !first.is_empty() {
+        each(first.len(), 1, &|n| does(first[n], true), tell)?;
+    }
+    each(rest.len(), threads, &|n| does(rest[n], threads == 1), &|done| tell(first.len() + done))
+}
+
+/// `containers` without those that are to be left out, and these with the reason.
+fn wanted<C: AsRef<[u8]>>(containers: &[(u64, C)]) -> (Vec<(u64, &[u8])>, Vec<Missing>) {
+    let (without, with): (Vec<(u64, &[u8])>, Vec<(u64, &[u8])>) = containers.iter().map(|c| (c.0, c.1.as_ref())).partition(|c| in_hand::is_left_out(c.0));
+    let why = "the process that converts crashed when it had this one alone in hand";
+    (with, without.into_iter().map(|c| Missing { hash: c.0, stage: None, why: why.to_owned() }).collect())
 }
 
 /// Makes the pack at `out` from `containers`, each with its [`hash`], on `threads` threads. What it has made stays in the folder `work` (on the
@@ -842,9 +866,10 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     let before = before.and_then(|path| Before::open(path).ok());
     // (The others' programs do not depend on it.)
     let of = |e: std::io::Error| format!("{}: {e}", out.display());
-    let all: Vec<(u64, &[u8])> = if card.nvidia { containers.iter().map(|c| (c.0, c.1.as_ref())).collect() } else { Vec::new() };
-    let behind = behind_meshes(&all, threads).map_err(of)?;
-    let around = if card.nvidia { Some(nvidia::Around::look(&all, &behind, threads).map_err(of)?) } else { None };
+    let (with, _) = wanted(containers);
+    let all: &[(u64, &[u8])] = if card.nvidia { &with } else { &[] };
+    let behind = behind_meshes(all, threads).map_err(of)?;
+    let around = if card.nvidia { Some(nvidia::Around::look(all, &behind, threads).map_err(of)?) } else { None };
     let taken = |hash| before.as_ref().and_then(|before| before.has(hash));
     let refused: &[u64] = if card.nvidia { &REFUSED } else { &[] };
     make_of(containers, card, &taken, refused, around.as_ref(), work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
@@ -898,7 +923,8 @@ fn make_of<C: AsRef<[u8]> + Sync>(
     set_card(card);
     let of = |e: std::io::Error| format!("{}: {e}", out.display());
     let mut seen = HashSet::new();
-    let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).filter(|c| seen.insert(c.0)).collect();
+    let (mut containers, left_out) = wanted(containers);
+    containers.retain(|c| seen.insert(c.0));
     // (The pairs, which take as long as a few hundred programs.)
     let total = (containers.len() + containers.len() / 50) as u64;
     let pack = Pack::open(work, card).map_err(of)?;
@@ -943,7 +969,7 @@ fn make_of<C: AsRef<[u8]> + Sync>(
         made.into_iter().for_each(|m| state.add(m, is_kept));
         plain.into_iter().chain(beside).for_each(|m| state.add(m, false));
     };
-    let mut all = each(containers.len(), threads, &program, &|done| tell(done as u64, total));
+    let mut all = each_program(containers.len(), &|n| containers[n].0, threads, &program, &|done| tell(done as u64, total));
 
     // (Where the disk is full there is nothing more to be made.)
     if all.is_ok() && hold().failed.is_none() {
@@ -962,13 +988,14 @@ fn make_of<C: AsRef<[u8]> + Sync>(
             done.lock().unwrap_or_else(|e| e.into_inner()).insert(n, made);
         };
         let from = containers.len() as u64;
-        all = each(halves.len(), threads, &half, &|done| tell(from + (total - from) * done as u64 / halves.len().max(1) as u64, total));
+        all = each_program(halves.len(), &|n| halves[n].hash, threads, &half, &|done| tell(from + (total - from) * done as u64 / halves.len().max(1) as u64, total));
         done.into_inner().unwrap_or_else(|e| e.into_inner()).into_values().for_each(|made| hold().add(made, false));
     }
 
     let State { pack, mut went, failed, .. } = state.into_inner().unwrap_or_else(|e| e.into_inner());
     all.and(failed.map_or(Ok(()), Err)).and_then(|()| pack.finish(out)).map_err(of)?;
     tell(total, total);
+    went.missing.extend(left_out);
     went.missing.sort_by_key(|m| (m.hash, m.stage));
     Ok(went)
 }
@@ -1005,6 +1032,32 @@ mod tests {
         let at_work = |free| (0..15).filter(|&n| has_room(n, free)).count();
         assert_eq!([Some(20 * GIB), Some(5 * GIB), Some(3 * GIB), Some(2 * GIB), Some(GIB), Some(0)].map(at_work), [15, 15, 7, 3, 1, 1]);
         assert_eq!(at_work(None), 15, "nobody knows");
+    }
+
+    /// (Of the whole process, but no other test has programs with these numbers.)
+    #[test]
+    fn programs_that_need_care_come_first_and_alone_or_not_at_all() {
+        const BASE: u64 = 0xF00D_0000_0000_0000;
+        static TOLD: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+        in_hand::one_at_a_time([BASE + 5, BASE + 7].into());
+        in_hand::leave_out([BASE + 6].into());
+        in_hand::tell(|_, hash, alone| {
+            if (BASE..BASE + 9).contains(&hash) {
+                TOLD.lock().unwrap().push((hash - BASE, alone));
+            }
+        });
+        let containers: Vec<(u64, Vec<u8>)> = (0..9).map(|n| (BASE + n, Vec::new())).collect();
+        let (with, without) = wanted(&containers);
+        assert_eq!((with.len(), without.iter().map(|m| m.hash - BASE).collect::<Vec<_>>()), (8, vec![6]));
+        let done = Mutex::new(Vec::new());
+        each_program(with.len(), &|n| with[n].0, 4, &|n| done.lock().unwrap().push(with[n].0 - BASE), &|_| ()).unwrap();
+        let mut done = done.into_inner().unwrap();
+        assert_eq!(done[..2], [5, 7]);
+        done.sort_unstable();
+        assert_eq!(done, [0, 1, 2, 3, 4, 5, 7, 8]);
+        let told = TOLD.lock().unwrap();
+        assert_eq!((told.len(), &told[..2]), (8, &[(5, true), (7, true)][..]));
+        assert!(told[2..].iter().all(|t| !t.1));
     }
 
     #[test]

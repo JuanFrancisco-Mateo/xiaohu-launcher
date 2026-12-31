@@ -23,6 +23,8 @@ use xiaohu_native_pe::ImageInfo;
 
 use crate::mods::vise_is;
 
+pub(crate) mod packages;
+
 /// `1`: VISE is wanted, `0`: it is not, whatever lies in its folder.
 pub(crate) const WANTED: &str = "XIAOHU_NATIVE_VISE";
 /// Its folder, whole and on a drive; else `VISE` beside the program.
@@ -39,9 +41,9 @@ const THEIR_GAME: &str = "VISE_GAME_DIR";
 pub(crate) const CORE: &str = "vise_core.dll";
 /// VISE's way into Classic. Here it would start VISE a second time.
 const PROXY: &str = "xinput1_4.dll";
-/// The plugin of VISE's own that brings textures, and where it looks for them in VISE's folder.
+/// The plugin of VISE's own that brings textures, and where it looks for single ones in VISE's folder. (And in its [`packages`].)
 const TEXTURES: &str = "vise-textures.asi";
-const TEXTURES_LIE: [&str; 2] = [r"mods\textures", "packages"];
+const TEXTURES_LIE: &str = r"mods\textures";
 /// It has this function from VISE 1.0 on. Those before took only a program exactly as large as the console's, and ours is larger.
 const EARLY: &std::ffi::CStr = c"vise_plugin_start_early";
 /// Profiles made here are called so, and never read as somebody's own.
@@ -212,7 +214,7 @@ fn member(json: &str, name: &str) -> Option<Range<usize>> {
     }
 }
 
-fn text<'a>(json: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(json: &'a str, name: &str) -> Option<&'a str> {
     json.get(member(json, name)?)?.strip_prefix('"')?.strip_suffix('"')
 }
 
@@ -317,12 +319,31 @@ pub(crate) enum Textures {
 
 fn textures(root: &Path) -> Textures {
     let plugin = root.join("plugins").join(TEXTURES);
-    if !is_a_file(&plugin) || !TEXTURES_LIE.iter().any(|folder| has_a_texture(&root.join(folder), 8)) {
+    // (Of a package only what VISE itself takes: for a texture that lies elsewhere in one the plugin does nothing, and the game would wait for it in vain.)
+    let some_lie = || has_a_texture(&root.join(TEXTURES_LIE), 8) || packages::found(root, |_, _| ()).iter().any(|folder| has_a_texture(folder, 8));
+    if !is_a_file(&plugin) || !some_lie() {
         return Textures::None;
     }
-    let info = std::fs::read(&plugin).ok().and_then(|bytes| ImageInfo::parse(&bytes).ok());
-    let new = info.is_some_and(|info| info.exports.iter().any(|export| export.name.as_deref().map(str::as_bytes) == Some(EARLY.to_bytes())));
-    if new { Textures::Come } else { Textures::Old }
+    if is_new(&plugin) { Textures::Come } else { Textures::Old }
+}
+
+/// Whether this plugin for textures does something in a program as large as ours ([`EARLY`]).
+fn is_new(plugin: &Path) -> bool {
+    let info = std::fs::read(plugin).ok().and_then(|bytes| ImageInfo::parse(&bytes).ok());
+    info.is_some_and(|info| info.exports.iter().any(|export| export.name.as_deref().map(str::as_bytes) == Some(EARLY.to_bytes())))
+}
+
+/// Whether VISE in this folder has a plugin for textures that does something here. Asked before VISE is loaded: it may still not begin. (By what it can do, and
+/// not by its name: VISE begins every plugin early that has [`EARLY`], and of its own only the one for textures does. Somebody's may be called otherwise.)
+pub(crate) fn has_a_plugin_for_textures(root: &Path) -> bool {
+    let is_one = |path: &Path| path.extension().is_some_and(|end| end.eq_ignore_ascii_case("asi")) && is_a_file(path) && is_new(path);
+    is_a_file(&root.join(CORE)) && std::fs::read_dir(root.join("plugins")).is_ok_and(|files| files.flatten().any(|file| is_one(&file.path())))
+}
+
+/// Whether the player has switched VISE's own plugin for textures off: F1 > Mods puts `.off` behind its name then.
+pub(crate) fn textures_are_off(root: &Path) -> bool {
+    let plugins = root.join("plugins");
+    !is_a_file(&plugins.join(TEXTURES)) && is_a_file(&plugins.join(format!("{TEXTURES}.off")))
 }
 
 static TEXTURES_ARE: OnceLock<Textures> = OnceLock::new();
@@ -586,10 +607,27 @@ mod tests {
         std::fs::create_dir_all(root.join(r"mods\textures\.disabled")).unwrap();
         std::fs::write(root.join(r"mods\textures\.disabled\a.dgtex"), b"x").unwrap();
         assert_eq!(textures(&root), Textures::None, "one that is switched off");
+        let package = root.join(r"packages\car");
+        std::fs::create_dir_all(package.join("textures")).unwrap();
+        std::fs::create_dir_all(package.join("choose")).unwrap();
+        std::fs::write(package.join(r"choose\a.dgtex"), b"x").unwrap();
+        std::fs::write(package.join("vise.mod.json"), r#"{ "schema": "vise.mod.v1", "id": "car" }"#).unwrap();
+        assert_eq!(textures(&root), Textures::None, "a package's that lies where VISE does not look");
+        std::fs::write(package.join(r"textures\a.dgtex"), b"x").unwrap();
+        assert_eq!(textures(&root), Textures::Old, "a package's");
+        std::fs::remove_file(package.join("vise.mod.json")).unwrap();
+        assert_eq!(textures(&root), Textures::None, "a folder that is no package");
         std::fs::write(deep.join("A.DGTEX"), b"x").unwrap();
         assert_eq!(textures(&root), Textures::Old, "a library without the function the newer ones have");
-        std::fs::remove_file(root.join("plugins").join(TEXTURES)).unwrap();
+        std::fs::write(root.join(CORE), b"x").unwrap();
+        assert!(!has_a_plugin_for_textures(&root), "nor does that one bring what is in packages");
+        assert!(!textures_are_off(&root));
+        let off = root.join("plugins").join(format!("{TEXTURES}.off"));
+        std::fs::rename(root.join("plugins").join(TEXTURES), &off).unwrap();
+        assert!(textures_are_off(&root), "switched off in F1");
         assert_eq!(textures(&root), Textures::None, "textures alone");
+        std::fs::remove_file(off).unwrap();
+        assert!(!textures_are_off(&root), "one that is not there at all is not switched off");
     }
 
     #[test]

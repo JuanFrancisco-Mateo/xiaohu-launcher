@@ -132,6 +132,8 @@ impl Memory {
             }
         }
         let pc = ram::now()?;
+        #[cfg(test)]
+        let pc = tests::as_if(pc);
         Some(Memory { own: own.PrivateUsage as u64, all: pc.all, free: pc.free, promise: pc.promise })
     }
 
@@ -242,9 +244,10 @@ pub(super) fn is_tight() -> bool {
 /// has none. (With a little it is made all the same, and nobody blames it.)
 pub(super) fn waits_for_memory() -> bool {
     const PAUSE: Duration = Duration::from_millis(100);
+    const MOST: u64 = if cfg!(test) { 1_000 } else { 20_000 };
     static WAITED: AtomicU64 = AtomicU64::new(0);
     while is_tight() {
-        if WAITED.fetch_add(PAUSE.as_millis() as u64, Relaxed) >= 20_000 {
+        if WAITED.fetch_add(PAUSE.as_millis() as u64, Relaxed) >= MOST {
             return !is_short();
         }
         std::thread::sleep(PAUSE);
@@ -275,8 +278,17 @@ pub(super) fn watch(too_much: impl Fn(&Memory) -> bool + Send + 'static) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// A process with this takes the PC for one with 16 GB of which so many MiB are free, and Windows can give no more than those. So what a test says of a PC
+    /// with memory, or of one without, does not hang on what else runs beside it. (What the process itself has stays as it is.)
+    pub(in crate::render) const FREE: &str = "XIAOHU_NATIVE_TEST_FREE_MB";
+
+    pub(super) fn as_if(is: ram::Ram) -> ram::Ram {
+        let free = std::env::var(FREE).ok().and_then(|mib| mib.parse::<u64>().ok());
+        free.map_or(is, |mib| ram::Ram { all: 16 << 30, free: mib << 20, promise: mib << 20, ..is })
+    }
 
     #[test]
     fn it_ends_only_where_it_fills_the_pc_itself() {

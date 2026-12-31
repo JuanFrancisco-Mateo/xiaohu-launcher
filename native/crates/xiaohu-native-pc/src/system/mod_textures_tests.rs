@@ -60,7 +60,7 @@ fn four() -> [One; 4] {
 }
 
 fn plan_of(folder: &Folder, every: bool) -> Plan {
-    Plan::of(&files_in(&[folder.0.join("mods")]), &folder.0.join("game"), every)
+    Plan::of(&files_in(&[folder.0.join("mods")]), 0, &folder.0.join("game"), every)
 }
 
 /// The game reads a pool as it always does, its list and then what the records name, and finds the pictures of mods.
@@ -179,12 +179,133 @@ fn every_file_counts_once_and_the_later_one_wins() {
     let folders = [r"VISE\mods\textures", "mods", r"mods\textures", "nowhere"].map(|name| folder.0.join(name));
     let files = files_in(&folders);
     assert_eq!(files.len(), 3, "{files:?}");
-    let plan = Plan::of(&files, &folder.0.join("game"), false);
+    let plan = Plan::of(&files, 0, &folder.0.join("game"), false);
     let laid = &plan.pools[r"data\ttdb\props\props_0_1.ttpf"];
     assert_eq!((plan.left.len(), plan.doubles, laid.records.len(), laid.pictures.len()), (0, 1, 2, 2));
     assert_eq!(laid.pictures[0].path, last);
     // Nobody looks where nothing is, and nothing is said of it.
-    assert_eq!((begin(&[], &folder.0), begin(&folders[3..], &folder.0), is_used(&last)), (0, 0, false));
+    assert_eq!((begin(&[], &[], false, &folder.0), begin(&folders[3..], &folders[3..], false, &folder.0), is_used(&last)), (0, 0, false));
+}
+
+/// Whose picture stands for each texture that is replaced, by the names of the files, in the order in which they lie behind the pool.
+fn whose(plan: &Plan) -> Vec<(u64, String)> {
+    let pictures = plan.pools.values().flat_map(|laid| &laid.pictures);
+    pictures.map(|picture| (u64::from(std::fs::read(&picture.path).unwrap()[16]), picture.name.clone())).collect()
+}
+
+fn named(all: &[(u64, &str)]) -> Vec<(u64, String)> {
+    all.iter().map(|&(key, name)| (key, format!("{name}.dgtex"))).collect()
+}
+
+/// Packages of VISE count with single files, which win over them, the later package over the one before it; and they are left to VISE's plugin as long as nothing
+/// keeps that one out, for it adds textures, too.
+#[test]
+fn packages_come_behind_single_files_and_only_where_nobody_else_brings_them() {
+    let folder = Folder::new("mod-textures-packages");
+    put(&folder, r"game\data\ttdb\props\props_0_1.ttpf", &pool(&four()));
+    let of = |key, seed| dgtex(POOL, key, 1, &[8192], &bytes(8192, seed));
+    let adds = |key| {
+        let mut file = of(key, 1);
+        file[8] = 2;
+        file
+    };
+    put(&folder, r"VISE\packages\z\textures\z10.dgtex", &of(10, 51));
+    put(&folder, r"VISE\packages\z\textures\deeper\z30.dgtex", &of(30, 52));
+    put(&folder, r"VISE\packages\a\textures\a30.dgtex", &of(30, 53));
+    put(&folder, r"VISE\packages\a\textures\new.dgtex", &adds(11));
+    // (What a package has elsewhere is not given to us at all: `vise::packages`. The order is that one's, too, and not that of the names.)
+    let packages = ["z", "a"].map(|id| folder.0.join(r"VISE\packages").join(id).join("textures"));
+    let folders = [r"VISE\mods\textures", "mods"].map(|name| folder.0.join(name));
+    let game = folder.0.join("game");
+    let made = |packages: &[PathBuf], theirs| Plan::made(&folders, packages, theirs, &game, false);
+
+    // Packages alone: VISE's plugin has them, with what they add; without it they come all the same.
+    assert!(made(&packages, true).is_none());
+    let plan = made(&packages, false).unwrap();
+    assert_eq!((whose(&plan), plan.left.len(), plan.doubles, plan.files, plan.packed), (named(&[(10, "z10"), (30, "a30")]), 1, 1, 4, 4));
+    assert_eq!(plan.left[0], ("new.dgtex".to_owned(), ADDS.to_owned()));
+
+    // A single file that replaces nothing keeps nobody out: all is as without packages.
+    put(&folder, r"mods\textures\none.dgtex", &of(99, 54));
+    put(&folder, r"VISE\mods\textures\adds.dgtex", &adds(12));
+    let plan = made(&packages, true).unwrap();
+    assert_eq!((plan.pools.len(), plan.left.len(), plan.files, plan.packed), (0, 2, 2, 0));
+
+    // One that replaces something does, and from there on the packages come with it. It wins over them, wherever it lies.
+    for single in [r"VISE\mods\textures\own.dgtex", r"mods\own.dgtex"] {
+        let single = put(&folder, single, &of(10, 55));
+        for theirs in [true, false] {
+            let plan = made(&packages, theirs).unwrap();
+            assert_eq!((whose(&plan), plan.left.len(), plan.doubles, plan.files, plan.packed), (named(&[(10, "own"), (30, "a30")]), 3, 2, 7, 4), "{theirs}");
+        }
+        let plan = made(&[], true).unwrap();
+        assert_eq!((whose(&plan), plan.files, plan.packed), (named(&[(10, "own")]), 3, 0), "with the packages switched off");
+        std::fs::remove_file(single).unwrap();
+    }
+}
+
+/// A size and format that only another pool of the game has counts where all of its record is known, and its bytes have to be right as ever.
+#[test]
+fn a_size_and_format_of_another_pool_counts_if_its_record_is_known() {
+    let folder = Folder::new("mod-textures-elsewhere");
+    let [here, there] = ["here.ttpf", "there.ttpf"].map(|name| put(&folder, name, &pool(&four())));
+    let open = |path: &Path| Pool::of(&File::open(&wide(path), "").unwrap()).unwrap();
+    // (The kind of texture 20 there, one page long: with nought behind it as the game's plain ones have it.)
+    let plain: Kind = [7, 7, 7, 7, 7, 7, 7, 0];
+    let mut other = open(&there);
+    let its_page = page(&other.records[1]);
+    let mut record = [0; RECORD];
+    record[..8].copy_from_slice(&plain);
+    other.records[1] = moved(record, its_page);
+    assert!(is_plain(&plain) && !is_plain(&[7; 8]));
+    let wanted = HashSet::from([plain, [9; 8]]);
+    let elsewhere = kinds_elsewhere(&wanted, [&open(&here), &other].into_iter());
+    assert_eq!(elsewhere, HashMap::from([(plain, 4096)]));
+
+    let texture = |name: &str, bytes_of_it: usize| {
+        let mut file = dgtex(POOL, 30, 7, &[bytes_of_it as u32], &bytes(bytes_of_it, 71));
+        file[31] = 0;
+        let path = put(&folder, name, &file);
+        BTreeMap::from([(30, Texture::open(&path, name).unwrap())])
+    };
+    let (laid, left) = open(&here).under(texture("a", 4096), false);
+    assert!(laid.is_none() && left[0].1.contains("size and format"), "nobody has looked elsewhere: {left:?}");
+    let with = || Pool { elsewhere: elsewhere.clone(), ..open(&here) };
+    let (laid, left) = with().under(texture("b", 4096), false);
+    let laid = laid.unwrap();
+    assert!(left.is_empty());
+    let [(_, its)] = laid.records[..] else { panic!("one record") };
+    assert_eq!((&its[..8], page(&its), &its[12..]), (&plain[..], open(&here).all / PAGE, &[0; 4][..]));
+    let (laid, left) = with().under(texture("c", 8192), false);
+    assert!(laid.is_none() && left[0].1.contains("has 4096"), "{left:?}");
+}
+
+/// Where there is no room for all, what stays out is of a package: in the pool, and among the files.
+#[test]
+fn packages_take_no_room_from_single_files() {
+    let folder = Folder::new("mod-textures-room");
+    let path = put(&folder, "a.ttpf", &pool(&four()));
+    let texture = |key, name: &str, packed| {
+        let path = put(&folder, name, &dgtex(POOL, key, 1, &[8192], &bytes(8192, 61)));
+        (key, Texture { packed, ..Texture::open(&path, name).unwrap() })
+    };
+    let mut pool = Pool::of(&File::open(&wide(&path), "").unwrap()).unwrap();
+    // (As if the pool were so large that one more goes in.)
+    pool.all = PAGES * PAGE - 8192;
+    let (laid, left) = pool.under(BTreeMap::from([texture(10, "package", true), texture(30, "single", false)]), false);
+    assert_eq!(laid.unwrap().pictures.iter().map(|picture| &*picture.name).collect::<Vec<_>>(), ["single"]);
+    assert_eq!(left, [("package".to_owned(), "its pool cannot be any larger".to_owned())]);
+
+    let packages = [folder.0.join("p")];
+    let files = ["1", "2"].map(|name| put(&folder, &format!(r"p\{name}.dgtex"), b""));
+    let many = |n: usize| (0..n).map(|i| PathBuf::from(format!("{i}.dgtex"))).collect::<Vec<_>>();
+    for (single, room) in [(0, 2), (FILES - 1, 1), (FILES, 0)] {
+        let (all, packed) = with_packages(&packages, &many(single));
+        assert_eq!((all.len(), packed), (single + room, room));
+        assert!(all[..room] == files[files.len() - room..] && all[room..] == many(single), "of two packages the later one stays");
+    }
+    // One that is found as a single file, too, is one.
+    assert_eq!(with_packages(&packages, &files[1..]), (files.to_vec(), 1));
 }
 
 /// A mod's file may be put elsewhere while the game runs, and another one come in its place: the picture stays what it was at the start, for as many as read it
@@ -288,4 +409,21 @@ pub(in crate::system) fn over_pool(folder: &Folder, textures: &[(u64, u8, Vec<u8
     assert!(plan.left.is_empty(), "{:?}", plan.left);
     let laid = plan.pools.into_values().next().unwrap();
     (path, Box::leak(Box::new(laid)))
+}
+
+/// A pack of hundreds that does not fit says why in one line, and not only for the first few.
+#[test]
+fn the_reasons_are_counted_by_their_kind() {
+    let left: Vec<Left> = [
+        r"data\ttdb\a.ttpf has no texture 00000000000000AB",
+        "it adds a texture",
+        r"data\ttdb\b.ttpf has no texture 1234567890ABCDEF",
+        "its picture has 8192 bytes, and one of this size and format has 4096",
+        r"data\ttdb\a.ttpf has no texture 00000000000000AC",
+        "it adds a texture",
+    ]
+    .map(|why| ("x.dgtex".to_owned(), why.to_owned()))
+    .into();
+    assert_eq!(reasons(&left), "3 x ... has no texture ...; 2 x it adds a texture; 1 x its picture has ... bytes, and one of this size and format has ...");
+    assert_eq!(reasons(&[]), "");
 }

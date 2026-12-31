@@ -36,6 +36,13 @@ fn well_guard_on() -> bool {
     *ON.get_or_init(|| !std::env::var("XIAOHU_NATIVE_CRAWL_WELL_GUARD").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
 }
 
+/// `XIAOHU_NATIVE_CRAWL_STRAYED_GUARD=1` treats WDDM-demoted card memory (`super::strayed`) as a full-card stall so copies are not written down (OFF by default).
+/// Strayed-memory crawl guard (OreoFR, after ka1qux, GPL-3.0-or-later).
+fn strayed_guard_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_CRAWL_STRAYED_GUARD"))
+}
+
 /// What the note says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Note {
@@ -113,6 +120,12 @@ fn is_over([used, room]: [u64; 2]) -> bool {
     used > room + room / 10
 }
 
+/// Whether memory is why a frame takes long: far more in use than there is room for, or (with `XIAOHU_NATIVE_CRAWL_STRAYED_GUARD=1`) so much `outside`
+/// the card, put there by Windows ([`super::strayed`]), that every read of it goes over the bus.
+fn is_memory(used: Option<[u64; 2]>, outside: u64, guard_strayed: bool) -> bool {
+    used.is_some_and(is_over) || (guard_strayed && outside >= super::strayed::WORTH_A_WORD)
+}
+
 /// The card took so many milliseconds for each of the frames that were looked at.
 pub(super) fn took(ms: f64) {
     let Some(file) = FILE.get() else { return };
@@ -120,7 +133,7 @@ pub(super) fn took(ms: f64) {
     if NEVER.load(Relaxed) {
         return;
     }
-    if super::card::memory_used().is_some_and(is_over) {
+    if is_memory(super::card::memory_used(), super::strayed::bytes(), strayed_guard_on()) {
         return;
     }
     let pc = PC.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -182,6 +195,19 @@ mod tests {
         let mib = |used: u64, room: u64| is_over([used << 20, room << 20]);
         assert!(mib(14091, 10312) && mib(14485, 10342));
         assert!(!mib(6293, 7065) && !mib(7200, 7065) && !mib(0, 0));
+    }
+
+    /// A card with room to spare by its own count, of which Windows has moved a part out: copies are no help there either.
+    #[test]
+    fn a_card_whose_memory_lies_outside_is_slow_for_that() {
+        if std::env::var_os("XIAOHU_NATIVE_CRAWL_STRAYED_GUARD").is_none() {
+            assert!(!strayed_guard_on());
+        }
+        let mib = |used: u64, room: u64, outside: u64, on: bool| is_memory(Some([used << 20, room << 20]), outside << 20, on);
+        assert!(mib(6200, 7030, 192, true) && mib(6200, 7030, 64, true) && is_memory(None, 192 << 20, true));
+        assert!(mib(14091, 10312, 0, true) && mib(14091, 10312, 0, false));
+        assert!(!mib(6200, 7030, 0, true) && !mib(6200, 7030, 63, true) && !is_memory(None, 0, true));
+        assert!(!mib(6200, 7030, 192, false) && !is_memory(None, 192 << 20, false));
     }
 
     #[test]

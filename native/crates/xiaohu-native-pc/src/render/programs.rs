@@ -117,7 +117,14 @@ const USUAL_COMPLETE_MOST: usize = 6_144;
 /// `usual`'s neighbour table when a draw misses (`XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE=1`, off by default).
 pub(super) fn complete_at_start() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
-        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE");
+        let asked = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE");
+        // (Each takes 0.3 to 0.5 MB of the PC's memory. With 16 GB or less the game has none to spare.)
+        let on = asked && !crate::system::ram::is_careful();
+        if asked && !on {
+            tracing::info!(
+                "PC renderer: a PC with 16 GB of memory or less: a start makes no more pipelines than ever (XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE=1 rests, but for XIAOHU_NATIVE_SMALL_PC=0)"
+            );
+        }
         if on {
             tracing::info!(
                 "PC renderer: a start fills the pipeline room (keeping {} for mirrors) and fetches usual neighbours on a miss (XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE=1)",
@@ -168,7 +175,8 @@ fn ahead_limit(
 fn usual_limit(most: usize, complete: bool, mirrors_on: bool, nearly_all: impl FnOnce() -> bool) -> usize {
     if complete {
         let reserve = if mirrors_on && most > MIRROR_RESERVE { MIRROR_RESERVE } else { 0 };
-        (most - reserve).min(USUAL_COMPLETE_MOST)
+        // (Where more may stay than that is made for, it is never fewer than without the switch.)
+        (most - reserve).min(USUAL_COMPLETE_MOST).max(at_start(most, false))
     } else {
         at_start(most, nearly_all())
     }
@@ -720,6 +728,8 @@ mod tests {
         assert_eq!(ahead_limit(roomy, true, false, true, || false, || false), 6_144);
         assert_eq!(ahead_limit(roomy, true, false, true, || true, || false), 8_192 - MIRROR_RESERVE);
         assert_eq!(usual_limit(roomy, true, true, || false), 6_144);
+        // A PC with so much memory that 16,384 may stay has as many with it as without.
+        assert_eq!([true, false].map(|on| usual_limit(16_384, on, true, || false)), [12_288; 2]);
         // Without MIRRORS_AHEAD, all 4,096 slots go to ahead/usual.
         assert_eq!(ahead_limit(small, true, false, false, || false, || false), 4_096);
         assert_eq!(usual_limit(small, true, false, || false), 4_096);

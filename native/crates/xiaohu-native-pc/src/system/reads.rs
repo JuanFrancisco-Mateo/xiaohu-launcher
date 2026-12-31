@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 
 use xiaohu_native_formats::bcpack::{self, Tables};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, WaitOnAddress, WakeByAddressAll,
+    GetCurrentThread, GetThreadPriority, INFINITE, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    WaitOnAddress, WakeByAddressAll,
 };
 
-use super::files::File;
-use super::prepared::{Kept, Prepared};
+use super::files::{File, Sectors};
+use super::prepared::{Fill, Form, Kept, Prepared};
+use super::reads_waits::{self, At};
 use super::store::{Key, Store};
 use crate::render::{Landing, landed, landing};
 
@@ -56,7 +58,7 @@ impl Read {
     /// kept unpacked, and is large by itself.)
     fn piece(&self) -> Option<(&'static File, u64, u64)> {
         if let Some(kept) = &self.kept {
-            return Some((kept.file, kept.at, kept.at + u64::from(kept.bytes)));
+            return Some((kept.file, kept.at, kept.at + u64::from(kept.stored)));
         }
         let Source::File(file, at) = self.from else { return None };
         let fits = !matches!(self.packing, Packing::Blocks(_)) && self.stored > 0 && self.bytes > 0 && self.to != 0 && !file.each_by_itself();
@@ -87,10 +89,15 @@ impl Left {
     }
 
     fn one_less(&self, ok: bool) {
-        if !ok {
-            self.failed.fetch_add(1, SeqCst);
+        self.less(1, u32::from(!ok));
+    }
+
+    /// So many are done, of which so many did not work.
+    fn less(&self, reads: u32, failed: u32) {
+        if failed != 0 {
+            self.failed.fetch_add(failed, SeqCst);
         }
-        if self.reads.fetch_sub(1, SeqCst) == 1 {
+        if self.reads.fetch_sub(reads, SeqCst) == reads {
             // SAFETY: an address nobody writes through here.
             unsafe { WakeByAddressAll(self.reads.as_ptr().cast()) };
         }
@@ -148,6 +155,10 @@ struct Lanes {
 
 impl Lanes {
     const PRICE: [u64; 3] = [1, 4, 16];
+    /// Unpacking is done by one thread for all of them, so they are not too many.
+    const TOGETHER: u64 = 256 << 10;
+    /// Smaller packed batch when `XIAOHU_NATIVE_READS_BURST=1`, so woken helpers unpack bursts in parallel.
+    const TOGETHER_BURST: u64 = 128 << 10;
 
     fn add(&mut self, lane: usize, reads: impl Iterator<Item = Underway>) {
         // (One that had nothing to do cannot save up for later.)
@@ -184,16 +195,19 @@ impl Lanes {
     /// The engine asks for most things in pieces of 64 KB unpacked, one behind the other. A drive that is behind gives so many answers a second,
     /// and hardly fewer if each has more: a player's gave 4,000 reads of 35 KB and no more, however many stood in line. On a fast one 8 threads got
     /// 412 MB/s piece by piece, and 580 with three in each read.
+    #[cfg(test)]
     fn behind(&mut self, lane: usize, first: &Read) -> Vec<Underway> {
-        /// Unpacking is done by one thread for all of them, so they are not too many.
-        const TOGETHER: u64 = 256 << 10;
+        self.behind_up_to(lane, first, Self::TOGETHER)
+    }
+
+    fn behind_up_to(&mut self, lane: usize, first: &Read, packed_most: u64) -> Vec<Underway> {
         /// (What was prepared needs no unpacking.)
         const PREPARED: u64 = 1 << 20;
         /// What lies between two of them is read, too.
         const GAP: u64 = 4 << 10;
         let mut all = Vec::new();
         let Some((file, from, mut end)) = first.piece() else { return all };
-        let most = if first.kept.is_some() { PREPARED } else { TOGETHER };
+        let most = if first.kept.is_some_and(|kept| kept.form == Form::Raw) { PREPARED } else { packed_most };
         while let Some((_, _, its_end)) = self.waiting[lane].front().and_then(|next| next.read.piece()).filter(|&(other, at, its_end)| {
             std::ptr::eq(file, other) && (end..=end + GAP).contains(&at) && its_end - from <= most
         }) {
@@ -264,6 +278,26 @@ struct Counts {
     /// That waited for [`LATE`] or longer.
     late: AtomicU64,
     failed: AtomicU64,
+    /// End-to-end asked-to-there latency (microseconds), recorded only when [`ahead_measure`] is on.
+    asked_reads: AtomicU64,
+    asked_us: AtomicU64,
+    asked_most_us: AtomicU64,
+    asked_kept_reads: AtomicU64,
+    asked_kept_us: AtomicU64,
+    asked_unpacked_reads: AtomicU64,
+    asked_unpacked_us: AtomicU64,
+}
+
+/// `XIAOHU_NATIVE_PC_AHEAD_MEASURE=1` (off by default): log asked-to-there read and texture latency, prepared pool bytes, and textures not at full size.
+pub(super) fn ahead_measure() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_AHEAD_MEASURE");
+        if on {
+            tracing::info!("files: asked-to-there times, prepared pool bytes, and texture fullness are logged (XIAOHU_NATIVE_PC_AHEAD_MEASURE=1)");
+        }
+        on
+    })
 }
 
 /// A read that waited for so long is not one of many that can wait.
@@ -291,6 +325,19 @@ fn no_starve() -> bool {
     })
 }
 
+/// `XIAOHU_NATIVE_READS_BATCH=1` (off until it is measured): what one read of the drive had for several is copied once less where it was read past Windows' memory for files,
+/// and all of them are told of at once: one lock the engine's threads may wait for, not one for each.
+fn batches() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_READS_BATCH");
+        if on {
+            tracing::info!("files: reads that lie one behind the other are told of together (XIAOHU_NATIVE_READS_BATCH=1)");
+        }
+        on
+    })
+}
+
 /// How a read is unpacked: the helpers' stand behind the game's threads. (What plays next does not, whoever does it. Neither does what is late: on
 /// a processor that is busy with the game on all its threads the helpers came to nothing, and what they had begun came last of all. A player's log,
 /// 6 threads: 39 MiB a second for each of ours, for 200 to 800 elsewhere, up to 2,700 reads waiting and the longest 1 to 3 s all the time; the
@@ -305,6 +352,19 @@ fn unpacked_at(helps: bool, lane: usize, waited: Duration) -> THREAD_PRIORITY {
     unpacked_at_with(helps, lane, waited, false)
 }
 
+/// `XIAOHU_NATIVE_READS_BURST=1` (off until measured): wake helpers once more reads wait than primary threads can hold,
+/// cap 1-thread packed coalescing to 128 KiB stored (~3-4 pieces), and wake only as many threads as needed.
+fn burst_reads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_READS_BURST");
+        if on {
+            tracing::info!("files: burst helper wakes and 128 KiB packed batches active (XIAOHU_NATIVE_READS_BURST=1)");
+        }
+        on
+    })
+}
+
 /// The threads and what they have to do.
 struct Reads {
     lanes: Mutex<Lanes>,
@@ -314,12 +374,18 @@ struct Reads {
     help_from: usize,
     /// When more wait than this, all the threads have something to do.
     enough: usize,
+    /// Stored-byte cap for coalesced packed batches ([`Lanes::TOGETHER`] or [`Lanes::TOGETHER_BURST`]).
+    packed_together: u64,
+    /// Whether `XIAOHU_NATIVE_READS_BURST=1` is active for this pool.
+    burst: bool,
     places: Mutex<Places>,
     numbers: AtomicU64,
     store: Option<Store>,
     /// Nothing without its switch ([`uses_prepared`]).
     prepared: OnceLock<Prepared>,
     tables: Option<Tables>,
+    /// [`batches`].
+    batches: bool,
     counts: Counts,
 }
 
@@ -336,6 +402,8 @@ struct Room {
     other: Vec<u8>,
     /// What one read of the drive had for several.
     together: Vec<u8>,
+    /// The same where [`batches`] is on.
+    sectors: Sectors,
     unpacker: Option<xiaohu_native_deflate::Decompressor>,
     /// How high its thread stands while it unpacks; `None`: it is not one of ours, and stays as it is.
     unpacks_at: Option<THREAD_PRIORITY>,
@@ -357,9 +425,27 @@ struct Room {
 /// behind them, the helpers' behind everybody's unless the read is urgent.
 const READS_AT: THREAD_PRIORITY = THREAD_PRIORITY_ABOVE_NORMAL;
 
-fn stand(at: THREAD_PRIORITY) {
+/// Whether it stands there now.
+fn stand(at: THREAD_PRIORITY) -> bool {
     // SAFETY: this thread's own priority.
-    let _ = unsafe { SetThreadPriority(GetCurrentThread(), at) };
+    unsafe { SetThreadPriority(GetCurrentThread(), at) != 0 }
+}
+
+/// Does what is done under a lock that threads wait for which read, or which ask for reads. Whoever holds one does not stand behind the game's: where the processor is full he
+/// would be put aside with it in his hand, and they would wait until his turn comes again.
+pub(super) fn ahead<T>(does: impl FnOnce() -> T) -> T {
+    /// (Also where it fails in a way nobody thought of.)
+    struct Back(THREAD_PRIORITY);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            stand(self.0);
+        }
+    }
+    // SAFETY: this thread's own priority.
+    let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+    // (Made only where it was raised: one that is made and thrown away sets the priority, too.)
+    let _back = (before < READS_AT && stand(READS_AT)).then(|| Back(before));
+    does()
 }
 
 /// [`unpacked_at_with`] where what brings textures stands beside the engine's workers ([`xiaohu_native_core::few::eight_as_four`]): what has waited is unpacked there, not
@@ -377,8 +463,8 @@ impl Room {
     fn stand_at(&mut self, target: THREAD_PRIORITY) {
         if let Some(now) = &mut self.now_at
             && *now != target
+            && stand(target)
         {
-            stand(target);
             *now = target;
             #[cfg(test)]
             {
@@ -427,27 +513,50 @@ fn part(buffer: &mut Vec<u8>, bytes: usize) -> &mut [u8] {
 impl Reads {
     /// With `threads` threads and [`helpers`].
     fn new(threads: usize, store: Option<Store>) -> Reads {
+        Self::with_burst(threads, store, burst_reads())
+    }
+
+    fn with_burst(threads: usize, store: Option<Store>, burst: bool) -> Reads {
         let tables = Tables::builtin().inspect_err(|why| tracing::error!("files: no packed texture can be read: {why:?}")).ok();
+        let help_from = if burst {
+            threads
+        } else if no_starve() {
+            threads * 2
+        } else {
+            threads * 4
+        };
         Reads {
             lanes: Mutex::default(),
             more: Condvar::new(),
             help: Condvar::new(),
-            help_from: if no_starve() { threads * 2 } else { threads * 4 },
+            help_from,
             enough: threads,
+            packed_together: if burst { Lanes::TOGETHER_BURST } else { Lanes::TOGETHER },
+            burst,
             places: Mutex::default(),
             numbers: AtomicU64::new(1),
             store,
             prepared: OnceLock::new(),
             tables,
+            batches: batches(),
             counts: Counts::default(),
         }
+    }
+
+    /// (Both locks are taken here alone, so that somebody can count who waits for them: [`reads_waits`].)
+    fn places(&self) -> MutexGuard<'_, Places> {
+        reads_waits::lock(At::Places, &self.places)
+    }
+
+    fn lanes(&self) -> MutexGuard<'_, Lanes> {
+        reads_waits::lock(At::Lanes, &self.lanes)
     }
 
     /// Begins with these, when their turn comes.
     fn start(&self, lane: usize, mut reads: Vec<Underway>) {
         let first = self.numbers.fetch_add(reads.len() as u64, Relaxed);
         {
-            let mut places = lock(&self.places);
+            let mut places = self.places();
             for (underway, number) in reads.iter_mut().zip(first..) {
                 underway.number = number;
                 if matches!(underway.landing, Landing::There) {
@@ -457,13 +566,32 @@ impl Reads {
         }
         let n = reads.len();
         let waiting = {
-            let mut lanes = lock(&self.lanes);
+            let mut lanes = self.lanes();
             lanes.add(lane, reads.into_iter());
             lanes.waiting()
         };
-        if n == 1 { self.more.notify_one() } else { self.more.notify_all() }
+        if self.burst && n < self.enough {
+            for _ in 0..n {
+                self.more.notify_one();
+            }
+        } else if n == 1 {
+            self.more.notify_one();
+        } else {
+            self.more.notify_all();
+        }
         if waiting >= self.help_from {
-            self.help.notify_all();
+            if self.burst {
+                let need = waiting - self.help_from + 1;
+                if need < helpers(self.enough) {
+                    for _ in 0..need {
+                        self.help.notify_one();
+                    }
+                } else {
+                    self.help.notify_all();
+                }
+            } else {
+                self.help.notify_all();
+            }
         }
     }
 
@@ -473,7 +601,7 @@ impl Reads {
         let mut room = Room::for_worker();
         loop {
             let (lane, next, behind) = {
-                let mut lanes = lock(&self.lanes);
+                let mut lanes = self.lanes();
                 let (lane, next) = loop {
                     let next = if helps { lanes.next_for_help(self.help_from) } else { lanes.take() };
                     if let Some(next) = next {
@@ -482,7 +610,7 @@ impl Reads {
                     let wakes = if helps { &self.help } else { &self.more };
                     lanes = wakes.wait(lanes).unwrap_or_else(|e| e.into_inner());
                 };
-                let behind = if lanes.waiting() > self.enough { lanes.behind(lane, &next.read) } else { Vec::new() };
+                let behind = if lanes.waiting() > self.enough { lanes.behind_up_to(lane, &next.read, self.packed_together) } else { Vec::new() };
                 (lane, next, behind)
             };
             let waited = next.since.elapsed();
@@ -505,29 +633,42 @@ impl Reads {
         let (Some((file, from, _)), Some((_, _, end))) = (first.read.piece(), ends) else {
             return std::iter::once(first).chain(behind).for_each(|one| self.finish(one, None, room));
         };
+        // (Where all of them are in memory nothing is read for them.)
+        if super::hot_rpf::is_on() && first.read.kept.is_none() && std::iter::once(&first).chain(&behind).all(|one| super::hot_rpf::has(&one.read)) {
+            return std::iter::once(first).chain(behind).for_each(|one| self.finish(one, None, room));
+        }
         // (What was prepared can be had from the game's own file, too: nobody waits for it.)
         let kept = first.read.kept.is_some();
         if first.read.kept.as_ref().is_some_and(|kept| self.prepared.get().is_some_and(|p| p.is_off_for(kept))) {
             return std::iter::once(first).chain(behind).for_each(|one| self.finish(one, None, room));
         }
         room.stand_at(READS_AT);
-        let mut together = std::mem::take(&mut room.together);
-        let bytes = part(&mut together, (end - from) as usize);
+        let (mut together, mut sectors) = (std::mem::take(&mut room.together), std::mem::take(&mut room.sectors));
+        let len = (end - from) as usize;
         let began = Instant::now();
-        let read = if kept { file.read_once(from, bytes) } else { file.read(from, bytes) }.is_ok();
+        let bytes: Option<&[u8]> = if kept && self.batches {
+            sectors.read_once(file, from, len).ok()
+        } else {
+            let bytes = part(&mut together, len);
+            let read = if kept { file.read_once(from, bytes) } else { file.read(from, bytes) }.is_ok();
+            if read { Some(&*bytes) } else { None }
+        };
         let took = began.elapsed();
         self.counts.reading.fetch_add(took.as_micros() as u64, Relaxed);
         self.counts.together.fetch_add(behind.len() as u64, Relaxed);
         let mut done = Vec::with_capacity(1 + behind.len());
         for one in std::iter::once(first).chain(behind) {
             // (If it could not be read, each is by itself: perhaps some can.)
-            let had = one.read.piece().filter(|_| read).map(|(_, at, end)| &bytes[(at - from) as usize..(end - from) as usize]);
-            room.drive = had.map_or(Duration::ZERO, |had| took.mul_f64(had.len() as f64 / bytes.len().max(1) as f64));
+            let had = bytes.and_then(|bytes| one.read.piece().map(|(_, at, end)| &bytes[(at - from) as usize..(end - from) as usize]));
+            room.drive = had.map_or(Duration::ZERO, |had| took.mul_f64(had.len() as f64 / len.max(1) as f64));
             let ok = self.run_one(&one, had, room);
             done.push((one, ok));
         }
         room.stand_at(READS_AT);
-        room.together = together;
+        (room.together, room.sectors) = (together, sectors);
+        if self.batches {
+            return self.complete_all(done);
+        }
         for (one, ok) in done {
             self.complete(one, ok);
         }
@@ -555,9 +696,27 @@ impl Reads {
         }
     }
 
+    /// How long it was from the moment a read was asked for until its bytes were in their place ([`ahead_measure`]).
+    fn took(&self, read: &Read, since: Instant) {
+        if !ahead_measure() {
+            return;
+        }
+        let took = since.elapsed().as_micros() as u64;
+        self.counts.asked_reads.fetch_add(1, Relaxed);
+        self.counts.asked_us.fetch_add(took, Relaxed);
+        self.counts.asked_most_us.fetch_max(took, Relaxed);
+        if read.kept.is_some() {
+            self.counts.asked_kept_reads.fetch_add(1, Relaxed);
+            self.counts.asked_kept_us.fetch_add(took, Relaxed);
+        } else if read.packing != Packing::None {
+            self.counts.asked_unpacked_reads.fetch_add(1, Relaxed);
+            self.counts.asked_unpacked_us.fetch_add(took, Relaxed);
+        }
+    }
+
     /// Marks one read finished at [`READS_AT`], so locks shared with engine threads are never held at `BELOW_NORMAL`.
     fn complete(&self, underway: Underway, ok: bool) {
-        let Underway { read, landing, left, number, .. } = underway;
+        let Underway { read, landing, left, since, number } = underway;
         let there = matches!(landing, Landing::There);
         self.counts.reads.fetch_add(1, Relaxed);
         if !ok {
@@ -565,9 +724,41 @@ impl Reads {
         }
         landed(landing, read.bytes as usize, ok);
         if there {
-            lock(&self.places).remove(read.to, number);
+            self.places().remove(read.to, number);
         }
         left.one_less(ok);
+        self.took(&read, since);
+    }
+
+    /// [`Self::complete`] for all that one read of the drive was for: none of them is being read into any more before anybody hears of one.
+    fn complete_all(&self, done: Vec<(Underway, bool)>) {
+        self.counts.reads.fetch_add(done.len() as u64, Relaxed);
+        self.counts.failed.fetch_add(done.iter().filter(|(_, ok)| !*ok).count() as u64, Relaxed);
+        if done.iter().any(|(one, _)| matches!(one.landing, Landing::There)) {
+            let mut places = self.places();
+            for (one, _) in done.iter().filter(|(one, _)| matches!(one.landing, Landing::There)) {
+                places.remove(one.read.to, one.number);
+            }
+        }
+        // (Those one behind the other that the same one waits for. They come in the order they were read in.)
+        let mut last: Option<(Arc<Left>, u32, u32)> = None;
+        for (Underway { read, landing, left, since, .. }, ok) in done {
+            landed(landing, read.bytes as usize, ok);
+            self.took(&read, since);
+            let failed = u32::from(!ok);
+            last = Some(match last.take() {
+                Some((same, reads, bad)) if Arc::ptr_eq(&same, &left) => (same, reads + 1, bad + failed),
+                other => {
+                    if let Some((other, reads, bad)) = other {
+                        other.less(reads, bad);
+                    }
+                    (left, 1, failed)
+                }
+            });
+        }
+        if let Some((left, reads, bad)) = last {
+            left.less(reads, bad);
+        }
     }
 
     /// Whether the bytes are in their place. If not, there are noughts.
@@ -585,16 +776,31 @@ impl Reads {
         // (What was prepared goes first. If that is not what it was, all goes on as if there were nothing.)
         let had = match &read.kept {
             Some(kept) => {
-                if had.is_none() {
-                    room.stand_at(READS_AT);
-                }
-                if self.from_prepared(kept, had, drive, out) {
+                // (Also where its bytes are there: the one before it may have been damaged and unpacked, and this one may take locks others wait for.)
+                room.stand_at(READS_AT);
+                if self.from_prepared(kept, had, drive, out, room) {
                     return true;
                 }
                 None
             }
             None => had,
         };
+        if super::hot_rpf::is_on() {
+            room.stand_at(READS_AT);
+            if let Some(n) = super::hot_rpf::get(read, out) {
+                self.counts.kept.fetch_add(1, Relaxed);
+                self.counts.stored.fetch_add(u64::from(read.stored), Relaxed);
+                self.counts.bytes.fetch_add(n as u64, Relaxed);
+                // (What stays in memory is asked for most. If the drive had no time for it before, it is laid in now, or the next start has to unpack it again.)
+                if let Some(prepared) = self.prepared.get()
+                    && prepared.lays_in()
+                {
+                    prepared.keep(read, &out[..n], None);
+                }
+                super::archives::was_read(read, &out[..n]);
+                return true;
+            }
+        }
         room.whose = super::unpack_cost::whose(read);
         let began = Instant::now();
         let (mut why, mut damaged) = (String::new(), true);
@@ -607,12 +813,19 @@ impl Reads {
                     out[n..].fill(0);
                     self.counts.stored.fetch_add(u64::from(read.stored), Relaxed);
                     self.counts.bytes.fetch_add(n as u64, Relaxed);
+                    if super::hot_rpf::is_on() {
+                        // (This thread stays where it unpacks: a large copy is work, too. It stands higher only while it has a lock.)
+                        super::hot_rpf::put(read, &out[..n]);
+                    }
                     if let Some(prepared) = self.prepared.get() {
                         // (The other threads wait for that lock. Whoever holds it is not to stand behind the game's.)
                         if prepared.lays_in() {
                             room.stand_at(READS_AT);
                         }
                         prepared.keep(read, &out[..n], (!room.was_kept).then(|| began.elapsed() + drive));
+                    }
+                    if read.packing == Packing::None && super::archives::is_on() {
+                        room.stand_at(READS_AT);
                     }
                     super::archives::was_read(read, &out[..n]);
                     return true;
@@ -633,6 +846,7 @@ impl Reads {
                     self.counts.bytes.fetch_add(n as u64, Relaxed);
                     static SAID: AtomicU64 = AtomicU64::new(0);
                     if SAID.fetch_add(1, Relaxed) < 32 {
+                        room.stand_at(READS_AT);
                         tracing::warn!(
                             "files: {} bytes of {} at {at:#x} are damaged in the PC's memory ({why}); on the drive they are as they should be, and were taken from there",
                             read.stored,
@@ -645,8 +859,10 @@ impl Reads {
                 Some(Err(Wrong::Gone(wrong))) => why = format!("{why}; from the drive itself: {wrong}"),
                 None => {}
             }
+            room.stand_at(READS_AT);
             tell_of(&file.name);
         }
+        room.stand_at(READS_AT);
         said(read, &why);
         out.fill(0);
         false
@@ -654,10 +870,13 @@ impl Reads {
 
     /// Fills `out` with what was prepared, and noughts behind it. `false`: it cannot be read, or is not what was laid in. `had`: as in [`Self::do_it`],
     /// and `drive` what this one had of the time that took.
-    fn from_prepared(&self, kept: &Kept, had: Option<&[u8]>, drive: Duration, out: &mut [u8]) -> bool {
+    fn from_prepared(&self, kept: &Kept, had: Option<&[u8]>, drive: Duration, out: &mut [u8], room: &mut Room) -> bool {
         // (Hundreds may wait that were told of it before the drive was given up. Not each of them has to find that out.)
         if self.prepared.get().is_some_and(|p| p.is_off_for(kept)) {
             return false;
+        }
+        if kept.form == Form::Packed {
+            return self.from_packed(kept, had, drive, out, room);
         }
         let began = Instant::now();
         let n = kept.bytes as usize;
@@ -682,6 +901,46 @@ impl Reads {
             self.counts.bytes.fetch_add(n as u64, Relaxed);
         }
         right
+    }
+
+    /// The same of a piece that lies there packed ([`super::packed`]). It is unpacked where the game's own streams are, and stands there in the time it took.
+    fn from_packed(&self, kept: &Kept, had: Option<&[u8]>, drive: Duration, out: &mut [u8], room: &mut Room) -> bool {
+        let began = Instant::now();
+        let mut own = std::mem::take(&mut room.packed);
+        let (read, stored) = match had.and_then(|had| had.get(..kept.stored as usize)) {
+            Some(had) => (true, had),
+            None => {
+                let there = part(&mut own, kept.stored as usize);
+                (kept.file.read_once(kept.at, there).is_ok(), &*there)
+            }
+        };
+        let reading = began.elapsed();
+        let mut n = None;
+        if read {
+            if let Some(at) = room.unpacks_at {
+                room.stand_at(at);
+            }
+            let began = Instant::now();
+            n = kept.unpack(stored, out);
+            self.counts.unpacking.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        }
+        let took = began.elapsed() + drive;
+        room.packed = own;
+        room.tidy();
+        if n.is_none() {
+            // (That is written down under a lock the others wait for: whoever has it is not to stand behind the game's.)
+            room.stand_at(READS_AT);
+        }
+        if let Some(prepared) = self.prepared.get() {
+            if n.is_some() { prepared.was_there(kept, took) } else { prepared.was_wrong(kept, read) }
+        }
+        let Some(n) = n else { return false };
+        out[n..].fill(0);
+        self.counts.reading.fetch_add(reading.as_micros() as u64, Relaxed);
+        self.counts.kept.fetch_add(1, Relaxed);
+        self.counts.stored.fetch_add(u64::from(kept.stored), Relaxed);
+        self.counts.bytes.fetch_add(n as u64, Relaxed);
+        true
     }
 
     /// The same with the bytes the drive has, past Windows' copy in memory, which may be what is damaged. `None`: a mod changes what is read, and does
@@ -714,7 +973,8 @@ impl Reads {
             room.stand_at(READS_AT);
         }
         let key = match (read.packing, read.from, &self.store) {
-            (Packing::Blocks(format), Source::File(file, at), Some(store)) if !file.each_by_itself() => {
+            // (Who has written a jump over Windows' reads is seen by the second question alone.)
+            (Packing::Blocks(format), Source::File(file, at), Some(store)) if !file.each_by_itself() && !super::file_reads::came_with_mods() => {
                 let key = Key::new(file, at, read.stored, read.bytes, format);
                 let began = Instant::now();
                 let n = store.get(&key, &file.name, out, &mut room.other);
@@ -758,7 +1018,8 @@ impl Reads {
         let n = n?;
         super::unpack_cost::is_over(cost, room.whose, n);
         self.counts.unpacking.fetch_add(took.as_micros() as u64, Relaxed);
-        if let Some((store, key, file)) = key {
+        // (Asked once more: a mod may have come while this was read, and what it changed is not to be there at the next start without it.)
+        if let Some((store, key, file)) = key.filter(|_| !super::file_reads::came_with_mods()) {
             room.stand_at(READS_AT);
             store.keep(key, &file.name, &out[..n]);
         }
@@ -844,7 +1105,7 @@ pub(super) fn now(all: Vec<Read>) -> bool {
 
 /// Whether something is being read into these bytes.
 pub(super) fn into(at: usize, bytes: usize) -> bool {
-    READS.get().is_some_and(|reads| lock(&reads.places).any_in(at, bytes))
+    READS.get().is_some_and(|reads| reads.places().any_in(at, bytes))
 }
 
 /// How many were read with the one before, since somebody asked how it goes.
@@ -855,7 +1116,22 @@ pub(super) fn together() -> u64 {
 
 /// How long the read has waited for its turn that waits the longest now.
 pub(super) fn longest_now() -> Duration {
-    READS.get().map_or(Duration::ZERO, |reads| lock(&reads.lanes).longest())
+    READS.get().map_or(Duration::ZERO, |reads| reads.lanes().longest())
+}
+
+/// How many pieces of textures were asked for since the start, and how many of them were prepared; nothing: nothing prepared is used.
+pub(super) fn prepared_so_far() -> Option<[u64; 2]> {
+    READS.get()?.prepared.get()?.so_far()
+}
+
+/// Whether the game's reading threads have any reads waiting in queue (or a read waiting >= 10 ms).
+pub(super) fn busy_now() -> bool {
+    READS.get().is_some_and(|reads| {
+        ahead(|| {
+            let lanes = reads.lanes();
+            lanes.waiting() > 0 || lanes.longest() >= Duration::from_millis(10)
+        })
+    })
 }
 
 /// How it goes, for the log.
@@ -863,9 +1139,31 @@ pub(super) fn line() -> String {
     let Some(reads) = READS.get() else { return "files: none yet".into() };
     let take = |count: &AtomicU64| count.swap(0, Relaxed);
     let (counts, mb) = (&reads.counts, |bytes: u64| bytes as f64 / (1 << 20) as f64);
-    let waiting = lock(&reads.lanes).waiting();
+    let waiting = reads.lanes().waiting();
+    let asked_line = if ahead_measure() {
+        let n = take(&counts.asked_reads);
+        let all = take(&counts.asked_us);
+        let most = take(&counts.asked_most_us);
+        let kn = take(&counts.asked_kept_reads);
+        let kus = take(&counts.asked_kept_us);
+        let un = take(&counts.asked_unpacked_reads);
+        let uus = take(&counts.asked_unpacked_us);
+        if n > 0 {
+            format!(
+                "; asked to there: {:.2} ms ({:.1} max, {n} reads; prepared {:.2} ms of {kn}, unpacked {:.2} ms of {un})",
+                all as f64 / 1000.0 / n as f64,
+                most as f64 / 1000.0,
+                kus as f64 / 1000.0 / kn.max(1) as f64,
+                uus as f64 / 1000.0 / un.max(1) as f64,
+            )
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
     format!(
-        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {} by helpers; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed, {} together with the one before, {} late; {}{}{}",
+        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {} by helpers; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed, {} together with the one before, {} late; {}{}{}{}{}",
         take(&counts.reads),
         mb(take(&counts.stored)),
         mb(take(&counts.bytes)),
@@ -880,7 +1178,9 @@ pub(super) fn line() -> String {
         take(&counts.late),
         reads.store.as_ref().map_or_else(|| "nothing is kept".into(), Store::line),
         reads.prepared.get().map_or_else(String::new, |prepared| format!("; {}", prepared.line())),
-        super::unpack_cost::line()
+        super::hot_rpf::line(),
+        super::unpack_cost::line(),
+        asked_line
     )
 }
 
@@ -920,8 +1220,10 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
 
 /// The game ends: what prepared textures were asked for is written down, if that takes no longer than this.
 pub(super) fn ends(limit: Duration) {
+    /// Where the game lays nothing in there is only that to be written down, and nobody waits longer for it.
+    const COUNTS: Duration = Duration::from_millis(500);
     if let Some(prepared) = READS.get().and_then(|reads| reads.prepared.get())
-        && !prepared.ends(limit)
+        && !prepared.ends(if prepared.may_fill() { limit } else { limit.min(COUNTS) })
     {
         tracing::info!("files: which prepared textures were asked for last is not written down: there was no time");
     }
@@ -929,11 +1231,13 @@ pub(super) fn ends(limit: Duration) {
 
 /// Uses the textures that were prepared in this folder, and lays in what is unpacked from now on, up to so many bytes in all. (What is there is looked through
 /// beside the start: until that is done all is unpacked as ever. Without it the game runs just the same, so whatever fails here is only said.)
-pub(super) fn uses_prepared(folder: std::path::PathBuf, fills: u64) {
-    let prepared = reads().prepared.get_or_init(|| Prepared::new(folder, fills));
+pub(super) fn uses_prepared(folder: std::path::PathBuf, fills: Fill) {
+    let prepared = reads().prepared.get_or_init(|| Prepared::with_fill(folder, fills));
     let work = move || {
         super::cores::anywhere();
-        // (Nobody waits for what is done here.)
+        // (Nobody waits for what is done here. But not in Windows' background mode: this thread first looks through all that was prepared, also where nothing is laid in, and
+        // would do that behind everything else the drive has to do while the game loads. And in that mode nobody is to share a lock: these are shared with the threads
+        // that read.)
         stand(THREAD_PRIORITY_BELOW_NORMAL);
         prepared.work();
     };

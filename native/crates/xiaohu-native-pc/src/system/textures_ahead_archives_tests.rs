@@ -197,3 +197,46 @@ fn the_world_stands_behind_the_choice() {
     assert_eq!(of("-"), Some((None, None)));
     assert!(["+1", "everything+", "everything+x", "1+-1"].iter().all(|choice| of(choice).is_none()));
 }
+
+/// A list entry spelled with uppercase, forward slashes, or a leading slash still opens the game's archive and never escapes the game folder.
+#[test]
+fn archive_list_with_upper_case_or_other_slashes_still_matches() {
+    let (game, _) = game("ahead-world-case");
+    let (mut lists, _) = archives::lists(&game.at.0.join("ahead"));
+    assert_eq!(lists.len(), 1);
+    lists[0].name = "/Levels/./A.RPF".into();
+    let (mut open, mut pieces) = (Vec::new(), Vec::new());
+    let counts = with_archives(&game.at.0.join("game"), lists, &HashMap::new(), &mut open, &mut pieces);
+    assert_eq!((counts, open.len(), open[0].name.as_str(), pieces.len()), ([1, 0], 1, r"archive levels\a.rpf", 6));
+}
+
+#[path = "textures_ahead_all_tests.rs"]
+mod all_more;
+
+/// Packed, the world lies beside the textures in the same store: found there by what the engine asks with, to the byte. It goes when nobody wants it any more, and the textures stay.
+#[test]
+fn the_world_is_packed_with_the_textures() {
+    // (Its folder stands in the line of the state: so not the word that is looked for there.)
+    let (game, made) = game("ahead-packed-archives");
+    let own = Form::Packed.folder(&game.at.0.join("ahead"));
+    let packed = |what, world| Job { form: Form::Packed, ..job(&game, what, Some(Choice::Everything), world) };
+    let there = || store::state_of(&own, Form::Packed).pieces;
+    let state = |world| packed(What::State, world).state().unwrap();
+    assert_eq!((packed(What::Prepare, None).does(), there()), (Ok(None), 10));
+    let before = state(ALL);
+    assert!(before.contains(r#""state":"part""#) && before.contains(r#""lists":1"#) && !before.contains(r#""world_needs":0"#), "{before}");
+
+    assert_eq!((packed(What::Prepare, ALL).does(), there(), game.right_of(Form::Packed)), (Ok(None), 16, 10));
+    let file = open(&game).0[2].file;
+    let from = Reader::open_as(&own, Form::Packed).unwrap();
+    for (at, piece, says) in made.things.iter().flatten().filter(|(_, piece, _)| piece.packed) {
+        let mut out = vec![0; piece.bytes as usize];
+        let got = from.get(store::id(file, *at, piece.stored, piece.bytes, Packing::Stream).unwrap(), &mut out);
+        assert!(got == Some(out.len()) && out == *says);
+    }
+    drop(from);
+    let after = state(ALL);
+    assert!(after.contains(r#""state":"ready""#) && after.contains(r#""world_needs":0"#), "{after}");
+    assert_eq!(packed(What::Check, None).does(), Ok(None));
+    assert_eq!((packed(What::Prepare, None).does(), there(), game.right_of(Form::Packed)), (Ok(None), 10, 10));
+}

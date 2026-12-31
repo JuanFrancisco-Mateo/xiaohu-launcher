@@ -251,7 +251,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-met".into(), Box::new(move || {
             let make = |of: &_| drop(r.programs.pipelines.prepare(of, false));
             // (With `XIAOHU_NATIVE_PC_RENDER_RELATIVES=1` one after the other, and the forms that fade.)
-            let one_by_one = super::relative::on().then(|| {
+            let one_by_one = (super::relative::on() && !super::filling::amds_compiler()).then(|| {
                 let r = r.clone();
                 super::relative::maker(move |of, quad| r.programs.pipelines.prepare(of, quad))
             });

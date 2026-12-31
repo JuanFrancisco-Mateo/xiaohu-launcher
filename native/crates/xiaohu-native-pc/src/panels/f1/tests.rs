@@ -73,6 +73,16 @@ fn a_menu_file_that_cannot_be_read_is_not_written_over() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// "Load more shaders at the start" is off by itself, and counts from the next start on.
+#[test]
+fn more_shaders_at_the_start_are_a_row_that_is_off_by_itself() {
+    let row = &extra::STARTS[extra::start("more_shaders").unwrap()];
+    assert_eq!((row.first, row.values[0].0, row.values[1].0), (Some("XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE"), "0", "1"));
+    let nvidia = crate::render::first_card().is_some_and(|(maker, _)| maker == 0x10de);
+    assert!(extra::from_next_start(row.key));
+    assert_eq!([base::begin::has(row.key), base::ready::start(row.key)], [nvidia; 2]);
+}
+
 /// Nothing chosen is whoever can.
 #[test]
 fn who_generates_frames_is_in_the_simple_view() {
@@ -91,6 +101,30 @@ fn the_help_names_only_what_makes_pictures_here() {
     }
 }
 
+/// "Shorter shader waits" is off by itself, counts from the next start on, and says on a Radeon why it is dim.
+#[test]
+fn shorter_waits_are_a_row_for_every_card_but_a_radeon() {
+    let row = &extra::STARTS[extra::start("shorter_waits").unwrap()];
+    assert_eq!((row.first, row.values[0].0, row.values[1].0), (Some("XIAOHU_NATIVE_PC_RENDER_RELATIVES"), "0", "1"));
+    assert!(base::begin::has(row.key));
+    let radeon = crate::render::first_card().is_some_and(|(maker, _)| maker == 0x1002);
+    assert!(extra::from_next_start(row.key) && base::ready::start(row.key) != radeon);
+    let i = extra::start(row.key).unwrap();
+    assert!(extra::STARTS[i].store == extra::Store::Menu && i18n::lookup("look.start.shorter_waits.card").is_some());
+}
+
+/// Options of another program that used to be listed here: choosing one wrote a value the readers take as "not ours" and leaves the default.
+#[test]
+fn the_lists_do_not_offer_the_other_programs_choices() {
+    let gone: [(&str, &[&str]); 2] = [("upscaler", &["dittosr", "xess"]), ("frame_generator", &["ditto"])];
+    for (key, gone) in gone {
+        let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
+        for text in gone {
+            assert!(!def.choices.iter().any(|c| c.text.eq_ignore_ascii_case(text)), "{key}: {text}");
+        }
+    }
+}
+
 #[test]
 fn the_frame_generator_by_itself_is_named() {
     i18n::initialize(Some("en"));
@@ -99,6 +133,19 @@ fn the_frame_generator_by_itself_is_named() {
     assert!(text.contains("auto") && !text.contains("dlss"), "{text}");
     assert!(opt("upscaler").display_text(None).to_lowercase().contains("fsr"));
     assert_eq!(opt("frame_generation").def.target.layer_default(), Some("off"));
+}
+
+/// "Faster ray tracing on NVIDIA" is off by itself, counts from the next start on, stands beside "More fps with ray tracing", and is for NVIDIA's cards alone.
+#[test]
+fn faster_ray_tracing_is_a_row_for_nvidias_cards_alone() {
+    let row = &extra::STARTS[extra::start("faster_rays").unwrap()];
+    assert_eq!((row.first, row.values[0].0, row.values[1].0), (Some(crate::render::faster_rays::SWITCH), "0", "1"));
+    assert_eq!(extra::start("faster_rays"), extra::start("rt_faster").map(|i| i + 1));
+    let nvidia = crate::render::first_card().is_some_and(|(maker, _)| maker == 0x10de);
+    assert!(extra::from_next_start(row.key) && i18n::lookup("look.start.faster_rays.card").is_some());
+    assert_eq!([base::begin::has(row.key), base::ready::start(row.key)], [nvidia; 2]);
+    // (The other rows are asked nothing of the card by it.)
+    assert!(base::begin::has("rt_faster") && base::begin::has("eight_gb") && !base::begin::has("no such row"));
 }
 
 #[test]
@@ -453,7 +500,7 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     extra::set(state().as_mut().unwrap(), row, 1 - before);
     assert_eq!(extra::current(state().as_ref().unwrap(), row), 1 - before);
     // Taken back, a row that is one of the settings is what that is by itself, and not the row's first value.
-    for (key, usual) in [("vignette", "1"), ("depth_of_field", "1"), ("sharpener", "rcas")] {
+    for (key, usual) in [("vignette", "1"), ("depth_of_field", "0"), ("sharpener", "rcas")] {
         let row = extra::start(key).unwrap();
         if extra::fixed(row) {
             continue;
@@ -615,13 +662,30 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
             assert_eq!((menus(), kept()), before, "{key}");
         }
     }
-    for key in ["fps60", "optimised", "reflex_own_lead", "second_queue", "rt_faster", "eight_gb", "aniso", "recording_threads", "stream_budget", "texture_store", "mip_bias", "ray_tracing", "hdr", "rr_raw", "weather", "fg_backend", "ultrawide"] {
+    // "More fps with ray tracing" keeps an Off that was chosen: "Faster ray tracing on NVIDIA" leaves it out then.
+    if std::env::var_os("XIAOHU_NATIVE_RT_FASTER").is_none() {
+        let row = extra::start("rt_faster").unwrap();
+        for (to, line) in [(1, "rt_faster = 1"), (0, "rt_faster = 0")] {
+            extra::set(state().as_mut().unwrap(), row, to);
+            assert!(menus().contains(line), "{}", menus());
+        }
+        // Turned on behind such an Off, that row has all its parts; an Off behind it stays.
+        let faster = extra::start("faster_rays").unwrap();
+        extra::set(state().as_mut().unwrap(), faster, 1);
+        assert!(menus().contains("faster_rays = 1") && !menus().contains("rt_faster"), "{}", menus());
+        extra::set(state().as_mut().unwrap(), row, 0);
+        assert!(menus().contains("faster_rays = 1") && menus().contains("rt_faster = 0"), "{}", menus());
+        extra::set(state().as_mut().unwrap(), faster, 0);
+        menu::set_value(state().as_mut().unwrap(), "rt_faster", None);
+        assert!(!menus().contains("rt_faster") && !menus().contains("faster_rays"), "{}", menus());
+    }
+    for key in ["fps60", "optimised", "reflex_own_lead", "second_queue", "rt_faster", "eight_gb", "sharp_at_speed", "far_detail", "aniso", "recording_threads", "stream_budget", "texture_store", "mip_bias", "ray_tracing", "hdr", "rr_raw", "weather", "fg_backend", "ultrawide"] {
         assert!(extra::start(key).is_some() && extra::from_next_start(key), "{key} is read once, at the start");
     }
     for key in ["vignette", "lens_flare", "ray_reconstruction", "rr_preset", "water_light", "dlss_preset", "stretch", "sensitivity", "vibration_strength", "stats_fps"] {
         assert!(extra::start(key).is_some() && !extra::from_next_start(key), "{key} counts at once");
     }
-    for key in ["look.start.eight_gb.label", "look.start.eight_gb.about", "look.start.rt_faster.label", "look.start.rt_faster.about", "look.start.fps60.label", "look.start.fps60.about", "look.start.optimised.about", "look.start.reflex_own_lead.about", "advice.fps60.card", "menu.choice.optimised_all", "menu.choice.optimised_small"] {
+    for key in ["look.start.eight_gb.label", "look.start.eight_gb.about", "look.start.sharp_at_speed.label", "look.start.sharp_at_speed.about", "look.start.far_detail.label", "look.start.far_detail.about", "look.start.rt_faster.label", "look.start.rt_faster.about", "look.start.fps60.label", "look.start.fps60.about", "look.start.optimised.about", "look.start.reflex_own_lead.about", "advice.fps60.card", "menu.choice.optimised_all", "menu.choice.optimised_small"] {
         assert!(i18n::lookup(key).is_some(), "{key}");
     }
     for key in ["advice.fg_memory.head", "advice.fg_memory.rests", "look.start.fg_keep_full.label", "look.start.fg_keep_full.about", "look.start.fg_room.label", "look.start.fg_room.about"] {

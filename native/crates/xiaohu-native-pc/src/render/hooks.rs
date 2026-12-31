@@ -413,13 +413,16 @@ extern "system" fn before(first: usize, which: u32, second: usize, third: u64) {
     with(first.wrapping_sub(p.back), p.compute, p.name, |r| {
         // (2 and 4: the engine's list is closed for another one in the same segment, to sort its work by what it is for, or gets a word written that says
         // how far the card came. Nobody waits for either, and an end of ours costs a barrier for everything, twice. With the title's compute on queues of its
-        // own somebody does wait for the first: [`parts_for_good`].)
+        // own somebody does wait for the first: [`change_of_kind`].)
         // (With those queues the word may be what one of them goes on with: our work has to stand in front of it. By the engine's own code neither is so:
         // [`lists_go_on`].)
-        let waited_for = ends_there(which, crate::engine::threads_async::kept(), lists_go_on(), which == 2 && parts_for_good(first, second as u32));
+        // (Where something stood between all the same, ours ends at that change of kind.)
+        let change = if which == 2 { change_of_kind(first, second as u32) } else { None };
+        let goes_on = if change.is_some_and(ends_at) { 0 } else { lists_go_on() };
+        let waited_for = ends_there(which, crate::engine::threads_async::kept(), goes_on, change.is_some());
         if matches!(which, 2 | 4) && !waited_for {
             // SAFETY: a call of the engine's with a context this thread has.
-            unsafe { r.goes_on(which == 2) };
+            unsafe { r.goes_on(which == 2, change) };
         } else {
             r.end();
         }
@@ -445,19 +448,28 @@ extern "system" fn before(first: usize, which: u32, second: usize, third: u64) {
 /// The engine's list of context `ctx` is closed here for one of another kind (`kind`), and the title's compute has queues of its own. What the queues wait for of
 /// each other is put between lists by their kind, long after they are recorded. A list of ours that went on over that place would run whole behind it, with
 /// what was drawn in front of it: whoever waits for that has a texture nobody has drawn into yet.
-pub(super) fn parts_for_good(ctx: usize, kind: u32) -> bool {
+///
+/// From which kind to which that is; nothing where the kind stays, or where that compute has no queues of its own.
+pub(super) fn change_of_kind(ctx: usize, kind: u32) -> Option<Kinds> {
     /// In a context: the kind of its list (none: it has not been said).
     const KIND: usize = 8;
+    if !crate::engine::threads_async::kept() {
+        return None;
+    }
     // SAFETY: a context of the engine's, which this thread has: +0x50403a0 compares the same.
-    crate::engine::threads_async::kept() && is_another(unsafe { get(ctx + KIND) }, kind)
+    let now = unsafe { get(ctx + KIND) };
+    is_another(now, kind).then_some([now, kind])
 }
+
+/// The kinds of two lists of the engine's, one closed for the other.
+pub(crate) type Kinds = [u32; 2];
 
 /// As the engine has it: a list whose kind nobody has said yet goes on as one of the first that is said.
 pub(super) fn is_another(now: u32, kind: u32) -> bool {
     now != u32::MAX && now != kind
 }
 
-/// Whether our list ends where the engine closes its own for one of another kind (`which` 2; `parts`: [`parts_for_good`]), or has a word written for the processor
+/// Whether our list ends where the engine closes its own for one of another kind (`which` 2; `parts`: whether that is one, [`change_of_kind`]), or has a word written for the processor
 /// (4) with queues of the card's `beside` the draws. `goes_on`: [`lists_go_on`].
 pub(super) fn ends_there(which: u32, beside: bool, goes_on: u8, parts: bool) -> bool {
     match which {
@@ -467,7 +479,7 @@ pub(super) fn ends_there(which: u32, beside: bool, goes_on: u8, parts: bool) -> 
     }
 }
 
-/// `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON=1` (off until whole runs have shown it): with the title's compute on queues of its own, too, our lists go on where the
+/// `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON=1` (off by itself until whole runs have shown it): with the title's compute on queues of its own, too, our lists go on where the
 /// engine closes its own only to sort its work; `2`: also over a word for the processor. Every end there is a wait for everything and a way home and back for each
 /// texture in use: 69 lists and 2,100 changes of layout a frame more than without those queues, 0.5 to 0.8 ms on an RTX 4070 (30 Dec 2026), also in frames in which
 /// nothing goes to them.
@@ -475,31 +487,83 @@ pub(super) fn ends_there(which: u32, beside: bool, goes_on: u8, parts: bool) -> 
 /// Nobody waits there. The title has one function with which the graphics queue waits for another (`+0x4E39E60`) and one that writes a word behind its work that
 /// another queue waits for (`+0x5378BF0`). Both put it into the open list of the context they are given, and there ours ends in front of it ([`PASSED`], 3 and 5). The 17
 /// and 18 places that ask for them give the context of the thread they run on, as it records; the one table of methods that names them (`+0x61ED4F8`) gives the one
-/// its object holds. What a list is for is compared (`+0x50403A0`) and noted (`+0x369A50`), but not handed on by what closes it (`+0x7270`). If a word, the end of a
-/// batch or a list of somebody else's stands between all the same, [`super::submit`] sees it as the lists go out: [`lists_part_again`].
+/// its object holds. What a list is for is compared (`+0x50403A0`) and noted (`+0x369A50`), but not handed on by what closes it (`+0x7270`).
+///
+/// That is not all of it: on 30 Dec 2026 something stood there twice, in the first frames of the world. It may well be the end of a batch, which only the
+/// processor goes by: without that compute the engine hands over six a frame, however many lists. So [`super::submit`] looks as the lists go out, and ours ends
+/// from then on at the change of kind where a word or such an end stood, and there alone ([`lists_part_again`]).
 fn lists_go_on() -> u8 {
     static ASKED: OnceLock<u8> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
-        let asked = match std::env::var("XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON").as_deref().map(str::trim) {
-            Ok("1") => 1,
-            Ok("2") => 2,
-            _ => 0,
-        };
-        if asked != 0 && crate::engine::threads_async::kept() {
-            tracing::info!("PC renderer: beside the title's compute our lists go on where the engine only sorts its own ({asked})");
+        let asked = goes_on_as(std::env::var("XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON").ok().as_deref());
+        if crate::engine::threads_async::kept() {
+            let what = if asked == 0 { "end where the engine sorts its own" } else { "go on where the engine only sorts its own" };
+            tracing::info!("PC renderer: beside the title's compute our lists {what} (XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON={asked})");
         }
         asked
     });
     if PART_AGAIN.load(Relaxed) { 0 } else { asked }
 }
 
-/// Something stood between a place a list of ours had gone on over and the one where it ran.
+/// What the switch says ([`lists_go_on`]): off without a word, and as every switch with `0`, `off`, `false`, `no` or nothing behind the sign.
+pub(super) fn goes_on_as(said: Option<&str>) -> u8 {
+    match said.map(|text| text.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off" | "false" | "no") => 0,
+        Some("2") => 2,
+        _ => 1,
+    }
+}
+
+/// Something stood between a place a list of ours had gone on over and the one where it ran, and nobody knows what is special there.
 static PART_AGAIN: AtomicBool = AtomicBool::new(false);
 
-/// From here on our lists end again wherever somebody might wait, for the rest of the run.
-pub(super) fn lists_part_again() {
-    if !PART_AGAIN.swap(true, Relaxed) {
-        tracing::warn!("PC renderer: a word, a batch's end or another's list stood where one of ours went on: from here on they end there again");
+/// Changes of kind at which something stood between, as many as there is room for.
+pub(super) struct Changes([AtomicU64; 8]);
+
+static CHANGES: Changes = Changes::new();
+
+impl Changes {
+    pub(super) const fn new() -> Changes {
+        Changes([const { AtomicU64::new(0) }; 8])
+    }
+
+    /// (Nought is a free place. No change comes from a kind nobody has said, which is all ones.)
+    fn code([from, to]: Kinds) -> u64 {
+        (u64::from(from) << 32 | u64::from(to)).wrapping_add(1)
+    }
+
+    pub(super) fn has(&self, change: Kinds) -> bool {
+        self.0.iter().any(|place| place.load(Relaxed) == Self::code(change))
+    }
+
+    /// Whether it is new; nothing: there is no room for one more.
+    pub(super) fn learn(&self, change: Kinds) -> Option<bool> {
+        let code = Self::code(change);
+        self.0.iter().find_map(|place| match place.compare_exchange(0, code, Relaxed, Relaxed) {
+            Ok(_) => Some(true),
+            Err(there) => (there == code).then_some(false),
+        })
+    }
+}
+
+/// Whether a list of ours ends at this change of kind, for something stood there.
+pub(super) fn ends_at(change: Kinds) -> bool {
+    CHANGES.has(change)
+}
+
+/// `what` stood where a list of ours had gone on, as the engine closed its own for one of another kind (`change`): from here on ours ends there. Where nobody knows the
+/// kinds, or that has been so at too many of them, it ends again everywhere, for the rest of the run. (Lists on their way by then may meet the same once more.)
+pub(super) fn lists_part_again(what: &str, change: Option<Kinds>) {
+    match change.and_then(|change| Some((change, CHANGES.learn(change)?))) {
+        Some(([from, to], true)) => tracing::warn!(
+            "PC renderer: {what} stood where a list of ours went on, as the engine's went from kind {from:#x} to {to:#x}: ours ends there from here on, and goes on elsewhere"
+        ),
+        Some((_, false)) => {}
+        None => {
+            if !PART_AGAIN.swap(true, Relaxed) {
+                tracing::warn!("PC renderer: {what} stood where a list of ours went on: from here on they end wherever the engine closes its own for another kind");
+            }
+        }
     }
 }
 
@@ -1318,10 +1382,11 @@ fn stood_for(of: &str, took: Duration) {
 }
 
 fn others_lines() {
-    let one: [(&str, fn() -> Option<String>); 21] = [
+    let one: [(&str, fn() -> Option<String>); 22] = [
         ("the screen", || STATE.get().map(|s| format!("PC renderer: {}", s.screen.line()))),
         ("the files' textures", || STATE.get().map(|s| format!("PC renderer: {}", s.r.views.files.line()))),
         ("memory and files", crate::system::line),
+        ("the waits at the reads", crate::system::waits_at_reads),
         ("sound", crate::system::others),
         ("recording", crate::engine::order::line),
         ("rays ahead", crate::engine::ray_ahead::line),

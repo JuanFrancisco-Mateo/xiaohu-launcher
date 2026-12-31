@@ -4,7 +4,7 @@ use xiaohu_native_deflate::Decompressor;
 use xiaohu_native_formats::bcpack::{self, Tables};
 
 use super::super::super::files::tests::{Folder, bytes, stream, threads};
-use super::super::super::prepared::{self as store, Reader, Writer};
+use super::super::super::prepared::{self as store, Form, Reader, Writer};
 use super::super::super::reads::{self, Packing, Read, Source};
 use super::super::{Choice, Ends, Job, Note, STOP, Unpacker, What};
 use super::{Game, KIB, pool};
@@ -160,7 +160,7 @@ fn the_games_own_pools_match_normal_unpacking_for_every_packing() {
     threads();
     let game = PathBuf::from(std::env::var("XIAOHU_NATIVE_TEST_GAME").unwrap());
     let work = Folder::new("ahead-game-packing");
-    let job = Job { what: What::Check, choice: None, world: None, game, folder: work.0.join("ahead"), program: "no program has this name.exe".into(), waits: None };
+    let job = Job { what: What::Check, choice: None, world: None, form: Form::Raw, game, folder: work.0.join("ahead"), program: "no program has this name.exe".into(), waits: None };
     let (files, _) = job.files().unwrap();
     let (open, pieces) = job.open(&files, false).unwrap();
     let tables = Tables::builtin().unwrap();

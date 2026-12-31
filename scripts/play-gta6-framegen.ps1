@@ -13,10 +13,11 @@
 #        7 LOW SPEC (8 GB cards): Series S 1080p + frame generation 2x + the 8 GB profile
 #          (a card under 10 GB has that profile by itself: mode 3 is the same there)
 #        9 Series X 1080p + frame generation 2x (Series X detail at 1920x1080 output)
+#       16 the 16 GB RAM profile (what the console menu calls 8: PLAY_16GB.cmd, mode 16 of the window)
 # Render scale (DLSS and FSR): -RenderScale medium|high (or GTA6_RENDER_SCALE=medium|high|0.33..1.0).
 #   medium = 0.58 (Recommended, default); high = 0.75 (sharper, slower with ray tracing on).
 param(
-    [ValidateSet('1', '2', '3', '4', '5', '6', '7', '9')][string]$Mode = '3',
+    [ValidateSet('1', '2', '3', '4', '5', '6', '7', '9', '16')][string]$Mode = '3',
     [string]$GameDir = '',
     # Render scale for DLSS and FSR: medium (0.58, Recommended) or high (0.75), or 0.33..1.0. Reads GTA6_RENDER_SCALE if empty.
     [string]$RenderScale = '',
@@ -34,6 +35,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
+# Mode 16 is the 16 GB RAM profile, as the window calls it; the console menu's 8 starts the same through -Ram16.
+if ($Mode -eq '16') { $Ram16 = $true }
 
 function Format-BackupByteSize([int64]$Bytes) {
     $inv = [Globalization.CultureInfo]::InvariantCulture

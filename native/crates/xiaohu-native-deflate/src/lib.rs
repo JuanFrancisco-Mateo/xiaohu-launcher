@@ -5,6 +5,8 @@
 //! `/arch:AVX2` translation unit, if `XIAOHU_NATIVE_DEFLATE_BMI2=1` asks for it (off until it was measured); else, and on
 //! all other processors, the portable baseline TU is used.
 
+pub mod quick;
+
 use std::ffi::c_void;
 use std::sync::OnceLock;
 

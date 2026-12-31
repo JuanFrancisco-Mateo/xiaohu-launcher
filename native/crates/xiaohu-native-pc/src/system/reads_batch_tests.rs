@@ -63,3 +63,188 @@ fn priority_is_set_once_for_a_batch_and_protects_disk_reads() {
     assert_eq!((failed, retry.now_at), (1, Some(READS_AT)));
     assert!(retry.transitions > 2, "fallback disk read must raise back to READS_AT");
 }
+
+/// `ahead` restores the caller's thread priority even when the closure unwinds with a panic.
+#[test]
+fn ahead_restores_priority_even_after_a_panic() {
+    // SAFETY: this thread's own priority.
+    let at = || unsafe { GetThreadPriority(GetCurrentThread()) };
+    let restored = std::thread::spawn(move || {
+        assert!(stand(THREAD_PRIORITY_BELOW_NORMAL));
+        let panicked = std::panic::catch_unwind(|| {
+            ahead(|| {
+                assert_eq!(at(), READS_AT);
+                panic!("simulated panic under lock");
+            });
+        });
+        assert!(panicked.is_err());
+        at()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(restored, THREAD_PRIORITY_BELOW_NORMAL);
+}
+
+/// A coalesced prepared batch matches single-piece reads byte for byte,
+/// and raises back to `READS_AT` before `from_prepared` if an earlier piece failed CRC and unpacked at `BELOW_NORMAL`.
+#[test]
+fn prepared_batch_after_crc_failure_restores_priority_and_matches_single_reads() {
+    use super::super::prepared::{self, Prepared, Writer};
+
+    let folder = Folder::new("reads-batch-prep-prio");
+    let whole: Vec<Vec<u8>> = (0..4).map(|i| bytes(20_480 + i * 512, i as u32 + 70)).collect();
+    let (mut all, mut places) = (bytes(512, 4), Vec::new());
+    for says in &whole {
+        let packed = stream(says);
+        places.push((all.len() as u64, packed.len()));
+        all.extend(packed);
+        all.resize(all.len().next_multiple_of(256), 0);
+    }
+    let file = folder.file("a.ttpf", &all).file();
+    let kept = folder.0.join("kept");
+    {
+        let mut to = Writer::open(&kept).unwrap();
+        for (i, says) in whole.iter().enumerate() {
+            let id = prepared::id(file, places[i].0, places[i].1 as u32, says.len() as u32, Packing::Stream).unwrap();
+            assert!(to.lay(id, says).unwrap());
+        }
+        to.seal().unwrap();
+    }
+    // Corrupt piece 0 in `part-000.bin` so piece 0 fails CRC and falls back to unpacking at `BELOW_NORMAL`,
+    // while pieces 1..4 remain valid in the same coalesced `finish_all` batch.
+    let part = kept.join("part-000.bin");
+    let mut disk = std::fs::read(&part).unwrap();
+    disk[64 + 128] ^= 0xFF;
+    std::fs::write(&part, &disk).unwrap();
+
+    let run = |together: bool, batches: bool| {
+        let ours = Reads { batches, ..Reads::new(1, None) };
+        let prep = Prepared::new(kept.clone(), 0);
+        drop(prep.begin());
+        assert!(ours.prepared.set(prep).is_ok());
+        let prep = ours.prepared.get().unwrap();
+        let left = Arc::new(Left::default());
+        left.add(whole.len());
+        let mut out: Vec<Vec<u8>> = whole.iter().map(|s| vec![0xCC; s.len()]).collect();
+        let reads: Vec<Underway> = out
+            .iter_mut()
+            .enumerate()
+            .map(|(i, buf)| {
+                let r = mk_read(Source::File(file, places[i].0), places[i].1, Packing::Stream, buf);
+                Underway::new(Read { kept: prep.look(&r), ..r }, left.clone())
+            })
+            .collect();
+        let mut helper = Room::for_worker();
+        helper.unpacks_at = Some(THREAD_PRIORITY_BELOW_NORMAL);
+        if together {
+            let mut lanes = Lanes::default();
+            lanes.add(SOON, reads.into_iter());
+            let (lane, first) = lanes.take().unwrap();
+            let behind = lanes.behind(lane, &first.read);
+            assert_eq!(behind.len(), whole.len() - 1);
+            ours.finish_all(first, behind, &mut helper);
+        } else {
+            reads.into_iter().for_each(|one| ours.finish(one, None, &mut helper));
+        }
+        assert!(left.none() && left.failed.load(SeqCst) == 0);
+        assert_eq!(helper.now_at, Some(READS_AT));
+        (out, helper.transitions, ours.counts.kept.load(Relaxed))
+    };
+
+    let (single_out, _, single_kept) = run(false, false);
+    assert_eq!((&single_out, single_kept), (&whole, 3));
+    for batches in [false, true] {
+        let (batch_out, batch_transitions, batch_kept) = run(true, batches);
+        assert_eq!((&batch_out, batch_kept), (&whole, 3), "{batches}");
+        // Piece 0 lowers to BELOW_NORMAL to unpack fallback, then piece 1 restores READS_AT before `from_prepared`.
+        assert_eq!(batch_transitions, 2, "{batches}");
+    }
+}
+
+/// `complete_all` matches single-piece `complete` byte for byte across multiple `Left` streams, clears every `places` entry,
+/// and reports identical counts including failures.
+#[test]
+fn batch_completion_matches_single_reads_across_streams_and_clears_places() {
+    let folder = Folder::new("reads-batch-complete");
+    let whole: Vec<Vec<u8>> = (0..6).map(|i| bytes(16_384 + i * 256, i as u32 + 90)).collect();
+    let (mut all, mut places) = (bytes(32, 8), Vec::new());
+    for says in &whole {
+        let packed = stream(says);
+        places.push((all.len() as u64, packed.len()));
+        all.extend(packed);
+        all.extend([0xEE; 8]);
+    }
+    all.truncate(all.len() - 8);
+    // Corrupt piece 4 (in stream B) to verify per-stream failure accounting.
+    all[places[4].0 as usize + 400] ^= 0x40;
+    let file = folder.file("multi.bin", &all).file();
+
+    let run = |together: bool| {
+        let ours = Reads { batches: true, ..Reads::new(1, None) };
+        let (left_a, left_b) = (Arc::new(Left::default()), Arc::new(Left::default()));
+        left_a.add(3);
+        left_b.add(3);
+        let mut out: Vec<Vec<u8>> = whole.iter().map(|s| vec![0xAA; s.len()]).collect();
+        let mut reads: Vec<Underway> = out
+            .iter_mut()
+            .enumerate()
+            .map(|(i, buf)| {
+                let left = if i < 3 { left_a.clone() } else { left_b.clone() };
+                let mut u = Underway::new(mk_read(Source::File(file, places[i].0), places[i].1, Packing::Stream, buf), left);
+                u.number = i as u64 + 1;
+                ours.places().add(u.read.to, u.number, u.read.bytes as usize);
+                u
+            })
+            .collect();
+        let mut room = Room::for_worker();
+        room.unpacks_at = Some(THREAD_PRIORITY_BELOW_NORMAL);
+        if together {
+            let first = reads.remove(0);
+            ours.finish_all(first, reads, &mut room);
+        } else {
+            reads.into_iter().for_each(|one| ours.finish(one, None, &mut room));
+        }
+        assert!(left_a.none() && left_b.none());
+        assert_eq!(room.now_at, Some(READS_AT));
+        for buf in &out {
+            assert!(!ours.places().any_in(buf.as_ptr() as usize, buf.len()), "places entry leaked");
+        }
+        (
+            out,
+            left_a.failed.load(SeqCst),
+            left_b.failed.load(SeqCst),
+            ours.counts.reads.load(Relaxed),
+            ours.counts.failed.load(Relaxed),
+        )
+    };
+
+    let single = run(false);
+    let batch = run(true);
+    assert_eq!(batch, single);
+    assert_eq!((batch.1, batch.2, batch.3, batch.4), (0, 1, 6, 1));
+    for i in [0, 1, 2, 3, 5] {
+        assert_eq!(batch.0[i], whole[i], "piece {i}");
+    }
+    assert!(batch.0[4].iter().all(|&b| b == 0));
+}
+
+/// What is read past Windows' memory for files is the same right in its sectors, from any byte on, and nobody is handed what lies behind the file's end.
+#[test]
+fn sectors_hold_what_a_read_gives() {
+    let folder = Folder::new("reads-sectors");
+    let all = bytes(3 * 4096 + 700, 17);
+    let at = folder.0.join("s.bin");
+    std::fs::write(&at, &all).unwrap();
+    let path: Vec<u16> = at.to_str().unwrap().encode_utf16().chain([0]).collect();
+    for past in [false, true] {
+        let file = File::open(&path, "s.bin").unwrap();
+        let file = if past { file.past_the_cache() } else { file };
+        let mut sectors = Sectors::default();
+        for (at, n) in [(0, 1), (0, all.len()), (4095, 2), (5000, 4096), (4096, 4096), (all.len() - 1, 1)] {
+            assert_eq!(sectors.read_once(&file, at as u64, n).unwrap(), &all[at..at + n], "{past}, {at}, {n}");
+        }
+        for (at, n) in [(all.len() - 1, 2), (0, all.len() + 1), (4096, 3 * 4096), (4 * 4096, 1)] {
+            assert!(sectors.read_once(&file, at as u64, n).is_err(), "{past}, {at}, {n}");
+        }
+    }
+}

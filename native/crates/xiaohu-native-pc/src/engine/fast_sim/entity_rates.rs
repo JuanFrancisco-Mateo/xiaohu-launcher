@@ -8,10 +8,11 @@ mod passes;
 mod pool;
 mod seen;
 mod textures;
+mod whole;
 
-use crate::engine::fast_sim::{Call, Plan, same};
+use crate::engine::fast_sim::{Call, Plan, Rates, same};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 const HERTZ: [f32; 2] = [30.0, 15.0];
 const LEVEL_HERTZ: [f32; 3] = [20.0, 12.0, 7.5];
@@ -27,6 +28,8 @@ const SECTOR: f32 = 32.0;
 const TURN: usize = 0xa94_378c;
 const VIEWED: usize = 0xab7_5fb0;
 const CAMERA: u32 = 1;
+/// All four views a thing can be marked in.
+const ANY_VIEW: u32 = 0xf;
 const WIDE: f32 = 50.0;
 
 #[repr(C)]
@@ -135,6 +138,54 @@ fn periods(step: f32) -> [u8; 2] {
     steady(&PERIODS, HERTZ, step)
 }
 
+/// [`Rates::Gentle`].
+static GENTLE: AtomicBool = AtomicBool::new(false);
+
+fn gentle() -> bool {
+    GENTLE.load(Ordering::Relaxed)
+}
+
+/// The periods of what no view shows, near and far: never every frame. ([`HERTZ`] goes by the second, so at 30 frames, all that a full processor makes, it
+/// leaves nothing out near by, where at 60 it leaves out every other one.)
+fn unseen([near, far]: [u8; 2]) -> [u8; 2] {
+    [near.max(2), far.max(3)]
+}
+
+/// For the log, since its last line: frames, those of them that were whole, people, those of them asleep, cars, those of them that waited.
+static TALLY: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+const FRAMES: usize = 0;
+const WHOLE: usize = 1;
+const PEOPLE: usize = 2;
+const ASLEEP: usize = 3;
+const CARS: usize = 4;
+const WAITED: usize = 5;
+/// So many frames to a line.
+const A_LINE: u32 = 2_000;
+
+fn count(what: usize, more: u32) {
+    TALLY[what].fetch_add(more, Ordering::Relaxed);
+}
+
+/// Once a frame.
+unsafe fn tells(manager: *const Manager) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: the title's own, given to the function this stands in for; nothing of it is changed yet.
+        let (rates, metres, slowest, step) = unsafe { ((*manager).rates, (*manager).distances, (*manager).slowest, (*manager).nominal_step) };
+        tracing::info!("far things: the title's own numbers: {rates:?} times a second from {metres:?} m on, never less than {slowest}, for frames of {step} s");
+    });
+    if TALLY[FRAMES].fetch_add(1, Ordering::Relaxed) + 1 < A_LINE {
+        return;
+    }
+    let [frames, whole, people, asleep, cars, waited] = std::array::from_fn(|i| TALLY[i].swap(0, Ordering::Relaxed));
+    let each = |n: u32| f64::from(n) / f64::from(frames.max(1));
+    tracing::info!(
+        "far things: {frames} frames, {whole} of them whole (a mission, a cutscene, a fade, a cut); a frame has {:.1} people, {:.1} of them asleep out of sight, and {:.1} cars \
+         that could move their parts, of which {:.1} waited",
+        each(people), each(asleep), each(cars), each(waited)
+    );
+}
+
 fn steady<const N: usize>(held: &[AtomicU8; N], hertz: [f32; N], step: f32) -> [u8; N] {
     std::array::from_fn(|i| {
         let wanted = 1.0 / (step * hertz[i]);
@@ -218,7 +269,7 @@ unsafe fn aimed_at(title: &Title, player: *const u8) -> [*const u8; 2] {
     }
 }
 
-unsafe fn keep_close(title: &Title, items: &mut [Item]) {
+unsafe fn keep_close(title: &Title, items: &mut [Item], scale: f32) {
     unsafe {
         let player = player(title);
         if player.is_null() {
@@ -226,8 +277,10 @@ unsafe fn keep_close(title: &Title, items: &mut [Item]) {
         }
         let targets = aimed_at(title, player);
         let unseen = (REACH[1] / UNSEEN) * (REACH[1] / UNSEEN);
-        let every = REACH[1] * REACH[1];
-        let often = REACH[2] * REACH[2] * 0.99;
+        let every = (REACH[1] * scale) * (REACH[1] * scale);
+        let often = (REACH[2] * scale) * (REACH[2] * scale) * 0.99;
+        let near = NEAR * scale;
+        let fight_seen = FIGHT_SEEN * scale;
         for item in items {
             if item.entity.is_null() {
                 continue;
@@ -244,9 +297,9 @@ unsafe fn keep_close(title: &Title, items: &mut [Item]) {
                 continue;
             }
             let apart = distance_squared(item.entity, player);
-            if seen && apart < NEAR * NEAR {
+            if seen && apart < near * near {
                 item.score = 0.0;
-            } else if seen && apart < FIGHT_SEEN * FIGHT_SEEN {
+            } else if seen && apart < fight_seen * fight_seen {
                 if fighting(title, item.entity) == Some(true) {
                     item.score = 0.0;
                 }
@@ -273,8 +326,17 @@ unsafe fn items<'a>(list: *const List) -> &'a mut [Item] {
 unsafe extern "win64" fn levels(manager: *mut Manager, list: *const List) {
     let title = TITLE.get().unwrap();
     unsafe {
+        tells(manager);
         let step = advance(((title.base + 0xa94_3774) as *const f32).read());
-        keep_close(title, items(list));
+        if whole::look(title, step) {
+            count(WHOLE, 1);
+            crowd::restore(manager);
+            (title.levels)(manager, list);
+            return;
+        }
+        let view = title.view();
+        let scale = if (1.0..179.0).contains(&view) { zoom(view) } else { 1.0 };
+        keep_close(title, items(list), scale);
         let periods = steady(&LEVEL_PERIODS, LEVEL_HERTZ, step);
         let rates = (*manager).rates;
         let distances = (*manager).distances;
@@ -283,7 +345,7 @@ unsafe extern "win64" fn levels(manager: *mut Manager, list: *const List) {
         for (i, period) in periods.into_iter().enumerate() {
             (*manager).rates[i + 1] = 1.0 / ((f32::from(period) + 0.5) * nominal);
         }
-        (*manager).distances = REACH;
+        (*manager).distances = REACH.map(|metres| metres * scale);
         (*manager).growth = 1.0;
         (title.levels)(manager, list);
         (*manager).rates = rates;
@@ -316,7 +378,9 @@ unsafe fn rate_of(title: &Title, director: *const u8) -> *mut u8 {
     }
 }
 
-pub(super) unsafe fn prepare(base: usize, plan: &mut Plan) -> Result<(), String> {
+/// (The two passes for sound and for what is to be loaded only with all of them.)
+pub(super) unsafe fn prepare(base: usize, plan: &mut Plan, rates: Rates) -> Result<(), String> {
+    GENTLE.store(rates == Rates::Gentle, Ordering::Relaxed);
     let same = |start, end, expected| unsafe { same(base, start, end, expected) };
     let known = same(
         0x500_7760,
@@ -363,10 +427,16 @@ pub(super) unsafe fn prepare(base: usize, plan: &mut Plan) -> Result<(), String>
         crowd::prepare(base, plan)?;
         drivers::prepare(base, plan)?;
         parts::prepare(base, plan)?;
-        passes::prepare(base, plan)?;
+        if rates == Rates::All {
+            passes::prepare(base, plan)?;
+        }
         distant::prepare(base, plan)?;
         textures::prepare(base, plan)?;
-        effects::prepare(base, plan)?;
+        // (Not gently: what a car's effects count down is told no step, so three frames of four left out may run four times too slowly, and no distance is
+        // asked there. A burning car or a siren right behind the player counts as not seen, though what it lights is.)
+        if rates != Rates::Gentle {
+            effects::prepare(base, plan)?;
+        }
         seen::prepare(base, plan)?;
         parked::prepare(base, plan)
     }
@@ -386,6 +456,14 @@ mod tests {
         assert_eq!(steady(&held, HERTZ, 0.1), [1, 1]);
         let levels = [const { AtomicU8::new(1) }; 3];
         assert_eq!(steady(&levels, LEVEL_HERTZ, 1.0 / 60.0), [3, 5, 8]);
+    }
+
+    #[test]
+    fn at_30_frames_only_what_no_view_shows_waits() {
+        let held = [AtomicU8::new(1), AtomicU8::new(1)];
+        let at_30 = steady(&held, HERTZ, 1.0 / 30.0);
+        assert_eq!((at_30, unseen(at_30)), ([1, 2], [2, 3]));
+        assert_eq!(unseen([3, 5]), [3, 5], "what waits longer already stays");
     }
 
     #[test]

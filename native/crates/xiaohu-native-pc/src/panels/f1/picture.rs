@@ -42,6 +42,9 @@ const PRESETS: &[(&str, Preset)] = &[
     (PRO, Preset { series_s: false, x_res: "1440", s_res: "720", dlss: "quality", rt: "hardware", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "medium" }),
 ];
 
+/// Off by itself (`settings::Opt::unblurred`), and by every preset, as depth of field is.
+const MOTION_BLUR: &str = "motion_blur";
+
 /// The preset that aims at the picture of a PS5 Pro: Series X with rays, and as many pixels of the world as that console draws (2560x1440, enlarged to 4K)
 /// where the card has the time and the memory for them, fewer where it has not. That console's ray-traced shadows of the sun are left out: the rows for
 /// them are the first that go back after a lost card (`render::crash`). The frame rate, generated pictures and Ray Reconstruction stay as they are.
@@ -258,6 +261,9 @@ impl Preset {
             Set::Start("XIAOHU_NATIVE_AMBIENT", self.ambient),
             Set::Start("XIAOHU_NATIVE_AMBIENT_SPECULAR", self.specular),
             Set::Start("XIAOHU_NATIVE_AMBIENT_AIR", self.air),
+            // (What blurs the picture is off in each of them.)
+            Set::Opt(MOTION_BLUR, "off"),
+            Set::Start("XIAOHU_NATIVE_NO_DOF", "0"),
         ]
     }
 }
@@ -265,6 +271,11 @@ impl Preset {
 /// (Nobody has tried rays on a Radeon yet: no preset turns them on there, only the row for them. One that has them off still says so.)
 fn leaves_rays_alone(set: &Set) -> bool {
     !matches!(*set, Set::Start("XIAOHU_NATIVE_MENU_RT", value) if value != "off")
+}
+
+/// What a preset leaves out of the picture for more detail.
+fn is_of_the_blur(set: &Set) -> bool {
+    matches!(*set, Set::Opt(MOTION_BLUR, _) | Set::Start("XIAOHU_NATIVE_NO_DOF", _))
 }
 
 /// The start row of variable `var` and the index of `value` among its
@@ -287,6 +298,11 @@ fn holds(s: &State, set: &Set) -> Option<bool> {
             }
             if !opt.ready {
                 return None;
+            }
+            // (Where nobody chose it, it is off: a preset from before still holds.)
+            if key == MOTION_BLUR && opt.wanted.is_none() {
+                // (But not with `own` in the file, which is the engine's: then it is known what that is.)
+                return Some(opt.classic.as_deref().map_or(opt.title.is_none_or(|title| title == 0.0), |of_classic| of_classic == text));
             }
             Some(opt.wanted == super::parse(opt.def, text)?)
         }
@@ -358,7 +374,8 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     let Some((name, preset)) = STARTS[i].values.get(kept).and_then(|(v, _)| PRESETS.iter().find(|(n, _)| n == v)) else {
         return 0;
     };
-    if preset.sets(name).iter().all(|set| holds(s, set) != Some(false)) { kept } else { 0 }
+    // (Whoever has the picture blurred by choice has the preset all the same: it did not name that before 4.2.2.)
+    if preset.sets(name).iter().filter(|set| !is_of_the_blur(set)).all(|set| holds(s, set) != Some(false)) { kept } else { 0 }
 }
 
 /// Whether start row `i` is PRESETS.
@@ -662,6 +679,19 @@ mod tests {
         assert!(SHADOWS.into_iter().all(|key| rows.iter().any(|row| row.key == key)));
         let theirs = ["rt_directional_shadows", "rt_local_shadows", "upscaler_sharpening", "frame_rate", "frame_generation"];
         assert!(!FINER.iter().map(|(key, _)| *key).chain(SHADOWS).any(|key| theirs.contains(&key)));
+    }
+
+    #[test]
+    fn every_preset_leaves_out_what_blurs_the_picture() {
+        for (name, preset) in PRESETS {
+            let sets = preset.sets_for(None, false, false);
+            assert!(sets.contains(&Set::Opt(MOTION_BLUR, "off")) && sets.contains(&Set::Start("XIAOHU_NATIVE_NO_DOF", "0")), "{name}");
+        }
+        assert_eq!(PRESETS[0].1.sets_for(None, false, false).iter().filter(|set| is_of_the_blur(set)).count(), 2);
+        let (row, at) = start_of("XIAOHU_NATIVE_NO_DOF", "0").unwrap();
+        assert_eq!((STARTS[row].key, STARTS[row].values[at].1), ("depth_of_field", "menu.choice.off"));
+        let blur = super::super::base::settings::SETTINGS.iter().find(|row| row.key == MOTION_BLUR).unwrap();
+        assert!(blur.choices.iter().any(|c| c.text == "off" && c.value == 0.0));
     }
 
     #[test]

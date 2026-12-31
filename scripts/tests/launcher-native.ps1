@@ -164,10 +164,82 @@ try {
     Put "$($c.Title)\settings.ini" 'its own'; Put "$($c.Title)\profiles.txt" 'two'; Put-Save "$($c.Title)\profiles\two\$user\$(& $of 'SARC0001')\v1" 'SARC0001' @('of another profile')
     $r = Copy-Case $c -Again
     Test-That ($r.State -eq 'copied' -and (& $is "$($c.To)\$(& $of 'SARC0001')\v12\0") -eq 'new twelve' -and (& $is "$($r.Aside)\$user\$(& $of 'SARC0001')\v12\0") -eq 'new twelve and more' -and (& $is "$($c.Title)\settings.ini") -eq 'its own' -and (& $is "$($c.Title)\profiles\two\$user\$(& $of 'SARC0001')\v1\0") -eq 'of another profile') "asked for again: its saves lie aside, its settings and other profiles stay ($($r.Aside) $($r.Why))"
+    Put-Save "$($c.To)\$(& $of 'SettingsProfileSettings')\v5" 'SettingsProfileSettings' @('native own')
+    $r = Copy-Case $c -Again
+    Test-That ($r.State -eq 'copied' -and $r.Same -and $r.Aside -and (& $is "$($c.To)\$(& $of 'SettingsProfileSettings')\v5\0") -eq 'native own' -and -not [IO.Directory]::Exists("$($c.To)\$(& $of 'SettingsProfileSettings')\v2") -and (& $is "$($r.Aside)\$user\$(& $of 'SettingsProfileSettings')\v5\0") -eq 'native own') 'asked for again while Classic has older settings: Native keeps its own SettingsProfileSettings and backs up aside'
+    [IO.Directory]::Delete("$($c.Real)\$user\$(& $of 'SettingsProfileSettings')", $true)
+    $r = Copy-Case $c -Again
+    Test-That ($r.State -eq 'copied' -and $r.Same -and (& $is "$($c.To)\$(& $of 'SettingsProfileSettings')\v5\0") -eq 'native own') 'asked for again with no Classic game settings: Native keeps its own SettingsProfileSettings'
+    # Full drive while keeping Native's own settings: nothing written, nothing lost.
+    $natSnap = Get-TreeText $c.Title
+    $r = Copy-Case $c -Again -FreeMB 100
+    Test-That ($r.State -eq 'failed' -and $r.Same -and $r.Rest -eq 0 -and (Get-TreeText $c.Title) -ceq $natSnap) "full drive on re-copy with Native settings: nothing lost ($($r.Why))"
+    # Running game of either engine while keeping Native's own settings: refused, nothing written.
+    $rClRun = Copy-Case $c -Again -Runs $true
+    Put "$($c.Title)\playing" ''
+    $playHold = New-Object IO.FileStream("$($c.Title)\playing", [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $rNatRun = Copy-Case $c -Again } finally { $playHold.Dispose(); [IO.File]::Delete("$($c.Title)\playing") }
+    Test-That ($rClRun.State -eq 'busy' -and $rNatRun.State -eq 'busy' -and $rClRun.Same -and $rNatRun.Same -and (Get-TreeText $c.Title) -ceq $natSnap) "running Classic or Native stops re-copy and leaves Native settings untouched ($($rClRun.State)/$($rNatRun.State))"
+    # Read-only file attributes on Native's own settings still copy cleanly; read-only destination fails cleanly without loss.
+    $roSetFile = "$($c.To)\$(& $of 'SettingsProfileSettings')\v5\0"
+    try {
+        [IO.File]::SetAttributes($roSetFile, [IO.FileAttributes]::ReadOnly)
+        $rRoOk = Copy-Case $c -Again
+        Test-That ($rRoOk.State -eq 'copied' -and $rRoOk.Same -and (& $is $roSetFile) -eq 'native own') "read-only file in Native SettingsProfileSettings is preserved ($($rRoOk.State) $($rRoOk.Why))"
+    } finally {
+        if ([IO.File]::Exists($roSetFile)) { [IO.File]::SetAttributes($roSetFile, [IO.FileAttributes]::Normal) }
+        if ($rRoOk -and $rRoOk.Aside -and [IO.File]::Exists("$($rRoOk.Aside)\$user\$(& $of 'SettingsProfileSettings')\v5\0")) { [IO.File]::SetAttributes("$($rRoOk.Aside)\$user\$(& $of 'SettingsProfileSettings')\v5\0", [IO.FileAttributes]::Normal) }
+    }
+    $roSnap = Get-TreeText $c.Title
+    $roAclWas = Get-Acl -LiteralPath $c.Place.Data
+    $roDeny = New-Object Security.AccessControl.FileSystemAccessRule(([Security.Principal.WindowsIdentity]::GetCurrent().Name), 'WriteData,CreateFiles,CreateDirectories,AppendData', 'ContainerInherit,ObjectInherit', 'None', 'Deny')
+    try {
+        $roAcl = Get-Acl -LiteralPath $c.Place.Data; $roAcl.AddAccessRule($roDeny); Set-Acl -LiteralPath $c.Place.Data -AclObject $roAcl
+        $rRoDst = Copy-Case $c -Again
+        Test-That ($rRoDst.State -eq 'failed' -and $rRoDst.Same -and (Get-TreeText $c.Title) -ceq $roSnap) "read-only destination folder fails cleanly without losing saves or settings ($($rRoDst.State) $($rRoDst.Why))"
+    } finally {
+        try { Set-Acl -LiteralPath $c.Place.Data -AclObject $roAclWas } catch { }
+    }
+    # Damaged Native settings fall back to Classic's valid settings rather than leaving Native broken.
+    Put-Save "$($c.Real)\$user\$(& $of 'SettingsProfileSettings')\v2" 'SettingsProfileSettings' @('classic fallback')
+    [IO.File]::Delete("$($c.To)\$(& $of 'SettingsProfileSettings')\v5\0")
+    if ([IO.Directory]::Exists("$($c.To)\$(& $of 'SettingsProfileSettings')\v2")) { [IO.Directory]::Delete("$($c.To)\$(& $of 'SettingsProfileSettings')\v2", $true) }
+    $r = Copy-Case $c -Again
+    Test-That ($r.State -eq 'copied' -and (& $is "$($c.To)\$(& $of 'SettingsProfileSettings')\v2\0") -eq 'classic fallback') 'damaged Native SettingsProfileSettings falls back to Classic''s valid one'
+    # Unicode path ("other letters") and symlink refusal for Native's own settings.
+    $uniTag = "$([char]0x00DC)bung-$([char]0x0418)$([char]0x0433)$([char]0x0440)$([char]0x044B)-$([char]0x5B58)$([char]0x6863)"
+    $cu = New-Case "uni-$uniTag"
+    Put-Save "$($cu.Real)\$user\$(& $of 'SARC0001')\v1" 'SARC0001' @('uni classic')
+    Put-Save "$($cu.To)\$(& $of 'SARC0001')\v1" 'SARC0001' @('uni native old')
+    Put-Save "$($cu.To)\$(& $of 'SettingsProfileSettings')\v3" 'SettingsProfileSettings' @('uni native settings')
+    $ru = Copy-Case $cu -Again
+    Test-That ($ru.State -eq 'copied' -and $ru.Same -and $ru.Aside -and (& $is "$($cu.To)\$(& $of 'SARC0001')\v1\0") -eq 'uni classic' -and (& $is "$($cu.To)\$(& $of 'SettingsProfileSettings')\v3\0") -eq 'uni native settings' -and (& $is "$($ru.Aside)\$user\$(& $of 'SARC0001')\v1\0") -eq 'uni native old') "Unicode path keeps Native SettingsProfileSettings and backs up old saves ($($ru.State) $($ru.Why))"
+    $linkTarget = "$($cu.Dir)\link-set"; Put-Save "$linkTarget\v9" 'SettingsProfileSettings' @('via link')
+    [IO.Directory]::Delete("$($cu.To)\$(& $of 'SettingsProfileSettings')", $true)
+    & $env:ComSpec /c "mklink /J `"$($cu.To)\$(& $of 'SettingsProfileSettings')`" `"$linkTarget`"" | Out-Null
+    try {
+        $jJobs = Get-NativeSettingsJobs $cu.Place
+        Test-That ($jJobs.Slots.Count -eq 0) 'symlink/junction SettingsProfileSettings in Native is never followed'
+    } finally { try { [IO.Directory]::Delete("$($cu.To)\$(& $of 'SettingsProfileSettings')") } catch { } }
     [IO.Directory]::Delete("$($c.Real)\saves", $true)
     $r = Copy-Case $c -Again
     Test-That ($r.State -eq 'none' -and -not $r.Aside -and (& $is "$($c.To)\$(& $of 'SARC0001')\v12\0") -eq 'new twelve') 'asked for again with nothing in Classic: Native keeps what it has'
 
+    # Whose game settings Native goes on with: its own where they were changed there, Classic's else. What holds nothing wins over nothing.
+    $set = 'SettingsProfileSettings'; $sd = & $of $set; $said = @()
+    foreach ($k in @('nothing', @('')), @('noughts', @("`0`0`0`0")), @('no parts', @())) {
+        $c = New-Case "set $($k[0])"; Put-Save "$($c.Real)\$user\$(& $of 'SARC0001')\v1" 'SARC0001' @('game'); Put-Save "$($c.Real)\$user\$sd\v2" $set @('good')
+        Put-Save "$($c.To)\$(& $of 'SARC0001')\v1" 'SARC0001' @('native game'); Put-Save "$($c.To)\$sd\v9" $set $k[1]
+        $r = Copy-Case $c -Again; $said += "$($r.State)/$(& $is "$($c.To)\$sd\v2\0")/$([IO.Directory]::Exists("$($c.To)\$sd\v9"))/$($r.SettingsKept)/$([IO.Directory]::Exists("$($r.Aside)\$user\$sd\v9"))"
+    }
+    Test-That (@($said | Where-Object { $_ -ceq 'copied/good/False/False/True' }).Count -eq 3) "settings of Native's with nothing in them do not win over Classic's good ones ($($said -join ' '))"
+    $c = New-Case 'set seeded'; Put-Save "$($c.Real)\$user\$(& $of 'SARC0001')\v1" 'SARC0001' @('game'); Put-Save "$($c.Real)\$user\$sd\v2" $set @('first')
+    [void](Copy-Case $c); Put-Save "$($c.Real)\$user\$sd\v5" $set @('changed in Classic'); $r1 = Copy-Case $c -Again; $a1 = & $is "$($c.To)\$sd\v5\0"
+    Put-Save "$($c.To)\$sd\v6" $set @('changed in Native'); $r2 = Copy-Case $c -Again; $a2 = & $is "$($c.To)\$sd\v6\0"; $r3 = Copy-Case $c -Again; $a3 = & $is "$($c.To)\$sd\v6\0"
+    Test-That ($a1 -ceq 'changed in Classic' -and -not $r1.SettingsKept -and $a2 -ceq 'changed in Native' -and $r2.SettingsKept -and $a3 -ceq 'changed in Native' -and $r3.SettingsKept -and (& $is "$($c.Title)\seeded-from.txt") -match '(?m)^own=saves\\') "settings Native never changed follow Classic's; once changed there they stay at every copy, and that is said ($a1 | $a2 | $a3)"
+    $c = New-Case 'set first'; Put-Save "$($c.Real)\$user\$(& $of 'SARC0001')\v1" 'SARC0001' @('game'); Put-Save "$($c.Real)\$user\$sd\v2" $set @('of Classic'); Put-Save "$($c.To)\$sd\v1" $set @('of a start without a game')
+    $r = Copy-Case $c; $c2 = New-Case 'set alone'; Put-Save "$($c2.Real)\$user\$(& $of 'SARC0001')\v1" 'SARC0001' @('game'); Put-Save "$($c2.To)\$sd\v1" $set @('the only ones'); $r2 = Copy-Case $c2
+    Test-That ($r.State -eq 'copied' -and (& $is "$($c.To)\$sd\v2\0") -ceq 'of Classic' -and -not [IO.Directory]::Exists("$($c.To)\$sd\v1") -and (& $is "$($r.Aside)\$user\$sd\v1\0") -ceq 'of a start without a game' -and $r2.State -eq 'copied' -and (& $is "$($c2.To)\$sd\v1\0") -ceq 'the only ones' -and -not $r2.SettingsKept) 'the first copy brings Classic''s settings along where Native has no game yet, and leaves Native''s where Classic has none'
     # Nothing that looks left behind is cleared away while somebody holds Classic's saves: an importer may be reading from it.
     $c = New-Case 'reads'; Put-Save "$($c.Real)\$user\$(& $of 'SARC0001')\v1" 'SARC0001' @('one'); Put "$($c.Data)\.saves-in-use"; $src = "$($c.Place.Data)\.seed-native-aaaa"; Put "$src\back\saves\x"; Put "$src\.owner"
     $f = [IO.File]::Open("$($c.Data)\.saves-in-use", 'Open', 'Read', 'ReadWrite, Delete'); $f.Lock(0, [long]::MaxValue)
@@ -374,6 +446,11 @@ public static class XiaohuCloudTest {
             $again = Get-NativePlace @{ XIAOHU_HOME = "$($c.Dir)\home"; XIAOHU_DATA_DIR = $c.Data; XIAOHU_NATIVE_DATA_DIR = $c.Place.Data; XIAOHU_NATIVE_CACHE_DIR = "$($c.Dir)\cache" } $repo
             $r = Copy-Case $c
             Test-That ($marked -and -not $again.Trouble -and $r.State -eq 'copied' -and $r.Saves -eq 1 -and $r.StorageLeft -eq 0 -and (& $is "$($c.To)\$(& $of 'SARC0001')\v1\0") -eq 'in the cloud' -and (& $is "$($c.Title)\storage\GA1") -eq 'photo') "folders a sync program looks after are read, and Native may lie in one ($([bool]$marked) $($again.Trouble) $($r.State) $($r.Saves) $($r.Why))"
+            Put-Save "$($c.To)\$(& $of 'SettingsProfileSettings')\v4" 'SettingsProfileSettings' @('cloud native settings')
+            Put-Save "$($c.Real)\$user\$(& $of 'SARC0001')\v2" 'SARC0001' @('in the cloud v2')
+            foreach ($p in @([IO.Directory]::GetFileSystemEntries($c.Dir, '*', 'AllDirectories') | Sort-Object Length -Descending)) { [void][XiaohuCloudTest]::Convert($p) }
+            $r2 = Copy-Case $c -Again
+            Test-That ($r2.State -eq 'copied' -and $r2.Same -and $r2.Aside -and (& $is "$($c.To)\$(& $of 'SARC0001')\v2\0") -eq 'in the cloud v2' -and (& $is "$($c.To)\$(& $of 'SettingsProfileSettings')\v4\0") -eq 'cloud native settings') "cloud-synchronised folder keeps Native SettingsProfileSettings across re-copy ($($r2.State) $($r2.Why))"
         } finally { [void][XiaohuCloudTest]::CfUnregisterSyncRoot($cloud) }
     }
     # For the tests below: Classic's folder of the usual home.
@@ -510,6 +587,13 @@ public static class XiaohuCloudTest {
     Add-NativeLine $st 'native         the program that makes the pipelines crashed (exit code: 0xc0000005) when it had made 5 of 9; it goes on' $t0.AddSeconds(390)
     $t5 = Get-NativeProgressText $st 'en'
     Test-That ($t5.About -ceq $NativeEnglish.step_restarted -and $t5.About -notmatch '0x') 'a crash of the compiler is told in plain words'
+    # The converter crashed and was started again: said in words, and the bar stays where it was.
+    $st = New-NativeProgress
+    Add-NativeLine $st 'step 1 2 native.step.programs 400 1000' $t0
+    Add-NativeLine $st 'native         the program that makes the shaders crashed (exit code: 0xc0000005, at 40 %; 0xc0000005 in some.dll+0x12, thread 003, program 0000000000000007, reading 0x8); it goes on' $t0.AddSeconds(5)
+    Add-NativeLine $st 'step 1 2 native.step.programs 0 1000' $t0.AddSeconds(6)
+    $t6 = Get-NativeProgressText $st 'en'
+    Test-That ($t6.About -ceq $NativeEnglish.step_again -and $t6.How -like '40 %*') "a crash of the converter is told, and the bar does not jump back ($($t6.How))"
     # Half a minute without a step says nothing.
     $st = New-NativeProgress; foreach ($s in @(0, 0), @(100, 60), @(100, 90)) { Add-NativeLine $st "step 1 1 preload.step.build $($s[0]) 1000" $t0.AddSeconds($s[1]) }
     Test-That (-not $st.Stalled -and (Get-NativeProgressText $st 'en').How -like '*about 9 min left') 'half a minute without a step is nothing to tell'
@@ -925,6 +1009,29 @@ public static class XiaohuCloudTest {
     } finally { foreach ($p in $made) { Stop-NativeTree $p; [void]$p.WaitForExit(5000); $p.Dispose() }; [Environment]::SetEnvironmentVariable('XIAOHU_NATIVE_TEST', $was3) }
     [IO.File]::Delete("$($dirs[0])\nxiaohu.exe"); [IO.File]::Delete("$($dirs[0])\xiaohu-native.exe")
 
+    # A slow start the player gives up: the note that the game runs goes with it, as the game cannot take it away. It stays where the game was over already,
+    # where it is from the run before, and where nobody ended the game. A PowerShell stands in for the game: it holds "playing" as the game does.
+    $givenUp = {
+        param([bool]$Notes, [bool]$EndsItself, [bool]$End = $true)
+        $at = Join-Path $root "given-up-$([guid]::NewGuid().ToString('N').Substring(0, 6))"; $note = "$at\$NativeRunsFile"; Put "$at\settings.ini" 'x'
+        if (-not $Notes) { Put $note 'old'; [IO.File]::SetLastWriteTimeUtc($note, [DateTime]::UtcNow.AddMinutes(-5)) }
+        $does = "`$f = New-Object IO.FileStream('$at\playing', 'OpenOrCreate', 'ReadWrite', 'None'); $(if ($Notes) { "[IO.File]::WriteAllText('$note', 'new'); " })[IO.File]::WriteAllText('$at\ready', ''); $(if (-not $EndsItself) { 'Start-Sleep -Seconds 60' })"
+        $psi = New-Object Diagnostics.ProcessStartInfo((Get-Process -Id $PID).Path, "-NoProfile -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($does)))")
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $nat = @{ Exe = $exe; Place = @{ Title = $at }; Started = (Get-Date); Proc = $null }; $nat.Proc = [Diagnostics.Process]::Start($psi)
+        try {
+            for ($i = 0; $i -lt 200 -and -not [IO.File]::Exists("$at\ready"); $i++) { Start-Sleep -Milliseconds 100 }
+            if ($EndsItself) { [void]$nat.Proc.WaitForExit(20000) }
+            $held = [int](Test-NativePlaying $nat.Place)
+            if ($End) { Stop-NativeGivenUp $nat }
+            "$held$([int]$nat.Proc.HasExited)$([int][IO.File]::Exists($note))$([int][IO.File]::Exists("$at\settings.ini"))"
+        } finally { Stop-NativeTree $nat.Proc; [void]$nat.Proc.WaitForExit(5000); $nat.Proc.Dispose() }
+    }
+    $said = @((& $givenUp $true $false), (& $givenUp $true $true), (& $givenUp $false $false), (& $givenUp $true $false $false)) -join ' '
+    Test-That ($said -ceq '1101 0111 1111 1011') "a start that is given up leaves no note of a crash, and every other note stays ($said)"
+    $runsRs = Join-Path $tree 'native\crates\xiaohu-native-pc\src\engine\threads_async.rs'
+    if ([IO.File]::Exists($runsRs)) { Test-That ([IO.File]::ReadAllText($runsRs).Contains("const RUNS: &str = `"$NativeRunsFile`";")) 'the game calls that note so' }
+    Test-That ([IO.File]::ReadAllText((Join-Path $scripts 'launcher-gui.ps1')).Contains('elseif ($script:Nat -and $script:NativeGiveUp) { Stop-NativeGivenUp $script:Nat }')) 'closing the window on a slow start gives it up so'
     $free = ConvertFrom-NativeHeap "victory.exe: profile `"Xiaohu (shader heap)`", shader heap 2048 MiB`nnxiaohu.exe: in no profile, shader heap not set (the driver's 512 MiB), dxcache dir not set (driver default); lookup `"nxiaohu.exe`""
     Test-That ((Test-NativeHeapAsk $free) -and (Test-NativeHeapAsk $free 'yes') -and (Test-NativeHeapAsk $free 'no' '4.0.1') -and (Test-NativeHeapAsk $free 'no 4.0.1' '4.0.2') -and -not (Test-NativeHeapAsk $free 'no 4.0.1' '4.0.1') -and -not (Test-NativeHeapAsk $free 'no') -and -not (Test-NativeHeapAsk $free 'failed 4.0.2' '4.0.2') -and (Test-NativeHeapAsk $free 'failed 4.0.2' '4.0.3') -and -not (Test-NativeHeapAsk $h1) -and -not (Test-NativeHeapAsk $h3) -and -not (Test-NativeHeapAsk $h4) -and -not (Test-NativeHeapAsk $null)) 'with the driver''s own 512 MB the player is asked before the start, and a No is kept until the next version'
     Test-That ((Get-NativeScannerHint 'starting C:\a\nxiaohu.exe: blocked (os error 4551)' $repo 'en') -ceq $NativeEnglish.ask_smartapp) 'what Smart App Control stops is said by its name'
@@ -997,6 +1104,48 @@ public static class XiaohuCloudTest {
     Test-That ($f2.Count -eq 7 -and $f2[0] -like '*compute 00000000000000c0' -and $f2[4] -like '*: 7 in all' -and $f2[5] -like '*LACKS PROGRAMS*') "in a long log too, four of them and how many there are ($($f2 -join ' | '))"
     Put $log "INFO fine`r`n"
     Test-That (@(& $says).Count -eq 0) 'nothing of it where all of them were taken'
+    # Crashes: what Windows has of our two programs alone, by names or by places, and the log of making the shaders.
+    $evAt = [datetime]'2026-12-31 00:05'
+    $ev = { param($Data) @{ At = $evAt; Xml = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><EventData>$Data</EventData></Event>" } }
+    $evNamed = "<Data Name='AppName'>{0}</Data><Data Name='ModuleName'>{1}</Data><Data Name='ExceptionCode'>c0000005</Data><Data Name='FaultingOffset'>00000000000012AB</Data>"
+    $evPlain = -join ('nxiaohu.exe', '1', '2', 'xiaohu_native.dll', '4', '5', 'c0000409', '10' | ForEach-Object { "<Data>$_</Data>" })
+    $c1 = @(Get-NativeCrashLines $evAt { param($Since) & $ev ($evNamed -f 'other.exe', 'other.exe'); & $ev ($evNamed -f 'xiaohu-native.exe', 'C:\Users\Bob Secret\some.dll'); & $ev $evPlain })
+    Test-That ($c1.Count -eq 2 -and $c1[0] -ceq 'Native:    Windows: xiaohu-native.exe crashed 2026-12-31 00:05, 0xc0000005 in some.dll at 0x00000000000012ab' -and $c1[1] -ceq 'Native:    Windows: nxiaohu.exe crashed 2026-12-31 00:05, 0xc0000409 in xiaohu_native.dll at 0x10') "what Windows has of a crash is in the report ($($c1 -join ' | '))"
+    Test-That (@(Get-NativeCrashLines $evAt { throw 'no such events' }).Count -eq 0) 'no events are no error'
+    $mkLog = "$($place.Logs)\native-1-2-making.log"
+    Put $mkLog "xiaohu-native  4.2.2 abc`n`nmaking render.pack`nprocessor Intel64 Family 6 Model 183 Stepping 1, GenuineIntel, 32 threads`nthread 000 0000000000000007 -----`ncrash 0xc0000005 in some.dll+0x12`n`ncrash 1 of making render.pack: exit code: 0xc0000005, at 40 %; 0xc0000005 in some.dll+0x12`n"
+    $c2 = @(Get-NativeReportLines @{} $repo)
+    Test-That (@($c2 -like 'Native:    making the shaders crashed, log of *').Count -eq 1 -and @($c2 -like '*crash 1 of making render.pack: *some.dll+0x12').Count -ge 1 -and @($c2 -like '*Model 183*').Count -ge 1) 'the log of a crash while the shaders were made is in the report'
+    # What can be the cause: by the processor, only where crashes were the end, and never as a fact.
+    $rpl = 'Intel64 Family 6 Model 183 Stepping 1'
+    $cpuOld = @{ Name = 'Intel(R) Core(TM) i7-14700K'; Identifier = $rpl; Microcode = [int64]0x129 }; $cpuNew = @{ Name = $cpuOld.Name; Identifier = $rpl; Microcode = [int64]0x12B }
+    $cpuBlind = @{ Name = '13th Gen Intel(R) Core(TM) i9-13900KF'; Identifier = $rpl; Microcode = [int64]0 }
+    $cpuOther = @{ Name = 'AMD Ryzen 7 5800X 8-Core Processor'; Identifier = 'AMD64 Family 25 Model 33 Stepping 2'; Microcode = [int64]0x0A20120E }
+    $cpuLaptop = @{ Name = 'Intel(R) Core(TM) i9-14900HX'; Identifier = $rpl; Microcode = [int64]0x11D }
+    $whyMake = "making the game's shaders (render.pack) crashed 8 times, now with exit code: 0xc0000005. What was made is kept."
+    $whyDriver = 'the program that makes the pipelines crashed 5 times, now with exit code: 0xc0000005; it is not started again.'
+    $a1 = @(foreach ($c in $cpuOld, $cpuNew, $cpuBlind, $cpuOther, $cpuLaptop) { foreach ($w in $whyMake, $whyDriver) { $t = Get-NativeCrashAdvice $w $c 'en'; @('crash_worn', 'crash_memory' | Where-Object { $t -ceq $NativeEnglish[$_] }) + @(if ($t -and $t -ceq (Get-IntelMicrocodeAdvice $c.Name $c.Identifier $c.Microcode)) { 'old' }) + @(if (-not $t) { '-' }) } })
+    Test-That (($a1 -join ',') -ceq 'old,old,crash_worn,crash_worn,crash_worn,crash_worn,crash_memory,-,crash_memory,-') "advice after crashes goes by the processor ($($a1 -join ','))"
+    $a2 = @(foreach ($w in '', 'the files were not made: no room', "there was not enough memory (RAM and page file) to make the game's shaders (render.pack).", 'the game ended while starting: exit code: 0xc0000005') { Get-NativeCrashAdvice $w $cpuNew 'en' }) -join ''
+    Test-That ($a2 -ceq '' -and $NativeEnglish.crash_worn -match 'cannot tell') 'no such advice for any other end, and it does not call the processor broken'
+    $packAt = "$repo\target\native\native\render.pack"
+    $packWas = [IO.File]::Exists($packAt)
+    if (-not $packWas) { Put $packAt 'XNATIVE2' }
+    $packTime = [IO.File]::GetLastWriteTime($packAt)
+    $has = { @(Get-NativeReportLines @{} $repo -Cpu $cpuNew | Where-Object { $_ -match "microcode 0x12B$|Intel's support" }).Count }
+    [IO.File]::SetLastWriteTime($packAt, (Get-Date).AddDays(-1)); $a3 = @(& $has)
+    $a4 = @(Get-NativeReportLines @{} $repo -Cpu $cpuNew | Where-Object { $_.Length -gt 215 }).Count
+    [IO.File]::SetLastWriteTime($packAt, (Get-Date).AddMinutes(1)); $a3 += & $has
+    [IO.File]::SetLastWriteTime($packAt, (Get-Date).AddDays(-1)); [IO.File]::AppendAllText($mkLog, "then render.pack was made`n"); $a3 += & $has
+    if ($packWas) { [IO.File]::SetLastWriteTime($packAt, $packTime) } else { [IO.File]::Delete($packAt) }
+    Test-That (($a3 -join ',') -ceq '2,0,0' -and $a4 -eq 0) "the report has it only where crashes were the end and nothing was made since ($($a3 -join ','), $a4 too long)"
+    $seen = @(foreach ($f in [IO.Directory]::GetFiles("$tree\locales", '*.json')) {
+            $m = ([IO.File]::ReadAllText($f, [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
+            $o = $m.'launcher.native.crash_microcode'; $w = $m.'launcher.native.crash_worn'
+            if ($o -notlike '*{0}*' -or $o -notlike '*{1}*' -or $w -notlike '*Intel Default Settings*' -or $w -notlike '*XMP*' -or -not $m.'launcher.native.crash_memory') { [IO.Path]::GetFileName($f) }
+        })
+    Test-That ($seen.Count -eq 0) "every language has the advice whole ($($seen -join ' '))"
+    [IO.File]::Delete($mkLog)
     # seeded-from.txt: header above > 4 KB of checksums is still read; missing date/count leaves the line out.
     $seedFile = Join-Path $place.Title 'seeded-from.txt'
     $bigSums = (1..120 | ForEach-Object { ('0' * 64) + "  saves\0009000000000001\slot_$_\v1\blob" }) -join "`r`n"
@@ -1084,8 +1233,11 @@ public static class XiaohuCloudTest {
         $sixtyRow[0].default -eq 'off' -and (@($sixty.managed_keys) -join ' ') -ceq 'A XIAOHU_FPS60') '60 fps is one row beside the console, off by itself'
     Test-That ((@($sixtyRow[0].values | ForEach-Object { "$($_.id):$($_.writes[0].key)=$($_.writes[0].value)" }) -join ' ') -ceq 'off:XIAOHU_FPS60=0 on:XIAOHU_FPS60=1') '60 fps writes its own line and no other'
     $sixtyCards = @('NVIDIA GeForce RTX 4070', 'NVIDIA GeForce RTX 4060 Laptop GPU', 'NVIDIA GeForce RTX 4070 Ti SUPER', 'NVIDIA GeForce RTX 5080', 'NVIDIA GeForce RTX 3080', 'NVIDIA GeForce RTX 2060',
-        'Quadro RTX 4000', 'Quadro RTX 5000', 'NVIDIA GeForce GTX 1660 Ti', 'AMD Radeon RX 7800 XT', 'Intel(R) Arc(TM) B580 Graphics' | ForEach-Object { [int](Test-NativeSixtyCard $_) }) -join ''
-    Test-That ($sixtyCards -ceq '11111111000') "60 fps is offered on every RTX and on no other card ($sixtyCards)"
+        'Quadro RTX 4000', 'Quadro RTX 5000', 'AMD Radeon RX 7800 XT', 'AMD Radeon RX 9070 XT', 'AMD Radeon(TM) RX 6800S', 'NVIDIA GeForce GTX 1660 Ti', 'Intel(R) Arc(TM) B580 Graphics',
+        'AMD Radeon RX 5700 XT', 'AMD Radeon RX 580', 'AMD Radeon(TM) Graphics', 'AMD Radeon 780M Graphics', 'AMD Radeon PRO W7900', 'AMD Radeon RX', '' | ForEach-Object { [int](Test-NativeSixtyCard $_) }) -join ''
+    Test-That ($sixtyCards -ceq '11111111111000000000') "60 fps is offered on every RTX and every Radeon from the RX 6000 on, and on no other card ($sixtyCards)"
+    $dlaaCards = @('NVIDIA GeForce RTX 4070', 'Quadro RTX 5000', 'AMD Radeon RX 7800 XT', 'AMD Radeon RX 9070 XT', 'NVIDIA GeForce GTX 1660 Ti' | ForEach-Object { [int](Test-NativeDlaaCard $_) }) -join ''
+    Test-That ($dlaaCards -ceq '11000') "DLAA is offered on an RTX alone ($dlaaCards)"
     # The table of sixty.rs (its test has the same lines, but for the rays of an RTX 40 or 50 with 8 GB, which stay where they were chosen): how much of the width is drawn at 1080p, 1440p, 3440x1440 and 4K, and r where ray tracing goes off.
     $sixtyOff = @(foreach ($line in 'NVIDIA GeForce RTX 4070|12282|67 58 50 50', 'NVIDIA GeForce RTX 5070 Ti|16303|67 58 50 50', 'NVIDIA GeForce RTX 5080|16303|67 58 58 58', 'NVIDIA GeForce RTX 5060 Ti|16311|58 58 50 50',
             'NVIDIA GeForce RTX 4080 Laptop GPU|12282|58 58 50 50', 'NVIDIA GeForce RTX 5060 Ti|8151|58 50 50 50', 'NVIDIA GeForce RTX 4060|8188|58 50 50 50', 'NVIDIA GeForce RTX 3080|10240|67 58 50 50',
@@ -1095,14 +1247,43 @@ public static class XiaohuCloudTest {
             if ($is -cne $want) { "$card $is" }
         })
     Test-That (-not $sixtyOff.Count) "60 fps: the launcher and the game have one table$(if ($sixtyOff) { ": not $($sixtyOff -join ', ')" })"
+    # The same with the lines of the game's own test, as they stand in sixty.rs (not in a player's folder): whoever changes a row there has to change it here.
+    $sixtyRs = Join-Path $tree 'native\crates\xiaohu-native-pc\src\panels\f1\base\sixty.rs'
+    if ([IO.File]::Exists($sixtyRs)) {
+        $sixtyLines = @([regex]::Matches([IO.File]::ReadAllText($sixtyRs), '(?m)^\s*\("([^"]+)", (\d+), (?:None|Some\("\w"\)), (true|false), \[\((\w), \w+\), \((\w), \w+\), \((\w), \w+\), \((\w), \w+\)\]\),') | ForEach-Object { ,@($_.Groups | Select-Object -Skip 1 | ForEach-Object { $_.Value }) })
+        $sixtyOff = @(foreach ($line in $sixtyLines) {
+                $card, $gb, $noRays = $line[0], [int]$line[1], ($line[2] -eq 'true'); $mb = 1024 * $gb
+                # (An RTX 40 or 50 of 8 GB keeps the rays that were chosen there: as_promised.)
+                if ($gb -le 8 -and $card -match 'RTX [45]0\d\d') { $noRays = $false }
+                $want = (@($line[3..6] | ForEach-Object { @{ q = 67; b = 58; p = 50 }[$_] }) -join ' ') + $(if ($noRays) { ' r' })
+                $is = (@(foreach ($s in @(1920, 1080), @(2560, 1440), @(3440, 1440), @(3840, 2160)) { Get-NativeSixtyPercent $card $mb $s[0] $s[1] }) -join ' ') + $(if ((Get-NativeSixtyRow $card $mb).NoRays) { ' r' })
+                if ($is -cne $want) { "$card $is and not $want" }
+            })
+        $sixtyRadeons = @($sixtyLines | Where-Object { $_[0] -like 'AMD Radeon*' }).Count
+        Test-That ($sixtyLines.Count -ge 21 -and $sixtyRadeons -ge 10 -and -not $sixtyOff.Count) "60 fps: every line of the game's table is the launcher's too, those of the Radeons with them ($($sixtyLines.Count), $sixtyRadeons of them Radeons$(if ($sixtyOff) { "; not $($sixtyOff -join ', ')" }))"
+    }
     $said = @((Get-NativeSixtyPercent 'NVIDIA GeForce RTX 4070' 12282 1920 1080 $true), (Get-NativeSixtyPercent 'NVIDIA GeForce RTX 4070' 12282 1920 1080 $false $true), (Get-NativeSixtyPercent 'NVIDIA GeForce RTX 4070' 12282 2560 1440 $false $true),
         (Get-NativeSixtyPercent 'NVIDIA GeForce RTX 5080' 16303 3840 2160 $false $true), (Get-NativeSixtyPercent '' 0 1920 1080), (Get-NativeSixtyPercent 'AMD Radeon RX 9070 XT' 16304 1920 1080)) -join ' '
-    Test-That ($said -ceq '58 58 58 50 58 58') "60 fps: generated frames and Ray Reconstruction take their share ($said)"
+    Test-That ($said -ceq '58 58 58 50 58 67') "60 fps: generated frames and Ray Reconstruction take their share ($said)"
     $sp = @{ Title = (Join-Path $root 'sixty\title'); ClassicIni = (Join-Path $root 'sixty\classic.ini') }; $rtx = 'NVIDIA GeForce RTX 4070'
     $said = @((Test-NativeMakesFrames '3' 12282 @{} $sp), (Test-NativeMakesFrames '2' 12282 @{} $sp), (Test-NativeMakesFrames '3' 8151 @{} $sp), (Test-NativeMakesFrames '3' 8151 @{ XIAOHU_FRAME_GENERATION = '2x' } $sp), (Test-NativeMakesFrames '3' 12282 @{ XIAOHU_FRAME_GENERATION = 'off' } $sp),
         (Test-NativeRebuildsRays $rtx '3' 12282 @{} $sp), (Test-NativeRebuildsRays $rtx '3' 12282 @{ XIAOHU_DLSS_RR_SHADOWS = '1' } $sp), (Test-NativeRebuildsRays $rtx '3' 12282 @{ XIAOHU_DLSS_RR_SHADOWS = '1'; XIAOHU_HW_RT = '1' } $sp),
         (Test-NativeRebuildsRays 'NVIDIA GeForce RTX 5070' '3' 12227 @{ XIAOHU_DLSS_RR_SHADOWS = '1' } $sp) | ForEach-Object { [int]$_ }) -join ''
     Test-That ($said -ceq '100100011') "60 fps: what the next start generates and rebuilds is known ($said)"
+    # A Radeon has generated frames only where Native's own menu says so: neither by the mode nor by what was chosen for Classic, and nobody is told otherwise.
+    $rp = @{ Title = (Join-Path $root 'sixty-radeon\title'); ClassicIni = (Join-Path $root 'sixty-radeon\classic.ini') }; Put $rp.ClassicIni "frame_generation = 2x`r`n"
+    $ofRadeon = { param($menu) $u = Get-NativeUnderSixty '3' 60 16304 $menu $rp $true; "$([int](Test-NativeMakesFrames '3' 16304 $menu $rp $true))$(if ($u) { "$($u.By)=$($u.Fps)" } else { '-' })" }
+    $said = @((& $ofRadeon @{}), (& $ofRadeon @{ XIAOHU_FRAME_GENERATION = '2x' }), (& $ofRadeon @{ VICTORY_MENU_FPS = '30' })); Put "$($rp.Title)\settings.ini" "frame_generation = 2x`r`n"; $said += & $ofRadeon @{}
+    Test-That (($said -join ' ') -ceq '0- 0- 0cap=30 1screen=30') "60 fps: a Radeon has generated frames by Native's own menu alone ($($said -join ' '))"
+    # Ray tracing held on from outside: by a starter file, a line of the settings or the environment, in this order.
+    $raysWas = $env:XIAOHU_NATIVE_RAY_TRACING
+    try {
+        $env:XIAOHU_NATIVE_RAY_TRACING = ''; $on = @{ XIAOHU_NATIVE_RAY_TRACING = 'hardware' }; $offLine = @{ XIAOHU_NATIVE_RAY_TRACING = ' Off ' }
+        $said = @((Test-NativeRaysHeldOn $null), (Test-NativeRaysHeldOn @{ XIAOHU_HW_RT = '1' }), (Test-NativeRaysHeldOn $on), (Test-NativeRaysHeldOn $offLine), (Test-NativeRaysHeldOn $on $offLine), (Test-NativeRaysHeldOn $offLine $on))
+        $env:XIAOHU_NATIVE_RAY_TRACING = 'software'; $said += (Test-NativeRaysHeldOn @{}), (Test-NativeRaysHeldOn $offLine)
+    } finally { $env:XIAOHU_NATIVE_RAY_TRACING = $raysWas }
+    $said = @($said | ForEach-Object { [int]$_ }) -join ''
+    Test-That ($said -ceq '00100110') "60 fps: it is known whether a variable from outside holds ray tracing on ($said)"
     $sixtyText = ([IO.File]::ReadAllText((Join-Path $tree 'locales\en.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
     Test-That ($sixtyText.'setting.fps60.label' -ceq $NativeSixtyLabel -and $sixtyText.'setting.fps60.about' -ceq $NativeSixtyAbout) '60 fps says the same with and without the language files'
     $sixtyNone = Add-NativeOnlyRows ('{"pages":[1],"settings":[{"id":"x"}]}' | ConvertFrom-Json)
@@ -1121,6 +1302,16 @@ public static class XiaohuCloudTest {
         $shut = Get-NativeClosed $p; $want = $c[3] -split '\|'; $name = (Select-NativeCard $p).Name
         Test-That ("$($p.Radeon)" -eq $want[0] -and "$($shut.Key)" -ceq $want[1] -and $name -like "*$($want[2])" -and $p.AnyCard -eq $p.Radeon -and (Get-NativeClosedText $shut 'en') -notmatch '\{\d\}|only') "$($c[0]): Radeon $($p.Radeon), closed '$($shut.Key)', $name"
     }
+    # "60 fps" goes by the card Native draws with. This PC shows another one where the screen hangs on it, and with one card nothing is said of it.
+    $otherOf = {
+        param($cards, $named = '')
+        $best = Select-BestCard @(foreach ($c in $cards) { [pscustomobject]@{ Name = $c[0]; DedicatedMB = [int64]$c[1]; DriverVersion = ''; HasMonitor = [bool]$c[2] } }) $named
+        $other = Get-NativeOtherCard (Complete-NativePc @{ Avx2 = 'yes'; Build = 26100; Named = $named; AnyCard = $false; Cards = @($cards | ForEach-Object { @{ Name = $_[0]; MB = [int64]$_[1]; Driver = '' } }) }) $best.Name
+        "$($best.Name -replace '^.* (?=\w+$)')>$(if ($other) { "$($other.Name -replace '^.* (?=\w+$)')/$($other.MB)" } else { '-' })"
+    }
+    $rxShown = 'AMD Radeon RX 7800', 16368, $true; $gtxDark = 'NVIDIA GeForce RTX 4060', 8188, $false; $gtxOld = 'NVIDIA GeForce GTX 1080', 8192, $true; $rxDark = 'AMD Radeon RX 6600', 8176, $false
+    $said = @((& $otherOf @($rxShown, $gtxDark)), (& $otherOf @($gtxDark, $rxShown)), (& $otherOf @($gtxOld, $rxDark)), (& $otherOf @($rxShown, $gtxDark) '4060'), (& $otherOf @(, $rxShown)), (& $otherOf @(, $gtxDark)), (& $otherOf @(, $gtxOld))) -join ' '
+    Test-That ($said -ceq '7800>4060/8188 7800>4060/8188 1080>6600/8176 4060>- 7800>- 4060>- 1080>-') "60 fps: with a Radeon and a GeForce the card Native draws with is known where This PC shows the other one ($said)"
     $asked = @{ At = $null }; $got = @((Test-NativeWentDown '2026-01-02T03:04:05Z' { param($t) $asked.At = $t; $true }), (Test-NativeWentDown '2026-01-02T03:04:05Z' { $false }), (Test-NativeWentDown '' { $true }), (Test-NativeWentDown 'no time' { $true })) -join ' '
     Test-That ($got -ceq 'True False False False' -and $asked.At.ToUniversalTime().ToString('HH:mm:ss') -eq '03:04:05') "the PC went down in a run: only with a mark, and only where Windows says so ($got)"
     $all3 = Get-NativeRadeonFamilies; $keptSeries = $NativeRadeonSeries; $NativeRadeonSeries = @('6')   # (as a family is shut again)
@@ -1152,6 +1343,75 @@ public static class XiaohuCloudTest {
     Test-That ($n0.Saves -eq 0 -and $null -eq $n0.Last -and $n1.Saves -eq 2 -and $n1.Last -eq $when) "saves are counted without the settings, the last one by its newest version ($($n0.Saves) $($n1.Saves) $($n1.Last))"
     Test-That ($p0.Contains('Saves in Native (beta): none yet.') -and -not $p0.Contains($NativeEnglish.page_first) -and $p1.Contains("Saves in Native (beta): none yet. $($NativeEnglish.page_first)") -and $p1.Contains("Saves in Classic: 2. Last written: $($when.ToString('g')).`n$cs")) 'the page says that Native has none yet, and that it takes over those of Classic where there are some'
     Test-That ($r.State -eq 'copied' -and $p2.Count -eq 4 -and $p2[0] -ceq 'PLAY starts Native (beta) now and loads the saves of Native (beta) alone.' -and $p2[1] -like "Saves in Native (beta): 2. *$($c.Title)\saves" -and $p2[2] -like "Saves in Classic: 3. *$cs" -and $p2[3] -ceq $NativeEnglish.page_apart -and $p3[1] -ceq $p2[2] -and $p3[2] -ceq $p2[1]) "a save put into Classic by hand is counted there alone, and the engine PLAY starts stands first ($($p2[1]) $($p2[2]))"
+    # Chosen engine's save & backup folder on the Saves page, default and moved, and what "Open Save Folder" opens.
+    $cp = @{ DataDir = $c.Data; TitleDir = $c.Real; SavesDir = $cs; BackupsDir = "$($c.Real)\save-backups"; Trouble = '' }
+    $epDef = Get-EngineSavePaths @{} $withExe 'native' $cp
+    $epMoved = Get-EngineSavePaths @{ XIAOHU_NATIVE_DATA_DIR = "$($c.Dir)\moved-native" } $withExe 'native' $cp
+    $epHomeStay = Get-EngineSavePaths @{ XIAOHU_HOME = "$($c.Dir)\moved-home" } $withExe 'native' $cp
+    Put "$($c.Dir)\moved-home\data\.game-7952987A-in-use" '1'
+    $epHome = Get-EngineSavePaths @{ XIAOHU_HOME = "$($c.Dir)\moved-home" } $withExe 'native' $cp
+    $epCl = Get-EngineSavePaths @{} $withExe 'classic' $cp
+    $epNoNat = Get-EngineSavePaths @{} "$root\none" 'native' $cp
+    $epBad = Get-EngineSavePaths @{ XIAOHU_NATIVE_DATA_DIR = "$appHome\data\in" } $withExe 'native' $cp
+    Test-That ($epDef.Engine -eq 'native' -and $epDef.ShowEngine -and $epDef.SavesDir -eq "$appHome\data-native\7952987A\saves" -and $epDef.BackupsDir -eq "$appHome\data-native\7952987A\save-backups" -and $epMoved.SavesDir -eq "$($c.Dir)\moved-native\7952987A\saves" -and $epHomeStay.SavesDir -eq "$appHome\data-native\7952987A\saves" -and $epHome.SavesDir -eq "$($c.Dir)\moved-home\data-native\7952987A\saves") "Saves page path follows Native, both usual and moved ($($epDef.SavesDir) | $($epMoved.SavesDir) | $($epHome.SavesDir))"
+    Test-That ($epCl.Engine -eq 'classic' -and $epCl.ShowEngine -and $epCl.SavesDir -eq $cs -and $epNoNat.Engine -eq 'classic' -and -not $epNoNat.ShowEngine -and $epNoNat.SavesDir -eq $cs -and [bool]$epBad.Trouble) "Classic and missing-Native fall back cleanly, and folder trouble is carried ($($epCl.Engine)/$($epCl.ShowEngine) $($epNoNat.Engine)/$($epNoNat.ShowEngine))"
+    $otNone = Get-EngineSaveOpenTarget $epMoved
+    [void][IO.Directory]::CreateDirectory($epMoved.DataDir); $otData = Get-EngineSaveOpenTarget $epMoved
+    [void][IO.Directory]::CreateDirectory($epMoved.TitleDir); $otTitle = Get-EngineSaveOpenTarget $epMoved; $otBakTitle = Get-EngineSaveOpenTarget $epMoved -Backups
+    [void][IO.Directory]::CreateDirectory($epMoved.SavesDir); [void][IO.Directory]::CreateDirectory($epMoved.BackupsDir)
+    $otSaves = Get-EngineSaveOpenTarget $epMoved; $otBak = Get-EngineSaveOpenTarget $epMoved -Backups; $otBad = Get-EngineSaveOpenTarget $epBad
+    Test-That ($otNone -eq '' -and $otData -eq $epMoved.DataDir -and $otTitle -eq $epMoved.TitleDir -and $otSaves -eq $epMoved.SavesDir -and $otBakTitle -eq $epMoved.TitleDir -and $otBak -eq $epMoved.BackupsDir -and $otBad -eq '' -and -not $otSaves.StartsWith('\\?\')) "Open Save/Backups Folder opens the chosen engine's folder with fallback and stops on trouble ($otSaves | $otBak)"
+    Test-That ((Get-NativeText 'save_folder_for' @((Get-NativeText 'native' @() 'en')) 'en') -ceq 'SAVE FOLDER (Native (beta))' -and (Get-NativeText 'save_folder_for' @((Get-NativeText 'classic' @() 'en')) 'en') -ceq 'SAVE FOLDER (Classic)' -and (Get-NativeText 'backups_folder_for' @((Get-NativeText 'native' @() 'de')) 'de') -like '*Native*') 'folder labels carry the chosen engine''s name in the player''s language'
+    # Saves page read-only summary + open target on Unicode, long (>260), read-only, and cloud-synchronised folders.
+    $uniSeg = "$([char]0x00DC)bung-$([char]0x0418)$([char]0x0433)$([char]0x0440)$([char]0x044B)-$([char]0x5B58)$([char]0x6863)"
+    $uniData = Join-Path $c.Dir "$uniSeg\data-native"
+    $epUni = Get-EngineSavePaths @{ XIAOHU_NATIVE_DATA_DIR = $uniData } $withExe 'native' $cp
+    Put-Save "$($epUni.TitleDir)\$user\$(& $of 'SARC0001')\v1" 'SARC0001' @('uni')
+    Put-Save "$($epUni.TitleDir)\$user\$(& $of 'SettingsProfileSettings')\v1" 'SettingsProfileSettings' @('uni-set')
+    Put "$($epUni.BackupsDir)\saves-backup-20261230-101010.zip" 'zip'
+    [void][IO.Directory]::CreateDirectory("$($epUni.BackupsDir)\saves-20261230-101010")
+    $uniWas = Get-TreeText $uniData
+    $uniSum = Get-EngineSaveSummary $epUni; $uniOpen = Get-EngineSaveOpenTarget $epUni; $uniBakOpen = Get-EngineSaveOpenTarget $epUni -Backups
+    Test-That (-not $epUni.Trouble -and $uniSum.SavesExists -and $uniSum.Containers -eq 1 -and $uniSum.Backups -eq 2 -and $uniOpen -ceq $epUni.SavesDir -and $uniBakOpen -ceq $epUni.BackupsDir -and (Get-TreeText $uniData) -ceq $uniWas) "Saves page reads and opens Unicode save/backup folders without writing ($($uniSum.Containers)/$($uniSum.Backups))"
+    $longData = Join-Path $c.Dir ((@('longdir-0123456789abcdef') * 9) -join '\')
+    $epLong = Get-EngineSavePaths @{ XIAOHU_NATIVE_DATA_DIR = $longData } $withExe 'native' $cp
+    $longSlot = ConvertTo-LongPath "$($epLong.TitleDir)\$user\$(& $of 'SARC0001')\v1" 300
+    Put-Save $longSlot 'SARC0001' @('deep')
+    $longSum = Get-EngineSaveSummary $epLong; $longOpen = Get-EngineSaveOpenTarget $epLong
+    Test-That ($epLong.SavesDir.Length -gt 240 -and $longSum.SavesExists -and $longSum.Containers -eq 1 -and $longOpen -ceq $epLong.SavesDir -and -not $longOpen.StartsWith('\\?\')) "Saves page reads long paths (>240 chars) and hands Explorer a plain path ($($epLong.SavesDir.Length) chars, $($longSum.Containers))"
+    $roData = Join-Path $c.Dir 'ro-native'
+    $epRo = Get-EngineSavePaths @{ XIAOHU_NATIVE_DATA_DIR = $roData } $withExe 'native' $cp
+    Put-Save "$($epRo.TitleDir)\$user\$(& $of 'SARC0001')\v1" 'SARC0001' @('ro')
+    $roFile = "$($epRo.TitleDir)\$user\$(& $of 'SARC0001')\v1\0"
+    $roWas = Get-TreeText $roData
+    $roAclWas = Get-Acl -LiteralPath $roData
+    $roDeny = New-Object Security.AccessControl.FileSystemAccessRule(([Security.Principal.WindowsIdentity]::GetCurrent().Name), 'WriteData,CreateFiles,CreateDirectories,AppendData', 'ContainerInherit,ObjectInherit', 'None', 'Deny')
+    try {
+        [IO.File]::SetAttributes($roFile, [IO.FileAttributes]::ReadOnly)
+        $roAcl = Get-Acl -LiteralPath $roData; $roAcl.AddAccessRule($roDeny); Set-Acl -LiteralPath $roData -AclObject $roAcl
+        $roSum = Get-EngineSaveSummary $epRo; $roOpen = Get-EngineSaveOpenTarget $epRo
+        Test-That (-not $epRo.Trouble -and $roSum.SavesExists -and $roSum.Containers -eq 1 -and $roOpen -ceq $epRo.SavesDir) "Saves page reads and targets a read-only folder without writing ($($roSum.Containers))"
+    } finally {
+        try { Set-Acl -LiteralPath $roData -AclObject $roAclWas } catch { }
+        try { [IO.File]::SetAttributes($roFile, [IO.FileAttributes]::Normal) } catch { }
+    }
+    Test-That ((Get-TreeText $roData) -ceq $roWas) 'read-only Saves page lookup left the folder unchanged'
+    $clDir = Join-Path $c.Dir 'cloud-page'
+    [void][IO.Directory]::CreateDirectory($clDir)
+    $clData = Join-Path $clDir 'data-native'
+    $epCloud = Get-EngineSavePaths @{ XIAOHU_NATIVE_DATA_DIR = $clData } $withExe 'native' $cp
+    Put-Save "$($epCloud.TitleDir)\$user\$(& $of 'SARC0001')\v1" 'SARC0001' @('cloud-page')
+    $clReg = ''
+    try { if (('XiaohuCloudTest' -as [type]) -and [XiaohuCloudTest]::Register($clDir) -eq 0) { $clReg = $clDir } } catch { }
+    if ($clReg) {
+        try {
+            foreach ($p in @([IO.Directory]::GetFileSystemEntries($clDir, '*', 'AllDirectories') | Sort-Object Length -Descending)) { [void][XiaohuCloudTest]::Convert($p) }
+            $clWas = Get-TreeText $clData
+            $epCloud2 = Get-EngineSavePaths @{ XIAOHU_NATIVE_DATA_DIR = $clData } $withExe 'native' $cp
+            $clSum = Get-EngineSaveSummary $epCloud2; $clOpen = Get-EngineSaveOpenTarget $epCloud2
+            Test-That (-not $epCloud2.Trouble -and $clSum.SavesExists -and $clSum.Containers -eq 1 -and $clOpen -ceq $epCloud2.SavesDir -and (Get-TreeText $clData) -ceq $clWas) "Saves page handles a cloud-synchronised folder without trouble or writes ($($epCloud2.Trouble) $($clSum.Containers))"
+        } finally { [void][XiaohuCloudTest]::CfUnregisterSyncRoot($clReg) }
+    }
 
     # ---- Both have saves: whose last one is newer, and nothing is written by the look ----
     $c = New-Case 'older'; $in = "$($c.Real)\$user\$(& $of 'SARC0001')"; $day = New-Object DateTime(2026, 12, 5, 10, 30, 0)
@@ -1233,6 +1493,17 @@ public static class XiaohuCloudTest {
     $sixtyLeft = [IO.File]::ReadAllText($nMenu) -ceq $sixtySeed
     $sixtySaid += (Clear-NativeSixtyKept $nc.Place), (Clear-NativeSixtyKept $nc.Place), (Clear-NativeSixtyKept $null)
     Test-That (($sixtySaid -join ' ') -ceq 'plays gone none none' -and $sixtyLeft -and [IO.File]::ReadAllText($nMenu) -ceq "console = series-s`r`noptimised = 1`r`n") "60 fps clicked in the launcher takes F1's older word for it away, and nothing else ($($sixtySaid -join ' '))"
+    # Native's note of a Radeon lost with it on goes when it is turned on, and stays while Native runs.
+    $lostAt = "$($nc.Title)\$NativeSixtyLostFile"; $sixtyLost = @(Test-NativeSixtyLost $nc.Place); Put $lostAt '0'
+    $holds = New-Object IO.FileStream("$($nc.Title)\playing", [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try { $sixtyLost += (Clear-NativeSixtyKept $nc.Place $true), (Test-NativeSixtyLost $nc.Place) } finally { $holds.Dispose() }
+    # Turned off it stays, with and without a word of F1's: by it the next start alone goes without ray tracing.
+    $sixtyLost += (Clear-NativeSixtyKept $nc.Place $false), (Test-NativeSixtyLost $nc.Place); Put $nMenu $sixtySeed
+    $sixtyLost += (Clear-NativeSixtyKept $nc.Place $false), (Test-NativeSixtyLost $nc.Place), ([IO.File]::ReadAllText($nMenu) -cmatch 'fps60')
+    $sixtyLost += (Clear-NativeSixtyKept $nc.Place $true), (Test-NativeSixtyLost $nc.Place), (Test-NativeSixtyLost $null)
+    Test-That (($sixtyLost -join ' ') -ceq 'False plays True none True gone True False gone False False') "60 fps: turning it on takes the note of a lost Radeon away, turning it off leaves it ($($sixtyLost -join ' '))"
+    # (The window says which of the two it was.)
+    Test-That ([IO.File]::ReadAllText((Join-Path $scripts 'launcher-gui.ps1')).Contains('("$($Choices[''fps60''].Value)" -eq ''on'')')) '60 fps: the window tells whether it was turned on'
     [IO.File]::Delete("$($nc.Title)\playing"); Put $nMenu $seedNMenu
 
     # Every other row of the settings page: the same. Where it stands in Native's files says the table; what Native has no word for leaves F1's choice.
@@ -1261,6 +1532,74 @@ public static class XiaohuCloudTest {
     $wordsGot = Get-NativeKeptWords $nc.Place (Read-NativeTable $rowsAt); $wordsGot = @($wordsGot.Keys | Sort-Object | ForEach-Object { "$_=$($wordsGot[$_])" }) -join ' '
     Test-That ($wordsGot -ceq 'fg_room=on frame_generation=3x hdr=off lighting_quality=ultra upscaler_mode=0.71 vsync=off') "what F1 kept is told in the words of the settings page ($wordsGot)"
     Put $nIni $seedNIni; Put $nMenu $seedNMenu
+
+    # First start of Native: Classic RR/FG notice shows once, respects choices made for Native, and treats Native-written saves as played even without settings.ini.
+    $fsDir = Join-Path $root 'first-start-check'
+    $fsPlace = @{ Title = $fsDir; Trouble = '' }
+    $fsSlotDir = Join-Path $fsDir 'saves\00000001\scid'
+    [void][IO.Directory]::CreateDirectory($fsSlotDir)
+    Test-That (Test-NativeFirstStart $fsPlace) 'first start: empty Native title folder counts as first start'
+    $fsSlot1 = Join-Path $fsSlotDir 'slot1'
+    $fsSeed = Join-Path $fsDir 'seeded-from.txt'
+    $fsPast = (Get-Date).ToUniversalTime().AddSeconds(-30)
+    Put $fsSlot1 'classic-save'
+    Put $fsSeed ("# seeded`r`n" + ('a' * 64) + "  saves\00000001\scid\slot1`r`n")
+    [IO.File]::SetLastWriteTimeUtc($fsSlot1, $fsPast); [IO.File]::SetLastWriteTimeUtc($fsSeed, $fsPast)
+    Test-That (Test-NativeFirstStart $fsPlace) 'first start: untouched Classic save copy still counts as first start'
+    $rrMenu = @{ XIAOHU_REFL_RAYS_HIGH = '3' }
+    $fgMenu = @{ VICTORY_MENU_FRAMEGEN = '2' }
+    $fgIni = @{ frame_generation = '2x' }
+    Test-That ((Test-ClassicHasRrOrFg $rrMenu @{}) -and (Test-ClassicHasRrOrFg @{} $fgIni) -and (Test-ClassicHasRrOrFg @{ XIAOHU_DLSS_RR_SHADOWS = '1' } @{}) -and (-not (Test-ClassicHasRrOrFg @{ XIAOHU_REFL_RAYS_HIGH = '0' } @{ reflection_rays = '3' })) -and (-not (Test-ClassicHasRrOrFg @{} @{}))) 'first start: detects Classic RR and FG in victory-settings.txt and Classic settings.ini'
+    $fsLine = Get-NativeClassicRrFgNotice 'native' $fsPlace $rrMenu @{} @{} $false 'en'
+    Test-That ($fsLine -ceq $NativeEnglish.classic_rr_fg_off) "first start: Play page notice shows exact line ($fsLine)"
+    $fsAgain = Get-NativeClassicRrFgNotice 'native' $fsPlace $rrMenu @{} @{ $NativeClassicRrFgToldKey = '1' } $false 'en'
+    $fsSameRun = Get-NativeClassicRrFgNotice 'native' $fsPlace $rrMenu @{} @{ $NativeClassicRrFgToldKey = '1' } $true 'en'
+    $fsClassic = Get-NativeClassicRrFgNotice 'classic' $fsPlace $rrMenu @{} @{} $false 'en'
+    $fsBad = Get-NativeClassicRrFgNotice 'native' @{ Title = ''; Trouble = 'cannot tell' } $rrMenu @{} @{} $false 'en'
+    Test-That ($fsAgain -ceq '' -and $fsSameRun -ceq $NativeEnglish.classic_rr_fg_off -and $fsClassic -ceq '' -and $fsBad -ceq '') 'first start: Play page notice shows once across runs, stays up in the same run, and stays quiet for Classic or unreadable folders'
+
+    # Choices made in the launcher while Native is selected are marked for Native and forwarded via XIAOHU_NATIVE_CHOSEN.
+    $chIni = @{}
+    $cClassic = (Set-NativeChosenFromRow $chIni 'classic' 'frame_generation' '2x') -or (Set-NativeChosenFromRow $chIni 'classic' 'reflection_rays' 'reconstructed')
+    Test-That ((-not $cClassic) -and (Get-NativeChosenForNative $chIni) -ceq '') 'choices made while Classic is selected are not marked as chosen for Native'
+    $cNatFg = Set-NativeChosenFromRow $chIni 'native' 'frame_generation' '2x'
+    Test-That ($cNatFg -and (Get-NativeChosenForNative $chIni) -ceq 'frame_generation' -and (Get-NativeClassicRrFgNotice 'native' $fsPlace $fgMenu @{} $chIni $false 'en') -ceq '' -and (Get-NativeClassicRrFgNotice 'native' $fsPlace $rrMenu @{} $chIni $false 'en') -ceq $NativeEnglish.classic_rr_fg_off) 'FG chosen while Native is selected is marked for Native without hiding unchosen Classic RR'
+    $cNatRr = Set-NativeChosenFromRow $chIni 'native' 'reflection_rays' 'reconstructed'
+    Test-That ($cNatRr -and (Get-NativeChosenForNative $chIni) -ceq 'ray_reconstruction,frame_generation') 'RR chosen while Native is selected joins XIAOHU_NATIVE_CHOSEN'
+    $rrBothEntries = @(@{ Kind = 'setting'; Name = 'XIAOHU_DLSS_RR_SHADOWS'; Value = '1' })
+    $cKeepRr = Set-NativeChosenFromRow $chIni 'native' 'reflection_rays' 'normal' $rrBothEntries @{}
+    $cDropRr = Set-NativeChosenFromRow $chIni 'native' 'dlss_rr_shadows' 'off' @() @{}
+    $cDropFg = Set-NativeChosenFromRow $chIni 'native' 'frame_generation' 'off'
+    Test-That ((-not $cKeepRr) -and $cDropRr -and $cDropFg -and (Get-NativeChosenForNative $chIni) -ceq '') 'turning RR or FG off clears the Native choice mark only when neither RR row remains on'
+    $cSun = @(foreach ($s in @('classic', 'high'), @('native', 'low'), @('native', 'high'), @('native', 'medium'), @('classic', 'high'), @('native', 'ultra'), @('native', 'default')) {
+        "$([int](Set-NativeChosenFromRow $chIni $s[0] 'rt_directional_shadows' $s[1])):$(Get-NativeChosenForNative $chIni)"
+    }) -join ' '
+    Test-That ($cSun -ceq '0: 0: 1:rt_directional_shadows 0:rt_directional_shadows 1: 1:rt_directional_shadows 1:') 'ray-traced sun shadows above low are marked for Native alone, and any other choice takes the mark back'
+    $cRaw = Set-NativeChosenFromKeys $chIni 'native' @('VICTORY_MENU_FRAMEGEN') @(@{ Kind = 'setting'; Name = 'VICTORY_MENU_FRAMEGEN'; Value = '2' }) @{}
+    $chPsi = New-NativeStart $exe (Get-NativeArguments 'run' 'D:\My Game\game_scarlett_master.exe') (Get-NativePlace @{} $repo) 'D:\My Game' @{ XIAOHU_NATIVE_CHOSEN = (Get-NativeChosenForNative $chIni) } $repo @{}
+    Test-That ($cRaw -and $chPsi.EnvironmentVariables['XIAOHU_NATIVE_CHOSEN'] -ceq 'frame_generation') 'raw Settings edit while Native is selected marks and forwards XIAOHU_NATIVE_CHOSEN'
+
+    # Missing settings.ini of a returning player: saves written/updated by Native or post-start markers are never treated as first start.
+    Put $fsSlot1 'native-updated-save'
+    Test-That ((-not (Test-NativeFirstStart $fsPlace)) -and (Get-NativeClassicRrFgNotice 'native' $fsPlace $rrMenu @{} @{} $false 'en') -ceq '') 'missing settings.ini: seeded save overwritten by Native marks a returning player'
+    [IO.File]::SetLastWriteTimeUtc($fsSlot1, $fsPast)
+    $fsSlot2 = Join-Path $fsSlotDir 'slot2'
+    Put $fsSlot2 'native-new-save'; [IO.File]::SetLastWriteTimeUtc($fsSlot2, $fsPast)
+    Test-That (-not (Test-NativeFirstStart $fsPlace)) 'missing settings.ini: new save not in seeded-from.txt marks a returning player'
+    [IO.File]::Delete($fsSlot2); [IO.File]::Delete($fsSeed)
+    Test-That (-not (Test-NativeFirstStart $fsPlace)) 'missing settings.ini: unseeded save in Native folder marks a returning player'
+    [IO.Directory]::Delete((Join-Path $fsDir 'saves'), $true)
+    Put (Join-Path $fsDir 'profiles.txt') "main`t0`tPlayer 1`n"
+    Test-That (-not (Test-NativeFirstStart $fsPlace)) 'missing settings.ini: profiles.txt marks a returning player'
+    [IO.File]::Delete((Join-Path $fsDir 'profiles.txt'))
+    [void][IO.Directory]::CreateDirectory((Join-Path $fsDir 'GraphicsProfiles'))
+    Test-That (-not (Test-NativeFirstStart $fsPlace)) 'missing settings.ini: GraphicsProfiles folder marks a returning player'
+    [IO.Directory]::Delete((Join-Path $fsDir 'GraphicsProfiles'), $true)
+    Put (Join-Path $fsDir 'menu_style.ini') "console = series-x`n"
+    Test-That ((-not (Test-NativeFirstStart $fsPlace)) -and (Get-NativeClassicRrFgNotice 'native' $fsPlace $rrMenu @{} @{} $false 'en') -ceq '') 'first start: existing menu_style.ini marks a returning Native player'
+    [IO.File]::Delete((Join-Path $fsDir 'menu_style.ini'))
+    Put (Join-Path $fsDir 'settings.ini') "[picture]`n"
+    Test-That ((-not (Test-NativeFirstStart $fsPlace)) -and (Get-NativeClassicRrFgNotice 'native' $fsPlace $rrMenu @{} @{} $false 'en') -ceq '') 'first start: existing settings.ini marks a returning Native player'
 
     # ---- Words ----
     $used = @([regex]::Matches($text + [IO.File]::ReadAllText((Join-Path $scripts 'launcher-gui.ps1')), "Get-NativeText '([a-z_]+)'") | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)

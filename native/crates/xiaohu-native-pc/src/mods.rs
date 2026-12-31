@@ -13,6 +13,7 @@
 //! No library is taken out again while the game runs: what it hooked would lead nowhere. Off, and gone, count from the next start.
 //!
 //! The list, adding, switching and removing are by Neo664evr (pull request 16), joined here with our own work.
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -37,9 +38,14 @@ pub(crate) const PLAIN: &str = "XIAOHU_NATIVE_MODS";
 /// On by itself where plain mods are on (`0`: as before, all by name): `.dll` files are loaded before `.asi` files, for these often lean on one of them,
 /// and "Add mod..." brings the folder of the mod's name along.
 const SMART_ORDER: &str = "XIAOHU_NATIVE_MODS_SMART_ORDER";
+/// On by itself where Native brings textures of mods (`0`: only single files): those in the packages of VISE come with them, for VISE's own plugin finds no way in then.
+const PACKAGES: &str = "XIAOHU_NATIVE_MOD_TEXTURES_PACKAGES";
 /// `1` (off by itself): where `native_input.dll` is among the mods that are on, our own keyboard and mouse stay off from the start. If it then does not work,
 /// there is neither: so it stays off until somebody has played with it.
 const CONTROLS: &str = "XIAOHU_NATIVE_MODS_CONTROLS";
+/// `1` (off by itself: not run in the game yet): of a pack added while it is on, a library that others of the pack import comes in with those, and lies beside a
+/// plugin of VISE's that imports it. Whatever did not come in that way is loaded by itself, as without this.
+const HELPERS: &str = "XIAOHU_NATIVE_MODS_HELPERS";
 /// Limits for copying a mod's companion data folder on `Add mod...`.
 const MAX_COMPANION_FILES: usize = 512;
 const MAX_COMPANION_BYTES: u64 = 64 << 20;
@@ -154,6 +160,8 @@ pub(crate) enum Why {
     EmptyPack,
     /// Zip archive is damaged, encrypted, zip64, or unsafe.
     BadZip,
+    /// There are several packs in it side by side, with these names.
+    Several(String),
     /// Not enough free disk space (needs pack size plus 2 GiB free).
     NoSpace,
     /// Background pack operation stopped before finishing; rolled back cleanly.
@@ -184,6 +192,7 @@ impl Why {
             Why::ViseOff => "look.mods.why.vise_off",
             Why::PlainOff => "look.mods.why.plain_off",
             Why::Taken => "look.mods.why.taken",
+            Why::Several(names) => return i18n::format("look.mods.why.several", &[names]),
             Why::Windows(why) => return i18n::format("look.mods.why.windows", &[why]),
         };
         i18n::text(key).to_owned()
@@ -451,6 +460,24 @@ pub(crate) fn loaded_paths() -> Vec<PathBuf> {
     LOADED_PATHS.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// Whether the code at `place` ([`xiaohu_native_loader::locate`]) is that of a plain mod loaded here. (What a mod has changed in the game's own code, and what it or
+/// VISE has brought in by themselves, looks like somebody else's.)
+pub(crate) fn is_in_one(place: &str) -> bool {
+    is_one_of(place, &loaded_paths())
+}
+
+fn is_one_of(place: &str, mods: &[PathBuf]) -> bool {
+    place.rsplit_once('+').is_some_and(|(name, _)| mods.iter().any(|file| file.file_name().is_some_and(|file| file.eq_ignore_ascii_case(name))))
+}
+
+#[cfg(test)]
+#[test]
+fn a_mods_own_code_is_told_from_the_games() {
+    let mods = [r"D:\Game\mods\Trainer.asi", r"D:\Game\mods\a+b.dll"].map(PathBuf::from);
+    assert!(["trainer.asi+0x1c40", "a+b.dll+0x10"].iter().all(|place| is_one_of(place, &mods)));
+    assert!(["game.exe+0x1c40", "nvwgf2umx.dll+0x10", "0x7ff612340000", "Trainer.asi"].iter().all(|place| !is_one_of(place, &mods)));
+}
+
 fn here() -> MutexGuard<'static, Here> {
     HERE.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -573,6 +600,10 @@ pub(crate) fn load(entry: &Entry) -> Result<(), Why> {
     here.tell();
     loaded?;
     Ok(())
+}
+
+fn helpers_on() -> bool {
+    variable(HELPERS).is_some_and(|text| is_on(&text))
 }
 
 fn smart_order_on() -> bool {
@@ -701,8 +732,27 @@ fn begin(program: &Path, data: &Path, game: &Path, base: usize, image: &ImageInf
         }
         return;
     }
-    let listed = list(&program.join("mods"), Kind::Plain);
-    let (there, not) = load_each(&if smart_order_on() { order_for_load(listed) } else { listed }, load);
+    let folder = program.join("mods");
+    let listed = list(&folder, Kind::Plain);
+    let listed = if smart_order_on() { order_for_load(listed) } else { listed };
+    let along = if helpers_on() { pack::brought_along(&folder) } else { HashSet::new() };
+    let (along, mods): (Vec<Entry>, Vec<Entry>) = listed.into_iter().partition(|entry| entry.on && along.contains(&entry.id.to_lowercase()));
+    let (mut there, mut not) = load_each(&mods, load);
+    if !along.is_empty() {
+        // (By the name alone: one that came in from beside a plugin of VISE's is not begun a second time from here.)
+        let (came, left): (Vec<Entry>, Vec<Entry>) = along.into_iter().partition(|entry| is_loaded(Path::new(&entry.id)));
+        for entry in came {
+            tracing::info!("mods: {} came in with those that ask for it", shown(&entry.id));
+            // (Code in it is a mod's, too.)
+            if is_loaded(&entry.path) {
+                LOADED_PATHS.lock().unwrap_or_else(PoisonError::into_inner).push(entry.path);
+            }
+        }
+        // (Whoever asks for these did not come in, or is off: they are loaded as they always were.)
+        let more = load_each(&left, load);
+        there.extend(more.0);
+        not.extend(more.1);
+    }
     for (name, why) in &not {
         tracing::warn!("mods: {name} did not load: {why}. The game goes on without it");
     }
@@ -710,11 +760,24 @@ fn begin(program: &Path, data: &Path, game: &Path, base: usize, image: &ImageInf
 }
 
 /// Has the textures of mods stand in place of the game's: from `mods` and the folders in it while plain mods are on, from `mods\textures` in VISE's folder
-/// while VISE is. Before any mod is loaded: VISE has a plugin for the same files, and whoever lets that in has to know whether it is done already.
+/// while VISE is, and then from its packages, too, as far as its plugin does not bring those. Before any mod is loaded: VISE has that plugin for the same
+/// files, and whoever lets it in has to know whether it is done already.
 fn textures(program: &Path, game: &Path, plain: bool, vise: bool) {
-    let of_vise = vise.then(|| vise::folder().ok()).flatten().map(|folder| folder.join("mods").join("textures"));
-    let folders: Vec<PathBuf> = of_vise.into_iter().chain(plain.then(|| program.join("mods"))).collect();
-    let Ok(textures @ 1..) = std::panic::catch_unwind(|| crate::system::mod_textures::begin(&folders, game)) else { return };
+    let begins = || {
+        let root = vise.then(|| vise::folder().ok()).flatten();
+        let of_vise = root.as_ref().map(|folder| folder.join("mods").join("textures"));
+        let folders: Vec<PathBuf> = of_vise.into_iter().chain(plain.then(|| program.join("mods"))).collect();
+        let wanted = variable(PACKAGES).is_none_or(|text| is_on(&text));
+        let mut packages = root.as_deref().filter(|_| wanted).map(vise::packages::textures).unwrap_or_default();
+        // (Whoever switched that plugin off wants what it brings gone, and not brought by somebody else.)
+        if !packages.is_empty() && root.as_deref().is_some_and(vise::textures_are_off) {
+            tracing::info!("mods: the textures in VISE's packages stay out, for its plugin for textures is switched off (F1 > Mods)");
+            packages.clear();
+        }
+        let theirs = !packages.is_empty() && root.as_deref().is_some_and(vise::has_a_plugin_for_textures);
+        crate::system::mod_textures::begin(&folders, &packages, theirs, game)
+    };
+    let Ok(textures @ 1..) = std::panic::catch_unwind(begins) else { return };
     let mut here = here();
     here.textures = textures;
     here.tell();
@@ -757,6 +820,8 @@ pub(crate) struct Added {
     pub(crate) kind: Kind,
     /// A settings' file of that name was there already and has stayed as it was.
     pub(crate) kept: bool,
+    /// Files of a pack that were there already in another version, which stayed: the pack was made for its own.
+    pub(crate) others: Vec<String>,
     /// Whether this mod requires VISE (plugins, scripts, or a pack containing them).
     pub(crate) needs_vise: bool,
     /// Number of `.cmd` / `.bat` files left out (never run).
@@ -903,7 +968,7 @@ pub(crate) fn add_with_progress(
         Kind::Pack => "a mod pack",
     };
     tracing::info!("mods: added {} ({label})", shown(&name));
-    Ok(Added { name, kind, kept, needs_vise: matches!(kind, Kind::Plugin | Kind::Script), skipped_batch: 0 })
+    Ok(Added { name, kind, kept, others: Vec::new(), needs_vise: matches!(kind, Kind::Plugin | Kind::Script), skipped_batch: 0 })
 }
 
 /// Copies a file whole or not at all.
@@ -1160,7 +1225,7 @@ mod tests {
         // The player's own settings from before stay.
         folder.put("mods/Car_Pack.ini", b"mine");
         let added = add(&source, Some(&mods), Some(&plugins), None).unwrap();
-        assert_eq!(added, Added { name: "Car_Pack.dll".into(), kind: Kind::Plain, kept: true, needs_vise: false, skipped_batch: 0 });
+        assert_eq!(added, Added { name: "Car_Pack.dll".into(), kind: Kind::Plain, kept: true, others: Vec::new(), needs_vise: false, skipped_batch: 0 });
         assert!(folder.has("mods/Car_Pack.dll") && !folder.has("mods/Car_Pack.exe") && !folder.has("mods/other.ini"));
         assert_eq!(std::fs::read(mods.join("Car_Pack.ini")).unwrap(), b"mine");
         assert!(matches!(add(&source, Some(&mods), None, None), Err(Why::Taken)));
@@ -1206,7 +1271,7 @@ mod tests {
         folder.put("download/DriveHUD.ini", b"[hud]\nscale=1\n");
         assert!(matches!(add(&source, None, None, None), Err(Why::ViseOff)));
         let added = add(&source, None, None, Some(&scripts)).unwrap();
-        assert_eq!(added, Added { name: "DriveHUD.luau".into(), kind: Kind::Script, kept: false, needs_vise: true, skipped_batch: 0 });
+        assert_eq!(added, Added { name: "DriveHUD.luau".into(), kind: Kind::Script, kept: false, others: Vec::new(), needs_vise: true, skipped_batch: 0 });
         let all = list(&scripts, Kind::Script);
         assert_eq!(ids(&all), [("DriveHUD.luau", true)]);
         set_on(&all[0], false).unwrap();

@@ -86,7 +86,7 @@ fn asked() -> Asked {
     static ASKED: OnceLock<Asked> = OnceLock::new();
     *ASKED.get_or_init(|| {
         let turns = std::env::var(SWITCH).is_ok_and(|v| v.trim().eq_ignore_ascii_case("turns"));
-        if !turns && !xiaohu_native_core::switch::on(SWITCH) {
+        if !turns && !xiaohu_native_core::switch::on(SWITCH) && !super::faster_rays::asks(SWITCH) {
             return Asked::Never;
         }
         // (No other card's pack has the two that leave points out, and an Intel card's has the third: it would fill points that are lit.)

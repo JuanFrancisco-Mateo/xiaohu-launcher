@@ -60,16 +60,17 @@ unsafe fn apply(base: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Installs the world fade-in byte patches when `XIAOHU_NATIVE_FADE_IN=1` is set.
+/// Installs the world fade-in byte patches when `XIAOHU_NATIVE_FADE_IN=1`, the speed bundle or [`super::far_detail`] is set.
 ///
 /// # Safety
 /// Same as [`apply`].
 pub(super) unsafe fn install(base: usize) {
-    if !xiaohu_native_core::switch::on(SWITCH) {
+    if !super::mends::own_or(SWITCH, super::at_speed::BUNDLE) && !super::far_detail::softer(SWITCH) {
         return;
     }
     // SAFETY: forwarded from caller.
     match unsafe { apply(base) } {
+        Ok(()) if super::at_speed::bundled() || super::far_detail::bundled() => tracing::info!("the engine: near geometry and prop fade-in enabled ({SWITCH}=0: off)"),
         Ok(()) => tracing::info!("the engine: near geometry and prop fade-in enabled ({SWITCH}=1)"),
         Err(why) => tracing::warn!("the engine: world fade-in skipped ({why})"),
     }

@@ -28,6 +28,7 @@ use super::apart::Apart;
 use super::ends::Ends;
 use super::fog_rest::{self, Chosen, Fog};
 use super::gather_rest::{self, Rest};
+use super::hooks::Kinds;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
 use super::card::Radeon;
 use super::careful::{self, Part};
@@ -214,7 +215,8 @@ pub(crate) trait Lists: Send + Sync {
     /// The list is closed and runs in front of the engine's list `token`.
     fn send(&self, open: Open, token: usize);
     /// The engine closes its list `token`, and ours with the number `name` goes on: it runs in front of a later one of the engine's.
-    fn over(&self, _token: usize, _name: u64) {}
+    /// (`change`: from which kind to which, where it is one.)
+    fn over(&self, _token: usize, _name: u64, _change: Option<Kinds>) {}
     /// Nothing in it is worth running.
     fn waste(&self, open: Open);
     /// Runs `f` when there is no list that was begun and that the card is not through with; none is begun meanwhile. An error: it did not come to
@@ -551,6 +553,9 @@ impl Renderer {
         self.views.hangs.store(hangs, Relaxed);
         self.views.frame();
         gap::booked("the views");
+        if let Some(watch) = &self.rays.watch {
+            watch.frame(through);
+        }
         self.rays.frame();
         self.views.structures(&self.rays);
         gap::booked("the rays");
@@ -1250,14 +1255,14 @@ impl Recorder {
     ///
     /// # Safety
     /// See [`Self::begin`].
-    pub(super) unsafe fn goes_on(&mut self, closes: bool) {
+    pub(super) unsafe fn goes_on(&mut self, closes: bool, change: Option<Kinds>) {
         // (What waits in the engine's block still belongs to the list that ends.)
         // SAFETY: the caller's.
         unsafe { self.barriers() };
         if closes && self.open.is_some() {
             // (Beside the title's compute it is looked for, as the lists go out, whether anything stands between here and where ours runs.)
-            if self.worked && !self.loose && crate::engine::threads_async::kept() {
-                self.shared().lists.over(self.token, self.number);
+            if self.worked && (change.is_some() || !self.loose) && crate::engine::threads_async::kept() {
+                self.shared().lists.over(self.token, self.number, change);
             }
             self.loose = true;
             // (Behind the end of a list everything is over and seen, and the engine leans on that. Without the exact waits each of them is for everything.)
@@ -3220,8 +3225,8 @@ impl Recorder {
                 self.set(list, n, v.param, Kind::Shader, if va == 0 { nothing } else { va & !15 });
             }
             for v in &stage.structures {
-                let at = roots.table_at(v.slot).map_or(r.rays.of_no_table(), |i| self.structure_of(n, i, v.entry));
-                self.set(list, n, v.param, Kind::Shader, at);
+                let [at, shown] = roots.table_at(v.slot).map_or([r.rays.of_no_table(); 2], |i| self.structure_of(n, i, v.entry));
+                self.set(list, n, v.param, Kind::Shader, shown);
                 if let Some(param) = v.places {
                     let places = r.rays.beside(at).map_or(nothing, |place| r.rays.pool() + place);
                     self.set(list, n, param, Kind::Unordered, places);

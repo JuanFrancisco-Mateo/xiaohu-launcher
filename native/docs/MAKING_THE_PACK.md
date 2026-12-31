@@ -123,6 +123,10 @@ them over into `render.more.bin` beside the packs and converts them within secon
    the translation.
 3. Written as `VSH5`; then the joined pairs.
 4. A program that fails is written down with its reason (`render.pack.missing.txt`) and left out; the rest goes on. Only a fault of the disk ends it.
+5. A crash ends the whole process (`apps/start/src/native/crashed.rs`): the start begins it again, at most seven times. What was made is kept, the programs in
+   hand at the crash come one at a time, and one that was alone at two crashes is left out like one that fails. If the game asks for it in play, the next
+   start tries it once more for `render.more.pack`; a new number of the step tries it again as well. A small pack that lacks some for a crash is made
+   again at up to three later starts (`<file>.again`). Want of memory is no crash: that ends it, and nothing is started again.
 
 What is made stays in the step's folder with a row for each program and a digest, so a stopped start goes on behind the last whole program.
 The converter makes different programs for NVIDIA, AMD and others and for the most lanes of a wave, so a pack is for one kind of card

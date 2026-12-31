@@ -23,8 +23,10 @@ pub mod cutscene_bars;
 pub(crate) mod cutscene_question;
 mod early_flush;
 mod fast_shared_pages;
+pub(crate) mod far_detail;
 pub mod finer;
 pub(crate) mod gather_rest;
+mod gradient;
 pub mod effects;
 pub(crate) mod exit_game;
 mod extra_guards;
@@ -47,6 +49,7 @@ mod many_doors;
 pub mod map_cursor;
 mod mends;
 pub(crate) mod mirror_rest;
+pub(crate) mod model_detail;
 mod mpmc_pause;
 pub(crate) mod object_room;
 mod one_shot;
@@ -54,6 +57,7 @@ pub(crate) mod order;
 mod own_core;
 pub(crate) mod parts;
 mod parts_guard;
+mod people;
 mod photos;
 pub(crate) mod probe_rest;
 mod queue_turn;
@@ -81,6 +85,9 @@ mod textures;
 pub mod threads;
 pub(crate) mod threads_async;
 pub(crate) mod title_ends;
+mod tree_change;
+mod tree_keys;
+mod tree_quality;
 mod vehicle_pools;
 mod uploads;
 pub mod view_angle;
@@ -247,6 +254,11 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         save_wait::install(base);
         exit_game::install(base);
         mends::install(base);
+        // (In this order: each of these goes by what the one before it has put in.)
+        tree_change::install(base)?;
+        let trees = tree_quality::install(base)?;
+        model_detail::install(base, trees)?;
+        gradient::install(base)?;
     }
     // SAFETY: all engine sites are still idle. Abort startup on a partial installation.
     unsafe { fast_sim::install(base)? };

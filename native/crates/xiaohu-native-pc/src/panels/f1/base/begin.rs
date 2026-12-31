@@ -21,8 +21,13 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("second_queue", "XIAOHU_NATIVE_SECOND_QUEUE", &[]),
     ("rt_faster", "XIAOHU_NATIVE_RT_FASTER", &[]),
     ("eight_gb", "XIAOHU_NATIVE_EIGHT_GB_MODE", &[]),
+    ("faster_rays", crate::render::faster_rays::SWITCH, &[]),
+    ("sharp_at_speed", "XIAOHU_NATIVE_SHARP_AT_SPEED", &[]),
+    ("far_detail", "XIAOHU_NATIVE_FAR_DETAIL", &[]),
+    ("shorter_waits", "XIAOHU_NATIVE_PC_RENDER_RELATIVES", &[]),
     ("stream_budget", "XIAOHU_NATIVE_STREAM_BUDGET_MB", &[]),
     ("texture_store", "XIAOHU_NATIVE_DSTORAGE_CACHE_GB", &[]),
+    ("more_shaders", "XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE", &[]),
     ("prompts", "XIAOHU_NATIVE_PROMPTS", &[]),
     ("pc_controls", "XIAOHU_NATIVE_PC_CONTROLS", &[]),
     ("dualsense", "XIAOHU_NATIVE_DUALSENSE", &[]),
@@ -104,7 +109,8 @@ pub(super) fn costs_less(variable: &str, scale: Option<f64>, model: Option<f64>)
     }
 }
 
-/// Whether "60 fps" is for the card that draws: every RTX has a row in the table of [`super::sixty`]; without that (`clever`) an RTX 40 or 50 alone.
+/// Whether "60 fps" is for the card that draws: every RTX and every Radeon RX 6000, 7000 and 9000 has a row in the table of [`super::sixty`]; without that
+/// (`clever`) an RTX 40 or 50 alone.
 static FITS: OnceLock<bool> = OnceLock::new();
 
 fn fits(card: Option<&str>, clever: bool) -> bool {
@@ -113,6 +119,13 @@ fn fits(card: Option<&str>, clever: bool) -> bool {
 
 pub(crate) fn sixty_fits() -> bool {
     *FITS.get_or_init(|| fits(crate::render::card_to_be().map(|(_, name, _)| name).as_deref(), super::sixty::is_clever()))
+}
+
+/// Whether the row "Shorter shader waits" is for the card that will draw: every one but a Radeon. (AMD's compiler makes nothing more ahead for it, see
+/// `crate::render`'s `relative.rs`, and nobody has tried the rest there.)
+pub(crate) fn waits_fit() -> bool {
+    static HERE: OnceLock<bool> = OnceLock::new();
+    *HERE.get_or_init(|| !matches!(crate::render::first_card(), Some((0x1002, _))))
 }
 
 /// Rows of the menu's own file whose switch is asked for while the settings are read, so before [`rows`].
@@ -140,10 +153,76 @@ fn is_sixty(outside: Option<&str>, kept: Option<&str>) -> bool {
     ["1", "on", "true", "yes"].contains(&said.trim().to_ascii_lowercase().as_str())
 }
 
+/// The last run lost a Radeon with "60 fps" on, so it is off since this start.
+static SIXTY_LEFT_OUT: AtomicBool = AtomicBool::new(false);
+
+/// Of these rows, those whose switch chooses the programs that pipelines are made with: what is compiled before play has to be what play draws with.
+const CHOOSE_PROGRAMS: [&str; 4] =
+    [crate::render::faster_rays::SWITCH, crate::render::faster_rays::SUN, "XIAOHU_NATIVE_LIGHT_FORMS", "XIAOHU_NATIVE_SKIP_HIDDEN"];
+
+/// For the process that only compiles, before it opens the card: [`CHOOSE_PROGRAMS`], and whether the game will have rays. Writes nothing.
+pub(crate) fn before_compiling(settings: &Path) {
+    let kept = super::super::menu_values(settings);
+    for (i, &(row, variable, _)) in ROWS.iter().enumerate().filter(|(_, row)| CHOOSE_PROGRAMS.contains(&row.1)) {
+        if let Some(value) = kept.get(row) {
+            give(variable, &said(i, value), &format!("{row} is kept"));
+        }
+    }
+    if !crate::settings::has_rays(settings) {
+        crate::render::faster_rays::without_rays();
+    }
+}
+
+/// The rows for NVIDIA's cards alone: "Faster ray tracing on NVIDIA" (with another `crate::render`'s `faster_rays.rs` leaves all as it is), and "Load more
+/// shaders at the start", which nobody has tried with another maker's driver ([`rows`] leaves it out there).
+pub(crate) const NVIDIA_ALONE: [&str; 2] = ["faster_rays", "more_shaders"];
+
+/// Whether [`NVIDIA_ALONE`] are for the card that will draw.
+pub(crate) fn nvidia_draws() -> bool {
+    static HERE: OnceLock<bool> = OnceLock::new();
+    *HERE.get_or_init(|| matches!(crate::render::first_card(), Some((0x10de, _))))
+}
+
+/// Whether that was at this start: the player is told in the row.
+pub(crate) fn sixty_left_out() -> bool {
+    SIXTY_LEFT_OUT.load(Relaxed)
+}
+
+/// Whether "60 fps" goes off because the last run with it lost a Radeon: whether it was why or not, it is off from here on, in the menu's file too, until the
+/// player turns it on again. `chosen`: it would count in this start, by a click and not by a variable from outside, which goes first as ever.
+/// `safe`: a safe start has neither it nor the rays, writes nothing, and leaves the note for the start after it. What comes back: whether the last run was such
+/// a one, and whether it goes off.
+fn sixty_off_after_a_loss(settings: &Path, chosen: bool, safe: bool) -> (bool, bool) {
+    let lost = !safe && crate::settings::was_lost_with_sixty(settings);
+    if !lost || !chosen {
+        return (lost, false);
+    }
+    tracing::warn!("menu: the last run lost the card with \"60 fps\" on: it is off until somebody turns it on again");
+    match super::super::menu_file(settings) {
+        Ok(mut file) => {
+            file.insert("fps60".into(), "0".into());
+            write(settings, &file);
+        }
+        // (It must not be written over then.)
+        Err(why) => tracing::warn!("menu: its file cannot be read, so \"60 fps\" is off for this start alone: {why}"),
+    }
+    (true, true)
+}
+
 /// Before the settings are read: the rows that count from then on, and the choice "60 fps". What somebody has said outside stays.
 pub(crate) fn before_settings(settings: &Path) {
     let kept = |row: &str| super::super::menu_value(settings, row);
-    let mut sixty = is_sixty(std::env::var("XIAOHU_NATIVE_FPS60").ok().as_deref(), kept("fps60").as_deref());
+    let outside = std::env::var("XIAOHU_NATIVE_FPS60").ok().filter(|v| !v.trim().is_empty());
+    let mut sixty = is_sixty(outside.as_deref(), kept("fps60").as_deref());
+    let (lost, off) = sixty_off_after_a_loss(settings, sixty && outside.is_none(), crate::safe_start::is_safe());
+    if lost {
+        // (It held the rays off. Without it a player who chose them would have the heavier start right behind the loss.)
+        crate::settings::rays_rest();
+    }
+    if off {
+        SIXTY_LEFT_OUT.store(true, Relaxed);
+        sixty = false;
+    }
     if super::sixty::is_clever() {
         let plan = super::sixty::find(settings);
         let _ = FITS.set(plan.is_some());
@@ -211,6 +290,7 @@ const CONTROLS: &[(&str, &[(&str, &str)])] =
 
 pub(crate) fn has(row: &str) -> bool {
     row == "controls" || row == "fps60" || EARLY.iter().any(|r| r.0 == row) || ROWS.iter().any(|r| r.0 == row)
+        && (!NVIDIA_ALONE.contains(&row) || nvidia_draws())
 }
 
 /// What the row's variable gets.
@@ -245,14 +325,43 @@ fn tears(tearing: Option<&str>, none: Option<&str>) -> Option<(&'static str, &'s
 /// What the menu's file kept of a DualSense's triggers before they had numbers, and a strength for each trigger in each place, said the way it is said
 /// now. The file is written once.
 fn with_todays_names(settings: &Path, mut kept: BTreeMap<String, String>) -> BTreeMap<String, String> {
-    if !today(&mut kept) {
-        return kept;
+    if today(&mut kept) {
+        write(settings, &kept);
     }
+    kept
+}
+
+/// The menu's file is as `kept` from here on.
+fn write(settings: &Path, kept: &BTreeMap<String, String>) {
     let text: String = kept.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     if let Err(why) = super::super::save(&super::super::menu_path(settings), &text) {
         tracing::info!("menu: its file could not be written: {why}");
     }
-    kept
+}
+
+/// The last run had the title's compute beside its draws or more detail far away (`crate::engine::threads_async`), and was cut short. Whether that was why or not,
+/// its row is off from here on, in the file too, until the player turns it on again. (What somebody says outside goes before the row, as ever.)
+fn off_after_a_bad_end(settings: &Path, kept: &mut BTreeMap<String, String>) {
+    use crate::engine::threads_async::{FAR_DETAIL, are_left_out, ended_badly};
+    let rows = ended_badly(settings);
+    if rows.is_empty() {
+        return;
+    }
+    let off = || rows.iter().map(|row| ((*row).to_owned(), "0".to_owned()));
+    kept.extend(off());
+    for &row in &rows {
+        let (had, name) = if row == FAR_DETAIL { ("more detail far away", "More detail far away") } else { ("the game's compute beside its draws", "Light beside drawing") };
+        tracing::warn!("menu: the last run had {had} and did not end well: the row \"{name}\" is off until somebody turns it on again");
+    }
+    match super::super::menu_file(settings) {
+        Ok(mut file) => {
+            file.extend(off());
+            write(settings, &file);
+        }
+        // (It must not be written over then.)
+        Err(why) => tracing::warn!("menu: its file cannot be read, so the row is off for this start alone: {why}"),
+    }
+    are_left_out(rows);
 }
 
 /// Whether something of it was said in the old way.
@@ -282,9 +391,20 @@ fn today(kept: &mut BTreeMap<String, String>) -> bool {
 /// Before those parts begin: the rows as the menu's file has them.
 pub(crate) fn rows(settings: &Path) {
     let mut kept = with_todays_names(settings, super::super::menu_values(settings));
+    off_after_a_bad_end(settings, &mut kept);
+    let mods = super::super::mods_of(&kept);
+    crate::engine::threads_async::beside_mods(mods.plain || mods.vise);
     // (What the player has in Classic, where this menu's file says nothing. It stays out of that file.)
     for (row, value) in xiaohu_native_core::classic::carried().menu_rows() {
         kept.entry(row.to_owned()).or_insert_with(|| value.to_owned());
+    }
+    // (The file may be from another card, or from another player.)
+    if !nvidia_draws() && kept.remove("more_shaders").is_some_and(|value| value == "1") {
+        tracing::info!("menu: the row \"Load more shaders at the start\" is for NVIDIA's cards alone: it does nothing here");
+    }
+    // (The file may be from another card, or from another player.)
+    if !waits_fit() && kept.remove("shorter_waits").is_some_and(|value| value == "1") {
+        tracing::info!("menu: the row \"Shorter shader waits\" is not for a Radeon: it does nothing here");
     }
     let said_outside = |name: &str| std::env::var(name).ok();
     if let Some((name, value)) = tears(said_outside("XIAOHU_NATIVE_TEARING").as_deref(), said_outside("XIAOHU_NATIVE_NO_TEARING").as_deref()) {
@@ -408,19 +528,89 @@ mod tests {
     }
 
     #[test]
-    fn sixty_is_for_every_rtx_and_without_the_table_for_an_rtx_40_or_50_alone() {
+    fn sixty_is_for_every_rtx_and_newer_radeon_and_without_the_table_for_an_rtx_40_or_50_alone() {
         for card in ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA GeForce RTX 5080"] {
             assert_eq!([true, false].map(|clever| fits(Some(card), clever)), [true, true], "{card}");
         }
-        for card in ["NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 2060", "Quadro RTX 4000", "Quadro RTX 5000"] {
+        for card in ["NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 2060", "Quadro RTX 4000", "Quadro RTX 5000", "AMD Radeon RX 6600", "AMD Radeon RX 7800 XT", "AMD Radeon RX 9070 XT"] {
             assert_eq!([true, false].map(|clever| fits(Some(card), clever)), [true, false], "{card}");
         }
-        for card in ["NVIDIA GeForce GTX 1660 Ti", "Intel(R) Arc(TM) B580 Graphics"] {
+        for card in ["NVIDIA GeForce GTX 1660 Ti", "Intel(R) Arc(TM) B580 Graphics", "AMD Radeon RX 5700 XT", "AMD Radeon(TM) Graphics"] {
             assert_eq!([true, false].map(|clever| fits(Some(card), clever)), [false, false], "{card}");
         }
-        // (With the table a Radeon has it where it is asked for: `super::super::sixty`.)
-        assert!(!fits(Some("AMD Radeon RX 7800 XT"), false));
         assert_eq!([true, false].map(|clever| fits(None, clever)), [false, false]);
+    }
+
+    /// Behind a run with the second queue that was cut short its row goes off, and nothing else in the file changes. Who turns it on again has it.
+    #[test]
+    fn a_bad_end_beside_the_draws_turns_that_row_off_once() {
+        use super::super::super::{menu_path, menu_values};
+        use crate::engine::threads_async::{BESIDE, FAR_DETAIL, notes};
+        let at = std::env::temp_dir().join(format!("xiaohu-native-beside-row-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let settings = at.join("settings.ini");
+        // What this start has of the row, and what the file says behind it.
+        let start = |lines: &str| {
+            std::fs::write(menu_path(&settings), lines).unwrap();
+            let mut kept = menu_values(&settings);
+            off_after_a_bad_end(&settings, &mut kept);
+            let there = menu_values(&settings);
+            [kept.get(BESIDE), there.get(BESIDE), there.get("language")].map(|value| value.cloned().unwrap_or_default())
+        };
+        let on = "language = de\nsecond_queue = 1\n";
+        assert_eq!(start(on), ["1", "1", "de"], "nothing is noted");
+        notes(&at, &[BESIDE]).unwrap();
+        assert_eq!(start(on), ["0", "0", "de"]);
+        // The note is gone with that: who turns it on again has it, and so has who never chose.
+        assert_eq!([start(on), start("language = de\n")], [["1", "1", "de"], ["", "", "de"]]);
+        // By itself it was on where nothing was written: then Off is written, too.
+        notes(&at, &[BESIDE]).unwrap();
+        assert_eq!(start("language = de\n"), ["0", "0", "de"]);
+        // More detail far away goes off the same way, and alone if the run had that alone.
+        let both = "far_detail = 1\nlanguage = de\nsecond_queue = 1\n";
+        for (rows, beside) in [(&[FAR_DETAIL][..], "1"), (&[BESIDE, FAR_DETAIL][..], "0")] {
+            notes(&at, rows).unwrap();
+            assert_eq!(start(both), [beside, beside, "de"]);
+            assert_eq!(menu_values(&settings).get(FAR_DETAIL).map(String::as_str), Some("0"));
+        }
+        assert_eq!(start(both), ["1", "1", "de"]);
+        assert_eq!(menu_values(&settings).get(FAR_DETAIL).map(String::as_str), Some("1"), "once");
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    /// Behind a run that lost a Radeon with it "60 fps" goes off, once, and nothing else in the file changes. Who turns it on again has it.
+    #[test]
+    fn a_radeon_lost_with_sixty_turns_that_off_once() {
+        use super::super::super::{menu_path, menu_values};
+        let at = std::env::temp_dir().join(format!("xiaohu-native-lost-sixty-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let settings = at.join("settings.ini");
+        let start = |lines: &str, chosen| {
+            std::fs::write(menu_path(&settings), lines).unwrap();
+            let off = sixty_off_after_a_loss(&settings, chosen, false);
+            let there = menu_values(&settings);
+            (off, ["fps60", "language"].map(|row| there.get(row).cloned().unwrap_or_default()))
+        };
+        let says = |fps60: &str| [fps60.to_owned(), "de".to_owned()];
+        let (on, by_the_launcher) = ("language = de\nfps60 = 1\n", "language = de\n");
+        let (never, noted, goes_off) = ((false, false), (true, false), (true, true));
+        assert_eq!(start(on, true), (never, says("1")), "nothing is noted");
+        crate::settings::notes_sixty(&settings).unwrap();
+        assert_eq!(start(on, true), (goes_off, says("0")));
+        // The note is gone with that.
+        assert_eq!(start(on, true), (never, says("1")));
+        // Chosen in the launcher, whose word this file goes before.
+        crate::settings::notes_sixty(&settings).unwrap();
+        assert_eq!(start(by_the_launcher, true), (goes_off, says("0")));
+        // Off since, or said outside: nothing is written, and the note says no more.
+        crate::settings::notes_sixty(&settings).unwrap();
+        assert_eq!([start(on, false), start(on, true)], [(noted, says("1")), (never, says("1"))]);
+        // A safe start in between, which goes without it by a variable from outside: the note is there for the start behind it.
+        crate::settings::notes_sixty(&settings).unwrap();
+        std::fs::write(menu_path(&settings), on).unwrap();
+        assert_eq!((sixty_off_after_a_loss(&settings, false, true), menu_values(&settings).get("fps60").map(String::as_str)), (never, Some("1")));
+        assert_eq!(start(on, true), (goes_off, says("0")));
+        std::fs::remove_dir_all(&at).unwrap();
     }
 
     #[test]

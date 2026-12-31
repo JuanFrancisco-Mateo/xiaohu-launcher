@@ -596,3 +596,193 @@ fn rpf_reads_handle_broken_streams_changed_archive_and_mod_overlay() {
     assert_eq!(prep.laid_count(), laid_before);
     drop(hand);
 }
+
+/// A prepared `.rpf` archive piece with one flipped byte in `part-000.bin` is rejected by CRC, never served (falls back to unpacking the real archive), and blacklisted while sibling pieces keep serving.
+#[test]
+fn rpf_piece_with_changed_byte_is_not_served_and_falls_back_to_unpacking() {
+    let open_named = |path: &std::path::Path, name: &str| -> &'static File {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        Box::leak(Box::new(File::open(&wide, name).unwrap()))
+    };
+
+    let folder = Folder::new("reads-rpf-bad-byte");
+    let kept = folder.0.join("kept");
+    let rpf_path = folder.0.join("city.rpf");
+    let raws = [bytes(20_480, 401), bytes(24_576, 402), bytes(22_528, 403)];
+    let (mut blob, mut places) = (bytes(256, 9), Vec::new());
+    for raw in &raws {
+        let p = stream(raw);
+        places.push((blob.len() as u64, p.len()));
+        blob.extend_from_slice(&p);
+        blob.resize(blob.len().next_multiple_of(256), 0);
+    }
+    std::fs::write(&rpf_path, &blob).unwrap();
+    let city = open_named(&rpf_path, r"g:\data\levels\city.rpf");
+
+    // Populate the store with all 3 archive pieces.
+    {
+        let mut w = Writer::open(&kept).unwrap();
+        for (i, raw) in raws.iter().enumerate() {
+            let id = prepared::id(city, places[i].0, places[i].1 as u32, raw.len() as u32, Packing::Stream).unwrap();
+            assert!(w.lay(id, raw).unwrap());
+        }
+        w.seal().unwrap();
+    }
+
+    // Locate piece 1 in `part-000.bin` and flip 1 byte in it.
+    let offset1 = {
+        let prep = Prepared::new(kept.clone(), 0).with_rpf();
+        let _hand = prep.begin();
+        let mut dummy = [0u8; 8];
+        let r1 = read_from(Source::File(city, places[1].0), places[1].1, Packing::Stream, &mut dummy);
+        let r1 = Read { bytes: raws[1].len() as u32, ..r1 };
+        prep.look(&r1).unwrap().at
+    };
+    let part = kept.join("part-000.bin");
+    let mut disk = std::fs::read(&part).unwrap();
+    disk[offset1 as usize + 100] ^= 0xFF;
+    std::fs::write(&part, &disk).unwrap();
+
+    // Both single and coalesced reads must return the exact uncorrupted bytes and blacklist only piece 1.
+    for together in [false, true] {
+        let ours = Reads::new(1, None);
+        let prep = Prepared::new(kept.clone(), 0).with_rpf();
+        let _hand = prep.begin();
+        assert!(ours.prepared.set(prep).is_ok());
+        let prep = ours.prepared.get().unwrap();
+
+        let run = |ours: &Reads, prep: &Prepared| {
+            let left = Arc::new(Left::default());
+            left.add(3);
+            let mut outs: Vec<Vec<u8>> = raws.iter().map(|s| vec![0xCC; s.len()]).collect();
+            let reads: Vec<Underway> = outs
+                .iter_mut()
+                .enumerate()
+                .map(|(i, out)| {
+                    let r = read_from(Source::File(city, places[i].0), places[i].1, Packing::Stream, out);
+                    let k = prep.look(&r);
+                    Underway::new(Read { kept: k, ..r }, left.clone())
+                })
+                .collect();
+            if together {
+                let mut lanes = Lanes::default();
+                lanes.add(SOON, reads.into_iter());
+                while let Some((lane, first)) = lanes.take() {
+                    let behind = lanes.behind(lane, &first.read);
+                    ours.finish_all(first, behind, &mut Room::default());
+                }
+            } else {
+                reads.into_iter().for_each(|one| ours.finish(one, None, &mut Room::default()));
+            }
+            assert!(left.none() && left.failed.load(SeqCst) == 0);
+            for i in 0..3 {
+                assert_eq!(outs[i], raws[i], "piece {i} together={together}");
+            }
+        };
+
+        // Pass 1: piece 1 fails CRC and falls back to unpacking; pieces 0 and 2 come from Prepared.
+        run(&ours, prep);
+        assert_eq!(ours.counts.kept.load(Relaxed), 2);
+        let mut dummy = vec![0u8; raws[1].len()];
+        assert!(prep.look(&read_from(Source::File(city, places[1].0), places[1].1, Packing::Stream, &mut dummy)).is_none());
+
+        // Pass 2: piece 1 stays blacklisted; pieces 0 and 2 continue serving from Prepared.
+        run(&ours, prep);
+        assert_eq!(ours.counts.kept.load(Relaxed), 4);
+    }
+}
+
+/// Pieces that lie there packed come as unpacking gives them, to the byte, with the noughts behind them, of pools and of archives: by themselves and with one read for several. Without the
+/// switch nobody sees them; and what was changed, or is cut off while the game runs, comes from the game's own file.
+#[test]
+fn what_lies_there_packed_is_what_unpacking_gives() {
+    use super::super::super::packed::Packer;
+    use super::super::super::prepared::Form;
+    use zlib_rs::crc32::crc32;
+
+    /// Each has more room than it has bytes.
+    const MORE: usize = 100;
+    for name in ["maps.ttpf", "city.rpf"] {
+        let folder = Folder::new(&format!("reads-packed-{}", &name[..4]));
+        // (Every third one cannot be packed.)
+        let whole: Vec<Vec<u8>> = (0..9u32).map(|i| if i % 3 == 2 { bytes(20_000, i) } else { bytes(500 + i as usize, i).repeat(50) }).collect();
+        let (mut all, mut places) = (bytes(512, 3), Vec::new());
+        for says in &whole {
+            let packed = stream(says);
+            places.push((all.len() as u64, packed.len()));
+            all.extend(packed);
+        }
+        let path = folder.0.join(name);
+        std::fs::write(&path, &all).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let file: &'static File = Box::leak(Box::new(File::open(&wide, &format!(r"g:\data\{name}")).unwrap()));
+        let kept = folder.0.join("kept");
+        let inner = Form::Packed.folder(&kept);
+        {
+            // The first store itself has to be there. It knows nothing of these.
+            Writer::open(&kept).unwrap();
+            let (mut to, mut packer) = (Writer::open_as(&inner, Form::Packed).unwrap(), Packer::default());
+            for (says, place) in whole.iter().zip(&places) {
+                let id = prepared::id(file, place.0, place.1 as u32, (says.len() + MORE) as u32, Packing::Stream).unwrap();
+                assert!(to.lay_sum(id, &packer.pack(says).unwrap(), crc32(0, says)).unwrap());
+            }
+            to.seal().unwrap();
+            assert!(to.bytes() < whole.iter().map(|says| says.len() as u64).sum::<u64>() / 2);
+        }
+        assert_eq!((prepared::state(&kept).pieces, prepared::state_of(&inner, Form::Packed).pieces), (0, 9));
+
+        // Reads all of them; says how many were found, and how many came from there. `cut`: behind the moment in which they were found.
+        let data = inner.join("part-000.bin");
+        let run = |with: bool, together: bool, cut: bool| {
+            let ours = Reads::new(1, None);
+            let prepared = Prepared::new(kept.clone(), 0).with_rpf();
+            let prepared = if with { prepared.with_packed() } else { prepared };
+            drop(prepared.begin());
+            assert!(ours.prepared.set(prepared).is_ok());
+            let left = Arc::new(Left::default());
+            left.add(whole.len());
+            let mut out: Vec<Vec<u8>> = whole.iter().map(|says| vec![1; says.len() + MORE]).collect();
+            let reads = out.iter_mut().zip(&places).map(|(out, place)| {
+                let read = read_from(Source::File(file, place.0), place.1, Packing::Stream, out);
+                Underway::new(Read { kept: ours.prepared.get().and_then(|prepared| prepared.look(&read)), ..read }, left.clone())
+            });
+            let reads: Vec<Underway> = reads.collect();
+            let found = reads.iter().filter(|one| one.read.kept.is_some_and(|kept| kept.form == Form::Packed)).count();
+            if cut {
+                OpenOptions::new().write(true).open(&data).unwrap().set_len(64 + 20).unwrap();
+            }
+            if together {
+                let mut lanes = Lanes::default();
+                lanes.add(SOON, reads.into_iter());
+                while let Some((lane, first)) = lanes.take() {
+                    let behind = lanes.behind(lane, &first.read);
+                    ours.finish_all(first, behind, &mut Room::for_worker());
+                }
+                assert!(ours.counts.together.load(Relaxed) > 0);
+            } else {
+                reads.into_iter().for_each(|one| ours.finish(one, None, &mut Room::default()));
+            }
+            assert!(left.none() && left.failed.load(SeqCst) == 0);
+            for (i, (out, says)) in out.iter().zip(&whole).enumerate() {
+                assert!(out[..says.len()] == says[..] && out[says.len()..] == [0; MORE], "{name}: {i}, {with}, {together}");
+            }
+            [found as u64, ours.counts.kept.load(Relaxed)]
+        };
+        assert_eq!([run(true, false, false), run(true, true, false)], [[9, 9]; 2]);
+        assert_eq!([run(false, false, false), run(false, true, false)], [[0, 0]; 2]);
+        // The first one: a byte of its beginning, that says how long it is, and one of what is in it.
+        let good = std::fs::read(&data).unwrap();
+        for at in [64 + 6, 64 + 100] {
+            let mut bad = good.clone();
+            bad[at] ^= 0x40;
+            std::fs::write(&data, &bad).unwrap();
+            assert_eq!([run(true, false, false), run(true, true, false)], [[9, 8]; 2], "{name}: {at}");
+        }
+        for together in [false, true] {
+            std::fs::write(&data, &good).unwrap();
+            assert_eq!(run(true, together, true), [9, 0], "{name}, {together}");
+        }
+        std::fs::write(&data, &good).unwrap();
+        assert_eq!(run(true, false, false), [9, 9]);
+    }
+}

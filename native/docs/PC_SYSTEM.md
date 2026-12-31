@@ -101,6 +101,11 @@ The rule for speed holds in cars and on motorbikes only, so never on the bench, 
 level at the most where it stands in the middle of the picture, and falls back to what came with it anywhere else. The log says after each fast drive how long
 that was so. `XIAOHU_NATIVE_FINER_AT_SPEED=1` (off by itself) lifts that rule alone, on cards of 10 GiB and more, while the card has 384 MiB left (768 to begin), the budget for textures 64 (192), and no read has waited longer than 400 ms (150).
 
+**Sooner where it was prepared** (`XIAOHU_NATIVE_PREPARED_SOONER=1`, `settings/sooner.rs`, off by itself, not run yet). The engine's own number of textures that get finer in a
+frame (`texture_upgrades_a_frame`, 5) is the same with prepared textures as without. With this it is 10 while a quarter of the pieces asked for were prepared, and 20 with half of
+them, as long as the room is there that `FINER_AT_SPEED` asks for, nothing in use lies outside the card and frames do not take longer; else it is 5 again at once, for 10 seconds and
+more. A card with less than 10 GiB, and a number the player chose, stay as they are. At 100 km/h and more it needs the rule for speed lifted, too.
+
 **The effects** (`engine/effects.rs`) are left out at their source, so that no work is done for them and no program of the game's is another one:
 
 | | |
@@ -171,6 +176,7 @@ None changes what happens while the game's code goes well.
 | `XIAOHU_NATIVE_FIRST_MOVE` | on | a thing just made counts as moved from the middle of the map, and its shadow with ray tracing is dots (`+0x8FBD8`). On in Classic |
 | `XIAOHU_NATIVE_PHONE_LIGHT` | off | the eye forgets the light it had got used to when the phone is opened or closed (`+0x3C23680`, `+0x3C35F40`). Asked for in Classic, too |
 | `XIAOHU_NATIVE_TREE_FADE` | off | trees go over from their flat picture to the real one within 5 m more, so they jump less beside a fast car (`+0x35A40CE`). Found by Tequila |
+| `XIAOHU_NATIVE_WHOLE_SUN_RAYS` | off | with ray-traced sun shadows above Low there is a ray for two to eight pixels, and beside moving cars the soft edge of a shadow may show a grid of dots; with this there is a ray for each pixel (`+0x15CD691` and five places more). It takes more of the card. At Low, and with ray tracing off, nothing changes; Medium is as High here. Not tried yet: a drawn size above 1920x1080, and a Radeon. Asked for in Classic (`XIAOHU_SUN_SHADOW_RATE=1`) |
 | `XIAOHU_NATIVE_TIMER_CARRY` | off | whole-millisecond timer steps drop each frame's fraction and run 4 to 6 % slow at 120 fps; what is left counts in the next step (`+0x22260F7`). On in Classic |
 | `XIAOHU_NATIVE_SHORT_STEPS` | off | nine movements (turning on foot, pace, water) never step by less than a 30th to a 120th of a second and run too fast above 60 fps; above 60 they keep the pace they have at 60 now, and up to 60 nothing changes (`+0x22268F2`, 18 reads). Off in Classic, too |
 | `XIAOHU_NATIVE_REAL_GAME_TIME` | off | a frame that is shorter than the limit's own length, as after a late one, moves the game on by the whole length, so the game runs somewhat fast; it goes by the real length now (`+0x222605A`, `+0x2226854`). On in Classic |
@@ -185,14 +191,38 @@ from when it is new, up to 1.8 GB of the PC's memory. For a Radeon that is lost 
 `XIAOHU_NATIVE_PC_PIECES_AFTER_LOSS=1` (off by itself) does that by itself on any Radeon that was lost while pieces were out of its reach, from the next start on and
 as long as the version is the same (`lost-pieces.txt` beside `settings.ini`); `XIAOHU_NATIVE_PC_PIECES_STAY=0` goes before it.
 
+### More detail far away
+
+`XIAOHU_NATIVE_FAR_DETAIL=1` (off by itself; F1's row "More detail far away (beta)", from the next start on; `engine/far_detail.rs`) turns on what follows together.
+What a switch of its own says goes first (`=0` leaves the part out). Each part compares the title's code first and leaves it alone when a byte differs. The parts were
+taken over and read, not measured: nobody has seen them in the game yet, and all but the softer ones give the card more to draw.
+
+| Switch | With the row | What it does |
+|---|---|---|
+| `XIAOHU_NATIVE_TREE_CHANGE` | off | by its own switch alone (`=1`), for it writes to the stack of a function of the game's and it is not shown that there is room for that: a tree's flat picture stays until the real tree has faded in (12 frames), small things in one batch fade each for itself, and flat pictures of large trees stay a little nearer (`engine/tree_change.rs`) |
+| `XIAOHU_NATIVE_LOD_GRADIENT` | on | a model goes over to a finer or coarser one within 400 ms, in 16 steps in place of 5, and does not jump to and fro at the border (`engine/gradient.rs`) |
+| `XIAOHU_NATIVE_FADE_IN`, `XIAOHU_NATIVE_TREE_FADE` | on | as with "Sharper while driving fast" |
+| `XIAOHU_NATIVE_TREE_REACH=1.5` or `2` | 1.5 | trees are real ones so many times as far, and their flat pictures begin where those end (`engine/tree_quality.rs`) |
+| `XIAOHU_NATIVE_TREE_DISTANCE=1.5` or `2` | off; 1.5 where `XIAOHU_NATIVE_MODEL_DETAIL=0` stands | real trees keep their finer models so many times as far; `auto`: by the game's own quality of trees |
+| `XIAOHU_NATIVE_MODEL_DETAIL=1` to `2` | 1.25 to 1.5, by the lines of the picture | the same for all things, trees among them (beside `TREE_DISTANCE` one multiplies the other); `auto`: the lines divided by 1080 (`engine/model_detail.rs`) |
+| `XIAOHU_NATIVE_PEOPLE_DETAIL=1` to `2` | the same | the same for people; not beside `XIAOHU_NATIVE_BODY_DETAIL` and its like, which stand in the same place (`engine/people.rs`) |
+| `XIAOHU_NATIVE_NEAR_BUILDINGS=1` to `3` | off | the same for the finest models of buildings; by its own switch alone |
+
+Those that reach farther rest on a card with less than 7 GiB, beside `XIAOHU_NATIVE_OPTIMISED`, which "60 fps" may turn on, beside `XIAOHU_NATIVE_FARTHER=1`, and where the
+player has the draw distance or the object detail distance above 100 % at the start; the log says so. `1` for `MODEL_DETAIL` and `PEOPLE_DETAIL` is `auto`. A card that runs
+full makes far textures coarser as without the row (`XIAOHU_NATIVE_CARD_LINE`, `docs/PC_RENDER.md`).
+
+Whoever has it by the row, and whose run is cut short (`runs-beside.txt` is still beside `settings.ini`, and names it), has the row off from the next start on until it is
+turned on again: the log and the text of the row say so. An end for want of memory counts too.
+
 ### Less work for the processor
 
 `XIAOHU_NATIVE_RT_FASTER=1` (off by itself; F1's row "More fps with ray tracing (beta)", from the next start on) turns on `probe_rest`, `gather_rest` and
 `mirror_rest` together. What a switch of their own says goes first; beside `XIAOHU_NATIVE_CALM_REFLECTIONS=1` the reflections stay as they are, and with Ray
 Reconstruction only `probe_rest` does anything.
 
-`XIAOHU_NATIVE_LESS_WORK=1` (off by itself) turns on, on every PC, seven parts together that give a frame less to do and change nothing that is seen or heard:
-`PC_WORLD_JOBS`, `PC_HOT_LOOPS`, `PC_USED_COUNTS`, `PC_FRAME_HEAP_FAST`, `PC_DRAW_FAST`, `PC_RECORDER_V2` and `RENDER_APART` (`xiaohu-native-core`, `switch.rs`).
+`XIAOHU_NATIVE_LESS_WORK=1` (off by itself) turns on, on every PC, five parts together that give a frame less to do and change nothing that is seen or heard:
+`PC_HOT_LOOPS`, `PC_USED_COUNTS`, `PC_DRAW_FAST`, `PC_RECORDER_V2` and `RENDER_APART` (`xiaohu-native-core`, `switch.rs`). `PC_WORLD_JOBS` and `PC_FRAME_HEAP_FAST` come by their own switches alone.
 A part's own switch goes first, so `XIAOHU_NATIVE_PC_HOT_LOOPS=0` beside it leaves that one out.
 
 `XIAOHU_NATIVE_FEW_CORES=1` turns on what is marked "for few cores", on a PC with twelve fast processors or fewer
@@ -200,6 +230,12 @@ A part's own switch goes first, so `XIAOHU_NATIVE_PC_HOT_LOOPS=0` beside it leav
 
 `XIAOHU_NATIVE_FEW_CORES_SET=1` (off by itself) turns on `few_look`, `world_jobs`, `keep_yield` and `ray_ahead` together, on a PC with twelve fast processors or fewer
 and no slow ones beside them. A part's own switch goes first, and `XIAOHU_NATIVE_FEW_CORES=0` before all. The log's line "the set for few cores is" says whether it is on.
+
+`XIAOHU_NATIVE_FAR_RATES=1` (off by itself; `engine/fast_sim/entity_rates`): people and cars that are far away or that no view shows move less often: whoever
+has been out of sight for 24 frames every 0.2 seconds, far cars 15 to 30 times a second, and of a parked car what comes out the same while it stands every 16th frame. Who is near, aimed at or in
+a fight goes on as before, and in missions, in cutscenes, under a fade and for 30 frames behind a cut everything does. (`2`, for a test, goes as far as it can: also in missions, people 0.2 to 0.8 seconds apart by the distance, all a parked car does every 4th to 16th
+frame, and the effects of a car no view shows every 4th, though what counts time there runs too slowly then.) It is `XIAOHU_NATIVE_FAST_SIM=1` without the title's own jobs
+(`PC_WORLD_JOBS`), sound and loading. The log's lines "far things:" have the title's own numbers and how many slept or waited.
 
 `parts.rs` has a list of parts, each with a switch of its own (`1`, `0`). None of them changes what the game works out. "Few" is twelve fast processors or fewer,
 counted by what the process may use, by its affinity and its processor sets (`xiaohu-native-core`, `processors.rs`: Rust's own count goes by the whole PC on Windows).
@@ -475,19 +511,27 @@ game's 46 pools the 352,000 textures lie one behind the other without a gap, and
 so a picture fits if the pool has a texture of its size and format, and that one is as long. When the game opens such a pool, its object gets a longer table,
 with blocks behind the file's own end, and `File::read` gives the records that are others now and, from the end on, the bytes of the mods' files. Nobody else
 has to know: the threads read such a texture like any other, and the store below keeps packed blocks only, which are the pool's own. If something was
-replaced, `mods_are_in` hears it (`ours`), and no plugin gets a way in.
+replaced, `mods_are_in` hears it (`ours`), and no plugin gets a way in. So the packages of VISE (`vise/packages.rs`: those with a valid `vise.mod.json`, their folder
+`textures` alone, by `load_order` and name) come along then, before the single files, which win over them (`Plan::made`). If no single file replaces anything and VISE's
+plugin is there, they are left to it, for it adds textures, too. `XIAOHU_NATIVE_MOD_TEXTURES_PACKAGES=0`: never.
 
 ### Textures prepared in advance
 
-`<cache>/textures-ahead` (`system/prepared.rs`), with `XIAOHU_NATIVE_TEXTURES_AHEAD=1` alone: blocks of the pools as they are once unpacked, streams and the
+`<cache>/textures-ahead` (`system/prepared.rs`), or the folder `textures-ahead` in the place `XIAOHU_NATIVE_TEXTURES_AHEAD_DIR` names (that place has to be there; a bad or missing one is said in the log and nothing prepared is used), with `XIAOHU_NATIVE_TEXTURES_AHEAD=1` alone: blocks of the pools as they are once unpacked, streams and the
 console's packing alike, laid in by a command before the game is played. Parts of a gigabyte: `part-000.bin` has the pieces, `part-000.idx` their Ids, places,
 lengths and sums, written whole and put in place when the data is there. The Id is a sum over the file's plain name, size and time, the place, both lengths and
 the packing. `system/reads.rs` looks for a piece when the engine asks, before reads that lie one behind the other are joined; what is not there, or not right, is
 read from the pool and unpacked as ever. The index has 24 bytes for a piece and is looked through beside the start. What the game asks for is counted in
-`asked.bin`. `XIAOHU_NATIVE_TEXTURES_AHEAD_FILL=<GB>`: the game lays in what it unpacks, too (with its own count in `filled.bin`, separate from what was prepared ahead). `XIAOHU_NATIVE_TEXTURES_AHEAD_RPF=1` (off by itself) also keeps and serves read-only `g:\*.rpf` streams, with their own timing and slow-drive cutoff so textures stay on. The log's line `files:` ends with how many pieces were there, and
+`asked.bin`. `XIAOHU_NATIVE_TEXTURES_AHEAD_FILL=<GB|plan|upto:<GB>|learn:<GB>>`: the game lays in what it unpacks, too (with its own count in `filled.bin`, separate from what was prepared ahead; `plan` fills only within `plan.txt`'s `choice` + optional `world`, up to 250 GiB; `upto:<GB>` caps the whole store at `<GB>` GiB; `learn:<GB>` writes repeated `.rpf` streams on their 2nd asking into `<store>\world\` with 256 KiB coalesced writes, <= 32 MiB/s pacing, HDD refusal, and oldest-part ring rotation at start; unset or `0` is off). `XIAOHU_NATIVE_TEXTURES_AHEAD_RPF=1` (off by itself) also keeps and serves read-only `g:\*.rpf` streams, with their own timing and slow-drive cutoff so textures stay on. The log's line `files:` ends with how many pieces were there, and
 what one of them costs against one that is unpacked; if they are slower by a quarter than others as long, and take over half a millisecond, they are not used
 until the next start. (So that there is something to compare with where all was prepared, one in eight is unpacked for a while: the line does not say 100 % then.)
+Mods go first, whenever they come: once one has put its hand into Windows' reads or ours, or a pool comes through its storage service, nothing prepared is used and
+nothing laid in until the next start (`Prepared::gives_way`; asked at each piece); what Native lays over a pool itself is never packed, and so never looked for here.
 20 GB of the drive stay free, whoever writes. At the end of the game what was asked for is written down and what was laid in is sealed.
+`XIAOHU_NATIVE_RPF_RAM_MB=<auto|64..3072>` (off by default, `system/hot_rpf.rs`): what `g:\*.rpf` archives give again and again stays in memory unpacked, from its second reading on. The prepared store is asked first, this
+next, the archive last. Not the textures' pools: a texture nobody shows stays on the card, and then as a whole one in memory (F1 > Memory), which is more than its packed blocks would be. Windows' own memory for files
+has the archives' bytes too, but packed. Only where 8 GiB are free as the game starts. The thread `pc-rpf-ram` looks once a second: below 8 GiB free it gets smaller, below 6 (or 4 that Windows can still
+promise) all of it goes for half a minute, and for a minute where Windows refused memory to the game, the card or us. `auto` never takes any with 16 GB or less.
 
 `XIAOHU_NATIVE_TEXTURES_AHEAD_WHY=1` (off): the same line says which pieces were asked for and not there, by size, whether they are in a pack's pool, and names the first ones from 16 KiB on.
 `XIAOHU_NATIVE_TEXTURES_AHEAD_WHOLE=1` (off, read by the command): blocks under 16 KiB go in, too (more than half of what the game asks of the pools, hardly any of its bytes), and "everything" is laid in in
@@ -502,8 +546,18 @@ the best of it and neighbours stay neighbours. All threads but one unpack, one l
 
 It runs at idle rank for the processor and for memory, and ends within a second when the file `stop` is put beside the parts, when the game's program runs (`xiaohu-native run` puts
 that file there itself and waits), when whoever started it is gone, and when only 20 GB of the drive would stay free. The next one goes on there. `plan.txt` says for which files of the
-game's it was (`data\ttdb` and `pack\*\data\ttdb`): when pools are added or partly changed it keeps what still fits and prepares only what is new, as long as no more than a tenth of what lies there is of no use any more; else it begins anew. Everything is refused on a hard disk. `--state` says what is there and what is missing, `--check` unpacks some pieces of every pool once more
+game's it was (`data\ttdb` and `pack\*\data\ttdb`): when pools are added or partly changed it keeps what still fits and prepares only what is new, as long as no more than a tenth of what lies there is of no use any more; else it begins anew. With a size, what is of no use any more takes its room from what is needed least. `--state` with a choice then has `"changed":true` and how many bytes are still `"good"`. Everything is refused on a hard disk. `--state` says what is there and what is missing, `--check` unpacks some pieces of every pool once more
 and compares them, `--delete` takes all of it away. It says what it does in lines of JSON (`{"ahead":"step", ..}`), and at its end what a texture costs from this drive as it is and prepared.
+
+**Less room** (`XIAOHU_NATIVE_TEXTURES_AHEAD_PACKED=1`, off by itself, in the environment of the command and of the game alike; `system/packed.rs`): the same pieces, textures and the world, packed once
+more with LZ4's block format (`xiaohu-native-deflate` `quick.rs`, our own code after the public description). They lie in a store of their own, `<cache>/textures-ahead/packed`, with the same files and Ids and a
+`plan.txt` of its own; its parts begin with another number. A version that does not know them does not look into that folder, and would take such a part for one of another way to unpack if it lay beside its own.
+A piece begins with four letters that say how it is packed and with how many bytes come of it; what would not get an eighth smaller lies there as it is. The sum in the index is over the bytes that come of it,
+and is looked at when it is unpacked; each length in it is looked at before it is used. The game asks the first store, then this one, and unpacks on the threads that read; the comparison with the drive counts that in.
+`--gb`, `--world` and all that is said count bytes as they lie there. What a piece will take is a guess until it is packed (`packed::guess`), so the command chooses again while there is room left, and stops where
+the room ends. When all of it is there, what lies in the first store goes; before that only as much of it as the drive needs room for. Without the switch the command does the same the other way round. The state says
+under `beside` how many bytes lie there of the other kind; `--check` looks at both, and `--delete` takes both. `asked.bin`, `archives` and `stop` are in the folder above for both. The ignored test `what_packing_gives`
+measures on the game's own files how much is left of them and how long unpacking takes.
 
 ### The archives' pieces
 
@@ -518,7 +572,8 @@ counted beside it: `XIAOHU_NATIVE_ARCHIVES_ASKED=1`, `system/asked_archives.rs`.
 **The command prepares them, too**, with `--world <GiB>` beside `--gb` or `--everything` (never by itself): so much of the archives behind the textures, in the same store, and with the textures 250 GiB at the
 most. It takes what the game asked for while it was played (`archives/asked-rpf.bin`: of each thing how often, where it lies, and its pieces as the engine describes them when it asks, so
 these numbers are right by themselves), then what the archives say of themselves, if that was written down; of archives that are still the files they were, and whole things, their small pieces included. What the player's game has asked for goes first, by how often
-(`XIAOHU_NATIVE_ARCHIVES_ASKED=1`); then things of the same kind out of the same archives; then by kind: pieces of the map, models, the rest, plain files. Among equals the smaller ones. `plan.txt` says how much of the
+(`XIAOHU_NATIVE_ARCHIVES_ASKED=1`); then things of the same kind out of the same archives; then by kind: pieces of the map, models, the rest, plain files. Among equals the smaller ones. If the launcher laid the list that comes with the program beside these notes
+(`archives/given-rpf.bin`, laid out like them, the count a rank), that stands behind what was asked for and before all others; the game never touches it, and it never touches the notes. `plan.txt` says how much of the
 world was part of the choice; the next one without `--world` takes it out again. A piece that does not unpack (the list was wrong, or the file is damaged) is left out. `--check` compares some of every archive
 to the byte. While playing they are used with `XIAOHU_NATIVE_TEXTURES_AHEAD_RPF=1` (off by itself).
 ### Textures kept unpacked
@@ -593,8 +648,8 @@ queue was given, and where every thread is, a line to each stack (`xiaohu_native
 
 `XIAOHU_NATIVE_SAFE_START=1` (off by itself; `safe_start.rs`). `last-start.txt` beside `settings.ini` says that the game runs, and a good end takes it
 away. After two runs in a row of one version that did not end well the next start asks whether to go once without ray tracing, Ray Reconstruction, frame
-generation, Neural Rendering, mods, the second queue and the switches for memory that are off by themselves. Nothing of that is written into the player's
-files: the start after it, and a restart from the menu, are as before. What the card was lost with (`lost-with.txt`) is turned off at that next start, not in
+generation, Neural Rendering, mods, the second queue, more detail far away, "60 fps" and the switches for memory that are off by themselves. Nothing of that is written into the player's
+files: the start after it, and a restart from the menu, are as before. What the card was lost with (`lost-with.txt`, and `lost-sixty.txt` for "60 fps") is turned off at that next start, not in
 the safe one. F1 still shows Neural Rendering as the player has it, though it is off for this run. After "No", and after a safe start that ended badly
 too, the count begins anew.
 `now` in place of `1`: this start is a safe one, without a question. A start that says why it cannot begin does not count.

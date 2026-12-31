@@ -4,14 +4,14 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\tests\background-lists.ps1 [-Scripts <folder>]
 param([string]$Scripts = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
-$defs = @{}; $global = @{}; $main = $null
+$defs = @{}; $global = @{}; $blocks = @{}; $main = $null
 foreach ($file in Get-ChildItem -LiteralPath $Scripts -Filter '*.ps1') {
     $errors = $null
     $tree = [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
     if ($file.Name -eq 'launcher-gui.ps1') { $main = $tree } elseif ($file.Name -notin 'camera-suite.ps1', 'launcher-trophies.ps1', 'graphics-memory.ps1') { continue }
     foreach ($f in $tree.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) { if (-not $defs.ContainsKey($f.Name)) { $defs[$f.Name] = $f } }
     foreach ($s in $tree.EndBlock.Statements) {
-        if ($s -is [Management.Automation.Language.AssignmentStatementAst] -and $s.Left -is [Management.Automation.Language.VariableExpressionAst]) { $global[$s.Left.VariablePath.UserPath] = $true }
+        if ($s -is [Management.Automation.Language.AssignmentStatementAst] -and $s.Left -is [Management.Automation.Language.VariableExpressionAst]) { $global[$s.Left.VariablePath.UserPath] = $true; $blocks[$s.Left.VariablePath.UserPath] = $s.Right }
     }
 }
 function Get-Calls($Ast) {
@@ -25,6 +25,15 @@ foreach ($owner in @($defs.Values)) {
     $listed = @($names | ForEach-Object { $_.Right.FindAll({ param($n) $n -is [Management.Automation.Language.StringConstantExpressionAst] }, $true) } | ForEach-Object { $_.Value })
     $vars = @($owner.Body.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$vars' }, $true) |
             ForEach-Object { $_.Right.FindAll({ param($n) $n -is [Management.Automation.Language.HashtableAst] }, $true) } | ForEach-Object { $_.KeyValuePairs } | ForEach-Object { $_.Item1.Extent.Text })
+    # What the work itself calls ($RunUpdateApply and the like, given to Start-Background), not only what the listed functions call.
+    foreach ($start in @($owner.Body.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Start-Background' }, $true))) {
+        $work = $start.CommandElements[1]
+        $body = if ($work -is [Management.Automation.Language.ScriptBlockExpressionAst]) { $work } elseif ($work -is [Management.Automation.Language.VariableExpressionAst]) { $blocks[$work.VariablePath.UserPath] }
+        if (-not $body) { $bad++; "FAIL $($owner.Name): the work given to Start-Background was not found: $($work.Extent.Text)"; continue }
+        foreach ($call in Get-Calls $body) {
+            if ($listed -notcontains $call) { $bad++; "FAIL $($owner.Name): its work calls $call, which is not in the list" }
+        }
+    }
     foreach ($name in $listed) {
         if (-not $defs.ContainsKey($name)) { $bad++; "FAIL $($owner.Name): $name is in the list, but there is no such function"; continue }
         foreach ($call in Get-Calls $defs[$name].Body) {

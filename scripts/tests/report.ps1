@@ -138,6 +138,38 @@ try {
     Test-That ($outEmpty -notmatch 'mods cost') 'without mods the report has no such line'
     if ($All) { Write-Host $outFull }
 
+    # ---- Whose run stands first: the chosen engine's, and what ran last is said ----
+    $early = [datetime]'2026-12-28T12:00:00'; $late = $early.AddHours(1)
+    $orders = @(
+        @('native', $early, $late, 'native', $true, 'Last run:  Classic, 2026-12-28 13:00 (Native (beta): 2026-12-28 12:00). First below: Native (beta), the engine that is chosen.'),
+        @('classic', $late, $early, 'classic', $false, 'Last run:  Native (beta), 2026-12-28 13:00 (Classic: 2026-12-28 12:00). First below: Classic, the engine that is chosen.'),
+        @('', $late, $early, 'native', $false, 'Last run:  Native (beta), 2026-12-28 13:00 (Classic: 2026-12-28 12:00). First below: Native (beta), what ran last.'),
+        @('', $early, $late, 'classic', $true, 'Last run:  Classic, 2026-12-28 13:00 (Native (beta): 2026-12-28 12:00). First below: Classic, what ran last.'),
+        @('native', $null, $late, 'classic', $true, ''), @('classic', $late, $null, 'native', $false, ''), @('', $null, $null, 'classic', $false, ''))
+    $bad = @(foreach ($o in $orders) { $got = Get-ReportOrder $o[0] $o[1] $o[2]; if ($got.First -cne $o[3] -or $got.ClassicRan -ne $o[4] -or $got.Says -cne $o[5]) { "[$($o[0])] $($got.First) $($got.ClassicRan) $($got.Says)" } })
+    Test-That (-not $bad.Count) "the chosen engine's run comes first, without a choice the newest one ($($bad -join ' | '))"
+    $classicLog = Join-Path $vLogs 'xiaohu-v3-20261228-130000.log'
+    Put $classicLog ("# xiaohu=v3.0 exe=victory.exe console=series-s`r`n2026-12-28T13:00:00.000000Z  INFO xiaohu_gpu::host: 26.0 fps`r`n")
+    $made = {
+        $ErrorActionPreference = 'Continue'
+        $said = @(& $shell -NoProfile -ExecutionPolicy Bypass -File "$repo\scripts\report.ps1" -NoSave -Utf8 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        $ErrorActionPreference = 'Stop'
+        # Where each of these begins (-1: not there): what ran last, the word about preparing, Native's part, Classic's.
+        @{ Said = $said; At = @(foreach ($w in 'Last run:  ', 'Preparing: preparing textures or the world does not help Classic.', 'Engine:  ', 'Xiaohu v3 run report') { $said.IndexOf($w) }) }
+    }
+    [IO.File]::SetLastWriteTime($natLog, (Get-Date).AddMinutes(-30)); [IO.File]::SetLastWriteTime($classicLog, (Get-Date).AddMinutes(-10))
+    $a = & $made
+    Test-That ($a.At[0] -eq 0 -and $a.At[2] -gt 0 -and $a.At[3] -gt $a.At[2] -and $a.At[1] -gt $a.At[3] -and $a.Said -match '^Last run:  Classic, .*First below: Native \(beta\), the engine that is chosen\.') "Native is chosen, Classic ran after it: Native's run comes first, and preparing is said not to help Classic ($($a.At -join ' '))"
+    Put "$repo\victory-settings.txt" "XIAOHU_ENGINE=classic`r`n"
+    [IO.File]::SetLastWriteTime($natLog, (Get-Date).AddMinutes(-5))
+    $b = & $made
+    Test-That ($b.At[0] -eq 0 -and $b.At[3] -gt 0 -and $b.At[2] -gt $b.At[3] -and $b.At[1] -eq -1) "Classic is chosen, Native ran after it: Classic's run comes first ($($b.At -join ' '))"
+    [IO.File]::Delete($natLog)
+    $c = & $made
+    Test-That ($c.At[0] -eq -1 -and $c.At[2] -eq -1 -and $c.At[3] -eq 0 -and $c.At[1] -gt 0) "only Classic ever ran: no word of Native's runs, but that preparing does not help Classic ($($c.At -join ' '))"
+    if ($All) { Write-Host $a.Said }
+    [IO.File]::Delete($classicLog)
+
     # ---- Missing NVIDIA files finding (Finding #1, right advice, no "turn frame generation on") ----
     $noDlssLog = Join-Path $cDir 'victory-nvidia-20260101-120000-1000.log'
     Put $noDlssLog (@(
@@ -159,6 +191,13 @@ try {
     Test-That ((@($noDlssLines) -join ' ') -notlike '*Turn frame generation*') 'Missing NVIDIA files suppresses "Turn frame generation on" advice'
     $noDlssPlain = @(Get-PlainCauses $noDlssRun 12282)
     Test-That ($noDlssPlain.Count -ge 2 -and $noDlssPlain[1] -like "- NVIDIA's DLSS files were missing*Get-NVIDIA-DLSS.cmd*") 'Get-PlainCauses puts Missing NVIDIA files first too'
+
+    # ---- Native quoted log lines use local time (one clock with the rest of the report) and stay masked ----
+    $wantLocal = [datetime]::Parse('2026-12-28T12:15:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal').ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    Test-That ((Format-NativeLocalTimeLine '2026-12-28T12:15:00.000000Z  INFO xiaohu_native_pc::render: card ready') -ceq "$wantLocal  INFO xiaohu_native_pc::render: card ready") 'Format-NativeLocalTimeLine converts UTC log line to local time'
+    Test-That ($outFull.Contains("$wantLocal  INFO xiaohu_native_pc::render: card ready") -and -not $outFull.Contains('2026-12-28T12:15:00.000000Z')) 'report shows Native log lines in local time, not UTC'
+    $ctxLocal = New-PrivacyContext @() @('Jane Doe'); $ctxLocal.Native = $true
+    Test-That ((Protect-Text "           $wantLocal  INFO xiaohu_native_pc::x: Sam Placeholder/secret/x" $ctxLocal) -ceq "           $wantLocal  INFO xiaohu_native_pc::x: <path in message>") 'Protect-Text keeps local-time Native log prefix and masks relative paths'
 } catch {
     Test-That $false "test failed: $($_.Exception.Message) at $($_.InvocationInfo.ScriptLineNumber)"
 } finally {

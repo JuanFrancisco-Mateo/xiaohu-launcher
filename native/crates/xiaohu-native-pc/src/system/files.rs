@@ -71,9 +71,15 @@ const ROOM: usize = 256;
 
 /// A path of the engine's in the way the console spells it.
 fn spelled(path: &str) -> String {
-    // (`xg:` and `xd:` are `g:` and `d:`.)
-    let path = if path.starts_with("xg:") || path.starts_with("xd:") { &path[1..] } else { path };
-    path.replace('/', "\\")
+    let path = path.replace('/', "\\");
+    // (`xg:` and `xd:` are `g:` and `d:`, in any case, also behind an NT prefix.)
+    let prefix = [r"\??\", r"\\?\", r"\?\"].into_iter().find(|start| path.starts_with(start)).unwrap_or("");
+    let rest = &path[prefix.len()..];
+    if rest.get(..3).is_some_and(|drive| drive.eq_ignore_ascii_case("xg:") || drive.eq_ignore_ascii_case("xd:")) {
+        format!("{prefix}{}", &rest[1..])
+    } else {
+        path
+    }
 }
 
 /// Where that is on this machine.
@@ -130,6 +136,31 @@ pub(super) struct File {
 #[repr(C, align(4096))]
 #[derive(Clone, Copy)]
 struct Whole([u8; 4096]);
+
+/// Room for what is read past Windows' memory for files, which goes right into it.
+#[derive(Default)]
+pub(super) struct Sectors(Vec<Whole>);
+
+impl Sectors {
+    /// So many bytes from the file's own byte `at` on, as [`File::read_once`] reads them, with no copy between.
+    pub(super) fn read_once(&mut self, file: &File, at: u64, bytes: usize) -> io::Result<&[u8]> {
+        // (Only one that is read so asks for whole sectors.)
+        let before = if file.past { (at % 4096) as usize } else { 0 };
+        let sectors = (before + bytes).div_ceil(4096);
+        if self.0.len() < sectors {
+            self.0.resize(sectors, Whole([0; 4096]));
+        }
+        // SAFETY: the sectors just made sure of, which are bytes.
+        let all = unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast::<u8>(), sectors * 4096) };
+        let n = if file.past {
+            file.some(at - before as u64, all)?
+        } else {
+            file.read_once(at, &mut all[..bytes])?;
+            bytes
+        };
+        all[..n.min(sectors * 4096)].get(before..before + bytes).ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+    }
+}
 
 /// A handle of our own.
 struct Handle(HANDLE);
@@ -232,8 +263,9 @@ impl File {
 
     /// For [`storage`]: the file the engine calls `path`, for as long as the game runs.
     pub(super) fn for_others(path: &str) -> io::Result<&'static File> {
-        let there: Vec<u16> = real(drives(), kept(), path).into_iter().chain([0]).collect();
-        let mut file = open_patiently(&there, path)?;
+        let path = spelled(path);
+        let there: Vec<u16> = real(drives(), kept(), &path).into_iter().chain([0]).collect();
+        let mut file = open_patiently(&there, &path)?;
         file.others = true;
         Ok(Box::leak(Box::new(file)))
     }
@@ -371,7 +403,7 @@ impl File {
         const MOST: usize = 1 << 30;
         let free = || self.free.lock().unwrap_or_else(|e| e.into_inner());
         let one = free().pop();
-        let one = one.map_or_else(|| self.kept.as_ref().map_or_else(|| Self::opened(&self.path, if self.past { FILE_FLAG_NO_BUFFERING } else { 0 }), Self::same), Ok)?;
+        let one = one.map_or_else(|| self.kept.as_ref().map_or_else(|| Self::opened(&self.path, if self.past { FILE_FLAG_NO_BUFFERING } else { here_and_there() }), Self::same), Ok)?;
         // SAFETY: a structure of numbers and nothing.
         let mut place: OVERLAPPED = unsafe { std::mem::zeroed() };
         place.Anonymous.Anonymous.Offset = at as u32;

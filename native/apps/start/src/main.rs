@@ -13,22 +13,57 @@
 //! - `pipeline-list <out> [--from <list>]... [--game <exe>] [--against <list>] [--carry]`: for us (`pipeline_list`).
 //!
 //! What it is told by its environment: `XIAOHU_NATIVE_GAME_DIR`, `XIAOHU_NATIVE_DATA_DIR`, `XIAOHU_NATIVE_CACHE_DIR`, `XIAOHU_NATIVE_HOME` (the
-//! logs), and `XIAOHU_NATIVE_LISTS`, folders with lists of pipelines somebody else made, between `;`: they are only read.
+//! logs), `XIAOHU_NATIVE_TEXTURES_AHEAD_DIR` (another place for what is prepared), and `XIAOHU_NATIVE_LISTS`, folders with lists of pipelines somebody else made, between `;`: they are only read.
 mod agility;
 mod host;
 mod native;
 mod pipeline_list;
 mod steps;
 
+use std::alloc::{GlobalAlloc, Layout};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
+use mimalloc::MiMalloc;
 use native::ahead::{Choice, What};
 
 /// The translation of a hundred thousand programs asks for memory from all threads at once.
 #[global_allocator]
-static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static MEMORY: Memory = Memory;
+
+/// Where Windows has none this process ends at once, by Rust's own way, and that looks like a crash of its own: so that is written down first.
+struct Memory;
+
+fn had(at: *mut u8, bytes: usize) -> *mut u8 {
+    if at.is_null() {
+        native::refused(bytes);
+    }
+    at
+}
+
+// SAFETY: its answers are mimalloc's.
+unsafe impl GlobalAlloc for Memory {
+    unsafe fn alloc(&self, of: Layout) -> *mut u8 {
+        // SAFETY: the caller's.
+        had(unsafe { MiMalloc.alloc(of) }, of.size())
+    }
+
+    unsafe fn alloc_zeroed(&self, of: Layout) -> *mut u8 {
+        // SAFETY: the caller's.
+        had(unsafe { MiMalloc.alloc_zeroed(of) }, of.size())
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, of: Layout, bytes: usize) -> *mut u8 {
+        // SAFETY: the caller's.
+        had(unsafe { MiMalloc.realloc(at, of, bytes) }, bytes)
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, of: Layout) {
+        // SAFETY: the caller's.
+        unsafe { MiMalloc.dealloc(at, of) };
+    }
+}
 
 /// The build's name (`XIAOHU_NATIVE_BUILD` when it was compiled), or "dev".
 pub(crate) fn build_name() -> &'static str {

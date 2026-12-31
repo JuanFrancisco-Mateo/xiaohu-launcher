@@ -302,10 +302,12 @@ fn another_process_compiles_what_is_missing() {
 }
 
 /// A driver whose compiler crashes on one pipeline, takes memory without end over another, and crashes once on a third: all others are made, the two are
-/// on the list, and the next start does not come near them. (Programs of our own: the game's are not needed.)
+/// on the list, and the next start does not come near them. Where the PC has no memory left nobody is blamed, and nobody hears that all is made. (Programs
+/// of our own: the game's are not needed.)
 #[test]
 fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     use crate::render::broken::tests::{CRASHES, ONCE, TAKEN, crash_on_purpose};
+    use crate::render::filling::tests::FREE;
     const OF: &str = "XIAOHU_NATIVE_TEST_CRASHING";
     const ALL: u64 = 12;
     let Some(gpu) = Gpu::get() else { return };
@@ -340,15 +342,17 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     // (From a place of its own, always the same: Windows' file of finished code belongs to the path, and the tests beside this one use it, too.)
     let program = folder.with_file_name("crashing.exe");
     std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
-    let start = |crashes: &str| {
+    let start_with = |crashes: &str, free: &str| {
         let mut other = Command::new(&program);
         other.args(["--exact", "render::prepare::tests::a_pipeline_the_driver_crashes_on_does_not_stop_the_others", "--test-threads=1"]);
-        other.env(OF, &folder).env(CRASHES, crashes).env(ONCE, folder.join("crashed")).stdout(std::process::Stdio::null());
+        other.env(OF, &folder).env(CRASHES, crashes).env(ONCE, folder.join("crashed")).env(FREE, free).stdout(std::process::Stdio::null());
         let _ = std::fs::remove_file(&starts);
         let mut all = Vec::new();
         let came = by_another(other, &mut |far| (all.push(far), true).1).map(|(whole, _)| whole);
         (came, *all.last().unwrap(), std::fs::read(&starts).unwrap().len(), all.is_sorted_by_key(|far| far.done))
     };
+    // (Memory enough, whatever else this PC does meanwhile: without it a crash counts for nothing, as at the end here.)
+    let start = |crashes: &str| start_with(crashes, "8192");
     let named = || {
         let text = std::fs::read_to_string(kept.join(broken::FILE)).unwrap_or_default();
         let mut all: Vec<String> = text.lines().skip(1).map(|line| line.split_once(' ').unwrap().1.to_owned()).collect();
@@ -390,6 +394,14 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     let (came, _, count, _) = start("0000000000000008!");
     assert_eq!((came, count, named()), (Ok(true), 2, vec!["for good: compute 0000000000000008".to_owned()]));
     assert_eq!(open(&kept).len() as u64, ALL - 1);
+    // From the beginning, and the PC has no memory left: the one it crashed on among others is not tried and not blamed, all others are made, and it is not
+    // said that nothing is missing. So the next start, with memory, makes that one and nothing else.
+    gone_from(&kept, true).unwrap();
+    let (came, far, count, _) = start_with("0000000000000003", "1024");
+    assert_eq!((came, count, named().len(), open(&kept).len() as u64), (Ok(false), 2, 0, ALL - 1), "{far:?}");
+    let (came, far, count, _) = start("none");
+    assert_eq!((came, far.missing, far.made, count, named().len()), (Ok(true), 1, 1, 1, 0));
+    assert_eq!(open(&kept).len() as u64, ALL);
     let _ = std::fs::remove_file(&program);
     let _ = std::fs::remove_dir_all(&folder);
 }

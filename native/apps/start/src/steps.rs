@@ -16,6 +16,13 @@ pub(crate) fn line(step: usize, steps: usize, label: &str, (done, total): (u64, 
     format!("{STEP}{step} {steps} {label} {done} {total}{counted}")
 }
 
+/// How far such a line says its step is, of a hundred.
+pub(crate) fn percent(line: &str) -> Option<u64> {
+    let mut numbers = line.strip_prefix(STEP)?.split(' ').skip(3).map_while(|word| word.parse::<u64>().ok());
+    let (done, total) = (numbers.next()?, numbers.next()?);
+    (total > 0).then(|| (done.saturating_mul(100) / total).min(100))
+}
+
 /// The whole setup: so many processes with steps, and the one that runs now.
 pub(crate) struct Course {
     pub(crate) now: usize,
@@ -53,11 +60,19 @@ impl Course {
 
     /// Runs it to its end and passes on what it says. How it ended, and why it says it failed.
     pub(crate) fn through(&self, command: &mut Command) -> Result<(ExitStatus, Option<String>)> {
+        self.heard(command, &mut |_| {})
+    }
+
+    /// The same; `hears` is told each line that is passed on.
+    pub(crate) fn heard(&self, command: &mut Command, hears: &mut dyn FnMut(&str)) -> Result<(ExitStatus, Option<String>)> {
         let mut other = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().context("starting a process of the setup")?;
         let mut failed = None;
         for line in BufReader::new(other.stdout.take().context("what it says")?).split(b'\n') {
             match self.says(&String::from_utf8_lossy(&line?)) {
-                Said::Print(line) => println!("{line}"),
+                Said::Print(line) => {
+                    hears(&line);
+                    println!("{line}");
+                }
                 Said::Failed(why) => failed = Some(why),
                 Said::Nothing => {}
             }
@@ -79,5 +94,12 @@ mod tests {
         assert_eq!(second.says("failed: the disk is full\r"), Said::Failed("the disk is full".into()));
         assert_eq!(second.says("native         made 9 programs"), Said::Print("native         made 9 programs".into()));
         assert_eq!(second.says("step by step"), Said::Print("step by step".into()));
+    }
+
+    #[test]
+    fn a_line_says_how_far_it_is() {
+        let lines = [line(1, 2, "native.step.programs", (43, 100), None), line(1, 1, "a", (9, 9), Some((1, 4))), line(1, 1, "a", (0, 0), None)];
+        assert_eq!(lines.map(|line| percent(&line)), [Some(43), Some(100), None]);
+        assert_eq!(["steps done", "step by step", "native         made 9 programs"].map(percent), [None; 3]);
     }
 }

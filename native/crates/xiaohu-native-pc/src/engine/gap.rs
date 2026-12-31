@@ -372,6 +372,12 @@ impl Way {
     }
 }
 
+/// Which station a frame without its whole way lacks: the first that was not passed, or (true) that was passed before the one in front of it.
+fn lacks(passed: &[u64; STATIONS]) -> Option<(usize, bool)> {
+    let not = passed.iter().position(|at| *at == 0).map(|n| (n, false));
+    not.or_else(|| passed.windows(2).position(|two| two[1] < two[0]).map(|n| (n + 1, true)))
+}
+
 /// A job of a graph that ran once: its number, and when it began and ended (nanoseconds from the beginning of what is looked at).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Run {
@@ -540,6 +546,8 @@ impl Jobs {
 struct Totals {
     ways: Vec<Way>,
     left_out: u32,
+    /// Of those left out, by the station: how often it was not passed, and how often too early ([`lacks`]).
+    lacks: [[u32; 2]; STATIONS],
     /// Of each of our books: all of its time, and the most in a frame.
     books: Vec<(&'static str, u64, u64)>,
     /// Where the engine's thread stood in its ticks, by who called whom: how often, how long, and how far into the tick it began, in sums.
@@ -555,7 +563,7 @@ fn totals() -> MutexGuard<'static, Totals> {
 }
 
 impl Totals {
-    const NONE: Totals = Totals { ways: Vec::new(), left_out: 0, books: Vec::new(), stands: Vec::new(), jobs: [Jobs::NONE; 2] };
+    const NONE: Totals = Totals { ways: Vec::new(), left_out: 0, lacks: [[0; 2]; STATIONS], books: Vec::new(), stands: Vec::new(), jobs: [Jobs::NONE; 2] };
 
     fn frame(&mut self, way: Option<Way>, runs: Vec<Run>) {
         /// Nobody has asked for that long: what is there stays.
@@ -568,11 +576,35 @@ impl Totals {
         self.ways.push(way);
     }
 
+    /// Not one frame had its whole way (on 30 Dec 2026 five runs of five minutes had this log on, and not a line of it): what they lacked, and what is known all the
+    /// same, the tick's own length and its graph.
+    fn why_none(&self, name: impl Fn(usize, usize) -> String) -> Vec<String> {
+        if self.left_out == 0 {
+            return Vec::new();
+        }
+        let mut lacks: Vec<(u32, String)> = Vec::new();
+        for (n, [not, early]) in self.lacks.iter().enumerate() {
+            let station = if n == 0 { "the last recording job" } else { STEPS[n - 1] };
+            lacks.extend([(*not, format!("the end of \"{station}\" was not passed")), (*early, format!("the end of \"{station}\" was passed too early"))]);
+        }
+        lacks.retain(|(times, _)| *times > 0);
+        lacks.sort_by_key(|(times, _)| std::cmp::Reverse(*times));
+        let lacks: Vec<_> = lacks.iter().map(|(times, what)| format!("{what} in {times}")).collect();
+        let (mean, most) = of_hundred(self.jobs[1].kept.iter().map(|(took, _)| *took).collect());
+        let mut lines = vec![format!(
+            "the gap: none of {} frames had its whole way; {}; the tick took {mean:.2} ms until the hand-over, 99 of 100 within {most:.2}",
+            self.left_out,
+            if lacks.is_empty() { "no tick came to the hand-over, or a second lay between".to_owned() } else { lacks.join(", ") }
+        )];
+        lines.extend(self.jobs[1].lines("the tick, its graph", &|number| name(1, number)));
+        lines
+    }
+
     fn lines(&self, name: impl Fn(usize, usize) -> String, [woken, late]: [u64; 2]) -> Vec<String> {
         /// So many places are named.
         const NAMED: usize = 24;
         if self.ways.is_empty() {
-            return Vec::new();
+            return self.why_none(name);
         }
         let of = |f: &dyn Fn(&Way) -> u32| of_hundred(self.ways.iter().map(f).collect());
         let (mean, most) = of(&Way::whole);
@@ -639,7 +671,13 @@ pub(super) fn first_job() {
     let list = DRAWS.swap(passed[At::Taken as usize], Relaxed);
     let way = Way::of(&passed, CAME.swap(0, Relaxed), TOOK.load(Relaxed), list);
     let runs = if way.is_some() { GRAPHS[0].ran(passed[At::Graph as usize], passed[At::GraphDone as usize]) } else { Vec::new() };
-    totals().frame(way, runs);
+    let mut totals = totals();
+    if way.is_none()
+        && let Some((station, early)) = lacks(&passed)
+    {
+        totals.lacks[station][usize::from(early)] += 1;
+    }
+    totals.frame(way, runs);
 }
 
 /// What it was since the last time, for the log.
@@ -650,7 +688,7 @@ pub(crate) fn lines() -> Vec<String> {
     let all = std::mem::replace(&mut *totals(), Totals::NONE);
     let mut lines = all.lines(|graph, number| GRAPHS[graph].name(number), WOKEN.each_ref().map(|n| n.swap(0, Relaxed)));
     if !lines.is_empty() {
-        lines.extend(what_they_did(all.ways.len()));
+        lines.extend(what_they_did(all.ways.len() + all.left_out as usize));
     }
     lines
 }
@@ -856,8 +894,25 @@ mod tests {
         world[STATIONS - 1] += 2_000_000_000;
         assert!(Way::of(&world, 1, 1, 1).is_none() && Way::of(&passed(), 0, 1, 1).is_none());
         let mut all = Totals::NONE;
+        assert!(all.lines(|_, n| n.to_string(), [0; 2]).is_empty(), "nothing to say");
         all.frame(None, Vec::new());
-        assert!(all.left_out == 1 && all.lines(|_, n| n.to_string(), [0; 2]).is_empty(), "nothing to say");
+        assert_eq!(
+            all.lines(|_, n| n.to_string(), [0; 2]),
+            ["the gap: none of 1 frames had its whole way; no tick came to the hand-over, or a second lay between; the tick took 0.00 ms until the hand-over, 99 of 100 within 0.00"]
+        );
+        // What was lacking is said, the most frequent first, and how long the tick took.
+        assert_eq!((lacks(&passed()), lacks(&turned)), (None, Some((At::Heard as usize, true))));
+        let mut one_less = passed();
+        one_less[At::Recorded as usize] = 0;
+        assert_eq!(lacks(&one_less), Some((0, false)));
+        all.lacks[0][0] = 1;
+        all.lacks[At::Heard as usize][1] = 3;
+        all.jobs[1].once(12_000_000, Vec::new());
+        assert_eq!(
+            all.lines(|_, n| n.to_string(), [0; 2]),
+            ["the gap: none of 1 frames had its whole way; the end of \"until the engine's thread goes on\" was passed too early in 3, the end of \"the last recording job\" was not \
+              passed in 1; the tick took 12.00 ms until the hand-over, 99 of 100 within 12.00"]
+        );
     }
 
     fn run(number: usize, began: u32, ended: u32) -> Run {

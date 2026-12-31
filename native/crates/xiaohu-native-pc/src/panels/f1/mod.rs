@@ -160,6 +160,11 @@ pub(crate) fn before_settings(path: &Path) {
     base::begin::before_settings(path);
 }
 
+/// The rows that choose which programs pipelines are made with, for the process that only compiles. (`path`: `settings.ini`.)
+pub(crate) fn before_compiling(path: &Path) {
+    base::begin::before_compiling(path);
+}
+
 /// Our texts are in the language the player chose. (`path`: `settings.ini`.)
 pub(crate) fn speaks(path: &Path) {
     i18n::initialize(menu_value(path, "language").as_deref());

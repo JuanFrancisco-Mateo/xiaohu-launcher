@@ -9,6 +9,21 @@ fn read_from(from: Source, stored: usize, packing: Packing, out: &mut [u8]) -> R
     Read { from, stored: stored as u32, packing, to: out.as_mut_ptr() as usize, bytes: out.len() as u32, kept: None }
 }
 
+/// Whoever holds a lock the others wait for stands with those that read, and then where it stood before. Nobody comes to stand lower by it.
+#[test]
+fn who_holds_a_lock_does_not_stand_behind_the_games() {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+    // SAFETY: this thread's own priority.
+    let at = || unsafe { GetThreadPriority(GetCurrentThread()) };
+    let ours = std::thread::spawn(move || {
+        [(THREAD_PRIORITY_BELOW_NORMAL, READS_AT), (THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_HIGHEST)].map(|(own, held)| {
+            stand(own);
+            (ahead(at), at()) == (held, own)
+        })
+    });
+    assert_eq!(ours.join().unwrap(), [true; 2]);
+}
+
 /// What is urgent goes first, and nothing waits for ever.
 #[test]
 fn every_kind_gets_its_share() {
@@ -461,4 +476,78 @@ fn what_was_prepared_is_what_unpacking_gives() {
         assert_eq!((run(&ours, together), ours.counts.kept.load(Relaxed)), (0, 0));
         std::fs::write(&data, &good).unwrap();
     }
+}
+
+/// `XIAOHU_NATIVE_READS_BURST=1` lowers `help_from` to `threads`, caps packed coalescing to 128 KiB stored while keeping
+/// prepared coalescing at 1 MiB, lets helpers join 12-piece bursts, and produces byte-identical output to default mode.
+#[test]
+fn burst_mode_wakes_helpers_earlier_caps_packed_batch_and_matches_old_byte_for_byte() {
+    let folder = Folder::new("reads-burst");
+    let whole: Vec<Vec<u8>> = (0..12).map(|i| bytes(40_000 + (i % 3) * 1024, i as u32 + 120)).collect();
+    let (mut all, mut places) = (bytes(64, 5), Vec::new());
+    for (i, says) in whole.iter().enumerate() {
+        let (packed, packing) = if i == 5 { (says.clone(), Packing::None) } else { (stream(says), Packing::Stream) };
+        places.push((all.len() as u64, packed.len(), packing));
+        all.extend(packed);
+        all.extend([0xEE; 8]);
+    }
+    all.truncate(all.len() - 8);
+    let file = folder.file("burst.bin", &all).file();
+
+    let plain = Reads::with_burst(4, None, false);
+    let burst = Reads::with_burst(4, None, true);
+    assert_eq!((burst.help_from, burst.packed_together), (4, Lanes::TOGETHER_BURST));
+    assert_eq!(plain.packed_together, Lanes::TOGETHER);
+    assert!(plain.help_from >= 8);
+
+    // 20 adjacent 40 KiB packed pieces: default coalesces 5 behind (6 total <= 256 KiB), burst coalesces 2 behind (3 total <= 128 KiB).
+    let mut scratch = [0u8; 64];
+    let left_cap = Arc::new(Left::default());
+    let mut behind_count = |cap: u64| {
+        let mut lanes = Lanes::default();
+        let reads = (0..20u64).map(|i| Underway::new(read_from(Source::File(file, i * 40_000), 40_000, Packing::Stream, &mut scratch), left_cap.clone()));
+        lanes.add(SOON, reads);
+        let (lane, first) = lanes.take().unwrap();
+        lanes.behind_up_to(lane, &first.read, cap).len()
+    };
+    assert_eq!((behind_count(Lanes::TOGETHER), behind_count(Lanes::TOGETHER_BURST)), (5, 2));
+
+    // Run the same 12-piece burst through default vs burst mode and hold outputs byte for byte.
+    let run_mode = |ours: &Reads| {
+        let left = Arc::new(Left::default());
+        left.add(whole.len());
+        let mut out: Vec<Vec<u8>> = whole.iter().map(|s| vec![0xAA; s.len()]).collect();
+        let reads = out.iter_mut().zip(&places).map(|(buf, &(at, stored, packing))| {
+            Underway::new(read_from(Source::File(file, at), stored, packing, buf), left.clone())
+        });
+        let mut lanes = Lanes::default();
+        lanes.add(SOON, reads);
+        let mut room = Room::for_worker();
+        room.unpacks_at = Some(THREAD_PRIORITY_BELOW_NORMAL);
+        let mut helper_batches = 0usize;
+        while lanes.waiting() > 0 {
+            let taken = if let Some(pair) = lanes.next_for_help(ours.help_from) {
+                helper_batches += 1;
+                pair
+            } else {
+                lanes.take().unwrap()
+            };
+            let (lane, first) = taken;
+            let behind = if lanes.waiting() > ours.enough { lanes.behind_up_to(lane, &first.read, ours.packed_together) } else { Vec::new() };
+            if behind.is_empty() {
+                ours.finish(first, None, &mut room);
+            } else {
+                ours.finish_all(first, behind, &mut room);
+            }
+        }
+        assert!(left.none() && left.failed.load(SeqCst) == 0);
+        assert_eq!(ours.counts.reads.load(Relaxed), whole.len() as u64);
+        (out, helper_batches)
+    };
+
+    let (old_out, _) = run_mode(&plain);
+    let (new_out, burst_helpers) = run_mode(&burst);
+    assert_eq!(new_out, old_out);
+    assert_eq!(new_out, whole);
+    assert!(burst_helpers > 0, "helpers must join a 12-piece burst when burst mode is active");
 }

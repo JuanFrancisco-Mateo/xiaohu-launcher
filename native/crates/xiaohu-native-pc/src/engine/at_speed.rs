@@ -18,6 +18,13 @@ use std::time::{Duration, Instant};
 
 const SWITCH: &str = "XIAOHU_NATIVE_TEXTURES_AT_SPEED";
 const ROAD_SHARP_SWITCH: &str = "XIAOHU_NATIVE_ROAD_SHARP_TIGHT";
+/// Single F1 row ("Sharper while driving fast", off by default): enables `soft` speed grades,
+/// tight-VRAM road protection, near building/prop fade-in, and +5 m tree fade unless overridden.
+pub(super) const BUNDLE: &str = "XIAOHU_NATIVE_SHARP_AT_SPEED";
+
+pub(super) fn bundled() -> bool {
+    xiaohu_native_core::switch::on(BUNDLE)
+}
 // cmp cl, dl; ja +3; mov eax, ecx; ret; cmp byte ptr [driving], 1
 const MAY: usize = 0x4FC_AB50;
 const ENTRY: [u8; 14] = [0x38, 0xD1, 0x77, 0x03, 0x89, 0xC8, 0xC3, 0x80, 0x3D, 0xBF, 0xCC, 0x90, 0x04, 0x01];
@@ -66,10 +73,17 @@ fn road_sharp_for(said: Option<&str>) -> bool {
     said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
+fn road_sharp_with(said: Option<&str>, bundled: bool) -> bool {
+    match said.filter(|v| !v.trim().is_empty()) {
+        Some(v) => road_sharp_for(Some(v)),
+        None => bundled,
+    }
+}
+
 pub(super) fn road_sharp() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = road_sharp_for(std::env::var(ROAD_SHARP_SWITCH).ok().as_deref());
+        let on = road_sharp_with(std::env::var(ROAD_SHARP_SWITCH).ok().as_deref(), bundled());
         if on {
             tracing::info!("the engine: keeping near centre-of-view roads sharp under tight VRAM by thinning far bands first ({ROAD_SHARP_SWITCH}=1)");
         }
@@ -128,6 +142,14 @@ fn configured(value: Option<&str>) -> Option<u8> {
             tracing::warn!("{SWITCH}={word:?} ignored; use soft, fine, game, or off");
             None
         }
+    }
+}
+
+fn configured_for(value: Option<&str>, bundled: bool) -> Option<u8> {
+    match value.filter(|v| !v.trim().is_empty()) {
+        Some(v) => configured(Some(v)),
+        None if bundled => Some(SOFT),
+        None => None,
     }
 }
 
@@ -273,7 +295,9 @@ extern "system" fn becomes(wanted: u8, now: u8, thing: usize) -> u32 {
 /// # Safety
 /// The verified retail title is idle at `base`, before its streaming workers start.
 pub(super) unsafe fn install(base: usize) {
-    let Some(mode) = configured(std::env::var(SWITCH).ok().as_deref()) else {
+    let own = std::env::var(SWITCH).ok();
+    let from_bundle = own.as_deref().is_none_or(|v| v.trim().is_empty()) && bundled();
+    let Some(mode) = configured_for(own.as_deref(), bundled()) else {
         return;
     };
     let var = |name: &str| std::env::var(name).ok();
@@ -296,7 +320,11 @@ pub(super) unsafe fn install(base: usize) {
         SOFT => "soft",
         _ => "fine",
     };
-    tracing::info!("the engine: textures at speed active ({SWITCH}={name})");
+    if from_bundle {
+        tracing::info!("the engine: textures at speed active ({SWITCH}={name}, via {BUNDLE}=1)");
+    } else {
+        tracing::info!("the engine: textures at speed active ({SWITCH}={name})");
+    }
 }
 
 #[cfg(test)]
@@ -429,5 +457,18 @@ mod tests {
         assert_eq!(upgrade_for(SOFT, 3, 0, true, true, false, true, true), 1);
         // GAME mode always matches the title's own limiter.
         assert_eq!(upgrade_for(GAME, 3, 2, true, false, true, false, true), 2);
+    }
+
+    #[test]
+    fn sharp_at_speed_bundle_defaults_off_and_yields_to_individual_switches() {
+        assert_eq!(configured_for(None, false), None);
+        assert_eq!(configured_for(None, true), Some(SOFT));
+        assert_eq!(configured_for(Some(" "), true), Some(SOFT));
+        assert_eq!(configured_for(Some("0"), true), None);
+        assert_eq!(configured_for(Some("off"), true), None);
+        assert_eq!(configured_for(Some("fine"), true), Some(FINE));
+        assert_eq!(configured_for(Some("game"), true), Some(GAME));
+        assert!(!road_sharp_with(None, false) && road_sharp_with(None, true) && road_sharp_with(Some(" "), true));
+        assert!(!road_sharp_with(Some("0"), true) && road_sharp_with(Some("1"), false));
     }
 }

@@ -1,5 +1,5 @@
 use super::seen::Seen;
-use super::{TITLE, TURN, Title, call, distance_squared, read, same, zoom};
+use super::{ANY_VIEW, TITLE, TURN, Title, call, distance_squared, read, same, unseen, viewed, whole, zoom};
 use crate::engine::fast_sim::Plan;
 use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 use std::ptr;
@@ -58,7 +58,8 @@ impl<const N: usize> Recent<N> {
     }
 
     fn slot(&self, at: *const u8, salt: usize) -> Slot<'_> {
-        let mixed = ((at.addr() ^ salt.rotate_left(24)) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let cuts = (whole::cuts() as usize).rotate_left(11);
+        let mixed = ((at.addr() ^ salt.rotate_left(24) ^ cuts) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mixed = (mixed ^ mixed >> 32).wrapping_mul(0xd6e8_feb8_6659_fd93);
         Slot {
             held: &self.0[at.addr() >> 7 & (N - 1)],
@@ -77,6 +78,9 @@ struct Turn {
 
 impl Turn {
     unsafe fn begin(title: &Title) -> Option<Self> {
+        if whole::now() {
+            return None;
+        }
         unsafe {
             let step = ((title.base + 0xa94_3774) as *const f32).read();
             let view = title.view();
@@ -169,8 +173,11 @@ unsafe extern "win64" fn pose(part: *mut u8) {
     unsafe {
         let entity = (read::<usize>(part, 8) & !15) as *const u8;
         if !entity.is_null()
-            && let Some(turn) = Turn::begin(title)
+            && let Some(mut turn) = Turn::begin(title)
         {
+            if !viewed(title, entity, ANY_VIEW) {
+                turn.periods = unseen(turn.periods);
+            }
             let slot = VEHICLES.slot(part, read(entity, 0x28));
             let apart = turn.apart(entity);
             if turn.waits(&slot, apart) {

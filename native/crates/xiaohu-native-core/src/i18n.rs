@@ -284,6 +284,22 @@ mod tests {
         );
     }
 
+    /// The row "Load more shaders at the start" is there in every language, called a beta, and has no number but the memory it wants.
+    #[test]
+    fn more_shaders_at_the_start_are_said_in_every_language() {
+        const BETA: [&str; 5] = ["beta", "bêta", "бета", "测试版", "測試版"];
+        let english = &CATALOGS[ENGLISH];
+        for locale in CATALOGS {
+            for what in ["label", "about"] {
+                let key = format!("look.start.more_shaders.{what}");
+                let text = locale.message(&key).unwrap_or_else(|| panic!("{}: no {key}", locale.tag));
+                assert!(locale.tag == english.tag || english.message(&key) != Some(text), "{}: {key} is the English one", locale.tag);
+                assert!(what != "label" || BETA.iter().any(|word| text.to_lowercase().contains(word)), "{}: {text}", locale.tag);
+                assert!(text.replace("16", "").chars().all(|c| !c.is_ascii_digit()) && !text.to_lowercase().contains("fps"), "{}: {text}", locale.tag);
+            }
+        }
+    }
+
     #[test]
     fn display_width_counts_cjk_double_and_latin_single() {
         assert_eq!(display_width("Settings"), 8);
@@ -314,6 +330,22 @@ mod tests {
             }
         }
         set
+    }
+
+    /// The row "Shorter shader waits" is there in every language, called a beta, and promises no number.
+    #[test]
+    fn shorter_shader_waits_are_said_in_every_language() {
+        const BETA: [&str; 5] = ["beta", "bêta", "бета", "测试版", "測試版"];
+        let english = &CATALOGS[ENGLISH];
+        for locale in CATALOGS {
+            for what in ["label", "about", "card"] {
+                let key = format!("look.start.shorter_waits.{what}");
+                let text = locale.message(&key).unwrap_or_else(|| panic!("{}: no {key}", locale.tag));
+                assert!(locale.tag == english.tag || english.message(&key) != Some(text), "{}: {key} is the English one", locale.tag);
+                assert!(what != "label" || BETA.iter().any(|word| text.to_lowercase().contains(word)), "{}: {text}", locale.tag);
+                assert!(!text.contains(|c: char| c.is_ascii_digit()) && !text.to_lowercase().contains("fps"), "{}: {text}", locale.tag);
+            }
+        }
     }
 
     /// The row that lets rays rest says in every language what it is, what becomes of it beside Ray Reconstruction, and promises no number.
@@ -352,6 +384,50 @@ mod tests {
             let (label, about) = (of("label").to_lowercase(), of("about"));
             assert!(BETA.iter().any(|word| label.contains(word)) && numbers(&label) == ["8"], "{}: {label}", locale.tag);
             assert!(numbers(about) == ["8", "12"] && !about.contains('%') && !about.to_lowercase().contains("fps"), "{}: {about}", locale.tag);
+        }
+    }
+
+    /// The row "Faster ray tracing on NVIDIA" is there in every language, called a beta, and says what takes from its gain. Its one number is the frame rate
+    /// under which it does little.
+    #[test]
+    fn faster_ray_tracing_is_said_in_every_language() {
+        const RECONSTRUCTION: [&str; 3] = ["Ray Reconstruction", "光线重建", "光線重建"];
+        const BETA: [&str; 5] = ["beta", "bêta", "бета", "测试版", "測試版"];
+        let english = &CATALOGS[ENGLISH];
+        for locale in CATALOGS {
+            let of = |what: &str| {
+                let key = format!("look.start.faster_rays.{what}");
+                let text = locale.message(&key).unwrap_or_else(|| panic!("{}: no {key}", locale.tag));
+                assert!(locale.tag == english.tag || english.message(&key) != Some(text), "{}: {key} is the English one", locale.tag);
+                text
+            };
+            let (label, about, card) = (of("label"), of("about"), of("card"));
+            assert!(BETA.iter().any(|word| label.to_lowercase().contains(word)), "{}: {label}", locale.tag);
+            assert!([label, card].iter().all(|text| text.contains("NVIDIA") && !text.contains(|c: char| c.is_ascii_digit())), "{}: {label}: {card}", locale.tag);
+            assert!(RECONSTRUCTION.iter().any(|name| about.contains(name)), "{}: {about}", locale.tag);
+            assert!(about.matches("40").count() == 1 && !about.replace("40", "").contains(|c: char| c.is_ascii_digit()), "{}: {about}", locale.tag);
+        }
+    }
+
+    /// The row of the second queue says in every language that it is a beta, and promises no number.
+    #[test]
+    fn light_beside_drawing_is_called_a_beta_in_every_language() {
+        const BETA: [&str; 5] = ["beta", "bêta", "бета", "测试版", "測試版"];
+        let english = &CATALOGS[ENGLISH];
+        for locale in CATALOGS {
+            let of = |key: &str| {
+                let text = locale.message(key).unwrap_or_else(|| panic!("{}: no {key}", locale.tag));
+                assert!(locale.tag == english.tag || english.message(key) != Some(text), "{}: {key} is the English one", locale.tag);
+                text
+            };
+            // (Where it is off by itself, and where it is on by itself.)
+            let both = [of("look.start.second_queue.about"), of("look.start.second_queue_here.about")];
+            assert_ne!(both[0], both[1], "{}", locale.tag);
+            for about in both {
+                assert!(BETA.iter().any(|word| about.to_lowercase().starts_with(word)), "{}: {about}", locale.tag);
+                assert!(!about.contains(|c: char| c.is_ascii_digit()), "{}: a number", locale.tag);
+            }
+            assert!(of("look.start.second_queue.left_out").contains("F1"), "{}: where it is turned on again", locale.tag);
         }
     }
 

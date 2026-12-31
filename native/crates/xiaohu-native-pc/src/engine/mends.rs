@@ -11,9 +11,10 @@
 //! - `tree_fade` (asked for): a tree goes over from its flat picture to the real one within a few metres, which is seen as a jump.
 //! - `timer_carry` (asked for): whole-millisecond timer steps drop each frame's fraction and run slow at high frame rates.
 //! - `short_steps` (asked for): nine movements never step by less than a 30th to 120th of a second and run too fast above 60 fps.
+//! - `sun_rays` (asked for): above Low the sun's ray-traced shadows may show a grid of dots beside moving cars.
 //! - `real_time` (asked for): a frame shorter than the limit's length moves the game on by that whole length.
 //!
-//! The last three and the real rate for scripts (`script_rate`) are what more than 60 frames a second need: [`OVER_60`] asks for all four.
+//! `timer_carry`, `short_steps`, `real_time` and the real rate for scripts (`script_rate`) are what more than 60 frames a second need: [`OVER_60`] asks for all four.
 //!
 //! The findings are in `CREDITS.md`. Each was read again in the title here; the code is our own.
 
@@ -24,6 +25,7 @@ mod phone_light;
 mod real_time;
 mod script_rate;
 mod short_steps;
+mod sun_rays;
 mod timer_carry;
 mod tree_fade;
 mod water_glass;
@@ -56,6 +58,7 @@ const MENDS: &[Mend] = &[
     water_glass::MEND,
     phone_light::MEND,
     tree_fade::MEND,
+    sun_rays::MEND,
     timer_carry::MEND,
     short_steps::MEND,
     real_time::MEND,
@@ -76,10 +79,15 @@ pub(crate) fn scripts_asked() -> (u32, i32) {
     script_rate::so_far()
 }
 
+/// Whether `switch` is wanted: by itself if it says anything, else by `group`.
+pub(super) fn own_or(switch: &str, group: &str) -> bool {
+    let says = std::env::var_os(switch).is_some_and(|value| !value.to_string_lossy().trim().is_empty());
+    xiaohu_native_core::switch::on(if says { switch } else { group })
+}
+
 /// Whether one of them is wanted: by its own `switch` if that says anything, else by [`OVER_60`].
 fn for_over_60(switch: &str) -> bool {
-    let says = std::env::var_os(switch).is_some_and(|value| !value.to_string_lossy().trim().is_empty());
-    xiaohu_native_core::switch::on(if says { switch } else { OVER_60 })
+    own_or(switch, OVER_60)
 }
 
 /// Puts in what is wanted. A line in the log for each.
@@ -92,6 +100,7 @@ pub(super) unsafe fn install(base: usize) {
         let wanted = match () {
             () if mend.by_itself => !super::title_ends::left_out(switch),
             () if FOR_OVER_60.contains(switch) => for_over_60(switch),
+            () if *switch == tree_fade::MEND.switch => own_or(switch, super::at_speed::BUNDLE) || super::far_detail::softer(switch),
             () => xiaohu_native_core::switch::on(switch),
         };
         if !wanted {
@@ -135,6 +144,17 @@ mod tests {
         }
         // Those for more than 60 are in the list, and none of them is in by itself.
         assert!(FOR_OVER_60.iter().all(|switch| MENDS.iter().any(|mend| mend.switch == *switch && !mend.by_itself)));
+    }
+
+    #[test]
+    fn trees_and_the_fade_in_come_with_the_bundles_alone() {
+        for bundle in [super::super::at_speed::BUNDLE, super::super::far_detail::BUNDLE] {
+            for switch in [tree_fade::MEND.switch, "XIAOHU_NATIVE_FADE_IN"] {
+                if [switch, bundle].iter().all(|name| std::env::var_os(name).is_none()) {
+                    assert!(!own_or(switch, bundle), "{switch}: nobody asked for it");
+                }
+            }
+        }
     }
 
     #[test]

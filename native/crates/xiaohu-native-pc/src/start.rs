@@ -13,7 +13,7 @@ use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
-use crate::system::{self, Game};
+use crate::system::{self, Fill, Game};
 use crate::{achievements, advice, engine, impulse, panels, player, rate_probe, render, rows, scale, scene, script_watch, scripthook, session, settings, title};
 
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
@@ -89,6 +89,11 @@ impl Folders {
     fn made(&self, name: &str) -> Result<PathBuf, String> {
         self.cache.cache_subdir(name).map_err(said)
     }
+
+    /// The one for textures prepared in advance (`system::prepared`): in the cache, or where the player wants it.
+    fn prepared(&self) -> Result<PathBuf, String> {
+        self.cache.prepared_subdir().map_err(said)
+    }
 }
 
 fn said(why: impl Into<Box<dyn std::error::Error>>) -> String {
@@ -104,11 +109,9 @@ fn variable(name: &str) -> Option<String> {
 /// The folder for unpacked textures, in that for what can be made again.
 const UNPACKED: &str = "dstorage";
 
-/// The one for textures prepared in advance (`system::prepared`), and how many bytes of them the game lays in itself by what was said in GiB.
-const PREPARED: &str = "textures-ahead";
-
-fn fills(said: Option<&str>) -> u64 {
-    said.and_then(|text| text.trim().parse::<u64>().ok()).map_or(0, |gigabytes| gigabytes.min(256) << 30)
+/// How many bytes of prepared textures the game lays in itself by what was said in GiB.
+fn fills(said: Option<&str>) -> Fill {
+    Fill::parse(said)
 }
 
 /// The files with unpacked textures go. (Only those two, by their names: `system::store`.)
@@ -135,13 +138,13 @@ fn game(at: &Folders) -> Result<Game, String> {
     }
     // (What was prepared is only used where somebody asks for it, and never deleted here: it took a while.)
     let ahead = xiaohu_native_core::switch::on("XIAOHU_NATIVE_TEXTURES_AHEAD");
-    let ahead = if ahead { at.made(PREPARED).inspect_err(|why| tracing::warn!("files: no prepared textures are used: {why}")).ok() } else { None };
+    let ahead = if ahead { at.prepared().inspect_err(|why| tracing::warn!("files: no prepared textures are used: {why}")).ok() } else { None };
     let ahead = ahead.map(|folder| (folder, fills(variable("XIAOHU_NATIVE_TEXTURES_AHEAD_FILL").as_deref())));
     let asked_archives = xiaohu_native_core::switch::on("XIAOHU_NATIVE_ARCHIVES_ASKED")
-        .then(|| at.made(PREPARED).inspect_err(|why| tracing::warn!("archives asked: not recorded: {why}")).ok())
+        .then(|| at.prepared().inspect_err(|why| tracing::warn!("archives asked: not recorded: {why}")).ok())
         .flatten();
     // (Which pieces the archives have, for the command that prepares them: the running game writes that down.)
-    let lists = xiaohu_native_core::switch::on("XIAOHU_NATIVE_ARCHIVES_LIST").then(|| at.made(PREPARED));
+    let lists = xiaohu_native_core::switch::on("XIAOHU_NATIVE_ARCHIVES_LIST").then(|| at.prepared());
     let lists = lists.and_then(|made| made.inspect_err(|why| tracing::warn!("archives: their pieces are not written down: {why}")).ok());
     Ok(Game {
         id: title::ID,
@@ -169,7 +172,11 @@ fn set_up() -> Result<Option<usize>, String> {
     system::after_the_one_before();
     system::process();
     // (Where our own code finds no memory, those who only keep some give it back, as for the game's and the card's.)
-    xiaohu_native_core::refused::gives(render::promise::refused);
+    fn give_back() {
+        render::promise::refused();
+        system::drop_hot_rpf();
+    }
+    xiaohu_native_core::refused::gives(give_back);
     let own = system::program::own().ok_or("this is not the game's PC program (`xiaohu-native-maker pc-program` makes it)")?;
     let is = own.hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     if is != title::BUILD {
@@ -188,6 +195,7 @@ fn set_up() -> Result<Option<usize>, String> {
     if let Some(threads) = render::only_compiles() {
         system::somebody_waits();
         settings::of_the_card(&at.data.join("settings.ini"));
+        panels::before_compiling(&at.data.join("settings.ini"));
         render::card()?;
         return render::compile_everything(&places, threads).map(|()| None);
     }
@@ -258,6 +266,7 @@ fn set_up() -> Result<Option<usize>, String> {
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();
     // (Only with `XIAOHU_NATIVE_PC_CENSUS`.)
     system::census::install(&programs)?;
+    engine::threads_async::begins(&at.data);
     tracing::info!("everything is in place; the game begins");
     xiaohu_native_core::logging::write_behind();
     // SAFETY: all that the program and its libraries ask for is filled in.
@@ -366,7 +375,47 @@ mod tests {
 
     #[test]
     fn the_game_lays_textures_in_only_where_a_number_says_so() {
-        assert_eq!([None, Some(""), Some("ten"), Some("-1"), Some("0"), Some(" 30 "), Some("99999")].map(fills), [0, 0, 0, 0, 0, 30 << 30, 256 << 30]);
+        assert_eq!(
+            [
+                None,
+                Some(""),
+                Some("ten"),
+                Some("-1"),
+                Some("0"),
+                Some(" 30 "),
+                Some("99999"),
+                Some("plan"),
+                Some(" PLAN "),
+                Some("upto:0"),
+                Some("upto:70"),
+                Some("UPTO:999"),
+                Some("upto:x"),
+                Some("learn:0"),
+                Some("learn:50"),
+                Some("LEARN:999"),
+                Some("learn:x"),
+            ]
+            .map(fills),
+            [
+                Fill::Off,
+                Fill::Off,
+                Fill::Off,
+                Fill::Off,
+                Fill::Off,
+                Fill::Extra(30 << 30),
+                Fill::Extra(256 << 30),
+                Fill::Plan,
+                Fill::Plan,
+                Fill::Off,
+                Fill::Total(70 << 30),
+                Fill::Total(250 << 30),
+                Fill::Off,
+                Fill::Off,
+                Fill::Learn(50 << 30),
+                Fill::Learn(250 << 30),
+                Fill::Off,
+            ]
+        );
     }
 
     #[test]

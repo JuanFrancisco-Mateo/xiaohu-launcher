@@ -8,9 +8,10 @@
 //!   ([`ahead::is_world_colour`]), which are drawn anew with each frame. Not where only depth is drawn: what the colours leave out behind that
 //!   would be a hole with whatever lay there before.
 //! * **Something is drawn whole and that form is not there, but the fading one is**: that draws it and leaves out nothing. It is the same picture (but for last
-//!   bits, where a card has a form of its own), so this goes for every pass.
+//!   bits, where a card has a form of its own). Not outside the world's own passes where a pixel program runs: the usual form has the depth test before it, the
+//!   other behind, and a program that writes more than its colours would write for pixels that are hidden.
 //! * **A pipeline that no list has** is made as soon as the engine creates it ([`super::met`]), with the form that fades if it may, one after the other on a
-//!   thread's time that nobody else needs ([`maker`]).
+//!   thread's time that nobody else needs ([`maker`]). Not by AMD's compiler, which the game does not outlive if it crashes too often.
 //!
 //! Nothing is ever left out here, and no dispatch goes another way: what has no relative waits as before.
 use std::sync::mpsc::channel;
@@ -57,7 +58,7 @@ pub(super) fn of(p: &Pipeline, quad: bool) -> Option<StandsIn> {
     if g.samples.Count > 1 || g.sample_mask & 1 == 0 {
         return None;
     }
-    if quad { ahead::is_world_colour(p).then_some(StandsIn::Whole) } else { Some(StandsIn::Alike) }
+    if quad { ahead::is_world_colour(p).then_some(StandsIn::Whole) } else { (p.pixel.is_none() || ahead::is_world_colour(p)).then_some(StandsIn::Alike) }
 }
 
 /// The forms of a pipeline that somebody may draw with soon.
@@ -109,7 +110,7 @@ pub(super) mod tests {
         assert_eq!(of(&drawing(Some(2), &[29, 28, 34], 20), true), Some(StandsIn::Whole));
         // The world's depth alone, a shadow, a picture without depth, the world's formats over another depth, light on what is seen through.
         let others = [drawing(None, &[], 20), drawing(Some(2), &[], 55), drawing(Some(2), &[28], 0), drawing(Some(2), &WORLD, 40), drawing(Some(2), &[10], 20)];
-        assert!(others.iter().all(|p| of(p, true).is_none() && of(p, false) == Some(StandsIn::Alike)));
+        assert!(others.iter().all(|p| of(p, true).is_none() && of(p, false) == p.pixel.is_none().then_some(StandsIn::Alike)));
         // No dispatch, and nothing that is drawn with some of its samples.
         let dispatch = Pipeline { compute: Some(3), mesh: None, vertex: None, pixel: None, graphics: None };
         assert!([true, false].iter().all(|&quad| of(&dispatch, quad).is_none()));

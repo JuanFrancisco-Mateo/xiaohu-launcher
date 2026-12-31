@@ -505,12 +505,24 @@ fn a_triangle_keeps_which_way_it_looks_in_four_bytes() {
 
 #[test]
 fn files_go_small_switch_defaults_off() {
-    assert!(!files_go_small(None));
+    assert!(!files_go_small(None, false) && !files_go_small(None, true));
     for off in ["", "0", "off", "false", "no"] {
-        assert!(!files_go_small(Some(off)), "{off:?}");
+        assert!(!files_go_small(Some(off), false) && !files_go_small(Some(off), true), "{off:?}");
     }
     for on in ["1", "on", "ON", "true", "yes", " 1 "] {
-        assert!(files_go_small(Some(on)), "{on:?}");
+        assert!(files_go_small(Some(on), false) && !files_go_small(Some(on), true), "{on:?}: not on a Radeon");
+    }
+}
+
+/// (0x14 is what the game's program writes for each structure of a file; 2 comes with [`Inputs::to_go_small`].)
+#[test]
+fn a_file_is_built_for_tracing_alone_where_the_card_has_room() {
+    assert_eq!(ROOMY >> 20, 1536);
+    for (flags, room, alone) in [(0x16, ROOMY, true), (0x16, ROOMY - 1, false), (0x14, u64::MAX, false), (0x06, u64::MAX, false), (0x17, u64::MAX, false)] {
+        assert_eq!(for_tracing_alone(flags, room), alone, "{flags:#x} with {room}");
+    }
+    if std::env::var_os("XIAOHU_NATIVE_RAY_STILL_TRACED").is_none() {
+        assert!(!still_ones_traced() && room_for_tracing().is_none());
     }
 }
 
@@ -664,4 +676,128 @@ fn refit_source_requires_submitted_build_list_when_enabled() {
     assert!(r.given_back(a, "") && r.given_back(b, ""));
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// Until the list with the engine's own build is handed over, a list beside it may run in front of it: it gets the one we built, and what that names stays.
+#[test]
+fn a_list_beside_the_engines_build_gets_the_one_we_built() {
+    let Some((gpu, r)) = rays() else { return };
+    r.files_small.store(true, Relaxed);
+    let quiet = r.used();
+    let is = Built { flags: FAST_TRACE, sum: 1, small: false, update_scratch: 0 };
+    let of = Inputs::new(TOP, FAST_TRACE, 1, 0);
+    let engines = |list: u64, top: u64| {
+        r.built(top, is, 0, Some(list));
+        r.keeps_these(top, r.keeps_instances(&of, || Some(vec![0])).expect("room for one"));
+    };
+    let top = r.take(4096).unwrap();
+    // (Numbers no list has: other tests run beside this one.)
+    engines(u64::MAX - 11, top);
+    assert_eq!(r.reads(top, u64::MAX - 20), Some(top), "there is no other yet");
+    handed::over(u64::MAX - 11);
+    r.frame();
+    assert!(r.stale().is_empty(), "nothing has moved");
+    // Something moves, and the engine leaves off building it.
+    let piece = r.structures.take(256).unwrap();
+    {
+        let mut s = r.small();
+        s.old.push_back((r.frame.load(Relaxed), piece, 256));
+        s.waits += 256;
+    }
+    (0..AGAIN).for_each(|_| r.frame());
+    assert_eq!((r.stale(), r.small().waits), (vec![top - r.structures.va], 256));
+    let (_, ours) = r.again_at(top - r.structures.va, 4096, u64::MAX - 12).expect("what it was built of");
+    assert!(r.stale().is_empty(), "once is enough");
+    handed::over(u64::MAX - 12);
+    assert_eq!(r.reads(top, u64::MAX - 20), Some(top), "the card is not through with it");
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!((r.reads(top, u64::MAX - 20), r.small().waits), (Some(ours), 0));
+    // The engine's own again: the list that builds it reads that, those beside it do not.
+    engines(u64::MAX - 13, top);
+    assert_eq!([u64::MAX - 13, u64::MAX - 20].map(|list| r.reads(top, list)), [Some(top), Some(ours)]);
+    // That list never runs, and the next one does.
+    handed::lost(u64::MAX - 13);
+    assert_eq!(r.reads(top, u64::MAX - 20), Some(ours));
+    engines(u64::MAX - 14, top);
+    handed::over(u64::MAX - 14);
+    assert_eq!(r.reads(top, u64::MAX - 20), Some(top));
+    r.frame();
+    assert_eq!(r.reads(top, u64::MAX - 20), Some(top));
+    assert!(r.given_back(top, ""));
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(r.used(), quiet);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// One it names is given back, and its address is somebody else's: it is not built again of that, and ours is as old as it is.
+#[test]
+fn a_structure_of_instances_is_not_built_again_of_what_is_somebody_elses() {
+    use super::super::field::FRAMES;
+    let Some((gpu, r)) = rays() else { return };
+    r.files_small.store(true, Relaxed);
+    let quiet = r.used();
+    let is = Built { flags: FAST_TRACE, sum: 1, small: false, update_scratch: 0 };
+    let of = Inputs::new(TOP, FAST_TRACE, 2, 0);
+    let frames = |n: u64| (0..n).for_each(|_| r.frame());
+    let moves = || {
+        let piece = r.structures.take(256).unwrap();
+        let mut s = r.small();
+        s.old.push_back((r.frame.load(Relaxed), piece, 256));
+        s.waits += 256;
+    };
+    let (file, top) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+    let at = top - r.structures.va;
+    r.built(file, is, 0, None);
+    r.built(top, is, 0, Some(u64::MAX - 41));
+    r.keeps_these(top, r.keeps_instances(&of, || Some(vec![file, 0])).expect("room for two"));
+    handed::over(u64::MAX - 41);
+    r.frame();
+    moves();
+    frames(AGAIN);
+    assert_eq!(r.stale(), [at], "all it names is there");
+    let (_, ours) = r.again_at(at, 4096, u64::MAX - 42).expect("what it was built of");
+    handed::over(u64::MAX - 42);
+    frames(FRAMES + 1);
+    assert_eq!(r.reads(top, u64::MAX - 50), Some(ours));
+    // The file goes, and another comes to its place.
+    assert!(r.given_back(file, ""));
+    frames(FRAMES + 1);
+    assert_eq!(r.take(4096), Some(file));
+    moves();
+    frames(AGAIN);
+    assert!(r.stale().is_empty() && r.kept_of(at).is_none());
+    assert!(r.keeps_instances(&of, || Some(vec![file + 256, 0])).is_none(), "nobody's");
+    assert!(r.keeps_instances(&of, || Some(vec![file, 0])).is_none(), "not built yet");
+    assert!(files_go_small(Some(" Radeon "), true), "whoever wants to try it there");
+    // Ours names the place that moved since. That stays for as long as it is read, and then ours goes with it.
+    assert_eq!((r.reads(top, u64::MAX - 50), r.small().waits), (Some(ours), 256));
+    frames(IN_USE + 1);
+    assert_eq!((r.reads(top, u64::MAX - 50), r.small().waits), (None, 0));
+    r.built(top, is, 0, Some(u64::MAX - 43));
+    handed::over(u64::MAX - 43);
+    assert_eq!(r.reads(top, u64::MAX - 50), Some(top));
+    r.frame();
+    assert!(r.given_back(top, "") && r.given_back(file, ""));
+    frames(FRAMES + 1);
+    assert_eq!(r.used(), quiet);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// Switched off nothing is kept, nothing is looked for, and the engine's address is what programs get.
+#[test]
+fn without_small_files_a_structure_of_instances_is_what_it_was() {
+    let Some((_gpu, r)) = rays() else { return };
+    if std::env::var_os("XIAOHU_NATIVE_RT_SMALL_FILES").is_some() {
+        return;
+    }
+    let top = r.take(4096).unwrap();
+    r.built(top, Built { flags: FAST_TRACE, sum: 1, small: false, update_scratch: 0 }, 0, Some(u64::MAX - 31));
+    assert!(r.keeps_instances(&Inputs::new(TOP, FAST_TRACE, 1, 0), || panic!("nobody reads them")).is_none());
+    for _ in 0..2 * AGAIN {
+        r.frame();
+        assert!(r.stale().is_empty() && r.reads(top, 1) == Some(top));
+    }
+    assert!(!r.line().contains("built again by us"));
 }

@@ -575,7 +575,8 @@ mod tests {
             wait(now_us() + us, wakes);
             began.elapsed()
         };
-        assert!(took(4_000, false) >= Duration::from_millis(4));
+        // (Our clock has whole microseconds: the one it began in has gone by in part.)
+        assert!(took(4_000, false) >= Duration::from_micros(3_999));
         assert!(took(4_000, true) >= Duration::from_micros(3_900));
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(5));

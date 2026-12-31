@@ -114,7 +114,28 @@ pub(super) fn notes(s: &State, which: Which) -> Vec<String> {
     if let Some(module) = crate::render::present_hook::module_name() {
         notes.insert(0, f("look.mods.present_hook", &[&module]));
     }
+    // (Until runs have shown that the two go together: it is said before the game is started with both.)
+    if which == Which::Vise && kziox_is_there(s) {
+        notes.insert(0, t("look.mods.vise.kziox").to_owned());
+    }
     notes
+}
+
+/// Whether the AI filter of KZIOX REAL lies among VISE's plugins and VISE is on. (Looked for once a second at the most: this is asked for every painting.)
+fn kziox_is_there(s: &State) -> bool {
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    if !switch(s, Which::Vise).on {
+        return false;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        Some((at, is)) if at.elapsed() < AGAIN => is,
+        _ => {
+            let is = crate::vise::folder().is_ok_and(|folder| crate::vise::is_a_file(&folder.join("plugins").join("kz-neural.asi")));
+            *last = Some((Instant::now(), is));
+            is
+        }
+    }
 }
 
 /// The switch is wanted `on` or not. While neither is on, a yes is asked for first.
@@ -649,6 +670,10 @@ pub(super) fn finish_pick(s: &State, result: Result<Option<PathBuf>, String>) ->
                 } else {
                     f("look.mods.add.done", &[&shown_name])
                 };
+                if !added.others.is_empty() {
+                    note.push(' ');
+                    note.push_str(&f("look.mods.add.others", &[&some_of(&added.others)]));
+                }
                 if added.skipped_batch > 0 {
                     note.push(' ');
                     note.push_str(&f("look.mods.add.batch_note", &[&added.skipped_batch]));
@@ -659,6 +684,16 @@ pub(super) fn finish_pick(s: &State, result: Result<Option<PathBuf>, String>) ->
         };
         (note, false)
     })
+}
+
+/// The first few names, and how many more there are. (The log has all.)
+fn some_of(names: &[String]) -> String {
+    const MOST: usize = 3;
+    let mut all: Vec<String> = names.iter().take(MOST).map(|name| backend::shown(name)).collect();
+    if names.len() > MOST {
+        all.push(format!("+{}", names.len() - MOST));
+    }
+    all.join(", ")
 }
 
 /// OPEN MODS FOLDER: that of the plain mods, else that of VISE's plugins.
@@ -725,6 +760,12 @@ mod tests {
         assert_eq!(of("mods = 1\n"), Kept { plain: true, vise: false });
         assert_eq!(of("vise = 1\n"), Kept { plain: false, vise: true });
         assert_eq!(of("vise = 0\n"), Kept::default());
+    }
+
+    #[test]
+    fn a_long_list_of_names_is_cut_short() {
+        let of = |n: usize| some_of(&(0..n).map(|i| format!("lib/{i}.luau")).collect::<Vec<_>>());
+        assert_eq!([of(1), of(3), of(12)], ["lib/0.luau", "lib/0.luau, lib/1.luau, lib/2.luau", "lib/0.luau, lib/1.luau, lib/2.luau, +9"]);
     }
 
     #[test]

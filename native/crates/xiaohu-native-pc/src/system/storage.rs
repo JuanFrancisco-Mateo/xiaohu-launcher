@@ -354,8 +354,13 @@ fn is_of_textures(path: &str) -> bool {
 
 /// Whether the file `path` of the game's is to be opened with [`open`] as well. Asked before it is opened at all; the first of them waits for who is awaited.
 pub(super) fn wanted(path: &str) -> bool {
+    if !is_of_textures(path) {
+        return false;
+    }
     let at = AT.load(Acquire);
-    if at == 0 || !is_of_textures(path) {
+    if at == 0 {
+        // (Where Native brings the textures of mods itself nobody is let in here, and [`look`] does not run. Who changes the reads and came late is looked for all the same.)
+        file_reads::look_again();
         return false;
     }
     let longest = if AWAITED.load(Relaxed) { LONGEST } else { Duration::ZERO };

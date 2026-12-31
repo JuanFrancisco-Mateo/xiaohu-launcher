@@ -1,9 +1,10 @@
-//! "60 fps" by the card and the picture (on by itself for every RTX; `XIAOHU_NATIVE_FPS60_CLEVER=0`: as before, one set for an RTX 40 or 50 alone, in
-//! [`super::begin`]): one table of what it says on which card. It counts only where the player has turned "60 fps" on.
+//! "60 fps" by the card and the picture (for every RTX, and as a beta for a Radeon RX 6000, 7000 or 9000; `XIAOHU_NATIVE_FPS60_CLEVER=0`: as before, one set
+//! for an RTX 40 or 50 alone, in [`super::begin`]): one table of what it says on which card. It counts only where the player has turned "60 fps" on.
+//! The launcher has the same table (`Get-NativeSixtyRow` in `scripts/launcher-native.ps1`), and its test reads the lines of the test below.
 //!
 //! Only one thing is measured: an RTX 4070 at 2560x1440 with Balanced drew 63 frames a second in the city by day (29 Dec 2026). The rest is reckoned from
 //! that, from players' records and from what the cards do in other games, so an RTX 40 or 50 of more than 8 GB has at 2560x1440 what it had before this
-//! table. A Radeon has rows here too, but gets them only with `=1`: none of them was ever run on one.
+//! table. The rows of the Radeons are reckoned from the records of three cards, all without this button: nobody had run it on one when they were written.
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -15,15 +16,18 @@ const SWITCH: &str = "XIAOHU_NATIVE_FPS60_CLEVER";
 const RAYS: &str = "XIAOHU_NATIVE_RAY_TRACING";
 const FAR: &str = "XIAOHU_NATIVE_OPTIMISED";
 const LEAD: &str = "XIAOHU_NATIVE_REFLEX_OWN_LEAD";
+/// FSR 3.1 in the place of FSR 4 on an RX 6000 or 7000 (`render/fsr.rs`), which have no units for the newer one's network: AMD names 2.0 to 2.5 ms for it on
+/// an RX 6600, 7600, 6700 XT and 7800 XT. Where the library refuses 3.1, it chooses itself as ever.
+const OLDER_FSR: &str = "XIAOHU_NATIVE_RADEON_FSR31_DEFAULT";
 /// All it may say. What a variable from outside says of one of them goes first.
-const ALL: [&str; 6] = [MODEL, SCALE, FAR, LEAD, RAYS, RECONSTRUCTION];
+const ALL: [&str; 7] = [MODEL, SCALE, FAR, LEAD, RAYS, RECONSTRUCTION, OLDER_FSR];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Said {
     Off,
-    /// Nothing is said: for an RTX.
+    /// Nothing is said.
     ByItself,
-    /// `1`: for a Radeon RX 6000, 7000 or 9000 as well.
+    /// `1`: the same, and beside `XIAOHU_NATIVE_FPS60_SHARP` too.
     On,
     /// `small`, for a test on a larger card: as if the card had 8 GB.
     Small,
@@ -90,12 +94,16 @@ const SMALL: Row = Row { no_rays: true, as_before: false, ..LESSER };
 const OLD_LARGE: Row = Row { pixels: 1.35e6, beside: 0.0, hope: [Near, Near], as_before: false, ..MIDDLE };
 /// The other RTX 30, and the RTX 20: near 60 at 1920x1080 at the most, and without rays (about 2.5 ms on an RTX 2080 Ti). K for an RTX 3070, E for the rest.
 const OLD: Row = SMALL;
-/// RX 7900 and 9070: 12.7 ms at 1120x624 without rays and 14.1 at 1477x831 with them.
-const RADEON_LARGE: Row = Row { model: None, pixels: 1.7e6, beside: 0.0, no_rays: false, hope: [Sixty, Near], as_before: false };
-/// RX 6800 XT, 6900, 6950, 7800: an RX 6950 XT took 17.4 ms at 1280x720 without rays and 19.2 with them.
-const RADEON_MIDDLE: Row = Row { pixels: 1.1e6, no_rays: true, hope: [Near, Below], ..RADEON_LARGE };
-/// The other RX 6000, 7000 and 9000. An RX 9060 XT took 19 to 20 ms at 1280x720 without rays.
-const RADEON_SMALL: Row = Row { pixels: 0.8e6, no_rays: true, hope: [Below, Below], ..RADEON_LARGE };
+/// RX 9070 XT, without rays: 12.7 ms at 1120x624 (one run of 164 s; 10.1 to 14.2 in the ten looks without a limit), and about 4 ms for each million more, as
+/// an RX 9060 XT took. Rays go on every Radeon: they stopped both RX 9000 cards that tried, in each of five records, and nobody has sent one of an RX 7000.
+const RADEON_LARGE: Row = Row { model: None, pixels: 1.7e6, beside: 0.0, no_rays: true, hope: [Near, Below], as_before: false };
+/// RX 9070, 7900 XT and XTX: no record of any. The first is about a tenth slower than the one above, and the others are not taken for faster.
+const RADEON_NEXT: Row = Row { pixels: 1.3e6, ..RADEON_LARGE };
+/// RX 6800 XT, 6900, 6950, 7800, 7900 GRE: an RX 6950 XT took 17.4 ms at 1280x720 (the middle of 144 looks), so more than 60 frames a second leave there.
+const RADEON_MIDDLE: Row = Row { pixels: 0.8e6, ..RADEON_LARGE };
+/// The other RX 6000, 7000 and 9000. An RX 9060 XT took 22.4 ms at 1704x960 and 29.9 at 2560x1440, which makes some 20 at 1280x720. A picture smaller than
+/// Balanced at 1920x1080 would win it less than a millisecond, so it is not drawn smaller than that there.
+const RADEON_SMALL: Row = Row { hope: [Below, Below], ..RADEON_MIDDLE };
 
 /// The row for a card by its name and its bytes. None: "60 fps" is not for it.
 fn row_of(card: &str, memory: u64) -> Option<Row> {
@@ -117,16 +125,31 @@ fn row_of(card: &str, memory: u64) -> Option<Row> {
         let hope = if number == 3070 || (number == 2080 && ti) { [Near, Below] } else { [Below, Below] };
         return Some(if fast { OLD_LARGE } else { Row { model: Some(model), hope, ..OLD } });
     }
+    let letters = rig::letters_and_digits(card);
+    let has = |word: &str| letters.split_whitespace().any(|w| w == word);
     rig::radeon_pace(card).map(|pace| match pace {
-        Pace::Fast => RADEON_LARGE,
+        Pace::Fast if has("9070") && has("XT") => RADEON_LARGE,
+        // (An RX 7900 GRE is hardly faster than an RX 7800 XT.)
+        Pace::Fast if has("7900") && has("GRE") => RADEON_MIDDLE,
+        Pace::Fast => RADEON_NEXT,
         Pace::Middle => RADEON_MIDDLE,
         Pace::Slow => RADEON_SMALL,
     })
 }
 
+/// An RX 6000 or 7000. (An RX 9000 has the units for FSR 4.)
+fn takes_the_older_fsr(card: &str) -> bool {
+    rig::radeon_pace(card).is_some() && rig::letters_and_digits(card).split_whitespace().skip_while(|w| *w != "RX").nth(1).is_some_and(|model| model.starts_with(['6', '7']))
+}
+
+/// Who names a version of FSR (`XIAOHU_NATIVE_FSR_VERSION`), or has put an FSR 4 of their own in the place of AMD's (F1's row `fsr4_int8`), has that one.
+fn fsr_is_chosen(version: Option<&std::ffi::OsStr>, own: bool) -> bool {
+    own || version.is_some_and(|v| !v.is_empty())
+}
+
 /// Whether "60 fps" can be chosen on the card of this name.
-fn offers(card: &str, said: Said) -> bool {
-    row_of(card, 0).is_some() && (rig::radeon_pace(card).is_none() || matches!(said, Said::On | Said::Small))
+fn offers(card: &str) -> bool {
+    row_of(card, 0).is_some()
 }
 
 /// What is chosen, and where.
@@ -218,11 +241,15 @@ fn plan(here: &Here) -> Option<Plan> {
     if row.model.is_some() {
         say(LEAD, "1");
     }
-    if here.rays && !rays {
+    // (On a Radeon also where they are off already: else F1 could turn them on beside it, and they have stopped RX 9000 cards within a minute.)
+    if !rays && (here.rays || row.model.is_none()) {
         say(RAYS, "off");
     }
     if here.reconstruction && !goes_on {
         say(RECONSTRUCTION, "0");
+    }
+    if takes_the_older_fsr(here.card) {
+        say(OLDER_FSR, "1");
     }
 
     // How full the frame is then. (An RTX 4070 at 3440x1440 with Performance is at 1.06 and reckoned at 58 to 61 frames a second.)
@@ -246,7 +273,7 @@ pub(super) fn find(settings: &Path) -> Option<&'static Plan> {
         let word = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
         let console = |memory| word("XIAOHU_NATIVE_CONSOLE").or_else(|| super::super::console_of(super::super::menu_value(settings, "console"), memory));
         let chosen = crate::settings::before_load(settings, |memory| console(memory).is_some_and(|which| which.trim().eq_ignore_ascii_case("series-s")));
-        let card = chosen.card.as_deref().filter(|card| offers(card, said()))?;
+        let card = chosen.card.as_deref().filter(|card| offers(card))?;
         let rests = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FPS60_RR_RESTS");
         let outside = ALL.into_iter().filter(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()) && !super::super::by_menu(name));
         let here = Here {
@@ -260,7 +287,10 @@ pub(super) fn find(settings: &Path) -> Option<&'static Plan> {
             reconstruction: chosen.reconstruction,
             rests,
             generates: chosen.generates,
-            fixed: outside.chain(as_promised(card, chosen.rays, chosen.reconstruction, rests)).collect(),
+            fixed: outside
+                .chain(as_promised(card, chosen.rays, chosen.reconstruction, rests))
+                .chain(fsr_is_chosen(std::env::var_os("XIAOHU_NATIVE_FSR_VERSION").as_deref(), chosen.own_fsr).then_some(OLDER_FSR))
+                .collect(),
         };
         let plan = plan(&here);
         tracing::info!("menu: \"60 fps\" by the card and the picture ({SWITCH}): {here:?}: {plan:?}");
@@ -271,7 +301,7 @@ pub(super) fn find(settings: &Path) -> Option<&'static Plan> {
 
 /// Whether "60 fps" can be chosen on the card of this name.
 pub(super) fn is_for(card: &str) -> bool {
-    offers(card, said())
+    offers(card)
 }
 
 /// The most of the width it lets the render scale have, in percent. None: nothing was found for this PC.
@@ -288,6 +318,12 @@ pub(super) fn says(variable: &str) -> bool {
     found().is_some_and(|plan| plan.rows.iter().any(|(of, _)| *of == variable))
 }
 
+/// Whether the player is told of what this variable gets. FSR 3.1 comes with AMD's files, which not every player has: without them, or where something else
+/// makes the pictures, nobody is promised it. `fsr`: AMD's library makes them in this run.
+fn is_told(variable: &str, fsr: bool) -> bool {
+    variable != OLDER_FSR || fsr
+}
+
 /// For the row in the menu: what it does on this PC, what one gives up for it, and whether 60 are to be had. None without the switch.
 pub(in crate::panels::f1) fn note() -> Option<String> {
     let plan = found()?;
@@ -300,14 +336,23 @@ pub(in crate::panels::f1) fn note() -> Option<String> {
         FAR => i18n::text("look.sixty.far").to_owned(),
         LEAD => i18n::text("look.sixty.lead").to_owned(),
         RAYS => i18n::text("look.sixty.rays").to_owned(),
+        OLDER_FSR => i18n::text("look.sixty.fsr").to_owned(),
         _ => i18n::text("look.sixty.reconstruction").to_owned(),
     };
-    let does = plan.rows.iter().map(one).collect::<Vec<_>>().join("; ");
-    let hope = i18n::text(match plan.hope {
-        Sixty => "look.sixty.hope_yes",
-        Near => "look.sixty.hope_near",
-        Below => "look.sixty.hope_no",
-    });
+    let fsr = crate::render::fsr::active_version().is_some();
+    let does = plan.rows.iter().filter(|(variable, _)| is_told(variable, fsr)).map(one).collect::<Vec<_>>().join("; ");
+    let hope = if rig::radeon_pace(&plan.card).is_some() {
+        // (Nobody has measured it on one, so it is said more carefully there, and that it is a beta.)
+        let reach = if plan.hope == Below { "look.sixty.radeon_below" } else { "look.sixty.radeon_near" };
+        format!("{} {}", i18n::text(reach), i18n::text("look.sixty.radeon"))
+    } else {
+        i18n::text(match plan.hope {
+            Sixty => "look.sixty.hope_yes",
+            Near => "look.sixty.hope_near",
+            Below => "look.sixty.hope_no",
+        })
+        .to_owned()
+    };
     let (w, h) = plan.picture;
     let note = i18n::format("look.sixty.note", &[&plan.card, &format!("{w}x{h}"), &does, &hope]);
     // (What the player can do about it: it was chosen, and goes on.)
@@ -336,7 +381,8 @@ mod tests {
         let (q, b, p) = ("quality", "balanced", "performance");
         // The card, its GB, the model, whether rays go, and for each size how it is drawn and what comes of it.
         type Line = (&'static str, u64, Option<&'static str>, bool, [(&'static str, Hope); 4]);
-        let table: [Line; 14] = [
+        // (The launcher's test reads these lines, as they are written here: `scripts/tests/launcher-native.ps1`.)
+        let table: [Line; 21] = [
             ("NVIDIA GeForce RTX 4070", 12, Some("k"), false, [(q, Sixty), (b, Sixty), (p, Near), (p, Below)]),
             ("NVIDIA GeForce RTX 5070 Ti", 16, Some("k"), false, [(q, Sixty), (b, Sixty), (p, Near), (p, Below)]),
             ("NVIDIA GeForce RTX 5080", 16, Some("k"), false, [(q, Sixty), (b, Sixty), (b, Sixty), (b, Near)]),
@@ -348,9 +394,16 @@ mod tests {
             ("NVIDIA GeForce RTX 3070", 8, Some("k"), true, [(b, Near), (p, Below), (p, Below), (p, Below)]),
             ("NVIDIA GeForce RTX 2080 Ti", 11, Some("e"), true, [(b, Near), (p, Below), (p, Below), (p, Below)]),
             ("NVIDIA GeForce RTX 2060", 6, Some("e"), true, [(b, Below), (p, Below), (p, Below), (p, Below)]),
-            ("AMD Radeon RX 9070 XT", 16, None, false, [(q, Near), (b, Near), (p, Near), (p, Below)]),
-            ("AMD Radeon RX 6950 XT", 16, None, true, [(q, Near), (p, Near), (p, Below), (p, Below)]),
+            ("AMD Radeon RX 9070 XT", 16, None, true, [(q, Near), (b, Near), (p, Near), (p, Below)]),
+            ("AMD Radeon RX 9070", 16, None, true, [(q, Near), (b, Near), (p, Below), (p, Below)]),
+            ("AMD Radeon RX 7900 XTX", 24, None, true, [(q, Near), (b, Near), (p, Below), (p, Below)]),
+            ("AMD Radeon RX 7900 GRE", 16, None, true, [(b, Near), (p, Below), (p, Below), (p, Below)]),
+            ("AMD Radeon RX 7800 XT", 16, None, true, [(b, Near), (p, Below), (p, Below), (p, Below)]),
+            ("AMD Radeon RX 6950 XT", 16, None, true, [(b, Near), (p, Below), (p, Below), (p, Below)]),
+            ("AMD Radeon RX 9060 XT", 16, None, true, [(b, Below), (p, Below), (p, Below), (p, Below)]),
+            ("AMD Radeon RX 6700 XT", 12, None, true, [(b, Below), (p, Below), (p, Below), (p, Below)]),
             ("AMD Radeon RX 7600", 8, None, true, [(b, Below), (p, Below), (p, Below), (p, Below)]),
+            ("AMD Radeon RX 7900M", 16, None, true, [(b, Below), (p, Below), (p, Below), (p, Below)]),
         ];
         for (card, gb, model, no_rays, of) in table {
             for (size, (drawn, hope)) in SIZES.into_iter().zip(of) {
@@ -365,12 +418,32 @@ mod tests {
             }
         }
         for card in ["NVIDIA GeForce GTX 1660 Ti", "NVIDIA GeForce GTX 1080", "AMD Radeon RX 5700 XT", "AMD Radeon(TM) Graphics", "Intel(R) Arc(TM) B580 Graphics", ""] {
-            assert!(plan(&here(card, 8, SIZES[0])).is_none() && !offers(card, Said::On), "{card}");
+            assert!(plan(&here(card, 8, SIZES[0])).is_none() && !offers(card), "{card}");
         }
-        // By itself for every RTX, and for a Radeon only where it is asked for.
-        for (card, by_itself) in [("NVIDIA GeForce RTX 5060", true), ("NVIDIA GeForce RTX 4070", true), ("NVIDIA GeForce RTX 3060", true), ("NVIDIA GeForce RTX 2070 SUPER", true), ("AMD Radeon RX 9070 XT", false), ("AMD Radeon RX 6600", false)] {
-            assert_eq!([Said::ByItself, Said::On, Said::Small].map(|said| offers(card, said)), [by_itself, true, true], "{card}");
+        for card in ["NVIDIA GeForce RTX 5060", "NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 2070 SUPER", "AMD Radeon RX 9070 XT", "AMD Radeon RX 7600M XT", "AMD Radeon RX 6600"] {
+            assert!(offers(card), "{card}");
         }
+
+        // A Radeon draws without rays, and it is said where they are off already too, so F1 cannot turn them on beside it. Who says them outside has them.
+        for card in ["AMD Radeon RX 9070 XT", "AMD Radeon RX 9060 XT", "AMD Radeon RX 7800 XT", "AMD Radeon RX 6950 XT"] {
+            for rays in [true, false] {
+                assert_eq!(value(&plan(&Here { rays, ..here(card, 16, SIZES[0]) }).unwrap(), RAYS), Some("off"), "{card}, rays {rays}");
+            }
+            let outside = plan(&Here { fixed: vec![RAYS], ..here(card, 16, SIZES[0]) }).unwrap();
+            assert_eq!((value(&outside, RAYS), outside.hope), (None, Below), "{card}");
+        }
+        assert_eq!(value(&plan(&Here { rays: false, ..here("NVIDIA GeForce RTX 3070", 8, SIZES[0]) }).unwrap(), RAYS), None);
+        // FSR 3.1 on an RX 6000 and 7000 alone, and not where somebody has named a version.
+        for (card, older) in [("AMD Radeon RX 6600", Some("1")), ("AMD Radeon RX 7600M XT", Some("1")), ("AMD Radeon RX 9060 XT", None), ("AMD Radeon RX 9070 XT", None), ("NVIDIA GeForce RTX 4070", None)] {
+            assert_eq!(value(&plan(&here(card, 16, SIZES[0])).unwrap(), OLDER_FSR), older, "{card}");
+            assert_eq!(value(&plan(&Here { fixed: vec![OLDER_FSR], ..here(card, 16, SIZES[0]) }).unwrap(), OLDER_FSR), None, "{card}");
+        }
+        // Told only where AMD's library is there and makes the pictures; all the rest always.
+        assert_eq!([true, false].map(|fsr| is_told(OLDER_FSR, fsr)), [true, false]);
+        assert!(ALL.into_iter().filter(|name| *name != OLDER_FSR).all(|name| is_told(name, false)));
+
+        let said = |version: &'static str| Some(std::ffi::OsStr::new(version));
+        assert_eq!([(None, false), (said(""), false), (said("4"), false), (said("auto"), false), (None, true)].map(|(version, own)| fsr_is_chosen(version, own)), [false, false, true, true, true]);
 
         // An RTX 40 or 50 of more than 8 GB at 2560x1440 gets what it gets without the switch, whatever is chosen.
         for card in ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 5060 Ti", "NVIDIA GeForce RTX 4080 Laptop GPU"] {
@@ -427,7 +500,7 @@ mod tests {
             }
         }
         assert_eq!(plan(&Here { generates: true, ..here("NVIDIA GeForce RTX 4070", 12, SIZES[0]) }).unwrap().hope, Near);
-        assert_eq!(plan(&Here { rays: false, ..here("AMD Radeon RX 9070 XT", 16, SIZES[0]) }).unwrap().hope, Sixty);
+        assert_eq!(plan(&Here { rays: false, ..here("NVIDIA GeForce RTX 4070", 12, SIZES[0]) }).unwrap().hope, Sixty);
 
         // It counts by itself, and says words that the settings have.
         assert_eq!([None, Some(""), Some("0"), Some("off"), Some("1"), Some(" Small ")].map(meant), [Said::ByItself, Said::ByItself, Said::Off, Said::Off, Said::On, Said::Small]);
@@ -435,7 +508,7 @@ mod tests {
             let setting = xiaohu_native_game::settings::SETTINGS.iter().find(|s| s.env == Some(variable)).unwrap();
             assert_eq!(setting.choices.iter().find(|c| c.text == word).map(|c| c.value), Some(number), "{variable}");
         }
-        let texts = ["note", "model", "size", "far", "lead", "rays", "reconstruction", "reconstruction_costs", "hope_yes", "hope_near", "hope_no"].map(|end| format!("look.sixty.{end}"));
+        let texts = ["note", "model", "size", "far", "lead", "rays", "reconstruction", "reconstruction_costs", "hope_yes", "hope_near", "hope_no", "radeon", "radeon_near", "radeon_below", "left_out", "fsr"].map(|end| format!("look.sixty.{end}"));
         for key in texts.iter().map(String::as_str).chain(["look.start.fps60_clever.about", "advice.fps60.card_clever"]) {
             assert!(i18n::lookup(key).is_some(), "{key}");
         }

@@ -1,7 +1,7 @@
 mod loading;
 mod sound;
 
-use super::{periods, step};
+use super::{periods, step, whole};
 use crate::engine::fast_sim::Plan;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -27,7 +27,7 @@ impl Turn {
     }
 
     unsafe fn due(&self) -> bool {
-        unsafe { self.advance(at(FRAME), at::<u32>(BLACKED) != 0, step()) }
+        unsafe { self.advance(at(FRAME), at::<u32>(BLACKED) != 0 || whole::now(), step()) }
     }
 
     fn advance(&self, frame: u32, blacked: bool, step: f32) -> bool {

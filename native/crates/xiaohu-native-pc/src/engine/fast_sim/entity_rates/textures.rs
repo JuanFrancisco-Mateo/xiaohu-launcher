@@ -1,4 +1,4 @@
-use super::{SECTOR, TITLE, Title, call, read, same};
+use super::{SECTOR, TITLE, Title, call, read, same, whole};
 use crate::engine::fast_sim::Plan;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -80,11 +80,12 @@ unsafe extern "win64" fn ask(item: *mut u8, view: *const u8) -> bool {
     let title = TITLE.get().unwrap();
     let real = ASK.get().unwrap();
     unsafe {
-        if !settles(item) {
+        if whole::now() || whole::fast_move() || !settles(item) {
             return real(item, view);
         }
         let frame = ((title.base + FRAME) as *const u32).read_volatile();
-        let key = (read::<u64>(item, 0x70) ^ (view.addr() as u64).rotate_right(20))
+        let cuts = u64::from(whole::cuts()).rotate_left(17);
+        let key = (read::<u64>(item, 0x70) ^ (view.addr() as u64).rotate_right(20) ^ cuts)
             .wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let slot = &ANSWERS[(key >> 49) as usize];
         let tag = key >> 25 & 0xff_ffff;

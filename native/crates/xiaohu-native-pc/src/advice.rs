@@ -80,6 +80,10 @@ pub(crate) fn begins() {
     if let Some((head, text)) = crate::safe_start::notice() {
         crate::panels::notice(head, text);
     }
+    if crate::engine::threads_async::left_out() {
+        use xiaohu_native_core::i18n::text;
+        crate::panels::notice(text("look.start.second_queue.label"), text("look.start.second_queue.left_out"));
+    }
     if let Some((head, text)) = small_card(&crate::settings::held(), crate::render::card_memory(), crate::settings::output()) {
         crate::panels::notice(head, text);
     }

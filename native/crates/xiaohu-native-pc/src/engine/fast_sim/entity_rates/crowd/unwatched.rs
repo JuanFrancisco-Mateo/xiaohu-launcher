@@ -1,10 +1,12 @@
 use super::{DUE, FORCED, FRAME, HIDDEN, PED, RATES, TITLE, VIEWS, last_seen};
-use super::{player, rate_of, read, same};
+use super::{FIGHT_UNSEEN, distance_squared, fighting, player, rate_of, read, same, whole};
 use crate::engine::fast_sim::{Call, Plan};
 use std::sync::OnceLock;
 
 const AFTER_PHYSICS: u8 = 0x4;
 const GROUPS: usize = 0xab7_ef10;
+/// Matches `asleep::NEAR`: nobody within this distance behind the camera loses physics/camera posing.
+const NEAR: f32 = 25.0;
 
 type AfterPhysics = unsafe extern "win64" fn(*const u8, usize, usize, usize) -> u64;
 type AfterCamera = unsafe extern "win64" fn(*mut u8, f32, usize) -> u64;
@@ -34,18 +36,32 @@ fn may_skip(frame: u32, last: Option<u32>, in_group: impl FnOnce() -> bool) -> b
     last.is_some_and(|last| frame.wrapping_sub(last) > HIDDEN) && !in_group()
 }
 
+fn too_close(apart: f32, fights: impl FnOnce() -> bool) -> bool {
+    apart <= NEAR * NEAR || apart <= FIGHT_UNSEEN * FIGHT_UNSEEN && fights()
+}
+
 unsafe fn unwatched(director: *const u8, rate: *const u8, frame: u32) -> bool {
+    if whole::now() {
+        return false;
+    }
     unsafe {
+        let rates = RATES.get().unwrap();
         let entity: *const u8 = read(director, 0);
-        !rate.is_null()
-            && read::<u8>(entity, 0x30) == PED
-            && entity != player(RATES.get().unwrap())
-            && read::<u8>(rate, 0xe8) & VIEWS == 0
-            && read::<u8>(rate, 0x119) & FORCED == 0
-            && {
-                let id = read(entity, 0x9c);
-                may_skip(frame, last_seen(id), || grouped(id))
-            }
+        let me = player(rates);
+        if rate.is_null()
+            || entity.is_null()
+            || read::<u8>(entity, 0x30) != PED
+            || entity == me
+            || read::<u8>(rate, 0xe8) & VIEWS != 0
+            || read::<u8>(rate, 0x119) & FORCED != 0
+        {
+            return false;
+        }
+        // (What costs least is asked first: this comes by for everybody, and most have been seen lately.)
+        let id = read(entity, 0x9c);
+        may_skip(frame, last_seen(id), || {
+            !me.is_null() && too_close(distance_squared(entity, me), || fighting(rates, entity) == Some(true)) || grouped(id)
+        })
     }
 }
 
@@ -153,5 +169,11 @@ mod tests {
             assert!(!shared([4u32, 1].as_ptr().cast()));
             assert!(shared([4u32, 2].as_ptr().cast()));
         }
+    }
+
+    #[test]
+    fn nearby_and_fighting_peds_behind_camera_are_not_skipped() {
+        assert!(too_close(25.0 * 25.0, || false) && !too_close(25.1 * 25.1, || false));
+        assert!(too_close(50.0 * 50.0, || true) && !too_close(50.1 * 50.1, || true));
     }
 }

@@ -118,7 +118,10 @@ impl Ready {
     fn new(folder: &Path, program: &Path, head: &[u8], files: &[PathBuf]) -> Ready {
         let program = compiled::name(NAMELESS, program.to_string_lossy().to_lowercase().as_bytes());
         // (With a switch the other way other pipelines are wanted. Nothing with a card that has none of them.)
-        let forms = super::nvidia::key();
+        let mut forms = super::nvidia::key();
+        if super::renewed::sun_is_fast() {
+            forms.extend_from_slice(b", the fast sun");
+        }
         let first = if forms.is_empty() { compiled::name(NAMELESS, head) } else { compiled::name(compiled::name(NAMELESS, head), &forms) };
         let first = compiled::name(first, &usual::key().to_le_bytes());
         let of = files.iter().fold(first, |of, file| {

@@ -31,8 +31,10 @@ const OPTIONS: &[&str] = &[
 
 /// The rows of `extra::STARTS` that a profile holds. The console is with them.
 const ROWS: &[&str] = &[
-    "picture_preset", "fps60", "optimised", "reflex_own_lead", "second_queue",
+    "picture_preset", "fps60", "optimised", "reflex_own_lead", "second_queue", "sharp_at_speed", "far_detail",
+    "shorter_waits",
     "aspect_ratio", "ultrawide", "ultrawide_scale", "supersampling", "stretch", "pause_bars", "cutscene_bars",
+    "faster_rays",
     "dlss_preset", "sharpener", "mip_bias", "aniso", "hdr", "hdr_paper_white", "hdr_max_nits", "tearing", "pace",
     "ray_tracing", "rt_faster", "ray_reconstruction", "rr_preset", "rr_raw", "water_filter", "hw_rt_host", "hw_rt_positions", "hw_rt_compact", "distant_rt_shadows",
     "vignette", "aim_vignette", "darkening_strength", "screen_gradient", "screen_overlay", "lens_flare", "depth_of_field", "heat_haze", "fog_filter", "weather",

@@ -182,10 +182,13 @@ pub(super) fn cost_about() -> String {
     format!("{calls} {} {}", fmt("look.mods.cost.loading", &[&ms(loading, 0)]), tr("look.mods.cost.not_all"))
 }
 
-/// What stands under the description of Compare: the last result.
+/// What stands under the description of Compare: the last result, and that our own pictures do not show what a mod draws as the picture is shown. (They are
+/// copied before that. Whoever compares by screenshots would look for a difference that is not in them.)
 pub(super) fn compare_notes() -> Vec<String> {
     let kept = COMPARED.lock().unwrap_or_else(PoisonError::into_inner);
-    kept.iter().map(|kept| fmt("mods.compare.last", &[&kept.date, &kept.names, &kept.says()])).collect()
+    let last = kept.iter().map(|kept| fmt("mods.compare.last", &[&kept.date, &kept.names, &kept.says()]));
+    let hook = crate::render::present_hook::module_name();
+    last.chain(hook.map(|module| fmt("look.mods.compare.pictures", &[&module]))).collect()
 }
 
 #[cfg(test)]

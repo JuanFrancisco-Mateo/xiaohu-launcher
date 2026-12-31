@@ -243,7 +243,8 @@ pub(super) fn retire(why: impl Into<String>) {
     }
     let why = why.into();
     tracing::warn!("Streamline: left alone until the next start, Xiaohu Native's own frame generation goes on: {why}");
-    off();
+    // (Nobody has waited for the card here. What goes later goes when `screen.rs` has, before the buffers do: [`gives_back`].)
+    goes_off(leaves_later());
     // (While it is still asked: the driver goes on with Reflex by itself.)
     reflex_set(abi::REFLEX_OFF);
     PHASE.store(RETIRED, Release);
@@ -939,6 +940,10 @@ struct State {
     /// So many presents it has been off and unwanted with that memory, and what the queue was given before the first of them.
     rests: u32,
     behind: u64,
+    /// It went off for want of memory: what it has goes by [`State::rested`], also without `XIAOHU_NATIVE_SLFG_DELAYED_RELEASE` ([`goes_later`]).
+    later: bool,
+    /// And it is of the size before, or of an upscaler that is gone: it goes also where pictures are wanted again meanwhile.
+    old: bool,
     /// The frame before, if it was generated from.
     earlier: Option<(View, Sizes)>,
     /// The last frame that was tagged.
@@ -971,6 +976,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     retained: false,
     rests: 0,
     behind: 0,
+    later: false,
+    old: false,
     earlier: None,
     had: Had { plain: false, field: None, bars: false },
     kept: Vec::new(),
@@ -1103,8 +1110,9 @@ pub(super) fn before_present(shows: &Shows) {
     };
     s.silent.behind = None;
     let waited = s.calm.waits();
-    if !at_once() && !s.calm.stands(Instant::now()) {
-        if !waited {
+    // (What it has for the old size goes first, however long the card is at it: switched on before that, it would keep it beside the new.)
+    if s.old || !at_once() && !s.calm.stands(Instant::now()) {
+        if !waited && !s.old {
             tracing::info!("Streamline: the world is there; its first pictures come when that has stood for {} s without long frames", CALM.as_secs());
         }
         return;
@@ -1184,14 +1192,18 @@ impl State {
     }
 
     /// The engine makes its pictures anew: it goes off with all it has for the old ones, and comes when the world has been calm for a while, as at
-    /// the start. (What was tagged for the last presents stays kept: they may still be at it.)
+    /// the start. (What was tagged for the last presents stays kept: they may still be at it.) On a full card what it has goes later here, too: whoever is told
+    /// that the card is full makes the picture smaller.
     fn begin_anew(&mut self, f: &Functions, size: [u32; 2]) {
-        if self.on || self.retained {
-            let code = self.set(f, 0, false, size);
+        self.looks_at_memory(0);
+        let later = self.later;
+        if self.on || self.retained && !later {
+            let code = self.set(f, 0, later, size);
             tracing::info!("Streamline: frame generation off, the engine makes its pictures anew ({})", abi::result_name(code));
         }
-        (self.on, self.generated, self.retained, self.earlier) = (false, 0, false, None);
-        super::guard::set_fg_live(false);
+        (self.on, self.generated, self.retained, self.old, self.earlier) = (false, 0, later, later, None);
+        super::guard::set_fg_live(later);
+        super::driver_threads::quiet(true);
         self.calm = Calm::default();
         // (While it waits for that it shows none, and nothing is wrong with it.)
         self.silent.none = None;
@@ -1226,7 +1238,8 @@ impl State {
         }
         self.asked = count;
         let count = count.min(self.most.number);
-        let delayed = delayed_release();
+        self.looks_at_memory(count);
+        let delayed = delayed_release() || self.later;
         let retain = delayed || generate::asked_of_streamline() > 0;
         let lets_go = !delayed && count == 0 && !retain && self.retained;
         if count == self.generated && !lets_go {
@@ -1253,15 +1266,28 @@ impl State {
         (self.on, self.generated) = (made > 0, made);
         self.retained |= made > 0;
         super::guard::set_fg_live(self.on || self.retained);
+        super::driver_threads::quiet(!self.on);
         Ok(())
     }
 
+    /// `count` pictures are to be made to a frame: whether what it has goes later ([`goes_later`]).
+    fn looks_at_memory(&mut self, count: u32) {
+        let later = goes_later(self.later, count, self.retained, generate::lacks_memory());
+        if later && !self.later {
+            // (Counted from here on.)
+            self.rests = 0;
+        }
+        self.later = later;
+        self.old &= later;
+    }
+
     /// At every present: nobody wants its pictures, so its memory goes, [`RESTS`] presents after it went off and once the card is through with what came
-    /// before. (Off and rid of its memory in one call, the card can be lost under its last pictures.) Nobody waits here, and wanted again it keeps it.
+    /// before. (Off and rid of its memory in one call, the card can be lost under its last pictures.) Nobody waits here, and wanted again it keeps it,
+    /// unless that is `old`.
     /// `sent`, `done`: the last number our queue was given, and the one the card has come to.
     fn rested(&mut self, f: &Functions, wanted: bool, [sent, done]: [u64; 2]) {
-        if self.on || wanted || !self.retained {
-            self.rests = 0;
+        if self.on || wanted && !self.old || !self.retained {
+            (self.rests, self.later, self.old) = (0, false, false);
             return;
         }
         if self.rests == 0 {
@@ -1282,7 +1308,7 @@ impl State {
         // (Asked once, whatever it says.)
         let code = self.set(f, 0, false, [0; 2]);
         tracing::info!("Streamline: frame generation gives its memory back ({})", abi::result_name(code));
-        (self.retained, self.rests) = (false, 0);
+        (self.retained, self.rests, self.later, self.old) = (false, 0, false, false);
         self.kept.clear();
         super::guard::set_fg_live(false);
     }
@@ -1294,6 +1320,7 @@ impl State {
                 tracing::info!("Streamline: frame generation off, the window's buffers change ({})", abi::result_name(code));
             }
             (self.on, self.generated, self.rests, self.earlier) = (false, 0, 0, None);
+            super::driver_threads::quiet(true);
             if !self.retained {
                 self.kept.clear();
                 super::guard::set_fg_live(false);
@@ -1304,14 +1331,21 @@ impl State {
             let code = self.set(f, 0, false, [0; 2]);
             tracing::info!("Streamline: frame generation off, the window's buffers change ({})", abi::result_name(code));
         }
-        (self.on, self.generated, self.retained, self.rests, self.earlier) = (false, 0, false, 0, None);
+        (self.on, self.generated, self.retained, self.rests, self.later, self.old, self.earlier) = (false, 0, false, 0, false, false, None);
         self.kept.clear();
         super::guard::set_fg_live(false);
+        super::driver_threads::quiet(true);
     }
 }
 
 /// Nobody wants its pictures any more: it stays off for so many presents before its memory goes.
 const RESTS: u32 = 8;
+
+/// Whether what it has (`retained`) goes later by itself: where none are made (`count`) because the card `lacks` memory, and until that is done (`was`). The
+/// frames before are under way then, on a full card, and nobody has waited for them.
+fn goes_later(was: bool, count: u32, retained: bool, lacks: bool) -> bool {
+    count == 0 && retained && (was || lacks)
+}
 
 /// `XIAOHU_NATIVE_SLFG_DELAYED_RELEASE=1` (off by default): turning DLSS frame generation off or changing window buffers keeps Streamline's memory
 /// until [`RESTS`] presents later once the GPU fence passes, or full swap-chain teardown after settle.
@@ -1411,16 +1445,32 @@ pub(super) fn after_present() -> u32 {
     state.fewer.came(told, said.num_frames_actually_presented)
 }
 
-/// The window's buffers are about to be made anew or to go.
+/// The window's buffers are about to be made anew or to go. (The card is through with every present.)
 pub(super) fn off() {
+    goes_off(delayed_release());
+}
+
+fn goes_off(delayed: bool) {
     if let Some(f) = FUNCTIONS.get().filter(|_| live()) {
-        held(&STATE).goes_off(f, delayed_release());
+        held(&STATE).goes_off(f, delayed);
     }
 }
 
-/// [`State::rested`], at every present through Streamline while deferred release is enabled.
+/// Whether its memory goes later: always by the switch, else where it went off for want of memory.
+fn is_later() -> bool {
+    delayed_release() || held(&STATE).later
+}
+
+/// The same where it is left alone now, also if the card was found full since the last present.
+fn leaves_later() -> bool {
+    let mut state = held(&STATE);
+    state.looks_at_memory(0);
+    delayed_release() || state.later
+}
+
+/// [`State::rested`], at every present through Streamline while its memory [`is_later`].
 pub(super) fn rested(card: [u64; 2]) {
-    if delayed_release()
+    if is_later()
         && let Some(f) = FUNCTIONS.get()
     {
         let wanted = wants() > 0;
@@ -1430,7 +1480,7 @@ pub(super) fn rested(card: [u64; 2]) {
 
 /// Its buffers go for good after the queue has settled: release retained memory immediately.
 pub(super) fn gives_back() {
-    if delayed_release()
+    if is_later()
         && let Some(f) = FUNCTIONS.get()
     {
         held(&STATE).gives_back(f);

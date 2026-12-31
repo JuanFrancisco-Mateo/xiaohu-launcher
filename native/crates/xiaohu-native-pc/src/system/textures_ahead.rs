@@ -15,6 +15,9 @@
 //! **The world** (`--world`, only when it is asked for) is what the game's archives have: models, the map, collision, small textures. The running game has written down what it asked for,
 //! how often, and where each packed piece of it lies ([`super::asked_archives`]; if it was told to, also what the archives say of themselves, [`super::archives`]). They have room of their own behind the textures', and lie in the same store.
 //!
+//! **Packed** (`XIAOHU_NATIVE_TEXTURES_AHEAD_PACKED=1`, off by itself): each piece is packed once more ([`super::packed`]), and all of them lie in a store of their own beside the first
+//! one. There is one of the two when it is through; what lies there of the other kind stays until then, as far as the drive has room for both.
+//!
 //! What it says goes to the standard output, a JSON object a line. Any other line is for the log.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -48,7 +51,8 @@ use super::archives;
 use super::asked_archives;
 use super::files::{Block, File};
 use super::mod_textures::Pool;
-use super::prepared::{self as store, Id, Reader, Writer};
+use super::packed;
+use super::prepared::{self as store, Form, Id, Reader, Writer};
 use super::reads::{self, Packing, Read, Source};
 use super::{Patience, free_on_disk};
 
@@ -189,6 +193,29 @@ impl Open {
     }
 }
 
+/// What a piece takes in a store of this kind: [`store::takes`], or where it lies packed as much as it has there, and a guess until it is there. (`stored`: how many bytes one has that is.)
+struct Takes<'a, S: Fn(Id) -> Option<u32>> {
+    form: Form,
+    open: &'a [Open],
+    stored: S,
+}
+
+impl<'a, S: Fn(Id) -> Option<u32>> Takes<'a, S> {
+    fn new(form: Form, open: &'a [Open], stored: S) -> Takes<'a, S> {
+        Takes { form, open, stored }
+    }
+
+    fn of(&self, piece: &Piece) -> u64 {
+        match self.form {
+            Form::Raw => store::takes(piece.bytes),
+            Form::Packed => {
+                let there = self.open[usize::from(piece.pool)].id(piece).and_then(&self.stored);
+                store::takes(there.unwrap_or_else(|| packed::guess(piece.stored, piece.bytes)))
+            }
+        }
+    }
+}
+
 // ---- The world: the game's archives ------------------------------------------------------------------------------------------------------
 
 /// How the name of an archive begins here. (No pool's does.)
@@ -230,19 +257,26 @@ fn of_pools<'a>(open: &[Open], pieces: &'a [Piece]) -> &'a [Piece] {
 fn with_archives(game: &Path, mut lists: Vec<archives::List>, asked: &HashMap<Id, u8>, open: &mut Vec<Open>, pieces: &mut Vec<Piece>) -> [usize; 2] {
     /// (More than the others can have; and what is like something that was asked for goes before the rest.)
     const ASKED: f32 = 1000.0;
+    /// (What stands in the list that comes with the program: behind all the player's game asked for, before all others.)
+    const GIVEN: f32 = 500.0;
     const LIKE_IT: f32 = 100.0;
     // (An archive that lies in another one has a list of its own, and the file is the same: they stand together.)
-    lists.sort_by(|one, other| one.name.cmp(&other.name));
+    lists.sort_by(|one, other| store::plain(&one.name).cmp(&store::plain(&other.name)));
     let (mut there, mut counts): (HashMap<String, Option<usize>>, _) = (HashMap::new(), [0, 0]);
     // (What was asked for may stand in the archive's own list as well.)
     let mut seen: HashSet<(usize, u64)> = HashSet::new();
     for list in &lists {
-        let number = *there.entry(list.name.clone()).or_insert_with(|| {
-            let (path, name) = (game.join(&list.name), format!(r"g:\{}", list.name));
+        let rel = (!list.name.contains(':') || store::is_game_rpf(&list.name)).then(|| store::plain(&list.name)).filter(|rel| !rel.is_empty());
+        let Some(rel) = rel else {
+            counts[1] += 1;
+            continue;
+        };
+        let number = *there.entry(rel.clone()).or_insert_with(|| {
+            let (path, name) = (game.join(&rel), format!(r"g:\{rel}"));
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
             // (Only what the game has from here when it plays.)
             let file = store::is_game_rpf(&name).then(|| File::open(&wide, &name).ok()).flatten()?;
-            open.push(Open { file: Box::leak(Box::new(file)), path, name: format!("{ARCHIVE}{}", list.name), things: Vec::new() });
+            open.push(Open { file: Box::leak(Box::new(file)), path, name: format!("{ARCHIVE}{rel}"), things: Vec::new() });
             Some(open.len() - 1)
         });
         let number = number.filter(|&number| (open[number].file.bytes, open[number].file.time) == (list.bytes, list.time));
@@ -273,7 +307,7 @@ fn with_archives(game: &Path, mut lists: Vec<archives::List>, asked: &HashMap<Id
             let kind = &mut kinds[usize::from(thing.kind)];
             *kind = [kind[0] + 1, kind[1] + u32::from(often != 0)];
         }
-        let seldom = if SELDOM.0.iter().any(|word| list.name.contains(word)) { SELDOM.1 } else { 1.0 };
+        let seldom = if SELDOM.0.iter().any(|word| rel.contains(word)) { SELDOM.1 } else { 1.0 };
         for (thing, &often) in list.things.iter().zip(&often) {
             if !seen.insert((number, thing.place)) {
                 continue;
@@ -292,7 +326,13 @@ fn with_archives(game: &Path, mut lists: Vec<archives::List>, asked: &HashMap<Id
                 pieces.truncate(before);
             }
             let [all, some] = kinds[usize::from(thing.kind)];
-            let worth = if often != 0 { ASKED + f32::from(often) } else { some as f32 / all as f32 * LIKE_IT + of_kind(thing.kind) * seldom };
+            let worth = if often != 0 {
+                ASKED + f32::from(often)
+            } else if thing.given != 0 {
+                GIVEN + f32::from(thing.given)
+            } else {
+                some as f32 / all as f32 * LIKE_IT + of_kind(thing.kind) * seldom
+            };
             archive.things.push(Whole { bytes, worth });
         }
     }
@@ -300,8 +340,8 @@ fn with_archives(game: &Path, mut lists: Vec<archives::List>, asked: &HashMap<Id
 }
 
 /// Of those of the archives the best things for which there is room, the best first and among equals the smaller one; and how many bytes they take. A thing goes whole or not at all, its
-/// pieces as they lie.
-fn best_of_the_world(open: &[Open], pieces: &[Piece], room: u64) -> (Vec<Piece>, u64) {
+/// pieces as they lie. (`takes`: how many one piece takes.)
+fn best_of_the_world_by(open: &[Open], pieces: &[Piece], room: u64, takes: impl Fn(&Piece) -> u64) -> (Vec<Piece>, u64) {
     let (mut all, mut sum) = (Vec::new(), 0);
     if room == 0 {
         return (all, sum);
@@ -317,7 +357,7 @@ fn best_of_the_world(open: &[Open], pieces: &[Piece], room: u64) -> (Vec<Piece>,
     things.sort_unstable_by(|one, other| other.0.total_cmp(&one.0).then(one.1.cmp(&other.1)).then(one.2.cmp(&other.2)));
     for (_, _, first) in things {
         let Some(thing) = pieces[first as usize..].chunk_by(same).next() else { continue };
-        let takes: u64 = thing.iter().map(|piece| store::takes(piece.bytes)).sum();
+        let takes: u64 = thing.iter().map(&takes).sum();
         if sum + takes <= room {
             all.extend_from_slice(thing);
             sum += takes;
@@ -325,6 +365,13 @@ fn best_of_the_world(open: &[Open], pieces: &[Piece], room: u64) -> (Vec<Piece>,
     }
     (all, sum)
 }
+
+/// The same where nothing is packed.
+#[cfg(test)]
+fn best_of_the_world(open: &[Open], pieces: &[Piece], room: u64) -> (Vec<Piece>, u64) {
+    best_of_the_world_by(open, pieces, room, |piece| store::takes(piece.bytes))
+}
+
 /// The files of the pools below a folder.
 fn find(folder: &Path, all: &mut Vec<PathBuf>) -> io::Result<()> {
     for item in std::fs::read_dir(folder)? {
@@ -412,11 +459,12 @@ fn as_they_lie(pieces: &mut [Piece]) {
 }
 
 /// The best of these that are not there yet, as far as `room` goes, a step of the best at a time and each step in the order of the game's files; and how many bytes they take.
-fn chosen(pieces: &[Piece], is_there: impl Fn(&Piece) -> bool, room: u64) -> (Vec<Piece>, u64) {
+/// (`takes`: how many one piece takes.)
+fn chosen_by(pieces: &[Piece], is_there: impl Fn(&Piece) -> bool, room: u64, takes: impl Fn(&Piece) -> u64) -> (Vec<Piece>, u64) {
     let (mut all, mut from, mut sum, mut step) = (Vec::new(), 0, 0, 0);
     let in_order = |step: &mut [Piece]| step.sort_unstable_by_key(|piece: &Piece| (piece.pool, piece.at));
     for piece in pieces {
-        let takes = store::takes(piece.bytes);
+        let takes = takes(piece);
         // (One that is too large for what is left leaves its place to the next that is not.)
         if sum + takes > room || is_there(piece) {
             continue;
@@ -431,6 +479,12 @@ fn chosen(pieces: &[Piece], is_there: impl Fn(&Piece) -> bool, room: u64) -> (Ve
     }
     in_order(&mut all[from..]);
     (all, sum)
+}
+
+/// The same where nothing is packed.
+#[cfg(test)]
+fn chosen(pieces: &[Piece], is_there: impl Fn(&Piece) -> bool, room: u64) -> (Vec<Piece>, u64) {
+    chosen_by(pieces, is_there, room, |piece| store::takes(piece.bytes))
 }
 
 /// What one thread does at a time: neighbours of one pool.
@@ -607,6 +661,18 @@ fn slower(open: &[Open], pieces: &[Piece], tables: &Tables) -> f32 {
 type Done = Vec<Result<(Vec<u8>, u32), String>>;
 type RunResult = Result<Done, Option<String>>;
 
+/// The same pieces as they are to lie there packed. The sum of each stays the one over what comes of it.
+fn packs(packer: &mut packed::Packer, done: Done, stop: &AtomicBool) -> RunResult {
+    let mut all = Vec::with_capacity(done.len());
+    for one in done {
+        if stop.load(Relaxed) {
+            return Err(None);
+        }
+        all.push(one.and_then(|(bytes, sum)| Ok((packer.pack(&bytes).ok_or("there is nothing in it")?, sum))));
+    }
+    Ok(all)
+}
+
 /// What is unpacked and not laid in yet, by the numbers of the runs; and how many runs are laid in.
 #[derive(Default)]
 struct There {
@@ -621,6 +687,8 @@ struct Line<'a> {
     next: AtomicUsize,
     /// No thread is further ahead of what is laid in than so many runs: else all of it would lie in memory while the drive writes.
     ahead: usize,
+    /// They pack each piece again.
+    packs: bool,
     there: Mutex<There>,
     wakes: Condvar,
     stop: AtomicBool,
@@ -634,6 +702,7 @@ impl Line<'_> {
     /// What each thread does that unpacks.
     fn unpacks(&self, tables: &Tables) {
         let mut unpacker = Unpacker::new(tables);
+        let mut packer = self.packs.then(packed::Packer::default);
         loop {
             let n = self.next.fetch_add(1, Relaxed);
             let Some(run) = self.runs.get(n).map(|run| &self.pieces[run.clone()]) else { return };
@@ -650,8 +719,16 @@ impl Line<'_> {
             }
             let file = self.open[usize::from(run[0].pool)].file;
             // (Whoever lays in waits for each run without an end. One that fails in a way nobody thought of counts as one that cannot be unpacked.)
-            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unpacker.run(file, run, &self.stop))).unwrap_or_else(|_| {
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let done = unpacker.run(file, run, &self.stop)?;
+                match &mut packer {
+                    Some(packer) => packs(packer, done, &self.stop),
+                    None => Ok(done),
+                }
+            }));
+            let done = done.unwrap_or_else(|_| {
                 unpacker = Unpacker::new(tables);
+                packer = self.packs.then(packed::Packer::default);
                 Ok(run.iter().map(|_| Err("unpacking it failed".to_owned())).collect())
             });
             lock(&self.there).done.insert(n, done);
@@ -886,10 +963,17 @@ fn runs_now(program: &Path) -> bool {
     }
 }
 
-/// Whether the drive of a folder is one that turns. Nothing: it does not say.
-fn turns(folder: &Path) -> Option<bool> {
-    /// (IOCTL_STORAGE_QUERY_PROPERTY, and of the properties the one that says whether looking for a place takes time.)
+/// Whether a `STORAGE_DEVICE_DESCRIPTOR` says the drive sits on USB (`BusTypeUsb = 7`) or uses removable media.
+fn is_usb_or_removable(desc: &[u8]) -> bool {
+    const BUS_USB: u32 = 7;
+    desc.len() >= 32 && (desc[10] != 0 || u32::from_le_bytes([desc[28], desc[29], desc[30], desc[31]]) == BUS_USB)
+}
+
+/// Whether the drive of a folder is one that turns. Nothing: it does not say, or it is a USB or removable drive.
+pub(super) fn turns(folder: &Path) -> Option<bool> {
+    /// (IOCTL_STORAGE_QUERY_PROPERTY: seek penalty, and the device's bus and kind.)
     const QUERY: u32 = 0x2D_1400;
+    const DEVICE: u32 = 0;
     const SEEKS: u32 = 7;
     let folder = std::path::absolute(folder).ok()?;
     let letter = folder.components().find_map(|part| match part {
@@ -901,30 +985,43 @@ fn turns(folder: &Path) -> Option<bool> {
     })?;
     let path: Vec<u16> = format!(r"\\.\{letter}:").encode_utf16().chain([0]).collect();
     let (asks, mut says, mut n) = ([SEEKS, 0, 0], [0u32; 3], 0);
-    // SAFETY: a path with its end, three words to ask with and three for the answer; the handle is ours and is closed again. It may read nothing of the drive.
-    let answered = unsafe {
+    let (dev_asks, mut desc, mut m) = ([DEVICE, 0, 0], [0u8; 512], 0);
+    // SAFETY: a path with its end, three words to ask with and room for each answer; the handle is ours and is closed again. It may read nothing of the drive.
+    let (answered, dev_answered) = unsafe {
         let drive = CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
         if drive == INVALID_HANDLE_VALUE {
             return None;
         }
         let answered = DeviceIoControl(drive, QUERY, asks.as_ptr().cast(), 12, says.as_mut_ptr().cast(), 12, &mut n, std::ptr::null_mut());
+        let dev_answered = DeviceIoControl(drive, QUERY, dev_asks.as_ptr().cast(), 12, desc.as_mut_ptr().cast(), size_of_val(&desc) as u32, &mut m, std::ptr::null_mut());
         CloseHandle(drive);
-        answered
+        (answered, dev_answered)
     };
     // (The version, the size, and one byte.)
-    (answered != 0 && n >= 9).then_some(says[2] & 0xFF != 0)
+    if answered == 0 || n < 9 {
+        return None;
+    }
+    if says[2] & 0xFF != 0 {
+        return Some(true);
+    }
+    if dev_answered != 0 && is_usb_or_removable(&desc[..(m as usize).min(desc.len())]) {
+        return None;
+    }
+    Some(false)
 }
 
 /// Behind everything else that wants the processor or memory. (Not so for the drive: Windows lets such a one stand for half a second whenever somebody else reads.)
 fn low_rank() {
     // (Somebody waits for it, so Windows is not to keep it on slow cores. `somebody_waits` asks for that only at a usual rank, and the launcher has given this one the idle rank
-    // before it began.)
+    // before it began. On a battery Windows saves power on it as on any other work behind the rest: asked once, as it begins.)
     let speed = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED, StateMask: 0 };
     let memory = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_VERY_LOW };
     // SAFETY: plain settings of this process.
     unsafe {
         SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
-        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const speed).cast(), size_of_val(&speed) as u32);
+        if super::on_battery() != Some(true) {
+            SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const speed).cast(), size_of_val(&speed) as u32);
+        }
         SetProcessInformation(GetCurrentProcess(), ProcessMemoryPriority, (&raw const memory).cast(), size_of_val(&memory) as u32);
     }
 }
@@ -960,6 +1057,8 @@ struct Job {
     choice: Option<Choice>,
     /// So many bytes of the world, too.
     world: Option<u64>,
+    /// How the pieces are to lie there. (All numbers of bytes are bytes as they lie there.)
+    form: Form,
     /// The game's folder, that of the store, and the game's program.
     game: PathBuf,
     folder: PathBuf,
@@ -1010,7 +1109,8 @@ impl Job {
             "-" => None,
             number => Process::of(number.parse().ok()?),
         };
-        Some(Job { what, choice, world, game: game.into(), folder: folder.into(), program: program.into(), waits })
+        let form = if packed::on() { Form::Packed } else { Form::Raw };
+        Some(Job { what, choice, world, form, game: game.into(), folder: folder.into(), program: program.into(), waits })
     }
 
     fn does(&self) -> Result<Option<Ends>, String> {
@@ -1036,6 +1136,11 @@ impl Job {
                 Ok(None)
             }
         }
+    }
+
+    /// Where the pieces lie, and the plan with them. (What the game was asked for, its lists of archives and the file that ends all of this are in the folder above for both kinds.)
+    fn lies(&self) -> PathBuf {
+        self.form.folder(&self.folder)
     }
 
     /// The store cannot be used.
@@ -1125,10 +1230,25 @@ impl Job {
     /// The game's files are others than the last time, as after an update of it or with one more pack. A piece is known by the file it is of: those of files that are as they
     /// were are found as before, and nobody finds the rest any more. Whether that rest may stay among the `bytes` there are: it is a tenth at the most, and the drive has room for
     /// as much again. (It lies there for good. Without an end to it a few updates would fill the drive, and all the parts there may be.)
+    fn stays_by(&self, bytes: u64, open: &[Open], pieces: &[Piece], stored: impl Fn(Id) -> Option<u32>) -> bool {
+        let takes = Takes::new(self.form, open, &stored);
+        let is_good = |piece: &&Piece| open[usize::from(piece.pool)].id(piece).and_then(&stored).is_some();
+        let good: u64 = pieces.iter().filter(is_good).map(|piece| takes.of(piece)).sum();
+        stays_with(bytes, store::filled(&self.lies()), good, free_on_disk(&self.folder))
+    }
+
+    /// The same where only whether a piece is there counts.
+    #[cfg(test)]
     fn stays(&self, bytes: u64, open: &[Open], pieces: &[Piece], has: impl Fn(Id) -> bool) -> bool {
-        let is_good = |piece: &&Piece| open[usize::from(piece.pool)].id(piece).is_some_and(&has);
-        let good: u64 = pieces.iter().filter(is_good).map(|piece| store::takes(piece.bytes)).sum();
-        stays_with(bytes, store::filled(&self.folder), good, free_on_disk(&self.folder))
+        self.stays_by(bytes, open, pieces, |id| has(id).then_some(0))
+    }
+
+    /// How many bytes of what lies there are still good for the game as it is now, and how many are of files that are others by now. (What the game laid in itself is no part of the second.)
+    fn good_and_gone(&self, bytes: u64, open: &[Open], pieces: &[Piece], stored: impl Fn(Id) -> Option<u32>) -> [u64; 2] {
+        let takes = Takes::new(self.form, open, &stored);
+        let is_good = |piece: &&Piece| open[usize::from(piece.pool)].id(piece).and_then(&stored).is_some();
+        let good: u64 = pieces.iter().filter(is_good).map(|piece| takes.of(piece)).sum();
+        [good, bytes.saturating_sub(store::filled(&self.lies()).min(bytes)).saturating_sub(good)]
     }
 
     /// Adds what is in the game's archives, as the game has written it down (`archives.rs`), if that is wanted. So many lists are right, and so many are of files that are gone or others now.
@@ -1152,8 +1272,9 @@ impl Job {
     }
 
     /// What goes in, the best first, and how many bytes it may take in all: the textures as far as `choice` goes, and behind them the world as far as its own room does. `had`: there was a
-    /// world the last time (where there is to be none any more, its room goes with it).
-    fn best(&self, open: &[Open], pieces: &[Piece], asked: &HashMap<Id, u8>, slower: f32, choice: Choice, had: bool) -> (Vec<Piece>, u64) {
+    /// world the last time (where there is to be none any more, its room goes with it). `takes`: how many bytes one piece takes.
+    #[allow(clippy::too_many_arguments, reason = "what one choice hangs on")]
+    fn best_by(&self, open: &[Open], pieces: &[Piece], asked: &HashMap<Id, u8>, slower: f32, choice: Choice, had: bool, takes: impl Fn(&Piece) -> u64) -> (Vec<Piece>, u64) {
         /// (There are 256 parts of a GiB at the most.)
         const MOST: u64 = 250 << 30;
         /// (And each has some bytes of its own.)
@@ -1163,45 +1284,76 @@ impl Job {
         if self.world.is_none() && !had {
             return (best, choice.most());
         }
-        let (mut best, sum) = chosen(&best, |_| false, choice.most());
+        let (mut best, sum) = chosen_by(&best, |_| false, choice.most(), &takes);
         let room = self.world.unwrap_or_default().min(MOST.saturating_sub(sum));
-        let (world, bytes) = best_of_the_world(open, &pieces[textures.len()..], room);
+        let (world, bytes) = best_of_the_world_by(open, &pieces[textures.len()..], room, &takes);
         best.extend(world);
         (best, sum + bytes + OWN)
     }
 
+    /// The same where nothing is packed.
+    #[cfg(test)]
+    fn best(&self, open: &[Open], pieces: &[Piece], asked: &HashMap<Id, u8>, slower: f32, choice: Choice, had: bool) -> (Vec<Piece>, u64) {
+        self.best_by(open, pieces, asked, slower, choice, had, |piece| store::takes(piece.bytes))
+    }
+
+    /// How many bytes lie there of the other kind.
+    fn beside(&self) -> u64 {
+        let other = self.form.other();
+        store::state_of(&other.folder(&self.folder), other).bytes
+    }
+
     /// What there is, and with a choice how much that would be.
-    fn state(&self) -> Result<String, String> {        let (there, note, (files, pools)) = (store::state(&self.folder), Note::read(&self.folder), self.files()?);
+    fn state(&self) -> Result<String, String> {
+        let beside = self.beside();
+        // (Who names no choice wants to know whether there is something for the game. That takes both kinds, so either of them will do.)
+        if self.choice.is_none() && self.form == Form::Packed && beside != 0 && store::state_of(&self.lies(), self.form).pieces == 0 {
+            return self.state_with(Form::Raw, 0);
+        }
+        self.state_with(self.form, beside)
+    }
+
+    /// The same of one kind. `others`: so many bytes lie there of the other one, and go when this one is through.
+    fn state_with(&self, form: Form, others: u64) -> Result<String, String> {
+        let lies_in = form.folder(&self.folder);
+        let (there, note, (files, pools)) = (store::state_of(&lies_in, form), Note::read(&lies_in), self.files()?);
         let pools_changed = there.pieces != 0 && note.as_ref().is_some_and(|note| note.pools != pools);
         let mut old = there.old;
         // (The lists of archives that are right; and how much of the world there is to be, and how much of that is missing.)
-        let (mut lists, mut world) = (0, [0, 0]);
+        let (mut lists, mut world, mut good) = (0, [0, 0], 0);
         let (planned, needs) = match self.choice {
             Some(choice) => {
-                let (mut open, mut pieces) = self.open(&files, false)?;
+                // (PLAY ends whoever asked, and that is another process than this one: nobody reads the drive beside the game's start.)
+                let Ok((mut open, mut pieces)) = self.open_until(&files, false, &mut || self.waits.as_ref().is_some_and(Process::has_ended).then_some(Ends::Asked))? else { return Err("nobody waits for the answer any more".into()) };
                 let (slower, had) = note.as_ref().map_or((1.0, false), |note| (note.slower, note.world.is_some()));
                 [lists, _] = self.adds_the_world(self.world.is_some() || had, &mut open, &mut pieces);
-                let (best, most) = self.best(&open, &pieces, &store::asked(&self.folder), slower, choice, had);
-                let (wanted, planned) = chosen(&best, |_| false, most);
-                let from = if old { None } else { Reader::open(&self.folder).ok() };
+                let from = if old { None } else { Reader::open_as(&lies_in, form).ok() };
+                let takes = Takes::new(form, &open, |id| from.as_ref()?.stored(id));
+                let (best, most) = self.best_by(&open, &pieces, &store::asked(&self.folder), slower, choice, had, |piece| takes.of(piece));
                 let is_there = |piece: &Piece| from.as_ref().is_some_and(|from| open[usize::from(piece.pool)].id(piece).is_some_and(|id| from.has(id)));
-                if pools_changed && !from.as_ref().is_some_and(|from| self.stays(there.bytes, &open, &pieces, |id| from.has(id))) {
+                let gone;
+                [good, gone] = self.good_and_gone(there.bytes, &open, &pieces, |id| from.as_ref()?.stored(id));
+                let (wanted, planned) = chosen_by(&best, |_| false, beside(most, there.bytes, gone), |piece| takes.of(piece));
+                if pools_changed && !from.as_ref().is_some_and(|from| self.stays_by(there.bytes, &open, &pieces, |id| from.stored(id))) {
                     old = true;
                 }
-                let needs = if old { planned } else { wanted.iter().filter(|piece| !is_there(*piece)).map(|piece| store::takes(piece.bytes)).sum() };
+                let needs = if old { planned } else { wanted.iter().filter(|piece| !is_there(*piece)).map(|piece| takes.of(piece)).sum() };
                 for piece in wanted.iter().filter(|piece| is_of_the_world(&open, piece)) {
-                    let takes = store::takes(piece.bytes);
+                    let takes = takes.of(piece);
                     world = [world[0] + takes, world[1] + if old || !is_there(piece) { takes } else { 0 }];
                 }
                 (planned, needs)
             }
             None => {
+                // (PLAY asks like this and waits for the answer, so no pool is opened here, whatever has changed: that would be at each start until all is prepared anew. A piece of a
+                // file that is another by now is not found, and is unpacked as ever. Whoever names a choice hears that it is old.)
                 let planned = note.as_ref().map_or(0, |note| note.planned);
                 (planned, planned.saturating_sub(if old { 0 } else { there.bytes }))
             }
         };
         // (What is of no use any more lies on the drive all the same, and goes as soon as the next one begins.)
-        let (bytes, lies, goes) = if old { (0, bytes_in(&self.folder), bytes_in(&self.folder)) } else { (there.bytes, there.bytes, 0) };
+        let (bytes, lies, goes) = if old { (0, bytes_in(&lies_in), bytes_in(&lies_in)) } else { (there.bytes, there.bytes, 0) };
+        let goes = goes + others;
         // (Archives may have changed by themselves, others may have come, and the player's game asks for more things each time: up to a tenth of the world may be missing.)
         let is_most_of_it = world[1] <= (world[0] / 10).max(LEFT_OUT);
         // (All that was chosen is there, though the last bytes of the room fitted no piece.)
@@ -1219,13 +1371,18 @@ impl Job {
         };
         // (What is ready needs something when the player's game has asked for others since: the next one makes room for those.)
         let needs = if state == "ready" && (needs <= LEFT_OUT || self.choice.is_none()) { 0 } else { needs };
+        // (How much that is packed takes is a guess before. When all is there it is known.)
+        let planned = if state == "ready" && form == Form::Packed { bytes } else { planned };
         // (Before the first one its folder may not be there: then the one above it says how much is free.)
         let there_is = self.folder.ancestors().find(|folder| folder.is_dir()).unwrap_or(&self.folder);
         let free = free_on_disk(there_is);
         let more = if self.choice == Some(Choice::Everything) { needs } else { planned.saturating_sub(bytes) };
         let own = self.world.map_or_else(String::new, |_| format!(r#","lists":{lists},"world":{},"world_needs":{}"#, world[0], world[1].min(needs)));
+        // (After an update of the game: how much of what lies there is still good. Only who names a choice has it reckoned.)
+        let update = if pools_changed && self.choice.is_some() { format!(r#","changed":true,"good":{}"#, good.min(lies)) } else { String::new() };
+        let own = if others == 0 { own } else { format!(r#"{own},"beside":{others}"#) };
         Ok(format!(
-            r#"{{"ahead":"state","state":"{state}","bytes":{lies},"pieces":{},"planned":{planned},"free":{},"needs":{needs},"fits":{},"drive":"{}","folder":{}{own}}}"#,
+            r#"{{"ahead":"state","state":"{state}","bytes":{lies},"pieces":{},"planned":{planned},"free":{},"needs":{needs},"fits":{},"drive":"{}","folder":{}{own}{update}}}"#,
             there.pieces,
             json_free(free),
             free.saturating_add(goes).saturating_sub(more) >= STAYS,
@@ -1249,7 +1406,16 @@ impl Job {
             return Err("this is a hard disk: with prepared textures on one the game would wait longer than it does now".into());
         }
         // (Hold the store before touching a stop file or old parts, so a second launcher cannot eat the first one's stop.)
-        let mut to = Writer::open(&self.folder).map_err(|why| self.no(&why))?;
+        // (The first store is held whichever kind is made: by that everybody sees that somebody is at work here.)
+        let first = Writer::open(&self.folder).map_err(|why| self.no(&why))?;
+        let lies = self.lies();
+        let (mut to, mut other) = match self.form {
+            Form::Raw => {
+                let packed = Form::Packed.folder(&self.folder);
+                (first, if packed.is_dir() { Some(Writer::open_as(&packed, Form::Packed).map_err(|why| self.no(&why))?) } else { None })
+            }
+            Form::Packed => (Writer::open_as(&lies, Form::Packed).map_err(|why| self.no(&why))?, Some(first)),
+        };
         // (One from before was for one from before.)
         let _ = Patience::of(HELD).with(|| std::fs::remove_file(self.folder.join(STOP)));
         // (Not for want of room: somebody who wants less of it than before is about to give some back.)
@@ -1257,7 +1423,7 @@ impl Job {
             return Ok(Some(ends));
         }
         let (files, pools) = self.files()?;
-        let mut before = Note::read(&self.folder);
+        let mut before = Note::read(&lies);
         let (mut open, mut pieces) = match self.open_until(&files, true, &mut || ends().filter(|&why| why != Ends::Room))? {
             Ok(both) => both,
             Err(why) => return Ok(Some(why)),
@@ -1266,7 +1432,7 @@ impl Job {
         let had = before.as_ref().is_some_and(|note| note.world.is_some());
         let [lists, changed] = self.adds_the_world(self.world.is_some() || had, &mut open, &mut pieces);
         if before.as_ref().is_some_and(|note| note.pools != pools) {
-            if self.stays(to.bytes(), &open, &pieces, |id| to.has(id)) {
+            if self.stays_by(to.bytes(), &open, &pieces, |id| to.stored(id)) {
                 say(format_args!("textures ahead: some of the game's files are new or changed: keeping what still fits and preparing the rest"));
             } else {
                 say(format_args!("textures ahead: the game's files are others than those this was prepared from: it begins anew"));
@@ -1278,18 +1444,21 @@ impl Job {
             return Ok(Some(why));
         }
         let tables = Tables::builtin().map_err(|why| format!("no packed texture can be read: {why:?}"))?;
-        let slower = before.as_ref().map_or_else(|| slower(&open, of_pools(&open, &pieces), &tables), |note| note.slower);
+        // (What the other kind was chosen by holds for this one, too.)
+        let known = before.as_ref().map(|note| note.slower).or_else(|| Some(Note::read(&self.form.other().folder(&self.folder))?.slower));
+        let slower = known.unwrap_or_else(|| slower(&open, of_pools(&open, &pieces), &tables));
         let asked = store::asked(&self.folder);
         let had = before.as_ref().is_some_and(|note| note.world.is_some());
-        let (best, most) = self.best(&open, &pieces, &asked, slower, choice, had);
+        let takes = Takes::new(self.form, &open, |id| to.stored(id));
+        let (best, most) = self.best_by(&open, &pieces, &asked, slower, choice, had, |piece| takes.of(piece));
         if self.world.is_some() {
             let own = || best.iter().filter(|piece| is_of_the_world(&open, piece));
-            let bytes: u64 = own().map(|piece| store::takes(piece.bytes)).sum();
+            let bytes: u64 = own().map(|piece| takes.of(piece)).sum();
             say(format_args!(r#"{{"ahead":"world","lists":{lists},"old":{changed},"pieces":{},"bytes":{bytes}}}"#, own().count()));
         }
         let (mut sum, mut upto, mut needs_work) = (0u64, 0usize, false);
         for (i, piece) in best.iter().enumerate() {
-            let takes = store::takes(piece.bytes);
+            let takes = takes.of(piece);
             if sum.saturating_add(takes) > most {
                 continue;
             }
@@ -1308,55 +1477,132 @@ impl Job {
         }
         // (From here on some of it may go.)
         if let Some(note) = &before {
-            Note { done: false, ..note.clone() }.write(&self.folder).map_err(|why| self.no(&why))?;
+            Note { done: false, ..note.clone() }.write(&lies).map_err(|why| self.no(&why))?;
         }
         // (Each part has some bytes of its own: for those nothing goes. A world that nobody wants any more goes.)
         if to.bytes() > most.saturating_add(if had && self.world.is_none() { 0 } else { 1 << 20 }) {
             to.shrink(most).map_err(|why| self.no(&why))?;
         }
+        // (What is of no use any more, behind an update of the game, stays among the rest and takes its room from what is needed least. Else the parts would go until none of it is left,
+        // and it is spread over all of them.)
+        let [_, gone] = self.good_and_gone(to.bytes(), &open, &pieces, |id| to.stored(id));
+        let wanted = beside(most, to.bytes(), gone);
         if most != u64::MAX
-            && let Some(why) = self.makes_room(&open, &best, &mut to, most, ends)?
+            && let Some(why) = self.makes_room(&open, &best, &mut to, [most, wanted], ends)?
         {
             return Ok(Some(why));
         }
         let is_there = |piece: &Piece| open[usize::from(piece.pool)].id(piece).is_none_or(|id| to.has(id));
+        let takes = Takes::new(self.form, &open, |id| to.stored(id));
         let room = most.saturating_sub(to.bytes());
-        let fits = free_on_disk(&self.folder).saturating_sub(STAYS);
-        let (mut all, wanted) = chosen(&best, is_there, room);
+        let mut fits = free_on_disk(&self.folder).saturating_sub(STAYS);
+        let (mut all, wanted) = chosen_by(&best, is_there, room, |piece| takes.of(piece));
         let planned = to.bytes() + wanted;
+        // (What lies there of the other kind makes room as far as it has to; the rest of it goes when all is there in this one. Until then the game has both.)
+        if let Some(other) = other.as_mut().filter(|other| wanted > fits && other.bytes() != 0) {
+            let folder = self.form.other().folder(&self.folder);
+            if let Some(note) = Note::read(&folder) {
+                Note { done: false, ..note }.write(&folder).map_err(|why| self.no(&why))?;
+            }
+            say(format_args!("textures ahead: the drive has no room for both kinds: {} MiB of the other one go first", (wanted - fits) >> 20));
+            other.shrink(other.bytes().saturating_sub(wanted - fits)).map_err(|why| self.no(&why))?;
+            fits = free_on_disk(&self.folder).saturating_sub(STAYS);
+        }
         let is_short = wanted > fits;
         if is_short {
             say(format_args!("textures ahead: {} MiB are wanted, and there is room for {}: the best of them", wanted >> 20, fits >> 20));
-            all = chosen(&best, is_there, fits).0;
+            all = chosen_by(&best, is_there, fits, |piece| takes.of(piece)).0;
         }
         if whole() && choice == Choice::Everything {
             // (All of it goes in, so nothing is lost by not beginning with the best.)
             as_they_lie(&mut all);
         }
-        drop((best, pieces));
+        drop(best);
+        if self.form == Form::Raw {
+            pieces = Vec::new();
+        }
         // (Without a list there is no world yet, and the next one knows that.)
         let note = Note { pools, choice, world: self.world.filter(|_| lists != 0), slower, planned, done: false };
-        note.write(&self.folder).map_err(|why| self.no(&why))?;
+        note.write(&lies).map_err(|why| self.no(&why))?;
         tell(&open, &all, &asked);
-        let ended = self.lays_in(&open, &tables, &all, &mut to, planned, ends)?;
+        let mut ended = self.lays_in(&open, &tables, &all, &mut to, (planned, most), ends)?;
+        if self.form == Form::Packed && ended.is_none() && !is_short {
+            drop(all);
+            ended = self.fills_up((&open, &pieces, &tables), &asked, slower, choice, &mut to, ends)?;
+        }
         let (bytes, there) = (to.bytes(), to.pieces());
-        drop(to);
         if let Some(why) = ended.or(is_short.then_some(Ends::Room)) {
             return Ok(Some(why));
         }
         if let Some(changed) = open.iter().find(|one| !one.is_same()) {
             return Err(format!("{} changed while preparing; start again once it is settled", changed.file.name));
         }
-        Note { done: true, ..note }.write(&self.folder).map_err(|why| self.no(&why))?;
+        // (How much that is packed takes is known now.)
+        let planned = if self.form == Form::Packed { bytes } else { planned };
+        Note { planned, done: true, ..note }.write(&lies).map_err(|why| self.no(&why))?;
+        // (All is there. What lies there of the other kind is of no use any more, and the player wants its room.)
+        match other.take() {
+            Some(mut raw) if self.form == Form::Packed => raw.clear().map_err(|why| self.no(&why))?,
+            Some(packed) => {
+                drop(packed);
+                store::delete_packed(&self.folder).map_err(|why| self.no(&why))?;
+            }
+            None => {}
+        }
+        drop(to);
         say(format_args!(r#"{{"ahead":"done","bytes":{bytes},"pieces":{there},"seconds":{}}}"#, began.elapsed().as_secs()));
+        Ok(None)
+    }
+
+    /// How much a piece takes that is packed is a guess before. When the best are in by that there may be room for more: they go in now, so often at the most.
+    fn fills_up(
+        &self,
+        (open, pieces, tables): (&[Open], &[Piece], &Tables),
+        asked: &HashMap<Id, u8>,
+        slower: f32,
+        choice: Choice,
+        to: &mut Writer,
+        ends: &mut dyn FnMut() -> Option<Ends>,
+    ) -> Result<Option<Ends>, String> {
+        const TIMES: usize = 5;
+        for _ in 0..TIMES {
+            if let Some(why) = ends() {
+                return Ok(Some(why));
+            }
+            to.settle().map_err(|why| self.no(&why))?;
+            let there = to.bytes();
+            let (all, wanted, most) = {
+                let takes = Takes::new(self.form, open, |id| to.stored(id));
+                let (best, most) = self.best_by(open, pieces, asked, slower, choice, false, |piece| takes.of(piece));
+                let is_there = |piece: &Piece| open[usize::from(piece.pool)].id(piece).is_none_or(|id| to.has(id));
+                let (all, wanted) = chosen_by(&best, is_there, most.saturating_sub(there), |piece| takes.of(piece));
+                (all, wanted, most)
+            };
+            // (The last bytes of the room are not worth another one.)
+            if all.is_empty() || wanted <= LEFT_OUT {
+                break;
+            }
+            say(format_args!("textures ahead: packed, there is room for {} more pieces", all.len()));
+            if let Some(why) = self.lays_in(open, tables, &all, to, (there + wanted, most), ends)? {
+                return Ok(Some(why));
+            }
+            // (What cannot be unpacked is not there the next time either.)
+            if to.bytes() == there {
+                break;
+            }
+        }
         Ok(None)
     }
 
     /// All the room may be used and others wanted by now: what the player's game has asked for since. The last parts go until there is room for what is missing. (There lies
     /// what was worth least the first time. What goes and is wanted all the same is laid in once more.)
-    fn makes_room(&self, open: &[Open], best: &[Piece], to: &mut Writer, most: u64, ends: &mut dyn FnMut() -> Option<Ends>) -> Result<Option<Ends>, String> {
-        let wanted = chosen(best, |_| false, most).0;
-        let wanted: Vec<(Id, u64)> = wanted.iter().filter_map(|piece| Some((open[usize::from(piece.pool)].id(piece)?, store::takes(piece.bytes)))).collect();
+    /// `most`: all there may be, and so much of it may be pieces somebody wants ([`beside`]).
+    fn makes_room(&self, open: &[Open], best: &[Piece], to: &mut Writer, [most, wanted]: [u64; 2], ends: &mut dyn FnMut() -> Option<Ends>) -> Result<Option<Ends>, String> {
+        let wanted: Vec<(Id, u64)> = {
+            let takes = Takes::new(self.form, open, |id| to.stored(id));
+            let wanted = chosen_by(best, |_| false, wanted, |piece| takes.of(piece)).0;
+            wanted.iter().filter_map(|piece| Some((open[usize::from(piece.pool)].id(piece)?, takes.of(piece)))).collect()
+        };
         loop {
             if let Some(why) = ends().filter(|&why| why != Ends::Room) {
                 return Ok(Some(why));
@@ -1370,13 +1616,22 @@ impl Job {
         }
     }
 
-    /// Unpacks these on all threads there are but one, and lays them in, in their order.
-    fn lays_in(&self, open: &[Open], tables: &Tables, pieces: &[Piece], to: &mut Writer, planned: u64, ends: &mut dyn FnMut() -> Option<Ends>) -> Result<Option<Ends>, String> {
+    /// Unpacks these on all threads there are but one, and lays them in, in their order. `planned`: so many bytes there are to be, more or less; `most`: and never more of those that are
+    /// packed, for how many each takes is known only when it is.
+    fn lays_in(
+        &self,
+        open: &[Open],
+        tables: &Tables,
+        pieces: &[Piece],
+        to: &mut Writer,
+        (planned, most): (u64, u64),
+        ends: &mut dyn FnMut() -> Option<Ends>,
+    ) -> Result<Option<Ends>, String> {
         /// More of these than this, and it is the drive or the whole of the game's files, and not one of them.
         const WRONG: usize = 1000;
         let runs = runs(pieces);
         let threads = xiaohu_native_core::processors::usable().saturating_sub(1).clamp(1, 16);
-        let line = Line { open, pieces, runs: &runs, next: AtomicUsize::new(0), ahead: (threads * 2).max(8), there: Mutex::default(), wakes: Condvar::new(), stop: AtomicBool::new(false) };
+        let line = Line { open, pieces, runs: &runs, next: AtomicUsize::new(0), ahead: (threads * 2).max(8), packs: self.form == Form::Packed, there: Mutex::default(), wakes: Condvar::new(), stop: AtomicBool::new(false) };
         let (mut says, mut sealed, mut looked, mut wrong) = (Says::new(planned, to.bytes()), (Instant::now(), to.bytes()), Instant::now(), 0);
         let mut loose = LOOSE.start;
         let came = std::thread::scope(|scope| {
@@ -1407,6 +1662,12 @@ impl Job {
                 }
                 for (piece, unpacked) in pieces[run.clone()].iter().zip(done) {
                     let pool = &open[usize::from(piece.pool)];
+                    // (The beginning of another part counts, too.)
+                    if let (Form::Packed, Ok((stored, _))) = (self.form, &unpacked)
+                        && to.bytes().saturating_add(store::takes(stored.len() as u32) + 64) > most
+                    {
+                        return Ok(None);
+                    }
                     match unpacked {
                         Ok((bytes, sum)) => match pool.id(piece).map_or(Ok(false), |id| to.lay_sum(id, &bytes, sum)) {
                             Ok(_) => {}
@@ -1466,11 +1727,10 @@ impl Job {
         let mut buf = vec![Sector([0; PAGE as usize]); ((largest as usize) + PAGE as usize).div_ceil(PAGE as usize)];
         let mut raw: Vec<Option<std::fs::File>> = (0..open.len()).map(|_| None).collect();
         let (mut unpacker, mut today, mut prepared) = (Unpacker::new(tables), Vec::new(), Vec::new());
+        // (What is to lie there packed is packed here, read as long as it is then, and unpacked again. How many bytes that were, before and after.)
+        let mut packer = (self.form == Form::Packed).then(packed::Packer::default);
+        let (mut again, mut sums) = (Vec::new(), [0u64; 2]);
         for (i, piece) in sample.iter().enumerate() {
-            let bytes = piece.bytes as usize;
-            let Some(places) = probe_bytes.checked_sub(bytes as u64).map(|last| last / PAGE + 1) else { continue };
-            // (Any place of the probe file does: it is as many bytes, aligned to a sector. A multiplication spreads the reads across it.)
-            let at = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) % places * PAGE;
             let pool_idx = usize::from(piece.pool);
             if raw[pool_idx].is_none() {
                 raw[pool_idx] = open_unbuffered(&open[pool_idx].path).ok();
@@ -1478,14 +1738,29 @@ impl Job {
             let Some(pool_file) = &raw[pool_idx] else { continue };
             let began = Instant::now();
             let Ok(packed) = read_unbuffered(pool_file, piece.at, piece.stored as usize, &mut buf) else { continue };
-            if unpacker.unpack(piece.packing, packed, piece.bytes).is_err() {
-                continue;
-            }
+            let Ok(unpacked) = unpacker.unpack(piece.packing, packed, piece.bytes) else { continue };
             let one = began.elapsed();
+            let ours = match &mut packer {
+                Some(packer) => match packer.pack(&unpacked) {
+                    Some(ours) => Some((ours, crc32(0, &unpacked))),
+                    None => continue,
+                },
+                None => None,
+            };
+            let bytes = ours.as_ref().map_or(piece.bytes as usize, |(ours, _)| ours.len());
+            let Some(places) = probe_bytes.checked_sub(bytes as u64).map(|last| last / PAGE + 1) else { continue };
+            // (Any place of the probe file does: it is as many bytes, aligned to a sector. A multiplication spreads the reads across it.)
+            let at = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) % places * PAGE;
+            again.resize(unpacked.len(), 0);
             let began = Instant::now();
             let Ok(there) = read_unbuffered(&probe_file, at, bytes, &mut buf) else { continue };
-            std::hint::black_box(crc32(0, there));
+            match &ours {
+                // (The sum is looked at in there.)
+                Some((ours, sum)) => _ = std::hint::black_box(packed::unpack(ours, &mut again, *sum)),
+                None => _ = std::hint::black_box(crc32(0, there)),
+            }
             prepared.push(began.elapsed());
+            sums = [sums[0] + unpacked.len() as u64, sums[1] + bytes as u64];
             today.push(one);
         }
         drop(probe_file);
@@ -1496,6 +1771,9 @@ impl Job {
         }
         let [today_us, prepared_us] = [today, prepared].map(|times| usual(times).as_micros());
         say(format_args!(r#"{{"ahead":"helps","today_us":{today_us},"prepared_us":{prepared_us},"pieces":{n}}}"#));
+        if packer.is_some() {
+            say(format_args!("textures ahead: of these {n} pieces {} of 100 bytes stay when they are packed", sums[1] * 100 / sums[0].max(1)));
+        }
         if !cfg!(test) && too_slow(today_us, prepared_us) {
             return Err(format!(
                 "this drive is too slow for prepared textures to help: reading one prepared took {prepared_us} us, more than twice the {today_us} us to read and unpack it"
@@ -1518,17 +1796,23 @@ impl Job {
         // (All tests share theirs: whoever put in others first would let the next one that asks for them fail.)
         #[cfg(test)]
         super::files::tests::threads();
-        let from = Reader::open(&self.folder).map_err(|why| self.no(&why))?;
+        // (Of both kinds what there is, the one the game asks first in front.)
+        let mut from = vec![Reader::open(&self.folder).map_err(|why| self.no(&why))?];
+        let packed = Form::Packed.folder(&self.folder);
+        if packed.is_dir() {
+            from.push(Reader::open_as(&packed, Form::Packed).map_err(|why| self.no(&why))?);
+        }
         let (files, _) = self.files()?;
         let (mut open, mut pieces) = self.open(&files, true)?;
-        self.adds_the_world(Note::read(&self.folder).is_some_and(|note| note.world.is_some()), &mut open, &mut pieces);
+        let has_world = [&self.folder, &packed].iter().any(|folder| Note::read(folder).is_some_and(|note| note.world.is_some()));
+        self.adds_the_world(has_world, &mut open, &mut pieces);
         let (mut all, mut wrong) = (0, 0);
         for (number, pool) in open.iter().enumerate() {
             // (They stand in the order of their pools and archives.)
             let [from_here, to_here] = [number, number + 1].map(|number| pieces.partition_point(|piece| usize::from(piece.pool) < number));
             let mut line = String::new();
             for blocks in [false, true] {
-                let is_one = |piece: &&Piece| matches!(piece.packing, Packing::Blocks(_)) == blocks && pool.id(piece).is_some_and(|id| from.has(id));
+                let is_one = |piece: &&Piece| matches!(piece.packing, Packing::Blocks(_)) == blocks && pool.id(piece).is_some_and(|id| from.iter().any(|from| from.has(id)));
                 let there: Vec<&Piece> = pieces[from_here..to_here].iter().filter(is_one).collect();
                 let mut right = 0;
                 let some: Vec<_> = there.iter().step_by((there.len() / OF_EACH).max(1)).collect();
@@ -1536,7 +1820,7 @@ impl Job {
                     let [mut is, mut was] = [0xCC, 0xDD].map(|other| vec![other; piece.bytes as usize]);
                     let to = is.as_mut_ptr() as usize;
                     let came = reads::now(vec![Read { from: Source::File(pool.file, piece.at), stored: piece.stored, packing: piece.packing, to, bytes: piece.bytes, kept: None }]);
-                    let n = pool.id(piece).and_then(|id| from.get(id, &mut was));
+                    let n = pool.id(piece).and_then(|id| from.iter().find(|from| from.has(id))?.get(id, &mut was));
                     was[n.unwrap_or(0)..].fill(0);
                     if came && n.is_some() && is == was {
                         right += 1;
@@ -1663,6 +1947,11 @@ fn tell(open: &[Open], pieces: &[Piece], asked: &HashMap<Id, u8>) {
     for (name, [finest, second, tail]) in sums {
         say(format_args!("textures ahead:   {name}: {}, {}, {}", finest >> 20, second >> 20, tail >> 20));
     }
+}
+
+/// How many bytes of `most` are left for pieces somebody wants, beside the `gone` among the `bytes` there are. More than a tenth of those does not stay (`stays_with`): then as if there were none.
+fn beside(most: u64, bytes: u64, gone: u64) -> u64 {
+    if most == u64::MAX || gone > bytes / 10 { most } else { most.saturating_sub(gone) }
 }
 
 /// Whether the kept pieces of unchanged pools may stay when some files are new or changed: what is gone of the pools (leaving aside runtime-filled bytes) is a tenth at most.

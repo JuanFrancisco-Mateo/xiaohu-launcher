@@ -13,12 +13,17 @@ use super::making::Task;
 /// The programs that could not be made, each with its reason; beside the pack, for a report of a fault.
 const MISSING: &str = "render.pack.missing.txt";
 
+/// How many threads convert. (One is left to the window, and to whatever else the player does meanwhile; fewer behind crashes: [`super::crashed`].)
+pub(super) fn threads() -> usize {
+    let all = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
+    std::env::var(super::crashed::THREADS).ok().and_then(|n| n.trim().parse::<usize>().ok()).map_or(all, |n| n.clamp(1, all))
+}
+
 pub(super) fn make(task: &Task) -> Result<()> {
     crate::host::keep_full_speed();
     crate::host::mind_memory();
     let card = task.card.parse().map_err(|()| anyhow!("no kind of card to make programs for: `{}`", task.card))?;
-    // (One thread is left to the window, and to whatever else the player does meanwhile.)
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
+    let threads = threads();
     let containers = xiaohu_native_pack::of_game(task.game.parent().context("the game's folder")?, threads).context("reading the game's shaders")?;
     ensure!(!containers.is_empty(), "the game's files hold no shaders that can be read");
     let went = xiaohu_native_pack::make(&containers, card, task.before, task.work, task.out, threads, &|_| Ok(()), task.tell).map_err(|why| anyhow!(why))?;
@@ -87,7 +92,7 @@ pub(super) fn gather(folder: &Path, wanted: &Path) -> Result<usize> {
 pub(super) fn make_more(task: &Task) -> Result<()> {
     crate::host::mind_memory();
     let card = task.card.parse().map_err(|()| anyhow!("no kind of card to make programs for: `{}`", task.card))?;
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
+    let threads = threads();
     let containers: Vec<_> = others(&task.made.join(OTHERS)).into_iter().map(|one| (xiaohu_native_pack::hash(&one), one)).collect();
     let went = xiaohu_native_pack::make_others(&containers, card, task.work, task.out, threads, &|_| Ok(()), task.tell).map_err(|why| anyhow!(why))?;
     for m in &went.missing {
@@ -101,7 +106,7 @@ pub(super) fn make_more(task: &Task) -> Result<()> {
 pub(super) fn make_raw(task: &Task) -> Result<()> {
     crate::host::mind_memory();
     let card = task.card.parse().map_err(|()| anyhow!("no kind of card to make programs for: `{}`", task.card))?;
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
+    let threads = threads();
     let containers = xiaohu_native_pack::of_game_raw(task.game.parent().context("the game's folder")?, threads).context("reading the game's shaders")?;
     let went = xiaohu_native_pack::make_raw(&containers, card, task.work, task.out, threads, &|_| Ok(()), task.tell).map_err(|why| anyhow!(why))?;
     for m in &went.missing {

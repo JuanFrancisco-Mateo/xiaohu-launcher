@@ -27,6 +27,7 @@ use windows::core::Interface;
 
 use super::clock;
 use super::files::word;
+use super::hooks::Kinds;
 use super::labels;
 use super::mapper::Mapper;
 use super::objects;
@@ -78,8 +79,8 @@ pub(crate) enum Order {
     Write { address: u64, value: u64 },
     /// The same for a word nobody waits for: it may be late.
     Note { address: u64, value: u32 },
-    /// The list of ours with this number went on over this place, where the engine closed its own. It runs later.
-    Over(u64),
+    /// The list of ours with this number went on over this place, where the engine closed its own for one of another kind. It runs later.
+    Over(u64, Option<Kinds>),
 }
 
 /// The most a thread sleeps on a word before it looks again by itself (milliseconds): should nobody wake it, that costs a moment and not the game.
@@ -195,7 +196,7 @@ struct Going {
     notes: Vec<(u64, u32)>,
     signalled: u64,
     /// The list that went on over a place of the engine's and has not run yet ([`Order::Over`]).
-    over: Option<u64>,
+    over: Option<(u64, Option<Kinds>)>,
 }
 
 /// What happens when a queue has come to signal `n`.
@@ -235,9 +236,10 @@ pub(crate) struct Counts {
     /// Lists that were begun anew when somebody wanted one, not ahead of that, and the microseconds that took.
     unready: AtomicU64,
     waited: AtomicU64,
-    /// Places a list of ours went on over; words between the queues or ends of a batch, and lists of others, that stood between such a place and the one where it ran.
+    /// Places a list of ours went on over; words between the queues, ends of a batch, and lists of others, that stood between such a place and the one where it ran.
     over: AtomicU64,
     between: AtomicU64,
+    ended: AtomicU64,
     others: AtomicU64,
 }
 
@@ -340,12 +342,12 @@ impl Submission {
                     };
                     match open.list.cast::<ID3D12CommandList>() {
                         Ok(list) if kind == card.kind => {
-                            let over = g.over;
+                            let over = g.over.map(|(name, _)| name);
                             if over == Some(open.name) {
                                 g.over = None;
                             } else if over.is_some() {
                                 self.counts.others.fetch_add(1, Relaxed);
-                                super::hooks::lists_part_again();
+                                super::hooks::lists_part_again("a list of somebody else's", None);
                             }
                             super::listing::ran(open.name, which);
                             super::rays::ran(open.name);
@@ -369,39 +371,38 @@ impl Submission {
                         labels::went("is behind", which, address, value);
                         continue;
                     }
-                    self.stands_between(&mut g);
+                    self.stands_between(&mut g, "a wait for another queue", &self.counts.between);
                     self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
                     self.signals.wait(&card.queue, address, value);
                     self.signals.comes_behind(which, address, value);
                 }
                 Order::Write { address, value } => {
-                    self.stands_between(&mut g);
+                    self.stands_between(&mut g, "a word for another queue", &self.counts.between);
                     self.flush(which, &mut g);
                     labels::went("writes", which, address, value);
                     self.signals.write(&card.queue, address, value);
                     self.signals.comes_behind(which, address, value);
                 }
                 Order::Note { address, value } => g.notes.push((address, value)),
-                Order::Over(name) => {
+                Order::Over(name, change) => {
                     self.counts.over.fetch_add(1, Relaxed);
                     // (Another's place before the first one ran: that is somebody else's list between, too.)
-                    if g.over.replace(name).is_some_and(|before| before != name) {
+                    if g.over.replace((name, change)).is_some_and(|(before, _)| before != name) {
                         self.counts.others.fetch_add(1, Relaxed);
-                        super::hooks::lists_part_again();
+                        super::hooks::lists_part_again("a list of somebody else's", None);
                     }
                 }
             }
         }
     }
 
-    /// A word between the queues is next, or the end of a batch, which the processor goes by. If a list of ours went on over a place in front of it and has not run
-    /// yet, what it had in it by then comes too late for whoever waits for that: the next ones end there again. (By the engine's own code none stands there:
-    /// `hooks.rs`, `lists_go_on`.)
-    fn stands_between(&self, g: &mut Going) {
-        if g.over.take().is_some() {
-            self.counts.between.fetch_add(1, Relaxed);
-            super::hooks::lists_part_again();
+    /// A word between the queues is next, or the end of a batch, which the processor goes by (`what`, counted in `count`). If a list of ours went on over a place in
+    /// front of it and has not run yet, what it had in it by then comes too late for whoever waits for that: the next ones end there (`hooks.rs`, `lists_part_again`).
+    fn stands_between(&self, g: &mut Going, what: &str, count: &AtomicU64) {
+        if let Some((_, change)) = g.over.take() {
+            count.fetch_add(1, Relaxed);
+            super::hooks::lists_part_again(what, change);
         }
     }
 
@@ -438,7 +439,7 @@ impl Submission {
     pub(crate) fn signal(&self, which: usize, word: &Arc<Word>, value: u64) {
         let card = &self.cards[which];
         let mut g = lock(&card.going);
-        self.stands_between(&mut g);
+        self.stands_between(&mut g, "the end of a batch", &self.counts.ended);
         self.flush(which, &mut g);
         g.signalled += 1;
         let n = g.signalled;
@@ -702,9 +703,11 @@ impl Submission {
             return said;
         }
         format!(
-            "{said}; ours went on over {} places where the engine closed its own, and there stood {} words or ends of a batch and {} lists of others (0 and 0 are right)",
+            "{said}; ours went on over {} places where the engine closed its own, and there stood {} words, {} ends of a batch and {} lists of others (a few at first are \
+             learnt from, the last has to be 0)",
             n(&c.over),
             n(&c.between),
+            n(&c.ended),
             n(&c.others),
         )
     }
@@ -758,10 +761,10 @@ impl Lists for Submission {
         }
     }
 
-    fn over(&self, token: usize, name: u64) {
+    fn over(&self, token: usize, name: u64, change: Option<Kinds>) {
         // SAFETY: the list a context of the engine's has open.
         if let Some(list) = unsafe { objects::List::at(token) } {
-            list.put(Order::Over(name));
+            list.put(Order::Over(name, change));
         }
     }
 

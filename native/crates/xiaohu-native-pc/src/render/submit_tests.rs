@@ -1,3 +1,4 @@
+use super::super::hooks;
 use super::super::rays::own_buffer;
 use super::super::testgpu::Gpu;
 use super::*;
@@ -170,8 +171,9 @@ fn a_word_where_a_list_went_on_is_seen() {
     let word = AtomicU64::new(0);
     let address = word.as_ptr() as u64;
     let done: Arc<Word> = Arc::default();
-    let said = || [&b.s.counts.over, &b.s.counts.between, &b.s.counts.others].map(|c| c.load(Relaxed));
-    // (Numbers no other test's lists have.)
+    let said = || [&b.s.counts.over, &b.s.counts.between, &b.s.counts.ended, &b.s.counts.others].map(|c| c.load(Relaxed));
+    // (Numbers no other test's lists have, and kinds no list of the engine's has.)
+    let [word_stood, batch_ended] = [[0x7e57_0001, 0x7e57_0002], [0x7e57_0002, 0x7e57_0001]];
     let [first, second, third] = [1, 2, 3].map(|n| u64::MAX - n);
     let named = |name: u64| match b.copy(false, 0, 1) {
         Order::Run(mut open) => {
@@ -182,21 +184,26 @@ fn a_word_where_a_list_went_on_is_seen() {
     };
     b.put(&[3, 0]);
     assert!(!b.s.line().contains("went on over"));
-    b.s.go(0, vec![Order::Over(first)]);
-    b.s.go(0, vec![Order::Over(first), named(first), Order::Write { address, value: 1 }]);
-    assert_eq!(said(), [2, 0, 0]);
-    // One of somebody else's between them, and a word.
-    b.s.go(0, vec![Order::Over(second), named(third), Order::Write { address, value: 2 }, named(second)]);
-    assert_eq!(said(), [3, 1, 1]);
-    // The end of a batch is one, too; and another's place in front of where the first one runs is somebody else's list.
-    b.s.go(0, vec![Order::Over(first)]);
+    b.s.go(0, vec![Order::Over(first, Some(word_stood))]);
+    b.s.go(0, vec![Order::Over(first, Some(word_stood)), named(first), Order::Write { address, value: 1 }]);
+    assert_eq!(said(), [2, 0, 0, 0]);
+    assert!(!hooks::ends_at(word_stood), "it ran before the word");
+    // A word between them: from here on ours ends at that change of kind, and at no other.
+    b.s.go(0, vec![Order::Over(second, Some(word_stood)), Order::Write { address, value: 2 }, named(second)]);
+    assert_eq!(said(), [3, 1, 0, 0]);
+    assert!(hooks::ends_at(word_stood) && !hooks::ends_at(batch_ended));
+    // The end of a batch is one, too.
+    b.s.go(0, vec![Order::Over(first, Some(batch_ended))]);
     b.s.signal(0, &done, 1);
-    b.s.go(0, vec![named(first), Order::Over(second), Order::Over(third), named(third), named(second)]);
-    assert_eq!(said(), [6, 2, 2]);
-    assert!(b.s.line().contains("over 6 places where the engine closed its own, and there stood 2 words or ends of a batch and 2 lists"), "{}", b.s.line());
+    assert_eq!(said(), [4, 1, 1, 0]);
+    assert!(hooks::ends_at(batch_ended));
+    // Somebody else's list between them, and another's place in front of where the first one runs.
+    b.s.go(0, vec![named(first), Order::Over(second, None), named(third), named(second), Order::Over(second, None), Order::Over(third, None), named(third), named(second)]);
+    assert_eq!(said(), [7, 1, 1, 2]);
+    assert!(b.s.line().contains("over 7 places where the engine closed its own, and there stood 1 words, 1 ends of a batch and 2 lists of others"), "{}", b.s.line());
     b.s.signal(0, &done, 2);
     b.until("the batches", || done.now() == 2);
-    assert_eq!((b.has(2), said()), (vec![3, 3], [6, 2, 2]));
+    assert_eq!((b.has(2), said()), (vec![3, 3], [7, 1, 1, 2]));
     b.quiet();
 }
 

@@ -25,7 +25,15 @@ pub struct Config {
     /// (`XIAOHU_NATIVE_DATA_DIR`). Never inside the cache, which may be deleted at
     /// any time.
     pub data_dir: PathBuf,
+    /// Where what is prepared of textures and the world lies, if the player named a place for it (`XIAOHU_NATIVE_TEXTURES_AHEAD_DIR`): always the folder [`PREPARED`] in that place, for
+    /// what is ours there is known by its names alone, and a named folder may hold anything. Or why that place cannot be used: the game starts all the same, without what is prepared.
+    prepared: Option<Result<PathBuf, String>>,
 }
+
+/// The folder for textures and parts of the world prepared in advance, in the cache or in the place the player named.
+const PREPARED: &str = "textures-ahead";
+/// The variable that names that place.
+const PLACE: &str = "XIAOHU_NATIVE_TEXTURES_AHEAD_DIR";
 
 /// The variables that name a folder of ours or of Classic's.
 const NAMES: [&str; 7] =
@@ -52,7 +60,28 @@ impl Config {
         let cache_dir = whole(named_in(var, "XIAOHU_NATIVE_CACHE_DIR").or_else(|| cache_from(var)).context(nowhere)?);
         let data_dir = whole(named_in(var, "XIAOHU_NATIVE_DATA_DIR").or_else(|| home_from(var)).context(nowhere)?);
         apart(var, &data_dir, &cache_dir, home_from(var).map(whole).as_deref())?;
-        Ok(Config { game_dir: named_in(var, "XIAOHU_NATIVE_GAME_DIR"), cache_dir, data_dir })
+        let game_dir = named_in(var, "XIAOHU_NATIVE_GAME_DIR");
+        let prepared = (var.vars)(PLACE).and_then(cleaned).map(|place| prepared_in(var, &place, &data_dir, &cache_dir, game_dir.as_deref()));
+        Ok(Config { game_dir, cache_dir, data_dir, prepared })
+    }
+
+    /// Where what is prepared of textures and the world lies, there or not there yet. Nothing is made. An error: a place was named and cannot be used, or it is not there now, as with a
+    /// drive that was taken out. (Another drive may have its letter then. The place is made by whoever names it, so nothing is begun there.)
+    pub fn prepared_dir(&self) -> Result<PathBuf> {
+        let Some(named) = &self.prepared else { return Ok(self.cache_dir.join(PREPARED)) };
+        let folder = named.as_ref().map_err(|why| anyhow!("{why}"))?;
+        if !folder.parent().is_some_and(Path::is_dir) {
+            bail!("the place for prepared textures is not there: {}", folder.display());
+        }
+        Ok(folder.clone())
+    }
+
+    /// The same, and the folder is there afterwards.
+    pub fn prepared_subdir(&self) -> Result<PathBuf> {
+        let folder = self.prepared_dir()?;
+        ensure_outside_repo(&folder)?;
+        std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
+        Ok(folder)
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
@@ -126,6 +155,23 @@ fn apart(var: &Named, data: &Path, cache: &Path, home: Option<&Path>) -> Result<
         bail!("the saves ({}) would lie in the folder for what can be made again ({}), which may be deleted at any time", data.display(), cache.display());
     }
     Ok(())
+}
+
+/// The folder for what is prepared, in the place somebody named, or why it cannot be there: it is written to and cleared by the names of its files, so it lies in nothing else of anybody's.
+fn prepared_in(var: &Named, place: &Path, data: &Path, cache: &Path, game: Option<&Path>) -> Result<PathBuf, String> {
+    if !place.is_absolute() {
+        return Err(format!("{PLACE} names a folder without its drive ({})", place.display()));
+    }
+    let own = whole(place.join(PREPARED));
+    let mut others = classics_data(var);
+    others.extend(classics_caches(var));
+    others.extend([data, cache].map(Path::to_owned));
+    others.extend(game.map(Path::to_owned));
+    if let Some(other) = others.iter().find(|other| touch(&own, other)).cloned().or_else(|| is_classics(&own)) {
+        return Err(format!("{PLACE}: {} and {} are not apart", own.display(), other.display()));
+    }
+    ensure_outside_repo(&own).map_err(|why| why.to_string())?;
+    Ok(own)
 }
 
 /// What in a folder leads elsewhere, so many folders deep, and where to.
@@ -625,6 +671,27 @@ mod tests {
             let taken = pc.load(&[]).is_ok();
             std::fs::remove_dir(&link).unwrap();
             assert_eq!(taken, link.ends_with("p2"), "{}", link.display());
+        }
+    }
+
+    /// What is prepared may lie elsewhere, always in a folder of its own there. A place that is no good keeps nobody from playing.
+    #[test]
+    fn what_is_prepared_may_lie_on_another_drive() {
+        let pc = Pc::new("prepared-place");
+        let usual = pc.load(&[]).unwrap();
+        assert_eq!(usual.prepared_dir().unwrap(), usual.cache_dir.join(PREPARED));
+        assert!(!usual.prepared_dir().unwrap().exists(), "nobody made it");
+        let named = |place: &str| pc.load(&[("XIAOHU_NATIVE_GAME_DIR", r"{}\game"), (PLACE, place)]).unwrap();
+        // The drive is gone, or it is another one: nothing is made there.
+        let gone = named(r"{}\fast");
+        assert!(gone.prepared_dir().is_err() && gone.prepared_subdir().is_err() && !pc.at("fast").exists());
+        // It is there, with files of the player's in it: they are beside ours.
+        pc.put(r"fast\plan.docx");
+        assert!(gone.prepared_dir().unwrap() == pc.at("fast").join(PREPARED) && !pc.at("fast").join(PREPARED).exists());
+        assert!(gone.prepared_subdir().unwrap().is_dir() && pc.at(r"fast\plan.docx").is_file());
+        // Among saves, Classic's things, the cache or the game: not used, and Native starts.
+        for bad in [r"{}\local\victory\data", r"{}\local\victory\data-native", r"{}\local\victory\cache-v3", r"{}\local\victory\cache-native", r"{}\local\victory\cache-native\pipelines", r"{}\game", r"fast"] {
+            assert!(named(bad).prepared_dir().is_err(), "{bad}");
         }
     }
 

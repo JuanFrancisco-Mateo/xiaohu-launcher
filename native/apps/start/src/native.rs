@@ -19,6 +19,7 @@
 
 pub(crate) mod ahead;
 mod card;
+mod crashed;
 mod files;
 mod label;
 mod making;
@@ -35,6 +36,7 @@ use xiaohu_native_core::Awake;
 
 use crate::Console;
 use crate::steps::{self, Course};
+pub(crate) use crashed::refused;
 
 /// The build of the game this is for: the BLAKE3 of its executable (the engine's `title::BUILD`).
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -182,7 +184,10 @@ pub(crate) fn run(game: &Path, console: Option<Console>) -> Result<()> {
     let _alone = only_start(&place.folder, Duration::from_secs(5))?;
     // (What goes on behind the last game would take the card and the processor from this one.)
     prepare::stop_later(&place.folder);
-    ahead::make_way(&place.config.cache_dir);
+    // (Where that place is not there now, nobody prepares anything in it.)
+    if let Ok(folder) = place.config.prepared_dir() {
+        ahead::make_way(&folder);
+    }
     let ready = ready(&place)?;
     let mut run = Command::new(&place.program);
     place.around(&mut run, &ready.made_for)?;
@@ -253,13 +258,14 @@ fn ready(place: &Place) -> Result<Ready> {
     }
     // (Its programs are made for one kind of card, and again when another is put in.)
     let made_for = format!("{build} {}", card::kind(&card));
-    let job = prepare::Job { program: program.clone(), threads, log: place.log("pipelines"), card, cache: config.cache_dir.clone() };
+    let faster_rays = card::kind(&card).starts_with("nvidia-") && faster_rays(&place.settings, |var| std::env::var(var).ok());
+    let job = prepare::Job { program: program.clone(), threads, log: place.log("pipelines"), card, cache: config.cache_dir.clone(), faster_rays };
     list(folder, game, &place.lists());
 
     making::of_this_archive(game, folder);
     let missing = making::missing(folder, &made_for, &making::STEPS);
     let mut course = Course { now: 1, of: usize::from(!missing.is_empty()) + usize::from(!job.is_done()) };
-    if make(game, folder, &made_for, &course)? {
+    if make(place, &made_for, &course)? {
         course.now += 1;
     }
     if wants_raw(&place.settings, |var| std::env::var(var).ok()) && making::wants_raw(folder, &made_for) {
@@ -338,7 +344,7 @@ fn pipelines(place: &Place, made_for: &str, job: &prepare::Job, course: &mut Cou
         }
         println!("native         the file of the game's programs came to harm on the disk since it was made");
         course.of += 1;
-        make(&place.game, &place.folder, made_for, course)?;
+        make(place, made_for, course)?;
         course.now += 1;
     }
     // On a Radeon the game does not begin silently with nothing compiled: the launcher asks the player. (Elsewhere it does, as ever: what a draw needs is
@@ -451,19 +457,73 @@ fn list(folder: &Path, game: &Path, from: &[PathBuf]) {
 
 /// Has the files made that are missing or of another version, in a process of its own (what the converter is told of the card counts for all of a
 /// process). Whether there were any.
-fn make(game: &Path, folder: &Path, build: &str, course: &Course) -> Result<bool> {
+///
+/// One that crashes is started again by itself, a bounded number of times ([`crashed`]). Each crash stands in a log of its own, `...-making.log`, which the
+/// launcher shows and its report has.
+fn make(place: &Place, build: &str, course: &Course) -> Result<bool> {
+    let Place { game, folder, .. } = place;
     let missing = making::missing(folder, build, &making::STEPS);
     if missing.is_empty() {
         return Ok(false);
     }
     making::can(folder, build, &missing)?;
-    println!("native         made from the game's files now: {}", missing.iter().map(|step| step.file).collect::<Vec<_>>().join(", "));
-    let mut other = Command::new(std::env::current_exe()?);
-    let (ended, failed) = course.through(other.arg("native-make").args([game, folder]).arg(build))?;
-    if !ended.success() {
-        bail!("the files were not made: {}", failed.unwrap_or_else(|| ended.to_string()));
+    let files = missing.iter().map(|step| step.file).collect::<Vec<_>>().join(", ");
+    println!("native         made from the game's files now: {files}");
+    let log = place.log("making");
+    let write = |notes: &str, told: &[String]| {
+        if let Some(log) = &log {
+            let _ = std::fs::write(log, format!("xiaohu-native  {} {}\n\n{notes}{}\n", crate::build_name(), crate::commit(), told.join("\n")));
+        }
+    };
+    let mut tries = crashed::Tries::of_the_pack();
+    let (mut notes, mut told) = (String::new(), Vec::new());
+    loop {
+        crashed::forget(folder);
+        let mut other = Command::new(std::env::current_exe()?);
+        other.arg("native-make").args([game, folder]).arg(build);
+        tries.tell(&mut other);
+        let mut far = String::new();
+        let (ended, failed) = course.heard(&mut other, &mut |line| {
+            if let Some(percent) = steps::percent(line) {
+                far = format!(", at {percent} %");
+            }
+        })?;
+        if ended.success() {
+            crashed::forget(folder);
+            if tries.crashes > 0 {
+                let without = tries.left_out().map_or(String::new(), |all| format!(", without {all}: what is drawn with those is left out"));
+                println!("native         {files} was made after {} crashes{without}", tries.crashes);
+                told.push(format!("then {files} was made{without}"));
+                write(&notes, &told);
+            }
+            return Ok(true);
+        }
+        let left = crashed::left(folder);
+        // (Another start would find as little.)
+        if failed.is_none() && left.wanted_memory(ended) {
+            told.push(format!("then it ended for want of memory: {ended}{far}"));
+            write(&format!("{notes}{}\n", left.text), &told);
+            bail!(
+                "there was not enough memory (RAM and page file) to make the game's shaders ({files}). What was made is kept. Close other programs, let Windows manage the page file and try again, or play with Classic"
+            );
+        }
+        if failed.is_some() || !crashed::is_crash(ended) {
+            bail!("the files were not made: {}", failed.unwrap_or_else(|| ended.to_string()));
+        }
+        let again = tries.crashed(&left);
+        let at = left.crash.unwrap_or_else(|| "it could not say where".to_owned());
+        notes += &format!("{}\n", left.text);
+        told.push(format!("crash {} of making {files}: {ended}{far}; {at}", tries.crashes));
+        write(&notes, &told);
+        if !again {
+            bail!(
+                "making the game's shaders ({files}) crashed {} times, now with {ended}. What was made is kept. Restart the PC, close overlays, take back any overclocking and try again, or play with Classic",
+                tries.crashes
+            );
+        }
+        // (The launcher knows this line: `ConvertFrom-NativeLine`.)
+        println!("native         the program that makes the shaders crashed ({ended}{far}; {at}); it goes on");
     }
-    Ok(true)
 }
 
 /// Whether ray tracing is on for this run: on by default, off if `XIAOHU_NATIVE_PC_RENDER_RAYS=0`, or if `XIAOHU_NATIVE_RAY_TRACING` (else `ray_tracing` in
@@ -478,6 +538,13 @@ fn rays_on(asked: &impl Fn(&str) -> Option<String>, kept: impl Fn(&str) -> Optio
         _ => Some(false),
     };
     !is_off(asked("XIAOHU_NATIVE_RAY_TRACING").as_deref()).or_else(|| is_off(kept("ray_tracing").as_deref())).unwrap_or(false)
+}
+
+/// Whether the native program will draw with what "Faster ray tracing on NVIDIA" asks for (its `render/faster_rays.rs`): by the environment, or by the row,
+/// which its menu keeps in a file of its own beside the settings; and with ray tracing alone.
+fn faster_rays(settings: &Path, asked: impl Fn(&str) -> Option<String>) -> bool {
+    let row = crate::host::setting(&settings.with_file_name("menu_style.ini"), "faster_rays");
+    is_on(asked("XIAOHU_NATIVE_FASTER_RAYS").as_deref(), row.as_deref()) && rays_on(&asked, |key| crate::host::setting(settings, key))
 }
 
 /// Whether the native program will take the raw forms of the programs behind the reflections: ray tracing is on, and Ray Reconstruction and raw reflections
@@ -501,7 +568,7 @@ fn raw_by(own: &Path, game: &Path, build: &str) -> Option<String> {
 /// Has the raw forms of the programs behind the reflections made.
 fn raw(game: &Path, folder: &Path, build: &str) -> Result<()> {
     println!("native         made from the game's files now: the programs for raw reflections");
-    unseen("native-raw", game, folder, build)
+    unseen("native-raw", game, folder, build).map(|some| making::once_more(folder, build, "render.raw.pack", some))
 }
 
 /// Has the programs converted that the game asked for in vain in earlier runs, if there are new ones: its own files do not have them, so mods brought
@@ -511,22 +578,38 @@ fn more(game: &Path, folder: &Path, build: &str, wanted: &Path) -> Result<()> {
     if !making::wants_more(folder, build, new > 0) {
         return Ok(());
     }
+    making::room_for_more(folder, build)?;
     println!("native         programs the game's own files do not have are converted now ({new} new): mods bring such");
-    unseen("native-more", game, folder, build).inspect_err(|_| making::no_more(folder, build))
+    let some = unseen("native-more", game, folder, build).inspect_err(|_| making::no_more(folder, build))?;
+    making::once_more(folder, build, "render.more.pack", some);
+    Ok(())
 }
 
 /// Has a few programs made in a process of its own: what the converter is told of the card counts for all of a process. (Some seconds, without a window.)
-fn unseen(what: &str, game: &Path, folder: &Path, build: &str) -> Result<()> {
+/// Whether some were left out because it crashed at them.
+fn unseen(what: &str, game: &Path, folder: &Path, build: &str) -> Result<bool> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut other = Command::new(std::env::current_exe()?);
-    let ended = other.arg(what).args([game, folder]).arg(build).stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()?;
-    let said = String::from_utf8_lossy(&ended.stdout);
-    said.lines().filter(|line| line.starts_with("native ")).for_each(|line| println!("{line}"));
-    if !ended.status.success() {
+    let mut tries = crashed::Tries::of_a_few();
+    loop {
+        crashed::forget(folder);
+        let mut other = Command::new(std::env::current_exe()?);
+        tries.tell(&mut other);
+        let ended = other.arg(what).args([game, folder]).arg(build).stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()?;
+        let said = String::from_utf8_lossy(&ended.stdout);
+        said.lines().filter(|line| line.starts_with("native ")).for_each(|line| println!("{line}"));
+        if ended.status.success() {
+            crashed::forget(folder);
+            return Ok(tries.left_out().is_some());
+        }
+        // (One bad program is to take nothing from the others.)
+        let left = crashed::left(folder);
+        if crashed::is_crash(ended.status) && !left.wanted_memory(ended.status) && tries.crashed(&left) {
+            println!("native         that crashed ({}) and is tried once more", ended.status);
+            continue;
+        }
         bail!("{}", said.lines().find_map(|line| line.strip_prefix(steps::FAILED)).unwrap_or("its process ended early"));
     }
-    Ok(())
 }
 
 /// Whether the program is running: Windows lets nobody write a file that is.
@@ -585,8 +668,14 @@ pub(crate) fn helper() -> Option<i32> {
             println!("{}", card::look());
             Ok(0)
         }
-        ("native-make", [game, folder, build]) => making::all(game, folder, &build.to_string_lossy(), &making::STEPS).map(|()| 0),
-        ("native-raw", [game, folder, build]) => making::raw(game, folder, &build.to_string_lossy()).map(|()| 0),
+        ("native-make", [game, folder, build]) => {
+            crashed::begin(folder, "render.pack", &build.to_string_lossy());
+            making::all(game, folder, &build.to_string_lossy(), &making::STEPS).map(|()| 0)
+        }
+        ("native-raw", [game, folder, build]) => {
+            crashed::begin(folder, "render.raw.pack", &build.to_string_lossy());
+            making::raw(game, folder, &build.to_string_lossy()).map(|()| 0)
+        }
         ("native-more", [game, folder, build]) => {
             // (What a mod brings may be anything: the game does not wait for ever for it.)
             std::thread::spawn(|| {
@@ -594,6 +683,7 @@ pub(crate) fn helper() -> Option<i32> {
                 println!("{}not done within {} s", steps::FAILED, PATIENCE_FOR_MODS.as_secs());
                 std::process::exit(1);
             });
+            crashed::begin(folder, "render.more.pack", &build.to_string_lossy());
             making::more(game, folder, &build.to_string_lossy()).map(|()| 0)
         }
         ("native-prepare", job) => prepare::Job::read(job).and_then(|job| job.before_play()),
@@ -731,6 +821,24 @@ mod tests {
         // Their random numbers alone.
         assert!(wants("ray_reconstruction = on\nrr_raw = off\n", &[("XIAOHU_NATIVE_RR_OWN_NUMBERS", "1")]));
         assert!(!wants("ray_reconstruction = off\n", &[("XIAOHU_NATIVE_RR_OWN_NUMBERS", "1")]) && !wants("ray_reconstruction = on\n", &[("XIAOHU_NATIVE_RR_OWN_NUMBERS", "0")]));
+    }
+
+    #[test]
+    fn faster_rays_are_wanted_as_the_native_menu_keeps_them() {
+        let at = Scratch::new("faster-rays");
+        let settings = at.0.join("settings.ini");
+        let wants = |menu: &str, text: &str, set: &'static [(&str, &str)]| {
+            std::fs::write(at.0.join("menu_style.ini"), menu).unwrap();
+            std::fs::write(&settings, text).unwrap();
+            faster_rays(&settings, |var| set.iter().find(|(name, _)| *name == var).map(|(_, value)| (*value).to_owned()))
+        };
+        assert!(!wants("", "", &[]) && !wants("faster_rays = 0\n", "", &[]) && wants("faster_rays = 1\n", "", &[]));
+        // (It is no setting, and what somebody says outside goes first.)
+        assert!(!wants("", "faster_rays = 1\n", &[]));
+        assert!(wants("", "", &[("XIAOHU_NATIVE_FASTER_RAYS", "1")]) && !wants("faster_rays = 1\n", "", &[("XIAOHU_NATIVE_FASTER_RAYS", "0")]));
+        // Nothing without rays.
+        assert!(!wants("faster_rays = 1\n", "ray_tracing = off\n", &[]) && wants("faster_rays = 1\n", "ray_tracing = hardware\n", &[]));
+        assert!(!wants("faster_rays = 1\n", "", &[("XIAOHU_NATIVE_PC_RENDER_RAYS", "0")]));
     }
 
     #[test]

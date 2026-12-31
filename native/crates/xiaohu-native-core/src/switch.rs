@@ -15,12 +15,11 @@ use std::sync::OnceLock;
 /// recording take equally long, and what one of them gains the other loses.
 const LESS_WORK: &str = "XIAOHU_NATIVE_LESS_WORK";
 /// The tick's jobs in fewer steps; then room, look-ups, what has not changed, and counting for those who record. (Not among them: `PC_WARM_WAKES`, which changes how the
-/// engine's workers sleep, and `PC_BARRIERS_IN_PLACE` and `PC_VIEWS_V2`, which spare little. Each of these waits for runs of its own.)
-const LESS: [&str; 7] = [
-    "XIAOHU_NATIVE_PC_WORLD_JOBS",
+/// engine's workers sleep, and `PC_BARRIERS_IN_PLACE` and `PC_VIEWS_V2`, which spare little. Each of these waits for runs of its own. Nor, since they were read once
+/// more: `PC_WORLD_JOBS`, whose results nobody checks in a player's game, and `PC_FRAME_HEAP_FAST`, where a thread may take a piece of the frame before while a heap turns.)
+const LESS: [&str; 5] = [
     "XIAOHU_NATIVE_PC_HOT_LOOPS",
     "XIAOHU_NATIVE_PC_USED_COUNTS",
-    "XIAOHU_NATIVE_PC_FRAME_HEAP_FAST",
     "XIAOHU_NATIVE_PC_DRAW_FAST",
     "XIAOHU_NATIVE_PC_RECORDER_V2",
     "XIAOHU_NATIVE_RENDER_APART",

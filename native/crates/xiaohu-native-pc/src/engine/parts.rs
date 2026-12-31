@@ -61,7 +61,7 @@ impl Part {
             When::Never => false,
         };
         let said = std::env::var_os(self.switch).is_some().then(|| xiaohu_native_core::switch::on(self.switch));
-        let named = rt_faster(self.switch) || xiaohu_native_core::switch::less_work(self.switch);
+        let named = rt_faster(self.switch) || rt_off_look(self.switch) || xiaohu_native_core::switch::less_work(self.switch) || crate::render::faster_rays::asks(self.switch);
         said.unwrap_or_else(|| takes_turns(self.word) || named || by_itself())
     }
 
@@ -348,15 +348,36 @@ fn is_rt_faster(switch: &str, steps: bool, calm: bool) -> bool {
 /// Whether that one word asks for the part with this switch. (Nothing is kept of it: other parts ask before the menu's file has said the word.)
 fn rt_faster(switch: &str) -> bool {
     use xiaohu_native_core::switch::on;
-    if !is_rt_faster(switch, false, false) || !on(RT_FASTER) {
+    let by_another = crate::render::faster_rays::asks(RT_FASTER);
+    if !is_rt_faster(switch, false, false) || !(on(RT_FASTER) || by_another) {
         return false;
     }
     // (In two pieces: that switch comes into the tree with its programs, and into the list of all switches with them.)
     let steps = on(concat!("XIAOHU_NATIVE_", "STEPS_BY_HAND"));
     let calm = on(CALM_REFLECTIONS.switch) || takes_turns(CALM_REFLECTIONS.word);
     let there = is_rt_faster(switch, steps, calm);
-    tracing::info!("the engine: {switch} is {} ({RT_FASTER}=1)", if there { "asked for" } else { "left out, for another program of ours runs in its place" });
+    let word = if by_another { crate::render::faster_rays::SWITCH } else { RT_FASTER };
+    tracing::info!("the engine: {switch} is {} ({word}=1)", if there { "asked for" } else { "left out, for another program of ours runs in its place" });
     there
+}
+
+/// `XIAOHU_NATIVE_RT_OFF_LOOK=1` (off by itself): [`ROOM_CONTRAST`], [`REFLECT_ROOM`], [`GLASS_SEES`] and [`AIR_LAMPS`] together, for rooms and
+/// reflections without ray tracing. [`SKY_LIGHT`] and [`REFLECT_SKY`] stay off, so roofs and bridges do not take the open sky's light. What a switch of
+/// their own says goes first; with ray tracing on none of the four runs.
+const RT_OFF_LOOK: &str = "XIAOHU_NATIVE_RT_OFF_LOOK";
+
+/// Whether the part with this switch is one of the four for rooms and reflections without rays.
+fn is_rt_off_look(switch: &str) -> bool {
+    [ROOM_CONTRAST.switch, REFLECT_ROOM.switch, GLASS_SEES.switch, AIR_LAMPS.switch].contains(&switch)
+}
+
+/// Whether that one word asks for the part with this switch.
+fn rt_off_look(switch: &str) -> bool {
+    if !is_rt_off_look(switch) || !xiaohu_native_core::switch::on(RT_OFF_LOOK) {
+        return false;
+    }
+    tracing::info!("the engine: {switch} is asked for ({RT_OFF_LOOK}=1)");
+    true
 }
 
 fn takes_turns(word: &str) -> bool {
@@ -566,6 +587,30 @@ mod tests {
         let words = [RT_FASTER, "XIAOHU_NATIVE_PC_PARTS", PROBE_REST.switch, GATHER_REST.switch, MIRROR_REST.switch];
         if words.iter().all(|name| std::env::var_os(name).is_none()) {
             assert!(three.iter().all(|part| !part.wanted()));
+        }
+    }
+
+    /// Both of these switches are named in the renderer too, by one word for several.
+    #[test]
+    fn faster_rays_ask_for_the_switches_that_are_read_here() {
+        let asks = |switch: &str| crate::render::faster_rays::PARTS.contains(&switch);
+        assert!(asks(RT_FASTER) && asks(CLOSER_THINGS.switch));
+        // (Of the parts themselves it names that one alone: the three that rest come by [`RT_FASTER`], and a switch of theirs goes first.)
+        assert_eq!(PARTS.iter().filter(|part| asks(part.switch)).count(), 1);
+    }
+
+    #[test]
+    fn one_word_asks_for_the_four_for_rooms_without_rays() {
+        let four = [&ROOM_CONTRAST, &REFLECT_ROOM, &GLASS_SEES, &AIR_LAMPS];
+        assert!(four.iter().all(|part| is_rt_off_look(part.switch)));
+        // It asks for nothing else, and never for the open sky's light or its reflections.
+        for part in PARTS.iter().filter(|part| four.iter().all(|one| one.switch != part.switch)) {
+            assert!(!is_rt_off_look(part.switch) && !rt_off_look(part.switch), "{}", part.word);
+        }
+        // Without a word nobody has it.
+        let words = [RT_OFF_LOOK, "XIAOHU_NATIVE_PC_PARTS", ROOM_CONTRAST.switch, REFLECT_ROOM.switch, GLASS_SEES.switch, AIR_LAMPS.switch];
+        if words.iter().all(|name| std::env::var_os(name).is_none()) {
+            assert!(four.iter().all(|part| !part.wanted()));
         }
     }
 

@@ -216,8 +216,9 @@ pub(super) fn in_set(switch: &str) -> bool {
 
 const MODE: &str = "XIAOHU_NATIVE_EIGHT_GB_MODE";
 /// What [`MODE`] asks for: the set by the size of the card, on every maker's, and that Windows is told which textures matter least. The textures do not move into new
-/// memory by themselves then ([`super::strayed`], `comes_back`). (Not that textures leave by our own hand, [`super::leave`], nor that new structures for rays
-/// wait, `XIAOHU_NATIVE_RAYS_WAIT`: neither has done anything in a run yet.)
+/// memory by themselves then ([`super::strayed`], `comes_back`), and so the set's `CARD_LINE` is left out ([`super::line`]).
+/// (Not that textures leave by our own hand, [`super::leave`], nor that new structures for rays wait, `XIAOHU_NATIVE_RAYS_WAIT`: neither has done anything in a
+/// run yet.)
 const MODE_PARTS: [&str; 2] = [ALL, super::files_heat::SWITCH];
 
 /// `XIAOHU_NATIVE_EIGHT_GB_MODE=1`, the row "8 GB mode" of F1 (off by itself, from the next start on): [`MODE_PARTS`] together. Nobody has measured yet what it

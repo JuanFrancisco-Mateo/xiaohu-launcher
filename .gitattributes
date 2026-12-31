@@ -10,3 +10,4 @@ native/crates/xiaohu-native-pc/src/render/hold/**/*.bin binary
 native/crates/xiaohu-native-pc/src/render/usual.bin binary
 # What the launcher prepares of the world for a new player: a list of numbers.
 scripts/world-starter.bin binary
+scripts/world-starter-50.bin binary

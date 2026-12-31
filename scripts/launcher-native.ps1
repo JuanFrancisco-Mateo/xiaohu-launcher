@@ -39,7 +39,12 @@ $NativeBuildKey = 'native_build'     # in launcher.ini, while its setup runs: 'r
 $NativeRadeonKey = 'native_radeon'  # in launcher.ini, while the last start of Native drew with a Radeon
 $NativeRunKey = 'native_run'        # and since when it runs, until it has ended
 $NativeStartVisKey = 'start_vis'    # in launcher.ini: '1' for a player who began with the values of Get-StartVisualPlan, 'offer' for one who took them
+$NativeStartPlanKey = 'start_plan'  # beside it: '2' for the presets by card. Without it the player began before them, and keeps the values of then.
 $NativeBetterPicDismissKey = 'better_pic_dismissed' # in launcher.ini, '1' once the offer of them was closed
+$NativeClassicRrFgToldKey = 'classic_rr_fg_told' # in launcher.ini, '1' once the Play page said Classic's RR/FG stay off on Native's first start
+$NativeChoseRrKey = 'native_chose_rr' # in launcher.ini, '1' when Ray Reconstruction was turned on in the launcher while Native was selected
+$NativeChoseFgKey = 'native_chose_fg' # in launcher.ini, '1' when frame generation was turned on in the launcher while Native was selected
+$NativeChoseSunKey = 'native_chose_sun_rays' # in launcher.ini, '1' when ray-traced sun shadows above low were chosen in the launcher while Native was selected
 $NativeFullKey = 'full_res'         # in launcher.ini: "Full resolution", '1' with the game's own smoothing of edges, 'dlaa' with NVIDIA's
 $NativeFullSixtyKey = 'full_res_sixty' # and '1' where "60 fps" was on before it
 $NativeStableSeconds = 60           # so long with its window up, and the start counts as a good one
@@ -61,6 +66,7 @@ $NativeEnglish = @{
     cancel          = 'Stop, go on later'
     classic         = 'Classic'
     classic_only    = 'This counts for Classic only.'
+    classic_rr_fg_off = 'Ray Reconstruction and frame generation from Classic stay off in Native until you turn them on.'
     close           = 'Close'
     fail_ended      = 'Native ended soon after its start'
     fail_last       = 'The last start of Native did not end well'
@@ -93,6 +99,7 @@ $NativeEnglish = @{
     saves_again     = 'Copy my Classic saves again'
     saves_again_ask = 'Copy your Classic saves to Native again? What Native has now is put aside, not deleted.'
     saves_aside     = 'What Native had before is in {0}.'
+    settings_kept   = 'Native kept its own game settings; those of Classic were not taken.'
     saves_busy      = 'The game or an import of saves is still running. Close it and try again.'
     saves_copied    = '{0} saves copied for Native.'
     saves_failed    = 'Your saves could not be copied, so Native was not started. Your Classic saves are unchanged. {0}'
@@ -100,6 +107,8 @@ $NativeEnglish = @{
     saves_newer     = 'Classic has newer saves than Native.'
     saves_none      = 'There are no Classic saves to copy.'
     saves_unsure    = 'It is not clear which saves Classic plays ({0}). Start Classic once, load your game, close it and try again.'
+    save_folder_for = 'SAVE FOLDER ({0})'
+    backups_folder_for = 'BACKUPS FOLDER ({0})'
     new_game        = 'Native would begin a new game.'
     go_on           = 'Start Native now?'
     storage_left    = '{0} photos or other stored files were left out.'
@@ -181,6 +190,10 @@ $NativeEnglish = @{
     pc_old_radeon   = '{0} cannot run Native: it has no mesh shaders. Native needs a Radeon RX 6000 or newer. Please play with Classic.'
     play_anyway     = 'Start the game all the same'
     step_restarted  = 'The graphics driver''s compiler stopped at a shader. It was started again and goes on; shaders it cannot do are set aside.'
+    crash_microcode = 'Processor: this Intel processor of the 13th or 14th generation runs old microcode ({0}). Without Intel''s fix ({1} or newer) such processors can crash games, most of all while shaders are prepared, and can wear out. Install the newest BIOS from the maker of your mainboard or PC.'
+    crash_worn      = 'This PC has an Intel processor of the 13th or 14th generation. Some of these stay unstable even after Intel''s update, once they are worn; we cannot tell whether yours is. Install the newest BIOS, choose "Intel Default Settings" in it, and switch XMP off for a try. If it still crashes, ask Intel''s support about an exchange.'
+    crash_memory    = 'Unstable memory or an overclock can cause such crashes. If it crashes again, switch XMP or EXPO off in the BIOS for a try.'
+    step_again      = 'Making the shaders stopped unexpectedly. It was started again by itself and goes on from there; this may take a little longer.'
     step_waiting    = 'The graphics driver has been busy with a few shaders for a while. That can take some minutes; if it does not finish, they are set aside and the rest goes on.'
     scale_kept      = 'The upscaler quality chosen in the settings ({0}) counts here, not the render scale above.'
     use_classic     = 'Play with Classic'
@@ -250,6 +263,178 @@ function Get-NativeFirstMeeting($Menu, $Place, [string]$GameDir = '') {
     if (Get-EngineNoted $Menu) { return '' }
     try { if (-not (Test-NativeSaves @{ Title = (Get-ClassicSaveSource $Place $GameDir).At })) { return '' } } catch { }
     return $(if (Test-NativeSaves $Place) { 'kept' } else { 'copy' })
+}
+$NativeRanFiles = @('settings.ini', 'menu_style.ini', 'crashes.log', 'lost-with.txt', 'lost-beside.txt', 'watch-the-card.txt', 'profiles.txt', 'benchmark.txt')
+$NativeRanDirs = @('GraphicsProfiles', 'profiles')
+$NativeClassicRrKeys = @('XIAOHU_REFL_RAYS_HIGH', 'VICTORY_REFL_RAYS_HIGH', 'XIAOHU_DLSS_RR_SHADOWS', 'VICTORY_DLSS_RR_SHADOWS')
+$NativeClassicFgKeys = @('VICTORY_MENU_FRAMEGEN', 'XIAOHU_FRAME_GENERATION', 'VICTORY_FRAME_GENERATION', 'XIAOHU_FRAMEGEN', 'XIAOHU_FRAMEGEN_X', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_FSR_FRAMEGEN', 'VICTORY_MVFG', 'GTA6_FRAMEGEN_X')
+
+# Whether <Title>\saves holds any save written or updated by Native itself (as opposed to an untouched Classic copy).
+function Test-NativeOwnSaves($Place) {
+    if (-not $Place -or -not $Place.Title) { return $false }
+    $saves = ConvertTo-LongPath (Join-Path $Place.Title 'saves')
+    if (-not [IO.Directory]::Exists($saves)) { return $false }
+    $files = New-Object System.Collections.Generic.List[IO.FileInfo]
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($saves)
+    try {
+        while ($stack.Count -gt 0) {
+            $cur = $stack.Pop()
+            foreach ($sub in [IO.Directory]::GetDirectories($cur)) {
+                if (-not (Test-LinkFolder $sub)) { $stack.Push($sub) }
+            }
+            foreach ($f in [IO.Directory]::GetFiles($cur)) {
+                $files.Add((New-Object IO.FileInfo($f)))
+            }
+        }
+    } catch { return $true }
+    if ($files.Count -eq 0) { return $false }
+    $seed = ConvertTo-LongPath (Join-Path $Place.Title 'seeded-from.txt')
+    if (-not [IO.File]::Exists($seed)) { return $true }
+    $seeded = @{}
+    try {
+        foreach ($line in [IO.File]::ReadAllLines($seed)) {
+            if ($line -match '^[0-9a-fA-F]{64}  (.+)$') {
+                $seeded[$Matches[1].Trim().Replace('\', '/').ToLowerInvariant()] = $true
+            }
+        }
+        $seedTime = [IO.File]::GetLastWriteTimeUtc($seed)
+    } catch { return $true }
+    if ($seeded.Count -eq 0) { return $true }
+    $prefix = (ConvertTo-PlainPath $Place.Title).TrimEnd('\') + '\'
+    foreach ($fi in $files) {
+        $full = ConvertTo-PlainPath $fi.FullName
+        if (-not $full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        $rel = $full.Substring($prefix.Length).Replace('\', '/').ToLowerInvariant()
+        if (-not $seeded.ContainsKey($rel)) { return $true }
+        if ($fi.LastWriteTimeUtc -gt $seedTime.AddSeconds(2)) { return $true }
+    }
+    return $false
+}
+
+# True only when Native's title folder is known and has no settings.ini, no post-start marker, and no saves written by Native itself.
+function Test-NativeFirstStart($Place) {
+    if (-not $Place -or $Place.Trouble -or -not $Place.Title) { return $false }
+    foreach ($name in $NativeRanFiles) {
+        $at = Join-Path $Place.Title $name
+        if ([IO.File]::Exists((ConvertTo-LongPath $at)) -and -not ($name -eq 'menu_style.ini' -and (Test-NativeMenuOnlyMods $at))) { return $false }
+    }
+    foreach ($name in $NativeRanDirs) {
+        if ([IO.Directory]::Exists((ConvertTo-LongPath (Join-Path $Place.Title $name)))) { return $false }
+    }
+    if (Test-NativeOwnSaves $Place) { return $false }
+    return $true
+}
+
+# Whether Classic's own files (victory-settings.txt or Classic's settings.ini) turn Ray Reconstruction on.
+function Test-ClassicHasRr($Menu, [hashtable]$GameIni = @{}) {
+    $refl = ''
+    foreach ($k in 'XIAOHU_REFL_RAYS_HIGH', 'VICTORY_REFL_RAYS_HIGH') { if ($Menu -and $Menu.Contains($k) -and "$($Menu[$k])".Trim() -ne '') { $refl = "$($Menu[$k])".Trim().ToLowerInvariant(); break } }
+    if (-not $refl -and $GameIni -and $GameIni.Contains('reflection_rays')) { $refl = "$($GameIni['reflection_rays'])".Trim().ToLowerInvariant() }
+    $rrSh = ''
+    foreach ($k in 'XIAOHU_DLSS_RR_SHADOWS', 'VICTORY_DLSS_RR_SHADOWS') { if ($Menu -and $Menu.Contains($k) -and "$($Menu[$k])".Trim() -ne '') { $rrSh = "$($Menu[$k])".Trim().ToLowerInvariant(); break } }
+    if (-not $rrSh -and $GameIni -and $GameIni.Contains('dlss_rr_shadows')) { $rrSh = "$($GameIni['dlss_rr_shadows'])".Trim().ToLowerInvariant() }
+    return ($refl -in '3', 'reconstructed', 'rr' -or $rrSh -in '1', 'on', 'true', 'yes')
+}
+
+# Whether Classic's own files (victory-settings.txt or Classic's settings.ini) turn frame generation on.
+function Test-ClassicHasFg($Menu, [hashtable]$GameIni = @{}) {
+    $fg = ''
+    foreach ($k in $NativeClassicFgKeys) {
+        if ($Menu -and $Menu.Contains($k) -and "$($Menu[$k])".Trim() -ne '') { $fg = "$($Menu[$k])".Trim().ToLowerInvariant(); break }
+    }
+    if (-not $fg -and $GameIni -and $GameIni.Contains('frame_generation')) { $fg = "$($GameIni['frame_generation'])".Trim().ToLowerInvariant() }
+    return ($fg -notin '', '0', 'off', 'false', 'no' -and $fg -match '^(?:[1-6]x?|on|true|yes)$')
+}
+
+# Whether Classic turns on RR or FG that has NOT already been explicitly chosen while Native was selected.
+function Test-ClassicHasRrOrFg($Menu, [hashtable]$GameIni = @{}, [hashtable]$LauncherIni = @{}) {
+    $keepRr = [bool]($LauncherIni -and "$($LauncherIni[$NativeChoseRrKey])" -eq '1')
+    $keepFg = [bool]($LauncherIni -and "$($LauncherIni[$NativeChoseFgKey])" -eq '1')
+    return ((-not $keepRr -and (Test-ClassicHasRr $Menu $GameIni)) -or (-not $keepFg -and (Test-ClassicHasFg $Menu $GameIni)))
+}
+
+# Value for XIAOHU_NATIVE_CHOSEN: keys the player explicitly chose in the launcher while Native was selected.
+function Get-NativeChosenForNative([hashtable]$LauncherIni = @{}) {
+    if (-not $LauncherIni) { return '' }
+    $keep = @()
+    if ("$($LauncherIni[$NativeChoseRrKey])" -eq '1') { $keep += 'ray_reconstruction' }
+    if ("$($LauncherIni[$NativeChoseFgKey])" -eq '1') { $keep += 'frame_generation' }
+    if ("$($LauncherIni[$NativeChoseSunKey])" -eq '1') { $keep += 'rt_directional_shadows' }
+    return ($keep -join ',')
+}
+
+# Updates native_chose_rr / native_chose_fg / native_chose_sun_rays in $Ini after a Settings-page row change; returns $true if $Ini changed.
+function Set-NativeChosenFromRow([hashtable]$Ini, [string]$Engine, [string]$RowId, [string]$ChoiceId, $Entries = $null, [hashtable]$GameIni = @{}) {
+    if ($Ini -and $RowId -eq 'rt_directional_shadows') {
+        # (Any other choice takes the mark back, also one made for Classic.)
+        $sun = $Engine -eq 'native' -and "$ChoiceId".Trim() -in 'medium', 'high', 'ultra'
+        if ($sun -eq ("$($Ini[$NativeChoseSunKey])" -eq '1')) { return $false }
+        if ($sun) { $Ini[$NativeChoseSunKey] = '1' } else { $Ini.Remove($NativeChoseSunKey) }
+        return $true
+    }
+    if (-not $Ini -or $RowId -notin 'frame_generation', 'reflection_rays', 'dlss_rr_shadows') { return $false }
+    $c = "$ChoiceId".Trim().ToLowerInvariant()
+    $map = @{}
+    foreach ($e in @($Entries)) { if ($e -and $e.Kind -eq 'setting' -and "$($e.Name)".Trim()) { $map[$e.Name.Trim().ToUpperInvariant()] = "$($e.Value)" } }
+    $setKey = {
+        param([string]$Key, [bool]$On)
+        if ($On) {
+            if ($Engine -eq 'native' -and "$($Ini[$Key])" -ne '1') { $Ini[$Key] = '1'; return $true }
+            return $false
+        }
+        if ($Ini.ContainsKey($Key)) { $Ini.Remove($Key); return $true }
+        return $false
+    }
+    if ($RowId -eq 'frame_generation') {
+        $on = $c -notin '', 'default', '0', 'off', 'false', 'no' -and $c -match '^(?:[1-6]x?|on|true|yes)$'
+        return (& $setKey $NativeChoseFgKey $on)
+    }
+    $otherOn = if ($RowId -eq 'reflection_rays') {
+        $sh = ''
+        foreach ($k in 'XIAOHU_DLSS_RR_SHADOWS', 'VICTORY_DLSS_RR_SHADOWS') { if ($map.Contains($k) -and "$($map[$k])".Trim() -ne '') { $sh = "$($map[$k])".Trim().ToLowerInvariant(); break } }
+        if (-not $sh -and $GameIni -and $GameIni.Contains('dlss_rr_shadows')) { $sh = "$($GameIni['dlss_rr_shadows'])".Trim().ToLowerInvariant() }
+        $sh -in '1', 'on', 'true', 'yes'
+    } else {
+        $rf = ''
+        foreach ($k in 'XIAOHU_REFL_RAYS_HIGH', 'VICTORY_REFL_RAYS_HIGH') { if ($map.Contains($k) -and "$($map[$k])".Trim() -ne '') { $rf = "$($map[$k])".Trim().ToLowerInvariant(); break } }
+        if (-not $rf -and $GameIni -and $GameIni.Contains('reflection_rays')) { $rf = "$($GameIni['reflection_rays'])".Trim().ToLowerInvariant() }
+        $rf -in '3', 'reconstructed', 'rr'
+    }
+    $thisOn = if ($RowId -eq 'reflection_rays') { $c -in '3', 'reconstructed', 'rr' } else { $c -in '1', 'on', 'true', 'yes' }
+    if ($thisOn) { return (& $setKey $NativeChoseRrKey $true) }
+    if ($otherOn) { return $false }
+    return (& $setKey $NativeChoseRrKey $false)
+}
+
+# Updates native_chose_rr / native_chose_fg in $Ini after raw victory-settings.txt edits; returns $true if $Ini changed.
+function Set-NativeChosenFromKeys([hashtable]$Ini, [string]$Engine, [string[]]$Names, $Entries = $null, [hashtable]$GameIni = @{}) {
+    if (-not $Ini -or -not $Names -or -not $Names.Count) { return $false }
+    $upper = @($Names | ForEach-Object { "$_".Trim().ToUpperInvariant() })
+    $hitRr = @($upper | Where-Object { $_ -in $NativeClassicRrKeys }).Count -gt 0
+    $hitFg = @($upper | Where-Object { $_ -in $NativeClassicFgKeys }).Count -gt 0
+    if (-not $hitRr -and -not $hitFg) { return $false }
+    $map = @{}
+    foreach ($e in @($Entries)) { if ($e -and $e.Kind -eq 'setting' -and "$($e.Name)".Trim()) { $map[$e.Name.Trim().ToUpperInvariant()] = "$($e.Value)" } }
+    $dirty = $false
+    if ($hitRr) {
+        if (Test-ClassicHasRr $map $GameIni) { if ($Engine -eq 'native' -and "$($Ini[$NativeChoseRrKey])" -ne '1') { $Ini[$NativeChoseRrKey] = '1'; $dirty = $true } }
+        elseif ($Ini.ContainsKey($NativeChoseRrKey)) { $Ini.Remove($NativeChoseRrKey); $dirty = $true }
+    }
+    if ($hitFg) {
+        if (Test-ClassicHasFg $map $GameIni) { if ($Engine -eq 'native' -and "$($Ini[$NativeChoseFgKey])" -ne '1') { $Ini[$NativeChoseFgKey] = '1'; $dirty = $true } }
+        elseif ($Ini.ContainsKey($NativeChoseFgKey)) { $Ini.Remove($NativeChoseFgKey); $dirty = $true }
+    }
+    return $dirty
+}
+
+# One-time Play-page line on a player's first start of Native when Classic has unchosen RR or FG on.
+function Get-NativeClassicRrFgNotice([string]$Engine, $Place, $Menu, [hashtable]$GameIni = @{}, [hashtable]$LauncherIni = @{}, [bool]$ShownThisRun = $false, [string]$Language = '') {
+    if ($Engine -ne 'native') { return '' }
+    if (-not (Test-NativeFirstStart $Place)) { return '' }
+    if (-not (Test-ClassicHasRrOrFg $Menu $GameIni $LauncherIni)) { return '' }
+    if (-not $ShownThisRun -and $LauncherIni -and "$($LauncherIni[$NativeClassicRrFgToldKey])" -eq '1') { return '' }
+    return (Get-NativeText 'classic_rr_fg_off' @() $Language)
 }
 
 # What the starter files of the Radeon test ask for (PLAY-NATIVE-RADEON.cmd, PLAY-NATIVE-RADEON-RAYS.cmd: XIAOHU_NATIVE_TRY; in a
@@ -777,6 +962,74 @@ function Get-EngineSavesText($Place, [string]$ClassicSaves, [string]$Engine, [st
     return ($lines -join "`n`n")
 }
 
+# Where the chosen engine keeps its saves and backups (for the Saves page and "Open Save Folder").
+# Native's folder comes from Get-NativePlace (also when moved via XIAOHU_NATIVE_DATA_DIR or XIAOHU_HOME).
+function Get-EngineSavePaths($Menu, [string]$Repo, [string]$Engine, $ClassicPaths) {
+    $hasNative = [bool](Get-NativeExe $Repo)
+    if ($Engine -eq 'native' -and $hasNative) {
+        $place = Get-NativePlace $Menu $Repo
+        $titleDir = if ($place.Title) { [string]$place.Title } else { '' }
+        return @{
+            Engine     = 'native'
+            ShowEngine = $true
+            DataDir    = [string]$place.Data
+            TitleDir   = $titleDir
+            SavesDir   = if ($titleDir) { Join-Path $titleDir 'saves' } else { '' }
+            BackupsDir = if ($titleDir) { Join-Path $titleDir 'save-backups' } else { '' }
+            Trouble    = [string]$place.Trouble
+            Classic    = $ClassicPaths
+        }
+    }
+    return @{
+        Engine     = 'classic'
+        ShowEngine = $hasNative
+        DataDir    = if ($ClassicPaths) { [string]$ClassicPaths.DataDir } else { '' }
+        TitleDir   = if ($ClassicPaths) { [string]$ClassicPaths.TitleDir } else { '' }
+        SavesDir   = if ($ClassicPaths) { [string]$ClassicPaths.SavesDir } else { '' }
+        BackupsDir = if ($ClassicPaths) { [string]$ClassicPaths.BackupsDir } else { '' }
+        Trouble    = if ($ClassicPaths) { [string]$ClassicPaths.Trouble } else { '' }
+        Classic    = $ClassicPaths
+    }
+}
+
+# The folder "Open Save Folder" / "Open Backups Folder" opens for the chosen engine ('' where none exists yet or there is trouble).
+function Get-EngineSaveOpenTarget($Paths, [switch]$Backups) {
+    if (-not $Paths -or $Paths.Trouble) { return '' }
+    $order = if ($Backups) { @($Paths.BackupsDir, $Paths.TitleDir) } else { @($Paths.SavesDir, $Paths.TitleDir, $Paths.DataDir) }
+    foreach ($dir in $order) {
+        if ($dir -and [IO.Directory]::Exists((ConvertTo-LongPath $dir 300))) { return (ConvertTo-PlainPath $dir) }
+    }
+    return ''
+}
+
+# Read-only container and backup counts for the Saves page; safe on long, Unicode, read-only and cloud folders in PS 5.1 and 7.
+function Get-EngineSaveSummary($Paths) {
+    $o = @{ SavesExists = $false; Containers = 0; Backups = 0 }
+    if (-not $Paths -or $Paths.Trouble) { return $o }
+    $savesLong = if ($Paths.SavesDir) { ConvertTo-LongPath $Paths.SavesDir 300 } else { '' }
+    if ($savesLong -and [IO.Directory]::Exists($savesLong)) {
+        $o.SavesExists = $true
+        try {
+            $scidLong = "$($savesLong.TrimEnd('\'))\0009000000000001\00000000-0000-0000-0000-0000$($NativeTitle.ToLowerInvariant())"
+            if ([IO.Directory]::Exists($scidLong)) {
+                $o.Containers = @([IO.Directory]::GetDirectories($scidLong) | Where-Object {
+                        $n = [IO.Path]::GetFileName($_)
+                        $n -like '*~*' -and $n -notlike 'SettingsProfileSettings*'
+                    }).Count
+            }
+        } catch { }
+    }
+    $bakLong = if ($Paths.BackupsDir) { ConvertTo-LongPath $Paths.BackupsDir 300 } else { '' }
+    if ($bakLong -and [IO.Directory]::Exists($bakLong)) {
+        try {
+            $zipBackups = @([IO.Directory]::GetFiles($bakLong, '*.zip')).Count
+            $autoBackups = @([IO.Directory]::GetDirectories($bakLong) | Where-Object { [IO.Path]::GetFileName($_) -match '^(?:saves|zero-id-recovery)-\d{8}-\d{6}(-[1-9]\d*)?$' }).Count
+            $o.Backups = $zipBackups + $autoBackups
+        } catch { }
+    }
+    return $o
+}
+
 # What an import of saves, which goes to Classic, means for Native: 'ask' where Native has saves of its own (it takes Classic's over only
 # once, so it would go on with those), 'first' where it was chosen and has none yet, '' where the player has nothing to do with it.
 function Get-ImportOffer($Place, [string]$Repo, [string]$Engine) {
@@ -789,8 +1042,9 @@ function Get-ImportOffer($Place, [string]$Repo, [string]$Engine) {
 # Native's folder. -Again: also where Native has saves; what it had is put aside whole and never deleted.
 # Returns State: kept (Native has saves of its own), copied, none (Classic has no save, and nothing was changed), busy, failed.
 # Saves; Left: saves no version of which is whole; StorageLeft: stored files left out; Aside; Why.
+# SettingsKept: Native went on with its own game settings, and Classic has others.
 function Copy-ClassicSaves($Place, [string]$GameDir = '', [switch]$Again, [int64]$FreeMB = -2, [scriptblock]$Running = { @(Get-GameProcesses).Count -gt 0 }) {
-    $o = @{ State = 'failed'; Saves = 0; Left = 0; StorageLeft = 0; Aside = ''; Why = '' }
+    $o = @{ State = 'failed'; Saves = 0; Left = 0; StorageLeft = 0; Aside = ''; SettingsKept = $false; Why = '' }
     if ($Place.Trouble) { $o.Why = $Place.Trouble; return $o }
     $lock = $null; $owner = $null
     $stage = Join-Path $Place.Data ".seed-native-$([guid]::NewGuid().ToString())"
@@ -855,6 +1109,24 @@ function Copy-ClassicSaves($Place, [string]$GameDir = '', [switch]$Again, [int64
         if ((Get-PathKind $trophies) -eq 'file') { [void]$jobs.Add(@{ From = $trophies; To = 'achievements.txt'; Size = 0 }) }
         $o.StorageLeft = $left.N
         if (-not $jobs.Count) { $o.State = 'none'; return $o }
+        # The game's own settings, one container after the other. Native's stay where the player changed them there, and where Classic brings none.
+        # Classic's come where Native has no game yet, where Native's hold nothing, and where Native's are still what the last copy brought.
+        $own = @()
+        $natSet = try { Get-NativeSettingsJobs $Place } catch { if ($Again) { throw }; @{ Slots = @(); Jobs = @() } }   # (They lie aside whole: no reason not to play.)
+        foreach ($rel in $natSet.Slots) {
+            $mine = @($natSet.Jobs | Where-Object { $_.To.StartsWith("$rel\", [StringComparison]::OrdinalIgnoreCase) })
+            $theirs = @($jobs | Where-Object { $_.To.StartsWith("$rel\", [StringComparison]::OrdinalIgnoreCase) })
+            if ($theirs.Count) {
+                $a = Get-SettingsSums $mine; $b = Get-SettingsSums $theirs
+                if ($b.Holds -and (-not $has -or -not $a.Holds -or (Test-SettingsSeeded $Place $rel $a.Sums))) { continue }
+                if (-not (Test-SameSums $a.Sums $b.Sums)) { $o.SettingsKept = $true }
+                $rest = New-Object System.Collections.ArrayList
+                foreach ($j in $jobs) { if (-not $j.To.StartsWith("$rel\", [StringComparison]::OrdinalIgnoreCase)) { [void]$rest.Add($j) } }
+                $jobs = $rest
+            }
+            $slots[$rel] = $true; $own += "own=$rel"
+            foreach ($j in $mine) { [void]$jobs.Add($j) }
+        }
         # What else is Native's own there (settings, its other profiles) goes along; its old folder stays beside it, whole.
         if ((Get-PathKind $Place.Title) -eq 'dir') {
             $title = ConvertTo-LongPath $Place.Title 300
@@ -874,7 +1146,7 @@ function Copy-ClassicSaves($Place, [string]$GameDir = '', [switch]$Again, [int64
         # Read once more as Native will read them.
         foreach ($rel in $slots.Keys) { if ($null -eq (Get-WholeSaveVersion "$new\$rel")) { throw "the copied save $([IO.Path]::GetFileName($rel)) was incomplete; close other programs that use that folder and try again" } }
         $note = @('# The saves here are a copy of those of Classic. Classic never reads this folder.',
-            "copied=$((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture))", "from=$($from.Of)", "saves=$($o.Saves)", "left_out=$($o.Left)", "stored_left_out=$($o.StorageLeft)") + @($sums)
+            "copied=$((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture))", "from=$($from.Of)", "saves=$($o.Saves)", "left_out=$($o.Left)", "stored_left_out=$($o.StorageLeft)") + $own + @($sums)
         [void](Write-FileProved ([Text.Encoding]::UTF8.GetBytes(($note -join "`r`n") + "`r`n")) "$new\seeded-from.txt")
 
         # Into its place. A cut between the two steps leaves the old one as ".swap-", which the next start puts back.
@@ -894,6 +1166,67 @@ function Copy-ClassicSaves($Place, [string]$GameDir = '', [switch]$Again, [int64
         try { if ((Get-PathKind $stage) -ne 'none') { [IO.Directory]::Delete((ConvertTo-LongPath $stage 300), $true) } } catch { }
         if ($lock) { Unlock-ClassicSaves $lock }
     }
+    return $o
+}
+
+function Test-NativeSettingsContainerName([string]$Name) {
+    return ($Name -match '^SettingsProfileSettings[^~\\/:*?"<>|]*~[0-9A-Fa-f]{16}$')
+}
+
+# The sums of a container's files by their names, and whether any of its parts holds something. (A power cut can leave a file of its full
+# length with nothing but noughts in it; its manifest does not show that.)
+function Get-SettingsSums($Jobs) {
+    $o = @{ Holds = $false; Sums = @{} }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($j in $Jobs) {
+            $bytes = if ($j.ContainsKey('Bytes')) { $j.Bytes } else { Read-HeldBytes $j.From }
+            $name = [IO.Path]::GetFileName($j.To)
+            $o.Sums[$name] = [BitConverter]::ToString($sha.ComputeHash([byte[]]$bytes)) -replace '-', ''
+            if ($name -match '^\d+$' -and -not $o.Holds) { foreach ($b in $bytes) { if ($b) { $o.Holds = $true; break } } }
+        }
+    } finally { $sha.Dispose() }
+    return $o
+}
+function Test-SameSums([hashtable]$A, [hashtable]$B) {
+    if ($A.Count -ne $B.Count) { return $false }
+    foreach ($k in $A.Keys) { if ("$($A[$k])" -ine "$($B[$k])") { return $false } }
+    return $true
+}
+# Whether Native's settings are still those the last copy brought from Classic. ("own=" in its note: they were Native's own then already.)
+function Test-SettingsSeeded($Place, [string]$Rel, [hashtable]$Sums) {
+    $seed = Join-Path $Place.Title 'seeded-from.txt'
+    if ((Get-PathKind $seed) -ne 'file') { return $false }
+    $was = @{}
+    foreach ($line in ([Text.Encoding]::UTF8.GetString((Read-HeldBytes $seed)) -split '\r?\n')) {
+        if ($line -ieq "own=$Rel") { return $false }
+        if ($line -notmatch '^([0-9a-fA-F]{64})  (.+)$') { continue }
+        $sum = $Matches[1]; $to = $Matches[2]
+        if ($to.StartsWith("$Rel\", [StringComparison]::OrdinalIgnoreCase)) { $was[[IO.Path]::GetFileName($to)] = $sum }
+    }
+    return ($was.Count -gt 0 -and (Test-SameSums $was $Sums))
+}
+
+# Native's own valid SettingsProfileSettings* containers (never follows links).
+function Get-NativeSettingsJobs($Place) {
+    $o = @{ Slots = @(); Jobs = @() }
+    if (-not $Place -or -not $Place.Title -or (Get-PathKind $Place.Title) -ne 'dir') { return $o }
+    $user = '0009000000000001'; $ours = "00000000-0000-0000-0000-0000$($NativeTitle.ToLowerInvariant())"
+    $natSaves = Join-Path $Place.Title 'saves'; $natUser = Join-Path $natSaves $user; $natScid = Join-Path $natUser $ours
+    if ((Test-LinkFolder $Place.Title) -or (Test-LinkFolder $natSaves) -or (Test-LinkFolder $natUser) -or (Test-LinkFolder $natScid)) { return $o }
+    $slots = @(); $jobs = @()
+    foreach ($slot in @(Get-SubFolders $natScid | Sort-Object)) {
+        $name = [IO.Path]::GetFileName($slot)
+        if (-not (Test-NativeSettingsContainerName $name) -or $name -match '\.' -or (Test-LinkFolder $slot)) { continue }
+        $v = Get-WholeSaveVersion $slot
+        if ($null -eq $v -or (Test-LinkFolder $v.Path) -or @($v.Files | Where-Object { Test-LinkFolder "$($v.Path)\$_" }).Count) { continue }
+        $rel = "saves\$user\$ours\$name"
+        $slots += $rel
+        foreach ($file in $v.Files) {
+            $jobs += @{ From = "$($v.Path)\$file"; To = "$rel\v$([Math]::Max([int64]1, $v.N))\$file"; Size = (New-Object IO.FileInfo((ConvertTo-LongPath "$($v.Path)\$file" 300))).Length }
+        }
+    }
+    $o.Slots = $slots; $o.Jobs = $jobs
     return $o
 }
 
@@ -923,13 +1256,29 @@ function Read-NativeTable([string]$Repo) {
 
 # The settings page has its rows from Classic's program. One of Native's own is put beside them: "60 fps", a switch the F1 menu has too (row fps60).
 # Off, or its line taken out, and everything is as it was: it changes no other line. $Schema: ConvertFrom-F1SchemaJson's; what it is given it gives back.
-# Every GeForce RTX is offered it, and one of the same make for work (offers in panels\f1\base\sixty.rs).
-function Test-NativeSixtyCard([string]$Name) { return ($Name -match '\bRTX(?![a-z])') }
+# Every GeForce RTX is offered it, one of the same make for work, and as a beta a Radeon RX 6000, 7000 or 9000 (offers in panels\f1\base\sixty.rs).
+function Test-NativeSixtyCard([string]$Name) { return ((Test-NativeDlaaCard $Name) -or [bool](Get-NativeSixtyRadeon $Name)) }
+# DLAA is NVIDIA's: for an RTX alone.
+function Test-NativeDlaaCard([string]$Name) { return ($Name -match '\bRTX(?![a-z])') }
+# The number of such a Radeon, with the M or S of a laptop's ('7600M'); '' for any other card. As radeon_pace in panels\f1\base\rig.rs reads the name.
+function Get-NativeSixtyRadeon([string]$Name) { return $(if ($Name -match '\bRX[^A-Za-z0-9]+([679]\d{3}[MS]*)(?![A-Za-z0-9])') { $Matches[1] } else { '' }) }
+# Whether a variable from outside holds ray tracing on in Native, which goes before "60 fps" there: a starter file of the Radeon test ($Try: Get-NativeTry's), a
+# line of victory-settings.txt ($Menu) or this window's environment, in the order New-NativeStart hands them on.
+function Test-NativeRaysHeldOn($Menu, $Try = $null) {
+    $said = @(foreach ($v in $(if ($Try) { $Try['XIAOHU_NATIVE_RAY_TRACING'] }), $(if ($Menu) { $Menu['XIAOHU_NATIVE_RAY_TRACING'] }), $env:XIAOHU_NATIVE_RAY_TRACING) { if ("$v".Trim()) { "$v".Trim() } })
+    return [bool]($said.Count -and $said[0] -notin 'off', '0', 'false', 'no')
+}
 # The same table as in sixty.rs, as far as this window speaks of it: how many pixels of the world the card draws in time (Pixels; Beside: with Ray
 # Reconstruction, 0 where that rests), whether ray tracing goes off (NoRays), and whether 2560x1440 is drawn at Balanced whatever they are (AsBefore).
 # $CardMB: 0 where it is not known. $null: "60 fps" is not for this card.
 function Get-NativeSixtyRow([string]$Name, [int64]$CardMB = 0) {
     if (-not (Test-NativeSixtyCard $Name)) { return $null }
+    $radeon = Get-NativeSixtyRadeon $Name
+    if ($radeon) {
+        # (Reckoned from the records of three cards; the rays go on all of them: they have stopped RX 9000 cards.)
+        $pixels = if ($radeon -eq '9070' -and $Name -match '\bXT\b') { 1.7e6 } elseif ($radeon -eq '9070' -or ($radeon -eq '7900' -and $Name -notmatch '\bGRE\b')) { 1.3e6 } else { 0.8e6 }
+        return @{ Pixels = $pixels; Beside = 0.0; NoRays = $true; AsBefore = $false }
+    }
     $laptop = $Name -match 'Laptop|Mobile|Max-Q'
     $number = if ($laptop -or $Name -notmatch '\bRTX\s*(?:\((?:TM|R)\)\s*)?(\d{4})\b') { 0 } else { [int]$Matches[1] }
     if ($Name -match '\bAda\b|Blackwell' -or ($Name -match 'RTX\s*(?:\((?:TM|R)\)\s*)?[45]0\d\d' -and $Name -notmatch 'Quadro')) {
@@ -953,8 +1302,10 @@ function Get-NativeSixtyPercent([string]$Name, [int64]$CardMB, [int]$Width, [int
     return 50
 }
 # Whether frames are generated at the next start (as Native asks it before it starts), and whether Ray Reconstruction makes the pictures then.
-function Test-NativeMakesFrames([string]$Mode, [int64]$CardMB, $Menu, $Place) {
+# $Radeon: neither the mode nor a choice made for Classic turns them on there, only Native's own menu (waits_for_a_choice_here in settings\mod.rs).
+function Test-NativeMakesFrames([string]$Mode, [int64]$CardMB, $Menu, $Place, [bool]$Radeon = $false) {
     if (Test-NativeFgOff $Menu $Place) { return $false }
+    if ($Radeon) { $Mode = '2'; $Menu = @{}; $Place = @{ Title = $Place.Title; ClassicIni = '' } }
     if (Get-NativeKept 'frame_generation' @('XIAOHU_FRAME_GENERATION', 'VICTORY_MENU_FRAMEGEN', 'VICTORY_FRAME_GENERATION') $Menu $Place) { return $true }
     return $Mode -notin '2', '16' -and -not (Test-NativeFgCut $Mode $CardMB)
 }
@@ -968,7 +1319,7 @@ function Test-NativeRebuildsRays([string]$Name, [string]$Mode, [int64]$CardMB, $
     return $Mode -ne '16' -and $CardMB -ge $NativeCardRaysMB -and $Name -match 'RTX\s*50\d\d'
 }
 $NativeSixtyLabel = '60 fps (Native)'
-$NativeSixtyAbout = 'Only in the Native engine, for GeForce RTX cards. Aims at 60 drawn frames a second in the city by day, as far as your card can. That is an aim and no promise; heavy places stay below. The game draws a smaller picture, so it gets a little softer, far things are simpler, and the controls answer slightly later. On cards with 8 GB and most RTX 20 and 30 it also turns ray tracing off. F1 says what it sets on this PC. Frame generation stays as you have it. Off puts everything back. From the next start.'
+$NativeSixtyAbout = 'Only in the Native engine, for GeForce RTX cards, and as a beta for Radeon RX 6000, 7000 and 9000. Aims at 60 drawn frames a second in the city by day, as far as your card can. That is an aim and no promise; heavy places stay below. The game draws a smaller picture, so it gets a little softer, far things are simpler, and the controls answer slightly later. On cards with 8 GB, most RTX 20 and 30 and every Radeon it also turns ray tracing off. F1 says what it sets on this PC. Frame generation stays as you have it. Off puts everything back. From the next start.'
 function Add-NativeOnlyRows($Schema) {
     $Schema = Add-NativeMonitorRow $Schema
     $all = @($Schema.settings)
@@ -1022,10 +1373,21 @@ function Add-NativeMonitorRow($Schema) {
 # "60 fps" clicked in the launcher is the later choice of the two, so what F1 kept of it in Native's menu_style.ini goes: that
 # comes first there, and "Off" here would leave it on. No other line changes. 'gone', 'none' (F1 kept nothing), or 'plays': Native
 # runs, has the file in its hands, and nothing is changed.
-function Clear-NativeSixtyKept($Place) {
-    if (-not $Place -or $Place.Trouble -or -not $Place.Title -or -not (Read-NativeKeptRows $Place).Menu.ContainsKey('fps60')) { return 'none' }
+# $On: it was turned on. Then Native's note of a Radeon lost with it on goes too: who clicks here has read of it, and is to have what is clicked.
+# Turned off, the note stays: by it the next start alone goes without ray tracing (before_settings in panels\f1\base\begin.rs).
+function Clear-NativeSixtyKept($Place, [bool]$On = $false) {
+    if (-not $Place -or $Place.Trouble -or -not $Place.Title) { return 'none' }
+    $lost = $On -and (Test-NativeSixtyLost $Place)
+    if (-not $lost -and -not (Read-NativeKeptRows $Place).Menu.ContainsKey('fps60')) { return 'none' }
     if (Test-NativePlaying $Place) { return 'plays' }
-    return $(if (Remove-NativeMenuKeys (Join-Path $Place.Title 'menu_style.ini') @('fps60') $Place) { 'gone' } else { 'none' })
+    if ($lost) { [IO.File]::Delete((ConvertTo-LongPath (Join-Path $Place.Title $NativeSixtyLostFile))) }
+    $gone = Remove-NativeMenuKeys (Join-Path $Place.Title 'menu_style.ini') @('fps60') $Place
+    return $(if ($gone -or $lost) { 'gone' } else { 'none' })
+}
+# Whether the last run of Native lost a Radeon with "60 fps" on (was_lost_with_sixty in settings\mod.rs): the next start is without it, and writes that down.
+$NativeSixtyLostFile = 'lost-sixty.txt'
+function Test-NativeSixtyLost($Place) {
+    return [bool]($Place -and -not $Place.Trouble -and $Place.Title -and [IO.File]::Exists((ConvertTo-LongPath (Join-Path $Place.Title $NativeSixtyLostFile))))
 }
 # The same for every other row chosen in the launcher while Native is the engine: what F1 kept of it in Native's own files comes first there, and
 # the change was saved and did nothing. So the row's line in settings.ini says "default" again, and the one in menu_style.ini is taken out; where a
@@ -1115,7 +1477,7 @@ function Get-NativeRowNote([hashtable]$Table, [string]$Row, [string]$Choice = ''
 # files and Native's own menu: what the player chose there stays. $CardMB, $RamMB: 0 where they are not known.
 # $Card: the card to draw with where there are several. $Size: Get-NativeFirstSize's, in place of the mode's own. $Radeon: it is one, and
 # no Radeon has been tried with rays or generated frames.
-function Get-NativePlayLine([string]$Mode = '3', [string]$RenderScale = 'medium', [int64]$CardMB = 0, [int64]$RamMB = 0, [string]$Card = '', [string]$Model = '', [string]$Size = '', [bool]$Radeon = $false, [string]$StartScale = '', [string]$Sharpen = '', [switch]$AllowSizeOnMode1, [switch]$NoRays, [switch]$Rays) {
+function Get-NativePlayLine([string]$Mode = '3', [string]$RenderScale = 'medium', [int64]$CardMB = 0, [int64]$RamMB = 0, [string]$Card = '', [string]$Model = '', [string]$Size = '', [bool]$Radeon = $false, [string]$StartScale = '', [string]$Sharpen = '', [switch]$AllowSizeOnMode1, [switch]$NoRays, [switch]$Rays, [switch]$NoFg) {
     $six = $CardMB -gt 0 -and $CardMB -lt 7000
     $small = $CardMB -gt 0 -and $CardMB -lt $NativeCardSmallMB
     $rows = [ordered]@{
@@ -1129,6 +1491,7 @@ function Get-NativePlayLine([string]$Mode = '3', [string]$RenderScale = 'medium'
     if ($Rays) { $rows['ray_tracing'] = 'on' }   # (What follows still takes them away where a card is not to have them.)
     if ($Mode -eq '16' -or ($CardMB -gt 0 -and $CardMB -lt $NativeCardRaysMB)) { $rows['ray_tracing'] = 'off' }
     if ($NoRays) { $rows['ray_tracing'] = 'off' }
+    if ($NoFg) { $rows['frame_generation'] = 'off' }
     if ($Radeon) { $rows['upscaler'] = 'fsr'; $rows['frame_generation'] = 'off'; $rows['ray_tracing'] = 'off' }
     if ($six) { $rows['launcher_card6_profile'] = '1' }
     if ($Mode -eq '16' -or ($RamMB -gt 0 -and $RamMB -lt 20480)) { $rows['launcher_ram16_profile'] = '1' }
@@ -1270,10 +1633,12 @@ function Get-NativeScreenNumber([int]$Number) {
 # '3840x2160'), NativeScale and NativeSharpen say what the card can draw. Classic is held by the processor nearly everywhere, and Series X costs
 # it 6 to 9 ms a frame where more pixels cost it nothing: it keeps its mode, and draws more pixels (Get-StartClassicScale).
 # CanUpgrade: whether Native can do better than mode 3 here.
-function Get-StartVisualPlan([int64]$RamMB, [string]$GpuName, [int64]$CardMB, [int]$W = 0, [int]$H = 0, [bool]$Radeon = $false) {
+# Card x memory x screen preset for Native (used by fresh starts, "Use recommended", and "Choose for me").
+# Leaves every hand-chosen setting untouched; NoRays/NoFg only set by_mode defaults in XIAOHU_NATIVE_CLASSIC_PLAY.
+function Get-NativeCardPreset([int64]$RamMB, [string]$GpuName, [int64]$CardMB, [int]$W = 0, [int]$H = 0, [bool]$Radeon = $false, [int]$Hz = 0) {
     $ramLimit = if ($ram16BelowMB -gt 0) { [int64]$ram16BelowMB } else { [int64]20480 }
     if ($RamMB -gt 0 -and $RamMB -lt $ramLimit) {
-        return @{ Mode = '16'; NativeSize = ''; NativeScale = 'balanced'; NativeSharpen = '0.2'; Tier = 'ram16'; CanUpgrade = $false }
+        return @{ Mode = '16'; NativeSize = ''; NativeScale = 'balanced'; NativeSharpen = '0.2'; Tier = 'ram16'; CanUpgrade = $false; NoRays = $true; NoFg = $true }
     }
     $name = "$GpuName".Trim()
     $laptop = $name -match '\b(?:Laptop|Mobile|Max-Q)\b'
@@ -1281,13 +1646,16 @@ function Get-StartVisualPlan([int64]$RamMB, [string]$GpuName, [int64]$CardMB, [i
     $isRadeon = $Radeon -or (Test-AmdCard $name)
     # (Nothing changes for a laptop, a card we do not know by its name, and one with little memory.)
     $laptop = $laptop -or $name -match '\bRX\s*\d{4}(?:M|S)\b'
+    $oldRtx = $isNvidia -and $name -match '\bRTX\s*[23]0\d0\b'
+    $slowScreen = $Hz -gt 1 -and $Hz -lt 85
+    $noFg = $isRadeon -or $oldRtx -or $slowScreen -or $laptop -or ($CardMB -gt 0 -and $CardMB -lt $NativeCardSmallMB)
     $known = ($isNvidia -and $name -match '\bRTX\s*[2-5]0\d0\b') -or ($isRadeon -and $name -match '\bRX\s*[679]\d{3}\b')
     if ($laptop -or -not $known -or $CardMB -lt $NativeCardSmallMB) {
-        return @{ Mode = '3'; NativeSize = ''; NativeScale = $(if ($CardMB -gt 0 -and $CardMB -lt 7000) { 'performance' } else { 'balanced' }); NativeSharpen = '0.2'; Tier = 'small'; CanUpgrade = $false }
+        return @{ Mode = '3'; NativeSize = ''; NativeScale = $(if ($CardMB -gt 0 -and $CardMB -lt 7000) { 'performance' } else { 'balanced' }); NativeSharpen = '0.2'; Tier = 'small'; CanUpgrade = $false; NoRays = $true; NoFg = $true }
     }
     # (An RX 7000 or 9000 begins with Native as before; Classic's scale goes by the tier.)
     if (Test-NativeRadeonCareful $name) {
-        return @{ Mode = '3'; NativeSize = ''; NativeScale = 'balanced'; NativeSharpen = '0.2'; Tier = $(if ($CardMB -ge 14500 -and $name -match '\bRX\s*(?:79\d0|9070)\b') { 'fast16' } else { 'careful' }); CanUpgrade = $false }
+        return @{ Mode = '3'; NativeSize = ''; NativeScale = 'balanced'; NativeSharpen = '0.2'; Tier = $(if ($CardMB -ge 14500 -and $name -match '\bRX\s*(?:79\d0|9070)\b') { 'fast16' } else { 'careful' }); CanUpgrade = $false; NoRays = $true; NoFg = $true }
     }
     $has1440 = $W -ge 2560 -and $H -ge 1440
     $is32by9 = $H -gt 0 -and $W -ge 3 * $H
@@ -1296,47 +1664,70 @@ function Get-StartVisualPlan([int64]$RamMB, [string]$GpuName, [int64]$CardMB, [i
     $flagship24 = $isNvidia -and -not $laptop -and $CardMB -ge 20480 -and $name -match '\bRTX\s*(?:4090|5090)\b'
     if ($flagship24) {
         if ($is4k16by9) {
-            return @{ Mode = '1'; NativeSize = '3840x2160'; NativeScale = 'balanced'; NativeSharpen = '0.2'; Tier = 'flagship24'; CanUpgrade = $true }
+            return @{ Mode = '1'; NativeSize = '3840x2160'; NativeScale = 'balanced'; NativeSharpen = '0.2'; Tier = 'flagship24'; CanUpgrade = $true; NoRays = $false; NoFg = $noFg }
         }
         if ($has1440) {
-            return @{ Mode = '1'; NativeSize = ''; NativeScale = $(if ($is32by9) { 'balanced' } else { 'quality' }); NativeSharpen = '0.2'; Tier = 'flagship24'; CanUpgrade = $true }
+            return @{ Mode = '1'; NativeSize = ''; NativeScale = $(if ($is32by9) { 'balanced' } else { 'quality' }); NativeSharpen = '0.2'; Tier = 'flagship24'; CanUpgrade = $true; NoRays = $false; NoFg = $noFg }
         }
-        return @{ Mode = '9'; NativeSize = ''; NativeScale = 'quality'; NativeSharpen = '0.2'; Tier = 'flagship24'; CanUpgrade = $true }
+        return @{ Mode = '9'; NativeSize = ''; NativeScale = 'quality'; NativeSharpen = '0.2'; Tier = 'flagship24'; CanUpgrade = $true; NoRays = $false; NoFg = $noFg }
     }
     $fast16 = $CardMB -ge 14500 -and (
         ($isNvidia -and $name -match '\bRTX\s*(?:3090|4070\s*Ti\s*SUPER|4080|4090|5070\s*Ti|5080|5090)\b') -or
         ($isRadeon -and -not $laptop -and $name -match '\bRX\s*(?:79\d0|9070)\b')
     )
     if ($fast16) {
+        $noRtFast16 = $isRadeon -or $oldRtx
         if ($has1440 -and -not $is32by9) {
             $sc = if ($laptop -or $is21by9) { 'balanced' } else { 'quality' }
-            return @{ Mode = '1'; NativeSize = ''; NativeScale = $sc; NativeSharpen = '0.2'; Tier = 'fast16'; CanUpgrade = $true }
+            return @{ Mode = '1'; NativeSize = ''; NativeScale = $sc; NativeSharpen = '0.2'; Tier = 'fast16'; CanUpgrade = $true; NoRays = $noRtFast16; NoFg = $noFg }
         }
-        return @{ Mode = '9'; NativeSize = ''; NativeScale = $(if ($laptop -or $is32by9) { 'balanced' } else { 'quality' }); NativeSharpen = '0.2'; Tier = 'fast16'; CanUpgrade = $true }
+        return @{ Mode = '9'; NativeSize = ''; NativeScale = $(if ($laptop -or $is32by9) { 'balanced' } else { 'quality' }); NativeSharpen = '0.2'; Tier = 'fast16'; CanUpgrade = $true; NoRays = $noRtFast16; NoFg = $noFg }
     }
     if ($CardMB -ge 14500) {
-        return @{ Mode = '9'; NativeSize = ''; NativeScale = $(if ($laptop -or $is21by9 -or $is32by9 -or $isRadeon) { 'balanced' } else { 'quality' }); NativeSharpen = '0.2'; Tier = 'mid16'; CanUpgrade = $true }
+        # Mid 16 GB (RTX 4060 Ti / 5060 Ti 16 GB, RX 6800/6950 XT): Series X 1080p (no 1440p supersampling on 1080p), rays off by default.
+        return @{ Mode = '9'; NativeSize = ''; NativeScale = $(if ($laptop -or $is21by9 -or $is32by9 -or $isRadeon) { 'balanced' } else { 'quality' }); NativeSharpen = '0.2'; Tier = 'mid16'; CanUpgrade = $true; NoRays = $true; NoFg = $noFg }
     }
     $fast12 = $isNvidia -and -not $laptop -and $CardMB -ge 11200 -and $name -match '\bRTX\s*(?:3080\s*Ti|3080|4070|5070)\b'
     if ($fast12) {
         if ($has1440 -and -not $is21by9 -and -not $is32by9) {
-            return @{ Mode = '1'; NativeSize = ''; NativeScale = 'balanced'; NativeSharpen = '0.2'; Tier = 'fast12'; CanUpgrade = $true }
+            return @{ Mode = '1'; NativeSize = ''; NativeScale = 'balanced'; NativeSharpen = '0.2'; Tier = 'fast12'; CanUpgrade = $true; NoRays = $true; NoFg = $noFg }
         }
         $sc = if ($is21by9 -or $is32by9) { 'balanced' } else { 'quality' }
-        return @{ Mode = '9'; NativeSize = ''; NativeScale = $sc; NativeSharpen = '0.2'; Tier = 'fast12'; CanUpgrade = $true }
+        return @{ Mode = '9'; NativeSize = ''; NativeScale = $sc; NativeSharpen = '0.2'; Tier = 'fast12'; CanUpgrade = $true; NoRays = $true; NoFg = $noFg }
     }
-    # 10-12 GB entry/laptop/Radeon (RTX 3060 12 GB, RTX 3080 10 GB, RX 6700 XT, 12 GB laptops): Series X 1080p (widened 2560x1080 on 21:9 in Native).
-    return @{ Mode = '9'; NativeSize = ''; NativeScale = 'balanced'; NativeSharpen = '0.2'; Tier = 'entry12'; CanUpgrade = $true }
+    # RTX 3080 10 GB keeps Series X 1080p Balanced (without rays or FG); other 10-12 GB cards (RTX 2060 12 GB, RTX 2080 Ti 11 GB, RTX 3060 12 GB, RX 6700/6750 XT) start carefully on Series S 1080p Balanced.
+    if ($isNvidia -and -not $laptop -and $name -match '\bRTX\s*3080\b') {
+        return @{ Mode = '9'; NativeSize = ''; NativeScale = 'balanced'; NativeSharpen = '0.2'; Tier = 'entry12'; CanUpgrade = $true; NoRays = $true; NoFg = $noFg }
+    }
+    return @{ Mode = '3'; NativeSize = ''; NativeScale = 'balanced'; NativeSharpen = '0.2'; Tier = 'entry12'; CanUpgrade = $false; NoRays = $true; NoFg = $true }
+}
+
+function Get-StartVisualPlan([int64]$RamMB, [string]$GpuName, [int64]$CardMB, [int]$W = 0, [int]$H = 0, [bool]$Radeon = $false, [int]$Hz = 0) {
+    return (Get-NativeCardPreset $RamMB $GpuName $CardMB $W $H $Radeon $Hz)
+}
+
+# Who began (or took "Better picture") before the presets by card keeps what they had: Series X on the cards of 10 to 12 GB, generated frames
+# as the mode has them, rays off under 16 GB alone, and nothing but the mode on the cards that had no larger values.
+function ConvertTo-BeganPlan($Plan, [int64]$CardMB, [hashtable]$LauncherIni) {
+    if (-not $Plan -or -not $LauncherIni -or -not "$($LauncherIni[$NativeStartVisKey])" -or "$($LauncherIni[$NativeStartPlanKey])") { return $Plan }
+    $p = $Plan.Clone(); $p.Began = $true; $p.NoFg = $false
+    if ($p.Tier -eq 'entry12') { $p.Mode = '9'; $p.CanUpgrade = $true }
+    $p.NoRays = [bool]($p.CanUpgrade -and (Test-StartNoRays $CardMB))
+    if (-not $p.CanUpgrade) { $p.NativeScale = ''; $p.NativeSharpen = '' }
+    return $p
 }
 
 # Classic's render scale for such a player: High from 12 GB on, on cards faster than an RTX 3060 or RX 6700 XT.
 function Get-StartClassicScale($Plan) { return $(if ($Plan -and $Plan.Tier -in 'fast12', 'fast16', 'flagship24') { 'high' } else { 'medium' }) }
-# No rays by themselves under 16 GB with these values: size and detail come first there.
-function Test-StartNoRays([int64]$CardMB) { return ($CardMB -gt 0 -and $CardMB -lt 14500) }
+# No rays by themselves under 16 GB or on mid 16 GB / older RTX / laptop / Radeon presets: size and real fps come first there.
+function Test-StartNoRays([int64]$CardMB, $Plan = $null) {
+    if ($Plan -and $Plan.ContainsKey('NoRays')) { return [bool]$Plan.NoRays }
+    return ($CardMB -gt 0 -and $CardMB -lt 14500)
+}
 
 $FreshVisualMetaSettings = @(
     'XIAOHU_ENGINE', 'XIAOHU_LANGUAGE', 'VICTORY_LANGUAGE', 'XIAOHU_PLAYTHROUGHS', 'VICTORY_PLAYTHROUGHS',
-    'XIAOHU_LAUNCHER_PAD', 'VICTORY_LAUNCHER_PAD', 'XIAOHU_TROPHIES', 'VICTORY_TROPHIES',
+    'XIAOHU_LAUNCHER_PAD', 'VICTORY_LAUNCHER_PAD', 'XIAOHU_TROPHIES', 'VICTORY_TROPHIES', 'XIAOHU_NATIVE_NO_MODS',
     'XIAOHU_GAME_DIR', 'VICTORY_GAME_DIR', 'GAME_DIR'
 )
 $FreshVisualOldIniKeys = @(
@@ -1393,10 +1784,14 @@ function Test-FreshVisualStart([hashtable]$LauncherIni, [string]$SettingsPath = 
     if ($Place) {
         if (& $hasPictureFileLine $Place.ClassicLines) { return $false }
         foreach ($f in @($Place.ClassicIni, $(if ($Place.Title) { Join-Path $Place.Title 'settings.ini' }), $(if ($Place.Title) { Join-Path $Place.Title 'menu_style.ini' }), $(if ($Place.Title) { Join-Path $Place.Title 'seeded-from.txt' }))) {
-            if ($f -and [IO.File]::Exists((ConvertTo-LongPath $f))) { return $false }
+            if ($f -and [IO.File]::Exists((ConvertTo-LongPath $f)) -and -not ($f -like '*\menu_style.ini' -and (Test-NativeMenuOnlyMods $f))) { return $false }
         }
+        # (The switches of the page Mods can be the first thing Native's folder has. Any other file in there counts as ever.)
+        $switches = if ($Place.Title) { ConvertTo-PlainPath (Join-Path $Place.Title 'menu_style.ini') } else { '' }
+        if (-not $switches -or -not (Test-NativeMenuOnlyMods $switches)) { $switches = '' }
         # (Any file: saves of every playthrough, those of early versions under another number, trophies, settings.)
         foreach ($d in @($Place.ClassicData, $Place.Data, $(if ($Place.ClassicCache) { Join-Path $Place.ClassicCache 'pipelines' }), $(if ($Place.Cache) { Join-Path $Place.Cache 'pipelines' }))) {
+            if ($d -and $switches -and $d -eq $Place.Data) { if (@([IO.Directory]::GetFiles((ConvertTo-LongPath $d), '*', [IO.SearchOption]::AllDirectories) | Where-Object { (ConvertTo-PlainPath $_) -ine $switches }).Count) { return $false }; continue }
             if ($d -and (Test-FileInside $d)) { return $false }
         }
         if ($Place.Home) {
@@ -1602,6 +1997,407 @@ function Restore-NativeBackupFile([string]$Path, [byte[]]$Bytes, [bool]$Existed,
     Write-NativeAtomicBytes $Path $Bytes $Place
     return $true
 }
+# ---- Its mods ---------------------------------------------------------------------------------------------------
+# What the launcher's page Mods shows and changes while Native is chosen (native\docs\MODS.md). The folders are Native's own, and Classic's are only
+# ever read here. "Load mods" off is a line of Native's own in victory-settings.txt, and keeps plain mods and VISE out alike. Classic's line
+# (XIAOHU_NO_MODS=1) goes on to count for both engines. None of these functions asks whether a game runs: launcher-gui.ps1 has one door
+# for every change (Invoke-NativeModsChange), and that asks for both engines.
+
+$NativeModsOffKey = 'XIAOHU_NATIVE_NO_MODS'
+$NativeModsBothKeys = @('XIAOHU_NO_MODS', 'VICTORY_NO_MODS')
+$NativeModsLargest = 64MB          # a larger file is not looked through, and so not copied
+$NativeModsFolderFiles = 512       # what may come along in the folder of a mod's name, as in F1 (mods.rs)
+$NativeModsFolderBytes = 64MB
+# What Classic's program offers to mods and Native has nothing for (apps\xiaohu\build.rs), and the names of that program.
+$NativeModsClassicMarks = @('xiaohu_get_mod_api', 'xiaohu_on_present_v2', 'xiaohu_picture_pass_v1', 'xiaohu_local_recording_epoch_v1', 'xiaohu_scene_shown_serial_v1', 'xiaohu_set_worker_clock', 'victory.exe', 'xiaohu.exe')
+
+# "Mods that run in Native" on that page: mods of other people that we have tried, each with its maker's own page, linked to with permission. Nothing is
+# fetched from there, asked there or installed: a click opens the address in the browser, and that is all. One more is one line here, and its two
+# texts (About, Needs) in the words below and in locales\. An address on another host opens only once that host stands in $NativeKnownHosts.
+$NativeKnownMods = @(
+    @{ Id = 'kziox-real'; Name = 'KZIOX REAL'; By = 'Kziox'; Tried = '3.3'; With = '4.2.1'; Card = 'RTX 4070'; About = 'known_kziox_about'; Needs = 'known_kziox_needs'; Page = 'https://libertycity.net/files/gta-6/252065-kziox-real-3-0.html' }
+)
+$NativeKnownHosts = @('libertycity.net')
+# The address of one of them by its Id; '' for any other, and for one that is not https on a host named above.
+function Get-NativeKnownPage([string]$Id) {
+    $m = @($NativeKnownMods | Where-Object { $_.Id -ceq $Id })
+    if ($m.Count -ne 1) { return '' }
+    try { $at = New-Object Uri([string]$m[0].Page) } catch { return '' }
+    if ($at.Scheme -cne 'https' -or -not $at.IsDefaultPort -or $at.UserInfo -or $at.Host -cnotin $NativeKnownHosts) { return '' }
+    return $at.AbsoluteUri
+}
+
+# The same words as in locales\en.json (launcher.mods.native_*).
+$NativeModsEnglish = @{
+    about        = 'These are the mods of the engine Native, in a folder of their own. A mod is somebody else''s program: take only what you trust, and use it offline, in story mode. If something breaks, switch Load mods off first and try again.'
+    add_failed   = 'That did not work: {0}'
+    added        = '{0} is in Native''s folder now. It is loaded while Load mods is on.'
+    added_plugin = '{0} is a plugin for VISE and is in VISE''s folder now. It is loaded while VISE is on.'
+    ask_both     = 'Load mods is off for both engines. If you switch it on, Classic loads its mods again too.'
+    ask_go       = 'Switch Load mods on?'
+    ask_risk     = 'A mod is somebody else''s program. It may do whatever you may do on this PC: read, change and delete your files, start programs, use the internet. Xiaohu does not check it. Take mods only from people you trust, only for the offline story mode, and copy your saves first.'
+    big_folder   = 'The folder beside {0} is too large and was not copied. Put it there by hand.'
+    classic_view = 'These belong to Classic. Native does not load them.'
+    empty        = 'Native has no mods yet. Add one here, or copy those of Classic that fit.'
+    fixed        = '{0} in victory-settings.txt decides this. Take that line out to switch it here.'
+    kind_pack    = 'Mod pack'
+    kind_plugin  = 'VISE plugin'
+    kind_script  = 'VISE script'
+    known_by     = '{0} by {1}'
+    known_kziox_about = 'Real light for the whole day, new ground textures and ten looks.'
+    known_kziox_needs = 'Needs VISE 1.2.2, and HDR off for its AI filter. Keep frame generation off as well: with both, the game can crash soon after it starts.'
+    known_open   = 'Open its page in the browser'
+    known_rules  = 'Mods are made by other people, and we do not check every version. The page shows the newest one, which may not be the one we tried. Copy your saves first. Xiaohu downloads and installs nothing from there: you get the file yourself and add it in the game, under F1 > Mods > Add mod.'
+    known_title  = 'Mods that run in Native'
+    known_tried  = 'Tried by us: version {0} with Xiaohu {1} on an {2}, one short run.'
+    link         = 'Native''s mods folder is a link to another folder, and Native loads nothing through a link. Make it a folder of its own.'
+    list_about   = 'What Native finds in its own folders. Switched off, a file has .off behind its name. Remove moves it to removed-(date) and deletes nothing. All of it counts from the next start.'
+    now_off      = 'Native loads no mods and no VISE from the next start. Classic is as it was.'
+    now_on       = 'Native loads its mods from the next start.'
+    offer_btn    = 'Copy from Classic...'
+    offer_copy   = 'Copy'
+    offer_done   = 'Copied to Native: {0}. Classic is as it was.'
+    offer_later  = 'Nothing was copied. You can still do it with "{0}".'
+    offer_no     = 'No, thanks'
+    offer_none   = 'None of Classic''s mods can be copied to Native.'
+    offer_not    = 'Not copied:'
+    offer_ok     = 'OK'
+    offer_text   = 'These can be copied: {0}. Classic keeps its own. Nothing is switched on by this, and a mod that runs in Classic may still not work in Native.'
+    offer_title  = 'Copy mods from Classic to Native?'
+    offer_zero   = 'Classic has no mods that are switched on.'
+    off_both     = 'Off for both engines, by Classic''s Load mods. Native loads no mods at all, and no VISE.'
+    off_new      = 'Off, as it is at first. Native loads no mods until you switch it on.'
+    off_own      = 'Off: Native loads no mods at all, and no VISE. Classic has a switch of its own.'
+    on_all       = 'On: the next start loads VISE and the mods below.'
+    on_plain     = 'On: the next start loads the mods below.'
+    on_vise      = 'On for VISE alone. The mods in the folder below stay out until you switch them on too.'
+    own_note     = 'A part of VISE itself: it can be switched off, but not removed.'
+    pack_note    = 'Added in the game as a pack. Switch or remove it there: F1 > Mods.'
+    plain_btn    = 'Switch the folder on too'
+    running      = 'A game is running, or its shaders are being prepared. Nothing was changed. Close it and try again.'
+    show_classic = 'Classic''s mods'
+    show_native  = 'Native''s mods'
+    still_off    = 'Still off: {0} is set outside victory-settings.txt.'
+    textures     = 'Textures of mods in this folder: {0} files.'
+    vise_missing = 'VISE is switched on, but it is not in its folder: {0}'
+    vise_off     = 'VISE is off. You switch it in the game: F1 > Mods > Load VISE.'
+    vise_on      = 'VISE is on. You switch it in the game: F1 > Mods > Load VISE.'
+    waits        = 'Not loaded: its switch is off.'
+    why_bad      = '{0}: damaged, or not made for 64-bit Windows.'
+    why_classic  = '{0}: not made for Native. It asks for Classic''s own program.'
+    why_frames   = '{0}: not made for Native. It changes how Classic generates frames, and Native has its own way.'
+    why_gone     = '{0}: not there, or only a link.'
+    why_large    = '{0}: too large to be looked through.'
+    why_link     = '{0}: Native''s folder for it is a link to another folder.'
+    why_taken    = '{0}: Native has one of that name already.'
+    why_type     = '{0}: only .dll and .asi files can be added here. Add a zip in the game: F1 > Mods > Add mod.'
+    why_vise     = '{0}: a plugin for VISE, and VISE is not installed for Native.'
+    why_vises    = '{0}: a part of VISE itself, and no mod.'
+}
+function Get-NativeModsText([string]$Key, [object[]]$With = @(), [string]$Language = '') {
+    return (Get-LauncherText "launcher.mods.native_$Key" ([string]$NativeModsEnglish[$Key]) $With $Language)
+}
+
+# How Native's switches stand for the next start, as its own program reads them (mods.rs, vise.rs) behind New-NativeStart. $Menu: the lines of
+# victory-settings.txt. Folder, Vise: where its mods and VISE lie. Both: the names that keep mods out of both engines; OwnOff: Native's own line
+# does. Plain, ViseOn: which of the two kinds is wanted; PlainBy: the line that says so, where F1 cannot. Loads: whether any mod gets in at all.
+function Get-NativeModsState($Menu, $Place, [string]$Repo) {
+    $of = {
+        param([string]$Name)
+        $v = if ($Menu) { "$($Menu[$Name])" } else { '' }
+        if (-not $v.Trim()) { $v = "$([Environment]::GetEnvironmentVariable($Name))" }
+        $v.Trim()
+    }
+    $yes = '1', 'on', 'true', 'yes'
+    $beside = Join-Path $Repo 'target\native\native'
+    $o = @{ Folder = (Join-Path $beside 'mods'); Vise = (Join-Path $beside 'VISE'); ViseThere = $false; Both = @(); OwnOff = $false; Plain = $false; PlainBy = ''; ViseOn = $false; Off = $false; Loads = $false }
+    $named = & $of 'XIAOHU_NATIVE_VISE_DIR'
+    if ($named) { $o.Vise = if ($named -match '^[A-Za-z]:[\\/]') { ConvertTo-PlainPath $named } else { '' } }
+    if ($o.Vise) { $o.ViseThere = Test-NativeModFile (Join-Path $o.Vise 'vise_core.dll') }
+    $o.Both = @(foreach ($n in $NativeModsBothKeys) { if (($Menu -and "$($Menu[$n])".Trim() -eq '1') -or "$([Environment]::GetEnvironmentVariable($n))".Trim() -eq '1') { $n } })
+    $o.OwnOff = (& $of $NativeModsOffKey) -in $yes
+    $kept = if ($Place -and -not $Place.Trouble -and $Place.Title) { (Read-NativeKeptRows $Place).Menu } else { @{} }
+    $line = & $of 'XIAOHU_NATIVE_MODS'
+    if ($line) { $o.PlainBy = 'XIAOHU_NATIVE_MODS'; $o.Plain = $line -in $yes } else { $o.Plain = "$($kept['mods'])" -eq '1' }
+    $line = & $of 'XIAOHU_NATIVE_VISE'
+    $o.ViseOn = if ($line) { $line -in $yes } else { "$($kept['vise'])" -eq '1' }
+    $o.Off = $o.OwnOff -or $o.Both.Count -gt 0
+    $o.Loads = -not $o.Off -and ($o.Plain -or $o.ViseOn)
+    return $o
+}
+
+# A file itself, and no link to one elsewhere: Native loads nothing through a link.
+function Test-NativeModFile([string]$Path) {
+    try { return [IO.File]::Exists((ConvertTo-LongPath $Path)) -and -not (Test-LinkFolder $Path) } catch { return $false }
+}
+function Test-NativeModLink([string]$Dir) {
+    try { return [IO.Directory]::Exists((ConvertTo-LongPath $Dir)) -and (Test-LinkFolder $Dir) } catch { return $true }
+}
+
+# The packs F1 has put into a folder (mods\pack.rs, .packs\<name>.pack), and which files are theirs: those are switched as one, in F1 alone.
+function Get-NativeModPacks($State) {
+    $o = @{ Packs = @(); Files = @{} }
+    foreach ($root in $State.Folder, $State.Vise) {
+        if (-not $root -or (Test-NativeModLink $root)) { continue }
+        $dir = Join-Path $root '.packs'
+        try { $all = @(if ([IO.Directory]::Exists((ConvertTo-LongPath $dir))) { [IO.Directory]::GetFiles((ConvertTo-LongPath $dir), '*.pack') | Sort-Object }) } catch { continue }
+        foreach ($at in $all) {
+            try { $lines = @([IO.File]::ReadAllLines($at, [Text.Encoding]::UTF8)) } catch { continue }
+            if (-not $lines.Count -or $lines[0].Trim() -ne 'v1') { continue }
+            $name = ''; $on = $true; $vise = $false; $its = @()
+            foreach ($l in $lines) {
+                if ($l -match '^name=(.+)$') { $name = $Matches[1] }
+                elseif ($l -match '^state=(.+)$') { $on = $Matches[1] -eq 'on' }
+                elseif ($l -match '^needs_vise=(.+)$') { $vise = $Matches[1] -eq '1' }
+                elseif ($l -match '^file=(plain|vise)\|([^|]+)\|' -and $Matches[2] -notmatch '(^|[\\/])\.\.([\\/]|$)|:|^[\\/]') {
+                    $base = if ($Matches[1] -eq 'vise') { $State.Vise } else { $State.Folder }
+                    if ($base) { $its += "$(ConvertTo-PlainPath $base)\$($Matches[2].Replace('/', '\'))" }
+                }
+            }
+            # (Of one that is off nothing lies there: a file of that name is the player's, and is shown.)
+            if ($name -and $on) { foreach ($f in $its) { $o.Files[$f] = $true } }
+            if ($name) { $o.Packs += [pscustomobject]@{ Kind = 'pack'; Id = $name; Path = (ConvertTo-PlainPath $at); On = $on; Own = $false; Pack = $true; Waits = -not $State.Loads -or ($vise -and -not $State.ViseOn); Size = [int64]0; Time = [IO.File]::GetLastWriteTime($at) } }
+        }
+    }
+    return $o
+}
+
+# Everything Native would find, whether its switches are on or not: packs, mods, VISE's plugins and scripts, each by name (list_all in mods.rs).
+# Kind; Id: the name while it is on; On; Own: VISE's own part; Pack; Waits: it is on, and its switch is off.
+function Get-NativeMods($State) {
+    $packs = Get-NativeModPacks $State
+    $out = @($packs.Packs)
+    $places = @(, @('plain', $State.Folder, '\.(?:dll|asi)', $State.Plain))
+    if ($State.Vise) { $places += , @('plugin', (Join-Path $State.Vise 'plugins'), '\.asi', $State.ViseOn); $places += , @('script', (Join-Path $State.Vise 'scripts'), '\.luau', $State.ViseOn) }
+    foreach ($p in $places) {
+        if (Test-NativeModLink $p[1]) { continue }
+        try { $files = @(if ([IO.Directory]::Exists((ConvertTo-LongPath $p[1]))) { [IO.Directory]::GetFiles((ConvertTo-LongPath $p[1])) }) } catch { continue }
+        $seen = @{}
+        # (Of one that is there both on and off, the one that is on counts.)
+        foreach ($f in @($files | Sort-Object { ([IO.Path]::GetFileName($_) -replace '\.off$', '').ToLowerInvariant() }, { $_ -like '*.off' })) {
+            $name = [IO.Path]::GetFileName($f)
+            if ($name -notmatch "^(.+$($p[2]))(\.off)?$") { continue }
+            $id = $Matches[1]; $on = -not $Matches[2]
+            $path = "$(ConvertTo-PlainPath $p[1])\$name"
+            if ($seen[$id] -or $packs.Files[$path] -or -not (Test-NativeModFile $path)) { continue }
+            $seen[$id] = $true
+            $info = New-Object IO.FileInfo($f)
+            $out += [pscustomobject]@{ Kind = $p[0]; Id = $id; Path = $path; On = $on; Own = ($p[0] -eq 'plugin' -and $id -like 'vise-*'); Pack = $false; Waits = ($on -and ($State.Off -or -not $p[3])); Size = [int64]$info.Length; Time = $info.LastWriteTime }
+        }
+    }
+    return $out
+}
+
+# How many textures lie in the folder, up to $Most: they count too, and are in no list (docs\MODS.md, "Textures").
+function Get-NativeModTextures([string]$Dir, [int]$Most = 2000) {
+    $n = 0
+    $todo = New-Object 'System.Collections.Generic.Queue[string]'
+    if ($Dir -and -not (Test-NativeModLink $Dir)) { $todo.Enqueue((ConvertTo-LongPath $Dir)) }
+    while ($todo.Count -and $n -lt $Most) {
+        $d = $todo.Dequeue()
+        try {
+            if (-not [IO.Directory]::Exists($d)) { continue }
+            $n += [IO.Directory]::GetFiles($d, '*.dgtex').Length
+            foreach ($s in [IO.Directory]::GetDirectories($d)) { $name = [IO.Path]::GetFileName($s); if (-not $name.StartsWith('.') -and $name -notlike '*.off' -and -not (Test-NativeModLink $s)) { $todo.Enqueue($s) } }
+        } catch { }
+    }
+    return [Math]::Min($n, $Most)
+}
+
+# What a library offers by name; $null for what is no library for 64-bit Windows. It is read as data: nothing of it runs.
+function Get-DllOffers([byte[]]$Bytes) {
+    $u16 = { param([int64]$At) [int64][BitConverter]::ToUInt16($Bytes, [int]$At) }
+    $u32 = { param([int64]$At) [int64][BitConverter]::ToUInt32($Bytes, [int]$At) }
+    try {
+        if ($Bytes.Length -lt 64 -or $Bytes[0] -ne 0x4D -or $Bytes[1] -ne 0x5A) { return $null }
+        $pe = & $u32 0x3C
+        if ((& $u32 $pe) -ne 0x4550 -or (& $u16 ($pe + 4)) -ne 0x8664 -or -not ((& $u16 ($pe + 22)) -band 0x2000)) { return $null }
+    } catch { return $null }
+    $names = New-Object System.Collections.Generic.List[string]
+    # (What a packer has made unreadable for us may still be one for Windows.)
+    try {
+        $sections = $pe + 24 + (& $u16 ($pe + 20)); $count = & $u16 ($pe + 6)
+        $to = {
+            param([int64]$Rva)
+            for ($i = 0; $i -lt $count; $i++) {
+                $s = $sections + 40 * $i; $from = & $u32 ($s + 12)
+                if ($Rva -ge $from -and $Rva -lt $from + [Math]::Max((& $u32 ($s + 8)), (& $u32 ($s + 16)))) { return $Rva - $from + (& $u32 ($s + 20)) }
+            }
+            throw 'nowhere'
+        }
+        $rva = & $u32 ($pe + 24 + 112)
+        if ((& $u16 ($pe + 24)) -eq 0x20B -and $rva) {
+            $dir = & $to $rva
+            $many = [Math]::Min((& $u32 ($dir + 24)), 4096); $table = & $to (& $u32 ($dir + 32))
+            for ($i = 0; $i -lt $many; $i++) {
+                $at = [int](& $to (& $u32 ($table + 4 * $i)))
+                $end = [Array]::IndexOf($Bytes, [byte]0, $at, [Math]::Min(256, $Bytes.Length - $at))
+                if ($end -gt $at) { $names.Add([Text.Encoding]::ASCII.GetString($Bytes, $at, $end - $at)) }
+            }
+        }
+    } catch { }
+    return @{ Names = $names.ToArray() }
+}
+
+# What a file is to Native. Kind: plain or plugin; Why: the key of what stands against it, '' where nothing is known that does. One that asks for
+# Classic's program or for what only that offers is not made for Native, unless it knows Native's program too (nxiaohu.exe).
+function Get-NativeModKind([string]$Path) {
+    $o = @{ Kind = 'plain'; Why = '' }
+    $leaf = [IO.Path]::GetFileName($Path)
+    if ($leaf -notmatch '\.(?:dll|asi)$') { $o.Why = 'why_type'; return $o }
+    if (-not (Test-NativeModFile $Path)) { $o.Why = 'why_gone'; return $o }
+    if ($leaf -match '^(?:xinput1_4\.dll|vise_core\.dll)') { $o.Why = 'why_vises'; return $o }
+    $long = ConvertTo-LongPath $Path
+    if ((New-Object IO.FileInfo($long)).Length -gt $NativeModsLargest) { $o.Why = 'why_large'; return $o }
+    $bytes = [IO.File]::ReadAllBytes($long)
+    $offers = Get-DllOffers $bytes
+    if ($null -eq $offers) { $o.Why = 'why_bad'; return $o }
+    if (@($offers.Names | Where-Object { $_ -clike 'vise_core_*' }).Count) { $o.Why = 'why_vises'; return $o }
+    if (@($offers.Names | Where-Object { $_ -clike 'vise_plugin_init*' }).Count) { $o.Kind = 'plugin'; return $o }
+    $said = ''
+    try { $v = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path); $said = "$($v.OriginalFilename)|$($v.InternalName)|$($v.ProductName)|$($v.FileDescription)" } catch { }
+    if ("$leaf|$said" -match 'OptiScaler|MFG[ _-]?Unlocker') { $o.Why = 'why_frames'; return $o }
+    # (A letter in one byte, and in two as Windows' own functions take it.)
+    # (Small letters first: to look for large and small ones at once takes Windows PowerShell two seconds for 10 MB, with the window waiting.)
+    $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes).ToLowerInvariant()
+    $has = { param([string]$Word) $text.IndexOf($Word, [StringComparison]::Ordinal) -ge 0 -or $text.IndexOf(($Word.ToCharArray() -join [string][char]0), [StringComparison]::Ordinal) -ge 0 }
+    if (-not (& $has 'nxiaohu.exe')) { foreach ($m in $NativeModsClassicMarks) { if (& $has $m) { $o.Why = 'why_classic'; break } } }
+    return $o
+}
+
+# Copies a file whole or not at all, and never over another one.
+function Copy-NativeModFile([string]$From, [string]$To) {
+    $long = ConvertTo-LongPath $To
+    $new = "$long.$PID.new"
+    try { [IO.File]::Copy((ConvertTo-LongPath $From), $new, $true); [IO.File]::Move($new, $long) }
+    finally { if ([IO.File]::Exists($new)) { [IO.File]::Delete($new) } }
+}
+# What comes along in the folder of a mod's name. $false, and nothing copied, where it is too large. Programs, scripts and links stay behind.
+function Copy-NativeModFolder([string]$From, [string]$To) {
+    $jobs = @(); $bytes = [int64]0
+    $todo = New-Object 'System.Collections.Generic.Queue[string]'
+    $root = ConvertTo-LongPath $From
+    $todo.Enqueue($root)
+    while ($todo.Count) {
+        $d = $todo.Dequeue()
+        foreach ($s in [IO.Directory]::GetDirectories($d)) { if (-not (Test-NativeModLink $s)) { $todo.Enqueue($s) } }
+        foreach ($f in [IO.Directory]::GetFiles($d)) {
+            if ($f -match '\.(?:cmd|bat|exe|com|msi|ps1|vbs|js|wsf|scr|lnk|reg)$' -or -not (Test-NativeModFile $f)) { continue }
+            $jobs += , @($f, "$To$($f.Substring($root.Length))"); $bytes += (New-Object IO.FileInfo($f)).Length
+            if ($jobs.Count -gt $NativeModsFolderFiles -or $bytes -gt $NativeModsFolderBytes) { return $false }
+        }
+    }
+    foreach ($j in $jobs) {
+        [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath (Split-Path $j[1] -Parent)))
+        if (-not [IO.File]::Exists((ConvertTo-LongPath $j[1]))) { Copy-NativeModFile $j[0] $j[1] }
+    }
+    return $true
+}
+
+# Copies a mod into Native's folder for its kind, with its settings' files and the folder of its name (as "Add mod" in F1 does). Nothing that is there
+# is written over, and the source is only read. Ok, Name, Plugin, BigFolder; Why: the key of what stood against it.
+function Add-NativeMod([string]$Source, $State) {
+    $leaf = [IO.Path]::GetFileName($Source)
+    $o = @{ Ok = $false; Name = $leaf; Plugin = $false; BigFolder = $false; Why = '' }
+    $what = Get-NativeModKind $Source
+    if ($what.Why) { $o.Why = $what.Why; return $o }
+    $dir = $State.Folder
+    if ($what.Kind -eq 'plugin') {
+        if (-not $State.ViseThere) { $o.Why = 'why_vise'; return $o }
+        # (VISE takes no other ending.)
+        $dir = Join-Path $State.Vise 'plugins'; $o.Plugin = $true; $o.Name = $leaf -replace '\.dll$', '.asi'
+    }
+    if (Test-NativeModLink $dir) { $o.Why = 'why_link'; return $o }
+    $to = Join-Path $dir $o.Name
+    foreach ($there in $to, "$to.off") { if ([IO.File]::Exists((ConvertTo-LongPath $there)) -or [IO.Directory]::Exists((ConvertTo-LongPath $there))) { $o.Why = 'why_taken'; return $o } }
+    [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath $dir))
+    $from = Split-Path $Source -Parent; $stem = [IO.Path]::GetFileNameWithoutExtension($leaf)
+    foreach ($end in 'ini', 'json', 'toml', 'cfg', 'xml', 'txt') {
+        $f = Join-Path $from "$stem.$end"; $t = Join-Path $dir "$stem.$end"
+        if ((Test-NativeModFile $f) -and -not [IO.File]::Exists((ConvertTo-LongPath $t))) { Copy-NativeModFile $f $t }
+    }
+    $beside = Join-Path $from $stem
+    # (Not a folder that has ours in it.)
+    if ([IO.Directory]::Exists((ConvertTo-LongPath $beside)) -and -not (Test-NativeModLink $beside) -and -not (Test-PathWithin $dir $beside)) { $o.BigFolder = -not (Copy-NativeModFolder $beside (Join-Path $dir $stem)) }
+    # The mod itself last: what is cut off before leaves nothing that would be loaded.
+    Copy-NativeModFile $Source $to
+    $o.Ok = $true
+    return $o
+}
+
+# Which of Classic's mods fit. $Paths: those that are on in Classic. Fits: whole paths; Not: @{ Name; Why }. Only looks. $Seen keeps what was
+# found out of a file, for as long as it stays the same.
+function Get-NativeModsOffer([string[]]$Paths, $State, [hashtable]$Seen = @{}) {
+    $o = @{ Fits = @(); Not = @() }
+    $have = @{}; foreach ($m in @(Get-NativeMods $State)) { $have["$($m.Id)" -replace '\.dll$', '.asi'] = $true; $have["$($m.Id)"] = $true }
+    foreach ($p in @($Paths | Where-Object { $_ })) {
+        $leaf = [IO.Path]::GetFileName($p); $why = ''; $name = $leaf
+        try {
+            $i = New-Object IO.FileInfo((ConvertTo-LongPath $p)); $mark = "$p|$($i.Length)|$($i.LastWriteTimeUtc.Ticks)"
+            if (-not $Seen[$mark]) { $Seen[$mark] = Get-NativeModKind $p }
+            $why = $Seen[$mark].Why
+            if (-not $why) {
+                if ($Seen[$mark].Kind -eq 'plugin') { if (-not $State.ViseThere) { $why = 'why_vise' } elseif ($have[($leaf -replace '\.dll$', '.asi')]) { $why = 'why_taken' } }
+                elseif ($have[$leaf] -or [IO.File]::Exists((ConvertTo-LongPath (Join-Path $State.Folder $leaf)))) { $why = 'why_taken' }
+            }
+        } catch {
+            # (One that is there and that another program holds is not "gone": Windows' own reason is said.)
+            if (Test-NativeModFile $p) { $why = 'add_failed'; $name = "${leaf}: $($_.Exception.GetBaseException().Message)" } else { $why = 'why_gone' }
+        }
+        if ($why) { $o.Not += @{ Name = $name; Why = $why } } else { $o.Fits += $p }
+    }
+    return $o
+}
+
+# Switches one on or off for the next start by its name, in its own folder, as F1 does. '' or the key of what stood against it.
+function Set-NativeModOn($Entry, [bool]$On) {
+    if ($Entry.Pack) { return 'pack_note' }
+    if (-not (Test-NativeModFile $Entry.Path)) { return 'why_gone' }
+    if ($Entry.On -eq $On) { return '' }
+    $to = Join-Path (Split-Path $Entry.Path -Parent) $(if ($On) { $Entry.Id } else { "$($Entry.Id).off" })
+    if ([IO.File]::Exists((ConvertTo-LongPath $to))) { return 'why_taken' }
+    [IO.File]::Move((ConvertTo-LongPath $Entry.Path), (ConvertTo-LongPath $to))
+    return ''
+}
+# Moves one and its settings' files into removed-<date> in its folder; nothing is deleted. Why as above; Folder: that folder's name.
+function Remove-NativeMod($Entry, [string]$Date = '') {
+    $o = @{ Why = ''; Folder = '' }
+    if ($Entry.Pack) { $o.Why = 'pack_note'; return $o }
+    if ($Entry.Own) { $o.Why = 'own_note'; return $o }
+    if (-not (Test-NativeModFile $Entry.Path)) { $o.Why = 'why_gone'; return $o }
+    if (-not $Date) { $Date = (Get-Date).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+    $dir = Split-Path $Entry.Path -Parent; $o.Folder = "removed-$Date"; $to = Join-Path $dir $o.Folder
+    if (Test-NativeModLink $to) { $o.Why = 'why_link'; return $o }
+    [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath $to))
+    $free = { param([string]$Name) $s = [IO.Path]::GetFileNameWithoutExtension($Name); $e = [IO.Path]::GetExtension($Name); $at = Join-Path $to $Name; for ($i = 2; [IO.File]::Exists((ConvertTo-LongPath $at)); $i++) { $at = Join-Path $to "$s ($i)$e" }; ConvertTo-LongPath $at }
+    $stem = [IO.Path]::GetFileNameWithoutExtension($Entry.Id)
+    # (Not where another library of that name has the same settings.)
+    $shared = @([IO.Directory]::GetFiles((ConvertTo-LongPath $dir)) | ForEach-Object { [IO.Path]::GetFileName($_) } | Where-Object { $_ -match '^(.+)\.(?:dll|asi|luau)(?:\.off)?$' -and $Matches[1] -ieq $stem -and $_ -notin $Entry.Id, "$($Entry.Id).off" }).Count
+    [IO.File]::Move((ConvertTo-LongPath $Entry.Path), (& $free $Entry.Id))
+    if (-not $shared) { foreach ($end in 'ini', 'json', 'toml', 'cfg', 'xml', 'txt') { $f = Join-Path $dir "$stem.$end"; if (Test-NativeModFile $f) { [IO.File]::Move((ConvertTo-LongPath $f), (& $free "$stem.$end")) } } }
+    return $o
+}
+
+# F1 > Mods > Load mods, switched on from here: the row `mods` of Native's menu_style.ini. Every other line stays. 'set', 'none' (it was on), or 'plays':
+# Native runs, has the file in its hands, and would write over it.
+function Set-NativeModsRow($Place) {
+    if ($Place.Trouble) { throw $Place.Trouble }
+    if (Test-NativePlaying $Place) { return 'plays' }
+    $path = Join-Path $Place.Title 'menu_style.ini'
+    Assert-NativeWrite $path $Place
+    if ([IO.File]::Exists((ConvertTo-LongPath $path))) { return $(if (Set-NativeMenuKeyValues $path @{ mods = '1' } $Place) { 'set' } else { 'none' }) }
+    [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath $Place.Title))
+    Write-NativeAtomicBytes $path ([Text.Encoding]::ASCII.GetBytes("mods = 1`n")) $Place
+    return 'set'
+}
+# Whether the menu's file has nothing but the switches of the page Mods. The launcher writes those before Native has ever run: that is no sign that
+# somebody has played (only_the_switches_of_mods in settings\mod.rs says the same).
+function Test-NativeMenuOnlyMods([string]$Path) {
+    try {
+        $rows = @([IO.File]::ReadAllLines((ConvertTo-LongPath $Path)) | Where-Object { $_.Trim() })
+        return $rows.Count -gt 0 -and -not @($rows | Where-Object { $_ -notmatch '^\s*(?:mods|vise)\s*=' }).Count
+    } catch { return $false }
+}
 # DLSS's model where nobody has chosen one, as Classic has it (default_preset_for in crates\xiaohu-gpu\src\dlss.rs): model M is made
 # for the RTX 40 and 50 and costs an RTX 20 or 30 much of its time. '' where the engine's own choice is right.
 function Get-NativeDlssModel([string]$Name) {
@@ -1663,7 +2459,8 @@ function Test-NativeFgOff($Menu, $Place) {
 # What holds the game's own frames under 60 a second at Native's next start whatever the card can do; $null where nothing does, or it is not known.
 # By 'cap': the player's own limit. By 'screen': where nobody chose one it is the screen's rate by the pictures to each frame, 30 at the least
 # (settings\by_screen.rs, limit_for_rule), so frame generation 2x leaves 30 of the game's own at 60 Hz and 50 at 100. $Hz: Get-ScreenHz's, 0 not known.
-function Get-NativeUnderSixty([string]$Mode, [int]$Hz, [int64]$CardMB, $Menu, $Place) {
+# $Radeon: as for Test-NativeMakesFrames.
+function Get-NativeUnderSixty([string]$Mode, [int]$Hz, [int64]$CardMB, $Menu, $Place, [bool]$Radeon = $false) {
     $n = 0
     $cap = Get-NativeKept 'frame_rate' @('XIAOHU_FRAME_RATE', 'VICTORY_FRAME_RATE', 'VICTORY_FPS_CAP', 'VICTORY_MENU_FPS') $Menu $Place
     if ($cap) { if ([int]::TryParse($cap, [ref]$n) -and $n -ge 10 -and $n -lt 60) { return @{ By = 'cap'; Fps = $n; Hz = $Hz; Times = 0 } }; return $null }
@@ -1671,6 +2468,7 @@ function Get-NativeUnderSixty([string]$Mode, [int]$Hz, [int64]$CardMB, $Menu, $P
     if ($Mode -in '5', '6' -or $Hz -lt 59 -or (Test-NativeFgOff $Menu $Place)) { return $null }
     if ((Get-NativeKept 'upscaler' @('XIAOHU_UPSCALER', 'VICTORY_UPSCALER') $Menu $Place) -in 'off', '0') { return $null }
     if ($Menu -and @('VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_FSR_FRAMEGEN', 'VICTORY_MVFG', 'VICTORY_VFG_X' | Where-Object { "$($Menu[$_])".Trim() }).Count) { return $null }
+    if ($Radeon) { $Mode = '2'; $Menu = @{}; $Place = @{ Title = $Place.Title; ClassicIni = '' } }
     $kept = Get-NativeKept 'frame_generation' @('XIAOHU_FRAME_GENERATION', 'VICTORY_MENU_FRAMEGEN', 'VICTORY_FRAME_GENERATION') $Menu $Place
     $times = if ($kept -match '^([2-6])x?$') { [int]$Matches[1] } elseif ($kept) { 2 } elseif ($Mode -in '2', '16' -or (Test-NativeFgCut $Mode $CardMB)) { 1 } else { 2 }
     # (Windows says 59 for 59.94, and 143 for 143.9; 144 is a rate of its own.)
@@ -1876,6 +2674,7 @@ function ConvertFrom-NativeLine([string]$Line) {
     if ($t -match '^failed: (.*)$') { return @{ Kind = 'failed'; Why = $Matches[1].Trim() } }
     if ($t -match '^native\s+a pipeline takes this driver too long') { return @{ Kind = 'note'; Key = 'step_waiting' } }
     if ($t -match '^native\s+the program that makes the pipelines crashed.+; it goes on$') { return @{ Kind = 'note'; Key = 'step_restarted' } }
+    if ($t -match '^native\s+the program that makes the shaders crashed.+; it goes on$') { return @{ Kind = 'note'; Key = 'step_again' } }
     return $null
 }
 
@@ -2150,6 +2949,15 @@ function Select-NativeCard($Pc) {
     return $null
 }
 
+# The card "60 fps" is judged by, where Native will draw with another one than This PC shows ($Shown: Get-SelectedCard's, which goes by the monitor and the
+# memory, and not by the maker): @{ Name; MB }. $null: the same card, the only one, or none is known.
+function Get-NativeOtherCard($Pc, [string]$Shown) {
+    if (@($Pc.Cards).Count -lt 2) { return $null }
+    $card = Select-NativeCard $Pc
+    if (-not $card -or -not $card.Name -or $card.Name -ceq $Shown) { return $null }
+    return @{ Name = [string]$card.Name; MB = [int64]$card.MB }
+}
+
 # The name Native is told of the card it is to draw with: only where there are several and the player has named none. (A number is no
 # name: each engine counts its own way.) '' where Native finds it by itself.
 function Get-NativeCardToName($Pc, $Card) {
@@ -2320,6 +3128,22 @@ function Get-NativeScannerHint([string]$Why, [string]$Repo, [string]$Language = 
     return ''
 }
 
+# What a player can try where the setup ended because its programs crashed again and again, '' for any other reason. It names what can be the
+# cause, never what is: Intel's desktop processors of the 13th and 14th generation with old microcode; the same with new microcode or one that
+# cannot be read; for all others memory or an overclock (not where the driver's compiler crashed: that text names the driver).
+# $Cpu: Name, Identifier, Microcode, in place of asking Windows.
+function Get-NativeCrashAdvice([string]$Why, $Cpu = $null, [string]$Language = '') {
+    if ($Why -notmatch "(?:making the game's shaders \(.+\)|the program that makes the pipelines) crashed \d+ times\b") { return '' }
+    $driver = $Why -match 'the program that makes the pipelines crashed'
+    if (-not $Cpu) { $Cpu = Read-ProcessorIdentity }
+    if (Get-IntelMicrocodeAdvice $Cpu.Name $Cpu.Identifier $Cpu.Microcode) {
+        return (Get-NativeText 'crash_microcode' @(('0x{0:X}' -f [int64]$Cpu.Microcode), ('0x{0:X}' -f $intelMicrocodeMin)) $Language)
+    }
+    if (Test-IntelWearingProcessor $Cpu.Name $Cpu.Identifier) { return (Get-NativeText 'crash_worn' @() $Language) }
+    if ($driver) { return '' }
+    return (Get-NativeText 'crash_memory' @() $Language)
+}
+
 # Whether its setup is to go gently: the last one has no end of its own ($Mark) and the PC went down behind its beginning, or it was
 # a gentle one that did not come to its end. $Down: tests.
 function Test-NativeBuildGentle([string]$Mark, [scriptblock]$Down = { param($t) Test-PcWentDown $t }) {
@@ -2405,6 +3229,24 @@ function Stop-NativeLeft([string]$Exe, [datetime]$Since) {
         try { $of = [Diagnostics.Process]::GetProcessById($p.Id); try { if ($of.StartTime -ge $Since) { Stop-NativeTree $of } } finally { $of.Dispose() } } catch { }
     }
     Stop-NativeBackground $Exe
+}
+
+# A start the player gives up before its game has a window: ended, with all it began. The game cannot note a good end then, and the next start would take
+# this for a crash and turn "More detail far away" and "Light beside drawing" off. So its note of a run that goes on (RUNS in engine\threads_async.rs) goes
+# as well: only where the game still ran when it was ended here, is gone now, and wrote the note in this very start. Any other note stays.
+$NativeRunsFile = 'runs-beside.txt'
+function Stop-NativeGivenUp($Nat, [double]$Seconds = 3) {
+    $ran = $false
+    try { $ran = $Nat.Place -and $Nat.Place.Title -and (Test-NativePlaying $Nat.Place) } catch { }
+    Stop-NativeTree $Nat.Proc
+    Stop-NativeLeft $Nat.Exe $Nat.Started
+    if (-not $ran) { return }
+    try {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (Test-NativePlaying $Nat.Place) { if ($clock.Elapsed.TotalSeconds -ge $Seconds) { return }; Start-Sleep -Milliseconds 100 }
+        $note = ConvertTo-LongPath (Join-Path $Nat.Place.Title $NativeRunsFile)
+        if ([IO.File]::Exists($note) -and [IO.File]::GetLastWriteTimeUtc($note) -ge $Nat.Started.ToUniversalTime()) { [IO.File]::Delete($note) }
+    } catch { }
 }
 
 # What the launcher does now, a second after the last time. Action: starting, running, grace, ended, failed, close.
@@ -2615,9 +3457,53 @@ function Format-NativeSeedLine([string]$Path) {
     return "Native:    $($parts -join ', ')"
 }
 
+# Native's logs write UTC timestamps (yyyy-MM-ddTHH:mm:ss.ffffffZ); the report uses local time everywhere else.
+# Rewrite a leading UTC timestamp on a quoted log line to local time so every log time in the report shares one clock.
+function Format-NativeLocalTimeLine([string]$Line) {
+    if ($Line -match '^((?:\x1b\[[0-9;]*m)?)(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)((?:\x1b\[[0-9;]*m)?\s.*)$') {
+        try {
+            $inv = [Globalization.CultureInfo]::InvariantCulture
+            $local = [datetime]::Parse($Matches[2], $inv, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal').ToLocalTime()
+            return $Matches[1] + $local.ToString('yyyy-MM-dd HH:mm:ss', $inv) + $Matches[3]
+        } catch { }
+    }
+    return $Line
+}
+
+# What Windows wrote down of crashes of Native's programs in the last week, the newest three: the program, the file it crashed in and where.
+# $Read: tests, in place of asking Windows; it gives @{ At; Xml }.
+function Get-NativeCrashLines([datetime]$Now = (Get-Date), [scriptblock]$Read = $null) {
+    if (-not $Read) {
+        $Read = { param($Since)
+            foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000; StartTime = $Since } -MaxEvents 200 -ErrorAction Stop)) { @{ At = $e.TimeCreated; Xml = $e.ToXml() } }
+        }
+    }
+    $hex = { param($v) if ("$v" -match '^(?:0x)?([0-9a-fA-F]{1,16})$') { "0x$($Matches[1].ToLowerInvariant())" } else { 'unknown' } }
+    $out = @()
+    try {
+        foreach ($e in @(& $Read $Now.AddDays(-7))) {
+            $named = @{}; $all = @()
+            foreach ($d in ([xml]$e.Xml).SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data']")) {
+                $all += $d.InnerText
+                if ($d.GetAttribute('Name')) { $named[$d.GetAttribute('Name')] = $d.InnerText }
+            }
+            if ($named.AppName) { $app = $named.AppName; $module = $named.ModuleName; $code = $named.ExceptionCode; $at = $named.FaultingOffset }
+            elseif ($all.Count -ge 8) { $app, $module, $code, $at = $all[0, 3, 6, 7] }
+            else { continue }
+            $app = ("$app" -split '[\\/]')[-1]; $module = ("$module" -split '[\\/]')[-1]
+            if ($app -notin 'xiaohu-native.exe', 'nxiaohu.exe') { continue }
+            if ($module -notmatch '^[\w.-]+$') { $module = 'unknown' }
+            $out += "Native:    Windows: $app crashed $(([datetime]$e.At).ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)), $(& $hex $code) in $module at $(& $hex $at)"
+            if ($out.Count -ge 3) { break }
+        }
+    } catch { }
+    return $out
+}
+
 # What REPORT adds of the second engine, at most $Most lines; nothing where it was never used. The lines are raw: report.ps1
 # takes names and paths out of them as out of all others.
-function Get-NativeReportLines($Menu, [string]$Repo, [int]$Most = 45, [datetime]$Now = (Get-Date)) {
+# $Cpu: tests, as in Get-NativeCrashAdvice.
+function Get-NativeReportLines($Menu, [string]$Repo, [int]$Most = 45, [datetime]$Now = (Get-Date), $Cpu = $null) {
     $exe = Get-NativeExe $Repo
     $place = Get-NativePlace $Menu $Repo
     $logs = @(Get-NativeLogs $place)
@@ -2636,6 +3522,21 @@ function Get-NativeReportLines($Menu, [string]$Repo, [int]$Most = 45, [datetime]
     if ($seedLine) {
         [void]$out.Add($seedLine)
     }
+    foreach ($l in @(Get-NativeCrashLines $Now)) { [void]$out.Add($l) }
+    # (Of the shaders that crashed while they were made: also where something else ran since.)
+    $making = @($logs | Where-Object { $_.Name -like '*-making.log' -and ($Now - $_.LastWriteTime).TotalDays -le 14 } | Select-Object -First 1)
+    if ($making.Count) {
+        [void]$out.Add("Native:    making the shaders crashed, log of $($making[0].LastWriteTime.ToString('yyyy-MM-dd HH:mm', $inv))")
+        $its = @(Read-NativeLines $making[0].FullName | Where-Object { $_ -match '^(?:processor|memory free|converting on|crash \d+ of|then) ' } | Select-Object -Last 12)
+        foreach ($l in $its) { [void]$out.Add("           $($l.Trim())") }
+        # (Only where crashes were the end of it, and the shaders have not been made since. A sentence a line: a long line is cut.)
+        $pack = if ($exe) { ConvertTo-LongPath (Join-Path (Split-Path $exe -Parent) 'native\render.pack') } else { '' }
+        if ($its.Count -and $its[-1] -match '^crash \d+ of' -and -not ($pack -and [IO.File]::Exists($pack) -and [IO.File]::GetLastWriteTime($pack) -gt $making[0].LastWriteTime)) {
+            if (-not $Cpu) { $Cpu = Read-ProcessorIdentity }
+            [void]$out.Add("Native:    processor: $($Cpu.Name), microcode $(if ([int64]$Cpu.Microcode -gt 0) { '0x{0:X}' -f [int64]$Cpu.Microcode } else { 'not readable' })")
+            foreach ($l in @((Get-NativeCrashAdvice "making the game's shaders (render.pack) crashed 1 times" $Cpu 'en') -split '(?<=[.;])\s+' | Where-Object { $_ })) { [void]$out.Add("           $l") }
+        }
+    }
     if (-not $logs.Count) { [void]$out.Add('Native:    no log yet'); return @($out) }
     # A start has a log of the program that starts the game and one of the game: the newest one and what was written with it.
     $run = @($logs | Where-Object { ($logs[0].LastWriteTime - $_.LastWriteTime).TotalMinutes -le 2 } | Select-Object -First 2)
@@ -2644,7 +3545,7 @@ function Get-NativeReportLines($Menu, [string]$Repo, [int]$Most = 45, [datetime]
     $crash = Join-Path $place.Title 'crashes.log'
     if ([IO.File]::Exists((ConvertTo-LongPath $crash)) -and ([IO.File]::GetLastWriteTime((ConvertTo-LongPath $crash)) -ge $logs[0].LastWriteTime.AddMinutes(-10))) {
         [void]$out.Add('Native:    the end of crashes.log')
-        foreach ($l in @(Read-NativeLines $crash 65536 | Select-Object -Last 8)) { [void]$out.Add("           $($l.Trim())") }
+        foreach ($l in @(Read-NativeLines $crash 65536 | Select-Object -Last 8)) { [void]$out.Add("           $(Format-NativeLocalTimeLine $l.Trim())") }
     }
     # (Switches and the driver's list are told at a log's beginning, which is not in what is read of a long one.)
     $news = @(foreach ($g in $run) {
@@ -2668,7 +3569,7 @@ function Get-NativeReportLines($Menu, [string]$Repo, [int]$Most = 45, [datetime]
         [void]$out.Add("Native:    log of $($g.LastWriteTime.ToString('yyyy-MM-dd HH:mm', $inv)), $([int][Math]::Ceiling($g.Length / 1KB)) KB, $($lines.Count) lines")
         $bad = @($lines | Where-Object { $_ -match '\b(?:ERROR|WARN)\b' } | Select-Object -Last 6)
         $tail = @($lines | Select-Object -Last 8)
-        foreach ($l in @($lines | Select-Object -First 3) + $bad + $tail | Select-Object -Unique) { [void]$out.Add("           $($l.Trim())") }
+        foreach ($l in @($lines | Select-Object -First 3) + $bad + $tail | Select-Object -Unique) { [void]$out.Add("           $(Format-NativeLocalTimeLine $l.Trim())") }
     }
     if ($out.Count -gt $Most) { return @($out | Select-Object -First $Most) }
     return @($out)

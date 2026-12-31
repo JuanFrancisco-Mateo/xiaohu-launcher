@@ -205,7 +205,7 @@ function ConvertTo-WishPc($R, [string]$Recommended = '3') {
         # Cards that make more than 60 frames of Series S at 1080p with Balanced in Native (an RTX 4070: 71 to 74): "More fps" draws no less there.
         Brisk = [bool]($card -ge 9500 -and $gpu -match '\bRTX\s*(?:30[89]0|40[789]0|50[789]0)\b' -and $gpu -notmatch 'Laptop')
         # What a new player begins with here (Get-AskPc): Classic's render scale High, and no rays by themselves with Native.
-        StartHigh = $false; NoRays = $false
+        StartHigh = $false; NoRays = $false; NoFg = $false
         # Native is what starts (Get-AskPc). It has neither the preset "Weaker processor" nor the F1 row "Performance preset" (both
         # are "classic" in native\shared\classic-settings.txt): neither is set, offered or promised there.
         Native = $false
@@ -298,7 +298,7 @@ function Get-WishPlan([string]$Wish, $Pc, $St) {
     $weakSets = if ($set.Contains('weak') -and -not $Pc.Native) { Get-WishWeakPlan $Pc $St $mode } else { $null }
     $f = Get-WishRowState 'fg' $St
     if ($set['fg'] -eq '0') { $parts += @{ Key = 'p_fg_off' } }
-    elseif (-not $Pc.FgHeld -and $f.Who -ne 'hand' -and -not $set.Contains('card6') -and (($Pc.Fg -and $mode -notin '2', '16') -or ($weakSets -and $weakSets.FrameGen))) { $parts += @{ Key = 'p_fg' } }
+    elseif (-not $Pc.FgHeld -and $f.Who -ne 'hand' -and -not $set.Contains('card6') -and (($Pc.Fg -and $mode -notin '2', '16' -and -not ($Pc.NoFg -and $Wish -ne 'fps' -and $mode -eq $Pc.Recommended)) -or ($weakSets -and $weakSets.FrameGen))) { $parts += @{ Key = 'p_fg' } }
     if ($set.Contains('scale')) { $parts += @{ Key = $(if ($Wish -eq 'fps') { 'p_scale_fast' } else { 'p_scale_sharp' }) } }
     if ($set.Contains('rt')) { $parts += @{ Key = $(if ($set['rt'] -eq '1') { 'p_rt_on' } else { 'p_rt_off' }) } }
     if ($set.Contains('cap')) { $parts += @{ Key = 'p_cap'; With = @($set['cap']) } }
@@ -365,7 +365,7 @@ function Get-ProChanges($Pc, $St) {
 }
 # Whether Ray Reconstruction or frame generation stays on after a preset answer (pro, fps, balanced, picture).
 # Nothing is changed here. $NativeIni: Read-NativeKeptRows.Ini (empty when Classic or Native has not written settings.ini).
-function Get-WishStayOn([hashtable]$Ini, $St, [string]$Engine = 'native', [string]$Mode = '', [int64]$CardMB = 0, [bool]$Radeon = $false, [hashtable]$NativeIni = @{}) {
+function Get-WishStayOn([hashtable]$Ini, $St, [string]$Engine = 'native', [string]$Mode = '', [int64]$CardMB = 0, [bool]$Radeon = $false, [hashtable]$NativeIni = @{}, [bool]$NativeFirstStart = $false) {
     if (-not $Ini -or "$($Ini['undo_about'])" -ne 'wish' -or "$($Ini['wish'])" -notin 'pro', 'fps', 'balanced', 'picture') { return $null }
     $wish = "$($Ini['wish'])"
     $m = if ($Mode) { $Mode } elseif ("$($Ini['mode'])") { "$($Ini['mode'])" } else { '3' }
@@ -390,7 +390,8 @@ function Get-WishStayOn([hashtable]$Ini, $St, [string]$Engine = 'native', [strin
             $rrSh = ''
             foreach ($k in 'XIAOHU_DLSS_RR_SHADOWS', 'VICTORY_DLSS_RR_SHADOWS') { if ($map.Contains($k) -and "$($map[$k])".Trim() -ne '') { $rrSh = "$($map[$k])".Trim().ToLowerInvariant(); break } }
             if (-not $rrSh -and $rows.Contains('dlss_rr_shadows')) { $rrSh = "$($rows['dlss_rr_shadows'])".Trim().ToLowerInvariant() }
-            if ($refl -in '3', 'reconstructed', 'rr' -or $rrSh -in '1', 'on', 'true', 'yes') { $rr = $true; $rrFrom = 'classic' }
+            $skipClassicRr = ($Engine -eq 'native' -and $NativeFirstStart -and "$($Ini['native_chose_rr'])" -ne '1')
+            if (-not $skipClassicRr -and ($refl -in '3', 'reconstructed', 'rr' -or $rrSh -in '1', 'on', 'true', 'yes')) { $rr = $true; $rrFrom = 'classic' }
         }
     }
 
@@ -406,7 +407,7 @@ function Get-WishStayOn([hashtable]$Ini, $St, [string]$Engine = 'native', [strin
         }
         if (-not $classicFg -and $rows.Contains('frame_generation')) { $classicFg = "$($rows['frame_generation'])".Trim().ToLowerInvariant() }
         if ($classicFg -in '0', 'off', 'false', 'no') { $fg = $false }
-        elseif ($classicFg -match '^(?:[1-6]x?|on|true|yes)$') { $fg = $true; $fgFrom = 'classic' }
+        elseif ($classicFg -match '^(?:[1-6]x?|on|true|yes)$') { if (-not ($Engine -eq 'native' -and $NativeFirstStart -and "$($Ini['native_chose_fg'])" -ne '1')) { $fg = $true; $fgFrom = 'classic' } }
         # (What the mode of the other answers brings was chosen just now, and the line above says so: "about twice as many pictures by frame generation".)
         elseif ($wish -eq 'pro' -and $m -notin '2', '16' -and -not $Radeon -and -not ($Engine -eq 'native' -and $CardMB -gt 0 -and $CardMB -le 8704)) { $fg = $true; $fgFrom = 'mode' }
     }
@@ -541,10 +542,10 @@ function Get-WishChanges($Set, $St, [switch]$Whole) {
 # Writes such changes into the settings file at $Path and launcher.ini in $Dir, with their marks and all that Undo needs.
 # $Wish: the answer to the first question ('' leaves what is there). $About: wish or how, for what is said of it later.
 # Throws where a file cannot be written; then nothing has changed.
-function Save-WishChanges([string]$Path, [string]$Dir, $Changes, [string]$Wish = '', [string]$About = 'how') {
+function Save-WishChanges([string]$Path, [string]$Dir, $Changes, [string]$Wish = '', [string]$About = 'how', [string]$Engine = '') {
     $ini = Read-LauncherIni $Dir
     $own = Get-OwnMarks $ini
-    $was = @{ Own = "$($ini['own'])"; Wish = "$($ini['wish'])" }
+    $was = @{ Own = "$($ini['own'])"; Wish = "$($ini['wish'])"; NatRr = "$($ini['native_chose_rr'])"; NatFg = "$($ini['native_chose_fg'])" }
     $list = @()
     $lines = @($Changes.Keys | Where-Object { $_ -ne 'mode' })
     $before = $null; $had = [IO.File]::Exists($Path)
@@ -571,9 +572,20 @@ function Save-WishChanges([string]$Path, [string]$Dir, $Changes, [string]$Wish =
         }
         Set-OwnMarks $ini $own
         if ($Wish) { $ini['wish'] = $Wish }
-        foreach ($k in 'undo', 'undo_own', 'undo_wish', 'undo_about', 'undo_hash') { $ini.Remove($k) }
+        # Choices made on the Play page while Native is selected count as choices for Native on its first start.
+        if ($Engine -eq 'native') {
+            foreach ($name in $Changes.Keys) {
+                $nv = "$($Changes[$name])".Trim().ToLowerInvariant()
+                if ($name -in 'VICTORY_MENU_FRAMEGEN', 'XIAOHU_FRAME_GENERATION', 'VICTORY_FRAME_GENERATION', 'XIAOHU_FRAMEGEN', 'XIAOHU_FRAMEGEN_X', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'GTA6_FRAMEGEN_X') {
+                    if ($nv -notin '', '-', '0', 'off', 'false', 'no' -and $nv -match '^(?:[1-6]x?|on|true|yes)$') { $ini['native_chose_fg'] = '1' } else { $ini.Remove('native_chose_fg') }
+                }
+            }
+            if ($Wish -eq 'pro' -and "$($Changes['mode'])" -eq '1') { $ini['native_chose_fg'] = '1' }
+        }
+        foreach ($k in 'undo', 'undo_own', 'undo_wish', 'undo_about', 'undo_hash', 'undo_nat_chosen') { $ini.Remove($k) }
         if ($list.Count -or $Wish) {
             $ini['undo'] = $list -join '|'; $ini['undo_own'] = $was.Own; $ini['undo_wish'] = $was.Wish; $ini['undo_about'] = $About
+            $ini['undo_nat_chosen'] = "$($was.NatRr)|$($was.NatFg)"
             # Of the file as it is now, and whether there was one before; '' where it was not touched.
             $ini['undo_hash'] = if ($lines.Count) { "$(if ($had) { 'had' } else { 'new' }):$(Get-WishHash $Path)" } else { '' }
         }
@@ -622,6 +634,13 @@ function Undo-WishChanges([string]$Path, [string]$Dir) {
     foreach ($n in $stay) { $own.Remove($n) }
     Set-OwnMarks $ini $own
     if ("$($ini['undo_wish'])") { $ini['wish'] = "$($ini['undo_wish'])" } else { $ini.Remove('wish') }
+    if ($ini.ContainsKey('undo_nat_chosen')) {
+        $nc = "$($ini['undo_nat_chosen'])" -split '\|', 2
+        if ($nc.Count -eq 2) {
+            if ($nc[0] -eq '1') { $ini['native_chose_rr'] = '1' } else { $ini.Remove('native_chose_rr') }
+            if ($nc[1] -eq '1') { $ini['native_chose_fg'] = '1' } else { $ini.Remove('native_chose_fg') }
+        }
+    }
     Clear-WishUndo $ini $Dir
     Write-LauncherIni $Dir $ini
     return $stay
@@ -638,7 +657,7 @@ function Write-AtomicBytes([string]$Path, [byte[]]$Bytes) {
 
 # There is nothing to take back any more ($Ini is changed, not written).
 function Clear-WishUndo([hashtable]$Ini, [string]$Dir) {
-    foreach ($k in 'undo', 'undo_own', 'undo_wish', 'undo_about', 'undo_hash') { $Ini.Remove($k) }
+    foreach ($k in 'undo', 'undo_own', 'undo_wish', 'undo_about', 'undo_hash', 'undo_nat_chosen') { $Ini.Remove($k) }
     try { $b = Join-Path $Dir $WishBackupName; if ([IO.File]::Exists($b)) { [IO.File]::Delete($b) } } catch { }
 }
 

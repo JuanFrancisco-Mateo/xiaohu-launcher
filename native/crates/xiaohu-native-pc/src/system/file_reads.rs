@@ -41,9 +41,40 @@ pub(crate) fn look() {
     }
 }
 
-/// Mods are about to come: notes what is ours.
+/// Mods are about to come: notes what is ours, and how Windows' functions begin.
 pub(crate) fn before_mods() {
     _ = OWN.set(own());
+    _ = BEFORE_MODS.set(begin_with());
+}
+
+/// How `ReadFile` (both of that name) and `NtReadFile` began when mods were about to come. ([`FIRST`] is from the very beginning: an overlay may have come between.)
+static BEFORE_MODS: OnceLock<[[u8; 8]; 3]> = OnceLock::new();
+
+fn begin_with() -> [[u8; 8]; 3] {
+    let [called, outer] = first_bytes();
+    let inner = begins()[0];
+    // SAFETY: the code of a function of Windows', which can be read and stays where it is.
+    [called, outer, if inner == 0 { [0; 8] } else { unsafe { (inner as *const [u8; 8]).read_volatile() } }]
+}
+
+/// Whether somebody has come with the mods, or behind them, who may change what is read: by a jump over the beginning of Windows' functions, or by another address of theirs.
+/// Asked anew each time, for a mod may do that long after it was loaded. (Cheap.) Nothing without [`before_mods`]; and a scanner for viruses that was there before does not count.
+/// Once yes it stays yes: what such a mod has shown the game until it took its hand out again nobody knows.
+pub(crate) fn came_with_mods() -> bool {
+    static CAME: AtomicBool = AtomicBool::new(false);
+    let Some(was) = BEFORE_MODS.get() else { return false };
+    if CAME.load(Relaxed) {
+        return true;
+    }
+    let came = has_come(was, &begin_with(), has_another_address());
+    if came && !CAME.swap(true, Relaxed) {
+        tracing::info!("files: a mod, or what came with it, has a hand in how files are read: no unpacked textures are kept or taken from before");
+    }
+    came
+}
+
+fn has_come(was: &[[u8; 8]; 3], now: &[[u8; 8]; 3], another_address: bool) -> bool {
+    another_address || was != now
 }
 
 /// Looks for one among the mods, which may take a while to do so: when they are in, and again before the game opens its first texture file. (Nothing
@@ -206,6 +237,23 @@ mod tests {
         assert!(!are_own(None, outer) && !are_own(inner, None));
         // (On a PC with such a scanner it says yes.)
         println!("on this PC somebody has written over them: {}", is_written_over());
+    }
+
+    #[test]
+    fn whoever_came_before_the_mods_is_none_of_them() {
+        let (own, jump) = ([0x4C, 0x8B, 0xD1, 0xB8, 6, 0, 0, 0], [0xE9, 1, 2, 3, 4, 0, 0, 0]);
+        let clean = [[1; 8], [2; 8], own];
+        assert!(!has_come(&clean, &clean, false) && has_come(&clean, &clean, true));
+        for i in 0..3 {
+            let mut now = clean;
+            now[i] = jump;
+            assert!(has_come(&clean, &now, false), "a jump over the function {i}");
+            assert!(!has_come(&now, &now, false), "one that was there already");
+            // (A jump of any kind: also one over another's, and one that begins behind the fourth byte.)
+            let mut later = now;
+            later[i][7] = 9;
+            assert!(has_come(&now, &later, false), "one more over the function {i}");
+        }
     }
 
     #[test]

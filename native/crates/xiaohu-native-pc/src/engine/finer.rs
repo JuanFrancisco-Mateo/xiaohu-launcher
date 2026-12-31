@@ -70,8 +70,8 @@ fn at_speed() -> bool {
 
 /// Whether textures may get finer at speed as they do below it: while the card, the engine's own budget for them and the threads that read have room for more.
 #[derive(Debug, Default)]
-struct Lift {
-    on: bool,
+pub(crate) struct Lift {
+    pub(crate) on: bool,
     /// Not before (in seconds since the first frame).
     again: f64,
 }
@@ -92,6 +92,14 @@ impl Lift {
             self.again = now + Self::REST;
         }
         self.on = fits && now >= self.again;
+    }
+
+    /// Looks at how much room there is now.
+    pub(crate) fn look(&mut self, now: f64) {
+        // (On a small card the budgets themselves follow the room there is.)
+        let card = if crate::system::budgets_follow() { None } else { crate::render::large_card_left() };
+        let card = card.filter(|&(_, spare)| spare).map(|(left, _)| left);
+        self.step(now, card, crate::system::textures_left(), crate::system::reads_wait());
     }
 }
 
@@ -149,10 +157,7 @@ fn road(on: bool, goes: f32, on_the_road: bool, limit: f32) -> bool {
     road.last = now;
     if at_speed() && now - road.looked >= LOOK {
         road.looked = now;
-        // (On a small card the budgets themselves follow the room there is.)
-        let card = if crate::system::budgets_follow() { None } else { crate::render::large_card_left() };
-        let card = card.filter(|&(_, spare)| spare).map(|(left, _)| left);
-        road.lift.step(now, card, crate::system::textures_left(), crate::system::reads_wait());
+        road.lift.look(now);
     }
     let lifted = on || road.lift.on;
     if let Some(drive) = road.drive.frame(secs, goes, on_the_road && goes >= limit, !lifted) {

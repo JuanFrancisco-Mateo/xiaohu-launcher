@@ -166,6 +166,7 @@ Xiaohu builds on other people's work. Thank you to:
   with the PC plugged in, and which question tells it (`Get-EffectivePowerMode` in `scripts/launch-checks.ps1`, our own code).
 - **JuanFrancisco-Mateo** (pull request 13, GPL-3.0): `XIAOHU_PRESET_SETTINGS`, so a graphics preset's own picture settings stand in place of the player's saved ones for that run while leaving the saved files untouched (`crates/xiaohu-hle/src/title_presets.rs`, `crates/xiaohu-hle/src/settings.rs`).
 - **JuanFrancisco-Mateo** (pull request 14, GPL-3.0): exposing Console and the 16 GB RAM profile as F1 and launcher Settings rows and wiring `XIAOHU_CONSOLE` into `resolve_play_console`.
+- **JuanFrancisco-Mateo** (pull requests 18, 20 and 21, GPL-3.0): mode 16 as the 16 GB RAM profile in the console menu, two choices of another program taken out of the F1 lists, and the right step of the drawn size in the F1 text.
 - **AryanPatelx** (pull request 15, GPL-3.0-or-later): VISE in the Native engine for players who have it and ask for it: begun without its
   controller library, with a profile for Native's program, and the game's input held back while its menu is open
   (`native/crates/xiaohu-native-pc/src/vise.rs`, `native/crates/xiaohu-native-input/src/vise_input.rs`; joined with our own work).
@@ -176,6 +177,7 @@ Xiaohu builds on other people's work. Thank you to:
   road goes under them (`light`, off by itself; `native/crates/xiaohu-native-pc/shaders/mvfg.hlsl`, `src/render/mvfg.rs`), with its test.
 - **A community member**: the launcher's new look (`scripts/launcher-gui.ps1`; joined with our own work).
 - **VISE** (VI Script Extender) by letilav0 (letilav0/VISE, MIT): the script extender itself. It is not part of Xiaohu; players install it themselves.
+- **Kziox**, maker of the mod KZIOX REAL: the launcher's Mods page links to the mod's own page, with permission. Nothing of the mod is in Xiaohu.
 - NVIDIA DLSS, frame generation, Reflex and Streamline; AMD FSR; Intel XeSS: upscaling and frame generation.
 - Tracy and PresentMon: measuring frame times.
 
@@ -209,6 +211,7 @@ name is named in `native/NOTICE.md` and `native/CREDITS.md`, their own pages wor
   back by address, the rings for particles and the waits of the exposure.
 - **Tequila** once more (commit f0890fd), by way of **Suspect** (DKSus17/Suspect, 3.1.0), both GPL-3.0-or-later: that a limit for textures nobody
   shows any more helps a full card. The rule in `render/unseen.rs` and its code are our own.
+- **LZ4**'s block format by Yann Collet, after its public description (lz4/lz4, `doc/lz4_Block_format.md`): how prepared pieces lie on the drive where they are to take less room (`xiaohu-native-deflate` `quick.rs`). Packer and unpacker are our own; nothing of the library is in here.
 - **fast-bcpack** (Sergey Aksenov, MIT or Apache-2.0), **libdeflate** (Eric Biggers, MIT), **Opus** (Xiph.Org and others, BSD) and **mimalloc**
   (Microsoft, MIT); **opus-pure** (Stephen Berry and restsend.com, BSD); **addrlib**, **FidelityFX CAS** and **RCAS** (AMD, MIT); **Image
   Scaling** (NVIDIA, MIT); the instruction tables of **ACO** in Mesa (Valve, MIT); **FFmpeg**'s reading of the console's sound format (LGPL 2.1 or
@@ -300,7 +303,7 @@ name is named in `native/NOTICE.md` and `native/CREDITS.md`, their own pages wor
 - **Tequila** 1.0.0 by recompdev and Marc Mas (recompdev/tequila, GPL-3.0-or-later): the choice of a monitor in the launcher (`system/screens.rs`, `scripts/launcher-native.ps1`).
 - **VISE** by letilav0 (MIT), **Kole** and **Tequila** 1.0.0 by recompdev (recompdev/tequila, GPL-3.0-or-later): scripts for VISE in F1 > Mods (`mods.rs`, `panels/f1/mods.rs`, `panels/f1/share.rs`).
 - **larp-more-better** 0.9.1 and **albiiced**, by way of **Tequila** 1.0.0 by recompdev (recompdev/tequila, GPL-3.0-or-later): the row of the pause menu that leaves the game (`engine/exit_game.rs`).
-- **VISE** by letilav0 (github.com/letilav0/VISE, MIT): the form of a texture file (its `docs/custom-textures.md`), its folders for scripts and libraries, and the way its plugin for textures reaches the game's files (`mods/pack.rs`, `system/storage.rs`). Nothing of VISE is given out with the program.
+- **VISE** by letilav0 (github.com/letilav0/VISE, MIT): the form of a texture file (its `docs/custom-textures.md`), its folders for scripts and libraries, the way its plugin for textures reaches the game's files (`mods/pack.rs`, `system/storage.rs`), and the rules for its packages (`vise/packages.rs`). Nothing of VISE is given out with the program.
 - **EngineHook** 3.3 by SavageCore (GPL-3.0-or-later): how a zip's list is read and what in one is refused (`mods/pack.rs`); the list in F1 > Mods that this goes on from is by Neo664evr.
 - **Mandy** (GPL-3.0-or-later), by Tweek: an arena's room of addresses is kept as a placeholder until it is filled (`render/space.rs`).
 - **Mandy** by OreoFR and MoonEyes (GPL-3.0-or-later), by way of **clancy-larp** by ka1qux (github.com/ka1qux/clancy-larp, GPL-3.0-or-later): threads that wait are woken before the last jobs run (`system/tasks.rs`).
@@ -326,5 +329,17 @@ name is named in `native/NOTICE.md` and `native/CREDITS.md`, their own pages wor
 - **Mandy** by OreoFR (GPL-3.0-or-later, commit `f1b5f57ca`), via **clancy-larp** (`github.com/ka1qux/clancy-larp`, commit `4dd41feb` by ka1qux, GPL-3.0-or-later): default DLSS Ray Reconstruction subsurface-scattering skin guide (`XIAOHU_NATIVE_RR_SSS_GUIDE`) to OFF so tattoos, beards, and pores are not smoothed away (`render/rr/skin.rs`, `dlss.rs`, `rr_tests.rs`).
 - **clancy-larp** (`github.com/ka1qux/clancy-larp`, commit `4dd41feb` by ka1qux, GPL-3.0-or-later): keep Shift/Ctrl for motorbike leaning beside car-only nitrous/duck (`vehicle.rs`, `actions.rs`) and exclude Win32 `VK_GAMEPAD_*`/`VK_NAVIGATION_*`/`VK_PACKET` virtual keys from `GAME_KEYS` so controllers never flip prompts to keyboard (`keys.rs`, `frame.rs`).
 - **EngineHook** 3.2 (GPL-3.0-or-later): how the list at the beginning of a game archive is laid out (`system/archives.rs`; the code is our own).
+- **Hurricane** by -Kham- and contributors (`github.com/Kham-Dev/Hurricane`, GPL-3.0-or-later, commit `2a13610384d8b793f01021826dd74851b27fb91e`, `crates/hurricane-dx12/src/engine/fast_simulation*`), itself after **PengVIn**, whose Fast Simulation Native has already: full rate in cutscenes and behind a camera cut, the title's own slowest rate given back meanwhile, 24 frames until somebody counts as out of sight. The reading of the cameras, scenes and fades is after our own `render/hold/guard.rs`; the rates for what no view shows at 30 frames a second, the switch for the world alone and the log lines are ours.
+- **Avngr001** (GPL-3.0-or-later): new structures of files for rays are held to so many a frame (`render/hooks_rays.rs`).
+- **Mandy** by OreoFR, after **clancy-larp** by ka1qux (GPL-3.0-or-later): a card whose memory Windows had moved out is not noted as one that is slow by itself (`render/crawl.rs`).
+- **yotikz** (`github.com/Kosko4578/yotikz`, commit `f44323af` by Kosko4578, GPL-3.0-or-later): keep `"D3D Background Thread*"` on the last core at lowest priority and park Streamline's idle `"nv.sl.dlss_g.thread.flip-tracker"` spinner at idle priority on the last core whenever DLSS frame generation is off (`render/driver_threads.rs`, `streamline.rs`, `render/mod.rs`).
+- **Palmline** (`github.com/DismalWraps/Palmline`, commit `216e4b0e` by DismalWraps, GPL-3.0-or-later): Reflex pre-tick sleep hang bailout (`SleepGuard`, 5 consecutive sleeps >250 ms) keeping Reflex and PCL markers running (`render/reflex.rs`).
+- **Avngr001** (pull request 1391 to Darner (TrustNo1/Darner, GPL-3.0-or-later), its later commits 32e19986 and 93470142, after a proposal of TrustNo1's): a structure of instances the game still reads but no longer builds is built again, and old places wait for it, with the tests (`render/rays.rs`, `render/structures.rs`). (This goes on from the line for pull request 1391 that is there already.)
+- **Nerr** (Nerr/larp-nerr 7.2, GPL-3.0-or-later) by beefsugar, Magnus Carlsen, Dratius0705 and the Nerr team, from **Hustler** by CoinTosser: structures of still geometry built to be traced fast (`render/rays.rs`). Written anew here; that the flag for the least memory goes as well is ours.
+- **EngineHook** 3.3 by SavageCore (GPL-3.0-or-later), `acceleration/warm.rs`: the driver's programs for building ray structures are asked for by a list that never runs (`render/rays_ready.rs`). Written anew here.
+- **Tequila** 1.0.0 by recompdev (recompdev/tequila, GPL-3.0-or-later), after **LarpSandwich Native** by MochaMishu and **larp-more-better** 0.8.1 (GPL-3.0-or-later): 3D trees farther out, with the list of the trees (`engine/tree_quality.rs`, `engine/tree_keys.rs`).
+- **Tequila** 1.0.0 by recompdev (recompdev/tequila, GPL-3.0-or-later), after **LarpSandwich Native** by MochaMishu (GPL-3.0-or-later): how a tree takes over from its flat picture, and how single things fade in (`engine/tree_change.rs`).
+- **Tequila** 1.0.0 by recompdev (recompdev/tequila, GPL-3.0-or-later), after **LarpSandwich Native** by MochaMishu (GPL-3.0-or-later): finer models of things and people by the height of the picture (`engine/model_detail.rs`, `engine/people.rs`).
+- **Tequila** 1.0.0 by recompdev (recompdev/tequila, GPL-3.0-or-later), after **LarpSandwich Native** by MochaMishu (GPL-3.0-or-later): models that blend into each other in time (`engine/gradient.rs`).
 
 And to every tester who sent logs and reports.

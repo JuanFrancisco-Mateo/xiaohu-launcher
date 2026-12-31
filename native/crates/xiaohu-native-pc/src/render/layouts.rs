@@ -85,7 +85,18 @@ fn targets_left_out() -> bool {
     if TEST_TARGETS_OUT.get() {
         return true;
     }
-    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_WAITS_BUT_TARGETS"))
+    *ON.get_or_init(|| {
+        let asked = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_WAITS_BUT_TARGETS");
+        // (With another maker's card some waits for everything stand where its driver lets a smaller one through.)
+        let on = asked && super::card::is_nvidias();
+        if asked {
+            tracing::info!(
+                "PC renderer: a wait for everything {} (XIAOHU_NATIVE_PC_WAITS_BUT_TARGETS=1)",
+                if on { "leaves out targets and depth" } else { "is one for everything as ever: the switch counts with an NVIDIA card alone" }
+            );
+        }
+        on
+    })
 }
 
 impl Layout {

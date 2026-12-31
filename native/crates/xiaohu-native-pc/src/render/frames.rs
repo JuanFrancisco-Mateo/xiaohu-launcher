@@ -335,6 +335,7 @@ pub(super) fn shown() {
         let (took, usual) = (now.saturating_duration_since(rate.last), SHOWN.usual());
         SHOWN.one(took);
         crate::engine::title_ends::frame();
+        crate::system::reads_frame(took, world_drawn());
         if world_drawn() {
             crate::engine::jobs::frame(took);
             crate::engine::parts::frame(took);

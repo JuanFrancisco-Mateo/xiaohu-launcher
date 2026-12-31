@@ -1,5 +1,5 @@
 use super::{
-    CAMERA, SECTOR, TITLE, VIEWED, call, distance_squared, player, pool, read, same, zoom,
+    CAMERA, SECTOR, TITLE, VIEWED, call, distance_squared, gentle, player, pool, read, same, whole, zoom,
 };
 use crate::engine::fast_sim::{Entry, Plan};
 use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
@@ -43,6 +43,12 @@ const ANCHORS: usize = 13;
 const CABIN: usize = 14;
 const EMITTERS: usize = 15;
 const KINDS: usize = 16;
+
+/// What may count time down by the step of one frame, and would run 4 to 16 times too slowly if it were left out: lights that blink, an alarm, smoke, a fire. The
+/// others work out from where the car stands what comes out the same while it stands, or ([`MIND`]) are told how much time went by.
+const fn counts_time(kind: usize) -> bool {
+    matches!(kind, DETAIL | RATE | SOUND | STAND | SHOWN | STANDSTILL | CABIN | EMITTERS)
+}
 
 struct Row {
     vehicle: AtomicU32,
@@ -237,7 +243,8 @@ unsafe extern "win64" fn look() {
     unsafe {
         let player = player(title);
         let view = title.view();
-        if jumped(title.camera(), view) || player.is_null() || !(1.0..179.0).contains(&view) {
+        // (`jumped` first: it also notes where the camera is.)
+        if jumped(title.camera(), view) || whole::now() || player.is_null() || !(1.0..179.0).contains(&view) {
             FRESH.store(frame.wrapping_add(2), Ordering::Release);
         }
         let marks = title.base + VIEWED + VEHICLE as usize * 16;
@@ -304,6 +311,9 @@ unsafe fn stirred(entity: *mut u8) -> bool {
 }
 
 unsafe fn spared<const KIND: usize>(component: *mut u8) -> bool {
+    if const { counts_time(KIND) } && gentle() {
+        return false;
+    }
     unsafe {
         let Some((row, entity, id)) = row(component) else {
             return false;
@@ -314,8 +324,14 @@ unsafe fn spared<const KIND: usize>(component: *mut u8) -> bool {
                     row.still.store(0, Ordering::Release);
                 }
                 let calls = CALLS.get().unwrap();
-                let spared = (drifts(row, id) || waits(row, id, TURNS) && !stirred(entity))
-                    && (calls.plays)(entity, read(component, 0x30)) & 1 == 0;
+                // (The title is asked only of a car that is about to be left out, as before.)
+                let (drifts, waits) = (drifts(row, id), waits(row, id, TURNS));
+                let moved = waits && stirred(entity);
+                let active = (drifts || waits) && (calls.plays)(entity, read(component, 0x30)) & 1 != 0;
+                if active || moved {
+                    row.still.store(0, Ordering::Release);
+                }
+                let spared = !active && (drifts || waits && !moved);
                 row.posed.store(!spared, Ordering::Release);
                 spared
             }
@@ -328,6 +344,9 @@ unsafe fn spared<const KIND: usize>(component: *mut u8) -> bool {
             DETAIL => drifts(row, id) || waits(row, id, SEEN_TURNS),
             OUTLINE => drifts(row, id) || waits(row, id, TURNS),
             SHOWN => waits(row, id, SEEN_TURNS),
+            SOUND | EMITTERS => {
+                u32::from(row.views.load(Ordering::Acquire)) & CAMERA == 0 && waits(row, id, TURNS)
+            }
             _ => waits(row, id, TURNS),
         }
     }
@@ -556,4 +575,15 @@ pub(super) unsafe fn prepare(base: usize, plan: &mut Plan) -> Result<(), String>
             .push(call(base, "parked_vehicles_direct", at, start, with));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gently_only_what_comes_out_the_same_is_left_out() {
+        let left_out: Vec<usize> = (0..KINDS).filter(|&kind| !counts_time(kind)).collect();
+        assert_eq!(left_out, [POSE, WHEELS, HIDDEN, BOUNDS, OUTLINE, MIND, REGION, ANCHORS]);
+    }
 }

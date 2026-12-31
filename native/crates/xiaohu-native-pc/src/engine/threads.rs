@@ -211,7 +211,17 @@ fn found(entry: usize) -> Option<&'static TrackCells> {
 }
 
 fn find_again(entry: usize, cells: &'static TrackCells) {
+    // (0 is a place nobody has.)
+    if entry == 0 {
+        return;
+    }
     for place in found_places(entry) {
+        // (Looked at first: also an exchange that fails takes the line away from every other thread, and where all places are taken they would do that at each miss.)
+        match place.entry.load(Ordering::Relaxed) {
+            0 => {}
+            e if e == entry => return,
+            _ => continue,
+        }
         match place.entry.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return place.cells.store(std::ptr::from_ref(cells).cast_mut(), Ordering::Release),
             Err(e) if e == entry => return,

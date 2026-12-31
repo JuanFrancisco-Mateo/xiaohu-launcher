@@ -9,10 +9,15 @@
 //! Our classic engine has the same (`XIAOHU_SECOND_QUEUE`, by itself on NVIDIA cards from 10 GB on): 1.24 ms less of a frame of 22 on an RTX 4070, turning on the
 //! spot, 27 Dec 2026. An older form of it, with waits between the two queues that were that engine's own, had cost the even pace (10 Dec: the
 //! slowest hundredth of the frames 28 to 30 ms instead of 24 to 26). Those waits were never here: the queues wait for each other where the title says so.
-//! **In this engine it wins nothing, so it is off by itself on every card** ([`BY_ITSELF`]). 30 Dec 2026, RTX 4070, 1440p with rays, 300 s: 49.5 frames a second with it,
+//! **In this engine it won nothing at first, and it is off by itself on every card** ([`BY_ITSELF`]). 30 Dec 2026, RTX 4070, 1440p with rays, 300 s: 49.5 frames a second with it,
 //! 49.4 to 49.7 without. Beware of turns: in one run in which it goes on and off, frames are 1.0 to 1.4 ms shorter with it, but there the frames without
 //! it are slower than where it was never put in place. Only whole runs tell.
-//! F1 > Picture has a row for who wants to try it.
+//! One reason: where these queues are, our lists ended at every change of kind of the engine's own, also in frames in which nothing went to the queues. Since
+//! 30 Dec 2026 they can go on there (`render/hooks.rs`, `lists_go_on`; off by itself until whole runs have shown it).
+//! F1 > Picture has a row for who wants to try it, a beta.
+//!
+//! **After a bad end** that row goes off, and stays off until the player turns it on again: a run that has the queue because of the row or by itself leaves a
+//! note as the game begins, and a good end takes it away ([`begins`], [`ended`], [`ended_badly`]). The row of [`super::far_detail`] goes by the same note.
 //!
 //! `XIAOHU_NATIVE_PC_PARTS=second_queue` has it take turns in one run ([`taken_over`]).
 //!
@@ -29,6 +34,7 @@
 //!
 //! A state record is longer then, and whoever looks for what lies behind its rows asks [`row_bytes`].
 
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -38,12 +44,34 @@ use super::parts::SECOND_QUEUE;
 
 const SWITCH: &str = "XIAOHU_NATIVE_SECOND_QUEUE";
 
-/// Whether it is on by itself on the cards the classic engine was measured with ([`LEAST_MB`]). No: whole runs show no gain.
-const BY_ITSELF: bool = false;
+/// `XIAOHU_NATIVE_SECOND_QUEUE_BY_ITSELF=1` (off until that is decided): where nobody chose the row in F1, it is on on the PCs of [`is_for`].
+const BY_ITSELF: &str = "XIAOHU_NATIVE_SECOND_QUEUE_BY_ITSELF";
 
 /// A card of 10 GB says some 10,050 MB, one of 8 GB at most 8,200: the least it was measured with.
 const LEAST_MB: u64 = 9_500;
 const NVIDIA: u32 = 0x10de;
+
+/// What the rule goes by. All of it is known before there is a device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Pc {
+    /// The maker and the megabytes of the card that will draw.
+    card: Option<(u32, u64)>,
+    rtx_40: bool,
+    /// Twelve fast processors or fewer: there they hold most frames back, and the queue costs them time.
+    few: bool,
+    /// The player wants rays. Without them hardly anything is left for the queue to do.
+    rays: bool,
+    /// The player wants pictures generated. What shows them has the same high rank on the card as the title's compute.
+    generates: bool,
+    /// The menu has mods switched on. Some look for the title's queue by the first list that goes out.
+    mods: bool,
+}
+
+/// The PCs on which it is on by itself once [`BY_ITSELF`] says so: the class it was measured on, and no other.
+fn is_for(pc: Pc) -> bool {
+    let card = pc.rtx_40 && pc.card.is_some_and(|(maker, memory)| maker == NVIDIA && memory >= LEAST_MB);
+    card && !pc.few && pc.rays && !pc.generates && !pc.mods
+}
 
 /// Why it is on or off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,9 +79,9 @@ enum Why {
     Said(bool),
     /// It takes turns in this run.
     Turns,
-    /// By itself: whether it is a card it was measured for.
+    /// By itself: whether it is a PC it was measured on ([`is_for`]).
     Card(bool),
-    /// Nobody has measured it in this engine ([`BY_ITSELF`]).
+    /// Nobody chose, and it is nowhere on by itself yet ([`BY_ITSELF`]).
     Unmeasured,
     Wine,
     /// The card was lost in the last run (one thing less to look for), or in an earlier one of this version while it was on.
@@ -66,9 +94,8 @@ impl Why {
     }
 }
 
-/// `said`: the switch; `turns`: whether it is one of the parts that take turns; `by_itself`: [`BY_ITSELF`]; `card`: the maker and the megabytes of the card
-/// that will draw.
-fn decide(said: Option<&str>, turns: bool, by_itself: bool, card: Option<(u32, u64)>, wine: bool, lost: bool) -> Why {
+/// `said`: the switch; `turns`: whether it is one of the parts that take turns; `by_itself`: [`BY_ITSELF`]; `pc`: what the rule goes by.
+fn decide(said: Option<&str>, turns: bool, by_itself: bool, pc: Pc, wine: bool, lost: bool) -> Why {
     match said.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "true" | "yes") => Why::Said(true),
         Some("0" | "off" | "false" | "no") => Why::Said(false),
@@ -77,20 +104,149 @@ fn decide(said: Option<&str>, turns: bool, by_itself: bool, card: Option<(u32, u
         _ if !by_itself => Why::Unmeasured,
         _ if wine => Why::Wine,
         _ if lost => Why::Lost,
-        _ => Why::Card(card.is_some_and(|(maker, memory)| maker == NVIDIA && memory >= LEAST_MB)),
+        _ => Why::Card(is_for(pc)),
     }
 }
 
-/// Whether it is wanted, asked once at the start, before there is a device.
-pub(crate) fn asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| {
-        let said = std::env::var(SWITCH).ok();
-        let lost = crate::render::lost_lately() || crate::settings::was_lost_beside_draws();
-        let why = decide(said.as_deref(), SECOND_QUEUE.turns(), BY_ITSELF, crate::render::first_card(), crate::panels::on_wine(), lost);
-        tracing::info!("recording threads: the title's compute on a queue of its own: {} ({why:?}; {SWITCH})", if why.on() { "wanted" } else { "no" });
-        why.on()
+static MODS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the menu's file has mods switched on, as it is read.
+pub(crate) fn beside_mods(on: bool) {
+    MODS.store(on, Ordering::Relaxed);
+}
+
+fn this_pc() -> Pc {
+    static PC: OnceLock<Pc> = OnceLock::new();
+    *PC.get_or_init(|| {
+        let [rays, generates] = crate::render::rays_and_pictures_wanted();
+        let rtx_40 = crate::render::card_to_be().is_some_and(|(_, name, _)| crate::render::is_rtx_40(&name));
+        let pc = Pc { card: crate::render::first_card(), rtx_40, few: super::parts::few(), rays, generates, mods: MODS.load(Ordering::Relaxed) };
+        let here = if is_for(pc) { "on this PC" } else { "but not on this PC" };
+        tracing::info!("recording threads: where nobody chose, the title's compute goes beside its draws, {here} ({pc:?}; {BY_ITSELF}=1)");
+        pc
     })
+}
+
+fn decided(said: Option<&str>) -> Why {
+    let lost = crate::render::lost_lately() || crate::settings::was_lost_beside_draws();
+    let by_itself = xiaohu_native_core::switch::on(BY_ITSELF);
+    let pc = if by_itself { this_pc() } else { Pc::default() };
+    decide(said, SECOND_QUEUE.turns(), by_itself, pc, crate::panels::on_wine(), lost)
+}
+
+/// Why it is on or off in this run, asked once at the start, before there is a device.
+fn why() -> Why {
+    static WHY: OnceLock<Why> = OnceLock::new();
+    *WHY.get_or_init(|| {
+        let why = decided(std::env::var(SWITCH).ok().as_deref());
+        tracing::info!("recording threads: the title's compute on a queue of its own: {} ({why:?}; {SWITCH})", if why.on() { "wanted" } else { "no" });
+        why
+    })
+}
+
+/// Whether it is wanted.
+pub(crate) fn asked() -> bool {
+    why().on()
+}
+
+/// Whether it is on here where nobody chose: then the row in F1 says so.
+pub(crate) fn by_itself() -> bool {
+    static HERE: OnceLock<bool> = OnceLock::new();
+    *HERE.get_or_init(|| xiaohu_native_core::switch::on(BY_ITSELF) && decided(None) == Why::Card(true))
+}
+
+// ---- After a bad end ----------------------------------------------------------------------------------------------------------------------
+
+/// The rows that go off after a bad end, as the menu's file names them: this one, and "More detail far away" ([`super::far_detail`]).
+pub(crate) const BESIDE: &str = "second_queue";
+pub(crate) const FAR_DETAIL: &str = "far_detail";
+/// Beside the settings: this version's number and under it those rows, while a run goes on that has one because of the row or by itself. Where the file is still
+/// there at the next start, that run was cut short: a crash, a lost card, a picture that stood still, a PC that went down, or somebody who ended the process by force. (Nobody can tell
+/// the last of these from the ones before.)
+const RUNS: &str = "runs-beside.txt";
+const VERSION: &str = include_str!("../../../../../VERSION");
+/// That file, once this run has written it, and the rows in it.
+static NOTED: OnceLock<(PathBuf, Vec<&str>)> = OnceLock::new();
+/// The rows that went off at this start.
+static LEFT_OUT: OnceLock<Vec<&str>> = OnceLock::new();
+
+/// `data`: the folder with the player's settings.
+pub(crate) fn notes(data: &Path, rows: &[&str]) -> std::io::Result<PathBuf> {
+    let file = data.join(RUNS);
+    std::fs::write(&file, note(rows)).map(|()| file)
+}
+
+fn note(rows: &[&str]) -> String {
+    [&[VERSION.trim()][..], rows].concat().join("\n")
+}
+
+/// The game begins. (Who asks for it outside, or has it take turns, is trying something: such a run leaves no note.)
+pub(crate) fn begins(data: &Path) {
+    let by_row = crate::panels::set_by_rows();
+    let chosen = match why() {
+        Why::Said(true) => by_row.contains(&SWITCH),
+        Why::Card(true) => true,
+        _ => false,
+    };
+    let far = super::far_detail::bundled() && by_row.contains(&super::far_detail::BUNDLE);
+    let rows: Vec<_> = [(kept() && chosen, BESIDE), (far, FAR_DETAIL)].into_iter().filter_map(|(has, row)| has.then_some(row)).collect();
+    if rows.is_empty() {
+        return;
+    }
+    match notes(data, &rows) {
+        Ok(file) => _ = NOTED.set((file, rows)),
+        Err(e) => tracing::warn!("menu: the next start will not know how a run with {} ended: {e}", rows.join(" and ")),
+    }
+}
+
+/// The process ends with this code. A good end is the game's own, the window's, the console's, or Windows signing out.
+pub(crate) fn ended(code: u32) {
+    const BY_THE_CONSOLE: u32 = 0xC000_013A;
+    if [0, BY_THE_CONSOLE].contains(&code)
+        && let Some((file, _)) = NOTED.get()
+    {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// The run ends, and the title's compute beside its draws is not why: it goes out of the note. (Behind a crash too, so nothing is waited for.) More detail far
+/// away stays in it: some of these ends are for want of memory, and it takes more of that.
+pub(crate) fn has_no_part_in_it() {
+    if let Some((file, rows)) = NOTED.get() {
+        let _ = if rows.contains(&FAR_DETAIL) { std::fs::write(file, note(&[FAR_DETAIL])) } else { std::fs::remove_file(file) };
+    }
+}
+
+/// The rows the last run had, if it was cut short. That is asked once, before the menu's rows are read, and the note goes with it. (What another version has noted
+/// says nothing: this one may have mended it.)
+pub(crate) fn ended_badly(settings: &Path) -> Vec<&'static str> {
+    let file = settings.with_file_name(RUNS);
+    let Ok(noted) = std::fs::read_to_string(&file) else { return Vec::new() };
+    if let Err(e) = std::fs::remove_file(&file) {
+        // (Else the row would go off at every start, whatever the player chooses.)
+        tracing::warn!("recording threads: {} cannot be taken away, so nobody listens to it: {e}", file.display());
+        return Vec::new();
+    }
+    let mut lines = noted.lines().map(str::trim);
+    if lines.next() != Some(VERSION.trim()) {
+        return Vec::new();
+    }
+    lines.filter_map(|line| [BESIDE, FAR_DETAIL].into_iter().find(|row| *row == line)).collect()
+}
+
+/// These rows are off since this start.
+pub(crate) fn are_left_out(rows: Vec<&'static str>) {
+    let _ = LEFT_OUT.set(rows);
+}
+
+/// Whether that was at this start: the player is told once.
+pub(crate) fn left_out() -> bool {
+    is_left_out(BESIDE)
+}
+
+/// The same for either of the rows.
+pub(crate) fn is_left_out(row: &str) -> bool {
+    LEFT_OUT.get().is_some_and(|rows| rows.iter().any(|off| *off == row))
 }
 
 /// Whether the title records with it, once the threads are set up.
@@ -732,15 +888,26 @@ impl Without {
 /// (0x5c43 of 0xde4f. Who found that out: CREDITS.md.)
 const NOT_SHORTER: u32 = 0xde4f & !0x5c43;
 
-/// `said`: which passes stay, in words; `fewer`: those of [`NOT_SHORTER`], where nothing is said.
-fn stays(said: Option<&str>, fewer: bool) -> Option<Without> {
-    said.map_or_else(|| fewer.then(|| Without { bits: vec![NOT_SHORTER], frames: 600 }), Without::of)
+/// The pass that lights the water. It stays beside the draws, too, until a run by the sea has shown both ways (`XIAOHU_NATIVE_SECOND_QUEUE_WATER_STAYS=0`: it
+/// goes with the others): another engine gives these passes queues of their own from the start, saw the card hang in this one there, never found out why, and
+/// has left it with the draws since. That was a Radeon, so it says little about other cards. (Whose finding: NOTICE.md.)
+const LIGHTS_WATER: u32 = 0x400;
+
+/// `said`: which passes stay, in words. Where nothing is said, `fewer`: those of [`NOT_SHORTER`]; `water`: [`LIGHTS_WATER`].
+fn stays(said: Option<&str>, fewer: bool, water: bool) -> Option<Without> {
+    let of = |asked: bool, passes: u32| if asked { passes } else { 0 };
+    let bits = of(fewer, NOT_SHORTER) | of(water, LIGHTS_WATER);
+    said.map_or_else(|| (bits != 0).then(|| Without { bits: vec![bits], frames: 600 }), Without::of)
 }
 
 fn without() -> Option<&'static Without> {
     static WITHOUT: OnceLock<Option<Without>> = OnceLock::new();
     WITHOUT
-        .get_or_init(|| stays(std::env::var("XIAOHU_NATIVE_SECOND_QUEUE_WITHOUT").ok().as_deref(), !std::env::var("XIAOHU_NATIVE_SECOND_QUEUE_FEWER").is_ok_and(|v| v.trim() == "0")))
+        .get_or_init(|| {
+            let fewer = !std::env::var("XIAOHU_NATIVE_SECOND_QUEUE_FEWER").is_ok_and(|v| v.trim() == "0");
+            let water = !std::env::var("XIAOHU_NATIVE_SECOND_QUEUE_WATER_STAYS").is_ok_and(|v| v.trim() == "0");
+            stays(std::env::var("XIAOHU_NATIVE_SECOND_QUEUE_WITHOUT").ok().as_deref(), fewer, water)
+        })
         .as_ref()
 }
 
@@ -850,31 +1017,69 @@ mod tests {
         let each = Without::of(" each:10").unwrap();
         assert_eq!([0, 10, 20, 30, 40, 50].map(|n| each.now(n, 0b101_0010)), [0, 0b101_0010, 0b10, 0b1_0000, 0b100_0000, 0]);
         // Those that win nothing, only where nobody says others.
-        assert_eq!((stays(None, false), stays(Some("20"), true), stays(Some("x"), true)), (None, Without::of("20"), None));
-        assert_eq!(0xde4f & !stays(None, true).unwrap().now(0, 0xde4f), 0x5c43);
+        assert_eq!((stays(None, false, false), stays(Some("20"), true, false), stays(Some("x"), true, true)), (None, Without::of("20"), None));
+        assert_eq!(0xde4f & !stays(None, true, false).unwrap().now(0, 0xde4f), 0x5c43);
         // What stayed back may go again.
         let back = AtomicU32::new(0);
         back.fetch_or(0b110 & 0b10, Ordering::Relaxed);
         assert_eq!(allowed_next(0b100, &back, true), 0b110);
     }
 
-    /// On where somebody asks for it or it takes turns; by itself, once it may be, on the cards it was measured for alone.
+    /// Its switch leaves the water's light with the draws and nothing else, and what somebody says in words goes first.
+    #[test]
+    fn the_light_of_the_water_stays_where_it_is_to() {
+        // How the title asks for it: `mov ecx, 400h`, and on to the question the threads that record ask of each pass, which reads [`GO`].
+        const ASKS: usize = 0xe5_ebe0;
+        const CODE: [u8; 10] = [0xb9, 0x00, 0x04, 0x00, 0x00, 0xe9, 0xb6, 0xf1, 0x3c, 0x04];
+        let word = |at: usize| u32::from_le_bytes(CODE[at..at + 4].try_into().unwrap());
+        assert_eq!((word(1), ASKS + CODE.len() + word(6) as usize), (LIGHTS_WATER, 0x522_dda0));
+        let goes = |said, fewer, water| 0xde4f & !stays(said, fewer, water).map_or(0, |w| w.now(0, 0xde4f));
+        assert_eq!([goes(None, true, false), goes(None, true, true)], [0x5c43, 0x5843]);
+        assert_eq!([goes(None, false, false), goes(None, false, true)], [0xde4f, 0xda4f]);
+        assert_eq!([goes(Some("820c"), true, true), goes(Some("400"), true, false)], [0x5c43, 0xda4f]);
+    }
+
+    /// What a run leaves behind that was cut short is known to the next start alone, and only what this version has left.
+    #[test]
+    fn a_run_that_was_cut_short_is_known_once() {
+        let at = std::env::temp_dir().join(format!("xiaohu-native-runs-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let settings = at.join("settings.ini");
+        assert!(ended_badly(&settings).is_empty(), "there was none");
+        let file = notes(&at, &[BESIDE]).unwrap();
+        assert_eq!([(); 2].map(|()| ended_badly(&settings)), [vec![BESIDE], vec![]]);
+        for rows in [vec![FAR_DETAIL], vec![BESIDE, FAR_DETAIL]] {
+            notes(&at, &rows).unwrap();
+            assert_eq!(ended_badly(&settings), rows);
+        }
+        std::fs::write(&file, "0.0.1\nsecond_queue\nfar_detail").unwrap();
+        assert!(ended_badly(&settings).is_empty() && !file.exists(), "another version's");
+        // (This process has begun no such run, so its end takes nothing away.)
+        notes(&at, &[BESIDE]).unwrap();
+        ended(0);
+        assert_eq!(ended_badly(&settings), [BESIDE]);
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    /// On where somebody asks for it or it takes turns; by itself, once it may be, on the PCs it was measured on alone.
     #[test]
     fn it_is_on_where_it_is_asked_for_or_was_measured() {
-        let big = Some((NVIDIA, 11_994));
-        assert_eq!([None, Some("auto"), Some("")].map(|said| decide(said, false, false, big, false, false)), [Why::Unmeasured; 3]);
+        let ours = Pc { card: Some((NVIDIA, 11_994)), rtx_40: true, few: false, rays: true, generates: false, mods: false };
+        assert_eq!([None, Some("auto"), Some("")].map(|said| decide(said, false, false, ours, false, false)), [Why::Unmeasured; 3]);
         for (turns, by_itself) in [(false, false), (true, false), (false, true), (true, true)] {
-            let of = |said| decide(Some(said), turns, by_itself, None, true, true).on();
+            let of = |said| decide(Some(said), turns, by_itself, Pc::default(), true, true).on();
             assert!(of(" On ") && of("1") && !of("0") && !of("off"));
         }
-        assert_eq!([None, Some("auto")].map(|said| decide(said, true, false, None, true, true)), [Why::Turns; 2]);
+        assert_eq!([None, Some("auto")].map(|said| decide(said, true, false, Pc::default(), true, true)), [Why::Turns; 2]);
         // By itself.
-        let of = |card, wine, lost| decide(None, false, true, card, wine, lost);
-        assert_eq!([of(big, false, false), of(Some((NVIDIA, 10_053)), false, false)], [Why::Card(true); 2]);
-        for card in [Some((NVIDIA, 8_188)), Some((0x1002, 16_384)), Some((0x8086, 16_384)), None] {
-            assert!(!of(card, false, false).on(), "{card:?}");
+        let of = |pc, wine, lost| decide(None, false, true, pc, wine, lost);
+        assert_eq!([of(ours, false, false), of(Pc { card: Some((NVIDIA, 10_053)), ..ours }, false, false)], [Why::Card(true); 2]);
+        let cards = [Some((NVIDIA, 8_188)), Some((0x1002, 16_384)), Some((0x8086, 16_384)), None].map(|card| Pc { card, ..ours });
+        let others = [Pc { rtx_40: false, ..ours }, Pc { few: true, ..ours }, Pc { rays: false, ..ours }, Pc { generates: true, ..ours }, Pc { mods: true, ..ours }];
+        for pc in cards.into_iter().chain(others) {
+            assert!(!of(pc, false, false).on(), "{pc:?}");
         }
-        assert!(!of(big, true, false).on() && !of(big, false, true).on());
+        assert!(!of(ours, true, false).on() && !of(ours, false, true).on());
         assert!(Why::Turns.on() && !Why::Unmeasured.on());
     }
 

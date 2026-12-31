@@ -17,8 +17,12 @@
 $script:TexturesAheadOffered = $true
 # One-line world switch: set to $false to hide the world tick and leave --world and world env vars unset.
 $script:TexturesAheadWorld = $true
+# One-line switch for "Less room" (the same pieces, packed on the drive): how many GB "Everything" takes that way, as MEASURED on the game's own textures (the test what_packing_gives, or
+# one preparing with XIAOHU_NATIVE_TEXTURES_AHEAD_PACKED=1). 0: nobody has measured it, and the choice is not there.
+$script:TexturesAheadPackedAllGB = 0
 # One-line recommendation switch: 'everything' (Everything if >= 170 GB free, else largest of 30/20/10), '30' / '20' / '10' (that size at most), or 'none' (no mark, starts at 10 GB, "Try it on your PC.").
-$script:TexturesAheadRecommend = '30'
+# ('none' until a run on a small processor or a SATA drive has shown a gain: offered to everybody with an SSD, advised to nobody.)
+$script:TexturesAheadRecommend = 'none'
 # One-line audience switch for the first-PLAY question: 'all' (everyone eligible), 'weak' (processors with 8 threads or less, or 6 cores or less), or 'none' (never ask at PLAY).
 $script:TexturesAheadAskFor = 'none'
 
@@ -43,6 +47,7 @@ $script:TexturesAheadOnKey = 'textures_ahead_on'
 $script:TexturesAheadAskedKey = 'textures_ahead_asked'
 $script:TexturesAheadWorldKey = 'textures_ahead_world'
 $script:TexturesAheadWorldGbKey = 'textures_ahead_world_gb'
+$script:TexturesAheadPackedKey = 'textures_ahead_packed'
 $script:TexturesAheadHelpsThreshold = 0.80
 
 # Builds the 27 slider stops: 10, 15, ..., 135 GB (indices 0..25) plus Everything (index 26).
@@ -63,7 +68,7 @@ function Get-TexturesAheadSliderStops([int]$EverythingGB = 0) {
 $script:TexturesAheadEnglish = @{
     cap              = 'PREPARE TEXTURES (NATIVE)'
     title            = 'Prepare textures ahead of time (optional)'
-    about            = 'Unpacks textures ahead of time into Native''s cache, taking part of the work off your processor. Models, map and collision are still unpacked in play, most of all in fast driving. Meant for slower processors with the game on an SSD; no fps promise. Optional and off by default; game files are only read.'
+    about            = 'Unpacks textures ahead of time into Native''s cache, taking part of the work off your processor. Models, map and collision are unpacked in play, most of all in fast driving; the tick for the world below prepares part of them too. Meant for slower processors with the game on an SSD; no fps promise. Optional and off by default; game files are only read.'
     choice_all_rec   = 'Everything (recommended)'
     choice_all       = 'Everything'
     choice_most      = 'The most needed'
@@ -117,8 +122,11 @@ $script:TexturesAheadEnglish = @{
     prog_step        = '{0} / {1} GB  |  {2} pieces  |  {3} MB/s  |  {4} left  |  {5} GB free'
     prog_done        = 'Prepared {0} GB ({1} pieces) in {2}. Native uses it on the next start.'
     prog_renew       = 'Ready ({0} GB). Since then the game asked for {1} GB more - click Renew to add them.'
+    prog_more        = 'Ready: {0} GB. What is chosen now needs {1} GB more.'
     prog_paused      = 'Paused at {0} / {1} GB. What is done stays usable; click Continue later to finish.'
     prog_old         = 'The game or texture format changed since these {0} GB were prepared, so Native ignores them. Click Prepare textures to rebuild or Delete to free the space.'
+    upd_part         = 'After an update of the game {0} of {1} GB are still good. Renew makes only what is missing ({2} GB).'
+    upd_old          = 'After an update of the game only {0} of {1} GB are still good. That is too little to go on with, so Renew makes all of it anew.'
     warn_hdd         = 'This cache drive is a hard disk (HDD). Preparing textures is not offered on a hard disk because it takes too long and does not help HDD read times.'
     warn_unknown_drive = 'We could not tell whether this drive is an SSD. On a hard disk, prepared textures can make the game slower.'
     play_sub         = 'Do this once before you play: takes work off your processor. About {0} GB, or less if you like.'
@@ -131,10 +139,17 @@ $script:TexturesAheadEnglish = @{
     ask_play         = 'Play now'
     ask_no_again     = 'Don''t ask again'
     ask_close        = 'Close'
-    world_chk        = 'Also prepare the world: models, map, collision (recommended). It learns from what you play.'
+    world_chk        = 'Also prepare the world: models, map, collision. It learns from what you play.'
     world_size_name  = 'World data size'
     world_warn       = 'Save your game first. Untick it if anything looks wrong.'
     world_no_lists   = 'Play once with this ticked. Then press Prepare again: the launcher prepares what your game used.'
+    kind_label       = 'How it lies on the drive:'
+    kind_quick       = 'Quickest'
+    kind_room        = 'Less room'
+    kind_quick_hint  = 'Your processor has the least to do in play. Takes the most room.'
+    kind_room_hint   = 'Takes less room on the drive. Your processor has a little more to do in play, and preparing takes longer.'
+    kind_ask         = '{0} GB are prepared the other way and will be made anew. That takes a while. What is there stays until the new files are done, if the drive has room for both. Start now?'
+    kind_yes         = 'Yes, start'
     warn_space       = 'Not enough free space on {0}: needs about {1} GB more while keeping 20 GB free, and {2} GB are free. Choose a smaller size or free space.'
     warn_no_help     = 'On this drive, prepared textures took {0} us vs {1} us to unpack now - it will not clearly help on this drive. You can delete them to get the space back.'
     helps_good       = 'Measured on this drive: {0} us prepared vs {1} us unpacked on the fly.'
@@ -296,6 +311,31 @@ function Resolve-TexturesAheadSavedWorld([hashtable]$LauncherIni) {
         if ($LauncherIni.ContainsKey($script:TexturesAheadWorldGbKey)) { $gb = Resolve-TexturesAheadWorldChoiceGB $LauncherIni[$script:TexturesAheadWorldGbKey] $gb }
     }
     return @{ On = $on; SizeGB = $gb }
+}
+
+# Whether the player wants "Less room". (Without the choice nobody does, whatever stands in the file.)
+function Resolve-TexturesAheadSavedPacked([hashtable]$LauncherIni) {
+    return ([int]$script:TexturesAheadPackedAllGB -gt 0 -and $null -ne $LauncherIni -and "$($LauncherIni[$script:TexturesAheadPackedKey])".Trim() -eq '1')
+}
+
+# How many GB "Everything" takes of the drive.
+function Get-TexturesAheadAllGB($Packed = $false) {
+    if ($Packed -and [int]$script:TexturesAheadPackedAllGB -gt 0) { return [int]$script:TexturesAheadPackedAllGB }
+    return [int]$script:TexturesAheadEverythingApproxGB
+}
+
+# Where the pieces and their plan.txt lie. (The file `stop` and what the game was asked for lie in the folder itself, whichever kind it is.)
+function Get-TexturesAheadKindFolder([string]$Folder, $Packed = $false) {
+    if ($Packed -and $Folder) { return (Join-Path $Folder 'packed') }
+    return $Folder
+}
+
+# Whether the game is to look for packed pieces: the player chose them, or some are there from before (who has gone back to "Quickest" and not prepared since still has the use of them).
+function Test-TexturesAheadPackedForGame([hashtable]$LauncherIni, [string]$Folder = '', [string]$RepoDir = '', $Place = $null) {
+    if ([int]$script:TexturesAheadPackedAllGB -le 0) { return $false }
+    if (Resolve-TexturesAheadSavedPacked $LauncherIni) { return $true }
+    if (-not $Folder) { try { $Folder = Get-TexturesAheadFolder $RepoDir $Place } catch { $Folder = '' } }
+    return [bool]($Folder -and [IO.Directory]::Exists((Get-TexturesAheadKindFolder $Folder $true)))
 }
 
 # Decides whether the "Prepare textures" card is shown and whether it is Delete-only
@@ -479,6 +519,37 @@ function Get-TexturesAheadActionKind([string]$StateWord, [int64]$NeedsBytes = 0,
     return 'start'
 }
 
+# What the last preparing noted in <store>\plan.txt: 'done' (it got to its end), 'open' (it was stopped on the way), or '' (there is no note).
+function Get-TexturesAheadPlanWord([string]$Folder) {
+    try {
+        $p = Join-Path $Folder 'plan.txt'
+        if ($Folder -and [IO.File]::Exists($p)) {
+            foreach ($l in [IO.File]::ReadAllLines($p)) { if ($l -match '^done ([01])$') { return $(if ($Matches[1] -eq '1') { 'done' } else { 'open' }) } }
+        }
+    } catch { }
+    return ''
+}
+
+# "Paused" and "Continue" are for who paused. When the last preparing got to its end and something is missing all the same, it was chosen or played since: the world was ticked, a larger
+# size taken, or the game asked for more. $OnlyWorld: all that is missing is of the world. (Without a note all is as it was.)
+# 'renew' stays: the program says 'ready' only where this very world was prepared before, so the game has asked for what is missing since, and the line above the button says so.
+function Resolve-TexturesAheadPaused([string]$StateWord, [string]$PlanWord, [string]$ActionKind, [bool]$OnlyWorld = $false) {
+    $paused = ($StateWord -eq 'part' -and $PlanWord -ne 'done')
+    if ($ActionKind -eq 'continue' -and $OnlyWorld -and -not ($paused -and $PlanWord -eq 'open')) { $ActionKind = 'start' }
+    if ($ActionKind -eq 'continue' -and -not $paused) { $ActionKind = 'start' }
+    return @{ Paused = $paused; ActionKind = $ActionKind }
+}
+
+# Behind an update of the game: one line that says how much is still good, and how much of it that is (0 to 100). $null where nothing is to be renewed, or the program did not say.
+function Get-TexturesAheadUpdate($StateLine, [string]$Language = '') {
+    if (-not $StateLine -or -not $StateLine.Changed -or $StateLine.Bytes -le 0) { return $null }
+    $old = $StateLine.State -eq 'old'
+    if (-not $old -and $StateLine.Needs -le 0) { return $null }
+    $good = [Math]::Max([int64]0, [Math]::Min([int64]$StateLine.Bytes, [int64]$StateLine.Good))
+    $with = @((Format-TxGB $good), (Format-TxGB $StateLine.Bytes)) + $(if ($old) { @() } else { @(Format-TxGB $StateLine.Needs) })
+    return @{ Text = (Get-TxText $(if ($old) { 'upd_old' } else { 'upd_part' }) $with $Language); Percent = [int][Math]::Floor($good * 100.0 / $StateLine.Bytes); All = $old }
+}
+
 function Get-TexturesAheadExe([string]$RepoDir) {
     if (-not $RepoDir) { return '' }
     if (Get-Command Get-NativeExe -ErrorAction SilentlyContinue) {
@@ -499,6 +570,8 @@ function Get-TexturesAheadGameExe([string]$GameDir) {
 }
 
 function Get-TexturesAheadFolder([string]$RepoDir, $Place = $null, [hashtable]$SettingsMap = $null) {
+    # (Another drive the player has chosen: prepared-place.ps1.)
+    if ($Place -and $Place.Prepared) { return (Join-Path ([string]$Place.Prepared) 'textures-ahead') }
     $cacheDir = ''
     if ($Place -and $Place.Cache) {
         $cacheDir = [string]$Place.Cache
@@ -586,7 +659,11 @@ function ConvertFrom-TexturesAheadLine([string]$Line) {
             $lists = [int64](Get-TxProp $obj 'lists' -1)
             $worldBytes = [int64](Get-TxProp $obj 'world' 0)
             $worldNeeds = [int64](Get-TxProp $obj 'world_needs' 0)
-            return @{ Ahead = 'state'; State = $st; Bytes = $bytes; Pieces = $pieces; Planned = $planned; Free = $free; Needs = $needs; Fits = $fits; Drive = $drive; Folder = $folder; Lists = $lists; WorldBytes = $worldBytes; WorldNeeds = $worldNeeds }
+            # (Behind an update of the game: some of its files are others now, and so much of what lies there is still good. A program that does not say it says nothing new here.)
+            $changed = [bool](Get-TxProp $obj 'changed' $false)
+            $good = [int64](Get-TxProp $obj 'good' 0)
+            $beside = [int64](Get-TxProp $obj 'beside' 0)
+            return @{ Changed = $changed; Good = $good; Ahead = 'state'; State = $st; Bytes = $bytes; Beside = $beside; Pieces = $pieces; Planned = $planned; Free = $free; Needs = $needs; Fits = $fits; Drive = $drive; Folder = $folder; Lists = $lists; WorldBytes = $worldBytes; WorldNeeds = $worldNeeds }
         }
         'world' {
             $lists = [int64](Get-TxProp $obj 'lists' 0)
@@ -668,17 +745,25 @@ function Get-TexturesAheadLocalInfo {
     param(
         [Parameter(Mandatory)][string]$Folder,
         [scriptblock]$DriveFreeBytes = $null,
-        $CacheSsd = $null
+        $CacheSsd = $null,
+        [switch]$Packed
     )
+    # (Of the kind that is chosen, and beside it of the other one.)
     $bytes = [int64]0
-    if ([IO.Directory]::Exists($Folder)) {
-        try {
-            foreach ($f in [IO.Directory]::GetFiles($Folder)) {
-                $n = [IO.Path]::GetFileName($f)
-                if ($n -ieq 'stop') { continue }
-                try { $bytes += (New-Object IO.FileInfo $f).Length } catch { }
-            }
-        } catch { }
+    $beside = [int64]0
+    foreach ($kind in $false, $true) {
+        $at = Get-TexturesAheadKindFolder $Folder $kind
+        $sum = [int64]0
+        if ([IO.Directory]::Exists($at)) {
+            try {
+                foreach ($f in [IO.Directory]::GetFiles($at)) {
+                    $n = [IO.Path]::GetFileName($f)
+                    if ($n -ieq 'stop') { continue }
+                    try { $sum += (New-Object IO.FileInfo $f).Length } catch { }
+                }
+            } catch { }
+        }
+        if ($kind -eq [bool]$Packed) { $bytes = $sum } else { $beside = $sum }
     }
     $driveRoot = ''
     try { $driveRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Folder)) } catch { }
@@ -691,15 +776,16 @@ function Get-TexturesAheadLocalInfo {
     $drive = 'unknown'
     if ($CacheSsd -and $CacheSsd.ContainsKey('IsSsd')) {
         if ($CacheSsd.IsSsd) { $drive = 'ssd' }
-        elseif ($CacheSsd.Reason -and "$($CacheSsd.Reason)" -notmatch '(?i)unknown') { $drive = 'disk' }
+        elseif ($CacheSsd.Reason -and "$($CacheSsd.Reason)" -match '(?i)\b(hard disk|hdd|network drive|optical drive)\b') { $drive = 'disk' }   # (No USB drive or volume over several drives that does not say it turns: that is 'unknown'.)
     }
     return @{
         Folder    = $Folder
         DriveRoot = $driveRoot
         Bytes     = $bytes
+        Beside    = $beside
         Free      = $free
         Drive     = $drive
-        HasData   = ($bytes -gt 0)
+        HasData   = (($bytes + $beside) -gt 0)
     }
 }
 
@@ -714,7 +800,8 @@ function Test-TexturesAheadCanStart {
         [bool]$GameRunning = $false,
         [string]$ExePath = '',
         $StateLine = $null,
-        $LocalInfo = $null
+        $LocalInfo = $null,
+        [switch]$Packed
     )
     if (-not $script:TexturesAheadOffered) { return @{ Ok = $false; Why = 'disabled'; NeedBytes = [int64]0; FreeBytes = [int64]-1; Drive = 'unknown' } }
     if ($GameRunning) { return @{ Ok = $false; Why = 'game_running'; NeedBytes = [int64]0; FreeBytes = [int64]-1; Drive = 'unknown' } }
@@ -724,6 +811,8 @@ function Test-TexturesAheadCanStart {
     $drive = if ($StateLine -and $StateLine.Drive) { Resolve-TexturesAheadDriveKind ([string]$StateLine.Drive) }
         elseif ($LocalInfo -and $LocalInfo.Drive) { Resolve-TexturesAheadDriveKind ([string]$LocalInfo.Drive) }
         else { 'unknown' }
+    # (Native's program knows no volume over several drives and says 'unknown'; the launcher's own look asks each of them. Whoever saw a hard disk is right.)
+    if ($drive -eq 'unknown' -and $LocalInfo -and (Resolve-TexturesAheadDriveKind ([string]$LocalInfo.Drive)) -eq 'disk') { $drive = 'disk' }
     if ($drive -eq 'disk') {
         return @{ Ok = $false; Why = 'hdd'; NeedBytes = [int64]0; FreeBytes = $(if ($StateLine -and $StateLine.Free -ge 0) { [int64]$StateLine.Free } elseif ($LocalInfo) { [int64]$LocalInfo.Free } else { [int64]-1 }); Drive = 'disk' }
     }
@@ -731,13 +820,15 @@ function Test-TexturesAheadCanStart {
     $free = if ($StateLine -and $StateLine.Free -ge 0) { [int64]$StateLine.Free } elseif ($LocalInfo) { [int64]$LocalInfo.Free } else { [int64]-1 }
     $worldExtraBytes = if ($script:TexturesAheadWorld -and $WorldOn -and $WorldGB -gt 0) { [int64](Resolve-TexturesAheadWorldGB $WorldGB) * 1GB } else { [int64]0 }
     $planned = if ($StateLine -and $StateLine.Planned -gt 0) { [int64]$StateLine.Planned }
-        elseif ($Mode -eq 'everything') { [Math]::Min([int64]$script:TexturesAheadTotalMaxGB * 1GB, ([int64]$script:TexturesAheadEverythingApproxGB * 1GB) + $worldExtraBytes) }
+        elseif ($Mode -eq 'everything') { [Math]::Min([int64]$script:TexturesAheadTotalMaxGB * 1GB, ([int64](Get-TexturesAheadAllGB ([bool]$Packed)) * 1GB) + $worldExtraBytes) }
         else { [Math]::Min([int64]$script:TexturesAheadTotalMaxGB * 1GB, ([int64](Resolve-TexturesAheadSizeGB $SizeGB) * 1GB) + $worldExtraBytes) }
     $used = if ($StateLine -and $StateLine.Bytes -ge 0) { [int64]$StateLine.Bytes } elseif ($LocalInfo) { [int64]$LocalInfo.Bytes } else { [int64]0 }
     $needs = if ($StateLine -and $StateLine.Needs -ge 0 -and $StateLine.Planned -gt 0) { [int64]$StateLine.Needs } else { [Math]::Max([int64]0, $planned - $used) }
     $headroom = [int64]$script:TexturesAheadKeepFreeGB * 1GB
+    # (What is prepared the other way makes room for this one. What the program says has that in it.)
+    $besideNow = if ($LocalInfo) { [int64]$LocalInfo.Beside } else { [int64]0 }
     $isShrink = Test-TexturesAheadNeedsShrinkConfirm -UsedBytes $used -TargetBytes $planned
-    $fits = if ($isShrink) { $true } elseif ($StateLine -and $StateLine.Planned -gt 0) { [bool]$StateLine.Fits } elseif ($free -ge 0) { $free -ge ($needs + $headroom) } else { $true }
+    $fits = if ($isShrink) { $true } elseif ($StateLine -and $StateLine.Planned -gt 0) { [bool]$StateLine.Fits } elseif ($free -ge 0) { ($free + $besideNow) -ge ($needs + $headroom) } else { $true }
     if (-not $fits) {
         return @{ Ok = $false; Why = 'no_space'; NeedBytes = $needs; FreeBytes = $free; Drive = $drive }
     }
@@ -752,7 +843,8 @@ function New-TexturesAheadStartInfo {
         [string]$GameDir = '',
         [string]$RepoDir = '',
         $Menu = $null,
-        [string]$Action = 'prepare'
+        [string]$Action = 'prepare',
+        [switch]$Packed
     )
     if ($Place -and (Get-Command New-NativeStart -ErrorAction SilentlyContinue)) {
         $psi = New-NativeStart $ExePath $Arguments $Place $GameDir @{} $RepoDir $Menu
@@ -770,11 +862,16 @@ function New-TexturesAheadStartInfo {
         if ($Place -and $Place.Cache) { $psi.EnvironmentVariables['XIAOHU_NATIVE_CACHE_DIR'] = [string]$Place.Cache }
         if ($GameDir) { $psi.EnvironmentVariables['XIAOHU_NATIVE_GAME_DIR'] = $GameDir }
     }
+    if ($Packed) { $psi.EnvironmentVariables['XIAOHU_NATIVE_TEXTURES_AHEAD_PACKED'] = '1' }
+    if ($Place -and $Place.Prepared) { $psi.EnvironmentVariables['XIAOHU_NATIVE_TEXTURES_AHEAD_DIR'] = [string]$Place.Prepared }
     return $psi
 }
 
 # The list a new player begins with (world-starter.ps1). Without it all goes on as if there were none.
 try { . (Join-Path $PSScriptRoot 'world-starter.ps1') } catch { }
+
+# Another SSD for all of this (prepared-place.ps1). Without that file it lies in the usual place.
+try { . (Join-Path $PSScriptRoot 'prepared-place.ps1') } catch { }
 
 # Only with the world's tick, and before the program is asked or prepares: whoever has no notes of their own yet gets the ones we ship. Never a reason to stop.
 function Add-TexturesAheadStarter([bool]$WorldOn, [int]$WorldGB, [string]$GameExe, [string]$Folder, [string]$ExePath = '') {
@@ -804,14 +901,19 @@ function Invoke-TexturesAheadCommand {
         [string]$RepoDir = '',
         $Menu = $null,
         [int]$TimeoutMs = 15000,
-        [hashtable]$Hold = $null
+        [hashtable]$Hold = $null,
+        [switch]$Packed
     )
     if ($Action -eq 'state' -and $WithChoice -and ($RepoDir -or ($Place -and $Place.Cache))) { Add-TexturesAheadStarter ([bool]$WorldOn) $WorldGB $GameExe (Get-TexturesAheadFolder $RepoDir $Place) $ExePath }
+    # (PLAY was pressed meanwhile: nothing is to read the drive beside the game's start.)
+    if ($null -ne $Hold -and $Hold['Ended']) { return @{ Ok = $false; ExitCode = -1; Messages = @(); Last = $null; StdErr = 'the game starts' } }
     $argStr = Get-TexturesAheadArguments -GameExe $GameExe -Action $Action -Mode $Mode -SizeGB $SizeGB -WithChoice:$WithChoice -WorldOn:$WorldOn -WorldGB $WorldGB -PrefixArgs $PrefixArgs
-    $psi = New-TexturesAheadStartInfo -ExePath $ExePath -Arguments $argStr -Place $Place -GameDir $GameDir -RepoDir $RepoDir -Menu $Menu -Action $Action
+    $psi = New-TexturesAheadStartInfo -ExePath $ExePath -Arguments $argStr -Place $Place -GameDir $GameDir -RepoDir $RepoDir -Menu $Menu -Action $Action -Packed:$Packed
     $p = [Diagnostics.Process]::Start($psi)
     if ($null -ne $Hold) { $Hold['Proc'] = $p }
     try {
+        # (Pressed in the very moment between the two lines above: then nobody had it to end.)
+        if ($null -ne $Hold -and $Hold['Ended']) { try { $p.Kill() } catch { } }
         $outTask = $p.StandardOutput.ReadToEndAsync()
         $errTask = $p.StandardError.ReadToEndAsync()
         if (-not $p.WaitForExit($TimeoutMs)) {
@@ -849,7 +951,8 @@ function Start-TexturesAheadJob {
         $Place = $null,
         [string]$GameDir = '',
         [string]$RepoDir = '',
-        $Menu = $null
+        $Menu = $null,
+        [switch]$Packed
     )
     $stopFile = Get-TexturesAheadStopFile $Folder
     try { if ([IO.File]::Exists($stopFile)) { [IO.File]::Delete($stopFile) } } catch { }
@@ -857,7 +960,7 @@ function Start-TexturesAheadJob {
     # (As a rule the question for the state has done this already, beside the window.)
     Add-TexturesAheadStarter ([bool]$WorldOn) $WorldGB $GameExe $Folder $ExePath
     $argStr = Get-TexturesAheadArguments -GameExe $GameExe -Action 'prepare' -Mode $Mode -SizeGB $SizeGB -WorldOn:$WorldOn -WorldGB $WorldGB -PrefixArgs $PrefixArgs
-    $psi = New-TexturesAheadStartInfo -ExePath $ExePath -Arguments $argStr -Place $Place -GameDir $GameDir -RepoDir $RepoDir -Menu $Menu -Action 'prepare'
+    $psi = New-TexturesAheadStartInfo -ExePath $ExePath -Arguments $argStr -Place $Place -GameDir $GameDir -RepoDir $RepoDir -Menu $Menu -Action 'prepare' -Packed:$Packed
     $proc = New-Object Diagnostics.Process
     $proc.StartInfo = $psi
     [void]$proc.Start()
@@ -974,7 +1077,7 @@ function Test-TexturesAheadRunEnabled {
     } catch { $ini = $null }
     if (-not $ini -or "$($ini[$script:TexturesAheadOnKey])".Trim() -ne '1') { return $false }
     try {
-        $res = Invoke-TexturesAheadCommand -ExePath $Exe -GameExe (Get-TexturesAheadGameExe $GameDir) -Action 'state' -PrefixArgs $PrefixArgs -Place $Place -GameDir $GameDir -RepoDir $Repo -Menu $Menu -TimeoutMs 5000
+        $res = Invoke-TexturesAheadCommand -ExePath $Exe -GameExe (Get-TexturesAheadGameExe $GameDir) -Action 'state' -PrefixArgs $PrefixArgs -Place $Place -GameDir $GameDir -RepoDir $Repo -Menu $Menu -TimeoutMs 5000 -Packed:(Test-TexturesAheadPackedForGame $ini '' $Repo $Place)
         $st = @($res.Messages | Where-Object { $_.Ahead -eq 'state' } | Select-Object -Last 1)
         return ($st.Count -gt 0 -and $st[0].State -in @('part', 'ready'))
     } catch {
@@ -1077,19 +1180,23 @@ function Get-TexturesAheadPlayButtonState {
 
 # Builds the extra game environment switches for world archives (LJ TX\73b on post/world-2).
 # With the tick OFF, returns @{} (byte for byte as 4444ccbf1).
+# (Where packed pieces are chosen or there, and the store is ON: XIAOHU_NATIVE_TEXTURES_AHEAD_PACKED=1 besides, tick or not. Without the choice "Less room" never.)
 # With the tick ON, returns ONLY XIAOHU_NATIVE_ARCHIVES_ASKED=1 and (when store is ON) XIAOHU_NATIVE_TEXTURES_AHEAD_RPF=1.
 function Get-TexturesAheadRunEnv {
     param(
         [string]$SettingsDir = '',
         [hashtable]$LauncherIni = $null,
-        [bool]$StoreOn = $false
+        [bool]$StoreOn = $false,
+        [string]$Folder = ''
     )
     $out = @{}
-    if (-not $script:TexturesAheadOffered -or -not $script:TexturesAheadWorld) { return $out }
+    if (-not $script:TexturesAheadOffered) { return $out }
     $ini = $LauncherIni
     if (-not $ini -and $SettingsDir -and (Get-Command Read-LauncherIni -ErrorAction SilentlyContinue)) {
         try { $ini = Read-LauncherIni $SettingsDir } catch { $ini = $null }
     }
+    if ($StoreOn -and (Test-TexturesAheadPackedForGame $ini $Folder)) { $out['XIAOHU_NATIVE_TEXTURES_AHEAD_PACKED'] = '1' }
+    if (-not $script:TexturesAheadWorld) { return $out }
     $w = Resolve-TexturesAheadSavedWorld $ini
     if (-not $w.On) { return $out }
     if ($StoreOn) { $out['XIAOHU_NATIVE_TEXTURES_AHEAD_RPF'] = '1' }

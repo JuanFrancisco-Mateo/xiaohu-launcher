@@ -432,11 +432,11 @@ pub(super) fn stops() {
 }
 
 /// The card's device is gone. Direct3D's own functions take note of that and do nothing; the makers' libraries for upscaling and for generated pictures go
-/// on into their driver with it, which crashes, and then nobody reads why the card stopped. So whoever is about to call one asks here first. (On a Radeon:
-/// that is where cards were lost so. Any other goes on as it always did, and nobody asks its driver in every frame.)
+/// on into their driver with it, which crashes, and then nobody reads why the card stopped. So whoever is about to call one asks here first. (On a Radeon
+/// the device itself is asked: that is where cards were lost so. On any other nobody asks its driver in every frame, and what we know already counts.)
 pub(super) fn is_gone() -> bool {
     if !super::card::is_amds() && !cfg!(test) {
-        return false;
+        return GONE.load(Relaxed);
     }
     // SAFETY: a plain query.
     GONE.load(Relaxed) || super::card::get().is_some_and(|card| unsafe { card.device.GetDeviceRemovedReason() }.is_err())
@@ -491,6 +491,9 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
         }
         if crate::system::pieces::may_be_why(super::card::is_amds()) {
             crate::settings::lost_with_pieces_away();
+        }
+        if super::card::is_amds() && crate::panels::sixty_runs() {
+            crate::settings::lost_with_sixty();
         }
         let ours = if super::record::on() { known(device, false) } else { String::new() };
         let known = known(device, true);

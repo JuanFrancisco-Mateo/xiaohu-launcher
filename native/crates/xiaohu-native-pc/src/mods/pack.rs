@@ -11,7 +11,7 @@
 //! Batch files (`.cmd`, `.bat`) and other executables are never extracted, copied, or run.
 //! Streaming zip parsing uses `zlib-rs` for raw deflate decompression and CRC-32 checks.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -20,9 +20,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
+use xiaohu_native_pe::{ImageInfo, ImportModule};
+
 use super::{
     Added, COMPANIONS, Entry, Kind, LARGEST, MAX_SCRIPT_BYTES, Why, classify_library_bytes,
-    clean_stem, here, is_a_folder, is_batch_name, is_loaded, is_valid_script_bytes, made, shown,
+    clean_stem, helpers_on, here, is_a_folder, is_batch_name, is_loaded, is_valid_script_bytes, made, shown,
     vise_runs, whole,
 };
 use crate::vise::is_a_file;
@@ -125,6 +127,15 @@ const DGTX_PAGE_SIZE: u32 = 4096;
 const BLOCKED_EXECUTABLES: [&str; 10] = ["exe", "com", "msi", "ps1", "vbs", "js", "wsf", "scr", "lnk", "reg"];
 /// Wrapper folders that must NOT be stripped when normalizing an archive's top level.
 const KEEP_TOP_DIRS: [&str; 5] = ["scripts", "plugins", "mods", "textures", "lib"];
+/// The folders in `mods` that VISE's plugin for files reads, in VISE's own folder and nowhere else: single files the game streams, and those that stand in place of
+/// files in the game's `common:/`, `platform:/` and `g:/`.
+const VISE_MODS: [&str; 4] = ["stream", "common", "platform", "g"];
+/// A folder that has one of these in it is a pack by itself.
+const PACK_DIRS: [&str; 4] = ["scripts", "plugins", "mods", "packages"];
+/// What says that a folder is a package of VISE's.
+const PACKAGE_SAYS: &str = "vise.mod.json";
+/// VISE reads no longer one.
+const PACKAGE_SAYS_BYTES: u64 = 64 << 10;
 /// Subfolders at a pack's root that are documentation or VCS metadata, not runtime data.
 const SKIP_DATA_DIRS: [&str; 5] = ["docs", "doc", "source", "src", ".git"];
 
@@ -252,6 +263,84 @@ fn safe_rel_parts(raw: &str) -> Option<Vec<String>> {
         }
     }
     (!parts.is_empty()).then_some(parts)
+}
+
+/// Whether a file of a pack lies in one of [`VISE_MODS`].
+fn is_in_vises_mods(parts: &[String]) -> bool {
+    parts.len() >= 3 && parts[0].eq_ignore_ascii_case("mods") && VISE_MODS.iter().any(|name| parts[1].eq_ignore_ascii_case(name))
+}
+
+/// Whether a file of a pack lies in the folder for its textures.
+fn is_in_textures(parts: &[String]) -> bool {
+    let is = |at: usize, name: &str| parts.len() > at + 1 && parts[at].eq_ignore_ascii_case(name);
+    is(0, "textures") || (is(0, "mods") && is(1, "textures"))
+}
+
+/// Whether a pack is added for this file: a program, a script, a texture, something for VISE. (Not what only lies beside those, and nothing of VISE itself.)
+fn is_payload(parts: &[String]) -> bool {
+    let Some((name, folders)) = parts.split_last() else { return false };
+    let name = name.to_ascii_lowercase();
+    !super::VISES.iter().any(|own| name.starts_with(own))
+        && (["dll", "asi", "luau", "dgtex"].contains(&&*ext_lower(&name))
+            || name == PACKAGE_SAYS
+            || folders.windows(2).any(|two| two[0].eq_ignore_ascii_case("mods") && VISE_MODS.iter().any(|one| two[1].eq_ignore_ascii_case(one))))
+}
+
+/// Whether this file says of a package of VISE's, and in how many folders that lies: in `packages\<its name>`, in a folder at the top, or at the top itself.
+fn package_at(parts: &[String]) -> Option<usize> {
+    let (name, folders) = parts.split_last()?;
+    if !name.eq_ignore_ascii_case(PACKAGE_SAYS) {
+        return None;
+    }
+    let is_one = match folders {
+        [] => true,
+        [folder] => !KEEP_TOP_DIRS.contains(&&*folder.to_ascii_lowercase()),
+        [packages, _] => packages.eq_ignore_ascii_case("packages"),
+        _ => false,
+    };
+    is_one.then_some(folders.len())
+}
+
+/// Whether a package can be called so: what VISE takes for a name, and a folder of that name on Windows.
+fn is_a_package_id(id: &str) -> bool {
+    crate::vise::packages::is_an_id(id) && safe_rel_parts(id).is_some()
+}
+
+/// The file that says of VISE's own download (`VISE-Runner-Bundle-...-windows-x64.zip`) that it is that.
+const BUNDLE_SAYS: &str = "vise-bundle.json";
+/// Of VISE's folders those that it runs with. The others are for building mods, and for putting VISE into other programs.
+const OF_BUNDLE: [&str; 4] = ["profiles", "plugins", "licenses", "scripts"];
+
+/// Whether these files are VISE's own download: that has its core and what says of it at the top.
+fn is_vises_own_bundle(items: &[RawItem]) -> bool {
+    let has = |name: &str| items.iter().any(|item| matches!(&item.parts[..], [one] if one.eq_ignore_ascii_case(name)));
+    has(BUNDLE_SAYS) && has(crate::vise::CORE)
+}
+
+/// Where a file of VISE's own download goes in its folder here, by docs/VISE.md. Nothing: it stays out, as its way into Classic (`xinput1_4.dll`), which would
+/// start it twice, its installers, tools and examples. Its plugin for keyboard and mouse comes along switched off: Native has its own, and both would answer a key.
+fn of_vises_own_bundle(parts: &[String]) -> Option<(String, FileRole)> {
+    let low: Vec<String> = parts.iter().map(|part| part.to_ascii_lowercase()).collect();
+    let low: Vec<&str> = low.iter().map(|part| &**part).collect();
+    let rel = parts.join("/");
+    match &low[..] {
+        // (What a plugin asks for is looked for beside it, too: there no second way in may lie, nor a second core.)
+        [_, .., name] if super::VISES.iter().any(|own| name.starts_with(own)) => None,
+        // (It says whether VISE is in this process: [`pack_is_loaded`].)
+        ["vise_core.dll"] => Some((rel, FileRole::Plugin)),
+        ["vicehook.dll" | "vise.ini" | "vise-bundle.json"] => Some((rel, FileRole::Asset)),
+        ["plugins", "vise-mnk.asi"] => Some((format!("{rel}{}", super::OFF), FileRole::Asset)),
+        ["plugins", name] if name.ends_with(".asi") => Some((rel, FileRole::Plugin)),
+        ["plugins", ".disabled", ..] | ["scripts", "examples", ..] => None,
+        [top, _, ..] if OF_BUNDLE.contains(top) => Some((rel, FileRole::Asset)),
+        _ => None,
+    }
+}
+
+/// Whether a file beside VISE's own is a mod's, for somebody may give both in one zip: those go the ways of any pack's. (Of VISE's own there are only notes.)
+fn is_a_mods_beside_vise(parts: &[String]) -> bool {
+    let [top, .., name] = parts else { return false };
+    ["mods", "packages"].iter().any(|folder| top.eq_ignore_ascii_case(folder)) && !["txt", "md"].contains(&&*ext_lower(name))
 }
 
 fn is_os_junk(parts: &[String]) -> bool {
@@ -679,7 +768,8 @@ fn strip_wrappers(items: &mut [RawItem]) {
             break;
         };
         let lower = first_top.to_ascii_lowercase();
-        if KEEP_TOP_DIRS.contains(&&*lower) {
+        // (A package of VISE's is a folder with its name, and `packages` is where such ones lie.)
+        if KEEP_TOP_DIRS.contains(&&*lower) || items.iter().any(|it| package_at(&it.parts).is_some_and(|folders| folders > 0)) {
             break;
         }
         if items.iter().all(|it| it.parts.len() >= 2 && it.parts[0].eq_ignore_ascii_case(&first_top)) {
@@ -690,6 +780,213 @@ fn strip_wrappers(items: &mut [RawItem]) {
             break;
         }
     }
+}
+
+/// The folders at the top that have something of a pack in them, by their names in small letters: the name as it is, and which files.
+type Tops = BTreeMap<String, (String, HashSet<String>)>;
+
+/// Nothing: what is a pack's lies here already, and not only in folders.
+fn tops(items: &[RawItem]) -> Option<Tops> {
+    let mut tops = Tops::new();
+    for item in items.iter().filter(|item| is_payload(&item.parts)) {
+        let top = item.parts[0].to_lowercase();
+        if item.parts.len() == 1 || KEEP_TOP_DIRS.contains(&&*top) || package_at(&item.parts) == Some(2) {
+            return None;
+        }
+        if !SKIP_DATA_DIRS.contains(&&*top) {
+            let (_, files) = tops.entry(top).or_insert_with(|| (item.parts[0].clone(), HashSet::new()));
+            files.insert(item.parts[1..].join("/").to_lowercase());
+        }
+    }
+    Some(tops)
+}
+
+/// Which of them are packs by themselves: those laid out like one, and those with the same library or texture as another one (`x64\Menu.dll`, `x86\Menu.dll`).
+/// Folders that only sort a pack's textures or scripts are none.
+fn packs_in(tops: &Tops) -> Vec<&str> {
+    let mut times: HashMap<&str, usize> = HashMap::new();
+    for file in tops.values().flat_map(|(_, files)| files) {
+        *times.entry(file).or_default() += 1;
+    }
+    let is_a_packs = |file: &String| {
+        let (first, deeper) = file.split_once('/').map_or((&**file, false), |(first, _)| (first, true));
+        let is_like = if deeper { first == "textures" } else { first.ends_with(".dll") || first.ends_with(".asi") };
+        (deeper && PACK_DIRS.contains(&first)) || file == PACKAGE_SAYS || (is_like && times[&**file] > 1)
+    };
+    tops.values().filter(|(_, files)| files.iter().any(is_a_packs)).map(|(name, _)| &**name).collect()
+}
+
+/// Goes into the folder where the pack lies, past those that only wrap it and past what lies beside it (a readme, pictures). Several packs side by side, a full and
+/// a small one for instance, are refused by their names: laid in together, neither would be right, and which one is wanted only the player knows.
+fn find_pack(items: &mut Vec<RawItem>) -> Result<(), Why> {
+    const NAMED: usize = 4;
+    for _ in 0..4 {
+        strip_wrappers(items);
+        let Some(tops) = tops(items) else { break };
+        let packs = packs_in(&tops);
+        if packs.len() > 1 {
+            let more = packs.len().checked_sub(NAMED).filter(|&n| n > 0).map(|n| format!("+{n}"));
+            return Err(Why::Several(packs.iter().take(NAMED).map(|name| shown(name)).chain(more).collect::<Vec<_>>().join(", ")));
+        }
+        // (One package of VISE's beside a readme: it keeps its folder.)
+        if items.iter().any(|item| package_at(&item.parts) == Some(1)) {
+            break;
+        }
+        let Some(top) = tops.keys().next().filter(|_| tops.len() == 1) else { break };
+        // (Batch files stay, to be counted: the page says how many were left out.)
+        items.retain_mut(|item| {
+            let inside = item.parts.len() > 1 && item.parts[0].to_lowercase() == *top;
+            if inside {
+                item.parts.remove(0);
+            }
+            inside || item.parts.last().is_some_and(|name| is_batch_name(name))
+        });
+    }
+    Ok(())
+}
+
+/// A package of VISE's in a pack: the folders it lies in there, and the name of the one it gets in `VISE\packages`.
+struct Package {
+    lies: Vec<String>,
+    id: String,
+}
+
+/// The packages in a pack. VISE takes one only from a folder that is called as the package calls itself; the folder in a zip is often called otherwise.
+fn packages_in(items: &[RawItem], backend: &mut SourceBackend<'_>) -> Result<Vec<Package>, Why> {
+    let mut all: Vec<Package> = Vec::new();
+    for item in items {
+        let Some(folders) = package_at(&item.parts) else { continue };
+        let lies = item.parts[..folders].to_vec();
+        let says = if item.size <= PACKAGE_SAYS_BYTES { backend.read_bytes(&item.src, PACKAGE_SAYS_BYTES)? } else { Vec::new() };
+        let said = std::str::from_utf8(&says).ok().and_then(|says| crate::vise::text(says, "id")).filter(|id| is_a_package_id(id)).map(str::to_owned);
+        let Some(id) = said.or_else(|| lies.last().filter(|name| is_a_package_id(name)).cloned()) else {
+            tracing::warn!("mods: {} names no package that VISE would take", shown(&item.parts.join("/")));
+            continue;
+        };
+        if folders == 0 {
+            // (All of it is that package.)
+            return Ok(vec![Package { lies, id }]);
+        }
+        if all.iter().any(|there| there.id.eq_ignore_ascii_case(&id)) {
+            return Err(Why::Several(format!("{}, {}", shown(&id), shown(&lies.join("/")))));
+        }
+        all.push(Package { lies, id });
+    }
+    Ok(all)
+}
+
+/// Where a file lies in `VISE\packages`, if it is one of a package's.
+fn in_a_package(packages: &[Package], parts: &[String]) -> Option<String> {
+    packages.iter().find_map(|Package { lies, id }| {
+        let is_in = parts.len() > lies.len() && lies.iter().zip(parts).all(|(one, other)| one.to_lowercase() == other.to_lowercase());
+        is_in.then(|| format!("packages/{id}/{}", parts[lies.len()..].join("/")))
+    })
+}
+
+/// What a file of a package's is, with its text if that was read: by the checks that hold for files outside of one, too. Nothing: it is left out.
+fn of_a_package(item: &RawItem, lower_name: &str, backend: &mut SourceBackend<'_>) -> Result<Option<(FileRole, Option<Vec<u8>>)>, Why> {
+    Ok(match &*ext_lower(lower_name) {
+        "luau" if item.size == 0 || item.size > MAX_SCRIPT_BYTES => None,
+        "luau" => Some(backend.read_bytes(&item.src, MAX_SCRIPT_BYTES)?).filter(|bytes| is_valid_script_bytes(bytes)).map(|bytes| (FileRole::Script, Some(bytes))),
+        "dll" | "asi" if item.size == 0 || item.size > LARGEST => None,
+        "dll" | "asi" => {
+            let bytes = backend.read_bytes(&item.src, LARGEST)?;
+            let role = if lower_name.ends_with(".asi") { FileRole::Plugin } else { FileRole::Asset };
+            classify_library_bytes(lower_name, &bytes).is_ok().then_some((role, None))
+        }
+        "dgtex" => {
+            // (One in a zip is looked at as it is laid in: it is unpacked only once.)
+            let is_one = match &item.src {
+                SourceItem::Disk(path) => is_valid_dgtex_header(&SourceBackend::read_disk_dgtex_header(path)?, item.size),
+                SourceItem::Zip(_) => item.size >= DGTX_HEADER_LEN as u64,
+            };
+            is_one.then_some((FileRole::Texture, None))
+        }
+        _ => Some((FileRole::Asset, None)),
+    })
+}
+
+/// Where Windows looks first for what a library asks for: beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beside {
+    Mods,
+    Plugins,
+}
+
+/// A library at the top of one of the two folders, by its name in small letters, and which others Windows loads with it (`asks`) or only once it calls something
+/// of theirs (`later`).
+#[derive(Clone, Debug)]
+struct Library {
+    name: String,
+    lies: Beside,
+    asks: Vec<String>,
+    later: Vec<String>,
+}
+
+impl Library {
+    fn of(name: &str, lies: Beside, bytes: &[u8]) -> Library {
+        let info = ImageInfo::parse(bytes).unwrap_or_default();
+        let names = |all: &[ImportModule]| all.iter().map(|module| module.dll.to_ascii_lowercase()).collect();
+        Library { name: name.to_ascii_lowercase(), lies, asks: names(&info.imports), later: names(&info.delay_imports) }
+    }
+}
+
+/// The libraries for `mods` that are only there for others of the pack, and whether one of VISE's plugins is among those. Only what an import table says counts, for
+/// then Windows brings the one along with the other. A name alone says nothing: a mod that asks for such a one while it runs finds it only because it is loaded.
+fn helpers(all: &[Library]) -> BTreeMap<String, bool> {
+    let asked: HashSet<&String> = all.iter().flat_map(|one| &one.asks).collect();
+    let later: HashSet<&String> = all.iter().flat_map(|one| &one.later).collect();
+    let is_one = |one: &Library| one.lies == Beside::Mods && one.name.ends_with(".dll") && asked.contains(&one.name) && !later.contains(&one.name);
+    let mut found = BTreeMap::new();
+    // (From those that are loaded by themselves, step by step: two that only ask for one another help nobody.)
+    for side in [Beside::Mods, Beside::Plugins] {
+        let begins = |one: &&Library| one.lies == side && !is_one(one) && (side == Beside::Mods || one.name.ends_with(".asi"));
+        let mut open: Vec<&Library> = all.iter().filter(begins).collect();
+        let mut seen: HashSet<&String> = open.iter().map(|one| &one.name).collect();
+        while let Some(one) = open.pop() {
+            for name in &one.asks {
+                let there = |lies: Beside| all.iter().find(|other| other.lies == lies && other.name == *name);
+                // (One that lies beside a plugin already is that plugin's.)
+                let Some(other) = there(side).or_else(|| there(Beside::Mods)) else { continue };
+                if !seen.insert(&other.name) {
+                    continue;
+                }
+                open.push(other);
+                if is_one(other) {
+                    *found.entry(other.name.clone()).or_insert(false) |= side == Beside::Plugins;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Marks such libraries as what they are. They stay where they are without this; what a plugin of VISE's asks for lies beside that one, too.
+fn mark_helpers(files: &mut Vec<PlannedFile>, helpers: &BTreeMap<String, bool>, pack: &str) {
+    let mut beside_plugins = Vec::new();
+    for file in files.iter_mut().filter(|file| file.root == Root::Plain && file.role == FileRole::Plain) {
+        let Some(&for_a_plugin) = helpers.get(&file.rel.to_ascii_lowercase()) else { continue };
+        tracing::info!("mods: {} in {} is there for its other libraries", shown(&file.rel), shown(pack));
+        file.role = FileRole::Asset;
+        if for_a_plugin {
+            let rel = format!("plugins/{}", file.rel);
+            beside_plugins.push(PlannedFile { root: Root::Vise, rel, role: FileRole::Asset, size: file.size, src: clone_src(&file.src), cached: None });
+        }
+    }
+    files.extend(beside_plugins);
+}
+
+/// The libraries at the top of `mods` that packs which are on have there for their others ([`mark_helpers`]), in small letters.
+pub(super) fn brought_along(plain: &Path) -> HashSet<String> {
+    let folder = plain.join(PACKS_DIR);
+    if !is_a_folder(&folder) {
+        return HashSet::new();
+    }
+    let Ok(read) = std::fs::read_dir(&folder) else { return HashSet::new() };
+    let lists = read.flatten().filter(|item| item.file_name().to_string_lossy().to_ascii_lowercase().ends_with(MANIFEST_EXT)).map(|item| item.path());
+    let packs = lists.filter(|path| is_a_file(path)).filter_map(|path| parse_manifest(&std::fs::read_to_string(path).ok()?)).filter(|pack| pack.on);
+    let is_one = |file: &OwnedFile| file.root == Root::Plain && file.role == FileRole::Asset && !file.rel.contains('/') && ext_lower(&file.rel) == "dll";
+    packs.flat_map(|pack| pack.files).filter(is_one).map(|file| file.rel.to_lowercase()).collect()
 }
 
 // ---- Planning ----------------------------------------------------------------------------------------------------------------------------
@@ -709,8 +1006,17 @@ struct PackPlan {
     files: Vec<PlannedFile>,
     needs_plain: bool,
     needs_vise: bool,
-    has_textures: bool,
     skipped_batch: usize,
+    /// The packages of VISE's in it, by their folders in `VISE\packages`.
+    packages: Vec<String>,
+    /// VISE itself is in it.
+    is_vises_own: bool,
+}
+
+/// Where a pack's textures belong. Native looks in both folders, so they lie in `mods` where that is on. If its own way with them is switched off (`native`), only
+/// VISE's plugin is left to bring them, and that one looks in VISE's folder alone.
+fn root_of_textures(plain_on: bool, vise_on: bool, native: bool) -> Root {
+    if plain_on && (native || !vise_on) { Root::Plain } else { Root::Vise }
 }
 
 fn plan_pack(
@@ -723,7 +1029,9 @@ fn plan_pack(
     progress: Option<&Progress>,
 ) -> Result<PackPlan, Why> {
     items.retain(|it| !is_os_junk(&it.parts));
-    strip_wrappers(&mut items);
+    find_pack(&mut items)?;
+    let is_vises_own = is_vises_own_bundle(&items);
+    let packages = packages_in(&items, backend)?;
 
     let mut files: Vec<PlannedFile> = Vec::new();
     let mut skipped_batch = 0usize;
@@ -737,13 +1045,17 @@ fn plan_pack(
     let mut script_stems: HashSet<String> = HashSet::new();
     let mut plain_stems: HashSet<String> = HashSet::new();
     let mut deferred: Vec<usize> = Vec::new();
+    let mut libraries: Option<Vec<Library>> = helpers_on().then(Vec::new);
 
-    let tex_root = if plain_on { Root::Plain } else { Root::Vise };
-    let tex_prefix = if plain_on {
+    let tex_root = root_of_textures(plain_on, vise_on, crate::system::mod_textures::is_wanted());
+    let tex_prefix = if tex_root == Root::Plain {
         format!("textures/{pack_id}")
     } else {
         format!("mods/textures/{pack_id}")
     };
+
+    // (Whoever unpacks a pack by hand gets the textures in that folder. Those beside it are to choose from, as some faces are that a mod's author has taken out again.)
+    let has_a_folder_for_them = items.iter().any(|item| is_in_textures(&item.parts) && item.parts.last().is_some_and(|name| ext_lower(name) == "dgtex"));
 
     // Pass 1: primary payloads (scripts, plugins, libraries, textures) and blocked files.
     for (idx, item) in items.iter().enumerate() {
@@ -762,14 +1074,47 @@ fn plan_pack(
             tracing::warn!("mods: skipping executable {} inside {}", shown(&item.parts.join("/")), shown(&display_name));
             continue;
         }
+        // VISE's own download: all that it runs with goes into its folder, and only there. (Taken for a mod's pack it would come without its core.)
+        if is_vises_own {
+            if let Some((rel, role)) = of_vises_own_bundle(&item.parts).filter(|(rel, _)| safe_rel_parts(rel).is_some() && item.size <= LARGEST) {
+                files.push(PlannedFile { root: Root::Vise, rel, role, size: item.size, src: clone_src(&item.src), cached: None });
+                needs_vise = true;
+                has_payload = true;
+                continue;
+            }
+            if !is_a_mods_beside_vise(&item.parts) {
+                continue;
+            }
+        }
         if super::VISES.iter().any(|own| lower_name.starts_with(own)) {
             saw_vise_core = true;
             continue;
         }
 
+        // A package of VISE's stays whole, in its own folder: what of it is a script or a plugin only it knows, and VISE reads it there.
+        if let Some(rel) = in_a_package(&packages, &item.parts) {
+            let lies = of_a_package(item, &lower_name, backend)?.filter(|_| safe_rel_parts(&rel).is_some());
+            let Some((role, cached)) = lies else {
+                tracing::warn!("mods: {} of a package in {} is left out: it is damaged, too large or in too deep a folder", shown(&rel), shown(&display_name));
+                continue;
+            };
+            files.push(PlannedFile { root: Root::Vise, rel, role, size: item.size, src: clone_src(&item.src), cached });
+            needs_vise = true;
+            has_payload = true;
+            continue;
+        }
+
         let top = item.parts[0].to_ascii_lowercase();
+        if top == "packages" && !packages.is_empty() {
+            tracing::warn!("mods: {} in {} is left out: it belongs to no package", shown(&item.parts.join("/")), shown(&display_name));
+            continue;
+        }
 
         if ext == "dgtex" {
+            if has_a_folder_for_them && top != "mods" && !is_in_textures(&item.parts) {
+                tracing::warn!("mods: the texture {} in {} is left out: it lies beside the pack's folder for textures", shown(&item.parts.join("/")), shown(&display_name));
+                continue;
+            }
             // For disk sources validate the 512-byte header cheaply; for zip sources defer
             // validation to the single streaming pass in `install_plan` so large textures are
             // never inflated twice.
@@ -885,6 +1230,9 @@ fn plan_pack(
                     }
                     if rel_parts.len() == 1 {
                         plugin_stems.insert(stem_lower(&rel_parts[0]));
+                        if let Some(all) = &mut libraries {
+                            all.push(Library::of(&rel_parts[0], Beside::Plugins, &bytes));
+                        }
                     }
                     files.push(PlannedFile { root: Root::Vise, rel, role: FileRole::Plugin, size: item.size, src: clone_src(&item.src), cached: None });
                     needs_vise = true;
@@ -896,6 +1244,9 @@ fn plan_pack(
                         let rel = format!("plugins/{}", rest.join("/"));
                         if safe_rel_parts(&rel).is_none() {
                             continue;
+                        }
+                        if rest.len() == 1 && let Some(all) = &mut libraries {
+                            all.push(Library::of(&lower_name, Beside::Plugins, &bytes));
                         }
                         let is_top_asi = rest.len() == 1 && ext == "asi";
                         if is_top_asi {
@@ -918,6 +1269,9 @@ fn plan_pack(
                         let is_top = rest.len() == 1;
                         if is_top {
                             plain_stems.insert(stem_lower(fname));
+                            if let Some(all) = &mut libraries {
+                                all.push(Library::of(&lower_name, Beside::Mods, &bytes));
+                            }
                         }
                         let role = if is_top { FileRole::Plain } else { FileRole::Asset };
                         files.push(PlannedFile { root: Root::Plain, rel, role, size: item.size, src: clone_src(&item.src), cached: None });
@@ -931,6 +1285,10 @@ fn plan_pack(
         }
 
         deferred.push(idx);
+    }
+
+    if let Some(all) = &libraries {
+        mark_helpers(&mut files, &helpers(all), &display_name);
     }
 
     // Pass 2: companion configs and non-executable asset/data files.
@@ -953,6 +1311,15 @@ fn plan_pack(
         } else if top == "mods" && item.parts.len() >= 2 {
             if item.parts[1].eq_ignore_ascii_case("textures") {
                 None
+            } else if is_in_vises_mods(&item.parts) {
+                // (Notes beside the files are none: VISE passes them over in `stream`.)
+                if item.parts[1].eq_ignore_ascii_case("stream") && ["txt", "md", "ini"].contains(&&*ext) {
+                    None
+                } else {
+                    needs_vise = true;
+                    has_payload = true;
+                    Some((Root::Vise, format!("mods/{}", item.parts[1..].join("/"))))
+                }
             } else {
                 needs_plain = true;
                 Some((Root::Plain, item.parts[1..].join("/")))
@@ -1019,8 +1386,9 @@ fn plan_pack(
         files,
         needs_plain,
         needs_vise,
-        has_textures,
         skipped_batch,
+        packages: packages.into_iter().map(|package| package.id).collect(),
+        is_vises_own,
     })
 }
 
@@ -1341,9 +1709,11 @@ fn is_protected_dir(dir: &Path, root: &Path) -> bool {
         root.join("scripts"),
         root.join("scripts").join("lib"),
         root.join("plugins"),
+        root.join("packages"),
         root.join("textures"),
         root.join("mods"),
         root.join("mods").join("textures"),
+        root.join("mods").join("stream"),
         root.join(PACKS_DIR),
     ];
     protected.iter().any(|p| p == dir)
@@ -1364,6 +1734,28 @@ fn prune_empty_dirs(file: &Path, stop_root: &Path) {
     }
 }
 
+/// Whether a package lies there, or something that is no folder. (What one that was removed has left behind, a plugin's log or the player's notes, is no package.)
+fn is_taken(path: &Path) -> bool {
+    let what = if is_a_folder(path) { path.join(PACKAGE_SAYS) } else { path.to_path_buf() };
+    std::fs::symlink_metadata(what).is_ok()
+}
+
+/// Whether a file that is there already has the same in it as the pack's. (One too large to be read whole is not called another one.)
+fn is_the_same(there: &Path, item: &PlannedFile, backend: &mut SourceBackend<'_>) -> bool {
+    let Ok(about) = std::fs::symlink_metadata(there) else { return true };
+    if !about.file_type().is_file() || about.len() != item.size {
+        return false;
+    }
+    if item.size > LARGEST {
+        return true;
+    }
+    let Ok(theirs) = std::fs::read(there) else { return true };
+    match &item.cached {
+        Some(ours) => *ours == theirs,
+        None => backend.read_bytes(&item.src, LARGEST).map_or(true, |ours| ours == theirs),
+    }
+}
+
 fn install_plan(
     plan: PackPlan,
     backend: &mut SourceBackend<'_>,
@@ -1374,7 +1766,22 @@ fn install_plan(
     if pack_exists(&plan.pack_id, plain, vise) {
         return Err(Why::Taken);
     }
-    let manifest_root = if plan.needs_plain || (plan.has_textures && plain.is_some()) {
+    // (Of two versions of one package laid into each other neither would be left.)
+    if let Some(id) = plan.packages.iter().find(|id| vise.is_some_and(|vise| is_taken(&vise.join("packages").join(id)))) {
+        tracing::warn!("mods: {} has VISE's package {id}, and that one is there already", shown(&plan.display_name));
+        return Err(Why::Taken);
+    }
+    // (Nor of two versions of VISE: what is there would stay, and only what it lacks would come. Its core or one of its plugins, on or off, is enough.)
+    if plan.is_vises_own
+        && let Some(vise) = vise
+        && let Some(part) = plan.files.iter().filter(|file| file.root == Root::Vise && file.role == FileRole::Plugin).find(|file| {
+            [file.rel.clone(), format!("{}{}", file.rel, super::OFF)].iter().any(|rel| std::fs::symlink_metadata(rel_to_path(vise, rel)).is_ok())
+        })
+    {
+        tracing::warn!("mods: {} has VISE itself, and {} of one is there already: remove that one first", shown(&plan.display_name), shown(&part.rel));
+        return Err(Why::Taken);
+    }
+    let manifest_root = if plan.needs_plain {
         plain.ok_or(Why::PlainOff)?
     } else {
         vise.ok_or(Why::ViseOff)?
@@ -1432,6 +1839,7 @@ fn install_plan(
     let mut written: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut owned: Vec<OwnedFile> = Vec::new();
     let mut kept = false;
+    let mut others: Vec<String> = Vec::new();
 
     let result: Result<(), Why> = (|| {
         for item in &plan.files {
@@ -1446,10 +1854,22 @@ fn install_plan(
             // Never overwrite an existing file (on or .off), and never claim ownership of it.
             if std::fs::symlink_metadata(&dst).is_ok() || std::fs::symlink_metadata(&dst_off).is_ok() {
                 kept = true;
+                // (Settings are the player's, and meant to be another's than the pack's. All else the pack was made for as it has it.)
+                let there = if std::fs::symlink_metadata(&dst).is_ok() { &dst } else { &dst_off };
+                if !COMPANIONS.contains(&&*ext_lower(&item.rel)) && !is_the_same(there, item, backend) {
+                    tracing::warn!("mods: {} of {} is there already in another version, and that one stays", shown(&item.rel), shown(&plan.display_name));
+                    // (Without its first folder, which says nothing here: `lib/ui_kit.luau`.)
+                    others.push(item.rel.split_once('/').map_or(&*item.rel, |(_, rest)| rest).to_owned());
+                }
                 if let Some(p) = progress {
                     p.inc();
                 }
                 continue;
+            }
+            // (What is written has this name first. A file that has it already is the player's.)
+            if std::fs::symlink_metadata(new_temp_path(&dst)).is_ok() {
+                tracing::warn!("mods: {}.new is there already, and {} would be written over it", shown(&item.rel), shown(&plan.display_name));
+                return Err(Why::Taken);
             }
             // For zip .dgtex entries, inflate once and validate the 512-byte DGTX header before writing.
             let zip_bytes = match (&item.cached, &item.src) {
@@ -1554,6 +1974,7 @@ fn install_plan(
         name: plan.display_name,
         kind: Kind::Pack,
         kept,
+        others,
         needs_vise: plan.needs_vise,
         skipped_batch: plan.skipped_batch,
     })
@@ -1730,6 +2151,21 @@ pub(super) fn set_on(
             Root::Vise => vise,
         }
     };
+
+    // (While it was off another version of its package of VISE's, or of VISE itself, may have come into that place: laid into each other neither would be left. One
+    // that only broke off half way has what says so either here or there, and goes on.)
+    let has_another = |f: &OwnedFile| {
+        let says = f.rel.strip_prefix("packages/").and_then(|rel| rel.split_once('/')).is_some_and(|(_, name)| name.eq_ignore_ascii_case(PACKAGE_SAYS));
+        (says || f.rel.eq_ignore_ascii_case(crate::vise::CORE))
+            && f.root == Root::Vise
+            && root_for(f.root).is_some_and(|root| {
+                is_a_file(&rel_to_path(&stash_root(root, &pack_id), &f.rel)) && std::fs::symlink_metadata(rel_to_path(root, &f.rel)).is_ok()
+            })
+    };
+    if on && manifest.files.iter().any(has_another) {
+        tracing::warn!("mods: {} stays off: another version of its package of VISE's, or of VISE itself, is there", shown(&manifest.name));
+        return Err(Why::Taken);
+    }
 
     if let Some(p) = progress {
         p.set_total(manifest.files.len());
@@ -1989,6 +2425,22 @@ mod tests {
     }
 
     #[test]
+    fn textures_go_where_somebody_looks_for_them() {
+        use Root::{Plain, Vise};
+        for (plain_on, vise_on, native, root) in [
+            (true, true, true, Plain),
+            (true, false, true, Plain),
+            (false, true, true, Vise),
+            // Native's own way with them is off: VISE's plugin is the only one that is left.
+            (true, true, false, Vise),
+            (false, true, false, Vise),
+            (true, false, false, Plain),
+        ] {
+            assert_eq!(root_of_textures(plain_on, vise_on, native), root, "{plain_on} {vise_on} {native}");
+        }
+    }
+
+    #[test]
     fn dgtex_header_validation_checks_bounds_and_fields() {
         let good = sample_dgtex();
         assert!(is_valid_dgtex_header(&good, good.len() as u64));
@@ -2087,6 +2539,138 @@ mod tests {
         assert!(tmp.has("mods/removed-2026-12-30/SamplePack/plain/FilterMod.dll"));
         assert_eq!(std::fs::read(vise.join("scripts/lib/shared_kit.luau")).unwrap(), b"-- player's own library\nreturn {}\n");
         assert_eq!(std::fs::read(mods.join("FilterMod.ini")).unwrap(), b"player_setting=1\n");
+    }
+
+    /// A library that is there in another version is named, for the pack was made for its own; the same one is not, nor are settings, which are the player's.
+    #[test]
+    fn what_is_there_in_another_version_is_named() {
+        let t = Temp::new("another-version");
+        let (mods, vise) = (t.0.join("mods"), t.0.join("VISE"));
+        t.put("VISE/scripts/lib/ui_kit.luau", b"-- version 2\nreturn 2\n");
+        t.put("VISE/scripts/lib/same.luau", b"return 0\n");
+        t.put("VISE/scripts/hud.luau.off", b"-- switched off\n");
+        t.put("VISE/scripts/lib/look.json", b"{ \"mine\": 1 }");
+        t.put("mods/Tool.dll", b"an older one");
+        let files = [
+            ("scripts/lib/ui_kit.luau", b"-- version 1\nreturn 1\n".to_vec()),
+            ("scripts/lib/same.luau", b"return 0\n".to_vec()),
+            ("scripts/lib/look.json", b"{ \"mine\": 0 }".to_vec()),
+            ("scripts/hud.luau", b"-- the pack's\nreturn 1\n".to_vec()),
+            ("scripts/new.luau", b"return 3\n".to_vec()),
+            ("mods/Tool.dll", sample_dll()),
+        ];
+        for (name, bytes) in &files {
+            t.put(&format!("src/Dir/{name}"), bytes);
+        }
+        let zip = zip_writer::write(&files.map(|(name, bytes)| (name.to_owned(), bytes)), (0, 0)).unwrap();
+        let zip = t.put("src/Zip.zip", &zip);
+        for from_zip in [false, true] {
+            let added = if from_zip { add_zip(&zip, Some(&mods), Some(&vise), None) } else { add_dir(&t.0.join("src/Dir"), Some(&mods), Some(&vise), None) }.unwrap();
+            assert!(added.kept);
+            let mut others = added.others;
+            others.sort();
+            assert_eq!(others, ["Tool.dll", "hud.luau", "lib/ui_kit.luau"], "{from_zip}");
+            // None of them is touched, neither now nor as the pack goes.
+            remove(&list(Some(&mods), Some(&vise)).0[0], "2026-12-30", Some(&mods), Some(&vise), None).unwrap();
+            assert_eq!(std::fs::read(vise.join("scripts/lib/ui_kit.luau")).unwrap(), b"-- version 2\nreturn 2\n");
+            assert!(std::fs::read(mods.join("Tool.dll")).unwrap() == b"an older one" && t.has("VISE/scripts/hud.luau.off") && !t.has("VISE/scripts/new.luau"));
+        }
+    }
+
+    /// VISE's own download is laid out as docs/VISE.md has it, without its way into Classic, and is one entry like any pack; a mod's pack beside it keeps its own.
+    #[test]
+    fn vises_own_download_goes_into_its_folder() {
+        let t = Temp::new("vises-own");
+        let (mods, vise) = (t.0.join("mods"), t.0.join("VISE"));
+        let top = "VISE-Runner-Bundle-9.9.9-windows-x64";
+        let files = [
+            "vise_core.dll", "ViceHook.dll", "xinput1_4.dll", "vise.ini", "vise-bundle.json", "README.md", "Install-VISE.cmd", "Install-VISE.ps1", "Install-VISE.sh",
+            "profiles/1.0.2.1.json", "plugins/vise-luau.asi", "plugins/vise-mnk.asi", "plugins/.disabled/hello.asi", "plugins/locales/de.json", "scripts/lib/game_ui.luau",
+            "scripts/examples/heartbeat.luau", "tools/vise-manage.py", "optional/kerosene.zip", "mods/README.txt", "mods/stream/README.txt", "sdk/luau/vise.d.luau",
+        ];
+        let zip = zip_writer::write(&files.map(|name| (format!("{top}/{name}"), name.as_bytes().to_vec())), (0, 0)).unwrap();
+        let zip = t.put(&format!("downloads/{top}.zip"), &zip);
+        assert!(matches!(add_zip(&zip, Some(&mods), None, None), Err(Why::ViseOff)));
+        let added = add_zip(&zip, Some(&mods), Some(&vise), None).unwrap();
+        assert!(added.needs_vise && !added.kept && added.skipped_batch == 1);
+        for name in ["vise_core.dll", "ViceHook.dll", "vise.ini", "vise-bundle.json", "profiles/1.0.2.1.json", "plugins/vise-luau.asi", "plugins/vise-mnk.asi.off", "plugins/locales/de.json", "scripts/lib/game_ui.luau"] {
+            assert!(t.has(&format!("VISE/{name}")), "{name}");
+        }
+        let there = list(Some(&mods), Some(&vise));
+        assert_eq!((there.0.len(), there.1.len()), (1, 9), "and nothing else came");
+        assert!(!mods.exists());
+
+        // A mod made with an older copy of a library: VISE's stays, and the mod's own files come.
+        let pack = zip_writer::write(&[("scripts/look.luau".into(), b"return 1\n".to_vec()), ("scripts/lib/game_ui.luau".into(), b"return 0\n".to_vec())], (0, 0)).unwrap();
+        let added = add_zip(&t.put("downloads/Look.zip", &pack), Some(&mods), Some(&vise), None).unwrap();
+        assert_eq!(added.others, ["lib/game_ui.luau"]);
+        let entry = |id: &str| list(Some(&mods), Some(&vise)).0.into_iter().find(|entry| entry.id == id).unwrap();
+        remove(&entry("Look"), "2026-12-31", Some(&mods), Some(&vise), None).unwrap();
+        remove(&entry(top), "2026-12-31", Some(&mods), Some(&vise), None).unwrap();
+        assert!(!t.has("VISE/vise_core.dll") && !t.has("VISE/scripts/lib/game_ui.luau"));
+    }
+
+    /// Two versions of VISE are never laid into each other, and a mod that comes in one zip with VISE keeps all of its own.
+    #[test]
+    fn vise_is_there_once_and_a_mod_beside_it_stays_whole() {
+        let t = Temp::new("vises-own-twice");
+        let (mods, vise) = (t.0.join("mods"), t.0.join("VISE"));
+        let zip = |name: &str, more: &[(&str, Vec<u8>)]| {
+            let own = ["vise_core.dll", "vise-bundle.json", "plugins/vise-luau.asi", "plugins/xinput1_4.dll", "mods/README.txt"];
+            let own = own.iter().map(|file| ((*file).to_owned(), format!("{file} of {name}").into_bytes()));
+            let all: Vec<(String, Vec<u8>)> = own.chain(more.iter().map(|(file, bytes)| ((*file).to_owned(), bytes.clone()))).collect();
+            t.put(&format!("downloads/{name}.zip"), &zip_writer::write(&all, (0, 0)).unwrap())
+        };
+        let add = |zip: &Path| add_zip(zip, Some(&mods), Some(&vise), None);
+        let entry = |id: &str| list(Some(&mods), Some(&vise)).0.into_iter().find(|entry| entry.id == id).unwrap();
+        let (one, two) = (zip("One", &[]), zip("Two", &[]));
+        assert!(add(&one).is_ok() && !t.has("VISE/plugins/xinput1_4.dll") && !t.has("mods/README.txt"));
+        assert!(matches!(add(&two), Err(Why::Taken)));
+        set_on(&entry("One"), false, Some(&mods), Some(&vise), None).unwrap();
+        add(&two).unwrap();
+        assert!(matches!(set_on(&entry("One"), true, Some(&mods), Some(&vise), None), Err(Why::Taken)));
+        assert_eq!(std::fs::read(vise.join("plugins/vise-luau.asi")).unwrap(), b"plugins/vise-luau.asi of Two");
+        remove(&entry("Two"), "2026-12-31", Some(&mods), Some(&vise), None).unwrap();
+        // (4.2.1 laid its plugins in without its core.)
+        let plugin = t.put("VISE/plugins/vise-luau.asi.off", b"an older one");
+        assert!(matches!(add(&two), Err(Why::Taken)));
+        std::fs::remove_file(plugin).unwrap();
+
+        let both = zip("Both", &[("mods/textures/road.dgtex", sample_dgtex()), ("packages/look/vise.mod.json", b"{ \"id\": \"look\" }".to_vec())]);
+        add(&both).unwrap();
+        assert!(t.has("VISE/vise_core.dll") && t.has("mods/textures/Both/road.dgtex") && t.has("VISE/packages/look/vise.mod.json"));
+    }
+
+    /// One step of a player's way with a real pack, by the code behind F1 > Mods, for a script that starts the game between the steps. The folder is named by
+    /// `XIAOHU_TEST_PACK_PROGRAM` and has `nxiaohu.exe` and, so that it is never somebody's own, a file `.test-pack`. `XIAOHU_TEST_PACK_STEP` is `add`, `off`, `on`,
+    /// `remove` or `list`; `XIAOHU_TEST_PACK` the file to add, else the entry's name.
+    #[test]
+    #[ignore = "works in a folder that a script names"]
+    fn a_step_with_a_real_pack() {
+        let said = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        let program = PathBuf::from(said("XIAOHU_TEST_PACK_PROGRAM"));
+        assert!(program.join("nxiaohu.exe").is_file() && program.join(".test-pack").is_file(), "{} is no folder for tests", program.display());
+        let (mods, vise) = (program.join("mods"), program.join("VISE"));
+        let (plain, theirs) = (Some(&*mods), Some(&*vise));
+        let (step, what) = (said("XIAOHU_TEST_PACK_STEP"), std::env::var("XIAOHU_TEST_PACK").unwrap_or_default());
+        let entry = || {
+            let all = super::super::list_all(plain, theirs);
+            all.into_iter().find(|entry| entry.kind == Kind::Pack && entry.id == what).unwrap_or_else(|| panic!("there is no pack {what}"))
+        };
+        match &*step {
+            "add" => {
+                let added = super::super::add(Path::new(&what), plain, Some(&vise.join("plugins")), Some(&vise.join("scripts")));
+                let added = added.unwrap_or_else(|why| panic!("REFUSED: {}", why.in_english()));
+                println!("ADDED {} | kept {} | in another version {:?} | batch files left out {}", added.name, added.kept, added.others, added.skipped_batch);
+            }
+            "off" | "on" => set_on(&entry(), step == "on", plain, theirs, None).unwrap(),
+            "remove" => println!("REMOVED to {}", remove(&entry(), "test", plain, theirs, None).unwrap()),
+            "list" => {}
+            other => panic!("no such step: {other}"),
+        }
+        for entry in super::super::list_all(plain, theirs) {
+            println!("ENTRY {} | {:?} | {}", entry.id, entry.kind, if entry.on { "on" } else { "off" });
+        }
     }
 
     #[test]
@@ -2203,6 +2787,337 @@ mod tests {
         assert!(tmp.has("VISE/scripts/lib/ui_lib.luau"));
         assert!(tmp.has("mods/textures/CityPack/city.dgtex"));
         assert!(!tmp.has("mods/run_me.bat") && !tmp.has("VISE/run_me.bat"));
+    }
+
+    /// A full pack and a small one in one zip: neither is laid in, and the page says which there are. The folder of one of them goes in as ever.
+    #[test]
+    fn several_packs_side_by_side_are_refused_by_their_names() {
+        let t = Temp::new("several");
+        let (mods, vise) = (t.0.join("mods"), t.0.join("VISE"));
+        let pack = |folder: &str, files: &[&str]| -> Vec<(String, Vec<u8>)> {
+            files.iter().map(|name| (format!("{folder}/{name}"), if name.ends_with(".dgtex") { sample_dgtex() } else if name.ends_with(".luau") { b"return 1\n".to_vec() } else { sample_dll() })).collect()
+        };
+        let refused = |entries: Vec<(String, Vec<u8>)>| {
+            let zip = t.put("downloads/Two.zip", &zip_writer::write(&entries, (0, 0)).unwrap());
+            let names = match add_zip(&zip, Some(&mods), Some(&vise), None) {
+                Err(Why::Several(names)) => Some(names),
+                _ => None,
+            };
+            assert!(names.is_none() || (!mods.exists() && !vise.exists()), "nothing is written");
+            names
+        };
+        let notes = [("KZ 3.3/readme.txt".to_owned(), b"take one".to_vec()), ("KZ 3.3/install.cmd".to_owned(), b"echo".to_vec())];
+        let full = pack("KZ 3.3/FULL", &["scripts/light.luau", "mods/textures/a.dgtex"]);
+        let lite = pack("KZ 3.3/LITE", &["scripts/light.luau"]);
+        assert_eq!(refused([full, lite, notes.to_vec()].concat()).as_deref(), Some("FULL, LITE"));
+        // Laid out like packs, with nothing in common; and not laid out, but with the same library or texture.
+        assert_eq!(refused([pack("A", &["plugins/a.asi"]), pack("B", &["mods/b.dll"])].concat()).as_deref(), Some("A, B"));
+        assert_eq!(refused([pack("x64", &["Menu.dll"]), pack("x86", &["Menu.dll"])].concat()).as_deref(), Some("x64, x86"));
+        assert_eq!(refused([pack("Day", &["textures/sky.dgtex"]), pack("Night", &["textures/Sky.dgtex"])].concat()).as_deref(), Some("Day, Night"));
+        assert_eq!(refused(["a", "b", "c", "d", "e", "f"].iter().flat_map(|name| pack(name, &["scripts/x.luau"])).collect()).as_deref(), Some("a, b, c, d, +2"));
+
+        // The one that is wanted, by its folder.
+        t.put("src/KZ/LITE/scripts/light.luau", b"return 1\n");
+        t.put("src/KZ/FULL/scripts/light.luau", b"return 2\n");
+        assert!(matches!(add_dir(&t.0.join("src/KZ"), Some(&mods), Some(&vise), None), Err(Why::Several(_))));
+        add_dir(&t.0.join("src/KZ/LITE"), Some(&mods), Some(&vise), None).unwrap();
+        assert_eq!(std::fs::read(vise.join("scripts/light.luau")).unwrap(), b"return 1\n");
+    }
+
+    /// What only sorts a pack is no pack: such ones go in as before.
+    #[test]
+    fn folders_that_sort_a_pack_are_not_several_packs() {
+        let names = |files: &[&str]| -> Vec<String> {
+            let mut items: Vec<RawItem> = files.iter().map(|name| RawItem { parts: name.split('/').map(str::to_owned).collect(), size: 1, src: SourceItem::Zip(0) }).collect();
+            find_pack(&mut items).unwrap();
+            items.iter().map(|item| item.parts.join("/")).collect()
+        };
+        for as_it_is in [
+            &["Roads/a.dgtex", "Cars/a.dgtex"][..],
+            &["Roads/textures/a.dgtex", "Cars/textures/b.dgtex"],
+            &["phone/init.luau", "bank/init.luau"],
+            &["scripts/main.luau", "optional/scripts/more.luau", "extra/scripts/more.luau"],
+            &["Menu.dll", "Menu/scripts/a.dat", "Data/scripts/a.dat"],
+            &["One/scripts/a.luau", "Pictures/b.dgtex"],
+        ] {
+            assert_eq!(names(as_it_is), as_it_is);
+        }
+        // One pack beside notes, sources and a batch file: the folder it lies in is only a wrapper.
+        let one = ["readme.txt", "go.cmd", "My Mod/scripts/a.luau", "My Mod/scripts/lib/b.luau", "My Mod/pic.png", "src/c.luau", "pictures/d.png"];
+        assert_eq!(names(&one), ["go.cmd", "scripts/a.luau", "scripts/lib/b.luau", "pic.png"]);
+        assert_eq!(names(&["readme.txt", "Out/In/notes.txt", "Out/In/mods/stream/a.zdr"]), ["notes.txt", "mods/stream/a.zdr"]);
+    }
+
+    /// Textures an author has put aside stay out, as they do for whoever unpacks the pack by hand. Their folder by itself is a pack that can be switched.
+    #[test]
+    fn textures_beside_the_folder_for_them_stay_out() {
+        let t = Temp::new("put-aside");
+        let mods = t.0.join("mods");
+        for name in ["mods/textures/road.dgtex", "mods/Menu/icon.dgtex", "faces-off/face.dgtex"] {
+            t.put(&format!("src/Look/{name}"), &sample_dgtex());
+        }
+        add_dir(&t.0.join("src/Look"), Some(&mods), None, None).unwrap();
+        assert!(t.has("mods/textures/Look/road.dgtex") && t.has("mods/textures/Look/mods/Menu/icon.dgtex"));
+        assert!(!mods.join("textures/Look/faces-off").exists());
+        add_dir(&t.0.join("src/Look/faces-off"), Some(&mods), None, None).unwrap();
+        assert!(t.has("mods/textures/faces-off/face.dgtex") && list(Some(&mods), None).0.len() == 2);
+        // Where there is no such folder, all of them come, whatever theirs are called.
+        t.put("src/All/Roads/a.dgtex", &sample_dgtex());
+        t.put("src/All/Cars/b.dgtex", &sample_dgtex());
+        add_dir(&t.0.join("src/All"), Some(&mods), None, None).unwrap();
+        assert!(t.has("mods/textures/All/Roads/a.dgtex") && t.has("mods/textures/All/Cars/b.dgtex"));
+    }
+
+    /// A package comes with its own folders and with what says that it is one, and goes again without the player's.
+    #[test]
+    fn a_package_of_vises_stays_whole() {
+        let t = Temp::new("package");
+        let (mods, vise) = (t.0.join("mods"), t.0.join("VISE"));
+        t.put("VISE/packages/mine/vise.mod.json", br#"{ "id": "mine" }"#);
+        let says = |id: &str| format!(r#"{{ "schema": "vise.mod.v1", "id": "{id}", "entry": "scripts/main.luau" }}"#).into_bytes();
+        let entries = |at: &str, id: &str| -> Vec<(String, Vec<u8>)> {
+            let files = [
+                ("vise.mod.json", says(id)),
+                ("scripts/main.luau", b"return 1\n".to_vec()),
+                ("scripts/lib/a.luau", b"return 2\n".to_vec()),
+                ("plugins/car.asi", sample_dll()),
+                ("plugins/car.dll", sample_dll()),
+                ("textures/a.dgtex", sample_dgtex()),
+                ("stream/car.zdr", b"car".to_vec()),
+                ("tests/run.cmd", b"echo".to_vec()),
+                ("broken.dll", b"none".to_vec()),
+            ];
+            files.map(|(name, bytes)| (format!("{at}{name}"), bytes)).into()
+        };
+        let whole = ["vise.mod.json", "scripts/main.luau", "scripts/lib/a.luau", "plugins/car.asi", "plugins/car.dll", "textures/a.dgtex", "stream/car.zdr"];
+        // In `packages`, alone and beside another part of the pack; in a folder that is called otherwise, as a zip of the sources is; and at the top.
+        for (at, more) in [("packages/car/", None), ("Car 1.0/packages/car/", Some("Car 1.0/scripts/car.luau")), ("car-main/", Some("readme.txt")), ("car-main/", None), ("", None)] {
+            let more = more.map(|name| (name.to_owned(), b"return 3\n".to_vec()));
+            let zip = zip_writer::write(&entries(at, "car").into_iter().chain(more).collect::<Vec<_>>(), (0, 0)).unwrap();
+            let zip = t.put("downloads/Car.zip", &zip);
+            assert!(matches!(add_zip(&zip, Some(&mods), None, None), Err(Why::ViseOff)), "{at}");
+            let added = add_zip(&zip, Some(&mods), Some(&vise), None).unwrap();
+            assert!(added.needs_vise && added.skipped_batch == 1 && !added.kept, "{at}");
+            let has = |name: &&str| t.has(&format!("VISE/packages/car/{name}"));
+            assert!(whole.iter().all(has), "{at}");
+            assert!(!has(&"tests/run.cmd") && !has(&"broken.dll") && !t.has("VISE/scripts/main.luau") && !vise.join("plugins").exists() && !mods.exists(), "{at}");
+            assert_eq!(t.has("VISE/scripts/car.luau"), at.contains("1.0"), "{at}");
+
+            // It is not laid into itself, whatever the zip is called.
+            let again = t.put("downloads/Other.zip", &std::fs::read(&zip).unwrap());
+            assert!(matches!(add_zip(&again, Some(&mods), Some(&vise), None), Err(Why::Taken)), "{at}");
+
+            let entry = || list(Some(&mods), Some(&vise)).0.remove(0);
+            set_on(&entry(), false, Some(&mods), Some(&vise), None).unwrap();
+            assert!(!vise.join("packages/car").exists(), "{at}");
+            set_on(&entry(), true, Some(&mods), Some(&vise), None).unwrap();
+            assert!(whole.iter().all(has), "{at}");
+            t.put("VISE/packages/car/notes.txt", b"the player's");
+            remove(&entry(), "2026-12-30", Some(&mods), Some(&vise), None).unwrap();
+            assert!(!whole.iter().any(has) && t.has("VISE/packages/car/notes.txt") && t.has("VISE/packages/mine/vise.mod.json"), "{at}");
+            std::fs::remove_dir_all(vise.join("packages/car")).unwrap();
+        }
+
+        // Two of different names in `packages` belong together; a full and a small one side by side do not, nor do two that call themselves the same.
+        let zip = |entries: Vec<(String, Vec<u8>)>| t.put("downloads/Two.zip", &zip_writer::write(&entries, (0, 0)).unwrap());
+        for (one, two) in [("FULL/", "LITE/"), ("packages/one/", "packages/two/")] {
+            let both = zip([entries(one, "car"), entries(two, "car")].concat());
+            assert!(matches!(add_zip(&both, Some(&mods), Some(&vise), None), Err(Why::Several(_))), "{one}");
+        }
+        // (What lies in `packages` and is no package's, as one that is switched off, stays out.)
+        let off = vec![("packages/.disabled/old/scripts/old.luau".to_owned(), b"return 1\n".to_vec())];
+        let both = zip([entries("packages/one/", "one"), entries("packages/two/", "two"), off].concat());
+        add_zip(&both, Some(&mods), Some(&vise), None).unwrap();
+        assert!(["one", "two"].iter().all(|id| t.has(&format!("VISE/packages/{id}/vise.mod.json"))));
+        assert!(!vise.join("scripts/packages").exists());
+    }
+
+    /// A new version comes while the old one is off, and the old one cannot come back into it. What a package leaves behind does not keep the next one out.
+    #[test]
+    fn two_versions_of_a_package_are_not_laid_into_each_other() {
+        let t = Temp::new("package-versions");
+        let vise = t.0.join("VISE");
+        let zip = |name: &str, own: &str| {
+            let files = [("packages/car/vise.mod.json", r#"{ "id": "car" }"#), ("packages/car/scripts/main.luau", "return 1\n"), (own, "return 2\n")];
+            let files = files.map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()));
+            t.put(&format!("downloads/{name}.zip"), &zip_writer::write(&files, (0, 0)).unwrap())
+        };
+        let (old, new) = (zip("Old", "packages/car/scripts/old.luau"), zip("New", "packages/car/scripts/new.luau"));
+        let pack = |name: &str| list(None, Some(&vise)).0.into_iter().find(|entry| entry.id == name).unwrap();
+        let has = |name: &str| t.has(&format!("VISE/packages/car/{name}"));
+
+        add_zip(&old, None, Some(&vise), None).unwrap();
+        set_on(&pack("Old"), false, None, Some(&vise), None).unwrap();
+        add_zip(&new, None, Some(&vise), None).unwrap();
+        assert!(matches!(set_on(&pack("Old"), true, None, Some(&vise), None), Err(Why::Taken)));
+        assert!(!pack("Old").on && has("scripts/new.luau") && !has("scripts/old.luau"));
+
+        t.put("VISE/packages/car/plugin.log", b"a plugin's own");
+        remove(&pack("New"), "2026-12-30", None, Some(&vise), None).unwrap();
+        // (It broke off half way: one file is there already.)
+        t.put("VISE/packages/car/vise.mod.json", br#"{ "id": "car" }"#);
+        std::fs::remove_file(vise.join(".packs/Old.off/packages/car/vise.mod.json")).unwrap();
+        set_on(&pack("Old"), true, None, Some(&vise), None).unwrap();
+        assert!(pack("Old").on && has("vise.mod.json") && has("scripts/old.luau") && !has("scripts/new.luau"));
+
+        remove(&pack("Old"), "2026-12-30", None, Some(&vise), None).unwrap();
+        assert!(has("plugin.log") && !has("vise.mod.json"));
+        assert!(!add_zip(&new, None, Some(&vise), None).unwrap().kept && has("scripts/new.luau") && has("plugin.log"));
+    }
+
+    /// What a package says of itself leads to no other folder, and without a name for it the folder's own counts.
+    #[test]
+    fn a_packages_name_leads_nowhere_else() {
+        let t = Temp::new("package-name");
+        let vise = t.0.join("VISE");
+        let long = "x".repeat(65);
+        for (n, id) in ["../../out", "..", "C:/x", r"a\\b", "nul", "COM1.x", "lib", "a.", "", "a b", &long].iter().enumerate() {
+            let folder = format!("ok-{n}");
+            let files = [("vise.mod.json", format!(r#"{{ "id": "{id}" }}"#)), ("scripts/a.luau", "return 1\n".to_owned())];
+            let files = files.map(|(name, text)| (format!("{folder}/{name}"), text.into_bytes()));
+            let zip = t.put(&format!("downloads/P{n}.zip"), &zip_writer::write(&files, (0, 0)).unwrap());
+            add_zip(&zip, None, Some(&vise), None).unwrap();
+            assert!(t.has(&format!("VISE/packages/{folder}/scripts/a.luau")), "{id}");
+        }
+        assert_eq!(std::fs::read_dir(vise.join("packages")).unwrap().count(), 11);
+        for name in ["packages/car/../../out.luau", "packages/car/aux.luau", "packages/../vise.mod.json", "/packages/car/vise.mod.json", "packages/car/C:/a.luau"] {
+            let zip = t.put("downloads/Bad.zip", &zip_writer::write(&[(name.into(), b"return 1\n".to_vec())], (0, 0)).unwrap());
+            assert!(matches!(add_zip(&zip, None, Some(&vise), None), Err(Why::BadZip)), "{name}");
+        }
+        // A link in a package, and a file in one that is larger than any may be.
+        let good = zip_writer::write(&[("packages/car/vise.mod.json".into(), br#"{ "id": "car" }"#.to_vec())], (0, 0)).unwrap();
+        let list_at = good.windows(4).position(|four| four == [0x50, 0x4B, 0x01, 0x02]).unwrap();
+        let (mut link, mut large) = (good.clone(), good);
+        link[list_at + 5] = 3;
+        link[list_at + 38..list_at + 42].copy_from_slice(&(0o120777u32 << 16).to_le_bytes());
+        large[list_at + 24..list_at + 28].copy_from_slice(&(MAX_ZIP_ENTRY as u32 + 1).to_le_bytes());
+        for bad in [link, large] {
+            let zip = t.put("downloads/Bad.zip", &bad);
+            assert!(matches!(add_zip(&zip, None, Some(&vise), None), Err(Why::BadZip)));
+        }
+        assert!(!vise.join("packages/car").exists());
+    }
+
+    /// VISE reads these in its own folder alone, so they go there; and they come out again without what the player has there.
+    #[test]
+    fn files_for_vises_file_plugin_lie_where_it_reads_them() {
+        let t = Temp::new("vise-mods");
+        let (mods, vise) = (t.0.join("mods"), t.0.join("VISE"));
+        t.put("VISE/mods/stream/README.txt", b"VISE's own");
+        t.put("VISE/mods/common/data/mine.meta", b"mine");
+        t.put("src/Cars/mods/stream/adder/adder.zdr", b"car");
+        t.put("src/Cars/mods/stream/README.txt", b"the pack's");
+        t.put("src/Cars/mods/Common/data/handling.meta", b"handling");
+        t.put("src/Cars/mods/platform/x.dat", b"x");
+        t.put("src/Cars/mods/g/common.rpf", b"rpf");
+        t.put("src/Cars/mods/Menu/settings.dat", b"a plain mod's");
+        let pack = t.0.join("src/Cars");
+
+        // VISE is off: said, and nothing is laid anywhere.
+        assert!(matches!(add_dir(&pack, Some(&mods), None, None), Err(Why::ViseOff)));
+        assert!(!mods.exists());
+
+        let added = add_dir(&pack, Some(&mods), Some(&vise), None).unwrap();
+        assert!(added.needs_vise);
+        let theirs = ["VISE/mods/stream/adder/adder.zdr", "VISE/mods/common/data/handling.meta", "VISE/mods/platform/x.dat", "VISE/mods/g/common.rpf"];
+        assert!(theirs.iter().all(|name| t.has(name)) && t.has("mods/Menu/settings.dat"));
+        assert!(!["stream", "common", "platform", "g"].iter().any(|name| mods.join(name).exists()), "nobody reads them there");
+        assert_eq!(std::fs::read(vise.join("mods/stream/README.txt")).unwrap(), b"VISE's own");
+
+        let entry = || list(Some(&mods), Some(&vise)).0.remove(0);
+        set_on(&entry(), false, Some(&mods), Some(&vise), None).unwrap();
+        assert!(!theirs.iter().any(|name| t.has(name)) && t.has("VISE/mods/common/data/mine.meta"));
+        set_on(&entry(), true, Some(&mods), Some(&vise), None).unwrap();
+        assert!(theirs.iter().all(|name| t.has(name)));
+        remove(&entry(), "2026-12-30", Some(&mods), Some(&vise), None).unwrap();
+        assert!(!theirs.iter().any(|name| t.has(name)) && !vise.join("mods/g").exists());
+        assert!(t.has("VISE/mods/common/data/mine.meta") && t.has("VISE/mods/stream/README.txt"));
+    }
+
+    /// Such files alone are a pack, too, with "Load mods" off as well; notes alone are none.
+    #[test]
+    fn a_pack_of_streamed_files_alone_needs_only_vise() {
+        let t = Temp::new("stream-alone");
+        let vise = t.0.join("VISE");
+        let zip = zip_writer::write(&[("Car/mods/stream/adder.zdr".into(), b"car".to_vec())], (0, 0)).unwrap();
+        let zip = t.put("downloads/Car.zip", &zip);
+        assert!(add_zip(&zip, None, Some(&vise), None).unwrap().needs_vise);
+        assert!(t.has("VISE/mods/stream/adder.zdr") && t.has("VISE/.packs/Car.pack"));
+        remove(&list(None, Some(&vise)).0[0], "2026-12-30", None, Some(&vise), None).unwrap();
+        assert!(!t.has("VISE/mods/stream/adder.zdr") && vise.join("mods/stream").is_dir(), "VISE looks for that folder");
+        t.put("src/Notes/mods/stream/README.txt", b"notes");
+        assert!(matches!(add_dir(&t.0.join("src/Notes"), None, Some(&vise), None), Err(Why::EmptyPack)));
+
+        // A way out of the folder is refused here as everywhere.
+        for name in ["mods/stream/../../out.zdr", "mods/g/C:/out.rpf", "mods/common/NUL.meta", "mods/platform//out.dat"] {
+            let zip = t.put("downloads/Bad.zip", &zip_writer::write(&[(name.into(), b"x".to_vec())], (0, 0)).unwrap());
+            assert!(matches!(add_zip(&zip, None, Some(&vise), None), Err(Why::BadZip)), "{name}");
+        }
+    }
+
+    fn library(name: &str, lies: Beside, asks: &[&str], later: &[&str]) -> Library {
+        let owned = |all: &[&str]| all.iter().map(|name| (*name).to_owned()).collect();
+        Library { name: name.into(), lies, asks: owned(asks), later: owned(later) }
+    }
+
+    #[test]
+    fn a_library_is_for_others_only_where_an_import_table_says_so() {
+        use Beside::{Mods, Plugins};
+        let of = |all: &[Library]| helpers(all).into_iter().collect::<Vec<_>>();
+        let is = |all: &[(&str, bool)]| all.iter().map(|(name, plugin)| ((*name).to_owned(), *plugin)).collect::<Vec<_>>();
+        // Over several steps, and for whom.
+        let chain = |lies| [library("menu.asi", lies, &["hook.dll", "kernel32.dll"], &[]), library("hook.dll", Mods, &["base.dll"], &[]), library("base.dll", Mods, &[], &[])];
+        assert_eq!(of(&chain(Mods)), is(&[("base.dll", false), ("hook.dll", false)]));
+        assert_eq!(of(&chain(Plugins)), is(&[("base.dll", true), ("hook.dll", true)]));
+        // A known name is no proof, nor is one that is asked for only later: such a one is found because it is loaded.
+        assert!(of(&[library("filter.asi", Mods, &[], &[]), library("directml.dll", Mods, &[], &[])]).is_empty());
+        assert!(of(&[library("filter.asi", Mods, &["directml.dll"], &[]), library("b.dll", Mods, &[], &["directml.dll"]), library("directml.dll", Mods, &[], &[])]).is_empty());
+        // Two that ask only for one another, beside a mod that knows neither; an `.asi`; and one whose plugin has its own.
+        assert!(of(&[library("a.dll", Mods, &["b.dll"], &[]), library("b.dll", Mods, &["a.dll"], &[]), library("menu.asi", Mods, &[], &[])]).is_empty());
+        assert!(of(&[library("a.dll", Mods, &["b.asi"], &[]), library("b.asi", Mods, &[], &[])]).is_empty());
+        assert!(of(&[library("a.asi", Plugins, &["b.dll"], &[]), library("b.dll", Plugins, &[], &[]), library("b.dll", Mods, &[], &[])]).is_empty());
+    }
+
+    #[test]
+    fn what_a_plugin_asks_for_lies_beside_it_too_and_nothing_else_moves() {
+        let file = |root, rel: &str, role| PlannedFile { root, rel: rel.into(), role, size: 1, src: SourceItem::Zip(0), cached: None };
+        for for_a_plugin in [false, true] {
+            let mut files = vec![file(Root::Plain, "Hook.dll", FileRole::Plain), file(Root::Plain, "Other.dll", FileRole::Plain), file(Root::Vise, "plugins/hook.dll.txt", FileRole::Asset)];
+            mark_helpers(&mut files, &BTreeMap::from([("hook.dll".to_owned(), for_a_plugin)]), "Look");
+            let now: Vec<_> = files.iter().map(|file| (file.root, &*file.rel, file.role)).collect();
+            assert_eq!(now[..3], [(Root::Plain, "Hook.dll", FileRole::Asset), (Root::Plain, "Other.dll", FileRole::Plain), (Root::Vise, "plugins/hook.dll.txt", FileRole::Asset)]);
+            assert_eq!(now[3..], [(Root::Vise, "plugins/Hook.dll", FileRole::Asset)][..usize::from(for_a_plugin)]);
+        }
+    }
+
+    /// Only of packs that are on, and never a file of the player's.
+    #[test]
+    fn what_packs_brought_along_is_read_from_their_lists() {
+        let t = Temp::new("along");
+        let mods = t.0.join("mods");
+        assert!(brought_along(&mods).is_empty());
+        let list = |state: &str| format!("v1\nname=Look\nstate={state}\nneeds_vise=0\nskipped_batch=0\nfile=plain|Menu.asi|plain\nfile=plain|Hook.dll|asset\nfile=plain|data/Deep.dll|asset\nfile=plain|look.ini|asset\nfile=vise|plugins/Hook2.dll|asset\n");
+        t.put("mods/.packs/Look.pack", list("on").as_bytes());
+        assert_eq!(brought_along(&mods), HashSet::from(["hook.dll".to_owned()]));
+        t.put("mods/.packs/Look.pack", list("off").as_bytes());
+        assert!(brought_along(&mods).is_empty());
+        // Without the switch a pack is laid in as ever.
+        let zip = t.put("downloads/ML.zip", &zip_writer::write(&[("Menu.asi".into(), sample_dll()), ("DirectML.dll".into(), sample_dll())], (0, 0)).unwrap());
+        add_zip(&zip, Some(&mods), None, None).unwrap();
+        assert!(t.has("mods/DirectML.dll") && t.has("mods/Menu.asi") && brought_along(&mods).is_empty());
+    }
+
+    /// A file is written as `<its name>.new` first: one of the player's that is called so is neither written over nor taken away.
+    #[test]
+    fn a_new_file_of_the_players_stays() {
+        let t = Temp::new("new-files");
+        let vise = t.0.join("VISE");
+        let mine = t.put("VISE/mods/common/b.meta.new", b"mine");
+        let zip = zip_writer::write(&[("mods/common/a.meta".into(), b"a".to_vec()), ("mods/common/b.meta".into(), b"b".to_vec())], (0, 0)).unwrap();
+        let zip = t.put("downloads/Cars.zip", &zip);
+        assert!(matches!(add_zip(&zip, None, Some(&vise), None), Err(Why::Taken)));
+        assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+        assert!(!t.has("VISE/mods/common/a.meta") && !t.has("VISE/.packs/Cars.staging") && list(None, Some(&vise)).0.is_empty());
     }
 
     /// An install broke off, and the player unpacked the pack by hand afterwards: what is theirs stays. Without VISE's folder the list waits.

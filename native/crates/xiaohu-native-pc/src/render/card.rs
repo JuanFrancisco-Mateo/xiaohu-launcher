@@ -4,7 +4,7 @@
 //! before anything is made: a card that is not enough is named together with all it lacks.
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -242,6 +242,18 @@ pub(super) fn look() {
     );
     let free = raw.map(|[used, room]| super::limit::of(super::guard::given(room)).saturating_sub(used));
     IS_SHORT.store(free.is_some_and(|free| super::guard::is_short(free, SHORT, short())), Relaxed);
+    if super::rays::still_ones_traced() {
+        let kept = super::handles::files().map_or(0, |files| files.kept_for_later());
+        ROOM.store(free.map_or(0, |free| free.saturating_add(kept)), Relaxed);
+    }
+}
+
+/// What was free of what Windows gives us as the last frame ended, with the textures that are only kept for the next one who might want them. (Looked at only
+/// while somebody goes by it.)
+static ROOM: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn room() -> u64 {
+    ROOM.load(Relaxed)
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
@@ -680,10 +692,13 @@ pub(super) fn make() -> Result<(), String> {
         };
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}", said.DedicatedVideoMemory >> 20);
         super::arch::card_is(&device);
+        // (Before the two that ask it: the next line, and the one for NVIDIA's cards.)
+        super::faster_rays::drawn_with(said.VendorId, super::light::wanted() && can.rays >= D3D12_RAYTRACING_TIER_1_1.0);
         renewed::drawn_with(said.VendorId, &name, driver, crate::panels::on_wine());
         let _ = NUMBERS.set([said.VendorId, said.DeviceId]);
         let _ = RX_9000.set(is_rx_9000(said.VendorId, said.DeviceId));
         super::nvidia::drawn_with(said.VendorId, crate::panels::on_wine());
+        super::faster_rays::say(renewed::sun_is_fast());
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }

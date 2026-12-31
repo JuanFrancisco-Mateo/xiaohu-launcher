@@ -97,13 +97,30 @@ pub(super) fn raw(game: &Path, folder: &Path, build: &str) -> Result<()> {
 const MORE: [Step; 1] =
     [Step { file: "render.more.pack", tag: b"XNATIVE2", version: STEPS[0].version, nvidia: STEPS[0].nvidia, label: "native.step.programs", room: 64 << 20, make: Some(super::programs::make_more) }];
 
-/// Whether it is still to be made. `new`: there are programs since that are not in it.
+/// Whether it is still to be made. `new`: there are programs since that are not in it. The one there is serves until then, if it is of this game, card and
+/// converter: whatever keeps the new one from being made takes nothing from it.
 pub(super) fn wants_more(folder: &Path, build: &str, new: bool) -> bool {
-    if new {
-        // (With an old note the old one would count as whole.)
-        let _ = std::fs::remove_file(folder.join(MORE[0].file));
+    let step = &MORE[0];
+    let ours = format!("{build} {} ", step.version(build));
+    let (word, of, times) = so_often(step, folder, build);
+    // (One without its note is there to be made again. Then the word beside it says what it is of; one of which nothing says that is of who knows what.)
+    let is_ours = std::fs::read_to_string(step.note(folder)).map_or(times.is_some(), |note| note.starts_with(&ours));
+    let by_hand = folder.join(format!("{}.by-hand", step.file)).exists();
+    if !is_ours && !by_hand || step.damaged(folder).exists() || new && by_hand {
+        for old in [folder.join(step.file), step.damaged(folder)] {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    // (With its note the old one would count as whole. How often others could not be made says nothing of these. Where not even the word can be written the old one stays as it is.)
+    if new && super::put(&word, format!("{of} 0").as_bytes()).is_ok() {
+        let _ = std::fs::remove_file(step.note(folder));
     }
     super::programs::has_others(folder) && !missing(folder, build, &MORE).is_empty()
+}
+
+/// Whether the disk has room for it. Without, it is no fault of the programs, and the next start tries again.
+pub(super) fn room_for_more(folder: &Path, build: &str) -> Result<()> {
+    can(folder, build, &[&MORE[0]])
 }
 
 /// Makes it.
@@ -111,10 +128,46 @@ pub(super) fn more(game: &Path, folder: &Path, build: &str) -> Result<()> {
     all(game, folder, build, &MORE)
 }
 
-/// It cannot be made: one with nothing in it stands there, so that not every start tries again.
+/// So many later starts make a small pack once more that some programs were left out of because the process crashed at them: that may have been chance.
+const ONCE_MORE: u32 = 3;
+
+/// The word of that beside the file: where it is, what it was made for, and how often it was to be made once more.
+fn so_often(step: &Step, folder: &Path, build: &str) -> (PathBuf, String, Option<u32>) {
+    let (word, of) = (folder.join(format!("{}.again", step.file)), format!("{build} {}", step.version(build)));
+    let times = std::fs::read_to_string(&word).ok().and_then(|said| said.strip_prefix(of.as_str())?.trim().parse::<u32>().ok());
+    (word, of, times)
+}
+
+/// The small pack `file` was made now, `without` some for a crash or with all. Without its note it serves as it is, and the next start makes it again.
+pub(super) fn once_more(folder: &Path, build: &str, file: &str, without: bool) {
+    let Some(step) = RAW.iter().chain(&MORE).find(|step| step.file == file) else { return };
+    let (word, of, times) = so_often(step, folder, build);
+    let times = times.unwrap_or(0);
+    if !without {
+        let _ = std::fs::remove_file(word);
+    } else if times < ONCE_MORE && super::put(&word, format!("{of} {}", times + 1).as_bytes()).is_ok() {
+        // (Only where the number could be written: else this would have no end.)
+        let _ = std::fs::remove_file(step.note(folder));
+    }
+}
+
+/// It could not be made. That may have been chance, or want of memory, so [`ONCE_MORE`] later starts try again. Then the one there is counts, or one with
+/// nothing in it, so that not every start tries for ever.
 pub(super) fn no_more(folder: &Path, build: &str) {
-    let nothing = [&MORE[0].tag[..], &[0; 8]].concat();
-    let _ = super::put(&folder.join(MORE[0].file), &nothing).and_then(|()| super::put(&MORE[0].note(folder), MORE[0].from(build, nothing.len() as u64).as_bytes()));
+    let step = &MORE[0];
+    let (word, of, times) = so_often(step, folder, build);
+    let times = times.unwrap_or(0);
+    if times < ONCE_MORE && super::put(&word, format!("{of} {}", times + 1).as_bytes()).is_ok() {
+        // (Its note may be there already, where the file did not get its name.)
+        let _ = std::fs::remove_file(step.note(folder));
+        return;
+    }
+    if let Some(bytes) = step.whole(&folder.join(step.file)) {
+        let _ = super::put(&step.note(folder), step.from(build, bytes).as_bytes());
+        return;
+    }
+    let nothing = [&step.tag[..], &[0; 8]].concat();
+    let _ = super::put(&folder.join(step.file), &nothing).and_then(|()| super::put(&step.note(folder), step.from(build, nothing.len() as u64).as_bytes()));
 }
 
 /// The list of the engine's pipelines, which the program can do without.
@@ -405,12 +458,57 @@ mod tests {
         let wants = |program: &[u8; 4]| std::fs::write(&wanted, [&b"VICPSHD1"[..], &4u32.to_le_bytes(), program].concat()).unwrap();
         wants(b"some");
         assert!(super::super::programs::gather(&folder, &wanted).unwrap() == 1 && wants_more(&folder, GAME, true));
-        // It could not be made: nobody tries again until there is another program, game or version.
-        no_more(&folder, GAME);
-        assert!(!wants_more(&folder, GAME, false) && wants_more(&folder, OTHER, false));
+        // It could not be made: a few later starts try again, and then nobody until there is another program, game or version.
+        let fails = || {
+            no_more(&folder, GAME);
+            wants_more(&folder, GAME, false)
+        };
+        assert_eq!([fails(), fails(), fails(), fails()], [true, true, true, false]);
+        assert!(wants_more(&folder, OTHER, false));
+        // One that was made serves on while another program cannot be, and counts in the end. One of another game does neither.
+        let file = folder.join(MORE[0].file);
+        let is_made = || {
+            std::fs::write(&file, b"XNATIVE2good").unwrap();
+            std::fs::write(MORE[0].note(&folder), MORE[0].from(GAME, 12)).unwrap();
+        };
+        is_made();
         wants(b"more");
-        assert!(super::super::programs::gather(&folder, &wanted).unwrap() == 1 && wants_more(&folder, GAME, true));
+        assert!(super::super::programs::gather(&folder, &wanted).unwrap() == 1 && wants_more(&folder, GAME, true) && file.is_file());
+        assert_eq!([fails(), fails(), fails(), fails()], [true, true, true, false]);
+        assert_eq!(std::fs::read(&file).unwrap(), b"XNATIVE2good");
+        is_made();
+        assert!(wants_more(&folder, OTHER, false) && !file.exists());
+        // Nor does one that was to be made again when the game, the card or the converter became another: it has no note then.
+        is_made();
+        assert!(wants_more(&folder, GAME, true) && file.is_file() && !MORE[0].note(&folder).exists());
+        assert!(wants_more(&folder, GAME, false) && file.is_file(), "the same game's stays");
+        assert!(wants_more(&folder, OTHER, false) && !file.exists());
         assert_eq!((MORE[0].version, MORE[0].nvidia), (STEPS[0].version, STEPS[0].nvidia));
+    }
+
+    /// Programs were left out for a crash, which may have been chance: a few later starts try again, not every one for ever.
+    #[test]
+    fn a_small_pack_without_some_is_made_once_more_a_few_times() {
+        let at = Scratch::new("once-more");
+        let (folder, file) = (at.0.join("native"), MORE[0].file);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("render.more.bin"), b"VICPSHD1").unwrap();
+        let made = |without: bool| {
+            std::fs::write(folder.join(file), b"XNATIVE2").unwrap();
+            std::fs::write(MORE[0].note(&folder), MORE[0].from(GAME, 8)).unwrap();
+            once_more(&folder, GAME, file, without);
+            wants_more(&folder, GAME, false)
+        };
+        assert!(!made(false));
+        assert_eq!([made(true), made(true), made(true), made(true)], [true, true, true, false]);
+        // With all of them it is whole, and a later one begins to count anew.
+        assert!(!made(false) && made(true));
+        // It cannot be made now: the one before stays, and counts when there is no start left to try.
+        let tries = (0..9).take_while(|_| {
+            no_more(&folder, GAME);
+            wants_more(&folder, GAME, false)
+        });
+        assert_eq!((tries.count(), std::fs::read(folder.join(file)).unwrap()), (2, b"XNATIVE2".to_vec()));
     }
 
     /// The PC goes off between the making and the name: the next start has only to give it that. At every place in between.

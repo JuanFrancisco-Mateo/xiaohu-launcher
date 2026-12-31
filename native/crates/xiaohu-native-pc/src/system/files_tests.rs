@@ -221,6 +221,9 @@ fn a_path_goes_to_its_drive() {
     assert_eq!(real(r"G:\one\two"), r"C:\a game\one\two");
     assert_eq!(real("G://settings/"), r"C:\a game\settings\");
     assert_eq!(real("xg:/xbs_splash.png"), r"C:\a game\xbs_splash.png");
+    assert_eq!(real("XG:/Data/Levels/A.RPF"), r"C:\a game\Data\Levels\A.RPF");
+    assert_eq!(real("/??/XG:/Data/A.RPF"), r"C:\a game\Data\A.RPF");
+    assert_eq!(real(r"\??\xg:\data\a.rpf"), r"C:\a game\data\a.rpf");
     assert_eq!(real("g:"), r"C:\a game\");
     assert_eq!(real("/??/T:"), r"D:\while\");
     assert_eq!(real(r"\??\t:\x.tmp"), r"D:\while\x.tmp");

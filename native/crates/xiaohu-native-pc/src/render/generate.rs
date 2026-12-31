@@ -373,6 +373,21 @@ pub(crate) fn is_resting_for_memory() -> bool {
     is_asked() && super::guard::stands_aside()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What [`lacks_memory`] says on this thread (tests).
+    pub(super) static TEST_LACKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether it is asked for and makes none now for want of memory: the card is full, or there was none for its pictures.
+pub(super) fn lacks_memory() -> bool {
+    #[cfg(test)]
+    if TEST_LACKS.get() {
+        return true;
+    }
+    is_resting_for_memory() || is_asked() && waits_for_memory()
+}
+
 /// What it does now, for the menu.
 pub(crate) fn status() -> String {
     if is_resting_for_memory() || is_asked() && waits_for_memory() {
@@ -439,6 +454,7 @@ fn told((asked, who, wanted): &(u32, Generator, Result<u32, String>), refused: b
 /// How many the player asks for, who is to make them, and how many are made to each frame, or why none.
 pub(super) fn stands() -> (u32, Generator, Result<u32, String>) {
     match stands_with_room() {
+        (count, who, Ok(1..)) if super::present_hook::stays_out() => (count, who, Err(super::present_hook::WHY_OUT.into())),
         (count, who, Ok(1..)) if super::guard::stands_aside() => (count, who, Err(super::guard::WHY.into())),
         stands => stands,
     }
@@ -501,7 +517,8 @@ pub(crate) fn by() -> Option<&'static str> {
 pub(crate) fn times_to_be() -> u32 {
     let (asked, number, answers) = (ASKED.load(Relaxed), WHO.load(Relaxed), answers());
     // (This is asked for the first time before the engine has asked for an upscaler.)
-    if asked == 0 || super::upscaler::will_be_own() {
+    // (Nor are there any in this run where a mod keeps the window's queue: half the screen's rate was the limit then, with nothing in between.)
+    if asked == 0 || super::upscaler::will_be_own() || super::present_hook::stays_out() {
         return 1;
     }
     let live = super::streamline::live();
@@ -517,7 +534,7 @@ pub(crate) fn times_to_be() -> u32 {
 /// Who is planned to generate frames, how many to each engine frame (`1` = 2x), and whether Streamline owns the swap chain.
 pub(super) fn planned() -> Option<(Generator, u32, bool)> {
     let (asked, number, answers) = (ASKED.load(Relaxed), WHO.load(Relaxed), answers());
-    if asked == 0 || super::upscaler::will_be_own() {
+    if asked == 0 || super::upscaler::will_be_own() || super::present_hook::stays_out() {
         return None;
     }
     let sl = super::streamline::live() || super::streamline::has_reflex();

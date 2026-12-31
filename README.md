@@ -72,7 +72,7 @@ Every action in the GUI also works directly from the `.cmd` entrypoints:
 | Script | What It Does |
 | --- | --- |
 | **`Xiaohu-Launcher.cmd`** | Opens the **Xiaohu Launcher** GUI (`Xiaohu-Launcher.cmd selftest` runs headless verification). |
-| **`PLAY_FRAMEGEN.cmd`** | Interactive console launcher (`1`..`8`, `8` = 16 GB RAM profile, default `3` Recommended, `check`, `preload`, `report`). |
+| **`PLAY_FRAMEGEN.cmd`** | Interactive console launcher (`1`..`8`, `8` or `16` = 16 GB RAM profile, default `3` Recommended, `check`, `preload`, `report`). |
 | **`PLAY_16GB.cmd`** | 16 GB RAM profile (Series S, frame generation off, lower `--stream-budget` / worker caps; ignores stale `VICTORY_MENU_FRAMEGEN`). |
 | **`PLAY-FASTER.cmd`** | Experimental: opens the launcher with switches for faster and more even frames with frame generation 2x. Measured on one RTX 4070 only; the controls answer about 3 ms later. For that start only: it saves nothing, and what you have set yourself stays (`PLAY-FASTER.cmd check` only says what it would set). |
 | **`Get-NVIDIA-DLSS.cmd`** | Fetches NVIDIA Streamline + DLSS / DLSS-G DLLs (~70 MB) directly from NVIDIA's GitHub into `nvidia-sdk\Streamline\bin\x64`. |
@@ -159,9 +159,10 @@ offline, and if something breaks, switch mods off first and try again.
   (`XIAOHU_NO_MODS=1` in `victory-settings.txt`). **Remove** moves the file into
   `mods\removed-<date>\` rather than deleting it.
 - **Native engine:** It has a mods folder of its own and leaves mods off until you
-  switch them on in the game, under **F1 > Mods**
-  ([Mods in Native](native/docs/MODS.md)). **Load mods** switched off in the
-  launcher counts there too.
+  switch them on. While Native is chosen the **Mods** tab shows that folder, has a
+  **Load mods** of its own and offers to copy the mods of Classic that fit; in the
+  game it is **F1 > Mods** ([Mods in Native](native/docs/MODS.md)). Classic's
+  **Load mods** switched off counts for Native too.
 
 ---
 

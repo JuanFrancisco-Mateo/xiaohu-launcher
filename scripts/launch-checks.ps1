@@ -2609,11 +2609,26 @@ function ConvertFrom-MicrocodeBytes($Bytes) {
 # Intel's desktop processors of the 13th and 14th generation (Family 6 Model 183 Stepping 1; not those of laptops, HX)
 # need microcode 0x12B or newer against crashes and wear from too high a voltage. '' when all is well or not known.
 $intelMicrocodeMin = 0x12B
+function Test-IntelWearingProcessor([string]$Name, [string]$Identifier) {
+    return [bool]($Identifier -match 'Family 6 Model 183 Stepping 1\b' -and $Name -match '(?i)\bi[579]-1[34]\d{3}(KF|KS|K|F)?(?![A-Z0-9])')
+}
 function Get-IntelMicrocodeAdvice([string]$Name, [string]$Identifier, [int64]$Microcode) {
     if ($Microcode -le 0 -or $Microcode -ge $intelMicrocodeMin) { return '' }
-    if ($Identifier -notmatch 'Family 6 Model 183 Stepping 1\b') { return '' }
-    if ($Name -notmatch '(?i)\bi[579]-1[34]\d{3}(KF|KS|K|F)?(?![A-Z0-9])') { return '' }
+    if (-not (Test-IntelWearingProcessor $Name $Identifier)) { return '' }
     return ("Processor: this Intel processor of the 13th or 14th generation runs old microcode (0x{0:X}). Without Intel's fix (0x{1:X} or newer) such processors can crash games, most of all while shaders are prepared, and can wear out. Install the newest BIOS from the maker of your mainboard or PC." -f $Microcode, $intelMicrocodeMin)
+}
+
+# This PC's processor as Windows has it: Name, Identifier, Microcode (0: not readable). Never throws.
+function Read-ProcessorIdentity {
+    $o = @{ Name = ''; Identifier = ''; Microcode = [int64]0 }
+    try {
+        $cpuKey = 'HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0'
+        $ask = { param($n) [Microsoft.Win32.Registry]::GetValue($cpuKey, $n, $null) }
+        $o.Name = "$(& $ask 'ProcessorNameString')".Trim()
+        $o.Identifier = "$(& $ask 'Identifier')"
+        $o.Microcode = ConvertFrom-MicrocodeBytes (& $ask 'Update Revision')
+    } catch { }
+    return $o
 }
 
 # Windows 11's Smart App Control: $true when it is on (it refuses programs without a signature Windows knows), $false when
@@ -2696,9 +2711,8 @@ function Get-LaunchReadings([string]$GameDir, [string]$CacheDir) {
     $r.Hags = Get-HagsState
     try { $r.MemoryChannel = Get-MemoryChannelAdvice @(Get-CimInstance Win32_PhysicalMemory -OperationTimeoutSec 3 -ErrorAction Stop) } catch { }
     try {
-        $cpuKey = 'HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0'
-        $ask = { param($n) [Microsoft.Win32.Registry]::GetValue($cpuKey, $n, $null) }
-        $r.Microcode = Get-IntelMicrocodeAdvice "$(& $ask 'ProcessorNameString')" "$(& $ask 'Identifier')" (ConvertFrom-MicrocodeBytes (& $ask 'Update Revision'))
+        $cpu = Read-ProcessorIdentity
+        $r.Microcode = Get-IntelMicrocodeAdvice $cpu.Name $cpu.Identifier $cpu.Microcode
     }
     catch { }
     $r.SmartAppControl = Test-SmartAppControl
@@ -5148,7 +5162,15 @@ public static class XiaohuDriveProbe {
                 }
                 uint count = (uint)Marshal.ReadInt32(extPtr, 0);
                 if (count == 0) return "not_ssd:no physical disk extents";
-                if (count > 1) return "not_ssd:spanned volume";
+                // One that turns among them makes the whole volume turn (Windows does not say it of the volume itself).
+                if (count > 1) {
+                    for (int i = 0; i < count && i < 16; i++) {
+                        using (var one = CreateFileW(@"\\.\PhysicalDrive" + (uint)Marshal.ReadInt32(extPtr, 8 + i * 24), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero)) {
+                            if (!one.IsInvalid && QuerySeekPenalty(one) == true) return "not_ssd:hard disk (seek penalty)";
+                        }
+                    }
+                    return "not_ssd:spanned volume";
+                }
                 diskNum = (uint)Marshal.ReadInt32(extPtr, 8);
             } finally {
                 Marshal.FreeHGlobal(extPtr);
@@ -5161,10 +5183,11 @@ public static class XiaohuDriveProbe {
                 bool isUsb;
                 bool? rem;
                 QueryDeviceProps(qh, out isUsb, out rem);
+                // (Before the question for USB: an outside hard disk is a hard disk first.)
+                if (seekPenalty == true) return "not_ssd:hard disk (seek penalty)";
                 if (isUsb) return "not_ssd:USB drive";
                 if (rem == true) return "not_ssd:removable media";
                 if (!seekPenalty.HasValue) return "not_ssd:unknown seek penalty";
-                if (seekPenalty.Value) return "not_ssd:hard disk (seek penalty)";
                 return "ssd:SSD";
             }
         }

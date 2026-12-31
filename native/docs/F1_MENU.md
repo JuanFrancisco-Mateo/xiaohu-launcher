@@ -39,10 +39,10 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Presets | menu `picture_preset` | nat-menu; "Like a PS5 Pro" also raises `global_illumination_quality` and `reflection_quality` to high where it turns rays on, and `bvh_quality` to ultra on the cards that draw the most (`picture.rs`); another preset takes these back |
-| 60 fps | menu `fps60` | next start (`base/begin.rs`; by the card and the picture, on every RTX: `base/sixty.rs`; `XIAOHU_NATIVE_FPS60_CLEVER=0`: not) |
+| 60 fps | menu `fps60` | next start (`base/begin.rs`; by the card and the picture, on every RTX and as a beta on a Radeon RX 6000, 7000 and 9000: `base/sixty.rs`; `XIAOHU_NATIVE_FPS60_CLEVER=0`: not) |
 | Simpler far things | menu `optimised` | next start |
 | Our own lead (Reflex) | menu `reflex_own_lead` | next start |
-| Light beside drawing (second queue) | menu `second_queue` | next start |
+| Light beside drawing (second queue) | menu `second_queue` | next start; a beta, off by itself: `XIAOHU_NATIVE_SECOND_QUEUE`, and beside it `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON`, off by itself as well; after a run with it that was cut short it goes off until it is turned on again |
 
 ### Output
 
@@ -62,6 +62,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Render scale (title's) | `scaling_mode` | works, from the next start (`scale.rs`); only under the game's own upscaler. Not chosen, the game draws two thirds of the output, and the row says so: every pixel is "1/1" chosen by hand |
 | Frame rate cap | `frame_rate` | works |
 | NVIDIA Reflex | `reflex` | works |
+| Shorter shader waits (beta) | menu `shorter_waits` | next start (`XIAOHU_NATIVE_PC_RENDER_RELATIVES`, `render/relative.rs`); off by itself. Not for a Radeon: the row is dim there and says so, and what the file has of it does nothing |
 | NVIDIA Frame Warp | `frame_warp` | nat-hud |
 | Frame Warp reach | `frame_warp_reach` | nat-hud |
 | GPU | menu `adapter` | works, from the next start |
@@ -84,6 +85,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Temporal anti-aliasing | `taa` | works |
 | Draw distance | `draw_distance` | works |
 | Car detail distance | `car_detail_distance` | works (`engine/car_detail.rs`) |
+| More detail far away (beta) | menu `far_detail` | next start (`XIAOHU_NATIVE_FAR_DETAIL`, `engine/far_detail.rs`, which names the parts; `docs/PC_SYSTEM.md` has their switches); off by itself, and after a run with it that was cut short off until it is turned on again. It costs some of the card, nobody has measured how much. On a card with less than 7 GiB, beside "60 fps" or "Simpler far things", or with "Draw distance" or "Object detail distance" above 100 %, only the softer changes |
 
 ### World
 
@@ -98,6 +100,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | --- | --- | --- |
 | Ray tracing | menu `ray_tracing` | works |
 | More fps with ray tracing (beta) | menu `rt_faster` | next start (`XIAOHU_NATIVE_RT_FASTER`, `engine/parts.rs`); off by itself |
+| Faster ray tracing on NVIDIA (beta) | menu `faster_rays` | next start (`XIAOHU_NATIVE_FASTER_RAYS`, `render/faster_rays.rs`, which names the five switches; what one of them says itself goes first, so "More fps with ray tracing" chosen Off stays off); off by itself. For NVIDIA's cards alone: with another the row is dim and says so. Nothing without ray tracing |
 | Ray Reconstruction (DLSS) | menu `ray_reconstruction` | works; says what it does now, or why nothing |
 | Ray Reconstruction preset | menu `rr_preset` | works |
 | Raw reflections (Beer RR) | menu `rr_raw` | works, from the next start, with Ray Reconstruction on; says what becomes of it now. The start before it, or a start that finds it missing (`render/rr/made.rs`), makes `render.raw.pack` (the raw forms of the programs behind the reflections and the light), beside `render.pack`, which stays as it is |
@@ -286,6 +289,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | --- | --- | --- |
 | Texture quality | `texture_detail` | works |
 | Sharper textures | `sharper_textures` | works; not in Classic |
+| Sharper while driving fast (beta) | menu `sharp_at_speed` | next start (`XIAOHU_NATIVE_SHARP_AT_SPEED`, `engine/at_speed.rs`, `world_fade.rs`, `mends/tree_fade.rs`); off by itself. On a card with less than 7 GiB the textures stay nearly as the game has them; nothing for speed while "Sharper textures" is on |
 | Texture pass budget | menu `texture_pass_budget` | nothing to change: there is no pass over the textures once a frame; a thread of their own brings them |
 
 ### PC memory (RAM)
@@ -585,6 +589,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | PRECOMPILE WORKERS | menu `preload_workers` | works, from the next start |
+| Load more shaders at the start (beta) | menu `more_shaders` | next start (`XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE`, `render/programs.rs`); off by itself. It rests on a PC with 16 GB of memory or less. For NVIDIA's cards alone: with another the row is dim and does nothing |
 
 ## Advanced (for tests)
 

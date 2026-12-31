@@ -2,8 +2,8 @@ mod asleep;
 mod unwatched;
 
 use super::{
-    FIGHT_UNSEEN, Item, List, Manager, PED, TITLE as RATES, distance_squared, fighting, items,
-    player, rate_of, read, same, step,
+    ASLEEP, FIGHT_UNSEEN, Item, List, Manager, PED, PEOPLE, TITLE as RATES, count, distance_squared,
+    fighting, gentle, items, player, rate_of, read, same, step, whole,
 };
 use crate::engine::fast_sim::{Call, Plan};
 use std::sync::OnceLock;
@@ -13,7 +13,7 @@ const VIEWS: u8 = 0xf;
 const DUE: u8 = 0x8;
 const FORCED: u8 = 0x50;
 
-const HIDDEN: u32 = 8;
+const HIDDEN: u32 = 24;
 const RETURNED: u32 = 4;
 const SLOTS: usize = 2048;
 
@@ -50,7 +50,9 @@ unsafe fn settle(title: &Title, manager: *mut Manager, items: &[Item]) {
         let player = player(rates);
         let frame: u32 = title.global(FRAME);
         let step = step().max(title.global::<f32>(STEP).clamp(0.002, 0.1));
-        let sleeping = asleep::begin(manager, frame) && !player.is_null();
+        let whole = whole::now();
+        let sleeping = !whole && asleep::begin(manager, frame) && !player.is_null();
+        let [mut people, mut at_rest] = [0; 2];
         for item in items {
             let entity = item.entity;
             if entity.is_null() || read::<u8>(entity, 0x30) != PED {
@@ -58,6 +60,23 @@ unsafe fn settle(title: &Title, manager: *mut Manager, items: &[Item]) {
             }
             let id: u32 = read(entity, 0x9c);
             let slot = id as usize % SLOTS;
+            people += 1;
+            if whole {
+                // Whoever slept or waited is up at once, and counts as just seen when the frames behind it are held back again.
+                SEEN[slot].store(u64::from(id) << 32 | u64::from(frame), Ordering::Relaxed);
+                AGAIN[slot].store(0, Ordering::Relaxed);
+                let slept = asleep::wakes(id);
+                let director = (title.director)(id);
+                let rate = if director.is_null() { std::ptr::null_mut() } else { rate_of(rates, director) };
+                if !rate.is_null()
+                    && read::<u8>(rate, 0x119) & FORCED == 0
+                    && read::<u8>(rate, 0x116) != 0
+                    && (slept || read::<u8>(rate, 0x11a) & DUE != 0)
+                {
+                    rate.add(0x116).write(0);
+                }
+                continue;
+            }
             let last = last_seen(id);
             let seen = item.seen & VIEWS != 0;
             if seen || last.is_none() {
@@ -87,20 +106,34 @@ unsafe fn settle(title: &Title, manager: *mut Manager, items: &[Item]) {
             if resting {
                 let fights = fighting(rates, entity) == Some(true);
                 if entity != player
-                    && let Some(seconds) = asleep::rest(distance_squared(entity, player), fights)
+                    && let Some(seconds) = asleep::rest(distance_squared(entity, player), fights, gentle())
                 {
                     asleep::keep(rate, id, frame, seconds, step);
+                    at_rest += 1;
+                } else if asleep::wakes(id) && read::<u8>(rate, 0x116) != 0 {
+                    rate.add(0x116).write(0);
                 }
             } else if read::<u8>(rate, 0x116) != 0 && read::<u8>(rate, 0x11a) & DUE != 0 {
+                asleep::wakes(id);
                 rate.add(0x116).write(0);
             }
         }
+        count(PEOPLE, people);
+        count(ASLEEP, at_rest);
     }
+}
+
+/// Gives the title's own slowest rate back before `levels` runs on a whole frame.
+pub(super) unsafe fn restore(manager: *mut Manager) {
+    unsafe { asleep::restore(manager) };
 }
 
 unsafe extern "win64" fn share(manager: *mut Manager, list: *const List) {
     let title = TITLE.get().unwrap();
     unsafe {
+        if whole::now() {
+            asleep::restore(manager);
+        }
         (title.share)(manager, list);
         settle(title, manager, items(list));
     }

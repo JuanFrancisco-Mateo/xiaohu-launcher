@@ -43,6 +43,20 @@ Say ($null -eq (ConvertFrom-TexturesAheadLine '2026-12-30 INFO plain log line'))
 Say ($null -eq (ConvertFrom-TexturesAheadLine '   ')) 'blank lines are ignored'
 $mState = ConvertFrom-TexturesAheadLine '{"ahead":"state","state":"part","bytes":8589934592,"pieces":56123,"planned":21474836480,"free":301234567890,"needs":12884901888,"fits":true,"drive":"ssd","folder":"C:\\cache\\textures-ahead","extra_future_field":42}'
 Say ($mState.Ahead -eq 'state' -and $mState.State -eq 'part' -and $mState.Pieces -eq 56123 -and $mState.Fits -and $mState.Drive -eq 'ssd' -and $mState.Folder -eq 'C:\cache\textures-ahead') 'state line parsed with unknown field ignored'
+# After an update of the game: state, changed, bytes, good, needs (GB) -> the line, or none
+$updWrong = @(foreach ($uc in @(
+            @('part', 'true', 30, 28, 2, 'After an update of the game 28.0 of 30.0 GB are still good. Renew makes only what is missing (2.0 GB)./93'),
+            @('old', 'true', 30, 12, 30, 'After an update of the game only 12.0 of 30.0 GB are still good. That is too little to go on with, so Renew makes all of it anew./40'),
+            @('ready', 'true', 30, 30, 0, ''),          # all that is wanted is there all the same
+            @('part', 'false', 30, 0, 2, ''),           # no update: as ever
+            @('none', 'true', 0, 0, 30, ''),
+            @('part', '', 30, 0, 2, ''))) {             # a program that does not say it yet
+        $extra = if ($uc[1]) { ",`"changed`":$($uc[1]),`"good`":$([int64]$uc[3] * 1GB)" } else { '' }
+        $got = Get-TexturesAheadUpdate (ConvertFrom-TexturesAheadLine "{`"ahead`":`"state`",`"state`":`"$($uc[0])`",`"bytes`":$([int64]$uc[2] * 1GB),`"needs`":$([int64]$uc[4] * 1GB)$extra}") 'en'
+        $say = if ($got) { "$($got.Text)/$($got.Percent)" } else { '' }
+        if ($say -cne $uc[5]) { "$($uc[0..4] -join ',') gave $say" }
+    })
+Say (-not $updWrong.Count) "after an update of the game the card says how much is still good$(if ($updWrong.Count) { ": $($updWrong -join '; ')" })"
 $mLook = ConvertFrom-TexturesAheadLine '{"ahead":"looking","done":23,"of":46}'
 Say ($mLook.Ahead -eq 'looking' -and $mLook.Percent -eq 50) 'looking line parsed (50%)'
 $mStep = ConvertFrom-TexturesAheadLine '{"ahead":"step","bytes":10737418240,"planned":21474836480,"pieces":70000,"pace":612000000,"seconds":22,"free":293111111111}'
@@ -431,6 +445,27 @@ Say ($dkUnk.Offered -and $dkUnk.FitsAny -and $dkUnk.Mode -eq 'recommended' -and 
 $bUnk = Get-TexturesAheadSliderBounds -FreeBytes (500L * 1GB) -Drive 'unknown'
 $cUnk = Test-TexturesAheadCanStart -Mode 'recommended' -SizeGB 10 -GameDir 'D:\g' -ExePath 'D:\x.exe' -StateLine @{ Drive = 'unknown'; Free = (500L * 1GB); Bytes = 0; Planned = 0; Needs = 0; Fits = $true } -LocalInfo @{ Drive = 'ssd'; Free = (500L * 1GB); Bytes = 0 }
 Say ($bUnk.FitsAny -and $bUnk.MaxIndex -eq 26 -and $cUnk.Ok -and $cUnk.Drive -eq 'unknown') "drive='unknown' still allows the player to go on and never lets another drive's ssd override --state unknown"
+$locProbeDir = Join-Path ([IO.Path]::GetTempPath()) 'tx-local-drive-nonexistent'
+$locFree = { param($d) [int64]200 * 1GB }
+$locCases = @(
+    @(@{ IsSsd = $true;  Reason = 'SSD' },                       'ssd'),
+    @(@{ IsSsd = $false; Reason = 'hard disk (seek penalty)' },  'disk'),
+    @(@{ IsSsd = $false; Reason = 'USB drive' },                 'unknown'),
+    @(@{ IsSsd = $false; Reason = 'network drive' },             'disk'),
+    @(@{ IsSsd = $false; Reason = 'spanned volume' },            'unknown'),
+    @(@{ IsSsd = $false; Reason = 'no physical disk extents' },  'unknown'),
+    @(@{ IsSsd = $false; Reason = 'removable drive' },           'unknown'),
+    @(@{ IsSsd = $false; Reason = 'unknown seek penalty' },      'unknown')
+)
+$locWrong = @(foreach ($lc in $locCases) {
+    $got = (Get-TexturesAheadLocalInfo -Folder $locProbeDir -DriveFreeBytes $locFree -CacheSsd $lc[0]).Drive
+    if ($got -cne $lc[1]) { "$($lc[0].Reason)->$got" }
+})
+Say ($locWrong.Count -eq 0) "Get-TexturesAheadLocalInfo maps USB, dynamic/spanned, and Storage Spaces drives to unknown rather than HDD$(if ($locWrong.Count) { ": $($locWrong -join ', ')" })"
+$cSpan = Test-TexturesAheadCanStart -Mode 'recommended' -SizeGB 10 -GameDir 'D:\g' -ExePath 'D:\x.exe' -StateLine @{ Drive = 'unknown'; Free = (500L * 1GB); Bytes = 0; Planned = 0; Needs = 0; Fits = $true } -LocalInfo @{ Drive = 'disk'; Free = (500L * 1GB); Bytes = 0 }
+Say (-not $cSpan.Ok -and $cSpan.Why -eq 'hdd') 'a hard disk that only the launcher sees (several drives in one volume) stays refused when Native says unknown'
+$probeText = [IO.File]::ReadAllText((Join-Path $scripts 'launch-checks.ps1'))
+Say ($probeText.IndexOf('if (seekPenalty == true) return') -gt 0 -and $probeText.IndexOf('if (seekPenalty == true) return') -lt $probeText.IndexOf('if (isUsb) return')) 'an outside hard disk is asked whether it turns before it is called a USB drive'
 
 # 7. Regression tests (TX\13b): Test-WindowStart stand-in for Stop-TexturesAheadForGame,
 # and Start-NativeProgram isolates Test-TexturesAheadRunEnabled in its own try/catch so PLAY never fails over textures.
@@ -669,7 +704,7 @@ if ([IO.File]::Exists($guiPath)) {
     $showTxAst  = $guiAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-TexturesAhead' }, $true)
     $queryTxAst = $guiAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-TxStateQuery' }, $true)
     $saveTxAst  = $guiAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Save-TxChoice' }, $true)
-    Say ($showTxAst.Extent.Text -match 'Planned\s*-\s*\[int64\]\$st\.WorldBytes' -and $showTxAst.Extent.Text -match 'WorldNeeds\s*-gt\s*0[\s\S]{0,80}256MB[\s\S]{0,40}''start''') 'Show-TexturesAhead subtracts WorldBytes from Everything planned (K4 #1) and flips post-play button to Prepare (K4 #7)'
+    Say ($showTxAst.Extent.Text -match 'Planned\s*-\s*\[int64\]\$st\.WorldBytes' -and $showTxAst.Extent.Text -match 'WorldNeeds\s*-gt\s*0[\s\S]{0,80}256MB[\s\S]{0,120}Resolve-TexturesAheadPaused' -and (Resolve-TexturesAheadPaused 'part' '' 'continue' $true).ActionKind -eq 'start') 'Show-TexturesAhead subtracts WorldBytes from Everything planned (K4 #1) and flips post-play button to Prepare (K4 #7)'
     Say ($queryTxAst.Extent.Text -match 'if\s*\(\$WorldOn\)\s*\{\s*60000\s*\}\s*else\s*\{\s*10000\s*\}' -and $saveTxAst.Extent.Text -match 'Remove\(\$script:TexturesAheadWorldGbKey\)') 'state query uses 60 s with --world (K4 #3) and Save-TxChoice omits default world_gb without tick (K4 #4)'
     Say ($snpAst.Extent.Text -match 'TxStateLine\s*=\s*\$null;\s*\$script:TxStateMute\s*=\s*\$false' -and $showTxAst.Extent.Text -match 'worldActive\s*-and\s*\(Test-TxGameRunning\)') 'Start-NativeProgram clears cached state for world tick and card skips --world state query while playing (K4 #6)'
     # K4 points a, b, e: plan.txt world bytes drive Everything shrink, DarkCheckWrap is separate from DarkCheck, and PLAY kills $script:TxHold
@@ -677,11 +712,32 @@ if ([IO.File]::Exists($guiPath)) {
     Say ($guiSrcRaw -match 'x:Key="DarkCheck"[\s\S]{0,600}<StackPanel Orientation="Horizontal"' -and $guiSrcRaw -match 'x:Key="DarkCheckWrap"[\s\S]{0,600}<Grid VerticalAlignment="Center"' -and $guiSrcRaw -match 'x:Name="TxWorldChk"[^>]+DarkCheckWrap') 'DarkCheck stays untouched and TxWorldChk uses its own DarkCheckWrap style (K4 point b)'
     Say ($stopForGameAst.Extent.Text -match 'TxHold\[''Proc''\]\.Kill\(\)' -and $queryTxAst.Extent.Text -match '-Hold\s+\$Hold') 'PLAY kills any in-flight --state query via synchronized $Hold without waiting (K4 point e)'
     Say ($queryTxAst.Extent.Text -match '\$holdNow = if \(\$worldNow\) \{ \$script:TxHold \} else \{ \$null \}' -and $queryTxAst.Extent.Text -match '\$ctx\.Menu, \$holdNow\)' -and $queryTxAst.Extent.Text -match 'TxHold\[''Ended''\]\s*=\s*\$false;\s*return') 'PLAY ends only the question with the world, and the card asks again after the game (TX\16c2)'
+    Say ($queryTxAst.Extent.Text -match 'TxHold\[''Ended''\]\) \{ \$script:TxStateMute = \$false;' -and $snpAst.Extent.Text -match '''run''\) \{\s+#[^\n]*\n\s+Stop-TexturesAheadForGame') 'a question PLAY ended is asked again later, and none runs beside the start of the game'
     $tmpPlanDir = Join-Path ([IO.Path]::GetTempPath()) ('tx16c1-plan-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     try {
         [void][IO.Directory]::CreateDirectory($tmpPlanDir)
         [IO.File]::WriteAllText((Join-Path $tmpPlanDir 'plan.txt'), "choice 149250113536`nworld 53687091200`n")
         Say ((Get-TexturesAheadPlannedWorld $tmpPlanDir) -eq 53687091200L) 'Get-TexturesAheadPlannedWorld reads world bytes from plan.txt (K4 point a)'
+        # "Paused" and "Continue" only for who paused: the note, the state, what the button would say, only the world is missing -> paused, button
+        $pauseCases = @(
+            @("done 1", 'part', 'continue', $true, 'False/start'),     # finished textures, the world ticked since
+            @("done 1", 'part', 'continue', $false, 'False/start'),    # finished, a larger size taken since
+            @("done 1", 'ready', 'renew', $false, 'False/renew'),
+            @("done 1", 'ready', 'renew', $true, 'False/renew'),      # all was there, and the game asked for more of the world since
+            @("done 1", 'ready', 'done', $false, 'False/done'),
+            @("done 1", 'part', 'shrink', $false, 'False/shrink'),
+            @("done 0", 'part', 'continue', $true, 'True/continue'),   # stopped in the middle of the world
+            @("done 0", 'part', 'continue', $false, 'True/continue'),
+            @("", 'part', 'continue', $true, 'True/start'),            # no note: as before
+            @("", 'part', 'continue', $false, 'True/continue'),
+            @("", 'none', 'start', $false, 'False/start')
+        )
+        $pauseWrong = @(foreach ($pc in $pauseCases) {
+                [IO.File]::WriteAllText((Join-Path $tmpPlanDir 'plan.txt'), "pools x`nchoice 1`n$($pc[0])`n")
+                $pr = Resolve-TexturesAheadPaused $pc[1] (Get-TexturesAheadPlanWord $tmpPlanDir) $pc[2] $pc[3]
+                if ("$($pr.Paused)/$($pr.ActionKind)" -cne $pc[4]) { "$($pc -join ',') gave $($pr.Paused)/$($pr.ActionKind)" }
+            })
+        Say ($pauseWrong.Count -eq 0 -and (Get-TexturesAheadPlanWord 'C:\no such folder') -ceq '') "only who paused reads Paused and Continue$(if ($pauseWrong.Count) { ": $($pauseWrong -join '; ')" })"
         # What goes though there is no less in all: had (textures+world), used, mode, textures, world -> GB that go (TX\16c2)
         $swapCases = @(
             @('60', 0, 60, 'recommended', 35, 25, 25),          # textures for the world
@@ -841,6 +897,37 @@ try {
     $made = Add-WorldStarter -GameDir $wsGame -Folder (Join-Path $wsCache 'textures-ahead') -Starter $wsList -GameRunning $true
     Say (-not $made.Written -and $made.Why -eq 'game' -and -not [IO.Directory]::Exists($wsCache)) 'nothing is written while the game runs'
 
+    # The list beside the notes ($script:WorldStarterBeside): the player's own are never touched, a newer list takes the older one's place, and nothing is made twice.
+    Say ($script:WorldStarterBeside -is [bool]) "the release's line for the list beside the notes is a yes or a no ($script:WorldStarterBeside)"
+    $besideWas = $script:WorldStarterBeside
+    try {
+        Clear-Ws; $wsGiven = Join-Path $wsCache 'textures-ahead\archives\given-rpf.bin'; $wsStore = Join-Path $wsCache 'textures-ahead'
+        $script:WorldStarterBeside = $false
+        [void](Add-WorldStarter -GameDir $wsGame -Folder $wsStore -Starter $wsList)
+        $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($wsNotes))
+        $script:WorldStarterBeside = $true
+        $one = Add-WorldStarter -GameDir $wsGame -Folder $wsStore -Starter $wsList
+        $f = Read-WsNotes $wsGiven
+        Say ($one.Written -and $one.Things -eq 6 -and $f['numbers'] -eq 6 -and $f['levels.rpf'] -eq "5000/$($day.ToFileTimeUtc())/3" -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($wsNotes)) -ceq $before) 'who has notes gets the list beside them, and the notes stay to the byte'
+        $two = Add-WorldStarter -GameDir $wsGame -Folder $wsStore -Starter $wsList
+        New-WsArchive 'packs.rpf' 9000 ($day.AddDays(1)); $three = Add-WorldStarter -GameDir $wsGame -Folder $wsStore -Starter $wsList
+        $f = Read-WsNotes $wsGiven
+        Say (-not $two.Written -and $two.Why -eq 'same' -and $three.Written -and $f['packs.rpf'] -eq "9000/$($day.AddDays(1).ToFileTimeUtc())/1") 'it is made again only when an archive has changed'
+        $wsBlocks = @($wsBlocks[0..1]); $wsArchives = @($wsArchives[0..1]); $newer = Join-Path $wsDir 'newer.bin'; Write-WsList $newer
+        $four = Add-WorldStarter -GameDir $wsGame -Folder $wsStore -Starter $newer; $five = Add-WorldStarter -GameDir $wsGame -Folder $wsStore -Starter $newer
+        $f = Read-WsNotes $wsGiven
+        Say ($four.Written -and $four.Archives -eq 2 -and -not $f['packs.rpf'] -and $five.Why -eq 'same') 'a newer list takes the place of the older one'
+        $made = Add-WorldStarter -GameDir $wsGame -Folder $wsStore -Starter $harmed
+        $kept = [Convert]::ToBase64String([IO.File]::ReadAllBytes($wsGiven)); $run = Add-WorldStarter -GameDir $wsGame -Folder $wsStore -Starter $wsList -GameRunning $true
+        Say (-not $made.Written -and $run.Why -eq 'game' -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($wsGiven)) -ceq $kept) 'a damaged list and a running game leave the one that is there'
+        $b = [IO.File]::ReadAllBytes($wsGiven); $b[40] = $b[40] -bxor 1; [IO.File]::WriteAllBytes($wsGiven, $b)
+        $again = Add-WorldStarter -GameDir $wsGame -Folder $wsStore -Starter $newer
+        Say ($again.Written -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($wsGiven)) -ceq $kept) 'one that is damaged and as long as before is made again'
+        $script:WorldStarterBeside = $false
+        $off = Add-WorldStarter -GameDir $wsGame -Folder $wsStore -Starter $wsList
+        Say ($off.Why -eq 'own' -and -not [IO.File]::Exists($wsGiven) -and -not [IO.File]::Exists([IO.Path]::ChangeExtension($wsGiven, 'txt')) -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($wsNotes)) -ceq $before) 'switched off again, all is as in 4.2.1'
+    } finally { $script:WorldStarterBeside = $besideWas }
+
     # Where the launcher asks: only with the tick, and only for the question with a choice.
     $asked = & {
         function Add-WorldStarter { param([string]$GameDir, [string]$Folder, [string]$Starter, [bool]$GameRunning) $script:wsAsked += "$GameDir|$Folder" }
@@ -856,6 +943,28 @@ try {
         $script:wsAsked -join ' '
     }
     Say ($asked -ceq "- - - - - G:\x.exe|$wsCache\textures-ahead - - G:\x.exe|F:\store") "without the world's tick, at PLAY, at --check and --delete nobody asks for the list ($asked)"
+    # PLAY is pressed while the list is made: that is made all the same, and Native's program is not asked any more. (The stand-in says it was asked by making a file.)
+    $askedFile = Join-Path $wsDir 'asked.txt'
+    $shell = (Get-Process -Id $PID).Path
+    $prefix = @('-NoProfile', '-Command', "[IO.File]::WriteAllText('$askedFile', 'x')", '#')
+    $came = & {
+        function Add-WorldStarter { param([string]$GameDir, [string]$Folder, [string]$Starter, [bool]$GameRunning) if ($script:wsPlays) { $hold['Ended'] = $true } }
+        foreach ($script:wsPlays in $true, $false) {
+            [IO.File]::Delete($askedFile)
+            $hold = [hashtable]::Synchronized(@{ Proc = $null; Ended = $false })
+            $got = Invoke-TexturesAheadCommand -ExePath $shell -GameExe 'G:\x.exe' -Action 'state' -WithChoice -WorldOn -WorldGB 25 -PrefixArgs $prefix -Place @{ Cache = $wsCache } -TimeoutMs 30000 -Hold $hold
+            "$([IO.File]::Exists($askedFile))/$($got.StdErr -eq 'the game starts')"
+        }
+    }
+    Say (($came -join ' ') -ceq 'False/True True/False') "PLAY while the list is made: the long question does not begin after it (got $($came -join ' '))"
+    if ($stopForGameAst) {
+        $held = & {
+            . ([scriptblock]::Create($stopForGameAst.Extent.Text))
+            $script:TxJob = $null
+            foreach ($asks in $true, $false) { $script:TxHold = @{ Proc = $null; Asks = $asks; Ended = $false }; Stop-TexturesAheadForGame; [string]$script:TxHold['Ended'] }
+        }
+        Say (($held -join ' ') -ceq 'True False') 'PLAY says so while the world is asked for, and only then'
+    }
     $shipped = Join-Path $scripts 'world-starter.bin'
     if ([IO.File]::Exists($shipped)) {
         $why = ''; try { $n = [BitConverter]::ToUInt32((Read-WorldStarter $shipped), 0) } catch { $n = 0; $why = $_.Exception.Message }
@@ -863,6 +972,51 @@ try {
     } else { Write-Host 'note: scripts\world-starter.bin is not there; all goes on without it' }
 } finally {
     try { if ([IO.Directory]::Exists($wsDir)) { [IO.Directory]::Delete($wsDir, $true) } } catch { }
+}
+
+# "Less room": the pieces lie packed on the drive
+$pkAll = $script:TexturesAheadPackedAllGB
+$pkDir = Join-Path ([IO.Path]::GetTempPath()) ('tx-packed-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$pkIni = @{ textures_ahead_packed = '1'; textures_ahead_on = '1' }
+$pkName = 'XIAOHU_NATIVE_TEXTURES_AHEAD_PACKED'
+try {
+    $script:TexturesAheadPackedAllGB = 0
+    [void][IO.Directory]::CreateDirectory((Join-Path $pkDir 'packed'))
+    $pkOff = Get-TexturesAheadRunEnv -LauncherIni $pkIni -StoreOn $true -Folder $pkDir
+    Say ($pkOff.Count -eq 0 -and -not (Resolve-TexturesAheadSavedPacked $pkIni) -and (Get-TexturesAheadAllGB $true) -eq 139) 'as long as nobody has measured it "Less room" is not there: no word of it to the game, whatever stands in launcher.ini'
+    $pkPlain = New-TexturesAheadStartInfo -ExePath 'C:\x.exe' -Arguments 'textures-ahead g --gb 20' -Action 'prepare'
+    $pkWith = New-TexturesAheadStartInfo -ExePath 'C:\x.exe' -Arguments 'textures-ahead g --gb 20' -Action 'prepare' -Packed
+    Say (-not $pkPlain.EnvironmentVariables.ContainsKey($pkName) -and $pkWith.EnvironmentVariables[$pkName] -eq '1') 'the program hears of it only where it was chosen'
+
+    $script:TexturesAheadPackedAllGB = 70
+    Say ((Get-TexturesAheadAllGB $true) -eq 70 -and (Get-TexturesAheadAllGB) -eq 139 -and (Resolve-TexturesAheadSavedPacked $pkIni) -and -not (Resolve-TexturesAheadSavedPacked @{}) -and -not (Resolve-TexturesAheadSavedPacked $null)) 'measured, it is there, and off until the player chooses it'
+    $pkChosen = Get-TexturesAheadRunEnv -LauncherIni $pkIni -StoreOn $true
+    $pkLeft = Get-TexturesAheadRunEnv -LauncherIni @{} -StoreOn $true -Folder $pkDir
+    $pkNone = Get-TexturesAheadRunEnv -LauncherIni @{} -StoreOn $true -Folder (Join-Path $pkDir 'none')
+    $pkNoStore = Get-TexturesAheadRunEnv -LauncherIni $pkIni -StoreOn $false -Folder $pkDir
+    Say ($pkChosen.Count -eq 1 -and $pkChosen[$pkName] -eq '1' -and $pkLeft[$pkName] -eq '1' -and $pkNone.Count -eq 0 -and $pkNoStore.Count -eq 0) 'the game looks for packed pieces where they were chosen or are there, and only with the store on'
+
+    [IO.File]::WriteAllBytes((Join-Path $pkDir 'part-000.bin'), (New-Object byte[] 5000))
+    [IO.File]::WriteAllBytes((Join-Path $pkDir 'packed\part-000.bin'), (New-Object byte[] 2000))
+    [IO.File]::WriteAllText((Join-Path $pkDir 'packed\plan.txt'), "done 0`n")
+    $pkQuick = Get-TexturesAheadLocalInfo -Folder $pkDir -DriveFreeBytes { 60GB }
+    $pkRoom = Get-TexturesAheadLocalInfo -Folder $pkDir -DriveFreeBytes { 60GB } -Packed
+    Say ($pkQuick.Bytes -eq 5000 -and $pkQuick.Beside -eq 2007 -and $pkRoom.Bytes -eq 2007 -and $pkRoom.Beside -eq 5000 -and $pkQuick.HasData -and $pkRoom.HasData) 'what lies there of each kind is counted by itself'
+    Say ((Get-TexturesAheadPlanWord (Get-TexturesAheadKindFolder $pkDir $true)) -eq 'open' -and (Get-TexturesAheadPlanWord (Get-TexturesAheadKindFolder $pkDir)) -eq '') 'each kind has a plan.txt of its own'
+    # 60 GB free: 70 GB do not fit, but what lies there the other way makes room.
+    $pkAsk = @{ Mode = 'everything'; GameDir = 'G:\g'; ExePath = 'C:\x.exe'; Packed = $true }
+    $pkNo = Test-TexturesAheadCanStart @pkAsk -LocalInfo @{ Bytes = 0L; Beside = 0L; Free = 60GB; Drive = 'ssd' }
+    $pkYes = Test-TexturesAheadCanStart @pkAsk -LocalInfo @{ Bytes = 0L; Beside = 139GB; Free = 60GB; Drive = 'ssd' }
+    Say (-not $pkNo.Ok -and $pkNo.Why -eq 'no_space' -and $pkYes.Ok -and $pkYes.PlannedBytes -eq 70GB) 'the room of what goes counts as room'
+    $pkState = ConvertFrom-TexturesAheadLine '{"ahead":"state","state":"none","bytes":0,"pieces":0,"planned":1,"free":2,"needs":1,"fits":true,"drive":"ssd","folder":"C:\\c","beside":149250113536}'
+    Say ($pkState.Beside -eq 149250113536 -and (ConvertFrom-TexturesAheadLine '{"ahead":"state","state":"none"}').Beside -eq 0) 'the state says what lies there the other way'
+} finally {
+    $script:TexturesAheadPackedAllGB = $pkAll
+    try { if ([IO.Directory]::Exists($pkDir)) { [IO.Directory]::Delete($pkDir, $true) } } catch { }
+}
+if ([IO.File]::Exists($guiPath)) {
+    $pkStart = $guiAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-TexturesAhead' }, $true)
+    Say ($pkStart.Extent.Text -match 'if \(-not \$Confirmed\) \{[\s\S]{0,300}\$besideStart -ge 256MB[\s\S]{0,60}''kind''' -and $guiSrcRaw -match 'x:Name="TxKindBox"[^>]+Visibility="Collapsed"' -and $script:TexturesAheadPackedAllGB -ge 0) 'nothing is made anew in the other kind without a question, and the row is hidden by itself'
 }
 
 if ($bad -gt 0) { Write-Host "$bad FAILED"; exit 1 }

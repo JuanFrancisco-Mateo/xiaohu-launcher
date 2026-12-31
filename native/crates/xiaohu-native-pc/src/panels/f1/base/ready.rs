@@ -60,6 +60,9 @@ fn of_option(key: &str) -> &'static str {
 
 /// Why a row of the menu's own file cannot be changed.
 fn why(row: &str) -> &'static str {
+    if row == "shorter_waits" {
+        return extra::name("look.start.shorter_waits.card");
+    }
     if row == "fps60" {
         return extra::name(if super::sixty::is_clever() { "advice.fps60.card_clever" } else { "advice.fps60.card" });
     }
@@ -76,6 +79,7 @@ pub(in crate::panels::f1) fn not_ready(s: &State, item: Item) -> Option<&'static
     let ready = match item {
         Item::Opt(o) if !s.opts[o].ready => return Some(of_option(s.opts[o].def.key)),
         Item::Opt(_) => true,
+        Item::Start(i) if super::begin::NVIDIA_ALONE.contains(&extra::STARTS[i].key) && !super::begin::nvidia_draws() => return Some(extra::name("look.start.faster_rays.card")),
         Item::Start(i) if !start(extra::STARTS[i].key) => return Some(why(extra::STARTS[i].key)),
         Item::Start(_) | Item::Neural(_) => true,
         Item::Bind(control) => super::mouse::there_is(super::mouse::CONTROLS[control].key),
@@ -93,6 +97,9 @@ pub(in crate::panels::f1) fn not_ready(s: &State, item: Item) -> Option<&'static
 
 /// The same for a row of the menu's own file.
 pub(in crate::panels::f1) fn start(row: &str) -> bool {
+    if row == "shorter_waits" && !super::begin::waits_fit() {
+        return false;
+    }
     !lighting::locked(row) && (row != "fps60" || super::begin::sixty_fits()) && (WORKS.contains(&row) || row.starts_with("vibration_") || super::at_once::is(row) || super::begin::has(row) || super::ours::is(row))
 }
 

@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::system::on_battery;
+
 /// NVIDIA's PCI vendor id.
 const NVIDIA: u32 = 0x10de;
 /// [`CELSIUS`] before the first reading, and once there is no source.
@@ -139,20 +141,6 @@ fn line_of(looks: &[Look], battery: Option<bool>) -> Option<String> {
     };
     let battery = if battery == Some(true) { "; the PC runs on its battery" } else { "" };
     Some(format!("the card itself: {}; its clock is held by: {held}{battery}", parts.join(", ")))
-}
-
-/// Whether the PC runs on a battery now.
-fn on_battery() -> Option<bool> {
-    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-    // SAFETY: a structure of numbers alone.
-    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
-    // SAFETY: a plain question, with room for the answer.
-    let answered = unsafe { GetSystemPowerStatus(&mut status) } != 0;
-    match status.ACLineStatus {
-        0 if answered => Some(true),
-        1 if answered => Some(false),
-        _ => None,
-    }
 }
 
 /// The card's temperature as the panel tells it.

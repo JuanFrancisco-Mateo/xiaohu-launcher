@@ -215,6 +215,12 @@ fn one_writes_at_a_time_and_all_of_it_can_go() {
     assert!(to.bytes() < all && numbers(&folder.0).unwrap().len() == parts - 1 && to.has(id_of(0)) && !to.has(id_of(39)));
     assert!(there(&Reader::open(&folder.0).unwrap(), 0));
     lay(&mut to, 39..40);
+    // Many at once, and none more than has to.
+    lay(&mut to, 100..130);
+    let (most, parts) = (to.bytes() / 2, numbers(&folder.0).unwrap().len());
+    to.shrink(most).unwrap();
+    assert!(to.bytes() <= most && to.bytes() + SMALL > most && numbers(&folder.0).unwrap().len() < parts - 1);
+    assert!(to.has(id_of(0)) && !to.has(id_of(129)) && there(&Reader::open(&folder.0).unwrap(), 0));
     to.shrink(0).unwrap();
     assert_eq!((to.bytes(), to.pieces(), numbers(&folder.0).unwrap()), (0, 0, vec![]));
     lay(&mut to, 0..2);
@@ -423,6 +429,11 @@ fn the_game_lays_in_what_it_unpacked() {
     let one = next.look(&read(0, to)).unwrap();
     next.was_wrong(&one, true);
     assert!(next.look(&read(0, to)).is_none() && next.look(&read(1, to)).is_some());
+    // (Three now and three much later are no lost drive.)
+    (0..3).for_each(|_| next.was_wrong(&one, false));
+    (0..EACH).for_each(|_| next.was_there(&one, Duration::ZERO));
+    (0..3).for_each(|_| next.was_wrong(&one, false));
+    assert!(!next.is_off());
     (0..4).for_each(|_| next.was_wrong(&one, false));
     assert!(next.look(&read(1, to)).is_none() && next.is_off());
 }
@@ -447,7 +458,7 @@ fn write_whole_cleans_up_and_clear_keeps_the_lock() {
 /// Read-only game `.rpf` streams are kept and served only with `rpf = true`, leave `asked.bin` alone, and ignore startup shaders or non-game paths.
 #[test]
 fn rpf_streams_are_kept_only_when_asked() {
-    for yes in [r"g:\data\levels\a.rpf", r"xg:\pack\dlc1\x.RPF", r"\??\g:\common.rpf", r"g:\data\foo_shaders.rpf"] {
+    for yes in [r"g:\data\levels\a.rpf", r"xg:\pack\dlc1\x.RPF", r"\??\g:\common.rpf", "/??/XG:/Data/Common.RPF", "//?/G:/pack/dlc1/x.RPF", r"g:\data\foo_shaders.rpf"] {
         assert!(is_game_rpf(yes), "{yes}");
     }
     for no in [r"g:\shaders.rpf", r"g:\data\shaders.rpf", r"t:\temp.rpf", r"c:\users\a.rpf", "a.rpf", r"g:\data\a.ttpf"] {
@@ -628,7 +639,7 @@ fn rpf_store_guards_mod_paths_rollover_shrink_and_queue_stop() {
     assert!(lock(&second.queue).new.is_empty());
 
     // `is_off_for` turns off `.rpf` alone when `rpf_off` trips.
-    let pool_kept = Kept { file: rpf_file, at: 0, bytes: 16, id: id_of(1), sum: 0, pool: true };
+    let pool_kept = Kept { file: rpf_file, at: 0, bytes: 16, stored: 16, form: Form::Raw, id: id_of(1), sum: 0, pool: true };
     let rpf_kept = Kept { pool: false, ..pool_kept };
     second.rpf_off.store(true, Relaxed);
     assert!(second.is_off_for(&rpf_kept) && !second.is_off_for(&pool_kept));
@@ -814,4 +825,159 @@ fn mod_over_rpf_archive_never_uses_vanilla_prepared_bytes() {
     assert!(ours.look(&mod_inplace_read).is_none(), "modded archive must never hit vanilla entry");
     hand.seal();
     drop(hand);
+}
+
+/// `Fill::Plan` and `Fill::Total` fill `.rpf` pieces strictly within the player's chosen size, stop without opening the writer when full, and write nothing without `plan.txt`.
+#[test]
+fn fill_plan_and_total_stay_within_chosen_size_and_keep_rpf_pieces() {
+    let folder = Folder::new("prepared-fill-plan");
+    let kept = folder.0.join("kept");
+    let says = bytes(LEAST + 128, 77);
+    let one = takes(says.len() as u32);
+    let rpf_path = folder.0.join("city.rpf");
+    std::fs::write(&rpf_path, stream(&says)).unwrap();
+    let rpf_file: &'static File = Box::leak(Box::new(File::open(&wide(&rpf_path), r"g:\data\levels\city.rpf").unwrap()));
+    let mut place = [0u8; 8];
+    let to_addr = place.as_mut_ptr() as usize;
+    let rpf_read = |i: u64| Read { from: Source::File(rpf_file, i * 1000), stored: 900, packing: Packing::Stream, to: to_addr, bytes: says.len() as u32, kept: None };
+
+    // `plan_limit` parses choice, optional world, everything, and missing/broken files.
+    assert_eq!(plan_limit(&kept), 0);
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("plan.txt"), "pools x\nchoice everything\nslower 1.5\nplanned 7000\ndone 1\n").unwrap();
+    assert_eq!(plan_limit(&kept), 7000);
+    std::fs::write(kept.join("plan.txt"), "pools x\nchoice 1000\nworld 500\nslower 1.5\nplanned 0\ndone 1\n").unwrap();
+    assert_eq!(plan_limit(&kept), 1500);
+    std::fs::write(kept.join("plan.txt"), format!("pools x\nchoice {STORE_CAP}\nworld 999999\nslower 1.5\nplanned 0\ndone 1\n")).unwrap();
+    assert_eq!(plan_limit(&kept), STORE_CAP);
+
+    // Without `plan.txt`, `Fill::Plan` lays in nothing.
+    std::fs::remove_file(kept.join("plan.txt")).unwrap();
+    let no_plan = Prepared::with_fill(kept.clone(), Fill::Plan).with_rpf();
+    let mut hand = no_plan.begin();
+    no_plan.keep(&rpf_read(0), &says, Some(Duration::from_micros(250)));
+    no_plan.turn(&mut hand, Duration::ZERO);
+    assert_eq!((no_plan.laid.load(Relaxed), no_plan.lays_in()), (0, false));
+    drop(hand);
+
+    // Offline store has 2 pieces (`UNIT + 2 * one`); `plan.txt` has room for 2 more (`choice + world = UNIT + 4 * one`).
+    {
+        let mut w = Writer::open_with(&kept, PART, true).unwrap();
+        assert!(w.lay(id_of(1), &says).unwrap() && w.lay(id_of(2), &says).unwrap());
+        w.seal().unwrap();
+    }
+    let base = state(&kept).bytes;
+    assert_eq!(base, UNIT + one * 2);
+    std::fs::write(kept.join("plan.txt"), format!("pools x\nchoice {base}\nworld {}\nslower 1.5\nplanned {base}\ndone 1\n", one * 2)).unwrap();
+
+    // First drive fills 2 `.rpf` pieces right up to `base + 2 * one`, records `filled.bin`, and stops `writing`.
+    let ours = Prepared::with_fill(kept.clone(), Fill::Plan).with_rpf();
+    let mut hand = ours.begin();
+    for i in 0..5u64 {
+        ours.keep(&rpf_read(i), &says, Some(Duration::from_micros(250)));
+    }
+    ours.turn(&mut hand, Duration::ZERO);
+    hand.seal();
+    drop(hand);
+    assert_eq!((ours.laid.load(Relaxed), state(&kept).bytes, read_filled(&kept), ours.lays_in()), (2, base + one * 2, Some(one * 2), false));
+
+    // Store is now full for `plan.txt`: next start skips opening the writer and lays in nothing.
+    let full = Prepared::with_fill(kept.clone(), Fill::Plan).with_rpf();
+    let mut hand = full.begin();
+    assert!(!full.lays_in() && hand.to.is_none());
+    full.keep(&rpf_read(9), &says, Some(Duration::from_micros(250)));
+    full.turn(&mut hand, Duration::ZERO);
+    assert_eq!(full.laid.load(Relaxed), 0);
+    drop(hand);
+
+    // `Fill::Total` (`upto:<GB>`) allows filling up to the larger chosen cap even before `plan.txt` is renewed.
+    let wider = Prepared::with_fill(kept.clone(), Fill::Total(base + one * 3)).with_rpf();
+    let mut hand = wider.begin();
+    for i in 10..13u64 {
+        wider.keep(&rpf_read(i), &says, Some(Duration::from_micros(250)));
+    }
+    wider.turn(&mut hand, Duration::ZERO);
+    hand.seal();
+    drop(hand);
+    assert_eq!((wider.laid.load(Relaxed), state(&kept).bytes, read_filled(&kept), wider.lays_in()), (1, base + one * 3, Some(one * 3), false));
+}
+
+/// `Fill::Learn` gates on 2nd asking, writes into `<store>\world\` without touching offline textures, serves on restart, and rotates oldest parts.
+#[test]
+fn fill_learn_gates_second_ask_separates_world_and_rotates_ring() {
+    let folder = Folder::new("prepared-fill-learn");
+    let kept = folder.0.join("kept");
+    let says = bytes(LEAST + 128, 77);
+    let one = takes(says.len() as u32);
+    let rpf_path = folder.0.join("city.rpf");
+    std::fs::write(&rpf_path, stream(&says)).unwrap();
+    let rpf_file: &'static File = Box::leak(Box::new(File::open(&wide(&rpf_path), r"g:\data\levels\city.rpf").unwrap()));
+    let mut place = [0u8; 8];
+    let to_addr = place.as_mut_ptr() as usize;
+    let rpf_read = |i: u64| Read { from: Source::File(rpf_file, i * 1000), stored: 900, packing: Packing::Stream, to: to_addr, bytes: says.len() as u32, kept: None };
+
+    // 1st asking does not write; 2nd asking writes into `<kept>\world\` and leaves `<kept>` untouched.
+    let cap = UNIT + one * 3;
+    let learn = Prepared::with_fill(kept.clone(), Fill::Learn(cap)).with_rpf();
+    let mut hand = learn.begin();
+    learn.keep(&rpf_read(0), &says, Some(Duration::from_micros(250)));
+    learn.turn(&mut hand, Duration::ZERO);
+    assert_eq!(learn.laid.load(Relaxed), 0, "1st asking must not write to SSD");
+    learn.keep(&rpf_read(0), &says, Some(Duration::from_micros(250)));
+    learn.turn(&mut hand, Duration::ZERO);
+    assert_eq!(learn.laid.load(Relaxed), 1, "2nd asking lays into world\\");
+    assert!(learn.look(&rpf_read(0)).is_some());
+    hand.seal();
+    drop(hand);
+    assert_eq!(state(&kept).pieces, 0, "main texture store stays untouched");
+    assert_eq!(state(&kept.join(WORLD_LEARN)).pieces, 1);
+
+    // Restart serves learned piece from `learned` reader and skips re-laying it.
+    let next = Prepared::with_fill(kept.clone(), Fill::Learn(cap)).with_rpf();
+    let _hand = next.begin();
+    assert!(next.look(&rpf_read(0)).is_some_and(|got| !got.pool));
+
+    // Ring rotation deletes oldest parts when >= 90 % full across >= 2 parts and `Writer::another` reuses freed part numbers.
+    let ring = folder.0.join("ring");
+    let part_cap = UNIT + one;
+    {
+        let mut w = Writer::open_with(&ring, part_cap, true).unwrap();
+        for i in 0..3u32 {
+            assert!(w.lay(id_of(100 + i), &says).unwrap());
+        }
+        w.seal().unwrap();
+    }
+    assert_eq!(numbers(&ring).unwrap(), vec![0, 1, 2]);
+    let removed = trim_ring(&ring, part_cap * 3).unwrap();
+    assert_eq!((removed, numbers(&ring).unwrap()), (1, vec![1, 2]));
+    // (Behind the last number there may be, the first one goes on that is free.)
+    let mut w = Writer::open_with(&ring, part_cap, true).unwrap();
+    w.next = PARTS;
+    assert!(w.lay(id_of(200), &says).unwrap());
+    w.seal().unwrap();
+    assert_eq!(numbers(&ring).unwrap(), vec![0, 1, 2]);
+    drop(w);
+    let there = Reader::open(&ring).unwrap();
+    assert_eq!([100, 101, 102, 200].map(|i| there.has(id_of(i))), [false, true, true, true]);
+}
+
+/// Whoever deletes what was prepared has all of the room again: what the game learned goes with it, and nothing goes while the game writes there.
+#[test]
+fn what_was_learned_goes_with_the_rest() {
+    let folder = Folder::new("prepared-learned-goes");
+    let (kept, learned) = (folder.0.join("kept"), folder.0.join("kept").join(WORLD_LEARN));
+    for at in [&kept, &learned] {
+        let mut to = Writer::open(at).unwrap();
+        lay(&mut to, 0..3);
+        to.seal().unwrap();
+    }
+    // (The game that learns, and the command that prepares.)
+    for at in [&learned, &kept] {
+        let writes = Writer::open(at).unwrap();
+        assert!(delete(&kept).is_err_and(|why| why.kind() == io::ErrorKind::WouldBlock));
+        assert_eq!([&kept, &learned].map(|at| state(at).pieces), [3, 3]);
+        drop(writes);
+    }
+    delete(&kept).unwrap();
+    assert_eq!((state(&kept), learned.exists()), (There::default(), false));
 }

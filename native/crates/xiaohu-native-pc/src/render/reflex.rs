@@ -382,8 +382,51 @@ fn give(wanted: u8) {
     if BY_STREAMLINE.swap(through, Relaxed) != through || !alike(before, given) {
         lead::anew();
     }
+    *sleep_guard() = SleepGuard::default();
     ACTIVE.store(active, Relaxed);
     GIVEN.store(given, Release);
+}
+
+/// A sleep longer than this is no longer pacing: the whole of a frame at 4 fps.
+const LONG_SLEEP: Duration = Duration::from_millis(250);
+/// Consecutive long sleeps before the driver sleep is abandoned until mode or frame generation changes.
+const LONG_SLEEPS: u32 = 5;
+
+/// `XIAOHU_NATIVE_REFLEX_SLEEP_GUARD=1` (off by default): abandon driver/Streamline pre-tick Reflex sleeps
+/// after [`LONG_SLEEPS`] consecutive sleeps exceeding [`LONG_SLEEP`], while keeping latency markers running.
+fn sleep_guard_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_REFLEX_SLEEP_GUARD"))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SleepGuard {
+    long: u32,
+    given_up: bool,
+    generating: bool,
+}
+
+impl SleepGuard {
+    /// Records one completed driver/Streamline sleep. Returns `true` on the sleep that trips bailout.
+    fn slept(&mut self, took: Duration) -> bool {
+        self.long = if took > LONG_SLEEP { self.long + 1 } else { 0 };
+        let give_up = !self.given_up && self.long >= LONG_SLEEPS;
+        self.given_up |= give_up;
+        give_up
+    }
+
+    /// Whether the driver/Streamline sleep may run now; resets when `asked` drops or `generating` toggles.
+    fn may_sleep(&mut self, asked: bool, generating: bool) -> bool {
+        if !asked || generating != self.generating {
+            *self = Self { generating, ..Self::default() };
+        }
+        asked && !self.given_up
+    }
+}
+
+fn sleep_guard() -> MutexGuard<'static, SleepGuard> {
+    static GUARD: Mutex<SleepGuard> = Mutex::new(SleepGuard { long: 0, given_up: false, generating: false });
+    GUARD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Streamline has the mode on, without which it generates nothing; the driver behind it is told to hold nobody, since we do. Its sleep then ends at once.
@@ -565,6 +608,11 @@ fn tick_begins() {
     };
     // (Intel's library on a card of AMD's, say: that holds the ticks now.)
     antilag::rests();
+    let guard_on = sleep_guard_on();
+    let driver_sleep = !ours() && matches!(way, Way::Streamline | Way::Driver(_));
+    // (Asked before the guard is held: Streamline has locks of its own.)
+    let generates = guard_on && (GENERATES.load(Relaxed) || streamline::needs_reflex());
+    let may_driver_sleep = !guard_on || !driver_sleep || sleep_guard().may_sleep(true, generates);
     let began = Instant::now();
     let (answer, frame) = match &way {
         Way::Intel(latency) => {
@@ -577,7 +625,8 @@ fn tick_begins() {
             if ours() {
                 lead::waits(frame);
             }
-            (streamline::reflex_sleep(frame), frame)
+            let answer = if may_driver_sleep { streamline::reflex_sleep(frame) } else { 0 };
+            (answer, frame)
         }
         Way::Driver(_) if ours() => {
             let frame = number();
@@ -588,8 +637,17 @@ fn tick_begins() {
             (0, frame)
         }
         // SAFETY: the renderer's device.
-        Way::Driver(api) => (unsafe { (api.sleep)(api.device as *mut c_void) }, number()),
+        Way::Driver(api) => (if may_driver_sleep { unsafe { (api.sleep)(api.device as *mut c_void) } } else { 0 }, number()),
     };
+    let sleep_took = began.elapsed();
+    if guard_on && driver_sleep && may_driver_sleep && sleep_guard().slept(sleep_took) {
+        tracing::warn!(
+            through_streamline = matches!(way, Way::Streamline),
+            "Reflex: the driver held the update thread for more than {} ms {LONG_SLEEPS} times in a row (the last for {:.0} ms); no more driver sleeps until mode or frame generation changes, markers go on (XIAOHU_NATIVE_REFLEX_SLEEP_GUARD=1)",
+            LONG_SLEEP.as_millis(),
+            sleep_took.as_secs_f64() * 1e3,
+        );
+    }
     // (It holds none unless we make the pictures, when the driver holds none.)
     hold::before_tick();
     let slept = began.elapsed().as_micros() as u64;
@@ -848,5 +906,49 @@ mod tests {
         assert_eq!(BUILT.load(Relaxed), 0, "its second turn");
         TICK.store(0, Relaxed);
         assert_eq!(frame(), 0, "the mode is off");
+    }
+
+    #[test]
+    fn reflex_sleep_guard_defaults_off_and_bails_out_only_on_repeated_hangs() {
+        if std::env::var_os("XIAOHU_NATIVE_REFLEX_SLEEP_GUARD").is_none() {
+            assert!(!sleep_guard_on());
+        }
+        let mut guard = SleepGuard::default();
+        for i in 0..50_000u64 {
+            assert!(!guard.slept(Duration::from_micros(i % 250_001)));
+        }
+        assert_eq!(guard, SleepGuard::default());
+        for _ in 0..20 {
+            for _ in 1..LONG_SLEEPS {
+                assert!(!guard.slept(Duration::from_secs(2)));
+            }
+            assert!(!guard.slept(LONG_SLEEP), "exact boundary is not over");
+            assert!(!guard.given_up);
+        }
+        let said: Vec<bool> = (0..LONG_SLEEPS + 2).map(|_| guard.slept(Duration::from_millis(251))).collect();
+        assert_eq!(said.iter().position(|&s| s), Some(LONG_SLEEPS as usize - 1));
+        assert_eq!(said.iter().filter(|&&s| s).count(), 1);
+        assert!(guard.given_up);
+        assert!(!guard.slept(Duration::ZERO) && guard.given_up);
+    }
+
+    #[test]
+    fn reflex_sleep_guard_resets_when_mode_or_frame_generation_changes() {
+        let mut guard = SleepGuard::default();
+        assert!(guard.may_sleep(true, true) && !guard.may_sleep(false, true));
+        let hang = |guard: &mut SleepGuard, generating| {
+            for _ in 0..LONG_SLEEPS {
+                assert!(guard.may_sleep(true, generating));
+                guard.slept(Duration::from_secs(1));
+            }
+            assert!(!guard.may_sleep(true, generating) && !guard.may_sleep(true, generating));
+        };
+        hang(&mut guard, true);
+        assert!(!guard.may_sleep(false, false));
+        assert!(guard.may_sleep(true, true));
+        hang(&mut guard, true);
+        assert!(guard.may_sleep(true, false));
+        hang(&mut guard, false);
+        assert!(guard.may_sleep(true, true));
     }
 }

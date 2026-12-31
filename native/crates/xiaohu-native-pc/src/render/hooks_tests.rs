@@ -766,7 +766,18 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
 fn a_list_parts_where_the_engine_closes_its_own() {
     assert_eq!([(u32::MAX, 0x12), (0x12, 0x12), (0x12, 0x13), (0x13, u32::MAX)].map(|(now, kind)| hooks::is_another(now, kind)), [false, false, true, true]);
     // With the title's compute off nothing is asked of the context.
-    assert!(!crate::engine::threads_async::kept() && !hooks::parts_for_good(0, 0x12));
+    assert!(!crate::engine::threads_async::kept() && hooks::change_of_kind(0, 0x12).is_none());
+}
+
+/// Where something stood between once, ours ends at that change of kind and at no other. Too many of them, and there is no room for one more.
+#[test]
+fn a_change_of_kind_is_learnt_once() {
+    let changes = hooks::Changes::new();
+    assert!(!changes.has([0x12, 0x13]) && !changes.has([0, 0]));
+    assert_eq!([changes.learn([0x12, 0x13]), changes.learn([0x12, 0x13])], [Some(true), Some(false)]);
+    assert!(changes.has([0x12, 0x13]) && !changes.has([0x13, 0x12]));
+    assert!((0..7).all(|to| changes.learn([0, to]) == Some(true)));
+    assert_eq!((changes.learn([0, 99]), changes.learn([0, 6]), changes.has([0, 0])), (None, Some(false), true));
 }
 
 /// With the title's compute on queues of its own ours end at both places, unless they are to go on; at no other place is it asked.
@@ -778,4 +789,7 @@ fn a_list_goes_on_where_the_engine_only_sorts_its_own() {
     assert_eq!(ends(2), [false; 4]);
     // Without such queues nothing changes.
     assert!(!hooks::ends_there(2, false, 0, false) && !hooks::ends_there(4, false, 0, false));
+    // They go on only where somebody says so.
+    assert_eq!([None, Some("1"), Some(" on "), Some("2")].map(hooks::goes_on_as), [0, 1, 1, 2]);
+    assert_eq!([Some("0"), Some(" 0 "), Some("Off"), Some("")].map(hooks::goes_on_as), [0; 4]);
 }

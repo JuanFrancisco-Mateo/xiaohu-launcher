@@ -15,6 +15,7 @@ mod file;
 mod flare_floor;
 mod optimised;
 pub(crate) mod shape;
+mod sooner;
 
 pub use classic::begin as begin_with_classics;
 pub(crate) use classic::{Held, console_instead, held, is_small};
@@ -74,9 +75,21 @@ impl Opt {
     /// The value the engine is to have; none: its own stays. Without its temporal anti-aliasing the engine stops counting its pictures, and the grain it
     /// cuts the edges of leaves with is the same in every one: DLSS and FSR average nothing then, and what moves flickers. So 0 is for the engine's own
     /// upscaler alone (its pass for that does not run under DLSS and FSR anyway).
-    /// The most frames a second go by the screen where nobody chose a number ([`by_screen`]).
+    /// The most frames a second go by the screen where nobody chose a number ([`by_screen`]), and how many textures get finer in a frame by what was
+    /// prepared, if that is asked for ([`sooner`]).
     fn for_engine(&self, upscaled: bool) -> Option<f64> {
-        self.value().filter(|&v| !(upscaled && self.def.key == TAA && v == 0.0)).or_else(|| by_screen::in_force(self))
+        self.value()
+            .filter(|&v| !(upscaled && self.def.key == TAA && v == 0.0))
+            .or_else(|| self.unblurred())
+            .or_else(|| by_screen::in_force(self))
+            .or_else(|| sooner::in_force(self))
+    }
+
+    /// Motion blur and the blur of what is out of focus are off where nobody chose them, in every mode: the picture has more detail without. (`own` in the
+    /// file is the engine's, as ever.)
+    fn unblurred(&self) -> Option<f64> {
+        let blurs = self.def.key == "motion_blur" || self.def.target == Target::ScreenEffect(ScreenEffect::DepthOfField);
+        (blurs && !self.alone).then_some(0.0)
     }
 
     /// A value as the file would have it.
@@ -336,6 +349,43 @@ fn lamps_nobody_shows(opts: &mut [Opt], not_by_classic: bool) -> bool {
     true
 }
 
+/// `XIAOHU_NATIVE_SUN_RAYS_NOT_BY_CLASSIC=1` (off by itself): [`SUN_RAYS`] above `low` that comes from Classic alone does not count here. Off, because the
+/// launcher keeps what is chosen there in Classic's file for either engine: from here nobody can tell who meant Native.
+const SUN_RAYS_NOT_BY_CLASSIC: &str = "XIAOHU_NATIVE_SUN_RAYS_NOT_BY_CLASSIC";
+const SUN_RAYS: &str = "rt_directional_shadows";
+
+/// Both consoles have `low`: the sun's shadows near by come from its maps, and rays find those of far things alone. Above it rays find them all, a ray for
+/// two, four or eight pixels. Where such a ray hits something that moves, the title takes nothing of earlier frames and lets the pattern of its rays stand
+/// still: without Ray Reconstruction dots are seen beside cars, and a player who went to Low was rid of them. With `not_by_classic` the engine's own counts
+/// again where only Classic's file asks for more. What the environment, Native's own file or the launcher's mode says stays, and so does all of it where the
+/// game starts with Ray Reconstruction. Whether it was taken back.
+fn sun_rays_by_classic(opts: &mut [Opt], not_by_classic: bool) -> bool {
+    let of = |found: &dyn Fn(&Opt) -> bool| opts.iter().find(|o| found(o)).and_then(Opt::value);
+    if of(&|o| o.def.key == RAYS) == Some(0.0) || of(&|o| o.def.target == Target::RayReconstruction) == Some(1.0) {
+        return false;
+    }
+    let Some(o) = opts.iter_mut().find(|o| o.def.key == SUN_RAYS) else { return false };
+    if o.env.is_some() || o.pick.is_some() || o.by_mode {
+        return false;
+    }
+    let Some(low) = choice(o.def, "low").flatten().map(|i| o.def.choices[i].value) else { return false };
+    let Some(raised) = o.value().filter(|&v| v > low) else { return false };
+    let said = o.text(raised);
+    if !not_by_classic {
+        tracing::info!("settings: {SUN_RAYS} = {said} stands in Classic's file, where the launcher writes too; the consoles have low, and above it shadows beside moving cars may show dots ({SUN_RAYS_NOT_BY_CLASSIC}=1: the engine's own until it is chosen here)");
+        return false;
+    }
+    o.classic = None;
+    tracing::info!("settings: {SUN_RAYS} = {said} stands in Classic's file, where the launcher writes too; here it is the engine's own until it is chosen in the game's F1 ({SUN_RAYS_NOT_BY_CLASSIC}=0: that file's)");
+    true
+}
+
+/// Whether the launcher says that [`SUN_RAYS`] was chosen while Native was selected ([`CHOSEN_FOR_NATIVE`]): then it counts, though it stands in Classic's
+/// file.
+fn sun_rays_chosen_for_native(raw: Option<&str>) -> bool {
+    raw.is_some_and(|raw| raw.split(',').any(|key| key.trim().eq_ignore_ascii_case(SUN_RAYS)))
+}
+
 fn is_radeon(name: &str) -> bool {
     let name = name.trim().to_ascii_lowercase();
     name.contains("radeon") || name.starts_with("amd ")
@@ -440,18 +490,158 @@ fn keep_line(path: &Path, key: &str, value: &str, section: &str) -> std::io::Res
     write(path, before.as_deref(), &file.text())
 }
 
+/// Comma-separated Native setting keys (`ray_reconstruction`, `frame_generation`, `rt_directional_shadows`) explicitly chosen
+/// in the launcher while Native was selected, so Native's first start respects them even when saved
+/// through Classic's files.
+const CHOSEN_FOR_NATIVE: &str = "XIAOHU_NATIVE_CHOSEN";
+
+fn chosen_for_native(raw: Option<&str>) -> (bool, bool) {
+    let mut rr = false;
+    let mut fg = false;
+    if let Some(raw) = raw {
+        for part in raw.split(',') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "ray_reconstruction" | "rr" => rr = true,
+                "frame_generation" | "fg" => fg = true,
+                _ => {}
+            }
+        }
+    }
+    (rr, fg)
+}
+
+/// Files and folders beside `settings.ini` that only exist after Native itself has run (never created by setup or Classic save copying).
+const NATIVE_RAN_FILES: &[&str] = &["menu_style.ini", "crashes.log", "lost-with.txt", "lost-beside.txt", "watch-the-card.txt", "profiles.txt", "benchmark.txt"];
+const NATIVE_RAN_DIRS: &[&str] = &["GraphicsProfiles", "profiles"];
+
+/// Whether the menu's own file has nothing but the switches of the page Mods. The launcher writes them too, also before the first start: that is no sign
+/// that somebody has played. (`Test-NativeMenuOnlyMods` in scripts/launcher-native.ps1 says the same.)
+fn only_the_switches_of_mods(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    let mut rows = text.lines().map(str::trim).filter(|line| !line.is_empty()).peekable();
+    rows.peek().is_some() && rows.all(|line| line.split_once('=').is_some_and(|(key, _)| [crate::mods::PLAIN_ROW, crate::mods::VISE_ROW].contains(&key.trim())))
+}
+
+fn norm_rel(rel: &Path) -> String {
+    rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase()
+}
+
+/// Parses the relative file paths recorded by the launcher's save copy (`<64-hex>  <rel>`) in `seeded-from.txt`.
+fn seeded_paths(text: &str) -> std::collections::HashSet<String> {
+    text.lines()
+        .filter_map(|line| {
+            let (sum, rel) = line.split_once("  ")?;
+            (sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit())).then(|| rel.trim().replace('\\', "/").to_ascii_lowercase())
+        })
+        .collect()
+}
+
+/// Whether `<title>\saves` holds any save file written or updated by Native itself (as opposed to an untouched Classic copy).
+fn has_own_native_saves(dir: &Path) -> bool {
+    let saves = dir.join("saves");
+    if !saves.is_dir() {
+        return false;
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![saves];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else { return true };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { return true };
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                files.push(entry.path());
+            }
+        }
+    }
+    if files.is_empty() {
+        return false;
+    }
+    let seed = dir.join("seeded-from.txt");
+    if !seed.is_file() {
+        return true;
+    }
+    let Ok(text) = std::fs::read_to_string(&seed) else { return true };
+    let seeded = seeded_paths(&text);
+    if seeded.is_empty() {
+        return true;
+    }
+    let seed_mtime = std::fs::metadata(&seed).and_then(|m| m.modified()).ok();
+    for file in files {
+        let Ok(rel) = file.strip_prefix(dir) else { return true };
+        if !seeded.contains(&norm_rel(rel)) {
+            return true;
+        }
+        let newer = seed_mtime
+            .zip(std::fs::metadata(&file).and_then(|m| m.modified()).ok())
+            .is_some_and(|(seed_t, file_t)| file_t.duration_since(seed_t).is_ok_and(|d| d > Duration::from_secs(2)));
+        if newer {
+            return true;
+        }
+    }
+    false
+}
+
+/// True only when `settings.ini` does not exist yet and nothing beside it shows Native has played before
+/// (no post-start marker files/folders and no saves written or updated by Native itself).
+fn is_first_native_start(path: &Path) -> bool {
+    if path.exists() {
+        return false;
+    }
+    let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return true;
+    };
+    if NATIVE_RAN_FILES.iter().any(|name| dir.join(name).is_file() && !(*name == "menu_style.ini" && only_the_switches_of_mods(&dir.join(name)))) {
+        return false;
+    }
+    if NATIVE_RAN_DIRS.iter().any(|name| dir.join(name).is_dir()) {
+        return false;
+    }
+    !has_own_native_saves(dir)
+}
+
+/// On a player's first start of Native, Ray Reconstruction and frame generation are not taken over from
+/// Classic's files: they are set to `off` and returned so `load` writes `off` into the new `settings.ini`
+/// (keeping them off on later starts too until chosen in Native). Returning Native players (who already have
+/// `settings.ini`, a post-start marker, or Native-written saves), explicit Native choices (env, file, or
+/// launcher choices made while Native was selected), and launcher Play-mode defaults (`by_mode`) are untouched.
+fn first_start_without_classic_rr_fg(opts: &mut [Opt], keep_rr: bool, keep_fg: bool) -> Vec<(&'static str, &'static str)> {
+    let mut written = Vec::new();
+    for o in opts.iter_mut() {
+        match o.def.target {
+            Target::RayReconstruction if !keep_rr => {}
+            Target::FrameGeneration if !keep_fg => {}
+            _ => continue,
+        }
+        if o.env.is_some() || o.pick.is_some() || o.alone || o.by_mode {
+            continue;
+        }
+        if !o.classic.is_some_and(|v| v > 0.0) {
+            continue;
+        }
+        let Some(off) = choice(o.def, "off").flatten() else { continue };
+        let was = o.classic.map(|v| o.text(v)).unwrap_or_default();
+        o.pick = Some(off);
+        tracing::info!(
+            "settings: {} = {was} in Classic stays off on Native's first start until chosen in Native (written as off in settings.ini)",
+            o.def.key
+        );
+        written.push((o.def.key, file::section(o.def.page)));
+    }
+    written
+}
+
 /// Reads the player's settings (a file with every option at its default is written if there is none) and tells everybody of ours. Once, before the
 /// engine is changed.
 pub fn load(path: PathBuf) {
     let mut unread = None;
+    let mut create_file = false;
     let text = match read(&path) {
         Ok(Some(text)) => text,
         Ok(None) => {
-            let text = file::default_text();
-            if let Err(e) = write(&path, None, &text) {
-                tracing::warn!("settings: {} is not written: {e}", path.display());
-            }
-            text
+            create_file = true;
+            file::default_text()
         }
         Err(e) => {
             tracing::warn!("settings: {} is not read, everything is as if nothing were set: {e}", path.display());
@@ -459,17 +649,36 @@ pub fn load(path: PathBuf) {
             String::new()
         }
     };
-    let file = file::File::parse(&text);
+    let mut file = file::File::parse(&text);
     // (Of a button that stands there twice the last line counts: Classic's come first.)
     let of_classic = xiaohu_native_core::classic::carried().pads();
     xiaohu_native_input::pad_bindings::load(of_classic.chain(file.entries().map(|e| (e.key, e.value))));
     let mut opts = options(&path, &file);
+    if create_file {
+        let (keep_rr, keep_fg) = chosen_for_native(std::env::var(CHOSEN_FOR_NATIVE).ok().as_deref());
+        let kept_off = if is_first_native_start(&path) { first_start_without_classic_rr_fg(&mut opts, keep_rr, keep_fg) } else { Vec::new() };
+        let written = if kept_off.is_empty() {
+            text
+        } else {
+            for (key, section) in kept_off {
+                file.set(key, "off", section);
+            }
+            file.text()
+        };
+        if let Err(e) = write(&path, None, &written) {
+            tracing::warn!("settings: {} is not written: {e}", path.display());
+        }
+    }
     let turned_off = after_a_loss(&path, &mut opts, crate::safe_start::is_safe());
+    let turned_off = if RAYS_REST.load(Relaxed) && is_for_a_radeon(&opts) { with_rays_at_rest(&mut opts, turned_off) } else { turned_off };
     if xiaohu_native_core::switch::on(LESS_PROBES) {
         less_of_what_is_drawn_over(&mut opts);
     }
     if !crate::render::views::shows_lamp_structures() {
         lamps_nobody_shows(&mut opts, lamps_not_by_classic_of(std::env::var(LAMPS_NOT_BY_CLASSIC).ok().as_deref()));
+    }
+    if !sun_rays_chosen_for_native(std::env::var(CHOSEN_FOR_NATIVE).ok().as_deref()) {
+        sun_rays_by_classic(&mut opts, xiaohu_native_core::switch::on(SUN_RAYS_NOT_BY_CLASSIC));
     }
     crate::render::crawl::beside(&path);
     // (Under Wine the record has nothing in it, and each draw takes four times as long.)
@@ -485,7 +694,10 @@ pub fn load(path: PathBuf) {
     // (Behind them: they say which screen and which card.)
     let screen = crate::system::screens::first().map(|screen| screen.size().map(|side| side.max(0) as u32));
     let small_card = classic::is_small(crate::render::card_memory_to_be());
-    let _ = AROUND.set(Around { screen: screen.map(|[w, h]| (w, h)), small_card });
+    // (Not in the tests: they share one process, and what one of them loads would give the others this PC's screen.)
+    if !cfg!(test) {
+        let _ = AROUND.set(Around { screen: screen.map(|[w, h]| (w, h)), small_card });
+    }
     *state() = Some(State { path, unread, turned_off, opts, output: None, changed: Vec::new(), applied_lod: None });
 }
 
@@ -507,7 +719,8 @@ pub(crate) fn screen_and_small() -> (Option<(u32, u32)>, bool) {
 
 /// What counts of the player's settings before [`load`] reads them: the card that will draw, the part of the width that is drawn, and DLSS's model by its
 /// number (none: nobody chose), and whether Ray Reconstruction is wanted. And the bytes that card has, the size of the picture, chosen or not (none:
-/// neither a size nor a screen is known), whether rays are wanted, and whether generated pictures are.
+/// neither a size nor a screen is known), whether rays are wanted, and whether generated pictures are. And whether the player has put an FSR 4 of their own in
+/// the place of AMD's.
 #[derive(Debug, Default)]
 pub(crate) struct Before {
     pub(crate) card: Option<String>,
@@ -518,13 +731,22 @@ pub(crate) struct Before {
     pub(crate) output: Option<(u32, u32)>,
     pub(crate) rays: bool,
     pub(crate) generates: bool,
+    pub(crate) own_fsr: bool,
 }
 
 /// Writes nothing and tells nobody. `smaller_console`: whether this start is the smaller console with a card of so many bytes, which nobody has said to
 /// the settings by then.
 pub(crate) fn before_load(path: &Path, smaller_console: impl Fn(u64) -> bool) -> Before {
-    let text = read(path).ok().flatten().unwrap_or_default();
-    let opts = options(path, &file::File::parse(&text));
+    let (text, first_start) = match read(path) {
+        Ok(Some(text)) => (text, false),
+        Ok(None) => (String::new(), is_first_native_start(path)),
+        Err(_) => (String::new(), false),
+    };
+    let mut opts = options(path, &file::File::parse(&text));
+    if first_start {
+        let (keep_rr, keep_fg) = chosen_for_native(std::env::var(CHOSEN_FOR_NATIVE).ok().as_deref());
+        first_start_without_classic_rr_fg(&mut opts, keep_rr, keep_fg);
+    }
     let of = |target: Target| opts.iter().find(|o| o.def.target == target).and_then(Opt::value);
     let cards = crate::render::cards_to_choose();
     let drawing = classic::drawing(of(Target::Ours(Ours::Adapter)), &cards);
@@ -541,6 +763,7 @@ pub(crate) fn before_load(path: &Path, smaller_console: impl Fn(u64) -> bool) ->
         // (Nobody chose: the engine has them.)
         rays: of(Target::Light(Light::Rays)) != Some(0.0),
         generates: of(Target::FrameGeneration).is_some_and(|more| more > 0.0),
+        own_fsr: of(Target::Fsr4Int8) == Some(1.0),
     }
 }
 
@@ -551,12 +774,24 @@ pub fn of_the_card(path: &Path) {
     options(path, &file::File::parse(&text)).iter().filter(|o| matches!(o.def.target, Target::NvapiCvv)).for_each(tell);
 }
 
+/// For the same process: whether the game will have rays, by what the player chose. Tells nobody.
+pub(crate) fn has_rays(path: &Path) -> bool {
+    let text = read(path).ok().flatten().unwrap_or_default();
+    let opts = options(path, &file::File::parse(&text));
+    opts.iter().find(|o| o.def.target == Target::Light(Light::Rays)).and_then(Opt::value) != Some(0.0)
+}
+
 /// What the player should know of the file: over which head, and the words.
 pub(crate) fn trouble() -> Option<(&'static str, String)> {
     let guard = state();
     let s = guard.as_ref()?;
     let unread = s.unread.as_ref().map(|said| ("Settings", said));
-    unread.or_else(|| s.turned_off.as_ref().map(|(_, said)| ("Graphics card", said))).map(|(head, said)| (head, said.clone()))
+    unread.or_else(|| s.turned_off.as_ref().map(|(_, said)| ("Graphics card", said))).map(|(head, said)| (head, in_words(said)))
+}
+
+/// What is said, a line for each: one that is the name of a text is that text. (The settings are read before the player's language is known.)
+fn in_words(said: &str) -> String {
+    said.split('\n').map(|line| xiaohu_native_core::i18n::lookup(line).unwrap_or(line)).collect::<Vec<_>>().join(" ")
 }
 
 /// Beside the settings: the option the card was lost with, for the next start.
@@ -645,6 +880,65 @@ pub(crate) fn was_lost_with_pieces_away() -> bool {
     state().as_ref().is_some_and(|s| lost_with(&pieces_away(&s.path), VERSION))
 }
 
+/// Beside the settings: a Radeon was lost while "60 fps" was on (`panels/f1/base/begin.rs`). The launcher looks for it too (`Test-NativeSixtyLost`).
+fn with_sixty(settings: &Path) -> PathBuf {
+    settings.with_file_name("lost-sixty.txt")
+}
+
+pub(crate) fn notes_sixty(settings: &Path) -> std::io::Result<()> {
+    std::fs::write(with_sixty(settings), VERSION.trim())
+}
+
+/// The card's device is gone, and "60 fps" was on: the next start is without it, whether it was why or not. (The program ends now.)
+pub(crate) fn lost_with_sixty() {
+    let Some(noted) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| notes_sixty(&s.path))) else { return };
+    match noted {
+        Ok(()) => tracing::warn!("settings: the card was lost with \"60 fps\" on: it is off from the next start on, until somebody turns it on again"),
+        Err(e) => tracing::warn!("settings: the next start does not know what the card was lost with: {e}"),
+    }
+}
+
+/// Whether that was so in the last run. It is asked once, and the note goes with it.
+pub(crate) fn was_lost_with_sixty(settings: &Path) -> bool {
+    match std::fs::remove_file(with_sixty(settings)) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            // (Else it would go off at every start, whatever the player chooses.)
+            tracing::warn!("settings: {} cannot be taken away, so nobody listens to it: {e}", with_sixty(settings).display());
+            false
+        }
+    }
+}
+
+/// The last run lost the card with "60 fps" on, which held the rays off and is off itself now: they rest in this start all the same.
+static RAYS_REST: AtomicBool = AtomicBool::new(false);
+/// What the player is told of that.
+const RESTING: &str = "look.sixty.rays_rest";
+
+/// Before [`load`].
+pub(crate) fn rays_rest() {
+    RAYS_REST.store(true, Relaxed);
+}
+
+/// Whether a Radeon will draw, as far as the player chose the card.
+fn is_for_a_radeon(opts: &[Opt]) -> bool {
+    let chosen = opts.iter().find(|o| o.def.target == Target::Ours(Ours::Adapter)).and_then(Opt::value);
+    classic::drawing(chosen, &crate::render::cards_to_choose()).is_some_and(|(name, _)| is_radeon(name))
+}
+
+/// Rays off for this start alone, and told as what [`without_what_lost_the_card`] turned off (`already`). They were not on in the run that lost the card, so
+/// the player's file keeps them, and the next start has them again.
+fn with_rays_at_rest(opts: &mut [Opt], already: Option<(Vec<&'static str>, String)>) -> Option<(Vec<&'static str>, String)> {
+    // (What the environment holds stays, as there. Where nobody chose, the engine has them on.)
+    let Some(o) = opts.iter_mut().find(|o| o.def.key == RAYS && o.env.is_none() && o.value() != Some(0.0)) else { return already };
+    o.pick = choice(o.def, "off").flatten();
+    tracing::warn!("settings: the last run lost the card: {RAYS} is off for this start alone, and stays as chosen in the file");
+    let (mut keys, said) = already.unwrap_or_default();
+    keys.push(RAYS);
+    Some((keys, if said.is_empty() { RESTING.to_owned() } else { format!("{said}\n{RESTING}") }))
+}
+
 /// Whether the file names this version. (It stays until another version is lost with it: it counts for its own alone.)
 fn lost_with(file: &Path, version: &str) -> bool {
     std::fs::read_to_string(file).is_ok_and(|text| !text.trim().is_empty() && text.trim() == version.trim())
@@ -721,7 +1015,7 @@ fn tell(o: &Opt) {
         Target::FrameWarp => crate::render::warp::ask(value == Some(1.0)),
         Target::FrameWarpReach => crate::render::warp::ask_reach(value),
         Target::NvapiCvv => crate::render::cvv::ask(value == Some(1.0)),
-        Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
+        Target::ScreenEffect(effect) => engine::effects::keep(effect, value.or_else(|| o.unblurred()) != Some(0.0)),
         Target::Darkening => engine::effects::darken(value.map(|v| v as f32)),
         Target::Light(of) => crate::render::light::set(of, value),
         Target::MipBias => crate::render::samplers::set_bias(value),
@@ -891,6 +1185,7 @@ pub(crate) fn shown() -> Vec<Shown> {
             flare_floor::KEY => o.own.map(|own| o.text(flare_floor::expected(None, own, output, external).unwrap_or(own))).unwrap_or_default(),
             "dlss_preset" if crate::render::dlss::card_defaults_on() => "auto".to_owned(),
             by_screen::ROW if by_screen::number().is_some() => by_screen::number().unwrap_or_default().to_string(),
+            _ if o.unblurred().is_some() => o.text(0.0),
             "draw_distance" if opt_scale => format!("{:.0}%", optimised::draw_scale_with(true).unwrap_or(1.0) * 100.0),
             "car_detail_distance" if opt_on && !o.alone => o.text(optimised::car_detail_with(true).unwrap_or(1.0)),
             _ => o
@@ -1426,6 +1721,7 @@ extern "system" fn lod_init() {
         }
         CHECK_DRAW.store(true, Release);
     }
+    engine::model_detail::started();
 }
 
 extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
@@ -1587,6 +1883,13 @@ extern "system" fn asked(manager: usize) -> u64 {
         && by_screen::follow(s)
     {
         s.changed.push(by_screen::ROW);
+        CHANGED.store(true, Release);
+    }
+    if sooner::due()
+        && let Some(s) = state().as_mut()
+        && sooner::follow(s)
+    {
+        s.changed.push(sooner::ROW);
         CHANGED.store(true, Release);
     }
     if CHANGED.load(Acquire)
@@ -2371,6 +2674,50 @@ mod tests {
     }
 
     #[test]
+    fn the_suns_rays_out_of_classic_are_the_engines_own_only_where_that_is_asked_for() {
+        // The file, what Classic has and whether its mode says so, the switch: what counts then, and whether something was taken back.
+        let of = |file: &str, classic: Option<f64>, by_mode: bool, not_by_classic: bool| {
+            let mut all = opts(file);
+            (opt(&mut all, RAYS).classic, opt(&mut all, RAYS).by_mode) = (None, false);
+            if !file.contains("ray_reconstruction") {
+                opt(&mut all, "ray_reconstruction").classic = None;
+            }
+            (opt(&mut all, SUN_RAYS).classic, opt(&mut all, SUN_RAYS).by_mode) = (classic, by_mode);
+            let back = sun_rays_by_classic(&mut all, not_by_classic);
+            (opt(&mut all, SUN_RAYS).value(), back)
+        };
+        let [low, medium, high] = [0.0, 1.0, 2.0].map(Some);
+        assert_eq!(of("", high, false, true), (None, true));
+        assert_eq!(of("", medium, false, true), (None, true));
+        assert_eq!(of("", high, false, false), (high, false), "by itself: as ever");
+        // What is chosen here stays, whatever Classic has, and so does what a mode asks for.
+        assert_eq!(of("rt_directional_shadows = high\n", high, false, true), (high, false));
+        assert_eq!(of("rt_directional_shadows = medium\n", low, false, true), (medium, false));
+        assert_eq!(of("rt_directional_shadows = own\n", high, false, true), (None, false));
+        assert_eq!(of("", high, true, true), (high, false));
+        // Nothing to take back, no rays at all, or Ray Reconstruction from the start.
+        assert_eq!([None, low].map(|classic| of("", classic, false, true)), [(None, false), (low, false)]);
+        assert_eq!(of("ray_tracing = off\n", high, false, true), (high, false));
+        assert_eq!(of("ray_reconstruction = on\n", high, false, true), (high, false));
+        assert_eq!(of("ray_reconstruction = off\n", high, false, true), (None, true));
+        // The lamps' are another option.
+        let mut all = opts("");
+        opt(&mut all, LAMPS).classic = high;
+        opt(&mut all, SUN_RAYS).classic = None;
+        sun_rays_by_classic(&mut all, true);
+        assert_eq!(opt(&mut all, LAMPS).value(), high);
+    }
+
+    #[test]
+    fn the_launcher_says_that_the_suns_rays_were_chosen_for_native() {
+        assert!(sun_rays_chosen_for_native(Some("rt_directional_shadows")));
+        assert!(sun_rays_chosen_for_native(Some("ray_reconstruction,frame_generation, rt_directional_shadows")));
+        assert!([None, Some(""), Some("frame_generation"), Some("rt_local_shadows")].into_iter().all(|raw| !sun_rays_chosen_for_native(raw)));
+        // The word is nobody else's.
+        assert_eq!(chosen_for_native(Some("rt_directional_shadows")), (false, false));
+    }
+
+    #[test]
     fn card_defaults_drop_launcher_by_mode_preset_but_keep_every_player_choice() {
         let mut all = opts("");
         {
@@ -2516,6 +2863,45 @@ mod tests {
         opts.iter_mut().find(|o| o.def.key == "ray_tracing").unwrap().env = Some(1.0);
         assert!(without_what_lost_the_card(&path, &mut opts).is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "ray_tracing = hardware\n");
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    /// Behind a card lost with "60 fps" on the rays a player chose rest for one start: they are told of as what a loss turned off, and the file keeps them.
+    #[test]
+    fn rays_rest_for_one_start_and_the_file_keeps_them() {
+        let at = std::env::temp_dir().join(format!("xiaohu-native-rays-rest-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let path = at.join("settings.ini");
+        let text = "ray_tracing = hardware\nvignette = on\n";
+        let rays = |opts: &[Opt]| opts.iter().find(|o| o.def.key == RAYS).unwrap().value();
+        let read = |text: &str| {
+            let mut opts = options(&path, &file::File::parse(text));
+            // (Whatever this PC's environment says.)
+            opts.iter_mut().find(|o| o.def.key == RAYS).unwrap().env = None;
+            opts
+        };
+        std::fs::write(&path, text).unwrap();
+        let mut opts = read(text);
+        assert_eq!(rays(&opts), Some(1.0));
+        assert_eq!(with_rays_at_rest(&mut opts, None), Some((vec![RAYS], RESTING.to_owned())));
+        assert_eq!((rays(&opts), std::fs::read_to_string(&path).unwrap()), (Some(0.0), text.to_owned()));
+        // The start after it has them.
+        assert_eq!(rays(&read(&std::fs::read_to_string(&path).unwrap())), Some(1.0));
+        // Off already, by the player or because the loss itself turned them off: nothing more is said.
+        let mut opts = read("ray_tracing = off\n");
+        assert_eq!(with_rays_at_rest(&mut opts, None), None);
+        std::fs::write(loss(&path), RAYS).unwrap();
+        let mut opts = read(text);
+        let off = after_a_loss(&path, &mut opts, false);
+        assert!(off.is_some() && with_rays_at_rest(&mut opts, off.clone()) == off);
+        // Said outside: it stays.
+        let mut opts = read(text);
+        opts.iter_mut().find(|o| o.def.key == RAYS).unwrap().env = Some(1.0);
+        assert_eq!((with_rays_at_rest(&mut opts, None), rays(&opts)), (None, Some(1.0)));
+        // Beside something else that went off both are said, this one in the player's language.
+        let (keys, said) = with_rays_at_rest(&mut read(text), Some((vec!["neural_rendering"], "Another line.".into()))).unwrap();
+        assert_eq!((keys, in_words(&said)), (vec!["neural_rendering", RAYS], format!("Another line. {}", xiaohu_native_core::i18n::text(RESTING))));
+        assert!(xiaohu_native_core::i18n::lookup(RESTING).is_some());
         std::fs::remove_dir_all(&at).unwrap();
     }
 
@@ -2692,5 +3078,103 @@ mod tests {
             assert_eq!(get(block, "small_cull_threshold"), Some(0.0));
             assert_eq!(otherwise_with(&s_detail, block, true), "");
         }
+    }
+
+    #[test]
+    fn first_start_ignores_old_classic_rr_fg_but_respects_launcher_native_choices_and_prior_saves() {
+        let mut all = opts("");
+        (opt(&mut all, "ray_reconstruction").classic, opt(&mut all, "ray_reconstruction").by_mode) = (Some(1.0), false);
+        (opt(&mut all, "frame_generation").classic, opt(&mut all, "frame_generation").by_mode) = (Some(1.0), false);
+        let written = first_start_without_classic_rr_fg(&mut all, false, false);
+        assert_eq!(written, vec![("ray_reconstruction", "picture"), ("frame_generation", "picture")]);
+        assert_eq!(opt(&mut all, "ray_reconstruction").value(), Some(0.0));
+        assert_eq!(opt(&mut all, "frame_generation").value(), Some(0.0));
+
+        // Written into a newly created settings.ini, later starts keep both off even while Classic still has them on.
+        let mut ini = file::File::parse(&file::default_text());
+        for (key, section) in &written {
+            ini.set(key, "off", section);
+        }
+        let mut later = opts(&ini.text());
+        (opt(&mut later, "ray_reconstruction").classic, opt(&mut later, "ray_reconstruction").by_mode) = (Some(1.0), false);
+        (opt(&mut later, "frame_generation").classic, opt(&mut later, "frame_generation").by_mode) = (Some(1.0), false);
+        assert_eq!(opt(&mut later, "ray_reconstruction").value(), Some(0.0));
+        assert_eq!(opt(&mut later, "frame_generation").value(), Some(0.0));
+
+        // A choice made in the launcher while Native was selected (XIAOHU_NATIVE_CHOSEN) is respected on first start.
+        assert_eq!(chosen_for_native(None), (false, false));
+        assert_eq!(chosen_for_native(Some("frame_generation")), (false, true));
+        assert_eq!(chosen_for_native(Some("ray_reconstruction, frame_generation")), (true, true));
+        let mut keep_fg_only = opts("");
+        (opt(&mut keep_fg_only, "ray_reconstruction").classic, opt(&mut keep_fg_only, "ray_reconstruction").by_mode) = (Some(1.0), false);
+        (opt(&mut keep_fg_only, "frame_generation").classic, opt(&mut keep_fg_only, "frame_generation").by_mode) = (Some(1.0), false);
+        assert_eq!(first_start_without_classic_rr_fg(&mut keep_fg_only, false, true), vec![("ray_reconstruction", "picture")]);
+        assert_eq!((opt(&mut keep_fg_only, "ray_reconstruction").value(), opt(&mut keep_fg_only, "frame_generation").value()), (Some(0.0), Some(1.0)));
+
+        // Explicit Native choices (file or env) and launcher Play-mode defaults (`by_mode`) stay untouched.
+        let mut native_pick = opts("ray_reconstruction = on\nframe_generation = 2x\n");
+        (opt(&mut native_pick, "ray_reconstruction").classic, opt(&mut native_pick, "ray_reconstruction").by_mode) = (Some(1.0), false);
+        (opt(&mut native_pick, "frame_generation").classic, opt(&mut native_pick, "frame_generation").by_mode) = (Some(1.0), false);
+        assert!(first_start_without_classic_rr_fg(&mut native_pick, false, false).is_empty());
+        assert_eq!((opt(&mut native_pick, "ray_reconstruction").value(), opt(&mut native_pick, "frame_generation").value()), (Some(1.0), Some(1.0)));
+
+        let mut by_env = opts("");
+        opt(&mut by_env, "ray_reconstruction").env = Some(1.0);
+        opt(&mut by_env, "ray_reconstruction").classic = Some(1.0);
+        (opt(&mut by_env, "frame_generation").classic, opt(&mut by_env, "frame_generation").by_mode) = (Some(1.0), true);
+        assert!(first_start_without_classic_rr_fg(&mut by_env, false, false).is_empty());
+        assert_eq!((opt(&mut by_env, "ray_reconstruction").value(), opt(&mut by_env, "frame_generation").value()), (Some(1.0), Some(1.0)));
+
+        // Missing settings.ini: untouched launcher-seeded saves still count as first start,
+        // while saves written/updated by Native itself or post-start markers mark a returning player.
+        let dir = std::env::temp_dir().join(format!("xiaohu-first-start-12b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let slot_dir = dir.join("saves").join("00000001").join("scid");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let path = dir.join("settings.ini");
+        assert!(is_first_native_start(&path), "empty saves folder is a first start");
+
+        let slot1 = slot_dir.join("slot1");
+        let seed = dir.join("seeded-from.txt");
+        let sum = "a".repeat(64);
+        let past = std::time::SystemTime::now() - Duration::from_secs(30);
+        std::fs::write(&slot1, b"classic-save").unwrap();
+        std::fs::write(&seed, format!("# seeded\n{sum}  saves\\00000001\\scid\\slot1\n")).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&slot1).unwrap().set_modified(past).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&seed).unwrap().set_modified(past).unwrap();
+        assert!(is_first_native_start(&path), "untouched Classic save copy still counts as first start");
+
+        std::fs::write(&slot1, b"native-updated-save").unwrap();
+        assert!(!is_first_native_start(&path), "seeded save overwritten by Native marks a returning player even without settings.ini");
+
+        std::fs::OpenOptions::new().write(true).open(&slot1).unwrap().set_modified(past).unwrap();
+        let slot2 = slot_dir.join("slot2");
+        std::fs::write(&slot2, b"native-new-slot").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&slot2).unwrap().set_modified(past).unwrap();
+        assert!(!is_first_native_start(&path), "new save not listed in seeded-from.txt marks a returning player");
+
+        std::fs::remove_file(&slot2).unwrap();
+        std::fs::remove_file(&seed).unwrap();
+        assert!(!is_first_native_start(&path), "unseeded save in Native folder marks a returning player");
+
+        std::fs::remove_dir_all(dir.join("saves")).unwrap();
+        let menu = dir.join("menu_style.ini");
+        for (text, first) in [("mods = 1\n", true), ("vise = 0\r\nmods = 1\r\n", true), ("mods = 1\nlanguage = de\n", false), ("", false)] {
+            std::fs::write(&menu, text).unwrap();
+            assert_eq!(is_first_native_start(&path), first, "the launcher's switches of mods alone are no sign of a player: {text:?}");
+        }
+        std::fs::remove_file(&menu).unwrap();
+        for marker in ["menu_style.ini", "profiles.txt", "benchmark.txt"] {
+            let m = dir.join(marker);
+            std::fs::write(&m, "x").unwrap();
+            assert!(!is_first_native_start(&path), "{marker} marks a returning player");
+            std::fs::remove_file(&m).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("GraphicsProfiles")).unwrap();
+        assert!(!is_first_native_start(&path), "GraphicsProfiles folder marks a returning player");
+        std::fs::remove_dir_all(dir.join("GraphicsProfiles")).unwrap();
+        std::fs::write(&path, file::default_text()).unwrap();
+        assert!(!is_first_native_start(&path), "existing settings.ini marks a returning player");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

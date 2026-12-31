@@ -6,6 +6,8 @@
 //!
 //! `XIAOHU_NATIVE_PC_WORLD_JOBS=1` ([`WORLD_JOBS`]) takes [`simulation`] alone: the engine's own jobs in fewer steps, with the same result. Nothing moves less
 //! often by it. `XIAOHU_NATIVE_FAST_SIM=1` has [`entity_rates`] with it, which lets people, cars and effects far away or out of sight move less often.
+//! `XIAOHU_NATIVE_FAR_RATES=1` ([`Rates::Gentle`], and `2`: [`Rates::World`]) has those rates alone, without the two passes for sound and for what is to be loaded: 77 places of the title's
+//! code fewer, and at the 30 frames a second of a full processor these two leave nothing out anyway.
 mod entity_rates;
 mod simulation;
 
@@ -43,13 +45,32 @@ struct Plan {
     reads: Vec<ClockRead>,
 }
 
+/// Which rates go in: all of them, those of what is in the world, or of these only what no clock runs slower by and nobody in the world can miss: whoever is out
+/// of sight moves five times a second at the least, and of what a parked car does only what comes out the same is left out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rates {
+    All,
+    World,
+    Gentle,
+}
+
 fn enabled(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
-/// What goes in: nothing, or the jobs, and whether the rates with them.
-fn asked(all: bool, jobs: bool) -> Option<bool> {
-    (all || jobs).then_some(all)
+/// `1`, or `2`: as far as it goes, and in missions too (`entity_rates/whole.rs`). That one is for a test: what it wins is the most there is to win.
+fn far_rates(value: Option<&str>) -> Option<Rates> {
+    match value {
+        Some("1") => Some(Rates::Gentle),
+        Some("2") => Some(Rates::World),
+        _ => None,
+    }
+}
+
+/// What goes in: nothing, or whether the jobs, and which rates.
+fn asked(all: bool, world: Option<Rates>, jobs: bool) -> Option<(bool, Option<Rates>)> {
+    let rates = if all { Some(Rates::All) } else { world };
+    (jobs || rates.is_some()).then_some((jobs || all, rates))
 }
 
 /// All ranges must belong to mapped, readable code. No concurrent patchers.
@@ -76,15 +97,17 @@ unsafe fn same(base: usize, start: usize, end: usize, expected: &str) -> bool {
 }
 
 impl Plan {
-    /// `rates`: also what makes things move less often.
-    unsafe fn prepare(base: usize, rates: bool) -> Result<Self, String> {
+    /// `jobs`: the title's own jobs in fewer steps. `rates`: what makes things move less often.
+    unsafe fn prepare(base: usize, jobs: bool, rates: Option<Rates>) -> Result<Self, String> {
         let mut plan = Plan::default();
         // SAFETY: install checked the build. Modules only populate the plan and their
         // private state here, and have no callers until all hooks have been placed.
         unsafe {
-            simulation::prepare(base, &mut plan)?;
-            if rates {
-                entity_rates::prepare(base, &mut plan)?;
+            if jobs {
+                simulation::prepare(base, &mut plan)?;
+            }
+            if let Some(rates) = rates {
+                entity_rates::prepare(base, &mut plan, rates)?;
             }
         }
         let mut sites = Vec::new();
@@ -149,16 +172,21 @@ impl Plan {
 /// Called once on the first thread with the verified Native image, before the engine runs.
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     let jobs = WORLD_JOBS.wanted();
-    let Some(rates) = asked(enabled(std::env::var("XIAOHU_NATIVE_FAST_SIM").ok().as_deref()), jobs) else {
+    let all = enabled(std::env::var("XIAOHU_NATIVE_FAST_SIM").ok().as_deref());
+    let world = far_rates(std::env::var("XIAOHU_NATIVE_FAR_RATES").ok().as_deref());
+    let Some((steps, rates)) = asked(all, world, jobs) else {
         return Ok(());
     };
     if crate::title::BUILD != BUILD {
         tracing::warn!("fast simulation: unsupported build, left off");
         return Ok(());
     }
-    match unsafe { Plan::prepare(base, rates) } {
+    match unsafe { Plan::prepare(base, steps, rates) } {
         Ok(plan) => {
             unsafe { plan.apply() }?;
+            if let Some(rates) = rates {
+                tracing::info!(?rates, "far things: what is far away or out of sight moves less often; not in missions, in cutscenes, nor right behind a cut");
+            }
             if jobs {
                 WORLD_JOBS.is_there("the world's own jobs take fewer steps");
             }
@@ -195,9 +223,19 @@ mod tests {
 
     #[test]
     fn the_jobs_alone_never_bring_the_rates_with_them() {
-        assert_eq!(asked(false, false), None);
-        assert_eq!(asked(false, true), Some(false));
-        assert_eq!([asked(true, false), asked(true, true)], [Some(true); 2]);
+        assert_eq!(asked(false, None, false), None);
+        assert_eq!(asked(false, None, true), Some((true, None)));
+        assert_eq!([asked(true, None, false), asked(true, Some(Rates::Gentle), true)], [Some((true, Some(Rates::All))); 2]);
+    }
+
+    #[test]
+    fn the_worlds_rates_bring_neither_the_jobs_nor_the_sound() {
+        let [gentle, world] = [Rates::Gentle, Rates::World].map(Some);
+        assert_eq!([None, Some("0"), Some("1"), Some("2"), Some("3")].map(far_rates), [None, None, gentle, world, None]);
+        for rates in [gentle, world] {
+            assert_eq!(asked(false, rates, false), Some((false, rates)));
+            assert_eq!(asked(false, rates, true), Some((true, rates)));
+        }
     }
 
     #[test]
