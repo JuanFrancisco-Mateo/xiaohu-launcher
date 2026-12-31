@@ -57,8 +57,6 @@ const ROOM: u64 = 384 << 20;
 const STEADY: Duration = Duration::from_secs(10);
 /// Where they move seldom ([`Card::fetch_back_seldom`]), not again sooner than that after they began to. (Without it a player's session of 47 minutes had eight times.)
 const APART: Duration = Duration::from_secs(300);
-/// The card is short of memory when Windows lets us have less than so much more.
-const SHORT: u64 = 768 << 20;
 /// Textures beside the card come back when there is room for them and so much more.
 const COMFORT: i64 = 512 << 20;
 /// Rows are laid out in buffers of so many bytes, of which there are so many while the card is busy with some.
@@ -949,7 +947,7 @@ pub(super) struct Card {
     woken: [Event; 2],
     adapter: Option<IDXGIAdapter3>,
     failures: Mutex<Vec<String>>,
-    /// Free bytes wanted while generated pictures wait to come back (0: usual [`SHORT`]).
+    /// Free bytes wanted while generated pictures wait to come back (0: usual [`super::card::SHORT`]).
     want_free: AtomicU64,
     pub(super) counts: Counts,
 }
@@ -1595,7 +1593,7 @@ impl Card {
         heaps.iter().flatten().flatten().filter(|h| h.beside == beside).fold((0, 0), |(all, free), h| (all + h.bytes, free + h.bytes - h.used))
     }
 
-    /// Raises the short-of-memory floor while generated pictures wait for room (0: back to [`SHORT`]).
+    /// Raises the short-of-memory floor while generated pictures wait for room (0: back to [`super::card::SHORT`]).
     pub(super) fn set_want_free(&self, bytes: u64) {
         self.want_free.store(bytes, Relaxed);
     }
@@ -1613,8 +1611,7 @@ impl Card {
         let given = guard::given(room);
         self.given.store(given, Relaxed);
         let room = limit::of(given);
-        let fg_floor = SHORT.saturating_add(guard::fg_room_unallocated()).min(room / 2);
-        let floor = SHORT.max(self.want_free.load(Relaxed)).max(fg_floor);
+        let floor = guard::short_line(room).max(self.want_free.load(Relaxed));
         let free = room.saturating_sub(used);
         self.short.store(guard::is_short(free, floor, self.short.load(Relaxed)) || super::unseen::is_in_the_way(), Relaxed);
         self.rank_early.store(

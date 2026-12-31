@@ -240,8 +240,11 @@ pub(super) fn look() {
             },
         ),
     );
-    let free = raw.map(|[used, room]| super::limit::of(super::guard::given(room)).saturating_sub(used));
-    IS_SHORT.store(free.is_some_and(|free| super::guard::is_short(free, SHORT, short())), Relaxed);
+    let free = raw.map(|[used, room]| {
+        let room = super::limit::of(super::guard::given(room));
+        (room.saturating_sub(used), super::guard::short_line(room))
+    });
+    IS_SHORT.store(free.is_some_and(|(free, line)| super::guard::is_short(free, line, short())), Relaxed);
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.

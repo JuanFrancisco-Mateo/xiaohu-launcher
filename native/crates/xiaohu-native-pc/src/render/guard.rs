@@ -592,6 +592,16 @@ pub(super) fn fg_room_unallocated() -> u64 {
     if FG_LIVE.load(Relaxed) { 0 } else { fg_room_reserved() }
 }
 
+/// Free bytes below which the card is short of memory ([`super::card::SHORT`]): with `fg_room` on, that plus what frame generation has yet to take of the
+/// budget, as [`super::files_card`] counts it, so what is only kept goes back before it takes it (never more than half the budget).
+pub(super) fn short_line(room: u64) -> u64 {
+    short_line_with(room, fg_room_unallocated())
+}
+
+fn short_line_with(room: u64, unallocated: u64) -> u64 {
+    super::card::SHORT.max(super::card::SHORT.saturating_add(unallocated).min(room / 2))
+}
+
 /// Called when the player confirms `frame_generation` in F1 (`count == 0`: off, `> 0`: 2x..6x).
 pub(super) fn player_chose_fg(count: u32) {
     if KEEP_FULL.load(Relaxed) {
@@ -1078,6 +1088,19 @@ mod tests {
         assert_eq!(soft_reserve(4_096 * MIB), 1_024 * MIB);
         assert_eq!(soft_reserve(7_083 * MIB), 7_083 * MIB / 6);
         assert_eq!(soft_reserve(14_913 * MIB), 14_913 * MIB / 6);
+    }
+
+    #[test]
+    fn a_short_card_keeps_the_room_frame_generation_has_not_taken_yet() {
+        let short = super::super::card::SHORT;
+        assert_eq!(short_line_with(11_132 * MIB, 0), short);
+        // 1440p DLSS 2x: 531 MiB held free are counted as already gone, so kept textures go back before they take them.
+        assert_eq!(short_line_with(11_132 * MIB, 531 * MIB), short + 531 * MIB);
+        // 800 MiB free of a 12 GB card: short with the room held, though it is above `SHORT`.
+        assert!(is_short(800 * MIB, short_line_with(11_132 * MIB, 531 * MIB), false) && !is_short(800 * MIB, short, false));
+        // Never more than half the budget, and never less than `SHORT`.
+        assert_eq!(short_line_with(2_000 * MIB, 918 * MIB), 1_000 * MIB);
+        assert_eq!(short_line_with(1_024 * MIB, 918 * MIB), short);
     }
 
     #[test]

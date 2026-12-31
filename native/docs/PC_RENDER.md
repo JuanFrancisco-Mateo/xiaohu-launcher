@@ -518,7 +518,8 @@ count by how much of their used bytes is in view (`files_card.rs`, `rank`; a qua
 view never ranks below normal (and comes back to normal at once when shown again). On a card with room nothing is ranked at all. `XIAOHU_NATIVE_TEXTURES_RANK=0`: all of
 them alike, as before. When what lies outside changes by 64 MiB the log says of which rank it is, by Windows' own count (`strayed.rs`, loaded from `gdi32.dll` at run time). The order in which the game gives back:
 
-1. What is only kept for later: the files' textures nobody shows, empty heaps. (Short of memory is a card with less than 768 MiB free; it is so until 832 are.)
+1. What is only kept for later: the files' textures nobody shows, empty heaps. (Short of memory is a card with less than 768 MiB free; it is so until 832 are.
+   With `XIAOHU_NATIVE_FG_ROOM=1` that line also counts what frame generation has yet to take of the budget, so the kept go back before it takes it, as `files_card` already did; `guard::short_line`.)
    These textures also give way when Windows has had 64 MiB more outside for four seconds than while the card had room, whatever it says is free
    (`unseen.rs`). From then on they leave 512 MiB and what went out free beyond what they always do, 256 MiB more every ten seconds while it is still out (every
    thirty once that much is free), and 3 GiB or a quarter of the card at the most. As long as some are left to go, textures move into new heaps to bring
@@ -1341,7 +1342,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `XIAOHU_NATIVE_NO_FILM_GRAIN=1` | The noise the engine lays over the picture is left out, as with Classic's `film_grain` (`engine/effects.rs`; off by itself). The log says how much noise the engine asked for, the first time it asks for any |
 | `XIAOHU_NATIVE_WORK_SPLIT_BUFFERS=1` | GPU timestamp queries have one placed buffer per list, and their clock is made at the start (`render/work.rs`; off by itself until a run has shown it) |
 | `XIAOHU_NATIVE_FG_KEEP_FULL=1` | generated pictures stay when the card's memory is full, up to a last limit (`render/guard.rs`; F1 has it as "Keep frame gen when memory is full", off by itself) |
-| `XIAOHU_NATIVE_FG_ROOM=1` | holds unallocated frame-generation card memory free from the start and keeps file-heap compaction slack on, taking from textures nobody shows first without double-counting once live (`render/guard.rs`, `render/files.rs`; F1 and launcher have it as "Keep room for frame generation", off by itself) |
+| `XIAOHU_NATIVE_FG_ROOM=1` | holds unallocated frame-generation card memory free from the start and keeps file-heap compaction slack on, taking from textures nobody shows first without double-counting once live (`render/guard.rs`, `render/files.rs`, `render/card.rs`; F1 and launcher have it as "Keep room for frame generation", off by itself) |
 | `XIAOHU_NATIVE_STREAM_THREAD_NORMAL=0` | with four threads or fewer the engine's low threads, its loader of the world among them, stand behind the workers again (`system/threads.rs`; with more they always do) |
 | `XIAOHU_NATIVE_SIX_AS_FOUR=1` | with five or six threads: few workers look for jobs, and the engine's low threads stand at normal, as with four (`xiaohu-native-core`, `few.rs`; with `XIAOHU_NATIVE_READS_NO_STARVE=1` that too). Off by itself until a run has shown it |
 | `XIAOHU_NATIVE_EIGHT_AS_FOUR=1` | with five to eight threads: what `SIX_AS_FOUR` and `READS_NO_STARVE` do, and the thread that sends textures to the card, and the unpacking of reads that waited 50 ms, stand beside the engine's workers, not under them (`few.rs`, `system/reads.rs`, `render/lend.rs`). For textures that come late on a full processor. Off by itself until a run has shown it |
