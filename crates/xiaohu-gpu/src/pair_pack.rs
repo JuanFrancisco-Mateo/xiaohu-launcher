@@ -9,8 +9,10 @@
 //! in the shader cache by the two codes it was made of, and is the same each time.
 //!
 //! What stays ordinary: pipelines without a pixel program (depth, shadows), the quad mask and lean
-//! variants, and a pair with a replaced program that has no build in `pair-pack/`. Of two replaced
-//! ones the builds are taken if they belong together.
+//! variants, a pair with a replaced program that has no build in `pair-pack/`, and a mesh program
+//! with a build there whose pixel program has none: the pixel program made behind a mesh build
+//! (`pack_pixel`) was refused by the host (`0x80070057`). Of two replaced ones the builds are taken
+//! if they belong together.
 
 use crate::pipeline::{Shader, Translated};
 use std::collections::{HashMap, VecDeque};
@@ -103,6 +105,14 @@ fn know(key: (u64, u64), known: Known) {
     map.get_or_insert_with(HashMap::new).insert(key, known);
 }
 
+/// Whether the pair has a build written by hand for the mesh program and none for the pixel
+/// program. The pixel program made behind a mesh build (`pack_pixel`) was refused by the host
+/// (`host mesh pipeline: refused ... 0x80070057`), so such pairs keep their ordinary programs:
+/// the pairs that fit are the ones with builds by hand on both sides, or none.
+fn mesh_only_build(mesh_build: bool, pixel_build: bool) -> bool {
+    mesh_build && !pixel_build
+}
+
 /// The codes of the two stages of a mesh pipeline as a packed pair, if this pair is one. Each
 /// stage: the shader, the translation the pipeline runs, whether that is a variant (quad mask,
 /// lean), and its ordinary code.
@@ -138,10 +148,14 @@ pub(crate) fn pair(
             }
         }
     }
+    if mesh_only_build(mesh.1.replaced, pixel.1.replaced) {
+        know(key, Known::Ordinary);
+        return None;
+    }
     let built = match (mesh.1.replaced, pixel.1.replaced) {
         (false, false) => None,
         (false, true) => Some(crate::shader_replace::pair_pack(&pixel.0.hash, "pixel", pixel.3)),
-        (true, false) => Some(crate::shader_replace::pair_pack(&mesh.0.hash, "mesh", mesh.3)),
+        (true, false) => unreachable!("refused above"),
         (true, true) => {
             let [ms, ps] = [(&mesh.0.hash, "mesh", mesh.3), (&pixel.0.hash, "pixel", pixel.3)]
                 .map(|(hash, stage, code)| crate::shader_replace::pair_pack(hash, stage, code));
@@ -298,7 +312,16 @@ pub(crate) fn log_summary() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Asked, Form, asked_of};
+    use super::{Asked, Form, asked_of, mesh_only_build};
+
+    /// A mesh build with a translated pixel program is not made: the host refused those pairs.
+    #[test]
+    fn a_pixel_program_is_not_made_behind_a_mesh_build() {
+        assert!(mesh_only_build(true, false));
+        assert!(!mesh_only_build(false, false));
+        assert!(!mesh_only_build(false, true));
+        assert!(!mesh_only_build(true, true));
+    }
 
     #[test]
     fn the_switch() {
