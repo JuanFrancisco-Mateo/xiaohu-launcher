@@ -80,7 +80,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Texture LOD bias | menu `mip_bias` | works; Off keeps what the engine adds for its upscaler, any other choice stands in its place (0.00: nothing is added) |
-| Anisotropic filtering | menu `aniso` | nat-menu (the native program reads `XIAOHU_NATIVE_ANISO` at its start; the row has to hand it over) |
+| Anisotropic filtering | menu `aniso` | works from the next start: handed over as `XIAOHU_NATIVE_ANISO` (`panels/f1/base/begin.rs`); a value set outside is read first (`panels/f1/extra.rs`) |
 | Temporal anti-aliasing | `taa` | works |
 | Draw distance | `draw_distance` | works |
 | Car detail distance | `car_detail_distance` | works (`engine/car_detail.rs`) |
@@ -262,7 +262,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | 8 GB mode (beta) | menu `eight_gb` | next start (`XIAOHU_NATIVE_EIGHT_GB_MODE`, `render/limit.rs`); off by itself, and not in shared settings |
 | Video memory limit | menu `card_budget` | works (`rows::set`, at once): `XIAOHU_NATIVE_CARD_BUDGET_MB`, `render/limit.rs`. Without a value: what Windows gives |
 | Unpacked textures on disk | menu `texture_store` | works from the next start on: `XIAOHU_NATIVE_DSTORAGE_CACHE_GB`, off by itself |
-| Streaming budget | menu `stream_budget` | nat-menu (the native program reads `XIAOHU_NATIVE_STREAM_BUDGET_MB` at its start; the row has to hand it over) |
+| Streaming budget | menu `stream_budget` | works from the next start: handed over as `XIAOHU_NATIVE_STREAM_BUDGET_MB` (`panels/f1/base/begin.rs`); the program reads it at its start (`start.rs`) |
 | REBAR MEMORY | menu `rebar` | nothing to change: the renderer writes into the card's memory directly where it can, and copies what it writes there where it cannot |
 | REVERSE REBAR | menu `rrb` | works (`rows::set`, at once): `XIAOHU_NATIVE_RRB`. Textures of the files the card has no room for lie in the PC's memory |
 | RAM→VRAM texture cache | menu `host_cache` | works (`rows::set`, at once): `auto` (default, a quarter of the PC's memory at the most), `0`/off, or a fixed 256 MiB–16 GiB. Textures evicted from VRAM are kept in GPU-visible system memory and restored by the copy queue |
@@ -372,9 +372,9 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | FULLSCREEN (NO BORDER) | menu `display_mode` | works |
 | HDR (TURN ON WINDOWS HDR) | menu `hdr` | works |
 | HDR PAPER WHITE | menu `hdr_paper_white` | nat-menu (`XIAOHU_NATIVE_HDR_PAPER_WHITE` at the start, then at once: `render/hdr.rs` `set_white`); the interface only |
-| HDR PEAK BRIGHTNESS | menu `hdr_max_nits` | nat-menu (the native program reads `XIAOHU_NATIVE_HDR_MAX_NITS` at its start; the row has to hand it over) |
+| HDR PEAK BRIGHTNESS | menu `hdr_max_nits` | works from the next start: handed over as `XIAOHU_NATIVE_HDR_MAX_NITS` (`panels/f1/base/begin.rs`); a value set outside is read first (`panels/f1/extra.rs`) |
 | Sync interval | `sync_interval` | works. Not chosen, no present waits for the screen, and the row says 0 |
-| TEARING (NO VSYNC) | menu `tearing` | nat-menu (the native program reads `XIAOHU_NATIVE_NO_TEARING` at its start; the row has to hand it over) |
+| TEARING (NO VSYNC) | menu `tearing` | works from the next start: handed over as `XIAOHU_NATIVE_NO_TEARING` (`panels/f1/base/begin.rs`), either word sets the other (`XIAOHU_NATIVE_TEARING` is the row's own, `panels/f1/extra.rs`) |
 | FRAME PACING | menu `pace` | works |
 
 ### Start
@@ -422,7 +422,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Panel shown | menu `panel_shown` | nat-f3 draws it; the row is nat-menu's |
-| Performance panel at start (F9) | menu `perf_overlay` | nat-menu (the native program reads `XIAOHU_NATIVE_PERF_OVERLAY` at its start; the row has to hand it over) |
+| Performance panel at start (F9) | menu `perf_overlay` | works from the next start: handed over as `XIAOHU_NATIVE_PERF_OVERLAY` (`panels/f1/base/begin.rs`); a value set outside is read first (`panels/f1/extra.rs`) |
 | SEE-THROUGH | menu `stats_see` | nat-f3 draws it; the row is nat-menu's |
 | FPS AND FRAME TIME | menu `stats_fps` | nat-f3 draws it; the row is nat-menu's |
 | CONSOLE AND BUILD | menu `stats_game` | nat-f3 draws it; the row is nat-menu's |
@@ -450,7 +450,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
-| Input mode | menu `controls` | nat-menu (the native program reads `XIAOHU_NATIVE_MNK` at its start; the row has to hand it over) |
+| Input mode | menu `controls` | works from the next start: handed over as `XIAOHU_NATIVE_MNK`, with `XIAOHU_NATIVE_NO_PADS`, `XIAOHU_NATIVE_DUALSENSE` and `XIAOHU_NATIVE_PROMPTS` beside it (`panels/f1/base/begin.rs`); the row's own variable is `XIAOHU_NATIVE_CONTROLS` (`panels/f1/extra.rs`) |
 | Mouse and keyboard | controls.ini `enabled` | nat-keys |
 | Keyboard and mouse controls | menu `pc_controls` | works, from the next start: TrueKeys (`native/truekeys`) or Xiaohu Native's own. With TrueKeys the rows of Xiaohu Native's own controls (key bindings, map, wheel, trigger strength of keys, prompts) are left out of the page, and a search finds them dim; sensitivity, up and down swapped, and the camera in vehicles change `truekeys.ini`. A mod in the `mods` folder that brings its own keyboard and mouse has them whatever the row says |
 | Keyboard in the game | menu `game_keyboard` | nat-keys (to be asked) |
@@ -506,7 +506,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | BUTTON PROMPTS | menu `prompts` | works (bindings.ini, next start) |
-| PlayStation pads | menu `dualsense` | nat-menu (the native program reads `XIAOHU_NATIVE_DUALSENSE` at its start; the row has to hand it over) |
+| PlayStation pads | menu `dualsense` | works from the next start: handed over as `XIAOHU_NATIVE_DUALSENSE` (`panels/f1/base/begin.rs`); a value set outside is read first (`panels/f1/extra.rs`) |
 | Controller connection | menu `ds_link` | works at once (`xiaohu-native-input/src/dualsense.rs`) |
 | Other controllers | menu `generic_pads` | nobody |
 | Map controller buttons | controls.ini | nobody |
@@ -610,8 +610,8 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
-| Rain fog fix | menu `rain_range` | nat-menu (the native program reads `XIAOHU_NATIVE_RAIN_FIX` at its start; the row has to hand it over) |
-| Record set guard | menu `record_guard` | nat-menu (the native program reads `XIAOHU_NATIVE_RECORD_GUARD` at its start; the row has to hand it over) |
+| Rain fog fix | menu `rain_range` | always on: the fix is part of this version, so the row shows On and cannot be changed (`panels/f1/base/ready.rs`). `XIAOHU_NATIVE_RAIN_FIX=1` only turns the engine's own default on (`engine/rain.rs`); the row's variable is `XIAOHU_NATIVE_RAIN_RANGE` (`panels/f1/extra.rs`) |
+| Record set guard | menu `record_guard` | works from the next start: handed over as `XIAOHU_NATIVE_RECORD_GUARD` (`panels/f1/base/begin.rs`); a value set outside is read first (`panels/f1/extra.rs`) |
 | Step over game checks | menu `skip_title_asserts` | works (`rows::set`, at once): `XIAOHU_NATIVE_SKIP_TITLE_ASSERTS`, `xiaohu-native-loader/src/crash.rs` |
 
 ## Online
