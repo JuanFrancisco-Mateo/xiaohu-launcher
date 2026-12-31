@@ -329,6 +329,7 @@ fn steady(before: i32, usual: Duration) -> Option<i32> {
 pub(super) fn shown() {
     static RATE: Mutex<Option<Rate>> = Mutex::new(None);
     let (now, drawn) = (Instant::now(), DRAWN.load(Relaxed));
+    crate::system::priority::look(now);
     let (past, slow, felt, stages) = {
         let mut rate = RATE.lock().unwrap_or_else(PoisonError::into_inner);
         let rate = rate.get_or_insert_with(|| Rate::from(now, Duration::ZERO, drawn));

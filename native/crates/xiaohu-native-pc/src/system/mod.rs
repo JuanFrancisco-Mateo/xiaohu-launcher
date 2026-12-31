@@ -23,6 +23,7 @@ mod movies;
 mod network;
 pub(crate) mod pieces;
 mod prepared;
+pub(crate) mod priority;
 pub mod program;
 pub(crate) mod ram;
 mod reads;

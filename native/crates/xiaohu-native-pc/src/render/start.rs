@@ -157,6 +157,7 @@ fn without_it(is_listed: bool) {
 pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
     let device = device.clone();
+    crate::system::priority::begin();
     let folder = folder(places);
     super::work::start(&device);
     prepare::before_play(&device, places);

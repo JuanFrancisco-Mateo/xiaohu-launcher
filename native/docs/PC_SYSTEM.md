@@ -613,6 +613,13 @@ alike: a wish with `SetProcessDefaultCpuSets`, not a mask, taken back at once wh
 excepted. It is offered where two pieces have six cores or more. Nothing of the kind happens by itself: on processors of the same kind some players
 had fewer long frames with it, others more.
 
+`system/priority.rs`. The process's priority class (`XIAOHU_NATIVE_PROCESS_PRIORITY`): unset, `auto`; `above` or `1`, `high`, `off` or `0`. `auto` raises
+the process to `ABOVE_NORMAL_PRIORITY_CLASS` only on a PC with 16 logical processors or more, only while the game's window is in front and only once the
+world is drawn: before that our shader workers fill every processor, and raised they would stand before a voice chat or a recorder for minutes. A fixed
+class is set at the renderer's start. Windows was seen to give the class back to normal while the game ran, so the class is looked at once a second from
+the frame that is shown: put back when it went back to normal, and lowered again when `auto` no longer wants it. Classic's `XIAOHU_PROCESS_PRIORITY`
+measured it on a PC of 16 logical processors: one frame in a hundred over 28 ms with the class kept against 78 without, the longest 33 against 219.
+
 ## The network
 
 `system/network.rs`. None. What the game would send are reports about crashes and about how it is played. Sockets, connections and requests answer with an
