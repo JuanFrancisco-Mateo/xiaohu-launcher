@@ -620,6 +620,7 @@ public static class XiaohuCloudTest {
     foreach ($f in 'list', 'bin') { Put "$($place.Cache)\pipelines\pc\pipelines.$f" ('x' * 65) }
     $s = Get-NativeSetup $exe $place @{ $d = 10 }
     Test-That ($s.Pipelines -and $s.NeedMB -eq 0 -and $s.DriverMB -eq 1024 -and $canSkipEmpty -and -not (Test-NativeCanSkipPrepare $exe $place)) 'made once, it asks for nothing more, and the skip choice is only for missing pipelines'
+    Test-That ((Test-NativeCanSkipPrepare $exe $place @{ Label = 'preload.step.build' }) -and -not (Test-NativeCanSkipPrepare $exe $place @{ Label = 'native.step.programs' })) 'an active pipeline-build step can be skipped even when an earlier prepared.txt is on disk'
     [IO.File]::Delete("$(Split-Path $exe -Parent)\native\$NativeGameProgram")
     # The note that all is made, after another driver or another build of Xiaohu.
     $in = "$(Split-Path $exe -Parent)\native"; $before = 'NVIDIA GeForce RTX 4070 32.0.16.2147'; $after = 'NVIDIA GeForce RTX 4070 32.0.16.3000'
@@ -1465,6 +1466,14 @@ public static class XiaohuCloudTest {
         $rsSizes = @([regex]::Matches($rsRow, 'c\("(\d+x\d+)"') | ForEach-Object { $_.Groups[1].Value }) -join ' '
         Test-That ($rsSizes -and $rsSizes -ceq ($NativeSizes -join ' ')) "full resolution: the launcher knows every size of Native's row and no other ($rsSizes)"
     }
+    # ---- The modes on a screen that is not 16:9 (the same screens as in settings\shape.rs) ----
+    $filled = @(foreach ($s in @(1920, 1080), @(3840, 2160), @(3440, 1440), @(2560, 1080), @(3840, 1600), @(5120, 1440), @(5120, 2160), @(2560, 1600), @(2880, 1920), @(1280, 1024), @(0, 0)) {
+            "$(Get-NativeFilledSize '1920x1080' $s[0] $s[1])/$(Get-NativeFilledSize '2560x1440' $s[0] $s[1])" }) -join ' '
+    Test-That ($filled -ceq ('1920x1080/2560x1440 1920x1080/2560x1440 2560x1080/3440x1440 2560x1080/2560x1080 2560x1080/3440x1440 3840x1080/5120x1440 2560x1080/3440x1440 1920x1200/2560x1600 ' +
+            '1920x1080/2160x1440 1920x1080/2560x1440 1920x1080/2560x1440')) "a mode's picture on a screen of another shape is the one Native makes ($filled)"
+    $wide = @((Get-NativeModeWords 'Series X 1440p (no frame gen)' 3440 1440), (Get-NativeModeWords '2560x1440 output without frame generation.' 3440 1440), (Get-NativeModeWords 'Series X 1440p (no frame gen)' 2560 1440),
+        (Get-NativeModeWords 'Series X 1440p (no frame gen)' 3440 1440 $true), (Get-NativeModeWords '1080p output with frame generation.' 3440 1440 $true), (Get-NativeModeWords 'Series S 1080p + frame gen' 5120 1440 $true)) -join '|'
+    Test-That ($wide -ceq 'Series X 3440x1440 (no frame gen)|3440x1440 output without frame generation.|Series X 1440p (no frame gen)|Series X 1440p (no frame gen)|2560x1080 output with frame generation.|Series S 1080p + frame gen') "the modes' cards say it ($wide)"
     $rowsOf = { param($Rows) (@($Rows.Keys | Sort-Object | ForEach-Object { "$($_.Substring(14))=$($Rows[$_])" }) -join ' ') }
     $fullRows = @((& $rowsOf (Get-NativeFullRows (Get-NativeFullSize 3440 1440) '1')), (& $rowsOf (Get-NativeFullRows (Get-NativeFullSize 5120 1440) 'dlaa')), (& $rowsOf (Get-NativeFullRows $null '1')))
     Test-That (($fullRows -join '|') -ceq ('FRAME_GENERATION=off PC_SCALE=1 RESOLUTION=3440x1440 SUPERSAMPLING=0 UPSCALER=off UPSCALER_SCALE=native|' +

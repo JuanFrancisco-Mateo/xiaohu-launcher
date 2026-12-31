@@ -24,7 +24,7 @@ use super::decode::Part;
 use super::fast::Map;
 use super::textures::{DEPTH, TARGET, Tex, UNORDERED};
 use super::waits::{Wait, Waits};
-use crate::engine::parts::FEWER_CHANGES;
+use crate::engine::parts::{COMPUTE_WAITS, FEWER_CHANGES};
 
 /// A layout a texture of ours can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -85,7 +85,7 @@ fn targets_left_out() -> bool {
     if TEST_TARGETS_OUT.get() {
         return true;
     }
-    *ON.get_or_init(|| {
+    let env_on = *ON.get_or_init(|| {
         let asked = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_WAITS_BUT_TARGETS");
         // (With another maker's card some waits for everything stand where its driver lets a smaller one through.)
         let on = asked && super::card::is_nvidias();
@@ -96,7 +96,8 @@ fn targets_left_out() -> bool {
             );
         }
         on
-    })
+    });
+    env_on || (COMPUTE_WAITS.on() && super::card::is_nvidias())
 }
 
 impl Layout {
@@ -630,21 +631,29 @@ impl Tracker {
     }
 
     /// The engine says how a part of a texture is used from here on: shaders write it, or not. `now`: the change is due (a list of ours is
-    /// being recorded, and it is no target the part becomes, which binding it sees to).
-    pub(crate) fn state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) {
+    /// being recorded, and it is no target the part becomes, which binding it sees to). Returns whether every subresource in `range` just
+    /// transitioned out of [`Layout::Written`] to [`Layout::Home`] with a layout barrier (or a round-trip cancel that added a full wait).
+    pub(crate) fn state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) -> bool {
         let to = if written && tex.written() { Layout::Written } else { Layout::Home };
         if to == Layout::Home && !self.states.contains_key(&tex.id) {
-            return;
+            return false;
         }
         let [mips, slices, _] = shape(tex);
         let state = self.entry(tex);
         range.each(mips, slices).for_each(|i| state.want[i] = to);
-        if now {
-            Self::turn(&mut self.pending, &mut self.waits, self.states.get_mut(&tex.id).expect("just there"), range, |_| to);
-        }
+        let left_written = if now {
+            let state = self.states.get_mut(&tex.id).expect("just there");
+            let mut each = range.each(mips, slices);
+            let all_written = to == Layout::Home && each.next().is_some_and(|first| state.now[first] == Layout::Written && each.all(|i| state.now[i] == Layout::Written));
+            Self::turn(&mut self.pending, &mut self.waits, state, range, |_| to);
+            all_written
+        } else {
+            false
+        };
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
         }
+        left_written
     }
 
     /// Behind [`Self::state`] for the same part, which shaders write from here on: the engine says that what was in it is not needed any more
@@ -1188,7 +1197,9 @@ mod tests {
                 match any(4) {
                     0 | 1 => {
                         let written = any(2) == 0;
-                        t.iter_mut().for_each(|t| t.state(of, range, written, true));
+                        t.iter_mut().for_each(|t| {
+                            t.state(of, range, written, true);
+                        });
                     }
                     2 => {
                         let layout = if which == 2 { [Layout::Depth, Layout::DepthRead][any(2) as usize] } else { Layout::Target };

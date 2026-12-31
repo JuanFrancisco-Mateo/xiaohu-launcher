@@ -22,6 +22,7 @@ pub mod crowds;
 pub mod cutscene_bars;
 pub(crate) mod cutscene_question;
 mod early_flush;
+pub(crate) mod empty_effects;
 mod fast_shared_pages;
 pub(crate) mod far_detail;
 pub mod finer;
@@ -36,11 +37,14 @@ pub(crate) mod fog_rest;
 pub(crate) mod frame_heap;
 mod full_pool;
 pub(crate) mod gap;
+pub(crate) mod hidden_wide;
 mod hot_loops;
 mod in_place;
 mod instance_batch;
 mod instance_list;
+mod job_wake_graded;
 pub(crate) mod jobs;
+pub(crate) mod light_halves;
 pub(crate) mod light_parts;
 mod light_grids;
 mod lists_of_returns;
@@ -65,6 +69,7 @@ pub mod rain;
 mod rain_range;
 mod ranges;
 pub(crate) mod ray_ahead;
+pub(crate) mod ray_gather;
 mod ray_scene;
 mod record_guard;
 mod record_room;
@@ -178,6 +183,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         jobs::install(base)?;
         order::install(base, hooks)?;
         light_parts::install(base);
+        light_halves::install(base);
         effects::install(base)?;
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
@@ -195,6 +201,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: by contract.
     unsafe {
         ray_scene::install(base);
+        // (Before the next: both stand in the same place, and that one only fetches what this one gathers.)
+        ray_gather::install(base);
         ray_ahead::install(base);
         lock_loop::install(base);
         queue_turn::install(base);
@@ -218,6 +226,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         world_fade::install(base);
         cpu_hotspots::install(base);
         hot_loops::install(base);
+        hidden_wide::install(base);
+        empty_effects::install(base);
         frame_heap::install(base);
         recording_blocks::install(base);
         instance_batch::install(base);
@@ -265,6 +275,58 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (These two only if they are asked for: `XIAOHU_NATIVE_WEATHER_FIX=1`, `XIAOHU_NATIVE_RAIN_FIX=1` or the setting.)
     weather::install(base);
     rain::install(base, weather::installed());
+    let keep_yield = parts::KEEP_YIELD.is_in_place() && !parts::KEEP_YIELD.turns() && std::env::var_os("XIAOHU_NATIVE_PC_KEEP_YIELD").is_none();
+    let sound_apart = std::env::var_os("XIAOHU_NATIVE_SOUND_APART").is_none();
+    if let Some(line) = few_processors_line(
+        xiaohu_native_core::processors::usable(),
+        xiaohu_native_core::few::on_wine(),
+        [
+            ("XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL", jobs::sleeps_at_once_by_few()),
+            ("XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST", order::short_jobs_by_few()),
+            ("XIAOHU_NATIVE_PC_KEEP_YIELD", keep_yield),
+            ("XIAOHU_NATIVE_SOUND_APART", sound_apart),
+        ],
+    ) {
+        tracing::info!("{line}");
+    }
     tracing::info!("the engine: every change is in place");
     Ok(())
+}
+
+/// One line for the log naming what is on by itself because this process has twelve usable processors or fewer (not on Wine).
+fn few_processors_line(usable: usize, wine: bool, active: [(&str, bool); 4]) -> Option<String> {
+    if !xiaohu_native_core::few::is_twelve_or_fewer(usable, wine) {
+        return None;
+    }
+    let on: Vec<&str> = active.into_iter().filter_map(|(name, on)| on.then_some(name)).collect();
+    (!on.is_empty()).then(|| format!("processors: {usable} usable (12 or fewer): on by themselves: {} (=0 turns each off)", on.join(", ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_line_names_what_is_on_for_twelve_usable_processors_or_fewer() {
+        let all = [
+            ("XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL", true),
+            ("XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST", true),
+            ("XIAOHU_NATIVE_PC_KEEP_YIELD", true),
+            ("XIAOHU_NATIVE_SOUND_APART", true),
+        ];
+        assert_eq!(
+            few_processors_line(12, false, all).as_deref(),
+            Some("processors: 12 usable (12 or fewer): on by themselves: XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL, XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST, XIAOHU_NATIVE_PC_KEEP_YIELD, XIAOHU_NATIVE_SOUND_APART (=0 turns each off)")
+        );
+        let one_off = [all[0], all[1], ("XIAOHU_NATIVE_PC_KEEP_YIELD", false), all[3]];
+        assert_eq!(
+            few_processors_line(8, false, one_off).as_deref(),
+            Some("processors: 8 usable (12 or fewer): on by themselves: XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL, XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST, XIAOHU_NATIVE_SOUND_APART (=0 turns each off)")
+        );
+        let none = all.map(|(name, _)| (name, false));
+        assert_eq!(few_processors_line(12, false, none), None);
+        assert_eq!(few_processors_line(13, false, all), None);
+        assert_eq!(few_processors_line(20, false, all), None);
+        assert_eq!(few_processors_line(12, true, all), None);
+    }
 }

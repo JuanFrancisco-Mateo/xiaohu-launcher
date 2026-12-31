@@ -7,6 +7,14 @@
 //! down to half of the engine's own, a sixteenth of the way with each such frame, and comes back over some two seconds once there are a quarter fewer.
 //! Seen: loose parts of wrecks and the trim of cars further off go sooner. Who chose a distance keeps it, whatever it is
 //! (so "Optimised", which chooses half, gains nothing here); cutscenes keep the full one.
+//!
+//! **By the lines that are drawn** (`XIAOHU_NATIVE_CARS_BY_DRAWN=1`; off by itself, for nobody has run it). The engine's car distances are fixed
+//! metres for a Series X (which draws 1440 lines at two thirds of 2160: [`crate::scale`]). At 2560x1440 with DLSS Quality the card draws 960 lines,
+//! so multiplying by `drawn_lines / 1440` (two thirds there, down to [`LEAST_BY_DRAWN`], never above 1) drops each car to its simpler model at the
+//! same drawn-line height as on a console. The smaller console's setting (`XIAOHU_NATIVE_CONSOLE=series-s`) has 0.8 of those metres already, and only
+//! what is still missing is taken off it. Who chose a distance keeps it, and cutscenes keep the full one.
+//! Where the share changes (behind a cutscene, or with another size of the picture) it goes there by [`STEP`] a frame: else all cars between the old
+//! distance and the new one would change in one frame, in plain view.
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicUsize,
     Ordering::{Relaxed, Release},
@@ -15,7 +23,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use xiaohu_native_game::hooks::Hooks;
 
-use super::parts::FIGHT_CARS;
+use super::parts::{CARS_BY_DRAWN, FIGHT_CARS};
 
 /// The least and the most of the engine's own distance.
 pub const LEAST: f32 = 0.1;
@@ -27,6 +35,16 @@ const MANY: u64 = 8000;
 const IN_A_FIGHT: f32 = 0.5;
 const STEPS: u32 = 16;
 const CALM: u32 = 8;
+
+/// Drawn lines of a Series X (3840x2160 at two thirds), and the least share smaller drawn pictures come to (50%: normal cars keep their trim).
+const CONSOLE_DRAWN_LINES: f32 = 1440.0;
+const LEAST_BY_DRAWN: f32 = 0.5;
+/// What the engine's own scale is with the smaller console's settings (the larger one's: 1).
+const SMALL_CONSOLES: f32 = 0.8;
+/// The size of the picture is asked for once in so many frames: that takes the lock of the settings.
+const LOOKS: u32 = 16;
+/// So much of the engine's distance the share by drawn lines moves in a frame at the most: a third takes 80 frames.
+const STEP: f32 = 1.0 / 240.0;
 
 /// Whether the player (or "Optimised") chose a share: then a fight takes nothing off it.
 static CHOSEN: AtomicBool = AtomicBool::new(false);
@@ -40,7 +58,7 @@ pub fn set(asked: Option<f32>) {
     CHOSEN.store(asked.is_some(), Release);
     ASKED.store(share.to_bits(), Release);
     // (Else the next frame's end puts it there, with what a fight takes off.)
-    if !FIGHT_CARS.is_in_place() {
+    if !FIGHT_CARS.is_in_place() && !CARS_BY_DRAWN.is_in_place() {
         SHARE.store(share.to_bits(), Release);
     }
 }
@@ -77,36 +95,107 @@ fn many(said: Option<&str>) -> u64 {
     said.and_then(|s| s.trim().parse().ok()).filter(|n| (1000..=50_000).contains(n)).unwrap_or(MANY)
 }
 
+/// Drawn lines of an output of `output` at `part` of each side (none: output unknown).
+fn drawn_lines(output: Option<(u32, u32)>, part: f32) -> Option<u32> {
+    let (w, h) = output.filter(|&(w, h)| w > 0 && h > 0)?;
+    let part = if part.is_finite() && part > 0.0 { part.min(1.0) } else { 1.0 };
+    Some(crate::render::upscaler::size_of_part([w, h], f64::from(part))[1])
+}
+
+/// Share of the engine's car detail distance at which a car is as many drawn lines high as on a Series X (1.0: unchanged). `own`: the engine's own scale.
+fn by_drawn(lines: Option<u32>, own: f32) -> f32 {
+    match lines.filter(|&n| n > 0) {
+        Some(n) if (n as f32) < CONSOLE_DRAWN_LINES => ((n as f32 / CONSOLE_DRAWN_LINES).clamp(LEAST_BY_DRAWN, 1.0) / own).min(1.0),
+        _ => 1.0,
+    }
+}
+
+/// The engine's own scale: it has the settings of the console it is told it runs on (`start.rs`).
+fn own_scale() -> f32 {
+    static OWN: OnceLock<f32> = OnceLock::new();
+    *OWN.get_or_init(|| {
+        let small = std::env::var("XIAOHU_NATIVE_CONSOLE").is_ok_and(|which| which.trim().eq_ignore_ascii_case("series-s"));
+        if small { SMALL_CONSOLES } else { 1.0 }
+    })
+}
+
+/// The share by drawn lines a frame after `now`, on its way to `wanted`. In a cutscene the full one counts, and behind it the way begins there.
+fn eased(now: f32, wanted: f32, cutscene: bool) -> f32 {
+    if cutscene { 1.0 } else { now + (wanted - now).clamp(-STEP, STEP) }
+}
+
+/// Share that counts for this frame, combining player choice, cutscene, fight, and drawn-lines scaling.
+fn effective_share(asked: f32, chosen: bool, cutscene: bool, fight_on: bool, fight_share: f32, drawn_on: bool, drawn_share: f32) -> f32 {
+    if chosen || cutscene {
+        return asked;
+    }
+    let mut share = asked;
+    if fight_on {
+        share = share.min(fight_share);
+    }
+    if drawn_on {
+        share = share.min(drawn_share);
+    }
+    share
+}
+
 /// A frame of so many draws is over. (One thread says so.)
 pub(crate) fn frame(draws: u64) {
     static FIGHT: Mutex<(Fight, u32)> = Mutex::new((Fight::new(), 0));
     static DRAWS: OnceLock<u64> = OnceLock::new();
+    static LAST_LINES: AtomicU32 = AtomicU32::new(0);
+    static LOOKED: AtomicU32 = AtomicU32::new(0);
+    /// Where the share by drawn lines goes, and where it is.
+    static WANTED: AtomicU32 = AtomicU32::new(1f32.to_bits());
+    static BY_DRAWN: AtomicU32 = AtomicU32::new(1f32.to_bits());
     // (Held off for its turn it goes on counting, and the player's share counts.)
-    let on = FIGHT_CARS.on();
-    if !FIGHT_CARS.is_in_place() {
+    let fight_on = FIGHT_CARS.on();
+    let drawn_on = CARS_BY_DRAWN.on();
+    if !FIGHT_CARS.is_in_place() && !CARS_BY_DRAWN.is_in_place() {
         return;
     }
-    let many = *DRAWS.get_or_init(|| {
-        let many = many(std::env::var("XIAOHU_NATIVE_FIGHT_CARS_DRAWS").ok().as_deref());
-        tracing::info!("cars: from {many} draws a frame on their full detail ends at half the distance, unless one was chosen (XIAOHU_NATIVE_FIGHT_CARS)");
-        many
-    });
-    let mut fight = FIGHT.lock().unwrap_or_else(PoisonError::into_inner);
-    let (fight, times) = &mut *fight;
-    let was = fight.level;
-    if crate::script_watch::cutscene_plays() {
-        *fight = Fight::new();
+    let cutscene = crate::script_watch::cutscene_plays();
+    let asked = f32::from_bits(ASKED.load(Relaxed));
+    let fight_share = if FIGHT_CARS.is_in_place() {
+        let many = *DRAWS.get_or_init(|| {
+            let many = many(std::env::var("XIAOHU_NATIVE_FIGHT_CARS_DRAWS").ok().as_deref());
+            tracing::info!("cars: from {many} draws a frame on their full detail ends at half the distance, unless one was chosen (XIAOHU_NATIVE_FIGHT_CARS)");
+            many
+        });
+        let mut fight = FIGHT.lock().unwrap_or_else(PoisonError::into_inner);
+        let (fight, times) = &mut *fight;
+        let was = fight.level;
+        if cutscene {
+            *fight = Fight::new();
+        } else {
+            fight.frame(draws, many);
+        }
+        if fight.level == STEPS && was < STEPS {
+            *times += 1;
+            if times.is_power_of_two() {
+                tracing::info!("cars: {draws} draws a frame are a fight (from {many} on): their full detail ends at half the distance; {times} times so far");
+            }
+        }
+        fight.share(asked)
     } else {
-        fight.frame(draws, many);
-    }
-    if fight.level == STEPS && was < STEPS {
-        *times += 1;
-        if times.is_power_of_two() {
-            tracing::info!("cars: {draws} draws a frame are a fight (from {many} on): their full detail ends at half the distance; {times} times so far");
+        asked
+    };
+    if CARS_BY_DRAWN.is_in_place() && LOOKED.fetch_add(1, Relaxed).is_multiple_of(LOOKS) {
+        let lines = drawn_lines(crate::settings::output(), crate::render::upscaler::drawn_part());
+        let share = by_drawn(lines, own_scale());
+        WANTED.store(share.to_bits(), Relaxed);
+        if let Some(n) = lines
+            && LAST_LINES.swap(n, Relaxed) != n
+        {
+            tracing::info!(
+                "cars: drawing {n} lines, car detail distance at {:.1} % of the engine's own unless one was chosen (XIAOHU_NATIVE_CARS_BY_DRAWN)",
+                share * 100.0
+            );
         }
     }
-    let asked = f32::from_bits(ASKED.load(Relaxed));
-    let share = if on && !CHOSEN.load(Relaxed) { fight.share(asked) } else { asked };
+    let drawn_share = eased(f32::from_bits(BY_DRAWN.load(Relaxed)), f32::from_bits(WANTED.load(Relaxed)), cutscene);
+    BY_DRAWN.store(drawn_share.to_bits(), Relaxed);
+    let share = effective_share(asked, CHOSEN.load(Relaxed), cutscene, fight_on, fight_share, drawn_on, drawn_share);
     SHARE.store(share.to_bits(), Release);
 }
 
@@ -171,5 +260,65 @@ mod tests {
     #[test]
     fn how_many_draws_a_fight_has() {
         assert_eq!([None, Some("3000"), Some(" 12000 "), Some("12"), Some("many")].map(many), [MANY, 3000, 12_000, MANY, MANY]);
+    }
+
+    #[test]
+    fn cars_scale_with_drawn_lines_down_to_half() {
+        assert_eq!(drawn_lines(Some((2560, 1440)), 2.0 / 3.0), Some(960));
+        assert_eq!(drawn_lines(Some((2560, 1440)), 0.5813), Some(840));
+        assert_eq!(drawn_lines(Some((2560, 1440)), 0.5), Some(720));
+        assert_eq!(drawn_lines(Some((1920, 1080)), 2.0 / 3.0), Some(720));
+        assert_eq!(drawn_lines(Some((1920, 1080)), 0.5), Some(544));
+        assert_eq!(drawn_lines(Some((3840, 2160)), 2.0 / 3.0), Some(1440));
+        assert_eq!(drawn_lines(Some((2560, 1440)), 1.0), Some(1440));
+        assert_eq!(drawn_lines(None, 2.0 / 3.0), None);
+        assert_eq!(drawn_lines(Some((0, 0)), 0.5), None);
+
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-4, "{a} is not {b}");
+        near(by_drawn(Some(960), 1.0), 2.0 / 3.0);
+        near(by_drawn(Some(840), 1.0), 840.0 / 1440.0);
+        near(by_drawn(Some(720), 1.0), 0.5);
+        near(by_drawn(Some(544), 1.0), LEAST_BY_DRAWN);
+        assert_eq!([None, Some(0), Some(1440), Some(2160)].map(|n| by_drawn(n, 1.0)), [1.0; 4]);
+        // The smaller console's 0.8 is part of it, not on top of it, and is never made longer.
+        near(SMALL_CONSOLES * by_drawn(Some(960), SMALL_CONSOLES), 2.0 / 3.0);
+        near(SMALL_CONSOLES * by_drawn(Some(544), SMALL_CONSOLES), LEAST_BY_DRAWN);
+        assert_eq!(by_drawn(Some(1300), SMALL_CONSOLES), 1.0);
+        // Same drawn-line height at the switch distance as on a Series X (1440 drawn lines).
+        let drawn_px = |metres: f32, lines: f32| 1.45 / metres * lines;
+        assert!((drawn_px(60.0 * by_drawn(Some(960), 1.0), 960.0) - drawn_px(60.0, 1440.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_share_by_drawn_lines_goes_there_slowly() {
+        let wanted = by_drawn(Some(960), 1.0);
+        let mut now = 1.0;
+        let mut frames = 0;
+        while now != wanted {
+            let next = eased(now, wanted, false);
+            assert!(next < now && now - next <= STEP + 1e-6, "{now} to {next}");
+            (now, frames) = (next, frames + 1);
+            assert!(frames <= 81, "it gets there");
+        }
+        assert!(frames >= 79, "{frames}");
+        // There it stays; a cutscene has the full distance at once, and behind it the way is the same again.
+        assert_eq!(eased(now, wanted, false), wanted);
+        assert_eq!(eased(now, wanted, true), 1.0);
+        assert!(eased(1.0, wanted, false) > 0.99);
+        // Back up it goes as slowly.
+        assert!(eased(wanted, 1.0, false) - wanted <= STEP + 1e-6);
+    }
+
+    #[test]
+    fn drawn_lines_and_fight_respect_player_choice_and_cutscenes() {
+        let q = by_drawn(Some(960), 1.0);
+        assert_eq!(effective_share(1.0, false, false, false, 0.5, false, q), 1.0);
+        assert_eq!(effective_share(1.0, false, false, false, 0.5, true, q), q);
+        assert_eq!(effective_share(1.0, false, false, true, 0.5, false, q), 0.5);
+        assert_eq!(effective_share(1.0, false, false, true, 0.8, true, q), q);
+        assert_eq!(effective_share(1.0, false, false, true, 0.5, true, q), 0.5);
+        assert_eq!(effective_share(1.25, true, false, true, 0.5, true, q), 1.25);
+        assert_eq!(effective_share(0.75, true, false, false, 1.0, true, q), 0.75);
+        assert_eq!(effective_share(1.0, false, true, true, 0.5, true, q), 1.0);
     }
 }

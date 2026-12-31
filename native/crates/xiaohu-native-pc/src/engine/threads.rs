@@ -178,7 +178,7 @@ thread_local! {
 /// title clears a record it allocates, and so are they then.
 static TRACK: [Shard<usize, &'static TrackCells>; SHARDS] = [const { Shard::EMPTY }; SHARDS];
 
-/// Lock-free open-addressed cache of state-record cells (`XIAOHU_NATIVE_PC_DRAW_FAST=1`):
+/// Lock-free open-addressed cache of state-record cells (`XIAOHU_NATIVE_PC_DRAW_FAST=0`: not):
 /// a recording thread visits more records per frame than `TRACK_CACHE` holds, and even an
 /// `RwLock::read` writes to a shared cache line contended by all recording threads.
 struct Found {
@@ -431,6 +431,29 @@ mod tests {
         assert!(!keep_built_on_four(None, 8, true, false));
         assert!(!keep_built_on_four(Some("6"), 4, true, false));
         assert!(!keep_built_on_four(None, 4, true, true));
+    }
+
+    #[test]
+    fn five_recorders_switch_keeps_titles_five_without_async_compute_up_to_eight_threads() {
+        // Off by default on every thread count.
+        for n in [2, 4, 6, 8, 12, 16] {
+            assert_eq!(keep_built_without_async(None, n, false, false, false), None);
+        }
+        // Opt-in switch covers 4-, 6-, and 8-thread CPUs, and leaves >8-thread CPUs untouched.
+        for n in [2, 4, 5, 6, 7, 8] {
+            assert_eq!(keep_built_without_async(None, n, false, true, false), Some("XIAOHU_NATIVE_FIVE_RECORDERS=1"));
+        }
+        for n in [9, 12, 16] {
+            assert_eq!(keep_built_without_async(None, n, false, true, false), None);
+        }
+        // Existing four-thread switch keeps its label on <=4; five-recorders covers 5..=8.
+        assert_eq!(keep_built_without_async(None, 4, true, true, false), Some("XIAOHU_NATIVE_FOUR_THREAD_WORKERS=1"));
+        assert_eq!(keep_built_without_async(None, 6, true, true, false), Some("XIAOHU_NATIVE_FIVE_RECORDERS=1"));
+        assert_eq!(keep_built_without_async(None, 8, true, true, false), Some("XIAOHU_NATIVE_FIVE_RECORDERS=1"));
+        // Explicit worker count or requested async compute still wins.
+        assert_eq!(keep_built_without_async(Some("6"), 8, false, true, false), None);
+        assert_eq!(keep_built_without_async(Some("5"), 6, false, true, false), None);
+        assert_eq!(keep_built_without_async(None, 6, false, true, true), None);
     }
 }
 
@@ -1014,6 +1037,26 @@ fn keep_built_on_four(
     asked.is_none() && four_thread_keep_built && logical_frame_threads <= 4 && !keep_async
 }
 
+/// When `five_recorders` is set (`XIAOHU_NATIVE_FIVE_RECORDERS=1`, off by default), the process
+/// has at most 8 usable logical threads, no explicit worker count was asked, and async compute was
+/// not requested, keep the title's built-in [`BUILT`] (5) recording threads while still patching
+/// its async-compute switch off. Also covers [`keep_built_on_four`].
+fn keep_built_without_async(
+    asked: Option<&str>,
+    logical_frame_threads: usize,
+    four_thread_keep_built: bool,
+    five_recorders: bool,
+    keep_async: bool,
+) -> Option<&'static str> {
+    if keep_built_on_four(asked, logical_frame_threads, four_thread_keep_built, keep_async) {
+        Some("XIAOHU_NATIVE_FOUR_THREAD_WORKERS=1")
+    } else if asked.is_none() && five_recorders && logical_frame_threads <= 8 && !keep_async {
+        Some("XIAOHU_NATIVE_FIVE_RECORDERS=1")
+    } else {
+        None
+    }
+}
+
 /// Patches only the title's async-compute switch off so keeping [`BUILT`] (5) recording threads
 /// stays consistent with `threads_async::kept() == false` (`render/hooks.rs`, `engine/order.rs`).
 fn disable_async_compute(s: &Subrender, base: usize) -> Result<(), String> {
@@ -1050,12 +1093,13 @@ pub fn recording_threads(base: usize) {
     let asked_env = std::env::var("XIAOHU_NATIVE_SUBRENDER_WORKERS").ok();
     let logical = xiaohu_native_core::processors::usable();
     let four_keep = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FOUR_THREAD_WORKERS");
-    if four_keep && logical <= 4 && asked_env.is_none() && keep_built_on_four(None, logical, true, super::threads_async::asked()) {
+    let five_keep = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FIVE_RECORDERS");
+    if let Some(why) = keep_built_without_async(asked_env.as_deref(), logical, four_keep, five_keep, super::threads_async::asked()) {
         match disable_async_compute(s, base) {
             Ok(()) => {
                 ONE_QUEUE.store(true, Ordering::Relaxed);
                 tracing::info!(
-                    "recording threads: keeping title's {BUILT} on {logical} threads; async compute off (XIAOHU_NATIVE_FOUR_THREAD_WORKERS=1)"
+                    "recording threads: keeping title's {BUILT} on {logical} threads; async compute off ({why})"
                 );
                 return;
             }

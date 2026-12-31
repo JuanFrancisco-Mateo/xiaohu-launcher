@@ -172,6 +172,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let threads = pipeline_threads(std::env::var("XIAOHU_NATIVE_PC_PIPELINE_THREADS").ok().as_deref(), xiaohu_native_core::processors::usable());
     tracing::info!("PC renderer: {threads} threads make pipelines (XIAOHU_NATIVE_PC_PIPELINE_THREADS=auto: by the processors)");
     let pipelines = Pipelines::with(&device, pack.clone(), super::filling::threads_in_play(threads), compiled)?.at_most(most).without(broken(&device, folder.as_deref()).map(|broken| if super::filling::amds_compiler() { broken.in_play() } else { broken })).guarded(without_it);
+    let pipelines = if super::defer::on() { pipelines.resting(super::defer::others_rest).deferring(frames::world_drawn) } else { pipelines };
     let space = Arc::new(Space::new(&device)?);
     let asked_near = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_NEAR");
     let asked_written = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_NEAR_WRITTEN");
@@ -186,14 +187,20 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     if asked_written && !asked_near {
         tracing::warn!("PC renderer: XIAOHU_NATIVE_PC_RENDER_NEAR_WRITTEN=1 does nothing without XIAOHU_NATIVE_PC_RENDER_NEAR=1");
     }
-    let textures = Arc::new(Textures::new(&device)?.on_one_queue(near));
+    let mut textures = Textures::new(&device)?.on_one_queue(near);
+    if super::mirror_ahead::on()
+        && let Some(folder) = folder.as_deref()
+    {
+        textures = textures.with_mirror_ahead(folder.join(super::mirror_ahead::FILE));
+    }
+    let textures = Arc::new(textures);
     let tables = Arc::new(space.near(if super::space::small_rooms() { SMALL_TABLES } else { TABLES })?);
     let files = Files::new(&device)?;
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
     // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it
     // starts, and draws into atlases when something appears.
     let wait = if std::env::var("XIAOHU_NATIVE_PC_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") { Duration::ZERO } else { WAIT };
-    let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn).with_raw_of(pack.clone());
+    let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn).with_raw_of(pack.clone()).deferring(super::defer::on().then(super::defer::Defer::new));
     super::rays::the_programs_find_normals(super::rays::wants_normals() && super::renewed::finds_normals(&pack));
     super::clock::start(&device);
     crate::panels::card_in_the_log();
@@ -355,8 +362,16 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             if let Some(shadows) = r.programs.ray_shadows() {
                 tracing::info!("PC renderer: {shadows} pipelines more are made ahead for the sun's traced shadows (XIAOHU_NATIVE_PC_RENDER_RAY_SHADOWS_AHEAD=1)");
             }
+            if super::defer::on() {
+                let compute = r.programs.compute_ahead(&before, crate::system::ram::now());
+                tracing::info!("PC renderer: {compute} compute pipelines more are made ahead (XIAOHU_NATIVE_PC_RENDER_DEFER=1)");
+            }
         };
         thread("pc-ahead".into(), Box::new(ahead))?;
+    }
+    if r.textures.wants_mirror_ahead() {
+        let textures = r.textures.clone();
+        thread("pc-mirror-ahead".into(), Box::new(move || textures.work_mirror_ahead()))?;
     }
     if r.programs.brings_neighbours() {
         let r = r.clone();

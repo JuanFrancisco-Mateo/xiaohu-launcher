@@ -36,7 +36,7 @@ use windows::Win32::System::Threading::{
 use xiaohu_native_core::Awake;
 
 use super::record::said;
-use super::ahead::{Wanted, in_order};
+use super::ahead::{SingleTarget, Wanted, in_order};
 use super::broken::{self, Broken, InHand};
 use super::compiled::{self, NAMELESS, Name};
 use super::desc::{Pipeline, Stage};
@@ -116,11 +116,20 @@ impl Ready {
 
     /// `head`: names the card and what belongs to it ([`compiled::card`]). `files`: a file that is another one has another length or time.
     fn new(folder: &Path, program: &Path, head: &[u8], files: &[PathBuf]) -> Ready {
+        Self::with_single(folder, program, head, files, SingleTarget::for_this_pc())
+    }
+
+    fn with_single(folder: &Path, program: &Path, head: &[u8], files: &[PathBuf], single: SingleTarget) -> Ready {
         let program = compiled::name(NAMELESS, program.to_string_lossy().to_lowercase().as_bytes());
         // (With a switch the other way other pipelines are wanted. Nothing with a card that has none of them.)
         let mut forms = super::nvidia::key();
         if super::renewed::sun_is_fast() {
             forms.extend_from_slice(b", the fast sun");
+        }
+        match single {
+            SingleTarget::None => {}
+            SingleTarget::Drawn => forms.extend_from_slice(b", single target drawn"),
+            SingleTarget::All => forms.extend_from_slice(b", single target all"),
         }
         let first = if forms.is_empty() { compiled::name(NAMELESS, head) } else { compiled::name(compiled::name(NAMELESS, head), &forms) };
         let first = compiled::name(first, &usual::key().to_le_bytes());
@@ -984,7 +993,7 @@ fn all(
         listed = alone(pack);
         tracing::info!("PC renderer: no list of the engine's pipelines is there yet: the {} of compute programs are compiled, which need none", listed.len());
     }
-    let wanted = in_order(listed, drawn);
+    let wanted = in_order(listed, drawn, SingleTarget::for_this_pc());
     let (failed, missing) = (Mutex::new(Vec::<String>::new()), Mutex::new(Vec::<(usize, Missing)>::new()));
     let (first, never) = (Mutex::new(HashMap::<usize, usize>::new()), AtomicUsize::new(0));
     // (What the PC had no memory for, one of them alone, waits for the next start.)
@@ -1186,6 +1195,8 @@ fn ends_over_an_endless_one(broken: Option<&Broken>, sheet: &Sheet, at_work: &mu
     );
     if one.alone {
         leaves_out(broken, sheet, &one, tight);
+    } else if let Some(broken) = broken {
+        broken.flush();
     }
     gone(NO_END);
 }

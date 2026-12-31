@@ -19,12 +19,21 @@
 //! Whoever records a long job goes before the engine's other threads as long as it does ([`raise`]): the engine's workers stand above its recording
 //! threads, and pushed the lighting's off its processor twelve times a frame.
 //!
-//! `XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST=1` (off): so does whoever records a short one, for the card gets its list no sooner than those before it. (By another
-//! project's word the slowest hundredth of the input's delay was 2 to 7 ms shorter so, in three pairs of flights through the city on 12 threads. Not measured
-//! here.) It never stands as high as a long one: with 12 fast processors or fewer it goes no higher than the engine's workers do there.
+//! `XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST` (on by itself with 12 usable processors or fewer and not on Wine, `0`: not; `1`: on every PC): so does whoever records a
+//! short one, for the card gets its list no sooner than those before it, and with few processors the engine's workers keep those threads waiting. Beside slow
+//! cores (six fast and eight slow have twenty usable processors) workers still look on and there are eight recording threads, so it stays off by itself there.
+//! It never stands as high as a long one: with 12 fast processors or fewer it goes no higher than the engine's workers do there.
 //!
 //! `XIAOHU_NATIVE_PC_FAST_CORES=1` (off): beside slow cores, whoever records a long job does so on a fast one as long as it does. Windows mostly puts it there
 //! by itself. On such a processor the log says how often it did not for the lighting, and how long that took then: more than that the switch cannot win.
+//!
+//! With `XIAOHU_NATIVE_PC_LIGHT_HALVES=1` (off) the lighting is two jobs ([`super::light_halves`]). The engine has one number for both, but the times of each
+//! are kept apart here. Whether they are long is asked of both together ([`Waits::pair`]), so neither is a short job because of where the cut lies. The first goes as
+//! early as the longer of the two would ([`Waits::leads`]): no thread takes the second as long as the first is in the ring, for a second half in work and a first one
+//! that waits behind other jobs would hold up the engine's memory for commands. And both together are one job ahead of its turn, not two, as long as one thread
+//! is left that keeps the order ([`State::may_take`]).
+//!
+//! `XIAOHU_NATIVE_PC_LONG_JOB_US` (3000; 500 to 10000) is from how many microseconds on a job is a long one.
 //!
 //! `XIAOHU_NATIVE_PC_JOB_ORDER=0` leaves all of it as the engine has it. What was measured is in the log either way.
 use std::cell::Cell;
@@ -32,6 +41,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::light_halves::{self, Half};
 use super::own_core;
 use super::parts::{FAST_CORES, OWN_CORE};
 use crate::system::cores;
@@ -43,9 +53,27 @@ use windows::Win32::System::Threading::{
 /// The engine numbers its kinds of jobs; there are fewer than so many. And no more than so many wait at once.
 const KINDS: usize = 256;
 const MOST: usize = 128;
+/// What the second half of the lighting counts as here. (The engine has less than a hundred kinds.)
+const SECOND_HALF: usize = KINDS - 1;
 
-/// The least a job has to take to go ahead of its turn (microseconds): a shorter one cannot hold the frame up by much, wherever it stands.
+/// The least a job has to take to go ahead of its turn (microseconds): a shorter one cannot hold the frame up by much, wherever it stands. That is without a word of
+/// the player's ([`long_from`]).
 const LONG: u32 = 3_000;
+
+/// The same with what `XIAOHU_NATIVE_PC_LONG_JOB_US` says.
+fn long_from(said: Option<&str>) -> u32 {
+    const SWITCH: &str = "XIAOHU_NATIVE_PC_LONG_JOB_US";
+    match said.map(str::trim) {
+        None | Some("") => LONG,
+        Some(said) => said.parse().map_or_else(
+            |_| {
+                tracing::warn!("the engine: {SWITCH} is a number of microseconds, 500 to 10000; it stays {LONG}");
+                LONG
+            },
+            |us: u32| us.clamp(500, 10_000),
+        ),
+    }
+}
 
 /// What is known of a kind of job, in microseconds; moments are counted from when the frame's first job was queued.
 #[derive(Default)]
@@ -95,10 +123,14 @@ struct Tally {
     others: u64,
     sooner: u64,
     much: u32,
+    /// Of the frames with the lighting in two halves, how many there were; all together: how long the first and the second took, and from the beginning of the one
+    /// to that of the other and until both were done.
+    halved: u32,
+    halves: [u64; 4],
 }
 
 impl Tally {
-    const NONE: Tally = Tally { frames: 0, jobs: 0, done: [0; 600], rest: 0, last: [0; KINDS], lit: 0, work: 0, others: 0, sooner: 0, much: 0 };
+    const NONE: Tally = Tally { frames: 0, jobs: 0, done: [0; 600], rest: 0, last: [0; KINDS], lit: 0, work: 0, others: 0, sooner: 0, much: 0, halved: 0, halves: [0; 4] };
 
     /// So many of a hundred frames were done after so many milliseconds.
     fn within(&self, of_hundred: u32) -> f32 {
@@ -122,6 +154,8 @@ struct State {
     threads: usize,
     /// Whether anything is changed.
     on: bool,
+    /// From when on a job is a long one ([`long_from`]).
+    long: u32,
     kinds: [Kind; KINDS],
     since: Instant,
     /// The frame under way: when its first job was queued (microseconds after `since`), how many there are, and which was done last, and when: that times
@@ -132,7 +166,13 @@ struct State {
     /// The lighting's kind, and of the frame under way: when it began and when it was done, when the last of the others was, and what all of them took
     /// (microseconds). Only for the log.
     lighting: Option<usize>,
+    /// The planar mirror reflection pass's kind (`"mirror reflection"`).
+    mirror: Option<usize>,
     lit: [AtomicU32; 2],
+    /// Of its two halves, if it has them: when each began, and when it was done.
+    halves: [[AtomicU32; 2]; 2],
+    /// Which half a job is, by the record the engine queues it with.
+    half: unsafe fn(usize) -> Option<Half>,
     others: AtomicU32,
     work: AtomicU32,
     /// Where there are slow cores, of the lighting since the last line: how often it was on a fast one at both ends and what that took (microseconds), and the
@@ -140,8 +180,9 @@ struct State {
     lit_on: [[AtomicU64; 2]; 2],
     /// Whether the lighting is to have a core for itself ([`own_core`]).
     pays: own_core::Pays,
-    /// How many threads are in a job they took ahead of its turn.
+    /// How many threads are in a job they took ahead of its turn, and how many of those in a half of the lighting.
     ahead: AtomicU32,
+    halves_ahead: AtomicU32,
     tally: Mutex<Tally>,
 }
 
@@ -155,6 +196,31 @@ static MADE: AtomicUsize = AtomicUsize::new(0);
 struct Waits {
     takes: u32,
     ready: bool,
+    /// How long the job takes that no thread takes before this one: the second half of the lighting behind the first.
+    leads: u32,
+    /// It is a half of the lighting: how long both take together, by turns or not. (Any other job: nothing.)
+    pair: Option<u32>,
+}
+
+impl Waits {
+    /// Whether it is long enough to go ahead of its turn, and for how long it counts beside others that are.
+    fn counts(&self, long: u32) -> Option<u32> {
+        let own = self.takes.max(self.leads);
+        (self.together() >= long).then(|| own.max(long))
+    }
+
+    fn together(&self) -> u32 {
+        self.takes.max(self.pair.unwrap_or(0))
+    }
+}
+
+/// Which jobs a thread may take ahead of their turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum May {
+    Nothing,
+    /// The other half of the one that is under way ahead of its turn.
+    OtherHalf,
+    Any,
 }
 
 /// So many of `threads` recording threads may be in a job they took ahead of its turn at once: half of them, or with `XIAOHU_NATIVE_PC_JOBS_AHEAD=1` (off until it is
@@ -170,15 +236,22 @@ fn more_go_ahead() -> bool {
 }
 
 /// Which of the jobs that wait (the oldest first) one of `threads` threads is to record now: the oldest, unless there is one that can begin and takes at
-/// least [`LONG`], and at least half as long as the rest would keep the others busy. (How long a job takes has in it what its thread stood, so the rest
-/// looks longer than it is, and what begins just in time ends the frame.) The longest of those, if there are several.
-fn choice(waits: &[Waits], threads: u32) -> usize {
+/// least `long` ([`LONG`]), and at least half as long as the rest would keep the others busy. (How long a job takes has in it what its thread stood, so the rest
+/// looks longer than it is, and what begins just in time ends the frame.) The longest of those, if there are several. Two halves of a job are asked for what they
+/// take together.
+fn choice(waits: &[Waits], threads: u32, long: u32, may: May) -> usize {
     let all: u64 = waits.iter().map(|w| u64::from(w.takes)).sum();
     let others = 2 * u64::from(threads.max(2) - 1);
-    let mut chosen = (0, LONG - 1);
+    let mut chosen = (0, 0);
     for (k, w) in waits.iter().enumerate() {
-        if w.ready && w.takes > chosen.1 && u64::from(w.takes) * others >= all - u64::from(w.takes) {
-            chosen = (k, w.takes);
+        let may = match may {
+            May::Nothing => false,
+            May::OtherHalf => w.pair.is_some(),
+            May::Any => true,
+        };
+        let Some(counts) = w.counts(long).filter(|_| may && w.ready) else { continue };
+        if counts > chosen.1 && u64::from(w.together()) * others >= all.saturating_sub(u64::from(w.takes)) {
+            chosen = (k, counts);
         }
     }
     chosen.0
@@ -233,9 +306,28 @@ pub(crate) fn takes() -> u32 {
     TAKES.get()
 }
 
-/// Whether the job that this thread records is the lighting.
+#[cfg(test)]
+thread_local! {
+    static TEST_MIRROR: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_mirror(on: bool) {
+    TEST_MIRROR.set(on);
+}
+
+/// Whether the job that this thread records is the lighting. (Of its two halves the second: there is one of what is kept for that job, and the second ends it.)
 pub(crate) fn lights() -> bool {
-    STATE.get().is_some_and(|s| is_this(s.lighting, PHASE.get()))
+    !light_halves::is_first() && STATE.get().is_some_and(|s| is_this(s.lighting, PHASE.get()))
+}
+
+/// Whether the job that this thread records is the planar mirror reflection pass.
+pub(crate) fn is_mirror() -> bool {
+    #[cfg(test)]
+    if TEST_MIRROR.get() {
+        return true;
+    }
+    STATE.get().is_some_and(|s| is_this(s.mirror, PHASE.get()))
 }
 
 /// Whether a thread that records `phase` records the kind `lighting`. (Neither of the two is known: no.)
@@ -259,9 +351,23 @@ fn rank_of_short(long: THREAD_PRIORITY) -> THREAD_PRIORITY {
     if long == THREAD_PRIORITY_TIME_CRITICAL { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL }
 }
 
+const SHORT_JOBS_SWITCH: &str = "XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST";
+
 fn short_ones_too() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST"))
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::few::on_twelve_or_fewer(SHORT_JOBS_SWITCH);
+        tracing::info!(
+            "the engine: whoever records a short job {} ({SHORT_JOBS_SWITCH})",
+            if on { "goes before the engine's other threads too" } else { "stands where the engine has it" }
+        );
+        on
+    })
+}
+
+/// Whether short recording jobs go higher only because this process has twelve usable processors or fewer (not on Wine).
+pub(super) fn short_jobs_by_few() -> bool {
+    STATE.get().is_some_and(|s| s.on) && std::env::var_os(SHORT_JOBS_SWITCH).is_none() && xiaohu_native_core::few::twelve_or_fewer()
 }
 
 /// The calling thread has this rank from now on, unless it stands higher. What it was before, if it has to be put back.
@@ -283,6 +389,7 @@ impl State {
             lock,
             threads,
             on,
+            long: LONG,
             kinds: [const {
                 Kind {
                     takes: AtomicU32::new(0),
@@ -297,12 +404,16 @@ impl State {
             jobs: AtomicU32::new(0),
             last: AtomicU32::new(0),
             lighting: names.iter().find(|(_, name)| *name == "lighting").map(|(id, _)| *id as usize),
+            mirror: names.iter().find(|(_, name)| *name == "mirror reflection").map(|(id, _)| *id as usize),
             lit: [const { AtomicU32::new(0) }; 2],
+            halves: Default::default(),
+            half: light_halves::which,
             others: AtomicU32::new(0),
             work: AtomicU32::new(0),
             lit_on: Default::default(),
             pays: own_core::Pays::new(),
             ahead: AtomicU32::new(0),
+            halves_ahead: AtomicU32::new(0),
             tally: Mutex::new(Tally::NONE),
         }
     }
@@ -321,6 +432,7 @@ impl State {
         let now = self.clock();
         let (before, last, jobs) = (self.began.swap(now, Relaxed), self.last.swap(0, Relaxed), self.jobs.swap(0, Relaxed));
         let (lit, others, work) = (self.lit.each_ref().map(|at| at.swap(0, Relaxed)), self.others.swap(0, Relaxed), self.work.swap(0, Relaxed));
+        let halves = self.halves.each_ref().map(|half| half.each_ref().map(|at| at.swap(0, Relaxed)));
         let done = last / 256;
         // (Not what lies between two worlds.)
         if done == 0 || now - before > 1_000_000 {
@@ -339,13 +451,44 @@ impl State {
         if lit[1] != 0 {
             // SAFETY: the engine's count of its recording threads, which is there as long as it is.
             let threads = unsafe { (self.threads as *const u32).read_volatile() }.max(1);
-            let sooner = sooner(lit, others, work / threads);
+            // (Where it is two jobs already there is nothing to reckon.)
+            let sooner = if halves[1][1] == 0 { sooner(lit, others, work / threads) } else { 0 };
             t.lit += 1;
             t.work += u64::from(work);
             t.others += u64::from(others);
             t.sooner += u64::from(sooner);
             t.much += u32::from(sooner >= 500);
         }
+        let [[first, first_done], [second, second_done]] = halves;
+        if first_done != 0 && second_done != 0 {
+            t.halved += 1;
+            let both = first_done.max(second_done).saturating_sub(first.min(second));
+            let times = [first_done.saturating_sub(first), second_done.saturating_sub(second), second.saturating_sub(first), both];
+            t.halves.iter_mut().zip(times).for_each(|(sum, time)| *sum += u64::from(time));
+        }
+    }
+
+    /// What one of `threads` threads may take ahead of its turn now, when it has the ring's lock. Both halves of the lighting are one turn; but at least one thread
+    /// always keeps the order, or the first job of the ring could wait for all of them.
+    fn may_take(&self, threads: u32) -> May {
+        let (ahead, halves) = (self.ahead.load(Acquire), self.halves_ahead.load(Acquire));
+        let turns = ahead - u32::from(halves > 1).min(ahead);
+        let most = may_go_ahead(threads, more_go_ahead());
+        if !self.on || ahead + 1 >= threads {
+            May::Nothing
+        } else if turns < most {
+            May::Any
+        } else if turns == most && halves == 1 {
+            May::OtherHalf
+        } else {
+            May::Nothing
+        }
+    }
+
+    /// How long both halves of the lighting take together.
+    fn both_halves(&self) -> u32 {
+        let first = self.lighting.and_then(|kind| self.kinds.get(kind)).map_or(0, |kind| kind.takes.load(Relaxed));
+        first.saturating_add(self.kinds[SECOND_HALF].takes.load(Relaxed))
     }
 
     /// A thread has locked the ring at `ring` to take a job: puts the one it is to take in front. That one, unless there is none.
@@ -364,13 +507,30 @@ impl State {
             }
             let slots = (ring - r.slots_before) as *mut usize;
             let job = |k: usize| slots.add((read + 1 + k) % r.len).read();
-            let kind = |job: usize| ((job + r.task_id) as *const u32).read() as usize;
+            // (A job begins with the address of its record.)
+            let half = |job: usize| (self.half)((job as *const usize).read());
+            let kind = |job: usize| match half(job) {
+                Some(Half::Second) => SECOND_HALF,
+                _ => ((job + r.task_id) as *const u32).read() as usize,
+            };
             // Up to the first that is none: behind a frame's jobs there is one for each thread, which sends it to sleep until the next frame.
             let mut waits = [Waits::default(); MOST];
             let mut n = 0;
+            let mut first = None;
             while n < count.min(MOST) && job(n) != 0 {
+                let pair = half(job(n)).map(|_| self.both_halves());
                 if let Some(k) = self.kinds.get(kind(job(n))) {
-                    waits[n] = Waits { takes: k.takes.load(Relaxed), ready: k.ready.load(Relaxed) <= now };
+                    waits[n] = Waits { takes: k.takes.load(Relaxed), ready: k.ready.load(Relaxed) <= now, leads: 0, pair };
+                }
+                match half(job(n)) {
+                    Some(Half::First) => first = Some(n),
+                    Some(Half::Second) => {
+                        if let Some(first) = first.take() {
+                            waits[first].leads = waits[n].takes;
+                            waits[n].ready = false;
+                        }
+                    }
+                    None => {}
                 }
                 n += 1;
             }
@@ -380,10 +540,13 @@ impl State {
             let threads = (self.threads as *const u32).read_volatile();
             // (With the title's compute beside its draws none from far back: it would stand and wait for its turn.)
             let near = if super::threads_async::kept() { n.min(super::threads_async::NEAR) } else { n };
-            let chosen = if self.on && self.ahead.load(Relaxed) < may_go_ahead(threads, more_go_ahead()) { choice(&waits[..near], threads) } else { 0 };
+            let chosen = choice(&waits[..near], threads, self.long, self.may_take(threads));
             if chosen > 0 {
                 put_first(slots, r.len, read, chosen);
-                self.ahead.fetch_add(1, Relaxed);
+                self.ahead.fetch_add(1, Release);
+                if waits[chosen].pair.is_some() {
+                    self.halves_ahead.fetch_add(1, Release);
+                }
             }
             let kind = kind(job(0));
             self.kinds.get(kind)?.taken.store(now, Relaxed);
@@ -392,27 +555,30 @@ impl State {
     }
 
     /// The job a thread took is recorded now, by `f`.
-    fn record<T>(&self, took: Took, f: impl FnOnce() -> T) -> T {
+    fn record<T>(&self, took: Took, half: Option<Half>, f: impl FnOnce() -> T) -> T {
         let kind = &self.kinds[took.kind];
         let began = self.now();
+        // (The halves of the lighting stand as high as all of it would.)
+        let stands_for = if half.is_some() { self.both_halves() } else { kind.takes.load(Relaxed) };
         kind.ready.store(ready_at(kind.ready.load(Relaxed), kind.taken.load(Relaxed), began), Relaxed);
         kind.begins.store(average(kind.begins.load(Relaxed), began.max(1)), Relaxed);
-        let own = match kind.takes.load(Relaxed) >= LONG {
+        let own = match stands_for >= self.long {
             _ if !self.on => None,
             true => raise(above_the_rest()),
             false if short_ones_too() => raise(rank_of_short(above_the_rest())),
             false => None,
         };
         // (Behind the rank: with it the thread need not stand in line there behind the engine's workers.)
-        let long = self.on && kind.takes.load(Relaxed) >= LONG;
+        let long = self.on && stands_for >= self.long;
         let there = if long && FAST_CORES.is_in_place() && FAST_CORES.works() { cores::on_fast() } else { None };
-        let lighting = self.lighting == Some(took.kind);
+        let lighting = half.is_some() || self.lighting == Some(took.kind);
         let slow = if lighting { crate::render::on_slow_core() } else { None };
-        let alone = if lighting && self.on && OWN_CORE.is_in_place() && OWN_CORE.works() && self.pays.now() { own_core::hold() } else { None };
+        // (One core is kept, and it is the second half that ends the frame.)
+        let alone = if lighting && half != Some(Half::First) && self.on && OWN_CORE.is_in_place() && OWN_CORE.works() && self.pays.now() { own_core::hold() } else { None };
         TAKES.set(kind.takes.load(Relaxed));
         let stretch = crate::render::stages::on().then(crate::render::Stretch::begins);
         if lighting {
-            super::light_parts::begins();
+            super::light_parts::begins(half == Some(Half::First));
         }
         let answer = f();
         if lighting {
@@ -432,29 +598,44 @@ impl State {
             let now = [ended.saturating_sub(began), ran, kind.takes.load(Relaxed)];
             kind.latest.iter().zip(now).for_each(|(to, now)| to.store(now, Relaxed));
         }
+        // (What the second half of the lighting stood and waited for the first is no work, and says nothing about how long it is.)
+        let took_it = ended.saturating_sub(began).saturating_sub(if half.is_some() { light_halves::stood() } else { 0 });
         // (Two threads with jobs of the same kind may lose one of two readings: it is an average of many.)
-        kind.takes.store(average(kind.takes.load(Relaxed), ended.saturating_sub(began).max(1)), Relaxed);
+        kind.takes.store(average(kind.takes.load(Relaxed), took_it.max(1)), Relaxed);
         self.last.fetch_max(ended.min(u32::MAX / 256) * 256 + took.kind as u32, Relaxed);
         super::gap::recorded();
-        self.work.fetch_add(ended.saturating_sub(began), Relaxed);
+        self.work.fetch_add(took_it, Relaxed);
         if let Some(slow) = slow {
             let [n, all] = &self.lit_on[usize::from(slow)];
             n.fetch_add(1, Relaxed);
             all.fetch_add(u64::from(ended.saturating_sub(began)), Relaxed);
         }
         if lighting {
-            self.lit[0].store(began, Relaxed);
-            self.lit[1].store(ended, Relaxed);
+            if half != Some(Half::Second) {
+                self.lit[0].store(began, Relaxed);
+            }
+            self.lit[1].fetch_max(ended, Relaxed);
+            if let Some(half) = half {
+                let [from, until] = &self.halves[usize::from(half == Half::Second)];
+                from.store(began, Relaxed);
+                until.store(ended.max(1), Relaxed);
+            }
         } else {
             self.others.fetch_max(ended, Relaxed);
         }
         if took.ahead {
-            self.ahead.fetch_sub(1, Relaxed);
+            if half.is_some() {
+                self.halves_ahead.fetch_sub(1, Release);
+            }
+            self.ahead.fetch_sub(1, Release);
         }
         answer
     }
 
     fn name(&self, kind: usize) -> String {
+        if kind == SECOND_HALF {
+            return SECOND_HALFS_NAME.into();
+        }
         self.names.iter().find(|(id, _)| *id as usize == kind).map_or_else(|| format!("job {kind}"), |(_, name)| name.to_string())
     }
 
@@ -502,14 +683,20 @@ impl State {
             String::new()
         } else {
             let each = |all: u64| all as f64 / 1000.0 / f64::from(t.lit);
-            format!(
-                "; the jobs took {:.1} ms a frame together, all but the lighting were done after {:.1}; with the lighting in two halves a frame would be done {:.2} ms sooner at \
-                 the most, half a millisecond and more in {:.0} %",
-                each(t.work),
-                each(t.others),
-                each(t.sooner),
-                f64::from(t.much) * 100.0 / f64::from(t.lit)
-            )
+            let all = format!("; the jobs took {:.1} ms a frame together, all but the lighting were done after {:.1}; ", each(t.work), each(t.others));
+            all + &if t.halved > 0 {
+                let [first, second, later, both] = t.halves.map(|all| all as f64 / 1000.0 / f64::from(t.halved));
+                format!(
+                    "the lighting in two halves in {} frames: the first took {first:.1} ms, the second {second:.1} and began {later:.2} ms after it, both were done within {both:.1}",
+                    t.halved
+                ) + &light_halves::said()
+            } else {
+                format!(
+                    "with the lighting in two halves a frame would be done {:.2} ms sooner at the most, half a millisecond and more in {:.0} %",
+                    each(t.sooner),
+                    f64::from(t.much) * 100.0 / f64::from(t.lit)
+                )
+            }
         } + &self.lit_where() + &own_core::said())
     }
 }
@@ -544,11 +731,17 @@ pub(crate) fn phase() -> Option<u32> {
 
 /// The engine's name for render phase `id`, or `"phase <id>"` if it has none in the table.
 pub(crate) fn phase_name(id: u32) -> String {
+    if id as usize == SECOND_HALF {
+        return SECOND_HALFS_NAME.into();
+    }
     STATE
         .get()
         .and_then(|s| s.names.iter().find(|(n, _)| *n == id).map(|(_, name)| (*name).to_owned()))
         .unwrap_or_else(|| format!("phase {id}"))
 }
+
+/// (The engine has no name for it.)
+const SECOND_HALFS_NAME: &str = "lighting, second half";
 
 struct PhaseGuard(Option<u32>);
 
@@ -591,11 +784,13 @@ extern "system" fn record(what: usize) -> u64 {
         PHASE.set(Some(id));
         PhaseGuard(prev)
     });
+    // SAFETY: the engine's record of the job, as above.
+    let (half, _half) = unsafe { (light_halves::which(what), light_halves::records(what)) };
     // SAFETY: the function this stands in for, with its argument.
     let engines = || unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> u64>(RECORD.load(Acquire))(what) };
     // (The render thread has some of its own, which never were in the ring.)
     match (STATE.get(), TOOK.take()) {
-        (Some(s), Some(took)) => s.record(took, engines),
+        (Some(s), Some(took)) => s.record(took, half, engines),
         _ => super::gap::phase(PHASE.get(), engines),
     }
 }
@@ -609,7 +804,8 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let on = std::env::var("XIAOHU_NATIVE_PC_JOB_ORDER").map_or(true, |v| v.trim() != "0");
     let to = i32::from_le_bytes(ring.take.bytes[1..].try_into().expect("four bytes"));
     let lock = (base + ring.take.rva + 5).wrapping_add_signed(to as isize);
-    let _ = STATE.set(State::new(ring, phases.id, phases.names, lock, base + ring.threads, on));
+    let long = long_from(std::env::var("XIAOHU_NATIVE_PC_LONG_JOB_US").ok().as_deref());
+    let _ = STATE.set(State { long, ..State::new(ring, phases.id, phases.names, lock, base + ring.threads, on) });
     // SAFETY (all of it): by contract; ours take and give what the engine's do.
     unsafe {
         super::before(base, &phases.invoke, record as *const () as usize, &RECORD, WHAT)?;
@@ -631,7 +827,11 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
             OWN_CORE.is_not("this processor's cores have one thread each");
         }
     }
-    tracing::info!("the engine: {}", if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" });
+    if on {
+        tracing::info!("the engine: the longest recording jobs go first, those of {long} us and more");
+    } else {
+        tracing::info!("the engine: its recording jobs keep their order");
+    }
     Ok(())
 }
 
@@ -642,6 +842,9 @@ mod tests {
     #[test]
     fn with_few_fast_processors_nobody_stands_above_the_drivers_threads() {
         assert_eq!([8, 12, 13, 16].map(rank_with), [THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL, THREAD_PRIORITY_TIME_CRITICAL]);
+        if std::env::var_os(SHORT_JOBS_SWITCH).is_none() {
+            assert_eq!(short_ones_too(), xiaohu_native_core::few::twelve_or_fewer());
+        }
     }
 
     #[test]
@@ -658,7 +861,12 @@ mod tests {
     }
 
     fn ready(takes: &[u32]) -> Vec<Waits> {
-        takes.iter().map(|&takes| Waits { takes, ready: true }).collect()
+        takes.iter().map(|&takes| Waits { takes, ready: true, ..Waits::default() }).collect()
+    }
+
+    /// The choice of a thread that may take any.
+    fn choice(waits: &[Waits], threads: u32) -> usize {
+        super::choice(waits, threads, LONG, May::Any)
     }
 
     /// Eight threads that each take their next job when they are done with one: when the last is done, and when the first dozen of the ring are. Each job:
@@ -672,7 +880,7 @@ mod tests {
             let free = (0..8).min_by_key(|&i| threads[i].0).unwrap();
             let now = threads[free].0;
             threads[free].1 = false;
-            let asked: Vec<_> = waits.iter().map(|&(_, (takes, from))| Waits { takes, ready: from <= now }).collect();
+            let asked: Vec<_> = waits.iter().map(|&(_, (takes, from))| Waits { takes, ready: from <= now, ..Waits::default() }).collect();
             let k = if order && threads.iter().filter(|t| t.1).count() < 4 { choice(&asked, 8) } else { 0 };
             let (place, (takes, from)) = waits.remove(k);
             threads[free] = (now.max(from) + takes, k > 0);
@@ -767,8 +975,12 @@ mod tests {
 
     impl Ring {
         fn new(read: u32, on: bool) -> Ring {
+            Ring::with_threads(read, on, 8)
+        }
+
+        fn with_threads(read: u32, on: bool, threads: u32) -> Ring {
             let phases = super::super::places().unwrap().render_phases.as_ref().unwrap();
-            let threads = Box::leak(Box::new(8u32));
+            let threads = Box::leak(Box::new(threads));
             let state = State::new(&phases.ring, phases.id, phases.names, 0, std::ptr::from_ref(threads) as usize, on);
             let mut ring = Ring { words: vec![0; phases.ring.len + 8], jobs: Vec::new(), state };
             ring.set(phases.ring.read_at, read);
@@ -819,6 +1031,15 @@ mod tests {
             ((job != 0).then(|| unsafe { ((job + r.task_id) as *const u32).read() }), took)
         }
 
+        /// The two jobs from the `at`th on are the halves of the lighting.
+        fn halve(&mut self, at: usize) {
+            self.state.half = half;
+            for (job, number) in self.jobs[at..].iter_mut().zip([2u32, 3]) {
+                let record = std::ptr::from_ref(Box::leak(Box::new(number))) as usize;
+                job[..2].copy_from_slice(&[record as u32, (record >> 32) as u32]);
+            }
+        }
+
         fn takes(&self, kinds: &[(usize, u32)]) {
             kinds.iter().for_each(|&(kind, us)| self.state.kinds[kind].takes.store(us, Relaxed));
         }
@@ -846,6 +1067,157 @@ mod tests {
         assert_eq!([ring.take().0, ring.take().0], [Some(90), Some(1)]);
     }
 
+    /// Which half a record of these tests is: its number says so, as the engine's do.
+    unsafe fn half(record: usize) -> Option<Half> {
+        // SAFETY: nought, or a number of the test's own.
+        match unsafe { (record as *const u32).as_ref() }? {
+            2 => Some(Half::First),
+            3 => Some(Half::Second),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_first_half_goes_when_the_second_would_and_the_second_right_behind_it() {
+        let kinds = [Some(90), Some(68), Some(4), Some(1), Some(1), Some(90)];
+        let mut ring = Ring::new(123, true);
+        // The first is short, the second longer than all others, and the ring's end lies between them.
+        ring.takes(&[(1, 700), (SECOND_HALF, 6_000), (4, 4_500), (90, 400), (68, 700)]);
+        ring.queue(&kinds);
+        ring.halve(3);
+        let took: Vec<_> = kinds.iter().map(|_| ring.take().1.unwrap()).collect();
+        let seen: Vec<_> = took.iter().map(|t| (t.kind, t.ahead)).collect();
+        assert_eq!(seen, [(1, true), (SECOND_HALF, true), (4, true), (90, false), (68, false), (90, false)]);
+        // Where threads have to keep the order, both stay where they are; and no second half goes past a first one that cannot begin.
+        for (ahead, ready) in [(4, 0), (0, u32::MAX)] {
+            let mut ring = Ring::new(0, true);
+            ring.takes(&[(1, 700), (SECOND_HALF, 6_000)]);
+            ring.state.ahead.store(ahead, Relaxed);
+            ring.state.kinds[1].ready.store(ready, Relaxed);
+            ring.queue(&kinds);
+            ring.halve(3);
+            let seen: Vec<_> = kinds.iter().map(|_| ring.take().1.unwrap().kind).collect();
+            assert_eq!(seen, [90, 68, 4, 1, SECOND_HALF, 90]);
+        }
+    }
+
+    /// Which half a job of these tests is that was taken as this kind.
+    fn as_half(kind: usize) -> Option<Half> {
+        match kind {
+            1 => Some(Half::First),
+            SECOND_HALF => Some(Half::Second),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn two_halves_are_long_together_and_a_longer_job_goes_before_them() {
+        // Both are below the least for themselves.
+        let mut ring = Ring::new(126, true);
+        ring.takes(&[(1, 2_000), (SECOND_HALF, 2_000), (90, 400)]);
+        ring.queue(&[Some(90), Some(90), Some(1), Some(1)]);
+        ring.halve(2);
+        assert_eq!([0; 3].map(|_| ring.take().1.unwrap().kind), [1, SECOND_HALF, 90]);
+        // The other one is longer than either of them, though not than both.
+        let mut ring = Ring::new(0, true);
+        ring.takes(&[(1, 1_400), (SECOND_HALF, 5_600), (11, 6_500), (90, 400)]);
+        ring.queue(&[Some(90), Some(1), Some(1), Some(11)]);
+        ring.halve(1);
+        assert_eq!([0; 4].map(|_| ring.take().1.unwrap().kind), [11, 1, SECOND_HALF, 90]);
+        // With another least.
+        let mut ring = Ring::new(0, true);
+        ring.state.long = 2_000;
+        ring.takes(&[(4, 2_100), (90, 400)]);
+        ring.queue(&[Some(90), Some(4)]);
+        assert_eq!([0; 2].map(|_| ring.take().1.unwrap().kind), [4, 90]);
+    }
+
+    #[test]
+    fn two_halves_have_one_turn_but_never_every_thread() {
+        // Six threads, of which three may go ahead: the halves and two others, and two threads keep the order.
+        let mut ring = Ring::with_threads(0, true, 6);
+        ring.takes(&[(1, 2_500), (SECOND_HALF, 3_700), (11, 5_000), (25, 4_200), (4, 3_500), (90, 300)]);
+        ring.queue(&[Some(90), Some(90), Some(1), Some(1), Some(11), Some(25), Some(4)]);
+        ring.halve(2);
+        let took: Vec<_> = (0..5).map(|_| ring.take().1.unwrap()).collect();
+        assert_eq!(took.iter().map(|t| (t.kind, t.ahead)).collect::<Vec<_>>(), [(11, true), (25, true), (1, true), (SECOND_HALF, true), (90, false)]);
+        let ahead = |ring: &Ring| (ring.state.ahead.load(Relaxed), ring.state.halves_ahead.load(Relaxed));
+        assert_eq!(ahead(&ring), (4, 2));
+        for t in took {
+            ring.state.record(t, as_half(t.kind), || ());
+        }
+        assert_eq!(ahead(&ring), (0, 0));
+        // Two threads: were both in a half, nobody would come for the first job of the ring.
+        let mut ring = Ring::with_threads(0, true, 2);
+        ring.takes(&[(1, 2_500), (SECOND_HALF, 3_700), (90, 300)]);
+        ring.queue(&[Some(90), Some(1), Some(1)]);
+        ring.halve(1);
+        assert_eq!([0; 2].map(|_| ring.take().1.unwrap()), [Took { kind: 1, ahead: true }, Took { kind: 90, ahead: false }]);
+    }
+
+    #[test]
+    fn no_split_leaves_a_frame_standing() {
+        // The worst there can be: no job ends before all that stand in front of it in the ring have ended.
+        for threads in [1u32, 2, 3, 4, 6, 8] {
+            let mut ring = Ring::with_threads(125, true, threads);
+            let kinds = [90u32, 91, 92, 1, 1, 11, 25];
+            let times = [(1, 1_400), (SECOND_HALF, 5_600), (11, 5_000), (25, 4_200), (90, 300), (91, 300), (92, 300)];
+            ring.queue(&kinds.map(Some));
+            ring.halve(3);
+            let (mut taken, mut done) = ([false; 7], [false; 7]);
+            let mut held: Vec<Option<(usize, Took)>> = vec![None; threads as usize];
+            while done.contains(&false) {
+                let mut moved = false;
+                for has in &mut held {
+                    if let Some((place, took)) = *has {
+                        if done[..place].contains(&false) {
+                            continue;
+                        }
+                        ring.state.record(took, as_half(took.kind), || ());
+                        (done[place], *has, moved) = (true, None, true);
+                    }
+                    if taken.contains(&false) {
+                        ring.takes(&times);
+                        let (Some(kind), Some(took)) = ring.take() else { panic!("the ring has less than was put into it") };
+                        // (Of two jobs of one kind the first one goes first.)
+                        let place = (0..kinds.len()).find(|&k| kinds[k] == kind && !taken[k]).unwrap();
+                        (taken[place], *has, moved) = (true, Some((place, took)), true);
+                    }
+                }
+                assert!(moved, "all of {threads} threads stand");
+            }
+            assert_eq!((ring.state.ahead.load(Relaxed), ring.state.halves_ahead.load(Relaxed)), (0, 0));
+        }
+    }
+
+    #[test]
+    fn the_least_for_a_long_job_can_be_said() {
+        assert_eq!([None, Some(" "), Some("2000"), Some(" 2500 "), Some("1"), Some("99999"), Some("long"), Some("-5")].map(long_from), [LONG, LONG, 2_000, 2_500, 500, 10_000, LONG, LONG]);
+    }
+
+    #[test]
+    fn the_first_half_stands_as_high_as_the_second_and_the_log_has_both() {
+        // SAFETY: the thread's own.
+        let rank = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let ring = Ring::new(0, true);
+        let s = &ring.state;
+        let own = rank();
+        let took = |kind| Took { kind, ahead: false };
+        s.begins();
+        s.kinds[1].takes.store(500, Relaxed);
+        assert_eq!(s.record(took(1), Some(Half::First), rank) > own, short_ones_too(), "both are short");
+        s.kinds[SECOND_HALF].takes.store(2 * LONG, Relaxed);
+        assert!(s.record(took(1), Some(Half::First), rank) > own);
+        assert_eq!(rank(), own);
+        s.record(took(SECOND_HALF), Some(Half::Second), || std::thread::sleep(std::time::Duration::from_millis(3)));
+        s.begins();
+        let line = s.line().unwrap();
+        assert!(line.contains("last done: lighting, second half 100 %"), "{line}");
+        assert!(line.contains("; the lighting in two halves in 1 frames: the first took "), "{line}");
+        assert!(!line.contains("would be done"), "{line}");
+        assert_eq!(phase_name(SECOND_HALF as u32), "lighting, second half");
+    }
+
     #[test]
     fn half_of_the_threads_keep_the_order() {
         let mut ring = Ring::new(9, true);
@@ -855,7 +1227,7 @@ mod tests {
         assert_eq!(took.iter().map(|t| t.kind).collect::<Vec<_>>(), [1, 2, 3, 4]);
         assert_eq!(ring.take().1, Some(Took { kind: 90, ahead: false }), "four of eight are ahead");
         // One of them is done.
-        ring.state.record(took[2], || ());
+        ring.state.record(took[2], None, || ());
         assert_eq!(ring.take().1, Some(Took { kind: 5, ahead: true }));
         assert_eq!(ring.take().1, Some(Took { kind: 90, ahead: false }));
     }
@@ -867,14 +1239,16 @@ mod tests {
         let ring = Ring::new(0, true);
         ring.takes(&[(1, LONG), (2, LONG - 1)]);
         let own = rank();
-        assert!(ring.state.record(Took { kind: 1, ahead: false }, rank) > own);
+        assert!(ring.state.record(Took { kind: 1, ahead: false }, None, rank) > own);
         assert_eq!(rank(), own);
-        assert_eq!(ring.state.record(Took { kind: 2, ahead: false }, rank), own);
+        // (A short one does where there are few processors, but never as high.)
+        let short = ring.state.record(Took { kind: 2, ahead: false }, None, rank);
+        assert_eq!((short > own, short < above_the_rest().0, rank()), (short_ones_too(), true, own));
         // A short one, where it is to go first too, never stands as high as a long one.
         assert!([8, 12, 13, 16].map(rank_with).iter().all(|&long| rank_of_short(long).0 < long.0 && rank_of_short(long).0 > 0));
         let off = Ring::new(0, false);
         off.takes(&[(1, LONG)]);
-        assert_eq!(off.state.record(Took { kind: 1, ahead: false }, rank), own);
+        assert_eq!(off.state.record(Took { kind: 1, ahead: false }, None, rank), own);
     }
 
     #[test]
@@ -900,8 +1274,8 @@ mod tests {
         for _ in 0..4 {
             s.begins();
             s.jobs.store(2, Relaxed);
-            s.record(Took { kind: 200, ahead: false }, || ());
-            s.record(Took { kind: 1, ahead: false }, || std::thread::sleep(std::time::Duration::from_millis(3)));
+            s.record(Took { kind: 200, ahead: false }, None, || ());
+            s.record(Took { kind: 1, ahead: false }, None, || std::thread::sleep(std::time::Duration::from_millis(3)));
         }
         s.begins();
         let line = s.line().unwrap();

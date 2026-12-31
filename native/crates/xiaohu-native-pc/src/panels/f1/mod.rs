@@ -38,6 +38,8 @@ use crate::settings;
 
 pub use extra::{by_menu, set_by_menu};
 pub(crate) use extra::set_by_rows;
+#[cfg(test)]
+pub(crate) use base::begin::{BY_THEMSELVES as ON_BY_THEMSELVES, variable_of};
 pub(crate) use bench_run::goes_on as benchmark_goes_on;
 pub(crate) use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, close_broken, from_pad, input_with_state, takes_text, typed};
 

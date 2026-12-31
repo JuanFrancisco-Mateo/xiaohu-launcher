@@ -73,14 +73,56 @@ fn a_menu_file_that_cannot_be_read_is_not_written_over() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// "Load more shaders at the start" is off by itself, and counts from the next start on.
+/// What a row is where the menu's file says nothing.
+fn by_itself(key: &str) -> &'static str {
+    extra::start_rows().into_iter().find(|row| row.key == key).unwrap_or_else(|| panic!("{key}")).default
+}
+
+/// "Lighting on two threads" stands behind the recording threads, is for every card, and is by itself what its constant says.
 #[test]
-fn more_shaders_at_the_start_are_a_row_that_is_off_by_itself() {
+fn the_lighting_on_two_threads_is_a_row_for_every_card() {
+    let i = extra::start("light_halves").unwrap();
+    let row = &extra::STARTS[i];
+    assert_eq!((row.first, row.values[0].0, row.values[1].0), (Some(crate::engine::light_halves::SWITCH), "0", "1"));
+    assert_eq!(Some(i), extra::start("recording_threads").map(|i| i + 1));
+    assert!(extra::from_next_start(row.key) && base::begin::has(row.key) && base::ready::start(row.key));
+    assert_eq!(by_itself(row.key) == "1", crate::engine::light_halves::BY_ITSELF);
+}
+
+/// What a word from outside for one of the betas that are on by themselves shows as: never On where it is off.
+#[test]
+fn a_word_from_outside_shows_as_it_counts() {
+    let shown = |key: &str, value: &str| extra::shown_of(&extra::STARTS[extra::start(key).unwrap()], Some(value), 1);
+    for key in ["more_shaders", "faster_rays", "shorter_waits"] {
+        assert_eq!(["0", " off ", "No", "1", "on"].map(|value| shown(key, value)), [0, 0, 0, 1, 1], "{key}");
+    }
+    assert_eq!(["0", "off", "1", " 2", "3"].map(|value| shown("light_halves", value)), [0, 0, 1, 1, 1]);
+}
+
+/// A settings' file or a profile from before 4.2.3 has an Off for the betas that are on by themselves since, whoever chose it: it says nothing against them.
+/// One of now does.
+#[test]
+fn an_old_files_off_says_nothing_against_what_is_on_since() {
+    let keys = |text: &str| {
+        let lines = share::parse(text).unwrap().into_iter();
+        lines.filter(|line| line.section == share::MENU_SECTION).map(|line| line.key).collect::<Vec<_>>()
+    };
+    let file = |knows: &str| format!("[xiaohu-native-settings]\nversion = 1\n{knows}[menu]\nmore_shaders = 1\nfaster_rays = 0\nshorter_waits = 0\nrt_faster = 0\n");
+    assert_eq!(keys(&file("")), ["more_shaders", "rt_faster"]);
+    assert_eq!(keys(&file("on_by_themselves = 1\n")), ["more_shaders", "faster_rays", "shorter_waits", "rt_faster"]);
+    let of_now = share::render(&[share::Entry { section: share::MENU_SECTION, key: "faster_rays".into(), value: "0".into() }]);
+    assert_eq!(keys(&of_now), ["faster_rays"]);
+}
+
+/// "Load more shaders at the start" is on by itself with an NVIDIA card and more than 16 GB, and counts from the next start on.
+#[test]
+fn more_shaders_at_the_start_are_a_row_for_nvidias_cards_alone() {
     let row = &extra::STARTS[extra::start("more_shaders").unwrap()];
     assert_eq!((row.first, row.values[0].0, row.values[1].0), (Some("XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE"), "0", "1"));
     let nvidia = crate::render::first_card().is_some_and(|(maker, _)| maker == 0x10de);
     assert!(extra::from_next_start(row.key));
     assert_eq!([base::begin::has(row.key), base::ready::start(row.key)], [nvidia; 2]);
+    assert_eq!(by_itself(row.key) == "1", nvidia && !crate::system::ram::is_careful());
 }
 
 /// Nothing chosen is whoever can.
@@ -101,7 +143,7 @@ fn the_help_names_only_what_makes_pictures_here() {
     }
 }
 
-/// "Shorter shader waits" is off by itself, counts from the next start on, and says on a Radeon why it is dim.
+/// "Shorter shader waits" is on by itself but for a Radeon and Wine, counts from the next start on, and says on a Radeon why it is dim.
 #[test]
 fn shorter_waits_are_a_row_for_every_card_but_a_radeon() {
     let row = &extra::STARTS[extra::start("shorter_waits").unwrap()];
@@ -111,6 +153,7 @@ fn shorter_waits_are_a_row_for_every_card_but_a_radeon() {
     assert!(extra::from_next_start(row.key) && base::ready::start(row.key) != radeon);
     let i = extra::start(row.key).unwrap();
     assert!(extra::STARTS[i].store == extra::Store::Menu && i18n::lookup("look.start.shorter_waits.card").is_some());
+    assert_eq!(by_itself(row.key) == "1", !radeon && !crate::panels::on_wine());
 }
 
 /// Options of another program that used to be listed here: choosing one wrote a value the readers take as "not ours" and leaves the default.
@@ -135,7 +178,7 @@ fn the_frame_generator_by_itself_is_named() {
     assert_eq!(opt("frame_generation").def.target.layer_default(), Some("off"));
 }
 
-/// "Faster ray tracing on NVIDIA" is off by itself, counts from the next start on, stands beside "More fps with ray tracing", and is for NVIDIA's cards alone.
+/// "Faster ray tracing on NVIDIA" is on by itself with such a card, counts from the next start on, stands beside "More fps with ray tracing", and is for NVIDIA's cards alone.
 #[test]
 fn faster_ray_tracing_is_a_row_for_nvidias_cards_alone() {
     let row = &extra::STARTS[extra::start("faster_rays").unwrap()];
@@ -144,8 +187,20 @@ fn faster_ray_tracing_is_a_row_for_nvidias_cards_alone() {
     let nvidia = crate::render::first_card().is_some_and(|(maker, _)| maker == 0x10de);
     assert!(extra::from_next_start(row.key) && i18n::lookup("look.start.faster_rays.card").is_some());
     assert_eq!([base::begin::has(row.key), base::ready::start(row.key)], [nvidia; 2]);
+    assert_eq!(by_itself(row.key) == "1", nvidia);
     // (The other rows are asked nothing of the card by it.)
     assert!(base::begin::has("rt_faster") && base::begin::has("eight_gb") && !base::begin::has("no such row"));
+}
+
+/// "Leaner drawing of objects on NVIDIA" is off by itself, counts from the next start on, stands beside "More detail far away", and is for NVIDIA's cards alone.
+#[test]
+fn leaner_objects_is_a_row_for_nvidias_cards_alone() {
+    let row = &extra::STARTS[extra::start("leaner_objects").unwrap()];
+    assert_eq!((row.first, row.values[0].0, row.values[1].0), (Some(crate::render::leaner_objects::SWITCH), "0", "1"));
+    assert_eq!(extra::start("leaner_objects"), extra::start("far_detail").map(|i| i + 1));
+    let nvidia = crate::render::first_card().is_some_and(|(maker, _)| maker == 0x10de);
+    assert!(extra::from_next_start(row.key));
+    assert_eq!([base::begin::has(row.key), base::ready::start(row.key)], [nvidia; 2]);
 }
 
 #[test]
@@ -675,11 +730,16 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
         assert!(menus().contains("faster_rays = 1") && !menus().contains("rt_faster"), "{}", menus());
         extra::set(state().as_mut().unwrap(), row, 0);
         assert!(menus().contains("faster_rays = 1") && menus().contains("rt_faster = 0"), "{}", menus());
+        // An Off is written, too, for it may be on by itself; put back, neither has a line.
         extra::set(state().as_mut().unwrap(), faster, 0);
-        menu::set_value(state().as_mut().unwrap(), "rt_faster", None);
+        assert!(menus().contains("faster_rays = 0") && extra::current(state().as_ref().unwrap(), faster) == 0, "{}", menus());
+        for i in [row, faster] {
+            assert!(extra::clear(state().as_mut().unwrap(), i));
+        }
         assert!(!menus().contains("rt_faster") && !menus().contains("faster_rays"), "{}", menus());
+        assert_eq!(extra::STARTS[faster].values[extra::current(state().as_ref().unwrap(), faster)].0, by_itself("faster_rays"));
     }
-    for key in ["fps60", "optimised", "reflex_own_lead", "second_queue", "rt_faster", "eight_gb", "sharp_at_speed", "far_detail", "aniso", "recording_threads", "stream_budget", "texture_store", "mip_bias", "ray_tracing", "hdr", "rr_raw", "weather", "fg_backend", "ultrawide"] {
+    for key in ["fps60", "optimised", "reflex_own_lead", "second_queue", "rt_faster", "eight_gb", "sharp_at_speed", "far_detail", "more_shaders", "shorter_waits", "light_halves", "aniso", "recording_threads", "stream_budget", "texture_store", "mip_bias", "ray_tracing", "hdr", "rr_raw", "weather", "fg_backend", "ultrawide"] {
         assert!(extra::start(key).is_some() && extra::from_next_start(key), "{key} is read once, at the start");
     }
     for key in ["vignette", "lens_flare", "ray_reconstruction", "rr_preset", "water_light", "dlss_preset", "stretch", "sensitivity", "vibration_strength", "stats_fps"] {

@@ -47,8 +47,16 @@ const IN_PLAY: &str = "in play: ";
 pub(super) const HAND: &str = "in-hand.bin";
 /// So many of the list the log names one by one.
 const TOLD: usize = 40;
+/// So many refused pipelines are kept in memory before the list is written as a whole (and at the end: [`Broken::flush`], [`Drop`]).
+const REFUSED_BATCH: usize = 64;
 
 // ---- The list ----------------------------------------------------------------------------------------------------------------------------
+
+struct List {
+    entries: HashMap<Name, String>,
+    /// Refused entries added since the last write.
+    unsaved: usize,
+}
 
 /// See the module.
 pub(crate) struct Broken {
@@ -56,8 +64,8 @@ pub(crate) struct Broken {
     /// For which card and driver the list is, and the first line, which says so.
     head: [u8; HEAD],
     title: String,
-    /// By name, with the programs, for people.
-    all: Mutex<HashMap<Name, String>>,
+    /// By name, with the programs, for people; and how many refused entries are not on disk yet.
+    all: Mutex<List>,
     /// Those left out for now are tried again: they count as if they were not on the list.
     tries: bool,
     /// What the driver compiles now, the one it began with first in front.
@@ -114,7 +122,7 @@ impl Broken {
             let _ = std::fs::remove_file(&path);
             HashMap::new()
         };
-        Broken { path, head: *head, title, all: Mutex::new(all), tries: false, now: Mutex::default(), play: None }
+        Broken { path, head: *head, title, all: Mutex::new(List { entries: all, unsaved: 0 }), tries: false, now: Mutex::default(), play: None }
     }
 
     /// What the game had in hand when it died is left out for now.
@@ -153,21 +161,21 @@ impl Broken {
         }
         let mut found = Vec::new();
         for (name, of) in left {
-            if !self.all().contains_key(&name) {
+            if !self.list().entries.contains_key(&name) {
                 tracing::warn!("PC renderer: the game died while the driver compiled this pipeline: it is left out for now, and made alone before the next play: {name:032x} {of}");
                 found.push((name, format!("{FOR_NOW}{IN_PLAY}{}", of.strip_prefix(IN_PLAY).unwrap_or(&of))));
             }
         }
         if !found.is_empty() {
-            let mut all = self.all();
-            all.extend(found);
-            if let Err(why) = self.write(&all) {
+            let mut list = self.list();
+            list.entries.extend(found);
+            if let Err(why) = self.write(&mut list) {
                 tracing::warn!("PC renderer: {}: {why}; the start after this one makes them as if nothing had been", self.path.display());
             }
         }
     }
 
-    fn all(&self) -> MutexGuard<'_, HashMap<Name, String>> {
+    fn list(&self) -> MutexGuard<'_, List> {
         self.all.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -202,18 +210,18 @@ impl Broken {
     }
 
     pub(super) fn has(&self, name: Name) -> bool {
-        self.all().get(&name).is_some_and(|of| !(self.tries && of.starts_with(FOR_NOW)))
+        self.list().entries.get(&name).is_some_and(|of| !(self.tries && of.starts_with(FOR_NOW)))
     }
 
     /// The pipeline is left out while the game begins again, and tried once more, alone, before the next play: it may not have been to blame.
     pub(super) fn add_for_now(&self, name: Name, of: &str) -> bool {
-        self.put(name, format!("{FOR_NOW}{of}"))
+        self.put(name, format!("{FOR_NOW}{of}"), true)
     }
 
     /// The driver crashed on the pipeline when it was made alone. The first time it is left out for now, and is to be made alone once more; one that was
     /// left out for now already is left out for good. Whether it is.
     pub(super) fn crashed_alone(&self, name: Name, of: &str) -> bool {
-        let is_again = self.all().get(&name).is_some_and(|of| of.starts_with(FOR_NOW));
+        let is_again = self.list().entries.get(&name).is_some_and(|of| of.starts_with(FOR_NOW));
         if is_again { self.add(name, of) } else { self.add_for_now(name, of) };
         is_again
     }
@@ -225,13 +233,14 @@ impl Broken {
     }
 
     /// The driver says no, with `why`. That counts for this card, driver and build of Direct3D, and for this build of ours.
+    /// Written together every [`REFUSED_BATCH`] and at the end ([`Self::flush`], [`Drop`]), not one by one.
     pub(super) fn add_refused(&self, name: Name, of: &str, why: &str) -> bool {
-        self.add(name, &format!("{REFUSED}{}: {of}{}", number(why), of_build(build())))
+        self.put(name, format!("{FOR_GOOD}{REFUSED}{}: {of}{}", number(why), of_build(build())), false)
     }
 
     /// It was left out for now already, so this was its second chance.
     pub(super) fn was_tried(&self, name: Name) -> bool {
-        self.all().get(&name).is_some_and(|of| of.starts_with(FOR_NOW))
+        self.list().entries.get(&name).is_some_and(|of| of.starts_with(FOR_NOW))
     }
 
     /// The driver did not come back from it, but while the PC had no memory left: it gets one more chance.
@@ -246,49 +255,81 @@ impl Broken {
 
     /// Those left out for now, with their programs.
     pub(super) fn for_now(&self) -> Vec<(Name, String)> {
-        self.all().iter().filter_map(|(name, of)| Some((*name, of.strip_prefix(FOR_NOW)?.to_owned()))).collect()
+        self.list().entries.iter().filter_map(|(name, of)| Some((*name, of.strip_prefix(FOR_NOW)?.to_owned()))).collect()
     }
 
     /// One that was left out for now was made, or nobody knows it any more.
     pub(super) fn is_well(&self, name: Name) {
-        let mut all = self.all();
-        if all.get(&name).is_some_and(|of| of.starts_with(FOR_NOW)) {
-            all.remove(&name);
-            let _ = self.write(&all);
+        let mut list = self.list();
+        if list.entries.get(&name).is_some_and(|of| of.starts_with(FOR_NOW)) {
+            list.entries.remove(&name);
+            let _ = self.write(&mut list);
         }
     }
 
     /// The pipeline is on the list from now on, for good. Whether the next start knows that, too.
     pub(super) fn add(&self, name: Name, of: &str) -> bool {
-        self.put(name, format!("{FOR_GOOD}{of}"))
+        self.put(name, format!("{FOR_GOOD}{of}"), true)
     }
 
-    /// (Written whole, beside the old one: there are few.)
-    fn put(&self, name: Name, of: String) -> bool {
+    /// Writes any refused pipelines that have not reached disk yet.
+    pub(super) fn flush(&self) -> bool {
+        let mut list = self.list();
+        if list.unsaved == 0 {
+            return true;
+        }
+        let written = self.write(&mut list);
+        if let Err(why) = &written {
+            tracing::warn!("PC renderer: {}: {why}; the next start tries refused pipelines again", self.path.display());
+        }
+        written.is_ok()
+    }
+
+    /// (Written whole, beside the old one: there are few; refused ones are gathered up to [`REFUSED_BATCH`].)
+    fn put(&self, name: Name, of: String, now: bool) -> bool {
         super::record::line("broken", super::record::said!("{:032x} {}", name, super::record::listed(&of)));
-        let mut all = self.all();
-        all.insert(name, of);
-        let written = self.write(&all);
+        let mut list = self.list();
+        let changed = list.entries.get(&name).is_none_or(|was| *was != of);
+        list.entries.insert(name, of);
+        if !now {
+            if changed {
+                list.unsaved += 1;
+            }
+            if list.unsaved < REFUSED_BATCH {
+                return true;
+            }
+        }
+        let written = self.write(&mut list);
         if let Err(why) = &written {
             tracing::warn!("PC renderer: {}: {why}; the next start tries that pipeline again", self.path.display());
         }
         written.is_ok()
     }
 
-    fn write(&self, all: &HashMap<Name, String>) -> std::io::Result<()> {
-        let text = sorted(all).into_iter().fold(format!("{}\n", self.title), |text, line| text + &line + "\n");
+    fn write(&self, list: &mut List) -> std::io::Result<()> {
+        let text = sorted(&list.entries).into_iter().fold(format!("{}\n", self.title), |text, line| text + &line + "\n");
         let beside = self.path.with_extension("new");
-        std::fs::write(&beside, text).and_then(|()| std::fs::rename(&beside, &self.path))
+        let written = std::fs::write(&beside, text).and_then(|()| std::fs::rename(&beside, &self.path));
+        if written.is_ok() {
+            list.unsaved = 0;
+        }
+        written
     }
 
     /// Names them in the log, if there are any.
     pub(super) fn say(&self) {
-        let lines = sorted(&self.all());
+        let lines = sorted(&self.list().entries);
         if lines.is_empty() {
             return;
         }
         tracing::warn!("PC renderer: {} pipelines this driver's compiler does not get through with, or refuses, are not compiled ({}); where the program has another form, that runs, and the others are left out:", lines.len(), self.path.display());
         lines.iter().take(TOLD).for_each(|line| tracing::warn!("PC renderer: not compiled: {line}"));
+    }
+}
+
+impl Drop for Broken {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -602,7 +643,7 @@ pub(super) mod tests {
         list.add(Name::MAX, "mesh 0000000000000001 with pixel 0000000000000002");
         assert!(list.has(5) && list.has(Name::MAX) && !list.has(6));
         let list = open(1);
-        assert_eq!(sorted(&list.all()), [
+        assert_eq!(sorted(&list.list().entries), [
             "00000000000000000000000000000005 for good: compute 0000000000000007",
             "ffffffffffffffffffffffffffffffff for good: mesh 0000000000000001 with pixel 0000000000000002",
         ]);
@@ -679,6 +720,29 @@ pub(super) mod tests {
         std::fs::write(at.join(FILE), text.replace(&of_build(build()), &of_build(!build()))).unwrap();
         assert!(!open().has(5) && open().has(6));
         assert_eq!(["", "0x12", "x 0x887A0005", "0xnothing at all 0x80004005."].map(number), ["without a number", "without a number", "0x887A0005", "0x80004005"]);
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn refused_pipelines_are_written_in_batches_and_at_the_end() {
+        let at = folder("refused-batch");
+        std::fs::create_dir_all(&at).unwrap();
+        let open = || Broken::open(&at, &[1; HEAD]);
+        let list = open();
+        // Fewer than a batch: known in memory, not on disk yet.
+        for n in 1..REFUSED_BATCH as Name {
+            assert!(list.add_refused(n, &format!("compute {n}"), "0x80070057"));
+        }
+        assert!(list.has(1) && list.has((REFUSED_BATCH - 1) as Name) && !at.join(FILE).exists());
+        // Reaching the batch writes all of them together.
+        assert!(list.add_refused(REFUSED_BATCH as Name, "compute batch", "0x80070057"));
+        let on_disk = open();
+        assert!((1..=REFUSED_BATCH as Name).all(|n| on_disk.has(n)));
+        // More behind that: written when dropped.
+        assert!(list.add_refused(REFUSED_BATCH as Name + 1, "compute tail", "0x80070057"));
+        assert!(list.has(REFUSED_BATCH as Name + 1) && !open().has(REFUSED_BATCH as Name + 1));
+        drop(list);
+        assert!(open().has(REFUSED_BATCH as Name + 1));
         let _ = std::fs::remove_dir_all(&at);
     }
 

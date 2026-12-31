@@ -320,8 +320,8 @@ either a frame or more later, without a fence. The phone's photo is read by its 
 lie as close as their pixels, which slants a photo whose rows do not end on 256 bytes.
 
 Most of those rows nobody reads (the working textures of the water's simulation). Who reads needs the address, and the title has it only if it gave the
-memory, wrote it down, or asked the object, which is ours. With `XIAOHU_NATIVE_PC_ROWS_ASKED=1` (off until a run has shown the same water, exposure and tracks;
-`asked.rs`) what nobody has the address of is left out after its first 64 copies, and comes at the next frame's end once somebody asks. The textures' line
+memory, wrote it down, or asked the object, which is ours. With `XIAOHU_NATIVE_PC_ROWS_ASKED` (on by itself, `=0` turns it off; `asked.rs`) what nobody has
+the address of is left out after its first 64 copies (tiny targets of 4 KiB or less stay copied), and comes at the next frame's end once somebody asks. The textures' line
 counts what was left out; among the parts that take turns it is `rows_asked`. The log names each of them once, and says when somebody asks for one later. With
 `XIAOHU_NATIVE_PC_ROWS_NET=<frames>` besides, they come all the same once in so many frames: who had a way to them that nobody knows of would find rows
 that old at the most.
@@ -663,10 +663,34 @@ by reason, and the first of each reason is logged.
 The recorders of the engine's threads share no counts: each has its own and hands them in when a list ends. Adding to a shared one from eight threads
 at each draw cost a third of the frame.
 
-With `XIAOHU_NATIVE_PC_RENDER_RELATIVES=1` (`relative.rs`, off until a run has shown it) fewer draws wait. A pipeline has a usual form and one that leaves out pixels of
+With `XIAOHU_NATIVE_PC_FEWER_LOCKS=1` (off until it is measured; the part `fewer_locks`) a draw or a dispatch has up to five locked instructions less: two for
+each of the two times it takes the list from its keeper, and the one that asks whether the engine said something. The words of tables, views and most of what a
+driver records are written to memory for which the processor gathers what it sends, and the first locked instruction behind that waits until all is sent
+(EngineHook's sources say about 85 ns on a Zen 4; not measured here).
+
+With `XIAOHU_NATIVE_PC_RENDER_RELATIVES=1` (`relative.rs`; by F1's row on where nobody chose, but for a Radeon and Wine) fewer draws wait. A pipeline has a usual form and one that leaves out pixels of
 each four, for what fades. Where the second is not there yet and the first is, that draws the world's colours, whole, until it is; where only the second is there it draws
 in any pass and leaves nothing out. Everything else waits as before, and nothing is left out for it: a thing whose depth was drawn first and whose colours were left out
 would be a hole.
+
+With `XIAOHU_NATIVE_PC_RENDER_DEFER=1` (`defer.rs`; off by itself, and not yet seen in the game) such a hole is the price for a frame that does not stand. A draw whose pipeline is
+not there waits for what lies on disk, all draws of a frame together no longer than 4 ms. For anything longer it is left out, and its pipeline is made before all that nobody stands
+still for, on all threads for pipelines but one. That goes only for draws whose result lasts for one frame: the G-buffer with the depth before it (the engine's phases 65, 67 to 71
+and 73 to 77), the sun's four shadow maps (23 to 26) and what is seen through (13 and 14), and there only for what has a depth test, writes nothing but its targets, is no picture
+over the whole screen, and whose pixels the engine does not count. `defer.rs` says how that was found out, and why lamps' shadows (21) are not among them. Dispatches and all other draws
+stand as ever; so does everything until the world has been drawn for 3 seconds and 90 frames without a load or a menu, and as long as 64 pipelines or more are missing at once.
+
+What is to be seen of it: a thing nobody drew before comes a moment late, usually by the 100 to 400 ms its compile takes. Where its depth was drawn before its colours, there is a
+dark shape of it for that long; where that was not, what is behind it, be it the sky under a piece of road. (One still drives on it: only the picture is missing.) A shadow of the sun is
+missing alone. Nothing is missing for longer than 3 seconds without a pause; then the draw stands for the rest, as without the switch.
+
+For a second after a frame that took much longer than usual nothing is made ahead (one pipeline every 5 seconds goes through). Non-deferrable pipelines (compute dispatches,
+graphics pipelines without a depth test, and UAV-writing graphics pipelines) are preloaded ahead of deferrable ones, extra kept compute pipelines from the usual list are
+preloaded after the world is drawn, and eviction drops idle deferrable pipelines before any non-deferrable one. Background preloading (`Ahead`/`Beside`) pauses while any
+foreground or deferred pipeline is queued or in flight, caps to one worker during play to avoid Windows' `D3DSCache` lock contention, and has its thread priority raised back
+to normal if a waiting draw needs a pipeline it has already started. The log has a line each minute: "pipelines that were not
+there, in the last minute", with how many draws were left out, in how many frames and passes, the longest time something was missing, and the waits; and one for each of the first 64
+pipelines draws went without.
 
 Corner cases that are the console's: rectangles are three corners (`Rectangles`), fans and quads use the engine's own index buffers, a part of
 each quad of pixels is drawn by the program's own form for it (stage `Quad`).
@@ -684,6 +708,36 @@ card's time is taken, its commands are written down, or the runtime keeps them f
 `porter.rs`, off until it is measured (`XIAOHU_NATIVE_PC_PORTER=1`). The copy of an unlocked buffer of 256 KiB and more is left to a thread, in pieces. Before lists go to
 the card, before a word is written that it waits for, before other bytes go to the same place and before the memory goes back, whoever does that sees to what is left,
 and copies along.
+
+### Buffers the engine fills straight on the card
+
+`through.rs`, on by itself (`XIAOHU_NATIVE_PC_WRITES_THROUGH=0`: not). The engine fills a buffer in its own memory, and at the unlock all of it is copied to the card.
+Eight places do nothing between the lock and the unlock but fill it, and nobody reads the title's memory of these buffers afterwards. Theirs go straight to the card:
+
+| the title's code | its ring | bytes of a buffer | what it does |
+|---|---|---|---|
+| `+0xB5C84F` | `0x983C140` | 1.46 MiB, all of them every time | one `memcpy` |
+| `+0x27B0478` | `0x78A99C0` | 512 for each entry | one `memcpy` |
+| `+0x16F0537` | `0x8406410` | 0.33 or 0.53 MiB | one `memcpy` (rays) |
+| `+0x16F0638` | `0x8406418` | 1.13 or 3 MiB | one `memcpy` (rays) |
+| `+0x16F07F8` | `0x8406428` | 20 for each entry | one `memcpy` (rays) |
+| `+0x16F1E29` | `0x8406370` | 1.03 or 2.75 MiB | one `memcpy` (rays) |
+| `+0x550D12B` | `0x8527C30` | 0.26 MiB, all of them every time | one `memcpy` |
+| `+0x757C9` | one for each scene for rays | 64 for each instance | a loop from the first entry to the last, two stores each |
+
+* **`memcpy`**: that one call is ours, and copies to the card what it would have copied to the title's memory. How much it is is known, the card's memory may lie in any
+  number of pieces, and nobody gets a pointer to it.
+* **The loop** gets the card's memory as the lock's pointer, as EngineHook does it for every buffer; only where that is one piece. (The memory behind buffers is dealt
+  out by 64 KiB, on NVIDIA's cards from heaps of 1 MiB.)
+* **As ever** where the processor does not see the card's memory (no Resizable BAR), in memory both see, in the frames' data, and where two buffers share bytes.
+* **The title's memory is old from then on.** So before the engine fills such a buffer as ever again (the part takes turns), what is behind the new bytes comes back from
+  the card, once. Should anybody else unlock one of them, the log says so (`by strangers`).
+* **What is not among them, and why**: the materials for rays (`+0x16EF8F1`, 0.91 MiB): the lock's pointer is kept in a variable (`0x84063D8`), and other functions write
+  there, in any order. `0x7BE0328` (2.5 MiB) and `0xA92D460` (0.69 MiB): locked in one function and unlocked in another, with the lock in a variable in between.
+
+`XIAOHU_NATIVE_PC_WRITES_THROUGH=check` writes both ways and compares: the first and the last page written, and 32 KiB more, further on each time. It does not see
+whether somebody reads the title's old memory: that is known from the title's code alone. The log's line "buffers:" has how many buffers and MiB a frame went there,
+what was not copied at the unlock, and what that is in milliseconds, by how long our own copies there took.
 
 ## Pipelines before play
 
@@ -1296,7 +1350,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `XIAOHU_NATIVE_FOG_MARCH=1` | NVIDIA, off by itself: the march through fog, air and clouds (the sixteen programs with clouds: clear days, dull and rainy ones, haze) asks for the textures of a step together, where the title reads one after the other. The same picture but for the last digits of a value. It goes before the wide builds of the two of a clear day. The pack has to be made by a version that has them: an older `render.pack` is not made anew by itself, and the log says that it lacks them |
 | `XIAOHU_NATIVE_RAY_JOBS=1` | NVIDIA, off by itself: three compute programs that put rays into lists and sort the places to light with a whole group, where the translation has a thread or two at it. The pack has to be made by a version that has them: an older `render.pack` is not made anew by itself, and the log says that it lacks them |
 | `XIAOHU_NATIVE_SKIP_HIDDEN=1`, `XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS=1` | NVIDIA, off by itself: groups of triangles behind what this frame's first depth pass has drawn are left out by a closer test behind the game's own (`shaders/nvidia/hidden_groups.hlsli`): those of single objects, cars among them; those of trees, plants and the distant city. `XIAOHU_NATIVE_PC_PARTS=closer_things,closer_plants,nothing:40` says in one run what each saves; the lines `closer_things: on` and `closer_plants: on` come only with a pack that has the two programs (an older `render.pack` is not made anew by itself, and the log says that it lacks them) |
-| `XIAOHU_NATIVE_FASTER_RAYS=1` | NVIDIA, off by itself, with ray tracing alone; F1's row "Faster ray tracing on NVIDIA (beta)", from the next start on (`render/faster_rays.rs`): `XIAOHU_NATIVE_FAST_SUN_ALPHA` (the sun's shadow through coloured casters by a faster program, not where the driver makes it wrong), `XIAOHU_NATIVE_SKIP_HIDDEN`, `XIAOHU_NATIVE_LIGHT_FORMS`, `XIAOHU_NATIVE_GI_HALF_GATHER` and `XIAOHU_NATIVE_RT_FASTER` together. What one of them says itself goes first, also `0`. The first three choose programs, so the pipelines with these are compiled once more, before play as ever. The line `faster ray tracing` says which of the five are on. An older `render.pack` lacks some of the programs |
+| `XIAOHU_NATIVE_FASTER_RAYS=1` | NVIDIA, with ray tracing alone; F1's row "Faster ray tracing on NVIDIA (beta)", from the next start on, and on where nobody chose (`panels/f1/base/begin.rs`, `by_itself`; `=0`: off) (`render/faster_rays.rs`): `XIAOHU_NATIVE_FAST_SUN_ALPHA` (the sun's shadow through coloured casters by a faster program, not where the driver makes it wrong), `XIAOHU_NATIVE_SKIP_HIDDEN`, `XIAOHU_NATIVE_LIGHT_FORMS`, `XIAOHU_NATIVE_GI_HALF_GATHER` and `XIAOHU_NATIVE_RT_FASTER` together. What one of them says itself goes first, also `0`. The first three choose programs, so the pipelines with these are compiled once more, before play as ever. The line `faster ray tracing` says which of the five are on. An older `render.pack` lacks some of the programs |
+| `XIAOHU_NATIVE_LEANER_OBJECTS=1` | NVIDIA, off by itself; F1's row "Leaner drawing of objects on NVIDIA (beta)", from the next start on (`render/leaner_objects.rs`): `XIAOHU_NATIVE_PAIR_PACK=1` (16-bit values two in a number across all packable mesh+pixel pairs), `XIAOHU_NATIVE_MESH_TRIM=1` (mesh outputs unread by their pixel program left out where more groups fit) and `XIAOHU_NATIVE_WIDE_PAIRS=1` (wide builds of our own pair programs) together. What one of them says itself goes first, also `0` or `XIAOHU_NATIVE_PAIR_PACK=cars,people`. All three choose other forms, so the affected mesh pipelines are compiled once at the next start, before play as ever. The line `leaner drawing of objects` says which of the three are on. The forms are in shader pack version 9 already |
 | `XIAOHU_NATIVE_MESH_TRIM=1` | NVIDIA, off by itself: mesh programs hand on only what their pixel program reads, where the card holds more groups so (`render/meshtrim.rs`) |
 | `XIAOHU_NATIVE_PAIR_PACK=cars`, `=people`, `=<hash>,<hash>` | NVIDIA, off by itself: like `XIAOHU_NATIVE_PAIR_PACK=1`, for these mesh programs alone (they can stand in one list), which besides hand on nothing that their pixel program does not read and keep their wide builds. Only their pipelines are compiled anew. The pack has the forms already. The line `halves two in a number, and nothing that nobody reads` names them |
 | `XIAOHU_NATIVE_WIDE_LOADS=<hash>,<hash>` | NVIDIA: as by itself, and of the programs of `all` these besides, 16 digits each |
@@ -1306,13 +1361,14 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `XIAOHU_NATIVE_GROUP_VOTE=1` | NVIDIA, off by itself: groups of plants on bones (`89a622617919c92a`, `fe660f2d6d57de76`) of which every corner lies past the same side of the picture, however the wind blows, send nothing (`shaders/nvidia/group_vote.hlsli`). The programs that vote are builds of their own, which nobody else runs. `XIAOHU_NATIVE_PC_PARTS=group_vote,nothing:40` says in one run what the vote saves within them, not what their other order of reads costs (for that a run without the word); the line `group_vote: on` comes only with a pack whose programs ask |
 | `XIAOHU_NATIVE_FAR_LEAVES=1` | NVIDIA, off by itself, and seen: trees and bushes (`adc5c689b0552cc2`, `89a622617919c92a`) lose whole groups of leaves from 20 m on, `XIAOHU_NATIVE_FAR_LEAVES_SHARE=<n>` of 100 (50; 5 to 75) from 60 m on, and what is left of each plant grows to cover it (`shaders/nvidia/foliage_leaves.hlsli`). Not in cutscenes. The programs that ask are builds of their own, which nobody else runs. `XIAOHU_NATIVE_PC_PARTS=far_leaves,nothing:40` says in one run what it saves within them. If the log says that the pack lacks programs for it, delete `render.pack` |
 | `XIAOHU_NATIVE_CUTOUT_SHADOWS_NEAR=1` | off by itself, and seen: leaves, fences and nets are left out of the two far maps of the sun's four (every card, no new pack). `XIAOHU_NATIVE_PC_PARTS=cutout_shadows_near,nothing:40` says what it saves |
+| `XIAOHU_NATIVE_AS_TRANSLATED=leaf-pixels`, `=leaves`, `=ground`, `=boned`, `=<hash>,<hash>` | NVIDIA, off by itself: these programs run as the translation makes them, although there are ones of ours (they can stand in one list; `render/nvidia.rs`). `leaf-pixels`: the pixel programs of trees and bushes alone, whose mesh programs stay ours and hand on all they have. Ours were measured in the translating engine; where leaves fill the picture they read two to three times as much a pixel as the translation does here. The same picture but for last digits, no new pack; the pipelines with them are compiled once more, before play as ever |
 | `XIAOHU_NATIVE_PAIR_PACK=1` | NVIDIA, off by itself: 16-bit values go from the mesh to the pixel program two in a number |
 | `XIAOHU_NATIVE_PC_RENDER_PACK=<file>` | the finished programs, with the list of the engine's pipelines beside them (`.pipelines`); without it `render.pack` beside the program |
 | `XIAOHU_NATIVE_PC_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
 | `XIAOHU_NATIVE_PC_RENDER_BESIDE=1` | a draw that waits for a pipeline has those made too that earlier runs met beside it |
 | `XIAOHU_NATIVE_PC_RENDER_START_MOST=1` | with 32 GB of memory or more, 10 of them free, a start makes 15 of 16 of the pipelines that may stay, not three quarters |
 | `XIAOHU_NATIVE_PC_RENDER_MET_AHEAD=1` | a pipeline that no list has is compiled as the engine creates it, not when a draw wants it |
-| `XIAOHU_NATIVE_PC_RENDER_RELATIVES=1` | a draw whose pipeline is not there yet takes the pipeline's other form if that is (what should fade is whole for a moment); pipelines no list has are made one by one |
+| `XIAOHU_NATIVE_PC_RENDER_RELATIVES=1` | a draw whose pipeline is not there yet takes the pipeline's other form if that is (what should fade is whole for a moment); pipelines no list has are made one by one. On where nobody chose F1's row, but for a Radeon and Wine (`=0`: off) |
 | `XIAOHU_NATIVE_PC_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
 | `XIAOHU_NATIVE_PC_RENDER_OWN_DRAWN=0` | what this PC drew with in earlier runs is not made ahead: a run as on a PC that never played |
 | `XIAOHU_NATIVE_USUAL_LIST=0` | what other runs usually drew with is neither compiled first nor made ahead |
@@ -1337,11 +1393,12 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `XIAOHU_NATIVE_DRIVER_THREADS=1` or `=<n>` | the driver's own compiling threads keep to the slower cores, or to the last quarter of the processors; or to the last n. Without it Windows chooses (`driver.rs`) |
 | `XIAOHU_NATIVE_PC_LOST_PIPELINES=0` | pipelines that Windows' shader cache lost again are not looked for (`finished.rs`) |
 | `XIAOHU_NATIVE_PC_MORE_PROGRAMS=0` | a recorder keeps 16 programs at hand, not 64 (`recorder.rs`) |
+| `XIAOHU_NATIVE_PC_PROGRAM_BOOK=0` | not what is there by itself: a recorder keeps the programs it has met from one of the engine's segments to the next, until the engine describes another pipeline, in place of 64 for one segment (`1`), and (`2`, by itself) has the processor fetch what it will read of the one that came behind this one the last time. The list is told the same (`render/book.rs`) |
 | `XIAOHU_NATIVE_PC_SHORT_TEXTURE_LISTS=0` | up to 256 textures to a list in play too, not 64 (`files_card.rs`) |
 | `XIAOHU_NATIVE_PC_SAMPLER_CLAMP=0` | unwritten sampler slots 128..2047 wrap at a texture's edges, as the first 128 do, instead of clamping (`render/views.rs`) |
 | `XIAOHU_NATIVE_STRETCH_FINITE=0` | the picture that is only stretched when Ray Reconstruction lacks something keeps its `+Inf`/`NaN` texels (`render/stretch.rs`, `shaders/stretch.hlsl`) |
 | `XIAOHU_NATIVE_FLARE_FLOOR=0` | lens flares are drawn as large as the title has them, also at 1440p and more, where nobody chose (`settings/flare_floor.rs`) |
-| `XIAOHU_NATIVE_SHARPEN_LAST=1` | The window's last draw sharpens the picture (RCAS, as strong as `upscaler_sharpening` says) in place of a pass of its own behind DLSS or FSR (`render/sharpen_last.rs`). Not in HDR, with generated pictures, Frame Warp, the neural pass or a window of another size: there it is as ever (off by itself until a run has shown it) |
+| `XIAOHU_NATIVE_SHARPEN_LAST=0` | Not what is there by itself: the window's last draw sharpens the picture (RCAS, as strong as `upscaler_sharpening` says) in place of a pass of its own behind DLSS or FSR (`render/sharpen_last.rs`). Not in HDR, with generated pictures, Frame Warp, the neural pass or a window of another size: there it is as ever (off by itself until a run has shown it) |
 | `XIAOHU_NATIVE_HDR_FOLLOWS=1` | Where the game began in HDR and its screen is not in HDR any more, white is what that screen shows as white, and the engine's picture is as much darker (`render/hdr.rs` `on_screen`). Without it Windows cuts off all that is brighter than 80 nits (off by itself until a run has shown it; F1 and the log say in either case that the screen is not in HDR) |
 | `XIAOHU_NATIVE_HDR_SHADOW_LIFT=1` | Shadow Lift works on HDR displays too (`render/laid.rs`, `render/screen.rs`; off by itself until a run has shown it) |
 | `XIAOHU_NATIVE_SHADOW_LIFT_KEEPS_BLACK=1` | without HDR, Shadow Lift multiplies the light of the dark parts and lays no grey over them: black stays black (`render/screen.rs`, `shaders/screen.hlsl` with `KEEPS_BLACK`; off by itself until a run has shown it, and does nothing until the three `screen_*texel_black.dxil` are compiled) |
@@ -1350,7 +1407,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `XIAOHU_NATIVE_FG_KEEP_FULL=1` | generated pictures stay when the card's memory is full, up to a last limit (`render/guard.rs`; F1 has it as "Keep frame gen when memory is full", off by itself) |
 | `XIAOHU_NATIVE_FG_ROOM=1` | holds unallocated frame-generation card memory free from the start and keeps file-heap compaction slack on, taking from textures nobody shows first without double-counting once live (`render/guard.rs`, `render/files.rs`; F1 and launcher have it as "Keep room for frame generation", off by itself) |
 | `XIAOHU_NATIVE_STREAM_THREAD_NORMAL=0` | with four threads or fewer the engine's low threads, its loader of the world among them, stand behind the workers again (`system/threads.rs`; with more they always do) |
-| `XIAOHU_NATIVE_SIX_AS_FOUR=1` | with five or six threads: few workers look for jobs, and the engine's low threads stand at normal, as with four (`xiaohu-native-core`, `few.rs`; with `XIAOHU_NATIVE_READS_NO_STARVE=1` that too). Off by itself until a run has shown it |
+| `XIAOHU_NATIVE_SIX_AS_FOUR=1` | with five or six threads: the engine's low threads stand at normal, as with four (`xiaohu-native-core`, `few.rs`; with `XIAOHU_NATIVE_READS_NO_STARVE=1` that too). Off by itself until a run has shown it |
 | `XIAOHU_NATIVE_EIGHT_AS_FOUR=1` | with five to eight threads: what `SIX_AS_FOUR` and `READS_NO_STARVE` do, and the thread that sends textures to the card, and the unpacking of reads that waited 50 ms, stand beside the engine's workers, not under them (`few.rs`, `system/reads.rs`, `render/lend.rs`). For textures that come late on a full processor. Off by itself until a run has shown it |
 | `XIAOHU_NATIVE_READS_NO_STARVE=1`, `XIAOHU_NATIVE_FOUR_THREAD_WORKERS=1` | with four threads or fewer: reads that waited 50 ms are unpacked beside the game's threads; five threads record, not six (`system/reads.rs`, `engine/threads.rs`; off by themselves until a run has shown them) |
 | `XIAOHU_NATIVE_AIM_RECOVER=0` | after a full card the engine's budgets only grow again where they are nearly used up, so textures can stay coarse (`system/aim.rs`, for cards of 10 GiB and more) |
@@ -1423,9 +1480,10 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `XIAOHU_NATIVE_PC_GAP=1` | the regular report says what lies between a frame's last recording job and the next one's first, step by step (the mean, and what 99 of 100 stay under), which jobs of the engine's graph in there are long and which of them stand one behind the other, in how many frames each of them held the graph and how long it ran alone, how long the two ways before it were (the tick and the thread that draws), where the engine's thread stood in its tick, and what the parts of `XIAOHU_NATIVE_LESS_WORK` found to spare and spared (`engine/gap.rs`, the lines "the gap"; off by itself) |
 | `XIAOHU_NATIVE_PC_THREAD_TIMES=1` | every five seconds of play the log says what each kind of thread worked for a frame, by the processor's own count (`render/thread_times.rs`, the line "threads:"; off by itself) |
 | `XIAOHU_NATIVE_PC_JOB_TAIL=1` | after 15 µs of quiet at most one worker of a pool looks on, up to 30 (`engine/jobs.rs`; off by itself) |
+| `XIAOHU_NATIVE_PC_JOB_WAKE_GRADED=1` | off until it is measured: a worker of the frame's queue without a job waits at its flag before it sleeps, the first ones for 200 µs, the last one for 10, and one that is not asleep yet is woken without the system (`engine/job_wake_graded.rs`). They wait so only with 16 fast processors or more; with fewer they sleep at once. It stands in for `XIAOHU_NATIVE_PC_JOB_LOOK`, `_JOB_TAIL`, `_FEW_LOOK`, `_LOOK_RESTS`, `_WAKES` and `_WARM_WAKES`, which do nothing beside it, and it cannot take turns within a run |
 | `XIAOHU_NATIVE_SUBRENDER_BY_FAST=1` | as many threads record as there are fast cores for them (`engine/threads.rs`; off by itself) |
 | `XIAOHU_NATIVE_PC_RENDER_AHEAD_FULL=1` | all pipelines this PC drew with that may stay are made at the start, with 16 GB too (`render/programs.rs`; off by itself) |
-| `XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE=1` | fills the pipeline room for both this PC's list and the usual list while keeping 288 slots for mirrors, and fetches usual neighbours on a miss (`render/programs.rs`, `render/pipelines.rs`, `render/ahead.rs`; off by itself). It rests on a PC with 16 GB of memory or less, unless `XIAOHU_NATIVE_SMALL_PC=0` |
+| `XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE=1` | fills the pipeline room for both this PC's list and the usual list while keeping 288 slots for mirrors, and fetches usual neighbours on a miss (`render/programs.rs`, `render/pipelines.rs`, `render/ahead.rs`). On where nobody chose F1's row with an NVIDIA card (`=0`: off). It rests on a PC with 16 GB of memory or less, unless `XIAOHU_NATIVE_SMALL_PC=0` |
 | `XIAOHU_NATIVE_PC_RENDER_NEAR=1` | when the title runs on one queue (async compute off), targets and depth textures rest in `DIRECT_QUEUE_COMMON` instead of `COMMON`, opening into `COMMON` only for outside passes (`render/textures.rs`, `render/layouts.rs`; off by itself) |
 | `XIAOHU_NATIVE_PC_RENDER_NEAR_WRITTEN=1` | with the switch above, and only with it: what shaders write rests there too, and is written in `DIRECT_QUEUE_UNORDERED_ACCESS` instead of `UNORDERED_ACCESS` (`render/layouts.rs`, `Near`; off by itself). What that saves on a card says `what_writing_costs` in `render/barriers_cost.rs` |
 | `XIAOHU_NATIVE_DLSS_MODEL_BY_CARD=1` | where no model is chosen, an RTX 40 has DLSS's model K at Quality and Balanced, not M (`render/dlss.rs`). So it is without a word, too, and then an RTX 20 or 30 has the model the launcher gives it, E or K, also where the game was started without the launcher. `=0`: M, but where the launcher gives an older card its own. `=all`: the model goes by every card and step, and the launcher's choice for older cards does not count |
@@ -1434,6 +1492,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `XIAOHU_NATIVE_PIPELINE_RELEASE=0` | no pipeline state is taken away while the game runs, however many there are |
 | `XIAOHU_NATIVE_DRAWN_FLUSH=1` | writes recently drawn pipelines to `drawn.bin` at 60 s and on clean exit so the next start preloads the player's last location first (`render/programs.rs`, `render/pipelines.rs`, `system/ending.rs`; off by itself) |
 | `XIAOHU_NATIVE_PC_RENDER_AHEAD_STAYS=1` | when more pipelines are there than may stay, hardly more go than need be (32 beyond, not 256), and what mirrors are drawn with goes behind the rest of what no draw wanted yet (`render/pipelines.rs`). Off by itself; `XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE=1` brings it along, `=0` takes it back |
+| `XIAOHU_NATIVE_PC_RENDER_SINGLE_TARGET=0` | on by itself on NVIDIA cards under Windows: compiles the G-buffer's single-target form before play (`render/ahead.rs`, `SingleTarget`) — all of them with 8 fast threads or more and more than 16 GiB of memory, else only those whose mesh and pixel pair stands in `drawn.bin` or `usual.bin`. `=0` turns it off; non-NVIDIA cards and Wine never compile them |
 | `XIAOHU_NATIVE_FOG_FILTER=1` | the pattern in fog and smoke is evened out (`smooth/fog.rs`) |
 | `XIAOHU_NATIVE_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
 | `XIAOHU_NATIVE_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
@@ -1455,8 +1514,11 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `XIAOHU_NATIVE_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh; pictures of Streamline's frame generation wait for the refresh, where it says that they can |
 | `XIAOHU_NATIVE_PERF_OVERLAY=simple`, `=full` | the figures (F3, F9) are there from the start |
 | `XIAOHU_NATIVE_ANISO=<0 to 16>`, `XIAOHU_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |
+| `XIAOHU_NATIVE_ANISO_CAP=1`, `XIAOHU_NATIVE_ANISO_CAP_MAX=<0 to 16>` | off by itself: caps anisotropic filtering on dynamic samplers (default 4; 0 restores the engine's own filtering, 1 drops anisotropic samplers to trilinear) (`render/samplers.rs`; among the parts that take turns it is `aniso_cap`; no new pack or pipelines) |
+| `XIAOHU_NATIVE_CALM_MIP=1`, `XIAOHU_NATIVE_CALM_MIP_BY=<0 to 1>` | off by itself: softens the engine's upscaler mip bias by 0.5 of a level (or so much of one), also with ray tracing on (`render/samplers.rs`; among the parts that take turns it is `calm_mip`; check window glass with rays on; no new pack or pipelines) |
 | `XIAOHU_NATIVE_CARD_AWAKE=1` | NVIDIA: the card keeps its clocks behind menus and black screens, three minutes at the most (needs Reflex "on") |
 | `XIAOHU_NATIVE_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
+| `XIAOHU_NATIVE_PC_RENDER_DEFER=1` | off by itself: in the world's own passes a draw goes without a pipeline that has to be compiled, for 3 s at the most, instead of holding the frame up; "The recorder" |
 | `XIAOHU_NATIVE_PC_RENDER_LET_GO=1` | a thread of its own gives back the memory of textures the engine is through with, not the one that ends a frame |
 | `XIAOHU_NATIVE_GI_CONSOLE_PACE=1` | off by itself: the two caches of bounced light are checked and renewed at the console's 30 a second, not in every frame; not in cutscenes, and only with ray tracing on (`render/gi_pace.rs`) |
 | `XIAOHU_NATIVE_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
@@ -1486,18 +1548,25 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `XIAOHU_NATIVE_PC_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |
 | `XIAOHU_NATIVE_PC_RENDER_LATE_FRAMES=<ms>` | the data of every frame is copied so much later (to find work that does not wait for it) |
 | `XIAOHU_NATIVE_PC_RENDER_LOOKS=1` | while a long frame goes on, the log gets the stacks of all threads ("Long frames") |
-| `XIAOHU_NATIVE_SECOND_QUEUE=1` | the title's own compute runs on queues of the card's of its own, beside its draws (`engine/threads_async.rs`; off by itself: before our lists went on there, the next line, whole runs showed no gain) |
-| `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON=1` | off by itself; with `XIAOHU_NATIVE_SECOND_QUEUE=1` or its row in F1 our lists do not end where the engine closes its own only to sort its work; `2`: nor in front of a word for the processor (`render/hooks.rs`, `lists_go_on`). The line "lists" in the log counts the places and what stood there. Where a word or the end of a batch stood once, ours end at that change of kind from then on, and the log names it; behind a list of somebody else's they end everywhere again |
-| `XIAOHU_NATIVE_SECOND_QUEUE_BY_ITSELF=1` | off until that is decided; where nobody chose F1's row, the second queue is on: an RTX 40 with 10 GB or more, more than twelve fast processors, rays on, no generated pictures, no mods (`engine/threads_async.rs`, `is_for`). Whoever has it by the row or by itself, and whose run is cut short (`runs-beside.txt` is still beside `settings.ini`), has the row off from the next start on until it is turned on again: the log, a notice and the row say so |
+| `XIAOHU_NATIVE_SECOND_QUEUE=1` | the title's own compute runs on queues of the card's of its own, beside its draws (`engine/threads_async.rs`; by itself only as the line for `XIAOHU_NATIVE_SECOND_QUEUE_BY_ITSELF` says) |
+| `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON=1` | `3` by itself, `0`: not; with `XIAOHU_NATIVE_SECOND_QUEUE=1` or its row in F1 our lists do not end where the engine closes its own only to sort its work; `2`: nor in front of a word for the processor; `3`: as `1`, and `render/submit.rs` holds back any word written for another queue or end of a batch until the list that went on has been given to its queue, so not even the first frame signals early (`render/hooks.rs`, `lists_go_on`). The line "lists" in the log counts the places, what stood there, and with `3` how many were held until the list ran. Where a word or the end of a batch stood once, ours end at that change of kind from then on, and the log names it; behind a list of somebody else's they end everywhere again |
+| `XIAOHU_NATIVE_SECOND_QUEUE_BY_ITSELF=0` | nowhere by itself. Else, where nobody chose F1's row, the second queue is on: an RTX 40 with 10 GB or more, more than twelve fast processors, rays on, no generated pictures, no mods (`engine/threads_async.rs`, `is_for`). Whoever has it by the row or by itself, and whose run is cut short (`runs-beside.txt` is still beside `settings.ini`), has the row off from the next start on until it is turned on again: the log, a notice and the row say so |
+| `XIAOHU_NATIVE_PC_EMPTY_MESH=0` | not what is there by itself, on every card: a mesh draw whose numbers the card reads takes the number of its groups for the number of its commands too (one at the most), so one of which the card has left out every group runs no command (`render/recorder.rs`, `counts_itself`). The picture is the same. `XIAOHU_NATIVE_PC_PARTS=empty_mesh,nothing` says in one run what it is worth |
 | `XIAOHU_NATIVE_PC_EXACT_WAITS=1` | between the engine's commands it is waited for what the engine says, not for everything ("Barriers"); with what drivers are known to overlook (`render/waits.rs`) |
 | `XIAOHU_NATIVE_PC_TEXTURE_WAITS=1` | off by itself: also a texture's barrier that changes no layout of ours is waited for ("Barriers"); `XIAOHU_NATIVE_PC_PARTS=texture_waits,nothing` says what it costs |
 | `XIAOHU_NATIVE_PC_ONE_WAIT=0` | lists for the graphics queue wait for everything at their beginning too ("Barriers") |
 | `XIAOHU_NATIVE_PC_CLEAR_VALUES=0` | targets and depth textures are made without the value the engine clears them to; it counts from the start on and does not turn |
+| `XIAOHU_NATIVE_PC_ROWS_ASKED=0` | on by itself: rows of textures go back to the title's memory only where it has the address ("What the processor reads"); `0` copies all of them |
+| `XIAOHU_NATIVE_PC_ROWS_NET=<frames>` | off by itself; 2 to 600, with `XIAOHU_NATIVE_PC_ROWS_ASKED`: what that leaves out comes once in so many frames |
+| `XIAOHU_NATIVE_PC_POST_REST=1` | off by itself (`post_rest` in `XIAOHU_NATIVE_PC_PARTS`): skips `CS_DepthUpscale` and runs phase-15 bloom and bilateral/Gaussian luminance pyramid passes on alternating 2-frame windows |
+| `XIAOHU_NATIVE_PC_SKY_REST=1` | off by itself (`sky_rest` in `XIAOHU_NATIVE_PC_PARTS`): runs named sky, cloud and atmosphere compute prepass shaders in phases 36 and 18 on alternating 2-frame windows |
+| `XIAOHU_NATIVE_PC_NARROW_CASTS=1` | off by itself, counts from the start: `UNORM` and `FLOAT` render targets omit `UINT`, `SNORM`, `SINT` and cross-class formats from `pCastableFormats` (keeping only sRGB/linear twins) so hardware colour compression can stay on; if an omitted cast is ever asked for at run time, the texture is made anew with full casts and logged once (`render/textures.rs`) |
 | `XIAOHU_NATIVE_PC_ROWS_ASKED=1` | rows of textures go back to the title's memory only where it has the address ("What the processor reads") |
 | `XIAOHU_NATIVE_PC_ROWS_NET=<frames>` | off by itself; 2 to 600, with `XIAOHU_NATIVE_PC_ROWS_ASKED=1`: what that leaves out comes once in so many frames |
 | `XIAOHU_NATIVE_PC_RINGS=1` | the bounds of the particles' emitters lie in the card's memory and come back ("What the processor reads"); it counts from the start on |
 | `XIAOHU_NATIVE_PC_DISCARDS=1` | off by itself: depth the engine says is not needed any more is not copied to where shaders write it, nor back from there ("Barriers"); depth with a stencil always is on its way there |
 | `XIAOHU_NATIVE_PC_FEWER_CHANGES=0` | what changes a texture's layout several times before a command is given to the card step by step ("Barriers") |
+| `XIAOHU_NATIVE_PC_FEWER_LOCKS=1` | off until it is measured: draws and dispatches take their list without counting that they have it, and look whether the engine said something before they take it ("The recorder"); `XIAOHU_NATIVE_PC_PARTS=fewer_locks,nothing` says what it is worth |
 | `XIAOHU_NATIVE_SECOND_QUEUE_WATER_STAYS=0` | with `XIAOHU_NATIVE_SECOND_QUEUE=1` the pass that lights the water goes to a queue of its own, too. By itself it stays beside the draws: in another engine a card hung in it there (`engine/threads_async.rs`, `LIGHTS_WATER`), and nobody has driven by the sea with it yet. The log says then "the passes 0x860c of 0xde4f stay beside the draws". `XIAOHU_NATIVE_SECOND_QUEUE_WITHOUT` goes before it |
 | `XIAOHU_NATIVE_DEPTH_ENLARGED=0` | the depth is not made as large as the output (`CS_DepthUpscale`; `light.rs`): a test's, to see who reads it |
 | `XIAOHU_NATIVE_PC_RENDER_WATCH=<width>x<height>x<format>` | logs every call, in every frame, that writes a texture of this size and format of the card's |

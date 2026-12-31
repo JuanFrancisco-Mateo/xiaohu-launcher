@@ -17,6 +17,7 @@
 //! | `XIAOHU_NATIVE_GRASS_NEAR` | off by itself, and seen: the ground's plants thin out and end at a distance ([`plants_near`]) | not measured |
 //! | `XIAOHU_NATIVE_GROUP_VOTE` | off by itself: groups of plants on bones that lie past one side of the picture, however the wind blows, are not drawn ([`votes`]) | too little to be seen in the city; two of five groups go |
 //! | `XIAOHU_NATIVE_FAR_LEAVES` | off by itself, and seen: from 20 to 60 m on trees and bushes lose a share of their leaves, and the others grow ([`far_leaves`]) | not measured |
+//! | `XIAOHU_NATIVE_AS_TRANSLATED` | off by itself: the programs it names run as the translation makes them, although there are ones of ours: [`Kept`] | not measured |
 //!
 //! All others are on by themselves with an NVIDIA card (`0` turns one off) and nothing with another: neither has such a card's pack the forms, nor is one looked for.
 //! Which form a pipeline has is part of the name it is kept under, so a switch costs its own pipelines alone.
@@ -177,6 +178,41 @@ impl Pairs {
     }
 }
 
+/// The programs that run as the translation makes them although there are ones of ours. Ours were written for the translating engine and measured there: their
+/// views are looked up in lists for each corner and each pixel. The translation has them in the root signature here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Kept(&'static [u64]);
+
+/// (Part of [`key`].)
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:x?}", self.0)
+    }
+}
+
+impl Kept {
+    /// `leaf-pixels` (the pixel programs of [`LEAVES`]), `leaves` (their mesh programs too), `ground`, `boned` and hashes of 16 digits, with commas between.
+    /// Anything else is nothing: no half of a list.
+    fn named(word: &str) -> Kept {
+        let pixels = || LEAVES.iter().flat_map(|(_, pixels)| pixels.iter().copied());
+        let mut all = Vec::new();
+        for one in word.split(',').map(str::trim) {
+            match one {
+                "leaf-pixels" => all.extend(pixels()),
+                "leaves" => all.extend(pixels().chain(LEAVES.map(|(mesh, _)| mesh))),
+                "ground" => all.extend(GROUND),
+                "boned" => all.extend(BONED),
+                hash if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => all.extend(u64::from_str_radix(hash, 16)),
+                _ => return Kept(&[]),
+            }
+        }
+        // (In one order, whatever they were said in: what is asked for is part of a name, [`key`].)
+        all.sort_unstable();
+        all.dedup();
+        Kept(all.leak())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Asked {
     ground: bool,
@@ -197,10 +233,12 @@ pub(super) struct Asked {
     wide_pairs: bool,
     pairs: Pairs,
     trim: bool,
+    /// These are the translation's, whatever the switch of their group says.
+    as_translated: Kept,
 }
 
 /// Nothing of it.
-const NONE: Asked = Asked { ground: false, boned: false, leaves: false, light: false, rays: false, hidden: [false; 2], near: false, votes: false, fewer: false, fog: false, wide: Wide::No, wide_pairs: false, pairs: Pairs::No, trim: false };
+const NONE: Asked = Asked { ground: false, boned: false, leaves: false, light: false, rays: false, hidden: [false; 2], near: false, votes: false, fewer: false, fog: false, wide: Wide::No, wide_pairs: false, pairs: Pairs::No, trim: false, as_translated: Kept(&[]) };
 
 impl Asked {
     /// By what the environment `says`. `wine`: the wide builds were not measured there, and are taken if they are asked for alone.
@@ -239,11 +277,16 @@ impl Asked {
                 word => Pairs::named(word),
             },
             trim: asked("XIAOHU_NATIVE_MESH_TRIM"),
+            as_translated: Kept::named(&word("XIAOHU_NATIVE_AS_TRANSLATED")),
         }
     }
 
     /// Whether program `hash` stands in the place of the translation; none: it is of no group.
     fn stands(&self, hash: u64) -> Option<bool> {
+        // (Not where far plants go without a share of their leaves: that takes both halves of a pair, [`FEWER`].)
+        if self.as_translated.0.contains(&hash) && !(self.fewer && FEWER.contains(&hash)) {
+            return Some(false);
+        }
         let leaves = LEAVES.iter().any(|(mesh, pixels)| *mesh == hash || pixels.contains(&hash));
         if GROUND.contains(&hash) {
             Some(self.ground)
@@ -298,8 +341,13 @@ static TAKEN: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 /// The maker of the renderer's card is known.
 pub(super) fn drawn_with(maker: u32, wine: bool) {
-    // (What nobody says one word may ask for: [`super::faster_rays`].)
-    let says = |name: &str| std::env::var(name).ok().or_else(|| super::faster_rays::asks(name).then(|| "1".to_owned()));
+    // (What nobody says one word may ask for: [`super::faster_rays`], [`super::leaner_objects`].)
+    let says = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| (super::faster_rays::asks(name) || super::leaner_objects::asks(name)).then(|| "1".to_owned()))
+    };
     let asked = *ASKED.get_or_init(|| Asked::of(maker, wine, says));
     if asked != NONE {
         tracing::info!("PC renderer: for NVIDIA's cards: {asked:?}");
@@ -316,7 +364,8 @@ pub(super) fn key() -> Vec<u8> {
 }
 
 fn key_of(asked: Asked) -> Vec<u8> {
-    if asked == NONE { Vec::new() } else { format!("{asked:?}").into_bytes() }
+    // (Who names no program has the key of the versions before there was a word for it, or every pipeline would be looked through again.)
+    if asked == NONE { Vec::new() } else { format!("{asked:?}").replace(", as_translated: []", "").into_bytes() }
 }
 
 fn asked() -> Asked {
@@ -602,6 +651,45 @@ pub(super) mod tests {
         assert_eq!(says(&[]).forms(WITH_ITS_PAIR, Stage::Pixel, Some(tree)), [WIDE, OWN]);
     }
 
+    /// Programs that are named are the translation's, the others of their group stay ours, and nobody else has another key for it.
+    #[test]
+    fn some_run_as_the_translation_makes_them() {
+        let word = |of: &'static str| Asked::of(NVIDIA, false, |name| (name == "XIAOHU_NATIVE_AS_TRANSLATED").then(|| of.to_owned()));
+        let of = |a: Asked| {
+            let leaves = LEAVES.map(|(mesh, pixels)| (a.forms(mesh, Stage::Mesh, None).len(), pixels.iter().map(|p| a.forms(*p, Stage::Pixel, Some(mesh)).len()).sum::<usize>()));
+            (leaves, GROUND.map(|h| a.forms(h, Stage::Mesh, None).len()), BONED.map(|h| a.forms(h, Stage::Mesh, None).len()))
+        };
+        let (ours, none) = (says(&[]), [0, 0]);
+        let usual = of(ours);
+        assert_eq!(usual, (LEAVES.map(|(_, pixels)| (2, 2 * pixels.len())), [2, 2], [2, 2]));
+        assert_eq!(of(word("Leaf-Pixels")), (LEAVES.map(|_| (2, 0)), usual.1, usual.2));
+        assert_eq!(of(word("leaves")), (LEAVES.map(|_| (0, 0)), usual.1, usual.2));
+        assert_eq!(of(word("ground, boned")), (usual.0, none, none));
+        assert_eq!(of(word("a6a6702e5c2a8ba9")), (usual.0, [0, 2], usual.2));
+        // A word nobody knows takes none of the list; and neither the pipelines nor the key of who says nothing are others than before.
+        for nothing in ["", "0", "leaves,7", "grass"] {
+            assert_eq!((word(nothing), key_of(word(nothing))), (ours, key_of(ours)), "{nothing}");
+        }
+        assert!(!String::from_utf8(key_of(ours)).unwrap().contains("as_translated"));
+        assert_ne!(key_of(word("ground")), key_of(ours));
+        assert_eq!(key_of(word("boned,ground")), key_of(word("ground, boned")));
+        // A named one is not taken for a build that asks or is packed either, and another maker's card has nothing of it.
+        let votes = |name: &str| match name {
+            "XIAOHU_NATIVE_AS_TRANSLATED" => Some("89a622617919c92a".to_owned()),
+            "XIAOHU_NATIVE_GROUP_VOTE" => Some("1".to_owned()),
+            _ => None,
+        };
+        assert!(Asked::of(NVIDIA, false, votes).forms(VOTING[0], Stage::Mesh, None).is_empty());
+        assert_eq!(Asked::of(0x1002, false, |_| Some("ground".to_owned())), NONE);
+        // Fewer leaves far away take both halves.
+        let fewer = |name: &str| match name {
+            "XIAOHU_NATIVE_AS_TRANSLATED" => Some("leaf-pixels".to_owned()),
+            "XIAOHU_NATIVE_FAR_LEAVES" => Some("1".to_owned()),
+            _ => None,
+        };
+        assert_eq!(Asked::of(NVIDIA, false, fewer).stands(LEAVES[0].1[0]), Some(true));
+    }
+
     /// What is left of the word is the host's nought, by which the programs find their tables.
     #[test]
     fn the_distance_of_the_grass_stays_in_its_half_of_the_word() {
@@ -712,6 +800,27 @@ pub(super) mod tests {
         assert_eq!(by_the_word(NVIDIA), Asked { light: true, hidden: [true, false], ..says(&[]) });
         assert_eq!(by_the_word(0x1002), NONE);
         assert_ne!(key_of(by_the_word(NVIDIA)), key_of(says(&[])));
+    }
+
+    /// "Leaner drawing of objects on NVIDIA" asks for packed pairs, trimmed mesh outputs and wide builds of our pairs, and for nothing else here.
+    #[test]
+    fn one_word_asks_for_leaner_objects() {
+        let by_the_word = |maker| Asked::of(maker, false, |name| super::super::leaner_objects::asks_for(name, None).then(|| "1".to_owned()));
+        assert_eq!(by_the_word(NVIDIA), Asked { wide_pairs: true, pairs: Pairs::All, trim: true, ..says(&[]) });
+        assert_eq!(by_the_word(0x1002), NONE);
+        assert_ne!(key_of(by_the_word(NVIDIA)), key_of(says(&[])));
+        // Its own switch goes first (for `cars,people`, or `0`).
+        let narrower = Asked::of(NVIDIA, false, |name| {
+            let own = match name {
+                "XIAOHU_NATIVE_PAIR_PACK" => Some("cars,people".to_owned()),
+                "XIAOHU_NATIVE_MESH_TRIM" => Some("0".to_owned()),
+                _ => None,
+            };
+            own.or_else(|| super::super::leaner_objects::asks_for(name, None).then(|| "1".to_owned()))
+        });
+        assert_eq!(narrower.pairs, says(&[("XIAOHU_NATIVE_PAIR_PACK", "cars,people")]).pairs);
+        assert!(!narrower.trim && narrower.wide_pairs);
+        assert_ne!(key_of(narrower), key_of(by_the_word(NVIDIA)));
     }
 
     /// Who asks for nothing gets the builds without a question, as before there were others: those that ask are for their switch, or for taking turns.

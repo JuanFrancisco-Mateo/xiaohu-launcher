@@ -157,6 +157,23 @@ impl Wait {
         self.access[1] != COMMON && self.access[1] & THEIRS != 0
     }
 
+    /// Whether this wait begins or ends at compute shaders.
+    pub(super) fn is_compute(&self) -> bool {
+        (self.sync[0] | self.sync[1]) & COMPUTE != 0
+    }
+
+    /// What a barrier of the engine's has the card wait for when compute-scoped waits are active (`COMPUTE_WAITS`):
+    /// compute split-barrier starts wait for nothing, compute-touching waits keep their exact stages and accesses,
+    /// and all other barriers fall back to [`Wait::FULL`] so graphics and copy ordering stays unchanged.
+    pub(crate) fn said_for_compute(sync: [u32; 2], access: [u32; 2]) -> Option<Wait> {
+        match Wait::said(sync, access) {
+            None if sync[0] & COMPUTE != 0 => None,
+            None => Some(Wait::FULL),
+            Some(w) if w.is_compute() => Some(w),
+            Some(_) => Some(Wait::FULL),
+        }
+    }
+
     /// What a barrier of the engine's has the card wait for. `None`: for nothing.
     pub(crate) fn said(sync: [u32; 2], access: [u32; 2]) -> Option<Wait> {
         // (Several put into one: "no access" beside others adds nothing to them.)
@@ -359,6 +376,26 @@ mod tests {
         // An order without anything to see can hide one as well.
         assert_eq!(said(COMPUTE, PIXEL, NO_ACCESS, NO_ACCESS), Some(Wait::FULL));
         assert_eq!(said(ALL | COMPUTE, PIXEL, WRITTEN, READ).unwrap().sync, [ALL, PIXEL]);
+    }
+
+    #[test]
+    fn compute_waits_narrow_compute_and_keep_other_stages_whole() {
+        let of = |s0, s1, a0, a1| Wait::said_for_compute([s0, s1], [a0, a1]);
+        // Compute-to-compute, compute-to-pixel, pixel-to-compute, and compute-to-indirect stay narrow.
+        assert_eq!(of(COMPUTE, COMPUTE, WRITTEN, READ), Some(Wait { sync: [COMPUTE; 2], access: [WRITTEN, READ] }));
+        assert_eq!(of(COMPUTE, PIXEL, WRITTEN, READ), Some(Wait { sync: [COMPUTE, PIXEL], access: [WRITTEN, READ] }));
+        assert_eq!(of(TARGETS, COMPUTE, TARGET, READ), Some(Wait { sync: [TARGETS, COMPUTE], access: [COMMON; 2] }));
+        assert_eq!(
+            of(COMPUTE, INDIRECT, WRITTEN, NUMBERS),
+            Some(Wait { sync: [COMPUTE, INDIRECT | COMPUTE], access: [WRITTEN, NUMBERS | READ] })
+        );
+        // Compute split-barrier starts drop; non-compute split starts and graphics/copy barriers stay full.
+        assert_eq!(of(COMPUTE, 0, WRITTEN, NO_ACCESS), None);
+        assert_eq!(of(PIXEL, 0, WRITTEN, NO_ACCESS), Some(Wait::FULL));
+        assert_eq!(of(0, COMPUTE, NO_ACCESS, READ), Some(Wait::FULL));
+        assert_eq!(of(TARGETS, PIXEL, TARGET, READ), Some(Wait::FULL));
+        assert_eq!(of(COPY, PIXEL, COPY_DEST, READ), Some(Wait::FULL));
+        assert_eq!(of(ALL, PIXEL, WRITTEN, READ), Some(Wait::FULL));
     }
 
     #[test]

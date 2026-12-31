@@ -44,7 +44,7 @@ use super::room_left::Limit;
 use super::space::{Space, Wants};
 use super::textures::{self, Shape, Tex, Textures, as_desc};
 use crate::d3d::err;
-use crate::engine::parts::SECONDS_BACK;
+use crate::engine::parts::{SECONDS_BACK, fast_stage_on};
 use crate::system::pieces;
 use crate::title::get;
 
@@ -733,13 +733,19 @@ pub(crate) enum RawView {
     Other,
 }
 
-/// See [`Views::samplers_follow`].
+/// See [`Views::samplers_follow`] and [`Views::sync_sampler_parts`].
 #[derive(Default)]
 struct Following {
     /// How much of the output's width they were last made for (`None`: they are as the engine made them).
     part: Option<f32>,
     /// By the slot: the engine's record, and what stands there.
     slots: HashMap<u32, (samplers::Record, [u32; 13])>,
+}
+
+/// Bitmask of the live sampler parts currently working (bit 0: `ANISO_CAP`, bit 1: `CALM_MIP`).
+#[inline]
+fn sampler_parts_mask() -> u8 {
+    u8::from(crate::engine::parts::ANISO_CAP.works()) | u8::from(crate::engine::parts::CALM_MIP.works()) << 1
 }
 
 /// See the module.
@@ -765,8 +771,10 @@ pub(crate) struct Views {
     places: Places,
     shapes: Shapes,
     described: Samplers,
-    /// Those of the engine's samplers that go by the size that is drawn ([`Views::samplers_follow`]).
+    /// Those of the engine's samplers that go by the size that is drawn ([`Views::samplers_follow`]) or live parts ([`Views::sync_sampler_parts`]).
     following: Mutex<Following>,
+    /// Last applied [`sampler_parts_mask`] (0xff before first sync).
+    sampler_parts: AtomicU8,
     /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
     shows: Box<[Mutex<HashMap<u32, Shown>>]>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
@@ -834,6 +842,7 @@ impl Views {
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
             following: Mutex::default(),
+            sampler_parts: AtomicU8::new(0xff),
             shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             unborn: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
@@ -1002,7 +1011,14 @@ impl Views {
         self.strides.put(slot, stride);
         let at = slot as usize;
         self.va_of[at].store(va, Relaxed);
-        let was = self.short_of[at].swap(short, Relaxed);
+        let was = if fast_stage_on() {
+            // (Ring slots belong to one recorder and always have `short == 0`; persistent slots hold `places.making(slot)`.
+            // Checking first avoids a `LOCK XCHG` immediately behind the two WC stores above.)
+            let cur = self.short_of[at].load(Relaxed);
+            if cur == short { cur } else { self.short_of[at].swap(short, Relaxed) }
+        } else {
+            self.short_of[at].swap(short, Relaxed)
+        };
         if was != short
             && was & BYTES != 0
             && let Some(copy) = (u64::from(was & !BYTES) * 16).checked_sub(self.copies_at.1)
@@ -1021,10 +1037,29 @@ impl Views {
         let of = self.of(place);
         let (plain, packed) = (self.word(of, false), self.word(of, true));
         let both = u64::from(plain) | u64::from(packed) << 32;
-        if self.told[place as usize].swap(both, Relaxed) != both {
+        let changed = if fast_stage_on() {
+            let cur = self.told[place as usize].load(Relaxed);
+            if cur == both {
+                false
+            } else {
+                self.told[place as usize].store(both, Release);
+                true
+            }
+        } else {
+            self.told[place as usize].swap(both, Release) != both
+        };
+        if changed {
             self.tables.put(place, plain);
             self.tables.put(place + TITLE, packed);
         }
+    }
+
+    /// The table word for persistent place `place` (`plain` or `packed`), read in one load from [`Self::told`] instead of chasing `places.of`,
+    /// `short_of` and `shift_of` separately.
+    #[inline]
+    pub(crate) fn told_word(&self, place: u32, packed: bool) -> u32 {
+        let both = self.told[place as usize].load(Acquire);
+        if packed { (both >> 32) as u32 } else { both as u32 }
     }
 
     /// The slot with the view of persistent place `place`: its own, or that of the record it holds a copy of.
@@ -1531,6 +1566,7 @@ impl Views {
                     self.null(place, 4);
                 }
             }
+            self.tell(place);
         }
         self.tell_borrowers(place);
     }
@@ -2025,11 +2061,17 @@ impl Views {
                 // (Whoever makes it now puts it into the books first and looks here after that.)
                 tex = self.textures.fitting(object, shape);
                 if tex.is_none() {
+                    if let Some(w) = words {
+                        self.textures.note_cast(object, shape, w[0], unordered);
+                    }
                     let name = textures::dead_may_go().then(|| named(object));
                     self.waits_for_birth(&mut unborn, object, Unborn { slot, turn, name, shape: *shape, words: words.copied(), unordered });
                     return;
                 }
             } else if unordered {
+                if let Some(w) = words {
+                    self.textures.note_cast(object, shape, w[0], unordered);
+                }
                 // (The draw this view is for writes it.)
                 tex = self.textures.of(object, shape);
             } else {
@@ -2052,7 +2094,18 @@ impl Views {
                 }
             }
         }
-        match tex.as_ref().and_then(|t| t.view(words, unordered)) {
+        let mut resolved = tex.as_ref().and_then(|t| t.view(words, unordered));
+        if resolved.is_none()
+            && let Some(asked) = words.map(|w| w[0])
+            && let Some(t) = tex.as_ref()
+            && t.missing_cast(asked, unordered)
+            && let Some(wide) = self.textures.widen(object, t, asked)
+        {
+            resolved = wide.view(words, unordered);
+            tex = Some(wide);
+            self.went.fetch_add(1, Release);
+        }
+        match resolved {
             Some((view, part)) => {
                 let tex = tex.expect("it has a view");
                 let lasts = !Self::of_ring(slot) && textures::dead_may_go();
@@ -2212,15 +2265,20 @@ impl Views {
         // SAFETY: the caller's.
         let record = unsafe { get::<samplers::Record>(record as usize) };
         match self.described.read(&record) {
-            Some(words) if slot < SAMPLERS && self.described.follows() => {
+            Some(words) if slot < SAMPLERS && self.described.has_live() => {
                 let mut all = self.following.lock().unwrap_or_else(|e| e.into_inner());
-                // (A record of the start says what was right for the size of the start.)
-                let words = all.part.and_then(|part| self.described.again(&record, part)).unwrap_or(*words);
+                let mask = if self.described.has_parts() { sampler_parts_mask() } else { 0 };
+                let (aniso_on, calm_on) = (mask & 1 != 0, mask & 2 != 0);
+                // (A record of the start says what was right for the size of the start and any active live parts.)
+                let words = self.described.live(&record, all.part, aniso_on, calm_on).unwrap_or(*words);
                 self.sampler(slot, &words);
-                if record[2] == 0 {
+                if record[2] == 0 && record[3] == 0 {
                     all.slots.remove(&slot);
                 } else {
                     all.slots.insert(slot, (record, words));
+                }
+                if self.described.has_parts() && self.sampler_parts.load(Relaxed) == 0xff {
+                    self.sampler_parts.store(mask, Relaxed);
                 }
             }
             Some(words) if slot < SAMPLERS => self.sampler(slot, words),
@@ -2242,9 +2300,11 @@ impl Views {
             return None;
         }
         all.part = Some(part);
+        let mask = if self.described.has_parts() { sampler_parts_mask() } else { 0 };
+        let (aniso_on, calm_on) = (mask & 1 != 0, mask & 2 != 0);
         let mut written = 0;
         for (&slot, (record, stands)) in &mut all.slots {
-            if let Some(words) = self.described.again(record, part)
+            if let Some(words) = self.described.live(record, Some(part), aniso_on, calm_on)
                 && words != *stands
             {
                 self.sampler(slot, &words);
@@ -2252,6 +2312,39 @@ impl Views {
                 written += 1;
             }
         }
+        if self.described.has_parts() {
+            self.sampler_parts.store(mask, Relaxed);
+        }
+        Some([written, all.slots.len()])
+    }
+
+    /// Whether a live sampler part (`ANISO_CAP`, `CALM_MIP`) has flipped since the sampler heap was last written.
+    #[inline]
+    pub(super) fn samplers_need_sync(&self) -> bool {
+        self.described.has_parts() && self.sampler_parts.load(Relaxed) != sampler_parts_mask()
+    }
+
+    /// Rewrites tracked dynamic samplers in the heap for the current state of `ANISO_CAP` and `CALM_MIP`.
+    /// Must only be called while the GPU is idle and no command list is open ([`Lists::still`](super::submit)).
+    pub(super) fn sync_sampler_parts(&self) -> Option<[usize; 2]> {
+        if !self.described.has_parts() {
+            return None;
+        }
+        let mut all = self.following.try_lock().ok()?;
+        let mask = sampler_parts_mask();
+        let (aniso_on, calm_on) = (mask & 1 != 0, mask & 2 != 0);
+        let part = all.part;
+        let mut written = 0;
+        for (&slot, (record, stands)) in &mut all.slots {
+            if let Some(words) = self.described.live(record, part, aniso_on, calm_on)
+                && words != *stands
+            {
+                self.sampler(slot, &words);
+                *stands = words;
+                written += 1;
+            }
+        }
+        self.sampler_parts.store(mask, Relaxed);
         Some([written, all.slots.len()])
     }
 

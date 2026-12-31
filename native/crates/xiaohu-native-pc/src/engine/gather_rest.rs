@@ -7,7 +7,9 @@
 //!
 //! **When not.** Beside what [`super::probe_rest`] says (under 40 frames a second, after a cut, in cutscenes): while the view turns fast enough that something
 //! new comes into the picture at its edge, and in the [`SETTLES`] frames behind that, for there is no earlier light to show; and with Ray Reconstruction,
-//! which wants the rays of every frame. So it saves while one stands, walks or drives straight on, and next to nothing while one looks around.
+//! which wants the rays of every frame. So it saves while one stands, walks or drives straight on, and next to nothing while one looks around. With
+//! `XIAOHU_NATIVE_PC_REST_DRIVE=1` (off by itself) this uses [`DRIVE`] so gentle curves and slopes still rest while fast turns and fast sideways slides keep
+//! tracing every frame; [`super::mirror_rest`] always keeps [`STRICT`], for reflections show edge error far more clearly.
 //!
 //! The places in the engine and the way are taken over from another project (`native/NOTICE.md`).
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
@@ -92,6 +94,38 @@ const NEAR: f32 = 5.0;
 const FAR: f32 = 5000.0;
 const BORDER: [[f32; 2]; 8] = [[-1.0, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0], [-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]];
 
+/// When a view counts as turning, and for how many frames behind it nothing rests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Rule {
+    /// So much of the picture may be new at an edge without a frame being traced for it.
+    unseen: f32,
+    /// So many frames behind one with more than `unseen` are traced too.
+    settles: u32,
+}
+
+/// The usual rule: what the title's 16-frame mean wants when a sharp edge comes in, and what [`super::mirror_rest`] always keeps.
+pub(super) const STRICT: Rule = Rule { unseen: UNSEEN, settles: SETTLES };
+/// For a drive (`XIAOHU_NATIVE_PC_REST_DRIVE=1`, off by itself; diffuse light alone): up to 0.8 % new at an edge (under half the 32-pixel search of the
+/// rested shader, and still under half across two rested frames at 90 fps), keeping [`NEAR`] at 5 m so parked cars and walls at 3 to 5 m do not smear on a
+/// sideways slide, and a 4-frame pause behind a fast turn.
+const DRIVE: Rule = Rule { unseen: 0.008, settles: 4 };
+const REST_DRIVE: &str = "XIAOHU_NATIVE_PC_REST_DRIVE";
+
+fn rule_of(drive: bool) -> Rule {
+    if drive { DRIVE } else { STRICT }
+}
+
+fn rule() -> Rule {
+    static RULE: OnceLock<Rule> = OnceLock::new();
+    *RULE.get_or_init(|| {
+        let drive = xiaohu_native_core::switch::on(REST_DRIVE);
+        if drive {
+            tracing::info!("the engine: the light around keeps resting on a drive ({REST_DRIVE}=1; the reflections keep the strict rule)");
+        }
+        rule_of(drive)
+    })
+}
+
 type Axis = [f32; 3];
 
 fn dot(a: Axis, b: Axis) -> f32 {
@@ -148,14 +182,19 @@ impl View {
         View { before: None, settles_in: 0 }
     }
 
-    /// A frame with this eye: whether the view turns or has turned just now.
-    fn turns(&mut self, now: Option<Eye>) -> bool {
+    /// A frame with this eye: whether the view turns or has turned just now, by `rule`.
+    fn turns_by(&mut self, now: Option<Eye>, rule: Rule) -> bool {
         let before = std::mem::replace(&mut self.before, now);
         let unseen = now.zip(before).map_or(1.0, |(now, before)| {
             now.unseen_by(&before, NEAR).max(now.unseen_by(&before, FAR)).max(before.unseen_by(&now, FAR))
         });
-        self.settles_in = if unseen > UNSEEN { SETTLES } else { self.settles_in.saturating_sub(1) };
+        self.settles_in = if unseen > rule.unseen { rule.settles } else { self.settles_in.saturating_sub(1) };
         self.settles_in > 0
+    }
+
+    #[cfg(test)]
+    fn turns(&mut self, now: Option<Eye>) -> bool {
+        self.turns_by(now, STRICT)
     }
 }
 
@@ -197,7 +236,7 @@ unsafe fn frame(title: Title) {
     WHY[0].fetch_add(refused.into(), Relaxed);
     WHY[1].fetch_add((!ready).into(), Relaxed);
     // SAFETY: by contract.
-    let step = unsafe { STATE.lock().unwrap_or_else(PoisonError::into_inner).frame(title, GATHER_REST.works(), refused || !ready, (COUNT, APART)) };
+    let step = unsafe { STATE.lock().unwrap_or_else(PoisonError::into_inner).frame(title, GATHER_REST.works(), refused || !ready, (COUNT, APART), rule()) };
     passes::frame(step == Step::Rests);
     FRAMES[step as usize].fetch_add(1, Relaxed);
 }
@@ -209,17 +248,17 @@ impl State {
     }
 
     /// Whether the frame rests, and its number. `refuses`: what the title keeps of the frames before is not to be used, or nothing can rest. `count`: where the
-    /// title counts, and how far off a frame at rest is.
+    /// title counts, and how far off a frame at rest is. `rule`: how much new edge starts a pause and how long that lasts.
     ///
     /// # Safety
     /// On the thread of the title's update, before the title counts the frame.
-    pub(super) unsafe fn frame(&mut self, title: Title, works: bool, refuses: bool, (count, apart): (usize, u32)) -> Step {
+    pub(super) unsafe fn frame(&mut self, title: Title, works: bool, refuses: bool, (count, apart): (usize, u32), rule: Rule) -> Step {
         static BEGAN: OnceLock<Instant> = OnceLock::new();
         let now_us = BEGAN.get_or_init(Instant::now).elapsed().as_micros() as u64;
         // SAFETY: by contract; questions the title asks there itself, and its own data.
         let (anew, eye, counted) = unsafe { (title.says(CUT) || title.says(TIME_JUMPS) || !title.says(RAYS), Eye::of(title), title.read::<u32>(count)) };
         self.beat.frame(now_us, anew || refuses);
-        let turns = self.view.turns(eye);
+        let turns = self.view.turns_by(eye, rule);
         let step = self.beat.choose(now_us, works && !crate::script_watch::cutscene_plays(), Change::Nothing, turns);
         let before = self.counted.before(counted, step == Step::Rests, apart);
         if before != counted {
@@ -326,5 +365,66 @@ mod tests {
         assert_eq!(later.iter().filter(|turns| **turns).count() as u32, SETTLES - 1);
         assert!(view.turns(None), "what is no camera is not relied on");
         assert!(view.turns(eye(49.0, [0.0; 3])));
+    }
+
+    fn still_by(yaw: f32, rule: Rule) -> View {
+        let mut view = View::new();
+        (0..=rule.settles).for_each(|_| _ = view.turns_by(eye(yaw, [0.0; 3]), rule));
+        assert!(!view.turns_by(eye(yaw, [0.0; 3]), rule));
+        view
+    }
+
+    #[test]
+    fn on_a_drive_gentle_curves_rest_while_sharp_bends_and_fast_slides_still_trace() {
+        assert_eq!((rule_of(false), rule_of(true)), (STRICT, DRIVE));
+        if std::env::var_os(REST_DRIVE).is_none() {
+            assert_eq!(rule(), STRICT);
+        }
+        // A gentle curve (20 degrees a second) at 12 m/s and 60 frames a second, plus a 6-degree hill (0.02 m up a frame): strict traces, drive rests.
+        let (mut strict, mut drive) = (still_by(0.0, STRICT), still_by(0.0, DRIVE));
+        let mut at = [0.0f32; 3];
+        for n in 1..90 {
+            let yaw = n as f32 / 3.0;
+            let (sine, cosine) = yaw.to_radians().sin_cos();
+            at = [at[0] + 0.2 * cosine, at[1] + 0.2 * sine, at[2] + 0.02];
+            assert!(strict.turns_by(eye(yaw, at), STRICT), "strict curve {n}");
+            assert!(!drive.turns_by(eye(yaw, at), DRIVE), "drive curve {n}");
+        }
+        // The same 20 degrees a second bend at 25 m/s and 90 frames a second rests too.
+        let mut drive = still_by(0.0, DRIVE);
+        let mut at = [0.0f32; 3];
+        for n in 1..90 {
+            let yaw = n as f32 * (20.0 / 90.0);
+            let (sine, cosine) = yaw.to_radians().sin_cos();
+            at = [at[0] + (25.0 / 90.0) * cosine, at[1] + (25.0 / 90.0) * sine, 0.0];
+            assert!(!drive.turns_by(eye(yaw, at), DRIVE), "drive 90fps bend {n}");
+        }
+        // A sharper 45 degrees a second bend still traces even at 90 frames a second (0.5 degrees a frame -> 0.94 % > 0.8 %).
+        let mut drive = still_by(0.0, DRIVE);
+        let mut at = [0.0f32; 3];
+        for n in 1..30 {
+            let yaw = 0.5 * n as f32;
+            let (sine, cosine) = yaw.to_radians().sin_cos();
+            at = [at[0] + (25.0 / 90.0) * cosine, at[1] + (25.0 / 90.0) * sine, 0.0];
+            assert!(drive.turns_by(eye(yaw, at), DRIVE), "sharp bend {n}");
+        }
+        // Mild lateral drift (3 m/s at 60 fps = 0.05 m a frame) rests under drive, while a 12 m/s sideways slide (0.20 m a frame) still traces so 3 to 5 m walls and parked cars do not smear.
+        let (mut strict, mut drive) = (still_by(0.0, STRICT), still_by(0.0, DRIVE));
+        for n in 1..30 {
+            let at = eye(0.0, [0.0, -0.05 * n as f32, 0.0]);
+            assert!(strict.turns_by(at, STRICT), "strict mild sideways {n}");
+            assert!(!drive.turns_by(at, DRIVE), "drive mild sideways {n}");
+        }
+        let mut drive = still_by(0.0, DRIVE);
+        for n in 1..30 {
+            assert!(drive.turns_by(eye(0.0, [0.0, -0.20 * n as f32, 0.0]), DRIVE), "fast sideways {n}");
+        }
+        // Looking around at 60 degrees a second still traces every frame, and settles in DRIVE.settles frames behind it.
+        let mut drive = still_by(20.0, DRIVE);
+        assert!((1..30).all(|n| drive.turns_by(eye(20.0 + n as f32, [0.0; 3]), DRIVE)));
+        let later: Vec<bool> = (0..DRIVE.settles + 2).map(|_| drive.turns_by(eye(49.0, [0.0; 3]), DRIVE)).collect();
+        assert_eq!(later.iter().filter(|turns| **turns).count() as u32, DRIVE.settles - 1);
+        assert!(drive.turns_by(None, DRIVE), "what is no camera is not relied on");
+        assert!(drive.turns_by(eye(49.0, [0.0; 3]), DRIVE));
     }
 }

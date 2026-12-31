@@ -28,7 +28,7 @@ const SWITCH: &str = "XIAOHU_NATIVE_PC_HOT_LOOPS";
 ///
 /// # Safety
 /// The program of this build is mapped at `base`, and nobody changes its code now.
-unsafe fn same(base: usize, rva: usize, len: usize, sum: &str) -> Result<(), String> {
+pub(super) unsafe fn same(base: usize, rva: usize, len: usize, sum: &str) -> Result<(), String> {
     // SAFETY: by contract; all of it lies in the program's code.
     let code = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
     if blake3::hash(code).to_hex().as_str() == sum { Ok(()) } else { Err(format!("the code at +{rva:#x} is not what it should be")) }
@@ -624,20 +624,20 @@ unsafe fn update_dependencies<const ADD: bool, const USED: bool>(graph: *mut u8,
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    pub(super) struct Rng(pub(super) u64);
+    pub(in crate::engine) struct Rng(pub(in crate::engine) u64);
 
     impl Rng {
-        pub(super) fn next(&mut self) -> u64 {
+        pub(in crate::engine) fn next(&mut self) -> u64 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             self.0
         }
 
-        pub(super) fn below(&mut self, n: u64) -> u64 {
+        pub(in crate::engine) fn below(&mut self, n: u64) -> u64 {
             self.next() % n.max(1)
         }
 

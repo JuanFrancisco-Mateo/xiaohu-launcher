@@ -853,54 +853,56 @@ try {
     # (The sum of "123456789" is the one every CRC-32 of this kind is known by.)
     Say ((Get-WorldStarterSum ([Text.Encoding]::ASCII.GetBytes('x123456789y')) 1 9) -eq 3421780262L) 'the check sum is the usual CRC-32'
     Write-WsList $wsList
-    # The same list on two PCs, with archives of two dates: each gets its own.
-    foreach ($day in ([datetime]::new(2026, 11, 19, 1, 2, 3, [DateTimeKind]::Utc)), ([datetime]::new(2027, 6, 1, 22, 5, 6, [DateTimeKind]::Utc).AddTicks(1234567))) {
-        Clear-Ws
-        foreach ($a in $wsArchives) { New-WsArchive $a[0] $a[1] $day }
-        $made = Add-WorldStarter -GameDir (Join-Path $wsGame 'game_scarlett_master.exe') -Folder (Join-Path $wsCache 'textures-ahead') -Starter $wsList
-        $t = $day.ToFileTimeUtc(); $f = Read-WsNotes $wsNotes
-        Say ($made.Written -and $made.Archives -eq 3 -and $made.Things -eq 6 -and $f['levels.rpf'] -eq "5000/$t/3" -and $f['pack\one\one.rpf'] -eq "7000/$t/2" -and $f['packs.rpf'] -eq "9000/$t/1" -and $f['numbers'] -eq 6 -and -not [IO.File]::Exists([IO.Path]::ChangeExtension($wsNotes, 'new'))) "all three archives are in the notes with the time of the player's own files ($($day.ToString('yyyy-MM-dd')))"
-    }
-    # Notes that are there stay as they are, to the byte.
-    $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($wsNotes)); New-WsArchive 'levels.rpf' 5000 ([datetime]::UtcNow)
-    $made = Add-WorldStarter -GameDir $wsGame -Folder (Join-Path $wsCache 'textures-ahead') -Starter $wsList
-    Say (-not $made.Written -and $made.Why -eq 'own' -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($wsNotes)) -ceq $before) 'whoever has notes keeps them'
-    # Another size, and one that is not there: only the third is left.
-    Clear-Ws; New-WsArchive 'levels.rpf' 5001 $day; [IO.File]::Delete((Join-Path $wsGame 'packs.rpf'))
-    $made = Add-WorldStarter -GameDir $wsGame -Folder (Join-Path $wsCache 'textures-ahead') -Starter $wsList
-    $f = Read-WsNotes $wsNotes
-    Say ($made.Written -and $made.Archives -eq 1 -and $made.Things -eq 2 -and $f.Count -eq 2 -and $f['pack\one\one.rpf'] -and ($made.LeftOut -join ',') -eq 'levels.rpf,packs.rpf') 'an archive of another size and one that is not there are left out'
-    $log = [IO.File]::ReadAllText((Join-Path $wsCache 'textures-ahead\archives\starter.log'))
-    Say ($log -match 'levels\.rpf, packs\.rpf' -and -not $log.Contains($wsDir)) 'the log line names them and no folder of the player''s'
-    Clear-Ws; [IO.File]::Delete((Join-Path $wsGame 'pack\one\one.rpf'))
-    $made = Add-WorldStarter -GameDir $wsGame -Folder (Join-Path $wsCache 'textures-ahead') -Starter $wsList
-    Say (-not $made.Written -and $made.Why -eq 'none_fits' -and -not [IO.Directory]::Exists($wsCache)) 'where nothing fits nothing is written'
-    # A list that is not whole, or not there, and a game that runs.
-    foreach ($a in $wsArchives) { New-WsArchive $a[0] $a[1] $day }
-    $whole = [IO.File]::ReadAllBytes($wsList); $harmed = Join-Path $wsDir 'harmed.bin'
-    $came = @(foreach ($kind in 'missing', 'empty', 'half', 'letters', 'sum', 'length', 'inside', 'name', 'head') {
-            [IO.File]::Delete($harmed); $b = [byte[]]$whole.Clone()
-            switch ($kind) {
-                'empty' { [IO.File]::WriteAllBytes($harmed, [byte[]]@()) }
-                'half' { [IO.File]::WriteAllBytes($harmed, [byte[]]($whole[0..([int]($whole.Length * 0.6))])) }
-                'letters' { $b[14] = 2; [IO.File]::WriteAllBytes($harmed, $b) }
-                'sum' { $b[20] = $b[20] -bxor 1; [IO.File]::WriteAllBytes($harmed, $b) }
-                'length' { $b[16] = $b[16] -bxor 1; [IO.File]::WriteAllBytes($harmed, $b) }
-                'inside' { $b[60] = $b[60] -bxor 0x55; [IO.File]::WriteAllBytes($harmed, $b) }
-                'name' { Write-WsList $harmed { param($x) $x[30] = 46; $x[31] = 46; $x[32] = 92 } }
-                'head' { Write-WsList $harmed { param($x) $x[8] = 9 } }
-            }
-            $made = Add-WorldStarter -GameDir $wsGame -Folder (Join-Path $wsCache 'textures-ahead') -Starter $harmed
-            if ($made.Written -or -not $made.Why -or [IO.Directory]::Exists($wsCache)) { $kind }
-        })
-    Say ($came.Count -eq 0) "a list that is missing, cut off or damaged is as none$(if ($came.Count) { ": $($came -join ', ')" })"
-    $made = Add-WorldStarter -GameDir $wsGame -Folder (Join-Path $wsCache 'textures-ahead') -Starter $wsList -GameRunning $true
-    Say (-not $made.Written -and $made.Why -eq 'game' -and -not [IO.Directory]::Exists($wsCache)) 'nothing is written while the game runs'
-
-    # The list beside the notes ($script:WorldStarterBeside): the player's own are never touched, a newer list takes the older one's place, and nothing is made twice.
     Say ($script:WorldStarterBeside -is [bool]) "the release's line for the list beside the notes is a yes or a no ($script:WorldStarterBeside)"
     $besideWas = $script:WorldStarterBeside
     try {
+        # Legacy 4.2.1 path ($script:WorldStarterBeside = $false): writes into asked-rpf.bin when no notes exist yet.
+        $script:WorldStarterBeside = $false
+        # The same list on two PCs, with archives of two dates: each gets its own.
+        foreach ($day in ([datetime]::new(2026, 11, 19, 1, 2, 3, [DateTimeKind]::Utc)), ([datetime]::new(2027, 6, 1, 22, 5, 6, [DateTimeKind]::Utc).AddTicks(1234567))) {
+            Clear-Ws
+            foreach ($a in $wsArchives) { New-WsArchive $a[0] $a[1] $day }
+            $made = Add-WorldStarter -GameDir (Join-Path $wsGame 'game_scarlett_master.exe') -Folder (Join-Path $wsCache 'textures-ahead') -Starter $wsList
+            $t = $day.ToFileTimeUtc(); $f = Read-WsNotes $wsNotes
+            Say ($made.Written -and $made.Archives -eq 3 -and $made.Things -eq 6 -and $f['levels.rpf'] -eq "5000/$t/3" -and $f['pack\one\one.rpf'] -eq "7000/$t/2" -and $f['packs.rpf'] -eq "9000/$t/1" -and $f['numbers'] -eq 6 -and -not [IO.File]::Exists([IO.Path]::ChangeExtension($wsNotes, 'new'))) "all three archives are in the notes with the time of the player's own files ($($day.ToString('yyyy-MM-dd')))"
+        }
+        # Notes that are there stay as they are, to the byte.
+        $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($wsNotes)); New-WsArchive 'levels.rpf' 5000 ([datetime]::UtcNow)
+        $made = Add-WorldStarter -GameDir $wsGame -Folder (Join-Path $wsCache 'textures-ahead') -Starter $wsList
+        Say (-not $made.Written -and $made.Why -eq 'own' -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($wsNotes)) -ceq $before) 'whoever has notes keeps them'
+        # Another size, and one that is not there: only the third is left.
+        Clear-Ws; New-WsArchive 'levels.rpf' 5001 $day; [IO.File]::Delete((Join-Path $wsGame 'packs.rpf'))
+        $made = Add-WorldStarter -GameDir $wsGame -Folder (Join-Path $wsCache 'textures-ahead') -Starter $wsList
+        $f = Read-WsNotes $wsNotes
+        Say ($made.Written -and $made.Archives -eq 1 -and $made.Things -eq 2 -and $f.Count -eq 2 -and $f['pack\one\one.rpf'] -and ($made.LeftOut -join ',') -eq 'levels.rpf,packs.rpf') 'an archive of another size and one that is not there are left out'
+        $log = [IO.File]::ReadAllText((Join-Path $wsCache 'textures-ahead\archives\starter.log'))
+        Say ($log -match 'levels\.rpf, packs\.rpf' -and -not $log.Contains($wsDir)) 'the log line names them and no folder of the player''s'
+        Clear-Ws; [IO.File]::Delete((Join-Path $wsGame 'pack\one\one.rpf'))
+        $made = Add-WorldStarter -GameDir $wsGame -Folder (Join-Path $wsCache 'textures-ahead') -Starter $wsList
+        Say (-not $made.Written -and $made.Why -eq 'none_fits' -and -not [IO.Directory]::Exists($wsCache)) 'where nothing fits nothing is written'
+        # A list that is not whole, or not there, and a game that runs.
+        foreach ($a in $wsArchives) { New-WsArchive $a[0] $a[1] $day }
+        $whole = [IO.File]::ReadAllBytes($wsList); $harmed = Join-Path $wsDir 'harmed.bin'
+        $came = @(foreach ($kind in 'missing', 'empty', 'half', 'letters', 'sum', 'length', 'inside', 'name', 'head') {
+                [IO.File]::Delete($harmed); $b = [byte[]]$whole.Clone()
+                switch ($kind) {
+                    'empty' { [IO.File]::WriteAllBytes($harmed, [byte[]]@()) }
+                    'half' { [IO.File]::WriteAllBytes($harmed, [byte[]]($whole[0..([int]($whole.Length * 0.6))])) }
+                    'letters' { $b[14] = 2; [IO.File]::WriteAllBytes($harmed, $b) }
+                    'sum' { $b[20] = $b[20] -bxor 1; [IO.File]::WriteAllBytes($harmed, $b) }
+                    'length' { $b[16] = $b[16] -bxor 1; [IO.File]::WriteAllBytes($harmed, $b) }
+                    'inside' { $b[60] = $b[60] -bxor 0x55; [IO.File]::WriteAllBytes($harmed, $b) }
+                    'name' { Write-WsList $harmed { param($x) $x[30] = 46; $x[31] = 46; $x[32] = 92 } }
+                    'head' { Write-WsList $harmed { param($x) $x[8] = 9 } }
+                }
+                $made = Add-WorldStarter -GameDir $wsGame -Folder (Join-Path $wsCache 'textures-ahead') -Starter $harmed
+                if ($made.Written -or -not $made.Why -or [IO.Directory]::Exists($wsCache)) { $kind }
+            })
+        Say ($came.Count -eq 0) "a list that is missing, cut off or damaged is as none$(if ($came.Count) { ": $($came -join ', ')" })"
+        $made = Add-WorldStarter -GameDir $wsGame -Folder (Join-Path $wsCache 'textures-ahead') -Starter $wsList -GameRunning $true
+        Say (-not $made.Written -and $made.Why -eq 'game' -and -not [IO.Directory]::Exists($wsCache)) 'nothing is written while the game runs'
+
+        # The list beside the notes ($script:WorldStarterBeside): the player's own are never touched, a newer list takes the older one's place, and nothing is made twice.
         Clear-Ws; $wsGiven = Join-Path $wsCache 'textures-ahead\archives\given-rpf.bin'; $wsStore = Join-Path $wsCache 'textures-ahead'
         $script:WorldStarterBeside = $false
         [void](Add-WorldStarter -GameDir $wsGame -Folder $wsStore -Starter $wsList)

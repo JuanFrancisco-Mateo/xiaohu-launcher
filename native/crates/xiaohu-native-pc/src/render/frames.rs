@@ -202,6 +202,9 @@ pub(super) fn ends(draws: u64) {
     if world {
         IN_THE_WORLD.store(true, Relaxed);
     }
+    if super::defer::on() {
+        super::defer::frame(world);
+    }
     super::awake::frame(of_it);
     crate::engine::car_detail::frame(of_it);
 }
@@ -334,6 +337,9 @@ pub(super) fn shown() {
         let rate = rate.get_or_insert_with(|| Rate::from(now, Duration::ZERO, drawn));
         let (took, usual) = (now.saturating_duration_since(rate.last), SHOWN.usual());
         SHOWN.one(took);
+        if !usual.is_zero() && took > super::slow::late(usual) {
+            super::defer::is_late();
+        }
         crate::engine::title_ends::frame();
         crate::system::reads_frame(took, world_drawn());
         if world_drawn() {

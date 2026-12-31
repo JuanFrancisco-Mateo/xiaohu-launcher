@@ -1,5 +1,6 @@
-//! One word for five things that make ray tracing cheaper on an NVIDIA card (`XIAOHU_NATIVE_FASTER_RAYS=1`, off by itself; F1's row "Faster ray tracing on
-//! NVIDIA (beta)", from the next start on): [`PARTS`]. Each has a switch of its own, which goes first whatever it says.
+//! One word for five things that make ray tracing cheaper on an NVIDIA card (`XIAOHU_NATIVE_FASTER_RAYS=1`; F1's row "Faster ray tracing on
+//! NVIDIA (beta)", from the next start on, which is on where nobody chose: `panels/f1/base/begin.rs`, `by_itself`): [`PARTS`].
+//! Each has a switch of its own, which goes first whatever it says.
 //!
 //! With another maker's card it asks for nothing, nor without rays, though three of the five would do something there too: the row promises it so.
 //!

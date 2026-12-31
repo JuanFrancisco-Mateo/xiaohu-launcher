@@ -867,4 +867,4 @@ fn table() -> &'static Table {
 
 #[cfg(test)]
 #[path = "scribe_tests.rs"]
-mod tests;
+pub(super) mod tests;

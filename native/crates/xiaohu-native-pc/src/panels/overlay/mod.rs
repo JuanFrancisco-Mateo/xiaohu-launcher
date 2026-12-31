@@ -62,6 +62,7 @@ const HELD: [(On, &str); KINDS - 3] = [
     (On::Memory, "Windows' memory"),
     (On::Report, "log lines"),
     (On::Books, "textures' books"),
+    (On::Targets, "targets made"),
 ];
 
 /// The PC's memory in bytes: all the game has; all there is, and what is left with the page file.

@@ -10603,8 +10603,8 @@ function New-ModeCardXaml($m) {
       </Viewbox>
     </Border>
     <StackPanel VerticalAlignment="Center" Margin="0,0,6,0">
-      <TextBlock Text="$(ConvertTo-XmlText $m.Title)" FontSize="18" FontWeight="Bold" Foreground="#F6F4EF" TextWrapping="Wrap"/>
-      <TextBlock Text="$(ConvertTo-XmlText $m.Sub)" Foreground="#BFBEB9" FontSize="13.5" TextWrapping="Wrap" Margin="0,5,0,0"/>
+      <TextBlock x:Name="ModeTitle$($m.Id)" Text="$(ConvertTo-XmlText $m.Title)" FontSize="18" FontWeight="Bold" Foreground="#F6F4EF" TextWrapping="Wrap"/>
+      <TextBlock x:Name="ModeSub$($m.Id)" Text="$(ConvertTo-XmlText $m.Sub)" Foreground="#BFBEB9" FontSize="13.5" TextWrapping="Wrap" Margin="0,5,0,0"/>
     </StackPanel>
     <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,-9,0,0">
       $tag
@@ -13520,8 +13520,16 @@ function Open-Kbm {
     if (-not (Test-Path -LiteralPath $k)) { $k = Join-Path $repo 'docs\controls-and-input.md' }
     if (Test-Path -LiteralPath $k) { if (Open-Path $k) { Set-Status "Opened $([IO.Path]::GetFileName($k)) (keyboard and mouse)." } } else { Set-Status 'Keyboard and mouse guide is not in this folder.' }
 }
+# Where the engine that is chosen writes: Native has a folder of its own. Classic's until Native has written there.
+function Get-ChosenLogsDir {
+    if ($script:Engine -eq 'native' -and $script:NativeScriptReady) {
+        try { $own = "$((Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo).Logs)"; if ($own -and [IO.Directory]::Exists($own)) { return $own } } catch { }
+    }
+    return ''
+}
 function Open-Logs {
-    $logs = if (Get-Command Get-XiaohuLogsDir -ErrorAction SilentlyContinue) { Get-XiaohuLogsDir } else { Join-Path $env:LOCALAPPDATA 'victory\logs' }
+    $own = Get-ChosenLogsDir
+    $logs = if ($own) { $own } elseif (Get-Command Get-XiaohuLogsDir -ErrorAction SilentlyContinue) { Get-XiaohuLogsDir } else { Join-Path $env:LOCALAPPDATA 'victory\logs' }
     if (-not (Test-Path -LiteralPath $logs)) { Set-Status 'No logs yet: the game writes them in %LOCALAPPDATA%\victory\logs at its first start.'; $logs = Split-Path $logs -Parent }
     if ($logs -and (Test-Path -LiteralPath $logs)) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$logs`"" | Out-Null }
 }
@@ -15311,7 +15319,34 @@ function Get-SixtyPercent([int]$Width, [int]$Height) {
     } catch { return 58 }
 }
 
+# The screen whose shape the cards of the modes go by: Native's, once this PC was read (the first time a compiler has to run for it). Else noughts.
+function Get-ModeScreen {
+    if ($script:Engine -ne 'native' -or -not $script:NativeScriptReady -or -not $script:Readings) { return @{ W = 0; H = 0 } }
+    try { $menu = Read-VictorySettingsMap (Get-SettingsPath); return (Get-NativeGameScreen $menu (Get-NativePlace $menu $repo)) } catch { return @{ W = 0; H = 0 } }
+}
+# Native fills a screen of 21:9 or 16:10, so mode 2 is 3440x1440 there: the cards say the size this screen gets.
+function Update-ModeWords($Screen) {
+    $small = $false
+    if ($Screen.W -gt 0) { $mb = Get-NativeCardMB; $small = $mb -gt 0 -and $mb -lt $NativeCardSmallMB }
+    $script:ModeTitles = @{}
+    foreach ($m in $Modes) {
+        $words = foreach ($text in $m.Title, $m.Sub) {
+            $here = if ($Screen.W -gt 0) { Get-NativeModeWords $text $Screen.W $Screen.H $small } else { $text }
+            # (In the player's language first: a text with another size has no key there.)
+            if ($here -cne $text -and (Get-Command Get-UiText -ErrorAction SilentlyContinue)) { $here = Get-NativeModeWords (Get-UiText $text) $Screen.W $Screen.H $small }
+            $here
+        }
+        $script:ModeTitles[$m.Id] = $words[0]
+        if ($script:ModeWordsShown -or $words[0] -cne $m.Title -or $words[1] -cne $m.Sub) {
+            $ui["ModeTitle$($m.Id)"].Text = $words[0]; $ui["ModeSub$($m.Id)"].Text = $words[1]
+            [Windows.Automation.AutomationProperties]::SetName($ui["Mode$($m.Id)"], "Mode $($m.Num): $($words[0]). $($words[1])")
+        }
+    }
+    $script:ModeWordsShown = $Screen.W -gt 0
+}
+
 function Update-ModeVisuals {
+    Update-ModeWords (Get-ModeScreen)
     foreach ($m in $Modes) {
         $on = $m.Id -eq $script:Mode
         $ui["Badge$($m.Id)"].Background = if ($on) { $ui.RootBorder.Resources['AccentStrong'] } else { $Brush.badge }
@@ -15346,7 +15381,7 @@ function Update-ModeVisuals {
     if ($script:CompactPlayBar) {
         $ui.PlaySummary.Text = "${label}  |  Render scale: $($rsInfo.Label) ($($rsInfo.Scale))"
     } else {
-        $ui.PlaySummary.Text = "${label}: $($info.Title)  |  Render scale: $($rsInfo.Label) ($($rsInfo.Scale))"
+        $ui.PlaySummary.Text = "${label}: $($script:ModeTitles["$($info.Id)"])  |  Render scale: $($rsInfo.Label) ($($rsInfo.Scale))"
     }
     $how = if ($script:Mode -eq '16') { 'PLAY_16GB.cmd' } else { "PLAY_FRAMEGEN.cmd $($script:Mode)" }
     $ui.PlayNote.Text = "Starts $how in a console window with the game's messages: keep it open while playing. In the game: F1 / F10 settings menu, F9 stats panel."
@@ -18115,7 +18150,7 @@ function Update-SettingsUi([switch]$IfChanged, [switch]$JustBuilt) {
     $script:SetStamp = $stamp
     $ui.SetPath.Text = $path
     if (-not $SelfTest -and (Get-Command Set-UiLanguage -ErrorAction SilentlyContinue)) {
-        try { $was = $UiText.Tag; Set-UiLanguage $window $repo (Resolve-LocaleTag (Get-DesiredLocaleTag $entries)); if ($UiText.Tag -cne $was) { Update-Layout; Show-TexturesAhead } } catch { }
+        try { $was = $UiText.Tag; Set-UiLanguage $window $repo (Resolve-LocaleTag (Get-DesiredLocaleTag $entries)); if ($UiText.Tag -cne $was) { Update-ModeVisuals; Update-Layout; Show-TexturesAhead } } catch { }
     }
     Update-EngineUi $entries
     if ($ui.PageSaves.Visibility -eq 'Visible') { try { Update-SavesUi } catch { } }   # (Every save is looked at for it: not at each change of a setting.)
@@ -21060,8 +21095,8 @@ $NativeTimer.Add_Tick({
                 switch ($end.Action) {
                     'go' { Start-NativeProgram 'run' }
                     # (Stopped while it compiles: the game can begin without the rest, which is made behind it. Before that there is nothing to start.)
-                    'stopped' { if (Test-NativeCanSkipPrepare $n.Exe $n.Place) { Stop-NativeStart 'stopped' -CanPlayAnyway } else { Stop-NativeStart '' } }
-                    default { Stop-NativeStart 'fail_prepare' $end.Why (Get-NativeReason $n.Place $n.Started.AddSeconds(-5)).Log -CanPlayAnyway:(Test-NativeCanSkipPrepare $n.Exe $n.Place) }
+                    'stopped' { if (Test-NativeCanSkipPrepare $n.Exe $n.Place $n.State) { Stop-NativeStart 'stopped' -CanPlayAnyway } else { Stop-NativeStart '' } }
+                    default { Stop-NativeStart 'fail_prepare' $end.Why (Get-NativeReason $n.Place $n.Started.AddSeconds(-5)).Log -CanPlayAnyway:(Test-NativeCanSkipPrepare $n.Exe $n.Place $n.State) }
                 }
                 return
             }
@@ -22661,6 +22696,16 @@ function Invoke-SelfTest {
         })
     & $check ($LauncherTips.Count -eq 10 -and $tipSaid.Count -eq 10 -and $ui.TipTitle.Text -ceq $tipFirst) "Did you know: ten tips, one after the other, then the first again ($($tipSaid -join ', '))"
     & $check (@($Modes).Count -eq 9 -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_FRAMEGEN.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_16GB.cmd'))) '9 mode cards; PLAY_FRAMEGEN.cmd and PLAY_16GB.cmd are here'
+    if ($script:NativeScriptReady) {
+        try {
+            $mwWas = "$($ui.ModeTitle2.Text)|$($ui.ModeSub2.Text)|$($ui.ModeTitle9.Text)"
+            Update-ModeWords @{ W = 3440; H = 1440 }
+            $mwWide = "$($ui.ModeTitle2.Text)|$($ui.ModeSub2.Text)|$($ui.ModeTitle9.Text)|$([Windows.Automation.AutomationProperties]::GetName($ui.Mode2))"
+            Update-ModeWords @{ W = 0; H = 0 }
+            $mwBack = "$($ui.ModeTitle2.Text)|$($ui.ModeSub2.Text)|$($ui.ModeTitle9.Text)"
+            & $check ($mwWide -ceq 'Series X 3440x1440 (no frame gen)|3440x1440 output without frame generation.|Series X 2560x1080 + frame gen|Mode 2: Series X 3440x1440 (no frame gen). 3440x1440 output without frame generation.' -and $mwBack -ceq 'Series X 1440p (no frame gen)|2560x1440 output without frame generation.|Series X 1080p + frame gen') "the mode cards say the size of a 21:9 screen, and 16:9's again ($mwWide; before: $mwWas)"
+        } finally { Update-ModeVisuals }
+    }
     & $check ((Test-Path -LiteralPath (Join-Path $repo 'Get-NVIDIA-DLSS.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'Get-AMD-FSR.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'Get-D3D12.cmd'))) 'Get-NVIDIA-DLSS.cmd, Get-AMD-FSR.cmd, and Get-D3D12.cmd present'
     & $check ((Test-Path -LiteralPath (Join-Path $repo 'Fix-NVIDIA-ShaderHeap.cmd')) -and (Test-Path -LiteralPath (Join-Path $scripts 'fix-nvidia-shader-heap.ps1'))) 'Fix-NVIDIA-ShaderHeap.cmd and scripts\fix-nvidia-shader-heap.ps1 present'
     & $check ($window.Title -eq $script:LauncherTitle -and $ui.HeaderBrandText.Text -eq $script:XiaohuBrand -and (Test-Path -LiteralPath (Join-Path $repo 'Xiaohu-Launcher.cmd'))) "$($script:LauncherTitle) branding and Xiaohu-Launcher.cmd present"

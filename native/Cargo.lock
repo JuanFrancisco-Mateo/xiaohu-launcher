@@ -765,6 +765,7 @@ dependencies = [
  "xiaohu-native-input",
  "xiaohu-native-loader",
  "xiaohu-native-pe",
+ "xiaohu-native-ray-gather",
  "xiaohu-native-sound",
  "zlib-rs",
 ]
@@ -776,6 +777,10 @@ dependencies = [
  "object",
  "thiserror",
 ]
+
+[[package]]
+name = "xiaohu-native-ray-gather"
+version = "0.1.0"
 
 [[package]]
 name = "xiaohu-native-shader"

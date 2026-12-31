@@ -5,7 +5,8 @@
 //! sorting, what they hit, the smoothing) has next to nothing to do; and in the place of the mixing with the frames before, a program of ours shows what the last
 //! frame mirrored, where it is now (`render/mirror_rest.rs`). Water and glass have lists of their own and are left alone.
 //!
-//! When nothing rests is what [`super::gather_rest`] says, for the same reasons: a view that turns, cuts, cutscenes, slow frames, Ray Reconstruction.
+//! When nothing rests is what [`super::gather_rest`] says, for the same reasons: a view that turns, cuts, cutscenes, slow frames, Ray Reconstruction; it always
+//! keeps the strict turn rule ([`super::gather_rest::STRICT`]) and does not take `XIAOHU_NATIVE_PC_REST_DRIVE`.
 //! The title's count of these frames is kept in the same way.
 //!
 //! The places in the engine and the way are taken over from another project (`native/NOTICE.md`).
@@ -14,7 +15,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use xiaohu_native_game::hooks::Function;
 
-use super::gather_rest::{self, State};
+use super::gather_rest::{self, Rule, STRICT, State};
 use super::parts::MIRROR_REST;
 use super::probe_rest::{STEPS, Step, Title, leads};
 use crate::render::mirror_rest as passes;
@@ -33,6 +34,8 @@ const CODE: (usize, &[u8]) = (0x22_AF8A, &[0x41, 0xB8, 0xFF, 0xFF, 0, 0, 0xBA, 0
 const NAMED_AT: [(usize, usize, usize); 5] =
     [(MIRRORS.rva, 0x22_99F1, 0), (REFUSED, 0x22_AF04, 1), (COUNT, 0x22_AF86, 0), (COUNT, 0x22_AFAC, 0), (TRUSTED, 0x22_B007, 0)];
 
+/// Reflections always keep the strict turn rule (see [`gather_rest::STRICT`]).
+const RULE: Rule = STRICT;
 /// (In the frames in which the light caches rest, so that not all of it falls into the same ones as the gathering's.)
 static STATE: Mutex<State> = Mutex::new(State::new(0));
 static BODY: AtomicUsize = AtomicUsize::new(0);
@@ -49,7 +52,7 @@ unsafe extern "system" fn mirrors() {
             let (refused, ready) = (title.read::<u8>(REFUSED) != 0 || title.read::<f32>(TRUSTED) < 1.0, passes::ready());
             WHY[0].fetch_add(refused.into(), Relaxed);
             WHY[1].fetch_add((!ready).into(), Relaxed);
-            STATE.lock().unwrap_or_else(PoisonError::into_inner).frame(title, MIRROR_REST.works(), refused || !ready, (COUNT, APART))
+            STATE.lock().unwrap_or_else(PoisonError::into_inner).frame(title, MIRROR_REST.works(), refused || !ready, (COUNT, APART), RULE)
         };
         passes::frame(step == Step::Rests);
         FRAMES[step as usize].fetch_add(1, Relaxed);
@@ -110,5 +113,10 @@ mod tests {
         assert!(APART < 0x40 && APART >= 0x40 / 2);
         // The first piece compared lies behind what our jump takes.
         assert!(NAMED_AT.iter().all(|&(_, at, _)| !(MIRRORS.rva..MIRRORS.rva + MIRRORS.entry.len()).contains(&at)));
+    }
+
+    #[test]
+    fn reflections_always_keep_the_strict_turn_rule() {
+        assert_eq!(RULE, gather_rest::STRICT);
     }
 }

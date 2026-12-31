@@ -58,6 +58,17 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
     // Where Windows keeps its half there is nothing any more.
     ready(b"a card").say(Some(&Place { name: "0".into(), made: 5, bytes: 7 })).unwrap();
     assert!(!ready(b"a card").is());
+    // Without single-target forms (non-NVIDIA, Wine, or off) the note stays the 4.2.2 one; with them it differs by mode.
+    let with_single = |single| Ready::with_single(&folder, Path::new(r"D:\Games\VI\xiaohu-native.exe"), b"a card", &[pack.clone(), list.clone(), folder.join("not there")], single);
+    with_single(SingleTarget::None).say(None).unwrap();
+    assert!(std::fs::read(&with_single(SingleTarget::None).file).unwrap().starts_with(b"HPCDONE6"));
+    assert!(with_single(SingleTarget::None).is() && !with_single(SingleTarget::Drawn).is() && !with_single(SingleTarget::All).is());
+    with_single(SingleTarget::Drawn).say(None).unwrap();
+    assert!(with_single(SingleTarget::Drawn).is() && !with_single(SingleTarget::All).is() && !with_single(SingleTarget::None).is());
+    with_single(SingleTarget::All).say(None).unwrap();
+    assert!(with_single(SingleTarget::All).is() && !with_single(SingleTarget::Drawn).is() && !with_single(SingleTarget::None).is());
+    ready(b"a card").say(None).unwrap();
+    assert!(ready(b"a card").is());
     // Cut short, or something else.
     let name = ready(b"a card").file.file_name().unwrap().to_string_lossy().into_owned();
     for bytes in [0, 8, 24, 47, 49] {

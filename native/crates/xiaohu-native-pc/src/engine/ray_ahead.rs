@@ -15,7 +15,7 @@ use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::time::Instant;
 
-use super::parts::RAY_AHEAD;
+use super::parts::{RAY_AHEAD, RAY_GATHER};
 use crate::title::get;
 
 /// `fn(scene)`, and its one call.
@@ -181,6 +181,10 @@ pub(crate) fn line() -> Option<String> {
 pub(super) unsafe fn install(base: usize) {
     // (Without rays the scene rests: `ray_scene`.)
     if !crate::render::finds_with_rays() || !RAY_AHEAD.wanted() {
+        return;
+    }
+    if RAY_GATHER.is_in_place() {
+        tracing::info!("the engine: what rays can hit is not fetched ahead, for a walk of our own gathers it");
         return;
     }
     BASE.store(base, Release);

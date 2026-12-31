@@ -259,7 +259,8 @@ fn ready(place: &Place) -> Result<Ready> {
     // (Its programs are made for one kind of card, and again when another is put in.)
     let made_for = format!("{build} {}", card::kind(&card));
     let faster_rays = card::kind(&card).starts_with("nvidia-") && faster_rays(&place.settings, |var| std::env::var(var).ok());
-    let job = prepare::Job { program: program.clone(), threads, log: place.log("pipelines"), card, cache: config.cache_dir.clone(), faster_rays };
+    let leaner_objects = card::kind(&card).starts_with("nvidia-") && leaner_objects(&place.settings, |var| std::env::var(var).ok());
+    let job = prepare::Job { program: program.clone(), threads, log: place.log("pipelines"), card, cache: config.cache_dir.clone(), faster_rays, leaner_objects };
     list(folder, game, &place.lists());
 
     making::of_this_archive(game, folder);
@@ -369,12 +370,17 @@ const MOST_THREADS: usize = 64;
 
 /// A switch as the native program reads it: the environment, then what is kept; off if neither says anything.
 fn is_on(asked: Option<&str>, kept: Option<&str>) -> bool {
+    is_on_or(asked, kept, false)
+}
+
+/// The same for one that is `by_itself` if neither says anything.
+fn is_on_or(asked: Option<&str>, kept: Option<&str>, by_itself: bool) -> bool {
     let chosen = |text: Option<&str>| match text?.trim().to_ascii_lowercase().as_str() {
         "on" | "1" | "true" | "yes" => Some(true),
         "off" | "0" | "false" | "no" => Some(false),
         _ => None,
     };
-    chosen(asked).or_else(|| chosen(kept)).unwrap_or(false)
+    chosen(asked).or_else(|| chosen(kept)).unwrap_or(by_itself)
 }
 
 /// Waits until the game has begun. `Err`: it ended before.
@@ -541,10 +547,21 @@ fn rays_on(asked: &impl Fn(&str) -> Option<String>, kept: impl Fn(&str) -> Optio
 }
 
 /// Whether the native program will draw with what "Faster ray tracing on NVIDIA" asks for (its `render/faster_rays.rs`): by the environment, or by the row,
-/// which its menu keeps in a file of its own beside the settings; and with ray tracing alone.
+/// which its menu keeps in a file of its own beside the settings; and with ray tracing alone. On where neither says anything, also without that file, as there
+/// (its `panels/f1/base/begin.rs`, `by_itself`). For an NVIDIA card: who calls this asks.
 fn faster_rays(settings: &Path, asked: impl Fn(&str) -> Option<String>) -> bool {
     let row = crate::host::setting(&settings.with_file_name("menu_style.ini"), "faster_rays");
-    is_on(asked("XIAOHU_NATIVE_FASTER_RAYS").as_deref(), row.as_deref()) && rays_on(&asked, |key| crate::host::setting(settings, key))
+    let kept = |key: &str| crate::host::setting(settings, key);
+    // (Nobody chose rays either: they go by the card, and most have none then. Where it has them the native program finds what is missing itself.)
+    let by_card = asked("XIAOHU_NATIVE_RAY_TRACING").is_none_or(|v| v.trim().is_empty()) && kept("ray_tracing").as_deref() == Some(xiaohu_native_core::classic::BY_RAYS);
+    is_on_or(asked("XIAOHU_NATIVE_FASTER_RAYS").as_deref(), row.as_deref(), !by_card) && rays_on(&asked, kept)
+}
+
+/// Whether the native program will draw with what "Leaner drawing of objects on NVIDIA" asks for (its `render/leaner_objects.rs`): by the environment, or
+/// by the row, which its menu keeps in a file of its own beside the settings.
+fn leaner_objects(settings: &Path, asked: impl Fn(&str) -> Option<String>) -> bool {
+    let row = crate::host::setting(&settings.with_file_name("menu_style.ini"), "leaner_objects");
+    is_on(asked("XIAOHU_NATIVE_LEANER_OBJECTS").as_deref(), row.as_deref())
 }
 
 /// Whether the native program will take the raw forms of the programs behind the reflections: ray tracing is on, and Ray Reconstruction and raw reflections
@@ -832,13 +849,39 @@ mod tests {
             std::fs::write(&settings, text).unwrap();
             faster_rays(&settings, |var| set.iter().find(|(name, _)| *name == var).map(|(_, value)| (*value).to_owned()))
         };
-        assert!(!wants("", "", &[]) && !wants("faster_rays = 0\n", "", &[]) && wants("faster_rays = 1\n", "", &[]));
+        // On by itself, and off by a word alone.
+        assert!(wants("", "", &[]) && !wants("faster_rays = 0\n", "", &[]) && wants("faster_rays = 1\n", "", &[]));
         // (It is no setting, and what somebody says outside goes first.)
-        assert!(!wants("", "faster_rays = 1\n", &[]));
-        assert!(wants("", "", &[("XIAOHU_NATIVE_FASTER_RAYS", "1")]) && !wants("faster_rays = 1\n", "", &[("XIAOHU_NATIVE_FASTER_RAYS", "0")]));
+        assert!(wants("", "faster_rays = 0\n", &[]) && !wants("", "", &[("XIAOHU_NATIVE_FASTER_RAYS", "0")]));
+        assert!(wants("faster_rays = 0\n", "", &[("XIAOHU_NATIVE_FASTER_RAYS", "1")]) && !wants("faster_rays = 1\n", "", &[("XIAOHU_NATIVE_FASTER_RAYS", "0")]));
         // Nothing without rays.
         assert!(!wants("faster_rays = 1\n", "ray_tracing = off\n", &[]) && wants("faster_rays = 1\n", "ray_tracing = hardware\n", &[]));
         assert!(!wants("faster_rays = 1\n", "", &[("XIAOHU_NATIVE_PC_RENDER_RAYS", "0")]));
+        assert!(!wants("", "ray_tracing = off\n", &[]) && wants("", "ray_tracing = hardware\n", &[]) && !wants("", "", &[("XIAOHU_NATIVE_RAY_TRACING", "off")]));
+        // Where rays go by the card nothing is taken for granted. Who chose the row, or rays outside, has it.
+        let by_card = format!("ray_tracing = {}\n", xiaohu_native_core::classic::BY_RAYS);
+        assert!(!wants("", &by_card, &[]) && wants("faster_rays = 1\n", &by_card, &[]) && wants("", &by_card, &[("XIAOHU_NATIVE_RAY_TRACING", "hardware")]));
+        // Without a file of the menu's.
+        std::fs::remove_file(at.0.join("menu_style.ini")).unwrap();
+        std::fs::write(&settings, "ray_tracing = hardware\n").unwrap();
+        assert!(faster_rays(&settings, |_| None));
+    }
+
+    #[test]
+    fn leaner_objects_are_wanted_as_the_native_menu_keeps_them() {
+        let at = Scratch::new("leaner-objects");
+        let settings = at.0.join("settings.ini");
+        let wants = |menu: &str, text: &str, set: &'static [(&str, &str)]| {
+            std::fs::write(at.0.join("menu_style.ini"), menu).unwrap();
+            std::fs::write(&settings, text).unwrap();
+            leaner_objects(&settings, |var| set.iter().find(|(name, _)| *name == var).map(|(_, value)| (*value).to_owned()))
+        };
+        assert!(!wants("", "", &[]) && !wants("leaner_objects = 0\n", "", &[]) && wants("leaner_objects = 1\n", "", &[]));
+        // (It is no setting, and what somebody says outside goes first.)
+        assert!(!wants("", "leaner_objects = 1\n", &[]));
+        assert!(wants("", "", &[("XIAOHU_NATIVE_LEANER_OBJECTS", "1")]) && !wants("leaner_objects = 1\n", "", &[("XIAOHU_NATIVE_LEANER_OBJECTS", "0")]));
+        // Works with ray tracing off as well.
+        assert!(wants("leaner_objects = 1\n", "ray_tracing = off\n", &[]));
     }
 
     #[test]

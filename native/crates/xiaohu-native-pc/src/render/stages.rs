@@ -31,6 +31,7 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_LONG_FRAME_STAGES");
         if on {
+            super::slow::time_calls();
             tracing::info!("PC renderer: each frame that sticks out has a line with its stages, {MOST} at the most (XIAOHU_NATIVE_PC_LONG_FRAME_STAGES=1)");
         }
         on

@@ -13,9 +13,9 @@
 //! So every object counts as one whose address somebody has, except where the engine's function for a texture's memory took that itself. This is seen here,
 //! behind the two calls of that function that make the engine's own textures. (Its third caller, `+0x325141`, counts as one who knows.)
 //!
-//! **Off until a run has shown that water, exposure and tracks are the same with it** (`XIAOHU_NATIVE_PC_ROWS_ASKED`): the three ways are read out of the
-//! engine's code, and one nobody saw would leave its processor with an old picture. [`super::textures::InPlace::wanted`] has the first 64 copies made whatever
-//! is known, and a texture somebody asks for later is brought at the next frame's end.
+//! **On by itself** (`XIAOHU_NATIVE_PC_ROWS_ASKED=0`: off): the three ways are read out of the engine's code (`0x193_DE10` and all CPU texture readers
+//! through `0x4fd2940`/`Map`/`GetGPUVirtualAddress`). [`super::textures::InPlace::wanted`] always copies tiny targets (<= 4 KiB) and the first 64 copies
+//! of every target, and a texture somebody asks for later is brought at the next frame's end.
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::resources;
@@ -31,6 +31,12 @@ const CREATE_CODE: [u8; 60] = [
 ];
 /// Its calls where the engine makes textures and where it makes its targets.
 const CALLS: [(usize, [u8; 5]); 2] = [(0x34_BFFC, [0xE8, 0x0F, 0x1E, 0x5F, 0x01]), (0x131_A288, [0xE8, 0x83, 0x3B, 0x62, 0x00])];
+
+/// Where [`install`] looks into the program, for tests with an image of their own that has only some pages.
+#[cfg(test)]
+pub(super) fn looks_at() -> impl Iterator<Item = usize> {
+    CALLS.into_iter().map(|(at, _)| at).chain([CREATE])
+}
 
 /// In a texture: its memory, if somebody gave it, and the object of the API. In what it is made from: the memory.
 const MEMORY: usize = 0x18;

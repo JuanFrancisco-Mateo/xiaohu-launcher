@@ -234,7 +234,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["resolution", "*console", "+aspect_ratio", "+ultrawide", "+ultrawide_scale", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "+reflex_own_lead", "+second_queue", "+shorter_waits", "frame_warp", "frame_warp_reach", "+adapter"],
             ),
             ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
-            ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance", "car_detail_distance", "+far_detail"]),
+            ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance", "car_detail_distance", "+far_detail", "+leaner_objects"]),
             ("look.section.world", &["crowd_density", "traffic_density"]),
             ("look.section.ray_tracing", &["+ray_tracing", "+rt_faster", "+faster_rays", "+ray_reconstruction", "+rr_preset", "+rr_raw", "+water_filter", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
         ],
@@ -442,6 +442,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+join_parts",
                     "+async_submit",
                     "+recording_threads",
+                    "+light_halves",
                     "+bake_flush_narrow",
                 ],
             ),
@@ -941,7 +942,7 @@ fn tabs(s: &State) -> Vec<Tab> {
             for section in &mut page.sections {
                 section.items.retain(|i|match *i {
                     Item::Opt(o)=>simple(s.opts[o].def.key)&&!unused(s,&s.opts[o]),
-                    Item::Start(n) if super::extra::STARTS[n].key=="faster_rays"=>true,
+                    Item::Start(n) if matches!(super::extra::STARTS[n].key, "faster_rays" | "leaner_objects") => true,
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
                         "picture_preset"|"fps60"|"optimised"|"reflex_own_lead"|"second_queue"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"rt_faster"|"ray_reconstruction"|"sharpener"|"shadow_lift"
                         |"shorter_waits"
@@ -951,6 +952,8 @@ fn tabs(s: &State) -> Vec<Tab> {
                         |"menu_key"|"menu_layout"|"menu_graphs"
                         // (Off in every preset, as motion blur is, whose row is here too: who wants it back finds it.)
                         |"depth_of_field"
+                        // (On by itself: who has trouble with it finds it without Expert.)
+                        |"light_halves"
                         |"more_shaders"),
                     Item::Neural(_)=>true,
                     _=>true,
@@ -3299,7 +3302,8 @@ fn view(s: &State) -> View {
             if let Some(note) = waiting(s, i) {
                 notes = vec![t(note).to_owned()];
             }
-            if o.key == "second_queue" && crate::engine::threads_async::left_out() {
+            // (The words name no row.)
+            if matches!(o.key, "second_queue" | "light_halves") && crate::engine::threads_async::is_left_out(o.key) {
                 notes.insert(0, t("look.start.second_queue.left_out").to_owned());
             }
             if o.key == "fps60" {

@@ -153,15 +153,23 @@ impl Targets {
         let handle = unsafe { get::<u64>(view + 0x20) };
         // SAFETY: as above.
         let shows = unsafe { read(handle, depth) }.ok_or("a target view of nothing")?;
-        let tex = textures.of(shows.object, &shows.shape).ok_or("a target without a texture")?;
+        let mut tex = textures.of(shows.object, &shows.shape).ok_or("a target without a texture")?;
         let known = &mut self.known[usize::from(depth)];
         if known.get(&handle).is_none_or(|t| t.shows != shows || t.of != tex.id) {
             let heap = if depth { &mut self.depth } else { &mut self.colour };
             debug_assert!(heap.next < heap.count, "room() was not asked for");
             let at = heap.at(heap.next);
-            let (words, part) = tex
-                .target_view(shows.words.as_ref(), depth)
-                .ok_or_else(|| format!("a target view the texture does not have: {:?} of {:?}", shows.words, tex.title))?;
+            let mut tv = tex.target_view(shows.words.as_ref(), depth);
+            if tv.is_none()
+                && !depth
+                && let Some(asked) = shows.words.map(|w| w[0])
+                && tex.missing_cast(asked, false)
+                && let Some(wide) = textures.widen(shows.object, &tex, asked)
+            {
+                tv = wide.target_view(shows.words.as_ref(), depth);
+                tex = wide;
+            }
+            let (words, part) = tv.ok_or_else(|| format!("a target view the texture does not have: {:?} of {:?}", shows.words, tex.title))?;
             // SAFETY: a view of a live texture in a slot of ours.
             unsafe {
                 if depth {

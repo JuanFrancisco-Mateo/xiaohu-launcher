@@ -501,7 +501,7 @@ impl State {
             sharpen::last::takes(false);
             self.shown += 1;
             self.covered += u64::from(over.is_some());
-            if slow::more() {
+            if slow::more() || super::stages::on() || super::defer::on() {
                 slow::spent(On::Screen, began.elapsed());
                 *noted = true;
             }
@@ -696,7 +696,7 @@ impl State {
         (0..between).for_each(|_| frames::given(true));
         frames::given(false);
         self.shown += 1;
-        if slow::more() {
+        if slow::more() || super::stages::on() || super::defer::on() {
             slow::spent(On::Screen, began.elapsed());
             *noted = true;
         }

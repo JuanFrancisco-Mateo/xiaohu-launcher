@@ -436,6 +436,7 @@ fn cleans_up() {
     // (What the next start makes first. Written behind the threads that draw, and the process lets go of nothing.)
     crate::render::note_drawn_lately();
     crate::render::drawn_is_written(Duration::from_millis(1500), false);
+    crate::render::flush_broken();
     // (Last, for nobody misses it.)
     super::reads::ends(Duration::from_millis(1500));
     super::asked_archives::ends(Duration::from_millis(500));

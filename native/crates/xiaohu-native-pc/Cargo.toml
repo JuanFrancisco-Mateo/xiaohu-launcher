@@ -17,6 +17,7 @@ xiaohu-native-formats.workspace = true
 xiaohu-native-game.workspace = true
 xiaohu-native-loader.workspace = true
 xiaohu-native-pe.workspace = true
+xiaohu-native-ray-gather.workspace = true
 memchr.workspace = true
 tracing.workspace = true
 zlib-rs.workspace = true

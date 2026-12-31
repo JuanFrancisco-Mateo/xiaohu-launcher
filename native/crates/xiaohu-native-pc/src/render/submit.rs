@@ -14,7 +14,7 @@
 //! them anew takes the driver up to half a millisecond after a long list, so a thread of its own does it ahead ([`Submission::make_ready`]).
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -46,11 +46,15 @@ const THROUGH: Duration = Duration::from_millis(500);
 const UNSENT: Duration = Duration::from_millis(20);
 /// How long [`Submission::make_ready`] leaves the driver alone that refused it a list.
 const REFUSED: Duration = Duration::from_millis(100);
+/// The most something is held back for a list that went on ([`Held`]): should that never come, it costs a moment and not the game.
+const HELD: Duration = Duration::from_millis(500);
 
 #[cfg(test)]
 thread_local! {
     /// [`spares_waits`] on this thread.
     static TEST_SPARES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`holds_signals`] on this thread.
+    static TEST_HOLDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `XIAOHU_NATIVE_PC_WAITS_SPARED=1` (off until it is measured): a queue is not told to wait for a word whose value it is behind already, because the word says it by
@@ -63,6 +67,15 @@ fn spares_waits() -> bool {
         return true;
     }
     *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_WAITS_SPARED"))
+}
+
+/// Whether a word written for another queue or the end of a batch is held back until a list that went on over an earlier place has run (`XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON=3`).
+fn holds_signals() -> bool {
+    #[cfg(test)]
+    if TEST_HOLDS.get() {
+        return true;
+    }
+    super::hooks::holds_signals()
 }
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -188,6 +201,12 @@ struct Pair {
     since: Instant,
 }
 
+/// A write behind the work or the end of a batch held back until the list that went on over an earlier place has run (`XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON=3`).
+enum Held {
+    Write { address: u64, value: u64 },
+    Signal { word: Arc<Word>, value: u64 },
+}
+
 /// What goes out with the next call, and what is told of with the next signal.
 #[derive(Default)]
 struct Going {
@@ -197,6 +216,10 @@ struct Going {
     signalled: u64,
     /// The list that went on over a place of the engine's and has not run yet ([`Order::Over`]).
     over: Option<(u64, Option<Kinds>)>,
+    /// Writes and batch signals waiting for [`Self::over`] to run, in the order they arrived.
+    held: Vec<Held>,
+    /// Since when the first of them waits.
+    held_since: Option<Instant>,
 }
 
 /// What happens when a queue has come to signal `n`.
@@ -236,11 +259,14 @@ pub(crate) struct Counts {
     /// Lists that were begun anew when somebody wanted one, not ahead of that, and the microseconds that took.
     unready: AtomicU64,
     waited: AtomicU64,
-    /// Places a list of ours went on over; words between the queues, ends of a batch, and lists of others, that stood between such a place and the one where it ran.
+    /// Places a list of ours went on over; words between the queues, ends of a batch, and lists of others, that stood between such a place and the one where it ran;
+    /// writes and batch ends held back until the list had run (`=3`), and those let go before it.
     over: AtomicU64,
     between: AtomicU64,
     ended: AtomicU64,
     others: AtomicU64,
+    held: AtomicU64,
+    early: AtomicU64,
 }
 
 /// See the module.
@@ -257,6 +283,11 @@ pub(crate) struct Submission {
     cards: [Card; QUEUES],
     signals: Signals,
     pub(crate) counts: Counts,
+    /// Names of lists that were wasted while `holds_signals()` was on, so a matching [`Order::Over`] never holds a signal for a list that will not come.
+    wasted_over: Mutex<VecDeque<u64>>,
+    any_wasted: AtomicBool,
+    /// Whether something may be held back ([`Going::held`]).
+    any_held: AtomicBool,
     /// So many times [`Self::anew`] is refused.
     #[cfg(test)]
     refuses: AtomicU32,
@@ -318,6 +349,9 @@ impl Submission {
             more: Default::default(),
             signals: Signals::new(device)?,
             counts: Counts::default(),
+            wasted_over: Mutex::default(),
+            any_wasted: AtomicBool::new(false),
+            any_held: AtomicBool::new(false),
             #[cfg(test)]
             refuses: AtomicU32::new(0),
         })
@@ -342,12 +376,18 @@ impl Submission {
                     };
                     match open.list.cast::<ID3D12CommandList>() {
                         Ok(list) if kind == card.kind => {
+                            let mut went_on = false;
                             let over = g.over.map(|(name, _)| name);
                             if over == Some(open.name) {
                                 g.over = None;
+                                went_on = true;
                             } else if over.is_some() {
                                 self.counts.others.fetch_add(1, Relaxed);
                                 super::hooks::lists_part_again("a list of somebody else's", None);
+                                if !g.held.is_empty() {
+                                    g.over = None;
+                                    self.release_held(which, &mut g, false);
+                                }
                             }
                             super::listing::ran(open.name, which);
                             super::rays::ran(open.name);
@@ -358,10 +398,18 @@ impl Submission {
                             g.group.push(Some(list));
                             g.ran.push((open.number, open.marks, open.calls));
                             self.counts.ran[which].fetch_add(1, Relaxed);
+                            if went_on && !g.held.is_empty() {
+                                self.release_held(which, &mut g, true);
+                            }
                         }
                         _ => {
                             crate::engine::threads_async::stops("a list was of the wrong kind for its queue and did not run");
-                            self.lost(open, &self.counts.wrong);
+                            if holds_signals() && g.over.is_some_and(|(name, _)| name == open.name) {
+                                g.over = None;
+                                self.release_held(which, &mut g, false);
+                            }
+                            self.counts.wrong.fetch_add(1, Relaxed);
+                            self.discard(open);
                         }
                     }
                 }
@@ -371,13 +419,35 @@ impl Submission {
                         labels::went("is behind", which, address, value);
                         continue;
                     }
-                    self.stands_between(&mut g, "a wait for another queue", &self.counts.between);
+                    if !g.held.is_empty() {
+                        // A held write or batch signal cannot wait behind this wait without risking a cycle between queues.
+                        g.over = None;
+                        self.counts.between.fetch_add(1, Relaxed);
+                        super::hooks::lists_part_again("a wait for another queue", None);
+                        self.release_held(which, &mut g, false);
+                    } else if holds_signals()
+                        && let Some((_, change)) = g.over
+                    {
+                        // No write or batch signal stood in front of this wait: the wait runs before the list, and `g.over` stays in case a signal follows.
+                        self.counts.between.fetch_add(1, Relaxed);
+                        super::hooks::lists_part_again("a wait for another queue", change);
+                    } else {
+                        self.stands_between(&mut g, "a wait for another queue", &self.counts.between);
+                    }
                     self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
                     self.signals.wait(&card.queue, address, value);
                     self.signals.comes_behind(which, address, value);
                 }
                 Order::Write { address, value } => {
+                    if holds_signals()
+                        && let Some((_, change)) = g.over
+                    {
+                        self.counts.between.fetch_add(1, Relaxed);
+                        super::hooks::lists_part_again("a word for another queue", change);
+                        self.hold(&mut g, Held::Write { address, value });
+                        continue;
+                    }
                     self.stands_between(&mut g, "a word for another queue", &self.counts.between);
                     self.flush(which, &mut g);
                     labels::went("writes", which, address, value);
@@ -387,10 +457,16 @@ impl Submission {
                 Order::Note { address, value } => g.notes.push((address, value)),
                 Order::Over(name, change) => {
                     self.counts.over.fetch_add(1, Relaxed);
+                    let wasted = holds_signals() && self.was_wasted(name);
+                    let prev = if wasted { g.over.take() } else { g.over.replace((name, change)) };
                     // (Another's place before the first one ran: that is somebody else's list between, too.)
-                    if g.over.replace((name, change)).is_some_and(|(before, _)| before != name) {
+                    if prev.is_some_and(|(before, _)| before != name) {
                         self.counts.others.fetch_add(1, Relaxed);
                         super::hooks::lists_part_again("a list of somebody else's", None);
+                        self.release_held(which, &mut g, false);
+                    } else if wasted {
+                        // (It went on over an earlier place, too, and was thrown away since.)
+                        self.release_held(which, &mut g, false);
                     }
                 }
             }
@@ -404,6 +480,107 @@ impl Submission {
             count.fetch_add(1, Relaxed);
             super::hooks::lists_part_again(what, change);
         }
+    }
+
+    /// Keeps `held` back until the list that went on has run, and [`HELD`] at the most ([`Self::lets_go`]).
+    fn hold(&self, g: &mut Going, held: Held) {
+        g.held.push(held);
+        if g.held.len() == 1 {
+            g.held_since = Some(Instant::now());
+            self.any_held.store(true, Release);
+            // SAFETY: ours. (The thread that follows the queues may sleep until one of them comes further.)
+            let _ = unsafe { SetEvent(self.signals.wake.0) };
+        }
+    }
+
+    /// Lets go what was held back for as long as [`HELD`]: somebody may be waiting for just that before the list can be handed over. `true`: something is held still.
+    fn lets_go(&self) -> bool {
+        if !self.any_held.swap(false, Acquire) {
+            return false;
+        }
+        let mut more = false;
+        for which in 0..QUEUES {
+            let mut g = match self.cards[which].going.try_lock() {
+                Ok(g) => g,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                // (Whoever has it may just be handing the list over.)
+                Err(TryLockError::WouldBlock) => {
+                    more = true;
+                    continue;
+                }
+            };
+            if g.held.is_empty() {
+                continue;
+            }
+            if g.held_since.is_some_and(|since| since.elapsed() < HELD) {
+                more = true;
+                continue;
+            }
+            g.over = None;
+            super::hooks::lists_part_again("what was held back for half a second", None);
+            self.release_held(which, &mut g, false);
+        }
+        if more {
+            self.any_held.store(true, Release);
+        }
+        more
+    }
+
+    /// Emits writes and batch signals that were held back while a list that went on had not run yet.
+    /// `after_list`: the list ran and is in `g.group` (flushed first); `false`: released early because the list will not come or a wait followed.
+    fn release_held(&self, which: usize, g: &mut Going, after_list: bool) {
+        if g.held.is_empty() {
+            return;
+        }
+        self.flush(which, g);
+        let queue = &self.cards[which].queue;
+        for held in std::mem::take(&mut g.held) {
+            match held {
+                Held::Write { address, value } => {
+                    labels::went("writes", which, address, value);
+                    self.signals.write(queue, address, value);
+                    self.signals.comes_behind(which, address, value);
+                }
+                Held::Signal { word, value } => self.emit_signal(which, g, &word, value),
+            }
+            let count = if after_list { &self.counts.held } else { &self.counts.early };
+            count.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Gives a wasted list's resources back without touching any queue's `going` lock.
+    fn discard(&self, open: Open) {
+        super::handed::lost(open.name);
+        super::rings::wasted(open.number);
+        self.give_back(open.number);
+    }
+
+    /// A list with `name` will never run: release any signal held for it, and remember it in case its [`Order::Over`] arrives later.
+    fn note_wasted(&self, name: u64) {
+        const KEPT: usize = 64;
+        if name == 0 || !holds_signals() {
+            return;
+        }
+        // (Remembered first: a place of it that a queue comes to from here on holds nothing, and what is held by then is found below.)
+        {
+            let mut wasted = lock(&self.wasted_over);
+            if wasted.len() == KEPT {
+                wasted.pop_front();
+            }
+            wasted.push_back(name);
+            self.any_wasted.store(true, Release);
+        }
+        for which in 0..QUEUES {
+            let mut g = lock(&self.cards[which].going);
+            if g.over.is_some_and(|(over, _)| over == name) {
+                g.over = None;
+                self.release_held(which, &mut g, false);
+            }
+        }
+    }
+
+    fn was_wasted(&self, name: u64) -> bool {
+        self.any_wasted.load(Acquire) && lock(&self.wasted_over).contains(&name)
     }
 
     /// That was all of a call of the engine's: it goes out.
@@ -435,20 +612,32 @@ impl Submission {
         slow::spent(On::Lists, began.elapsed());
     }
 
-    /// The engine wants `word` to say `value` when its queue has come so far: the end of a batch.
-    pub(crate) fn signal(&self, which: usize, word: &Arc<Word>, value: u64) {
-        let card = &self.cards[which];
-        let mut g = lock(&card.going);
-        self.stands_between(&mut g, "the end of a batch", &self.counts.ended);
-        self.flush(which, &mut g);
+    fn emit_signal(&self, which: usize, g: &mut Going, word: &Arc<Word>, value: u64) {
+        self.flush(which, g);
         g.signalled += 1;
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
         let (ran, notes) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes));
-        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value });
+        lock(&self.cards[which].landing).push_back(Landing { n, ran, notes, word: word.clone(), value });
         self.counts.signals.fetch_add(1, Relaxed);
         // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
-        let _ = unsafe { card.queue.Signal(&card.done, n) };
+        let _ = unsafe { self.cards[which].queue.Signal(&self.cards[which].done, n) };
+    }
+
+    /// The engine wants `word` to say `value` when its queue has come so far: the end of a batch.
+    pub(crate) fn signal(&self, which: usize, word: &Arc<Word>, value: u64) {
+        let card = &self.cards[which];
+        let mut g = lock(&card.going);
+        if holds_signals()
+            && let Some((_, change)) = g.over
+        {
+            self.counts.ended.fetch_add(1, Relaxed);
+            super::hooks::lists_part_again("the end of a batch", change);
+            self.hold(&mut g, Held::Signal { word: word.clone(), value });
+            return;
+        }
+        self.stands_between(&mut g, "the end of a batch", &self.counts.ended);
+        self.emit_signal(which, &mut g, word, value);
     }
 
     /// The engine's processor wrote a word that a queue may wait for.
@@ -544,6 +733,7 @@ impl Submission {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
+            let held = self.lets_go();
             let next = done.map(|d| d + 1);
             // SAFETY: fences and an event that live as long as `self`; as many values as fences. (It is set at once if one is there by now.)
             let asked = unsafe {
@@ -555,7 +745,7 @@ impl Submission {
                     self.signals.wake.0,
                 )
             };
-            let limit = if asked.is_err() || self.signals.any_late() { LOOK } else { INFINITE };
+            let limit = if asked.is_err() || held || self.signals.any_late() { LOOK } else { INFINITE };
             // SAFETY: as above.
             unsafe { WaitForSingleObject(self.signals.wake.0, limit) };
         }
@@ -702,8 +892,13 @@ impl Submission {
         if n(&c.over) == 0 {
             return said;
         }
+        let held = if holds_signals() || n(&c.held) != 0 {
+            format!(", {} held until the list ran and {} let go before it", n(&c.held), n(&c.early))
+        } else {
+            String::new()
+        };
         format!(
-            "{said}; ours went on over {} places where the engine closed its own, and there stood {} words, {} ends of a batch and {} lists of others (a few at first are \
+            "{said}; ours went on over {} places where the engine closed its own, and there stood {} words, {} ends of a batch and {} lists of others{held} (a few at first are \
              learnt from, the last has to be 0)",
             n(&c.over),
             n(&c.between),
@@ -769,9 +964,13 @@ impl Lists for Submission {
     }
 
     fn waste(&self, open: Open) {
-        super::handed::lost(open.name);
-        super::rings::wasted(open.number);
-        self.give_back(open.number);
+        let name = open.name;
+        self.discard(open);
+        self.note_wasted(name);
+    }
+
+    fn unused(&self, open: Open) {
+        self.discard(open);
     }
 
     fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]> {

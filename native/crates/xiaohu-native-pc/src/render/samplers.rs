@@ -15,14 +15,18 @@ const TAG: u32 = u32::from_le_bytes(*b"smPC");
 /// Room for as many as differ. (The engine has 128 at a time.)
 const ROOM: usize = 4096;
 
-/// A sampler's record: ours, the number of what it is, and, where that goes by the size that is drawn ([`follows`]), the number of what it is without
-/// what the engine adds for its upscaler, and one (0: it is the same at every size).
+/// A sampler's record: ours, the number of what it is, the number of what it is without what the engine adds for its upscaler plus one when that goes by
+/// the size that is drawn ([`follows`]), and the number of its engine-own origin plus one when live parts may rewrite it ([`Self::has_parts`]).
 pub(super) type Record = [u32; 4];
 /// `D3D12_SAMPLER_DESC` as words.
 pub(super) type Desc = [u32; 13];
+/// The engine's un-sharpened `D3D12_SAMPLER_DESC` words plus the bits of its upscaler bias word (`described[12]`).
+type Origin = [u32; 14];
 
 pub(super) struct Samplers {
     numbers: Numbers<Desc>,
+    /// Engine-own origins when live parts (`ANISO_CAP` or `CALM_MIP`) are in place; `None` otherwise so default runs allocate nothing.
+    origins: Option<Numbers<Origin>>,
     /// Texels an anisotropic sampler takes at least, and whether those that only mix two levels become such ones.
     finer: (u32, bool),
     /// What the player wants added to the level they read, in place of what the engine adds for its upscaler. `None`: the engine's own.
@@ -31,16 +35,24 @@ pub(super) struct Samplers {
     follows: bool,
     /// How many levels less fine than the engine wants the textures are read for its upscaler ([`calmer`]).
     calm: fn() -> f32,
+    /// Live cap on anisotropic filtering while `ANISO_CAP` works (`None`: part not in place; `Some(0)`: engine's own without forced sharpening).
+    aniso_cap: Option<u32>,
+    /// Live mip softening while `CALM_MIP` works (`0.0`: part not in place).
+    calm_mip: f32,
 }
 
 impl Samplers {
     pub(super) fn new() -> Samplers {
-        Samplers { numbers: Numbers::new(ROOM), finer: finer(), bias, follows: follows(), calm }
+        let aniso_cap = aniso_cap_wanted();
+        let calm_mip = calm_mip_wanted();
+        let origins = (aniso_cap.is_some() || calm_mip > 0.0).then(|| Numbers::new(ROOM));
+        Samplers { numbers: Numbers::new(ROOM), origins, finer: finer(), bias, follows: follows(), calm, aniso_cap, calm_mip }
     }
 
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
     pub(super) fn record(&self, described: &[u32; 27]) -> Option<Record> {
-        let d = sharpened(plain(described), self.finer);
+        let raw = plain(described);
+        let d = sharpened(raw, self.finer);
         let second = f32::from_bits(described[12]);
         let (made, goes) = match (self.bias)() {
             Some(bias) => (moved(d, bias), false),
@@ -49,7 +61,15 @@ impl Samplers {
         let made = self.numbers.number(&words(&made))?;
         // (Without room for that one it stays as the engine made it.)
         let without = if goes { self.numbers.number(&words(&d)).map_or(0, |n| u32::from(n) + 1) } else { 0 };
-        Some([TAG, made.into(), without, 0])
+        let origin = if let Some(origins) = &self.origins {
+            let mut o = [0u32; 14];
+            o[..13].copy_from_slice(&words(&raw));
+            o[13] = described[12];
+            origins.number(&o).map_or(0, |n| u32::from(n) + 1)
+        } else {
+            0
+        };
+        Some([TAG, made.into(), without, origin])
     }
 
     /// Whether any of them can be another when the size changes.
@@ -57,11 +77,50 @@ impl Samplers {
         self.follows
     }
 
+    /// Whether live parts (`ANISO_CAP`, `CALM_MIP`) may rewrite samplers on turn boundaries.
+    pub(super) fn has_parts(&self) -> bool {
+        self.origins.is_some()
+    }
+
+    /// Whether samplers need to be tracked by slot for live updates (either size changes or live parts).
+    pub(super) fn has_live(&self) -> bool {
+        self.follows || self.has_parts()
+    }
+
     /// What a record's sampler is while `part` of the output's width is drawn. `None`: the same at every size.
     pub(super) fn again(&self, r: &Record, part: f32) -> Option<Desc> {
         let without = r[2].checked_sub(1).filter(|_| r[0] == TAG)?;
         let d: D3D12_SAMPLER_DESC = as_desc(self.numbers.at(without as usize)?);
         Some(words(&for_its_upscaler(d, calmer(second_at(part), (self.calm)()))))
+    }
+
+    /// What a record's sampler is for live `part` (if size changed) and live part toggles (`aniso_on`, `calm_on`).
+    /// `None`: this record has no live rewrite for the given state.
+    pub(super) fn live(&self, r: &Record, part: Option<f32>, aniso_on: bool, calm_on: bool) -> Option<Desc> {
+        if r[0] != TAG {
+            return None;
+        }
+        if let Some(origins) = &self.origins
+            && let Some(idx) = r[3].checked_sub(1)
+        {
+            let o = origins.at(idx as usize)?;
+            let raw_words: &[u32; 13] = o[..13].try_into().ok()?;
+            let raw: D3D12_SAMPLER_DESC = as_desc(raw_words);
+            let second = f32::from_bits(o[13]);
+            let d = match self.aniso_cap {
+                Some(cap) if aniso_on => capped(raw, cap, self.finer),
+                _ => sharpened(raw, self.finer),
+            };
+            let eff_second = if self.follows && second.is_finite() && second != 0.0 { part.map_or(second, second_at) } else { second };
+            let base_calm = (self.calm)();
+            let eff_calm = if calm_on && self.calm_mip > 0.0 { base_calm.max(self.calm_mip) } else { base_calm };
+            let out = match (self.bias)() {
+                Some(bias) => moved(d, bias),
+                None => for_its_upscaler(d, calmer(eff_second, eff_calm)),
+            };
+            return Some(words(&out));
+        }
+        part.and_then(|p| self.again(r, p))
     }
 
     /// What a record says.
@@ -216,6 +275,63 @@ fn plain(w: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     }
 }
 
+/// `XIAOHU_NATIVE_ANISO_CAP=1` (part `aniso_cap`, off by default): caps anisotropic filtering on dynamic samplers at `XIAOHU_NATIVE_ANISO_CAP_MAX`
+/// (default 4; 0 restores the engine's own un-sharpened samplers; 1 drops anisotropic filtering to trilinear). Takes turns live in one run.
+fn aniso_cap_wanted() -> Option<u32> {
+    if !crate::engine::parts::ANISO_CAP.wanted() {
+        return None;
+    }
+    let cap = aniso_cap_of(std::env::var("XIAOHU_NATIVE_ANISO_CAP_MAX").ok().as_deref());
+    let desc = match cap {
+        0 => "dynamic samplers keep the engine's own filtering without forced anisotropy".to_owned(),
+        1 => "dynamic samplers drop anisotropic filtering to trilinear".to_owned(),
+        n => format!("dynamic samplers cap anisotropic filtering at {n}x (XIAOHU_NATIVE_ANISO_CAP_MAX)"),
+    };
+    crate::engine::parts::ANISO_CAP.is_there(&desc);
+    Some(cap)
+}
+
+fn aniso_cap_of(said: Option<&str>) -> u32 {
+    said.and_then(|s| s.trim().parse::<u32>().ok()).map_or(4, |n| n.min(16))
+}
+
+/// `XIAOHU_NATIVE_CALM_MIP=1` (part `calm_mip`, off by default): softens the engine's upscaler mip bias by `XIAOHU_NATIVE_CALM_MIP_BY` (default 0.5,
+/// clamped to 0.0..=1.0), also when ray tracing is on, so its GPU cost and visual effect can be measured in turns in one run.
+fn calm_mip_wanted() -> f32 {
+    if !crate::engine::parts::CALM_MIP.wanted() {
+        return 0.0;
+    }
+    let by = calm_mip_of(std::env::var("XIAOHU_NATIVE_CALM_MIP_BY").ok().as_deref());
+    if by > 0.0 {
+        crate::engine::parts::CALM_MIP.is_there(&format!("material textures are read {by:.2} of a level less fine with an upscaler (XIAOHU_NATIVE_CALM_MIP_BY)"));
+    }
+    by
+}
+
+fn calm_mip_of(said: Option<&str>) -> f32 {
+    said.and_then(|s| s.trim().parse::<f32>().ok()).filter(|n| n.is_finite()).map_or(0.5, |n| n.clamp(0.0, 1.0))
+}
+
+/// Applies the live anisotropy cap monotonically on top of `sharpened(raw, finer)`: never raises anisotropy above baseline.
+/// `cap == 0`: keeps the engine's own un-sharpened `raw`. `cap == 1`: downgrades anisotropic filtering to trilinear. `cap >= 2`: caps `MaxAnisotropy`.
+fn capped(raw: D3D12_SAMPLER_DESC, cap: u32, finer: (u32, bool)) -> D3D12_SAMPLER_DESC {
+    if cap == 0 {
+        return raw;
+    }
+    let mut d = sharpened(raw, finer);
+    let filter = d.Filter.0;
+    let looks = filter >> 7 == 0 && d.ComparisonFunc.0 <= 1 && d.MinLOD < d.MaxLOD;
+    if looks && filter & 0x40 != 0 {
+        if cap == 1 {
+            d.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            d.MaxAnisotropy = 1;
+        } else {
+            d.MaxAnisotropy = d.MaxAnisotropy.min(cap.min(16));
+        }
+    }
+    d
+}
+
 /// The picture setting of every game on the PC: surfaces seen at a slant are read with up to `texels` samples. (Not where a sampler compares, or takes
 /// the least or greatest, or reads one level alone: those are for calculations.)
 fn sharpened(mut d: D3D12_SAMPLER_DESC, (texels, all): (u32, bool)) -> D3D12_SAMPLER_DESC {
@@ -295,7 +411,7 @@ mod tests {
     #[test]
     fn what_the_engine_adds_for_its_upscaler_is_kept_unless_the_player_chose() {
         let level = |second: f32, bias: fn() -> Option<f32>| {
-            let all = Samplers { numbers: Numbers::new(1), finer: (16, true), bias, follows: false, calm: || 0.0 };
+            let all = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0 };
             let mut w = described([1, 1, 2], 0, 0);
             w[12] = second.to_bits();
             let d: D3D12_SAMPLER_DESC = as_desc(all.read(&all.record(&w).unwrap()).unwrap());
@@ -311,7 +427,7 @@ mod tests {
     #[test]
     fn samplers_go_with_the_size_that_is_drawn() {
         let near = |a: f32, b: f32| assert!((a - b).abs() < 2e-3, "{a} {b}");
-        let all = |follows, bias: fn() -> Option<f32>| Samplers { numbers: Numbers::new(8), finer: (16, true), bias, follows, calm: || 0.0 };
+        let all = |follows, bias: fn() -> Option<f32>| Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows, calm: || 0.0, aniso_cap: None, calm_mip: 0.0 };
         let of = |second: f32| {
             let mut w = described([1, 1, 2], 0, 0);
             w[12] = second.to_bits();
@@ -335,7 +451,7 @@ mod tests {
         let r = off.record(&of(-1.585)).unwrap();
         assert_eq!((r, off.again(&r, 0.5)), ([TAG, 0, 0, 0], None));
         // No room for the second description: it stays as it was made.
-        let full = Samplers { numbers: Numbers::new(1), finer: (16, true), bias: || None, follows: true, calm: || 0.0 };
+        let full = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias: || None, follows: true, calm: || 0.0, aniso_cap: None, calm_mip: 0.0 };
         assert_eq!(full.record(&of(-1.585)).map(|r| r[2]), Some(0));
         assert!(on.again(&[0, 0, 1, 0], 0.5).is_none(), "none of ours");
     }
@@ -351,7 +467,7 @@ mod tests {
         assert_eq!([calmer(0.0, 1.0), calmer(0.5, 1.0), calmer(-0.25, 1.0), calmer(f32::NEG_INFINITY, 1.0)], [0.0, 0.5, 0.0, f32::NEG_INFINITY]);
         assert!(calmer(f32::NAN, 1.0).is_nan());
         let level = |second: f32, bias: fn() -> Option<f32>| {
-            let all = Samplers { numbers: Numbers::new(8), finer: (16, true), bias, follows: true, calm: || 0.5 };
+            let all = Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows: true, calm: || 0.5, aniso_cap: None, calm_mip: 0.0 };
             let mut w = described([1, 1, 2], 0, 0);
             w[12] = second.to_bits();
             let r = all.record(&w).unwrap();
@@ -365,7 +481,7 @@ mod tests {
 
     #[test]
     fn a_record_says_which_sampler_it_is() {
-        let all = Samplers { numbers: Numbers::new(2), finer: (16, false), bias: || None, follows: false, calm: || 0.0 };
+        let all = Samplers { numbers: Numbers::new(2), origins: None, finer: (16, false), bias: || None, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0 };
         let (a, b) = (described([1, 1, 2], 0, 0), described([0, 0, 1], 0, 0));
         let (first, second) = (all.record(&a).unwrap(), all.record(&b).unwrap());
         assert_ne!(first, second);
@@ -374,5 +490,88 @@ mod tests {
         assert_eq!((d.Filter, d.MaxLOD), (D3D12_FILTER_MIN_MAG_MIP_POINT, 8.0));
         assert!(all.record(&described([3, 3, 2], 0, 0)).is_none(), "there is no room");
         assert!(all.read(&[0; 4]).is_none() && all.read(&[TAG, 7, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn live_aniso_cap_and_calm_mip_switch_cleanly_and_compose() {
+        assert_eq!([None, Some("0"), Some("1"), Some("4"), Some("8"), Some("99"), Some("bad")].map(aniso_cap_of), [4, 0, 1, 4, 8, 16, 4]);
+        assert_eq!([None, Some("0.25"), Some("0.75"), Some("2.0"), Some("-1"), Some("nan"), Some("bad")].map(calm_mip_of), [0.5, 0.25, 0.75, 1.0, 0.0, 0.5, 0.5]);
+
+        let make = |finer, cap, calm_mip, follows, bias: fn() -> Option<f32>| Samplers {
+            numbers: Numbers::new(16),
+            origins: Some(Numbers::new(16)),
+            finer,
+            bias,
+            follows,
+            calm: || 0.0,
+            aniso_cap: Some(cap),
+            calm_mip,
+        };
+        let mut tri = described([1, 1, 2], 0, 0);
+        tri[12] = (-1.585f32).to_bits();
+        let mut aniso8 = described([3, 3, 2], 0, 0);
+        aniso8[13] = 8;
+        aniso8[12] = (-1.585f32).to_bits();
+        let cmp = described([1, 1, 2], 0, 4);
+
+        // With 16x forced aniso, trilinear and aniso8 share the same baseline `made` (r[1]), but get distinct origins (r[3]).
+        let s4 = make((16, true), 4, 0.5, true, || None);
+        let (r_tri, r_a8, r_cmp) = (s4.record(&tri).unwrap(), s4.record(&aniso8).unwrap(), s4.record(&cmp).unwrap());
+        assert_eq!(r_tri[1], r_a8[1], "same baseline descriptor");
+        assert_ne!(r_tri[3], r_a8[3], "distinct engine-own origins");
+
+        let of = |s: &Samplers, r: &Record, part, aniso_on, calm_on| -> D3D12_SAMPLER_DESC { as_desc(&s.live(r, part, aniso_on, calm_on).unwrap()) };
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 2e-3, "{a} vs {b}");
+
+        // Baseline (both off): 16x aniso and -2.085 bias (-0.5 + -1.585).
+        let base = of(&s4, &r_tri, None, false, false);
+        assert_eq!((base.Filter, base.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, 16));
+        near(base.MipLODBias, -2.085);
+
+        // aniso_cap on alone: 4x aniso, bias unchanged.
+        let a_only = of(&s4, &r_tri, None, true, false);
+        assert_eq!((a_only.Filter, a_only.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, 4));
+        near(a_only.MipLODBias, -2.085);
+
+        // calm_mip on alone: 16x aniso, bias softened by +0.5 to -1.585 (-0.5 + -1.085).
+        let c_only = of(&s4, &r_tri, None, false, true);
+        assert_eq!((c_only.Filter, c_only.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, 16));
+        near(c_only.MipLODBias, -1.585);
+
+        // Both on + live resolution change to 0.5 (second_at(0.5) = -2.0, calmed +0.5 = -1.5, plus -0.5 = -2.0).
+        let both = of(&s4, &r_a8, Some(0.5), true, true);
+        assert_eq!((both.Filter, both.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, 4));
+        near(both.MipLODBias, -2.0);
+
+        // Comparison sampler is untouched in all states.
+        let cmp_on = of(&s4, &r_cmp, Some(0.5), true, true);
+        assert_eq!((cmp_on.Filter, cmp_on.MaxAnisotropy, cmp_on.MipLODBias), (D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR, 1, -0.5));
+
+        // cap == 0 restores each sampler's distinct engine-own origin (trilinear 1x vs engine aniso 8x).
+        let s0 = make((16, true), 0, 0.0, false, || None);
+        let (rt0, ra0) = (s0.record(&tri).unwrap(), s0.record(&aniso8).unwrap());
+        let (dt0, da0) = (of(&s0, &rt0, None, true, false), of(&s0, &ra0, None, true, false));
+        assert_eq!((dt0.Filter, dt0.MaxAnisotropy), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1));
+        assert_eq!((da0.Filter, da0.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, 8));
+
+        // cap == 1 downgrades anisotropic samplers to trilinear 1x.
+        let s1 = make((16, true), 1, 0.0, false, || None);
+        let ra1 = s1.record(&aniso8).unwrap();
+        let da1 = of(&s1, &ra1, None, true, false);
+        assert_eq!((da1.Filter, da1.MaxAnisotropy), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1));
+
+        // Monotonicity: when forced aniso is off (finer = (0, false)), cap == 4 never upgrades trilinear to 4x, only caps engine 8x -> 4x.
+        let sm = make((0, false), 4, 0.0, false, || None);
+        let (rtm, ram) = (sm.record(&tri).unwrap(), sm.record(&aniso8).unwrap());
+        let (dtm, dam) = (of(&sm, &rtm, None, true, false), of(&sm, &ram, None, true, false));
+        assert_eq!((dtm.Filter, dtm.MaxAnisotropy), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1));
+        assert_eq!((dam.Filter, dam.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, 4));
+
+        // Explicit player mip bias overrides calm_mip.
+        let sb = make((16, true), 4, 0.5, true, || Some(-1.0));
+        let rtb = sb.record(&tri).unwrap();
+        let dtb = of(&sb, &rtb, Some(0.5), true, true);
+        assert_eq!(dtb.MaxAnisotropy, 4);
+        near(dtb.MipLODBias, -1.5);
     }
 }

@@ -31,6 +31,7 @@ use super::recorder::{Inbox, Recorder, Renderer, Said, Work, waiting};
 use super::sheet::Sheets;
 use super::stock::Stock;
 use super::submit::Submission;
+use super::through;
 use super::tokens::{Kept, Left};
 use super::turns::{Card, Turns};
 use super::views::TITLE;
@@ -109,6 +110,12 @@ pub(super) fn pipelines_waiting() -> u64 {
 pub(super) fn note_drawn_lately() {
     if let Some(s) = STATE.get() {
         s.r.programs.note_lately_now();
+    }
+}
+
+pub(super) fn flush_broken() {
+    if let Some(broken) = STATE.get().and_then(|s| s.r.programs.pipelines.broken()) {
+        broken.flush();
     }
 }
 
@@ -473,16 +480,17 @@ pub(super) fn is_another(now: u32, kind: u32) -> bool {
 /// (4) with queues of the card's `beside` the draws. `goes_on`: [`lists_go_on`].
 pub(super) fn ends_there(which: u32, beside: bool, goes_on: u8, parts: bool) -> bool {
     match which {
-        2 => parts && goes_on < 1,
-        4 => beside && goes_on < 2,
+        2 => parts && goes_on == 0,
+        4 => beside && goes_on != 2,
         _ => false,
     }
 }
 
-/// `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON=1` (off by itself until whole runs have shown it): with the title's compute on queues of its own, too, our lists go on where the
-/// engine closes its own only to sort its work; `2`: also over a word for the processor. Every end there is a wait for everything and a way home and back for each
-/// texture in use: 69 lists and 2,100 changes of layout a frame more than without those queues, 0.5 to 0.8 ms on an RTX 4070 (30 Dec 2026), also in frames in which
-/// nothing goes to them.
+/// `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON=1` (`3` by itself, `0`: not): with the title's compute on queues of its own, too, our lists go on where the
+/// engine closes its own only to sort its work; `2`: also over a word for the processor; `3`: as `1`, and [`super::submit`] holds back any word written for another queue or
+/// end of a batch until the list that went on has been given to its queue, so not even the first frame signals early. Every end there is a wait for everything and a way home
+/// and back for each texture in use: 69 lists and 2,100 changes of layout a frame more than without those queues, 0.5 to 0.8 ms on an RTX 4070 (30 Dec 2026), also in frames
+/// in which nothing goes to them.
 ///
 /// Nobody waits there. The title has one function with which the graphics queue waits for another (`+0x4E39E60`) and one that writes a word behind its work that
 /// another queue waits for (`+0x5378BF0`). Both put it into the open list of the context they are given, and there ours ends in front of it ([`PASSED`], 3 and 5). The 17
@@ -491,25 +499,38 @@ pub(super) fn ends_there(which: u32, beside: bool, goes_on: u8, parts: bool) -> 
 ///
 /// That is not all of it: on 30 Dec 2026 something stood there twice, in the first frames of the world. It may well be the end of a batch, which only the
 /// processor goes by: without that compute the engine hands over six a frame, however many lists. So [`super::submit`] looks as the lists go out, and ours ends
-/// from then on at the change of kind where a word or such an end stood, and there alone ([`lists_part_again`]).
-fn lists_go_on() -> u8 {
+/// from then on at the change of kind where a word or such an end stood, and there alone ([`lists_part_again`]); with `=3` it also holds that signal back until the list has run.
+fn asked_go_on() -> u8 {
     static ASKED: OnceLock<u8> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
+    *ASKED.get_or_init(|| {
         let asked = goes_on_as(std::env::var("XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON").ok().as_deref());
         if crate::engine::threads_async::kept() {
-            let what = if asked == 0 { "end where the engine sorts its own" } else { "go on where the engine only sorts its own" };
+            let what = match asked {
+                0 => "end where the engine sorts its own",
+                3 => "go on where the engine only sorts its own, holding signals until a list that went on has run",
+                _ => "go on where the engine only sorts its own",
+            };
             tracing::info!("PC renderer: beside the title's compute our lists {what} (XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON={asked})");
         }
         asked
-    });
-    if PART_AGAIN.load(Relaxed) { 0 } else { asked }
+    })
 }
 
-/// What the switch says ([`lists_go_on`]): off without a word, and as every switch with `0`, `off`, `false`, `no` or nothing behind the sign.
+fn lists_go_on() -> u8 {
+    if PART_AGAIN.load(Relaxed) { 0 } else { asked_go_on() }
+}
+
+/// Whether [`super::submit`] holds back a write behind the work or the end of a batch until a list that went on over an earlier place has run (`=3`).
+pub(super) fn holds_signals() -> bool {
+    asked_go_on() == 3
+}
+
+/// What the switch says ([`lists_go_on`]): `3` without a word, off as every switch with `0`, `off`, `false`, `no` or nothing behind the sign.
 pub(super) fn goes_on_as(said: Option<&str>) -> u8 {
     match said.map(|text| text.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "0" | "off" | "false" | "no") => 0,
+        Some("" | "0" | "off" | "false" | "no") => 0,
         Some("2") => 2,
+        None | Some("3") => 3,
         _ => 1,
     }
 }
@@ -935,8 +956,8 @@ extern "system" fn heaps_turn() {
     unsafe {
         s.stock.heaps();
         s.turns.turning();
-        // (Before it, too: who asks for a little of a heap at this very moment must not get it out of what was his in the frame before.)
-        crate::engine::frame_heap::turned();
+        // (Before it, too: mark a turn in progress and drain in-flight bumps so no thread takes from the previous frame while a heap turns.)
+        crate::engine::frame_heap::turning();
         std::mem::transmute::<usize, extern "system" fn()>(s.base + place::HEAPS_TURN)();
         crate::engine::frame_heap::turned();
     }
@@ -1080,8 +1101,32 @@ extern "system" fn unlocked(lock: usize) -> u64 {
 
 extern "system" fn unlocked_from(lock: usize, back: usize, rbx: usize) -> u64 {
     // SAFETY: the engine's lock, still open; the title lies where it is.
-    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock, written::bytes(s.base, back, rbx)) });
+    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock, written::bytes(s.base, back, rbx, through::asks_how_many(get(lock)))) });
     original!(O_UNLOCK, fn(usize) -> u64, lock)
+}
+
+/// In place of the engine's `memcpy` where all it does is fill a locked buffer (`through.rs`).
+extern "system" fn fills(to: usize, from: usize, bytes: usize) -> usize {
+    let mut done = false;
+    // SAFETY: a call of the engine's: bytes of its own, and a buffer that it has locked.
+    listening("a buffer that is filled", |s| done = unsafe { s.buffers.fills(to, from, bytes as u64) });
+    if !done && bytes != 0 {
+        // SAFETY: what the engine asked for.
+        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, bytes) };
+    }
+    to
+}
+
+/// In place of the engine's call that locks the current buffer of a ring, where what it writes then is known (`through.rs`).
+extern "system" fn locks(ring: usize, lock: usize) -> u64 {
+    let Some(base) = base() else { return 0 };
+    // SAFETY: the engine's function, called as it was here.
+    let locked = unsafe { std::mem::transmute::<usize, extern "system" fn(usize, usize) -> u64>(base + through::LOCKS) }(ring, lock);
+    if yes(locked) {
+        // SAFETY: the engine's lock, just made.
+        listening("a buffer that is locked", |s| unsafe { s.buffers.hands_out(lock) });
+    }
+    locked
 }
 
 extern "system" fn released(object: usize) -> u64 {
@@ -1382,7 +1427,7 @@ fn stood_for(of: &str, took: Duration) {
 }
 
 fn others_lines() {
-    let one: [(&str, fn() -> Option<String>); 22] = [
+    let one: [(&str, fn() -> Option<String>); 25] = [
         ("the screen", || STATE.get().map(|s| format!("PC renderer: {}", s.screen.line()))),
         ("the files' textures", || STATE.get().map(|s| format!("PC renderer: {}", s.r.views.files.line()))),
         ("memory and files", crate::system::line),
@@ -1390,12 +1435,15 @@ fn others_lines() {
         ("sound", crate::system::others),
         ("recording", crate::engine::order::line),
         ("rays ahead", crate::engine::ray_ahead::line),
+        ("what rays can hit", crate::engine::ray_gather::line),
         ("the water", crate::engine::water_rest::line),
         ("the shallow water", crate::engine::wave_rest::line),
         ("the light caches", crate::engine::probe_rest::line),
         ("the light around", crate::engine::gather_rest::line),
         ("the reflections", crate::engine::mirror_rest::line),
         ("the fog", crate::engine::fog_rest::line),
+        ("the pieces of effects", crate::engine::empty_effects::line),
+        ("what is hidden", crate::engine::hidden_wide::line),
         ("the sun's shadows", crate::engine::sun_form::line),
         ("the world's objects", crate::engine::object_room::line),
         ("Reflex", super::reflex::line),
@@ -1616,6 +1664,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
             .map_err(|e| format!("the description of a draw: {e}"))?;
         rays::install(base)?;
         super::rings::install(base);
+        through::install(base, fills as *const () as usize, locks as *const () as usize);
         on256::install(base)?;
         super::asked::install(base);
     }

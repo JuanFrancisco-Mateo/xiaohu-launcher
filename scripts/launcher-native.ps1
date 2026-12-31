@@ -1572,6 +1572,33 @@ function Get-NativeFullSize([int]$W, [int]$H) {
         Whole = $part -eq 1.0 -and $best.X -eq $W -and $best.Y -eq $H
     }
 }
+# The picture Native makes of a mode's size on a screen of another shape than 16:9, where the player has chosen no size by name (settings\shape.rs,
+# `filling`): as many lines and wider, or as wide and with more. $Small: a card that gets 2560x1080 at the most.
+function Get-NativeFilledSize([string]$Size, [int]$W, [int]$H, [bool]$Small = $false) {
+    if ($W -le 0 -or $H -le 0 -or $Size -notmatch '^(\d+)x(\d+)$') { return $Size }
+    $sw = [int64]$Matches[1]; $sh = [int64]$Matches[2]
+    $alike = { param([int64]$X, [int64]$Y) [Math]::Max($X * $H, $Y * $W) * 100 -le [Math]::Min($X * $H, $Y * $W) * 103 }
+    if (& $alike $sw $sh) { return $Size }
+    $wider = $W * $sh -gt $sw * $H
+    $best = $Size; $most = [int64]0
+    foreach ($of in $NativeSizes) {
+        $x, $y = @($of -split 'x' | ForEach-Object { [int64]$_ })
+        if ($x -gt $W -or $y -gt $H -or -not (& $alike $x $y)) { continue }
+        if (($wider -and $y -gt $sh) -or (-not $wider -and $x -gt $sw) -or ($Small -and $x * $y -gt 2560 * 1080)) { continue }
+        if ($x * $y -gt $most) { $best = $of; $most = $x * $y }
+    }
+    return $best
+}
+# The words of a mode's card with the size it has on this screen: "Series X 3440x1440 (no frame gen)" where 16:9 has 1440p. In any language.
+function Get-NativeModeWords([string]$Text, [int]$W, [int]$H, [bool]$Small = $false) {
+    foreach ($of in @('2560x1440', '1440p'), @('1920x1080', '1080p')) {
+        # (A small card has 1080 lines in every mode, and the page says so below: nothing is promised here.)
+        if ($Small -and $of[0] -eq '2560x1440') { continue }
+        $fills = Get-NativeFilledSize $of[0] $W $H $Small
+        if ($fills -cne $of[0]) { foreach ($word in $of) { $Text = $Text.Replace($word, $fills) } }
+    }
+    return $Text
+}
 # What Native is told for it. $Full: Get-NativeFullSize's; $null leaves the size as it is. (Without an upscaler the engine draws two thirds of each
 # side by itself, so all of it is said by name; it smooths the edges itself then. DLAA is DLSS that enlarges nothing.)
 function Get-NativeFullRows($Full, [string]$Kind) {
@@ -2655,13 +2682,13 @@ function Get-NativeSetup([string]$Exe, $Place, [hashtable]$FreeMB = $null, [stri
     return $o
 }
 
-# Whether the game program and shader pack are ready and only compiled pipelines are missing (so the player may choose to start all the same).
-function Test-NativeCanSkipPrepare([string]$Exe, $Place) {
+# Whether the game program and shader pack are ready and only compiled pipelines are missing (or setup is already compiling pipelines, e.g. after toggling an F1 shader row or updating without prepared.seen), so the player may choose to start all the same.
+function Test-NativeCanSkipPrepare([string]$Exe, $Place, [hashtable]$State = $null) {
     if (-not $Exe -or -not $Place -or $Place.Trouble) { return $false }
     $made = Join-Path (Split-Path $Exe -Parent) 'native'
     if (-not [IO.File]::Exists((ConvertTo-LongPath (Join-Path $made $NativeGameProgram)))) { return $false }
     $s = Get-NativeSetup $Exe $Place
-    return [bool]($s.Pack -and -not $s.Pipelines)
+    return [bool]($s.Pack -and (-not $s.Pipelines -or ($State -and "$($State.Label)" -match 'build|pipeline')))
 }
 
 # A line of `setup`: Kind step (Step, Of, Label, Done, Total), done, failed (Why), note (Key: what to say), or $null for any other.

@@ -84,6 +84,11 @@ pub(crate) fn begins() {
         use xiaohu_native_core::i18n::text;
         crate::panels::notice(text("look.start.second_queue.label"), text("look.start.second_queue.left_out"));
     }
+    if crate::engine::threads_async::is_left_out(crate::engine::threads_async::LIGHT_HALVES) {
+        use xiaohu_native_core::i18n::text;
+        // (The same words: they name no row.)
+        crate::panels::notice(text("look.start.light_halves.label"), text("look.start.second_queue.left_out"));
+    }
     if let Some((head, text)) = small_card(&crate::settings::held(), crate::render::card_memory(), crate::settings::output()) {
         crate::panels::notice(head, text);
     }

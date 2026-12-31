@@ -7,6 +7,7 @@
 //! there without a barrier, on any queue (`barriers.rs` moves it out and home within a list).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
@@ -22,7 +23,9 @@ use windows::core::{HSTRING, Interface};
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
 use super::layouts::Near;
+use super::mirror_ahead::{self, MirrorAhead, MirrorKey};
 use super::resources::{self, Name, What};
+use super::slow::{self, On};
 use super::{sizes, stale};
 use super::space::{Space, Wants};
 use crate::d3d::err;
@@ -90,7 +93,7 @@ fn cleared(format: u32, casts: &[u32], flags: u32, said: [u32; 5]) -> Option<D3D
 }
 
 /// The title's description of a texture, read out of `D3D12_RESOURCE_DESC`'s words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Shape {
     pub(crate) dimension: u32,
     pub(crate) width: u64,
@@ -148,12 +151,14 @@ pub(crate) struct InPlace {
     said: AtomicBool,
 }
 
-/// Queues, for [`InPlace::owed`]. (The greater one is the one that is waited for longer.)
-const GRAPHICS: u8 = 1;
+/// Queues, for [`InPlace::owed`] (bitmask so a graphics copy never wipes a concurrent compute `left_out`).
+pub(super) const GRAPHICS: u8 = 1;
 pub(super) const COMPUTE: u8 = 2;
 /// So many copies of a texture are made before it counts whether anybody has asked where it lies. (Whoever has it made and drawn into, and looks after some
 /// frames, finds what he would without all this.)
 const UNASKED: u32 = 64;
+/// Textures of this many bytes or fewer (such as 1x1 exposure or counter targets) always go back: they cost next to nothing and avoid a stale first ask.
+const TINY_IN_PLACE: u64 = 4096;
 
 /// `XIAOHU_NATIVE_PC_ROWS_NET=<frames>` (2 to 600; off): what is left out because nobody has the address ([`ROWS_ASKED`]) is brought all the same once in so
 /// many frames. Should somebody have a way to the memory that nobody knows of, what he finds there is that old at the most, and not for ever.
@@ -193,13 +198,13 @@ impl InPlace {
 
     /// Whether what the card writes is to be there for the title's processor.
     pub(super) fn wanted(&self) -> bool {
-        self.copies.load(Relaxed) < UNASKED || !ROWS_ASKED.works() || self.name.somebody_has()
+        self.rows.bytes <= TINY_IN_PLACE || self.copies.load(Relaxed) < UNASKED || !ROWS_ASKED.works() || self.name.somebody_has()
     }
 
-    /// The rows are on their way to the title's memory.
-    pub(super) fn copied(&self) {
+    /// The rows are on their way to the title's memory on `queue`.
+    pub(super) fn copied(&self, queue: u8) {
         self.copies.fetch_add(1, Relaxed);
-        self.owed.store(0, SeqCst);
+        self.owed.fetch_and(!queue, SeqCst);
     }
 
     /// The card has memory of its own there: whether that may go soon, and the rows are to be brought there at a later frame's end.
@@ -241,6 +246,8 @@ pub(crate) struct Tex {
     /// The card's format, and those it may be viewed in besides.
     pub(crate) format: u32,
     pub(crate) casts: Vec<u32>,
+    /// True when `XIAOHU_NATIVE_PC_NARROW_CASTS=1` omitted cross-class castable formats (`UINT`, `SNORM`, `SINT`, `FLOAT`<->`UNORM`).
+    pub(crate) narrowed: bool,
     /// Its flags on the card.
     pub(crate) flags: u32,
     pub(crate) planes: u32,
@@ -295,6 +302,36 @@ pub(super) fn twins_wait() -> bool {
 const LATE_BY_ITSELF: bool = true;
 
 const LATE_TWINS: &str = "XIAOHU_NATIVE_LATE_TWINS";
+
+/// `XIAOHU_NATIVE_PC_NARROW_CASTS=1` (off by default, counts from the start): for `UNORM` and `FLOAT` render targets, omits `UINT`, `SNORM`,
+/// `SINT`, and cross-class (`FLOAT`<->`UNORM`) formats from `CreateCommittedResource3`'s `pCastableFormats`, keeping only sRGB/linear twins
+/// (`R8G8B8A8`, `B8G8R8A8`, `B8G8R8X8`) so hardware delta colour compression can stay enabled. If an omitted cast is ever requested at runtime,
+/// the texture is widened with full casts (or falls back safely without device removal) and logged once.
+pub(super) fn narrow_casts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    if tests::NARROW_CASTS.get() {
+        return true;
+    }
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_NARROW_CASTS");
+        if on {
+            tracing::info!("PC renderer: UNORM and FLOAT render targets omit integer and cross-class castable formats (XIAOHU_NATIVE_PC_NARROW_CASTS=1)");
+        }
+        on
+    })
+}
+
+/// Whether `format` is a `UNORM` (incl. `_SRGB`) or `FLOAT` colour format whose cross-class casts (`UINT`, `SNORM`, `SINT`, `FLOAT`<->`UNORM`)
+/// can be dropped to keep render-target compression enabled.
+fn is_unorm_or_float(format: u32) -> bool {
+    matches!(format, 2 | 6 | 10 | 11 | 16 | 24 | 26 | 28 | 29 | 34 | 35 | 41 | 49 | 54 | 56 | 61 | 87 | 88 | 91 | 93)
+}
+
+/// The linear/sRGB twin of `format`, if any.
+fn srgb_twin(format: u32) -> Option<u32> {
+    SRGB.iter().find_map(|&(srgb, plain)| if format == srgb { Some(plain) } else if format == plain { Some(srgb) } else { None })
+}
 
 /// `XIAOHU_NATIVE_FREE_OLD_TARGETS=0`: what nobody writes any more only counts least, and keeps its memory.
 fn frees_the_old() -> bool {
@@ -483,7 +520,7 @@ impl Tex {
     }
 
     /// All of the card's memory it has.
-    fn all_bytes(&self) -> u64 {
+    pub(super) fn all_bytes(&self) -> u64 {
         self.bytes + self.beside.load(Relaxed)
     }
 
@@ -544,6 +581,24 @@ impl Tex {
         }
         // A typeless texture shows as any of its family.
         (typeless(self.format) && family(f) == self.format && f != self.format).then_some(f)
+    }
+
+    /// Whether `asked` failed only because `XIAOHU_NATIVE_PC_NARROW_CASTS=1` omitted an in-family cast format that full casts would allow.
+    pub(crate) fn missing_cast(&self, asked: u32, unordered: bool) -> bool {
+        if !self.narrowed || self.depth() || typeless(self.format) {
+            return false;
+        }
+        let mut f = pc_format(asked);
+        if f == 0 {
+            f = self.format;
+        }
+        if unordered && let Some(&(_, plain)) = SRGB.iter().find(|&&(s, _)| s == f) {
+            f = plain;
+        }
+        if f == self.format || self.casts.contains(&f) || STAND_INS.iter().any(|&(of, by)| of == f && by == self.format) {
+            return false;
+        }
+        members(self.format).any(|m| m == f)
     }
 
     /// Whether a view of this dimension can be of it (`D3D12_SRV_DIMENSION`; those for shaders' writes and for targets have the same numbers). One
@@ -822,6 +877,13 @@ pub(crate) struct Textures {
     watched: Mutex<HashMap<usize, (u32, u32)>>,
     /// Some may lie beside the card ([`Self::moves`]).
     lies_beside: AtomicBool,
+    /// Committed mirror targets remembered across runs and pre-created when `XIAOHU_NATIVE_PC_MIRROR_TARGETS_AHEAD=1`.
+    mirror_ahead: Option<Arc<MirrorAhead>>,
+    /// Objects and shapes that requested an omitted cast under `XIAOHU_NATIVE_PC_NARROW_CASTS=1` and must be created with full casts.
+    wide_objects: Mutex<HashSet<usize>>,
+    wide_shapes: Mutex<HashSet<Shape>>,
+    /// `(resource_format, view_format)` pairs already logged when narrowing fell back to full casts.
+    widened_logged: Mutex<HashSet<(u32, u32)>>,
 }
 
 #[derive(Default)]
@@ -864,6 +926,8 @@ pub(crate) struct Counts {
     /// Objects that took another's texture ([`Textures::share`]), and the bytes freed.
     pub(crate) shares: AtomicU64,
     pub(crate) share_bytes: AtomicU64,
+    /// Textures widened from narrow casts to full casts at runtime (`XIAOHU_NATIVE_PC_NARROW_CASTS=1`).
+    pub(crate) widened: AtomicU64,
 }
 
 impl Textures {
@@ -902,7 +966,95 @@ impl Textures {
             went_dead: Mutex::default(),
             watched: Mutex::default(),
             lies_beside: AtomicBool::new(false),
+            mirror_ahead: None,
+            wide_objects: Mutex::default(),
+            wide_shapes: Mutex::default(),
+            widened_logged: Mutex::default(),
         })
+    }
+
+    /// Enables committed mirror-target pre-creation backed by `path` (`XIAOHU_NATIVE_PC_MIRROR_TARGETS_AHEAD=1`).
+    pub(super) fn with_mirror_ahead(mut self, path: PathBuf) -> Self {
+        self.mirror_ahead = Some(Arc::new(MirrorAhead::open(path)));
+        self
+    }
+
+    /// Whether saved mirror target specs are waiting to be pre-created once the world is drawn.
+    pub(super) fn wants_mirror_ahead(&self) -> bool {
+        self.mirror_ahead.as_ref().is_some_and(|ahead| ahead.has_wanted())
+    }
+
+    /// Background worker (`pc-mirror-ahead`): waits until the world has settled, verifies which saved mirror target specs
+    /// match unborn engine objects, and creates committed resources one by one while the card has comfortable headroom.
+    pub(super) fn work_mirror_ahead(&self) {
+        let Some(ahead) = &self.mirror_ahead else { return };
+        let began = Instant::now();
+        while !super::frames::world_drawn() && !ahead.stop_now() && began.elapsed() < std::time::Duration::from_secs(1800) {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        if ahead.stop_now() || !super::frames::world_drawn() {
+            return;
+        }
+        let target_frame = self.frame.load(Relaxed).saturating_add(mirror_ahead::SETTLE_FRAMES);
+        while self.frame.load(Relaxed) < target_frame && !ahead.stop_now() && began.elapsed() < std::time::Duration::from_secs(1800) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if ahead.stop_now() {
+            return;
+        }
+        let born: HashSet<usize> = self.by_object.read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        let plan = ahead.plan(|object| born.contains(&object));
+        if plan.is_empty() {
+            tracing::info!("PC renderer: mirror ahead: no saved target matches an unborn engine target (resolution or preset changed)");
+            return;
+        }
+        let started = Instant::now();
+        let (mut made, mut bytes) = (0usize, 0u64);
+        for (key, with_twins) in plan {
+            if ahead.stop_now() || bytes >= mirror_ahead::MAX_BYTES {
+                break;
+            }
+            if !mirror_ahead::has_room_to_make() {
+                tracing::info!(
+                    "PC renderer: mirror ahead stopped after {made} targets ({} MiB): card memory headroom below {} MiB",
+                    bytes >> 20,
+                    mirror_ahead::MAKE_ROOM >> 20
+                );
+                break;
+            }
+            match self.make_one_mirror_ahead(key, with_twins) {
+                Ok(tex) => {
+                    let its = tex.all_bytes();
+                    if !ahead.push(key, tex) {
+                        break;
+                    }
+                    made += 1;
+                    bytes = bytes.saturating_add(its);
+                }
+                Err(why) => {
+                    tracing::warn!("PC renderer: mirror ahead stopped on {:?}: {why}", key.shape);
+                    break;
+                }
+            }
+            std::thread::sleep(mirror_ahead::PACE);
+        }
+        if made > 0 {
+            tracing::info!(
+                "PC renderer: made {made} committed mirror targets ahead ({} MiB) in {:.1} s ({})",
+                bytes >> 20,
+                started.elapsed().as_secs_f64(),
+                mirror_ahead::SWITCH
+            );
+        }
+    }
+
+    fn make_one_mirror_ahead(&self, key: MirrorKey, with_twins: bool) -> Result<Tex, String> {
+        let tex = self.make_for(key.shape, key.clear)?;
+        if with_twins && tex.lacks_twins() {
+            self.put_twins(&tex)?;
+            tex.twins_shown.store(true, Relaxed);
+        }
+        Ok(tex)
     }
 
     /// Who is told the object of each texture that is made, on the thread that needed it. (Once.)
@@ -925,8 +1077,8 @@ impl Textures {
         let _ = self.room.set(make);
     }
 
-    /// The card's description of a title texture: format, castable formats, flags.
-    fn plan(&self, t: &Shape) -> (u32, Vec<u32>, u32) {
+    /// The card's description of a title texture: format, castable formats, flags, and whether casts were narrowed.
+    fn plan(&self, t: &Shape, narrow: bool) -> (u32, Vec<u32>, u32, bool) {
         let mut flags = t.flags;
         let mut format = pc_format(t.format);
         if flags & DEPTH != 0 {
@@ -935,7 +1087,7 @@ impl Textures {
             if let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(typed, _)| typed == format) {
                 format = typeless;
             }
-            return (format, Vec::new(), flags);
+            return (format, Vec::new(), flags, false);
         }
         if flags & (TARGET | UNORDERED) != 0
             && let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format)
@@ -947,11 +1099,117 @@ impl Textures {
         if flags & UNORDERED != 0 && let Some(&(_, plain)) = SRGB.iter().find(|&&(s, _)| s == format) {
             format = plain;
         }
-        let mut casts: Vec<u32> = if typeless(format) { Vec::new() } else { members(format).filter(|&m| m != format).collect() };
+        let mut full: Vec<u32> = if typeless(format) { Vec::new() } else { members(format).filter(|&m| m != format).collect() };
         if flags & UNORDERED != 0 {
-            casts.extend(CASTS.iter().filter(|c| c.0 == format).map(|c| c.1));
+            full.extend(CASTS.iter().filter(|c| c.0 == format).map(|c| c.1));
         }
-        (format, casts, flags)
+        if narrow && flags & TARGET != 0 && !typeless(format) && is_unorm_or_float(format) {
+            let slim: Vec<u32> = srgb_twin(format).into_iter().collect();
+            let narrowed = slim.len() < full.len();
+            return (format, slim, flags, narrowed);
+        }
+        (format, full, flags, false)
+    }
+
+    /// Whether `object`/`shape` should be created with narrowed casts when `XIAOHU_NATIVE_PC_NARROW_CASTS=1`.
+    fn wants_narrow(&self, object: Option<usize>, shape: &Shape) -> bool {
+        if !narrow_casts() {
+            return false;
+        }
+        if let Some(o) = object
+            && self.wide_objects.lock().unwrap_or_else(|e| e.into_inner()).contains(&o)
+        {
+            return false;
+        }
+        !self.wide_shapes.lock().unwrap_or_else(|e| e.into_inner()).contains(shape)
+    }
+
+    /// Notes that an unborn texture at `object` will be viewed as `asked`, so if that cast would be omitted by `XIAOHU_NATIVE_PC_NARROW_CASTS=1`
+    /// it is created with full casts on first birth.
+    pub(crate) fn note_cast(&self, object: usize, words: &[u32; 14], asked: u32, unordered: bool) {
+        if !narrow_casts() || asked == 0 {
+            return;
+        }
+        let shape = Shape::of(words);
+        let (format, casts, _, narrowed) = self.plan(&shape, true);
+        if !narrowed {
+            return;
+        }
+        let mut f = pc_format(asked);
+        if unordered && let Some(&(_, plain)) = SRGB.iter().find(|&&(s, _)| s == f) {
+            f = plain;
+        }
+        if f != format && !casts.contains(&f) && !STAND_INS.iter().any(|&(of, by)| of == f && by == format) && members(format).any(|m| m == f) {
+            self.wide_objects.lock().unwrap_or_else(|e| e.into_inner()).insert(object);
+            if self.widened_logged.lock().unwrap_or_else(|e| e.into_inner()).insert((format, f)) {
+                tracing::info!(
+                    "PC renderer: narrow casts kept full casts on format {format} for unborn view format {f} ({}x{}, XIAOHU_NATIVE_PC_NARROW_CASTS=1)",
+                    shape.width,
+                    shape.height
+                );
+            }
+        }
+    }
+
+    /// Remakes a narrowed texture at `object` anew with full castable formats when an omitted cast `asked` is requested at runtime.
+    /// Logs once per `(format, asked)` pair and never removes the device: returns `None` on allocation failure so the caller falls back safely.
+    pub(crate) fn widen(&self, object: usize, old: &Arc<Tex>, asked: u32) -> Option<Arc<Tex>> {
+        self.wide_objects.lock().unwrap_or_else(|e| e.into_inner()).insert(object);
+        self.wide_shapes.lock().unwrap_or_else(|e| e.into_inner()).insert(old.title);
+        let f = pc_format(asked);
+        if self.widened_logged.lock().unwrap_or_else(|e| e.into_inner()).insert((old.format, f)) {
+            tracing::warn!(
+                "PC renderer: narrow casts widened format {} for view format {f} on {}x{} (XIAOHU_NATIVE_PC_NARROW_CASTS=1)",
+                old.format,
+                old.title.width,
+                old.title.height
+            );
+        }
+        if let Some(now) = self.get(object)
+            && !now.narrowed
+            && now.fits(&old.title)
+        {
+            return Some(now);
+        }
+        let clear = resources::cleared_to(object).filter(|_| CLEAR_VALUES.on());
+        let mut made = match self.make_there_with_casts(old.title, clear, old.lies_beside, false) {
+            Ok(t) => t,
+            Err(why) => {
+                self.could_not(why);
+                return None;
+            }
+        };
+        made.laid = old.laid;
+        let new = Arc::new(made);
+        let chosen = {
+            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+            match all.get(&object) {
+                Some(cur) if cur.id == old.id => {
+                    let prev = all.insert(object, new.clone());
+                    let retire_prev = prev.filter(|p| !Self::is_anothers(&all, p));
+                    Ok((new.clone(), retire_prev))
+                }
+                Some(cur) if !cur.narrowed && cur.fits(&old.title) => Err(cur.clone()),
+                _ => {
+                    let prev = all.insert(object, new.clone());
+                    let retire_prev = prev.filter(|p| !Self::is_anothers(&all, p));
+                    Ok((new.clone(), retire_prev))
+                }
+            }
+        };
+        match chosen {
+            Ok((tex, prev)) => {
+                self.counts.widened.fetch_add(1, Relaxed);
+                if let Some(prev) = prev {
+                    self.retire(prev);
+                }
+                Some(tex)
+            }
+            Err(winner) => {
+                self.retire(new);
+                Some(winner)
+            }
+        }
     }
 
     /// Makes a texture for a description, with all it may ever have.
@@ -984,6 +1242,13 @@ impl Textures {
 
     /// Makes them, all or nothing, for nobody yet. (With no memory left whoever asks waits for some, up to half a second: he must hold no lock.)
     fn make_twins(&self, t: &Tex) -> Result<Twins, String> {
+        let began = Instant::now();
+        let out = self.make_twins_inner(t);
+        slow::spent(On::Targets, began.elapsed());
+        out
+    }
+
+    fn make_twins_inner(&self, t: &Tex) -> Result<Twins, String> {
         let (mut twins, mut all) = ([None, None], 0);
         for (plane, twin) in twins.iter_mut().enumerate().take(t.planes as usize) {
             let desc = D3D12_RESOURCE_DESC1 {
@@ -1066,6 +1331,11 @@ impl Textures {
         };
         // (Freed outside the lock.)
         drop(spare);
+        if let Some(ahead) = &self.mirror_ahead
+            && t.twins()[0].is_some()
+        {
+            ahead.record_twin(object, self.frame.load(Relaxed));
+        }
     }
 
     /// One could not be made: the first few are told.
@@ -1080,12 +1350,19 @@ impl Textures {
 
     /// The same without what shaders write in its place ([`Tex::lacks_twins`]), for one the engine clears to `clear` ([`resources::cleared_to`]).
     fn make_for(&self, title: Shape, clear: Option<[u32; 5]>) -> Result<Tex, String> {
-        self.make_there(title, clear, false)
+        self.make_there_with_casts(title, clear, false, self.wants_narrow(None, &title))
     }
 
-    /// The same in the card's memory, or `beside` it in the PC's own.
-    fn make_there(&self, title: Shape, clear: Option<[u32; 5]>, beside: bool) -> Result<Tex, String> {
-        let (format, mut casts, flags) = self.plan(&title);
+    /// The same in the card's memory, or `beside` it in the PC's own, with explicit cast narrowing choice.
+    fn make_there_with_casts(&self, title: Shape, clear: Option<[u32; 5]>, beside: bool, narrow: bool) -> Result<Tex, String> {
+        let began = Instant::now();
+        let out = self.make_there_inner(title, clear, beside, narrow);
+        slow::spent(On::Targets, began.elapsed());
+        out
+    }
+
+    fn make_there_inner(&self, title: Shape, clear: Option<[u32; 5]>, beside: bool, narrow: bool) -> Result<Tex, String> {
+        let (format, mut casts, flags, mut narrowed) = self.plan(&title, narrow);
         let near = self.cards.near.of(flags);
         let home = near.home();
         let desc = |format: u32, flags: u32| D3D12_RESOURCE_DESC1 {
@@ -1134,6 +1411,7 @@ impl Textures {
         if !matches!(made, Ok(Some(_))) && !casts.is_empty() {
             // Typeless shows as all of its family; only what other families read is lost.
             casts.clear();
+            narrowed = false;
             used = family(format);
             made = create(used, flags, &[]);
         }
@@ -1168,6 +1446,7 @@ impl Textures {
             title: Shape { mips, ..title },
             format: used,
             casts,
+            narrowed,
             flags,
             planes,
             near,
@@ -1212,7 +1491,7 @@ impl Textures {
     /// One like `t` for its place, beside the card if that lies on it, and on the card if not. (Nothing is in it yet.)
     pub(super) fn elsewhere(&self, t: &Tex) -> Result<Arc<Tex>, String> {
         let beside = !t.lies_beside;
-        let new = self.make_there(t.title, None, beside)?;
+        let new = self.make_there_with_casts(t.title, None, beside, t.narrowed)?;
         if t.twins().iter().any(Option::is_some) {
             self.put_twins(&new)?;
             new.twins_shown.store(true, Relaxed);
@@ -1301,27 +1580,61 @@ impl Textures {
         let dead = dead_may_go();
         let began = dead.then(Instant::now);
         let clear = resources::cleared_to(object).filter(|_| CLEAR_VALUES.on());
+        let narrow = self.wants_narrow(Some(object), &shape);
+        let mirror = self.mirror_ahead.as_ref().filter(|_| shape.drawn() && crate::engine::order::is_mirror() && (!narrow_casts() || narrow));
+        let key = MirrorKey { shape, clear };
         let whole = |t: Tex| if twins_wait() { Ok(t) } else { self.put_twins(&t).map(|()| t) };
-        match self.make_for(shape, clear).and_then(whole) {
-            Ok(mut t) => {
+        let made = match mirror.and_then(|ahead| ahead.take(key)) {
+            Some(t) => {
+                t.used.again();
+                whole(t).map(|t| (t, true))
+            }
+            None => self.make_there_with_casts(shape, clear, false, narrow).and_then(whole).map(|t| (t, false)),
+        };
+        match made {
+            Ok((mut t, shelved)) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
                 let t = Arc::new(t);
                 #[cfg(test)]
                 tests::MEANWHILE.take().into_iter().for_each(|f| f());
-                let before = {
+                let raced = {
                     // (Not while dead ones leave: see there.)
                     let _leaving = dead.then(|| self.leaving.lock().unwrap_or_else(|e| e.into_inner()));
                     let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(first) = there(&all) {
-                        // (Nobody has seen this one.)
-                        self.counts.given_up.fetch_add(t.all_bytes(), Relaxed);
+                        Err(first)
+                    } else {
+                        // (What another object still aliases does not retire yet.)
+                        Ok(all.insert(object, t.clone()).filter(|t| !Self::is_anothers(&all, t)))
+                    }
+                };
+                let before = match raced {
+                    Err(first) => {
+                        let bytes = t.all_bytes();
+                        let returned = shelved
+                            && mirror.is_some_and(|ahead| match Arc::try_unwrap(t) {
+                                Ok(mut unused) => {
+                                    (unused.laid, unused.in_place) = (0, None);
+                                    ahead.put_back(key, unused);
+                                    true
+                                }
+                                Err(_) => false,
+                            });
+                        if !returned {
+                            // (Nobody has seen this one.)
+                            self.counts.given_up.fetch_add(bytes, Relaxed);
+                        }
                         return Some(first);
                     }
-                    // (What another object still aliases does not retire yet.)
-                    all.insert(object, t.clone()).filter(|t| !Self::is_anothers(&all, t))
+                    Ok(before) => before,
                 };
                 self.counts.made.fetch_add(1, Relaxed);
                 self.counts.in_place.fetch_add(t.in_place.is_some().into(), Relaxed);
+                if let Some(ahead) = mirror
+                    && t.in_place.is_none()
+                {
+                    ahead.record_of(object, key, t.twins()[0].is_some(), self.frame.load(Relaxed));
+                }
                 if let Some(began) = began
                     && self.went_dead.lock().unwrap_or_else(|e| e.into_inner()).remove(&object)
                 {
@@ -1355,6 +1668,18 @@ impl Textures {
         if address != 0 {
             self.targets.write().unwrap_or_else(|e| e.into_inner()).insert(address, object);
         }
+        if let Some(ahead) = &self.mirror_ahead {
+            let least = if cfg!(test) { 1 << 20 } else { 0x1_0000 };
+            if object >= least
+                && let Some(What::Texture { desc, .. }) = resources::what(object)
+            {
+                let shape = Shape::of(&desc);
+                if shape.drawn() {
+                    let clear = resources::cleared_to(object).filter(|_| CLEAR_VALUES.on());
+                    ahead.note_described(object, MirrorKey { shape, clear });
+                }
+            }
+        }
     }
     /// The last one it made there, for a view that names it by the address.
     pub(crate) fn target_at(&self, address: u64) -> Option<usize> {
@@ -1374,8 +1699,14 @@ impl Textures {
                 }
             }
         }
+        if let Some(ahead) = &self.mirror_ahead {
+            ahead.forgot_described(object);
+        }
         if dead_may_go() {
             self.went_dead.lock().unwrap_or_else(|e| e.into_inner()).remove(&object);
+        }
+        if narrow_casts() {
+            self.wide_objects.lock().unwrap_or_else(|e| e.into_inner()).remove(&object);
         }
         if let Some(id) = self.get(object).map(|t| t.id) {
             self.released(object, id);
@@ -1464,8 +1795,8 @@ impl Textures {
             return;
         }
         // (If somebody asks at this moment, either he finds this or it is found below that he did.)
-        // (Of both queues the compute queue's counts: its copy has to wait longer.)
-        p.owed.fetch_max(queue, SeqCst);
+        // (Bitmask of both queues: a compute queue's copy has to wait longer and must not be cleared by a graphics copy.)
+        p.owed.fetch_or(queue, SeqCst);
         if p.name.somebody_has() {
             return self.owed(t, p);
         }
@@ -1535,11 +1866,12 @@ impl Textures {
     }
 
     fn owed(&self, t: &Arc<Tex>, p: &InPlace) {
-        match p.owed.swap(0, SeqCst) {
-            0 => {}
+        let owed = p.owed.swap(0, SeqCst);
+        if owed & COMPUTE != 0 {
             // (A list of that queue may still write it at the frame's end, and the copy is on the other one: it waits for the end behind that.)
-            COMPUTE => self.late.lock().unwrap_or_else(|e| e.into_inner()).push((t.clone(), false, p.copies.load(Relaxed))),
-            _ => self.wrote(vec![t.clone()]),
+            self.late.lock().unwrap_or_else(|e| e.into_inner()).push((t.clone(), false, p.copies.load(Relaxed)));
+        } else if owed & GRAPHICS != 0 {
+            self.wrote(vec![t.clone()]);
         }
     }
 
@@ -1642,6 +1974,9 @@ impl Textures {
         let (count, bytes) = (went.len(), went.iter().map(|t| t.all_bytes()).sum::<u64>());
         // (Released outside the lock.)
         drop(went);
+        if let Some(ahead) = &self.mirror_ahead {
+            ahead.drop_shelf("pictures anew");
+        }
         tracing::info!(
             "PC renderer: pictures anew: {count} given up went before others are made, {} MiB (and {} are held), after {after:.1} + {:.1} ms",
             bytes >> 20,
@@ -1723,6 +2058,9 @@ impl Textures {
         self.tell_of_many(done.iter().map(|g| g.bytes).sum());
         // (Freed outside the lock.)
         let_go(done);
+        if let Some(ahead) = &self.mirror_ahead {
+            ahead.frame(now);
+        }
         if let Some(now) = stale::frame() {
             self.put_behind(now);
         }
@@ -2083,6 +2421,10 @@ impl Textures {
         format!("; what shaders write beside depth textures: {have} have it with {} MiB, {wait} do without, {} times there was no memory for it", bytes >> 20, self.counts.twins_refused.load(Relaxed))
     }
 
+    fn mirror_ahead_line(&self) -> String {
+        self.mirror_ahead.as_ref().map_or_else(String::new, |ahead| ahead.line())
+    }
+
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let (there, bytes) = self.each().iter().fold((0, 0), |(n, all), t| (n + 1, all + t.all_bytes()));
@@ -2107,7 +2449,7 @@ impl Textures {
             c.rows_later.load(Relaxed),
             c.rows_left.load(Relaxed),
             c.left_bytes.load(Relaxed) >> 20,
-            self.old_ones() + &self.twins_line() + &self.dead_line() + &went() + &self.pool_line() + &shared
+            self.old_ones() + &self.twins_line() + &self.dead_line() + &went() + &self.pool_line() + &self.mirror_ahead_line() + &shared
         )
     }
 }
@@ -2142,6 +2484,8 @@ mod tests {
     thread_local! {
         /// What another thread does while a texture is made and not known yet ([`Textures::of`]).
         pub(super) static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        /// Forces [`narrow_casts`] on for this thread.
+        pub(super) static NARROW_CASTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn words(dimension: u32, width: u32, height: u32, depth: u32, mips: u32, format: u32, samples: u32, flags: u32) -> [u32; 14] {
@@ -2152,6 +2496,32 @@ mod tests {
     fn only_a_number_of_frames_has_rows_come_round() {
         assert_eq!([Some("8"), Some(" 2 "), Some("600")].map(net_of), [8, 2, 600]);
         assert_eq!([None, Some(""), Some("0"), Some("1"), Some("601"), Some("-4"), Some("on")].map(net_of), [0; 7]);
+    }
+
+    /// Tiny targets (such as 1x1 exposure/counter targets) always copy even without an address ask, and a graphics copy does not wipe a compute queue's owed bit.
+    #[test]
+    fn tiny_in_place_is_always_wanted_and_graphics_copy_keeps_compute_owed() {
+        let mut of = words(3, 1, 1, 1, 1, 42, 1, UNORDERED);
+        of[11] = 0x100;
+        let object = resources::tests::plain(of, 0x4000);
+        resources::nobody_has(object);
+        let mk = |bytes: u64| InPlace {
+            rows: Rows { address: 0x4000, bytes, footprint: D3D12_SUBRESOURCE_FOOTPRINT::default() },
+            name: Name::of(object),
+            copies: AtomicU32::new(UNASKED),
+            owed: AtomicU8::new(0),
+            stage: AtomicU8::new(InPlace::NOT_YET),
+            waited: AtomicU8::new(0),
+            said: AtomicBool::new(false),
+        };
+        assert!(mk(256).wanted() && mk(TINY_IN_PLACE).wanted(), "tiny targets stay copied");
+        let big = mk(TINY_IN_PLACE + 256);
+        assert!(!big.wanted(), "large unasked targets stay on the card");
+        big.owed.fetch_or(GRAPHICS | COMPUTE, SeqCst);
+        big.copied(GRAPHICS);
+        assert_eq!(big.owed.load(SeqCst), COMPUTE, "graphics copy must not wipe compute owed bit");
+        big.copied(COMPUTE);
+        assert_eq!(big.owed.load(SeqCst), 0);
     }
 
     /// What nobody has the address of is left out after its first copies; with a net it comes once in so many frames, also when it is written no more.
@@ -2172,7 +2542,7 @@ mod tests {
                 }
                 textures.choose_with(every);
                 let brought = textures.written().len();
-                (0..brought).for_each(|_| p.copied());
+                (0..brought).for_each(|_| p.copied(GRAPHICS));
                 textures.frame();
                 brought
             };
@@ -2180,7 +2550,7 @@ mod tests {
             assert_eq!((0..3).map(|_| ends(true)).sum::<usize>(), 3);
             resources::nobody_has(object);
             while p.copies.load(Relaxed) < UNASKED {
-                p.copied();
+                p.copied(GRAPHICS);
             }
             assert_eq!((0..40).map(|_| ends(true)).sum::<usize>(), copies, "once in {every} frames");
             assert_eq!(textures.counts.rows_left.load(Relaxed), (40 - copies) as u64, "brought frames are not left out");
@@ -2643,5 +3013,163 @@ mod tests {
         let depths = [4, 5].map(|o| all.of(o, &words(3, 512, 512, 1, 1, 20, 1, DEPTH)).unwrap().id);
         assert!(!all.share(4, 5) && depths[0] != depths[1]);
         assert!(all.line().contains("1 shown in turn share one texture"), "{}", all.line());
+    }
+
+    #[test]
+    fn making_targets_records_slow_on_targets() {
+        let Some(gpu) = Gpu::get() else { return };
+        let before = slow::sums()[On::Targets as usize];
+        let all = Textures::new(&gpu.device).expect("textures");
+        let rt = words(3, 128, 128, 1, 1, 28, 1, TARGET);
+        let depth = words(3, 128, 128, 1, 1, 53, 1, DEPTH | UNORDERED);
+        assert!(all.of(0x1000, &rt).is_some());
+        let d = all.of(0x2000, &depth).expect("a depth target");
+        all.twin(0x2000, &d);
+        assert!(slow::sums()[On::Targets as usize] > before, "making targets is timed");
+    }
+
+    #[test]
+    fn committed_mirror_targets_are_remembered_pre_made_claimed_and_dropped_safely() {
+        let Some(gpu) = Gpu::get() else { return };
+        let dir = std::env::temp_dir().join(format!("xiaohu-mirror-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(mirror_ahead::FILE);
+        let rt = words(3, 512, 256, 1, 1, 28, 1, TARGET | UNORDERED);
+        let ds = words(3, 512, 256, 1, 1, 53, 1, DEPTH | UNORDERED);
+
+        // Run 1: mirror pass creates an RT and a depth target + twin, then saves `mirror-targets.bin`.
+        let run1 = Textures::new(&gpu.device).expect("textures").with_mirror_ahead(path.clone());
+        assert!(!run1.wants_mirror_ahead());
+        crate::engine::order::set_test_mirror(true);
+        let r1 = run1.of(0x1000, &rt).expect("rt");
+        let d1 = run1.of(0x2000, &ds).expect("ds");
+        run1.twin(0x2000, &d1);
+        crate::engine::order::set_test_mirror(false);
+        assert!(r1.bytes > 0 && d1.twins()[0].is_some());
+        run1.mirror_ahead.as_ref().expect("ahead").save_now().expect("saved");
+
+        // Run 2: loads saved specs, matches unborn objects, pre-makes committed targets + twin on the shelf.
+        let run2 = Textures::new(&gpu.device).expect("textures").with_mirror_ahead(path.clone());
+        assert!(run2.wants_mirror_ahead());
+        let ahead2 = run2.mirror_ahead.as_ref().expect("ahead");
+        let o_rt = resources::tests::plain(rt, 0x1_0000);
+        let o_ds = resources::tests::plain(ds, 0x2_0000);
+        run2.made_at(0x1_0000, o_rt);
+        run2.made_at(0x2_0000, o_ds);
+        let plan = ahead2.plan(|o| run2.get(o).is_some());
+        assert_eq!(plan.len(), 2);
+        for (key, with_twins) in plan {
+            let tex = run2.make_one_mirror_ahead(key, with_twins).expect("pre-made");
+            assert!(ahead2.push(key, tex));
+        }
+        assert_eq!(ahead2.stats(), [2, 0, 2, 0]);
+
+        // Non-mirror draws do not steal from the mirror shelf.
+        let other = run2.of(0x3000, &rt).expect("other");
+        assert!(other.bytes > 0 && ahead2.stats() == [2, 0, 2, 0]);
+
+        // Mirror pass claims both pre-made targets without new CreateCommittedResource3 calls; twin is already present.
+        let drawn_before = run2.counts.drawn_into.load(Relaxed);
+        let twins_before = run2.counts.twins.load(Relaxed);
+        crate::engine::order::set_test_mirror(true);
+        let claimed_rt = run2.of(o_rt, &rt).expect("claimed rt");
+        let claimed_ds = run2.of(o_ds, &ds).expect("claimed ds");
+        run2.twin(o_ds, &claimed_ds);
+        crate::engine::order::set_test_mirror(false);
+        assert_eq!((run2.counts.drawn_into.load(Relaxed), run2.counts.twins.load(Relaxed)), (drawn_before, twins_before));
+        assert!(claimed_rt.bytes > 0 && claimed_ds.twins()[0].is_some());
+        assert_eq!(ahead2.stats(), [2, 2, 0, 0]);
+
+        // Unused pre-made targets drop immediately on pressure/reset with zero GPU wait.
+        let run3 = Textures::new(&gpu.device).expect("textures").with_mirror_ahead(path);
+        let ahead3 = run3.mirror_ahead.as_ref().expect("ahead");
+        let key_rt = MirrorKey { shape: Shape::of(&rt), clear: None };
+        let tex = run3.make_one_mirror_ahead(key_rt, false).expect("pre-made");
+        assert!(ahead3.push(key_rt, tex));
+        assert_eq!(ahead3.stats(), [1, 0, 1, 0]);
+        ahead3.drop_shelf("test pressure");
+        assert_eq!(ahead3.stats(), [1, 0, 0, 1]);
+        assert!(run3.line().contains("; mirror ahead: 1 made ("), "{}", run3.line());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn narrow_casts_helpers_classify_formats_and_twins() {
+        for f in [2, 6, 10, 11, 16, 24, 26, 28, 29, 34, 35, 41, 49, 54, 56, 61, 87, 88, 91, 93] {
+            assert!(is_unorm_or_float(f), "{f}");
+        }
+        // Integer, SNORM, typeless, and depth formats are never narrowed.
+        for f in [1, 3, 4, 12, 13, 14, 17, 19, 20, 25, 27, 30, 31, 32, 36, 37, 38, 39, 42, 43, 50, 51, 52, 53, 57, 62, 67] {
+            assert!(!is_unorm_or_float(f), "{f}");
+        }
+        assert_eq!([28, 29, 87, 91, 88, 93, 10, 34, 42].map(srgb_twin), [Some(29), Some(28), Some(91), Some(87), Some(93), Some(88), None, None, None]);
+    }
+
+    #[test]
+    fn narrow_casts_keeps_srgb_and_widens_cleanly_on_missing_cast() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        let prev = NARROW_CASTS.replace(true);
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                NARROW_CASTS.set(self.0);
+            }
+        }
+        let _reset = Reset(prev);
+
+        // 1. UNORM sRGB G-buffer target (engine 29, RT|UAV -> made as 28): keeps ONLY [29], drops UINT/SNORM/SINT.
+        let gbuf0 = words(3, 64, 64, 1, 1, 29, 1, TARGET | UNORDERED);
+        let t0 = all.of(0x9001, &gbuf0).expect("gbuf0");
+        assert_eq!((t0.format, t0.casts.as_slice(), t0.narrowed), (28, &[29][..], true));
+        assert_eq!(t0.view_format(29, false, 0), Some(29));
+        assert_eq!(t0.view_format(28, true, 0), Some(28));
+        assert_eq!(t0.view_format(30, false, 0), None);
+        assert!(t0.missing_cast(30, false));
+        assert!(!t0.missing_cast(29, false));
+
+        // 2. FLOAT motion-vector target (34, RT|UAV) & HDR target (10, RT|UAV): drops all cross-class casts -> [].
+        let mv = words(3, 64, 64, 1, 1, 34, 1, TARGET | UNORDERED);
+        let t_mv = all.of(0x9002, &mv).expect("mv");
+        assert_eq!((t_mv.format, t_mv.casts.as_slice(), t_mv.narrowed), (34, &[][..], true));
+        assert!(t_mv.missing_cast(36, false));
+        let hdr = words(3, 64, 64, 1, 1, 10, 1, TARGET | UNORDERED);
+        let t_hdr = all.of(0x9003, &hdr).expect("hdr");
+        assert_eq!((t_hdr.format, t_hdr.casts.as_slice(), t_hdr.narrowed), (10, &[][..], true));
+
+        // 3. UAV-only (no TARGET) and integer R32_UINT (42) targets are NOT narrowed.
+        let uav_only = words(3, 64, 64, 1, 1, 28, 1, UNORDERED);
+        let t_uav = all.of(0x9004, &uav_only).expect("uav_only");
+        assert!(!t_uav.narrowed && t_uav.casts.contains(&30));
+        let uint_rt = words(3, 64, 64, 1, 1, 42, 1, TARGET | UNORDERED);
+        let t_uint = all.of(0x9005, &uint_rt).expect("uint_rt");
+        assert!(!t_uint.narrowed && t_uint.casts.contains(&67));
+
+        // 4. Proactive note_cast on an unborn object creates it with full casts on first birth.
+        let unborn_w = words(3, 64, 64, 1, 1, 28, 1, TARGET | UNORDERED);
+        all.note_cast(0x9006, &unborn_w, 30, false);
+        let t_pre = all.of(0x9006, &unborn_w).expect("pre-widened");
+        assert!(!t_pre.narrowed && t_pre.casts.contains(&30));
+
+        // 5. Runtime widen on an already-born narrowed target remakes it with full casts and creates a valid D3D12 UINT view.
+        let widened = all.widen(0x9001, &t0, 30).expect("widened");
+        assert!(!widened.narrowed && widened.id != t0.id && widened.casts.contains(&30));
+        assert_eq!(all.counts.widened.load(Relaxed), 1);
+        assert!(Arc::ptr_eq(&all.get(0x9001).unwrap(), &widened));
+        let mut ask_uint = widened.whole(false);
+        ask_uint[0] = 30;
+        let (view_words, _) = widened.view(Some(&ask_uint), false).expect("UINT view after widen");
+        unsafe {
+            let h: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                ..Default::default()
+            }).unwrap();
+            gpu.device.CreateShaderResourceView(&widened.resource, Some(&as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&view_words)), h.GetCPUDescriptorHandleForHeapStart());
+            gpu.device.GetDeviceRemovedReason().expect("no removed device");
+        }
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
     }
 }

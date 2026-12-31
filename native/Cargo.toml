@@ -32,6 +32,7 @@ xiaohu-native-opus = { path = "crates/xiaohu-native-opus" }
 xiaohu-native-pack = { path = "crates/xiaohu-native-pack" }
 xiaohu-native-pc = { path = "crates/xiaohu-native-pc" }
 xiaohu-native-pe = { path = "crates/xiaohu-native-pe" }
+xiaohu-native-ray-gather = { path = "crates/xiaohu-native-ray-gather" }
 xiaohu-native-shader = { path = "crates/xiaohu-native-shader" }
 xiaohu-native-sound = { path = "crates/xiaohu-native-sound" }
 xiaohu-native-tracy = { path = "crates/xiaohu-native-tracy" }

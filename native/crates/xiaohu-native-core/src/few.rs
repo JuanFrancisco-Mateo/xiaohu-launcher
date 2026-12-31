@@ -8,9 +8,58 @@
 //!
 //! `XIAOHU_NATIVE_FEW_CORES_SET=1` ([`set`]): what changes nothing that is seen or heard and spares the processor work, together, to be measured as one
 //! and to come on by itself as one. Off until runs with twelve and with eight processors have shown it.
+//!
+//! What has been measured on twelve processors or fewer comes on by itself where this process may use twelve processors or fewer (slow ones counted) and does
+//! not run under Wine ([`twelve_or_fewer`], [`on_twelve_or_fewer`]): `=0` turns each off there, `=1` turns it on anywhere
+//! (but for `XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL`, whose `=1` counts with twelve processors or fewer alone, under Wine too).
+use std::ffi::{c_char, c_void};
 use std::sync::OnceLock;
 
 use super::processors;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *const c_void;
+}
+
+/// So many usable processors or fewer: what helps a full processor comes on by itself, unless on Wine.
+pub const TWELVE: usize = 12;
+
+/// Whether this process runs under Wine (`ntdll.dll` exports `wine_get_version`).
+pub fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr());
+            !ntdll.is_null() && !GetProcAddress(ntdll, c"wine_get_version".as_ptr()).is_null()
+        }
+    })
+}
+
+/// Whether `usable` processors (all of them, slow ones counted) are twelve or fewer, and not on Wine.
+pub const fn is_twelve_or_fewer(usable: usize, wine: bool) -> bool {
+    usable <= TWELVE && !wine
+}
+
+/// Whether this process may use twelve processors or fewer (slow ones counted) and does not run under Wine.
+pub fn twelve_or_fewer() -> bool {
+    is_twelve_or_fewer(processors::usable(), on_wine())
+}
+
+/// Whether a switch that comes on by itself on twelve usable processors or fewer (not on Wine) is on: an explicit word of its own goes first
+/// (`=0` turns it off there; `=1` turns it on anywhere).
+pub fn on_twelve_or_fewer(switch: &str) -> bool {
+    on_twelve_with(said(switch), processors::usable(), on_wine())
+}
+
+const fn on_twelve_with(own: Option<bool>, usable: usize, wine: bool) -> bool {
+    match own {
+        Some(on) => on,
+        None => is_twelve_or_fewer(usable, wine),
+    }
+}
 
 const ALL: &str = "XIAOHU_NATIVE_FEW_CORES";
 const SET: &str = "XIAOHU_NATIVE_FEW_CORES_SET";
@@ -188,5 +237,17 @@ mod tests {
             assert!(decided(class, None, Some(true), false) && decided(class, Some(true), Some(false), false));
             assert!(!decided(class, Some(false), Some(true), true) && !decided(class, None, Some(false), true));
         }
+    }
+
+    #[test]
+    fn twelve_or_fewer_usable_processors_not_on_wine() {
+        assert_eq!([1, 4, 6, 8, 12].map(|n| is_twelve_or_fewer(n, false)), [true; 5]);
+        // Six fast cores and eight slow ones have twenty usable processors: not among them.
+        assert_eq!([13, 14, 16, 20, 24].map(|n| is_twelve_or_fewer(n, false)), [false; 5]);
+        assert_eq!([4, 8, 12, 16].map(|n| is_twelve_or_fewer(n, true)), [false; 4]);
+        // Explicit `=0` turns it off on 12 or fewer; explicit `=1` turns it on anywhere, Wine included.
+        assert!(!on_twelve_with(Some(false), 12, false) && !on_twelve_with(Some(false), 4, false));
+        assert!(on_twelve_with(Some(true), 16, false) && on_twelve_with(Some(true), 20, false) && on_twelve_with(Some(true), 12, true));
+        assert!(on_twelve_with(None, 12, false) && !on_twelve_with(None, 20, false) && !on_twelve_with(None, 12, true));
     }
 }

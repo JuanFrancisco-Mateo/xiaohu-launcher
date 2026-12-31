@@ -137,7 +137,7 @@ more. A card with less than 10 GiB, and a number the player chose, stay as they 
 | `rain_range` | the ground's fog jumped in the rain |
 | `first_person`, `view_angle`, `crowds`, `effects` | what the player's settings ask for |
 | `weather`, `rain` | only when asked for |
-| `ray_scene`, `ray_ahead`, `bedside`, `one_shot`, `queue_turn`, `lock_loop`, `console_only` | less work for the processor (below) |
+| `ray_scene`, `ray_ahead`, `ray_gather`, `bedside`, `one_shot`, `queue_turn`, `lock_loop`, `console_only` | less work for the processor (below) |
 
 ### The game's own ends
 
@@ -180,12 +180,30 @@ None changes what happens while the game's code goes well.
 | `XIAOHU_NATIVE_TIMER_CARRY` | off | whole-millisecond timer steps drop each frame's fraction and run 4 to 6 % slow at 120 fps; what is left counts in the next step (`+0x22260F7`). On in Classic |
 | `XIAOHU_NATIVE_SHORT_STEPS` | off | nine movements (turning on foot, pace, water) never step by less than a 30th to a 120th of a second and run too fast above 60 fps; above 60 they keep the pace they have at 60 now, and up to 60 nothing changes (`+0x22268F2`, 18 reads). Off in Classic, too |
 | `XIAOHU_NATIVE_REAL_GAME_TIME` | off | a frame that is shorter than the limit's own length, as after a late one, moves the game on by the whole length, so the game runs somewhat fast; it goes by the real length now (`+0x222605A`, `+0x2226854`). On in Classic |
+| `XIAOHU_NATIVE_SCRIPT_TIME` | off | above 30 frames a second, scripts that count their own updates wait too short or go too fast: 38 places of 21 scripts keep the time they take at 30 (`+0x29ED097`, `+0x2994ACF`; "Scripts that count their updates" below). Not tried in play yet |
+| `XIAOHU_NATIVE_SCRIPT_TIME_WITHOUT` | nothing | words of the places that the one above leaves alone, with commas between them |
 
 **More than 60 real frames a second** (`XIAOHU_NATIVE_OVER_60=1`, off by itself): asks for `TIMER_CARRY`, `SHORT_STEPS`, `REAL_GAME_TIME` and `SCRIPT_RATE_REAL` at once, and where nobody
 chose a frame rate the limit by the screen goes up to 120 and not 60. A switch of its own (`0`, or another word of `XIAOHU_NATIVE_FRAME_RATE_BY_SCREEN`) goes first. Not above 120: the
 engine has two places for a frame's sound commands, and the mixer reads one no earlier than 16 ms later, so from about 125 on each frame waits for it. `XIAOHU_NATIVE_RATE_PROBE=1` (for a test) says in the
 log how fast the player turns on foot, how the game's time goes against the wall's, and how much too long a wait counted in frames takes (`rate_probe.rs`).
 
+**Scripts that count their updates** (`XIAOHU_NATIVE_SCRIPT_TIME=1`, off by itself; `engine/mends/script_time.rs`). The game runs each script once a frame, and its scripts were made
+at 30 a second. 38 places are known, by EngineHook, that count updates or move something by a fixed bit with each. With this they take as long at any rate as at 30. Up to 33 frames
+a second (31.5 on the way down) every number is the script's own.
+
+- Nothing in the game's files is changed. When the game has unpacked a script, its number, its length, a sum over the whole function and the instructions are compared; a script of a
+  mod, or of another version, is left alone and the log says so.
+- Ten places are waits (`cf48-wait` 10 updates, `ab00-wait` 100, `4dfb-wait` 50, `c7f6-wait` 500, `17ca-wait-a` and `-b` 180, `ee31-wait` 50, `6c65-wait` 10, `359b-wait-a` 15,
+  `359b-wait-b` 21 and 30), at 60 frames a second half as long as meant. The others go a fixed step or a share of the way with each update (`9742-step`, `0fd9-step-a` and `-b`,
+  `d8ea-step`, `fedf-step`, `cf48-fade`, `73e0-ease-a` to `-c`, `7937-ease-a` to `-c`, `e991-ease-a` to `-d`, `b4a1-ease-a` to `-c`, `fedf-ease`, `d8fd-ease-a` to `-c`, `d5ef-ease-a` and
+  `-b`, `2327-ease`, `0b49-ease`, `22b0-ease`), at 60 twice as fast as meant. A word begins with half the script's number.
+- What each of them is in the game is not known here: the scripts lie locked in the game's files. By a sum over likely names `73e0` is the end of the bank robbery, `9742` that of
+  the airport robbery, `e991` the airboat at the beginning, `d8ea` the fight challenge and `17ca` the script of the game's modes; that is a guess.
+- Nor is it proven that each runs once in every update. The log helps with that: a place that was read says in how many frames of how many, and how often in one at the most
+  ("script time:"). "Once" and nearly all frames is right; a place that is read now and then, or several times in a frame, belongs in `XIAOHU_NATIVE_SCRIPT_TIME_WITHOUT`.
+- Four more that EngineHook has on by itself are not in: three wait until a count is equal to a number, which can pass each other when the frame rate falls, and one makes a number a
+  tenth larger in the prompts of a fight, probably with each prompt and not with each update. Nor are the 17 it has off by itself.
 For AMD's cards there is `XIAOHU_NATIVE_PC_PIECES_STAY=<MiB>` (`1`: all; off by itself; `system/pieces.rs`): so much of the game's memory stays in reach of the card
 from when it is new, up to 1.8 GB of the PC's memory. For a Radeon that is lost while things are loaded.
 `XIAOHU_NATIVE_PC_PIECES_AFTER_LOSS=1` (off by itself) does that by itself on any Radeon that was lost while pieces were out of its reach, from the next start on and
@@ -221,14 +239,20 @@ turned on again: the log and the text of the row say so. An end for want of memo
 `mirror_rest` together. What a switch of their own says goes first; beside `XIAOHU_NATIVE_CALM_REFLECTIONS=1` the reflections stay as they are, and with Ray
 Reconstruction only `probe_rest` does anything.
 
-`XIAOHU_NATIVE_LESS_WORK=1` (off by itself) turns on, on every PC, five parts together that give a frame less to do and change nothing that is seen or heard:
-`PC_HOT_LOOPS`, `PC_USED_COUNTS`, `PC_DRAW_FAST`, `PC_RECORDER_V2` and `RENDER_APART` (`xiaohu-native-core`, `switch.rs`). `PC_WORLD_JOBS` and `PC_FRAME_HEAP_FAST` come by their own switches alone.
+`XIAOHU_NATIVE_PC_DRAW_FAST`, `XIAOHU_NATIVE_PC_RECORDER_V2` and `XIAOHU_NATIVE_RENDER_APART` are on by themselves (`=0` turns each off). `XIAOHU_NATIVE_LESS_WORK=0` does not turn them off.
+`XIAOHU_NATIVE_LESS_WORK=1` (off by itself) turns on, on every PC, the remaining two parts together: `PC_HOT_LOOPS` and `PC_USED_COUNTS`
+(`xiaohu-native-core`, `switch.rs`). `PC_WORLD_JOBS` and `PC_FRAME_HEAP_FAST` come by their own switches alone.
 A part's own switch goes first, so `XIAOHU_NATIVE_PC_HOT_LOOPS=0` beside it leaves that one out.
+
+Where this process may use twelve processors or fewer (slow ones counted, `xiaohu-native-core`, `processors::usable`) and does not run under Wine,
+four switches come on by themselves (`=0` turns each off): `XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL`, `XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST`,
+`XIAOHU_NATIVE_PC_KEEP_YIELD` and `XIAOHU_NATIVE_SOUND_APART`. One `processors:` line in the log names which of them are on because of the few processors.
+(`XIAOHU_NATIVE_PC_PACE_SLEEPS` stays off by itself until a run with a frame-rate limit has shown it.)
 
 `XIAOHU_NATIVE_FEW_CORES=1` turns on what is marked "for few cores", on a PC with twelve fast processors or fewer
 (`xiaohu-native-core`, `few.rs`; the log's line `processors:` says which kind of PC it is). With more it does nothing. (`few_look`'s own switch works there too, for trying.)
 
-`XIAOHU_NATIVE_FEW_CORES_SET=1` (off by itself) turns on `few_look`, `world_jobs`, `keep_yield` and `ray_ahead` together, on a PC with twelve fast processors or fewer
+`XIAOHU_NATIVE_FEW_CORES_SET=1` (off by itself) turns on `world_jobs` and `ray_ahead` together, on a PC with twelve fast processors or fewer
 and no slow ones beside them. A part's own switch goes first, and `XIAOHU_NATIVE_FEW_CORES=0` before all. The log's line "the set for few cores is" says whether it is on.
 
 `XIAOHU_NATIVE_FAR_RATES=1` (off by itself; `engine/fast_sim/entity_rates`): people and cars that are far away or that no view shows move less often: whoever
@@ -255,33 +279,41 @@ Slow cores beside fast ones do not count for that, but they do for how many thre
 | `room_shine` | `XIAOHU_NATIVE_ROOM_SHINE` | on | without ray tracing doors and people in rooms do not reflect a sky that is not there (`render/estimate.rs`, `hold_shine`) |
 | `air_lamps` | `XIAOHU_NATIVE_AIR_LAMPS` | off until the pictures were compared | without ray tracing the light in the air is held to the light around before the lamps' light is added, not after (`render/estimate.rs`, `hold_air`) |
 | `ray_ahead` | `XIAOHU_NATIVE_PC_RAY_AHEAD` | off | with it, what the engine goes through for the rays is fetched into the cache before |
+| `ray_gather` | `XIAOHU_NATIVE_PC_RAY_GATHER` | on | a walk of our own (after EngineHook) gathers what rays can hit, several things at once and with a helper thread; `2`: the engine gathers and each of its calls is held against ours, `3`: ours without the helper (`engine/ray_gather.rs`). `ray_ahead` is left out beside it |
 | `wakes` | `XIAOHU_NATIVE_PC_WAKES` | no | a worker on its way to sleep is woken without a call into the system, and looks into both pools before it sleeps |
-| `few_look` | `XIAOHU_NATIVE_PC_FEW_LOOK` | on with four threads or fewer, else off, for few cores | one worker for each four fast processors, not all thirteen, looks on for a job before it sleeps, and for 15 us, not 30 (the log's lines "jobs:" have both) |
+| `few_look` | `XIAOHU_NATIVE_PC_FEW_LOOK` | on under Wine with four threads or fewer, else off | one worker for each four fast processors, not all thirteen, looks on for a job before it sleeps, and for 15 us, not 30 (the log's lines "jobs:" have both); with twelve processors or fewer, and not on Wine, workers already sleep at once by themselves (`XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL=0`: look on for 30 us) |
 | `fast_cores` | `XIAOHU_NATIVE_PC_FAST_CORES` | off | beside slow cores, with six fast ones or more, a recording job of 3 ms or more is done on a fast one (the log's line "recording:" says where the lighting was) |
 | `world_jobs` | `XIAOHU_NATIVE_PC_WORLD_JOBS` | off | the world's own jobs (things, people, cars, what is to be loaded) take fewer steps to the same result (`engine/fast_sim/simulation`); nothing moves less often, for which `XIAOHU_NATIVE_FAST_SIM=1` is |
-| `keep_yield` | `XIAOHU_NATIVE_PC_KEEP_YIELD` | off | two threads the frame waits for do not give their processor away in the middle of it |
+| `keep_yield` | `XIAOHU_NATIVE_PC_KEEP_YIELD` | on with twelve usable processors or fewer (not on Wine) | two threads the frame waits for do not give their processor away in the middle of it |
 | `queue_turn` | `XIAOHU_NATIVE_PC_QUEUE_TURN` | off | who waits for his turn in one of the engine's queues lets the thread run that he waits for |
 | `scribe` | `XIAOHU_NATIVE_PC_SCRIBE` | off | a second thread makes the driver's calls of long recording jobs (`render/scribe.rs`). `XIAOHU_NATIVE_PC_SCRIBE_LIGHT=1` (off): one of them is kept for the lighting, and without `XIAOHU_NATIVE_PC_SCRIBE=1` there is that one alone |
 | `porter` | `XIAOHU_NATIVE_PC_PORTER` | off | buffers of 256 KiB and more go to the card beside the engine's threads (`render/porter.rs`) |
 | `changed_bytes` | `XIAOHU_NATIVE_PC_CHANGED_BYTES` | off | of a buffer that is filled again and again only the bytes that changed go to the card (`render/changed.rs`) |
+| `writes_through` | `XIAOHU_NATIVE_PC_WRITES_THROUGH` | on | eight places of the engine's fill their buffers straight on the card, without a copy in its own memory (`render/through.rs`; Resizable BAR alone). `check`: both ways, and compared |
 | `body_detail` | `XIAOHU_NATIVE_BODY_DETAIL` | off | **is seen**: people a few steps away have fewer joints and a simpler look, `XIAOHU_NATIVE_BODY_DETAIL_SHARE` percent of the engine's own distances and numbers (60) |
 | `body_by_screen` | `XIAOHU_NATIVE_BODY_BY_SCREEN` | off | people change to fewer joints and a simpler look where they are as many lines high as on a console with 2160: with 1440 lines at two thirds of the engine's distances, with 1080 at half, with 2160 or more nothing is changed; how many may have each level stays (`engine/body_detail.rs`) |
 | `body_joints`, `body_looks`, `body_counts` | `XIAOHU_NATIVE_BODY_JOINTS`, `XIAOHU_NATIVE_BODY_LOOKS`, `XIAOHU_NATIVE_BODY_COUNTS` | off | for measuring: each third of `body_detail` alone, with its share |
 | `fight_cars` | `XIAOHU_NATIVE_FIGHT_CARS` | off | **is seen**, on wrecks: while a frame has 8,000 draws or more (`XIAOHU_NATIVE_FIGHT_CARS_DRAWS`), cars keep their full detail half as far; a chosen car detail distance stays (`engine/car_detail.rs`) |
+| `cars_by_drawn` | `XIAOHU_NATIVE_CARS_BY_DRAWN` | off | cars change to simpler models where they are as many drawn lines high as on a Series X (1440 drawn lines): two thirds of the engine's distance at 1440p DLSS Quality (960 lines), down to half at 720 lines or fewer, unchanged at 1440 or more; a chosen car detail distance ("Optimised" chooses one) and cutscenes stay; where the share changes it moves by a 240th a frame, so cars do not all change at once (`engine/car_detail.rs`) |
 | `water_rest` | `XIAOHU_NATIVE_PC_WATER_REST` | off | for the card: while no water is in the picture the title works it out 30 times a second, not in every frame; not in cutscenes (`engine/water_rest.rs`; the log's line "the water:" has how many frames showed some and how many were left out) |
 | `wave_rest` | `XIAOHU_NATIVE_PC_WAVE_REST` | off | for the card, near water one sees: the waves of the shallow water around the camera are worked out once for each of the title's own steps of a thirtieth of a second, not anew in every frame between; a grid waits up to 3 m behind the camera for its next step (`engine/wave_rest.rs`; the log's line "the shallow water:") |
 | `probe_rest` | `XIAOHU_NATIVE_PC_PROBE_REST` | off | for the card, with ray tracing: the two caches of bounced light are made anew 30 times a second, not in every frame, whole and not in part as with `XIAOHU_NATIVE_GI_CONSOLE_PACE` (which rests beside it); not under 40 frames a second, in cutscenes, for two seconds after a cut, a load or another room, or when a lamp near by comes or goes (`engine/probe_rest.rs`; the log's line "the light caches:" says how often and why) |
-| `gather_rest` | `XIAOHU_NATIVE_PC_GATHER_REST` | off | for the card, with ray tracing: the rays of the light around are traced 30 times a second; in the frames between, the last light is shown where it is now, with a program of ours. Not under 40 frames a second, in cutscenes, for two seconds after a cut or a load, with Ray Reconstruction, nor while the view turns and 16 frames after (`engine/gather_rest.rs`, `render/gather_rest.rs`; the log's line "the light the rays gather:" says how often and why) |
-| `mirror_rest` | `XIAOHU_NATIVE_PC_MIRROR_REST` | off | the same for the reflections on solid things, not on water and glass (`engine/mirror_rest.rs`, `render/mirror_rest.rs`; the log's line "the reflections:") |
+| `gather_rest` | `XIAOHU_NATIVE_PC_GATHER_REST` | off | for the card, with ray tracing: the rays of the light around are traced 30 times a second; in the frames between, the last light is shown where it is now, with a program of ours. Not under 40 frames a second, in cutscenes, for two seconds after a cut or a load, with Ray Reconstruction, nor while the view turns and 16 frames after (`engine/gather_rest.rs`, `render/gather_rest.rs`; the log's line "the light the rays gather:" says how often and why). With `XIAOHU_NATIVE_PC_REST_DRIVE=1` (off) this alone keeps resting on gentle curves and slopes (0.8 % at the edge, 5 m near check, 4 frames behind a fast turn) |
+| `mirror_rest` | `XIAOHU_NATIVE_PC_MIRROR_REST` | off | the same for the reflections on solid things, not on water and glass, always with the strict turn rule (`engine/mirror_rest.rs`, `render/mirror_rest.rs`; the log's line "the reflections:") |
 | `fog_rest` | `XIAOHU_NATIVE_PC_FOG_REST` | off | for the card, with ray tracing: the fog, the smoke and the light in the air are made 30 times a second, and carried over to where everything is in the frames between, also while the view turns. Not under 40 frames a second, in cutscenes, or for two seconds after a cut or a load (`engine/fog_rest.rs`, `render/fog_rest.rs`; the log's line "the fog:") |
+| `hidden_wide` | `XIAOHU_NATIVE_PC_HIDDEN_WIDE` | off | what the title draws on its workers to know what is hidden (twelve tiles of 32 x 24 pixels, four samples each) is drawn sixteen samples at a time with AVX-512, eight at a time with AVX2, in place of the title's eight; every sample comes out the same (`engine/hidden_wide.rs`). `XIAOHU_NATIVE_PC_HIDDEN_CHECK=1` with it, for one run: the title's function draws beside ours, every sample is compared, and the log's line "what is hidden:" has how long each takes in a frame |
+| `empty_effects` | `XIAOHU_NATIVE_PC_EMPTY_EFFECTS` | off | for the card: while no effect has solid pieces of its own (what flies off a wall or a car) and nothing burns, the target of these is not emptied again (but every 64th frame) and nobody looks through it for tiles to shade (`engine/empty_effects.rs`; the log's line "the pieces of effects:" has how many frames had none) |
 | `steady_sun_shadows` | `XIAOHU_NATIVE_PC_STEADY_SUN_SHADOWS` | off | against shadows that jump: the title asks in every frame anew whether the sun's maps are half as wide; the whole ones come at once, the half ones after five seconds (`engine/sun_form.rs`; the log's line "the sun's shadows:" has how often the title changed its mind and how often the picture did) |
 | `shadow_sharpness` | `XIAOHU_NATIVE_SHADOW_SHARPNESS` | off | **is seen**: the sun's shadows near the eye have sharper edges, for nothing (`engine/shadow_sharpness.rs`; `5` to `50` for how much) |
 | `fine_hair` | `XIAOHU_NATIVE_FINE_HAIR` | off | **is seen**, NVIDIA with DLSS alone: strands of hair one drawn pixel wide, as dense as before, and no blur over them close by (`render/hair.rs`) |
 | `calm_reflections` | `XIAOHU_NATIVE_CALM_REFLECTIONS` | off | **is seen**, with ray tracing alone: what surfaces and windows mirror does not crawl or sparkle (`render/smooth/mirrored.rs`) |
 | (does not turn) | `XIAOHU_NATIVE_AIM_RANGE` | off | **is seen**, far away: a weapon aimed over the shoulder does not widen what the title loads and draws; a scope does as before. `swap` leaves every second pull of the trigger as the title has it, and after each tenth the log's line "aim range:" compares the two (`engine/aim_range.rs`) |
+| (does not turn) | `XIAOHU_NATIVE_PC_LIGHT_HALVES` | on, by F1's row | `0`, `1`, `2` or `3` (which cut): two threads record the lighting, the longest recording job (`engine/light_halves.rs`; "The lighting in two" below; the log's line "recording:" has the times of both halves) |
+| (does not turn) | `XIAOHU_NATIVE_PC_LONG_JOB_US` | 3000 | from how many microseconds on a recording job goes ahead of its turn and is recorded at a high rank, 500 to 10000 (`engine/order.rs`) |
 | (does not turn) | `XIAOHU_NATIVE_PC_LOCK_LOOP` | off | who waits for a lock looks before it reaches |
 | (does not turn) | `XIAOHU_NATIVE_PC_CONSOLE_ONLY` | on | what a processor does not know of the console's gets other code instead of an exception; nothing on AMD's |
-| (does not turn) | `XIAOHU_NATIVE_SOUND_APART` | off, for few cores | one thread decodes at the mixer's priority, those for Opus packets stand a step above the usual ("Sound") |
+| (does not turn) | `XIAOHU_NATIVE_SOUND_APART` | on with twelve usable processors or fewer (not on Wine) | one thread decodes at the mixer's priority, those for Opus packets stand a step above the usual ("Sound") |
+| (does not turn) | `XIAOHU_NATIVE_PC_SHORT_JOBS_FIRST` | on with twelve usable processors or fewer (not on Wine) | short recording jobs too are raised a step below the long ones (beside the engine's workers with twelve fast processors or fewer, `engine/order.rs`) |
 | (does not turn) | `XIAOHU_NATIVE_SOUND_TILES` | on | a room's echo is summed up in tiles ("Sound") |
 
 `XIAOHU_NATIVE_PC_PARTS=<part>[,<part>...][:<frames>]` has up to eleven of them on and off by turns in one run, so that none goes with another, and the log says how
@@ -289,6 +321,60 @@ much each is worth, give or take what the rounds differ by (`parts: ...`, with e
 `nothing` does nothing: what comes out for it is what the run cannot tell. The renderer's switches that
 turn are parts too (`exact_waits`, `one_wait` and so on, "Switches that turn in one run" in PC_RENDER.md).
 A round has 24 turns of 60 frames; two rounds are the least that say something, and eight are better.
+
+### The lighting in two
+
+`XIAOHU_NATIVE_PC_LIGHT_HALVES=1`, `=2` or `=3` (from the start on; `engine/light_halves.rs`): each is one place to cut the job at. F1's row "Lighting on two threads (beta)" is on where
+nobody chose, with every card (`BY_ITSELF`, the one place that says so), and stands for the cut that `OF_THE_ROW` there names: `3` (at a house with rays on 31 Dec 2026 both halves were done within 6.3 to 6.8 ms, with `1` within 9.1 to 9.6, undivided 9.9 to 10.0). `=0`: off. The log says which cut was taken. Where one thread alone records, the job stays whole. Whoever has it by the row or by itself, and whose run is cut short
+(`runs-beside.txt` is still beside `settings.ini`, and names it), has the row off from the next start on until it is turned on again: the log, a notice and the row say so.
+The engine records all of a frame's light in one job, which is the last one
+done in nearly every frame where there are threads enough. With the switch it is queued twice, one right behind the other, so the engine gives each half a thread, a context and a list
+of its own, and the card runs the two lists in that order. Both threads go through the job's function (+0x15B4AA0). The first leaves it at the cut; the second passes over the calls in
+front of it that give the card work, and does the rest of what is there, which is for its own context. (None of the calls both make leads to a draw, a dispatch, a copy or a clear, as far
+as calls can be followed.)
+
+| | Cut | |
+|---|---|---|
+| `1` | +0x15B4DC1, where pass 0x45 begins | the second waits once, at +0x15B4E8A until the first is past +0x15B4B7B: some microseconds, if at all. The first has little to do: 0.8 to 1.0 ms of 7 in the city (12 threads, 31 Dec 2026) |
+| `2` | +0x15B62DC, behind the mirrors | not run yet. The steps on both sides of it lean on each other; what is done about that is below |
+| `3` | +0x15B62F5, among the hits of the rays | by day about 4.8 of 7.1 ms lie in front of it (reckoned from the stretches). The second stands once, right in front of the cut, until the first has shown its pictures, and has that much less to do. (Driven on 31 Dec 2026 one step further in front, at +0x15B62F0, and with the stand at +0x15B4F02: by day both were done within 6.7 to 6.8 ms, at night 7.6 to 7.9, and three pictures and buffers were missing in the second half.) |
+
+Each half has a copy of the job's view (+0x780 of its phase, 0x730 bytes), made where the job makes it the current one (+0x15B4B3A). The job changes the view as it
+goes: +0x15B4D83 sets its matrix for a draw, +0x15B621B, +0x15B6C63 and +0x15B6C75 take its jitter away and put it back, and +0x4FA3AE0 binds the planes it is cut at for
+the calling thread's context alone and then notes in the view that it is done.
+
+`engine/order.rs` asks of both together whether they are long, counts the first for as long as the longer of them, and records both at the rank of the whole. So both are taken at
+the start of a frame. Without that the second would wait in the ring until somebody comes by the short first one. Both are one job ahead of its turn, not two, as long as a thread
+is left that keeps the ring's order.
+
+All calls are compared before the first is changed. One differs, and the job stays whole; with `3`, cut `1` is tried first. The log says which place it was. The log's line "recording:" then has how long each half took, how much
+later the second began, within what time both were done, and how often and how long the second stood for the first. `XIAOHU_NATIVE_PC_LIGHT_PARTS=1` beside it adds both
+up as one job.
+
+What `2` does about the later cut. Those who found this way cut there first, without most of this, and had shadows too dark:
+
+| Where | What would go wrong | What the second half does |
+|---|---|---|
+| +0x15B4E8A | the step says (+0x9DD8F64) that two pictures are there. Who first binds one of the engine's shared tables that show them fills it for all of the frame, without them if this is not said yet | stands at +0x15B4F02 until the first is past it |
+| +0x15B5723, +0x15B5728 | these leave three words with their thread (+0x9A0, +0x9A4, +0x9A5) which the reflections ask for; another job has left others there | writes them |
+| +0x15B5532 | a counter would go on twice, and the wrong one stand in a buffer of both | passes over it |
+| two buffers of constants | bound once, by steps in front of the cut | binds them at the cut |
+| +0x15B5787 | binds a table both halves have. What the table's own function leaves out it gets from the context that binds it first, and the second half's has next to nothing yet; the same goes for three more that steps behind the cut bind | stands at +0x15B5758 until the first is past +0x15B5787 |
+| +0x15B64FF | asks for numbers that +0x15B57E3 counts, and overwrites what +0x15B57F2 reads of the frame before | stands until the first is past +0x15B57F2 |
+
+It stands asleep. It can: the first half is always taken before it, and waits itself for jobs in front of it alone. Its time in the ring's reckoning is without that.
+
+What `3` does besides:
+
+| Where | What would go wrong | What the second half does |
+|---|---|---|
+| the states to draw with (depth, stencil, faces, blending) | several steps in front of the cut set them, some behind questions (+0x15B4D4A, +0x15B4D83, +0x15B4E8A, +0x15B5A10, the mirrors). Two steps behind it put back what they find, and may draw with it | takes those the first half had at the cut the last time, one frame ago; in the first frame it stands until this one's are there |
+| five slots to read from | only steps in front of the cut bind them, and programs behind it read three of them for certain: a buffer (+0x15B5E4C), a picture of the reflections (+0x15B62EB), one of +0x15B5A10 or, with a mirror, +0x15B620C | binds them at +0x15B62F0 as the engine does. Which of two pictures the last one has it takes from the first half, one frame ago; the log's line says in which slot there was something else |
+| +0x15B5787, +0x15B5E08 | as with `2`, the second half would fill in table 4 for all with next to nothing in its context | leaves it to the first (`engine/tables.rs` asks): no step behind the cut shows it. For the other tables it stands at +0x15B62FF, where the first is long past +0x15B5787 |
+| +0x15B621B, +0x15B6C63, +0x15B6C75 | each writes six numbers of the program's own (+0x6BE8FEC and on) and reads them again | stands at the last two until the first is past the first of them, which it nearly always is |
+
+What a shader reads that no code binds anew cannot be seen in the program, so `2` and `3` are a guess there: compare shadows, reflections, mirrors and glass with the switch and without it. None of the cuts has
+been looked at with Ray Reconstruction or without rays, where the renderer hands things of its own from one pass of the lighting to a later one.
 
 ## The census
 
@@ -648,7 +734,7 @@ queue was given, and where every thread is, a line to each stack (`xiaohu_native
 
 `XIAOHU_NATIVE_SAFE_START=1` (off by itself; `safe_start.rs`). `last-start.txt` beside `settings.ini` says that the game runs, and a good end takes it
 away. After two runs in a row of one version that did not end well the next start asks whether to go once without ray tracing, Ray Reconstruction, frame
-generation, Neural Rendering, mods, the second queue, more detail far away, "60 fps" and the switches for memory that are off by themselves. Nothing of that is written into the player's
+generation, Neural Rendering, mods, the second queue, more detail far away, "60 fps", the four betas that are on by themselves (`docs/F1_MENU.md`) and the switches for memory that are off by themselves. Nothing of that is written into the player's
 files: the start after it, and a restart from the menu, are as before. What the card was lost with (`lost-with.txt`, and `lost-sixty.txt` for "60 fps") is turned off at that next start, not in
 the safe one. F1 still shows Neural Rendering as the player has it, though it is off for this run. After "No", and after a safe start that ended badly
 too, the count begins anew.

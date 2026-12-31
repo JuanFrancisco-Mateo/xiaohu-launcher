@@ -1,4 +1,4 @@
-//! Two threads the frame waits for keep their processor (`XIAOHU_NATIVE_PC_KEEP_YIELD=1`, off; meant for few processors).
+//! Two threads the frame waits for keep their processor (`XIAOHU_NATIVE_PC_KEEP_YIELD`, on by itself with twelve usable processors or fewer and not on Wine; `0`: off).
 //!
 //! Twice a frame the engine marks a stretch of its work as begun and then gives its processor away once, with `Sleep(0)`, waiting for nothing
 //! ([`CLAIMS`]): the update's thread and one recording job. On the console somebody of the game's own gets it. On a PC with a free processor the call comes

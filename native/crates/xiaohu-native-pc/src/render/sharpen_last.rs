@@ -1,4 +1,4 @@
-//! `XIAOHU_NATIVE_SHARPEN_LAST=1`: the window's last draw ([`crate::render::screen`]) sharpens what it reads anyway, with AMD's RCAS, in place of a pass of
+//! By itself (`XIAOHU_NATIVE_SHARPEN_LAST=0`: not): the window's last draw ([`crate::render::screen`]) sharpens what it reads anyway, with AMD's RCAS, in place of a pass of
 //! its own behind DLSS or FSR. That pass read and wrote the whole picture once more, and had a texture of the picture's size for it.
 //!
 //! Only on an ordinary screen, with the interface in a picture of its own, texel for pixel, and while nobody makes pictures out of the engine's (generated
@@ -51,7 +51,7 @@ static TURN: Turn = Turn::new();
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_SHARPEN_LAST"))
+    *ON.get_or_init(|| xiaohu_native_core::switch::default_on("XIAOHU_NATIVE_SHARPEN_LAST"))
 }
 
 /// Whether the picture that is recorded now is left to the screen as it is. `share`: what RCAS is to have of its most; 0: it is not to be sharpened by it.
@@ -67,7 +67,7 @@ pub(crate) fn takes(can: bool) -> f32 {
     let share = TURN.takes(can, frames::so_far());
     if share > 0.0 {
         static FIRST: Once = Once::new();
-        FIRST.call_once(|| tracing::info!("sharpening: RCAS at {share:.2} in the window's last draw, with no pass of its own (XIAOHU_NATIVE_SHARPEN_LAST=1)"));
+        FIRST.call_once(|| tracing::info!("sharpening: RCAS at {share:.2} in the window's last draw, with no pass of its own (XIAOHU_NATIVE_SHARPEN_LAST=0: not)"));
     }
     share
 }

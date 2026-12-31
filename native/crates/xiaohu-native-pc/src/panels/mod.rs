@@ -9,7 +9,7 @@ pub(crate) mod building;
 mod f1;
 pub(crate) use f1::{benchmark_goes_on, fg_memory_tip, keep_vise, memory_notice, mods_kept, refresh_fg_memory_tip, set_by_menu, set_by_rows, vise_is_said};
 #[cfg(test)]
-pub(crate) use f1::menu_has;
+pub(crate) use f1::{ON_BY_THEMSELVES, menu_has, variable_of};
 pub(crate) use f1::base::rig::{on_wine, windows_build};
 pub(crate) use f1::menu_open;
 mod figures;

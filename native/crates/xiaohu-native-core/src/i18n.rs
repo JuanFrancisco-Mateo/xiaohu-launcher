@@ -348,6 +348,28 @@ mod tests {
         }
     }
 
+    /// The betas that are on by themselves have a second text for where that is so, in every language, with the same numbers as the first.
+    #[test]
+    fn what_is_on_by_itself_is_said_in_every_language() {
+        const BETA: [&str; 5] = ["beta", "bêta", "бета", "测试版", "測試版"];
+        let english = &CATALOGS[ENGLISH];
+        let digits = |text: &str| text.chars().filter(char::is_ascii_digit).collect::<String>();
+        for locale in CATALOGS {
+            let of = |key: &str| {
+                let text = locale.message(key).unwrap_or_else(|| panic!("{}: no {key}", locale.tag));
+                assert!(locale.tag == english.tag || english.message(key) != Some(text), "{}: {key} is the English one", locale.tag);
+                text
+            };
+            for row in ["more_shaders", "faster_rays", "shorter_waits", "light_halves"] {
+                let (off, on) = (of(&format!("look.start.{row}.about")), of(&format!("look.start.{row}_here.about")));
+                assert!(off != on && digits(off) == digits(on), "{}: {row}: {on}", locale.tag);
+            }
+            let (label, about) = (of("look.start.light_halves.label"), of("look.start.light_halves.about"));
+            assert!(BETA.iter().any(|word| label.to_lowercase().contains(word)), "{}: {label}", locale.tag);
+            assert!([label, about].iter().all(|text| digits(text).is_empty() && !text.to_lowercase().contains("fps")), "{}: {about}", locale.tag);
+        }
+    }
+
     /// The row that lets rays rest says in every language what it is, what becomes of it beside Ray Reconstruction, and promises no number.
     #[test]
     fn more_fps_with_ray_tracing_is_said_in_every_language() {
@@ -406,6 +428,25 @@ mod tests {
             assert!([label, card].iter().all(|text| text.contains("NVIDIA") && !text.contains(|c: char| c.is_ascii_digit())), "{}: {label}: {card}", locale.tag);
             assert!(RECONSTRUCTION.iter().any(|name| about.contains(name)), "{}: {about}", locale.tag);
             assert!(about.matches("40").count() == 1 && !about.replace("40", "").contains(|c: char| c.is_ascii_digit()), "{}: {about}", locale.tag);
+        }
+    }
+
+    /// The row "Leaner drawing of objects on NVIDIA" is there in every language, called a beta, names NVIDIA, and promises no number.
+    #[test]
+    fn leaner_objects_is_said_in_every_language() {
+        const BETA: [&str; 5] = ["beta", "bêta", "бета", "测试版", "測試版"];
+        let english = &CATALOGS[ENGLISH];
+        for locale in CATALOGS {
+            let of = |what: &str| {
+                let key = format!("look.start.leaner_objects.{what}");
+                let text = locale.message(&key).unwrap_or_else(|| panic!("{}: no {key}", locale.tag));
+                assert!(locale.tag == english.tag || english.message(&key) != Some(text), "{}: {key} is the English one", locale.tag);
+                text
+            };
+            let (label, about) = (of("label"), of("about"));
+            assert!(BETA.iter().any(|word| label.to_lowercase().contains(word)), "{}: {label}", locale.tag);
+            assert!(label.contains("NVIDIA") && !label.contains(|c: char| c.is_ascii_digit()), "{}: {label}", locale.tag);
+            assert!(!about.contains(|c: char| c.is_ascii_digit()) && !about.to_lowercase().contains("fps"), "{}: {about}", locale.tag);
         }
     }
 

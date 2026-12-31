@@ -482,7 +482,10 @@ pub(super) fn described(object: usize) -> Option<Arc<[u8]>> {
 fn with_description(this: &Device, words: Vec<u8>, out: *mut usize) -> i32 {
     let words: Arc<[u8]> = words.into();
     this.of.met.pipeline(&words);
-    answer(out, given(Described { head: Head::new(&PIPELINES), console: [0; 14], words }))
+    let object = given(Described { head: Head::new(&PIPELINES), console: [0; 14], words });
+    // (Where it lies another may have lain that recorders know: they hear of it before the engine can name this one.)
+    super::book::one_more();
+    answer(out, object)
 }
 
 /// `D3D12_COMPUTE_PIPELINE_STATE_DESC`, and settings for the console's card.

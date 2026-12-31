@@ -7,9 +7,10 @@
 //! An order only says where to look. What there is to do is found there, under that place's own lock: an order too many does no harm, and no
 //! voice ever waits for another one's decoding. The threads run as long as the program does.
 //!
-//! **With few cores** (`XIAOHU_NATIVE_SOUND_APART`, [`few`]): threads at that priority take a processor from the game's own whenever they like, and four fifths
-//! of what they do are packets, which have the most time. So one thread stays there for the blocks and the voices, and packets have the others, a step
-//! above the usual: below a recording thread the frame waits for. How long a packet was on its way at the most is in the log.
+//! **With twelve usable processors or fewer** (`XIAOHU_NATIVE_SOUND_APART`, on by itself there and not on Wine; `0`: off, `1`: on anywhere): threads at that
+//! priority take a processor from the game's own whenever they like, and four fifths of what they do are packets, which have the most time. So one thread stays
+//! there for the blocks and the voices, and packets have the others, a step above the usual: below a long recording job the frame waits for. How long a packet was
+//! on its way at the most is in the log.
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::*};
@@ -119,6 +120,13 @@ impl Crew {
     }
 }
 
+const APART: &str = "XIAOHU_NATIVE_SOUND_APART";
+
+/// Whether Opus packets are decoded on threads of their own at a lower priority: on by itself with twelve usable processors or fewer, not on Wine.
+fn apart_here() -> bool {
+    few::on_twelve_or_fewer(APART)
+}
+
 /// How many threads decode where the game may use so many processors.
 fn threads_with(processors: usize) -> usize {
     if processors >= 8 { 3 } else { 2 }
@@ -139,7 +147,7 @@ impl Sound {
         if self.crew.begun.swap(true, Relaxed) {
             return;
         }
-        self.begin_with(threads_with(xiaohu_native_core::processors::usable()), few::on("XIAOHU_NATIVE_SOUND_APART", false));
+        self.begin_with(threads_with(xiaohu_native_core::processors::usable()), apart_here());
     }
 
     /// `apart`: all but one of the threads are for packets alone.
@@ -154,7 +162,7 @@ impl Sound {
         let (of_all, of_packets) = begun(count, apart, begin);
         self.apart.store(of_packets > 0, Release);
         if of_packets > 0 {
-            tracing::info!("sound: a thread decodes at the mixer's priority, {of_packets} for packets a step above the usual (XIAOHU_NATIVE_SOUND_APART=0: not)");
+            tracing::info!("sound: a thread decodes at the mixer's priority, {of_packets} for packets a step above the usual ({APART}=0: not)");
         } else {
             tracing::info!("sound: {of_all} threads decode, at the mixer's priority");
         }
@@ -217,6 +225,9 @@ mod tests {
     #[test]
     fn a_game_held_to_few_processors_has_fewer_threads() {
         assert_eq!([1, 4, 7, 8, 32].map(threads_with), [2, 2, 2, 3, 3]);
+        if std::env::var_os(APART).is_none() {
+            assert_eq!(apart_here(), few::twelve_or_fewer());
+        }
     }
 
     #[test]

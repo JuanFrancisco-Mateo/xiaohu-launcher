@@ -15,6 +15,7 @@ use super::changed::{self, Turn};
 use super::{files, porter, rings};
 use super::slow::{self, On};
 use super::space::{GRANULE, Space, Wants};
+use super::through::{self, Not, Open, Through, Way};
 use super::written;
 use crate::system::{memory, pieces};
 use crate::title::get;
@@ -95,6 +96,7 @@ pub(crate) struct Buffers {
     moved: Box<dyn Fn(u64, u64) + Send + Sync>,
     counts: Counts,
     left: written::Left,
+    through: Through,
     whys: Mutex<HashMap<String, u64>>,
 }
 
@@ -131,7 +133,7 @@ fn readable(address: u64, len: u64) -> bool {
 
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
-        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, counts: Counts::default(), left: written::Left::default(), whys: Mutex::default() }
+        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, counts: Counts::default(), left: written::Left::default(), through: Through::default(), whys: Mutex::default() }
     }
 
     fn in_place(&self) -> MutexGuard<'_, HashMap<usize, (u64, u64)>> {
@@ -264,6 +266,7 @@ impl Buffers {
         let s = unsafe { self.seen(object) };
         self.let_go(object);
         self.left.made(s.address);
+        self.through.is_no_longer(s.address);
         self.counts.made.fetch_add(1, Relaxed);
         if self.space.in_arena(s.address) {
             self.space.in_place(s.address, s.len);
@@ -342,6 +345,12 @@ impl Buffers {
         let began = Instant::now();
         // SAFETY: the caller's.
         let s = unsafe { self.seen(object) };
+        if let Some(open) = through::closes(from) {
+            // SAFETY: the caller's: what was filled here since the lock.
+            unsafe { self.straight_done(&s, from, open, written) };
+            return self.took(began);
+        }
+        self.through.filled_as_ever(s.address);
         if self.space.in_arena(s.address) {
             self.space.in_place(s.address, s.len);
             return;
@@ -409,6 +418,158 @@ impl Buffers {
         self.took(began);
     }
 
+    /// Of the buffer whose bytes begin at `address`, if the engine may write `len` of them where the card has them: how many it has.
+    fn straight(&self, address: u64, len: u64) -> Option<u64> {
+        let known = {
+            let books = self.books();
+            let mut here = books.by_address.range((address, 0)..=(address, usize::MAX));
+            let first = here.next().map(|(&(_, object), &whole)| (object, whole));
+            // (Another one over the same bytes would copy them from the title's memory.)
+            let alone = |whole: u64| {
+                books.by_address.range((address, usize::MAX)..(address + whole, 0)).next().is_none()
+                    && books.by_address.range(..(address, 0)).next_back().is_none_or(|(&(at, _), &len)| at + len <= address)
+            };
+            first.filter(|&(object, whole)| {
+                // SAFETY: an object in the books is alive: the engine says when one goes, and that waits for them.
+                let s = unsafe { self.seen(object) };
+                here.next().is_none() && len <= whole && alone(whole) && s.address == address && s.len == whole && !s.texture() && !s.coherent() && s.flags & INSIDE == 0
+            })
+        };
+        let not = |why| {
+            self.through.not(why);
+            None
+        };
+        match known {
+            None => not(Not::Known),
+            Some((_, whole)) if !self.space.written_in_place(address, whole) => not(Not::InPlace),
+            Some((_, whole)) => Some(whole),
+        }
+    }
+
+    /// The title's memory at `address` is to be as new as the card's again, but for the first `fresh` bytes, which the engine writes now.
+    fn as_new(&self, address: u64, fresh: u64) {
+        let Some(old) = self.through.is_no_longer(address).filter(|&old| old > fresh) else { return };
+        let from = address + fresh;
+        if self.space.written_in_place(from, old - fresh) {
+            // SAFETY: bytes of a live buffer of the engine's that it has locked: nobody else is there, and the card has them elsewhere.
+            unsafe { self.space.read(from, from as *mut u8, old - fresh) };
+            self.through.brought_back(old - fresh);
+        }
+    }
+
+    /// The engine is about to copy `len` bytes from `from` to a buffer that it has locked, whose lock said `to`. Whether that is done: they are on the card then,
+    /// and nowhere else.
+    ///
+    /// # Safety
+    /// `from` is readable for `len` bytes; the engine writes nothing else to the buffer before its unlock, which comes next for it on this thread.
+    pub(crate) unsafe fn fills(&self, to: usize, from: usize, len: u64) -> bool {
+        let (way, address) = (through::now(), to as u64);
+        if way != Way::AsEver
+            && let Some(whole) = self.straight(address, len)
+        {
+            let began = Instant::now();
+            // (An older copy of the same bytes does not come behind this one.)
+            porter::nothing_in(address, whole);
+            // (None is one of them too: then the card keeps what it has.)
+            // SAFETY: the caller's.
+            let done = if len == 0 { Ok(()) } else { unsafe { self.space.write(address, from as *const u8, len) } };
+            changed::forget(address, whole);
+            self.took(began);
+            match done {
+                Ok(()) => {
+                    self.through.copied(len, began.elapsed());
+                    if way == Way::Straight {
+                        // (Before the unlock: from here on the title's memory is old.)
+                        self.through.is_behind(address, len);
+                        through::opens(to, Open::Copied(len));
+                        return true;
+                    }
+                    through::opens(to, Open::Both(len));
+                }
+                Err(why) => self.why(&why),
+            }
+        }
+        self.as_new(address, len);
+        false
+    }
+
+    /// The engine has locked a buffer and is about to write entries into it, one behind the other from the first on, and to read none: if the card's memory
+    /// lies in one piece the lock says that.
+    ///
+    /// # Safety
+    /// `lock` is a lock of the engine's (64 bytes), just made on this thread, for such a writer.
+    pub(crate) unsafe fn hands_out(&self, lock: usize) {
+        // SAFETY: the caller's.
+        let from = unsafe { get::<usize>(lock) };
+        let (way, address) = (through::now(), from as u64);
+        if from == 0 {
+            return;
+        }
+        if way != Way::AsEver
+            && let Some(whole) = self.straight(address, 1)
+        {
+            if way == Way::Checked {
+                through::opens(from, Open::ToCompare);
+            } else if let Some(card) = self.space.one_piece(address, whole) {
+                // (An older copy of the same bytes does not come behind what is written now.)
+                porter::nothing_in(address, whole);
+                changed::forget(address, whole);
+                through::opens(card, Open::HandedOut(address));
+                // SAFETY: the lock's pointer, the caller's.
+                unsafe { (lock as *mut usize).write_unaligned(card) };
+                return;
+            } else {
+                self.through.not(Not::OnePiece);
+            }
+        }
+        self.as_new(address, 0);
+    }
+
+    /// The unlock of a buffer that was filled straight on the card. `from`: what its lock said; `written`: as for [`Self::unlocked`].
+    ///
+    /// # Safety
+    /// As [`Self::unlocked`], with `s` its object.
+    unsafe fn straight_done(&self, s: &Seen, from: usize, open: Open, written: Option<u64>) {
+        let all = written.unwrap_or(s.len).min(s.len);
+        let (n, compare) = match open {
+            Open::Copied(n) => (n, false),
+            Open::HandedOut(address) => {
+                self.space.was_written(address, all);
+                self.through.is_behind(address, all);
+                (all, false)
+            }
+            Open::Both(n) => (n, true),
+            Open::ToCompare => {
+                // SAFETY: the memory of the lock.
+                unsafe { self.put(s.address, from, all) };
+                (all, true)
+            }
+        };
+        // (What an unlock as ever copies.)
+        let spared = if written::is_on() { all } else { s.len };
+        self.counts.unlocks.fetch_add(1, Relaxed);
+        self.left.made(s.address);
+        let turn = self.through.unlocked(n, spared, self.space.frames());
+        if !compare {
+            return;
+        }
+        let len = if s.bind & WRITTEN != 0 { n } else { s.len };
+        let differs = through::looked_at(n, len, turn).into_iter().find_map(|r| {
+            let mut card = vec![0; (r.end - r.start) as usize];
+            // SAFETY: room of our own; the memory of the lock.
+            let own = unsafe {
+                self.space.read(s.address + r.start, card.as_mut_ptr(), card.len() as u64);
+                std::slice::from_raw_parts((from as u64 + r.start) as *const u8, card.len())
+            };
+            card.iter().zip(own).position(|(a, b)| a != b).map(|at| r.start + at as u64)
+        });
+        self.through.compared(s.address, differs);
+        if differs.is_some() {
+            // SAFETY: the memory of the lock.
+            unsafe { self.put(s.address, from, s.len) };
+        }
+    }
+
     /// The processor wrote a buffer's bytes without a lock (the engine's copies of vertices for its editor).
     ///
     /// # Safety
@@ -441,6 +602,7 @@ impl Buffers {
         if let Some((address, len)) = held {
             porter::nothing_in(address, len);
             changed::gone(address, len);
+            self.through.is_no_longer(address);
             self.space.let_go(address, len);
         }
         held.is_some()
@@ -461,6 +623,7 @@ impl Buffers {
         both.into_iter().for_each(|(address, len)| self.space.no_longer(address, len));
         self.counts.streamed_out.fetch_add(gone.len() as u64, Relaxed);
         for (address, len) in gone {
+            self.through.is_no_longer(address);
             self.space.let_go(address, len);
         }
     }
@@ -519,6 +682,7 @@ impl Buffers {
         ) + &changed::line()
             + &rings::line()
             + &self.left.line()
+            + &self.through.line()
             + &if memory::pool_is_told() {
                 let all: Vec<(u64, u64, u64)> = self.books().by_object.values().map(|&(at, len)| (at, len, len)).collect();
                 memory::pool_pages("buffers", all.into_iter())
@@ -728,6 +892,174 @@ mod tests {
         assert!(space.backed(pool as u64 + 0x100, 16) && memory::in_pool(pool as u64) && !memory::in_pool(pool as u64 + (1 << 20)));
         assert_eq!((buffers.whys.lock().unwrap().values().sum::<u64>(), buffers.counts.pooled.load(Relaxed)), (1, 1));
         assert!(gpu.complaints().is_empty());
+    }
+
+    /// What the engine fills straight on the card is there, its own memory is left alone, and when a buffer is filled as ever again the card still has all that was
+    /// written last. Compared, both ways come to the same.
+    #[test]
+    fn what_goes_straight_to_the_card_is_all_there_whichever_way_comes_next() {
+        let Some(gpu) = Gpu::get() else { return };
+        const AT: usize = 0x9_7000_0000;
+        const BYTES: usize = 3 << 20;
+        let m = memory(AT, 8 << 20);
+        let space = Arc::new(Space::new(&gpu.device).expect("the space"));
+        let buffers = Buffers::new(space.clone(), Box::new(|_| ()), Box::new(|_, _| ()));
+        let at = |o: &Box<[u64; 9]>| o.as_ptr() as usize;
+        let on_card = |place: usize| gpu.word_at(&space, (m + place) as u64);
+        // SAFETY: inside the test's memory.
+        let own = |place: usize| unsafe { get::<u32>(m + place) };
+        // It begins and ends within 64 KiB, and the card's memory for it is in more than one piece.
+        let from = 0x100;
+        let a = object(m + from, BYTES as u32 / 4, 4, 8, 0);
+        // SAFETY: objects, locks and bytes of the test's, here and below.
+        unsafe { buffers.created(at(&a)) };
+        if !space.written_in_place((m + from) as u64, BYTES as u64) {
+            return;
+        }
+        // The engine's call, and whether the title's memory has the bytes then; its unlock, and how many bytes that copied.
+        let fills = |value: u32, len: usize| {
+            let bytes = vec![value; len / 4];
+            let done = unsafe { buffers.fills(m + from, bytes.as_ptr() as usize, len as u64) };
+            if !done {
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<u8>(), (m + from) as *mut u8, len) };
+            }
+            let before = buffers.counts.bytes.load(Relaxed);
+            unsafe { buffers.unlocked(lock(m + from, at(&a), [0, 0], 2).as_ptr() as usize, None) };
+            (done, buffers.counts.bytes.load(Relaxed) - before)
+        };
+        let (first, middle, last) = (from, from + BYTES / 2, from + BYTES - 4);
+        through::TEST.set(Some(Way::Straight));
+        assert_eq!(fills(1, BYTES), (true, 0));
+        assert_eq!([first, middle, last].map(on_card), [1; 3]);
+        assert_eq!([first, middle, last].map(own), [0; 3], "the title's memory is left alone");
+        // Less of it, and nothing: the rest stays.
+        assert_eq!((fills(2, 4096), fills(9, 0)), ((true, 0), (true, 0)));
+        assert_eq!([first, middle, last].map(on_card), [2, 1, 1]);
+        // As ever again, with less still: all of the title's memory goes to the card, and what is behind the new bytes is what the card had.
+        through::TEST.set(Some(Way::AsEver));
+        assert_eq!(fills(3, 64), (false, BYTES as u64));
+        assert_eq!([first, first + 60, first + 64, middle, last].map(on_card), [3, 3, 2, 1, 1]);
+        assert_eq!([first + 64, middle, last].map(own), [2, 1, 1]);
+        // Both ways at once: the same.
+        through::TEST.set(Some(Way::Checked));
+        assert_eq!(fills(4, BYTES / 2), (false, 0));
+        assert_eq!([first, middle - 4, middle, last].map(on_card), [4, 4, 1, 1]);
+        let line = buffers.through.says();
+        assert!(line.ends_with("; 1 compared, 0 differed"), "{line}");
+        // The two differ: that is seen, and the card gets what the engine has.
+        // (In the piece that is this look's.)
+        let changed = first + 4 * (32 << 10) + 8;
+        put(m + changed, 77u32);
+        let bytes = [5u32; 2];
+        assert!(!unsafe { buffers.fills(m + from, bytes.as_ptr() as usize, 8) });
+        unsafe { buffers.unlocked(lock(m + from, at(&a), [0, 0], 2).as_ptr() as usize, None) };
+        assert!(buffers.through.says().ends_with("; 2 compared, 1 differed"));
+        assert_eq!([changed, middle].map(on_card), [77, 1]);
+        // Somebody else fills one that is old in the title's memory: that is said.
+        through::TEST.set(Some(Way::Straight));
+        assert!(fills(6, 64).0 && buffers.through.says().contains(" 0 by strangers"));
+        unsafe { buffers.unlocked(lock(m + from, at(&a), [0, 0], 2).as_ptr() as usize, None) };
+        assert!(buffers.through.says().contains(" 1 by strangers"));
+        // Of those that are not for this nothing is taken: one nobody knows, more than there is, one that both see, one over another.
+        let word = [8u32; 4];
+        let b = object(m + (4 << 20), 64, 4, 0, 2);
+        let c = object(m + (5 << 20), 64, 4, 0, 0);
+        let d = object(m + (5 << 20) + 128, 4, 4, 0, 0);
+        [&b, &c, &d].into_iter().for_each(|o| unsafe { buffers.created(at(o)) });
+        for (place, len) in [(6 << 20, 16), (from, BYTES as u64 + 4), (4 << 20, 16), (5 << 20, 16), ((5 << 20) + 128, 16)] {
+            assert!(!unsafe { buffers.fills(m + place, word.as_ptr() as usize, len) }, "{place:#x}");
+        }
+        // Gone, nothing is remembered of it.
+        assert!(fills(6, 64).0);
+        buffers.released(at(&a));
+        assert_eq!(buffers.through.is_no_longer((m + from) as u64), None);
+        through::TEST.set(None);
+        assert!(gpu.complaints().is_empty());
+    }
+
+    /// A lock says where the card has the buffer, if that is one piece, and what is written there is not copied.
+    #[test]
+    fn a_lock_hands_out_the_cards_memory_where_it_is_one_piece() {
+        let Some(gpu) = Gpu::get() else { return };
+        const AT: usize = 0x9_7800_0000;
+        let m = memory(AT, 8 << 20);
+        let space = Arc::new(Space::new(&gpu.device).expect("the space"));
+        let buffers = Buffers::new(space.clone(), Box::new(|_| ()), Box::new(|_, _| ()));
+        let at = |o: &Box<[u64; 9]>| o.as_ptr() as usize;
+        let on_card = |place: usize| gpu.word_at(&space, (m + place) as u64);
+        // One within 64 KiB, and a large one in whose middle something else lay before: the memory there is out of the row.
+        let small = object(m + 0x100, 128, 64, 0x88, 0);
+        let before = object(m + (3 << 20), 16, 4, 8, 0);
+        let large = object(m + (1 << 20), (5 << 20) / 64, 64, 8, 0);
+        // SAFETY: objects and locks of the test's, here and below.
+        [&small, &before, &large].into_iter().for_each(|o| unsafe { buffers.created(at(o)) });
+        buffers.released(at(&before));
+        if !space.written_in_place((m + 0x100) as u64, 128 * 64) {
+            return;
+        }
+        through::TEST.set(Some(Way::Straight));
+        let locked = |o: &Box<[u64; 9]>, place: usize| {
+            let l = lock(m + place, at(o), [0, 0], 2);
+            unsafe { buffers.hands_out(l.as_ptr() as usize) };
+            l
+        };
+        let l = locked(&small, 0x100);
+        let card = l[0] as usize;
+        assert_ne!(card, m + 0x100);
+        let stamp = space.stamp((m + 0x100) as u64, 64);
+        (0..3).for_each(|n| put(card + 64 * n, [n as u32 + 1; 16]));
+        assert!(through::asks_how_many(card));
+        unsafe { buffers.unlocked(l.as_ptr() as usize, Some(3 * 64)) };
+        assert_eq!([0, 64, 128, 192].map(|i| on_card(0x100 + i)), [1, 2, 3, 0]);
+        assert_ne!(space.stamp((m + 0x100) as u64, 64), stamp, "whoever has a copy hears of it");
+        // SAFETY: the test's memory.
+        assert_eq!(unsafe { get::<u32>(m + 0x100) }, 0);
+        // In pieces: as ever.
+        let l = locked(&large, 1 << 20);
+        assert_eq!(l[0] as usize, m + (1 << 20));
+        put(m + (1 << 20), 9u32);
+        unsafe { buffers.unlocked(l.as_ptr() as usize, None) };
+        assert_eq!(on_card(1 << 20), 9);
+        assert!(buffers.through.says().contains(" 1 in pieces"));
+        // Held off: the engine finds in its memory what it wrote last, and all of it goes to the card again.
+        through::TEST.set(Some(Way::AsEver));
+        let l = locked(&small, 0x100);
+        assert_eq!(l[0] as usize, m + 0x100);
+        put(m + 0x100, [7u32; 16]);
+        unsafe { buffers.unlocked(l.as_ptr() as usize, None) };
+        assert_eq!([0, 64, 128, 192].map(|i| on_card(0x100 + i)), [7, 2, 3, 0]);
+        // Compared.
+        through::TEST.set(Some(Way::Checked));
+        let l = locked(&small, 0x100);
+        put(m + 0x100, [8u32; 16]);
+        unsafe { buffers.unlocked(l.as_ptr() as usize, Some(64)) };
+        assert_eq!([0, 64].map(|i| on_card(0x100 + i)), [8, 2]);
+        assert!(buffers.through.says().ends_with("; 1 compared, 0 differed"));
+        through::TEST.set(None);
+        assert!(gpu.complaints().is_empty());
+    }
+
+    /// Where the processor does not see the card's memory all is as ever.
+    #[test]
+    fn nothing_goes_straight_to_a_card_without_resizable_bar() {
+        let Some(gpu) = Gpu::get() else { return };
+        const AT: usize = 0x9_7a00_0000;
+        let m = memory(AT, 1 << 20);
+        let space = Arc::new(Space::by_copies(&gpu.device).expect("the space"));
+        let buffers = Buffers::new(space.clone(), Box::new(|_| ()), Box::new(|_, _| ()));
+        let a = object(m, 64, 4, 8, 0);
+        let o = a.as_ptr() as usize;
+        through::TEST.set(Some(Way::Straight));
+        // SAFETY: an object, a lock and bytes of the test's.
+        unsafe {
+            buffers.created(o);
+            assert!(!space.written_in_place(m as u64, 256) && !buffers.fills(m, [1u32; 4].as_ptr() as usize, 16));
+            let l = lock(m, o, [0, 0], 2);
+            buffers.hands_out(l.as_ptr() as usize);
+            assert_eq!(l[0] as usize, m);
+        }
+        assert!(buffers.through.says().contains(" 2 without memory for it"));
+        through::TEST.set(None);
     }
 
     /// Of a buffer that is filled again and again only what changed goes to the card, and what lies there is what the engine wrote last, whoever wrote there

@@ -15,11 +15,12 @@
 //! `XIAOHU_NATIVE_PC_JOB_LOOK=<microseconds>[x<workers>]` says for how long, and how many of them at the same time; `0` leaves it as the engine has it. Several
 //! of these with commas between them take turns of [`TURN`] each, so that one run tells them apart. The log says what each of them did.
 //!
-//! Looking is the processor's time too: 7 to 14 ms of all threads together in a frame. With sixteen threads that is time nobody else wants. With twelve
-//! or fewer the threads that record and the driver's do. `XIAOHU_NATIVE_PC_FEW_LOOK=1` ([`super::parts`]) has fewer of them look on, and not as long,
-//! by how many fast processors the game has ([`fewer`]). It is not there by itself: no run has shown yet what it is worth.
+//! Looking is the processor's time too: 7 to 14 ms of all threads together in a frame. With thirteen fast processors and more that is time nobody else wants.
+//! With twelve or fewer the threads that record, the driver's and the world's loader do: there the workers sleep at once by themselves ([`SLEEP_AT_ONCE`],
+//! `XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL=0` keeps them looking on for 30 us). `XIAOHU_NATIVE_PC_FEW_LOOK=1` ([`super::parts`]) has fewer of them look on, and not
+//! as long, by how many fast processors the game has ([`fewer`]), for measuring against sleeping at once.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -114,20 +115,28 @@ struct Look {
 }
 
 const USUAL: Look = Look { micros: 30, at_once: ALL };
+/// As the engine has it: a worker that finds no job sleeps at once.
+const SLEEP_AT_ONCE: Look = Look { micros: 0, at_once: ALL };
 const ALL: u32 = 64;
+/// So many processors or fewer: workers sleep at once by themselves. (All of them count, not the fast ones alone: beside slow cores those have room for who looks on.)
+const FEW: usize = xiaohu_native_core::few::TWELVE;
+const SLEEP_SMALL: &str = "XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL";
+static SLEEPS_BY_FEW: AtomicBool = AtomicBool::new(false);
 
-/// `XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL=1` (off by default): on processors with 12 threads or fewer,
-/// the 13 job workers sleep at once (`micros: 0`) instead of spinning 30 us and contending with recording threads.
-fn sleep_on_few_threads() -> bool {
-    let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL");
-    if on {
-        tracing::info!("the engine: workers sleep at once on processors with 12 threads or fewer (XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL=1)");
-    }
-    on
+/// Whether workers sleep at once only because this process has twelve usable processors or fewer (not on Wine).
+pub(super) fn sleeps_at_once_by_few() -> bool {
+    SLEEPS_BY_FEW.load(Relaxed)
 }
 
-fn default_look(threads: usize, sleep_small: bool) -> Look {
-    if sleep_small && threads <= 12 { Look { micros: 0, at_once: ALL } } else { USUAL }
+/// Whether workers sleep at once where the game has twelve processors or fewer
+/// (`XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL=0` keeps them looking on for 30 us, as with more). Not on Wine by itself: nobody has measured there what waking costs.
+fn sleep_on_few_threads() -> bool {
+    if std::env::var_os(SLEEP_SMALL).is_some() { xiaohu_native_core::switch::on(SLEEP_SMALL) } else { !xiaohu_native_core::few::on_wine() }
+}
+
+/// What the workers do without `XIAOHU_NATIVE_PC_JOB_LOOK`, by how many processors the game has.
+fn default_look(processors: usize, sleep_small: bool) -> Look {
+    if sleep_small && processors <= FEW { SLEEP_AT_ONCE } else { USUAL }
 }
 /// Short quiet stretch before extra workers sleep and leave one tail looker per pool (`XIAOHU_NATIVE_PC_JOB_TAIL=1`).
 const SHORT_US: u32 = 15;
@@ -570,6 +579,25 @@ unsafe extern "system" fn wake(event: usize) -> i32 {
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
+    // SAFETY: by contract; replaces worker sleep/wake with graded queue-0 spin when opted in.
+    if unsafe { super::job_wake_graded::install(base)? } {
+        let _ = STATE.set(State::new(base, vec![SLEEP_AT_ONCE]));
+        if FEW_LOOK.wanted() {
+            FEW_LOOK.is_not("XIAOHU_NATIVE_PC_JOB_WAKE_GRADED is active");
+        }
+        if WAKES.wanted() {
+            WAKES.is_not("XIAOHU_NATIVE_PC_JOB_WAKE_GRADED is active");
+        }
+        if LOOK_RESTS.wanted() {
+            LOOK_RESTS.is_not("XIAOHU_NATIVE_PC_JOB_WAKE_GRADED is active");
+        }
+        let others = ["XIAOHU_NATIVE_PC_WARM_WAKES", "XIAOHU_NATIVE_PC_JOB_LOOK", "XIAOHU_NATIVE_PC_JOB_TAIL", SLEEP_SMALL];
+        for other in others.into_iter().filter(|name| std::env::var_os(name).is_some()) {
+            tracing::warn!("the engine: {other} does nothing beside XIAOHU_NATIVE_PC_JOB_WAKE_GRADED=1");
+        }
+        return Ok(());
+    }
+    let fast = xiaohu_native_core::processors::fast();
     let asked = std::env::var("XIAOHU_NATIVE_PC_JOB_LOOK").ok();
     let looks = asked.as_deref().and_then(looks);
     let by_part = FEW_LOOK.wanted();
@@ -581,10 +609,18 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         if let Some(asked) = &asked {
             tracing::warn!("the engine: XIAOHU_NATIVE_PC_JOB_LOOK={asked} says nothing: microseconds[xworkers], up to {MOST} of them");
         }
-        vec![default_look(std::thread::available_parallelism().map_or(16, |n| n.get()), sleep_on_few_threads())]
+        let all = xiaohu_native_core::processors::usable();
+        let look = default_look(all, sleep_on_few_threads());
+        if look == SLEEP_AT_ONCE {
+            if std::env::var_os(SLEEP_SMALL).is_none() {
+                SLEEPS_BY_FEW.store(true, Relaxed);
+            }
+            tracing::info!("the engine: workers sleep at once with {all} processors ({SLEEP_SMALL}=0: look on for 30 us)");
+        }
+        vec![look]
     });
     if by_part {
-        looks.push(fewer(xiaohu_native_core::processors::fast()));
+        looks.push(fewer(fast));
         FEW_LOOK.is_there("fewer of its workers look on before they sleep");
     }
     let mut tail_only = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_JOB_TAIL");
@@ -665,13 +701,14 @@ mod tests {
     }
 
     #[test]
-    fn workers_sleep_at_once_with_twelve_threads_or_fewer() {
+    fn workers_sleep_at_once_with_twelve_processors_or_fewer() {
         if std::env::var_os("XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL").is_none() {
-            assert!(!sleep_on_few_threads());
+            assert!(sleep_on_few_threads());
         }
-        assert!([4, 8, 12].iter().all(|&n| default_look(n, true).micros == 0));
-        assert_eq!([16, 24].map(|n| default_look(n, true)), [USUAL; 2]);
-        assert_eq!([4, 8, 12, 16].map(|n| default_look(n, false)), [USUAL; 4]);
+        assert_eq!([1, 4, 6, 8, 12].map(|n| default_look(n, true)), [SLEEP_AT_ONCE; 5]);
+        // With thirteen and more (six fast cores and eight slow ones have twenty) all is as before.
+        assert_eq!([13, 14, 16, 20, 24].map(|n| default_look(n, true)), [USUAL; 5]);
+        assert_eq!([1, 4, 6, 8, 12, 13, 16].map(|n| default_look(n, false)), [USUAL; 7]);
     }
 
     #[test]
@@ -683,11 +720,13 @@ mod tests {
 
     #[test]
     fn a_part_that_turns_has_a_count_of_its_own() {
-        let state = State { by_part: true, ..State::new(0, vec![USUAL, fewer(12)]) };
-        assert_eq!((state.now.load(Relaxed), state.look(LOADING)), (LOADING, USUAL));
-        for (few, looks) in [(true, fewer(12)), (true, fewer(12)), (false, USUAL), (true, fewer(12))] {
-            state.goes_by(state.now.load(Relaxed), few);
-            assert_eq!(state.look(state.now.load(Relaxed)), looks);
+        for base in [USUAL, SLEEP_AT_ONCE] {
+            let state = State { by_part: true, ..State::new(0, vec![base, fewer(12)]) };
+            assert_eq!((state.now.load(Relaxed), state.look(LOADING)), (LOADING, base));
+            for (few, looks) in [(true, fewer(12)), (true, fewer(12)), (false, base), (true, fewer(12))] {
+                state.goes_by(state.now.load(Relaxed), few);
+                assert_eq!(state.look(state.now.load(Relaxed)), looks);
+            }
         }
     }
 

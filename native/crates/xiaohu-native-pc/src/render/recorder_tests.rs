@@ -1703,11 +1703,127 @@ fn the_gathers_wait_on_amds_driver_alone() {
     assert!(!gathers(None, true) && !gathers(Some(GATHERS[0] + 1), true));
 }
 
+/// The list is told the same, call by call and number by number, whether the recorder keeps its programs from segment to segment or not, and looks ahead or not
+/// ([`book`]).
 #[test]
-fn recorder_v2_is_off_by_default_and_checks_table_and_transient_records() {
-    if std::env::var_os("XIAOHU_NATIVE_PC_RECORDER_V2").is_none() {
-        assert!(!recorder_v2());
+fn the_book_of_programs_changes_no_call() {
+    use super::super::scribe::tests::{Witness, alone};
+
+    /// One segment of seven dispatches, of which the witness hears in the place of the driver's list. What it was told, but for the wait at the list's beginning:
+    /// which one that is a test beside this one can change, by having a frame written down.
+    fn row(d: &mut Desk, programs: &[usize], witness: &'static Witness) -> Vec<String> {
+        let list = alone(witness);
+        let constants = Pipe::Compute.values().1;
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe {
+            assert!(d.rec.begin());
+            d.rec.scribe = Some(list);
+            for (n, which) in [0usize, 1, 0, 2, 1, 1, 0].into_iter().enumerate() {
+                d.set(at::PROGRAM, programs[which]);
+                d.set(constants + 8, n as u32);
+                d.rec.dispatch([n as u32 + 1, 1, 1], None);
+            }
+        }
+        list.has_done_all();
+        // (Nothing of it is in the real list, which ends as it is.)
+        d.rec.scribe = None;
+        d.rec.segment();
+        let mut told = witness.told();
+        let first = told.iter().position(|said| said.starts_with("dispatch ")).expect("a dispatch");
+        let begins: Vec<String> = told.drain(..first).filter(|said| !said.starts_with("barriers ")).collect();
+        [begins, told].concat()
     }
+
+    let Some(code) = compiled("cs_6_6", &format!("#define raw plain_raw\n{FINDS}{READS}")) else { return };
+    let data = Data {
+        stage: COMPUTE,
+        words: vec![
+            [0, u32::from(CONSTANTS), FROM_CONSTANTS, 2],
+            [1, u32::from(TABLE_A), TABLE, 0],
+            [2, u32::from(TABLE_B), TABLE, 0],
+            [4, 0, SHIFTS, 0],
+            [5, u32::from(CONSTANTS), FROM_CONSTANTS, 0],
+        ],
+        roots: [vec![128], vec![ROOT_SRV, 252, 253, 128], vec![ROOT_UAV]],
+        slot_views: vec![[u32::from(TABLE_A), 5], [u32::from(TABLE_B), 2]],
+        cbvs: vec![[128, u32::from(TABLE_A), 4]],
+        raw_srvs: vec![[128, u32::from(TABLE_A), 3, 0]],
+        srvs: [(2, 10), (2, 10), (7, 10), (1, 11), (2, 10), (3, 11)].iter().zip(0..).map(|(&(entry, shape), n)| [n, u32::from(TABLE_A), entry, shape]).collect(),
+        bundle: 2,
+        ..Data::default()
+    };
+    let hashes = [0xb00cu64, 0xb00d, 0xb00e];
+    let programs: Vec<(u64, u8, u8, Vec<u8>, Vec<u8>)> = hashes.iter().map(|&hash| (hash, 3, 0, data.written(), code.clone())).collect();
+    let objects: Vec<Object> = hashes.iter().map(|&hash| Object { programs: vec![(5, hash)], parts: vec![] }).collect();
+    let Some(mut d) = Desk::new("program-book", &programs, &objects) else { return };
+    persistent(&d);
+    // Each program with layouts of its own: the tables are put together anew for each.
+    let mut programs = Vec::new();
+    for object in 1..=hashes.len() {
+        let a = d.layout(8, &[(3, 1), (4, 3), (5, 2), (6, 7)], &[], &[(1, 0), (2, 4), (9, 5), (11, 6)]);
+        let b = d.layout(3, &[(3, 0), (3, 1), (3, 2)], &[], &[]);
+        let program = d.m.take(0x130);
+        [0xffu8, 0xff, TABLE_A, TABLE_B].iter().enumerate().for_each(|(i, s)| put(program + 0x108 + i, *s));
+        put(program + 0xe8 + 16, a);
+        put(program + 0xe8 + 24, b);
+        put(program + 0x10e, [CONSTANTS, 4]);
+        put(program + 0x110, [ROOT_SRV, 1]);
+        put(program + 0x112, [ROOT_UAV, 1]);
+        put(program + 0x120, object);
+        programs.push(program);
+    }
+    [(3, 7), (4, 8), (5, 9), (6, 10)].iter().for_each(|&(slot, record)| d.bind(0, slot, d.record(record)));
+    d.constants(1, ARENA + 0x40, 16);
+    d.constants(2, d.arena as u64 + 0x100, 16);
+    d.constants(9, ARENA + 0x200, 64);
+    let (ready, constants, shader, unordered) = Pipe::Compute.values();
+    d.set(ready + 24, d.record(20) as u64 + 0x7000_0000_0000);
+    d.set(constants, [1u32, 2, 1234, 4]);
+    d.set(shader, HIGH + 0x204);
+    d.set(unordered, RESULTS);
+
+    // (A state is set in the real list the first time, whoever makes the calls: once before any of this counts.)
+    let witness = Witness::new();
+    d.rec.book = None;
+    row(&mut d, &programs, witness);
+    // Every row begins with the same piece of the tables' buffer and the same block of the ring, both empty.
+    d.rec.room(PIECE, 16);
+    d.rec.ring_slots(BLOCK);
+    let (piece, block) = (d.rec.piece.0, d.rec.ring.0);
+    let again = |d: &mut Desk| {
+        (d.rec.piece, d.rec.ring) = ((piece, 0), (block, 0));
+        d.rec.copies.clear();
+        d.rec.same.clear();
+        row(d, &programs, witness)
+    };
+    d.rec.v2 = false;
+    let without = again(&mut d);
+    let count = |what: &str| without.iter().filter(|said| said.starts_with(what)).count();
+    assert_eq!(count("dispatch "), 7, "{without:?}");
+    assert!(count("state ") > 1 && count("computing words ") == 7 && count("table ") > 0, "{without:?}");
+    assert_eq!(again(&mut d), without, "a row is told the same twice, or this shows nothing");
+    d.rec.v2 = true;
+    assert_eq!(again(&mut d), without, "recorder v2 changes no call");
+    for ahead in [false, true] {
+        d.rec.book = Some(Book::new(ahead));
+        assert_eq!(again(&mut d), without, "the book is filled, looking ahead: {ahead}");
+        assert_eq!(again(&mut d), without, "the book is used, looking ahead: {ahead}");
+        // (How many depends on what tests beside this one describe meanwhile.)
+        assert!(d.rec.program.is_none() && d.rec.book.as_ref().is_some_and(|book| book.holds() > 0));
+    }
+}
+
+#[test]
+fn recorder_v2_is_on_by_default_and_checks_table_and_transient_records() {
+    use std::ffi::OsStr;
+    use xiaohu_native_core::switch::default_on_in;
+    if std::env::var_os("XIAOHU_NATIVE_PC_RECORDER_V2").is_none() {
+        assert!(recorder_v2());
+    }
+    assert!(default_on_in("XIAOHU_NATIVE_PC_RECORDER_V2", None));
+    assert!(default_on_in("XIAOHU_NATIVE_PC_RECORDER_V2", Some(OsStr::new("1"))));
+    assert!(!default_on_in("XIAOHU_NATIVE_PC_RECORDER_V2", Some(OsStr::new("0"))));
+    assert!(!default_on_in("XIAOHU_NATIVE_PC_RECORDER_V2", Some(OsStr::new("off"))));
     let base = 0x2_0000_0000u64;
     assert!(!is_non_persistent_view_record(0, base));
     assert!(!is_non_persistent_view_record(base, base));
@@ -1723,4 +1839,471 @@ fn recorder_v2_is_off_by_default_and_checks_table_and_transient_records() {
     assert!(!t.current(0x100, 0x204));
     t.dirty = true;
     assert!(!t.current(0x100, 0x200));
+}
+
+#[test]
+fn recorder_v2_raised_matches_plain_path() {
+    let Some(mut d) = Desk::new("raised-v2", &[], &[]) else { return };
+    for pipe in [Pipe::Graphics, Pipe::Compute, Pipe::Async] {
+        for (pending, draw, disp) in [
+            (0u64, 0u64, 0u64),
+            (0u64, 0x1011, 0x2022),
+            (0x1011 | engine::SHARED, 0x0004, 0x0008),
+            (engine::CALL_BACK | 0x1011, 0x0001, 0x0002),
+            (0x0001, engine::CALL_BACK | 0x0004, engine::CALL_BACK | 0x0008),
+        ] {
+            let run = |d: &mut Desk, v2: bool| {
+                d.rec.v2 = v2;
+                d.set(at::PENDING, pending);
+                d.set(at::DRAW_BITS, draw);
+                d.set(at::DISPATCH_BITS, disp);
+                d.set(at::CALLBACK, 0usize);
+                // SAFETY: test context memory owned by `d`.
+                let res = unsafe { d.rec.raised(pipe) };
+                // SAFETY: same test context memory.
+                let after = unsafe {
+                    (get::<u64>(d.ctx + at::PENDING), get::<u64>(d.ctx + at::DRAW_BITS), get::<u64>(d.ctx + at::DISPATCH_BITS))
+                };
+                (res, after)
+            };
+            assert_eq!(run(&mut d, true), run(&mut d, false), "pipe={pipe:?} pending={pending:#x} draw={draw:#x} disp={disp:#x}");
+        }
+    }
+}
+
+#[test]
+fn what_the_engine_said_is_read_once_whether_one_looks_first_or_not() {
+    for looks in [false, true] {
+        let (inbox, mut said) = (Inbox::default(), Vec::new());
+        inbox.take(looks, &mut said);
+        assert!(said.is_empty());
+        let first = Said::First { object: 7, range: [0; 3], written: true };
+        inbox.put([Said::Everything]);
+        inbox.put([first]);
+        inbox.take(looks, &mut said);
+        assert_eq!(said, [Said::Everything, first]);
+        inbox.take(looks, &mut said);
+        assert_eq!(said.len(), 2);
+    }
+}
+
+#[test]
+fn a_picture_over_the_whole_screen_is_told_from_a_thing() {
+    let fills = |work: Work| work.may_fill_the_screen();
+    let vertices = |count, instances| Work::Vertices { count, instances, first: 0 };
+    let indices = |count, instances| Work::Indices { count, instances, first: 0, base: 0 };
+    assert_eq!([vertices(3, 1), vertices(6, 1), indices(6, 1)].map(fills), [true; 3]);
+    assert_eq!([vertices(7, 1), vertices(4, 20), indices(36, 1), Work::Groups { count: 1 }].map(fills), [false; 4]);
+    // How many corners the card reads nobody knows here; a mesh is a thing.
+    assert_eq!([0, 1, 3].map(|kind| fills(Work::Indirect { kind, address: 0 })), [true, true, false]);
+}
+
+#[test]
+fn layout_book_canonicalizes_equal_layouts_and_separates_different_ones() {
+    let mut m = Memory(Vec::new());
+    let mut make = |size: u16, shader: &[(u32, u32)], unordered: &[(u32, u32)], constants: &[(u32, u32)]| -> usize {
+        let l = m.take(0x18 + 4 * 16);
+        put(l + 8, size);
+        put(l + 0xb, shader.len() as u8);
+        put(l + 0xd, unordered.len() as u8);
+        put(l + 0xf, constants.len() as u8);
+        for (i, (slot, entry)) in shader.iter().chain(unordered).chain(constants).enumerate() {
+            put(l + 0x18 + 4 * i, slot | entry << 16);
+        }
+        l
+    };
+    let a1 = make(8, &[(3, 1), (4, 3)], &[(2, 5)], &[(1, 0)]);
+    let a2 = make(8, &[(3, 1), (4, 3)], &[(2, 5)], &[(1, 0)]);
+    let diff_size = make(9, &[(3, 1), (4, 3)], &[(2, 5)], &[(1, 0)]);
+    let diff_counts = make(8, &[(3, 1)], &[(4, 3), (2, 5)], &[(1, 0)]);
+    let diff_line = make(8, &[(3, 1), (4, 4)], &[(2, 5)], &[(1, 0)]);
+    let mut book = LayoutBook::default();
+    // SAFETY: layouts allocated in `m` live for this test.
+    unsafe {
+        let id1 = book.id_at(a1);
+        let id2 = book.id_at(a2);
+        assert_ne!(id1, 0);
+        assert_eq!(id1, id2, "equal layouts at different addresses share one canonical id");
+        assert_ne!(book.id_at(diff_size), id1);
+        assert_ne!(book.id_at(diff_counts), id1);
+        assert_ne!(book.id_at(diff_line), id1);
+        // Simulate a new pipeline description invalidating address reuse.
+        super::book::one_more();
+        put(a2 + 8, 12u16);
+        assert_ne!(book.id_at(a2), id1, "address reuse after description gets a new id");
+    }
+}
+
+/// Restores a thread-local test switch override when dropped.
+struct SwitchGuard(&'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>, Option<bool>);
+impl SwitchGuard {
+    fn set(key: &'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>, value: bool) -> Self {
+        let prev = key.replace(Some(value));
+        Self(key, prev)
+    }
+}
+impl Drop for SwitchGuard {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
+/// With `XIAOHU_NATIVE_PC_FAST_TABLES=1`, every non-table-offset call recorded on the command list matches the plain path,
+/// every table-word slice referenced by `Source::Table` root constants is bit-for-bit identical, `told_word` matches `word(of(..))`,
+/// and reusing identical layouts across programs + deduplicating identical word rows writes fewer table words.
+#[test]
+fn fast_tables_matches_calls_and_table_words() {
+    use super::super::scribe::tests::{Witness, alone};
+    use crate::engine::parts::TEST_FAST_TABLES;
+
+    let Some(code) = compiled("cs_6_6", &format!("#define raw plain_raw\n{FINDS}{READS}")) else { return };
+    let data = Data {
+        stage: COMPUTE,
+        words: vec![
+            [0, u32::from(CONSTANTS), FROM_CONSTANTS, 2],
+            [1, u32::from(TABLE_A), TABLE, 0],
+            [2, u32::from(TABLE_B), TABLE, 0],
+            [4, 0, SHIFTS, 0],
+            [5, u32::from(CONSTANTS), FROM_CONSTANTS, 0],
+        ],
+        roots: [vec![128], vec![ROOT_SRV, 252, 253, 128], vec![ROOT_UAV]],
+        slot_views: vec![[u32::from(TABLE_A), 5], [u32::from(TABLE_B), 2]],
+        cbvs: vec![[128, u32::from(TABLE_A), 4]],
+        raw_srvs: vec![[128, u32::from(TABLE_A), 3, 0]],
+        srvs: [(2, 10), (2, 10), (7, 10), (1, 11), (2, 10), (3, 11)].iter().zip(0..).map(|(&(entry, shape), n)| [n, u32::from(TABLE_A), entry, shape]).collect(),
+        bundle: 2,
+        ..Data::default()
+    };
+    // Also a plain-table program (no `slot_views`) to cover both branches of `Recorder::words`.
+    let plain_data = Data {
+        stage: COMPUTE,
+        words: vec![
+            [0, u32::from(CONSTANTS), FROM_CONSTANTS, 2],
+            [1, u32::from(TABLE_A), TABLE, 0],
+            [2, u32::from(TABLE_B), TABLE, 0],
+            [4, 0, SHIFTS, 0],
+            [5, u32::from(CONSTANTS), FROM_CONSTANTS, 0],
+        ],
+        roots: [vec![128], vec![ROOT_SRV, 252, 253, 128], vec![ROOT_UAV]],
+        cbvs: vec![[128, u32::from(TABLE_A), 4]],
+        raw_srvs: vec![[128, u32::from(TABLE_A), 3, 0]],
+        srvs: [(2, 10), (2, 10), (7, 10), (1, 11), (2, 10), (3, 11)].iter().zip(0..).map(|(&(entry, shape), n)| [n, u32::from(TABLE_A), entry, shape]).collect(),
+        bundle: 2,
+        ..Data::default()
+    };
+    let hashes = [0xb10cu64, 0xb10d, 0xb10e, 0xb10f];
+    let programs_in: Vec<(u64, u8, u8, Vec<u8>, Vec<u8>)> = hashes
+        .iter()
+        .enumerate()
+        .map(|(i, &hash)| (hash, 3, 0, if i == 3 { plain_data.written() } else { data.written() }, code.clone()))
+        .collect();
+    let objects: Vec<Object> = hashes.iter().map(|&hash| Object { programs: vec![(5, hash)], parts: vec![] }).collect();
+    let Some(mut d) = Desk::new("fast-tables", &programs_in, &objects) else { return };
+    persistent(&d);
+
+    // Check `told_word` equivalence against `word(of(..))` for every persistent place set up by `persistent`.
+    for place in 0..32u32 {
+        for packed in [false, true] {
+            assert_eq!(d.r.views.told_word(place, packed), d.r.views.word(d.r.views.of(place), packed), "place={place} packed={packed}");
+        }
+    }
+
+    // Programs 0, 1, and 3 have distinct `TableLayout` addresses with IDENTICAL contents; program 2 has a different `TABLE_A`.
+    let mut programs = Vec::new();
+    for (idx, object) in (1..=hashes.len()).enumerate() {
+        let a = if idx == 2 {
+            d.layout(8, &[(3, 1), (4, 3), (5, 2), (6, 6)], &[], &[(1, 0), (2, 4), (9, 5), (11, 7)])
+        } else {
+            d.layout(8, &[(3, 1), (4, 3), (5, 2), (6, 7)], &[], &[(1, 0), (2, 4), (9, 5), (11, 6)])
+        };
+        let b = d.layout(3, &[(3, 0), (3, 1), (3, 2)], &[], &[]);
+        let program = d.m.take(0x130);
+        [0xffu8, 0xff, TABLE_A, TABLE_B].iter().enumerate().for_each(|(i, s)| put(program + 0x108 + i, *s));
+        put(program + 0xe8 + 16, a);
+        put(program + 0xe8 + 24, b);
+        put(program + 0x10e, [CONSTANTS, 4]);
+        put(program + 0x110, [ROOT_SRV, 1]);
+        put(program + 0x112, [ROOT_UAV, 1]);
+        put(program + 0x120, object);
+        programs.push(program);
+    }
+    [(3, 7), (4, 8), (5, 9), (6, 10)].iter().for_each(|&(slot, record)| d.bind(0, slot, d.record(record)));
+    d.constants(1, ARENA + 0x40, 16);
+    d.constants(2, d.arena as u64 + 0x100, 16);
+    d.constants(9, ARENA + 0x200, 64);
+    let (ready, constants, shader, unordered) = Pipe::Compute.values();
+    d.set(ready + 24, d.record(20) as u64 + 0x7000_0000_0000);
+    d.set(constants, [1u32, 2, 1234, 4]);
+    d.set(shader, HIGH + 0x204);
+    d.set(unordered, RESULTS);
+
+    // Parses `computing words <param> [w0, w1, w2, ...] <at>` and resolves table words at indices 1 (len 8) and 2 (len 3).
+    // Ring slots (`>= SYSTEM + 4` with high bit clear) are resolved to their `(va, shift)` so saving a ring-slot allocation still checks exact view identity.
+    let normalize = |d: &Desk, told: Vec<String>| -> Vec<String> {
+        let fmt_word = |w: u32| -> String {
+            if w < 0x8000_0000 && w >= SYSTEM + 4 {
+                format!("ring({:#x},+{})", d.r.views.va(w), d.r.views.shift(w))
+            } else {
+                w.to_string()
+            }
+        };
+        told.into_iter()
+            .map(|line| {
+                if let Some(rest) = line.strip_prefix("computing words ")
+                    && let Some((head, tail)) = rest.split_once('[')
+                    && let Some((nums, end)) = tail.split_once(']')
+                {
+                    let mut vals: Vec<u32> = nums.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                    if vals.len() >= 3 {
+                        let read_table = |encoded: u32, count: usize| -> Vec<String> {
+                            let byte_at = usize::try_from(u64::from(encoded) / 8).unwrap();
+                            // SAFETY: `tables.cpu` is CPU-mapped for the full tables buffer; `byte_at` is an in-bounds 16-byte-aligned offset written in this run.
+                            let raw = unsafe { std::slice::from_raw_parts((d.r.views.tables.cpu + byte_at) as *const u32, count) };
+                            raw.iter().map(|&w| fmt_word(w)).collect()
+                        };
+                        let ta = read_table(vals[1], 8);
+                        let tb = read_table(vals[2], 3);
+                        vals[1] = 0;
+                        vals[2] = 0;
+                        return format!("computing words {head}{vals:?}{end} ta={ta:?} tb={tb:?}");
+                    }
+                }
+                line
+            })
+            .collect()
+    };
+
+    let witness = Witness::new();
+    let run = |d: &mut Desk, fast: bool| -> (Vec<String>, u64, u32) {
+        let _guard = SwitchGuard::set(&TEST_FAST_TABLES, fast);
+        let before_words = d.rec.tally.table_words;
+        let list = alone(witness);
+        // SAFETY: test context memory owned by `d`.
+        unsafe {
+            assert!(d.rec.begin());
+            d.rec.scribe = Some(list);
+            for (n, which) in [0usize, 1, 3, 0, 2, 1, 3, 0].into_iter().enumerate() {
+                if n == 5 {
+                    // Dirty tables with unchanged bindings to exercise `table_words` deduplication.
+                    d.rec.tables[1].iter_mut().for_each(|t| t.dirty = true);
+                }
+                d.set(at::PROGRAM, programs[which]);
+                d.set(constants + 8, n as u32);
+                d.rec.dispatch([n as u32 + 1, 1, 1], None);
+            }
+        }
+        let written_words = d.rec.tally.table_words - before_words;
+        let ring_used = d.rec.ring.1;
+        list.has_done_all();
+        d.rec.scribe = None;
+        d.rec.segment();
+        let mut told = witness.told();
+        let first = told.iter().position(|said| said.starts_with("dispatch ")).expect("a dispatch");
+        let begins: Vec<String> = told.drain(..first).filter(|said| !said.starts_with("barriers ")).collect();
+        let all = normalize(d, [begins, told].concat());
+        (all, written_words, ring_used)
+    };
+
+    // Warm up once so initial PSO/table setup is settled, then compare from identical empty `piece`/`ring`.
+    d.rec.book = None;
+    let _ = run(&mut d, false);
+    d.rec.room(PIECE, 16);
+    d.rec.ring_slots(BLOCK);
+    let (piece, block) = (d.rec.piece.0, d.rec.ring.0);
+    let reset = |d: &mut Desk| {
+        (d.rec.piece, d.rec.ring) = ((piece, 0), (block, 0));
+        d.rec.copies.clear();
+        d.rec.same.clear();
+        d.rec.table_words.clear();
+    };
+
+    reset(&mut d);
+    let (without, without_words, without_ring) = run(&mut d, false);
+    reset(&mut d);
+    let (with, with_words, with_ring) = run(&mut d, true);
+    assert_eq!(with, without, "FAST_TABLES must preserve every call and every resolved table word");
+    assert!(with_words < without_words, "FAST_TABLES should write fewer table words ({with_words} vs {without_words})");
+    assert!(with_ring < without_ring, "FAST_TABLES should allocate fewer ring slots ({with_ring} vs {without_ring})");
+}
+
+/// With `XIAOHU_NATIVE_PC_FAST_STAGE=1`, every command-list call made during repeated graphics draws (vertex/index buffers,
+/// depth bounds, transient views) and ray-tracing structure dispatches (cache miss, cache hit, and invalidation) matches the
+/// plain path call-for-call.
+#[test]
+fn fast_stage_changes_no_call() {
+    use super::super::rays::Built;
+    use super::super::scribe::tests::{Witness, alone};
+    use crate::engine::parts::TEST_FAST_STAGE;
+
+    // Part A: graphics draws exercising unchanged vertex/index backing skip, depth-state cache, and transient views.
+    let sources = [("vs_6_0", PLACES), ("ps_6_6", &format!("{FINDS}{COLOURS}"))];
+    let code: Vec<_> = sources.iter().map_while(|(profile, source)| compiled(profile, source)).collect();
+    let Ok([places, colours]) = <[Vec<u8>; 2]>::try_from(code) else { return };
+    let table = [0, u32::from(TABLE_A), TABLE, 0];
+    let system = [vec![], vec![252, 253], vec![]];
+    let g_programs = [
+        (0x51, 1, 0, Data { words: vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 1]], ..Data::of(VERTEX) }.written(), places),
+        (0x52, 2, 0, Data { words: vec![table], roots: system, ..Data::of(PIXEL) }.written(), colours),
+    ];
+    let g_objects = [drawing(3, 0x52, true)];
+    let Some(mut gd) = Desk::new("fast-stage-gfx", &g_programs, &g_objects) else { return };
+    let pipeline = gd.m.take(0x40);
+    put(pipeline + 0x1d, 0x80u8);
+    put(pipeline + 0x38, 1usize);
+    let of_draws = gd.layout(2, &[(4, 1)], &[], &[(1, 0)]);
+    let layout = gd.m.take(0x90);
+    put(layout + 0x30, of_draws);
+    put(layout + 0x50, [TABLE_A, 0xff, 0xff, 0xff]);
+    put(layout + 0x56, [CONSTANTS, 2]);
+    put(layout + 0x80, pipeline);
+    gd.set(at::LAYOUT, layout);
+    let shape = |format, flags| [3, 0, 0, 0, 8, 0, 8, 1 | 1 << 16, format, 1, 0, 0, flags, 0u32];
+    let colour = api::plain(shape(28, TARGET), 0);
+    let depth = api::plain(shape(40, DEPTH), 0);
+    let onto = gd.onto(0, colour, false, None);
+    let deep = gd.onto(0, depth, true, None);
+    gd.set(at::TARGETS, onto);
+    gd.set(at::TARGET_COUNT, 1u32);
+    gd.set(at::DEPTH, deep);
+    gd.set(at::PIPELINE, pipeline);
+    gd.set(at::TOPOLOGY, 4u8);
+    gd.set(at::VIEWPORT, [0f32, 0.0, 8.0, 8.0, 0.0, 1.0]);
+    gd.set(at::SCISSOR, [0i32, 0, 8, 8]);
+    let buffer = |d: &mut Desk, address: u64, count: u32, stride: u16| {
+        let o = d.m.take(0x40);
+        put(o + 0x38, address);
+        put(o + 8, count);
+        put(o + 0xc, stride);
+        o
+    };
+    let vb0 = buffer(&mut gd, HIGH, 10, 8);
+    let vb1 = buffer(&mut gd, HIGH + 0x80, 288, 1);
+    let ib = buffer(&mut gd, HIGH + 0x500, 3, 2);
+    gd.set(at::VERTEX, [vb0, vb1]);
+    gd.set(at::VERTEX_COUNT, 2u32);
+    gd.set(at::VERTEX_PLACE, [8u64, 0x80 << 32 | 16]);
+    gd.set(at::INDEX, ib);
+    gd.constants(1, ARENA + 0x40, 16);
+
+    let witness = Witness::new();
+    let run_gfx = |d: &mut Desk, fast: bool| -> Vec<String> {
+        let _guard = SwitchGuard::set(&TEST_FAST_STAGE, fast);
+        let list = alone(witness);
+        // SAFETY: test context memory owned by `d`.
+        unsafe {
+            assert!(d.rec.begin());
+            d.rec.scribe = Some(list);
+            for n in 0..4u32 {
+                // Depth bounds on for draws 0..2, off for draw 2, on again for draw 3 (tests depth_state hit + miss).
+                d.set(at::DEPTH_STATE, u16::from(n != 2));
+                d.set(at::DEPTH_BOUNDS, [0.1 * n as f32, 1.0]);
+                d.rec.draw(Work::Indices { count: 3, instances: 1, first: 0, base: 0 });
+            }
+        }
+        list.has_done_all();
+        d.rec.scribe = None;
+        d.rec.segment();
+        let mut told = witness.told();
+        let first = told.iter().position(|said| said.starts_with("draw ")).expect("a draw");
+        let begins: Vec<String> = told.drain(..first).filter(|said| !said.starts_with("barriers ")).collect();
+        [begins, told].concat()
+    };
+
+    let _ = run_gfx(&mut gd, false);
+    gd.rec.room(PIECE, 16);
+    gd.rec.ring_slots(BLOCK);
+    let (g_piece, g_block) = (gd.rec.piece.0, gd.rec.ring.0);
+    let reset_g = |d: &mut Desk| {
+        (d.rec.piece, d.rec.ring) = ((g_piece, 0), (g_block, 0));
+        d.rec.copies.clear();
+        d.rec.same.clear();
+    };
+    reset_g(&mut gd);
+    let gfx_without = run_gfx(&mut gd, false);
+    reset_g(&mut gd);
+    let gfx_with = run_gfx(&mut gd, true);
+    assert_eq!(gfx_with, gfx_without, "FAST_STAGE must not change any graphics call");
+
+    // Part B: compute dispatches reading a ray-tracing structure with `places` (tests `structure_with_places` + `ray_cache` invalidation).
+    let Some(ray_code) = compiled("cs_6_6", "[numthreads(1,1,1)] void main() {}") else { return };
+    let ray_data = Data {
+        stage: COMPUTE,
+        roots: [vec![], vec![248], vec![ROOT_UAV, 248, 254]],
+        raw_srvs: vec![[248, u32::from(TABLE_A), 1, 1]],
+        ..Data::default()
+    };
+    let ray_obj = Object { programs: vec![(5, 0x7ace)], parts: vec![] };
+    let Some(mut rd) = Desk::new("fast-stage-rays", &[(0x7ace, 3, 0, ray_data.written(), ray_code)], &[ray_obj]) else { return };
+    let ray_table = rd.layout(2, &[(3, 1)], &[], &[]);
+    let ray_prog = rd.m.take(0x130);
+    put(ray_prog + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);
+    put(ray_prog + 0xe8 + 16, ray_table);
+    put(ray_prog + 0x10e, [CONSTANTS, 1]);
+    put(ray_prog + 0x112, [ROOT_UAV, 1]);
+    put(ray_prog + 0x120, 1usize);
+    rd.set(at::PROGRAM, ray_prog);
+    rd.set(Pipe::Compute.values().3, RESULTS);
+
+    // Register a built top-level structure in `rd.r.rays` and bind its raw record in slot 3.
+    let Some(tlas) = rd.r.rays.take(4096) else { return };
+    let mut desc = [0u32; 10];
+    (desc[1], desc[4], desc[5]) = (11, tlas as u32, (tlas >> 32) as u32);
+    let rec_words = super::super::records::of_object(false, super::super::resources::Name::default(), Some(&desc), super::super::records::NOWHERE).expect("a view of a structure");
+    assert_eq!(super::super::records::structure_of(&rec_words), Some(tlas));
+    let rec_addr = rd.m.of(rec_words);
+    rd.bind(0, 3, rec_addr);
+
+    let witness_r = Witness::new();
+    let run_rays = |d: &mut Desk, fast: bool| -> (Vec<String>, u8, bool) {
+        let _guard = SwitchGuard::set(&TEST_FAST_STAGE, fast);
+        // Built on list 0 (already over) so `resolve` returns `cacheable = true`.
+        let built = Built { flags: 0, sum: 1, small: false, update_scratch: 0 };
+        d.r.rays.built(tlas, built, 256, None);
+        let list = alone(witness_r);
+        let mut cached_peak = 0u8;
+        let gen_before;
+        let gen_after;
+        // SAFETY: test context memory owned by `d`.
+        unsafe {
+            assert!(d.rec.begin());
+            d.rec.scribe = Some(list);
+            // Miss -> Hit -> Hit.
+            for n in 1..=3u32 {
+                d.rec.dispatch([n, 1, 1], None);
+                cached_peak = cached_peak.max(d.rec.ray_cache.2);
+            }
+            gen_before = d.rec.ray_cache.0;
+            // Invalidate by marking the structure rebuilt (bumps `rays.generation` while keeping the same `beside` pool slot), then dispatch again.
+            d.r.rays.built(tlas, built, 256, None);
+            d.rec.dispatch([4, 1, 1], None);
+            gen_after = d.rec.ray_cache.0;
+        }
+        list.has_done_all();
+        d.rec.scribe = None;
+        d.rec.segment();
+        let mut told = witness_r.told();
+        let first = told.iter().position(|said| said.starts_with("dispatch ")).expect("a dispatch");
+        let begins: Vec<String> = told.drain(..first).filter(|said| !said.starts_with("barriers ")).collect();
+        ([begins, told].concat(), cached_peak, gen_after > gen_before)
+    };
+
+    // Warm up once so the initial PSO bind on the real list has happened before comparing.
+    let _ = run_rays(&mut rd, false);
+    let (rays_without, _, _) = run_rays(&mut rd, false);
+    let (rays_with, cached_peak, gen_bumped) = run_rays(&mut rd, true);
+    assert_eq!(rays_with, rays_without, "FAST_STAGE must not change any ray-tracing dispatch call");
+    assert!(cached_peak >= 1 && gen_bumped, "FAST_STAGE should populate per-list ray_cache and invalidate on generation bump");
+}
+
+#[test]
+fn uav_to_read_layout_barriers_cover_their_own_waits() {
+    // UAV -> SRV (6) / COPY_SRC (7) / DIRECT_QUEUE_GENERIC_READ (19) / DIRECT_QUEUE_SRV (21) / UNDEFINED are covered by Layout::Written -> Layout::Home.
+    for after in [6, 7, 19, 21, u32::MAX] {
+        assert!(written_to_home_reads([WRITTEN, after]), "after={after}");
+    }
+    // UAV -> UAV, UAV -> DEPTH_READ (5), UAV -> COPY_DEST (8), UAV -> RESOLVE_SOURCE (9), UAV -> RESOLVE_DEST (10),
+    // and non-UAV sources still need their memory wait.
+    for pair in [[WRITTEN, WRITTEN], [WRITTEN, 0], [WRITTEN, 2], [WRITTEN, 4], [WRITTEN, 5], [WRITTEN, 8], [WRITTEN, 9], [WRITTEN, 10], [WRITTEN, 11], [8, 6], [10, 6], [6, WRITTEN]] {
+        assert!(!written_to_home_reads(pair), "pair={pair:?}");
+    }
 }

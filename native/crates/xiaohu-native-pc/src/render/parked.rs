@@ -24,7 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOR
 use xiaohu_native_core::Awake;
 
 use super::super::{broken, card};
-use super::{Broken, Made, NOW, Name, Shared, lock};
+use super::{Broken, Made, NOW, Name, Shared, Turn, lock};
 
 /// More threads than ever compile, those in the place of others too.
 const PLACES: usize = 32;
@@ -61,8 +61,8 @@ struct Place {
 
 struct Hand {
     made: Arc<Made>,
-    /// Nobody waits for it (`Queues::at_ahead`).
-    ahead: bool,
+    /// Which queue it came from (`Shared::is_through`).
+    turn: Turn,
     /// What it is kept under. (Known when the driver gets it.)
     name: Option<Name>,
 }
@@ -99,11 +99,11 @@ fn mine() -> Option<&'static Place> {
 pub(super) struct AtIt(Option<&'static Place>);
 
 impl AtIt {
-    pub(super) fn with(made: &Arc<Made>, ahead: bool) -> AtIt {
+    pub(super) fn with(made: &Arc<Made>, turn: Turn) -> AtIt {
         // (With no place left it is as if nobody watched.)
         let place = if DRIVER[1].load(Acquire) == 0 { None } else { mine() };
         if let Some(place) = place {
-            *lock(&place.hand) = Some(Hand { made: made.clone(), ahead, name: None });
+            *lock(&place.hand) = Some(Hand { made: made.clone(), turn, name: None });
             place.turn.fetch_add(1, Release);
             place.at_work.store(true, Release);
         }
@@ -340,7 +340,7 @@ fn in_hand(broken: Option<&Broken>, places: &[Place]) -> bool {
 
 /// The thread of this place is lost: what it had in hand is seen to, and another one compiles in its stead. Whether the next start leaves that one out.
 fn sees_to(all: &Arc<Shared>, place: &Place) -> bool {
-    let Some(Hand { made, ahead, name }) = lock(&place.hand).take() else { return true };
+    let Some(Hand { made, turn, name }) = lock(&place.hand).take() else { return true };
     let of = made.recipe.as_ref().map(|recipe| recipe.programs.to_string()).unwrap_or_default();
     let [writes, at, code] = [0, 1, 2].map(|i: usize| place.fault[i].load(Relaxed));
     let did = if writes == 1 { "wrote to" } else { "read from" };
@@ -358,9 +358,7 @@ fn sees_to(all: &Arc<Shared>, place: &Place) -> bool {
         }
         _ => false,
     };
-    if ahead {
-        lock(&all.queues).at_ahead -= 1;
-    }
+    all.is_through(turn);
     // Now that it is on the list the pack may have another form of the program, which is made in its place. (If it was that one that crashed, it would come
     // out under the same name again: that was all there is.)
     let other = made.recipe.as_ref().and_then(|recipe| recipe.code(&all.pack, broken).ok()).is_some_and(|(_, _, other, is)| is && Some(other) != name);
@@ -369,7 +367,7 @@ fn sees_to(all: &Arc<Shared>, place: &Place) -> bool {
         lock(&all.queues).now.push_front(made);
     } else {
         all.failed.fetch_add(1, AcqRel);
-        made.finish(Err(format!("{of}: AMD's compiler crashed on it")), ahead);
+        made.finish(Err(format!("{of}: AMD's compiler crashed on it")), turn == Turn::Ahead);
     }
     let (next, lost) = (all.clone(), LOST.load(Acquire));
     if let Err(why) = std::thread::Builder::new().name(format!("pipelines again {lost}")).spawn(move || next.make_all()) {
@@ -435,8 +433,8 @@ mod tests {
         let plan = Arc::new(super::super::rootsig::build(&[(super::super::Stage::Quad, &*super::super::QUAD_MASK_BINDINGS)], false).unwrap().plan);
         let has = |name| {
             let place = Place::new();
-            let made = Arc::new(Made::new(plan.clone(), None, super::super::Rectangles::No, None, 0));
-            *lock(&place.hand) = Some(Hand { made, ahead: false, name });
+            let made = Arc::new(Made::new(plan.clone(), None, super::super::Rectangles::No, None, 0, false));
+            *lock(&place.hand) = Some(Hand { made, turn: Turn::Now, name });
             place.at_work.store(true, Release);
             place
         };

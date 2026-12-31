@@ -25,7 +25,8 @@ const ENOUGH: u32 = 2;
 const VERSION: &str = include_str!("../../../../VERSION");
 
 /// What a safe start says, whatever the player, the launcher or its lines have said: rays and what lives by them, generated pictures, mods, the compute
-/// beside the draws, more detail far away, "60 fps", and the switches for memory that are off by themselves. (Those that are on by themselves mend something, and stay.)
+/// beside the draws, more detail far away, "60 fps", the betas that are on by themselves (`panels/f1/base/begin.rs`, `BY_THEMSELVES`), and the switches for
+/// memory that are off by themselves. (What else is on by itself mends something, and stays.)
 const WITHOUT: &[(&str, &str)] = &[
     ("XIAOHU_NATIVE_RAY_TRACING", "off"),
     ("XIAOHU_NATIVE_RR", "0"),
@@ -39,8 +40,10 @@ const WITHOUT: &[(&str, &str)] = &[
     ("XIAOHU_NATIVE_FAR_DETAIL", "0"),
     ("XIAOHU_NATIVE_FPS60", "0"),
     ("XIAOHU_NATIVE_FASTER_RAYS", "0"),
+    ("XIAOHU_NATIVE_LEANER_OBJECTS", "0"),
     ("XIAOHU_NATIVE_PC_SOFT_MEMORY", "0"),
     ("XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE", "0"),
+    ("XIAOHU_NATIVE_PC_LIGHT_HALVES", "0"),
     ("XIAOHU_NATIVE_PC_FILES_HEAP_MEND", "0"),
 ];
 
@@ -311,6 +314,10 @@ mod tests {
         }
         // (A row of the menu, which sets several more: the variable goes before it, `panels/f1/base/begin.rs`.)
         assert!(WITHOUT.contains(&("XIAOHU_NATIVE_FPS60", "0")));
+        // What is on without a word of the player's is left out, too.
+        for row in crate::panels::ON_BY_THEMSELVES {
+            assert!(WITHOUT.contains(&(crate::panels::variable_of(row).unwrap(), "0")), "{row}");
+        }
         for key in ["start.safe.ask", "start.safe.head", "start.safe.notice"] {
             assert!(i18n::lookup(key).is_some(), "{key}");
         }

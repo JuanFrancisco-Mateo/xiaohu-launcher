@@ -15,6 +15,11 @@ even the lightest setup reckons above the budget, it warns only where a choice m
 reckoned, by a sum fitted to the logs of three set-ups on an RTX 4070 and an RTX 5080 (within 6 % of the highest each of them needed); it leaves out the
 textures that only stay while there is room, which fill every card in time. What Ray Reconstruction, HDR, sharper textures and the texture distances take by themselves is a guess: no run had them alone.
 
+**On where nobody chose** (`panels/f1/base/begin.rs`, `BY_THEMSELVES`, `is_by_itself`): "Load more shaders at the start", "Faster ray tracing on NVIDIA", "Shorter shader
+waits" and "Lighting on two threads", each on the PCs its row is for. Off and On are both written into the menu's file. Until 4.2.2 an Off of the first three left no line
+there, so it cannot be told from a row nobody touched, and is an On since. Put back (one row, or everything), a row has no line, and neither has "More fps with ray tracing".
+An export or a profile from before 4.2.3 has an Off for each of the three whoever chose it: it is passed over (`share.rs`, `ON_SINCE`), its On counts.
+
 ## Quick
 
 The rows players change most (each is in its own tab too), then the pinned rows (Favourites) and the rows changed this session (Recent). Button: Auto Optimize.
@@ -42,7 +47,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | 60 fps | menu `fps60` | next start (`base/begin.rs`; by the card and the picture, on every RTX and as a beta on a Radeon RX 6000, 7000 and 9000: `base/sixty.rs`; `XIAOHU_NATIVE_FPS60_CLEVER=0`: not) |
 | Simpler far things | menu `optimised` | next start |
 | Our own lead (Reflex) | menu `reflex_own_lead` | next start |
-| Light beside drawing (second queue) | menu `second_queue` | next start; a beta, off by itself: `XIAOHU_NATIVE_SECOND_QUEUE`, and beside it `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON`, off by itself as well; after a run with it that was cut short it goes off until it is turned on again |
+| Light beside drawing (second queue) | menu `second_queue` | next start; a beta, on by itself with an RTX 40 of 10 GB or more, more than twelve fast processors, rays, no generated pictures and no mods, else off: `XIAOHU_NATIVE_SECOND_QUEUE`, and beside it `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON`; after a run with it that was cut short it goes off until it is turned on again |
 
 ### Output
 
@@ -62,7 +67,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Render scale (title's) | `scaling_mode` | works, from the next start (`scale.rs`); only under the game's own upscaler. Not chosen, the game draws two thirds of the output, and the row says so: every pixel is "1/1" chosen by hand |
 | Frame rate cap | `frame_rate` | works |
 | NVIDIA Reflex | `reflex` | works |
-| Shorter shader waits (beta) | menu `shorter_waits` | next start (`XIAOHU_NATIVE_PC_RENDER_RELATIVES`, `render/relative.rs`); off by itself. Not for a Radeon: the row is dim there and says so, and what the file has of it does nothing |
+| Shorter shader waits (beta) | menu `shorter_waits` | next start (`XIAOHU_NATIVE_PC_RENDER_RELATIVES`, `render/relative.rs`); on by itself since 4.2.3, but for Wine. Not for a Radeon: the row is dim there and says so, and what the file has of it does nothing |
 | NVIDIA Frame Warp | `frame_warp` | nat-hud |
 | Frame Warp reach | `frame_warp_reach` | nat-hud |
 | GPU | menu `adapter` | works, from the next start |
@@ -86,6 +91,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Draw distance | `draw_distance` | works |
 | Car detail distance | `car_detail_distance` | works (`engine/car_detail.rs`) |
 | More detail far away (beta) | menu `far_detail` | next start (`XIAOHU_NATIVE_FAR_DETAIL`, `engine/far_detail.rs`, which names the parts; `docs/PC_SYSTEM.md` has their switches); off by itself, and after a run with it that was cut short off until it is turned on again. It costs some of the card, nobody has measured how much. On a card with less than 7 GiB, beside "60 fps" or "Simpler far things", or with "Draw distance" or "Object detail distance" above 100 %, only the softer changes |
+| Leaner drawing of objects on NVIDIA (beta) | menu `leaner_objects` | next start (`XIAOHU_NATIVE_LEANER_OBJECTS`, `render/leaner_objects.rs`, which names the three switches: `XIAOHU_NATIVE_PAIR_PACK=1`, `XIAOHU_NATIVE_MESH_TRIM=1`, `XIAOHU_NATIVE_WIDE_PAIRS=1`; what one of them says itself goes first); off by itself. For NVIDIA's cards alone: with another the row is dim and says so. Compiles the affected mesh pipelines once at the next start |
 
 ### World
 
@@ -100,7 +106,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | --- | --- | --- |
 | Ray tracing | menu `ray_tracing` | works |
 | More fps with ray tracing (beta) | menu `rt_faster` | next start (`XIAOHU_NATIVE_RT_FASTER`, `engine/parts.rs`); off by itself |
-| Faster ray tracing on NVIDIA (beta) | menu `faster_rays` | next start (`XIAOHU_NATIVE_FASTER_RAYS`, `render/faster_rays.rs`, which names the five switches; what one of them says itself goes first, so "More fps with ray tracing" chosen Off stays off); off by itself. For NVIDIA's cards alone: with another the row is dim and says so. Nothing without ray tracing |
+| Faster ray tracing on NVIDIA (beta) | menu `faster_rays` | next start (`XIAOHU_NATIVE_FASTER_RAYS`, `render/faster_rays.rs`, which names the five switches; what one of them says itself goes first, so "More fps with ray tracing" chosen Off stays off, and `rt_faster = 0` of an older file leaves four of the five); on by itself since 4.2.3. For NVIDIA's cards alone: with another the row is dim and says so. Nothing without ray tracing |
 | Ray Reconstruction (DLSS) | menu `ray_reconstruction` | works; says what it does now, or why nothing |
 | Ray Reconstruction preset | menu `rr_preset` | works |
 | Raw reflections (Beer RR) | menu `rr_raw` | works, from the next start, with Ray Reconstruction on; says what becomes of it now. The start before it, or a start that finds it missing (`render/rr/made.rs`), makes `render.raw.pack` (the raw forms of the programs behind the reflections and the light), beside `render.pack`, which stays as it is |
@@ -589,7 +595,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | PRECOMPILE WORKERS | menu `preload_workers` | works, from the next start |
-| Load more shaders at the start (beta) | menu `more_shaders` | next start (`XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE`, `render/programs.rs`); off by itself. It rests on a PC with 16 GB of memory or less. For NVIDIA's cards alone: with another the row is dim and does nothing |
+| Load more shaders at the start (beta) | menu `more_shaders` | next start (`XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE`, `render/programs.rs`); on by itself since 4.2.3. It rests on a PC with 16 GB of memory or less, where it is off by itself. For NVIDIA's cards alone: with another the row is dim and does nothing |
 
 ## Advanced (for tests)
 
@@ -609,6 +615,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Join parts | menu `join_parts` | nothing to change: lists are not cut into parts |
 | ASYNC SUBMIT (FRAME GEN WITHOUT THIN) | menu `async_submit` | always so, nothing to change: the engine's own thread hands the lists over |
 | Recording threads | menu `recording_threads` | works from the next start: handed over as `XIAOHU_NATIVE_SUBRENDER_WORKERS` (`panels/f1/base/begin.rs`); Auto is half of the processor's threads, 6 to 8 |
+| Lighting on two threads (beta) | menu `light_halves` | next start (`XIAOHU_NATIVE_PC_LIGHT_HALVES`, `engine/light_halves.rs`; which cut it stands for is `OF_THE_ROW` there), with every card; by itself as `BY_ITSELF` there says: on. After a run with it that was cut short it goes off until it is turned on again. Also without Expert |
 | Narrow bake waits | menu `bake_flush_narrow` | always so, nothing to change: such work waits for its own textures only |
 
 ### Fixes of the game's code

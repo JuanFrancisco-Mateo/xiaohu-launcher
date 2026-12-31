@@ -2678,6 +2678,39 @@ impl Space {
         (base > NO_ADDRESS).then(|| (base + (address % GRANULE) as usize) as *mut u8)
     }
 
+    /// Whether the card has memory of its own behind all of the bytes, and the processor writes it in place: not the title's own, shown where it lies, not the
+    /// block of the frames' data, and not what goes by copies.
+    pub(crate) fn written_in_place(&self, address: u64, len: u64) -> bool {
+        !self.copies
+            && len != 0
+            && Self::holds(address, len)
+            && !self.in_arena(address)
+            && Self::touched(address, len).all(|(g, _)| self.shown_at(g) & BLOCK == 0 && self.granule(g) > NO_ADDRESS)
+    }
+
+    /// Where the processor finds all of the bytes in one piece, if [`Self::written_in_place`] holds for them. (Whoever writes there says so: [`Self::was_written`].)
+    pub(crate) fn one_piece(&self, address: u64, len: u64) -> Option<usize> {
+        if !self.written_in_place(address, len) {
+            return None;
+        }
+        let first = address / GRANULE;
+        let from = self.granule(first);
+        let in_a_row = Self::touched(address, len).all(|(g, _)| self.granule(g) == from + ((g - first) * GRANULE) as usize);
+        in_a_row.then(|| from + (address % GRANULE) as usize)
+    }
+
+    /// Somebody wrote the bytes where [`Self::one_piece`] said, and is through.
+    pub(crate) fn was_written(&self, address: u64, len: u64) {
+        super::cached::wc_fence();
+        for (g, _) in Self::touched(address, len) {
+            if let Some(p) = self.part(g / PER) {
+                p.written[(g % PER) as usize].fetch_add(1, Release);
+            }
+        }
+        self.counts.writes.fetch_add(1, Relaxed);
+        self.counts.written.fetch_add(len, Relaxed);
+    }
+
     /// Copies the bytes at a title address to `to`. `false`: there is no memory behind some of them.
     ///
     /// # Safety

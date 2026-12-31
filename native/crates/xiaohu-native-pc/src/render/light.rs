@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use xiaohu_native_game::settings::Light;
 
 use super::desc::Pipeline;
-use crate::engine::parts::{GLASS_SEES, HITS_REST};
+use crate::engine::parts::{GLASS_SEES, HITS_REST, POST_REST};
 
 /// The light in the water's volume, in tiles.
 const WATER: u8 = 1;
@@ -101,7 +101,15 @@ fn part(programs: [Option<u64>; 4]) -> u8 {
 
 /// Whether it is not recorded now.
 pub(super) fn left_out(part: u8) -> bool {
-    part != 0 && (part & WITHOUT.load(Relaxed) != 0 && !sees(part, || GLASS_SEES.on()) || rests(part, rays, || HITS_REST.on()))
+    part != 0
+        && (part & WITHOUT.load(Relaxed) != 0 && !sees(part, || GLASS_SEES.on())
+            || rests(part, rays, || HITS_REST.on())
+            || enlarged_skipped(part, || POST_REST.on()))
+}
+
+/// Whether it is `CS_DepthUpscale` and `POST_REST` is on.
+fn enlarged_skipped(part: u8, wanted: impl Fn() -> bool) -> bool {
+    part & ENLARGED != 0 && wanted()
 }
 
 /// Whether it is the reflections of windows, and they are wanted without rays too. (Asked only where they would be left out.)
@@ -140,6 +148,15 @@ mod tests {
         // The others stay as the player has them, and are not asked about it.
         for other in [WATER, DISTANT, PASSES, ENLARGED, HITS] {
             assert!(!sees(other, || unreachable!("{other} is no window")));
+        }
+    }
+
+    #[test]
+    fn post_rest_skips_depth_upscale_alone() {
+        assert!(enlarged_skipped(ENLARGED, || true));
+        assert!(!enlarged_skipped(ENLARGED, || false));
+        for other in [WATER, DISTANT, PASSES, GLASS, HITS] {
+            assert!(!enlarged_skipped(other, || true), "{other}");
         }
     }
 

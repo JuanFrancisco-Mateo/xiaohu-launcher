@@ -64,6 +64,10 @@ const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 1 << 20;
 
 const HEADER: &str = "xiaohu-native-settings";
+/// In the header since 4.2.3: the file knows that [`ON_SINCE`] may be on by themselves.
+const KNOWS: &str = "on_by_themselves";
+/// A file from before, a profile too, has an Off for each of these whether the player chose it or never touched the row: that Off says nothing ([`parse`]).
+const ON_SINCE: [&str; 3] = ["more_shaders", "faster_rays", "shorter_waits"];
 pub(super) const SETTINGS_SECTION: &str = "settings";
 pub(super) const MENU_SECTION: &str = "menu";
 const CONTROLS_SECTION: &str = "controls";
@@ -166,7 +170,7 @@ pub(super) fn render(entries: &[Entry]) -> String {
          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
          ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
     );
-    out.push_str(&format!("[{HEADER}]\nformat = {FORMAT}\nversion = {VERSION}\n"));
+    out.push_str(&format!("[{HEADER}]\nformat = {FORMAT}\nversion = {VERSION}\n{KNOWS} = 1\n"));
     for section in [SETTINGS_SECTION, MENU_SECTION, CONTROLS_SECTION, CONTROLLER_SECTION] {
         let mut any = false;
         for e in entries.iter().filter(|e| e.section == section) {
@@ -219,6 +223,10 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
         .ok_or_else(|| "not a settings file made by the export (no [xiaohu-native-settings] version)".to_owned())?;
     if version == 0 || version > VERSION {
         return Err(format!("version {version} is not one this build reads (it reads up to {VERSION})"));
+    }
+    let knows = header(KNOWS).is_some();
+    if !knows {
+        lines.retain(|l| l.section != MENU_SECTION || l.value != "0" || !ON_SINCE.contains(&l.key.as_str()));
     }
     Ok(lines)
 }
@@ -496,6 +504,11 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
             continue;
         }
         if extra::current(s, i) != v {
+            // (On by itself on the PC it is from, and dim here: the file of this one stays without it.)
+            if super::base::begin::BY_THEMSELVES.contains(&key) && !super::base::ready::start(key) {
+                plan.skipped.push((format!("{MENU_SECTION}.{key}"), "not for this PC's graphics card".to_owned()));
+                continue;
+            }
             extra::set(s, i, v);
             restart |= start_needs_restart(key);
         }
@@ -623,7 +636,9 @@ pub(super) fn export_path(s: &State) -> PathBuf {
 
 /// Writes the export and shows it in Explorer; the note says where.
 pub(super) fn export(s: &State) -> String {
-    write_export(snapshot(s), export_path(s))
+    // (A beta that is off only because it is not for this PC would be an Off on another one, where it is on by itself. A profile is for this PC, and has it.)
+    let nobodys_off = |e: &Entry| e.section == MENU_SECTION && e.value == "0" && super::base::begin::BY_THEMSELVES.contains(&e.key.as_str()) && menu::value(s, &e.key).is_none();
+    write_export(snapshot(s).into_iter().filter(|e| !nobodys_off(e)).collect(), export_path(s))
 }
 
 /// F1 > Settings > Export controls: only the key layout, its keys and the controller's

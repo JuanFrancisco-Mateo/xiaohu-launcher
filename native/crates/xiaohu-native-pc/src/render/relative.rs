@@ -1,4 +1,5 @@
-//! Fewer draws that stand still for a pipeline (`XIAOHU_NATIVE_PC_RENDER_RELATIVES=1`; off until a run has shown it).
+//! Fewer draws that stand still for a pipeline (`XIAOHU_NATIVE_PC_RENDER_RELATIVES=1`; F1's row "Shorter shader waits (beta)", which is on where nobody
+//! chose, but for a Radeon and Wine: `panels/f1/base/begin.rs`, `by_itself`).
 //!
 //! A pipeline has two forms: the usual one, and one that leaves out pixels of each four, with which the engine has things fade. A draw that wants one of them
 //! waits for it, up to 0.2 s when Windows is slow with its file of them, though the other may lie there. On 29 Dec 2026 the longest frame of a drive

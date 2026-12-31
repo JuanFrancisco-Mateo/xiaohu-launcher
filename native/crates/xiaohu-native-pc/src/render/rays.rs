@@ -35,6 +35,7 @@ use super::mapper::Mapper;
 use super::space::buffer_desc;
 use super::views::Mapped;
 use crate::d3d::err;
+use crate::engine::parts::RAY_BUILDS_FAST;
 use crate::title::get;
 
 /// Addresses for structures; and for what is kept beside them, which programs reach by 32 bits.
@@ -1008,6 +1009,16 @@ pub(crate) struct Counts {
     pub(super) early: AtomicU64,
 }
 
+/// Result of a combined [`Rays::resolve`] lookup (`at`, `reads`, `beside` in one `taken` lock + one `tops` lock).
+#[derive(Clone, Copy)]
+pub(super) struct Resolved {
+    pub(super) in_field: bool,
+    pub(super) built: bool,
+    pub(super) shown: Option<u64>,
+    pub(super) beside: Option<u64>,
+    pub(super) cacheable: bool,
+}
+
 /// See the module.
 pub(crate) struct Rays {
     device: ID3D12Device5,
@@ -1018,6 +1029,8 @@ pub(crate) struct Rays {
     pool: Field,
     /// Persistent unpacked 16-bit index buffers for updatable bottom-level structures (`XIAOHU_NATIVE_BLAS_REFIT_CACHE=1`).
     ib_cache: Option<Field>,
+    /// Whether `XIAOHU_NATIVE_BLAS_REFIT_CACHE=1` (or `TEST_REFIT_CACHE`) was on when `Rays` was created.
+    refit_cache_static: bool,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Mapped,
     /// By their places. Each belongs to whoever took it, until it is given back.
@@ -1057,6 +1070,8 @@ pub(crate) struct Rays {
     /// [`neighbours_stay`].
     neighbours: bool,
     frame: AtomicU64,
+    /// Bumped whenever `taken` or `tops` changes in a way that affects `resolve` (`built`, `made_small`, `given_back`, `piece`, `settle`).
+    generation: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
@@ -1082,6 +1097,8 @@ pub(super) enum Place {
     /// Behind builds and smaller copies: for who traces them, builds on them or copies them, reads what was kept beside them or their sizes, or writes over
     /// what they were built from.
     Done,
+    /// As [`Place::Done`], when `WriteBufferImmediate` also updated `places` right before it.
+    DoneWithNotes,
 }
 
 impl Place {
@@ -1096,16 +1113,15 @@ impl Place {
         const WRITTEN: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
         const READ: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
         let structures = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ;
+        let done_after = (
+            COMPUTE | BUILD | SMALLER | SIZES | D3D12_BARRIER_SYNC_COPY,
+            WRITTEN | READ | structures | D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+        );
         match self {
             Place::Unpacked => [(COMPUTE, WRITTEN), (COMPUTE | BUILD, WRITTEN | READ | structures)],
             Place::Row => [(BUILD, structures); 2],
-            Place::Done => [
-                (COMPUTE | BUILD | SMALLER | SIZES, WRITTEN | structures),
-                (
-                    COMPUTE | BUILD | SMALLER | SIZES | D3D12_BARRIER_SYNC_COPY,
-                    WRITTEN | READ | structures | D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
-                ),
-            ],
+            Place::Done => [(COMPUTE | BUILD | SMALLER | SIZES, WRITTEN | structures), done_after],
+            Place::DoneWithNotes => [(COMPUTE | BUILD | SMALLER | SIZES | D3D12_BARRIER_SYNC_COPY, WRITTEN | structures | D3D12_BARRIER_ACCESS_COPY_DEST), done_after],
         }
     }
 }
@@ -1147,14 +1163,24 @@ pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
 }
 
 /// Has the card write these words where they belong ([`Rays::noted`]), and what follows find them.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn note(list: &ID3D12GraphicsCommandList7, words: &[(u64, u32)]) {
+    let _ = note_with(list, Waits::All, words);
+}
+
+/// As [`note`], skipping the full barrier when `waits != Waits::All` so the caller can fold it into [`Place::DoneWithNotes`].
+/// Returns whether any words were written.
+pub(super) fn note_with(list: &ID3D12GraphicsCommandList7, waits: Waits, words: &[(u64, u32)]) -> bool {
     if words.is_empty() {
-        return;
+        return false;
     }
     let all: Vec<_> = words.iter().map(|&(at, word)| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at, Value: word }).collect();
     // SAFETY: a list of the caller's; an array of so many, read during the call; places in a buffer of ours that lives as long as the renderer.
     unsafe { list.WriteBufferImmediate(all.len() as u32, all.as_ptr(), None) };
-    barrier(list);
+    if waits == Waits::All {
+        barrier(list);
+    }
+    true
 }
 
 /// The API's description of a build's inputs. (`descriptions` has to live as long as it is used.)
@@ -1238,8 +1264,13 @@ impl Rays {
         };
         let (structures, numbers) = apart(|| Field::new(device, mapper, SPAN, builds))?;
         let pool = Field::new(device, mapper, POOL, false)?;
-        let ib_cache = if refit_cache_wanted() {
-            tracing::info!("PC renderer: caching dynamic BLAS refit scratch and unpacked index buffers ({REFIT_CACHE}=1)");
+        let refit_cache_static = refit_cache_wanted();
+        let fast_builds = RAY_BUILDS_FAST.wanted();
+        if fast_builds {
+            RAY_BUILDS_FAST.is_there("ray-structure builds use narrow waits, shared unpacks, and cached sizes/refits");
+        }
+        let ib_cache = if refit_cache_static || fast_builds {
+            tracing::info!("PC renderer: caching dynamic BLAS refit scratch and unpacked index buffers ({REFIT_CACHE}=1 or XIAOHU_NATIVE_PC_RAY_BUILDS_FAST=1)");
             Some(Field::new(device, mapper, 128 << 20, false)?)
         } else {
             None
@@ -1292,6 +1323,7 @@ impl Rays {
             _numbers: numbers,
             pool,
             ib_cache,
+            refit_cache_static,
             places,
             taken: Mutex::default(),
             files_small: AtomicBool::new(files_small),
@@ -1305,6 +1337,7 @@ impl Rays {
             programs,
             normals: normals_are_kept(),
             frame: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
             old: Mutex::default(),
             past: Mutex::default(),
             counts: Counts::default(),
@@ -1318,9 +1351,20 @@ impl Rays {
         self.on
     }
 
-    /// Whether dynamic BLAS refit scratch and unpacked IB caching is active (`XIAOHU_NATIVE_BLAS_REFIT_CACHE=1`).
-    pub(super) fn refit_cache(&self) -> bool {
+    /// Whether the persistent IB cache field was allocated.
+    pub(super) fn has_ib_cache(&self) -> bool {
         self.ib_cache.is_some()
+    }
+
+    /// Whether dynamic BLAS refit scratch and unpacked IB caching is active just now.
+    pub(super) fn refit_cache(&self) -> bool {
+        self.ib_cache.is_some() && (self.refit_cache_static || RAY_BUILDS_FAST.on())
+    }
+
+    /// Effective barrier scope for ray-structure builds right now, honoring both `XIAOHU_NATIVE_STRUCTURE_WAITS`
+    /// and per-turn [`RAY_BUILDS_FAST`].
+    pub(super) fn effective_waits(&self) -> Waits {
+        effective_waits_of(self.waits, self.radeon, RAY_BUILDS_FAST.on())
     }
 
     /// Whether a structure built with the flags `was` may be brought up to date with `now`, by its card. On AMD's a structure of instances is built
@@ -1391,7 +1435,7 @@ impl Rays {
         if !self.builds {
             return [NOBODY; 3];
         }
-        if !keeps_sizes() {
+        if !keeps_sizes() && !RAY_BUILDS_FAST.on() {
             return self.asks(of, geometries);
         }
         thread_local! {
@@ -1639,6 +1683,7 @@ impl Rays {
             }
             self.structures.leave(at, bytes, now);
         }
+        self.bump();
     }
 
     fn leave_these(&self, left: Left, now: u64) {
@@ -1861,6 +1906,7 @@ impl Rays {
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
             self.leaves(at, &t, self.frame.load(Relaxed));
+            self.bump();
         }
         if let Some(watch) = &self.watch {
             watch.dealt(address, bytes);
@@ -1881,6 +1927,7 @@ impl Rays {
         let gone = self.taken().remove(&at);
         if let Some(t) = gone {
             self.leaves(at, &t, now);
+            self.bump();
             return !t.dealt;
         }
         let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
@@ -1889,6 +1936,7 @@ impl Rays {
             let left: Vec<_> = self.taken().extract_if(|a, _| (at..at + bytes).contains(a)).collect();
             left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
             self.structures.leave_bare(at, bytes, now);
+            self.bump();
             return true;
         }
         // (A piece nobody told us of is the engine's own to give back.)
@@ -1958,6 +2006,45 @@ impl Rays {
             return None;
         }
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+    }
+
+    #[inline]
+    fn bump(&self) {
+        self.generation.fetch_add(1, Release);
+    }
+
+    /// Monotonic generation of structure state visible to [`Self::resolve`].
+    #[inline]
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Acquire)
+    }
+
+    /// Combined lookup of `at`, `reads`, and `beside` taking `taken` once and `tops` once.
+    pub(super) fn resolve(&self, address: u64, list: u64) -> Resolved {
+        if !self.holds(address) {
+            return Resolved { in_field: false, built: false, shown: None, beside: None, cacheable: false };
+        }
+        let at = address - self.structures.va;
+        let (in_field, built, beside) = match self.taken().get(&at) {
+            Some(t) => (true, t.built.is_some(), t.beside.map(|(place, _)| place)),
+            None => (false, false, None),
+        };
+        if !built {
+            return Resolved { in_field, built: false, shown: None, beside: None, cacheable: false };
+        }
+        let mut tops = self.tops();
+        let lost = tops.lost;
+        let Some(top) = tops.built.get_mut(&at) else {
+            return Resolved { in_field: true, built: true, shown: Some(address), beside, cacheable: self.watch.is_none() };
+        };
+        top.read = self.frame.load(Relaxed);
+        let newest = top.next.as_ref().filter(|n| n.on == list || n.list.is_over()).map(|n| n.frame);
+        let pending_other = top.next.is_some() && newest.is_none();
+        let ours = top.ours.filter(|_| newest.is_none());
+        let built_frame = newest.or(top.sure).or(top.next.as_ref().map(|n| n.frame));
+        let is_lost = lost.is_some_and(|lost| built_frame.is_some_and(|built| built <= lost));
+        let shown = (!is_lost).then(|| ours.map_or(address, |(at, _)| self.structures.va + at));
+        Resolved { in_field: true, built: true, shown, beside, cacheable: shown.is_some() && !pending_other && self.watch.is_none() }
     }
 
     /// Records which recording list built the structure at `address` so cross-list refits can
@@ -2108,6 +2195,8 @@ impl Rays {
         if !self.by_card {
             self.place_is(at, if top.is_some() { NOWHERE } else { place.unwrap_or(UNKEPT) });
         }
+        drop(taken);
+        self.bump();
         place.unwrap_or(NOWHERE)
     }
 
@@ -2140,6 +2229,8 @@ impl Rays {
         if !self.by_card {
             self.place_is(to, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
         }
+        drop(taken);
+        self.bump();
     }
 
     /// With [`Part::Places`]: what the list of places has to say of the structure at `address`, which the list being recorded has just built (`top`: one of
@@ -2338,7 +2429,7 @@ impl Rays {
             kept >> 20,
             pool >> 20,
             n(&c.asked),
-            if keeps_sizes() { format!(" ({} of them known)", n(&c.known)) } else { String::new() },
+            if keeps_sizes() || RAY_BUILDS_FAST.is_in_place() { format!(" ({} of them known)", n(&c.known)) } else { String::new() },
             n(&c.taken),
             n(&c.given_back),
             n(&c.refused),
@@ -2448,6 +2539,17 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
         device.GetDeviceRemovedReason().map_err(err("the card, after an empty structure"))?;
     }
     Ok(at)
+}
+
+/// Resolves the active structure barrier mode from the static switch, GPU kind, and [`RAY_BUILDS_FAST`].
+fn effective_waits_of(configured: Waits, radeon: Option<Radeon>, fast: bool) -> Waits {
+    if configured != Waits::All || !fast {
+        configured
+    } else if radeon == Some(Radeon::Rdna2) {
+        Waits::Own
+    } else {
+        Waits::Beside
+    }
 }
 
 /// Whether new structures of files wait while the engine's room is full and the card is short of memory (`XIAOHU_NATIVE_RAYS_WAIT=1`, off by default).

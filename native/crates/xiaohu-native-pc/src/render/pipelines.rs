@@ -23,7 +23,7 @@
 //! What the driver's compiler made of a pipeline is kept on disk ([`super::compiled`]) and given back to it the next time.
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -104,7 +104,7 @@ pub struct Made {
     /// For [`Self::wait`]: whether there is the one or the other. Whoever takes the state away holds this meanwhile.
     done: Mutex<bool>,
     told: Condvar,
-    /// How urgently it was asked for: [`NOT_ASKED`], [`AHEAD`], [`BESIDE`] or [`NOW`]; [`BEGUN`] from the time on that a thread makes it.
+    /// How urgently it was asked for: [`NOT_ASKED`], [`AHEAD`], [`BESIDE`], [`LEFT_OUT`] or [`NOW`]; [`BEGUN`] from the time on that a thread makes it.
     asked: AtomicU8,
     /// What its state is made of. None: there will be none.
     recipe: Option<Recipe>,
@@ -116,6 +116,14 @@ pub struct Made {
     late: AtomicBool,
     /// Since when a thread makes it, by [`clock`]. 0: none does.
     since: AtomicU64,
+    /// Whether it lies on disk ([`Pipelines::is_kept`]): 0 nobody has looked, 1 it does, 2 it does not.
+    kept: AtomicU8,
+    /// Whether a draw or dispatch using this pipeline can never be deferred ([`super::defer::must_stand`]): compute, no depth test, or UAV-writing.
+    must_stand: bool,
+    /// Win32 thread ID currently making this pipeline (0 when idle), so a foreground `NOW` request can raise a `BELOW_NORMAL` worker's priority.
+    worker: AtomicU32,
+    /// Set when a foreground `NOW` request raised this worker's priority to `NORMAL` while it ran an `Ahead` turn.
+    boosted: AtomicBool,
 }
 
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
@@ -132,8 +140,10 @@ struct State {
 const NOT_ASKED: u8 = 0;
 const AHEAD: u8 = 1;
 const BESIDE: u8 = 2;
-const NOW: u8 = 3;
-const BEGUN: u8 = 4;
+/// Draws go without it until it is there ([`super::defer`]).
+const LEFT_OUT: u8 = 3;
+const NOW: u8 = 4;
+const BEGUN: u8 = 5;
 /// What the driver is at for longer than this no draw waits for any more: every frame would, for as long as draws wait.
 const STUCK: Duration = Duration::from_secs(30);
 /// What the driver refuses after more than this is not tried again. (It takes a few seconds at most; one that took minutes took all of the PC's memory.)
@@ -218,6 +228,67 @@ fn is_fresh(ahead: bool, age: Duration) -> bool {
 /// the rest of those. (That the likeliest went first before is NOTICE#28's find.)
 fn goes((last, fresh, place): (u32, bool, usize)) -> (u32, bool, usize) {
     if last == 0 { (0, fresh, usize::MAX - place) } else { (last, false, place) }
+}
+
+/// Eviction rank with optional protection for non-deferrable pipelines (`must_stand`): when protected, every idle deferrable pipeline is evicted before any
+/// idle compute, no-depth, or UAV-writing pipeline.
+fn goes_with(protect: bool, last: u32, fresh: bool, place: usize) -> (bool, u32, bool, usize) {
+    let (last, fresh, place) = goes((last, fresh, place));
+    (protect, last, fresh, place)
+}
+
+/// Whether a worker thread may pick up a background `Turn::Ahead` pipeline right now.
+///
+/// With `defer_mode` (`XIAOHU_NATIVE_PC_RENDER_DEFER=1`), background `Ahead`/`Beside` work yields completely while any foreground `Now` or `LeftOut`
+/// pipeline is queued or in-flight (so it never contends on Windows' `D3DSCache` lock or the driver's PSO mutex), and during active play (`in_play`)
+/// at most one background worker runs at a time instead of `threads - 2`.
+fn can_take_ahead(defer_mode: bool, in_play: bool, at_now: usize, at_left_out: usize, at_ahead: usize, most_ahead: usize, has_left_out: bool) -> bool {
+    if !defer_mode {
+        return at_ahead < most_ahead;
+    }
+    if at_now > 0 || at_left_out > 0 || has_left_out {
+        return false;
+    }
+    let cap = if in_play { most_ahead.min(1) } else { most_ahead };
+    at_ahead < cap
+}
+
+/// Raises worker thread `tid` to `THREAD_PRIORITY_NORMAL` so a foreground draw waiting on an in-flight `BELOW_NORMAL` background build does not suffer
+/// priority inversion. Returns whether Windows accepted the priority change.
+fn boost_thread_priority(tid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenThread, SetThreadPriority as WinSetThreadPriority, THREAD_PRIORITY_NORMAL as WIN_NORMAL, THREAD_SET_INFORMATION};
+    if tid == 0 {
+        return false;
+    }
+    // SAFETY: opens the worker thread solely to raise its priority, then closes the handle immediately.
+    unsafe {
+        let handle = OpenThread(THREAD_SET_INFORMATION, 0, tid);
+        if handle.is_null() {
+            return false;
+        }
+        let ok = WinSetThreadPriority(handle, WIN_NORMAL) != 0;
+        CloseHandle(handle);
+        ok
+    }
+}
+
+/// Clears `Made::worker` when `make_one` returns or unwinds.
+struct ActiveWorker<'a>(&'a AtomicU32);
+
+impl<'a> ActiveWorker<'a> {
+    fn enter(slot: &'a AtomicU32) -> Self {
+        // SAFETY: plain query for the calling thread's ID.
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        slot.store(tid, Ordering::Release);
+        Self(slot)
+    }
+}
+
+impl Drop for ActiveWorker<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
 }
 
 /// What was made ahead goes a few at a time when there are too many, and what mirrors are drawn with goes behind the rest of what no draw wanted yet
@@ -339,7 +410,7 @@ impl Made {
 
     /// For one thread alone: whether it is to make it now, and at which urgency it was queued. (It stands in two queues when it was asked for ahead of its time first.)
     fn begin_as(&self) -> Option<u8> {
-        let was = self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | BESIDE | NOW).then_some(BEGUN)).ok()?;
+        let was = self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | BESIDE | LEFT_OUT | NOW).then_some(BEGUN)).ok()?;
         self.since.store(clock(), Ordering::Release);
         Some(was)
     }
@@ -380,6 +451,8 @@ impl Made {
         }
         meanwhile(1);
         *done = false;
+        // (Its first compile is what brought it to the disk.)
+        self.kept.store(0, Ordering::Relaxed);
         self.asked.store(NOT_ASKED, Ordering::Release);
         // SAFETY: a box of [`Self::finish`]'s, and nobody else took it.
         Some(unsafe { Box::from_raw(state) })
@@ -387,12 +460,12 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, heap_views: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, heap_views: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name, false);
         made.finish(Err(why), false);
         made
     }
 
-    fn new(plan: Arc<Plan>, signature: Option<ID3D12RootSignature>, rectangles: Rectangles, recipe: Option<Recipe>, name: Name) -> Self {
+    fn new(plan: Arc<Plan>, signature: Option<ID3D12RootSignature>, rectangles: Rectangles, recipe: Option<Recipe>, name: Name, must_stand: bool) -> Self {
         Self {
             plan,
             signature,
@@ -408,6 +481,10 @@ impl Made {
             last: AtomicU32::new(0),
             late: AtomicBool::new(false),
             since: AtomicU64::new(0),
+            kept: AtomicU8::new(0),
+            must_stand,
+            worker: AtomicU32::new(0),
+            boosted: AtomicBool::new(false),
         }
     }
 }
@@ -456,6 +533,16 @@ struct Shared {
     broken: OnceLock<Broken>,
     /// The most threads that make things ahead at a time: a draw that waits finds another.
     most_ahead: usize,
+    /// The same for what draws are left out for.
+    most_left_out: usize,
+    /// So many of those are not made yet.
+    left_out: AtomicUsize,
+    /// Whether nothing is to be made ahead just now ([`Pipelines::resting`]).
+    rests: OnceLock<fn() -> bool>,
+    /// Extended `DEFER` coordination ([`Pipelines::deferring`]): protects non-deferrable pipelines from eviction, yields `Ahead` to foreground work,
+    /// caps `Ahead` workers to 1 during play, and boosts priority of an in-flight `Ahead` worker when a `NOW` draw hits it.
+    defer_mode: AtomicBool,
+    in_play: OnceLock<fn() -> bool>,
     formats: Formats,
     /// By [`key`].
     all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
@@ -486,12 +573,32 @@ struct Shared {
 
 #[derive(Default)]
 struct Queues {
+    /// What somebody stands still for.
     now: VecDeque<Arc<Made>>,
+    /// What draws are left out for.
+    left_out: VecDeque<Arc<Made>>,
     ahead: VecDeque<Arc<Made>>,
-    /// Threads that make something ahead now.
+    /// Threads that make something of each queue now.
+    at_now: usize,
+    at_left_out: usize,
     at_ahead: usize,
+    /// Since when nothing is made ahead, or since when the last one was all the same.
+    rests: Option<Instant>,
     over: bool,
 }
+
+/// Which of the queues a pipeline was taken from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    Now,
+    LeftOut,
+    Ahead,
+}
+
+/// What rests lets one through after so long: a PC whose frames are late all the time would else never have what a later draw waits for.
+const LONGEST_REST: Duration = Duration::from_secs(5);
+/// How often a thread looks whether it is over.
+const REST_LOOK: Duration = Duration::from_millis(100);
 
 /// A lock whose holder panicked is as good as before: nothing here is left half changed.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -514,6 +621,11 @@ impl Pipelines {
             finished: OnceLock::new(),
             broken: OnceLock::new(),
             most_ahead: if threads > 2 { threads - 2 } else { usize::MAX },
+            most_left_out: if threads > 1 { threads - 1 } else { usize::MAX },
+            left_out: AtomicUsize::new(0),
+            rests: OnceLock::new(),
+            defer_mode: AtomicBool::new(false),
+            in_play: OnceLock::new(),
             formats: Formats::of(device),
             all: Mutex::default(),
             signatures: Mutex::default(),
@@ -546,6 +658,21 @@ impl Pipelines {
         if let Some(finished) = finished {
             let _ = self.shared.finished.set(finished);
         }
+        self
+    }
+
+    /// While `rests` says so, nothing is made ahead ([`super::defer::others_rest`]).
+    pub(super) fn resting(self, rests: fn() -> bool) -> Self {
+        let _ = self.shared.rests.set(rests);
+        self
+    }
+
+    /// Enables extended `XIAOHU_NATIVE_PC_RENDER_DEFER=1` scheduling and eviction protection: non-deferrable pipelines (`must_stand`) are evicted last,
+    /// background `Ahead`/`Beside` workers yield while any `Now` or `LeftOut` work is active and cap to 1 thread once `in_play()` is true, and a `NOW`
+    /// request boosts an already-running `BELOW_NORMAL` worker back to `NORMAL`.
+    pub(super) fn deferring(self, in_play: fn() -> bool) -> Self {
+        let _ = self.shared.in_play.set(in_play);
+        self.shared.defer_mode.store(true, Ordering::Release);
         self
     }
 
@@ -591,6 +718,39 @@ impl Pipelines {
     /// the quad mask (of no account for compute). Keep what it returns: each search writes the whole description down as its key.
     pub fn get(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         self.shared.ask(of, quad, NOW)
+    }
+
+    /// [`Self::get`] for a pipeline whose draws are left out until it is there: made before all that nobody stands still for. (Not on all threads at once: one
+    /// is left for whoever does stand still.)
+    pub(super) fn get_for_left_out(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
+        self.shared.ask(of, quad, LEFT_OUT)
+    }
+
+    /// So many that draws were left out for are not made yet.
+    pub(super) fn left_out(&self) -> usize {
+        self.shared.left_out.load(Ordering::Relaxed)
+    }
+
+    /// Whether it lies on disk, so that it takes the driver no compile. (To find that out takes a look at all of its programs: that is done once.)
+    pub(super) fn is_kept(&self, made: &Made) -> bool {
+        let known = made.kept.load(Ordering::Relaxed);
+        if known != 0 {
+            return known == 1;
+        }
+        let s = &*self.shared;
+        let kept = match (&made.recipe, &s.compiled) {
+            (Some(recipe), Some(compiled)) => {
+                recipe.code(&s.pack, s.broken.get()).is_ok_and(|(_, _, name, _)| recipe.missing(name, compiled, s.finished.get(), s.broken.get()) == Missing::Nothing)
+            }
+            _ => false,
+        };
+        made.kept.store(if kept { 1 } else { 2 }, Ordering::Relaxed);
+        kept
+    }
+
+    /// Whether [`Self::is_kept`] said no before.
+    pub(super) fn is_known_not_kept(&self, made: &Made) -> bool {
+        made.kept.load(Ordering::Relaxed) == 2
     }
 
     /// [`Self::get`] for a pipeline a later draw may want: made when nothing else is to do.
@@ -756,10 +916,11 @@ impl Pipelines {
         let over = too_many(count, self.most, ahead_stays());
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
+        let protect = s.defer_mode.load(Ordering::Relaxed);
         let behind = |m: &Made| m.late.load(Ordering::Relaxed) || m.there().is_some_and(|s| is_fresh(s.ahead, s.born.elapsed()));
-        let of = |(i, m): (usize, &Arc<Made>)| (m.last.load(Ordering::Relaxed), behind(m), i);
-        let mut idle: Vec<(u32, bool, usize)> = there.iter().enumerate().map(of).filter(|(last, ..)| *last <= until).collect();
-        idle.sort_unstable_by_key(|&one| goes(one));
+        let of = |(i, m): (usize, &Arc<Made>)| (protect && m.must_stand, m.last.load(Ordering::Relaxed), behind(m), i);
+        let mut idle: Vec<(bool, u32, bool, usize)> = there.iter().enumerate().map(of).filter(|(_, last, ..)| *last <= until).collect();
+        idle.sort_unstable_by_key(|&(must_stand, last, fresh, place)| goes_with(must_stand, last, fresh, place));
         let (mut went, states): (Vec<usize>, Vec<_>) = idle.iter().take(over).filter_map(|&(.., i)| Some((i, there[i].take(until)?))).unzip();
         if ahead_stays() && !went.is_empty() {
             let late = |i: usize| there[i].late.load(Ordering::Relaxed);
@@ -803,8 +964,8 @@ impl Drop for Pipelines {
         let left: Vec<Arc<Made>> = {
             let mut q = lock(&self.shared.queues);
             q.over = true;
-            let Queues { now, ahead, .. } = &mut *q;
-            now.drain(..).chain(ahead.drain(..)).collect()
+            let Queues { now, left_out, ahead, .. } = &mut *q;
+            now.drain(..).chain(left_out.drain(..)).chain(ahead.drain(..)).collect()
         };
         self.shared.work.notify_all();
         for t in self.threads.drain(..) {
@@ -847,6 +1008,12 @@ impl Shared {
             let _whole = lock(&made.done);
             made.asked.fetch_max(urgency, Ordering::AcqRel)
         };
+        if before == BEGUN && urgency == NOW && self.defer_mode.load(Ordering::Acquire) {
+            let tid = made.worker.load(Ordering::Acquire);
+            if tid != 0 && boost_thread_priority(tid) {
+                made.boosted.store(true, Ordering::Release);
+            }
+        }
         if before < urgency {
             if before == NOT_ASKED {
                 self.asked.fetch_add(1, Ordering::AcqRel);
@@ -857,7 +1024,14 @@ impl Shared {
             if made.failed().is_none() {
                 // One made ahead so far stands in the other queue too: whoever comes to it second finds it begun.
                 let mut q = lock(&self.queues);
-                if urgency == NOW { q.now.push_back(made.clone()) } else { q.ahead.push_back(made.clone()) }
+                match urgency {
+                    NOW => q.now.push_back(made.clone()),
+                    LEFT_OUT => {
+                        self.left_out.fetch_add(1, Ordering::Relaxed);
+                        q.left_out.push_back(made.clone());
+                    }
+                    _ => q.ahead.push_back(made.clone()),
+                }
                 drop(q);
                 self.work.notify_one();
             }
@@ -868,7 +1042,8 @@ impl Shared {
     /// Everything but the pipeline state.
     fn describe(&self, of: &Pipeline, quad: bool, name: Name) -> Result<Made, String> {
         let (plan, recipe) = self.recipe(of, quad)?;
-        Ok(Made::new(plan, Some(recipe.signature.clone()), recipe.rectangles, Some(recipe), name))
+        let must_stand = super::defer::must_stand(of, &plan);
+        Ok(Made::new(plan, Some(recipe.signature.clone()), recipe.rectangles, Some(recipe), name, must_stand))
     }
 
     /// What a pipeline reads, and what it is made of: in the form for this card, unless the driver was seen not to take that.
@@ -904,7 +1079,8 @@ impl Shared {
         if usual.stays_out(pack, broken) {
             return None;
         }
-        let made = Arc::new(Made::new(plan, Some(usual.signature.clone()), usual.rectangles, Some(usual), compiled::name(NAMELESS, &key)));
+        let must_stand = super::defer::must_stand(of, &plan);
+        let made = Arc::new(Made::new(plan, Some(usual.signature.clone()), usual.rectangles, Some(usual), compiled::name(NAMELESS, &key), must_stand));
         made.asked.store(NOW, Ordering::Release);
         self.asked.fetch_add(1, Ordering::AcqRel);
         // (Of a pack that came to harm the log says so already.)
@@ -986,47 +1162,95 @@ impl Shared {
     fn make_all(&self) {
         crate::system::cores::anywhere();
         let mut behind = false;
-        while let Some((made, ahead)) = self.next() {
+        while let Some((made, turn)) = self.next() {
+            let ahead = turn == Turn::Ahead;
             if behind != ahead {
                 behind = ahead;
                 // The game's own threads go before work nobody waits for.
                 // SAFETY: this thread's own priority.
                 let _ = unsafe { SetThreadPriority(GetCurrentThread(), if behind { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
             }
-            let at_it = parked::AtIt::with(&made, ahead);
+            let at_it = parked::AtIt::with(&made, turn);
             self.make_one(&made);
             drop(at_it);
-            if ahead {
-                lock(&self.queues).at_ahead -= 1;
-                // (Whoever left the next one to others because too many were at it.)
+            if made.boosted.swap(false, Ordering::AcqRel) {
+                behind = false;
+            }
+            self.is_through(turn);
+            // (Whoever left the next one to others because too many were at it, or paused Ahead for foreground work.)
+            if turn == Turn::Now && self.defer_mode.load(Ordering::Relaxed) {
+                self.work.notify_all();
+            } else if turn != Turn::Now {
                 self.work.notify_one();
             }
         }
     }
 
-    /// The first of what draws want, else the first of what is made ahead (then `true` beside it). Waits for one; none when it is over.
-    fn next(&self) -> Option<(Arc<Made>, bool)> {
+    /// A thread is done with one it took in this turn.
+    fn is_through(&self, turn: Turn) {
+        let mut q = lock(&self.queues);
+        match turn {
+            Turn::Now => q.at_now = q.at_now.saturating_sub(1),
+            Turn::LeftOut => {
+                q.at_left_out -= 1;
+                self.left_out.fetch_sub(1, Ordering::Relaxed);
+            }
+            Turn::Ahead => q.at_ahead -= 1,
+        }
+    }
+
+    /// The first of what somebody stands still for, else of what draws are left out for, else of what is made ahead. Waits for one; none when it is over.
+    fn next(&self) -> Option<(Arc<Made>, Turn)> {
         let mut q = lock(&self.queues);
         loop {
             if q.over {
                 return None;
             }
             if let Some(made) = q.now.pop_front() {
-                return Some((made, false));
+                q.at_now += 1;
+                return Some((made, Turn::Now));
             }
-            if q.at_ahead < self.most_ahead
-                && let Some(made) = q.ahead.pop_front()
+            if q.at_left_out < self.most_left_out
+                && let Some(made) = q.left_out.pop_front()
             {
-                q.at_ahead += 1;
-                return Some((made, true));
+                q.at_left_out += 1;
+                return Some((made, Turn::LeftOut));
+            }
+            let defer_mode = self.defer_mode.load(Ordering::Acquire);
+            let in_play = defer_mode && self.in_play.get().is_some_and(|f| f());
+            if !q.ahead.is_empty() && can_take_ahead(defer_mode, in_play, q.at_now, q.at_left_out, q.at_ahead, self.most_ahead, !q.left_out.is_empty()) {
+                if !self.rests(&mut q) {
+                    q.at_ahead += 1;
+                    return q.ahead.pop_front().map(|made| (made, Turn::Ahead));
+                }
+                q = self.work.wait_timeout(q, REST_LOOK).unwrap_or_else(PoisonError::into_inner).0;
+                continue;
             }
             q = self.work.wait(q).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
+    /// Whether what is made ahead is to wait now. (One goes through every [`LONGEST_REST`].)
+    fn rests(&self, q: &mut Queues) -> bool {
+        if !self.rests.get().is_some_and(|rests| rests()) {
+            q.rests = None;
+            return false;
+        }
+        let since = *q.rests.get_or_insert_with(|| {
+            super::defer::rests();
+            Instant::now()
+        });
+        let over = since.elapsed() >= LONGEST_REST;
+        if over {
+            q.rests = Some(Instant::now());
+        }
+        !over
+    }
+
     fn make_one(&self, made: &Arc<Made>) {
         let Some(recipe) = made.recipe.as_ref() else { return };
         let Some(was) = made.begin_as() else { return };
+        let _active = ActiveWorker::enter(&made.worker);
         let now = was == NOW;
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
@@ -1057,6 +1281,10 @@ impl Shared {
             // (Whether one waited is not known here where the other form may have drawn instead.)
             let did = if super::relative::on() { "a draw wanted it, which took" } else { "a draw waited" };
             tracing::info!("PC renderer: {}: {did} {:.0} ms for it ({from}); its thread was at work for {:.0} % of that", recipe.programs, micros as f64 / 1000.0, at_work.share());
+        }
+        if was == LEFT_OUT && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
+            let took = micros as f64 / 1000.0;
+            tracing::info!("PC renderer: {}: draws were left out for it, which took {took:.0} ms; its thread was at work for {:.0} % of that", recipe.programs, at_work.share());
         }
         match &result {
             // (What nobody waits for holds no frame up.)
@@ -1924,6 +2152,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn defer_mode_evicts_deferrable_pipelines_before_standing_ones() {
+        // (must_stand, last_turn, fresh, place): compute/no-depth pipelines stay even if used longer ago than deferrable graphics pipelines.
+        let mut idle = [
+            (true, 0u32, false, 0usize),
+            (false, 50, false, 1),
+            (true, 10, false, 2),
+            (false, 0, false, 3),
+            (false, 20, false, 4),
+            (true, 40, false, 5),
+        ];
+        idle.sort_unstable_by_key(|&(must_stand, last, fresh, place)| goes_with(must_stand, last, fresh, place));
+        // All deferrable pipelines (places 3, 4, 1) go before any non-deferrable pipeline (places 0, 2, 5).
+        assert_eq!(idle.map(|(.., place)| place), [3, 4, 1, 0, 2, 5]);
+        // Without protection (protect=false for all), order matches stock goes().
+        let mut stock = idle;
+        stock.sort_unstable_by_key(|&(_, last, fresh, place)| goes_with(false, last, fresh, place));
+        assert_eq!(stock.map(|(.., place)| place), [3, 0, 2, 4, 5, 1]);
+    }
+
+    #[test]
+    fn defer_mode_pauses_ahead_while_foreground_work_runs_and_caps_in_play() {
+        // Stock (defer_mode=false) ignores foreground state and in_play.
+        assert!(can_take_ahead(false, true, 1, 2, 5, 6, true));
+        assert!(!can_take_ahead(false, false, 0, 0, 6, 6, false));
+        // With defer_mode=true during startup (in_play=false): full parallelism when no foreground work runs.
+        assert!(can_take_ahead(true, false, 0, 0, 5, 6, false));
+        assert!(!can_take_ahead(true, false, 0, 0, 6, 6, false));
+        // Any foreground Now or LeftOut queued or in-flight pauses Ahead completely.
+        assert!(!can_take_ahead(true, false, 1, 0, 0, 6, false));
+        assert!(!can_take_ahead(true, false, 0, 1, 0, 6, false));
+        assert!(!can_take_ahead(true, false, 0, 0, 0, 6, true));
+        // During play (in_play=true): at most 1 background Ahead worker at a time.
+        assert!(can_take_ahead(true, true, 0, 0, 0, 6, false));
+        assert!(!can_take_ahead(true, true, 0, 0, 1, 6, false));
+        assert!(!can_take_ahead(true, true, 1, 0, 0, 6, false));
+    }
+
+    #[test]
+    fn boost_thread_priority_raises_a_below_normal_worker_to_normal() {
+        use std::sync::mpsc::channel;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread as WinGetCurrentThread, GetCurrentThreadId, GetThreadPriority};
+        let (tx_tid, rx_tid) = channel();
+        let (tx_go, rx_go) = channel();
+        let handle = std::thread::spawn(move || {
+            // SAFETY: queries and sets this test thread's own priority.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                assert_eq!(GetThreadPriority(WinGetCurrentThread()), THREAD_PRIORITY_BELOW_NORMAL.0);
+                tx_tid.send(GetCurrentThreadId()).unwrap();
+                rx_go.recv().unwrap();
+                GetThreadPriority(WinGetCurrentThread())
+            }
+        });
+        let tid = rx_tid.recv().unwrap();
+        assert!(!boost_thread_priority(0));
+        assert!(boost_thread_priority(tid));
+        tx_go.send(()).unwrap();
+        assert_eq!(handle.join().unwrap(), THREAD_PRIORITY_NORMAL.0);
+    }
+
+    #[test]
     fn hardly_more_go_than_need_be_where_that_is_asked_for() {
         // As it is: with one too many 256 go. (Of a few that may stay, as in tests, only what is too many.)
         assert_eq!([(4097, 4096), (4500, 4096), (6, 3)].map(|(count, most)| too_many(count, most, false)), [256, 256, 3]);
@@ -2231,7 +2520,7 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&pipelines.get(&with_mask(3), false), &ahead[2]));
         pipelines.get(&with_mask(3), false);
         pipelines.prepare(&with_mask(9), false);
-        let order: Vec<(Arc<Made>, bool)> = (0..5).map(|_| pipelines.shared.next().unwrap()).collect();
+        let order: Vec<(Arc<Made>, bool)> = (0..5).map(|_| pipelines.shared.next().unwrap()).map(|(made, turn)| (made, turn == Turn::Ahead)).collect();
         for ((made, was_ahead), (want, ahead_too)) in order.iter().zip([(&wanted, false), (&ahead[2], false), (&ahead[0], true), (&ahead[1], true), (&ahead[2], true)]) {
             assert!(Arc::ptr_eq(made, want) && *was_ahead == ahead_too);
             pipelines.shared.make_one(made);
@@ -2240,6 +2529,122 @@ pub(crate) mod tests {
         let stats = pipelines.stats();
         assert_eq!((stats.made, stats.failed, stats.waiting), (4, 0, 0));
         assert!(ahead.iter().all(|m| m.state().is_some()) && lock(&pipelines.shared.queues).now.is_empty());
+    }
+
+    /// What somebody stands still for goes first, then what draws are left out for, which leaves a thread for the first, then the rest.
+    #[test]
+    fn what_draws_are_left_out_for_is_made_before_what_is_made_ahead() {
+        let (Some(device), Some(pack)) = (device(), small_pack("left-out")) else { return };
+        let mut pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        // (As with three threads, and none of them there.)
+        Arc::get_mut(&mut pipelines.shared).expect("no thread has it").most_left_out = 2;
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        pipelines.prepare(&with_mask(1), false);
+        (2..=4).for_each(|n| drop(pipelines.get_for_left_out(&with_mask(n), false)));
+        pipelines.get_for_left_out(&with_mask(2), false);
+        let stands = pipelines.get(&with_mask(5), false);
+        assert_eq!(pipelines.left_out(), 3, "each once");
+        let next = || pipelines.shared.next().unwrap();
+        let first = next();
+        assert!(Arc::ptr_eq(&first.0, &stands) && first.1 == Turn::Now);
+        assert_eq!([next().1, next().1], [Turn::LeftOut; 2]);
+        // One thread is left for whoever stands still: it goes on with the rest meanwhile.
+        assert_eq!(next().1, Turn::Ahead);
+        pipelines.shared.is_through(Turn::LeftOut);
+        assert_eq!((next().1, pipelines.left_out()), (Turn::LeftOut, 2));
+        [Turn::LeftOut, Turn::LeftOut, Turn::Ahead].into_iter().for_each(|turn| pipelines.shared.is_through(turn));
+        // A draw that stands for one that others were left out for has it made as soon as any.
+        let both = pipelines.get_for_left_out(&with_mask(6), false);
+        pipelines.get(&with_mask(6), false);
+        let first = next();
+        assert!(Arc::ptr_eq(&first.0, &both) && first.1 == Turn::Now);
+    }
+
+    #[test]
+    fn what_is_made_ahead_rests_and_nothing_else_does() {
+        static LATE: AtomicBool = AtomicBool::new(true);
+        let (Some(device), Some(pack)) = (device(), small_pack("rests")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 2).unwrap().resting(|| LATE.load(Ordering::Relaxed));
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let long = Duration::from_secs(20);
+        let ahead = pipelines.prepare(&with_mask(1), false);
+        assert!(pipelines.get(&with_mask(2), false).wait(long).is_some());
+        assert!(pipelines.get_for_left_out(&with_mask(3), false).wait(long).is_some());
+        assert!(ahead.wait(3 * REST_LOOK).is_none(), "it was made while frames are late");
+        LATE.store(false, Ordering::Relaxed);
+        assert!(ahead.wait(LONGEST_REST / 2).is_some(), "it goes on when they are late no more");
+        // Where they are always late, one goes through now and then.
+        LATE.store(true, Ordering::Relaxed);
+        let ahead = pipelines.prepare(&with_mask(4), false);
+        assert!(ahead.wait(LONGEST_REST / 2).is_none() && ahead.wait(long).is_some());
+    }
+
+    #[test]
+    fn it_is_known_what_lies_on_disk() {
+        let (Some(device), Some(pack)) = (device(), small_pack("is-kept")) else { return };
+        let at = super::super::compiled::tests::folder("is-kept");
+        let compiled = Compiled::open(&at, super::super::compiled::card(&device).unwrap()).unwrap();
+        let pipelines = Pipelines::with(&device, pack, 0, Some(compiled)).unwrap();
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        assert_eq!(pipelines.keep(&with_mask(1), false), Ok(true));
+        let began = Instant::now();
+        while pipelines.shared.compiled.as_ref().map_or(0, Compiled::to_come) > 0 && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let [there, not] = [1, 2].map(|n| pipelines.get(&with_mask(n), false));
+        assert!(!pipelines.is_known_not_kept(&not), "nobody has looked");
+        assert_eq!([&there, &not].map(|made| pipelines.is_kept(made)), [true, false]);
+        assert_eq!([&there, &not].map(|made| pipelines.is_known_not_kept(made)), [false, true]);
+        drop(pipelines);
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    /// With `XIAOHU_NATIVE_PC_RENDER_DEFER=1`: a draw that may be missing goes without, and everything else stands as ever.
+    #[test]
+    fn a_draw_goes_without_what_is_not_there_only_where_it_may() {
+        use super::super::defer::{Defer, Draw};
+        use super::super::programs::Programs;
+        const STANDS: Duration = Duration::from_millis(60);
+        let Some(device) = device() else { return };
+        let programs = |defer: Option<Defer>| {
+            let all: Vec<Arc<[u8]>> = (1..=8).map(triangle).collect();
+            let describe = Box::new(move |object: usize| Some(all[object - 1].clone()));
+            // (No thread makes anything: what stands does so for as long as it may.)
+            Some(Programs::new(Pipelines::new(&device, small_pack("defer")?, 0).unwrap(), describe, STANDS).deferring(defer))
+        };
+        let in_phase = |phase| move |_: &Plan| Some(Draw { phase: Some(phase), may_fill_the_screen: false, depth: true, is_counted: false, writes_by_place: false });
+        // Whether it stood. (Nothing is there, so nothing is drawn.)
+        let stood = |programs: &Programs, object: usize, draw: Option<u32>| {
+            let (program, began) = (programs.of(object).expect("described"), Instant::now());
+            let made = match draw {
+                Some(phase) => programs.ready_for(&program, false, in_phase(phase)),
+                None => programs.ready(&program, false),
+            };
+            assert!(made.is_none());
+            began.elapsed() >= STANDS
+        };
+        let Some(without) = programs(None) else { return };
+        assert!(stood(&without, 1, Some(67)), "nothing is new without the switch");
+        let loads = programs(Some(Defer::with(|| false, || 1))).unwrap();
+        assert!(stood(&loads, 1, Some(67)), "the world loads");
+        let with = programs(Some(Defer::with(|| true, || 1))).unwrap();
+        assert!(!stood(&with, 1, Some(67)));
+        assert!(!stood(&with, 1, Some(67)));
+        // (Asked for by the first of them, before all that is made ahead.)
+        assert_eq!((with.pipelines.left_out(), lock(&with.pipelines.shared.queues).left_out.len()), (1, 1));
+        assert!(stood(&with, 2, Some(21)), "a lamp's shadow is kept");
+        // (And goes before the other: somebody stands for it.)
+        assert_eq!(lock(&with.pipelines.shared.queues).now.len(), 1);
+        assert!(stood(&with, 3, None), "a dispatch");
+        assert!(!stood(&with, 4, Some(25)));
+        // As soon as it is there it draws.
+        let (made, turn) = std::iter::from_fn(|| with.pipelines.shared.next()).find(|(_, turn)| *turn == Turn::LeftOut).unwrap();
+        with.pipelines.shared.make_one(&made);
+        with.pipelines.shared.is_through(turn);
+        let program = with.of(1).unwrap();
+        assert!(Arc::ptr_eq(with.ready_for(&program, false, in_phase(67)).expect("it is there"), &made));
+        // (The two that somebody stood for are in both queues until a thread comes to them.)
+        assert_eq!(with.pipelines.left_out(), 3);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use super::rig::{self, Pace};
 use xiaohu_native_core::i18n;
 
 const SWITCH: &str = "XIAOHU_NATIVE_FPS60_CLEVER";
-const RAYS: &str = "XIAOHU_NATIVE_RAY_TRACING";
+pub(super) const RAYS: &str = "XIAOHU_NATIVE_RAY_TRACING";
 const FAR: &str = "XIAOHU_NATIVE_OPTIMISED";
 const LEAD: &str = "XIAOHU_NATIVE_REFLEX_OWN_LEAD";
 /// FSR 3.1 in the place of FSR 4 on an RX 6000 or 7000 (`render/fsr.rs`), which have no units for the newer one's network: AMD names 2.0 to 2.5 ms for it on

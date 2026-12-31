@@ -11,7 +11,7 @@
 # world-starter.bin: 16 bytes "xiaohu starter" 01 00, u32 length unpacked, u32 CRC-32 of that, then one gzip stream. Unpacked: u32 archives; for each u32 bytes of its block and u32 things;
 # then the blocks. A block is as in asked-rpf.bin (native\crates\xiaohu-native-pc\src\system\asked_archives.rs, version 2), its time 0: u16 length of the name, name, u64 bytes, u64 time,
 # u32 things, the things.
-# BESIDE THE NOTES ($script:WorldStarterBeside, off until a run has shown it): the list goes into a file of its own, <cache>\textures-ahead\archives\given-rpf.bin. The player's notes are then
+# BESIDE THE NOTES ($script:WorldStarterBeside, on by default): the list goes into a file of its own, <cache>\textures-ahead\archives\given-rpf.bin. The player's notes are then
 # neither read nor written here, whether there are some or not, and xiaohu-native joins the two when it prepares: what the player's game asked for first, then our list by its ranks. So a
 # better list of a later version reaches everybody, also who has notes, and who had an older list of ours. Then world-starter-50.bin is taken, if it is there: a list with ranks fits every
 # size, the best goes in first. It is made again only when our list or one of the archives is another one (given-rpf.txt says of what it was made).
@@ -19,7 +19,7 @@
 # smallest in first. That is why the list holds no more than 24 GiB: it fits the smallest size there is to choose. Where the drive has less room than that, the largest things stay out.
 
 # One line that says what the release does: $false = the list only for who has no notes, among them, as in 4.2.1. $true = beside the notes, for everybody with the tick.
-$script:WorldStarterBeside = $false
+$script:WorldStarterBeside = $true
 
 # CRC-32 as zlib and gzip have it: it stands in the last eight bytes of a gzip stream, before the length. (So no loop over millions of bytes in a script.)
 function Get-WorldStarterSum([byte[]]$Bytes, [int]$From, [int]$Count) {

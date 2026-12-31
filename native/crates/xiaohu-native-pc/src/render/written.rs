@@ -58,13 +58,18 @@ fn way_of(value: Option<&str>) -> Way {
 }
 
 /// The bytes from the first on that the engine has written, by where it called the unlock from (`back`, an address in the title that begins at `base`)
-/// and what it had in rbx there. `None`: not known, or switched off.
+/// and what it had in rbx there. `None`: not known, or switched off (`always`: that does not matter).
 ///
 /// # Safety
 /// The title's program lies at `base`.
-pub(super) unsafe fn bytes(base: usize, back: usize, rbx: usize) -> Option<u64> {
+pub(super) unsafe fn bytes(base: usize, back: usize, rbx: usize, always: bool) -> Option<u64> {
     // SAFETY: the caller's.
-    unsafe { bytes_for(way(), base, back, rbx) }
+    unsafe { bytes_for(if always { Way::Parts } else { way() }, base, back, rbx) }
+}
+
+/// Whether as much is copied as the engine wrote, where that is known.
+pub(super) fn is_on() -> bool {
+    way() != Way::Whole
 }
 
 /// # Safety

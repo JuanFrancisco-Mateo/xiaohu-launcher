@@ -3,14 +3,16 @@
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::OnceLock;
 
-/// `XIAOHU_NATIVE_PC_DRAW_FAST=1` (off by default): enables lock-free state-record lookup,
+/// `XIAOHU_NATIVE_PC_DRAW_FAST=0` turns it off (on by default): enables lock-free state-record lookup,
 /// branchless root-table slot lookup, and 4-word folded view-row hashing across recording threads.
 pub(crate) fn draw_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_DRAW_FAST");
+        let on = xiaohu_native_core::switch::default_on("XIAOHU_NATIVE_PC_DRAW_FAST");
         if on {
-            tracing::info!("PC renderer: draw-prep CPU fast path is ON (XIAOHU_NATIVE_PC_DRAW_FAST=1)");
+            tracing::info!("PC renderer: draw-prep CPU fast path is ON (XIAOHU_NATIVE_PC_DRAW_FAST=0: not)");
+        } else {
+            tracing::info!("PC renderer: draw-prep CPU fast path is OFF (XIAOHU_NATIVE_PC_DRAW_FAST=0)");
         }
         on
     })
@@ -132,12 +134,18 @@ impl Rows {
 #[cfg(test)]
 mod draw_fast_tests {
     use super::*;
+    use std::ffi::OsStr;
+    use xiaohu_native_core::switch::default_on_in;
 
     #[test]
-    fn draw_fast_is_off_by_default_and_folded_sum_distinguishes_rows() {
+    fn draw_fast_is_on_by_default_and_folded_sum_distinguishes_rows() {
         if std::env::var_os("XIAOHU_NATIVE_PC_DRAW_FAST").is_none() {
-            assert!(!draw_fast());
+            assert!(draw_fast());
         }
+        assert!(default_on_in("XIAOHU_NATIVE_PC_DRAW_FAST", None));
+        assert!(default_on_in("XIAOHU_NATIVE_PC_DRAW_FAST", Some(OsStr::new("1"))));
+        assert!(!default_on_in("XIAOHU_NATIVE_PC_DRAW_FAST", Some(OsStr::new("0"))));
+        assert!(!default_on_in("XIAOHU_NATIVE_PC_DRAW_FAST", Some(OsStr::new("off"))));
         let a = Rows::folded_sum(&[1, 2, 3, 4, 5]);
         let b = Rows::folded_sum(&[1, 2, 3, 4, 6]);
         let c = Rows::folded_sum(&[1, 2, 3, 4]);

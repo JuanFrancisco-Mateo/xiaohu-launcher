@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::ahead::{Drawn, Wanted};
 use super::created;
+use super::defer::{self, Defer, Draw, Goes};
 use super::desc::Pipeline;
 use super::fast::Map;
 use super::light;
@@ -114,7 +115,8 @@ const MIRROR_RESERVE: usize = 288;
 const USUAL_COMPLETE_MOST: usize = 6_144;
 
 /// Fill the preload cap while keeping [`MIRROR_RESERVE`] slots for mirrors, apply it to `usual` for first runs too, and fall back to
-/// `usual`'s neighbour table when a draw misses (`XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE=1`, off by default).
+/// `usual`'s neighbour table when a draw misses (`XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE=1`; F1's row "Load more shaders at the start (beta)", which is on where
+/// nobody chose with an NVIDIA card and more than 16 GB: `panels/f1/base/begin.rs`, `by_itself`).
 pub(super) fn complete_at_start() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
         let asked = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE");
@@ -182,6 +184,20 @@ fn usual_limit(most: usize, complete: bool, mirrors_on: bool, nearly_all: impl F
     }
 }
 
+/// Selects up to `limit` pipelines to preload from `before`. When `defer_on` is set, pipelines that can never be deferred (compute dispatches and
+/// no-depth graphics pipelines) come first so they are not pushed past the preload cap by deferrable world-pass graphics pipelines.
+fn ahead_order(before: &[Wanted], limit: usize, defer_on: bool) -> Vec<&Wanted> {
+    if !defer_on {
+        return before.iter().take(limit).collect();
+    }
+    before
+        .iter()
+        .filter(|(of, _)| defer::must_stand_pipeline(of))
+        .chain(before.iter().filter(|(of, _)| !defer::must_stand_pipeline(of)))
+        .take(limit)
+        .collect()
+}
+
 fn usual_beside() -> &'static super::ahead::Beside {
     static ALL: LazyLock<super::ahead::Beside> = LazyLock::new(|| super::ahead::Beside::of(super::usual::all().to_vec()));
     &ALL
@@ -197,6 +213,8 @@ pub(crate) struct Program {
     quad: OnceLock<Arc<Made>>,
     /// The last turn in which a draw had the other form in the place of the usual one, and of the one that leaves pixels out ([`relative`]). 0: none did.
     stood_in: [AtomicU32; 2],
+    /// Since when draws go without the usual form, and without the one that leaves pixels out ([`defer`]).
+    out: [defer::Out; 2],
     /// The raw form of a dispatch behind the reflections ([`super::rr::raw`]).
     raw: Option<Arc<Made>>,
     pub(crate) samples: u32,
@@ -228,6 +246,8 @@ pub(crate) struct Programs {
     by_object: RwLock<Map<usize, Known>>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
     wait: Duration,
+    /// Which draws go without a pipeline that is not there yet (none: without the switch).
+    defer: Option<Defer>,
     /// The list of what is drawn with, for the next start.
     drawn: Option<Drawn>,
     /// Last turn whose recency list was written to `drawn`.
@@ -277,6 +297,40 @@ impl Program {
         self.of.mesh
     }
 
+    /// What a recorder reads of it before a draw or dispatch, in about that order ([`super::book`]).
+    pub(super) fn lies(&self, lines: &mut super::book::Lines) {
+        use std::slice::from_ref;
+        let made = self.whole.instead().unwrap_or(&self.whole);
+        lines.of(from_ref(&self.whole));
+        lines.of(from_ref(&self.of.compute));
+        lines.of(from_ref(&self.title));
+        lines.of(from_ref(&made.plan));
+        lines.of(from_ref(&made.signature));
+        if let Some(state) = made.state() {
+            lines.of(from_ref(state));
+            // (And where the driver's object begins.)
+            lines.at(windows::core::Interface::as_raw(state) as usize);
+        }
+        let plan = &*made.plan;
+        lines.of(from_ref(plan));
+        for stage in &plan.stages {
+            lines.of(from_ref(stage));
+            lines.of(&stage.cbvs);
+            lines.of(&stage.raw_srvs);
+            lines.of(&stage.srvs);
+            lines.of(&stage.uavs);
+            for run in stage.srvs.iter().chain(&stage.uavs) {
+                lines.of(&run.views);
+                lines.of(&run.is_half);
+            }
+            if let Some(words) = &stage.words {
+                lines.of(&words.from);
+            }
+        }
+        lines.of(&plan.slot_ranges);
+        lines.of(&plan.slot_entries);
+    }
+
     /// Its programs' hashes, for people.
     pub(crate) fn names(&self) -> String {
         let of = &self.of;
@@ -290,12 +344,17 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, drawn: None, last_lately: AtomicU32::new(0), lone: Default::default(), counts: Counts::default(), failed: Mutex::default(), over: Mutex::default() }
+        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, defer: None, drawn: None, last_lately: AtomicU32::new(0), lone: Default::default(), counts: Counts::default(), failed: Mutex::default(), over: Mutex::default() }
     }
 
     /// With the raw forms of `pack`.
     pub(crate) fn with_raw_of(self, pack: Arc<super::pack::Pack>) -> Programs {
         Programs { has_raw: Box::new(move |hash| pack.has_raw(hash, super::desc::Stage::Compute)), ..self }
+    }
+
+    /// Draws that may be missing go without what is not there yet ([`defer`]).
+    pub(super) fn deferring(self, defer: Option<Defer>) -> Programs {
+        Programs { defer, ..self }
     }
 
     /// Writes down from now on what is drawn with.
@@ -306,7 +365,9 @@ impl Programs {
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
         let limit = ahead_limit(self.pipelines.most(), complete_at_start(), full_at_start(), mirrors_ahead_on(), super::pipelines::much_memory, nearly_all);
-        before.iter().take(limit).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        for (of, quad) in ahead_order(before, limit, self.defer.is_some()) {
+            drop(self.pipelines.prepare(of, *quad));
+        }
     }
 
     /// Makes what runs usually draw with ([`super::usual`]), as far as the room of [`Self::ahead`] goes, behind the `before` of this PC's own runs.
@@ -319,9 +380,27 @@ impl Programs {
         // (One that is not on disk would be compiled beside the game. That is for the step before play.)
         all.retain(|(of, quad)| self.pipelines.missing(of, *quad).is_ok_and(|(what, _)| what == super::pipelines::Missing::Nothing));
         let there = all.len();
+        if self.defer.is_some() {
+            let mut ordered = Vec::with_capacity(all.len());
+            ordered.extend(all.iter().filter(|(of, _)| defer::must_stand_pipeline(of)).cloned());
+            ordered.extend(all.iter().filter(|(of, _)| !defer::must_stand_pipeline(of)).cloned());
+            all = ordered;
+        }
         all.truncate(room);
         all.iter().for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
         [all.len(), listed - there, there - all.len()]
+    }
+
+    /// Under `XIAOHU_NATIVE_PC_RENDER_DEFER=1`, preloads remaining kept compute pipelines from `before` and `usual` into free room after the world
+    /// has drawn: compute dispatches can never be left out, so having them resident avoids 50–150 ms stalls on Windows' shader cache lock mid-play.
+    pub(crate) fn compute_ahead(&self, before: &[Wanted], ram: Option<crate::system::ram::Ram>) -> usize {
+        if self.defer.is_none() {
+            return 0;
+        }
+        let s = self.pipelines.stats();
+        let room = self.pipelines.most().saturating_sub(s.made.saturating_sub(s.gone) as usize).min(super::usual::room(ram));
+        let all = before.iter().chain(super::usual::all()).filter(|(of, _)| of.compute.is_some());
+        all.filter(|(of, quad)| self.pipelines.prepare_kept(of, *quad)).take(room).count()
     }
 
     /// Makes what mirrors are drawn with, as far as it is kept on disk and there is room (`XIAOHU_NATIVE_PC_RENDER_MIRRORS_AHEAD=0`: not). How many that are.
@@ -388,6 +467,9 @@ impl Programs {
     pub(crate) unsafe fn turn(&self, through: &dyn Fn(Instant) -> bool) {
         // SAFETY: the caller's.
         let now = unsafe { self.pipelines.turn(through) };
+        if let Some(line) = self.defer.as_ref().and_then(|d| d.minute(self.pipelines.left_out(), Instant::now())) {
+            tracing::info!("PC renderer: {line}");
+        }
         if let Some(since) = lately_window(now, self.last_lately.load(Relaxed), flush_drawn_lately())
             && let Some(d) = &self.drawn
         {
@@ -416,6 +498,12 @@ impl Programs {
         }
     }
 
+    /// A pipeline somebody is about to draw with. Whether a draw will stand for it is not known yet: with [`defer`] that is said by the draw, so this one does not
+    /// go before those others do stand for (except compute and no-depth pipelines, which always stand).
+    fn first_asked(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
+        if self.defer.is_some() && !defer::must_stand_pipeline(of) { self.pipelines.get_for_left_out(of, quad) } else { self.pipelines.get(of, quad) }
+    }
+
     fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) {
         if let Some(d) = &self.drawn {
             d.note(of, quad, words);
@@ -432,7 +520,7 @@ impl Programs {
         }
         let program = match created::pipeline(&words) {
             Ok(of) => {
-                let whole = self.pipelines.get(&of, false);
+                let whole = self.first_asked(&of, false);
                 self.note(&of, false, &words);
                 // (Not noted: the list is of what the engine described.)
                 let raw = of.compute.filter(|&hash| (self.has_raw)(hash)).map(|_| self.pipelines.get(&raw_form(&of), false));
@@ -441,7 +529,7 @@ impl Programs {
                 let title = super::purpose::title([of.compute, of.pixel, of.mesh, of.vertex]);
                 let light = light::part_of(&of, title);
                 let purpose = super::purpose::of_program(title);
-                Some(Arc::new(Program { light, title, purpose, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), stood_in: Default::default(), raw, samples, sample_mask }))
+                Some(Arc::new(Program { light, title, purpose, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), stood_in: Default::default(), out: Default::default(), raw, samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
@@ -454,8 +542,13 @@ impl Programs {
         program
     }
 
-    /// The pipeline to draw with now. `None`: not yet, or never (counted), or the player wants none of it.
+    /// The pipeline to draw with now. `None`: not yet, or never (counted), or the player wants none of it. What is not there yet is waited for.
     pub(crate) fn ready<'a>(&self, p: &'a Program, quad: bool) -> Option<&'a Arc<Made>> {
+        self.ready_for(p, quad, |_| None)
+    }
+
+    /// The same for a draw, which may go without what is not there yet ([`defer`]). `draw` says what it is like, and is asked only then.
+    pub(super) fn ready_for<'a>(&self, p: &'a Program, quad: bool, draw: impl FnOnce(&super::plan::Plan) -> Option<Draw>) -> Option<&'a Arc<Made>> {
         if light::left_out(p.light) {
             return None;
         }
@@ -473,7 +566,7 @@ impl Programs {
         }
         let with_mask = || {
             self.note(&p.of, true, &p.words);
-            self.pipelines.get(&p.of, true)
+            self.first_asked(&p.of, true)
         };
         // (Where the driver did not take the form for this card, it is the usual one that was made instead.)
         let made = if quad { p.quad.get_or_init(with_mask) } else { &p.whole };
@@ -491,6 +584,14 @@ impl Programs {
         {
             return Some(other);
         }
+        if let Some(defer) = &self.defer
+            && !self.wait.is_zero()
+            && let Some(draw) = draw(&made.plan)
+            && defer::may_be_missing(draw, &p.of, &made.plan)
+            && let Some(answer) = self.goes_without(defer, p, quad, made, draw.phase)
+        {
+            return answer;
+        }
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)
         let _ = self.pipelines.get(&p.of, quad);
         if let Some(of) = made.stuck() {
@@ -506,6 +607,9 @@ impl Programs {
         self.counts.standing.fetch_sub(1, Relaxed);
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Programs, began.elapsed());
+        if let Some(defer) = self.defer.as_ref().filter(|_| !self.wait.is_zero()) {
+            defer.stood(began.elapsed());
+        }
         if let Some(usual) = made.instead().filter(|usual| !there && self.pipelines.want(usual)) {
             return Some(usual);
         }
@@ -515,6 +619,42 @@ impl Programs {
             self.counts.late.fetch_add(1, Relaxed);
         }
         there.then_some(made)
+    }
+
+    /// A draw that may be missing finds its pipeline not there. `None`: it stands all the same. Else what it draws with, if that came in the moment a frame's draws
+    /// have for what lies on disk; or nothing, and it is left out.
+    fn goes_without<'a>(&self, defer: &Defer, p: &'a Program, quad: bool, made: &'a Arc<Made>, phase: Option<u32>) -> Option<Option<&'a Arc<Made>>> {
+        /// Of so many the log tells one by one.
+        const TOLD: u32 = 64;
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        let own = if quad { p.quad.get()? } else { &p.whole };
+        // (What was made in the place of another is not asked for by the same description.)
+        if !Arc::ptr_eq(own, made) {
+            return None;
+        }
+        let (out, now) = (&p.out[usize::from(quad)], Instant::now());
+        let Goes::Without { first, shortly } = defer.goes(out, self.pipelines.left_out(), now) else { return None };
+        if first {
+            // (Asked for once, not with each draw.)
+            let _ = self.pipelines.get_for_left_out(&p.of, quad);
+            self.wants_neighbours(&p.of, quad);
+        }
+        if shortly
+            && !self.pipelines.is_known_not_kept(made)
+            && defer.shortly(|most| {
+                let began = Instant::now();
+                self.pipelines.is_kept(made) && made.wait(most.saturating_sub(began.elapsed())).is_some()
+            })
+        {
+            return Some(Some(made));
+        }
+        if first && SAID.fetch_add(1, Relaxed) < TOLD {
+            let phase = phase.map_or_else(String::new, crate::engine::order::phase_name);
+            tracing::info!("PC renderer: {} {}: left out in \"{phase}\" until its pipeline is there", p.names(), p.title);
+        }
+        defer.left_out(out, phase, now);
+        self.counts.late.fetch_add(1, Relaxed);
+        Some(None)
     }
 
     /// A dispatch goes without its pipeline. What it should have written stays as it was, and a draw that takes its numbers from there takes old ones, or
@@ -548,7 +688,7 @@ impl Programs {
         let last = p.stood_in[usize::from(quad)].swap(now, Relaxed);
         if last == 0 || now.saturating_sub(last) > relative::APART {
             // (Asked for once, not with each draw. While it is wanted like this its state does not go.)
-            let _ = self.pipelines.get(&p.of, quad);
+            let _ = self.first_asked(&p.of, quad);
             self.wants_neighbours(&p.of, quad);
             if self.counts.relatives.fetch_add(1, Relaxed) < TOLD {
                 let as_what = if how == StandsIn::Whole { "it should fade and is drawn whole" } else { "it looks the same" };
@@ -678,7 +818,7 @@ impl Programs {
 
 #[cfg(test)]
 mod tests {
-    use super::{MIRROR_RESERVE, ahead_limit, at_start, at_start_of, of_a_mirror, of_ray_shadows, usual_limit};
+    use super::{MIRROR_RESERVE, ahead_limit, ahead_order, at_start, at_start_of, of_a_mirror, of_ray_shadows, usual_limit};
     use crate::render::ahead::{
         Beside, name_of,
         tests::{compute, of},
@@ -749,5 +889,23 @@ mod tests {
         assert!(beside.contains(known));
         // Past STAYS turns, the chunk can be prefetched again.
         assert_eq!(beside.beside(known, 1 + STAYS + 1, STAYS).count(), 64);
+    }
+
+    #[test]
+    fn defer_ahead_order_puts_compute_and_no_depth_pipelines_first() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC1;
+        use crate::render::created::plain;
+        use crate::render::desc::{Graphics, Pipeline};
+        let gfx = |id: u64, depth_enable: bool| {
+            let depth = D3D12_DEPTH_STENCIL_DESC1 { DepthEnable: depth_enable.into(), ..plain().depth };
+            (Pipeline { compute: None, mesh: Some(id), vertex: None, pixel: Some(id), graphics: Some(Graphics { depth, ..plain() }) }, false)
+        };
+        let cs = |id: u64| (Pipeline { compute: Some(id), mesh: None, vertex: None, pixel: None, graphics: None }, false);
+        let before = vec![gfx(1, true), gfx(2, true), gfx(3, true), cs(10), gfx(4, false), cs(11)];
+        let id = |(p, _): &crate::render::ahead::Wanted| p.compute.or(p.mesh).unwrap();
+        // Stock order: simply takes the first 4.
+        assert_eq!(ahead_order(&before, 4, false).into_iter().map(id).collect::<Vec<_>>(), [1, 2, 3, 10]);
+        // With DEFER: compute (10, 11) and no-depth graphics (4) come first, then deferrable graphics (1) in recency order.
+        assert_eq!(ahead_order(&before, 4, true).into_iter().map(id).collect::<Vec<_>>(), [10, 4, 11, 1]);
     }
 }

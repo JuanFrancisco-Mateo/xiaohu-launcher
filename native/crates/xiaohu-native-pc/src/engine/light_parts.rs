@@ -11,6 +11,8 @@
 //! Once a run, when the city has been drawn for a while, the log also has the names of all passes of one such job, stretch by stretch in their order.
 //!
 //! The rest of the time the engine works itself, or stands: of the whole job the processor's own count of the thread is in the line as well.
+//!
+//! Where two threads record the lighting ([`super::light_halves`]), what both had is added up as if one had done it.
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, PoisonError};
@@ -88,6 +90,8 @@ struct Job {
     now: usize,
     spent: [Spent; STRETCHES],
     ran: Option<Stretch>,
+    /// It is the first of two halves: the other one is what counts as a job.
+    first: bool,
 }
 
 thread_local! {
@@ -128,7 +132,7 @@ impl Sums {
     /// `micros`: how long the job took by Windows' clock, which says how fast the processor's goes.
     fn add(&mut self, job: &Job, ended: u64, micros: f64, ran: f64) {
         let each = micros / ended.saturating_sub(job.began).max(1) as f64;
-        (self.jobs, self.all, self.ran) = (self.jobs + 1, self.all + micros, self.ran + ran);
+        (self.jobs, self.all, self.ran) = (self.jobs + u64::from(!job.first), self.all + micros, self.ran + ran);
         for (sums, one) in self.spent.iter_mut().zip(&job.spent) {
             let times = [one.all, one.ours, one.driver, one.hits].map(|clock| clock as f64 * each);
             sums.iter_mut().zip(times.into_iter().chain([one.calls as f64])).for_each(|(sum, more)| *sum += more);
@@ -161,7 +165,7 @@ impl Sums {
 
 impl Job {
     fn begins(at: u64, ran: Option<Stretch>) -> Job {
-        Job { when: Instant::now(), began: at, since: at, now: 0, spent: [Spent::default(); STRETCHES], ran }
+        Job { when: Instant::now(), began: at, since: at, now: 0, spent: [Spent::default(); STRETCHES], ran, first: false }
     }
 
     /// The stretch `next` begins, or the job is over.
@@ -188,13 +192,14 @@ fn now(f: impl FnOnce(&mut Spent)) {
     });
 }
 
-/// The lighting's job begins on this thread; [`is_over`] says that it ended. (Without the switch neither does anything.)
-pub(super) fn begins() {
+/// The lighting's job, or the `first` half of it or the other one, begins on this thread; [`is_over`] says that it ended. (Without the switch neither does
+/// anything.)
+pub(super) fn begins(first: bool) {
     if LEVEL.load(Relaxed) != 0 {
         if NEXT.swap(false, Relaxed) {
             NAMES.set(Some(Vec::new()));
         }
-        JOB.with_borrow_mut(|job| *job = Some(Job::begins(clock(), Some(Stretch::begins()))));
+        JOB.with_borrow_mut(|job| *job = Some(Job { first, ..Job::begins(clock(), Some(Stretch::begins())) }));
         IN.set(true);
     }
 }
@@ -377,6 +382,10 @@ mod tests {
         let line = sums.line().unwrap();
         assert!(line.starts_with("the lighting's job: 10.0 ms, its thread ran 7.0 of them; 1.5 in our recorder, for 2 calls, 0.6 of them the driver's "), "{line}");
         assert!(line.contains(" 1.0 for what rays hit; "), "{line}");
+        // With the first half of a third one: that is no job by itself.
+        let first = Job { first: true, ..Job::begins(1_000, None) };
+        sums.add(&first, 2_000, 4_000.0, 4_000.0);
+        assert!(sums.line().unwrap().starts_with("the lighting's job: 12.0 ms, its thread ran 9.0 of them; "));
         assert!(line.ends_with(": before 1.00 (0.00, 0.00, 0), 3e 3.00 (1.50, 0.60, 2), 41 0.50 (0.00, 0.00, 0), 42 5.50 (0.00, 0.00, 0)"), "{line}");
     }
 

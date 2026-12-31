@@ -1,21 +1,67 @@
+use std::sync::OnceLock;
+
 use super::super::hooks;
 use super::super::rays::own_buffer;
 use super::super::testgpu::Gpu;
 use super::*;
 
+/// One device and its queues shared by every test here, serialized by `turn`: creating 4 compute queues per test
+/// (and keeping them in detached `make_ready`/`work` threads) hits the driver's compute-queue limit in a full test run.
+struct Shared {
+    gpu: Gpu,
+    queues: [ID3D12CommandQueue; QUEUES],
+    mapper: Arc<Mapper>,
+    turn: Mutex<()>,
+}
+
+fn shared() -> Option<&'static Shared> {
+    static SHARED: OnceLock<Option<Shared>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            let gpu = Gpu::get()?;
+            let mapper = Mapper::new(&gpu.device).unwrap();
+            let s = Submission::new(&gpu.device, gpu.queue.clone(), mapper.clone()).unwrap();
+            let queues = std::array::from_fn(|i| s.queue(i).clone());
+            Some(Shared { gpu, queues, mapper, turn: Mutex::new(()) })
+        })
+        .as_ref()
+}
+
 /// Numbers in a buffer that lists copy from place to place: what is in the last says in which order they ran.
 struct Bench {
-    gpu: Gpu,
+    gpu: &'static Gpu,
     s: Arc<Submission>,
     places: ID3D12Resource,
+    _turn: MutexGuard<'static, ()>,
 }
 
 impl Bench {
     fn new() -> Option<Bench> {
-        let gpu = Gpu::get()?;
-        let s = Arc::new(Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap());
+        let shared = shared()?;
+        let turn = lock(&shared.turn);
+        let gpu = &shared.gpu;
+        let card = |which: usize| {
+            // SAFETY: a plain creation on the shared live device.
+            let done: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+            Card { queue: shared.queues[which].clone(), kind: usize::from(which != 0), done, going: Mutex::default(), landing: Mutex::default() }
+        };
+        let s = Arc::new(Submission {
+            cards: std::array::from_fn(card),
+            device: gpu.device.cast::<ID3D12Device1>().unwrap(),
+            mapper: shared.mapper.clone(),
+            pairs: Mutex::default(),
+            free: Default::default(),
+            ready: Default::default(),
+            more: Default::default(),
+            signals: Signals::new(&gpu.device).unwrap(),
+            counts: Counts::default(),
+            wasted_over: Mutex::default(),
+            any_wasted: AtomicBool::new(false),
+            any_held: AtomicBool::new(false),
+            refuses: AtomicU32::new(0),
+        });
         let places = own_buffer(&gpu.device, 1024).unwrap();
-        Some(Bench { gpu, s, places })
+        Some(Bench { gpu, s, places, _turn: turn })
     }
 
     fn put(&self, numbers: &[u32]) {
@@ -204,6 +250,116 @@ fn a_word_where_a_list_went_on_is_seen() {
     b.s.signal(0, &done, 2);
     b.until("the batches", || done.now() == 2);
     assert_eq!((b.has(2), said()), (vec![3, 3], [7, 1, 1, 2]));
+    b.quiet();
+}
+
+/// With `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON=3` a batch end or a word for another queue that stands behind a place a list went on over is held back until that list
+/// has run, so neither the first frame nor another queue reads early; a wasted list or a wait behind a held write releases it instead of hanging.
+#[test]
+fn signals_behind_a_list_that_went_on_wait_for_it() {
+    let Some(b) = Bench::new() else { return };
+    TEST_HOLDS.set(true);
+    let words = [AtomicU64::new(0), AtomicU64::new(0)];
+    let at = words.each_ref().map(|w| w.as_ptr() as u64);
+    let done: [Arc<Word>; 2] = Default::default();
+    let said = || [&b.s.counts.over, &b.s.counts.between, &b.s.counts.ended, &b.s.counts.others, &b.s.counts.held].map(|c| c.load(Relaxed));
+    // (Numbers and kinds no other test uses.)
+    let [batch_held, write_held] = [[0x7e57_0003, 0x7e57_0004], [0x7e57_0004, 0x7e57_0003]];
+    let [first, second, third, fourth, fifth] = [4, 5, 6, 7, 8].map(|n| u64::MAX - n);
+    let named = |name: u64, compute: bool, from: u64, to: u64| match b.copy(compute, from, to) {
+        Order::Run(mut open) => {
+            open.name = name;
+            Order::Run(open)
+        }
+        other => other,
+    };
+
+    // End of a batch behind `Order::Over`: held until `first` runs, so `done[0]` reaches 1 only after `first`'s copy is visible.
+    b.put(&[9, 0, 0]);
+    b.s.go(0, vec![Order::Over(first, Some(batch_held))]);
+    b.s.signal(0, &done[0], 1);
+    std::thread::sleep(Duration::from_millis(20));
+    b.s.land();
+    assert_eq!((done[0].now(), b.has(2)), (0, vec![9, 0]), "the batch ended before the list that went on ran");
+    assert!(hooks::ends_at(batch_held));
+    b.s.go(0, vec![named(first, false, 0, 1)]);
+    b.s.sent(0);
+    b.until("the held batch", || done[0].now() == 1);
+    assert_eq!((b.has(2), said()), (vec![9, 9], [1, 0, 1, 0, 1]));
+
+    // A word for another queue behind `Order::Over`: held until `second` runs, so queue 1 reads what `second` wrote, not what was there before.
+    b.put(&[7, 0, 0]);
+    b.s.go(1, vec![Order::Wait { address: at[0], value: 1 }, b.copy(true, 1, 2)]);
+    b.s.signal(1, &done[1], 1);
+    b.s.go(0, vec![Order::Over(second, Some(write_held)), Order::Write { address: at[0], value: 1 }]);
+    b.s.sent(0);
+    std::thread::sleep(Duration::from_millis(20));
+    b.s.land();
+    assert_eq!((done[1].now(), words[0].load(Relaxed)), (0, 0), "the other queue ran before the list that went on");
+    assert!(hooks::ends_at(write_held));
+    b.s.go(0, vec![named(second, false, 0, 1)]);
+    b.s.signal(0, &done[0], 2);
+    b.until("both queues behind the held word", || done[0].now() == 2 && done[1].now() == 1);
+    assert_eq!((b.has(3), words[0].load(Relaxed), said()), (vec![7, 7, 7], 1, [2, 1, 1, 0, 2]));
+
+    // A list that is wasted releases what was held for it, and does not count as held until the list ran.
+    b.s.go(0, vec![Order::Over(third, None)]);
+    b.s.signal(0, &done[0], 3);
+    assert_eq!(done[0].now(), 2);
+    let wasted = match named(third, false, 0, 1) {
+        Order::Run(open) => open,
+        _ => unreachable!(),
+    };
+    b.s.waste(wasted);
+    b.until("a wasted list frees its held batch", || done[0].now() == 3);
+    assert_eq!(said(), [3, 1, 2, 0, 2]);
+
+    // And one already wasted before its `Order::Over` arrives does not hold a batch behind it either.
+    let already = match named(fifth, false, 0, 1) {
+        Order::Run(open) => open,
+        _ => unreachable!(),
+    };
+    b.s.waste(already);
+    b.s.go(0, vec![Order::Over(fifth, None)]);
+    b.s.signal(0, &done[0], 4);
+    b.until("an already-wasted list holds nothing", || done[0].now() == 4);
+    assert_eq!(said(), [4, 1, 2, 0, 2]);
+
+    // A wait behind a held write releases the write first instead of deadlocking.
+    b.s.go(0, vec![Order::Over(fourth, None), Order::Write { address: at[1], value: 1 }, Order::Wait { address: at[1], value: 1 }, named(fourth, false, 0, 1)]);
+    b.s.signal(0, &done[0], 5);
+    b.until("a wait behind a held write does not hang", || done[0].now() == 5);
+    assert_eq!((words[1].load(Relaxed), said()), (1, [5, 3, 2, 0, 2]));
+    assert!(b.s.line().contains("2 held until the list ran"), "{}", b.s.line());
+    TEST_HOLDS.set(false);
+    b.quiet();
+}
+
+/// A list that went on and never comes holds nobody up for long; one that was thrown away nobody at all, however often it went on before.
+#[test]
+fn what_is_held_is_let_go_in_the_end() {
+    let Some(b) = Bench::new() else { return };
+    TEST_HOLDS.set(true);
+    let done: Arc<Word> = Arc::default();
+    let said = || [&b.s.counts.held, &b.s.counts.early].map(|c| c.load(Relaxed));
+    // (Numbers no other test's lists have.)
+    let [never, thrown_away] = [9, 10].map(|n| u64::MAX - n);
+    assert!(!b.s.lets_go(), "nothing is held");
+    b.s.go(0, vec![Order::Over(never, None)]);
+    b.s.signal(0, &done, 1);
+    assert!(b.s.lets_go() && said() == [0, 0]);
+    std::thread::sleep(HELD);
+    assert!(!b.s.lets_go());
+    b.until("the list that never came", || done.now() == 1);
+    // It is thrown away between two of its places.
+    b.s.go(0, vec![Order::Over(thrown_away, None)]);
+    b.s.signal(0, &done, 2);
+    lock(&b.s.wasted_over).push_back(thrown_away);
+    b.s.any_wasted.store(true, Release);
+    b.s.go(0, vec![Order::Over(thrown_away, None)]);
+    b.until("the list that was thrown away", || done.now() == 2);
+    assert_eq!(said(), [0, 2]);
+    TEST_HOLDS.set(false);
     b.quiet();
 }
 

@@ -31,6 +31,10 @@ fn bind<const N: usize>(context: u64, table: u64) -> u64 {
     // SAFETY: the function whose place this took.
     let bind: Bind = unsafe { std::mem::transmute(BINDS[N].load(Acquire)) };
     let at = table as u32 as usize;
+    // (Its answer is nobody's there: the lighting's job goes on without looking at it.)
+    if super::light_halves::passes_over(at) {
+        return 0;
+    }
     let written = at < WRITTEN[1].load(Relaxed)
         // SAFETY: the engine's array, which has a byte for it.
         && unsafe { ((WRITTEN[0].load(Relaxed) + at) as *const u8).read_volatile() } & 1 != 0;

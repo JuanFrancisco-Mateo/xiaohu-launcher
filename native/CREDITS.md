@@ -8,11 +8,15 @@ For the Fast Simulation contributors, original revision and licence, see [NOTICE
 
 The fps increase of the native version is credited to mitto#8477. That version is built on Hustler by CoinTosser (named in NOTICE.md).
 
+Recording the lighting on two threads is CoinTosser's (Hustler), brought into Vodka Continued by Ibn_razzi and given its safe cut there by Sinkleberg (GPL-3.0; named in native/NOTICE.md).
+
 The idea to build Darner with profile-guided optimization (PGO) came from StayPRO#4404.
 
 How NVIDIA's Frame Warp runtime is called was learned from chasmlol's open-source work (named in NOTICE.md).
 
 How textures of mods take the place of the game's was learned from VISE by letilav0 (named in NOTICE.md).
+
+That a buffer's lock can hand out the card's own memory was learned from EngineHook by SavageCore and its contributors (GPL-3.0-or-later; named in NOTICE.md).
 
 The graphics-heap twin, the 256-byte constant buffers and the conditional flag stores come from a contributor's performance fork (2026-12-02).
 

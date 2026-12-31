@@ -3,6 +3,7 @@ use super::super::careful::{self, Part};
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Place, Program as Step, SMALL_HEAD, TOP, Waits};
 use super::super::records;
 use super::*;
+use crate::engine::parts::RAY_BUILDS_FAST;
 use crate::system::pieces;
 
 /// Room for builds to work in, at first. A build that needs more gets it.
@@ -242,8 +243,9 @@ impl Recorder {
                 }
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
             }
-            rays::note(&list, &to.iter().flat_map(|&to| r.rays.overlaid(to).into_iter().chain(r.rays.noted(to, false))).collect::<Vec<_>>());
-            rays::wait(&list, r.rays.waits, Place::Done);
+            let waits = r.rays.effective_waits();
+            let noted = rays::note_with(&list, waits, &to.iter().flat_map(|&to| r.rays.overlaid(to).into_iter().chain(r.rays.noted(to, false))).collect::<Vec<_>>());
+            rays::wait(&list, waits, if noted { Place::DoneWithNotes } else { Place::Done });
             self.tracker.memory();
             self.worked = true;
         }
@@ -285,6 +287,62 @@ impl Recorder {
                 [r.rays.nothing; 2]
             }
         }
+    }
+
+    /// Combined structure + places lookup with a per-list cache keyed by [`Rays::generation`] (`XIAOHU_NATIVE_PC_FAST_STAGE=1`).
+    ///
+    /// # Safety
+    /// As [`Recorder::begin`].
+    pub(super) unsafe fn structure_with_places(&mut self, n: usize, i: usize, entry: u32, want_places: bool) -> (u64, u64, Option<u64>) {
+        let r = self.shared();
+        // SAFETY: the caller's.
+        let Some(at) = (unsafe { self.structure_named(n, i, entry) }) else {
+            return (r.rays.nothing, r.rays.nothing, None);
+        };
+        let generation = r.rays.generation();
+        if self.ray_cache.0 == generation {
+            let count = usize::from(self.ray_cache.2);
+            for &(cached_at, shown, beside) in &self.ray_cache.1[..count] {
+                if cached_at == at {
+                    return (at, shown, if want_places { beside } else { None });
+                }
+            }
+        } else {
+            (self.ray_cache.0, self.ray_cache.2) = (generation, 0);
+        }
+        let res = r.rays.resolve(at, self.number);
+        if res.built {
+            return match res.shown {
+                Some(shown) => {
+                    if let Some(watch) = &r.rays.watch {
+                        watch.traced(shown, self.began);
+                    }
+                    if res.cacheable {
+                        let count = usize::from(self.ray_cache.2);
+                        if count < self.ray_cache.1.len() {
+                            self.ray_cache.1[count] = (at, shown, res.beside);
+                            self.ray_cache.2 = (count + 1) as u8;
+                        } else {
+                            self.ray_cache.1.copy_within(1.., 0);
+                            self.ray_cache.1[3] = (at, shown, res.beside);
+                        }
+                    }
+                    (at, shown, if want_places { res.beside } else { None })
+                }
+                None => {
+                    r.why("a structure of instances from long ago");
+                    (r.rays.nothing, r.rays.nothing, None)
+                }
+            };
+        }
+        if r.rays.on() {
+            if res.in_field {
+                r.rays.counts.early.fetch_add(1, Relaxed);
+            } else {
+                r.why_of("a structure for rays where none has memory", || format!("{at:#x}"));
+            }
+        }
+        (r.rays.nothing, r.rays.nothing, None)
     }
 
     /// Whether a program of `plan` names a structure that was never built, on a card that must not begin a ray for it then
@@ -336,6 +394,7 @@ impl Recorder {
             if jobs.is_empty() || !self.shared().rays.on() || !self.begin() {
                 return;
             }
+            self.ray_cache.2 = 0;
             self.barriers();
             self.puts_together(true);
             let r = self.shared();
@@ -392,7 +451,7 @@ impl Recorder {
             // SAFETY: the caller's list; a structure built for it by a list that ran, and memory of the size the card said.
             unsafe { list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT) };
         }
-        rays::wait(&list, r.rays.waits, Place::Done);
+        rays::wait(&list, r.rays.effective_waits(), Place::Done);
         self.tracker.memory();
         self.worked = true;
     }
@@ -586,11 +645,11 @@ impl Recorder {
             }
         }
         let use_ib_cache = cache_on && !top && (is.flags & ALLOW_UPDATE) != 0;
-        if cache_on && !top && (!again || !use_ib_cache) {
+        if all.has_ib_cache() && !top && (!again || !use_ib_cache) {
             all.clear_cached_ibs(job.to);
         }
 
-        let once = unpacks_once();
+        let once = unpacks_once() || RAY_BUILDS_FAST.on();
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
             let [numbers, corners] = g.unpacked();
@@ -784,7 +843,7 @@ impl Recorder {
     /// Records everything of a batch.
     unsafe fn finish(&mut self, batch: &mut Batch) {
         let mut batch = std::mem::take(batch);
-        if unpacks_once() {
+        if unpacks_once() || RAY_BUILDS_FAST.on() {
             in_rows(&mut batch.unpacking);
         }
         if let Some(b) = &mut self.bench {
@@ -797,9 +856,14 @@ impl Recorder {
         let list = self.list();
         let (kind, name) = called(batch.builds.iter().map(|b| (b.of.kind == TOP, b.again)), clock::in_parts());
         self.mark(kind, || name.into());
-        self.tracker.memory();
-        self.tracker.emit(&list);
-        let waits = r.rays.waits;
+        let waits = r.rays.effective_waits();
+        if !self.compute_queue && waits == Waits::Beside && super::super::card::is_nvidias() {
+            self.tracker.wait(Wait::but_targets(true));
+            self.tracker.emit_said(&list);
+        } else {
+            self.tracker.memory();
+            self.tracker.emit(&list);
+        }
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
             let run = |runs: &[Run]| {
@@ -851,8 +915,12 @@ impl Recorder {
                 });
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
-            rays::note(&list, &batch.builds.iter().flat_map(|b| r.rays.overlaid(b.to).into_iter().chain(r.rays.noted(b.to, b.of.kind == TOP))).collect::<Vec<_>>());
-            rays::wait(&list, waits, Place::Done);
+            let noted = rays::note_with(
+                &list,
+                waits,
+                &batch.builds.iter().flat_map(|b| r.rays.overlaid(b.to).into_iter().chain(r.rays.noted(b.to, b.of.kind == TOP))).collect::<Vec<_>>(),
+            );
+            rays::wait(&list, waits, if noted { Place::DoneWithNotes } else { Place::Done });
             let mut taken = false;
             for b in batch.builds.iter().filter(|b| b.of.kind == TOP && !b.ours) {
                 if self.take_instances(&list, b.to, b.instances, b.of.count) {

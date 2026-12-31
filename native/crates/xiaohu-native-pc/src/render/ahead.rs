@@ -17,6 +17,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMPARISON_FUNC_GREATER_EQUAL, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_RT_FORMAT_ARRAY,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB};
+
 use super::compiled::{NAMELESS, Name, name};
 use super::created;
 use super::desc::Pipeline;
@@ -385,10 +390,90 @@ pub(super) fn is_world_colour(p: &Pipeline) -> bool {
     kind(p).is_some_and(|(_, pixel, targets, depth)| pixel && depth == WORLD_DEPTH && WORLD.contains(&&*targets))
 }
 
+/// The single-target pass (`phase 45: meshlet flush`) draws the G-buffer's mesh and pixel pairs into one sRGB colour target over a 16-bit depth
+/// buffer, with the same fixed-function state as in [`WORLD`]`[0]` (`[29, 28, 28, 28, 34, 28]`, depth 20). The engine creates none of these pipelines
+/// while it starts, so every pair met in play for the first time would otherwise be compiled on the frame's thread (12-31: four in one frame, 1.9 s).
+const SINGLE_TARGET: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+const SINGLE_DEPTH: DXGI_FORMAT = DXGI_FORMAT_D16_UNORM;
+
+/// The single-target form of a G-buffer pipeline, if `p` is one of those that the meshlet flush pass draws with.
+fn single_target(p: &Pipeline) -> Option<Pipeline> {
+    if !matches!((p.compute, p.mesh, p.vertex, p.pixel), (None, Some(_), None, Some(_))) {
+        return None;
+    }
+    let g = p.graphics.as_ref()?;
+    let is_gbuffer = g.targets.NumRenderTargets as usize == WORLD[0].len()
+        && g.targets.RTFormats[..WORLD[0].len()].iter().zip(WORLD[0]).all(|(f, &want)| f.0 == want)
+        && g.depth_format.0 == WORLD_DEPTH;
+    if !is_gbuffer || g.samples.Count != 1 || g.samples.Quality != 0 {
+        return None;
+    }
+    let d = &g.depth;
+    if !d.DepthEnable.as_bool()
+        || d.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ALL
+        || d.DepthFunc != D3D12_COMPARISON_FUNC_GREATER_EQUAL
+        || !d.StencilEnable.as_bool()
+        || d.StencilReadMask != 0xff
+        || d.StencilWriteMask != 0xff
+    {
+        return None;
+    }
+    let mut of = p.clone();
+    let g = of.graphics.as_mut().expect("graphics pipeline checked above");
+    let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+    targets.RTFormats[0] = SINGLE_TARGET;
+    g.targets = targets;
+    g.depth_format = SINGLE_DEPTH;
+    Some(of)
+}
+
+/// `XIAOHU_NATIVE_PC_RENDER_SINGLE_TARGET=0`: do not compile the G-buffer's single-target form before play.
+const SINGLE_TARGET_SWITCH: &str = "XIAOHU_NATIVE_PC_RENDER_SINGLE_TARGET";
+
+/// Which G-buffer pipelines get their single-target form compiled before play ([`single_target`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SingleTarget {
+    /// None: nothing changes against 4.2.2 (non-NVIDIA cards, Wine, or the switch is off).
+    None,
+    /// Only those whose mesh and pixel pair stands in `drawn` (which includes [`super::usual`]).
+    Drawn,
+    /// Every G-buffer pipeline in the lists.
+    All,
+}
+
+impl SingleTarget {
+    /// A PC needs at least so many fast threads and more than 16 GiB of memory to compile every G-buffer single-target pipeline before play.
+    /// (A PC with 16 GB says 16 GiB or a little less.)
+    const THREADS: usize = 8;
+    const MEMORY: u64 = (16 << 30) + (1 << 29);
+
+    /// By card, Wine, fast threads, memory and switch.
+    pub(super) fn of(nvidia: bool, wine: bool, fast_threads: usize, memory: u64, on: bool) -> SingleTarget {
+        if !on || !nvidia || wine {
+            SingleTarget::None
+        } else if fast_threads >= Self::THREADS && memory > Self::MEMORY {
+            SingleTarget::All
+        } else {
+            SingleTarget::Drawn
+        }
+    }
+
+    /// For this PC, once the card is known ([`super::card`]).
+    pub(super) fn for_this_pc() -> SingleTarget {
+        Self::of(
+            super::card::is_nvidias(),
+            crate::panels::on_wine(),
+            xiaohu_native_core::processors::fast(),
+            crate::system::ram::all(),
+            crate::system::ram::on(SINGLE_TARGET_SWITCH),
+        )
+    }
+}
+
 /// The pipelines of `all` and `drawn`, those that the game will most likely want first, each with a number for that: what was drawn with (0), what is
 /// made of programs something was drawn with, what has one of them, the rest; then, with the quad mask, all of a kind that something was drawn with so,
-/// and of the world's ([`WORLD`], [`FADES`]).
-pub(super) fn in_order(all: Vec<Pipeline>, drawn: Vec<Wanted>) -> Vec<(u8, Wanted)> {
+/// and of the world's ([`WORLD`], [`FADES`]), and where `single_mode` asks for them the single-target form of the G-buffer's ([`single_target`]).
+pub(super) fn in_order(all: Vec<Pipeline>, drawn: Vec<Wanted>, single_mode: SingleTarget) -> Vec<(u8, Wanted)> {
     let programs = |p: &Pipeline| [p.compute, p.mesh, p.vertex, p.pixel].into_iter().flatten().collect::<Vec<u64>>();
     let seen: HashSet<u64> = drawn.iter().flat_map(|(p, _)| programs(p)).collect();
     let mut known: HashSet<Name> = drawn.iter().map(|(p, quad)| name_of(p, *quad)).collect();
@@ -403,10 +488,29 @@ pub(super) fn in_order(all: Vec<Pipeline>, drawn: Vec<Wanted>) -> Vec<(u8, Wante
         .collect();
     rest.sort_by_key(|r| r.0);
     let fading: HashSet<_> = drawn.iter().filter(|(_, quad)| *quad).filter_map(|(p, _)| kind(p)).collect();
+    let drawn_pairs: HashSet<(u64, u64)> = match single_mode {
+        SingleTarget::Drawn => drawn.iter().filter_map(|(p, _)| p.mesh.zip(p.pixel)).collect(),
+        SingleTarget::None | SingleTarget::All => HashSet::new(),
+    };
     let whole = drawn.iter().filter(|(_, quad)| !quad).map(|(p, _)| p).chain(rest.iter().map(|(_, p)| p));
-    let fades = whole.filter(|p| kind(p).is_some_and(|k| of_the_world(&k) || fading.contains(&k)) && known.insert(name_of(p, true)));
-    let masked: Vec<_> = fades.map(|p| (4, (p.clone(), true))).collect();
-    drawn.into_iter().map(|of| (0, of)).chain(rest.into_iter().map(|(when, p)| (when, (p, false)))).chain(masked).collect()
+    let (mut masked, mut single) = (Vec::new(), Vec::new());
+    for p in whole {
+        if kind(p).is_some_and(|k| of_the_world(&k) || fading.contains(&k)) && known.insert(name_of(p, true)) {
+            masked.push((4, (p.clone(), true)));
+        }
+        let wants_single = match single_mode {
+            SingleTarget::None => false,
+            SingleTarget::Drawn => p.mesh.zip(p.pixel).is_some_and(|pair| drawn_pairs.contains(&pair)),
+            SingleTarget::All => true,
+        };
+        if wants_single
+            && let Some(one) = single_target(p)
+            && known.insert(name_of(&one, false))
+        {
+            single.push((4, (one, false)));
+        }
+    }
+    drawn.into_iter().map(|of| (0, of)).chain(rest.into_iter().map(|(when, p)| (when, (p, false)))).chain(masked).chain(single).collect()
 }
 
 #[cfg(test)]
@@ -577,7 +681,7 @@ pub(super) mod tests {
             all.extend(created::pipelines(&list).unwrap_or_default());
         }
         let known = std::env::var("XIAOHU_NATIVE_TEST_MET").map_or(met.len() * 9 / 10, |n| n.parse().expect("a number")).min(met.len());
-        let order = in_order(all, met[..known].to_vec());
+        let order = in_order(all, met[..known].to_vec(), SingleTarget::for_this_pc());
         let mut kinds = [0usize; 5];
         order.iter().for_each(|(kind, _)| kinds[usize::from(*kind)] += 1);
         let at: HashMap<Name, (usize, u8)> = order.iter().enumerate().map(|(n, (kind, (p, quad)))| (name_of(p, *quad), (n, *kind))).collect();
@@ -790,22 +894,22 @@ pub(super) mod tests {
         let whole = [(1, 2, true), (3, 4, false), (1, 4, false), (1, 2, false), (1, 9, false), (8, 9, false), (7, 0, false)];
         // One faded, so all of its kind may; a compute program draws nothing.
         let masked = [(3, 4, true), (1, 4, true), (1, 9, true), (8, 9, true)];
-        let came = in_order(all.to_vec(), drawn);
+        let came = in_order(all.to_vec(), drawn, SingleTarget::All);
         assert!(came.is_sorted_by_key(|(when, _)| *when));
         let hashes = |came: Vec<(u8, Wanted)>| hashes(&came.into_iter().map(|(_, of)| of).collect::<Vec<_>>());
         assert_eq!(hashes(came), [&whole[..], &masked].concat());
         // Nothing did, or only what draws into something else.
-        assert_eq!(hashes(in_order(vec![of(&pair(1, 2))], Vec::new())), [(1, 2, false)]);
+        assert_eq!(hashes(in_order(vec![of(&pair(1, 2))], Vec::new(), SingleTarget::All)), [(1, 2, false)]);
         let mut other = of(&pair(3, 4));
         other.graphics.as_mut().unwrap().depth_format.0 = 20;
-        assert_eq!(hashes(in_order(vec![of(&pair(1, 2))], vec![(other, true)])), [(3, 4, true), (1, 2, false)]);
+        assert_eq!(hashes(in_order(vec![of(&pair(1, 2))], vec![(other, true)], SingleTarget::All)), [(3, 4, true), (1, 2, false)]);
         // The world's fade in a first start, too.
         let mut world = of(&pair(5, 6));
         let g = world.graphics.as_mut().unwrap();
         g.targets.NumRenderTargets = 3;
         g.targets.RTFormats[..3].iter_mut().zip(WORLD[2]).for_each(|(to, f)| to.0 = *f);
         g.depth_format.0 = WORLD_DEPTH;
-        assert_eq!(hashes(in_order(vec![of(&pair(1, 2)), world], Vec::new())), [(1, 2, false), (5, 6, false), (5, 6, true)]);
+        assert_eq!(hashes(in_order(vec![of(&pair(1, 2)), world], Vec::new(), SingleTarget::All)), [(1, 2, false), (5, 6, false), (5, 6, true)]);
         // And what else fades, but only of its own kind: with a mesh program where it is one that does.
         for (mesh, pixel, targets) in FADES {
             let mut p = of(&pair(7, 8));
@@ -819,7 +923,7 @@ pub(super) mod tests {
             g.targets.NumRenderTargets = targets.len() as u32;
             g.targets.RTFormats.iter_mut().zip(targets).for_each(|(to, f)| to.0 = *f);
             g.depth_format.0 = WORLD_DEPTH;
-            let quads = |p: Pipeline| in_order(vec![p], Vec::new()).iter().filter(|(_, (_, quad))| *quad).count();
+            let quads = |p: Pipeline| in_order(vec![p], Vec::new(), SingleTarget::All).iter().filter(|(_, (_, quad))| *quad).count();
             assert_eq!(quads(p.clone()), 1, "{targets:?}");
             (p.mesh, p.vertex) = (p.vertex, p.mesh);
             assert_eq!(quads(p.clone()), 0, "{targets:?}");
@@ -827,5 +931,126 @@ pub(super) mod tests {
             p.graphics.as_mut().unwrap().depth_format.0 = 0;
             assert_eq!(quads(p), 0, "{targets:?}");
         }
+    }
+
+    #[test]
+    fn a_gbuffer_pipeline_also_makes_its_single_target_form() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMPARISON_FUNC_LESS, D3D12_CULL_MODE_BACK, D3D12_CULL_MODE_FRONT, D3D12_CULL_MODE_NONE, D3D12_DEPTH_WRITE_MASK_ZERO,
+        };
+        let mut g = created::plain();
+        g.blend.IndependentBlendEnable = true.into();
+        g.blend.RenderTarget[4].RenderTargetWriteMask = 3;
+        g.blend.RenderTarget[5].RenderTargetWriteMask = 0;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_BACK;
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        g.depth.StencilEnable = true.into();
+        g.depth.StencilReadMask = 0xff;
+        g.depth.StencilWriteMask = 0xff;
+        g.targets.NumRenderTargets = WORLD[0].len() as u32;
+        g.targets.RTFormats[..WORLD[0].len()].iter_mut().zip(WORLD[0]).for_each(|(to, &f)| to.0 = f);
+        g.depth_format = DXGI_FORMAT(WORLD_DEPTH);
+        let gbuf = Pipeline { compute: None, mesh: Some(0xcac6_0377_6ac9_5242), vertex: None, pixel: Some(0xaa94_c88d_8b9b_6ae6), graphics: Some(g) };
+
+        // The description the engine itself builds for the single-target pass: only targets and depth format differ,
+        // and the unused target slots are zeroed so the key and kept name match byte for byte.
+        let mut expected = gbuf.clone();
+        let eg = expected.graphics.as_mut().unwrap();
+        eg.targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+        eg.targets.RTFormats[0] = SINGLE_TARGET;
+        eg.depth_format = SINGLE_DEPTH;
+
+        let derived = single_target(&gbuf).expect("single-target form");
+        assert_eq!(key(&derived, false), key(&expected, false));
+        assert_eq!(name_of(&derived, false), name_of(&expected, false));
+        assert!(derived.graphics.as_ref().unwrap().targets.RTFormats[1..].iter().all(|f| f.0 == 0));
+
+        // `in_order` adds both the fading form and the single-target form, never a fading copy of the single-target form.
+        let order = in_order(vec![gbuf.clone()], Vec::new(), SingleTarget::All);
+        assert!(order.is_sorted_by_key(|(when, _)| *when));
+        let names: Vec<(u8, Name, bool)> = order.iter().map(|(when, (p, quad))| (*when, name_of(p, *quad), *quad)).collect();
+        assert_eq!(
+            names,
+            [
+                (3, name_of(&gbuf, false), false),
+                (4, name_of(&gbuf, true), true),
+                (4, name_of(&expected, false), false),
+            ]
+        );
+
+        // Already in `all` or `drawn`: kept once, not added a second time.
+        let count_of = |order: &[(u8, Wanted)], want: Name| order.iter().filter(|(_, (p, quad))| name_of(p, *quad) == want).count();
+        assert_eq!(count_of(&in_order(vec![gbuf.clone(), expected.clone()], Vec::new(), SingleTarget::All), name_of(&expected, false)), 1);
+        assert_eq!(count_of(&in_order(vec![gbuf.clone()], vec![(expected.clone(), false)], SingleTarget::All), name_of(&expected, false)), 1);
+
+        // `SingleTarget::None` adds none; `SingleTarget::Drawn` adds only pairs that stand in `drawn` (also from another pass or quad form).
+        assert_eq!(count_of(&in_order(vec![gbuf.clone()], Vec::new(), SingleTarget::None), name_of(&expected, false)), 0);
+        assert_eq!(count_of(&in_order(vec![gbuf.clone()], Vec::new(), SingleTarget::Drawn), name_of(&expected, false)), 0);
+        assert_eq!(count_of(&in_order(Vec::new(), vec![(gbuf.clone(), false)], SingleTarget::Drawn), name_of(&expected, false)), 1);
+        assert_eq!(count_of(&in_order(vec![gbuf.clone()], vec![(gbuf.clone(), true)], SingleTarget::Drawn), name_of(&expected, false)), 1);
+        let mut unseen = gbuf.clone();
+        unseen.pixel = Some(0x1111_2222_3333_4444);
+        let unseen_single = single_target(&unseen).unwrap();
+        let mut other_pass = gbuf.clone();
+        other_pass.graphics.as_mut().unwrap().depth_format = DXGI_FORMAT(0);
+        let drawn_order = in_order(vec![gbuf.clone(), unseen], vec![(other_pass, false)], SingleTarget::Drawn);
+        assert_eq!(count_of(&drawn_order, name_of(&expected, false)), 1);
+        assert_eq!(count_of(&drawn_order, name_of(&unseen_single, false)), 0);
+
+        // Front-culled and unculled G-buffer pipelines are also drawn in the pass.
+        for cull in [D3D12_CULL_MODE_BACK, D3D12_CULL_MODE_FRONT, D3D12_CULL_MODE_NONE] {
+            let mut p = gbuf.clone();
+            p.graphics.as_mut().unwrap().rasterizer.CullMode = cull;
+            assert!(single_target(&p).is_some(), "{cull:?}");
+        }
+
+        // Everything outside that G-buffer state stays as it is.
+        let changes: &[fn(&mut Pipeline)] = &[
+            |p| (p.vertex, p.mesh) = (p.mesh, None),
+            |p| p.pixel = None,
+            |p| (p.compute, p.mesh, p.pixel, p.graphics) = (Some(1), None, None, None),
+            |p| p.graphics.as_mut().unwrap().targets.RTFormats[4] = DXGI_FORMAT(28),
+            |p| p.graphics.as_mut().unwrap().targets.NumRenderTargets = 3,
+            |p| p.graphics.as_mut().unwrap().depth_format = SINGLE_DEPTH,
+            |p| p.graphics.as_mut().unwrap().samples.Count = 4,
+            |p| p.graphics.as_mut().unwrap().samples.Quality = 1,
+            |p| p.graphics.as_mut().unwrap().depth.DepthEnable = false.into(),
+            |p| p.graphics.as_mut().unwrap().depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO,
+            |p| p.graphics.as_mut().unwrap().depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS,
+            |p| p.graphics.as_mut().unwrap().depth.StencilEnable = false.into(),
+            |p| p.graphics.as_mut().unwrap().depth.StencilReadMask = 0x80,
+            |p| p.graphics.as_mut().unwrap().depth.StencilWriteMask = 0x4f,
+        ];
+        for change in changes {
+            let mut p = gbuf.clone();
+            change(&mut p);
+            assert!(single_target(&p).is_none());
+        }
+    }
+
+    #[test]
+    fn single_target_rule_goes_by_card_threads_memory_and_switch() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // Non-NVIDIA, Wine, or the switch off: none, whatever threads and memory the PC has.
+        assert_eq!(SingleTarget::of(false, false, 16, 64 * GIB, true), SingleTarget::None);
+        assert_eq!(SingleTarget::of(true, true, 16, 64 * GIB, true), SingleTarget::None);
+        assert_eq!(SingleTarget::of(true, false, 16, 64 * GIB, false), SingleTarget::None);
+        // NVIDIA on Windows: needs 8 fast threads or more and more than 16 GiB for all; else only pairs in `drawn`/`usual`.
+        for threads in [1, 4, 6, 7] {
+            assert_eq!(SingleTarget::of(true, false, threads, 32 * GIB, true), SingleTarget::Drawn, "{threads} threads");
+        }
+        for threads in [8, 12, 16] {
+            assert_eq!(SingleTarget::of(true, false, threads, 32 * GIB, true), SingleTarget::All, "{threads} threads");
+        }
+        for memory in [0, 8 * GIB, 12 * GIB, 16_000 * MIB, 16 * GIB, 16 * GIB + 512 * MIB] {
+            assert_eq!(SingleTarget::of(true, false, 8, memory, true), SingleTarget::Drawn, "{memory} bytes");
+        }
+        for memory in [20 * GIB, 24 * GIB, 32 * GIB, 64 * GIB] {
+            assert_eq!(SingleTarget::of(true, false, 8, memory, true), SingleTarget::All, "{memory} bytes");
+        }
+        assert_eq!(SingleTarget::of(true, false, 4, 8 * GIB, true), SingleTarget::Drawn);
     }
 }

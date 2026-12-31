@@ -692,13 +692,15 @@ pub(super) fn make() -> Result<(), String> {
         };
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}", said.DedicatedVideoMemory >> 20);
         super::arch::card_is(&device);
-        // (Before the two that ask it: the next line, and the one for NVIDIA's cards.)
+        // (Before the two that ask them: the next line, and the one for NVIDIA's cards.)
         super::faster_rays::drawn_with(said.VendorId, super::light::wanted() && can.rays >= D3D12_RAYTRACING_TIER_1_1.0);
+        super::leaner_objects::drawn_with(said.VendorId);
         renewed::drawn_with(said.VendorId, &name, driver, crate::panels::on_wine());
         let _ = NUMBERS.set([said.VendorId, said.DeviceId]);
         let _ = RX_9000.set(is_rx_9000(said.VendorId, said.DeviceId));
         super::nvidia::drawn_with(said.VendorId, crate::panels::on_wine());
         super::faster_rays::say(renewed::sun_is_fast());
+        super::leaner_objects::say();
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }

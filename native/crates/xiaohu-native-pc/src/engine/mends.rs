@@ -13,6 +13,7 @@
 //! - `short_steps` (asked for): nine movements never step by less than a 30th to 120th of a second and run too fast above 60 fps.
 //! - `sun_rays` (asked for): above Low the sun's ray-traced shadows may show a grid of dots beside moving cars.
 //! - `real_time` (asked for): a frame shorter than the limit's length moves the game on by that whole length.
+//! - `script_time` (asked for): scripts that count their own updates wait too short, or go too fast, above 30 frames a second.
 //!
 //! `timer_carry`, `short_steps`, `real_time` and the real rate for scripts (`script_rate`) are what more than 60 frames a second need: [`OVER_60`] asks for all four.
 //!
@@ -24,6 +25,7 @@ mod hair_sun;
 mod phone_light;
 mod real_time;
 mod script_rate;
+mod script_time;
 mod short_steps;
 mod sun_rays;
 mod timer_carry;
@@ -62,6 +64,7 @@ const MENDS: &[Mend] = &[
     timer_carry::MEND,
     short_steps::MEND,
     real_time::MEND,
+    script_time::MEND,
 ];
 
 /// Asks for all that a rate above 60 frames a second needs, and for that rate where nobody chose one (`settings/by_screen.rs`). Of what it asks for each

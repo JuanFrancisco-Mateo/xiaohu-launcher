@@ -10,19 +10,16 @@
 use std::ffi::OsStr;
 use std::sync::OnceLock;
 
-/// `XIAOHU_NATIVE_LESS_WORK=1` (off until whole starts have shown what it is worth): one word for all of [`LESS`], what gives a frame less to do on the processor and
-/// changes nothing that is seen or heard. What only hands a processor from one thread to another is not among them: on a full one the engine's tick and the
+/// `XIAOHU_NATIVE_LESS_WORK=1` (off until whole starts have shown what it is worth): one word for the remaining opt-in parts of [`LESS`], what gives a frame less to do on the processor and
+/// changes nothing that is seen or heard. (`PC_DRAW_FAST`, `PC_RECORDER_V2` and `RENDER_APART` are on by themselves; each turns off with `=0`.) What only hands a processor from one thread to another is not among them: on a full one the engine's tick and the
 /// recording take equally long, and what one of them gains the other loses.
 const LESS_WORK: &str = "XIAOHU_NATIVE_LESS_WORK";
-/// The tick's jobs in fewer steps; then room, look-ups, what has not changed, and counting for those who record. (Not among them: `PC_WARM_WAKES`, which changes how the
+/// The remaining opt-in parts: the engine's busy loops and used-counts skipping. (`PC_DRAW_FAST`, `PC_RECORDER_V2` and `RENDER_APART` are on by themselves. Not among them: `PC_WARM_WAKES`, which changes how the
 /// engine's workers sleep, and `PC_BARRIERS_IN_PLACE` and `PC_VIEWS_V2`, which spare little. Each of these waits for runs of its own. Nor, since they were read once
 /// more: `PC_WORLD_JOBS`, whose results nobody checks in a player's game, and `PC_FRAME_HEAP_FAST`, where a thread may take a piece of the frame before while a heap turns.)
-const LESS: [&str; 5] = [
+const LESS: [&str; 2] = [
     "XIAOHU_NATIVE_PC_HOT_LOOPS",
     "XIAOHU_NATIVE_PC_USED_COUNTS",
-    "XIAOHU_NATIVE_PC_DRAW_FAST",
-    "XIAOHU_NATIVE_PC_RECORDER_V2",
-    "XIAOHU_NATIVE_RENDER_APART",
 ];
 
 /// Whether the switch `name` is one of [`LESS`] and all of them are asked for. (Who asks has looked for a word of its own: that goes first.)
@@ -49,6 +46,21 @@ pub fn on(name: &str) -> bool {
         return less_work(name);
     }
     value_on(name, value.as_deref())
+}
+
+/// Read a switch that is on by itself: on when unset or an on word, off for
+/// an off word (`0`, `off`, `false`, `no`, empty), and on with a warning for
+/// any other value.
+pub fn default_on(name: &str) -> bool {
+    default_on_in(name, std::env::var_os(name).as_deref())
+}
+
+/// Read a default-on switch from a value already read, as [`default_on`] does.
+pub fn default_on_in(name: &str, value: Option<&OsStr>) -> bool {
+    match value {
+        None => true,
+        Some(_) => value_on(name, value),
+    }
 }
 
 /// Read a switch from a value already read, as [`on`] does; `name` is only
@@ -112,7 +124,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, word_in};
+    use super::{Said, default_on_in, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -175,6 +187,18 @@ mod tests {
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
         assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[test]
+    fn default_on_is_on_until_turned_off() {
+        let on = |value: Option<&str>| default_on_in("XIAOHU_NATIVE_TEST", value.map(OsStr::new));
+        assert!(on(None), "unset defaults to on");
+        assert!(on(Some("1")), "\"1\"");
+        assert!(on(Some("on")), "\"on\"");
+        assert!(on(Some("garbage")), "an unknown word reads as on");
+        for off in ["0", "", "off", "false", "no", " 0 "] {
+            assert!(!on(Some(off)), "{off:?} should turn a default-on switch off");
+        }
     }
 
     const WORDS: &[&str] = &["fast", "title", "free"];

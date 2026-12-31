@@ -564,7 +564,7 @@ fn the_waits_of_builds_are_such_as_direct3d_takes() {
         (D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0, written | structure),
         (D3D12_BARRIER_SYNC_COPY.0, from | to),
     ];
-    for place in [Place::Unpacked, Place::Row, Place::Done] {
+    for place in [Place::Unpacked, Place::Row, Place::Done, Place::DoneWithNotes] {
         for (sync, access) in place.between() {
             let of = may.iter().filter(|(stage, _)| sync.0 & stage != 0);
             assert_eq!(of.clone().fold(0, |all, (stage, _)| all | stage), sync.0, "{place:?}: a stage without a rule here");
@@ -800,4 +800,25 @@ fn without_small_files_a_structure_of_instances_is_what_it_was() {
         assert!(r.stale().is_empty() && r.reads(top, 1) == Some(top));
     }
     assert!(!r.line().contains("built again by us"));
+}
+
+#[test]
+fn ray_builds_fast_narrows_waits_unless_explicitly_set() {
+    // Default off: stays Waits::All.
+    assert_eq!(effective_waits_of(Waits::All, None, false), Waits::All);
+    assert_eq!(effective_waits_of(Waits::All, Some(Radeon::Rdna2), false), Waits::All);
+    // On: Waits::Beside everywhere except RX 6000 (Waits::Own).
+    assert_eq!(effective_waits_of(Waits::All, None, true), Waits::Beside);
+    assert_eq!(effective_waits_of(Waits::All, Some(Radeon::Rdna3), true), Waits::Beside);
+    assert_eq!(effective_waits_of(Waits::All, Some(Radeon::Rdna2), true), Waits::Own);
+    // Explicit XIAOHU_NATIVE_STRUCTURE_WAITS wins over the part.
+    assert_eq!(effective_waits_of(Waits::Own, None, true), Waits::Own);
+    assert_eq!(effective_waits_of(Waits::Own, None, false), Waits::Own);
+    assert_eq!(effective_waits_of(Waits::Beside, None, false), Waits::Beside);
+    // Place::DoneWithNotes adds COPY/COPY_DEST before without dropping any Done bits.
+    let [done_before, done_after] = Place::Done.between();
+    let [notes_before, notes_after] = Place::DoneWithNotes.between();
+    assert_eq!(notes_after, done_after);
+    assert_eq!(notes_before.0, done_before.0 | D3D12_BARRIER_SYNC_COPY);
+    assert_eq!(notes_before.1, done_before.1 | D3D12_BARRIER_ACCESS_COPY_DEST);
 }

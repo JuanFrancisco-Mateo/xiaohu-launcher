@@ -44,10 +44,12 @@ pub(crate) enum On {
     Report,
     /// Somebody else has the books of the files' textures ([`super::files`]).
     Books,
+    /// A target, depth or compute texture gets its memory on the card ([`super::textures`]).
+    Targets,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 16;
+pub(crate) const KINDS: usize = 17;
 
 const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
@@ -66,6 +68,7 @@ const NAMES: [&str; KINDS] = [
     "programs from disk that stood still",
     "lines for the log",
     "waiting for the textures' books",
+    "making targets",
 ];
 /// How many of the longest are told of at a time.
 const TOLD: usize = 4;
@@ -470,5 +473,19 @@ mod tests {
         assert!(stock.contains("waiting for graphics programs 20.0 ms (8),") && !stock.contains("creating texture heaps"), "{stock}");
         let detailed = went_to(9, ms(140), ms(15), &longest, &of, &extra_longest, &extra_of, true);
         assert!(detailed.contains("creating texture heaps 95.0 ms (1),") && detailed.contains("waiting for graphics programs 20.0/120.0 ms (8),"), "{detailed}");
+    }
+
+    #[test]
+    fn making_targets_is_timed_in_long_frames() {
+        let ms = Duration::from_millis;
+        let before = sums()[On::Targets as usize];
+        spent(On::Targets, ms(45));
+        assert!(sums()[On::Targets as usize] >= before + ms(45).as_nanos() as u64);
+        let mut longest = [Duration::ZERO; NAMES.len()];
+        let mut of = [[0u64; 2]; NAMES.len()];
+        longest[On::Targets as usize] = ms(45);
+        of[On::Targets as usize] = [ms(45).as_nanos() as u64, 20];
+        let line = went_to(7, ms(70), ms(18), &longest, &of, &[Duration::ZERO; EXTRA_NAMES.len()], &[[0; 2]; EXTRA_NAMES.len()], false);
+        assert!(line.contains("making targets 45.0 ms (20),"), "{line}");
     }
 }

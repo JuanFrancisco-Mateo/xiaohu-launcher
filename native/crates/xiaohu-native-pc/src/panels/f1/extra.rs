@@ -154,6 +154,11 @@ pub(super) fn words(row: &str, what: &str) -> &'static str {
         ("ds_swipe_up" | "ds_swipe_down" | "ds_swipe_left" | "ds_swipe_right", "about") => "ds_swipe",
         ("fps60", "about") if super::base::sixty::is_clever() => "fps60_clever",
         ("second_queue", "about") if crate::engine::threads_async::by_itself() => "second_queue_here",
+        // (Their texts end with what they are by themselves.)
+        ("more_shaders", "about") if super::base::begin::by_itself(row) => "more_shaders_here",
+        ("faster_rays", "about") if super::base::begin::by_itself(row) => "faster_rays_here",
+        ("shorter_waits", "about") if super::base::begin::by_itself(row) => "shorter_waits_here",
+        ("light_halves", "about") if super::base::begin::by_itself(row) => "light_halves_here",
         // (The last run with it did not end well.)
         ("far_detail", "about") if crate::engine::threads_async::is_left_out(row) => "far_detail_left_out",
         ("ds_swipe_up_hold" | "ds_swipe_down_hold" | "ds_swipe_left_hold" | "ds_swipe_right_hold", "about") => "ds_swipe_hold",
@@ -883,6 +888,8 @@ pub(super) const STARTS: &[Start] = &[
     // Finer trees, things and people farther out, and softer changes between their models (`crate::engine::far_detail`, `BUNDLE`). It goes off after a bad end,
     // as the second queue does.
     Start { key: "far_detail", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FAR_DETAIL") },
+    // Three things that make drawing the world's objects leaner, together (`crate::render`'s `leaner_objects.rs`). NVIDIA's cards alone.
+    Start { key: "leaner_objects", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_LEANER_OBJECTS") },
     // Its model (`XIAOHU_NATIVE_RR_PRESET`): NGX's own pick by default, shown as F (what it picks on a
     // current driver; E on one older than 580), or the transformer presets D and E.
     Start {
@@ -927,6 +934,9 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("", "menu.choice.auto"), ("title", "look.advanced.threads_title"), ("6", "6"), ("7", "7"), ("8", "8")],
         first: Some("XIAOHU_NATIVE_RECORDING_THREADS"),
     },
+    // Two of them record the lighting (`crate::engine::light_halves`, which says whether it is on by itself): a beta. It goes off after a bad end, as the second
+    // queue does.
+    Start { key: "light_halves", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_PC_LIGHT_HALVES") },
     Start { key: "bake_flush_narrow", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_BAKE_FLUSH_NARROW") },
     Start { key: "rain_range", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_RAIN_RANGE") },
     Start { key: "record_guard", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_RECORD_GUARD") },
@@ -1070,11 +1080,12 @@ fn nearest(o: &Start, now: f32) -> usize {
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
 /// default (100 %) is in the middle so that smaller sizes come before it, and for the second
-/// queue on a PC that has it by itself.
+/// queue and the betas of `base::begin::BY_THEMSELVES` on a PC that has them by themselves.
 fn default_of(o: &Start) -> usize {
     let usual = match o.key {
         "panel_scale" => "100",
         "second_queue" if crate::engine::threads_async::by_itself() => "1",
+        key if super::base::begin::by_itself(key) => "1",
         _ => return 0,
     };
     o.values.iter().position(|(v, _)| *v == usual).unwrap_or(0)
@@ -1166,6 +1177,13 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
             "1" | "on" | "true" | "yes" => Some("1".to_owned()),
             _ => Some("0".to_owned()),
         },
+        // (As `switch::on` reads them: an Off in another word must not show as the On that these may have by themselves.)
+        "XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE" | "XIAOHU_NATIVE_FASTER_RAYS" | "XIAOHU_NATIVE_PC_RENDER_RELATIVES" => match v.to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" | "no" => Some("0".to_owned()),
+            _ => Some("1".to_owned()),
+        },
+        // (`2` and `3` are other cuts, and it knows no words: `crate::engine::light_halves`.)
+        "XIAOHU_NATIVE_PC_LIGHT_HALVES" => Some(if matches!(v, "1" | "2" | "3") { "1" } else { "0" }.to_owned()),
         "XIAOHU_NATIVE_ADAPTER" => adapter_token(crate::panels::f1::base::gpu::adapter::cards(), v, crate::panels::f1::base::gpu::adapter::active_name()),
         "XIAOHU_NATIVE_SUPERSAMPLING" => {
             if crate::panels::f1::base::core::supersample::is_off(v) {
@@ -1402,10 +1420,19 @@ pub(super) fn pick(s: &mut State, i: usize, to: usize) {
 }
 
 /// A row that is a setting of this program goes back to what that is by itself. Its first value need not be that: the window covers the screen, the screen's
-/// effects are on, RCAS sharpens, and rays go by the card. False: the menu's own file keeps the row, whose first value it is.
+/// effects are on, RCAS sharpens, and rays go by the card. The betas that are on by themselves on some PCs, and "More fps with ray tracing", which "Faster ray
+/// tracing on NVIDIA" brings along, have no line in the menu's own file then: an Off there is the player's word against them. False: that file keeps the row,
+/// whose first value it is.
 pub(super) fn clear(s: &mut State, i: usize) -> bool {
     let _ = began(s);
     let key = STARTS[i].key;
+    if (key == "rt_faster" || super::base::begin::BY_THEMSELVES.contains(&key)) && super::of_classic(key).is_none() {
+        if menu::kept(&s.menu, &s.path, key) {
+            menu::set_value(s, key, None);
+            tracing::info!("settings       menu: {key} at the next start -> as it is by itself");
+        }
+        return true;
+    }
     let Some(went) = ours::clear(key) else { return false };
     if let Err(why) = went {
         tracing::warn!("menu: {key}: {why}");
@@ -1445,10 +1472,17 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // with nothing kept here Classic's value would be back. And so does the second queue: Off
         // is something else than that nobody chose, for then it may be on by itself. And so does "More fps
         // with ray tracing": who chose Off there does not get it by "Faster ray tracing on NVIDIA".
+        // And so do the betas that are on by themselves on some PCs, their On as well: it is the
+        // player's word, should a later version have them off again.
         Store::Menu => menu::set_value(
             s,
             o.key,
-            ((to != default_of(o) || matches!(o.key, "ray_tracing" | "second_queue" | "rt_faster") || super::of_classic(o.key).is_some()) && !value.is_empty()).then_some(value),
+            ((to != default_of(o)
+                || matches!(o.key, "ray_tracing" | "second_queue" | "rt_faster")
+                || super::base::begin::BY_THEMSELVES.contains(&o.key)
+                || super::of_classic(o.key).is_some())
+                && !value.is_empty())
+            .then_some(value),
         ),
         Store::Controls => {
             let saved = match o.key {

@@ -64,7 +64,7 @@ const IDLE_PRIORITY_CLASS: u32 = 0x40;
 
 /// The switches that choose the forms of an NVIDIA card's programs (`native/`'s `render/nvidia.rs`), and the one for the pipelines runs usually draw with
 /// (its `render/usual.rs`).
-const FORMS: [&str; 17] = [
+const FORMS: [&str; 19] = [
     "XIAOHU_NATIVE_GROUND_PLANTS",
     "XIAOHU_NATIVE_BONED_THINGS",
     "XIAOHU_NATIVE_LEAVES",
@@ -80,9 +80,12 @@ const FORMS: [&str; 17] = [
     "XIAOHU_NATIVE_WIDE_PAIRS",
     "XIAOHU_NATIVE_PAIR_PACK",
     "XIAOHU_NATIVE_MESH_TRIM",
+    "XIAOHU_NATIVE_AS_TRANSLATED",
     "XIAOHU_NATIVE_USUAL_LIST",
     // (No form, but another program in a pipeline all the same: `render/renewed.rs`.)
     "XIAOHU_NATIVE_FAST_SUN_ALPHA",
+    // (The G-buffer's single-target form before play: `render/ahead.rs`.)
+    "XIAOHU_NATIVE_PC_RENDER_SINGLE_TARGET",
 ];
 
 /// What the pipelines are made for.
@@ -120,10 +123,13 @@ pub(super) struct Job {
     pub(super) cache: PathBuf,
     /// The game will draw with what "Faster ray tracing on NVIDIA" asks for (`super::faster_rays`). The program that compiles reads the same row itself.
     pub(super) faster_rays: bool,
+    /// The game will draw with what "Leaner drawing of objects on NVIDIA" asks for (`super::leaner_objects`). The program that compiles reads the same row itself.
+    pub(super) leaner_objects: bool,
 }
 
-/// Says so in a job's command line; else there is a `-`.
+/// Say so in a job's command line; else there is a `-`.
 const FASTER_RAYS: &str = "faster-rays";
+const LEANER_OBJECTS: &str = "leaner-objects";
 
 impl Job {
     fn folder(&self) -> &Path {
@@ -135,16 +141,24 @@ impl Job {
         let mut other = Command::new(std::env::current_exe()?);
         other.arg(what).arg(&self.program).arg(&self.threads).arg(self.log.as_deref().unwrap_or(Path::new("-"))).arg(&self.card).arg(&self.cache);
         other.arg(if self.faster_rays { FASTER_RAYS } else { "-" });
+        other.arg(if self.leaner_objects { LEANER_OBJECTS } else { "-" });
         Ok(other)
     }
 
-    /// What the pipelines are made for in this job. (The row is named only where it is on: nobody else has everything looked through again for it.)
+    /// What the pipelines are made for in this job. (The rows are named only where they are on: nobody else has everything looked through again for them.)
     fn made_for(&self) -> String {
-        if self.faster_rays { name(&format!("{}\n{FASTER_RAYS}", self.card), self.folder()) } else { name(&self.card, self.folder()) }
+        let mut of = self.card.clone();
+        if self.faster_rays {
+            of += &format!("\n{FASTER_RAYS}");
+        }
+        if self.leaner_objects {
+            of += &format!("\n{LEANER_OBJECTS}");
+        }
+        name(&of, self.folder())
     }
 
     pub(super) fn read(given: &[PathBuf]) -> Result<Job> {
-        let [program, threads, log, card, cache, faster_rays] = given else { bail!("not such a job: {given:?}") };
+        let [program, threads, log, card, cache, faster_rays, leaner_objects] = given else { bail!("not such a job: {given:?}") };
         Ok(Job {
             program: program.clone(),
             threads: threads.to_str().filter(|n| *n == "one" || n.parse::<usize>().is_ok()).context("the number of threads")?.to_owned(),
@@ -152,6 +166,7 @@ impl Job {
             card: card.to_string_lossy().into_owned(),
             cache: cache.clone(),
             faster_rays: faster_rays == Path::new(FASTER_RAYS),
+            leaner_objects: leaner_objects == Path::new(LEANER_OBJECTS),
         })
     }
 
@@ -676,13 +691,13 @@ mod tests {
     use std::cell::RefCell;
 
     fn job(at: &Path) -> Job {
-        Job { program: at.join("native").join(super::super::PROGRAM), threads: "9".into(), log: None, card: "card one".into(), cache: at.join("cache"), faster_rays: false }
+        Job { program: at.join("native").join(super::super::PROGRAM), threads: "9".into(), log: None, card: "card one".into(), cache: at.join("cache"), faster_rays: false, leaner_objects: false }
     }
 
     #[test]
     fn a_job_comes_through_the_command_line() {
-        for (log, faster_rays) in [(None, true), (Some(PathBuf::from("C:/logs/a b.log")), false)] {
-            let job = Job { log, faster_rays, ..job(Path::new("C:/games")) };
+        for (log, faster_rays, leaner_objects) in [(None, true, false), (Some(PathBuf::from("C:/logs/a b.log")), false, true), (None, true, true)] {
+            let job = Job { log, faster_rays, leaner_objects, ..job(Path::new("C:/games")) };
             let given: Vec<_> = job.command("native-later").unwrap().get_args().skip(1).map(PathBuf::from).collect();
             assert_eq!(Job::read(&given).unwrap(), job);
         }
@@ -743,12 +758,18 @@ mod tests {
         std::fs::write(at.0.join("cache").join(LISTS[0]), vec![0; 1 << 20]).unwrap();
         assert!(!job.is_done());
         std::fs::write(at.0.join("cache").join(LISTS[0]), b"VICPSOS1 and more").unwrap();
-        // With "Faster ray tracing on NVIDIA" other programs run, so it is looked again, once.
+        // With "Faster ray tracing on NVIDIA" or "Leaner drawing of objects on NVIDIA" other programs run, so it is looked again, once.
         assert!(job.is_done());
         let faster = Job { faster_rays: true, ..job.clone() };
-        assert!(!faster.is_done());
+        let leaner = Job { leaner_objects: true, ..job.clone() };
+        let both = Job { faster_rays: true, leaner_objects: true, ..job.clone() };
+        assert!(!faster.is_done() && !leaner.is_done() && !both.is_done());
         faster.is_all_made(&faster.made_for(), 17).unwrap();
-        assert!(faster.is_done() && !job.is_done());
+        assert!(faster.is_done() && !leaner.is_done() && !both.is_done() && !job.is_done());
+        leaner.is_all_made(&leaner.made_for(), 17).unwrap();
+        assert!(leaner.is_done() && !faster.is_done() && !both.is_done() && !job.is_done());
+        both.is_all_made(&both.made_for(), 17).unwrap();
+        assert!(both.is_done() && !faster.is_done() && !leaner.is_done() && !job.is_done());
         job.is_all_made(&job.made_for(), 17).unwrap();
         assert!(job.is_done());
         assert!(!Job { card: "card two".into(), ..job }.is_done());

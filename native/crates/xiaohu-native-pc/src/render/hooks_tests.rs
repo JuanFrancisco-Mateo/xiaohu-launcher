@@ -114,6 +114,8 @@ fn image(functions: &[(usize, &'static [u8], bool)], variables: &[usize]) -> usi
         assert_ne!(base, 0);
         let page = |at: usize, how| assert!(!VirtualAlloc(Some((base + at) as *const _), 0x100, MEM_COMMIT, how).is_null());
         variables.iter().for_each(|&at| page(at, PAGE_READWRITE));
+        // (Parts that are there by themselves compare the program's code at these places. There is none here, so they stay out; a game always has the pages.)
+        super::super::super::through::looks_at().chain(super::super::super::asked::looks_at()).for_each(|at| page(at, PAGE_READWRITE));
         for &(rva, entry, kept) in functions {
             page(rva, PAGE_EXECUTE_READWRITE);
             // A function that is gone for good must never run: traps behind its beginning.
@@ -787,9 +789,10 @@ fn a_list_goes_on_where_the_engine_only_sorts_its_own() {
     assert_eq!(ends(0), [true, false, true, false]);
     assert_eq!(ends(1), [false, false, true, false]);
     assert_eq!(ends(2), [false; 4]);
+    assert_eq!(ends(3), [false, false, true, false]);
     // Without such queues nothing changes.
     assert!(!hooks::ends_there(2, false, 0, false) && !hooks::ends_there(4, false, 0, false));
     // They go on only where somebody says so.
-    assert_eq!([None, Some("1"), Some(" on "), Some("2")].map(hooks::goes_on_as), [0, 1, 1, 2]);
+    assert_eq!([None, Some("1"), Some(" on "), Some("2"), Some("3")].map(hooks::goes_on_as), [3, 1, 1, 2, 3]);
     assert_eq!([Some("0"), Some(" 0 "), Some("Off"), Some("")].map(hooks::goes_on_as), [0; 4]);
 }

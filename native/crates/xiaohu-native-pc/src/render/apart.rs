@@ -4,7 +4,7 @@
 //! writes some 5,000 entries and records of views a frame, and each was counted two to four times in one place. Here a thread has a line, which it
 //! shares only when there are more threads than lines; who wants to know the sum adds them up, once every some hundred frames.
 //!
-//! Off by default. `XIAOHU_NATIVE_RENDER_APART=1` keeps each thread on its own cache line.
+//! On by default. `XIAOHU_NATIVE_RENDER_APART=0` shares one cache line across threads.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 
@@ -24,9 +24,11 @@ pub(crate) struct Apart([Line; LINES]);
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_RENDER_APART");
+        let on = xiaohu_native_core::switch::default_on("XIAOHU_NATIVE_RENDER_APART");
         if on {
-            tracing::info!("PC renderer: every thread counts its views on a line of its own (XIAOHU_NATIVE_RENDER_APART=1)");
+            tracing::info!("PC renderer: every thread counts its views on a line of its own (XIAOHU_NATIVE_RENDER_APART=0: not)");
+        } else {
+            tracing::info!("PC renderer: view counters share a cache line (XIAOHU_NATIVE_RENDER_APART=0)");
         }
         on
     })
@@ -61,10 +63,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn switch_defaults_off() {
+    fn switch_defaults_on_and_zero_turns_it_off() {
+        use std::ffi::OsStr;
+        use xiaohu_native_core::switch::default_on_in;
         if std::env::var_os("XIAOHU_NATIVE_RENDER_APART").is_none() {
-            assert!(!on());
+            assert!(on());
         }
+        assert!(default_on_in("XIAOHU_NATIVE_RENDER_APART", None));
+        assert!(default_on_in("XIAOHU_NATIVE_RENDER_APART", Some(OsStr::new("1"))));
+        assert!(!default_on_in("XIAOHU_NATIVE_RENDER_APART", Some(OsStr::new("0"))));
+        assert!(!default_on_in("XIAOHU_NATIVE_RENDER_APART", Some(OsStr::new("off"))));
     }
 
     #[test]

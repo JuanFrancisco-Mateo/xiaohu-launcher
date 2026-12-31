@@ -27,6 +27,7 @@ mod asked;
 mod awake;
 mod arch;
 pub mod bindings;
+mod book;
 mod broken;
 pub(crate) mod buffers;
 mod cached;
@@ -64,6 +65,7 @@ mod rings;
 pub(crate) mod rr;
 pub mod values;
 pub(crate) mod decode;
+mod defer;
 mod ends;
 mod even;
 pub(crate) mod engine;
@@ -99,6 +101,7 @@ pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod laid;
 mod lead;
+pub(crate) mod leaner_objects;
 mod lead_depth;
 mod lend;
 pub(crate) mod light;
@@ -111,6 +114,7 @@ mod meanwhile;
 mod meshtrim;
 mod met;
 pub(crate) mod mirror_rest;
+mod mirror_ahead;
 mod ngx_memory;
 mod noise_cycle;
 mod nvidia;
@@ -185,6 +189,7 @@ pub mod upscaler;
 mod tokens;
 mod trial;
 mod usual;
+mod through;
 mod tick;
 pub(crate) use tick::{Stretch, on_slow_core};
 mod turns;
@@ -277,6 +282,11 @@ pub(crate) fn note_drawn_lately() {
 /// What was drawn with so far is written down when this comes back, or `most` is over; `last`: and nothing more is ([`ahead::written`]).
 pub(crate) fn drawn_is_written(most: std::time::Duration, last: bool) -> bool {
     ahead::written(most, last)
+}
+
+/// Writes any refused pipelines that have not reached disk yet ([`broken::Broken::flush`]).
+pub(crate) fn flush_broken() {
+    hooks::flush_broken();
 }
 
 /// Whether pipelines nobody wants any more stay ([`pipelines::all_stay`]).

@@ -9,15 +9,17 @@
 //! Our classic engine has the same (`XIAOHU_SECOND_QUEUE`, by itself on NVIDIA cards from 10 GB on): 1.24 ms less of a frame of 22 on an RTX 4070, turning on the
 //! spot, 27 Dec 2026. An older form of it, with waits between the two queues that were that engine's own, had cost the even pace (10 Dec: the
 //! slowest hundredth of the frames 28 to 30 ms instead of 24 to 26). Those waits were never here: the queues wait for each other where the title says so.
-//! **In this engine it won nothing at first, and it is off by itself on every card** ([`BY_ITSELF`]). 30 Dec 2026, RTX 4070, 1440p with rays, 300 s: 49.5 frames a second with it,
+//! **In this engine it won nothing at first** ([`BY_ITSELF`]). 30 Dec 2026, RTX 4070, 1440p with rays, 300 s: 49.5 frames a second with it,
 //! 49.4 to 49.7 without. Beware of turns: in one run in which it goes on and off, frames are 1.0 to 1.4 ms shorter with it, but there the frames without
 //! it are slower than where it was never put in place. Only whole runs tell.
 //! One reason: where these queues are, our lists ended at every change of kind of the engine's own, also in frames in which nothing went to the queues. Since
-//! 30 Dec 2026 they can go on there (`render/hooks.rs`, `lists_go_on`; off by itself until whole runs have shown it).
+//! 30 Dec 2026 they can go on there (`render/hooks.rs`, `lists_go_on`), and by themselves since 31 Dec: 56.0 frames a second with that and four parts more, 55.1 without them.
+//! So it is on by itself on the PCs of [`is_for`], and there alone.
 //! F1 > Picture has a row for who wants to try it, a beta.
 //!
 //! **After a bad end** that row goes off, and stays off until the player turns it on again: a run that has the queue because of the row or by itself leaves a
-//! note as the game begins, and a good end takes it away ([`begins`], [`ended`], [`ended_badly`]). The row of [`super::far_detail`] goes by the same note.
+//! note as the game begins, and a good end takes it away ([`begins`], [`ended`], [`ended_badly`]). The rows of [`super::far_detail`] and
+//! [`super::light_halves`] go by the same note.
 //!
 //! `XIAOHU_NATIVE_PC_PARTS=second_queue` has it take turns in one run ([`taken_over`]).
 //!
@@ -44,7 +46,7 @@ use super::parts::SECOND_QUEUE;
 
 const SWITCH: &str = "XIAOHU_NATIVE_SECOND_QUEUE";
 
-/// `XIAOHU_NATIVE_SECOND_QUEUE_BY_ITSELF=1` (off until that is decided): where nobody chose the row in F1, it is on on the PCs of [`is_for`].
+/// Where nobody chose the row in F1, it is on on the PCs of [`is_for`]. `XIAOHU_NATIVE_SECOND_QUEUE_BY_ITSELF=0`: nowhere.
 const BY_ITSELF: &str = "XIAOHU_NATIVE_SECOND_QUEUE_BY_ITSELF";
 
 /// A card of 10 GB says some 10,050 MB, one of 8 GB at most 8,200: the least it was measured with.
@@ -81,7 +83,7 @@ enum Why {
     Turns,
     /// By itself: whether it is a PC it was measured on ([`is_for`]).
     Card(bool),
-    /// Nobody chose, and it is nowhere on by itself yet ([`BY_ITSELF`]).
+    /// Nobody chose, and it is to be nowhere on by itself ([`BY_ITSELF`]).
     Unmeasured,
     Wine,
     /// The card was lost in the last run (one thing less to look for), or in an earlier one of this version while it was on.
@@ -122,14 +124,14 @@ fn this_pc() -> Pc {
         let rtx_40 = crate::render::card_to_be().is_some_and(|(_, name, _)| crate::render::is_rtx_40(&name));
         let pc = Pc { card: crate::render::first_card(), rtx_40, few: super::parts::few(), rays, generates, mods: MODS.load(Ordering::Relaxed) };
         let here = if is_for(pc) { "on this PC" } else { "but not on this PC" };
-        tracing::info!("recording threads: where nobody chose, the title's compute goes beside its draws, {here} ({pc:?}; {BY_ITSELF}=1)");
+        tracing::info!("recording threads: where nobody chose, the title's compute goes beside its draws, {here} ({pc:?}; {BY_ITSELF}=0: nowhere)");
         pc
     })
 }
 
 fn decided(said: Option<&str>) -> Why {
     let lost = crate::render::lost_lately() || crate::settings::was_lost_beside_draws();
-    let by_itself = xiaohu_native_core::switch::on(BY_ITSELF);
+    let by_itself = xiaohu_native_core::switch::default_on(BY_ITSELF);
     let pc = if by_itself { this_pc() } else { Pc::default() };
     decide(said, SECOND_QUEUE.turns(), by_itself, pc, crate::panels::on_wine(), lost)
 }
@@ -152,14 +154,16 @@ pub(crate) fn asked() -> bool {
 /// Whether it is on here where nobody chose: then the row in F1 says so.
 pub(crate) fn by_itself() -> bool {
     static HERE: OnceLock<bool> = OnceLock::new();
-    *HERE.get_or_init(|| xiaohu_native_core::switch::on(BY_ITSELF) && decided(None) == Why::Card(true))
+    *HERE.get_or_init(|| xiaohu_native_core::switch::default_on(BY_ITSELF) && decided(None) == Why::Card(true))
 }
 
 // ---- After a bad end ----------------------------------------------------------------------------------------------------------------------
 
-/// The rows that go off after a bad end, as the menu's file names them: this one, and "More detail far away" ([`super::far_detail`]).
+/// The rows that go off after a bad end, as the menu's file names them: this one, "More detail far away" ([`super::far_detail`]), and "Lighting on two threads"
+/// ([`super::light_halves`]).
 pub(crate) const BESIDE: &str = "second_queue";
 pub(crate) const FAR_DETAIL: &str = "far_detail";
+pub(crate) const LIGHT_HALVES: &str = "light_halves";
 /// Beside the settings: this version's number and under it those rows, while a run goes on that has one because of the row or by itself. Where the file is still
 /// there at the next start, that run was cut short: a crash, a lost card, a picture that stood still, a PC that went down, or somebody who ended the process by force. (Nobody can tell
 /// the last of these from the ones before.)
@@ -189,7 +193,9 @@ pub(crate) fn begins(data: &Path) {
         _ => false,
     };
     let far = super::far_detail::bundled() && by_row.contains(&super::far_detail::BUNDLE);
-    let rows: Vec<_> = [(kept() && chosen, BESIDE), (far, FAR_DETAIL)].into_iter().filter_map(|(has, row)| has.then_some(row)).collect();
+    // (Where it is on by itself its variable comes from the menu, too: `panels/f1/base/begin.rs`, `rows`.)
+    let halves = super::light_halves::are_there() && by_row.contains(&super::light_halves::SWITCH);
+    let rows: Vec<_> = [(kept() && chosen, BESIDE), (far, FAR_DETAIL), (halves, LIGHT_HALVES)].into_iter().filter_map(|(has, row)| has.then_some(row)).collect();
     if rows.is_empty() {
         return;
     }
@@ -209,8 +215,8 @@ pub(crate) fn ended(code: u32) {
     }
 }
 
-/// The run ends, and the title's compute beside its draws is not why: it goes out of the note. (Behind a crash too, so nothing is waited for.) More detail far
-/// away stays in it: some of these ends are for want of memory, and it takes more of that.
+/// The run ends, and the title's compute beside its draws is not why, nor is the lighting on two threads: they go out of the note. (Behind a crash too, so
+/// nothing is waited for.) More detail far away stays in it: some of these ends are for want of memory, and it takes more of that.
 pub(crate) fn has_no_part_in_it() {
     if let Some((file, rows)) = NOTED.get() {
         let _ = if rows.contains(&FAR_DETAIL) { std::fs::write(file, note(&[FAR_DETAIL])) } else { std::fs::remove_file(file) };
@@ -231,7 +237,7 @@ pub(crate) fn ended_badly(settings: &Path) -> Vec<&'static str> {
     if lines.next() != Some(VERSION.trim()) {
         return Vec::new();
     }
-    lines.filter_map(|line| [BESIDE, FAR_DETAIL].into_iter().find(|row| *row == line)).collect()
+    lines.filter_map(|line| [BESIDE, FAR_DETAIL, LIGHT_HALVES].into_iter().find(|row| *row == line)).collect()
 }
 
 /// These rows are off since this start.
@@ -244,7 +250,7 @@ pub(crate) fn left_out() -> bool {
     is_left_out(BESIDE)
 }
 
-/// The same for either of the rows.
+/// The same for any of the rows.
 pub(crate) fn is_left_out(row: &str) -> bool {
     LEFT_OUT.get().is_some_and(|rows| rows.iter().any(|off| *off == row))
 }
@@ -1048,7 +1054,7 @@ mod tests {
         assert!(ended_badly(&settings).is_empty(), "there was none");
         let file = notes(&at, &[BESIDE]).unwrap();
         assert_eq!([(); 2].map(|()| ended_badly(&settings)), [vec![BESIDE], vec![]]);
-        for rows in [vec![FAR_DETAIL], vec![BESIDE, FAR_DETAIL]] {
+        for rows in [vec![FAR_DETAIL], vec![LIGHT_HALVES], vec![BESIDE, FAR_DETAIL], vec![BESIDE, FAR_DETAIL, LIGHT_HALVES]] {
             notes(&at, &rows).unwrap();
             assert_eq!(ended_badly(&settings), rows);
         }

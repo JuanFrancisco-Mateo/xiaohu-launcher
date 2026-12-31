@@ -17,7 +17,7 @@ use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEM
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::{HSTRING, Interface};
 
-use super::ahead::{Wanted, in_order};
+use super::ahead::{SingleTarget, Wanted, in_order};
 use super::compiled::Name;
 use super::{created, driver};
 use super::pipelines::{Pipelines, Trial, blob};
@@ -69,7 +69,7 @@ pub(super) fn asked(pipelines: &Pipelines, drawn: &[Wanted], lists: &[PathBuf], 
     });
     let Some(part) = part else { return Some(run(pipelines, drawn, None, Path::new(&folder))) };
     let all = lists.iter().flat_map(|list| created::pipelines(list).unwrap_or_default()).collect();
-    let order: Vec<Wanted> = in_order(all, drawn.to_vec()).into_iter().skip(part.start).take(part.len()).map(|(_, of)| of).collect();
+    let order: Vec<Wanted> = in_order(all, drawn.to_vec(), SingleTarget::for_this_pc()).into_iter().skip(part.start).take(part.len()).map(|(_, of)| of).collect();
     Some(run(pipelines, &order, Some(threads), Path::new(&folder)))
 }
 

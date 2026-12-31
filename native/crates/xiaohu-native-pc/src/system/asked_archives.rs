@@ -416,7 +416,8 @@ impl Archive {
     /// As the command wants it: whole things, in the order of the file. `given`: some of it, or all, is of the list that comes with the program.
     fn list(&self, name: String, given: bool) -> List {
         let mut all: Vec<(Id, &Known)> = self.entries.iter().map(|(&id, known)| (id, known)).collect();
-        all.sort_unstable_by_key(|(_, known)| (known.place, std::cmp::Reverse(known.words.len())));
+        // (Where the player's game and the given list have the same thing the player's stands in front, and never whichever comes first out of the map: that is another one each time.)
+        all.sort_unstable_by_key(|&(id, known)| (known.place, std::cmp::Reverse(known.words.len()), is_made_up(id), id));
         let (mut things, mut pieces, mut end): (Vec<Thing>, Vec<Short>, u64) = (Vec::with_capacity(all.len()), Vec::new(), 0);
         for (id, known) in all {
             let rank = if given && is_made_up(id) { u16::from(known.count) } else { 0 };
@@ -653,6 +654,32 @@ pub(super) mod tests {
         entries.values_mut().for_each(|known| known.place += 0x8_0000);
         std::fs::write(ahead.join(FOLDER).join(GIVEN_FILE), encode(&other)).unwrap();
         assert_eq!(places(&lists(&ahead)[0]), [0x8010, 0x2_0000, 0x5_0000]);
+    }
+
+    /// What the player's game asked for and the given list has as well, both whole: it is the player's own each time, with the words that game asked with.
+    #[test]
+    fn of_two_alike_the_players_own_stands() {
+        let folder = Folder::new("asked-tie");
+        let ahead = folder.0.join("ahead");
+        let file = folder.file("x64a.rpf", &bytes(1 << 20, 1)).file();
+        let word = |stored: u64, bytes: u64| bytes >> 4 | stored << 28 | 3 << 62;
+        const THINGS: u64 = 16;
+        let place = |i: u64| 0x4000 + i * 0x8000;
+        let own: Vec<_> = (0..THINGS).map(|i| (place(i), vec![word(0x4000, 0x1_0000)], 1)).collect();
+        written_down(&ahead, file, &own);
+        // (Of another length unpacked, so that it is seen whose they are.)
+        let given = |i: u64| {
+            let mut id = [0u8; 12];
+            id[4..].copy_from_slice(&(i + 1).to_le_bytes());
+            (Id::from_bytes(id), Known { count: 200, bytes: 0x8000, place: place(i), words: vec![word(0x4000, 0x8000)].into_boxed_slice(), kind: 2 })
+        };
+        let entries = (0..THINGS).map(given).collect();
+        let list = BTreeMap::from([("x64a.rpf".to_owned(), Archive { bytes: file.bytes, time: file.time, entries })]);
+        std::fs::write(ahead.join(FOLDER).join(GIVEN_FILE), encode(&list)).unwrap();
+        let all = lists(&ahead);
+        assert_eq!((all.len(), all[0].things.len()), (1, THINGS as usize));
+        assert!(all[0].things.iter().all(|thing| thing.given == 0), "{:?}", all[0].things.iter().map(|thing| thing.given).collect::<Vec<_>>());
+        assert!(all[0].pieces.iter().all(|piece| piece.bytes() == 0x1_0000));
     }
 
     /// When there is no more room, what was asked for least goes, and what is new comes in.

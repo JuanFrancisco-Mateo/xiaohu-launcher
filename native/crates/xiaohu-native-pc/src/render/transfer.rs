@@ -441,7 +441,7 @@ impl Recorder {
         let list = self.list();
         self.tracker.emit(&list);
         for t in &written {
-            self.put_in_place(&list, t);
+            self.put_in_place(&list, t, super::textures::GRAPHICS);
             self.tracker.after_visit(t, Range::whole(t));
         }
         self.tracker.memory();
@@ -490,7 +490,7 @@ impl Recorder {
     }
 
     /// One of those, in a list that has it at home.
-    pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Arc<Tex>) {
+    pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Arc<Tex>, queue: u8) {
         // (One given up since it was written: nobody reads it there.)
         let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return };
         let shown = p.show(&self.r.space);
@@ -505,7 +505,7 @@ impl Recorder {
         if let Err(why) = self.rows_to(list, t, 0, p.rows, shown) {
             self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
         } else {
-            p.copied();
+            p.copied(queue);
         }
     }
 

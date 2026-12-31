@@ -223,6 +223,33 @@ pub(super) fn is_far_cutout(title: &str, phase: Option<u32>) -> bool {
     matches!(phase, Some(25 | 26)) && title.contains("CascadeShadows_") && title.ends_with("exture")
 }
 
+/// Warm-up frames before alternating half-rate passes may rest, so every target and ping-pong slot is populated first.
+const REST_WARMUP: u64 = 120;
+
+/// Alternating two-frame rest window (2 frames run, 2 frames rest = 50% skipped after [`REST_WARMUP`]).
+/// A 2-on / 2-off cadence updates both even and odd frames so 2-slot and 3-slot ping-pong targets stay fresh.
+#[inline]
+pub(super) fn rest_window(frame: u64) -> bool {
+    frame >= REST_WARMUP && ((frame / 2) & 1) == 1
+}
+
+/// Whether a compute dispatch in phase 15 (`scene, post effects`) is part of the bloom chain or bilateral luminance pyramid (`POST_REST`).
+/// Never matches `PS_Composite`, LUT baking, or exposure histograms.
+pub(super) fn post_compute_rests(title: &str, phase: Option<u32>) -> bool {
+    phase == Some(15) && (compute_pass(title, phase) == "bloom" || title.contains("LuminanceBilateral"))
+}
+
+/// Whether a draw in phase 15 (`scene, post effects`) is part of the Gaussian luminance pyramid (`POST_REST`).
+pub(super) fn post_draw_rests(title: &str, phase: Option<u32>) -> bool {
+    phase == Some(15) && title.contains("GaussianPyramid")
+}
+
+/// Whether a compute dispatch in phase 36 (`sky and environment prepass`) or phase 18 (`reflection map`) is an explicitly named sky/cloud/atmosphere
+/// prepass shader (`SKY_REST`). Excludes skinning, culling, GI probes, unnamed shaders, and phase 11 (`scene, water`, handled by `FOG_REST`).
+pub(super) fn sky_compute_rests(title: &str, phase: Option<u32>) -> bool {
+    matches!(phase, Some(18 | 36)) && of_program(title) == AIR
+}
+
 fn has_any(name: &str, words: &[&str]) -> bool {
     words.iter().any(|w| name.contains(w))
 }
@@ -398,5 +425,37 @@ mod tests {
             of_work("pass [g-buffer, opaque | 6RT+D 1704x960 | vehicles]"),
             (THINGS, "g-buffer, opaque | 6RT+D 1704x960 | vehicles"),
         );
+    }
+
+    #[test]
+    fn rest_window_warms_up_halves_rate_and_hits_all_ping_pong_slots() {
+        assert!((0..REST_WARMUP).all(|f| !rest_window(f)));
+        let run: Vec<u64> = (REST_WARMUP..REST_WARMUP + 24).filter(|&f| !rest_window(f)).collect();
+        assert_eq!(run.len(), 12, "exact 50% run rate");
+        assert!((0..2).all(|m| run.iter().any(|&f| f % 2 == m)), "hits both mod-2 slots");
+        assert!((0..3).all(|m| run.iter().any(|&f| f % 3 == m)), "hits all three mod-3 slots");
+    }
+
+    #[test]
+    fn post_and_sky_rest_filters_match_only_intended_passes() {
+        // Post compute: bloom + bilateral luminance in phase 15 only.
+        assert!(post_compute_rests("CS_BloomDownsampleKaris", Some(15)));
+        assert!(post_compute_rests("CS_ComputeLuminanceBilateralGrid", Some(15)));
+        assert!(!post_compute_rests("CS_BloomDownsampleKaris", Some(1)));
+        assert!(!post_compute_rests("CS_LUT3DBakeColorGradingAdjustments", Some(15)));
+        assert!(!post_compute_rests("CS_ExposureHistogram", Some(15)));
+        assert!(!post_compute_rests("", Some(15)));
+        // Post draw: Gaussian pyramid only, never composite or blit.
+        assert!(post_draw_rests("PS_GaussianPyramidAnalysis", Some(15)));
+        assert!(!post_draw_rests("PS_Composite", Some(15)));
+        assert!(!post_draw_rests("PS_BlitColour", Some(15)));
+        // Sky prepass compute: named AIR shaders in phases 36 and 18 only.
+        assert!(sky_compute_rests("CS_CloudDensityField", Some(36)));
+        assert!(sky_compute_rests("CS_SkyTransmittanceLut", Some(18)));
+        assert!(!sky_compute_rests("CS_Gather_Classified_2", Some(11)));
+        assert!(!sky_compute_rests("CS_InterpolateStrands", Some(36)));
+        assert!(!sky_compute_rests("CS_BatchCullMeshlets", Some(36)));
+        assert!(!sky_compute_rests("CS_ScreenProbes_TemporalResolve", Some(18)));
+        assert!(!sky_compute_rests("", Some(36)));
     }
 }

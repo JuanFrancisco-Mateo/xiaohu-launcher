@@ -4,7 +4,7 @@ use super::*;
 
 /// In the place of the driver's list.
 #[repr(C)]
-struct Witness {
+pub(in crate::render) struct Witness {
     table: &'static Table,
     said: Mutex<Vec<String>>,
 }
@@ -45,7 +45,7 @@ unsafe extern "system" fn closes(list: This) -> windows::core::HRESULT {
 }
 
 impl Witness {
-    fn new() -> &'static Witness {
+    pub(in crate::render) fn new() -> &'static Witness {
         static TABLE: OnceLock<Table> = OnceLock::new();
         let table = TABLE.get_or_init(|| {
             // SAFETY: a table is nothing but addresses of functions.
@@ -91,6 +91,27 @@ impl Witness {
                 says(list, format!("texture {to} {x} {y} {z} {from} {:?}", part.as_ref().map(|p| p.right)))
             });
             first.Dispatch = said!(dispatch(x: u32, y: u32, z: u32));
+            // (What the recorder's own tests have to be told of a dispatch or draw.)
+            first.SetPipelineState = said!(state(to: *mut c_void));
+            first.SetComputeRootSignature = said!(signature(to: *mut c_void));
+            first.SetComputeRootDescriptorTable = does!(|list, param: u32, to: D3D12_GPU_DESCRIPTOR_HANDLE| says(list, format!("table {param} {}", to.ptr)));
+            first.SetComputeRootConstantBufferView = said!(constants(param: u32, to: u64));
+            first.SetComputeRootShaderResourceView = said!(read(param: u32, to: u64));
+            first.SetComputeRootUnorderedAccessView = said!(written(param: u32, to: u64));
+            first.SetComputeRoot32BitConstants = does!(|list, param: u32, count: u32, words: *const c_void, at: u32| {
+                says(list, format!("computing words {param} {:?} {at}", things(words.cast::<u32>(), count)))
+            });
+            first.SetGraphicsRootSignature = said!(graphics_signature(to: *mut c_void));
+            first.SetGraphicsRootDescriptorTable = does!(|list, param: u32, to: D3D12_GPU_DESCRIPTOR_HANDLE| says(list, format!("graphics table {param} {}", to.ptr)));
+            first.SetGraphicsRootConstantBufferView = said!(graphics_constants(param: u32, to: u64));
+            first.SetGraphicsRootShaderResourceView = said!(graphics_read(param: u32, to: u64));
+            first.SetGraphicsRootUnorderedAccessView = said!(graphics_written(param: u32, to: u64));
+            first.IASetPrimitiveTopology = does!(|list, topo: D3D_PRIMITIVE_TOPOLOGY| says(list, format!("topology {}", topo.0)));
+            first.RSSetViewports = does!(|list, count: u32, all: *const D3D12_VIEWPORT| {
+                says(list, format!("viewports {:?}", things(all, count).iter().map(|v| (v.Width, v.Height)).collect::<Vec<_>>()))
+            });
+            first.OMSetStencilRef = said!(stencil(value: u32));
+            first.DrawInstanced = said!(draw_vertices(a: u32, b: u32, c: u32, d: u32));
             first.DrawIndexedInstanced = said!(draw(a: u32, b: u32, c: u32, d: i32, e: u32));
             // Not written down: with numbers in every kind of place, some of them on the stack.
             first.ClearDepthStencilView = does!(|list, view: Slot, what: D3D12_CLEAR_FLAGS, depth: f32, stencil: u8, count: u32, rects: *const RECT| {
@@ -107,13 +128,13 @@ impl Witness {
         std::mem::ManuallyDrop::new(unsafe { Api::from_raw((&raw const *self).cast_mut().cast()) })
     }
 
-    fn told(&self) -> Vec<String> {
+    pub(in crate::render) fn told(&self) -> Vec<String> {
         std::mem::take(&mut self.said.lock().unwrap())
     }
 }
 
 /// A desk of the test's, with nobody behind it.
-fn alone(witness: &'static Witness) -> &'static Desk {
+pub(in crate::render) fn alone(witness: &'static Witness) -> &'static Desk {
     let desk: &'static Desk = Box::leak(Box::new(Desk::new()));
     desk.list.store(witness.list().as_raw(), Release);
     desk

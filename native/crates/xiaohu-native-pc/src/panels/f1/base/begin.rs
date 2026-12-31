@@ -18,10 +18,12 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("phone_photos", "XIAOHU_NATIVE_PHONE_PHOTOS", &[]),
     ("record_guard", "XIAOHU_NATIVE_RECORD_GUARD", &[]),
     ("recording_threads", "XIAOHU_NATIVE_SUBRENDER_WORKERS", &[("title", "5")]),
+    ("light_halves", crate::engine::light_halves::SWITCH, &[]),
     ("second_queue", "XIAOHU_NATIVE_SECOND_QUEUE", &[]),
     ("rt_faster", "XIAOHU_NATIVE_RT_FASTER", &[]),
     ("eight_gb", "XIAOHU_NATIVE_EIGHT_GB_MODE", &[]),
     ("faster_rays", crate::render::faster_rays::SWITCH, &[]),
+    ("leaner_objects", crate::render::leaner_objects::SWITCH, &[]),
     ("sharp_at_speed", "XIAOHU_NATIVE_SHARP_AT_SPEED", &[]),
     ("far_detail", "XIAOHU_NATIVE_FAR_DETAIL", &[]),
     ("shorter_waits", "XIAOHU_NATIVE_PC_RENDER_RELATIVES", &[]),
@@ -157,25 +159,85 @@ fn is_sixty(outside: Option<&str>, kept: Option<&str>) -> bool {
 static SIXTY_LEFT_OUT: AtomicBool = AtomicBool::new(false);
 
 /// Of these rows, those whose switch chooses the programs that pipelines are made with: what is compiled before play has to be what play draws with.
-const CHOOSE_PROGRAMS: [&str; 4] =
-    [crate::render::faster_rays::SWITCH, crate::render::faster_rays::SUN, "XIAOHU_NATIVE_LIGHT_FORMS", "XIAOHU_NATIVE_SKIP_HIDDEN"];
+const CHOOSE_PROGRAMS: [&str; 8] = [
+    crate::render::faster_rays::SWITCH,
+    crate::render::faster_rays::SUN,
+    "XIAOHU_NATIVE_LIGHT_FORMS",
+    "XIAOHU_NATIVE_SKIP_HIDDEN",
+    crate::render::leaner_objects::SWITCH,
+    "XIAOHU_NATIVE_PAIR_PACK",
+    "XIAOHU_NATIVE_MESH_TRIM",
+    "XIAOHU_NATIVE_WIDE_PAIRS",
+];
+
+/// The betas that are on where nobody chose since 4.2.3, each on the PCs [`is_by_itself`] says. Either choice of the player's is written into the menu's file. (Until
+/// 4.2.2 an Off left no line there. So an Off from then cannot be told from a row nobody ever touched, and is an On now, until the player chooses again.)
+pub(crate) const BY_THEMSELVES: [&str; 4] = ["more_shaders", "faster_rays", "shorter_waits", "light_halves"];
+
+/// What [`is_by_itself`] goes by.
+#[derive(Clone, Copy, Debug)]
+struct Here {
+    nvidia: bool,
+    radeon: bool,
+    /// 16 GB of memory or less.
+    little_memory: bool,
+    wine: bool,
+}
+
+/// Whether the row is on on such a PC where nobody chose.
+fn is_by_itself(row: &str, here: Here) -> bool {
+    match row {
+        "more_shaders" => here.nvidia && !here.little_memory,
+        // (Without rays it does nothing, chosen or not: `crate::render`'s `faster_rays.rs` asks. So this row does not change with the one for rays.)
+        "faster_rays" => here.nvidia,
+        "shorter_waits" => !here.radeon && !here.wine,
+        "light_halves" => crate::engine::light_halves::BY_ITSELF,
+        _ => false,
+    }
+}
+
+/// The same for this PC, once it is known which card the player chose. (`apps/start` has the rule for "Faster ray tracing on NVIDIA" too: `native.rs`,
+/// `faster_rays`.)
+pub(crate) fn by_itself(row: &str) -> bool {
+    static HERE: OnceLock<Here> = OnceLock::new();
+    let here = || Here { nvidia: nvidia_draws(), radeon: !waits_fit(), little_memory: crate::system::ram::is_careful(), wine: crate::panels::on_wine() };
+    BY_THEMSELVES.contains(&row) && is_by_itself(row, *HERE.get_or_init(here))
+}
+
+/// The variable of a row.
+#[cfg(test)]
+pub(crate) fn variable_of(row: &str) -> Option<&'static str> {
+    ROWS.iter().find(|r| r.0 == row).map(|r| r.1)
+}
+
+/// Whether "60 fps" will take the rays away in the game, as [`before_settings`] finds it there. Writes nothing.
+fn sixty_takes_the_rays(settings: &Path) -> bool {
+    let outside = std::env::var("XIAOHU_NATIVE_FPS60").ok();
+    is_sixty(outside.as_deref(), super::super::menu_value(settings, "fps60").as_deref())
+        && super::sixty::is_clever()
+        && super::sixty::find(settings).is_some()
+        && super::sixty::says(super::sixty::RAYS)
+}
 
 /// For the process that only compiles, before it opens the card: [`CHOOSE_PROGRAMS`], and whether the game will have rays. Writes nothing.
 pub(crate) fn before_compiling(settings: &Path) {
     let kept = super::super::menu_values(settings);
     for (i, &(row, variable, _)) in ROWS.iter().enumerate().filter(|(_, row)| CHOOSE_PROGRAMS.contains(&row.1)) {
-        if let Some(value) = kept.get(row) {
-            give(variable, &said(i, value), &format!("{row} is kept"));
+        match kept.get(row) {
+            Some(value) => give(variable, &said(i, value), &format!("{row} is kept")),
+            None if by_itself(row) => give(variable, "1", &format!("{row} is on by itself")),
+            None => {}
         }
     }
-    if !crate::settings::has_rays(settings) {
+    if !crate::settings::has_rays(settings) || sixty_takes_the_rays(settings) {
         crate::render::faster_rays::without_rays();
     }
 }
 
-/// The rows for NVIDIA's cards alone: "Faster ray tracing on NVIDIA" (with another `crate::render`'s `faster_rays.rs` leaves all as it is), and "Load more
-/// shaders at the start", which nobody has tried with another maker's driver ([`rows`] leaves it out there).
-pub(crate) const NVIDIA_ALONE: [&str; 2] = ["faster_rays", "more_shaders"];
+/// The rows for NVIDIA's cards alone: "Faster ray tracing on NVIDIA" (with another `crate::render`'s `faster_rays.rs` leaves all as it is), "Leaner drawing
+/// of objects on NVIDIA" (whose `leaner_objects.rs` does the same), and "Load more shaders at the start", which nobody has tried with another maker's
+/// driver ([`rows`] leaves it out there).
+pub(crate) const NVIDIA_ALONE: [&str; 3] = ["faster_rays", "leaner_objects", "more_shaders"];
 
 /// Whether [`NVIDIA_ALONE`] are for the card that will draw.
 pub(crate) fn nvidia_draws() -> bool {
@@ -339,10 +401,10 @@ fn write(settings: &Path, kept: &BTreeMap<String, String>) {
     }
 }
 
-/// The last run had the title's compute beside its draws or more detail far away (`crate::engine::threads_async`), and was cut short. Whether that was why or not,
-/// its row is off from here on, in the file too, until the player turns it on again. (What somebody says outside goes before the row, as ever.)
+/// The last run had the title's compute beside its draws, more detail far away or the lighting on two threads (`crate::engine::threads_async`), and was cut
+/// short. Whether that was why or not, its row is off from here on, in the file too, until the player turns it on again. (What somebody says outside goes before the row, as ever.)
 fn off_after_a_bad_end(settings: &Path, kept: &mut BTreeMap<String, String>) {
-    use crate::engine::threads_async::{FAR_DETAIL, are_left_out, ended_badly};
+    use crate::engine::threads_async::{FAR_DETAIL, LIGHT_HALVES, are_left_out, ended_badly};
     let rows = ended_badly(settings);
     if rows.is_empty() {
         return;
@@ -350,7 +412,11 @@ fn off_after_a_bad_end(settings: &Path, kept: &mut BTreeMap<String, String>) {
     let off = || rows.iter().map(|row| ((*row).to_owned(), "0".to_owned()));
     kept.extend(off());
     for &row in &rows {
-        let (had, name) = if row == FAR_DETAIL { ("more detail far away", "More detail far away") } else { ("the game's compute beside its draws", "Light beside drawing") };
+        let (had, name) = match row {
+            FAR_DETAIL => ("more detail far away", "More detail far away"),
+            LIGHT_HALVES => ("the lighting on two threads", "Lighting on two threads"),
+            _ => ("the game's compute beside its draws", "Light beside drawing"),
+        };
         tracing::warn!("menu: the last run had {had} and did not end well: the row \"{name}\" is off until somebody turns it on again");
     }
     match super::super::menu_file(settings) {
@@ -412,8 +478,11 @@ pub(crate) fn rows(settings: &Path) {
         unsafe { std::env::set_var(name, value) };
     }
     for (i, &(row, variable, _)) in ROWS.iter().enumerate() {
-        if let Some(value) = kept.get(row) {
-            give(variable, &said(i, value), &format!("{row} is kept"));
+        match kept.get(row) {
+            Some(value) => give(variable, &said(i, value), &format!("{row} is kept")),
+            // (What went off behind a bad end has an Off by now. Not in tests: others in the same process count on these switches as they are.)
+            None if by_itself(row) && !cfg!(test) => give(variable, "1", &format!("{row} is on by itself")),
+            None => {}
         }
     }
     let controls = kept.get("controls").and_then(|value| CONTROLS.iter().find(|(of, _)| of == value));
@@ -545,7 +614,7 @@ mod tests {
     #[test]
     fn a_bad_end_beside_the_draws_turns_that_row_off_once() {
         use super::super::super::{menu_path, menu_values};
-        use crate::engine::threads_async::{BESIDE, FAR_DETAIL, notes};
+        use crate::engine::threads_async::{BESIDE, FAR_DETAIL, LIGHT_HALVES, notes};
         let at = std::env::temp_dir().join(format!("xiaohu-native-beside-row-{}", std::process::id()));
         std::fs::create_dir_all(&at).unwrap();
         let settings = at.join("settings.ini");
@@ -575,6 +644,14 @@ mod tests {
         }
         assert_eq!(start(both), ["1", "1", "de"]);
         assert_eq!(menu_values(&settings).get(FAR_DETAIL).map(String::as_str), Some("1"), "once");
+        // So does the lighting on two threads. Where nothing is written it may be on by itself, so an Off is.
+        for lines in ["language = de\n", "language = de\nlight_halves = 1\n"] {
+            notes(&at, &[LIGHT_HALVES]).unwrap();
+            assert_eq!(start(lines), ["", "", "de"]);
+            assert_eq!(menu_values(&settings).get(LIGHT_HALVES).map(String::as_str), Some("0"));
+        }
+        assert_eq!(start("language = de\nlight_halves = 1\n"), ["", "", "de"]);
+        assert_eq!(menu_values(&settings).get(LIGHT_HALVES).map(String::as_str), Some("1"), "once");
         std::fs::remove_dir_all(&at).unwrap();
     }
 
@@ -623,5 +700,33 @@ mod tests {
         // (`ngx` in the file is from builds whose automatic was called so.)
         assert_eq!(["auto", "ngx", "xiaohu-native", "streamline"].map(|v| of("fg_backend", v)), ["", "", "ngx", "streamline"]);
         assert_eq!((of("tearing", "0"), of("recording_threads", "title"), of("stream_budget", "3000")), ("1".into(), "5".into(), "3000".into()));
+    }
+
+    /// Each of the betas is on by itself where its row is for the PC, and nowhere else.
+    #[test]
+    fn the_betas_are_on_by_themselves_where_their_rows_are_open() {
+        let nvidia = Here { nvidia: true, radeon: false, little_memory: false, wine: false };
+        let (radeon, intel) = (Here { nvidia: false, radeon: true, ..nvidia }, Here { nvidia: false, ..nvidia });
+        let of = |here: Here| ["more_shaders", "faster_rays", "shorter_waits"].map(|row| is_by_itself(row, here));
+        assert_eq!([of(nvidia), of(radeon), of(intel)], [[true; 3], [false; 3], [false, false, true]]);
+        assert_eq!([of(Here { little_memory: true, ..nvidia }), of(Here { wine: true, ..nvidia })], [[false, true, true], [true, true, false]]);
+        for here in [nvidia, radeon, intel] {
+            assert_eq!(is_by_itself("light_halves", here), crate::engine::light_halves::BY_ITSELF);
+            assert!(["second_queue", "far_detail", "leaner_objects", "rt_faster"].iter().all(|row| !is_by_itself(row, here)));
+        }
+        // Their rows are Off and On, and name what the parts read.
+        for row in BY_THEMSELVES {
+            let of = &super::super::super::extra::STARTS[super::super::super::extra::start(row).unwrap()];
+            assert_eq!((of.first, of.values[0].0, of.values[1].0, of.values.len()), (variable_of(row), "0", "1", 2), "{row}");
+        }
+    }
+
+    /// The process that only compiles reads the same row and knows its parts.
+    #[test]
+    fn leaner_objects_is_read_before_compiling() {
+        assert!(ROWS.iter().any(|r| r.0 == "leaner_objects" && r.1 == crate::render::leaner_objects::SWITCH));
+        assert!(CHOOSE_PROGRAMS.contains(&crate::render::leaner_objects::SWITCH));
+        assert!(crate::render::leaner_objects::PARTS.iter().all(|part| CHOOSE_PROGRAMS.contains(part)));
+        assert!(NVIDIA_ALONE.contains(&"leaner_objects"));
     }
 }

@@ -1,8 +1,8 @@
 //! Where the time goes between the last recording job of a frame and the first one of the next (`XIAOHU_NATIVE_PC_GAP=1`, for the log alone; off).
 //!
 //! The threads that record stand in that time. On a Ryzen 7 5700X it was 5.4 ms a frame and more (30 Dec 2026), as much as a shorter lighting could save at all.
-//! Two threads of the engine's go through it by turns. The one that draws takes the last lists, records the frame's last phase itself, ends the frame (our books are
-//! a part of that) and says that it is idle. The one that runs the ticks has waited for the word: it has the frame heaps turn, and then the engine's workers run
+//! Two threads of the engine's go through it by turns. The one that draws takes the last lists, records the frame's last phase itself, ends the frame in it (our books
+//! are a part of that) and says that it is idle. The one that runs the ticks has waited for the word: it has the frame heaps turn, and then the engine's workers run
 //! a whole graph of jobs ([`GRAPHS`], some 112 of them), in which the next frame's list of phases is made. Only when the last of them is done does that thread give
 //! the list away, and the one that draws begins the frame.
 //!
@@ -32,11 +32,11 @@ pub(crate) enum At {
     Recorded,
     /// The thread that draws has all of the lists, and records the frame's last phase itself.
     LastPhase,
-    LastPhaseOver,
-    /// It ends the frame: our books first, then the engine's own end of it.
+    /// In that phase it ends the frame (`+0x2246A53`, `+0x11FDBA`): our books first, then the engine's own end of it.
     Books,
     BooksDone,
     Ended,
+    LastPhaseOver,
     /// It says that it is idle.
     Idle,
     /// The engine's thread goes on.
@@ -51,11 +51,11 @@ pub(crate) enum At {
     Given,
     /// The thread that draws goes on.
     Taken,
-    /// In the frame's beginning: ours.
-    Posting,
-    Posted,
     /// It records the frame's first phase itself, too.
     FirstPhase,
+    /// In that phase the frame begins (`+0x2246994`, `+0x120CF3`), and in its beginning: ours.
+    Posting,
+    Posted,
     FirstPhaseOver,
     /// The first recording job is queued.
     Queued,
@@ -65,10 +65,10 @@ const STATIONS: usize = At::Queued as usize + 1;
 /// What lies between a station and the next, for the log.
 const STEPS: [&str; STATIONS - 1] = [
     "taking the last lists",
-    "the last phase",
-    "to the frame's end",
+    "the last phase until the frame's end",
     "our books",
     "the engine's end of the frame",
+    "the rest of the last phase",
     "to the word that it is over",
     "until the engine's thread goes on",
     "to the heaps' turn",
@@ -77,10 +77,10 @@ const STEPS: [&str; STATIONS - 1] = [
     "the graph",
     "to the next list",
     "until the thread that draws goes on",
+    "to the first phase",
     "the frame's beginning",
     "ours in it",
-    "the rest of it",
-    "the first phase",
+    "the rest of the first phase",
     "to the first job",
 ];
 
@@ -181,7 +181,7 @@ static RUNS_NOW: AtomicBool = AtomicBool::new(false);
 /// Workers that were woken meanwhile, and how long they took to be there, together (nanoseconds).
 static WOKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// What spares a frame work (`XIAOHU_NATIVE_LESS_WORK=1`), place by place. A part can be there and find nothing to do: of three that were measured on 30 Dec 2026 two
+/// What spares a frame work (`RECORDER_V2` by itself, the others by switches of their own), place by place. A part can be there and find nothing to do: of three that were measured on 30 Dec 2026 two
 /// did something in 4 % of the frames only, and the numbers said "no gain" of what had hardly been tried.
 #[derive(Clone, Copy)]
 pub(crate) enum Did {
@@ -192,6 +192,7 @@ pub(crate) enum Did {
     Views,
     Barriers,
     Wakes,
+    Programs,
     World,
 }
 /// What the log calls these.
@@ -202,7 +203,8 @@ const DID: [&str; Did::World as usize + 1] = [
     "RECORDER_V2: tables as they were",
     "VIEWS_V2: views the list has already",
     "BARRIERS_IN_PLACE: barriers without asking for memory",
-    "WARM_WAKES: workers woken without the system",
+    "WARM_WAKES, JOB_WAKE_GRADED: workers woken without the system",
+    "PROGRAM_BOOK: other programs a recorder knew by itself",
     "WORLD_JOBS: jobs for the things of the world spared",
 ];
 
@@ -878,6 +880,58 @@ mod tests {
         assert_eq!((way.waited, way.late), (600_000, 0));
         assert_eq!((way.draws, way.ticks), (1_500_000, 600_000), "from the list until idle, and from the tick's beginning until it came");
         assert_eq!(Way::of(&passed(), 1_650_000, 1_250_000, 100_000).map(|w| (w.waited, w.late, w.ticks)), Some((0, 50_000, 1_250_000)));
+    }
+
+    /// Until 31 Dec 2026 the frame's end stood behind its last phase here, and its beginning before the first one. No frame ever goes that way: the engine begins and
+    /// ends a frame in the functions of these two phases. So every frame was left out, and the log had not a line.
+    #[test]
+    fn a_frame_begins_in_its_first_phase_and_ends_in_its_last() {
+        let goes = [
+            At::Recorded,
+            At::LastPhase,
+            At::Books,
+            At::BooksDone,
+            At::Ended,
+            At::LastPhaseOver,
+            At::Idle,
+            At::Heard,
+            At::Turns,
+            At::Turned,
+            At::Graph,
+            At::GraphDone,
+            At::Given,
+            At::Taken,
+            At::FirstPhase,
+            At::Posting,
+            At::Posted,
+            At::FirstPhaseOver,
+            At::Queued,
+        ];
+        let mut passed = [0; STATIONS];
+        for (n, at) in goes.into_iter().enumerate() {
+            passed[at as usize] = 1_000_000 + n as u64 * 100_000;
+        }
+        assert_eq!((lacks(&passed), Way::of(&passed, 1, 1, 1).is_some()), (None, true));
+        for (one, other) in [(At::Books, At::LastPhaseOver), (At::FirstPhase, At::Posting)] {
+            let mut turned = passed;
+            turned.swap(one as usize, other as usize);
+            assert!(Way::of(&turned, 1, 1, 1).is_none(), "{one:?} and {other:?}");
+        }
+        // And each step has the name of what begins there.
+        let names = [At::LastPhase, At::Books, At::BooksDone, At::Turns, At::Graph, At::FirstPhase, At::Posting, At::Posted].map(|at| STEPS[at as usize]);
+        assert_eq!(
+            names,
+            [
+                "the last phase until the frame's end",
+                "our books",
+                "the engine's end of the frame",
+                "the heaps' turn",
+                "the graph",
+                "the frame's beginning",
+                "ours in it",
+                "the rest of the first phase"
+            ]
+        );
     }
 
     #[test]
