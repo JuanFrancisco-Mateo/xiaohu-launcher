@@ -881,7 +881,8 @@ fn tabs(s: &State) -> Vec<Tab> {
     }
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
     for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested && !placed[o] {
+        // (One the title does not read has no row: `base::settings::shown`.)
+        if opt.def.page == Page::Untested && !placed[o] && super::base::settings::shown(opt.def.key) {
             untested[untested_tab(opt.def.key)].push(Item::Opt(o));
         }
     }

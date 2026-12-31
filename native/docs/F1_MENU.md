@@ -130,7 +130,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Hair simulation quality | `hair_simulation_quality` | works |
 | Lens flare resolution shift | `lens_flares_screen_res_div_exponent` | works |
 | Parallax occlusion quality | `pom_quality` | works |
-| Sharpening strength (adv.) | `sharpen_intensity` | works |
+| Sharpening strength (adv.) | `sharpen_intensity` | no row: the title does not read it (Classic hides it too); its key stays in the file |
 | Screen-space samples | `ssro_sample_count` | works |
 | Transfer queues | `transfer_queues_enabled` | works |
 | Tree quality | `tree_quality` | works |

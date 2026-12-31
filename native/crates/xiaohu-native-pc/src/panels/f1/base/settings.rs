@@ -881,6 +881,14 @@ const XIAOHU_NATIVES: &[Setting] = &[
     untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
 
+/// Settings of the title's that nothing in it reads (the same one Classic hides, `xiaohu_hle` `UNREAD`): they have no row, but their key is still read from the file, kept in it and cleared by a reset.
+pub const UNREAD: &[&str] = &["sharpen_intensity"];
+
+/// Whether F1 has a row for the setting `key`: one the title does not read has none.
+pub fn shown(key: &str) -> bool {
+    !UNREAD.contains(&key)
+}
+
 /// Every option of the menu's first pages, in Xiaohu Native's order: of those this program has too the choices are the ones it has, and what only it has
 /// comes last on its page.
 pub static SETTINGS: std::sync::LazyLock<Vec<Setting>> = std::sync::LazyLock::new(|| {
@@ -955,6 +963,17 @@ mod unsaid {
             let program = xiaohu_native_game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert!(matches!(program.when, When::Start(_)) && matches!(row.when, super::When::Start(_)), "{key}");
         }
+    }
+
+    /// A setting the title does not read has no row, but its key stays in the table: the file still reads it, keeps it and clears it.
+    #[test]
+    fn a_setting_the_title_does_not_read_has_no_row_and_keeps_its_key() {
+        for key in super::UNREAD {
+            let row = super::SETTINGS.iter().find(|s| s.key == *key).expect(key);
+            assert!(matches!(row.page, super::Page::Untested), "{key}");
+            assert!(!super::shown(key), "{key}");
+        }
+        assert!(super::shown("timecycle_quality"));
     }
 
     /// F1 has a table of its own beside the program's.
