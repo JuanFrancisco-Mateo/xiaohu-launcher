@@ -155,11 +155,21 @@ thread_local! {
     pub(super) static TEST_NORMALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `XIAOHU_NATIVE_RAY_NORMALS=1`: beside a structure each triangle's normal is kept, 4 bytes, and not its corners, 36. It is all that the six programs that look
+/// `XIAOHU_NATIVE_RAY_NORMALS`: beside a structure each triangle's normal is kept, 4 bytes, and not its corners, 36. It is all that the six programs that look
 /// there make of them. They have to be newer ones than those of 4.1.1 ([`super::renewed`]); a pack for a Radeon has its own, and corners stay there.
+/// By itself with an NVIDIA card, and `0` leaves it out.
 pub(super) fn wants_normals() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::limit::in_set(NORMALS))
+    *ON.get_or_init(|| {
+        let own = std::env::var_os(NORMALS).is_some().then(|| xiaohu_native_core::switch::on(NORMALS));
+        normals_wanted(own, super::limit::in_set(NORMALS), super::card::is_nvidias())
+    })
+}
+
+/// Whether the normals are kept: its own word goes first (`=0` leaves them out); without one, where the set for small cards asks for them
+/// ([`super::limit::in_set`]) or on an NVIDIA card.
+fn normals_wanted(own: Option<bool>, in_set: bool, nvidia: bool) -> bool {
+    own.unwrap_or(in_set || nvidia)
 }
 
 /// Said before the first [`Rays`] is made: whether each of those programs, as the pack hands it out, finds normals. Else corners are kept as ever.
@@ -167,7 +177,7 @@ pub(super) fn the_programs_find_normals(they_do: bool) {
     FOUND.store(they_do, Relaxed);
     if wants_normals() {
         let what = if they_do { "a triangle's normal is kept beside its structure, 4 bytes in place of 36" } else { "corners are kept as before, for a program of this pack finds nothing else" };
-        tracing::info!("PC renderer: {NORMALS}=1: {what}");
+        tracing::info!("PC renderer: {NORMALS}: {what}");
     }
 }
 

@@ -14,7 +14,7 @@
 //! * their two filters: the sum of nine values, where their mean was meant, does not fit the atlas's byte;
 //! * the masks of materials: the surface's specular colour by the game's own curve.
 //!
-//! Six more run with a switch alone ([`NORMALS`], `XIAOHU_NATIVE_RAY_NORMALS=1`): they shade what the rays of the reflections hit, and find the hit triangle's
+//! Six more run by themselves on NVIDIA's cards ([`NORMALS`], `XIAOHU_NATIVE_RAY_NORMALS`; `0` leaves them out): they shade what the rays of the reflections hit, and find the hit triangle's
 //! normal beside its structure as well as its three corners. (Ours, from `shaders/replace-normals`; the pack has those of `shaders/replace` still.)
 //!
 //! And one that a single kind of PC runs ([`ROUNDS_ON_RADV`]): the program that works out animation graphs in rounds. On AMD cards under

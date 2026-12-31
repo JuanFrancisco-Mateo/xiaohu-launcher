@@ -8,7 +8,7 @@
 //! | `XIAOHU_NATIVE_LEAVES` | trees and bushes: [`LEAVES`] | -0.21 ms in the city |
 //! | `XIAOHU_NATIVE_WIDE_LOADS` | the wide builds: `1` where the engine runs one of ours anyway, `all` also where it runs a translation | -0.35 to -0.5 ms for sixty |
 //! | `XIAOHU_NATIVE_LIGHT_FORMS` | off by itself: compute programs of the light written anew, the same bits on made-up data: [`LIGHT`] | not measured |
-//! | `XIAOHU_NATIVE_FOG_MARCH` | off by itself: the march through fog, air and clouds with a step's reads asked for together: [`FOG`] | 28 to 41 % less time for the two of a clear day against the older texts, outside the game; the others: not measured |
+//! | `XIAOHU_NATIVE_FOG_MARCH` | by itself, and `0` leaves it out: the march through fog, air and clouds with a step's reads asked for together: [`FOG`] | 28 to 41 % less time for the two of a clear day against the older texts, outside the game; the others: not measured |
 //! | `XIAOHU_NATIVE_RAY_JOBS` | off by itself: the lists of rays and of places to light made by a whole group, not by a thread or two: [`RAY_JOBS`] | not measured |
 //! | `XIAOHU_NATIVE_SKIP_HIDDEN`, `XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS` | off by itself: groups of triangles that this frame's own depth hides are left out by a closer test: [`HIDDEN`] | -0.1 to -0.2 ms, both -0.3 to -0.4 while turning |
 //! | `XIAOHU_NATIVE_MESH_TRIM` | off by itself: mesh programs without what their pixel program does not read ([`super::meshtrim`]) | not measured |
@@ -220,7 +220,7 @@ impl Asked {
             boned: on("XIAOHU_NATIVE_BONED_THINGS"),
             leaves: on("XIAOHU_NATIVE_LEAVES"),
             light: asked("XIAOHU_NATIVE_LIGHT_FORMS"),
-            fog: asked("XIAOHU_NATIVE_FOG_MARCH"),
+            fog: on("XIAOHU_NATIVE_FOG_MARCH"),
             rays: asked("XIAOHU_NATIVE_RAY_JOBS"),
             hidden: [part("XIAOHU_NATIVE_SKIP_HIDDEN", "closer_things"), part("XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS", "closer_plants")],
             near: part("XIAOHU_NATIVE_GRASS_NEAR", "grass_near"),
@@ -633,12 +633,14 @@ pub(super) mod tests {
         assert!(others.into_iter().all(|h| !RAY_JOBS.contains(&h)));
     }
 
-    /// The other march has to be asked for as well. The wide build of the older text goes by its own switch, and gives way to it.
+    /// The other march goes by itself, and its own word leaves it out. The wide build of the older text goes by its own switch, and gives way to it.
     #[test]
-    fn the_other_march_through_fog_has_to_be_asked_for() {
+    fn the_other_march_through_fog_goes_by_itself_and_its_word_leaves_it_out() {
         let forms = |a: Asked| FOG.map(|h| a.forms(h, Stage::Compute, None).to_vec());
-        assert_eq!(forms(says(&[])), FOG.map(|_| vec![]));
-        assert_eq!(forms(says(&[("XIAOHU_NATIVE_WIDE_LOADS", "all"), ("XIAOHU_NATIVE_LIGHT_FORMS", "1")])), FOG.map(|_| vec![WIDE]));
+        assert_eq!(forms(says(&[])), FOG.map(|_| vec![OWN]));
+        assert_eq!(forms(says(&[("XIAOHU_NATIVE_FOG_MARCH", "0")])), FOG.map(|_| vec![]));
+        assert_eq!(forms(says(&[("XIAOHU_NATIVE_WIDE_LOADS", "all"), ("XIAOHU_NATIVE_LIGHT_FORMS", "1")])), FOG.map(|_| vec![OWN]));
+        assert_eq!(forms(says(&[("XIAOHU_NATIVE_WIDE_LOADS", "all"), ("XIAOHU_NATIVE_FOG_MARCH", "0")])), FOG.map(|_| vec![WIDE]));
         for wide in ["0", "1", "all", "8bbcbda6008eaa37,915ed81ea580a276"] {
             let both = Asked::of(NVIDIA, false, |name| match name {
                 "XIAOHU_NATIVE_FOG_MARCH" => Some("1".to_owned()),
@@ -647,11 +649,13 @@ pub(super) mod tests {
             });
             assert_eq!(forms(both), FOG.map(|_| vec![OWN]), "{wide}");
         }
-        assert_ne!(key_of(says(&[])), key_of(says(&[("XIAOHU_NATIVE_FOG_MARCH", "1")])));
+        assert_ne!(key_of(says(&[])), key_of(says(&[("XIAOHU_NATIVE_FOG_MARCH", "0")])));
+        assert_eq!(key_of(says(&[])), key_of(says(&[("XIAOHU_NATIVE_FOG_MARCH", "1")])));
         assert!(!Asked::of(0x1002, false, |_| Some("1".to_owned())).fog);
         // It is of no other group: those are asked first, or a switch would have two meanings.
-        assert!(FOG.into_iter().all(|h| says(&[("XIAOHU_NATIVE_FOG_MARCH", "1")]).stands(h).is_none()));
-        assert_eq!(lacking(says(&[("XIAOHU_NATIVE_FOG_MARCH", "1")]), &pack("nvidia", &[])).iter().filter(|l| *l == "XIAOHU_NATIVE_FOG_MARCH").count(), 1);
+        assert!(FOG.into_iter().all(|h| says(&[]).stands(h).is_none()));
+        assert_eq!(lacking(says(&[]), &pack("nvidia", &[])).iter().filter(|l| *l == "XIAOHU_NATIVE_FOG_MARCH").count(), 1);
+        assert!(!lacking(says(&[("XIAOHU_NATIVE_FOG_MARCH", "0")]), &pack("nvidia", &[])).contains(&"XIAOHU_NATIVE_FOG_MARCH".to_owned()));
         // One program, one place on the list.
         assert_eq!(FOG.into_iter().collect::<std::collections::HashSet<_>>().len(), FOG.len());
     }
@@ -822,9 +826,9 @@ pub(super) mod tests {
         assert_eq!([wides(named, grass, 2), wides(named, tree, leaf), wides(Asked { wide: Wide::No, ..named }, grass, 2)], [[true, false], [false; 2], [false; 2]]);
         // A switch that is on while the pack has nothing for it is named.
         let lacks = |said| lacking(says(said), &pack);
-        assert_eq!(lacks(&[]), ["XIAOHU_NATIVE_BONED_THINGS", "XIAOHU_NATIVE_WIDE_LOADS"]);
+        assert_eq!(lacks(&[]), ["XIAOHU_NATIVE_BONED_THINGS", "XIAOHU_NATIVE_FOG_MARCH", "XIAOHU_NATIVE_WIDE_LOADS"]);
         let named = [("XIAOHU_NATIVE_BONED_THINGS", "0"), ("XIAOHU_NATIVE_WIDE_LOADS", "0000000000000063"), ("XIAOHU_NATIVE_LIGHT_FORMS", "1"), ("XIAOHU_NATIVE_WIDE_PAIRS", "1"), ("XIAOHU_NATIVE_RAY_JOBS", "1")];
-        assert_eq!(lacks(Box::leak(Box::new(named))), ["XIAOHU_NATIVE_LIGHT_FORMS", "XIAOHU_NATIVE_RAY_JOBS", "XIAOHU_NATIVE_WIDE_LOADS", "XIAOHU_NATIVE_WIDE_LOADS=0000000000000063"]);
+        assert_eq!(lacks(Box::leak(Box::new(named))), ["XIAOHU_NATIVE_LIGHT_FORMS", "XIAOHU_NATIVE_FOG_MARCH", "XIAOHU_NATIVE_RAY_JOBS", "XIAOHU_NATIVE_WIDE_LOADS", "XIAOHU_NATIVE_WIDE_LOADS=0000000000000063"]);
         assert!(lacking(NONE, &pack).is_empty());
         // Should the driver not take ours, the usual one runs in its place where it binds the same.
         let instead = |hash, code: &[u8]| pack.usual_instead(hash, Stage::Mesh, code).map(|c| c.to_vec());

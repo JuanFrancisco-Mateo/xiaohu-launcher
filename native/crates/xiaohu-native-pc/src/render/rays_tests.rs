@@ -520,6 +520,17 @@ fn normals_take_a_ninth_of_the_room_of_corners() {
     assert_eq!([beside_of(false, 3, 1000), beside_of(true, 3, 1000)], [36_020, 4024]);
 }
 
+/// The normals go by themselves on an NVIDIA card, and its own word (`0`) leaves them out: on another maker's card they come only with the set for
+/// small cards, or by that word.
+#[test]
+fn the_normals_go_by_themselves_on_the_nvidias_cards() {
+    assert!(normals_wanted(None, false, true));
+    assert!(!normals_wanted(None, false, false));
+    assert!(normals_wanted(None, true, false));
+    assert!(!normals_wanted(Some(false), true, true));
+    assert!(normals_wanted(Some(true), false, false));
+}
+
 /// A pass before the first build is left out on a Radeon alone, and never where nothing will be built.
 #[test]
 fn structures_of_instances_are_built_as_the_switch_says() {
