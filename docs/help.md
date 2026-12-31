@@ -194,9 +194,9 @@ For mouse capture, keybinds, PlayStation icons, and DualSense triggers, see [Con
 
 ---
 
-## Camera suite (experimental)
+## Camera suite (experimental, Classic engine)
 
-Films what you play as a real scene: play it back, fly a free camera through it, set camera moves, place actors, and save it as a video. Story mode only, game version 1.0.2.1. It is off until you switch it on, and nothing of it is loaded while it is off.
+Films what you play as a real scene: play it back, fly a free camera through it, set camera moves, place actors, and save it as a video. Story mode only, game version 1.0.2.1. Currently runs only in the old **Classic** engine: turn on **Show the old Classic engine** under **Settings** and choose Classic on the **Play** page. It is off until you switch it on, and nothing of it is loaded while it is off.
 
 - **Switch it on:** `Xiaohu-Launcher.cmd` -> **Mods** -> **Camera suite**. The first time this also fetches FFmpeg from its publisher (105 MB once, 245 MB on the drive). It takes effect at the next start. The same switch is in **F1**, but only the launcher fetches FFmpeg.
 - **In the game:** **F4** starts and stops a recording, **F2** opens the suite, **Ctrl+F2** stops the world and frees the camera. On a controller: **View + X** and **View + Y**. **F1** inside the suite shows all keys.

@@ -128,23 +128,40 @@ pub(crate) fn first_bindings(usual: &str) -> String {
     text
 }
 
-static SCREENSHOT: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+static SCREENSHOT: std::sync::Mutex<Option<(u64, Vec<u8>)>> = std::sync::Mutex::new(None);
 
-/// The keys for a screenshot: Xiaohu Native's, F12 without a line. (Read once, and after [`screenshot_keys_changed`].)
+/// The keys for a screenshot: `Screenshot` in `bindings.ini` first, then `controls.ini`, then F12.
 pub fn screenshot_keys() -> Vec<u8> {
+    let rev = super::mnk::config_rev();
     let mut keys = SCREENSHOT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    keys.get_or_insert_with(|| screenshot_in(&file().map(|(_, text)| text).unwrap_or_default())).clone()
+    if let Some((seen, list)) = keys.as_ref()
+        && *seen == rev
+    {
+        return list.clone();
+    }
+    let list = screenshot_in(&super::mnk::bindings_text(), &file().map(|(_, text)| text).unwrap_or_default());
+    *keys = Some((rev, list.clone()));
+    list
 }
 
-/// The line for them in Xiaohu Native's file is another.
+/// The line for them in one of the files is another.
 pub fn screenshot_keys_changed() {
     *SCREENSHOT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
-fn screenshot_in(xiaohu_native: &str) -> Vec<u8> {
+/// What the `Screenshot` line of `bindings.ini` says, if present (outside any `[section]`); the last line counts.
+fn screenshot_line(bindings: &str) -> Option<String> {
+    let own = bindings.trim_start_matches('\u{FEFF}').lines().map(str::trim).take_while(|line| !line.starts_with('['));
+    let said = own.filter_map(|line| line.split(['#', ';']).next()?.split_once('='));
+    let value = said.filter(|(name, _)| name.trim().eq_ignore_ascii_case("Screenshot")).last()?.1.trim();
+    Some(if super::mnk::is_unbound(value) { "none" } else { value }.to_owned())
+}
+
+fn screenshot_in(bindings: &str, xiaohu_native: &str) -> Vec<u8> {
     const F12: u8 = 0x7b;
-    let said = lines(xiaohu_native);
-    let known = said.get("screenshot").or_else(|| said.get("screen_shot")).and_then(|value| keys(value));
+    let (own, said) = (screenshot_line(bindings), lines(xiaohu_native));
+    let from_controls = || said.get("screenshot").or_else(|| said.get("screen_shot")).and_then(|value| keys(value));
+    let known = own.as_deref().and_then(keys).or_else(from_controls);
     known.map_or_else(|| vec![F12], |names| names.into_iter().filter_map(key).collect())
 }
 
@@ -253,13 +270,40 @@ mod tests {
     fn a_file_without_keys_is_the_classic_layout_as_xiaohu_native_reads_it() {
         let (text, _) = taken_over("sensitivity = 2\n", USUAL);
         assert_eq!(["Y", "Walk", "QuickThrow", "AimSensitivity"].map(|n| line(&text, n)), ["F, E", "G", "none", "0.00300"]);
+        assert_eq!(
+            ["AircraftThrottleUp", "AircraftThrottleDown", "AircraftYawLeft", "AircraftYawRight", "AircraftPitchForward", "AircraftPitchBack", "AircraftRollLeft", "AircraftRollRight", "AircraftFire", "AircraftGear"].map(|n| line(&text, n)),
+            ["W, NumAdd", "S, NumSubtract", "A, Num7", "D, Num9", "Num8, I", "Num5, K", "Num4, J", "Num6, L", "Space, Num0", "G"],
+        );
+    }
+
+    #[test]
+    fn players_own_flight_rows_in_controls_ini_are_carried_over_untouched() {
+        let mine = "profile = xiaohu-native\nflight_pitch_down = I\nflight_pitch_up = K\nflight_roll_left = J\nflight_roll_right = L\nflight_fire = M\n";
+        let (text, _) = taken_over(mine, USUAL);
+        assert_eq!(
+            ["AircraftPitchForward", "AircraftPitchBack", "AircraftRollLeft", "AircraftRollRight", "AircraftFire", "AircraftGear"].map(|n| line(&text, n)),
+            ["I", "K", "J", "L", "M", "G"],
+        );
     }
 
     #[test]
     fn the_key_for_a_screenshot_is_xiaohu_natives() {
-        assert_eq!(screenshot_in(""), [0x7b]);
-        assert_eq!(screenshot_in("screenshot = F9, Num5"), [0x78, 0x65]);
-        assert!(screenshot_in("screenshot = none").is_empty());
+        for bindings in ["", USUAL, "# Screenshot = F2\n", "[Mod]\nScreenshot = F2\n", "Screenshot = nonsense\n"] {
+            assert_eq!(screenshot_in(bindings, ""), [0x7b], "{bindings}");
+            assert_eq!(screenshot_in(bindings, "screenshot = F9, Num5"), [0x78, 0x65], "{bindings}");
+            assert!(screenshot_in(bindings, "screenshot = none").is_empty(), "{bindings}");
+        }
+    }
+
+    #[test]
+    fn screenshot_line_in_bindings_takes_priority() {
+        for controls in ["", "screenshot = F9", "screenshot = none"] {
+            assert_eq!(screenshot_in("\u{FEFF}screenshot = F2, Home ; mine\r\n", controls), [0x71, 0x24]);
+            assert_eq!(screenshot_in("Screenshot = F2\nScreenshot = F4\n", controls), [0x73]);
+            for off in ["none", "off", "unbound", ""] {
+                assert!(screenshot_in(&format!("Screenshot = {off}\n"), controls).is_empty(), "{off}");
+            }
+        }
     }
 
     #[test]

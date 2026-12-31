@@ -33,6 +33,30 @@ pub(crate) fn set_smaller(size: Option<(u32, u32)>) {
     SMALLER.store(size.map_or(0, |(w, h)| u64::from(w) << 32 | u64::from(h)), Relaxed);
 }
 
+/// `XIAOHU_NATIVE_FULL_PICTURE_SWAPCHAIN=1` (off by default): keep the swapchain at the engine's
+/// full rendered picture size (e.g. 3840x2160 even on a 3440x1440 or 1080p monitor, without aspect
+/// sidebars) so Replay Editor captures 100% native pixels for 1440p/4K exports.
+pub(crate) fn full_picture_swapchain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_FULL_PICTURE_SWAPCHAIN");
+        if on {
+            tracing::info!("PC renderer: full-picture swapchain enabled (XIAOHU_NATIVE_FULL_PICTURE_SWAPCHAIN=1)");
+        }
+        on
+    })
+}
+
+/// Chooses the swapchain canvas for `picture`. When `full_picture` is true, keeps the exact native
+/// rendered `picture` dimensions with zero downscale and zero sidebars so mods capture native 1440p/4K.
+pub(super) fn choose(picture: [u32; 2], meant: [u32; 2], screen: Option<[u32; 2]>, inside: Option<[u32; 2]>, full_picture: bool) -> Canvas {
+    if full_picture {
+        Canvas { size: picture, at: [0, 0], picture }
+    } else {
+        Canvas::of(on_screen(meant, screen), inside)
+    }
+}
+
 /// What the window is for, when the engine's pictures have the size `picture`.
 pub(crate) fn meant_for(picture: [u32; 2]) -> [u32; 2] {
     let packed = SMALLER.load(Relaxed);
@@ -154,5 +178,18 @@ mod tests {
         let [x, y, w, h] = Canvas::made([3440, 1440], Some([3440, 1440])).interface(2560.0 / 3440.0);
         assert!((x - 440.0 / 3440.0).abs() < 1e-5 && (w - 2560.0 / 3440.0).abs() < 1e-5 && (y, h) == (0.0, 1.0));
         assert_eq!(Canvas::made([2560, 1440], Some([5120, 1440])).interface(1.0), [0.25, 0.0, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn full_picture_swapchain_keeps_native_4k_on_smaller_monitor() {
+        let clamped = choose([3840, 2160], [3840, 2160], Some([3440, 1440]), Some([3440, 1440]), false);
+        assert_eq!(clamped.picture, [2560, 1440]);
+        assert_eq!(clamped.size, [3440, 1440]);
+
+        let native4k = choose([3840, 2160], [3840, 2160], Some([3440, 1440]), Some([3440, 1440]), true);
+        assert_eq!(native4k.picture, [3840, 2160]);
+        assert_eq!(native4k.size, [3840, 2160]);
+        assert_eq!(native4k.at, [0, 0]);
+        assert!(native4k.is_filled());
     }
 }

@@ -1742,7 +1742,11 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower_container(&parts, c.digest))?;
+    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+        lower::with_first_bits_of_nothing(by_hash::first_bits_of_nothing(c), || {
+            lower::lower_container(&parts, c.digest)
+        })
+    })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

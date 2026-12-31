@@ -457,6 +457,11 @@ impl Renderer {
         })
     }
 
+    /// Bytes of card memory currently held by transfer upload chunks.
+    pub(super) fn uploads_bytes(&self) -> u64 {
+        self.uploads.bytes_on_card()
+    }
+
     /// The texture of an object, if something was done with it so far or is now (`written`: shaders are to write it).
     pub(crate) fn texture(&self, object: usize, written: bool) -> Option<Arc<Tex>> {
         // (What is about to be written is no dead one from here on.)
@@ -1160,6 +1165,8 @@ pub(crate) struct Recorder {
     ray_cache: (u64, [(u64, u64, Option<u64>); 4], u8),
     /// Per-list cached `(depth_state_index, depth_bounds_enabled)` (`XIAOHU_NATIVE_PC_FAST_STAGE=1`).
     depth_state: Option<(u16, bool)>,
+    /// One-dispatch override of ready-table entry `t0.56` when `XIAOHU_NATIVE_KEEP_REFLECTION_DEPTH=1` fills an empty slot: `(table_index, record, slot)`.
+    depth_override: Option<(usize, u64, u32)>,
     /// See [`turn_of_hits`].
     hits: u32,
 }
@@ -1258,6 +1265,7 @@ impl Recorder {
             table_words: Rows::default(),
             ray_cache: (0, [(0, 0, None); 4], 0),
             depth_state: None,
+            depth_override: None,
             hits: 0,
         })
     }
@@ -1425,6 +1433,7 @@ impl Recorder {
         self.beside.clear();
         self.ray_cache.2 = 0;
         self.depth_state = None;
+        self.depth_override = None;
         if let Some(rc) = &mut self.read_cache {
             rc.begin();
         }
@@ -1476,6 +1485,7 @@ impl Recorder {
         self.loose = false;
         self.ray_cache.2 = 0;
         self.depth_state = None;
+        self.depth_override = None;
         self.without_scribe();
         let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
@@ -1505,7 +1515,10 @@ impl Recorder {
                 work::ends(&open);
             }
             // SAFETY: a list of ours, recorded on this thread.
-            if let Err(e) = unsafe { open.list.Close() } {
+            let close_began = Instant::now();
+            let closed = unsafe { open.list.Close() };
+            super::slow::hang_close(close_began.elapsed());
+            if let Err(e) = closed {
                 r.why(&format!("a list that does not close: {e}"));
                 if self.compute_queue {
                     crate::engine::threads_async::stops("a list for a compute queue did not close");
@@ -1848,6 +1861,7 @@ impl Recorder {
             if plants_in_turn() && self.program.as_ref().and_then(|(_, p)| p.mesh()) == Some(FIELD_PLANTS) {
                 self.tracker.memory();
             }
+            let exact_rt = wants_exact_rt(r.rays.on(), super::rays::exact_barriers(), made.plan.stages.iter().any(|s| !s.structures.is_empty()));
             if super::hudless::wanted()
                 && let Some((views, colours)) = self.targets_of
                 && colours >= 1
@@ -1861,6 +1875,9 @@ impl Recorder {
                 }
             }
             self.tracker.emit_said(&list);
+            if exact_rt {
+                super::rays::before_trace_barrier(&list);
+            }
             if matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) {
                 let programs = self.program.as_ref().map_or([None; 3], |(_, p)| p.drawing());
                 super::drain::before(&list, &mut self.meshes, programs);
@@ -1878,6 +1895,9 @@ impl Recorder {
             slow::is_over(began, || format!("to draw with {} ({work:?})", made.past()));
             if let Some(n) = counted {
                 listing::counted(&list, n);
+            }
+            if exact_rt {
+                super::rays::after_trace_barrier(&list);
             }
             if !drawn {
                 return;
@@ -2198,6 +2218,7 @@ impl Recorder {
             if gathers {
                 self.tracker.memory();
             }
+            let exact_rt = wants_exact_rt(r.rays.on(), super::rays::exact_barriers(), made.plan.stages.iter().any(|s| !s.structures.is_empty()));
             if careful::on(Part::Hits) {
                 let (waits, run) = turn_of_hits(self.program.as_ref().is_some_and(|(_, p)| shades_hits(p.title)), self.hits);
                 self.hits = run;
@@ -2245,6 +2266,9 @@ impl Recorder {
                 self.mirrors_again(&list, ours);
             }
             let began = slow::begins();
+            if exact_rt {
+                super::rays::before_trace_barrier(&list);
+            }
             match indirect {
                 None => list.Dispatch(groups[0], groups[1], groups[2]),
                 Some(address) => {
@@ -2252,6 +2276,9 @@ impl Recorder {
                         return;
                     }
                 }
+            }
+            if exact_rt {
+                super::rays::after_trace_barrier(&list);
             }
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
             if gathers {
@@ -2912,6 +2939,7 @@ impl Recorder {
 
     /// Sets a pipeline, its root signature and everything its plan names. `false`: it cannot run.
     unsafe fn arguments(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, made: &Made, quad: u32) -> bool {
+        self.depth_override = None;
         let (Some(state), Some(signature)) = (made.state(), made.signature.as_ref()) else { return false };
         let n = usize::from(pipe != Pipe::Graphics);
         // SAFETY: the caller's.
@@ -2947,6 +2975,10 @@ impl Recorder {
             gap::did(Did::Tables, 0, 1);
             // SAFETY: the caller's.
             unsafe { self.table(pipe, n, i, &roots) };
+        }
+        if n == 1 {
+            // SAFETY: the caller's; tables for this compute dispatch are up to date.
+            unsafe { self.check_reflection_depth(&roots) };
         }
         // SAFETY: the caller's; the tables are up to date.
         if unsafe { self.asks_too_early(n, &roots, &made.plan) } {
@@ -3022,6 +3054,7 @@ impl Recorder {
         self.table_words.clear();
         self.ray_cache.2 = 0;
         self.depth_state = None;
+        self.depth_override = None;
         if let Some(rc) = &mut self.read_cache {
             rc.begin();
         }
@@ -3152,8 +3185,91 @@ impl Recorder {
         (place < u64::from(TITLE)).then_some(place as u32)
     }
 
+    /// Tracks and optionally refills an empty `t0.56` depth/stencil slot for the reflections' culler and SSR resolve.
+    unsafe fn check_reflection_depth(&mut self, roots: &Roots) {
+        use super::reflection_depth::{self, ENTRY, Kept, Pass, TABLE_SLOT};
+        let Some(pass) = self.hashes()[0].and_then(Pass::of) else { return };
+        let Some(i) = roots.table_at(TABLE_SLOT) else { return };
+        let r = self.shared();
+        let run = self.tables[1][i].run;
+        // SAFETY: the caller's; the table for this dispatch was just brought up to date.
+        let record = unsafe {
+            if run != NONE {
+                let place = run + ENTRY;
+                if place < TITLE { get::<u64>(r.engine.views) + 32 * u64::from(place) } else { 0 }
+            } else {
+                self.tables[1][i].cells.get(ENTRY as usize).map_or(0, |c| c.record)
+            }
+        };
+        if record != 0 {
+            // SAFETY: a live view record from the engine's table.
+            match unsafe { r.views.read(record) } {
+                Some(Says::Shader { resource, .. }) if resource.object != 0 => {
+                    if let Some(tex) = r.textures.get(resource.object) {
+                        reflection_depth::remember(pass, Kept {
+                            record,
+                            tex_object: resource.object,
+                            tex_id: tex.id,
+                            place: self.persistent(record),
+                            frame: r.space.frames(),
+                        });
+                    } else {
+                        reflection_depth::saw_other(pass);
+                    }
+                    return;
+                }
+                Some(Says::Shader { resource, .. } | Says::Unordered { resource, .. }) if resource.object == 0 => {}
+                Some(_) => {
+                    reflection_depth::saw_other(pass);
+                    return;
+                }
+                None => {}
+            }
+        }
+        let Some(kept) = reflection_depth::on_empty(pass, r.space.frames()) else { return };
+        if !r.textures.get(kept.tex_object).is_some_and(|t| t.id == kept.tex_id) {
+            return;
+        }
+        let slot = if let Some(place) = kept.place {
+            let slot = r.views.of(place);
+            if slot == NONE || r.views.tex_id(slot) != Some(kept.tex_id) {
+                return;
+            }
+            slot
+        } else {
+            // SAFETY: checked below that the record still describes the same live texture object.
+            let still_same = matches!(unsafe { r.views.read(kept.record) }, Some(Says::Shader { resource, .. }) if resource.object == kept.tex_object);
+            if !still_same {
+                return;
+            }
+            let slot = self.ring_slots(1);
+            // SAFETY: verified live shader view record of `kept.tex_object`.
+            if !unsafe { r.views.transient(slot, kept.record) } {
+                return;
+            }
+            slot
+        };
+        if run == NONE {
+            if let Some(cell) = self.tables[1][i].cells.get_mut(ENTRY as usize) {
+                *cell = Cell { record: kept.record, slot, short: 0, va: 0, known: true };
+                self.tables[1][i].words.clear();
+                reflection_depth::mark_filled(pass);
+            }
+        } else {
+            self.depth_override = Some((i, kept.record, slot));
+            reflection_depth::mark_filled(pass);
+        }
+    }
+
     /// The entry of a table, looked up.
     unsafe fn cell(&mut self, n: usize, i: usize, entry: u32) -> Cell {
+        if n == 1
+            && entry == super::reflection_depth::ENTRY
+            && let Some((ti, record, slot)) = self.depth_override
+            && ti == i
+        {
+            return Cell { record, slot, short: 0, va: self.r.views.va(slot), known: true };
+        }
         let t = &self.tables[n][i];
         if t.run != NONE {
             let place = t.run + entry;
@@ -3240,6 +3356,13 @@ impl Recorder {
     /// The slot with the view of an entry, made now if it is a draw's own.
     #[inline]
     unsafe fn slot_of(&mut self, n: usize, i: usize, entry: u32) -> u32 {
+        if n == 1
+            && entry == super::reflection_depth::ENTRY
+            && let Some((ti, _, slot)) = self.depth_override
+            && ti == i
+        {
+            return slot;
+        }
         // Ready tables are a run of persistent records: their slot is known without making a Cell
         // (which would also read the record and its card address, neither needed here).
         let run = self.tables[n][i].run;
@@ -3511,8 +3634,11 @@ impl Recorder {
             }
         }
         let run = self.tables[n][i].run;
+        let depth_ov = (n == 1).then_some(self.depth_override).flatten().filter(|(ti, _, _)| *ti == i).map(|(_, _, slot)| slot);
         let special = if run != NONE {
-            !halves.is_empty() || numbers.iter().any(|&(_, e)| run + e < TITLE && r.views.is_short(r.views.of(run + e)))
+            depth_ov.is_some()
+                || !halves.is_empty()
+                || numbers.iter().any(|&(_, e)| run + e < TITLE && r.views.is_short(r.views.of(run + e)))
         } else {
             !halves.is_empty() || !numbers.is_empty()
         };
@@ -3522,12 +3648,21 @@ impl Recorder {
         // (Words without special entries are the same for every program: they are made once a table.)
         let (of_plan, stage, slot) = if special { (std::ptr::from_ref(plan) as usize, stage_no, title_slot) } else { (0, 0, 0) };
         let key = WordsKey { packed, plan: of_plan, stage, slot };
-        if let Some(&(_, at)) = self.tables[n][i].words.iter().find(|w| w.0 == key) {
+        if depth_ov.is_none()
+            && let Some(&(_, at)) = self.tables[n][i].words.iter().find(|w| w.0 == key)
+        {
             return at;
         }
         // SAFETY: the caller's.
         unsafe {
-            let last = numbers.last().into_iter().chain(halves.last()).map(|e| e.1 + 1).max().unwrap_or(0);
+            let last = numbers
+                .last()
+                .into_iter()
+                .chain(halves.last())
+                .map(|e| e.1 + 1)
+                .chain(depth_ov.map(|_| super::reflection_depth::ENTRY + 1))
+                .max()
+                .unwrap_or(0);
             let count = if run != NONE {
                 self.tally.ready_copied += 1;
                 let said = u32::from(get::<u16>(self.tables[n][i].layout + 8));
@@ -3542,7 +3677,7 @@ impl Recorder {
                 words.reserve(count as usize);
             }
             let fast_tables = fast_tables_on();
-            if halves.is_empty() && numbers.is_empty() {
+            if halves.is_empty() && numbers.is_empty() && depth_ov.is_none() {
                 // (Read once for this table.)
                 let first = get::<u64>(r.engine.views);
                 for e in 0..count {
@@ -3618,6 +3753,12 @@ impl Recorder {
                         hi += 1;
                     }
                     self.last_view = None;
+                    if let Some(ov) = depth_ov
+                        && e == super::reflection_depth::ENTRY
+                    {
+                        words.push(r.views.word(ov, packed));
+                        continue;
+                    }
                     let half = hi < halves.len() && halves[hi].1 == e;
                     let number = ni < numbers.len() && numbers[ni].1 == e;
                     if fast_tables && !half && !number {
@@ -3682,7 +3823,9 @@ impl Recorder {
                 at
             };
             self.word_scratch = words;
-            self.tables[n][i].words.push((key, at));
+            if depth_ov.is_none() {
+                self.tables[n][i].words.push((key, at));
+            }
             at
         }
     }
@@ -3914,12 +4057,28 @@ impl Recorder {
                 return (first, shifts);
             }
             let first = self.ring_slots(run.count);
+            if from.iter().any(|&slot| !r.views.has_plain(slot)) {
+                for ((place, v), &is_half) in run.views.iter().zip(&run.is_half) {
+                    let Some(&slot) = from.get(*place as usize) else { continue };
+                    if !r.views.has_plain(slot)
+                        && let Some(i) = roots.table_at(v.slot)
+                    {
+                        let record = self.cell(n, i, v.entry).record;
+                        r.views.ensure_plain(slot, record, is_half);
+                    }
+                }
+            }
             r.views.copy_run(first, &from);
             self.tally.runs += 1;
             self.copies.insert(from, first);
             (first, shifts)
         }
     }
+}
+
+/// Whether exact acceleration-structure barriers should bracket a draw or dispatch.
+fn wants_exact_rt(rays_on: bool, exact_barriers: bool, has_structures: bool) -> bool {
+    rays_on && exact_barriers && has_structures
 }
 
 /// Counts why and gives nothing.

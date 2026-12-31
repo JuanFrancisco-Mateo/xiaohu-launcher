@@ -10,7 +10,10 @@ use super::super::records::Says;
 use super::*;
 
 /// The engine's resolves of glass and water, and the bits with which a point keeps what they wrote.
-const RESOLVED: [(u64, u32); 2] = [(0x1069_ceb5_74bc_92ca, 0), (0x441c_0b39_40dd_fa2d, 1 << 29)];
+const GLASS_RESOLVE: u64 = 0x1069_ceb5_74bc_92ca;
+const WATER_RESOLVE: u64 = 0x441c_0b39_40dd_fa2d;
+const RESOLVED: [(u64, u32); 2] = [(GLASS_RESOLVE, 0), (WATER_RESOLVE, 1 << 29)];
+const RAW_GLASS_SWITCH: &str = "XIAOHU_NATIVE_RR_RAW_GLASS";
 /// In the table of both: the samples, whose the rays are, and what is written (twice the same).
 const SAMPLES: u32 = 9;
 const WHOSE: u32 = 5;
@@ -19,9 +22,31 @@ const LIT: [u32; 2] = [10, 11];
 const PROGRAM: &[u8] = include_bytes!("../../../shaders/rr_own.dxil");
 static PASS: Mutex<Option<Pass>> = Mutex::new(None);
 
+fn raw_glass_from(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn raw_glass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = raw_glass_from(std::env::var(RAW_GLASS_SWITCH).ok().as_deref());
+        if !on {
+            tracing::info!("Ray Reconstruction: glass resolve stays the engine's ({RAW_GLASS_SWITCH}=0)");
+        }
+        on
+    })
+}
+
+fn after_with(hash: Option<u64>, include_glass: bool) -> Option<u32> {
+    if !include_glass && hash == Some(GLASS_RESOLVE) {
+        return None;
+    }
+    RESOLVED.iter().find(|(of, _)| Some(*of) == hash).map(|(_, filled)| *filled)
+}
+
 /// What a program with this sum leaves to do: the bits.
 pub(super) fn after(hash: Option<u64>) -> Option<u32> {
-    RESOLVED.iter().find(|(of, _)| Some(*of) == hash).map(|(_, filled)| *filled)
+    after_with(hash, raw_glass())
 }
 
 /// Whether the textures are one point for each point, and of the kinds the program takes.
@@ -86,5 +111,24 @@ impl Recorder {
         // SAFETY: the caller's.
         unsafe { self.aside(&[samples.clone(), rays.clone(), lit.clone()], |list| done = record(&r.device, list, &samples, &rays, &lit, filled)) };
         done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_glass_defaults_on_and_opt_out_skips_only_glass_resolve() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true")] {
+            assert!(raw_glass_from(on), "{on:?}");
+        }
+        for off in [Some("0"), Some("off"), Some(" OFF "), Some("false"), Some("no")] {
+            assert!(!raw_glass_from(off), "{off:?}");
+        }
+        assert_eq!(after_with(Some(GLASS_RESOLVE), true), Some(0));
+        assert_eq!(after_with(Some(GLASS_RESOLVE), false), None);
+        assert_eq!(after_with(Some(WATER_RESOLVE), false), Some(1 << 29));
+        assert_eq!(after_with(Some(0x1234), true), None);
     }
 }

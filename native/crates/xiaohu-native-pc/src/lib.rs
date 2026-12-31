@@ -22,6 +22,8 @@ pub mod engine;
 #[cfg(test)]
 mod kept_out;
 mod impulse;
+// Minimal VISE-free host Mod API (zero cost when no mod subscribes).
+pub mod mod_api;
 // (Only what the player switches on: docs/MODS.md.)
 mod mods;
 pub mod panels;

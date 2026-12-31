@@ -228,6 +228,11 @@ fn is_menu_key(vk: usize) -> bool {
     matches!(MENU_KEY.load(Relaxed), key if key != 0 && usize::from(key) == vk)
 }
 
+/// Whether the key of a message toggles first-person view: F7 (when `view_key` allows it), or whatever key the player bound to `ToggleFirstPerson`.
+pub(crate) fn is_first_person_key(wparam: usize, lparam: isize) -> bool {
+    (wparam != 0x76 || crate::settings::f7_counts()) && mnk::is_own_key(mnk::Own::FirstPerson, which(wparam, lparam))
+}
+
 /// Alt+F4: it closes the game whatever is open. (Windows makes that wish of the key, so the message has to come to it.)
 fn closes(message: u32, wparam: usize, lparam: isize) -> bool {
     const F4: usize = 0x73;
@@ -300,6 +305,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     let menu = if key_message { menu_keys() } else { Vec::new() };
     let is_menu = |k: usize| menu.iter().any(|&vk| usize::from(vk) == k) || is_menu_key(k);
     let own = if key_message { own_key_for(wparam, active_own_keys, typing) } else { None };
+    let own = own.filter(|&k| !(k == OwnKey::Stats && mnk::control_on(which(wparam, lparam))));
     match message {
         WM_KEYDOWN | WM_SYSKEYDOWN if ours && own == Some(OwnKey::Limits) => {
             if !again {
@@ -800,5 +806,16 @@ mod tests {
     fn a_pad_goes_through_the_menu() {
         let of = |buttons, left_x, left_y| wanted_of_pad(&pad::PadState { buttons, left_x, left_y, ..Default::default() });
         assert_eq!([of(pad::A, 0.0, 0.9), of(0, -0.7, 0.3)], [f1::CONFIRM | f1::UP, f1::LEFT]);
+    }
+
+    #[test]
+    fn first_person_hotkey_respects_view_key_setting() {
+        const F7: usize = 0x76;
+        const F9: usize = 0x78;
+        crate::settings::let_f7(true);
+        assert!(is_first_person_key(F7, 0) && !is_first_person_key(F9, 0));
+        crate::settings::let_f7(false);
+        assert!(!is_first_person_key(F7, 0));
+        crate::settings::let_f7(true);
     }
 }

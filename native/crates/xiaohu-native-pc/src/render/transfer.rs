@@ -35,11 +35,17 @@ pub(crate) struct Uploads {
     device: ID3D12Device,
     chunks: Mutex<Chunks>,
     frame: AtomicU64,
+    bytes: AtomicU64,
 }
 
 impl Uploads {
     pub(super) fn new(device: &ID3D12Device) -> Uploads {
-        Uploads { device: device.clone(), chunks: Mutex::default(), frame: AtomicU64::new(0) }
+        Uploads { device: device.clone(), chunks: Mutex::default(), frame: AtomicU64::new(0), bytes: AtomicU64::new(0) }
+    }
+
+    /// Bytes of card memory currently held by live and pooled upload chunks.
+    pub(crate) fn bytes_on_card(&self) -> u64 {
+        self.bytes.load(Relaxed)
     }
 
     /// Room for bytes of one list: the buffer and the place in it.
@@ -48,6 +54,7 @@ impl Uploads {
         let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         if bytes > CHUNK {
             let m = Arc::new(Mapped::new(&self.device, bytes.next_multiple_of(65536))?);
+            self.bytes.fetch_add(m.bytes, Relaxed);
             c.used.push_back((now, m.clone()));
             return Ok((m, 0));
         }
@@ -60,7 +67,11 @@ impl Uploads {
         }
         let next = match c.free.pop() {
             Some(m) => m,
-            None => Arc::new(Mapped::new(&self.device, CHUNK)?),
+            None => {
+                let m = Arc::new(Mapped::new(&self.device, CHUNK)?);
+                self.bytes.fetch_add(m.bytes, Relaxed);
+                m
+            }
         };
         if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
             c.used.push_back((now, full));
@@ -77,6 +88,10 @@ impl Uploads {
             if m.bytes == CHUNK && c.free.len() < KEPT { c.free.push(m) } else { gone.push(m) }
         }
         drop(c);
+        let freed: u64 = gone.iter().map(|m| m.bytes).sum();
+        if freed > 0 {
+            self.bytes.fetch_sub(freed, Relaxed);
+        }
         // (Freed outside the lock.)
         drop(gone);
     }
@@ -888,6 +903,7 @@ impl Recorder {
 
     fn wrote(&mut self, side: &Side) {
         if let Side::Ours(t) = side {
+            t.mark_written();
             self.tracker.wrote(t);
         }
     }

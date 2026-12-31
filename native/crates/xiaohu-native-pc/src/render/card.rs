@@ -240,8 +240,14 @@ pub(super) fn look() {
             },
         ),
     );
-    let free = raw.map(|[used, room]| super::limit::of(super::guard::given(room)).saturating_sub(used));
-    IS_SHORT.store(free.is_some_and(|free| super::guard::is_short(free, SHORT, short())), Relaxed);
+    let effective = raw.map(|[used, room]| [used, super::limit::of(super::guard::given(room))]);
+    let fg = super::generate::is_made();
+    let short_line = effective.map_or(SHORT, |[_, room]| super::limit::short_margin(room, fg));
+    let free = effective.map(|[used, room]| room.saturating_sub(used));
+    IS_SHORT.store(free.is_some_and(|free| super::guard::is_short(free, short_line, short())), Relaxed);
+    let outside = super::strayed::bytes();
+    super::pressure::observe(effective, get().map_or(0, |c| c.memory), outside);
+    super::astray::observe(std::time::Instant::now(), effective, outside);
     if super::rays::still_ones_traced() {
         let kept = super::handles::files().map_or(0, |files| files.kept_for_later());
         ROOM.store(free.map_or(0, |free| free.saturating_add(kept)), Relaxed);

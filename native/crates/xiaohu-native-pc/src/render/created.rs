@@ -299,6 +299,15 @@ fn value<T: Copy>(part: &[u8]) -> Result<T, String> {
     Ok(unsafe { part.as_ptr().cast::<T>().read_unaligned() })
 }
 
+/// The records of a list ([`pipeline`] reads one) and where each begins, as far as they are whole.
+pub(super) fn records(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    let mut r = Reader(data.strip_prefix(TAG).unwrap_or_default());
+    std::iter::from_fn(move || {
+        let words = r.word().and_then(|len| r.take(len as usize)).ok()?;
+        Some((data.len() - r.0.len() - words.len(), words))
+    })
+}
+
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {

@@ -16,9 +16,20 @@ const OVERLAY: usize = 4;
 const FLARES: usize = 5;
 /// Which of them are left out.
 static WITHOUT: [AtomicBool; 6] = [const { AtomicBool::new(false) }; 6];
+/// When true (and depth of field is not left out), blur only runs while a cutscene plays.
+static FOCUS_IN_CUTSCENES_ONLY: AtomicBool = AtomicBool::new(false);
 
 fn left_out(effect: usize) -> bool {
     WITHOUT[effect].load(Relaxed)
+}
+
+/// Whether depth of field should be kept only during cutscenes.
+pub fn focus_in_cutscenes_only(only: bool) {
+    FOCUS_IN_CUTSCENES_ONLY.store(only, Relaxed);
+}
+
+fn focus_left_out(cutscene_plays: impl FnOnce() -> bool) -> bool {
+    left_out(FOCUS) || (FOCUS_IN_CUTSCENES_ONLY.load(Relaxed) && !cutscene_plays())
 }
 
 /// Whether the player wants an effect.
@@ -203,7 +214,7 @@ extern "system" fn corners(which: usize, out: *mut Corners, settings: usize) {
 /// Whether a frame has shimmering air. The engine asks this before it draws anything of a frame, and leaves out all that has to do with it if not.
 extern "system" fn haze(settings: usize) -> u8 {
     // SAFETY: the engine's own object, on a thread of its that is not at it yet.
-    unsafe { focus(BASE.load(Relaxed) + focus::OBJECT) };
+    unsafe { focus(BASE.load(Relaxed) + focus::OBJECT, crate::script_watch::cutscene_plays) };
     if left_out(HAZE) {
         return 0;
     }
@@ -230,7 +241,7 @@ static FOCUS_TAKEN: AtomicBool = AtomicBool::new(false);
 
 /// # Safety
 /// The engine keeps its object, or nothing, at `kept`; nobody else is at it.
-unsafe fn focus(kept: usize) {
+unsafe fn focus(kept: usize, cutscene_plays: impl FnOnce() -> bool) {
     // SAFETY: by contract.
     unsafe {
         let object = (kept as *const usize).read();
@@ -238,7 +249,7 @@ unsafe fn focus(kept: usize) {
             return;
         }
         let way = (object + focus::WAY) as *mut u32;
-        let wanted = if left_out(FOCUS) {
+        let wanted = if focus_left_out(cutscene_plays) {
             FOCUS_TAKEN.store(true, Relaxed);
             0
         } else if FOCUS_TAKEN.swap(false, Relaxed) {
@@ -401,28 +412,47 @@ mod tests {
     #[test]
     fn what_is_out_of_focus_is_blurred_as_it_was_set_up_or_not_at_all() {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        focus_in_cutscenes_only(false);
         let mut object = vec![0u32; 0x2A0 / 4];
         let (way, made_for) = (focus::WAY / 4, focus::MADE_FOR / 4);
         (object[way], object[made_for]) = (4, 4);
         let kept = object.as_mut_ptr() as usize;
         // SAFETY: this test's own.
-        let turn = || unsafe { focus(&raw const kept as usize) };
+        let turn = |cutscene| unsafe { focus(&raw const kept as usize, || cutscene) };
         let now = || unsafe { ((kept + focus::WAY) as *const u32).read() };
-        turn();
+        turn(false);
         assert_eq!(now(), 4);
-        without(ScreenEffect::DepthOfField, turn);
+        without(ScreenEffect::DepthOfField, || turn(false));
         assert_eq!(now(), 0);
-        turn();
+        turn(false);
         assert_eq!(now(), 4);
         // What the engine chooses itself stays, off or another way.
         for way in [0, 2] {
             // SAFETY: as above.
             unsafe { ((kept + focus::WAY) as *mut u32).write(way) };
-            turn();
+            turn(false);
             assert_eq!(now(), way);
         }
+        // Cutscenes only: off during play, restored once when a cutscene starts, off again after.
+        unsafe { ((kept + focus::WAY) as *mut u32).write(4) };
+        focus_in_cutscenes_only(true);
+        turn(false);
+        assert_eq!(now(), 0);
+        turn(true);
+        assert_eq!(now(), 4);
+        // Engine turning it off during a cutscene is respected.
+        unsafe { ((kept + focus::WAY) as *mut u32).write(0) };
+        turn(true);
+        assert_eq!(now(), 0);
+        // Leaving the cutscene turns it off and restores again on the next cutscene.
+        unsafe { ((kept + focus::WAY) as *mut u32).write(4) };
+        turn(false);
+        assert_eq!(now(), 0);
+        turn(true);
+        assert_eq!(now(), 4);
+        focus_in_cutscenes_only(false);
         // There is none yet.
         // SAFETY: as above.
-        unsafe { focus(&raw const *Box::new(0usize) as usize) };
+        unsafe { focus(&raw const *Box::new(0usize) as usize, || false) };
     }
 }

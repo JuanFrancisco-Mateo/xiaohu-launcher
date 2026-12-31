@@ -101,7 +101,7 @@ fn targets_left_out() -> bool {
 }
 
 impl Layout {
-    fn api(self, near: Near) -> D3D12_BARRIER_LAYOUT {
+    pub(crate) fn api(self, near: Near) -> D3D12_BARRIER_LAYOUT {
         match self {
             Layout::Home if near != Near::No => D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
             Layout::Home | Layout::Open => D3D12_BARRIER_LAYOUT_COMMON,
@@ -114,7 +114,7 @@ impl Layout {
     }
 
     /// Who does something with a texture in this layout, and what.
-    fn uses(self) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+    pub(crate) fn uses(self) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
         match self {
             // (Read by anybody, and copied from and into.)
             Layout::Home | Layout::Open if targets_left_out() => (
@@ -955,10 +955,32 @@ impl Tracker {
         for (n, &from) in starts.iter().enumerate() {
             let of = &changes[from..starts.get(n + 1).copied().unwrap_or(changes.len())];
             // What hands texels to twins or back has the copy between two barriers: both sides at home, then where they go.
+            // Aliased placed textures switching heap owners also flush outgoing work before their UNDEFINED -> target + DISCARD barrier.
             before.clear();
             after.clear();
+            let mut alias_switch = false;
             for c in of {
+                if matches!(c.to, Layout::Target | Layout::Depth | Layout::Written)
+                    && let Some(state) = self.states.get(&c.id)
+                {
+                    state.tex.mark_written();
+                }
                 if !c.hands_over() {
+                    if let Some(slot) = self.states.get(&c.id).and_then(|s| s.tex.alias_slot.as_ref()) {
+                        let writes = matches!(c.to, Layout::Target | Layout::Depth | Layout::Written);
+                        if writes && slot.activate(c.id) {
+                            let (_, tex_b) = super::alias::activation_barriers(c.resource, c.near, c.to);
+                            after.push(tex_b);
+                            alias_switch = true;
+                            continue;
+                        } else if !writes && !slot.is_active(c.id) {
+                            slot.activate(c.id);
+                            let (_, tex_b) = super::alias::activation_barriers(c.resource, c.near, c.to);
+                            after.push(tex_b);
+                            alias_switch = true;
+                            continue;
+                        }
+                    }
                     before.push(barrier(c.resource, c.near, c.from, c.to, c.range));
                     continue;
                 }
@@ -985,7 +1007,7 @@ impl Tracker {
             }
             if hands != 0 {
                 self.waits.all();
-            } else {
+            } else if !alias_switch {
                 before.append(&mut after);
             }
             self.counts.emitted += u64::from(put(list, self.compute, &self.waits, &mut self.globals, &before, self.in_place));
@@ -996,6 +1018,29 @@ impl Tracker {
                 self.waits.all();
                 self.counts.emitted += u64::from(put(list, self.compute, &self.waits, &mut self.globals, &after, self.in_place));
                 self.waits.clear();
+            } else if alias_switch && !after.is_empty() {
+                // Full unstripped SYNC_ALL global barrier + UNDEFINED -> target + DISCARD texture barriers per D3D12 Enhanced Barriers aliasing spec.
+                let global = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                    SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                };
+                let groups = [
+                    D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+                    },
+                    D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_TEXTURE,
+                        NumBarriers: after.len() as u32,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: after.as_ptr() },
+                    },
+                ];
+                // SAFETY: `global` and `after` live for the call; textures live in `self.states`.
+                unsafe { list.Barrier(&groups) };
+                self.counts.emitted += 1;
             }
         }
         self.before = before;

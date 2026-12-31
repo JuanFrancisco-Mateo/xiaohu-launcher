@@ -63,3 +63,30 @@ extern "system" fn begin() -> usize {
     }
     xiaohu_native_pc::start::begin()
 }
+
+/// Host Mod API v1..v3 export for plain mods (e.g. `mods\ReplayEditor.dll`), with zero VISE dependency.
+#[unsafe(no_mangle)]
+pub extern "C" fn xiaohu_get_mod_api(version: u32) -> *const std::ffi::c_void {
+    xiaohu_native_pc::mod_api::get(version)
+}
+
+/// Thin Native title bridge export (mapped image base, script tick, hash-resolved natives, save hold).
+#[unsafe(no_mangle)]
+pub extern "C" fn xiaohu_get_native_title_api(version: u32) -> *const std::ffi::c_void {
+    xiaohu_native_pc::mod_api::get_native_title(version)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xiaohu_local_recording_epoch_v1() -> u64 {
+    xiaohu_native_pc::mod_api::local_recording_epoch()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xiaohu_on_present_v2(cb: xiaohu_native_pc::mod_api::PresentV2Callback) -> i32 {
+    xiaohu_native_pc::mod_api::on_present_v2_export(cb)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xiaohu_picture_pass_v1(flags: u32) -> u32 {
+    xiaohu_native_pc::mod_api::picture_pass(flags)
+}

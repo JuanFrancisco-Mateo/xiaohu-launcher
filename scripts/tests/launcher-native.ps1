@@ -1170,7 +1170,7 @@ public static class XiaohuCloudTest {
         $ErrorActionPreference = 'Continue'
         $out = @(& $shell -NoProfile -ExecutionPolicy Bypass -File "$repo\scripts\report.ps1" -NoSave -Utf8 2>&1 | ForEach-Object { "$_" }) -join "`n"
         $ErrorActionPreference = 'Stop'
-        Test-That ($out -match 'Engine:\s+Native \(beta\) is chosen' -and $out -match 'ended: no room for' -and $out -match 'AMD Radeon RX 6600') 'the report has the second engine and its log in it'
+        Test-That ($out -match 'Engine:\s+Native is chosen' -and $out -match 'ended: no room for' -and $out -match 'AMD Radeon RX 6600') 'the report has the second engine and its log in it'
         Test-That ($out -notmatch 'Secret' -and $out -notmatch 'example\.org' -and $out -notmatch "(?i)\b$([regex]::Escape($env:COMPUTERNAME))\b" -and $out -notmatch "(?i)\\Users\\$([regex]::Escape($env:USERNAME))" -and $out -notmatch [regex]::Escape($place.Data)) 'without names, folders or addresses'
         if ($All) { Write-Host $out }
     }
@@ -1342,8 +1342,8 @@ public static class XiaohuCloudTest {
     $r = Copy-Case $c; Put-Save "$in\$(& $of 'SARC0003')\v1" 'SARC0003' @('by hand')
     $p2 = @((Get-EngineSavesText $c.Place $cs 'native' 'en') -split "`n`n"); $p3 = @((Get-EngineSavesText $c.Place $cs 'classic' 'en') -split "`n`n")
     Test-That ($n0.Saves -eq 0 -and $null -eq $n0.Last -and $n1.Saves -eq 2 -and $n1.Last -eq $when) "saves are counted without the settings, the last one by its newest version ($($n0.Saves) $($n1.Saves) $($n1.Last))"
-    Test-That ($p0.Contains('Saves in Native (beta): none yet.') -and -not $p0.Contains($NativeEnglish.page_first) -and $p1.Contains("Saves in Native (beta): none yet. $($NativeEnglish.page_first)") -and $p1.Contains("Saves in Classic: 2. Last written: $($when.ToString('g')).`n$cs")) 'the page says that Native has none yet, and that it takes over those of Classic where there are some'
-    Test-That ($r.State -eq 'copied' -and $p2.Count -eq 4 -and $p2[0] -ceq 'PLAY starts Native (beta) now and loads the saves of Native (beta) alone.' -and $p2[1] -like "Saves in Native (beta): 2. *$($c.Title)\saves" -and $p2[2] -like "Saves in Classic: 3. *$cs" -and $p2[3] -ceq $NativeEnglish.page_apart -and $p3[1] -ceq $p2[2] -and $p3[2] -ceq $p2[1]) "a save put into Classic by hand is counted there alone, and the engine PLAY starts stands first ($($p2[1]) $($p2[2]))"
+    Test-That ($p0.Contains('Saves in Native: none yet.') -and -not $p0.Contains($NativeEnglish.page_first) -and $p1.Contains("Saves in Native: none yet. $($NativeEnglish.page_first)") -and $p1.Contains("Saves in Classic: 2. Last written: $($when.ToString('g')).`n$cs")) 'the page says that Native has none yet, and that it takes over those of Classic where there are some'
+    Test-That ($r.State -eq 'copied' -and $p2.Count -eq 4 -and $p2[0] -ceq 'PLAY starts Native now and loads the saves of Native alone.' -and $p2[1] -like "Saves in Native: 2. *$($c.Title)\saves" -and $p2[2] -like "Saves in Classic: 3. *$cs" -and $p2[3] -ceq $NativeEnglish.page_apart -and $p3[1] -ceq $p2[2] -and $p3[2] -ceq $p2[1]) "a save put into Classic by hand is counted there alone, and the engine PLAY starts stands first ($($p2[1]) $($p2[2]))"
     # Chosen engine's save & backup folder on the Saves page, default and moved, and what "Open Save Folder" opens.
     $cp = @{ DataDir = $c.Data; TitleDir = $c.Real; SavesDir = $cs; BackupsDir = "$($c.Real)\save-backups"; Trouble = '' }
     $epDef = Get-EngineSavePaths @{} $withExe 'native' $cp
@@ -1362,7 +1362,7 @@ public static class XiaohuCloudTest {
     [void][IO.Directory]::CreateDirectory($epMoved.SavesDir); [void][IO.Directory]::CreateDirectory($epMoved.BackupsDir)
     $otSaves = Get-EngineSaveOpenTarget $epMoved; $otBak = Get-EngineSaveOpenTarget $epMoved -Backups; $otBad = Get-EngineSaveOpenTarget $epBad
     Test-That ($otNone -eq '' -and $otData -eq $epMoved.DataDir -and $otTitle -eq $epMoved.TitleDir -and $otSaves -eq $epMoved.SavesDir -and $otBakTitle -eq $epMoved.TitleDir -and $otBak -eq $epMoved.BackupsDir -and $otBad -eq '' -and -not $otSaves.StartsWith('\\?\')) "Open Save/Backups Folder opens the chosen engine's folder with fallback and stops on trouble ($otSaves | $otBak)"
-    Test-That ((Get-NativeText 'save_folder_for' @((Get-NativeText 'native' @() 'en')) 'en') -ceq 'SAVE FOLDER (Native (beta))' -and (Get-NativeText 'save_folder_for' @((Get-NativeText 'classic' @() 'en')) 'en') -ceq 'SAVE FOLDER (Classic)' -and (Get-NativeText 'backups_folder_for' @((Get-NativeText 'native' @() 'de')) 'de') -like '*Native*') 'folder labels carry the chosen engine''s name in the player''s language'
+    Test-That ((Get-NativeText 'save_folder_for' @((Get-NativeText 'native' @() 'en')) 'en') -ceq 'SAVE FOLDER (Native)' -and (Get-NativeText 'save_folder_for' @((Get-NativeText 'classic' @() 'en')) 'en') -ceq 'SAVE FOLDER (Classic)' -and (Get-NativeText 'backups_folder_for' @((Get-NativeText 'native' @() 'de')) 'de') -like '*Native*') 'folder labels carry the chosen engine''s name in the player''s language'
     # Saves page read-only summary + open target on Unicode, long (>260), read-only, and cloud-synchronised folders.
     $uniSeg = "$([char]0x00DC)bung-$([char]0x0418)$([char]0x0433)$([char]0x0440)$([char]0x044B)-$([char]0x5B58)$([char]0x6863)"
     $uniData = Join-Path $c.Dir "$uniSeg\data-native"
@@ -1431,7 +1431,7 @@ public static class XiaohuCloudTest {
     $r4 = Copy-Case $c -Again; $b4 = Get-BothSaves $c.Place $c.Game
     $b5 = Get-BothSaves @{ Trouble = 'x' } $c.Game
     Test-That ($null -eq $b0 -and $r1.State -eq 'copied' -and -not $b1.Newer -and $b2.Newer -and $looked -and $b2.Mark -ceq "$($day.AddDays(2).ToUniversalTime().Ticks)" -and -not $b3.Newer -and $b3.Native.Saves -eq 2 -and $r4.State -eq 'copied' -and $r4.Same -and [IO.Directory]::Exists($r4.Aside) -and -not $b4.Newer -and $null -eq $b5) "Native's saves are older only where Classic's last one is newer than any of its own, and a new copy ends that ($($b1.Newer) $($b2.Newer) $($b3.Newer) $($b4.Newer) $($r4.State))"
-    Test-That ($t2 -ceq "Classic has newer saves than Native.`nSaves in Classic: 1. Last written: $($day.AddDays(2).ToString('g')).`nSaves in Native (beta): 1. Last written: $($day.AddDays(-1).ToString('g'))." -and $t3 -cnotlike "*$($NativeEnglish.saves_newer)*") "both are said with their dates ($($t2 -replace "`n", ' '))"
+    Test-That ($t2 -ceq "Classic has newer saves than Native.`nSaves in Classic: 1. Last written: $($day.AddDays(2).ToString('g')).`nSaves in Native: 1. Last written: $($day.AddDays(-1).ToString('g'))." -and $t3 -cnotlike "*$($NativeEnglish.saves_newer)*") "both are said with their dates ($($t2 -replace "`n", ' '))"
 
     # ---- Native settings read / selective reset / undo (guarded by Assert-NativeWrite) ----
     $nc = New-Case 'mode-reset'
@@ -1483,6 +1483,9 @@ public static class XiaohuCloudTest {
     $fullSaid = @(foreach ($p in @(3840, 2160, 16303), @(3840, 2160, 24142), @(3440, 1440, 12282), @(3440, 1440, 16303), @(2560, 1440, 8188), @(2560, 1440, 12282), @(1920, 1080, 8188), @(3840, 2160, 0)) {
             $t = Get-NativeFullSaid (Get-NativeFullSize $p[0] $p[1]) $p[2]; "$([int]($t -like '*under 30 to 40 frames*'))$([int]($t -like '*GB of memory*'))" }) -join ' '
     Test-That ($fullSaid -ceq '11 10 01 00 01 00 00 10') "full resolution: 4K and a small memory are warned of, nothing else ($fullSaid)"
+    $wide12 = @(foreach ($p in @(3440, 1440, 12227), @(3840, 1600, 12227), @(3440, 1440, 16303), @(2560, 1440, 12227), @(3840, 2160, 12227), @(3440, 1440, 0)) {
+            [int]((Get-NativeFullSaid (Get-NativeFullSize $p[0] $p[1]) $p[2]) -like '*near 30 frames a second*DLSS Quality or Balanced*') }) -join ''
+    Test-That ($wide12 -ceq '110000') "full resolution: ~5M pixels on 12 GB warns about fps and points to DLSS Quality or Balanced ($wide12)"
     Test-That ($null -eq (Get-BetterPictureOffer '3' @{ CanUpgrade = $true; Mode = '1'; NativeSize = '' } 'native' $false @{ $NativeFullKey = '1' } $null $null)) 'full resolution: no better picture is offered beside it'
     # It is told to Native over what the player chose by name, and no file is needed for it.
     $fullPsi = New-NativeStart $exe (Get-NativeArguments 'run' 'D:\My Game\game_scarlett_master.exe') (Get-NativePlace @{} $repo) 'D:\My Game' (Get-NativeFullRows (Get-NativeFullSize 2560 1440) '1') $repo @{ XIAOHU_NATIVE_RESOLUTION = '1920x1080'; XIAOHU_NATIVE_FRAME_GENERATION = '4x' }
@@ -1490,7 +1493,7 @@ public static class XiaohuCloudTest {
     # Every sentence of it has its words in every language.
     $fullText = ([IO.File]::ReadAllText((Join-Path $tree 'locales\en.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
     $fullForms = @($fullText.PSObject.Properties | Where-Object { $_.Name -like 'launcher.ui.full_res*' } | ForEach-Object { '\A' + ([regex]::Escape($_.Value) -replace '\\\{\d\}', '\d+') + '\z' })
-    $fullLost = @(foreach ($p in @(3840, 2160, 16303), @(5120, 1440, 16303), @(3072, 1920, 8188), @(0, 0, 0)) {
+    $fullLost = @(foreach ($p in @(3840, 2160, 16303), @(5120, 1440, 16303), @(3440, 1440, 12227), @(3072, 1920, 8188), @(0, 0, 0)) {
             foreach ($t in ((Get-NativeFullSaid (Get-NativeFullSize $p[0] $p[1]) $p[2]) -csplit '(?<=[.!?)]) (?=[A-Z])')) { if (-not @($fullForms | Where-Object { $t -cmatch $_ }).Count) { $t } } })
     Test-That (-not $fullLost.Count) "full resolution: every sentence has a key ($($fullLost -join ' / '))"
 
@@ -1609,6 +1612,52 @@ public static class XiaohuCloudTest {
     [IO.File]::Delete((Join-Path $fsDir 'menu_style.ini'))
     Put (Join-Path $fsDir 'settings.ini') "[picture]`n"
     Test-That ((-not (Test-NativeFirstStart $fsPlace)) -and (Get-NativeClassicRrFgNotice 'native' $fsPlace $rrMenu @{} @{} $false 'en') -ceq '') 'first start: existing settings.ini marks a returning Native player'
+
+    # ---- Deprecating Classic: Settings row, migration, Radeon/Intel, retired notice, lost card twice ----
+    $rtx = 'NVIDIA GeForce RTX 4070'
+    $rad7 = 'AMD Radeon RX 7800 XT'
+    $rad9 = 'AMD Radeon RX 9070 XT'
+    $intel = 'Intel(R) Arc(TM) B580 Graphics'
+    $closedIntel = @{ Key = 'pc_no_nvidia'; With = @($intel, (Get-NativeRadeonFamilies)) }
+    # New player (RTX): row off by default, Native starts, no retired notice.
+    Test-That ((-not (Test-ShowClassicEngine @{} @{} $rtx $null $true)) -and (Get-EngineToStart @{} $repo (Get-EngineByItself $rtx)) -eq 'native' -and (-not (Test-ClassicRetiredNotice 'native' $true $null @{} @{}))) 'new player on RTX: show_classic off, Native starts, no retired notice'
+    # Native player (XIAOHU_ENGINE=native): row off by default before and after update.
+    Test-That ((-not (Test-ShowClassicEngine @{} @{ XIAOHU_ENGINE = 'native' } $rtx $null $true)) -and (-not (Test-ShowClassicEngine @{} @{ XIAOHU_ENGINE = 'native' } $rad7 $null $true))) 'player with Native chosen: show_classic off on RTX and Radeon'
+    # Existing Classic player (XIAOHU_ENGINE=classic or pre-4.1.3 native_offer=no): row ON by itself, choice stays Classic, retired notice shown once.
+    foreach ($c in @(
+            @('XIAOHU_ENGINE=classic', @{ XIAOHU_ENGINE = 'classic' }, @{}),
+            @('pre-4.1.3 native_offer=no', @{}, @{ native_offer = 'no' }))) {
+        $showOn = Test-ShowClassicEngine $c[2] $c[1] $rtx $null $true
+        $eng = Get-EngineToStart $c[1] $repo (Get-EngineByItself $rtx $null ("$($c[2]['native_offer'])" -eq 'no'))
+        $retOnce = Test-ClassicRetiredNotice $eng $true $null $c[1] $c[2]
+        $iniAfter = $c[2].Clone(); $iniAfter[$ClassicRetiredToldKey] = '1'
+        $retAgain = Test-ClassicRetiredNotice $eng $true $null $c[1] $iniAfter
+        Test-That ($showOn -and $eng -eq 'classic' -and $retOnce -and -not $retAgain) "existing Classic player ($($c[0])): row on, stays Classic, retired notice once ($showOn/$eng/$retOnce/$retAgain)"
+    }
+    # Radeon player: careful default ($NativeFirstOnRadeon=$false) keeps row on & Classic; one-line flip ($true) gives row off & Native with rays+FG off.
+    $radCareful = (Test-ShowClassicEngine @{} @{} $rad7 $null $true) -and (Test-ShowClassicEngine @{} @{} $rad9 $null $true) -and (Get-EngineByItself $rad7) -eq 'classic' -and (-not (Test-ClassicRetiredNotice 'classic' $true $null @{} @{}))
+    $NativeFirstOnRadeon = $true
+    $radNative = (-not (Test-ShowClassicEngine @{} @{} $rad7 $null $true)) -and (-not (Test-ShowClassicEngine @{} @{} $rad9 $null $true)) -and (Get-EngineByItself $rad7) -eq 'native' -and (Test-ShowClassicEngine @{} @{ XIAOHU_ENGINE = 'classic' } $rad9 $null $true)
+    $radLine = Get-NativePlayLine '3' 'medium' 16368 32768 '' '' '' $true
+    $NativeFirstOnRadeon = $false
+    Test-That ($radCareful -and $radNative -and $radLine -like '*ray_tracing=off*' -and $radLine -like '*frame_generation=off*') "Radeon: careful default keeps row on + Classic without nag; one-line flip gives Native with rays+FG off ($radCareful/$radNative)"
+    # Intel player: Native closed -> row stays on even if show_classic=off in launcher.ini, and no retired notice.
+    Test-That ((Test-ShowClassicEngine @{} @{} $intel $closedIntel $true) -and (Test-ShowClassicEngine @{ $ClassicShowKey = 'off' } @{} $intel $closedIntel $true) -and (-not (Test-ClassicRetiredNotice 'classic' $true $closedIntel @{ XIAOHU_ENGINE = 'classic' } @{}))) 'Intel card (Native closed): row stays on even with show_classic=off and no retired notice'
+    # Explicit Settings toggle on/off overrides default on supported cards.
+    Test-That ((Test-ShowClassicEngine @{ $ClassicShowKey = 'on' } @{ XIAOHU_ENGINE = 'native' } $rtx $null $true) -and (-not (Test-ShowClassicEngine @{ $ClassicShowKey = 'off' } @{ XIAOHU_ENGINE = 'classic' } $rtx $null $true)) -and (-not (Test-ShowClassicEngine @{ $ClassicShowKey = 'off' } @{} $rad9 $null $true))) 'explicit show_classic on/off overrides default on RTX and open Radeon'
+    # Row note without naming Classic when HideClassic is set.
+    $rnTable = @{ console_pace = @{ How = 'classic'; Places = ''; Values = '' } }
+    $rnShown = Get-NativeRowNote $rnTable 'console_pace' '' '' 'en'
+    $rnHidden = Get-NativeRowNote $rnTable 'console_pace' '' '' 'en' -HideClassic
+    Test-That ($rnShown.Dim -and $rnShown.Why -like '*Classic*' -and $rnHidden.Dim -and $rnHidden.Why -ceq $NativeEnglish.row_not_used -and $rnHidden.Why -notlike '*Classic*') "Get-NativeRowNote hides Classic mention with -HideClassic ($($rnHidden.Why))"
+    # Prior Classic state detection for new-player save prompt.
+    $pcEmpty = @{ Trouble = ''; Home = "$root\pc-empty"; ClassicData = "$root\pc-empty\data"; ClassicIni = "$root\pc-empty\data\7952987A\settings.ini" }
+    $pcUsed = @{ Trouble = ''; Home = "$root\pc-used"; ClassicData = "$root\pc-used\data"; ClassicIni = "$root\pc-used\data\7952987A\settings.ini" }
+    Put "$root\pc-used\data\7952987A\settings.ini" "[picture]`n"
+    Test-That ((-not (Test-HasPriorClassicState $pcEmpty)) -and (Test-HasPriorClassicState $pcUsed)) 'Test-HasPriorClassicState distinguishes a brand-new player from a prior Classic player'
+    # Consecutive lost-card counter parsing.
+    $ls0 = Get-NativeCardLostState @{}; $ls1 = Get-NativeCardLostState @{ $NativeCardLostCountKey = '2 123456789' }
+    Test-That ($ls0.Count -eq 0 -and $ls0.Stamp -eq '' -and $ls1.Count -eq 2 -and $ls1.Stamp -ceq '123456789') 'Get-NativeCardLostState parses count and timestamp'
 
     # ---- Words ----
     $used = @([regex]::Matches($text + [IO.File]::ReadAllText((Join-Path $scripts 'launcher-gui.ps1')), "Get-NativeText '([a-z_]+)'") | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)

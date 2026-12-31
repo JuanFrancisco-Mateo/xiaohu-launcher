@@ -1,0 +1,36 @@
+# Daytime glass & shop-window reflection flicker / empty t0.56 test drive (16 neighboring shots).
+# Use with save: E:\vt\bench-v3\saves\parking
+# Run with rays on (XIAOHU_NATIVE_RAY_TRACING=hardware), comparing:
+#   before: XIAOHU_NATIVE_KEEP_REFLECTION_DEPTH=0
+#   after:  XIAOHU_NATIVE_KEEP_REFLECTION_DEPTH=1
+# Also check the log for "PC renderer: reflection depth t0.56:" over the ~600+ frames of the run.
+# Score the 16 PNGs with:
+#   py -3 tools/frame-compare/flicker_score.py <shots-dir> --mask 0,0,180,60
+empty on
+weather am_sunny
+clock 12:00
+player hide
+go street -778.9 -192.2 2.5 90
+clock 12:00
+ready 40
+wait 10
+freeze on
+wait 3
+shot day-glass-01
+shot day-glass-02
+shot day-glass-03
+shot day-glass-04
+shot day-glass-05
+shot day-glass-06
+shot day-glass-07
+shot day-glass-08
+shot day-glass-09
+shot day-glass-10
+shot day-glass-11
+shot day-glass-12
+shot day-glass-13
+shot day-glass-14
+shot day-glass-15
+shot day-glass-16
+wait 10
+freeze off

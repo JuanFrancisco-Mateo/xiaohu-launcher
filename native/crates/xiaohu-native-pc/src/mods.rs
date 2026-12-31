@@ -714,6 +714,10 @@ fn begin(program: &Path, data: &Path, game: &Path, base: usize, image: &ImageInf
         let vise_dir = vise.on.then(|| vise::folder().ok()).flatten();
         pack::cleanup_unfinished_once(plain_dir.as_deref(), vise_dir.as_deref());
     }
+    // (What a mod asks of us: only where plain mods may come in. The title's code stays as it is for everybody else.)
+    if plain.on {
+        crate::mod_api::install(base, image);
+    }
     // (Behind that: what is left of a broken install is no texture of a mod's.)
     textures(program, game, plain.on, vise.on);
     // (Also where it is off: it says so where somebody has asked for it and something else forbids it.)

@@ -318,10 +318,33 @@ fn less_of_what_is_drawn_over(opts: &mut [Opt]) {
 
 /// `XIAOHU_NATIVE_LAMPS_NOT_BY_CLASSIC=0` reverts to inheriting Classic's raised `rt_local_shadows` (ON by default: Native cannot show per-lamp ray structures yet).
 const LAMPS_NOT_BY_CLASSIC: &str = "XIAOHU_NATIVE_LAMPS_NOT_BY_CLASSIC";
+/// `XIAOHU_NATIVE_RADEON_LAMPS_CAP=1` (off by default): cap `rt_local_shadows` to `low` on Radeon cards even when chosen in Native,
+/// avoiding multi-wave local-lamp shadow compute hangs on RDNA 2/3.
+const RADEON_LAMPS_CAP: &str = "XIAOHU_NATIVE_RADEON_LAMPS_CAP";
 const LAMPS: &str = "rt_local_shadows";
 
 fn lamps_not_by_classic_of(raw: Option<&str>) -> bool {
     !matches!(raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+fn radeon_lamps_cap_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn radeon_lamps_cap(opts: &mut [Opt], radeon: bool, cap: bool) -> bool {
+    if !radeon || !cap || opts.iter().find(|o| o.def.key == RAYS).and_then(Opt::value) == Some(0.0) {
+        return false;
+    }
+    let Some(o) = opts.iter_mut().find(|o| o.def.key == LAMPS) else { return false };
+    let Some(low_idx) = choice(o.def, "low").flatten() else { return false };
+    let low = o.def.choices[low_idx].value;
+    let Some(raised) = o.value().filter(|&v| v > low) else { return false };
+    tracing::info!("settings: {LAMPS} = {} capped to low on Radeon ({RADEON_LAMPS_CAP}=1)", o.text(raised));
+    o.env = None;
+    o.pick = Some(low_idx);
+    o.classic = Some(low);
+    o.by_mode = true;
+    true
 }
 
 /// Above `low` the engine builds a structure for rays for each of up to 32 lamps in every frame, and its programs take them out of the heap of views by
@@ -378,6 +401,23 @@ fn sun_rays_by_classic(opts: &mut [Opt], not_by_classic: bool) -> bool {
     o.classic = None;
     tracing::info!("settings: {SUN_RAYS} = {said} stands in Classic's file, where the launcher writes too; here it is the engine's own until it is chosen in the game's F1 ({SUN_RAYS_NOT_BY_CLASSIC}=0: that file's)");
     true
+}
+
+/// Whether ray tracing is active and `rt_directional_shadows` is above Low (opaque near/mid sun shadows are ray-traced).
+pub(crate) fn rt_sun_rays_active() -> bool {
+    if !crate::render::finds_with_rays() {
+        return false;
+    }
+    state()
+        .as_ref()
+        .and_then(|s| s.opts.iter().find(|o| o.def.key == SUN_RAYS))
+        .and_then(Opt::value)
+        .is_some_and(|v| v > 0.0)
+}
+
+/// When Crisp shadows is on, holds `shadow_soft_shadows` at `low` (0.0) unless the player chose a value or `= own`.
+fn crisp_soft_shadows(key: &str, chosen: Option<f64>, alone: bool, own: f64, crisp_on: bool) -> Option<f64> {
+    (crisp_on && key == "shadow_soft_shadows" && chosen.is_none() && !alone && own > 0.0).then_some(0.0)
 }
 
 /// Whether the launcher says that [`SUN_RAYS`] was chosen while Native was selected ([`CHOSEN_FOR_NATIVE`]): then it counts, though it stands in Classic's
@@ -677,6 +717,8 @@ pub fn load(path: PathBuf) {
     if !crate::render::views::shows_lamp_structures() {
         lamps_nobody_shows(&mut opts, lamps_not_by_classic_of(std::env::var(LAMPS_NOT_BY_CLASSIC).ok().as_deref()));
     }
+    let radeon = is_for_a_radeon(&opts);
+    radeon_lamps_cap(&mut opts, radeon, radeon_lamps_cap_from(std::env::var(RADEON_LAMPS_CAP).ok().as_deref()));
     if !sun_rays_chosen_for_native(std::env::var(CHOSEN_FOR_NATIVE).ok().as_deref()) {
         sun_rays_by_classic(&mut opts, xiaohu_native_core::switch::on(SUN_RAYS_NOT_BY_CLASSIC));
     }
@@ -1015,7 +1057,13 @@ fn tell(o: &Opt) {
         Target::FrameWarp => crate::render::warp::ask(value == Some(1.0)),
         Target::FrameWarpReach => crate::render::warp::ask_reach(value),
         Target::NvapiCvv => crate::render::cvv::ask(value == Some(1.0)),
-        Target::ScreenEffect(effect) => engine::effects::keep(effect, value.or_else(|| o.unblurred()) != Some(0.0)),
+        Target::ScreenEffect(effect) => {
+            let effective = value.or_else(|| o.unblurred());
+            if effect == ScreenEffect::DepthOfField {
+                engine::effects::focus_in_cutscenes_only(effective == Some(2.0));
+            }
+            engine::effects::keep(effect, effective != Some(0.0));
+        }
         Target::Darkening => engine::effects::darken(value.map(|v| v as f32)),
         Target::Light(of) => crate::render::light::set(of, value),
         Target::MipBias => crate::render::samplers::set_bias(value),
@@ -1171,6 +1219,7 @@ pub(crate) fn shown() -> Vec<Shown> {
         _ => o.of_classic().map(|v| o.text(v)),
     };
     let opt_on = optimised::enabled();
+    let crisp_on = engine::crisp_shadows::enabled();
     let opt_scale = opt_on && guard.as_ref().is_some_and(|s| draw_scale(&s.opts, true).is_some_and(|(_, from_opt)| from_opt));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
         def: o.def,
@@ -1190,7 +1239,10 @@ pub(crate) fn shown() -> Vec<Shown> {
             "car_detail_distance" if opt_on && !o.alone => o.text(optimised::car_detail_with(true).unwrap_or(1.0)),
             _ => o
                 .own
-                .and_then(|own| optimised::held_with(o.def.key, None, o.alone, own, opt_on))
+                .and_then(|own| {
+                    optimised::held_with(o.def.key, None, o.alone, own, opt_on)
+                        .or_else(|| crisp_soft_shadows(o.def.key, None, o.alone, own, crisp_on))
+                })
                 .map(|v| o.text(v))
                 .or_else(|| o.def.target.layer_default().map(str::to_owned))
                 .or_else(|| o.own.map(|v| o.text(v)))
@@ -1495,6 +1547,13 @@ fn start_rows_wait() -> bool {
 /// # Safety
 /// As for [`applying`].
 unsafe fn applying_with(s: &mut State, block: Block, opt_on: bool) -> Option<String> {
+    // SAFETY: by contract.
+    unsafe { applying_with_crisp(s, block, opt_on, engine::crisp_shadows::enabled()) }
+}
+
+/// # Safety
+/// As for [`applying`].
+unsafe fn applying_with_crisp(s: &mut State, block: Block, opt_on: bool, crisp_on: bool) -> Option<String> {
     let first = s.output.is_none();
     if first {
         by_screen::begin(&s.opts);
@@ -1529,6 +1588,7 @@ unsafe fn applying_with(s: &mut State, block: Block, opt_on: bool) -> Option<Str
                         at_distance(o.def.key, own, scale)
                     })
                     .or_else(|| optimised::held_with(o.def.key, o.value(), o.alone, own, opt_on))
+                    .or_else(|| crisp_soft_shadows(o.def.key, o.value(), o.alone, own, crisp_on))
             };
             let now = match o.def.when {
                 When::Start(_) if first => {
@@ -1578,6 +1638,13 @@ unsafe fn otherwise(s: &State, block: Block) -> String {
 /// # Safety
 /// As for [`otherwise`].
 unsafe fn otherwise_with(s: &State, block: Block, opt_on: bool) -> String {
+    // SAFETY: by contract.
+    unsafe { otherwise_with_crisp(s, block, opt_on, engine::crisp_shadows::enabled()) }
+}
+
+/// # Safety
+/// As for [`otherwise`].
+unsafe fn otherwise_with_crisp(s: &State, block: Block, opt_on: bool, crisp_on: bool) -> String {
     let upscaled = upscaled(&s.opts);
     let external = crate::render::upscaler::external_wished().unwrap_or(upscaled);
     let scale = draw_scale(&s.opts, opt_on);
@@ -1601,6 +1668,7 @@ unsafe fn otherwise_with(s: &State, block: Block, opt_on: bool) -> String {
                     at_distance(o.def.key, own, scale)
                 })
                 .or_else(|| optimised::held_with(o.def.key, o.value(), o.alone, own, opt_on))
+                .or_else(|| crisp_soft_shadows(o.def.key, o.value(), o.alone, own, crisp_on))
                 .unwrap_or(own)
         };
         if (is - meant).abs() > 1e-3 {
@@ -1848,6 +1916,7 @@ unsafe fn changing_with(s: &mut State, block: Block, opt_on: bool) -> String {
                     at_distance(key, own, scale)
                 })
                 .or_else(|| optimised::held_with(key, o.value(), o.alone, own, opt_on))
+                .or_else(|| crisp_soft_shadows(key, o.value(), o.alone, own, engine::crisp_shadows::enabled()))
                 .unwrap_or(own)
         };
         // SAFETY: by contract.
@@ -2674,6 +2743,27 @@ mod tests {
     }
 
     #[test]
+    fn radeon_lamps_cap_defaults_off_and_caps_even_native_choice_on_radeon() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!radeon_lamps_cap_from(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some(" ON "), Some("true"), Some("yes")] {
+            assert!(radeon_lamps_cap_from(on), "{on:?}");
+        }
+        let run = |file: &str, radeon: bool, cap: bool| {
+            let mut all = opts(file);
+            (opt(&mut all, RAYS).classic, opt(&mut all, RAYS).by_mode) = (None, false);
+            let capped = radeon_lamps_cap(&mut all, radeon, cap);
+            (opt(&mut all, LAMPS).value(), capped)
+        };
+        assert_eq!(run("rt_local_shadows = high\n", true, false), (Some(2.0), false));
+        assert_eq!(run("rt_local_shadows = high\n", false, true), (Some(2.0), false));
+        assert_eq!(run("rt_local_shadows = high\n", true, true), (Some(0.0), true));
+        assert_eq!(run("rt_local_shadows = low\n", true, true), (Some(0.0), false));
+        assert_eq!(run("ray_tracing = off\nrt_local_shadows = high\n", true, true), (Some(2.0), false));
+    }
+
+    #[test]
     fn the_suns_rays_out_of_classic_are_the_engines_own_only_where_that_is_asked_for() {
         // The file, what Classic has and whether its mode says so, the switch: what counts then, and whether something was taken back.
         let of = |file: &str, classic: Option<f64>, by_mode: bool, not_by_classic: bool| {
@@ -3081,6 +3171,62 @@ mod tests {
     }
 
     #[test]
+    fn crisp_shadows_sets_soft_shadows_low_without_overriding_player_choice() {
+        let mut raw = [0u8; 0x800];
+        let block = Block(raw.as_mut_ptr());
+        let get = |block: Block, key: &str| {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            // SAFETY: within `raw`.
+            unsafe { block.has(def.target) }
+        };
+        let seed = |block: Block| {
+            let def = SETTINGS.iter().find(|s| s.key == "shadow_soft_shadows").unwrap();
+            // SAFETY: within `raw`; High = 2.0.
+            unsafe { block.takes(def.target, 2.0) };
+        };
+
+        // Off: shadow_soft_shadows stays at High (2.0).
+        seed(block);
+        let mut s_off = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new(), applied_lod: None };
+        // SAFETY: as above.
+        unsafe {
+            applying_with_crisp(&mut s_off, block, false, false);
+            assert_eq!(get(block, "shadow_soft_shadows"), Some(2.0));
+            assert_eq!(otherwise_with_crisp(&s_off, block, false, false), "");
+        }
+
+        // On with no player choice: sets shadow_soft_shadows to Low (0.0).
+        seed(block);
+        let mut s_on = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new(), applied_lod: None };
+        // SAFETY: as above.
+        unsafe {
+            applying_with_crisp(&mut s_on, block, false, true);
+            assert_eq!(get(block, "shadow_soft_shadows"), Some(0.0));
+            assert_eq!(otherwise_with_crisp(&s_on, block, false, true), "");
+        }
+
+        // On with explicit player choice (medium = 1.0): player choice wins.
+        seed(block);
+        let mut s_manual = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("shadow_soft_shadows = medium\n"), output: None, changed: Vec::new(), applied_lod: None };
+        // SAFETY: as above.
+        unsafe {
+            applying_with_crisp(&mut s_manual, block, false, true);
+            assert_eq!(get(block, "shadow_soft_shadows"), Some(1.0));
+            assert_eq!(otherwise_with_crisp(&s_manual, block, false, true), "");
+        }
+
+        // On with explicit `= own`: title's High (2.0) stays.
+        seed(block);
+        let mut s_own = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("shadow_soft_shadows = own\n"), output: None, changed: Vec::new(), applied_lod: None };
+        // SAFETY: as above.
+        unsafe {
+            applying_with_crisp(&mut s_own, block, false, true);
+            assert_eq!(get(block, "shadow_soft_shadows"), Some(2.0));
+            assert_eq!(otherwise_with_crisp(&s_own, block, false, true), "");
+        }
+    }
+
+    #[test]
     fn first_start_ignores_old_classic_rr_fg_but_respects_launcher_native_choices_and_prior_saves() {
         let mut all = opts("");
         (opt(&mut all, "ray_reconstruction").classic, opt(&mut all, "ray_reconstruction").by_mode) = (Some(1.0), false);
@@ -3176,5 +3322,17 @@ mod tests {
         std::fs::write(&path, file::default_text()).unwrap();
         assert!(!is_first_native_start(&path), "existing settings.ini marks a returning player");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn depth_of_field_reads_its_three_values() {
+        let def = SETTINGS.iter().find(|s| s.key == "depth_of_field").unwrap();
+        assert_eq!(meant(def, "off"), Some(0.0));
+        assert_eq!(meant(def, "0"), Some(0.0));
+        assert_eq!(meant(def, "cutscenes"), Some(2.0));
+        assert_eq!(meant(def, "2"), Some(2.0));
+        assert_eq!(meant(def, "on"), Some(1.0));
+        assert_eq!(meant(def, "1"), Some(1.0));
+        assert_eq!(meant(def, "bogus"), None);
     }
 }

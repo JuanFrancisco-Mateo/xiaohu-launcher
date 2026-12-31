@@ -76,6 +76,30 @@ const HEAP: u64 = 1 << 20;
 const HEAP_ELSEWHERE: u64 = 4 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
+/// Shorter empty-heap retention under `XIAOHU_NATIVE_SPACE_TIGHT_HEAPS=1`.
+const KEPT_TIGHT: u64 = 60;
+/// Smaller pre-allocated granule reserve under `XIAOHU_NATIVE_SPACE_TIGHT_HEAPS=1` (16 MiB).
+const LOW_TIGHT: usize = (16 << 20) / GRANULE as usize;
+const SPARE_TIGHT: u64 = 16 << 20;
+const SPARE_LEAST_TIGHT: u64 = 4 << 20;
+
+/// `XIAOHU_NATIVE_SPACE_TIGHT_HEAPS=1` (off by default): packs buffer granules into the fullest partially-used
+/// heap, trims empty-heap retention to 60 frames, lowers pre-allocated headroom to 16 MiB, and keeps at most 4 MiB
+/// of empty heaps once partial-heap holes already supply 16 MiB of free granules.
+fn tight_heaps() -> bool {
+    #[cfg(test)]
+    if tests::TIGHT_HEAPS_ON.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_SPACE_TIGHT_HEAPS");
+        if on {
+            tracing::info!("PC renderer: tight buffer heaps on (fullest-first packing, 60-frame empty retention, 16 MiB headroom; XIAOHU_NATIVE_SPACE_TIGHT_HEAPS=1)");
+        }
+        on
+    })
+}
 /// Pacing interval between freeing empty GPU heaps (`XIAOHU_NATIVE_SPACE_PACED_FREE=1`, off by default):
 /// Windows takes ~0.25 ms/MiB to release heaps and blocks card-memory operations meanwhile; freeing one at a time
 /// with a short pause avoids long hitches after fast driving when dozens of heaps empty at once.
@@ -290,6 +314,9 @@ fn reserve(larger: bool) -> (usize, u64) {
 }
 
 fn low() -> usize {
+    if tight_heaps() {
+        return LOW_TIGHT;
+    }
     reserve(LARGER.load(Relaxed)).0
 }
 
@@ -305,6 +332,11 @@ const SPARE_LEAST: u64 = 8 << 20;
 /// empty heaps beside 50 to 500 MiB of such holes. (No less than [`SPARE`] stays free in all, which is more than [`LOW`], so none is made again for it.)
 fn excess_beside(empty: usize, each: u64, holes: u64) -> usize {
     empty.saturating_sub(SPARE.saturating_sub(holes).max(SPARE_LEAST).div_ceil(each) as usize)
+}
+
+/// Tighter variant of [`excess_beside`] used under `XIAOHU_NATIVE_SPACE_TIGHT_HEAPS=1`.
+fn excess_tight(empty: usize, each: u64, holes: u64) -> usize {
+    empty.saturating_sub(SPARE_TIGHT.saturating_sub(holes).max(SPARE_LEAST_TIGHT).div_ceil(each) as usize)
 }
 
 /// `XIAOHU_NATIVE_FIXED_ROOM_SMALL=1` (off by itself until a run has shown it): what is set aside once for good on the card is as large as was ever used of
@@ -687,6 +719,8 @@ pub(crate) struct Counts {
     pub(crate) second_back: AtomicU64,
     /// The longest that taking them back held up the end of a frame (microseconds).
     pub(crate) second_longest: AtomicU64,
+    /// Bytes of empty heaps returned sooner under `XIAOHU_NATIVE_SPACE_TIGHT_HEAPS=1`.
+    pub(crate) tight_saved: AtomicU64,
     /// Granules seen from a window that begins earlier.
     pub(crate) earlier: AtomicU64,
 }
@@ -831,6 +865,11 @@ impl Backing {
             }
         }
         self.free.pop_first()
+    }
+
+    /// Takes `count` contiguous tiles within a single heap (best-fit smallest run >= `count`, tie-breaking by lowest `(heap, tile)`).
+    fn take_contiguous(&mut self, count: usize) -> Option<(u32, u32)> {
+        take_contiguous_from(&mut self.free, count)
     }
 
     /// One holder less in `frame`.
@@ -1089,6 +1128,37 @@ impl Space {
     /// How many bytes from an address on lie in the buffer [`Self::place`] says.
     pub(crate) fn room(&self, address: u64) -> u64 {
         self.shown(address).map_or(2 * STEP - address % STEP, |s| s.to - address)
+    }
+
+    /// How many contiguous bytes from `address` on (at most `limit`) have memory behind them in the single buffer
+    /// [`Self::place`] returns for `address`, without crossing into unmapped window tiles or past a shown block.
+    pub(crate) fn backed_len(&self, address: u64, limit: u64) -> u64 {
+        if !Self::holds(address, 1) || limit == 0 {
+            return 0;
+        }
+        let limit = limit.min(SPAN - address);
+        if let Some(s) = self.shown(address) {
+            return s.to.saturating_sub(address).min(limit);
+        }
+        if self.window_at(address).is_none() {
+            return 0;
+        }
+        let limit = limit.min(2 * STEP - address % STEP);
+        let own = address / STEP;
+        let first = address / GRANULE;
+        let last = (address + limit - 1) / GRANULE;
+        for g in first..=last {
+            let over = g * GRANULE / STEP != own;
+            if self.granule(g) == 0 || (over && !self.also_before(g)) {
+                return (g * GRANULE).saturating_sub(address);
+            }
+        }
+        limit
+    }
+
+    /// Whether `address` currently maps through a window's card memory rather than a shown block of the title's own memory.
+    pub(crate) fn is_window_backed(&self, address: u64) -> bool {
+        Self::holds(address, 1) && self.shown(address).is_none() && self.granule(address / GRANULE) != 0
     }
 
     /// How many of `len` bytes from an address on have the same kind of memory, and lie in that buffer.
@@ -1904,11 +1974,12 @@ impl Space {
         let (mut going, mut spared) = (Vec::new(), Vec::new());
         // (Counted once: there are thousands of heaps, and hundreds can run empty in one frame.)
         let mut empty = None;
-        // (On a Radeon that keeps them they go only when somebody needs them, as before.)
+        let tight = tight_heaps() && !keeps_heaps();
         let small = small_rooms() && !keeps_heaps();
+        let kept_frames = if tight { KEPT_TIGHT } else { KEPT };
         let mut holes = 0;
         while let Some(&(since, n, at)) = b.empty.front()
-            && (since + KEPT <= now || most != 0 && card::is_done_with(at))
+            && (since + kept_frames <= now || most != 0 && card::is_done_with(at))
         {
             b.empty.pop_front();
             // (Used again since: if it ran empty again, that is written down behind this one.)
@@ -1920,10 +1991,22 @@ impl Space {
                 holes = (b.free.len() as u64 * GRANULE).saturating_sub(empty as u64 * self.dealt);
                 empty
             });
-            let excess = if small { excess_beside(*empty, self.dealt, holes) } else { excess_heaps(*empty, self.dealt) };
+            let excess = if tight {
+                excess_tight(*empty, self.dealt, holes)
+            } else if small {
+                excess_beside(*empty, self.dealt, holes)
+            } else {
+                excess_heaps(*empty, self.dealt)
+            };
             if excess == 0 || going.len() >= most {
                 spared.push((now, n, Instant::now()));
                 continue;
+            }
+            if tight {
+                let baseline = if small { excess_beside(*empty, self.dealt, holes) } else { excess_heaps(*empty, self.dealt) };
+                if baseline == 0 || since + KEPT > now {
+                    self.counts.tight_saved.fetch_add(self.dealt, Relaxed);
+                }
             }
             *empty -= 1;
             going.extend(self.nothing_leads_to(b, n));
@@ -1992,6 +2075,31 @@ impl Space {
         let without = |g: u64| (instead || self.shown_at(g) == 0) && self.granule(g) == 0;
         let tiles = Self::touched(address, len).filter(|&(g, _)| without(g) && !b.places.contains_key(&g)).count();
         self.tiles_for(b, tiles)?;
+        if crate::engine::parts::contiguous_tiles_on() && tiles >= 2 {
+            let heap_tiles = (self.dealt / GRANULE) as usize;
+            let needed: Vec<u64> = Self::touched(address, len).filter_map(|(g, _)| (without(g) && !b.places.contains_key(&g)).then_some(g)).collect();
+            for run in needed.chunk_by(|a, b| a + 1 == *b) {
+                for chunk in run.chunks(heap_tiles) {
+                    if chunk.len() < 2 {
+                        continue;
+                    }
+                    let got = b.take_contiguous(chunk.len()).or_else(|| {
+                        let hurry = std::time::Instant::now();
+                        let heap = self.heap_to_deal().ok()?;
+                        self.deal(b, heap);
+                        self.counts.at_once.fetch_add(1, Relaxed);
+                        slow::spent(On::Heaps, hurry.elapsed());
+                        b.take_contiguous(chunk.len())
+                    });
+                    if let Some((heap, start)) = got {
+                        for (k, &g) in chunk.iter().enumerate() {
+                            b.places.insert(g, (heap, start + k as u32));
+                        }
+                        b.heaps[heap as usize].used += chunk.len() as u32;
+                    }
+                }
+            }
+        }
         let (mut fresh, mut over_seam): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
         let mut runs = Runs::default();
         for (g, over) in Self::touched(address, len) {
@@ -2002,8 +2110,8 @@ impl Space {
             if self.granule(g) == 0 {
                 // (A mapping that failed half way left a place without a window: it is used now.)
                 if !b.places.contains_key(&g) {
-                    // (With `XIAOHU_NATIVE_FULLEST_HEAP_FIRST=1`: fullest heap first so emptier heaps drain.)
-                    let tile = b.take_tile(fullest_heap_first()).ok_or("no tile")?;
+                    // (With `XIAOHU_NATIVE_FULLEST_HEAP_FIRST=1` or `XIAOHU_NATIVE_SPACE_TIGHT_HEAPS=1`: fullest heap first so emptier heaps drain.)
+                    let tile = b.take_tile(fullest_heap_first() || tight_heaps()).ok_or("no tile")?;
                     b.heaps[tile.0 as usize].used += 1;
                     b.places.insert(g, tile);
                 }
@@ -2775,10 +2883,27 @@ impl Space {
             let to = self.pointer(at).ok_or("a granule without memory")?;
             // (Memory shown in place is its own source.)
             if from != to {
-                // SAFETY: as above; what is not the same place does not overlap.
+                if crate::engine::parts::contiguous_tiles_on() {
+                    while n < len - done {
+                        let next_at = at + n;
+                        if self.unseen(next_at) {
+                            break;
+                        }
+                        let Some(next_to) = self.pointer(next_at) else { break };
+                        // SAFETY: comparing addresses only; `n` stays within `len - done`.
+                        let (expected_to, next_from) = unsafe { (to.add(n as usize), from.add(n as usize)) };
+                        if next_to != expected_to || next_to == next_from.cast_mut() {
+                            break;
+                        }
+                        n += GRANULE.min(len - done - n);
+                    }
+                }
+                // SAFETY: all `n` bytes lie contiguously in mapped memory; source and destination do not overlap.
                 unsafe { std::ptr::copy_nonoverlapping(from, to, n as usize) };
-                if let Some(p) = self.part(at / STEP) {
-                    p.written[(at % STEP / GRANULE) as usize].fetch_add(1, Release);
+                for g in at / GRANULE..=(at + n - 1) / GRANULE {
+                    if let Some(p) = self.part(g / PER) {
+                        p.written[(g % PER) as usize].fetch_add(1, Release);
+                    }
                 }
             }
             done += n;
@@ -2794,6 +2919,19 @@ impl Space {
         self.counts.heaps.load(Relaxed).saturating_sub(self.arena.get().map_or(0, |b| b.len - b.on_card) + self.counts.beside.load(Relaxed))
     }
 
+    /// Breakdown of card memory in `Space`: `(dealt_total, dealt_used, fixed_on_card, arena_ram)`.
+    pub(super) fn card_breakdown(&self) -> [u64; 4] {
+        let on_card = self.bytes_on_card();
+        let arena_ram = self.arena.get().map_or(0, |b| b.len - b.on_card);
+        let dealt_used = self.counts.backed.load(Relaxed).saturating_sub(self.counts.given_back.load(Relaxed));
+        let dealt_total = {
+            let b = self.lock();
+            b.heaps.iter().filter(|t| t.heap.is_some() && !t.shows.is_empty()).count() as u64 * self.dealt
+        };
+        let fixed_on_card = on_card.saturating_sub(dealt_total);
+        [dealt_total, dealt_used, fixed_on_card, arena_ram]
+    }
+
     /// The counters in one line.
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
@@ -2807,9 +2945,12 @@ impl Space {
             });
             (b.meant.values().filter(|m| m.named.is_some()).count(), heaps, empty_halves(&b.free, self.dealt) >> 20)
         };
+        let card_heaps = self.bytes_on_card() >> 20;
+        let arena_ram = self.arena.get().map_or(0, |b| b.len - b.on_card) >> 20;
+        let fixed_card = (self.bytes_on_card().saturating_sub(dealt)) >> 20;
         let dealt = dealt >> 20;
         format!(
-            "space: {} MiB behind addresses, {} MiB in heaps ({dealt} of them dealt out in pieces: {empty} heaps empty, {half} not half full; {} made ahead, {} \
+            "space: {} MiB behind addresses, {} MiB in heaps ({card_heaps} on card = {dealt} dealt + {fixed_card} fixed, +{arena_ram} arena RAM; {dealt} of them dealt out in pieces: {empty} heaps empty, {half} not half full; {} made ahead, {} \
              when needed at once; at most {}; {} went back; {} mappings, {} ms, {} granules over a seam), {} writes with {} MiB, {} outside; title memory shown in place: {} blocks, {} MiB, {} opened by their address, {} refused; {} granules of it got the card's instead, {} are named by addresses alone, {} buffers of the card's lay there with others",
             (c.backed.load(Relaxed) - c.given_back.load(Relaxed)) >> 20,
             mib(&c.heaps),
@@ -2843,6 +2984,14 @@ impl Space {
             + "; "
             + &self.mapper.line()
             + &if self.copies { format!(", {} of their writes from other memory; {} MiB beside the card in place of its own", c.from_elsewhere.load(Relaxed), mib(&c.beside)) } else { String::new() }
+            + &if tight_heaps() {
+                format!(
+                    "; tight buffer heaps: {empty} empty kept, {} MiB returned sooner (XIAOHU_NATIVE_SPACE_TIGHT_HEAPS=1)",
+                    c.tight_saved.load(Relaxed) >> 20
+                )
+            } else {
+                String::new()
+            }
             + &cvv::left(&self.device).map_or_else(String::new, |(all, free)| format!("; NVIDIA's driver shows the processor {} MiB of the card's memory, {} of them free", all >> 20, free >> 20))
     }
 }
@@ -4644,6 +4793,134 @@ mod tests {
         unsafe { zero_copy_heap(buf.as_mut_ptr() as usize, buf.len()) };
         assert!(buf.iter().all(|&b| b == 0));
     }
+
+    thread_local! {
+        pub(super) static TIGHT_HEAPS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn tight_heaps_is_off_by_default_and_reduces_empty_retention_and_headroom() {
+        if std::env::var_os("XIAOHU_NATIVE_SPACE_TIGHT_HEAPS").is_none() {
+            assert!(!tight_heaps());
+        }
+        assert_eq!(excess_tight(20, HEAP, 0), 4);
+        assert_eq!(excess_tight(20, HEAP, 16 << 20), 16);
+        assert_eq!(excess_tight(4, HEAP, 500 << 20), 0);
+        let prev = TIGHT_HEAPS_ON.replace(true);
+        let tight_low = low();
+        TIGHT_HEAPS_ON.set(prev);
+        assert_eq!(tight_low, LOW_TIGHT);
+    }
+
+    #[test]
+    fn take_contiguous_picks_best_fit_within_one_heap() {
+        // Heap 0: tiles 0..1 (len 2) and 4..8 (len 5); Heap 1: tiles 0..3 (len 3); Heap 2: tiles 0..15 (len 16).
+        let mut free: BTreeSet<(u32, u32)> = [(0, 0), (0, 1), (0, 4), (0, 5), (0, 6), (0, 7), (0, 8), (1, 0), (1, 1), (1, 2)]
+            .into_iter()
+            .chain((0..16).map(|t| (2, t)))
+            .collect();
+        // Request 3 tiles: picks heap 1 (exact len 3) instead of splitting heap 0 (len 5) or heap 2 (len 16).
+        assert_eq!(take_contiguous_from(&mut free, 3), Some((1, 0)));
+        assert!(!free.contains(&(1, 0)) && !free.contains(&(1, 1)) && !free.contains(&(1, 2)));
+        // Request 4 tiles: picks heap 0 (len 5) rather than fresh heap 2 (len 16), leaving (0, 8).
+        assert_eq!(take_contiguous_from(&mut free, 4), Some((0, 4)));
+        assert!(free.contains(&(0, 8)) && !free.contains(&(0, 7)));
+        // Request 3 tiles across non-contiguous heap 0 holes (0..2 and 8): cannot cross gap, takes from heap 2.
+        assert_eq!(take_contiguous_from(&mut free, 3), Some((2, 0)));
+        // Request 14 tiles: only 13 left on heap 2 -> None, leaves `free` untouched.
+        let before = free.clone();
+        assert_eq!(take_contiguous_from(&mut free, 14), None);
+        assert_eq!(free, before);
+        // Request 0 tiles -> None.
+        assert_eq!(take_contiguous_from(&mut free, 0), None);
+    }
+
+    #[test]
+    fn contiguous_tiles_keeps_multi_granule_buffer_in_one_piece_and_writes_identically() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let s = Space::new(&gpu.device).expect("space");
+        if s.copies {
+            return;
+        }
+        // Fragment the first heap by allocating 1-granule buffers and freeing every other one.
+        let base = 0x2000_0000u64;
+        for i in 0..8u64 {
+            s.back(base + i * GRANULE, GRANULE).expect("back");
+        }
+        // With CONTIGUOUS_TILES ON, a fresh 4-granule buffer lands in one contiguous piece.
+        crate::engine::parts::TEST_CONTIGUOUS_TILES.set(Some(true));
+        let addr_on = base + 16 * GRANULE;
+        let len = 4 * GRANULE;
+        s.back(addr_on, len).expect("contiguous back");
+        assert!(s.one_piece(addr_on, len).is_some(), "4-granule buffer should lie in one piece");
+        let src: Vec<u8> = (0..len as usize).map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        // SAFETY: `src` has `len` bytes.
+        unsafe { s.write(addr_on, src.as_ptr(), len) }.expect("coalesced write");
+        let stamp_on = s.stamp(addr_on, len);
+
+        // Compare bit-for-bit with CONTIGUOUS_TILES OFF.
+        crate::engine::parts::TEST_CONTIGUOUS_TILES.set(Some(false));
+        let addr_off = base + 24 * GRANULE;
+        s.back(addr_off, len).expect("plain back");
+        // SAFETY: `src` has `len` bytes.
+        unsafe { s.write(addr_off, src.as_ptr(), len) }.expect("plain write");
+        let stamp_off = s.stamp(addr_off, len);
+        crate::engine::parts::TEST_CONTIGUOUS_TILES.set(None);
+
+        let (mut got_on, mut got_off) = (vec![0u8; len as usize], vec![0u8; len as usize]);
+        // SAFETY: buffers match `len`.
+        unsafe {
+            assert!(s.read(addr_on, got_on.as_mut_ptr(), len));
+            assert!(s.read(addr_off, got_off.as_mut_ptr(), len));
+        }
+        assert_eq!(got_on, src);
+        assert_eq!(got_off, src);
+        assert_eq!(stamp_on, stamp_off, "written stamps must match bit-for-bit");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+}
+
+/// Picks the tightest-fitting contiguous run of at least `count` tiles in a single heap from `free` (sorted by `(heap, tile)`),
+/// removes those `count` tiles, and returns `(heap, first_tile)`.
+fn take_contiguous_from(free: &mut BTreeSet<(u32, u32)>, count: usize) -> Option<(u32, u32)> {
+    if count == 0 {
+        return None;
+    }
+    if count == 1 {
+        return free.pop_first();
+    }
+    let mut best: Option<(usize, u32, u32)> = None;
+    let mut run: Option<(u32, u32, usize)> = None;
+    let mut finish = |r: Option<(u32, u32, usize)>| -> bool {
+        if let Some((heap, start, len)) = r
+            && len >= count
+            && best.is_none_or(|(best_len, ..)| len < best_len)
+        {
+            best = Some((len, heap, start));
+            return len == count;
+        }
+        false
+    };
+    for &(heap, tile) in free.iter() {
+        match run {
+            Some((h, start, len)) if h == heap && start + len as u32 == tile => {
+                run = Some((h, start, len + 1));
+            }
+            other => {
+                if finish(other) {
+                    run = None;
+                    break;
+                }
+                run = Some((heap, tile, 1));
+            }
+        }
+    }
+    finish(run);
+    let (_, heap, start) = best?;
+    for k in 0..count as u32 {
+        free.remove(&(heap, start + k));
+    }
+    Some((heap, start))
 }
 
 /// Whether a newly allocated lasting copy heap is explicitly zeroed before `Cached` tracks diffs (`XIAOHU_NATIVE_SPACE_ZERO_COPY=0` reverts).

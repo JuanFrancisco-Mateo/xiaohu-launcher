@@ -61,6 +61,11 @@ const PLENTY: u64 = 12 << 30;
 const TIGHT_CARD: u64 = 9 << 30;
 /// Maximum bytes of cold unshown textures kept on a tight card budget when [`kept_tight`] is on.
 const KEPT_TIGHT: u64 = 256 << 20;
+/// Dynamic room-based cold-texture cache parameters (`XIAOHU_NATIVE_KEPT_BY_ROOM=1`, off by default).
+const KEPT_CAP_TRIM: u64 = 320 << 20;
+const KEPT_CAP_LARGE: u64 = 1536 << 20;
+const KEPT_FREE: u64 = 2560 << 20;
+const KEPT_ROOM_SMALL_CEIL: u64 = 12 << 30;
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
 /// Bytes of loaded textures that wait for a thread to lay them out. (Past it whoever brings one does it himself.)
@@ -194,6 +199,35 @@ fn apply_kept_tight(room: u64, kept: u64, most: u64, pressure: bool, careful: bo
     let capped = most.min(KEPT_TIGHT);
     let capture = !careful && commit_limit > capped && kept > capped;
     (capped, pressure || capture)
+}
+
+/// `XIAOHU_NATIVE_KEPT_BY_ROOM=1` (off by default): cap cold unshown textures dynamically by free VRAM
+/// counted without the cache itself (leaving 2.5 GiB free on > 12 GiB cards between 320 MiB and 1536 MiB,
+/// and capping <= 12 GiB cards at 320 MiB to preserve headroom before WDDM evicts).
+fn kept_by_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_KEPT_BY_ROOM");
+        if on {
+            tracing::info!("PC renderer: room-based cold-texture cache cap active (XIAOHU_NATIVE_KEPT_BY_ROOM=1)");
+        }
+        on
+    })
+}
+
+fn kept_fitting(room: u64, used: u64, kept: u64) -> u64 {
+    room.saturating_sub(used.saturating_sub(kept)).saturating_sub(KEPT_FREE).clamp(KEPT_CAP_TRIM, KEPT_CAP_LARGE)
+}
+
+fn apply_kept_by_room(room: u64, used: u64, kept: u64, most: u64) -> u64 {
+    if room == 0 {
+        return most;
+    }
+    if room <= KEPT_ROOM_SMALL_CEIL {
+        most.min(KEPT_CAP_TRIM)
+    } else {
+        most.min(kept_fitting(room, used, kept))
+    }
 }
 
 /// Allowed bytes of cold kept textures on the card given budget, heap footprint, hole slack, and unallocated FG room.
@@ -1228,6 +1262,12 @@ pub(super) fn word(address: u64) -> Option<u64> {
     copied(address, &mut bytes).then(|| u64::from_le_bytes(bytes))
 }
 
+/// Texture reads begun and loaded textures taken since the start: it stops going up once a place has streamed in. Two relaxed loads, no lock.
+/// `None` while the streaming is not answered here.
+pub(crate) fn streamed() -> Option<u64> {
+    super::handles::files().map(|f| f.counts.reads.load(Relaxed) + f.counts.loaded.load(Relaxed))
+}
+
 thread_local! {
     /// What a thread copies the title's memory into.
     static COPY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2175,6 +2215,11 @@ impl Files {
         } else {
             (most, pressure)
         };
+        let most = if kept_by_room() {
+            budget.map_or(most, |(room, used)| apply_kept_by_room(room, used, kept, most))
+        } else {
+            most
+        };
         let (most, pressure) = if super::guard::soft_headroom() {
             let most = budget.map_or(most, |(budget, used)| {
                 super::guard::soft_most([budget, used], [heaps, spare], kept, eased, reserve_for(budget, fg_unallocated), beside, most)
@@ -2813,6 +2858,37 @@ impl Files {
                 p.left = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod kept_by_room_tests {
+    use super::*;
+
+    #[test]
+    fn kept_by_room_scales_smoothly_without_oscillation_and_caps_12gb_cards() {
+        const MIB: u64 = 1 << 20;
+        if std::env::var_os("XIAOHU_NATIVE_KEPT_BY_ROOM").is_none() {
+            assert!(!kept_by_room());
+        }
+        // <= 12 GiB cards cap at 320 MiB to keep headroom on 12 GB native + RT setups.
+        for gib in [8u64, 10, 12] {
+            let room = gib << 30;
+            assert_eq!(apply_kept_by_room(room, room - (3 << 30), 700 * MIB, 2000 * MIB), KEPT_CAP_TRIM);
+        }
+        // > 12 GiB cards count free VRAM without `kept` so the cap does not oscillate as the cache fills.
+        let room = 14_210 * MIB;
+        let non_kept_used = 11_210 * MIB; // 3000 MiB free without kept -> 3000 - 2560 = 440 MiB cap.
+        for kept in [0u64, 320, 440, 768] {
+            assert_eq!(
+                apply_kept_by_room(room, non_kept_used + kept * MIB, kept * MIB, 2000 * MIB),
+                440 * MIB,
+                "kept={kept} MiB must yield stable cap"
+            );
+        }
+        assert_eq!(kept_fitting(16 << 30, 8 << 30, 0), KEPT_CAP_LARGE);
+        assert_eq!(kept_fitting(16 << 30, 15 << 30, 0), KEPT_CAP_TRIM);
+        assert_eq!(apply_kept_by_room(0, 0, 0, 999 * MIB), 999 * MIB);
     }
 }
 

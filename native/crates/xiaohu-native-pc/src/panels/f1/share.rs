@@ -31,10 +31,26 @@ use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice, save};
 /// The columns a note has in the classic panel's one line.
 const NOTE_COLUMNS: usize = 74;
 
-/// The file the export writes, beside `settings.ini`.
-pub(super) const FILE_NAME: &str = "xiaohu-native-settings-export.ini";
+/// The file the export writes, beside `settings.ini` (`*` is the local date and time).
+pub(super) const FILE_NAME: &str = "xiaohu-native-settings-export-*.ini";
 /// The file of F1 > Settings > Export controls: key bindings and controller bindings only.
-pub(super) const CONTROLS_FILE_NAME: &str = "xiaohu-native-controls-export.ini";
+pub(super) const CONTROLS_FILE_NAME: &str = "xiaohu-native-controls-export-*.ini";
+
+/// Replaces `*` in an export name pattern with the local date and time (`YYYY-MM-DD-HHMMSS`).
+fn stamped(pattern: &str, [y, mo, d, h, m, s]: [u16; 6]) -> String {
+    pattern.replace('*', &format!("{y:04}-{mo:02}-{d:02}-{h:02}{m:02}{s:02}"))
+}
+
+#[cfg(windows)]
+fn local_stamp() -> [u16; 6] {
+    let t = crate::player::save_share::now();
+    [t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond]
+}
+
+#[cfg(not(windows))]
+fn local_stamp() -> [u16; 6] {
+    [1970, 1, 1, 0, 0, 0]
+}
 
 /// The next import (its dialog) applies only key bindings and controller bindings.
 static CONTROLS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -629,9 +645,9 @@ fn shorten_tail(text: &str, width: usize) -> String {
     format!("...{tail}")
 }
 
-/// Where the export is written: beside `settings.ini`.
+/// Where the export is written: beside `settings.ini`, named with the local date and time.
 pub(super) fn export_path(s: &State) -> PathBuf {
-    s.path.with_file_name(FILE_NAME)
+    s.path.with_file_name(stamped(FILE_NAME, local_stamp()))
 }
 
 /// Writes the export and shows it in Explorer; the note says where.
@@ -645,7 +661,7 @@ pub(super) fn export(s: &State) -> String {
 /// bindings and macros, in [`CONTROLS_FILE_NAME`] beside `settings.ini`.
 pub(super) fn export_controls(s: &State) -> String {
     let entries = snapshot(s).into_iter().filter(is_binding).collect();
-    write_export(entries, s.path.with_file_name(CONTROLS_FILE_NAME))
+    write_export(entries, s.path.with_file_name(stamped(CONTROLS_FILE_NAME, local_stamp())))
 }
 
 fn write_export(entries: Vec<Entry>, path: PathBuf) -> String {
@@ -886,5 +902,17 @@ fn open_import_dialog(s: &State) -> String {
         crate::panels::f1::base::core::i18n::text("share.choose").to_owned()
     } else {
         crate::panels::f1::base::core::i18n::text("share.dialog_busy").to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_are_named_by_the_local_date_and_time() {
+        let t = [2026, 12, 31, 9, 5, 7];
+        assert_eq!(stamped(FILE_NAME, t), "xiaohu-native-settings-export-2026-12-31-090507.ini");
+        assert_eq!(stamped(CONTROLS_FILE_NAME, t), "xiaohu-native-controls-export-2026-12-31-090507.ini");
     }
 }

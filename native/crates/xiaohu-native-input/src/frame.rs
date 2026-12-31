@@ -11,7 +11,7 @@ use crate::joined::{AutoHid, Hands, MotorTarget, hids_input, joined_input, selec
 use crate::keys::{self, Kept, Keys};
 use crate::chord_gate::Gate;
 use crate::hotkeys::{Hotkeys, OURS};
-use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, last_input, note_input, note_mouse, with_keys};
+use crate::pad::{A, LastInput, MENU, PADS, PadState, RIGHT_STICK, fallback, last_input, note_input, note_mouse, with_keys};
 use crate::pad_bindings::Router;
 use crate::script::Scripted;
 use crate::{Asked, Look, menumouse, mnk, pads, playstation, pointer, rumble, strength};
@@ -156,6 +156,7 @@ struct Reader {
     hotkeys: Hotkeys,
     bound: Router,
     gate: Gate,
+    r3_hold: R3Hold,
     buttons: Kept,
     keys: Kept,
     /// Something of ours had the input in the frame before.
@@ -190,6 +191,7 @@ impl Reader {
             hotkeys: Hotkeys::from_env(),
             bound: Router::default(),
             gate: Gate::default(),
+            r3_hold: R3Hold::from_env(),
             buttons: Kept::default(),
             keys: Kept::default(),
             out: false,
@@ -259,9 +261,87 @@ impl Reader {
     }
 
     /// The game's part of what the pads read, nothing while something of ours has the input (`out`).
-    fn game_pad(&mut self, out: bool, all: PadState) -> PadState {
+    fn game_pad(&mut self, out: bool, all: PadState, now_ms: u64) -> PadState {
         let buttons = self.buttons.pass_buttons(out, all.buttons & !OURS);
+        let buttons = self.r3_hold.step(out, buttons, now_ms);
         if out { PadState::REST } else { PadState { buttons, ..all } }
+    }
+}
+
+/// Optional hold-stabilization and transition logging for right-stick click (`RIGHT_STICK`).
+///
+/// Off by default: `XIAOHU_NATIVE_R3_HOLD_MS=<ms>` (0..=250) bridges momentary release glitches of at most that many milliseconds
+/// during a hold; `XIAOHU_NATIVE_R3_LOG=1` logs raw press/release durations to verify whether a hold broke off in the input layer.
+#[derive(Default)]
+struct R3Hold {
+    bridge_ms: u64,
+    log: bool,
+    held: bool,
+    pressed_at: Option<u64>,
+    dropped_at: Option<u64>,
+}
+
+impl R3Hold {
+    fn from_env() -> Self {
+        let bridge_ms = std::env::var("XIAOHU_NATIVE_R3_HOLD_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |ms| ms.min(250));
+        let log = xiaohu_native_core::switch::on("XIAOHU_NATIVE_R3_LOG");
+        if bridge_ms > 0 {
+            tracing::info!("input: bridging brief R3 releases up to {bridge_ms} ms (XIAOHU_NATIVE_R3_HOLD_MS)");
+        }
+        if log {
+            tracing::info!("input: logging R3 press and release durations (XIAOHU_NATIVE_R3_LOG=1)");
+        }
+        Self { bridge_ms, log, ..Self::default() }
+    }
+
+    #[cfg(test)]
+    fn with(bridge_ms: u64, log: bool) -> Self {
+        Self { bridge_ms: bridge_ms.min(250), log, ..Self::default() }
+    }
+
+    fn step(&mut self, out: bool, buttons: u32, now_ms: u64) -> u32 {
+        if out {
+            self.held = false;
+            self.pressed_at = None;
+            self.dropped_at = None;
+            return buttons;
+        }
+        let raw = buttons & RIGHT_STICK != 0;
+        if raw {
+            if let Some(dropped) = self.dropped_at.take()
+                && self.log
+            {
+                tracing::info!("input: R3 release glitch of {} ms bridged during hold", now_ms.saturating_sub(dropped));
+            }
+            if !self.held {
+                self.held = true;
+                self.pressed_at = Some(now_ms);
+                if self.log {
+                    tracing::info!("input: R3 pressed at {now_ms} ms");
+                }
+            }
+            return buttons;
+        }
+        if !self.held {
+            return buttons;
+        }
+        if self.bridge_ms > 0 {
+            let dropped = *self.dropped_at.get_or_insert(now_ms);
+            if now_ms.saturating_sub(dropped) < self.bridge_ms {
+                return buttons | RIGHT_STICK;
+            }
+        }
+        self.held = false;
+        self.dropped_at = None;
+        if let Some(since) = self.pressed_at.take()
+            && self.log
+        {
+            tracing::info!("input: R3 released at {now_ms} ms (held {} ms)", now_ms.saturating_sub(since));
+        }
+        buttons
     }
 }
 
@@ -308,7 +388,8 @@ pub(crate) fn next() -> Keys {
         menumouse::on_pad_activity();
         reader.pad_used = true;
     }
-    let mut pad = reader.game_pad(pads_out, all);
+    let now_ms = now / 1000;
+    let mut pad = reader.game_pad(pads_out, all, now_ms);
     crate::sdl::gyro::allow(focused && !out);
     if let Some(told) = crate::aim::told() {
         (told.stick)(pad.right_x, pad.right_y, crate::vehicle::seat() != crate::vehicle::Seat::None);
@@ -365,7 +446,7 @@ pub(crate) fn next() -> Keys {
                 reader.by_key = by_key && !by_pad;
             }
             // (What is held now is the game's again only once it was let go.)
-            (pad, typed, keyboard) = (reader.game_pad(true, all), PadState::REST, reader.keys.pass(true, down));
+            (pad, typed, keyboard) = (reader.game_pad(true, all, now_ms), PadState::REST, reader.keys.pass(true, down));
             ours = 0;
             reader.out = true;
             keys::forget_all();
@@ -604,13 +685,13 @@ mod tests {
         let mut reader = Reader::new(None);
         let stick = PadState { left_x: 0.5, ..PadState::REST };
         let with = |buttons| PadState { buttons, ..stick };
-        assert_eq!(reader.game_pad(false, with(A)), with(A));
-        assert_eq!(reader.game_pad(true, with(A)), PadState::REST);
+        assert_eq!(reader.game_pad(false, with(A), 0), with(A));
+        assert_eq!(reader.game_pad(true, with(A), 16), PadState::REST);
         // B closes the panel, and stays down for a while.
-        assert_eq!(reader.game_pad(false, with(A | B)), with(A));
-        assert_eq!(reader.game_pad(false, with(B)), stick);
-        assert_eq!(reader.game_pad(false, stick), stick);
-        assert_eq!(reader.game_pad(false, with(B)), with(B));
+        assert_eq!(reader.game_pad(false, with(A | B), 32), with(A));
+        assert_eq!(reader.game_pad(false, with(B), 48), stick);
+        assert_eq!(reader.game_pad(false, stick, 64), stick);
+        assert_eq!(reader.game_pad(false, with(B), 80), with(B));
     }
 
     #[test]
@@ -653,13 +734,43 @@ mod tests {
         use crate::pad::{DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
         let mut reader = Reader::new(None);
         let with = |buttons| PadState { buttons, ..PadState::REST };
-        assert_eq!(reader.game_pad(false, with(A)), with(A));
-        assert_eq!(reader.game_pad(false, PadState::REST), PadState::REST);
+        assert_eq!(reader.game_pad(false, with(A), 0), with(A));
+        assert_eq!(reader.game_pad(false, PadState::REST, 16), PadState::REST);
         let around = PadState { left_x: -0.8, left_y: 0.7, ..with(UP | DOWN | LEFT | RIGHT | B | LEFT_SHOULDER | RIGHT_SHOULDER) };
-        assert_eq!(reader.game_pad(true, around), PadState::REST);
-        assert_eq!(reader.game_pad(false, with(UP | RIGHT | B)).buttons, 0);
-        assert_eq!(reader.game_pad(false, PadState::REST), PadState::REST);
-        assert_eq!(reader.game_pad(false, with(UP | RIGHT)), with(UP | RIGHT));
+        assert_eq!(reader.game_pad(true, around, 32), PadState::REST);
+        assert_eq!(reader.game_pad(false, with(UP | RIGHT | B), 48).buttons, 0);
+        assert_eq!(reader.game_pad(false, PadState::REST, 64), PadState::REST);
+        assert_eq!(reader.game_pad(false, with(UP | RIGHT), 80), with(UP | RIGHT));
+    }
+
+    #[test]
+    fn r3_hold_default_is_off_and_passes_raw_through() {
+        let mut h = R3Hold::with(0, false);
+        assert_eq!(h.step(false, 0, 0), 0);
+        assert_eq!(h.step(false, RIGHT_STICK, 16), RIGHT_STICK);
+        assert_eq!(h.step(false, 0, 17), 0);
+    }
+
+    #[test]
+    fn r3_hold_bridges_brief_dropout_and_releases_after_window() {
+        let mut h = R3Hold::with(60, false);
+        // Never fabricates a press from rest.
+        assert_eq!(h.step(false, 0, 0), 0);
+        // Press and hold.
+        assert_eq!(h.step(false, RIGHT_STICK, 100), RIGHT_STICK);
+        // Momentary 32 ms dropout during hold is bridged.
+        assert_eq!(h.step(false, 0, 200), RIGHT_STICK);
+        assert_eq!(h.step(false, 0, 232), RIGHT_STICK);
+        // Physical re-press clears dropout timer cleanly.
+        assert_eq!(h.step(false, RIGHT_STICK, 240), RIGHT_STICK);
+        // Intentional release stays asserted while < 60 ms, then releases cleanly at >= 60 ms.
+        assert_eq!(h.step(false, 0, 300), RIGHT_STICK);
+        assert_eq!(h.step(false, 0, 359), RIGHT_STICK);
+        assert_eq!(h.step(false, 0, 360), 0);
+        // Leaving to an overlay resets pending bridge immediately.
+        assert_eq!(h.step(false, RIGHT_STICK, 400), RIGHT_STICK);
+        assert_eq!(h.step(true, 0, 410), 0);
+        assert_eq!(h.step(false, 0, 420), 0);
     }
 
     #[test]

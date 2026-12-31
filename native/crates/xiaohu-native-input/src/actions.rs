@@ -171,7 +171,8 @@ pub(crate) fn poll(held: impl Fn(u8) -> bool, focus: &[u8], seat: Seat, world: b
         buttons |= LEFT;
     }
     if place == 2 {
-        let [up, down, left, right, fire] = std::array::from_fn(|i| claims(&mut taken, &bound.others[PILOT.start + i]));
+        let [up, down, left, right] = std::array::from_fn(|i| claims(&mut taken, &bound.others[PILOT.start + i]));
+        let fire = !wheel && claims(&mut taken, &bound.others[PILOT.start + 4]);
         let push = |on| f32::from(u8::from(on));
         (taken.throttle, taken.roll) = ([push(up), push(down)], push(right) - push(left));
         buttons |= if fire { RIGHT_SHOULDER } else { 0 };
@@ -198,7 +199,11 @@ impl Taken {
         pad.buttons |= self.buttons;
         pad.right_trigger = pad.right_trigger.max(self.throttle[0]);
         pad.left_trigger = pad.left_trigger.max(self.throttle[1]);
-        pad.left_x = (pad.left_x + self.roll).clamp(-1.0, 1.0);
+        if self.roll != 0.0 {
+            let x = (pad.left_x + self.roll).clamp(-1.0, 1.0);
+            let len = x.hypot(pad.left_y);
+            (pad.left_x, pad.left_y) = if len > 1.0 { (x / len, pad.left_y / len) } else { (x, pad.left_y) };
+        }
         let mut since = GAS_AND_NITROUS.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.nitrous || pad.right_trigger < 0.5 {
             *since = None;
@@ -239,5 +244,35 @@ mod tests {
         assert_eq!(on(PadLayout::default()), [Some(X), Some(LEFT_STICK), Some(RIGHT_SHOULDER), None]);
         // Sprint, crouch, jump and reload of the game's layout "Default".
         assert_eq!(on(PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)])), [Some(crate::pad::A), Some(B), Some(RIGHT_SHOULDER), None]);
+    }
+
+    #[test]
+    fn pilot_actions_parse_numpad_operators_yield_fire_on_wheel_and_normalize_stick() {
+        if !crate::alone(concat!(module_path!(), "::pilot_actions_parse_numpad_operators_yield_fire_on_wheel_and_normalize_stick"), &[]) {
+            return;
+        }
+        bind(|line| {
+            match line {
+                "flight_throttle_up" => Some("W, NumAdd".into()),
+                "flight_throttle_down" => Some("S, NumSubtract".into()),
+                "flight_roll_left" => Some("Num4, J".into()),
+                "flight_roll_right" => Some("Num6, L".into()),
+                "flight_fire" => Some("Space, Num0".into()),
+                _ => None,
+            }
+        });
+        let fly = |vks: &[u8], wheel| {
+            poll(|vk| vks.contains(&vk), &[], Seat::AircraftPilot, true, wheel)
+        };
+        let takeoff = fly(&[0x6B, b'J', 0x20], false).over(PadState { left_y: -1.0, ..PadState::default() });
+        assert_eq!((takeoff.right_trigger, takeoff.buttons), (1.0, RIGHT_SHOULDER));
+        assert!((takeoff.left_x.hypot(takeoff.left_y) - 1.0).abs() < 1e-5 && takeoff.left_x < 0.0 && takeoff.left_y < 0.0);
+        let descend = fly(&[0x6D, b'L'], false).over(PadState::default());
+        assert_eq!((descend.left_trigger, descend.left_x, descend.buttons), (1.0, 1.0, 0));
+        // On the radial wheel, fire yields Space while throttle and roll remain active.
+        let wheel = fly(&[b'W', b'J', 0x20], true);
+        assert!(!wheel.claimed.has(0x20));
+        let pad = wheel.over(PadState::default());
+        assert_eq!((pad.right_trigger, pad.left_x, pad.buttons), (1.0, -1.0, 0));
     }
 }

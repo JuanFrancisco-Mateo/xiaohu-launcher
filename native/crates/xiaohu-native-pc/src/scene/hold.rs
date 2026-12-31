@@ -40,12 +40,13 @@ const STEP_EVERY: u32 = 120;
 /// So many ticks the stick is held for one.
 const STEP_TICKS: u32 = 4;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Hold {
     frozen: bool,
     frozen_applied: bool,
     empty: bool,
     cleared: bool,
+    may_clear: bool,
     hidden: bool,
     hidden_applied: bool,
     /// Ticks left to ask the player to show again.
@@ -59,6 +60,27 @@ pub(super) struct Hold {
     camera_up: bool,
     /// The player has the controls.
     theirs: bool,
+}
+
+impl Default for Hold {
+    fn default() -> Self {
+        Self {
+            frozen: false,
+            frozen_applied: false,
+            empty: false,
+            cleared: false,
+            may_clear: true,
+            hidden: false,
+            hidden_applied: false,
+            showing: 0,
+            ticks: 0,
+            idle: false,
+            idles: 0,
+            camera: None,
+            camera_up: false,
+            theirs: false,
+        }
+    }
 }
 
 impl Hold {
@@ -75,6 +97,12 @@ impl Hold {
     pub(super) fn set_empty(&mut self, on: bool) {
         self.empty = on;
         self.cleared = false;
+    }
+
+    /// Defer `ClearArea` while a teleport is in flight: clearing the area on
+    /// the same tick as `start_teleport` crashes the title (`+0x50B2645`).
+    pub(super) fn set_may_clear(&mut self, may: bool) {
+        self.may_clear = may;
     }
 
     pub(super) fn set_hidden(&mut self, on: bool) {
@@ -176,7 +204,7 @@ impl Hold {
         }
         if self.empty {
             world.no_population();
-            if !self.cleared {
+            if !self.cleared && self.may_clear {
                 let at = world.coords(world.player());
                 world.clear_area(at, CLEAR_RADIUS);
                 tracing::info!("scene hold: streets emptied within {CLEAR_RADIUS} m of {at:?}");
@@ -294,6 +322,18 @@ mod tests {
         assert_eq!(tick(&mut hold), ["no population"]);
         hold.set_empty(true);
         assert_eq!(tick(&mut hold), ["no population", "clear"]);
+    }
+
+    #[test]
+    fn clear_area_waits_until_teleport_ends() {
+        let mut hold = Hold::default();
+        hold.set_empty(true);
+        hold.set_may_clear(false);
+        assert_eq!(tick(&mut hold), ["no population"]);
+        assert_eq!(tick(&mut hold), ["no population"]);
+        hold.set_may_clear(true);
+        assert_eq!(tick(&mut hold), ["no population", "clear"]);
+        assert_eq!(tick(&mut hold), ["no population"]);
     }
 
     #[test]

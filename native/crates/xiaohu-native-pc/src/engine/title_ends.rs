@@ -9,11 +9,15 @@
 //! title's own code goes well.
 
 mod absent_part;
+mod child_part;
+mod junction_guard;
 mod lost_entity;
 mod missing_parts;
 mod phase_ring;
 mod unlisted_size;
+mod veh_contacts;
 mod vehicle_places;
+pub(super) mod wheel_ground;
 
 use xiaohu_native_loader::DetourError;
 
@@ -50,6 +54,10 @@ const GUARDS: &[Guard] = &[
     absent_part::GUARD,
     unlisted_size::GUARD,
     phase_ring::GUARD,
+    veh_contacts::GUARD,
+    junction_guard::GUARD,
+    wheel_ground::GUARD,
+    child_part::GUARD,
 ];
 
 /// What `text` says as a switch word: on, off, or none of them (an empty one included).

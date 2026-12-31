@@ -6,6 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -250,6 +251,8 @@ pub(crate) struct Programs {
     defer: Option<Defer>,
     /// The list of what is drawn with, for the next start.
     drawn: Option<Drawn>,
+    /// Newly met pipelines sent to the sibling preloader (`kin.rs`).
+    news: OnceLock<Sender<Pipeline>>,
     /// Last turn whose recency list was written to `drawn`.
     last_lately: AtomicU32,
     /// Those a draw waited for, whose neighbours nobody has looked up yet ([`Self::work_beside`]).
@@ -273,6 +276,8 @@ pub(crate) struct Counts {
     waited: AtomicU64,
     /// Made because a draw waited for one that earlier runs met beside them.
     beside: AtomicU64,
+    /// Preloaded from disk cache as creation-order siblings of newly drawn pipelines (`kin.rs`).
+    guesses: AtomicU64,
     /// Threads whose draw waits now.
     standing: AtomicU64,
     /// Draws that had the other form of their pipeline because their own was not there: things that fade, drawn whole, and those that look the same; and for
@@ -344,7 +349,7 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, defer: None, drawn: None, last_lately: AtomicU32::new(0), lone: Default::default(), counts: Counts::default(), failed: Mutex::default(), over: Mutex::default() }
+        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, defer: None, drawn: None, news: OnceLock::new(), last_lately: AtomicU32::new(0), lone: Default::default(), counts: Counts::default(), failed: Mutex::default(), over: Mutex::default() }
     }
 
     /// With the raw forms of `pack`.
@@ -505,9 +510,46 @@ impl Programs {
     }
 
     fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) {
-        if let Some(d) = &self.drawn {
-            d.note(of, quad, words);
+        if let Some(d) = &self.drawn
+            && d.note(of, quad, words)
+            && !quad
+            && super::frames::world_drawn()
+            && crate::engine::parts::SHADER_KIN.works()
+            && let Some(news) = self.news.get()
+        {
+            let _ = news.send(of.clone());
         }
+    }
+
+    /// Preloads creation-order sibling pipelines from disk whenever play draws with a new pipeline ([`super::kin`]).
+    pub(super) fn follow(&self, kin: impl FnOnce() -> super::kin::Listed) {
+        let (tell, hears) = channel();
+        let mut kin = kin();
+        if self.news.set(tell).is_err() {
+            return;
+        }
+        for of in hears {
+            if !crate::engine::parts::SHADER_KIN.works() {
+                continue;
+            }
+            for likely in kin.met(&of) {
+                if !crate::engine::parts::SHADER_KIN.works() {
+                    break;
+                }
+                if self.counts.guesses.load(Relaxed) < super::kin::MOST && self.guess(&likely) {
+                    self.counts.guesses.fetch_add(1, Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Preloads one guessed pipeline from disk cache only (never compiling speculatively, and only with free RAM headroom).
+    fn guess(&self, of: &Pipeline) -> bool {
+        let kept = super::kin::has_headroom(crate::system::ram::now()) && self.pipelines.missing(of, false).is_ok_and(|(m, _)| matches!(m, Missing::Nothing));
+        if kept {
+            return self.pipelines.prepare_kept(of, false);
+        }
+        false
     }
 
     /// What an API object of the engine's draws with. `None`: nobody knows it.
@@ -787,7 +829,7 @@ impl Programs {
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
              {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs; {} times a draw stood \
-             before one that was not there yet; {} asked for beside one a draw waited for",
+             before one that was not there yet; {} asked for beside one a draw waited for; {} guessed from creation-order siblings",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -806,7 +848,8 @@ impl Programs {
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len),
             n(&c.waited),
-            n(&c.beside)
+            n(&c.beside),
+            n(&c.guesses)
         ) + &if relative::on() {
             let [whole, alike, of] = [&c.drawn_whole, &c.drawn_alike, &c.relatives].map(n);
             format!("; for {of} that were not there yet the other form drew: {whole} draws of what should fade, whole, and {alike} that look the same")

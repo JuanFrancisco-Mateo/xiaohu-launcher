@@ -13,7 +13,7 @@ use std::sync::atomic::{
     Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
 };
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -29,7 +29,7 @@ use super::slow::{self, On};
 use super::{sizes, stale};
 use super::space::{Space, Wants};
 use crate::d3d::err;
-use crate::engine::parts::{CLEAR_VALUES, ROWS_ASKED};
+use crate::engine::parts::{CLEAR_VALUES, ROWS_ASKED, TEX_SHARDS};
 
 pub(crate) const TARGET: u32 = 1;
 pub(crate) const DEPTH: u32 = 2;
@@ -264,6 +264,14 @@ pub(crate) struct Tex {
     /// Memory of the card behind the texture itself, and behind those.
     pub(crate) bytes: u64,
     beside: AtomicU64,
+    /// Shared placed-resource heap slot when created via `XIAOHU_NATIVE_TARGET_ALIASING=1`.
+    pub(crate) alias_slot: Option<Arc<super::alias::Slot>>,
+    /// Whether an actual GPU write (draw/clear/copy/UAV dispatch) has touched this texture since birth.
+    really_written: AtomicBool,
+    /// Number of recorded write activations (for `XIAOHU_NATIVE_TEXTURE_CENSUS=1`).
+    writes: AtomicU32,
+    /// Frame when this texture was born.
+    born_frame: u32,
     pub(crate) in_place: Option<InPlace>,
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
@@ -280,6 +288,9 @@ pub(crate) struct Tex {
     left: AtomicBool,
     /// More than one object aliases this texture ([`Textures::share`]).
     shared: AtomicBool,
+    /// The engine let it go: it stays alive for [`FRAMES`] more for lists begun before,
+    /// but no newly recorded list may bind it ([`Tex::still`]).
+    let_go: AtomicBool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -360,6 +371,66 @@ enum Dead {
 }
 
 const FREE_DEAD: &str = "XIAOHU_NATIVE_FREE_DEAD_TARGETS";
+const PROACTIVE_DEAD: &str = "XIAOHU_NATIVE_FREE_DEAD_PROACTIVE";
+const LAZY_UAV: &str = "XIAOHU_NATIVE_LAZY_UAV_BIRTH";
+const CENSUS: &str = "XIAOHU_NATIVE_TEXTURE_CENSUS";
+/// Cadence and idle-frame threshold for proactive dead target reclamation (`XIAOHU_NATIVE_FREE_DEAD_PROACTIVE=1`).
+const PROACTIVE_EVERY: u32 = 150;
+const PROACTIVE_AFTER: u32 = 300;
+/// Idle frames before an allocated-but-never-written target is reclaimed (`XIAOHU_NATIVE_LAZY_UAV_BIRTH=1`).
+const UNWRITTEN_AFTER: u32 = 120;
+
+/// `XIAOHU_NATIVE_TEXTURE_CENSUS=1` (off by default): logs the 40 largest live drawn textures (size, mips, format,
+/// MiB, flags, write status, last written frame, and console pool status) in each periodic status block.
+pub(crate) fn census_on() -> bool {
+    #[cfg(test)]
+    if tests::CENSUS_ON.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on(CENSUS);
+        if on {
+            tracing::info!("PC renderer: top-40 drawn texture census is on ({CENSUS}=1)");
+        }
+        on
+    })
+}
+
+/// `XIAOHU_NATIVE_FREE_DEAD_PROACTIVE=1` (off by default): proactively reclaims render targets proven overwritten in
+/// the engine's memory or console pool pages every 150 frames after 300 idle frames, without waiting for VRAM to run
+/// short (< 768 MiB free) or 3,600 idle frames. Preserves pause-menu protection and 4x remake backoff.
+pub(crate) fn proactive_dead() -> bool {
+    #[cfg(test)]
+    if tests::PROACTIVE_ON.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on(PROACTIVE_DEAD);
+        if on {
+            tracing::info!("PC renderer: proactive dead target reclamation is on (every {PROACTIVE_EVERY} frames after {PROACTIVE_AFTER} idle; {PROACTIVE_DEAD}=1)");
+        }
+        on
+    })
+}
+
+/// `XIAOHU_NATIVE_LAZY_UAV_BIRTH=1` (off by default): reclaims targets that were created on a barrier touch but never
+/// actually drawn, cleared, copied, or dispatched to after 120 idle frames; recreated seamlessly on demand if ever used.
+pub(crate) fn lazy_uav_birth() -> bool {
+    #[cfg(test)]
+    if tests::LAZY_UAV_ON.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on(LAZY_UAV);
+        if on {
+            tracing::info!("PC renderer: reclamation of never-written targets is on (after {UNWRITTEN_AFTER} idle frames; {LAZY_UAV}=1)");
+        }
+        on
+    })
+}
 
 fn dead_of(said: Option<&str>) -> Option<Dead> {
     said.is_some_and(|s| s.trim().eq_ignore_ascii_case("all")).then_some(Dead::All)
@@ -368,7 +439,7 @@ fn dead_of(said: Option<&str>) -> Option<Dead> {
 /// `XIAOHU_NATIVE_FREE_DEAD_TARGETS=1` (off by itself until a run has shown it), or `all`.
 fn frees_dead() -> Dead {
     static WHICH: OnceLock<Dead> = OnceLock::new();
-    *WHICH.get_or_init(|| {
+    let base = *WHICH.get_or_init(|| {
         let said = std::env::var(FREE_DEAD).ok();
         let which = dead_of(said.as_deref()).unwrap_or_else(|| match super::limit::in_set(FREE_DEAD) {
             true => Dead::WrittenOver,
@@ -380,7 +451,8 @@ fn frees_dead() -> Dead {
             tracing::info!("PC renderer: dead targets give their memory back when the card is short: {which:?}, after {} idle frames{pages}", dead_after());
         }
         which
-    })
+    });
+    if base == Dead::None && proactive_dead() { Dead::WrittenOver } else { base }
 }
 
 const BY_PAGES: &str = "XIAOHU_NATIVE_DEAD_BY_PAGES";
@@ -398,10 +470,11 @@ enum Pages {
 
 fn pages_mode() -> Pages {
     static MODE: OnceLock<Pages> = OnceLock::new();
-    *MODE.get_or_init(|| {
+    let base = *MODE.get_or_init(|| {
         let word = pages_of_word(std::env::var(BY_PAGES).ok().as_deref());
         word.unwrap_or_else(|| if super::limit::in_set(BY_PAGES) { Pages::Short } else { Pages::Off })
-    })
+    });
+    if base == Pages::Off && proactive_dead() && std::env::var_os(BY_PAGES).is_none() { Pages::Always } else { base }
 }
 
 /// The two words that are more than on or off.
@@ -415,7 +488,7 @@ pub(super) fn by_pages() -> bool {
 }
 
 fn always() -> bool {
-    pages_mode() == Pages::Always
+    pages_mode() == Pages::Always || proactive_dead()
 }
 
 fn watches() -> bool {
@@ -425,22 +498,29 @@ fn watches() -> bool {
 /// For so many frames nobody wrote one none of whose pages is left. (Nothing can be read out of it any more: this is only so that nothing comes and goes all the time.)
 fn buried_after() -> u32 {
     const LEAST: u32 = 600;
+    if proactive_dead() && std::env::var_os("XIAOHU_NATIVE_FREE_DEAD_FRAMES").is_none() {
+        return PROACTIVE_AFTER;
+    }
     if dead_after() == stale::OLD { LEAST } else { dead_after() }
 }
 
 /// Whether any may go. (Tests let them go themselves.)
 #[inline]
 pub(super) fn dead_may_go() -> bool {
-    cfg!(test) || frees_dead() != Dead::None
+    cfg!(test) || frees_dead() != Dead::None || proactive_dead() || lazy_uav_birth()
 }
 
 /// For so many frames nobody wrote it: `XIAOHU_NATIVE_FREE_DEAD_FRAMES`, or as many as [`stale`] waits.
 fn dead_after() -> u32 {
-    static AFTER: OnceLock<u32> = OnceLock::new();
-    *AFTER.get_or_init(|| {
-        let said = std::env::var("XIAOHU_NATIVE_FREE_DEAD_FRAMES").ok().and_then(|s| s.trim().parse::<u32>().ok());
-        said.map_or(stale::OLD, |n| n.clamp(600, 1_000_000))
-    })
+    static AFTER: OnceLock<Option<u32>> = OnceLock::new();
+    let said = *AFTER.get_or_init(|| {
+        std::env::var("XIAOHU_NATIVE_FREE_DEAD_FRAMES").ok().and_then(|s| s.trim().parse::<u32>().ok()).map(|n| n.clamp(120, 1_000_000))
+    });
+    match said {
+        Some(n) => n,
+        None if proactive_dead() => PROACTIVE_AFTER,
+        None => stale::OLD,
+    }
 }
 
 /// Whether memory is wanted back: `memory` is what we have of the card's and may have, `strayed` what Windows moved out of it, `going` what is on its way back
@@ -475,6 +555,12 @@ fn twin_format(format: u32, plane: u32) -> u32 {
 }
 
 impl Tex {
+    /// Upgrades a remembered texture for a list being recorded now. Returns `None` if dropped
+    /// or already retired by the engine (so a new list cannot outlive the 6-frame retirement window).
+    pub(super) fn still(of: &Weak<Tex>) -> Option<Arc<Tex>> {
+        of.upgrade().filter(|t| !t.let_go.load(Relaxed))
+    }
+
     /// Something is written into it or copied out of it from here on ([`stale`]).
     #[inline]
     pub(super) fn touch(&self) {
@@ -522,6 +608,31 @@ impl Tex {
     /// All of the card's memory it has.
     pub(super) fn all_bytes(&self) -> u64 {
         self.bytes + self.beside.load(Relaxed)
+    }
+
+    /// Physical bytes contributed by this texture, counting each shared aliasing heap at most once.
+    pub(super) fn unique_bytes(&self, seen_heaps: &mut HashSet<usize>) -> u64 {
+        let main = match &self.alias_slot {
+            Some(slot) if seen_heaps.insert(Arc::as_ptr(slot) as usize) => slot.heap_bytes,
+            Some(_) => 0,
+            None => self.bytes,
+        };
+        main + self.beside.load(Relaxed)
+    }
+
+    /// Records that a real GPU write (RT/DS bind, clear, copy destination, or UAV dispatch transition) targeted this texture.
+    #[inline]
+    pub(crate) fn mark_written(&self) {
+        if !self.really_written.load(Relaxed) {
+            self.really_written.store(true, Relaxed);
+        }
+        self.writes.fetch_add(1, Relaxed);
+    }
+
+    /// Whether a real GPU write has targeted this texture since birth.
+    #[inline]
+    pub(crate) fn was_written(&self) -> bool {
+        self.really_written.load(Relaxed)
     }
 
     pub(crate) fn depth(&self) -> bool {
@@ -829,10 +940,86 @@ fn let_go(done: Vec<Gone>) {
 /// that, and nothing was done; so many lists were not sent, and so many the card had.
 type Room = dyn Fn(&HashSet<u32>) -> Result<(), [usize; 2]> + Send + Sync;
 
+/// One shard of the live-texture map, padded to a 64-byte cache line so concurrent readers on different shards never bounce the same lock line.
+#[repr(align(64))]
+struct LiveShard<V>(RwLock<Map<usize, V>>);
+
+/// Sharded live-texture map (`XIAOHU_NATIVE_PC_TEX_SHARD=1`: 32 shards; off: 1 shard).
+///
+/// When `TEX_SHARDS` takes turns in `XIAOHU_NATIVE_PC_PARTS`, `turns` is true and OFF turns acquire `serial` before the shard lock to reproduce
+/// single-`RwLock` contention while keeping strict `serial -> shard(low) -> shard(high)` lock order.
+struct LiveTable<V = Arc<Tex>> {
+    shards: Box<[LiveShard<V>]>,
+    turns: bool,
+    serial: RwLock<()>,
+}
+
+impl<V> LiveTable<V> {
+    fn new(sharded: bool, turns: bool) -> Self {
+        let count = if sharded { 32 } else { 1 };
+        let shards = (0..count).map(|_| LiveShard(RwLock::new(Map::default()))).collect();
+        Self { shards, turns, serial: RwLock::new(()) }
+    }
+
+    fn for_runtime() -> Self {
+        let sharded = TEX_SHARDS.wanted();
+        let turns = TEX_SHARDS.turns();
+        if sharded {
+            TEX_SHARDS.is_there("live texture table locks are sharded across 32 cache-line-padded shards");
+        }
+        Self::new(sharded, turns)
+    }
+
+    #[inline]
+    fn shard_index(&self, object: usize) -> usize {
+        (object.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) & (self.shards.len() - 1)
+    }
+
+    #[inline]
+    fn with_read<R>(&self, object: usize, f: impl FnOnce(&Map<usize, V>) -> R) -> R {
+        let _serial = (self.turns && !TEX_SHARDS.works()).then(|| self.serial.read().unwrap_or_else(|e| e.into_inner()));
+        let guard = self.shards[self.shard_index(object)].0.read().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
+    #[inline]
+    fn with_write<R>(&self, object: usize, f: impl FnOnce(&mut Map<usize, V>) -> R) -> R {
+        let _serial = (self.turns && !TEX_SHARDS.works()).then(|| self.serial.write().unwrap_or_else(|e| e.into_inner()));
+        let mut guard = self.shards[self.shard_index(object)].0.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+
+    /// Locks the shards of `a` and `b` in ascending shard index order (or one shard when they collide).
+    fn with_two_writes<R>(&self, a: usize, b: usize, f: impl FnOnce(&mut Map<usize, V>, Option<&mut Map<usize, V>>) -> R) -> R {
+        let _serial = (self.turns && !TEX_SHARDS.works()).then(|| self.serial.write().unwrap_or_else(|e| e.into_inner()));
+        let (ia, ib) = (self.shard_index(a), self.shard_index(b));
+        if ia == ib {
+            let mut guard = self.shards[ia].0.write().unwrap_or_else(|e| e.into_inner());
+            f(&mut guard, None)
+        } else if ia < ib {
+            let mut ga = self.shards[ia].0.write().unwrap_or_else(|e| e.into_inner());
+            let mut gb = self.shards[ib].0.write().unwrap_or_else(|e| e.into_inner());
+            f(&mut ga, Some(&mut gb))
+        } else {
+            let mut gb = self.shards[ib].0.write().unwrap_or_else(|e| e.into_inner());
+            let mut ga = self.shards[ia].0.write().unwrap_or_else(|e| e.into_inner());
+            f(&mut ga, Some(&mut gb))
+        }
+    }
+
+    /// Visits every shard in turn under a read lock (never holding two shard locks at once).
+    fn for_each_shard(&self, mut f: impl FnMut(&Map<usize, V>)) {
+        for shard in &self.shards {
+            let guard = shard.0.read().unwrap_or_else(|e| e.into_inner());
+            f(&guard);
+        }
+    }
+}
+
 /// See the module.
 pub(crate) struct Textures {
     cards: Cards,
-    by_object: RwLock<Map<usize, Arc<Tex>>>,
+    by_object: LiveTable,
     /// Objects of textures the card writes, by the address of their memory: the last that was made there.
     targets: RwLock<Map<u64, usize>>,
     /// Objects of textures that are only copied into, by the address of their memory or their handle.
@@ -864,8 +1051,10 @@ pub(crate) struct Textures {
     sharing: OnceLock<Box<dyn Fn(usize, u32) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
-    /// The dead ones that may go, the largest first: object, number, and after how many idle frames.
-    dead: Mutex<VecDeque<(usize, u32, u32)>>,
+    /// The dead ones that may go, the largest first: object, number, after how many idle frames, and whether it was never written.
+    dead: Mutex<VecDeque<(usize, u32, u32, bool)>>,
+    /// Placed-heap aliasing pool for non-overlapping render targets (`XIAOHU_NATIVE_TARGET_ALIASING=1`).
+    alias: super::alias::AliasPool,
     /// Bytes of those that went and still wait for lists.
     going: AtomicU64,
     /// Held while dead ones are taken out of the books and their views away, and while a new one is entered: so whoever makes one anew and tells its slots
@@ -928,6 +1117,8 @@ pub(crate) struct Counts {
     pub(crate) share_bytes: AtomicU64,
     /// Textures widened from narrow casts to full casts at runtime (`XIAOHU_NATIVE_PC_NARROW_CASTS=1`).
     pub(crate) widened: AtomicU64,
+    /// Never-written targets reclaimed via `XIAOHU_NATIVE_LAZY_UAV_BIRTH=1`: `[count, bytes]`.
+    unwritten_freed: [AtomicU64; 2],
 }
 
 impl Textures {
@@ -939,9 +1130,11 @@ impl Textures {
             let r = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut s).cast(), size_of_val(&s) as u32) };
             r.is_err() || s.Support1.0 & both != both
         });
+        let device10: ID3D12Device10 = device.cast().map_err(err("the device is no ID3D12Device10"))?;
+        let alias = super::alias::AliasPool::new(&device10);
         Ok(Textures {
-            cards: Cards { stand_in, device: device.cast().map_err(err("the device is no ID3D12Device10"))?, near: Near::No },
-            by_object: RwLock::default(),
+            cards: Cards { stand_in, device: device10, near: Near::No },
+            by_object: LiveTable::for_runtime(),
             targets: RwLock::default(),
             copied: RwLock::default(),
             next: AtomicU32::new(1),
@@ -961,6 +1154,7 @@ impl Textures {
             sharing: OnceLock::new(),
             left: OnceLock::new(),
             dead: Mutex::default(),
+            alias,
             going: AtomicU64::new(0),
             leaving: Mutex::default(),
             went_dead: Mutex::default(),
@@ -1002,7 +1196,8 @@ impl Textures {
         if ahead.stop_now() {
             return;
         }
-        let born: HashSet<usize> = self.by_object.read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        let mut born = HashSet::new();
+        self.by_object.for_each_shard(|all| born.extend(all.keys().copied()));
         let plan = ahead.plan(|object| born.contains(&object));
         if plan.is_empty() {
             tracing::info!("PC renderer: mirror ahead: no saved target matches an unborn engine target (resolution or preset changed)");
@@ -1172,7 +1367,7 @@ impl Textures {
             return Some(now);
         }
         let clear = resources::cleared_to(object).filter(|_| CLEAR_VALUES.on());
-        let mut made = match self.make_there_with_casts(old.title, clear, old.lies_beside, false) {
+        let mut made = match self.make_there_with_casts(old.title, clear, old.lies_beside, false, None) {
             Ok(t) => t,
             Err(why) => {
                 self.could_not(why);
@@ -1181,26 +1376,15 @@ impl Textures {
         };
         made.laid = old.laid;
         let new = Arc::new(made);
-        let chosen = {
-            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
-            match all.get(&object) {
-                Some(cur) if cur.id == old.id => {
-                    let prev = all.insert(object, new.clone());
-                    let retire_prev = prev.filter(|p| !Self::is_anothers(&all, p));
-                    Ok((new.clone(), retire_prev))
-                }
-                Some(cur) if !cur.narrowed && cur.fits(&old.title) => Err(cur.clone()),
-                _ => {
-                    let prev = all.insert(object, new.clone());
-                    let retire_prev = prev.filter(|p| !Self::is_anothers(&all, p));
-                    Ok((new.clone(), retire_prev))
-                }
-            }
-        };
+        let chosen = self.by_object.with_write(object, |all| match all.get(&object) {
+            Some(cur) if cur.id == old.id => Ok((new.clone(), all.insert(object, new.clone()))),
+            Some(cur) if !cur.narrowed && cur.fits(&old.title) => Err(cur.clone()),
+            _ => Ok((new.clone(), all.insert(object, new.clone()))),
+        });
         match chosen {
             Ok((tex, prev)) => {
                 self.counts.widened.fetch_add(1, Relaxed);
-                if let Some(prev) = prev {
+                if let Some(prev) = prev.filter(|p| !self.is_anothers(p)) {
                     self.retire(prev);
                 }
                 Some(tex)
@@ -1350,18 +1534,18 @@ impl Textures {
 
     /// The same without what shaders write in its place ([`Tex::lacks_twins`]), for one the engine clears to `clear` ([`resources::cleared_to`]).
     fn make_for(&self, title: Shape, clear: Option<[u32; 5]>) -> Result<Tex, String> {
-        self.make_there_with_casts(title, clear, false, self.wants_narrow(None, &title))
+        self.make_there_with_casts(title, clear, false, self.wants_narrow(None, &title), None)
     }
 
     /// The same in the card's memory, or `beside` it in the PC's own, with explicit cast narrowing choice.
-    fn make_there_with_casts(&self, title: Shape, clear: Option<[u32; 5]>, beside: bool, narrow: bool) -> Result<Tex, String> {
+    fn make_there_with_casts(&self, title: Shape, clear: Option<[u32; 5]>, beside: bool, narrow: bool, alias_object: Option<usize>) -> Result<Tex, String> {
         let began = Instant::now();
-        let out = self.make_there_inner(title, clear, beside, narrow);
+        let out = self.make_there_inner(title, clear, beside, narrow, alias_object);
         slow::spent(On::Targets, began.elapsed());
         out
     }
 
-    fn make_there_inner(&self, title: Shape, clear: Option<[u32; 5]>, beside: bool, narrow: bool) -> Result<Tex, String> {
+    fn make_there_inner(&self, title: Shape, clear: Option<[u32; 5]>, beside: bool, narrow: bool, alias_object: Option<usize>) -> Result<Tex, String> {
         let (format, mut casts, flags, mut narrowed) = self.plan(&title, narrow);
         let near = self.cards.near.of(flags);
         let home = near.home();
@@ -1377,6 +1561,36 @@ impl Textures {
             Flags: D3D12_RESOURCE_FLAGS(flags as i32),
             ..Default::default()
         };
+        let planes_for = |f: u32| if matches!(f, 19 | 44) { 2 } else { 1 };
+        let needs_twins = |f: u32| title.flags & (DEPTH | UNORDERED) == DEPTH | UNORDERED && matches!(f, 19 | 39 | 53) && title.samples == 1;
+        // Try placed-heap aliasing for eligible single-subresource pool render targets (`XIAOHU_NATIVE_TARGET_ALIASING=1`).
+        let mut alias_slot: Option<Arc<super::alias::Slot>> = None;
+        let mut used = format;
+        let mut placed: Option<ID3D12Resource> = None;
+        if !beside
+            && self.alias.is_ready()
+            && let Some(object) = alias_object
+            && title.samples == 1
+            && title.mips <= 1
+            && title.slices() == 1
+            && planes_for(format) == 1
+            && !needs_twins(format)
+            && let Some(What::Texture { desc: raw_desc, address }) = resources::what(object)
+            && address != 0
+            && let Some(pool_bytes) = sizes::of(&raw_desc).map(|s| s.bytes).filter(|&b| b != 0)
+            && let Some(pages) = crate::system::memory::pool_pages_of(address, pool_bytes)
+        {
+            let d1 = desc(format, flags);
+            let clear_val = clear.and_then(|said| cleared(format, &casts, flags, said));
+            let cast_list: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+            if let Ok(Some((res, slot, _saved))) = self.alias.try_place(&self.cards.device, object, &d1, clear_val.as_ref(), &cast_list, &pages) {
+                if clear_val.is_some() {
+                    self.counts.cleared.fetch_add(1, Relaxed);
+                }
+                alias_slot = Some(slot);
+                placed = Some(res);
+            }
+        }
         let create_with = |format: u32, flags: u32, casts: &[u32], clear: Option<&D3D12_CLEAR_VALUE>| -> windows::core::Result<Option<ID3D12Resource>> {
             let list: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
             let mut r: Option<ID3D12Resource> = None;
@@ -1406,27 +1620,31 @@ impl Textures {
             create_with(format, flags, casts, None)
         };
         self.counts.drawn_into.fetch_add(u64::from(flags & (TARGET | DEPTH) != 0), Relaxed);
-        let mut used = format;
-        let mut made = super::promise::again(|| create(format, flags, &casts));
-        if !matches!(made, Ok(Some(_))) && !casts.is_empty() {
-            // Typeless shows as all of its family; only what other families read is lost.
-            casts.clear();
-            narrowed = false;
-            used = family(format);
-            made = create(used, flags, &[]);
-        }
-        let resource = match made {
-            Ok(Some(r)) => r,
-            Ok(None) => return Err(format!("{title:?}: nothing came back")),
-            Err(e) => return Err(format!("{title:?} as format {used}: {e}")),
+        let resource = match placed {
+            Some(r) => r,
+            None => {
+                let mut made = super::promise::again(|| create(format, flags, &casts));
+                if !matches!(made, Ok(Some(_))) && !casts.is_empty() {
+                    // Typeless shows as all of its family; only what other families read is lost.
+                    casts.clear();
+                    narrowed = false;
+                    used = family(format);
+                    made = create(used, flags, &[]);
+                }
+                match made {
+                    Ok(Some(r)) => r,
+                    Ok(None) => return Err(format!("{title:?}: nothing came back")),
+                    Err(e) => return Err(format!("{title:?} as format {used}: {e}")),
+                }
+            }
         };
         // SAFETY: a plain query of a live texture's description.
         let bytes = |format: u32, flags: u32| unsafe { self.cards.device.GetResourceAllocationInfo2(0, 1, &desc(format, flags), None) }.SizeInBytes;
         let all = bytes(used, flags);
-        let planes = if matches!(used, 19 | 44) { 2 } else { 1 };
+        let planes = planes_for(used);
         // (24-bit depth is copied to and from nothing else; the console has none.)
         let twins = OnceLock::new();
-        if title.flags & (DEPTH | UNORDERED) != DEPTH | UNORDERED || !matches!(used, 19 | 39 | 53) || title.samples != 1 {
+        if !needs_twins(used) {
             let _ = twins.set([None, None]);
         }
         // (All levels: the title may leave their number to the API.)
@@ -1455,6 +1673,10 @@ impl Textures {
             twins,
             bytes: all,
             beside: AtomicU64::new(0),
+            alias_slot,
+            really_written: AtomicBool::new(false),
+            writes: AtomicU32::new(0),
+            born_frame: stale::now(),
             in_place: None,
             laid: 0,
             used: stale::Used::now(),
@@ -1464,6 +1686,7 @@ impl Textures {
             back: 0,
             left: AtomicBool::new(false),
             shared: AtomicBool::new(false),
+            let_go: AtomicBool::new(false),
         })
     }
 
@@ -1472,13 +1695,16 @@ impl Textures {
     pub(super) fn moves(&self, full: Option<u32>) -> Vec<(usize, Arc<Tex>)> {
         let mut these = Vec::new();
         if self.lies_beside.load(Relaxed) {
-            let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
-            self.lies_beside.store(all.values().any(|t| t.lies_beside), Relaxed);
-            these.extend(all.iter().filter(|(_, t)| t.lies_beside && !t.used.is_least()).map(|(&o, t)| (o, t.clone())));
+            let mut any_beside = false;
+            self.by_object.for_each_shard(|all| {
+                any_beside |= all.values().any(|t| t.lies_beside);
+                these.extend(all.iter().filter(|(_, t)| t.lies_beside && !t.used.is_least()).map(|(&o, t)| (o, t.clone())));
+            });
+            self.lies_beside.store(any_beside, Relaxed);
         }
         if let Some(now) = full {
             // (What the title's processor reads in place is written for it; one with samples or shared is no picture that waits for anybody.)
-            let all: Vec<_> = self.all().into_iter().filter(|(_, t)| !t.lies_beside && !t.is_dead() && t.in_place.is_none() && !t.shared.load(Relaxed) && t.title.samples == 1).collect();
+            let all: Vec<_> = self.all().into_iter().filter(|(_, t)| !t.lies_beside && !t.is_dead() && t.in_place.is_none() && t.alias_slot.is_none() && !t.shared.load(Relaxed) && t.title.samples == 1).collect();
             let idle: Vec<_> = all.iter().map(|(_, t)| stale::Idle { bytes: t.all_bytes(), last: t.used.last(), back: t.back }).collect();
             let go = stale::go_beside(&idle, now);
             if super::limit::ordinary_has(go.iter().map(|&i| idle[i].bytes).sum()) {
@@ -1491,7 +1717,7 @@ impl Textures {
     /// One like `t` for its place, beside the card if that lies on it, and on the card if not. (Nothing is in it yet.)
     pub(super) fn elsewhere(&self, t: &Tex) -> Result<Arc<Tex>, String> {
         let beside = !t.lies_beside;
-        let new = self.make_there_with_casts(t.title, None, beside, t.narrowed)?;
+        let new = self.make_there_with_casts(t.title, None, beside, t.narrowed, None)?;
         if t.twins().iter().any(Option::is_some) {
             self.put_twins(&new)?;
             new.twins_shown.store(true, Relaxed);
@@ -1502,13 +1728,13 @@ impl Textures {
     /// `new` has everything that is in `old`, the texture of `object`, when the open list has run: it takes its place. `false`: the object has
     /// another one by now, or none. (Whichever goes, goes with the frames.)
     pub(super) fn takes_place(&self, object: usize, old: &Arc<Tex>, new: &Arc<Tex>) -> bool {
-        let took = match self.by_object.write().unwrap_or_else(|e| e.into_inner()).get_mut(&object) {
+        let took = self.by_object.with_write(object, |all| match all.get_mut(&object) {
             Some(t) if t.id == old.id => {
                 *t = new.clone();
                 true
             }
             _ => false,
-        };
+        });
         if took {
             self.lies_beside.fetch_or(new.lies_beside, Relaxed);
             old.left.store(true, Relaxed);
@@ -1584,12 +1810,13 @@ impl Textures {
         let mirror = self.mirror_ahead.as_ref().filter(|_| shape.drawn() && crate::engine::order::is_mirror() && (!narrow_casts() || narrow));
         let key = MirrorKey { shape, clear };
         let whole = |t: Tex| if twins_wait() { Ok(t) } else { self.put_twins(&t).map(|()| t) };
+        let alias_obj = (!matches!(words[11], 1 | 0x100)).then_some(object);
         let made = match mirror.and_then(|ahead| ahead.take(key)) {
             Some(t) => {
                 t.used.again();
                 whole(t).map(|t| (t, true))
             }
-            None => self.make_there_with_casts(shape, clear, false, narrow).and_then(whole).map(|t| (t, false)),
+            None => self.make_there_with_casts(shape, clear, false, narrow, alias_obj).and_then(whole).map(|t| (t, false)),
         };
         match made {
             Ok((mut t, shelved)) => {
@@ -1600,13 +1827,13 @@ impl Textures {
                 let raced = {
                     // (Not while dead ones leave: see there.)
                     let _leaving = dead.then(|| self.leaving.lock().unwrap_or_else(|e| e.into_inner()));
-                    let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
-                    if let Some(first) = there(&all) {
-                        Err(first)
-                    } else {
-                        // (What another object still aliases does not retire yet.)
-                        Ok(all.insert(object, t.clone()).filter(|t| !Self::is_anothers(&all, t)))
-                    }
+                    self.by_object.with_write(object, |all| {
+                        if let Some(first) = there(all) {
+                            Err(first)
+                        } else {
+                            Ok(all.insert(object, t.clone()))
+                        }
+                    })
                 };
                 let before = match raced {
                     Err(first) => {
@@ -1626,7 +1853,8 @@ impl Textures {
                         }
                         return Some(first);
                     }
-                    Ok(before) => before,
+                    // (What another object still aliases does not retire yet.)
+                    Ok(before) => before.filter(|t| !self.is_anothers(t)),
                 };
                 self.counts.made.fetch_add(1, Relaxed);
                 self.counts.in_place.fetch_add(t.in_place.is_some().into(), Relaxed);
@@ -1715,12 +1943,9 @@ impl Textures {
 
     /// Texture `id` is an object's no longer: it goes as said above. (The object may have another by now.)
     fn released(&self, object: usize, id: u32) {
-        let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
-        if all.get(&object).is_some_and(|t| t.id == id)
-            && let Some(t) = all.remove(&object)
-        {
-            let another = Self::is_anothers(&all, &t);
-            drop(all);
+        let removed = self.by_object.with_write(object, |all| all.get(&object).is_some_and(|t| t.id == id).then(|| all.remove(&object)).flatten());
+        if let Some(t) = removed {
+            let another = self.is_anothers(&t);
             self.counts.released.fetch_add(1, Relaxed);
             if !another {
                 self.retire(t);
@@ -1728,16 +1953,25 @@ impl Textures {
         }
     }
 
-    /// Whether another object in `all` still aliases `t`.
-    fn is_anothers(all: &Map<usize, Arc<Tex>>, t: &Arc<Tex>) -> bool {
-        t.shared.load(Relaxed) && all.values().any(|o| Arc::ptr_eq(o, t))
+    /// Whether another object in the table still aliases `t`.
+    fn is_anothers(&self, t: &Arc<Tex>) -> bool {
+        if !t.shared.load(Relaxed) {
+            return false;
+        }
+        let mut found = false;
+        self.by_object.for_each_shard(|all| {
+            if !found && all.values().any(|o| Arc::ptr_eq(o, t)) {
+                found = true;
+            }
+        });
+        found
     }
 
     /// The window shows `now` and showed `before` the previous frame. The engine draws into two in turn for
     /// console scanout; on PC the present completes on the same queue before the next frame draws, so matching
     /// targets can share one GPU texture and free the duplicate.
     pub(crate) fn share(&self, before: usize, now: usize) -> bool {
-        let plain = |t: &Tex| !t.depth() && !t.lacks_twins() && t.twins()[0].is_none() && t.in_place.is_none() && !t.dead.load(Relaxed) && !t.lies_beside;
+        let plain = |t: &Tex| !t.depth() && !t.lacks_twins() && t.twins()[0].is_none() && t.in_place.is_none() && t.alias_slot.is_none() && !t.dead.load(Relaxed) && !t.lies_beside;
         let alike = |a: &Tex, b: &Tex| (a.title, a.format, a.flags, a.laid) == (b.title, b.format, b.flags, b.laid) && a.casts == b.casts;
         let [had, has] = [before, now].map(|o| self.get(o));
         let (Some(had), Some(has)) = (had, has) else { return false };
@@ -1745,15 +1979,20 @@ impl Textures {
             return false;
         }
         let had_id = had.id;
-        let goes = {
-            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
-            if [(before, &had), (now, &has)].iter().any(|(o, t)| all.get(o).is_none_or(|its| its.id != t.id)) {
+        let swapped = self.by_object.with_two_writes(before, now, |a, b| {
+            let before_ok = a.get(&before).is_some_and(|its| its.id == had.id);
+            let now_ok = b.as_deref().unwrap_or(a).get(&now).is_some_and(|its| its.id == has.id);
+            if !before_ok || !now_ok {
                 return false;
             }
             has.shared.store(true, Relaxed);
-            all.insert(before, has);
-            !Self::is_anothers(&all, &had)
-        };
+            a.insert(before, has);
+            true
+        });
+        if !swapped {
+            return false;
+        }
+        let goes = !self.is_anothers(&had);
         self.counts.shares.fetch_add(1, Relaxed);
         if goes {
             self.counts.share_bytes.fetch_add(had.all_bytes(), Relaxed);
@@ -1768,7 +2007,11 @@ impl Textures {
     /// Each distinct texture once (de-duplicating shared aliases).
     fn each(&self) -> Vec<Arc<Tex>> {
         let mut seen = HashSet::new();
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().filter(|t| !t.shared.load(Relaxed) || seen.insert(t.id)).cloned().collect()
+        let mut out = Vec::new();
+        self.by_object.for_each_shard(|all| {
+            out.extend(all.values().filter(|t| !t.shared.load(Relaxed) || seen.insert(t.id)).cloned());
+        });
+        out
     }
 
     /// A list wrote these, which the title's processor reads in place.
@@ -1899,6 +2142,7 @@ impl Textures {
     }
 
     fn retire(&self, t: Arc<Tex>) {
+        t.let_go.store(true, Relaxed);
         if let Some(p) = &t.in_place {
             // (Nobody reads it there any more, and by the frame's end the memory may be somebody else's.)
             self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|o| o.id != t.id);
@@ -1988,7 +2232,7 @@ impl Textures {
     /// The texture of an object, if it has one.
     #[inline]
     pub(crate) fn get(&self, object: usize) -> Option<Arc<Tex>> {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()
+        self.by_object.with_read(object, |all| all.get(&object).cloned())
     }
 
     /// The same for whoever is about to write it or to copy out of it. It is no dead one from here on: that is said before anybody can take it for one
@@ -1999,12 +2243,11 @@ impl Textures {
     }
 
     fn touched_if(&self, object: usize, wanted: impl Fn(&Tex) -> bool) -> Option<Arc<Tex>> {
-        let (t, counted_least) = {
-            let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
+        let (t, counted_least) = self.by_object.with_read(object, |all| {
             let t = all.get(&object).filter(|t| wanted(t))?.clone();
             let counted_least = dead_may_go() && t.used.again();
-            (t, counted_least)
-        };
+            Some((t, counted_least))
+        })?;
         if counted_least {
             stale::count(&t.memory(), false);
             stale::used_again(t.all_bytes());
@@ -2061,35 +2304,46 @@ impl Textures {
         if let Some(ahead) = &self.mirror_ahead {
             ahead.frame(now);
         }
-        if let Some(now) = stale::frame() {
+        let stale_due = stale::frame();
+        if let Some(now) = stale_due {
             self.put_behind(now);
+        } else if (proactive_dead() || lazy_uav_birth()) && now.is_multiple_of(u64::from(PROACTIVE_EVERY)) {
+            self.put_behind(stale::now());
         }
-        if !hangs && now.is_multiple_of(DEAD_EVERY) && frees_dead() != Dead::None {
+        if !hangs && now.is_multiple_of(DEAD_EVERY) && (frees_dead() != Dead::None || proactive_dead() || lazy_uav_birth()) {
             self.dead_go_if_wanted(unseen);
         }
     }
 
     /// Notes which dead ones may go when the card is short. `lies`: where each of `all` lies; `over`: what [`stale::over_with`] says of it.
     fn note_dead(&self, which: Dead, all: &[(usize, Arc<Tex>)], lies: &[stale::Lies], over: &[bool], now: u32) {
-        // (What the processor reads in place, what is shared, and what was a texture of the files', is somebody's still.)
-        let theirs = |n: usize| all[n].0 >= 0x1_0000 && all[n].1.title.drawn() && all[n].1.in_place.is_none() && !all[n].1.shared.load(Relaxed);
-        let old = |n: usize| all[n].1.idle_for(now, dead_after()) && (which == Dead::All && over[n] || which != Dead::Buried && stale::written_over(&lies[n], lies));
+        // (What the processor reads in place, what is shared, what is aliased, and what was a texture of the files', is somebody's still.)
+        let theirs = |n: usize| all[n].0 >= 0x1_0000 && all[n].1.title.drawn() && all[n].1.in_place.is_none() && all[n].1.alias_slot.is_none() && !all[n].1.shared.load(Relaxed);
+        let old = |n: usize| which != Dead::None && all[n].1.idle_for(now, dead_after()) && (which == Dead::All && over[n] || which != Dead::Buried && stale::written_over(&lies[n], lies));
         let buried = if by_pages() { self.buried(all, lies, now, |n| theirs(n) && all[n].1.idle_for(now, buried_after())) } else { Vec::new() };
+        let lazy_uav = lazy_uav_birth();
         // (After how many frames: whoever lets them go looks at that once more.)
-        let after = |n: usize| {
+        let after = |n: usize| -> Option<(u32, bool)> {
             if !theirs(n) {
                 None
             } else if buried.get(n) == Some(&true) {
-                Some(buried_after())
+                Some((buried_after(), false))
+            } else if old(n) {
+                Some((dead_after(), false))
+            } else if lazy_uav && !all[n].1.was_written() && all[n].1.idle_for(now, UNWRITTEN_AFTER) {
+                Some((UNWRITTEN_AFTER, true))
             } else {
-                old(n).then(dead_after)
+                None
             }
         };
-        let mut these: Vec<(u64, usize, u32, u32)> = (0..all.len()).filter_map(|n| Some((all[n].1.all_bytes(), all[n].0, all[n].1.id, after(n)?))).collect();
+        let mut these: Vec<(u64, usize, u32, u32, bool)> = (0..all.len()).filter_map(|n| {
+            let (after_frames, is_unwritten) = after(n)?;
+            Some((all[n].1.all_bytes(), all[n].0, all[n].1.id, after_frames, is_unwritten))
+        }).collect();
         these.sort_unstable_by_key(|&(bytes, ..)| std::cmp::Reverse(bytes));
         self.counts.dead[0].store(these.len() as u64, Relaxed);
         self.counts.dead[1].store(these.iter().map(|t| t.0).sum(), Relaxed);
-        *self.dead.lock().unwrap_or_else(|e| e.into_inner()) = these.into_iter().map(|(_, object, id, after)| (object, id, after)).collect();
+        *self.dead.lock().unwrap_or_else(|e| e.into_inner()) = these.into_iter().map(|(_, object, id, after, is_unwritten)| (object, id, after, is_unwritten)).collect();
     }
 
     /// Which of `all` have no page left ([`stale::buried`]) and `may` go. (The pages of all targets are looked up for it: so only while memory is wanted and there is some to win.)
@@ -2171,10 +2425,14 @@ impl Textures {
     }
 
     fn dead_go_if_wanted(&self, unseen: impl FnOnce(&HashSet<u32>)) {
-        if self.dead.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-            return;
-        }
-        if self.wants_dead_now() {
+        let has_unwritten = {
+            let dead = self.dead.lock().unwrap_or_else(|e| e.into_inner());
+            if dead.is_empty() {
+                return;
+            }
+            lazy_uav_birth() && dead.iter().any(|&(_, _, _, is_unwritten)| is_unwritten)
+        };
+        if self.wants_dead_now() || has_unwritten {
             self.dead_go(stale::now(), unseen);
         }
     }
@@ -2190,23 +2448,36 @@ impl Textures {
     pub(super) fn dead_go(&self, now: u32, unseen: impl FnOnce(&HashSet<u32>)) -> (usize, u64) {
         let began = Instant::now();
         let _leaving = self.leaving.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut these, mut bytes): (Vec<(usize, Arc<Tex>)>, u64) = (Vec::new(), 0);
+        let (mut these, mut bytes, mut unw_count, mut unw_bytes): (Vec<(usize, Arc<Tex>)>, u64, u64, u64) = (Vec::new(), 0, 0, 0);
         {
             let mut dead = self.dead.lock().unwrap_or_else(|e| e.into_inner());
-            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
             while these.len() < DEAD_AT_ONCE && bytes < DEAD_BYTES {
-                let Some((object, id, after)) = dead.pop_front() else { break };
-                if all.get(&object).is_some_and(|t| t.id == id && t.idle_for(now, after))
-                    && let Some(t) = all.remove(&object)
-                {
+                let Some((object, id, after, is_unwritten)) = dead.pop_front() else { break };
+                let removed = self.by_object.with_write(object, |all| {
+                    if all.get(&object).is_some_and(|t| t.id == id && t.idle_for(now, after) && (!is_unwritten || !t.was_written())) {
+                        all.remove(&object)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(t) = removed {
                     t.dead.store(true, Release);
-                    bytes += t.all_bytes();
+                    let its = t.all_bytes();
+                    bytes += its;
+                    if is_unwritten {
+                        unw_count += 1;
+                        unw_bytes += its;
+                    }
                     these.push((object, t));
                 }
             }
         }
         if these.is_empty() {
             return (0, 0);
+        }
+        if unw_count > 0 {
+            self.counts.unwritten_freed[0].fetch_add(unw_count, Relaxed);
+            self.counts.unwritten_freed[1].fetch_add(unw_bytes, Relaxed);
         }
         self.went_dead.lock().unwrap_or_else(|e| e.into_inner()).extend(these.iter().map(|(object, _)| *object));
         unseen(&these.iter().map(|(_, t)| t.id).collect());
@@ -2229,7 +2500,7 @@ impl Textures {
     #[cfg(test)]
     pub(super) fn dead_goes_now(&self, object: usize, unseen: impl FnOnce(&HashSet<u32>)) -> bool {
         let Some(t) = self.get(object) else { return false };
-        *self.dead.lock().unwrap() = VecDeque::from([(object, t.id, dead_after())]);
+        *self.dead.lock().unwrap() = VecDeque::from([(object, t.id, dead_after(), false)]);
         self.dead_go(t.used.last() + dead_after(), unseen).0 == 1
     }
 
@@ -2274,7 +2545,7 @@ impl Textures {
                 t.touch();
             }
         });
-        if frees_dead() != Dead::None {
+        if frees_dead() != Dead::None || proactive_dead() || lazy_uav_birth() {
             self.note_dead(frees_dead(), &all, &lies, &over, now);
             self.leave_the_worlds(&all, now);
         }
@@ -2319,12 +2590,11 @@ impl Textures {
 
     /// Texture `id` goes if no list and no view has it, though its object stays: should the engine draw into that again, it gets another one. Its bytes.
     fn goes_if_nobody_has_it(&self, object: usize, id: u32) -> Option<u64> {
-        let gone = {
-            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+        let gone = self.by_object.with_write(object, |all| {
             // (Whoever wants it gets it out of here, and nobody can now.)
             let alone = all.get(&object).is_some_and(|t| t.id == id && Arc::strong_count(t) == 1);
             if alone { all.remove(&object) } else { None }
-        }?;
+        })?;
         let bytes = gone.all_bytes();
         self.retire(gone);
         Some(bytes)
@@ -2400,12 +2670,96 @@ impl Textures {
 
     /// Every texture there is, for the debug view.
     pub(crate) fn all(&self) -> Vec<(usize, Arc<Tex>)> {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&o, t)| (o, t.clone())).collect()
+        let mut out = Vec::new();
+        self.by_object.for_each_shard(|all| out.extend(all.iter().map(|(&o, t)| (o, t.clone()))));
+        out
     }
 
-    /// The bytes of those that are there.
+    /// The bytes of those that are there (counting shared aliasing heaps once).
     pub(super) fn bytes_there(&self) -> u64 {
-        self.each().iter().map(|t| t.all_bytes()).sum()
+        let mut seen_heaps = HashSet::new();
+        self.each().iter().map(|t| t.unique_bytes(&mut seen_heaps)).sum()
+    }
+
+    /// Proactive dead-reclamation summary when `XIAOHU_NATIVE_FREE_DEAD_PROACTIVE=1`.
+    fn proactive_line(&self) -> String {
+        if !proactive_dead() {
+            return String::new();
+        }
+        let [_, _, n, bytes, _, _, anew, again, _] = self.counts.dead.each_ref().map(|v| v.load(Relaxed));
+        format!(
+            "; proactive dead reclamation: {n} targets freed ({} MiB saved, {anew} remade with {} MiB; {PROACTIVE_DEAD}=1)",
+            bytes >> 20,
+            again >> 20
+        )
+    }
+
+    /// Never-written target reclamation summary when `XIAOHU_NATIVE_LAZY_UAV_BIRTH=1`.
+    fn unwritten_line(&self) -> String {
+        if !lazy_uav_birth() {
+            return String::new();
+        }
+        let [n, bytes] = self.counts.unwritten_freed.each_ref().map(|v| v.load(Relaxed));
+        format!("; lazy unwritten targets: {n} freed ({} MiB saved; {LAZY_UAV}=1)", bytes >> 20)
+    }
+
+    /// Top-40 largest live drawn textures when `XIAOHU_NATIVE_TEXTURE_CENSUS=1`.
+    fn census_line(&self) -> String {
+        if !census_on() {
+            return String::new();
+        }
+        let all = self.all();
+        let now = stale::now();
+        let lies = lies(&all);
+        let mut rows: Vec<(u64, String)> = Vec::with_capacity(all.len());
+        let (mut never_n, mut never_bytes) = (0u32, 0u64);
+        for ((_, t), l) in all.iter().zip(&lies) {
+            let total = t.all_bytes();
+            let wrote = t.was_written();
+            if !wrote {
+                never_n += 1;
+                never_bytes += total;
+            }
+            let mut flags = String::new();
+            if t.flags & TARGET != 0 { flags.push_str("RT|"); }
+            if t.flags & DEPTH != 0 { flags.push_str("DS|"); }
+            if t.flags & UNORDERED != 0 { flags.push_str("UAV|"); }
+            if flags.ends_with('|') { flags.pop(); }
+            if flags.is_empty() { flags.push('-'); }
+            let twin_mib = t.beside.load(Relaxed) >> 20;
+            let twin = if twin_mib > 0 { format!("+{twin_mib}t") } else { String::new() };
+            let pool = if crate::system::memory::in_pool(l.at) {
+                let p = crate::system::memory::pool_pages_of(l.at, l.bytes).map_or(0, |b| b.len());
+                if p > 0 { format!("pool({p}p)") } else { "pool".into() }
+            } else {
+                "ded".into()
+            };
+            let aliased = if t.alias_slot.is_some() { ",aliased" } else { "" };
+            let age = now.saturating_sub(t.used.last());
+            let w = if wrote { format!("w{}", t.writes.load(Relaxed)) } else { "NEVER".into() };
+            rows.push((
+                total,
+                format!(
+                    "tex{} {}x{}x{} m{} f{} {:.1}MiB{twin} [{flags} {w} born={} age={age} {pool}{aliased}]",
+                    t.id,
+                    t.title.width,
+                    t.title.height,
+                    t.title.depth,
+                    t.title.mips,
+                    t.title.format,
+                    total as f64 / (1024.0 * 1024.0),
+                    t.born_frame,
+                ),
+            ));
+        }
+        rows.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+        let top40: Vec<String> = rows.into_iter().take(40).enumerate().map(|(i, (_, s))| format!("#{} {s}", i + 1)).collect();
+        format!(
+            "; texture census ({CENSUS}=1): {never_n} never-written ({} MiB); top {}: {}",
+            never_bytes >> 20,
+            top40.len(),
+            top40.join("; ")
+        )
     }
 
     /// How many depth textures have what shaders write beside them, how many wait for that, and how often there was no memory for it.
@@ -2414,10 +2768,12 @@ impl Textures {
             return String::new();
         }
         let (mut have, mut bytes, mut wait) = (0u32, 0, 0u32);
-        for t in self.by_object.read().unwrap_or_else(|e| e.into_inner()).values() {
-            let beside = t.beside.load(Relaxed);
-            (have, bytes, wait) = (have + u32::from(beside != 0), bytes + beside, wait + u32::from(t.lacks_twins()));
-        }
+        self.by_object.for_each_shard(|all| {
+            for t in all.values() {
+                let beside = t.beside.load(Relaxed);
+                (have, bytes, wait) = (have + u32::from(beside != 0), bytes + beside, wait + u32::from(t.lacks_twins()));
+            }
+        });
         format!("; what shaders write beside depth textures: {have} have it with {} MiB, {wait} do without, {} times there was no memory for it", bytes >> 20, self.counts.twins_refused.load(Relaxed))
     }
 
@@ -2427,7 +2783,8 @@ impl Textures {
 
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
-        let (there, bytes) = self.each().iter().fold((0, 0), |(n, all), t| (n + 1, all + t.all_bytes()));
+        let mut seen_heaps = HashSet::new();
+        let (there, bytes) = self.each().iter().fold((0, 0), |(n, all), t| (n + 1, all + t.unique_bytes(&mut seen_heaps)));
         let [shares, share_bytes] = [&c.shares, &c.share_bytes].map(|n| n.load(Relaxed));
         let shared = if shares > 0 { format!("; {shares} shown in turn share one texture ({} MiB saved)", share_bytes >> 20) } else { String::new() };
         format!(
@@ -2449,7 +2806,17 @@ impl Textures {
             c.rows_later.load(Relaxed),
             c.rows_left.load(Relaxed),
             c.left_bytes.load(Relaxed) >> 20,
-            self.old_ones() + &self.twins_line() + &self.dead_line() + &went() + &self.pool_line() + &self.mirror_ahead_line() + &shared
+            self.old_ones()
+                + &self.twins_line()
+                + &self.dead_line()
+                + &self.proactive_line()
+                + &self.unwritten_line()
+                + &self.alias.line()
+                + &went()
+                + &self.pool_line()
+                + &self.mirror_ahead_line()
+                + &shared
+                + &self.census_line()
         )
     }
 }
@@ -2486,6 +2853,12 @@ mod tests {
         pub(super) static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
         /// Forces [`narrow_casts`] on for this thread.
         pub(super) static NARROW_CASTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Forces [`proactive_dead`] on for this thread.
+        pub(super) static PROACTIVE_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Forces [`lazy_uav_birth`] on for this thread.
+        pub(super) static LAZY_UAV_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Forces [`census_on`] on for this thread.
+        pub(super) static CENSUS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn words(dimension: u32, width: u32, height: u32, depth: u32, mips: u32, format: u32, samples: u32, flags: u32) -> [u32; 14] {
@@ -3171,5 +3544,98 @@ mod tests {
         }
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn live_table_shards_distribute_keys_and_support_two_shard_swaps() {
+        for (sharded, turns) in [(false, false), (true, false), (true, true)] {
+            let table: LiveTable<u32> = LiveTable::new(sharded, turns);
+            assert_eq!(table.shards.len(), if sharded { 32 } else { 1 });
+            assert!(align_of::<LiveShard<u32>>() >= 64);
+            let keys: Vec<usize> = (0..256).map(|i| 0x1_0000_0000 + i * 0x100).collect();
+            for (n, &k) in keys.iter().enumerate() {
+                table.with_write(k, |m| {
+                    m.insert(k, n as u32);
+                });
+            }
+            if sharded {
+                let used = table.shards.iter().filter(|s| !s.0.read().unwrap().is_empty()).count();
+                assert!(used >= 24, "expected keys spread across shards, got {used}");
+            }
+            for (n, &k) in keys.iter().enumerate() {
+                assert_eq!(table.with_read(k, |m| m.get(&k).copied()), Some(n as u32));
+            }
+            // Two-shard swap in both shard index orders and same-shard order.
+            let (a, b) = (keys[0], keys[1]);
+            table.with_two_writes(a, b, |ma, mb| {
+                let vb = mb.as_deref().unwrap_or(ma)[&b];
+                ma.insert(a, vb);
+            });
+            assert_eq!(table.with_read(a, |m| m.get(&a).copied()), Some(1));
+            table.with_two_writes(b, a, |mb, ma| {
+                let va = ma.as_deref().unwrap_or(mb)[&a];
+                mb.insert(b, va + 10);
+            });
+            assert_eq!(table.with_read(b, |m| m.get(&b).copied()), Some(11));
+            let mut total = 0usize;
+            table.for_each_shard(|m| total += m.len());
+            assert_eq!(total, keys.len());
+        }
+    }
+
+    #[test]
+    fn proactive_dead_lazy_uav_and_census_switches_are_off_by_default_and_reclaim_correctly() {
+        if std::env::var_os(PROACTIVE_DEAD).is_none() {
+            assert!(!proactive_dead());
+        }
+        if std::env::var_os(LAZY_UAV).is_none() {
+            assert!(!lazy_uav_birth());
+        }
+        if std::env::var_os(CENSUS).is_none() {
+            assert!(!census_on());
+        }
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let desc = words(3, 512, 512, 1, 1, 28, 1, TARGET | UNORDERED);
+
+        // Create two targets: one really written, one never written.
+        let obj_written = 0x2_1000;
+        let obj_unwritten = 0x2_2000;
+        let t_w = textures.of(obj_written, &desc).expect("written target");
+        t_w.mark_written();
+        let t_u = textures.of(obj_unwritten, &desc).expect("unwritten target");
+        assert!(t_w.was_written() && !t_u.was_written());
+
+        // Census reports both targets and flags the unwritten one as NEVER.
+        struct Reset(bool, bool, bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PROACTIVE_ON.set(self.0);
+                LAZY_UAV_ON.set(self.1);
+                CENSUS_ON.set(self.2);
+            }
+        }
+        let _reset = Reset(PROACTIVE_ON.replace(false), LAZY_UAV_ON.replace(true), CENSUS_ON.replace(true));
+        let census = textures.census_line();
+        assert!(census.contains("1 never-written") && census.contains("NEVER") && census.contains("w1"), "{census}");
+
+        // Under LAZY_UAV_BIRTH, after UNWRITTEN_AFTER idle frames only the unwritten target is queued and reclaimed.
+        let now = t_u.used.last().saturating_add(UNWRITTEN_AFTER + 10);
+        let all = textures.all();
+        let l = lies(&all);
+        let over = vec![false; all.len()];
+        textures.note_dead(Dead::None, &all, &l, &over, now);
+        let (freed_n, freed_bytes) = textures.dead_go(now, |_| {});
+        assert_eq!(freed_n, 1);
+        assert!(freed_bytes > 0);
+        assert!(textures.get(obj_written).is_some(), "written target must stay");
+        assert!(textures.get(obj_unwritten).is_none(), "never-written target must be reclaimed");
+        assert!(textures.unwritten_line().contains("1 freed"), "{}", textures.unwritten_line());
+
+        // Proactive switch enables proactive wants_dead_now and shorter dead_after threshold.
+        PROACTIVE_ON.set(true);
+        assert!(textures.wants_dead_now());
+        assert_eq!(dead_after(), PROACTIVE_AFTER);
+        assert_eq!(buried_after(), PROACTIVE_AFTER);
     }
 }

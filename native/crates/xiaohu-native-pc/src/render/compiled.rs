@@ -38,6 +38,15 @@ const ENTRY: usize = 48;
 const WAITING: usize = 256;
 /// Others may read the files, not write them.
 const SHARE_READ: u32 = 1;
+/// Others may do with the files what they like: read, write, delete.
+const SHARE_ALL: u32 = 7;
+
+/// `XIAOHU_NATIVE_COMPILED_READ_ONLY=1` (off by default): fall back to opening an existing
+/// pipeline cache read-only if another program (such as a scanner) holds a lock on it.
+pub(super) fn read_only_fallback_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_COMPILED_READ_ONLY"))
+}
 
 pub(super) type Name = u128;
 
@@ -63,6 +72,8 @@ pub(crate) struct Compiled {
 #[derive(Default)]
 struct Counts {
     found: AtomicU64,
+    /// What the driver made anew, written by now or not.
+    new: AtomicU64,
     refused: AtomicU64,
     damaged: AtomicU64,
     written: AtomicU64,
@@ -158,6 +169,30 @@ fn read_all(file: &File, bytes: &mut [u8], mut at: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Both files begin with `head`.
+fn heads_match(code: &File, list: &File, head: &[u8; HEAD]) -> bool {
+    [code, list].iter().all(|f| {
+        let mut have = [0; HEAD];
+        read_all(f, &mut have, 0).is_ok() && have == *head
+    })
+}
+
+/// Reads all contiguous, verified entries from `list` that lie within `code`.
+fn scan_entries(code: &File, list: &File) -> std::io::Result<(HashMap<Name, Place>, u64, u64)> {
+    let code_len = code.metadata()?.len();
+    let list_len = list.metadata()?.len();
+    let mut entries = vec![0; (list_len as usize).saturating_sub(HEAD)];
+    read_all(list, &mut entries, HEAD as u64)?;
+    let mut known = HashMap::new();
+    let (mut whole, mut end) = (0usize, HEAD as u64);
+    for e in entries.as_chunks::<ENTRY>().0 {
+        let Some((name, p)) = read_entry(e).filter(|(_, p)| p.at >= HEAD as u64 && p.at.checked_add(p.len).is_some_and(|to| to <= code_len)) else { break };
+        known.insert(name, p);
+        (whole, end) = (whole + 1, end.max(p.at + p.len));
+    }
+    Ok((known, (HEAD + whole * ENTRY) as u64, end))
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -174,26 +209,12 @@ impl Compiled {
         };
         let (code, list) = (file(CODE)?, file(LIST)?);
         let of = |e: std::io::Error| format!("the kept pipelines in {}: {e}", folder.display());
-        let heads = [&code, &list].map(|f| {
-            let mut have = [0; HEAD];
-            read_all(f, &mut have, 0).is_ok() && have == head
-        });
-        if heads != [true; 2] {
+        if !heads_match(&code, &list, &head) {
             for f in [&code, &list] {
                 f.set_len(0).and_then(|()| write_all(f, &head, 0)).map_err(of)?;
             }
         }
-        let code_len = code.metadata().map_err(of)?.len();
-        let mut entries = vec![0; (list.metadata().map_err(of)?.len() as usize).saturating_sub(HEAD)];
-        read_all(&list, &mut entries, HEAD as u64).map_err(of)?;
-        let mut known = HashMap::new();
-        let (mut whole, mut end) = (0, HEAD as u64);
-        for e in entries.as_chunks::<ENTRY>().0 {
-            let Some((name, p)) = read_entry(e).filter(|(_, p)| p.at >= HEAD as u64 && p.at.checked_add(p.len).is_some_and(|to| to <= code_len)) else { break };
-            known.insert(name, p);
-            (whole, end) = (whole + 1, end.max(p.at + p.len));
-        }
-        let mut list_end = (HEAD + whole * ENTRY) as u64;
+        let (known, mut list_end, mut end) = scan_entries(&code, &list).map_err(of)?;
         code.set_len(end).and_then(|()| list.set_len(list_end)).map_err(of)?;
 
         let (code, known, counts) = (Arc::new(code), Arc::new(Mutex::new(known)), Arc::<Counts>::default());
@@ -226,6 +247,33 @@ impl Compiled {
         Ok(Compiled { code, known, coming, to_write: Some(to_write), writer: Some(writer), counts })
     }
 
+    /// Opens an existing pipeline cache read-only when another program (e.g. a scanner or backup tool)
+    /// holds a lock on it. Leaves the files untouched; every blob read is checksum-verified.
+    pub(crate) fn open_to_read(folder: &Path, head: [u8; HEAD]) -> Result<Compiled, String> {
+        let file = |name: &str| {
+            let path = folder.join(name);
+            OpenOptions::new().read(true).share_mode(SHARE_ALL).open(&path).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        let (code, list) = (file(CODE)?, file(LIST)?);
+        if !heads_match(&code, &list, &head) {
+            return Err(format!("the kept pipelines in {}: of another card, driver or Direct3D", folder.display()));
+        }
+        let (known, ..) = scan_entries(&code, &list).map_err(|e| format!("the kept pipelines in {}: {e}", folder.display()))?;
+        Ok(Compiled {
+            code: Arc::new(code),
+            known: Arc::new(Mutex::new(known)),
+            coming: Arc::default(),
+            to_write: None,
+            writer: None,
+            counts: Arc::default(),
+        })
+    }
+
+    /// Whether newly compiled pipelines are persisted (`open`); false for `open_to_read`.
+    pub(crate) fn keeps(&self) -> bool {
+        self.to_write.is_some()
+    }
+
     /// Something is kept under a name, or will be soon.
     pub(crate) fn has(&self, name: Name) -> bool {
         lock(&self.coming).contains(&name) || lock(&self.known).contains_key(&name)
@@ -250,6 +298,7 @@ impl Compiled {
 
     /// Keeps what was made. It is written soon.
     pub(super) fn put(&self, name: Name, blob: Vec<u8>) {
+        self.counts.new.fetch_add(1, Relaxed);
         if blob.is_empty() {
             self.counts.not_written.fetch_add(1, Relaxed);
             return;
@@ -259,6 +308,11 @@ impl Compiled {
             lock(&self.coming).remove(&name);
             self.counts.not_written.fetch_add(1, Relaxed);
         }
+    }
+
+    /// How many pipelines the driver made anew since this cache was opened.
+    pub(super) fn new_ones(&self) -> u64 {
+        self.counts.new.load(Relaxed)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -368,6 +422,38 @@ pub(super) mod tests {
         // Another driver: nothing of it is of use.
         assert_eq!(open(2).len(), 0);
         assert_eq!((size(CODE), size(LIST)), (HEAD as u64, HEAD as u64));
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn locked_cache_can_be_opened_read_only_without_modifying_files() {
+        let at = folder("compiled-readonly");
+        let head = |driver: u8| {
+            let mut h = [9; HEAD];
+            h[30] = driver;
+            h
+        };
+        let kept = Compiled::open(&at, head(1)).unwrap();
+        assert!(kept.keeps() && kept.new_ones() == 0);
+        kept.put(1, blob(1, 1024));
+        kept.put(2, blob(2, 2048));
+        assert_eq!(kept.new_ones(), 2);
+        drop(kept);
+
+        // Hold both files open with SHARE_READ (as a virus scanner or backup tool would).
+        let locked = [CODE, LIST].map(|name| OpenOptions::new().read(true).share_mode(SHARE_READ).open(at.join(name)).unwrap());
+        let sizes = || [CODE, LIST].map(|name| std::fs::metadata(at.join(name)).unwrap().len());
+        let before = sizes();
+        assert!(Compiled::open(&at, head(1)).is_err());
+
+        let read = Compiled::open_to_read(&at, head(1)).expect("read-only fallback succeeds");
+        assert!(!read.keeps() && read.len() == 2 && read.get(1) == Some(blob(1, 1024)) && read.get(2) == Some(blob(2, 2048)));
+        read.put(3, blob(3, 512));
+        assert!(!read.has(3) && read.not_written() == 1);
+        assert!(Compiled::open_to_read(&at, head(2)).is_err());
+        drop((read, locked));
+        assert_eq!(sizes(), before);
+        assert!(Compiled::open_to_read(&at.join("missing"), head(1)).is_err());
         let _ = std::fs::remove_dir_all(&at);
     }
 

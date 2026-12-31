@@ -306,6 +306,34 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "F12",
     },
     ControlMeta {
+        key: "toggle_on_foot",
+        aliases: &["ToggleOnFoot"],
+        label: "Keyboard driving (hotkey)",
+        about: "Switches keys between driving and on-foot actions while playing. F5 by default; Delete frees the key.",
+        default_text: "F5",
+    },
+    ControlMeta {
+        key: "toggle_cursor_lock",
+        aliases: &["ToggleCursorLock"],
+        label: "Release mouse (hotkey)",
+        about: "Releases the mouse cursor from the game window and captures it again. F6 by default; Delete frees the key.",
+        default_text: "F6",
+    },
+    ControlMeta {
+        key: "toggle_first_person",
+        aliases: &["ToggleFirstPerson"],
+        label: "First-person view (hotkey)",
+        about: "Switches between first-person and third-person view. F7 by default; Delete frees the key.",
+        default_text: "F7",
+    },
+    ControlMeta {
+        key: "cycle_auto_center",
+        aliases: &["CycleAutoCenter"],
+        label: "Vehicle auto-center (hotkey)",
+        about: "Cycles the vehicle camera auto-center modes. F8 by default; Delete frees the key.",
+        default_text: "F8",
+    },
+    ControlMeta {
         key: "headlights",
         aliases: &[],
         label: "Headlights (in vehicle)",
@@ -899,6 +927,10 @@ const LINES: &[(&str, &[&str])] = &[
     ("AircraftYawRight", &["flight_yaw_right"]),
     ("AircraftPitchForward", &["flight_pitch_down"]),
     ("AircraftPitchBack", &["flight_pitch_up"]),
+    ("ToggleOnFoot", &["toggle_on_foot"]),
+    ("ToggleCursorLock", &["toggle_cursor_lock"]),
+    ("ToggleFirstPerson", &["toggle_first_person"]),
+    ("CycleAutoCenter", &["cycle_auto_center"]),
 ];
 
 /// Rows that are lines of Xiaohu Native's own file here too.

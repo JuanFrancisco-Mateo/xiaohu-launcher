@@ -71,6 +71,73 @@ static ROUNDS_ON_RADV: (u64, &[&[u8]]) = (0x0aa7_9340_9479_4dbf, &[include_bytes
 /// For NVIDIA's cards on Windows alone when `XIAOHU_NATIVE_FAST_SUN_ALPHA=1`, and not where the driver makes it wrong ([`sun_holds`]).
 static SUN_ON_NVIDIA: (u64, &[&[u8]]) = (0xab54_55fc_6abb_804f, &[include_bytes!("../../shaders/programs/ab5455fc6abb804f.dxil")]);
 
+/// Steady indirect-light temporal resolve (`XIAOHU_NATIVE_STEADY_INDIRECT_LIGHT=1`, off by default) and its
+/// steadier foliage variant (`XIAOHU_NATIVE_STEADY_LEAVES=1`, off by default), matching the NVIDIA tabled pack.
+const STEADY_LIGHT_SWITCH: &str = "XIAOHU_NATIVE_STEADY_INDIRECT_LIGHT";
+const STEADY_LEAVES_SWITCH: &str = "XIAOHU_NATIVE_STEADY_LEAVES";
+static STEADY_LIGHT: (u64, &[&[u8]]) = (0x34fb_51b8_a031_2e82, &[include_bytes!("../../shaders/programs/34fb51b8a0312e82.steady.tabled.dxil")]);
+static STEADY_LIGHT_LEAVES: (u64, &[&[u8]]) = (0x34fb_51b8_a031_2e82, &[include_bytes!("../../shaders/programs/34fb51b8a0312e82.steady_leaves.tabled.dxil")]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteadyMode {
+    Off,
+    Standard,
+    Leaves,
+}
+
+fn steady_mode_from(steady: Option<&str>, leaves: Option<&str>, half_gather: bool, radeon: bool) -> SteadyMode {
+    if half_gather || radeon {
+        return SteadyMode::Off;
+    }
+    let on = |raw: Option<&str>| raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    if on(leaves) {
+        SteadyMode::Leaves
+    } else if on(steady) {
+        SteadyMode::Standard
+    } else {
+        SteadyMode::Off
+    }
+}
+
+fn steady_mode() -> SteadyMode {
+    let half_gather = xiaohu_native_core::switch::on("XIAOHU_NATIVE_GI_HALF_GATHER") || super::faster_rays::asks("XIAOHU_NATIVE_GI_HALF_GATHER");
+    steady_mode_from(
+        std::env::var(STEADY_LIGHT_SWITCH).ok().as_deref(),
+        std::env::var(STEADY_LEAVES_SWITCH).ok().as_deref(),
+        half_gather,
+        super::card::radeon().is_some(),
+    )
+}
+
+fn steady_for(mode: SteadyMode, hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
+    let entry = match mode {
+        SteadyMode::Off => return None,
+        SteadyMode::Standard => &STEADY_LIGHT,
+        SteadyMode::Leaves => &STEADY_LIGHT_LEAVES,
+    };
+    among([entry], hash, stage, code)
+}
+
+/// Radeon-safe local-lamp shadow compute shader (`07c93bfb77fecebb`) that replaces the shared LDS wave-counter
+/// atomic with `SV_GroupIndex` while keeping `careful_rays.hlsli` ray guards (`XIAOHU_NATIVE_RADEON_LAMP_WAVES=1`, off by default).
+const RADEON_LAMP_WAVES_SWITCH: &str = "XIAOHU_NATIVE_RADEON_LAMP_WAVES";
+static RADEON_LAMP_WAVES: (u64, &[&[u8]]) = (0x07c9_3bfb_77fe_cebb, &[include_bytes!("../../shaders/programs/07c93bfb77fecebb.radeon.dxil")]);
+
+fn radeon_lamp_waves_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn radeon_lamp_waves_on() -> bool {
+    radeon_lamp_waves_from(std::env::var(RADEON_LAMP_WAVES_SWITCH).ok().as_deref())
+}
+
+fn radeon_lamp_waves_for(enabled: bool, is_radeon: bool, hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
+    if !enabled || !is_radeon {
+        return None;
+    }
+    among([&RADEON_LAMP_WAVES], hash, stage, code)
+}
+
 /// Of [`RENEWED`], what a pack for a Radeon has in a form of its own (`xiaohu-native-pack`, `radeon.rs`): what is here would take the care for its rays
 /// away again, or the reflections' mask that goes by the whole number of the frame.
 const OWN_ON_RADEON: [u64; 6] = [
@@ -102,6 +169,14 @@ pub(super) fn drawn_with(vendor: u32, name: &str, driver: u64, wine: bool) {
     }
     if sun {
         tracing::info!("PC renderer: sun shadows through coloured casters use the fast NVIDIA program (XIAOHU_NATIVE_FAST_SUN_ALPHA=1)");
+    }
+    match steady_mode() {
+        SteadyMode::Standard => tracing::info!("PC renderer: steady indirect light temporal resolve is on ({STEADY_LIGHT_SWITCH}=1)"),
+        SteadyMode::Leaves => tracing::info!("PC renderer: steady indirect light temporal resolve with steadier foliage is on ({STEADY_LEAVES_SWITCH}=1)"),
+        SteadyMode::Off => {}
+    }
+    if vendor == AMD && radeon_lamp_waves_on() {
+        tracing::info!("PC renderer: Radeon local-lamp shadow shader uses deterministic SV_GroupIndex wave IDs ({RADEON_LAMP_WAVES_SWITCH}=1)");
     }
 }
 
@@ -158,11 +233,19 @@ const NOT_ON_AMDS: u64 = 0xf0c9_1b4d_2578_f5bf;
 
 /// The newer code for program `hash`, of which a pack has `code`.
 pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
-    if (hash == NOT_ON_AMDS || OWN_ON_RADEON.contains(&hash)) && super::card::radeon().is_some() {
+    let is_radeon = super::card::radeon().is_some();
+    if let Some(fixed) = radeon_lamp_waves_for(radeon_lamp_waves_on(), is_radeon, hash, stage, code) {
+        return Some(fixed);
+    }
+    if (hash == NOT_ON_AMDS || OWN_ON_RADEON.contains(&hash)) && is_radeon {
         return None;
     }
     let normals = super::rays::wants_normals() && super::card::radeon().is_none();
-    normals.then(|| among(&NORMALS, hash, stage, code)).flatten().or_else(|| on([RADV.load(Relaxed), SUN.load(Relaxed)], hash, stage, code))
+    normals
+        .then(|| among(&NORMALS, hash, stage, code))
+        .flatten()
+        .or_else(|| steady_for(steady_mode(), hash, stage, code))
+        .or_else(|| on([RADV.load(Relaxed), SUN.load(Relaxed)], hash, stage, code))
 }
 
 /// `apart`: whether [`ROUNDS_ON_RADV`] and [`SUN_ON_NVIDIA`] run.
@@ -335,5 +418,53 @@ mod tests {
             let program = pack.program(hash, Stage::Compute).unwrap();
             assert!(forms.iter().any(|f| **f == program.code[..]), "{hash:016x}");
         }
+    }
+
+    #[test]
+    fn steady_indirect_light_defaults_off_and_matches_tabled_bindings() {
+        let [std_dxil, leaves_dxil] = [STEADY_LIGHT.1[0], STEADY_LIGHT_LEAVES.1[0]];
+        for dxil in [std_dxil, leaves_dxil] {
+            assert!(dxil.starts_with(b"DXBC") && u32::from_le_bytes(dxil[24..28].try_into().unwrap()) as usize == dxil.len());
+            assert!(!declared(dxil).unwrap().is_empty());
+        }
+        assert_eq!(declared(std_dxil), declared(leaves_dxil));
+        assert_eq!(steady_mode_from(None, None, false, false), SteadyMode::Off);
+        assert_eq!(steady_mode_from(Some("0"), Some("off"), false, false), SteadyMode::Off);
+        assert_eq!(steady_mode_from(Some("1"), None, false, false), SteadyMode::Standard);
+        assert_eq!(steady_mode_from(None, Some("1"), false, false), SteadyMode::Leaves);
+        assert_eq!(steady_mode_from(Some("1"), Some("1"), false, false), SteadyMode::Leaves);
+        assert_eq!(steady_mode_from(Some("1"), None, true, false), SteadyMode::Off);
+        assert_eq!(steady_mode_from(Some("1"), None, false, true), SteadyMode::Off);
+        let hash = STEADY_LIGHT.0;
+        assert!(steady_for(SteadyMode::Off, hash, Stage::Compute, std_dxil).is_none());
+        assert_eq!(steady_for(SteadyMode::Standard, hash, Stage::Compute, std_dxil).map(<[u8]>::as_ptr), Some(std_dxil.as_ptr()));
+        assert_eq!(steady_for(SteadyMode::Leaves, hash, Stage::Compute, std_dxil).map(<[u8]>::as_ptr), Some(leaves_dxil.as_ptr()));
+        assert!(steady_for(SteadyMode::Standard, hash, Stage::Pixel, std_dxil).is_none());
+        assert!(of(hash, Stage::Compute, std_dxil).is_none(), "off by default until opted in");
+    }
+
+    #[test]
+    fn radeon_lamp_waves_defaults_off_and_replaces_only_on_radeon_when_opted_in() {
+        let (hash, forms) = RADEON_LAMP_WAVES;
+        let dxil = forms[0];
+        assert!(dxil.starts_with(b"DXBC") && u32::from_le_bytes(dxil[24..28].try_into().unwrap()) as usize == dxil.len());
+        assert!(traces(dxil));
+        let base_dxil = RENEWED.iter().find(|r| r.0 == hash).unwrap().1[0];
+        assert_eq!(declared(dxil), declared(base_dxil));
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!radeon_lamp_waves_from(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some(" ON "), Some("true"), Some("yes")] {
+            assert!(radeon_lamp_waves_from(on), "{on:?}");
+        }
+        assert!(radeon_lamp_waves_for(false, true, hash, Stage::Compute, dxil).is_none());
+        assert!(radeon_lamp_waves_for(true, false, hash, Stage::Compute, dxil).is_none());
+        assert!(radeon_lamp_waves_for(true, true, hash, Stage::Pixel, dxil).is_none());
+        assert_eq!(radeon_lamp_waves_for(true, true, hash, Stage::Compute, dxil).map(<[u8]>::as_ptr), Some(dxil.as_ptr()));
+        // Must not replace a non-tracing pack entry.
+        let mut without = dxil.to_vec();
+        let wants = part(&without, b"SFI0").unwrap().as_ptr() as usize - without.as_ptr() as usize;
+        without[wants + 2] &= !0x10;
+        assert!(radeon_lamp_waves_for(true, true, hash, Stage::Compute, &without).is_none());
     }
 }

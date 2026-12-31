@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::controls_ini::{keys, no_key};
-use crate::mnk::{CONTROLS, DEFAULT_BINDINGS_INI, has_the_keys_of, key, rewrite, with_lines};
+use crate::mnk::{CONTROLS, DEFAULT_BINDINGS_INI, has_the_keys_of, is_own, key, rewrite, with_lines};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
@@ -40,8 +40,9 @@ const CLASSIC: Rows = &[
     ("focus", "CapsLock"), ("confirm", "Enter"), ("cancel", "Backspace"), ("view", "V, M"), ("menu", "Esc"), ("pause", "P"), ("map", "none"),
     ("dpad_up", "Up, T"), ("dpad_down", "Down"), ("dpad_left", "Left"), ("dpad_right", "Right"),
     ("aim_key", "Z"), ("shoot_key", "X"), ("handbrake", "Space"), ("right_stick_mouse", "Alt"), ("horn", "G"), ("headlights", "H"),
+    ("flight_throttle_up", "W, NumAdd"), ("flight_throttle_down", "S, NumSubtract"),
     ("flight_yaw_left", "A, Num7"), ("flight_yaw_right", "D, Num9"), ("flight_pitch_down", "Num8, I"), ("flight_pitch_up", "Num5, K"),
-    ("flight_gear", "G"),
+    ("flight_roll_left", "Num4, J"), ("flight_roll_right", "Num6, L"), ("flight_fire", "Space, Num0"), ("flight_gear", "G"),
 ];
 
 /// What Xiaohu Native's rows have without a line.
@@ -89,18 +90,27 @@ const MADE_OF: &[(&str, &[Names])] = &[
     ("RightStickMouse", &[&["right_stick_mouse", "rightstickmouse"]]),
     ("Horn", &[&["horn"]]),
     ("Headlights", &[&["headlights"]]),
+    ("AircraftThrottleUp", &[&["flight_throttle_up", "flightthrottleup"]]),
+    ("AircraftThrottleDown", &[&["flight_throttle_down", "flightthrottledown"]]),
     ("AircraftGear", &[&["flight_gear", "flightgear"]]),
     ("AircraftYawLeft", &[&["flight_yaw_left", "flightyawleft"]]),
     ("AircraftYawRight", &[&["flight_yaw_right", "flightyawright"]]),
     ("AircraftPitchForward", &[&["flight_pitch_down", "flightpitchdown"]]),
     ("AircraftPitchBack", &[&["flight_pitch_up", "flightpitchup"]]),
+    ("AircraftRollLeft", &[&["flight_roll_left", "flightrollleft"]]),
+    ("AircraftRollRight", &[&["flight_roll_right", "flightrollright"]]),
+    ("AircraftFire", &[&["flight_fire", "flightfire"]]),
 ];
 
 /// The lines that take one key.
-const ONE_KEY: &[&str] = &["Handbrake", "RightStickMouse", "Horn", "Headlights", "AircraftGear", "AircraftYawLeft", "AircraftYawRight"];
+const ONE_KEY: &[&str] = &["Handbrake", "RightStickMouse", "Horn", "Headlights", "AircraftGear"];
 
-/// Keys that press the pad's cross in Xiaohu Native's layouts without a row that says so.
-const UNSAID: &[(&str, &str)] = &[("DpadUp", "1"), ("DpadDown", "2"), ("DpadLeft", "3"), ("DpadRight", "4")];
+/// Keys that press the pad's cross in Xiaohu Native's layouts without a row that says so. (The arrows for files of older versions, which name the numbers
+/// alone: there the phone did not come with the arrow up.)
+const UNSAID: &[(&str, &str)] = &[
+    ("DpadUp", "1"), ("DpadDown", "2"), ("DpadLeft", "3"), ("DpadRight", "4"),
+    ("DpadUp", "Up"), ("DpadDown", "Down"), ("DpadLeft", "Left"), ("DpadRight", "Right"),
+];
 
 /// Xiaohu Native's file, as `controls_ini` reads one.
 type Said = HashMap<String, String>;
@@ -143,11 +153,12 @@ fn composed(said: &Said, rows: Rows) -> Vec<(&'static str, String)> {
     }
     let on = |line: &str| all.iter().find(|(name, _)| *name == line).map(|(_, on)| on.clone()).unwrap_or_default();
     let is_on = |lines: &[&str], name: &str| lines.iter().flat_map(|line| on(line)).any(|has| key(has) == key(name));
+    let has_roll = !on("AircraftRollLeft").is_empty() && !on("AircraftRollRight").is_empty();
     let mut lines = Vec::new();
     for (line, on) in &all {
         let one = ONE_KEY.contains(line);
-        // A steers a plane here, which Xiaohu Native has as a yaw key too: the other key of such a row is the one for it.
-        let mut on = on.iter().filter(|name| !line.starts_with("AircraftYaw") || !is_on(&["MoveLeft", "MoveRight"], name)).copied();
+        // Without dedicated roll keys, A/D steer a plane here, so keep yaw off MoveLeft/MoveRight.
+        let mut on = on.iter().filter(|name| has_roll || !line.starts_with("AircraftYaw") || !is_on(&["MoveLeft", "MoveRight"], name)).copied();
         let text = if one { on.next().unwrap_or("none").to_owned() } else { on.collect::<Vec<_>>().join(", ") };
         lines.push((*line, if text.is_empty() { "none".into() } else { text }));
     }
@@ -215,14 +226,14 @@ impl Layout {
         if text == "default" { Some(Self::Modern) } else { Self::ALL.into_iter().find(|l| l.as_str() == text) }
     }
 
-    /// Every line of `bindings.ini` with a key, as this layout has it.
+    /// Every line of `bindings.ini` with a game-control key, as this layout has it. (Feature hotkeys stay as the player chose them.)
     pub(crate) fn lines(self) -> Vec<(&'static str, String)> {
         let own = match self {
             Self::Usual | Self::Custom => Vec::new(),
             Self::Classic => composed(&Said::new(), CLASSIC),
             Self::Modern => composed(&Said::new(), MODERN),
         };
-        let mut all: Vec<(&str, String)> = CONTROLS.iter().map(|m| (m.key, m.default_text.to_owned())).collect();
+        let mut all: Vec<(&str, String)> = CONTROLS.iter().filter(|m| !is_own(m.key)).map(|m| (m.key, m.default_text.to_owned())).collect();
         all.push(("AutoPadLayout", "1".into()));
         for (line, value) in &mut all {
             if let Some((_, new)) = own.iter().find(|(name, _)| name == line) {
@@ -283,12 +294,22 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_leaves_own_hotkeys_alone() {
+        let mine = DEFAULT_BINDINGS_INI.replace("ToggleOnFoot = F5", "ToggleOnFoot = F2").replace("ToggleFirstPerson = F7", "ToggleFirstPerson = none");
+        for layout in [Layout::Usual, Layout::Classic, Layout::Modern] {
+            let text = with_lines(&mine, layout.lines());
+            assert!(text.contains("\nToggleOnFoot = F2\nToggleCursorLock = F6\nToggleFirstPerson = none\nCycleAutoCenter = F8\n"), "{layout:?}");
+        }
+    }
+
+    #[test]
     fn the_classic_layout() {
         let is = |line| of(Layout::Classic, line);
         assert_eq!(["A", "B", "X", "Y"].map(is), ["Shift, Enter", "Backspace", "Space, B", "F, E"]);
         assert_eq!(["LT", "RT", "Menu", "View", "RB"].map(is), ["Mouse2, Z", "Mouse1, X", "Esc, P", "V, M", "Q, Mouse3"]);
         assert_eq!(["Horn", "Walk", "QuickThrow", "SwitchShoulder", "AutoPadLayout"].map(is), ["G", "G", "none", "none", "0"]);
-        assert_eq!(["AircraftYawLeft", "AircraftYawRight", "AircraftPitchForward", "Dive"].map(is), ["Num7", "Num9", "Num8, I", "Ctrl"]);
+        assert_eq!(["AircraftYawLeft", "AircraftYawRight", "AircraftPitchForward", "AircraftPitchBack", "Dive"].map(is), ["A, Num7", "D, Num9", "Num8, I", "Num5, K", "Ctrl"]);
+        assert_eq!(["AircraftThrottleUp", "AircraftThrottleDown", "AircraftRollLeft", "AircraftRollRight", "AircraftFire", "AircraftGear"].map(is), ["W, NumAdd", "S, NumSubtract", "Num4, J", "Num6, L", "Space, Num0", "G"]);
     }
 
     #[test]

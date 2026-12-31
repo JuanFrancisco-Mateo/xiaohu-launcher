@@ -55,6 +55,28 @@ impl Gpu {
         }
     }
 
+    /// Windows' software renderer (WARP) with the debug layer and GPU-based validation enabled.
+    pub(crate) fn warp_gbv() -> Option<Gpu> {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        // SAFETY: plain debug-layer and WARP device creation.
+        unsafe {
+            let mut debug: Option<ID3D12Debug1> = None;
+            if D3D12GetDebugInterface(&mut debug).is_ok()
+                && let Some(d) = debug
+            {
+                d.EnableDebugLayer();
+                d.SetEnableGPUBasedValidation(true);
+            }
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?;
+            let device = device?;
+            let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).ok()?;
+            Some(Gpu { device, queue })
+        }
+    }
+
     /// Records with `f`, runs it and waits for it.
     pub(crate) fn run(&self, f: impl FnOnce(&ID3D12GraphicsCommandList7)) {
         // SAFETY: a list of our own, run to its end before its allocator goes.

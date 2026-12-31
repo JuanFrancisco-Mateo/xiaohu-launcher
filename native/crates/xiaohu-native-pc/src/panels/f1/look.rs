@@ -275,8 +275,14 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ],
         )],
     ),
-    // Shadows: the ray-traced ones here, the title's own shadow settings (untested) under them.
-    ("look.tab.shadows", &[("look.section.rt_shadows", &["+distant_rt_shadows"])]),
+    // Shadows: sun shadows and ray-traced ones here, the title's own shadow settings (untested) under them.
+    (
+        "look.tab.shadows",
+        &[
+            ("look.section.sun_shadows", &["+crisp_shadows"]),
+            ("look.section.rt_shadows", &["+distant_rt_shadows"]),
+        ],
+    ),
     (
         "look.tab.memory",
         &[
@@ -946,7 +952,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
                         "picture_preset"|"fps60"|"optimised"|"reflex_own_lead"|"second_queue"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"rt_faster"|"ray_reconstruction"|"sharpener"|"shadow_lift"
                         |"shorter_waits"
-                        |"fg_keep_full"|"fg_room"|"eight_gb"|"sharp_at_speed"|"far_detail"
+                        |"fg_keep_full"|"fg_room"|"eight_gb"|"sharp_at_speed"|"far_detail"|"crisp_shadows"
                         // The menu's own layout: never only in Expert, or a column with its
                         // switch out of reach leaves no way back (anth_iv, 12-17).
                         |"menu_key"|"menu_layout"|"menu_graphs"

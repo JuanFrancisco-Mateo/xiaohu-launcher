@@ -527,3 +527,89 @@ fn radeon_fsr31_default_prefers_3_1_fg_on_rdna2_and_rdna3() {
     assert_eq!(order_with(None, flat, &later, Some(Radeon::Rdna3), false), vec![None]);
     assert_eq!(order_with(Some("auto"), flat, &later, Some(Radeon::Rdna3), true), vec![None, Some(2)]);
 }
+
+/// With `XIAOHU_NATIVE_FSR_WIDE_SHADOWS=1` (`earlier_depth_wide.dxil`), a diagonal side-cast shadow beside the car and a long shadow reaching the lower
+/// edge both get the car's movement, while sunlit disoccluded asphalt directly behind the bumper keeps the road's own movement.
+#[test]
+fn wide_shadows_follows_side_shadow_reaches_bottom_and_leaves_sunlit_road_alone() {
+    assert!(!EARLIER_DEPTH_WIDE.is_empty(), "shaders/earlier_depth_wide.dxil must be compiled");
+    if std::env::var_os("XIAOHU_NATIVE_FSR_WIDE_SHADOWS").is_none() {
+        assert!(!wide_shadows());
+    }
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [320, 180];
+    let format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    let copies = copies(&gpu, SIZE);
+    let picture = generate::texture(&gpu.device, &plain(SIZE, format, D3D12_RESOURCE_FLAG_NONE)).unwrap();
+    let road = Road::frame(3);
+    let [depth, moved, _] = road.gives(SIZE);
+    fill(&gpu, &copies.depth, DXGI_FORMAT_R32_FLOAT, SIZE, &depth);
+    fill(&gpu, &copies.vectors, DXGI_FORMAT_R16G16_FLOAT, SIZE, &moved);
+    let tan = (DEGREES.to_radians() / 2.0).tan();
+    // Car spans roughly x in [0.38..0.62], y in [0.50..0.76] (`road.sees` returns !on for the car).
+    // Cast a diagonal shadow down-left from the car all the way to the bottom edge (extending well left of x=0.38),
+    // leaving the right side directly behind the bumper (x in [0.54..0.62]) sunlit asphalt.
+    let region = |i: u32| {
+        let (x, y) = (((i % SIZE[0]) as f32 + 0.5) / SIZE[0] as f32, ((i / SIZE[0]) as f32 + 0.5) / SIZE[1] as f32);
+        let (_, far, on) = road.sees(x, y);
+        if !on {
+            return (0, x, y); // car or sky
+        }
+        let right = (x * 2.0 - 1.0) * tan * ASPECT;
+        // Side-cast shadow to the left of the car (x < 0.37, below bumper) and deep shadow down to the bottom edge.
+        let in_side = y > 0.77 && y < 0.90 && x > 0.24 && x < 0.36;
+        let in_deep = y >= 0.88 && y < 0.99 && x > 0.39 && x < 0.52;
+        let in_under = y > 0.76 && y < 0.88 && x > 0.36 && x < 0.52;
+        let in_sunlit_behind_bumper = y > 0.76 && y < 0.86 && x > 0.54 && x < 0.61 && far < 8.0 && right > 0.0;
+        if in_side {
+            (1, x, y)
+        } else if in_deep {
+            (2, x, y)
+        } else if in_under {
+            (3, x, y)
+        } else if in_sunlit_behind_bumper {
+            (4, x, y)
+        } else {
+            (5, x, y)
+        }
+    };
+    let all = SIZE[0] * SIZE[1];
+    let colour = |i: u32| {
+        let (r, x, y) = region(i);
+        let l = match r {
+            0 => road.sees(x, y).0,
+            1 | 2 | 3 => 0.06, // dark shadow
+            _ => 0.55,         // sunlit road
+        };
+        ((l * 1023.0) as u32) * 0x10_0401 | 3 << 30
+    };
+    fill(&gpu, &picture, format, SIZE, &(0..all).map(colour).collect::<Vec<_>>());
+    let said = Said { render: SIZE, vectors_size: SIZE, ..generate::tests::SAID_LARGE };
+    let words_of = distance_words(&said, &road.view(0), &road.view(1)).unwrap();
+    let run = |wide: bool| {
+        let mut distances = Distances { wide, ..Distances::default() };
+        let mut made = Err(String::new());
+        gpu.run(|list| distances.keep(list, &picture).unwrap());
+        gpu.run(|list| made = distances.record(list, &copies, &picture, &words_of, SIZE));
+        let got = words(&gpu, &made.unwrap()[1], DXGI_FORMAT_R16G16_FLOAT, SIZE);
+        let count = |kind: u8| {
+            let total = (0..all).filter(|&i| region(i).0 == kind).count();
+            let cars = (0..all).filter(|&i| region(i).0 == kind && got[i as usize] != moved[i as usize]).count();
+            (cars, total)
+        };
+        (count(1), count(2), count(4))
+    };
+    let (stock_side, stock_deep, stock_sunlit) = run(false);
+    let (wide_side, wide_deep, wide_sunlit) = run(true);
+    println!("stock: side={stock_side:?} deep={stock_deep:?} sunlit_behind={stock_sunlit:?}");
+    println!("wide:  side={wide_side:?} deep={wide_deep:?} sunlit_behind={wide_sunlit:?}");
+    // Stock misses side-cast shadow completely and falsely freezes sunlit disoccluded road behind the right bumper.
+    assert_eq!(stock_side.0, 0, "stock only searches straight up");
+    assert!(stock_sunlit.0 > 0, "stock falsely freezes sunlit road behind the bumper");
+    // Wide catches the side-cast shadow and the deep lower-edge shadow, while leaving sunlit road behind the bumper alone.
+    assert!(wide_side.0 * 10 > wide_side.1 * 8, "wide catches side-cast shadow: {wide_side:?}");
+    assert!(wide_deep.0 * 10 > wide_deep.1 * 8, "wide catches deep lower-edge shadow: {wide_deep:?}");
+    assert_eq!(wide_sunlit.0, 0, "wide must not freeze sunlit road behind the bumper: {wide_sunlit:?}");
+    let complaints = gpu.complaints();
+    assert!(complaints.is_empty(), "{}", complaints.join(" | "));
+}

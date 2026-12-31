@@ -578,6 +578,8 @@ macro_rules! degrees {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Depth of field: off, cutscenes only (2), or on (1).
+const DEPTH_OF_FIELD: &[Choice] = &[c("off", 0.0), c("cutscenes", 2.0), c("on", 1.0)];
 /// The angles a field of view can be set to, in horizontal degrees at 16:9.
 const FOV_DEGREES: &[Choice] = degrees![
     70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
@@ -1165,9 +1167,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "depth_of_field",
         page: Page::Picture,
         label: "Depth of field",
-        about: "Off: no blur, everything stays in focus.",
+        about: "Off: no blur, everything stays in focus. Cutscenes: blurs only during cutscenes.",
         target: Target::ScreenEffect(ScreenEffect::DepthOfField),
-        choices: SWITCH,
+        choices: DEPTH_OF_FIELD,
         when: When::Now,
         env: Some("XIAOHU_NATIVE_DEPTH_OF_FIELD"),
     },
@@ -2044,7 +2046,7 @@ mod tests {
             let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
             assert!(matches!(s.target, Target::ScreenEffect(_)), "{key}");
             assert_eq!(s.page, Page::Picture, "{key}");
-            assert_eq!(s.choices, SWITCH, "{key}");
+            assert_eq!(s.choices, if key == "depth_of_field" { DEPTH_OF_FIELD } else { SWITCH }, "{key}");
             assert_eq!(s.target.layer_default(), Some("on"), "{key}");
             assert!(!s.target.in_block(), "{key}");
             assert!(!s.at_launch(), "{key}");

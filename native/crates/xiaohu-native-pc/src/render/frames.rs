@@ -182,7 +182,7 @@ pub fn world_drawn() -> bool {
 }
 
 /// The last frame was one of the world's (not a film, a menu, or a load).
-pub(super) fn of_the_world() -> bool {
+pub(crate) fn of_the_world() -> bool {
     OF_THE_WORLD.load(Relaxed)
 }
 
@@ -209,8 +209,22 @@ pub(super) fn ends(draws: u64) {
     crate::engine::car_detail::frame(of_it);
 }
 
+/// Whether this program's window is currently in the foreground.
+pub(crate) fn in_front() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut of = 0;
+    // SAFETY: plain queries.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        !hwnd.is_null() && {
+            GetWindowThreadProcessId(hwnd, &mut of);
+            of == std::process::id()
+        }
+    }
+}
+
 /// How many the window has shown.
-pub(super) fn so_far() -> u64 {
+pub(crate) fn so_far() -> u64 {
     SHOWN.all.load(Relaxed)
 }
 
@@ -328,14 +342,81 @@ fn steady(before: i32, usual: Duration) -> Option<i32> {
     Some([30, 40, 60, 120].into_iter().find(|mode| (rate - mode).abs() * 30 <= *mode).unwrap_or(rate))
 }
 
+/// Frames at or above this duration emit an extra diagnostic line naming stages, driver calls, GPU/pipeline queues, write I/O, and background driver threads.
+const HANG: Duration = Duration::from_millis(100);
+
+/// Formats the extra diagnostic line emitted only for frames >= [`HANG`].
+#[allow(clippy::too_many_arguments)]
+fn hang_detail(
+    number: u64,
+    prev_shown: Instant,
+    now: Instant,
+    took: Duration,
+    recorded: Option<super::stages::Recorded>,
+    frame_end: Option<Instant>,
+    hang_calls: Option<String>,
+    card_max_us: u64,
+    written_bytes: Option<u64>,
+    queues: Option<String>,
+    bg_threads: String,
+) -> Option<String> {
+    if took < HANG {
+        return None;
+    }
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(rec) = recorded {
+        let before_rec = ms(rec.began.saturating_duration_since(prev_shown));
+        let rec_ms = ms(rec.done);
+        let rec_end = rec.began + rec.done;
+        let last_name = crate::engine::order::phase_name(rec.last as u32);
+        let job_info = format!(
+            "last job: {last_name} {:.1} ms ({:.1} ran, usual {:.1})",
+            f64::from(rec.took) / 1000.0,
+            f64::from(rec.ran) / 1000.0,
+            f64::from(rec.usual) / 1000.0
+        );
+        if let Some(end_at) = frame_end
+            && end_at >= prev_shown
+        {
+            let rec_to_end = ms(end_at.saturating_duration_since(rec_end));
+            let end_to_show = ms(now.saturating_duration_since(end_at));
+            parts.push(format!("stages: before rec {before_rec:.1} ms, rec {rec_ms:.1} ms ({job_info}), rec->end {rec_to_end:.1} ms, end->show {end_to_show:.1} ms"));
+        } else {
+            let after_rec = ms(now.saturating_duration_since(rec_end));
+            parts.push(format!("stages: before rec {before_rec:.1} ms, rec {rec_ms:.1} ms ({job_info}), after rec {after_rec:.1} ms"));
+        }
+    } else if let Some(end_at) = frame_end
+        && end_at >= prev_shown
+    {
+        parts.push(format!("stages: before end {:.1} ms, end->show {:.1} ms", ms(end_at.saturating_duration_since(prev_shown)), ms(now.saturating_duration_since(end_at))));
+    }
+    if let Some(calls) = hang_calls {
+        parts.push(format!("slow calls: {calls}"));
+    }
+    if card_max_us > 0 {
+        parts.push(format!("card list max {:.1} ms", card_max_us as f64 / 1000.0));
+    }
+    if let Some(written) = written_bytes {
+        parts.push(format!("{:.2} MiB written", written as f64 / (1024.0 * 1024.0)));
+    }
+    if let Some(q) = queues {
+        parts.push(q);
+    }
+    parts.push(bg_threads);
+    Some(format!("hang detail for frame {number} ({:.1} ms): {}", ms(took), parts.join("; ")))
+}
+
 /// It shows another one.
 pub(super) fn shown() {
     static RATE: Mutex<Option<Rate>> = Mutex::new(None);
     let (now, drawn) = (Instant::now(), DRAWN.load(Relaxed));
-    let (past, slow, felt, stages) = {
+    let (past, slow, felt, hang, stages) = {
         let mut rate = RATE.lock().unwrap_or_else(PoisonError::into_inner);
         let rate = rate.get_or_insert_with(|| Rate::from(now, Duration::ZERO, drawn));
-        let (took, usual) = (now.saturating_duration_since(rate.last), SHOWN.usual());
+        let prev_shown = rate.last;
+        let (took, usual) = (now.saturating_duration_since(prev_shown), SHOWN.usual());
+        let is_hang = world_drawn() && took >= HANG;
         SHOWN.one(took);
         if !usual.is_zero() && took > super::slow::late(usual) {
             super::defer::is_late();
@@ -347,21 +428,25 @@ pub(super) fn shown() {
             crate::engine::parts::frame(took);
         }
         let since = rate.meanwhile.frame();
-        let card_max = super::submit::frame_card_max();
+        let card_max_us = super::submit::take_frame_card_max_us();
+        let card_max = super::submit::format_card_max(card_max_us);
+        let hang_calls = super::slow::take_hang_calls(is_hang);
+        let written_bytes = since.as_ref().map(super::meanwhile::Since::written_bytes);
         // (What the engine's thread made is shown one or two frames later.)
         let felt = rate.slow.frame(so_far(), took, usual).filter(|_| world_drawn()).map(|line| {
             let parts = [
-                super::tick::longest(took + 2 * usual),
+                super::tick::longest_or_active(took + 2 * usual, is_hang),
                 super::reflex::last_sleep(took + 2 * usual),
                 card_max,
                 since.map(|s| s.to_string()),
             ];
             (line, parts.into_iter().flatten().map(|p| format!("; {p}")).collect::<String>())
         });
+        let hang = is_hang.then_some((so_far(), prev_shown, took, hang_calls, card_max_us, written_bytes));
         let stages = if world_drawn() { super::stages::shown(so_far(), now, took, usual) } else { Vec::new() };
         let past = rate.one(now, drawn);
         let slow = if past.is_some() { rate.slow.told() } else { Vec::new() };
-        (past, slow, felt, stages)
+        (past, slow, felt, hang, stages)
     };
     crate::test_drive::meter::shown(now, drawn);
     if FOLLOWED.load(Relaxed) {
@@ -370,6 +455,23 @@ pub(super) fn shown() {
     if let Some((line, pc)) = felt {
         let memory = super::card::memory().map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory)));
         tracing::info!("{line}{memory}; the driver's own threads worked {:.1} ms a second lately{pc}", super::driver::lately());
+    }
+    if let Some((number, prev_shown, took, hang_calls, card_max_us, written_bytes)) = hang
+        && let Some(detail) = hang_detail(
+            number,
+            prev_shown,
+            now,
+            took,
+            crate::engine::order::recorded(),
+            super::hooks::last_frame_end(),
+            hang_calls,
+            card_max_us,
+            written_bytes,
+            super::hooks::hang_snapshot(),
+            super::driver::hang_threads(),
+        )
+    {
+        tracing::info!("{detail}");
     }
     stages.iter().for_each(|line| tracing::info!("{line}"));
     if let Some(past) = past {
@@ -659,5 +761,46 @@ mod tests {
         assert_eq!([(144, 1), (144, 3), (240, 3), (165, 2)].map(|(hertz, made)| under(hertz, made)), [69, 34, 56, 52]);
         // Four to each of 30 are more than a screen of 60 shows: the game still gets its 30.
         assert_eq!((under(60, 3), under(24, 0), under(5000, 0)), (30, 30, 30));
+    }
+
+    #[test]
+    fn hang_detail_emits_only_for_frames_at_or_above_100ms() {
+        let t0 = Instant::now();
+        let rec = super::super::stages::Recorded {
+            began: t0 + Duration::from_millis(20),
+            done: Duration::from_millis(80),
+            last: 1,
+            took: 55_000,
+            ran: 4_000,
+            usual: 4_500,
+        };
+        let end_at = t0 + Duration::from_millis(130);
+        let t_short = t0 + Duration::from_millis(99);
+        assert_eq!(
+            hang_detail(10, t0, t_short, Duration::from_millis(99), Some(rec), Some(end_at), None, 0, Some(0), None, "bg".into()),
+            None
+        );
+        let t_hang = t0 + Duration::from_millis(550);
+        let line = hang_detail(
+            32421,
+            t0,
+            t_hang,
+            Duration::from_millis(550),
+            Some(rec),
+            Some(end_at),
+            Some("list.Close 410.0/410.0 ms (1)".into()),
+            185_000,
+            Some(4 << 20),
+            Some("the card is there; 12 lists open (10 sent, oldest 510.0 ms)".into()),
+            "D3D Background threads: 4 of 64 (1200.0 ms total CPU)".into(),
+        )
+        .expect("hang detail emitted");
+        assert!(line.contains("hang detail for frame 32421 (550.0 ms):"), "{line}");
+        assert!(line.contains("before rec 20.0 ms, rec 80.0 ms"), "{line}");
+        assert!(line.contains("rec->end 30.0 ms, end->show 420.0 ms"), "{line}");
+        assert!(line.contains("slow calls: list.Close 410.0/410.0 ms (1)"), "{line}");
+        assert!(line.contains("card list max 185.0 ms"), "{line}");
+        assert!(line.contains("4.00 MiB written"), "{line}");
+        assert!(line.contains("D3D Background threads: 4 of 64"), "{line}");
     }
 }

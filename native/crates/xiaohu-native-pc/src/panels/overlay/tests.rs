@@ -21,7 +21,7 @@ fn facts() -> Facts {
         reflex: Some(37.4),
         pipelines: 8421,
         card: Some([[gb(8.6), gb(11.0)], [gb(0.7), gb(15.6)]]),
-        kept: Kept { files: gb(4.1), later: 0, free: gb(0.3), drawn: gb(1.7), buffers: gb(1.9) },
+        kept: Kept { files: gb(4.1), later: 0, free: gb(0.3), drawn: gb(1.7), buffers: gb(1.9), rays: gb(0.3), upscaler: gb(0.2), screen_views: gb(0.08) },
         memory: Some(Memory { committed: gb(14.2), all: gb(31.2), left: gb(30.1) }),
         warm: Some(("64 °C".into(), temps::Heat::Normal)),
         lanes: None,
@@ -89,7 +89,7 @@ fn the_panel_has_classics_rows_by_itself_and_the_others_if_they_are_wanted() {
     assert_eq!(value(&panel, "compiling").unwrap(), ("12".into(), Tone::Warn));
     assert!(value(&panel, "Scene").is_none() && value(&panel, "Console").is_none());
     let all = facts.panel(&whole());
-    for (name, said) in [("Scene", "1704 x 960"), ("Output", "2560 x 1440 HDR"), ("Upscaler", "DLSS"), ("Console", "Series X"), ("Draws", "5312"), ("waits for the card", "5.2 ms"), ("held up, all threads", "7.5 ms")] {
+    for (name, said) in [("Scene", "1704 x 960"), ("Output", "2560 x 1440 HDR"), ("Upscaler", "DLSS"), ("Console", "Series X"), ("Draws", "5312"), ("waits for the card", "5.2 ms"), ("held up, all threads", "7.5 ms"), ("ray structures", "307 MB"), ("upscaler & FG", "204 MB"), ("screen & views", "81 MB")] {
         assert_eq!(value(&all, name).map(|v| v.0).as_deref(), Some(said), "{name}");
     }
     assert_eq!(facts.held_by(On::Card), 5200.0);

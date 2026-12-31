@@ -113,9 +113,10 @@ fn leaves_at_the_kill(hash: u64) -> bool {
     has(CURES) && LEAVE_AT_THE_KILL.contains(&hash)
 }
 
-/// Whether the killed lanes of the pixel program `hash` go on to its end: with [`KILLS`], on a card after the RX 6000.
+/// Whether the killed lanes of the pixel program `hash` go on to its end: with [`KILLS`] (default on RX 9000,
+/// opt-in via `XIAOHU_NATIVE_RADEON_KILLS_GO_ON=1` on RX 6000 and RX 7000 to mend foliage outlines).
 pub(crate) fn kills_go_on(hash: u64) -> bool {
-    has(KILLS) && radeon() == Some(Radeon::Later) && !super::LEAVING.contains(&hash) && !leaves_at_the_kill(hash)
+    has(KILLS) && !super::LEAVING.contains(&hash) && !leaves_at_the_kill(hash)
 }
 
 /// The bounced light. Its place in the heap comes from behind a branch each lane takes for itself; a lane that did not take it holds 0. An
@@ -214,7 +215,12 @@ mod tests {
                 assert!(!with(Some(Radeon::Later), ALL, rx_9000, || kills_go_on(hash)), "{hash:016x}");
             }
         }
-        assert!(![Some(Radeon::Rdna2), None].into_iter().any(|card| with(card, ALL, false, || kills_go_on(some))));
+        assert!(!with(Some(Radeon::Rdna2), usual(false), false, || kills_go_on(some)));
+        assert!(with(Some(Radeon::Rdna2), ALL, false, || kills_go_on(some)));
+        for hash in LEAVE_AT_THE_KILL.into_iter().chain(super::super::LEAVING) {
+            assert!(!with(Some(Radeon::Rdna2), ALL, false, || kills_go_on(hash)), "{hash:016x}");
+        }
+        assert!(!with(None, ALL, false, || kills_go_on(some)));
         assert_eq!((usual(false) & (WAVES | KILLS | TEST), usual(true) & (WAVES | KILLS | TEST)), (0, WAVES | KILLS));
         assert_eq!([false, true].map(|rx_9000| usual(rx_9000) & (NO_BOXES | PEOPLE)), [0; 2], "only when it is asked for");
     }

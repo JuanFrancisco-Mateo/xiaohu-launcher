@@ -155,8 +155,59 @@ pub(super) fn sticks_out(took: Duration, usual: Duration) -> bool {
     !usual.is_zero() && took > (usual * 5 / 4).max(usual + Duration::from_millis(4))
 }
 
+/// Threshold below which untimed D3D12 hang-peak calls (`Close`, `Reset`, `CreateHeap`) do zero atomic writes.
+const HANG_CALL_MIN_US: u64 = 500;
+/// Per-frame peaks (max us, sum us, count) for untimed driver calls, drained every frame and logged only on >=100 ms hangs:
+/// 0 = `list.Close()`, 1 = `allocator/list.Reset()`, 2 = `CreateHeap` (file textures).
+static HANG_CALLS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+const HANG_CALL_NAMES: [&str; 3] = ["list.Close", "list.Reset", "CreateHeap"];
+
+#[inline]
+fn record_hang_call(kind: usize, time: Duration) {
+    let us = time.as_micros() as u64;
+    if us < HANG_CALL_MIN_US {
+        return;
+    }
+    let [max, sum, count] = &HANG_CALLS[kind];
+    max.fetch_max(us, Relaxed);
+    sum.fetch_add(us, Relaxed);
+    count.fetch_add(1, Relaxed);
+}
+
+/// Records a slow `ID3D12GraphicsCommandList::Close()` call for >100 ms hang diagnostics.
+#[inline]
+pub(crate) fn hang_close(time: Duration) {
+    record_hang_call(0, time);
+}
+
+/// Records a slow `Reset()` call on a command allocator/list for >100 ms hang diagnostics.
+#[inline]
+pub(crate) fn hang_reset(time: Duration) {
+    record_hang_call(1, time);
+}
+
+/// Drains per-frame untimed-call peaks. Formats a summary only when `emit` is true (frames >= 100 ms).
+pub(super) fn take_hang_calls(emit: bool) -> Option<String> {
+    let mut parts = Vec::new();
+    for (slot, name) in HANG_CALLS.iter().zip(HANG_CALL_NAMES) {
+        if slot[2].load(Relaxed) == 0 {
+            continue;
+        }
+        let max = slot[0].swap(0, Relaxed);
+        let sum = slot[1].swap(0, Relaxed);
+        let count = slot[2].swap(0, Relaxed);
+        if emit && count > 0 {
+            parts.push(format!("{name} {:.1}/{:.1} ms ({count})", max as f64 / 1000.0, sum as f64 / 1000.0));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
 /// Records an extra log-only timing when [`more`] is enabled.
 pub(super) fn extra(kind: Extra, time: Duration) {
+    if matches!(kind, Extra::TexHeap) {
+        record_hang_call(2, time);
+    }
     if !more() {
         return;
     }
@@ -487,5 +538,26 @@ mod tests {
         of[On::Targets as usize] = [ms(45).as_nanos() as u64, 20];
         let line = went_to(7, ms(70), ms(18), &longest, &of, &[Duration::ZERO; EXTRA_NAMES.len()], &[[0; 2]; EXTRA_NAMES.len()], false);
         assert!(line.contains("making targets 45.0 ms (20),"), "{line}");
+    }
+
+    #[test]
+    fn hang_calls_ignore_fast_calls_and_emit_only_when_requested() {
+        let _ = take_hang_calls(false);
+        hang_close(Duration::from_micros(200));
+        hang_reset(Duration::from_micros(100));
+        assert_eq!(take_hang_calls(true), None, "sub-500us calls leave no trace");
+
+        hang_close(Duration::from_millis(12));
+        hang_close(Duration::from_millis(3));
+        hang_reset(Duration::from_millis(5));
+        // Normal frame (<100 ms): drains cleanly without allocating/emitting.
+        assert_eq!(take_hang_calls(false), None);
+        assert_eq!(take_hang_calls(true), None, "drained on previous frame");
+
+        hang_close(Duration::from_millis(45));
+        extra(Extra::TexHeap, Duration::from_millis(20));
+        let line = take_hang_calls(true).expect("hang calls summary");
+        assert!(line.contains("list.Close 45.0/45.0 ms (1)"), "{line}");
+        assert!(line.contains("CreateHeap 20.0/20.0 ms (1)"), "{line}");
     }
 }

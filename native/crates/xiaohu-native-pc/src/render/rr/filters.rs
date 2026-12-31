@@ -51,6 +51,88 @@ struct Placed {
 
 static PLACED: OnceLock<Placed> = OnceLock::new();
 
+/// Switch to disable glass-ray incidence/budget decimation while Ray Reconstruction is active (off by default).
+const GLASS_RAYS_SWITCH: &str = "XIAOHU_NATIVE_RR_GLASS_RAYS";
+
+struct GlassRead {
+    engine: usize,
+    ours: usize,
+    raw: f32,
+    aimed: Vec<(usize, Vec<u8>, &'static [u8])>,
+}
+
+impl GlassRead {
+    fn set(&self, active: bool) {
+        // SAFETY: `engine` lies in mapped image data and `ours` is permanent near_data memory (aligned 4B float).
+        unsafe {
+            let engine = (*(self.engine as *const AtomicU32)).load(Relaxed);
+            (*(self.ours as *const AtomicU32)).store(if active { self.raw.to_bits() } else { engine }, Relaxed);
+        }
+    }
+
+    /// # Safety
+    /// Image mapped at startup, nothing executes the patched sites.
+    unsafe fn as_it_was(self) {
+        for (at, new, old) in self.aimed {
+            // SAFETY: bytes verified before restoring.
+            let _ = unsafe { xiaohu_native_loader::patch(at, &new, old) };
+        }
+    }
+}
+
+static GLASS_RAYS: OnceLock<Vec<GlassRead>> = OnceLock::new();
+
+fn glass_rays_wanted_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Redirects glass-ray decimation parameter reads to near-data slots so they can toggle live with Ray Reconstruction.
+///
+/// # Safety
+/// The program of this build is mapped at `base` and nothing of it runs yet.
+unsafe fn install_glass_rays(base: usize, build: &KnownBuild) -> Result<Vec<GlassRead>, String> {
+    let mut all = Vec::new();
+    for v in build.glass_rays {
+        let engine = base + v.rva;
+        let ours = match xiaohu_native_loader::near_data(engine, 8) {
+            Ok(at) => at,
+            Err(e) => {
+                // SAFETY: by contract.
+                all.into_iter().for_each(|g: GlassRead| unsafe { g.as_it_was() });
+                return Err(format!("{}: {e}", v.name));
+            }
+        };
+        let mut one = GlassRead { engine, ours, raw: v.raw, aimed: Vec::new() };
+        for p in v.places {
+            let at = base + p.rva;
+            let placed = aimed(p.expect, p.address, at, ours).ok_or_else(|| "out of reach".to_owned()).and_then(|new| {
+                // SAFETY: by contract; original bytes verified before patching.
+                unsafe { xiaohu_native_loader::patch(at, p.expect, &new) }.map_err(|e| e.to_string())?;
+                one.aimed.push((at, new, p.expect));
+                Ok(())
+            });
+            if let Err(e) = placed {
+                // SAFETY: by contract.
+                unsafe { one.as_it_was() };
+                // SAFETY: by contract.
+                all.into_iter().for_each(|g: GlassRead| unsafe { g.as_it_was() });
+                return Err(format!("{} at +{:#x}: {e}", v.name, p.rva));
+            }
+        }
+        one.set(false);
+        all.push(one);
+    }
+    Ok(all)
+}
+
+/// Syncs redirected glass-ray parameters between all-4-rays (when RR is active) and the engine's own values.
+pub(super) fn sync_glass_rays() {
+    if let Some(glass) = GLASS_RAYS.get() {
+        let active = on() && super::super::upscaler::is_dlss();
+        glass.iter().for_each(|r| r.set(active));
+    }
+}
+
 pub(super) fn now() -> u8 {
     NOW.load(Relaxed)
 }
@@ -178,6 +260,18 @@ pub(in crate::render) unsafe fn off(base: usize) {
         return;
     }
     let Some(build) = xiaohu_native_game::identify(crate::title::BUILD) else { return };
+    if glass_rays_wanted_from(std::env::var(GLASS_RAYS_SWITCH).ok().as_deref()) {
+        // SAFETY: by contract.
+        match unsafe { install_glass_rays(base, build) } {
+            Ok(glass) if !glass.is_empty() => {
+                tracing::info!("Ray Reconstruction: glass-ray decimation disabled while RR is active ({GLASS_RAYS_SWITCH}=1)");
+                let _ = GLASS_RAYS.set(glass);
+                sync_glass_rays();
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("Ray Reconstruction: glass-ray decimation stays enabled ({e})"),
+        }
+    }
     // SAFETY: by contract.
     if let Some(placed) = unsafe { place(base, build) } {
         placed.values.iter().for_each(|v| v.set(true));
@@ -235,6 +329,7 @@ unsafe fn place(base: usize, build: &KnownBuild) -> Option<Placed> {
 
 /// The engine ended a frame: they go off or come back, if that is due.
 pub(in crate::render) fn frame() {
+    sync_glass_rays();
     let Some(placed) = PLACED.get() else { return };
     let was = now();
     let off = on() && super::super::upscaler::is_dlss() && UNUSED.fetch_add(1, Relaxed) < PATIENCE;
@@ -425,5 +520,61 @@ mod tests {
         assert_eq!(behind(&State::Off, 0), "");
         assert!(behind(&State::Off, BACK).contains("restart with it off"));
         assert!(behind(&State::Not("ray tracing is off".into()), OFF).contains("come back"));
+    }
+
+    #[test]
+    fn glass_rays_switch_defaults_off_and_opt_in_enables_it() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!glass_rays_wanted_from(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some(" ON "), Some("true"), Some("yes")] {
+            assert!(glass_rays_wanted_from(on), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn glass_rays_install_redirects_reads_switches_live_and_rolls_back_on_mismatch() {
+        use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc};
+        let build = xiaohu_native_game::identify(crate::title::BUILD).unwrap();
+        // SAFETY: isolated reserved virtual range owned by this test.
+        let base = unsafe { VirtualAlloc(None, 0x0B00_0000, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let write = |rva: usize, bytes: &[u8]| {
+            let at = (base + rva) as *mut u8;
+            // SAFETY: within the reserved range.
+            unsafe {
+                assert!(!VirtualAlloc(Some(at as _), bytes.len(), MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+            }
+        };
+        // SAFETY: reads bytes written into our test image.
+        let read = |rva: usize, len: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }.to_vec();
+        let places = || build.glass_rays.iter().flat_map(|v| v.places);
+        for (i, v) in build.glass_rays.iter().enumerate() {
+            write(v.rva, &(0.25f32 + i as f32).to_le_bytes());
+        }
+        places().for_each(|p| write(p.rva, p.expect));
+
+        // Corrupt the last load site: earlier redirected sites must roll back cleanly.
+        let last = places().last().unwrap();
+        write(last.rva, &vec![0xCC; last.expect.len()]);
+        // SAFETY: nothing executes in this mock image.
+        assert!(unsafe { install_glass_rays(base, build) }.is_err());
+        write(last.rva, last.expect);
+        assert!(places().all(|p| read(p.rva, p.expect.len()) == p.expect));
+
+        // SAFETY: all 4 sites match retail bytes.
+        let installed = unsafe { install_glass_rays(base, build) }.unwrap();
+        assert_eq!(installed.len(), build.glass_rays.len());
+        for (i, (g, v)) in installed.iter().zip(build.glass_rays).enumerate() {
+            let engine_val = 0.25f32 + i as f32;
+            // Starts at engine's own value until RR activates.
+            let cur = || f32::from_bits(unsafe { (*(g.ours as *const AtomicU32)).load(Relaxed) });
+            assert_eq!(cur(), engine_val);
+            g.set(true);
+            assert_eq!(cur(), v.raw);
+            g.set(false);
+            assert_eq!(cur(), engine_val);
+        }
     }
 }

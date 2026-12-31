@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::space::GRANULE;
-use crate::engine::parts::CHANGED_BYTES;
+use crate::engine::parts::{CHANGED_AVX512, CHANGED_BYTES};
 
 /// Buffers of so many bytes are compared: smaller ones are copied faster, larger ones are the porter's ([`super::porter`]).
 const LEAST: u64 = 16 << 10;
@@ -232,11 +232,62 @@ pub(super) fn is_the_cards(len: u64) {
     CARDS.fetch_add(len, Relaxed);
 }
 
-/// The stretches of `now` that are not what `before` says, in whole parts.
-pub(super) fn differing(now: &[u8], before: &[u8]) -> Vec<std::ops::Range<usize>> {
+/// Compares two equal-length byte slices using 64-byte AVX-512F loads (256 bytes per iteration).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn equal_avx512(a: &[u8], b: &[u8]) -> bool {
+    use std::arch::x86_64::{__m512i, _mm512_loadu_si512, _mm512_or_si512, _mm512_test_epi64_mask, _mm512_xor_si512};
+    debug_assert_eq!(a.len(), b.len());
+    let (a_blocks, a_tail) = a.as_chunks::<256>();
+    let (b_blocks, b_tail) = b.as_chunks::<256>();
+    for (ac, bc) in a_blocks.iter().zip(b_blocks) {
+        // SAFETY: each chunk is 256 bytes = 4 * 64-byte unaligned loads.
+        unsafe {
+            let ap = ac.as_ptr().cast::<__m512i>();
+            let bp = bc.as_ptr().cast::<__m512i>();
+            let x0 = _mm512_xor_si512(_mm512_loadu_si512(ap), _mm512_loadu_si512(bp));
+            let x1 = _mm512_xor_si512(_mm512_loadu_si512(ap.add(1)), _mm512_loadu_si512(bp.add(1)));
+            let x2 = _mm512_xor_si512(_mm512_loadu_si512(ap.add(2)), _mm512_loadu_si512(bp.add(2)));
+            let x3 = _mm512_xor_si512(_mm512_loadu_si512(ap.add(3)), _mm512_loadu_si512(bp.add(3)));
+            let any = _mm512_or_si512(_mm512_or_si512(x0, x1), _mm512_or_si512(x2, x3));
+            if _mm512_test_epi64_mask(any, any) != 0 {
+                return false;
+            }
+        }
+    }
+    a_tail == b_tail
+}
+
+/// Compares two equal-length byte slices using 32-byte AVX2 loads (128 bytes per iteration).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn equal_avx2(a: &[u8], b: &[u8]) -> bool {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256};
+    debug_assert_eq!(a.len(), b.len());
+    let (a_blocks, a_tail) = a.as_chunks::<128>();
+    let (b_blocks, b_tail) = b.as_chunks::<128>();
+    for (ac, bc) in a_blocks.iter().zip(b_blocks) {
+        // SAFETY: each chunk is 128 bytes = 4 * 32-byte unaligned loads.
+        unsafe {
+            let ap = ac.as_ptr().cast::<__m256i>();
+            let bp = bc.as_ptr().cast::<__m256i>();
+            let x0 = _mm256_xor_si256(_mm256_loadu_si256(ap), _mm256_loadu_si256(bp));
+            let x1 = _mm256_xor_si256(_mm256_loadu_si256(ap.add(1)), _mm256_loadu_si256(bp.add(1)));
+            let x2 = _mm256_xor_si256(_mm256_loadu_si256(ap.add(2)), _mm256_loadu_si256(bp.add(2)));
+            let x3 = _mm256_xor_si256(_mm256_loadu_si256(ap.add(3)), _mm256_loadu_si256(bp.add(3)));
+            let any = _mm256_or_si256(_mm256_or_si256(x0, x1), _mm256_or_si256(x2, x3));
+            if _mm256_testz_si256(any, any) == 0 {
+                return false;
+            }
+        }
+    }
+    a_tail == b_tail
+}
+
+fn differing_with(now: &[u8], before: &[u8], equal: impl Fn(&[u8], &[u8]) -> bool) -> Vec<std::ops::Range<usize>> {
     let mut all: Vec<std::ops::Range<usize>> = Vec::new();
     for (n, (a, b)) in now.chunks(PART).zip(before.chunks(PART)).enumerate() {
-        if a == b {
+        if equal(a, b) {
             continue;
         }
         let (from, to) = (n * PART, n * PART + a.len());
@@ -246,6 +297,22 @@ pub(super) fn differing(now: &[u8], before: &[u8]) -> Vec<std::ops::Range<usize>
         }
     }
     all
+}
+
+/// The stretches of `now` that are not what `before` says, in whole parts.
+pub(super) fn differing(now: &[u8], before: &[u8]) -> Vec<std::ops::Range<usize>> {
+    #[cfg(target_arch = "x86_64")]
+    if CHANGED_AVX512.on() {
+        if std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F detected at runtime.
+            return differing_with(now, before, |a, b| unsafe { equal_avx512(a, b) });
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 detected at runtime.
+            return differing_with(now, before, |a, b| unsafe { equal_avx2(a, b) });
+        }
+    }
+    differing_with(now, before, |a, b| a == b)
 }
 
 pub(super) fn line() -> String {
@@ -375,5 +442,34 @@ mod tests {
         book.by_card.extend(granules(at + LEN - 8, 8));
         assert!((0..5).all(|_| !fill(&mut book, at, 0)) && book.all.is_empty());
         assert_eq!(granules(at - 1, 2), at / GRANULE - 1..=at / GRANULE);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn simd_buffer_comparison_matches_scalar_across_offsets_and_tails() {
+        let before: Vec<u8> = (0..6 * PART + 193).map(|i| (i.wrapping_mul(31) ^ 0x5a) as u8).collect();
+        let check = |now: &[u8]| {
+            let want = differing_with(now, &before, |a, b| a == b);
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 verified above.
+                assert_eq!(differing_with(now, &before, |a, b| unsafe { equal_avx2(a, b) }), want);
+            }
+            if std::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F verified above.
+                assert_eq!(differing_with(now, &before, |a, b| unsafe { equal_avx512(a, b) }), want);
+            }
+        };
+        check(&before);
+        // Single-byte diffs across lane, 128B, 256B, part, and unaligned tail boundaries.
+        for pos in [0, 31, 32, 63, 64, 127, 128, 255, 256, PART - 1, PART, 2 * PART + 65, 5 * PART + 255, 6 * PART, 6 * PART + 127, 6 * PART + 192] {
+            let mut now = before.clone();
+            now[pos] ^= 1;
+            check(&now);
+        }
+        let mut multi = before.clone();
+        multi[17] ^= 0xff;
+        multi[2 * PART + 200] ^= 0x80;
+        multi[6 * PART + 190] ^= 0x01;
+        check(&multi);
     }
 }

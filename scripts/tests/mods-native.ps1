@@ -108,12 +108,14 @@ try {
     $menu = Join-Path $place.Title 'menu_style.ini'
     Test-That (-not $place.Trouble -and $place.Title.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) "all folders are the test's own ($($place.Title); $($place.Trouble))"
     $fresh = {
-        param([string]$Lines = "XIAOHU_ENGINE=native`r`nXIAOHU_LANGUAGE=en`r`n", [string]$Rows = '')
+        param([string]$Lines = "XIAOHU_ENGINE=native`r`nXIAOHU_LANGUAGE=en`r`n", [string]$Rows = '', [switch]$HideClassic)
         $script:runs = @(); $script:Engine = 'native'; $script:ModsLook = 'native'; $script:EngineAsked = ''; $script:EngineAnswer = $true
         $script:NativeModsAsked = $false; $script:NativeModsAnswered = $false; $script:NativeModsOffer = $null; $script:NativeModsSeen = @{}
+        $script:ShowClassic = -not $HideClassic
         foreach ($d in $nMods, $cMods, "$native\VISE", $place.Data) { if ([IO.Directory]::Exists($d)) { [IO.Directory]::Delete($d, $true) } }
         foreach ($f in $set, "$app\launcher.ini") { if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } }
         Put $set $Lines
+        if (-not $HideClassic) { Put "$app\launcher.ini" "show_classic=on`r`n" }
         if ($Rows) { Put $menu $Rows }
         $ui.PageMods.Visibility = 'Visible'
     }
@@ -123,6 +125,12 @@ try {
     $begun = { param([string]$What) New-NativeStart "$native\nxiaohu.exe" 'run' $place '' @{} $app (Read-VictorySettingsMap $set) }
     $plainDll = New-TestLibrary @('Init')
     $names = { @($ui.ModsNatList.Children | ForEach-Object { $_.Children[0].Children[0].Text }) -join ' ' }
+
+    # ---- Classic hidden (default for Native players): no Classic tabs, buttons or mentions ----
+    & $fresh -HideClassic
+    Put "$cMods\classic.dll" $plainDll
+    Update-ModsUi
+    Test-That ($ui.ModsNativePanel.Visibility -eq 'Visible' -and $ui.ModsWhichBar.Visibility -eq 'Collapsed' -and $ui.ModsNatFromBtn.Visibility -eq 'Collapsed' -and $ui.ModsNatOffer.Visibility -eq 'Collapsed' -and $ui.ModsNatAbout.Text -ceq $NativeModsEnglish.about_only -and $ui.ModsNatEmpty.Text -ceq $NativeModsEnglish.empty_only -and $ui.ModsNatState.Text -ceq $NativeModsEnglish.off_only -and $ui.ModsNatAbout.Text -notlike '*Classic*' -and $ui.ModsNatEmpty.Text -notlike '*Classic*' -and $ui.ModsNatState.Text -notlike '*Classic*') "with show_classic off, the Mods page hides Classic UI and names no Classic ($($ui.ModsWhichBar.Visibility)/$($ui.ModsNatFromBtn.Visibility)/$($ui.ModsNatState.Text))"
 
     # ---- Whose page it is ----
     & $fresh

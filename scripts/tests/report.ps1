@@ -141,10 +141,10 @@ try {
     # ---- Whose run stands first: the chosen engine's, and what ran last is said ----
     $early = [datetime]'2026-12-28T12:00:00'; $late = $early.AddHours(1)
     $orders = @(
-        @('native', $early, $late, 'native', $true, 'Last run:  Classic, 2026-12-28 13:00 (Native (beta): 2026-12-28 12:00). First below: Native (beta), the engine that is chosen.'),
-        @('classic', $late, $early, 'classic', $false, 'Last run:  Native (beta), 2026-12-28 13:00 (Classic: 2026-12-28 12:00). First below: Classic, the engine that is chosen.'),
-        @('', $late, $early, 'native', $false, 'Last run:  Native (beta), 2026-12-28 13:00 (Classic: 2026-12-28 12:00). First below: Native (beta), what ran last.'),
-        @('', $early, $late, 'classic', $true, 'Last run:  Classic, 2026-12-28 13:00 (Native (beta): 2026-12-28 12:00). First below: Classic, what ran last.'),
+        @('native', $early, $late, 'native', $true, 'Last run:  Classic, 2026-12-28 13:00 (Native: 2026-12-28 12:00). First below: Native, the engine that is chosen.'),
+        @('classic', $late, $early, 'classic', $false, 'Last run:  Native, 2026-12-28 13:00 (Classic: 2026-12-28 12:00). First below: Classic, the engine that is chosen.'),
+        @('', $late, $early, 'native', $false, 'Last run:  Native, 2026-12-28 13:00 (Classic: 2026-12-28 12:00). First below: Native, what ran last.'),
+        @('', $early, $late, 'classic', $true, 'Last run:  Classic, 2026-12-28 13:00 (Native: 2026-12-28 12:00). First below: Classic, what ran last.'),
         @('native', $null, $late, 'classic', $true, ''), @('classic', $late, $null, 'native', $false, ''), @('', $null, $null, 'classic', $false, ''))
     $bad = @(foreach ($o in $orders) { $got = Get-ReportOrder $o[0] $o[1] $o[2]; if ($got.First -cne $o[3] -or $got.ClassicRan -ne $o[4] -or $got.Says -cne $o[5]) { "[$($o[0])] $($got.First) $($got.ClassicRan) $($got.Says)" } })
     Test-That (-not $bad.Count) "the chosen engine's run comes first, without a choice the newest one ($($bad -join ' | '))"
@@ -159,7 +159,7 @@ try {
     }
     [IO.File]::SetLastWriteTime($natLog, (Get-Date).AddMinutes(-30)); [IO.File]::SetLastWriteTime($classicLog, (Get-Date).AddMinutes(-10))
     $a = & $made
-    Test-That ($a.At[0] -eq 0 -and $a.At[2] -gt 0 -and $a.At[3] -gt $a.At[2] -and $a.At[1] -gt $a.At[3] -and $a.Said -match '^Last run:  Classic, .*First below: Native \(beta\), the engine that is chosen\.') "Native is chosen, Classic ran after it: Native's run comes first, and preparing is said not to help Classic ($($a.At -join ' '))"
+    Test-That ($a.At[0] -eq 0 -and $a.At[2] -gt 0 -and $a.At[3] -gt $a.At[2] -and $a.At[1] -gt $a.At[3] -and $a.Said -match '^Last run:  Classic, .*First below: Native, the engine that is chosen\.') "Native is chosen, Classic ran after it: Native's run comes first, and preparing is said not to help Classic ($($a.At -join ' '))"
     Put "$repo\victory-settings.txt" "XIAOHU_ENGINE=classic`r`n"
     [IO.File]::SetLastWriteTime($natLog, (Get-Date).AddMinutes(-5))
     $b = & $made

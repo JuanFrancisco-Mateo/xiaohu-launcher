@@ -7,6 +7,10 @@
 // By night road and shadow are some 15 and 5 of 255: less apart than what counts as not fitting by day. With NIGHT that is measured against how bright
 // the place is, down to a quarter, as mvfg.hlsl does with F_DARK (`night_shadows` in src/render/fsr_generated.rs; by native/tools/frame-shaders/build.ps1):
 //   dxc -T cs_6_0 -E main -D NIGHT=1 -Fo earlier_depth_night.dxil earlier_depth.hlsl
+// With WIDE (`wide_shadows` in src/render/fsr_generated.rs, XIAOHU_NATIVE_FSR_WIDE_SHADOWS=1): searches upward along a fan (not straight up alone) so
+// side-cast vehicle shadows do not cut vertically at the bumper corner, reaches deeper down-screen so long shadows do not split above the lower edge,
+// and skips sunlit road freshly uncovered from under the vehicle so sunlit asphalt behind the bumper is not frozen to the vehicle's movement:
+//   dxc -T cs_6_0 -E main -D WIDE=1 -Fo earlier_depth_wide.dxil earlier_depth.hlsl
 cbuffer Frame : register(b0) {
     row_major float4x4 to_earlier;
     // What was drawn, the part of the movements' texture that is used, and what makes pixels of that of a movement.
@@ -72,6 +76,65 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (!still || shown.x == 0 || length(moved) < 2)
         return;
     float road = differs(uv, moved);
+#ifdef WIDE
+    float here_l = light(picture, uv);
+    float road_ref = here_l;
+    const float2 OFFS[5] = {
+        float2(-0.18, 0.0), float2(0.18, 0.0),
+        float2(-0.32, 0.0), float2(0.32, 0.0),
+        float2(0.0, 0.12)
+    };
+    [unroll] for (int s = 0; s < 5; s++) {
+        float2 p = uv + OFFS[s];
+        if (all(p >= 0.0) && all(p < 1.0)) {
+            float dp = depth_in.Load(int3(p * float2(size), 0)), unused_d;
+            if (stands_still(p, dp, unused_d))
+                road_ref = max(road_ref, light(picture, p));
+        }
+    }
+    bool dark_patch = road_ref > 0.02 && here_l < 0.72 * road_ref;
+    float2 was_uv = clamp(uv + moved / float2(size), 0.0, 0.99999);
+    float thresh = 0.05 * clamp(4.0 * max(here_l, light(before, was_uv)), 0.25, 1.0);
+    float was_d = depth_in.Load(int3(was_uv * float2(size), 0)), unused_w;
+    bool from_moving = !stands_still(was_uv, was_d, unused_w);
+    if (!dark_patch && (from_moving || road < thresh))
+        return;
+    const float SLOPES[7] = { 0.0, -0.5, 0.5, -1.0, 1.0, -1.5, 1.5 };
+    uint hit_mask = 0;
+    for (int i = 1; i <= 28; i++) {
+        float dy = i * 0.0125;
+        if (uv.y - dy < 0.0)
+            break;
+        [unroll] for (int k = 0; k < 7; k++) {
+            if ((hit_mask & (1u << k)) != 0u)
+                continue;
+            float2 up = float2(uv.x + SLOPES[k] * dy, uv.y - dy);
+            if (up.x < 0.0 || up.x >= 1.0) {
+                hit_mask |= (1u << k);
+                continue;
+            }
+            float there = depth_in.Load(int3(up * float2(size), 0)), unused;
+            if (stands_still(up, there, unused))
+                continue;
+            hit_mask |= (1u << k);
+            if (there < depth * 0.4)
+                continue;
+            float2 its = raw(up);
+            float2 its_moved = moves(its);
+            float car_diff = differs(uv, its_moved);
+            bool fits = road >= thresh
+                ? (car_diff < 0.4 * road)
+                : (dark_patch && car_diff < 0.03 * clamp(4.0 * road_ref, 0.25, 1.0) && length(its_moved) < 0.5 * length(moved));
+            if (fits) {
+                depth_out[id.xy] = depth;
+                vectors_out[id.xy] = its;
+                return;
+            }
+        }
+        if (hit_mask == 0x7Fu)
+            return;
+    }
+#else
 #ifdef NIGHT
     if (road < 0.05 * clamp(4 * max(light(picture, uv), light(before, uv + moved / float2(size))), 0.25, 1))
 #else
@@ -93,4 +156,5 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         return;
     }
+#endif
 }

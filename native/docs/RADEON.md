@@ -59,9 +59,14 @@ none has been seen on a card with this renderer yet.
 | `GATHERS` | Under Windows, with rays: the two programs that gather light along rays wait for all that was written before them, and what follows waits for them | `render/recorder.rs`, `gathers` |
 | `KEPT` | Under Windows, in the first setup: a process of its own has the driver make its files for finished code, and when all is compiled another one has it make all once more, which finds what the driver has not kept (`driver-kept.txt` beside the pipelines; the exit code 0x80000b5e is no crash) | `render/prepare.rs`, `Proof` |
 | `BUILDS` (`<n>`, off) | With rays: at most so many structures are built beside each other, on any Radeon. An RX 6000 has 4 by itself, later cards no limit | `render/rays.rs`, `builds_at_once` |
+| `HOLD_FREED` | Under Windows, with rays: freed bottom-level structures wait until every living top-level scene has rebuilt (and empty scenes whose top-level structure still holds instances are rebuilt to empty). `0` turns it off, `1` turns it on for any card | `render/rays.rs`, `render/hooks_rays.rs` |
+| `PLACES` | Under Windows, with rays: the list of structure places lives in a default-heap Enhanced-Barriers buffer updated on the card with `WriteBufferImmediate` (`MARKER_OUT`) and pre/post `COPY_DEST` barriers instead of a legacy `COMMON` CPU-mapped buffer, gated on DIRECT+COMPUTE support. `0` turns it off | `render/rays.rs`, `render/structures.rs` |
 
-Without a switch: the pass for glass (`cad3ecfdcdcf2a7d`) is left out on every Radeon under Windows (`left_out`), and a program that asks for a ray
-structure in a table nobody set gets one with nothing in it, not address nought (`Rays::of_no_table`).
+Without a switch: every root view the ray-structure builder reads (packed triangle blocks and 16-bit corner numbers, small corners, kept positions/normals, and instance descriptions) is bounded to the contiguous backed span shown to the card (`render/rays.rs`, `render/structures.rs`, `shaders/rays.hlsl`), the pass for glass (`cad3ecfdcdcf2a7d`) is left out on every Radeon under Windows (`left_out`), and a program that asks for a ray structure in a table nobody set gets one with nothing in it, not address nought (`Rays::of_no_table`).
+
+Additional ray-structure diagnostic switches (off by default on every card):
+- `XIAOHU_NATIVE_RT_EXACT_BARRIERS=1`: emits explicit Enhanced Barriers (including `SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO` and `ALL_SHADING` `AS_READ <-> AS_WRITE`) around acceleration-structure builds, copies, and every shader pass that binds a ray-tracing structure (`render/rays.rs`, `render/structures.rs`, `render/recorder.rs`).
+- `XIAOHU_NATIVE_RT_PLACED=1` (640 MiB) or `<MiB>` (64 to 2048): backs ray structures with a single placed buffer in one default heap instead of the 2 GiB reserved tiled resource (`render/field.rs`, `render/rays.rs`).
 
 ### An RX 9000 with rays
 Three of three RX 9000 cards were lost with ray tracing on (29 Dec 2026: two RX 9070 XT runs, one RX 9060 XT), none without. Twice the card could not read an

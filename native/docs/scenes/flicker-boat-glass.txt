@@ -1,0 +1,29 @@
+# Daytime boat/room glass reflection flicker / empty t0.56 test drive (16 neighboring shots).
+# Use with save: E:\vt\bench-v3\saves-src\boat (where t0.56 was observed empty with 1518 glass ray groups).
+# Run with rays on (XIAOHU_NATIVE_RAY_TRACING=hardware), comparing:
+#   before: XIAOHU_NATIVE_KEEP_REFLECTION_DEPTH=0
+#   after:  XIAOHU_NATIVE_KEEP_REFLECTION_DEPTH=1
+# Check the log for "PC renderer: reflection depth t0.56:" and score PNGs with:
+#   py -3 tools/frame-compare/flicker_score.py <shots-dir> --mask 0,0,180,60
+ready 40
+wait 10
+freeze on
+wait 3
+shot boat-glass-01
+shot boat-glass-02
+shot boat-glass-03
+shot boat-glass-04
+shot boat-glass-05
+shot boat-glass-06
+shot boat-glass-07
+shot boat-glass-08
+shot boat-glass-09
+shot boat-glass-10
+shot boat-glass-11
+shot boat-glass-12
+shot boat-glass-13
+shot boat-glass-14
+shot boat-glass-15
+shot boat-glass-16
+wait 10
+freeze off

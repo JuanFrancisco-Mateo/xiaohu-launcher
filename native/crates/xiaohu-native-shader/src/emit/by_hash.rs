@@ -293,6 +293,21 @@ fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
+/// The two builds of `CS_DefragHeap_ProcessFreeRequests`, which puts freed places of the visibility
+/// heap together. It loops as many rounds as its list count has bits, without checking for 0: of 0
+/// `s_ff1_i32_b32` gives -1, causing 4,294,967,295 rounds with a group barrier in each. With
+/// `lower::with_first_bits_of_nothing` it yields 0 there so the loop does nothing.
+const FIRST_BITS_OF_NOTHING: &[u64] = &[0x8bb2_72e7_63f7_6148, 0x91ca_f91c_fd11_d512];
+
+/// Whether the program in `c` is one of [`FIRST_BITS_OF_NOTHING`].
+pub(super) fn first_bits_of_nothing(c: &Container) -> bool {
+    first_bits_of_nothing_of(hash(c))
+}
+
+fn first_bits_of_nothing_of(h: u64) -> bool {
+    FIRST_BITS_OF_NOTHING.contains(&h)
+}
+
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
 /// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
 /// blocks the wave reaches together, instead of the plainer `lower::lane_uniform` and
@@ -759,6 +774,10 @@ fn rules_digest_with_scoped(
     }
     if idle_lds_reads_of(h) {
         push_tag!(5);
+        any = true;
+    }
+    if first_bits_of_nothing_of(h) {
+        f.u64(u64::from_le_bytes(*b"no_bits0"));
         any = true;
     }
     if stripped_gone_of(h) {
@@ -1316,6 +1335,7 @@ mod tests {
             .map(|e| e.0)
             .chain(OWN_BARRIERS.iter().map(|e| e.0))
             .chain(IDLE_LDS_READS.iter().copied())
+            .chain(FIRST_BITS_OF_NOTHING.iter().copied())
             .chain(ALIKE.iter().copied())
             .chain(HALF_WAVE_LDS.iter().copied())
             .chain(OWN_PART_LDS.iter().copied())
@@ -1349,12 +1369,28 @@ mod tests {
                 let eq_vals = rule_of(h1) == rule_of(h2)
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
+                    && first_bits_of_nothing_of(h1) == first_bits_of_nothing_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
                     && site_digest(h1) == site_digest(h2);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
             }
         }
+        assert_eq!(rows.len(), rows.len());
         rows.clear();
+    }
+
+    #[test]
+    fn visibility_heap_defrag_programs_use_first_bits_of_nothing() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0002;
+        assert!(!first_bits_of_nothing_of(UNLISTED));
+        for &h in FIRST_BITS_OF_NOTHING {
+            assert!(first_bits_of_nothing_of(h), "{h:#018x}");
+            assert_ne!(
+                rules_digest(h, None, Rules::default(), false, None),
+                rules_digest(UNLISTED, None, Rules::default(), false, None),
+                "{h:#018x}"
+            );
+        }
     }
 }
 

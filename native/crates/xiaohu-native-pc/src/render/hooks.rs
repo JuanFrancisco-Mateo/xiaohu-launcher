@@ -11,7 +11,7 @@
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,25 @@ struct State {
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
+/// Epoch and timestamp (microseconds since `HANG_EPOCH` + 1) of the most recent `frame_ends` entry, for >100 ms hang stage breakdown.
+static HANG_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_FRAME_END_US: AtomicU64 = AtomicU64::new(0);
+
+/// When `frame_ends` last ran, for >100 ms hang stage breakdown.
+pub(super) fn last_frame_end() -> Option<Instant> {
+    let us = LAST_FRAME_END_US.load(Acquire);
+    (us != 0).then(|| *HANG_EPOCH.get_or_init(Instant::now) + Duration::from_micros(us - 1))
+}
+
+/// Non-blocking snapshot of GPU queues, in-flight lists, and pipeline compile queues, called only on frames over 100 ms.
+pub(super) fn hang_snapshot() -> Option<String> {
+    let s = STATE.get()?;
+    let queues = s.lists.hang_snapshot();
+    match s.r.programs.pipelines.hang_snapshot() {
+        Some(pipes) => Some(format!("{queues}; {pipes}")),
+        None => Some(queues),
+    }
+}
 
 /// Where the engine's program is mapped, once its functions are ours.
 pub(super) fn base() -> Option<usize> {
@@ -101,6 +120,11 @@ pub(super) fn base() -> Option<usize> {
 
 pub(super) fn space() -> Option<&'static super::space::Space> {
     STATE.get().map(|s| s.r.space.as_ref())
+}
+
+/// How many bytes remain from `address` to the end of the title's buffer containing it, if one is known; no more than `enough` is asked for.
+pub(super) fn buffer_room(address: u64, enough: u64) -> Option<u64> {
+    STATE.get().and_then(|s| s.buffers.room_at(address, enough))
 }
 
 pub(super) fn pipelines_waiting() -> u64 {
@@ -133,8 +157,8 @@ pub(super) fn drawn() -> Option<[u64; 3]> {
     STATE.get().map(|s| s.r.drawn())
 }
 
-/// Bytes of the engine's own textures, and of the title's memory on the card.
-pub(super) fn kept() -> Option<[u64; 2]> {
+/// Bytes of the engine's own textures, title buffers on card, ray structures, and views/uploads.
+pub(super) fn kept() -> Option<[u64; 4]> {
     STATE.get().map(|s| s.r.bytes_kept())
 }
 
@@ -1218,6 +1242,8 @@ extern "system" fn query_ends(ctx: usize, q: usize, i: u32) {
 
 /// The frame is over: the engine has it shown.
 extern "system" fn frame_ends() -> u64 {
+    let epoch = HANG_EPOCH.get_or_init(Instant::now);
+    LAST_FRAME_END_US.store(epoch.elapsed().as_micros() as u64 + 1, Release);
     gap::pass(At::Books);
     listening("the frame's end", |s| {
         let ctx = s.frame_end.context();
@@ -1259,12 +1285,20 @@ extern "system" fn frame_ends() -> u64 {
         super::alike::frame(&s.r.space);
         s.forgotten();
         if room_left::due(std::time::Instant::now()) {
-            s.limits();
+            if crate::engine::parts::report_apart_on() {
+                report_say(REPORT_LIMITS);
+            } else {
+                s.limits();
+            }
         }
         if s.frame_end.says() {
-            let began = std::time::Instant::now();
-            s.say();
-            super::slow::spent(super::slow::On::Report, began.elapsed());
+            if crate::engine::parts::report_apart_on() {
+                report_say(REPORT_FULL | REPORT_OTHERS);
+            } else {
+                let began = std::time::Instant::now();
+                s.say();
+                super::slow::spent(super::slow::On::Report, began.elapsed());
+            }
         }
         gap::booked("the card's clock and the log");
     });
@@ -1319,6 +1353,11 @@ impl State {
     }
 
     fn say(&self) {
+        self.say_own();
+        others_say();
+    }
+
+    fn say_own(&self) {
         let mut at = Instant::now();
         let mut stood = |of: &str| {
             stood_for(of, at.elapsed());
@@ -1327,7 +1366,7 @@ impl State {
         let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
         let r = &self.r;
         // (Those of the screen and of the files' textures ask for locks that are held for long: [`others_lines`].)
-        let first: [(&str, &dyn Fn() -> String); 10] = [
+        let first: [(&str, &dyn Fn() -> String); 11] = [
             ("the renderer", &|| r.line()),
             ("what is kept of draws", &|| r.kept.line()),
             ("memory", &|| r.space.line()),
@@ -1338,6 +1377,7 @@ impl State {
             ("buffers", &|| self.buffers.line()),
             ("the queues", &|| self.lists.line()),
             ("what was given back", &|| self.given_back.line()),
+            ("card memory breakdown", &|| r.memory_breakdown_line()),
         ];
         for (of, line) in first {
             tracing::info!("PC renderer: {}", line());
@@ -1358,7 +1398,6 @@ impl State {
         if let Some(line) = super::nvidia::line() {
             tracing::info!("PC renderer: {line}");
         }
-        others_say();
         stood("the driver");
         if let Some(line) = super::work::line() {
             tracing::info!("PC renderer: {line}");
@@ -1384,13 +1423,62 @@ impl State {
     }
 }
 
-/// What everybody else has to say in the regular report, on a thread of its own: some of it asks for locks others hold, and with a busy disk the thread that ends
-/// the frames stood 510 ms in the middle of it (28 Dec 2026; for which of them nobody knows, so what takes long is named from now on). Where that thread is not
-/// through with the last report yet, this one is left out.
-fn others_say() {
+const REPORT_OTHERS: u8 = 1;
+const REPORT_LIMITS: u8 = 2;
+const REPORT_FULL: u8 = 4;
+
+/// Coalesces pending report bits so repeated requests while `pc-report` is busy never pile up or block `frame_ends`.
+struct ReportQueue {
+    pending: AtomicU8,
+}
+
+impl ReportQueue {
+    const fn new() -> ReportQueue {
+        ReportQueue { pending: AtomicU8::new(0) }
+    }
+
+    /// Adds `bits`; returns `true` when the caller should wake the worker.
+    fn push(&self, bits: u8) -> bool {
+        bits != 0 && self.pending.fetch_or(bits, AcqRel) == 0
+    }
+
+    /// Takes all pending bits, clearing them atomically.
+    fn take(&self) -> u8 {
+        self.pending.swap(0, AcqRel)
+    }
+}
+
+fn run_report(bits: u8) {
+    if bits & REPORT_LIMITS != 0
+        && std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Some(s) = STATE.get() {
+                s.limits();
+            }
+        }))
+        .is_err()
+    {
+        tracing::warn!("PC renderer: a panic in the limits report; the next one comes as usual");
+    }
+    if bits & REPORT_FULL != 0
+        && std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Some(s) = STATE.get() {
+                s.say_own();
+            }
+        }))
+        .is_err()
+    {
+        tracing::warn!("PC renderer: a panic in the regular report; the next one comes as usual");
+    }
+    if bits & REPORT_OTHERS != 0 && std::panic::catch_unwind(AssertUnwindSafe(others_lines)).is_err() {
+        tracing::warn!("PC renderer: a panic in the regular report; the next one comes as usual");
+    }
+}
+
+/// Schedules periodic reporting on the `pc-report` background thread (`REPORT_OTHERS`, `REPORT_LIMITS`, `REPORT_FULL`).
+fn report_say(bits: u8) {
     use std::sync::mpsc::{SyncSender, sync_channel};
     static ASKS: OnceLock<Option<SyncSender<()>>> = OnceLock::new();
-    static AT_IT: AtomicBool = AtomicBool::new(false);
+    static QUEUE: ReportQueue = ReportQueue::new();
     let asks = ASKS.get_or_init(|| {
         let (asks, asked) = sync_channel(1);
         let says = move || {
@@ -1399,23 +1487,32 @@ fn others_say() {
             // SAFETY: a plain call on the thread itself.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             for () in asked {
-                // (An error in one of them costs one report, as it did in the frame.)
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(others_lines)).is_err() {
-                    tracing::warn!("PC renderer: a panic in the regular report; the next one comes as usual");
+                loop {
+                    let todo = QUEUE.take();
+                    if todo == 0 {
+                        break;
+                    }
+                    run_report(todo);
                 }
-                AT_IT.store(false, Release);
             }
         };
         std::thread::Builder::new().name("pc-report".into()).spawn(says).ok().map(|_| asks)
     });
     match asks {
         Some(asks) => {
-            if !AT_IT.swap(true, Acquire) && asks.try_send(()).is_err() {
-                AT_IT.store(false, Release);
+            if QUEUE.push(bits) {
+                let _ = asks.try_send(());
             }
         }
-        None => others_lines(),
+        None => run_report(bits),
     }
+}
+
+/// What everybody else has to say in the regular report, on a thread of its own: some of it asks for locks others hold, and with a busy disk the thread that ends
+/// the frames stood 510 ms in the middle of it (28 Dec 2026; for which of them nobody knows, so what takes long is named from now on). Where that thread is not
+/// through with the last report yet, this one is left out.
+fn others_say() {
+    report_say(REPORT_OTHERS);
 }
 
 /// Names what the regular report took long for.
@@ -1427,7 +1524,7 @@ fn stood_for(of: &str, took: Duration) {
 }
 
 fn others_lines() {
-    let one: [(&str, fn() -> Option<String>); 25] = [
+    let one: [(&str, fn() -> Option<String>); 26] = [
         ("the screen", || STATE.get().map(|s| format!("PC renderer: {}", s.screen.line()))),
         ("the files' textures", || STATE.get().map(|s| format!("PC renderer: {}", s.r.views.files.line()))),
         ("memory and files", crate::system::line),
@@ -1441,6 +1538,7 @@ fn others_lines() {
         ("the light caches", crate::engine::probe_rest::line),
         ("the light around", crate::engine::gather_rest::line),
         ("the reflections", crate::engine::mirror_rest::line),
+        ("reflection depth", super::reflection_depth::line),
         ("the fog", crate::engine::fog_rest::line),
         ("the pieces of effects", crate::engine::empty_effects::line),
         ("what is hidden", crate::engine::hidden_wide::line),
@@ -1670,4 +1768,22 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod report_apart_tests {
+    use super::*;
+
+    #[test]
+    fn report_queue_coalesces_bits_and_wakes_once_per_batch() {
+        let q = ReportQueue::new();
+        assert!(!q.push(0));
+        assert!(q.push(REPORT_LIMITS), "first bit wakes worker");
+        assert!(!q.push(REPORT_FULL | REPORT_OTHERS), "subsequent bits coalesce without double wake");
+        assert_eq!(q.take(), REPORT_LIMITS | REPORT_FULL | REPORT_OTHERS);
+        assert_eq!(q.take(), 0);
+        // After draining, a new push wakes again.
+        assert!(q.push(REPORT_OTHERS));
+        assert_eq!(q.take(), REPORT_OTHERS);
+    }
 }

@@ -191,7 +191,11 @@ fn words(w: &[u32]) -> Vec<u8> {
 
 impl Desk {
     fn new(name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object]) -> Option<Desk> {
-        let gpu = Arc::new(Gpu::get()?);
+        Self::with_gpu(Gpu::get()?, name, programs, objects)
+    }
+
+    fn with_gpu(gpu: Gpu, name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object]) -> Option<Desk> {
+        let gpu = Arc::new(gpu);
         let mut m = Memory(Vec::new());
         // (As large as the engine's: what lies in it is told from what is made for a draw by its address.)
         let records = m.take(32 * TITLE as usize);
@@ -741,7 +745,7 @@ fn a_plain_table_word_reuses_the_cell_view_and_rejects_a_stale_one() {
     let second = shown(&mut d, piece + 0x200, [444, 555, 666]) as u64;
     // A table put together for the draw, with no numbered or halved entries: `words` takes its plain loop.
     d.rec.tables[1][0] = Table { run: NONE, cells: vec![Cell { record: first, known: false, ..EMPTY }], stamp: 1, ..Default::default() };
-    let plan = Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, heap_views: None, stages: Vec::new(), dwords: 0 };
+    let plan = Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), slot_index: Default::default(), system: None, heap_views: None, stages: Vec::new(), dwords: 0 };
     let stage = StagePlan {
         stage: super::super::desc::Stage::Compute,
         words: None,
@@ -757,6 +761,7 @@ fn a_plain_table_word_reuses_the_cell_view_and_rejects_a_stale_one() {
         samplers: Vec::new(),
         halves: Vec::new(),
         half_ranges: Vec::new(),
+        halves_index: Default::default(),
     };
     let before = d.r.views.transient_count();
     // SAFETY: the table and plan are ours, and the recorder records on this thread.
@@ -2306,4 +2311,13 @@ fn uav_to_read_layout_barriers_cover_their_own_waits() {
     for pair in [[WRITTEN, WRITTEN], [WRITTEN, 0], [WRITTEN, 2], [WRITTEN, 4], [WRITTEN, 5], [WRITTEN, 8], [WRITTEN, 9], [WRITTEN, 10], [WRITTEN, 11], [8, 6], [10, 6], [6, WRITTEN]] {
         assert!(!written_to_home_reads(pair), "pair={pair:?}");
     }
+}
+
+#[test]
+fn exact_rt_barriers_stay_off_when_ray_tracing_is_off() {
+    assert!(!wants_exact_rt(false, true, true));
+    assert!(!wants_exact_rt(false, true, false));
+    assert!(!wants_exact_rt(true, false, true));
+    assert!(!wants_exact_rt(true, true, false));
+    assert!(wants_exact_rt(true, true, true));
 }

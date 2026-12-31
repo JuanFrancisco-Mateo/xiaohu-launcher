@@ -19,6 +19,8 @@ struct Counts {
     pages: u32,
     /// Bytes it read from files.
     read: u64,
+    /// Bytes it wrote to files.
+    written: u64,
 }
 
 impl Counts {
@@ -44,6 +46,7 @@ impl Counts {
                 all: time(t[5]) + time(t[6]),
                 pages: memory.PageFaultCount,
                 read: files.ReadTransferCount,
+                written: files.WriteTransferCount,
             })
         }
     }
@@ -58,11 +61,19 @@ pub(super) struct Since {
     processors: usize,
     pages: u32,
     read: u64,
+    written: u64,
+}
+
+impl Since {
+    /// Bytes written by this process between the two frames (catches shader cache WAL flushes on >100 ms hangs).
+    pub(super) fn written_bytes(&self) -> u64 {
+        self.written
+    }
 }
 
 impl fmt::Display for Since {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Since { ours, others, processors, pages, read } = self;
+        let Since { ours, others, processors, pages, read, written: _ } = self;
         write!(f, "this program had {ours:.1} of {processors} processors and others {others:.1}, {pages} pages were put in place for it, {} MiB read", read >> 20)
     }
 }
@@ -93,6 +104,7 @@ fn between(before: &Counts, now: &Counts, processors: usize) -> Option<Since> {
         processors,
         pages: now.pages.wrapping_sub(before.pages),
         read: now.read.saturating_sub(before.read),
+        written: now.written.saturating_sub(before.written),
     })
 }
 
@@ -102,11 +114,12 @@ mod tests {
 
     #[test]
     fn the_processors_time_is_ours_others_and_nobodys() {
-        let before = Counts { ours: 1_000, idle: 50_000, all: 100_000, pages: u32::MAX - 1, read: 5 << 20 };
+        let before = Counts { ours: 1_000, idle: 50_000, all: 100_000, pages: u32::MAX - 1, read: 5 << 20, written: 2 << 20 };
         // Of sixteen processors four were ours, two others'.
-        let now = Counts { ours: 1_000 + 4_000, idle: 50_000 + 10_000, all: 100_000 + 16_000, pages: 8, read: 12 << 20 };
+        let now = Counts { ours: 1_000 + 4_000, idle: 50_000 + 10_000, all: 100_000 + 16_000, pages: 8, read: 12 << 20, written: 6 << 20 };
         let since = between(&before, &now, 16).unwrap();
-        assert_eq!(since, Since { ours: 4.0, others: 2.0, processors: 16, pages: 10, read: 7 << 20 });
+        assert_eq!(since, Since { ours: 4.0, others: 2.0, processors: 16, pages: 10, read: 7 << 20, written: 4 << 20 });
+        assert_eq!(since.written_bytes(), 4 << 20);
         assert_eq!(since.to_string(), "this program had 4.0 of 16 processors and others 2.0, 10 pages were put in place for it, 7 MiB read");
         assert_eq!(between(&now, &now, 16), None, "nothing was counted");
     }

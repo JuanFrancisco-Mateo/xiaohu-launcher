@@ -315,7 +315,8 @@ mod tests {
         // (A row of the menu, which sets several more: the variable goes before it, `panels/f1/base/begin.rs`.)
         assert!(WITHOUT.contains(&("XIAOHU_NATIVE_FPS60", "0")));
         // What is on without a word of the player's is left out, too.
-        for row in crate::panels::ON_BY_THEMSELVES {
+        // (But "Simpler far things": without it the card has more to do and to keep, which is no help here.)
+        for row in crate::panels::ON_BY_THEMSELVES.into_iter().filter(|row| *row != "optimised") {
             assert!(WITHOUT.contains(&(crate::panels::variable_of(row).unwrap(), "0")), "{row}");
         }
         for key in ["start.safe.ask", "start.safe.head", "start.safe.notice"] {

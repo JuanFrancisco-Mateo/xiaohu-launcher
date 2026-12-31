@@ -24,6 +24,88 @@ const OTHERS_GUARDED: u64 = 768 << 20;
 const GUARD_SWITCH: &str = "XIAOHU_NATIVE_VRAM_GUARD";
 /// Opt-in automatic 1-level texture step-down when VRAM stays over budget (`XIAOHU_NATIVE_AUTO_TEXTURE_STEP=1`, OFF by default).
 const STEP_SWITCH: &str = "XIAOHU_NATIVE_AUTO_TEXTURE_STEP";
+/// Opt-in calm budget-floor tiers for 4 GB and 6 GB cards (`XIAOHU_NATIVE_VRAM_TIERS=1`, OFF by default).
+const TIERS_SWITCH: &str = "XIAOHU_NATIVE_VRAM_TIERS";
+
+/// Calm 4 GB and 6 GB card tiers (disabled under Wine or for 30 s after WDDM demotion).
+const FOUR_ROOM: u64 = 3584 << 20;
+const FOUR_CARDS: std::ops::RangeInclusive<u64> = 3584 << 20..=4608 << 20;
+const FOUR_LEAST: u64 = 3200 << 20;
+const SIX_ROOM: u64 = 5632 << 20;
+const SIX_CARDS: std::ops::RangeInclusive<u64> = 5888 << 20..=6400 << 20;
+const SIX_LEAST: u64 = 5 << 30;
+const TIER_AWAY_MS: u64 = 30_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardTier {
+    Other,
+    Six,
+    Four,
+}
+
+fn tiers_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on(TIERS_SWITCH))
+}
+
+fn tier_calm(outside: u64, now_ms: u64, until: &AtomicU64) -> bool {
+    if outside >= super::strayed::WORTH_A_WORD {
+        until.store(now_ms.saturating_add(TIER_AWAY_MS), Relaxed);
+        return false;
+    }
+    now_ms >= until.load(Relaxed)
+}
+
+fn active_tier() -> CardTier {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    static WINE: OnceLock<bool> = OnceLock::new();
+    static UNTIL: AtomicU64 = AtomicU64::new(0);
+    if !tiers_enabled() {
+        return CardTier::Other;
+    }
+    let Some(card) = super::card::get() else { return CardTier::Other };
+    let candidate = if SIX_CARDS.contains(&card.memory) {
+        CardTier::Six
+    } else if FOUR_CARDS.contains(&card.memory) {
+        CardTier::Four
+    } else {
+        return CardTier::Other;
+    };
+    let now_ms = BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    if !*WINE.get_or_init(crate::panels::on_wine) && tier_calm(super::strayed::bytes(), now_ms, &UNTIL) {
+        candidate
+    } else {
+        CardTier::Other
+    }
+}
+
+fn raised_for_tier(bytes: u64, tier: CardTier) -> u64 {
+    match tier {
+        CardTier::Six if bytes >= SIX_LEAST => bytes.max(SIX_ROOM),
+        CardTier::Four if bytes >= FOUR_LEAST => bytes.max(FOUR_ROOM),
+        _ => bytes,
+    }
+}
+
+#[allow(dead_code)]
+fn short_margin_for(fg: bool, tier: CardTier) -> u64 {
+    match (tier, fg) {
+        (CardTier::Four, false) => 384 << 20,
+        (CardTier::Four, true) | (CardTier::Six, false) => 512 << 20,
+        (CardTier::Six, true) | (CardTier::Other, false) => 768 << 20,
+        (CardTier::Other, true) => 1024 << 20,
+    }
+}
+
+/// Short-memory margin for `room`, taking the active 4 GB / 6 GB calm tier into account when enabled.
+pub(super) fn short_margin(room: u64, fg: bool) -> u64 {
+    let active = match active_tier() {
+        CardTier::Six if (SIX_LEAST..=SIX_ROOM).contains(&room) => CardTier::Six,
+        CardTier::Four if (FOUR_LEAST..=FOUR_ROOM).contains(&room) => CardTier::Four,
+        _ => CardTier::Other,
+    };
+    if active == CardTier::Other { super::card::SHORT } else { short_margin_for(fg, active) }
+}
 
 static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STEP_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -170,9 +252,22 @@ pub(crate) fn limited() -> bool {
 
 /// Of so many bytes that there are, those the game may have.
 pub(crate) fn of(bytes: u64) -> u64 {
+    let tier = active_tier();
+    let whole = raised_for_tier(bytes, tier);
+    if whole > bytes {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            let gb = if tier == CardTier::Four { 4 } else { 6 };
+            tracing::info!(
+                "PC renderer: calm {gb} GB card tier: Windows gives {} MiB, using {} MiB ({TIERS_SWITCH}=1)",
+                bytes >> 20,
+                whole >> 20
+            );
+        });
+    }
     match MOST.load(Relaxed) {
-        0 => bytes,
-        most => bytes.min(most),
+        0 => whole,
+        most => whole.min(most),
     }
 }
 
@@ -184,6 +279,11 @@ const SET_BELOW: u64 = 9 << 30;
 const FOUR: &[&str] = &["XIAOHU_NATIVE_FREE_DEAD_TARGETS", "XIAOHU_NATIVE_FIXED_ROOM_SMALL", "XIAOHU_NATIVE_RAY_NORMALS", "XIAOHU_NATIVE_RAY_LIST_SHORT"];
 
 const ALL: &str = "XIAOHU_NATIVE_CARD_SET";
+/// Opt-in 8 GB non-FG package (`XIAOHU_NATIVE_EIGHT_GB_PACK=1`, off by default): activates the zero-loss parts of
+/// `CARD_SET` (without `CARD_LINE` unless explicitly requested) together with `FIXED_ROOM_SMALL`, `KEPT_BY_ROOM`,
+/// `VRAM_HEADROOM`, and `VRAM_PRESSURE` on NVIDIA cards (or `XIAOHU_NATIVE_CARD_BUDGET_MB` caps) under 9 GiB even
+/// when frame generation is off.
+pub(crate) const EIGHT_GB_PACK: &str = "XIAOHU_NATIVE_EIGHT_GB_PACK";
 /// Cards sold with 10 and 12 GB show less than this, one of 16 more.
 const ALL_BELOW: u64 = 25 << 29;
 /// What [`ALL`] turns on with less than 9 GiB. None of it but the last is seen: the first three take less from the start, the next two let old targets go before a
@@ -256,6 +356,21 @@ fn parts_for(bytes: u64) -> &'static [&'static str] {
     }
 }
 
+/// Whether `XIAOHU_NATIVE_EIGHT_GB_PACK=1` applies to a card of `maker` and effective `bytes` (< 9 GiB on NVIDIA, regardless of FG).
+pub(crate) fn eight_gb_pack_for(maker: Option<u32>, bytes: u64) -> bool {
+    maker == Some(0x10de) && is_for(bytes)
+}
+
+/// What the player says about `XIAOHU_NATIVE_EIGHT_GB_PACK`, if anything.
+pub(crate) fn eight_gb_pack_word() -> Option<bool> {
+    own_word(EIGHT_GB_PACK)
+}
+
+/// Whether `XIAOHU_NATIVE_EIGHT_GB_PACK=1` is requested by the environment.
+pub(crate) fn eight_gb_pack_wanted() -> bool {
+    xiaohu_native_core::switch::on(EIGHT_GB_PACK)
+}
+
 /// `XIAOHU_NATIVE_CARD_SET=1`: one word for all that gives memory of a card of 6 to 12 GB back and is meant not to be seen,
 /// by the size of the card or of the player's limit. By itself on an NVIDIA card with less than 9 GiB where the
 /// start asks for generated pictures ([`by_itself`]; `=0`: nowhere). The own switch of each part goes before it, so one can be left out (`docs/PC_RENDER.md`, "A full card").
@@ -265,19 +380,22 @@ fn all() -> &'static [&'static str] {
         let bytes = there_is();
         let said = own_word(ALL);
         let by_mode = said.is_none() && by_mode(ALL);
+        let maker = super::first_card().map(|(maker, _)| maker);
+        let by_pack = said.is_none() && eight_gb_pack_wanted() && eight_gb_pack_for(maker, bytes);
         let generates = super::generate::is_on();
-        if !said.unwrap_or_else(|| by_mode || by_itself(super::first_card().map(|(maker, _)| maker), bytes, generates)) {
+        if !said.unwrap_or_else(|| by_mode || by_pack || by_itself(maker, bytes, generates)) {
             if said.is_none() && is_for(bytes) {
                 tracing::info!("PC renderer: {ALL} is off by itself on {} MiB: it is for NVIDIA's cards, and where frame generation is asked for at the start (asked for: {generates})", bytes >> 20);
             }
             return &[];
         }
-        let parts = parts_for(bytes);
+        let parts = if by_pack { &EIGHT[..EIGHT.len() - 1] } else { parts_for(bytes) };
         let names: Vec<&str> = parts.iter().map(|name| name.trim_start_matches("XIAOHU_NATIVE_")).collect();
         let what = if names.is_empty() { "nothing, it is for cards of 6 to 12 GB".into() } else { names.join(", ") };
-        let why = match (said.is_some(), by_mode) {
-            (true, _) => "=1",
-            (_, true) => ", which the mode for cards that run full asks for (=0: not),",
+        let why = match (said.is_some(), by_mode, by_pack) {
+            (true, _, _) => "=1",
+            (_, true, _) => ", which the mode for cards that run full asks for (=0: not),",
+            (_, _, true) => ", enabled by XIAOHU_NATIVE_EIGHT_GB_PACK=1 without CARD_LINE (even with FG off),",
             _ => " by itself, as frame generation is asked for (=0: not),",
         };
         tracing::info!("PC renderer: {ALL}{why} on {} MiB turns on: {what}", bytes >> 20);
@@ -444,5 +562,46 @@ mod tests {
         assert!(mip.update([5900 * MIB, room], t0 + Duration::from_secs(10)));
         assert!(mip.update([5900 * MIB, room], t0 + Duration::from_secs(39)));
         assert!(!mip.update([5900 * MIB, room], t0 + Duration::from_secs(40)));
+    }
+
+    #[test]
+    fn four_and_six_gb_calm_tiers_raise_budget_and_yield_on_demotion() {
+        const MIB: u64 = 1 << 20;
+        if std::env::var_os(TIERS_SWITCH).is_none() {
+            assert!(!tiers_enabled());
+        }
+        assert_eq!(raised_for_tier(3300 * MIB, CardTier::Four), FOUR_ROOM);
+        assert_eq!(raised_for_tier(3000 * MIB, CardTier::Four), 3000 * MIB);
+        assert_eq!(raised_for_tier(5152 * MIB, CardTier::Six), SIX_ROOM);
+        assert_eq!(raised_for_tier(4800 * MIB, CardTier::Six), 4800 * MIB);
+        assert_eq!(raised_for_tier(5152 * MIB, CardTier::Other), 5152 * MIB);
+        assert_eq!(short_margin_for(false, CardTier::Four), 384 * MIB);
+        assert_eq!(short_margin_for(true, CardTier::Four), 512 * MIB);
+        assert_eq!(short_margin_for(false, CardTier::Six), 512 * MIB);
+        assert_eq!(short_margin_for(true, CardTier::Six), 768 * MIB);
+
+        let until = AtomicU64::new(0);
+        assert!(tier_calm(0, 1_000, &until));
+        assert!(!tier_calm(super::super::strayed::WORTH_A_WORD, 1_000, &until));
+        assert!(!tier_calm(0, 30_999, &until));
+        assert!(tier_calm(0, 31_000, &until));
+    }
+
+    #[test]
+    fn eight_gb_pack_switch_is_off_by_default_and_matches_under_9gib_nvidia_without_fg() {
+        if std::env::var_os(EIGHT_GB_PACK).is_none() {
+            assert!(!eight_gb_pack_wanted());
+        }
+        // Applies to 6 GB / 8 GB / 8192 MiB capped NVIDIA cards regardless of FG; stays off on 10/12 GB or AMD.
+        assert!(eight_gb_pack_for(Some(0x10de), 8_192 << 20));
+        assert!(eight_gb_pack_for(Some(0x10de), 7_891 << 20));
+        assert!(eight_gb_pack_for(Some(0x10de), 6_141 << 20));
+        assert!(!eight_gb_pack_for(Some(0x10de), 10_053 << 20));
+        assert!(!eight_gb_pack_for(Some(0x10de), 12_288 << 20));
+        assert!(!eight_gb_pack_for(Some(0x1002), 8_192 << 20));
+        assert!(!eight_gb_pack_for(None, 8_192 << 20));
+        // Zero-loss slice omits only CARD_LINE.
+        assert_eq!(EIGHT.last(), Some(&"XIAOHU_NATIVE_CARD_LINE"));
+        assert!(!EIGHT[..EIGHT.len() - 1].contains(&"XIAOHU_NATIVE_CARD_LINE"));
     }
 }

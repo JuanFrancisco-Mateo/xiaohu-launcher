@@ -154,19 +154,14 @@ pub(super) fn timed<T>(tick: impl FnOnce() -> T) -> T {
     if on_slow_core() == Some(true) {
         SLOW.fetch_add(1, Relaxed);
     }
-    struct Running(bool);
+    struct Running;
     impl Drop for Running {
         fn drop(&mut self) {
-            if self.0 {
-                ACTIVE.store(0, Release);
-            }
+            ACTIVE.store(0, Release);
         }
     }
-    let track = super::slow::more();
-    if track {
-        ACTIVE.store(epoch_us() + 1, Release);
-    }
-    let _running = Running(track);
+    ACTIVE.store(epoch_us() + 1, Release);
+    let _running = Running;
     let done = tick();
     drop(_running);
     let ends = At::now();
@@ -182,7 +177,12 @@ pub(super) fn timed<T>(tick: impl FnOnce() -> T) -> T {
 
 /// The longest of the last ticks that ended no longer ago than this, for a long frame's line.
 pub(super) fn longest(within: Duration) -> Option<String> {
-    let active = super::slow::more().then(|| ACTIVE.load(Acquire)).filter(|&s| s != 0);
+    longest_or_active(within, false)
+}
+
+/// Like [`longest`], and also reports an in-flight engine tick when `include_active` or `slow::more()` is set.
+pub(super) fn longest_or_active(within: Duration, include_active: bool) -> Option<String> {
+    let active = (include_active || super::slow::more()).then(|| ACTIVE.load(Acquire)).filter(|&s| s != 0);
     longest_with(within, active)
 }
 

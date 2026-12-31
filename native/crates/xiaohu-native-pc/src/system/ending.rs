@@ -296,9 +296,17 @@ fn puts_aside(constrained: &Routines, routines: &Routines) {
 
 /// Since when somebody ends the game in good order.
 static ENDS: Mutex<Option<Instant>> = Mutex::new(None);
+/// Fast lock-free indicator that the session is shutting down.
+static IS_ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the game/session is ending.
+pub(crate) fn is_ending() -> bool {
+    IS_ENDING.load(Acquire)
+}
 
 /// The first who ends the game does the rest as well: whether that is the one who asks.
 fn begins_to_end() -> bool {
+    IS_ENDING.store(true, Release);
     let mut ends = lock(&ENDS);
     let first = ends.is_none();
     ends.get_or_insert_with(Instant::now);

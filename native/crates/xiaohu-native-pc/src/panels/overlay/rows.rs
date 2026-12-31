@@ -244,11 +244,14 @@ impl Facts {
             ("kept for later", kept.later, ink::POOL_LATER),
             ("drawn textures", kept.drawn, ink::POOL_DRAWN),
             ("buffers", kept.buffers, ink::POOL_BUFFERS),
+            ("ray structures", kept.rays, ink::POOL_RAYS),
+            ("upscaler & FG", kept.upscaler, ink::POOL_UPSCALER),
+            ("screen & views", kept.screen_views, ink::POOL_SCREEN),
             (i18n::text("perf.heaps_free"), kept.free, ink::POOL_FREE),
         ];
         let named: u64 = parts.iter().map(|p| p.1).sum();
         if meters && named > 0 {
-            parts.push((i18n::text("perf.unnamed_vram"), used.saturating_sub(named), ink::POOL_UNNAMED));
+            parts.push(("driver & shaders", used.saturating_sub(named), ink::POOL_UNNAMED));
             parts.sort_by_key(|p| std::cmp::Reverse(p.1));
             let whole = given.max(used).max(named).max(1);
             let share = |bytes: u64| (u128::from(bytes) * u128::from(u16::MAX) / u128::from(whole)) as u16;

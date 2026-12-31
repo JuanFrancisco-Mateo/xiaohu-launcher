@@ -82,13 +82,22 @@ pub(crate) struct Kept {
     pub(crate) drawn: u64,
     /// The title's memory that the card reads: buffers, and the frames' data.
     pub(crate) buffers: u64,
+    /// Ray-tracing structures, triangles/normals, build benches, and places buffer.
+    pub(crate) rays: u64,
+    /// Upscaler (DLSS/RR/FSR), sharpening intermediate, and frame-generation frame sets.
+    pub(crate) upscaler: u64,
+    /// Window swap chain back buffers, shader-visible descriptor heaps, shifts/strides, and transfer upload chunks.
+    pub(crate) screen_views: u64,
 }
 
 pub(crate) fn kept() -> Kept {
     let ((all, free), later) = handles::files().map_or(((0, 0), 0), |files| (files.memory(), files.kept_for_later()));
     let later = later.min(all - free);
-    let [drawn, buffers] = hooks::kept().unwrap_or_default();
-    Kept { files: all - free - later, later, free, drawn, buffers }
+    let [drawn, buffers, rays, views_uploads] = hooks::kept().unwrap_or_default();
+    let [swap, fg] = super::screen::bytes_on_card();
+    let upscaler = super::dlss::bytes_on_card().saturating_add(fg);
+    let screen_views = swap.saturating_add(views_uploads);
+    Kept { files: all - free - later, later, free, drawn, buffers, rays, upscaler, screen_views }
 }
 
 fn adapter() -> Option<&'static IDXGIAdapter3> {
@@ -132,7 +141,64 @@ impl super::recorder::Renderer {
         [self.counts.draws.load(Relaxed), self.programs.late(), self.programs.made()]
     }
 
-    pub(super) fn bytes_kept(&self) -> [u64; 2] {
-        [self.textures.bytes_there(), self.space.bytes_on_card()]
+    pub(super) fn bytes_kept(&self) -> [u64; 4] {
+        let [descriptors, shifts_strides] = self.views.bytes_on_card();
+        let views_uploads = descriptors + shifts_strides + self.uploads_bytes();
+        [self.textures.bytes_there(), self.space.bytes_on_card(), self.rays.bytes_on_card().total(), views_uploads]
+    }
+
+    /// Detailed periodic card-memory accounting line naming every tracked pool and the driver/PSO/page-table residual.
+    pub(super) fn memory_breakdown_line(&self) -> String {
+        let mib = |b: u64| b >> 20;
+        let drawn = self.textures.bytes_there();
+        let [dealt_total, dealt_used, fixed_card, _arena_ram] = self.space.card_breakdown();
+        let buffers = self.space.bytes_on_card();
+        let ((files_all, files_free), files_later) = handles::files().map_or(((0, 0), 0), |f| (f.memory(), f.kept_for_later()));
+        let files_later = files_later.min(files_all.saturating_sub(files_free));
+        let files_shown = files_all.saturating_sub(files_free).saturating_sub(files_later);
+        let rays = self.rays.bytes_on_card();
+        let [descriptors, shifts_strides] = self.views.bytes_on_card();
+        let uploads = self.uploads_bytes();
+        let [swap, fg] = super::screen::bytes_on_card();
+        let upscaler = super::dlss::bytes_on_card();
+        let ngx_exact = super::ngx_memory::bytes() > 0;
+        let named = drawn + buffers + files_all + rays.total() + upscaler + fg + swap + descriptors + shifts_strides + uploads;
+        let dxgi = card::memory_used().map(|[used, _]| used);
+        let residual = dxgi.map_or(0, |used| used.saturating_sub(named));
+        let live_psos = self.programs.made();
+        format!(
+            "card memory breakdown: {} MiB DXGI local ({} MiB named, {} MiB driver/PSOs/page-tables [{} PSOs made]): \
+             drawn textures {}, buffers {} (dealt {} [{} live], fixed {}), files {} (shown {}, later {}, free {}), \
+             rays {} (bvh {}, tri {}, bench {}, places {}{}), upscaler/FG {} (upscaler {}{}, fg {}), \
+             screen/views {} (swap {}, desc {}, shifts/strides {}, uploads {})",
+            dxgi.map_or(0, mib),
+            mib(named),
+            mib(residual),
+            live_psos,
+            mib(drawn),
+            mib(buffers),
+            mib(dealt_total),
+            mib(dealt_used),
+            mib(fixed_card),
+            mib(files_all),
+            mib(files_shown),
+            mib(files_later),
+            mib(files_free),
+            mib(rays.total()),
+            mib(rays.bvh),
+            mib(rays.triangles),
+            mib(rays.benches),
+            mib(rays.places),
+            if rays.other > 0 { format!(", ib {}", mib(rays.other)) } else { String::new() },
+            mib(upscaler + fg),
+            mib(upscaler),
+            if ngx_exact { " exact" } else { " est" },
+            mib(fg),
+            mib(swap + descriptors + shifts_strides + uploads),
+            mib(swap),
+            mib(descriptors),
+            mib(shifts_strides),
+            mib(uploads),
+        )
     }
 }

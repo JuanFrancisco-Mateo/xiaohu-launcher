@@ -156,6 +156,11 @@ pub fn means(values: &'static str, said: &str) -> Option<Means> {
     };
     parts(values).find_map(|(words, to)| {
         if let Some((from, last)) = words.split_once("..") {
+            if let (Some(from_pct), Some(last_pct)) = (from.strip_suffix('%'), last.strip_suffix('%')) {
+                let raw = said.strip_suffix('%')?;
+                let within = (number(from_pct)?..=number(last_pct)?).contains(&number(raw)?);
+                return within.then(|| native(to.unwrap_or(raw)));
+            }
             let within = (number(from)?..=number(last)?).contains(&number(said)?);
             return within.then(|| native(to.unwrap_or(said)));
         }
@@ -1037,5 +1042,34 @@ mod tests {
         assert_eq!(translate("", "", "XIAOHU_FG_ROOM=0\n").menu("fg_room"), Some("0"));
         assert_eq!(translate("", "[xiaohu]\nfg_room = on\n", "").menu("fg_room"), Some("1"));
         assert_eq!(translate("", "[xiaohu]\nfg_room = off\n", "").menu("fg_room"), Some("0"));
+    }
+
+    #[test]
+    fn classic_shadow_choices_carry_over_to_native_vars() {
+        // Untouched Classic files leave all three unset.
+        let empty = translate("", "", "");
+        assert_eq!(empty.variables().count(), 0);
+
+        // Player's Classic choices (including percent shadow_sharpness = 100%, steady_shadows = 1, sharp_shadows = 1).
+        let ini = "[picture]\nshadow_sharpness = 100%\n[xiaohu]\nsteady_shadows = 1\nsharp_shadows = 1\n";
+        let out = translate("", ini, "");
+        let vars: BTreeMap<_, _> = out.variables().collect();
+        assert_eq!(vars.get("XIAOHU_NATIVE_SHADOW_SHARPNESS"), Some(&"100"));
+        assert_eq!(vars.get("XIAOHU_NATIVE_STEADY_INDIRECT_LIGHT"), Some(&"1"));
+        assert_eq!(vars.get("XIAOHU_NATIVE_SHARP_SHADOWS"), Some(&"1"));
+        assert!(out.only_there.is_empty(), "{:?}", out.only_there);
+
+        // victory-settings.txt lines (including plain numbers, % values, off, strong) also map cleanly.
+        let lines = "XIAOHU_SHADOW_SHARPNESS=75%\nXIAOHU_GI_FRESH=strong\nVICTORY_SHARP_SHADOWS=off\n";
+        let out = translate("", "", lines);
+        let vars: BTreeMap<_, _> = out.variables().collect();
+        assert_eq!(vars.get("XIAOHU_NATIVE_SHADOW_SHARPNESS"), Some(&"75"));
+        assert_eq!(vars.get("XIAOHU_NATIVE_STEADY_INDIRECT_LIGHT"), Some(&"1"));
+        assert_eq!(vars.get("XIAOHU_NATIVE_SHARP_SHADOWS"), Some(&"0"));
+
+        let off = translate("", "[picture]\nshadow_sharpness = off\n", "");
+        assert_eq!(off.variables().collect::<Vec<_>>(), [("XIAOHU_NATIVE_SHADOW_SHARPNESS", "0")]);
+        let plain = translate("", "[picture]\nshadow_sharpness = 35\n", "");
+        assert_eq!(plain.variables().collect::<Vec<_>>(), [("XIAOHU_NATIVE_SHADOW_SHARPNESS", "35")]);
     }
 }

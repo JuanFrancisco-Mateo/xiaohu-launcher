@@ -461,6 +461,28 @@ pub(super) fn lately() -> f64 {
     LATELY.load(Relaxed) as f64 / 1000.0
 }
 
+/// Live snapshot of `"D3D Background"` threads (count and cumulative CPU ms), called only on frames over 100 ms.
+pub(super) fn hang_threads() -> String {
+    let all = xiaohu_native_loader::Thread::others();
+    let mut bg = 0usize;
+    let mut bg_ns = 0u64;
+    for t in all.iter().filter(|t| t.name().starts_with("D3D Background")) {
+        bg += 1;
+        // SAFETY: a handle opened for thread times and closed immediately.
+        unsafe {
+            if let Ok(thread) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, t.id()) {
+                let [mut made, mut gone, mut kernel, mut user] = [FILETIME::default(); 4];
+                if GetThreadTimes(thread, &mut made, &mut gone, &mut kernel, &mut user).is_ok() {
+                    let h = |f: FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
+                    bg_ns += (h(kernel) + h(user)) * 100;
+                }
+                let _ = CloseHandle(thread);
+            }
+        }
+    }
+    format!("D3D Background threads: {bg} of {} ({:.1} ms total CPU)", all.len(), bg_ns as f64 / 1e6)
+}
+
 /// Waits until those threads have nothing more to do. `look` gets the time they have taken, again and again, and says whether to go on waiting.
 pub(super) fn quiet(look: &mut dyn FnMut(Duration) -> bool) {
     /// What they do in this time is nothing, if it comes to no more than that.

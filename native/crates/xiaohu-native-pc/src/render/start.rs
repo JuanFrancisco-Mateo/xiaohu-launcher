@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 use super::ahead::{Drawn, Wanted};
 use super::broken::Broken;
@@ -94,14 +95,26 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
     let Some(folder) = folder else { return (None, None, Vec::new()) };
     let say = |why: String| tracing::warn!(why, "PC renderer: pipelines are not kept");
     let compiled = compiled::card(device).and_then(|head| {
-        let mut all = Some(Compiled::open(folder, head)?);
+        let mut all = match Compiled::open(folder, head) {
+            Ok(open) => Some(open),
+            Err(why) if prepare::only_compiles().is_none() && compiled::read_only_fallback_on() => {
+                let ro = Compiled::open_to_read(folder, head).map_err(|e| format!("{why}; read-only fallback failed: {e}"))?;
+                tracing::warn!(
+                    "PC renderer: pipeline cache in {} is locked by another program ({why}); using it read-only (XIAOHU_NATIVE_COMPILED_READ_ONLY=1)",
+                    folder.display()
+                );
+                Some(ro)
+            }
+            Err(why) => return Err(why),
+        };
+        let keeps = all.as_ref().is_some_and(Compiled::keeps);
         let mut anew = || {
             drop(all.take());
             all = Some(begun_anew(folder, head)?);
             Ok(())
         };
         // (A process that only compiles may have other company than the game, and it is the game that has to read right.)
-        let anew: Option<sampler_places::Anew> = if prepare::only_compiles().is_none() { Some(&mut anew) } else { None };
+        let anew: Option<sampler_places::Anew> = if prepare::only_compiles().is_none() && keeps { Some(&mut anew) } else { None };
         // (AMD's driver has no such table: a sampler of a program stands in what it compiled. The question wants to the last bit what an NVIDIA card
         // reads, and with a wrong answer nothing at all would be kept.)
         if !super::card::is_amds() || std::env::var("XIAOHU_NATIVE_SAMPLER_PLACES").is_ok_and(|v| v.trim() == "1") {
@@ -319,6 +332,22 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             })
         };
         thread("pc-alive".into(), Box::new(turns))?;
+    }
+    if crate::engine::parts::SHADER_KIN.wanted() {
+        crate::engine::parts::SHADER_KIN.is_there("creation-order sibling shaders are preloaded from disk before first draw");
+        let (r, lists, known_before) = (r.clone(), known(places), before.clone());
+        let follow = move || {
+            // SAFETY: plain priority call on the worker thread itself.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            r.programs.follow(|| {
+                let began = Instant::now();
+                let kin = super::kin::Listed::of(lists.iter().map(PathBuf::as_path), &known_before);
+                drop((lists, known_before));
+                tracing::info!(ms = began.elapsed().as_millis() as u64, "pc-kin: creation-order shader siblings indexed (XIAOHU_NATIVE_SHADER_KIN=0: off)");
+                kin
+            });
+        };
+        thread("pc-kin".into(), Box::new(follow))?;
     }
     {
         let (r, own) = (r.clone(), prepare::own_list(places));

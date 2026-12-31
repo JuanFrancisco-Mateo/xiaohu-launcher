@@ -181,8 +181,9 @@ mod tests {
             samplers: Vec::new(),
             halves: Vec::new(),
             half_ranges: Vec::new(),
+            halves_index: Default::default(),
         };
-        Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, heap_views: None, stages: vec![stage], dwords: 0 }
+        Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), slot_index: Default::default(), system: None, heap_views: None, stages: vec![stage], dwords: 0 }
     }
 
     #[test]

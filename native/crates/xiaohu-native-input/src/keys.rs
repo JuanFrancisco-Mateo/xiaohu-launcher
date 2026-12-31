@@ -15,8 +15,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// The mouse's buttons, as virtual keys.
 pub(crate) const MOUSE: Keys = Keys([1 << 1 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 6, 0, 0, 0]);
-/// The keys the game may be given: of Shift, Ctrl and Alt the side, never the key without one. F1, F3, F7, F9 and F10 are not among them, which are
-/// the program's own (the settings, the figures' panel, first person, that panel's sizes, the settings again).
+/// The keys the game may be given: of Shift, Ctrl and Alt the side, never the key without one. F1, F9 and F10 are excluded here; F3 and F7 are
+/// gated dynamically by [`is_games`] so a game control bound to F3 or F7 reaches the game.
 /// Win32 gamepad (`VK_GAMEPAD_*`), UI navigation (`VK_NAVIGATION_*`), synthetic (`VK_PACKET`), and unassigned/reserved virtual keys are excluded
 /// too, so controller presses reported by `GetAsyncKeyState` are never mistaken for keyboard input. (0xC1 and 0xC2 stay: a Brazilian keyboard has them,
 /// the key with the slash and the number pad's point.)
@@ -28,8 +28,6 @@ pub(crate) const GAME_KEYS: Keys = {
             vk,
             0x10..=0x12
                 | 0x70
-                | 0x72
-                | 0x76
                 | 0x78
                 | 0x79
                 | 0x88..=0x8F // VK_NAVIGATION_VIEW..=VK_NAVIGATION_CANCEL
@@ -44,6 +42,11 @@ pub(crate) const GAME_KEYS: Keys = {
     }
     keys
 };
+
+/// Whether `vk` may be passed on to the game. F3 and F7 are passed only when a game control is explicitly bound to them.
+fn is_games(vk: u8) -> bool {
+    GAME_KEYS.has(vk) && (!matches!(vk, 0x72 | 0x76) || crate::mnk::control_on(vk))
+}
 
 /// Some of the virtual keys, a bit each.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -252,7 +255,7 @@ pub(crate) fn is_kept_back(vk: u8) -> bool {
 /// What is down now, for the game.
 pub(crate) fn down() -> Keys {
     // SAFETY: a plain query.
-    asked().down(|vk| !is_kept_back(vk) && unsafe { GetAsyncKeyState(vk.into()) } < 0)
+    asked().down(|vk| is_games(vk) && !is_kept_back(vk) && unsafe { GetAsyncKeyState(vk.into()) } < 0)
 }
 
 /// What this frame is given, `down` being down: the presses since the frame before are in it.
@@ -296,7 +299,7 @@ pub(crate) fn was_unfocused() -> bool {
 }
 
 /// The key of a message, with its side.
-fn key(vk: u8, lparam: isize) -> u8 {
+pub(crate) fn key(vk: u8, lparam: isize) -> u8 {
     let extended = lparam & 1 << 24 != 0;
     match vk {
         0x10 if (lparam >> 16) & 0xFF == 0x36 => 0xA1,
@@ -311,7 +314,7 @@ pub(crate) fn window_message(message: u32, wparam: usize, lparam: isize) {
     match message {
         wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
             let vk = key(wparam as u8, lparam);
-            if GAME_KEYS.has(vk) && !is_kept_back(vk) {
+            if is_games(vk) && !is_kept_back(vk) {
                 asked().known.insert(vk);
                 // Only a key that was up before: one held down repeats itself.
                 if lparam & 1 << 30 == 0 && !crate::held_out() {
@@ -538,7 +541,7 @@ mod tests {
             assert!(count.get() <= 16 + 5);
         }
         assert_eq!(seen.get(), GAME_KEYS);
-        for vk in [0, 3, 7, 0x10, 0x11, 0x12, 0x70, 0x72, 0x76, 0x78, 0x79, 0xFF] {
+        for vk in [0, 3, 7, 0x10, 0x11, 0x12, 0x70, 0x78, 0x79, 0xFF] {
             assert!(!GAME_KEYS.has(vk));
         }
         for range in [0x88..=0x8F, 0x97..=0x9F, 0xC3..=0xDA, 0xE7..=0xE8, 0xFC..=0xFE] {
@@ -546,7 +549,8 @@ mod tests {
                 assert!(!GAME_KEYS.has(vk), "{vk:#x} must be excluded from GAME_KEYS");
             }
         }
-        assert_eq!(GAME_KEYS.iter().count(), 5 + 247 - 8 - 46);
+        assert_eq!(GAME_KEYS.iter().count(), 5 + 247 - 6 - 46);
+        assert_eq!([0x72, 0x76].map(is_games), [false; 2], "F3 and F7 stay out unless a control is bound to them");
     }
 
     #[test]

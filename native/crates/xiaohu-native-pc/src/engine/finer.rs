@@ -33,6 +33,117 @@ const ON_THE_ROAD: usize = 0x98D_781D;
 /// One level finer has twice the texels in each direction. (More would ask four times and more of the memory of cards that draw little for want of it.)
 const MOST: f32 = 2.0;
 
+/// `XIAOHU_NATIVE_FINER_GLIDE=1` (off by default): glide sharper-texture streaming allowance smoothly
+/// (`0.25 mip/s`), shed immediately under VRAM pressure with escalating calm backoff (`8s -> 60s -> 300s`),
+/// require `>= 1 GiB` free VRAM headroom before ramping back up, and never latch a cap while off.
+const GLIDE_SWITCH: &str = "XIAOHU_NATIVE_FINER_GLIDE";
+const GLIDE_PACE: f32 = 0.25;
+const GLIDE_AWAY: Duration = Duration::from_secs(2);
+const CALM_BACKOFF: [Duration; 3] = [Duration::from_secs(8), Duration::from_secs(60), Duration::from_secs(300)];
+const RAMP_HEADROOM: u64 = 1 << 30;
+const CAP_STEP: f32 = 0.5;
+const MIN_BOOST: f32 = 0.25;
+
+fn glide_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on(GLIDE_SWITCH);
+        if on {
+            tracing::info!("the engine: sharper-texture allowance glides with VRAM backoff and headroom gating ({GLIDE_SWITCH}=1)");
+        }
+        on
+    })
+}
+
+static TIGHT_HELD: AtomicBool = AtomicBool::new(false);
+static GLIDE: Mutex<Glide> = Mutex::new(Glide::new());
+
+/// Whether VRAM pressure is currently holding back texture upgrades through the calm backoff window.
+#[allow(dead_code)]
+pub(super) fn tight_held() -> bool {
+    glide_on() && TIGHT_HELD.load(Relaxed)
+}
+
+fn thrift(dedicated: u64, short: bool) -> f32 {
+    if short || (dedicated != 0 && dedicated < 7 << 30) {
+        1.0
+    } else if dedicated != 0 && dedicated < 10 << 30 {
+        0.5
+    } else {
+        0.0
+    }
+}
+
+#[derive(Default)]
+struct Glide {
+    last: Option<(f32, Instant)>,
+    tight: Option<Instant>,
+    episodes: u32,
+    cap: Option<f32>,
+    requested: Option<(f32, f32, Option<u32>)>,
+}
+
+impl Glide {
+    const fn new() -> Self {
+        Self { last: None, tight: None, episodes: 0, cap: None, requested: None }
+    }
+
+    fn calm_duration(&self) -> Duration {
+        CALM_BACKOFF[(self.episodes.saturating_sub(1) as usize).min(CALM_BACKOFF.len() - 1)]
+    }
+
+    fn record_thrift(&mut self, now: Instant, target: f32) {
+        if target <= 0.0 {
+            return;
+        }
+        if self.tight.is_none() {
+            self.episodes = self.episodes.saturating_add(1);
+            let current = self.last.map_or(target, |(was, _)| was);
+            let ceiling = self.cap.unwrap_or_else(|| target.clamp(0.0, 2.0));
+            let basis = if current > 0.0 { ceiling.min(current) } else { ceiling };
+            let next = basis - CAP_STEP;
+            self.cap = Some(if next < MIN_BOOST { 0.0 } else { next });
+        }
+        self.tight = Some(now);
+    }
+
+    /// Works in mip levels (`log2(scale)`). Sheds boost immediately on pressure, lowers recovery cap
+    /// with escalating calm backoff (`8s -> 60s -> 300s`), and waits for `RAMP_HEADROOM` before ramping back.
+    fn step(&mut self, now: Instant, target: f32, saved: f32, headroom: Option<u64>) -> f32 {
+        if saved == 1.0 {
+            self.record_thrift(now, target);
+        }
+        let recovering = self.tight.is_some();
+        let has_headroom = headroom.map_or(self.episodes == 0, |free| free >= RAMP_HEADROOM);
+        let calm = self.calm_duration();
+        let level = if self.tight.is_some_and(|at| now.saturating_duration_since(at) < calm || !has_headroom) {
+            0.0
+        } else {
+            self.tight = None;
+            let cap = self.cap.unwrap_or(2.0);
+            let to = (target * (1.0 - saved)).min(cap);
+            match self.last {
+                Some((was, at)) if now.saturating_duration_since(at) < GLIDE_AWAY => {
+                    let desired = if to > was && !has_headroom { was } else { to };
+                    let limit = GLIDE_PACE * now.saturating_duration_since(at).as_secs_f32();
+                    (was + (desired - was).clamp(-limit, limit)).min(2.0 * (1.0 - saved)).min(cap)
+                }
+                _ if recovering || saved > 0.0 || !has_headroom => 0.0,
+                _ => to,
+            }
+        };
+        self.last = Some((level, now));
+        level
+    }
+
+    /// Reports the held saving whenever target, held saving, or cap changed so jitter at the threshold
+    /// does not flap logs or allowance.
+    fn changed(&mut self, target: f32, saved: f32, cap_bits: Option<u32>) -> Option<f32> {
+        let saved = if self.tight.is_some() { 1.0 } else { saved };
+        (self.requested.replace((target, saved, cap_bits)) != Some((target, saved, cap_bits))).then_some(saved)
+    }
+}
+
 static WANTED: AtomicBool = AtomicBool::new(false);
 /// The number in the 1's place, the one in the speed's, and the engine's speed, as addresses (0: the code is another).
 static OURS: AtomicUsize = AtomicUsize::new(0);
@@ -48,7 +159,14 @@ pub(super) fn lifts() -> bool {
 
 /// From the next frame on.
 pub fn want(on: bool) {
-    WANTED.store(on, Relaxed);
+    let was = WANTED.swap(on, Relaxed);
+    if on && !was {
+        let mut glide = GLIDE.lock().unwrap_or_else(PoisonError::into_inner);
+        glide.cap = None;
+        glide.episodes = 0;
+        glide.tight = None;
+        TIGHT_HELD.store(false, Relaxed);
+    }
 }
 
 /// The number for so large a part of the screen's width that is drawn.
@@ -183,7 +301,29 @@ pub(crate) fn frame() {
     let (goes, on_the_road) = (f32::from_bits(goes.load(Relaxed)), on_the_road.load(Relaxed) == 1);
     // SAFETY: two numbers of ours and one of the engine's, four bytes at an address of four's multiple each, there as long as the program is.
     let [ours, from, its] = [ours, from, its].map(|at| unsafe { &*(at as *const AtomicU32) });
-    let new = scale(on, crate::render::upscaler::drawn_part());
+    let base_scale = scale(on, crate::render::upscaler::drawn_part());
+    let new = if glide_on() {
+        let target = base_scale.log2();
+        let saved = thrift(crate::render::card_memory(), crate::render::card_memory_short());
+        let headroom = crate::render::card_memory_headroom();
+        let mut glide = GLIDE.lock().unwrap_or_else(PoisonError::into_inner);
+        let level = glide.step(Instant::now(), target, saved, headroom);
+        TIGHT_HELD.store(glide.tight.is_some(), Relaxed);
+        let cap_bits = glide.cap.map(f32::to_bits);
+        if let Some(held) = glide.changed(target, saved, cap_bits) {
+            let allowed = (target * (1.0 - held)).min(glide.cap.unwrap_or(2.0));
+            drop(glide);
+            tracing::info!(
+                "the engine: sharper textures glide target {:.2}x, allowance {:.2}x, now {:.2}x",
+                target.exp2(),
+                allowed.exp2(),
+                level.exp2()
+            );
+        }
+        level.exp2()
+    } else {
+        base_scale
+    };
     let was = f32::from_bits(ours.swap(new.to_bits(), Relaxed));
     let limit = its.load(Relaxed);
     let lifted = road(on, goes, on_the_road, f32::from_bits(limit));
@@ -306,5 +446,85 @@ mod tests {
             // SAFETY: the same.
             assert!(unsafe { read_ours(at, &code, 1.0) }.is_err(), "it is another instruction now");
         }
+    }
+
+    #[test]
+    fn glide_escalates_backoff_requires_headroom_and_never_latches_while_off() {
+        if std::env::var_os(GLIDE_SWITCH).is_none() {
+            assert!(!glide_on());
+        }
+        let start = Instant::now();
+        let plenty = Some(4 << 30);
+        let mut glide = Glide::default();
+
+        // Pressure while target == 0.0 (off) must not record an episode or lower cap.
+        assert_eq!(glide.step(start, 0.0, 1.0, Some(0)), 0.0);
+        assert_eq!((glide.cap, glide.episodes, glide.tight), (None, 0, None));
+
+        // Starts cleanly at target once enabled with plenty of room.
+        assert_eq!(glide.step(start + Duration::from_secs(3), 1.0, 0.0, plenty), 1.0);
+
+        // Episode 1: immediate shed to 0.0, cap drops by 0.5 to 0.5, calm = 8s.
+        assert_eq!(glide.step(start + Duration::from_secs(4), 1.0, 1.0, Some(0)), 0.0);
+        assert_eq!(glide.calm_duration(), Duration::from_secs(8));
+        assert_eq!(glide.step(start + Duration::from_secs(11), 1.0, 0.0, plenty), 0.0);
+        // Low headroom (< 1 GiB) still blocks ramp-up after 8s.
+        assert_eq!(glide.step(start + Duration::from_secs(13), 1.0, 0.0, Some(512 << 20)), 0.0);
+        // With headroom, glides smoothly at 0.25 mip/s up to reduced cap (0.5).
+        assert_eq!(glide.step(start + Duration::from_secs(14), 1.0, 0.0, plenty), 0.25);
+        assert_eq!(glide.step(start + Duration::from_secs(15), 1.0, 0.0, plenty), 0.5);
+        assert_eq!(glide.step(start + Duration::from_secs(16), 1.0, 0.0, plenty), 0.5);
+
+        // Episode 2: backoff escalates to 60s and cap drops to 0.0.
+        assert_eq!(glide.step(start + Duration::from_secs(17), 1.0, 1.0, Some(0)), 0.0);
+        assert_eq!(glide.calm_duration(), Duration::from_secs(60));
+        assert_eq!(glide.cap, Some(0.0));
+
+        // Episode 3 (from higher target): backoff reaches 300s.
+        let mut g2 = Glide::default();
+        assert_eq!(g2.step(start, 2.0, 0.0, plenty), 2.0);
+        assert_eq!(g2.step(start + Duration::from_secs(1), 2.0, 1.0, Some(0)), 0.0);
+        // After a long gap (>= GLIDE_AWAY) while recovering, starts cleanly at 0.0 then glides up.
+        assert_eq!(g2.step(start + Duration::from_secs(10), 2.0, 0.0, plenty), 0.0);
+        assert_eq!(g2.step(start + Duration::from_secs(11), 2.0, 0.0, plenty), 0.25);
+        assert_eq!(g2.step(start + Duration::from_secs(12), 2.0, 1.0, Some(0)), 0.0);
+        assert_eq!(g2.calm_duration(), Duration::from_secs(60));
+        assert_eq!(g2.step(start + Duration::from_secs(73), 2.0, 0.0, plenty), 0.0);
+        let mut g3 = Glide::default();
+        g3.episodes = 2;
+        g3.record_thrift(start, 2.0);
+        assert_eq!(g3.calm_duration(), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn glide_jitter_at_threshold_holds_allowance_steady_and_toggle_resets() {
+        let start = Instant::now();
+        let plenty = Some(4 << 30);
+        let mut glide = Glide::default();
+        assert_eq!(glide.step(start, 1.5, 0.0, plenty), 1.5);
+        assert_eq!(glide.changed(1.5, 0.0, glide.cap.map(f32::to_bits)), Some(0.0));
+        assert_eq!(glide.step(start + Duration::from_millis(40), 1.5, 1.0, plenty), 0.0);
+        assert_eq!(glide.changed(1.5, 1.0, glide.cap.map(f32::to_bits)), Some(1.0));
+        for i in 2..=100 {
+            let saved = if i % 2 == 1 { 1.0 } else { 0.0 };
+            assert_eq!(glide.step(start + Duration::from_millis(i * 40), 1.5, saved, plenty), 0.0);
+            assert_eq!(glide.changed(1.5, saved, glide.cap.map(f32::to_bits)), None);
+        }
+
+        // Toggle OFF -> ON resets live GLIDE state.
+        let was = WANTED.load(Relaxed);
+        {
+            let mut live = GLIDE.lock().unwrap_or_else(PoisonError::into_inner);
+            live.cap = Some(0.0);
+            live.episodes = 3;
+            live.tight = Some(start);
+        }
+        want(false);
+        want(true);
+        {
+            let live = GLIDE.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!((live.cap, live.episodes, live.tight), (None, 0, None));
+        }
+        want(was);
     }
 }

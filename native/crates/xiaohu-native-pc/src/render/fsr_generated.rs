@@ -224,6 +224,8 @@ struct Distances {
     again: Option<std::time::Instant>,
     /// See [`night_shadows`]: made with [`EARLIER_DEPTH_NIGHT`].
     by_night: bool,
+    /// See [`wide_shadows`]: made with [`EARLIER_DEPTH_WIDE`].
+    wide: bool,
 }
 
 /// Whether FSR frame generation hands over plain (non-UAV) earlier-depth copies and skips earlier-depth on output-sized vectors.
@@ -259,6 +261,24 @@ fn night_shadows() -> bool {
     })
 }
 
+/// `XIAOHU_NATIVE_FSR_WIDE_SHADOWS=1`: searches upward along a fan for side-cast car shadows, reaches deeper toward the lower edge, and leaves
+/// sunlit disoccluded road behind a car untouched. Off by default until verified in play.
+fn wide_shadows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        const NAME: &str = "XIAOHU_NATIVE_FSR_WIDE_SHADOWS";
+        if !xiaohu_native_core::switch::on(NAME) {
+            return false;
+        }
+        if EARLIER_DEPTH_WIDE.is_empty() {
+            tracing::warn!("frame generation: {NAME} does nothing: shaders/earlier_depth_wide.dxil was never compiled");
+            return false;
+        }
+        tracing::info!("frame generation: FSR's follows side-cast and long vehicle shadows ({NAME})");
+        true
+    })
+}
+
 fn distances_wanted(said: &Said, safe: bool, no_earlier: bool) -> bool {
     !no_earlier && (!safe || said.vectors_size == said.render)
 }
@@ -266,6 +286,8 @@ fn distances_wanted(said: &Said, safe: bool, no_earlier: bool) -> bool {
 const EARLIER_DEPTH: &[u8] = include_bytes!("../../shaders/earlier_depth.dxil");
 /// The same made with `NIGHT` ([`night_shadows`]); empty until somebody compiles it.
 const EARLIER_DEPTH_NIGHT: &[u8] = include_bytes!("../../shaders/earlier_depth_night.dxil");
+/// The same made with `WIDE` ([`wide_shadows`]); empty until compiled by `build.ps1`.
+const EARLIER_DEPTH_WIDE: &[u8] = include_bytes!("../../shaders/earlier_depth_wide.dxil");
 const EARLIER_DEPTH_WORDS: usize = 24;
 
 /// What the program is told of the way from `view` to the camera before it; none: that is nowhere to be reckoned with.
@@ -311,7 +333,7 @@ impl Distances {
         let device = device.ok_or("a texture without a card")?;
         let size = [descs[0].Width as u32, descs[0].Height];
         if self.pass.is_none() {
-            let code = if self.by_night { EARLIER_DEPTH_NIGHT } else { EARLIER_DEPTH };
+            let code = if self.wide { EARLIER_DEPTH_WIDE } else if self.by_night { EARLIER_DEPTH_NIGHT } else { EARLIER_DEPTH };
             self.pass = Some(Pass::new(&device, code, EARLIER_DEPTH_WORDS as u32, 4, 2)?);
         }
         let make_given = || -> Result<[ID3D12Resource; 2], String> {
@@ -509,7 +531,7 @@ impl Generation {
         if said != 0 || context.is_null() {
             return Err(format!("FSR refuses {of:?}, marks {marks:#x} ({said})"));
         }
-        let distances = Mutex::new(Distances { by_night: night_shadows(), ..Distances::default() });
+        let distances = Mutex::new(Distances { by_night: night_shadows(), wide: wide_shadows(), ..Distances::default() });
         let made = Generation { library, context: context as usize, format: of.format, size: of.size, next: AtomicU64::new(0), distances };
         let (mut provider, mut bytes) = (Provider { header: alone(PROVIDER), id: 0, name: std::ptr::null() }, [0u64; 2]);
         let mut memory = Memory { header: alone(MEMORY), bytes: &mut bytes };

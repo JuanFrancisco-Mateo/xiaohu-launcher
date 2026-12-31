@@ -11,6 +11,8 @@ const TEXEL: &[u8] = include_bytes!("../../shaders/screen_moved_texel.dxil");
 pub(super) const TEXEL_BLACK: &[u8] = include_bytes!("../../shaders/screen_moved_texel_black.dxil");
 /// The same made with `GRADE=1` ([`super::grades_picture`]); empty until compiled by `build.ps1`.
 pub(super) const TEXEL_GRADE: &[u8] = include_bytes!("../../shaders/screen_moved_texel_grade.dxil");
+/// The same made with `UI_CRISP=1` ([`super::ui_crisp`]); empty until compiled by `build.ps1`.
+pub(super) const TEXEL_CRISP: &[u8] = include_bytes!("../../shaders/screen_moved_texel_crisp.dxil");
 const PIECE_CORNER: &[u8] = include_bytes!("../../shaders/screen_piece_corner.dxil");
 const PIECE_TEXEL: &[u8] = include_bytes!("../../shaders/screen_piece_texel.dxil");
 
@@ -40,12 +42,12 @@ impl MovedPass {
         Ok(MovedPass { signature: signature(device, count, D3D12_SHADER_VISIBILITY_ALL)?, made: Vec::new() })
     }
 
-    /// `black` / `grade`: as [`Pass`], always the same for one of these.
-    pub(super) fn pipelines(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, black: bool, grade: bool) -> Result<[ID3D12PipelineState; 2], String> {
+    /// `black` / `grade` / `crisp`: as [`Pass`], always the same for one of these.
+    pub(super) fn pipelines(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, black: bool, grade: bool, crisp: bool) -> Result<[ID3D12PipelineState; 2], String> {
         if let Some((_, made)) = self.made.iter().find(|(of, _)| *of == format) {
             return Ok(made.clone());
         }
-        let texel = if grade { TEXEL_GRADE } else if black { TEXEL_BLACK } else { TEXEL };
+        let texel = if grade { TEXEL_GRADE } else if crisp { TEXEL_CRISP } else if black { TEXEL_BLACK } else { TEXEL };
         let picture = pipeline(device, &self.signature, format, CORNER, texel, false)?;
         let pieces = pipeline(device, &self.signature, format, PIECE_CORNER, PIECE_TEXEL, true)?;
         let made = [picture, pieces];

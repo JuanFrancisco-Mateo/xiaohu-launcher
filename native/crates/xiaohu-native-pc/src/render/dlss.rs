@@ -287,6 +287,8 @@ struct Feature {
     auto_exposure: bool,
     model: u32,
     part: i32,
+    /// Measured local card VRAM delta when created without `ngx_memory` callbacks.
+    measured_bytes: u64,
 }
 
 #[derive(Default)]
@@ -301,8 +303,8 @@ struct Asked {
     missed: u32,
     /// The camera of the picture right before this one, if that was one with the rays.
     before: Option<rr::View>,
-    /// AMD's, if that is who does it ([`super::fsr`]).
-    fsr: Option<fsr::Context>,
+    /// AMD's, if that is who does it ([`super::fsr`]), with its measured local VRAM delta.
+    fsr: Option<(fsr::Context, u64)>,
     /// AMD's was to do it and did not begin, and there is no DLSS for it.
     wanting: Option<Wanting>,
     /// Sizes and model the library did not begin with, and when that was.
@@ -357,11 +359,20 @@ pub(super) fn without_fsr(why: String, missed: &mut u32, stretched: impl FnOnce(
 
 static CONTEXTS: Mutex<Option<HashMap<usize, Asked>>> = Mutex::new(None);
 /// Features nobody records with any more, which lists on their way may still use.
-static LEFT: Mutex<Vec<(Instant, usize, usize)>> = Mutex::new(Vec::new());
+static LEFT: Mutex<Vec<(Instant, usize, usize, u64)>> = Mutex::new(Vec::new());
 /// The same of AMD's contexts.
-static LEFT_FSR: Mutex<Vec<(Instant, fsr::Context)>> = Mutex::new(Vec::new());
+static LEFT_FSR: Mutex<Vec<(Instant, fsr::Context, u64)>> = Mutex::new(Vec::new());
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 static MADE: AtomicU64 = AtomicU64::new(0);
+/// Estimated VRAM held by DLSS/RR/FSR upscaler features when `ngx_memory` callbacks are not active.
+static FEATURE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Card memory currently held by the upscaler (DLSS/RR/FSR) and sharpening intermediate buffer.
+pub(super) fn bytes_on_card() -> u64 {
+    let ngx = super::ngx_memory::bytes();
+    let upscaler = if ngx > 0 { ngx } else { FEATURE_BYTES.load(Relaxed) };
+    upscaler.saturating_add(super::sharpen::bytes())
+}
 
 pub(super) fn held<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
@@ -378,7 +389,7 @@ fn settled(pictures: u32, lasting: Duration) -> bool {
 
 fn leave(feature: Option<Feature>) {
     if let Some(f) = feature {
-        held(&LEFT).push((Instant::now(), f.handle, f.params));
+        held(&LEFT).push((Instant::now(), f.handle, f.params, f.measured_bytes));
     }
 }
 
@@ -387,7 +398,7 @@ fn sweep(ngx: &Ngx) {
     if super::crash::is_gone() {
         return;
     }
-    held(&LEFT).retain(|&(since, handle, params)| {
+    held(&LEFT).retain(|&(since, handle, params, bytes)| {
         let stays = since.elapsed() < GONE;
         if !stays {
             // SAFETY: made by the library for us; the card is long through with what used them.
@@ -395,14 +406,17 @@ fn sweep(ngx: &Ngx) {
                 (ngx.release)(handle as *mut c_void);
                 (ngx.destroy)(params as *mut Params);
             }
+            if bytes > 0 {
+                FEATURE_BYTES.fetch_sub(bytes.min(FEATURE_BYTES.load(Relaxed)), Relaxed);
+            }
         }
         stays
     });
 }
 
 /// What was left so long ago that the card is through with it.
-fn gone<T>(left: &mut Vec<(Instant, T)>, now: Instant) -> Vec<T> {
-    left.extract_if(.., |(since, _)| now.saturating_duration_since(*since) >= GONE).map(|(_, old)| old).collect()
+fn gone<T>(left: &mut Vec<(Instant, T, u64)>, now: Instant) -> Vec<(T, u64)> {
+    left.extract_if(.., |(since, ..)| now.saturating_duration_since(*since) >= GONE).map(|(_, old, bytes)| (old, bytes)).collect()
 }
 
 /// AMD's contexts left long ago go. (Once a frame: [`create`] only looks when the engine begins with FSR again, and [`super::reset`] at the beginning of a change.
@@ -412,6 +426,10 @@ pub(super) fn sweep_fsr() {
     if !old.is_empty() {
         // (Nobody begins with the library or has a picture of it meanwhile.)
         let _books = held(&CONTEXTS);
+        let freed: u64 = old.iter().map(|(_, b)| *b).sum();
+        if freed > 0 {
+            FEATURE_BYTES.fetch_sub(freed.min(FEATURE_BYTES.load(Relaxed)), Relaxed);
+        }
         drop(old);
     }
 }
@@ -419,8 +437,8 @@ pub(super) fn sweep_fsr() {
 /// Features and contexts of the size there was, for [`super::reset`].
 #[derive(Default)]
 pub(super) struct Old {
-    ngx: Vec<(usize, usize)>,
-    fsr: Vec<fsr::Context>,
+    ngx: Vec<(usize, usize, u64)>,
+    fsr: Vec<(fsr::Context, u64)>,
 }
 
 /// All features there are, those that were left and those pictures are made with (the engine begins with other sizes, and with these again it costs the time to
@@ -429,13 +447,13 @@ pub(super) fn takes() -> Option<Old> {
     let mut ngx = super::reset::at_once(&CONTEXTS, |all| {
         let mut gone = Vec::new();
         for asked in all.iter_mut().flat_map(|all| all.values_mut()) {
-            gone.extend([asked.feature.take(), asked.rays.take()].into_iter().flatten().map(|f| (f.handle, f.params)));
+            gone.extend([asked.feature.take(), asked.rays.take()].into_iter().flatten().map(|f| (f.handle, f.params, f.measured_bytes)));
             (asked.last, asked.last_dispatch, asked.before, asked.steady) = (None, None, None, None);
         }
         gone
     })?;
-    ngx.extend(super::reset::at_once(&LEFT, std::mem::take).into_iter().flatten().map(|(_, handle, params)| (handle, params)));
-    let fsr = super::reset::at_once(&LEFT_FSR, std::mem::take).into_iter().flatten().map(|(_, context)| context).collect();
+    ngx.extend(super::reset::at_once(&LEFT, std::mem::take).into_iter().flatten().map(|(_, handle, params, bytes)| (handle, params, bytes)));
+    let fsr = super::reset::at_once(&LEFT_FSR, std::mem::take).into_iter().flatten().map(|(_, context, bytes)| (context, bytes)).collect();
     Some(Old { ngx, fsr })
 }
 
@@ -448,13 +466,20 @@ impl Old {
     pub(super) fn goes(self) {
         if let Some(ngx) = NGX.get().filter(|_| !self.ngx.is_empty()) {
             let _one = held(&ONE);
-            for (handle, params) in self.ngx {
+            for (handle, params, bytes) in self.ngx {
                 // SAFETY: made by the library for us; the card is through with every list there was when they were taken, and nobody has had them since.
                 unsafe {
                     (ngx.release)(handle as *mut c_void);
                     (ngx.destroy)(params as *mut Params);
                 }
+                if bytes > 0 {
+                    FEATURE_BYTES.fetch_sub(bytes.min(FEATURE_BYTES.load(Relaxed)), Relaxed);
+                }
             }
+        }
+        let freed: u64 = self.fsr.iter().map(|(_, b)| *b).sum();
+        if freed > 0 {
+            FEATURE_BYTES.fetch_sub(freed.min(FEATURE_BYTES.load(Relaxed)), Relaxed);
         }
         drop(self.fsr);
     }
@@ -485,10 +510,23 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         // (The engine begins anew with every reset, which is when another upscaler counts.)
         *held(&FSR_MAKES_NONE) = None;
         if upscaler::who() == Who::Fsr {
-            held(&LEFT_FSR).retain(|(since, _)| since.elapsed() < GONE);
+            held(&LEFT_FSR).retain(|(since, _, bytes)| {
+                let stays = since.elapsed() < GONE;
+                if !stays && *bytes > 0 {
+                    FEATURE_BYTES.fetch_sub((*bytes).min(FEATURE_BYTES.load(Relaxed)), Relaxed);
+                }
+                stays
+            });
             let device = super::card::get().map(|card| card.device.clone());
+            let before = super::card::memory_used().map(|[used, _]| used);
             match device.ok_or("there is no card".to_owned()).and_then(|device| super::crash::here().and_then(|()| fsr::Context::new(&device, desc))) {
-                Ok(context) => asked.fsr = Some(context),
+                Ok(context) => {
+                    let delta = before.zip(super::card::memory_used().map(|[used, _]| used)).map_or(0, |(b, a)| a.saturating_sub(b));
+                    if delta > 0 {
+                        FEATURE_BYTES.fetch_add(delta, Relaxed);
+                    }
+                    asked.fsr = Some((context, delta));
+                }
                 Err(why) => {
                     tracing::warn!("FSR: not made: {why}; {}", if there() { "DLSS does it" } else { "the engine's picture is only stretched, and it is tried again after a while" });
                     // (The same description, still there for this call.)
@@ -515,7 +553,7 @@ extern "system" fn destroy(context: *mut usize, _memory: usize) -> u32 {
         Some(asked) => {
             leave(asked.feature);
             leave(asked.rays);
-            held(&LEFT_FSR).extend(asked.fsr.map(|context| (Instant::now(), context)));
+            held(&LEFT_FSR).extend(asked.fsr.map(|(context, bytes)| (Instant::now(), context, bytes)));
         }
         None => return WRONG,
     }
@@ -632,7 +670,7 @@ extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
         let name = unsafe { context.read() };
         let mut all = held(&CONTEXTS);
         // SAFETY: a description of the engine's.
-        let said = all.as_mut().and_then(|all| unsafe { all.get_mut(&name)?.fsr.as_mut()?.query(desc) });
+        let said = all.as_mut().and_then(|all| unsafe { all.get_mut(&name)?.fsr.as_mut()?.0.query(desc) });
         if let Some(DONE) = said {
             return DONE;
         }
@@ -924,6 +962,7 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
         }
     }
     super::ngx_memory::give(map);
+    let before = super::card::memory_used().map(|[used, _]| used);
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, the parameters just filled, a place for the answer.
     let said = unsafe { (ngx.create)(list, if rays { 13 } else { 1 }, params, &mut handle) };
@@ -932,13 +971,22 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
         unsafe { (ngx.destroy)(params) };
         return Err(format!("{render:?} to {output:?} is refused ({said:#x})"));
     }
+    let measured_bytes = before.zip(super::card::memory_used().map(|[used, _]| used)).map_or(0, |(b, a)| a.saturating_sub(b));
+    if measured_bytes > 0 {
+        FEATURE_BYTES.fetch_add(measured_bytes, Relaxed);
+    }
     let named = if !rays && defaulted && model != ITS_OWN {
         format!("{} (default)", letter(hint(model, part)))
     } else {
         letter(model)
     };
-    tracing::info!("{}: made for {render:?} to {output:?}, model {named}, number {}", if rays { "Ray Reconstruction" } else { "DLSS" }, MADE.fetch_add(1, Relaxed) + 1);
-    Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model, part })
+    tracing::info!(
+        "{}: made for {render:?} to {output:?}, model {named}, number {} (~{} MiB)",
+        if rays { "Ray Reconstruction" } else { "DLSS" },
+        MADE.fetch_add(1, Relaxed) + 1,
+        measured_bytes >> 20
+    );
+    Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model, part, measured_bytes })
 }
 
 /// A model for people.
@@ -1031,10 +1079,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     if asked.fsr.is_none()
         && let Some(wanting) = asked.wanting.as_mut().filter(|wanting| wanting.is_due(Instant::now()))
     {
+        let before = super::card::memory_used().map(|[used, _]| used);
         match wanting.of.again(&renderer.device) {
             Ok(context) => {
+                let delta = before.zip(super::card::memory_used().map(|[used, _]| used)).map_or(0, |(b, a)| a.saturating_sub(b));
+                if delta > 0 {
+                    FEATURE_BYTES.fetch_add(delta, Relaxed);
+                }
                 tracing::info!("FSR: made after all, it makes the pictures from here on");
-                (asked.fsr, asked.wanting) = (Some(context), None);
+                (asked.fsr, asked.wanting) = (Some((context, delta)), None);
                 *held(&FSR_MAKES_NONE) = None;
             }
             Err(why) => {
@@ -1092,7 +1145,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     };
     let record = |list: &ID3D12GraphicsCommandList7| {
         turn(list, &out.resource, Is::Home, Is::Written);
-        if let Some(context) = &mut asked.fsr {
+        if let Some((context, _)) = &mut asked.fsr {
             let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref().or(reactive.as_ref()), masks[1].as_ref()];
             let mut read: Vec<_> = textures.into_iter().flatten().collect();
             read.sort_by_key(|t| t.id);
@@ -1474,10 +1527,10 @@ mod tests {
     #[test]
     fn what_was_left_goes_once_the_card_is_through_with_it() {
         let start = Instant::now();
-        let mut left = vec![(start, 1), (start + GONE / 2, 2)];
+        let mut left = vec![(start, 1, 100u64), (start + GONE / 2, 2, 200u64)];
         assert_eq!((gone(&mut left, start + GONE / 2), left.len()), (vec![], 2));
-        assert_eq!((gone(&mut left, start + GONE), gone(&mut left, start + GONE)), (vec![1], vec![]));
-        assert_eq!((gone(&mut left, start + GONE * 2), left.len()), (vec![2], 0));
+        assert_eq!((gone(&mut left, start + GONE), gone(&mut left, start + GONE)), (vec![(1, 100)], vec![]));
+        assert_eq!((gone(&mut left, start + GONE * 2), left.len()), (vec![(2, 200)], 0));
     }
 
     #[test]

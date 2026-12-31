@@ -180,6 +180,9 @@ impl Recorder {
     /// # Safety
     /// As [`Recorder::begin`]; records of the engine's.
     pub(crate) unsafe fn build(&mut self, records: &[usize], to: &[u64], again: &[u8]) {
+        if records.is_empty() || !self.shared().rays.on() {
+            return;
+        }
         let job = |(i, (&record, &to)): (usize, (&usize, &u64))| {
             let again = again.get(i).is_some_and(|&a| a != 0);
             // SAFETY: the caller's.
@@ -197,6 +200,9 @@ impl Recorder {
     /// # Safety
     /// As [`Self::build`].
     pub(crate) unsafe fn unpack(&mut self, to: &[u64], records: &[usize]) {
+        if records.is_empty() || !self.shared().rays.on() {
+            return;
+        }
         let known = records.iter().zip(to).filter(|(record, to)| **record != 0 && **to != 0);
         let rays = &self.shared().rays;
         // SAFETY: the caller's.
@@ -223,6 +229,11 @@ impl Recorder {
             self.mark(kind, || name.into());
             self.tracker.memory();
             self.tracker.emit(&list);
+            let waits = r.rays.effective_waits();
+            r.rays.flush_places(&list, waits);
+            if rays::exact_barriers() {
+                rays::before_build_barrier(&list);
+            }
             for (&from, &to) in from.iter().zip(to) {
                 let (Some((_, Some(source))), Some((room, _))) = (r.rays.at(from), r.rays.at(to)) else {
                     r.why("a structure to be made smaller that was never built, or has no memory of ours");
@@ -243,7 +254,6 @@ impl Recorder {
                 }
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
             }
-            let waits = r.rays.effective_waits();
             let noted = rays::note_with(&list, waits, &to.iter().flat_map(|&to| r.rays.overlaid(to).into_iter().chain(r.rays.noted(to, false))).collect::<Vec<_>>());
             rays::wait(&list, waits, if noted { Place::DoneWithNotes } else { Place::Done });
             self.tracker.memory();
@@ -447,6 +457,9 @@ impl Recorder {
         self.mark(clock::STRUCTURES, || "structures for rays".into());
         self.tracker.memory();
         self.tracker.emit(&list);
+        if rays::exact_barriers() {
+            rays::before_build_barrier(&list);
+        }
         for (from, to) in moves {
             // SAFETY: the caller's list; a structure built for it by a list that ran, and memory of the size the card said.
             unsafe { list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT) };
@@ -474,7 +487,7 @@ impl Recorder {
             }
             let Some((kept, to)) = all.again_at(stale, bytes, self.number) else { continue };
             let instances = self.bench(descriptions);
-            batch.unpacking.push(self.descriptions(&kept.of, all.pool() + kept.place, NOWHERE, instances, true));
+            batch.unpacking.push(self.descriptions(&kept.of, all.pool() + kept.place, descriptions, NOWHERE, instances, true));
             let notes = self.bench(notes);
             all.tells_of_ours(&kept, to, self.began);
             batch.builds.push(Build { to, at: to, of: kept.of, again: false, ours: true, instances, geometries: Vec::new(), notes, size: None });
@@ -494,12 +507,13 @@ impl Recorder {
     }
 
     /// Our program that copies descriptions of instances to `to`, without those of structures nobody built. `place`: where in the pool each one's triangles are
-    /// said to be. `there`: with where each structure lies, for a build, or else with its name.
-    fn descriptions(&self, of: &Inputs, from: u64, place: u32, to: u64, there: bool) -> Run {
+    /// said to be. `there`: with where each structure lies, for a build, or else with its name. `from_bytes`: backed bytes readable from `from` on.
+    fn descriptions(&self, of: &Inputs, from: u64, from_bytes: u64, place: u32, to: u64, there: bool) -> Run {
         let all = &self.shared().rays;
         let (table, [low, high, entries, names]) = all.places();
         let (from, at) = split(from);
-        let words = vec![of.count, at, place, low, high, entries, if there { names } else { 0 }];
+        let end = end_of_shown(at, 64 * u64::from(of.count), from_bytes);
+        let words = vec![of.count, at, place, low, high, entries, if there { names } else { 0 }, end];
         // (Where nobody asks for the places the program writes nothing into the first of its two. The pool is not bound there then: it may be what is read, and
         // Direct3D does not take one buffer for both at once.)
         let first = if place == NOWHERE { to } else { all.pool() };
@@ -530,25 +544,58 @@ impl Recorder {
         }
     }
 
-    /// The card's address of bytes of the engine's (0: they are nowhere).
-    fn on_card(&self, address: u64, len: u64) -> u64 {
+    /// The card's address and contiguous backed length of bytes of the engine's (`(0, 0)`: they are nowhere or incomplete).
+    fn on_card(&self, address: u64, len: u64) -> (u64, u64) {
         let space = &self.shared().space;
         let address = space.title_address(address);
-        if address != 0 && (!space.backed(address, len) || space.is_copy(address, len)) && pieces::around(address as usize).is_none() {
-            // (Streamed memory, and its buffer is gone: see [`Space::copy_for_now`](super::super::space::Space::copy_for_now).)
+        if address == 0 || len == 0 {
+            return (0, 0);
+        }
+        if (!space.backed(address, len) || space.is_copy(address, len)) && (pieces::around(address as usize).is_none() || space.is_window_backed(address)) {
+            // (Streamed memory, or crossing past card-backed window granules: see [`Space::copy_for_now`](super::super::space::Space::copy_for_now).)
             if let Err(why) = space.copy_for_now(address, len) {
                 self.shared().why_of("a ray structure's input is gone", || why.clone());
-                return 0;
+                return (0, 0);
             }
         } else {
             self.reach("a ray structure's input", address, len);
         }
-        // (Bytes in two pieces of the title's memory cannot be shown, and the first piece may be there already: the builder would read on behind its end.)
-        if careful::on(Part::Inputs) && address != 0 && !lies_whole(space, address, len) {
-            self.shared().why_of("a ray structure's input goes past what the card is shown", || format!("{len} bytes at {address:#x}"));
-            return 0;
+        // Round up to 4 bytes within the same 64 KiB tile so dword-aligned shader loads can read the tail cleanly.
+        let pad_len = address.saturating_add(len).next_multiple_of(4).saturating_sub(address);
+        let backed = space.backed_len(address, pad_len);
+        if backed < len {
+            self.shared().why_of("a ray structure's input goes past what the card is shown", || format!("{len} bytes at {address:#x} ({backed} backed)"));
+            return (0, 0);
         }
-        space.va(address)
+        let va = space.va(address);
+        if va == 0 { (0, 0) } else { (va, backed) }
+    }
+
+    /// True (or safely upper-bounded) byte length of a `PACKED` index buffer before showing it to the card.
+    fn packed_input_bytes(&self, g: &Geometry) -> u64 {
+        let space = &self.shared().space;
+        let address = space.title_address(g.numbers_at());
+        if address == 0 {
+            return g.bytes()[0];
+        }
+        let cap = |enough| super::super::hooks::buffer_room(address, enough)
+            .or_else(|| pieces::around(address as usize).map(|p| (p.to as u64).saturating_sub(address)))
+            .or_else(|| {
+                if space.backed(address, PACKED_HEAD) && !super::super::files::copied(address, &mut [0]) {
+                    Some(space.backed_len(address, super::super::space::STEP))
+                } else {
+                    committed_room(address)
+                }
+            });
+        g.packed_bytes(
+            address,
+            |at, buf| {
+                // SAFETY: `buf` has room for `buf.len()` bytes; `space.read` and `files::copied` validate readability.
+                let from_space = unsafe { space.read(at, buf.as_mut_ptr(), buf.len() as u64) };
+                from_space || super::super::files::copied(at, buf)
+            },
+            cap,
+        )
     }
 
     /// Room on the bench, which was seen to have it.
@@ -594,7 +641,11 @@ impl Recorder {
         };
 
         // Where everything is, before anything is written down of it.
-        let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
+        let (instances, instances_backed) = if top && job.of.count != 0 {
+            self.on_card(job.of.at, 64 * u64::from(job.of.count))
+        } else {
+            (0, 0)
+        };
         if top && job.of.count != 0 && instances == 0 {
             return Err("a structure whose instances are nowhere".into());
         }
@@ -604,18 +655,26 @@ impl Recorder {
                 // (No program here takes one for a hit, and `XIAOHU_NATIVE_RADEON_NO_BOXES` counts on there being none.)
                 r.why("a geometry of boxes for rays");
             }
-            let [numbers, corners] = g.bytes();
-            let numbers_at = if g.counts().0 != 0 { self.on_card(g.numbers_at(), numbers) } else { 0 };
+            let [base_numbers, corners] = g.bytes();
+            let numbers = if g.packed() && g.counts().0 != 0 { self.packed_input_bytes(g) } else { base_numbers };
+            let (numbers_at, numbers_backed) = if g.counts().0 != 0 && numbers != 0 { self.on_card(g.numbers_at(), numbers) } else { (0, 0) };
             // (What says how to read small corners lies in front of them.)
             let head = if g.small() { SMALL_HEAD } else { 0 };
-            let corners_at = match if corners != 0 { self.on_card(g.corners_at() - head, head + corners) } else { 0 } {
-                0 => 0,
-                at => at + head,
+            let (corners_at, corners_backed) = if corners != 0 {
+                let Some(from_addr) = g.corners_at().checked_sub(head) else {
+                    return Err("a structure whose triangles are nowhere".into());
+                };
+                match self.on_card(from_addr, head + corners) {
+                    (0, _) => (0, 0),
+                    (at, backed) => (at + head, backed),
+                }
+            } else {
+                (0, 0)
             };
             if numbers != 0 && g.counts().0 != 0 && numbers_at == 0 || corners != 0 && corners_at == 0 {
                 return Err("a structure whose triangles are nowhere".into());
             }
-            places.push([numbers_at, corners_at]);
+            places.push([numbers_at, numbers, numbers_backed, corners_at, corners, corners_backed]);
         }
 
         if top && crash::asked() {
@@ -632,7 +691,7 @@ impl Recorder {
         let (keeping, beside) = all.keeps(geometries.len() as u64, triangles.into());
         let kept = if top { 4 * u64::from(job.of.count) } else { beside };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), update_scratch };
-        let place = all.built(job.to, is, kept, top.then_some(self.number));
+        let place = all.built_with(job.to, is, kept, top.then_some((self.number, job.of.count)));
         if !top && !again {
             all.built_on(job.to, self.number);
         }
@@ -651,11 +710,13 @@ impl Recorder {
 
         let once = unpacks_once() || RAY_BUILDS_FAST.on();
         let mut first = 0;
-        for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
+        for (i, (g, &[mut numbers_at, numbers_len, mut numbers_backed, mut corners_at, corners_len, mut corners_backed])) in geometries.iter().zip(&places).enumerate() {
             let [numbers, corners] = g.unpacked();
+            let mut numbers_shown = numbers_len;
+            let mut corners_shown = corners_len;
             if numbers != 0 {
                 let (from, at) = split(numbers_at);
-                let end = self.end_of(g.numbers_at(), at);
+                let end = end_of_shown(at, numbers_len, numbers_backed);
                 let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
                 let key = (g.numbers_at(), g.triangles(), g.counts().1, g.turned());
                 let cached = use_ib_cache.then(|| all.cached_ib(job.to, i, key, numbers, again, self.number)).flatten();
@@ -676,12 +737,14 @@ impl Recorder {
                         }
                     },
                 };
+                numbers_shown = 12 * u64::from(g.triangles().div_ceil(2));
+                numbers_backed = numbers;
             } else if g.turned() {
                 r.why("a geometry whose triangles are turned and not packed");
             }
             if corners != 0 {
                 let (from, at) = split(corners_at - SMALL_HEAD);
-                let end = self.end_of(g.corners_at() - SMALL_HEAD, at);
+                let end = end_of_shown(at, SMALL_HEAD + corners_len, corners_backed);
                 let words = vec![g.counts().1, at, end, g.stride() as u32, 0];
                 corners_at = match batch.unpacked_at(Step::Corners, &words, from) {
                     Some(there) => there,
@@ -691,6 +754,8 @@ impl Recorder {
                         to
                     }
                 };
+                corners_shown = 12 * u64::from(g.counts().1);
+                corners_backed = corners;
             }
             // (Rows of four floats, in the record itself.)
             let rows = match g.transform() {
@@ -713,10 +778,12 @@ impl Recorder {
             if place != NOWHERE {
                 let ((from, at), (others, numbers_from)) = (split(corners_at), split(numbers_at));
                 let here = if g.counts().1 == 0 { 0 } else { g.triangles() };
+                let corners_end = if corners_at == 0 { 0 } else { end_of_shown(at, corners_shown, corners_backed) };
+                let numbers_end = if numbers_at == 0 || g.number_bytes() == 0 { 0 } else { end_of_shown(numbers_from, numbers_shown, numbers_backed) };
                 let mut words: Vec<u32> = rows.iter().map(|f| f.to_bits()).collect();
                 words.extend([here, first, i as u32, geometries.len() as u32]);
                 words.extend([g.corners_format(), if g.small() { 12 } else { g.stride() as u32 }, at, g.counts().1]);
-                words.extend([g.number_bytes(), numbers_from, place, triangles]);
+                words.extend([g.number_bytes(), numbers_from, place, triangles, corners_end, numbers_end]);
                 let of_nothing = r.nothing.va;
                 let from = [if from == 0 { of_nothing } else { from }, if others == 0 { of_nothing } else { others }];
                 batch.beside.push(Run { step: keeping, words, from, to: all.pool(), beside: 0, groups: here.div_ceil(THREADS).max(1) });
@@ -725,10 +792,10 @@ impl Recorder {
         }
         if top && job.of.count != 0 {
             build.instances = self.bench(descriptions);
-            batch.unpacking.push(self.descriptions(&job.of, instances, place, build.instances, true));
+            batch.unpacking.push(self.descriptions(&job.of, instances, instances_backed, place, build.instances, true));
             // SAFETY: the caller's.
             if let Some(kept) = all.keeps_instances(&job.of, || unsafe { self.named_by(&job.of) }) {
-                batch.unpacking.push(self.descriptions(&job.of, instances, NOWHERE, all.pool() + kept.place, false));
+                batch.unpacking.push(self.descriptions(&job.of, instances, instances_backed, NOWHERE, all.pool() + kept.place, false));
                 all.keeps_these(job.to, kept);
             }
         }
@@ -784,12 +851,6 @@ impl Recorder {
                 r.why_of("an instance that lies nowhere", || format!("{i} of {} for {:#x}: {d:x?}", job.of.count, job.to));
             }
         }
-    }
-
-    /// How far a program of ours may read from an address of the engine's on, counted from the 16 bytes it lies in (`at` behind them).
-    fn end_of(&self, address: u64, at: u32) -> u32 {
-        let space = &self.shared().space;
-        (space.room(space.title_address(address)) + u64::from(at)).min(0xffff_fff0) as u32 & !3
     }
 
     /// Sees to it that the bench has room for a build. (`to`: what is built there twice is built one after the other.)
@@ -887,14 +948,20 @@ impl Recorder {
                 self.sets[1] = Set::default();
             }
             if !batch.unpacking.is_empty() {
+                r.rays.flush_places(&list, waits);
                 run(&batch.unpacking);
                 rays::wait(&list, waits, Place::Unpacked);
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
+            } else {
+                r.rays.flush_places(&list, waits);
             }
             run(&batch.beside);
             let at_once = r.rays.at_once();
             if at_once.is_some() && !batch.beside.is_empty() {
                 rays::wait(&list, waits, Place::Unpacked);
+            }
+            if rays::exact_barriers() {
+                rays::before_build_barrier(&list);
             }
             for (i, b) in batch.builds.iter().enumerate() {
                 if at_once.is_some_and(|most| i != 0 && i % most == 0) {
@@ -974,7 +1041,42 @@ impl Recorder {
     }
 }
 
+/// How far a program of ours may read from the 16-byte-aligned root view (`at` bytes before the data),
+/// never beyond the contiguous backed bytes (`backed`) or the shown span (`shown`).
+fn end_of_shown(at: u32, shown: u64, backed: u64) -> u32 {
+    let want = u64::from(at).saturating_add(shown).next_multiple_of(4);
+    let cap = u64::from(at).saturating_add(backed);
+    want.min(cap).min(0xfff0_0000) as u32 & !3
+}
+
+/// Contiguous committed readable bytes from `address` to the end of its OS allocation, if any.
+fn committed_room(address: u64) -> Option<u64> {
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, VirtualQuery};
+    let mut at = address;
+    let mut alloc = None;
+    let mut total = 0u64;
+    while total < super::super::space::STEP {
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: plain OS query into our own stack struct.
+        if unsafe { VirtualQuery(Some(at as *const _), &mut m, size_of_val(&m)) } == 0 {
+            break;
+        }
+        let readable = m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == PAGE_PROTECTION_FLAGS(0);
+        if !readable || *alloc.get_or_insert(m.AllocationBase) != m.AllocationBase {
+            break;
+        }
+        let end = (m.BaseAddress as u64).saturating_add(m.RegionSize as u64);
+        if end <= at {
+            break;
+        }
+        total = total.saturating_add(end - at);
+        at = end;
+    }
+    (total != 0).then_some(total.min(super::super::space::STEP))
+}
+
 /// Whether bytes end where the buffer they begin in does, or before: the card has no address that serves for the rest.
+#[cfg_attr(not(test), allow(dead_code))]
 fn lies_whole(space: &Space, address: u64, len: u64) -> bool {
     len <= space.room(address)
 }

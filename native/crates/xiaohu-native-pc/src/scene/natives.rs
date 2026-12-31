@@ -328,6 +328,11 @@ fn tick(hook: &Hook, thread: usize, frame: u32) {
     }
 }
 
+/// Whether `scene::natives` has already detoured `script_call` (+0x3DE1F10).
+pub(crate) fn is_hooked() -> bool {
+    HOOK.get().is_some()
+}
+
 /// Called with every call of `script_call` (`script_call_hook`), `thread` its
 /// first argument.
 extern "C" fn script_ticking(thread: usize) {

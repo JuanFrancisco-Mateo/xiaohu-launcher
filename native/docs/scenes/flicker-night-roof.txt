@@ -1,0 +1,34 @@
+# Night covered / roofed lamps shadow flicker test drive (16 neighboring shots).
+# Use with save: E:\vt\bench-v3\saves\parking
+# Run with rays on (ray_tracing=hardware, local_shadow_quality=low, rt_local_shadows=low,
+# rt_lod_light_shadows=on, rt_directional_shadows=low) and DLSS Quality, RR off.
+# Compare before/after PNGs with:
+#   py -3 tools/frame-compare/flicker_score.py <shots-dir> --mask 0,0,180,60
+empty on
+weather am_sunny
+clock 23:00
+player hide
+go tunnel -118 1967 2.5 329
+clock 23:00
+ready 40
+wait 10
+freeze on
+wait 3
+shot night-roof-01
+shot night-roof-02
+shot night-roof-03
+shot night-roof-04
+shot night-roof-05
+shot night-roof-06
+shot night-roof-07
+shot night-roof-08
+shot night-roof-09
+shot night-roof-10
+shot night-roof-11
+shot night-roof-12
+shot night-roof-13
+shot night-roof-14
+shot night-roof-15
+shot night-roof-16
+wait 10
+freeze off

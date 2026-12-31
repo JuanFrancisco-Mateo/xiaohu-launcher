@@ -51,8 +51,11 @@ pub(super) struct Field {
     /// [`keeps`].
     keeps: bool,
     mapper: Arc<Mapper>,
+    /// Present when the entire field lives in one placed buffer (`XIAOHU_NATIVE_RT_PLACED`) instead of a reserved tiled resource.
+    placed_heap: Option<ID3D12Heap>,
     resource: ID3D12Resource,
     pub(super) va: u64,
+    pub(super) span: u64,
     books: Mutex<Books>,
 }
 
@@ -170,7 +173,61 @@ impl Field {
                 taken: 0,
                 backed: 0,
             };
-            Ok(Field { device: device.clone(), keeps: keeps(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), resource, books: Mutex::new(books) })
+            Ok(Field {
+                device: device.clone(),
+                keeps: keeps(),
+                mapper: mapper.clone(),
+                placed_heap: None,
+                va: resource.GetGPUVirtualAddress(),
+                span,
+                resource,
+                books: Mutex::new(books),
+            })
+        }
+    }
+
+    /// Single placed buffer backed by one default heap of `span` bytes (`XIAOHU_NATIVE_RT_PLACED`),
+    /// avoiding reserved resources and `UpdateTileMappings` altogether. The last tile is still kept unused.
+    pub(super) fn new_placed(device: &ID3D12Device, mapper: &Arc<Mapper>, span: u64, structures: bool) -> Result<Field, String> {
+        let span = span.max(2 * BLOCK).next_multiple_of(BLOCK);
+        let desc = buffer_desc(span, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let state = if structures { D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE } else { D3D12_RESOURCE_STATE_COMMON };
+        let hdesc = D3D12_HEAP_DESC {
+            SizeInBytes: span,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            ..Default::default()
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: plain heap + placed buffer creation and VA query.
+        unsafe {
+            device.CreateHeap(&hdesc, &mut heap).map_err(err("a placed field's heap"))?;
+            let heap = heap.ok_or("no heap for a placed field")?;
+            card::stays(device, &heap, true);
+            device.CreatePlacedResource(&heap, 0, &desc, state, None, &mut resource).map_err(err("a placed field's buffer"))?;
+            let resource = resource.ok_or("no buffer for a placed field")?;
+            let _ = resource.SetName(if structures { w!("structures for rays (placed)") } else { w!("beside the structures (placed)") });
+            let books = Books {
+                now: 0,
+                free: BTreeMap::from([(0, span - TILE)]),
+                leaving: VecDeque::new(),
+                blocks: Box::new([]),
+                empty: VecDeque::new(),
+                gone: VecDeque::new(),
+                taken: 0,
+                backed: 0,
+            };
+            Ok(Field {
+                device: device.clone(),
+                keeps: true,
+                mapper: mapper.clone(),
+                placed_heap: Some(heap),
+                va: resource.GetGPUVirtualAddress(),
+                span,
+                resource,
+                books: Mutex::new(books),
+            })
         }
     }
 
@@ -233,6 +290,9 @@ impl Field {
     }
 
     fn put_memory(&self, b: &mut Books, at: u64, bytes: u64) -> Result<(), String> {
+        if self.placed_heap.is_some() {
+            return if at.saturating_add(bytes) <= self.span { Ok(()) } else { Err("past the end of a field".into()) };
+        }
         self.put_memory_of(b, at, bytes, || self.heap())
     }
 
@@ -283,7 +343,7 @@ impl Field {
         b.now = now;
         while b.leaving.front().is_some_and(|(since, ..)| since + FRAMES <= now) {
             let (_, at, bytes, of) = b.leaving.pop_front().expect("just seen");
-            if of.memory {
+            if of.memory && self.placed_heap.is_none() {
                 for n in blocks_of(at, bytes) {
                     b.blocks[n].pieces -= 1;
                     if b.blocks[n].pieces == 0 {
@@ -294,6 +354,9 @@ impl Field {
             if of.addresses {
                 b.join(at, bytes);
             }
+        }
+        if self.placed_heap.is_some() {
+            return;
         }
         if self.keeps {
             b.empty.clear();
@@ -323,6 +386,9 @@ impl Field {
 
     /// For the report of a lost card: the first tile of the block whose heap Windows means by `object`.
     pub(super) fn heap_there(&self, object: usize) -> Option<u32> {
+        if self.placed_heap.as_ref().is_some_and(|heap| super::careful::is_same(heap, object)) {
+            return Some(0);
+        }
         // (Nobody waits for a lock when everything has stopped.)
         let books = self.books.try_lock().ok()?;
         let n = books.blocks.iter().position(|b| b.heap.as_ref().is_some_and(|heap| super::careful::is_same(heap, object)))?;
@@ -332,7 +398,7 @@ impl Field {
     /// Bytes dealt out, and bytes of memory.
     pub(super) fn bytes(&self) -> (u64, u64) {
         let b = self.lock();
-        (b.taken, b.backed * BLOCK)
+        (b.taken, if self.placed_heap.is_some() { self.span } else { b.backed * BLOCK })
     }
 
     /// The buffer itself, for copies.
@@ -515,5 +581,24 @@ mod tests {
         assert_eq!((f.take_behind(1024).unwrap(), f.take(8192).unwrap()), (b + 3072, 4096));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn placed_field_works_without_reserved_tiles_on_warp_gbv() {
+        let Some(gpu) = Gpu::warp_gbv() else { return };
+        let f = Field::new_placed(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 4 * BLOCK, false).expect("placed field");
+        assert_eq!(f.span, 4 * BLOCK);
+        assert_eq!(f.bytes(), (0, 4 * BLOCK));
+        let a = f.take(4096).unwrap();
+        let b = f.take(BLOCK + 256).unwrap();
+        gpu.write_buffer(f.resource(), b + BLOCK - 8, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(gpu.read_buffer(f.resource(), b + BLOCK - 8, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
+        f.leave(a, 4096, 10);
+        f.frame(9 + FRAMES);
+        assert_ne!(f.take(4096).unwrap(), a);
+        f.frame(10 + FRAMES);
+        assert_eq!(f.take(4096).unwrap(), a);
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "WARP debug/GBV complaints: {}", said.join(" | "));
     }
 }

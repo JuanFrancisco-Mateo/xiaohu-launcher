@@ -70,17 +70,46 @@ impl Seen {
 struct Books {
     by_object: HashMap<usize, (u64, u64)>,
     by_address: BTreeMap<(u64, usize), u64>,
+    /// Those of more than [`BIG`], once more.
+    big: BTreeMap<(u64, usize), u64>,
+}
+
+/// So few buffers are larger that they are looked through by themselves.
+const BIG: u64 = 256 << 10;
+
+/// How much of these bytes lies from `address` on (nought: it is not among them).
+fn rest(start: u64, len: u64, address: u64) -> u64 {
+    if start <= address { start.checked_add(len).map_or(0, |end| end.saturating_sub(address)) } else { 0 }
 }
 
 impl Books {
     fn insert(&mut self, object: usize, address: u64, len: u64) {
         self.by_object.insert(object, (address, len));
         self.by_address.insert((address, object), len);
+        if len > BIG {
+            self.big.insert((address, object), len);
+        }
     }
     fn remove(&mut self, object: usize) -> Option<(u64, u64)> {
         let (address, len) = self.by_object.remove(&object)?;
         self.by_address.remove(&(address, object));
+        if len > BIG {
+            self.big.remove(&(address, object));
+        }
         Some((address, len))
+    }
+
+    /// See [`Buffers::room_at`]: the nearest first, as that is nearly always the one.
+    fn room_at(&self, address: u64, enough: u64) -> u64 {
+        let mut best = 0;
+        let near = self.by_address.range((address.saturating_sub(BIG), 0)..=(address, usize::MAX)).rev();
+        for (&(start, _), &len) in near.chain(self.big.range(..=(address, usize::MAX)).rev()) {
+            best = best.max(rest(start, len, address));
+            if best >= enough {
+                break;
+            }
+        }
+        best
     }
 }
 
@@ -251,6 +280,17 @@ impl Buffers {
         held.filter(|_| unsafe { self.seen(object) }.coherent())
     }
 
+    /// How many bytes remain from `address` to the end of the title's buffer containing it, if one is known. `enough`: nobody asks for more than that, so
+    /// the first buffer with so much ends the search. (This is asked for each packed geometry of the rays in every frame, among some 84,000 buffers.)
+    pub(crate) fn room_at(&self, address: u64, enough: u64) -> Option<u64> {
+        let mut best = self.books().room_at(address, enough);
+        if best < enough {
+            for &(start, len) in self.in_place().values() {
+                best = best.max(rest(start, len, address));
+            }
+        }
+        (best != 0).then_some(best)
+    }
     fn took(&self, began: Instant) {
         self.counts.microseconds.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Buffers, began.elapsed());
@@ -695,6 +735,29 @@ impl Buffers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The quick search says what looking at every buffer says, up to what is enough.
+    #[test]
+    fn room_is_found_as_by_looking_at_all() {
+        let (mut books, mut seed) = (Books::default(), 7u64);
+        let mut next = |most: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % most
+        };
+        for object in 0..3000usize {
+            let len = if object % 50 == 0 { BIG + 1 + next(16 << 20) } else { 1 + next(if object % 7 == 0 { BIG } else { 6000 }) };
+            books.insert(object, next(64 << 20), len);
+        }
+        (0..3000usize).filter(|object| object % 3 == 0).for_each(|object| assert!(books.remove(object).is_some()));
+        for _ in 0..4000 {
+            let address = next(70 << 20);
+            let all = books.by_object.values().map(|&(start, len)| rest(start, len, address)).max().unwrap();
+            for enough in [1, 348, 70_000, BIG + 5, u64::MAX] {
+                assert_eq!(books.room_at(address, enough).min(enough), all.min(enough), "{address:#x} {enough}");
+            }
+        }
+        assert_eq!((rest(u64::MAX - 3, 9, u64::MAX), rest(5, 3, 4), rest(5, 3, 7), rest(5, 3, 8)), (0, 0, 1, 0));
+    }
     use crate::render::testgpu::Gpu;
     use windows::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 

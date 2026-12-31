@@ -279,6 +279,12 @@ struct Running {
 
 static RUNNING: OnceLock<Mutex<Running>> = OnceLock::new();
 static NO_SAVES: AtomicBool = AtomicBool::new(false);
+static SCRIPT_RUN_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `test_drive` has redirected `SCRIPT_RUN_CALL` (+0x3DE204F).
+pub(crate) fn is_hooked() -> bool {
+    SCRIPT_RUN_HOOKED.load(Relaxed)
+}
 
 /// Whether the game's saves stay as they are for the rest of this process: a scene moves the player about in the loaded game, and no save may ever
 /// hold that. The title is told that it saved. (Classic: `xgamesave::write_no_more`.)
@@ -301,6 +307,9 @@ unsafe fn script_of(base: usize, thread: usize) -> Option<u32> {
 
 /// Runs each time the title is about to run a script.
 unsafe extern "C" fn run_script(regs: *mut Regs) {
+    // Share the single `SCRIPT_RUN_CALL` (+0x3DE204F) hook with `mod_api` so both see the
+    // title's fully-pushed script frame (`[thread+0x48]`, `TLS+0x1470`, `TLS+0x1478`).
+    crate::mod_api::on_script_run_call(unsafe { (*regs).rcx as usize });
     let Some(mut running) = RUNNING.get().and_then(|r| r.try_lock().ok()) else { return };
     let running = &mut *running;
     let base = running.title.base;
@@ -387,8 +396,9 @@ pub(crate) unsafe fn install(base: usize) {
         frame: u64::MAX,
     }));
     // SAFETY: by contract; refused unless the bytes there are that call.
-    if let Err(e) = unsafe { callhook::redirect_call(base + SCRIPT_RUN_CALL, base + SCRIPT_RUN, run_script) } {
-        tracing::warn!("test drive: NONE: title+{SCRIPT_RUN_CALL:#x} left as it is: {e}");
+    match unsafe { callhook::redirect_call(base + SCRIPT_RUN_CALL, base + SCRIPT_RUN, run_script) } {
+        Ok(()) => SCRIPT_RUN_HOOKED.store(true, Relaxed),
+        Err(e) => tracing::warn!("test drive: NONE: title+{SCRIPT_RUN_CALL:#x} left as it is: {e}"),
     }
 }
 

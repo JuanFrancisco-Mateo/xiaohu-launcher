@@ -2,16 +2,16 @@
 
 For version 4.1.2 and newer. Where something needs 4.1.3, it says so. The longer, more technical answers are in [docs/faq.md](docs/faq.md); if something goes wrong, start with [docs/help.md](docs/help.md).
 
-"Classic" and "Native" are the two engines. You choose one at the top of the launcher's **Play** page. The settings menu in the game opens with **F1**; its search (`/`) finds every setting by name.
+**Native** is the main engine. The old **Classic** engine is no longer developed and lives under **Settings -> Show the old Classic engine** as a fallback. The settings menu in the game opens with **F1**; its search (`/`) finds every setting by name.
 
 ### 1. Can I choose how sharp or how fast the picture is?
 Yes, with the **render scale**. It says how large the game draws each frame before DLSS or FSR makes it full size: less is faster, more is sharper. You find it on the launcher's **Play** page and in the game under **F1 → Picture**. If you have chosen an upscaler quality in the settings, Native uses that one and not the value on the Play page; the launcher tells you when this is so.
 
 ### 2. Can I save my settings under a name and switch between them?
-In Native, from 4.1.3: **F1 → Picture → My profiles**, up to 10 of them, for example one for playing and one for screenshots. Your keys, your controller, the camera and your saves are not part of a profile. A few settings count only after a restart; the menu says which.
+Yes: **F1 → Picture → My profiles**, up to 10 of them, for example one for playing and one for screenshots. Your keys, your controller, the camera and your saves are not part of a profile. A few settings count only after a restart; the menu says which.
 
 ### 3. How do I get 60 fps?
-With an RTX 40 or 50 card, Native has a switch for it: **"60 fps (Native)"** in the launcher's settings, or **F1 → Picture → 60 fps**. It counts from the next start. On our RTX 4070 (1440p, ray tracing on, no frame generation, in the city by day) the game drew 63 frames a second on average instead of 50. That is an average: heavy places stay below 60, and we could not measure other cards. The picture gets a little softer, far things get simpler, and the controls answer slightly later.
+With a GeForce RTX card (or as a beta on Radeon RX 6000, 7000 and 9000), turn on **"60 fps"** on the launcher's **Play** page, or **F1 → Picture → 60 fps**. It counts from the next start. On our RTX 4070 (1440p, ray tracing on, no frame generation, in the city by day) the game drew 63 frames a second on average instead of 50. That is an average: heavy places stay below 60, and we could not measure other cards. The picture gets a little softer, far things get simpler, and the controls answer slightly later.
 
 ### 4. I have a 60 Hz screen, and the game feels slow. Why?
 Probably because of frame generation. With 2x on a 60 Hz screen, only 30 of the 60 frames are real: it looks smooth, but the controls answer late. Turn it off under **F1 → Frame generation** and compare. Frame generation is worth more on screens with 120 Hz and up.
@@ -32,7 +32,7 @@ DLSS or FSR must be on as the upscaler. MVFG can still tear people who move fast
 Close the game, run `Get-Intel-XeSS.cmd` in the Xiaohu folder once (it fetches the files from Intel), start the game and choose XeSS under **F1 → Frame generation**. It works on NVIDIA and AMD cards too.
 
 ### 7. I imported a save, but the old one still shows. Where are my saves?
-Classic and Native each have saves of their own, and an import goes to Classic first. To bring it into Native, choose **Native** on the **Play** page and press **"Copy my Classic saves again"**. What Native had before is put aside, not deleted. To import, open the launcher's **Saves** page; it takes a folder or a zip and makes a backup first.
+Open the launcher's **Saves** page to import a folder or a zip; it always backs up your current saves first. If you still have older saves in the retired Classic engine and want to bring them over, turn on **Show the old Classic engine** in **Settings**, choose **Native** on the **Play** page, and press **"Copy my Classic saves again"** (your previous saves are put aside, not deleted).
 
 ### 8. I have a card with 8 GB. What should I set?
 At 1440p, leave **ray tracing** and **frame generation** off: once the card's memory is full, the game gets much slower. If that is not enough, lower the texture setting one step under **F1 → Picture**, or play at 1080p. Mode 7 (LOW SPEC) in the launcher is a good start: it plays at 1080p, but with frame generation on, so turn that off if the card's memory still runs full. Closing the browser and other programs that use the card helps as well.

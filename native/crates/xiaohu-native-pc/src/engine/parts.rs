@@ -358,15 +358,89 @@ pub(crate) static POST_REST: Part = Part::new("post_rest", "XIAOHU_NATIVE_PC_POS
 /// two-frame windows (`render/purpose.rs`, `render/recorder.rs`). Off by itself until a run has shown what it saves and how clouds look.
 pub(crate) static SKY_REST: Part = Part::new("sky_rest", "XIAOHU_NATIVE_PC_SKY_REST", When::Never);
 
+/// Direct O(1) bitmask lookup for `Plan::entries_of` and `StagePlan::halves_of` instead of binary search (`render/plan.rs`). Off by itself until
+/// measured.
+pub(crate) static SLOT_INDEX: Part = Part::new("slot_index", "XIAOHU_NATIVE_PC_SLOT_INDEX", When::Never);
+
+/// Shards `Textures::by_object` across 32 cache-line-padded read-write locks to cut reader-count cache-line bouncing across recording threads
+/// (`render/textures.rs`). Off by itself until measured.
+pub(crate) static TEX_SHARDS: Part = Part::new("tex_shards", "XIAOHU_NATIVE_PC_TEX_SHARD", When::Never);
+
+/// Preloads creation-order sibling graphics pipelines from disk cache when play draws with a never-before-seen pipeline (`render/kin.rs`). Off by
+/// itself until measured.
+pub(crate) static SHADER_KIN: Part = Part::new("shader_kin", "XIAOHU_NATIVE_SHADER_KIN", When::Never);
+
+/// Uses AVX-512F (with AVX2 fallback) for shadow-buffer comparison in `render/changed.rs`. Off by itself until measured.
+pub(crate) static CHANGED_AVX512: Part = Part::new("changed_avx512", "XIAOHU_NATIVE_PC_AVX512", When::Never);
+
+/// Moves periodic renderer reports (`State::say` and `State::limits`) off `frame_ends` onto the `pc-report` thread (`render/hooks.rs`). Off by itself until
+/// measured.
+pub(crate) static REPORT_APART: Part = Part::new("report_apart", "XIAOHU_NATIVE_PC_REPORT_APART", When::Never);
+
+/// Allocates contiguous tiles within one heap for multi-granule buffers and coalesces contiguous `Space::write` copies (`render/space.rs`). Off by itself
+/// until measured.
+pub(crate) static CONTIGUOUS_TILES: Part = Part::new("contiguous_tiles", "XIAOHU_NATIVE_PC_CONTIGUOUS_TILES", When::Never);
+
+/// Writes transient ring views to the shader-visible descriptor heap alone, backfilling the plain heap lazily only if a run copies from the slot
+/// (`render/views.rs`, `render/recorder.rs`). Off by itself until measured.
+pub(crate) static RING_SEEN_ONLY: Part = Part::new("ring_seen_only", "XIAOHU_NATIVE_PC_RING_SEEN_ONLY", When::Never);
+
+/// Coalesces back-to-back `ExecuteCommandLists` submissions on each queue until a wait, write, signal, present, idle drain, or batch cap
+/// (`render/submit.rs`, `render/objects.rs`). Off by itself until measured.
+pub(crate) static SUBMIT_BATCH: Part = Part::new("submit_batch", "XIAOHU_NATIVE_PC_SUBMIT_BATCH", When::Never);
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread override for [`CONTIGUOUS_TILES`] in unit tests (`None`: follow the switch).
+    pub(crate) static TEST_CONTIGUOUS_TILES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for [`RING_SEEN_ONLY`] in unit tests (`None`: follow the switch).
+    pub(crate) static TEST_RING_SEEN_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for [`SUBMIT_BATCH`] in unit tests (`None`: follow the switch).
+    pub(crate) static TEST_SUBMIT_BATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+pub(crate) fn report_apart_on() -> bool {
+    REPORT_APART.on()
+}
+
+#[inline]
+pub(crate) fn contiguous_tiles_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CONTIGUOUS_TILES.get() {
+        return on;
+    }
+    CONTIGUOUS_TILES.on()
+}
+
+#[inline]
+pub(crate) fn ring_seen_only_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RING_SEEN_ONLY.get() {
+        return on;
+    }
+    RING_SEEN_ONLY.on()
+}
+
+#[inline]
+pub(crate) fn submit_batch_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SUBMIT_BATCH.get() {
+        return on;
+    }
+    SUBMIT_BATCH.on()
+}
+
 /// Those that can take turns.
-static PARTS: [&Part; 73] = [
+static PARTS: [&Part; 81] = [
     &RAY_REST, &HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &ROOM_SHINE, &AIR_LAMPS, &RAY_AHEAD,
     &RAY_GATHER, &WAKES, &FEW_LOOK, &LOOK_RESTS, &FAST_CORES, &OWN_CORE, &WORLD_JOBS, &KEEP_YIELD, &QUEUE_TURN, &SCRIBE, &PORTER, &CHANGED_BYTES,
     &EXACT_WAITS, &COMPUTE_WAITS, &RAY_BUILDS_FAST, &ONE_WAIT, &FEWER_CHANGES, &DISCARDS, &ROWS_ASKED, &WRITES_THROUGH, &SECOND_QUEUE, &FG_PASS, &FG_SHOW,
     &FG_SLEEPS, &FG_OWN_WAITS, &SAME_VIEWS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &FIGHT_CARS, &WATER_REST, &CLOSER_THINGS,
     &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &PROBE_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &CUTOUT_SHADOWS_NEAR,
     &STEADY_SUN_SHADOWS, &SHADOW_SHARPNESS, &FINE_HAIR, &CALM_REFLECTIONS, &LIGHT_BEHIND, &TEXTURE_WAITS, &NOTHING, &FEWER_LOCKS, &FAST_TABLES, &FAST_STAGE,
-    &EMPTY_MESH, &CARS_BY_DRAWN, &HIDDEN_WIDE, &EMPTY_EFFECTS, &ANISO_CAP, &CALM_MIP, &POST_REST, &SKY_REST,
+    &EMPTY_MESH, &CARS_BY_DRAWN, &HIDDEN_WIDE, &EMPTY_EFFECTS, &ANISO_CAP, &CALM_MIP, &POST_REST, &SKY_REST, &SLOT_INDEX, &TEX_SHARDS, &SHADER_KIN,
+    &CHANGED_AVX512, &REPORT_APART, &CONTIGUOUS_TILES, &RING_SEEN_ONLY, &SUBMIT_BATCH,
 ];
 
 // ---------------------------------------------------------------------------
@@ -715,7 +789,7 @@ mod tests {
 
     #[test]
     fn what_no_run_has_shown_is_not_there_by_itself() {
-        for part in [&POST_REST, &SKY_REST, &HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &AIR_LAMPS, &LOOK_RESTS, &FAST_CORES, &OWN_CORE, &WAKES, &SAME_VIEWS, &EXACT_WAITS, &COMPUTE_WAITS, &RAY_BUILDS_FAST, &DISCARDS, &RINGS, &CHANGED_BYTES, &FG_SLEEPS, &FG_OWN_WAITS, &FIGHT_CARS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &WATER_REST, &CLOSER_THINGS, &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &PROBE_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &CUTOUT_SHADOWS_NEAR, &STEADY_SUN_SHADOWS, &SHADOW_SHARPNESS, &FINE_HAIR, &CALM_REFLECTIONS, &LIGHT_BEHIND, &TEXTURE_WAITS, &FEWER_LOCKS, &FAST_TABLES, &FAST_STAGE, &CARS_BY_DRAWN, &HIDDEN_WIDE, &EMPTY_EFFECTS, &ANISO_CAP, &CALM_MIP] {
+        for part in [&POST_REST, &SKY_REST, &HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &AIR_LAMPS, &LOOK_RESTS, &FAST_CORES, &OWN_CORE, &WAKES, &SAME_VIEWS, &EXACT_WAITS, &COMPUTE_WAITS, &RAY_BUILDS_FAST, &DISCARDS, &RINGS, &CHANGED_BYTES, &FG_SLEEPS, &FG_OWN_WAITS, &FIGHT_CARS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &WATER_REST, &CLOSER_THINGS, &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &PROBE_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &CUTOUT_SHADOWS_NEAR, &STEADY_SUN_SHADOWS, &SHADOW_SHARPNESS, &FINE_HAIR, &CALM_REFLECTIONS, &LIGHT_BEHIND, &TEXTURE_WAITS, &FEWER_LOCKS, &FAST_TABLES, &FAST_STAGE, &CARS_BY_DRAWN, &HIDDEN_WIDE, &EMPTY_EFFECTS, &ANISO_CAP, &CALM_MIP, &SLOT_INDEX, &TEX_SHARDS, &SHADER_KIN, &CHANGED_AVX512, &REPORT_APART, &CONTIGUOUS_TILES, &RING_SEEN_ONLY, &SUBMIT_BATCH] {
             assert!(matches!(part.when, When::Never), "{}", part.word);
         }
         // (Five minute drives on an RTX 4070, 31 Dec 2026: 54.4 frames a second without, 55.1 and 56.0 with them.)

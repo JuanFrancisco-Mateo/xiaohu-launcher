@@ -79,7 +79,7 @@ fn what_is_kept_beside_a_structure_follows_it() {
     let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, update_scratch: 0 };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     // SAFETY: the mapping of the test's own.
-    let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
+    let place = |at: u64| unsafe { ((r.places.cpu().unwrap() + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
     assert_eq!((place(a), r.beside(a)), (NOWHERE, None));
     let first = r.built(a, is, 5000, None);
     assert!(first != 0 && first != NOWHERE);
@@ -138,13 +138,13 @@ fn a_structure_is_noted_where_the_card_builds_it() {
     let (a, b, c) = (r.take(4096).unwrap(), r.take(4096).unwrap(), r.take(4096).unwrap());
     let at = |r: &Rays, of: u64| (of - r.structures.va) / ALIGN * 4;
     // SAFETY: the mapping of the test's own.
-    let place = |r: &Rays, of: u64| unsafe { ((r.places.cpu + at(r, of) as usize) as *const u32).read_volatile() };
+    let place = |r: &Rays, of: u64| unsafe { ((r.places.cpu().unwrap() + at(r, of) as usize) as *const u32).read_volatile() };
     assert!(!r.by_card, "no card was seen: nothing is otherwise");
     let first = r.built(a, is, 5000, None);
     assert_eq!((place(&r, a), r.noted(a, false)), (first, None));
     r.by_card = true;
     let second = r.built(b, is, 5000, None);
-    assert_eq!((place(&r, b), r.noted(b, false)), (NOWHERE, Some((r.places.va + at(&r, b), second))));
+    assert_eq!((place(&r, b), r.noted(b, false)), (NOWHERE, Some((r.places.va() + at(&r, b), second))));
     // Nothing is said of what nobody built, or of what is not ours.
     assert_eq!([c, c + 256, 0x1230_0000].map(|of| r.noted(of, false)), [None; 3]);
     gpu.run(|l| note(l, &[r.noted(b, false).unwrap()]));
@@ -172,7 +172,7 @@ fn a_new_structure_stays_when_its_neighbour_lies_over_the_old_one() {
         r.built(stretch, is, 0, None);
         assert!(r.piece(stretch + 512, 512));
         // SAFETY: the mapping of the test's own.
-        assert_eq!(unsafe { ((r.places.cpu + entry as usize) as *const u32).read_volatile() }, want, "{neighbours}");
+        assert_eq!(unsafe { ((r.places.cpu().unwrap() + entry as usize) as *const u32).read_volatile() }, want, "{neighbours}");
         r.given_back(stretch + 512, "");
         r.given_back(stretch, "");
         (0..=super::super::field::FRAMES).for_each(|_| r.frame());
@@ -188,7 +188,7 @@ fn what_a_late_list_notes_is_struck_out_where_its_memory_is_built_over() {
     let stretch = r.take_stretch(1 << 20).unwrap();
     let entry = (stretch - r.structures.va) / ALIGN * 4;
     // SAFETY: the mapping of the test's own.
-    let place = |r: &Rays| unsafe { ((r.places.cpu + entry as usize) as *const u32).read_volatile() };
+    let place = |r: &Rays| unsafe { ((r.places.cpu().unwrap() + entry as usize) as *const u32).read_volatile() };
     assert!(r.piece(stretch, 1024));
     r.built(stretch, is, 0, None);
     let late = r.noted(stretch, false).unwrap();
@@ -198,7 +198,7 @@ fn what_a_late_list_notes_is_struck_out_where_its_memory_is_built_over() {
     assert_eq!(place(&r), UNKEPT, "the late list has the last word so far");
     r.built(stretch + 512, is, 0, None);
     let over = r.overlaid(stretch + 512);
-    assert_eq!(over, [(r.places.va + entry, NOWHERE)]);
+    assert_eq!(over, [(r.places.va() + entry, NOWHERE)]);
     gpu.run(|l| note(l, &over));
     assert_eq!(place(&r), NOWHERE);
     // Nothing of it without the part, and nothing for one that lies over nobody.
@@ -421,15 +421,15 @@ fn small_corners_come_out_where_they_were() {
 /// Where nothing is traced the engine still takes memory for structures and gives it back, further up than a short list goes.
 #[test]
 fn a_short_list_of_places_has_nothing_written_behind_it() {
-    assert_eq!([(true, false), (true, true), (false, false)].map(|(on, short)| list_of(on, short)), [32 << 20; 3]);
-    assert_eq!(list_of(false, true), SHORT_LIST);
+    assert_eq!([(true, false), (true, true), (false, false)].map(|(on, short)| list_of(on, short, SPAN)), [32 << 20; 3]);
+    assert_eq!(list_of(false, true, SPAN), SHORT_LIST);
     let Some(gpu) = Gpu::get() else { return };
     let mapper = crate::render::mapper::Mapper::new(&gpu.device).unwrap();
     TEST_SHORT_LIST.set(true);
     let [without, with] = [D3D12_RAYTRACING_TIER_1_0.0, super::super::card::rays_of(&gpu.device)].map(|tier| Rays::on_a_card(&gpu.device, &mapper, tier, None).expect("structures for rays"));
     TEST_SHORT_LIST.set(false);
-    assert_eq!((without.places.bytes, without.places().1[2]), (SHORT_LIST, 16_384));
-    assert_eq!(with.places.bytes, list_of(with.on(), true));
+    assert_eq!((without.places.bytes(), without.places().1[2]), (SHORT_LIST, 16_384));
+    assert_eq!(with.places.bytes(), list_of(with.on(), true, with.structures.span));
     let is = Built { flags: 0, sum: 1, small: false, update_scratch: 0 };
     let stretch = without.take_stretch(16 << 20).unwrap();
     for at in [0, 8 << 20, (16 << 20) - 1024] {
@@ -472,7 +472,7 @@ fn a_triangle_keeps_which_way_it_looks_in_four_bytes() {
         let rows = [1.0, 0.0, 0.0, 30.0, 0.0, 1.0, 0.0, -4.0, 0.0, 0.0, turned, 9.0].map(f32::to_bits);
         let (here, first) = (all.len() as u32, 7);
         let mut words = rows.to_vec();
-        words.extend([here, first, 1, 2, FLOATS_3, 12, 0, 3 * here, 0, 0, 0, first + here]);
+        words.extend([here, first, 1, 2, FLOATS_3, 12, 0, 3 * here, 0, 0, 0, first + here, bytes.len() as u32, 0]);
         let out = 5 + (first + here) as usize;
         assert_eq!(beside_of(true, 2, u64::from(first + here)), 4 * out as u64);
         let got = run(&gpu, &r, Program::Normals, &bytes, &words, here.div_ceil(64), out);
@@ -497,7 +497,7 @@ fn a_triangle_keeps_which_way_it_looks_in_four_bytes() {
         }
     }
     // One that knows corners alone finds no geometries there.
-    let first = [0u32; 12].into_iter().chain([1, 0, 0, 1, FLOATS_3, 12, 0, 3, 0, 0, 0, 1]).collect::<Vec<_>>();
+    let first = [0u32; 12].into_iter().chain([1, 0, 0, 1, FLOATS_3, 12, 0, 3, 0, 0, 0, 1, bytes.len() as u32, 0]).collect::<Vec<_>>();
     assert_eq!(run(&gpu, &r, Program::Normals, &bytes, &first, 1, 5), [0, 1, 0, 1, 0x8000_8000], "all of it lies in one point");
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
@@ -821,4 +821,366 @@ fn ray_builds_fast_narrows_waits_unless_explicitly_set() {
     assert_eq!(notes_after, done_after);
     assert_eq!(notes_before.0, done_before.0 | D3D12_BARRIER_SYNC_COPY);
     assert_eq!(notes_before.1, done_before.1 | D3D12_BARRIER_ACCESS_COPY_DEST);
+}
+
+/// Packed triangle data whose blocks and 16-bit corner numbers cross a 64 KiB tile border,
+/// executed on Windows' software renderer (WARP) with the D3D12 debug layer and GPU-based validation.
+/// Maps only the tiles covered by the length reported for the packed buffer; fails when the length
+/// omits blocks/numbers (leaving tile 1 unmapped), passes once the true packed length is shown and
+/// `end` stays within what was shown.
+#[test]
+fn packed_triangles_crossing_tile_border_on_warp_gbv() {
+    let Some(gpu) = Gpu::warp_gbv() else { return };
+    const TILE: u64 = 64 << 10;
+    // Build made-up packed buffer: 4 blocks (64 B), 4 triangle words (16 B), 12 u16 corner numbers (24 B) = 116 B.
+    let mut words = vec![4u32, 4, 0];
+    for b in 0..4u32 {
+        words.extend([0u32, 3 * b, 0, 0]);
+    }
+    for b in 0..4u32 {
+        words.push((b << 21) | (1 << 7) | (2 << 14));
+    }
+    for pair in 0..6u32 {
+        words.push((2 * pair) | ((2 * pair + 1) << 16));
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(bytes.len(), 116);
+    let want = unpacked(&bytes, 4, 12, false);
+    assert_eq!(want, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+    // Place the packed buffer 32 bytes before the 64 KiB tile border so only the header + part of block 0
+    // sit in tile 0, while blocks 1..3, all triangle words, and all 16-bit numbers lie in tile 1.
+    let offset = TILE - 32;
+    let geom = triangles([PACKED, FLOATS_3], [12, 12], bytes.as_ptr() as u64, 0x1000, 12);
+    // True length from the packed head + block records, clamped to the buffer's own size.
+    let shown_len = geom.packed_bytes(
+        bytes.as_ptr() as u64,
+        |at, dst| {
+            let rel = (at - bytes.as_ptr() as u64) as usize;
+            if rel + dst.len() <= bytes.len() {
+                dst.copy_from_slice(&bytes[rel..rel + dst.len()]);
+                true
+            } else {
+                false
+            }
+        },
+        |_| Some(bytes.len() as u64),
+    );
+    assert_eq!(shown_len, bytes.len() as u64);
+    let tiles_to_map = (offset + shown_len).div_ceil(TILE) as u32;
+    assert_eq!(tiles_to_map, 2);
+
+    // Create a 2-tile reserved resource on WARP and map ONLY `tiles_to_map` tiles.
+    let desc = buffer_desc(2 * TILE, D3D12_RESOURCE_FLAG_NONE);
+    let mut reserved: Option<ID3D12Resource> = None;
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain D3D12 reserved-resource, heap, tile mapping, and compute dispatch on WARP.
+    let (reserved, signature, pso) = unsafe {
+        gpu.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut reserved).expect("reserved");
+        let reserved = reserved.expect("reserved");
+        let hdesc = D3D12_HEAP_DESC {
+            SizeInBytes: u64::from(tiles_to_map) * TILE,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            ..Default::default()
+        };
+        gpu.device.CreateHeap(&hdesc, &mut heap).expect("tile heap");
+        let heap = heap.expect("tile heap");
+        let region = D3D12_TILED_RESOURCE_COORDINATE { X: 0, Y: 0, Z: 0, Subresource: 0 };
+        let size = D3D12_TILE_REGION_SIZE { NumTiles: tiles_to_map, UseBox: false.into(), Width: tiles_to_map, Height: 1, Depth: 1 };
+        let flags = D3D12_TILE_RANGE_FLAG_NONE;
+        let range_offset = 0u32;
+        gpu.queue.UpdateTileMappings(&reserved, 1, Some(&region), Some(&size), Some(&heap), 1, Some(&flags), Some(&range_offset), Some(&tiles_to_map), D3D12_TILE_MAPPING_FLAG_NONE);
+        let signature: ID3D12RootSignature = gpu.device.CreateRootSignature(0, CODE[0]).expect("root sig");
+        let mut pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: CODE[0].as_ptr().cast(), BytecodeLength: CODE[0].len() },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = gpu.device.CreateComputePipelineState(&pso_desc).expect("pso");
+        std::mem::ManuallyDrop::drop(&mut pso_desc.pRootSignature);
+        // Keep heap alive until after dispatch by leaking into drop scope below.
+        let _keep = heap;
+        let copy_len = (bytes.len() as u64).min(u64::from(tiles_to_map) * TILE - offset);
+        gpu.write_buffer(&reserved, offset, &bytes[..copy_len as usize]);
+        let to = own_buffer(&gpu.device, 256).expect("out");
+        let end = (u64::from(tiles_to_map) * TILE - offset).min(shown_len.next_multiple_of(4)) as u32 & !3;
+        let constants = [4u32, 0, end, 12, 0];
+        let from_va = reserved.GetGPUVirtualAddress() + offset;
+        gpu.run(|l| {
+            l.SetComputeRootSignature(&signature);
+            l.SetPipelineState(&pso);
+            l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, from_va);
+            l.SetComputeRootShaderResourceView(2, from_va);
+            l.SetComputeRootUnorderedAccessView(3, to.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(4, to.GetGPUVirtualAddress());
+            l.Dispatch(1, 1, 1);
+        });
+        let got_words: Vec<u32> = gpu.read_buffer(&to, 0, 24).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let got: Vec<u16> = got_words.iter().flat_map(|w| [*w as u16, (*w >> 16) as u16]).collect();
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "WARP debug/GBV complaints: {}", said.join(" | "));
+        assert_eq!(got, want, "packed buffer crossing tile border must unpack all triangles (shown_len={shown_len}, tiles={tiles_to_map})");
+        (reserved, signature, pso)
+    };
+    drop((reserved, signature, pso));
+}
+
+/// Checks `Geometry::packed_bytes` edge cases: exact block+16-bit tail sizing, fallback to the
+/// title's buffer size when memory is not CPU-readable, and clamping to the buffer cap.
+#[test]
+fn packed_bytes_handles_blocks_tail_unreadable_and_cap() {
+    let mut words = vec![3u32, 5, 0];
+    // 3 blocks: block 2 starts at corner index 6 (u16), followed by 5 triangle words.
+    // 7-bit local corner indices add 0..=127 to `first`, so max 16-bit tail = 2 * (6 + 128) = 268 B.
+    // Total: 12 + 3*16 + 5*4 + 268 = 348 bytes.
+    words.extend([0u32, 0, 0, 0]);
+    words.extend([0u32, 3, 0, 0]);
+    words.extend([0u32, 6, 0, 0]);
+    let head_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let g = triangles([PACKED, FLOATS_3], [15, 15], 0x1000, 0x2000, 15);
+    let exact = g.packed_bytes(
+        0x1000,
+        |at, dst| {
+            let rel = (at - 0x1000) as usize;
+            if rel + dst.len() <= head_bytes.len() {
+                dst.copy_from_slice(&head_bytes[rel..rel + dst.len()]);
+                true
+            } else {
+                false
+            }
+        },
+        |_| None,
+    );
+    assert_eq!(exact, 348);
+    // Clamped to buffer cap when the title's buffer is tighter than the conservative 64-index tail.
+    let capped = g.packed_bytes(
+        0x1000,
+        |at, dst| {
+            let rel = (at - 0x1000) as usize;
+            if rel + dst.len() <= head_bytes.len() {
+                dst.copy_from_slice(&head_bytes[rel..rel + dst.len()]);
+                true
+            } else {
+                false
+            }
+        },
+        |_| Some(160),
+    );
+    assert_eq!(capped, 160);
+    // Unreadable memory (e.g. card-only buffer): falls back to the title's buffer size when given,
+    // never shrinking below the minimum header + triangle words.
+    let unreadable = g.packed_bytes(0x1000, |_, _| false, |_| Some(512));
+    assert_eq!(unreadable, 512);
+    let unreadable_no_cap = g.packed_bytes(0x1000, |_, _| false, |_| None);
+    assert_eq!(unreadable_no_cap, g.bytes()[0]);
+    // Zero blocks / zero described falls back cleanly without underflow.
+    let zero_head = [0u8; 12];
+    let zero_len = g.packed_bytes(
+        0x1000,
+        |at, dst| {
+            let rel = (at - 0x1000) as usize;
+            if rel + dst.len() <= zero_head.len() {
+                dst.copy_from_slice(&zero_head[rel..rel + dst.len()]);
+                true
+            } else {
+                false
+            }
+        },
+        |_| Some(400),
+    );
+    assert_eq!(zero_len, PACKED_HEAD);
+}
+
+/// Cause 2: freed bottom-level structures wait until every living top-level scene has rebuilt (or been rebuilt to empty)
+/// or been freed, preventing dangling BLAS addresses in stale scenes.
+#[test]
+fn freed_blas_is_held_until_living_scene_rebuilds_or_empties() {
+    use super::super::field::FRAMES;
+    let Some(gpu) = Gpu::get() else { return };
+    let mapper = crate::render::mapper::Mapper::new(&gpu.device).unwrap();
+    let was = TEST_HOLD_FREED.replace(Some(true));
+    let r = Rays::on_a_card(&gpu.device, &mapper, D3D12_RAYTRACING_TIER_1_1.0, None).expect("rays");
+    TEST_HOLD_FREED.set(was);
+    assert!(r.hold_freed());
+    let is = Built { flags: FAST_TRACE, sum: 1, small: false, update_scratch: 0 };
+    let (blas, top) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+    r.built(blas, is, 0, None);
+    r.built_with(top, is, 0, Some((u64::MAX - 71, 1)));
+    handed::over(u64::MAX - 71);
+    r.frame();
+
+    // Free the BLAS while `top` is still alive with 1 instance.
+    assert!(r.given_back(blas, ""));
+    for _ in 0..(3 * FRAMES) {
+        r.frame();
+    }
+    assert_eq!(r.counts.held_now.load(Relaxed), 1, "freed BLAS must stay held while scene has not rebuilt");
+    let other = r.take(4096).unwrap();
+    assert_ne!(other, blas, "held BLAS memory must not be reused yet");
+    assert!(r.given_back(other, ""));
+    // Empty-scene hook detects `top` still holds instances and needs an empty rebuild.
+    assert!(r.scene_is_stale(&[top]));
+
+    // Rebuild `top` to empty (0 instances): once handed over, `top` no longer holds back freed BLASes.
+    r.built_with(top, is, 0, Some((u64::MAX - 72, 0)));
+    handed::over(u64::MAX - 72);
+    assert!(!r.scene_is_stale(&[top]));
+    for _ in 0..(2 * FRAMES + 2) {
+        r.frame();
+    }
+    assert_eq!(r.counts.held_now.load(Relaxed), 0, "freed BLAS must be released after scene rebuilds to empty");
+    assert!(r.counts.held_released.load(Relaxed) >= 1);
+    assert_eq!(r.counts.empty_scenes.load(Relaxed), 1);
+    assert!(r.line().contains("freed waiting: 0"), "{}", r.line());
+    assert_eq!(r.take(4096).unwrap(), blas, "released BLAS memory becomes reusable after Field::FRAMES");
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// Cause 3: default-heap Enhanced-Barriers `Places::Card` buffer updated with `WriteBufferImmediate` (`MARKER_OUT`)
+/// and read as a root SRV by `Step::Instances` in the same command list on WARP + Debug Layer + GBV.
+#[test]
+fn places_card_write_immediate_and_instances_on_warp_gbv() {
+    let Some(gpu) = Gpu::warp_gbv() else { return };
+    if !supports_write_immediate(&gpu.device) {
+        return;
+    }
+    let places = Places::new_card(&gpu.device, &gpu.queue, 4096).expect("card places");
+    let base_va = 0x1_0000_0000u64;
+    let slot = 4u64;
+    let blas_va = base_va + slot * ALIGN;
+    // One 64-byte instance descriptor referencing `blas_va` with identity transform.
+    let mut inst = [0u32; 16];
+    inst[0] = 1.0f32.to_bits();
+    inst[5] = 1.0f32.to_bits();
+    inst[10] = 1.0f32.to_bits();
+    inst[12] = 0xFF00_0001; // mask = 0xFF, ID = 1
+    inst[14] = blas_va as u32;
+    inst[15] = (blas_va >> 32) as u32;
+    let inst_bytes: Vec<u8> = inst.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let src = own_buffer(&gpu.device, 256).expect("src");
+    let out_before = own_buffer(&gpu.device, 256).expect("out_before");
+    let out_after = own_buffer(&gpu.device, 256).expect("out_after");
+    let pool_before = own_buffer(&gpu.device, 256).expect("pool_before");
+    let pool_after = own_buffer(&gpu.device, 256).expect("pool_after");
+    gpu.write_buffer(&src, 0, &inst_bytes);
+
+    // SAFETY: plain D3D12 compute PSO + WriteBufferImmediate + Enhanced Barriers on WARP+GBV.
+    unsafe {
+        let sig: ID3D12RootSignature = gpu.device.CreateRootSignature(0, INSTANCES_OF_RADEON).expect("sig");
+        let mut pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(sig.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: INSTANCES_OF_RADEON.as_ptr().cast(), BytecodeLength: INSTANCES_OF_RADEON.len() },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = gpu.device.CreateComputePipelineState(&pso_desc).expect("pso");
+        std::mem::ManuallyDrop::drop(&mut pso_desc.pRootSignature);
+        let words = [1u32, 0, 0, base_va as u32, (base_va >> 32) as u32, (places.bytes() / 4) as u32, 0, 64];
+        gpu.run(|l| {
+            // 1. Read `places` as root SRV before WriteBufferImmediate -> entry is NOWHERE (0xFFFFFFFF), so instance is cleared.
+            l.SetComputeRootSignature(&sig);
+            l.SetPipelineState(&pso);
+            l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, src.GetGPUVirtualAddress());
+            l.SetComputeRootShaderResourceView(2, places.va());
+            l.SetComputeRootUnorderedAccessView(3, pool_before.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(4, out_before.GetGPUVirtualAddress());
+            l.Dispatch(1, 1, 1);
+
+            // 2. Write `places[slot] = 0x1234` via WriteBufferImmediate (MARKER_OUT) with Enhanced pre/post barriers.
+            assert!(note_with(l, Waits::Own, &[(places.va() + 4 * slot, 0x1234)]));
+            places_post_barrier(l);
+
+            // 3. Read `places` as root SRV again -> entry is 0x1234, so instance stays intact and pool gets 0x1234.
+            l.SetComputeRootUnorderedAccessView(3, pool_after.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(4, out_after.GetGPUVirtualAddress());
+            l.Dispatch(1, 1, 1);
+        });
+    }
+    let read_u32 = |buf: &ID3D12Resource, off: u64| u32::from_le_bytes(gpu.read_buffer(buf, off, 4).try_into().unwrap());
+    let read_u64 = |buf: &ID3D12Resource, off: u64| u64::from_le_bytes(gpu.read_buffer(buf, off, 8).try_into().unwrap());
+    assert_eq!(read_u64(&out_before, 56), 0, "unbuilt slot must be masked out before WriteBufferImmediate");
+    assert_eq!(read_u32(&pool_before, 0), NOWHERE);
+    assert_eq!(read_u64(&out_after, 56), blas_va, "noted slot must resolve after WriteBufferImmediate");
+    assert_eq!(read_u32(&pool_after, 0), 0x1234);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "WARP debug/GBV complaints: {}", said.join(" | "));
+}
+
+/// Cause 4: exact Enhanced Barriers (including `SYNC_EMIT_..._POSTBUILD_INFO` and `ALL_SHADING`)
+/// validate with zero debug-layer / GBV complaints on WARP.
+#[test]
+fn exact_as_barriers_validate_cleanly_on_warp_gbv() {
+    let Some(gpu) = Gpu::warp_gbv() else { return };
+    let src = own_buffer(&gpu.device, 256).expect("src");
+    let dst = own_buffer(&gpu.device, 256).expect("dst");
+    gpu.run(|l| {
+        // Record real GPU work before and after the barriers so D3D12 validates
+        // every sync/access pair without emitting the barrier-only command-list warning.
+        unsafe { l.CopyBufferRegion(&dst, 0, &src, 0, 16) };
+        before_build_barrier(l);
+        barrier(l);
+        wait(l, Waits::Own, Place::Unpacked);
+        wait(l, Waits::Own, Place::Row);
+        wait(l, Waits::Own, Place::Done);
+        wait(l, Waits::Own, Place::DoneWithNotes);
+        before_trace_barrier(l);
+        after_trace_barrier(l);
+        unsafe { l.CopyBufferRegion(&dst, 16, &src, 16, 16) };
+    });
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "WARP debug/GBV complaints: {}", said.join(" | "));
+}
+
+/// Cause 4: `XIAOHU_NATIVE_RT_PLACED` creates a single placed structure buffer sized to the requested span
+/// without reserved resources or tile mappings.
+#[test]
+fn placed_structures_switch_uses_placed_field_span() {
+    let Some(gpu) = Gpu::get() else { return };
+    let mapper = crate::render::mapper::Mapper::new(&gpu.device).unwrap();
+    let was = TEST_PLACED.replace(Some(64 << 20));
+    let r = Rays::new(&gpu.device, &mapper).expect("placed rays");
+    TEST_PLACED.set(was);
+    assert_eq!(r.structures.span, 64 << 20);
+    assert_eq!(r.structures.bytes().1, 64 << 20);
+    assert_eq!(r.places.bytes(), list_of(r.on(), short_list(), 64 << 20));
+    let a = r.take(4096).expect("piece");
+    assert!(r.holds(a));
+    assert!(!r.holds(r.structures.va + (64 << 20)));
+    assert!(r.given_back(a, ""));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// With ray tracing off (`!on`), neither NVIDIA nor Radeon enables `hold_freed`, card-only `Places::Card`,
+/// or `XIAOHU_NATIVE_RT_PLACED`, even if their switches are forced on.
+#[test]
+fn rays_off_disables_hold_freed_places_card_and_placed_on_nvidia_and_radeon() {
+    use super::super::card::Radeon;
+    let Some(gpu) = Gpu::get() else { return };
+    let mapper = crate::render::mapper::Mapper::new(&gpu.device).unwrap();
+    let was_hold = TEST_HOLD_FREED.replace(Some(true));
+    let was_card = TEST_BY_CARD.replace(Some(true));
+    let was_placed = TEST_PLACED.replace(Some(64 << 20));
+    for radeon in [None, Some(Radeon::Rdna2), Some(Radeon::Rdna3), Some(Radeon::Later)] {
+        let r = Rays::on_a_card(&gpu.device, &mapper, D3D12_RAYTRACING_TIER_1_0.0, radeon).expect("rays off");
+        assert!(!r.on(), "radeon={radeon:?}");
+        assert!(!r.hold_freed(), "hold_freed must be off when rays are off ({radeon:?})");
+        assert!(!r.by_card, "by_card must be off when rays are off ({radeon:?})");
+        assert!(r.places.cpu().is_some(), "places must stay mapped when rays are off ({radeon:?})");
+        assert_eq!(r.structures.span, SPAN, "placed heap must not be allocated when rays are off ({radeon:?})");
+        let a = r.take(4096).expect("piece");
+        assert!(!r.scene_is_stale(&[a]));
+        assert!(r.given_back(a, ""));
+        assert_eq!(r.counts.held_now.load(Relaxed), 0, "freed structures must not be held when rays are off ({radeon:?})");
+        r.frame();
+    }
+    TEST_PLACED.set(was_placed);
+    TEST_BY_CARD.set(was_card);
+    TEST_HOLD_FREED.set(was_hold);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
 }

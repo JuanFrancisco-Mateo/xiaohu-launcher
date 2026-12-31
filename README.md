@@ -32,8 +32,9 @@ and ideas it builds on is named in [`CREDITS.md`](CREDITS.md). Your
 
 ### 1. Recommended: `Xiaohu-Launcher.cmd` (GUI Launcher)
 
-Download the Xiaohu ZIP from GitHub Releases and extract the whole ZIP into its own folder. It includes `target\release\victory.exe`. Double-click **`Xiaohu-Launcher.cmd`**, open **This PC → Game Folder → Browse**, and select `game_scarlett_master.exe` in your unpacked game folder.
+Download the Xiaohu ZIP from GitHub Releases and extract the whole ZIP into its own folder. Double-click **`Xiaohu-Launcher.cmd`**, open **This PC → Game Folder → Browse**, and select `game_scarlett_master.exe` in your unpacked game folder.
 
+- **Native engine by default:** **Native** (`target\native\xiaohu-native.exe`) is the main engine. The older **Classic** engine (`target\release\victory.exe`) is no longer developed and stays hidden under **Settings → Show the old Classic engine** as a fallback (or for Classic-only features like the camera suite). If you already chose Classic before updating, your choice stays as it is.
 - **Play (Mode 3 Recommended):** Pick a preset card and click **PLAY**.
   **Mode 3 (`Series S + DLSS/FSR Quality + frame gen`)** is preselected and
   recommended across all PCs for the best smoothness and FPS. Mode 1 (Series X
@@ -50,7 +51,7 @@ Download the Xiaohu ZIP from GitHub Releases and extract the whole ZIP into its 
 - **Mods:** Open the **Mods** tab to install `.dll`, `.asi`, or `.zip` mods,
   switch individual mods or all mods off (`XIAOHU_NO_MODS=1`), move unused mods
   out of the way, and see plain-English load errors from the last run.
-- **Camera suite (experimental):** One switch on the **Mods** tab. Films what you
+- **Camera suite (experimental, Classic engine):** Enable **Show the old Classic engine** in **Settings** and select Classic, then switch it on under **Mods**. Films what you
   play as a real scene to play back, fly through with a free camera and save as a
   video; `F2` opens it in the game, `F4` records. Story mode only, off until you
   switch it on ([help](docs/help.md#camera-suite-experimental)). It lies in the
@@ -158,11 +159,9 @@ offline, and if something breaks, switch mods off first and try again.
   `.off` so the loader skips it) or toggle **Load mods** off to disable all mods
   (`XIAOHU_NO_MODS=1` in `victory-settings.txt`). **Remove** moves the file into
   `mods\removed-<date>\` rather than deleting it.
-- **Native engine:** It has a mods folder of its own and leaves mods off until you
-  switch them on. While Native is chosen the **Mods** tab shows that folder, has a
-  **Load mods** of its own and offers to copy the mods of Classic that fit; in the
-  game it is **F1 > Mods** ([Mods in Native](native/docs/MODS.md)). Classic's
-  **Load mods** switched off counts for Native too.
+- **Native engine (default):** It has its own mods folder (`target\native\native\mods`) and leaves mods off until you
+  switch them on in the **Mods** tab or in-game under **F1 > Mods** ([Mods in Native](native/docs/MODS.md)). If you enable
+  **Show the old Classic engine** in **Settings**, the **Mods** tab also lets you view Classic's mods folder and copy compatible Classic mods over. Classic's **Load mods** switched off counts for Native too.
 
 ---
 
@@ -174,7 +173,7 @@ offline, and if something breaks, switch mods off first and try again.
 | **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Game folder layout, `nv-profile`, VRAM presets, laptop iGPU fix, migrating saves across VIctory / Darner / Xiaohu |
 | **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Fixes for `-2005270523`, `-1073741819`, `-1073740791`, `-2147483645`, and missing files |
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, `bindings.ini` / `controls.ini`, native DualSense HID & adaptive triggers, `mods\` loader |
-| **[Did you know?](FAQ.md)** | Ten things players ask for that are already there: render scale, 60 fps, frame generation on any card, saves in both engines |
+| **[Did you know?](FAQ.md)** | Ten things players ask for that are already there: render scale, 60 fps, frame generation on any card, saves |
 | **[Community FAQ](docs/faq.md)** | UMA memory behavior, shader precompilation, display modes, and common questions |
 | **[Linux and Steam Deck](docs/linux.md)** | What to install and set under Proton, step by step (not tested by us) |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Complete list of CLI subcommands and `XIAOHU_*` / `VICTORY_*` environment switches |

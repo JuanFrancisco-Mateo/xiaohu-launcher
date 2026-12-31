@@ -50,6 +50,8 @@ struct Wish {
     hdr: bool,
     /// An external upscaler (DLSS or FSR) is active, so Upscaler mode (`DLSS/FSR4`) applies.
     upscaled: bool,
+    /// Estimated extra VRAM (MiB) for Crisp shadows on this card and RT configuration.
+    crisp_shadows_mb: u64,
 }
 
 impl Wish {
@@ -89,6 +91,7 @@ impl Wish {
             all += 60.0;
         }
         all += 50.0 * self.farther.clamp(0.0, 6.0);
+        all += self.crisp_shadows_mb as f64;
         all as u64
     }
 }
@@ -170,6 +173,15 @@ impl Preview {
             let own = o.title.filter(|own| *own > 0.0)?;
             Some((self.value(s, o.def.key)? / own - 1.0).max(0.0))
         };
+        let crisp_shadows_mb = if self.row(s, "crisp_shadows") == "1" {
+            let card_mb = crate::render::card_memory_capped() >> 20;
+            let card_mb = if card_mb == 0 { crate::render::card_memory_to_be() >> 20 } else { card_mb };
+            let eight_gb = self.row(s, "eight_gb") == "1" || xiaohu_native_core::switch::on("XIAOHU_NATIVE_EIGHT_GB_MODE");
+            let rt_sun_rays = rays && self.value(s, "rt_directional_shadows").is_some_and(|v| v > 0.0);
+            crate::engine::crisp_shadows::extra_vram_mb(card_mb, crate::render::card_shares(), eight_gb, series_s, rt_sun_rays)
+        } else {
+            0
+        };
         Wish {
             out,
             part: part.clamp(0.2, 1.0),
@@ -182,6 +194,7 @@ impl Preview {
             farther: s.opts.iter().filter(|o| is_distance(o.def.key)).filter_map(farther).sum(),
             hdr: self.row(s, "hdr") == "1",
             upscaled: upscaler != Some(0.0),
+            crisp_shadows_mb,
         }
     }
 
@@ -231,6 +244,7 @@ fn baseline_small() -> u64 {
         farther: 0.0,
         hdr: false,
         upscaled: true,
+        crisp_shadows_mb: 0,
     }
     .needs()
 }
@@ -364,12 +378,40 @@ fn gb(mib: u64) -> String {
     format!("{:.1}", mib as f64 / 1024.0)
 }
 
+/// MiB budget ceiling below which a card is 12 GB class or smaller (16 GB cards report ~14.6-15.0 GiB).
+const CARD_12_GB_BUDGET: u64 = 14 * 1024;
+/// Drawn pixels threshold (~5 million: 3440x1440 Native/DLAA is 4.95M, 3840x1600 is 6.14M).
+const HEAVY_PIXELS: f64 = 4_500_000.0;
+
+/// Whether the player is drawing ~5 million pixels or more at Native/DLAA (`part > 0.70`) with ray tracing on a 12 GB or smaller card:
+/// both video memory and frame rate suffer heavily there, and DLSS/FSR4 Quality or Balanced fixes both while keeping the screen size.
+fn heavy_native_rays(wish: &Wish, room: u64) -> bool {
+    let drawn = f64::from(wish.out.0) * f64::from(wish.out.1) * wish.part * wish.part;
+    wish.rays && wish.part > 0.70 && drawn >= HEAVY_PIXELS && room > 0 && room < CARD_12_GB_BUDGET
+}
+
+fn tip_key_for(wish: &Wish, room: u64, tip: Tip) -> &'static str {
+    if heavy_native_rays(wish, room) && (tip == Tip::Quality || !wish.upscaled) {
+        "look.fits.tip.native_rays"
+    } else {
+        tip.key()
+    }
+}
+
 fn says(fit: Fit, needs: u64, room: u64, tip: Option<Tip>) -> String {
+    says_key(fit, needs, room, tip.map(Tip::key))
+}
+
+fn says_key(fit: Fit, needs: u64, room: u64, tip: Option<&str>) -> String {
     let line = i18n::format(if fit == Fit::Over { "look.fits.over" } else { "look.fits.close" }, &[&gb(needs), &gb(room)]);
     match tip {
-        Some(tip) => format!("{line} {}", i18n::text(tip.key())),
+        Some(key) => format!("{line} {}", i18n::text(key)),
         None => line,
     }
+}
+
+fn says_for(wish: &Wish, fit: Fit, needs: u64, room: u64) -> String {
+    says_key(fit, needs, room, best_tip(wish).map(|tip| tip_key_for(wish, room, tip)))
 }
 
 /// MiB of the card's memory the game may have: as Windows says now (live or at start), else about what it leaves of all.
@@ -383,7 +425,7 @@ fn room() -> u64 {
 fn counts(s: &State, item: Item) -> bool {
     match item {
         Item::Console => true,
-        Item::Start(i) => matches!(STARTS[i].key, picture::PRESET | "ray_tracing" | "ray_reconstruction" | "aspect_ratio" | "supersampling" | "hdr"),
+        Item::Start(i) => matches!(STARTS[i].key, picture::PRESET | "ray_tracing" | "ray_reconstruction" | "aspect_ratio" | "supersampling" | "hdr" | "crisp_shadows"),
         Item::Opt(o) => matches!(s.opts[o].def.key, "resolution" | "upscaler" | "upscaler_mode" | "scaling_mode" | "frame_generation" | "sharper_textures" | "texture_detail")
             || is_distance(s.opts[o].def.key),
         _ => false,
@@ -399,16 +441,28 @@ pub(super) fn for_row(s: &State, item: Item, choosing: Option<usize>) -> Option<
     let wish = Preview::of(s, item, choosing).wish(s);
     let needs = wish.needs();
     let room = room();
-    for_choice(now, needs, room).map(|fit| says(fit, needs, room, best_tip(&wish)))
+    for_choice(now, needs, room).map(|fit| says_for(&wish, fit, needs, room))
 }
 
-/// Start-time notice when the active settings exceed the card's budget: one plain line with the single best change.
+/// Start-time notice when the active settings exceed the card's budget (or sit near full at ~5M+ pixels Native/DLAA with rays on <= 12 GB):
+/// one plain line with the single best change.
+fn notice_fit(wish: &Wish, room: u64) -> Option<Fit> {
+    let now = wish.needs();
+    if is_over(now, room) {
+        Some(Fit::Over)
+    } else if heavy_native_rays(wish, room) {
+        fit(now, room)
+    } else {
+        None
+    }
+}
+
 pub(super) fn start_notice(s: &State) -> Option<(String, String)> {
     let wish = Preview::default().wish(s);
     FG_TIP.store(best_fg_tip(&wish).map_or(0, Tip::code), Relaxed);
     let now = wish.needs();
     let room = room();
-    is_over(now, room).then(|| (i18n::text("advice.memory.head").to_owned(), says(Fit::Over, now, room, best_tip(&wish))))
+    notice_fit(&wish, room).map(|fit| (i18n::text("advice.memory.head").to_owned(), says_for(&wish, fit, now, room)))
 }
 
 /// For the marks beside the rows: all that is chosen together does not fit.
@@ -425,6 +479,7 @@ pub(super) fn helps(s: &State, item: Item) -> bool {
             "ray_reconstruction" => now.row(s, "ray_reconstruction") == "1" && now.row(s, "ray_tracing") != "off" && crate::render::card_traces() && crate::render::dlss::there() && crate::render::rr::there().is_ok(),
             "supersampling" => now.row(s, "supersampling") != "0",
             "hdr" => now.row(s, "hdr") == "1",
+            "crisp_shadows" => now.row(s, "crisp_shadows") == "1",
             _ => false,
         },
         Item::Opt(o) => match s.opts[o].def.key {
@@ -442,8 +497,8 @@ mod tests {
     use super::*;
 
     fn runs() -> [Wish; 4] {
-        let small = Wish { out: (1920, 1080), part: 0.5813, series_s: true, rays: true, reconstruction: false, generated: 0, sharper: false, coarser: 0, farther: 0.0, hdr: false, upscaled: true };
-        let large = Wish { out: (3840, 2160), part: 2.0 / 3.0, series_s: false, rays: true, reconstruction: true, generated: 1, sharper: true, coarser: 0, farther: 1.0, hdr: false, upscaled: true };
+        let small = Wish { out: (1920, 1080), part: 0.5813, series_s: true, rays: true, reconstruction: false, generated: 0, sharper: false, coarser: 0, farther: 0.0, hdr: false, upscaled: true, crisp_shadows_mb: 0 };
+        let large = Wish { out: (3840, 2160), part: 2.0 / 3.0, series_s: false, rays: true, reconstruction: true, generated: 1, sharper: true, coarser: 0, farther: 1.0, hdr: false, upscaled: true, crisp_shadows_mb: 0 };
         [small.clone(), Wish { generated: 1, ..small }, large.clone(), Wish { part: 1.0, ..large }]
     }
 
@@ -490,6 +545,7 @@ mod tests {
         }
         assert!(Wish { generated: 3, ..of.clone() }.needs() > of.needs());
         assert!(Wish { hdr: true, ..of.clone() }.needs() > of.needs());
+        assert_eq!(Wish { crisp_shadows_mb: 160, ..of.clone() }.needs(), of.needs() + 160);
         // 4K HDR 6x needs well over 1 GiB more than 4K SDR 6x, and 4K SDR 6x scales with output pixels (~506 MiB over 2x).
         let sdr_6x = Wish { generated: 5, ..of.clone() }.needs();
         let hdr_6x = Wish { generated: 5, hdr: true, ..of.clone() }.needs();
@@ -520,7 +576,7 @@ mod tests {
 
     #[test]
     fn it_reckons_nat70_and_ultrawide_overflow_logs() {
-        let base = Wish { out: (2560, 1440), part: 2.0 / 3.0, series_s: false, rays: true, reconstruction: false, generated: 0, sharper: false, coarser: 0, farther: 0.0, hdr: false, upscaled: true };
+        let base = Wish { out: (2560, 1440), part: 2.0 / 3.0, series_s: false, rays: true, reconstruction: false, generated: 0, sharper: false, coarser: 0, farther: 0.0, hdr: false, upscaled: true, crisp_shadows_mb: 0 };
         let sq = Wish { series_s: true, ..base.clone() };
         let xp = Wish { part: 0.5, ..base.clone() };
         let xq_nort = Wish { rays: false, ..base.clone() };
@@ -552,7 +608,7 @@ mod tests {
     /// to 7,750 with them, when Windows moved 250 to 600 MiB out.
     #[test]
     fn generated_pictures_do_not_fit_an_8_gb_card_at_1440p_with_rays() {
-        let of = Wish { out: (2560, 1440), part: 0.5813, series_s: true, rays: true, reconstruction: true, generated: 0, sharper: true, coarser: 0, farther: 0.0, hdr: false, upscaled: true };
+        let of = Wish { out: (2560, 1440), part: 0.5813, series_s: true, rays: true, reconstruction: true, generated: 0, sharper: true, coarser: 0, farther: 0.0, hdr: false, upscaled: true, crisp_shadows_mb: 0 };
         let with = Wish { generated: 1, ..of.clone() };
         assert!((6_637..=7_000).contains(&of.needs()) && (7_200..=7_750).contains(&with.needs()), "{} {}", of.needs(), with.needs());
         assert_eq!([fit(of.needs(), 7_075), fit(with.needs(), 7_075)], [Some(Fit::Close), Some(Fit::Over)]);
@@ -595,6 +651,47 @@ mod tests {
         assert!(i18n::lookup("advice.memory.head").is_some());
         for tip in [Tip::Quality, Tip::Resolution, Tip::Rays, Tip::Textures, Tip::FrameGen, Tip::Console] {
             assert!(i18n::lookup(tip.key()).is_some(), "{tip:?}");
+        }
+        assert!(i18n::lookup("look.fits.tip.native_rays").is_some());
+    }
+
+    #[test]
+    fn native_dlaa_with_rays_at_five_million_pixels_warns_on_12gb_cards() {
+        i18n::initialize(Some("en"));
+        let uw_dlaa = Wish {
+            out: (3440, 1440),
+            part: 1.0,
+            series_s: false,
+            rays: true,
+            reconstruction: false,
+            generated: 0,
+            sharper: false,
+            coarser: 0,
+            farther: 0.0,
+            hdr: false,
+            upscaled: true,
+            crisp_shadows_mb: 0,
+        };
+        // RTX 5070 12 GB (10,996 MiB Over, 11,300 MiB Close): both fire start_notice and name DLSS/FSR4 Quality/Balanced and Ray tracing.
+        for (room, expected) in [(10_996, Fit::Over), (11_300, Fit::Close)] {
+            assert!(heavy_native_rays(&uw_dlaa, room), "room={room}");
+            assert_eq!(notice_fit(&uw_dlaa, room), Some(expected), "room={room}");
+            let line = says_for(&uw_dlaa, expected, uw_dlaa.needs(), room);
+            assert!(line.contains("Quality or Balanced") && line.contains("Ray tracing"), "{line}");
+        }
+        // Native scale 1.0 without external upscaler still gives the Native/DLAA + rays guidance.
+        let uw_no_upscaler = Wish { upscaled: false, ..uw_dlaa.clone() };
+        assert_eq!(tip_key_for(&uw_no_upscaler, 10_996, Tip::Resolution), "look.fits.tip.native_rays");
+        // Does not fire when already using Quality, without rays, below 4.5M drawn pixels, or on 16 GB+ cards.
+        let cases = [
+            (Wish { part: 2.0 / 3.0, ..uw_dlaa.clone() }, 10_996, "quality"),
+            (Wish { rays: false, ..uw_dlaa.clone() }, 10_996, "no rays"),
+            (Wish { out: (2560, 1440), ..uw_dlaa.clone() }, 10_996, "1440p native (3.69M px)"),
+            (uw_dlaa.clone(), 14_992, "16 GB card"),
+            (uw_dlaa, 0, "unknown budget"),
+        ];
+        for (wish, room, label) in cases {
+            assert!(!heavy_native_rays(&wish, room), "{label}");
         }
     }
 }

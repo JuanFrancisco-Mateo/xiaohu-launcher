@@ -58,6 +58,7 @@ impl Bench {
             wasted_over: Mutex::default(),
             any_wasted: AtomicBool::new(false),
             any_held: AtomicBool::new(false),
+            any_buffered: AtomicBool::new(false),
             refuses: AtomicU32::new(0),
         });
         let places = own_buffer(&gpu.device, 1024).unwrap();
@@ -699,5 +700,68 @@ fn a_thread_follows_the_queues() {
         assert_eq!(word.load(Relaxed), n, "a batch is through before a word it wrote is in memory");
     }
     println!("{:.0} us for a batch there and back", began.elapsed().as_micros() as f64 / 200.0);
+    b.quiet();
+}
+
+#[test]
+fn submit_batch_coalesces_back_to_back_runs_with_identical_results() {
+    let Some(b) = Bench::new() else { return };
+    let done: Arc<Word> = Arc::default();
+
+    // Baseline (OFF): three separate sent() calls -> three ExecuteCommandLists calls.
+    crate::engine::parts::TEST_SUBMIT_BATCH.set(Some(false));
+    b.put(&[42, 0, 0, 0]);
+    let calls_before = b.s.counts.calls[0].load(Relaxed);
+    b.s.go(0, vec![b.copy(false, 0, 1)]);
+    b.s.sent(0);
+    b.s.go(0, vec![b.copy(false, 1, 2)]);
+    b.s.sent(0);
+    b.s.go(0, vec![b.copy(false, 2, 3)]);
+    b.s.sent(0);
+    b.s.signal(0, &done, 1);
+    b.until("baseline batch", || done.now() == 1);
+    assert_eq!(b.s.counts.calls[0].load(Relaxed) - calls_before, 3);
+    let baseline = b.has(4);
+    assert_eq!(baseline, [42, 42, 42, 42]);
+
+    // With SUBMIT_BATCH ON: three separate sent() calls coalesce into one ExecuteCommandLists at signal().
+    crate::engine::parts::TEST_SUBMIT_BATCH.set(Some(true));
+    b.put(&[42, 0, 0, 0]);
+    let calls_before = b.s.counts.calls[0].load(Relaxed);
+    b.s.go(0, vec![b.copy(false, 0, 1)]);
+    b.s.sent(0);
+    b.s.go(0, vec![b.copy(false, 1, 2)]);
+    b.s.sent(0);
+    b.s.go(0, vec![b.copy(false, 2, 3)]);
+    b.s.sent(0);
+    assert_eq!(b.s.counts.calls[0].load(Relaxed), calls_before, "buffered until sync boundary");
+    b.s.signal(0, &done, 2);
+    assert_eq!(b.s.counts.calls[0].load(Relaxed) - calls_before, 1, "all three flushed in one ExecuteCommandLists");
+    b.until("batched result", || done.now() == 2);
+    assert_eq!(b.has(4), baseline, "bit-for-bit identical GPU result");
+
+    // flush_all() (Present / still()) flushes buffered lists even without a signal.
+    b.put(&[99, 0, 0, 0]);
+    let calls_before = b.s.counts.calls[0].load(Relaxed);
+    b.s.go(0, vec![b.copy(false, 0, 1)]);
+    b.s.sent(0);
+    assert_eq!(b.s.counts.calls[0].load(Relaxed), calls_before);
+    b.s.flush_all();
+    assert_eq!(b.s.counts.calls[0].load(Relaxed) - calls_before, 1);
+    b.s.signal(0, &done, 3);
+    b.until("flushed batch", || done.now() == 3);
+    assert_eq!(b.has(2), [99, 99]);
+
+    // Exceeding BATCH_MAX flushes automatically inside sent().
+    let calls_before = b.s.counts.calls[0].load(Relaxed);
+    for _ in 0..BATCH_MAX {
+        b.s.go(0, vec![b.copy(false, 0, 1)]);
+        b.s.sent(0);
+    }
+    assert_eq!(b.s.counts.calls[0].load(Relaxed) - calls_before, 1, "flushed at BATCH_MAX");
+    b.s.signal(0, &done, 4);
+    b.until("cap batch", || done.now() == 4);
+
+    crate::engine::parts::TEST_SUBMIT_BATCH.set(None);
     b.quiet();
 }

@@ -326,11 +326,14 @@ impl Drawn {
         self.beside.beside(name_of(of, quad), turn, lately)
     }
 
-    /// Something is drawn with a pipeline. `words`: how the engine described it.
-    pub(crate) fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) {
+    /// Something is drawn with a pipeline. `words`: how the engine described it. Returns `true` if nobody had drawn with it yet.
+    pub(crate) fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) -> bool {
         let name = name_of(of, quad);
         if held(&self.known).insert(name) {
             self.put(Some(name), record(words, u32::from(quad)));
+            true
+        } else {
+            false
         }
     }
 
@@ -768,7 +771,7 @@ pub(super) mod tests {
         let at = folder("half");
         let path = at.join(FILE);
         let (drawn, _) = Drawn::open(&at).expect("a list");
-        let note = |hash: u64| drawn.note(&of(&compute(hash)), false, &compute(hash));
+        let note = |hash: u64| _ = drawn.note(&of(&compute(hash)), false, &compute(hash));
         // (Until the thread has written what was said so far. A failed write is seen by what it leaves: the name is gone.)
         let until = |is: &dyn Fn() -> bool| {
             let began = Instant::now();
@@ -806,7 +809,7 @@ pub(super) mod tests {
         {
             // (The disk is busy: nobody gets at the file. That nobody stands here shows in that this ends at all.)
             let _busy = held(&drawn.file);
-            (1..=50).for_each(|hash| drawn.note(&of(&compute(hash)), false, &compute(hash)));
+            (1..=50).for_each(|hash| _ = drawn.note(&of(&compute(hash)), false, &compute(hash)));
             drawn.lately(&[name_of(&of(&compute(7)), false)]);
             assert_eq!(drawn.len(), 50);
             // The process ends: it does not wait for ever for such a disk.
@@ -850,7 +853,7 @@ pub(super) mod tests {
             let (drawn, all) = Drawn::open(&at).expect("a list");
             (drawn, all.iter().map(|(p, _)| p.compute.unwrap()).collect::<Vec<_>>())
         };
-        let note = |d: &Drawn, all: &[u64]| all.iter().for_each(|&h| d.note(&of(&compute(h)), false, &compute(h)));
+        let note = |d: &Drawn, all: &[u64]| all.iter().for_each(|&h| _ = d.note(&of(&compute(h)), false, &compute(h)));
         let (drawn, _) = open();
         note(&drawn, &[1, 2, 3, 4, 5]);
         drawn.lately(&[]);

@@ -20,10 +20,12 @@
 //!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines,
 //!   [`broken`]: those its compiler crashes on.
 mod ahead;
+pub(crate) mod alias;
 mod alike;
 mod antilag;
 mod apart;
 mod asked;
+mod astray;
 mod awake;
 mod arch;
 pub mod bindings;
@@ -86,6 +88,7 @@ mod hair;
 mod half_gather;
 pub(crate) mod files;
 pub(crate) mod host_cache;
+mod kin;
 mod files_card;
 mod files_heat;
 mod leave;
@@ -130,8 +133,10 @@ pub mod pictures;
 mod porter;
 mod present;
 pub(crate) mod present_hook;
+pub(crate) mod pressure;
 mod purpose;
 mod reactive_mask;
+mod reflection_depth;
 mod listing;
 mod looks;
 mod room_left;
@@ -179,7 +184,7 @@ pub(crate) mod targets;
 pub(crate) mod textures;
 /// Whether anything of ours asks which pages of the engine's pool lie behind an address ([`crate::system::memory::pool_pages_of`]).
 pub(crate) fn wants_pool_pages() -> bool {
-    textures::by_pages()
+    textures::by_pages() || textures::proactive_dead() || alias::enabled() || textures::census_on()
 }
 /// The number of the frame that is under way.
 pub(crate) fn frame_now() -> u32 {
@@ -389,6 +394,18 @@ pub(crate) fn card_names() -> Vec<String> {
 /// What the game has of the card's memory, and what it may have.
 pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
     card::memory_used()
+}
+
+/// Whether the card is currently short of memory ([`card::short`]).
+pub(crate) fn card_memory_short() -> bool {
+    card::short()
+}
+
+/// How many bytes of the card's budget remain unused right now.
+pub(crate) fn card_memory_headroom() -> Option<u64> {
+    card::memory_used()
+        .filter(|&[_, room]| room != 0)
+        .map(|[used, room]| room.saturating_sub(used))
 }
 
 /// What the game can still put on the card before that is near its limit; below nought: what is over. Textures that only stay for later make room.

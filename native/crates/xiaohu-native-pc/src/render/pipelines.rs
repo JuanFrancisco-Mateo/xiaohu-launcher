@@ -460,7 +460,7 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, heap_views: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name, false);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), slot_index: Default::default(), system: None, heap_views: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name, false);
         made.finish(Err(why), false);
         made
     }
@@ -606,6 +606,28 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Pipelines {
+    /// Non-blocking snapshot of in-flight and queued pipeline compiles, for frames over 100 ms.
+    pub(crate) fn hang_snapshot(&self) -> Option<String> {
+        match self.shared.queues.try_lock() {
+            Ok(q) => {
+                let busy = q.at_now + q.at_left_out + q.at_ahead;
+                let queued = q.now.len() + q.left_out.len() + q.ahead.len();
+                (busy > 0 || queued > 0).then(|| {
+                    format!(
+                        "pipelines making {}/{}/{} (now/left/ahead), queued {}/{}/{}",
+                        q.at_now,
+                        q.at_left_out,
+                        q.at_ahead,
+                        q.now.len(),
+                        q.left_out.len(),
+                        q.ahead.len()
+                    )
+                })
+            }
+            Err(_) => Some("pipelines queue lock held".into()),
+        }
+    }
+
     /// `threads`: how many pipelines are made at a time. (With none they only wait.)
     pub fn new(device: &ID3D12Device, pack: Arc<Pack>, threads: usize) -> Result<Self, String> {
         Self::with(device, pack, threads, None)
@@ -878,6 +900,11 @@ impl Pipelines {
 
     pub(super) fn device(&self) -> &ID3D12Device2 {
         &self.shared.device
+    }
+
+    /// Whether the driver made at least one new pipeline to keep, rather than only reading cached ones.
+    pub(super) fn has_new(&self) -> bool {
+        self.shared.compiled.as_ref().is_some_and(|compiled| compiled.new_ones() > 0)
     }
 
     /// How much of what was to be kept could not be written.

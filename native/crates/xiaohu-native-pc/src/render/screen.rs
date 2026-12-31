@@ -59,6 +59,9 @@ const SHARP_BLACK: &[u8] = include_bytes!("../../shaders/screen_sharp_texel_blac
 /// [`TEXEL`] and [`SHARP`] made with `GRADE=1` ([`grades_picture`]); empty until compiled by `build.ps1`.
 const TEXEL_GRADE: &[u8] = include_bytes!("../../shaders/screen_texel_grade.dxil");
 const SHARP_GRADE: &[u8] = include_bytes!("../../shaders/screen_sharp_texel_grade.dxil");
+/// [`TEXEL`] and [`SHARP`] made with `UI_CRISP=1` ([`ui_crisp`]); empty until compiled by `build.ps1`.
+const TEXEL_CRISP: &[u8] = include_bytes!("../../shaders/screen_texel_crisp.dxil");
+const SHARP_CRISP: &[u8] = include_bytes!("../../shaders/screen_sharp_texel_crisp.dxil");
 
 /// Whether all three programs for that are there: a generated picture and a sharpened one have to look as every other.
 fn has_black() -> bool {
@@ -67,6 +70,28 @@ fn has_black() -> bool {
 
 fn has_grade() -> bool {
     [TEXEL_GRADE, SHARP_GRADE, moved::TEXEL_GRADE].iter().all(|code| !code.is_empty())
+}
+
+fn has_crisp() -> bool {
+    [TEXEL_CRISP, SHARP_CRISP, moved::TEXEL_CRISP].iter().all(|code| !code.is_empty())
+}
+
+/// `XIAOHU_NATIVE_UI_CRISP=1` (off by default): 4-tap area downsampling of the 4K interface plane when downscaled and linear-light HDR UI compositing
+/// that keeps additive hold glows from washing out.
+fn ui_crisp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        const NAME: &str = "XIAOHU_NATIVE_UI_CRISP";
+        if !xiaohu_native_core::switch::on(NAME) {
+            return false;
+        }
+        if !has_crisp() {
+            tracing::warn!("the present: {NAME} does nothing: not all of shaders/screen_*texel_crisp.dxil were compiled");
+            return false;
+        }
+        tracing::info!("the present: 4-tap interface downsampling and linear HDR interface blend active ({NAME})");
+        true
+    })
 }
 
 /// Whether live SDR/HDR picture grading is active ([`super::laid::PICTURE_GRADE`], off by default).
@@ -409,7 +434,7 @@ impl State {
         // (While it is put away, a window has no size: it keeps the one it had.)
         self.inside = window::inside().or(self.inside);
         let meant = canvas::meant_for(size);
-        let canvas = Canvas::of(canvas::on_screen(meant, window::screens_size()), self.inside);
+        let canvas = canvas::choose(size, meant, window::screens_size(), self.inside, canvas::full_picture_swapchain());
         let picture_is = size;
         let size = canvas.size;
         if let Some(chain) = &self.chain {
@@ -492,11 +517,17 @@ impl State {
         // (Streamline makes them at the present, or we do, never both.)
         let through = self.chain.as_ref().is_some_and(|c| c.through);
         crate::panels::brand::picture_lies(canvas.at, canvas.picture);
-        let panes = (self.over)(size);
+        let panes = if crate::mod_api::picture_filmed() { Vec::new() } else { (self.over)(size) };
         let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), size: picture_is, canvas, format, panes: &panes };
         // (Intel's makes and shows them itself, at the present.)
         let each = if intels { self.each() } else { 0 };
-        if !through && !intels && self.generates(&engines, self.shots.wants(frame))? {
+        if !through
+            && !intels
+            && !crate::mod_api::picture_changed()
+            && !crate::mod_api::picture_filmed()
+            && !crate::mod_api::has_present_subscribers()
+            && self.generates(&engines, self.shots.wants(frame))?
+        {
             // (Those are made of the picture: it is to be sharp before.)
             sharpen::last::takes(false);
             self.shown += 1;
@@ -522,9 +553,10 @@ impl State {
             let pixels = u64::from(size[0]) * u64::from(size[1]);
             self.note_like(super::guard::Like { pixels, texel, over: 0, dlss: gathers });
         }
-        let inputs = if gathers || each > 0 { generate::take() } else { None };
+        let wants_mod_depth = crate::mod_api::wants_depth();
+        let inputs = if gathers || each > 0 || wants_mod_depth { generate::take() } else { None };
         // (Apart from it, if there is something apart. Intel's wants it in any case.)
-        let apart = inputs.is_some() && (intels || over.is_some() || !panes.is_empty());
+        let apart = (gathers || each > 0) && inputs.is_some() && (intels || over.is_some() || !panes.is_empty());
         // (A frame is not to be lost for it. Without memory for it nobody is given up: it is tried again later.)
         let plain = apart.then(|| self.plain(size, shown).map_err(|why| match () {
             () if generate::no_memory(&why) => {}
@@ -532,7 +564,7 @@ impl State {
             () => streamline::retire(why),
         }).ok()).flatten();
         // (Made of a picture with the interface in it they would be smeared.)
-        let inputs = inputs.filter(|_| !apart || plain.is_some());
+        let inputs = inputs.filter(|_| !apart || plain.is_some() || wants_mod_depth);
         let chain = self.chain.as_ref().ok_or("there is no window")?;
         // (By the window's own queue, if there is one: behind what the engine drew until now, and before what it draws next, maybe into the same pictures.)
         if let Some(front) = &self.front {
@@ -600,9 +632,10 @@ impl State {
                 && matches!(format_of_it, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM);
             // (Without a second picture the interface may be in this one: it is not to be sharpened.)
             self.pass.sharp = sharpen::last::takes(alone && texel_for_pixel && !bright && chain.white <= 0.0 && over.is_some());
+            let show_over = !crate::mod_api::hides_title_ui();
             let laid = Laid {
                 under: under(),
-                over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
+                over: show_over.then_some(over.as_ref()).flatten().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
                 moved: None,
                 white: chain.white,
             };
@@ -636,6 +669,44 @@ impl State {
                 None
             };
             barrier(&list, buffer, now, Use::Shown);
+            let color_space = if chain.white > 0.0 {
+                DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0 as u32
+            } else {
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709.0 as u32
+            };
+            let mod_depth = if wants_mod_depth {
+                inputs.as_ref().map(|inp| {
+                    flight.keeps.push(Box::new(inp.copies.clone()));
+                    let near = inp.said.planes[0].min(inp.said.planes[1]);
+                    let far = inp.said.planes[0].max(inp.said.planes[1]);
+                    crate::mod_api::PresentDepth {
+                        resource: inp.copies.depth.as_raw(),
+                        width: inp.said.render[0],
+                        height: inp.said.render[1],
+                        near,
+                        far,
+                        flags: u32::from(inp.said.inverted),
+                        vertical_fov: inp.said.fov,
+                    }
+                })
+            } else {
+                None
+            };
+            crate::mod_api::on_present(
+                self.device.as_raw(),
+                queue.as_raw(),
+                buffer.as_raw(),
+                list.as_raw(),
+                size[0],
+                size[1],
+                shown.0 as u32,
+                turn as u32,
+                frame,
+                color_space,
+                picture_is[0],
+                picture_is[1],
+                mod_depth,
+            );
             if let Some(intel) = &chain.intel {
                 let of = inputs.as_ref().zip(plain.as_ref());
                 // (Its buffers may be new since the frame began.)
@@ -651,7 +722,16 @@ impl State {
         if let Some((bytes, _)) = &read {
             flight.keeps.push(Box::new(bytes.clone()));
         }
-        air.fly(n, queue)?;
+        match air.fly(n, queue) {
+            Ok(()) => {
+                crate::mod_api::on_submitted(frame, queue.as_raw());
+                crate::mod_api::on_retired(frame, true);
+            }
+            Err(why) => {
+                crate::mod_api::on_retired(frame, false);
+                return Err(why);
+            }
+        }
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = air.n);
         if let Some((bytes, footprint)) = read {
             let white = chain.white;
@@ -1240,6 +1320,22 @@ impl Air {
 // The window's buffers
 // ---------------------------------------------------------------------------
 
+/// Bytes of card memory currently held by the window's swap chain back buffers.
+static SWAP_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bytes of card memory currently held by frame-generation frame sets ([`screen_generated::Pictures`]).
+static FG_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Card memory held by the swap chain (`[0]`) and frame-generation frame sets (`[1]`).
+pub(super) fn bytes_on_card() -> [u64; 2] {
+    [SWAP_BYTES.load(std::sync::atomic::Ordering::Relaxed), FG_BYTES.load(std::sync::atomic::Ordering::Relaxed)]
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        SWAP_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 struct Chain {
     swap: IDXGISwapChain3,
     window: usize,
@@ -1275,9 +1371,10 @@ impl Chain {
         }
         let by_streamline = |rests| streamline::makes_buffers(&factory, rests).map(|by| by.and_then(|(front, queue)| Chain::made(device, &factory, (&front, &queue, streamline::BUFFERS), window, size, format)));
         match by_streamline(false) {
-            Some(Ok(chain)) => {
+            Some(Ok(mut chain)) => {
                 streamline::buffers_made();
-                return Ok(Chain { through: true, ..chain });
+                chain.through = true;
+                return Ok(chain);
             }
             Some(Err(why)) => streamline::retire(why),
             None => {}
@@ -1313,8 +1410,9 @@ impl Chain {
     fn by_intel(device: &ID3D12Device, factory: &IDXGIFactory5, (own, queue): (&IDXGIFactory2, &ID3D12CommandQueue), window: usize, size: [u32; 2], format: DXGI_FORMAT) -> Result<Chain, String> {
         let tears = can_tear(factory);
         let (swap, intel) = xess::Proxy::new(device, own, queue, HWND(window as *mut _), &described(size, format, BUFFERS, tears))?;
-        let chain = Chain::with(device, factory, swap, window, (size, format, BUFFERS, tears), None)?;
-        Ok(Chain { intel: Some(intel), ..chain })
+        let mut chain = Chain::with(device, factory, swap, window, (size, format, BUFFERS, tears), None)?;
+        chain.intel = Some(intel);
+        Ok(chain)
     }
 
     /// Buffers that Windows' desktop lays on a window which has others.
@@ -1380,6 +1478,15 @@ impl Chain {
             }
         }
         self.targets = targets;
+        let swap_bytes: u64 = self
+            .targets
+            .iter()
+            .map(|(buffer, _)| {
+                // SAFETY: plain query on a live swap-chain back buffer.
+                unsafe { device.GetResourceAllocationInfo(0, &[buffer.GetDesc()]) }.SizeInBytes
+            })
+            .sum();
+        SWAP_BYTES.store(swap_bytes, std::sync::atomic::Ordering::Relaxed);
         self.white = hdr::dress(&self.swap);
         Ok(())
     }
@@ -1575,6 +1682,8 @@ struct Pass {
     black: bool,
     /// See [`grades_picture`]. (Before the first draw: adds 4 live grading root constants.)
     grade: bool,
+    /// See [`ui_crisp`]. (Before the first draw: 4-tap UI downsample and linear HDR UI blend.)
+    crisp: bool,
 }
 
 /// `numbers` at `b0`, a buffer at `t0`, and the views of the heap; `seen`: by which programs.
@@ -1664,6 +1773,7 @@ impl Pass {
                 ..Default::default()
             };
             let grade = grades_picture();
+            let crisp = !grade && ui_crisp();
             Ok(Pass {
                 signature: signature(device, if grade { 23 } else { 19 }, D3D12_SHADER_VISIBILITY_PIXEL)?,
                 views: device.CreateDescriptorHeap(&heap).map_err(err("views for the present"))?,
@@ -1672,8 +1782,9 @@ impl Pass {
                 wanted: Wanted::now,
                 sharp: 0.0,
                 sharper: Vec::new(),
-                black: !grade && keeps_black(),
+                black: !grade && !crisp && keeps_black(),
                 grade,
+                crisp,
             })
         }
     }
@@ -1682,7 +1793,7 @@ impl Pass {
         if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, pane)) {
             return Ok(p.clone());
         }
-        let texel = if self.grade { TEXEL_GRADE } else if self.black { TEXEL_BLACK } else { TEXEL };
+        let texel = if self.grade { TEXEL_GRADE } else if self.crisp { TEXEL_CRISP } else if self.black { TEXEL_BLACK } else { TEXEL };
         let made = pipeline(device, &self.signature, format, CORNER, if pane { PANE } else { texel }, pane)?;
         self.made.push(((format, pane), made.clone()));
         Ok(made)
@@ -1693,7 +1804,7 @@ impl Pass {
         if let Some((_, p)) = self.sharper.iter().find(|(of, _)| *of == format) {
             return Ok(p.clone());
         }
-        let sharp_ps = if self.grade { SHARP_GRADE } else if self.black { SHARP_BLACK } else { SHARP };
+        let sharp_ps = if self.grade { SHARP_GRADE } else if self.crisp { SHARP_CRISP } else if self.black { SHARP_BLACK } else { SHARP };
         let made = pipeline(device, &self.signature, format, CORNER, sharp_ps, false)?;
         self.sharper.push((format, made.clone()));
         Ok(made)
@@ -1766,8 +1877,8 @@ impl Pass {
                 if self.moved.is_none() {
                     self.moved = Some(MovedPass::new(device, self.grade)?);
                 }
-                let (black, grade) = (self.black, self.grade);
-                self.moved.as_mut().map(|pass| pass.pipelines(device, format, black, grade)).transpose()?
+                let (black, grade, crisp) = (self.black, self.grade, self.crisp);
+                self.moved.as_mut().map(|pass| pass.pipelines(device, format, black, grade, crisp)).transpose()?
             }
         };
         let slot = 2 * (n % IN_THE_AIR as u32);

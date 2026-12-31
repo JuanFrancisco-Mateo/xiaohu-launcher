@@ -1080,7 +1080,7 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
     }
 }
 
-fn classify_driver_seat(veh_type: Option<u32>) -> Seat {
+pub(crate) fn classify_driver_seat(veh_type: Option<u32>) -> Seat {
     match veh_type {
         Some(t) if t <= 31 && (VEH_TYPE_AIRCRAFT_MASK >> t) & 1 != 0 => Seat::AircraftPilot,
         Some(t) if t <= 31 && (VEH_TYPE_BOAT_MASK >> t) & 1 != 0 => Seat::BoatDriver,

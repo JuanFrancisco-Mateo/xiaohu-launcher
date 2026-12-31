@@ -1,0 +1,111 @@
+# Crisp shadows comparison scene: sunny street with trees, parked/street cars, and a person near and far.
+# Grammar: see native/docs/scenes/test-spot.txt.
+# Camera poses are placed along known sunny downtown and avenue streets; check the first run's PNGs and fine-tune
+# heading/pitch if a specific tree or parked car sits just outside frame.
+#
+# Exact switches for before / after filming runs (set XIAOHU_NATIVE_SCENE to this file's path,
+# XIAOHU_NATIVE_SCENE_END=quit, and a separate XIAOHU_NATIVE_SCENE_SHOTS folder per run):
+#
+# 1. Ray tracing OFF (100% CSM shadow maps + 4th cascade):
+#    Before:
+#      set XIAOHU_NATIVE_RAY_TRACING=off
+#      set XIAOHU_NATIVE_CRISP_SHADOWS=0
+#      set XIAOHU_NATIVE_SHARP_SHADOWS=0
+#      set XIAOHU_NATIVE_SHADOW_SHARPNESS=0
+#      set XIAOHU_NATIVE_SUN_SHADOW_LAYERS=0
+#    After:
+#      set XIAOHU_NATIVE_RAY_TRACING=off
+#      set XIAOHU_NATIVE_CRISP_SHADOWS=1
+#
+# 2. Ray tracing ON, rt_directional_shadows = low (CSM near/mid 0..~89 m + distant RT far shadows):
+#    Ensure settings.ini has rt_directional_shadows = low (or unset, console default).
+#    Before:
+#      set XIAOHU_NATIVE_RAY_TRACING=hardware
+#      set XIAOHU_NATIVE_CRISP_SHADOWS=0
+#      set XIAOHU_NATIVE_SHARP_SHADOWS=0
+#      set XIAOHU_NATIVE_SHADOW_SHARPNESS=0
+#    After:
+#      set XIAOHU_NATIVE_RAY_TRACING=hardware
+#      set XIAOHU_NATIVE_CRISP_SHADOWS=1
+#
+# 3. Ray tracing ON, rt_directional_shadows = high (RT rays for opaque near/mid, CSM for alpha/foliage/grass):
+#    Ensure settings.ini has rt_directional_shadows = high.
+#    Before:
+#      set XIAOHU_NATIVE_RAY_TRACING=hardware
+#      set XIAOHU_NATIVE_CRISP_SHADOWS=0
+#      set XIAOHU_NATIVE_SHARP_SHADOWS=0
+#      set XIAOHU_NATIVE_SHADOW_SHARPNESS=0
+#    After (Crisp shadows; keeps CSM at 2048 so VRAM is not wasted while opaque shadows are ray-traced):
+#      set XIAOHU_NATIVE_RAY_TRACING=hardware
+#      set XIAOHU_NATIVE_CRISP_SHADOWS=1
+#    Optional 1-RPP RT sun rays comparison (watch for 8x8 penumbra blocks above 1080p drawn):
+#      set XIAOHU_NATIVE_WHOLE_SUN_RAYS=1
+#
+# 4. Card-memory tier check on a 12/16 GB card (simulates an 8 GB budget cap):
+#      set XIAOHU_NATIVE_CARD_BUDGET_MB=8192
+#      set XIAOHU_NATIVE_CRISP_SHADOWS=1
+#    Check the log's "crisp shadows:" line to confirm maps cap at 2048 with lambda 0.78.
+
+wanted 0
+empty off
+weather am_sunny
+
+# --- Spot 1: Afternoon street (15:30) — player (near person), curbside cars, roadside trees, and pedestrians down the block ---
+go crisp-street -778.90 -192.20 2.50 90
+invincible on
+player show
+clock 15:30
+weather am_sunny
+ready 60
+wait 4
+freeze on
+wait 1
+# Fixed shot A: close-up across the player, near tree foliage shadows, and parked/curbside cars (~4..18 m, cascade 0 & 1).
+camera -773.20 -194.80 3.70 -8 72 50
+wait 1
+shot crisp-near-person-car
+# Fixed shot B: mid-to-far look down the sunny tree-lined street (~15..120 m, cascade 1 -> 2 -> 3 transitions and far people/cars).
+camera -778.90 -192.20 4.40 -5 90 50
+wait 1
+shot crisp-mid-far-street
+freeze off
+
+# --- Spot 2: Wide sunny avenue (15:30) — long tree, building, car and pedestrian shadows ---
+go crisp-avenue -652.87 -182.82 2.39 0
+invincible on
+player show
+clock 15:30
+weather am_sunny
+ready 30
+wait 4
+freeze on
+wait 1
+# Fixed shot C: oblique angle showing near person + parked/street vehicles + far avenue shadows.
+camera -646.50 -187.00 4.10 -7 38 50
+wait 1
+shot crisp-avenue-oblique
+# Fixed shot D: long sightline down the avenue (exposes 40 m vs 160 m 4th-cascade cutoff when RT is off).
+camera -652.87 -182.82 5.20 -4 0 50
+wait 1
+shot crisp-avenue-reach
+freeze off
+
+# --- Spot 3: Open sunny midday road (12:00) — exposes checkerboard CSM grain vs every-pixel CSM ---
+go crisp-open-road 1993.03 -18.69 1.02 135
+invincible on
+player show
+clock 12:00
+weather am_sunny
+ready 30
+wait 4
+freeze on
+wait 1
+# Fixed shot E: tight noon shadows under the player, roadside trees, and passing/parked cars.
+camera 1996.50 -14.80 3.10 -12 135 50
+wait 1
+shot crisp-noon-near
+# Fixed shot F: broader view down the open sunny boulevard.
+camera 1993.03 -18.69 4.50 -8 135 55
+wait 1
+shot crisp-noon-road
+freeze off

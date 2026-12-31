@@ -5,7 +5,7 @@
 #
 # Set XIAOHU_REPORT_DIAGNOSTICS=1 before running this report to include switch overrides,
 # startup topology (XIAOHU_DIAG_TOPOLOGY=1 during play) and hitch timing (XIAOHU_HITCH_EXPLAIN=1 during play).
-# The second engine, "Native (beta)", has logs of its own (data-native\logs): where it is chosen or ran in the last 14 days, up
+# The second engine, "Native", has logs of its own (data-native\logs): where it is chosen or ran in the last 14 days, up
 # to 45 lines of them stand in the report too, on top where it is the chosen engine, or without a choice where its run is the newest
 # one (scripts\launcher-native.ps1, Get-ReportOrder).
 # What it reads: the newest run log (VICTORY_LOG_FILE / XIAOHU_LOG_FILE, else the newest *.log in
@@ -5373,15 +5373,15 @@ function Limit-ReportLines([string[]]$Lines, [int]$Most, [int]$End) {
 function Get-ReportOrder([string]$Noted, $NativeAt, $ClassicAt) {
     $classicRan = $ClassicAt -and (-not $NativeAt -or $ClassicAt -ge $NativeAt)
     if (-not $NativeAt -or -not $ClassicAt) { return @{ First = $(if ($NativeAt) { 'native' } else { 'classic' }); ClassicRan = [bool]$classicRan; Says = '' } }
-    $names = @{ native = 'Native (beta)'; classic = 'Classic' }
+    $names = @{ native = 'Native'; classic = 'Classic' }
     $ran = if ($classicRan) { 'classic' } else { 'native' }
     $first = if ($Noted -in 'native', 'classic') { $Noted } else { $ran }
     $at = { param($t) ([datetime]$t).ToString('yyyy-MM-dd HH:mm', $inv) }
-    $both = if ($classicRan) { "Classic, $(& $at $ClassicAt) (Native (beta): $(& $at $NativeAt))" } else { "Native (beta), $(& $at $NativeAt) (Classic: $(& $at $ClassicAt))" }
+    $both = if ($classicRan) { "Classic, $(& $at $ClassicAt) (Native: $(& $at $NativeAt))" } else { "Native, $(& $at $NativeAt) (Classic: $(& $at $ClassicAt))" }
     $why = if ($Noted -eq $first) { 'the engine that is chosen' } else { 'what ran last' }
     return @{ First = $first; ClassicRan = [bool]$classicRan; Says = "Last run:  $both. First below: $($names[$first]), $why." }
 }
-$ClassicPreparesLine = 'Preparing: preparing textures or the world does not help Classic. Only Native (beta) reads them. (Prepare shaders is something else: Classic uses that.)'
+$ClassicPreparesLine = 'Preparing: preparing textures or the world does not help Classic. Only Native reads them. (Prepare shaders is something else: Classic uses that.)'
 
 function Invoke-Report {
     $games = @($GameDir, $env:VICTORY_GAME_DIR)

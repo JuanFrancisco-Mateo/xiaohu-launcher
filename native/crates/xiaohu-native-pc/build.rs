@@ -210,6 +210,68 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn find_msvc_tool(name: &str) -> Option<std::path::PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for root in [r"C:\Program Files\Microsoft Visual Studio", r"C:\Program Files (x86)\Microsoft Visual Studio"] {
+        let root_path = Path::new(root);
+        let Ok(years) = std::fs::read_dir(root_path) else { continue };
+        let mut candidates = Vec::new();
+        for year in years.flatten() {
+            let Ok(editions) = std::fs::read_dir(year.path()) else { continue };
+            for edition in editions.flatten() {
+                let msvc = edition.path().join("VC").join("Tools").join("MSVC");
+                let Ok(versions) = std::fs::read_dir(msvc) else { continue };
+                for ver in versions.flatten() {
+                    let tool = ver.path().join("bin").join("Hostx64").join("x64").join(name);
+                    if tool.is_file() {
+                        candidates.push(tool);
+                    }
+                }
+            }
+        }
+        candidates.sort();
+        if let Some(best) = candidates.pop() {
+            return Some(best);
+        }
+    }
+    None
+}
+
+fn build_mod_api_seh(out: &Path) {
+    let src = Path::new("src/mod_api_seh.c");
+    println!("cargo:rerun-if-changed={}", src.display());
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let cl = find_msvc_tool("cl.exe").expect("cl.exe not found to compile src/mod_api_seh.c");
+    let lib_exe = cl.parent().map(|d| d.join("lib.exe")).filter(|p| p.is_file()).or_else(|| find_msvc_tool("lib.exe")).expect("lib.exe not found");
+    let obj = out.join("mod_api_seh.obj");
+    let lib = out.join("mod_api_seh.lib");
+    let st = std::process::Command::new(&cl)
+        .args(["/c", "/nologo", "/O2", "/Zl"])
+        .arg(format!("/Fo:{}", obj.display()))
+        .arg(src)
+        .status()
+        .expect("failed to run cl.exe");
+    assert!(st.success(), "cl.exe failed compiling src/mod_api_seh.c");
+    let st = std::process::Command::new(&lib_exe)
+        .arg("/nologo")
+        .arg(format!("/OUT:{}", lib.display()))
+        .arg(&obj)
+        .status()
+        .expect("failed to run lib.exe");
+    assert!(st.success(), "lib.exe failed archiving mod_api_seh.lib");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=mod_api_seh");
+}
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(xiaohu_native_profile_train)");
     println!("cargo:rerun-if-env-changed=XIAOHU_NATIVE_PROFILE_TRAIN");
@@ -219,6 +281,8 @@ fn main() {
         println!("cargo:rustc-cfg=xiaohu_native_profile_train");
     }
     println!("cargo:rerun-if-changed=build.rs");
+    let out_dir = std::env::var_os("OUT_DIR").unwrap();
+    build_mod_api_seh(Path::new(&out_dir));
     build_pictures::write();
     let dir = Path::new("../../locales");
     println!("cargo:rerun-if-changed={}", dir.display());

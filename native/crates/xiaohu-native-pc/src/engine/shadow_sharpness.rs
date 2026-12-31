@@ -81,10 +81,23 @@ unsafe fn place(base: usize) -> Result<usize, String> {
     Ok(number)
 }
 
+/// Resolves the requested sharpness from an explicit env value, the part switch, or Crisp shadows.
+/// An explicit env value (including `0` or `off`) always wins over Crisp shadows.
+fn requested(env: Option<&str>, part_wanted: bool, crisp: bool) -> f32 {
+    match env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => asks(text).unwrap_or(if part_wanted { USUAL } else { 0.0 }),
+        None => if part_wanted || crisp { USUAL } else { 0.0 },
+    }
+}
+
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) {
-    let sharper = std::env::var(SWITCH).ok().and_then(|text| asks(&text)).unwrap_or_else(|| if SHADOW_SHARPNESS.wanted() { USUAL } else { 0.0 });
+    let sharper = requested(
+        std::env::var(SWITCH).ok().as_deref(),
+        SHADOW_SHARPNESS.wanted(),
+        super::crisp_shadows::wants_shadow_sharpness(),
+    );
     if sharper == 0.0 {
         return;
     }
@@ -129,6 +142,16 @@ mod tests {
             assert_eq!((site + 8).wrapping_add_signed(i32::from_le_bytes(code[4..].try_into().unwrap()) as isize), SUN_AT);
         }
         assert_eq!(reads(0x1000, 0x1_0000_0000), None);
+    }
+
+    #[test]
+    fn crisp_shadows_enables_usual_sharpness_unless_overridden() {
+        assert_eq!(requested(None, false, false), 0.0);
+        assert_eq!(requested(None, false, true), USUAL);
+        assert_eq!(requested(Some("0"), false, true), 0.0);
+        assert_eq!(requested(Some("off"), false, true), 0.0);
+        assert_eq!(requested(Some("100%"), false, true), MOST);
+        assert_eq!(requested(Some("20"), false, false), 20.0);
     }
 
     /// (No test of this program has the title's image, so nothing is in place here.)

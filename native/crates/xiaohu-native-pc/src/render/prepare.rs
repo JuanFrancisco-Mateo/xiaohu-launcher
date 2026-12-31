@@ -96,6 +96,26 @@ const LOST: u64 = 64;
 /// How a process that compiles ends when nothing is wrong and another one is to go on behind it, with AMD's compiler alone ([`Proof`]). (The two that start such
 /// processes know it. To whoever does not it is a crash, after which another one goes on as well.)
 const ONCE_MORE: u32 = 0x8000_0b5e;
+/// When the driver refuses this many pipelines for want of memory without creating a single new one,
+/// and Windows still has >= 4 GiB available, stop preparing cleanly (`XIAOHU_NATIVE_PREPARE_STOP_REFUSED=1`, off by default).
+const REFUSED_ALL: u32 = 128;
+/// Exit code (`E_OUTOFMEMORY`) returned when the driver refuses every new pipeline; not treated as a crash to retry.
+const REFUSES: u32 = 0x8007_000e;
+const STOP_REFUSED_SWITCH: &str = "XIAOHU_NATIVE_PREPARE_STOP_REFUSED";
+const REFUSED_MSG: &str = "the driver refuses every new pipeline for want of memory, and Windows has enough of it: a clean installation of the driver and an empty shader cache have helped";
+
+fn stop_refused_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on(STOP_REFUSED_SWITCH))
+}
+
+fn refused_for_memory(why: &str) -> bool {
+    why.contains("0x8007000E")
+}
+
+fn refuses_all(refused: u32, has_new: bool, there: impl FnOnce() -> bool) -> bool {
+    refused >= REFUSED_ALL && !has_new && there()
+}
 /// One that the driver should only have to give back, and that took it this long, was compiled.
 const COMPILED: Duration = Duration::from_millis(40);
 
@@ -608,7 +628,7 @@ impl Runs {
 /// a console that was closed and a session that ends have these three. (`amds`: with AMD's compiler what Windows calls a warning, 0x8..., counts too, and
 /// the 3 a library ends the process with that gives up.)
 fn crashed(ended: ExitStatus, amds: bool) -> bool {
-    const FROM_OUTSIDE: [u32; 3] = [0xc000_013a, 0xc000_0142, 0xc000_026b];
+    const FROM_OUTSIDE: [u32; 4] = [0xc000_013a, 0xc000_0142, 0xc000_026b, REFUSES];
     let is = |code: u32| code >> 30 == 3 || amds && (code >> 30 == 2 || code == 3);
     ended.code().is_some_and(|code| is(code as u32) && !FROM_OUTSIDE.contains(&(code as u32)))
 }
@@ -705,6 +725,7 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     }
     match (sheet.whole.load(Acquire) != 0, ended.success() || stopped.is_some()) {
         (whole, true) => Ok((whole, names)),
+        (_, false) if ended.code() == Some(REFUSES as i32) => Err(REFUSED_MSG.to_owned()),
         (_, false) => Err(format!("the process that compiles ended with {ended}")),
     }
 }
@@ -788,7 +809,7 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     let threads = if std::env::var(COMPILES).is_ok_and(|n| n.trim() == "1") { filling::threads(threads) } else { threads };
     tracing::info!("PC renderer: {threads} threads compile; {}", filling::line());
     let (compiled, _, mut drawn) = kept(device, graphics, folder(places).as_deref());
-    let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
+    let compiled = compiled.filter(compiled::Compiled::keeps).ok_or("PC renderer: pipelines cannot be kept")?;
     let finished = finished(device, folder(places).as_deref());
     // (The driver was woken for that.)
     let proof = Proof::of(folder(places).as_deref(), game.is_some());
@@ -1047,8 +1068,18 @@ fn all(
         )
     };
     let (mut last, mut at) = (Instant::now(), 0);
+    let stop_refused = stop_refused_on() && only_compiles().is_some();
+    let refused_oom = AtomicU32::new(0);
     let mut looks = |made: usize| {
         at = made;
+        if stop_refused && refuses_all(refused_oom.load(Relaxed), pipelines.has_new(), || filling::Memory::now().is_some_and(|now| now.is_there())) {
+            tracing::warn!(
+                "PC renderer: the driver has refused {} pipelines for want of memory and made none, and Windows has enough of it: this process ends ({STOP_REFUSED_SWITCH}=1). {REFUSED_MSG}: {}",
+                refused_oom.load(Relaxed),
+                said(made)
+            );
+            gone(REFUSES);
+        }
         if last.elapsed() >= SAID {
             last = Instant::now();
             tracing::info!("PC renderer: compiling before play: {}", said(made));
@@ -1092,8 +1123,18 @@ fn all(
         // (Of one that is made alone that counts too when there is some again by now.)
         let is_later = kept.as_ref().is_err_and(|why| filling::is_short() || suspect.is_some() && filling::is_fair() && for_want_of_memory(why));
         match kept {
-            Err(_) if is_later => drop(later.fetch_add(1, Relaxed)),
-            Err(why) => lock(&failed).push(why),
+            Err(why) if is_later => {
+                if refused_for_memory(&why) {
+                    refused_oom.fetch_add(1, Relaxed);
+                }
+                later.fetch_add(1, Relaxed);
+            }
+            Err(why) => {
+                if refused_for_memory(&why) {
+                    refused_oom.fetch_add(1, Relaxed);
+                }
+                lock(&failed).push(why);
+            }
             Ok(_) => {}
         }
         took.fetch_add(began.elapsed().as_millis() as u32, Relaxed);

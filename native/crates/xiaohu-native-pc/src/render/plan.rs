@@ -127,6 +127,63 @@ pub struct Samplers {
     pub param: u32,
 }
 
+/// Compact O(1) lookup index over a slice of `(slot, entry)` pairs sorted by `slot`.
+///
+/// Most root signatures only use slot numbers below 63, so a `u64` bitmask + `count_ones()`
+/// indexes directly into `spans` with zero allocations for empty slices. Any slot >= 63 sets
+/// bit 63 and falls back to `partition_point`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotIndex {
+    mask: u64,
+    spans: Box<[(u32, u32)]>,
+}
+
+impl SlotIndex {
+    pub fn new(entries: &[(u8, u32)]) -> Self {
+        if entries.is_empty() {
+            return Self::default();
+        }
+        debug_assert!(entries.windows(2).all(|w| w[0].0 <= w[1].0), "entries must be sorted by slot");
+        let mut mask = 0u64;
+        let mut spans = Vec::new();
+        let mut i = 0usize;
+        while i < entries.len() {
+            let slot = entries[i].0;
+            let start = i;
+            i += 1;
+            while i < entries.len() && entries[i].0 == slot {
+                i += 1;
+            }
+            if slot < 63 {
+                mask |= 1u64 << slot;
+                spans.push((start as u32, i as u32));
+            } else {
+                mask |= 1u64 << 63;
+            }
+        }
+        Self { mask, spans: spans.into_boxed_slice() }
+    }
+
+    #[inline]
+    pub fn range<'a>(&self, entries: &'a [(u8, u32)], slot: u8) -> &'a [(u8, u32)] {
+        if slot < 63 {
+            let bit = 1u64 << slot;
+            if self.mask & bit == 0 {
+                return &[];
+            }
+            let idx = (self.mask & (bit - 1)).count_ones() as usize;
+            let (from, to) = self.spans[idx];
+            &entries[from as usize..to as usize]
+        } else if self.mask & (1u64 << 63) == 0 {
+            &[]
+        } else {
+            let from = entries.partition_point(|&(s, _)| s < slot);
+            let len = entries[from..].partition_point(|&(s, _)| s == slot);
+            &entries[from..from + len]
+        }
+    }
+}
+
 /// One program's part of the plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagePlan {
@@ -148,12 +205,17 @@ pub struct StagePlan {
     pub halves: Vec<(u8, u32)>,
     /// For each slot in `halves`, its range `(slot, first, end)` there.
     pub half_ranges: Vec<(u8, u32, u32)>,
+    /// Direct O(1) index over `halves` ([`crate::engine::parts::SLOT_INDEX`]).
+    pub halves_index: SlotIndex,
 }
 
 impl StagePlan {
     /// The entries of `halves` for the table at the title's `slot`.
     #[inline]
     pub fn halves_of(&self, slot: u8) -> &[(u8, u32)] {
+        if crate::engine::parts::SLOT_INDEX.on() {
+            return self.halves_index.range(&self.halves, slot);
+        }
         let (from, to) = range(&self.half_ranges, slot);
         &self.halves[from..to]
     }
@@ -168,6 +230,8 @@ pub struct Plan {
     pub slot_entries: Vec<(u8, u32)>,
     /// For each slot in `slot_entries`, its range `(slot, first, end)` there.
     pub slot_ranges: Vec<(u8, u32, u32)>,
+    /// Direct O(1) index over `slot_entries` ([`crate::engine::parts::SLOT_INDEX`]).
+    pub slot_index: SlotIndex,
     /// The parameter of the table of [`SYSTEM_VIEWS`], when a program reads one of them.
     pub system: Option<u32>,
     /// The parameter of the table over the whole view heap, from its first place on, when a program takes views out of that.
@@ -181,6 +245,9 @@ impl Plan {
     /// The entries of `slot_entries` for the table at the title's `slot`.
     #[inline]
     pub fn entries_of(&self, slot: u8) -> &[(u8, u32)] {
+        if crate::engine::parts::SLOT_INDEX.on() {
+            return self.slot_index.range(&self.slot_entries, slot);
+        }
         let (from, to) = range(&self.slot_ranges, slot);
         &self.slot_entries[from..to]
     }
@@ -221,10 +288,34 @@ mod tests {
     #[test]
     fn a_slots_entries_are_found_by_its_range() {
         let entries = [(1, 9), (2, 1), (2, 4)];
-        let plan = Plan { slot_entries: entries.to_vec(), slot_ranges: ranges(&entries), system: None, heap_views: None, stages: Vec::new(), dwords: 0 };
+        let plan = Plan {
+            slot_entries: entries.to_vec(),
+            slot_ranges: ranges(&entries),
+            slot_index: SlotIndex::new(&entries),
+            system: None,
+            heap_views: None,
+            stages: Vec::new(),
+            dwords: 0,
+        };
         assert!(plan.entries_of(0).is_empty());
         assert_eq!(plan.entries_of(1), &[(1, 9)][..]);
         assert_eq!(plan.entries_of(2), &[(2, 1), (2, 4)][..]);
         assert!(plan.entries_of(3).is_empty());
+    }
+
+    #[test]
+    fn slot_index_matches_binary_search_across_all_slots() {
+        let empty = SlotIndex::new(&[]);
+        assert!(empty.spans.is_empty());
+        for s in 0..=255u8 {
+            assert!(empty.range(&[], s).is_empty());
+        }
+        let entries = [(0, 1), (1, 9), (2, 1), (2, 4), (62, 7), (63, 10), (63, 11), (128, 3), (255, 8)];
+        let index = SlotIndex::new(&entries);
+        let rs = ranges(&entries);
+        for s in 0..=255u8 {
+            let (from, to) = range(&rs, s);
+            assert_eq!(index.range(&entries, s), &entries[from..to], "slot {s}");
+        }
     }
 }

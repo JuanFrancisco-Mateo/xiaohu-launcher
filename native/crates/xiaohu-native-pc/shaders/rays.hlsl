@@ -33,7 +33,7 @@
 // an instance of a structure nobody built has none: it is left out, where with the address the card may never come back. For a Radeon it has no
 // mask either, so no ray asks for it, and a place in the world that can be turned round: the title leaves some all nought, whose way back is
 // infinite. And of the flags only the four D3D12 has: the title's can hold more.
-#define ROOT "RootConstants(num32BitConstants = 24, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define ROOT "RootConstants(num32BitConstants = 26, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 
 ByteAddressBuffer from : register(t0);
 ByteAddressBuffer others : register(t1);
@@ -115,9 +115,14 @@ cbuffer Keeping : register(b0) {
     uint format, stride, corners_at, corners_all;
     // Their numbers: bytes each (0: they count themselves), where they begin in `others`. Where in the pool all this goes. Triangles in all.
     uint number_bytes, numbers_at, place, all_triangles;
+    // Where what may be read ends in `from` and `others` (bytes).
+    uint corners_end, numbers_end;
 };
 
-uint bits_at(uint a, uint n) { return (from.Load(a & ~3u) >> (8 * (a & 3))) & ((1u << n) - 1); }
+uint corner_word(uint a) { return a < corners_end && corners_end - a >= 4 ? from.Load(a) : 0; }
+uint3 corner_word3(uint a) { return a < corners_end && corners_end - a >= 12 ? from.Load3(a) : 0; }
+uint number_word(uint a) { return a < numbers_end && numbers_end - a >= 4 ? others.Load(a) : 0; }
+uint bits_at(uint a, uint n) { return (corner_word(a & ~3u) >> (8 * (a & 3))) & ((1u << n) - 1); }
 float3 three(uint a, uint n) { return float3(bits_at(a, n), bits_at(a + n / 8, n), bits_at(a + n / 4, n)); }
 float3 of_one(float3 v, uint n) { return v / float((1u << n) - 1); }
 float3 of_both(float3 v, uint n) {
@@ -128,16 +133,17 @@ static const float3 FLAT = float3(1, 1, 0);
 
 // As the API reads a corner of its formats: a missing third number is none.
 float3 corner(uint n) {
+    if (corners_all == 0) return 0;
     uint a = corners_at + stride * min(n, corners_all - 1);
     switch (format) {
-        case 6: return asfloat(from.Load3(a));
+        case 6: return asfloat(corner_word3(a));
         case 10: return f16tof32(uint3(three(a, 16)));
         case 11: return of_one(three(a, 16), 16);
         case 13: return of_both(three(a, 16), 16);
         case 34: return float3(f16tof32(uint2(bits_at(a, 16), bits_at(a + 2, 16))), 0);
         case 35: return of_one(float3(bits_at(a, 16), bits_at(a + 2, 16), 0), 16);
         case 37: return of_both(float3(bits_at(a, 16), bits_at(a + 2, 16), 0), 16);
-        case 24: { uint w = from.Load(a); return float3(w & 0x3ff, (w >> 10) & 0x3ff, (w >> 20) & 0x3ff) / 1023.0; }
+        case 24: { uint w = corner_word(a); return float3(w & 0x3ff, (w >> 10) & 0x3ff, (w >> 20) & 0x3ff) / 1023.0; }
         case 28: return of_one(three(a, 8), 8);
         case 31: return of_both(three(a, 8), 8);
         case 49: return of_one(float3(bits_at(a, 8), bits_at(a + 1, 8), 0), 8);
@@ -149,7 +155,7 @@ float3 corner(uint n) {
 uint number(uint n) {
     if (number_bytes == 0) return n;
     uint a = numbers_at + number_bytes * n;
-    return number_bytes == 4 ? others.Load(a) : (others.Load(a & ~3u) >> (8 * (a & 2))) & 0xffff;
+    return number_bytes == 4 ? number_word(a) : (number_word(a & ~3u) >> (8 * (a & 2))) & 0xffff;
 }
 
 [RootSignature(ROOT)]
@@ -215,6 +221,8 @@ cbuffer Finding : register(b0) {
     uint many, descriptions, answers;
     // Where the structures' memory begins, how many entries `others` has, and how many of them, the first, belong to names.
     uint low, high, entries, names;
+    // Where what may be read ends in `from` (bytes).
+    uint descriptions_end;
 };
 
 [RootSignature(ROOT)]
@@ -222,10 +230,12 @@ cbuffer Finding : register(b0) {
 void instances(uint3 id : SV_DispatchThreadID) {
     if (id.x >= many) return;
     // (Three rows of a matrix, two words of numbers and flags, the address of its structure.)
+    uint base = descriptions + 64 * id.x;
+    bool in_bounds = base < descriptions_end && descriptions_end - base >= 64;
     uint4 d[4];
-    bool finite = true;
+    bool finite = in_bounds;
     for (uint i = 0; i < 4; ++i) {
-        d[i] = from.Load4(descriptions + 64 * id.x + 16 * i);
+        d[i] = in_bounds ? from.Load4(base + 16 * i) : 0;
         if (i < 3) finite = finite && all((d[i] & 0x7f800000) != 0x7f800000);
     }
     uint2 a = d[3].zw;
@@ -247,7 +257,7 @@ void instances(uint3 id : SV_DispatchThreadID) {
     d[3].y &= 0x0fffffff;
 #endif
     if (none) d[3].zw = 0;
-    else if (n < names) {
+    else if (n < names && n + 1 < entries) {
         uint there = low + 256 * others.Load(4 * n + 4);
         d[3].zw = uint2(there, high + (there < low ? 1 : 0));
     }

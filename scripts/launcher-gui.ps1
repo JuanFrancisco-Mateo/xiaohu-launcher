@@ -49,6 +49,8 @@ param(
     [string]$SnapshotModsRoot = '',
     [string]$SnapshotLog = '',
     [string]$SnapshotUpdateBanner = '',
+    [string]$SnapshotCatalog = '',
+    [switch]$SnapshotNative,
     # With -SelfTest: leave the report run out (it reads the newest log; it never saves or touches the clipboard).
     [switch]$NoReport,
     # With -SelfTest: optional injected temporary root for all self-test writes (defaults to [IO.Path]::GetTempPath()).
@@ -71,6 +73,7 @@ try { . (Join-Path $scripts 'launcher-language.ps1') } catch { }
 # (Missing, taken away by a virus scanner or broken off while loading: then there is no second engine, and Classic goes on as ever.)
 $script:NativeScriptReady = $false
 try { . (Join-Path $scripts 'launcher-native.ps1') } catch { }
+try { . (Join-Path $scripts 'launcher-mods.ps1') } catch { }
 try { . (Join-Path $scripts 'textures-ahead.ps1') } catch { }
 try { . (Join-Path $scripts 'get-ready.ps1') } catch { }
 $script:XiaohuVersion = if (Get-Command Get-XiaohuVersion -ErrorAction SilentlyContinue) { Get-XiaohuVersion $repo } else { '' }
@@ -5179,7 +5182,7 @@ function Test-IsProtectedUserDataPath([string]$RelPath) {
 function Test-IsDeferredUpdatePath([string]$RelPath) {
     if (-not $RelPath) { return $false }
     $lower = $RelPath.Replace('/', '\').TrimStart('\').ToLowerInvariant()
-    if ($lower -in @('scripts\launcher-gui.ps1', 'scripts\launch-checks.ps1', 'scripts\launcher-native.ps1', 'xiaohu-launcher.cmd', 'version')) { return $true }
+    if ($lower -in @('scripts\launcher-gui.ps1', 'scripts\launch-checks.ps1', 'scripts\launcher-native.ps1', 'scripts\launcher-mods.ps1', 'xiaohu-launcher.cmd', 'version')) { return $true }
     if ($lower.StartsWith('release\')) { return $true }
     return $false
 }
@@ -10826,6 +10829,7 @@ $Xaml = @'
       <Style x:Key="PillAccent" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="{StaticResource AccentHighlight}"/><Setter Property="TextElement.Foreground" Value="{StaticResource AccentLight}"/></Style>
       <Style x:Key="PillHot" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#332116"/><Setter Property="TextElement.Foreground" Value="#FDBA74"/></Style>
       <Style x:Key="PillOk" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="Transparent"/><Setter Property="TextElement.Foreground" Value="{StaticResource AccentLightFFCF68}"/></Style>
+      <Style x:Key="PillTested" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#12301E"/><Setter Property="TextElement.Foreground" Value="#5EE08C"/></Style>
       <Style x:Key="PillWarn" TargetType="Border" BasedOn="{StaticResource Pill}"><Setter Property="Background" Value="#362811"/><Setter Property="TextElement.Foreground" Value="#FCD34D"/></Style>
       <!-- Scroll bars and viewers -->
       <Style x:Key="ScrollThumb" TargetType="Thumb">
@@ -12145,6 +12149,17 @@ $Xaml = @'
                   </WrapPanel>
                 </StackPanel>
               </Border>
+              <!-- One-time notice for players who chose Classic before it was retired (Update-ClassicRetiredUi). -->
+              <Border x:Name="ClassicRetiredCard" Style="{StaticResource AccentCard}" Margin="-20,2,-20,12" Padding="18,14" Visibility="Collapsed">
+                <StackPanel>
+                  <TextBlock x:Name="ClassicRetiredTitle" Text="" FontSize="16.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
+                  <TextBlock x:Name="ClassicRetiredText" Text="" FontSize="14" LineHeight="19" Foreground="#E5D9BF" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                  <WrapPanel Margin="0,11,0,-6">
+                    <Button x:Name="ClassicRetiredTryBtn" Style="{StaticResource AccentBtn}" Content="" Padding="16,8" Margin="0,0,8,6"/>
+                    <Button x:Name="ClassicRetiredStayBtn" Style="{StaticResource GhostBtn}" Content="" Padding="12,8" Margin="0,0,0,6"/>
+                  </WrapPanel>
+                </StackPanel>
+              </Border>
 
               <!-- "60 fps" (Show-SixtyCard): a switch of Native, the same as in Settings and in F1. With Classic one line says whose it is. -->
               <Border x:Name="SixtyCard" Style="{StaticResource Card}" Margin="-20,2,-20,9" Padding="16,11" Visibility="Collapsed">
@@ -12770,7 +12785,31 @@ $Xaml = @'
               <!-- Native's own mods: a panel of its own, so that nothing of Classic's below changes. -->
               <StackPanel x:Name="ModsNativePanel" Visibility="Collapsed">
                 <TextBlock Margin="-1,0,0,0" Text="Mods" Style="{StaticResource H1}" FontSize="46" FontFamily="Segoe UI Variable Display, Segoe UI" FontStyle="Normal" FontWeight="Bold" Foreground="#FAFAFA"/>
-                <TextBlock x:Name="ModsNatAbout" Style="{StaticResource Muted}" FontSize="14" LineHeight="21" Foreground="#BCBCBE" Margin="0,4,0,26" MaxWidth="940" HorizontalAlignment="Left" Text=""/>
+                <TextBlock x:Name="ModsNatAbout" Style="{StaticResource Muted}" FontSize="14" LineHeight="21" Foreground="#BCBCBE" Margin="0,4,0,20" MaxWidth="940" HorizontalAlignment="Left" Text=""/>
+
+                <!-- Wrong-place mods card (files beside target\release\victory.exe) -->
+                <Border x:Name="ModsWrongPlaceCard" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,0,0,18">
+                  <StackPanel>
+                    <TextBlock x:Name="ModsWrongPlaceTitle" FontSize="16" FontWeight="SemiBold" Foreground="#F5C96B" TextWrapping="Wrap" Text=""/>
+                    <TextBlock x:Name="ModsWrongPlaceText" Style="{StaticResource Muted}" FontSize="13.5" LineHeight="20" Foreground="#F1DDB8" Margin="0,6,0,0" TextWrapping="Wrap" Text=""/>
+                    <WrapPanel Margin="0,12,0,0">
+                      <Button x:Name="ModsWrongPlaceYes" Style="{StaticResource AccentBtn}" Content="" Margin="0,0,10,6" Padding="15,8"/>
+                      <Button x:Name="ModsWrongPlaceNo" Style="{StaticResource Btn}" Content="" Margin="0,0,10,6" Padding="15,8"/>
+                    </WrapPanel>
+                  </StackPanel>
+                </Border>
+
+                <!-- Sub-tabs: Installed | Browse mods -->
+                <WrapPanel x:Name="ModsNatTabs" Margin="0,0,0,20">
+                  <Border CornerRadius="12" BorderBrush="#343438" Background="#1B1B1D" BorderThickness="1" Padding="0" VerticalAlignment="Center">
+                    <UniformGrid Columns="2">
+                      <RadioButton x:Name="ModsTabInstalled" GroupName="ModsNatTab" Style="{StaticResource ScaleChoice}" IsChecked="True" Tag="installed"><TextBlock x:Name="ModsTabInstalledText" FontStyle="Normal" Margin="6,0" Text="" FontSize="14" FontWeight="Bold" VerticalAlignment="Center"/></RadioButton>
+                      <RadioButton x:Name="ModsTabBrowse" GroupName="ModsNatTab" Style="{StaticResource ScaleChoice}" Tag="browse"><TextBlock x:Name="ModsTabBrowseText" FontStyle="Normal" Margin="6,0" Text="" FontSize="14" FontWeight="Bold" VerticalAlignment="Center"/></RadioButton>
+                    </UniformGrid>
+                  </Border>
+                </WrapPanel>
+
+                <StackPanel x:Name="ModsNatInstalledPanel">
                 <Border BorderBrush="#25FFFFFF" BorderThickness="0,0,0,1" Padding="0,0,0,21" Margin="0,0,0,23">
                   <Grid>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -12826,6 +12865,68 @@ $Xaml = @'
                     <TextBlock x:Name="ModsNatKnownRules" Style="{StaticResource Muted}" FontSize="13" LineHeight="20" Margin="0,10,0,0" MaxWidth="820" HorizontalAlignment="Left" Text=""/>
                   </StackPanel>
                 </Border>
+                </StackPanel>
+
+                <!-- Browse mods panel (catalogue of picked mods, portioned list, details view) -->
+                <StackPanel x:Name="ModsBrowsePanel" Visibility="Collapsed">
+                  <Border x:Name="ModsBrowseDisclaimerBox" Style="{StaticResource WarnCard}" Margin="0,0,0,14">
+                    <TextBlock x:Name="ModsBrowseDisclaimerText" FontSize="13.5" FontWeight="SemiBold" Foreground="#F5C96B" TextWrapping="Wrap" Text=""/>
+                  </Border>
+                  <Border x:Name="ModsBrowseStatusBox" Style="{StaticResource Card}" Visibility="Collapsed" Margin="0,0,0,14" Padding="14,10">
+                    <StackPanel>
+                      <TextBlock x:Name="ModsBrowseStatusText" Style="{StaticResource Muted}" FontSize="13.5" Foreground="#CFD1D8" TextWrapping="Wrap" Text=""/>
+                      <ProgressBar x:Name="ModsBrowseProgress" Height="6" Margin="0,8,0,0" Minimum="0" Maximum="100" Value="0" Visibility="Collapsed"/>
+                    </StackPanel>
+                  </Border>
+                  <StackPanel x:Name="ModsBrowseListView">
+                    <Grid x:Name="ModsBrowseTopBar" Margin="0,0,0,10">
+                      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                      <Grid.ColumnDefinitions><ColumnDefinition x:Name="ModsBrowseBarCol0" Width="*"/><ColumnDefinition x:Name="ModsBrowseBarCol1" Width="Auto"/></Grid.ColumnDefinitions>
+                      <Grid Grid.Row="0" Grid.Column="0" Margin="0,0,10,0">
+                        <TextBox x:Name="ModsBrowseSearch" FontSize="14" Padding="12,8" VerticalContentAlignment="Center" Background="#111112" BorderBrush="#2A2A2D" Foreground="#FAFAFA"/>
+                        <TextBlock x:Name="ModsBrowseSearchHint" FontSize="14" Foreground="#7A7A80" Margin="14,0,10,0" VerticalAlignment="Center" IsHitTestVisible="False" Text=""/>
+                      </Grid>
+                      <WrapPanel x:Name="ModsBrowseSortBar" Grid.Row="0" Grid.Column="1" VerticalAlignment="Center">
+                        <ComboBox x:Name="ModsBrowseSort" Style="{StaticResource F1Combo}" MinWidth="136" FontSize="13.5" Margin="0,0,8,0"/>
+                        <Button x:Name="ModsBrowseRefreshBtn" Style="{StaticResource Btn}" Content="" Padding="13,8"/>
+                      </WrapPanel>
+                    </Grid>
+                    <WrapPanel x:Name="ModsBrowseFilterRow" Margin="0,0,0,10" VerticalAlignment="Center">
+                      <CheckBox x:Name="ModsBrowseOneClickChk" Style="{StaticResource DarkCheck}" FontSize="13.5" Margin="0,0,18,6" VerticalAlignment="Center" Content=""/>
+                      <CheckBox x:Name="ModsBrowseHideUnsureChk" Style="{StaticResource DarkCheck}" FontSize="13.5" Margin="0,0,18,6" VerticalAlignment="Center" Content=""/>
+                      <CheckBox x:Name="ModsBrowseFavsChk" Style="{StaticResource DarkCheck}" FontSize="13.5" Margin="0,0,18,6" VerticalAlignment="Center" Content=""/>
+                      <TextBlock x:Name="ModsBrowseCountText" Style="{StaticResource Muted}" FontSize="13.5" VerticalAlignment="Center" Margin="0,0,0,6" Text=""/>
+                    </WrapPanel>
+                    <WrapPanel x:Name="ModsBrowseCategoriesHost" Margin="0,0,0,14"/>
+                    <TextBlock x:Name="ModsBrowseEmptyText" Style="{StaticResource Muted}" FontSize="14" Margin="0,8,0,8" Visibility="Collapsed" TextWrapping="Wrap" Text=""/>
+                    <StackPanel x:Name="ModsBrowseCardsHost"/>
+                    <Button x:Name="ModsBrowseMoreBtn" Style="{StaticResource Btn}" Content="" HorizontalAlignment="Center" Padding="18,9" Margin="0,14,0,4" Visibility="Collapsed"/>
+                  </StackPanel>
+                  <Border x:Name="ModsBrowseDetailView" Style="{StaticResource Card}" Visibility="Collapsed" Padding="20,18">
+                    <StackPanel>
+                      <Button x:Name="ModsBrowseDetailBack" Style="{StaticResource Btn}" Content="" HorizontalAlignment="Left" Padding="12,6" Margin="0,0,0,14"/>
+                      <WrapPanel Margin="0,0,0,10" VerticalAlignment="Center">
+                        <Border x:Name="ModsBrowseDetailImgBox" Width="160" Height="90" CornerRadius="6" Background="#161618" BorderBrush="#2A2A2D" BorderThickness="1" Margin="0,0,16,10" Visibility="Collapsed" ClipToBounds="True">
+                          <Image x:Name="ModsBrowseDetailImg" Stretch="UniformToFill"/>
+                        </Border>
+                        <StackPanel VerticalAlignment="Center" MaxWidth="720">
+                          <TextBlock x:Name="ModsBrowseDetailName" FontSize="22" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap" Text=""/>
+                          <TextBlock x:Name="ModsBrowseDetailAuthor" Style="{StaticResource Muted}" FontSize="14" Margin="0,3,0,0" Text=""/>
+                          <WrapPanel x:Name="ModsBrowseDetailBadges" Margin="0,8,0,0"/>
+                        </StackPanel>
+                      </WrapPanel>
+                      <TextBlock x:Name="ModsBrowseDetailDesc" FontSize="14" LineHeight="22" Foreground="#E4E4E7" TextWrapping="Wrap" Margin="0,4,0,12" Text=""/>
+                      <TextBlock x:Name="ModsBrowseDetailWhy" FontSize="13.5" LineHeight="20" Foreground="#F5C96B" TextWrapping="Wrap" Margin="0,0,0,10" Visibility="Collapsed" Text=""/>
+                      <TextBlock x:Name="ModsBrowseDetailNotes" FontSize="13.5" LineHeight="20" Foreground="#CFD1D8" TextWrapping="Wrap" Margin="0,0,0,12" Visibility="Collapsed" Text=""/>
+                      <Border Background="#161618" BorderBrush="#26262A" BorderThickness="1" CornerRadius="6" Padding="14,10" Margin="0,0,0,14">
+                        <StackPanel x:Name="ModsBrowseDetailMeta"/>
+                      </Border>
+                      <TextBlock x:Name="ModsBrowseDetailChanged" FontSize="13" Foreground="#F5C96B" TextWrapping="Wrap" Margin="0,0,0,10" Visibility="Collapsed" Text=""/>
+                      <TextBlock x:Name="ModsBrowseDetailRisk" FontSize="12" Foreground="#BCBCBE" TextWrapping="Wrap" Margin="0,0,0,8" Text=""/>
+                      <WrapPanel x:Name="ModsBrowseDetailActions"/>
+                    </StackPanel>
+                  </Border>
+                </StackPanel>
               </StackPanel>
 
               <StackPanel x:Name="ModsClassicPanel">
@@ -13021,6 +13122,16 @@ $Xaml = @'
                     </StackPanel>
                     <CheckBox x:Name="CloseOnPlayChk" Grid.Column="1" Style="{StaticResource DarkCheck}" IsChecked="True" VerticalAlignment="Center"
                               Content="On" AutomationProperties.Name="Close the launcher while playing"/>
+                  </Grid>
+                </Border>
+                <Border x:Name="ShowClassicBox" Style="{StaticResource Card}" Padding="0,16" Margin="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0,0,0,1" CornerRadius="0" Visibility="Collapsed">
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
+                      <TextBlock x:Name="ShowClassicTitle" FontSize="17" FontWeight="Bold" Foreground="#FAFAFA" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI"/>
+                      <TextBlock x:Name="ShowClassicAbout" Style="{StaticResource Muted}" FontSize="14" LineHeight="21" TextWrapping="Wrap" Margin="0,5,0,0" Foreground="#BCBCBE"/>
+                    </StackPanel>
+                    <CheckBox x:Name="ShowClassicChk" Grid.Column="1" Style="{StaticResource DarkCheck}" IsChecked="False" VerticalAlignment="Center"/>
                   </Grid>
                 </Border>
                 <Border x:Name="FlipCoverBox" Style="{StaticResource Card}" Padding="0,16" Margin="0" Background="Transparent" BorderBrush="#25FFFFFF" BorderThickness="0" CornerRadius="0">
@@ -13551,9 +13662,9 @@ $LauncherTips = @(
     @{ Id = 'scale'; Page = ''; Title = 'Faster or sharper: you choose'
         Text = 'The render scale says how large the game draws each frame before DLSS or FSR makes it full size. Less is faster, more is sharper. It is on this page, and in the game under F1, Picture.' }
     @{ Id = 'profiles'; Page = ''; Title = 'Keep your settings under a name'
-        Text = 'Native keeps up to 10 sets of picture settings, for example one for playing and one for screenshots. In the game: F1, Picture, My profiles.' }
-    @{ Id = 'fps60'; Page = ''; Title = '60 fps with one switch (Native)'
-        Text = 'For GeForce RTX cards, and as a beta for Radeon RX 6000, 7000 and 9000. On our RTX 4070, at 1440p in the city by day and without frame generation, the game drew 63 frames a second instead of 50. The picture gets a little softer. Cards with 8 GB, most RTX 20 and 30 and every Radeon play without ray tracing then, and can stay below 60. Choose Native and turn on "60 fps" on this page; it counts from the next start.' }
+        Text = 'Keep up to 10 sets of picture settings, for example one for playing and one for screenshots. In the game: F1, Picture, My profiles.' }
+    @{ Id = 'fps60'; Page = ''; Title = '60 fps with one switch'
+        Text = 'For GeForce RTX cards, and as a beta for Radeon RX 6000, 7000 and 9000. On our RTX 4070, at 1440p in the city by day and without frame generation, the game drew 63 frames a second instead of 50. The picture gets a little softer. Cards with 8 GB, most RTX 20 and 30 and every Radeon play without ray tracing then, and can stay below 60. Turn on "60 fps" on this page; it counts from the next start.' }
     @{ Id = 'hz60'; Page = ''; Title = '60 Hz screen? Try it without frame generation'
         Text = 'With frame generation 2x on a 60 Hz screen, only 30 of the frames are real. It looks smooth, but the controls answer late. You can turn it off in the game under F1, Frame generation.' }
     @{ Id = 'mvfg'; Page = ''; Title = 'Frame generation on any card'
@@ -13561,7 +13672,7 @@ $LauncherTips = @(
     @{ Id = 'xess'; Page = ''; Title = 'Intel XeSS makes frames too'
         Text = 'Not only on Intel cards, always 2x. Run Get-Intel-XeSS.cmd in the Xiaohu folder once, then choose XeSS in the game under F1, Frame generation.' }
     @{ Id = 'saves'; Page = 'Saves'; Title = 'Bring your saves with you'
-        Text = 'The Saves page takes them from a folder or a zip. Classic and Native each have saves of their own: if Native still shows the old ones, choose Native on the Play page and press "Copy my Classic saves again".' }
+        Text = 'The Saves page imports saves from a folder or a zip and backs up your current saves first. You can open your save and backup folders right from there.' }
     @{ Id = 'small'; Page = ''; Title = 'A card with 8 GB? Save memory first'
         Text = 'At 1440p, leave ray tracing and frame generation off: once the card''s memory is full, the game gets much slower. If that is not enough, lower the textures one step in F1, Picture.' }
     @{ Id = 'rr'; Page = ''; Title = 'Ray Reconstruction costs frames'
@@ -13986,12 +14097,13 @@ function Test-ModsOfNative { return [bool]($script:ModsPageOfNative -and $script
 # Shows the part of the page that counts; whether that is Native's. With Classic the page is as it always was.
 function Show-ModsOfEngine {
     $may = Test-ModsOfNative
-    if (-not $may) { $script:ModsLook = 'native' }
+    $showClassic = if (Get-Command Get-ShowClassicEngine -ErrorAction SilentlyContinue) { Get-ShowClassicEngine } else { [bool]$script:ShowClassic }
+    if (-not $may -or -not $showClassic) { $script:ModsLook = 'native' }
     $native = $may -and $script:ModsLook -ne 'classic'
-    $ui.ModsWhichBar.Visibility = if ($may) { 'Visible' } else { 'Collapsed' }
+    $ui.ModsWhichBar.Visibility = if ($may -and $showClassic) { 'Visible' } else { 'Collapsed' }
     $ui.ModsNativePanel.Visibility = if ($native) { 'Visible' } else { 'Collapsed' }
     $ui.ModsClassicPanel.Visibility = if ($native) { 'Collapsed' } else { 'Visible' }
-    if ($may) {
+    if ($may -and $showClassic) {
         $lang = Get-AskLanguage
         $ui.ModsShowNative.IsChecked = $native; $ui.ModsShowClassic.IsChecked = -not $native
         foreach ($b in @('ModsShowNative', 'show_native'), @('ModsShowClassic', 'show_classic')) {
@@ -14063,7 +14175,8 @@ function Invoke-SetNativeMods([bool]$WantOn, [switch]$Plain) {
             [void](Set-SettingEntry $entries $NativeModsOffKey '1')
             Write-SettingsFile $path $entries
             $script:SetStamp = ''
-            Set-NativeModsSaid (& $t 'now_off') 'warn'
+            $showClassic = if (Get-Command Get-ShowClassicEngine -ErrorAction SilentlyContinue) { Get-ShowClassicEngine } else { [bool]$script:ShowClassic }
+            Set-NativeModsSaid (& $t $(if ($showClassic) { 'now_off' } else { 'now_off_only' })) 'warn'
         }
         return
     }
@@ -14094,8 +14207,9 @@ function Invoke-SetNativeMods([bool]$WantOn, [switch]$Plain) {
         # (What the last start said of AMDNR was of the choice before, as on Classic's part of the page.)
         if ($yes.Both.Count -and $script:Readings -and $script:Readings.AmdnrSaid -and "$($script:Readings.AmdnrSaid.Why)" -like '*XIAOHU_NO_MODS*') { $script:Readings.AmdnrSaid = $null }
         $left = Get-NativeModsNow
+        $showClassic = if (Get-Command Get-ShowClassicEngine -ErrorAction SilentlyContinue) { Get-ShowClassicEngine } else { [bool]$script:ShowClassic }
         if ($left.State.Off) { Set-NativeModsSaid (& $t 'still_off' @((@($left.State.Both) + @(if ($left.State.OwnOff) { $NativeModsOffKey })) -join ', ')) 'warn' }
-        else { Set-NativeModsSaid (& $t 'now_on') 'ok' }
+        else { Set-NativeModsSaid (& $t $(if ($showClassic) { 'now_on' } else { 'now_on_only' })) 'ok' }
     }
     if ($null -ne $script:AmdnrState) { Show-Amdnr }
 }
@@ -14134,7 +14248,8 @@ function Save-NativeModsAnswer([string]$Answer) {
 function Show-NativeModsOffer($State) {
     $ui.ModsNatOffer.Visibility = 'Collapsed'
     $script:NativeModsOffer = $null
-    if ($script:ReadOnlyMode) { return }
+    $showClassic = if (Get-Command Get-ShowClassicEngine -ErrorAction SilentlyContinue) { Get-ShowClassicEngine } else { [bool]$script:ShowClassic }
+    if ($script:ReadOnlyMode -or (-not $showClassic -and -not $script:NativeModsAsked)) { return }
     if (-not $script:NativeModsAsked) {
         if ($script:NativeModsAnswered -or $ui.PageMods.Visibility -ne 'Visible' -or "$((Read-LauncherIni $script:SettingsDir)[$NativeModsOfferKey])") { return }
     }
@@ -14163,7 +14278,8 @@ function Show-NativeModsOffer($State) {
 function Show-NativeModsSwitch($State) {
     $lang = Get-AskLanguage
     $t = { param($k, $w = @()) Get-NativeModsText $k $w $lang }
-    $key = if ($State.Both.Count) { 'off_both' } elseif ($State.OwnOff) { 'off_own' } elseif ($State.Plain -and $State.ViseOn) { 'on_all' } elseif ($State.Plain) { 'on_plain' } elseif ($State.ViseOn) { 'on_vise' } else { 'off_new' }
+    $showClassic = if (Get-Command Get-ShowClassicEngine -ErrorAction SilentlyContinue) { Get-ShowClassicEngine } else { [bool]$script:ShowClassic }
+    $key = if ($State.Both.Count) { 'off_both' } elseif ($State.OwnOff) { $(if ($showClassic) { 'off_own' } else { 'off_own_only' }) } elseif ($State.Plain -and $State.ViseOn) { 'on_all' } elseif ($State.Plain) { 'on_plain' } elseif ($State.ViseOn) { 'on_vise' } else { $(if ($showClassic) { 'off_new' } else { 'off_only' }) }
     $ui.ModsNatToggle.IsChecked = [bool]$State.Loads
     $ui.ModsNatToggle.Content = if ($State.Loads) { 'On' } else { 'Off' }
     $ui.ModsNatToggle.IsEnabled = -not $script:ReadOnlyMode
@@ -14201,6 +14317,10 @@ function New-NativeModRow($Entry) {
     if ($Entry.Pack) { return $grid }
     $does = New-Object Windows.Controls.StackPanel
     $does.Orientation = 'Horizontal'; $does.VerticalAlignment = 'Center'
+    if ((Get-Command Read-ModFavourites -ErrorAction SilentlyContinue) -and (Get-Command Get-BrowseModsText -ErrorAction SilentlyContinue)) {
+        $favKey = if (Get-Command Get-InstalledEntryFavKey -ErrorAction SilentlyContinue) { Get-InstalledEntryFavKey $Entry } else { ([string]$Entry.Id).ToLowerInvariant() }
+        [void]$does.Children.Add((New-BrowseStarButton $favKey $lang))
+    }
     $one = New-Object Windows.Controls.Button
     $one.Style = $ui.RootBorder.FindResource('Btn'); $one.Content = if ($Entry.On) { 'Switch off' } else { 'Switch on' }
     $one.MinWidth = 94; $one.Padding = New-Object Windows.Thickness(12, 5, 12, 5); $one.Tag = $Entry; $one.IsEnabled = -not $script:ReadOnlyMode
@@ -14289,8 +14409,12 @@ function Update-NativeModsUi {
     try { Show-NativeKnownMods } catch { $ui.ModsNatKnownBox.Visibility = 'Collapsed' }
     $now = Get-NativeModsNow
     $st = $now.State
-    foreach ($w in @('ModsNatAbout', 'about'), @('ModsNatListAbout', 'list_about'), @('ModsNatEmpty', 'empty')) { $ui[$w[0]].Text = Get-NativeModsText $w[1] @() $lang }
+    if (Get-Command Update-ModsNatSubTabs -ErrorAction SilentlyContinue) { try { Update-ModsNatSubTabs $st } catch { } }
+    if (Get-Command Update-WrongPlaceModsUi -ErrorAction SilentlyContinue) { try { Update-WrongPlaceModsUi $st } catch { } }
+    $showClassic = if (Get-Command Get-ShowClassicEngine -ErrorAction SilentlyContinue) { Get-ShowClassicEngine } else { [bool]$script:ShowClassic }
+    foreach ($w in @('ModsNatAbout', $(if ($showClassic) { 'about' } else { 'about_only' })), @('ModsNatListAbout', 'list_about'), @('ModsNatEmpty', $(if ($showClassic) { 'empty' } else { 'empty_only' }))) { $ui[$w[0]].Text = Get-NativeModsText $w[1] @() $lang }
     $ui.ModsNatFromBtn.Content = Get-NativeModsText 'offer_btn' @() $lang
+    $ui.ModsNatFromBtn.Visibility = if ($showClassic) { 'Visible' } else { 'Collapsed' }
     foreach ($b in 'ModsNatAddBtn', 'ModsNatFromBtn') { $ui[$b].IsEnabled = -not $script:ReadOnlyMode }
     $ui.ModsNatPath.Text = $st.Folder
     Show-NativeModsSwitch $st
@@ -14298,6 +14422,18 @@ function Update-NativeModsUi {
     elseif (Test-NativeModLink $st.Folder) { $ui.ModsNatState.Text = Get-NativeModsText 'link' @() $lang }
     $ui.ModsNatList.Children.Clear()
     $all = @(Get-NativeMods $st)
+    if ($all.Count -gt 1 -and (Get-Command Read-ModFavourites -ErrorAction SilentlyContinue)) {
+        $favs = Read-ModFavourites $now.Place
+        if ($favs.Count -gt 0) {
+            $starred = New-Object System.Collections.Generic.List[object]
+            $rest = New-Object System.Collections.Generic.List[object]
+            foreach ($item in $all) {
+                $fk = Get-InstalledEntryFavKey $item
+                if ($favs.ContainsKey($fk) -or $favs.ContainsKey(([string]$item.Id).ToLowerInvariant())) { $starred.Add($item) } else { $rest.Add($item) }
+            }
+            if ($starred.Count -gt 0) { $all = @($starred.ToArray()) + @($rest.ToArray()) }
+        }
+    }
     $ui.ModsNatEmpty.Visibility = if ($all.Count) { 'Collapsed' } else { 'Visible' }
     # (The words of Classic's list, which are in every language.)
     $on = @($all | Where-Object { $_.On }).Count; $parts = @()
@@ -14310,6 +14446,1129 @@ function Update-NativeModsUi {
     $ui.ModsNatTextures.Text = if ($n) { Get-NativeModsText 'textures' @($(if ($n -ge 2000) { '2000+' } else { $n })) $lang } else { '' }
     $ui.ModsNatTextures.Visibility = if ($n) { 'Visible' } else { 'Collapsed' }
     Show-NativeModsOffer $st
+}
+
+# ---- Browse mods & wrong-place mods UI (scripts\launcher-mods.ps1) ----------------------------------------------
+
+$script:ModsNatSubTab = 'installed'        # 'installed' or 'browse'
+$script:BrowseCatalog = $null              # @{ Version; Updated; Mods }
+$script:BrowseCatalogSource = 'none'       # 'shipped', 'cached', 'remote', 'none'
+$script:BrowseCatalogLoaded = $false
+$script:BrowseCatalogRefreshing = $false
+$script:BrowseCatalogRefreshedOnce = $false
+$script:BrowseCategory = 'all'
+$script:BrowseSortMode = 'popular'
+$script:BrowseFiltered = @()
+$script:BrowseShownCount = 0
+$script:BrowseDetailMod = $null
+$script:BrowseBusy = $false
+$script:BrowseInstalling = $null           # @{ Mod; Lang; IsUpdate; WithVise } while one is installed
+$script:BrowseRefreshManual = $false
+$script:BrowseAccepted = $false
+$script:BrowseSyncing = $false
+$script:BrowseWrongDismissed = $false
+$script:BrowseWrongFound = $null
+$script:BrowseImageQueue = New-Object 'System.Collections.Generic.Queue[hashtable]'
+$script:BrowseImageActive = 0
+$script:BrowseImagePending = @{}
+$script:BrowseOpenAt = $null
+$script:BrowseSyncProgress = [hashtable]::Synchronized(@{ Pct = 0; Text = '' })
+$script:BrowseProgressTimer = $null
+$script:BrowseSearchTimer = $null
+$script:BrowseTestOverrides = $null        # tests only: @{ ApiBaseUrl; WebBaseUrl; TestHosts; CatalogUrl; FfmpegRunner }
+$script:BrowseReplayFfmpegTried = $false
+
+function Get-InstalledEntryFavKey($Entry) {
+    $idLower = ([string]$Entry.Id).ToLowerInvariant()
+    if ($idLower -eq 'replayeditor.dll') { return 'replay-editor' }
+    try {
+        $now = Get-NativeModsNow
+        $man = Read-InstalledBrowseMods $now.State
+        foreach ($mid in $man.Installed.Keys) {
+            foreach ($f in @($man.Installed[$mid].files)) {
+                if ([IO.Path]::GetFileName([string]$f.rel).ToLowerInvariant() -eq $idLower) { return $mid.ToLowerInvariant() }
+            }
+        }
+    } catch { }
+    return $idLower
+}
+
+function Invoke-ToggleModFavourite([string]$FavKey) {
+    if ($script:ReadOnlyMode -or -not (Get-Command Toggle-ModFavourite -ErrorAction SilentlyContinue)) { return }
+    $now = Get-NativeModsNow
+    if ($now.Place.Trouble) { return }
+    [void](Toggle-ModFavourite $now.Place $FavKey)
+    Update-NativeModsUi
+    if ($script:ModsNatSubTab -eq 'browse') {
+        if ($script:BrowseDetailMod) { Show-BrowseModDetail $script:BrowseDetailMod } else { Update-BrowseCardsList }
+    }
+}
+
+function New-BrowseStarButton([string]$FavKey, [string]$Lang, [hashtable]$Favs = $null) {
+    if ($null -eq $Favs) {
+        $now = Get-NativeModsNow
+        $Favs = if (Get-Command Read-ModFavourites -ErrorAction SilentlyContinue) { Read-ModFavourites $now.Place } else { @{} }
+    }
+    $isFav = $Favs.ContainsKey($FavKey.ToLowerInvariant())
+    $btn = New-Object Windows.Controls.Button
+    $btn.Style = $ui.RootBorder.FindResource('GhostBtn')
+    $btn.Content = if ($isFav) { [string][char]0x2605 } else { [string][char]0x2606 }
+    $btn.FontSize = 15
+    $btn.Foreground = if ($isFav) { $Brush.accent } else { $Brush.muted }
+    $btn.Padding = New-Object Windows.Thickness(8, 4, 8, 4)
+    $btn.Margin = New-Object Windows.Thickness(0, 0, 6, 0)
+    $btn.Tag = $FavKey
+    $tip = Get-BrowseModsText $(if ($isFav) { 'fav_remove' } else { 'fav_add' }) @() $Lang
+    $btn.ToolTip = $tip
+    [Windows.Automation.AutomationProperties]::SetName($btn, $tip)
+    $btn.IsEnabled = -not $script:ReadOnlyMode
+    $btn.Add_Click({ param($s, $e) $e.Handled = $true; Invoke-ToggleModFavourite ([string]$s.Tag) })
+    return $btn
+}
+
+function Get-BrowseCachePaths {
+    $now = Get-NativeModsNow
+    $base = if ($now.Place -and -not $now.Place.Trouble -and $now.Place.Data) { $now.Place.Data } else { Join-Path ([IO.Path]::GetTempPath()) 'xiaohu-mods-cache' }
+    return @{
+        CatalogCache = (Join-Path $base 'mods-catalog-cache.json')
+        ImageCache   = (Join-Path $base 'mods-image-cache')
+        StagingDir   = (Join-Path $base 'mods-staging')
+    }
+}
+
+function Set-BrowseStatus([string]$Text, [string]$Tone = 'muted', [int]$Progress = -1) {
+    if (-not $ui.ModsBrowseStatusBox) { return }
+    $ui.ModsBrowseStatusText.Text = $Text
+    $ui.ModsBrowseStatusText.Foreground = if ($Brush.ContainsKey($Tone)) { $Brush[$Tone] } else { $Brush.muted }
+    $ui.ModsBrowseStatusBox.Visibility = if ($Text) { 'Visible' } else { 'Collapsed' }
+    if ($Progress -ge 0) {
+        $ui.ModsBrowseProgress.Value = [Math]::Max(0, [Math]::Min(100, $Progress))
+        $ui.ModsBrowseProgress.Visibility = 'Visible'
+    } else {
+        $ui.ModsBrowseProgress.Visibility = 'Collapsed'
+    }
+    if ($Text) { Set-Status $Text }
+}
+
+function Open-BrowseSafeUrl([string]$Url) {
+    if (-not (Get-Command Test-SafeHttpsUrl -ErrorAction SilentlyContinue)) { return }
+    if (-not (Test-SafeHttpsUrl $Url)) { return }
+    if ($script:BrowseOpenAt -and [Math]::Abs(([DateTime]::UtcNow - $script:BrowseOpenAt).TotalSeconds) -lt 2) { return }
+    $script:BrowseOpenAt = [DateTime]::UtcNow
+    try { Open-WebAddress $Url; Set-Status "Opened $Url" } catch { Set-Status $Url }
+}
+
+function Update-WrongPlaceModsUi($State) {
+    if (-not $ui.ModsWrongPlaceCard -or -not (Get-Command Find-WrongPlaceMods -ErrorAction SilentlyContinue)) { return }
+    if ($script:BrowseWrongDismissed) { $ui.ModsWrongPlaceCard.Visibility = 'Collapsed'; return }
+    $found = Find-WrongPlaceMods $repo $State
+    $script:BrowseWrongFound = $found
+    if (-not $found -or -not $found.Items -or $found.Items.Count -eq 0) {
+        $ui.ModsWrongPlaceCard.Visibility = 'Collapsed'
+        return
+    }
+    $lang = Get-AskLanguage
+    $names = @($found.Items | Select-Object -First 6 | ForEach-Object { $_.Label }) -join ', '
+    if ($found.Items.Count -gt 6) { $names += " (+$($found.Items.Count - 6))" }
+    $body = Get-BrowseModsText 'wrong_text' @($found.Items.Count, $names) $lang
+    if ($found.Skipped -and $found.Skipped.Count -gt 0) {
+        $skipNames = @($found.Skipped | Select-Object -First 5 | ForEach-Object { $_.Name }) -join ', '
+        $body += "`n" + (Get-BrowseModsText 'wrong_skipped' @($skipNames) $lang)
+    }
+    $ui.ModsWrongPlaceTitle.Text = Get-BrowseModsText 'wrong_title' @() $lang
+    $ui.ModsWrongPlaceText.Text = $body
+    $ui.ModsWrongPlaceYes.Content = Get-BrowseModsText 'wrong_copy_btn' @() $lang
+    $ui.ModsWrongPlaceNo.Content = Get-BrowseModsText 'wrong_dismiss' @() $lang
+    $ui.ModsWrongPlaceYes.IsEnabled = -not $script:ReadOnlyMode
+    $ui.ModsWrongPlaceCard.Visibility = 'Visible'
+}
+
+function Invoke-CopyWrongPlaceMods {
+    if (-not $script:BrowseWrongFound -or -not $script:BrowseWrongFound.Items.Count) { return }
+    Invoke-NativeModsChange {
+        param($now)
+        $lang = Get-AskLanguage
+        $r = Copy-WrongPlaceModsToNative $script:BrowseWrongFound $now.State
+        if ($r.Copied.Count -gt 0) {
+            Set-NativeModsSaid (Get-BrowseModsText 'wrong_done' @($r.Copied.Count) $lang) 'ok'
+        } elseif ($r.Failed.Count -gt 0) {
+            Set-NativeModsSaid ($r.Failed -join '; ') 'bad'
+        }
+    }
+}
+
+function Update-ModsNatSubTabs($State = $null) {
+    if (-not $ui.ModsNatTabs -or -not (Get-Command Get-BrowseModsText -ErrorAction SilentlyContinue)) { return }
+    $lang = Get-AskLanguage
+    $ui.ModsTabInstalledText.Text = Get-BrowseModsText 'tab_installed' @() $lang
+    $ui.ModsTabBrowseText.Text = Get-BrowseModsText 'tab_browse' @() $lang
+    [Windows.Automation.AutomationProperties]::SetName($ui.ModsTabInstalled, $ui.ModsTabInstalledText.Text)
+    [Windows.Automation.AutomationProperties]::SetName($ui.ModsTabBrowse, $ui.ModsTabBrowseText.Text)
+    $isBrowse = ($script:ModsNatSubTab -eq 'browse')
+    $ui.ModsTabInstalled.IsChecked = -not $isBrowse
+    $ui.ModsTabBrowse.IsChecked = $isBrowse
+    $ui.ModsNatInstalledPanel.Visibility = if ($isBrowse) { 'Collapsed' } else { 'Visible' }
+    $ui.ModsBrowsePanel.Visibility = if ($isBrowse) { 'Visible' } else { 'Collapsed' }
+    if ($isBrowse) { Update-BrowseModsUi }
+}
+
+function New-BrowsePill([string]$Text, [string]$StyleKey = 'Pill') {
+    $b = New-Object Windows.Controls.Border
+    $b.Style = $ui.RootBorder.FindResource($StyleKey)
+    $b.Margin = New-Object Windows.Thickness(0, 2, 6, 2)
+    $b.VerticalAlignment = 'Center'
+    $tb = New-Object Windows.Controls.TextBlock
+    $tb.Style = $ui.RootBorder.FindResource('PillText')
+    $tb.TextWrapping = 'Wrap'
+    $tb.MaxWidth = 260
+    $tb.Text = $Text
+    $b.Child = $tb
+    return $b
+}
+
+function Get-BrowseWorksPillInfo([string]$Works, [string]$Lang) {
+    switch ($Works) {
+        'tested'      { return @{ Text = "$([char]0x2713) $(Get-BrowseModsText 'mark_tested' @() $Lang)"; Style = 'PillTested' } }
+        'should work' { return @{ Text = (Get-BrowseModsText 'mark_should' @() $Lang); Style = 'PillAccent' } }
+        default       { return @{ Text = (Get-BrowseModsText 'mark_unsure' @() $Lang); Style = 'PillWarn' } }
+    }
+}
+
+function Set-BrowseImageFromFile($ImgControl, $ImgBox, [string]$FilePath) {
+    if (-not $ImgControl -or -not $FilePath -or -not [IO.File]::Exists($FilePath)) { return }
+    try {
+        $bi = New-Object Windows.Media.Imaging.BitmapImage
+        $bi.BeginInit()
+        $bi.CacheOption = [Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+        $bi.DecodePixelWidth = 160
+        $bi.UriSource = New-Object Uri($FilePath)
+        $bi.EndInit()
+        $bi.Freeze()
+        $ImgControl.Source = $bi
+        if ($ImgBox) { $ImgBox.Visibility = 'Visible' }
+    } catch { }
+}
+
+function Request-BrowseCardImage([string]$Url, $ImgControl, $ImgBox) {
+    if (-not $Url -or -not $ImgControl -or -not (Get-Command Get-CachedModImagePath -ErrorAction SilentlyContinue)) { return }
+    $ImgControl.Tag = $Url   # (The page of one mod has a single picture: one that comes late must not land on the next mod's page.)
+    $paths = Get-BrowseCachePaths
+    $cached = Get-CachedModImagePath $paths.ImageCache $Url
+    if ($cached -and [IO.File]::Exists($cached)) {
+        Set-BrowseImageFromFile $ImgControl $ImgBox $cached
+        return
+    }
+    if ($Snapshot -or $SelfTest -or -not $window -or -not $window.IsVisible) { return }
+    if ($script:BrowseImagePending.ContainsKey($Url)) { [void]$script:BrowseImagePending[$Url].Add(@{ Img = $ImgControl; Box = $ImgBox }); return }
+    $script:BrowseImagePending[$Url] = New-Object System.Collections.ArrayList
+    [void]$script:BrowseImagePending[$Url].Add(@{ Img = $ImgControl; Box = $ImgBox })
+    $script:BrowseImageQueue.Enqueue(@{ Url = $Url; CacheDir = $paths.ImageCache })
+    Start-BrowseImagePump
+}
+
+function Start-BrowseImagePump {
+    while ($script:BrowseImageActive -lt 2 -and $script:BrowseImageQueue.Count -gt 0) {
+        $job = $script:BrowseImageQueue.Dequeue()
+        $script:BrowseImageActive++
+        $testHosts = if ($script:BrowseTestOverrides -and $script:BrowseTestOverrides.TestHosts) { @($script:BrowseTestOverrides.TestHosts) } else { @() }
+        $fnList = @('Test-PrivateOrLoopbackHost', 'Test-SafeHttpsUrl', 'Invoke-BrowseHttpFetch', 'Get-StringSha256Hex', 'Test-ImageHeaderBytes', 'Get-CachedModImagePath', 'Invoke-TrimModImageCache', 'Invoke-FetchModImage')
+        $vars = @{ BrowseModsUserAgent = $BrowseModsUserAgent; BrowseModsImageMaxBytes = $BrowseModsImageMaxBytes; BrowseModsImageCacheMaxBytes = $BrowseModsImageCacheMaxBytes }
+        Start-Background {
+            param([string]$u, [string]$cdir, [string[]]$th)
+            $r = try { Invoke-FetchModImage -Url $u -CacheDir $cdir -TestHosts $th } catch { @{ Ok = $false; Path = ''; Error = $_.Exception.Message } }
+            return @{ Url = $u; Path = $(if ($r -and $r.Ok) { [string]$r.Path } else { '' }) }
+        } @($job.Url, $job.CacheDir, $testHosts) {
+            param($res, $err)
+            $script:BrowseImageActive = [Math]::Max(0, $script:BrowseImageActive - 1)
+            if ($res -and $res.Url) {
+                $url = [string]$res.Url
+                $waiting = @($script:BrowseImagePending[$url])
+                $script:BrowseImagePending.Remove($url)
+                if ($res.Path) { foreach ($w in $waiting) { if ($w -and $w.Img.Tag -ceq $url) { Set-BrowseImageFromFile $w.Img $w.Box ([string]$res.Path) } } }
+            }
+            Start-BrowseImagePump
+        } $fnList $vars
+    }
+}
+
+function New-BrowseActionButtons($Mod, $InstallStatus, [string]$Lang, $State = $null, [switch]$OnCard) {
+    $panel = New-Object Windows.Controls.WrapPanel
+    $panel.VerticalAlignment = 'Center'
+    $srcType = [string]$Mod.Source.Type
+    if ($null -eq $State) { $State = (Get-NativeModsNow).State }
+
+    if ($srcType -eq 'builtin' -and $Mod.Source.Key -eq 'replay-editor') {
+        $man = Read-InstalledBrowseMods $State
+        $re = Get-BuiltinReplayEditorStatus $repo $State $man
+        if (-not $re.Installed) {
+            if ($re.Package.State -eq 'ready') {
+                $inst = New-Object Windows.Controls.Button
+                $inst.Style = $ui.RootBorder.FindResource('AccentBtn')
+                $inst.Content = Get-BrowseModsText 'btn_install' @() $Lang
+                $inst.Padding = New-Object Windows.Thickness(15, 7, 15, 7)
+                $inst.IsEnabled = -not $script:ReadOnlyMode -and -not $script:BrowseBusy
+                $inst.Tag = $Mod
+                $inst.Add_Click({ param($s, $e) $e.Handled = $true; Start-BuiltinReplayEditorInstall $s.Tag })
+                [void]$panel.Children.Add($inst)
+            } elseif ($re.Package.State -eq 'soon') {
+                [void]$panel.Children.Add((New-BrowsePill (Get-BrowseModsText 'btn_coming_soon' @() $Lang) 'Pill'))
+            } elseif (-not $OnCard) {
+                $note = New-BrowsePill (Get-BrowseModsText $(if ($re.Package.State -eq 'damaged') { 'replay_damaged' } else { 'replay_missing' }) @() $Lang) 'PillWarn'
+                [void]$panel.Children.Add($note)
+            }
+            return $panel
+        }
+        # Installed built-in Replay Editor: status pill, On/Off switch, optional Update, optional Get/Retry FFmpeg, Remove
+        $waitKey = if ($re.Enabled) { Get-BrowseModWaitKey $Mod $State } else { '' }
+        if (-not $re.Enabled) {
+            [void]$panel.Children.Add((New-BrowsePill (Get-BrowseModsText 'state_off' @() $Lang) 'Pill'))
+        } elseif ($waitKey) {
+            [void]$panel.Children.Add((New-BrowsePill (Get-BrowseModsText $waitKey @() $Lang) 'PillWarn'))
+        } else {
+            [void]$panel.Children.Add((New-BrowsePill (Get-BrowseModsText 'btn_installed' @() $Lang) 'PillOk'))
+        }
+        $tog = New-Object Windows.Controls.Button
+        $tog.Style = $ui.RootBorder.FindResource('Btn')
+        $tog.Content = Get-BrowseModsText $(if ($re.Enabled) { 'btn_switch_off' } else { 'btn_switch_on' }) @() $Lang
+        $tog.Padding = New-Object Windows.Thickness(12, 7, 12, 7); $tog.Margin = New-Object Windows.Thickness(0, 0, 6, 4)
+        $tog.IsEnabled = -not $script:ReadOnlyMode -and -not $script:BrowseBusy
+        $tog.Tag = @{ Mod = $Mod; WantOn = (-not $re.Enabled) }
+        $tog.Add_Click({ param($s, $e) $e.Handled = $true; Invoke-BrowseModToggle $s.Tag.Mod ([bool]$s.Tag.WantOn) })
+        [void]$panel.Children.Add($tog)
+        if ($re.HasUpdate) {
+            $upd = New-Object Windows.Controls.Button
+            $upd.Style = $ui.RootBorder.FindResource('AccentBtn')
+            $upd.Content = Get-BrowseModsText 'btn_update' @() $Lang
+            $upd.Padding = New-Object Windows.Thickness(12, 7, 12, 7); $upd.Margin = New-Object Windows.Thickness(0, 0, 6, 4)
+            $upd.IsEnabled = -not $script:ReadOnlyMode -and -not $script:BrowseBusy
+            $upd.Tag = $Mod
+            $upd.Add_Click({ param($s, $e) $e.Handled = $true; Start-BuiltinReplayEditorInstall $s.Tag -IsUpdate })
+            [void]$panel.Children.Add($upd)
+        }
+        if (-not $re.HasFfmpeg) {
+            $ff = New-Object Windows.Controls.Button
+            $ff.Style = $ui.RootBorder.FindResource('Btn')
+            $ff.Content = Get-BrowseModsText $(if ($script:BrowseReplayFfmpegTried) { 'replay_ffmpeg_retry' } else { 'replay_ffmpeg_btn' }) @() $Lang
+            $ff.Padding = New-Object Windows.Thickness(12, 7, 12, 7); $ff.Margin = New-Object Windows.Thickness(0, 0, 6, 4)
+            $ff.IsEnabled = -not $script:ReadOnlyMode -and -not $script:BrowseBusy
+            $ff.Add_Click({ param($s, $e) $e.Handled = $true; Start-BuiltinReplayEditorFfmpeg })
+            [void]$panel.Children.Add($ff)
+        }
+        $rem = New-Object Windows.Controls.Button
+        $rem.Style = $ui.RootBorder.FindResource('DangerBtn')
+        $rem.Content = Get-BrowseModsText 'btn_remove' @() $Lang
+        $rem.Padding = New-Object Windows.Thickness(12, 7, 12, 7); $rem.Margin = New-Object Windows.Thickness(0, 0, 0, 4)
+        $rem.IsEnabled = -not $script:ReadOnlyMode -and -not $script:BrowseBusy
+        $rem.Tag = $Mod
+        $rem.Add_Click({ param($s, $e) $e.Handled = $true; Invoke-BuiltinReplayEditorRemove $s.Tag })
+        [void]$panel.Children.Add($rem)
+        return $panel
+    }
+
+    if ($srcType -eq 'builtin') {
+        $avail = Test-BuiltinModAvailable ([string]$Mod.Source.Key) $repo
+        $btn = New-Object Windows.Controls.Button
+        $btn.Style = $ui.RootBorder.FindResource('Btn')
+        $btn.Content = Get-BrowseModsText $(if ($avail) { 'btn_installed' } else { 'btn_coming_soon' }) @() $Lang
+        $btn.Padding = New-Object Windows.Thickness(14, 7, 14, 7)
+        $btn.IsEnabled = $false
+        [void]$panel.Children.Add($btn)
+        return $panel
+    }
+    if ($srcType -eq 'link') {
+        $btn = New-Object Windows.Controls.Button
+        $btn.Style = $ui.RootBorder.FindResource('Btn')
+        $btn.Content = Get-BrowseModsText 'btn_open_page' @() $Lang
+        $btn.Padding = New-Object Windows.Thickness(14, 7, 14, 7)
+        $btn.ToolTip = [string]$Mod.Source.Url
+        $btn.Tag = [string]$Mod.Source.Url
+        $btn.Add_Click({ param($s, $e) $e.Handled = $true; Open-BrowseSafeUrl ([string]$s.Tag) })
+        [void]$panel.Children.Add($btn)
+        return $panel
+    }
+    if ($InstallStatus -and $InstallStatus.Installed) {
+        $waitKey = if ($InstallStatus.Enabled) { Get-BrowseModWaitKey $Mod $State } else { '' }
+        if (-not $InstallStatus.Enabled) {
+            [void]$panel.Children.Add((New-BrowsePill (Get-BrowseModsText 'state_off' @() $Lang) 'Pill'))
+        } elseif ($waitKey) {
+            [void]$panel.Children.Add((New-BrowsePill (Get-BrowseModsText $waitKey @() $Lang) 'PillWarn'))
+        } elseif (-not $InstallStatus.HasUpdate) {
+            $badge = New-BrowsePill (Get-BrowseModsText 'btn_installed' @() $Lang) 'PillOk'
+            $badge.Margin = New-Object Windows.Thickness(0, 0, 8, 4)
+            [void]$panel.Children.Add($badge)
+        }
+        $tog = New-Object Windows.Controls.Button
+        $tog.Style = $ui.RootBorder.FindResource('Btn')
+        $tog.Content = Get-BrowseModsText $(if ($InstallStatus.Enabled) { 'btn_switch_off' } else { 'btn_switch_on' }) @() $Lang
+        $tog.Padding = New-Object Windows.Thickness(12, 7, 12, 7)
+        $tog.Margin = New-Object Windows.Thickness(0, 0, 6, 4)
+        $tog.IsEnabled = -not $script:ReadOnlyMode -and -not $script:BrowseBusy
+        $tog.Tag = @{ Mod = $Mod; WantOn = (-not $InstallStatus.Enabled) }
+        $tog.Add_Click({ param($s, $e) $e.Handled = $true; Invoke-BrowseModToggle $s.Tag.Mod ([bool]$s.Tag.WantOn) })
+        [void]$panel.Children.Add($tog)
+        if ($InstallStatus.HasUpdate) {
+            $upd = New-Object Windows.Controls.Button
+            $upd.Style = $ui.RootBorder.FindResource('AccentBtn')
+            $upd.Content = Get-BrowseModsText 'btn_update' @() $Lang
+            $upd.Padding = New-Object Windows.Thickness(14, 7, 14, 7)
+            $upd.Margin = New-Object Windows.Thickness(0, 0, 6, 4)
+            $upd.IsEnabled = -not $script:ReadOnlyMode -and -not $script:BrowseBusy
+            $upd.Tag = $Mod
+            $upd.Add_Click({ param($s, $e) $e.Handled = $true; Start-BrowseModInstall $s.Tag -IsUpdate })
+            [void]$panel.Children.Add($upd)
+        }
+        $rem = New-Object Windows.Controls.Button
+        $rem.Style = $ui.RootBorder.FindResource('DangerBtn')
+        $rem.Content = Get-BrowseModsText 'btn_remove' @() $Lang
+        $rem.Padding = New-Object Windows.Thickness(12, 7, 12, 7)
+        $rem.Margin = New-Object Windows.Thickness(0, 0, 0, 4)
+        $rem.IsEnabled = -not $script:ReadOnlyMode -and -not $script:BrowseBusy
+        $rem.Tag = $Mod
+        $rem.Add_Click({ param($s, $e) $e.Handled = $true; Invoke-BrowseModRemove $s.Tag })
+        [void]$panel.Children.Add($rem)
+    } else {
+        $inst = New-Object Windows.Controls.Button
+        $inst.Style = $ui.RootBorder.FindResource('AccentBtn')
+        $inst.Content = Get-BrowseModsText 'btn_install' @() $Lang
+        $inst.Padding = New-Object Windows.Thickness(15, 7, 15, 7)
+        $inst.IsEnabled = -not $script:ReadOnlyMode -and -not $script:BrowseBusy
+        $inst.Tag = $Mod
+        $inst.Add_Click({ param($s, $e) $e.Handled = $true; Start-BrowseModInstall $s.Tag })
+        [void]$panel.Children.Add($inst)
+    }
+    return $panel
+}
+
+function New-BrowseModCard($Mod, $InstallStatus, [string]$Lang, $State = $null, [hashtable]$Favs = $null, [hashtable]$Manifest = $null) {
+    $card = New-Object Windows.Controls.Border
+    $card.Style = $ui.RootBorder.FindResource('Card')
+    $card.Margin = New-Object Windows.Thickness(0, 0, 0, 10)
+    $card.Padding = New-Object Windows.Thickness(16, 13, 16, 13)
+    $card.Cursor = [Windows.Input.Cursors]::Hand
+    $card.Tag = $Mod
+    $card.Add_MouseLeftButtonUp({
+            param($s, $e)
+            if ($e.OriginalSource -is [Windows.Controls.Primitives.ButtonBase]) { return }
+            $p = $e.OriginalSource
+            while ($p -and $p -ne $s) {
+                if ($p -is [Windows.Controls.Primitives.ButtonBase]) { return }
+                $p = [Windows.Media.VisualTreeHelper]::GetParent($p)
+            }
+            Show-BrowseModDetail $s.Tag
+        })
+
+    $outer = New-Object Windows.Controls.Grid
+    $cImg = New-Object Windows.Controls.ColumnDefinition; $cImg.Width = [Windows.GridLength]::Auto
+    $cMain = New-Object Windows.Controls.ColumnDefinition; $cMain.Width = New-Object Windows.GridLength(1, [Windows.GridUnitType]::Star)
+    $cAct = New-Object Windows.Controls.ColumnDefinition; $cAct.Width = [Windows.GridLength]::Auto
+    [void]$outer.ColumnDefinitions.Add($cImg)
+    [void]$outer.ColumnDefinitions.Add($cMain)
+    [void]$outer.ColumnDefinitions.Add($cAct)
+
+    if ($Mod.Image) {
+        $imgBox = New-Object Windows.Controls.Border
+        $imgBox.Width = 88; $imgBox.Height = 52; $imgBox.CornerRadius = New-Object Windows.CornerRadius(5)
+        $imgBox.Background = $Brush.cardBg; $imgBox.BorderBrush = $Brush.cardBd; $imgBox.BorderThickness = New-Object Windows.Thickness(1)
+        $imgBox.Margin = New-Object Windows.Thickness(0, 2, 14, 0); $imgBox.VerticalAlignment = 'Top'; $imgBox.ClipToBounds = $true
+        $imgBox.Visibility = 'Collapsed'
+        $img = New-Object Windows.Controls.Image; $img.Stretch = 'UniformToFill'
+        $imgBox.Child = $img
+        [Windows.Controls.Grid]::SetColumn($imgBox, 0)
+        [void]$outer.Children.Add($imgBox)
+        Request-BrowseCardImage ([string]$Mod.Image) $img $imgBox
+    }
+
+    $mid = New-Object Windows.Controls.StackPanel
+    $mid.Margin = New-Object Windows.Thickness(0, 0, 14, 0)
+    $mid.VerticalAlignment = 'Center'
+
+    $hdr = New-Object Windows.Controls.WrapPanel
+    $nameTb = New-Object Windows.Controls.TextBlock
+    $nameTb.Text = [string]$Mod.Name; $nameTb.FontSize = 15; $nameTb.FontWeight = 'SemiBold'; $nameTb.Foreground = $Brush.text
+    $nameTb.TextWrapping = 'Wrap'; $nameTb.Margin = New-Object Windows.Thickness(0, 0, 8, 2); $nameTb.VerticalAlignment = 'Center'
+    [void]$hdr.Children.Add($nameTb)
+
+    $authTb = New-Object Windows.Controls.TextBlock
+    $authTb.Text = Get-BrowseModsText 'by_author' @($Mod.Author) $Lang; $authTb.FontSize = 12.5; $authTb.Foreground = $Brush.muted
+    $authTb.Margin = New-Object Windows.Thickness(0, 1, 8, 2); $authTb.VerticalAlignment = 'Center'
+    [void]$hdr.Children.Add($authTb)
+
+    if ($Mod.Approved) { [void]$hdr.Children.Add((New-BrowsePill (Get-BrowseModsText 'approved_badge' @() $Lang) 'PillAccent')) }
+    elseif ($Mod.Pinned) { [void]$hdr.Children.Add((New-BrowsePill (Get-BrowseModsText 'pinned_badge' @() $Lang) 'PillAccent')) }
+    [void]$hdr.Children.Add((New-BrowsePill (Get-BrowseModsText "cat_$($Mod.Category)" @() $Lang) 'Pill'))
+    $wk = Get-BrowseWorksPillInfo $Mod.Works $Lang
+    [void]$hdr.Children.Add((New-BrowsePill $wk.Text $wk.Style))
+    if ($InstallStatus -and $InstallStatus.ChangedByYou) {
+        [void]$hdr.Children.Add((New-BrowsePill (Get-BrowseModsText 'changed_by_you' @() $Lang) 'PillWarn'))
+    }
+    [void]$mid.Children.Add($hdr)
+
+    # Summary: two lines at the most on the card.
+    $sumTb = New-Object Windows.Controls.TextBlock
+    $sumTb.Text = [string]$Mod.Summary; $sumTb.FontSize = 13.5; $sumTb.Foreground = $Brush.muted
+    $sumTb.TextWrapping = 'Wrap'; $sumTb.TextTrimming = 'CharacterEllipsis'; $sumTb.LineHeight = 19; $sumTb.MaxHeight = 39
+    $sumTb.Margin = New-Object Windows.Thickness(0, 4, 0, 0)
+    [void]$mid.Children.Add($sumTb)
+
+    if ($Mod.Source.Type -eq 'builtin' -and $Mod.Source.Key -eq 'replay-editor') {
+        $reSub = New-Object Windows.Controls.TextBlock
+        $reSub.FontSize = 12; $reSub.Foreground = $Brush.muted; $reSub.TextWrapping = 'Wrap'; $reSub.Margin = New-Object Windows.Thickness(0, 3, 0, 0)
+        $reSt = if ($null -ne $State) { $State } else { (Get-NativeModsNow).State }
+        $reMan = if ($null -ne $Manifest) { $Manifest } else { Read-InstalledBrowseMods $reSt }
+        $reNow = Get-BuiltinReplayEditorStatus $repo $reSt $reMan
+        $extra = Get-BrowseModsText 'replay_keys' @() $Lang
+        if ($reNow.Package.State -eq 'missing') { $extra += "`n" + $reNow.Package.Error }
+        elseif ($reNow.Package.State -eq 'damaged') { $extra += "`n" + $reNow.Package.Error }
+        elseif ($reNow.Installed -and -not $reNow.HasFfmpeg) { $extra += '  ' + (Get-BrowseModsText 'replay_ffmpeg_need' @() $Lang) }
+        $reSub.Text = $extra
+        if ($reNow.Package.State -eq 'soon') { $reSub.Visibility = 'Collapsed' }
+        if ($reNow.Package.State -in 'missing', 'damaged') { $reSub.Foreground = $Brush.warn }
+        [void]$mid.Children.Add($reSub)
+    }
+
+    [Windows.Controls.Grid]::SetColumn($mid, 1)
+    [void]$outer.Children.Add($mid)
+
+    $right = New-Object Windows.Controls.StackPanel
+    $right.Orientation = 'Horizontal'; $right.VerticalAlignment = 'Center'
+    [void]$right.Children.Add((New-BrowseStarButton ([string]$Mod.Id) $Lang $Favs))
+    $detBtn = New-Object Windows.Controls.Button
+    $detBtn.Style = $ui.RootBorder.FindResource('GhostBtn')
+    $detBtn.Content = Get-BrowseModsText 'btn_details' @() $Lang
+    $detBtn.Padding = New-Object Windows.Thickness(10, 7, 10, 7)
+    $detBtn.Margin = New-Object Windows.Thickness(0, 0, 6, 0)
+    $detBtn.Tag = $Mod
+    $detBtn.Add_Click({ param($s, $e) $e.Handled = $true; Show-BrowseModDetail $s.Tag })
+    [void]$right.Children.Add($detBtn)
+    [void]$right.Children.Add((New-BrowseActionButtons $Mod $InstallStatus $Lang $State -OnCard))
+    [Windows.Controls.Grid]::SetColumn($right, 2)
+    [void]$outer.Children.Add($right)
+
+    $card.Child = $outer
+    return $card
+}
+
+function Show-BrowseModDetail($Mod) {
+    if (-not $Mod -or -not $ui.ModsBrowseDetailView) { return }
+    $lang = Get-AskLanguage
+    $script:BrowseDetailMod = $Mod
+    $now = Get-NativeModsNow
+    $manifest = Read-InstalledBrowseMods $now.State
+    $status = Get-BrowseModInstallStatus $Mod.Id $Mod.Tag $manifest $now.State
+
+    $ui.ModsBrowseListView.Visibility = 'Collapsed'
+    $ui.ModsBrowseDetailView.Visibility = 'Visible'
+    $ui.ModsBrowseDisclaimerBox.Visibility = 'Collapsed'  # the page of one mod has a line of its own
+    $ui.ModsBrowseDetailBack.Content = Get-BrowseModsText 'btn_back' @() $lang
+    $ui.ModsBrowseDetailName.Text = [string]$Mod.Name
+    $ui.ModsBrowseDetailAuthor.Text = Get-BrowseModsText 'by_author' @($Mod.Author) $lang
+
+    $ui.ModsBrowseDetailImgBox.Visibility = 'Collapsed'
+    $ui.ModsBrowseDetailImg.Source = $null
+    $ui.ModsBrowseDetailImg.Tag = ''
+    if ($Mod.Image) { Request-BrowseCardImage ([string]$Mod.Image) $ui.ModsBrowseDetailImg $ui.ModsBrowseDetailImgBox }
+
+    $ui.ModsBrowseDetailBadges.Children.Clear()
+    if ($Mod.Approved) { [void]$ui.ModsBrowseDetailBadges.Children.Add((New-BrowsePill (Get-BrowseModsText 'approved_badge' @() $lang) 'PillAccent')) }
+    elseif ($Mod.Pinned) { [void]$ui.ModsBrowseDetailBadges.Children.Add((New-BrowsePill (Get-BrowseModsText 'pinned_badge' @() $lang) 'PillAccent')) }
+    [void]$ui.ModsBrowseDetailBadges.Children.Add((New-BrowsePill (Get-BrowseModsText "cat_$($Mod.Category)" @() $lang) 'Pill'))
+    $wk = Get-BrowseWorksPillInfo $Mod.Works $lang
+    [void]$ui.ModsBrowseDetailBadges.Children.Add((New-BrowsePill $wk.Text $wk.Style))
+    if ($Mod.Needs -contains 'vise') { [void]$ui.ModsBrowseDetailBadges.Children.Add((New-BrowsePill (Get-BrowseModsText 'needs_vise' @() $lang) 'Pill')) }
+
+    $ui.ModsBrowseDetailDesc.Text = [string]$Mod.Description
+    if ($Mod.Why) {
+        $ui.ModsBrowseDetailWhy.Text = "$($wk.Text): $($Mod.Why)"
+        $ui.ModsBrowseDetailWhy.Foreground = (New-Object Windows.Media.BrushConverter).ConvertFromString($(if ($Mod.Works -eq 'tested') { '#5EE08C' } else { '#F5C96B' }))
+        $ui.ModsBrowseDetailWhy.Visibility = 'Visible'
+    } else {
+        $ui.ModsBrowseDetailWhy.Visibility = 'Collapsed'
+    }
+    $isReplay = ($Mod.Source.Type -eq 'builtin' -and $Mod.Source.Key -eq 'replay-editor')
+    $reInfo = if ($isReplay) { Get-BuiltinReplayEditorStatus $repo $now.State $manifest } else { $null }
+    if ($isReplay) {
+        $noteLines = @(Get-BrowseModsText 'replay_keys' @() $lang)
+        if ($reInfo.Package.State -eq 'missing') { $noteLines += $reInfo.Package.Error }
+        elseif ($reInfo.Package.State -eq 'damaged') { $noteLines += $reInfo.Package.Error }
+        elseif ($reInfo.Installed -and -not $reInfo.HasFfmpeg) { $noteLines += Get-BrowseModsText 'replay_ffmpeg_need' @() $lang }
+        if ($Mod.Notes) { $noteLines += $Mod.Notes }
+        if ($reInfo.Package.State -eq 'soon') { $noteLines = @($reInfo.Package.Error) }
+        $ui.ModsBrowseDetailNotes.Text = $noteLines -join "`n"
+        $ui.ModsBrowseDetailNotes.Visibility = 'Visible'
+    } elseif ($Mod.Notes) {
+        $ui.ModsBrowseDetailNotes.Text = "$(Get-BrowseModsText 'detail_notes' @() $lang): $($Mod.Notes)"
+        $ui.ModsBrowseDetailNotes.Visibility = 'Visible'
+    } elseif ($Mod.Source.Type -eq 'builtin') {
+        $avail = Test-BuiltinModAvailable ([string]$Mod.Source.Key) $repo
+        $ui.ModsBrowseDetailNotes.Text = Get-BrowseModsText $(if ($avail) { 'builtin_ready' } else { 'builtin_soon' }) @() $lang
+        $ui.ModsBrowseDetailNotes.Visibility = 'Visible'
+    } else {
+        $ui.ModsBrowseDetailNotes.Visibility = 'Collapsed'
+    }
+
+    $ui.ModsBrowseDetailMeta.Children.Clear()
+    $addMeta = {
+        param([string]$Label, [string]$Val)
+        if (-not $Val) { return }
+        $g = New-Object Windows.Controls.Grid; $g.Margin = New-Object Windows.Thickness(0, 2, 0, 2)
+        $c0 = New-Object Windows.Controls.ColumnDefinition; $c0.Width = New-Object Windows.GridLength(140)
+        $c1 = New-Object Windows.Controls.ColumnDefinition; $c1.Width = New-Object Windows.GridLength(1, [Windows.GridUnitType]::Star)
+        [void]$g.ColumnDefinitions.Add($c0); [void]$g.ColumnDefinitions.Add($c1)
+        $l = New-Object Windows.Controls.TextBlock; $l.Text = $Label; $l.FontSize = 13; $l.Foreground = $Brush.muted
+        $v = New-Object Windows.Controls.TextBlock; $v.Text = $Val; $v.FontSize = 13; $v.Foreground = $Brush.text; $v.TextWrapping = 'Wrap'
+        [Windows.Controls.Grid]::SetColumn($v, 1)
+        [void]$g.Children.Add($l); [void]$g.Children.Add($v)
+        [void]$ui.ModsBrowseDetailMeta.Children.Add($g)
+    }
+    & $addMeta (Get-BrowseModsText 'detail_author' @() $lang) ([string]$Mod.Author)
+    & $addMeta (Get-BrowseModsText 'detail_licence' @() $lang) ([string]$Mod.Licence)
+    $verStr = if ($isReplay -and $reInfo.ShippedVersion) { [string]$reInfo.ShippedVersion } elseif ($Mod.Tag) { [string]$Mod.Tag } else { '' }
+    if ($isReplay -and $reInfo.Installed -and $reInfo.InstalledVersion -and $reInfo.ShippedVersion -and $reInfo.InstalledVersion -cne $reInfo.ShippedVersion) { $verStr = "$($reInfo.InstalledVersion) -> $($reInfo.ShippedVersion)" }
+    elseif ($status.Installed -and $status.Tag -and $status.Tag -cne $Mod.Tag) { $verStr = "$($status.Tag) -> $($Mod.Tag)" }
+    & $addMeta (Get-BrowseModsText 'detail_version' @() $lang) $verStr
+    & $addMeta (Get-BrowseModsText 'detail_date' @() $lang) ([string]$Mod.Date)
+    if ($isReplay -and $reInfo.Package.DllBytes -gt 0) { & $addMeta (Get-BrowseModsText 'detail_size' @() $lang) (Format-ModSize ([int64]$reInfo.Package.DllBytes)) }
+    elseif ($Mod.Size -gt 0) { & $addMeta (Get-BrowseModsText 'detail_size' @() $lang) (Format-ModSize ([int64]$Mod.Size)) }
+    $needsStr = if ($Mod.Needs -and $Mod.Needs.Count -gt 0) { ($Mod.Needs -join ', ').ToUpperInvariant() } else { Get-BrowseModsText 'detail_none' @() $lang }
+    & $addMeta (Get-BrowseModsText 'detail_needs' @() $lang) $needsStr
+    & $addMeta (Get-BrowseModsText 'detail_status' @() $lang) ($wk.Text + $(if ($Mod.Why) { " -- $($Mod.Why)" } else { '' }))
+
+    if ($status.ChangedByYou) {
+        $ui.ModsBrowseDetailChanged.Text = "$(Get-BrowseModsText 'changed_by_you' @() $lang): $(Get-BrowseModsText 'changed_note' @() $lang) ($($status.ChangedFiles -join ', '))"
+        $ui.ModsBrowseDetailChanged.Visibility = 'Visible'
+    } else {
+        $ui.ModsBrowseDetailChanged.Visibility = 'Collapsed'
+    }
+
+    # Non-contradictory risk line above Install button:
+    # - Replay Editor (our own mod): leave out "not affiliated".
+    # - Approved third-party mod: "Made by {author}, not by Xiaohu. Install at your own risk."
+    # - All other mods: "Install at your own risk. Not affiliated with Xiaohu."
+    if ($isReplay) {
+        $ui.ModsBrowseDetailRisk.Text = ''
+        $ui.ModsBrowseDetailRisk.Visibility = 'Collapsed'
+    } elseif ($Mod.Approved) {
+        $ui.ModsBrowseDetailRisk.Text = Get-BrowseModsText 'approved_third_risk' @($Mod.Author) $lang
+        $ui.ModsBrowseDetailRisk.Visibility = 'Visible'
+    } else {
+        $ui.ModsBrowseDetailRisk.Text = Get-BrowseModsText 'disclaimer' @() $lang
+        $ui.ModsBrowseDetailRisk.Visibility = 'Visible'
+    }
+
+    $ui.ModsBrowseDetailActions.Children.Clear()
+    [void]$ui.ModsBrowseDetailActions.Children.Add((New-BrowseStarButton ([string]$Mod.Id) $lang))
+    [void]$ui.ModsBrowseDetailActions.Children.Add((New-BrowseActionButtons $Mod $status $lang $now.State))
+    $pageUrl = if ($Mod.Homepage) { [string]$Mod.Homepage } elseif ($Mod.Source.Type -eq 'link') { [string]$Mod.Source.Url } else { '' }
+    if ($pageUrl) {
+        $linkBtn = New-Object Windows.Controls.Button
+        $linkBtn.Style = $ui.RootBorder.FindResource('Btn')
+        $linkBtn.Content = Get-BrowseModsText 'btn_creator_page' @() $lang
+        $linkBtn.Padding = New-Object Windows.Thickness(13, 7, 13, 7)
+        $linkBtn.Margin = New-Object Windows.Thickness(8, 0, 0, 4)
+        $linkBtn.ToolTip = $pageUrl
+        $linkBtn.Tag = $pageUrl
+        $linkBtn.Add_Click({ param($s, $e) Open-BrowseSafeUrl ([string]$s.Tag) })
+        [void]$ui.ModsBrowseDetailActions.Children.Add($linkBtn)
+    }
+}
+
+function Close-BrowseModDetail {
+    $script:BrowseDetailMod = $null
+    if ($ui.ModsBrowseDetailView) { $ui.ModsBrowseDetailView.Visibility = 'Collapsed' }
+    if ($ui.ModsBrowseListView) { $ui.ModsBrowseListView.Visibility = 'Visible' }
+    if ($ui.ModsBrowseDisclaimerBox) { $ui.ModsBrowseDisclaimerBox.Visibility = 'Visible' }
+}
+
+function Append-BrowseCardsBatch([int]$BatchSize = $BrowseModsBatchSize) {
+    if (-not $ui.ModsBrowseCardsHost) { return }
+    $lang = Get-AskLanguage
+    $now = Get-NativeModsNow
+    $manifest = Read-InstalledBrowseMods $now.State
+    $favs = if (Get-Command Read-ModFavourites -ErrorAction SilentlyContinue) { Read-ModFavourites $now.Place } else { @{} }
+    $total = $script:BrowseFiltered.Count
+    $end = [Math]::Min($total, $script:BrowseShownCount + $BatchSize)
+    for ($i = $script:BrowseShownCount; $i -lt $end; $i++) {
+        $m = $script:BrowseFiltered[$i]
+        $st = Get-BrowseModInstallStatus $m.Id $m.Tag $manifest $now.State
+        [void]$ui.ModsBrowseCardsHost.Children.Add((New-BrowseModCard $m $st $lang $now.State $favs $manifest))
+    }
+    $script:BrowseShownCount = $end
+    if ($total -eq 0) {
+        $ui.ModsBrowseCountText.Text = Get-BrowseModsText 'count_all' @(0) $lang
+        $ui.ModsBrowseMoreBtn.Visibility = 'Collapsed'
+        $ui.ModsBrowseEmptyText.Text = Get-BrowseModsText $(if ($script:BrowseCatalog -and $script:BrowseCatalog.Mods.Count -gt 0) { 'empty_filter' } else { 'empty_catalog' }) @() $lang
+        $ui.ModsBrowseEmptyText.Visibility = 'Visible'
+    } else {
+        $ui.ModsBrowseEmptyText.Visibility = 'Collapsed'
+        $ui.ModsBrowseCountText.Text = if ($script:BrowseShownCount -lt $total) { Get-BrowseModsText 'count_shown' @($script:BrowseShownCount, $total) $lang } else { Get-BrowseModsText 'count_all' @($total) $lang }
+        if ($script:BrowseShownCount -lt $total) {
+            $ui.ModsBrowseMoreBtn.Content = Get-BrowseModsText 'btn_show_more' @($script:BrowseShownCount, $total) $lang
+            $ui.ModsBrowseMoreBtn.Visibility = 'Visible'
+        } else {
+            $ui.ModsBrowseMoreBtn.Visibility = 'Collapsed'
+        }
+    }
+}
+
+function Update-BrowseCardsList {
+    if (-not $ui.ModsBrowseCardsHost -or -not (Get-Command Select-BrowseMods -ErrorAction SilentlyContinue)) { return }
+    $mods = if ($script:BrowseCatalog -and $script:BrowseCatalog.Mods) { $script:BrowseCatalog.Mods } else { @() }
+    $q = if ($ui.ModsBrowseSearch) { [string]$ui.ModsBrowseSearch.Text } else { '' }
+    $oneClick = [bool]($ui.ModsBrowseOneClickChk -and $ui.ModsBrowseOneClickChk.IsChecked)
+    $hideUns = [bool]($ui.ModsBrowseHideUnsureChk -and $ui.ModsBrowseHideUnsureChk.IsChecked)
+    $favsOnly = [bool]($ui.ModsBrowseFavsChk -and $ui.ModsBrowseFavsChk.IsChecked)
+    $favs = if ($favsOnly -and (Get-Command Read-ModFavourites -ErrorAction SilentlyContinue)) { Read-ModFavourites (Get-NativeModsNow).Place } else { $null }
+    $script:BrowseFiltered = @(Select-BrowseMods -Mods $mods -Query $q -Category $script:BrowseCategory -Sort $script:BrowseSortMode -OneClickOnly $oneClick -HideUnsure $hideUns -FavouritesOnly $favsOnly -Favourites $favs)
+    $ui.ModsBrowseCardsHost.Children.Clear()
+    $script:BrowseShownCount = 0
+    Append-BrowseCardsBatch $BrowseModsBatchSize
+}
+
+function Build-BrowseCategoryPills([string]$Lang) {
+    if (-not $ui.ModsBrowseCategoriesHost) { return }
+    $ui.ModsBrowseCategoriesHost.Children.Clear()
+    foreach ($cat in (@('all') + $BrowseModsCategories)) {
+        $rb = New-Object Windows.Controls.RadioButton
+        $rb.GroupName = 'ModsBrowseCat'
+        $rb.Style = $ui.RootBorder.FindResource('ScaleChoice')
+        $rb.Margin = New-Object Windows.Thickness(0, 0, 6, 6)
+        $rb.Padding = New-Object Windows.Thickness(12, 6, 12, 6)
+        $rb.Tag = $cat
+        $rb.IsChecked = ($script:BrowseCategory -eq $cat)
+        $tb = New-Object Windows.Controls.TextBlock
+        $tb.Text = Get-BrowseModsText "cat_$cat" @() $Lang
+        $tb.FontSize = 13; $tb.FontWeight = 'SemiBold'
+        $rb.Content = $tb
+        [Windows.Automation.AutomationProperties]::SetName($rb, $tb.Text)
+        $rb.Add_Click({ param($s, $e) $script:BrowseCategory = [string]$s.Tag; Close-BrowseModDetail; Update-BrowseCardsList })
+        [void]$ui.ModsBrowseCategoriesHost.Children.Add($rb)
+    }
+}
+
+function Start-BrowseCatalogRefresh([switch]$Manual) {
+    if ($script:BrowseCatalogRefreshing -or $Snapshot -or $SelfTest) { return }
+    $script:BrowseCatalogRefreshing = $true
+    $script:BrowseCatalogRefreshedOnce = $true
+    if ($ui.ModsBrowseRefreshBtn) { $ui.ModsBrowseRefreshBtn.IsEnabled = $false }
+    $paths = Get-BrowseCachePaths
+    $shippedUpdated = if ($script:BrowseCatalog -and $script:BrowseCatalog.Updated) { [string]$script:BrowseCatalog.Updated } else { '' }
+    $url = if ($script:BrowseTestOverrides -and $script:BrowseTestOverrides.CatalogUrl) { [string]$script:BrowseTestOverrides.CatalogUrl } else { $BrowseModsCatalogUrl }
+    $testHosts = if ($script:BrowseTestOverrides -and $script:BrowseTestOverrides.TestHosts) { @($script:BrowseTestOverrides.TestHosts) } else { @() }
+    $fnList = @('Test-PrivateOrLoopbackHost', 'Test-SafeHttpsUrl', 'Test-CatalogRelPath', 'Test-BrowseInstallTo', 'Resolve-ModWorksKind', 'ConvertFrom-ModsCatalog', 'Invoke-BrowseHttpFetch', 'Invoke-RefreshModsCatalog')
+    $vars = @{
+        BrowseModsCatalogUrl      = $BrowseModsCatalogUrl
+        BrowseModsApprovedOriginPrefix = $BrowseModsApprovedOriginPrefix
+        BrowseModsCatalogMaxBytes = $BrowseModsCatalogMaxBytes
+        BrowseModsDownloadMaxBytes = $BrowseModsDownloadMaxBytes
+        BrowseModsMaxEntries      = $BrowseModsMaxEntries
+        BrowseModsUserAgent       = $BrowseModsUserAgent
+        BrowseModsCatalogHosts    = $BrowseModsCatalogHosts
+        BrowseModsCategories      = $BrowseModsCategories
+        BrowseModsAllowedTo       = $BrowseModsAllowedTo
+    }
+    $script:BrowseRefreshManual = [bool]$Manual
+    Start-Background {
+        param([string]$u, [string]$cache, [string]$shipUpd, [string[]]$th)
+        Invoke-RefreshModsCatalog -Url $u -CachePath $cache -ShippedUpdated $shipUpd -TestHosts $th
+    } @($url, $paths.CatalogCache, $shippedUpdated, $testHosts) {
+        param($res, $err)
+        $script:BrowseCatalogRefreshing = $false
+        if ($ui.ModsBrowseRefreshBtn) { $ui.ModsBrowseRefreshBtn.IsEnabled = $true }
+        $lang = Get-AskLanguage
+        if (-not $err -and $res -and $res.Ok -and $res.Catalog) {
+            $script:BrowseCatalog = $res.Catalog
+            $script:BrowseCatalogSource = 'remote'
+            if ($script:BrowseRefreshManual) { Set-BrowseStatus (Get-BrowseModsText 'refresh_ok' @($res.Catalog.Mods.Count) $lang) 'ok' }
+            else { Set-BrowseStatus '' }
+            Update-BrowseCardsList
+        } elseif ($res -and $res.Offline) {
+            Set-BrowseStatus (Get-BrowseModsText 'offline_note' @() $lang) 'muted'
+        } elseif ($script:BrowseRefreshManual) {
+            Set-BrowseStatus (Get-BrowseModsText 'refresh_failed' @() $lang) 'warn'
+        }
+    } $fnList $vars
+}
+
+function Update-BrowseModsUi([switch]$SyncLoad) {
+    if (-not $ui.ModsBrowsePanel -or -not (Get-Command Get-BrowseModsText -ErrorAction SilentlyContinue)) { return }
+    $lang = Get-AskLanguage
+    $ui.ModsBrowseDisclaimerText.Text = Get-BrowseModsText 'disclaimer' @() $lang
+    $ui.ModsBrowseSearchHint.Text = Get-BrowseModsText 'search_hint' @() $lang
+    $ui.ModsBrowseSearchHint.Visibility = if ($ui.ModsBrowseSearch.Text) { 'Collapsed' } else { 'Visible' }
+    $ui.ModsBrowseOneClickChk.Content = Get-BrowseModsText 'filter_oneclick' @() $lang
+    $ui.ModsBrowseHideUnsureChk.Content = Get-BrowseModsText 'filter_hide_uns' @() $lang
+    if ($ui.ModsBrowseFavsChk) { $ui.ModsBrowseFavsChk.Content = Get-BrowseModsText 'filter_favs' @() $lang }
+    $ui.ModsBrowseRefreshBtn.Content = Get-BrowseModsText 'refresh_list' @() $lang
+
+    $script:BrowseSyncing = $true
+    try {
+        $ui.ModsBrowseSort.Items.Clear()
+        foreach ($pair in @('popular', 'sort_popular'), @('name', 'sort_name'), @('newest', 'sort_newest')) {
+            $ci = New-Object Windows.Controls.ComboBoxItem
+            $ci.Tag = $pair[0]
+            $ci.Content = Get-BrowseModsText $pair[1] @() $lang
+            [void]$ui.ModsBrowseSort.Items.Add($ci)
+            if ($pair[0] -eq $script:BrowseSortMode) { $ui.ModsBrowseSort.SelectedItem = $ci }
+        }
+    } finally { $script:BrowseSyncing = $false }
+
+    Build-BrowseCategoryPills $lang
+
+    if (-not $script:BrowseCatalogLoaded) {
+        $paths = Get-BrowseCachePaths
+        $overridePath = if ($Snapshot -and $SnapshotCatalog) { $SnapshotCatalog } else { '' }
+        if ($SyncLoad -or $SelfTest -or $Snapshot -or -not $window -or -not $window.IsVisible) {
+            $eff = Get-EffectiveModsCatalog $repo $paths.CatalogCache $overridePath
+            $script:BrowseCatalog = $eff.Catalog
+            $script:BrowseCatalogSource = $eff.Source
+            $script:BrowseCatalogLoaded = $true
+            Update-BrowseCardsList
+        } else {
+            $ui.ModsBrowseEmptyText.Text = Get-BrowseModsText 'loading_list' @() $lang
+            $ui.ModsBrowseEmptyText.Visibility = 'Visible'
+            $fnList = @('Test-PrivateOrLoopbackHost', 'Test-SafeHttpsUrl', 'Test-CatalogRelPath', 'Test-BrowseInstallTo', 'Resolve-ModWorksKind', 'ConvertFrom-ModsCatalog', 'Read-ModsCatalogFile', 'Get-EffectiveModsCatalog')
+            $vars = @{
+                BrowseModsCatalogMaxBytes  = $BrowseModsCatalogMaxBytes
+                BrowseModsDownloadMaxBytes = $BrowseModsDownloadMaxBytes
+                BrowseModsMaxEntries       = $BrowseModsMaxEntries
+                BrowseModsCategories       = $BrowseModsCategories
+                BrowseModsAllowedTo        = $BrowseModsAllowedTo
+            }
+            Start-Background {
+                param([string]$r, [string]$c, [string]$ov)
+                Get-EffectiveModsCatalog $r $c $ov
+            } @($repo, $paths.CatalogCache, $overridePath) {
+                param($eff, $err)
+                $script:BrowseCatalogLoaded = $true
+                if (-not $err -and $eff -and $eff.Catalog) {
+                    $script:BrowseCatalog = $eff.Catalog
+                    $script:BrowseCatalogSource = $eff.Source
+                }
+                Update-BrowseCardsList
+                if (-not $script:BrowseCatalogRefreshedOnce) { Start-BrowseCatalogRefresh }
+            } $fnList $vars
+            return
+        }
+    } elseif ($script:BrowseDetailMod) {
+        Show-BrowseModDetail $script:BrowseDetailMod
+    } else {
+        Update-BrowseCardsList
+    }
+    if (-not $script:BrowseCatalogRefreshedOnce -and -not $Snapshot -and -not $SelfTest -and $window -and $window.IsVisible) {
+        Start-BrowseCatalogRefresh
+    }
+}
+
+function Confirm-BrowseFirstRisk([string]$Lang) {
+    if ($script:BrowseAccepted) { return $true }
+    try {
+        if ("$((Read-LauncherIni $script:SettingsDir)[$BrowseModsAcceptKey])" -eq '1') {
+            $script:BrowseAccepted = $true
+            return $true
+        }
+    } catch { }
+    $msg = (Get-BrowseModsText 'first_risk' @() $Lang) + "`n`n" + (Get-BrowseModsText 'first_risk_go' @() $Lang)
+    if (-not (Confirm-NativeMods $msg)) { return $false }
+    $script:BrowseAccepted = $true
+    try {
+        $h = Read-LauncherIni $script:SettingsDir
+        $h[$BrowseModsAcceptKey] = '1'
+        Write-LauncherIni $script:SettingsDir $h
+    } catch { }
+    return $true
+}
+
+function Offer-EnableModSwitches($Mod, [bool]$InstalledVise) {
+    $lang = Get-AskLanguage
+    $now = Get-NativeModsNow
+    $st = $now.State
+    $needsViseSwitch = ($InstalledVise -or ($Mod.Needs -contains 'vise') -or (@($Mod.Install | Where-Object { $_.To -like 'vise*' }).Count -gt 0))
+    $needsPlainSwitch = (@($Mod.Install | Where-Object { $_.To -eq 'mods' }).Count -gt 0)
+    if ($needsViseSwitch -and -not $st.ViseOn) {
+        if (Confirm-NativeMods (Get-BrowseModsText 'ask_enable_vise' @() $lang)) {
+            Invoke-NativeModsChange {
+                param($n)
+                [void](Set-NativeViseRow $n.Place)
+            }
+        }
+    }
+    if ($needsPlainSwitch -and -not $st.Plain) {
+        if (Confirm-NativeMods (Get-BrowseModsText 'ask_enable_mods' @() $lang)) {
+            Invoke-NativeModsChange {
+                param($n)
+                [void](Set-NativeModsRow $n.Place)
+            }
+        }
+    }
+}
+
+# What follows an install. (A function, and what it needs in $script:BrowseInstalling: a block made by GetNewClosure() has a $script: of its own,
+# and one called from there does not see the variables of Start-BrowseModInstall.)
+function Complete-BrowseModInstall([bool]$AllOk, $LastRes, [string]$ErrText) {
+    $job = $script:BrowseInstalling
+    $script:BrowseInstalling = $null
+    $script:BrowseBusy = $false
+    if ($script:BrowseProgressTimer) { $script:BrowseProgressTimer.Stop() }
+    if (-not $AllOk) {
+        $why = if ($ErrText) { $ErrText } elseif ($LastRes -and $LastRes.Error) { [string]$LastRes.Error } else { 'Unknown error.' }
+        Set-BrowseStatus (Get-BrowseModsText 'install_failed' @($why) $job.Lang) 'bad'
+    } else {
+        $okKey = if ($job.IsUpdate) { 'updated_ok' } else { 'installed_ok' }
+        Set-BrowseStatus (Get-BrowseModsText $okKey @($job.Mod.Name, $job.Mod.Source.Tag) $job.Lang) 'ok'
+        Offer-EnableModSwitches $job.Mod ([bool]$job.WithVise)
+    }
+    Update-ModsUi
+    if ($script:BrowseDetailMod) { Show-BrowseModDetail $script:BrowseDetailMod } else { Update-BrowseCardsList }
+}
+
+function Start-BrowseModInstall($Mod, [switch]$IsUpdate) {
+    if ($script:ReadOnlyMode -or $script:BrowseBusy -or -not $Mod) { return }
+    $lang = Get-AskLanguage
+    $now = Get-NativeModsNow
+    if ($now.Place.Trouble) { Set-BrowseStatus $now.Place.Trouble 'bad'; return }
+    if (Test-ModsGameRunning $now.Place) { Set-BrowseStatus (Get-BrowseModsText 'game_running' @() $lang) 'warn'; return }
+
+    $firstTime = -not $script:BrowseAccepted
+    if ($firstTime) {
+        try { if ("$((Read-LauncherIni $script:SettingsDir)[$BrowseModsAcceptKey])" -eq '1') { $firstTime = $false; $script:BrowseAccepted = $true } } catch { }
+    }
+    if (-not (Confirm-BrowseFirstRisk $lang)) { return }
+
+    # Re-check game running after confirmation dialog.
+    $now = Get-NativeModsNow
+    if (Test-ModsGameRunning $now.Place) { Set-BrowseStatus (Get-BrowseModsText 'game_running' @() $lang) 'warn'; return }
+
+    # Automatic save backup before the first install (uses existing Backup-GameSaves / New-StartBackup).
+    if ($firstTime) {
+        Set-BrowseStatus (Get-BrowseModsText 'backup_running' @() $lang) 'muted' 10
+        $bk = Invoke-BrowseModsSaveBackup $scripts $now.Place
+        if (-not $bk.Ok) {
+            if (-not (Confirm-NativeMods (Get-BrowseModsText 'backup_failed' @($bk.Error) $lang))) {
+                Set-BrowseStatus ''
+                return
+            }
+        } elseif (-not $bk.NoSaves) {
+            Set-BrowseStatus (Get-BrowseModsText 'backup_done' @() $lang) 'ok'
+        }
+    }
+
+    # If the mod needs VISE and VISE is not installed, offer to install VISE's official bundle first.
+    $queue = New-Object System.Collections.Generic.List[object]
+    $willInstallVise = $false
+    if ($Mod.Needs -contains 'vise' -and -not $now.State.ViseThere) {
+        $viseEntry = if ($script:BrowseCatalog -and $script:BrowseCatalog.Mods) {
+            @($script:BrowseCatalog.Mods | Where-Object { $_.Id -ieq 'vise' -and $_.Source.Type -eq 'github' }) | Select-Object -First 1
+        } else { $null }
+        if ($null -eq $viseEntry) {
+            Set-BrowseStatus (Get-BrowseModsText 'vise_no_entry' @($Mod.Name) $lang) 'warn'
+            return
+        }
+        if (-not (Confirm-NativeMods (Get-BrowseModsText 'ask_vise_install' @($Mod.Name) $lang))) { return }
+        $queue.Add($viseEntry)
+        $willInstallVise = $true
+    }
+    $queue.Add($Mod)
+
+    # Final running-game check before starting disk changes.
+    $now = Get-NativeModsNow
+    if (Test-ModsGameRunning $now.Place) { Set-BrowseStatus (Get-BrowseModsText 'game_running' @() $lang) 'warn'; return }
+
+    $paths = Get-BrowseCachePaths
+    $apiBase = if ($script:BrowseTestOverrides -and $script:BrowseTestOverrides.ApiBaseUrl) { [string]$script:BrowseTestOverrides.ApiBaseUrl } else { 'https://api.github.com' }
+    $webBase = if ($script:BrowseTestOverrides -and $script:BrowseTestOverrides.WebBaseUrl) { [string]$script:BrowseTestOverrides.WebBaseUrl } else { 'https://github.com' }
+    $testHosts = if ($script:BrowseTestOverrides -and $script:BrowseTestOverrides.TestHosts) { @($script:BrowseTestOverrides.TestHosts) } else { @() }
+
+    $script:BrowseInstalling = @{ Mod = $Mod; Lang = $lang; IsUpdate = [bool]$IsUpdate; WithVise = $willInstallVise }
+    $script:BrowseBusy = $true
+    Set-BrowseStatus (Get-BrowseModsText 'downloading' @($Mod.Name) $lang) 'muted' 5
+
+    # In headless test mode (no visible window), run synchronously so tests finish deterministically.
+    if ($SelfTest -or -not $window -or -not $window.IsVisible) {
+        $allOk = $true; $lastRes = $null; $errText = ''
+        foreach ($item in $queue) {
+            if (Test-ModsGameRunning (Get-NativeModsNow).Place) { $allOk = $false; $errText = Get-BrowseModsText 'game_running' @() $lang; break }
+            $lastRes = Install-BrowseMod -Mod $item -State (Get-NativeModsNow).State -StagingBaseDir $paths.StagingDir -ApiBaseUrl $apiBase -WebBaseUrl $webBase -TestHosts $testHosts
+            if (-not $lastRes.Ok) { $allOk = $false; break }
+        }
+        Complete-BrowseModInstall $allOk $lastRes $errText
+        return
+    }
+
+    $script:BrowseSyncProgress['Pct'] = 5
+    $script:BrowseSyncProgress['Text'] = Get-BrowseModsText 'downloading' @($Mod.Name) $lang
+    if (-not $script:BrowseProgressTimer) {
+        $script:BrowseProgressTimer = New-Object Windows.Threading.DispatcherTimer
+        $script:BrowseProgressTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+        $script:BrowseProgressTimer.Add_Tick({
+                if ($script:BrowseBusy) {
+                    Set-BrowseStatus ([string]$script:BrowseSyncProgress['Text']) 'muted' ([int]$script:BrowseSyncProgress['Pct'])
+                }
+            })
+    }
+    $script:BrowseProgressTimer.Start()
+
+    $fnList = @(
+        'Test-PrivateOrLoopbackHost', 'Test-SafeHttpsUrl', 'Test-CatalogRelPath', 'Invoke-BrowseHttpFetch',
+        'Get-FileSha256Hex', 'Resolve-ModGithubAssetUrl', 'Test-ModArchiveDigest', 'Test-BrowseZipEntrySafe',
+        'Expand-ModArchiveSafely', 'ConvertTo-GlobRegex', 'Get-GlobStaticPrefix', 'Resolve-BrowseInstallTarget', 'Test-BrowseInstallTo',
+        'Get-BrowseInstallPlan', 'Move-BrowseExistingToReplaced', 'Set-ModIniEntries', 'Get-BrowseManifestPath',
+        'Read-InstalledBrowseMods', 'Write-InstalledBrowseMods', 'Resolve-ManifestFilePath', 'Install-BrowseMod',
+        'Get-BrowseModsText', 'Get-BrowseModInstallStatus', 'Get-ModOffFilePath', 'Test-ModFileUsesOffSuffix', 'Remove-EmptyParentDirs',
+        'Get-BrowseFileKey', 'Get-BrowseSharedFiles', 'Test-BrowseFileLoads', 'Test-BrowseHasOwnLoader', 'Test-NativeModLink', 'Test-LinkFolder', 'Get-LinkTarget', 'ConvertTo-LongPath'
+    )
+    $vars = @{
+        BrowseModsUserAgent      = $BrowseModsUserAgent
+        BrowseModsGithubHosts    = $BrowseModsGithubHosts
+        BrowseModsZipMaxFiles    = $BrowseModsZipMaxFiles
+        BrowseModsZipMaxBytes    = $BrowseModsZipMaxBytes
+        BrowseModsBlockedExt     = $BrowseModsBlockedExt
+        BrowseModsManifestName   = $BrowseModsManifestName
+        BrowseModsEnglish        = $BrowseModsEnglish
+        BrowseModsAllowedTo      = $BrowseModsAllowedTo
+    }
+    $stateCopy = $now.State
+    $queueArr = $queue.ToArray()
+    Start-Background {
+        param($items, $st, $stage, $api, $web, $th, $sync)
+        $last = $null
+        foreach ($it in $items) {
+            $last = Install-BrowseMod -Mod $it -State $st -StagingBaseDir $stage -ApiBaseUrl $api -WebBaseUrl $web -TestHosts $th -OnProgress {
+                param($s, $p, $t)
+                $sync['Pct'] = $p; $sync['Text'] = $t
+            }
+            if (-not $last.Ok) { return $last }
+        }
+        return $last
+    } @($queueArr, $stateCopy, $paths.StagingDir, $apiBase, $webBase, $testHosts, $script:BrowseSyncProgress) {
+        param($res, $err)
+        Complete-BrowseModInstall ([bool](-not $err -and $res -and $res.Ok)) $res $err
+    } $fnList $vars
+}
+
+function Invoke-BrowseModToggle($Mod, [bool]$WantOn) {
+    if ($script:ReadOnlyMode -or $script:BrowseBusy -or -not $Mod) { return }
+    $lang = Get-AskLanguage
+    $now = Get-NativeModsNow
+    if ($now.Place.Trouble) { Set-BrowseStatus $now.Place.Trouble 'bad'; return }
+    $running = Test-ModsGameRunning $now.Place
+    $r = Set-BrowseModEnabled $Mod.Id $WantOn $now.State
+    if (-not $r.Ok) {
+        if ($r.Clash) { Set-BrowseStatus (Get-BrowseModsText 'switch_clash' @($Mod.Name) $lang) 'bad' }
+        else { Set-BrowseStatus (Get-BrowseModsText 'switch_failed' @($Mod.Name, $r.Error) $lang) 'bad' }
+    } else {
+        $base = Get-BrowseModsText $(if ($WantOn) { 'switched_on' } else { 'switched_off' }) @($Mod.Name) $lang
+        if ($running) { Set-BrowseStatus (Get-BrowseModsText 'switched_next_start' @($base) $lang) 'warn' }
+        else { Set-BrowseStatus $base 'ok' }
+    }
+    Update-ModsUi
+    if ($script:BrowseDetailMod) { Show-BrowseModDetail $script:BrowseDetailMod } else { Update-BrowseCardsList }
+}
+
+function Complete-BuiltinReplayEditorFfmpeg($Res, [string]$ErrText) {
+    $lang = Get-AskLanguage
+    $script:BrowseBusy = $false
+    if ($ErrText -or -not $Res -or -not $Res.Ok) {
+        $why = if ($ErrText) { $ErrText } elseif ($Res -and $Res.Error) { [string]$Res.Error } else { 'Unknown error.' }
+        Set-BrowseStatus (Get-BrowseModsText 'replay_ffmpeg_fail' @($why) $lang) 'warn'
+    } else {
+        Set-BrowseStatus (Get-BrowseModsText 'replay_ffmpeg_ok' @() $lang) 'ok'
+    }
+    Update-ModsUi
+    if ($script:BrowseDetailMod) { Show-BrowseModDetail $script:BrowseDetailMod } else { Update-BrowseCardsList }
+}
+
+function Start-BuiltinReplayEditorFfmpeg {
+    if ($script:ReadOnlyMode -or $script:BrowseBusy) { return }
+    $lang = Get-AskLanguage
+    $now = Get-NativeModsNow
+    if ($now.Place.Trouble) { Set-BrowseStatus $now.Place.Trouble 'bad'; return }
+    if (Test-ModsGameRunning $now.Place) { Set-BrowseStatus (Get-BrowseModsText 'game_running' @() $lang) 'warn'; return }
+    $script:BrowseReplayFfmpegTried = $true
+    $runner = if ($script:BrowseTestOverrides -and $script:BrowseTestOverrides.FfmpegRunner) { $script:BrowseTestOverrides.FfmpegRunner } else { $null }
+    $script:BrowseBusy = $true
+    Set-BrowseStatus (Get-BrowseModsText 'replay_ffmpeg_running' @() $lang) 'muted' 25
+    if ($SelfTest -or $null -ne $runner -or -not $window -or -not $window.IsVisible) {
+        $r = Invoke-BuiltinReplayEditorFfmpeg -ScriptsDir $scripts -State $now.State -Runner $runner
+        Complete-BuiltinReplayEditorFfmpeg $r $null
+        return
+    }
+    $fnList = @('Test-BuiltinReplayEditorFfmpeg', 'Invoke-BuiltinReplayEditorFfmpeg')
+    $vars = @{ BrowseModsReplayFfmpegFiles = $BrowseModsReplayFfmpegFiles }
+    Start-Background {
+        param([string]$sDir, $st)
+        Invoke-BuiltinReplayEditorFfmpeg -ScriptsDir $sDir -State $st
+    } @($scripts, $now.State) {
+        param($res, $err)
+        Complete-BuiltinReplayEditorFfmpeg $res $err
+    } $fnList $vars
+}
+
+function Start-BuiltinReplayEditorInstall($Mod, [switch]$IsUpdate) {
+    if ($script:ReadOnlyMode -or $script:BrowseBusy -or -not $Mod) { return }
+    $lang = Get-AskLanguage
+    $now = Get-NativeModsNow
+    if ($now.Place.Trouble) { Set-BrowseStatus $now.Place.Trouble 'bad'; return }
+    if (Test-ModsGameRunning $now.Place) { Set-BrowseStatus (Get-BrowseModsText 'game_running' @() $lang) 'warn'; return }
+
+    $r = Install-BuiltinReplayEditor -Repo $repo -State $now.State
+    if (-not $r.Ok) {
+        Set-BrowseStatus (Get-BrowseModsText 'install_failed' @($r.Error) $lang) 'bad'
+        Update-ModsUi
+        if ($script:BrowseDetailMod) { Show-BrowseModDetail $script:BrowseDetailMod } else { Update-BrowseCardsList }
+        return
+    }
+    $okKey = if ($IsUpdate) { 'updated_ok' } else { 'installed_ok' }
+    Set-BrowseStatus (Get-BrowseModsText $okKey @($Mod.Name, $r.Version) $lang) 'ok'
+
+    # Offer to turn on Load mods if currently off (only after player says yes).
+    $after = Get-NativeModsNow
+    if (-not $after.State.Plain) {
+        if (Confirm-NativeMods (Get-BrowseModsText 'ask_enable_mods' @() $lang)) {
+            Invoke-NativeModsChange {
+                param($n)
+                [void](Set-NativeModsRow $n.Place)
+            }
+        }
+    }
+    # Offer to fetch FFmpeg if missing so videos can be saved.
+    if (-not (Test-BuiltinReplayEditorFfmpeg (Get-NativeModsNow).State)) {
+        if (Confirm-NativeMods (Get-BrowseModsText 'replay_ffmpeg_ask' @() $lang)) {
+            Start-BuiltinReplayEditorFfmpeg
+            return
+        }
+    }
+    Update-ModsUi
+    if ($script:BrowseDetailMod) { Show-BrowseModDetail $script:BrowseDetailMod } else { Update-BrowseCardsList }
+}
+
+function Invoke-BuiltinReplayEditorRemove($Mod) {
+    if ($script:ReadOnlyMode -or $script:BrowseBusy -or -not $Mod) { return }
+    $lang = Get-AskLanguage
+    Invoke-NativeModsChange {
+        param($now)
+        $r = Remove-BuiltinReplayEditor -State $now.State
+        if ($r.Ok) {
+            Set-BrowseStatus (Get-BrowseModsText 'replay_removed' @() $lang) 'ok'
+        } else {
+            Set-BrowseStatus (Get-BrowseModsText 'remove_failed' @($r.Error) $lang) 'bad'
+        }
+    }
+    if ($script:BrowseDetailMod) { Show-BrowseModDetail $script:BrowseDetailMod } else { Update-BrowseCardsList }
+}
+
+function Invoke-BrowseModRemove($Mod) {
+    if ($script:ReadOnlyMode -or $script:BrowseBusy -or -not $Mod) { return }
+    $lang = Get-AskLanguage
+    Invoke-NativeModsChange {
+        param($now)
+        $r = Remove-BrowseMod -ModId $Mod.Id -State $now.State
+        if ($r.Ok) {
+            Set-BrowseStatus (Get-BrowseModsText 'removed_ok' @($Mod.Name, $r.Date) $lang) 'ok'
+        } else {
+            Set-BrowseStatus (Get-BrowseModsText 'remove_failed' @($r.Error) $lang) 'bad'
+        }
+    }
+    if ($script:BrowseDetailMod) { Show-BrowseModDetail $script:BrowseDetailMod } else { Update-BrowseCardsList }
 }
 
 function Get-SavePaths {
@@ -14362,6 +15621,8 @@ function Update-EngineSavesUi($Paths) {
         $place = Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo
         if ($place.Trouble) { return }
         $engine = if ($script:Engine -eq 'native') { 'native' } else { 'classic' }
+        # With Classic hidden in Settings, the Saves page does not name Classic.
+        if ($engine -eq 'native' -and -not $script:ShowClassic) { return }
         $has = Test-NativeSaves $place
         # (Of no use to a player whose PC cannot run it and who never did.)
         if ($engine -eq 'classic' -and -not $has -and $script:Readings -and $script:Readings.NativeClosed) { return }
@@ -14395,7 +15656,7 @@ function Get-ActiveSavePaths {
 
 function Update-SavesUi {
     $p = Get-ActiveSavePaths
-    if ($p.ShowEngine -and $script:NativeScriptReady) {
+    if ($p.ShowEngine -and $script:NativeScriptReady -and ($script:ShowClassic -or $p.Engine -ne 'native')) {
         $lang = Get-AskLanguage
         $engName = Get-NativeText $p.Engine @() $lang
         $ui.SavesFolderLabel.Text = Get-NativeText 'save_folder_for' @($engName) $lang
@@ -14647,6 +15908,7 @@ function Read-ImportTarget {
     if (-not $script:NativeScriptReady -or $script:ReadOnlyMode -or $script:Engine -ne 'native') { return '' }
     $offer = try { Get-ImportOffer (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo) $repo 'native' } catch { '' }
     if ($offer -ne 'ask') { return '' }
+    if (-not $script:ShowClassic) { return 'both' }
     $script:EngineAsked = Get-NativeText 'import_for' @() (Get-AskLanguage)
     $a = "$(if ($SelfTest) { $script:EngineAnswer } else { [System.Windows.MessageBox]::Show($window, $script:EngineAsked, $script:LauncherTitle, 'YesNoCancel', 'Question') })"
     if ($a -in 'Yes', 'True') { return 'both' }
@@ -14661,15 +15923,18 @@ function Show-ImportDone {
     if (-not $script:NativeScriptReady) { & $say 'Save imported successfully. Existing saves were backed up and game settings were preserved.' $Brush.ok; return }
     $lang = Get-AskLanguage
     $NativeLanguage = $lang
-    $done = Get-NativeText 'import_classic' @() $lang
+    $hideClassic = ($script:Engine -eq 'native' -and -not $script:ShowClassic)
+    $done = if ($hideClassic) { Get-NativeText 'import_native_done' @() $lang } else { Get-NativeText 'import_classic' @() $lang }
     $offer = try { Get-ImportOffer (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo) $repo ([string]$script:Engine) } catch { '' }
-    if ($offer -eq 'first') { $done = "$done $(Get-NativeText 'import_first' @() $lang)" }
+    if ($offer -eq 'first' -and -not $hideClassic) { $done = "$done $(Get-NativeText 'import_first' @() $lang)" }
     & $say $done $Brush.ok
     if ($offer -ne 'ask' -or $script:ReadOnlyMode) { return }
     $later = "$done $(Get-NativeText 'import_later' @((Get-NativeText 'saves_again' @() $lang)) $lang)"
     if ($script:EngineBusy) { & $say $later $Brush.ok; return }   # (PLAY was clicked while the import ran)
     # (Answered before the import: not asked twice.)
-    if (-not $for) { $script:EngineAsked = Get-NativeText 'import_ask' @() $lang }
+    if (-not $for) {
+        if ($hideClassic) { $for = 'both' } else { $script:EngineAsked = Get-NativeText 'import_ask' @() $lang }
+    }
     $yes = if ($for) { $for -eq 'both' } elseif ($SelfTest) { $script:EngineAnswer } else { [System.Windows.MessageBox]::Show($window, $script:EngineAsked, $script:LauncherTitle, 'YesNo', 'Question') -eq 'Yes' }
     if (-not $yes) {
         & $say $later $Brush.ok
@@ -14681,6 +15946,7 @@ function Show-ImportDone {
     Set-LaunchButtonsEnabled $false
     $ui.SavesImportFolderBtn.IsEnabled = $false; $ui.SavesImportZipBtn.IsEnabled = $false
     & $say "$done $(Get-NativeText 'step_check' @() $lang)" $Brush.accent
+    $wasHide = $hideClassic
     Start-Background $PrepareNative @($scripts, $repo, (Get-SettingsPath), (Get-NativeExe $repo), (Get-NativeGameDir), $true, $lang) {
         param($r, $err)
         $script:EngineBusy = $false
@@ -14689,7 +15955,7 @@ function Show-ImportDone {
         Update-EngineUi
         $lang = Get-AskLanguage
         $ok = -not $err -and $r -and $r.Ok -and $r.Copy.State -eq 'copied'
-        $text = if ($ok) { "$(Get-NativeText 'import_both' @() $lang) $(Get-CopyText $r.Copy $lang)" }
+        $text = if ($ok) { if ($wasHide) { Get-NativeText 'import_native_done' @() $lang } else { "$(Get-NativeText 'import_both' @() $lang) $(Get-CopyText $r.Copy $lang)" } }
             else { "$(Get-NativeText 'import_classic' @() $lang) $(Get-NativeText 'import_not' @($(if ($err) { $err } elseif ($r -and $r.Why) { $r.Why } else { Get-CopyText $r.Copy $lang })) $lang)" }
         $ui.SavesStatus.Text = $text; $ui.SavesStatus.Foreground = if ($ok) { $Brush.ok } else { $Brush.warn }; Set-Status $text
         Update-SavesUi
@@ -14811,7 +16077,7 @@ function Update-Layout([double]$Width = 0) {
     if ($compactWas -ne $script:CompactPlayBar -and (Get-Command Show-SixtyCard -ErrorAction SilentlyContinue)) { try { Show-SixtyCard } catch { } }
     $ui.PlaySummary.FontSize = if ($script:CompactPlayBar) { 14 } else { 20 }
     $ui.PlayPcBadgeBtn.FontSize = if ($Width -lt 640) { 14.5 } else { 18 }
-    if ($ui.PlayPrepareBtn) { $ui.PlayPrepareBtn.Visibility = if ($Width -lt 760) { 'Collapsed' } else { 'Visible' } }
+    if ($ui.PlayPrepareBtn) { $ui.PlayPrepareBtn.Visibility = if ($Width -lt 760 -or ($script:Engine -eq 'native' -and -not $script:ShowClassic)) { 'Collapsed' } else { 'Visible' } }
     if ($ui.PlayReportQuickBtn) { $ui.PlayReportQuickBtn.Visibility = if ($Width -lt 600) { 'Collapsed' } else { 'Visible' } }
     # (Only where the window gets short, or high enough again: it looks into files, and this here runs at every step while somebody draws the window larger.)
     $shortWas = [bool]$script:PlayShortWindow
@@ -14830,6 +16096,17 @@ function Update-Layout([double]$Width = 0) {
             $ui.SysPageCol1.Width = $star
             [Windows.Controls.Grid]::SetColumn($ui.SysSideColumn, 1); [Windows.Controls.Grid]::SetRow($ui.SysSideColumn, 0)
             $ui.SysColumn.Margin = New-Object Windows.Thickness(0, 0, 20, 0)
+        }
+    }
+    if ($ui.ModsBrowseBarCol0 -and $ui.ModsBrowseBarCol1 -and $ui.ModsBrowseSortBar) {
+        if ($Width -lt 700) {
+            $ui.ModsBrowseBarCol0.Width = $star; $ui.ModsBrowseBarCol1.Width = $zero
+            [Windows.Controls.Grid]::SetColumn($ui.ModsBrowseSortBar, 0); [Windows.Controls.Grid]::SetRow($ui.ModsBrowseSortBar, 1)
+            $ui.ModsBrowseSortBar.Margin = New-Object Windows.Thickness(0, 8, 0, 0)
+        } else {
+            $ui.ModsBrowseBarCol0.Width = $star; $ui.ModsBrowseBarCol1.Width = $auto
+            [Windows.Controls.Grid]::SetColumn($ui.ModsBrowseSortBar, 1); [Windows.Controls.Grid]::SetRow($ui.ModsBrowseSortBar, 0)
+            $ui.ModsBrowseSortBar.Margin = New-Object Windows.Thickness(0)
         }
     }
     if ($Width -lt 900) {
@@ -15386,7 +16663,7 @@ function Update-ModeVisuals {
     $how = if ($script:Mode -eq '16') { 'PLAY_16GB.cmd' } else { "PLAY_FRAMEGEN.cmd $($script:Mode)" }
     $ui.PlayNote.Text = "Starts $how in a console window with the game's messages: keep it open while playing. In the game: F1 / F10 settings menu, F9 stats panel."
     if ($script:Engine -eq 'native') {
-        $ui.PlayNote.Text = Get-NativeText 'now_native' @() (Get-AskLanguage)
+        $ui.PlayNote.Text = Get-NativeText $(if ($script:ShowClassic) { 'now_native' } else { 'now_game' }) @() (Get-AskLanguage)
         if (Test-NativeModeCut $script:Mode (Get-NativeCardMB)) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText 'mode_cut' @([int][Math]::Round((Get-NativeCardMB) / 1024.0)) (Get-AskLanguage))" }
         if (Test-NativeFgCut $script:Mode (Get-NativeCardMB) (Test-AmdCard "$($script:Readings.GpuName)")) { $ui.PlayNote.Text = "$($ui.PlayNote.Text) $(Get-NativeText 'fg_cut' @([int][Math]::Round((Get-NativeCardMB) / 1024.0)) (Get-AskLanguage))" }
         # (Said, and who counts stays as it is: what the player chose by name goes before the page.)
@@ -15425,7 +16702,7 @@ function Update-ModeVisuals {
     }
     # A small window has no room for how the game starts. That Native starts with less than the page says (Series S, no generated frames, 1080
     # lines, another render scale) is said there too.
-    $plain = if ($script:Engine -eq 'native') { Get-NativeText 'now_native' @() (Get-AskLanguage) } else { '' }
+    $plain = if ($script:Engine -eq 'native') { Get-NativeText $(if ($script:ShowClassic) { 'now_native' } else { 'now_game' }) @() (Get-AskLanguage) } else { '' }
     if ($script:CompactPlayBar -and $plain -and $ui.PlayNote.Text.StartsWith($plain)) { $ui.PlayNote.Text = $ui.PlayNote.Text.Substring($plain.Length).Trim() }
     $ui.PlayNote.Visibility = if ($script:CompactPlayBar -and (-not $plain -or -not $ui.PlayNote.Text)) { 'Collapsed' } else { 'Visible' }
     if (Get-Command Show-NeuralNote -ErrorAction SilentlyContinue) { Show-NeuralNote }
@@ -16117,14 +17394,18 @@ function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true, [int64]$CardMB = 0, $
     # Classic's is right, Native's is not. (Where both are small the button above does both.)
     if ($nv.Checked -and -not $nv.NeedsFix -and $nv.HeapMB -ge 1024 -and $NativeHeap -and $NativeHeap.Checked -and $NativeHeap.Low) {
         $nativeOf = if (-not $NativeHeap.Ours) { $NativeHeap.Profile } else { $NativeHeap.Other }
+        $hideClassic = ($script:Engine -eq 'native' -and -not $script:ShowClassic)
         if (-not $nativeOf) {
-            Set-Row 'NvHeap' 'warn' "$($NativeHeap.HeapMB) MiB for Native (default - fix recommended)" "Classic has its $([int]$nv.HeapMB) MiB; Native (nxiaohu.exe) can crash after a while with so little. Click below once (UAC prompt) to raise it to $targetMB MiB."
+            $hVal = if ($hideClassic) { "$($NativeHeap.HeapMB) MiB (default - fix recommended)" } else { "$($NativeHeap.HeapMB) MiB for Native (default - fix recommended)" }
+            $hSub = if ($hideClassic) { "The game (nxiaohu.exe) can crash after a while with so little. Click below once (UAC prompt) to raise it to $targetMB MiB." } else { "Classic has its $([int]$nv.HeapMB) MiB; Native (nxiaohu.exe) can crash after a while with so little. Click below once (UAC prompt) to raise it to $targetMB MiB." }
+            Set-Row 'NvHeap' 'warn' $hVal $hSub
             $ui.NvHeapFixBtn.Style = $ui.RootBorder.FindResource('AccentBtn')
             $ui.NvHeapFixBtn.Content = "Fix Shader Heap ($targetLabel)"
             $ui.NvHeapFixBtn.IsEnabled = $true
             $ui.NvHeapActions.Visibility = 'Visible'
         } else {
-            Set-Row 'NvHeap' 'warn' "$($NativeHeap.HeapMB) MiB for Native (NVIDIA profile `"$nativeOf`" in the way)" "Not changed automatically: NVIDIA has our program under `"$nativeOf`", another program's entry. Double-click Fix-NVIDIA-ShaderHeap.cmd: it asks first."
+            $hVal = if ($hideClassic) { "$($NativeHeap.HeapMB) MiB (NVIDIA profile `"$nativeOf`" in the way)" } else { "$($NativeHeap.HeapMB) MiB for Native (NVIDIA profile `"$nativeOf`" in the way)" }
+            Set-Row 'NvHeap' 'warn' $hVal "Not changed automatically: NVIDIA has our program under `"$nativeOf`", another program's entry. Double-click Fix-NVIDIA-ShaderHeap.cmd: it asks first."
             $ui.NvHeapActions.Visibility = 'Collapsed'
             $ui.NvHeapFixBtn.IsEnabled = $false
         }
@@ -16167,7 +17448,7 @@ function Invoke-SetLoadMods([bool]$WantOn) {
         }
         $msg = if ($WantOn) { 'Load mods switched on (XIAOHU_NO_MODS cleared in victory-settings.txt).' } else { 'Load mods switched off (XIAOHU_NO_MODS=1 saved in victory-settings.txt).' }
         # (That line kept Native's out as well: whoever takes it away hears what comes back there.)
-        if ($waited -and (Get-NativeModsNow).State.Loads) { $msg += " $(Get-NativeModsText 'now_on' @() (Get-AskLanguage))" }
+        if ($waited -and (Get-NativeModsNow).State.Loads) { $msg += " $(Get-NativeModsText $(if ($script:ShowClassic) { 'now_on' } else { 'now_on_only' }) @() (Get-AskLanguage))" }
         Set-ModsActionMessage $msg $(if ($WantOn) { 'ok' } else { 'warn' })
         Set-Status $msg
     } catch {
@@ -18155,7 +19436,7 @@ function Update-SettingsUi([switch]$IfChanged, [switch]$JustBuilt) {
     Update-EngineUi $entries
     if ($ui.PageSaves.Visibility -eq 'Visible') { try { Update-SavesUi } catch { } }   # (Every save is looked at for it: not at each change of a setting.)
     try { Show-SixtyCard } catch { $ui.SixtyCard.Visibility = 'Collapsed' }
-    if ($script:NativeScriptReady) { try { Update-ShaderFolderUi } catch { $ui.ShaderFolderBox.Visibility = 'Collapsed' } }
+    if ($script:NativeScriptReady) { try { Update-ShaderFolderUi } catch { $ui.ShaderFolderBox.Visibility = 'Collapsed' }; try { Update-ShowClassicUi } catch { } }
     if ($script:F1Schema -and -not ($JustBuilt -and $script:F1Fresh -and "$($script:Engine)" -ieq $script:F1Engine)) { Sync-F1ControlsFromEntries $entries }
     $script:F1Fresh = $false
     Show-KeptScale
@@ -19063,6 +20344,7 @@ function Set-LaunchButtonsEnabled([bool]$Enabled) {
     if (-not $Enabled -or -not $script:EngineBusy) { foreach ($n in 'EngineClassic', 'EngineNative', 'EngineSavesBtn', 'SavesToNativeBtn') { $ui[$n].IsEnabled = $Enabled } }
     if (($script:Readings -and $script:Readings.NativeClosed) -or $script:EngineMissing) { $ui.EngineNative.IsEnabled = $false }
     $script:LaunchEnabled = $Enabled
+    if ($ui.ShowClassicChk) { $ui.ShowClassicChk.IsEnabled = $Enabled -and (-not $script:ReadOnlyMode) -and (-not $script:EngineBusy) -and ($null -eq $(if ($script:Readings) { $script:Readings.NativeClosed } else { $null })) }
     Show-EngineHeld
 }
 
@@ -20085,8 +21367,10 @@ $GameTimer.Add_Tick({
 # ---- The second engine (launcher-native.ps1 decides, copies and reads; here it is shown and started) ------------
 
 $script:Engine = 'classic'          # what PLAY starts now
+$script:ShowClassic = $false        # whether the Settings row "Show the old Classic engine" is on
+$script:ShowClassicSyncing = $false
 $script:EngineForced = ''           # 'classic' after a way back that could not be saved: it counts for this window
-$script:EngineLost = $false         # Classic for this window because Native lost a Radeon in its last run
+$script:EngineLost = $false         # Classic for this window because Native lost a Radeon (or any card twice) in its last run
 $script:EngineTry = $null           # what a starter file of the Radeon test asks for: Native, for this window alone
 if ($script:NativeScriptReady -and -not $SelfTest -and -not $Snapshot) { $script:EngineTry = Get-NativeTry; if ($script:EngineTry) { $script:EngineForced = 'native' } }
 $script:EngineSyncing = $false
@@ -20111,7 +21395,98 @@ $script:EnginePc = $null            # Card and Closed, read by PLAY itself where
 function Get-EngineOfPc {
     $pc = if ($script:Readings) { @{ Card = "$($script:Readings.GpuName)"; Closed = $script:Readings.NativeClosed } } else { $script:EnginePc }
     if (-not $pc) { return 'classic' }
-    return (Get-EngineByItself $pc.Card $pc.Closed ("$((Read-LauncherIni $script:SettingsDir)[$NativeAdviceKey])" -eq 'no'))
+    $ini = try { Read-LauncherIni $script:SettingsDir } catch { @{} }
+    $savedShow = "$($ini[$ClassicShowKey])".Trim().ToLowerInvariant()
+    if ($savedShow -in 'off', '0', 'false', 'no' -and -not $pc.Closed) { return 'native' }
+    return (Get-EngineByItself $pc.Card $pc.Closed ("$($ini[$NativeAdviceKey])" -eq 'no'))
+}
+
+function Get-ShowClassicEngine {
+    if (-not $script:NativeScriptReady) { return $true }
+    $exe = [bool](Get-NativeExe $repo)
+    $ini = try { Read-LauncherIni $script:SettingsDir } catch { @{} }
+    $menu = try { Read-VictorySettingsMap (Get-SettingsPath) } catch { @{} }
+    $card = if ($script:Readings) { "$($script:Readings.GpuName)" } elseif ($script:EnginePc) { "$($script:EnginePc.Card)" } else { '' }
+    $closed = if ($script:Readings) { $script:Readings.NativeClosed } elseif ($script:EnginePc) { $script:EnginePc.Closed } else { $null }
+    return (Test-ShowClassicEngine $ini $menu $card $closed $exe ([bool]$script:EngineTry))
+}
+
+function Set-ShowClassicIni([string]$Value) {
+    if ($script:ReadOnlyMode) { return }
+    try {
+        $h = Read-LauncherIni $script:SettingsDir
+        if ($Value) { $h[$ClassicShowKey] = $Value } else { $h.Remove($ClassicShowKey) }
+        Write-LauncherIni $script:SettingsDir $h
+    } catch { }
+}
+
+function Update-ShowClassicUi {
+    if (-not $ui.ShowClassicBox) { return }
+    $exe = if ($script:NativeScriptReady) { [bool](Get-NativeExe $repo) } else { $false }
+    if (-not $script:NativeScriptReady -or -not $exe) { $ui.ShowClassicBox.Visibility = 'Collapsed'; return }
+    $lang = Get-AskLanguage
+    $show = Get-ShowClassicEngine
+    $script:ShowClassic = $show
+    $closed = if ($script:Readings) { $script:Readings.NativeClosed } else { $null }
+    $ui.ShowClassicTitle.Text = Get-NativeText 'show_classic_title' @() $lang
+    $ui.ShowClassicAbout.Text = if ($closed) { Get-NativeText 'show_classic_locked' @((Get-NativeClosedText $closed $lang)) $lang } else { Get-NativeText 'show_classic_about' @() $lang }
+    $script:ShowClassicSyncing = $true
+    try {
+        $ui.ShowClassicChk.IsChecked = [bool]$show
+        $ui.ShowClassicChk.Content = if ($show) { 'On' } else { 'Off' }
+    } finally { $script:ShowClassicSyncing = $false }
+    $ui.ShowClassicChk.IsEnabled = (-not $script:ReadOnlyMode) -and (-not $script:EngineBusy) -and $script:LaunchEnabled -and ($null -eq $closed)
+    [Windows.Automation.AutomationProperties]::SetName($ui.ShowClassicChk, [string]$ui.ShowClassicTitle.Text)
+    $ui.ShowClassicBox.Visibility = 'Visible'
+}
+
+function Set-ShowClassicChoice([bool]$WantOn) {
+    if ($script:ShowClassicSyncing -or $script:ReadOnlyMode -or $script:EngineBusy) { Update-ShowClassicUi; return }
+    $closed = if ($script:Readings) { $script:Readings.NativeClosed } else { $null }
+    if (-not $WantOn -and $null -ne $closed) { Update-ShowClassicUi; return }
+    Set-ShowClassicIni $(if ($WantOn) { 'on' } else { 'off' })
+    $script:ShowClassic = $WantOn
+    if (-not $WantOn -and $script:Engine -eq 'classic' -and (Get-NativeExe $repo)) {
+        Set-Engine 'native'
+    } else {
+        Update-EngineUi
+        try { Show-SixtyCard } catch { }
+        if ($script:NativeScriptReady) { try { Update-ShaderFolderUi } catch { } }
+        if ($script:F1Model) { $script:SetStamp = ''; Update-SettingsUi }
+        if ($ui.PageSaves.Visibility -eq 'Visible') { try { Update-SavesUi } catch { } }
+        if ($ui.PageMods.Visibility -eq 'Visible') { try { Update-ModsUi } catch { } }
+        Update-ModeVisuals
+    }
+    Update-ShowClassicUi
+    Update-ClassicRetiredUi
+}
+
+function Update-ClassicRetiredUi {
+    if (-not $ui.ClassicRetiredCard) { return }
+    if (-not $script:NativeScriptReady) { $ui.ClassicRetiredCard.Visibility = 'Collapsed'; return }
+    $exe = [bool](Get-NativeExe $repo)
+    $closed = if ($script:Readings) { $script:Readings.NativeClosed } else { $null }
+    $menu = try { Read-VictorySettingsMap (Get-SettingsPath) } catch { @{} }
+    $ini = try { Read-LauncherIni $script:SettingsDir } catch { @{} }
+    $show = Test-ClassicRetiredNotice $script:Engine $exe $closed $menu $ini ([bool]$script:EngineForced)
+    if (-not $show) { $ui.ClassicRetiredCard.Visibility = 'Collapsed'; return }
+    $lang = Get-AskLanguage
+    $ui.ClassicRetiredTitle.Text = Get-NativeText 'retired_title' @() $lang
+    $ui.ClassicRetiredText.Text = Get-NativeText 'retired_text' @() $lang
+    $ui.ClassicRetiredTryBtn.Content = Get-NativeText 'retired_try' @() $lang
+    $ui.ClassicRetiredStayBtn.Content = Get-NativeText 'retired_stay' @() $lang
+    [Windows.Automation.AutomationProperties]::SetName($ui.ClassicRetiredTryBtn, [string]$ui.ClassicRetiredTryBtn.Content)
+    [Windows.Automation.AutomationProperties]::SetName($ui.ClassicRetiredStayBtn, [string]$ui.ClassicRetiredStayBtn.Content)
+    $ui.ClassicRetiredCard.Visibility = 'Visible'
+}
+
+function Save-ClassicRetiredTold {
+    if ($script:ReadOnlyMode) { return }
+    try {
+        $h = Read-LauncherIni $script:SettingsDir
+        $h[$ClassicRetiredToldKey] = '1'
+        Write-LauncherIni $script:SettingsDir $h
+    } catch { }
 }
 
 # PLAY pressed before this PC was read: the card is looked up now, or it would start another engine than a second later.
@@ -20332,7 +21707,7 @@ function Show-EngineMissing {
     if (-not $script:EngineMissing) { return }
     $lang = Get-AskLanguage
     $say = { param([string]$Key, [string]$English, [object[]]$With = @()) if (Get-Command Get-LauncherText -ErrorAction SilentlyContinue) { Get-LauncherText $Key $English $With $lang } else { $English.Replace('{0}', "$($With -join '')") } }
-    $title = & $say 'launcher.native.title' 'Engine'; $native = & $say 'launcher.native.native' 'Native (beta)'; $classic = & $say 'launcher.native.classic' 'Classic'
+    $title = & $say 'launcher.native.title' 'Engine'; $native = & $say 'launcher.native.native' 'Native'; $classic = & $say 'launcher.native.classic' 'Classic'
     $ui.EngineTitle.Text = $title.ToUpper(); $ui.EngineNativeText.Text = $native; $ui.EngineClassicText.Text = $classic
     [Windows.Automation.AutomationProperties]::SetName($ui.EngineNative, "${title}: $native")
     [Windows.Automation.AutomationProperties]::SetName($ui.EngineClassic, "${title}: $classic")
@@ -20354,10 +21729,13 @@ function Update-EngineUi($Entries = $null) {
     if (-not $script:NativeScriptReady) { try { Show-EngineMissing } catch { }; return }
     $exe = Get-NativeExe $repo
     $was = $script:Engine
+    $wasShow = $script:ShowClassic
     $script:Engine = Get-ChosenEngine
+    $script:ShowClassic = Get-ShowClassicEngine
     if (-not $exe) { Show-EngineMissing }
     if ($exe) {
-        $ui.EngineBox.Visibility = 'Visible'; $ui.EngineFolderBtn.Visibility = 'Collapsed'
+        $ui.EngineBox.Visibility = if ($script:ShowClassic -or $script:EngineTry) { 'Visible' } else { 'Collapsed' }
+        $ui.EngineFolderBtn.Visibility = 'Collapsed'
         $lang = Get-AskLanguage
         $NativeLanguage = $lang
         $t = { param($k, $w = @()) Get-NativeText $k $w $lang }
@@ -20419,6 +21797,21 @@ function Update-EngineUi($Entries = $null) {
         # (The recommended preset and a new player's values go with the engine.)
         if (($script:IsFreshVisualStart -or $script:StartVisualPlan) -and $script:Readings) { Show-Readings $script:Readings $null }
     }
+    $hideClassic = ($script:Engine -eq 'native' -and -not $script:ShowClassic)
+    if ($ui.PlayPrepareBtn) {
+        $narrow = ($ui.Pages -and $ui.Pages.ActualWidth -gt 0 -and $ui.Pages.ActualWidth -lt 760)
+        $ui.PlayPrepareBtn.Visibility = if ($narrow -or $hideClassic) { 'Collapsed' } else { 'Visible' }
+    }
+    foreach ($box in 'SetShaderBox', 'PrebuildPrefBox', 'FlipCoverBox') {
+        if ($ui[$box]) { $ui[$box].Visibility = if ($hideClassic) { 'Collapsed' } else { 'Visible' } }
+    }
+    if ($wasShow -ne $script:ShowClassic -and $was -eq $script:Engine) {
+        Update-ModeVisuals
+        if ($ui.PageSaves.Visibility -eq 'Visible') { try { Update-SavesUi } catch { } }
+        if ($ui.PageMods.Visibility -eq 'Visible') { try { Update-ModsUi } catch { } }
+    }
+    Update-ShowClassicUi
+    Update-ClassicRetiredUi
     try { Show-PlayTexturesAhead } catch { }
 }
 
@@ -20445,7 +21838,11 @@ function Update-ShaderFolderUi {
     $ui.ShaderFolderBox.Visibility = 'Visible'
     $lang = Get-AskLanguage
     $ui.ShaderFolderTitle.Text = Get-NativeText 'shader_folder' @() $lang
-    $ui.ShaderFolderText.Text = Get-NativeText 'shader_about' @((Get-NativeText $script:Engine @() $lang), (Get-ShaderFolderNow)) $lang
+    $ui.ShaderFolderText.Text = if ($script:Engine -eq 'native' -and -not $script:ShowClassic) {
+        Get-NativeText 'shader_about_only' @((Get-ShaderFolderNow)) $lang
+    } else {
+        Get-NativeText 'shader_about' @((Get-NativeText $script:Engine @() $lang), (Get-ShaderFolderNow)) $lang
+    }
     foreach ($b in @('ShaderFolderBtn', 'shader_browse'), @('ShaderFolderUsualBtn', 'shader_usual')) {
         $w = Get-NativeText $b[1] @() $lang; $ui[$b[0]].Content = $w
         [Windows.Automation.AutomationProperties]::SetName($ui[$b[0]], "$($ui.ShaderFolderTitle.Text): $w")
@@ -20495,7 +21892,7 @@ function Set-EngineRowNote($Rec, $Item) {
         if ($null -eq $script:EngineTable) { $script:EngineTable = Read-NativeTable $repo }
         if ($Item.Id -in 'resolution', 'upscaler', 'upscaler_mode', 'frame_generation' -and (Get-FullPlays)) {
             @{ Dim = $true; Why = (Get-LauncherText 'launcher.scale.full_row' '"Full resolution" on the Play page holds this now. What is chosen here counts again once that is off.' @() (Get-AskLanguage)) }
-        } else { Get-NativeRowNote $script:EngineTable ([string]$Item.Id) ([string]$Item.CurrentId) $label (Get-AskLanguage) }
+        } else { Get-NativeRowNote $script:EngineTable ([string]$Item.Id) ([string]$Item.CurrentId) $label (Get-AskLanguage) -HideClassic:(-not $script:ShowClassic) }
     } else { @{ Dim = $false; Why = '' } }
     $Rec.EngineNote.Text = $note.Why
     $Rec.EngineNote.Visibility = if ($note.Why) { 'Visible' } else { 'Collapsed' }
@@ -20638,19 +22035,44 @@ function Set-NativeRunMark([bool]$On) {
         Write-LauncherIni $script:SettingsDir $h
     } catch { }
 }
-# A Radeon that was lost in the last run of Native: PLAY starts Classic in this window, and it says so. No choice of the player's is
-# changed, and "Try again" starts Native. $true: it was so. $Why, $Log: what is known of it already. $Down: the whole PC went down in it.
+# Tracks consecutive runs of Native that lost the graphics card (for any card: two losses in a row offer Classic).
+function Set-NativeCardLostCount([int]$Count, [string]$Stamp = '') {
+    if ($script:ReadOnlyMode) { return }
+    try {
+        $h = Read-LauncherIni $script:SettingsDir
+        if ($Count -gt 0) { $h[$NativeCardLostCountKey] = if ($Stamp) { "$Count $Stamp" } else { "$Count" } }
+        elseif ($h.ContainsKey($NativeCardLostCountKey)) { $h.Remove($NativeCardLostCountKey) }
+        else { return }
+        Write-LauncherIni $script:SettingsDir $h
+    } catch { }
+}
+# A Radeon lost once, or any card lost twice in a row in Native: PLAY starts Classic in this window, and it says so.
+# No choice of the player's is changed, and "Try again" starts Native. $true: it was so. $Why, $Log: what is known of it already.
 function Show-NativeCardLost([string]$Why = '', [string]$Log = '', [switch]$Down) {
     if ($script:ReadOnlyMode -or $script:Engine -ne 'native') { return $false }
-    if ("$((Read-LauncherIni $script:SettingsDir)[$NativeRadeonKey])" -ne '1') { return $false }
+    $ini = try { Read-LauncherIni $script:SettingsDir } catch { @{} }
+    $radeon = "$($ini[$NativeRadeonKey])" -eq '1'
     $place = Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo
-    if ((-not $Down -and -not (Test-NativeCardLost $place)) -or (Test-NativeGameRunning (Get-NativeProcesses (Get-NativeExe $repo)))) { return $false }
+    $hasMark = Test-NativeCardLost $place
+    if (-not $Down -and -not $hasMark) { return $false }
+    if (Test-NativeGameRunning (Get-NativeProcesses (Get-NativeExe $repo))) { return $false }
+    $twice = $false
+    if (-not $radeon) {
+        if ($Down) { return $false }
+        $prev = Get-NativeCardLostState $ini
+        $stamp = Get-NativeCardLostStamp $place
+        $count = if ($stamp -and $stamp -ceq $prev.Stamp) { $prev.Count } else { $prev.Count + 1 }
+        Set-NativeCardLostCount $count $stamp
+        if ($count -lt 2) { return $false }
+        $twice = $true
+    }
     $script:EngineForced = 'classic'
     $script:EngineLost = $true
     Update-EngineUi
     try { Show-SixtyCard } catch { }
     if (-not $Log) { $Log = (Get-NativeReason $place).Log }
-    Show-EngineFail 'fail_last' "$(Get-NativeText $(if ($Down) { 'pc_lost' } else { 'card_lost' }) @() (Get-AskLanguage))$(if ($Why) { "`n$Why" })" $Log
+    $key = if ($Down) { 'pc_lost' } elseif ($twice) { 'card_lost_twice' } else { 'card_lost' }
+    Show-EngineFail 'fail_last' "$(Get-NativeText $key @() (Get-AskLanguage))$(if ($Why) { "`n$Why" })" $Log
     return $true
 }
 # "Try again" after that: Native once more, in this window.
@@ -20728,10 +22150,12 @@ function Get-CopyText($Copy, [string]$Lang) {
     return ($said -join ' ')
 }
 
-# A new game, or one without some of the saves, is never begun in silence. $true: the player wants it, or all is there.
-function Confirm-NativeCopy($Copy) {
+# A new game, or one without some of the saves, is never begun in silence for a player who used Classic before.
+# For a brand-new player with Classic hidden and no prior Classic state on this PC, starting a new game needs no Classic prompt.
+function Confirm-NativeCopy($Copy, $Place = $null) {
     $new = $Copy.State -in 'none', 'copied' -and -not $Copy.Saves
     if (-not $new -and -not ($Copy.State -eq 'copied' -and ($Copy.Left -or $Copy.StorageLeft))) { return $true }
+    if ($new -and -not $script:ShowClassic -and $Place -and -not (Test-HasPriorClassicState $Place)) { return $true }
     $lang = Get-AskLanguage
     $text = "$(Get-CopyText $Copy $lang)$(if ($new) { " $(Get-NativeText 'new_game' @() $lang)" })`n`n$(Get-NativeText 'go_on' @() $lang)"
     $script:EngineAsked = $text
@@ -20969,7 +22393,7 @@ function Start-NativePrepare {
         # (Nothing to copy again: Native has what it had, and that is no new game.)
         if ($script:Nat.Again -and $r.Copy.State -eq 'none') { $r.Copy.State = 'kept' }
         $script:Nat.Said = "$($script:Nat.CardSaid) $(Get-CopyText $r.Copy (Get-AskLanguage)) $($script:Nat.HeapSaid)".Trim()
-        if ($script:Nat.Stop -or -not (Confirm-NativeCopy $r.Copy)) { Stop-NativeStart ''; return }
+        if ($script:Nat.Stop -or -not (Confirm-NativeCopy $r.Copy $script:Nat.Place)) { Stop-NativeStart ''; return }
         if ($script:Nat.SkipPrepare) {
             $script:Nat.Play['XIAOHU_NATIVE_PC_RENDER_PREPARE'] = 'later: the player started without compiling'
             Start-NativeProgram 'run'
@@ -21140,7 +22564,10 @@ $NativeTimer.Add_Tick({
                     Set-NativeRunMark $false
                     $end = if ($n.Radeon) { Get-NativeReason $n.Place $n.Started.AddSeconds(-5) } else { @{ Why = ''; Log = '' } }
                     if ($end.Why) { Stop-NativeStart 'fail_ended' $end.Why $end.Log } else { Stop-NativeStart '' }
-                    if (-not (Show-NativeCardLost $end.Why $(if ($end.Why) { $end.Log } else { '' })) -and -not $end.Why) { Set-Status (Get-NativeText 'ended' @() $lang) }
+                    if (-not (Show-NativeCardLost $end.Why $(if ($end.Why) { $end.Log } else { '' })) -and -not $end.Why) {
+                        Set-NativeCardLostCount 0
+                        Set-Status (Get-NativeText 'ended' @() $lang)
+                    }
                 }
                 default { Set-GameState 'warn' (Get-NativeText $(if (-not $n.Seen -and ($now - $n.Started).TotalSeconds -gt 90) { 'still_loading' } else { 'starting' }) @() $lang) }
             }
@@ -21412,12 +22839,15 @@ $ui.RecUse.Add_Click({ Invoke-UseRecommended })
 $ui.PlayBtn.Add_Click({ Start-Game })
 $ui.EngineClassic.Add_Checked({ if (-not $script:EngineSyncing) { Set-Engine 'classic' } })
 $ui.EngineNative.Add_Checked({ if (-not $script:EngineSyncing) { Set-Engine 'native' } })
+$ui.ShowClassicChk.Add_Click({ if (-not $script:ShowClassicSyncing) { Set-ShowClassicChoice ([bool]$ui.ShowClassicChk.IsChecked) } })
+$ui.ClassicRetiredTryBtn.Add_Click({ Save-ClassicRetiredTold; $ui.ClassicRetiredCard.Visibility = 'Collapsed'; Set-Engine 'native' })
+$ui.ClassicRetiredStayBtn.Add_Click({ Save-ClassicRetiredTold; $ui.ClassicRetiredCard.Visibility = 'Collapsed' })
 $ui.EngineSavesBtn.Add_Click({ Start-NativeSavesAgain })
 $ui.EngineFolderBtn.Add_Click({ if (-not $SelfTest) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$repo`"" | Out-Null } })
 $ui.SavesToNativeBtn.Add_Click({ Start-NativeSavesAgain })
 $ui.NatStopBtn.Add_Click({ Stop-NativePreparing })
-# (After a lost Radeon Classic is chosen for this window already, and nothing is written down.)
-$ui.EngineFailClassicBtn.Add_Click({ Hide-EngineFail; if (-not $script:EngineLost) { Set-Engine 'classic' }; Start-Game })
+# (After a lost card Classic is chosen for this window already, and nothing is written down. Otherwise enable Classic so it starts and stays reachable.)
+$ui.EngineFailClassicBtn.Add_Click({ Hide-EngineFail; if (-not $script:EngineLost) { if (-not $script:ShowClassic) { Set-ShowClassicIni 'on' }; Set-Engine 'classic' }; Start-Game })
 $ui.EngineFailAgainBtn.Add_Click({ Hide-EngineFail; Reset-EngineLost; Start-Game })
 $ui.EngineFailPlayBtn.Add_Click({ Hide-EngineFail; Reset-EngineLost; Start-NativeGame -SkipPrepare })
 $ui.EngineFailCloseBtn.Add_Click({ Hide-EngineFail })
@@ -22141,6 +23571,41 @@ $ui.ModsNatOfferNo.Add_Click({
         Update-ModsUi
     })
 $ui.ModsNatRefreshBtn.Add_Click({ Set-NativeModsSaid 'Mod list refreshed.'; Update-ModsUi })
+$ui.ModsWrongPlaceYes.Add_Click({ if (Get-Command Invoke-CopyWrongPlaceMods -ErrorAction SilentlyContinue) { Invoke-CopyWrongPlaceMods } })
+$ui.ModsWrongPlaceNo.Add_Click({ $script:BrowseWrongDismissed = $true; $ui.ModsWrongPlaceCard.Visibility = 'Collapsed' })
+$ui.ModsTabInstalled.Add_Click({ $script:ModsNatSubTab = 'installed'; if (Get-Command Update-ModsNatSubTabs -ErrorAction SilentlyContinue) { Update-ModsNatSubTabs } })
+$ui.ModsTabBrowse.Add_Click({ $script:ModsNatSubTab = 'browse'; if (Get-Command Update-ModsNatSubTabs -ErrorAction SilentlyContinue) { Update-ModsNatSubTabs } })
+$ui.ModsBrowseRefreshBtn.Add_Click({ if (Get-Command Start-BrowseCatalogRefresh -ErrorAction SilentlyContinue) { Start-BrowseCatalogRefresh -Manual } })
+$ui.ModsBrowseDetailBack.Add_Click({ if (Get-Command Close-BrowseModDetail -ErrorAction SilentlyContinue) { Close-BrowseModDetail } })
+$ui.ModsBrowseMoreBtn.Add_Click({ if (Get-Command Append-BrowseCardsBatch -ErrorAction SilentlyContinue) { Append-BrowseCardsBatch } })
+$ui.ModsBrowseOneClickChk.Add_Click({ if (Get-Command Update-BrowseCardsList -ErrorAction SilentlyContinue) { Close-BrowseModDetail; Update-BrowseCardsList } })
+$ui.ModsBrowseHideUnsureChk.Add_Click({ if (Get-Command Update-BrowseCardsList -ErrorAction SilentlyContinue) { Close-BrowseModDetail; Update-BrowseCardsList } })
+$ui.ModsBrowseFavsChk.Add_Click({ if (Get-Command Update-BrowseCardsList -ErrorAction SilentlyContinue) { Close-BrowseModDetail; Update-BrowseCardsList } })
+$ui.ModsBrowseSort.Add_SelectionChanged({
+        if ($script:BrowseSyncing) { return }
+        $sel = $ui.ModsBrowseSort.SelectedItem
+        if ($sel -and $sel.Tag) { $script:BrowseSortMode = [string]$sel.Tag; Close-BrowseModDetail; Update-BrowseCardsList }
+    })
+$ui.ModsBrowseSearch.Add_TextChanged({
+        if ($ui.ModsBrowseSearchHint) { $ui.ModsBrowseSearchHint.Visibility = if ($ui.ModsBrowseSearch.Text) { 'Collapsed' } else { 'Visible' } }
+        if ($SelfTest -or -not $window -or -not $window.IsVisible) {
+            if (Get-Command Update-BrowseCardsList -ErrorAction SilentlyContinue) { Close-BrowseModDetail; Update-BrowseCardsList }
+            return
+        }
+        if (-not $script:BrowseSearchTimer) {
+            $script:BrowseSearchTimer = New-Object Windows.Threading.DispatcherTimer
+            $script:BrowseSearchTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+            $script:BrowseSearchTimer.Add_Tick({ $script:BrowseSearchTimer.Stop(); Close-BrowseModDetail; Update-BrowseCardsList })
+        }
+        $script:BrowseSearchTimer.Stop(); $script:BrowseSearchTimer.Start()
+    })
+$ui.PageMods.Add_ScrollChanged({
+        param($s, $e)
+        if ($script:ModsNatSubTab -ne 'browse' -or $script:BrowseDetailMod) { return }
+        if ($script:BrowseShownCount -lt $script:BrowseFiltered.Count -and $e.ExtentHeight -gt 0 -and ($e.VerticalOffset + $e.ViewportHeight) -ge ($e.ExtentHeight - 280)) {
+            Append-BrowseCardsBatch
+        }
+    })
 
 $ui.RepMake.Add_Click({ Start-Report })
 $ui.RepCopy.Add_Click({
@@ -22353,7 +23818,10 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
         & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "Add-Type -TypeDefinition ([IO.File]::ReadAllText('$src')) -OutputAssembly '$exe' -OutputType ConsoleApplication" 2>&1 | Out-Null
         $ErrorActionPreference = $old
         $script:SetStamp = ''; Update-SettingsUi
-        & $check ($ui.EngineBox.Visibility -eq 'Visible' -and $ui.EngineNative.IsEnabled -and $ui.EngineNative.Opacity -eq 1 -and $ui.EngineFolderBtn.Visibility -eq 'Collapsed' -and $script:Engine -eq 'native' -and $ui.EngineNative.IsChecked -and -not $ui.PlayPrepareBtn.IsEnabled -and $ui.EngineAbout.Text -like '*many minutes*') "with it the row is there and says what the first start takes ($($ui.EngineAbout.Text))"
+        $collapsedByDefault = $ui.EngineBox.Visibility -eq 'Collapsed' -and -not $ui.ShowClassicChk.IsChecked
+        Set-ShowClassicIni 'on'; Update-EngineUi
+        & $check ($collapsedByDefault -and $ui.EngineBox.Visibility -eq 'Visible' -and $ui.EngineNative.IsEnabled -and $ui.EngineNative.Opacity -eq 1 -and $ui.EngineFolderBtn.Visibility -eq 'Collapsed' -and $script:Engine -eq 'native' -and $ui.EngineNative.IsChecked -and -not $ui.PlayPrepareBtn.IsEnabled -and $ui.EngineAbout.Text -like '*many minutes*') "with Native chosen the row is hidden until Show Classic is on, then shows what the first start takes ($($ui.EngineAbout.Text))"
+        Set-ShowClassicIni ''; Update-EngineUi
         # "60 fps" as a card: a click writes the switch of Settings and takes away what F1 kept of it; another card and Classic have only the words.
         $sixtyWas = [IO.File]::ReadAllText((Get-SettingsPath)); $sixtyLine = { "$((Read-VictorySettingsMap (Get-SettingsPath))['XIAOHU_FPS60'])/$($ui.SixtyOn.IsChecked)/$($ui.SixtyBody.Visibility)/$($ui.SixtyBody.IsEnabled)" }
         $sixty = @(& $sixtyLine)
@@ -22471,7 +23939,7 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
         $b = $ui.EngineAbout.Text
         $script:Readings.NativeClosed = $null
         Update-EngineUi
-        & $check ($a -ceq 'Visible/False/True/True/True/classic' -and $b -like "*Native (beta): Native runs on NVIDIA cards*Radeon RX 6000, Radeon RX 7000, Radeon RX 9000*This PC has Intel(R) Arc(TM) B580 Graphics.*" -and $ui.EngineNative.IsEnabled -and $ui.EngineAbout.Text -notlike '*Radeon*') "on a card that cannot, Native is shown closed with its reason, and Classic plays on ($a; $b)"
+        & $check ($a -ceq 'Visible/False/True/True/True/classic' -and $b -like "*Native: Native runs on NVIDIA cards*Radeon RX 6000, Radeon RX 7000, Radeon RX 9000*This PC has Intel(R) Arc(TM) B580 Graphics.*" -and $ui.EngineNative.IsEnabled -and $ui.EngineAbout.Text -notlike '*Radeon*') "on a card that cannot, Native is shown closed with its reason, and Classic plays on ($a; $b)"
         # A game's console window that is still open: both are greyed and it says why; and all is as before when it is gone.
         $look = { "$($ui.EngineClassic.IsEnabled)/$($ui.EngineClassic.Opacity)/$($ui.EngineNative.IsEnabled)/$($ui.EngineNative.Opacity)" }
         $free = "$(& $look) $($ui.EngineAbout.Text)"
@@ -22554,12 +24022,18 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
         $b = "$over/$($ui.EngineFailCard.Visibility)/$($ui.PrebuildOverlay.Visibility)/$($ui.PlayBtn.IsEnabled)"
         $script:EngineLook = $was2
         & $check ($a -ceq 'True/Visible/Collapsed/True' -and $b -ceq 'True/Collapsed/Collapsed/True') "a step that breaks or hangs does not keep PLAY shut ($a; $b)"
-        # No saves of Classic: asked first, and No starts nothing.
+        # Brand-new player with Classic hidden and no prior Classic state: starts without a Classic-saves prompt.
+        $script:ShowClassic = $false; $script:EngineAsked = ''; $script:EngineAnswer = $false
+        $newPlace = Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo
+        & $check ((Confirm-NativeCopy @{ State = 'none'; Saves = 0 } $newPlace) -and -not $script:EngineAsked) 'brand-new player with show_classic off is not prompted about missing Classic saves'
+        # With Classic shown (or prior Classic state): asked first, and No starts nothing.
+        Set-ShowClassicIni 'on'; Update-EngineUi
         $script:EngineAsked = ''; $script:EngineAnswer = $false
         Start-NativeGame
         $over = & $run { -not $script:EngineBusy }
         $asked = [IO.File]::ReadAllText((Join-Path (Split-Path $exe -Parent) 'asked.txt')).Trim()
         & $check ($over -and $asked -ceq 'config' -and $script:EngineAsked -like "*$($NativeEnglish.new_game)*") "a new game is never begun in silence ($($script:EngineAsked -replace '\s+', ' '))"
+        Set-ShowClassicIni ''; Update-EngineUi
         $script:EngineAnswer = $true
         [IO.File]::Delete((Join-Path (Split-Path $exe -Parent) 'asked.txt'))
         Start-NativeGame
@@ -22601,8 +24075,71 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
         $a += "/$(Get-ChosenEngine)/$([IO.File]::ReadAllText((Get-SettingsPath)) -ceq $lines)"
         $h.Remove($NativeRadeonKey); Write-LauncherIni $script:SettingsDir $h
         $a += "/$(Show-NativeCardLost)"
+        # Lost card twice on a non-Radeon card (even with show_classic off): 1st loss records count=1 without flipping, same timestamp does not double-count, 2nd loss offers Classic.
+        [IO.File]::WriteAllText($mark, '1')
+        Set-ShowClassicIni 'off'; Update-EngineUi
+        $twice1 = Show-NativeCardLost
+        $twiceSame = Show-NativeCardLost
+        [IO.File]::SetLastWriteTimeUtc($mark, ([IO.File]::GetLastWriteTimeUtc($mark)).AddSeconds(5))
+        $twice2 = Show-NativeCardLost
+        $twiceGot = "$twice1/$twiceSame/$twice2/$($script:Engine)/$($ui.EngineFailCard.Visibility)/$($ui.EngineFailClassicBtn.Visibility)/$($ui.EngineFailText.Text -like "*$($NativeEnglish.card_lost_twice)*")"
+        Hide-EngineFail; Reset-EngineLost; Set-NativeCardLostCount 0; Set-ShowClassicIni ''
         [IO.File]::Delete($mark)
         & $check ($a -ceq 'True/classic/True/Visible/True/native/Collapsed/True/FalseTrueTrue/native/True/False') "after a lost Radeon PLAY starts Classic and says so, and nothing is written down ($a)"
+        & $check ($twiceGot -ceq 'False/False/True/classic/Visible/Visible/True') "losing the card twice on any card offers Classic in the failure card even with show_classic off ($twiceGot)"
+        # Classic deprecation UI matrix: new RTX player, Native player, existing Classic player (retired notice once + Try Native / Keep Classic), Radeon before/after flip, Intel locked, Settings row toggle, Native failure fallback with row off.
+        $depSetWas = [IO.File]::ReadAllText((Get-SettingsPath)); $depIniWas = Read-LauncherIni $script:SettingsDir; $depGpuWas = $script:Readings.GpuName; $depClosedWas = $script:Readings.NativeClosed
+        try {
+            # 1) New RTX player: row off, EngineBox collapsed, Classic-only controls hidden, PlayNote hides Native/Classic.
+            [IO.File]::WriteAllText((Get-SettingsPath), "VICTORY_KEEP=1`r`n"); Write-LauncherIni $script:SettingsDir @{}
+            $script:Readings.GpuName = 'NVIDIA GeForce RTX 4070'; $script:Readings.NativeClosed = $null; Update-EngineUi; Update-SavesUi; Update-ShaderFolderUi
+            $dNew = "$($script:Engine)/$($script:ShowClassic)/$($ui.EngineBox.Visibility)/$($ui.ShowClassicChk.IsChecked)/$($ui.ClassicRetiredCard.Visibility)/$($ui.PlayPrepareBtn.Visibility)/$($ui.SavesEnginesBox.Visibility)/$($ui.PlayNote.Text -ceq $NativeEnglish.now_game)/$($ui.ShaderFolderText.Text -ceq (Get-NativeText 'shader_about_only' @((Get-ShaderFolderNow)) (Get-AskLanguage)))"
+            # 2) Player with Native chosen: row off, EngineBox collapsed.
+            [IO.File]::WriteAllText((Get-SettingsPath), "XIAOHU_ENGINE=native`r`n"); Write-LauncherIni $script:SettingsDir @{}; Update-EngineUi
+            $dNat = "$($script:Engine)/$($script:ShowClassic)/$($ui.EngineBox.Visibility)/$($ui.ShowClassicChk.IsChecked)"
+            # 3) Player with Classic chosen: row on, stays Classic, retired notice once, Keep Classic dismisses, Try Native switches.
+            [IO.File]::WriteAllText((Get-SettingsPath), "XIAOHU_ENGINE=classic`r`n"); Write-LauncherIni $script:SettingsDir @{}; Update-EngineUi
+            $dCl1 = "$($script:Engine)/$($script:ShowClassic)/$($ui.EngineBox.Visibility)/$($ui.ShowClassicChk.IsChecked)/$($ui.ClassicRetiredCard.Visibility)"
+            $ui.ClassicRetiredStayBtn.RaiseEvent((New-Object Windows.RoutedEventArgs([Windows.Controls.Button]::ClickEvent)))
+            Update-ClassicRetiredUi
+            $dClStay = "$($script:Engine)/$($ui.ClassicRetiredCard.Visibility)/$((Read-LauncherIni $script:SettingsDir)[$ClassicRetiredToldKey])"
+            Write-LauncherIni $script:SettingsDir @{}; Update-EngineUi
+            $ui.ClassicRetiredTryBtn.RaiseEvent((New-Object Windows.RoutedEventArgs([Windows.Controls.Button]::ClickEvent)))
+            $dClTry = "$($script:Engine)/$($ui.ClassicRetiredCard.Visibility)/$((Read-LauncherIni $script:SettingsDir)[$ClassicRetiredToldKey])"
+            # 4) Radeon player: careful default -> row on + Classic + no retired nag; one-line flip -> row off + Native.
+            [IO.File]::WriteAllText((Get-SettingsPath), "VICTORY_KEEP=1`r`n"); Write-LauncherIni $script:SettingsDir @{}
+            $script:Readings.GpuName = 'AMD Radeon RX 9070 XT'; Update-EngineUi
+            $dRadOff = "$($script:Engine)/$($script:ShowClassic)/$($ui.EngineBox.Visibility)/$($ui.ClassicRetiredCard.Visibility)"
+            $NativeFirstOnRadeon = $true; Update-EngineUi
+            $dRadOn = "$($script:Engine)/$($script:ShowClassic)/$($ui.EngineBox.Visibility)"
+            $NativeFirstOnRadeon = $false
+            # 5) Intel player: NativeClosed -> row on and disabled (locked), stays Classic.
+            $script:Readings.GpuName = 'Intel(R) Arc(TM) B580 Graphics'; $script:Readings.NativeClosed = @{ Key = 'pc_no_nvidia'; With = @('Intel(R) Arc(TM) B580 Graphics', (Get-NativeRadeonFamilies)) }; Update-EngineUi
+            $dInt = "$($script:Engine)/$($script:ShowClassic)/$($ui.ShowClassicChk.IsChecked)/$($ui.ShowClassicChk.IsEnabled)"
+            # 6) Settings toggle ON -> OFF switches from Classic to Native and persists show_classic in launcher.ini.
+            $script:Readings.GpuName = 'NVIDIA GeForce RTX 4070'; $script:Readings.NativeClosed = $null
+            [IO.File]::WriteAllText((Get-SettingsPath), "XIAOHU_ENGINE=native`r`n"); Write-LauncherIni $script:SettingsDir @{}; Update-EngineUi
+            Set-ShowClassicChoice $true
+            $dTog1 = "$($script:ShowClassic)/$($ui.EngineBox.Visibility)/$((Read-LauncherIni $script:SettingsDir)[$ClassicShowKey])"
+            Set-Engine 'classic'
+            Set-ShowClassicChoice $false
+            $dTog2 = "$($script:Engine)/$($script:ShowClassic)/$($ui.EngineBox.Visibility)/$((Read-LauncherIni $script:SettingsDir)[$ClassicShowKey])"
+            # 7) Native failure with row OFF still offers Classic in EngineFailCard.
+            Show-EngineFail 'fail_prepare' 'pack failed'
+            $dFail = "$($ui.EngineFailCard.Visibility)/$($ui.EngineFailClassicBtn.Visibility)/$($ui.EngineFailClassicBtn.Content -ceq $NativeEnglish.use_classic)"
+            Hide-EngineFail
+            & $check ($dNew -ceq 'native/False/Collapsed/False/Collapsed/Collapsed/Collapsed/True/True') "new RTX player sees clean Native-only UI ($dNew)"
+            & $check ($dNat -ceq 'native/False/Collapsed/False') "Native player sees clean UI with row off ($dNat)"
+            & $check ($dCl1 -ceq 'classic/True/Visible/True/Visible' -and $dClStay -ceq 'classic/Collapsed/1' -and $dClTry -ceq 'native/Collapsed/1') "Classic player keeps Classic, gets retired notice once, Keep Classic stays, Try Native switches ($dCl1; $dClStay; $dClTry)"
+            & $check ($dRadOff -ceq 'classic/True/Visible/Collapsed' -and $dRadOn -ceq 'native/False/Collapsed') "Radeon defaults to careful Classic (row on, no nag) and one-line flip switches to Native (row off) ($dRadOff; $dRadOn)"
+            & $check ($dInt -ceq 'classic/True/True/False') "Intel card locks Classic row on ($dInt)"
+            & $check ($dTog1 -ceq 'True/Visible/on' -and $dTog2 -ceq 'native/False/Collapsed/off') "Settings toggle shows/hides Classic and switches back to Native when turned off ($dTog1; $dTog2)"
+            & $check ($dFail -ceq 'Visible/Visible/True') "Native failure offers Play with Classic even with row off ($dFail)"
+        } finally {
+            $NativeFirstOnRadeon = $false
+            $script:Readings.GpuName = $depGpuWas; $script:Readings.NativeClosed = $depClosedWas
+            [IO.File]::WriteAllText((Get-SettingsPath), $depSetWas); Write-LauncherIni $script:SettingsDir $depIniWas; $script:SetStamp = ''; Update-EngineUi
+        }
         # The Radeon test build and the releases: neither is an update of the other, whichever is asked and however new it is.
         $of = { param($local, $tag) $body = (@{ tag_name = $tag; name = $tag; draft = $false; prerelease = $false; html_url = 'https://github.com/x/y'; assets = @(foreach ($n in "Xiaohu-$tag.zip", "Xiaohu-$tag.zip.sig") { @{ name = $n; size = 5; browser_download_url = "https://github.com/x/y/$n" } }) } | ConvertTo-Json -Depth 5)
             $u = Invoke-CheckReleaseUpdate -LocalVersion $local -HttpGet { @{ Ok = $true; Body = $body; Offline = $false; Error = '' } }; "$($u.Ok)$($u.HasUpdate)" }
@@ -22665,7 +24202,7 @@ function Invoke-SelfTest {
     $ptArgs = foreach ($t in '--name=a b', 'a"b\', 'a\\"b', '\', '') { ConvertTo-ProgramArgument $t }
     & $check (($ptArgs -join '|') -ceq '"--name=a b"|"a\"b\\"|"a\\\\\"b"|"\\"|""') "a name reaches the program as it was typed ($($ptArgs -join '|'))"
     $need = @('EngineBox', 'EngineTitle', 'EngineClassic', 'EngineNative', 'EngineAbout', 'EngineSavesBtn', 'EngineFolderBtn', 'EngineFailCard', 'EngineFailTitle', 'EngineFailText', 'EngineFailClassicBtn', 'EngineFailAgainBtn', 'EngineFailLogBtn', 'EngineFailCloseBtn',
-        'EngineFailPlayBtn', 'PrebuildNativePanel', 'NatTitle', 'NatAbout', 'NatStep', 'NatBar', 'NatHow', 'NatStopBtn', 'NeuralNote', 'BetterPicBar', 'BetterPicText', 'BetterPicUseBtn', 'BetterPicCloseBtn', 'ModeConflictBar', 'ModeConflictText', 'ModeConflictUseBtn', 'ModeConflictUndoBtn', 'RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavController', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayPrepareBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
+        'EngineFailPlayBtn', 'ClassicRetiredCard', 'ClassicRetiredTitle', 'ClassicRetiredText', 'ClassicRetiredTryBtn', 'ClassicRetiredStayBtn', 'ShowClassicBox', 'ShowClassicTitle', 'ShowClassicAbout', 'ShowClassicChk', 'PrebuildNativePanel', 'NatTitle', 'NatAbout', 'NatStep', 'NatBar', 'NatHow', 'NatStopBtn', 'NeuralNote', 'BetterPicBar', 'BetterPicText', 'BetterPicUseBtn', 'BetterPicCloseBtn', 'ModeConflictBar', 'ModeConflictText', 'ModeConflictUseBtn', 'ModeConflictUndoBtn', 'RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavController', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayPrepareBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
         'PrebuildPreparePanel', 'PrepEstTime', 'PrepDiskSpace', 'PrepRamCap', 'PrepSkipBtn', 'PrepStartBtn',
         'UpdateCheckBtn', 'UpdateBanner', 'UpdateBannerTitle', 'UpdateBannerSub', 'UpdateProgressBar', 'UpdateNowBtn', 'UpdateNotesBtn', 'UpdateLaterBtn',
         'StatusStripGrid', 'GlanceGpuBtn', 'GlanceGpuVal', 'GlanceShaderBtn', 'GlanceShaderVal', 'GlanceRamBtn', 'GlanceRamVal', 'GlanceFpsBtn', 'GlanceFpsVal',
@@ -23141,7 +24678,7 @@ function Invoke-SelfTest {
                     function Test-NativeGameRunning($Processes) { return $false }
                     function Get-ImportOffer($Place, [string]$Repo, [string]$Engine) { return $script:ifOffer }
                     function Start-Background($Work, $With, $Then) { $script:ifRan++ }
-                    $script:EngineBusy = $false
+                    $script:EngineBusy = $false; $script:ShowClassic = $true
                     foreach ($c in @('classic', 'ask', $true), @('native', 'first', $true), @('native', 'ask', $true), @('native', 'ask', $false), @('native', 'ask', 'Cancel')) {
                         $script:Engine, $script:ifOffer, $script:EngineAnswer = $c; $script:EngineAsked = ''; $script:ifRan = 0
                         Start-SaveImport 'X:\saves'; $script:ifGot += "$($script:ifRan)/$($script:ImportFor)/$([bool]$script:EngineAsked)"
@@ -23153,8 +24690,11 @@ function Invoke-SelfTest {
                         $script:ImportFor, $script:EngineAnswer = $c; $script:EngineBusy = $false; $script:EngineAsked = ''; $script:ifRan = 0
                         Show-ImportDone; $script:ifGot += "$($script:ifRan)/$($script:ImportFor)/$([bool]$script:EngineAsked)"
                     }
+                    # With show_classic off, Native import copies directly without asking Classic vs Native.
+                    $script:ShowClassic = $false; $script:Engine = 'native'; $script:ifOffer = 'ask'; $script:EngineAsked = ''; $script:ifRan = 0
+                    Start-SaveImport 'X:\saves'; $script:ifGot += "$($script:ifRan)/$($script:ImportFor)/$([bool]$script:EngineAsked)"
                 }
-                & $check (($script:ifGot -join ' ') -ceq '1//False 1//False 1/both/True 1/classic/True 0//True True 1//False 0//False') "with Native chosen an import asks once, before it begins, whether Native gets it too ($($script:ifGot -join ' '))"
+                & $check (($script:ifGot -join ' ') -ceq '1//False 1//False 1/both/True 1/classic/True 0//True True 1//False 0//False 1/both/False') "with Native chosen an import asks once when Classic is shown, and imports directly when hidden ($($script:ifGot -join ' '))"
             } finally {
                 $script:Engine, $script:EngineAnswer, $script:EngineAsked, $script:EngineBusy = $ifWas[0..3]; $ui.SavesStatus.Text = $ifWas[4]; $script:ImportFor = ''
                 Remove-Variable ifRan, ifGot, ifOffer -Scope Script -ErrorAction SilentlyContinue; $ui.SavesImportFolderBtn.IsEnabled = $true; $ui.SavesImportZipBtn.IsEnabled = $true; Set-LaunchButtonsEnabled $true
@@ -24090,10 +25630,27 @@ function Invoke-Snapshot {
         Save-ScrollableSnapshot $root $ui.PageSaves $w $h $scale $outDir 'tab-saves'
 
         # 3. Mods tab
+        if ($SnapshotNative) { $script:Engine = 'native'; $script:ModsLook = 'native' }
         $ui.NavMods.IsChecked = $true
         Show-Page 'Mods'
         Update-Layout ($w - 220 - 2)
         Save-ScrollableSnapshot $root $ui.PageMods $w $h $scale $outDir 'tab-mods'
+        if ($SnapshotNative -and (Get-Command Update-BrowseModsUi -ErrorAction SilentlyContinue)) {
+            $script:ModsNatSubTab = 'browse'
+            $script:BrowseCatalogLoaded = $false
+            Update-ModsNatSubTabs
+            Update-BrowseModsUi -SyncLoad
+            Update-Layout ($w - 220 - 2)
+            Save-ScrollableSnapshot $root $ui.PageMods $w $h $scale $outDir 'tab-mods-browse'
+            if ($script:BrowseFiltered -and $script:BrowseFiltered.Count -gt 0) {
+                Show-BrowseModDetail $script:BrowseFiltered[0]
+                Update-Layout ($w - 220 - 2)
+                Save-ScrollableSnapshot $root $ui.PageMods $w $h $scale $outDir 'tab-mods-detail'
+                Close-BrowseModDetail
+            }
+            $script:ModsNatSubTab = 'installed'
+            Update-ModsNatSubTabs
+        }
 
         # Trophies tab
         $ui.NavTrophies.IsChecked = $true

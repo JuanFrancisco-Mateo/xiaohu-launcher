@@ -714,6 +714,11 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
             assert_eq!(look::waiting_now(state().as_ref().unwrap()).contains(&label), works, "{key}");
             extra::set(state().as_mut().unwrap(), row, 0);
             assert!(!extra::waits(state().as_ref().unwrap(), row) && !look::waiting_now(state().as_ref().unwrap()).contains(&label), "{key}");
+            // (On by itself on a player's PC, so an Off is written down, and Delete takes the line away again.)
+            if key == "optimised" {
+                assert!(menus().contains("optimised = 0"), "{}", menus());
+                extra::clear(state().as_mut().unwrap(), row);
+            }
             assert_eq!((menus(), kept()), before, "{key}");
         }
     }
@@ -739,13 +744,13 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
         assert!(!menus().contains("rt_faster") && !menus().contains("faster_rays"), "{}", menus());
         assert_eq!(extra::STARTS[faster].values[extra::current(state().as_ref().unwrap(), faster)].0, by_itself("faster_rays"));
     }
-    for key in ["fps60", "optimised", "reflex_own_lead", "second_queue", "rt_faster", "eight_gb", "sharp_at_speed", "far_detail", "more_shaders", "shorter_waits", "light_halves", "aniso", "recording_threads", "stream_budget", "texture_store", "mip_bias", "ray_tracing", "hdr", "rr_raw", "weather", "fg_backend", "ultrawide"] {
+    for key in ["fps60", "optimised", "reflex_own_lead", "second_queue", "rt_faster", "eight_gb", "sharp_at_speed", "far_detail", "crisp_shadows", "more_shaders", "shorter_waits", "light_halves", "aniso", "recording_threads", "stream_budget", "texture_store", "mip_bias", "ray_tracing", "hdr", "rr_raw", "weather", "fg_backend", "ultrawide"] {
         assert!(extra::start(key).is_some() && extra::from_next_start(key), "{key} is read once, at the start");
     }
     for key in ["vignette", "lens_flare", "ray_reconstruction", "rr_preset", "water_light", "dlss_preset", "stretch", "sensitivity", "vibration_strength", "stats_fps"] {
         assert!(extra::start(key).is_some() && !extra::from_next_start(key), "{key} counts at once");
     }
-    for key in ["look.start.eight_gb.label", "look.start.eight_gb.about", "look.start.sharp_at_speed.label", "look.start.sharp_at_speed.about", "look.start.far_detail.label", "look.start.far_detail.about", "look.start.rt_faster.label", "look.start.rt_faster.about", "look.start.fps60.label", "look.start.fps60.about", "look.start.optimised.about", "look.start.reflex_own_lead.about", "advice.fps60.card", "menu.choice.optimised_all", "menu.choice.optimised_small"] {
+    for key in ["look.section.sun_shadows", "look.start.crisp_shadows.label", "look.start.crisp_shadows.about", "look.start.eight_gb.label", "look.start.eight_gb.about", "look.start.sharp_at_speed.label", "look.start.sharp_at_speed.about", "look.start.far_detail.label", "look.start.far_detail.about", "look.start.rt_faster.label", "look.start.rt_faster.about", "look.start.fps60.label", "look.start.fps60.about", "look.start.optimised.about", "look.start.reflex_own_lead.about", "advice.fps60.card", "menu.choice.optimised_all", "menu.choice.optimised_small"] {
         assert!(i18n::lookup(key).is_some(), "{key}");
     }
     for key in ["advice.fg_memory.head", "advice.fg_memory.rests", "look.start.fg_keep_full.label", "look.start.fg_keep_full.about", "look.start.fg_room.label", "look.start.fg_room.about"] {
@@ -772,6 +777,29 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     key(0x21, false);
     assert!(!crate::panels::open());
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn crisp_shadows_row_is_ready_defaults_off_and_localized_in_all_twelve_locales() {
+    let i = extra::start("crisp_shadows").expect("crisp_shadows row");
+    let row = &extra::STARTS[i];
+    assert_eq!((row.first, row.values[0].0, row.values[1].0), (Some(crate::engine::crisp_shadows::SWITCH), "0", "1"));
+    assert!(extra::from_next_start(row.key));
+    assert!(base::begin::has(row.key) && base::ready::start(row.key));
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(&locales_dir).expect("locales dir").flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("locale json");
+        for key in ["\"look.section.sun_shadows\"", "\"look.start.crisp_shadows.label\"", "\"look.start.crisp_shadows.about\""] {
+            assert!(text.contains(key), "{} missing {key}", path.display());
+        }
+        count += 1;
+    }
+    assert_eq!(count, 12, "expected all 12 locale files");
 }
 
 #[test]

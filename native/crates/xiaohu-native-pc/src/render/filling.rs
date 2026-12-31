@@ -163,6 +163,11 @@ impl Memory {
         self.own >= ENDLESS || self.own >= self.all / 2 && (self.free < self.all / 8 || self.promise < PROMISE)
     }
 
+    /// Windows has plenty of commit room to give: a driver refusing memory now is not doing so for want of RAM.
+    pub(super) fn is_there(&self) -> bool {
+        self.promise >= 2 * PROMISE
+    }
+
     /// So much has come to this process since `before`, over one program, that the PC is nearly full or soon will be.
     fn is_filling(&self, before: u64) -> bool {
         let came = self.own.saturating_sub(before);
@@ -295,6 +300,8 @@ pub(super) mod tests {
         const GB: u64 = 1 << 30;
         let too_much = |own, free, promise| Memory { own: own * GB, all: 16 * GB, free: free * GB, promise: promise * GB }.is_too_much();
         assert!(too_much(12, 1, 8) && too_much(8, 1, 8));
+        let there = |promise| Memory { own: GB, all: 16 * GB, free: GB, promise: promise * GB }.is_there();
+        assert!(there(4) && !there(3));
         // There is room left, for the PC and in the page file.
         assert!(!too_much(12, 3, 8) && !too_much(9, 2, 2));
         // The page file is as good as full, whatever is free now.

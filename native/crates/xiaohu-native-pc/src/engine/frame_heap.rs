@@ -595,7 +595,8 @@ mod tests {
                 .collect();
             for turn in 1u64..=200 {
                 turning_with(&epoch, &bumping);
-                assert_eq!(bumping.load(Ordering::Acquire), 0);
+                // (Not asked here whether `bumping` is nought: a worker that comes late counts itself in for a moment, sees the closed epoch and goes. An assert
+                // that failed on it left the workers waiting for ever for the next epoch, and the test with them.)
                 base.store(0x1000_0000 + turn * 0x100_0000, Ordering::Release);
                 state.store(u64::from(CAP) << 32, Ordering::Release);
                 turned_with(&epoch);

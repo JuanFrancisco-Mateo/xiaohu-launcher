@@ -8,7 +8,12 @@
 #                               pictures from a camera of the scene's own there (degrees; heading 0 is north, 90 west; field of view 50)
 #                               until the next `go` or `camera off`: the same view in every run, for comparing two builds
 #   clock H:MM                  the world clock
-#   weather NAME                a weather by the title's name, like am_sunny
+#   weather NAME|0xHASH         a weather by the title's name, like am_sunny, or by its 32-bit hex hash
+#   benchmark NAME              first step of a benchmark scene: writes summary.json and skips failed stops
+#   wanted 0..5                 highest wanted level allowed
+#   invincible [on|off]         toggles player invincibility
+#   glide X Y Z PITCH HEADING [FIELD-OF-VIEW]
+#                               moves the camera evenly from the last `camera` pose to here during the next `measure`
 #   wait SECONDS                nothing for that long
 #   ready SECONDS               until the PC renderer has every pipeline it asked for, at most that long
 #   measure NAME SECONDS        how many frames a second those seconds have (1 to 60), in the log

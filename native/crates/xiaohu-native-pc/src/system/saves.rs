@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, c_char, c_void};
 use std::io::{Error, ErrorKind, Read as _, Result as Io, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -755,6 +756,7 @@ pub(super) extern "system" fn room(block: *mut Block, out: *mut i64) -> HRESULT 
 }
 
 pub(super) extern "system" fn remove_async(store: *const Store, name: *const c_char, block: *mut Block) -> HRESULT {
+    let _io = IoGuard::enter();
     // SAFETY: the game's handle.
     let gone = unsafe { held(store) }.and_then(|store| {
         let name = slot_name(name)?;
@@ -898,6 +900,7 @@ unsafe fn lay_out(parts: &Parts, out: *mut u8, size: usize) -> Result<u32, HRESU
 /// # Safety
 /// As for [`wanted`].
 unsafe fn read_now(slot: *const Slot, names: *const *const c_char, count: u32) -> Result<Parts, HRESULT> {
+    let _io = IoGuard::enter();
     // SAFETY: the game's handle, and by contract.
     let (slot, names) = unsafe { (held(slot)?, wanted(names, count)) };
     let _turn = turn();
@@ -962,6 +965,33 @@ pub(super) extern "system" fn write_part(update: *mut Arc<Update>, name: *const 
     S_OK
 }
 
+/// When held by an active 3D Replay theatre, autosave writes succeed without touching disk.
+static HELD: AtomicBool = AtomicBool::new(false);
+/// Number of in-flight save/load disk operations.
+static ACTIVE_IO: AtomicU32 = AtomicU32::new(0);
+
+struct IoGuard;
+impl IoGuard {
+    fn enter() -> Self {
+        ACTIVE_IO.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for IoGuard {
+    fn drop(&mut self) {
+        ACTIVE_IO.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn hold(on: bool) {
+    HELD.store(on, Ordering::Release);
+}
+
+/// Whether any save read, write, or removal is currently in progress.
+pub(crate) fn busy() -> bool {
+    ACTIVE_IO.load(Ordering::Acquire) != 0
+}
+
 /// The update goes to disk behind the game's back, in the order it was handed in; from then on nothing can call it off.
 pub(super) extern "system" fn write_async(update: *const Arc<Update>, block: *mut Block) -> HRESULT {
     // SAFETY: the game's handle; the update itself is shared, not copied.
@@ -974,8 +1004,15 @@ pub(super) extern "system" fn write_async(update: *const Arc<Update>, block: *mu
         Err(e) => return e,
     };
     call.take();
+    if HELD.load(Ordering::Acquire) {
+        tracing::debug!("saves: {}: held during replay theatre (skipped write)", update.name);
+        call.finish(Ok(Outcome::nothing()));
+        return S_OK;
+    }
+    let io_guard = IoGuard::enter();
     let (asked, ticket) = (Instant::now(), ticket());
     tasks::on_the_pool(Box::new(move || {
+        let _io = io_guard;
         // (Whatever breaks here costs this one save, and the game is told so: not the next ones, and not the game, which would end with it.)
         let saves = std::panic::AssertUnwindSafe(|| {
             let _turn = ticket.come();

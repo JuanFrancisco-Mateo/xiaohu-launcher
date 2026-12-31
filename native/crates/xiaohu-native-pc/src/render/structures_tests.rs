@@ -78,6 +78,10 @@ impl Scene {
     }
 
     fn of(rays: &str) -> Option<Scene> {
+        Scene::with_gpu(Gpu::get()?, rays)
+    }
+
+    fn with_gpu(gpu: Gpu, rays: &str) -> Option<Scene> {
         let code = compiled("cs_6_6", rays)?;
         let data = Data {
             stage: COMPUTE,
@@ -86,7 +90,7 @@ impl Scene {
             ..Data::default()
         };
         let object = Object { programs: vec![(5, TRACES)], parts: vec![] };
-        let mut d = Desk::new("rays", &[(TRACES, 3, 0, data.written(), code)], &[object])?;
+        let mut d = Desk::with_gpu(gpu, "rays", &[(TRACES, 3, 0, data.written(), code)], &[object])?;
         let table = d.layout(2, &[(3, 1)], &[], &[]);
         let program = d.m.take(0x130);
         put(program + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);
@@ -584,8 +588,9 @@ fn structures_of_files_end_up_as_small_as_they_get() {
 #[test]
 fn structures_of_files_end_up_as_small_as_they_get_on_a_card_of_amds() {
     use super::super::super::card::{Radeon, TEST_RADEON};
-    TEST_RADEON.set(Some(Radeon::Rdna2));
+    let was = TEST_RADEON.replace(Some(Radeon::Rdna2));
     files_end_up_small();
+    TEST_RADEON.set(was);
 }
 
 fn files_end_up_small() {
@@ -927,4 +932,148 @@ fn a_file_is_built_for_what_its_memory_was_taken_for() {
     assert!(s.lies(all[0].2).1 < before.1, "and it goes small like any other");
     let all: Vec<u64> = all.into_iter().map(|a| a.2).chain([top]).collect();
     s.all_back(&all, quiet);
+}
+
+/// Packed triangle data whose blocks, triangle words, and 16-bit corner numbers cross a 64 KiB tile border,
+/// built and traced on Windows' software renderer (WARP) with the D3D12 debug layer and GPU-based validation.
+/// Before computing true packed lengths and bounding `end` to what was shown, only tile 0 was copied/shown
+/// (`12 + 4 * 4 = 28` bytes fit inside tile 0) and tile 1 stayed unmapped, so the unpacker read zeroes from
+/// an unmapped tile and all rays missed.
+#[test]
+fn packed_triangles_crossing_a_tile_border_are_shown_whole() {
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    let Some(mut s) = Scene::new() else { return };
+    let floats = |c: &[[f32; 3]]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+
+    // Four triangles along x = 0, 2, 4, 6 at z = 5, 6, 7, 8 (12 vertices).
+    let verts = HIGH + 0x100;
+    let tris = [corners(0.0, 5.0), corners(2.0, 6.0), corners(4.0, 7.0), corners(6.0, 8.0)].concat();
+    s.d.write(verts, &floats(&tris));
+
+    // Two 64 KiB tiles of committed CPU memory (streamed memory, not pre-backed in Space).
+    let tile = super::super::super::space::GRANULE as usize;
+    // SAFETY: plain 2-tile allocation freed before returning.
+    let base = unsafe { VirtualAlloc(None, 2 * tile, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+    assert!(!base.is_null());
+
+    // Place the packed buffer 32 bytes before the tile border:
+    // header (12 bytes) + 4 blocks (64 bytes) + 4 triangle words (16 bytes) + 12 u16 indices (24 bytes) = 116 bytes.
+    // The naive minimum `12 + 4 * 4 = 28` fits wholly inside tile 0, while blocks 1..3, all triangle words,
+    // and all 16-bit vertex numbers lie across the border in tile 1.
+    let packed_offset = tile - 32;
+    let packed_addr = base as u64 + packed_offset as u64;
+    let mut words = Vec::<u32>::new();
+    // Header: 4 blocks, 4 described triangles, unused word.
+    words.extend([4u32, 4, 0]);
+    // 4 block descriptors (16 bytes each): block b starts at vertex list index 3 * b.
+    for b in 0..4u32 {
+        words.extend([0u32, 3 * b, 0, 0]);
+    }
+    // 4 triangle words: triangle b uses block b and local indices (0, 1, 2).
+    for b in 0..4u32 {
+        words.push((b << 21) | (1 << 7) | (2 << 14));
+    }
+    // 12 u16 vertex numbers (0..12) packed into 6 u32 words.
+    for pair in 0..6u32 {
+        words.push((2 * pair) | ((2 * pair + 1) << 16));
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(bytes.len(), 12 + 64 + 16 + 24);
+    // SAFETY: `packed_offset + bytes.len() <= 2 * tile`.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(packed_offset), bytes.len()) };
+
+    // Build BLAS and TLAS, then trace rays.
+    let geom = s.geometry([53, 6], [12, 12], 0, packed_addr, verts, 12);
+    let (rec, at) = s.record(4, &[geom], 0);
+    // SAFETY: test record.
+    unsafe { s.d.rec.build(&[rec], &[at], &[0]) };
+    s.top(&[(0.0, 1, at)]);
+    let got = s.hits();
+    let want = [
+        hit(10000, 5.0, 4, 0.0),
+        hit(10001, 6.0, 4, 2.0),
+        hit(10002, 7.0, 4, 4.0),
+        hit(10003, 8.0, 4, 6.0),
+    ];
+    let complaints = s.d.gpu.complaints();
+    // SAFETY: release our allocation after GPU work has finished.
+    unsafe { let _ = VirtualFree(base.cast(), 0, MEM_RELEASE); };
+    assert!(complaints.is_empty(), "D3D12 debug/GBV complaints: {}", complaints.join(" | "));
+    assert_eq!(&got[..4], &want, "packed triangles crossing tile border must unpack intact");
+    assert_eq!(&got[4..], &[MISS; 4]);
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+/// Cause 2 end-to-end: with `TEST_HOLD_FREED` and `Watch` enabled, a freed BLAS stays intact and traceable
+/// through a living TLAS past `FRAMES`, then releases cleanly with 0 watch findings once the TLAS rebuilds to empty.
+#[test]
+fn freed_blas_stays_traceable_until_scene_rebuilds_to_empty() {
+    use super::super::super::field::FRAMES;
+    use super::super::super::rays::{TEST_HOLD_FREED, TEST_WATCH};
+    let was_watch = TEST_WATCH.replace(true);
+    let was_hold = TEST_HOLD_FREED.replace(Some(true));
+    let s = Scene::new();
+    TEST_HOLD_FREED.set(was_hold);
+    TEST_WATCH.set(was_watch);
+    let Some(mut s) = s else { return };
+    let quiet = s.d.r.rays.used();
+
+    let plain = HIGH + 0x1000;
+    let many: Vec<u32> = (0..8).flat_map(|i| corners(0.0, 5.0 + i as f32)).flatten().map(f32::to_bits).collect();
+    s.d.write(plain, &many);
+    let own = s.geometry([0, 6], [0, 24], 0, 0, plain, 12);
+    let (rec, blas) = s.record(4, &[own], 0);
+    // SAFETY: test record.
+    unsafe { s.d.rec.build(&[rec], &[blas], &[0]) };
+    s.d.rec.end();
+
+    let (top_rec, top) = s.record_of(Inputs::new(TOP, 8, 1, INSTANCES), 0);
+    s.top_at(top_rec, top, &[(0.0, 1, blas)]);
+    let want = hit(10000, 5.0, 8, 0.0);
+    assert_eq!(s.hits()[0], want);
+
+    // Free the BLAS while the TLAS is still alive and never rebuilt.
+    assert!(s.d.r.rays.given_back(blas, ""));
+    for _ in 0..(2 * FRAMES + 2) {
+        s.d.r.frame();
+    }
+    // Rays traced through the living TLAS still hit the held BLAS with zero watch findings!
+    assert_eq!(s.hits()[0], want);
+    s.is_well();
+
+    // Rebuild the TLAS to empty (0 instances): rays now miss and the held BLAS is released cleanly.
+    let (empty_rec, unused) = s.record_of(Inputs::new(TOP, 8, 0, 0), 0);
+    s.d.r.rays.given_back(unused, "");
+    // SAFETY: test record.
+    unsafe { s.d.rec.build(&[empty_rec], &[top], &[0]) };
+    s.d.rec.end();
+    assert_eq!(s.hits()[0], MISS);
+
+    s.all_back(&[top], quiet);
+}
+
+/// With ray tracing off, `build` and `unpack` must return before dereferencing title record pointers.
+#[test]
+fn build_and_unpack_ignore_records_when_rays_are_off() {
+    if std::env::var_os("XIAOHU_NATIVE_PC_RENDER_RAYS").is_some_and(|v| v == "0") {
+        let Some(mut d) = Desk::new("rays-off-build", &[], &[]) else { return };
+        assert!(!d.r.rays.on());
+        // SAFETY: intentionally invalid record pointer; must never be dereferenced when rays are off.
+        unsafe {
+            d.rec.build(&[0x1000], &[0], &[0]);
+            d.rec.unpack(&[0x1000], &[0x1000]);
+        }
+        d.quiet();
+        return;
+    }
+    let test = concat!(module_path!(), "::build_and_unpack_ignore_records_when_rays_are_off");
+    let test = test.split_once("::").unwrap().1;
+    let ran = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env("XIAOHU_NATIVE_PC_RENDER_RAYS", "0")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
 }

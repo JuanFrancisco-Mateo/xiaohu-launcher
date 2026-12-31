@@ -41,6 +41,12 @@ struct Pictures {
     of: ([u32; 2], DXGI_FORMAT, u32, Option<([u32; 2], DXGI_FORMAT)>),
 }
 
+impl Drop for Pictures {
+    fn drop(&mut self) {
+        super::FG_BYTES.fetch_sub(self.bytes.min(super::FG_BYTES.load(Relaxed)), Relaxed);
+    }
+}
+
 /// So many frames in a row have to do without a set of pictures before it is one too many.
 const SPARE_FOR: u64 = 600;
 /// One that is wanted again so soon after it went came back too soon: the next has to lie idle four times as long, up to so many times.
@@ -714,9 +720,10 @@ impl State {
         let like = super::super::guard::Like { pixels: pixels(of.size), texel: texel(of.format), over: over_bytes, dlss: g.by == Some(Generator::Dlss) };
         self.like = Some(like);
         super::super::guard::they_are(like);
+        let pic_bytes = like.pixels * like.texel * (1 + u64::from(each)) + over_bytes;
         let made = Arc::new(Pictures {
             taken: AtomicU64::new(self.generated.spare.frame),
-            bytes: like.pixels * like.texel * (1 + u64::from(each)) + over_bytes,
+            bytes: pic_bytes,
             real: texture(of.size, of.format, D3D12_RESOURCE_FLAG_NONE)?,
             generated: (0..each).map(|_| texture(of.size, of.format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)).collect::<Result<_, _>>()?,
             over: over.map(|(size, format)| texture(size, format, D3D12_RESOURCE_FLAG_NONE)).transpose()?,
@@ -724,6 +731,7 @@ impl State {
             until: AtomicU64::new(0),
             of: key,
         });
+        super::FG_BYTES.fetch_add(pic_bytes, Relaxed);
         self.generated.pictures.push(made.clone());
         self.generated.spare.made();
         super::super::guard::set_fg_live(true);

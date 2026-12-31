@@ -772,3 +772,38 @@ fn it_rests_without_rays() {
     let said = String::from_utf8_lossy(&ran.stdout);
     assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
 }
+
+/// D3D12 software device so bookkeeping tests need no hardware GPU.
+fn software_device() -> ID3D12Device {
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0, Dxgi::*};
+    let mut made: Option<ID3D12Device> = None;
+    // SAFETY: plain WARP device creation.
+    unsafe {
+        let all: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        D3D12CreateDevice(&all.EnumWarpAdapter::<IDXGIAdapter1>().unwrap(), D3D_FEATURE_LEVEL_12_0, &mut made).unwrap();
+    }
+    made.unwrap()
+}
+
+/// Once the engine retires a surface texture, no new Ray Reconstruction pass may bind it even while
+/// the 6-frame retirement queue still holds an Arc.
+#[test]
+fn retired_surfaces_are_not_used_by_ray_reconstruction() {
+    let all = Textures::new(&software_device()).unwrap();
+    let [colour, facing, head_on] = [0x100usize, 0x200, 0x300].map(|o| Arc::downgrade(&made(&all, o, SIZE, 28, 5)));
+    let [far, whose] = [0x600usize, 0x700].map(|o| Arc::downgrade(&made(&all, o, SIZE, if o == 0x600 { 34 } else { 42 }, 5)));
+    let (depth, vectors) = (made(&all, 0x400, SIZE, 20, 2), made(&all, 0x500, SIZE, 34, 5));
+    let mut told = Told::default();
+    told.surfaces.push_back(Surfaces { frame: 100, depth: depth.id, size: SIZE, textures: [colour, facing.clone(), head_on] });
+    told.mirrored.push_back(Mirrored { frame: 100, depth: depth.id, size: SIZE, textures: [far, whose] });
+    let view = View::of(&constants(0.0, [0.0; 2], 0.1)).unwrap();
+    told.cameras.push_back(Camera { frame: 100, depth: depth.id, size: SIZE, drawn: true, view });
+    let wanted = Wanted { render: SIZE, jitter: [0.0; 2], depth: &depth, vectors: &vectors, hdr: true, vectors_at_output: false };
+    assert!(look(&told, &wanted, 101, false).is_ok());
+
+    // Replacing object 0x200 retires the previous texture while keeping it alive for 6 frames.
+    made(&all, 0x200, [64, 64], 28, 5);
+    assert!(facing.upgrade().is_some());
+    assert!(Tex::still(&facing).is_none());
+    assert!(look(&told, &wanted, 101, false).is_err_and(|why| why.contains("surfaces are gone")));
+}

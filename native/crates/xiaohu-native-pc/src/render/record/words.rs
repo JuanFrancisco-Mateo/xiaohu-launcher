@@ -223,7 +223,7 @@ const SWITCHES: &[&str] = &[
     "AGILITY", "AIM_RECOVER", "BACKGROUND_FPS", "CALLHOOK_ALIGN", "CARD_AWAKE", "CULL_AREA", "CVV_OOM_RETRY", "DLSS_CLEAN_INPUTS", "DLSS_JITTER",
     "DLSS_MIN_PHASES", "DLSS_MODEL_BY_CARD", "DLSS_SDK_PRESET", "DRIVER_THREADS", "DRIVER_THREADS_ASIDE", "EARLY_TEXTURE_RANK", "FENCE_RETRY", "FETCH_BACK", "FG_BY_COUNT",
     "FG_FIT_SCREEN", "FG_KEEP_FULL", "FG_PASS", "FG_RESETS", "FG_SHOW", "FIRST_MOVE", "FLARE_FLOOR", "FP_CYCLE_EXIT", "FOUR_THREAD_WORKERS", "FREE_DEAD_FRAMES",
-    "FREE_DEAD_TARGETS", "FSR_FG_SAFE", "FSR_NIGHT_SHADOWS", "FSR_NO_EARLIER_DEPTH", "HAIR_SUN_SHADOWS", "HDR_SHADOW_LIFT", "KEPT_TEXTURES_MB", "LEAD", "LEAD_DEPTH", "LEAD_GROWS",
+    "FREE_DEAD_TARGETS", "FSR_FG_SAFE", "FSR_NIGHT_SHADOWS", "FSR_NO_EARLIER_DEPTH", "FSR_WIDE_SHADOWS", "HAIR_SUN_SHADOWS", "HDR_SHADOW_LIFT", "KEPT_TEXTURES_MB", "LEAD", "LEAD_DEPTH", "LEAD_GROWS",
     "HOST_CACHE_EASED",
     "HDR_FOLLOWS",
     "PC_OWN_CORE", "PC_LOOK_RESTS",
@@ -256,8 +256,9 @@ const SWITCHES: &[&str] = &[
     "RADEON_UNBOUND", "XMA_FAST",
     "RTX50_SKIP_BROKEN_GLASS",
     "KEEP_SMALL_STREAMS",
-    "EXTRA_CRASH_GUARDS", "MODS_SMART_ORDER", "MODS_CONTROLS", "MODS_HELPERS", "RAISE_VEHICLE_POOLS",
+    "EXTRA_CRASH_GUARDS", "MODS_SMART_ORDER", "MODS_CONTROLS", "MODS_HELPERS", "RAISE_VEHICLE_POOLS", "MODS_REFUSE", "FULL_PICTURE_SWAPCHAIN",
     "PICTURE_GRADE", "CONTRAST", "SATURATION", "HIGHLIGHTS", "SHADOWS",
+    "R3_HOLD_MS", "R3_LOG", "UI_CRISP",
     "MAP_MARKERS", "EXIT_GAME", "DISPLAY",
     "PRESENT_HOOK_CARE", "PRESENT_QUEUE_LAST",
     "MOD_TEXTURES", "MOD_TEXTURES_PACKAGES", "MOD_TEXTURES_OTHER_POOLS",
@@ -299,12 +300,19 @@ const SWITCHES: &[&str] = &[
     "FIVE_RECORDERS",
     "SCRIPT_TIME", "SCRIPT_TIME_WITHOUT",
     "PC_COMPUTE_WAITS", "PC_RAY_BUILDS_FAST",
+    "PC_SLOT_INDEX", "PC_TEX_SHARD", "SHADER_KIN", "PC_AVX512",
+    "CRISP_SHADOWS", "SUN_SHADOW_DETAIL", "SUN_SHADOW_REACH", "SUN_SHADOW_CHEQUERED", "SUN_SHADOW_BUBBLE", "STEADY_INDIRECT_LIGHT",
+    "ASTRAY_UPLOAD", "CHILD_PART_GUARD", "COMPILED_READ_ONLY", "DRAWN_STEPS", "FINER_GLIDE", "JUNCTION_GUARD", "KEEP_REFLECTION_DEPTH", "KEPT_BY_ROOM",
+    "PREPARE_STOP_REFUSED", "RADEON_HOLD_FREED", "RADEON_LAMPS_CAP", "RADEON_LAMP_WAVES", "RADEON_PLACES", "RR_GLASS_RAYS", "RR_NO_WATER", "RR_PRESET_D",
+    "RR_RAW_GLASS", "RT_EXACT_BARRIERS", "RT_PLACED", "STEADY_LEAVES", "STREET_LAMPS", "VEH_CONTACTS", "VRAM_PRESSURE", "VRAM_TIERS", "WHEEL_GUARD",
+    "PC_REPORT_APART", "PC_CONTIGUOUS_TILES", "PC_RING_SEEN_ONLY", "PC_SUBMIT_BATCH",
+    "EIGHT_GB_PACK", "FREE_DEAD_PROACTIVE", "LAZY_COPIES", "LAZY_UAV_BIRTH", "SPACE_TIGHT_HEAPS", "TARGET_ALIASING", "TEXTURE_CENSUS",
 ];
 /// The words that a switch's value may be. For any other text it only says that the switch is set.
-const VALUES: [&str; 46] = [
+const VALUES: [&str; 50] = [
     "on", "off", "yes", "no", "true", "false", "auto", "all", "none", "own", "unlimited", "series-x", "series-s", "quality", "balanced", "performance", "ultra", "native", "dlaa",
     "dlss", "fsr", "xess", "low", "medium", "high", "look", "clear", "once", "one", "turns", "faults", "split", "ccd",
-    "rays-on", "rays-off", "test", "half", "quarter", "always", "watch", "swap", "small", "now", "card", "cars", "people",
+    "rays-on", "rays-off", "test", "half", "quarter", "always", "watch", "swap", "small", "now", "card", "cars", "people", "cutscenes", "far", "farther", "game",
 ];
 
 pub(super) fn switches(all: impl Iterator<Item = (String, String)>) -> Said {

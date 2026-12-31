@@ -80,6 +80,7 @@ pub(super) struct Old {
 
 /// Takes it. Only while the card is through with every list there was, and none is begun ([`Lists::still`](super::submit)).
 pub(super) fn takes() -> Old {
+    super::reflection_depth::reset();
     // (Without the upscalers' own books nothing is taken: they would name pictures that are gone.)
     let Some(upscalers) = dlss::takes() else { return Old::default() };
     let pictures = [rr::takes(), sharpen::takes(), smooth::takes(), hudless::takes()].concat();

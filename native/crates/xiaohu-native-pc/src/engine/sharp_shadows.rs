@@ -180,7 +180,7 @@ enum Now {
 
 type Change = (usize, &'static [u8], Now);
 
-fn changes(skip_half_call: bool) -> Vec<Change> {
+fn changes(skip_sun_sizes: bool, skip_half_call: bool, skip_split_call: bool) -> Vec<Change> {
     let all: [Change; 6] = [
         (SUN_SIZES, &SUN_SIZES_WERE, Now::Bytes(&SUN_SIZES_ARE)),
         (HALF_CALL, &HALF_CALL_WAS, Now::Bytes(&HALF_CALL_IS)),
@@ -189,7 +189,13 @@ fn changes(skip_half_call: bool) -> Vec<Change> {
         (TIER_CALL, &TIER_CALL_WAS, Now::Calls(tier as *const () as usize)),
         (BESIDE, &BESIDE_WAS, Now::Bytes(&BESIDE_IS)),
     ];
-    all.into_iter().filter(|&(at, _, _)| !(skip_half_call && at == HALF_CALL)).collect()
+    all.into_iter()
+        .filter(|&(at, _, _)| {
+            !(skip_sun_sizes && at == SUN_SIZES)
+                && !(skip_half_call && at == HALF_CALL)
+                && !(skip_split_call && at == SPLIT_CALL)
+        })
+        .collect()
 }
 
 /// Applies all of `changes` or rolls every earlier change back on error.
@@ -237,10 +243,11 @@ pub(super) unsafe fn install(base: usize) {
         tracing::info!("sharp shadows: not for this build (1.0.2.1 only), nothing changed");
         return;
     }
-    // Coexist cleanly with `XIAOHU_NATIVE_FULL_SUN_SHADOWS`, which already replaces `HALF_CALL` with `HALF_CALL_IS`.
+    // Coexist cleanly with `XIAOHU_NATIVE_FULL_SUN_SHADOWS` and `XIAOHU_NATIVE_CRISP_SHADOWS`.
+    let (crisp_sizes, crisp_half, crisp_splits) = super::crisp_shadows::installed_sun_sites();
     // SAFETY: inside the retail image, by its hash.
-    let half_already = unsafe { std::slice::from_raw_parts((base + HALF_CALL) as *const u8, HALF_CALL_IS.len()) } == HALF_CALL_IS;
-    let active = changes(half_already);
+    let half_already = crisp_half || unsafe { std::slice::from_raw_parts((base + HALF_CALL) as *const u8, HALF_CALL_IS.len()) } == HALF_CALL_IS;
+    let active = changes(crisp_sizes, half_already, crisp_splits);
     for (at, code) in ROUND.into_iter().chain(active.iter().map(|&(at, was, _)| (at, was))) {
         // SAFETY: inside the retail image, by its hash.
         if unsafe { std::slice::from_raw_parts((base + at) as *const u8, code.len()) } != code {
@@ -256,7 +263,8 @@ pub(super) unsafe fn install(base: usize) {
     // SAFETY: verified above, matching signatures, and no title thread runs yet.
     match unsafe { change(base, &active) } {
         Ok(()) => tracing::info!(
-            "sharp shadows: on ({SWITCH}): sun maps 2048 (4096 Ultra), always full-res; lamp maps {lamps} on {card_mb} MiB{}",
+            "sharp shadows: on ({SWITCH}): {}; lamp maps {lamps} on {card_mb} MiB{}",
+            if crisp_sizes || crisp_splits { "sun maps handled by crisp shadows" } else { "sun maps 2048 (4096 Ultra), always full-res" },
             if shares { " (shared memory)" } else { "" }
         ),
         Err(e) => tracing::warn!("sharp shadows: nothing changed: {e}"),
@@ -330,17 +338,20 @@ mod tests {
 
     #[test]
     fn half_call_already_patched_skips_only_half_call() {
-        let all = changes(false);
-        let without_half = changes(true);
+        let all = changes(false, false, false);
+        let without_half = changes(false, true, false);
+        let lamps_only = changes(true, true, true);
         assert_eq!(all.len(), 6);
         assert_eq!(without_half.len(), 5);
+        assert_eq!(lamps_only.len(), 3);
         assert!(all.iter().any(|&(at, _, _)| at == HALF_CALL));
         assert!(without_half.iter().all(|&(at, _, _)| at != HALF_CALL));
+        assert!(lamps_only.iter().all(|&(at, _, _)| ![SUN_SIZES, HALF_CALL, SPLIT_CALL].contains(&at)));
     }
 
     #[test]
     fn the_sites_are_what_they_are_said_to_be() {
-        for (at, was, now) in changes(false) {
+        for (at, was, now) in changes(false, false, false) {
             match now {
                 Now::Bytes(new) => assert_eq!(was.len(), new.len(), "{at:#x}"),
                 Now::Calls(_) => {

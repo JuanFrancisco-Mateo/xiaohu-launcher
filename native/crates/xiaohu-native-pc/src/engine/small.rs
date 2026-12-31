@@ -44,7 +44,8 @@ extern "system" fn level(distance: f32, thresholds: *const f32, count: u32, scal
     // (What cannot be compared counts as reached, as in the engine's.)
     let passed = thresholds.iter().position(|&t| t > distance).unwrap_or(thresholds.len());
     let band = 3u32.saturating_sub(passed as u32);
-    let drop = band_drop(band, COARSER.load(Relaxed), AUTO_COARSER.load(Relaxed), super::at_speed::thins_far(), super::at_speed::keeps_road());
+    let drop = band_drop(band, COARSER.load(Relaxed), AUTO_COARSER.load(Relaxed), super::at_speed::thins_far(), super::at_speed::keeps_road())
+        .max(crate::render::pressure::band_drop(band));
     band.saturating_sub(drop)
 }
 
@@ -318,7 +319,12 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         // It holds the camera's turn between two frames down to a few degrees, so what it says of where things moved is far too little in a fast
         // turn. (Found by SASKOMANDO: NOTICE#22 1.4.2, GPL-3.0.)
         super::change(base, turn.rva, turn.old, turn.new, "the camera's turn")?;
-        sun_layers(base, layers, xiaohu_native_core::switch::on("XIAOHU_NATIVE_SUN_SHADOW_LAYERS") && !crate::render::finds_with_rays())?;
+        let layers_env = std::env::var("XIAOHU_NATIVE_SUN_SHADOW_LAYERS").ok().filter(|v| !v.trim().is_empty());
+        let want_layers = match layers_env {
+            Some(_) => xiaohu_native_core::switch::on("XIAOHU_NATIVE_SUN_SHADOW_LAYERS"),
+            None => super::crisp_shadows::wants_sun_layers(),
+        };
+        sun_layers(base, layers, want_layers && !crate::render::finds_with_rays())?;
         let [full, half] = [full_sun_shadows::SWITCH, full_sun_shadows::ALWAYS_HALF].map(xiaohu_native_core::switch::on);
         full_sun_shadows::install(base, full, half);
         reflections(base)?;

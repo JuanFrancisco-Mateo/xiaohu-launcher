@@ -88,30 +88,14 @@ Saves are **100% compatible** across Darner, VIctory, FoxHound, and Xiaohu becau
 
 ---
 
-## 5. Using `xiaohu` Inside AmericasLauncher (Optional)
+## 5. Using Xiaohu from AmericasLauncher (Optional)
 
-Xiaohu does not require an external launcher, but if you want to build and launch this fork from **AmericasLauncher** (credit to `u/xI_AM_AFRICAx`):
+Xiaohu has a launcher of its own and needs no other. AmericasLauncher (credit to `u/xI_AM_AFRICAx`) does not have Xiaohu in its list yet. For whoever wants to add it, or to start Xiaohu from another program:
 
-1. Close **AmericasLauncher**.
-2. Open `<AmericasLauncher>\Data\runners.json` in Notepad.
-3. Add a comma `,` after the last `}` entry before the closing `]`, and add:
-   ```json
-   {
-     "id": "xiaohu",
-     "name": "Xiaohu (Enhanced)",
-     "gitUrl": "<the git URL of this repository: the green Code button on its GitHub page>",
-     "dependencies": [
-       { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
-       { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
-       { "name": "Rust (rustup)", "wingetId": "Rustlang.Rustup", "check": "command:rustup" }
-     ],
-     "buildCommands": [
-       "cargo build --release --locked -p victory"
-     ],
-     "exe": "target\\release\\victory.exe",
-     "launchArgs": "run \"{gameExe}\" --execute --direct",
-     "notes": "Community Enhanced Xiaohu fork.",
-     "recommended": {}
-   }
-   ```
-4. For a source build, set `XIAOHU_SHADER_REPLACE` to the extracted release’s `target\shader-replace` folder.
+- **Install:** unpack the whole zip of the newest release. Nothing has to be built.
+- **Start:** `target\native\xiaohu-native.exe run "{gameExe}" --console series-x --execute` (or `series-s`), where `{gameExe}` is the game's own program.
+- **Prepare only:** `target\native\xiaohu-native.exe setup "{gameExe}"`. The first start does the same by itself and takes longer for it.
+- **Update:** unpack the new zip over the old folder.
+- **Not** `target\release\victory.exe`: that is the old Classic engine, which is no longer developed.
+
+We have not tried this inside AmericasLauncher ourselves.

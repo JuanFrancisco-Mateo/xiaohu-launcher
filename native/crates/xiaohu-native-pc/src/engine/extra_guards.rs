@@ -274,6 +274,10 @@ pub(super) unsafe fn install(base: usize) {
     }
     let mut placed = 0usize;
     for entry in ENTRIES {
+        if entry.name == "contact_surface" && super::title_ends::wheel_ground::is_placed() {
+            tracing::info!("extra crash guards: contact_surface already placed by title_ends::wheel_ground");
+            continue;
+        }
         // SAFETY: verified retail image, idle at startup.
         if let Some(mismatch) = unsafe { matches_all(base, entry.sites) } {
             tracing::warn!("extra crash guards: {}: title+{mismatch:#x} did not match; skipped", entry.name);

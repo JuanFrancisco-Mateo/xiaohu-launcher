@@ -159,6 +159,7 @@ pub(super) fn words(row: &str, what: &str) -> &'static str {
         ("faster_rays", "about") if super::base::begin::by_itself(row) => "faster_rays_here",
         ("shorter_waits", "about") if super::base::begin::by_itself(row) => "shorter_waits_here",
         ("light_halves", "about") if super::base::begin::by_itself(row) => "light_halves_here",
+        ("optimised", "about") if super::base::begin::by_itself(row) => "optimised_here",
         // (The last run with it did not end well.)
         ("far_detail", "about") if crate::engine::threads_async::is_left_out(row) => "far_detail_left_out",
         ("ds_swipe_up_hold" | "ds_swipe_down_hold" | "ds_swipe_left_hold" | "ds_swipe_right_hold", "about") => "ds_swipe_hold",
@@ -268,6 +269,8 @@ const MIP_BIASES: &[(&str, &str)] = &[
 /// as Xiaohu Native's play defaults have each); `xiaohu-native run` sets the effect's
 /// `XIAOHU_NATIVE_NO_...` switch from it.
 const EFFECT: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
+/// Depth of field: off, cutscenes only, or on.
+const DEPTH_OF_FIELD: &[(&str, &str)] = &[("0", "menu.choice.off"), ("cutscenes", "look.start.depth_of_field.cutscenes"), ("1", "menu.choice.on")];
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
@@ -659,6 +662,8 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "fog_cap", store: Store::Menu, values: super::lighting::FOG_CAP, first: Some("XIAOHU_NATIVE_AMBIENT_AIR") },
     Start { key: "water_light", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_WATER_LIGHT") },
     Start { key: "leave_out", store: Store::Menu, values: super::lighting::LEAVE_OUT, first: Some("XIAOHU_NATIVE_LEAVE_OUT") },
+    // Finer sun shadow maps, farther cascade reach, every-pixel CSM, low soft-shadow filter, and narrower sun edges (`crate::engine::crisp_shadows`).
+    Start { key: "crisp_shadows", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_CRISP_SHADOWS") },
     Start { key: "distant_rt_shadows", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_DISTANT_RT_SHADOWS") },
     Start { key: "repainted_textures", store: Store::Menu, values: super::lighting::REPAINTED, first: None },
     Start { key: "chroma_scrub", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_AMBIENT_CHROMA_SCRUB") },
@@ -869,7 +874,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "screen_gradient", store: Store::Menu, values: EFFECT, first: Some("XIAOHU_NATIVE_NO_SCREEN_GRADIENT") },
     Start { key: "screen_overlay", store: Store::Menu, values: EFFECT, first: Some("XIAOHU_NATIVE_NO_SCREEN_OVERLAY") },
     Start { key: "lens_flare", store: Store::Menu, values: EFFECT, first: Some("XIAOHU_NATIVE_NO_LENS_FLARE") },
-    Start { key: "depth_of_field", store: Store::Menu, values: EFFECT, first: Some("XIAOHU_NATIVE_NO_DOF") },
+    Start { key: "depth_of_field", store: Store::Menu, values: DEPTH_OF_FIELD, first: Some("XIAOHU_NATIVE_NO_DOF") },
     // Shown by default, unlike the rows above: off (`XIAOHU_NATIVE_NO_HEAT_HAZE=1`) leaves out the
     // shimmer alone, where the Lighting tab's `leave_out` also skips the heap defrag.
     Start { key: "heat_haze", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_NO_HEAT_HAZE") },
@@ -1085,7 +1090,7 @@ fn default_of(o: &Start) -> usize {
     let usual = match o.key {
         "panel_scale" => "100",
         "second_queue" if crate::engine::threads_async::by_itself() => "1",
-        key if super::base::begin::by_itself(key) => "1",
+        key if super::base::begin::by_itself(key) => super::base::begin::value_by_itself(key),
         _ => return 0,
     };
     o.values.iter().position(|(v, _)| *v == usual).unwrap_or(0)

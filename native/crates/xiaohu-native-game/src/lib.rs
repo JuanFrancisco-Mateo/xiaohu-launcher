@@ -41,6 +41,18 @@ pub struct KnownBuild {
     pub reflection_shares: &'static [usize],
     /// Water with a ray for each pixel once the spatial filter is on again: its resolve for either grid, for good.
     pub water_resolve: CodePatch,
+    /// Per-frame glass-ray decimation parameters read via RIP-relative loads; redirecting them keeps all 4 rays while RR is active.
+    pub glass_rays: &'static [ReadValue],
+}
+
+/// A float value read once per frame by RIP-relative instructions; redirecting those reads lets us switch live
+/// between the title's own value and `raw` without patching code during play.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadValue {
+    pub name: &'static str,
+    pub rva: usize,
+    pub raw: f32,
+    pub places: &'static [Place],
 }
 
 /// A value of the title's that we decide, with all its places that write it, and those that read it for that. Its frames only read it.
@@ -152,6 +164,38 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         // nop; jmp, to the same place
         write: &[0x80, 0x3d, 0x7e, 0x69, 0x67, 0x06, 0x00, 0xb8, 0x16, 0x00, 0x00, 0x00, 0x90, 0xe9, 0x6d, 0x01, 0x00, 0x00],
     },
+    // Keeps between 1 and 4 glass rays by incidence angle (`saturate((angle - none) / (all - none))`)
+    // and caps total rays on slower GPUs. Redirected values keep all 4 rays while Ray Reconstruction is active.
+    glass_rays: &[
+        ReadValue {
+            name: "rays of glass: angle with the fewest",
+            rva: 0x876_e170,
+            raw: -2.0,
+            // vmovss xmm2, [it]
+            places: &[Place { rva: 0x358_ebfa, expect: &[0xc5, 0xfa, 0x10, 0x15, 0x6e, 0xf5, 0x1d, 0x05], address: 4 }],
+        },
+        ReadValue {
+            name: "rays of glass: angle with all",
+            rva: 0x876_e174,
+            raw: -1.0,
+            // vmovss xmm3, [it]
+            places: &[Place { rva: 0x358_ec06, expect: &[0xc5, 0xfa, 0x10, 0x1d, 0x66, 0xf5, 0x1d, 0x05], address: 4 }],
+        },
+        ReadValue {
+            name: "rays of glass: share",
+            rva: 0x6b4_dffc,
+            raw: 1024.0,
+            // vmovss xmm0, [it]
+            places: &[Place { rva: 0x358_ee32, expect: &[0xc5, 0xfa, 0x10, 0x05, 0xc2, 0xf1, 0x5b, 0x03], address: 4 }],
+        },
+        ReadValue {
+            name: "rays of glass: share on a slow card",
+            rva: 0xab4_a584,
+            raw: 1024.0,
+            // vminss xmm0, xmm0, [it]
+            places: &[Place { rva: 0x358_ee59, expect: &[0xc5, 0xfa, 0x5d, 0x05, 0x23, 0xb7, 0x5b, 0x07], address: 4 }],
+        },
+    ],
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
@@ -204,6 +248,17 @@ mod tests {
                 assert_eq!((p.rva + p.expect.len()).wrapping_add_signed(way as isize), value.rva, "{} at {:#x}", value.name, p.rva);
                 assert!(value.rva.is_multiple_of(value.bytes), "{}", value.name);
             }
+            for (value, p) in build.glass_rays.iter().flat_map(|v| v.places.iter().map(move |p| (v, p))) {
+                let way = i32::from_le_bytes(p.expect[p.address..p.address + 4].try_into().unwrap());
+                assert_eq!((p.rva + p.expect.len()).wrapping_add_signed(way as isize), value.rva, "{} at {:#x}", value.name, p.rva);
+                assert!(value.rva.is_multiple_of(4), "{}", value.name);
+            }
+            let [none, all, share, slow] = [0, 1, 2, 3].map(|i| build.glass_rays[i].raw);
+            let (scale, bias) = (1.0 / (all - none), -none / (all - none));
+            for angle in [0.0f32, 0.25, 0.5, 1.0] {
+                assert_eq!((3.0 * (scale * angle + bias).clamp(0.0, 1.0)) as u32, 3);
+            }
+            assert!(share.min(slow) >= 1.0);
         }
     }
 }

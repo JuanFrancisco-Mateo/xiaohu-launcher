@@ -6,8 +6,8 @@
 //! let go its memory. Ours make the same, and it counts as pictures do.
 //!
 //! Off until a run has shown it (`XIAOHU_NATIVE_NGX_PRIORITY=1`).
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -22,6 +22,13 @@ type Release = unsafe extern "C" fn(*mut c_void);
 
 static MADE: AtomicU64 = AtomicU64::new(0);
 static GONE: AtomicU64 = AtomicU64::new(0);
+static BYTES: AtomicU64 = AtomicU64::new(0);
+static SIZES: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+
+/// Exact bytes of card memory currently held by NGX resources allocated through our callbacks (`0` when callbacks are off).
+pub(super) fn bytes() -> u64 {
+    BYTES.load(Relaxed)
+}
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -69,13 +76,24 @@ unsafe extern "C" fn allocate(desc: *mut D3D12_RESOURCE_DESC, state: i32, heap: 
     if heap.Type == D3D12_HEAP_TYPE_DEFAULT {
         card::stays_as_pictures(&card.device, &[&made]);
     }
+    let size = if heap.Type == D3D12_HEAP_TYPE_DEFAULT || heap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD {
+        // SAFETY: plain size query on a valid description.
+        unsafe { card.device.GetResourceAllocationInfo(0, &[*desc]) }.SizeInBytes
+    } else {
+        0
+    };
+    let raw = made.into_raw();
+    if size > 0 {
+        SIZES.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(raw as usize, size);
+        BYTES.fetch_add(size, Relaxed);
+    }
     MADE.fetch_add(1, Relaxed);
     // SAFETY: as above; the reference is the library's from here on.
-    unsafe { out.write(made.into_raw()) };
+    unsafe { out.write(raw) };
 }
 
 /// What it let go, and in which frame.
-static LEFT: Mutex<VecDeque<(u64, Left)>> = Mutex::new(VecDeque::new());
+static LEFT: Mutex<VecDeque<(u64, Left, u64)>> = Mutex::new(VecDeque::new());
 static FRAME: AtomicU64 = AtomicU64::new(0);
 /// Frames after which no list uses it any more, as for textures of the engine's.
 const FRAMES: u64 = 6;
@@ -89,25 +107,30 @@ pub(super) fn frame() {
     let now = FRAME.fetch_add(1, Relaxed) + 1;
     let gone: Vec<_> = {
         let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = left.iter().take_while(|(since, _)| since + FRAMES <= now).count();
+        let count = left.iter().take_while(|(since, ..)| since + FRAMES <= now).count();
         left.drain(..count).collect()
     };
+    let freed: u64 = gone.iter().map(|(_, _, size)| *size).sum();
+    if freed > 0 {
+        BYTES.fetch_sub(freed, Relaxed);
+    }
     GONE.fetch_add(gone.len() as u64, Relaxed);
 }
 
 /// The library asks while a feature is let go, some seconds behind the last list that used it, or whenever it likes: so the card is waited for.
 unsafe extern "C" fn release(object: *mut c_void) {
     if !object.is_null() {
+        let size = SIZES.lock().unwrap_or_else(PoisonError::into_inner).as_mut().and_then(|m| m.remove(&(object as usize))).unwrap_or(0);
         // SAFETY: the reference [`allocate`] gave it, given back.
         let left = Left(unsafe { IUnknown::from_raw(object) });
-        LEFT.lock().unwrap_or_else(PoisonError::into_inner).push_back((FRAME.load(Relaxed), left));
+        LEFT.lock().unwrap_or_else(PoisonError::into_inner).push_back((FRAME.load(Relaxed), left, size));
     }
 }
 
 /// For the log; nothing where it made none.
 pub(super) fn line() -> Option<String> {
-    let [made, gone] = [&MADE, &GONE].map(|n| n.load(Relaxed));
-    (made > 0).then(|| format!("DLSS has {} objects of ours ({made} made)", made.saturating_sub(gone)))
+    let [made, gone, bytes] = [&MADE, &GONE, &BYTES].map(|n| n.load(Relaxed));
+    (made > 0).then(|| format!("DLSS has {} objects of ours ({} MiB, {made} made)", made.saturating_sub(gone), bytes >> 20))
 }
 
 #[cfg(test)]

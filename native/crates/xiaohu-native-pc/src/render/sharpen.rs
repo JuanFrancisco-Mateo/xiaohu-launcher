@@ -2,7 +2,7 @@
 //! `cas.hlsl`, `nis.hlsl`). DLSS has no
 //! sharpening any more. It writes into a texture of ours then, and the program from that into the engine's. From Xiaohu Native (GPL-3.0-or-later).
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -137,6 +137,7 @@ struct Between {
     texture: ID3D12Resource,
     size: [u32; 2],
     format: i32,
+    bytes: u64,
 }
 
 #[derive(Default)]
@@ -144,7 +145,7 @@ struct All {
     passes: [Option<Pass>; 6],
     between: Option<Between>,
     /// Those that lists on their way may still use.
-    left: Vec<(Instant, ID3D12Resource)>,
+    left: Vec<(Instant, ID3D12Resource, u64)>,
     broken: bool,
     said: Option<usize>,
 }
@@ -153,11 +154,28 @@ struct All {
 unsafe impl Send for All {}
 
 static ALL: Mutex<Option<All>> = Mutex::new(None);
+static BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Card memory currently held by sharpening intermediate textures.
+pub(super) fn bytes() -> u64 {
+    BYTES.load(Relaxed)
+}
 
 /// All there are, for [`super::reset`].
 pub(super) fn takes() -> Vec<ID3D12Resource> {
     let all = super::reset::at_once(&ALL, |all| {
-        all.iter_mut().flat_map(|all| all.between.take().map(|b| b.texture).into_iter().chain(all.left.drain(..).map(|(_, old)| old))).collect::<Vec<_>>()
+        let mut taken = Vec::new();
+        for all in all.iter_mut() {
+            if let Some(b) = all.between.take() {
+                BYTES.fetch_sub(b.bytes, Relaxed);
+                taken.push(b.texture);
+            }
+            for (_, old, bytes) in all.left.drain(..) {
+                BYTES.fetch_sub(bytes, Relaxed);
+                taken.push(old);
+            }
+        }
+        taken
     });
     all.unwrap_or_default()
 }
@@ -166,7 +184,13 @@ pub(super) fn takes() -> Vec<ID3D12Resource> {
 pub(super) fn between(device: &ID3D12Device, out: &Tex, size: [u32; 2]) -> Option<ID3D12Resource> {
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
-    all.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    all.left.retain(|(since, _, bytes)| {
+        let stays = since.elapsed() < Duration::from_secs(5);
+        if !stays {
+            BYTES.fetch_sub(*bytes, Relaxed);
+        }
+        stays
+    });
     // (Else a log has only the line of what Classic would have, which Native's own settings go before.)
     static OFF: AtomicBool = AtomicBool::new(false);
     let off = strength() <= 0.0;
@@ -178,11 +202,16 @@ pub(super) fn between(device: &ID3D12Device, out: &Tex, size: [u32; 2]) -> Optio
     let wanted = strength() > 0.0 && !all.broken && !left && !super::present_hook::hold_back_sharpen();
     let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32));
     if all.between.as_ref().is_some_and(|b| !wanted || b.size != size || b.format != format.0) {
-        all.left.extend(all.between.take().map(|b| (Instant::now(), b.texture)));
+        all.left.extend(all.between.take().map(|b| (Instant::now(), b.texture, b.bytes)));
     }
     if wanted && all.between.is_none() {
         match texture(device, size, format) {
-            Ok(texture) => all.between = Some(Between { texture, size, format: format.0 }),
+            Ok(texture) => {
+                // SAFETY: plain query on a live texture.
+                let bytes = unsafe { device.GetResourceAllocationInfo(0, &[texture.GetDesc()]) }.SizeInBytes;
+                BYTES.fetch_add(bytes, Relaxed);
+                all.between = Some(Between { texture, size, format: format.0, bytes });
+            }
             Err(why) => all.fails(&why),
         }
     }

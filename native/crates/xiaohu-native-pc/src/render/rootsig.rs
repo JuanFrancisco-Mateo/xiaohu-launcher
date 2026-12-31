@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use super::bindings::{Bindings, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
 use super::desc::Stage;
-use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt, ranges};
+use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, SlotIndex, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt, ranges};
 
 /// The words a root signature holds at most.
 pub const MOST_WORDS: u32 = 64;
@@ -102,9 +102,10 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     slot_entries.sort_unstable();
     slot_entries.dedup();
     let slot_ranges = ranges(&slot_entries);
+    let slot_index = SlotIndex::new(&slot_entries);
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
-    Ok(Signature { bytes, plan: Plan { slot_entries, slot_ranges, system, heap_views, stages: plans, dwords } })
+    Ok(Signature { bytes, plan: Plan { slot_entries, slot_ranges, slot_index, system, heap_views, stages: plans, dwords } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
@@ -151,6 +152,7 @@ fn empty(stage: Stage, b: &Bindings) -> StagePlan {
         samplers: Vec::new(),
         halves: b.halves.clone(),
         half_ranges: ranges(&b.halves),
+        halves_index: SlotIndex::new(&b.halves),
     }
 }
 

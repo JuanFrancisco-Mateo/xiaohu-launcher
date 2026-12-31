@@ -47,6 +47,9 @@ $NativeChoseFgKey = 'native_chose_fg' # in launcher.ini, '1' when frame generati
 $NativeChoseSunKey = 'native_chose_sun_rays' # in launcher.ini, '1' when ray-traced sun shadows above low were chosen in the launcher while Native was selected
 $NativeFullKey = 'full_res'         # in launcher.ini: "Full resolution", '1' with the game's own smoothing of edges, 'dlaa' with NVIDIA's
 $NativeFullSixtyKey = 'full_res_sixty' # and '1' where "60 fps" was on before it
+$ClassicShowKey = 'show_classic'    # in launcher.ini: 'on' or 'off' ("Show the old Classic engine" in Settings; absent follows player/card)
+$ClassicRetiredToldKey = 'classic_retired_told' # in launcher.ini: '1' once the one-time Classic retired notice was closed or Try Native clicked
+$NativeCardLostCountKey = 'native_card_lost' # in launcher.ini: consecutive runs of Native that lost the graphics card (2+ offers Classic on any card)
 $NativeStableSeconds = 60           # so long with its window up, and the start counts as a good one
 $NativeRestartSeconds = 25          # so long after its end it may be starting itself again
 $NativeWindowGapSeconds = 180       # so long its program may run on without the window it had: a question before the game, or its end
@@ -60,10 +63,11 @@ $NativeStorageMaxBytes = [int64]2GB
 # launcher.native.* of locales\en.json, for a folder where no language file can be read.
 $NativeLanguage = ''
 $NativeEnglish = @{
-    about_classic   = 'The engine you know. Your saves and settings are where they always were.'
-    about_native    = 'A new engine, still a beta. It plays a copy of your saves in a folder of its own. Classic keeps yours untouched.'
+    about_classic   = 'The old Classic engine (no longer developed). Your Classic saves and settings stay as you left them.'
+    about_native    = 'The main engine. It plays a copy of your saves in a folder of its own. Classic keeps yours untouched.'
     again           = 'Try again'
     cancel          = 'Stop, go on later'
+    card_lost_twice = 'The graphics card stopped twice in Native, so PLAY starts Classic now; "Try again" starts Native.'
     classic         = 'Classic'
     classic_only    = 'This counts for Classic only.'
     classic_rr_fg_off = 'Ray Reconstruction and frame generation from Classic stay off in Native until you turn them on.'
@@ -79,19 +83,26 @@ $NativeEnglish = @{
     folder_saves    = 'The folder of Native''s saves ({0}) and the folder {1} must not be the same or lie one inside the other. Native is not started, so that your saves stay safe. The way out: change one of these lines in victory-settings.txt or take it out: {2}.'
     folder_same     = 'Native would share a folder with Classic ({0}). It is not started, so that your saves stay safe.'
     folder_unsure   = 'Native did not confirm its own folder for saves. It is not started, so that your saves stay safe.'
+    import_native_done = 'Save imported. Your previous saves were put aside, not deleted.'
     left            = 'about {0} min left'
     missing         = 'Native is not in this folder, so Classic starts.'
-    native          = 'Native (beta)'
+    native          = 'Native'
     no_game         = 'The game folder is not known yet. Set it on the page This PC first.'
     no_room         = 'Not enough free disk space on {0}: {1} GB are needed, {2} GB are free. Make room and try again, or play with Classic.'
     now_classic     = 'PLAY starts Classic, with your saves as you left them.'
+    now_game        = 'Starts the game.'
     now_native      = 'PLAY starts Native.'
     prepare_play    = 'PLAY prepares Native'
     prepare_play_tip = 'Native prepares its shaders by itself when you press PLAY. This button is for Classic.'
     prepare_about   = 'This happens once, and again after an update or with another graphics card. The files of your game are only read.'
     prepare_title   = 'Preparing Native'
     progress        = '{0} % of step {1} of {2}'
+    retired_stay    = 'Keep Classic'
+    retired_text    = 'Classic is no longer developed and now lives under Settings as a way back. Your choice stays as it is; you can try Native at any time. Native plays a copy of your saves and leaves Classic untouched.'
+    retired_title   = 'The Classic engine is retired'
+    retired_try     = 'Try Native'
     row_always      = 'Native always does this.'
+    row_not_used    = 'Not used by this engine.'
     row_unknown     = 'Native does not have this. It counts for Classic only.'
     row_value       = 'Native does not have the choice "{0}" and uses its own.'
     running         = 'Native is running'
@@ -109,6 +120,10 @@ $NativeEnglish = @{
     saves_unsure    = 'It is not clear which saves Classic plays ({0}). Start Classic once, load your game, close it and try again.'
     save_folder_for = 'SAVE FOLDER ({0})'
     backups_folder_for = 'BACKUPS FOLDER ({0})'
+    shader_about_only = 'Shaders are kept here: {0}. In another folder, whatever is missing there is made anew. The old folder is neither moved nor deleted.'
+    show_classic_about = 'Classic is no longer developed; it stays as a way back if Native does not work on this PC, or for features Native does not have yet (such as the camera suite). Saved in launcher.ini.'
+    show_classic_locked = 'Native cannot run on this PC ({0}), so the old Classic engine stays on.'
+    show_classic_title = 'Show the old Classic engine'
     new_game        = 'Native would begin a new game.'
     go_on           = 'Start Native now?'
     storage_left    = '{0} photos or other stored files were left out.'
@@ -222,7 +237,9 @@ function Get-NativeExe([string]$Repo) {
     return ''
 }
 
-# Native by itself on a Radeon where nobody has chosen an engine: $false as long as it is a beta there that has lost cards. This ONE line decides.
+# Native by itself on a Radeon where nobody has chosen an engine: $false keeps the "Show the old Classic engine" row on by itself and
+# starts Classic on Radeon (careful default while RX 7000/9000 Native is beta). Flip this ONE line to $true to start open Radeon cards on
+# Native with ray tracing and frame generation off (row off by default). Intel cards stay on Classic either way until Native supports them.
 $NativeFirstOnRadeon = $false
 
 # What is written down of the player's choice: 'native', 'classic' (any other word too), or '' for none.
@@ -241,6 +258,74 @@ function Get-EngineByItself([string]$Card, $Closed = $null, [bool]$BackBefore = 
     if (Test-RtxCard $Card) { return 'native' }
     if ($NativeFirstOnRadeon -and (Get-NativeRadeonKind $Card) -eq 'open') { return 'native' }
     return 'classic'
+}
+
+# Whether the player explicitly chose Classic (XIAOHU_ENGINE=classic in victory-settings.txt, or pre-4.1.3 native_offer=no in launcher.ini).
+function Test-PlayerChoseClassic($Menu, [hashtable]$LauncherIni = @{}) {
+    $noted = Get-EngineNoted $Menu
+    if ($noted -eq 'classic') { return $true }
+    if ($noted -eq 'native') { return $false }
+    if ($LauncherIni -and ("$($LauncherIni['native_offer'])" -eq 'no' -or "$($LauncherIni['engine'])" -ieq 'classic')) { return $true }
+    return $false
+}
+
+# Whether the Settings row "Show the old Classic engine" is on (and Classic is shown in the launcher UI).
+# Default is off for new players and Native players on supported cards; on by itself for existing Classic players,
+# PCs where Native cannot run (Intel, old GPU/Windows), and Radeon cards while $NativeFirstOnRadeon is $false.
+function Test-ShowClassicEngine([hashtable]$LauncherIni = @{}, $Menu = $null, [string]$Card = '', $Closed = $null, [bool]$HasNativeExe = $true, [bool]$HasEngineTry = $false) {
+    if ($HasEngineTry) { return $false }
+    if (-not $HasNativeExe) { return $true }
+    if ($null -ne $Closed) { return $true }
+    $saved = if ($LauncherIni) { "$($LauncherIni[$ClassicShowKey])".Trim().ToLowerInvariant() } else { '' }
+    if ($saved -in 'on', '1', 'true', 'yes') { return $true }
+    if ($saved -in 'off', '0', 'false', 'no') { return $false }
+    if (Test-PlayerChoseClassic $Menu $LauncherIni) { return $true }
+    if ((Get-EngineNoted $Menu) -eq 'native') { return $false }
+    if (-not $Card) { return $false }
+    return ((Get-EngineByItself $Card $Closed $false) -eq 'classic')
+}
+
+# Whether the one-time "Classic is retired" notice should be shown on the Play page: only to players who chose Classic themselves
+# on a PC that can run Native, and only until dismissed or switched to Native.
+function Test-ClassicRetiredNotice([string]$Engine, [bool]$HasNativeExe, $Closed, $Menu, [hashtable]$LauncherIni = @{}, [bool]$EngineForced = $false) {
+    if ($Engine -ne 'classic' -or -not $HasNativeExe -or $null -ne $Closed -or $EngineForced) { return $false }
+    if ($LauncherIni -and "$($LauncherIni[$ClassicRetiredToldKey])" -eq '1') { return $false }
+    return (Test-PlayerChoseClassic $Menu $LauncherIni)
+}
+
+# Whether Classic has any prior saves, settings, or logs on this PC. Used so a brand-new player starting Native is not prompted
+# about missing Classic saves, while an existing Classic player is still warned before starting a new game.
+function Test-HasPriorClassicState($Place) {
+    if (-not $Place -or $Place.Trouble) { return $false }
+    try {
+        if ($Place.ClassicIni -and [IO.File]::Exists((ConvertTo-LongPath $Place.ClassicIni))) { return $true }
+        if ($Place.ClassicData) {
+            foreach ($id in $NativeTitle, '00000000') {
+                if (Test-FileInside (Join-Path $Place.ClassicData $id)) { return $true }
+            }
+        }
+        if ($Place.Home) {
+            $logsDir = ConvertTo-LongPath (Join-Path $Place.Home 'logs')
+            if ([IO.Directory]::Exists($logsDir) -and @([IO.Directory]::EnumerateFiles($logsDir, '*.log')).Count -gt 0) { return $true }
+        }
+    } catch { return $true }
+    return $false
+}
+
+# Consecutive Native runs that lost the graphics card (kept in launcher.ini under $NativeCardLostCountKey as "<count> <ticks>").
+function Get-NativeCardLostState([hashtable]$LauncherIni = @{}) {
+    $raw = if ($LauncherIni) { "$($LauncherIni[$NativeCardLostCountKey])".Trim() } else { '' }
+    if ($raw -match '^(\d+)(?:\s+(\d+))?$') { return @{ Count = [int]$Matches[1]; Stamp = "$($Matches[2])" } }
+    return @{ Count = 0; Stamp = '' }
+}
+function Get-NativeCardLostCount([hashtable]$LauncherIni = @{}) { return (Get-NativeCardLostState $LauncherIni).Count }
+function Get-NativeCardLostStamp($Place) {
+    if (-not $Place -or $Place.Trouble -or -not $Place.Title) { return '' }
+    foreach ($d in $Place.Title, $Place.Data) {
+        $p = ConvertTo-LongPath (Join-Path $d 'watch-the-card.txt')
+        if ([IO.File]::Exists($p)) { try { return "$([IO.File]::GetLastWriteTimeUtc($p).Ticks)" } catch { return '1' } }
+    }
+    return ''
 }
 
 # Which engine counts, 'classic' or 'native'. $Menu: the lines of victory-settings.txt. $ByItself: what it is where none is written down; the
@@ -1463,12 +1548,12 @@ function Get-NativeKeptWords($Place, [hashtable]$Table) {
 }
 
 # What to say under a row of the settings page while Native is chosen: Dim, and why. $Choice: what is chosen there now.
-function Get-NativeRowNote([hashtable]$Table, [string]$Row, [string]$Choice = '', [string]$Label = '', [string]$Language = '') {
+function Get-NativeRowNote([hashtable]$Table, [string]$Row, [string]$Choice = '', [string]$Label = '', [string]$Language = '', [switch]$HideClassic) {
     $r = $Table[$Row]
     $none = @{ Dim = $false; Why = '' }
     if (-not $Table.Count -or ($r -and $r.How -eq 'launcher')) { return $none }
     if ($r -and $r.How -eq 'always') { return @{ Dim = $true; Why = (Get-NativeText 'row_always' @() $Language) } }
-    if (-not $r -or $r.How -in 'classic', 'needless') { return @{ Dim = $true; Why = (Get-NativeText 'row_unknown' @() $Language) } }
+    if (-not $r -or $r.How -in 'classic', 'needless') { return @{ Dim = $true; Why = (Get-NativeText $(if ($HideClassic) { 'row_not_used' } else { 'row_unknown' }) @() $Language) } }
     if (Test-NativeWord $r.Values $Choice) { return $none }
     return @{ Dim = $false; Why = (Get-NativeText 'row_value' @($(if ($Label) { $Label } else { $Choice })) $Language) }
 }
@@ -1624,6 +1709,7 @@ function Get-NativeFullSaid($Full, [int64]$CardMB = 0) {
             else { "The game has no picture of exactly your screen's size, so it draws $($Full.DrawW) x $($Full.DrawH) pixels." }
         $pixels = [int64]$Full.DrawW * $Full.DrawH
         if ($pixels -ge 7000000) { $say += 'At this size even a fast card may stay under 30 to 40 frames a second with ray tracing.' }
+        elseif ($pixels -ge 4500000 -and $CardMB -gt 0 -and $CardMB -lt 14500) { $say += 'With ray tracing at this size, a 12 GB or smaller card can drop near 30 frames a second: leave Full resolution off for DLSS Quality or Balanced, or turn ray tracing off in F1.' }
         $needs = if ($pixels -ge 7000000) { 20480 } elseif ($pixels -ge 4500000) { 14500 } elseif ($pixels -ge 3500000) { 11200 } elseif ($pixels -ge 2000000) { 7500 } else { 0 }
         if ($CardMB -gt 0 -and $CardMB -lt $needs) { $say += "Your card has $([int][Math]::Round($CardMB / 1024.0)) GB of memory: it may be full with this, and then the game stutters." }
     }
@@ -2057,6 +2143,7 @@ function Get-NativeKnownPage([string]$Id) {
 # The same words as in locales\en.json (launcher.mods.native_*).
 $NativeModsEnglish = @{
     about        = 'These are the mods of the engine Native, in a folder of their own. A mod is somebody else''s program: take only what you trust, and use it offline, in story mode. If something breaks, switch Load mods off first and try again.'
+    about_only   = 'A mod is somebody else''s program: take only what you trust, and use it offline, in story mode. If something breaks, switch Load mods off first and try again.'
     add_failed   = 'That did not work: {0}'
     added        = '{0} is in Native''s folder now. It is loaded while Load mods is on.'
     added_plugin = '{0} is a plugin for VISE and is in VISE''s folder now. It is loaded while VISE is on.'
@@ -2066,6 +2153,7 @@ $NativeModsEnglish = @{
     big_folder   = 'The folder beside {0} is too large and was not copied. Put it there by hand.'
     classic_view = 'These belong to Classic. Native does not load them.'
     empty        = 'Native has no mods yet. Add one here, or copy those of Classic that fit.'
+    empty_only   = 'No mods yet. Add one here.'
     fixed        = '{0} in victory-settings.txt decides this. Take that line out to switch it here.'
     kind_pack    = 'Mod pack'
     kind_plugin  = 'VISE plugin'
@@ -2080,7 +2168,9 @@ $NativeModsEnglish = @{
     link         = 'Native''s mods folder is a link to another folder, and Native loads nothing through a link. Make it a folder of its own.'
     list_about   = 'What Native finds in its own folders. Switched off, a file has .off behind its name. Remove moves it to removed-(date) and deletes nothing. All of it counts from the next start.'
     now_off      = 'Native loads no mods and no VISE from the next start. Classic is as it was.'
+    now_off_only = 'No mods and no VISE are loaded from the next start.'
     now_on       = 'Native loads its mods from the next start.'
+    now_on_only  = 'Mods are loaded from the next start.'
     offer_btn    = 'Copy from Classic...'
     offer_copy   = 'Copy'
     offer_done   = 'Copied to Native: {0}. Classic is as it was.'
@@ -2094,7 +2184,9 @@ $NativeModsEnglish = @{
     offer_zero   = 'Classic has no mods that are switched on.'
     off_both     = 'Off for both engines, by Classic''s Load mods. Native loads no mods at all, and no VISE.'
     off_new      = 'Off, as it is at first. Native loads no mods until you switch it on.'
+    off_only     = 'Off, as it is at first. No mods are loaded until you switch this on.'
     off_own      = 'Off: Native loads no mods at all, and no VISE. Classic has a switch of its own.'
+    off_own_only = 'Off: no mods or VISE are loaded.'
     on_all       = 'On: the next start loads VISE and the mods below.'
     on_plain     = 'On: the next start loads the mods below.'
     on_vise      = 'On for VISE alone. The mods in the folder below stay out until you switch them on too.'
@@ -2415,6 +2507,17 @@ function Set-NativeModsRow($Place) {
     if ([IO.File]::Exists((ConvertTo-LongPath $path))) { return $(if (Set-NativeMenuKeyValues $path @{ mods = '1' } $Place) { 'set' } else { 'none' }) }
     [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath $Place.Title))
     Write-NativeAtomicBytes $path ([Text.Encoding]::ASCII.GetBytes("mods = 1`n")) $Place
+    return 'set'
+}
+# F1 > Mods > Load VISE, switched on from here: the row `vise` of Native's menu_style.ini.
+function Set-NativeViseRow($Place) {
+    if ($Place.Trouble) { throw $Place.Trouble }
+    if (Test-NativePlaying $Place) { return 'plays' }
+    $path = Join-Path $Place.Title 'menu_style.ini'
+    Assert-NativeWrite $path $Place
+    if ([IO.File]::Exists((ConvertTo-LongPath $path))) { return $(if (Set-NativeMenuKeyValues $path @{ vise = '1' } $Place) { 'set' } else { 'none' }) }
+    [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath $Place.Title))
+    Write-NativeAtomicBytes $path ([Text.Encoding]::ASCII.GetBytes("vise = 1`n")) $Place
     return 'set'
 }
 # Whether the menu's file has nothing but the switches of the page Mods. The launcher writes those before Native has ever run: that is no sign that
@@ -3538,7 +3641,7 @@ function Get-NativeReportLines($Menu, [string]$Repo, [int]$Most = 45, [datetime]
     if (-not $chosen -and (-not $logs.Count -or ($Now - $logs[0].LastWriteTime).TotalDays -gt 14)) { return @() }
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $out = New-Object System.Collections.ArrayList
-    [void]$out.Add("Engine:    $(if ($chosen -and $exe) { 'Native (beta) is chosen' } elseif ($chosen) { 'Native (beta) is chosen, but its program is not there: Classic starts' } elseif (Get-EngineNoted $Menu) { 'Classic is chosen; Native (beta) ran before' } else { 'none is chosen: the launcher goes by the card; Native (beta) ran before' })")
+    [void]$out.Add("Engine:    $(if ($chosen -and $exe) { 'Native is chosen' } elseif ($chosen) { 'Native is chosen, but its program is not there: Classic starts' } elseif (Get-EngineNoted $Menu) { 'Classic is chosen; Native ran before' } else { 'none is chosen: the launcher goes by the card; Native ran before' })")
     if ($place.Trouble) { [void]$out.Add("Native:    not started: $($place.Trouble)"); return @($out) }
     if ($exe) {
         $s = Get-NativeSetup $exe $place

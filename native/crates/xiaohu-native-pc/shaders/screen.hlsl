@@ -14,6 +14,11 @@
 //   dxc -T ps_6_6 -E texel -D KEEPS_BLACK=1 -Fo screen_texel_black.dxil screen.hlsl
 //   dxc -T ps_6_6 -E texel -D MOVED=1 -D KEEPS_BLACK=1 -Fo screen_moved_texel_black.dxil screen.hlsl
 //   dxc -T ps_6_6 -E texel -D SHARP=1 -D KEEPS_BLACK=1 -Fo screen_sharp_texel_black.dxil screen.hlsl
+// and with UI_CRISP (`ui_crisp` in src/render/screen.rs, XIAOHU_NATIVE_UI_CRISP=1): 4-tap area downsampling of the separate 4K interface plane when
+// scaled down, and linear-light HDR compositing that keeps mid-alpha contrast and additive hold glows from washing out:
+//   dxc -T ps_6_6 -E texel -D UI_CRISP=1 -Fo screen_texel_crisp.dxil screen.hlsl
+//   dxc -T ps_6_6 -E texel -D MOVED=1 -D UI_CRISP=1 -Fo screen_moved_texel_crisp.dxil screen.hlsl
+//   dxc -T ps_6_6 -E texel -D SHARP=1 -D UI_CRISP=1 -Fo screen_sharp_texel_crisp.dxil screen.hlsl
 //
 // The interface has a size of its own, and its colours are multiplied by how much they cover. On a screen in HDR the engine makes its picture for
 // that (PQ, BT.2020), but not its interface: that is brought there, its white as bright as `white` says (nits).
@@ -82,6 +87,24 @@ float4 brought(float4 c, float white) {
     return float4(pq(wide * white) * covers, covers);
 }
 
+#ifdef UI_CRISP
+// Blends premultiplied SDR interface `i` over PQ BT.2020 `under_pq` in linear nits, preserving hue for additive glows (`rgb > a`).
+float3 over_hdr(float3 under_pq, float4 i, float white) {
+    float covers = saturate(i.a);
+    float m = max(covers, max(i.r, max(i.g, i.b)));
+    float3 ui_nits = 0.0;
+    if (m > 1e-4) {
+        float3 l = pow(saturate(i.rgb / m), 2.2);
+        float3 wide = float3(
+            dot(l, float3(0.6274039, 0.3292830, 0.0433131)),
+            dot(l, float3(0.0690973, 0.9195404, 0.0113623)),
+            dot(l, float3(0.0163914, 0.0880133, 0.8955953)));
+        ui_nits = wide * (m * white);
+    }
+    return pq(nits_of(under_pq) * (1.0 - covers) + ui_nits);
+}
+#endif
+
 // The radar and what belongs to it lie in this corner of the interface: left of the one, below the other.
 // It is widest in a car: a player's picture has its map end at 0.233, and the signs on its frame at 0.242 and from 0.752 down.
 static const float2 CORNER = float2(0.25, 0.74);
@@ -124,7 +147,26 @@ float4 interface_at(Texture2D<float4> laid, float2 p) {
     float2 own = p;
     if (fit != 1.0)
         own.x = (p.x - (1.0 - fit) * 0.5) / fit;
+#ifdef UI_CRISP
+    float4 c = 0.0;
+    if (own.x >= 0.0 && own.x <= 1.0) {
+        uint ow, oh;
+        laid.GetDimensions(ow, oh);
+        float2 dest = float2(size.x * fit, size.y);
+        if (float(ow) > dest.x * 1.05 || float(oh) > dest.y * 1.05) {
+            float2 h = 0.25 / dest;
+            c = 0.25 * (
+                laid.SampleLevel(stretch, clamp(own + float2(-h.x, -h.y), 0.0, 1.0), 0.0) +
+                laid.SampleLevel(stretch, clamp(own + float2( h.x, -h.y), 0.0, 1.0), 0.0) +
+                laid.SampleLevel(stretch, clamp(own + float2(-h.x,  h.y), 0.0, 1.0), 0.0) +
+                laid.SampleLevel(stretch, clamp(own + float2( h.x,  h.y), 0.0, 1.0), 0.0));
+        } else {
+            c = laid.SampleLevel(stretch, own, 0.0);
+        }
+    }
+#else
     float4 c = own.x < 0.0 || own.x > 1.0 ? 0.0 : laid.SampleLevel(stretch, own, 0.0);
+#endif
 #ifdef MOVED
     if (gone(own))
         c = 0.0;
@@ -278,9 +320,17 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
         if (abs(at.x / size.x - 0.5) * 2.0 > fit - 4.0 / size.x && min(at.y, size.y - at.y) < beside * size.y)
             c.rgb = 0.0;
         float4 i = interface_at(laid, at / size);
+#ifdef UI_CRISP
+        if (what & OVER_IS_PLAIN) {
+            c.rgb = over_hdr(c.rgb, i, white);
+        } else {
+            c.rgb = c.rgb * (1.0 - i.a) + i.rgb;
+        }
+#else
         if (what & OVER_IS_PLAIN)
             i = brought(i, white);
         c.rgb = c.rgb * (1.0 - i.a) + i.rgb;
+#endif
     }
     return float4(c.rgb, 1.0);
 }

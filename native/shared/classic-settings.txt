@@ -35,7 +35,7 @@ upscaler_mode | same | upscaler_mode XIAOHU_UPSCALER_SCALE VICTORY_UPSCALER_SCAL
 upscaler_stabilise | classic | upscaler_stabilise XIAOHU_DLSS_STABILISE VICTORY_DLSS_STABILISE | | |
 reflection_calm | classic | reflection_calm XIAOHU_REFL_CALM VICTORY_REFL_CALM | | |
 upscaler_sharpening | same | upscaler_sharpening XIAOHU_SHARPENING VICTORY_NIS_SHARPEN | set upscaler_sharpening | off,0,false,no;on=0.5;0..1 |
-shadow_sharpness | classic | shadow_sharpness XIAOHU_SHADOW_SHARPNESS VICTORY_SHADOW_SHARPNESS | | |
+shadow_sharpness | mapped | shadow_sharpness XIAOHU_SHADOW_SHARPNESS VICTORY_SHADOW_SHARPNESS | var XIAOHU_NATIVE_SHADOW_SHARPNESS | off,0,0%,false,no=0;on,true,yes=30;1%..100%;1..100 |
 exposure | same | exposure XIAOHU_EXPOSURE VICTORY_EXPOSURE | set exposure | off,0=0.0;-2..2 |
 frame_generation | same | frame_generation XIAOHU_FRAME_GENERATION VICTORY_FRAME_GENERATION | set frame_generation | off,0;2x,1,2;3x,3;4x,4;5x,5;6x,6 |
 mfg_unlocker | classic | mfg_unlocker XIAOHU_MFG_UNLOCKER VICTORY_MFG_UNLOCKER | | |
@@ -159,11 +159,11 @@ radeon_test | needless | radeon_test XIAOHU_RADEON_TEST VICTORY_RADEON_TEST | | 
 dlss_preset | same | dlss_preset XIAOHU_DLSS_PRESET VICTORY_DLSS_PRESET | set dlss_preset | auto,0=default;m;k;e;f;j;l |
 ray_tracing | mapped | ray_tracing XIAOHU_HW_RT VICTORY_HW_RT | set ray_tracing | off,0,false,no;on,1,true,yes=hardware;auto=default | @rays
 dlss_rr_shadows | part | dlss_rr_shadows XIAOHU_DLSS_RR_SHADOWS VICTORY_DLSS_RR_SHADOWS | set ray_reconstruction | off,0,false,no=default;on,1,true,yes=on |
-steady_shadows | classic | steady_shadows XIAOHU_GI_FRESH VICTORY_GI_FRESH | | |
+steady_shadows | mapped | steady_shadows XIAOHU_GI_FRESH VICTORY_GI_FRESH | var XIAOHU_NATIVE_STEADY_INDIRECT_LIGHT | off,0,false,no=0;on,1,true,yes,2,strong=1 |
 indoor_light | classic | indoor_light XIAOHU_GI_HOLD VICTORY_GI_HOLD | | |
 reflection_rays | part | reflection_rays XIAOHU_REFL_RAYS_HIGH VICTORY_REFL_RAYS_HIGH | set ray_reconstruction | normal,0,off,false,no=default;better,1,on,true,yes=-;best,2=-;reconstructed,3=on |
 room_light | always | room_light XIAOHU_AMBIENT_ROOM_NEAR VICTORY_AMBIENT_ROOM_NEAR | | |
-sharp_shadows | classic | sharp_shadows XIAOHU_SHARP_SHADOWS VICTORY_SHARP_SHADOWS | | |
+sharp_shadows | mapped | sharp_shadows XIAOHU_SHARP_SHADOWS VICTORY_SHARP_SHADOWS | var XIAOHU_NATIVE_SHARP_SHADOWS | @01 |
 screen_textures | mapped | screen_textures XIAOHU_TEXTURES_FOR_SCREEN VICTORY_TEXTURES_FOR_SCREEN | set sharper_textures | @switch |
 even_frames | classic | even_frames XIAOHU_FG_EVEN_SHOW VICTORY_FG_EVEN_SHOW | | |
 fg_by_load | classic | fg_by_load XIAOHU_FG_AUTO VICTORY_FG_AUTO | | |

@@ -528,7 +528,7 @@ impl Blocks {
 
 /// Copies of constants that lie where the programs cannot name them, each as long as a slot shows it.
 struct Copies {
-    memory: Mapped,
+    memory: Option<Mapped>,
     /// Places that are free, by size (256 bytes and its doubles), and where nothing was ever put.
     free: [Vec<u64>; 9],
     next: u64,
@@ -538,6 +538,23 @@ struct Copies {
     old: VecDeque<(u64, usize, u64)>,
     /// Some of the frame's: where they are from and a sum of what was there, to see whether the engine still writes there.
     look: Vec<(u64, u32, u64)>,
+}
+
+/// `XIAOHU_NATIVE_LAZY_COPIES=1` (off by default): defer allocating the 32 MiB (8 MiB with `FIXED_ROOM_SMALL`)
+/// constant-copy upload buffer until a constant view actually lacks a short address (in practice 0 bytes are used).
+fn lazy_copies() -> bool {
+    #[cfg(test)]
+    if tests::LAZY_COPIES_ON.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_LAZY_COPIES");
+        if on {
+            tracing::info!("PC renderer: constant-copy buffer is allocated lazily on first use ({} MiB deferred; XIAOHU_NATIVE_LAZY_COPIES=1)", copies_bytes() >> 20);
+        }
+        on
+    })
 }
 
 /// Bytes for all of them. (Of 32 MiB none was used in any log, up to 36 minutes long: the second addresses did not run out.)
@@ -550,10 +567,11 @@ const LOOKS: usize = 64;
 impl Copies {
     /// A place for `size` bytes that `slot` shows from now on.
     fn place(&mut self, slot: u32, size: u32, frame: u64) -> Option<u64> {
+        let cap = self.memory.as_ref()?.bytes;
         let class = (size.next_power_of_two().max(256) / 256).trailing_zeros() as usize;
         let at = match self.free.get_mut(class)?.pop() {
             Some(at) => at,
-            None if self.next + (256 << class) <= self.memory.bytes => {
+            None if self.next + (256 << class) <= cap => {
                 self.next += 256 << class;
                 self.next - (256 << class)
             }
@@ -742,6 +760,14 @@ struct Following {
     slots: HashMap<u32, (samplers::Record, [u32; 13])>,
 }
 
+/// Which descriptor heaps a view write targets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeapTarget {
+    Both,
+    SeenOnly,
+    PlainOnly,
+}
+
 /// Bitmask of the live sampler parts currently working (bit 0: `ANISO_CAP`, bit 1: `CALM_MIP`).
 #[inline]
 fn sampler_parts_mask() -> u8 {
@@ -766,6 +792,8 @@ pub(crate) struct Views {
     short_of: Box<[AtomicU32]>,
     /// The card's address of the first byte of a slot's buffer view or constants (0: it shows none).
     va_of: Box<[AtomicU64]>,
+    /// Bitset of ring slots (`slot >= RING`) whose `plain` descriptor heap currently mirrors `seen` (`RING_SEEN_ONLY`).
+    plain_ready: Box<[AtomicU64]>,
     /// The words tables have for a persistent place, as they were written last: plain, and packed above.
     told: Box<[AtomicU64]>,
     places: Places,
@@ -795,8 +823,8 @@ pub(crate) struct Views {
     pub(super) hangs: AtomicBool,
     /// Which second addresses slots showed when that was last looked at ([`Views::seconds_go`]).
     named_before: Mutex<Vec<bool>>,
-    /// The card's address of their memory, and the short one.
-    copies_at: (u64, u64),
+    /// The card's address of their memory, and the short one (`0` until lazily allocated under `XIAOHU_NATIVE_LAZY_COPIES=1`).
+    copies_at: (AtomicU64, AtomicU64),
     pub(crate) space: Arc<Space>,
     pub(crate) textures: Arc<Textures>,
     /// Who has the textures of the game's files.
@@ -823,7 +851,8 @@ impl Views {
         tables: Arc<Mapped>,
         files: Arc<Files>,
     ) -> Result<Arc<Views>, String> {
-        let copies = space.near(copies_bytes())?;
+        let copies = if lazy_copies() { None } else { Some(space.near(copies_bytes())?) };
+        let (copies_va, copies_short) = copies.as_ref().map_or((0, 0), |m| (m.va, m.short));
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let v = Arc::new(Views {
             device: device.clone(),
@@ -837,6 +866,7 @@ impl Views {
             shift_of: (0..SLOTS).map(|_| AtomicU8::new(0)).collect(),
             short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            plain_ready: (0..((SLOTS - RING) as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             told: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             places: Places::new(TITLE),
             shapes: Shapes::new(SHAPES),
@@ -852,7 +882,7 @@ impl Views {
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
             blocks: Blocks::new(u64::from((SLOTS - 1 - RING) / BLOCK), asked_for("XIAOHU_NATIVE_PC_RING_BLOCKS")),
-            copies_at: (copies.va, copies.short),
+            copies_at: (AtomicU64::new(copies_va), AtomicU64::new(copies_short)),
             hangs: AtomicBool::new(false),
             named_before: Mutex::default(),
             copies: Mutex::new(Copies {
@@ -913,6 +943,13 @@ impl Views {
     pub(crate) fn heaps(&self) -> [Option<ID3D12DescriptorHeap>; 2] {
         [Some(self.seen.heap.clone()), Some(self.samplers.heap.clone())]
     }
+
+    /// Card memory held by shader-visible descriptor heaps and the shifts/strides buffers (excludes `tables` and `copies`, which live in `Space`).
+    pub(crate) fn bytes_on_card(&self) -> [u64; 2] {
+        let descriptors = u64::from(SLOTS) * self.seen.step as u64 + u64::from(SAMPLER_SLOTS) * self.samplers.step as u64;
+        let buffers = self.shifts.bytes + self.strides.bytes;
+        [descriptors, buffers]
+    }
     #[inline]
     pub(crate) fn card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         self.seen.card(slot)
@@ -945,9 +982,78 @@ impl Views {
         RING + block as u32 * BLOCK + n
     }
 
+    /// Whether `slot` is an allocated ring slot (`slot >= RING`), distinct from persistent and system slots (`NULL`, `ARENA`, `SYSTEM..RING`).
+    #[inline]
+    fn in_ring(slot: u32) -> bool {
+        slot >= RING
+    }
+
+    #[inline]
+    fn plain_bit(slot: u32) -> Option<(usize, u64)> {
+        slot.checked_sub(RING).map(|i| ((i / 64) as usize, 1u64 << (i % 64)))
+    }
+
+    /// Whether `self.plain` currently holds the up-to-date descriptor for `slot`. Always `true` for persistent and system slots.
+    #[inline]
+    pub(crate) fn has_plain(&self, slot: u32) -> bool {
+        match Self::plain_bit(slot) {
+            None => true,
+            Some((word, bit)) => self.plain_ready[word].load(Acquire) & bit != 0,
+        }
+    }
+
+    #[inline]
+    fn set_plain(&self, slot: u32, ready: bool) {
+        if let Some((word, bit)) = Self::plain_bit(slot) {
+            let cell = &self.plain_ready[word];
+            let cur = cell.load(Relaxed);
+            if ready {
+                if cur & bit == 0 {
+                    cell.fetch_or(bit, Release);
+                }
+            } else if cur & bit != 0 {
+                cell.fetch_and(!bit, Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn ring_target(&self, slot: u32) -> HeapTarget {
+        if Self::in_ring(slot) && crate::engine::parts::ring_seen_only_on() {
+            HeapTarget::SeenOnly
+        } else {
+            HeapTarget::Both
+        }
+    }
+
+    #[inline]
+    fn for_heaps(&self, slot: u32, target: HeapTarget, mut write: impl FnMut(&Heap)) {
+        match target {
+            HeapTarget::Both => {
+                write(&self.plain);
+                write(&self.seen);
+                self.set_plain(slot, true);
+            }
+            HeapTarget::SeenOnly => {
+                write(&self.seen);
+                self.set_plain(slot, false);
+            }
+            HeapTarget::PlainOnly => {
+                write(&self.plain);
+                self.set_plain(slot, true);
+            }
+        }
+    }
+
     /// A slot of ours that shows nothing.
     pub(crate) fn null(&self, slot: u32, dimension: u32) {
-        self.says(slot, 0, 0, 0, 0);
+        self.null_in(slot, dimension, self.ring_target(slot));
+    }
+
+    fn null_in(&self, slot: u32, dimension: u32, target: HeapTarget) {
+        if target != HeapTarget::PlainOnly {
+            self.says(slot, 0, 0, 0, 0);
+        }
         let mut w = [0u32; 10];
         (w[0], w[1], w[2]) = (28, dimension, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         match dimension {
@@ -957,10 +1063,10 @@ impl Views {
             10 => (w[5], w[7]) = (1, 1),
             _ => w[5] = 1,
         }
-        for h in [&self.plain, &self.seen] {
+        self.for_heaps(slot, target, |h| {
             // SAFETY: a view of nothing in our own heap.
             unsafe { self.device.CreateShaderResourceView(None, Some(&as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&w)), h.at(slot)) };
-        }
+        });
     }
 
     /// Returns the internal `Tex::id` behind a descriptor slot, if it points to one of the engine's textures.
@@ -1019,9 +1125,11 @@ impl Views {
         } else {
             self.short_of[at].swap(short, Relaxed)
         };
+        let copies_short = self.copies_at.1.load(Acquire);
         if was != short
             && was & BYTES != 0
-            && let Some(copy) = (u64::from(was & !BYTES) * 16).checked_sub(self.copies_at.1)
+            && copies_short != 0
+            && let Some(copy) = (u64::from(was & !BYTES) * 16).checked_sub(copies_short)
             && copy < copies_bytes()
         {
             self.copies.lock().unwrap_or_else(|e| e.into_inner()).release(slot, copy, self.frame.load(Relaxed));
@@ -1120,9 +1228,15 @@ impl Views {
 
     /// Writes a buffer view into a slot of either region. `false`: the card has no such view, the slot holds none.
     pub(crate) fn buffer(&self, slot: u32, v: &BufferView) -> bool {
+        self.buffer_in(slot, v, self.ring_target(slot))
+    }
+
+    fn buffer_in(&self, slot: u32, v: &BufferView, target: HeapTarget) -> bool {
         let Some((mut window, mut at)) = self.space.place_of_any(v.address) else {
-            self.why_of("a buffer outside the title's space", || format!("slot {slot}: {v:?}"));
-            self.null(slot, decode::BUFFER);
+            if target != HeapTarget::PlainOnly {
+                self.why_of("a buffer outside the title's space", || format!("slot {slot}: {v:?}"));
+            }
+            self.null_in(slot, decode::BUFFER, target);
             return false;
         };
         let (format, element, raw) = match v.form {
@@ -1137,18 +1251,22 @@ impl Views {
             (window, at, room) = other;
         }
         if at % element != 0 {
-            self.counts.between.fetch_add(1, Relaxed);
-            self.why(&format!("a view of format {} that begins {} bytes behind a texel of its window", format.0, at % element));
-            self.null(slot, decode::BUFFER);
+            if target != HeapTarget::PlainOnly {
+                self.counts.between.fetch_add(1, Relaxed);
+                self.why(&format!("a view of format {} that begins {} bytes behind a texel of its window", format.0, at % element));
+            }
+            self.null_in(slot, decode::BUFFER, target);
             return false;
         }
         if !raw && self.texels[usize::from(v.unordered)] >> format.0 & 1 == 0 {
-            self.why_of("a buffer in a format the card does not have for them", || format!("slot {slot}: {v:?}"));
-            self.null(slot, decode::BUFFER);
+            if target != HeapTarget::PlainOnly {
+                self.why_of("a buffer in a format the card does not have for them", || format!("slot {slot}: {v:?}"));
+            }
+            self.null_in(slot, decode::BUFFER, target);
             return false;
         }
         let count = u64::from(v.count).min(room / element) as u32;
-        for h in [&self.plain, &self.seen] {
+        self.for_heaps(slot, target, |h| {
             // SAFETY: a view inside a live window, in our own heap.
             unsafe {
                 if v.unordered {
@@ -1182,8 +1300,10 @@ impl Views {
                     self.device.CreateShaderResourceView(window, Some(&desc), h.at(slot));
                 }
             }
+        });
+        if target != HeapTarget::PlainOnly {
+            self.says(slot, self.space.va(v.address) + u64::from(v.shift), 0, v.shift, v.stride);
         }
-        self.says(slot, self.space.va(v.address) + u64::from(v.shift), 0, v.shift, v.stride);
         true
     }
 
@@ -1201,7 +1321,7 @@ impl Views {
             its_own = own.filter(|&at| SECONDS_BACK.on() && self.space.second_at(at).is_some()).map_or(0, short_word);
             if short == 0 && self.space.backed(address, u64::from(size)) {
                 match self.copy_constants(slot, address, size) {
-                    Some(at) => (va, short) = (self.copies_at.0 + at, short_word(self.copies_at.1 + at)),
+                    Some(at) => (va, short) = (self.copies_at.0.load(Acquire) + at, short_word(self.copies_at.1.load(Acquire) + at)),
                     None => {
                         self.counts.long.fetch_add(1, Relaxed);
                         self.why("constants the programs cannot name");
@@ -1218,10 +1338,10 @@ impl Views {
         } else {
             self.why_of("constants where none can be", || format!("slot {slot}: {size} bytes at {address:#x}"));
         }
-        for h in [&self.plain, &self.seen] {
+        self.for_heaps(slot, self.ring_target(slot), |h| {
             // SAFETY: a view inside a live window (or of nothing), in our own heap.
             unsafe { self.device.CreateConstantBufferView(Some(&desc), h.at(slot)) };
-        }
+        });
         self.says(slot, va, short, 0, 0);
         // (Once more now that [`Self::named`] finds it: no list has to be open here, so frames can go by between the two, and the address go to others.)
         if its_own != 0 && self.space.short(address, u64::from(size)).map_or(0, short_word) != its_own {
@@ -1233,10 +1353,17 @@ impl Views {
     fn copy_constants(&self, slot: u32, address: u64, size: u32) -> Option<u64> {
         let size = size.min(65536);
         let mut c = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        if c.memory.is_none() {
+            let mem = self.space.near(copies_bytes()).ok()?;
+            self.copies_at.0.store(mem.va, Release);
+            self.copies_at.1.store(mem.short, Release);
+            c.memory = Some(mem);
+        }
         let at = c.place(slot, size, self.frame.load(Relaxed))?;
+        let cpu = c.memory.as_ref()?.cpu;
         // SAFETY: a place of its own for this many bytes; the title's bytes are there, as their record says.
         unsafe {
-            if !self.space.read(address, (c.memory.cpu + at as usize) as *mut u8, u64::from(size)) {
+            if !self.space.read(address, (cpu + at as usize) as *mut u8, u64::from(size)) {
                 c.not_placed(slot);
                 return None;
             }
@@ -1254,6 +1381,7 @@ impl Views {
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: va, SizeInBytes: size.min(65536).next_multiple_of(256) };
         // SAFETY: a view of a buffer of ours that stays, in our own heap.
         unsafe { self.device.CreateConstantBufferView(Some(&desc), self.seen.at(slot)) };
+        self.set_plain(slot, false);
     }
 
     /// Sees to it that memory stands behind bytes a slot shows: the title's own where nobody says that a buffer lies there.
@@ -1293,7 +1421,11 @@ impl Views {
     }
 
     fn texture(&self, slot: u32, resource: &ID3D12Resource, words: Option<&[u32; 10]>, unordered: bool) {
-        for h in [&self.plain, &self.seen] {
+        self.texture_in(slot, resource, words, unordered, self.ring_target(slot));
+    }
+
+    fn texture_in(&self, slot: u32, resource: &ID3D12Resource, words: Option<&[u32; 10]>, unordered: bool, target: HeapTarget) {
+        self.for_heaps(slot, target, |h| {
             // SAFETY: a view of a live texture (the slot keeps it), in our own heap.
             unsafe {
                 if unordered {
@@ -1304,8 +1436,116 @@ impl Views {
                     self.device.CreateShaderResourceView(resource, d.as_ref().map(std::ptr::from_ref), h.at(slot));
                 }
             }
+        });
+        if target != HeapTarget::PlainOnly {
+            self.says(slot, 0, 0, 0, 0);
         }
-        self.says(slot, 0, 0, 0, 0);
+    }
+
+    /// Backfills `self.plain` for a ring slot that was originally written to `self.seen` alone (`RING_SEEN_ONLY`),
+    /// right before `copy_run` copies from `slot`.
+    ///
+    /// # Safety
+    /// As [`Self::read`].
+    pub(crate) unsafe fn ensure_plain(&self, slot: u32, record: u64, is_half: bool) {
+        if !Self::in_ring(slot) || self.has_plain(slot) {
+            return;
+        }
+        let target = HeapTarget::PlainOnly;
+        if record == 0 {
+            self.null_in(slot, 4, target);
+            return;
+        }
+        // SAFETY: the caller's.
+        let Some(mut r) = (unsafe { self.read(record) }) else {
+            self.null_in(slot, 4, target);
+            return;
+        };
+        if is_half {
+            let words = match &mut r {
+                Says::Shader { desc: Some(d), .. } | Says::Unordered { desc: Some(d), .. } => Some(&mut d[..]),
+                Says::Placed { desc, .. } => Some(&mut desc[..]),
+                _ => None,
+            };
+            if let Some(words) = words
+                && words[1] == decode::BUFFER
+                && let Some(unsigned) = unsigned_twin(words[0])
+            {
+                words[0] = unsigned;
+            }
+        }
+        match r {
+            Says::Constant { size, .. } => {
+                let va = self.va(slot);
+                let desc = if va != 0 && va % 256 == 0 && size != 0 {
+                    D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: va, SizeInBytes: size.min(65536).next_multiple_of(256) }
+                } else {
+                    D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
+                };
+                self.for_heaps(slot, target, |h| {
+                    // SAFETY: a view in our own heap.
+                    unsafe { self.device.CreateConstantBufferView(Some(&desc), h.at(slot)) };
+                });
+            }
+            Says::Shader { resource, desc } | Says::Unordered { resource, desc } => {
+                let unordered = matches!(r, Says::Unordered { .. });
+                match resource.what() {
+                    Some(What::Buffer { address, bytes }) => {
+                        let words = desc.unwrap_or_else(|| whole_buffer(bytes, unordered));
+                        match decode::buffer(&words, unordered, address) {
+                            Ok(v) => {
+                                self.buffer_in(slot, &v, target);
+                            }
+                            Err(_) => self.null_in(slot, decode::BUFFER, target),
+                        }
+                    }
+                    Some(What::Texture { desc: shape, address }) => {
+                        if let Some(tex) = self.textures.fitting(resource.object, &shape)
+                            && let Some((view, part)) = tex.view(desc.as_ref(), unordered)
+                        {
+                            self.texture_in(slot, tex.viewed(unordered, part.plane), Some(&view), unordered, target);
+                        } else if !unordered {
+                            let handle = if files::is_handle(address) { Some(address) } else { self.files.plain(address, &shape) };
+                            if let Some(t) = handle.and_then(|h| self.files.now(h, desc.as_ref(), BRING)) {
+                                self.texture_in(slot, t.resource(), Some(&t.words), false, target);
+                            } else {
+                                self.null_in(slot, desc.map_or(4, |w| w[1].clamp(2, 10)), target);
+                            }
+                        } else {
+                            self.null_in(slot, desc.map_or(4, |w| w[1].clamp(2, 10)), target);
+                        }
+                    }
+                    None => self.null_in(slot, 4, target),
+                }
+            }
+            Says::Placed { unordered, resource, desc } => {
+                let address = self.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
+                let words: [u32; 10] = desc[..10].try_into().expect("ten");
+                if resource[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 {
+                    match decode::buffer(&words, unordered, address) {
+                        Ok(v) => {
+                            self.buffer_in(slot, &v, target);
+                        }
+                        Err(_) => self.null_in(slot, decode::BUFFER, target),
+                    }
+                } else if let Some(object) = self.textures.target_at(address)
+                    && let Some(What::Texture { desc: shape, .. }) = resources::what(object)
+                    && let Some(tex) = self.textures.fitting(object, &shape)
+                    && let Some((view, part)) = tex.view(Some(&words), unordered)
+                {
+                    self.texture_in(slot, tex.viewed(unordered, part.plane), Some(&view), unordered, target);
+                } else if !unordered && address != 0 {
+                    let handle = if files::is_handle(address) { Some(address) } else { self.files.plain(address, &resource) };
+                    if let Some(t) = handle.and_then(|h| self.files.now(h, Some(&words), BRING)) {
+                        self.texture_in(slot, t.resource(), Some(&t.words), false, target);
+                    } else {
+                        self.null_in(slot, words[1].clamp(2, 10), target);
+                    }
+                } else {
+                    self.null_in(slot, words[1].clamp(2, 10), target);
+                }
+            }
+        }
     }
 
     /// Writes the title's sampler into its slot.
@@ -2511,9 +2751,16 @@ impl Views {
         } else {
             String::new()
         };
+        let lazy = if lazy_copies() {
+            let allocated = self.copies_at.1.load(Acquire) != 0;
+            let saved = if allocated { 0 } else { copies_bytes() >> 20 };
+            format!("; lazy constant copies: {saved} MiB saved ({}; XIAOHU_NATIVE_LAZY_COPIES=1)", if allocated { "allocated on demand" } else { "unallocated" })
+        } else {
+            String::new()
+        };
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
         format!(
-            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{lamps}",
+            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{lamps}{lazy}",
             c.ended.load(Relaxed),
             c.ended_bytes.load(Relaxed) >> 20,
             c.records.load(Relaxed),
@@ -2724,6 +2971,10 @@ fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static LAZY_COPIES_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     /// What a run of 20 views from all over costs, asked for one by one and at once. (`--ignored --nocapture`)
     #[test]
@@ -2996,7 +3247,7 @@ mod tests {
     fn a_copy_goes_with_what_its_slot_shows() {
         let Some(gpu) = Gpu::get() else { return };
         let memory = Mapped::new(&gpu.device, 4096).expect("memory");
-        let mut c = Copies { memory, free: Default::default(), next: 0, of: HashMap::new(), old: VecDeque::new(), look: Vec::new() };
+        let mut c = Copies { memory: Some(memory), free: Default::default(), next: 0, of: HashMap::new(), old: VecDeque::new(), look: Vec::new() };
         assert_eq!((c.place(7, 300, 1), c.place(8, 100, 1), c.in_use()), (Some(0), Some(512), 768));
         // Another copy in its place, and then what is said of the first one: the second stays.
         assert_eq!(c.place(7, 300, 1), Some(768));
@@ -3875,5 +4126,100 @@ mod race_fix_tests {
     fn views_race_fix_switch_is_off_by_default() {
         assert!(!Views::race_fix_for(None) && !Views::race_fix_for(Some("0")) && !Views::race_fix_for(Some("")));
         assert!(Views::race_fix_for(Some("1")) && Views::race_fix_for(Some(" 1 ")));
+    }
+}
+
+#[cfg(test)]
+mod ring_seen_only_tests {
+    use super::*;
+    use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn ring_seen_only_tracks_plain_heap_state_and_backfills_before_copy_run() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space.clone(), textures, tables, Files::new(&gpu.device).expect("files")).expect("views");
+
+        // Persistent and system slots (below RING) always report plain ready.
+        assert!(v.has_plain(0));
+        assert!(v.has_plain(NULL));
+        assert!(v.has_plain(ARENA));
+        assert!(v.has_plain(SYSTEM));
+
+        let addr = 0x3000_0000u64;
+        space.back(addr, 4096).expect("back");
+        let data = [0x1122_3344u32, 0x5566_7788u32, 0x99aa_bbccu32, 0xddee_ff00u32];
+        // SAFETY: `data` has 16 bytes.
+        unsafe { space.write(addr, data.as_ptr().cast(), 16) }.expect("write");
+
+        let mut desc = [0u32; 16];
+        // Placed raw buffer SRV of 4 dwords at `addr`.
+        desc[0] = 39; // R32_TYPELESS
+        desc[1] = decode::BUFFER;
+        desc[6] = 4;
+        desc[8] = 1; // raw
+        desc[10] = addr as u32;
+        desc[11] = (addr >> 32) as u32;
+        let mut res = [0u32; 14];
+        res[0] = D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
+        let record = records::placed(&v.shapes, false, &res, &desc, records::NOWHERE).expect("record");
+
+        // With RING_SEEN_ONLY ON: ring slot writes only `seen`, leaving `has_plain == false`.
+        crate::engine::parts::TEST_RING_SEEN_ONLY.set(Some(true));
+        let slot_on = RING + 10;
+        // SAFETY: live local record words.
+        assert!(unsafe { v.transient(slot_on, (&raw const record) as u64) });
+        assert!(!v.has_plain(slot_on), "ring slot must skip plain heap when RING_SEEN_ONLY is on");
+        assert_eq!(v.va(slot_on), space.va(addr));
+
+        // Lazy backfill populates plain heap so copy_run succeeds cleanly with zero D3D12 debug complaints.
+        // SAFETY: live local record words.
+        unsafe { v.ensure_plain(slot_on, (&raw const record) as u64, false) };
+        assert!(v.has_plain(slot_on), "ensure_plain must mark ring slot plain-ready");
+
+        // Compare with RING_SEEN_ONLY OFF: both heaps written immediately.
+        crate::engine::parts::TEST_RING_SEEN_ONLY.set(Some(false));
+        let slot_off = RING + 11;
+        // SAFETY: live local record words.
+        assert!(unsafe { v.transient(slot_off, (&raw const record) as u64) });
+        assert!(v.has_plain(slot_off));
+        assert_eq!(v.va(slot_on), v.va(slot_off));
+        assert_eq!(v.word(slot_on, true) & (0xf << 28), v.word(slot_off, true) & (0xf << 28));
+
+        // Copy both into a contiguous destination run (exercises plain->seen CopyDescriptors).
+        v.copy_run(RING + 20, &[slot_on, NULL, slot_off]);
+        crate::engine::parts::TEST_RING_SEEN_ONLY.set(None);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod lazy_copies_tests {
+    use super::*;
+    use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn lazy_copies_is_off_by_default_and_defers_allocation_until_needed() {
+        if std::env::var_os("XIAOHU_NATIVE_LAZY_COPIES").is_none() {
+            assert!(!lazy_copies());
+        }
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS).expect("tables"));
+        let files = Files::new(&gpu.device).expect("files");
+        let before = space.bytes_on_card();
+
+        let prev = super::tests::LAZY_COPIES_ON.replace(true);
+        let views = Views::new(&gpu.device, space.clone(), textures, tables, files).expect("views");
+        let after = space.bytes_on_card();
+        let line = views.line();
+        super::tests::LAZY_COPIES_ON.set(prev);
+
+        assert_eq!(after, before, "lazy copies must not allocate Space::near upfront");
+        assert_eq!(views.copies_at.1.load(Acquire), 0);
+        assert!(line.contains("lazy constant copies:") && line.contains("MiB saved (unallocated"), "{line}");
     }
 }

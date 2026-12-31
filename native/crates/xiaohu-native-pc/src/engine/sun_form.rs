@@ -123,6 +123,10 @@ pub(super) unsafe fn install(base: usize) {
         STEADY_SUN_SHADOWS.is_not(&format!("with {switch} they have one form always"));
         return;
     }
+    if super::crisp_shadows::wants_full_sun_shadows() {
+        STEADY_SUN_SHADOWS.is_not(&format!("with {} they have one form always", super::crisp_shadows::SWITCH));
+        return;
+    }
     // SAFETY: by contract; the bytes are compared, and ours takes and gives what the engine's does.
     match unsafe { super::before(base, &HALF, half as *const () as usize, &ORIGINAL, "the sun's shadows") } {
         Ok(()) => STEADY_SUN_SHADOWS.is_there("the sun's shadows go to maps of half the width only after five seconds"),

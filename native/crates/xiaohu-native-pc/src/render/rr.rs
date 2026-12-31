@@ -75,6 +75,7 @@ pub(crate) fn ask(on: bool) {
         // (How it went the last time it was on says nothing of this time.)
         *held(&LAST) = None;
         filters::used();
+        filters::sync_glass_rays();
     }
 }
 
@@ -164,13 +165,36 @@ fn raw_said(asked: bool, there: bool, unfiltered: bool) -> &'static str {
 
 static MODEL: AtomicU32 = AtomicU32::new(0);
 
+/// Preset D in NVIDIA NGX Ray Reconstruction (reduces trailing behind moving cars and on wet roads).
+const PRESET_D: u32 = 4;
+const PRESET_D_SWITCH: &str = "XIAOHU_NATIVE_RR_PRESET_D";
+
+fn preset_d_default_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn preset_d_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = preset_d_default_from(std::env::var(PRESET_D_SWITCH).ok().as_deref());
+        if on {
+            tracing::info!("Ray Reconstruction: automatic model selects Preset D ({PRESET_D_SWITCH}=1)");
+        }
+        on
+    })
+}
+
+fn resolved_model(chosen: u32, prefer_d: bool) -> u32 {
+    if chosen == 0 && prefer_d { PRESET_D } else { chosen }
+}
+
 /// The model the player wants, by the library's number (0: its own choice).
 pub(crate) fn ask_model(model: u32) {
     MODEL.store(model, Relaxed);
 }
 
 pub(super) fn model() -> u32 {
-    MODEL.load(Relaxed)
+    resolved_model(MODEL.load(Relaxed), preset_d_default())
 }
 
 /// Whether it is to be had, or why not, by what the library says: that it has it, that it wants another driver, and how it began. `file`: some folder
@@ -585,11 +609,30 @@ fn camera(told: &Told, w: &Wanted, now: u64) -> Option<View> {
 fn mirrored(told: &Told, w: &Wanted, now: u64) -> Option<[Arc<Tex>; 2]> {
     let one = told.mirrored.iter().rev().find(|m| m.depth == w.depth.id && m.size == w.render && now.abs_diff(m.frame) <= FRESH)?;
     let [far, whose] = &one.textures;
-    let (far, whose) = (far.upgrade()?, whose.upgrade()?);
+    let (far, whose) = (Tex::still(far)?, Tex::still(whose)?);
     // (One for each pixel, or for each four.)
     let half = w.render.map(|s| s.div_ceil(2));
     let fits = size(&far) == size(&whose) && [w.render, half].contains(&size(&far));
     (fits && far.view_format(34, false, 0) == Some(34) && whose.view_format(42, false, 0) == Some(42)).then_some([far, whose])
+}
+
+/// `XIAOHU_NATIVE_RR_NO_WATER=1` (off by default): skip feeding water-surface guides to Ray Reconstruction
+/// so water keeps its opaque-surface guides for A/B comparison against water shimmer or ghosting.
+const NO_WATER_SWITCH: &str = "XIAOHU_NATIVE_RR_NO_WATER";
+
+fn no_water_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn no_water_guides() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = no_water_from(std::env::var(NO_WATER_SWITCH).ok().as_deref());
+        if off {
+            tracing::info!("Ray Reconstruction: water guides disabled ({NO_WATER_SWITCH}=1)");
+        }
+        off
+    })
 }
 
 /// What there is for the picture at frame `now`; an error says what is missing.
@@ -604,7 +647,7 @@ fn look(told: &Told, w: &Wanted, now: u64, used: bool) -> Result<Found, String> 
     if surfaces.size != w.render {
         return Err(format!("the engine's surfaces are {:?}, the picture is {:?}", surfaces.size, w.render));
     }
-    let [a, b, c] = surfaces.textures.each_ref().map(Weak::upgrade);
+    let [a, b, c] = surfaces.textures.each_ref().map(Tex::still);
     let textures = a.zip(b).zip(c).map(|((a, b), c)| [a, b, c]).ok_or("the engine's surfaces are gone")?;
     let view = camera(told, w, now).ok_or("the engine's camera is not found")?;
     static WITHOUT: AtomicU32 = AtomicU32::new(0);
@@ -616,7 +659,7 @@ fn look(told: &Told, w: &Wanted, now: u64, used: bool) -> Result<Found, String> 
     }
     // (Neither costs the picture: it is made as if there was none.)
     let glass = if mirrored.is_some() { glass::look(told, w.render, now).unwrap_or_else(|why| lacks("glass", &why)) } else { None };
-    let water = if mirrored.is_some() { water::look(told, w.render, now).unwrap_or_else(|why| lacks("water", &why)) } else { None };
+    let water = if mirrored.is_some() && !no_water_guides() { water::look(told, w.render, now).unwrap_or_else(|why| lacks("water", &why)) } else { None };
     let exact = view.moved(w.jitter, w.render);
     Ok(Found { view, surfaces: textures, mirrored, glass, water, depth: w.depth.clone(), vectors: w.vectors.clone(), exact, hits: 0, raw: false })
 }
@@ -863,5 +906,29 @@ mod soft_mask_tests {
         assert!(!wants_form_with(Some(MATERIAL_MASK), true, false, true));
         assert!(wants_form_with(Some(DRAWS_NUMBERS[0]), true, false, true));
         assert!(!wants_form_with(Some(MATERIAL_MASK), false, true, true));
+    }
+
+    #[test]
+    fn preset_d_switch_defaults_off_and_overrides_only_auto_model() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!preset_d_default_from(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some(" ON "), Some("true"), Some("yes")] {
+            assert!(preset_d_default_from(on), "{on:?}");
+        }
+        assert_eq!(resolved_model(0, false), 0);
+        assert_eq!(resolved_model(0, true), PRESET_D);
+        assert_eq!(resolved_model(5, true), 5);
+        assert_eq!(resolved_model(4, false), 4);
+    }
+
+    #[test]
+    fn no_water_guides_switch_defaults_off_and_opt_in_disables_water() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!no_water_from(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some(" ON "), Some("true"), Some("yes")] {
+            assert!(no_water_from(on), "{on:?}");
+        }
     }
 }

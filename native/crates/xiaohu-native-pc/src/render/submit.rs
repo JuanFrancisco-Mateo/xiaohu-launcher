@@ -13,7 +13,7 @@
 //! A list and its memory are used again when the card is through with their batch. What was used last is used next, so that few are in use. To begin
 //! them anew takes the driver up to half a millisecond after a long list, so a thread of its own does it ahead ([`Submission::make_ready`]).
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,9 @@ use crate::d3d::err;
 pub(crate) const QUEUES: usize = 5;
 /// How often words are looked at that no signal of a batch tells of (milliseconds).
 const LOOK: u32 = 1;
+
+/// Maximum lists buffered on one queue under [`crate::engine::parts::SUBMIT_BATCH`] before flushing even without a sync boundary.
+const BATCH_MAX: usize = 16;
 
 /// How long [`Submission::still`] waits for the card, and for lists that are not sent yet: another thread may be about to.
 const THROUGH: Duration = Duration::from_millis(500);
@@ -105,13 +108,14 @@ static SLEPT: AtomicU64 = AtomicU64::new(0);
 /// Longest GPU list latency (begin -> fence completion, microseconds) since the last frame was shown.
 static FRAME_LONGEST: AtomicU64 = AtomicU64::new(0);
 
-/// Returns and resets the longest GPU list completion latency landed since the last frame, for `long frame` when `slow::more()` is on.
-pub(super) fn frame_card_max() -> Option<String> {
-    if !super::slow::more() {
-        return None;
-    }
-    let us = FRAME_LONGEST.swap(0, Relaxed);
-    (us > 0).then(|| format!("card list max {:.1} ms", us as f64 / 1000.0))
+/// Returns and resets the longest GPU list completion latency landed since the last frame (microseconds).
+pub(super) fn take_frame_card_max_us() -> u64 {
+    FRAME_LONGEST.swap(0, Relaxed)
+}
+
+/// Formats `us` for `long frame` when `slow::more()` is on.
+pub(super) fn format_card_max(us: u64) -> Option<String> {
+    (super::slow::more() && us > 0).then(|| format!("card list max {:.1} ms", us as f64 / 1000.0))
 }
 
 /// A word of ours that the engine's processor looks at: how far a queue is.
@@ -288,6 +292,8 @@ pub(crate) struct Submission {
     any_wasted: AtomicBool,
     /// Whether something may be held back ([`Going::held`]).
     any_held: AtomicBool,
+    /// Whether any queue may have lists buffered by [`crate::engine::parts::SUBMIT_BATCH`].
+    any_buffered: AtomicBool,
     /// So many times [`Self::anew`] is refused.
     #[cfg(test)]
     refuses: AtomicU32,
@@ -352,6 +358,7 @@ impl Submission {
             wasted_over: Mutex::default(),
             any_wasted: AtomicBool::new(false),
             any_held: AtomicBool::new(false),
+            any_buffered: AtomicBool::new(false),
             #[cfg(test)]
             refuses: AtomicU32::new(0),
         })
@@ -583,9 +590,27 @@ impl Submission {
         self.any_wasted.load(Acquire) && lock(&self.wasted_over).contains(&name)
     }
 
-    /// That was all of a call of the engine's: it goes out.
+    /// That was all of a call of the engine's: it goes out, unless `SUBMIT_BATCH` holds small groups until the next sync boundary.
     pub(crate) fn sent(&self, which: usize) {
-        self.flush(which, &mut lock(&self.cards[which].going));
+        let mut g = lock(&self.cards[which].going);
+        if crate::engine::parts::submit_batch_on() && g.group.len() < BATCH_MAX {
+            if !g.group.is_empty() {
+                self.any_buffered.store(true, Release);
+            }
+            return;
+        }
+        self.flush(which, &mut g);
+    }
+
+    /// Flushes any lists buffered on any queue by `SUBMIT_BATCH` (called before Present and idle drains).
+    pub(crate) fn flush_all(&self) {
+        if !self.any_buffered.swap(false, AcqRel) {
+            return;
+        }
+        for which in 0..QUEUES {
+            let mut g = lock(&self.cards[which].going);
+            self.flush(which, &mut g);
+        }
     }
 
     fn flush(&self, which: usize, g: &mut Going) {
@@ -665,7 +690,24 @@ impl Submission {
         format!("the card {there}, and its queues have come to signal {}", far.join("; "))
     }
 
-    /// Does what waited for the card, as far as it has come. How far that is.
+    /// Non-blocking snapshot of GPU queues and in-flight command lists, for frames over 100 ms.
+    pub(crate) fn hang_snapshot(&self) -> String {
+        let inflight = match self.pairs.try_lock() {
+            Ok(pairs) => {
+                let mut begun = 0usize;
+                let mut sent = 0usize;
+                let mut oldest_ms = 0.0f64;
+                for p in pairs.iter().filter(|p| p.begun) {
+                    begun += 1;
+                    sent += usize::from(p.sent);
+                    oldest_ms = oldest_ms.max(p.since.elapsed().as_secs_f64() * 1000.0);
+                }
+                format!("{begun} lists open ({sent} sent, oldest {oldest_ms:.1} ms)")
+            }
+            Err(_) => "pairs lock held".into(),
+        };
+        format!("{}; {inflight}", self.how_far())
+    }
     pub(crate) fn land(&self) -> [u64; QUEUES] {
         // SAFETY: plain queries. (A device that is gone says all ones: nothing of it matters any more.)
         let done: [u64; QUEUES] = std::array::from_fn(|which| unsafe { self.cards[which].done.GetCompletedValue() });
@@ -762,9 +804,7 @@ impl Submission {
             (pair.begun, pair.sent) = (false, false);
             let age = pair.since.elapsed().as_micros() as u64;
             self.counts.longest.fetch_max(age, Relaxed);
-            if super::slow::more() {
-                FRAME_LONGEST.fetch_max(age, Relaxed);
-            }
+            FRAME_LONGEST.fetch_max(age, Relaxed);
             pair.kind
         };
         lock(&self.free[kind]).push(pair);
@@ -785,7 +825,9 @@ impl Submission {
             (p.allocator.clone(), p.list.clone(), p.kind)
         };
         // SAFETY: the card is through with them, and nobody else has them.
+        let reset_began = Instant::now();
         let again = unsafe { allocator.Reset().and_then(|()| list.Reset(&allocator, None)) };
+        slow::hang_reset(reset_began.elapsed());
         let Err(why) = again else { return Ok(()) };
         // (The memory of a list that did not close cannot be used again: another pair has its number from here on.)
         let (allocator, list) = self.make(kind).map_err(|new| format!("a list again: {why}; {new}"))?;
@@ -974,6 +1016,7 @@ impl Lists for Submission {
     }
 
     fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]> {
+        self.flush_all();
         let began = Instant::now();
         loop {
             {

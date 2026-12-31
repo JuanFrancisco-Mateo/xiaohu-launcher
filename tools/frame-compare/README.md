@@ -28,6 +28,19 @@ per-channel difference to ignore when counting changed pixels.
 frame. The report treats missing pairs and differing dimensions as failures
 independently of these thresholds.
 
+## Temporal flicker score (`flicker_score.py`)
+
+Pure Python 3 standard library (no Pillow required). Given an ordered sequence of
+static-camera 8-bit PNG frames (e.g. 16 neighboring shots from a frozen scene),
+prints one headline scalar `FLICKER_SCORE` (99th percentile of 8x8-block
+neighbor-frame luma delta, suppressing uncorrelated pixel grain) plus spatial
+coherence and dominant period:
+
+```sh
+py -3 tools/frame-compare/flicker_score.py /outside/shots --mask 0,0,180,60
+py -3 -B -m unittest discover -s tools/frame-compare -p "test_flicker_score.py"
+```
+
 The output contains `frames.json` and image strips with the baseline,
 candidate, and an amplified difference column. The report records the
 unscaled mean and peak channel errors. Inspect the strips alongside the

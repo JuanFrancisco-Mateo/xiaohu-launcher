@@ -131,7 +131,11 @@ pub(crate) fn waits_fit() -> bool {
 }
 
 /// Rows of the menu's own file whose switch is asked for while the settings are read, so before [`rows`].
-const EARLY: &[(&str, &str)] = &[("optimised", "XIAOHU_NATIVE_OPTIMISED"), ("reflex_own_lead", "XIAOHU_NATIVE_REFLEX_OWN_LEAD")];
+const EARLY: &[(&str, &str)] = &[
+    ("optimised", "XIAOHU_NATIVE_OPTIMISED"),
+    ("reflex_own_lead", "XIAOHU_NATIVE_REFLEX_OWN_LEAD"),
+    ("crisp_shadows", crate::engine::crisp_shadows::SWITCH),
+];
 
 /// "60 fps" counts in this run.
 static SIXTY_ON: AtomicBool = AtomicBool::new(false);
@@ -172,7 +176,27 @@ const CHOOSE_PROGRAMS: [&str; 8] = [
 
 /// The betas that are on where nobody chose since 4.2.3, each on the PCs [`is_by_itself`] says. Either choice of the player's is written into the menu's file. (Until
 /// 4.2.2 an Off left no line there. So an Off from then cannot be told from a row nobody ever touched, and is an On now, until the player chooses again.)
-pub(crate) const BY_THEMSELVES: [&str; 4] = ["more_shaders", "faster_rays", "shorter_waits", "light_halves"];
+///
+/// "Simpler far things" is one of them since 4.2.4, with "Small things sooner" (54.4 to 58.4 frames a second in a drive through the city on an RTX 4070):
+/// [`simpler_by_itself`].
+pub(crate) const BY_THEMSELVES: [&str; 5] = ["more_shaders", "faster_rays", "shorter_waits", "light_halves", SIMPLER];
+
+/// The row "Simpler far things".
+pub(crate) const SIMPLER: &str = "optimised";
+
+/// What such a row is where it is on by itself.
+pub(crate) fn value_by_itself(row: &str) -> &'static str {
+    if row == SIMPLER { "2" } else { "1" }
+}
+
+/// Whether "Small things sooner" is on in this run where nobody chose: known once [`before_settings`] has read what the player has.
+static SIMPLER_HERE: AtomicBool = AtomicBool::new(false);
+
+/// Who chose the best picture, or more of what is far, does not get less of it without a word: `preset` is the menu's "Picture preset", `farther` whether a
+/// row or a switch for more detail far away is on.
+fn simpler_by_itself(preset: Option<&str>, farther: bool) -> bool {
+    !farther && !preset.is_some_and(|name| ["veryhigh", "max", "pro"].contains(&name.trim()))
+}
 
 /// What [`is_by_itself`] goes by.
 #[derive(Clone, Copy, Debug)]
@@ -192,6 +216,7 @@ fn is_by_itself(row: &str, here: Here) -> bool {
         "faster_rays" => here.nvidia,
         "shorter_waits" => !here.radeon && !here.wine,
         "light_halves" => crate::engine::light_halves::BY_ITSELF,
+        SIMPLER => SIMPLER_HERE.load(Relaxed),
         _ => false,
     }
 }
@@ -207,7 +232,7 @@ pub(crate) fn by_itself(row: &str) -> bool {
 /// The variable of a row.
 #[cfg(test)]
 pub(crate) fn variable_of(row: &str) -> Option<&'static str> {
-    ROWS.iter().find(|r| r.0 == row).map(|r| r.1)
+    ROWS.iter().find(|r| r.0 == row).map(|r| r.1).or_else(|| EARLY.iter().find(|r| r.0 == row).map(|r| r.1))
 }
 
 /// Whether "60 fps" will take the rays away in the game, as [`before_settings`] finds it there. Writes nothing.
@@ -271,9 +296,66 @@ fn sixty_off_after_a_loss(settings: &Path, chosen: bool, safe: bool) -> (bool, b
     (true, true)
 }
 
+/// What gives memory of a full card of 10 to 12 GB back and is meant not to be seen. (`CARD_SET` stands for six more, `crate::render`'s `limit.rs`.)
+const FULL_CARD: [&str; 4] =
+    ["XIAOHU_NATIVE_CARD_SET", "XIAOHU_NATIVE_FIXED_ROOM_SMALL", "XIAOHU_NATIVE_VRAM_HEADROOM", "XIAOHU_NATIVE_KEPT_BY_ROOM"];
+// (Not `XIAOHU_NATIVE_VRAM_PRESSURE`, in neither set: a card under 10 GiB counts as nearly full from three quarters on there, and far textures would be
+// coarser most of the time. In the runs that were measured it never did anything.)
+/// Four small savings that go with both sets: 238 MiB less in the mean on an RTX 4070 at 3440x1440 whole with rays (31 Dec 2026, a run of 110 s each),
+/// at the same frame rate and with the same picture.
+const SMALL_ONES: [&str; 4] =
+    ["XIAOHU_NATIVE_FREE_DEAD_PROACTIVE", "XIAOHU_NATIVE_LAZY_UAV_BIRTH", "XIAOHU_NATIVE_SPACE_TIGHT_HEAPS", "XIAOHU_NATIVE_LAZY_COPIES"];
+/// The package for cards of 8 GB (`XIAOHU_NATIVE_EIGHT_GB_PACK`): `FULL_CARD` with `CARD_LINE=0` so non-FG 8 GB cards
+/// get the savings that are not seen, without `CARD_LINE`'s coarser textures unless requested.
+const EIGHT_GB_PACK_VARS: [(&str, &str); 5] = [
+    ("XIAOHU_NATIVE_CARD_SET", "1"),
+    ("XIAOHU_NATIVE_CARD_LINE", "0"),
+    ("XIAOHU_NATIVE_FIXED_ROOM_SMALL", "1"),
+    ("XIAOHU_NATIVE_VRAM_HEADROOM", "1"),
+    ("XIAOHU_NATIVE_KEPT_BY_ROOM", "1"),
+];
+/// From so many points a frame on, 3440x1440 whole among them: the same number as the menu's notice for such a card has (`fits.rs`).
+const MANY_POINTS: f64 = 4_500_000.0;
+
+/// Effective card memory taking `XIAOHU_NATIVE_CARD_BUDGET_MB` into account for early startup checks.
+fn effective_card_memory(memory: u64, budget_mb: Option<&str>) -> u64 {
+    match budget_mb.and_then(|s| s.trim().parse::<u64>().ok()).filter(|&mib| mib > 0) {
+        Some(mib) if memory > 0 => memory.min(mib << 20),
+        Some(mib) => mib << 20,
+        None => memory,
+    }
+}
+
+/// Whether the package for cards of 8 GB is on: by a word of the player's, and without one where no pictures are to be generated (with them such a card has
+/// had `CARD_SET` by itself for longer, `limit.rs`). An RTX 4070 held to 8 GB at 2560x1440 Quality with rays (31 Dec 2026, a run of 110 s each) held 7,331 MiB
+/// without it and 6,699 with it, at 66 frames a second both times.
+fn eight_gb_pack_on(word: Option<bool>, generates: bool) -> bool {
+    word.unwrap_or(!generates)
+}
+
+/// Whether that package fits this card (NVIDIA with < 9 GiB effective memory).
+fn eight_gb_pack_fits(card: Option<&str>, effective_memory: u64) -> bool {
+    let nvidias = card.is_some_and(|name| ["NVIDIA", "GeForce"].iter().any(|word| name.contains(word)));
+    nvidias && effective_memory != 0 && effective_memory < (9 << 30)
+}
+
+/// Whether such a card is about to be full: one of NVIDIA's with 9 to 12.5 GiB, rays, and that many points drawn. An RTX 4070 at 3440x1440 with DLAA and rays
+/// (31 Dec 2026, a drive of 150 s each) held 10,055 MiB and had up to 2,902 beside the card without [`FULL_CARD`], and 9,044 and 1,627 with it, at 34 frames a
+/// second both times and with the textures whole. Nobody has tried it on other makers' cards.
+fn fills_the_card(card: Option<&str>, memory: u64, output: Option<(u32, u32)>, scale: Option<f64>, rays: bool) -> bool {
+    let points = output.map_or(0.0, |(w, h)| f64::from(w) * f64::from(h)) * scale.unwrap_or(0.0).clamp(0.0, 1.0).powi(2);
+    let nvidias = card.is_some_and(|name| ["NVIDIA", "GeForce"].iter().any(|word| name.contains(word)));
+    nvidias && rays && (9 << 30..25 << 29).contains(&memory) && points >= MANY_POINTS
+}
+
 /// Before the settings are read: the rows that count from then on, and the choice "60 fps". What somebody has said outside stays.
 pub(crate) fn before_settings(settings: &Path) {
     let kept = |row: &str| super::super::menu_value(settings, row);
+    // (Not in tests: others in the same process count on this row as it is.)
+    if !cfg!(test) {
+        let farther = kept("far_detail").as_deref() == Some("1") || ["XIAOHU_NATIVE_FAR_DETAIL", "XIAOHU_NATIVE_FARTHER"].into_iter().any(xiaohu_native_core::switch::on);
+        SIMPLER_HERE.store(simpler_by_itself(kept("picture_preset").as_deref(), farther), Relaxed);
+    }
     let outside = std::env::var("XIAOHU_NATIVE_FPS60").ok().filter(|v| !v.trim().is_empty());
     let mut sixty = is_sixty(outside.as_deref(), kept("fps60").as_deref());
     let (lost, off) = sixty_off_after_a_loss(settings, sixty && outside.is_none(), crate::safe_start::is_safe());
@@ -327,12 +409,54 @@ pub(crate) fn before_settings(settings: &Path) {
         }
     }
     SIXTY_ON.store(sixty, Relaxed);
+    // (Not in tests, as above; and "60 fps" draws less.)
+    if !cfg!(test) && !sixty {
+        let there = crate::settings::before_load(settings, |_| false);
+        let budget_env = std::env::var("XIAOHU_NATIVE_CARD_BUDGET_MB").ok();
+        let eff_mem = effective_card_memory(there.memory, budget_env.as_deref());
+        let word = crate::render::limit::eight_gb_pack_word();
+        let fits = eight_gb_pack_fits(there.card.as_deref(), eff_mem);
+        if eight_gb_pack_on(word, there.generates) && (fits || word.is_some()) {
+            if fits {
+                tracing::info!(
+                    "menu: what gives memory of a card of 8 GB back is on, on {} MiB ({}=0: not)",
+                    eff_mem >> 20,
+                    crate::render::limit::EIGHT_GB_PACK
+                );
+                for &(variable, value) in &EIGHT_GB_PACK_VARS {
+                    give(variable, value, "a card of 8 GB");
+                }
+                SMALL_ONES.iter().for_each(|&variable| give(variable, "1", "a card of 8 GB"));
+            } else {
+                tracing::info!(
+                    "menu: {}=1 stayed off on {} ({} MiB effective; requires NVIDIA < 9 GiB)",
+                    crate::render::limit::EIGHT_GB_PACK,
+                    there.card.as_deref().unwrap_or("unknown card"),
+                    eff_mem >> 20
+                );
+            }
+        } else if fills_the_card(there.card.as_deref(), there.memory, there.output, there.scale, there.rays) {
+            FULL_CARD.iter().chain(&SMALL_ONES).for_each(|&variable| give(variable, "1", "a card of 10 to 12 GB is about to be full"));
+        }
+    }
+    if let Some(value) = kept("crisp_shadows").as_deref().and_then(|value| early("crisp_shadows", value)) {
+        give(crate::engine::crisp_shadows::SWITCH, value, "crisp_shadows is kept");
+    }
     if sixty {
         return;
     }
     for &(row, variable) in EARLY {
-        if let Some(value) = kept(row).as_deref().and_then(|value| early(row, value)) {
-            give(variable, value, &format!("{row} is kept"));
+        if row == "crisp_shadows" {
+            continue;
+        }
+        match kept(row) {
+            Some(value) => {
+                if let Some(value) = early(row, &value) {
+                    give(variable, value, &format!("{row} is kept"));
+                }
+            }
+            None if row == SIMPLER && SIMPLER_HERE.load(Relaxed) => give(variable, value_by_itself(row), &format!("{row} is on by itself")),
+            None => {}
         }
     }
 }
@@ -717,7 +841,43 @@ mod tests {
         // Their rows are Off and On, and name what the parts read.
         for row in BY_THEMSELVES {
             let of = &super::super::super::extra::STARTS[super::super::super::extra::start(row).unwrap()];
-            assert_eq!((of.first, of.values[0].0, of.values[1].0, of.values.len()), (variable_of(row), "0", "1", 2), "{row}");
+            assert_eq!((of.first, of.values[0].0, of.values[1].0), (variable_of(row), "0", "1"), "{row}");
+            assert_eq!(of.values.last().unwrap().0, value_by_itself(row), "{row}");
+        }
+    }
+
+    /// "Small things sooner" is on where nobody chose, but not for who wants the best picture or more of what is far.
+    #[test]
+    fn small_things_go_sooner_by_themselves_but_not_against_a_choice() {
+        for preset in [None, Some("custom"), Some("ultra"), Some("low"), Some("medium"), Some("high")] {
+            assert!(simpler_by_itself(preset, false), "{preset:?}");
+            assert!(!simpler_by_itself(preset, true), "{preset:?}");
+        }
+        for preset in ["veryhigh", "max", "pro"] {
+            assert!(!simpler_by_itself(Some(preset), false), "{preset}");
+        }
+        assert_eq!(["optimised", "faster_rays"].map(value_by_itself), ["2", "1"]);
+        assert_eq!(early("optimised", value_by_itself("optimised")), Some("2"));
+        // An Off is the player's word.
+        assert_eq!(early("optimised", "0"), None);
+    }
+
+    /// Only a card of NVIDIA's of 10 to 12 GB with rays and some five million points a frame gets the parts that give memory back.
+    #[test]
+    fn a_card_that_will_be_full_gives_memory_back() {
+        const MIB: u64 = 1 << 20;
+        let (whole, wide) = (Some(1.0), Some((3440, 1440)));
+        let on = |card, mib: u64, output, scale, rays| fills_the_card(card, mib * MIB, output, scale, rays);
+        let (rtx, amd) = (Some("NVIDIA GeForce RTX 5070"), Some("AMD Radeon RX 7700 XT"));
+        for mib in [10_053, 11_943, 12_010] {
+            assert!(on(rtx, mib, wide, whole, true) && on(rtx, mib, Some((3840, 2160)), whole, true), "{mib}");
+            assert!(!on(rtx, mib, wide, whole, false) && !on(amd, mib, wide, whole, true) && !on(None, mib, wide, whole, true), "{mib}");
+            // Quality at that size, 1440p whole, and a size or a part nobody knows.
+            assert!(!on(rtx, mib, wide, Some(0.667), true) && !on(rtx, mib, Some((2560, 1440)), whole, true), "{mib}");
+            assert!(!on(rtx, mib, None, whole, true) && !on(rtx, mib, wide, None, true), "{mib}");
+        }
+        for mib in [0, 8_188, 16_303] {
+            assert!(!on(rtx, mib, wide, whole, true), "{mib}");
         }
     }
 
@@ -728,5 +888,28 @@ mod tests {
         assert!(CHOOSE_PROGRAMS.contains(&crate::render::leaner_objects::SWITCH));
         assert!(crate::render::leaner_objects::PARTS.iter().all(|part| CHOOSE_PROGRAMS.contains(part)));
         assert!(NVIDIA_ALONE.contains(&"leaner_objects"));
+    }
+
+    #[test]
+    fn eight_gb_pack_respects_budget_cap_and_skips_card_line() {
+        const MIB: u64 = 1 << 20;
+        let rtx = Some("NVIDIA GeForce RTX 4070");
+        let amd = Some("AMD Radeon RX 7700 XT");
+        // 12 GB card held to 8192 MiB via CARD_BUDGET_MB matches; uncapped 12 GB does not.
+        assert_eq!(effective_card_memory(12_000 * MIB, Some("8192")), 8_192 * MIB);
+        assert_eq!(effective_card_memory(12_000 * MIB, None), 12_000 * MIB);
+        assert!(eight_gb_pack_fits(rtx, effective_card_memory(12_000 * MIB, Some("8192"))));
+        assert!(eight_gb_pack_fits(rtx, 7_891 * MIB));
+        assert!(!eight_gb_pack_fits(rtx, 12_000 * MIB));
+        assert!(!eight_gb_pack_fits(amd, 8_192 * MIB));
+        // Without a word it goes with cards that generate nothing; a word goes before that.
+        assert!(eight_gb_pack_on(None, false) && !eight_gb_pack_on(None, true));
+        assert!(eight_gb_pack_on(Some(true), true) && !eight_gb_pack_on(Some(false), false));
+        // Package disables CARD_LINE by default so zero-loss parts run without mip loss unless requested.
+        assert!(EIGHT_GB_PACK_VARS.contains(&("XIAOHU_NATIVE_CARD_LINE", "0")));
+        assert!(EIGHT_GB_PACK_VARS.contains(&("XIAOHU_NATIVE_KEPT_BY_ROOM", "1")));
+        assert!(EIGHT_GB_PACK_VARS.contains(&("XIAOHU_NATIVE_VRAM_HEADROOM", "1")));
+        // What makes textures coarser is in neither set.
+        assert!(EIGHT_GB_PACK_VARS.iter().map(|v| v.0).chain(FULL_CARD).all(|name| name != "XIAOHU_NATIVE_VRAM_PRESSURE"));
     }
 }

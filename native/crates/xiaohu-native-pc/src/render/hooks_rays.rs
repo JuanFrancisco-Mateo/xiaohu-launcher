@@ -53,6 +53,16 @@ pub(super) mod place {
     pub(crate) const COMES_WITH: usize = 0x29_301D;
     pub(crate) const COMES_WITH_CALL: [u8; 5] = [0xE8, 0xCE, 0x5E, 0x07, 0x00];
     pub(crate) const HAS_GEOMETRY: usize = 0x30_8EF0;
+    /// Where the engine's scene-build loop asks whether a scene has instances to build. When a scene becomes empty, the engine skips rebuilding
+    /// its top-level structures so they keep pointing at freed bottom-level structures; returning 1 for a stale empty scene has the loop build
+    /// an empty top-level structure instead.
+    pub(crate) const SCENE_BUILD: usize = 0x16E_FAA6;
+    pub(crate) const SCENE_BUILD_CALL: [u8; 5] = [0xE8, 0xE5, 0x8A, 0x8E, 0x03];
+    pub(crate) const SCENE_VALID: usize = 0x4FD_8590;
+    pub(crate) const SCENE_COUNT_AT: usize = 0x10C;
+    pub(crate) const SCENE_RECORDS_AT: usize = 0x18;
+    pub(crate) const SCENE_RECORD_STRIDE: usize = 0x70;
+    pub(crate) const SCENE_RECORD_NODE_AT: usize = 0x18;
 }
 
 slots! { O_MEMORY O_MEMORY_BACK O_FILE O_GONE O_STRETCH }
@@ -156,6 +166,45 @@ extern "system" fn of_file(
     // SAFETY: an entry of the engine's, which this thread has just written.
     listening("a file's structure", |s| unsafe { s.of_file(entry) });
     entry
+}
+
+/// Extracts top-level structure addresses from a title scene header (`count` at +0x10c, `records` at +0x18,
+/// each record of stride 0x70 holding the structure address at +0x18).
+///
+/// # Safety
+/// `scene` must point to a readable scene header laid out as above.
+unsafe fn scene_top_addresses(scene: *const u8) -> Option<Vec<u64>> {
+    if scene.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's.
+    let (count, records) = unsafe {
+        (
+            scene.add(place::SCENE_COUNT_AT).cast::<u32>().read_unaligned() as usize,
+            scene.add(place::SCENE_RECORDS_AT).cast::<*const u8>().read_unaligned(),
+        )
+    };
+    if count == 0 || count > 64 || records.is_null() {
+        return None;
+    }
+    // SAFETY: `records` has `count` records of `SCENE_RECORD_STRIDE` bytes.
+    Some((0..count).map(|i| unsafe { records.add(i * place::SCENE_RECORD_STRIDE + place::SCENE_RECORD_NODE_AT).cast::<u64>().read_unaligned() }).collect())
+}
+
+/// The scene-build loop's test (`u8 (scene)`): returns the title's own answer, or `1` when an empty scene
+/// still has a top-level structure holding instances (or never built) so the loop rebuilds it to empty.
+extern "system" fn build_scene(scene: *const u8) -> u8 {
+    let Some(s) = STATE.get() else { return 0 };
+    // SAFETY: the title's own scene test function with its own argument.
+    let answer = unsafe { std::mem::transmute::<usize, extern "system" fn(*const u8) -> u8>(s.base + place::SCENE_VALID)(scene) };
+    if answer != 0 || !s.r.rays.on() || !s.r.rays.hold_freed() {
+        return answer;
+    }
+    // SAFETY: `scene` is a live scene struct of the title's build loop.
+    let Some(nodes) = (unsafe { scene_top_addresses(scene) }) else {
+        return 0;
+    };
+    u8::from(s.r.rays.scene_is_stale(&nodes))
 }
 
 /// Whether a file's structure that is new in the frame comes with its geometry. One that is to wait for a later frame finds that there may be no new ones in
@@ -420,11 +469,35 @@ unsafe fn fewer_new_files(at: usize, small: bool) -> bool {
     true
 }
 
+/// Installs the empty-scene rebuild call-site hook only when `hold_freed` is enabled (which requires ray tracing to be on)
+/// and the target site lies inside a committed page.
+///
+/// # Safety
+/// `base` is the mapped title image (or a test reservation) with no code running at `base + place::SCENE_BUILD`.
+unsafe fn install_scene_build(base: usize, hold_freed: bool) -> Result<bool, String> {
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if !hold_freed {
+        return Ok(false);
+    }
+    let at = base + place::SCENE_BUILD;
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: plain VirtualQuery on `at`.
+    let got = unsafe { VirtualQuery(Some(at as *const _), &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    let end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+    if got == 0 || mbi.State != MEM_COMMIT || at.saturating_add(place::SCENE_BUILD_CALL.len()) > end {
+        return Err(format!("title+{:#x} is not committed", place::SCENE_BUILD));
+    }
+    // SAFETY: verified committed and caller guarantees no code is running there.
+    unsafe { xiaohu_native_loader::call_site(at, &place::SCENE_BUILD_CALL, build_scene as *const () as usize) }.map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 /// What is changed besides whole functions: the import, the one copy, and the one request for memory.
 ///
 /// # Safety
 /// As [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
+    let hold_freed = STATE.get().is_some_and(|s| s.r.rays.hold_freed());
     // SAFETY: the caller's: the image's table of imports, and a call in its code.
     unsafe {
         let was: [u8; 8] = get(base + place::SIZES);
@@ -446,6 +519,11 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
                 Ok(()) => tracing::info!("PC renderer: new structures of files wait for room on a full card (XIAOHU_NATIVE_RAYS_WAIT=1)"),
                 Err(why) => tracing::warn!("PC renderer: new structures of files do not wait for room: {why}"),
             }
+        }
+        match install_scene_build(base, hold_freed) {
+            Ok(true) => tracing::info!("PC renderer: empty ray scenes rebuild to empty when freed structures wait"),
+            Ok(false) => {}
+            Err(why) => tracing::warn!("PC renderer: empty ray scenes stay as the engine builds them: {why}"),
         }
         xiaohu_native_loader::call_site(base + place::BYTES_COPIED, &place::BYTES_COPIED_CALL, bytes_copied as *const () as usize)
             .map_err(|e| format!("the copy of a file's structure: {e}"))
@@ -507,5 +585,47 @@ mod tests {
     fn a_number_of_new_structures_somebody_else_changed_stays() {
         let theirs = [0xC1, 0xE0, 0x07, 0x05, 0x80, 0x00, 0x00, 0x00];
         assert_eq!(new_files(theirs, true), (false, theirs));
+    }
+
+    #[test]
+    fn scene_top_addresses_reads_nodes_at_title_offsets() {
+        let mut records = vec![0u8; 3 * super::place::SCENE_RECORD_STRIDE];
+        let want = [0x1000_0000u64, 0x2000_0000, 0x3000_0000];
+        for (i, &addr) in want.iter().enumerate() {
+            let off = i * super::place::SCENE_RECORD_STRIDE + super::place::SCENE_RECORD_NODE_AT;
+            records[off..off + 8].copy_from_slice(&addr.to_le_bytes());
+        }
+        let mut scene = vec![0u8; super::place::SCENE_COUNT_AT + 4];
+        scene[super::place::SCENE_COUNT_AT..super::place::SCENE_COUNT_AT + 4].copy_from_slice(&3u32.to_le_bytes());
+        scene[super::place::SCENE_RECORDS_AT..super::place::SCENE_RECORDS_AT + 8].copy_from_slice(&(records.as_ptr() as usize).to_le_bytes());
+        // SAFETY: valid test buffers laid out with the exact scene offsets.
+        let got = unsafe { super::scene_top_addresses(scene.as_ptr()) }.expect("addresses");
+        assert_eq!(got, want);
+        // Zero count or null pointer returns None cleanly.
+        scene[super::place::SCENE_COUNT_AT..super::place::SCENE_COUNT_AT + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(unsafe { super::scene_top_addresses(scene.as_ptr()) }, None);
+        assert_eq!(unsafe { super::scene_top_addresses(std::ptr::null()) }, None);
+    }
+
+    #[test]
+    fn scene_build_hook_is_skipped_when_hold_freed_is_off_or_page_uncommitted() {
+        use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const SIZE: usize = 0x200_0000;
+        // SAFETY: private uncommitted reservation big enough to span `place::SCENE_BUILD`.
+        unsafe {
+            let base = VirtualAlloc(None, SIZE, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            // With hold_freed = false (e.g. rays off or NVIDIA default), never touches the uncommitted page.
+            assert_eq!(super::install_scene_build(base, false), Ok(false));
+            // With hold_freed = true on a sparse image whose SCENE_BUILD page is uncommitted, returns Err instead of faulting.
+            let err = super::install_scene_build(base, true).unwrap_err();
+            assert!(err.contains("not committed"), "{err}");
+            // Once committed with the expected call bytes, installs cleanly.
+            let at = base + super::place::SCENE_BUILD;
+            assert!(!VirtualAlloc(Some(at as *const _), 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+            std::ptr::copy_nonoverlapping(super::place::SCENE_BUILD_CALL.as_ptr(), at as *mut u8, super::place::SCENE_BUILD_CALL.len());
+            assert_eq!(super::install_scene_build(base, true), Ok(true));
+            let _ = VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

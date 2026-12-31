@@ -1326,3 +1326,79 @@ fn async_capture_bounds_in_flight_slots() {
     let s3 = AsyncShotSlot::try_take().expect("slot freed");
     drop((s2, s3));
 }
+
+/// With `XIAOHU_NATIVE_UI_CRISP=1` (`screen_*texel_crisp.dxil`), a 4K-to-1080p/1440p downscaled UI plane averages the whole pixel footprint (so thin
+/// 1-texel prompt strokes never drop out), and HDR UI compositing blends in linear light while preserving additive glow hue instead of clipping to white.
+#[test]
+fn ui_crisp_filters_downscaled_prompts_and_keeps_hdr_glow_hue() {
+    assert!(has_crisp(), "shaders/screen_*texel_crisp.dxil must be compiled");
+    if std::env::var_os("XIAOHU_NATIVE_UI_CRISP").is_none() {
+        assert!(!ui_crisp());
+    }
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Textures::new(&gpu.device).unwrap();
+    // 1. Thin 1-texel white horizontal & vertical strokes on a 2x-larger (64x32 -> 32x16, 4K->1080p ratio) MipLevels=1 UI plane.
+    // On an odd texel column (x=17), a single bilinear tap at pixel center (x_dst=8 -> uv=8.5/32 -> texel 17.0, sampling 16.5 & 17.5)
+    // vs pixel x_dst=8 at 1.5x (48x24 -> 32x16) aliases unevenly; at 2x (64x32 -> 32x16), a 1-texel white line at x=16, y=8..24
+    // has center at 16.5 while pixel 8 center sits at 17.0 (boundary between 16 and 17), and a 1-texel line at x=18 (center 18.5)
+    // with 1-tap at 4x (128x64 -> 32x16, ultrawide/HUD-scale 50%) is completely missed by 1-tap and preserved by 4-tap.
+    let under_sdr = texture(&gpu, &textures, 0x9100, [32, 16], 28, |_, _| 0xff00_0000);
+    // 1-texel white vertical stroke at x=32 of a 128x64 UI plane (simulating 4K UI at 50% / HUD scale downscale):
+    // dst pixel 8 covers source texels 32..36; its center is at source x=34.0, so a 1-tap bilinear sample reads texels 33 & 34 (zero!).
+    let over_4x = texture(&gpu, &textures, 0x9200, [128, 64], 28, |x, _| if x == 32 { 0xffff_ffff } else { 0 });
+    let mut pass_stock = Pass::new(&gpu.device).unwrap();
+    pass_stock.wanted = || PLAIN;
+    let mut pass_crisp = Pass::new(&gpu.device).unwrap();
+    pass_crisp.wanted = || PLAIN;
+    pass_crisp.crisp = true;
+    let shot_stock = drawn(&gpu, &mut pass_stock, [32, 16], DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under_sdr, false, Some(&over_4x));
+    let shot_crisp = drawn(&gpu, &mut pass_crisp, [32, 16], DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under_sdr, false, Some(&over_4x));
+    assert_eq!(eight(at(&shot_stock, 8, 8))[0], 0, "1-tap drops thin stroke at outer quarter of pixel");
+    assert!(eight(at(&shot_crisp, 8, 8))[0] > 40, "4-tap crisp preserves thin stroke: {:?}", eight(at(&shot_crisp, 8, 8)));
+
+    // 2. HDR UI compositing (10-bit PQ, paper white = 200 nits):
+    //    (a) 50% translucent white (128, 128, 128, 128) over dark 5-nit HDR scene: linear blend = 0.5*5 + 0.5*200 = 102.5 nits,
+    //        whereas PQ-space blend crushes it to ~32 nits.
+    //    (b) Premultiplied orange additive hold-ring glow (R=200, G=100, B=0, A=20) and pure additive (R=200, G=100, B=0, A=0):
+    //        stock `brought()` divides by alpha (clamping R,G to 1.0 -> washed-out yellow/white, and deleting A=0 completely),
+    //        while `over_hdr()` preserves the orange hue (R > 3*G, B near 0) in both cases.
+    let pq_code = |nits: f64| -> u32 {
+        let p = (nits / 10000.0f64).powf(0.1593017578125);
+        let v = ((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p)).powf(78.84375);
+        let c = (v * 1023.0).round() as u32;
+        c | (c << 10) | (c << 20) | (3 << 30)
+    };
+    let dark_hdr = pq_code(5.0);
+    let under_hdr = texture(&gpu, &textures, 0x9300, [16, 8], 24, |_, _| dark_hdr);
+    let over_hdr = texture(&gpu, &textures, 0x9400, [16, 8], 28, |x, _| match x {
+        0..4 => 0x8080_8080,  // 50% translucent white
+        4..8 => 0x1400_64C8,  // premult orange glow with low alpha (R=200, G=100, B=0, A=20)
+        8..12 => 0x0000_64C8, // pure additive orange glow (R=200, G=100, B=0, A=0)
+        _ => 0,
+    });
+    let hdr_stock = drawn(&gpu, &mut pass_stock, [16, 8], DXGI_FORMAT_R10G10B10A2_UNORM, 200.0, &under_hdr, true, Some(&over_hdr));
+    let hdr_crisp = drawn(&gpu, &mut pass_crisp, [16, 8], DXGI_FORMAT_R10G10B10A2_UNORM, 200.0, &under_hdr, true, Some(&over_hdr));
+    let nits_at = |shot: &Shot, x: u32| -> [f64; 3] {
+        let [r, g, b] = ten(at(shot, x, 4)).map(|v| f64::from(v) / 1023.0);
+        [r, g, b].map(|c| {
+            let p = c.powf(1.0 / 78.84375);
+            10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
+        })
+    };
+    let mid_stock = nits_at(&hdr_stock, 2)[1];
+    let mid_crisp = nits_at(&hdr_crisp, 2)[1];
+    // Linear target ~102.5 nits; stock PQ-space blend drops to ~32 nits.
+    assert!(mid_stock < 45.0, "stock PQ-space blend crushes mid-alpha: {mid_stock}");
+    assert!((mid_crisp - 102.5).abs() < 6.0, "crisp blends in linear nits: {mid_crisp}");
+    // Premultiplied orange glow (A=20): stock clips R & G to 1.0 (equal R and G in BT.709 -> yellow-white washout); crisp keeps R >> G.
+    let glow_stock = nits_at(&hdr_stock, 6);
+    let glow_crisp = nits_at(&hdr_crisp, 6);
+    assert!(glow_crisp[0] > glow_crisp[1] * 2.0, "crisp preserves orange glow hue: {glow_crisp:?} (stock={glow_stock:?})");
+    // Pure additive orange glow (A=0): stock deletes it completely (stays 5 nits); crisp adds the orange glow cleanly.
+    let add_stock = nits_at(&hdr_stock, 10);
+    let add_crisp = nits_at(&hdr_crisp, 10);
+    assert!((add_stock[0] - 5.0).abs() < 1.0, "stock deletes A=0 additive glow: {add_stock:?}");
+    assert!(add_crisp[0] > 80.0 && add_crisp[0] > add_crisp[1] * 2.0, "crisp preserves A=0 additive glow: {add_crisp:?}");
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}

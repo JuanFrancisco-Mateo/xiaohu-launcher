@@ -684,3 +684,20 @@ fn what_amds_driver_compiled_is_asked_for_once_more_by_another_process() {
     assert_eq!(ONCE_MORE >> 30, 2);
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+#[test]
+fn stops_when_driver_refuses_all_with_room_and_switch_is_off_by_default() {
+    use std::os::windows::process::ExitStatusExt;
+    if std::env::var_os(STOP_REFUSED_SWITCH).is_none() {
+        assert!(!stop_refused_on());
+    }
+    assert!(refused_for_memory("the card refuses it: E_OUTOFMEMORY (0x8007000E)"));
+    assert!(!refused_for_memory("the card refuses it: E_INVALIDARG (0x80070057)"));
+    assert!(!refuses_all(REFUSED_ALL - 1, false, || true));
+    assert!(refuses_all(REFUSED_ALL, false, || true));
+    assert!(!refuses_all(REFUSED_ALL, true, || true));
+    assert!(!refuses_all(REFUSED_ALL, false, || false));
+    // REFUSES (0x8007000E) must never be counted as a crash to retry, even on AMD.
+    assert!(!crashed(ExitStatus::from_raw(REFUSES), false));
+    assert!(!crashed(ExitStatus::from_raw(REFUSES), true));
+}

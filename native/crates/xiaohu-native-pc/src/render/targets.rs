@@ -154,6 +154,7 @@ impl Targets {
         // SAFETY: as above.
         let shows = unsafe { read(handle, depth) }.ok_or("a target view of nothing")?;
         let mut tex = textures.of(shows.object, &shows.shape).ok_or("a target without a texture")?;
+        tex.mark_written();
         let known = &mut self.known[usize::from(depth)];
         if known.get(&handle).is_none_or(|t| t.shows != shows || t.of != tex.id) {
             let heap = if depth { &mut self.depth } else { &mut self.colour };

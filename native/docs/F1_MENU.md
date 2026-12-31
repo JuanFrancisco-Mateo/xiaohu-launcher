@@ -45,7 +45,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | --- | --- | --- |
 | Presets | menu `picture_preset` | nat-menu; "Like a PS5 Pro" also raises `global_illumination_quality` and `reflection_quality` to high where it turns rays on, and `bvh_quality` to ultra on the cards that draw the most (`picture.rs`); another preset takes these back |
 | 60 fps | menu `fps60` | next start (`base/begin.rs`; by the card and the picture, on every RTX and as a beta on a Radeon RX 6000, 7000 and 9000: `base/sixty.rs`; `XIAOHU_NATIVE_FPS60_CLEVER=0`: not) |
-| Simpler far things | menu `optimised` | next start |
+| Simpler far things | menu `optimised` | next start; "Small things sooner" where nobody chose |
 | Our own lead (Reflex) | menu `reflex_own_lead` | next start |
 | Light beside drawing (second queue) | menu `second_queue` | next start; a beta, on by itself with an RTX 40 of 10 GB or more, more than twelve fast processors, rays, no generated pictures and no mods, else off: `XIAOHU_NATIVE_SECOND_QUEUE`, and beside it `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON`; after a run with it that was cut short it goes off until it is turned on again |
 
@@ -180,7 +180,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Dark screen edges | menu `screen_gradient` | works (native key `dark_edges`) |
 | Screen overlay | menu `screen_overlay` | works |
 | Lens flare | menu `lens_flare` | works |
-| Depth of field | menu `depth_of_field` | works |
+| Depth of field | menu `depth_of_field` | works (Off, Cutscenes only, On; takes effect at once) |
 | Heat haze | menu `heat_haze` | works |
 | Fog and smoke filter | menu `fog_filter` | works (`rows::set`, at once): `XIAOHU_NATIVE_FOG_FILTER`, `render/smooth/fog.rs` |
 | Weather | menu `weather` | works |
@@ -236,6 +236,12 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Water tessellation | `water_tessellation_quality` | works |
 
 ## Shadows
+
+### Sun shadows
+
+| Row | Setting key | Native program |
+| --- | --- | --- |
+| Crisp shadows | menu `crisp_shadows` | next start (`XIAOHU_NATIVE_CRISP_SHADOWS`, `engine/crisp_shadows.rs`, `settings/mod.rs`); off by default, visible outside Expert too. Coordinates High sun shadow map size by free card memory (4096 on 16 GB+, 3072 on 10–12 GB, capped at 2048 under 10 GB / UMA / 8 GB mode / tight VRAM / `rt_directional_shadows` > Low, title's own on <= 6 GB), cascade reach lambda, full-res every-pixel CSM, no cascade-0 bubble, `shadow_soft_shadows = low` unless chosen by hand, near edge sharpness, and 4th cascade with rays off |
 
 ### Ray-traced shadows
 
@@ -647,8 +653,8 @@ Needs `xiaohu-native-coop`, `xiaohu-native-mp` in the native program. Settings: 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Profile: the profiles, add a profile, switch | profiles in the data folder | works; a restart with the other profile |
-| Settings: import, export | `share.rs` | nat-menu |
-| Settings: import and export controls | `share.rs` | nat-menu |
+| Settings: import, export | `share.rs` | works (exports stamped with local `YYYY-MM-DD-HHMMSS`) |
+| Settings: import and export controls | `share.rs` | works (exports stamped with local `YYYY-MM-DD-HHMMSS`) |
 | Settings: auto-detect run again, with its list and UNDO | `rig` | nat-menu (needs the card and processor facts of `rig`) |
 | Settings: reset all to play defaults | all rows | works: every row goes back to what it is by itself (DLSS or FSR at Quality, sharpening 0.2 by RCAS, rays by the card); the frame rate cap and `nvapi_cvv` stay |
 | Save data: import a save (list), export the save | data folder | works (`src/player/`) |

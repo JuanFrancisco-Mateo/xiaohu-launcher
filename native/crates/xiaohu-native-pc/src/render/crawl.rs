@@ -155,6 +155,27 @@ pub(super) fn took(ms: f64) {
     }
 }
 
+/// Records the copy-staging note when [`super::astray`] detects stray WDDM demotion of GPU upload heaps.
+pub(super) fn record_stray_copies(away: u64, free: u64) {
+    if NEVER.load(Relaxed) || std::env::var_os("XIAOHU_NATIVE_PC_RENDER_GPU_UPLOAD").is_some() {
+        return;
+    }
+    let Some(file) = FILE.get() else { return };
+    let pc = PC.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if pc.is_empty() || read(&pc).is_some() {
+        return;
+    }
+    let (away_mib, free_mib) = (away >> 20, free >> 20);
+    if let Err(e) = std::fs::write(file, format!("{}: {pc}\n", Note::Copies.word())) {
+        tracing::warn!("PC renderer: Windows keeps {away_mib} MiB outside the card with {free_mib} MiB free, and could not save workaround ({e})");
+        return;
+    }
+    tracing::warn!(
+        "PC renderer: Windows keeps {away_mib} MiB of the card's memory outside it with {free_mib} MiB free and frames crawl: the next start copies buffers to the card (XIAOHU_NATIVE_PC_RENDER_GPU_UPLOAD=1 keeps upload heaps)"
+    );
+    crate::panels::lasting_notice("Graphics memory", "Windows moved the game's memory off the graphics card. Restart the game: it then works around this.");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
