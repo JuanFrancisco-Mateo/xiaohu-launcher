@@ -92,6 +92,24 @@ It is untested by us, as we have no such card. If it fails, it turns itself off 
 
 On game build 1.0.2.1, the Picture page and settings.ini offer `vignette`, `screen_gradient`, `film_grain`, and `lens_flares`. Each defaults to on (in older settings.ini files without `screen_gradient`, Screen gradient follows `vignette` until set explicitly). Set an effect to off to remove it. Film grain and lens flares are experimental. The existing `motion_blur` setting uses the title’s own value by default.
 
+### How do I get a sharper picture?
+
+Measured on game build 1.0.2.1, Xiaohu Native 4.2.1, RTX 4070 12 GB (driver 621.47) at 2560x1440, one viewpoint in the city, one run per setting, on preset 1 (Series X), 3 (Series S, 1920x1080) and 16 (16 GB RAM). The picture is taken while the scene holds the player still with the camera behind them, and the frame rate is the engine's own 5-second lines over the 34 s before that.
+
+| setting | fine detail (1 / 3 / 16) | fps (1 / 3 / 16) |
+|---|---|---|
+| default | 69 / 77 / 77 | 42.9 / 43.9 / 44.1 |
+| `mip_bias = -0.5` only | 66 / 72 / 68 | 40.0 / 46.8 / 44.5 |
+| `mip_bias = -1` only | 69 / 75 / 76 | 40.1 / 45.8 / 46.3 |
+| `depth_of_field`, `heat_haze`, `lens_flare`, `vignette`, `aim_vignette`, `dark_edges`, `screen_overlay` = off | 95 / 106 / 99 | 38.5 / 43.8 / 44.8 |
+| the same, plus `mip_bias = -0.5` and `upscaler_sharpening = 0.5` | 99 / 111 / 111 | 39.8 / 45.0 / 46.8 |
+
+Detail is the mean deviation of the Laplacian over a fixed strip of buildings in the picture (higher = more fine detail). Traffic differs from run to run and the frame rate moves by some two frames either way, so read the table as a guide, not as a measurement.
+
+Most of it is the group of switches, all rows of the Picture page and keys of `settings.ini`: with depth of field, heat haze, lens flare, the vignette (and the aim vignette), the dark edges and the screen overlay off, the picture reads clearly sharper at the same render size (about a third more detail here) and we saw no frame-rate cost. Adding `mip_bias = -0.5` with sharpening at 0.5 (instead of 0.3) brings a little more. `mip_bias` on its own made no visible difference at either -0.5 or -1. The seven switches were tried together, so how much each one of them adds is not known. The sharpener in these runs was NIS (`upscaler_sharpener = nis`); RCAS is the default.
+
+`mip_bias` below 0 samples finer texture levels and can shimmer in motion: try -0.5 before going lower.
+
 ### Why do textures stay low-detail/blurry for a while after loading?
 The title's streamer upgrades only a limited number of texture detail levels per frame; the title's own default is **5**. The setting is **F10 → Picture → Texture upgrades a frame** (`texture_upgrades_a_frame` in `settings.ini`).
 
