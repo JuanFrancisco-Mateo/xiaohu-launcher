@@ -209,9 +209,14 @@ const TWELVE: &[&str] = &[
     "XIAOHU_NATIVE_VRAM_RESERVE",
 ];
 
+/// Whether a switch's value says anything at all: one with nothing in it (`NAME=`) is no word of its own, so the default holds.
+fn spoke(said: Option<&std::ffi::OsStr>) -> bool {
+    said.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+}
+
 /// Whether the part with this switch is on: as its own switch says; without a word of its own, where a set it belongs to is on.
 pub(super) fn in_set(switch: &str) -> bool {
-    decided(std::env::var_os(switch).is_some().then(|| xiaohu_native_core::switch::on(switch)), || all().contains(&switch) || FOUR.contains(&switch) && set())
+    decided(own_word(switch), || all().contains(&switch) || FOUR.contains(&switch) && set())
 }
 
 const MODE: &str = "XIAOHU_NATIVE_EIGHT_GB_MODE";
@@ -231,9 +236,9 @@ pub(super) fn mode() -> bool {
     on
 }
 
-/// What the switch itself says, if it says anything.
-fn own_word(switch: &str) -> Option<bool> {
-    std::env::var_os(switch).is_some_and(|v| !v.is_empty()).then(|| xiaohu_native_core::switch::on(switch))
+/// What the switch itself says, if it says anything ([`spoke`]).
+pub(super) fn own_word(switch: &str) -> Option<bool> {
+    spoke(std::env::var_os(switch).as_deref()).then(|| xiaohu_native_core::switch::on(switch))
 }
 
 fn asked(own: Option<bool>, switch: &str, mode: bool) -> bool {
@@ -380,6 +385,15 @@ mod tests {
         if [MODE, "XIAOHU_NATIVE_TEXTURE_HEAT"].iter().all(|name| std::env::var_os(name).is_none()) {
             assert!(!mode() && !by_mode("XIAOHU_NATIVE_TEXTURE_HEAT"), "nobody asked for it");
         }
+    }
+
+    /// `XIAOHU_NATIVE_RAY_NORMALS=` with nothing after it speaks no word of its own: the default holds, and an NVIDIA card keeps the normals.
+    #[test]
+    fn a_value_with_nothing_in_it_is_no_word_of_its_own() {
+        let says = |said: Option<&str>| spoke(said.map(std::ffi::OsStr::new));
+        assert!(!says(None) && !says(Some("")) && !says(Some("  ")));
+        assert!(says(Some("0")) && says(Some(" 1 ")) && says(Some("on")));
+        assert!(crate::render::rays::normals_wanted(None, false, true), "an NVIDIA card keeps them by itself");
     }
 
     #[test]

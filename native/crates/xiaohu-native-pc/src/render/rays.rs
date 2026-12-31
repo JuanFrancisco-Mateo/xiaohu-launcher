@@ -161,14 +161,14 @@ thread_local! {
 pub(super) fn wants_normals() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let own = std::env::var_os(NORMALS).is_some().then(|| xiaohu_native_core::switch::on(NORMALS));
+        let own = super::limit::own_word(NORMALS);
         normals_wanted(own, super::limit::in_set(NORMALS), super::card::is_nvidias())
     })
 }
 
 /// Whether the normals are kept: its own word goes first (`=0` leaves them out); without one, where the set for small cards asks for them
-/// ([`super::limit::in_set`]) or on an NVIDIA card.
-fn normals_wanted(own: Option<bool>, in_set: bool, nvidia: bool) -> bool {
+/// ([`super::limit::in_set`]) or on an NVIDIA card. (Its word with nothing after it, `=`, is no word of its own: see [`super::limit::in_set`].)
+pub(super) fn normals_wanted(own: Option<bool>, in_set: bool, nvidia: bool) -> bool {
     own.unwrap_or(in_set || nvidia)
 }
 
