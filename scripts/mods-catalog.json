@@ -28,27 +28,44 @@
     },
     {
       "id": "kziox-real",
-      "name": "KZIOX Real",
+      "name": "KZIOX Real (part 1 of 3)",
       "author": "Kziox",
       "summary": "Full-day realistic lighting overhaul with new ground textures, ten looks, and a bodycam view.",
-      "description": "KZIOX Real by Kziox reworks GTA VI lighting across the whole day, replaces road, grass, and sand textures, offers ten visual looks, and adds a chest-mounted bodycam view plus an optional AI picture filter. It runs through VISE 1.2.2 or newer and is added in-game through F1 > Mods > Add mod. Keep HDR off for its AI filter and leave frame generation off with the AI filter enabled to avoid startup crashes. Hosted on LibertyCity (808 MB).",
+      "description": "KZIOX Real 3.4 by Kziox reworks GTA VI lighting across the whole day, replaces road, grass, leather and car paint textures, offers many visual looks, and adds a chest-mounted bodycam view plus an optional AI picture filter. Install all three parts and VISE, then turn on Load mods and Load VISE. Keep HDR off for its AI filter and leave frame generation off with the AI filter enabled to avoid startup crashes. The author's official page has the full download.",
       "category": "graphics",
-      "homepage": "https://libertycity.net/files/gta-6/252065-kziox-real-3-3-2.html",
-      "licence": "none stated",
+      "homepage": "https://libertycity.net/files/gta-6/252065-kziox-real-3-4.html",
+      "licence": "shared with the author's permission",
       "source": {
-        "type": "link",
-        "url": "https://libertycity.net/files/gta-6/252065-kziox-real-3-3-2.html"
+        "type": "github",
+        "repo": "larpxiaohu/xiaohu-launcher",
+        "asset": "^kziox\\-real\\-3\\.4\\-part1\\.zip$",
+        "tag": "kziox-real-3.4",
+        "sha256": "c1554483b4c7dc268eb648cacf6b7a5c63e937ed6f02ce257738b6f76827014a",
+        "size": 292225331
       },
       "needs": [
         "vise"
       ],
-      "install": [],
+      "install": [
+        {
+          "from": "scripts/**",
+          "to": "vise/scripts"
+        },
+        {
+          "from": "plugins/**",
+          "to": "vise/plugins"
+        },
+        {
+          "from": "mods/textures/**",
+          "to": "mods/textures"
+        }
+      ],
       "ini": [],
       "popularity": 200,
       "works": "tested",
       "why": "runs on Native with VISE",
       "native": "tested",
-      "notes": "Requires VISE 1.2.2+. Keep HDR off and frame generation off when using its AI filter. Official download is on LibertyCity (808 MB).",
+      "notes": "Needs VISE 1.2.2+ and all three parts. Keep HDR off and frame generation off when using its AI filter. The two optional helper files of the full download are on the author's page.",
       "pinned": true,
       "approved": true
     },
@@ -122,6 +139,74 @@
       "pinned": true
     },
     {
+      "id": "kziox-real-part-2",
+      "name": "KZIOX Real (part 2 of 3)",
+      "author": "Kziox",
+      "summary": "Second part of KZIOX Real with more of its textures. Install all three parts.",
+      "description": "KZIOX Real 3.4 by Kziox comes in three parts so that each one installs with one click. This is the second part with ground, clothes and car paint textures. It needs part 1, part 3 and VISE to look as the author made it.",
+      "category": "graphics",
+      "homepage": "https://libertycity.net/files/gta-6/252065-kziox-real-3-4.html",
+      "licence": "shared with the author's permission",
+      "source": {
+        "type": "github",
+        "repo": "larpxiaohu/xiaohu-launcher",
+        "asset": "^kziox\\-real\\-3\\.4\\-part2\\.zip$",
+        "tag": "kziox-real-3.4",
+        "sha256": "22fa3f0311a9d45b41d029cf531a888d68c41fd890b260c56f8e6914e1f94169",
+        "size": 291927758
+      },
+      "needs": [
+        "vise"
+      ],
+      "install": [
+        {
+          "from": "mods/textures/**",
+          "to": "mods/textures"
+        }
+      ],
+      "ini": [],
+      "popularity": 200,
+      "works": "should work",
+      "why": "textures of KZIOX Real",
+      "native": "untested",
+      "notes": "Needs VISE 1.2.2+ and all three parts. Keep HDR off and frame generation off when using its AI filter. The two optional helper files of the full download are on the author's page.",
+      "pinned": true
+    },
+    {
+      "id": "kziox-real-part-3",
+      "name": "KZIOX Real (part 3 of 3)",
+      "author": "Kziox",
+      "summary": "Third part of KZIOX Real with the rest of its textures. Install all three parts.",
+      "description": "KZIOX Real 3.4 by Kziox comes in three parts so that each one installs with one click. This is the third part with the rest of the textures. It needs part 1, part 2 and VISE to look as the author made it.",
+      "category": "graphics",
+      "homepage": "https://libertycity.net/files/gta-6/252065-kziox-real-3-4.html",
+      "licence": "shared with the author's permission",
+      "source": {
+        "type": "github",
+        "repo": "larpxiaohu/xiaohu-launcher",
+        "asset": "^kziox\\-real\\-3\\.4\\-part3\\.zip$",
+        "tag": "kziox-real-3.4",
+        "sha256": "f895d6226bdc54f32226c98321f6693b438e9c14c450b90dafd735854e9496c6",
+        "size": 286151269
+      },
+      "needs": [
+        "vise"
+      ],
+      "install": [
+        {
+          "from": "mods/textures/**",
+          "to": "mods/textures"
+        }
+      ],
+      "ini": [],
+      "popularity": 200,
+      "works": "should work",
+      "why": "textures of KZIOX Real",
+      "native": "untested",
+      "notes": "Needs VISE 1.2.2+ and all three parts. Keep HDR off and frame generation off when using its AI filter. The two optional helper files of the full download are on the author's page.",
+      "pinned": true
+    },
+    {
       "id": "kerosene",
       "name": "Kerosene",
       "author": "ACDevkit",
@@ -140,8 +225,8 @@
       "install": [],
       "ini": [],
       "popularity": 1886,
-      "works": "unsure",
-      "why": "ViceHook trainer with DXGI/D3D12 overlay",
+      "works": "should work",
+      "why": "ViceHook plugin that knows a game program of its own",
       "native": "untested",
       "notes": "Release provides separate archives for other ports bundling ViceHook.dll and batch installers; VISE 1.2.5 also ships an optional kerosene.zip. D3D12 overlay hook is untested on Native."
     },
@@ -219,6 +304,37 @@
       "image": "https://raw.githubusercontent.com/robin00795/gta6-real-car-logos/main/docs/images/jaguar-xe-sv-rear.jpg"
     },
     {
+      "id": "worldsmith-trainer",
+      "name": "WorldSmith Trainer",
+      "author": "worldsmithh",
+      "summary": "Single-player trainer with character swap, 327 vehicles, weapons, bodyguards, weather, teleports and first person.",
+      "description": "WorldSmith Trainer is an open-source trainer menu for story mode in one file. Press F8 in the game to open it. It can swap and shape your character, spawn vehicles and people, give weapons and money, set the wanted level and the weather, and move you around the map. It installs as one file into the mods folder and needs the Load mods switch. Back up your saves first, because a trainer can change your story progress.",
+      "category": "menus",
+      "homepage": "https://git.gtahub.st/WorldSmith/WorldSmithTrainerVI",
+      "licence": "GPL-3.0-or-later",
+      "source": {
+        "type": "github",
+        "repo": "trustxix/gta6-mod-worldsmith",
+        "asset": "^worldsmith\\.dll$",
+        "tag": "v2026.12.30",
+        "sha256": "7f0f7605d3a1adaa0d3816199e807f1732c7dbce55b5108fa4b968fea09dae5c",
+        "size": 13093376
+      },
+      "needs": [],
+      "install": [
+        {
+          "from": "worldsmith.dll",
+          "to": "mods"
+        }
+      ],
+      "ini": [],
+      "popularity": 511,
+      "works": "should work",
+      "why": "plain mod file with its own way for a game program like ours",
+      "native": "untested",
+      "notes": "The download comes from a copy on GitHub and is the same file as the creator's own release, by its checksum. We read its source but have not tried it in the game. F8 is also our key for centering vehicles, so give one of them another key."
+    },
+    {
       "id": "vicehook",
       "name": "ViceHook",
       "author": "0x000NULL",
@@ -235,8 +351,8 @@
       "install": [],
       "ini": [],
       "popularity": 511,
-      "works": "unsure",
-      "why": "D3D12 overlay hook; VISE bundles ViceHook.dll",
+      "works": "should work",
+      "why": "finds the game by its own name, not by the port",
       "native": "untested",
       "notes": "VISE 1.2.5 already includes ViceHook.dll in its bundle. Standalone ViceHook hooks DXGI/D3D12 Present and includes installer scripts.",
       "image": "https://raw.githubusercontent.com/0x000NULL/vicehook/main/assets/social-preview.png"
@@ -705,8 +821,8 @@
       ],
       "ini": [],
       "popularity": 134,
-      "works": "unsure",
-      "why": "plain DLL hooking DXGI/D3D12 Present",
+      "works": "should work",
+      "why": "plain mod file that accepts a larger game program",
       "native": "untested",
       "notes": "drivehud.dll draws its HUD by hooking DXGI/D3D12 Present; test with HDR and frame generation off first if the overlay does not appear.",
       "image": "https://raw.githubusercontent.com/evaildev/DriveHUD/main/images/banner-speedometer.jpg"
@@ -966,10 +1082,10 @@
       "install": [],
       "ini": [],
       "popularity": 91,
-      "works": "unsure",
-      "why": "plain DLL hooking DXGI/D3D12",
+      "works": "should work",
+      "why": "separate program, nothing is loaded into the game",
       "native": "untested",
-      "notes": "",
+      "notes": "It does not know our game window by itself: choose it under Tray, Overlay position. Borderless or windowed only.",
       "image": "https://raw.githubusercontent.com/jimokulou2-ops/gamesub-overlay/main/docs/images/podcast.webp"
     },
     {
@@ -6931,28 +7047,6 @@
       "popularity": 8,
       "works": "should work",
       "why": "VISE Luau script",
-      "native": "untested",
-      "notes": ""
-    },
-    {
-      "id": "worldsmith-prone-firing",
-      "name": "worldsmith-prone-firing",
-      "author": "Zyder99",
-      "summary": "WorldSmith, public edition: prone and firing while prone, for game build 1.0.2.1.",
-      "description": "worldsmith-prone-firing: worldSmith, public edition: prone and firing while prone, for game build 1.0.2.1. See the creator's readme for exact in-game controls and settings. No one-click zip is available, so review and download the files directly from the creator's page. Watch out: compatibility with Xiaohu Native has not been confirmed.",
-      "category": "menus",
-      "homepage": "https://github.com/Zyder99/worldsmith-prone-firing",
-      "licence": "GPL-3.0",
-      "source": {
-        "type": "link",
-        "url": "https://github.com/Zyder99/worldsmith-prone-firing"
-      },
-      "needs": [],
-      "install": [],
-      "ini": [],
-      "popularity": 8,
-      "works": "unsure",
-      "why": "not yet unpacked or unclear hooks",
       "native": "untested",
       "notes": ""
     },
