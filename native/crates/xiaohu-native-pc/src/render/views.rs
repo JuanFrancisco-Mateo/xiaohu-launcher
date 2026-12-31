@@ -121,22 +121,23 @@ fn says_lamp_rays() -> bool {
     })
 }
 
-/// Whether views of structures for rays in the heap show them, with the mark: `XIAOHU_NATIVE_LAMP_STRUCTURES=1` (off by itself). Without it the lamps that
-/// "Ray-traced local shadows" above Low gives structures of their own shine through walls, and what is built for them is built for nothing.
+/// Whether views of structures for rays in the heap show them, with the mark. `settings::load` sets it at start: on when "Ray-traced local shadows"
+/// (`rt_local_shadows`) is above `low`, where the engine builds a structure for rays for each of up to 32 lamps in every frame and its programs take
+/// them from the heap by a number; `XIAOHU_NATIVE_LAMP_STRUCTURES=0` keeps it off. Off, such a lamp shines through walls and what is built for it is
+/// built for nothing.
+static SHOWS_LAMP_STRUCTURES: AtomicBool = AtomicBool::new(false);
+
+/// Whether they are shown ([`shows_lamp_structures`]); told once, by `settings` when the player's settings are read.
+pub(crate) fn set_lamp_structures(on: bool) {
+    SHOWS_LAMP_STRUCTURES.store(on, Release);
+}
+
 pub(crate) fn shows_lamp_structures() -> bool {
-    static SHOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(test)]
     if TEST_LAMPS.get() {
         return true;
     }
-    *SHOWS.get_or_init(|| {
-        const SWITCH: &str = "XIAOHU_NATIVE_LAMP_STRUCTURES";
-        let on = xiaohu_native_core::switch::on(SWITCH);
-        if on {
-            tracing::info!("PC renderer: the lamps' own structures for rays are shown to the programs that trace their shadows ({SWITCH}=1)");
-        }
-        on
-    })
+    SHOWS_LAMP_STRUCTURES.load(Acquire)
 }
 
 #[cfg(test)]

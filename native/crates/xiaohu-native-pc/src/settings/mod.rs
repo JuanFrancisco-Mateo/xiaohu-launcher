@@ -303,7 +303,9 @@ fn less_of_what_is_drawn_over(opts: &mut [Opt]) {
     tracing::info!("settings: without rays the light of the engine's probes is written over by ours: {PROBES} is low, as nobody chose it ({LESS_PROBES}=0: not)");
 }
 
-/// `XIAOHU_NATIVE_LAMPS_NOT_BY_CLASSIC=0` reverts to inheriting Classic's raised `rt_local_shadows` (ON by default: Native cannot show per-lamp ray structures yet).
+/// `XIAOHU_NATIVE_LAMP_STRUCTURES=0` keeps the lamps' own structures for rays off (`render/views.rs`). With them off, what was chosen in Classic alone
+/// falls to `low` here unless `XIAOHU_NATIVE_LAMPS_NOT_BY_CLASSIC=0` keeps it.
+const LAMP_STRUCTURES: &str = "XIAOHU_NATIVE_LAMP_STRUCTURES";
 const LAMPS_NOT_BY_CLASSIC: &str = "XIAOHU_NATIVE_LAMPS_NOT_BY_CLASSIC";
 const LAMPS: &str = "rt_local_shadows";
 
@@ -311,10 +313,27 @@ fn lamps_not_by_classic_of(raw: Option<&str>) -> bool {
     !matches!(raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
+/// Whether `XIAOHU_NATIVE_LAMP_STRUCTURES` says that the lamps' own structures for rays are not shown (`0`, `off`, `false`, `no`; on by itself).
+fn lamp_structures_off(raw: Option<&str>) -> bool {
+    !lamps_not_by_classic_of(raw)
+}
+
+/// Whether the views of the heap show the lamps' own structures for rays to the programs ([`crate::render::views::set_lamp_structures`]): `rt_local_shadows`
+/// above `low` in the settings that count, and [`LAMP_STRUCTURES`] not off. Without rays the engine builds no structure of theirs.
+fn lamps_shown(opts: &[Opt], off: bool) -> bool {
+    if off || opts.iter().find(|o| o.def.key == RAYS).and_then(Opt::value) == Some(0.0) {
+        return false;
+    }
+    let Some(o) = opts.iter().find(|o| o.def.key == LAMPS) else { return false };
+    let Some(low) = choice(o.def, "low").flatten().map(|i| o.def.choices[i].value) else { return false };
+    o.value().is_some_and(|v| v > low)
+}
+
 /// Above `low` the engine builds a structure for rays for each of up to 32 lamps in every frame, and its programs take them out of the heap of views by
-/// their numbers. No view of a structure is written there without `XIAOHU_NATIVE_LAMP_STRUCTURES=1` (`render/views.rs` shows nothing in its place), so
-/// those rays hit nothing: the player pays for them, and such a lamp shines through walls. Classic shows them. With `not_by_classic` (default ON) what was chosen there alone is `low` here, where lamps have
-/// drawn shadows; what is chosen in Native's own settings stays. Whether it is lower now.
+/// their numbers. The views show them to the programs then ([`lamps_shown`], `render/views.rs`), so those lamps cast their shadows by rays. Where
+/// `XIAOHU_NATIVE_LAMP_STRUCTURES=0` keeps that off, those rays hit nothing: the player pays for them, and such a lamp shines through walls. Then, with
+/// `not_by_classic` (default ON), what was chosen in Classic alone is `low` here, where lamps have drawn shadows; what is chosen in Native's own settings
+/// stays. Whether it is lower now.
 fn lamps_nobody_shows(opts: &mut [Opt], not_by_classic: bool) -> bool {
     if opts.iter().find(|o| o.def.key == RAYS).and_then(Opt::value) == Some(0.0) {
         return false;
@@ -468,9 +487,15 @@ pub fn load(path: PathBuf) {
     if xiaohu_native_core::switch::on(LESS_PROBES) {
         less_of_what_is_drawn_over(&mut opts);
     }
-    if !crate::render::views::shows_lamp_structures() {
+    let lamps_off = lamp_structures_off(std::env::var(LAMP_STRUCTURES).ok().as_deref());
+    if lamps_off {
         lamps_nobody_shows(&mut opts, lamps_not_by_classic_of(std::env::var(LAMPS_NOT_BY_CLASSIC).ok().as_deref()));
     }
+    let lamps = lamps_shown(&opts, lamps_off);
+    if lamps {
+        tracing::info!("settings: the lamps' own structures for rays are shown to the programs that trace their shadows ({LAMP_STRUCTURES}=0: not)");
+    }
+    crate::render::views::set_lamp_structures(lamps);
     crate::render::crawl::beside(&path);
     // (Under Wine the record has nothing in it, and each draw takes four times as long.)
     if watched_start(&path) && !crate::panels::on_wine() {
@@ -2368,6 +2393,29 @@ mod tests {
         opt(&mut all, "rt_directional_shadows").classic = high;
         lamps_nobody_shows(&mut all, true);
         assert_eq!(opt(&mut all, "rt_directional_shadows").value(), high);
+    }
+
+    #[test]
+    fn lamps_above_low_are_shown_to_the_programs_unless_the_switch_keeps_them_off() {
+        let of = |file: &str, classic: Option<f64>, off: bool| {
+            let mut all = opts(file);
+            (opt(&mut all, RAYS).classic, opt(&mut all, RAYS).by_mode) = (None, false);
+            (opt(&mut all, LAMPS).classic, opt(&mut all, LAMPS).by_mode) = (classic, false);
+            lamps_shown(&all, off)
+        };
+        let high = Some(2.0);
+        assert!(lamp_structures_off(Some("0")) && lamp_structures_off(Some(" off ")) && lamp_structures_off(Some("FALSE")) && lamp_structures_off(Some("no")));
+        assert!(!lamp_structures_off(None) && !lamp_structures_off(Some("")) && !lamp_structures_off(Some("1")));
+        assert!(of("", high, false), "what Classic raised counts here now");
+        assert!(!of("", high, true), "the switch keeps them off: as before");
+        assert_eq!([None, Some(0.0)].map(|classic| of("", classic, false)), [false, false], "nothing raised, nothing to show");
+        assert!(of("rt_local_shadows = medium\n", None, false) && of("rt_local_shadows = medium\n", Some(0.0), false));
+        assert!(!of("rt_local_shadows = low\n", high, false), "chosen low here");
+        assert!(!of("ray_tracing = off\n", high, false), "no rays, nothing built");
+        // The sun's are another option.
+        let mut all = opts("");
+        opt(&mut all, "rt_directional_shadows").classic = high;
+        assert!(!lamps_shown(&all, false));
     }
 
     #[test]
