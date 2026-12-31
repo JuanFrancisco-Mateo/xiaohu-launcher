@@ -308,6 +308,10 @@ impl Programs {
         let room = limit.saturating_sub(before.len()).min(super::usual::room(ram));
         let mut all = super::usual::wanted(before);
         let listed = all.len();
+        // (No room at all: not one of them comes in, and looking each one up made 2,856 recipes for nothing, 136 ms of a start (31-12).)
+        if room == 0 {
+            return [0, 0, listed];
+        }
         // (One that is not on disk would be compiled beside the game. That is for the step before play.)
         all.retain(|(of, quad)| self.pipelines.missing(of, *quad).is_ok_and(|(what, _)| what == super::pipelines::Missing::Nothing));
         let there = all.len();
@@ -723,6 +727,31 @@ mod tests {
         // Without MIRRORS_AHEAD, all 4,096 slots go to ahead/usual.
         assert_eq!(ahead_limit(small, true, false, false, || false, || false), 4_096);
         assert_eq!(usual_limit(small, true, false, || false), 4_096);
+    }
+
+    #[test]
+    fn the_usual_list_is_not_looked_up_where_no_room_is_left() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::Programs;
+        use crate::render::desc::Pipeline;
+        use crate::render::pack::tests::pack;
+        use crate::render::pipelines::Pipelines;
+
+        let Some(device) = crate::d3d::tests::device() else { return };
+        let pipelines = Pipelines::new(&device, Arc::new(pack("usual-room", &[])), 1).unwrap();
+        let programs = Programs::new(pipelines, Box::new(|_| None), Duration::from_secs(5));
+        // (A list as long as what may stay leaves no room for the one of `usual.bin`.)
+        let most = programs.pipelines.most();
+        let before: Vec<(Pipeline, bool)> =
+            (0..most as u64).map(|h| (Pipeline { compute: Some(h + 1), mesh: None, vertex: None, pixel: None, graphics: None }, false)).collect();
+        let listed = crate::render::usual::wanted(&before).len();
+        assert!(listed > 8000, "{listed}");
+        // (Not one of its pipelines is looked up on disk for nothing.)
+        assert_eq!(programs.usual(&before, None), [0, 0, listed]);
+        let s = programs.pipelines.stats();
+        assert_eq!((s.made, s.waiting), (0, 0));
     }
 
     #[test]

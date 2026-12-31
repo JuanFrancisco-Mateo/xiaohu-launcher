@@ -757,6 +757,29 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     of the two always sees the other. A draw that finds none asks for it behind the same lock the state is taken away under.
   * A list does not hold on to the states set in it. One that was taken away goes when the card is through with all lists begun before that
     (`Submission::through`).
+* **Where a start's time goes.** The line `pipelines:` counts what the threads that make them spent, added together: on 31-12 (4.2.1,
+  RTX 4070) `6,144 made in 24,336 ms of threads (longest 233 ms), 6,144 of them from disk in 24,336 ms`, with `8 threads make pipelines` and
+  `what was to be made ahead is there 3.9 s after it was begun`: 3.96 ms for each in its thread, 2,000 a second at first (3,680 in 1.8 s)
+  and 800 to 1,000 later on, in six at a time (`most_ahead`, two threads are kept for what a draw waits for).
+  * **The driver has most of it, and in series.** A pipeline the driver has made before and is given its blob takes 1.6 ms on one thread
+    (the trial above: 568 in 0.9 s). With six at once each takes 3.96 ms, so some 0.5 ms of a pipeline is the driver's own in series
+    (its cache is `D3DSCache.dll`, one database with a lock: a draw in play waited 26 ms for one from disk and its thread was at work for
+    51 % of that, 31-12). 6,144 of them are three seconds and more before any number of threads; `XIAOHU_NATIVE_PC_PIPELINE_THREADS`
+    buys little for that reason.
+  * **Ours is what a blob is read and summed for.** 116,140 blobs are 3.3 GB: 8.6 KB the middle one, 28 KB the average, one in ten 84 KB
+    and more. 6,144 of them are 171 MB; reading and summing those, 954 ms of one thread in a program of this PC's own (31-12) and less
+    from the page cache: 0.16 ms a pipeline at the most. The recipe of a pipeline (its root signature and the name its blob is under) is
+    19 µs, and is made once, in the thread that asks for it.
+  * **So a start is as long as the number of pipelines it makes times what the driver takes for each**, and what changes that is how many
+    are made (`XIAOHU_NATIVE_PC_RENDER_START_MOST`, `..._AHEAD_FULL`, `..._AHEAD_COMPLETE`, and the room of `KEPT`), not the reading.
+  * With no room left for the list of `usual.bin` (6,197 drawn with, 6,144 that may come in: none), that list was still looked up on
+    disk, a recipe for each of 2,856 of its pipelines, 136 ms of the start. Now it is not (`Programs::usual`): the log's
+    `made ahead: of N pipelines this PC drew with, and M more that runs usually draw with (X ms)` shows X at a few ms where it was 136,
+    and `pipelines: ... made in N ms of threads` keeps its number, for the driver is what it counts.
+  * What a start makes is verified by the same three numbers: `made in N ms of threads` (all threads together), `longest N ms` (one
+    pipeline), and `what was to be made ahead is there X s after it was begun` (the wall clock of the start, which the game's own
+    loading runs beside). A draw that waits for one adds `a draw waited N ms for it (from disk); its thread was at work for N % of that`:
+    a share near 100 is our work and the driver's, a low one is the lock of Windows' file.
 * **`prepare.rs`: the step before play.** What is kept is of use to one driver only, so a first start and every new driver leave nothing. The start then has
   everything compiled that the engine is known to create, and shows a window (`panels/waiting.rs`): how far it is, how long that takes, and "Play now" for
   whoever does not want to wait. What is done by then stays, and the next start goes on there.
