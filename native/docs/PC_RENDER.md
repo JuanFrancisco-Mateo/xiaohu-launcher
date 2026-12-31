@@ -668,6 +668,11 @@ each four, for what fades. Where the second is not there yet and the first is, t
 in any pass and leaves nothing out. Everything else waits as before, and nothing is left out for it: a thing whose depth was drawn first and whose colours were left out
 would be a hole.
 
+With `XIAOHU_NATIVE_PIPELINE_WAIT_MS=<ms>` (`programs.rs`, off by itself) a frame waits for pipelines no more than that in all. Once the frame
+has spent it, a draw whose pipeline is not there yet goes on with the other form that pipeline has (`Made::instead`, where the driver made one in its
+place), and its own is still made and waited for in a later frame; it is counted as left out until then. A draw with no other form waits as
+ever, for what is left out is missing for good. Counted and logged as before.
+
 Corner cases that are the console's: rectangles are three corners (`Rectangles`), fans and quads use the engine's own index buffers, a part of
 each quad of pixels is drawn by the program's own form for it (stage `Quad`).
 
@@ -1448,6 +1453,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `XIAOHU_NATIVE_ANISO=<0 to 16>`, `XIAOHU_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |
 | `XIAOHU_NATIVE_CARD_AWAKE=1` | NVIDIA: the card keeps its clocks behind menus and black screens, three minutes at the most (needs Reflex "on") |
 | `XIAOHU_NATIVE_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
+| `XIAOHU_NATIVE_PIPELINE_WAIT_MS=<ms>` | off by itself: a frame waits for pipelines so many milliseconds in all; past that a draw whose pipeline is not made yet goes on with the other form it has (`Made::instead`) and one with none waits as ever (`render/programs.rs`) |
 | `XIAOHU_NATIVE_PC_RENDER_LET_GO=1` | a thread of its own gives back the memory of textures the engine is through with, not the one that ends a frame |
 | `XIAOHU_NATIVE_GI_CONSOLE_PACE=1` | off by itself: the two caches of bounced light are checked and renewed at the console's 30 a second, not in every frame; not in cutscenes, and only with ray tracing on (`render/gi_pace.rs`) |
 | `XIAOHU_NATIVE_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |

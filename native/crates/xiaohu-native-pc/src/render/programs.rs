@@ -108,6 +108,27 @@ fn full_at_start() -> bool {
     *ON
 }
 
+/// How much a frame may wait for pipelines in all (`XIAOHU_NATIVE_PIPELINE_WAIT_MS`, milliseconds); nought or unset: as long as a draw may.
+fn wait_share_ms(said: Option<&str>) -> Option<Duration> {
+    let ms: u64 = said?.trim().parse().ok()?;
+    let share = Duration::from_millis(ms);
+    (!share.is_zero()).then_some(share)
+}
+
+fn wait_share() -> Option<Duration> {
+    static IT: LazyLock<Option<Duration>> = LazyLock::new(|| {
+        let share = wait_share_ms(std::env::var("XIAOHU_NATIVE_PIPELINE_WAIT_MS").ok().as_deref());
+        if let Some(share) = share {
+            tracing::info!(
+                "PC renderer: a frame waits for pipelines {} ms at the most; after that a draw with another form to draw with goes on (XIAOHU_NATIVE_PIPELINE_WAIT_MS)",
+                share.as_millis()
+            );
+        }
+        share
+    });
+    *IT
+}
+
 /// Slots kept free for [`Programs::mirrors`] when [`complete_at_start`] fills the preload cap (266 to 272 mirror pipelines in `usual` + `before`).
 const MIRROR_RESERVE: usize = 288;
 /// Speculative `usual` ceiling under [`complete_at_start`]: fills a 4,096 cap up to 3,808 without bloating 8,192+ caps past stock's 6,144.
@@ -211,6 +232,35 @@ fn raw_form(of: &Pipeline) -> Pipeline {
 }
 
 type Known = (Arc<[u8]>, Option<Arc<Program>>);
+
+/// The frame the draws are in and the microseconds they have waited for pipelines in it, one word: the frame's low 32 bits above, the microseconds below.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// What the frame `frame` has spent waiting for pipelines so far, in microseconds (another frame's waits are not its own).
+fn spent_in(budget: &AtomicU64, frame: u64) -> u64 {
+    let word = budget.load(Relaxed);
+    if word >> 32 == frame & u64::from(u32::MAX) { word & u64::from(u32::MAX) } else { 0 }
+}
+
+/// Adds what a wait took to what the frame `frame` has spent; another frame starts it over at nought. Its new total, in microseconds.
+fn spent_after(budget: &AtomicU64, frame: u64, took: Duration) -> u64 {
+    let frame = frame & u64::from(u32::MAX);
+    let took = u64::try_from(took.as_micros()).unwrap_or(u64::from(u32::MAX)).min(u64::from(u32::MAX));
+    let mut word = budget.load(Relaxed);
+    loop {
+        let (of, spent) = (word >> 32, word & u64::from(u32::MAX));
+        let now = if of == frame { spent.saturating_add(took).min(u64::from(u32::MAX)) } else { took };
+        match budget.compare_exchange_weak(word, (frame << 32) | now, Relaxed, Relaxed) {
+            Ok(_) => return now,
+            Err(it) => word = it,
+        }
+    }
+}
+
+/// Whether the frame `frame` has spent its share of waiting (`XIAOHU_NATIVE_PIPELINE_WAIT_MS`); without one, never.
+fn share_spent(budget: &AtomicU64, frame: u64, share: Option<Duration>) -> bool {
+    share.is_some_and(|share| u128::from(spent_in(budget, frame)) > share.as_micros())
+}
 
 pub(crate) struct Programs {
     pub(crate) pipelines: Pipelines,
@@ -492,12 +542,20 @@ impl Programs {
         }
         let began = Instant::now();
         self.counts.standing.fetch_add(1, Relaxed);
-        self.counts.waited.fetch_add(u64::from(!self.wait.is_zero()), Relaxed);
+        // (A frame that has waited its share does not wait again where the draw has another form to draw with; a draw with none waits as ever, for what
+        // is left out is missing for good.)
+        let frame = super::frames::so_far();
+        let waits = !self.wait.is_zero() && !(made.instead().is_some() && share_spent(&WAITED, frame, wait_share()));
+        self.counts.waited.fetch_add(u64::from(waits), Relaxed);
         self.wants_neighbours(&p.of, quad);
-        let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+        let there = waits && made.wait(self.wait).is_some();
         self.counts.standing.fetch_sub(1, Relaxed);
-        self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Programs, began.elapsed());
+        let took = began.elapsed();
+        if waits {
+            let _ = spent_after(&WAITED, frame, took);
+        }
+        self.counts.waited_us.fetch_add(took.as_micros() as u64, Relaxed);
+        slow::spent(On::Programs, took);
         if let Some(usual) = made.instead().filter(|usual| !there && self.pipelines.want(usual)) {
             return Some(usual);
         }
@@ -670,12 +728,35 @@ impl Programs {
 
 #[cfg(test)]
 mod tests {
-    use super::{MIRROR_RESERVE, ahead_limit, at_start, at_start_of, of_a_mirror, of_ray_shadows, usual_limit};
+    use super::{MIRROR_RESERVE, ahead_limit, at_start, at_start_of, of_a_mirror, of_ray_shadows, share_spent, spent_after, spent_in, usual_limit, wait_share_ms};
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
     use crate::render::ahead::{
         Beside, name_of,
         tests::{compute, of},
     };
     use crate::render::pipelines::{STAYS, kept_with};
+
+    #[test]
+    fn a_frames_wait_for_pipelines_is_budgeted_by_the_frame() {
+        let budget = AtomicU64::new(0);
+        let add = |frame, ms| spent_after(&budget, frame, Duration::from_millis(ms));
+        assert_eq!(spent_in(&budget, 7), 0, "nothing spent yet");
+        assert_eq!(add(7, 3), 3_000);
+        assert_eq!(add(7, 5), 8_000, "the same frame adds up");
+        assert_eq!(spent_in(&budget, 7), 8_000);
+        assert_eq!(spent_in(&budget, 8), 0, "another frame's waits are not this one's");
+        assert_eq!(add(8, 1), 1_000, "a new frame starts it over");
+        // Unset, nought and what is no number: no cap, every draw waits as ever.
+        assert_eq!([None, Some(""), Some("0"), Some(" 0 "), Some("off"), Some("-1")].map(wait_share_ms), [None; 6]);
+        let share = wait_share_ms(Some("8"));
+        assert_eq!(share, Some(Duration::from_millis(8)));
+        assert!(!share_spent(&budget, 8, None), "no cap");
+        assert!(!share_spent(&budget, 8, Some(Duration::from_millis(1))), "at the share itself");
+        assert_eq!(add(8, 9), 10_000);
+        assert!(share_spent(&budget, 8, share), "past it");
+        assert!(!share_spent(&budget, 9, share), "a new frame has spent nothing");
+    }
 
     #[test]
     fn mirrors_are_known_by_name() {
